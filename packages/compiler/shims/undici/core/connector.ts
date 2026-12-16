@@ -13,7 +13,7 @@ import type {
 /** undici types minVersion/maxVersion as plain strings; node:tls wants a
  * secure version. The value is checked here so tls.connect receives one,
  * and an invalid value keeps tls.connect's own error. */
-function tlsSecureVersion(value: string | undefined, what: "minimum" | "maximum") {
+export function tlsSecureVersion(value: string | undefined, what: "minimum" | "maximum") {
   if (value === undefined) return undefined;
   if (value === "TLSv1.3" || value === "TLSv1.2" || value === "TLSv1.1" || value === "TLSv1") {
     return value;
@@ -26,7 +26,7 @@ function tlsSecureVersion(value: string | undefined, what: "minimum" | "maximum"
 /** undici types an ALPN list as string[] or Buffer[]; node:tls takes a
  * string list or one length-prefixed view. A buffer list is normalized into
  * that wire form — the same list tls reads from either representation. */
-function tlsAlpnProtocols(value: string[] | Uint8Array[] | Uint8Array | undefined) {
+export function tlsAlpnProtocols(value: string[] | Uint8Array[] | Uint8Array | undefined) {
   if (value === undefined) return undefined;
   /* node:tls accepts the already-encoded, length-prefixed protocol list as
    * one Buffer or Uint8Array; such a value is already the wire form and

@@ -408,6 +408,7 @@ static void scr_worker_thread_run(ScrWorkerThread *worker) {
   scr_context_stop_flag(&worker->cancel);
   scr_context_env_enter(worker->environment);
   worker->environment = NULL;
+  scr_env_no_warnings_init();
   scr_worker_current = worker;
   /* worker.performance reads this thread's loop metrics from its creator. */
   scr_context_publish_loop_metrics = scr_worker_publish_loop_metrics;
@@ -528,7 +529,7 @@ ScrWorkerThread *scr_worker_thread_start(ScrWorkerEntry entry, uint32_t root,
       scr_str_release(text);
     }
   }
-  worker->inbox = scr_mailbox_new();
+  worker->inbox = scr_mailbox_new_thread();
   if (!worker->inbox) goto failed;
   if (scr_worker_stats()) worker->spawned_ns = scr_hrtime_ns();
 #ifdef _WIN32

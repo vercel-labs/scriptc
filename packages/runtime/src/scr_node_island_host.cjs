@@ -451,6 +451,50 @@ const symbolKeyFor = Symbol.keyFor;
 // object).
 const objectHasOwn = Object.hasOwn;
 const propertyIsEnumerable = Object.prototype.propertyIsEnumerable;
+const objectGetOwnPropertyNames = Object.getOwnPropertyNames;
+const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const reflectGet = Reflect.get;
+const reflectApply = Reflect.apply;
+const objectCreate = Object.create;
+const functionHasInstance = Function.prototype[Symbol.hasInstance];
+const objectGetPrototypeOf = Object.getPrototypeOf;
+const isProxy = require("node:util").types.isProxy;
+const protoSetter = objectGetOwnPropertyDescriptor(Object.prototype, "__proto__").set;
+// The inherited half of [[Set]] (OrdinarySet) for a native object whose
+// prototype chain reaches the island object `object` (scr_ni_inherited_set):
+// the chain is walked with the intrinsics, and the first own property `key`
+// decides. 0: none, or a writable data property (the native object defines
+// its own); 1: a setter, run here with the native object as `this`; 2: a
+// non-writable data property; 3: an accessor without a setter; 4: a link
+// whose answer this walk cannot give, so the runtime refuses the write: a
+// Proxy (its [[Set]] would define the property on the native object's
+// export, not on the object) or Object.prototype's __proto__ setter (which
+// would retarget the export).
+function inheritedSet(object, key, value, receiver) {
+  for (let o = object; o !== null; o = objectGetPrototypeOf(o)) {
+    if (isProxy(o)) return 4;
+    const d = objectGetOwnPropertyDescriptor(o, key);
+    if (d === undefined) continue;
+    if (!objectHasOwn(d, "get")) return d.writable ? 0 : 2;
+    if (d.set === undefined) return 3;
+    if (d.set === protoSetter) return 4;
+    reflectApply(d.set, receiver, [value]);
+    return 1;
+  }
+  return 0;
+}
+// An own property's descriptor packed for the runtime (scr_ni_own_descriptor):
+// undefined when there is none, otherwise [flags, value or getter, setter]
+// with flags 1 accessor, 2 writable, 4 enumerable and 8 configurable. The
+// descriptor is read with the intrinsics, so a `get` an Object.prototype
+// gained does not make a data property look like an accessor.
+function ownDescriptor(object, key) {
+  const d = objectGetOwnPropertyDescriptor(object, key);
+  if (d === undefined) return undefined;
+  const flags = (d.enumerable ? 4 : 0) | (d.configurable ? 8 : 0);
+  if (objectHasOwn(d, "get")) return [flags | 1, d.get, d.set];
+  return [flags | (d.writable ? 2 : 0), d.value];
+}
 const wellKnownNames = new Map();
 const wellKnownSymbols = new Map();
 for (const name of Object.getOwnPropertyNames(Symbol)) {
@@ -679,6 +723,30 @@ const islandHelpers = {
     else if (mode === 4) process.prependOnceListener(event, listener);
     else process.removeListener(event, listener);
   },
+  // process.listeners/listenerCount/removeAllListeners after the hand-off:
+  // Node's process object is the one registry, so the native introspection
+  // entry points ask it rather than the emptied runtime lists
+  // (scr_node_island_events.c). `event` is undefined for removeAllListeners().
+  processListeners(event) {
+    return process.listeners(event);
+  },
+  processListenerCount(event) {
+    return process.listenerCount(event);
+  },
+  processRemoveAllListeners(event) {
+    if (event === undefined) {
+      process.removeAllListeners();
+      // The bridge's own tracking hooks are not the program's listeners:
+      // removing them would stop island signal/exit registrations added
+      // later from reaching the runtime registries.
+      process.on("newListener", onNewListener);
+      process.on("removeListener", onRemoveListener);
+    } else {
+      process.removeAllListeners(event);
+      if (event === "newListener") process.on("newListener", onNewListener);
+      else if (event === "removeListener") process.on("removeListener", onRemoveListener);
+    }
+  },
   // An error native code let escape, as Node handles one of its own: the
   // monitors, then the capture callback or the listeners. false: nobody
   // handled it and the runtime reports it; a throw is the listener's own
@@ -766,6 +834,51 @@ function load(path, esm) {
   if (path === "scriptc:hasOwn") return (object, key) => objectHasOwn(object, key);
   if (path === "scriptc:isEnumerable")
     return (object, key) => propertyIsEnumerable.call(object, key);
+  if (path === "scriptc:ownNames") return (object) => objectGetOwnPropertyNames(object);
+  if (path === "scriptc:ownDescriptor") return ownDescriptor;
+  // A member a native object inherits from an island prototype: the read
+  // runs with the native object as the receiver, so an inherited getter
+  // sees it as `this` (and a memoizing getter writes onto it, not onto the
+  // shared prototype).
+  if (path === "scriptc:getWith")
+    return (object, key, receiver) => reflectGet(object, key, receiver);
+  if (path === "scriptc:inheritedSet") return inheritedSet;
+  // `receiver instanceof ctor` for a native object whose chain reaches the
+  // island object `link`: a custom Symbol.hasInstance gets the native object
+  // itself; otherwise an object whose chain starts at `link` answers, which
+  // is OrdinaryHasInstance for that chain (no native link is ctor.prototype).
+  if (path === "scriptc:instanceOfVia")
+    return (link, ctor, receiver) => {
+      const hasInstance = ctor[Symbol.hasInstance];
+      if (hasInstance !== functionHasInstance && hasInstance != null)
+        return !!reflectApply(hasInstance, ctor, [receiver]);
+      return objectCreate(link) instanceof ctor;
+    };
+  // The name V8 gives a native object in a TypeError (#<Name>) when its
+  // chain reaches the island object `object`: the first `constructor` on
+  // the chain, read as a data property (no getter or Proxy trap runs), and
+  // that function's own `name`; "" when there is none.
+  if (path === "scriptc:constructorName")
+    return (object) => {
+      for (let o = object; o !== null; o = objectGetPrototypeOf(o)) {
+        if (isProxy(o)) return "";
+        const d = objectGetOwnPropertyDescriptor(o, "constructor");
+        if (d === undefined) continue;
+        if (typeof d.value !== "function") return "";
+        const name = objectGetOwnPropertyDescriptor(d.value, "name");
+        return name !== undefined && typeof name.value === "string" ? name.value : "";
+      }
+      return "";
+    };
+  // for-in's keys from an island object on a native object's prototype
+  // chain: its own enumerable string keys and those it inherits, in Node's
+  // order (the runtime drops the ones a native link already listed).
+  if (path === "scriptc:forInKeys")
+    return (object) => {
+      const keys = [];
+      for (const key in object) keys.push(key);
+      return keys;
+    };
   if (path === "scriptc:island-helpers") return islandHelpers;
   // The runtime's process.exit(): the compile cache's new entries.
   if (path === "scriptc:flushCompileCache") return flushCompileCache();
@@ -993,13 +1106,15 @@ for (const [event, name] of [
   }
 }
 
-process.on("newListener", (event, listener) => {
+function onNewListener(event, listener) {
   const kind = eventKind(event);
   if (kind === 0) return;
   const id = nextListener++;
   islandListeners.push({ event, listener, id, raw: undefined });
   nativeHost.listen(kind, event, id, 1, 0);
-});
+}
+
+process.on("newListener", onNewListener);
 
 function forget(i, kind) {
   const entry = islandListeners[i];
@@ -1007,7 +1122,7 @@ function forget(i, kind) {
   nativeHost.listen(kind, entry.event, entry.id, 0, 0);
 }
 
-process.on("removeListener", (event, listener) => {
+function onRemoveListener(event, listener) {
   const kind = eventKind(event);
   if (kind === 0) return;
   // Node reports the removed registration as the raw listener it installed (a
@@ -1030,7 +1145,9 @@ process.on("removeListener", (event, listener) => {
   // Duplicate registrations of one function share a raw listener; Node
   // removes the most recent, which is the last matching entry.
   if (same >= 0) forget(same, kind);
-});
+}
+
+process.on("removeListener", onRemoveListener);
 
 // The raw listener is the function handed to the emitter (a once wrapper
 // for process.once, which registers through process.on): tag each entry

@@ -146,6 +146,13 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.onUncaughtException",
   "process.prependUncaughtException",
   "process.onUnhandledRejection",
+  // The process listener introspection entry points live in this unit (they
+  // dispatch to scr_events.c's signal/exit registries and these families);
+  // naming one links both units so the calls need no weak references.
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.onWarning",
   "process.setDeprecationFlag",
   "process.setEmitWarning",
@@ -154,6 +161,9 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.hasUncaughtCapture",
   "process.setUncaughtCapture",
   "punycode.warn",
+  // The require() form of the same report, which scr_async_dyn.c queues on
+  // the next tick.
+  "punycode.warnDeferred",
   // DEP0005 for the deprecated Buffer constructor.
   "buffer.deprecation",
   // DEP0094 for assert.fail's deprecated multi-argument form.
@@ -574,6 +584,7 @@ const DYN_INVOKE_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "dyn.stdlibPrototype",
   "dyn.dataViewPrototype",
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   "dyn.definePropertyShapes",
   "handle.propsDefineProps",
   // The table's member test reads inherited prototype members through
@@ -1013,6 +1024,10 @@ const PROCESS_EVENT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.offBeforeExit",
   "process.offExit",
   "process.offSignal",
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.finalization",
   "process.onBeforeExit",
   "process.onExit",
@@ -1032,6 +1047,7 @@ const PROCESS_EVENT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.stdioWriteStr",
   "stdin.nextChunk",
   "stdin.onData",
+  "stdin.onDataDyn",
   "stdin.onEnd",
   "stdin.onError",
   "stdin.onReadable",
@@ -1465,7 +1481,14 @@ function literalIndex(expr: IrExpr): number | undefined {
 function writeArgs(node: IrExpr): [IrExpr | undefined, IrExpr | undefined, IrExpr | undefined] {
   const none: [undefined, undefined, undefined] = [undefined, undefined, undefined];
   if (node.kind === "libCall") {
-    if (node.fn !== "dyn.keySet" && node.fn !== "dyn.keySetComputed") return none;
+    // An array-length store is keyed like any other dynamic write: a large
+    // spelled length is the sparse growth this scan looks for.
+    if (
+      node.fn !== "dyn.keySet" &&
+      node.fn !== "dyn.keySetComputed" &&
+      node.fn !== "dyn.arrayLengthSet"
+    )
+      return none;
     return [node.args[0], node.args[1], node.args[2]];
   }
   if (
@@ -1657,6 +1680,7 @@ const FN_OWN_MEMBER_NAMES: ReadonlySet<string> = new Set([
  * name is the second argument. */
 const FN_MEMBER_KEY_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   "dyn.definePropertyShapes",
   "dyn.keyDelete",
   "dyn.keyDeleteComputed",
@@ -1825,6 +1849,14 @@ function functionShadowsMember(fn: IrFunction): boolean {
   everyStmtList(fn.body, {
     expr: (node) => {
       if (found) return false;
+      // `Object.assign(fn, sources)` copies keys the IR cannot spell (a
+      // package's exports object). A reserved name among them is an own
+      // property Node stores on the function, so a target that can be a
+      // function selects the build that admits it.
+      if (node.kind === "libCall" && node.fn === "dyn.assignAll" && mayHoldCallable(node.args[0])) {
+        found = true;
+        return false;
+      }
       const op = ownMemberOp(node);
       if (op === undefined) return true;
       const name = op.key === undefined ? undefined : spelledMemberName(op.key, definitions);
@@ -2261,6 +2293,9 @@ const RUNTIME_FEATURE_RULES = {
   typeOrigins: rule({ initial: (mod) => (mod.declOrigins?.length ?? 0) > 0 }),
   /** for await over checked-dynamic values (scr_dyn_for_await.c). */
   dynForAwait: rule({ fns: ["dyn.asyncIteratorOpen", "dyn.asyncIteratorWasSync"] }),
+  /** for-of over a checked-dynamic array stepped by index
+   * (scr_dyn_array_iter.c). */
+  dynArrayIter: rule({ fns: ["dyn.arrayIterFast", "dyn.arrayIterAt", "dyn.arrayIterDone"] }),
   /** A keyed collection's prototype as a value, Map.prototype's members,
    * the constructors' adder lookup and the ES2025 Set compositions over a
    * set-like (scr_dyn_collections.c). The unit calls into the dyn-invoke
@@ -2314,6 +2349,16 @@ const RUNTIME_FEATURE_RULES = {
    * A program without the read records none: its generators take no
    * dynamic value. */
   genReceiver: rule({ fns: ["dyn.generatorThis"] }),
+  /** Captured stack frames for producer entry wrappers (scr_traceback.c):
+   * the traceback.capture call. Absent for every TypeScript program, whose
+   * stacks arrive through Error.stack and util.getCallSites. */
+  tracebacks: rule({ prefixes: ["traceback."] }),
+  /** Decimal digit forms for Go/Python float formatting
+   * (scr_float_digits.c): the four num.* digit calls. Absent for every
+   * TypeScript program, which formats through num.toFixed/toExponential. */
+  floatDigits: rule({
+    fns: ["num.f64ShortestDigits", "num.f32ShortestDigits", "num.f64FixedEven", "num.f64ExpEven"],
+  }),
   /** Buffer.prototype methods called on checked-dynamic values
    * (scr_bytes_dyn.c). */
   dynBuffer: rule({
@@ -2346,7 +2391,7 @@ const RUNTIME_FEATURE_RULES = {
   /** An untyped path of a synchronous fs function in a JavaScript source
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
-  fsPathValue: rule({ fns: ["dyn.validateFsPath"] }),
+  fsPathValue: rule({ fns: ["dyn.validateFsPath", "dyn.validateFsPathValue"] }),
   /** Builtin functions read as values (scr_builtin_values.c). */
   builtinValues: rule({
     fns: [
@@ -2581,6 +2626,13 @@ const RUNTIME_FEATURE_RULES = {
    * program does not resolve to a typed tuple (scr_events_once_signal.c). */
   eventsOnceSignal: rule({ fns: ["events.onceSignal", "events.onceAny"] }),
   fetch: rule({ prefixes: ["fetch."] }),
+  /** The URLPattern global: scr_urlpattern.c. A program that only reads the
+   * constructor as a value still builds patterns through it, so the read
+   * counts like a construction. */
+  urlPattern: rule({
+    fns: ["urlpattern.new", "urlpattern.is"],
+    libCall: (node) => readsGlobalConstructor(node, "URLPattern"),
+  }),
   /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
   webSocket: rule({ fns: ["websocket.new", "websocket.is"] }),
   fileHandle: rule({ types: ["fileHandle"] }),
@@ -3030,6 +3082,25 @@ const RUNTIME_FEATURE_RULES = {
   }),
   /** The WebAssembly API (scr_wasm.c). */
   wasm: rule({ prefixes: ["wasm."] }),
+  /** WebAssembly's stack switching (scr_wasm.c's SCR_WASM_JSPI build):
+   * WebAssembly.Suspending and WebAssembly.promising, plus the SuspendError
+   * class (the lowering carries its index in `wasm.errorNew` and
+   * `wasm.is`). Every other WebAssembly program keeps the default build. */
+  wasmJspi: rule({
+    fns: ["wasm.promising", "wasm.suspendingNew", "wasm.notConstructor"],
+    libCall: (node) =>
+      ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
+        node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||
+      // WebAssembly.promising read as a value (wasm.function's kind 3), and
+      // WebAssembly.Suspending called without new (wasm.withoutNew's kind 5):
+      // both name members the default build does not carry.
+      (node.fn === "wasm.function" &&
+        node.args[0]?.kind === "numLit" &&
+        node.args[0].value === 3) ||
+      (node.fn === "wasm.withoutNew" &&
+        node.args[0]?.kind === "numLit" &&
+        node.args[0].value === 5),
+  }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value
    * dispatches through the KeyObject handle, whose conversion hook that
@@ -3189,6 +3260,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
   return {
     assert: false,
     asyncContext: false,
+    urlPattern: false,
     webSocket: false,
     asyncHooks: false,
     bigint: false,
@@ -3305,6 +3377,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     declAdopt: false,
     typeOrigins: false,
     dynForAwait: false,
+    dynArrayIter: false,
     dynCollections: false,
     dynIntegrityQueries: false,
     reflectProtoTarget: false,
@@ -3315,6 +3388,8 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,
+    tracebacks: false,
+    floatDigits: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
     fsPathValue: false,
@@ -3330,6 +3405,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     bigintBytes: false,
     sparseArrays: false,
     wasm: false,
+    wasmJspi: false,
     webcrypto: false,
     zlib: false,
     brotli: false,

@@ -67,6 +67,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "insp.jsonDyn": "scr_util_format_j",
   "insp.jsonDynValue": "scr_util_format_j_value",
   "http.reqH2StreamOrThrow": "scr_http_req_h2_stream_or_throw",
+  "http.resH2StreamOrThrow": "scr_http_res_h2_stream_or_throw",
   "intl.segmenterNew": "scr_intl_segmenter_new",
   "intl.segmenterRefusing": "scr_intl_segmenter_refusing",
   "icu.segmenterWord": "scr_intl_segmenter_word_new",
@@ -126,6 +127,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
 
   "util.parseArgs": "scr_util_parse_args",
   "util.getCallSites": "scr_util_call_sites",
+  // Captured stack frames for producer entry wrappers (scr_traceback.c).
+  "traceback.capture": "scr_traceback_capture",
   "util.parseEnv": "scr_util_parse_env",
   "util.getSystemErrorName": "scr_util_system_error_name",
   "util.getSystemErrorMessage": "scr_util_system_error_message",
@@ -176,6 +179,12 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "math.max": "scr_math_max",
   "math.random": "scr_math_random",
   "num.parseInt": "scr_parse_int",
+  // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
+  "num.f64ShortestDigits": "scr_f64_shortest_digits",
+  "num.f32ShortestDigits": "scr_f32_shortest_digits",
+  "num.f64FixedEven": "scr_f64_fixed_even",
+  "num.f64ExpEven": "scr_f64_exp_even",
+  "num.parseIntSlice": "scr_parse_int_slice",
   "num.parseFloat": "scr_parse_float",
   "str.localeCompare": "scr_str_locale_compare",
   "str.substr": "scr_str_substr",
@@ -183,6 +192,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "str.replaceLiteral": "scr_str_replace_literal",
   "str.replaceChars": "scr_str_replace_chars",
   "str.codePoints": "scr_str_code_points",
+  "str.codePointCount": "scr_str_code_point_count",
+  "str.reverseCodePoints": "scr_str_reverse_code_points",
   "num.fromString": "scr_string_to_number",
   "math.round": "scr_math_round",
   // Math's transcendental functions are V8's (scr_ieee754.c), so their
@@ -236,7 +247,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "error.newSuppressed": "scr_suppressed_new",
   "error.aggregateSetErrors": "scr_aggregate_set_errors",
   "error.aggregateErrors": "scr_aggregate_errors",
-  "dyn.errInstanceof": "scr_dyn_err_instanceof",
+  "dyn.errInstanceof": "scr_dyn_err_instanceof_ordinary",
   "num.toExponential": "scr_num_to_exponential",
   "num.toFixed0": "scr_num_to_fixed0",
   "num.toFixed": "scr_num_to_fixed",
@@ -412,6 +423,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "iterator.from": "scr_js_iterator_from",
   "iterator.instanceOf": "scr_js_iterator_instance_of",
   "wrapper.toObject": "scr_js_wrapper_to_object",
+  "wrapper.installConstructors": "scr_js_wrapper_install_constructors",
   "wrapper.instanceOf": "scr_js_wrapper_instance_of",
   "wrapper.objectTag": "scr_js_wrapper_object_tag",
   "wrapper.typeIs": "scr_js_wrapper_type_is",
@@ -424,6 +436,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.callbackValue": "scr_fs_callback_value",
   "fs.callbackCall": "scr_fs_callback_call",
   "process.hrtimeValue": "scr_process_hrtime_value",
+  "process.hrtimeBigInt": "scr_process_hrtime_bigint",
   "process.versionsOpenssl": "scr_process_versions_openssl",
   "process.umask": "scr_process_umask",
   "process.umaskDyn": "scr_process_umask_dyn",
@@ -531,6 +544,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "perf.slidingRecordBig": "scr_sliding_record_big",
   "perf.slidingReset": "scr_sliding_reset",
   "perf.slidingSnapshot": "scr_sliding_snapshot",
+  "urlpattern.new": "scr_urlpattern_new",
+  "urlpattern.is": "scr_urlpattern_is",
   "perf.histoKsTest": "scr_histo_ks_test",
   "perf.histoCohensD": "scr_histo_cohens_d",
   "perf.histoCliffsD": "scr_histo_cliffs_d",
@@ -667,6 +682,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.validateString": "scr_value_string",
   "dyn.validateStrings": "scr_value_strings",
   "dyn.validateFsPath": "scr_value_fs_path",
+  "dyn.validateFsPathValue": "scr_value_fs_path_value",
   "path.resolveValue": "scr_path_resolve_value",
   "path.parseValue": "scr_path_parse_value",
   "path.formatValue": "scr_path_format_value",
@@ -1182,6 +1198,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "punycode.ucs2Decode": "scr_punycode_ucs2_decode",
   "punycode.ucs2Encode": "scr_str_from_code_point",
   "punycode.warn": "scr_punycode_warn",
+  "punycode.warnDeferred": "scr_punycode_warn_deferred",
   "url.domainToUnicode": "scr_url_domain_to_unicode",
   "url.toHttpOptions": "scr_url_to_http_options_dyn",
   "url.pathToFileURL": "scr_url_from_path",
@@ -1418,6 +1435,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "bigint.dataViewGet": "scr_bigint_dataview_get",
   "bigint.dataViewSet": "scr_bigint_dataview_set",
   "dyn.sameValue": "scr_dyn_same_value",
+  "dyn.reflectDefineProperty": "scr_dyn_reflect_define_property",
   "error.toString": "scr_error_to_string",
   "error.stack": "scr_error_stack",
   "error.setStack": "scr_error_set_stack",
@@ -1447,6 +1465,12 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fetch.headersGet": "scr_fetch_headers_get",
   "fetch.headersHas": "scr_fetch_headers_has",
   "fetch.headersForEach": "scr_fetch_headers_for_each",
+  "fetch.headersGetStr": "scr_fetch_headers_get_str",
+  "fetch.headersHasStr": "scr_fetch_headers_has_str",
+  "fetch.headersSetStr": "scr_fetch_headers_set_str",
+  "fetch.headersAppendStr": "scr_fetch_headers_append_str",
+  "fetch.headersDeleteStr": "scr_fetch_headers_delete_str",
+  "fetch.headersForEachTyped": "scr_fetch_headers_for_each_typed",
   "fetch.responseJsonStatic": "scr_fetch_response_json_static",
   "fetch.responseError": "scr_fetch_response_error",
   "fetch.responseRedirect": "scr_fetch_response_redirect",
@@ -1504,6 +1528,9 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "wasm.moduleExports": "scr_wasm_module_exports",
   "wasm.moduleCustomSections": "scr_wasm_module_custom_sections",
   "wasm.valueOf": "scr_wasm_value_of",
+  "wasm.suspendingNew": "scr_wasm_suspending_new",
+  "wasm.promising": "scr_wasm_promising",
+  "wasm.notConstructor": "scr_wasm_not_constructor",
   "wasm.function": "scr_wasm_function",
   "wasm.namespace": "scr_wasm_namespace",
   "wasm.globalView": "scr_wasm_global_view",
@@ -1579,6 +1606,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "nodeIsland.hasExitCode": "scr_node_island_has_exit_code",
   "nodeIsland.chdir": "scr_node_island_chdir",
   "dyn.keySet": "scr_dyn_key_set",
+  "dyn.arrayLengthSet": "scr_dyn_key_set",
   "dyn.fnOwnSet": "scr_dyn_fn_own_set",
   "dyn.keySetComputed": "scr_dyn_key_set_computed",
   "dyn.keyDelete": "scr_dyn_key_delete",
@@ -1611,6 +1639,10 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.iteratorCanStep": "scr_dyn_iterator_can_step",
   "dyn.iteratorStep": "scr_dyn_iterator_step",
   "dyn.iteratorStepDone": "scr_dyn_iterator_step_done",
+  "dyn.arrayIterFast": "scr_dyn_array_iter_fast",
+  "dyn.arrayIterResume": "scr_dyn_array_iterator_resume",
+  "dyn.arrayIterAt": "scr_dyn_array_iter_at",
+  "dyn.arrayIterDone": "scr_dyn_array_iter_done",
   "dyn.setGeneratorMembers": "scr_dyn_set_generator_members",
   "dyn.iteratorHelperMethod": "scr_dyn_iterator_helper_method",
   "dyn.collectionIteratorIndex": "scr_dyn_collection_iterator_index",
@@ -1692,6 +1724,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.this": "scr_dyn_this_get",
   "dyn.registerClassToString": "scr_dyn_register_class_to_string",
   "dyn.generatorThis": "scr_gen_receiver",
+  "gen.parkDelegateResult": "scr_gen_park_delegate_result",
   "insp.dyn": "scr_insp_dyn",
   "insp.dynS": "scr_insp_dyn_s",
   "insp.format": "scr_insp_format_pack",
@@ -1825,6 +1858,9 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "atomics.opDyn": "scr_atomics_op_dyn",
   "atomics.waitDyn": "scr_atomics_wait_dyn",
   "atomics.notifyDyn": "scr_atomics_notify_dyn",
+  "atomics.waitAsync": "scr_atomics_wait_async",
+  "atomics.waitAsyncDyn": "scr_atomics_wait_async_dyn",
+  "atomics.waitAsyncPromise": "scr_atomics_wait_async_promise",
   "worker.new": "scr_worker_new",
   "worker.isMainThread": "scr_context_is_main",
   "worker.threadId": "scr_context_thread_number",
@@ -2179,6 +2215,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "array.speciesFinish": "scr_arr_species_finish",
   "array.classConstructAdopt": "scr_arr_class_construct_adopt",
   "array.dynIsClass": "scr_dyn_is_array_class",
+  "array.dynIsClassValue": "scr_dyn_array_is_class_value",
   "http.reqDestroy": "scr_http_req_destroy",
   "http.reqSetEncoding": "scr_http_req_set_encoding",
   "http.resSetHeader": "scr_http_res_set_header",
@@ -2380,8 +2417,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "ar.asyncId": "scr_ar_async_id",
   "ar.triggerAsyncId": "scr_ar_trigger_id",
   "dc.chanBindStore": "scr_dc_chan_bind_store",
-  // node:async_hooks (scr_async_dyn.c / scr_async.c): the hook registry and
-  // the execution-id pair.
+  // node:async_hooks (scr_async_dyn.c / scr_async.c): the hook registry
+  // (checked-dynamic hook handles) and the execution-id pair.
   "ah.createHook": "scr_ah_create",
   "ah.createHookParts": "scr_ah_parts",
   "ah.enable": "scr_ah_enable",
@@ -2417,6 +2454,13 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.offRejectionHandled": "scr_process_off_rejection_handled",
   "process.onMultipleResolves": "scr_process_on_multiple_resolves",
   "process.offMultipleResolves": "scr_process_off_multiple_resolves",
+  // process listeners introspection: the entry points live in
+  // scr_async_dyn.c and compose its families with scr_events.c's signal and
+  // exit registries.
+  "process.listeners": "scr_process_listeners",
+  "process.listenerCount": "scr_process_listener_count",
+  "process.removeAllListeners": "scr_process_remove_all_listeners",
+  "process.removeAllListenersAll": "scr_process_remove_all_listener_events",
   // The await lowering's loop hop and the dyn await (both park the
   // current fiber — USES_TIMERS_LIB_FNS marks the loop live).
   "async.hop": "scr_await_hop",
@@ -2484,6 +2528,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.stdlibPrototype": "scr_dyn_stdlib_prototype",
   "dyn.dataViewPrototype": "scr_data_view_prototype",
   "dyn.classPrototype": "scr_dyn_class_prototype",
+  "dyn.classPrototypeData": "scr_dyn_class_prototype_data",
   "dyn.classBasePrototype": "scr_dyn_class_base_prototype",
   "dyn.classInherit": "scr_dyn_class_inherit",
   "dyn.builtinClass": "scr_dyn_builtin_class",
@@ -2607,6 +2652,11 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   "crypto.randomIntAnyCb",
   "crypto.argon2Cb",
   "process.emitWarning",
+  // A require("node:punycode") queues its DEP0040 report on the next tick;
+  // a program whose only other work is synchronous still has to run the
+  // loop, or the report is dropped (and its queued tick leaks). The static
+  // import's report is immediate and uses the other entry point.
+  "punycode.warnDeferred",
   // The finalization registration reports its ExperimentalWarnings through
   // the deferred tick queue, and its callbacks run from the exit listeners
   // the loop's end installs the ordering for: the queue must drain.

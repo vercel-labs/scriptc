@@ -21,6 +21,7 @@ import { newFnCtx } from "../function-context.js";
 import type { Lowerer } from "../lowerer.js";
 import { omittedArgFor } from "../call-arguments.js";
 import { maybePromiseUnionOf } from "../maybe-promise.js";
+import type { WidthLift } from "../width-lift.js";
 
 /** Wrap a zero-argument function whose array result needs an element
  * conversion. Each invocation creates a fresh converted array; the factory
@@ -217,7 +218,10 @@ export function cleanFuncAdaptable(
   // the same pair again one parameter down: assume it converts, the same
   // coinductive answer recordWidthPlan gives its own back-edges.
   const key = `funcClean:${typeKey(src)}:${typeKey(dst)}`;
-  if (lowerer.coercions.planning.has(key)) return true;
+  if (lowerer.coercions.planning.has(key)) {
+    lowerer.coercions.planningHits++;
+    return true;
+  }
   lowerer.coercions.planning.add(key);
   try {
     for (let i = dst.params.length; i < src.params.length; i++) {
@@ -927,6 +931,7 @@ export function funcCoerceAdapter(
   let strandParams = false;
   const narrowedParams = new Map<number, ReadonlySet<number>>();
   const partialDynParams = new Map<number, IrType>();
+  const checkedParamLifts = new Map<number, WidthLift>();
   for (let i = 0; i < toT.params.length && i < fromT.params.length; i++) {
     const actual = toT.params[i]!;
     const expected = fromT.params[i]!;
@@ -934,7 +939,18 @@ export function funcCoerceAdapter(
     // A record argument the parameter's shape is a structural width of
     // (members missing from the argument are optional there): the
     // record width conversion.
-    if (lowerer.widthLiftPlan(actual, expected)) continue;
+    const widthLift = lowerer.widthLiftPlan(actual, expected);
+    if (widthLift) {
+      // A checked adapter (a method field's, WidthLift funcAdaptChecked)
+      // plans a checked retag for a union argument whose arms the parameter's
+      // union cannot all hold: the arms it does hold convert, the others trap
+      // when the argument carries them (method bivariance admitted the
+      // assignment, and a call that never reaches such an arm is exact).
+      // coerceToExpected has no checked-retag route of its own outside an
+      // asserted operand, so the body builds the plan probed here.
+      if (widthLift.how === "checkedRetag") checkedParamLifts.set(i, widthLift);
+      continue;
+    }
     if (actual.kind === "union" && expected.kind === "dyn") {
       const arms =
         lowerer.unions.get(actual.unionId)?.arms.filter((arm) => lowerer.dynConvertible(arm)) ?? [];
@@ -1080,6 +1096,8 @@ export function funcCoerceAdapter(
             pt,
           );
         }
+        const checkedLift = checkedParamLifts.get(i);
+        if (checkedLift) return lowerer.applyWidthLift(checkedLift, aRef, pt, loc);
         const narrowed = narrowedParams.get(i);
         const helper =
           narrowed && aRef.type.kind === "union" && pt.kind === "union"

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/super-this-return-overloads.ts"
+ ],
+ "diags": []
+}

@@ -22,21 +22,30 @@
  * Borrows s; result +1; never throws. */
 ScrStr *scr_qs_unescape(const ScrStr *s);
 
-/* querystring.parse — Node v24's scan state machine, byte-wise over the
- * UTF-8 storage (equivalent to the code-unit scan for well-formed input:
- * the machine compares sep/eq sequences positionally and treats '%'/'+'/
- * hex as ASCII, and multibyte alignment is preserved). Decoded pairs land
- * in `out` — the PURE-index-signature Dict record's overflow map (the
- * emitters pass rec->sc_ovf) — grouped like Node's addKeyVal: a first
- * value stores the `str_tag` union arm, a repeat REPLACES it with a
- * two-element string[] wrapped in `arr_tag`, later repeats push. A NULL
- * sep/eq is "&"/"="; the frontend resolves Node's falsy rule to the
- * defaults, so an empty sep/eq is an explicitly empty one (String([]) is
- * '') and never matches. max_keys is Node's
- * rule exactly: > 0 caps the PAIR count (empty skipped segments count,
- * like Node's --pairs), anything else (0, negatives, NaN) is unlimited;
- * the frontend completes the omitted option to 1000. The DEFAULT decoder
- * runs (scr_qs_parse_into_custom takes a custom one), so '+' means ' ' and
+/* querystring.parse — Node v24's scan state machine. It runs byte-wise over
+ * the UTF-8 storage while both sequences are ASCII (the machine then
+ * compares sep/eq positionally, treats '%'/'+'/hex as ASCII, and an ASCII
+ * sequence cannot start inside a multibyte character), and over the
+ * string's UTF-16 code units otherwise — the units lib/querystring.js
+ * compares, which keep characters apart that share a UTF-8 lead byte.
+ * Decoding is length-bounded: a string from outside the process (a POSIX
+ * environment variable is raw OS bytes) may end inside a UTF-8 sequence,
+ * and each malformed or truncated one becomes U+FFFD without a read past
+ * the supplied length. The query string's units are decoded as the scan
+ * reaches them, so the pair budget bounds that work too, into a window
+ * that drops the units of finished pairs: the scan holds only the pending
+ * key or value span plus one chunk.
+ * Decoded pairs land in `out` — the PURE-index-signature Dict record's
+ * overflow map (the emitters pass rec->sc_ovf) — grouped like Node's
+ * addKeyVal: a first value stores the `str_tag` union arm, a repeat
+ * REPLACES it with a two-element string[] wrapped in `arr_tag`, later
+ * repeats push. A NULL sep/eq is "&"/"="; the frontend resolves Node's
+ * falsy rule to the defaults, so an empty sep/eq is an explicitly empty one
+ * (String([]) is '') and never matches. max_keys is Node's rule exactly:
+ * > 0 caps the PAIR count (empty skipped segments count, like Node's
+ * --pairs), anything else (0, negatives, NaN) is unlimited; the frontend
+ * completes the omitted option to 1000. The DEFAULT decoder runs
+ * (scr_qs_parse_into_custom takes a custom one), so '+' means ' ' and
  * segments decode with scr_qs_unescape's semantics only when they carry a
  * full valid %XX triple (Node's encodeCheck).
  * Borrows everything; never throws. */

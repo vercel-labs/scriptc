@@ -28,6 +28,7 @@ test("layouts stay within the layout and key-byte budgets, and dynamic-tier abse
         "scr_json.c",
         "scr_string.c",
         "scr_array.c",
+        "scr_context.c",
         "scr_arena.c",
         "scr_map.c",
         "scr_exception.c",

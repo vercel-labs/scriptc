@@ -7,14 +7,22 @@ import {
   boxSlotCount,
   mentionsSuspension,
 } from "./emitter.js";
-import { type IrFunction, type IrModule, type IrType, isRefCounted, typeKey } from "../../ir/ir.js";
+import {
+  type IrExpr,
+  type IrFunction,
+  type IrModule,
+  type IrStmt,
+  type IrType,
+  isRefCounted,
+  typeKey,
+} from "../../ir/ir.js";
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
 import { planJsGroups } from "../../ir/js-groups.js";
 import { jsImmediates } from "./jsval.js";
 import { textOfPart } from "../../text-parts.js";
 import { BlockBuilder } from "./blocks.js";
 import { emitCoroFrameAlloc, emitCoroFrameFree } from "./alloc.js";
-import { findPrivateSplitLocals } from "./split-loops.js";
+import { findSplitStreams } from "./split-loops.js";
 import {
   conditionalLoopWrites,
   initializerLocalCandidates,
@@ -39,8 +47,9 @@ import { findLocalStackObjects, findReassignedStackObjects } from "./stack-objec
 import { findLocalUnionStorage } from "./local-union-storage.js";
 import { INT32_RANGE, analyzeIntegerRangeFacts } from "../../ir/integer-ranges.js";
 import { beginLoopEntryVersions } from "./loop-entry-versions.js";
-import { findBytesBounds } from "./bytes-bounds.js";
+import { findBytesBounds, hasInvalidNaNGet } from "./bytes-bounds.js";
 import { findInt32Locals } from "./int32-locals.js";
+import { findFloatLocals } from "./float-locals.js";
 import { findIntegerViews } from "./integer-views.js";
 import {
   mangleArgPack,
@@ -63,7 +72,7 @@ import { classEnvironmentIndex } from "./classes.js";
 import { FN_ATTRS, boxNewCall, releaseSym, traceArg, vAdapters } from "./shapes.js";
 import type { LlValue } from "./expr-context.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
-import { f64Lit } from "./common.js";
+import { llvmCommentText, f64Lit } from "./common.js";
 import { RESULT_ENTRY_PREFIX } from "./record-results.js";
 import { emitIntegerClone, emitIntegerDispatcher } from "./integer-clones.js";
 import { beginFunctionLoops, LOOPS } from "./loop-state.js";
@@ -102,10 +111,19 @@ function versionedFunctions(emitter: LlEmitter): Set<string> {
   return names;
 }
 
+/** The hint for a closure body in alwaysInlineClosures. A profile can inline
+ * the hot bodies itself, so a profile-guided build leaves the hint to it;
+ * a small body keeps the forced inline, where the call is cheap and the
+ * profile's absence of indirect-call targets would otherwise lose it. */
+export function closureInlineHint(profileGuided: boolean, ownNodes: number | undefined): boolean {
+  return profileGuided && (ownNodes === undefined || ownNodes >= 64);
+}
+
 export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const B = new BlockBuilder();
   emitter.B = B;
   emitter.currentFunctionName = fn.name;
+  emitter.currentFunctionFile = fn.loc.file;
   emitter.currentUnwindAbi = emitter.unwindAbi.has(fn.name);
   emitter.usesLandingPads = false;
   emitter.aliasScopedVersions = 0;
@@ -181,9 +199,17 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     plainBindings,
     emitter.valueCaptures,
   );
-  emitter.privateSplitLocals = emitter.streamingSplitsEnabled
-    ? findPrivateSplitLocals(fn)
-    : new Map();
+  // A piece local must be the raw string the cursor yields; a union the
+  // module boxes (a library's string-or-undefined Map/Set key) would need a
+  // ScrUnion there, so those loops stay on the eager array.
+  const splitStreams = emitter.streamingSplitsEnabled
+    ? findSplitStreams(fn, (unionId) => emitter.nullableUnions.get(unionId) === null)
+    : null;
+  emitter.privateSplitLocals = splitStreams?.splits ?? new Map();
+  emitter.indexedSplitLoops = splitStreams?.indexed ?? new Map();
+  emitter.indexedSplitPieces = splitStreams?.pieceLocals ?? new Set();
+  emitter.currentSplitPiece = null;
+  emitter.splitLengthSlots.clear();
   emitter.storedSplits.clear();
   emitter.splitSpans.clear();
   emitter.stringSlices.clear();
@@ -340,16 +366,22 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         })
       : new Map();
   const slotFacts = emitter.int32Slots.facts(fn.name);
-  const rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts);
+  let rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts);
+  const bytesBounds =
+    emitter.mod.bytesHeadersMutable === true
+      ? new Set<IrExpr | IrStmt>()
+      : findBytesBounds(numericFn, rangeFacts.ranges);
+  // A read the static proofs cover cannot answer NaN, so its value has the
+  // element's range. The bounds proof reads only index facts, so one more
+  // round feeds those element ranges back in, and two settle it.
+  if (hasInvalidNaNGet(bytesBounds))
+    rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts, undefined, bytesBounds);
   emitter.integerRanges = rangeFacts.ranges;
   emitter.integerLoopRanges = rangeFacts.loopRanges;
   beginLoopEntryVersions(emitter, numericFn, slotFacts, rangeFacts);
   emitter.int32Elements = slotFacts.elements ?? null;
   emitter.integerOrNaNLocals = findIntegerOrNaNLocals(emitter, numericFn);
-  emitter.bytesBounds =
-    emitter.mod.bytesHeadersMutable === true
-      ? new Set()
-      : findBytesBounds(numericFn, emitter.integerRanges);
+  emitter.bytesBounds = bytesBounds;
   emitter.bytesOwned = new Set();
   // Debug builds keep every number local a double for the debugger's
   // variable view. Lazily boxed captured parameters keep their double,
@@ -371,6 +403,19 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       : null;
   emitter.int32Locals = int32Locals?.locals ?? new Map();
   emitter.int32LocalWrites = int32Locals?.values ?? new Set();
+  const floatLocals =
+    emitter.debug === null
+      ? findFloatLocals(
+          fn,
+          new Set([
+            ...emitter.lazyCaptureBoxes.keys(),
+            ...emitter.doubleCopies(fn),
+            ...emitter.int32Locals.keys(),
+          ]),
+        )
+      : null;
+  emitter.floatLocals = floatLocals?.locals ?? new Set();
+  emitter.floatLocalWrites = floatLocals?.values ?? new Set();
   const localizedGlobals = new Set<string>();
   for (const global of initializerLocals) {
     if (!emitter.int32Locals.has(global.id)) continue;
@@ -394,6 +439,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.currentAsyncGenerator = fn.async === true && fn.generator !== undefined;
   emitter.currentBorrowedReturn = emitter.borrowedReturns.has(fn.name);
   emitter.lastUseMoves.clear();
+  emitter.movedSlotBlock.clear();
   emitter.varRefCounts = null;
   emitter.currentFunctionBody = fn.body;
   emitter.inConstructor = emitter.constructorFunctions.has(fn.name);
@@ -464,11 +510,11 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const paramIds = new Set(fn.params.map((p) => p.localId));
   if (emitter.debug === null) {
     for (const id of findIntegerViews(numericFn, emitter.nodeIndex)) {
-      // An i32 slot is its own view.
-      if (emitter.int32Locals.has(id)) continue;
+      // An i32 slot is its own view; a float slot keeps no integer.
+      if (emitter.int32Locals.has(id) || emitter.floatLocals.has(id)) continue;
       const slot = B.slot();
       B.entryAllocas.push(
-        `${slot} = alloca i32 ; integer view ${emitter.numericLocals.get(id)!.name}`,
+        `${slot} = alloca i32 ; integer view ${llvmCommentText(emitter.numericLocals.get(id)!.name)}`,
       );
       emitter.integerViews.set(id, slot);
       // A local of exact integers or NaN also keeps whether it is NaN, so
@@ -476,7 +522,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       if (emitter.integerOrNaNLocals.has(id)) {
         const ordered = B.slot();
         B.entryAllocas.push(
-          `${ordered} = alloca i1 ; ordered view ${emitter.numericLocals.get(id)!.name}`,
+          `${ordered} = alloca i1 ; ordered view ${llvmCommentText(emitter.numericLocals.get(id)!.name)}`,
         );
         emitter.orderedViews.set(id, ordered);
       }
@@ -506,7 +552,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       if (conditional?.has(global.id)) continue;
       const slot = B.slot();
       const value = B.tmp();
-      B.entryAllocas.push(`${slot} = alloca double ; module binding ${global.name}`);
+      B.entryAllocas.push(
+        `${slot} = alloca double ; module binding ${llvmCommentText(global.name)}`,
+      );
       B.line(`${value} = load double, ptr @${mangleGlobal(global.id)}`);
       B.line(`store double ${value}, ptr ${slot}`);
       emitter.privateGlobalSlots.set(global.id, slot);
@@ -524,8 +572,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         ? "ptr"
         : emitter.int32Locals.has(local.id)
           ? "i32"
-          : emitter.llType(local.type);
-    B.entryAllocas.push(`%${mangleLocal(local.id)} = alloca ${slotTy} ; ${local.name}`);
+          : emitter.floatLocals.has(local.id)
+            ? "float"
+            : emitter.llType(local.type);
+    B.entryAllocas.push(
+      `%${mangleLocal(local.id)} = alloca ${slotTy} ; ${llvmCommentText(local.name)}`,
+    );
     emitter.emitDebugLocal(
       local,
       `%${mangleLocal(local.id)}`,
@@ -569,7 +621,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         B.line(`${value} = icmp ne i8 ${stored}, 0`);
       }
       B.line(
-        `store ${emitter.llType(c.type)} ${value}, ptr %${mangleLocal(c.localId)} ; captured value ${c.name}`,
+        `store ${emitter.llType(c.type)} ${value}, ptr %${mangleLocal(c.localId)} ; captured value ${llvmCommentText(c.name)}`,
       );
       return;
     }
@@ -579,10 +631,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     const box = B.tmp();
     B.line(`${caps} = getelementptr inbounds %ScrClosure, ptr %sc_env, i64 1 ; caps`);
     B.line(
-      `${p} = getelementptr inbounds ptr, ptr ${caps}, ${emitter.sizeType} ${index} ; caps[${index}]`,
+      `${p} = getelementptr inbounds ptr, ptr ${caps}, ${emitter.sizeType} ${index} ; caps[${llvmCommentText(index)}]`,
     );
     B.line(`${box} = load ptr, ptr ${p}`);
-    B.line(`store ptr ${box}, ptr %${mangleLocal(c.localId)} ; captured ${c.name}`);
+    B.line(
+      `store ptr ${box}, ptr %${mangleLocal(c.localId)} ; captured ${llvmCommentText(c.name)}`,
+    );
   });
   (fn.classCaptures ?? []).forEach((c) => {
     const self = fn.params[0]!;
@@ -600,7 +654,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     B.line(`${caps} = getelementptr inbounds %ScrClassObj, ptr ${classValue}, i64 1`);
     B.line(`${slot} = getelementptr inbounds ptr, ptr ${caps}, ${emitter.sizeType} ${c.slot}`);
     B.line(`${box} = load ptr, ptr ${slot}`);
-    B.line(`store ptr ${box}, ptr %${mangleLocal(c.localId)} ; class capture ${c.name}`);
+    B.line(
+      `store ptr ${box}, ptr %${mangleLocal(c.localId)} ; class capture ${llvmCommentText(c.name)}`,
+    );
   });
   // Params spill into their slots; the function scope owns refcounted
   // params (callees own their params — callers passed +1). Boxed params
@@ -608,7 +664,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const fnScope: LlScopeEntry[] = [];
   for (const id of emitter.lazyCaptureBoxes.keys()) {
     const cache = B.slot();
-    B.entryAllocas.push(`${cache} = alloca ptr ; lazy box ${emitter.currentLocals.get(id)!.name}`);
+    B.entryAllocas.push(
+      `${cache} = alloca ptr ; lazy box ${llvmCommentText(emitter.currentLocals.get(id)!.name)}`,
+    );
     B.line(`store ptr null, ptr ${cache}`);
     fnScope.push({
       slot: cache,
@@ -631,7 +689,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     const slot = `%${mangleLocal(p.localId)}`;
     if (local.boxed) {
       const box = B.tmp();
-      B.line(`${box} = ${boxNewCall(emitter.shapeHost, p.type)} ; ${p.name} (boxed param)`);
+      B.line(
+        `${box} = ${boxNewCall(emitter.shapeHost, p.type)} ; ${llvmCommentText(p.name)} (boxed param)`,
+      );
       emitter.boxSet(box, p.type, `%p_${mangleLocal(p.localId)}`);
       B.line(`store ptr ${box}, ptr ${slot}`);
       fnScope.push({ slot, type: p.type, boxed: true });
@@ -893,6 +953,27 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   // the function had before the version existed.
   else if (versionedFunctions(emitter).has(fn.name)) attrs = `noinline ${attrs}`;
   if (fn.name.startsWith(RESULT_ENTRY_PREFIX)) attrs = `inlinehint ${attrs}`;
+  // A small closure body is inlined at every direct sibling call: the
+  // address the factory stores keeps the partitioner from following it
+  // otherwise, and the call is the only dispatch a known callee pays.
+  if (
+    !unoptimized &&
+    emitter.debug === null &&
+    !attrs.includes("noinline") &&
+    fn.captures !== undefined &&
+    !fn.async &&
+    !fn.generator &&
+    emitter.alwaysInlineClosures.has(fn.name)
+  ) {
+    if (
+      closureInlineHint(
+        emitter.targetOptions.profileGuided === true,
+        emitter.nodeIndex.nodeCount(fn),
+      )
+    )
+      attrs = `inlinehint ${attrs}`;
+    else attrs = `alwaysinline ${attrs}`;
+  }
   if (unoptimized && attrs === FN_ATTRS) attrs = `noinline optnone ${attrs}`;
   const debug = emitter.debugScope === null ? "" : ` !dbg ${emitter.debugScope}`;
   const symbol = borrowed ? mangleBorrowedFunction(fn.name) : mangleFunction(fn.name);
@@ -903,7 +984,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.declare(`declare i32 @__gcc_personality_v0(...)`);
     emitter.declare(UNWIND_RESUME_DECLARATION);
   }
-  let body = `define internal ${ret} @${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}(${params.join(", ")}) ${attrs}${personality}${debug} { ; ${fn.name}\n${B.render()}\n}`;
+  let body = `define internal ${ret} @${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}(${params.join(", ")}) ${attrs}${personality}${debug} { ; ${llvmCommentText(fn.name)}\n${B.render()}\n}`;
   if (int32Abi) body += "\n" + emitter.emitInt32AbiWrapper(fn, symbol, int32Abi);
   if (emitter.integerClones.members.has(fn.name)) {
     const cloneHost = emitter.integerCloneHost();
@@ -1085,7 +1166,7 @@ export function emitGenScaffolding(emitter: LlEmitter): string[] {
       emitter.declare(`declare ptr @scr_closure_retain_v(ptr)`);
     }
     const sp: string[] = [
-      `define internal ptr @${mangleGenSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; gen spawn ${fn.name}`,
+      `define internal ptr @${mangleGenSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; gen spawn ${llvmCommentText(fn.name)}`,
       `entry:`,
       ...argPackLines,
     ];
@@ -1193,7 +1274,7 @@ export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
       // inside the returned fiber record.
       emitter.declare(`declare ptr @scr_async_spawn_direct(ptr, ptr)`);
       out.push(
-        `define internal ptr @${mangleAsyncDirectSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; direct spawn ${fn.name}`,
+        `define internal ptr @${mangleAsyncDirectSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; direct spawn ${llvmCommentText(fn.name)}`,
         `entry:`,
         ...argPackLines,
         `  %f = call ptr @scr_async_spawn_direct(ptr @${mangleTrampoline(fn.name)}, ptr %ap)`,
@@ -1258,7 +1339,7 @@ export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
       emitter.declare(`declare ptr @scr_closure_retain_v(ptr)`);
     }
     const sp: string[] = [
-      `define internal ptr @${mangleAsyncSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; spawn ${fn.name}`,
+      `define internal ptr @${mangleAsyncSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; spawn ${llvmCommentText(fn.name)}`,
       `entry:`,
       ...(cache !== null
         ? [
@@ -1360,8 +1441,8 @@ export function emitAsyncAwaitCall(
   };
   const retLine = (v: string): string => (retTy === "void" ? `  ret void` : `  ret ${retTy} ${v}`);
   const head = adopt
-    ? `define internal ${retTy} @${mangleAsyncAdoptCall(fn.name)}(${params.join(", ")}) ${FN_ATTRS} { ; adopt ${fn.name}`
-    : `define internal ${retTy} @${mangleAsyncAwaitCall(fn.name)}(${params.join(", ")}) ${FN_ATTRS} { ; await ${fn.name}`;
+    ? `define internal ${retTy} @${mangleAsyncAdoptCall(fn.name)}(${params.join(", ")}) ${FN_ATTRS} { ; adopt ${llvmCommentText(fn.name)}`
+    : `define internal ${retTy} @${mangleAsyncAwaitCall(fn.name)}(${params.join(", ")}) ${FN_ATTRS} { ; await ${llvmCommentText(fn.name)}`;
   const args = params.join(", ");
   if (adopt && argPackLines !== null) {
     // A body that may suspend settles later than the adoption's then job
@@ -1537,7 +1618,9 @@ export function emitArgPackAndTrampolinePrologue(
   const pack = mangleArgPack(fn.name);
   const lifted = fn.captures !== undefined;
   const fieldTys = [...(lifted ? ["ptr"] : []), ...fn.params.map((p) => emitter.llType(p.type))];
-  const definitions = [`%${pack} = type { ${fieldTys.join(", ") || "i8"} } ; ${fn.name} args`];
+  const definitions = [
+    `%${pack} = type { ${fieldTys.join(", ") || "i8"} } ; ${llvmCommentText(fn.name)} args`,
+  ];
   const sizeOf = `ptrtoint (ptr getelementptr (%${pack}, ptr null, i32 1) to ${emitter.sizeType})`;
 
   // Async argument packs live from the spawn to the trampoline's first

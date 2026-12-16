@@ -95,7 +95,7 @@
       "name": "logical operators on mixed operand types",
       "status": "unsupported",
       "code": "SC1042",
-      "note": "give both operands the same type (number, string, or boolean)"
+      "note": "a left operand the checker proves truthy or falsy compiles (the pair answers the operand JS picks); a result with no representable type — a `never` operand or an unmappable union — still stops here"
     },
     {
       "id": "diagnostic.sc1043",
@@ -1311,9 +1311,9 @@
     {
       "id": "node-builtin.fs.callbacks",
       "kind": "node-builtin",
-      "name": "fs error-first callbacks",
+      "name": "fs callbacks and function values",
       "status": "static",
-      "note": "native filesystem callbacks, including stored platform adapter functions"
+      "note": "native filesystem callbacks and stored function values (statSync, lstatSync, readFileSync, writeFileSync, readdirSync, openSync, existsSync, rmSync, mkdirSync and mkdtempSync), including stored platform adapter functions"
     },
     {
       "id": "node-builtin.fs.chmodSync",
@@ -1840,22 +1840,6 @@
       "name": "http2",
       "status": "static",
       "note": "recognized module (bare and node:-prefixed specifiers)"
-    },
-    {
-      "id": "node-builtin.http2.connect",
-      "kind": "node-builtin",
-      "name": "http2.connect",
-      "status": "unsupported",
-      "code": "SC2020",
-      "note": "HTTP/2 client sessions have no lowering — the lowered http2 surface is the SERVER side: createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 only (ALPN never offers h2 — h2-capable clients negotiate down); an HTTP/1.1 client is https.request"
-    },
-    {
-      "id": "node-builtin.http2.createServer",
-      "kind": "node-builtin",
-      "name": "http2.createServer",
-      "status": "unsupported",
-      "code": "SC2020",
-      "note": "cleartext (h2c) servers have no lowering — the lowered http2 surface is createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 over TLS (plain HTTP/1.1 is http.createServer)"
     },
     {
       "id": "node-builtin.https",
@@ -3164,14 +3148,6 @@
       "name": "tls.DEFAULT_MIN_VERSION",
       "status": "static",
       "note": "constant value read"
-    },
-    {
-      "id": "node-builtin.tls.connect",
-      "kind": "node-builtin",
-      "name": "tls.connect",
-      "status": "unsupported",
-      "code": "SC2020",
-      "note": "the lowered TLS client is https.request({ hostname, port, path, method, ca?, rejectUnauthorized? }); raw tls.connect sockets have no lowering yet"
     },
     {
       "id": "node-builtin.tls.createSecureContext",
@@ -5024,7 +5000,7 @@
       "kind": "stdlib",
       "name": "Atomics",
       "status": "static",
-      "note": "8-, 16- and 32-bit integer operations, plus Int32Array wait and notify"
+      "note": "8-, 16- and 32-bit integer operations, plus Int32Array wait, waitAsync and notify"
     },
     {
       "id": "stdlib.blob",

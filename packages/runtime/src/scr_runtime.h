@@ -41,6 +41,8 @@
 #include "scr_events_emitter.h"
 #include "scr_stream.h"
 #include "scr_exception.h"
+/* Captured stack frames for producer entry wrappers (scr_traceback.c). */
+#include "scr_traceback.h"
 #include "scr_lib.h"
 #include "scr_dc.h"
 #include "scr_child.h"
@@ -60,6 +62,7 @@
 #include "scr_json.h"
 #include "scr_record_source_get.h"
 #include "scr_event_target.h"
+#include "scr_urlpattern.h"
 #include "scr_websocket.h"
 #include "scr_blob.h"
 #include "scr_object.h"
@@ -73,6 +76,9 @@
 #include "scr_readline.h"
 #include "scr_generator.h"
 #include "scr_number.h"
+/* Decimal digit forms for float formatting (scr_float_digits.c), linked only
+ * by a program that formats floats through them. */
+#include "scr_float_digits.h"
 #include "scr_bytes.h"
 #include "scr_inspect.h"
 #include "scr_zlib.h"

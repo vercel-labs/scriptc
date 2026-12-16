@@ -3,6 +3,7 @@ import {
   toolchainEnvironmentFingerprint,
 } from "../toolchain-environment.js";
 import { isMobileTarget } from "../target-platform.js";
+import { clangOptimizationFlag } from "../optimization.js";
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
@@ -203,6 +204,10 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.genReceiver === true, "scr_gen_receiver.c"),
   // The kept-source read a record width copy emits (scr_record_source_get.c).
   unit((u) => u.opts.recordSourceGet === true, "scr_record_source_get.c"),
+  // Captured stack frames (scr_traceback.c).
+  unit((u) => u.opts.tracebacks === true, "scr_traceback.c"),
+  // Decimal digit forms for float formatting (scr_float_digits.c).
+  unit((u) => u.opts.floatDigits === true, "scr_float_digits.c"),
   // The join of an array of strings (scr_arr_join_str.c).
   unit((u) => u.opts.arrJoinStr === true, "scr_arr_join_str.c"),
   unit((u) => u.opts.copying, "scr_copying.c"),
@@ -531,6 +536,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.conversionTrace === true, "scr_conversion_trace.c"),
   // for await over checked-dynamic values.
   unit((u) => u.opts.dynForAwait === true, "scr_dyn_for_await.c"),
+  // for-of over checked-dynamic arrays stepped by index.
+  unit((u) => u.opts.dynArrayIter === true, "scr_dyn_array_iter.c"),
   // The keyed collections' prototype objects, member values, their
   // constructors' adder lookup and the ES2025 Set compositions.
   unit((u) => u.opts.dynCollections === true, "scr_dyn_collections.c"),
@@ -610,6 +617,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unitArgs((u) => (u.tlsCa && targetPlatform(u.driver) === "win32" ? ["-lcrypt32"] : [])),
   // Fetch uses the native network, TLS, and HTTP runtime.
   unit((u) => u.nativeFetch, "scr_fetch.c"),
+  unit((u) => u.opts.urlPattern === true, "scr_urlpattern.c"),
   unit((u) => u.opts.webSocket === true, "scr_websocket.c"),
   unit(
     (u) => u.opts.nodeIsland === true,
@@ -748,6 +756,13 @@ const RUNTIME_DEFINES: readonly {
   // resume(), isPaused(), readableFlowing).
   { define: "SCR_CHILD_STREAM_FLOW", when: (opts) => opts.childStreamFlow },
   { define: "SCR_NODE_ISLANDS", when: (opts) => opts.nodeIsland },
+  // scr_async.c binds the wasm unit's per-stack execution state on every
+  // change of the current fiber; only a program that compiles WebAssembly
+  // has any such state to bind.
+  { define: "SCR_WASM_FIBER_STATE", when: (opts) => opts.wasm === true },
+  // scr_wasm.c's stack-switching half: WebAssembly.Suspending, promising and
+  // SuspendError. Every other Wasm program keeps the default build.
+  { define: "SCR_WASM_JSPI", when: (opts) => opts.wasmJspi === true },
   // scr_node_island.c's bootstrap carries the stdio accessor and calls
   // scr_node_island_stdio.c when Node has started.
   { define: "SCR_NODE_ISLAND_STDIO", when: (opts) => opts.nodeIsland && opts.stdioObject },
@@ -1225,7 +1240,7 @@ export async function compileCInternal(
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
       ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
     "-fno-math-errno",
@@ -1310,7 +1325,7 @@ export async function compileCInternal(
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
       ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
     "-fno-math-errno",
@@ -1958,8 +1973,14 @@ export async function compileCInternal(
         // failed shard stops the others from taking more work.
         let nextShard = 0;
         let failed = false;
+        // A sanitized shard is a debug-instrumented partition of a large
+        // module and peaks higher than a plain one; four at a time keeps a
+        // 16 GB runner out of swap. Plain shards keep one per core.
+        const shardLanes = sanitize
+          ? Math.min(entries.length, 4, availableParallelism())
+          : Math.min(entries.length, 8, availableParallelism());
         await Promise.all(
-          Array.from({ length: Math.min(entries.length, 8, availableParallelism()) }, async () => {
+          Array.from({ length: shardLanes }, async () => {
             while (!failed && nextShard < entries.length) {
               const entry = entries[nextShard++]!;
               await writeFile(entry.sourcePath, entry.source());

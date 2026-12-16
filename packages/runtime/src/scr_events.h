@@ -34,6 +34,15 @@
  * loop alive, like Node's flowing stdin. */
 typedef struct ScrBytes ScrBytes; /* full definition below (C11 repeat) */
 void scr_events_install(void);
+/* process.listeners/listenerCount/removeAllListeners for the signal, 'exit'
+ * and 'beforeExit' registries. scr_async_dyn.c's dispatcher composes these
+ * with the rejection, exception and warning families; every introspection
+ * program links both units. The no-argument removal form clears every
+ * family. */
+ScrDyn *scr_process_events_listeners(ScrStr *name);
+double scr_process_events_listener_count(ScrStr *name);
+void scr_process_events_remove_all(ScrStr *name);
+void scr_process_events_remove_everything(void);
 void scr_signal_on(ScrStr *name, ScrDyn *cb, bool once);
 void scr_signal_prepend(ScrStr *name, ScrDyn *cb);
 void scr_signal_off(ScrStr *name, ScrDyn *cb);
@@ -72,6 +81,11 @@ void scr_stdin_on_data(ScrClosure *cb, void (*fn)(ScrClosure *, ScrBytes *), boo
  * stdin's setEncoding decoder; with no encoding set, a delivery throws
  * the setEncoding-state TypeError instead (Node would pass a Buffer). */
 void scr_stdin_on_data_str(ScrClosure *cb, void (*fn)(ScrClosure *, ScrStr *), bool once);
+/* A 'data' listener whose chunk is a checked-dynamic value (moves cb):
+ * bytes arrive through fn and, once setEncoding ran, decoded strings
+ * through str_fn; each adapter boxes what it receives. */
+void scr_stdin_on_data_dyn(ScrClosure *cb, void (*fn)(ScrClosure *, ScrBytes *),
+                           void (*str_fn)(ScrClosure *, ScrStr *), bool once);
 /* process.stdin.setEncoding: the canonical encoding (borrowed). */
 void scr_stdin_set_encoding(ScrStr *enc);
 void scr_stdin_data_thunk_str(ScrClosure *cb, ScrStr *text);

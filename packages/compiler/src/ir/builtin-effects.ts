@@ -265,6 +265,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "atomics.opDyn",
   "atomics.waitDyn",
   "atomics.notifyDyn",
+  "atomics.waitAsync",
+  "atomics.waitAsyncDyn",
   // The typed-array builtins' detached-receiver guard (t262-dc2): Node's
   // TypeError, raised at the entry of sort/toSorted and the iterator
   // factories. Emitted only under the mutableBuffers fact, but the check
@@ -332,6 +334,12 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "fetch.headersGet",
   "fetch.headersHas",
   "fetch.headersForEach",
+  "fetch.headersGetStr",
+  "fetch.headersHasStr",
+  "fetch.headersSetStr",
+  "fetch.headersAppendStr",
+  "fetch.headersDeleteStr",
+  "fetch.headersForEachTyped",
   // Response.blob() is a body collector like the siblings above: a receiver
   // that is not a fetch response throws "Illegal invocation" before its
   // promise exists.
@@ -395,6 +403,9 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.moduleExports",
   "wasm.moduleCustomSections",
   "wasm.valueOf",
+  "wasm.suspendingNew",
+  "wasm.promising",
+  "wasm.notConstructor",
   "events.addAbortListener",
   "fetch.streamNew",
   "fetch.streamFrom",
@@ -504,6 +515,10 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "process.onSignal",
   "process.offSignal",
   "process.prependSignal",
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.onBeforeExit",
   "process.offBeforeExit",
   "process.prependBeforeExit",
@@ -1001,6 +1016,8 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "perf.histoRecordCorrected",
   // add/subtract reject a non-RecordableHistogram argument.
   "perf.histoAdd",
+  // new URLPattern: a bad pattern or regexp throws catchably.
+  "urlpattern.new",
   "perf.histoSubtract",
   // The comparisons reject an `other` that is not a Histogram with Node's
   // ERR_INVALID_ARG_TYPE.
@@ -1029,6 +1046,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // The unguarded h2-only stream call: always throws Node's TypeError.
   "http2.streamUndefCall",
   "http.reqH2StreamOrThrow",
+  "http.resH2StreamOrThrow",
   // A read of a declare-d const nothing defines: always throws Node's
   // catchable ReferenceError.
   "global.undefRead",
@@ -1090,6 +1108,12 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "dyn.bitwise",
   "dyn.proxyNew",
   "dyn.classBasePrototype",
+  // A class's materialized prototype: a non-constructor value throws the
+  // type error, and a prototype its class statement never made throws.
+  "dyn.classPrototypeData",
+  // Reading a stream hook answers an own or option hook and delivers the
+  // runtime's pending error (the emitter arm calls emitPendingCheck).
+  "stream.hookGetOr",
   "dyn.classInherit",
   "dyn.classSuper",
   // Promise.<s>.call(C, …) validates its `this` and runs C's constructor and
@@ -1194,6 +1218,9 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "date.checkedValue",
   "util.parseArgs",
   "util.getCallSites",
+  // A stack read: the call site must record the frame's position before the
+  // capture runs (the same treatment as util.getCallSites).
+  "traceback.capture",
   "util.parseEnv",
   "util.getSystemErrorName",
   "util.getSystemErrorMessage",
@@ -1337,6 +1364,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "regex.callChecked",
   "regex.replaceCallback",
   "dyn.keySet",
+  "dyn.arrayLengthSet",
   "dyn.fnOwnSet",
   "dyn.keySetComputed",
   "process.builtinId",
@@ -1369,6 +1397,8 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.asyncIteratorOpen",
   "dyn.iteratorResult",
   "dyn.iteratorStep",
+  // An array hole reads through the prototype, whose getter can throw.
+  "dyn.arrayIterAt",
   "dyn.mapSeedEntries",
   "dyn.mapSeedEntry",
   "dyn.freeze",
@@ -1404,6 +1434,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.bagGet",
   "dyn.bagSet",
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   // The same operations for a descriptor built by an expression; they throw
   // the same TypeErrors, and a getter on the descriptor can throw.
   "dyn.definePropsShapes",

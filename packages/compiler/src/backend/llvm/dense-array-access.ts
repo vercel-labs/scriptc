@@ -360,7 +360,7 @@ export function emitDenseSlotUnlink(
   B.condBr(same, swap, done);
   B.startBlock(swap);
   B.line(`store ptr ${placeholder}, ptr ${valuePtr}${host.fieldAliasAttachment(valuePtr)}`);
-  host.releaseHeap(current, element);
+  host.releaseArrayElem(array, current, element);
   B.br(done);
   B.startBlock(done);
 }
@@ -695,7 +695,7 @@ export function emitDenseArraySet(
       );
     }
     storeValue(filledValuePtr);
-    if (filledOld) host.releaseHeap(filledOld, element);
+    if (filledOld) host.releaseArrayElem(array, filledOld, element);
     B.br(join);
     B.startBlock(slow);
     call(" cold");
@@ -793,7 +793,7 @@ export function emitDenseArraySet(
     const releaseLabel = B.newLabel("arr.set.release");
     B.condBr(hadValue, releaseLabel, join);
     B.startBlock(releaseLabel);
-    host.releaseHeap(old, element);
+    host.releaseArrayElem(array, old, element);
   }
   B.br(join);
   // Below the bound the slot holds a present value: replace it, leaving
@@ -808,7 +808,7 @@ export function emitDenseArraySet(
     );
   }
   storeValue(filledValuePtr);
-  if (filledOld) host.releaseHeap(filledOld, element);
+  if (filledOld) host.releaseArrayElem(array, filledOld, element);
   B.br(join);
   B.startBlock(slow);
   call(" cold");

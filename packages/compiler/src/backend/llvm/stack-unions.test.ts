@@ -277,13 +277,17 @@ test("a shared argument expression gets a stack box only at a projection-only po
   fn.body = [effect(narrow(ref("value"), record)), ret(ref("saved"))];
   const argument = wrap(fresh());
   mod.functions[0]!.body.push(effect(call("read", [argument, argument], optional)));
-  const ir = emit(mod),
-    main = body(ir, "sc_f_main");
+  const ir = emit(mod);
+  const main = body(ir, "sc_f_main");
   expect(main.match(/call ptr @scr_union_new_ref/g)).toHaveLength(1);
   expect(main.match(/alloca %ScrUnion/g)).toHaveLength(1);
-  expect(body(ir, "sc_bf_read")).toContain("@scr_union_retain_v");
+  // `saved` is returned, so it takes the owned convention: the body hands
+  // the reference back without retaining, and the all-owned entry releases
+  // only the borrowed stack-box argument.
+  expect(body(ir, "sc_bf_read")).not.toContain("@scr_union_retain_v");
   expect(body(ir, "sc_bf_read")).not.toContain("@scr_union_release");
-  expect(body(ir, "sc_f_read")).toContain("@scr_union_release(ptr %p1)");
+  expect(body(ir, "sc_f_read")).toContain("@scr_union_release(ptr %p0)");
+  expect(body(ir, "sc_f_read")).not.toContain("@scr_union_release(ptr %p1)");
 });
 
 test("mutable caller bindings take owned snapshots before later arguments", () => {

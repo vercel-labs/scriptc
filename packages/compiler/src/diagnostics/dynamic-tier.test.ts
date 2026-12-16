@@ -33,6 +33,52 @@ describe("SC6101 names the function, its location and the untyped construct", ()
     ]);
   });
 
+  test("a loop-hot function whose construct is not a loop says it runs in a loop", () => {
+    const value = diag([
+      {
+        name: "read",
+        where: "app.ts:5",
+        loc,
+        hot: "loop",
+        cause: { kind: "any", name: "obj" },
+        construct: { kind: "property", type: "any" },
+      },
+      {
+        name: "invoke",
+        where: "app.ts:7",
+        loc,
+        hot: "loop",
+        cause: { kind: "any", name: "fn" },
+        construct: { kind: "call", type: "any" },
+      },
+    ]);
+    expect(value.message.split("\n")).toEqual([
+      "2 functions that likely run often use untyped values, which runs slower than typed code:",
+      "  read (app.ts:5): a property read on `any`, because `obj` is `any`, in a loop",
+      "  invoke (app.ts:7): a call of `any`, because `fn` is `any`, in a loop",
+    ]);
+  });
+
+  test("a loop construct does not repeat the hot reason", () => {
+    for (const construct of [
+      { kind: "for-of", type: "any" },
+      { kind: "for", type: "any" },
+      { kind: "while", type: "any" },
+    ] as const) {
+      const value = diag([
+        {
+          name: "scan",
+          where: "app.ts:8",
+          loc,
+          hot: "loop",
+          cause: { kind: "any", name: "xs" },
+          construct,
+        },
+      ]);
+      expect(value.message).not.toContain("in a loop");
+    }
+  });
+
   test("a called-in-loop function keeps its hot reason after the construct", () => {
     const value = diag([
       {
@@ -65,7 +111,7 @@ describe("SC6101 names the function, its location and the untyped construct", ()
     );
   });
 
-  test("the build warning prints one summary line; the message names every function", () => {
+  test("the build warning prints every named function, not just the count", () => {
     const value = diag([
       {
         name: "total",
@@ -83,11 +129,10 @@ describe("SC6101 names the function, its location and the untyped construct", ()
         cause: { kind: "any", name: "payload" },
       },
     ]);
-    expect(value.message).toContain("  total (app.ts:4): a for…of loop over `unknown[]`");
-    expect(value.message).toContain("  emit (app.ts:9): `payload` is `any`, recursive");
     const text = renderPerformanceWarnings([value]);
     expect(text).toContain("warning SC6101: 2 functions that likely run often use untyped values");
-    expect(text).not.toContain("  total (app.ts:4)");
+    expect(text).toContain("  total (app.ts:4): a for…of loop over `unknown[]`");
+    expect(text).toContain("  emit (app.ts:9): `payload` is `any`, recursive");
     expect(text).toContain("The program compiled.");
   });
 });

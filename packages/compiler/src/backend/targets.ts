@@ -280,6 +280,20 @@ const X64_COFF_LAYOUT =
   "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
 const WASI_LAYOUT = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
 
+/** The data layout of an LLVM target triple's target, for a build naming a
+ * triple this host has no NativeTargetSpec for: the module header must name
+ * the alignments its emission used. */
+export function dataLayoutForTriple(triple: string): string | undefined {
+  const value = triple.toLowerCase();
+  const arm = value.startsWith("aarch64") || value.startsWith("arm64");
+  if (value.includes("apple")) return arm ? ARM64_DARWIN_LAYOUT : X64_DARWIN_LAYOUT;
+  if (value.includes("windows")) return X64_COFF_LAYOUT;
+  if (value.includes("wasi")) return WASI_LAYOUT;
+  if (value.includes("linux"))
+    return arm ? ARM64_ELF_LAYOUT : value.includes("musl") ? X64_ELF_LAYOUT : X64_ELF_LAYOUT;
+  return undefined;
+}
+
 const DARWIN_ARM64_HELPER: NativeHelperSpec = {
   packageName: "@scriptc/llvm-darwin-arm64",
   defaultTarget: "arm64-apple-macosx14.0.0",
@@ -683,6 +697,11 @@ function requestedTarget(
   hostPlatform: NodeJS.Platform,
 ): NativeTargetSpec | null {
   if (raw === "") return host;
+  // GNU libc triples may name the minimum glibc version, in either the
+  // short or the `unknown` spelling: `x86_64-linux-gnu`, `x86_64-linux-gnu.2.31`,
+  // `x86_64-unknown-linux-gnu.2.36`. The floor carries into the link triple.
+  const gnu = /^(x86_64|aarch64)-(?:unknown-)?linux-gnu(?:\.\d+\.\d+)?$/.exec(raw);
+  if (gnu) return gnu[1] === "x86_64" ? LINUX_X64_GNU_TARGET : LINUX_ARM64_GNU_TARGET;
   switch (raw) {
     case "arm64-apple-macosx14.0.0":
     case "aarch64-macos":
@@ -691,16 +710,6 @@ function requestedTarget(
     case "x86_64-apple-macos":
     case "x86_64-macos":
       return MACOS_X64_TARGET;
-    case "x86_64-unknown-linux-gnu":
-    case "x86_64-linux-gnu":
-    case "x86_64-linux-gnu.2.34":
-    case "x86_64-linux-gnu.2.36":
-      return LINUX_X64_GNU_TARGET;
-    case "aarch64-unknown-linux-gnu":
-    case "aarch64-linux-gnu":
-    case "aarch64-linux-gnu.2.34":
-    case "aarch64-linux-gnu.2.36":
-      return LINUX_ARM64_GNU_TARGET;
     case "x86_64-unknown-linux-musl":
     case "x86_64-linux-musl":
       return LINUX_X64_MUSL_TARGET;
@@ -732,18 +741,22 @@ export function selectNativeTarget(
 ): NativeTargetSpec | null {
   const target = requestedTarget(raw, host, hostPlatform as NodeJS.Platform);
   if (target === null) return null;
+  // A GNU triple may name its minimum glibc version; the link triple carries
+  // that exact floor in zig's spelling. Zig rejects a vendor component in a
+  // versioned GNU triple (`x86_64-unknown-linux-gnu.2.31` fails with
+  // UnknownOperatingSystem), so the vendor is dropped. Without a floor,
+  // cross links keep the default floor.
+  const gnuFloor = /-gnu\.(\d+\.\d+)$/.exec(raw)?.[1];
   if (
     target.platform === "linux" &&
     target.name !== "android-arm64" &&
-    (target.name !== host.name || raw.endsWith("-gnu.2.34") || raw.endsWith("-gnu.2.36"))
+    (target.name !== host.name || gnuFloor !== undefined)
   ) {
     return {
       ...target,
       defaultLinker: "zig",
       defaultLinkerArgs: ["cc"],
-      linkerTargetTriple: raw.endsWith("-gnu.2.36")
-        ? raw
-        : `${target.architecture === "x64" ? "x86_64" : "aarch64"}-linux-${target.name.endsWith("musl") ? "musl" : "gnu.2.34"}`,
+      linkerTargetTriple: `${target.architecture === "x64" ? "x86_64" : "aarch64"}-linux-${target.name.endsWith("musl") ? "musl" : `gnu.${gnuFloor ?? "2.34"}`}`,
     };
   }
   if (target.platform === "darwin" && hostPlatform !== "darwin") {

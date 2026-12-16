@@ -39,6 +39,7 @@ import { fileHandleSignatures } from "./builtin-signatures/fileHandle.js";
 import { finalizationRegistrySignatures } from "./builtin-signatures/finalizationRegistry.js";
 import { fsSignatures } from "./builtin-signatures/fs.js";
 import { fspSignatures } from "./builtin-signatures/fsp.js";
+import { genSignatures } from "./builtin-signatures/gen.js";
 import { globalSignatures } from "./builtin-signatures/global.js";
 import { handleSignatures } from "./builtin-signatures/handle.js";
 import { httpSignatures } from "./builtin-signatures/http.js";
@@ -95,8 +96,10 @@ import { timersSignatures } from "./builtin-signatures/timers.js";
 import { tlsSignatures } from "./builtin-signatures/tls.js";
 import { tlscaSignatures } from "./builtin-signatures/tlsca.js";
 import { tpSignatures } from "./builtin-signatures/tp.js";
+import { tracebackSignatures } from "./builtin-signatures/traceback.js";
 import { transformSignatures } from "./builtin-signatures/transform.js";
 import { urlSignatures } from "./builtin-signatures/url.js";
+import { urlpatternSignatures } from "./builtin-signatures/urlpattern.js";
 import { utilSignatures } from "./builtin-signatures/util.js";
 import { wasmSignatures } from "./builtin-signatures/wasm.js";
 import { watchEventsSignatures } from "./builtin-signatures/watchEvents.js";
@@ -164,6 +167,7 @@ function buildLibFnSignatures() {
     ...finalizationRegistrySignatures,
     ...fsSignatures,
     ...fspSignatures,
+    ...genSignatures,
     ...globalSignatures,
     ...handleSignatures,
     ...httpSignatures,
@@ -220,8 +224,10 @@ function buildLibFnSignatures() {
     ...tlsSignatures,
     ...tlscaSignatures,
     ...tpSignatures,
+    ...tracebackSignatures,
     ...transformSignatures,
     ...urlSignatures,
+    ...urlpatternSignatures,
     ...utilSignatures,
     ...wasmSignatures,
     ...watchEventsSignatures,

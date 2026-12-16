@@ -18,13 +18,18 @@
   "files": [
     "dist"
   ],
+  "bin": {
+    "scriptc-darwin-x64": "dist/bin/scriptc",
+    "scriptc-tsc-darwin-x64": "dist/lib/typescript/lib/tsc",
+    "scriptc-tsc-ts-darwin-x64": "dist/lib/tsc-ts/lib/tsc-ts"
+  },
   "dependencies": {
     "@scriptc/llvm-darwin-x64": "workspace:*",
     "@scriptc/runtime-darwin-x64": "workspace:*"
   },
   "scripts": {
     "build": "node -e \"\"",
-    "build:native": "node --max-old-space-size=8192 --import tsx ../../scripts/build-native-cli.mts dist --platform-packages",
+    "build:native": "node --max-old-space-size=10240 --import tsx ../../scripts/build-native-cli.mts dist --platform-packages",
     "prepack": "node ../../scripts/verify-native-cli.mjs ."
   },
   "publishConfig": {

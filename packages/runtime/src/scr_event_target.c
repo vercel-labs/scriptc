@@ -92,8 +92,9 @@ struct ScrEtHook {
   size_t rc;
   ScrEventTargetCore *target; /* weak */
   ScrEtHook *target_next;     /* the target's hook registry */
-  ScrDyn *type;     /* +1, converted when the hook fires (Node's order) */
-  ScrDyn *listener; /* +1 */
+  ScrStr *type;      /* +1 once registered; the name the hook removes */
+  ScrDyn *raw_type;  /* +1 until registration; Node's hook closes over `type` */
+  ScrDyn *listener;  /* +1 */
   bool capture;
 };
 
@@ -250,7 +251,8 @@ static void scr_et_hook_release(void *ctx) {
       }
     }
   }
-  scr_dyn_release(h->type);
+  if (h->type) scr_str_release(h->type);
+  scr_dyn_release(h->raw_type);
   scr_dyn_release(h->listener);
   free(h);
 }
@@ -258,17 +260,30 @@ static void scr_et_hook_release(void *ctx) {
 static void scr_et_remove_matching(ScrEventTargetCore *core, const ScrStr *type,
                                    const ScrDyn *listener, bool capture);
 static int scr_et_listener_check(const ScrDyn *listener);
+static bool scr_et_symbol_type_fail(const ScrDyn *type);
 static void scr_et_report(ScrCaught *caught);
 
 static void scr_et_hook_fire(void *ctx, ScrDyn *self, ScrDyn *event) {
   (void)self;
   (void)event;
   ScrEtHook *h = ctx;
-  if (!h->target || scr_et_listener_check(h->listener) <= 0) {
+  if (!h->target) return;
+  if (h->type) {
+    scr_et_remove_matching(h->target, h->type, h->listener, h->capture);
+    return;
+  }
+  /* A refused registration never converted its type, so the hook still
+   * calls removeEventListener with the original arguments (Node's closure
+   * reads the parameter after the failed conversion). */
+  if (scr_et_listener_check(h->listener) <= 0) {
     if (scr_exc_pending()) scr_et_report(scr_exc_take());
     return;
   }
-  ScrStr *type = scr_dyn_string_coerce_js(h->type);
+  if (scr_et_symbol_type_fail(h->raw_type)) {
+    scr_et_report(scr_exc_take());
+    return;
+  }
+  ScrStr *type = scr_dyn_string_coerce_js(h->raw_type);
   if (!type) {
     scr_et_report(scr_exc_take());
     return;
@@ -555,10 +570,11 @@ static ScrDyn *scr_et_add_listener_core(ScrEventTargetCore *core, ScrDyn *const 
   }
   ScrEtOptions opts;
   if (!scr_et_read_options(argc > 2 ? args[2] : NULL, &opts)) return NULL;
+  ScrEventTargetCore *signal_core = NULL;
+  ScrEtHook *hook = NULL;
   if (opts.signal) {
     bool aborted = false;
-    ScrEventTargetCore *signal_core =
-        scr_et_signal_core_fn ? scr_et_signal_core_fn(opts.signal, &aborted) : NULL;
+    signal_core = scr_et_signal_core_fn ? scr_et_signal_core_fn(opts.signal, &aborted) : NULL;
     if (!signal_core) {
       scr_dyn_prop_type_fail("options.signal", "an instance of AbortSignal", opts.signal);
       scr_dyn_release(opts.signal);
@@ -566,14 +582,16 @@ static ScrDyn *scr_et_add_listener_core(ScrEventTargetCore *core, ScrDyn *const 
     }
     scr_dyn_release(opts.signal);
     if (aborted) return scr_dyn_retain(scr_dyn_undefined());
-    ScrEtHook *h = scr_et_calloc(sizeof *h);
-    h->rc = 1;
-    h->type = scr_dyn_retain(args[0]);
-    h->listener = scr_dyn_retain(args[1]);
-    h->capture = opts.capture;
-    h->target = core;
-    h->target_next = core->hooks;
-    core->hooks = h;
+    /* Node registers the hook before it validates the listener or converts
+     * the type; its closure reads `type` once the registration succeeds. */
+    hook = scr_et_calloc(sizeof *hook);
+    hook->rc = 1;
+    hook->raw_type = scr_dyn_retain(args[0]);
+    hook->listener = scr_dyn_retain(args[1]);
+    hook->capture = opts.capture;
+    hook->target = core;
+    hook->target_next = core->hooks;
+    core->hooks = hook;
     ScrStr *abort = scr_str_new("abort", 5);
     bool duplicate;
     ScrEtListener *l =
@@ -581,26 +599,50 @@ static ScrDyn *scr_et_add_listener_core(ScrEventTargetCore *core, ScrDyn *const 
     scr_str_release(abort);
     l->native = scr_et_hook_fire;
     l->native_kind = SCR_ET_VALUE_HOOK;
-    l->ctx = h; /* the creation reference moves in */
+    l->ctx = hook; /* the creation reference moves in */
     l->ctx_release = scr_et_hook_release;
+    /* The type conversion below runs user code, and the signal can abort
+     * during it: that dispatch consumes the once listener and drops the
+     * hook's creation reference before registration publishes the converted
+     * type. Hold a registration reference until then, released on every
+     * exit. */
+    hook->rc++;
   }
   int valid = scr_et_listener_check(args[1]);
-  if (valid < 0) return NULL;
+  if (valid < 0) {
+    if (hook) scr_et_hook_release(hook);
+    return NULL;
+  }
   if (valid == 0) {
     char message[96];
     snprintf(message, sizeof message, "addEventListener called with %s which has no effect.",
              args[1]->kind == SCR_DYN_NULL ? "null" : "undefined");
     scr_et_warn("AddEventListenerArgumentTypeWarning", message);
+    if (hook) scr_et_hook_release(hook);
     return scr_dyn_retain(scr_dyn_undefined());
   }
-  if (scr_et_symbol_type_fail(args[0])) return NULL;
+  if (scr_et_symbol_type_fail(args[0])) {
+    if (hook) scr_et_hook_release(hook);
+    return NULL;
+  }
   ScrStr *type = scr_dyn_string_coerce_js(args[0]);
-  if (!type) return NULL;
+  if (!type) {
+    if (hook) scr_et_hook_release(hook);
+    return NULL;
+  }
   unsigned flags = (opts.once ? SCR_ET_ONCE : 0) | (opts.capture ? SCR_ET_CAPTURE : 0) |
                    (opts.passive ? SCR_ET_PASSIVE : 0);
   bool duplicate;
   ScrEtListener *l = scr_et_append(core, type, args[1], flags, &duplicate);
   if (l) scr_et_new_listener(core, l->root);
+  if (hook) {
+    /* The registration reused this conversion: the hook removes the exact
+     * name it was added under without converting again. */
+    hook->type = scr_str_retain(type);
+    scr_dyn_release(hook->raw_type);
+    hook->raw_type = NULL;
+    scr_et_hook_release(hook);
+  }
   if (type_out) *type_out = type;
   else scr_str_release(type);
   return scr_dyn_retain(scr_dyn_undefined());
@@ -1027,6 +1069,7 @@ static void scr_event_trace(void *p, ScrTraceVisit visit, void *ctx) {
   visit(ev->detail, ctx);
   visit(ev->ports, ctx);
   visit(ev->source, ctx);
+  visit(ev->error, ctx);
 }
 
 static void scr_event_gcfree(void *p) {
@@ -1036,6 +1079,9 @@ static void scr_event_gcfree(void *p) {
   scr_str_release(ev->origin);
   scr_str_release(ev->last_event_id);
   scr_str_release(ev->reason);
+  /* Untraced children: the collector already dropped every traced edge,
+   * but a string is refcounted only and still needs its release here. */
+  scr_str_release(ev->error_message);
   scr_obj_free_note();
   scr_cyc_free(ev);
 }
@@ -1079,6 +1125,8 @@ static void scr_event_drop_refs(ScrEvent *ev) {
   ScrStr *origin = ev->origin;
   ScrStr *last_event_id = ev->last_event_id;
   ScrStr *reason = ev->reason;
+  ScrStr *error_message = ev->error_message;
+  ScrDyn *error = ev->error;
   ev->target = NULL;
   ev->detail = NULL;
   ev->ports = NULL;
@@ -1086,6 +1134,8 @@ static void scr_event_drop_refs(ScrEvent *ev) {
   ev->origin = NULL;
   ev->last_event_id = NULL;
   ev->reason = NULL;
+  ev->error_message = NULL;
+  ev->error = NULL;
   scr_dyn_release(target);
   scr_dyn_release(detail);
   scr_dyn_release(ports);
@@ -1093,6 +1143,8 @@ static void scr_event_drop_refs(ScrEvent *ev) {
   scr_str_release(origin);
   scr_str_release(last_event_id);
   scr_str_release(reason);
+  scr_str_release(error_message);
+  scr_dyn_release(error);
 }
 
 static void scr_event_release_v(void *p) {
@@ -1252,6 +1304,14 @@ static ScrDyn *scr_event_get(void *ptr, const char *key, size_t len) {
     if (scr_et_key(key, len, "code")) return scr_dyn_new_num((double)ev->code);
     if (scr_et_key(key, len, "reason")) return scr_et_str_value(ev->reason);
     if (scr_et_key(key, len, "wasClean")) return scr_dyn_new_bool(ev->was_clean);
+  }
+  if (ev->error_event) {
+    if (scr_et_key(key, len, "message")) return scr_et_str_value(ev->error_message);
+    if (scr_et_key(key, len, "error"))
+      return ev->error ? scr_dyn_retain(ev->error) : scr_dyn_retain(scr_dyn_undefined());
+    if (scr_et_key(key, len, "filename")) return scr_et_str_value(NULL);
+    if (scr_et_key(key, len, "lineno") || scr_et_key(key, len, "colno"))
+      return scr_dyn_new_num(0);
   }
   return scr_et_method_value(key, len, false);
 }
@@ -1475,7 +1535,7 @@ static ScrDyn *scr_et_hook_value_call(ScrClosure *clo, ScrDyn *const *args, size
   ScrEtHook *h = scr_box_get_ref(clo->caps[0]);
   if (!h) return scr_dyn_retain(scr_dyn_undefined());
   if (h->target) {
-    ScrStr *type = scr_dyn_string_coerce_js(h->type);
+    ScrStr *type = h->type ? scr_str_retain(h->type) : scr_dyn_string_coerce_js(h->raw_type);
     if (type) {
       scr_et_remove_matching(h->target, type, h->listener, h->capture);
       scr_str_release(type);
@@ -1791,6 +1851,7 @@ void scr_event_state_trace(ScrEvent *ev, ScrTraceVisit visit, void *ctx) {
   if (ev->target) visit(ev->target, ctx);
   if (ev->detail) visit(ev->detail, ctx);
   if (ev->source) visit(ev->source, ctx);
+  if (ev->error) visit(ev->error, ctx);
 }
 
 void scr_event_state_gcfree(ScrEvent *ev) {
@@ -1798,6 +1859,7 @@ void scr_event_state_gcfree(ScrEvent *ev) {
   ev->target = NULL;
   ev->detail = NULL;
   ev->source = NULL;
+  ev->error = NULL;
   scr_event_release_v(ev);
 }
 
@@ -1950,6 +2012,17 @@ ScrDyn *scr_event_new_trusted(const char *type) {
   scr_et_install();
   ScrEvent *ev = scr_event_alloc(scr_str_new(type, strlen(type)), false);
   ev->trusted = true;
+  ScrDyn *out = scr_dyn_new_handle(ev, SCR_DYNH_EVENT);
+  scr_event_release_v(ev);
+  return out;
+}
+
+ScrDyn *scr_event_new_error(const char *message, size_t message_len, ScrDyn *error) {
+  scr_et_install();
+  ScrEvent *ev = scr_event_alloc(scr_str_new("error", 5), false);
+  ev->error_event = true;
+  ev->error_message = message != NULL ? scr_str_new(message, message_len) : scr_str_new("", 0);
+  ev->error = error ? scr_dyn_retain(error) : NULL;
   ScrDyn *out = scr_dyn_new_handle(ev, SCR_DYNH_EVENT);
   scr_event_release_v(ev);
   return out;

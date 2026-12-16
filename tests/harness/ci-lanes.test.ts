@@ -24,6 +24,22 @@ type Selection = { on: Record<string, boolean>; reasons: string[] };
 const lanesOf = (files: string[], lines: { file: string; text: string }[] = []) =>
   (select(files, lines) as Selection).on;
 
+// The table below states the lanes a change turns on; every lane it does not name is off.
+const ALL_LANES = [
+  "linux",
+  "macos",
+  "effects",
+  "bootstrap",
+  "profile",
+  "islands",
+  "self_build",
+  "ir_contract",
+  "frontend_python",
+  "frontend_go",
+] as const;
+const withDefaults = (expected: Record<string, boolean | undefined>) =>
+  Object.fromEntries(ALL_LANES.map((lane) => [lane, expected[lane] ?? false]));
+
 test.each([
   [
     "a compiler change",
@@ -88,6 +104,83 @@ test.each([
       profile: true,
       islands: false,
       self_build: false,
+    },
+  ],
+  [
+    "a Python frontend change",
+    ["frontends/python/prog.py"],
+    {
+      frontend_python: true,
+    },
+  ],
+  [
+    "the Python conformance corpus",
+    ["conformance/python/m1/hello.py"],
+    {
+      frontend_python: true,
+    },
+  ],
+  [
+    "a Go frontend change",
+    ["frontends/go/main.go"],
+    {
+      frontend_go: true,
+    },
+  ],
+  [
+    "the Go conformance corpus",
+    ["conformance/go/m1/hello.go"],
+    {
+      frontend_go: true,
+    },
+  ],
+  [
+    "the IR types",
+    ["packages/compiler/src/ir/ir.ts"],
+    {
+      linux: true,
+      effects: true,
+      profile: true,
+      self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
+    },
+  ],
+  [
+    "the experimental IR entry",
+    ["packages/experimental/src/index.ts"],
+    {
+      linux: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
+    },
+  ],
+  [
+    "the IR format document",
+    ["docs/content/docs/ir-format.mdx"],
+    {
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
+    },
+  ],
+  [
+    "the IR conformance fixtures",
+    ["conformance/ir/golden/empty.json"],
+    {
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
+    },
+  ],
+  [
+    "a frontend change beside a TypeScript test",
+    ["frontends/python/prog.py", "packages/compiler/test/emit.test.ts"],
+    {
+      linux: true,
+      frontend_python: true,
     },
   ],
   [
@@ -322,6 +415,9 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
   [
@@ -335,6 +431,9 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
   [
@@ -348,6 +447,9 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
   [
@@ -361,6 +463,9 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
   [
@@ -374,6 +479,9 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
   [
@@ -387,10 +495,68 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
 ])("CI lanes for %s", (_name, files, expected) => {
-  expect(lanesOf(files)).toEqual(expected);
+  expect(lanesOf(files)).toEqual(withDefaults(expected as Record<string, boolean>));
+});
+
+test("the frontend lanes isolate in both directions", () => {
+  // A TypeScript-only change starts none of the contract lanes.
+  for (const file of [
+    "packages/compiler/src/backend/emit.ts",
+    "packages/compiler/test/emit.test.ts",
+    "tests/corpus/1234-example.ts",
+  ]) {
+    const on = lanesOf([file]);
+    expect(on.ir_contract, file).toBe(false);
+    expect(on.frontend_python, file).toBe(false);
+    expect(on.frontend_go, file).toBe(false);
+  }
+  // A Python-only or Go-only change runs its lane and no TypeScript lane.
+  const python = lanesOf(["frontends/python/prog.py"]);
+  const go = lanesOf(["conformance/go/m1/hello.go"]);
+  for (const lane of [
+    "linux",
+    "macos",
+    "effects",
+    "bootstrap",
+    "profile",
+    "islands",
+    "self_build",
+    "ir_contract",
+    "frontend_go",
+  ] as const)
+    expect(python[lane], lane).toBe(false);
+  expect(python.frontend_python).toBe(true);
+  for (const lane of [
+    "linux",
+    "macos",
+    "effects",
+    "bootstrap",
+    "profile",
+    "islands",
+    "self_build",
+    "ir_contract",
+    "frontend_python",
+  ] as const)
+    expect(go[lane], lane).toBe(false);
+  expect(go.frontend_go).toBe(true);
+  // Every IR-contract path starts all three contract lanes.
+  for (const file of [
+    "packages/compiler/src/ir/ir.ts",
+    "packages/experimental/ir.d.ts",
+    "docs/content/docs/ir-format.mdx",
+    "conformance/ir/golden/empty.json",
+  ]) {
+    const on = lanesOf([file]);
+    expect(on.ir_contract, file).toBe(true);
+    expect(on.frontend_python, file).toBe(true);
+    expect(on.frontend_go, file).toBe(true);
+  }
 });
 
 test("compiler and runtime changes sample one Effect shard; the Effect harness runs all sixteen", () => {
@@ -532,19 +698,19 @@ function runLanes(event: string, tier = "full", onlyLane = "") {
 test("pushes to main and merge queue groups run every lane except macos, and the macOS smoke job, and say which tier they run; the nightly sweep runs every lane but macos, and manual runs every lane", () => {
   // A push to main runs the global lanes the merge queue leaves out; a merge queue group runs the fast gate.
   expect(runLanes("push")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=true\nqueue=false\npost=true\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\nqueue=false\npost=true\n",
   );
   expect(runLanes("merge_group")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=true\nqueue=true\npost=false\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\nqueue=true\npost=false\n",
   );
   // The workflow starts on a merge queue group, which is what would become main.
   expect("merge_group" in workflow.on).toBe(true);
   // The complete macOS suite runs in the post-merge lanes (postmerge.yml), not in the nightly sweep.
   expect(runLanes("schedule")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nqueue=false\npost=false\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n",
   );
   expect(runLanes("workflow_dispatch")).toBe(
-    "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nqueue=false\npost=false\n",
+    "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n",
   );
   expect(workflow.on.workflow_dispatch.inputs["macos_suite"]).toEqual({
     description: "The test suite to run on macOS",
@@ -572,6 +738,9 @@ test("a pull request's fast tier turns every lane off and runs the fast tests", 
     bootstrap: "false",
     profile: "false",
     islands: "false",
+    ir_contract: "false",
+    frontend_python: "false",
+    frontend_go: "false",
     macos_smoke: "false",
     fast: "true",
     queue: "false",

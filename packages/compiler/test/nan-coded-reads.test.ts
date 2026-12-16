@@ -159,6 +159,49 @@ test("proven-present reads and guarded occurrences keep numeric parameters plain
   expect(fn(mod, "escaped").params[0]!.type).toEqual(f64);
 });
 
+const signedReads = `
+const present = new Int32Array([5, -3, 0, 7]);
+const missing = new Int32Array(2);
+function equalSigns(values: Int32Array, i: number, j: number): boolean {
+  let a = values[i];
+  let b = values[j];
+  a = Math.sign(values[i]);
+  b = Math.sign(values[j]);
+  return a === b;
+}
+function showSign(values: Int32Array, i: number): string {
+  let sign = values[i];
+  sign = Math.sign(values[i]);
+  return String(sign);
+}
+function equalImul(values: Int32Array, i: number, j: number): boolean {
+  let a = values[i];
+  let b = values[j];
+  a = Math.imul(values[i], 1);
+  b = Math.imul(values[j], 1);
+  return a === b;
+}
+console.log(equalSigns(missing, 9, 10), showSign(present, 9), equalImul(missing, 9, 10));
+`;
+
+test("Math.sign of a NaN-coded read keeps its NaN", async () => {
+  const mod = await lower(signedReads);
+  const local = (name: string, localName: string) =>
+    fn(mod, name).locals.find((l) => l.name === localName)!.type.kind;
+  // `Math.sign(NaN)` is NaN, so a slot that may receive it cannot stand for
+  // undefined alone: both bindings keep the `number | undefined` lowering,
+  // and neither equality nor a consumer that observes undefined treats the
+  // NaN as undefined.
+  expect([local("equalSigns", "a"), local("equalSigns", "b")]).toEqual(["union", "union"]);
+  expect(local("showSign", "sign")).toBe("union");
+  expect(calls(fn(mod, "equalSigns").body)).not.toContain("num.isNaN");
+  expect(calls(fn(mod, "showSign").body)).not.toContain("num.isNaN");
+  // `Math.imul(NaN, 1)` is 0, so its result is never NaN and the slots keep
+  // the plain double with the NaN equality that stands for two undefineds.
+  expect([local("equalImul", "a"), local("equalImul", "b")]).toEqual(["f64", "f64"]);
+  expect(calls(fn(mod, "equalImul").body)).toContain("num.isNaN");
+});
+
 const guardedUpdates = `
 function reverse(values: Int32Array): number {
   let i = 0;

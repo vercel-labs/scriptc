@@ -772,6 +772,22 @@ export class NativeCompiler {
       // JavaScript compiler.
       const linkFeatures =
         options.staticLink === true ? { ...features, staticLink: true } : features;
+      // Node-API addon loading needs the dynamic loader and a glibc ABI.
+      if (linkFeatures.napi === true && options.staticLink === true)
+        throw new NativeCodegenError(
+          "SC3002",
+          "--static cannot load Node-API addons: a static executable has no dynamic loader; build without --static",
+        );
+      if (linkFeatures.napi === true && target.name.endsWith("-musl"))
+        throw new NativeCodegenError(
+          "SC3002",
+          `Node-API addon loading is not supported on ${target.name}: prebuilt .node files are linked against glibc; build for the host's glibc target instead`,
+        );
+      if (linkFeatures.napi === true && target.objectFormat === "wasm")
+        throw new NativeCodegenError(
+          "SC3002",
+          `Node-API addon loading is not supported on ${target.name}: a .node addon is a host shared object and wasm has no dynamic loader; build for the host's native target instead`,
+        );
       // The executable and object caches key the same LLVM text.
       let llvmDigest: string | undefined;
       const digestLlvm = (): string => (llvmDigest ??= prepared.llvmDigest ?? partsDigest(llvm));
@@ -914,6 +930,7 @@ export class NativeCompiler {
           optimization,
           strip: options.strip ?? false,
           staticLink: options.staticLink ?? false,
+          ...(linkFeatures.napi === true ? { napi: true } : {}),
           ...(options.windowsSubsystem === undefined
             ? {}
             : { windowsSubsystem: options.windowsSubsystem }),

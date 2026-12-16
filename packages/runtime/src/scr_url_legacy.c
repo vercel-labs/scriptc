@@ -420,7 +420,7 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
           self->search = lu_str(r + query_at, rn - query_at);
           if (parse_query) {
             ScrStr *q = lu_str(r + query_at + 1, rn - query_at - 1);
-            self->query_obj = scr_qs_parse_dyn(q);
+            self->query_obj = scr_qs_parse_dyn(q, NULL, NULL, 1000);
             scr_str_release(q);
           } else {
             self->query = lu_str(r + query_at + 1, rn - query_at - 1);
@@ -658,7 +658,7 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
     self->search = lu_str(rest.p + question, stop - (size_t)question);
     ScrStr *q = lu_str(rest.p + question + 1, stop - (size_t)question - 1);
     if (parse_query) {
-      self->query_obj = scr_qs_parse_dyn(q);
+      self->query_obj = scr_qs_parse_dyn(q, NULL, NULL, 1000);
       scr_str_release(q);
     } else {
       self->query = q;

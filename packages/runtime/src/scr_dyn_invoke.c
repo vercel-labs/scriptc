@@ -1274,10 +1274,26 @@ static ScrDyn *dyn_arr_callback_method(ScrDyn *recv, int mid, ScrDyn *const *arg
      * array argument then commit directly to the original static array. */
     size_t n = len;
     ScrDyn *visible_recv = callback_recv ? callback_recv : recv;
+    /* find and findIndex read the element of every index the snapshot
+     * holds, a deleted or truncated one as undefined: the spec Gets it
+     * instead of asking whether the index is present. The HasProperty
+     * family visits only the indexes still there when their turn comes, so
+     * a `delete` mid-iteration skips its index, and map leaves that index a
+     * hole rather than an element the program never produced. */
+    bool reads_missing = (mid == DYN_M_find) || (mid == DYN_M_findIndex);
     for (size_t step = 0; step < n; step++) {
       size_t i = step;
-      if (i >= recv->v.arr.len) continue;
-      ScrDyn *item = scr_dyn_retain(recv->v.arr.items[i]);
+      /* Re-read the array's shape each step: a callback that deletes an
+       * index (creating the presence map) or shortens the array must take
+       * effect on the rest of this pass. */
+      bool present = i < recv->v.arr.len &&
+        (!recv->v.arr.presence || recv->v.arr.presence[i]);
+      if (!present && !reads_missing) {
+        if (mid == DYN_M_map) scr_dyn_arr_push_hole(out);
+        continue;
+      }
+      ScrDyn *item = present ? scr_dyn_retain(recv->v.arr.items[i])
+                             : scr_dyn_retain(scr_dyn_undefined());
       ScrDyn *r = dyn_call_cb(cb, item, i, visible_recv);
       if (!r) { scr_dyn_release(item); scr_dyn_release(out); return NULL; }
       if ((mid == DYN_M_map)) {
@@ -1749,9 +1765,12 @@ static ScrDyn *scr_dyn_invoke_impl(
           scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
           return NULL;
         }
+        /* Store before releasing: the release can run a collector pass
+         * that traces this array. */
         for (size_t i = 1; i < len; i++) {
-          scr_dyn_release(recv->v.arr.items[i - 1]);
+          ScrDyn *old = recv->v.arr.items[i - 1];
           recv->v.arr.items[i - 1] = scr_dyn_retain(recv->v.arr.items[i]);
+          scr_dyn_release(old);
         }
         scr_array_undeletable_error((double)(len - 1));
         return NULL;
@@ -1767,7 +1786,7 @@ static ScrDyn *scr_dyn_invoke_impl(
        * appended placeholders are immortal, so overwriting them does not
        * abandon retained argument references. */
       for (size_t i = 0; i < argc; i++) scr_dyn_arr_push(recv, scr_dyn_retain(scr_dyn_undefined()));
-      memmove(recv->v.arr.items + argc, recv->v.arr.items, len * sizeof(ScrDyn *));
+      if (len) memmove(recv->v.arr.items + argc, recv->v.arr.items, len * sizeof(ScrDyn *));
       for (size_t i = 0; i < argc; i++) {
         scr_dyn_region_store(recv, args[i]);
         recv->v.arr.items[i] = scr_dyn_retain(args[i]);
@@ -1794,9 +1813,9 @@ static ScrDyn *scr_dyn_invoke_impl(
         recv->v.arr.cap = capacity;
       }
       for (size_t i = start; i < start + removed; i++) scr_dyn_release(recv->v.arr.items[i]);
-      memmove(recv->v.arr.items + start + inserted,
-              recv->v.arr.items + start + removed,
-              (len - start - removed) * sizeof(ScrDyn *));
+      size_t tail = len - start - removed;
+      if (tail)
+        memmove(recv->v.arr.items + start + inserted, recv->v.arr.items + start + removed, tail * sizeof(ScrDyn *));
       for (size_t i = 0; i < inserted; i++) {
         scr_dyn_region_store(recv, args[i + 2]);
         recv->v.arr.items[start + i] = scr_dyn_retain(args[i + 2]);
@@ -2061,7 +2080,10 @@ static ScrDyn *scr_dyn_invoke_impl(
       ScrDyn *visible_recv = callback_recv ? callback_recv : recv;
       for (size_t step = 0; step < len; step++) {
         size_t i = backward ? len - 1 - step : step;
-        if (i >= recv->v.arr.len) continue;
+        /* reduce visits the indexes that are still present when their turn
+         * comes: a callback that deletes one, or shortens the array past
+         * it, takes it out of this pass. */
+        if (i >= recv->v.arr.len || (recv->v.arr.presence && !recv->v.arr.presence[i])) continue;
         ScrDyn *item = scr_dyn_retain(recv->v.arr.items[i]);
         if (!acc) { acc = item; continue; }
         ScrDyn *index = scr_dyn_new_num((double)i);
@@ -2631,15 +2653,16 @@ static const char dyn_s54[] SCR_DYN_COMPAT_STR = "CustomEvent";
 static const char dyn_s55[] SCR_DYN_COMPAT_STR = "EventTarget";
 static const char dyn_s56[] SCR_DYN_COMPAT_STR = "DOMException";
 static const char dyn_s57[] SCR_DYN_COMPAT_STR = "Class constructor %s cannot be invoked without 'new'";
+static const char dyn_s58[] SCR_DYN_COMPAT_STR = "URLPattern";
 
 static const char *const dyn_global_ctor_names[] = {
   dyn_s26, dyn_s29, dyn_s25, dyn_s30, dyn_s31, dyn_s21, dyn_s22, dyn_s24, dyn_s35,
   dyn_s42, dyn_s43, dyn_s44, dyn_s45, dyn_s46, dyn_s49, dyn_s50,
-  dyn_s52, dyn_s53, dyn_s54, dyn_s55, dyn_s56,
+  dyn_s52, dyn_s53, dyn_s54, dyn_s55, dyn_s56, dyn_s58,
 };
 #define DYN_GLOBAL_CTORS (sizeof dyn_global_ctor_names / sizeof dyn_global_ctor_names[0])
 /* Each constructor's own length, indexed like dyn_global_ctor_names. */
-static const uint8_t dyn_global_ctor_lengths[DYN_GLOBAL_CTORS] = {1, 7, 2, 0, 0, 1, 0, 0, 1, 1, 1, 3, 3, 2, 1, 0, 0, 1, 1, 0, 0};
+static const uint8_t dyn_global_ctor_lengths[DYN_GLOBAL_CTORS] = {1, 7, 2, 0, 0, 1, 0, 0, 1, 1, 1, 3, 3, 2, 1, 0, 0, 1, 1, 0, 0, 0};
 /* The first of the constructors that only `new` builds
  * (SharedArrayBuffer onward): calling one throws Node's TypeError. */
 #define DYN_GLOBAL_NEW_ONLY 9
@@ -2705,6 +2728,21 @@ static bool dyn_event_available(void) {
   return scr_event_new != NULL && scr_custom_event_new != NULL && scr_event_target_new != NULL;
 }
 #endif
+#if defined(__APPLE__)
+__attribute__((weak)) int scr_dyn_urlpattern_unit_linked = 0;
+__attribute__((weak)) ScrDyn *scr_urlpattern_new(ScrDyn *input, ScrDyn *base_url,
+                                                 ScrDyn *options) {
+  (void)input;
+  (void)base_url;
+  (void)options;
+  return NULL;
+}
+static bool dyn_urlpattern_available(void) { return scr_dyn_urlpattern_unit_linked != 0; }
+#else
+extern ScrDyn *scr_urlpattern_new(ScrDyn *input, ScrDyn *base_url, ScrDyn *options)
+    __attribute__((weak));
+static bool dyn_urlpattern_available(void) { return scr_urlpattern_new != NULL; }
+#endif
 /* Mach-O refuses an undefined weak *reference* in an executable, so the
  * regex entries get weak definitions there: a program that links no regex
  * unit still links, and the unit's strong definitions replace them. The
@@ -2768,7 +2806,7 @@ static ScrDyn *dyn_global_ctor_call(ScrClosure *closure, ScrDyn *const *args, si
   for (size_t i = DYN_GLOBAL_NEW_ONLY; i < DYN_GLOBAL_CTORS; i++) {
     if (name != dyn_global_ctor_names[i]) continue;
     /* Node's host classes say it in their own words. */
-    if (name == dyn_s50) {
+    if (name == dyn_s50 || name == dyn_s58) {
       scr_throw_error_msg(SCR_ERR_TYPE, dyn_s51, sizeof dyn_s51 - 1);
       return NULL;
     }
@@ -2885,6 +2923,11 @@ static bool dyn_global_construct(const ScrDyn *callee, const ScrDyn *args, ScrDy
       *result = scr_dyn_from_error(error);
       scr_error_release(error);
     }
+  } else if (strcmp(name, dyn_s58) == 0 && dyn_urlpattern_available()) {
+    ScrDyn *pattern = scr_urlpattern_new(argc > 0 ? items[0] : scr_dyn_undefined(),
+                                         argc > 1 ? items[1] : scr_dyn_undefined(),
+                                         argc > 2 ? items[2] : scr_dyn_undefined());
+    if (pattern) *result = pattern;
   } else {
     dyn_unsupported_constructor(name, result);
   }

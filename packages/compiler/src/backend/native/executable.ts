@@ -10,6 +10,7 @@ import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   executableHardeningLinkerArgs,
+  executableNapiLinkerArgs,
   executableOptimizationLinkerArgs,
   executableStripLinkerArgs,
   windowsSubsystemLinkerArgs,
@@ -204,6 +205,10 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.genReceiver === true, "scr_gen_receiver.c"),
   // The kept-source read a record width copy emits (scr_record_source_get.c).
   unit((u) => u.opts.recordSourceGet === true, "scr_record_source_get.c"),
+  // Captured stack frames (scr_traceback.c).
+  unit((u) => u.opts.tracebacks === true, "scr_traceback.c"),
+  // Decimal digit forms for float formatting (scr_float_digits.c).
+  unit((u) => u.opts.floatDigits === true, "scr_float_digits.c"),
   // The join of an array of strings (scr_arr_join_str.c).
   unit((u) => u.opts.arrJoinStr === true, "scr_arr_join_str.c"),
   unit((u) => u.opts.copying, "scr_copying.c"),
@@ -306,6 +311,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
     "scr_event_target.c",
   ),
   unit((u) => u.opts.wasm, "scr_wasm.c"),
+  // Node-API addon loading: the napi_* host ABI an addon resolves against.
+  unit((u) => u.opts.napi === true, "scr_napi.c"),
   // Module namespace objects as checked-dynamic values.
   unit((u) => u.opts.moduleNamespace === true, "scr_module_namespace.c"),
   // A module namespace as the frozen null-prototype object typed code sees.
@@ -533,6 +540,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.conversionTrace === true, "scr_conversion_trace.c"),
   // for await over checked-dynamic values.
   unit((u) => u.opts.dynForAwait === true, "scr_dyn_for_await.c"),
+  // for-of over checked-dynamic arrays stepped by index.
+  unit((u) => u.opts.dynArrayIter === true, "scr_dyn_array_iter.c"),
   // The keyed collections' prototype objects, member values, their
   // constructors' adder lookup and the ES2025 Set compositions.
   unit((u) => u.opts.dynCollections === true, "scr_dyn_collections.c"),
@@ -751,6 +760,13 @@ const RUNTIME_DEFINES: readonly {
   // resume(), isPaused(), readableFlowing).
   { define: "SCR_CHILD_STREAM_FLOW", when: (opts) => opts.childStreamFlow },
   { define: "SCR_NODE_ISLANDS", when: (opts) => opts.nodeIsland },
+  // scr_async.c binds the wasm unit's per-stack execution state on every
+  // change of the current fiber; only a program that compiles WebAssembly
+  // has any such state to bind.
+  { define: "SCR_WASM_FIBER_STATE", when: (opts) => opts.wasm === true },
+  // scr_wasm.c's stack-switching half: WebAssembly.Suspending, promising and
+  // SuspendError. Every other Wasm program keeps the default build.
+  { define: "SCR_WASM_JSPI", when: (opts) => opts.wasmJspi === true },
   // scr_node_island.c's bootstrap carries the stdio accessor and calls
   // scr_node_island_stdio.c when Node has started.
   { define: "SCR_NODE_ISLAND_STDIO", when: (opts) => opts.nodeIsland && opts.stdioObject },
@@ -831,6 +847,7 @@ export async function compileCInternal(
   const executableLinkFlags = [
     ...executableSectionFlags.link,
     ...executableHardeningLinkerArgs(targetPlatform(driver), isMuslTarget(driver)),
+    ...(opts.napi === true ? executableNapiLinkerArgs(targetPlatform(driver), true) : []),
     ...executableOptimizationLinkerArgs(targetPlatform(driver), optimization, isMuslTarget(driver)),
     ...executableStripLinkerArgs(targetPlatform(driver), opts.strip ?? false),
     ...windowsSubsystemArgs,

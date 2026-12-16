@@ -3857,6 +3857,17 @@ export type IrExpr =
       mode: "next" | "return" | "throw" | "step" | "value" | "close" | "delegate";
       gen: IrExpr;
       arg: IrExpr | null;
+      /** The answer as a checked value: the record `rawResult.record` (the
+       * record this resume builds) converted to dyn — except that a
+       * suspension the body reached through `yield*` over a checked iterator
+       * answers the DELEGATE's own IteratorResult object, the object the
+       * delegation loop parked for this resume. 15.5.5 hands that object
+       * through unchanged, so an untyped consumer sees the same object, its
+       * extra properties and all; a typed consumer keeps the record, since
+       * its result type IS the record. Valid only for the record-answering
+       * modes (next, return, throw) of a sync generator, with `type` DYN and
+       * `rawResult.record` the record `type` would otherwise be. */
+      rawResult?: { record: IrType };
       type: IrType;
       loc: SrcLoc;
     }
@@ -4808,6 +4819,12 @@ export type IrExpr =
        * in its path (`$.projectId`), where a standalone check names only
        * the root (`$`). */
       pathKey?: string;
+      /** A string target whose value a guarding `dynTest` string already
+       * proved holds a string (the string arm of a dyn receiver's method
+       * call): the conversion reads the string out of the value without
+       * the check, which cannot fail. `value` is a read of a local nothing
+       * rebinds between the test and the conversion. */
+      kindProven?: true;
       type: IrType;
       loc: SrcLoc;
     };
@@ -5251,6 +5268,8 @@ export function classDynViewSupported(
   return fields.every(
     (field) =>
       !isClassOwnEnumerableFieldName(field.name) ||
+      // A jsval slot (ir/jsval-fields.ts) boxes and takes any dynamic value.
+      field.type.kind === "jsval" ||
       (canConvertToDyn(field.type, getRecord, getUnion) && checkable(field.type)),
   );
 }

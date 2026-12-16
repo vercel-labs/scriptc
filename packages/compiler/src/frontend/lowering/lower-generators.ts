@@ -26,7 +26,7 @@ import {
 import { locOf } from "../program.js";
 import { mayResolveThroughThen } from "./promise-resolution.js";
 import { genResultRecord } from "../type-mapper.js";
-import { forOfVarTarget, lowerDestructuringAssign } from "./lower-stmts.js";
+import { forOfVarTarget, loopTargetWrites } from "./lower-stmts.js";
 import {
   lowerAsyncDelegation,
   lowerBuiltinDelegation,
@@ -393,29 +393,17 @@ export function generatorLoopBinding(
 ): IrStmt[] {
   const loc = locOf(stmt.initializer);
   if (!ts.isVariableDeclarationList(stmt.initializer)) {
-    let target: ts.Node = stmt.initializer;
-    while (ts.isParenthesizedExpression(target)) target = target.expression;
-    if (ts.isIdentifier(target)) {
-      const writable = lowerer.resolveWritable(target);
-      if (!writable) lowerer.rejectUnresolved(target, "assignment to an unresolved loop binding");
-      return [
-        {
-          kind: "assign",
-          localId: writable.id,
-          value: lowerer.coerceInto(target, value, writable.type),
-          loc,
-        },
-      ];
-    }
-    if (ts.isArrayLiteralExpression(target) || ts.isObjectLiteralExpression(target)) {
-      const temp = lowerer.declareHiddenLocal("%genValue", valueType);
-      const ref: IrExpr = { kind: "varRef", localId: temp.id, type: valueType, loc };
-      return [
-        { kind: "varDecl", localId: temp.id, init: value, loc },
-        lowerDestructuringAssign(lowerer, target, ref, target, loc),
-      ];
-    }
-    lowerer.unsupported("SC1090", stmt.initializer, "for-of assignment to this target");
+    const head = stmt.initializer as ts.Expression;
+    const writes = loopTargetWrites(lowerer, head);
+    if (writes === null)
+      lowerer.unsupported(
+        "SC1090",
+        head,
+        "for-of over this assignment target (declare the loop variable in the loop, or assign a writable variable or member)",
+      );
+    const temp = lowerer.declareHiddenLocal("%genValue", valueType);
+    const ref: IrExpr = { kind: "varRef", localId: temp.id, type: valueType, loc };
+    return [{ kind: "varDecl", localId: temp.id, init: value, loc }, ...writes(ref)];
   }
   const list = stmt.initializer;
   const decl = list.declarations.nodes[0]!;
@@ -793,8 +781,13 @@ export function lowerForAwaitGenerator(
         else_: null,
         loc,
       },
-      ...generatorLoopBinding(lowerer, stmt, extracted, genT.yieldT),
+      // Mark the generator open before the loop head's own write: a store
+      // that throws (a setter, a coercion) still leaves the generator
+      // suspended at its yield, so AsyncIteratorClose must run its
+      // return() in the finally — marking it after the write leaks the
+      // suspended generator's frames.
       setActive(true),
+      ...generatorLoopBinding(lowerer, stmt, extracted, genT.yieldT),
     ];
     const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
     const closePromise: IrExpr = {

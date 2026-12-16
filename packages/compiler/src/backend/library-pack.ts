@@ -41,6 +41,8 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit.
     ...(options.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
     ...(options.recordSourceGet === true ? { recordSourceGet: true } : {}),
+    ...(options.tracebacks === true ? { tracebacks: true } : {}),
+    ...(options.floatDigits === true ? { floatDigits: true } : {}),
     ...(options.arrJoinStr === true ? { arrJoinStr: true } : {}),
     // A checked cast of a dynamic value adopts the object through
     // scr_decl_adopt.c, and an instanceof on one walks the prototype through
@@ -57,6 +59,10 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // the SCR_FN_MEMBER_PROPS builds of scr_json.c and scr_dyn_invoke.c, the
     // same pair the executable lane links.
     ...(options.fnMemberProps === true ? { fnMemberProps: true } : {}),
+    // A JavaScript source that converts a primitive with Object() builds the
+    // wrapper through scr_js_wrapper_to_object; leaving the gate off drops
+    // scr_js_wrapper.c from the archive and the embedder's link fails on it.
+    ...(options.primitiveWrapper === true ? { primitiveWrapper: true } : {}),
     dc: false,
     // Checked-dynamic promise work (`.then` over a dynamic value, dynamic
     // Promise.all) needs its own unit; a host-loop library admits it, but

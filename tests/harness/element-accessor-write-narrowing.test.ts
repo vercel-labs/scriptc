@@ -53,7 +53,7 @@ test("an element accessor write on a maybe-undefined instance narrows the receiv
     "    this.value = next;",
     "  }",
     "}",
-    "const list = [new NodeView(\"only\")];",
+    'const list = [new NodeView("only")];',
     '(list[0] as { text: string })["text"] = "bracket";',
     'console.log(list[0]!.value, list[0]!.writes, list[0]!["text"]);',
     "try {",

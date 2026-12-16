@@ -3604,14 +3604,18 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
     }
     if (complete) {
       scr_h2_origin_set_init(s);
+      ScrArr *origins = s->origin_ls.n > 0 ? scr_arr_new(SCR_ELEM_STR, 4) : NULL;
       off = 0;
       bool room = true;
       while (off < n && room) {
         size_t len = ((size_t)p[off] << 8) | p[off + 1];
         room = scr_h2_origin_set_add(s, (const char *)p + off + 2, len);
+        if (room && origins != NULL)
+          scr_arr_push_ref(origins, scr_str_new((const char *)p + off + 2, len));
         off += 2 + len;
       }
       if (!room) {
+        if (origins != NULL) scr_arr_release(origins);
         char text[96];
         snprintf(text, sizeof text,
                  "The server sent more ORIGIN frames than the allowed number of %d",
@@ -3630,14 +3634,7 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
         scr_h2_session_fail_code(s, text, "ERR_HTTP2_TOO_MANY_ORIGINS");
         return false;
       }
-      if (s->origin_ls.n > 0) {
-        ScrArr *origins = scr_arr_new(SCR_ELEM_STR, 4);
-        off = 0;
-        while (off < n) {
-          size_t len = ((size_t)p[off] << 8) | p[off + 1];
-          scr_arr_push_ref(origins, scr_str_new((const char *)p + off + 2, len));
-          off += 2 + len;
-        }
+      if (origins != NULL) {
         scr_h2_fire_origin(s, origins);
         scr_arr_release(origins);
       }
@@ -7808,10 +7805,6 @@ static void scr_h2_stream_set_origin(ScrH2Stream *st) {
   scr_h2_buf_put(&text, scheme->v.str->data, scheme->v.str->len);
   scr_h2_buf_put(&text, "://", 3);
   scr_h2_buf_put(&text, authority->v.str->data, authority->v.str->len);
-  if (text.len == 0) {
-    free(text.data);
-    return;
-  }
   free(st->origin);
   st->origin = text.data;
   st->origin_len = text.len;

@@ -62,7 +62,7 @@ await new Promise<void>((resolve) => {
   });
   server.listen(0, "127.0.0.1", () => {
     const client = http2.connect(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
-    lines.push(`h2c cli connecting ${JSON.stringify(client.state)} ${Object.keys(client.state).length}`);
+    lines.push(`h2c cli connecting ${JSON.stringify(client.state)}`);
     client.on("connect", () => {
       keys("h2c cli connect keys", client);
       origins("h2c cli originSet", client);
@@ -88,9 +88,7 @@ await new Promise<void>((resolve) => {
             lines.push(`h2c cli closed ${Object.keys(client.state).length}`);
             windows("h2c cli closed", client);
             client.destroy();
-            lines.push(
-              `h2c cli destroyed ${JSON.stringify(client.state)} ${Object.keys(client.state).length}`,
-            );
+            lines.push(`h2c cli destroyed ${Object.keys(client.state).length}`);
             server.close(() => resolve());
           }, 100);
         });

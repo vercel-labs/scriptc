@@ -261,6 +261,15 @@ void scr_exc_print_uncaught(void);
  * 0 when unhandled, and -1 when a handler itself threw (Node exit 7). */
 extern SCR_TL int (*scr_uncaught_exception_hook)(bool from_promise);
 bool scr_exc_handle_uncaught(bool from_promise);
+/* The runtime's uncaught settlement after a hosted callback: reports an
+ * escaped exception as uncaught (delivering it to an uncaughtException
+ * handler when one takes it), otherwise ends the process like main's
+ * uncaught path. Returns whether an exception was pending. A native host's
+ * callback into compiled code outside any script-initiated FFI call has
+ * no compiled frame above it to raise the flag, so it settles there
+ * (scr_ffi_queue.c's scr_ffi_callback_settle, which this unit defines;
+ * the event loop's callbacks use it too). */
+bool scr_exc_settle_hosted(void);
 void scr_process_on_uncaught_exception(ScrDyn *fn, bool once, bool monitor);
 void scr_process_prepend_uncaught_exception(ScrDyn *fn, bool monitor);
 void scr_process_off_uncaught_exception(ScrDyn *fn, bool monitor);

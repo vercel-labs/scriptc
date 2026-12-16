@@ -1,0 +1,5 @@
+print(len("😀"))
+print(len("a😀b"))
+print("😀" > "")
+print("a" < "é")
+print("😀" == "😀")

@@ -220,6 +220,7 @@ export function emitLiteralExpr(
         B.line(`${bits} = load i32, ptr ${host.binding(e.localId).slot}`);
         return host.int32LocalValue(e.localId, bits, e.type);
       }
+      if (host.floatLocals.has(e.localId)) return host.floatLocalValue(e.localId, e.type);
       const b = host.binding(e.localId);
       if (b.kind === "global") host.checkGlobalTdz(e.localId);
       if (b.kind === "boxed") {
@@ -781,6 +782,7 @@ export function emitOperatorExpr(
       const b = host.binding(e.localId);
       const v = host.emitExpr(e.value);
       if (host.storeInt32Local(e.localId, v, e.value)) return v;
+      if (host.storeFloatLocal(e.localId, v, e.value)) return v;
       if (b.kind === "global") host.checkGlobalTdz(e.localId);
       if (b.kind === "boxed") {
         // box_set takes ownership of the passed reference, so hand it a

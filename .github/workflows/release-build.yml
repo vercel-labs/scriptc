@@ -293,9 +293,10 @@ jobs:
     # runner has 7 GB of memory and swaps for most of it. One darwin-x64 build
     # on a slower host spent 25-39% longer in lowering and LLVM emit, so its
     # object-file compile, 35 minutes on the previous commit, did not finish
-    # before the 120 minutes ran out. Both darwin platforms get 150; every
-    # other platform keeps 120.
-    timeout-minutes: ${{ startsWith(matrix.platform, 'darwin') && 150 || 120 }}
+    # before the 120 minutes ran out. A darwin-arm64 build has since taken 135
+    # minutes, and a darwin-x64 build was still compiling at 120: both darwin
+    # platforms get 210, every other platform keeps 120.
+    timeout-minutes: ${{ startsWith(matrix.platform, 'darwin') && 210 || 120 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

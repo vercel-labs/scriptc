@@ -763,23 +763,14 @@ function stdinMemberPath(node: ts.Expression): string | null {
   return base === null ? null : `${base}.${inner.name.text}`;
 }
 
-/** The string a setRawMode argument provably holds, for a literal the
- * program spells (a cast's type is no proof: `readMode() as 'raw'` can be
- * anything). */
-function stdinRawModeLiteral(node: ts.Expression): string | null {
-  const inner = withoutParenthesesTypeWrappers(node);
-  return ts.isStringLiteralLike(inner) ? inner.text : null;
-}
-
 /** process.stdin.setRawMode(mode) as the lib call its argument selects: a
- * boolean or the literal 'raw' is the raw/cooked entry, the literal 'io' the
- * binary-safe entry, and every other string the runtime's name check (Node
- * throws ERR_INVALID_ARG_VALUE for a string that names no mode). Node's
- * stdin is a Socket without setRawMode on a pipe, so the call throws a
- * TypeError naming the callee, while a terminal runs the mode switch. A
- * plain call evaluates the callee and then its arguments before the callable
- * test fails, so the argument is held first: its effects run on a pipe too,
- * and its own exception replaces the TypeError. */
+ * boolean enters or leaves raw mode, and every string is the runtime's name
+ * check on the value, which throws ERR_INVALID_ARG_VALUE for a string that
+ * names no mode. Node's stdin is a Socket without setRawMode on a pipe, so
+ * the call throws a TypeError naming the callee, while a terminal runs the
+ * mode switch. A plain call evaluates the callee and then its arguments
+ * before the callable test fails, so the argument is held first: its effects
+ * run on a pipe too, and its own exception replaces the TypeError. */
 function lowerStdinSetRawMode(
   lowerer: Lowerer,
   arg: ts.Expression | undefined,
@@ -803,25 +794,9 @@ function lowerStdinSetRawMode(
   if (arg === undefined) {
     native = call("process.stdinSetRawMode", [boolLit(false, loc)]);
   } else {
-    const literal = stdinRawModeLiteral(arg);
     const type = lowerer.typeOf(arg);
     const boolean = (type.flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral)) !== 0;
-    if (literal === "io" || literal === "raw") {
-      const value = lowerer.lowerExprExpecting(arg, STRING);
-      const folded =
-        literal === "io"
-          ? call("process.stdinSetRawModeIo", [])
-          : call("process.stdinSetRawMode", [boolLit(true, loc)]);
-      native = isSafeToDiscard(value)
-        ? folded
-        : {
-            kind: "seqExpr",
-            stmts: [{ kind: "exprStmt", expr: value, loc: value.loc }],
-            result: folded,
-            type: VOID,
-            loc,
-          };
-    } else if (boolean) {
+    if (boolean) {
       native = call("process.stdinSetRawMode", [
         hold(lowerer.lowerExprExpecting(arg, BOOL), "%rawMode"),
       ]);

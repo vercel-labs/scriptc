@@ -476,11 +476,6 @@ export const processSignatures = defineLibFnSignatures({
    * ("process.stdin.setRawMode is not a function") — the may-throw seed
    * carries it. */
   "process.stdinSetRawMode": { argTypes: [BOOL], result: VOID },
-  /** process.stdin.setRawMode('io'): libuv's UV_TTY_MODE_IO, the binary-safe
-   * state Node's string form names — raw input with terminal output
-   * processing off too. Windows consoles have no such mode; the call throws
-   * there. The same non-TTY TypeError as above applies. */
-  "process.stdinSetRawModeIo": { argTypes: [], result: VOID },
   /** process.stdin.setRawMode(mode) where mode is a string value: 'raw' and
    * 'io' name a mode, and every other string is Node's catchable
    * ERR_INVALID_ARG_VALUE TypeError. */

@@ -1884,7 +1884,6 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "event.broadcastInstall": "scr_et_broadcast_install",
   "process.stdinDestroy": "scr_process_stdin_destroy",
   "process.stdinSetRawMode": "scr_process_stdin_set_raw_mode_bool",
-  "process.stdinSetRawModeIo": "scr_process_stdin_set_raw_mode_io",
   "process.stdinSetRawModeNamed": "scr_process_stdin_set_raw_mode_named",
   "process.stdinSetRawModeValue": "scr_process_stdin_set_raw_mode_value",
   "process.stdinRawMode": "scr_process_stdin_raw_mode",

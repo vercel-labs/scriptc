@@ -1041,7 +1041,6 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // Non-TTY stdin: Node's stdin has no setRawMode member, so the call is
   // the exact catchable TypeError.
   "process.stdinSetRawMode",
-  "process.stdinSetRawModeIo",
   "process.stdinSetRawModeNamed",
   "process.stdinSetRawModeValue",
   // read(size) above the 1 GiB high-water mark: Node's ERR_OUT_OF_RANGE.

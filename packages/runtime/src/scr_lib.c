@@ -7968,14 +7968,13 @@ double scr_process_rows(double fd) { return scr_process_dimension(fd, true); }
  * NON-TTY stdin: Node's process.stdin is a Socket with no setRawMode
  * member at all, so the call throws Node's exact catchable TypeError.
  * A TTY call records the mode for process.stdin.isRaw and rawMode. */
-static SCR_TL bool scr_stdin_raw;
 
 /* Which of the three states the last TTY call entered: Node's rawMode, and
  * the one record the name comes from. A call that threw leaves it alone, so
  * isRaw and rawMode always agree. */
 static SCR_TL ScrStdinMode scr_stdin_mode;
 
-bool scr_process_stdin_raw(void) { return scr_stdin_raw; }
+bool scr_process_stdin_raw(void) { return scr_stdin_mode != SCR_STDIN_MODE_COOKED; }
 
 double scr_process_stdin_raw_mode(void) {
   return scr_process_is_tty(0) ? (double)scr_stdin_mode : -1.0;
@@ -8021,29 +8020,27 @@ void scr_process_stdin_restore_mode(void) {
   (void)SetConsoleMode(h, scr_stdin_cooked);
 }
 
-void scr_process_stdin_set_raw_mode(bool raw) {
+bool scr_process_stdin_set_raw_mode(bool raw) {
   if (!isatty(0)) {
     const char msg[] = "process.stdin.setRawMode is not a function";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-    return;
+    return false;
   }
-  scr_stdin_raw = raw;
   /* libuv's uv_tty_set_mode(UV_TTY_MODE_RAW) console half: drop line
    * buffering, echo, and Ctrl-C cooking; restore the entry mode on the
    * way back — the termios save/restore shape, translated. */
   HANDLE h = (HANDLE)_get_osfhandle(0);
   DWORD mode;
-  if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return;
+  if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return false;
   if (raw) {
     if (!scr_stdin_cooked_saved) {
       scr_stdin_cooked = mode;
       scr_stdin_cooked_saved = true;
     }
     mode &= ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
-    (void)SetConsoleMode(h, mode);
-  } else if (scr_stdin_cooked_saved) {
-    (void)SetConsoleMode(h, scr_stdin_cooked);
+    return SetConsoleMode(h, mode) != 0;
   }
+  return !scr_stdin_cooked_saved || SetConsoleMode(h, scr_stdin_cooked) != 0;
 }
 #elif defined(__wasi__)
 void scr_process_stdin_restore_mode(void) {}
@@ -8147,8 +8144,7 @@ static bool scr_stdin_platform_enter(ScrStdinMode mode) {
     scr_stdin_set_raw_fail("ENOTSUP", -4049);
     return false;
   }
-  scr_process_stdin_set_raw_mode(mode == SCR_STDIN_MODE_RAW);
-  return !scr_exc_pending();
+  return scr_process_stdin_set_raw_mode(mode == SCR_STDIN_MODE_RAW);
 }
 #elif defined(__wasi__)
 static bool scr_stdin_platform_enter(ScrStdinMode mode) {
@@ -8164,7 +8160,6 @@ static bool scr_stdin_platform_enter(ScrStdinMode mode) {
 static void scr_stdin_enter(ScrStdinMode mode) {
   if (!scr_stdin_platform_enter(mode)) return;
   scr_stdin_mode = mode;
-  scr_stdin_raw = mode != SCR_STDIN_MODE_COOKED;
 }
 
 /* The mode a string argument names, or false when it names none. */
@@ -8191,8 +8186,6 @@ static void scr_stdin_mode_argument_fail(const ScrStr *mode) {
 void scr_process_stdin_set_raw_mode_bool(bool raw) {
   scr_stdin_enter(raw ? SCR_STDIN_MODE_RAW : SCR_STDIN_MODE_COOKED);
 }
-
-void scr_process_stdin_set_raw_mode_io(void) { scr_stdin_enter(SCR_STDIN_MODE_IO); }
 
 /* A string argument checks the member first, as Node does: on a pipe the
  * call is the is-not-a-function TypeError whatever the string says. */

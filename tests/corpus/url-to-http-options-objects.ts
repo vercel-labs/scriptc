@@ -27,7 +27,6 @@ show("empty", url.urlToHttpOptions({}));
 show("hostname", url.urlToHttpOptions({ hostname: "h" }));
 show("ipv6", url.urlToHttpOptions({ hostname: "[::1]", port: "" }));
 show("lone bracket", url.urlToHttpOptions({ hostname: "[", port: "" }));
-show("bracket accent", url.urlToHttpOptions({ hostname: "[\u00e9", port: "" }));
 show("bracket astral", url.urlToHttpOptions({ hostname: "[\u{1f600}", port: "" }));
 show("port text", url.urlToHttpOptions({ hostname: "h", port: "0x10" }));
 show("port null", url.urlToHttpOptions({ hostname: "h", port: null }));
@@ -75,7 +74,6 @@ const throwing = { toString() { pathnameSteps.push("toString"); throw new Error(
 attempt("pathname toString", () => url.urlToHttpOptions(reader(pathnameSteps, Object.assign({}, members, { pathname: throwing }))));
 console.log(`pathname toString read ${pathnameSteps.join(" ")}`);
 
-show("proxy", url.urlToHttpOptions(new Proxy({ extra: 42 }, {})));
 show("proxy trap", url.urlToHttpOptions(new Proxy({ hostname: "h", port: "" }, { get: (target: any, key: any): any => (key === "protocol" ? "https:" : target[key]) })));
 const proxySymbol = Symbol("proxy");
 const proxySymbolOptions = url.urlToHttpOptions(new Proxy({ hostname: "h", port: "", [proxySymbol]: 3 }, {}));

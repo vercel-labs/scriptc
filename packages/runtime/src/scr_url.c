@@ -2323,81 +2323,6 @@ ScrDyn *scr_url_to_http_options(ScrUrl *u) {
 
 static ScrDyn *url_property_read(const ScrDyn *object, const char *name);
 
-/* `options[key] = value`; the value moves in, and an absent read writes
- * undefined, as Node's own member assignment does. */
-static void url_option_put(ScrDyn *options, const char *key, size_t len, ScrDyn *value) {
-  scr_dyn_obj_set(options, key, len, value ? value : scr_dyn_undefined());
-}
-
-/* Whether a Proxy reports `key` (a string key, or a symbol key its ownKeys
- * trap lists) as an own enumerable member right now, which runs its
- * getOwnPropertyDescriptor trap. */
-static bool url_proxy_key_is_enumerable(const ScrDyn *proxy, ScrDyn *key) {
-  ScrDyn *descriptor = scr_dyn_get_own_property_descriptor((ScrDyn *)proxy, key);
-  if (!descriptor) return false;
-  const ScrDyn *enumerable =
-      descriptor->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(descriptor, "enumerable", 10) : NULL;
-  bool answer = enumerable != NULL && scr_dyn_truthy(enumerable);
-  scr_dyn_release(descriptor);
-  return answer;
-}
-
-/* Object spread over `value`, Node's CopyDataProperties: one snapshot of its
- * own string and symbol keys, then each key's descriptor is looked up again
- * right before its value, so a Proxy's getOwnPropertyDescriptor and get traps
- * interleave per key, a member the source gained after the snapshot is not
- * copied, and a throw stops the spread where Node stops. False with the
- * exception pending. */
-static bool url_options_spread(ScrDyn *options, const ScrDyn *value) {
-  ScrDyn *source = value->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(value)
-                                                  : scr_dyn_retain(value);
-  if (!source) return false;
-  ScrDyn *keys = scr_dyn_own_key_snapshot(source);
-  if (!keys) {
-    scr_dyn_release(source);
-    return false;
-  }
-  bool ok = true;
-  for (size_t i = 0; i < keys->v.arr.len && ok; i++) {
-    ScrDyn *key = keys->v.arr.items[i];
-    bool enumerable;
-    if (source->kind == SCR_DYN_PROXY)
-      enumerable = url_proxy_key_is_enumerable(source, key);
-    else if (key->kind == SCR_DYN_SYMBOL)
-      enumerable = scr_dyn_property_is_enumerable_computed(source, key);
-    else
-      enumerable = scr_dyn_property_is_enumerable(source, key->v.str);
-    if (!enumerable) {
-      ok = !scr_exc_pending();
-      continue;
-    }
-    ScrDyn *member = key->kind == SCR_DYN_SYMBOL
-                         ? scr_dyn_symbol_key_get(source, key, false)
-                         : scr_dyn_obj_read(source, key->v.str->data, key->v.str->len);
-    if (!member) {
-      ok = false;
-      break;
-    }
-    if (key->kind == SCR_DYN_SYMBOL) {
-      scr_dyn_symbol_key_set(options, key, member);
-      scr_dyn_release(member);
-    } else {
-      scr_dyn_obj_set(options, key->v.str->data, key->v.str->len, member);
-    }
-  }
-  scr_dyn_release(keys);
-  scr_dyn_release(source);
-  return ok && !scr_exc_pending();
-}
-
-/* url.urlToHttpOptions over an object that is not a URL: Node's
- * implementation reads hostname, pathname, port, username, password and
- * search, spreads the object's own enumerable fields, then overwrites
- * protocol, hostname (an IPv6 literal without its brackets), hash, search,
- * pathname, path, and href; port becomes Number(port) unless port is '',
- * and auth the decoded username and password when it has credentials. Every
- * step runs in Node's order, so a getter that throws stops the ones after
- * it. */
 static ScrDyn *scr_url_to_http_options_object(const ScrDyn *value) {
   static const char *const names[] = {"hostname", "pathname", "port", "username", "password", "search"};
   ScrDyn *options = scr_dyn_new_obj_null_proto();
@@ -2408,7 +2333,9 @@ static ScrDyn *scr_url_to_http_options_object(const ScrDyn *value) {
     reads[i] = url_property_read(value, names[i]);
     if (!reads[i]) goto fail;
   }
-  if (!url_options_spread(options, value)) goto fail;
+  ScrDyn *spread = scr_dyn_copy_data_properties(options, value);
+  if (!spread) goto fail;
+  scr_dyn_release(spread);
   protocol = url_property_read(value, "protocol");
   if (!protocol) goto fail;
   if (reads[0]->kind == SCR_DYN_STR) {
@@ -2441,14 +2368,14 @@ static ScrDyn *scr_url_to_http_options_object(const ScrDyn *value) {
   }
   hash = url_property_read(value, "hash");
   if (!hash) goto fail;
-  url_option_put(options, "protocol", 8, protocol);
+  scr_dyn_obj_set(options, "protocol", 8, protocol);
   protocol = NULL;
-  url_option_put(options, "hostname", 8, hostname);
+  scr_dyn_obj_set(options, "hostname", 8, hostname);
   hostname = NULL;
-  url_option_put(options, "hash", 4, hash);
+  scr_dyn_obj_set(options, "hash", 4, hash);
   hash = NULL;
-  url_option_put(options, "search", 6, scr_dyn_retain(reads[5]));
-  url_option_put(options, "pathname", 8, scr_dyn_retain(reads[1]));
+  scr_dyn_obj_set(options, "search", 6, scr_dyn_retain(reads[5]));
+  scr_dyn_obj_set(options, "pathname", 8, scr_dyn_retain(reads[1]));
   ScrStr *left = scr_dyn_truthy(reads[1]) ? scr_dyn_string_coerce_js(reads[1]) : scr_str_new("", 0);
   if (!left) goto fail;
   ScrStr *right = scr_dyn_truthy(reads[5]) ? scr_dyn_string_coerce_js(reads[5]) : scr_str_new("", 0);
@@ -2456,17 +2383,12 @@ static ScrDyn *scr_url_to_http_options_object(const ScrDyn *value) {
     scr_str_release(left);
     goto fail;
   }
-  UrlBuf joined;
-  ub_init(&joined);
-  ub_append(&joined, left->data, left->len);
-  ub_append(&joined, right->data, right->len);
-  path = ub_take(&joined);
-  scr_str_release(left);
+  path = scr_str_concat_move(left, right);
   scr_str_release(right);
-  url_option_put(options, "path", 4, scr_dyn_new_str(path));
+  scr_dyn_obj_set(options, "path", 4, scr_dyn_new_str(path));
   href = url_property_read(value, "href");
   if (!href) goto fail;
-  url_option_put(options, "href", 4, href);
+  scr_dyn_obj_set(options, "href", 4, href);
   href = NULL;
   if (!(reads[2]->kind == SCR_DYN_STR && reads[2]->v.str->len == 0)) {
     double number = scr_dyn_number_constructor(reads[2]);
@@ -2493,7 +2415,7 @@ static ScrDyn *scr_url_to_http_options_object(const ScrDyn *value) {
     ub_push(&auth, ':');
     ub_append(&auth, pass->data, pass->len);
     ScrStr *text = ub_take(&auth);
-    url_option_put(options, "auth", 4, scr_dyn_new_str(text));
+    scr_dyn_obj_set(options, "auth", 4, scr_dyn_new_str(text));
     scr_str_release(text);
     scr_str_release(user);
     scr_str_release(pass);

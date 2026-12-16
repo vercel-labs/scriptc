@@ -26801,11 +26801,37 @@ ScrDyn *scr_dyn_assign(ScrDyn *target, const ScrDyn *src) {
   return scr_exc_pending() ? NULL : scr_dyn_retain(target);
 }
 
+static void scr_dyn_copy_proxy_data_properties(ScrDyn *target, const ScrDyn *src) {
+  ScrDyn *keys = scr_dyn_own_key_snapshot(src);
+  if (keys == NULL) return;
+  for (size_t i = 0; i < keys->v.arr.len && !scr_exc_pending(); i++) {
+    ScrDyn *key = keys->v.arr.items[i];
+    ScrDyn *descriptor = scr_dyn_get_own_property_descriptor((ScrDyn *)src, key);
+    const ScrDyn *enumerable =
+        descriptor != NULL && descriptor->kind == SCR_DYN_OBJ
+            ? scr_dyn_obj_get(descriptor, "enumerable", 10)
+            : NULL;
+    bool include = enumerable != NULL && scr_dyn_truthy(enumerable);
+    scr_dyn_release(descriptor);
+    if (scr_exc_pending()) break;
+    if (!include) continue;
+    ScrDyn *value = key->kind == SCR_DYN_SYMBOL
+                        ? scr_dyn_symbol_key_get(src, key, false)
+                        : scr_dyn_obj_read(src, key->v.str->data, key->v.str->len);
+    if (value == NULL) break;
+    if (key->kind == SCR_DYN_SYMBOL) scr_dyn_symbol_key_set(target, key, value);
+    else scr_dyn_copy_property(target, key->v.str, value, true);
+    scr_dyn_release(value);
+  }
+  scr_dyn_release(keys);
+}
+
 /* Object literal spread creates data properties, bypassing existing
  * setters and replacing configurable accessors on the fresh literal. */
 ScrDyn *scr_dyn_copy_data_properties(ScrDyn *target, const ScrDyn *src) {
   if (target->kind != SCR_DYN_OBJ) return NULL; /* compiler-owned literal */
-  scr_dyn_assign_from(target, src, true);
+  if (src->kind == SCR_DYN_PROXY) scr_dyn_copy_proxy_data_properties(target, src);
+  else scr_dyn_assign_from(target, src, true);
   return scr_exc_pending() ? NULL : scr_dyn_retain(target);
 }
 

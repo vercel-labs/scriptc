@@ -270,7 +270,7 @@ import { LlvmDebugInfo } from "./debug-info.js";
 import { StackCallbacks } from "./stack-callbacks.js";
 import { findAppendedArrayLiterals, reservedArrayLength } from "./appended-array-literals.js";
 import { AmbientReceiverReaders, findConstantCallbacks } from "./constant-callbacks.js";
-import { findAlwaysInlineClosures } from "./inline-budget.js";
+import { findInlineHintClosures } from "./inline-budget.js";
 import {
   findLentRecordFields,
   findLentStringParameters,
@@ -1965,8 +1965,8 @@ export class LlEmitter {
   readonly constantCallbacks: Map<string, Map<string, string>>;
   currentConstantCallbacks: ReadonlyMap<string, string> = new Map();
   /** Lifted closures whose body stays under the transitive inline budget
-   * (inline-budget.ts): only these get the alwaysinline hint. */
-  readonly alwaysInlineClosures: ReadonlySet<string>;
+   * (inline-budget.ts): only these get the inline hint. */
+  readonly inlineHintClosures: ReadonlySet<string>;
   /** The current function's running maximum and minimum updates, whose
    * branches are weighted as rarely taken (running-extrema.ts). */
   runningExtrema: ReadonlySet<IrStmt> = new Set();
@@ -3106,11 +3106,7 @@ export class LlEmitter {
       };
     }
     this.constantCallbacks = findConstantCallbacks(mod, this.callLifetimes, this.nodeIndex);
-    this.alwaysInlineClosures = findAlwaysInlineClosures(
-      mod,
-      this.nodeIndex,
-      this.constantCallbacks,
-    );
+    this.inlineHintClosures = findInlineHintClosures(mod, this.nodeIndex, this.constantCallbacks);
     this.stackCallbacks = new StackCallbacks(this.fnByName);
     this.receiverReaders = new AmbientReceiverReaders(this.fnByName, this.nodeIndex);
     this.stackCaptures = new StackCaptures(this.fnByName, this.callLifetimes, this.stackCallbacks);
@@ -4462,6 +4458,15 @@ export class LlEmitter {
       this.declare("declare void @scr_conversion_trace(ptr)");
       this.B.line(`call void @scr_conversion_trace(ptr ${this.cstr(text)})`);
     };
+  }
+
+  /** Whether `fn`'s frame names itself by its interned function name and file
+   * (scr_stack_enter_named) instead of holding a preformatted line: every
+   * frame without positions does, except the functions
+   * `Error.captureStackTrace` names, which the runtime finds by their text
+   * (frameAnchors). */
+  namedFrame(fn: IrFunction): boolean {
+    return this.framePositionsOf(fn) === null && !this.frameAnchors.has(fn.name);
   }
 
   /** The positions `fn`'s frame takes, or null when its frame (if it has

@@ -31,10 +31,11 @@ function write(o, v) { o.x = v; }
 function bump(o) { o.n += 1; }
 function at(a, i) { return a[i]; }
 function call(o) { return o.m(); }
+function has(o) { return o.style !== undefined; }
 var o = dyn({ x: 1, n: 0, m: function () { return 2; } });
 write(o, 3);
 bump(o);
-console.log(read(o), at(dyn([5, 6]), 1), call(o), o.n);
+console.log(read(o), at(dyn([5, 6]), 1), call(o), o.n, has(o));
 `,
     );
     const result = await compile(entry, { outDir: dir, outPath, outputKind: "ir" });
@@ -60,6 +61,15 @@ console.log(read(o), at(dyn([5, 6]), 1), call(o), o.n);
       );
     expect(body(llvm, "at")).toContain("@scr_js_keyed_probe(");
     expect(body(llvm, "call")).toContain("@scr_js_load_probe(");
+    // A get site answers a cached absent key inline (undefined, no call);
+    // a method read leaves absent methods to its slow path.
+    expect(llvm).toContain("@scr_js_absent_layout = external constant i8");
+    expect(body(llvm, "read")).toMatch(/icmp eq ptr %t\d+, @scr_js_absent_layout$/m);
+    expect(body(llvm, "call")).not.toContain("@scr_js_absent_layout");
+    // `!== undefined` tests the read's jsval word in place: no dyn node is
+    // built for an immediate.
+    expect(body(llvm, "has")).toMatch(/icmp eq i64 %t\d+, -1970324836974592$/m);
+    expect(body(llvm, "has")).not.toContain("@scr_js_to_dyn");
     // A compound assignment stores its result's jsval word in the slot: the
     // old word is loaded, the new one stored, and an old cell released.
     expect(body(llvm, "bump")).toMatch(/store ptr %t\d+, ptr %t\d+/);

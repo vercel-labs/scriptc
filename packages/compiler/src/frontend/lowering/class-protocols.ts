@@ -6,7 +6,7 @@ import {
 } from "../../node-islands/boundary.js";
 import { extendsElementOf } from "../heritage-elements.js";
 import { isJsSourceFile } from "../program.js";
-import { isDynHostObjectType } from "../type-mapper.js";
+import { isConsoleObjectType, isDynHostObjectType } from "../type-mapper.js";
 import { bindsIslandExport } from "./lower-node-island.js";
 
 /** Whether a literal method implements a protocol the ENGINE reaches by
@@ -3033,7 +3033,8 @@ export class ClassProtocols {
       return ts.constituentTypes(type).some((part) => this.isRuntimeBacked(part));
     const mapped = this.mappedViewSource(type);
     if (mapped !== null && this.isRuntimeBacked(mapped)) return true;
-    if (isDynHostObjectType(type, this.hostTypeCtx)) return true;
+    if (isDynHostObjectType(type, this.hostTypeCtx) && !isConsoleObjectType(type, this.hostTypeCtx))
+      return true;
     const symbol = type.getSymbol();
     return symbol !== undefined && this.runtimeViews.has(symbol);
   }

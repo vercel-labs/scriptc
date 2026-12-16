@@ -105,6 +105,23 @@ export function lowerCreateEcdh(lowerer: Lowerer, call: ts.CallExpression): IrEx
   };
 }
 
+/** Methods an ECDH handle answers through its prototype chain: `constructor`
+ * is ECDH.prototype's own method, and the rest are inherited from
+ * Object.prototype, including the legacy __defineGetter__ family. */
+const PROTOTYPE_METHODS = new Set([
+  "constructor",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "toString",
+  "valueOf",
+]);
+
 const ECDH_METHODS = new Set([
   "generateKeys",
   "computeSecret",
@@ -210,9 +227,20 @@ export function lowerEcdhCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr
   }
   if (!isEcdhType(lowerer, lowerer.typeOf(access.expression))) return null;
   const loc = locOf(call);
+  if (call.arguments.nodes.some(ts.isSpreadElement))
+    lowerer.noLowering(`ECDH.${name} with spread arguments`, call);
   if (!ECDH_METHODS.has(name)) {
-    // Node reads the member as undefined and throws a TypeError once the
-    // receiver and arguments are evaluated.
+    // Prototype methods answer in Node through the handle's prototype
+    // chain, which the native handle cannot reproduce, so the call is
+    // refused. Any other member is undefined and throws a TypeError once
+    // the receiver and arguments are evaluated.
+    if (PROTOTYPE_METHODS.has(name))
+      lowerer.noLowering(
+        `ECDH.${name}`,
+        call,
+        "generateKeys(), computeSecret(), getPublicKey(), getPrivateKey(), " +
+          "setPrivateKey() and setPublicKey() are supported",
+      );
     const evaluated = [access.expression, ...call.arguments.nodes].map((node): IrStmt => ({
       kind: "exprStmt",
       expr: lowerer.lowerExpr(node),
@@ -226,8 +254,6 @@ export function lowerEcdhCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr
       loc,
     };
   }
-  if (call.arguments.nodes.some(ts.isSpreadElement))
-    lowerer.noLowering(`ECDH.${name} with spread arguments`, call);
   refuseViewKeyWithEncoding(lowerer, call, name);
   // setPublicKey has no @types/node declaration.
   if (name !== "setPublicKey") refuseUnmatchedOverload(lowerer, call, `ECDH.${name}`);

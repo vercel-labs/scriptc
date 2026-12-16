@@ -458,6 +458,11 @@ console.log(lib.total([1, 2, 3]));
     // The length read answers from the native array's length.
     expect(fn).toContain("icg.rest");
     expect(fn).toContain("@scr_js_get_probe_native(");
+    // A string's length is its UTF-16 unit count, read inline from the
+    // string; other receivers keep the probe.
+    expect(fn).toMatch(/icg\.str\d*:\n {2}%t\d+ = getelementptr inbounds i8, ptr %t\d+, i64 16/);
+    expect(fn).toMatch(/call double @sc_str_utf16_len\(ptr %t\d+\)/);
+    expect(llvm).toContain("define internal double @sc_str_utf16_len(");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

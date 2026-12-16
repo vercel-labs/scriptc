@@ -86,6 +86,28 @@ function chainTailDot(
   }
 }
 
+/** The call whose `?.` guard a CALL TAIL short-circuits with: `f?.()(arg)`,
+ * `a.m?.()(arg)`, `f?.()[i](arg)`. A call chained directly on an optional
+ * call reads nothing when that call's callee is nullish — JS answers
+ * undefined for the whole chain instead of throwing on the call of undefined
+ * — so the outer call lowers INSIDE the guard, on the guarded call's result,
+ * exactly like a member tail's later steps. `chainTailInner` names the last
+ * call before the first `?.` token; this is that call when it carries the
+ * live guard itself or in its own callee spine (`f?.()`, `a.m?.()`) and the
+ * node above it is a non-optional call. Null for the steps the plain entries
+ * own: a token on `expr` itself (`f?.()`, `a?.m()`), a token on `expr`'s
+ * immediate callee member (`a?.b(arg)` — the same plain entry), and a guard
+ * already being lowered (the chain's own re-dispatch and its bound receiver
+ * reads). */
+function chainTailCall(lowerer: Lowerer, expr: ts.Expression): ts.CallExpression | null {
+  if (!ts.isCallExpression(expr) || expr.questionDotToken) return null;
+  if (lowerer.chainRecvByNode.has(expr) || lowerer.chainHandled.has(expr)) return null;
+  const inner = chainTailInner(expr);
+  if (inner === null || inner === expr) return null;
+  if (lowerer.chainRecvByNode.has(inner) || lowerer.chainHandled.has(inner)) return null;
+  return hasOptionalChainGuard(inner, lowerer) ? inner : null;
+}
+
 /** True when `expr` is `require.main.filename` (either dot optional) on
  * the AMBIENT CommonJS require — the entry-module identity read. The
  * value is the ENTRY file's path, a compile-time constant like
@@ -104,7 +126,11 @@ export function isRequireMainFilename(lowerer: Lowerer, expr: ts.Expression): bo
 
 export function isOptionalChainTail(lowerer: Lowerer, expr: ts.Expression): boolean {
   const tail = chainTailDot(lowerer, expr);
-  if (!tail) return false;
+  // A CALL tail (`f?.()(arg)`): the guard sits behind an optional call, so
+  // no member step carries it — the call step does (chainTailCall). The
+  // whole chain short-circuits with that guard, so the outer call is a tail
+  // exactly as `x?.trim().toLowerCase()`'s later steps are.
+  if (!tail) return chainTailCall(lowerer, expr) !== null;
   const recvTs = lowerer.typeOf(tail.expression);
   // An `any` receiver short-circuits the whole tail too: `a?.b.c` reads
   // `.c` normally once `a` is present.
@@ -345,6 +371,17 @@ export function lowerOptionalChain(
     // checker type narrowed non-nullish below (the tag test proved it).
     const tail = chainTailDot(lowerer, expr);
     if (!tail) {
+      // `f?.()(arg)`: a call chained on an optional CALL. Its guard is the
+      // inner call's own `?.` (or one in that call's spine), so there is no
+      // member step to name as the chain's dot: enter at the guarded call
+      // and lower this call, the rest of the tail, inside the guard. A
+      // guard that folds away (a never-nullish callee) re-lowers this call
+      // with the guard marked handled, so the plain call is the value.
+      const inner = chainTailCall(lowerer, expr);
+      if (inner !== null) {
+        const lowered = runChainTail(lowerer, inner, expr);
+        if (lowered !== null) return lowered;
+      }
       // A `f?.()` step under a member tail, or no token at all (a
       // dispatch bug): short-circuiting those is not modeled.
       lowerer.unsupported(

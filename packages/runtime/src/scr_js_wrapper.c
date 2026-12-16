@@ -30,6 +30,7 @@ enum {
   SCR_JS_WRAPPER_STRING = 0,
   SCR_JS_WRAPPER_NUMBER = 1,
   SCR_JS_WRAPPER_BOOLEAN = 2,
+<<<<<<< HEAD
   /* napi_coerce_to_object boxes these two kinds too, as Node does. */
   SCR_JS_WRAPPER_BIGINT = 3,
   SCR_JS_WRAPPER_SYMBOL = 4,
@@ -39,6 +40,22 @@ enum {
 static const char *const scr_js_wrapper_names[SCR_JS_WRAPPER_KINDS] = { "String", "Number",
                                                                        "Boolean", "BigInt",
                                                                        "Symbol" };
+=======
+  SCR_JS_WRAPPER_BIGINT = 3,
+  SCR_JS_WRAPPER_SYMBOL = 4,
+};
+
+#define SCR_JS_WRAPPER_KINDS 5
+
+static const char *const scr_js_wrapper_names[SCR_JS_WRAPPER_KINDS] = {
+  "String", "Number", "Boolean", "BigInt", "Symbol" };
+
+static const ScrDynKind scr_js_wrapper_primitive_kinds[SCR_JS_WRAPPER_KINDS] = {
+  SCR_DYN_STR, SCR_DYN_NUM, SCR_DYN_BOOL, SCR_DYN_BIGINT, SCR_DYN_SYMBOL };
+
+static ScrDyn *const scr_js_wrapper_no_constructors[SCR_JS_WRAPPER_KINDS] = {
+  NULL, NULL, NULL, NULL, NULL };
+>>>>>>> pr-5317
 
 typedef struct ScrJsWrapperSlot {
   size_t rc;
@@ -47,11 +64,25 @@ typedef struct ScrJsWrapperSlot {
   ScrDyn *object;    /* borrowed: the wrapper that owns this slot */
 } ScrJsWrapperSlot;
 
+<<<<<<< HEAD
 static SCR_TL ScrDyn *scr_js_wrapper_prototypes[SCR_JS_WRAPPER_KINDS];
 /* Seeded per thread, like the prototypes themselves: a worker that boxes a
  * primitive before reading X.prototype must still seed its own prototype's
  * constructor when the read comes. */
 static SCR_TL bool scr_js_wrapper_protos_seeded[SCR_JS_WRAPPER_KINDS];
+=======
+static void scr_js_wrapper_install_consumers(void);
+
+/* Node's DataCloneError for a Symbol wrapper: structured clone and messages
+ * cannot carry one. */
+static void scr_js_wrapper_symbol_clone_error(void) {
+  static const char message[] = "[object Symbol] could not be cloned.";
+  scr_throw_domex("DataCloneError", message);
+}
+
+static SCR_TL ScrDyn *scr_js_wrapper_prototypes[SCR_JS_WRAPPER_KINDS];
+static SCR_TL ScrDyn *scr_js_wrapper_constructors[SCR_JS_WRAPPER_KINDS];
+>>>>>>> pr-5317
 static SCR_TL bool scr_js_wrapper_cleanup_registered;
 /* The interned Boolean.prototype.valueOf (0) and toString (1) values read
  * as functions in a JavaScript source. */
@@ -89,8 +120,10 @@ static void scr_js_wrapper_cleanup(void) {
   for (int i = 0; i < SCR_JS_WRAPPER_KINDS; i++) {
     ScrDyn *prototype = scr_js_wrapper_prototypes[i];
     scr_js_wrapper_prototypes[i] = NULL;
-    scr_js_wrapper_protos_seeded[i] = false;
     scr_dyn_release(prototype);
+    ScrDyn *constructor = scr_js_wrapper_constructors[i];
+    scr_js_wrapper_constructors[i] = NULL;
+    scr_dyn_release(constructor);
   }
   for (int i = 0; i < 2; i++) {
     ScrDyn *method = scr_js_wrapper_boolean_methods[i];
@@ -109,8 +142,10 @@ static void scr_js_wrapper_type_error(const char *method, int kind) {
   ScrJsonBuf text;
   scr_jb_init(&text);
   scr_jb_puts(&text, scr_js_wrapper_names[kind]);
-  scr_jb_puts(&text, ".prototype.");
+  scr_jb_puts(&text, ".prototype");
+  scr_jb_puts(&text, method[0] == '[' ? " " : ".");
   scr_jb_puts(&text, method);
+<<<<<<< HEAD
   scr_jb_puts(&text, " requires that 'this' be a");
   const char *article = kind == SCR_JS_WRAPPER_STRING   ? " String"
                         : kind == SCR_JS_WRAPPER_NUMBER ? " Number"
@@ -118,6 +153,10 @@ static void scr_js_wrapper_type_error(const char *method, int kind) {
                         : kind == SCR_JS_WRAPPER_BIGINT ? " BigInt"
                                                         : " Symbol";
   scr_jb_puts(&text, article);
+=======
+  scr_jb_puts(&text, " requires that 'this' be a ");
+  scr_jb_puts(&text, scr_js_wrapper_names[kind]);
+>>>>>>> pr-5317
   ScrStr *message = scr_jb_finish(&text);
   scr_throw_error_msg(SCR_ERR_TYPE, message->data, message->len);
   scr_str_release(message);
@@ -127,11 +166,15 @@ static void scr_js_wrapper_type_error(const char *method, int kind) {
  * `self` (+1) when it is that primitive or a wrapper of that kind, else
  * Node's TypeError naming `method` and NULL. */
 static ScrDyn *scr_js_wrapper_this_value(const ScrDyn *self, int kind, const char *method) {
+<<<<<<< HEAD
   ScrDynKind want = kind == SCR_JS_WRAPPER_STRING   ? SCR_DYN_STR
                     : kind == SCR_JS_WRAPPER_NUMBER ? SCR_DYN_NUM
                     : kind == SCR_JS_WRAPPER_BOOLEAN ? SCR_DYN_BOOL
                     : kind == SCR_JS_WRAPPER_BIGINT ? SCR_DYN_BIGINT
                                                      : SCR_DYN_SYMBOL;
+=======
+  ScrDynKind want = scr_js_wrapper_primitive_kinds[kind];
+>>>>>>> pr-5317
   if (self->kind == want) return scr_dyn_retain((ScrDyn *)self);
   ScrJsWrapperSlot *slot = scr_js_wrapper_slot_of(self);
   if (slot && slot->kind == kind) {
@@ -172,6 +215,7 @@ static ScrDyn *scr_js_wrapper_string_result(ScrStr *text) {
 static ScrDyn *scr_js_wrapper_apply(int kind, const char *method, ScrDyn *primitive,
                                     ScrDyn *const *args, size_t argc) {
   if (strcmp(method, "valueOf") == 0) return scr_dyn_retain(primitive);
+<<<<<<< HEAD
   if (kind == SCR_JS_WRAPPER_BIGINT) {
     /* BigInt.prototype.toString(radix = 10); toLocaleString is the same
      * decimal text. */
@@ -188,6 +232,17 @@ static ScrDyn *scr_js_wrapper_apply(int kind, const char *method, ScrDyn *primit
     if (strcmp(method, "toString") == 0)
       return scr_js_wrapper_string_result(primitive->v.symbol.render(primitive->v.symbol.value));
     return NULL;
+=======
+  if (kind == SCR_JS_WRAPPER_SYMBOL) {
+    if (strcmp(method, "toString") == 0)
+      return scr_js_wrapper_string_result(primitive->v.symbol.render(primitive->v.symbol.value));
+  }
+  if (kind == SCR_JS_WRAPPER_BIGINT && strcmp(method, "toString") == 0) {
+    double radix = 10;
+    if (argc > 0 && args[0]->kind != SCR_DYN_UNDEF && !scr_dyn_number_coerce_js(args[0], &radix))
+      return NULL;
+    return scr_js_wrapper_string_result(scr_bigint_to_string(primitive->v.bigint, radix));
+>>>>>>> pr-5317
   }
   if (kind == SCR_JS_WRAPPER_BOOLEAN) {
     const char *text = primitive->v.b ? "true" : "false";
@@ -230,7 +285,7 @@ static ScrDyn *scr_js_wrapper_apply(int kind, const char *method, ScrDyn *primit
   scr_jb_puts(&text, scr_js_wrapper_names[kind]);
   scr_jb_puts(&text, ".prototype.");
   scr_jb_puts(&text, method);
-  scr_jb_puts(&text, " called through its function value is not supported yet");
+  scr_jb_puts(&text, " on a primitive wrapper object is not supported yet");
   ScrStr *message = scr_jb_finish(&text);
   scr_throw_error_msg_code(SCR_ERR_ERROR, message->data, message->len, "SC2020");
   scr_str_release(message);
@@ -420,33 +475,121 @@ static ScrDyn *scr_js_wrapper_object(int kind, ScrDyn *primitive) {
   return object;
 }
 
+/* Symbol.prototype.description's getter (scr_js_wrapper_define_description):
+ * the receiver's symbol description, or undefined when it has none. */
+static ScrDyn *scr_js_wrapper_description_get(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  (void)args;
+  (void)argc;
+  ScrDyn *self = scr_dyn_this_get();
+  ScrDyn *primitive = scr_js_wrapper_this_value(self, SCR_JS_WRAPPER_SYMBOL, "description");
+  scr_dyn_release(self);
+  if (!primitive) return NULL;
+  ScrStr *description = primitive->v.symbol.description
+                            ? primitive->v.symbol.description(primitive->v.symbol.value)
+                            : NULL;
+  ScrDyn *result = description ? scr_dyn_new_str(description) : scr_dyn_retain(scr_dyn_undefined());
+  scr_str_release(description);
+  scr_dyn_release(primitive);
+  return result;
+}
+
+/* Defines the Symbol.prototype.description getter: non-enumerable, no
+ * setter, configurable, like Node's. */
+static void scr_js_wrapper_define_description(ScrDyn *prototype) {
+  ScrClosure *closure = scr_closure_new(NULL, 0);
+  ScrDyn *getter =
+      scr_dyn_new_func(closure, scr_js_wrapper_description_get, 0, "native:wrapper", "description");
+  scr_dyn_obj_set_accessor(prototype, "description", 11, getter, NULL);
+  scr_js_wrapper_set_attrs(prototype, "description", 11, true, false, true);
+}
+
+/* Symbol.prototype[Symbol.toPrimitive]: the receiver's symbol, so ToString
+ * and ToNumber of a Symbol wrapper throw the symbol conversion TypeError as
+ * in Node. */
+static ScrDyn *scr_js_wrapper_symbol_to_primitive(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  (void)args;
+  (void)argc;
+  ScrDyn *self = scr_dyn_this_get();
+  ScrDyn *primitive = scr_js_wrapper_this_value(self, SCR_JS_WRAPPER_SYMBOL, "[ @@toPrimitive ]");
+  scr_dyn_release(self);
+  return primitive;
+}
+
+/* Defines Symbol.prototype's Symbol.toPrimitive member: non-enumerable,
+ * non-writable, configurable, like Node's. The symbol exists once the
+ * program has made it or this member asks for it. */
+static void scr_js_wrapper_define_symbol_to_primitive(ScrDyn *prototype) {
+  const ScrDyn *key = scr_dyn_to_primitive_symbol();
+  if (!key && scr_sym_well_known_make_hook) {
+    scr_sym_well_known_make_hook("toPrimitive", 11);
+    key = scr_dyn_to_primitive_symbol();
+  }
+  if (!key) return;
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  ScrClosure *closure = scr_closure_new(NULL, 0);
+  scr_dyn_obj_set(descriptor, "value", 5,
+                  scr_dyn_new_func(closure, scr_js_wrapper_symbol_to_primitive, 1,
+                                   "native:wrapper", "[Symbol.toPrimitive]"));
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  ScrDyn *defined = scr_dyn_define_property(prototype, (ScrDyn *)key, descriptor);
+  scr_dyn_release(defined);
+  scr_dyn_release(descriptor);
+}
+
+/* Symbol.toStringTag of a builtin prototype: `tag` as a non-writable,
+ * non-enumerable, configurable property, as Node defines it. The symbol
+ * exists once the program has made it or this property asks for it. */
+static void scr_js_wrapper_define_tag(ScrDyn *prototype, const char *tag) {
+  const ScrDyn *key = scr_dyn_to_string_tag_symbol();
+  if (!key && scr_sym_well_known_make_hook) {
+    scr_sym_well_known_make_hook("toStringTag", 11);
+    key = scr_dyn_to_string_tag_symbol();
+  }
+  if (!key) return;
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  ScrStr *text = scr_str_new(tag, strlen(tag));
+  scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_new_str(text));
+  scr_str_release(text);
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  ScrDyn *defined = scr_dyn_define_property(prototype, (ScrDyn *)key, descriptor);
+  scr_dyn_release(defined);
+  scr_dyn_release(descriptor);
+}
+
+/* Records the program's compiled constructor for one kind; the first install
+ * for a kind stands. A prototype this thread built before the install takes
+ * the value now, and one a program changed keeps what it set. */
+void scr_js_wrapper_install_constructors(double kind_number, ScrDyn *constructor) {
+  int kind = (int)kind_number;
+  if (!constructor || kind < 0 || kind >= SCR_JS_WRAPPER_KINDS) return;
+  if (scr_js_wrapper_constructors[kind]) return;
+  scr_js_wrapper_register_cleanup();
+  scr_js_wrapper_constructors[kind] = scr_dyn_retain(constructor);
+  ScrDyn *prototype = scr_js_wrapper_prototypes[kind];
+  if (prototype && scr_dyn_obj_index_of(prototype, "constructor", 11) == SIZE_MAX &&
+      scr_dyn_is_extensible(prototype)) {
+    scr_js_wrapper_define_hidden(prototype, "constructor", scr_dyn_retain(constructor));
+    scr_dyn_fn_seed_prototype(constructor, scr_dyn_retain(prototype));
+  }
+}
+
 /* The kind's prototype object (borrowed), built on first use with
  * `constructor` (the compiled constructor value) and the members above.
- * As in Node, it is itself a wrapper of "", 0 or false, so its valueOf
- * and toString answer that primitive; its own prototype is
+ * As in Node, a String, Number or Boolean prototype is itself a wrapper of
+ * "", 0 or false, so its valueOf and toString answer that primitive; the
+ * BigInt and Symbol prototypes hold no primitive, so every member of theirs
+ * rejects the prototype as a receiver. Its own prototype is
  * Object.prototype. */
 static ScrDyn *scr_js_wrapper_prototype(int kind, ScrDyn *constructor) {
-  if (scr_js_wrapper_prototypes[kind]) {
-    /* The prototype may have been built first for Object.getPrototypeOf,
-     * before any X.prototype read named its constructor: seed it now. */
-    if (constructor && !scr_js_wrapper_protos_seeded[kind]) {
-      ScrDyn *prototype = scr_js_wrapper_prototypes[kind];
-      /* Node's builtin prototypes carry `constructor` from the start; one
-       * this unit built for Object.getPrototypeOf grows it on the first
-       * X.prototype read. A program that froze, sealed or made the object
-       * non-extensible before that read leaves no slot for it: the member
-       * Node would have had cannot be added now, and defining it is the
-       * engine's TypeError, not the program's — so only the constructor's
-       * own `prototype` link is completed. */
-      if (scr_dyn_obj_index_of(prototype, "constructor", 11) != SIZE_MAX ||
-          scr_dyn_is_extensible(prototype))
-        scr_js_wrapper_define_hidden(prototype, "constructor", scr_dyn_retain(constructor));
-      scr_dyn_fn_seed_prototype(constructor, scr_dyn_retain(prototype));
-      scr_js_wrapper_protos_seeded[kind] = true;
-    }
-    return scr_js_wrapper_prototypes[kind];
-  }
+  if (scr_js_wrapper_prototypes[kind]) return scr_js_wrapper_prototypes[kind];
   scr_js_wrapper_register_cleanup();
+<<<<<<< HEAD
   ScrDyn *primitive;
   if (kind == SCR_JS_WRAPPER_STRING) {
     ScrStr *empty = scr_str_new("", 0);
@@ -460,28 +603,48 @@ static ScrDyn *scr_js_wrapper_prototype(int kind, ScrDyn *constructor) {
     ScrSym *symbol = scr_sym_new(NULL);
     primitive = scr_dyn_new_symbol(symbol);
     scr_sym_release(symbol);
+=======
+  ScrDyn *prototype;
+  if (kind == SCR_JS_WRAPPER_BIGINT || kind == SCR_JS_WRAPPER_SYMBOL) {
+    prototype = scr_dyn_new_obj();
+>>>>>>> pr-5317
   } else {
-    primitive = kind == SCR_JS_WRAPPER_NUMBER ? scr_dyn_new_num(0) : scr_dyn_new_bool(false);
+    ScrDyn *primitive;
+    if (kind == SCR_JS_WRAPPER_STRING) {
+      ScrStr *empty = scr_str_new("", 0);
+      primitive = scr_dyn_new_str(empty);
+      scr_str_release(empty);
+    } else {
+      primitive = kind == SCR_JS_WRAPPER_NUMBER ? scr_dyn_new_num(0) : scr_dyn_new_bool(false);
+    }
+    prototype = scr_js_wrapper_object(kind, primitive);
+    scr_dyn_release(primitive);
   }
-  ScrDyn *prototype = scr_js_wrapper_object(kind, primitive);
-  scr_dyn_release(primitive);
-  if (constructor) {
-    scr_js_wrapper_define_hidden(prototype, "constructor", scr_dyn_retain(constructor));
-    scr_js_wrapper_protos_seeded[kind] = true;
+  ScrDyn *own_constructor = constructor ? constructor : scr_js_wrapper_constructors[kind];
+  if (own_constructor) {
+    scr_js_wrapper_define_hidden(prototype, "constructor", scr_dyn_retain(own_constructor));
+    scr_dyn_fn_seed_prototype(own_constructor, scr_dyn_retain(prototype));
   }
+<<<<<<< HEAD
   const ScrJsWrapperMember *members = kind == SCR_JS_WRAPPER_STRING   ? scr_js_wrapper_string_members
                                       : kind == SCR_JS_WRAPPER_NUMBER ? scr_js_wrapper_number_members
                                       : kind == SCR_JS_WRAPPER_BOOLEAN
                                           ? scr_js_wrapper_boolean_members
                                       : kind == SCR_JS_WRAPPER_BIGINT ? scr_js_wrapper_bigint_members
                                                                       : scr_js_wrapper_symbol_members;
+=======
+  const ScrJsWrapperMember *members = kind == SCR_JS_WRAPPER_STRING ? scr_js_wrapper_string_members
+                                    : kind == SCR_JS_WRAPPER_NUMBER ? scr_js_wrapper_number_members
+                                    : kind == SCR_JS_WRAPPER_BOOLEAN ? scr_js_wrapper_boolean_members
+                                    : kind == SCR_JS_WRAPPER_BIGINT ? scr_js_wrapper_bigint_members
+                                    : scr_js_wrapper_symbol_members;
+>>>>>>> pr-5317
   for (const ScrJsWrapperMember *m = members; m->name; m++)
     scr_js_wrapper_define_hidden(prototype, m->name, scr_js_wrapper_method_value(m->name, kind, m->length));
-  /* The constructor's own `prototype` member is this object, as in Node:
-   * `Boolean.prototype === Object(true).constructor.prototype`, and every
-   * wrapper's chain ends here. It is non-writable, non-enumerable and
-   * non-configurable, like a builtin constructor's. */
-  if (constructor) scr_dyn_fn_seed_prototype(constructor, scr_dyn_retain(prototype));
+  if (kind == SCR_JS_WRAPPER_SYMBOL) scr_js_wrapper_define_description(prototype);
+  if (kind == SCR_JS_WRAPPER_SYMBOL) scr_js_wrapper_define_symbol_to_primitive(prototype);
+  if (kind == SCR_JS_WRAPPER_BIGINT || kind == SCR_JS_WRAPPER_SYMBOL)
+    scr_js_wrapper_define_tag(prototype, scr_js_wrapper_names[kind]);
   scr_js_wrapper_prototypes[kind] = prototype;
   return prototype;
 }
@@ -493,7 +656,7 @@ static ScrDyn *scr_js_wrapper_prototype(int kind, ScrDyn *constructor) {
  * "Number" or "Boolean"); `constructor` is that compiled constructor value
  * (borrowed), which receives the prototype. +1. */
 ScrDyn *scr_dyn_builtin_prototype(const ScrStr *kind, ScrDyn *constructor) {
-  for (int k = 0; k < 3; k++) {
+  for (int k = 0; k < SCR_JS_WRAPPER_KINDS; k++) {
     size_t len = strlen(scr_js_wrapper_names[k]);
     if (kind->len == len && memcmp(kind->data, scr_js_wrapper_names[k], len) == 0)
       return scr_dyn_retain(scr_js_wrapper_prototype(k, constructor));
@@ -512,7 +675,8 @@ ScrDyn *scr_js_wrapper_boolean_prototype(ScrDyn *constructor) {
 
 /* The wrapper of kind `kind` over `primitive` (borrowed; already the
  * converted primitive). +1. */
-static ScrDyn *scr_js_wrapper_make(int kind, ScrDyn *primitive, ScrDyn *const constructors[3]) {
+static ScrDyn *scr_js_wrapper_make(int kind, ScrDyn *primitive,
+                                  ScrDyn *const constructors[SCR_JS_WRAPPER_KINDS]) {
   ScrDyn *object = scr_js_wrapper_object(kind, primitive);
   object->prototype =
       scr_dyn_retain(scr_js_wrapper_prototype(kind, kind < 3 ? constructors[kind] : NULL));
@@ -521,12 +685,17 @@ static ScrDyn *scr_js_wrapper_make(int kind, ScrDyn *primitive, ScrDyn *const co
 
 /* structuredClone's copy of a wrapper: the same kind over the same
  * primitive, sharing this thread's prototype of that kind (which exists
- * because the original does). NULL for a value that is not a wrapper. */
+ * because the original does). NULL for a value that is not a wrapper, and
+ * for a Symbol wrapper, which cannot be cloned. */
 static ScrDyn *scr_js_wrapper_clone_value(const ScrDyn *value) {
   ScrJsWrapperSlot *slot = scr_js_wrapper_slot_of(value);
   if (!slot) return NULL;
-  ScrDyn *const constructors[3] = {NULL, NULL, NULL};
-  ScrDyn *copy = scr_js_wrapper_make(slot->kind, slot->primitive, constructors);
+  if (slot->kind == SCR_JS_WRAPPER_SYMBOL) {
+    scr_js_wrapper_slot_drop(slot);
+    scr_js_wrapper_symbol_clone_error();
+    return NULL;
+  }
+  ScrDyn *copy = scr_js_wrapper_make(slot->kind, slot->primitive, scr_js_wrapper_no_constructors);
   scr_js_wrapper_slot_drop(slot);
   return copy;
 }
@@ -537,23 +706,60 @@ static bool scr_js_wrapper_is_value(const ScrDyn *value) {
   return slot != NULL;
 }
 
-static const ScrMessageWrapperOps scr_js_wrapper_message_ops = { scr_js_wrapper_is_value };
+/* The wrapper as a message node's payload: its [[PrimitiveValue]] (+1), or
+ * true with NULL for a Symbol wrapper, which cannot be cloned. */
+static bool scr_js_wrapper_message_primitive(const ScrDyn *value, ScrDyn **primitive) {
+  ScrJsWrapperSlot *slot = scr_js_wrapper_slot_of(value);
+  if (!slot) return false;
+  if (slot->kind == SCR_JS_WRAPPER_SYMBOL) {
+    scr_js_wrapper_slot_drop(slot);
+    scr_js_wrapper_symbol_clone_error();
+    return true;
+  }
+  *primitive = scr_dyn_retain(slot->primitive);
+  scr_js_wrapper_slot_drop(slot);
+  return true;
+}
+
+/* The wrapper a decoded message's primitive stands for, in this thread. */
+static ScrDyn *scr_js_wrapper_box(const ScrDyn *primitive) {
+  scr_js_wrapper_install_consumers();
+  ScrDyn *value = (ScrDyn *)primitive;
+  switch (primitive->kind) {
+  case SCR_DYN_STR:
+    return scr_js_wrapper_make(SCR_JS_WRAPPER_STRING, value, scr_js_wrapper_no_constructors);
+  case SCR_DYN_NUM:
+    return scr_js_wrapper_make(SCR_JS_WRAPPER_NUMBER, value, scr_js_wrapper_no_constructors);
+  case SCR_DYN_BOOL:
+    return scr_js_wrapper_make(SCR_JS_WRAPPER_BOOLEAN, value, scr_js_wrapper_no_constructors);
+  case SCR_DYN_BIGINT:
+    return scr_js_wrapper_make(SCR_JS_WRAPPER_BIGINT, value, scr_js_wrapper_no_constructors);
+  default:
+    return scr_js_wrapper_make(SCR_JS_WRAPPER_SYMBOL, value, scr_js_wrapper_no_constructors);
+  }
+}
+
+static const ScrMessageWrapperOps scr_js_wrapper_message_ops = {
+  scr_js_wrapper_message_primitive, scr_js_wrapper_box };
 
 /* A wrapper's consumers that can copy instead of refusing (structuredClone)
- * and the message format's refusal: installed by the first wrapper this
- * thread makes, so a program without one links none of it. */
-/* Object.getPrototypeOf of a primitive kind (0 String, 1 Number, 2 Boolean):
- * the wrapper unit's prototype object, the one X.prototype reads, so the
- * edge and the value share identity. +1. */
+ * and the message format's carry: installed when the unit links, so a
+ * thread that only receives a wrapper still decodes it. */
+/* Object.getPrototypeOf of a primitive kind
+ * (0 String, 1 Number, 2 Boolean, 3 BigInt, 4 Symbol): the wrapper unit's
+ * prototype object, the one X.prototype reads, so the edge and the value
+ * share identity. +1. */
 static ScrDyn *scr_js_wrapper_primitive_proto(double kind) {
   if (kind < 0 || kind >= SCR_JS_WRAPPER_KINDS) return NULL;
   return scr_dyn_retain(scr_js_wrapper_prototype((int)kind, NULL));
 }
 
 /* Installed when the unit links, not on the first wrapper: a program may
- * ask Object.getPrototypeOf("x") before it creates any wrapper. */
-__attribute__((constructor)) static void scr_js_wrapper_install_proto_hook(void) {
+ * ask Object.getPrototypeOf("x") before it creates any wrapper, and a
+ * thread that only receives a wrapper must still decode it. */
+__attribute__((constructor)) static void scr_js_wrapper_install_hooks(void) {
   scr_js_wrapper_primitive_proto_hook = scr_js_wrapper_primitive_proto;
+  scr_message_set_wrapper_ops(&scr_js_wrapper_message_ops);
 }
 
 static void scr_js_wrapper_install_consumers(void) {
@@ -561,19 +767,28 @@ static void scr_js_wrapper_install_consumers(void) {
   if (installed) return;
   installed = true;
   scr_js_wrapper_clone_hook = scr_js_wrapper_clone_value;
-  scr_message_set_wrapper_ops(&scr_js_wrapper_message_ops);
 }
 
 /* `new String(v)` / `new Number(v)` / `new Boolean(v)`: kind 0, 1 or 2;
  * `value` is the argument (the undefined value is converted like any
- * other: callers pass "", 0 or false for an omitted argument). The
- * constructors are the compiled String, Number and Boolean values. +1, or
- * NULL with the conversion's exception pending. All arguments borrowed. */
-ScrDyn *scr_js_wrapper_new(double kind_number, ScrDyn *value, ScrDyn *string_ctor, ScrDyn *number_ctor,
-                           ScrDyn *boolean_ctor) {
+ * other: callers pass "", 0 or false for an omitted argument), and
+ * `constructor` the compiled constructor of that kind. +1, or NULL with the
+ * conversion's exception pending. All arguments borrowed. */
+ScrDyn *scr_js_wrapper_new(double kind_number, ScrDyn *value, ScrDyn *constructor) {
   int kind = (int)kind_number;
   scr_js_wrapper_install_consumers();
-  ScrDyn *const constructors[3] = { string_ctor, number_ctor, boolean_ctor };
+  ScrDyn *constructors[SCR_JS_WRAPPER_KINDS] = { NULL, NULL, NULL, NULL, NULL };
+  constructors[kind] = constructor;
+  if (kind == SCR_JS_WRAPPER_BIGINT || kind == SCR_JS_WRAPPER_SYMBOL) {
+    ScrJsonBuf text;
+    scr_jb_init(&text);
+    scr_jb_puts(&text, scr_js_wrapper_names[kind]);
+    scr_jb_puts(&text, " is not a constructor");
+    ScrStr *message = scr_jb_finish(&text);
+    scr_throw_error_msg(SCR_ERR_TYPE, message->data, message->len);
+    scr_str_release(message);
+    return NULL;
+  }
   ScrDyn *primitive = NULL;
   if (kind == SCR_JS_WRAPPER_STRING) {
     if (value->kind == SCR_DYN_SYMBOL) {
@@ -597,29 +812,35 @@ ScrDyn *scr_js_wrapper_new(double kind_number, ScrDyn *value, ScrDyn *string_cto
   return object;
 }
 
-/* ToObject: a wrapper for a string, number or boolean; the value itself
- * for an object; a fresh ordinary object for null and undefined (the
- * Object constructor's answer, not ToObject's TypeError). BigInt and Symbol
- * wrappers are refused. +1. */
+/* ToObject: a wrapper for a string, number, boolean, bigint or symbol; the
+ * value itself for an object; a fresh ordinary object for null and
+ * undefined (the Object constructor's answer, not ToObject's TypeError).
+ * +1. */
 ScrDyn *scr_js_wrapper_to_object(ScrDyn *value, ScrDyn *string_ctor, ScrDyn *number_ctor,
-                                 ScrDyn *boolean_ctor) {
+                                 ScrDyn *boolean_ctor, ScrDyn *bigint_ctor, ScrDyn *symbol_ctor) {
   scr_js_wrapper_install_consumers();
-  ScrDyn *const constructors[3] = { string_ctor, number_ctor, boolean_ctor };
+  ScrDyn *const constructors[SCR_JS_WRAPPER_KINDS] = { string_ctor, number_ctor, boolean_ctor,
+                                                       bigint_ctor, symbol_ctor };
   switch (value->kind) {
   case SCR_DYN_STR: return scr_js_wrapper_make(SCR_JS_WRAPPER_STRING, value, constructors);
   case SCR_DYN_NUM: return scr_js_wrapper_make(SCR_JS_WRAPPER_NUMBER, value, constructors);
   case SCR_DYN_BOOL: return scr_js_wrapper_make(SCR_JS_WRAPPER_BOOLEAN, value, constructors);
-  case SCR_DYN_UNDEF:
-  case SCR_DYN_NULL: return scr_dyn_new_obj();
   case SCR_DYN_BIGINT: return scr_js_wrapper_make(SCR_JS_WRAPPER_BIGINT, value, constructors);
   case SCR_DYN_SYMBOL: return scr_js_wrapper_make(SCR_JS_WRAPPER_SYMBOL, value, constructors);
+  case SCR_DYN_UNDEF:
+  case SCR_DYN_NULL: return scr_dyn_new_obj();
+<<<<<<< HEAD
+  case SCR_DYN_BIGINT: return scr_js_wrapper_make(SCR_JS_WRAPPER_BIGINT, value, constructors);
+  case SCR_DYN_SYMBOL: return scr_js_wrapper_make(SCR_JS_WRAPPER_SYMBOL, value, constructors);
+=======
+>>>>>>> pr-5317
   default: return scr_dyn_retain(value);
   }
 }
 
-/* `value instanceof String/Number/Boolean`: the kind's prototype on the
- * value's prototype chain. A primitive is never an instance; a prototype
- * that was never built is on no chain. */
+/* `value instanceof String/Number/Boolean/BigInt/Symbol`: the kind's
+ * prototype on the value's prototype chain. A primitive is never an
+ * instance; a prototype that was never built is on no chain. */
 bool scr_js_wrapper_instance_of(ScrDyn *value, double kind_number) {
   ScrDyn *prototype = scr_js_wrapper_prototypes[(int)kind_number];
   if (!prototype || value->kind != SCR_DYN_OBJ) return false;
@@ -628,14 +849,17 @@ bool scr_js_wrapper_instance_of(ScrDyn *value, double kind_number) {
   return false;
 }
 
-/* Object.prototype.toString: "[object String]", "[object Number]" or
- * "[object Boolean]" for a wrapper without an own or inherited
- * Symbol.toStringTag; the ordinary answer otherwise. +1. */
+/* Object.prototype.toString: a String, Number or Boolean wrapper without a
+ * string Symbol.toStringTag answers its kind's tag; a BigInt or Symbol
+ * wrapper answers its kind when the program has no Symbol unit, which is the
+ * only way a tag could shadow it, and the tag its prototype inherits
+ * otherwise. +1. */
 ScrStr *scr_js_wrapper_object_tag(ScrDyn *value) {
   ScrJsWrapperSlot *slot = scr_js_wrapper_slot_of(value);
   if (!slot) return scr_dyn_object_tag_of(value);
   int kind = slot->kind;
   scr_js_wrapper_slot_drop(slot);
+<<<<<<< HEAD
   ScrStr *ordinary = scr_dyn_object_tag_of(value);
   if (!ordinary) return NULL;
   /* An explicit @@toStringTag wins over the builtin tag. */
@@ -647,9 +871,43 @@ ScrStr *scr_js_wrapper_object_tag(ScrDyn *value) {
                     : kind == SCR_JS_WRAPPER_BIGINT ? "[object BigInt]"
                                                     : "[object Symbol]";
   return scr_str_new(tag, strlen(tag));
+=======
+  const ScrDyn *key = scr_dyn_to_string_tag_symbol();
+  if (!key) {
+    static const char *const unshadowed[SCR_JS_WRAPPER_KINDS] = {
+      "[object String]", "[object Number]", "[object Boolean]", "[object BigInt]", "[object Symbol]" };
+    if (kind == SCR_JS_WRAPPER_BIGINT || kind == SCR_JS_WRAPPER_SYMBOL) {
+      const ScrDyn *default_prototype = scr_js_wrapper_prototypes[kind];
+      const ScrDyn *proto = value->prototype;
+      while (proto && proto != default_prototype) proto = proto->prototype;
+      if (!proto) return scr_str_new("[object Object]", 15);
+    }
+    return scr_str_new(unshadowed[kind], strlen(unshadowed[kind]));
+  }
+  ScrDyn *held = scr_dyn_retain(value);
+  ScrDyn *tag = scr_dyn_symbol_key_get(value, key, true);
+  scr_dyn_release(held);
+  if (tag || scr_exc_pending()) {
+    ScrStr *custom = NULL;
+    if (tag && tag->kind == SCR_DYN_STR) {
+      ScrJsonBuf text;
+      scr_jb_init(&text);
+      scr_jb_puts(&text, "[object ");
+      scr_jb_write(&text, tag->v.str->data, tag->v.str->len);
+      scr_jb_putc(&text, ']');
+      custom = scr_jb_finish(&text);
+    }
+    scr_dyn_release(tag);
+    if (custom || scr_exc_pending()) return custom;
+  }
+  static const char *const tags[SCR_JS_WRAPPER_KINDS] = {
+    "[object String]", "[object Number]", "[object Boolean]", "[object Object]", "[object Object]" };
+  return scr_str_new(tags[kind], strlen(tags[kind]));
+>>>>>>> pr-5317
 }
 
-/* util.types.isStringObject/isNumberObject/isBooleanObject/isBoxedPrimitive. */
+/* util.types.isStringObject/isNumberObject/isBooleanObject/isBigIntObject/
+ * isSymbolObject/isBoxedPrimitive. */
 bool scr_js_wrapper_type_is(ScrDyn *value, ScrStr *probe) {
   ScrJsWrapperSlot *slot = scr_js_wrapper_slot_of(value);
   if (!slot) return false;

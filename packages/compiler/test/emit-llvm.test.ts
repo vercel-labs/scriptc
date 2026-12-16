@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, test } from "vitest";
 import { emitLlvmModule } from "../src/backend/llvm/emitter.js";
 import { compileC } from "../src/backend/native-toolchain.js";
+import { NATIVE_TARGETS, nativeCodegenTarget } from "../src/backend/targets.js";
 import { validateModule } from "../src/ir/validate.js";
 import { fibModule } from "./fixtures/fib-ir.js";
 import { BOOL, F64, STRING, VOID, type IrExpr, type IrModule } from "../src/ir/ir.js";
@@ -282,4 +283,49 @@ test("string params: callee owns and releases; returns transfer ownership", asyn
     ],
   };
   expect(await emitCompileRun(mod)).toBe("hi world\n");
+});
+
+test("the emitted .ll names the target's data layout, and opt and clang keep the log argument at offset 8", async () => {
+  const target = nativeCodegenTarget();
+  if (target === null) return;
+  const mod = fibModule;
+  const text = emitLlvmModule(mod, {
+    targetTriple: target.llvmTriple,
+    dataLayout: target.dataLayout,
+  });
+  expect(text).toContain(`target datalayout = "${target.dataLayout}"`);
+  expect(text).toContain(`target triple = "${target.llvmTriple}"`);
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-emit-layout-"));
+  const llPath = join(dir, "program.ll");
+  const outPath = join(dir, "program");
+  await writeFile(llPath, text);
+  // Without a data layout, clang assumes i64 alignment 4 and stores a log
+  // argument's 8-byte union at offset 4, which prints the wrong value.
+  await compileC({ cPath: llPath, outPath });
+  expect((await execFileAsync(outPath)).stdout).toBe("55\n");
+  // The same text after the optimizer, as opt and llc read it.
+  let opt: string;
+  try {
+    opt = (await execFileAsync("opt", ["--version"])).stdout;
+  } catch {
+    return;
+  }
+  expect(opt.length).toBeGreaterThan(0);
+  const optimized = join(dir, "optimized.ll");
+  await execFileAsync("opt", ["-passes=default<O2>", "-S", llPath, "-o", optimized]);
+  await writeFile(join(dir, "program2.ll"), await readFile(optimized, "utf8"));
+  const outPath2 = join(dir, "program2");
+  await compileC({ cPath: optimized, outPath: outPath2 });
+  expect((await execFileAsync(outPath2)).stdout).toBe("55\n");
+});
+
+test("every target's module header names its data layout and triple", () => {
+  for (const target of NATIVE_TARGETS) {
+    const text = emitLlvmModule(fibModule, {
+      targetTriple: target.llvmTriple,
+      dataLayout: target.dataLayout,
+    });
+    expect(text).toContain(`target datalayout = "${target.dataLayout}"`);
+    expect(text).toContain(`target triple = "${target.llvmTriple}"`);
+  }
 });

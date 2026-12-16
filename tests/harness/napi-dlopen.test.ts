@@ -159,9 +159,37 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p2b int64 0 0 0 9223372036854775807 -9223372036854775808");
       expect(text).toContain("p2b latin1 copied=2 bytes=0034");
       expect(text).toContain("p2b utf16 copied=2 u0=0061 u1=d83d");
-      expect(text).toContain("p2b utf8[0] units=1 fffd");
-      expect(text).toContain("p2b utf8[1] units=3 fffd 0028 fffd");
-      expect(text).toContain("p2b utf8[2] units=1 fffd");
+      // Malformed UTF-8, one line per case: a truncated run, a stray
+      // continuation, an invalid subsequence before a valid character, an
+      // overlong form, a surrogate, a code point above U+10FFFF, a valid lead
+      // cut by the explicit length, and NAPI_AUTO_LENGTH. Node's answers are
+      // the same lines (compared above); node_api_symbol_for registers the
+      // key its own decode names, so symbol_same is 1 throughout.
+      const utf8Cases = [
+        "p2b utf8[0] units=1 fffd",
+        "p2b utf8[1] units=2 fffd fffd",
+        "p2b utf8[2] units=3 fffd fffd fffd",
+        "p2b utf8[3] units=1 fffd",
+        "p2b utf8[4] units=1 fffd",
+        "p2b utf8[5] units=2 fffd 0041",
+        "p2b utf8[6] units=2 fffd 0041",
+        "p2b utf8[7] units=3 fffd fffd fffd",
+        "p2b utf8[8] units=4 fffd fffd fffd fffd",
+        "p2b utf8[9] units=2 fffd 0041",
+        "p2b utf8[10] units=3 fffd 0041 0041",
+        "p2b utf8[11] units=2 fffd fffd",
+        "p2b utf8[12] units=2 fffd fffd",
+        "p2b utf8[13] units=4 fffd fffd fffd fffd",
+        "p2b utf8[14] units=2 0800 fffd",
+        "p2b utf8[15] units=2 fffd 00a9",
+        "p2b utf8[16] units=4 d83d dca9 fffd 0041",
+        "p2b utf8[17] units=3 fffd fffd fffd",
+        "p2b utf8[18] units=4 fffd fffd fffd fffd",
+        "p2b utf8[19] units=3 fffd fffd 0041",
+        "p2b utf8[20] units=4 0061 0062 0063 fffd",
+        "p2b utf8[21] units=1 fffd",
+      ];
+      for (const line of utf8Cases) expect(text).toContain(`${line} symbol_same=1`);
       // PR 3: objects, arrays, properties, prototypes, freeze and seal.
       expect(text).toContain("p3 object set=0 get=1 has=1 own=1 delete=1 after=0");
       expect(text).toContain("p3 array len=3 is=1 first=7 hole=0 had=1 del=1 gone=0");
@@ -184,9 +212,6 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p3 freeze kept=1 seal_del=0 still=1");
       expect(text).toContain("p3 boxed bigint=6 symbol=6");
       // A second byte outside the lead's range invalidates the lead alone.
-      expect(text).toContain("p2b utf8[3] units=3 fffd fffd 0041");
-      expect(text).toContain("p2b utf8[4] units=3 fffd fffd 0041");
-      expect(text).toContain("p2b utf8[5] units=3 fffd fffd 0041");
     }
   });
 

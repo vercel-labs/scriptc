@@ -547,24 +547,64 @@ static void run_edge_checks(napi_env env) {
     printf("p2b utf16 copied=%zu u0=%04x u1=%04x\n", copied, (unsigned)buf[0], (unsigned)buf[1]);
   }
 
+  /* Malformed UTF-8, the shapes a maximal-subpart decoder tells apart from one
+   * that consumes a whole truncated run: a truncated lead-and-continuation run,
+   * a valid prefix followed by a stray continuation, an invalid subsequence
+   * followed by a valid character, an overlong form, a surrogate, a code point
+   * above U+10FFFF, and an explicit length that cuts a valid sequence short.
+   * U+FFFD is 0xFFFD in the code units printed here. Node is the oracle: the
+   * compiled program must print the same units, and node_api_symbol_for must
+   * register the key its own string decode names. */
   {
+    static const unsigned char auto_tail[] = {'a', 'b', 'c', 0xE0, 0xA0, 0};
+    static const unsigned char two_byte_short[] = {0xC2, 0xA9};
     const struct {
       const char *bytes;
       size_t length;
-    } cases[] = {{"\xE2\x82", 2},
-                 {"\xE2\x28\xA1", 3},
-                 {"\xF0\x9F\x98", 3},
-                 {"\xED\xA0\x41", 3},
-                 {"\xE0\x80\x41", 3},
-                 {"\xF4\x90\x41", 3}};
-    for (size_t c = 0; c < 6; c++) {
+    } cases[] = {{"\x80", 1},
+                 {"\xC0\x80", 2},
+                 {"\xE0\x80\x80", 3},
+                 {"\xE0\xA0", 2},
+                 {"\xF0\x90\x80", 3},
+                 {"\xE0\xA0\x41", 3},
+                 {"\xE0\x41", 2},
+                 {"\xED\xA0\x80", 3},
+                 {"\xF4\x90\x80\x80", 4},
+                 {"\xE1\x80\x41", 3},
+                 {"\xF0\x9F\x41\x41", 4},
+                 {"\x80\x80", 2},
+                 {"\xFE\xFF", 2},
+                 {"\xF0\x80\x80\x80", 4},
+                 {"\xE0\xA0\x80\x80", 4},
+                 {"\xE1\x80\xC2\xA9", 4},
+                 {"\xF0\x9F\x92\xA9\x80\x41", 6},
+                 {"\xE0\x9F\x80", 3},
+                 {"\xF0\x8F\xBF\xBF", 4},
+                 {"\xC1\xBF\x41", 3},
+                 {(const char *)auto_tail, (size_t)-1},
+                 {(const char *)two_byte_short, 1}};
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
       char16_t units[8] = {0};
       size_t copied = 0;
       napi_create_string_utf8(env, cases[c].bytes, cases[c].length, &value);
       napi_get_value_string_utf16(env, value, units, 8, &copied);
       printf("p2b utf8[%zu] units=%zu", c, copied);
       for (size_t i = 0; i < copied; i++) printf(" %04x", (unsigned)units[i]);
-      printf("\n");
+      /* The symbol registry key must be the string's own decode: rebuild the
+       * string from the units just read, register that spelling, and compare
+       * the two symbols. */
+      napi_value expected = NULL;
+      napi_value symbol = NULL;
+      napi_value expected_symbol = NULL;
+      char utf8[32];
+      size_t utf8_len = 0;
+      bool same = false;
+      node_api_symbol_for(env, cases[c].bytes, cases[c].length, &symbol);
+      napi_create_string_utf16(env, units, copied, &expected);
+      napi_get_value_string_utf8(env, expected, utf8, sizeof utf8, &utf8_len);
+      node_api_symbol_for(env, utf8, utf8_len, &expected_symbol);
+      napi_strict_equals(env, symbol, expected_symbol, &same);
+      printf(" symbol_same=%d\n", (int)same);
     }
   }
 
@@ -615,7 +655,9 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
      * property names are for-in's keys. */
     napi_value names = NULL;
     uint32_t count = 0;
+    fprintf(stderr, "DBG before exports_names\n");
     napi_get_property_names(env, exports, &names);
+    fprintf(stderr, "DBG after exports_names\n");
     napi_get_array_length(env, names, &count);
     printf("p3 exports_names count=%u\n", count);
   }
@@ -625,9 +667,28 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
      * count, and reaching Object.prototype ends the walk without throwing. */
     napi_value names = NULL;
     uint32_t count = 0;
+    fprintf(stderr, "DBG before all_names\n");
     napi_get_all_property_names(env, exports, 0, 2, 1, &names);
+    fprintf(stderr, "DBG after all_names\n");
     napi_get_array_length(env, names, &count);
     printf("p3 all_names count=%u\n", count);
+  }
+
+  {
+    /* A getter-only property refuses a write as a successful no-op. */
+    napi_value object = NULL, value = NULL;
+    int32_t got = -1;
+    napi_property_descriptor accessor = {NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL};
+    napi_create_object(env, &object);
+    accessor.utf8name = "only_get";
+    accessor.getter = NULL;
+    accessor.attributes = 0;
+    napi_define_properties(env, object, 1, &accessor);
+    napi_create_int32(env, 9, &value);
+    napi_status write = napi_set_named_property(env, object, "only_get", value);
+    napi_get_named_property(env, object, "only_get", &value);
+    napi_get_value_int32(env, value, &got);
+    printf("p3 getter_only status=%d got=%d\n", (int)write, (int)got);
   }
 
   {

@@ -1298,7 +1298,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_coerce_to_object(napi_env env, n
     *result = scr_napi_take(env, scr_dyn_retain(v));
     return scr_napi_clear_last_error(env);
   }
-  ScrDyn *wrapper = scr_js_wrapper_to_object(v, NULL, NULL, NULL);
+  /* No constructor arguments: the wrapper's prototype is the one the program
+   * installed for its kind, which the wrapper unit falls back to. */
+  ScrDyn *wrapper = scr_js_wrapper_to_object(v, NULL, NULL, NULL, NULL, NULL);
   if (wrapper == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
   *result = scr_napi_take(env, wrapper);
   return scr_napi_clear_last_error(env);
@@ -1613,12 +1615,17 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
   ScrDyn *names = scr_dyn_new_arr();
   ScrDyn *level = scr_dyn_retain(target);
   while (level != NULL) {
-    /* A builtin prototype owns no enumerable name this runtime may reflect
-     * (Object.prototype's own-key read is fenced), so the walk ends there,
-     * as for-in's does. */
-    if (scr_dyn_is_object_prototype(level) || scr_dyn_is_array_prototype(level) ||
-        scr_dyn_is_error_prototype(level))
-      break;
+    /* A builtin prototype's own members are all non-enumerable, so a walk
+     * that filters for enumerable names ends there, as for-in's does. A
+     * filter that includes non-enumerable names lists them, as Node does:
+     * the filter's writable and configurable bits are not read off a builtin
+     * prototype (their descriptors live behind the reflection fence), so
+     * those two bits pass at such a level. */
+    bool builtin_prototype = scr_dyn_is_object_prototype(level) ||
+                             scr_dyn_is_array_prototype(level) ||
+                             scr_dyn_is_error_prototype(level);
+    if (builtin_prototype && (key_filter & 2)) break;
+    int level_filter = builtin_prototype ? (key_filter & ~5) : key_filter;
     /* String keys (and, unless skipped, symbols) of this level. */
     if (!(key_filter & 8)) {
       ScrDyn *strings = scr_dyn_get_own_property_names(level);
@@ -1630,7 +1637,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
       for (size_t i = 0; strings != NULL && i < scr_dyn_arr_length(strings); i++) {
         ScrDyn *key = scr_dyn_arr_at(strings, (double)i);
         if (key != NULL && key->kind == SCR_DYN_STR && !scr_napi_names_contain(names, key->v.str) &&
-            scr_napi_key_passes_filter(level, key, key_filter)) {
+            scr_napi_key_passes_filter(level, key, level_filter)) {
           if (key_conversion == 0) {
             size_t index = 0;
             if (scr_dyn_arr_index_key(key->v.str->data, key->v.str->len, &index))
@@ -1649,7 +1656,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
       ScrDyn *symbols = scr_dyn_get_own_property_symbols(level);
       for (size_t i = 0; symbols != NULL && i < scr_dyn_arr_length(symbols); i++) {
         ScrDyn *key = scr_dyn_arr_at(symbols, (double)i);
-        if (key != NULL && scr_napi_key_passes_filter(level, key, key_filter))
+        if (key != NULL && scr_napi_key_passes_filter(level, key, level_filter))
           scr_dyn_arr_push(names, scr_dyn_retain(key));
         scr_dyn_release(key);
       }

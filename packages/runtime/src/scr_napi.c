@@ -1298,7 +1298,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_coerce_to_object(napi_env env, n
     *result = scr_napi_take(env, scr_dyn_retain(v));
     return scr_napi_clear_last_error(env);
   }
-  ScrDyn *wrapper = scr_js_wrapper_to_object(v, NULL, NULL, NULL);
+  /* No constructor arguments: the wrapper's prototype is the one the program
+   * installed for its kind, which the wrapper unit falls back to. */
+  ScrDyn *wrapper = scr_js_wrapper_to_object(v, NULL, NULL, NULL, NULL, NULL);
   if (wrapper == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
   *result = scr_napi_take(env, wrapper);
   return scr_napi_clear_last_error(env);
@@ -1341,11 +1343,16 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
   ScrStr *name = key->v.str;
   if (target->kind == SCR_DYN_ARR) {
     size_t index = 0;
-    if (scr_dyn_arr_index_key(name->data, name->len, &index)) return scr_dyn_arr_at(target, (double)index);
+    if (scr_dyn_arr_index_key(name->data, name->len, &index) &&
+        scr_dyn_arr_has_index(target, index))
+      return scr_dyn_arr_at(target, (double)index);
     /* Node reads an array's `length` as the live length, not a stored
      * member the object model has no table for. */
     if (name->len == 6 && memcmp(name->data, "length", 6) == 0)
       return scr_dyn_new_num((double)scr_dyn_arr_length(target));
+    /* A hole, an index past the dense prefix, and an inherited index are the
+     * named read's answer: it looks in the array's own property table and
+     * then reads each prototype with the array as the receiver. */
     return scr_dyn_arr_named_get(target, name);
   }
   return scr_dyn_obj_read(target, name->data, name->len);
@@ -1361,9 +1368,53 @@ static void scr_napi_set_keyed(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
   scr_dyn_key_set(target, key->v.str, value);
 }
 
+/** What `target`'s prototype chain holds for `key`, as the write sees it:
+ * SCR_NAPI_INHERITED_NONE, SCR_NAPI_INHERITED_SETTER (an accessor with a
+ * callable setter, so the write must run it, also on a non-extensible
+ * receiver), or SCR_NAPI_INHERITED_READ_ONLY (a non-writable data property,
+ * which Node's sloppy assignment refuses with false and no exception). */
+enum {
+  SCR_NAPI_INHERITED_NONE = 0,
+  SCR_NAPI_INHERITED_SETTER = 1,
+  SCR_NAPI_INHERITED_READ_ONLY = 2,
+};
+
+static int scr_napi_inherited_write_kind(ScrDyn *target, ScrDyn *key) {
+  ScrDyn *level = scr_dyn_get_prototype(target);
+  int kind = SCR_NAPI_INHERITED_NONE;
+  while (level != NULL && level->kind != SCR_DYN_NULL) {
+    /* A builtin prototype's descriptors sit behind the reflection fence
+     * (SC1090), and its data properties are writable, so the walk ends
+     * there: an inherited refusal is what a program-defined prototype's
+     * read-only property is. */
+    if (scr_dyn_is_object_prototype(level) || scr_dyn_is_array_prototype(level) ||
+        scr_dyn_is_error_prototype(level))
+      break;
+    ScrDyn *descriptor = scr_dyn_get_own_property_descriptor(level, key); /* +1 */
+    bool present = descriptor != NULL && descriptor->kind == SCR_DYN_OBJ;
+    if (present) {
+      ScrDyn *setter = scr_dyn_obj_get(descriptor, "set", 3);       /* borrowed */
+      ScrDyn *writable = scr_dyn_obj_get(descriptor, "writable", 8); /* borrowed */
+      bool callable = setter != NULL && setter->kind == SCR_DYN_FUNC;
+      kind = callable ? SCR_NAPI_INHERITED_SETTER
+                      : (writable == NULL || !scr_dyn_truthy(writable))
+                            ? SCR_NAPI_INHERITED_READ_ONLY
+                            : SCR_NAPI_INHERITED_NONE;
+    }
+    scr_dyn_release(descriptor);
+    if (present || scr_exc_pending()) break;
+    ScrDyn *next = scr_dyn_get_prototype(level);
+    scr_dyn_release(level);
+    level = next;
+  }
+  scr_dyn_release(level);
+  return kind;
+}
+
 /** The sloppy-mode write Node's property setters perform: a read-only own
- * property or a non-extensible target refuses with false and no exception
- * (V8's Set answer), while a user setter's own error stays pending.
+ * property, a getter-only accessor or a non-extensible target refuses with
+ * false and no exception (V8's Set answer), while a user setter's own error
+ * stays pending.
  *
  * scr_dyn_obj_get borrows, so nothing it answers may be released here. The
  * descriptor is +1: it and a strong reference to an accessor's setter are
@@ -1380,39 +1431,37 @@ static bool scr_napi_try_set(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
     if (descriptor != NULL && descriptor->kind != SCR_DYN_UNDEF) {
       ScrDyn *writable = scr_dyn_obj_get(descriptor, "writable", 8); /* borrowed */
       ScrDyn *candidate = scr_dyn_obj_get(descriptor, "set", 3);     /* borrowed */
-      bool accessor = candidate != NULL && candidate->kind == SCR_DYN_FUNC;
-      bool ok = writable == NULL || accessor || scr_dyn_truthy(writable);
+      /* An accessor's descriptor has no `writable`: the write succeeds only
+       * through its setter, and a getter-only accessor refuses it. Node's
+       * sloppy [[Set]] answers true for that refusal and leaves the property
+       * alone; falling through to the store would throw strict mode's
+       * TypeError instead. */
+      bool accessor = writable == NULL;
+      bool callable = candidate != NULL && candidate->kind == SCR_DYN_FUNC;
+      bool ok = accessor ? callable : scr_dyn_truthy(writable);
       if (!ok) {
         scr_dyn_release(descriptor);
         return false;
       }
-      if (accessor) setter = scr_dyn_retain(candidate);
-    } else if (!scr_dyn_is_extensible(target)) {
-      scr_dyn_release(descriptor);
-      return false;
+      if (callable) setter = scr_dyn_retain(candidate);
+    } else {
+      /* An inherited accessor's setter runs whatever the receiver's
+       * extensibility is: a sealed or frozen receiver only refuses a new own
+       * property. An inherited non-writable data property, or a new own
+       * property on a non-extensible receiver, refuses with false and no
+       * exception. */
+      int inherited = scr_napi_inherited_write_kind(target, key);
+      if (inherited == SCR_NAPI_INHERITED_READ_ONLY ||
+          (inherited == SCR_NAPI_INHERITED_NONE && !scr_dyn_is_extensible(target))) {
+        scr_dyn_release(descriptor);
+        return false;
+      }
     }
   }
   scr_napi_set_keyed(target, key, value);
   scr_dyn_release(setter);
   scr_dyn_release(descriptor);
   return !scr_exc_pending();
-}
-
-/** The object that stores `target`'s symbol properties, +1; arrays and byte
- * views keep them on their named-property table and functions on their
- * property table. NULL when there is no such table. */
-static ScrDyn *scr_napi_symbol_holder(ScrDyn *target) {
-  switch (target->kind) {
-  case SCR_DYN_ARR:
-    return target->v.arr.properties ? scr_dyn_retain(target->v.arr.properties) : NULL;
-  case SCR_DYN_BYTES:
-    return target->v.bytes->properties ? scr_dyn_retain(target->v.bytes->properties) : NULL;
-  case SCR_DYN_FUNC:
-  case SCR_DYN_OBJ:
-    return scr_dyn_retain(target);
-  default:
-    return NULL;
-  }
 }
 
 /** Whether `target` has the symbol at this level or (unless `own`) through
@@ -1423,7 +1472,7 @@ static bool scr_napi_has_symbol(ScrDyn *target, ScrDyn *key, bool own) {
   ScrDyn *level = scr_dyn_retain(target);
   bool present = false;
   while (level != NULL) {
-    ScrDyn *holder = scr_napi_symbol_holder(level);
+    ScrDyn *holder = scr_dyn_symbol_table_of(level);
     bool found = holder != NULL && scr_dyn_own_symbol_entry(holder, key) != NULL;
     scr_dyn_release(holder);
     if (found) {
@@ -1452,26 +1501,20 @@ static bool scr_napi_has_keyed(ScrDyn *target, ScrDyn *key, bool own) {
 /** `delete target[key]` in sloppy mode; false when it refused. */
 static bool scr_napi_delete_keyed(ScrDyn *target, ScrDyn *key) {
   if (key->kind == SCR_DYN_SYMBOL) {
-    /* The symbol store itself deletes unconditionally, so the sloppy
-     * refusal (a non-configurable property, or a frozen object whose
-     * properties all became non-configurable) is read off the descriptor
-     * first. The holder is where the symbol really lives: an array keeps
-     * its symbol table on v.arr.properties, so deleting through the array
-     * itself would leave the entry in place and report a refusal. */
-    ScrDyn *holder = scr_napi_symbol_holder(target); /* +1 or NULL */
+    /* The symbol table is the runtime's, wherever the value keeps it: an
+     * array and an object on the value, a function on its property object, a
+     * byte view on its named-property table. A delete through the string
+     * table would answer a refusal for a property still present, and the
+     * runtime's sloppy delete leaves a non-configurable (or frozen) entry in
+     * place without an exception, which is the false answer napi reports. */
+    ScrDyn *holder = scr_dyn_symbol_table_of(target); /* +1 or NULL */
     if (holder == NULL) return true;
-    ScrDyn *descriptor = scr_dyn_get_own_property_descriptor(holder, key); /* +1 */
-    bool had = descriptor != NULL && descriptor->kind == SCR_DYN_OBJ;
-    bool configurable = false;
-    if (had) {
-      ScrDyn *flag = scr_dyn_obj_get(descriptor, "configurable", 12); /* borrowed */
-      configurable = flag != NULL && scr_dyn_truthy(flag);
-    }
-    scr_dyn_release(descriptor);
-    if (had && configurable) scr_dyn_obj_delete_symbol_field(holder, key);
-    bool gone = had && configurable && scr_dyn_own_symbol_entry(holder, key) == NULL;
+    bool present = scr_dyn_own_symbol_entry(holder, key) != NULL;
     scr_dyn_release(holder);
-    return had ? gone : true;
+    if (!present) return true;
+    scr_dyn_key_delete_computed(target, key, false);
+    if (scr_exc_pending()) return false;
+    return !scr_napi_has_symbol(target, key, true);
   }
   bool had = scr_dyn_has_own(target, key->v.str);
   if (had) scr_dyn_key_delete(target, key->v.str, false);
@@ -1582,6 +1625,19 @@ static bool scr_napi_names_contain(ScrDyn *names, const ScrStr *name) {
   return false;
 }
 
+/** Whether `names` already holds the symbol `key`, by identity: two symbols
+ * with the same description are different keys. */
+static bool scr_napi_names_contain_symbol(ScrDyn *names, const ScrDyn *key) {
+  for (size_t i = 0; i < scr_dyn_arr_length(names); i++) {
+    ScrDyn *item = scr_dyn_arr_at(names, (double)i);
+    bool same = item != NULL && item->kind == SCR_DYN_SYMBOL &&
+                item->v.symbol.value == key->v.symbol.value;
+    scr_dyn_release(item);
+    if (same) return true;
+  }
+  return false;
+}
+
 /** Whether the own property `key` of `level` passes the napi_key_filter
  * bits (writable/enumerable/configurable). */
 static bool scr_napi_key_passes_filter(ScrDyn *level, ScrDyn *key, int filter) {
@@ -1616,34 +1672,50 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
   ScrDyn *target = (ScrDyn *)object;
   if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
   ScrDyn *names = scr_dyn_new_arr();
+  /* Every key a closer level holds, whatever the filter says about it: Node's
+   * key collection marks a key seen when it reaches its own level, so a
+   * non-enumerable own property hides the enumerable one of the same name
+   * farther up the chain, and no key is listed twice. Symbols are compared by
+   * identity, and an index key is recorded in its string spelling, which is
+   * what a kept number in `names` was built from. */
+  ScrDyn *seen = scr_dyn_new_arr();
   ScrDyn *level = scr_dyn_retain(target);
   while (level != NULL) {
-    /* A builtin prototype owns no enumerable name this runtime may reflect
-     * (Object.prototype's own-key read is fenced), so the walk ends there,
-     * as for-in's does. */
-    if (scr_dyn_is_object_prototype(level) || scr_dyn_is_array_prototype(level) ||
-        scr_dyn_is_error_prototype(level))
-      break;
+    /* A builtin prototype's own members are all non-enumerable, so a walk
+     * that filters for enumerable names ends there, as for-in's does. A
+     * filter that includes non-enumerable names lists them, as Node does:
+     * the filter's writable and configurable bits are not read off a builtin
+     * prototype (their descriptors live behind the reflection fence), so
+     * those two bits pass at such a level. */
+    bool builtin_prototype = scr_dyn_is_object_prototype(level) ||
+                             scr_dyn_is_array_prototype(level) ||
+                             scr_dyn_is_error_prototype(level);
+    if (builtin_prototype && (key_filter & 2)) break;
+    int level_filter = builtin_prototype ? (key_filter & ~5) : key_filter;
+
     /* String keys (and, unless skipped, symbols) of this level. */
     if (!(key_filter & 8)) {
       ScrDyn *strings = scr_dyn_get_own_property_names(level);
       if (strings == NULL && scr_exc_pending()) {
+        scr_dyn_release(seen);
         scr_dyn_release(level);
         scr_dyn_release(names);
         return scr_napi_set_last_error(env, napi_pending_exception);
       }
       for (size_t i = 0; strings != NULL && i < scr_dyn_arr_length(strings); i++) {
         ScrDyn *key = scr_dyn_arr_at(strings, (double)i);
-        if (key != NULL && key->kind == SCR_DYN_STR && !scr_napi_names_contain(names, key->v.str) &&
-            scr_napi_key_passes_filter(level, key, key_filter)) {
-          if (key_conversion == 0) {
-            size_t index = 0;
-            if (scr_dyn_arr_index_key(key->v.str->data, key->v.str->len, &index))
-              scr_dyn_arr_push(names, scr_dyn_new_num((double)index));
-            else
+        if (key != NULL && key->kind == SCR_DYN_STR && !scr_napi_names_contain(seen, key->v.str)) {
+          scr_dyn_arr_push(seen, scr_dyn_retain(key));
+          if (scr_napi_key_passes_filter(level, key, level_filter)) {
+            if (key_conversion == 0) {
+              size_t index = 0;
+              if (scr_dyn_arr_index_key(key->v.str->data, key->v.str->len, &index))
+                scr_dyn_arr_push(names, scr_dyn_new_num((double)index));
+              else
+                scr_dyn_arr_push(names, scr_dyn_retain(key));
+            } else {
               scr_dyn_arr_push(names, scr_dyn_retain(key));
-          } else {
-            scr_dyn_arr_push(names, scr_dyn_retain(key));
+            }
           }
         }
         scr_dyn_release(key);
@@ -1654,8 +1726,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
       ScrDyn *symbols = scr_dyn_get_own_property_symbols(level);
       for (size_t i = 0; symbols != NULL && i < scr_dyn_arr_length(symbols); i++) {
         ScrDyn *key = scr_dyn_arr_at(symbols, (double)i);
-        if (key != NULL && scr_napi_key_passes_filter(level, key, key_filter))
-          scr_dyn_arr_push(names, scr_dyn_retain(key));
+        if (key != NULL && !scr_napi_names_contain_symbol(seen, key)) {
+          scr_dyn_arr_push(seen, scr_dyn_retain(key));
+          if (scr_napi_key_passes_filter(level, key, level_filter))
+            scr_dyn_arr_push(names, scr_dyn_retain(key));
+        }
         scr_dyn_release(key);
       }
       scr_dyn_release(symbols);
@@ -1669,6 +1744,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
     }
     level = next;
     if (scr_exc_pending()) {
+      scr_dyn_release(seen);
       scr_dyn_release(level);
       scr_dyn_release(names);
       return scr_napi_set_last_error(env, napi_pending_exception);
@@ -1676,6 +1752,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
   }
   /* An own-only walk leaves the first level retained when it breaks. */
   scr_dyn_release(level);
+  scr_dyn_release(seen);
   *result = scr_napi_take(env, names);
   return scr_napi_clear_last_error(env);
 }
@@ -1841,8 +1918,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_has_element(napi_env env, napi_v
   if (object == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrDyn *target = (ScrDyn *)object;
   if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
-  if (target->kind == SCR_DYN_ARR) {
-    *result = scr_dyn_arr_has_index(target, index);
+  /* `index in object` sees the array's own index past the dense prefix and
+   * the one its prototype holds, so only a present dense element answers the
+   * fast path. */
+  if (target->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(target, index)) {
+    *result = true;
   } else {
     char key_text[16];
     int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);
@@ -1850,6 +1930,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_has_element(napi_env env, napi_v
     *result = scr_dyn_in(target, key);
     scr_str_release(key);
   }
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
   return scr_napi_clear_last_error(env);
 }
 
@@ -1860,12 +1941,21 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
   ScrDyn *target = (ScrDyn *)object;
   if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
   ScrDyn *value;
-  if (target->kind == SCR_DYN_ARR) {
+  /* An element the array holds densely is the fast read; Node reads a hole,
+   * an index past the dense prefix and an inherited index through the
+   * prototype chain like any other property. */
+  if (target->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(target, index)) {
     value = scr_dyn_arr_at(target, (double)index);
   } else {
     char key_text[16];
     int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);
-    value = scr_dyn_obj_read(target, key_text, (size_t)length);
+    if (target->kind == SCR_DYN_ARR) {
+      ScrStr *key = scr_str_new(key_text, (size_t)length);
+      value = scr_dyn_arr_named_get(target, key);
+      scr_str_release(key);
+    } else {
+      value = scr_dyn_obj_read(target, key_text, (size_t)length);
+    }
   }
   if (value == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
   *result = scr_napi_take(env, value);
@@ -2055,7 +2145,7 @@ static ScrDyn *scr_napi_sloppy_this(ScrDyn *receiver) {
   if (receiver->kind == SCR_DYN_UNDEF || receiver->kind == SCR_DYN_NULL)
     return scr_dyn_retain(scr_global_object());
   if (scr_napi_object_like(receiver)) return scr_dyn_retain(receiver);
-  return scr_js_wrapper_to_object(receiver, NULL, NULL, NULL); /* +1 */
+  return scr_js_wrapper_to_object(receiver, NULL, NULL, NULL, NULL, NULL); /* +1 */
 }
 
 /** The dyn-tier thunk behind every napi function value: opens a scope,
@@ -2111,6 +2201,9 @@ static ScrDyn *scr_napi_function_thunk(ScrClosure *clo, ScrDyn *const *args, siz
 static ScrDyn *scr_napi_new_function(ScrNapiEnv *env, const char *utf8name, size_t length,
                                      napi_callback cb, void *data) {
   if (length == SCR_NAPI_AUTO_LENGTH) length = utf8name == NULL ? 0 : strlen(utf8name);
+  /* The name sits inside the bundle's allocation; a length that cannot be
+   * sized is not a real name and would wrap it. */
+  if (length > SIZE_MAX - sizeof(ScrNapiFunction) - 1) return NULL;
   ScrNapiFunction *fn = (ScrNapiFunction *)calloc(1, sizeof *fn + length + 1);
   if (fn == NULL) return NULL;
   fn->rc = 1;

@@ -113,23 +113,28 @@ export function lowerQuerystringParseCall(
     (!dictShape || dictShape.tuple || dictShape.fields.length > 0 || !dictShape.indexValue)
   )
     fence();
-  const iv = dynResult ? undefined : dictShape!.indexValue;
-  if (!dynResult && (iv === undefined || iv.kind !== "union")) fence();
-  const ivDef = dynResult ? undefined : lowerer.unions.get((iv as { unionId: string }).unionId);
-  if (!dynResult && !ivDef) fence();
   let sawStr = dynResult;
   let sawArr = dynResult;
-  for (const arm of dynResult ? [] : ivDef!.arms) {
-    if (arm.kind === "string") sawStr = true;
-    else if (arm.kind === "array" && arm.elem.kind === "string") sawArr = true;
-    // undefined rides @types/node's Dict; the f64 arm is the
-    // header-family canonicalization (type-mapper.ts interns every
-    // `string | string[]`-slotted dictionary as the one canonical
-    // header shape, whose slot adds number type-level only — parse
-    // never stores one).
-    else if (arm.kind !== "undefinedT" && arm.kind !== "f64") fence();
+  /* The record path reads the dictionary's value slot: it must be
+   * `string | string[]` (plus the arms above). The dynamic result is the
+   * runtime's own object and has no shape to read. */
+  if (!dynResult) {
+    const iv = dictShape!.indexValue;
+    if (iv === undefined || iv.kind !== "union") fence();
+    const ivDef = lowerer.unions.get(iv.unionId);
+    if (!ivDef) fence();
+    for (const arm of ivDef.arms) {
+      if (arm.kind === "string") sawStr = true;
+      else if (arm.kind === "array" && arm.elem.kind === "string") sawArr = true;
+      // undefined rides @types/node's Dict; the f64 arm is the
+      // header-family canonicalization (type-mapper.ts interns every
+      // `string | string[]`-slotted dictionary as the one canonical
+      // header shape, whose slot adds number type-level only — parse
+      // never stores one).
+      else if (arm.kind !== "undefinedT" && arm.kind !== "f64") fence();
+    }
+    if (!sawStr || !sawArr) fence();
   }
-  if (!sawStr || !sawArr) fence();
   // Node's parse answers an empty object for a query that is not a string,
   // an omitted one included.
   const argument = call.arguments.nodes[0];

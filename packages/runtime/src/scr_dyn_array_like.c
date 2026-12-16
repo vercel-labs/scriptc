@@ -224,20 +224,14 @@ static void al_refuse_primitive(const ScrStr *method) {
 /* IsConcatSpreadable(O) for concat's receiver and for every argument the
  * compiled `concat` spreads: a value that is not an object never spreads,
  * whatever its prototype carries. An object reads @@isConcatSpreadable
- * through [[Get]], so a getter runs, and ToBoolean decides it; the symbol
- * being undefined leaves the decision to IsArray, so an array spreads and
- * every other object does not. A getter that throws leaves the exception
- * pending and answers false. */
+ * through [[Get]] with itself as the receiver, so a getter runs and
+ * ToBoolean decides it; the symbol being undefined leaves the decision to
+ * IsArray, so an array spreads and every other object does not. The read
+ * hands the capsule itself to a live value's getter: its snapshot is a
+ * detached view, and a getter that decides on its receiver would then see
+ * the view instead of the array the program reads back. A getter that
+ * throws leaves the exception pending and answers false. */
 bool scr_dyn_concat_spreadable(const ScrDyn *value) {
-  if (value->kind == SCR_DYN_TYPED_REF) {
-    /* A live record's snapshot carries the symbol properties a program
-     * installed, so the view decides like any other value. */
-    ScrDyn *view = scr_dyn_typed_ref_materialize(value);
-    if (!view) return false;
-    bool spreadable = scr_dyn_concat_spreadable(view);
-    scr_dyn_release(view);
-    return spreadable;
-  }
   if (value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_UNDEF || al_primitive(value))
     return false;
   ScrStr *name = scr_str_new("isConcatSpreadable", 18);
@@ -249,7 +243,7 @@ bool scr_dyn_concat_spreadable(const ScrDyn *value) {
   scr_dyn_release(key);
   if (!flag) return false;
   bool spreadable = flag->kind == SCR_DYN_UNDEF
-    ? value->kind == SCR_DYN_ARR
+    ? value->kind == SCR_DYN_ARR || scr_dyn_ref_is_array(value)
     : scr_dyn_truthy(flag);
   scr_dyn_release(flag);
   return spreadable;

@@ -489,11 +489,11 @@ char **scr_worker_argv(void);
 #endif
 
 /** Whether NODE_NO_WARNINGS leaves out the default warning report: Node
- * parses the variable at startup and accepts exactly the value "1" (a value
- * that merely starts with "1", or "true", is not it). */
-static inline bool scr_env_no_warnings(void) {
-  const char *value = scr_getenv("NODE_NO_WARNINGS");
-  return value != NULL && strcmp(value, "1") == 0;
-}
+ * parses the variable once, before any program code runs, and accepts exactly
+ * the value "1" (a value that merely starts with "1", or "true", is not it). */
+bool scr_env_no_warnings(void);
+/** Records this thread's NODE_NO_WARNINGS, called once where the thread
+ * starts: the main thread from scr_init, a worker from its own environment. */
+void scr_env_no_warnings_init(void);
 
 #endif /* SCR_CORE_H */

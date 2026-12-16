@@ -4279,6 +4279,7 @@ static ScrDyn *insp_default_options_object(void) {
 }
 
 static void insp_apply_default_options(ScrInspFormatOptions *o);
+static ScrStr *insp_str_with_defaults(ScrStr *s);
 
 static SCR_TL ScrDyn *g_inspect_default_options;
 
@@ -4292,6 +4293,7 @@ static void insp_default_options_cleanup(void) {
   scr_dyn_release(g_inspect_default_options);
   g_inspect_default_options = NULL;
   scr_insp_apply_defaults_hook = NULL;
+  scr_str_inspect_value_hook = NULL;
 }
 
 /* The defaults object, built on first access. Borrowed; NULL with the
@@ -4302,6 +4304,7 @@ static ScrDyn *insp_default_options(void) {
     if (!o) return NULL;
     g_inspect_default_options = o;
     scr_insp_apply_defaults_hook = insp_apply_default_options;
+    scr_str_inspect_value_hook = insp_str_with_defaults;
     scr_atexit(insp_default_options_cleanup);
   }
   return g_inspect_default_options;
@@ -5789,6 +5792,18 @@ static ScrStr *insp_fmt_inspect(ScrDyn *value, const ScrInspFormatOptions *o, do
     scr_str_release(text);
     return NULL;
   }
+  return text;
+}
+
+/* scr_str_inspect_value_hook (scr_dyn.h): inspect(s) as util.inspect with
+ * no options renders it, over the program's defaultOptions. +1, or NULL
+ * when the render failed, which leaves the built-in layout to the caller. */
+static ScrStr *insp_str_with_defaults(ScrStr *s) {
+  ScrInspFormatOptions o;
+  scr_insp_format_defaults(&o, "util.inspect");
+  ScrDyn *value = scr_dyn_new_str(s);
+  ScrStr *text = insp_fmt_inspect(value, &o, o.depth, o.compact, o.colors);
+  scr_dyn_release(value);
   return text;
 }
 

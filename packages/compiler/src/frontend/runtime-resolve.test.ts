@@ -88,6 +88,26 @@ test("runtime package resolution uses the supplied host and import conditions wi
   }
 });
 
+test("bare dot specifiers resolve as directories and need no process services", () => {
+  const source = join(process.cwd(), "tests", "program", "main.mjs");
+  expect(resolveImportMetaRuntime(source, ".", "wasi")).toEqual({
+    ok: true,
+    value: "file:///tests/program/",
+  });
+  expect(resolveImportMetaRuntime(source, "..", "wasi")).toEqual({
+    ok: true,
+    value: "file:///tests/",
+  });
+  expect(resolveImportMetaRuntime("C:\\work\\src\\main.mjs", ".", "win32")).toEqual({
+    ok: true,
+    value: "file:///C:/work/src/",
+  });
+  expect(resolveImportMetaRuntime("C:\\work\\src\\main.mjs", "..", "win32")).toEqual({
+    ok: true,
+    value: "file:///C:/work/",
+  });
+});
+
 test("pure runtime URL and builtin resolution needs no process services", () => {
   const entry = join(process.cwd(), "main.mjs");
   expect(resolveImportMetaRuntime(entry, "fs", process.platform)).toEqual({

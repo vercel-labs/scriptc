@@ -108,6 +108,8 @@ jobs:
       # release-build.yml's darwin-arm64 entry: the helper builds against the
       # runner's pinned LLVM (SCRIPTC_HELPER_LLVM_DIR is selected on Linux
       # only) and the runtime pack builds with the runner's clang.
+      # The darwin pack builds the pinned ICU with Zig's C++ driver.
+      - uses: ./.github/actions/zig
       - name: Build native packages (POSIX)
         run: |
           pnpm --filter @scriptc/llvm-darwin-arm64 build:native

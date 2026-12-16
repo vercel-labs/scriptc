@@ -61,7 +61,8 @@ test.skipIf(process.platform === "win32")(
           "a taken staging name is drawn again\n" +
           "a symlink at the destination is EADDRINUSE and keeps its target's mode\n" +
           "a taken destination keeps the occupied socket file and defers its error\n" +
-          "a name with no directory stages beside it, and a trailing slash names a directory\n",
+          "a name with no directory stages beside it, and a trailing slash names a directory\n" +
+          "staged chmod uses AT_SYMLINK_NOFOLLOW and refuses symlinks\n",
       );
       expect(result.stderr).toBe("");
     } finally {

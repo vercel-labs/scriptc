@@ -117,3 +117,31 @@ console.log(
   target[tag],
   Iterator.prototype[tag],
 );
+
+// A Proxy receiver keeps no symbol table of its own: the setter's own-property
+// probe is the proxy's getOwnPropertyDescriptor trap and the creation is its
+// defineProperty trap, so a proxy over an object that inherits the accessor
+// creates Node's builtin shape on the target instead of refusing the symbol.
+const proxiedTarget = inheriting();
+const proxyLog = [];
+const proxied = new Proxy(proxiedTarget, {
+  getOwnPropertyDescriptor: (t, key) => {
+    proxyLog.push(`probe ${String(key)}`);
+    return Object.getOwnPropertyDescriptor(t, key);
+  },
+  defineProperty: (t, key, d) => {
+    proxyLog.push(`define ${String(key)} ${JSON.stringify(d.value)}`);
+    return Object.defineProperty(t, key, d);
+  },
+});
+proxied[tag] = "proxied";
+console.log(
+  "proxy",
+  shape(Object.getOwnPropertyDescriptor(proxied, tag)),
+  proxied[tag],
+  shape(Object.getOwnPropertyDescriptor(proxiedTarget, tag)),
+  proxyLog.join(","),
+);
+proxyLog.length = 0;
+proxied[tag] = "rewritten";
+console.log("proxy rewrite", proxied[tag], proxyLog.join(","));

@@ -31,12 +31,6 @@ async function run(source: string): Promise<{ stdout: string; stderr: string; co
   }
 }
 
-// The whole process object a JavaScript source holds (node-value-reads.ts,
-// defineNodeObject): the spelled members (`process.pid`,
-// `process.nextTick(f)`) are compiled where they are written and never read
-// that object, so the object is frozen once built. Node lets a program
-// redefine `pid`, replace `nextTick` and add keys; a compiled binary throws
-// a TypeError at each, and the spelled reads and the object agree afterwards.
 test("a held process object cannot be redefined, and each attempt throws where it is made", async () => {
   const { stdout, stderr, code } = await run(`const attempt = (label, write) => {
   let outcome = "no error";

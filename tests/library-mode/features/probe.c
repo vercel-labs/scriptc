@@ -1,6 +1,3 @@
-/* K9/K4 probe: process.features inside a library. A flag read answers the
- * compiled binary's value, a write lasts for the session, and a new session
- * starts from the object the binary builds rather than the written one. */
 #include <stdint.h>
 #include <stdio.h>
 

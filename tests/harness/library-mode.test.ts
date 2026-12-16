@@ -953,21 +953,6 @@ describe("K9: library-mode refusals", () => {
     );
   });
 
-  test("process.features compiles: the archive carries the flags object", async () => {
-    // The flags object is a unit of its own, and the archive's gates now
-    // carry it, so both the value form and a flag read compile and link
-    // instead of refusing by name.
-    await acceptance(
-      `export function f(): number { return "tls" in process.features ? 1 : 0; }\nexport function tls(): boolean { return process.features.tls; }\n`,
-      {
-        exports: [
-          { export: "f", symbol: "kx_f", params: [], returns: "f64" },
-          { export: "tls", symbol: "kx_tls", params: [], returns: "bool" },
-        ],
-      },
-    );
-  });
-
   test("SC4005: process.nextTick refuses instead of leaving an undefined scr_next_tick", async () => {
     // process.nextTick lowers to scr_next_tick in scr_async.c, which a sync
     // library archive does not link. Before the gate named it, the graph

@@ -99,3 +99,55 @@ console.log(
 const dense: number[] = [5, 6, 7];
 const byDense = Map.groupBy(dense, (n) => (n > 5 ? "big" : "small"));
 console.log("dense", (byDense.get("big") ?? []).join(","), (byDense.get("small") ?? []).join(","));
+
+// One callback shared by a source that can hand it a hole and sources that
+// never do: the sparse call widens its parameter to `number | undefined`, and
+// the Set, generator and dense-array calls accept it too, because every
+// element they deliver is present and converts into that parameter.
+function sharedKey(n: number | undefined, i: number): string {
+  return n === undefined ? `hole@${i}` : n % 2 === 0 ? "even" : "odd";
+}
+const sharedSparse: number[] = [];
+sharedSparse[0] = 1;
+sharedSparse[2] = 4;
+const fromSparseShared = Map.groupBy(sharedSparse, sharedKey);
+const fromSetShared = Map.groupBy(new Set([2, 3]), sharedKey);
+const fromDenseShared: number[] = [5, 6];
+const fromArrayShared = Map.groupBy(fromDenseShared, sharedKey);
+function* sharedSource(): Generator<number> {
+  yield 7;
+  yield 8;
+}
+const fromGeneratorShared = Map.groupBy(sharedSource(), sharedKey);
+const sharedRecord: Partial<Record<string, number[]>> = Object.groupBy(new Set([9, 10]), sharedKey);
+console.log(
+  "shared keys",
+  [...fromSparseShared.keys()].join(","),
+  [...fromSetShared.keys()].join(","),
+  [...fromArrayShared.keys()].join(","),
+  [...fromGeneratorShared.keys()].join(","),
+  Object.keys(sharedRecord).join(","),
+);
+console.log(
+  "shared groups",
+  (fromSparseShared.get("hole@1") ?? []).map(String).join(","),
+  (fromSetShared.get("even") ?? []).join(","),
+  (fromArrayShared.get("odd") ?? []).join(","),
+  (fromGeneratorShared.get("even") ?? []).join(","),
+  (sharedRecord["odd"] ?? []).join(","),
+);
+
+// The same sharing where the sparse call is what widens an unannotated
+// parameter: the Set call still accepts the callback it shares with it.
+const inferredKey = (n: number) => (n === undefined ? "hole" : n % 2 === 0 ? "even" : "odd");
+const inferredSparse: number[] = [];
+inferredSparse[1] = 3;
+const fromInferredSparse = Map.groupBy(inferredSparse, inferredKey);
+const fromInferredSet = Map.groupBy(new Set([1, 2]), inferredKey);
+console.log(
+  "shared widened keys",
+  [...fromInferredSparse.keys()].join(","),
+  [...fromInferredSet.keys()].join(","),
+  (fromInferredSparse.get("hole") ?? []).length,
+  (fromInferredSet.get("even") ?? []).join(","),
+);

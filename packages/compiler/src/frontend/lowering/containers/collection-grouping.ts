@@ -85,6 +85,11 @@ export function lowerGroupByStaticCall(
   // the element itself.
   const present = groupedElementsPresent(lowerer, call, items.type);
   const valueT = groupedValueType(lowerer, items.type, present);
+  // The element's undefined-armed value is a parameter the callback may also
+  // declare: one function shared with a source that can hand it undefined
+  // (an array that may hold a hole) keeps that widened parameter here, where
+  // every value this source delivers is present and converts into it.
+  const widenedElem = arrayValueType(lowerer, elem);
   // An unannotated JavaScript callback parameter takes the element.
   const f =
     isJsSourceFile(ts.getSourceFileOfNode(fNode)) &&
@@ -96,7 +101,8 @@ export function lowerGroupByStaticCall(
     f.type.params.length > 2 ||
     (f.type.params.length >= 1 &&
       !typeEquals(f.type.params[0]!, valueT) &&
-      !typeEquals(f.type.params[0]!, elem)) ||
+      !typeEquals(f.type.params[0]!, elem) &&
+      !typeEquals(f.type.params[0]!, widenedElem)) ||
     (f.type.params.length === 2 && f.type.params[1]!.kind !== "f64")
   ) {
     lowerer.badType(call.arguments.nodes[1]!, lowerer.typeOf(call.arguments.nodes[1]!));
@@ -620,7 +626,9 @@ function buildDynGroupByFn(
  * the callback and is stored in its group as a present undefined
  * (arrayValueStore), as Node's groups hold it. A callback value whose
  * parameter the analysis could not widen takes the checked conversion into
- * its parameter type instead.
+ * its parameter type instead, and one that declares the element's
+ * undefined-armed value — a function shared with a source that can hand it
+ * undefined — takes the present value widened into that parameter.
  *
  * The map read/write are mapIntrinsic get/set; the record pair are the
  * overflow keyed get/set with an f64 key stringified first (JS property

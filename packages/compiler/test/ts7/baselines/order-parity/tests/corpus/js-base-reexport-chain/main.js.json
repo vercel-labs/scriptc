@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/js-base-reexport-chain/base.js",
+  "<repo>/tests/corpus/js-base-reexport-chain/barrel.js",
+  "<repo>/tests/corpus/js-base-reexport-chain/main.js"
+ ],
+ "diags": []
+}

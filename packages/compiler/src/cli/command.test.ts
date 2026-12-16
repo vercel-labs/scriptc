@@ -18,8 +18,36 @@ import {
 const scratch = mkdtempSync(join(tmpdir(), "scriptc-command-test-"));
 const entry = join(scratch, "main.ts");
 const declaration = join(scratch, "host.d.ts");
+const envelope = join(scratch, "envelope.json");
+const ffiManifest = join(scratch, "ffi.json");
 writeFileSync(entry, 'console.log("one");\n');
 writeFileSync(declaration, "export declare const value: number;\n");
+writeFileSync(ffiManifest, JSON.stringify({ ffi_format: 7, functions: [] }));
+writeFileSync(
+  envelope,
+  JSON.stringify({
+    format: "scriptc-ir",
+    formatVersion: 1,
+    irVersion: 17,
+    runtimeAbi: { min: 54, max: 54 },
+    capabilities: ["core-static"],
+    module: {
+      irVersion: 17,
+      sourceFile: "toy.toy",
+      entry: "main",
+      functions: [
+        {
+          name: "main",
+          params: [],
+          locals: [],
+          returnType: { kind: "void" },
+          body: [],
+          loc: { file: "toy.toy", start: 0, end: 0 },
+        },
+      ],
+    },
+  }),
+);
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 const OPTION_NAMES = Object.keys(CLI_OPTIONS) as CliOptionName[];
@@ -84,6 +112,7 @@ const VALUES: Partial<Record<CliOptionName, string>> = {
   "node-islands": "explicit",
   "from-lowered-accept": "compiler",
   define: 'process.env.NODE_ENV="production"',
+  ffi: ffiManifest,
 };
 
 function spelling(option: CliOptionName): string {
@@ -98,6 +127,7 @@ const COMMAND_LINES: Record<string, readonly [string[], string[]]> = {
   run: [["run"], [entry]],
   coverage: [["coverage"], [entry]],
   "build-lib": [["build", "--lib", `--profile=${join(scratch, "profile.json")}`], []],
+  "build-ir": [["build-ir", `--out=${join(scratch, "ir-out")}`], [envelope]],
   "types-patch": [
     ["types", "patch"],
     ["left-pad", "Options.width", "number"],
@@ -175,6 +205,11 @@ const REFUSALS: Record<string, { every?: string; by?: Partial<Record<CliOptionNa
     every:
       "scriptc build --lib takes no --backend/--emit/--optimization/--strip/--static/--windows-subsystem/--detached-exit/--large-pages/--stdout-buffering/--exceptions/--target-cpu/--cpu-dispatch/--profile-generate/--profile-use/--npm-static/--define/--ffi/--external-types/--tier/--explain-dynamic: the profile pins the emission and optimization, npm imports are judged automatically, --define and outbound FFI belong to executable builds, external type mappings belong to coverage, and library artifacts are static-tier only",
     by: { sparse: MERGE_ONLY, range: TYPES_PATCH_ONLY, "dry-run": TYPES_PATCH_ONLY, ...LOWERED },
+  },
+  "build-ir": {
+    every:
+      "scriptc build-ir takes only --out, --emit=exe|obj, --optimization, --strip, --static, --windows-subsystem, --target-cpu, --sanitize, --ffi and --keep-llvm",
+    by: LOWERED,
   },
   "types-patch": { by: LOWERED },
   "types-list": { by: { range: TYPES_USAGE, "dry-run": TYPES_USAGE, ...LOWERED } },

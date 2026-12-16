@@ -28,6 +28,35 @@ import { claimCollisions, claimSources } from "./registry-claims-core.mjs";
 
 const run = promisify(execFile);
 const check = process.argv.includes("--check");
+
+/** GitHub answers a transient gateway error (HTTP 502/503/504, a timeout, a
+ * reset connection) under load, and a registry check must not redden the
+ * mandatory gate on an API incident. gh calls retry those a few times with
+ * exponential backoff; a 4xx, an auth error or any other failure surfaces at
+ * once, so real problems still fail the run. */
+const GH_ATTEMPTS = Number(process.env["REGISTRY_CLAIMS_ATTEMPTS"] ?? 4);
+const GH_BACKOFF_MS = Number(process.env["REGISTRY_CLAIMS_BACKOFF_MS"] ?? 1000);
+const TRANSIENT_GH_FAILURE =
+  /HTTP 5\d\d|Gateway Timeout|Bad Gateway|Service Unavailable|timed? ?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|EAI_AGAIN|network error|TLS handshake/i;
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function gh(args, options = {}) {
+  let attempts = Number.isFinite(GH_ATTEMPTS) && GH_ATTEMPTS > 0 ? Math.floor(GH_ATTEMPTS) : 4;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run("gh", args, options);
+    } catch (error) {
+      const reason = String(error.stderr || error.message || "")
+        .trim()
+        .split("\n")[0];
+      if (attempt >= attempts || !TRANSIENT_GH_FAILURE.test(reason)) throw error;
+      const delay = Math.min(GH_BACKOFF_MS * 2 ** (attempt - 1), 15_000);
+      console.error(
+        `gh ${args[0]} ${args[1] ?? ""}: ${reason || "transient failure"}; retrying in ${delay} ms (attempt ${attempt + 1}/${attempts})`,
+      );
+      await sleepMs(delay);
+    }
+  }
+}
 const git = (...args) =>
   execFileSync("git", args, {
     encoding: "utf8",
@@ -105,7 +134,7 @@ function claimsOf(diff) {
 
 const prs = JSON.parse(
   (
-    await run("gh", [
+    await gh([
       "pr",
       "list",
       "--state",
@@ -157,7 +186,7 @@ const unread = [];
  * reads from each file's patch. Returns null when neither source answers. */
 async function diffOf(pr) {
   try {
-    return (await run("gh", ["pr", "diff", String(pr.number)], { maxBuffer: 1 << 30 })).stdout;
+    return (await gh(["pr", "diff", String(pr.number)], { maxBuffer: 1 << 30 })).stdout;
   } catch (error) {
     const reason = String(error.stderr || error.message)
       .trim()
@@ -167,8 +196,7 @@ async function diffOf(pr) {
       return null;
     }
     try {
-      const listed = await run(
-        "gh",
+      const listed = await gh(
         [
           "api",
           `repos/${repository}/pulls/${pr.number}/files`,

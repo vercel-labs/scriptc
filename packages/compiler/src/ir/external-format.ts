@@ -413,7 +413,9 @@ function parseHeader(
   if (!isJsonObject(parsed)) {
     return { ok: false, result: failure("SC3010", "the envelope must be a JSON object") };
   }
-  const raw = parsed as Partial<IrInputEnvelope>;
+  // The header slice deliberately spells `module: null`; the cast must not
+  // include it, or the compiled dyn-to-record check rejects that null.
+  const raw = parsed as Omit<Partial<IrInputEnvelope>, "module">;
   for (const key of Object.keys(raw)) {
     if (!ENVELOPE_FIELDS.includes(key)) {
       return {
@@ -644,27 +646,23 @@ function parseHeader(
   };
 }
 
-function assemble(header: ParsedEnvelopeHeader, module: IrModule): IrEnvelopeParseResult {
-  if (module.irVersion !== header.irVersion) {
+function assemble(header: ParsedEnvelopeHeader, irModule: IrModule): IrEnvelopeParseResult {
+  if (irModule.irVersion !== header.irVersion) {
     return failure(
       "SC3010",
-      `the envelope declares IR version ${header.irVersion} but module.irVersion is ${module.irVersion}`,
+      `the envelope declares IR version ${header.irVersion} but irModule.irVersion is ${irModule.irVersion}`,
     );
   }
-  return {
-    ok: true,
-    envelope: {
-      format: IR_ENVELOPE_FORMAT,
-      formatVersion: IR_ENVELOPE_VERSION,
-      irVersion: header.irVersion,
-      runtimeAbi: header.runtimeAbi,
-      capabilities: header.capabilities,
-      ...(header.producer === undefined ? {} : { producer: header.producer }),
-      ...(header.sources === undefined ? {} : { sources: header.sources }),
-      ...(header.extensions === undefined ? {} : { extensions: header.extensions }),
-      module,
-    },
-  };
+  // Build the envelope through Object.assign. The self-hosted compiler
+  // miscompiled the nested object literal forms (the module member reached
+  // validation as null), so the parsed header is copied at run time and the
+  // three envelope-owned fields are overlaid.
+  const envelope = Object.assign({}, header, {
+    format: IR_ENVELOPE_FORMAT,
+    formatVersion: IR_ENVELOPE_VERSION,
+    module: irModule,
+  }) as IrInputEnvelope;
+  return { ok: true, envelope: envelope } as IrEnvelopeParseResult;
 }
 
 function parseJsonEnvelope(bytes: Buffer): IrEnvelopeParseResult {

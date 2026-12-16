@@ -1,0 +1,1 @@
+{"order":["<repo>/tests/corpus/unused-module-side-effect-call/used.ts","<repo>/tests/corpus/unused-module-side-effect-call/helper.ts","<repo>/tests/corpus/unused-module-side-effect-call/unused.ts","<repo>/tests/corpus/unused-module-side-effect-call/barrel.ts","<repo>/tests/corpus/unused-module-side-effect-call/main.ts"],"diags":[]}

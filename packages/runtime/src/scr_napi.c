@@ -1358,6 +1358,39 @@ static void scr_napi_set_keyed(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
   scr_dyn_key_set(target, key->v.str, value);
 }
 
+/** Whether `key` names a non-writable data property on `target`'s prototype
+ * chain: Node's sloppy assignment refuses that write with false and no
+ * exception, while the runtime's own store would throw. An inherited
+ * accessor with a setter is not a refusal. */
+static bool scr_napi_inherited_read_only(ScrDyn *target, ScrDyn *key) {
+  ScrDyn *level = scr_dyn_get_prototype(target);
+  bool read_only = false;
+  while (level != NULL && level->kind != SCR_DYN_NULL) {
+    /* A builtin prototype's descriptors sit behind the reflection fence
+     * (SC1090), and its data properties are writable, so the walk ends
+     * there: an inherited refusal is what a program-defined prototype's
+     * read-only property is. */
+    if (scr_dyn_is_object_prototype(level) || scr_dyn_is_array_prototype(level) ||
+        scr_dyn_is_error_prototype(level))
+      break;
+    ScrDyn *descriptor = scr_dyn_get_own_property_descriptor(level, key); /* +1 */
+    bool present = descriptor != NULL && descriptor->kind == SCR_DYN_OBJ;
+    if (present) {
+      ScrDyn *setter = scr_dyn_obj_get(descriptor, "set", 3);       /* borrowed */
+      ScrDyn *writable = scr_dyn_obj_get(descriptor, "writable", 8); /* borrowed */
+      bool accessor = setter != NULL && setter->kind == SCR_DYN_FUNC;
+      read_only = !accessor && (writable == NULL || !scr_dyn_truthy(writable));
+    }
+    scr_dyn_release(descriptor);
+    if (present || scr_exc_pending()) break;
+    ScrDyn *next = scr_dyn_get_prototype(level);
+    scr_dyn_release(level);
+    level = next;
+  }
+  scr_dyn_release(level);
+  return read_only;
+}
+
 /** The sloppy-mode write Node's property setters perform: a read-only own
  * property or a non-extensible target refuses with false and no exception
  * (V8's Set answer), while a user setter's own error stays pending.
@@ -1384,7 +1417,7 @@ static bool scr_napi_try_set(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
         return false;
       }
       if (accessor) setter = scr_dyn_retain(candidate);
-    } else if (!scr_dyn_is_extensible(target)) {
+    } else if (!scr_dyn_is_extensible(target) || scr_napi_inherited_read_only(target, key)) {
       scr_dyn_release(descriptor);
       return false;
     }
@@ -1626,6 +1659,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
                              scr_dyn_is_error_prototype(level);
     if (builtin_prototype && (key_filter & 2)) break;
     int level_filter = builtin_prototype ? (key_filter & ~5) : key_filter;
+
     /* String keys (and, unless skipped, symbols) of this level. */
     if (!(key_filter & 8)) {
       ScrDyn *strings = scr_dyn_get_own_property_names(level);

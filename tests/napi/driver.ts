@@ -17,6 +17,14 @@ const mode = process.env["NAPI_MODE"] ?? "load";
 // array's element storage as entries.
 const module: any = { exports: Object.create([1, 2]) };
 module.exports.own = 3;
+// An object whose prototype is a frozen object: writing the inherited
+// read-only `ro` is a successful no-op, as is a write to a getter-only own
+// accessor, and a host that throws instead fails the comparison.
+Object.defineProperty(module.exports, "probe", {
+  value: Object.create(Object.freeze({ ro: 1 })),
+  enumerable: false,
+  configurable: true,
+});
 
 if (mode === "load") {
   // The addon writes exports.acc during its init; the setter counts the

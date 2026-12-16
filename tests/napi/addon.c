@@ -651,6 +651,18 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   run_object_checks(env);
 
   {
+    /* A write to an inherited read-only property is a successful no-op. */
+    napi_value probe = NULL, value = NULL, read_value = NULL;
+    int32_t got = -1;
+    napi_get_named_property(env, exports, "probe", &probe);
+    napi_create_int32(env, 7, &value);
+    napi_status st = napi_set_named_property(env, probe, "ro", value);
+    napi_get_named_property(env, probe, "ro", &read_value);
+    napi_get_value_int32(env, read_value, &got);
+    printf("p3 inherited_ro status=%d got=%d\n", (int)st, (int)got);
+  }
+
+  {
     /* The driver gives exports one own and one inherited enumerable key;
      * property names are for-in's keys. */
     napi_value names = NULL;
@@ -683,6 +695,21 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
     accessor.utf8name = "only_get";
     accessor.getter = NULL;
     accessor.attributes = 0;
+    napi_define_properties(env, object, 1, &accessor);
+    napi_create_int32(env, 9, &value);
+    napi_status write = napi_set_named_property(env, object, "only_get", value);
+    napi_get_named_property(env, object, "only_get", &value);
+    napi_get_value_int32(env, value, &got);
+    printf("p3 getter_only status=%d got=%d\n", (int)write, (int)got);
+  }
+
+  {
+    /* A getter-only property refuses a write as a successful no-op. */
+    napi_value object = NULL, value = NULL;
+    int32_t got = -1;
+    napi_property_descriptor accessor = {NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL};
+    napi_create_object(env, &object);
+    accessor.utf8name = "only_get";
     napi_define_properties(env, object, 1, &accessor);
     napi_create_int32(env, 9, &value);
     napi_status write = napi_set_named_property(env, object, "only_get", value);

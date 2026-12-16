@@ -212,7 +212,11 @@ bool scr_js_truthy(ScrJsVal value);
  *
  *   load  entry: layout = receiver layout; target = NULL for an own
  *         property (slot indexes the receiver's slots), else the layout of
- *         `holder`, the receiver's prototype, whose slot `slot` holds it.
+ *         `holder`, the receiver's prototype, whose slot `slot` holds it;
+ *         target = &scr_js_absent_layout for a key the receiver's chain
+ *         lacks (slot = the one prototype walked past, or 0 for none, and
+ *         holder_layout = its layout), which compiled get sites answer
+ *         undefined inline.
  *   store entry: layout = receiver layout before the store; target ==
  *         layout replaces slot `slot`; any other target adds the key as
  *         slot `slot` and moves the receiver to `target`. An add requires
@@ -226,6 +230,9 @@ typedef struct ScrJsIcEntry {
   const ScrLayout *holder_layout;
   size_t slot;
 } ScrJsIcEntry;
+
+/* The target of an absent load entry: a tag no object has as its layout. */
+extern const ScrLayout scr_js_absent_layout;
 
 #define SCR_JS_IC_WAYS 4
 typedef struct ScrJsIc {

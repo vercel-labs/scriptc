@@ -407,7 +407,7 @@ export { newFnCtx, type FnCtx } from "./function-context.js";
  */
 import { dirname, resolve } from "node:path";
 import { bindingSource } from "../binding-source.js";
-import { compilerOwnedFileName, tsgoPath } from "../dts-paths.js";
+import { compilerOwnedFileName, isFallbackDtsPath, tsgoPath } from "../dts-paths.js";
 import * as ts from "../ts7/adapter.js";
 import type { IndexInfo } from "../ts7/semantic-types.js";
 import {
@@ -9084,6 +9084,7 @@ export class Lowerer {
       isStdlibFile: (sf) => this.isStdlibFile(sf),
       primitiveWrappers: () => (this.createsWrappers ??= programCreatesWrappers(this)),
       isNpmFile: (sf) => this.isNpmFile(sf),
+      isFallbackDeclarationFile: (sf) => isFallbackDtsPath(sf.fileName),
       // The declaration-typed boundary's generated types (decl-projection.ts)
       // describe data, like an explicitly mapped external type surface.
       isExternalTypeFile: this.isExternalTypeFile,

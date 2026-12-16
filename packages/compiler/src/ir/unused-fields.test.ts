@@ -87,6 +87,20 @@ test("a private field is dropped without an enumeration escape", () => {
   expect(dropUnusedClassFields(input).classes?.[0]?.fields).toEqual([]);
 });
 
+test("the class environment a method captures stays a field", () => {
+  // A method reads its class environment through its classCaptures list, which
+  // the emitter turns into a GEP of its own: no IR fieldGet ever names the
+  // slot, so this scan cannot see the reader.
+  const input = mod(cls(["length", "%classEnvironment:%C"]), [
+    set("%classEnvironment:%C", num(1)),
+    { loc, kind: "exprStmt", expr: get("length") },
+  ]);
+  expect(dropUnusedClassFields(input).classes?.[0]?.fields.map((field) => field.name)).toEqual([
+    "length",
+    "%classEnvironment:%C",
+  ]);
+});
+
 test("Object.keys over the hierarchy keeps a public field", () => {
   const keys: IrStmt = {
     loc,

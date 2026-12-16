@@ -522,10 +522,11 @@ static napi_status scr_napi_preamble(napi_env env) {
 
 /** One UTF-8 code point, replacing an invalid sequence with U+FFFD. As
  * V8's decoder does, an invalid sequence is consumed by its maximal
- * subpart: a truncated lead-and-continuations run eats the bytes present,
- * a bad continuation eats the valid prefix before it, and an out-of-range
- * code point (an overlong form, a surrogate, or above U+10FFFF) eats only
- * its lead byte. `adv` is always at least one. */
+ * subpart: a truncated lead-and-continuations run eats the continuation
+ * bytes present and leaves a following valid character alone, a bad
+ * continuation eats the valid prefix before it, and an out-of-range code
+ * point (an overlong form, a surrogate, or above U+10FFFF) eats only its
+ * lead byte. `adv` is always at least one. */
 static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t *adv) {
   unsigned char b0 = p[0];
   if (b0 < 0x80) {
@@ -566,11 +567,11 @@ static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t 
       return 0xFFFD;
     }
   }
-  if (len < need) {
-    *adv = len; /* the whole truncated run is one replacement */
-    return 0xFFFD;
-  }
   for (size_t i = 1; i < need; i++) {
+    if (i >= len) {
+      *adv = len; /* the continuation bytes present are one replacement */
+      return 0xFFFD;
+    }
     if ((p[i] & 0xC0) != 0x80) {
       *adv = i; /* the valid prefix is one replacement */
       return 0xFFFD;

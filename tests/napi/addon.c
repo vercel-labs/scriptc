@@ -318,9 +318,10 @@ static void run_edge_checks(napi_env env) {
 
   /* Malformed UTF-8, the shapes a maximal-subpart decoder tells apart from one
    * that consumes a whole truncated run: a truncated lead-and-continuation run,
-   * a valid prefix followed by a stray continuation, an invalid subsequence
-   * followed by a valid character, an overlong form, a surrogate, a code point
-   * above U+10FFFF, and an explicit length that cuts a valid sequence short.
+   * a truncated run that ends in a valid character, a valid prefix followed by
+   * a stray continuation, an invalid subsequence followed by a valid character,
+   * an overlong form, a surrogate, a code point above U+10FFFF, and an explicit
+   * length that cuts a valid sequence short.
    * U+FFFD is 0xFFFD in the code units printed here. Node is the oracle: the
    * compiled program must print the same units, and node_api_symbol_for must
    * register the key its own string decode names. */
@@ -335,6 +336,7 @@ static void run_edge_checks(napi_env env) {
                  {"\xE0\x80\x80", 3},
                  {"\xE0\xA0", 2},
                  {"\xF0\x90\x80", 3},
+                 {"\xF0\x90\x41", 3},
                  {"\xE0\xA0\x41", 3},
                  {"\xE0\x41", 2},
                  {"\xED\xA0\x80", 3},

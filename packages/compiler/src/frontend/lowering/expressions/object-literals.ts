@@ -1003,7 +1003,8 @@ export function writtenKeysArm(
 /** The arm keeps the field types the checker context names for the keys it declares. An assertion
  * can name a different type for a written key (`{ v: { a, b } } as { v?: Other }`): the literal
  * converts at the arm's layout only when the two agree, and the assertion's own conversion keeps
- * the rest. */
+ * the rest. An optional context field (`{ pinned?: "desc" }`) agrees with the arm's field without
+ * its `undefined`: the literal writes the key, with a value that is never undefined. */
 export function armKeepsContextFieldTypes(
   lowerer: Lowerer,
   arm: IrType & { kind: "record" },
@@ -1013,9 +1014,20 @@ export function armKeepsContextFieldTypes(
   const armShape = lowerer.shapes.get(arm.shapeId);
   const contextShape = lowerer.shapes.get(contextual.shapeId);
   if (!armShape || !contextShape) return true;
+  const arms = (type: IrType): IrType[] =>
+    type.kind === "union" ? (lowerer.unions.get(type.unionId)?.arms ?? [type]) : [type];
+  const agrees = (context: IrType, own: IrType): boolean => {
+    if (typeEquals(context, own)) return true;
+    const defined = arms(context).filter((part) => part.kind !== "undefinedT");
+    const ownArms = arms(own);
+    return (
+      defined.length === ownArms.length &&
+      defined.every((part) => ownArms.some((other) => typeEquals(other, part)))
+    );
+  };
   for (const field of armShape.fields) {
     const match = contextShape.fields.find((other) => other.name === field.name);
-    if (match && !typeEquals(match.type, field.type)) return false;
+    if (match && !agrees(match.type, field.type)) return false;
   }
   return true;
 }

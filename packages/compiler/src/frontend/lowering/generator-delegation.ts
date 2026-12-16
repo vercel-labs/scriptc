@@ -61,6 +61,13 @@ export function lowerCheckedDelegation(
   const returned = slot("%delegateReturn");
   const thrown = slot("%delegateThrow");
   const close = slot("%delegateClose");
+  // `done` belongs to the step, not to the loop: the spec reads it once per
+  // result the delegate answers, right after the protocol call that produced
+  // it, and tests that one reading everywhere the step's completion is
+  // decided. Reading it again for a step a return() call answered with
+  // `{done: false}` would run the getter a second time for one step.
+  const finished = lowerer.declareHiddenLocal("%delegateDone", BOOL);
+  finished.mutable = true;
   const get = (value: IrExpr, key: string): IrExpr => ({
     kind: "dynKeyGet",
     value,
@@ -85,11 +92,19 @@ export function lowerCheckedDelegation(
       type: DYN,
       loc,
     });
-  const done = (): IrExpr => ({
-    kind: "dynTest",
-    test: "truthy",
-    value: get(step.ref, "done"),
-    type: BOOL,
+  /** The one `done` reading of the current step, taken by `capture()` right
+   * after the call that produced it. */
+  const doneFlag = (): IrExpr => varRef(finished.id, BOOL, loc);
+  const capture = (): IrStmt => ({
+    kind: "assign",
+    localId: finished.id,
+    value: {
+      kind: "dynTest",
+      test: "truthy",
+      value: get(step.ref, "done"),
+      type: BOOL,
+      loc,
+    },
     loc,
   });
   const absent = (value: IrExpr): IrExpr => ({
@@ -112,6 +127,16 @@ export function lowerCheckedDelegation(
     kind: "assign",
     localId: step.local.id,
     value,
+    loc,
+  });
+  /** The step object itself, parked on the generator for the resume this
+   * suspension answers: `yield*` hands the delegate's own IteratorResult
+   * through (15.5.5), so an untyped consumer receives that object rather
+   * than a record of its value. A typed consumer still builds the record
+   * from `value` below. */
+  const park = (): IrStmt => ({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "gen.parkDelegateResult", args: [step.ref], type: VOID, loc },
     loc,
   });
   const declare = (target: typeof next, init: IrExpr): IrStmt => ({
@@ -163,10 +188,12 @@ export function lowerCheckedDelegation(
     ),
     declare(next, get(iterator.ref, "next")),
     declare(step, call(next.ref, [dynUndefinedExpr(loc)])),
+    capture(),
     {
       kind: "while",
-      cond: { kind: "unary", op: "!", operand: done(), type: BOOL, loc },
+      cond: { kind: "unary", op: "!", operand: doneFlag(), type: BOOL, loc },
       body: [
+        park(),
         declare(resume, {
           kind: "yieldExpr",
           value: lowerer.coerceToExpected(get(step.ref, "value"), gen.yieldT),
@@ -177,7 +204,7 @@ export function lowerCheckedDelegation(
         {
           kind: "if",
           cond: mode(0),
-          then: [assign(call(next.ref, [sent]))],
+          then: [assign(call(next.ref, [sent])), capture()],
           else_: [
             {
               kind: "if",
@@ -190,9 +217,10 @@ export function lowerCheckedDelegation(
                   then: finish(sent),
                   else_: [
                     assign(call(returned.ref, [sent])),
+                    capture(),
                     {
                       kind: "if",
-                      cond: done(),
+                      cond: doneFlag(),
                       then: finish(get(step.ref, "value")),
                       else_: null,
                       loc,
@@ -227,7 +255,7 @@ export function lowerCheckedDelegation(
                       loc,
                     },
                   ],
-                  else_: [assign(call(thrown.ref, [sent]))],
+                  else_: [assign(call(thrown.ref, [sent])), capture()],
                   loc,
                 },
               ],

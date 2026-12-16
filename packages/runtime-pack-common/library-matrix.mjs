@@ -65,6 +65,10 @@ export function withLibraryRuntimeFlavors(matrix) {
     // flavors carry the units the executable flavors compile.
     "scr_util.c",
     "scr_util_compare.c",
+    // A JavaScript source's Object(primitive) builds through
+    // scr_js_wrapper.c, so the library flavors carry the wrapper unit the
+    // executable flavors compile.
+    "scr_js_wrapper.c",
   ]);
   const libraryUnits = [
     ...matrix.runtime_units.filter(

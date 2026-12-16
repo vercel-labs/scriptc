@@ -51,4 +51,5 @@ export const httpNeverThrow: readonly IrLibFn[] = [
   // request and builds its readable from stored state; an allocation failure
   // ends the process, and no program code runs.
   "http.reqBodyStream",
+  "http.resH2Stream",
 ];

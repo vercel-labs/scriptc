@@ -10,14 +10,21 @@
  *
  * Node derives #hwm as Math.max(minLength || 0, 16387) and validates it before
  * minLength itself, so a minLength above uint32's range is reported under
- * options.hwm.
+ * options.hwm. Math.max converts its arguments with ToNumber, so a truthy
+ * non-number that does not convert to a number makes #hwm NaN and is also
+ * reported under options.hwm, ahead of minLength's own property type check.
  *
  * Each case builds { dest: "/dev/null", sync: true, <member>: <value> } and
  * reports what the constructor did: the thrown error's name, code and message,
  * or the member the constructed stream kept. A mixed case adds a throwing
  * `mode` getter: Node destructures every member before it validates one, so
- * that error wins over an invalid number and the getter runs once. Every
- * expected line is what Node v24.23.0 answers for the same options. */
+ * that error wins over an invalid number and the getter runs once. A further
+ * case puts accessors on the members Node destructures but this constructor
+ * does not apply (maxWrite, retryEAGAIN, maxWriteRetries, fs): they run once,
+ * in Node's order, before minLength is coerced, so a minLength object's
+ * valueOf never runs. The fs answer is also type-checked as an object
+ * before that coercion, so a null, array or string fs throws first. Every
+ * expected line is what Node v24.24.0 answers for the same options. */
 #include "scr_runtime.h"
 
 #include <math.h>
@@ -183,6 +190,151 @@ static void run_getter_case(const char *name, ScrDyn *value) {
   scr_dyn_release(value);
 }
 
+/* Getters on the members Node destructures but this constructor does not
+ * apply: maxWrite, retryEAGAIN, maxWriteRetries and fs. Node reads all of
+ * them, in that order, before #hwm's Math.max coerces minLength, so their
+ * getters run once and a minLength object's valueOf never does. */
+static int fs_getter_calls;
+static int value_of_calls;
+static char read_order[8];
+static size_t read_order_len;
+
+static ScrDyn *record_read(char tag) {
+  if (read_order_len + 1 < sizeof read_order) read_order[read_order_len++] = tag;
+  read_order[read_order_len] = 0;
+  return scr_dyn_undefined();
+}
+
+static ScrDyn *reading_max_write(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  return record_read('W');
+}
+
+static ScrDyn *reading_retry_eagain(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  return record_read('R');
+}
+
+static ScrDyn *reading_max_write_retries(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  return record_read('T');
+}
+
+static ScrDyn *throwing_fs(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  record_read('F');
+  fs_getter_calls++;
+  static const char message[] = "fs getter threw";
+  scr_throw_error_msg(SCR_ERR_ERROR, message, sizeof message - 1);
+  return NULL;
+}
+
+static ScrDyn *counting_value_of(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  value_of_calls++;
+  return scr_dyn_new_num(NAN);
+}
+
+/* { dest: "/dev/null", sync: true, minLength: { valueOf } , get maxWrite,
+ * get retryEAGAIN, get maxWriteRetries, get fs }. Node destructures the four
+ * skipped members before it coerces minLength, so the fs getter's error is the
+ * whole answer: it ran once, the three getters before it ran in Node's order,
+ * and minLength's valueOf never ran. */
+static void run_skipped_option_case(void) {
+  ScrDyn *min_length = scr_dyn_new_obj();
+  scr_dyn_obj_set(min_length, "valueOf", 7, function_value(counting_value_of, "valueOf"));
+  ScrDyn *options = scr_dyn_new_obj();
+  scr_dyn_obj_set(options, "dest", 4, text("/dev/null"));
+  scr_dyn_obj_set(options, "sync", 4, scr_dyn_new_bool(true));
+  scr_dyn_obj_set(options, "minLength", 9, min_length);
+  scr_dyn_obj_set_accessor(options, "maxWrite", 8, function_value(reading_max_write, "maxWrite"),
+                           NULL);
+  scr_dyn_obj_set_accessor(options, "retryEAGAIN", 11,
+                           function_value(reading_retry_eagain, "retryEAGAIN"), NULL);
+  scr_dyn_obj_set_accessor(options, "maxWriteRetries", 15,
+                           function_value(reading_max_write_retries, "maxWriteRetries"), NULL);
+  scr_dyn_obj_set_accessor(options, "fs", 2, function_value(throwing_fs, "fs"), NULL);
+  fs_getter_calls = 0;
+  value_of_calls = 0;
+  read_order_len = 0;
+  read_order[0] = 0;
+  ScrDyn *stream = scr_fs_utf8_stream_new(options);
+  char delivery[16] = "no-error", error_name[24] = "-", code[40] = "-", message[192] = "-";
+  if (stream == NULL) {
+    if (scr_exc_pending()) {
+      ScrCaught *caught = scr_exc_take();
+      ScrDyn *error = scr_caught_to_dyn(caught);
+      snprintf(delivery, sizeof delivery, "threw");
+      member_text(error, "name", error_name, sizeof error_name);
+      member_text(error, "code", code, sizeof code);
+      member_text(error, "message", message, sizeof message);
+      scr_dyn_release(error);
+      scr_caught_release(caught);
+    }
+  } else {
+    snprintf(delivery, sizeof delivery, "constructed");
+    scr_dyn_release(stream);
+  }
+  bool ok = strcmp(delivery, "threw") == 0 && strcmp(error_name, "Error") == 0 &&
+            strcmp(code, "-") == 0 && strcmp(message, "fs getter threw") == 0 &&
+            fs_getter_calls == 1 && value_of_calls == 0 && strcmp(read_order, "WRTF") == 0;
+  if (!ok) failures++;
+  printf("skippedOptions+fsGetter %s %s %s %s fs=%d valueOf=%d order=%s %s\n", delivery,
+         error_name, code, message, fs_getter_calls, value_of_calls,
+         read_order_len ? read_order : "-", ok ? "ok" : "FAILED");
+  scr_dyn_release(options);
+}
+
+/* { dest: "/dev/null", sync: true, fs: <value>, minLength: { valueOf } }.
+ * Node validates options.fs as an object before #hwm's Math.max coerces
+ * minLength, so a rejected fs is the whole answer and valueOf never runs; an
+ * accepted fs lets the coercion run once and report the NaN #hwm. */
+static void run_fs_case(const char *shown, ScrDyn *fs, const char *want_code,
+                        const char *want_message, int want_value_of_calls) {
+  ScrDyn *min_length = scr_dyn_new_obj();
+  scr_dyn_obj_set(min_length, "valueOf", 7, function_value(counting_value_of, "valueOf"));
+  ScrDyn *options = scr_dyn_new_obj();
+  scr_dyn_obj_set(options, "dest", 4, text("/dev/null"));
+  scr_dyn_obj_set(options, "sync", 4, scr_dyn_new_bool(true));
+  scr_dyn_obj_set(options, "fs", 2, fs);
+  scr_dyn_obj_set(options, "minLength", 9, min_length);
+  value_of_calls = 0;
+  ScrDyn *stream = scr_fs_utf8_stream_new(options);
+  char delivery[16] = "no-error", error_name[24] = "-", code[40] = "-", message[192] = "-";
+  if (stream == NULL) {
+    if (scr_exc_pending()) {
+      ScrCaught *caught = scr_exc_take();
+      ScrDyn *error = scr_caught_to_dyn(caught);
+      snprintf(delivery, sizeof delivery, "threw");
+      member_text(error, "name", error_name, sizeof error_name);
+      member_text(error, "code", code, sizeof code);
+      member_text(error, "message", message, sizeof message);
+      scr_dyn_release(error);
+      scr_caught_release(caught);
+    }
+  } else {
+    snprintf(delivery, sizeof delivery, "constructed");
+    scr_dyn_release(stream);
+  }
+  bool ok = strcmp(delivery, "threw") == 0 && strcmp(error_name, class_for_code(want_code)) == 0 &&
+            strcmp(code, want_code) == 0 && strcmp(message, want_message) == 0 &&
+            value_of_calls == want_value_of_calls;
+  if (!ok) failures++;
+  printf("fs=%s+minLengthValueOf %s %s %s %s valueOf=%d %s\n", shown, delivery, error_name, code,
+         message, value_of_calls, ok ? "ok" : "FAILED");
+  scr_dyn_release(options);
+}
+
 int main(void) {
   const char *integer = "ERR_OUT_OF_RANGE";
 
@@ -203,6 +355,14 @@ int main(void) {
   run_case("minLength", number(NAN), "constructed", "", "", 0);
   run_case("minLength", scr_dyn_new_null(), "constructed", "", "", 0);
   run_case("minLength", number(16383.0), "constructed", "", "", 16383);
+  /* A truthy non-number reaches Math.max, whose conversion of "abc" is NaN:
+   * the derived #hwm is rejected before options.minLength's type check. "5"
+   * converts to 16387, so that check is the one that answers. */
+  run_case("minLength", text("abc"), "threw", integer,
+           "The value of \"options.hwm\" is out of range. It must be an integer. Received NaN", 0);
+  run_case("minLength", text("5"), "threw", "ERR_INVALID_ARG_TYPE",
+           "The \"options.minLength\" property must be of type number. Received type string ('5')",
+           0);
 
   run_case("maxLength", number(-1.0), "threw", integer,
            "The value of \"options.maxLength\" is out of range. It must be >= 0 && <= 4294967295. "
@@ -242,8 +402,23 @@ int main(void) {
   /* A getter that throws later in destructuring order wins over an answer the
    * numeric option would reject, and it is read exactly once. */
   run_getter_case("minLength", number(1.5));
+  run_getter_case("minLength", text("abc"));
   run_getter_case("maxLength", number(1.5));
   run_getter_case("periodicFlush", number(1.5));
+  /* The members Node destructures but this constructor does not apply are
+   * still read, in Node's order and before minLength is coerced. */
+  run_skipped_option_case();
+  /* options.fs is type-checked before minLength is coerced. */
+  run_fs_case("null", scr_dyn_new_null(), "ERR_INVALID_ARG_TYPE",
+              "The \"options.fs\" property must be of type object. Received null", 0);
+  run_fs_case("[]", scr_dyn_new_arr(), "ERR_INVALID_ARG_TYPE",
+              "The \"options.fs\" property must be of type object. Received an instance of Array",
+              0);
+  run_fs_case("\"x\"", text("x"), "ERR_INVALID_ARG_TYPE",
+              "The \"options.fs\" property must be of type object. Received type string ('x')", 0);
+  run_fs_case("{}", scr_dyn_new_obj(), "ERR_OUT_OF_RANGE",
+              "The value of \"options.hwm\" is out of range. It must be an integer. Received NaN",
+              1);
 
   printf("utf8 stream option bounds: %s\n", failures == 0 ? "ok" : "FAILED");
   return failures == 0 ? 0 : 1;

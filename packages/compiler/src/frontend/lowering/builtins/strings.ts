@@ -102,10 +102,10 @@ export function lowerStringStaticCall(
   // is a string[] read off any record that carries one (the lib's
   // parameter type — an object literal or a TemplateStringsArray-shaped
   // record); each substitution stringifies through the static ToString
-  // (numbers/booleans/strings — the toString node; records print
-  // "[object Object]" there like JS) and packs into ONE string[]
-  // literal, the fromCharCode convention. The runtime interleaves per
-  // the spec's loop.
+  // (numbers/booleans/strings/bigints — the toString node and the bigint
+  // helper; records print "[object Object]" there like JS) and packs into
+  // ONE string[] literal, the fromCharCode convention. The runtime
+  // interleaves per the spec's loop.
   if (member === "raw") {
     if (
       call.arguments.nodes.length < 1 ||
@@ -119,43 +119,72 @@ export function lowerStringStaticCall(
     const tmplNode = call.arguments.nodes[0]!;
     const tmpl = lowerer.lowerExpr(tmplNode);
     const rawT = arrayOf(STRING);
-    let raw: IrExpr | null = null;
-    if (tmpl.type.kind === "record") {
-      const shape = lowerer.shapes.get(tmpl.type.shapeId);
-      const rawField = shape?.fields.find((f) => f.name === "raw");
-      if (rawField && typeEquals(rawField.type, rawT)) {
-        raw = {
-          kind: "recordGet",
-          obj: tmpl,
-          shapeId: tmpl.type.shapeId,
-          field: "raw",
-          type: rawT,
-          loc,
-        };
-      }
-    }
-    if (raw === null) {
+    const tmplType = tmpl.type;
+    const shape = tmplType.kind === "record" ? lowerer.shapes.get(tmplType.shapeId) : undefined;
+    const rawField = shape?.fields.find((f) => f.name === "raw");
+    if (tmplType.kind !== "record" || !rawField || !typeEquals(rawField.type, rawT)) {
       lowerer.noLowering(
         "String.raw over this template shape",
         tmplNode,
         "the template must carry a string[] `raw` member: String.raw({ raw: [...] }, ...subs)",
       );
     }
+    // Node evaluates every call argument left to right before String.raw
+    // reads `template.raw`, so the template and each substitution land in a
+    // hidden local in source order first. A substitution that mutates the
+    // held template's `raw` member is then observed; reassigning the template
+    // variable itself is not, since the held local keeps the original object.
+    const stmts: IrStmt[] = [];
+    const hold = (value: IrExpr, always = false): IrExpr => {
+      if (!always && isLiteralValue(value)) return value;
+      const local = lowerer.declareHiddenLocal("%stringRawArg", value.type);
+      stmts.push({ kind: "varDecl", localId: local.id, init: value, loc: value.loc });
+      return varRef(local.id, value.type, value.loc);
+    };
+    const heldTmpl = hold(tmpl, true);
+    const raw: IrExpr = {
+      kind: "recordGet",
+      obj: heldTmpl,
+      shapeId: tmplType.shapeId,
+      field: "raw",
+      type: rawT,
+      loc,
+    };
     const subs = call.arguments.nodes.slice(1).map((a): IrExpr => {
       const v = lowerer.lowerExpr(a);
-      if (isUnitType(v.type)) return lowerer.ensureString(v, a);
-      if (v.type.kind === "string") return v;
-      if (v.type.kind === "f64" || v.type.kind === "bool" || v.type.kind === "record") {
-        return { kind: "toString", operand: v, type: STRING, loc };
+      const kind = v.type.kind;
+      if (
+        !isUnitType(v.type) &&
+        kind !== "string" &&
+        kind !== "bigint" &&
+        kind !== "f64" &&
+        kind !== "bool" &&
+        kind !== "record"
+      ) {
+        lowerer.noLowering(
+          `String.raw substitutions of type '${lowerer.fmt(v.type)}'`,
+          a,
+          "numbers, strings, booleans, bigints, and records stringify statically",
+        );
       }
-      lowerer.noLowering(
-        `String.raw substitutions of type '${lowerer.fmt(v.type)}'`,
-        a,
-        "numbers, strings, booleans, and records stringify statically",
-      );
+      // A unit-typed substitution keeps its own sequencing (an assignment or
+      // a call inside the expression still runs), but it is held as the text
+      // it spells, since a hidden local cannot carry a bare unit type.
+      if (isUnitType(v.type)) return hold(lowerer.ensureString(v, a));
+      const held = hold(v);
+      if (held.type.kind === "string") return held;
+      if (held.type.kind === "bigint") return lowerer.ensureString(held, a);
+      return { kind: "toString", operand: held, type: STRING, loc };
     });
     const packedSubs: IrExpr = { kind: "arrayLit", elems: subs, type: rawT, loc };
-    return { kind: "libCall", fn: "string.raw", args: [raw, packedSubs], type: STRING, loc };
+    const result: IrExpr = {
+      kind: "libCall",
+      fn: "string.raw",
+      args: [raw, packedSubs],
+      type: STRING,
+      loc,
+    };
+    return { kind: "seqExpr", stmts, result, type: STRING, loc };
   }
   const spread = call.arguments.nodes.find(ts.isSpreadElement);
   if (spread) {

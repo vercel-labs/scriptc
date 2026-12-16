@@ -1,0 +1,6 @@
+{
+  "name": "node-island-bundler-interop",
+  "private": true,
+  "type": "commonjs",
+  "scriptc": { "packages": { "interop-kit": "node", "interop-esm-kit": "node" } }
+}

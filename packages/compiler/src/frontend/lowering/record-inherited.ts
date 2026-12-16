@@ -36,6 +36,7 @@ import { recordHasOwnHelper } from "./lower-calls.js";
 import { OTHER_ARM_FAILURE_MESSAGE } from "./coercions/unions.js";
 import { recordMayKeepSource } from "./record-sources.js";
 import { recordStringCall } from "./record-links.js";
+import type { ClassInfo } from "./lower-classes.js";
 
 /** Object.prototype's methods a record answers from its prototype. */
 export const RECORD_INHERITED_METHODS: ReadonlySet<string> = new Set([
@@ -664,8 +665,31 @@ function defaultToString(lowerer: Lowerer, className: string): boolean {
     info !== undefined &&
     info.decl !== undefined &&
     lowerer.findMethodOn(info, "toString") === null &&
-    !lowerer.overrideBelow(info, "toString")
+    !lowerer.overrideBelow(info, "toString") &&
+    !anyKeyConversionSymbol(lowerer, info)
   );
+}
+
+/** The reserved `sym:*` names a class declares for the well-known symbols
+ * that answer the conversion themselves: [Symbol.toPrimitive] and
+ * [Symbol.toStringTag], as a method or a getter. */
+const KEY_CONVERSION_SYMBOLS: readonly string[] = [
+  "sym:toPrimitive",
+  "get:sym:toPrimitive",
+  "sym:toStringTag",
+  "get:sym:toStringTag",
+];
+
+/** Whether `info`, a class it inherits from, or a class below it declares a
+ * member keyed by one of those symbols. An instance converts through the
+ * member its chain finds, and an instance of a subclass answers the
+ * subclass's, so a declaration anywhere in the chain or the subtree makes
+ * the property key run code. overrideBelow is the whole-program walk below
+ * `info`, which also sees the subclasses function bodies declare. */
+function anyKeyConversionSymbol(lowerer: Lowerer, info: ClassInfo): boolean {
+  for (let cls: ClassInfo | null = info; cls; cls = cls.base)
+    if (KEY_CONVERSION_SYMBOLS.some((slot) => cls.methods.has(slot))) return true;
+  return KEY_CONVERSION_SYMBOLS.some((slot) => lowerer.overrideBelow(info, slot));
 }
 
 /** `value` returned as `ret`: as is, wrapped into a union arm or a checked
@@ -704,7 +728,10 @@ function convertTo(lowerer: Lowerer, value: IrExpr, want: IrType): IrExpr | null
 
 /** `o.method(...args)` on a record: an own callable entry when the record
  * holds one, else the built-in. `calleeText` names the callee for Node's
- * "is not a function". */
+ * "is not a function". `conversion`: the caller converts the record (a
+ * ToString, whose OrdinaryToPrimitive skips a method that is not callable)
+ * rather than calling the member, whose non-callable value Node's call
+ * rejects. */
 export function callOwnOrBuiltin(
   lowerer: Lowerer,
   declare: DeclareLocal,
@@ -716,6 +743,7 @@ export function callOwnOrBuiltin(
   calleeText: string,
   loc: SrcLoc,
   resolved?: { has: IrExpr; own: IrExpr },
+  conversion?: true,
 ): IrExpr {
   const shape = lowerer.shapes.get(shapeId)!;
   const field = shape.fields.find((f) => f.name === method);
@@ -732,7 +760,25 @@ export function callOwnOrBuiltin(
       loc,
     };
   const builtinAsWant = convertTo(lowerer, builtin, want) ?? builtin;
-  if (ownType === undefined || !callableType(lowerer, ownType)) return builtinAsWant;
+  if (ownType === undefined) return builtinAsWant;
+  if (!callableType(lowerer, ownType)) {
+    // An own entry that holds a value which is not callable: Node's call
+    // throws its "is not a function" TypeError rather than reaching the
+    // built-in the entry shadows. Only a declared field is present for
+    // certain; an index value may have no entry at run time, where the
+    // built-in answers after all. A conversion keeps the built-in.
+    if (conversion === true) return builtinAsWant;
+    const thrown = nodeThrowExpr(1, "", `${calleeText} is not a function`, builtinAsWant.type, loc);
+    if (field !== undefined) return thrown;
+    return {
+      kind: "ternary",
+      cond: resolved?.has ?? ownEntryTest(lowerer, o, shapeId, method, loc),
+      then: thrown,
+      else_: builtinAsWant,
+      type: builtinAsWant.type,
+      loc,
+    };
+  }
   const own = resolved?.own ?? ownEntryRead(lowerer, o, shapeId, method, loc);
   const called = callOwn(lowerer, declare, own, args, builtinAsWant.type, calleeText, loc);
   return {

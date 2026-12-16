@@ -113,6 +113,10 @@ export interface EarlyLibraryNativeFeatures {
   /** Object(primitive) in a JavaScript source builds through
    * scr_js_wrapper.c. Absent (false) otherwise. */
   primitiveWrapper?: boolean;
+  /** A program that can create a proxy: the archive carries
+   * scr_dyn_proxy_ops.c and its initializer installs the table. Absent
+   * (false) otherwise. */
+  proxy?: boolean;
   /** assert.ifError's inspection table: the SCR_ASSERT_INSPECT_OPS build of
    * scr_inspect.c, installed by scr_inspect_install() from the initializer. */
   assertIfErrorDyn?: boolean;

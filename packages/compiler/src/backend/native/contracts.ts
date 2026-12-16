@@ -672,6 +672,10 @@ export interface LibArchiveOptions {
    * Object() in a JavaScript source, and the archive carries
    * scr_js_wrapper.c. */
   primitiveWrapper?: boolean;
+  /** See CcOptions.proxy: a program that can create a proxy, whose
+   * initializer installs the descriptor and set table, and the archive
+   * carries scr_dyn_proxy_ops.c. */
+  proxy?: boolean;
 }
 
 export interface NativeArtifactDependency {

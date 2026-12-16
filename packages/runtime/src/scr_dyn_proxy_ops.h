@@ -30,4 +30,9 @@ typedef struct ScrDynProxyOps {
 /* Defined NULL in scr_json.c, installed by scr_dyn_proxy_ops.c. */
 extern const ScrDynProxyOps *scr_dyn_proxy_ops;
 
+/* Fills the table. The program's start-up calls it (emit-module's install
+ * arms) before any program code runs; a C fixture that builds a proxy calls it
+ * from main the same way. */
+void scr_dyn_proxy_install(void);
+
 #endif

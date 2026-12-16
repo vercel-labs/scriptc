@@ -3052,6 +3052,12 @@ export function emitLibDefs(
     ...(libUsesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(libUsesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(libUsesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
+    // A library constructs a proxy through its exports and, with no @main,
+    // has no other place to install the table the object model reaches the
+    // proxy descriptor and set paths through (scr_dyn_proxy_ops.h), so its
+    // initializer installs it before the program runs, as the executable
+    // entry does.
+    ...(emitter.runtimeFeatures.proxy === true ? [`  call void @scr_dyn_proxy_install()`] : []),
     ...(emitter.runtimeFeatures.assertIfErrorDyn === true
       ? [`  call void @scr_inspect_install()`]
       : []),

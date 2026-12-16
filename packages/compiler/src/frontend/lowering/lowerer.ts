@@ -139,6 +139,7 @@ import { guardedDeferredFences, type GuardedDeferredFence } from "../../ir/defer
 import {
   absentDefaultStopDiag,
   castThroughUnknownDiag,
+  unitPlaceholderDiag,
   deferredRefusalDiag,
   strandedInstanceArmDiag,
   guardedDeferredFenceDiag,
@@ -3829,6 +3830,9 @@ export class Lowerer {
    * (bigint selects the member table at run time), so a binding initialized
    * with one holds the box instead of the checker's static stats union. */
   readonly dynStatCalls = new Set<ts.Node>();
+  /** readline Interface `getPrompt()` calls: Node answers the stored prompt
+   * value itself, so a binding initialized with one holds that value. */
+  readonly dynPromptReads = new Set<ts.Node>();
   /** Object-literal GENERIC methods (`{ m<T>(x: T) {...} }`), interned by
    * their function-like node — instances ride the same monomorphization
    * queue (objLitGenericFnInfoOf). */
@@ -4272,6 +4276,11 @@ export class Lowerer {
    * (`x as T` keeps x's representation): a slot that no ordinary
    * conversion reaches converts them as asserted (assertedConversion). */
   readonly assertedValues = new Map<IrExpr, IrType>();
+  /** `null` or `undefined` values a double assertion produced (`null as
+   * unknown as Model`), with that assertion: a class, record or array slot
+   * refuses the cast by name (SC2018) instead of trapping when the value is
+   * stored, which Node would not. */
+  readonly unitPlaceholders = new Map<IrExpr, ts.AsExpression | ts.TypeAssertion>();
   /** Non-null while an IMPLICIT-ANY instance body lowers (npm-static JS;
    * see generic-functions.ts): bound param symbol →
    * the call site's checker type, consulted by typeOf for identifier
@@ -5691,6 +5700,9 @@ export class Lowerer {
     undefined;
   /** overload-choice's answers per call, binding and function. */
   readonly dynamicOverloadAnswers = new Map<ts.Node, boolean>();
+  /** function-returns' answer per JavaScript function: whether it returns
+   * a numeric operation over an `any` operand (returnsNumericAnyValue). */
+  readonly numericAnyReturns = new Map<ts.Node, boolean>();
   /** Error parameters of an error-first callback with a known value in
    * the copy being lowered: true while it holds an Error, false while it
    * holds null (staticCondition folds conditions on them). */
@@ -7224,7 +7236,6 @@ export class Lowerer {
       checkedTable("genericAliasPresence", () => this.genericAliasPresence.size),
       checkedTable("bindingIdentifiers", () => this.bindingIdentifiers.size),
       checkedTable("ownToStringTargets", () => this.ownToStringTargets.size),
-      checkedTable("neverReassignedCache", () => this.neverReassignedCache.size),
       checkedTable("rewrittenBindingSymbolsByFile", () => this.rewrittenBindingSymbolsByFile.size),
       checkedTable("jsBindingWritesByOwner", () => this.jsBindingWritesByOwner.size),
       checkedTable("jsForOfHeadSourcesByOwner", () => this.jsForOfHeadSourcesByOwner.size),
@@ -7464,6 +7475,7 @@ export class Lowerer {
       checkedTable("preservedLayoutTypes", () => this.preservedLayoutTypes.size),
       checkedTable("layoutKeptNodes", () => this.layoutKeptNodes.size),
       checkedTable("dynStatCalls", () => this.dynStatCalls.size),
+      checkedTable("dynPromptReads", () => this.dynPromptReads.size),
       checkedTable("boundAliasInstances", () => this.boundAliasInstances.size),
       checkedTable("pinnedTypeParams", () => this.pinnedTypeParams.length),
       checkedTable("castGlobalAliases", () => this.castGlobalAliases.size),
@@ -7493,7 +7505,6 @@ export class Lowerer {
       // their undefined arm, and the mixed-family memo.
       checkedTable("ownFieldBagFamilies", () => this.ownFieldBagFamilies.size),
       checkedTable("bagCheckedFieldReads", () => this.bagCheckedFieldReads.size),
-      checkedTable("mixedFieldFamilies", () => this.mixedFieldFamilies.size),
       this.shapes.journalTable(),
       sizes("shapes.recIds", () => this.shapes.recursiveSizes()),
       sizes("shapes.derivedDeclaredOrderFinalizers", () => this.shapes.finalizerCount()),
@@ -7525,6 +7536,19 @@ export class Lowerer {
     // classification: the same answer on every build, read only while
     // lowering call sites.
     "memberReceiverReads",
+    // Per-symbol answers of the never-reassigned file scan: a pure memo of
+    // the sources, recomputed when asked.
+    "neverReassignedCache",
+    // Family roots a JavaScript-subclass test answered false for: a negative
+    // cache that only grows, and an answer a later subclass cannot change.
+    "mixedFieldFamilies",
+    // The member names the program's own writes and definitions add (and
+    // whether one is computed): a program fact derived from the sources and
+    // recomputed when asked.
+    "fetchAdditions",
+    // Function-local classes by the class node they extend, built on first
+    // use from the class graph.
+    "localSubclassIndex",
     "memberReceiverReadsOpen",
     "wrapperKinds",
     // The classes whose instances the program makes dynamic, settled by the
@@ -7783,6 +7807,9 @@ export class Lowerer {
     "timeValueDateDecisions",
     "timeValueDateWrites",
     "dynamicOverloadAnswers",
+    // Whether a function returns a numeric operation over an `any` operand:
+    // a pure function of its body and the checker, asked again per call.
+    "numericAnyReturns",
     "argumentCountSlots",
     "coercions.widenedReturnTypes",
     // LIBRARY mode: the unit each root export name seeds is a pure function
@@ -7830,6 +7857,7 @@ export class Lowerer {
     "structuredCloneReadCounts",
     // state of the unit being lowered
     "assertedValues",
+    "unitPlaceholders",
     "timeValueDateLocals",
     "speculatedClosures",
     "fsPathPlans",
@@ -8079,14 +8107,12 @@ export class Lowerer {
       fixed("errorPropertyDispatchRevision", () => this.errorPropertyDispatchRevision),
       fixed("childAdditions", () => this.childAdditions),
       fixed("handleAdditions", () => this.handleAdditions),
-      fixed("fetchAdditions", () => this.fetchAdditions),
       fixed("emitterEventTable", () => this.emitterEventTable),
       fixed("emitterAnyNameListener", () => this.emitterAnyNameListener),
       fixed("globalObjectWrites", () => this.globalObjectWrites),
       fixed("globalThisWrittenNames", () => this.globalThisWrittenNames),
       fixed("undiciPackageInProgram", () => this.undiciPackageInProgram),
       fixed("importRetryModules", () => this.importRetryModules),
-      fixed("localSubclassIndex", () => this.localSubclassIndex),
       // State of the lowering in progress, which a unit restores.
       fixed("genericInstantiationPath", () => this.genericInstantiationPath),
       fixed("genericDemandOwner", () => this.genericDemandOwner),
@@ -11881,15 +11907,17 @@ export class Lowerer {
    * reporting is on, delivers the warning (immediately, or on the next
    * tick like process.emitWarning). */
   private punycodeWarn(immediate: boolean, report: boolean, loc: SrcLoc): IrStmt {
+    // Only a deferred REPORT queues a tick, and so keeps the loop live for a
+    // program whose only other work is synchronous (USES_TIMERS_LIB_FNS). A
+    // require that latches the module without reporting does neither.
+    const deferredReport = !immediate && report;
+    const bool = (value: boolean): IrExpr => ({ kind: "boolLit", value, type: BOOL, loc });
     return {
       kind: "exprStmt",
       expr: {
         kind: "libCall",
-        fn: "punycode.warn",
-        args: [
-          { kind: "boolLit", value: immediate, type: BOOL, loc },
-          { kind: "boolLit", value: report, type: BOOL, loc },
-        ],
+        fn: deferredReport ? "punycode.warnDeferred" : "punycode.warn",
+        args: deferredReport ? [bool(true)] : [bool(immediate), bool(report)],
         type: VOID,
         loc,
       },
@@ -18702,7 +18730,14 @@ export class Lowerer {
         this.settleStreamRequest();
         const wave = queue.splice(0);
         shuffle?.(wave);
-        this.checker.prefetchRoots(wave.flatMap((name) => units.get(name)!.roots));
+        // A unit whose stored record applies is not lowered, so the checker
+        // work its roots would prefetch is not needed for it. The record is
+        // checked again at the unit's turn, where it must still hold.
+        this.checker.prefetchRoots(
+          wave
+            .filter((name) => unitReuseVerify() || storedRecord(name) === null)
+            .flatMap((name) => units.get(name)!.roots),
+        );
         if (host !== null && recorded !== null) {
           lowerWaveRecorded(
             host,
@@ -22368,7 +22403,29 @@ export class Lowerer {
         // sight — the flow compiles to the catchable TypeError, where
         // Node lets the impossible value ride until (unless) it is used.
         const trap = this.strandedUnitTrap(expr, expected, expr.loc);
-        if (trap) return trap;
+        if (trap) {
+          // A placeholder the program wrote on purpose (`model: null as
+          // unknown as Model`, assigned before its first read) would trap
+          // where Node runs on: the build names the cast instead. Only the
+          // layout slots (a class, record or array) the placeholder idiom
+          // reserves; a primitive slot keeps the trap.
+          const placeholder = this.unitPlaceholders.get(expr);
+          if (
+            placeholder &&
+            (expected.kind === "object" || expected.kind === "record" || expected.kind === "array")
+          ) {
+            this.pushDiag(
+              unitPlaceholderDiag(
+                ts.getTextOfNode(placeholder),
+                expr.type.kind === "nullT" ? "null" : "undefined",
+                ts.getTextOfNode(placeholder.type),
+                locOf(placeholder),
+              ),
+            );
+            throw new PoisonError();
+          }
+          return trap;
+        }
       }
       return expr;
     }

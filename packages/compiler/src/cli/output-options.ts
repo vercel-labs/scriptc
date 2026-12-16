@@ -15,6 +15,7 @@ export interface OutputOptionValues {
   stdoutBuffering?: boolean;
   largePages?: boolean;
   cpuDispatch?: boolean;
+  wasmSimd?: boolean;
   profileGenerate?: string;
   profileUse?: string;
   ffi?: string;

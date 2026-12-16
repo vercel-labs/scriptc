@@ -5643,9 +5643,9 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   ) {
     return F64;
   }
-  // async_hooks.AsyncLocalStorage: the store value is an f64 handle into
-  // the runtime's store id space (the Channel story — stores are
-  // process-lived; contexts ride the fiber machinery).
+  // Only AsyncLocalStorage instances have numeric store IDs. The constructor
+  // shares their symbol, but a read of `typeof AsyncLocalStorage` can be a
+  // probe for an absent global and must not check the value as a number.
   if (
     psym !== undefined &&
     psymName === "AsyncLocalStorage" &&
@@ -5656,7 +5656,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         isDeclaredInAmbientModule(d, "async_hooks"),
     )
   ) {
-    return F64;
+    return checker.getConstructSignatures(widened).length === 0 ? F64 : null;
   }
   // async_hooks.AsyncHook: a checked-dynamic handle over the runtime's hook
   // registry, so the value's lifetime is the program's last reference to it
@@ -11324,7 +11324,7 @@ export function withUnitArm(
     const arms = [...def.arms, unit];
     if (
       !unionContainerArmsOk(arms) &&
-      !(maybePromiseUnionArmsOk(arms) && !arms.some((a) => a.kind === "func"))
+      !(maybePromiseUnionArmsOk(arms) && maybePromiseFuncArmsArePayload(arms))
     )
       return null;
     sortArms(arms);
@@ -13619,11 +13619,30 @@ export function isAnyArrayType(t: ts.Type, checker: ts.TypeChecker): boolean {
   return elem !== undefined && (elem.flags & ts.TypeFlags.Any) !== 0;
 }
 
+/** Whether every function arm of a promise-armed union is the promise arm's
+ * own payload: `T | Promise<T>` with T a function type (the codec that
+ * answers a callback directly or in a promise). That is the one function
+ * shape the maybe-promise dispatch reads correctly: the union tag is the
+ * `instanceof Promise` test, so awaiting the function arm answers the
+ * function itself (`await` never calls it) and the non-promise path
+ * converts it to the awaited type unchanged. A function beside a promise
+ * that is NOT its payload (`Promise<T> | (() => Promise<T>)`, the
+ * assert.rejects argument) keeps the existing refusal: callers dispatch on
+ * callability, not on a then-able promise. */
+function maybePromiseFuncArmsArePayload(arms: readonly IrType[]): boolean {
+  const funcArms = arms.filter((arm) => arm.kind === "func");
+  if (funcArms.length === 0) return true;
+  const promise = arms.find((arm) => arm.kind === "promise");
+  if (promise === undefined || promise.kind !== "promise") return false;
+  return funcArms.every((arm) => typeEquals(arm, promise.inner));
+}
+
 /** The maybe-promise union rule (mapTypeInner's union rule; IR
  * maybePromiseUnionArmsOk): at most one promise arm, and when it has data
  * siblings none of them may be thenable — `await` and async `return`
  * dispatch on the union tag, so a data arm whose type declares `then`
- * would skip the thenable adoption JS performs. */
+ * would skip the thenable adoption JS performs. A function arm is admitted
+ * when it is the promise's own payload (maybePromiseFuncArmsArePayload). */
 function maybePromiseUnionOk(
   parts: readonly ts.Type[],
   arms: IrType[],
@@ -13631,10 +13650,7 @@ function maybePromiseUnionOk(
 ): boolean {
   if (unionContainerArmsOk(arms)) return true;
   if (!maybePromiseUnionArmsOk(arms)) return false;
-  // A function beside a promise (`Promise<T> | (() => Promise<T>)`, the
-  // assert.rejects argument) keeps its existing representation: callers
-  // dispatch on callability, not on a then-able promise.
-  if (arms.some((arm) => arm.kind === "func")) return false;
+  if (!maybePromiseFuncArmsArePayload(arms)) return false;
   return maybePromiseThenableArm(parts, ctx) === null;
 }
 
@@ -13908,9 +13924,13 @@ export function describeComponentBlocker(
       return `the union shape is supported, but its promise arms ('${text(promiseArms[0]!.p)}' and '${text(promiseArms[1]!.p)}') do not merge into one promise (their payloads have no common union layout)`;
     }
     if (promiseArms.length === 1 && dataArms.length > 1) {
+      // A function arm that IS the promise's payload (`T | Promise<T>` with
+      // T a function) is admitted, so only a function arm the mapper still
+      // refuses gets the callability story (maybePromiseFuncArmsArePayload).
       const callable = mappedArms.find(({ mapped }) => mapped?.kind === "func");
-      if (callable) {
-        return `the union shape is supported, but its function arm '${text(callable.p)}' sits beside a promise arm, and a maybe-promise union holds only data arms beside its promise`;
+      const mappedTypes = mappedArms.map(({ mapped }) => mapped!);
+      if (callable && !maybePromiseFuncArmsArePayload(mappedTypes)) {
+        return `the union shape is supported, but its function arm '${text(callable.p)}' sits beside a promise arm, and a maybe-promise union holds only data arms or its promise's own payload beside its promise`;
       }
       const thenable = maybePromiseThenableArm(parts, ctx);
       if (thenable) {

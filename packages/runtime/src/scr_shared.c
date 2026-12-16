@@ -326,6 +326,8 @@ static uint64_t scr_wait_async_owner(void) {
   return (uint64_t)(uintptr_t)&scr_wait_async_owned;
 }
 #endif
+
+__attribute__((weak)) const ScrWaitAsyncHooks *scr_wait_async_hooks = NULL;
 #if defined(SCR_WAIT_THREADS) && !defined(_WIN32)
 static pthread_once_t scr_wait_once = PTHREAD_ONCE_INIT;
 static void scr_wait_init(void) {
@@ -568,12 +570,18 @@ bool scr_atomics_waitasync_pending(void) { return false; }
 double scr_atomics_waitasync_deadline(void) { return INFINITY; }
 #endif
 
+static void scr_wait_async_refuse(void) {
+  static const char message[] =
+    "Atomics.waitAsync with a pending wait is not supported by this library target";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+}
+
 double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, double timeout) {
 #if !defined(SCR_LIB)
   /* A handoff the lowering never took (a build without the second call)
    * would otherwise keep its reference for the life of the program. */
   if (scr_wait_async_promise_slot) {
-    scr_promise_release(scr_wait_async_promise_slot);
+    scr_wait_async_hooks->release(scr_wait_async_promise_slot);
     scr_wait_async_promise_slot = NULL;
   }
 #endif
@@ -609,11 +617,14 @@ double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, do
 #if defined(SCR_LIB)
   /* The pending arm needs the promise unit and the event loop the settle
    * hook runs from; a library target links neither. */
-  static const char message[] =
-    "Atomics.waitAsync with a pending wait is not supported by this library target";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+  scr_wait_async_refuse();
   return -1;
 #else
+  if (scr_wait_async_hooks == NULL) {
+    scr_wait_async_refuse();
+    return -1;
+  }
+  const ScrWaitAsyncHooks *hooks = scr_wait_async_hooks;
   size_t offset = (size_t)(bytes->data - bytes->shared->data) + i * 4;
   /* Node creates the result promise before it registers the waiter, and
    * creation runs the async_hooks PROMISE init callbacks, which are program
@@ -621,11 +632,11 @@ double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, do
    * hook runs (a hook may use Atomics on this very location, or block), and
    * a hook's Atomics.notify finds no waiter yet — it returns 0 and the wait
    * still expires, exactly as in Node. */
-  ScrPromise *promise = scr_promise_new();
+  ScrPromise *promise = hooks->create();
   if (scr_exc_pending()) {
     /* An init hook threw: the caller never receives the promise, so nothing
      * registers and the exception surfaces through the call's pending check. */
-    scr_promise_release(promise);
+    hooks->release(promise);
     return -1;
   }
   ScrWaitBucket *bucket = scr_wait_lock(bytes->shared, offset);
@@ -638,7 +649,7 @@ double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, do
    * unlocking because its destroy hooks are program code too. */
   if (__atomic_load_n(cell, __ATOMIC_SEQ_CST) != compare) {
     scr_wait_unlock(bucket);
-    scr_promise_release(promise);
+    hooks->release(promise);
     return SCR_WAIT_ASYNC_NOT_EQUAL;
   }
   scr_wait_async_wake_open();
@@ -648,7 +659,7 @@ double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, do
   waiter->offset = offset;
   waiter->async = true;
   waiter->promise = promise;
-  waiter->deadline = duration == INFINITY ? INFINITY : scr_now_ms() + duration;
+  waiter->deadline = duration == INFINITY ? INFINITY : hooks->now_ms() + duration;
   waiter->owner = scr_wait_async_owner();
 #if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
   waiter->wake_fd = scr_wait_async_wake_fds[1];
@@ -663,7 +674,7 @@ double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, do
   /* The waiter keeps its own reference and the result record takes a second
    * one, because the program may discard the record while the wait is still
    * pending. */
-  scr_wait_async_promise_slot = scr_promise_retain(promise);
+  scr_wait_async_promise_slot = hooks->retain(promise);
   return SCR_WAIT_ASYNC_PENDING;
 #endif
 }
@@ -681,10 +692,8 @@ ScrPromise *scr_atomics_wait_async_promise(void) {
  * kept. The string is a fresh payload; the promise's own reference is
  * dropped after the fulfillment queued its reactions. */
 static void scr_wait_async_finish(ScrAtomicWaiter *waiter, bool notified) {
-  scr_promise_fulfill_str(
-      waiter->promise,
-      scr_str_new(notified ? "ok" : "timed-out", notified ? 2 : 9));
-  scr_promise_release(waiter->promise);
+  scr_wait_async_hooks->fulfill(waiter->promise, notified);
+  scr_wait_async_hooks->release(waiter->promise);
   scr_shared_release(waiter->storage);
   scr_mem_free(waiter);
 }
@@ -704,7 +713,7 @@ void scr_atomics_waitasync_settle(void) {
   }
 #endif
   uint64_t owner = scr_wait_async_owner();
-  double now = scr_now_ms();
+  double now = scr_wait_async_hooks->now_ms();
   for (size_t b = 0; b < SCR_WAIT_BUCKETS; b++) {
     ScrWaitBucket *bucket = &scr_wait_buckets[b];
     /* Finished waiters settle in WaiterList order, the order notify woke
@@ -768,7 +777,7 @@ void scr_atomics_waitasync_teardown(void) {
     scr_wait_bucket_unlock(bucket);
     while (dropped) {
       ScrAtomicWaiter *next = dropped->next;
-      scr_promise_release(dropped->promise);
+      scr_wait_async_hooks->release(dropped->promise);
       scr_shared_release(dropped->storage);
       scr_mem_free(dropped);
       dropped = next;

@@ -728,3 +728,58 @@ test("a dev library reuses cached LLVM only when an edit keeps source positions"
   await writeFile(f.source, `// inserted comment\n${sourceBefore}`);
   expect(await readSemanticLibraryCache(f.root, f.options, null, true)).toBeNull();
 });
+
+test("a --no-wasm-simd library build does not reuse the SIMD-enabled cache entry", async () => {
+  const f = await fixture();
+  const tracker = new FrontendInputTracker();
+  tracker.run(() => {
+    trackedReadSource(f.source);
+  });
+  const native = {
+    backend: "llvm" as const,
+    regex: false,
+    assert: true,
+    inspect: false,
+    symbol: false,
+    bigint: false,
+    searchParams: false,
+    emitter: false,
+    zlib: false,
+    x509: false,
+    copying: false,
+    textDecoderLegacy: false,
+    bigintBytes: false,
+    mutableBuffers: false,
+    dynInvoke: false,
+    fnMemberProps: false,
+  };
+  const restoreArtifacts = () =>
+    Promise.all([
+      writeFile(f.llvmPath, "; generated llvm\n"),
+      writeFile(f.irPath, '{"irVersion":6}\n'),
+      writeFile(f.sidecarPath, '{"contract":true}\n'),
+    ]);
+  const publish = async (options: EarlyLibraryCacheOptions) => {
+    await restoreArtifacts();
+    await publishEarlyLibraryCache(f.root, options, {
+      llvmPath: f.llvmPath,
+      irPath: f.irPath,
+      sidecarPath: f.sidecarPath,
+      native,
+      frontend: tracker.snapshot(),
+    });
+  };
+
+  await publish(f.options);
+  expect(await readEarlyLibraryCache(f.root, f.options, null)).not.toBeNull();
+
+  // A `--no-wasm-simd` build emits a different translation unit, so it must
+  // not hit the entry the SIMD-enabled build published.
+  const toggled = { ...f.options, wasmSimd: false as const };
+  expect(await readEarlyLibraryCache(f.root, toggled, null)).toBeNull();
+
+  // Each toggle keeps its own entry.
+  await publish(toggled);
+  expect(await readEarlyLibraryCache(f.root, toggled, null)).not.toBeNull();
+  expect(await readEarlyLibraryCache(f.root, f.options, null)).not.toBeNull();
+});

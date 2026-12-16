@@ -1049,6 +1049,17 @@ const RESPONSE_READ_ACCESSORS: ReadonlyMap<string, { fn: string; type: IrType }>
   ["body", { fn: "fetch.responseBody", type: DYN }],
 ]);
 
+/** The Response members whose native lowering the fetch handle's own-property
+ * census decides (handle-properties.ts): every body read, `clone`, and each
+ * read through a static accessor. Unit reuse re-lowers a record whose source
+ * spells one of them when the census gains or loses a write under a key the
+ * source does not spell, which can name any member. */
+export const RESPONSE_OWN_MEMBERS: ReadonlySet<string> = new Set([
+  ...RESPONSE_BODY_MEMBERS,
+  ...RESPONSE_READ_ACCESSORS.keys(),
+  "clone",
+]);
+
 /** A Response prototype property read on a typed Response: read it through
  * the native handle's typed accessor, so the read stays in the static tier
  * instead of lowering to the class-dispatch helper (dyn.class.property),

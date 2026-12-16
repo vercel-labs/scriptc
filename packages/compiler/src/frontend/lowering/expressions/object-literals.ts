@@ -2803,7 +2803,8 @@ export function lowerObjectLiteral(
         // A runtime-optional source field (an unchecked indexed read the
         // checker calls present) keeps its undefined arm in the copy, as a
         // property initialized from that read would.
-        const promotedField = lowerer.isRuntimeOptionalField(srcType.shapeId, f.name)
+        const runtimeOptionalField = lowerer.isRuntimeOptionalField(srcType.shapeId, f.name);
+        const promotedField = runtimeOptionalField
           ? lowerer.runtimeOptionalWidening(f.type, targetType)
           : null;
         if (promotedField) {
@@ -2899,7 +2900,7 @@ export function lowerObjectLiteral(
           (f.type.kind === "union" && lowerer.armTag(f.type.unionId, UNDEFINED_T) >= 0) ||
           (f.optional === true && f.type.kind === "dyn");
         if (canBeAbsent) {
-          const present: IrExpr =
+          let present: IrExpr =
             obj.type.kind === "dyn"
               ? {
                   kind: "dynHasKey",
@@ -2909,6 +2910,48 @@ export function lowerObjectLiteral(
                   loc: locOf(prop),
                 }
               : lowerer.recordFieldPresent(obj, srcType.shapeId, f.name, locOf(prop));
+          // A source field that can hold the undefined arm and a target
+          // slot that cannot hold it: key presence alone would copy that
+          // arm into the slot, and the narrowing past the present-test traps
+          // on it. The copy takes the spread-override completion instead —
+          // present means the source holds the field AND its value arm, so
+          // an explicitly-undefined key keeps the earlier contributor, the
+          // stance the union-source form below takes. A slot that admits
+          // undefined itself (a promoted runtime-optional field, or a
+          // target field already `T | undefined`) copies the arm as is:
+          // there a present undefined replaces the earlier value, as Node
+          // does.
+          const narrowsUndefinedAway =
+            !runtimeOptionalField &&
+            f.type.kind === "union" &&
+            lowerer.armTag(f.type.unionId, UNDEFINED_T) >= 0 &&
+            targetType.kind !== "dyn" &&
+            !(targetType.kind === "union" && lowerer.armTag(targetType.unionId, UNDEFINED_T) >= 0);
+          if (obj.type.kind !== "dyn" && narrowsUndefinedAway && present.kind === "recordHas") {
+            present = {
+              kind: "logical",
+              op: "&&",
+              left: present,
+              right: {
+                kind: "unionIsTag",
+                unionId: (f.type as IrType & { kind: "union" }).unionId,
+                tag: lowerer.armTag((f.type as IrType & { kind: "union" }).unionId, UNDEFINED_T),
+                negated: true,
+                value: {
+                  kind: "recordGet",
+                  obj,
+                  shapeId: srcType.shapeId,
+                  field: f.name,
+                  type: f.type,
+                  loc: locOf(prop),
+                },
+                type: BOOL,
+                loc: locOf(prop),
+              },
+              type: BOOL,
+              loc: locOf(prop),
+            };
+          }
           const otherwise =
             at >= 0
               ? fields[at]!.value

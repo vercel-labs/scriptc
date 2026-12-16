@@ -907,16 +907,22 @@ static bool scr_ds_set(void *ptr, const char *key, size_t len, const ScrDyn *val
   return false;
 }
 
-/* [Symbol.dispose] is the dispose method itself, as in Node. */
+/* [Symbol.dispose] is the dispose method itself, and [Symbol.toStringTag]
+ * the class name, as DisposableStack.prototype carries both in Node. */
 static ScrDyn *scr_ds_symbol_get(void *ptr, const ScrDyn *key) {
   (void)ptr;
   if (key->kind != SCR_DYN_SYMBOL) return NULL;
-  ScrStr *name = scr_str_new("dispose", 7);
-  ScrSym *dispose = scr_sym_well_known(name);
-  scr_str_release(name);
-  bool match = key->v.symbol.value == dispose;
-  scr_sym_release(dispose);
-  return match ? scr_ds_method_value(SCR_DS_M_DISPOSE) : NULL;
+  if (scr_dyn_is_dispose_symbol(key)) return scr_ds_method_value(SCR_DS_M_DISPOSE);
+  const ScrDyn *tag = scr_dyn_to_string_tag_symbol();
+  if (tag && key->v.symbol.value == tag->v.symbol.value) {
+    /* scr_dyn_new_str retains the string: the box owns the answer's only
+     * reference, so the read releases the one scr_str_new made here. */
+    ScrStr *text = scr_str_new("DisposableStack", 15);
+    ScrDyn *value = scr_dyn_new_str(text);
+    scr_str_release(text);
+    return value;
+  }
+  return NULL;
 }
 
 static ScrDyn *scr_ds_inspect_view(void *ptr) {
@@ -938,6 +944,7 @@ static const ScrDynHandleOps scr_ds_ops = {
     .get = scr_ds_get,
     .set = scr_ds_set,
     .inspect_view = scr_ds_inspect_view,
+    .to_string_tag = "DisposableStack",
     .json_empty_object = true,
     .inspect_view_empty = true,
     .symbol_get = scr_ds_symbol_get,

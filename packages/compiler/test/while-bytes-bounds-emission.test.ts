@@ -38,20 +38,22 @@ function checks(ll: string, name: string): number {
 }
 
 /** Checked element reads classified by the consumer of the byte they load:
- * `fadd` for the read whose byte is added to the running total, `fcmp` for
- * the one the nested loop's condition compares. A versioned loop emits two
- * copies of the body, and this counts the copies of a read by what consumes
- * it, so a copy that lost its check is visible without counting labels. */
-function checkedReads(ll: string, name: string, use: "fadd" | "fcmp"): number {
+ * `fadd` for the read whose byte is added to the running total, `compare` for
+ * the one the nested loop's condition compares: a double compare, or an
+ * integer compare when the other operand is an in-bounds read with an
+ * element range. A versioned loop emits two copies of the body, and this
+ * counts the copies of a read by what consumes it, so a copy that lost its
+ * check is visible without counting labels. */
+function checkedReads(ll: string, name: string, use: "fadd" | "compare"): number {
   const fn = body(ll, name);
   const marker = "label %bytes.index.valid";
   let count = 0;
   for (let at = fn.indexOf(marker); at >= 0; at = fn.indexOf(marker, at + 1)) {
     const rest = fn.slice(at);
     const add = rest.indexOf("fadd double");
-    const compare = rest.indexOf("fcmp oeq");
+    const compare = rest.search(/fcmp oeq|icmp eq i(?:32|64)/);
     if (add < 0 && compare < 0) continue;
-    const consumer = compare < 0 || (add >= 0 && add < compare) ? "fadd" : "fcmp";
+    const consumer = compare < 0 || (add >= 0 && add < compare) ? "fadd" : "compare";
     if (consumer === use) count++;
   }
   return count;
@@ -178,5 +180,5 @@ console.log(
   // Both copies of the read after the loop still add a checked byte to the
   // total, and only the checked copy keeps the condition's read.
   expect(checkedReads(ll, "nested", "fadd")).toBe(2);
-  expect(checkedReads(ll, "nested", "fcmp")).toBe(1);
+  expect(checkedReads(ll, "nested", "compare")).toBe(1);
 });

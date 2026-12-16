@@ -1,8 +1,10 @@
 import { expect, test } from "vitest";
-import type { ScrDiagnostic } from "./diagnostic.js";
+import { ffiUnusedBindingDiag, type ScrDiagnostic } from "./diagnostic.js";
 import {
+  renderDeferredWarnings,
   renderDiagnostic,
   renderDiagnostics,
+  renderStartupWarnings,
   renderWarnings,
   WARNINGS_RENDERED,
 } from "./render.js";
@@ -98,4 +100,54 @@ test("a build renders a bounded number of warnings and counts the rest by code",
     "8 more warnings not shown (SC6001 ×7, SC6002 ×1); 'scriptc coverage --print=diagnostics' lists every site.",
   );
   expect(manyText).toContain(`${WARNINGS_RENDERED + 8} warnings: the program compiled`);
+});
+
+test("SC5005 renders as a warning with a warning caret", () => {
+  const text = "let x = 1;";
+  const d = ffiUnusedBindingDiag("foo", { file: "a.ts", start: 0, end: 3 });
+  const out = renderDiagnostic(d, { text });
+  expect(out.split("\n")[0]).toBe(
+    "a.ts:1:1 - warning SC5005: FFI manifest binding 'foo' is not declared in this program, so it is not bound",
+  );
+  const colored = renderDiagnostic(d, { text }, { color: true });
+  expect(colored).toContain("\x1b[33mwarning\x1b[0m");
+  expect(colored).toContain("\x1b[33m^~~");
+});
+
+test("a diagnostic before the file start renders at the first column", () => {
+  const ice: ScrDiagnostic = {
+    code: "SC9001",
+    message: "ice",
+    loc: { file: "a.ts", start: -1, end: -1 },
+  };
+  const out = renderDiagnostic(ice, { text: "let x = 1;" });
+  expect(out.split("\n")).toEqual([
+    "a.ts:1:1 - error SC9001: ice",
+    "",
+    "  1 | let x = 1;",
+    "    | ^",
+  ]);
+});
+
+test("deferred warnings count columns over the file as written", () => {
+  const text = "1111111111222222";
+  const d: ScrDiagnostic = {
+    code: "SC6015",
+    message: "defers",
+    loc: { file: "a.ts", start: 15, end: 16 },
+    inserted: [[0, 10]],
+  };
+  expect(renderDeferredWarnings([d], new Map([["a.ts", text]]))).toContain("  a.ts:1:6: defers");
+});
+
+test("startup warnings count their diagnostics", () => {
+  const text = "const x = 1;";
+  const one: ScrDiagnostic = {
+    code: "SC6201",
+    message: "cannot start",
+    loc: { file: "a.ts", start: 0, end: 1 },
+  };
+  const texts = new Map([["a.ts", text]]);
+  expect(renderStartupWarnings([one], texts)).toContain("1 warning:");
+  expect(renderStartupWarnings([one, one], texts)).toContain("2 warnings:");
 });

@@ -1059,6 +1059,189 @@ static void async_resource_dynamic_emit_destroy(void) {
   printf("a checked-dynamic emitDestroy queues the manual destroy once\n");
 }
 
+/* ── PROMISE destroys of node:async_hooks ───────────────────────────── */
+
+enum { PROM_TEST_IDS = 256 };
+static double prom_test_init_ids[PROM_TEST_IDS];
+static size_t prom_test_init_count;
+static double prom_test_destroy_ids[PROM_TEST_IDS];
+static size_t prom_test_destroy_count;
+
+static ScrDyn *prom_test_init(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  assert(argc == 4); /* id, type, trigger, resource */
+  if (prom_test_init_count < PROM_TEST_IDS) {
+    prom_test_init_ids[prom_test_init_count++] = scr_dyn_number_coerce(args[0]);
+  }
+  return scr_dyn_undefined();
+}
+
+static ScrDyn *prom_test_destroy(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  assert(argc == 1);
+  if (prom_test_destroy_count < PROM_TEST_IDS) {
+    prom_test_destroy_ids[prom_test_destroy_count++] = scr_dyn_number_coerce(args[0]);
+  }
+  return scr_dyn_undefined();
+}
+
+/* The caller owns the answered handle and the enable() reference; ah_flip
+ * releases the latter, and each test releases the handle it kept. */
+static ScrDyn *prom_test_install_hooks(void) {
+  ScrDyn *init = scr_dyn_new_func(scr_closure_new(NULL, 0), prom_test_init, 4,
+                                  "(asyncId, type, triggerAsyncId, resource)", "init");
+  ScrDyn *destroy =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), prom_test_destroy, 1, "(asyncId)", "destroy");
+  ScrDyn *hook = scr_ah_parts(init, NULL, NULL, destroy, NULL);
+  scr_dyn_release(init);
+  scr_dyn_release(destroy);
+  ah_flip(hook, true);
+  prom_test_init_count = prom_test_destroy_count = 0;
+  return hook;
+}
+
+/* Every id an init reported is closed by exactly one destroy — no promise is
+ * destroyed twice (the collector freeing what a release dropped reaches a
+ * tombstoned entry) and none is left open. */
+static void prom_test_assert_each_init_destroyed(void) {
+  assert(prom_test_init_count == prom_test_destroy_count);
+  for (size_t i = 0; i < prom_test_init_count; i++) {
+    size_t seen = 0;
+    for (size_t j = 0; j < prom_test_destroy_count; j++) {
+      if (prom_test_destroy_ids[j] == prom_test_init_ids[i]) seen++;
+    }
+    assert(seen == 1);
+  }
+}
+
+/* A tracking helper stores per-asyncId state in init and clears it in
+ * destroy; a promise that never reports its destroy keeps its entry forever.
+ * Each tracked promise therefore closes its id exactly once — dropped bare,
+ * dropped after settling, or reclaimed as a cycle — and never from inside the
+ * release or the collector pass, where hook code must not run. */
+static void promise_drop_queues_one_destroy_per_init(void) {
+  enum { COUNT = 64 };
+  scr_async_hooks_install();
+  ScrDyn *hook = prom_test_install_hooks();
+  for (int i = 0; i < COUNT; i++) {
+    ScrPromise *bare = scr_promise_new();
+    scr_promise_release(bare);
+  }
+  for (int i = 0; i < COUNT; i++) {
+    ScrPromise *settled = scr_promise_new();
+    scr_promise_fulfill_void(settled);
+    scr_promise_release(settled);
+  }
+  assert(prom_test_init_count == 2 * COUNT);
+  /* Deferred: the release itself dispatched nothing... */
+  assert(prom_test_destroy_count == 0);
+  /* ...and the table holds no live entry, so an address the allocator hands
+   * to a later promise cannot answer a dropped one's id. */
+  assert(scr_async_proms_len == 0);
+  assert(!scr_loop_run(NULL));
+  assert(prom_test_destroy_count == 2 * COUNT);
+  prom_test_assert_each_init_destroyed();
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
+  printf("dropping a tracked promise queues one destroy per init\n");
+}
+
+/* The collector's teardown of a promise goes through the same drop: a
+ * promise that is its own reaction target is unreachable from outside, so a
+ * pass reclaims it and its destroy is queued once. */
+static void promise_collected_cycle_queues_its_destroy(void) {
+  enum { CYCLES = 16 };
+  scr_async_hooks_install();
+  ScrDyn *hook = prom_test_install_hooks();
+  for (int i = 0; i < CYCLES; i++) {
+    ScrPromise *p = scr_promise_new();
+    scr_promise_race_join(p, p, NULL); /* only p refers to p */
+    scr_promise_release(p);            /* the program's only reference */
+  }
+  assert(prom_test_init_count == CYCLES);
+  scr_collect_cycles();
+  assert(scr_async_proms_len == 0);
+  assert(prom_test_destroy_count == 0);
+  assert(!scr_loop_run(NULL));
+  assert(prom_test_destroy_count == CYCLES);
+  prom_test_assert_each_init_destroyed();
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
+  printf("a collected promise cycle queues its destroy\n");
+}
+
+/* Ids queued behind a drain the program never reaches go with the marker that
+ * carried them: dropping the tick resets the queue, and the table's teardown
+ * then has nothing left to free. */
+static void promise_destroy_queue_tears_down_clean(void) {
+  scr_async_hooks_install();
+  ScrDyn *hook = prom_test_install_hooks();
+  for (int i = 0; i < 8; i++) {
+    ScrPromise *p = scr_promise_new();
+    scr_promise_release(p);
+  }
+  assert(prom_test_destroy_count == 0);
+  assert(scr_async_prom_destroy_scheduled);
+  scr_nticks_teardown(); /* loop exit: the drain marker never runs */
+  assert(!scr_async_prom_destroy_scheduled);
+  assert(!scr_async_prom_destroy_pending);
+  assert(scr_async_prom_destroy_len == 0 && scr_async_prom_destroy_ids == NULL);
+  assert(scr_nt_head == NULL && scr_nt_tail == NULL);
+  scr_async_prom_teardown();
+  assert(!scr_loop_run(NULL));
+  assert(prom_test_destroy_count == 0);
+  assert(scr_async_proms_len == 0);
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
+  printf("queued promise destroys tear down with the marker\n");
+}
+
+/* A discarded tick that owns the last reference to a tracked promise: its
+ * release queues a destroy drain, and the teardown must drop that marker with
+ * the queue attached to it (head and tail both empty), not leave it behind
+ * the freed tick. A later drop then arms a fresh drain. */
+static void discarded_tick_drops_the_destroy_it_queued(void) {
+  scr_async_hooks_install();
+  ScrDyn *hook = prom_test_install_hooks();
+  ScrPromise *p = scr_promise_new();
+  const double p_id = prom_test_init_ids[prom_test_init_count - 1];
+  ScrBox *held = scr_box_new_obj(scr_promise_retain_v, scr_promise_release_v, NULL);
+  scr_box_set_ref(held, p); /* the box takes the program's reference */
+  ScrClosure *cb = scr_closure_new(NULL, 1);
+  cb->caps[0] = held;
+  scr_next_tick(cb); /* the tick's closure now owns the only reference to p */
+  assert(scr_async_proms_len == 1);
+  scr_nticks_teardown();
+  /* The release inside the teardown queued p's destroy behind a marker the
+   * teardown dropped in turn: the queue is reset, and the marker is not
+   * orphaned on the freed tick. */
+  assert(scr_nt_head == NULL && scr_nt_tail == NULL);
+  assert(scr_async_proms_len == 0);
+  assert(!scr_async_prom_destroy_scheduled);
+  assert(scr_async_prom_destroy_len == 0 && scr_async_prom_destroy_ids == NULL);
+  bool p_reported = false;
+  for (size_t i = 0; i < prom_test_destroy_count; i++) {
+    if (prom_test_destroy_ids[i] == p_id) p_reported = true;
+  }
+  assert(!p_reported); /* its drain never ran; the queue went with the marker */
+  /* The dropped marker is the only thing that reset the flag: the next drop
+   * still schedules a drain of its own. */
+  ScrPromise *q = scr_promise_new();
+  const double q_id = prom_test_init_ids[prom_test_init_count - 1];
+  scr_promise_release(q);
+  assert(scr_async_prom_destroy_scheduled);
+  assert(!scr_loop_run(NULL));
+  assert(scr_async_prom_destroy_len == 0);
+  bool q_reported = false;
+  for (size_t i = 0; i < prom_test_destroy_count; i++) {
+    if (prom_test_destroy_ids[i] == q_id) q_reported = true;
+  }
+  assert(q_reported);
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
+  printf("a discarded tick drops the promise destroy it queued\n");
+}
+
 /* ── the off-loop lookup (scr_net.c's scr_net_resolve_async) ─────────── */
 
 #ifndef _WIN32
@@ -1218,6 +1401,22 @@ int main(int argc, char **argv) {
   }
   if (argc > 1 && strcmp(argv[1], "dynamicemitdestroy") == 0) {
     async_resource_dynamic_emit_destroy();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "promdestroy") == 0) {
+    promise_drop_queues_one_destroy_per_init();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "promcycledestroy") == 0) {
+    promise_collected_cycle_queues_its_destroy();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "promteardown") == 0) {
+    promise_destroy_queue_tears_down_clean();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "promdiscard") == 0) {
+    discarded_tick_drops_the_destroy_it_queued();
     return 0;
   }
   if (argc > 1 && strcmp(argv[1], "bindings") == 0) {

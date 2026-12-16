@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, test } from "vitest";
 import {
   IR_ENVELOPE_FORMAT,
@@ -12,6 +14,7 @@ import {
   validateExternalEnvelope,
   type IrExternalValidationResult,
 } from "./external-validate.js";
+import { IR_SCHEMA } from "./codec.generated.js";
 import {
   DYN,
   F64,
@@ -219,6 +222,29 @@ test("a scalar union arm is accepted (an FFI parameter of string)", () => {
     } as unknown as NonNullable<IrModule["ffiImports"]>[number],
   ];
   expectOk(validateExternalEnvelope(envelope(module, ["core-static", "ffi"]), { ffi: true }));
+});
+
+test("a runtime class the compiler does not provide is refused", () => {
+  const module = valuesModule([1]);
+  module.classes = [
+    { name: "%AggregateErro", runtime: true, fields: [], loc } as unknown as NonNullable<
+      IrModule["classes"]
+    >[number],
+  ];
+  const failure = validateExternalEnvelope(envelope(module)).diagnostics.find((candidate) =>
+    candidate.message.includes("is not one this compiler provides"),
+  );
+  expect(failure?.code).toBe("SC3012");
+  expect(failure?.irPath).toBe("$.module.classes[0].name");
+});
+
+test("schema kind maps are arrays, so a kind named toString compiles", () => {
+  const expr = IR_SCHEMA["IrExpr"]!;
+  expect(expr.t).toBe("kinds");
+  if (expr.t !== "kinds") return;
+  expect(Array.isArray(expr.m)).toBe(true);
+  const toString = expr.m.find((member) => member.k === "toString");
+  expect(toString).toBeDefined();
 });
 
 test("control characters in identifiers and paths are refused", () => {
@@ -521,4 +547,101 @@ test("a statement field holding the wrong JSON type is refused by path", () => {
   const failure = validateExternalEnvelope(envelope(module)).diagnostics[0];
   expect(failure?.code).toBe("SC3010");
   expect(failure?.irPath).toBe("$.module.functions[0].body[0].loc");
+});
+
+/** A minimal valid module whose one function declares more locals than the
+ * WebAssembly validator's cap, so a producer can make the translator
+ * allocate for a count the frontend would have refused. */
+function oversizedLocalsWasm(): Uint8Array {
+  const bytes = [
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    // type section: one () -> () type
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    // function section: one function of type 0
+    0x03, 0x02, 0x01, 0x00,
+    // code section: one body whose local group count exceeds 50000
+    0x0a, 0x08, 0x01, 0x06, 0x01, 0xd1, 0x86, 0x03, 0x7f, 0x0b,
+  ];
+  return Uint8Array.from(bytes);
+}
+
+test("external wasm bytes are validated with the decoder's caps", () => {
+  const module = valuesModule([1]);
+  module.wasmModules = [
+    { sha256: "0".repeat(64), bytes: Buffer.from(oversizedLocalsWasm()).toString("base64") },
+  ];
+  const result = validateExternalEnvelope(envelope(module, ["core-static", "wasm"]));
+  expect(result.ok).toBe(false);
+  const failure = result.diagnostics.find((candidate) => candidate.code === "SC3012");
+  expect(failure?.message).toContain("too many locals");
+  expect(failure?.irPath).toBe("$.module.wasmModules[0]");
+});
+
+test("a cyclic base chain with an error.stack receiver is refused, not walked forever", () => {
+  const classA: IrType = { kind: "object", className: "CycleA" };
+  const module: IrModule = {
+    irVersion: IR_VERSION,
+    sourceFile: loc.file,
+    entry: "main",
+    classes: [
+      { name: "CycleA", base: "CycleB", fields: [], loc },
+      { name: "CycleB", base: "CycleA", fields: [], loc },
+    ],
+    functions: [
+      {
+        name: "main",
+        params: [],
+        locals: [{ id: "a", name: "a", type: classA, mutable: false }],
+        returnType: VOID,
+        loc,
+        body: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "error.stack",
+              args: [{ kind: "varRef", localId: "a", type: classA, loc }],
+              type: STRING,
+              loc,
+            },
+            loc,
+          },
+        ],
+      },
+    ],
+  };
+  const result = validateExternalEnvelope(envelope(module));
+  expect(result.ok).toBe(false);
+  expect(
+    result.diagnostics.some((diagnostic) => diagnostic.message.includes("cyclic extends chain")),
+  ).toBe(true);
+});
+
+test("producer-controlled pipeline stage counts fail fast", () => {
+  for (const name of [
+    "stage-count-huge",
+    "stage-count-infinity",
+    "stage-count-nan",
+    "pipeline-count-huge",
+    "pipeline-count-infinity",
+    "pipeline-count-nan",
+  ]) {
+    const path = join(
+      import.meta.dirname,
+      "../../../../tests/fixtures/external-ir/tampered",
+      `${name}.ir.json`,
+    );
+    const parsed = parseIrEnvelope(readFileSync(path));
+    if (!parsed.ok) throw new Error(`${name}: ${JSON.stringify(parsed.failures)}`);
+    const result = validateExternalEnvelope(parsed.envelope);
+    expect(result.ok, name).toBe(false);
+    if (result.ok) continue;
+    expect(
+      result.diagnostics.some(
+        (diagnostic) =>
+          diagnostic.code === "SC3012" && diagnostic.message.includes("count/arity mismatch"),
+      ),
+      `${name}: ${JSON.stringify(result.diagnostics)}`,
+    ).toBe(true);
+  }
 });

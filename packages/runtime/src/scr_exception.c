@@ -212,6 +212,7 @@ void scr_stack_limit_set(double limit) {
  * program saved and restored it. Any other callable value is a formatter
  * this build cannot run: formatting a stack refuses by name instead of
  * ignoring it. */
+#ifndef SCR_PLAIN_STACK
 static SCR_TL ScrDyn *scr_prepare_stack_trace;
 static SCR_TL ScrDyn *scr_prepare_stack_trace_default;
 static SCR_TL bool scr_prepare_stack_trace_custom_value;
@@ -270,6 +271,34 @@ void scr_error_prepare_stack_trace_set(ScrDyn *value) {
 
 bool scr_error_prepare_stack_trace_custom(void) {
   return scr_prepare_stack_trace_custom_value;
+}
+#else
+/* The plain build: no program-visible call-site formatter, so the member
+ * answers no value and every stack is formatted natively. No program in
+ * this build reads it (observesStacks gates the whole stack surface). */
+ScrDyn *scr_error_prepare_stack_trace_get(void) {
+  return NULL;
+}
+void scr_error_prepare_stack_trace_set(ScrDyn *value) {
+  (void)value;
+}
+bool scr_error_prepare_stack_trace_custom(void) {
+  return false;
+}
+#endif
+
+/* A program's own Error.prepareStackTrace is a formatter this build cannot
+ * run. Every path that would format a stack — an Error's `stack`, the one
+ * Error.captureStackTrace installs on another object, and console.trace's
+ * frames — asks scr_error_prepare_stack_trace_custom where the format would
+ * run and refuses through here by name, so a formatter is never silently
+ * ignored. A stack that already holds a value is answered without formatting
+ * and never reaches this call. */
+void scr_error_prepare_stack_trace_refuse(void) {
+  static const char msg[] =
+      "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted "
+      "without calling the program's function)";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
 }
 
 /* One frame's line: its positioned call/throw site when it holds one, and
@@ -439,6 +468,7 @@ static void scr_call_sites_range(const char *must, double value) {
   scr_throw_error_msg_code(SCR_ERR_RANGE, message, n < 0 ? 0 : (size_t)n, "ERR_OUT_OF_RANGE");
 }
 
+#ifndef SCR_PLAIN_STACK
 ScrDyn *scr_util_call_sites(ScrDyn *frame_count, ScrDyn *options) {
   double count = 10;
   /* getCallSites(options): an object (or null) in the count slot is the
@@ -515,6 +545,15 @@ ScrDyn *scr_util_call_sites(ScrDyn *frame_count, ScrDyn *options) {
   }
   return out;
 }
+#else
+/* util.getCallSites reads a stack, which observesStacks excludes from this
+ * build; the symbol stays for a caller this build never emits. */
+ScrDyn *scr_util_call_sites(ScrDyn *frame_count, ScrDyn *options) {
+  (void)frame_count;
+  (void)options;
+  return NULL;
+}
+#endif
 
 /* The frames below the topmost frame whose text is `through` (a function's
  * "    at name (file)" line), as Error.captureStackTrace's constructorOpt
@@ -799,8 +838,10 @@ ScrStr *scr_caught_to_string(const ScrCaught *c) {
     /* fall through */
   case SCR_EXC_REF:
   case SCR_EXC_PRIMITIVE_REF:
+#ifndef SCR_PLAIN_STACK
     if (scr_dyn_consumer_ops_acquire() != NULL && c->retain_fn == scr_dyn_consumer_ops_acquire()->retain_v)
       return scr_dyn_string_constructor(c->payload);
+#endif
     /* Object.prototype.toString — exact for thrown class instances
      * without a toString override; thrown closures and union boxes print
      * this too where Node would vary. Thrown records and arrays arrive as
@@ -1078,10 +1119,12 @@ void scr_exc_print_uncaught(void) {
     /* A checked-dynamic value (`throw v` with v: unknown) prints its
      * primitive the way Node's uncaught report does — a string's own
      * text, numbers/booleans/null/undefined by their names. */
+#ifndef SCR_PLAIN_STACK
     if (scr_dyn_consumer_ops_acquire() != NULL && scr_exc_release_fn == scr_dyn_consumer_ops_acquire()->release_v &&
         scr_exc_payload != NULL &&
         scr_uncaught_print_dyn_primitive((const ScrDyn *)scr_exc_payload))
       break;
+#endif
     fputs("[object]", stderr);
     break;
   case SCR_EXC_NONE: /* main only calls this when pending */
@@ -1094,3 +1137,22 @@ void scr_exc_print_uncaught(void) {
   scr_exc_reset(); /* the payload counts as live until released */
   scr_exc_cell_changed();
 }
+
+#ifndef SCR_LIB
+/* The uncaught settlement of a hosted callback (scr_ffi_queue.c's
+ * scr_ffi_callback_settle): an escaped exception goes to the runtime's
+ * uncaught machinery; unhandled, it ends the process like main's uncaught
+ * path (report, exit listeners, the noted code). Returns whether an
+ * exception was pending (it is then reported, or was delivered to an
+ * uncaughtException handler). The async unit's loop callbacks call it too.
+ * It lives in this always-linked unit: an FFI program need not link the
+ * async/event units, and a library settle is the trap funnel's instead
+ * (scr_ffi_callback_settle's SCR_LIB arm). */
+bool scr_exc_settle_hosted(void) {
+  if (!scr_exc_pending()) return false;
+  if (scr_exc_handle_uncaught(false)) return true;
+  scr_exc_print_uncaught();
+  scr_process_exit((double)scr_exit_code_hint_get());
+  return true; /* scr_process_exit does not return */
+}
+#endif

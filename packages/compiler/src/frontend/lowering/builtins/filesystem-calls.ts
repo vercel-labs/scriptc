@@ -33,6 +33,7 @@ import {
 import { lowerBuiltinOptionalDefault, optionMember, literalBoolOptions } from "./arguments.js";
 import { defaultAfterUndefined } from "../optional-arguments.js";
 import { isConstantOperand } from "../expressions/library-callbacks.js";
+import { lowerDynObjectLiteral } from "../expressions/object-literals.js";
 import { constInitializerOf } from "../lower-exprs.js";
 import {
   lowerFsTimestampValue,
@@ -1377,8 +1378,14 @@ export function lowerFsMkdirSyncCall(
   }
   // An options value whose arms only the runtime sees, or whose typed arms
   // are ones Node's ladder reports rather than folds: the runtime runs that
-  // ladder over the whole object.
-  const lowered = lowerer.lowerExpr(optsNode!);
+  // ladder over the whole object. An options literal is built as a dynamic
+  // object: lowering it at the declared options type would convert a member
+  // such as `mode: true` into that type's union and trap before the runtime
+  // reports Node's ERR_INVALID_ARG_TYPE.
+  const literal = withoutParenthesesTypeWrappers(optsNode!);
+  const lowered = ts.isObjectLiteralExpression(literal)
+    ? lowerDynObjectLiteral(lowerer, literal)
+    : lowerer.lowerExpr(optsNode!);
   const value = lowered.type.kind === "dyn" ? lowered : lowerer.coerceInto(optsNode!, lowered, DYN);
   return {
     kind: "libCall",

@@ -324,6 +324,10 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
       const fn = consoleFn + (usesParts ? "_parts" : "");
       host.declare(`declare void @${fn}(${host.sizeType}, ptr)`);
       B.line(`call void @${fn}(${host.sizeType} ${args.length}, ptr %logargs)`);
+      // console.trace formats an Error stack, and a program's own
+      // Error.prepareStackTrace refuses that format (may-throw.ts seeds the
+      // same call), so the write can leave an exception pending.
+      if (e.name === "console.trace") host.emitPendingCheck();
       return { name: "", type: e.type };
     }
     default: {
@@ -436,6 +440,16 @@ export function emitSerializationExpr(
               named();
               trace();
             };
+      // A string its guarding test already proved (dynCheck.kindProven):
+      // the payload, retained for the owned result; nothing can fail.
+      if (host.dyn.provenCheck(e) !== null) {
+        host.declare(`declare ptr @scr_str_retain_v(ptr)`);
+        const d = host.emitReadReceiver(e.value);
+        const s = host.dyn.provenStringPayload(B, d.name);
+        const retained = B.tmp();
+        B.line(`${retained} = call ptr @scr_str_retain_v(ptr ${s})`);
+        return host.own({ name: retained, type: e.type });
+      }
       const parsed = e.value;
       if (!e.preserveRefs && parsed.kind === "libCall" && parsed.fn === "json.parse") {
         const fused = host.dyn.jsonParseHelper(e.type);
@@ -875,7 +889,8 @@ export function emitAsyncExpr(
         host.emitPendingCheck();
         return { name: d, type: e.type };
       }
-      const resultT = genT.async ? (e.type.kind === "promise" ? e.type.inner : null) : e.type;
+      const answerT = e.rawResult !== undefined ? e.rawResult.record : e.type;
+      const resultT = genT.async ? (answerT.kind === "promise" ? answerT.inner : null) : answerT;
       if (resultT?.kind !== "record")
         throw new InternalCompilerError(
           "llvm emitter bug: genResume result is not an IteratorResult record",
@@ -1018,9 +1033,28 @@ export function emitAsyncExpr(
       // body exception) releases it as the frame's never-read dummy.
       const t = B.tmp();
       B.line(`${t} = call ptr @${helper}(ptr ${g.name})`);
-      const out = host.own({ name: t, type: e.type });
+      if (e.rawResult === undefined) {
+        const out = host.own({ name: t, type: e.type });
+        host.emitPendingCheck();
+        return out;
+      }
+      // A checked-value answer: a suspension the body reached through
+      // `yield*` over a checked iterator hands the delegate's own
+      // IteratorResult object through (15.5.5), so a consumer that reads
+      // the answer as a dyn value sees that object, extra properties and
+      // all; every other suspension answers the record as a dyn. Both are
+      // +1 here, and the select releases the one it does not answer.
+      const record = host.own({ name: t, type: e.rawResult.record });
       host.emitPendingCheck();
-      return out;
+      host.declare(`declare ptr @scr_gen_take_delegate_result(ptr)`);
+      host.declare(`declare ptr @scr_gen_delegate_result_or(ptr, ptr)`);
+      const parked = B.tmp();
+      const converted = B.tmp();
+      const answer = B.tmp();
+      B.line(`${parked} = call ptr @scr_gen_take_delegate_result(ptr ${g.name})`);
+      B.line(`${converted} = call ptr @${host.dyn.toDynHelper(record.type)}(ptr ${record.name})`);
+      B.line(`${answer} = call ptr @scr_gen_delegate_result_or(ptr ${parked}, ptr ${converted})`);
+      return host.own({ name: answer, type: e.type });
     }
     case "awaitExpr": {
       // Parks the fiber until the promise settles; rejected promises

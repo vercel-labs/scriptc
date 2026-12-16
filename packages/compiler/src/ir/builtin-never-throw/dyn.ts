@@ -28,6 +28,12 @@ export const dynNeverThrow: readonly IrLibFn[] = [
   // A count and a table lookup by the wrapped instance's address.
   "dyn.prototypesReplaced",
   "dyn.prototypeReplaced",
+  // The guard inspects data descriptors without calling getters; resume
+  // allocates a native iterator but does not read any methods, and done
+  // reads a thread-local flag.
+  "dyn.arrayIterFast",
+  "dyn.arrayIterResume",
+  "dyn.arrayIterDone",
   // scr_value_fs_path_value catches the conversion's error and returns it
   // as a value; the call answers a string or that error.
   "dyn.validateFsPathValue",

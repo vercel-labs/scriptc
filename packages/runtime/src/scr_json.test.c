@@ -12,6 +12,7 @@
 long scr_str_live_count(void);
 long scr_dyn_key_live_count(void);
 void scr_layout_reset_idle(void);
+void scr_layout_key_strs_usage(size_t *bytes, size_t *budget);
 #endif
 
 static void put(ScrDyn *map, ScrDyn *key, ScrDyn *value) {
@@ -900,6 +901,86 @@ static void shared_property_keys(void) {
 #endif
 }
 
+/* The key of `object`'s Object.keys at `i` equals `bytes`. */
+static void assert_walk_key(ScrDyn *keys, size_t i, const char *bytes, size_t len) {
+  assert(keys->kind == SCR_DYN_ARR && i < keys->v.arr.len);
+  ScrStr *key = keys->v.arr.items[i]->v.str;
+  assert(key->len == len && !memcmp(key->data, bytes, len));
+}
+
+/* Key walks over layout-mode objects cache each layout's key strings. A
+ * long key that many layouts extend is one string, not one per layout, the
+ * cache stays within its byte budget however many wide layouts are walked
+ * (walks past it build their keys and report the same ones), and every
+ * cached string goes with the layouts. */
+static void layout_key_strings_bounded(void) {
+#ifdef SCR_RC_AUDIT
+  scr_layout_reset_idle();
+  long strings_before = scr_str_live_count();
+  long keys_before = scr_dyn_key_live_count();
+  size_t bytes, budget;
+  scr_layout_key_strs_usage(&bytes, &budget);
+  assert(bytes == 0);
+#endif
+  enum { LONG_KEY = 64 * 1024, SIBLINGS = 1000 };
+  char *long_key = malloc(LONG_KEY);
+  assert(long_key);
+  memset(long_key, 'k', LONG_KEY);
+  for (int i = 0; i < SIBLINGS; i++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    scr_dyn_obj_set(object, long_key, LONG_KEY, scr_dyn_new_num(i));
+    char name[32];
+    int length = snprintf(name, sizeof name, "sibling-%d", i);
+    scr_dyn_obj_set(object, name, (size_t)length, scr_dyn_new_num(i));
+    assert(object->v.obj.layout);
+    ScrDyn *keys = scr_dyn_obj_keys(object);
+    assert(keys->v.arr.len == 2);
+    assert_walk_key(keys, 0, long_key, LONG_KEY);
+    assert_walk_key(keys, 1, name, (size_t)length);
+    scr_dyn_release(keys);
+    scr_dyn_release(object);
+  }
+#ifdef SCR_RC_AUDIT
+  /* One copy of the long key, plus a small array and key per sibling: a
+   * copy per layout would be SIBLINGS * LONG_KEY. */
+  scr_layout_key_strs_usage(&bytes, &budget);
+  assert(bytes < 2 * (size_t)LONG_KEY + (size_t)SIBLINGS * 256);
+#endif
+  /* Chains of distinct 1 KiB keys walked after every added key: far more
+   * key bytes than the budget once every walk has cached its layout. */
+  enum { KEY = 1024, CHAINS = 12, WIDTH = 250 };
+  char *key = malloc(KEY);
+  assert(key);
+  for (int chain = 0; chain < CHAINS; chain++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < WIDTH; i++) {
+      memset(key, 'a' + chain % 26, KEY);
+      int length = snprintf(key, KEY, "%d-%d", chain, i);
+      key[length] = '_';
+      scr_dyn_obj_set(object, key, KEY, scr_dyn_new_num(i));
+      ScrDyn *keys = scr_dyn_obj_keys(object);
+      assert(keys->v.arr.len == (size_t)(i + 1));
+      assert_walk_key(keys, (size_t)i, key, KEY);
+      scr_dyn_release(keys);
+#ifdef SCR_RC_AUDIT
+      scr_layout_key_strs_usage(&bytes, &budget);
+      assert(bytes <= budget);
+#endif
+    }
+    scr_dyn_release(object);
+  }
+  free(key);
+  free(long_key);
+  assert(!scr_exc_pending());
+#ifdef SCR_RC_AUDIT
+  scr_layout_reset_idle();
+  scr_layout_key_strs_usage(&bytes, &budget);
+  assert(bytes == 0);
+  assert(scr_str_live_count() == strings_before);
+  assert(scr_dyn_key_live_count() == keys_before);
+#endif
+}
+
 static void checked_leaf_cycles(void) {
   /* Object properties omit primitives from trial deletion, while arrays and
    * captured unknown values still trace them. Exercise shared leaves through
@@ -1003,6 +1084,64 @@ static void checked_number_storage(void) {
   assert(isinf(parsed->v.arr.items[7]->v.num));
   scr_dyn_release(parsed);
   scr_str_release(input);
+#ifdef SCR_RC_AUDIT
+  assert(scr_dyn_live_count() == before);
+#endif
+}
+
+/* A number box never carries a NaN payload from outside: a jsval word reads a
+ * bit pattern at or above the double limit as a tag, so a payload in the
+ * tagged range and a positive one are both stored as the canonical quiet NaN. */
+static void checked_number_nan_payload(void) {
+  const uint64_t payloads[] = {UINT64_C(0xfff9123456789abc), UINT64_C(0x7ff9000000000001)};
+  for (size_t i = 0; i < sizeof payloads / sizeof payloads[0]; i++) {
+    double n;
+    uint64_t bits;
+    memcpy(&n, &payloads[i], sizeof n);
+    assert(isnan(n));
+    ScrDyn *value = scr_dyn_new_num(n);
+    assert(value->rc != SIZE_MAX);
+    memcpy(&bits, &value->v.num, sizeof bits);
+    assert(bits == UINT64_C(0x7ff8000000000000));
+    scr_dyn_release(value);
+  }
+}
+
+/* `typeof` names come back as immortal statics a caller releases like any
+ * string it owns, in ScrStr's layout, and hash as Map keys without a write to
+ * their read-only storage. */
+static void dyn_typeof_name_strings(void) {
+#ifdef SCR_RC_AUDIT
+  long before = scr_dyn_live_count();
+#endif
+  ScrStr *text = scr_str_new("text", 4);
+  ScrDyn *values[] = {scr_dyn_new_num(1.5), scr_dyn_new_bool(true), scr_dyn_undefined(),
+                      scr_dyn_new_null(),   scr_dyn_new_obj(),      scr_dyn_new_str(text)};
+  const char *expected[] = {"number", "boolean", "undefined", "object", "object", "string"};
+  scr_str_release(text);
+  ScrMap *map = scr_map_new(SCR_MAP_KEY_STR, SCR_MAP_VAL_F64, NULL);
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+    ScrStr *name = scr_dyn_typeof(values[i]);
+    assert(name->rc == SIZE_MAX);
+    assert(name->len == strlen(expected[i]));
+    assert(memcmp(name->data, expected[i], name->len) == 0);
+    assert(name->data[name->len] == '\0');
+    assert(scr_dyn_typeof(values[i]) == name);
+    scr_str_release(scr_str_retain(name));
+    scr_map_set_str_f64(map, name, (double)i);
+    scr_str_release(name);
+  }
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+    ScrStr *name = scr_dyn_typeof(values[i]);
+    double found = -1;
+    double want = (i == 3) ? 4.0 : (double)i;
+    assert(scr_map_has_str(map, name));
+    assert(scr_map_get_str_f64(map, name, &found));
+    assert(found == want);
+    scr_str_release(name);
+  }
+  scr_map_release(map);
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) scr_dyn_release(values[i]);
 #ifdef SCR_RC_AUDIT
   assert(scr_dyn_live_count() == before);
 #endif
@@ -2288,10 +2427,13 @@ int main(void) {
   checked_storage();
   wide_layout_snapshot_growth();
   shared_property_keys();
+  layout_key_strings_bounded();
   named_record_assignment();
   checked_leaf_cycles();
   error_payload_cycles();
   checked_number_storage();
+  checked_number_nan_payload();
+  dyn_typeof_name_strings();
   buffered_leaf_release();
   json_intact_regions();
   parked_capsules();

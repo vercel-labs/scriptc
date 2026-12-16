@@ -7,7 +7,15 @@ import {
   boxSlotCount,
   mentionsSuspension,
 } from "./emitter.js";
-import { type IrFunction, type IrModule, type IrType, isRefCounted, typeKey } from "../../ir/ir.js";
+import {
+  type IrExpr,
+  type IrFunction,
+  type IrModule,
+  type IrStmt,
+  type IrType,
+  isRefCounted,
+  typeKey,
+} from "../../ir/ir.js";
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
 import { planJsGroups } from "../../ir/js-groups.js";
 import { jsImmediates } from "./jsval.js";
@@ -39,8 +47,9 @@ import { findLocalStackObjects, findReassignedStackObjects } from "./stack-objec
 import { findLocalUnionStorage } from "./local-union-storage.js";
 import { INT32_RANGE, analyzeIntegerRangeFacts } from "../../ir/integer-ranges.js";
 import { beginLoopEntryVersions } from "./loop-entry-versions.js";
-import { findBytesBounds } from "./bytes-bounds.js";
+import { findBytesBounds, hasInvalidNaNGet } from "./bytes-bounds.js";
 import { findInt32Locals } from "./int32-locals.js";
+import { findFloatLocals } from "./float-locals.js";
 import { findIntegerViews } from "./integer-views.js";
 import {
   mangleArgPack,
@@ -100,6 +109,14 @@ function versionedFunctions(emitter: LlEmitter): Set<string> {
     emitter.int32Versioned = names;
   }
   return names;
+}
+
+/** The hint for a closure body in alwaysInlineClosures. A profile can inline
+ * the hot bodies itself, so a profile-guided build leaves the hint to it;
+ * a small body keeps the forced inline, where the call is cheap and the
+ * profile's absence of indirect-call targets would otherwise lose it. */
+export function closureInlineHint(profileGuided: boolean, ownNodes: number | undefined): boolean {
+  return profileGuided && (ownNodes === undefined || ownNodes >= 64);
 }
 
 export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
@@ -349,16 +366,22 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         })
       : new Map();
   const slotFacts = emitter.int32Slots.facts(fn.name);
-  const rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts);
+  let rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts);
+  const bytesBounds =
+    emitter.mod.bytesHeadersMutable === true
+      ? new Set<IrExpr | IrStmt>()
+      : findBytesBounds(numericFn, rangeFacts.ranges);
+  // A read the static proofs cover cannot answer NaN, so its value has the
+  // element's range. The bounds proof reads only index facts, so one more
+  // round feeds those element ranges back in, and two settle it.
+  if (hasInvalidNaNGet(bytesBounds))
+    rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts, undefined, bytesBounds);
   emitter.integerRanges = rangeFacts.ranges;
   emitter.integerLoopRanges = rangeFacts.loopRanges;
   beginLoopEntryVersions(emitter, numericFn, slotFacts, rangeFacts);
   emitter.int32Elements = slotFacts.elements ?? null;
   emitter.integerOrNaNLocals = findIntegerOrNaNLocals(emitter, numericFn);
-  emitter.bytesBounds =
-    emitter.mod.bytesHeadersMutable === true
-      ? new Set()
-      : findBytesBounds(numericFn, emitter.integerRanges);
+  emitter.bytesBounds = bytesBounds;
   emitter.bytesOwned = new Set();
   // Debug builds keep every number local a double for the debugger's
   // variable view. Lazily boxed captured parameters keep their double,
@@ -380,6 +403,19 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       : null;
   emitter.int32Locals = int32Locals?.locals ?? new Map();
   emitter.int32LocalWrites = int32Locals?.values ?? new Set();
+  const floatLocals =
+    emitter.debug === null
+      ? findFloatLocals(
+          fn,
+          new Set([
+            ...emitter.lazyCaptureBoxes.keys(),
+            ...emitter.doubleCopies(fn),
+            ...emitter.int32Locals.keys(),
+          ]),
+        )
+      : null;
+  emitter.floatLocals = floatLocals?.locals ?? new Set();
+  emitter.floatLocalWrites = floatLocals?.values ?? new Set();
   const localizedGlobals = new Set<string>();
   for (const global of initializerLocals) {
     if (!emitter.int32Locals.has(global.id)) continue;
@@ -474,8 +510,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const paramIds = new Set(fn.params.map((p) => p.localId));
   if (emitter.debug === null) {
     for (const id of findIntegerViews(numericFn, emitter.nodeIndex)) {
-      // An i32 slot is its own view.
-      if (emitter.int32Locals.has(id)) continue;
+      // An i32 slot is its own view; a float slot keeps no integer.
+      if (emitter.int32Locals.has(id) || emitter.floatLocals.has(id)) continue;
       const slot = B.slot();
       B.entryAllocas.push(
         `${slot} = alloca i32 ; integer view ${llvmCommentText(emitter.numericLocals.get(id)!.name)}`,
@@ -536,7 +572,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         ? "ptr"
         : emitter.int32Locals.has(local.id)
           ? "i32"
-          : emitter.llType(local.type);
+          : emitter.floatLocals.has(local.id)
+            ? "float"
+            : emitter.llType(local.type);
     B.entryAllocas.push(
       `%${mangleLocal(local.id)} = alloca ${slotTy} ; ${llvmCommentText(local.name)}`,
     );
@@ -926,8 +964,16 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     !fn.async &&
     !fn.generator &&
     emitter.alwaysInlineClosures.has(fn.name)
-  )
-    attrs = `alwaysinline ${attrs}`;
+  ) {
+    if (
+      closureInlineHint(
+        emitter.targetOptions.profileGuided === true,
+        emitter.nodeIndex.nodeCount(fn),
+      )
+    )
+      attrs = `inlinehint ${attrs}`;
+    else attrs = `alwaysinline ${attrs}`;
+  }
   if (unoptimized && attrs === FN_ATTRS) attrs = `noinline optnone ${attrs}`;
   const debug = emitter.debugScope === null ? "" : ` !dbg ${emitter.debugScope}`;
   const symbol = borrowed ? mangleBorrowedFunction(fn.name) : mangleFunction(fn.name);

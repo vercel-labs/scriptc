@@ -11,6 +11,7 @@ import { findLoopEntryVersions, type LoopEntryVersion } from "../../ir/loop-entr
 import { f64Lit } from "./common.js";
 import type { LlEmitter } from "./emitter.js";
 import { defineModuleState } from "./emitter-state.js";
+import { expandedNodes, type InlineCost } from "./inline-budget.js";
 
 interface LoopEntryState {
   fn: IrFunction | null;
@@ -23,6 +24,8 @@ interface LoopEntryState {
   /** Direct calls per module function, or -1 for a function some value or
    * the module's metadata references. */
   calls: Map<string, number> | null;
+  /** Each module function's own nodes and direct calls (inlineCosts). */
+  costs: Map<string, InlineCost> | null;
   /** The callees whose calls the fast copy being emitted inlines. */
   inlined: ReadonlySet<string> | null;
 }
@@ -34,11 +37,13 @@ const ENTRY_VERSIONS = defineModuleState<LoopEntryState>(() => ({
   versions: null,
   versioning: new Set<IrStmt>(),
   calls: null,
+  costs: null,
   inlined: null,
 }));
 
-/** The most IR nodes a callee may have for its call in a fast copy to be
- * inlined (singleCallees). */
+/** The most IR nodes a callee may expand to for its call in a fast copy to
+ * be inlined (singleCallees): its own body plus every body it calls, once
+ * per call site. */
 const MAX_INLINED_NODES = 400;
 
 /** Sets the state for the function about to be emitted: `numericFn` and the
@@ -175,9 +180,11 @@ export function loopEntryInlines(emitter: LlEmitter, callee: string): boolean {
 }
 
 /** The functions the loop calls that have no other call or reference in
- * the module and at most MAX_INLINED_NODES nodes. LLVM inlines a function's
- * only call at almost any size; the two copies give each such function a
- * second call, so the fast copy's call is marked to keep that inlining. */
+ * the module and expand to at most MAX_INLINED_NODES nodes. LLVM inlines a
+ * function's only call at almost any size; the two copies give each such
+ * function a second call, so the fast copy's call is marked to keep that
+ * inlining. The size counted is the copy's: the callee's own nodes plus
+ * every body it calls, once per call site. */
 function singleCallees(emitter: LlEmitter, state: LoopEntryState, loop: IrStmt): Set<string> {
   const callees = new Set<string>();
   everyStmt(loop, {
@@ -190,11 +197,12 @@ function singleCallees(emitter: LlEmitter, state: LoopEntryState, loop: IrStmt):
   const result = new Set<string>();
   if (callees.size === 0) return result;
   state.calls ??= countCalls(emitter.mod);
+  state.costs ??= inlineCosts(emitter.mod);
   for (const name of callees) {
     if (state.calls.get(name) !== 1 || name === state.fn?.name) continue;
     const fn = emitter.mod.functions.find((f) => f.name === name);
-    if (fn && !fn.async && !fn.generator && nodeCount(fn.body) <= MAX_INLINED_NODES)
-      result.add(name);
+    if (!fn || fn.async || fn.generator) continue;
+    if (expandedNodes(name, state.costs, MAX_INLINED_NODES) !== null) result.add(name);
   }
   return result;
 }
@@ -216,11 +224,28 @@ function countCalls(mod: IrModule): Map<string, number> {
   return calls;
 }
 
-function nodeCount(body: IrStmt[]): number {
-  let count = 0;
-  const visit = (): boolean => ++count <= MAX_INLINED_NODES;
-  everyStmtList(body, { expr: visit, stmt: visit });
-  return count;
+/** Each synchronous module function's own node count and direct call
+ * sites, for expandedNodes. An async or generator body is not copied into
+ * a caller, so a call to one adds nothing. Counting stops at
+ * MAX_INLINED_NODES, where the expansion check rejects the function
+ * anyway. */
+function inlineCosts(mod: IrModule): Map<string, InlineCost> {
+  const costs = new Map<string, InlineCost>();
+  for (const fn of mod.functions) {
+    if (fn.async || fn.generator) continue;
+    let nodes = 0;
+    const calls = new Map<string, number>();
+    const visit = (): boolean => ++nodes <= MAX_INLINED_NODES;
+    everyStmtList(fn.body, {
+      expr: (e) => {
+        if (e.kind === "call") calls.set(e.callee, (calls.get(e.callee) ?? 0) + 1);
+        return visit();
+      },
+      stmt: visit,
+    });
+    costs.set(fn.name, { nodes, calls });
+  }
+  return costs;
 }
 
 /** Whether the double slot of `id` holds an integer in `range` other than -0. */

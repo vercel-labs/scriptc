@@ -31,10 +31,11 @@ function write(o, v) { o.x = v; }
 function bump(o) { o.n += 1; }
 function at(a, i) { return a[i]; }
 function call(o) { return o.m(); }
+function has(o) { return o.style !== undefined; }
 var o = dyn({ x: 1, n: 0, m: function () { return 2; } });
 write(o, 3);
 bump(o);
-console.log(read(o), at(dyn([5, 6]), 1), call(o), o.n);
+console.log(read(o), at(dyn([5, 6]), 1), call(o), o.n, has(o));
 `,
     );
     const result = await compile(entry, { outDir: dir, outPath, outputKind: "ir" });
@@ -60,6 +61,15 @@ console.log(read(o), at(dyn([5, 6]), 1), call(o), o.n);
       );
     expect(body(llvm, "at")).toContain("@scr_js_keyed_probe(");
     expect(body(llvm, "call")).toContain("@scr_js_load_probe(");
+    // A get site answers a cached absent key inline (undefined, no call);
+    // a method read leaves absent methods to its slow path.
+    expect(llvm).toContain("@scr_js_absent_layout = external constant i8");
+    expect(body(llvm, "read")).toMatch(/icmp eq ptr %t\d+, @scr_js_absent_layout$/m);
+    expect(body(llvm, "call")).not.toContain("@scr_js_absent_layout");
+    // `!== undefined` tests the read's jsval word in place: no dyn node is
+    // built for an immediate.
+    expect(body(llvm, "has")).toMatch(/icmp eq i64 %t\d+, -1970324836974592$/m);
+    expect(body(llvm, "has")).not.toContain("@scr_js_to_dyn");
     // A compound assignment stores its result's jsval word in the slot: the
     // old word is loaded, the new one stored, and an old cell released.
     expect(body(llvm, "bump")).toMatch(/store ptr %t\d+, ptr %t\d+/);
@@ -458,6 +468,11 @@ console.log(lib.total([1, 2, 3]));
     // The length read answers from the native array's length.
     expect(fn).toContain("icg.rest");
     expect(fn).toContain("@scr_js_get_probe_native(");
+    // A string's length is its UTF-16 unit count, read inline from the
+    // string; other receivers keep the probe.
+    expect(fn).toMatch(/icg\.str\d*:\n {2}%t\d+ = getelementptr inbounds i8, ptr %t\d+, i64 16/);
+    expect(fn).toMatch(/call double @sc_str_utf16_len\(ptr %t\d+\)/);
+    expect(llvm).toContain("define internal double @sc_str_utf16_len(");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -529,6 +544,45 @@ console.log(bump(doc), put(doc, 5), JSON.stringify(doc));
     const regionTest = /getelementptr inbounds i8, ptr %\w+, i64 72$/m;
     expect(body(llvm, "bump")).not.toMatch(regionTest);
     expect(body(llvm, "put")).toMatch(regionTest);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stores of null and undefined join the guard and skip the parse-region test", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-js-store-region-unit-"));
+  try {
+    const entry = join(dir, "main.js");
+    const outPath = join(dir, "main.ir.json");
+    await writeFile(
+      entry,
+      `
+function dyn(v) { return v; }
+function reset(node) {
+  node.kind = 0;
+  node.dirty = false;
+  node.left = null;
+  node.right = undefined;
+  return node.kind;
+}
+var node = dyn(JSON.parse('{"kind":1,"dirty":true,"left":{},"right":{}}'));
+console.log(reset(node), JSON.stringify(node));
+`,
+    );
+    const result = await compile(entry, { outDir: dir, outPath, outputKind: "ir" });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const mod = deserializeModule(await readFile(outPath, "utf8"));
+    expect(validateModule(mod)).toEqual([]);
+    const llvm = emitLlvmModule(mod);
+    // The unit stores are inert, so none of the site's stores tests the
+    // parse region, and the run of accesses shares one guard.
+    const regionTest = /getelementptr inbounds i8, ptr %\w+, i64 72$/m;
+    const reset = body(llvm, "reset");
+    expect(reset).not.toMatch(regionTest);
+    expect(reset.match(/@scr_js_group_probe\(/g)).toHaveLength(1);
+    expect(reset).not.toContain("@scr_js_store_probe(");
+    expect(reset).not.toContain("@scr_js_get_probe(");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

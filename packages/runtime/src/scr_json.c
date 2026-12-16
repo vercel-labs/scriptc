@@ -5945,11 +5945,11 @@ static bool scr_dyn_name_in(const ScrStr *key, const char *const *names, size_t 
   return false;
 }
 
-/* Own string keys of Object.prototype. Most misses stop at the length
- * and first-character filter. */
-static bool scr_dyn_object_proto_name(const ScrStr *key) {
-  if (key->len < 7 || key->len > 20) return false;
-  switch (key->data[0]) {
+/* Own string keys of Object.prototype, by bytes. Most misses stop at the
+ * length and first-character filter. */
+static bool scr_dyn_object_proto_name_bytes(const char *key, size_t len) {
+  if (len < 7 || len > 20) return false;
+  switch (key[0]) {
   case 'c': case '_': case 'h': case 'i': case 'p': case 't': case 'v': break;
   default: return false;
   }
@@ -5958,7 +5958,15 @@ static bool scr_dyn_object_proto_name(const ScrStr *key) {
     "__lookupGetter__", "__lookupSetter__", "isPrototypeOf", "propertyIsEnumerable",
     "toString", "valueOf", "__proto__", "toLocaleString"
   };
-  return scr_dyn_name_in(key, names, sizeof names / sizeof names[0]);
+  for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+    size_t name_len = strlen(names[i]);
+    if (name_len == len && memcmp(key, names[i], len) == 0) return true;
+  }
+  return false;
+}
+
+static bool scr_dyn_object_proto_name(const ScrStr *key) {
+  return scr_dyn_object_proto_name_bytes(key->data, key->len);
 }
 
 /* Own string keys of Array.prototype. */
@@ -8523,9 +8531,227 @@ ScrDyn *scr_dyn_typed_ref_bag_method(const ScrDyn *d, const char *key, size_t ke
 }
 
 static const ScrDynTypedClassOps *scr_typed_ref_class_ops(const ScrDyn *d) {
-  if (!d->v.typed_ref.klass) return NULL;
+  if (!d->v.typed_ref.klass || !d->v.typed_ref.ptr) return NULL;
   const ScrDynTypedClassOps *ops = (const ScrDynTypedClassOps *)(const void *)d->v.typed_ref.array;
   return ops->exact ? ops->exact(d->v.typed_ref.ptr) : ops;
+}
+
+/* A class capsule's extras fast path (ScrDynTypedClassOps.bag_slot): a
+ * string key that no declared field, method or accessor claims is the
+ * instance's own property in its %dynProperties bag and nowhere else, so a
+ * read, `in`, hasOwnProperty, write or delete of it needs neither the view
+ * nor a commit. The compiler emits the hooks for a class whose views are
+ * this unit's alone (no Error root, no own-field tracking, no attributes
+ * word, no stream view, and no subclass whose view another materializer
+ * builds). */
+
+static bool scr_dyn_stream_hook_name_bytes(const char *key, size_t len);
+
+/* `key` names a member of one of `names`, by bytes. No ScrStr is made. */
+static bool scr_dyn_name_in_strs_bytes(const char *key, size_t key_len, ScrStr *const *names,
+                                       size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    const ScrStr *name = names[i];
+    if (name->len == key_len && (key_len == 0 || memcmp(name->data, key, key_len) == 0))
+      return true;
+  }
+  return false;
+}
+
+/* Whether `key` is one of the field names the view takes from native
+ * slots. `ops->field_names` holds them sorted by (byte length, bytes). */
+static bool scr_dyn_class_field_name(const ScrDynTypedClassOps *ops, const char *key,
+                                     size_t key_len) {
+  size_t lo = 0, hi = ops->field_count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    const ScrStr *name = ops->field_names[mid];
+    if (name->len == key_len) {
+      int order = memcmp(name->data, key, key_len);
+      if (order == 0) return true;
+      if (order < 0) lo = mid + 1;
+      else hi = mid;
+    } else if (name->len < key_len) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return false;
+}
+
+/* The class ops of a capsule whose `key` is such an extra, or NULL when the
+ * view has to answer it. */
+static const ScrDynTypedClassOps *scr_typed_ref_class_extras(const ScrDyn *d, const char *key,
+                                                             size_t key_len) {
+  if (d->kind != SCR_DYN_TYPED_REF || !d->v.typed_ref.klass) return NULL;
+  if (d->prototype || scr_typed_ref_instance_proto(d)) return NULL;
+  /* A referent Node holds is a published object: its writes go through
+   * publish, which freezes what it reaches. The class table is asked only
+   * for a referent that exists. */
+  if (!d->v.typed_ref.ptr || SCR_RC_PUBLISHED(d->v.typed_ref.ptr)) return NULL;
+  const ScrDynTypedClassOps *ops = scr_typed_ref_class_ops(d);
+  if (!ops || !ops->bag_slot) return NULL;
+  /* Indexes and numeric names belong to the view, and so does every name a
+   * closed prototype table answers: Object.prototype's, a stream's. */
+  if (key_len == 0 || (key[0] >= '0' && key[0] <= '9') || key[0] == '-') return NULL;
+  if (scr_dyn_object_proto_name_bytes(key, key_len)) return NULL;
+  if (scr_dyn_stream_hook_name_bytes(key, key_len)) return NULL;
+  /* A declared field takes its value from the native slot, and a method or
+   * accessor from the class's prototype. */
+  if (scr_dyn_class_field_name(ops, key, key_len)) return NULL;
+  if (scr_dyn_name_in_strs_bytes(key, key_len, ops->names, ops->count)) return NULL;
+  if (scr_dyn_name_in_strs_bytes(key, key_len, ops->accessor_names, ops->accessor_count))
+    return NULL;
+  return ops;
+}
+
+/* An object's own `key` entry, without moving a layout-mode object to
+ * dictionary mode. */
+typedef struct {
+  bool found;
+  bool plain; /* a data property, not an accessor or fence */
+  bool writable;
+  bool configurable;
+} ScrClassExtraProbe;
+
+static void scr_class_extra_probe(const ScrDyn *object, const char *key, size_t key_len,
+                                  ScrClassExtraProbe *out) {
+  out->found = false;
+  out->plain = true;
+  out->writable = true;
+  out->configurable = true;
+  if (!object || object->kind != SCR_DYN_OBJ) return;
+  if (object->v.obj.layout) {
+    /* Every own property of a layout is an ordinary writable data
+     * property. */
+    out->found = scr_dyn_layout_slot(object, key, key_len) != NULL;
+    return;
+  }
+  const ScrDynEntry *entry = scr_dyn_find_entry(object, key, key_len);
+  if (!entry) return;
+  out->found = true;
+  out->plain = !entry->accessor && !entry->fenced && !entry->class_view;
+  out->writable = entry->writable;
+  out->configurable = entry->configurable;
+}
+
+/* The +1 value `object` holds for `key`, undefined when it holds none. */
+static ScrDyn *scr_class_extra_value(const ScrDyn *object, const char *key, size_t key_len) {
+  if (object->v.obj.layout) {
+    void **slot = scr_dyn_layout_slot(object, key, key_len);
+    return scr_dyn_slot_take(slot ? *slot : NULL);
+  }
+  const ScrDynEntry *entry = scr_dyn_find_entry(object, key, key_len);
+  if (entry && !entry->accessor) return scr_dyn_retain(entry->value);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+/* Whether Object.prototype, once the program made it a value, answers `key`
+ * with an own property. */
+static bool scr_class_extra_objproto_owns(const char *key, size_t key_len) {
+  return scr_builtin_object_prototype &&
+         scr_dyn_property_owner(scr_builtin_object_prototype, key, key_len) != NULL;
+}
+
+/* The five names an Error's slots keep live (scr_error_sync_slots). */
+static bool scr_error_slot_name_bytes(const char *key, size_t key_len) {
+  switch (key_len) {
+  case 4: return memcmp(key, "name", 4) == 0 || memcmp(key, "code", 4) == 0;
+  case 5: return memcmp(key, "cause", 5) == 0 || memcmp(key, "stack", 5) == 0;
+  case 7: return memcmp(key, "message", 7) == 0;
+  default: return false;
+  }
+}
+
+/* The instance's bag and cached view, and the bag's probe for `key`, when
+ * both answer the extra the same way. False when the view has to answer:
+ * a bag or view another materializer shapes answers what the bag does not
+ * hold. `*bag_out` is NULL when the instance has no bag yet, and `*view_out`
+ * is the cached view or NULL. All borrowed. */
+static bool scr_class_extra_state(const ScrDyn *d, const ScrDynTypedClassOps *ops, const char *key,
+                                  size_t key_len, ScrDyn **bag_out, ScrDyn **view_out,
+                                  ScrClassExtraProbe *b_out) {
+  ScrDyn **slot = ops->bag_slot(d->v.typed_ref.ptr);
+  if (!slot) return false;
+  ScrDyn *bag = *slot;
+  if (bag && bag->kind == SCR_DYN_UNDEF) bag = NULL;
+  if (bag && (bag->kind != SCR_DYN_OBJ || bag->prototype)) return false;
+  ScrDyn *view = d->v.typed_ref.materialized;
+  if (view && (view->kind != SCR_DYN_OBJ || view->prototype || view->null_proto)) return false;
+  ScrClassExtraProbe bag_probe;
+  scr_class_extra_probe(bag, key, key_len, &bag_probe);
+  if (view) {
+    ScrClassExtraProbe view_probe;
+    scr_class_extra_probe(view, key, key_len, &view_probe);
+    if (view_probe.found != bag_probe.found || view_probe.plain != bag_probe.plain ||
+        view_probe.writable != bag_probe.writable ||
+        view_probe.configurable != bag_probe.configurable)
+      return false;
+  }
+  *bag_out = bag;
+  *view_out = view;
+  *b_out = bag_probe;
+  return true;
+}
+
+/* An extra's write, when the bag (and the cached view) take it without the
+ * view path. True when the write happened. */
+static bool scr_class_extra_key_set(ScrDyn *recv, const ScrDynTypedClassOps *ops, const char *key,
+                                    size_t key_len, ScrStr *name, ScrDyn *value) {
+  if (scr_exc_pending()) return false;
+  ScrDyn *bag = NULL, *view = NULL;
+  ScrClassExtraProbe probe;
+  if (!scr_class_extra_state(recv, ops, key, key_len, &bag, &view, &probe)) return false;
+  if (probe.found) {
+    if (!probe.plain || !probe.writable) return false;
+  } else if (scr_dyn_typed_ref_frozen(recv) || (view != NULL && bag == NULL) ||
+             (bag && bag->non_extensible) || (view && view->non_extensible) ||
+             scr_class_extra_objproto_owns(key, key_len)) {
+    /* A sealed or frozen object, and a prototype's member, answer a write
+     * for an absent key themselves. */
+    return false;
+  }
+  if (bag == NULL) {
+    ScrDyn **slot = ops->bag_slot(recv->v.typed_ref.ptr);
+    if (!slot) return false;
+    bag = scr_dyn_new_obj();
+    ScrDyn *old = *slot;
+    *slot = bag;
+    scr_dyn_release(old);
+  }
+  /* The view keeps the instance's own keys and their order, so a bag the
+   * view does not see the same way falls back above; the write reaches both
+   * and the next refresh reads it back from the bag. */
+  scr_dyn_retain(bag);
+  if (view) scr_dyn_retain(view);
+  scr_dyn_key_set(bag, name, value);
+  if (!scr_exc_pending() && view) scr_dyn_key_set(view, name, value);
+  scr_dyn_release(view);
+  scr_dyn_release(bag);
+  return true;
+}
+
+/* An extra's delete, when the bag (and the cached view) lose it without the
+ * view path. True when the delete happened, including the delete of a key
+ * nothing holds. */
+static bool scr_class_extra_key_delete(ScrDyn *recv, const ScrDynTypedClassOps *ops,
+                                       const char *key, size_t key_len, const ScrStr *name,
+                                       bool strict) {
+  if (scr_exc_pending()) return false;
+  ScrDyn *bag = NULL, *view = NULL;
+  ScrClassExtraProbe probe;
+  if (!scr_class_extra_state(recv, ops, key, key_len, &bag, &view, &probe)) return false;
+  /* An absent key deletes nothing: no view, no commit. */
+  if (!probe.found) return true;
+  if (!probe.plain || !probe.configurable || scr_dyn_typed_ref_frozen(recv)) return false;
+  if (bag) scr_dyn_retain(bag);
+  if (view) scr_dyn_retain(view);
+  if (bag) scr_dyn_key_delete(bag, name, strict);
+  if (!scr_exc_pending() && view) scr_dyn_key_delete(view, name, strict);
+  scr_dyn_release(view);
+  scr_dyn_release(bag);
+  return true;
 }
 
 const ScrStr *scr_dyn_typed_ref_class_name(const ScrDyn *d) {
@@ -8568,10 +8794,18 @@ ScrDyn *scr_dyn_typed_ref_own_member(const ScrDyn *d, const char *key, size_t ke
      * instance) for it. Other capsules answer through scr_dyn_invoke. */
     const ScrDynTypedClassOps *klass = scr_typed_ref_class_ops(d);
     if (!klass) return NULL;
-    ScrStr *name = scr_str_new(key, key_len);
-    bool member = scr_dyn_name_in_strs(name, klass->names, klass->count) || scr_dyn_object_proto_name(name);
-    scr_str_release(name);
-    if (member) return NULL;
+    const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(d, key, key_len);
+    if (extras) {
+      ScrDyn *bag = NULL, *view = NULL;
+      ScrClassExtraProbe probe;
+      if (scr_class_extra_state(d, extras, key, key_len, &bag, &view, &probe)) {
+        if (!probe.found || !probe.plain) return NULL;
+        return scr_class_extra_value(bag, key, key_len);
+      }
+    }
+    if (scr_dyn_name_in_strs_bytes(key, key_len, klass->names, klass->count) ||
+        scr_dyn_object_proto_name_bytes(key, key_len))
+      return NULL;
     ScrDyn *view = scr_dyn_typed_ref_materialize(d);
     if (scr_exc_pending()) {
       scr_dyn_release(view);
@@ -9026,13 +9260,17 @@ static inline bool scr_typed_ref_stream(const ScrDyn *d) {
 
 /* The five underscore hooks a stream keeps in its own state rather than in
  * a class field; reflective reads ask the stream unit for these names. */
-static bool scr_dyn_stream_hook_name(const ScrStr *key) {
+static bool scr_dyn_stream_hook_name_bytes(const char *key, size_t len) {
   static const char *const names[] = {"_write", "_writev", "_transform", "_flush", "_final"};
   for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
-    size_t len = strlen(names[i]);
-    if (key->len == len && memcmp(key->data, names[i], len) == 0) return true;
+    size_t name_len = strlen(names[i]);
+    if (len == name_len && memcmp(key, names[i], len) == 0) return true;
   }
   return false;
+}
+
+static bool scr_dyn_stream_hook_name(const ScrStr *key) {
+  return scr_dyn_stream_hook_name_bytes(key->data, key->len);
 }
 
 /* What the view of live stream capsule `d` holds under `key`, which is no
@@ -9080,6 +9318,16 @@ static ScrDyn *scr_typed_ref_unowned_get(const ScrDyn *d, const ScrStr *key) {
   if (scr_dyn_object_proto_name(key)) return NULL;
   if (d->v.typed_ref.record)
     return scr_typed_ref_plain_record(d) ? scr_dyn_retain(scr_dyn_undefined()) : NULL;
+  /* A class instance's extra that the bag does not hold, and that no
+   * Object.prototype member answers, is absent: no view is built. */
+  {
+    const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(d, key->data, key->len);
+    ScrDyn *bag = NULL, *view = NULL;
+    ScrClassExtraProbe probe;
+    if (extras && scr_class_extra_state(d, extras, key->data, key->len, &bag, &view, &probe) &&
+        !probe.found && !scr_class_extra_objproto_owns(key->data, key->len))
+      return scr_dyn_retain(scr_dyn_undefined());
+  }
   /* Of the capsules that reach this line, only a stream's has an answer. */
   if (!scr_typed_ref_plain_array(d) || key->len == 0)
     return scr_typed_ref_stream(d) ? scr_stream_ref_hooks.get(d, key) : NULL;
@@ -9130,6 +9378,15 @@ ScrDyn *scr_dyn_typed_ref_own_get(const ScrDyn *d, const ScrStr *key) {
   }
   ScrDyn *date_method = scr_dyn_date_class_member(d, key->data, key->len);
   if (date_method) return date_method;
+  /* An extra answers from the bag, so a read of one needs no view. */
+  {
+    const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(d, key->data, key->len);
+    ScrDyn *bag = NULL, *view = NULL;
+    ScrClassExtraProbe probe;
+    if (extras && scr_class_extra_state(d, extras, key->data, key->len, &bag, &view, &probe) &&
+        probe.found && probe.plain)
+      return scr_class_extra_value(bag, key->data, key->len);
+  }
   if (!scr_dyn_typed_ref_array_ops(d)) return NULL;
   if (scr_typed_ref_is_length(key)) return scr_dyn_new_num((double)((ScrArr *)d->v.typed_ref.ptr)->len);
   double number;
@@ -19554,6 +19811,15 @@ bool scr_dyn_in(const ScrDyn *v, const ScrStr *key) {
       int has = scr_stream_ref_hooks.has(v, key);
       if (has >= 0) return has != 0;
     }
+    /* An extra is an own property of the instance and of nothing else; a
+     * name the bag does not hold answers only through Object.prototype. */
+    {
+      const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(v, key->data, key->len);
+      ScrDyn *bag = NULL, *view = NULL;
+      ScrClassExtraProbe probe;
+      if (extras && scr_class_extra_state(v, extras, key->data, key->len, &bag, &view, &probe))
+        return probe.found || scr_class_extra_objproto_owns(key->data, key->len);
+    }
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(v);
     if (scr_exc_pending()) { scr_dyn_release(materialized); return false; }
     const ScrDynTypedClassOps *klass = scr_typed_ref_instance_proto(v) ? NULL : scr_typed_ref_class_ops(v);
@@ -20094,6 +20360,11 @@ void scr_dyn_key_set(ScrDyn *recv, ScrStr *key, ScrDyn *value) {
         scr_typed_ref_adapted_stream(recv))
       return;
     if (scr_event_ref_hooks && scr_event_ref_hooks->set(recv, key, value)) return;
+    /* An extra the instance's bag takes needs no view and no commit. */
+    if (recv->v.typed_ref.commit) {
+      const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(recv, key->data, key->len);
+      if (extras && scr_class_extra_key_set(recv, extras, key->data, key->len, key, value)) return;
+    }
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(recv);
     scr_dyn_key_set(materialized, key, value);
     if (!scr_exc_pending()) {
@@ -22488,11 +22759,28 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
   if (recv->kind == SCR_DYN_TYPED_REF && recv->v.typed_ref.commit &&
       (!strncmp(recv->v.typed_ref.type_key, "record:", 7) ||
        !strncmp(recv->v.typed_ref.type_key, "object:", 7))) {
+    /* A class instance's extra leaves its bag (and the cached view) without
+     * building the view, and a delete of a key nothing holds stops here. */
+    const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(recv, key->data, key->len);
+    if (extras && scr_class_extra_key_delete(recv, extras, key->data, key->len, key, strict))
+      return;
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(recv);
-    bool own = !scr_exc_pending() && materialized->kind == SCR_DYN_OBJ &&
-               scr_dyn_entry(materialized, key) != NULL;
+    /* A tuple's view is an array, whose own entries the general delete below
+     * already handles; only an object view answers this question without one,
+     * and a layout-mode object answers it without leaving layout mode. */
+    bool has_own = !scr_exc_pending() && materialized->kind == SCR_DYN_OBJ &&
+                   (scr_dyn_is_layout(materialized)
+                        ? scr_dyn_layout_slot(materialized, key->data, key->len) != NULL
+                        : scr_dyn_entry(materialized, key) != NULL);
+    /* Nothing changed, so the native value needs no commit either. An
+     * Error's slot names keep theirs. */
+    if (!scr_exc_pending() && materialized->kind == SCR_DYN_OBJ && !has_own &&
+        !scr_error_slot_name_bytes(key->data, key->len)) {
+      scr_dyn_release(materialized);
+      return;
+    }
     if (!scr_exc_pending()) scr_dyn_key_delete(materialized, key, strict);
-    bool deleted = own && !scr_exc_pending();
+    bool deleted = has_own && !scr_exc_pending();
     if (!scr_exc_pending()) {
       scr_dyn_typed_ref_commit(recv);
       /* The native layout requires this field, so the commit rejected the
@@ -27874,6 +28162,15 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
         scr_stream_ref_hooks.member != NULL) {
       int member = scr_stream_ref_hooks.member(v->v.typed_ref.ptr, key->data, key->len, NULL);
       if (member >= 0) return member == 1;
+    }
+    /* An extra is an own property exactly when the instance's bag holds
+     * it. */
+    {
+      const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(v, key->data, key->len);
+      ScrDyn *bag = NULL, *view = NULL;
+      ScrClassExtraProbe probe;
+      if (extras && scr_class_extra_state(v, extras, key->data, key->len, &bag, &view, &probe))
+        return probe.found;
     }
     /* The capsule's view is rebuilt from its native source on every check:
      * a property added, deleted or redefined there since the last check has

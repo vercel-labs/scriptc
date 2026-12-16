@@ -126,6 +126,46 @@ test("early library cache restores generated artifacts and metadata", async () =
   expect(await readFile(alternateCPath, "utf8")).toBe("/* saved c backend */\n");
 });
 
+test("semantic library cache builds again when a performance warning names lines", async () => {
+  const f = await fixture();
+  const source = await readFile(f.source, "utf8");
+  const loc = { file: f.source, start: 0, end: 6 };
+  const tracker = new FrontendInputTracker();
+  tracker.run(() => trackedReadSource(f.source));
+  await publishEarlyLibraryCache(f.root, f.options, {
+    llvmPath: f.llvmPath,
+    // SC6101's text names each function's file:line, which moving its
+    // locations would not update.
+    warnings: [
+      {
+        code: "SC6101",
+        message: "1 function that likely runs often uses untyped values:\n  run (lib.ts:1): ...",
+        loc,
+        dynamicTier: {
+          entries: [{ name: "run", where: "lib.ts:1", loc, cause: null, hot: null }],
+          packages: [],
+        },
+      },
+    ],
+    warningTexts: new Map([[f.source, source]]),
+    irPath: f.irPath,
+    sidecarPath: f.sidecarPath,
+    native: {
+      backend: "llvm" as const,
+      ...noLinkFeatures(),
+      mutableBuffers: false,
+      fnMemberProps: false,
+    },
+    frontend: tracker.snapshot(),
+    semantic: {
+      mod: { irVersion: 17, sourceFile: f.source, functions: [], entry: "__main" } as IrModule,
+      sources: new Map([[f.source, source]]),
+    },
+  });
+  await writeFile(f.source, `// inserted comment\n${source}`);
+  expect(await readSemanticLibraryCache(f.root, f.options, null)).toBeNull();
+});
+
 test("early library cache keeps only warning texts that differ from disk", async () => {
   const f = await fixture();
   const tracker = new FrontendInputTracker();

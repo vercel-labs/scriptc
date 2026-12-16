@@ -421,6 +421,9 @@ export async function readSemanticLibraryCache(
       stampIntegrity(unsigned) !== integrity
     )
       return null;
+    // The performance warning's text names file:line positions, which moving
+    // its locations would not update: built again, as coverage does.
+    if (stamp.warnings.some((warning) => warning.dynamicTier !== undefined)) return null;
     const directory = dirname(path);
     const [translationUnit, irCompressed, sourcesCompressed, sidecar] = await Promise.all([
       readCachedFile(

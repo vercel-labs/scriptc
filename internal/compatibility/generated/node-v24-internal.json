@@ -39687,7 +39687,7 @@
       "nodeStability": null,
       "static": {
         "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_INVALID_MODULE_SPECIFIER"
+        "evidence": "compiler-unmatched:errors"
       },
       "anchorSource": "exact"
     },
@@ -43061,7 +43061,7 @@
       "nodeStability": null,
       "static": {
         "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_INIT_FAILED"
+        "evidence": "compiler-unmatched:errors"
       },
       "anchorSource": "exact"
     },
@@ -43247,7 +43247,7 @@
       "nodeStability": null,
       "static": {
         "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_UNSERIALIZABLE_ERROR"
+        "evidence": "compiler-unmatched:errors"
       },
       "anchorSource": "exact"
     },

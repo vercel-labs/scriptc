@@ -1,8 +1,3 @@
-// A package's "exports" map defines its public subpaths: only-entry ships
-// private.js but exports only ".", so loading "only-entry/private" fails the
-// way Node's loader fails it. require.resolve reports the same loader failures
-// with the same codes for a hidden subpath, an invalid exports target, an
-// unparsable package.json, and an imports specifier the package does not map.
 import * as entry from "only-entry";
 import { createRequire } from "node:module";
 

@@ -1,9 +1,3 @@
-// Six node:http2 failures the errors chapter documents and no other corpus
-// program reaches: the ALTSVC and ORIGIN frame length caps, their refusals of
-// an opaque origin, a peer's error GOAWAY (the session error), and the
-// compatibility response's writeInformation status check. Each line carries the
-// error's name, code and message, and the two ends race, so the recorded lines
-// are sorted.
 import * as http2 from "node:http2";
 import type { AddressInfo } from "node:net";
 

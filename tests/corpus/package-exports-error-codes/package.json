@@ -2,7 +2,5 @@
   "name": "package-exports-error-codes",
   "private": true,
   "type": "module",
-  "imports": {
-    "#ok": "./ok.js"
-  }
+  "imports": {}
 }

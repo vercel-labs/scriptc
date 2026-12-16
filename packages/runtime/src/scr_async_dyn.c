@@ -2626,12 +2626,12 @@ static void scr_emit_warning_override_teardown(void) {
  * call process.emitWarning itself, so the program's function runs now, in
  * the caller's frame (a throw reaches the caller). Answers false when no
  * replacement is installed, leaving the default next-tick emission. */
-static void scr_emit_warning_replaced(ScrStr *message, ScrStr *type, ScrStr *code, bool undefined_ctor);
+static void scr_emit_warning_replaced(ScrStr *message, ScrStr *type, ScrStr *code, ScrDyn *ctor);
 
 static bool scr_emit_warning_sync(const char *type, ScrStr *message) {
   if (scr_emit_warning_override == NULL) return false;
   ScrStr *type_text = scr_str_new(type, strlen(type));
-  scr_emit_warning_replaced(message, type_text, NULL, false);
+  scr_emit_warning_replaced(message, type_text, NULL, NULL);
   scr_str_release(type_text);
   return true;
 }

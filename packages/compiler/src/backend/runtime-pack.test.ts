@@ -178,6 +178,12 @@ describe("runtime pack manifests", () => {
     const toolDir = await mkdtemp(join(tmpdir(), "scriptc-linker-gate-"));
     await writeFile(join(toolDir, "clang"), PROGRAM_IMAGE);
     const env = { PATH: toolDir };
+    // A driver is a program this process can start. A present file without
+    // its execute bit resolves to no driver, so it cannot publish either.
+    expect(
+      platformLinkerSupportsPersistentCache(env, { platform: "linux", defaultLinker: "clang" }),
+    ).toBe(false);
+    await chmod(join(toolDir, "clang"), 0o755);
     expect(
       platformLinkerSupportsPersistentCache(env, { platform: "linux", defaultLinker: "clang" }),
     ).toBe(true);
@@ -310,6 +316,8 @@ describe("runtime pack manifests", () => {
       const env = { SCRIPTC_LINKER: driver, PATH: root };
       const before = await executableLinkerEnvironmentFingerprint(env);
       await writeFile(join(root, "ld"), PROGRAM_IMAGE);
+      // The reported program is a driver's own linker only when it can run.
+      await chmod(join(root, "ld"), 0o755);
       const after = await executableLinkerEnvironmentFingerprint(env);
       expect(after).not.toBe(before);
     },
@@ -1255,8 +1263,37 @@ describe("runtime pack Intl capability", () => {
   test("a pack without ICU refuses Intl by target and names the packs that provide it", async () => {
     const { manifest } = await fixture(MACOS_ARM64_TARGET);
     expect(() => selectRuntimePackArtifacts(manifest, { ...BASE, intl: true }, "release")).toThrow(
-      /the macos-arm64 runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu, macos-arm64 and macos-x64 runtime packs \(@scriptc\/runtime-linux-x64-gnu, @scriptc\/runtime-darwin-arm64, @scriptc\/runtime-darwin-x64\) provide Intl/,
+      /the macos-arm64 runtime pack built from an unrecorded revision has no Intl support: it carries no ICU, and only the linux-x64-gnu, macos-arm64 and macos-x64 runtime packs \(@scriptc\/runtime-linux-x64-gnu, @scriptc\/runtime-darwin-arm64, @scriptc\/runtime-darwin-x64\) provide Intl/,
     );
+  });
+
+  test("the refusal cites the pack's tree when its manifest records one", async () => {
+    const { manifest } = await fixture(MACOS_ARM64_TARGET);
+    const built_from = {
+      commit: "3714e06125f7d559847a020608308dbe675307af",
+      date: "2026-12-01T00:00:00Z",
+      dirty: false,
+    };
+    const message = (value: unknown): string => {
+      try {
+        selectRuntimePackArtifacts(value as typeof manifest, { ...BASE, intl: true }, "release");
+      } catch (error) {
+        return (error as Error).message;
+      }
+      throw new Error("the pack without Intl units was accepted");
+    };
+    expect(message(manifest)).toContain("built from an unrecorded revision");
+    expect(message(manifest)).toContain("no Intl support");
+    expect(message({ ...manifest, built_from })).toContain(
+      "built from 3714e06125f7d559847a020608308dbe675307af on 2026-12-01T00:00:00Z",
+    );
+    expect(message({ ...manifest, built_from: { ...built_from, dirty: true } })).toContain(
+      "with uncommitted changes",
+    );
+    // A manifest that records a malformed provenance is refused as malformed.
+    expect(() =>
+      parseRuntimePackManifest({ ...manifest, built_from: { commit: 1, date: "", dirty: false } }),
+    ).toThrow("malformed");
   });
 
   test("a pack that takes ICU from the system links both Intl units and installs their data", async () => {

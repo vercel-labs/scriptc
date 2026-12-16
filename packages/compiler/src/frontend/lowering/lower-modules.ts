@@ -2,6 +2,7 @@ import { isIslandPromisifyCall, noteIslandSubclass } from "./lower-node-island.j
 import { declInitializerIsReceiverFree, recordBindingIsRewritten } from "./receiver-reads.js";
 import { isIslandSubclassDecl } from "../../node-islands/boundary.js";
 import { globalValuesInstall, installsGlobalValues } from "./global-values.js";
+import { programCreatesWrappers, wrapperConstructorInstalls } from "./primitive-wrappers.js";
 import type { TypeFailureSlot } from "../../diagnostics/diagnostic.js";
 import { THREADS_MODULE } from "../threads-import.js";
 import { collectIslandImport, collectIslandRequires } from "./lower-node-island.js";
@@ -1384,6 +1385,9 @@ export function moduleArtifacts(
           break;
         case "yieldExpr":
           if (node.captureCompletion !== undefined) visitType(node.captureCompletion.returnType);
+          break;
+        case "genResume":
+          if (node.rawResult !== undefined) visitType(node.rawResult.record);
           break;
         case "instanceOfValue":
           for (const type of [node.value.type, node.classValue.type]) {
@@ -5049,6 +5053,13 @@ export function lowerFileInit(
     // stores the global object as a value, installs the program's lookup
     // before its body runs.
     if (installsGlobalValues(lowerer, sf)) header.push(...globalValuesInstall(lowerer, loc0, sf));
+    if (
+      (sf === lowerer.entry ||
+        lowerer.workerTargets.includes(sf) ||
+        lowerer.forkTargets.includes(sf)) &&
+      (lowerer.createsWrappers ??= programCreatesWrappers(lowerer))
+    )
+      header.push(...wrapperConstructorInstalls(lowerer, loc0));
     // Top-level `this` of a CommonJS module: its object exists before the
     // module's first statement (lowerCjsTopLevelThis).
     const exportsThis = lowerer.cjsExportsThis.get(sf);

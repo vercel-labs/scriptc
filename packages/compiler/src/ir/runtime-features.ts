@@ -1126,11 +1126,6 @@ function readsGlobalConstructor(node: LibCallNode, ...names: string[]): boolean 
   return names.includes(node.args[0].value);
 }
 
-function readsFsCallbackMember(node: LibCallNode, ...names: string[]): boolean {
-  if (node.fn !== "fs.callbackValue" || node.args[0]?.kind !== "strLit") return false;
-  return names.includes(node.args[0].value);
-}
-
 /** A condition over several nodes of the module (a WebCrypto call and an
  * algorithm name): the scan's one walk shows it every expression, and the
  * feature is set when `result` answers true after the walk. */
@@ -2832,7 +2827,10 @@ const RUNTIME_FEATURE_RULES = {
     // build or call one: the checked-dynamic construction runs the regex
     // engine, so link it as a regex literal does.
     libCall: (node) =>
-      readsGlobalConstructor(node, "RegExp") || readsFsCallbackMember(node, "glob"),
+      readsGlobalConstructor(node, "RegExp") ||
+      (node.fn === "fs.callbackValue" &&
+        node.args[0]?.kind === "strLit" &&
+        node.args[0].value === "glob"),
     prefixes: URL_PREFIXES,
     expr: (node, _tables) =>
       node.kind === "regexLit" ||

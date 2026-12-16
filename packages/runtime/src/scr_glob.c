@@ -2548,10 +2548,6 @@ static ScrStr *gw_resolve_root(Gw *w, ScrStr *root, ScrStr *value) {
   return gw_resolve(w, gw_resolve(w, cwd, root), value);
 }
 
-/* The initial item's root: Node resolves it before its first readdir, so a
- * chdir the caller makes afterwards only reaches the patterns after it. */
-static ScrStr *gw_call_root(Gw *w, ScrStr *value) { return gw_resolve_root(w, w->root, value); }
-
 static bool gw_has_seen_symlinks(const GwPat *p) {
   for (size_t k = 0; k < p->indexes.n; k++)
     if (!gw_idx_has(&p->symlinks, p->indexes.v[k])) return true;
@@ -3331,9 +3327,9 @@ static void scr_fs_glob_job_call(ScrFsGlobJob *job) {
 }
 #endif
 
+#ifndef SCR_LIB
 static void scr_fs_glob_job_run(ScrFsGlobJob *job);
 
-#ifndef SCR_LIB
 static void scr_fs_glob_job_thunk(ScrClosure *closure) {
   ScrFsGlobJob *job = scr_box_get_ref(closure->caps[0]);
   ScrAlsCtx *prev = scr_als_dispatch_enter(job->als);
@@ -3356,7 +3352,6 @@ static ScrClosure *scr_fs_glob_job_closure(ScrFsGlobJob *job, void *thunk) {
   scr_box_set_ref(closure->caps[0], scr_fs_glob_job_retain_v(job));
   return closure;
 }
-#endif
 
 static void scr_fs_glob_job_run(ScrFsGlobJob *job) {
   if (job->error == NULL) gw_run(&job->w);
@@ -3378,17 +3373,9 @@ static void scr_fs_glob_job_run(ScrFsGlobJob *job) {
       }
     }
   }
-#ifdef SCR_LIB
-  if (job->error) {
-    scr_dyn_throw(job->error);
-    job->error = NULL;
-  }
-  scr_fs_cb_schedule(job->callback, job->result, NULL);
-  job->result = NULL;
-#else
   scr_loop_defer(scr_fs_glob_job_closure(job, (void *)scr_fs_glob_job_done_thunk));
-#endif
 }
+#endif
 
 /* fs.glob(pattern[, options], callback): Node checks the callback, then
  * runs the constructor's validation synchronously; the walk's result or
@@ -3412,23 +3399,23 @@ void scr_fs_glob_callback(ScrDyn *args) {
     scr_fs_glob_job_release_v(job);
     return;
   }
+#ifdef SCR_LIB
+  scr_fs_cb_schedule(job->callback, NULL, NULL);
+  scr_fs_glob_job_release_v(job);
+#else
   if (!job->w.root) {
     scr_dyn_arg_type_fail("paths[0]", "of type string", job->cwd_error);
     ScrCaught *caught = scr_exc_take();
     job->error = scr_caught_to_dyn(caught);
     scr_caught_release(caught);
   } else if (job->w.npatterns) {
-    job->w.first_root = gw_call_root(&job->w, gw_cstr(&job->w, "."));
+    job->w.first_root = gw_resolve_root(&job->w, job->w.root, gw_cstr(&job->w, "."));
     if (!job->w.first_root) {
       ScrCaught *caught = scr_exc_take();
       job->error = scr_caught_to_dyn(caught);
       scr_caught_release(caught);
     }
   }
-#ifdef SCR_LIB
-  scr_fs_glob_job_run(job);
-  scr_fs_glob_job_release_v(job);
-#else
   job->als = scr_als_capture();
   scr_loop_defer(scr_fs_glob_job_closure(job, (void *)scr_fs_glob_job_thunk));
   scr_fs_glob_job_release_v(job);

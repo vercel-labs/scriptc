@@ -37,6 +37,18 @@ console.log(attempt(() => counts.toLocaleString()));
 delete counts["toString"];
 console.log(attempt(() => counts.toLocaleString()));
 
+// An optional toString field the literal never wrote is no own entry, so the
+// built-in answers through the inherited method.
+const optional = {} as { toString?: number };
+console.log(attempt(() => optional.toLocaleString()));
+
+// The callee is read before the arguments run: a member the call's own
+// argument adds does not turn the inherited method the call resolved into
+// "is not a function". The next call, which finds the entry there, throws.
+const proto: Record<string, number> = { a: 1 };
+console.log(proto.isPrototypeOf((proto["isPrototypeOf"] = 5, {})));
+console.log(attempt(() => String(proto.isPrototypeOf({}))));
+
 // A callable own toString answers through the built-in's this.toString(),
 // and the record's own calls answer it too.
 console.log(attempt(() => callable.toLocaleString()));

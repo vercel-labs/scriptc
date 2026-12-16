@@ -1749,9 +1749,12 @@ static ScrDyn *scr_dyn_invoke_impl(
           scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
           return NULL;
         }
+        /* Store before releasing: the release can run a collector pass
+         * that traces this array. */
         for (size_t i = 1; i < len; i++) {
-          scr_dyn_release(recv->v.arr.items[i - 1]);
+          ScrDyn *old = recv->v.arr.items[i - 1];
           recv->v.arr.items[i - 1] = scr_dyn_retain(recv->v.arr.items[i]);
+          scr_dyn_release(old);
         }
         scr_array_undeletable_error((double)(len - 1));
         return NULL;
@@ -1767,7 +1770,7 @@ static ScrDyn *scr_dyn_invoke_impl(
        * appended placeholders are immortal, so overwriting them does not
        * abandon retained argument references. */
       for (size_t i = 0; i < argc; i++) scr_dyn_arr_push(recv, scr_dyn_retain(scr_dyn_undefined()));
-      memmove(recv->v.arr.items + argc, recv->v.arr.items, len * sizeof(ScrDyn *));
+      if (len) memmove(recv->v.arr.items + argc, recv->v.arr.items, len * sizeof(ScrDyn *));
       for (size_t i = 0; i < argc; i++) {
         scr_dyn_region_store(recv, args[i]);
         recv->v.arr.items[i] = scr_dyn_retain(args[i]);
@@ -1794,9 +1797,9 @@ static ScrDyn *scr_dyn_invoke_impl(
         recv->v.arr.cap = capacity;
       }
       for (size_t i = start; i < start + removed; i++) scr_dyn_release(recv->v.arr.items[i]);
-      memmove(recv->v.arr.items + start + inserted,
-              recv->v.arr.items + start + removed,
-              (len - start - removed) * sizeof(ScrDyn *));
+      size_t tail = len - start - removed;
+      if (tail)
+        memmove(recv->v.arr.items + start + inserted, recv->v.arr.items + start + removed, tail * sizeof(ScrDyn *));
       for (size_t i = 0; i < inserted; i++) {
         scr_dyn_region_store(recv, args[i + 2]);
         recv->v.arr.items[start + i] = scr_dyn_retain(args[i + 2]);

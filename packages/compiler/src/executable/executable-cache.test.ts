@@ -927,6 +927,7 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
   exceptions: { keyed: (o) => ({ ...o, exceptions: "rare" }) },
   "target-cpu": { keyed: (o) => ({ ...o, targetCpu: "x86-64-v3" }) },
   "cpu-dispatch": { keyed: (o) => ({ ...o, cpuDispatch: true }) },
+  "wasm-simd": { keyed: (o) => ({ ...o, wasmSimd: false }) },
   "profile-generate": { keyed: (o) => ({ ...o, profile: "generate:/tmp/profile-%p" }) },
   "profile-use": { keyed: (o) => ({ ...o, profile: "use:0123abcd" }) },
   "keep-llvm": {

@@ -129,6 +129,16 @@ export function lowerCheckedDelegation(
     value,
     loc,
   });
+  /** The step object itself, parked on the generator for the resume this
+   * suspension answers: `yield*` hands the delegate's own IteratorResult
+   * through (15.5.5), so an untyped consumer receives that object rather
+   * than a record of its value. A typed consumer still builds the record
+   * from `value` below. */
+  const park = (): IrStmt => ({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "gen.parkDelegateResult", args: [step.ref], type: VOID, loc },
+    loc,
+  });
   const declare = (target: typeof next, init: IrExpr): IrStmt => ({
     kind: "varDecl",
     localId: target.local.id,
@@ -183,6 +193,7 @@ export function lowerCheckedDelegation(
       kind: "while",
       cond: { kind: "unary", op: "!", operand: doneFlag(), type: BOOL, loc },
       body: [
+        park(),
         declare(resume, {
           kind: "yieldExpr",
           value: lowerer.coerceToExpected(get(step.ref, "value"), gen.yieldT),

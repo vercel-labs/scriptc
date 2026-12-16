@@ -124,7 +124,14 @@ import { lowerDeclaredMemberLiteral, viewTargetOf } from "./view-literals.js";
 import { importMetaBindingSource } from "./import-meta.js";
 import { lowerTupleOrEmptyPattern, nullishEmptyPatternSource } from "./nullish-empty-pattern.js";
 import { anyResidueReplacedBy } from "./any-collection-residue.js";
-import { iteratorCanStep, iteratorValue } from "./iterator-consumption.js";
+import {
+  arrayLoop,
+  iteratorCanStep,
+  iteratorForClose,
+  iteratorNext,
+  iteratorValue,
+  openIterator,
+} from "./iterator-consumption.js";
 import { notIterableSpelling } from "./iterable-spelling.js";
 import { isPrivateSplitConsumer } from "./split-consumers.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -134,7 +141,11 @@ import { InternalCompilerError } from "../../errors.js";
  * explicit resource management, and blocked-binding poisoning. */
 import { isWebStreamValueInJavaScript, typeInvolvesWebStream } from "./builtins/web-streams-dyn.js";
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
+import {
+  withoutParentheses,
+  withoutParenthesesNonNull,
+  withoutParenthesesTypeWrappers,
+} from "../outer-expressions.js";
 import { isVoidLiteralCast } from "../js-void-initializers.js";
 import { lowerOptionalIndex } from "./undefined-index.js";
 import {
@@ -9019,6 +9030,15 @@ export function lowerVarDecl(
       lowerer.dynStatCalls.has(withoutParentheses(decl.initializer))
     )
       g.type = DYN;
+    if (
+      !decl.type &&
+      !hasJsTypeAnnotation(decl) &&
+      raw.type.kind === "dyn" &&
+      lowerer.dynPromptReads.has(withoutParenthesesNonNull(decl.initializer))
+    ) {
+      g.type = DYN;
+      if (declSymbol !== undefined) lowerer.jsWidenedBindings.add(declSymbol);
+    }
     g.type = inferredOptionalRecordType(lowerer, decl, g.type, raw.type);
     // A module const keeps its initializer's record or array layout, as a
     // function's const does (keepsInitializerLayout). An annotated module
@@ -9398,6 +9418,15 @@ export function lowerVarDecl(
     lowerer.dynStatCalls.has(withoutParentheses(decl.initializer))
   )
     type = DYN;
+  if (
+    !decl.type &&
+    !hasJsTypeAnnotation(decl) &&
+    init.type.kind === "dyn" &&
+    lowerer.dynPromptReads.has(withoutParenthesesNonNull(decl.initializer))
+  ) {
+    type = DYN;
+    if (declSymbol !== undefined) lowerer.jsWidenedBindings.add(declSymbol);
+  }
   if (
     isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
     !decl.type &&
@@ -10027,9 +10056,19 @@ export function lowerVarDecl(
         ? { ...expr, result: unwrapFinal(expr.result, replacement), type: replacement.type }
         : replacement;
     const value = finalValue(init);
-    if (value.kind === "dynCheck" && value.value.type.kind === "dyn") {
+    // A numeric slot over a value the lowering left checked-dynamic (`a - b`,
+    // `a & b`, `-a`, `~a`, `a++`, `o.v++` or `x -= b` over an `any` operand,
+    // or a call whose JavaScript result is dynamic): tsc infers Number, but
+    // BigInt operands answer a BigInt, so the binding keeps the value too.
+    const unchecked =
+      value.kind === "dynCheck" && value.value.type.kind === "dyn"
+        ? value.value
+        : value.type.kind === "dyn" && settledType.kind === "f64"
+          ? value
+          : undefined;
+    if (unchecked !== undefined) {
       settledType = DYN;
-      init = unwrapFinal(init, value.value);
+      init = unwrapFinal(init, unchecked);
       if (declSymbol !== undefined) {
         // Reads answer the stored value instead of narrowing it to the
         // checker's inferred type (isJsWidenedBinding in identifiers.ts).
@@ -10656,32 +10695,39 @@ function jsObjectBindingExpands(
   const names = new Set(shape.fields.map((field) => field.name));
   let scope: ts.Node = decl;
   while (scope.parent && !ts.isFunctionLike(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
-  const aliases = new Set([symbol]);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    const collect = (node: ts.Node): void => {
-      if (
-        ts.isVariableDeclaration(node) &&
-        ts.isIdentifier(node.name) &&
-        node.initializer &&
-        !node.type &&
-        !hasJsTypeAnnotation(node)
-      ) {
-        const source = withoutParentheses(node.initializer);
-        const sourceSymbol = ts.isIdentifier(source)
-          ? lowerer.resolveValueSymbol(source)
-          : undefined;
-        const alias = lowerer.resolveValueSymbol(node.name);
-        if (sourceSymbol && aliases.has(sourceSymbol) && alias && !aliases.has(alias)) {
-          aliases.add(alias);
-          changed = true;
-        }
+  // The scope's alias edges (`const b = a` makes `b` an alias of `a`), read
+  // in one pass, then followed from `symbol`: a chain of aliases costs one
+  // walk of the scope, not one per alias it adds.
+  const annotated = jsTypeAnnotationMemo();
+  const edges = new Map<ts.Symbol, ts.Symbol[]>();
+  const collect = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      !node.type &&
+      !annotated(node)
+    ) {
+      const source = withoutParentheses(node.initializer);
+      const sourceSymbol = ts.isIdentifier(source) ? lowerer.resolveValueSymbol(source) : undefined;
+      const alias = lowerer.resolveValueSymbol(node.name);
+      if (sourceSymbol && alias) {
+        const targets = edges.get(sourceSymbol);
+        if (targets) targets.push(alias);
+        else edges.set(sourceSymbol, [alias]);
       }
-      ts.forEachChild(node, collect);
-    };
-    collect(scope);
-  }
+    }
+    ts.forEachChild(node, collect);
+  };
+  collect(scope);
+  const aliases = new Set([symbol]);
+  const pending = [symbol];
+  for (let index = 0; index < pending.length; index++)
+    for (const alias of edges.get(pending[index]!) ?? [])
+      if (!aliases.has(alias)) {
+        aliases.add(alias);
+        pending.push(alias);
+      }
   let expands = false;
   const property = (node: ts.Node): string | null | undefined => {
     if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node))
@@ -10762,36 +10808,86 @@ export function hasJsTypeAnnotation(decl: ts.VariableDeclaration): boolean {
   const list = decl.parent;
   const statement = list?.parent;
   if (!statement) return false;
-  const source = ts.getSourceFileOfNode(decl);
-  // An earlier declarator's cast of `void <literal>` (the spelling the
-  // file-system shadow serves for `var v = void 0`, js-void-initializers.ts)
-  // types that initializer: its comment is not an annotation of the
-  // declarators after it.
+  if (!ts.isVariableDeclarationList(list))
+    return ts.sourceTextRangeMatches(
+      ts.getSourceFileOfNode(decl),
+      statement.pos,
+      ts.tokenStartOfNode(decl),
+      /@type\b/,
+      ts.LEADING_SPAN,
+    );
+  return jsTypeAnnotatedDeclarators(list, decl).at(-1) ?? false;
+}
+
+/** hasJsTypeAnnotation for each declarator of `list` in order, up to and
+ * including `last` (all of them without it), in one pass over the list's
+ * text: the text that leads up to a declarator is the text that leads up to
+ * the one before it, that declarator, and what follows it, so each stretch
+ * is read once. An earlier declarator's cast of `void <literal>` (the
+ * spelling the file-system shadow serves for `var v = void 0`,
+ * js-void-initializers.ts) types that initializer: its comment is not an
+ * annotation of the declarators after it, so the text read starts again
+ * after it, but an annotation before it still speaks for every later one. */
+export function jsTypeAnnotatedDeclarators(
+  list: ts.VariableDeclarationList,
+  last?: ts.VariableDeclaration,
+): boolean[] {
+  const answers: boolean[] = [];
+  const statement = list.parent;
+  if (!statement) return answers;
+  const source = ts.getSourceFileOfNode(list);
+  // `from` is where the text not read yet starts: the end of a token (the
+  // statement's `pos` or a void cast's end) or a declarator's first token.
   let from = statement.pos;
-  if (ts.isVariableDeclarationList(list) && list.declarations.nodes[0] !== decl) {
-    for (const earlier of list.declarations.nodes) {
-      if (earlier === decl) break;
-      if (!isVoidLiteralCast(earlier.initializer)) continue;
-      if (
-        ts.sourceTextRangeMatches(
-          source,
-          from,
-          ts.tokenStartOfNode(earlier),
-          /@type\b/,
-          ts.LEADING_SPAN,
-        )
-      )
-        return true;
-      from = earlier.end;
+  let span = ts.LEADING_SPAN;
+  // An `@type` since the start or the last void cast: it annotates the
+  // declarators until the next void cast...
+  let seen = false;
+  // ...and one before a void cast annotates every declarator after it.
+  let sticky = false;
+  for (const decl of list.declarations.nodes) {
+    if (!sticky && !seen) {
+      const start = ts.tokenStartOfNode(decl);
+      seen = ts.sourceTextRangeMatches(source, from, start, /@type\b/, span);
+      from = start;
+      span = ts.UP_TO_TOKEN_SPAN;
+    }
+    answers.push(sticky || seen);
+    if (decl === last) break;
+    if (!sticky && isVoidLiteralCast(decl.initializer)) {
+      sticky = seen;
+      seen = false;
+      from = decl.end;
+      span = ts.LEADING_SPAN;
     }
   }
-  return ts.sourceTextRangeMatches(
-    source,
-    from,
-    ts.tokenStartOfNode(decl),
-    /@type\b/,
-    ts.LEADING_SPAN,
-  );
+  return answers;
+}
+
+/** hasJsTypeAnnotation through a memo kept for one analysis: the first
+ * question about a declarator of a list answers every declarator of that
+ * list in one pass (jsTypeAnnotatedDeclarators), so a walk that asks about
+ * many declarators of one long list reads its text once instead of once per
+ * declarator. Keep the memo no longer than the analysis that made it. */
+export function jsTypeAnnotationMemo(
+  onListRead?: (declarators: number) => void,
+): (decl: ts.VariableDeclaration) => boolean {
+  const answers = new Map<ts.Node, boolean>();
+  return (decl) => {
+    let answer = answers.get(decl);
+    if (answer !== undefined) return answer;
+    const list = decl.parent;
+    if (list !== undefined && ts.isVariableDeclarationList(list)) {
+      const listAnswers = jsTypeAnnotatedDeclarators(list);
+      const declarations = list.declarations.nodes;
+      for (let index = 0; index < declarations.length; index++)
+        answers.set(declarations[index]!, listAnswers[index] ?? false);
+      onListRead?.(declarations.length);
+    }
+    answer = answers.get(decl) ?? hasJsTypeAnnotation(decl);
+    answers.set(decl, answer);
+    return answer;
+  };
 }
 
 /** Whether shape inference typed the declaration (an `@type` tag in a
@@ -18188,6 +18284,7 @@ function lowerForOfDyn(
   needsClose.mutable = true;
   const error = lowerer.declareHiddenLocal("%dofError", CAUGHT);
   const syncIterator = asyncLoop ? lowerer.declareHiddenLocal("%dofSync", BOOL) : null;
+  const array = asyncLoop ? null : arrayLoop(lowerer);
   lowerer.untypedLoops.set(generator, {
     kind: generator.id,
     value: value.id,
@@ -18218,11 +18315,11 @@ function lowerForOfDyn(
     type: DYN,
     loc,
   });
-  const call = (callee: IrExpr): IrExpr =>
+  const call = (callee: IrExpr, receiver: IrExpr): IrExpr =>
     check({
       kind: "dynCall",
       callee,
-      receiver: varRef(iterator.id, DYN, loc),
+      receiver,
       calleeName: "iterator method",
       args: [],
       type: DYN,
@@ -18234,11 +18331,11 @@ function lowerForOfDyn(
     value: { kind: "boolLit", value, type: BOOL, loc },
     loc,
   });
-  const close = (): IrStmt[] => [
+  const closeWith = (target: IrExpr): IrStmt[] => [
     {
       kind: "varDecl",
       localId: returned.id,
-      init: get(varRef(iterator.id, DYN, loc), "return"),
+      init: get(target, "return"),
       loc,
     },
     {
@@ -18266,14 +18363,14 @@ function lowerForOfDyn(
                 awaitDyn({
                   kind: "dynCall",
                   callee: varRef(returned.id, DYN, loc),
-                  receiver: varRef(iterator.id, DYN, loc),
+                  receiver: target,
                   calleeName: "iterator method",
                   args: [],
                   type: DYN,
                   loc,
                 }),
               )
-            : call(varRef(returned.id, DYN, loc)),
+            : call(varRef(returned.id, DYN, loc), target),
           loc,
         },
         // A synchronous iterator's return() result is read as the
@@ -18302,6 +18399,20 @@ function lowerForOfDyn(
       loc,
     },
   ];
+  const close = (): IrStmt[] => {
+    const original = varRef(iterator.id, DYN, loc);
+    if (array === null) return closeWith(original);
+    const receiver = lowerer.declareHiddenLocal("%dofCloseIterator", DYN);
+    return [
+      {
+        kind: "varDecl",
+        localId: receiver.id,
+        init: iteratorForClose(array, original, loc),
+        loc,
+      },
+      ...closeWith(varRef(receiver.id, DYN, loc)),
+    ];
+  };
   const elemInit = (): IrExpr => varRef(value.id, DYN, loc);
   lowerer.scopes.push(new Map());
   try {
@@ -18395,6 +18506,7 @@ function lowerForOfDyn(
                 done,
                 loc,
                 "iterator method",
+                array,
               ),
           loc,
         },
@@ -18415,18 +18527,21 @@ function lowerForOfDyn(
     return {
       kind: "block",
       body: [
-        {
-          kind: "varDecl",
-          localId: iterator.id,
-          init: check({
-            kind: "libCall",
-            fn: asyncLoop && !syncOpen ? "dyn.asyncIteratorOpen" : "dyn.iterator",
-            args: [iterable, { kind: "strLit", value: spell, type: STRING, loc }],
-            type: DYN,
-            loc,
-          }),
+        ...openIterator(
+          lowerer,
+          array,
+          iterator,
+          iterable,
+          (source) =>
+            check({
+              kind: "libCall",
+              fn: asyncLoop && !syncOpen ? "dyn.asyncIteratorOpen" : "dyn.iterator",
+              args: [source, { kind: "strLit", value: spell, type: STRING, loc }],
+              type: DYN,
+              loc,
+            }),
           loc,
-        },
+        ),
         ...(syncIterator
           ? [
               {
@@ -18448,7 +18563,7 @@ function lowerForOfDyn(
         {
           kind: "varDecl",
           localId: next.id,
-          init: get(varRef(iterator.id, DYN, loc), "next"),
+          init: iteratorNext(array, get(varRef(iterator.id, DYN, loc), "next"), loc),
           loc,
         },
         {

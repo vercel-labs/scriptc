@@ -3651,10 +3651,19 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
     }
   }
   // `C["x"] = v` on a static accessor: the bracket spelling of the dot
-  // write — the setter runs with the class as `this`.
+  // write — the setter runs with the class as `this`. A union receiver joins
+  // the path through a class arm, and an arm that holds an ABSENCE does not:
+  // a maybe-missing element must throw Node's TypeError before any setter
+  // runs, which the member write below answers (structural-class-properties).
+  const accessorArms =
+    checkedReceiver?.type.kind === "union"
+      ? lowerer.unions.get(checkedReceiver.type.unionId)?.arms
+      : undefined;
   if (
     checkedReceiver?.type.kind === "classval" ||
-    (checkedReceiver?.type.kind === "union" && hasClassPayload(lowerer, checkedReceiver.type))
+    (checkedReceiver?.type.kind === "union" &&
+      hasClassPayload(lowerer, checkedReceiver.type) &&
+      accessorArms?.some(isUnitType) !== true)
   ) {
     const loc = locOf(expr);
     const receiver = checkedReceiver ?? lowerer.lowerExpr(target.expression);

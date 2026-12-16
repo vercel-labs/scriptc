@@ -268,6 +268,7 @@ import {
   dynFallbackType,
   neverTaintedJsType,
   staticImportNamespaceType,
+  tdzStorage,
 } from "./lowerer.js";
 import { enforceLibBoundary, lowerSurplusCalls } from "./lib-boundary.js";
 import { isPrimitiveValueType, lowerPrimitiveBaseDelete } from "./primitive-throws.js";
@@ -9137,7 +9138,10 @@ export function lowerVarDecl(
       lowerer.armTag(raw.type.unionId, UNDEFINED_T) >= 0 &&
       typeEquals(lowerer.stripUndefinedArm(raw.type), g.type)
     ) {
-      g.type = raw.type;
+      // The absence the checker does not admit needs storage that can hold it.
+      // A lexical binding's slot is its TDZ guard, a pointer, so it takes the
+      // checked-dynamic value there (tdzStorage); a `var` keeps the union.
+      g.type = tdzStorage(g, raw.type);
       lowerer.runtimeOptionalGlobals.add(g);
     }
     const init = lowerer.coerceInto(decl.initializer, raw, g.type);

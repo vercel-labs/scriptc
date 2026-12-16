@@ -22,6 +22,7 @@
  *   serializers (and the error messages here).
  */
 #include "scr_runtime.h"
+#include "scr_dyn_proxy_ops.h"
 #include "scr_message.h" /* the message format's wrapper hook */
 #include "scr_dyn_ops.h"
 
@@ -47,6 +48,12 @@ static void scr_dyn_publish_slow(void) {
 void scr_dyn_publish_consumers(void) {
   if (scr_dyn_consumer_ops_acquire() != &scr_dyn_consumer_ops_table) scr_dyn_publish_slow();
 }
+
+/* The proxy descriptor and set entry points (scr_dyn_proxy_ops.h), NULL until
+ * the gated scr_dyn_proxy_ops.c installs them. A program that cannot create a
+ * proxy never links that unit, so the branches below refuse and the invariant
+ * code they would reach drops with its last reference. */
+const ScrDynProxyOps *scr_dyn_proxy_ops = NULL;
 
 #include "scr_key.h"
 #include "scr_jsval_bits.h" /* layout slots hold jsval words */
@@ -6202,7 +6209,7 @@ bool scr_dyn_proxy_has(const ScrDyn *proxy, const ScrStr *key) {
 
 static bool scr_dyn_canonical_own_index(const ScrStr *key, size_t length);
 
-static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key);
+ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key);
 
 /* A handle class's own properties, when its ops declare them (a
  * DatabaseSync's limits object). NULL when the class has none, or with an
@@ -6453,7 +6460,10 @@ ScrDyn *scr_dyn_own_descriptor(const ScrDyn *value, const ScrStr *key) {
     return NULL;
   }
   ScrDyn *held = scr_dyn_retain((ScrDyn *)value); /* see scr_dyn_proxy_get_receiver */
-  ScrDyn *out = scr_dyn_proxy_own_descriptor_held(held, key);
+  ScrDyn *out = scr_dyn_proxy_ops != NULL
+                    ? scr_dyn_proxy_ops->own_descriptor(held, key)
+                    : (scr_dyn_proxy_unsupported("property descriptors for this receiver kind"),
+                       NULL);
   scr_dyn_release(held);
   return out;
 }
@@ -6538,7 +6548,7 @@ static bool scr_dyn_target_descriptor_capture_symbol(ScrDynTargetDescriptor *cop
   return ok;
 }
 
-static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key) {
+ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key) {
   ScrDyn *trap = scr_dyn_proxy_trap(value, "getOwnPropertyDescriptor");
   if (scr_exc_pending()) return NULL;
   if (!trap) return scr_dyn_own_descriptor(value->v.proxy.target, key);
@@ -15346,7 +15356,7 @@ static ScrDyn *scr_dyn_symbol_entry_descriptor(const ScrDynEntry *entry) {
 }
 
 static ScrDyn *scr_dyn_symbol_own_descriptor(const ScrDyn *value, const ScrDyn *key);
-static ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key);
+ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key);
 
 /* [[GetOwnProperty]] for a symbol key on a non-Proxy value: its own symbol
  * table, through a typed reference's materialized view. Answers undefined
@@ -15359,7 +15369,13 @@ static ScrDyn *scr_dyn_symbol_own_descriptor(const ScrDyn *value, const ScrDyn *
     scr_dyn_release(view);
     return out;
   }
-  if (value->kind == SCR_DYN_PROXY) return scr_dyn_symbol_proxy_own_descriptor(value, key);
+  if (value->kind == SCR_DYN_PROXY) {
+    if (scr_dyn_proxy_ops == NULL) {
+      scr_dyn_proxy_unsupported("property descriptors for this receiver kind");
+      return NULL;
+    }
+    return scr_dyn_proxy_ops->symbol_own_descriptor(value, key);
+  }
   ScrDyn *symbols = scr_dyn_symbol_receiver(value);
   if (!symbols) return scr_exc_pending() ? NULL : scr_dyn_retain(scr_dyn_undefined());
   ScrDynEntry *entry = scr_dyn_symbol_entry(symbols, key, true);
@@ -15408,7 +15424,7 @@ static ScrDyn *scr_dyn_symbol_proxy_own_descriptor_held(const ScrDyn *proxy, con
 }
 
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
-static ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key) {
+ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key) {
   ScrDyn *held = scr_dyn_retain((ScrDyn *)proxy);
   ScrDyn *out = scr_dyn_symbol_proxy_own_descriptor_held(held, key);
   scr_dyn_release(held);
@@ -16143,7 +16159,13 @@ ScrDyn *scr_dyn_get_own_property_descriptor(ScrDyn *target, ScrDyn *key) {
   if (key->kind == SCR_DYN_SYMBOL) {
     /* A Proxy answers a symbol key through its getOwnPropertyDescriptor trap,
      * with the symbol itself; every other kind reads its own symbol table. */
-    if (target->kind == SCR_DYN_PROXY) return scr_dyn_symbol_proxy_own_descriptor(target, key);
+    if (target->kind == SCR_DYN_PROXY) {
+      if (scr_dyn_proxy_ops == NULL) {
+        scr_dyn_proxy_unsupported("property descriptors for this receiver kind");
+        return NULL;
+      }
+      return scr_dyn_proxy_ops->symbol_own_descriptor(target, key);
+    }
     if (target->kind == SCR_DYN_HANDLE) {
       /* The handle value's own symbol properties, then the class's own
        * symbols (DatabaseSync's brand). */
@@ -20065,7 +20087,11 @@ bool scr_dyn_key_set_record(ScrDyn *recv, ScrStr *key, ScrDyn *value) {
 
 void scr_dyn_key_set(ScrDyn *recv, ScrStr *key, ScrDyn *value) {
   if (scr_dyn_class_reflection_fence(recv) || scr_dyn_error_prototype_fence(recv)) return;
-  if (recv->kind == SCR_DYN_PROXY) { scr_dyn_proxy_set(recv, key, value); return; }
+  if (recv->kind == SCR_DYN_PROXY) {
+    if (scr_dyn_proxy_ops != NULL) scr_dyn_proxy_ops->set(recv, key, value);
+    else scr_dyn_proxy_unsupported("property assignment through this receiver kind");
+    return;
+  }
   if (recv->kind == SCR_DYN_TYPED_REF) {
     if (scr_typed_ref_array_set(recv, key, value)) return;
     if (scr_typed_ref_record_set(recv, key, value)) return;

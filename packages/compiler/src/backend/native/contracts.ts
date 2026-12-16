@@ -81,6 +81,8 @@ export interface CcOptions {
    * target the socket units reach: hosts, linux cross, win32 cross.
    * Fetch-free builds keep their exact link line. */
   fetch?: boolean;
+  /** The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.c). */
+  proxy?: boolean;
   /** The URLPattern global (scr_urlpattern.c). */
   urlPattern?: boolean;
   /** The WebSocket client (scr_websocket.c): the global WebSocket class. */

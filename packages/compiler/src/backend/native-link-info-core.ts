@@ -34,6 +34,8 @@ export interface NativeLinkFeatures {
   /** fs.Utf8Stream: scr_fs_utf8_stream.c, the buffered file writer. */
   fsUtf8Stream?: boolean;
   fetch: boolean;
+  /** The Proxy global's descriptor and set paths: scr_dyn_proxy_ops.c. */
+  proxy?: boolean;
   /** The URLPattern global: scr_urlpattern.c. */
   urlPattern?: boolean;
   /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
@@ -561,6 +563,9 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   { feature: "fetch", requires: ["emitter", "symbol", "http"] },
   // scr_urlpattern.c compiles each component pattern through the regex
   // engine (scr_regex.c) at construction, as the standard requires.
+  // scr_dyn_proxy_ops.c names the object model's own entry points, and the
+  // dyn unit is linked by every program, so it needs no other unit.
+  { feature: "proxy", requires: [] },
   { feature: "urlPattern", requires: ["regex"] },
   // scr_websocket.c dials through scr_net.c and sc_http.c's client, wraps
   // wss connections with scr_tls.c, and dispatches its events through

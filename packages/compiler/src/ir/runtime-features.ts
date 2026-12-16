@@ -2632,6 +2632,17 @@ const RUNTIME_FEATURE_RULES = {
    * program does not resolve to a typed tuple (scr_events_once_signal.c). */
   eventsOnceSignal: rule({ fns: ["events.onceSignal", "events.onceAny"] }),
   fetch: rule({ prefixes: ["fetch."] }),
+  /** The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.c):
+   * every `new Proxy(...)` lowers to dyn.proxyNew, a read of the constructor
+   * as a value builds one through it, and a computed read of the global
+   * object (global.hostAbsent, dyn.globalHas) could reach the constructor by
+   * a name the compiler cannot see. A program that can reach a proxy keeps
+   * the unit, so `Proxy` is never undefined where Node has it, and every
+   * entry point the object model calls stays installed. */
+  proxy: rule({
+    fns: ["dyn.proxyNew", "global.hostAbsent", "dyn.globalHas"],
+    libCall: (node) => readsGlobalConstructor(node, "Proxy"),
+  }),
   /** The URLPattern global: scr_urlpattern.c. A program that only reads the
    * constructor as a value still builds patterns through it, so the read
    * counts like a construction. */
@@ -3266,6 +3277,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
   return {
     assert: false,
     asyncContext: false,
+    proxy: false,
     urlPattern: false,
     webSocket: false,
     asyncHooks: false,

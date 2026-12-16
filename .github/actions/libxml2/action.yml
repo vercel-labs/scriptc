@@ -19,13 +19,32 @@ runs:
         # Checked against scripts/toolchain.sha256 before anything unpacks it.
         bash scripts/verify-toolchain.sh $archive libxml2-2.9.12.tar.xz
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        tar.exe -xJf $archive -C $env:RUNNER_TEMP
+        # Two-stage 7-Zip, as release-toolchain and the zig action unpack their
+        # archives. tar.exe timed out materializing an LLVM tree on this image
+        # before (2a3a44c3ec), and this step repeated it: both runs sat silent
+        # until the job hit its timeout.
+        $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe"
+        if (-not (Test-Path $sevenZip)) {
+          choco install 7zip --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        if (-not (Test-Path $sevenZip)) { throw "7-Zip is unavailable" }
+        $expanded = "$env:RUNNER_TEMP\libxml2-expanded"
+        Remove-Item -Recurse -Force $expanded -ErrorAction SilentlyContinue
+        & $sevenZip x -y "-o$expanded" $archive
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $source = "$env:RUNNER_TEMP\libxml2-2.9.12"
+        & $sevenZip x -y "-o$expanded" "$expanded\libxml2-2.9.12.tar"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $source = "$expanded\libxml2-2.9.12"
+        if (-not (Test-Path (Join-Path $source "CMakeLists.txt"))) {
+          throw "$archive did not expand to $source"
+        }
         $build = "$env:RUNNER_TEMP\libxml2-build"
         $prefix = "$env:RUNNER_TEMP\libxml2"
         # The same options the LLVM release build uses, so the headers and
-        # symbols LLVMWindowsManifest was compiled against are all present.
+        # symbols LLVMWindowsManifest was compiled against are all present. The
+        # install prefix is quoted: PowerShell passes an argument that starts
+        # with a dash literally, so $prefix would reach CMake unexpanded.
         cmake -S $source -B $build -A x64 `
           -DBUILD_SHARED_LIBS=OFF `
           -DLIBXML2_WITH_C14N=OFF -DLIBXML2_WITH_CATALOG=OFF `
@@ -46,12 +65,17 @@ runs:
           -DLIBXML2_WITH_WRITER=OFF -DLIBXML2_WITH_XINCLUDE=OFF `
           -DLIBXML2_WITH_XPATH=OFF -DLIBXML2_WITH_XPTR=OFF `
           -DLIBXML2_WITH_ZLIB=OFF `
-          -DCMAKE_INSTALL_PREFIX=$prefix
+          "-DCMAKE_INSTALL_PREFIX=$prefix"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        cmake --build $build --config Release --target install
+        cmake --build $build --config Release --parallel 4 --target install
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $config = Get-ChildItem (Join-Path $prefix "lib\cmake") -Recurse -Filter libxml2-config.cmake |
           Select-Object -First 1
         if (-not $config) { throw "libxml2 did not install its CMake package" }
+        # The static Release build installs libxml2s.lib: PREFIX lib, OUTPUT_NAME
+        # xml2 and the Release postfix s. The helper's link fails without it.
+        $library = Get-ChildItem (Join-Path $prefix "lib") -Filter "libxml2*.lib" |
+          Select-Object -First 1
+        if (-not $library) { throw "libxml2 installed no static library" }
         "CMAKE_PREFIX_PATH=$($prefix -replace '\\', '/')" |
           Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

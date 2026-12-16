@@ -4686,24 +4686,10 @@ static ScrDyn *scr_dyn_perf_node_timing_to_json(ScrClosure *closure, ScrDyn *con
  * checked-dynamic JSON.stringify therefore serializes the entry's own
  * fields, never the extra ones the shared record carries for the other
  * entry classes. */
-static ScrDyn *scr_dyn_perf_entry_json_of(const ScrDyn *source);
 static ScrDyn *scr_dyn_perf_entry_to_json(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   (void)closure;
   (void)args;
   (void)argc;
-  ScrDyn *self = scr_dyn_this_get();
-  ScrDyn *view = self && self->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(self) : NULL;
-  if (self && !view && scr_exc_pending()) {
-    scr_dyn_release(self);
-    return NULL;
-  }
-  ScrDyn *result = scr_dyn_perf_entry_json_of(view ? view : self);
-  scr_dyn_release(view);
-  scr_dyn_release(self);
-  return result;
-}
-
-static ScrDyn *scr_dyn_perf_entry_json_of(const ScrDyn *source) {
   static const char *const base[] = {"name", "entryType", "startTime", "duration"};
   static const char *const resource[] = {
       "initiatorType", "nextHopProtocol", "workerStart", "redirectStart",
@@ -4713,6 +4699,13 @@ static ScrDyn *scr_dyn_perf_entry_json_of(const ScrDyn *source) {
       "responseEnd", "transferSize", "encodedBodySize", "decodedBodySize",
       "deliveryType", "responseStatus", "renderBlockingStatus", "contentType",
       "contentEncoding"};
+  ScrDyn *self = scr_dyn_this_get();
+  ScrDyn *view = self && self->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(self) : NULL;
+  if (self && !view && scr_exc_pending()) {
+    scr_dyn_release(self);
+    return NULL;
+  }
+  const ScrDyn *source = view ? view : self;
   ScrDyn *result = scr_dyn_new_obj();
   ScrDyn *entry_type = NULL;
   for (size_t i = 0; i < sizeof base / sizeof base[0] && result != NULL; i++) {
@@ -4748,6 +4741,8 @@ static ScrDyn *scr_dyn_perf_entry_json_of(const ScrDyn *source) {
       scr_dyn_obj_set(result, "detail", 6, detail);
     }
   }
+  scr_dyn_release(view);
+  scr_dyn_release(self);
   return result;
 }
 

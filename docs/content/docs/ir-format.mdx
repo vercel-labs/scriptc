@@ -133,7 +133,7 @@ A capability floor raises the minimum for a module that declares that capability
 Before code generation and again before linking, a build checks three things:
 
 1. The declared range intersects the effective supported range for the IR version.
-2. This compiler's runtime ABI, which is `54` with the marker `scr_runtime_abi_v54`, lies inside both the declared range and the effective supported range.
+2. This compiler's runtime ABI, which is `55` with the marker `scr_runtime_abi_v55`, lies inside both the declared range and the effective supported range.
 3. When an executable will link a runtime pack, the pack's manifest declares the compiler's runtime ABI and marker, and that version lies inside the declared range.
 
 A failure in checks 1 or 2 is `SC3013`. Its message states the declared range, the IR version, the active capability floors when there are any, and the compiler's runtime ABI and marker. A runtime pack that does not match the compiler is `SC3003`, because the installed runtime is the problem rather than the input.

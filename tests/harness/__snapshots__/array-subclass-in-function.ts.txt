@@ -1,15 +1,13 @@
-array-subclass-in-function.ts:6:3 - error SC1090: Array subclasses declared inside functions are not supported yet
+array-subclass-in-function.ts:7:10 - error SC1090: Array.of on an Array subclass declared inside a function is not supported yet
 
-  5 | function total(values: number[]): number {
-  6 |   class Row extends Array<number> {
-    |   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  7 |     sum(): number {
+  6 |   class Row extends Array<number> {}
+  7 |   return Row.of(1, 2, 3);
+    |          ^~~~~~~~~~~~~~~
+  8 | }
 
-  hint: declare the class at module level
+array-subclass-in-function.ts:12:10 - error SC1090: Array.from on an Array subclass declared inside a function is not supported yet
 
-array-subclass-in-function.ts:15:10 - error SC1090: method calls like 'row.sum' is not supported yet
-
-  14 |   for (const v of values) row.push(v);
-  15 |   return row.sum();
-     |          ^~~~~~~~~
-  16 | }
+  11 |   class Row extends Array<number> {}
+  12 |   return Row.from(values);
+     |          ^~~~~~~~~~~~~~~~
+  13 | }

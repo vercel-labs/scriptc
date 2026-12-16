@@ -8,6 +8,15 @@ import { isLazyGroupRun } from "../lazy-initializers.js";
  * closure body. */
 export const ALWAYS_INLINE_NODE_BUDGET = 120;
 
+/** How many nodes of forced closure copies any one caller may hold. A small
+ * closure's budget is per body, so a large function can still gather dozens
+ * of them (setThumb calls `min()` 15 times, `max()` 9): every `alwaysinline`
+ * site copies the body into the caller, and the address-taken original has
+ * to stay, so the caller grows by the sum. A caller past this budget keeps
+ * no forced copies; its calls stay the direct calls they were before
+ * closures were inlined, and small functions keep the hint. */
+export const ALWAYS_INLINE_PER_CALLER_BUDGET = ALWAYS_INLINE_NODE_BUDGET;
+
 /** No transitive inlined size ever needs to exceed this: every value at or
  * above it is rejected by the budget, and the cap keeps the multiplications
  * below from overflowing. */
@@ -156,6 +165,24 @@ export function findAlwaysInlineClosures(
     if (!eligible(fn, versioned)) continue;
     if (sizeOf(fn.name) <= ALWAYS_INLINE_NODE_BUDGET) marked.add(fn.name);
   }
+  // What every caller would copy into itself: each direct call site copies
+  // its callee's transitive expansion. A caller at or under the budget keeps
+  // all its forced copies; one past it keeps none, because the hint is per
+  // definition and the copies it forces cannot be limited per call site.
+  const demoted = new Set<string>();
+  for (const fn of mod.functions) {
+    const callees = calls.get(fn.name);
+    if (callees === undefined) continue;
+    let copied = 0;
+    for (const [callee, count] of callees) {
+      if (!marked.has(callee)) continue;
+      const inner = sizeOf(callee);
+      if (Number.isFinite(inner)) copied += inner * count;
+    }
+    if (copied <= ALWAYS_INLINE_PER_CALLER_BUDGET) continue;
+    for (const callee of callees.keys()) if (marked.has(callee)) demoted.add(callee);
+  }
+  for (const name of demoted) marked.delete(name);
   return marked;
 }
 

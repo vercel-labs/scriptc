@@ -745,8 +745,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     const value = lowerer.lowerExpr(expr.left);
     // In a program that creates wrappers, a checked-dynamic value may be
     // one: the kind's prototype on its chain decides.
-    const wrapperKind = (["String", "Number", "Boolean"] as const).find((name) =>
-      lowerer.isStdlibGlobal(expr.right, name),
+    const wrapperKind = (["String", "Number", "Boolean", "BigInt", "Symbol"] as const).find(
+      (name) => lowerer.isStdlibGlobal(expr.right, name),
     );
     if (
       wrapperKind &&
@@ -828,7 +828,29 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     if (eventKind >= 0) {
       const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
       const kind: IrExpr = { kind: "numLit", value: eventKind, type: F64, loc };
-      return { kind: "libCall", fn: "event.is", args: [value, kind], type: BOOL, loc };
+      const test: IrExpr = {
+        kind: "libCall",
+        fn: "event.is",
+        args: [value, kind],
+        type: BOOL,
+        loc,
+      };
+      const load = lowerer.httpMemberReceiverLoad(expr.right, loc);
+      if (load === null) return test;
+      const held = lowerer.declareHiddenLocal("%eventTested", DYN);
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }, load],
+        result: {
+          kind: "libCall",
+          fn: "event.is",
+          args: [varRef(held.id, DYN, loc), kind],
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      };
     }
   }
   {
@@ -3740,6 +3762,24 @@ export function lowerInExpression(
         continue;
       }
       const shape = arm.kind === "record" ? lowerer.shapes.get(arm.shapeId) : undefined;
+      // A typed array arm (`Uint8Array | undefined`, `Uint8Array |
+      // Float64Array`): a literal member name answers Node's prototype
+      // chain for the arm's kind, exactly the lone-receiver path below.
+      // An element index and a Buffer-only name depend on the value and
+      // keep the fence.
+      if (arm.kind === "bytes") {
+        if (key === "-0" || String(Number(key)) === key) {
+          staticAnswers = false;
+          break;
+        }
+        const has = typedArrayHasMember(key, arm.elem === "u8");
+        if (has === null) {
+          staticAnswers = false;
+          break;
+        }
+        answers.push({ tag, has, arm });
+        continue;
+      }
       if (!shape || shape.tuple) {
         staticAnswers = false;
         break;

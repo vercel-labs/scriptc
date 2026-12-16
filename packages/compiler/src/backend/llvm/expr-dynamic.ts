@@ -936,11 +936,18 @@ export function emitDynamicExpr(
         const pv = B.tmp();
         const eq = B.tmp();
         if (st.kind === "string") {
-          host.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
           B.line(`${pv} = getelementptr inbounds i8, ptr ${d.name}, i64 16 ; ->v.str`);
           const sv = B.tmp();
           B.line(`${sv} = load ptr, ptr ${pv}`);
-          B.line(`${eq} = call zeroext i1 @sc_str_eq(ptr ${sv}, ptr ${s.name})`);
+          const literal = e.left.type.kind === "dyn" ? e.right : e.left;
+          if (literal.kind === "strLit") {
+            // A literal side compares its length and bytes inline, as typed
+            // string equality does (no runtime call for short literals).
+            B.line(`${eq} = call zeroext i1 ${host.literalEquals(literal.value)}(ptr ${sv})`);
+          } else {
+            host.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
+            B.line(`${eq} = call zeroext i1 @sc_str_eq(ptr ${sv}, ptr ${s.name})`);
+          }
         } else if (st.kind === "f64") {
           B.line(`${pv} = getelementptr inbounds i8, ptr ${d.name}, i64 16 ; ->v.num`);
           const nv = B.tmp();

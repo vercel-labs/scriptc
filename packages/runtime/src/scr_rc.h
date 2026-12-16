@@ -215,6 +215,10 @@ enum {
    * function, which visits only the slots that hold a headed child, never
    * through the inline dense walk. */
   SCR_CYC_KIND_VALUED_ARRAY,
+  /* A cycle-capable array whose dense slots are 4-byte references
+   * (SCR_ELEM_CREF) and whose element type is traced: the collector walks
+   * the slots itself, decoding each. */
+  SCR_CYC_KIND_CREF_ARRAY,
   SCR_CYC_KIND_PROMISE,
   SCR_CYC_KIND_BOX,
   SCR_CYC_KIND_CLOSURE,

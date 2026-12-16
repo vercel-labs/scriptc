@@ -100,6 +100,7 @@ const EXPR_FIELDS: Classified<IrExpr> = {
   fieldAbsent: { unionId: "other" },
   unionWrap: { unionId: "other" },
   unionRetype: { unionId: "other", fromId: "other" },
+  arrayRetype: { unionId: "other", fallback: "callee" },
   unionFuncEq: { unionId: "other" },
   caughtTest: { className: "other" },
   caughtCheck: { className: "other" },

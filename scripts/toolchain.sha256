@@ -28,5 +28,5 @@ b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489  zig-aarch64-ma
 aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f  actionlint_1.7.12_darwin_arm64.tar.gz
 5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644  actionlint_1.7.12_darwin_amd64.tar.gz
 
-# https://download.gnome.org/sources/libxml2/2.11/ (libxml2-2.11.9.sha256sum)
-780157a1efdb57188ec474dca87acaee67a3a839c2525b2214d318228451809f  libxml2-2.11.9.tar.xz
+# https://download.gnome.org/sources/libxml2/2.9/ (the release tarball's published .sha256sum)
+60d74a257d1ccec0475e749cba2f21559e48139efba6ff28224357c7c798dfee  libxml2-2.9.14.tar.xz

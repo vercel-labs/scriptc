@@ -71,6 +71,8 @@ const call = (callee: string, args: IrExpr[], type: IrType = F64): IrExpr => ({
   type,
 });
 const stmt = (expr: IrExpr): IrStmt => ({ loc, kind: "exprStmt", expr });
+const libCall = (fnName: string, args: IrExpr[]): IrStmt =>
+  stmt({ loc, kind: "libCall", fn: fnName, args, type: VOID } as IrExpr);
 const ret = (value: IrExpr | null): IrStmt => ({ loc, kind: "return", value });
 const fn = (
   name: string,
@@ -291,12 +293,35 @@ test("dynamic stores disqualify the field names they can reach", () => {
     ]);
   const strLit = (value: string): IrExpr => ({ loc, kind: "strLit", value, type: STRING });
 
-  const named = analyzeInt32Slots(program(write("dyn.keySet", [view, strLit("a"), num(0)])));
+  // The value decides: a store that can hold any dynamic value keeps the
+  // field a double, and one that only ever writes a proven int32 keeps it.
+  const anyValue: IrExpr = { loc, kind: "varRef", localId: "v", type: DYN };
+  const named = analyzeInt32Slots(program(write("dyn.keySet", [view, strLit("a"), anyValue])));
   expect([named.isField("C", "a"), named.isField("C", "b"), named.isField("Hidden", "c")]).toEqual([
     false,
     true,
     true,
   ]);
+  const int32Stored = analyzeInt32Slots(
+    program(
+      write("dyn.keySet", [view, strLit("a"), { loc, kind: "dynFrom", value: num(0), type: DYN }]),
+    ),
+  );
+  expect([
+    int32Stored.isField("C", "a"),
+    int32Stored.isField("C", "b"),
+    int32Stored.isField("Hidden", "c"),
+  ]).toEqual([true, true, true]);
+  const fractional = analyzeInt32Slots(
+    program(
+      write("dyn.keySet", [
+        view,
+        strLit("a"),
+        { loc, kind: "dynFrom", value: num(1.5), type: DYN },
+      ]),
+    ),
+  );
+  expect([fractional.isField("C", "a"), fractional.isField("C", "b")]).toEqual([false, true]);
   const computed = analyzeInt32Slots(program(write("dyn.keySetComputed", [view, view, view])));
   expect([computed.isField("C", "a"), computed.isField("C", "b")]).toEqual([false, false]);
   // Classes that never reach dynamic code are unaffected by dynamic stores.
@@ -675,6 +700,62 @@ test("drops module globals with a write the fixpoint cannot prove", () => {
   expect(analyzeInt32Slots(contract).hasGlobal("%g.e.state")).toBe(false);
 });
 
+test("proves a shared field-store DAG once per field", () => {
+  // A layer stores the preceding field twice, so a proof without a memo
+  // rechecks every lower layer once per path and doubles at each layer. The
+  // array-length write forces the proof for the top field.
+  const depth = 30;
+  const names = Array.from({ length: depth + 1 }, (_, i) => `f${i}`);
+  const holder = ref("holder", obj("Holder"));
+  // Reads are counted instead of timed: the memoized proof reads the fixture's
+  // 61 field expressions a fixed few hundred times at most, while a proof
+  // without the memo follows 2^30 paths. The limit stops that regression at
+  // once instead of after a second of work.
+  const readLimit = 300;
+  let fieldReads = 0;
+  const fieldValue = (field: string): IrExpr => ({
+    loc,
+    kind: "fieldGet",
+    obj: holder,
+    className: "Holder",
+    get field() {
+      fieldReads++;
+      if (fieldReads > readLimit)
+        throw new Error(`field reads passed ${readLimit} proving a ${depth}-layer chain`);
+      return field;
+    },
+    type: DYN,
+  });
+  const body: IrStmt[] = [
+    set(holder, "Holder", names[0]!, { loc, kind: "arrayLit", elems: [], type: DYN }),
+  ];
+  for (let i = 1; i < names.length; i++) {
+    body.push(set(holder, "Holder", names[i]!, fieldValue(names[i - 1]!)));
+    body.push(set(holder, "Holder", names[i]!, fieldValue(names[i - 1]!)));
+  }
+  body.push(
+    stmt({
+      loc,
+      kind: "libCall",
+      fn: "dyn.arrayLengthSet",
+      args: [
+        fieldValue(names[depth]!),
+        { loc, kind: "strLit", value: "length", type: STRING },
+        num(0),
+      ],
+      type: VOID,
+    }),
+  );
+  const stores = dynamicFieldStores(
+    mod([cls("Holder", names)], [fn("use", [{ id: "holder", type: obj("Holder") }], body)]),
+  );
+  expect(stores.all).toBe(false);
+  // Every store into the chain holds an array, so the length write is
+  // array-only and does not name the property.
+  expect(stores.names.has("length")).toBe(false);
+  expect(fieldReads).toBeLessThanOrEqual(readLimit);
+});
+
 test("proves a chained field store graph once per field", () => {
   // Each layer stores the previous layer's field twice, so a proof that
   // re-walked every store would take 2^layer visits. The empty-array base
@@ -723,4 +804,298 @@ test("proves a chained field store graph once per field", () => {
   // A base that is not an array keeps the conservative answer.
   const other = dynamicFieldStores(chained(30, num(0)));
   expect(other.names.has("length")).toBe(true);
+});
+
+test("a dynamic store of a literal outside the signed int32 range keeps the field a double", () => {
+  // The slot holds exactly [-2^31, 2^31-1]: a store of any other literal
+  // would make the live view's exact-value check trap at run time.
+  const classes = [cls("C", ["a"])];
+  const program = (value: number): IrModule => {
+    const view: IrExpr = { loc, kind: "dynFrom", value: ref("o", obj("C")), type: DYN };
+    return mod(classes, [
+      fn(
+        "init",
+        [{ id: "o", type: obj("C") }],
+        [
+          set(ref("o", obj("C")), "C", "a", num(1)),
+          libCall("dyn.keySet", [
+            view,
+            { loc, kind: "strLit", value: "a", type: STRING },
+            { loc, kind: "dynFrom", value: num(value), type: DYN },
+          ]),
+        ],
+      ),
+    ]);
+  };
+  expect(analyzeInt32Slots(program(2147483647)).isField("C", "a")).toBe(true);
+  expect(analyzeInt32Slots(program(-2147483648)).isField("C", "a")).toBe(true);
+  for (const outside of [2147483648, 4294967295, -2147483649, 2 ** 53 - 1, -0]) {
+    expect([outside, analyzeInt32Slots(program(outside)).isField("C", "a")]).toEqual([
+      outside,
+      false,
+    ]);
+  }
+});
+
+test("a parameter the helper rebinds does not prove a dynamic store", () => {
+  const classes = [cls("C", ["a"])];
+  const program = (rewrite: (fn: IrFunction) => void): IrModule => {
+    const view: IrExpr = { loc, kind: "dynFrom", value: ref("l", obj("C")), type: DYN };
+    const store = fn(
+      "%store",
+      [
+        { id: "l", type: obj("C") },
+        { id: "v", type: DYN },
+      ],
+      [
+        libCall("dyn.keySet", [
+          view,
+          { loc, kind: "strLit", value: "a", type: STRING },
+          ref("v", DYN),
+        ]),
+      ],
+    );
+    rewrite(store);
+    return mod(classes, [
+      store,
+      fn(
+        "init",
+        [{ id: "o", type: obj("C") }],
+        [
+          set(ref("o", obj("C")), "C", "a", num(1)),
+          stmt(
+            call(
+              "%store",
+              [ref("o", obj("C")), { loc, kind: "dynFrom", value: num(7), type: DYN }],
+              VOID,
+            ),
+          ),
+        ],
+      ),
+    ]);
+  };
+  // A helper that only reads the parameter keeps the proof.
+  expect(analyzeInt32Slots(program(() => {})).isField("C", "a")).toBe(true);
+  const writes: [string, (fn: IrFunction) => void][] = [
+    [
+      "assign",
+      (fn) =>
+        fn.body.unshift({
+          loc,
+          kind: "assign",
+          localId: "v",
+          value: { loc, kind: "dynFrom", value: num(1.5), type: DYN },
+        }),
+    ],
+    [
+      "compound",
+      (fn) =>
+        fn.body.unshift(
+          stmt({
+            loc,
+            kind: "assignExpr",
+            localId: "v",
+            value: { loc, kind: "dynFrom", value: num(1), type: DYN },
+            type: DYN,
+          }),
+        ),
+    ],
+    [
+      "increment",
+      (fn) =>
+        fn.body.unshift(
+          stmt({ loc, kind: "incDec", op: "+", prefix: false, localId: "v", type: DYN }),
+        ),
+    ],
+    [
+      "for-of",
+      (fn) =>
+        fn.body.unshift({
+          loc,
+          kind: "forOf",
+          localId: "v",
+          iterable: { loc, kind: "dynArrLit", elems: [], type: DYN },
+          body: [],
+        }),
+    ],
+    [
+      "captured",
+      (fn) => {
+        fn.locals.find((local) => local.id === "v")!.boxed = true;
+      },
+    ],
+  ];
+  for (const [what, rewrite] of writes)
+    expect([what, analyzeInt32Slots(program(rewrite)).isField("C", "a")]).toEqual([what, false]);
+});
+
+test("a proven computed-key store does not hide a fractional array-length store", () => {
+  // The array-length store names `length`; the computed-key store names every
+  // field and writes a proven int32.
+  const classes = [cls("C", ["length"])];
+  const program = (lengthWrite: boolean): IrModule => {
+    const view: IrExpr = { loc, kind: "dynFrom", value: ref("o", obj("C")), type: DYN };
+    const arr = ref("arr", DYN);
+    return mod(classes, [
+      fn(
+        "init",
+        [
+          { id: "o", type: obj("C") },
+          { id: "arr", type: DYN },
+          { id: "k", type: DYN },
+        ],
+        [
+          set(ref("o", obj("C")), "C", "length", num(1)),
+          { loc, kind: "assign", localId: "arr", value: ref("k", DYN) },
+          libCall("dyn.keySetComputed", [
+            view,
+            ref("k", DYN),
+            { loc, kind: "dynFrom", value: num(0), type: DYN },
+          ]),
+          ...(lengthWrite
+            ? [
+                libCall("dyn.arrayLengthSet", [
+                  arr,
+                  { loc, kind: "strLit", value: "length", type: STRING },
+                  { loc, kind: "dynFrom", value: num(1.5), type: DYN },
+                ]),
+              ]
+            : []),
+        ],
+      ),
+    ]);
+  };
+  // The computed-key store writes a proven int32, so on its own it keeps the field.
+  expect(analyzeInt32Slots(program(false)).isField("C", "length")).toBe(true);
+  // The array-length store's own fractional value still decides it.
+  expect(analyzeInt32Slots(program(true)).isField("C", "length")).toBe(false);
+});
+
+test("a virtual call through a base class reaches an override's parameter", () => {
+  // `%Sub.store` has one direct call with an int32, and a base-typed virtual
+  // call can reach the same override with any number. Following only the
+  // direct calls would mistake the parameter for the int32 one.
+  const classes = [cls("Base", []), cls("Sub", [], "Base"), cls("C", ["a"])];
+  const view: IrExpr = { loc, kind: "dynFrom", value: ref("c", obj("C")), type: DYN };
+  const store = fn(
+    "%Sub.store",
+    [
+      { id: "self", type: obj("Sub") },
+      { id: "c", type: obj("C") },
+      { id: "v", type: DYN },
+    ],
+    [
+      libCall("dyn.keySet", [
+        view,
+        { loc, kind: "strLit", value: "a", type: STRING },
+        ref("v", DYN),
+      ]),
+    ],
+  );
+  const module = mod(classes, [
+    store,
+    fn(
+      "init",
+      [
+        { id: "s", type: obj("Sub") },
+        { id: "c", type: obj("C") },
+      ],
+      [
+        set(ref("c", obj("C")), "C", "a", num(1)),
+        stmt(
+          call(
+            "%Sub.store",
+            [
+              ref("s", obj("Sub")),
+              ref("c", obj("C")),
+              { loc, kind: "dynFrom", value: num(7), type: DYN },
+            ],
+            VOID,
+          ),
+        ),
+        stmt({
+          loc,
+          kind: "virtualCall",
+          className: "Base",
+          method: "store",
+          args: [
+            ref("s", obj("Sub")),
+            ref("c", obj("C")),
+            { loc, kind: "dynFrom", value: num(1.5), type: DYN },
+          ],
+          type: VOID,
+        } as IrExpr),
+      ],
+    ),
+  ]);
+  expect(analyzeInt32Slots(module).isField("C", "a")).toBe(false);
+});
+
+test("a constructor parameter is proven only from every new and super() caller", () => {
+  // `%Base.constructor` is called by `super(1)` and by `new Base(2.5)`. The
+  // super call alone would prove the parameter an int32.
+  const classes = [cls("Base", []), cls("Sub", [], "Base"), cls("C", ["b"])];
+  const view: IrExpr = { loc, kind: "dynFrom", value: ref("c", obj("C")), type: DYN };
+  const base = fn(
+    "%Base.constructor",
+    [
+      { id: "self", type: obj("Base") },
+      { id: "v", type: DYN },
+    ],
+    [
+      libCall("dyn.keySet", [
+        view,
+        { loc, kind: "strLit", value: "b", type: STRING },
+        ref("v", DYN),
+      ]),
+    ],
+  );
+  const sub = fn(
+    "%Sub.constructor",
+    [{ id: "self", type: obj("Sub") }],
+    [
+      stmt(
+        call(
+          "%Base.constructor",
+          [ref("self", obj("Base")), { loc, kind: "dynFrom", value: num(1), type: DYN }],
+          VOID,
+        ),
+      ),
+    ],
+  );
+  const module = mod(classes, [
+    base,
+    sub,
+    fn(
+      "init",
+      [
+        { id: "c", type: obj("C") },
+        { id: "s", type: obj("Sub") },
+      ],
+      [
+        set(ref("c", obj("C")), "C", "b", num(1)),
+        stmt(call("%Sub.constructor", [ref("s", obj("Sub"))], VOID)),
+        stmt(newOf("Base", [{ loc, kind: "dynFrom", value: num(2.5), type: DYN }])),
+      ],
+    ),
+  ]);
+  expect(analyzeInt32Slots(module).isField("C", "b")).toBe(false);
+  // The same constructor without the fractional `new` keeps the field.
+  const onlyInts = mod(classes, [
+    base,
+    sub,
+    fn(
+      "init",
+      [
+        { id: "c", type: obj("C") },
+        { id: "s", type: obj("Sub") },
+      ],
+      [
+        set(ref("c", obj("C")), "C", "b", num(1)),
+        stmt(call("%Sub.constructor", [ref("s", obj("Sub"))], VOID)),
+        stmt(newOf("Base", [{ loc, kind: "dynFrom", value: num(2), type: DYN }])),
+      ],
+    ),
+  ]);
+  expect(analyzeInt32Slots(onlyInts).isField("C", "b")).toBe(true);
 });

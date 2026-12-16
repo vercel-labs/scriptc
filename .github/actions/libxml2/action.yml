@@ -3,7 +3,10 @@ description: >-
   Build the pinned libxml2 the Windows LLVM package's LLVMWindowsManifest
   target links. The package exports that target with libxml2 in its link
   interface but does not ship libxml2 itself, and lld's COFF driver, which the
-  helper links, depends on it. Exports CMAKE_PREFIX_PATH for the helper build.
+  helper links, depends on it. The install tree is written to
+  $RUNNER_TEMP\libxml2 for the caller to upload as an artifact. Every phase is
+  bounded and logged, so a wedged download, extraction or CMake step fails in
+  minutes instead of spending the calling job's minutes.
 runs:
   using: composite
   steps:
@@ -11,84 +14,109 @@ runs:
       shell: pwsh
       run: |
         $ErrorActionPreference = "Stop"
-        # 2.11.9, not the 2.9 line: the 2.9 release tarballs leave out
-        # include/libxml/xmlwin32version.h.in, which their CMakeLists still
-        # configures on MSVC, so that source cannot configure there. 2.11.9
-        # configures with the VS generator and declares the data symbols the
-        # manifest merger reads (xmlFree, xmlMalloc, xmlRealloc).
-        $archive = "$env:RUNNER_TEMP\libxml2-2.11.9.tar.xz"
+
+        # Runs one phase with its own deadline. A phase that overruns is killed
+        # with its children (CMake's MSBuild), so the caller learns which phase
+        # stalled instead of watching a silent step until the job's timeout.
+        function Invoke-Capped {
+          param(
+            [Parameter(Mandatory)][string] $Phase,
+            [Parameter(Mandatory)][string] $File,
+            [string[]] $Arguments = @(),
+            [Parameter(Mandatory)][int] $TimeoutSeconds
+          )
+          Write-Host "libxml2: $Phase"
+          $started = [Diagnostics.Stopwatch]::StartNew()
+          $info = New-Object System.Diagnostics.ProcessStartInfo
+          $info.FileName = $File
+          $info.Arguments = (($Arguments | ForEach-Object {
+            if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ }
+          }) -join ' ')
+          $info.UseShellExecute = $false
+          $process = [System.Diagnostics.Process]::Start($info)
+          if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            Write-Host "libxml2: $Phase did not finish within $TimeoutSeconds seconds; stopping it"
+            & taskkill.exe /PID $process.Id /T /F | Out-Null
+            throw "libxml2: $Phase timed out after $TimeoutSeconds seconds"
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "libxml2: $Phase exited $($process.ExitCode)"
+          }
+          Write-Host "libxml2: $Phase done in $([int]$started.Elapsed.TotalSeconds)s"
+        }
+
+        # 2.9.14 rather than 2.9.12: 2.9.12's CMakeLists writes
+        # xmlwin32version.h from a template the release tarball does not ship,
+        # so its CMake build cannot configure with MSVC at all.
+        $name = "libxml2-2.9.14.tar.xz"
+        $archive = "$env:RUNNER_TEMP\$name"
         if (-not (Test-Path $archive)) {
-          curl.exe -fL --retry 4 --retry-delay 30 -o $archive https://download.gnome.org/sources/libxml2/2.11/libxml2-2.11.9.tar.xz
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Invoke-Capped -Phase "download $name" -File "curl.exe" -TimeoutSeconds 300 `
+            -Arguments @("-fL", "--retry", "4", "--retry-delay", "30", "-o", $archive,
+              "https://download.gnome.org/sources/libxml2/2.9/$name")
         }
         # Checked against scripts/toolchain.sha256 before anything unpacks it.
-        bash scripts/verify-toolchain.sh $archive libxml2-2.11.9.tar.xz
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        # Two-stage 7-Zip, as release-toolchain and the zig action unpack their
-        # archives. tar.exe timed out materializing an LLVM tree on this image
-        # before (2a3a44c3ec), and this step repeated it: both runs sat silent
-        # until the job hit its timeout.
+        Invoke-Capped -Phase "verify $name" -File (Get-Command bash).Source -TimeoutSeconds 120 `
+          -Arguments @("scripts/verify-toolchain.sh", $archive, $name)
+        # tar.exe stalls on xz archives on the runner image (ci.yml's LLVM
+        # install unpacks its archive with 7-Zip for the same reason); 7-Zip
+        # unpacks the xz stage and then the tar in seconds.
         $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe"
         if (-not (Test-Path $sevenZip)) {
           choco install 7zip --no-progress -y
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $sevenZip)) {
+            throw "libxml2: 7-Zip is unavailable"
+          }
         }
-        if (-not (Test-Path $sevenZip)) { throw "7-Zip is unavailable" }
-        $expanded = "$env:RUNNER_TEMP\libxml2-expanded"
-        Remove-Item -Recurse -Force $expanded -ErrorAction SilentlyContinue
-        & $sevenZip x -y "-o$expanded" $archive
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & $sevenZip x -y "-o$expanded" "$expanded\libxml2-2.11.9.tar"
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $source = "$expanded\libxml2-2.11.9"
-        if (-not (Test-Path (Join-Path $source "CMakeLists.txt"))) {
-          throw "$archive did not expand to $source"
-        }
+        Invoke-Capped -Phase "unpack $name" -File $sevenZip -TimeoutSeconds 120 `
+          -Arguments @("x", "-y", "-o$env:RUNNER_TEMP", $archive)
+        Invoke-Capped -Phase "extract the source" -File $sevenZip -TimeoutSeconds 120 `
+          -Arguments @("x", "-y", "-o$env:RUNNER_TEMP", "$env:RUNNER_TEMP\libxml2-2.9.14.tar")
+
+        $source = "$env:RUNNER_TEMP\libxml2-2.9.14"
         $build = "$env:RUNNER_TEMP\libxml2-build"
         $prefix = "$env:RUNNER_TEMP\libxml2"
-        # The options LLVM's Windows build passes, so the static library keeps
-        # the tree, saving and thread support the manifest merger calls. The
-        # install prefix is quoted: PowerShell passes an argument that starts
-        # with a dash literally, so $prefix would reach CMake unexpanded.
-        # CMAKE_MSVC_RUNTIME_LIBRARY is one of them. LLVM's Windows release
-        # script builds its libxml2, zlib and zstd with MultiThreaded, and
-        # LLVM_ENABLE_RPMALLOC makes LLVM itself use that static runtime, which
-        # its LLVMConfig.cmake also sets for the helper. CMake's default here is
-        # the DLL runtime, so a libxml2 built without this line references the
-        # UCRT through __imp_ symbols that the helper's static link cannot
-        # resolve (LNK2019 on __imp_fopen, __imp__stat64i32 and others).
-        cmake -S $source -B $build -A x64 `
-          -DBUILD_SHARED_LIBS=OFF `
-          -DLIBXML2_WITH_C14N=OFF -DLIBXML2_WITH_CATALOG=OFF `
-          -DLIBXML2_WITH_DEBUG=OFF `
-          -DLIBXML2_WITH_FTP=OFF -DLIBXML2_WITH_HTML=OFF `
-          -DLIBXML2_WITH_HTTP=OFF -DLIBXML2_WITH_ICONV=OFF `
-          -DLIBXML2_WITH_ICU=OFF -DLIBXML2_WITH_ISO8859X=OFF `
-          -DLIBXML2_WITH_LEGACY=OFF -DLIBXML2_WITH_LZMA=OFF `
-          -DLIBXML2_WITH_MEM_DEBUG=OFF -DLIBXML2_WITH_MODULES=OFF `
-          -DLIBXML2_WITH_OUTPUT=ON -DLIBXML2_WITH_PATTERN=OFF `
-          -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_PUSH=OFF `
-          -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_READER=OFF `
-          -DLIBXML2_WITH_REGEXPS=OFF `
-          -DLIBXML2_WITH_SAX1=ON -DLIBXML2_WITH_SCHEMAS=OFF `
-          -DLIBXML2_WITH_SCHEMATRON=OFF -DLIBXML2_WITH_TESTS=OFF `
-          -DLIBXML2_WITH_THREADS=ON -DLIBXML2_WITH_THREAD_ALLOC=OFF `
-          -DLIBXML2_WITH_TREE=ON -DLIBXML2_WITH_VALID=OFF `
-          -DLIBXML2_WITH_WRITER=OFF -DLIBXML2_WITH_XINCLUDE=OFF `
-          -DLIBXML2_WITH_XPATH=OFF -DLIBXML2_WITH_XPTR=OFF `
-          -DLIBXML2_WITH_ZLIB=OFF `
-          -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+        # The same options the LLVM release build uses, so the headers and
+        # symbols LLVMWindowsManifest was compiled against are all present.
+        #
+        # The runtime library must match the one the helper links. LLVM's
+        # Windows archive is a static-CRT build, so the helper links libucrt;
+        # a libxml2 built with CMake's MultiThreadedDLL default leaves its
+        # objects importing __imp_fopen and the rest of the dynamic CRT, which
+        # that link cannot resolve. libxml2 2.9.14 requires CMake 3.15, so
+        # CMP0091 is new and the property is honored.
+        $configure = @(
+          "-S", $source, "-B", $build, "-A", "x64",
+          "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
+          "-DBUILD_SHARED_LIBS=OFF",
+          "-DLIBXML2_WITH_C14N=OFF", "-DLIBXML2_WITH_CATALOG=OFF",
+          "-DLIBXML2_WITH_DEBUG=OFF", "-DLIBXML2_WITH_DOCB=OFF",
+          "-DLIBXML2_WITH_FTP=OFF", "-DLIBXML2_WITH_HTML=OFF",
+          "-DLIBXML2_WITH_HTTP=OFF", "-DLIBXML2_WITH_ICONV=OFF",
+          "-DLIBXML2_WITH_ICU=OFF", "-DLIBXML2_WITH_ISO8859X=OFF",
+          "-DLIBXML2_WITH_LEGACY=OFF", "-DLIBXML2_WITH_LZMA=OFF",
+          "-DLIBXML2_WITH_MEM_DEBUG=OFF", "-DLIBXML2_WITH_MODULES=OFF",
+          "-DLIBXML2_WITH_OUTPUT=ON", "-DLIBXML2_WITH_PATTERN=OFF",
+          "-DLIBXML2_WITH_PROGRAMS=OFF", "-DLIBXML2_WITH_PUSH=OFF",
+          "-DLIBXML2_WITH_PYTHON=OFF", "-DLIBXML2_WITH_READER=OFF",
+          "-DLIBXML2_WITH_REGEXPS=OFF", "-DLIBXML2_WITH_RUN_DEBUG=OFF",
+          "-DLIBXML2_WITH_SAX1=ON", "-DLIBXML2_WITH_SCHEMAS=OFF",
+          "-DLIBXML2_WITH_SCHEMATRON=OFF", "-DLIBXML2_WITH_TESTS=OFF",
+          "-DLIBXML2_WITH_THREADS=ON", "-DLIBXML2_WITH_THREAD_ALLOC=OFF",
+          "-DLIBXML2_WITH_TREE=ON", "-DLIBXML2_WITH_VALID=OFF",
+          "-DLIBXML2_WITH_WRITER=OFF", "-DLIBXML2_WITH_XINCLUDE=OFF",
+          "-DLIBXML2_WITH_XPATH=OFF", "-DLIBXML2_WITH_XPTR=OFF",
+          "-DLIBXML2_WITH_ZLIB=OFF",
           "-DCMAKE_INSTALL_PREFIX=$prefix"
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        cmake --build $build --config Release --parallel 4 --target install
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        )
+        $cmake = (Get-Command cmake).Source
+        Invoke-Capped -Phase "configure" -File $cmake -Arguments $configure -TimeoutSeconds 600
+        Invoke-Capped -Phase "build" -File $cmake -TimeoutSeconds 1200 `
+          -Arguments @("--build", $build, "--config", "Release", "--target", "install")
+
         $config = Get-ChildItem (Join-Path $prefix "lib\cmake") -Recurse -Filter libxml2-config.cmake |
           Select-Object -First 1
-        if (-not $config) { throw "libxml2 did not install its CMake package" }
-        # The static Release build installs libxml2s.lib: PREFIX lib, OUTPUT_NAME
-        # xml2 and the Release postfix s. The helper's link fails without it.
-        $library = Get-ChildItem (Join-Path $prefix "lib") -Filter "libxml2*.lib" |
-          Select-Object -First 1
-        if (-not $library) { throw "libxml2 installed no static library" }
+        if (-not $config) { throw "libxml2: the install tree has no libxml2-config.cmake" }
+        Write-Host "libxml2: installed $prefix"
         "CMAKE_PREFIX_PATH=$($prefix -replace '\\', '/')" |
           Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

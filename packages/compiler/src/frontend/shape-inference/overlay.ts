@@ -145,6 +145,67 @@ export function overlayAnnotationIds(text: string): number[] {
   return ids;
 }
 
+/** The typedefs with an `any` inside, directly or through another typedef,
+ * kept as each typedef's field types are registered. A typedef that names
+ * another one still being built (a record that contains itself, directly or
+ * through another record) is recorded as its dependent, and learns the `any`
+ * when that typedef registers. Each typedef joins the set once and each
+ * reference is followed once over the whole plan, so a query tests only the
+ * typedefs its own type names. Only field types are registered: a property
+ * named `any` is a name, not an `any` type. */
+export class TypedefAnyIndex {
+  private readonly withAny = new Set<string>();
+  private readonly dependents = new Map<string, string[]>();
+  /** Typedef names and references visited, for operation-count tests. */
+  steps = 0;
+
+  register(name: string, fieldTypes: readonly string[]): void {
+    let found = false;
+    for (const t of fieldTypes) {
+      if (/\bany\b/.test(t)) found = true;
+      for (const m of t.matchAll(/__shape_\d+/g)) {
+        const ref = m[0]!;
+        this.steps++;
+        if (this.withAny.has(ref)) found = true;
+        else {
+          let l = this.dependents.get(ref);
+          if (l === undefined) this.dependents.set(ref, (l = []));
+          l.push(name);
+        }
+      }
+    }
+    if (found) this.mark(name);
+  }
+
+  /** Whether a printed type names `any` or a typedef with one inside. */
+  contains(type: string): boolean {
+    if (/\bany\b/.test(type)) return true;
+    for (const m of type.matchAll(/__shape_\d+/g)) {
+      this.steps++;
+      if (this.withAny.has(m[0]!)) return true;
+    }
+    return false;
+  }
+
+  private mark(name: string): void {
+    if (this.withAny.has(name)) return;
+    this.withAny.add(name);
+    const pending = [name];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      const l = this.dependents.get(current);
+      if (l === undefined) continue;
+      this.dependents.delete(current);
+      for (const dependent of l) {
+        this.steps++;
+        if (this.withAny.has(dependent)) continue;
+        this.withAny.add(dependent);
+        pending.push(dependent);
+      }
+    }
+  }
+}
+
 export function planShapeOverlay(
   analysis: ShapeAnalysis,
   verdicts: readonly SiteVerdict[],
@@ -340,9 +401,8 @@ export function planShapeOverlay(
       return t;
     };
     // Typedefs with an `any` inside, directly or through another typedef.
-    const anyTypedefs = new Set<string>();
-    const containsAny = (t: string): boolean =>
-      /\bany\b/.test(t) || [...t.matchAll(/__shape_\d+/g)].some((m) => anyTypedefs.has(m[0]));
+    const anyTypedefs = new TypedefAnyIndex();
+    const containsAny = (t: string): boolean => anyTypedefs.contains(t);
     const typeOfValues = (
       atoms: ReadonlySet<Atom>,
       inner: boolean,
@@ -460,16 +520,19 @@ export function planShapeOverlay(
       const name = `__shape_${typedefs.size}`;
       typedefs.set(keySet, name);
       const { keys, optional } = siteKeys.get(site)!;
-      const parts = keys.map((k) => {
+      const types = keys.map((k) => {
         const atoms = new Set<Atom>();
         for (const other of sitesByKeys.get(keySet) ?? [site]) {
           const id = analysis.fields.get(other)?.get(k);
           if (id !== undefined) for (const a of analysis.nodes[id]!.atoms) atoms.add(a);
         }
-        const t = typeOf(atoms, true, depth + 1);
-        return `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k)}${optional.has(k) ? "?" : ""}: ${t ?? "any"}`;
+        return typeOf(atoms, true, depth + 1) ?? "any";
       });
-      if (parts.some(containsAny)) anyTypedefs.add(name);
+      anyTypedefs.register(name, types);
+      const parts = keys.map(
+        (k, i) =>
+          `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k)}${optional.has(k) ? "?" : ""}: ${types[i]!}`,
+      );
       typedefText.push(`/** @typedef {{${parts.join(", ")}}} ${name} ${MARK} */`);
       return name;
     };
@@ -499,16 +562,19 @@ export function planShapeOverlay(
       if (existing !== undefined) return existing;
       const name = `__shape_${typedefs.size}`;
       typedefs.set(keySet, name);
-      const parts = keys.map((k) => {
+      const types = keys.map((k) => {
         const atoms = new Set<Atom>();
         for (const site of all) {
           const id = analysis.fields.get(site)?.get(k);
           if (id !== undefined) for (const a of analysis.nodes[id]!.atoms) atoms.add(a);
         }
-        const t = typeOf(atoms, true, depth + 1);
-        return `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k)}${optional.has(k) ? "?" : ""}: ${t ?? "any"}`;
+        return typeOf(atoms, true, depth + 1) ?? "any";
       });
-      if (parts.some(containsAny)) anyTypedefs.add(name);
+      anyTypedefs.register(name, types);
+      const parts = keys.map(
+        (k, i) =>
+          `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k)}${optional.has(k) ? "?" : ""}: ${types[i]!}`,
+      );
       typedefText.push(`/** @typedef {{${parts.join(", ")}}} ${name} ${MARK} */`);
       return name;
     };

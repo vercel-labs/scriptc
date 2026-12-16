@@ -3,6 +3,8 @@
 #ifndef SCR_NET_H
 #define SCR_NET_H
 
+#include <ctype.h>
+
 #include "scr_bytes.h"
 
 /* ── node:net (scr_net.c — compiled and linked ONLY when the program
@@ -508,6 +510,84 @@ void scr_net_sock_set_timeout_cb(ScrNetSocket *s, double ms, ScrClosure *cb /*mo
 double scr_net_is_ip(const ScrDyn *input);
 bool scr_net_is_ipv4(const ScrDyn *input);
 bool scr_net_is_ipv6(const ScrDyn *input);
+/* net.isIP's own text tests, as Node's IPv4Reg and IPv6Reg match: dotted
+ * decimal without leading zeros, and the RFC 4291 text forms (one "::"
+ * standing for at least one group, an IPv4 tail as two groups) with an
+ * optional nonempty %zone of [0-9a-zA-Z-.:]. The zone is validated separately
+ * from the address it follows, so a scoped literal keeps its zone. Inline
+ * here so a unit that needs the test without scr_net.c's link (the dgram
+ * unit's dns literal checks) shares this one definition. */
+static inline bool scr_net_ipv4_text(const char *p, size_t n) {
+  size_t i = 0;
+  for (int part = 0; part < 4; part++) {
+    if (part > 0) {
+      if (i >= n || p[i] != '.') return false;
+      i++;
+    }
+    size_t start = i;
+    int value = 0;
+    while (i < n && p[i] >= '0' && p[i] <= '9' && i - start < 3) value = value * 10 + (p[i++] - '0');
+    size_t digits = i - start;
+    if (digits == 0 || (digits > 1 && p[start] == '0') || value > 255) return false;
+  }
+  return i == n;
+}
+
+static inline bool scr_net_ipv6_text(const char *p, size_t n) {
+  /* an optional zone: '%' and at least one of [0-9a-zA-Z-.:] */
+  for (size_t i = 0; i < n; i++) {
+    if (p[i] != '%') continue;
+    if (i + 1 == n) return false;
+    for (size_t j = i + 1; j < n; j++) {
+      char c = p[j];
+      if (!(isalnum((unsigned char)c) || c == '-' || c == '.' || c == ':')) return false;
+    }
+    n = i;
+    break;
+  }
+  int groups = 0;
+  bool compressed = false;
+  size_t i = 0;
+  if (n >= 2 && p[0] == ':' && p[1] == ':') {
+    compressed = true;
+    i = 2;
+    if (i == n) return true;
+  } else if (n >= 1 && p[0] == ':') {
+    return false;
+  }
+  while (i < n) {
+    size_t start = i;
+    while (i < n && isxdigit((unsigned char)p[i]) && i - start < 5) i++;
+    size_t digits = i - start;
+    if (i < n && p[i] == '.') {
+      /* the IPv4 tail ends the address */
+      if (!scr_net_ipv4_text(p + start, n - start)) return false;
+      groups += 2;
+      i = n;
+      break;
+    }
+    if (digits == 0 || digits > 4) return false;
+    groups++;
+    if (i == n) break;
+    if (p[i] != ':') return false;
+    i++;
+    if (i < n && p[i] == ':') {
+      if (compressed) return false;
+      compressed = true;
+      i++;
+      if (i == n) break;
+    } else if (i == n) {
+      return false; /* a single trailing ':' */
+    }
+  }
+  return compressed ? groups <= 7 : groups == 8;
+}
+
+/* 4 for an IPv4 literal, 6 for an IPv6 one, 0 otherwise. */
+static inline double scr_net_ip_text_family(const char *text, size_t len) {
+  return scr_net_ipv4_text(text, len) ? 4 : scr_net_ipv6_text(text, len) ? 6 : 0;
+}
+
 bool scr_net_sock_encrypted(ScrNetSocket *s); /* true = TLS transport (false maps to the undefined arm) */
 void scr_net_sock_pipe(ScrNetSocket *src, ScrNetSocket *dst);
 void scr_net_sock_on_data(ScrNetSocket *s, ScrClosure *cb /*moves*/, ScrNetDataFn fn, bool once);

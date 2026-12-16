@@ -136,30 +136,39 @@ describe.runIf(helper !== null)("the helper's in-process lld", () => {
     if (flavor !== "coff") expect(stdout).toContain("22.1.8");
   });
 
-  test("serves two links on one connection", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "scriptc-helper-link-"));
-    dirs.push(dir);
-    const socket = join(dir, "server.sock");
-    const server = spawn(helper!, ["serve", "--socket", socket, "--idle-exit", "60"], {
-      stdio: "ignore",
-    });
-    children.push(server);
-    for (let attempt = 0; attempt < 200 && !existsSync(socket); attempt++)
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    const client = openServer(socket);
-    try {
-      const first = await client.run(dir, ["link", flavor, "--", ...versionArgs]);
-      expect(first.status).toBe(0);
-      const second = await client.run(dir, ["link", flavor, "--", ...versionArgs]);
-      expect(second.status).toBe(0);
-      expect(second.stdout).toBe(first.stdout);
-      const version = await client.run(dir, ["version", "--format=json"]);
-      expect(version.status).toBe(0);
-      expect((JSON.parse(version.stdout) as { features: string[] }).features).toContain("lld-link");
-    } finally {
-      client.close();
-    }
-  }, 30_000);
+  // The helper's server speaks over a Unix socket. On Windows a helper built
+  // for this tree reports unsupported_platform there by design, and the
+  // compiler uses one-shot links, so the socket is never created.
+  test.runIf(process.platform !== "win32")(
+    "serves two links on one connection",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "scriptc-helper-link-"));
+      dirs.push(dir);
+      const socket = join(dir, "server.sock");
+      const server = spawn(helper!, ["serve", "--socket", socket, "--idle-exit", "60"], {
+        stdio: "ignore",
+      });
+      children.push(server);
+      for (let attempt = 0; attempt < 200 && !existsSync(socket); attempt++)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      const client = openServer(socket);
+      try {
+        const first = await client.run(dir, ["link", flavor, "--", ...versionArgs]);
+        expect(first.status).toBe(0);
+        const second = await client.run(dir, ["link", flavor, "--", ...versionArgs]);
+        expect(second.status).toBe(0);
+        expect(second.stdout).toBe(first.stdout);
+        const version = await client.run(dir, ["version", "--format=json"]);
+        expect(version.status).toBe(0);
+        expect((JSON.parse(version.stdout) as { features: string[] }).features).toContain(
+          "lld-link",
+        );
+      } finally {
+        client.close();
+      }
+    },
+    30_000,
+  );
 
   test.runIf(process.platform !== "darwin")(
     "refuses a link flavor this helper does not carry",

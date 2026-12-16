@@ -7,21 +7,35 @@ description: >-
 runs:
   using: composite
   steps:
+    # The archive is checked against its pinned digest (scripts/toolchain.sha256) before anything unpacks it.
+    - name: Download pinned libxml2
+      shell: bash
+      run: |
+        archive="$RUNNER_TEMP/libxml2-2.9.12.tar.xz"
+        curl -fL --retry 4 --retry-delay 30 -o "$archive" https://download.gnome.org/sources/libxml2/2.9/libxml2-2.9.12.tar.xz
+        sh scripts/verify-toolchain.sh "$archive" libxml2-2.9.12.tar.xz
     - name: Build static libxml2 (Windows)
       shell: pwsh
       run: |
+        # windows-2022 already provides CMake, VS 2022, and 7-Zip. Windows
+        # tar.exe does not return when it expands a .tar.xz on this runner, so
+        # the archive expands in two 7-Zip passes, as the LLVM archives do.
         $ErrorActionPreference = "Stop"
         $archive = "$env:RUNNER_TEMP\libxml2-2.9.12.tar.xz"
-        if (-not (Test-Path $archive)) {
-          curl.exe -fL --retry 4 --retry-delay 30 -o $archive https://download.gnome.org/sources/libxml2/2.9/libxml2-2.9.12.tar.xz
+        $expanded = "$env:RUNNER_TEMP\libxml2-expanded"
+        $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe"
+        if (-not (Test-Path $sevenZip)) {
+          choco install 7zip --no-progress -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
-        # Checked against scripts/toolchain.sha256 before anything unpacks it.
-        bash scripts/verify-toolchain.sh $archive libxml2-2.9.12.tar.xz
+        if (-not (Test-Path $sevenZip)) { throw "7-Zip is unavailable" }
+        Remove-Item -Recurse -Force $expanded -ErrorAction SilentlyContinue
+        & $sevenZip x -y "-o$expanded" $archive
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        tar.exe -xJf $archive -C $env:RUNNER_TEMP
+        & $sevenZip x -y "-o$expanded" "$expanded\libxml2-2.9.12.tar"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $source = "$env:RUNNER_TEMP\libxml2-2.9.12"
+        $source = "$expanded\libxml2-2.9.12"
+        if (-not (Test-Path $source)) { throw "$archive has no libxml2-2.9.12 directory" }
         $build = "$env:RUNNER_TEMP\libxml2-build"
         $prefix = "$env:RUNNER_TEMP\libxml2"
         # The same options the LLVM release build uses, so the headers and

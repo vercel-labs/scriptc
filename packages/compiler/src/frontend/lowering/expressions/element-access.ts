@@ -12,6 +12,7 @@ import {
   undefinedTypedArrayKeyFence,
 } from "../undefined-index.js";
 import { callableBox, isCallableTableValue } from "../callable-properties.js";
+import { boxesLive, lenientCastStorageOf } from "../dyn-cast-bindings.js";
 import { type Lowerer, jsFuncNameOf, neverTaintedJsType } from "../lowerer.js";
 import { convertingUseOf } from "../lower-exprs.js";
 import {
@@ -168,7 +169,7 @@ import {
   lowerIndexedUnionWrite,
 } from "../indexed-unions.js";
 import { lowerBufferPrototypeMember } from "../containers/bytes.js";
-import { refuseDefinedEnvWrite } from "../builtins/environment.js";
+import { refuseDefinedEnvKey, refuseDefinedEnvWrite } from "../builtins/environment.js";
 import { nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
 
 /** The per-arm answer for a presence probe of an element read through an
@@ -447,6 +448,64 @@ function computedConstructorKeyedRead(
 }
 
 export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpression): IrExpr {
+  // A member read through a binding a cast-erased dynamic value initialized
+  // reads the typed record when the fit probe built it, and the dynamic
+  // value's own member otherwise (dyn-cast-bindings.ts).
+  if (expr.questionDotToken === undefined) {
+    const storage = lenientCastStorageOf(lowerer, expr.expression);
+    const target = storage?.record?.type;
+    const name = lowerer.foldedStringKeyOf(expr.argumentExpression);
+    const field =
+      target?.kind === "record" && name !== null
+        ? lowerer.shapes.get(target.shapeId)?.fields.find((f) => f.name === name)
+        : undefined;
+    if (
+      storage !== null &&
+      storage.record !== null &&
+      storage.fits !== null &&
+      target?.kind === "record" &&
+      name !== null &&
+      field !== undefined
+    ) {
+      const loc = locOf(expr);
+      const typed: IrExpr = {
+        kind: "recordGet",
+        obj: { kind: "varRef", localId: storage.record.id, type: target, loc },
+        shapeId: target.shapeId,
+        field: name,
+        type: field.type,
+        loc,
+      };
+      return {
+        kind: "ternary",
+        cond: { kind: "varRef", localId: storage.fits.id, type: BOOL, loc },
+        then: {
+          kind: "dynFrom",
+          value: typed,
+          ...(boxesLive(field.type) ? { liveRef: true as const } : {}),
+          type: DYN,
+          loc,
+        },
+        else_: {
+          kind: "dynKeyGet",
+          key: { kind: "strLit", value: name, type: STRING, loc: locOf(expr.argumentExpression) },
+          value: { kind: "varRef", localId: storage.source.id, type: DYN, loc },
+          type: DYN,
+          loc,
+        },
+        type: DYN,
+        loc,
+      };
+    }
+    if (storage !== null && name !== null)
+      return {
+        kind: "dynKeyGet",
+        key: { kind: "strLit", value: name, type: STRING, loc: locOf(expr.argumentExpression) },
+        value: { kind: "varRef", localId: storage.source.id, type: DYN, loc: locOf(expr) },
+        type: DYN,
+        loc: locOf(expr),
+      };
+  }
   // The bracket spelling of the mutableBuffers fact (`b["transfer"]()`,
   // buffers.ts, t262-dc §2.4).
   if (isJsSourceFile(ts.getSourceFileOfNode(expr))) {
@@ -3472,6 +3531,7 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
       heldEnvValueType(lowerer, target.expression) !== null)
   ) {
     const loc = locOf(expr);
+    refuseDefinedEnvKey(lowerer, target.argumentExpression, target);
     // Node's env proxy ToStrings the key and the value (a Symbol on
     // either side throws); string keys and values keep the fast setenv.
     if (envKeyIsString(lowerer, target.argumentExpression)) {

@@ -175,9 +175,30 @@ for (let i = -1; i < 2; i++) {
   expect(body(rare, "one")).not.toMatch(/invoke double @sc_b?f_[^(]*leaf/);
 });
 
-test("without the option, and off Linux, emission keeps the pending-flag ABI", async () => {
+test("macOS executables keep the pending-flag ABI by default and unwind under rareExceptions", async () => {
   const mod = await moduleFor(SOURCE);
-  for (const options of [{}, { targetTriple: "arm64-apple-macosx14.0.0", unwindAbi: true }]) {
+  for (const targetTriple of ["arm64-apple-macosx14.0.0", "x86_64-apple-macosx14.0.0"]) {
+    const common = emitLlvmModule(mod, { targetTriple, unwindAbi: true });
+    expect(common).not.toContain("invoke ");
+    expect(common).not.toContain("@scr_unwind_raise");
+    expect(common).not.toContain("personality");
+
+    const rare = emitLlvmModule(mod, { targetTriple, unwindAbi: true, rareExceptions: true });
+    expect(body(rare, "first")).toContain("call void @scr_unwind_raise()");
+    expect(body(rare, "second")).toMatch(/= invoke double @sc_b?f_[^(]*first/);
+    expect(body(rare, "outer")).toContain("personality ptr @__gcc_personality_v0");
+    expect(rare).toContain("declare void @scr_unwind_raise() cold");
+  }
+});
+
+test("without the option, and off Linux/macOS, emission keeps the pending-flag ABI", async () => {
+  const mod = await moduleFor(SOURCE);
+  for (const options of [
+    {},
+    { targetTriple: "x86_64-pc-windows-msvc", unwindAbi: true, rareExceptions: true },
+    { targetTriple: "arm64-apple-ios15.0.0", unwindAbi: true, rareExceptions: true },
+    { targetTriple: "aarch64-unknown-linux-android26", unwindAbi: true, rareExceptions: true },
+  ]) {
     const ir = emitLlvmModule(mod, options);
     expect(ir).not.toContain("invoke ");
     expect(ir).not.toContain("@scr_unwind_raise");

@@ -91,6 +91,10 @@ export interface RuntimePackManifest {
   format: typeof RUNTIME_PACK_FORMAT;
   package: string;
   version: string;
+  /** The tree the pack was built from, recorded by the pack builder. The
+   * compiler cites it when the pack cannot serve a feature the program
+   * needs (SC3002), so a stale pack reads as one instead of as a bug. */
+  built_from?: { commit: string; date: string; dirty: boolean };
   target: {
     name: NativeTargetSpec["name"];
     llvm_triple: NativeTargetSpec["llvmTriple"];
@@ -134,6 +138,9 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   youngNursery: boolean;
   eventTarget: boolean;
   wasm: boolean;
+  /** The WebAssembly stack-switching build of scr_wasm.c: a program that
+   * uses WebAssembly.Suspending, WebAssembly.promising or SuspendError. */
+  wasmJspi: boolean;
   dynTier: boolean;
   streamDyn: boolean;
   handleProps: boolean;
@@ -149,6 +156,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   typeOrigins: boolean;
   conversionTrace: boolean;
   dynForAwait: boolean;
+  dynArrayIter: boolean;
   dynCollections: boolean;
   dynIntegrityQueries: boolean;
   reflectProtoTarget: boolean;
@@ -158,6 +166,8 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   genBind: boolean;
   genReceiver: boolean;
   recordSourceGet: boolean;
+  tracebacks: boolean;
+  floatDigits: boolean;
   arrJoinStr: boolean;
   eventsOnceSignal: boolean;
   mime: boolean;
@@ -195,6 +205,9 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   computedRequire: boolean;
   warningReplace: boolean;
   promiseRejectDyn: boolean;
+  /** The uncaught-exception path needs no checked-dynamic support (plain
+   * build of scr_exception.c). */
+  plainErrorHandling?: boolean;
   /** The JavaScript object model build (t262-da §J): the runtime code every
    * feature reached only from JavaScript sources shares, the
    * SCR_JS_OBJECT_MODEL build of the units those features touch. Implies
@@ -273,6 +286,17 @@ function validPredicate(value: unknown): value is RuntimePredicate {
         Array.isArray(item[key]) &&
         (item[key] as unknown[]).every((feature) => typeof feature === "string"),
     )
+  );
+}
+
+function validBuiltFrom(value: unknown): boolean {
+  const item = object(value);
+  return (
+    item !== null &&
+    typeof item.commit === "string" &&
+    item.commit.length > 0 &&
+    typeof item.date === "string" &&
+    typeof item.dirty === "boolean"
   );
 }
 
@@ -372,6 +396,7 @@ export function parseRuntimePackManifest(value: unknown): RuntimePackManifest {
     manifest.format !== RUNTIME_PACK_FORMAT ||
     typeof manifest.package !== "string" ||
     typeof manifest.version !== "string" ||
+    (manifest.built_from !== undefined && !validBuiltFrom(manifest.built_from)) ||
     !isRuntimePackTarget(target) ||
     abi?.version !== RUNTIME_ABI_VERSION ||
     abi.marker !== RUNTIME_ABI_MARKER ||
@@ -482,9 +507,17 @@ export function effectiveRuntimeFeatures(
     youngNursery: features.youngNursery === true,
     eventTarget: features.eventTarget === true,
     wasm: features.wasm === true,
+    wasmJspi: features.wasmJspi === true,
     // The JavaScript object model build's code is the dynamic tier's, so a
     // program with it links the dynamic-tier units too.
     dynTier: features.dynTier === true || jsObjectModel,
+    // scr_json.c's object model build (and scr_dyn_handle_props.c) reads a
+    // descriptor's inherited members through scr_dyn_inherited_read, which
+    // scr_dyn_invoke.c defines. A program can reach the object model through
+    // a JavaScript-only fact (a mutable buffer, a BigInt view, a handle's own
+    // properties) with no dyn feature of its own, so the object model links
+    // the dyn-invoke unit whichever fact named it.
+    dynInvoke: features.dynInvoke === true || jsObjectModel,
     streamDyn: features.streamDyn === true,
     handleProps: features.handleProps === true,
     childLifecycle: features.childLifecycle === true,
@@ -499,6 +532,7 @@ export function effectiveRuntimeFeatures(
     typeOrigins: features.typeOrigins === true,
     conversionTrace: features.conversionTrace === true,
     dynForAwait: features.dynForAwait === true,
+    dynArrayIter: features.dynArrayIter === true,
     dynCollections: features.dynCollections === true,
     dynIntegrityQueries: features.dynIntegrityQueries === true,
     reflectProtoTarget: features.reflectProtoTarget === true,
@@ -508,10 +542,13 @@ export function effectiveRuntimeFeatures(
     genBind: features.genBind === true,
     genReceiver: features.genReceiver === true,
     recordSourceGet: features.recordSourceGet === true,
+    tracebacks: features.tracebacks === true,
+    floatDigits: features.floatDigits === true,
     arrJoinStr: features.arrJoinStr === true,
     eventsOnceSignal: features.eventsOnceSignal === true,
     mime: features.mime === true,
     sqlite: features.sqlite === true,
+    napi: features.napi === true,
     largePages: features.largePages === true,
     webStreams: features.webStreams === true,
     webBodies: features.webBodies === true,
@@ -532,6 +569,7 @@ export function effectiveRuntimeFeatures(
     computedRequire: features.computedRequire === true,
     warningReplace: features.warningReplace === true,
     promiseRejectDyn: features.promiseRejectDyn === true,
+    plainErrorHandling: features.plainErrorHandling === true,
     jsObjectModel,
     mutableBuffers: features.mutableBuffers === true,
     bigintBytes: features.bigintBytes === true,
@@ -743,12 +781,20 @@ export function selectRuntimePackArtifacts(
   if (
     features.intl === true &&
     !selectedFlavor.runtime_units.some((unit) => unit.source === "scr_intl.c")
-  )
+  ) {
+    const provenance = manifest.built_from;
+    const built =
+      provenance === undefined
+        ? "built from an unrecorded revision"
+        : provenance.date.length > 0
+          ? `built from ${provenance.commit} on ${provenance.date}${provenance.dirty ? " (with uncommitted changes)" : ""}`
+          : `built from ${provenance.commit}${provenance.dirty ? " (with uncommitted changes)" : ""}`;
     throw new RuntimePackError(
-      `the ${manifest.target.name} runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu, macos-arm64 and macos-x64 runtime packs (@scriptc/runtime-linux-x64-gnu, @scriptc/runtime-darwin-arm64, @scriptc/runtime-darwin-x64) provide Intl`,
+      `the ${manifest.target.name} runtime pack ${built} has no Intl support: it carries no ICU, and only the linux-x64-gnu, macos-arm64 and macos-x64 runtime packs (@scriptc/runtime-linux-x64-gnu, @scriptc/runtime-darwin-arm64, @scriptc/runtime-darwin-x64) provide Intl`,
       "unsupported",
       `Intl needs an ICU the pack can reach: linux-x64-gnu builds it into the pack, and the macOS packs use the one macOS ships with the pack's own data file. Windows' system ICU is an older release than Node's, so Intl there stays a refusal. Intl is reached here through the import graph (possibly a dependency's), not necessarily at this site: build for x86_64-linux-gnu, arm64-apple-macos or x86_64-apple-macos with the matching runtime package, or remove the Intl use from the program's graph. scriptc coverage lists the Intl members a program reaches.`,
     );
+  }
   return {
     features,
     runtime: selectedRuntimeUnits(selectedFlavor, features).map(({ variant }) => variant),

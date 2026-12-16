@@ -9,6 +9,8 @@ It is made from the compiled program, so a program that builds without it does n
 It judges types rather than the path one value takes, so every conversion of an observed pair of record types keeps one object or is reported.
 A conversion of a new value, such as an object literal, a spread, or the result of a function that returns one, is not reported, because nothing else can reach that value.
 The same holds for an array converted to an array of another element type and for a tuple converted to an array.
+An array whose element type is exactly one arm of the destination's union element type is not such a conversion: the cast is erased, so the array and its elements are the same objects under either name, and `===`, `Map`/`Set`/`WeakMap` keys, and writes through either name agree, as in Node.js.
+This holds where the union's values are its arm pointers, such as a union of records, of class instances, or of a record beside `undefined` or `null`; a union the build keeps boxed, such as a library build's, keeps the copy.
 A record that something else can still reach is refused with `SC1090` where it is converted to a class instance and the program writes either type, because the conversion constructs a new instance where Node.js has the one plain object.
 A union value that something else can still reach is refused with `SC2003` under the same condition where one of its members fits several members of the destination union and enters the one its own discriminant names, because that conversion builds a new object where Node.js has one.
 Two conversions are not covered and copy without a report.

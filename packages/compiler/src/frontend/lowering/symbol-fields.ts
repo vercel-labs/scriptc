@@ -310,8 +310,13 @@ export function classSymbolKeyOfSymbol(lowerer: Lowerer, sym: ts.Symbol): ClassS
         decl,
         preceding,
       ) !== null
-    )
+    ) {
+      // A conservative "might be read early" answer is not a fact about the
+      // binding: leave no cached verdict behind, so a later resolution asks
+      // again (the entry set at the top is only the recursion guard).
+      cache.delete(sym);
       return null;
+    }
     const alias = { ...target, sym };
     cache.set(sym, alias);
     return alias;
@@ -362,8 +367,11 @@ export function classSymbolKeyOfSymbol(lowerer: Lowerer, sym: ts.Symbol): ClassS
       decl,
       preceding,
     ) !== null
-  )
+  ) {
+    // Same as the alias path: do not cache a conservative early-use refusal.
+    cache.delete(sym);
     return null;
+  }
   const key = symbolKeyOf(lowerer, sym, registered, description);
   cache.set(sym, key);
   return key;

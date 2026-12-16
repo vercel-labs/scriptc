@@ -7,7 +7,7 @@ import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { analyzeFrameEscapes, type FrameEscapes } from "./frame-escapes.js";
 import { wasmBoundsChecks } from "./wasm-modules.js";
-import { jsImmediates, jsTruthy } from "./jsval.js";
+import { emitJsMovedSelfAdd, jsImmediates, jsTruthy } from "./jsval.js";
 import { JsIcSites } from "../../ir/js-ic.js";
 import type { JsGroup, JsGroupPlan } from "../../ir/js-groups.js";
 import { type ArraySearchKind } from "./array-search.js";
@@ -152,6 +152,8 @@ import {
 } from "../../ir/int32-slots.js";
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
+import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
+import { dropUnusedClassFields } from "../../ir/unused-fields.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
 import { freezeInitOnlyGlobals } from "../../ir/init-only-globals.js";
 import { hoistFinalFieldReads } from "../../ir/field-values.js";
@@ -183,6 +185,7 @@ import {
   findStaticArrayTables,
   type ConstantNumericTable,
 } from "../../ir/constant-tables.js";
+import { findRetargetedElementKeys } from "../../ir/retargeted-arrays.js";
 import {
   allocateFfiCallbackAdapters,
   hasForeignFfiCallback,
@@ -191,6 +194,7 @@ import {
 } from "../ffi-callbacks.js";
 import { computeMayThrow } from "../may-throw.js";
 import { deferClosedInitializers, initializerTrace } from "../lazy-initializers.js";
+import { dropUnusedModuleInitializers } from "../unused-module-inits.js";
 import {
   UNWIND_PERSONALITY,
   UNWIND_RAISE,
@@ -521,6 +525,7 @@ import {
   workerMinFunctions,
 } from "./emit-module.js";
 import { forkedAnalysis } from "./forked-analysis.js";
+import { foldSymbolIdenticalBodyParts } from "./symbol-fold.js";
 import {
   emitLoopCopies,
   emitSpeculativeWrite,
@@ -617,8 +622,17 @@ export interface ForkPrimitives {
 }
 
 export interface LlvmTargetOptions {
+  /** Disable the wrapper fold for a text-only emission. `emitLlvmModule`
+   * (what the emitter tests read bodies from) sets it so a test sees the body
+   * it asked for; every real build folds. */
+  noBodyFold?: boolean;
   /** C ABI target; omitted direct emission uses the host ABI. */
   targetTriple?: string;
+  /** The target's LLVM data layout, which the module header names so a
+   * tool (opt, llc, a disassembler) reads the same integer and pointer
+   * alignments this emission used. Omitted: the header names none, as a
+   * module for the host ABI did before. */
+  dataLayout?: string | undefined;
   /** Linux (glibc and musl) executables: functions reached only by direct
    * calls propagate exceptions by unwinding the native stack (unwind-abi.ts). */
   unwindAbi?: boolean;
@@ -642,6 +656,10 @@ export interface LlvmTargetOptions {
    * function's text is kept as UTF-8 bytes, off the V8 heap (emit-module.ts).
    * Tests use 0 to exercise the byte path on small modules. */
   offHeapTextChars?: number;
+  /** A `--profile-use` build: the code generation helper runs the LLVM PGO
+   * pipeline and inlines by it, so a closure body otherwise forced inline is
+   * left to the profile's inliner instead. */
+  profileGuided?: boolean;
   /** The host's process primitives, where it can fork (the native
    * compiler's). */
   forkPrimitives?: ForkPrimitives | undefined;
@@ -692,6 +710,11 @@ export interface LlvmTargetOptions {
   boxedUnions?: ReadonlySet<string>;
   /** Select the WASI libc entry-point convention. */
   wasi?: boolean;
+  /** Emit WebAssembly SIMD128 in a WASI module: every function carries
+   * `"target-features"="+simd128"`, so LLVM lowers vector code it derives
+   * to `v128` operations. On unless the build turned it off
+   * (`--no-wasm-simd`), and never on a non-WASI target. */
+  wasmSimd?: boolean;
   /** Library archive assembly may move the volatile identity getters into a
    * separate translation unit. Public/direct emission keeps them by default. */
   emitLibraryIdentity?: boolean;
@@ -925,12 +948,18 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // they make; every pass after this one sees their guards as ordinary
   // statements.
   const rolledNodes = new IrNodeIndex(rolled);
-  const mod = deferClosedInitializers(rolled, rolledNodes, initializerTrace(rolled));
+  // A module whose exports nothing reads and whose top-level code only
+  // computes on its own state costs nothing: its initializer (and with it
+  // its loads, spliced into its callers) is dropped before the initializer
+  // passes see it.
+  const pruned = dropUnusedModuleInitializers(rolled);
+  const prunedNodes = pruned === rolled ? rolledNodes : new IrNodeIndex(pruned, rolledNodes);
+  const mod = deferClosedInitializers(pruned, prunedNodes, initializerTrace(pruned));
   // One index of the module the passes start from. Each pass skips the
   // functions the index records without the node kinds it rewrites, and
   // reads its scans of whole bodies from the index; it walks the functions
   // an earlier pass rewrote, which the index does not record.
-  const nodes = mod === rolled ? rolledNodes : new IrNodeIndex(mod, rolledNodes);
+  const nodes = mod === pruned ? prunedNodes : new IrNodeIndex(mod, prunedNodes);
   rounds.nodes = nodes;
   const passed = versionUnionArmLoops(
     versionParameters(
@@ -947,14 +976,20 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                           inlineArraysPass(
                             options,
                             inlineExpressionFunctions(
-                              foldConstantGlobals(
-                                copyStableCaptures(
-                                  resolveSelfCaptures(
-                                    hoistFinalFieldReads(
-                                      freezeInitOnlyGlobals(
-                                        holdCharLocalsAsUnits(
-                                          dropUnwrittenPropertyBags(
-                                            runPairedWhileLoopsAsFor(mod, nodes),
+                              dropUnusedClassFields(
+                                dropUnusedConstantGlobals(
+                                  foldConstantGlobals(
+                                    copyStableCaptures(
+                                      resolveSelfCaptures(
+                                        hoistFinalFieldReads(
+                                          freezeInitOnlyGlobals(
+                                            holdCharLocalsAsUnits(
+                                              dropUnwrittenPropertyBags(
+                                                runPairedWhileLoopsAsFor(mod, nodes),
+                                                nodes,
+                                              ),
+                                              nodes,
+                                            ),
                                             nodes,
                                           ),
                                           nodes,
@@ -967,7 +1002,6 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                   ),
                                   nodes,
                                 ),
-                                nodes,
                               ),
                               nodes,
                             ),
@@ -1176,7 +1210,7 @@ function verifyRetriedEmission(
 }
 
 export function emitLlvmModule(input: IrModule, options: LlvmTargetOptions = {}): string {
-  const parts = emitModuleText(input, options);
+  const parts = emitModuleText(input, { ...options, noBodyFold: true });
   const text = parts.map(textOfPart).join("\n");
   releaseTextParts(parts);
   return text;
@@ -1228,6 +1262,7 @@ const POLL_EVERY_ITERATION = "%worker.poll.every";
 const LIB_CALL_KINDS: readonly IrNodeKind[] = ["libCall"];
 const DYN_CHECK_KINDS: readonly IrNodeKind[] = ["dynCheck"];
 const CLOSURE_KINDS: readonly IrNodeKind[] = ["closure"];
+const VIEW_OF_KINDS: readonly IrNodeKind[] = ["viewOf"];
 
 /** [A-Za-z0-9_] */
 function isIdentifierByte(code: number): boolean {
@@ -1733,6 +1768,9 @@ export class LlEmitter {
    * indices; see ShapeHost.nextCycKind). */
   private cycKinds = 0;
   readonly wasi: boolean;
+  /** Whether the WASI module carries `"target-features"="+simd128"`
+   * (wasmSimd): always false for a native target. */
+  readonly wasmSimd: boolean;
   /** Synchronous generator bodies compile to LLVM switched coroutines (a
    * heap frame resumed by an ordinary call) instead of running on a fiber
    * stack. Worker programs keep fibers (context shutdown unwinds suspended
@@ -2314,6 +2352,11 @@ export class LlEmitter {
   /** IrModule.foreignElementKeys: element keys whose arrays can hold
    * SCR_ARR_FOREIGN elements. */
   readonly foreignElementKeys: ReadonlySet<string>;
+  /** Element keys whose arrays a shared array conversion can retype to a
+   * union's element ops (the module's arrayRetype nodes). An element a
+   * narrow view releases may then be another union arm, so the release goes
+   * through the array's own element ops. */
+  readonly retargetedElementKeys: ReadonlySet<string>;
   /** The program freezes, seals or prevents extensions of untyped values
    * (IrModule.untypedIntegrity): the commits of class views store the
    * view's integrity state in the instance's integrity word. */
@@ -2538,6 +2581,11 @@ export class LlEmitter {
   int32Locals = new Map<string, Int32Local>();
   /** The written values (and `++`/`--` nodes) the int32 proof covers. */
   int32LocalWrites: ReadonlySet<IrExpr> = new Set();
+  /** Number locals of the current function stored only as a float
+   * (float-locals.ts); their slots are `alloca float`. */
+  floatLocals: ReadonlySet<string> = new Set();
+  /** The written values the float proof covers. */
+  floatLocalWrites: ReadonlySet<IrExpr> = new Set();
   /** Enclosing try-with-FINALLY regions, innermost last: a `return`
    * inside one runs every crossed finally (innermost first) before the
    * actual ret — the runtime ABI’s pending-return path, with the finally
@@ -2748,6 +2796,7 @@ export class LlEmitter {
       !dynamicStores.all &&
       dynamicStores.names.size === 0;
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
+    this.retargetedElementKeys = findRetargetedElementKeys(mod);
     this.int32Abis = this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map();
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
@@ -2756,6 +2805,7 @@ export class LlEmitter {
     this.ffiExtendNarrowIntegers =
       options.wasi === true || ffiExtendsNarrowIntegers(options.targetTriple);
     this.wasi = options.wasi === true;
+    this.wasmSimd = this.wasi && options.wasmSimd !== false;
     /* Native synchronous generators run as stackless coroutines on
      * single-threaded executables only. Worker executables' async bodies
      * take the same form (stacklessAsyncAllowed): their coroutine frame
@@ -2862,14 +2912,22 @@ export class LlEmitter {
       nodes: this.nodeIndex,
     });
     this.mayThrow = mt.fns;
+    const linuxUnwind = options.targetTriple
+      ? /-linux-(?:gnu|musl)/.test(options.targetTriple)
+      : process.platform === "linux";
+    // macOS uses libSystem's forced unwinder without cached unwind plans, so
+    // native unwinding is enabled there only under --exceptions=rare.
+    const darwinRareUnwind =
+      options.rareExceptions === true &&
+      (options.targetTriple
+        ? /-apple-macosx/.test(options.targetTriple)
+        : process.platform === "darwin");
     this.unwindAbi =
       options.unwindAbi === true &&
       !this.wasi &&
       mod.lib === undefined &&
       options.debugSources === undefined &&
-      (options.targetTriple
-        ? /-linux-(?:gnu|musl)/.test(options.targetTriple)
-        : process.platform === "linux")
+      (linuxUnwind || darwinRareUnwind)
         ? unwindAbiFunctions(
             mod,
             this.mayThrow,
@@ -3686,7 +3744,53 @@ export class LlEmitter {
           );
     const all: TextPart[] =
       this.heapCensus === null ? out : [...out, this.heapCensus.definitions().join("\n")];
-    return alignFunctionEntries(all);
+    // Symbol-only fold: generic instances (and their lifted closures) whose
+    // bodies are instruction-identical apart from the symbols they name become
+    // one body. A closure's JavaScript name and toString text are looked up by
+    // its entry address, so entries with different identities must not share
+    // one. Debug builds keep every body: their per-function metadata is not
+    // part of the proof.
+    const closureIdentity = new Map<string, { names: string[]; texts: string[] }>();
+    const identityOf = (entry: string): { names: string[]; texts: string[] } => {
+      const key = `@${entry}`;
+      let found = closureIdentity.get(key);
+      if (found === undefined) {
+        found = { names: [], texts: [] };
+        closureIdentity.set(key, found);
+      }
+      return found;
+    };
+    for (const { entry, name } of this.closureNames()) identityOf(entry).names.push(name);
+    for (const { entry, text } of this.closureSources()) identityOf(entry).texts.push(text);
+    const serializedIdentity = new Map<string, string>();
+    for (const [key, value] of closureIdentity)
+      serializedIdentity.set(key, JSON.stringify([value.names.sort(), value.texts.sort()]));
+    // Symbols whose entry address the program compares are never folded:
+    // the function-view widening adapters (`viewOf` compares a closure's
+    // code against the adapter's body), and the box builders' jsval-entry
+    // and boxed-view tests.
+    const addressObserved = new Set<string>();
+    const viewScan = this.nodeIndex.scan(VIEW_OF_KINDS);
+    for (const fn of this.mod.functions)
+      eachNodeOfKinds(fn, viewScan, (node) => {
+        if (node.kind === "viewOf" && node.adapter !== null)
+          addressObserved.add(`@${this.callTarget(node.adapter)}`);
+        return true;
+      });
+    for (const entry of this.jsEntryClosures()) addressObserved.add(`@${entry.closure}`);
+    for (const view of this.boxedViews()) addressObserved.add(`@${view.closure}`);
+    // Weak-only descriptors name no trace; the weak analysis reads the real
+    // one from scr_weak_traces, so the proof compares it by descriptor.
+    const descriptorTraces = new Map<string, string>();
+    for (const trace of this.weakTraces) descriptorTraces.set(trace.type, trace.trace);
+    const folded = foldSymbolIdenticalBodyParts(
+      all,
+      this.debug !== null,
+      serializedIdentity,
+      addressObserved,
+      descriptorTraces,
+    );
+    return alignFunctionEntries(folded);
   }
 
   /** The entry point and JavaScript name of each named function the
@@ -5993,6 +6097,7 @@ export class LlEmitter {
     return !(
       this.captureIds.has(id) ||
       this.int32Locals.has(id) ||
+      this.floatLocals.has(id) ||
       this.integerLoopBindings.has(id) ||
       this.integerViews.has(id) ||
       this.localUnionStorage.has(id) ||
@@ -9164,6 +9269,31 @@ export class LlEmitter {
     return { name: raw, type: left.type }; // moved into the binding
   }
 
+  /** `local = js.add(local, suffix)` (an untyped `local += suffix`) on a
+   * jsval local under emitMovedSelfConcat's conditions: the binding's
+   * reference moves into the add (emitJsMovedSelfAdd). False when the
+   * general path is needed. */
+  emitMovedJsSelfAdd(localId: string, value: IrExpr): boolean {
+    if (value.kind !== "libCall" || value.fn !== "js.add" || !jsImmediates(this)) return false;
+    const [left, suffix] = value.args;
+    const b = this.binding(localId);
+    if (
+      b.kind !== "local" ||
+      b.local === undefined ||
+      b.local.boxed ||
+      b.local.tdz ||
+      b.type.kind !== "jsval" ||
+      left?.kind !== "varRef" ||
+      left.localId !== localId ||
+      suffix === undefined ||
+      mentionsLocal(suffix, localId)
+    )
+      return false;
+    this.materializeSplitLocal(localId);
+    emitJsMovedSelfAdd(this, b.slot, suffix);
+    return true;
+  }
+
   emitContainerExpr(
     e: ExprOf<
       | "arrayLit"
@@ -9393,6 +9523,25 @@ export class LlEmitter {
   mayHoldForeign(elem: IrType): boolean {
     if (this.foreignElementKeys.size === 0) return false;
     return this.foreignElementKeys.has("*") || this.foreignElementKeys.has(typeKey(elem));
+  }
+
+  /** A shared array conversion can retype an array of this element type, so
+   * the slot a narrow view reads may hold another union arm. */
+  retargetedElem(elem: IrType): boolean {
+    return this.retargetedElementKeys.size > 0 && this.retargetedElementKeys.has(typeKey(elem));
+  }
+
+  /** Releases an element that a view read from an array slot. When a shared
+   * conversion can retype the array, the array's own element ops choose the
+   * release: the slot may hold another union arm, which the static element
+   * type would free with the wrong layout. */
+  releaseArrayElem(array: string, slot: string, elem: IrType): void {
+    if (this.retargetedElem(elem)) {
+      this.declare(`declare void @scr_arr_release_element(ptr, ptr)`);
+      this.B.line(`call void @scr_arr_release_element(ptr ${array}, ptr ${slot})`);
+      return;
+    }
+    this.releaseHeap(slot, elem);
   }
 
   /** Lifetime regions in modules with lifetimeRegions (llvm/regions.ts).
@@ -10702,6 +10851,28 @@ export class LlEmitter {
     }
     B.line(`store i32 ${bits}, ptr %${mangleLocal(localId)}`);
     return true;
+  }
+
+  /** Stores a number into its float-stored local, when it is one. The
+   * value is proven to be a float's double, so narrowing it is exact. */
+  storeFloatLocal(localId: string, value: LlValue, expr: IrExpr): boolean {
+    if (!this.floatLocals.has(localId)) return false;
+    if (!this.floatLocalWrites.has(expr))
+      throw new InternalCompilerError(`llvm emitter bug: unproven write of float local ${localId}`);
+    const narrow = this.B.tmp();
+    this.B.line(`${narrow} = fptrunc double ${value.name} to float`);
+    this.B.line(`store float ${narrow}, ptr %${mangleLocal(localId)}`);
+    return true;
+  }
+
+  /** The number of a float-stored local: its float, widened exactly. */
+  floatLocalValue(localId: string, type: IrType): LlValue {
+    const B = this.B;
+    const narrow = B.tmp(),
+      number = B.tmp();
+    B.line(`${narrow} = load float, ptr %${mangleLocal(localId)}`);
+    B.line(`${number} = fpext float ${narrow} to double`);
+    return { name: number, type };
   }
 
   /** The number of an int32-stored local's i32, with the i32 as its

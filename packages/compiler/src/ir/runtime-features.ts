@@ -161,6 +161,9 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.hasUncaughtCapture",
   "process.setUncaughtCapture",
   "punycode.warn",
+  // The require() form of the same report, which scr_async_dyn.c queues on
+  // the next tick.
+  "punycode.warnDeferred",
   // DEP0005 for the deprecated Buffer constructor.
   "buffer.deprecation",
   // DEP0094 for assert.fail's deprecated multi-argument form.
@@ -3085,13 +3088,16 @@ const RUNTIME_FEATURE_RULES = {
    * class (the lowering carries its index in `wasm.errorNew` and
    * `wasm.is`). Every other WebAssembly program keeps the default build. */
   wasmJspi: rule({
-    fns: ["wasm.promising", "wasm.suspendingNew"],
+    fns: ["wasm.promising", "wasm.suspendingNew", "wasm.notConstructor"],
     libCall: (node) =>
       ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
         node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||
-      // WebAssembly.Suspending called without new names the class the
-      // default build does not carry (wasm.withoutNew's kind 5), so that
-      // program must select this build rather than read past its table.
+      // WebAssembly.promising read as a value (wasm.function's kind 3), and
+      // WebAssembly.Suspending called without new (wasm.withoutNew's kind 5):
+      // both name members the default build does not carry.
+      (node.fn === "wasm.function" &&
+        node.args[0]?.kind === "numLit" &&
+        node.args[0].value === 3) ||
       (node.fn === "wasm.withoutNew" &&
         node.args[0]?.kind === "numLit" &&
         node.args[0].value === 5),

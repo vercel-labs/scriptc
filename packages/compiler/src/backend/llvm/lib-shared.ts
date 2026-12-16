@@ -67,6 +67,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "insp.jsonDyn": "scr_util_format_j",
   "insp.jsonDynValue": "scr_util_format_j_value",
   "http.reqH2StreamOrThrow": "scr_http_req_h2_stream_or_throw",
+  "http.resH2StreamOrThrow": "scr_http_res_h2_stream_or_throw",
   "intl.segmenterNew": "scr_intl_segmenter_new",
   "intl.segmenterRefusing": "scr_intl_segmenter_refusing",
   "icu.segmenterWord": "scr_intl_segmenter_word_new",
@@ -1204,6 +1205,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "punycode.ucs2Decode": "scr_punycode_ucs2_decode",
   "punycode.ucs2Encode": "scr_str_from_code_point",
   "punycode.warn": "scr_punycode_warn",
+  "punycode.warnDeferred": "scr_punycode_warn_deferred",
   "url.domainToUnicode": "scr_url_domain_to_unicode",
   "url.toHttpOptions": "scr_url_to_http_options_dyn",
   "url.pathToFileURL": "scr_url_from_path",
@@ -1535,6 +1537,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "wasm.valueOf": "scr_wasm_value_of",
   "wasm.suspendingNew": "scr_wasm_suspending_new",
   "wasm.promising": "scr_wasm_promising",
+  "wasm.notConstructor": "scr_wasm_not_constructor",
   "wasm.function": "scr_wasm_function",
   "wasm.namespace": "scr_wasm_namespace",
   "wasm.globalView": "scr_wasm_global_view",
@@ -1728,6 +1731,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.this": "scr_dyn_this_get",
   "dyn.registerClassToString": "scr_dyn_register_class_to_string",
   "dyn.generatorThis": "scr_gen_receiver",
+  "gen.parkDelegateResult": "scr_gen_park_delegate_result",
   "insp.dyn": "scr_insp_dyn",
   "insp.dynS": "scr_insp_dyn_s",
   "insp.format": "scr_insp_format_pack",
@@ -2655,6 +2659,11 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   "crypto.randomIntAnyCb",
   "crypto.argon2Cb",
   "process.emitWarning",
+  // A require("node:punycode") queues its DEP0040 report on the next tick;
+  // a program whose only other work is synchronous still has to run the
+  // loop, or the report is dropped (and its queued tick leaks). The static
+  // import's report is immediate and uses the other entry point.
+  "punycode.warnDeferred",
   // The finalization registration reports its ExperimentalWarnings through
   // the deferred tick queue, and its callbacks run from the exit listeners
   // the loop's end installs the ordering for: the queue must drain.

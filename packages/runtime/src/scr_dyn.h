@@ -2483,6 +2483,11 @@ double scr_dyn_number_constructor(const ScrDyn *d);
 ScrBigInt *scr_dyn_bigint_constructor(const ScrDyn *d);
 ScrBigInt *scr_dyn_bigint_coerce(const ScrDyn *d);
 ScrDyn *scr_dyn_add(const ScrDyn *left, const ScrDyn *right); /* borrowed; +1 or NULL/pending */
+/* The text `"s" + right` appends, for a string left operand: ToPrimitive
+ * with the default hint, then ToString, as scr_dyn_add's string case runs
+ * them but without copying the left operand. +1 or NULL with the exception
+ * pending. */
+ScrStr *scr_dyn_add_string_suffix(const ScrDyn *right);
 ScrDyn *scr_dyn_arithmetic(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);
 bool scr_dyn_compare(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);
 ScrDyn *scr_dyn_bitwise(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);

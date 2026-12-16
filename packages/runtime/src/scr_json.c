@@ -5389,9 +5389,12 @@ ScrDyn *scr_dyn_set_prototype(ScrDyn *object, ScrDyn *prototype) {
   }
   ScrDyn *replacement = prototype->kind == SCR_DYN_NULL ? NULL : scr_dyn_retain(prototype);
   scr_dyn_region_store(object, replacement ? replacement : scr_dyn_undefined());
-  scr_dyn_release(object->prototype);
+  /* Store before releasing: the old prototype's teardown can run a
+   * collector pass that traces `object`. */
+  ScrDyn *old = object->prototype;
   object->prototype = replacement;
   object->null_proto = replacement ? false : true;
+  scr_dyn_release(old);
   return scr_dyn_retain(object);
 }
 
@@ -15010,8 +15013,11 @@ static ScrDyn *scr_dyn_symbol_key_get_receiver(const ScrDyn *value, const ScrDyn
 void scr_dyn_symbol_key_placeholder(ScrDyn *value, ScrDyn *key) {
   ScrDynEntry *entry = scr_dyn_symbol_entry(value, key, true);
   if (!entry || entry->accessor) return;
-  scr_dyn_release(entry->value);
+  /* Store before releasing: the release can run a collector pass that
+   * traces the table. */
+  ScrDyn *old = entry->value;
   entry->value = scr_dyn_retain(scr_dyn_undefined());
+  scr_dyn_release(old);
 }
 
 /* Symbol keys that the runtime reads from a view's prototype without
@@ -19129,6 +19135,23 @@ ScrDyn *scr_dyn_add(const ScrDyn *left, const ScrDyn *right) {
   return out;
 }
 
+/* The text a string left operand of `+` takes from `right`: ToPrimitive with
+ * the default hint, then ToString, in the spec's order and through the same
+ * protocol scr_dyn_add runs (an object's Symbol.toPrimitive, valueOf and
+ * toString members, a BigInt's digits, a symbol's TypeError). The caller
+ * appends the answer in place, so a string the binding alone holds is not
+ * re-copied per append. +1, or NULL with the exception pending. */
+ScrStr *scr_dyn_add_string_suffix(const ScrDyn *right) {
+  ScrDyn *primitive = scr_dyn_add_primitive(right);
+  if (!primitive || scr_exc_pending()) {
+    scr_dyn_release(primitive);
+    return NULL;
+  }
+  ScrStr *out = scr_dyn_string_coerce(primitive);
+  scr_dyn_release(primitive);
+  return out;
+}
+
 ScrDyn *scr_dyn_to_numeric(const ScrDyn *value) {
   ScrDyn *primitive = scr_dyn_number_primitive(value);
   if (!primitive) return NULL;
@@ -22547,8 +22570,11 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
       memset(recv->v.arr.presence, 1, recv->v.arr.len);
     }
     recv->v.arr.presence[index] = 0;
-    scr_dyn_release(recv->v.arr.items[index]);
+    /* Store before releasing: the release can run a collector pass that
+     * traces this array. */
+    ScrDyn *old = recv->v.arr.items[index];
     recv->v.arr.items[index] = scr_dyn_retain(scr_dyn_undefined());
+    scr_dyn_release(old);
     return;
   }
   if (recv->kind == SCR_DYN_ARR && recv->v.arr.properties &&
@@ -24991,7 +25017,11 @@ static ScrDyn *scr_dyn_obj_read_receiver(const ScrDyn *d, const char *key, size_
       return result;
     }
   }
-  ScrDyn *own = scr_dyn_obj_get(d, key, key_len);
+  /* An ordinary object's own properties were the walk's first stop, which
+   * answers every own data property scr_dyn_obj_get would find (layout slot
+   * or entry), so a miss there needs no second lookup. Other receivers keep
+   * scr_dyn_obj_get's answer. */
+  ScrDyn *own = d->kind == SCR_DYN_OBJ ? NULL : scr_dyn_obj_get(d, key, key_len);
   if (own) return scr_dyn_retain(own);
   /* An error island code threw is a V8 error, and its view holds only what
    * every error has (name, message, stack, a string code). Anything else

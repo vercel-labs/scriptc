@@ -329,8 +329,16 @@ export function lowerWebAssemblyNew(lowerer: Lowerer, expr: ts.NewExpression): I
     member === "LinkError" ||
     member === "RuntimeError" ||
     member === "SuspendError";
-  if (!NEW_ONLY.includes(member) && !isError) return null;
+  if (!NEW_ONLY.includes(member) && !isError && member !== "promising") return null;
   const loc = locOf(expr);
+  if (member === "promising") {
+    // `new WebAssembly.promising(fn)` evaluates fn, then throws Node's
+    // "not a constructor" TypeError.
+    const args = lowerArgs(lowerer, expr.arguments?.nodes ?? [], 1, loc);
+    if (args === null) return null;
+    lowerer.usesWebAssembly = true;
+    return { kind: "libCall", fn: "wasm.notConstructor", args: [args[0]!], type: DYN, loc };
+  }
   const used = member === "Module" || member === "Memory" || member === "Suspending" ? 1 : 2;
   const args = lowerArgs(lowerer, expr.arguments?.nodes ?? [], used, loc);
   if (args === null) return null;
@@ -401,9 +409,12 @@ export function lowerWebAssemblyValue(lowerer: Lowerer, expr: ts.Expression): Ir
     return cast ? fn("wasm.globalView", []) : fn("wasm.namespace", []);
   }
   if (surface === "WebAssembly") return fn("wasm.namespace", []);
-  const index = ["WebAssembly.compile", "WebAssembly.instantiate", "WebAssembly.validate"].indexOf(
-    surface,
-  );
+  const index = [
+    "WebAssembly.compile",
+    "WebAssembly.instantiate",
+    "WebAssembly.validate",
+    "WebAssembly.promising",
+  ].indexOf(surface);
   if (index < 0 || !ts.isPropertyAccessExpression(node)) return null;
   return fn("wasm.function", [{ kind: "numLit", value: index, type: F64, loc }]);
 }

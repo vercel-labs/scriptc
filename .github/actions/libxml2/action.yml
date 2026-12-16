@@ -50,6 +50,13 @@ runs:
         # the tree, saving and thread support the manifest merger calls. The
         # install prefix is quoted: PowerShell passes an argument that starts
         # with a dash literally, so $prefix would reach CMake unexpanded.
+        # CMAKE_MSVC_RUNTIME_LIBRARY is one of them. LLVM's Windows release
+        # script builds its libxml2, zlib and zstd with MultiThreaded, and
+        # LLVM_ENABLE_RPMALLOC makes LLVM itself use that static runtime, which
+        # its LLVMConfig.cmake also sets for the helper. CMake's default here is
+        # the DLL runtime, so a libxml2 built without this line references the
+        # UCRT through __imp_ symbols that the helper's static link cannot
+        # resolve (LNK2019 on __imp_fopen, __imp__stat64i32 and others).
         cmake -S $source -B $build -A x64 `
           -DBUILD_SHARED_LIBS=OFF `
           -DLIBXML2_WITH_C14N=OFF -DLIBXML2_WITH_CATALOG=OFF `
@@ -70,6 +77,7 @@ runs:
           -DLIBXML2_WITH_WRITER=OFF -DLIBXML2_WITH_XINCLUDE=OFF `
           -DLIBXML2_WITH_XPATH=OFF -DLIBXML2_WITH_XPTR=OFF `
           -DLIBXML2_WITH_ZLIB=OFF `
+          -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
           "-DCMAKE_INSTALL_PREFIX=$prefix"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         cmake --build $build --config Release --parallel 4 --target install

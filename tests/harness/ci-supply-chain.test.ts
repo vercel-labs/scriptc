@@ -220,3 +220,13 @@ test("the verifier accepts the pinned digest and rejects any other file", () => 
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+// The Windows LLVM archive is built with the static MSVC runtime: LLVM_ENABLE_RPMALLOC sets
+// CMAKE_MSVC_RUNTIME_LIBRARY to MultiThreaded, and the LLVMConfig.cmake it exports sets that runtime for the helper
+// that links it. libxml2 goes into the same helper, so a libxml2 built with CMake's default DLL runtime leaves its
+// __imp_* UCRT imports unresolved at the helper link.
+test("the Windows libxml2 build uses the static MSVC runtime the helper links", () => {
+  expect(read(".github/actions/libxml2/action.yml")).toContain(
+    "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
+  );
+});

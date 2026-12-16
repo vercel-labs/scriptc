@@ -1099,6 +1099,12 @@
  },
  {
   "file": "scr_json.c",
+  "function": "scr_dyn_island_set_key",
+  "message": "Assigning a property inherited through a Proxy or __proto__ on a Node island prototype is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_json.c",
   "function": "scr_dyn_proxy_unsupported",
   "message": " on a native Proxy is not supported yet",
   "code": "SC2020"
@@ -2121,12 +2127,6 @@
   "file": "scr_util_compare.c",
   "function": "util_deep_refused",
   "message": " is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_util_style.c",
-  "function": "scr_util_style_text",
-  "message": "util.styleText over native custom streams is not supported yet",
   "code": "SC2020"
  },
  {

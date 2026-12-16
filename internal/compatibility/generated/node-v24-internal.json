@@ -64308,9 +64308,12 @@
           "tests/corpus/compat-http2-settings.mjs",
           "tests/corpus/compat-http2-state.mjs",
           "tests/corpus/http2-allow-http1-check-continue.ts",
+          "tests/corpus/http2-allow-http1-stream-reads.ts",
           "tests/corpus/http2-altsvc-origin.ts",
           "tests/corpus/http2-check-continue.ts",
           "tests/corpus/http2-compat-request-state.ts",
+          "tests/corpus/http2-compat-response-stream.mjs",
+          "tests/corpus/http2-compat-response-stream.ts",
           "tests/corpus/http2-compat-trailers.ts",
           "tests/corpus/http2-handshake-max-concurrent-streams.ts",
           "tests/corpus/http2-handshake-max-session-memory.ts",
@@ -68989,8 +68992,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "supported",
+        "evidence": "compiler-feature:http2.stream",
+        "tests": [
+          "tests/corpus/http2-compat-response-stream.ts",
+          "tests/corpus/http2-compat-response-stream.mjs",
+          "tests/corpus/http2-allow-http1-stream-reads.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -99683,6 +99691,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
           "tests/fixtures/node-test/cases/mock-timers-order.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-times.ts",
           "tests/fixtures/node-test/cases/only-false.ts",
@@ -101381,6 +101390,7 @@
         "tests": [
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/harness/node-test.test.ts"
         ]
       },
@@ -101410,6 +101420,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"
@@ -101498,6 +101509,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"
@@ -101575,6 +101587,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"
@@ -111869,6 +111882,7 @@
           "tests/corpus/util-deep-equal-buffers.ts",
           "tests/corpus/util-deep-equal-builtins.ts",
           "tests/corpus/util-deep-equal-classes.ts",
+          "tests/corpus/util-deep-equal-constructor-tag.cjs",
           "tests/corpus/util-deep-equal-detached-buffers.cjs",
           "tests/corpus/util-deep-equal-errors.ts",
           "tests/corpus/util-deprecated-helper-edges.ts",
@@ -111895,6 +111909,7 @@
           "tests/corpus/util-promisify-custom.ts",
           "tests/corpus/util-set-trace-sigint-args.cjs",
           "tests/corpus/util-set-trace-sigint.ts",
+          "tests/corpus/util-style-text-custom-streams.ts",
           "tests/corpus/util-system-errors.ts",
           "tests/corpus/util-text-codecs.ts",
           "tests/corpus/util-timing-function-shape.ts",
@@ -113645,7 +113660,8 @@
           "tests/corpus/util-deep-equal-errors.ts",
           "tests/corpus/util-deep-equal-buffers.ts",
           "tests/corpus/util-deep-equal-accessors.ts",
-          "tests/corpus/util-deep-equal-detached-buffers.cjs"
+          "tests/corpus/util-deep-equal-detached-buffers.cjs",
+          "tests/corpus/util-deep-equal-constructor-tag.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -113923,7 +113939,8 @@
           "tests/corpus/node24-style-text-environment.js",
           "tests/corpus/node24-style-text.cjs",
           "tests/fixtures/node-types/style-text.ts",
-          "tests/corpus/util-ansi-text.ts"
+          "tests/corpus/util-ansi-text.ts",
+          "tests/corpus/util-style-text-custom-streams.ts"
         ]
       },
       "anchorSource": "exact"

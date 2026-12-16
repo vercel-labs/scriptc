@@ -1403,6 +1403,10 @@ export interface GenericClassInfo {
   typeParams: ts.Symbol[];
   family: ClassInfo;
   instances: Map<string, { name: string; info: ClassInfo | null; poisoned?: boolean }>;
+  /** The names the instances took, and the ordinal each name key's next
+   * name starts its search at, kept as instances are added. */
+  instanceNames?: Set<string>;
+  nameOrdinals?: Map<string, number>;
   /** The type parameters a conditional type in the class depends on
    * (literalSensitiveTypeParams), computed on first instantiation. */
   literalSensitive?: Set<ts.Symbol>;
@@ -6760,10 +6764,19 @@ export function genericClassInstanceType(
           .join(",")}`
       : "");
   const prefix = `${gci.family.def.name}%`;
-  const taken = new Set([...gci.instances.values()].map((instance) => instance.name));
-  let name = keyedHelperName(lowerer, prefix, nameKey, "");
-  for (let n = 1; taken.has(name); n++)
-    name = keyedHelperName(lowerer, prefix, `${nameKey}#${n}`, "");
+  // Instances are only added, so the names they take and the ordinal each
+  // name key's search ended at are kept with the family: a family with many
+  // alike-described instances probes each ordinal once, not once per
+  // instance.
+  const taken = (gci.instanceNames ??= new Set(
+    [...gci.instances.values()].map((instance) => instance.name),
+  ));
+  const ordinals = (gci.nameOrdinals ??= new Map());
+  let n = ordinals.get(nameKey) ?? 0;
+  let name = keyedHelperName(lowerer, prefix, n === 0 ? nameKey : `${nameKey}#${n}`, "");
+  while (taken.has(name)) name = keyedHelperName(lowerer, prefix, `${nameKey}#${++n}`, "");
+  ordinals.set(nameKey, n + 1);
+  taken.add(name);
   const entry: { name: string; info: ClassInfo | null; poisoned?: boolean } = { name, info: null };
   gci.instances.set(key, entry);
   const bindings = new Map<ts.Symbol, IrType>();

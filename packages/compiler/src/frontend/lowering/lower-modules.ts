@@ -1386,6 +1386,9 @@ export function moduleArtifacts(
         case "yieldExpr":
           if (node.captureCompletion !== undefined) visitType(node.captureCompletion.returnType);
           break;
+        case "genResume":
+          if (node.rawResult !== undefined) visitType(node.rawResult.record);
+          break;
         case "instanceOfValue":
           for (const type of [node.value.type, node.classValue.type]) {
             if (type.kind !== "object" && type.kind !== "classval") continue;

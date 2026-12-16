@@ -232,6 +232,35 @@ describe("tsconfig resolution", () => {
     expect(resolution.paths?.["@x/*"]).toEqual([join(directory, "config", "base", "lib", "*")]);
   });
 
+  test("merges an extends array whose entries share a base config", () => {
+    const directory = project({
+      "config/base.json": JSON.stringify({ compilerOptions: { baseUrl: "." } }),
+      "config/a.json": JSON.stringify({
+        extends: "./base.json",
+        compilerOptions: { paths: { "@a/*": ["a/*"] } },
+      }),
+      "config/b.json": JSON.stringify({
+        extends: "./base.json",
+        compilerOptions: { strict: true },
+      }),
+      "tsconfig.json": JSON.stringify({ extends: ["./config/a.json", "./config/b.json"] }),
+      "src/app.ts": "",
+    });
+    const resolution = loadProjectResolution(join(directory, "src"));
+    expect(resolution.baseDirectory).toBe(join(directory, "config"));
+    expect(resolution.paths?.["@a/*"]).toEqual([join(directory, "config", "a", "*")]);
+  });
+
+  test("reports an extends cycle", () => {
+    const directory = project({
+      "a.json": JSON.stringify({ extends: "./b.json" }),
+      "b.json": JSON.stringify({ extends: "./a.json" }),
+      "tsconfig.json": JSON.stringify({ extends: "./a.json" }),
+      "src/app.ts": "",
+    });
+    expect(() => loadProjectResolution(join(directory, "src"))).toThrow(/tsconfig extends cycle/);
+  });
+
   test("matches exact keys before the longest wildcard key", () => {
     const paths = { "@x/*": ["one/*"], "@x/deep/*": ["two/*"], "@exact": ["three.ts"] };
     expect(matchPathMapping(paths, "@exact")).toEqual({ targets: ["three.ts"], match: null });

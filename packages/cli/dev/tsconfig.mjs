@@ -81,10 +81,15 @@ function resolveExtends(specifier, fromDirectory) {
  * the nearest config that declares one sets, resolved against that config's
  * own directory. Without a `baseUrl`, targets belong to the nearest config
  * that declares `paths`. Both declarations therefore travel up the chain
- * with the directory that made them. */
-function mergedOptions(path, seen = new Set()) {
-  if (seen.has(path)) throw new Error(`${path}: tsconfig extends cycle`);
-  seen.add(path);
+ * with the directory that made them.
+ *
+ * An `extends` array merges each entry on its own, so two entries may share a
+ * base config. The cycle guard therefore follows one chain at a time: it
+ * copies the chain so far instead of adding to it, and a config reached twice
+ * on the same chain is the only cycle. */
+function mergedOptions(path, ancestors = new Set()) {
+  if (ancestors.has(path)) throw new Error(`${path}: tsconfig extends cycle`);
+  const seen = new Set(ancestors).add(path);
   const { document } = readConfig(path);
   const directory = dirname(path);
   const parents =

@@ -2316,6 +2316,7 @@ async function compileTracked(
       ...optimizationField(opts.optimization),
       ...(opts.debugInfo === undefined ? {} : { debugInfo: opts.debugInfo }),
       ...(opts.strip ? { strip: true as const } : {}),
+      ...(opts.strict === true ? { strict: true as const } : {}),
       ...(opts.staticLink === true ? { staticLink: true as const } : {}),
       ...(opts.windowsSubsystem === "gui" ? { windowsSubsystem: "gui" as const } : {}),
       ...(opts.detachedExit === true ? { detachedExit: true as const } : {}),

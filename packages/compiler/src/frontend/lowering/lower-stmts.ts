@@ -25,6 +25,7 @@ import { partialFieldRead } from "./partial-assertions.js";
 import { answerLinkedCopies, registerLinkedHelper } from "./record-links.js";
 import { recordSourceTest } from "./record-sources.js";
 import { keyedHelperName } from "./stable-names.js";
+import { knownDictionaryWrite, lowerKnownDictionaryWrite } from "./dict-writes.js";
 import { OBJECT_PROTOTYPE_KEYS } from "./expressions/relational.js";
 import { jsGlobalValueByName } from "./global-values.js";
 import { lowerGlobalObjectValue } from "./lower-global-value.js";
@@ -13208,6 +13209,19 @@ export function lowerExprStatement(
             if (holdsCompiledPromise(lowerer, expr.left.expression))
               return compiledPromiseMemberWrite(lowerer, expr.left, expr.right);
             const loc = locOf(expr);
+            if (knownDictionaryWrite(lowerer, expr.left.expression, expr.right))
+              return {
+                kind: "exprStmt",
+                expr: lowerKnownDictionaryWrite(
+                  lowerer,
+                  expr.left.expression,
+                  recv,
+                  expr.left.name.text,
+                  expr.right,
+                  loc,
+                ),
+                loc,
+              };
             const key: IrExpr = {
               kind: "strLit",
               value: expr.left.name.text,
@@ -13513,6 +13527,20 @@ export function lowerExprStatement(
                 lowerer.dynConvertible(recv.type)))
           ) {
             const loc = locOf(expr);
+            if (knownDictionaryWrite(lowerer, expr.left.expression, expr.right)) {
+              return {
+                kind: "exprStmt",
+                expr: lowerKnownDictionaryWrite(
+                  lowerer,
+                  expr.left.expression,
+                  recv,
+                  expr.left.name.text,
+                  expr.right,
+                  loc,
+                ),
+                loc,
+              };
+            }
             return {
               kind: "exprStmt",
               expr: {

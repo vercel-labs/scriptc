@@ -4,6 +4,7 @@ import { lowerUnionTupleRead } from "./union-fields.js";
 import { keptLayoutTypeOf, refuseCopiedStore } from "../structural-instances.js";
 import { constituentTypes } from "../../ts7/checker.js";
 import { withoutParenthesesAssertionsSatisfies } from "../../outer-expressions.js";
+import { knownDictionaryWrite, lowerKnownDictionaryWrite } from "../dict-writes.js";
 import * as ts from "../../ts7/adapter.js";
 import { declaredTupleRestStart } from "../tuple-rest.js";
 import {
@@ -3647,6 +3648,20 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
     const obj = lowerer.lowerExpr(target.expression);
     if (obj.type.kind === "dyn") {
       const loc = locOf(expr);
+      const literalName = recordKeyLiteralText(target.argumentExpression);
+      if (literalName !== null && knownDictionaryWrite(lowerer, target.expression, expr.right))
+        return {
+          kind: "exprStmt",
+          expr: lowerKnownDictionaryWrite(
+            lowerer,
+            target.expression,
+            obj,
+            literalName,
+            expr.right,
+            loc,
+          ),
+          loc,
+        };
       const key = lowerRecordPropertyKey(
         lowerer,
         lowerer.lowerExpr(target.argumentExpression),

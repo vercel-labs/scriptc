@@ -180,6 +180,9 @@ async function tryFastPath(): Promise<number | null> {
     backend: "llvm",
     ...(optimization === "dev" || optimization === "speed" ? { optimization } : {}),
     ...(values.strip ? { strip: true as const } : {}),
+    // Strict mode's diagnostics (SC6107) are part of the build: the route is
+    // the same key the full compiler computes, so it carries strict too.
+    ...(strict ? { strict: true as const } : {}),
     ...(values.static ? { staticLink: true as const } : {}),
     ...(values["detached-exit"] ? { detachedExit: true as const } : {}),
     ...(values["large-pages"] ? { largePages: true as const } : {}),

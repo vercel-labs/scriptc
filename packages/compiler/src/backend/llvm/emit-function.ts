@@ -111,14 +111,6 @@ function versionedFunctions(emitter: LlEmitter): Set<string> {
   return names;
 }
 
-/** The hint for a closure body in alwaysInlineClosures. A profile can inline
- * the hot bodies itself, so a profile-guided build leaves the hint to it;
- * a small body keeps the forced inline, where the call is cheap and the
- * profile's absence of indirect-call targets would otherwise lose it. */
-export function closureInlineHint(profileGuided: boolean, ownNodes: number | undefined): boolean {
-  return profileGuided && (ownNodes === undefined || ownNodes >= 64);
-}
-
 export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const B = new BlockBuilder();
   emitter.B = B;
@@ -976,9 +968,16 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   // the function had before the version existed.
   else if (versionedFunctions(emitter).has(fn.name)) attrs = `noinline ${attrs}`;
   if (fn.name.startsWith(RESULT_ENTRY_PREFIX)) attrs = `inlinehint ${attrs}`;
-  // A small closure body is inlined at every direct sibling call: the
-  // address the factory stores keeps the partitioner from following it
-  // otherwise, and the call is the only dispatch a known callee pays.
+  // A small closure body is a candidate for inlining at its direct sibling
+  // calls, where the call is the only dispatch a known callee pays. It gets
+  // the hint rather than the forced attribute, profile-guided or not: the
+  // factory stores the body's address in the closure object, so the
+  // definition is kept whether or not its callers inline it, and every
+  // forced copy is code a release executable pays for and never reclaims.
+  // The inliner weighs each copy instead: the tui hello example's executable
+  // goes from 1,865,352 to 1,823,664 bytes on linux-x64-gnu, against
+  // 1,822,288 with scriptc 0.5.2, and its __text from 1,182,336 to
+  // 1,115,200 bytes.
   if (
     !unoptimized &&
     emitter.debug === null &&
@@ -986,17 +985,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     fn.captures !== undefined &&
     !fn.async &&
     !fn.generator &&
-    emitter.alwaysInlineClosures.has(fn.name)
-  ) {
-    if (
-      closureInlineHint(
-        emitter.targetOptions.profileGuided === true,
-        emitter.nodeIndex.nodeCount(fn),
-      )
-    )
-      attrs = `inlinehint ${attrs}`;
-    else attrs = `alwaysinline ${attrs}`;
-  }
+    emitter.inlineHintClosures.has(fn.name)
+  )
+    attrs = `inlinehint ${attrs}`;
   if (unoptimized && attrs === FN_ATTRS) attrs = `noinline optnone ${attrs}`;
   const debug = emitter.debugScope === null ? "" : ` !dbg ${emitter.debugScope}`;
   const symbol = borrowed ? mangleBorrowedFunction(fn.name) : mangleFunction(fn.name);

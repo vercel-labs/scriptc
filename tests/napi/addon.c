@@ -667,9 +667,7 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
      * property names are for-in's keys. */
     napi_value names = NULL;
     uint32_t count = 0;
-    fprintf(stderr, "DBG before exports_names\n");
     napi_get_property_names(env, exports, &names);
-    fprintf(stderr, "DBG after exports_names\n");
     napi_get_array_length(env, names, &count);
     printf("p3 exports_names count=%u\n", count);
   }
@@ -679,42 +677,21 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
      * count, and reaching Object.prototype ends the walk without throwing. */
     napi_value names = NULL;
     uint32_t count = 0;
-    fprintf(stderr, "DBG before all_names\n");
     napi_get_all_property_names(env, exports, 0, 2, 1, &names);
-    fprintf(stderr, "DBG after all_names\n");
     napi_get_array_length(env, names, &count);
     printf("p3 all_names count=%u\n", count);
   }
 
   {
-    /* A getter-only property refuses a write as a successful no-op. */
-    napi_value object = NULL, value = NULL;
+    /* A write to a getter-only own accessor is a successful no-op that keeps
+     * the getter's answer. The driver defines the accessor before dlopen:
+     * napi_define_properties takes a data property here. */
+    napi_value five = NULL, read_value = NULL;
     int32_t got = -1;
-    napi_property_descriptor accessor = {NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL};
-    napi_create_object(env, &object);
-    accessor.utf8name = "only_get";
-    accessor.getter = NULL;
-    accessor.attributes = 0;
-    napi_define_properties(env, object, 1, &accessor);
-    napi_create_int32(env, 9, &value);
-    napi_status write = napi_set_named_property(env, object, "only_get", value);
-    napi_get_named_property(env, object, "only_get", &value);
-    napi_get_value_int32(env, value, &got);
-    printf("p3 getter_only status=%d got=%d\n", (int)write, (int)got);
-  }
-
-  {
-    /* A getter-only property refuses a write as a successful no-op. */
-    napi_value object = NULL, value = NULL;
-    int32_t got = -1;
-    napi_property_descriptor accessor = {NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL};
-    napi_create_object(env, &object);
-    accessor.utf8name = "only_get";
-    napi_define_properties(env, object, 1, &accessor);
-    napi_create_int32(env, 9, &value);
-    napi_status write = napi_set_named_property(env, object, "only_get", value);
-    napi_get_named_property(env, object, "only_get", &value);
-    napi_get_value_int32(env, value, &got);
+    napi_create_int32(env, 5, &five);
+    napi_status write = napi_set_named_property(env, exports, "only_get", five);
+    napi_get_named_property(env, exports, "only_get", &read_value);
+    napi_get_value_int32(env, read_value, &got);
     printf("p3 getter_only status=%d got=%d\n", (int)write, (int)got);
   }
 
@@ -731,16 +708,40 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   }
 
   {
-    /* A configurable symbol property on an array deletes. */
-    napi_value array = NULL, symbol = NULL, held = NULL;
+    /* A configurable symbol property on an array deletes, and the read after
+     * it is undefined: the entry lives on the array's own symbol table, not on
+     * its named-property table. */
+    napi_value array = NULL, symbol = NULL, held = NULL, back = NULL;
     bool deleted = false, present = false;
+    napi_valuetype type = napi_undefined;
     napi_create_array(env, &array);
     napi_create_symbol(env, NULL, &symbol);
     napi_create_int32(env, 1, &held);
     napi_set_property(env, array, symbol, held);
     napi_status ds = napi_delete_property(env, array, symbol, &deleted);
     napi_has_property(env, array, symbol, &present);
-    printf("p3 symbol_array status=%d deleted=%d present=%d\n", (int)ds, (int)deleted, (int)present);
+    napi_get_property(env, array, symbol, &back);
+    napi_typeof(env, back, &type);
+    printf("p3 symbol_array status=%d deleted=%d present=%d back=%d\n", (int)ds, (int)deleted,
+           (int)present, (int)type);
+  }
+
+  {
+    /* A non-configurable symbol property on an array keeps its entry: the
+     * delete reports false and raises nothing. */
+    napi_value array = NULL, symbol = NULL, held = NULL;
+    napi_property_descriptor fixed = {NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL};
+    bool deleted = true, present = false;
+    napi_create_array(env, &array);
+    napi_create_symbol(env, NULL, &symbol);
+    napi_create_int32(env, 2, &held);
+    fixed.name = symbol;
+    fixed.value = held;
+    napi_define_properties(env, array, 1, &fixed);
+    napi_status ds = napi_delete_property(env, array, symbol, &deleted);
+    napi_has_property(env, array, symbol, &present);
+    printf("p3 symbol_array_fixed status=%d deleted=%d present=%d\n", (int)ds, (int)deleted,
+           (int)present);
   }
 
   {

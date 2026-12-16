@@ -1392,8 +1392,9 @@ static bool scr_napi_inherited_read_only(ScrDyn *target, ScrDyn *key) {
 }
 
 /** The sloppy-mode write Node's property setters perform: a read-only own
- * property or a non-extensible target refuses with false and no exception
- * (V8's Set answer), while a user setter's own error stays pending.
+ * property, a getter-only accessor or a non-extensible target refuses with
+ * false and no exception (V8's Set answer), while a user setter's own error
+ * stays pending.
  *
  * scr_dyn_obj_get borrows, so nothing it answers may be released here. The
  * descriptor is +1: it and a strong reference to an accessor's setter are
@@ -1410,13 +1411,19 @@ static bool scr_napi_try_set(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
     if (descriptor != NULL && descriptor->kind != SCR_DYN_UNDEF) {
       ScrDyn *writable = scr_dyn_obj_get(descriptor, "writable", 8); /* borrowed */
       ScrDyn *candidate = scr_dyn_obj_get(descriptor, "set", 3);     /* borrowed */
-      bool accessor = candidate != NULL && candidate->kind == SCR_DYN_FUNC;
-      bool ok = writable == NULL || accessor || scr_dyn_truthy(writable);
+      /* An accessor's descriptor has no `writable`: the write succeeds only
+       * through its setter, and a getter-only accessor refuses it. Node's
+       * sloppy [[Set]] answers true for that refusal and leaves the property
+       * alone; falling through to the store would throw strict mode's
+       * TypeError instead. */
+      bool accessor = writable == NULL;
+      bool callable = candidate != NULL && candidate->kind == SCR_DYN_FUNC;
+      bool ok = accessor ? callable : scr_dyn_truthy(writable);
       if (!ok) {
         scr_dyn_release(descriptor);
         return false;
       }
-      if (accessor) setter = scr_dyn_retain(candidate);
+      if (callable) setter = scr_dyn_retain(candidate);
     } else if (!scr_dyn_is_extensible(target) || scr_napi_inherited_read_only(target, key)) {
       scr_dyn_release(descriptor);
       return false;
@@ -1428,23 +1435,6 @@ static bool scr_napi_try_set(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
   return !scr_exc_pending();
 }
 
-/** The object that stores `target`'s symbol properties, +1; arrays and byte
- * views keep them on their named-property table and functions on their
- * property table. NULL when there is no such table. */
-static ScrDyn *scr_napi_symbol_holder(ScrDyn *target) {
-  switch (target->kind) {
-  case SCR_DYN_ARR:
-    return target->v.arr.properties ? scr_dyn_retain(target->v.arr.properties) : NULL;
-  case SCR_DYN_BYTES:
-    return target->v.bytes->properties ? scr_dyn_retain(target->v.bytes->properties) : NULL;
-  case SCR_DYN_FUNC:
-  case SCR_DYN_OBJ:
-    return scr_dyn_retain(target);
-  default:
-    return NULL;
-  }
-}
-
 /** Whether `target` has the symbol at this level or (unless `own`) through
  * its prototype chain. Entries are read directly: JavaScript's `in` never
  * runs an accessor, and a present property whose value is undefined is
@@ -1453,7 +1443,7 @@ static bool scr_napi_has_symbol(ScrDyn *target, ScrDyn *key, bool own) {
   ScrDyn *level = scr_dyn_retain(target);
   bool present = false;
   while (level != NULL) {
-    ScrDyn *holder = scr_napi_symbol_holder(level);
+    ScrDyn *holder = scr_dyn_symbol_table_of(level);
     bool found = holder != NULL && scr_dyn_own_symbol_entry(holder, key) != NULL;
     scr_dyn_release(holder);
     if (found) {
@@ -1482,26 +1472,20 @@ static bool scr_napi_has_keyed(ScrDyn *target, ScrDyn *key, bool own) {
 /** `delete target[key]` in sloppy mode; false when it refused. */
 static bool scr_napi_delete_keyed(ScrDyn *target, ScrDyn *key) {
   if (key->kind == SCR_DYN_SYMBOL) {
-    /* The symbol store itself deletes unconditionally, so the sloppy
-     * refusal (a non-configurable property, or a frozen object whose
-     * properties all became non-configurable) is read off the descriptor
-     * first. The holder is where the symbol really lives: an array keeps
-     * its symbol table on v.arr.properties, so deleting through the array
-     * itself would leave the entry in place and report a refusal. */
-    ScrDyn *holder = scr_napi_symbol_holder(target); /* +1 or NULL */
+    /* The symbol table is the runtime's, wherever the value keeps it: an
+     * array and an object on the value, a function on its property object, a
+     * byte view on its named-property table. A delete through the string
+     * table would answer a refusal for a property still present, and the
+     * runtime's sloppy delete leaves a non-configurable (or frozen) entry in
+     * place without an exception, which is the false answer napi reports. */
+    ScrDyn *holder = scr_dyn_symbol_table_of(target); /* +1 or NULL */
     if (holder == NULL) return true;
-    ScrDyn *descriptor = scr_dyn_get_own_property_descriptor(holder, key); /* +1 */
-    bool had = descriptor != NULL && descriptor->kind == SCR_DYN_OBJ;
-    bool configurable = false;
-    if (had) {
-      ScrDyn *flag = scr_dyn_obj_get(descriptor, "configurable", 12); /* borrowed */
-      configurable = flag != NULL && scr_dyn_truthy(flag);
-    }
-    scr_dyn_release(descriptor);
-    if (had && configurable) scr_dyn_obj_delete_symbol_field(holder, key);
-    bool gone = had && configurable && scr_dyn_own_symbol_entry(holder, key) == NULL;
+    bool present = scr_dyn_own_symbol_entry(holder, key) != NULL;
     scr_dyn_release(holder);
-    return had ? gone : true;
+    if (!present) return true;
+    scr_dyn_key_delete_computed(target, key, false);
+    if (scr_exc_pending()) return false;
+    return !scr_napi_has_symbol(target, key, true);
   }
   bool had = scr_dyn_has_own(target, key->v.str);
   if (had) scr_dyn_key_delete(target, key->v.str, false);

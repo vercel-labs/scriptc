@@ -202,7 +202,11 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p3 exports_names count=3");
       expect(text).toContain("p3 all_names count=3");
       expect(text).toContain("p3 frozen_add status=0 present=0");
-      expect(text).toContain("p3 symbol_array status=0 deleted=1 present=0");
+      expect(text).toContain("p3 getter_only status=0 got=9");
+      // The symbol entry is on the array's own table: it is gone after the
+      // delete, and the read answers undefined. A non-configurable one stays.
+      expect(text).toContain("p3 symbol_array status=0 deleted=1 present=0 back=0");
+      expect(text).toContain("p3 symbol_array_fixed status=0 deleted=0 present=1");
       expect(text).toContain("p3 symbol_undefined present=1");
       expect(text).toContain("p3 exports_accessor status=0");
       expect(text).toContain("driver accessor 1");

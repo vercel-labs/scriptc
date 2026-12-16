@@ -25,6 +25,14 @@ Object.defineProperty(module.exports, "probe", {
   enumerable: false,
   configurable: true,
 });
+// A getter-only own accessor: a Node-API write to it is a successful no-op
+// that keeps the getter's answer, in every mode.
+Object.defineProperty(module.exports, "only_get", {
+  configurable: true,
+  get() {
+    return 9;
+  },
+});
 
 if (mode === "load") {
   // The addon writes exports.acc during its init; the setter counts the

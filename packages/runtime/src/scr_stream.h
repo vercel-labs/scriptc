@@ -456,6 +456,9 @@ ScrStream *scr_stream_native_readable_of_dyn(const struct ScrDyn *value);
 /* The stream a view holds for a prototype method that runs on its receiver
  * (+1), or NULL. */
 ScrStream *scr_stream_view_receiver_stream(const struct ScrDyn *view);
+/* The native stream behind a checked-dynamic value (+1), either side, or
+ * NULL for a value that holds none. */
+ScrStream *scr_stream_native_of_dyn(const struct ScrDyn *value);
 /* unshift(chunk[, encoding]) from a checked-dynamic call: object-mode
  * chunks, string encodings and Node's boolean answer. */
 struct ScrDyn *scr_stream_dyn_unshift(struct ScrStream *stream, struct ScrDyn *const *args,

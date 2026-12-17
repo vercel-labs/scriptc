@@ -849,6 +849,7 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
       }
       return inner;
     }
+    if (inner.type.kind === "dyn") return inner;
     return lowerer.maybeNarrow(inner, expr);
   }
   if (ts.isSatisfiesExpression(expr)) {

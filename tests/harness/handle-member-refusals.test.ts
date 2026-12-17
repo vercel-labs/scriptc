@@ -19,9 +19,12 @@ const execFileAsync = promisify(execFile);
 // refuses at compile time rather than diverging. A graph walker reaching a
 // handle with added properties refuses for the same reason: it cannot see
 // the table yet.
-async function run(source: string): Promise<{ stdout: string; stderr: string }> {
+async function run(
+  source: string,
+  extension: "mjs" | "ts" = "mjs",
+): Promise<{ stdout: string; stderr: string }> {
   const outDir = mkdtempSync(join(tmpdir(), "scriptc-handle-member-refusals-"));
-  const entry = join(outDir, "main.mjs");
+  const entry = join(outDir, `main.${extension}`);
   writeFileSync(entry, source);
   const result = await compile(entry, {
     backend: "llvm",
@@ -262,4 +265,32 @@ function f(o) { return Object.isExtensible(o); }
 console.log(f(new Date(0)));
 `);
   expect(stderr).toContain("Object.isExtensible of a Date is not supported yet");
+});
+
+test("a delete installs the table that lets a reflected definition add own properties", async () => {
+  const { stdout, stderr } = await run(
+    `import { isDeepStrictEqual } from "node:util";
+function attempt(label: string, body: () => unknown): void {
+  try {
+    body();
+    console.log(label + " printed");
+  } catch (error) {
+    console.log(label + " " + (error as Error).message);
+  }
+}
+const added = new Date(0);
+Reflect.deleteProperty(added, "absent");
+Reflect.defineProperty(added, "tag", { value: 1, enumerable: true });
+attempt("dynamic", () => console.log(isDeepStrictEqual(added as unknown, new Date(0) as unknown)));
+attempt("plain", () => console.log(isDeepStrictEqual(new Date(0) as unknown, new Date(0) as unknown)));
+`,
+    "ts",
+  );
+  expect(stdout.split("\n")).toEqual([
+    "dynamic util.isDeepStrictEqual of a Date, RegExp, Map, Set or buffer with added own properties is not supported yet",
+    "true",
+    "plain printed",
+    "",
+  ]);
+  expect(stderr).toBe("");
 });

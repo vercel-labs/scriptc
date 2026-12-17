@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/for-of-untyped-array-builtin-iterator.js"
+ ],
+ "diags": []
+}

@@ -47,6 +47,8 @@ const STACK_READS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   // heading and then captures the frames, so its program keeps them too.
   "console.instTraceArgs",
   "util.getCallSites",
+  // A producer entry wrapper reads the frames for its language traceback.
+  "traceback.capture",
 ]);
 
 /** Lib calls that touch the Error stack formatter: reading or assigning

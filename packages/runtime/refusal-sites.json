@@ -727,20 +727,14 @@
  },
  {
   "file": "scr_fs_stream.c",
-  "function": "scr_fss_refuse_overrides",
-  "message": "the fs stream option 'fs' is not supported yet (custom file system implementations)",
-  "code": "SC2020"
- },
- {
-  "file": "scr_fs_stream.c",
-  "function": "scr_fss_refuse_overrides",
+  "function": "scr_fss_new",
   "message": "the fs stream option 'windowsHandle' is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_fs_stream.c",
   "function": "scr_fss_new",
-  "message": "the WriteStream option 'encoding' is not supported yet (utf8, the default, is the write-side string encoding)",
+  "message": "the fs stream option 'fs' is not supported yet (custom file system implementations)",
   "code": "SC2020"
  },
  {
@@ -1095,6 +1089,12 @@
   "file": "scr_json.c",
   "function": "scr_dyn_class_integrity_fence",
   "message": " of a class instance held in an untyped value is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_json.c",
+  "function": "scr_dyn_island_set_key",
+  "message": "Assigning a property inherited through a Proxy or __proto__ on a Node island prototype is not supported yet",
   "code": "SC2020"
  },
  {
@@ -1764,6 +1764,12 @@
   "code": "SC2020"
  },
  {
+  "file": "scr_shared.c",
+  "function": "scr_wait_async_wake",
+  "message": "Atomics.waitAsync with a pending wait is not supported by this library target",
+  "code": "SC2020"
+ },
+ {
   "file": "scr_stream.c",
   "function": "scr_stream_next_str_fence",
   "message": "for-await over a stream with an encoding set is not supported yet in typed code (chunks are Buffers here)",
@@ -2118,12 +2124,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_util_style.c",
-  "function": "scr_util_style_text",
-  "message": "util.styleText over native custom streams is not supported yet",
-  "code": "SC2020"
- },
- {
   "file": "scr_util_timing.c",
   "function": "ut_set_ref",
   "message": "util.throttle ref() and unref() after the throttled function is unreachable have no lowering",
@@ -2179,12 +2179,6 @@
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_transfer_list_form",
-  "message": "This postMessage transfer argument is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
   "function": "scr_worker_view_invoke",
   "message": "prependListener is not supported on a MessagePort",
   "code": "SC2020"
@@ -2203,19 +2197,7 @@
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_arguments",
-  "message": "Worker argv strings containing null bytes are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
-  "function": "scr_worker_option_read",
-  "message": "Worker option accessors are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
-  "function": "scr_worker_options_supported",
+  "function": "scr_worker_option_unsupported",
   "message": "This Worker constructor option is not supported yet",
   "code": "SC2020"
  },
@@ -2284,12 +2266,6 @@
   "function": "scr_fs_cb_schedule",
   "message": "Filesystem callbacks require an executable event loop",
   "code": "SC4005"
- },
- {
-  "file": "scr_bytes_io.c",
-  "function": "scr_fs_stream_path",
-  "message": "Runtime numeric filesystem flags have no portable native lowering",
-  "code": "SC2020"
  },
  {
   "file": "scr_bytes_io.c",
@@ -2523,12 +2499,6 @@
   "file": "scr_pki.c",
   "function": "sp_ed",
   "message": "",
-  "code": "SC2020"
- },
- {
-  "file": "scr_shared.c",
-  "function": "scr_wait_async_wake",
-  "message": "Atomics.waitAsync with a pending wait is not supported by this library target",
   "code": "SC2020"
  },
  {

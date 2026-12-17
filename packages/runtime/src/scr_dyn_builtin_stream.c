@@ -212,13 +212,17 @@ static ScrDyn *bcs_stream_value(ScrStream *s) {
   return scr_dyn_builtin_stream_view(s);
 }
 
+static ScrStream *bcs_receiver(ScrDyn *self) {
+  ScrStream *s = bcs_of(self);
+  if (s != NULL) return scr_stream_retain(s);
+  return scr_stream_view_receiver_stream(self);
+}
+
 /* The receiver's stream for a prototype method, +1 for the caller to
  * release; throws Node's TypeError (reading the state of a non-stream) and
  * answers NULL. */
 static ScrStream *bcs_need(ScrDyn *self, const char *reading) {
-  ScrStream *s = bcs_of(self);
-  if (s) return scr_stream_retain(s);
-  s = scr_stream_view_receiver_stream(self);
+  ScrStream *s = bcs_receiver(self);
   if (s) return s;
   char message[128];
   if (bcs_nullish(self)) {
@@ -1505,9 +1509,7 @@ static ScrDyn *bcs_getter_call(ScrClosure *closure, ScrDyn *const *args, size_t 
   (void)argc;
   int property = (int)scr_box_get_f64(closure->caps[0]);
   ScrDyn *self = scr_dyn_this_get();
-  ScrStream *s = bcs_of(self);
-  if (s != NULL) s = scr_stream_retain(s);
-  else s = scr_stream_view_receiver_stream(self);
+  ScrStream *s = bcs_receiver(self);
   scr_dyn_release(self);
   /* Node's getters answer undefined (or false) before the constructor ran. */
   if (!s) return property == BCS_P_DESTROYED ? scr_dyn_new_bool(false) : bcs_undefined();
@@ -1542,9 +1544,7 @@ static ScrDyn *bcs_getter_call(ScrClosure *closure, ScrDyn *const *args, size_t 
 static ScrDyn *bcs_setter_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   int property = (int)scr_box_get_f64(closure->caps[0]);
   ScrDyn *self = scr_dyn_this_get();
-  ScrStream *s = bcs_of(self);
-  if (s != NULL) s = scr_stream_retain(s);
-  else s = scr_stream_view_receiver_stream(self);
+  ScrStream *s = bcs_receiver(self);
   scr_dyn_release(self);
   if (s != NULL && property == BCS_P_DESTROYED)
     scr_stream_set_destroyed(s, scr_dyn_truthy(bcs_arg(args, argc, 0)));

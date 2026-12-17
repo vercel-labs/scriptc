@@ -10796,7 +10796,6 @@ static bool scr_stream_dyn_pipe_member(const char *name, size_t len) {
 
 ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
   ScrDyn *view = scr_dyn_new_obj();
-  ScrDyn *prototype = scr_dyn_new_obj();
   ScrDyn *base = NULL;
   if (scr_stream_class_prototype_hook != NULL) {
     if (stream->cls != NULL) base = scr_stream_class_prototype_hook(stream->cls);
@@ -10807,7 +10806,8 @@ ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
   if (shared) base = scr_stream_readable_prototype();
   bool plain = stream->st->has_r && (stream->cls == NULL || strcmp(stream->cls, "Readable") == 0);
   bool inherited_pipe = !shared && base != NULL && stream->st->has_r;
-  for (size_t i = 0; i < sizeof scr_stream_dyn_methods / sizeof *scr_stream_dyn_methods; i++) {
+  ScrDyn *prototype = plain && base != NULL ? NULL : scr_dyn_new_obj();
+  for (size_t i = 0; prototype != NULL && i < sizeof scr_stream_dyn_methods / sizeof *scr_stream_dyn_methods; i++) {
     const ScrStreamDynName *method = &scr_stream_dyn_methods[i];
     if (inherited_pipe && scr_stream_dyn_pipe_member(method->name, method->len)) continue;
     ScrClosure *cb = scr_closure_new((void *)scr_stream_view_call, 2);
@@ -10828,18 +10828,20 @@ ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
         flowing < 0 ? scr_dyn_new_null() : scr_dyn_new_bool(flowing == 1));
   }
   if (stream->st->native && stream->st->native_ops && stream->st->native_ops->view) {
-    ScrClosure *cb = scr_closure_new((void *)scr_stream_view_call, 2);
-    cb->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, scr_stream_trace);
-    cb->caps[1] = scr_box_new(SCR_BOX_STR);
-    scr_box_set_ref(cb->caps[0], scr_stream_retain(stream));
-    scr_box_set_ref(cb->caps[1], scr_str_new("close", 5));
-    scr_dyn_obj_set(prototype, "close", 5,
-        scr_dyn_new_func(cb, scr_stream_view_call, 0, "native stream method", "close"));
+    if (prototype != NULL) {
+      ScrClosure *cb = scr_closure_new((void *)scr_stream_view_call, 2);
+      cb->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, scr_stream_trace);
+      cb->caps[1] = scr_box_new(SCR_BOX_STR);
+      scr_box_set_ref(cb->caps[0], scr_stream_retain(stream));
+      scr_box_set_ref(cb->caps[1], scr_str_new("close", 5));
+      scr_dyn_obj_set(prototype, "close", 5,
+          scr_dyn_new_func(cb, scr_stream_view_call, 0, "native stream method", "close"));
+    }
     stream->st->native_ops->view(stream, view);
   }
   {
     ScrDyn *async_dispose_symbol = scr_dyn_async_dispose_symbol_value();
-    if (async_dispose_symbol) {
+    if (prototype != NULL && async_dispose_symbol) {
       ScrClosure *cb = scr_closure_new((void *)scr_stream_view_call, 2);
       cb->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, scr_stream_trace);
       cb->caps[1] = scr_box_new(SCR_BOX_STR);
@@ -10855,7 +10857,7 @@ ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
    * hands the stream on, names the class the stream was built from. It is
    * inherited from the prototype and non-enumerable there, as Node's is, so
    * it stays out of Object.keys and object spreads. */
-  if (stream->cls != NULL) {
+  if (prototype != NULL && stream->cls != NULL) {
     ScrClosure *cb = scr_closure_new((void *)scr_stream_view_call, 2);
     cb->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, scr_stream_trace);
     cb->caps[1] = scr_box_new(SCR_BOX_STR);

@@ -138,6 +138,7 @@ static void scr_child_warn_shell_args(void) {
 }
 
 typedef struct ScrIpc ScrIpc;
+static void scr_ipc_listener_hooks_install(void);
 static ScrIpc *scr_ipc_new(ScrChildStream *reader, ScrChildWriter *writer);
 static ScrIpc *scr_ipc_retain(ScrIpc *ipc);
 static void scr_ipc_release(ScrIpc *ipc);
@@ -9672,15 +9673,20 @@ static ScrDyn *scr_spawn_option(const ScrDyn *options, const char *name) {
   return scr_dyn_obj_read(options, name, strlen(name));
 }
 
-static void scr_spawn_refuse(const char *feature) {
+/* The SC2020 refusal for a computed option the native tier lacks, named by `form`. */
+static void scr_spawn_refuse_form(const char *form, const char *feature) {
   ScrJsonBuf message;
   scr_jb_init(&message);
-  scr_jb_puts(&message, "spawn with ");
+  scr_jb_puts(&message, form);
   scr_jb_puts(&message, feature);
   scr_jb_puts(&message, " has no native lowering");
   ScrStr *text = scr_jb_finish(&message);
   scr_throw_error_msg_code(SCR_ERR_ERROR, text->data, text->len, "SC2020");
   scr_str_release(text);
+}
+
+static void scr_spawn_refuse(const char *feature) {
+  scr_spawn_refuse_form("spawn with ", feature);
 }
 
 static bool scr_spawn_stdio_mode(const ScrDyn *value, int slot,
@@ -9888,17 +9894,9 @@ done:
 }
 
 #ifdef SCR_CHILD_CP_OPTIONS
-/* The SC2020 refusal of a computed spawnSync option the native tier does
- * not implement, thrown where Node would start the child. */
+/* The same refusal for the sync form, which names itself. */
 static void scr_spawn_sync_refuse(const char *feature) {
-  ScrJsonBuf message;
-  scr_jb_init(&message);
-  scr_jb_puts(&message, "spawnSync with ");
-  scr_jb_puts(&message, feature);
-  scr_jb_puts(&message, " has no native lowering");
-  ScrStr *text = scr_jb_finish(&message);
-  scr_throw_error_msg_code(SCR_ERR_ERROR, text->data, text->len, "SC2020");
-  scr_str_release(text);
+  scr_spawn_refuse_form("spawnSync with ", feature);
 }
 
 /* One option read from the copied options: a typed reference is materialized,
@@ -9942,6 +9940,15 @@ enum {
   SCR_SPAWN_STDIO_INVALID = 7,
 };
 
+/* The three stream names both ladders place in a sync child, and the mode each one runs as. */
+static bool scr_spawn_sync_stdio_stream(const ScrStr *s, int *kind) {
+  if (s->len == 4 && !memcmp(s->data, "pipe", 4)) *kind = SCR_SPAWN_STDIO_PIPE;
+  else if (s->len == 6 && !memcmp(s->data, "ignore", 6)) *kind = SCR_SPAWN_STDIO_IGNORE;
+  else if (s->len == 7 && !memcmp(s->data, "inherit", 7)) *kind = SCR_SPAWN_STDIO_INHERIT;
+  else return false;
+  return true;
+}
+
 /* getValidStdio's ladder for one entry the tier reads without running any
  * code of the value: the three stream names, 'ipc', a descriptor number, and
  * the shapes that reach Node's final ERR_INVALID_ARG_VALUE. */
@@ -9949,9 +9956,8 @@ static int scr_spawn_sync_stdio_entry(const ScrDyn *value) {
   if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) return SCR_SPAWN_STDIO_PIPE;
   if (value->kind == SCR_DYN_STR) {
     const ScrStr *s = value->v.str;
-    if (s->len == 4 && !memcmp(s->data, "pipe", 4)) return SCR_SPAWN_STDIO_PIPE;
-    if (s->len == 6 && !memcmp(s->data, "ignore", 6)) return SCR_SPAWN_STDIO_IGNORE;
-    if (s->len == 7 && !memcmp(s->data, "inherit", 7)) return SCR_SPAWN_STDIO_INHERIT;
+    int kind = SCR_SPAWN_STDIO_PIPE;
+    if (scr_spawn_sync_stdio_stream(s, &kind)) return kind;
     if (s->len == 3 && !memcmp(s->data, "ipc", 3)) return SCR_SPAWN_STDIO_IPC;
     return SCR_SPAWN_STDIO_UNPLACEABLE;
   }
@@ -10017,24 +10023,11 @@ static bool scr_spawn_sync_stdio_array_entry(const ScrDyn *value, int *kind) {
   return scr_spawn_sync_stdio_object(value, kind);
 }
 
-/* The stream names the stdio shortcut accepts for every descriptor, and the
- * mode each one runs as: 'overlapped' asks for a pipe the sync forms run
- * without overlap. false for any other name. */
+/* The stdio shortcut's names; 'overlapped' asks for a pipe the sync forms run without overlap. */
 static bool scr_spawn_sync_stdio_name(const ScrStr *s, int *kind) {
-  if (s->len == 4 && !memcmp(s->data, "pipe", 4)) {
-    *kind = SCR_SPAWN_STDIO_PIPE;
-    return true;
-  }
+  if (scr_spawn_sync_stdio_stream(s, kind)) return true;
   if (s->len == 10 && !memcmp(s->data, "overlapped", 10)) {
     *kind = SCR_SPAWN_STDIO_PIPE;
-    return true;
-  }
-  if (s->len == 6 && !memcmp(s->data, "ignore", 6)) {
-    *kind = SCR_SPAWN_STDIO_IGNORE;
-    return true;
-  }
-  if (s->len == 7 && !memcmp(s->data, "inherit", 7)) {
-    *kind = SCR_SPAWN_STDIO_INHERIT;
     return true;
   }
   return false;
@@ -10225,7 +10218,7 @@ ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *opt
   if (!value || scr_exc_pending()) goto done;
   if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
     if (value->kind == SCR_DYN_STR) {
-      if (refusal == NULL) refusal = "a custom shell executable";
+      if (value->v.str->len > 0 && refusal == NULL) refusal = "a custom shell executable";
     } else if (value->kind != SCR_DYN_BOOL) {
       scr_dyn_prop_type_fail("options.shell", "one of type boolean or string", value);
       goto done;
@@ -11219,6 +11212,11 @@ double scr_process_fork_target(double target_count) {
   ScrChildWriter *writer = scr_child_writer_new((int)write_handle);
 #endif
   scr_process_ipc = scr_ipc_new(reader, writer);
+  /* The channel's listener introspection hooks are published here, not from a
+   * unit constructor: a constructor is a link root, and it would keep the
+   * hooks and the dyn/array release paths they call in every program that
+   * links the runtime pack (the tree-shaking contract). */
+  scr_ipc_listener_hooks_install();
   scr_process_fork_id = target;
   return target;
 }
@@ -11444,6 +11442,9 @@ static void scr_ipc_process_remove_everything(void) {
   scr_ipc_listener_balance(scr_process_ipc);
 }
 
+/* Published by scr_process_fork_target when it creates the process channel;
+ * until then the program has no channel, so the introspection entry points
+ * answer as an absent one (scr_async_dyn.c reads these). */
 static ScrProcessIpcListenerHooks scr_ipc_listener_hooks = {
     .listener_count = scr_ipc_process_listener_count,
     .listeners = scr_ipc_process_listeners,
@@ -11451,7 +11452,7 @@ static ScrProcessIpcListenerHooks scr_ipc_listener_hooks = {
     .remove_everything = scr_ipc_process_remove_everything,
 };
 
-__attribute__((constructor)) static void scr_ipc_listener_hooks_install(void) {
+static void scr_ipc_listener_hooks_install(void) {
   scr_process_ipc_listener_hooks = &scr_ipc_listener_hooks;
 }
 

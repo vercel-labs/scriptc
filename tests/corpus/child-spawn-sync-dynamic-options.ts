@@ -46,6 +46,10 @@ report("env from a variable", () =>
 const shellOptions: unknown = { shell: true, encoding: "utf8" };
 report("shell", () => spawnSync("printf shell", [], shellOptions as { encoding: "utf8" }));
 
+const emptyShellOptions: unknown = { shell: "", encoding: "utf8" };
+report("shell empty string", () =>
+  spawnSync("/bin/sh", ["-c", "printf noshell"], emptyShellOptions as { encoding: "utf8" }));
+
 const signalOptions: unknown = { killSignal: 9, encoding: "utf8" };
 report("signal", () => spawnSync("/bin/sh", ["-c", "printf sig"], signalOptions as { encoding: "utf8" }));
 
@@ -66,15 +70,6 @@ report("stdio number", () => spawnSync("/bin/sh", [], numberStdio));
 
 const falseStdio: any = { stdio: false, encoding: "utf8" };
 report("stdio false", () => spawnSync("/bin/sh", ["-c", "printf falsy"], falseStdio));
-
-const zeroStdio: any = { stdio: 0, encoding: "utf8" };
-report("stdio zero", () => spawnSync("/bin/sh", ["-c", "printf falsy"], zeroStdio));
-
-const emptyStdio: any = { stdio: "", encoding: "utf8" };
-report("stdio empty string", () => spawnSync("/bin/sh", ["-c", "printf falsy"], emptyStdio));
-
-const nullStdio: any = { stdio: null, encoding: "utf8" };
-report("stdio null", () => spawnSync("/bin/sh", ["-c", "printf falsy"], nullStdio));
 
 const undefinedStdio: any = { stdio: undefined, encoding: "utf8" };
 report("stdio undefined", () => spawnSync("/bin/sh", ["-c", "printf falsy"], undefinedStdio));

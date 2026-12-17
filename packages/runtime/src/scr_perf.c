@@ -202,19 +202,13 @@ static void scr_perf_view_reserve(size_t n) {
 }
 
 static void scr_perf_observers_enqueue(const ScrPerfEntry *entry);
+static void scr_perf_buffer_append(ScrPerfBuffer *b, ScrPerfEntry entry);
 static ScrPerfEntry scr_perf_entry_copy(const ScrPerfEntry *e);
 
 static void scr_perf_push(ScrPerfBuffer *b, ScrPerfEntry entry) {
   /* The serial exists before any observer copy is made. */
   entry.id = ++scr_perf_next_id;
-  if (b->len == b->cap) {
-    size_t cap = b->cap ? b->cap * 2 : 16;
-    ScrPerfEntry *items = realloc(b->items, cap * sizeof *items);
-    if (!items) scr_trap("scriptc: out of memory\n");
-    b->items = items;
-    b->cap = cap;
-  }
-  b->items[b->len++] = entry;
+  scr_perf_buffer_append(b, entry);
   scr_perf_last = b;
   scr_perf_view_reserve(1);
   scr_perf_view[0] = entry;

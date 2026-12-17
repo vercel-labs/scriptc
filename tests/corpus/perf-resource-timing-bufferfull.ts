@@ -1,8 +1,3 @@
-// The resource timing buffer's full event: an entry that arrives with the
-// buffer full is held for the buffer-full drain, which fires
-// 'resourcetimingbufferfull' from the check phase — to the listeners
-// addEventListener registered and to the onresourcetimingbufferfull
-// attribute — and then drops the held entries the timeline has no room for.
 import { performance } from "node:perf_hooks";
 
 performance.setResourceTimingBufferSize(2);

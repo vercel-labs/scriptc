@@ -1,7 +1,3 @@
-// The buffer-full drain's passes: raising the limit before the drain lets
-// Node copy the same held entry in until the timeline fills, firing the
-// event once per pass, and the latch stays set while listeners run, so a
-// resource a listener marks joins the batch it was dispatched for.
 import { performance } from "node:perf_hooks";
 
 class Listener {

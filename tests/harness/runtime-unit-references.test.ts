@@ -86,10 +86,6 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
   // symbol keys are scr_symbol.c's, which every feature selecting the unit
   // requires (LINK_FEATURE_REQUIREMENTS).
   "scr_event_target.c -> scr_dyn_invoke.c": ["scr_dyn_invoke"],
-  // performance is an EventTarget: the buffer-full event dispatches through
-  // scr_event_target.c, and only the calls that can reach it — the entry
-  // that overflows the buffer, the listener registration and the handler
-  // attribute — select the eventTarget feature with them.
   "scr_perf.c -> scr_event_target.c": [
     "scr_et_add_listener",
     "scr_et_core_init",

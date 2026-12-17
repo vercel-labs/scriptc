@@ -177,6 +177,10 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_perf.c", "dynAsync"],
   // perf_hooks event-loop metrics, only for programs that read them.
   ["scr_perf_loop.c", "perfLoop"],
+  // The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.h). Linked
+  // only for a program that can create a proxy, so a program that cannot does
+  // not link the descriptor and set invariants those paths reach.
+  ["scr_dyn_proxy_ops.c", "proxy"],
   // The URLPattern global.
   ["scr_urlpattern.c", "urlPattern"],
   // Module namespace objects as checked-dynamic values.
@@ -220,6 +224,10 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_mime.c", "mime"],
   // node:sqlite over the vendored SQLite archive (see vendorArchives).
   ["scr_sqlite.c", "sqlite"],
+  // The Node-API addon host (scr_napi.c): process.dlopen's loader and the
+  // napi_* C ABI an addon resolves against. Linked only by a program that
+  // loads an addon, and the only unit whose symbols the executable exports.
+  ["scr_napi.c", "napi"],
   // `scriptc build --large-pages`: executable code on transparent huge pages (Linux).
   ["scr_text_pages.c", "largePages"],
   ["scr_webstreams.c", "webStreams"],

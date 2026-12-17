@@ -29,7 +29,7 @@ declare module "http2" {
     readonly rawTrailers: string[];
     readonly statusCode: number | undefined;
     readonly socket: Socket;
-    readonly headers: { [name: string]: string | undefined };
+    readonly headers: { [name: string]: string | string[] | undefined };
     readonly stream: ServerHttp2Stream;
     /* The request's :authority and :scheme pseudo-headers. */
     readonly authority: string;
@@ -64,6 +64,7 @@ declare module "http2" {
     once(event: "error", listener: (err: Error) => void): void;
   }
   export interface Http2ServerResponse {
+    readonly stream: ServerHttp2Stream;
     readonly headersSent: boolean;
     readonly writableEnded: boolean;
     readonly writableCorked: number;

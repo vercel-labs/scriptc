@@ -10,6 +10,7 @@ import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   executableHardeningLinkerArgs,
+  executableNapiLinkerArgs,
   executableOptimizationLinkerArgs,
   executableStripLinkerArgs,
   windowsSubsystemLinkerArgs,
@@ -310,6 +311,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   ),
   unit((u) => u.opts.wasm, "scr_wasm.c"),
   unit((u) => u.opts.wasmStreaming === true, "scr_wasm_streaming.c"),
+  // Node-API addon loading: the napi_* host ABI an addon resolves against.
+  unit((u) => u.opts.napi === true, "scr_napi.c"),
   // Module namespace objects as checked-dynamic values.
   unit((u) => u.opts.moduleNamespace === true, "scr_module_namespace.c"),
   // A module namespace as the frozen null-prototype object typed code sees.
@@ -618,6 +621,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unitArgs((u) => (u.tlsCa && targetPlatform(u.driver) === "win32" ? ["-lcrypt32"] : [])),
   // Fetch uses the native network, TLS, and HTTP runtime.
   unit((u) => u.nativeFetch, "scr_fetch.c"),
+  // The Proxy global's descriptor and set paths, linked only for a program
+  // that can create a proxy (runtime-features.ts proxy).
+  unit((u) => u.opts.proxy === true, "scr_dyn_proxy_ops.c"),
   unit((u) => u.opts.urlPattern === true, "scr_urlpattern.c"),
   unit((u) => u.opts.webSocket === true, "scr_websocket.c"),
   unit(
@@ -844,6 +850,7 @@ export async function compileCInternal(
   const executableLinkFlags = [
     ...executableSectionFlags.link,
     ...executableHardeningLinkerArgs(targetPlatform(driver), isMuslTarget(driver)),
+    ...(opts.napi === true ? executableNapiLinkerArgs(targetPlatform(driver), true) : []),
     ...executableOptimizationLinkerArgs(targetPlatform(driver), optimization, isMuslTarget(driver)),
     ...executableStripLinkerArgs(targetPlatform(driver), opts.strip ?? false),
     ...windowsSubsystemArgs,

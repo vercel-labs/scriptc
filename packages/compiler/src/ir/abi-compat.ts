@@ -38,7 +38,7 @@ export const IR_ABI_COMPAT_TABLE: readonly IrAbiCompatRange[] = [
   {
     irVersion: 17,
     minAbi: 54,
-    maxAbi: 54,
+    maxAbi: 55,
     capabilityMinAbi: {},
   },
 ];

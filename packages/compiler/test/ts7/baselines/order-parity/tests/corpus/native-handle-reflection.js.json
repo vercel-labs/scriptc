@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/native-handle-reflection.js"
+ ],
+ "diags": []
+}

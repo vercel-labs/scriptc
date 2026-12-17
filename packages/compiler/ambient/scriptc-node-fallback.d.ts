@@ -467,6 +467,10 @@ declare var process: {
   umask(mask?: number): number;
   /* chdir(2) — failures throw Node's fs-shaped catchable error. */
   chdir(directory: string): void;
+  /* Load a Node-API addon. The runtime answers the addon's napi_* calls
+   * itself; raw V8/NAN addons and --static builds are refused with Node's
+   * ERR_DLOPEN_FAILED. */
+  dlopen(module: object, filename: string, flags?: number): void;
   loadEnvFile(path?: string | URL | Uint8Array): void;
   /* The extra CLI arguments Node itself consumed (--expose-internals,
    * ...): a compiled binary consumed none, so this is always []. */

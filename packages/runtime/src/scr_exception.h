@@ -66,7 +66,11 @@ typedef struct ScrStackFrame {
   /* The call or throw site the frame is running, when the compiler records
    * positions: `fn` (NULL for a module's top-level code, whose line prints
    * the bare position), the script, and the 1-based line and column. A
-   * frame with line 0 holds its one constant `text` line. */
+   * frame with line 0 holds its one constant `text` line — or, in a build
+   * that records no positions, its `fn` name and `script` file, with `text`
+   * NULL (scr_stack_enter_named): the line `    at name (file)` is built
+   * when a stack is formatted, so the module keeps one copy of the file
+   * path instead of one per function. */
   const char *fn;
   const char *script;
   unsigned line;
@@ -74,6 +78,10 @@ typedef struct ScrStackFrame {
 } ScrStackFrame;
 
 void scr_stack_enter(ScrStackFrame *frame, const char *text);
+/* Enter a frame that names itself by its function name (NULL for a module's
+ * top-level code) and its source file, without positions: the formatter
+ * prints `    at name (file)`, or `    at file` when `name` is NULL. */
+void scr_stack_enter_named(ScrStackFrame *frame, const char *name, const char *file);
 void scr_stack_leave(ScrStackFrame *frame);
 ScrStr *scr_stack_capture(void); /* +1, NULL when no source frames exist */
 /* util.getCallSites([frameCount][, options]): the running source frames as

@@ -6592,40 +6592,15 @@ bool scr_insp_format_read_options(const ScrDyn *options, ScrInspFormatOptions *o
   }
   INSP_OPT("numericSeparator");
   if (present) o->numeric_separator = scr_dyn_truthy(value);
-  /* The options whose non-default values change renderings this runtime
-   * does not produce. */
-  static const struct {
-    const char *key;
-    int kind; /* 0: falsy, 1: true */
-  } fixed[] = {
-      {"showProxy", 0}, {"stylize", 0},
-  };
-  for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++) {
-    INSP_OPT(fixed[i].key);
-    if (!present) continue;
-    bool at_default = fixed[i].kind == 0 ? !scr_dyn_truthy(value)
-                                         : value->kind == SCR_DYN_BOOL && value->v.b;
-    if (strcmp(fixed[i].key, "stylize") == 0) at_default = false;
-    /* The stylize function a custom inspect function received (options
-     * passed back into util.inspect) is the default for its colors. */
-    if (!at_default && strcmp(fixed[i].key, "stylize") == 0 && insp_own_stylize(value, o->colors))
-      at_default = true;
-    /* stylize is replaced by the color stylizer when colors is set. */
-    if (!at_default && !(o->colors && strcmp(fixed[i].key, "stylize") == 0)) {
-      if (strcmp(fixed[i].key, "stylize") == 0) {
-        scr_dyn_release(o->stylize);
-        o->stylize = scr_dyn_retain(value);
-        continue;
-      }
-      InspBuf b = {0};
-      ib_cstr(&b, "with the ");
-      ib_cstr(&b, fixed[i].key);
-      ib_cstr(&b, " option has no lowering");
-      ScrStr *what = ib_take(&b);
-      insp_fmt_fence(o, what->data);
-      scr_str_release(what);
-      goto done;
-    }
+  INSP_OPT("showProxy");
+  if (present && scr_dyn_truthy(value)) {
+    insp_fmt_fence(o, "with the showProxy option has no lowering");
+    goto done;
+  }
+  INSP_OPT("stylize");
+  if (present && !o->colors && !insp_own_stylize(value, o->colors)) {
+    scr_dyn_release(o->stylize);
+    o->stylize = scr_dyn_retain(value);
   }
 #undef INSP_OPT
   /* Keys inspect does not read: the custom functions receive them. */

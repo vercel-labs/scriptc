@@ -974,7 +974,7 @@
  {
   "file": "scr_inspect.c",
   "function": "scr_insp_format_read_options",
-  "message": " option has no lowering",
+  "message": "with the showProxy option has no lowering",
   "code": "SC2020"
  },
  {

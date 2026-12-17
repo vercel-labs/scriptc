@@ -1549,40 +1549,6 @@ static bool scr_intl_segmenter_lookup(const char *icu, char *out, size_t size) {
   return true;
 }
 
-/** The ICU locale id and BCP 47 tag a tag resolves to by ECMA-402's
- * LookupMatcher over ICU's available locales; false when none matched. */
-static bool scr_intl_lookup_locale(const char *icu, char *out, size_t size) {
-  UErrorCode status = U_ZERO_ERROR;
-  UEnumeration *available = uloc_openAvailableByType(ULOC_AVAILABLE_DEFAULT, &status);
-  if (U_FAILURE(status) || available == NULL) {
-    if (available != NULL) uenum_close(available);
-    return false;
-  }
-  const char *keywords = strchr(icu, '@');
-  const size_t base_len = keywords != NULL ? (size_t)(keywords - icu) : strlen(icu);
-  char candidate[ULOC_FULLNAME_CAPACITY];
-  bool matched = false;
-  if (base_len < sizeof candidate) {
-    memcpy(candidate, icu, base_len);
-    candidate[base_len] = '\0';
-    while (candidate[0] != '\0') {
-      if (scr_intl_locale_listed(available, candidate) ||
-          scr_intl_locale_likely(available, candidate, sizeof candidate)) {
-        matched = true;
-        break;
-      }
-      char *cut = strrchr(candidate, '_');
-      if (cut == NULL) break;
-      *cut = '\0';
-    }
-  }
-  uenum_close(available);
-  if (!matched) return false;
-  if (keywords != NULL) snprintf(out, size, "%s%s", candidate, keywords);
-  else snprintf(out, size, "%s", candidate);
-  return true;
-}
-
 /** The BCP 47 tag of an ICU locale id, extensions dropped, as
  * resolvedOptions reports it. False with the refusal pending. */
 static bool scr_intl_segmenter_tag(const char *icu, char *tag, size_t size) {
@@ -1610,10 +1576,7 @@ static bool scr_intl_segmenter_locale(ScrDyn *list, char *icu_out, char *tag_out
   bool resolved = false;
   for (size_t i = 0; !resolved && i < (size_t)scr_dyn_arr_len(list); i++) {
     ScrDyn *tag = scr_dyn_arr_at(list, (double)i);
-    if (tag == NULL) {
-      scr_dyn_release(list);
-      return false;
-    }
+    if (tag == NULL) return false;
     char text[ULOC_FULLNAME_CAPACITY];
     char parsed_icu[ULOC_FULLNAME_CAPACITY];
     char canonical[ULOC_FULLNAME_CAPACITY];

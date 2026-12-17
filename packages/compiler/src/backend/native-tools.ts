@@ -301,6 +301,36 @@ function nativeHelperVersion(options: {
   return version;
 }
 
+/** Whether this helper build carries the in-process lld drivers (`link`). */
+export function nativeHelperLinks(options: {
+  executable: string;
+  packageRoot: string;
+  compilerVersion: string;
+  target: NativeTargetSpec;
+  helper: NativeHelperSpec;
+  server?: string | null;
+}): boolean {
+  return helperHasFeature(options, "lld-link");
+}
+
+/** Runs a bundled link on the helper: `link <flavor> -- <lld arguments>`,
+ * either as its own process or on the build's shared server. A failed link
+ * throws the helper's diagnostic, as the other helper commands do. */
+export function runNativeHelperLink(
+  options: {
+    executable: string;
+    packageRoot: string;
+    compilerVersion: string;
+    target: NativeTargetSpec;
+    helper: NativeHelperSpec;
+    server?: string | null;
+  },
+  args: readonly string[],
+): void {
+  verifyNativeHelper(options);
+  runHelperTool(options.server ?? null, options.executable, ["link", ...args]);
+}
+
 /** Whether the helper advertises a protocol feature, such as an option a
  * newer compiler sends and an older helper would reject. */
 function helperHasFeature(

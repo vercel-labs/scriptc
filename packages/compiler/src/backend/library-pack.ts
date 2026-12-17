@@ -149,6 +149,7 @@ export async function compilePackedLibrary(
         dependencyPaths: selection.dependencyPaths,
         programObjectDependencies: [],
         runtimePack: selection,
+        optimization,
       });
     } finally {
       await rm(buildDir, { recursive: true, force: true });

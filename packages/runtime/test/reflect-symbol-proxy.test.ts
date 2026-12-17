@@ -15,6 +15,7 @@ const bin = join(testDir, "build", "test_reflect_symbol_proxy");
 // globals install.
 const SOURCES = [
   "scr_json.c",
+  "scr_dyn_proxy_ops.c",
   "scr_dyn_class_test.c",
   "scr_bigint.c",
   "scr_string.c",

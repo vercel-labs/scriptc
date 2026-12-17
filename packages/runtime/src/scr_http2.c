@@ -5372,7 +5372,7 @@ static void scr_h2_file_call_defer(ScrH2FileCall *c) { scr_h2_file_call_defer_ms
  * stream, a response already initiated, then the status a response source
  * may not carry (204, 205, 304 and a HEAD request have no payload). False
  * with the exception pending. */
-static bool scr_h2_source_ready(ScrH2Stream *st, const ScrArr *pairs) {
+static bool scr_h2_source_guard(ScrH2Stream *st) {
   if (st->destroyed || st->api_destroyed || scr_http2_stream_closed(st)) {
     static const char text[] = "The stream has been destroyed";
     scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "ERR_HTTP2_INVALID_STREAM");
@@ -5383,6 +5383,11 @@ static bool scr_h2_source_ready(ScrH2Stream *st, const ScrArr *pairs) {
     scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "ERR_HTTP2_HEADERS_SENT");
     return false;
   }
+  return true;
+}
+
+static bool scr_h2_source_ready(ScrH2Stream *st, const ScrArr *pairs) {
+  if (!scr_h2_source_guard(st)) return false;
   int raw_status = scr_h2_pairs_status((ScrArr *)pairs);
   double status = raw_status > 0 ? (double)raw_status : 200;
   if (status == 204 || status == 205 || status == 304 || st->head_request) {
@@ -9287,16 +9292,7 @@ static ScrDyn *scr_h2_dyn_number_opt(const ScrDyn *opts, const char *key, bool *
  * Node's argument ladder, then the file source every caller shares. */
 static ScrDyn *scr_h2_dyn_stream_respond_source(ScrH2Stream *st, bool fd_form,
                                                  ScrDyn *const *args, size_t argc) {
-  if (st->destroyed || st->api_destroyed || scr_http2_stream_closed(st)) {
-    static const char text[] = "The stream has been destroyed";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "ERR_HTTP2_INVALID_STREAM");
-    return NULL;
-  }
-  if (st->respond_sent) {
-    static const char text[] = "Response has already been initiated.";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "ERR_HTTP2_HEADERS_SENT");
-    return NULL;
-  }
+  if (!scr_h2_source_guard(st)) return NULL;
   const ScrDyn *opts = argc > 2 ? args[2] : NULL;
   if (!scr_h2_dyn_object_arg(opts, "options", "of type object", false)) return NULL;
   bool has_opts = opts != NULL && opts->kind != SCR_DYN_UNDEF;

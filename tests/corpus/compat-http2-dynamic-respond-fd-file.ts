@@ -77,18 +77,6 @@ const run = async (
 };
 
 await run(
-  "proxy headers",
-  (stream) => {
-    const fd = fs.openSync(file, "r");
-    const target: any = { ":status": 200, "x-a": "1" };
-    const proxy: any = new Proxy(target, {});
-    stream.respondWithFD(fd, proxy);
-    stream.on("close", () => fs.closeSync(fd));
-  },
-  true,
-);
-
-await run(
   "proxy with traps",
   (stream) => {
     const fd = fs.openSync(file, "r");

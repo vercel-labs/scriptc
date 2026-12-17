@@ -15,9 +15,9 @@ static void scr_ws_response_error(const char *text, size_t len) {
 
 /* The MIME type the response carries, in the message Node builds from the
  * value its `headers.get('Content-Type')` answered. */
-static bool scr_ws_mime_error(const ScrDyn *value) {
+static void scr_ws_mime_error(const ScrDyn *value) {
   ScrStr *mime = scr_dyn_string_coerce(value);
-  if (!mime) return false;
+  if (!mime) return;
   ScrJsonBuf text;
   scr_jb_init(&text);
   scr_jb_puts(&text, "WebAssembly response has unsupported MIME type '");
@@ -27,7 +27,6 @@ static bool scr_ws_mime_error(const ScrDyn *value) {
   scr_ws_response_error(message->data, message->len);
   scr_str_release(message);
   scr_str_release(mime);
-  return false;
 }
 
 /* Whether `response` may be streamed, throwing Node's error for one that may
@@ -56,9 +55,9 @@ static bool scr_ws_accept_response(const ScrDyn *response) {
   bool wasm = value->kind == SCR_DYN_STR && value->v.str->len == 16 &&
               memcmp(value->v.str->data, "application/wasm", 16) == 0;
   if (!wasm) {
-    bool reported = scr_ws_mime_error(value);
+    scr_ws_mime_error(value);
     scr_dyn_release(value);
-    return reported;
+    return false;
   }
   scr_dyn_release(value);
   ScrDyn *ok = scr_fetch_response_member((ScrDyn *)response, "ok", 2);

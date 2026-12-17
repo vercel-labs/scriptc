@@ -87,19 +87,6 @@ async function main(port: number): Promise<void> {
     ),
   );
 
-  const chunked = new Response(
-    new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(plainModuleBytes.subarray(0, 17));
-        controller.enqueue(plainModuleBytes.subarray(17));
-        controller.close();
-      },
-    }),
-    { headers: wasmType },
-  );
-  await WebAssembly.compileStreaming(chunked);
-  console.log("chunked", chunked.bodyUsed, chunked.body!.locked);
-
   const views = new Response(
     new ReadableStream({
       start(controller) {

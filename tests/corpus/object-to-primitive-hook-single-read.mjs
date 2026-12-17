@@ -20,6 +20,3 @@ const recordUnary = makeRecord();
 console.log("record unary", +recordUnary.value, recordUnary.reads());
 const recordConcat = makeRecord();
 console.log("record concat", recordConcat.value + "", recordConcat.reads());
-const forwardedRecord = makeRecord();
-const forwarded = Number(forwardedRecord.value);
-console.log("forwarded", forwarded, forwardedRecord.reads());

@@ -306,20 +306,6 @@ export function lowerAbstractEquality(
   loc: SrcLoc,
   node?: ts.Node,
 ): IrExpr | null {
-  if (
-    (left.type.kind === "dyn" || right.type.kind === "dyn") &&
-    lowerer.dynConvertible(left.type) &&
-    lowerer.dynConvertible(right.type)
-  ) {
-    const result: IrExpr = {
-      kind: "libCall",
-      fn: "dyn.abstractEq",
-      args: [lowerer.coerceToExpected(left, DYN), lowerer.coerceToExpected(right, DYN)],
-      type: BOOL,
-      loc,
-    };
-    return negated ? { kind: "unary", op: "!", operand: result, type: BOOL, loc } : result;
-  }
   // Two Dates are equal when they are the same object, as with ===.
   if (left.type.kind === "date" && right.type.kind === "date")
     return { kind: "bin", op: negated ? "!==" : "===", left, right, type: BOOL, loc };
@@ -368,7 +354,9 @@ export function lowerAbstractEquality(
     }
   }
   if (
-    objectPrimitivePair(left.type, right.type) &&
+    (left.type.kind === "dyn" ||
+      right.type.kind === "dyn" ||
+      objectPrimitivePair(left.type, right.type)) &&
     lowerer.dynConvertible(left.type) &&
     lowerer.dynConvertible(right.type)
   ) {

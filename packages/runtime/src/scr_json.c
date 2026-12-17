@@ -16386,6 +16386,11 @@ static ScrStr *scr_dyn_object_tag_body(const ScrDyn *d) {
   return scr_str_new(tag, strlen(tag));
 }
 
+ScrStr *scr_dyn_tag_value(const ScrDyn *value) {
+  if (value == NULL || value->kind != SCR_DYN_STR) return NULL;
+  return scr_str_retain(value->v.str);
+}
+
 /* Object.prototype.toString's tag of `d` (+1). Reading @@toStringTag runs
  * the value's getter, which may delete the property that holds the last
  * reference to `d` and free it; the walk therefore keeps its own reference
@@ -16395,14 +16400,6 @@ static ScrStr *scr_dyn_object_tag_body(const ScrDyn *d) {
  * on its stack (never one the release path may see), and an immortal value
  * cannot die. The retain is released before the caller sees the answer, so
  * an object that really was on its last reference is reclaimed then. */
-/* The string a value IS, for a class's runtime-typed Symbol.toStringTag
- * getter: its answer when it is a string, NULL otherwise (Object.prototype
- * .toString then reads the object's own tag, as Node does). +1, nullable. */
-ScrStr *scr_dyn_tag_value(const ScrDyn *value) {
-  if (value == NULL || value->kind != SCR_DYN_STR) return NULL;
-  return scr_str_retain(value->v.str);
-}
-
 ScrStr *scr_dyn_object_tag(const ScrDyn *d) {
   ScrDyn *held = scr_dyn_hold_managed(d);
   ScrStr *tag = scr_dyn_object_tag_body(d);

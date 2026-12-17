@@ -2143,7 +2143,13 @@ function lowerAbsentInstanceWrite(
   const present = arms[1 - unitTag]!;
   if (isUnitType(present)) return null;
   const stmts: IrStmt[] = [];
-  const held = stabilized(lowerer, receiver, "%writeReceiver", stmts);
+  // JavaScript evaluates the receiver before the key and the value, and the
+  // store keeps the object it named: an RHS that rebinds the variable or the
+  // field the receiver was read from must not redirect the write. A repeatable
+  // read is still a live one, so the receiver goes into its own local here.
+  const receiverLocal = lowerer.declareHiddenLocal("%writeReceiver", receiver.type);
+  stmts.push({ kind: "varDecl", localId: receiverLocal.id, init: receiver, loc: receiver.loc });
+  const held = varRef(receiverLocal.id, receiver.type, receiver.loc);
   const narrowed: IrExpr = {
     kind: "unionNarrow",
     unionId,

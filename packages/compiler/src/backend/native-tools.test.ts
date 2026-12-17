@@ -204,3 +204,57 @@ test("the package identity is checked even for a helper the record knows", () =>
   ).toThrow(/package mismatch/);
   expect(execFileSync).not.toHaveBeenCalled();
 });
+
+test("a helper that advertises emit-and-link links the outputs it just published", () => {
+  const options = helperOptions();
+  const inputPath = join(options.packageRoot, "program.ll");
+  const outputPath = join(options.packageRoot, "program.o");
+  writeFileSync(inputPath, "; module\n");
+  writeFileSync(outputPath, "object");
+  vi.mocked(execFileSync).mockReturnValue(versionReply(["emit-and-link"]));
+  const emitted = emitNativeObject({
+    ...options,
+    verified: { known: () => false, remember: vi.fn() },
+    inputPath,
+    outputPath,
+    sourcePath: "program.ts",
+    optimization: "release",
+    link: { flavor: "elf", args: ["-o", join(options.packageRoot, "program"), outputPath] },
+  });
+  expect(emitted.linked).toBe(true);
+  const command = vi
+    .mocked(execFileSync)
+    .mock.calls.map((call) => call[1] as string[])
+    .find((args) => args[0] === "emit-and-link");
+  expect(command).toBeDefined();
+  expect(command!.slice(-6)).toEqual([
+    "--link-flavor",
+    "elf",
+    "--",
+    "-o",
+    join(options.packageRoot, "program"),
+    outputPath,
+  ]);
+});
+
+test("a helper without emit-and-link emits only, and the caller links", () => {
+  const options = helperOptions();
+  const inputPath = join(options.packageRoot, "program.ll");
+  const outputPath = join(options.packageRoot, "program.o");
+  writeFileSync(inputPath, "; module\n");
+  writeFileSync(outputPath, "object");
+  vi.mocked(execFileSync).mockReturnValue(versionReply([]));
+  const emitted = emitNativeObject({
+    ...options,
+    verified: { known: () => false, remember: vi.fn() },
+    inputPath,
+    outputPath,
+    sourcePath: "program.ts",
+    optimization: "release",
+    link: { flavor: "elf", args: ["-o", join(options.packageRoot, "program"), outputPath] },
+  });
+  expect(emitted.linked).toBe(false);
+  const commands = vi.mocked(execFileSync).mock.calls.map((call) => call[1] as string[]);
+  expect(commands.some((args) => args[0] === "emit")).toBe(true);
+  expect(commands.some((args) => args[0] === "emit-and-link")).toBe(false);
+});

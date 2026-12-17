@@ -105,6 +105,17 @@ export async function resolveNativeHelperExecutable(
   return (await resolveHelper(target, resolver)).binaryPath;
 }
 
+/** Whether the installed helper carries the in-process lld drivers the
+ * bundled link runs (`nativeHelperLinks`, resolved the same way emission
+ * resolves the helper). */
+export async function resolveNativeHelperSupportsLinks(
+  target: NativeTargetSpec,
+  resolver?: (specifier: string) => string,
+): Promise<boolean> {
+  const helper = await resolveHelper(target, resolver);
+  return helper.identity.version.features?.includes("lld-link") === true;
+}
+
 /** LLVM text already written to `file`, of `bytes` bytes, which a build passes on without reading it. */
 export interface LlvmFile {
   readonly file: string;

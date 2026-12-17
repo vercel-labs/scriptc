@@ -30,6 +30,7 @@ import {
   bundledLinkRefusal,
   bundledLinkerMode,
   useBundledLinker,
+  type BundledLinkPlan,
 } from "../backend/bundled-link.js";
 import { formatNativeLinkInfo } from "../backend/native-link-info-core.js";
 import {
@@ -44,6 +45,7 @@ import {
   type NativeHelperVerification,
 } from "../backend/native-tools.js";
 import {
+  type NativeRuntimePack,
   type NativeRuntimeSelection,
   installNativeRuntimeData,
   selectNativeRuntimePack,
@@ -153,6 +155,8 @@ function removeStagingDir(stage: string): void {
 interface NativeObjects {
   paths: string[];
   profileMatch?: NativeProfileMatch;
+  /** The same helper call linked the outputs (`emit-and-link`). */
+  linked?: boolean;
 }
 
 function failure(error: unknown, entry: string, sources: Map<string, string>): CompileFailure {
@@ -351,6 +355,7 @@ export class NativeCompiler {
     partitions = 1,
     profile?: NativeProfileOptions,
     llvmDigest: () => string = () => fileDigest(input),
+    link?: { flavor: string; args: readonly string[] },
   ): NativeObjects {
     const toolchain = this.toolchain;
     const outputs = nativePartitionPaths(output, partitions);
@@ -436,7 +441,7 @@ export class NativeCompiler {
       this.cache === null || identity === null || partitions < 2
         ? null
         : this.cache.partitionDirectory(identity);
-    const { profileMatch } = emitNativeObject({
+    const { profileMatch, linked } = emitNativeObject({
       ...helperOptions,
       inputPath: input,
       outputPath: output,
@@ -447,6 +452,7 @@ export class NativeCompiler {
       ...(partitionCache === null ? {} : { partitionCache }),
       ...(optimization === "release" ? { dispatchOpt: GENERATED_DISPATCH_OPT } : {}),
       ...(profile === undefined ? {} : { profile }),
+      ...(link === undefined ? {} : { link }),
     });
     if (this.cache !== null && key !== null) {
       try {
@@ -474,7 +480,9 @@ export class NativeCompiler {
         /* An updated helper or unavailable cache only prevents reuse. */
       }
     }
-    return profileMatch === null ? { paths: outputs } : { paths: outputs, profileMatch };
+    return profileMatch === null
+      ? { paths: outputs, ...(linked ? { linked } : {}) }
+      : { paths: outputs, profileMatch, ...(linked ? { linked } : {}) };
   }
 
   private emitProgramObject(
@@ -486,6 +494,7 @@ export class NativeCompiler {
     library: boolean,
     profile?: NativeProfileOptions,
     llvmDigest?: () => string,
+    link?: { flavor: string; args: readonly string[] },
   ): NativeObjects {
     // Library archives merge dev shards relocatably; executables link the
     // helper's program partitions directly.
@@ -507,6 +516,7 @@ export class NativeCompiler {
         partitions,
         profile,
         llvmDigest,
+        link,
       );
     }
     const objects: string[] = [];
@@ -825,18 +835,25 @@ export class NativeCompiler {
           this.runtimePackStore(),
         ));
       // Whether this build links with the helper's lld instead of a compiler
-      // driver. `auto` falls back only when the driver is not installed;
-      // `1` forces it and `0` turns it off. A link the sysroot cannot serve
-      // keeps the driver, unless the build forced bundled linking.
+      // driver. `auto` is the default and prefers the helper's lld for every
+      // link the runtime pack can serve, so no driver is spawned; a link the
+      // pack cannot serve keeps the driver. `1` forces it and `0` turns it
+      // off, and a caller-selected driver stays selected under `auto`.
       const bundledMode = bundledLinkerMode(process.env);
       if (bundledMode === null)
         throw new NativeCodegenError("SC3002", "SCRIPTC_BUNDLED_LINKER must be auto, 1 or 0");
-      const driverFound =
-        process.env["SCRIPTC_LINKER"] !== undefined ||
-        resolveCommandFile(toolchain.linker) !== null;
+      const explicitLinker = process.env["SCRIPTC_LINKER"];
+      // The helper's lld is the default on Linux and macOS. Elsewhere an
+      // automatic link keeps the driver it already used when one is
+      // installed, and links with the helper only without one.
+      const preferBundled =
+        target.platform === "darwin" ||
+        target.platform === "linux" ||
+        resolveCommandFile(toolchain.linker) === null;
       const wantBundled =
         outputKind === "exe" &&
-        (bundledMode === "force" || (bundledMode === "auto" && !driverFound));
+        (bundledMode === "force" ||
+          (bundledMode === "auto" && explicitLinker === undefined && preferBundled));
       let bundled = false;
       if (wantBundled) {
         const selection = selectPack();
@@ -871,7 +888,7 @@ export class NativeCompiler {
         )
           refusal =
             "the LLVM helper in this installation has no in-process linker; reinstall scriptc";
-        const decision = useBundledLinker({ env: process.env, driverFound, refusal });
+        const decision = useBundledLinker({ env: process.env, refusal });
         if (decision.error !== null) throw new NativeCodegenError("SC3002", decision.error);
         bundled = decision.bundled;
       }
@@ -904,7 +921,71 @@ export class NativeCompiler {
       if (!restored) {
         // A missing or invalid runtime pack fails before code generation.
         if (outputKind === "exe") selectPack();
+        // A bundled link runs in the helper call that emits the program
+        // objects, so the runtime pack is staged and the link line built
+        // before emission. The page-size decision needs the objects, so this
+        // first link assumes none and the code below relinks when the emitted
+        // program is large enough for huge pages.
+        let earlyRuntime: NativeRuntimePack | null = null;
+        let earlyPlan: ReturnType<typeof executableLinkInputs> | null = null;
+        let earlyBundled: BundledLinkPlan | null = null;
+        if (outputKind === "exe" && bundled && !options.sanitize) {
+          const pack = selectPack();
+          earlyRuntime = stageNativeRuntimeSelection(
+            pack,
+            join(stage, "runtime"),
+            this.runtimePackStore(),
+          );
+          timing("runtime-stage");
+          const sysroot = earlyRuntime.sysroot;
+          if (sysroot === undefined)
+            throw new NativeCodegenError("SC3002", "the runtime pack has no sysroot");
+          const partitions = nativeProgramPartitions(
+            statSync(llvmInput).size,
+            optimization === "dev",
+          );
+          const predicted = nativePartitionPaths(object, partitions);
+          earlyPlan = executableLinkInputs({
+            target,
+            programObject: predicted[0] ?? object,
+            programPartitions: predicted.slice(1),
+            ffiLibraries: ffi?.libraries ?? [],
+            ffiSystemLibraries: ffi?.systemLibraries ?? [],
+            ffiFrameworks: ffi?.frameworks ?? [],
+            runtimeObjects: earlyRuntime.runtimeObjects,
+            runtimeArchives: earlyRuntime.archives,
+            runtimeSystemLibraries: earlyRuntime.systemLibraries,
+            optimization,
+            strip: options.strip ?? false,
+            staticLink: options.staticLink ?? false,
+            ...(options.windowsSubsystem === undefined
+              ? {}
+              : { windowsSubsystem: options.windowsSubsystem }),
+            ...(profile?.generate === undefined ? {} : { profileGenerate: true }),
+            ...(nativeProfileLayout(profile) ? { profileLayout: true } : {}),
+          });
+          earlyBundled = bundledLinkPlan({
+            target,
+            sysroot,
+            inputs: earlyPlan.inputs,
+            output: stagedOutput,
+            optimization,
+            strip: options.strip ?? false,
+            staticLink: options.staticLink ?? false,
+            hugeText: false,
+            profileLayout: nativeProfileLayout(profile),
+            sanitize: false,
+            profileGenerate: profile?.generate !== undefined,
+            systemLibraries: earlyPlan.systemLibraries,
+            frameworks: ffi?.frameworks ?? [],
+            ...(linkFeatures.napi === true ? { napi: true } : {}),
+            ...(options.windowsSubsystem === undefined
+              ? {}
+              : { windowsSubsystem: options.windowsSubsystem }),
+          });
+        }
         let programObjects = [object];
+        let fusedLinked = false;
         if (options.sanitize) {
           programObjects = await this.sanitizedProgramObjects(
             llvmInput,
@@ -922,9 +1003,13 @@ export class NativeCompiler {
             false,
             profile,
             digestLlvm,
+            earlyBundled === null
+              ? undefined
+              : { flavor: earlyBundled.flavor, args: earlyBundled.args },
           );
           programObjects = objects.paths;
           profileMatch = objects.profileMatch;
+          fusedLinked = objects.linked === true;
         } else
           this.emitObject(
             llvmInput,
@@ -972,31 +1057,41 @@ export class NativeCompiler {
             },
           };
         }
-        const pack = selectPack();
-        const runtime = options.sanitize
-          ? buildSanitizedRuntime(toolchain, pack, join(stage, "runtime"), "executable", this.cache)
-          : stageNativeRuntimeSelection(pack, join(stage, "runtime"), this.runtimePackStore());
-        timing("runtime-stage");
-        const plan = executableLinkInputs({
-          target,
-          programObject: programObjects[0] ?? object,
-          programPartitions: programObjects.slice(1),
-          ffiLibraries: ffi?.libraries ?? [],
-          ffiSystemLibraries: ffi?.systemLibraries ?? [],
-          ffiFrameworks: ffi?.frameworks ?? [],
-          runtimeObjects: runtime.runtimeObjects,
-          runtimeArchives: runtime.archives,
-          runtimeSystemLibraries: runtime.systemLibraries,
-          optimization,
-          strip: options.strip ?? false,
-          staticLink: options.staticLink ?? false,
-          ...(linkFeatures.napi === true ? { napi: true } : {}),
-          ...(options.windowsSubsystem === undefined
-            ? {}
-            : { windowsSubsystem: options.windowsSubsystem }),
-          ...(profile?.generate === undefined ? {} : { profileGenerate: true }),
-          ...(nativeProfileLayout(profile) ? { profileLayout: true } : {}),
-        });
+        const pack = earlyRuntime === null ? selectPack() : null;
+        const runtime =
+          earlyRuntime ??
+          (options.sanitize
+            ? buildSanitizedRuntime(
+                toolchain,
+                pack!,
+                join(stage, "runtime"),
+                "executable",
+                this.cache,
+              )
+            : stageNativeRuntimeSelection(pack!, join(stage, "runtime"), this.runtimePackStore()));
+        if (earlyRuntime === null) timing("runtime-stage");
+        const plan =
+          earlyPlan ??
+          executableLinkInputs({
+            target,
+            programObject: programObjects[0] ?? object,
+            programPartitions: programObjects.slice(1),
+            ffiLibraries: ffi?.libraries ?? [],
+            ffiSystemLibraries: ffi?.systemLibraries ?? [],
+            ffiFrameworks: ffi?.frameworks ?? [],
+            runtimeObjects: runtime.runtimeObjects,
+            runtimeArchives: runtime.archives,
+            runtimeSystemLibraries: runtime.systemLibraries,
+            optimization,
+            strip: options.strip ?? false,
+            staticLink: options.staticLink ?? false,
+            ...(linkFeatures.napi === true ? { napi: true } : {}),
+            ...(options.windowsSubsystem === undefined
+              ? {}
+              : { windowsSubsystem: options.windowsSubsystem }),
+            ...(profile?.generate === undefined ? {} : { profileGenerate: true }),
+            ...(nativeProfileLayout(profile) ? { profileLayout: true } : {}),
+          });
         // Linux links with lld when the driver finds it.
         const lld = options.sanitize ? [] : lldLinkerArgs(target.platform, toolchain.linker);
         const hugeText =
@@ -1034,36 +1129,48 @@ export class NativeCompiler {
           const sysroot = runtime.sysroot;
           if (sysroot === undefined)
             throw new NativeCodegenError("SC3002", "the runtime pack has no sysroot");
-          const bundledPlan = bundledLinkPlan({
-            target,
-            sysroot,
-            inputs: plan.inputs,
-            output: stagedOutput,
-            optimization,
-            strip: options.strip ?? false,
-            staticLink: options.staticLink ?? false,
-            hugeText,
-            profileLayout: nativeProfileLayout(profile),
-            sanitize: options.sanitize ?? false,
-            profileGenerate: profile?.generate !== undefined,
-            systemLibraries: plan.systemLibraries,
-            frameworks: ffi?.frameworks ?? [],
-            ...(options.windowsSubsystem === undefined
-              ? {}
-              : { windowsSubsystem: options.windowsSubsystem }),
-          });
+          // The helper call that emitted the objects already linked them
+          // unless this program needs the huge-page layout, which is known
+          // only after emission.
+          const bundledPlan =
+            earlyBundled !== null && !hugeText
+              ? earlyBundled
+              : bundledLinkPlan({
+                  target,
+                  sysroot,
+                  inputs: plan.inputs,
+                  output: stagedOutput,
+                  optimization,
+                  strip: options.strip ?? false,
+                  staticLink: options.staticLink ?? false,
+                  hugeText,
+                  profileLayout: nativeProfileLayout(profile),
+                  sanitize: options.sanitize ?? false,
+                  profileGenerate: profile?.generate !== undefined,
+                  systemLibraries: plan.systemLibraries,
+                  frameworks: ffi?.frameworks ?? [],
+                  ...(linkFeatures.napi === true ? { napi: true } : {}),
+                  ...(options.windowsSubsystem === undefined
+                    ? {}
+                    : { windowsSubsystem: options.windowsSubsystem }),
+                });
           cacheable = executableCache?.recordBundled() ?? false;
-          runNativeHelperLink(
-            {
-              executable: toolchain.helperExecutable,
-              compilerVersion: toolchain.compilerVersion,
-              target,
-              helper: toolchain.helper,
-              packageRoot: toolchain.helperPackageRoot,
-              server: this.codegenServer,
-            },
-            [bundledPlan.flavor, "--", ...bundledPlan.args],
-          );
+          if (!fusedLinked || hugeText) {
+            // The fused link laid the program out for ordinary pages; a
+            // huge-text program is linked again with that layout.
+            if (fusedLinked) rmSync(stagedOutput, { force: true });
+            runNativeHelperLink(
+              {
+                executable: toolchain.helperExecutable,
+                compilerVersion: toolchain.compilerVersion,
+                target,
+                helper: toolchain.helper,
+                packageRoot: toolchain.helperPackageRoot,
+                server: this.codegenServer,
+              },
+              [bundledPlan.flavor, "--", ...bundledPlan.args],
+            );
+          }
         } else {
           cacheable = executableCache?.trace(linkArgs, stage, job) ?? false;
           timing("link-inputs");
@@ -1100,7 +1207,6 @@ export class NativeCompiler {
           target.platform === "darwin" &&
           optimization === "dev" &&
           !options.strip &&
-          !bundled &&
           resolveCommandFile(toolchain.dsymutil) !== null
         ) {
           runNativeTool(toolchain.dsymutil, [stagedOutput, "-o", stagedOutput + ".dSYM"]);

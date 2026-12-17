@@ -419,6 +419,16 @@ function openBundledExecutableCache(
       join(pack.root, "package.json"),
       manifest,
     ];
+    // A development build keeps its debug information in a dSYM beside the
+    // executable, which dsymutil writes after the link; the entry stores it
+    // like the driver route's does.
+    const debug =
+      toolchain.target.platform === "darwin" && options.optimization === "dev" && !options.strip;
+    if (debug) {
+      const dsymutil = commandPath(toolchain.dsymutil);
+      if (realpathSync(dsymutil) !== "/usr/bin/dsymutil") return null;
+      paths.push(dsymutil);
+    }
     const artifacts = (): string[] => {
       const current = pack.select();
       return [
@@ -461,7 +471,7 @@ function openBundledExecutableCache(
       cache,
       key,
       toolchain.helperExecutable,
-      false,
+      debug,
       paths,
       true,
       artifacts,

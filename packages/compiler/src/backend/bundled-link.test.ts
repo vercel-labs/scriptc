@@ -8,6 +8,7 @@ import {
   type BundledSysroot,
 } from "./bundled-link.js";
 import {
+  executableNapiLinkerArgs,
   LINUX_ARM64_GNU_TARGET,
   LINUX_X64_GNU_TARGET,
   LINUX_X64_MUSL_TARGET,
@@ -78,6 +79,23 @@ describe("bundled ELF link plans", () => {
         "/sysroot/libc.so.6",
         "/sysroot/libunwind.a",
       ]),
+    );
+  });
+
+  test("an addon-loading link exports the Node-API ABI beside the driver flags", () => {
+    const plan = bundledLinkPlan(options({ napi: true }));
+    expect(plan.args).toContain("--export-dynamic-symbol=napi_*");
+    expect(plan.args).toContain("--export-dynamic-symbol=node_api_*");
+    // The export is the driver path's flag without the `-Wl,` prefix, so the
+    // same symbols reach the executable's dynamic symbol table.
+    expect(executableNapiLinkerArgs("linux", true)).toEqual(
+      plan.args
+        .filter((arg) => arg.startsWith("--export-dynamic-symbol="))
+        .map((arg) => `-Wl,${arg}`),
+    );
+    // A program that loads no addon keeps its symbols private.
+    expect(bundledLinkPlan(options()).args.some((arg) => arg.includes("export-dynamic"))).toBe(
+      false,
     );
   });
 
@@ -174,6 +192,24 @@ describe("bundled Mach-O and COFF link plans", () => {
     expect(x64.args).not.toContain("-adhoc_codesign");
   });
 
+  test("a macOS addon-loading link exports the underscored Node-API symbols", () => {
+    const plan = bundledLinkPlan(
+      options({
+        target: MACOS_ARM64_TARGET,
+        sysroot: macSysroot,
+        systemLibraries: ["System"],
+        napi: true,
+      }),
+    );
+    expect(plan.args).toContain("-exported_symbol");
+    expect(plan.args).toContain("_napi_*");
+    expect(plan.args).toContain("_node_api_*");
+    const ordinary = bundledLinkPlan(
+      options({ target: MACOS_ARM64_TARGET, sysroot: macSysroot, systemLibraries: ["System"] }),
+    );
+    expect(ordinary.args).not.toContain("_napi_*");
+  });
+
   test("a Windows link uses the MinGW driver with the UCRT imports", () => {
     const plan = bundledLinkPlan(
       options({
@@ -250,14 +286,16 @@ describe("bundled link refusals", () => {
 });
 
 describe("choosing the bundled linker", () => {
-  test("auto uses the driver when it exists and the helper when it does not", () => {
+  test("auto links with the helper whenever the pack can serve the link", () => {
     expect(bundledLinkerMode({})).toBe("auto");
-    expect(useBundledLinker({ env: {}, driverFound: true, refusal: null })).toEqual({
-      bundled: false,
+    expect(useBundledLinker({ env: {}, refusal: null })).toEqual({
+      bundled: true,
       error: null,
     });
-    expect(useBundledLinker({ env: {}, driverFound: false, refusal: null })).toEqual({
-      bundled: true,
+    // A link the pack cannot serve keeps the driver, which reports its own
+    // problem when it cannot run either.
+    expect(useBundledLinker({ env: {}, refusal: "no sysroot" })).toEqual({
+      bundled: false,
       error: null,
     });
   });
@@ -265,36 +303,27 @@ describe("choosing the bundled linker", () => {
   test("1 forces the helper and 0 turns it off", () => {
     expect(bundledLinkerMode({ SCRIPTC_BUNDLED_LINKER: "1" })).toBe("force");
     expect(bundledLinkerMode({ SCRIPTC_BUNDLED_LINKER: "0" })).toBe("off");
-    expect(
-      useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "1" }, driverFound: true, refusal: null })
-        .bundled,
-    ).toBe(true);
-    expect(
-      useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "0" }, driverFound: false, refusal: null })
-        .bundled,
-    ).toBe(false);
+    expect(useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "1" }, refusal: null }).bundled).toBe(
+      true,
+    );
+    expect(useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "0" }, refusal: null }).bundled).toBe(
+      false,
+    );
   });
 
   test("a forced link that the pack cannot serve says why", () => {
     const decision = useBundledLinker({
       env: { SCRIPTC_BUNDLED_LINKER: "1" },
-      driverFound: false,
       refusal: "the pack has no sysroot",
     });
     expect(decision.bundled).toBe(false);
     expect(decision.error).toMatch(/the pack has no sysroot/);
-    // An automatic link keeps the driver's own error instead.
-    expect(useBundledLinker({ env: {}, driverFound: false, refusal: "no sysroot" })).toEqual({
-      bundled: false,
-      error: null,
-    });
   });
 
   test("an unknown setting is refused", () => {
     expect(bundledLinkerMode({ SCRIPTC_BUNDLED_LINKER: "yes" })).toBe(null);
     expect(
-      useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "yes" }, driverFound: true, refusal: null })
-        .error,
+      useBundledLinker({ env: { SCRIPTC_BUNDLED_LINKER: "yes" }, refusal: null }).error,
     ).toMatch(/auto, 1 or 0/);
   });
 });

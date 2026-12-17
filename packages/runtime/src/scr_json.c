@@ -27868,6 +27868,58 @@ ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src) {
   return scr_exc_pending() ? NULL : scr_dyn_retain(target);
 }
 
+static bool scr_dyn_names_contain(ScrStr *const *names, size_t count, const char *key, size_t key_len) {
+  for (size_t i = 0; i < count; i++)
+    if (names[i]->len == key_len && memcmp(names[i]->data, key, key_len) == 0) return true;
+  return false;
+}
+
+/* scr_dyn_copy_property_descriptors followed by a sloppy
+ * scr_dyn_key_delete of each of `names` on `target`, for a fresh plain
+ * `target`: a configurable property of `src` with one of those names is
+ * never copied, and a non-configurable one is copied and kept, exactly as
+ * the delete would leave it. A class commit drops its native fields from
+ * its property bag this way without deleting them one by one. Returns +1
+ * target, or NULL with a pending exception. */
+ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *src,
+                                                 ScrStr *const *names, size_t count) {
+  if (src && src->kind == SCR_DYN_OBJ && target->kind == SCR_DYN_OBJ && src != target &&
+      src != scr_builtin_object_prototype && target != scr_builtin_error_prototype &&
+      target->v.obj.len == 0 && !target->non_extensible) {
+    if (src->v.obj.len) scr_dyn_region_store(target, NULL);
+    size_t *owned;
+    const size_t *order = scr_dyn_obj_key_order(src, &owned);
+    for (size_t i = 0; i < src->v.obj.len && !scr_exc_pending(); i++) {
+      const ScrDynEntry *from = &scr_dyn_obj_dict_entries(src)[order ? order[i] : i];
+      if (from->configurable && scr_dyn_names_contain(names, count, from->key, from->key_len)) continue;
+      scr_dyn_copy_property_descriptor(target, src, from);
+    }
+    free(owned);
+    if (!scr_exc_pending()) {
+      ScrDyn *symbols = scr_dyn_get_own_property_symbols(src);
+      if (!symbols) return NULL;
+      for (size_t i = 0; i < symbols->v.arr.len; i++) {
+        ScrDyn *key = symbols->v.arr.items[i];
+        ScrDyn *descriptor = scr_dyn_get_own_property_descriptor((ScrDyn *)src, key);
+        ScrDyn *result = descriptor ? scr_dyn_define_property(target, key, descriptor) : NULL;
+        scr_dyn_release(descriptor);
+        scr_dyn_release(result);
+        if (scr_exc_pending()) break;
+      }
+      scr_dyn_release(symbols);
+    }
+    return scr_exc_pending() ? NULL : scr_dyn_retain(target);
+  }
+  ScrDyn *copied = scr_dyn_copy_property_descriptors(target, src);
+  if (!copied) return NULL;
+  for (size_t i = 0; i < count && !scr_exc_pending(); i++) scr_dyn_key_delete(target, names[i], false);
+  if (scr_exc_pending()) {
+    scr_dyn_release(copied);
+    return NULL;
+  }
+  return copied;
+}
+
 /* Variadic Object.assign's argument pack (the `Object.assign({},
  * ...arr.map(f), tail)` shape): the compiler builds one fresh dyn array
  * of sources — plain arguments push borrowed (+1 in), spread arguments

@@ -2868,6 +2868,7 @@
           "tests/corpus/compat-core-members.mjs",
           "tests/corpus/node24-buffer-encoding-errors.ts",
           "tests/corpus/node24-buffer-encoding.ts",
+          "tests/corpus/worker-message-blob.ts",
           "tests/fixtures/node-types/blob-file.ts",
           "tests/fixtures/node-types/text-encoding.ts"
         ]
@@ -3470,8 +3471,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:buffer"
+        "status": "partial",
+        "evidence": "compiler-feature:buffer.Blob",
+        "tests": [
+          "tests/corpus/worker-message-blob.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -47813,12 +47817,14 @@
           "tests/corpus/fs-stats-bigint-fields.ts",
           "tests/corpus/fs-stats-fields.ts",
           "tests/corpus/fs-stats-member-tables.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts",
           "tests/corpus/fs-sync-dynamic-control.cjs",
           "tests/corpus/fs-sync-dynamic-descriptors.cjs",
           "tests/corpus/fs-utf8-stream.cjs",
           "tests/corpus/fs-watch-file-names.ts",
           "tests/corpus/fs-watch-file-polling.ts",
           "tests/corpus/fs-watch-file-statwatcher.ts",
+          "tests/corpus/fs-watch-listener-shapes.ts",
           "tests/corpus/fs-watch-ref-unref.ts",
           "tests/corpus/fs-write-callback-options.cjs",
           "tests/corpus/fs-write-options.ts",
@@ -49896,7 +49902,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -49928,7 +49935,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -53575,8 +53583,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:fs"
+        "status": "partial",
+        "evidence": "compiler-feature:fs.'change'",
+        "tests": [
+          "tests/corpus/fs-watch-listener-shapes.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -53741,7 +53752,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -55228,8 +55240,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:fs"
+        "status": "partial",
+        "evidence": "compiler-feature:fs.utf8Stream.reopen",
+        "tests": [
+          "tests/corpus/fs-utf8-stream.cjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -55352,8 +55367,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:fs"
+        "status": "partial",
+        "evidence": "compiler-feature:fs.fd",
+        "tests": [
+          "tests/corpus/fs-utf8-stream.cjs"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -55427,8 +55445,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:fs"
+        "status": "partial",
+        "evidence": "compiler-feature:fs.maxLength",
+        "tests": [
+          "tests/corpus/fs-utf8-stream.cjs"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -55476,8 +55497,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:fs"
+        "status": "partial",
+        "evidence": "compiler-feature:fs.mkdir",
+        "tests": [
+          "tests/corpus/fs-utf8-stream.cjs"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -55499,8 +55523,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:fs"
+        "status": "partial",
+        "evidence": "compiler-feature:fs.mode",
+        "tests": [
+          "tests/corpus/fs-utf8-stream.cjs"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -55545,8 +55572,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:fs"
+        "status": "partial",
+        "evidence": "compiler-feature:fs.sync",
+        "tests": [
+          "tests/corpus/fs-utf8-stream.cjs"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -55782,7 +55812,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -55814,7 +55845,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -55846,7 +55878,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -55878,7 +55911,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -59203,6 +59237,8 @@
           "tests/corpus/compat-http-outgoing-headers.ts",
           "tests/corpus/compat-http-server-tail.mjs",
           "tests/corpus/compat-http-server-tail.ts",
+          "tests/corpus/compat-http-websocket.mjs",
+          "tests/corpus/compat-http-websocket.ts",
           "tests/corpus/http-agent-create-connection-typed.ts",
           "tests/corpus/http-agent-create-connection.mjs",
           "tests/corpus/http-agent-keep-alive-hooks.ts",
@@ -59240,7 +59276,6 @@
           "tests/corpus/http-set-headers.ts",
           "tests/corpus/http-write-backpressure.ts",
           "tests/corpus/net-server-dispose-http.ts",
-          "tests/diagnostics/compat-absent-web-globals.ts",
           "tests/fixtures/server/cases/http-trailers/main.ts",
           "tests/fixtures/server/cases/http2-connect/main.ts",
           "tests/fixtures/server/cases/upgrade-both/main.ts"
@@ -63886,10 +63921,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:http.WebSocket",
         "tests": [
-          "tests/diagnostics/compat-absent-web-globals.ts"
+          "tests/corpus/compat-http-websocket.ts",
+          "tests/corpus/compat-http-websocket.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -64276,8 +64312,12 @@
           "tests/corpus/compat-http2-settings.mjs",
           "tests/corpus/compat-http2-state.mjs",
           "tests/corpus/http2-allow-http1-check-continue.ts",
+          "tests/corpus/http2-allow-http1-stream-reads.ts",
+          "tests/corpus/http2-altsvc-origin.ts",
           "tests/corpus/http2-check-continue.ts",
           "tests/corpus/http2-compat-request-state.ts",
+          "tests/corpus/http2-compat-response-stream.mjs",
+          "tests/corpus/http2-compat-response-stream.ts",
           "tests/corpus/http2-compat-trailers.ts",
           "tests/corpus/http2-handshake-max-concurrent-streams.ts",
           "tests/corpus/http2-handshake-max-session-memory.ts",
@@ -64301,6 +64341,7 @@
           "tests/corpus/http2-session-local-window.ts",
           "tests/corpus/http2-session-properties.ts",
           "tests/corpus/http2-stream-controls.ts",
+          "tests/corpus/http2-stream-error-code.ts",
           "tests/corpus/http2-stream-readbacks.ts",
           "tests/corpus/http2-stream-timeout-file.ts",
           "tests/corpus/http2-stream-timeout-idle.ts",
@@ -64779,8 +64820,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "partial",
+        "evidence": "compiler-feature:http2.http2session.ref",
+        "tests": [
+          "tests/corpus/http2-session-controls.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -65522,8 +65566,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "partial",
+        "evidence": "compiler-feature:http2.serverhttp2session.altsvc",
+        "tests": [
+          "tests/corpus/http2-altsvc-origin.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -65545,8 +65592,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "partial",
+        "evidence": "compiler-feature:http2.serverhttp2session.origin",
+        "tests": [
+          "tests/corpus/http2-altsvc-origin.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -65617,8 +65667,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "partial",
+        "evidence": "compiler-feature:http2.'altsvc'",
+        "tests": [
+          "tests/corpus/http2-altsvc-origin.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -66264,8 +66317,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "partial",
+        "evidence": "compiler-feature:http2.'error'",
+        "tests": [
+          "tests/corpus/http2-stream-error-code.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -66339,8 +66395,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "partial",
+        "evidence": "compiler-feature:http2.'timeout'",
+        "tests": [
+          "tests/corpus/http2-stream-timeout-idle.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -67610,8 +67669,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "partial",
+        "evidence": "compiler-feature:http2.http2.constants",
+        "tests": [
+          "tests/corpus/http2-stream-error-code.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -68934,8 +68996,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "supported",
+        "evidence": "compiler-feature:http2.stream",
+        "tests": [
+          "tests/corpus/http2-compat-response-stream.ts",
+          "tests/corpus/http2-compat-response-stream.mjs",
+          "tests/corpus/http2-allow-http1-stream-reads.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -99628,6 +99695,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
           "tests/fixtures/node-test/cases/mock-timers-order.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-times.ts",
           "tests/fixtures/node-test/cases/only-false.ts",
@@ -100375,8 +100443,12 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:test"
+        "status": "partial",
+        "evidence": "compiler-feature:test.assert.register",
+        "tests": [
+          "tests/fixtures/node-test/cases/assert-register.ts",
+          "tests/harness/node-test.test.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -100930,7 +101002,7 @@
       },
       "static": {
         "status": "not-implemented",
-        "evidence": "compiler-unmatched:test"
+        "evidence": "compiler-feature:test.ctx.mockImplementation"
       },
       "anchorSource": "exact"
     },
@@ -100953,7 +101025,7 @@
       },
       "static": {
         "status": "not-implemented",
-        "evidence": "compiler-unmatched:test"
+        "evidence": "compiler-feature:test.ctx.mockImplementationOnce"
       },
       "anchorSource": "exact"
     },
@@ -101322,6 +101394,7 @@
         "tests": [
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/harness/node-test.test.ts"
         ]
       },
@@ -101351,6 +101424,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"
@@ -101439,6 +101513,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"
@@ -101516,6 +101591,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"
@@ -111810,6 +111886,7 @@
           "tests/corpus/util-deep-equal-buffers.ts",
           "tests/corpus/util-deep-equal-builtins.ts",
           "tests/corpus/util-deep-equal-classes.ts",
+          "tests/corpus/util-deep-equal-constructor-tag.cjs",
           "tests/corpus/util-deep-equal-detached-buffers.cjs",
           "tests/corpus/util-deep-equal-errors.ts",
           "tests/corpus/util-deprecated-helper-edges.ts",
@@ -111836,6 +111913,7 @@
           "tests/corpus/util-promisify-custom.ts",
           "tests/corpus/util-set-trace-sigint-args.cjs",
           "tests/corpus/util-set-trace-sigint.ts",
+          "tests/corpus/util-style-text-custom-streams.ts",
           "tests/corpus/util-system-errors.ts",
           "tests/corpus/util-text-codecs.ts",
           "tests/corpus/util-timing-function-shape.ts",
@@ -113586,7 +113664,8 @@
           "tests/corpus/util-deep-equal-errors.ts",
           "tests/corpus/util-deep-equal-buffers.ts",
           "tests/corpus/util-deep-equal-accessors.ts",
-          "tests/corpus/util-deep-equal-detached-buffers.cjs"
+          "tests/corpus/util-deep-equal-detached-buffers.cjs",
+          "tests/corpus/util-deep-equal-constructor-tag.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -113864,7 +113943,8 @@
           "tests/corpus/node24-style-text-environment.js",
           "tests/corpus/node24-style-text.cjs",
           "tests/fixtures/node-types/style-text.ts",
-          "tests/corpus/util-ansi-text.ts"
+          "tests/corpus/util-ansi-text.ts",
+          "tests/corpus/util-style-text-custom-streams.ts"
         ]
       },
       "anchorSource": "exact"

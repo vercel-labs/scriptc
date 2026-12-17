@@ -4,14 +4,16 @@
     "runner": "macos-15",
     "helper": "llvm-darwin-arm64",
     "runtime": "runtime-darwin-arm64",
-    "cli": "cli-darwin-arm64"
+    "cli": "cli-darwin-arm64",
+    "lld_dist": "arm64"
   },
   {
     "platform": "darwin-x64",
     "runner": "macos-15-intel",
     "helper": "llvm-darwin-x64",
     "runtime": "runtime-darwin-x64",
-    "cli": "cli-darwin-x64"
+    "cli": "cli-darwin-x64",
+    "lld_dist": "x64"
   },
   {
     "platform": "linux-x64",

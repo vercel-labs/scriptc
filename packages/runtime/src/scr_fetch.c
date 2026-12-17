@@ -546,8 +546,16 @@ static SfSignal *sf_signal_retain(SfSignal *s) {
   return s;
 }
 
-static void sf_signal_release(SfSignal *s);
+typedef struct SfSignalDependency SfSignalDependency;
+struct SfSignalDependency {
+  SfSignal *source;    /* kept alive by the dependent's direct inputs */
+  SfSignal *dependent; /* weak; unlinks the edge before releasing inputs */
+  SfSignalDependency *next_source;
+  SfSignalDependency *prev_dependent;
+  SfSignalDependency *next_dependent;
+};
 
+#ifndef SCR_FETCH_SIGNAL_ONLY
 static void sf_watch_free(SfSignalWatch *w) {
   if (!w) return;
   if (w->source) {
@@ -560,14 +568,20 @@ static void sf_watch_free(SfSignalWatch *w) {
   }
   free(w);
 }
+#endif
 
 static void sf_signal_release(SfSignal *s) {
   if (!s || --s->rc > 0) return;
-  for (size_t i = 0; i < s->source_count; i++) {
-    sf_watch_free(s->source_watches[i]);
-    sf_signal_release(s->sources[i]);
+  while (s->dependencies) {
+    SfSignalDependency *d = s->dependencies;
+    s->dependencies = d->next_source;
+    if (d->prev_dependent) d->prev_dependent->next_dependent = d->next_dependent;
+    else d->source->dependents = d->next_dependent;
+    if (d->next_dependent) d->next_dependent->prev_dependent = d->prev_dependent;
+    else d->source->dependents_tail = d->prev_dependent;
+    free(d);
   }
-  free(s->source_watches);
+  for (size_t i = 0; i < s->source_count; i++) sf_signal_release(s->sources[i]);
   free(s->sources);
   scr_et_core_drop(&s->core);
   sf_signal_drop_reason(s);
@@ -581,6 +595,7 @@ static void sf_signal_release_v(void *p) {
   sf_signal_release((SfSignal *)p);
 }
 
+#ifndef SCR_FETCH_SIGNAL_ONLY
 static SfSignalWatch *sf_signal_watch(SfSignal *source, void *owner,
                                      void (*fire)(SfSignalWatch *,
                                                   SfSignal *)) {
@@ -593,6 +608,7 @@ static SfSignalWatch *sf_signal_watch(SfSignal *source, void *owner,
   source->watchers = w;
   return w;
 }
+#endif
 
 /* runAbort: a trusted 'abort' Event through the signal's EventTarget. */
 static void sf_signal_dispatch_abort(SfSignal *s) {
@@ -603,9 +619,8 @@ static void sf_signal_dispatch_abort(SfSignal *s) {
   scr_dyn_release(event);
 }
 
-static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
-                                 ScrError *error_reason) {
-  if (s->aborted) return;
+static void sf_signal_mark_aborted(SfSignal *s, ScrDyn *reason,
+                                   ScrError *error_reason) {
   s->aborted = true;
   if (reason && reason->kind == SCR_DYN_HANDLE &&
       reason->v.handle.ptr == s &&
@@ -618,6 +633,9 @@ static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
     sf_signal_track_reason(s);
   }
   s->error_reason = error_reason ? scr_error_retain(error_reason) : NULL;
+}
+
+static void sf_signal_run_abort(SfSignal *s) {
   while (s->watchers) {
     SfSignalWatch *w = s->watchers;
     s->watchers = w->next;
@@ -625,6 +643,32 @@ static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
     w->fire(w, s); /* the owner may free w */
   }
   sf_signal_dispatch_abort(s);
+}
+
+static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
+                                 ScrError *error_reason) {
+  if (s->aborted) return;
+  sf_signal_mark_aborted(s, reason, error_reason);
+  sf_signal_retain(s);
+
+  /* The flattened dependent set is already in registration order. Mark and
+   * retain every pending signal before any abort algorithm or event runs:
+   * callbacks may release a dependent or abort another source reentrantly. */
+  SfSignal **tail = &s->abort_next;
+  for (SfSignalDependency *d = s->dependents; d; d = d->next_dependent) {
+    SfSignal *out = d->dependent;
+    if (out->aborted) continue;
+    sf_signal_mark_aborted(out, reason, error_reason);
+    *tail = sf_signal_retain(out);
+    tail = &out->abort_next;
+  }
+  while (s) {
+    SfSignal *next = s->abort_next;
+    s->abort_next = NULL;
+    sf_signal_run_abort(s);
+    sf_signal_release(s);
+    s = next;
+  }
 }
 
 static void sf_signal_abort_default(SfSignal *s, bool timeout) {
@@ -736,11 +780,20 @@ ScrDyn *scr_fetch_abort_now(ScrDyn *reason) {
   return out;
 }
 
-static void sf_any_source_abort(SfSignalWatch *w, SfSignal *source) {
-  SfSignal *out = (SfSignal *)w->owner;
-  ScrDyn *reason = sf_signal_reason_ref(source);
-  sf_signal_abort_full(out, reason, source->error_reason);
-  scr_dyn_release(reason);
+static void sf_any_add_source(SfSignal *out, SfSignal *source) {
+  SfSignalDependency *tail = source->dependents_tail;
+  /* Construction is synchronous, so a duplicate root is still at the tail. */
+  if (tail && tail->dependent == out) return;
+  SfSignalDependency *d = calloc(1, sizeof *d);
+  if (!d) sf_oom();
+  d->source = source;
+  d->dependent = out;
+  d->next_source = out->dependencies;
+  out->dependencies = d;
+  d->prev_dependent = tail;
+  if (tail) tail->next_dependent = d;
+  else source->dependents = d;
+  source->dependents_tail = d;
 }
 
 /* AbortSignal.any's `signals` sequence: an array (or a materialized
@@ -809,13 +862,13 @@ ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
   ScrDyn *list = sf_any_signal_list(signals);
   if (!list) return NULL;
   SfSignal *out = sf_signal_new();
+  out->is_composite = true;
   out->source_count = list->v.arr.len;
   if (out->source_count) {
     out->sources = calloc(out->source_count, sizeof *out->sources);
-    out->source_watches =
-        calloc(out->source_count, sizeof *out->source_watches);
-    if (!out->sources || !out->source_watches) sf_oom();
+    if (!out->sources) sf_oom();
   }
+  SfSignal *first_aborted = NULL;
   for (size_t i = 0; i < out->source_count; i++) {
     const ScrDyn *item =
         scr_dyn_arr_has_index(list, i) ? list->v.arr.items[i] : scr_dyn_undefined();
@@ -826,13 +879,23 @@ ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
       return NULL;
     }
     out->sources[i] = sf_signal_retain(source);
-    if (source->aborted) {
-      ScrDyn *reason = sf_signal_reason_ref(source);
-      sf_signal_abort_full(out, reason, source->error_reason);
-      scr_dyn_release(reason);
-    } else {
-      out->source_watches[i] =
-          sf_signal_watch(source, out, &sf_any_source_abort);
+    if (source->aborted && !first_aborted) first_aborted = source;
+  }
+  if (first_aborted) {
+    ScrDyn *reason = sf_signal_reason_ref(first_aborted);
+    sf_signal_mark_aborted(out, reason, first_aborted->error_reason);
+    scr_dyn_release(reason);
+  } else {
+    /* Depend directly on the non-composite roots. This registers nested
+     * composites in the same FIFO as their siblings, not in tree order. */
+    for (size_t i = 0; i < out->source_count; i++) {
+      SfSignal *source = out->sources[i];
+      if (!source->is_composite) {
+        sf_any_add_source(out, source);
+      } else {
+        for (SfSignalDependency *d = source->dependencies; d; d = d->next_source)
+          sf_any_add_source(out, d->source);
+      }
     }
   }
   scr_dyn_release(list);

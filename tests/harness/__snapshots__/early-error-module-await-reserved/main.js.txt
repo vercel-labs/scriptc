@@ -1,0 +1,27 @@
+early-error-module-await-reserved/main.js:10:7 - error SC0011: 'await' is an operator in this context, not an identifier: an async function body or parameter list, a class static block, and a module's top level parse it as the await keyword, and module code reserves it everywhere
+
+   9 | function plain() {
+  10 |   var await = 1;
+     |       ^~~~~
+  11 | }
+
+early-error-module-await-reserved/main.js:14:11 - error SC0011: 'await' is an operator in this context, not an identifier: an async function body or parameter list, a class static block, and a module's top level parse it as the await keyword, and module code reserves it everywhere
+
+  13 | class Pending {
+  14 |   field = await;
+     |           ^~~~~
+  15 | }
+
+early-error-module-await-reserved/main.js:17:25 - error SC0011: 'await' is an operator in this context, not an identifier: an async function body or parameter list, a class static block, and a module's top level parse it as the await keyword, and module code reserves it everywhere
+
+  16 | 
+  17 | const arrowBody = () => await;
+     |                         ^~~~~
+  18 | 
+
+early-error-module-await-reserved/main.js:22:13 - error SC0001: Identifier expected. 'await' is a reserved word at the top-level of a module.
+
+  21 | // CHECKER's own "Identifier expected" opinion (SC0001), a separate rule.
+  22 | export * as await from "./names.js";
+     |             ^~~~~
+  23 | 

@@ -135,7 +135,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
       "the mapping of the boxed interface types (`String`, `Number`, `Boolean`) to the checked-dynamic value",
     narrower: "a per-value wrapper tag; closed-world today",
     tracked: "designs/t262-primitive-wrappers",
-    lowererFields: ["createsWrappers"],
+    lowererFields: ["createsWrappers", "wrapperKinds"],
   },
   {
     name: "typed-web-streams",
@@ -375,6 +375,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     narrower: "per handle class already; per value needs a table on the handle",
     tracked: "designs/handle-expandos",
     lowererFields: [],
+  },
+  {
+    name: "handle-deletes",
+    file: `${SRC}/frontend/lowering/handle-properties.ts`,
+    symbol: "programDeletesHandleProperties",
+    source: "types",
+    scope: "program",
+    setBy:
+      "a delete of a property of a handle, or of a checked-dynamic value that may hold one, and any use of Reflect.deleteProperty",
+    gates:
+      "%main installs the handle property table, so the delete hook answers a handle's delete (and a typed handle target is boxed for it) even when the program adds no own property, and every graph walker guard is on from that install",
+    narrower:
+      "the deleted value at run time: a checked-dynamic value can hold a handle, so every delete of one counts",
+    tracked: "designs/handle-expandos",
+    lowererFields: ["handleDeletes"],
   },
   {
     name: "fetch-handle-additions",
@@ -1059,6 +1074,11 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides("frontend/lowering/handle-properties.ts#childAdditions", 2, "child-additions"),
   decides("frontend/lowering/handle-properties.ts#handleAdditions", 1, "handle-additions"),
+  decides(
+    "frontend/lowering/handle-properties.ts#programDeletesHandleProperties",
+    1,
+    "handle-deletes",
+  ),
   decides("frontend/lowering/handle-properties.ts#fetchAdditions", 1, "fetch-member-additions"),
   scan(
     "frontend/lowering/handle-properties.ts#programHasJsSource",

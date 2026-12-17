@@ -17,7 +17,13 @@
  * slots can then hold another arm, and a narrow name that is still live
  * would read that arm with its own layout.
  */
-import { typeKey, type IrExpr, type IrFunction, type IrType, type IrUnionDef } from "../../ir/ir.js";
+import {
+  typeKey,
+  type IrExpr,
+  type IrFunction,
+  type IrType,
+  type IrUnionDef,
+} from "../../ir/ir.js";
 import { everyStmtList, transformStmtList } from "../../ir/traverse.js";
 import type { Lowerer } from "./lowerer.js";
 
@@ -30,18 +36,20 @@ function armSignature(def: IrUnionDef): string {
     .join(",");
 }
 
-/** Array methods that store or replace elements. A wide view that calls one
- * can hold an arm the narrow element type does not describe. */
+/** Array methods that store or insert a value the wide view's element type
+ * allows. A wide view that calls one can hold an arm the narrow element type
+ * does not describe. The rest of the mutating set only moves or removes the
+ * values already there (pop, shift, reverse, sort, copyWithin) or copies the
+ * array (toReversed and the like, which Array.from's lowering uses), so none
+ * of them can put another arm in a slot. */
 const MUTATING_ARRAY_METHODS: ReadonlySet<string> = new Set([
   "push",
-  "pop",
-  "shift",
+  "pushSpread",
   "unshift",
+  "unshiftSpread",
   "splice",
+  "spliceInsert",
   "fill",
-  "copyWithin",
-  "sort",
-  "reverse",
 ]);
 
 /** The element type keys of arrays the program itself stores into, through
@@ -62,14 +70,19 @@ function writtenElementKeys(
      * its element stores are that array, not a write through a name another
      * conversion shares. */
     const literals = new Set<string>();
+    const assigned = new Set<string>();
     everyStmtList(fn.body, {
       stmt: (stmt) => {
         if (stmt.kind === "varDecl" && stmt.init !== null && stmt.init.kind === "arrayLit")
           literals.add(stmt.localId);
+        if (stmt.kind === "assign") assigned.add(stmt.localId);
         return true;
       },
       expr: () => true,
     });
+    /* A local that a later assignment can point at another array keeps no
+     * exemption: its stores can reach an array the program shares. */
+    for (const id of assigned) literals.delete(id);
     everyStmtList(fn.body, {
       stmt: (stmt) => {
         if (
@@ -120,10 +133,7 @@ export function planArrayRetypeViews(lowerer: Lowerer, functions: IrFunction[]):
   // does not describe, and a live narrow name would then read it with that
   // arm's layout: the conversion copies instead. A wide view that only reads,
   // or stores the narrow arm alone, keeps the source array's identity.
-  const written = writtenElementKeys(
-    functions,
-    new Set(nodes.map((node) => node.expr.fallback)),
-  );
+  const written = writtenElementKeys(functions, new Set(nodes.map((node) => node.expr.fallback)));
   let copies = 0;
   for (const fn of functions) {
     fn.body = transformStmtList(fn.body, {
@@ -132,8 +142,7 @@ export function planArrayRetypeViews(lowerer: Lowerer, functions: IrFunction[]):
         if (expr.kind !== "arrayRetype" || expr.value.type.kind !== "array") return expr;
         const elem = typeKey(expr.value.type.elem);
         const destElem = expr.type.kind === "array" ? typeKey(expr.type.elem) : null;
-        if (!multipleViews.has(elem) && (destElem === null || !written.has(destElem)))
-          return expr;
+        if (!multipleViews.has(elem) && (destElem === null || !written.has(destElem))) return expr;
         copies++;
         return {
           kind: "call",

@@ -8,7 +8,7 @@
  * the same executable structure; the plan below mirrors the driver's flags. */
 import type { NativeOptimization } from "./optimization.js";
 import type { RuntimePackSysrootFileId } from "./runtime-pack-core.js";
-import type { NativeTargetSpec } from "./targets.js";
+import { executableNapiBundledArgs, type NativeTargetSpec } from "./targets.js";
 
 /** The lld driver spelling for a target's object format. */
 export type BundledLinkFlavor = "elf" | "macho" | "coff" | "mingw" | "wasm";
@@ -44,6 +44,12 @@ export interface BundledLinkOptions {
   /** Names the link resolves with `-l`; all but the C library and unwinder
    * mean the link needs a system library the pack does not carry. */
   systemLibraries?: readonly string[];
+  /** Export the Node-API ABI (napi_* and node_api_*) for a program that loads
+   * an addon through process.dlopen: the addon leaves those symbols undefined
+   * and the loader resolves them against the executable's dynamic symbol
+   * table. Windows needs no flag, since the addon host marks every definition
+   * `__declspec(dllexport)`. */
+  napi?: boolean;
   /** Frameworks need the macOS SDK's stubs, which a pack does not carry. */
   frameworks?: readonly string[];
   /** An lld symbol-ordering file for the program's start-up functions. */
@@ -133,6 +139,10 @@ export function bundledLinkPlan(options: BundledLinkOptions): BundledLinkPlan {
     );
   }
   if (options.profileLayout === true) args.push("-z", "keep-text-section-prefix");
+  // A program that loads an addon exports that ABI from its dynamic symbol
+  // table even though no program object references it, so --gc-sections does
+  // not drop it: the flags are the driver path's without the `-Wl,` prefix.
+  args.push(...executableNapiBundledArgs(target.platform, options.napi === true));
   if (options.symbolOrderingFile !== undefined)
     args.push(`--symbol-ordering-file=${options.symbolOrderingFile}`, "--no-warn-symbol-ordering");
   if (options.hugeText === true) args.push("-z", "max-page-size=0x200000");
@@ -266,6 +276,8 @@ function bundledMachOPlan(options: BundledLinkOptions): BundledLinkPlan {
     "-dead_strip",
   ];
   if (options.strip === true) args.push("-S", "-x");
+  // The addon host's napi_* definitions stay exported through -dead_strip.
+  args.push(...executableNapiBundledArgs(target.platform, options.napi === true));
   args.push("-o", options.output, ...options.inputs);
   args.push(file("libSystem.tbd"), file("libcompiler_rt.a"));
   // arm64 images carry an ad-hoc signature; ld64.lld writes one when asked.

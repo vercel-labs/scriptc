@@ -8,6 +8,7 @@ import {
   type BundledSysroot,
 } from "./bundled-link.js";
 import {
+  executableNapiLinkerArgs,
   LINUX_ARM64_GNU_TARGET,
   LINUX_X64_GNU_TARGET,
   LINUX_X64_MUSL_TARGET,
@@ -78,6 +79,23 @@ describe("bundled ELF link plans", () => {
         "/sysroot/libc.so.6",
         "/sysroot/libunwind.a",
       ]),
+    );
+  });
+
+  test("an addon-loading link exports the Node-API ABI beside the driver flags", () => {
+    const plan = bundledLinkPlan(options({ napi: true }));
+    expect(plan.args).toContain("--export-dynamic-symbol=napi_*");
+    expect(plan.args).toContain("--export-dynamic-symbol=node_api_*");
+    // The export is the driver path's flag without the `-Wl,` prefix, so the
+    // same symbols reach the executable's dynamic symbol table.
+    expect(executableNapiLinkerArgs("linux", true)).toEqual(
+      plan.args
+        .filter((arg) => arg.startsWith("--export-dynamic-symbol="))
+        .map((arg) => `-Wl,${arg}`),
+    );
+    // A program that loads no addon keeps its symbols private.
+    expect(bundledLinkPlan(options()).args.some((arg) => arg.includes("export-dynamic"))).toBe(
+      false,
     );
   });
 
@@ -172,6 +190,24 @@ describe("bundled Mach-O and COFF link plans", () => {
     );
     expect(x64.args).toContain("x86_64");
     expect(x64.args).not.toContain("-adhoc_codesign");
+  });
+
+  test("a macOS addon-loading link exports the underscored Node-API symbols", () => {
+    const plan = bundledLinkPlan(
+      options({
+        target: MACOS_ARM64_TARGET,
+        sysroot: macSysroot,
+        systemLibraries: ["System"],
+        napi: true,
+      }),
+    );
+    expect(plan.args).toContain("-exported_symbol");
+    expect(plan.args).toContain("_napi_*");
+    expect(plan.args).toContain("_node_api_*");
+    const ordinary = bundledLinkPlan(
+      options({ target: MACOS_ARM64_TARGET, sysroot: macSysroot, systemLibraries: ["System"] }),
+    );
+    expect(ordinary.args).not.toContain("_napi_*");
   });
 
   test("a Windows link uses the MinGW driver with the UCRT imports", () => {

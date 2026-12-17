@@ -127,6 +127,11 @@ export function executableStripLinkerArgs(platform: string, strip: boolean): str
   }
 }
 
+/** The Node-API symbol families an addon resolves against its host process:
+ * `napi_*` is the classic ABI, `node_api_*` the names a context-aware addon
+ * registers. A Mach-O symbol's leading underscore is part of its link name. */
+const NAPI_SYMBOL_PATTERNS = ["napi_*", "node_api_*"] as const;
+
 /** Export exactly the Node-API ABI from the executable's dynamic symbol
  * table: a `.node` addon leaves napi_* undefined and the loader resolves
  * them against the host process, so they must be visible to the dynamic
@@ -144,9 +149,27 @@ export function executableNapiLinkerArgs(platform: string, napi: boolean): strin
   if (!napi) return [];
   switch (platform) {
     case "linux":
-      return ["-Wl,--export-dynamic-symbol=napi_*", "-Wl,--export-dynamic-symbol=node_api_*"];
+      return NAPI_SYMBOL_PATTERNS.map((pattern) => `-Wl,--export-dynamic-symbol=${pattern}`);
     case "darwin":
-      return ["-Wl,-exported_symbol,_napi_*", "-Wl,-exported_symbol,_node_api_*"];
+      return NAPI_SYMBOL_PATTERNS.map((pattern) => `-Wl,-exported_symbol,_${pattern}`);
+    case "win32":
+      return [];
+    default:
+      throw new Error(`Node-API addon loading is not supported for the ${platform} platform`);
+  }
+}
+
+/** The export flags of `executableNapiLinkerArgs` for a link lld runs itself,
+ * without the `-Wl,` spelling a compiler driver would strip: the bundled link
+ * names them on the helper's lld command line. Windows has no flag, since the
+ * addon host marks every definition `__declspec(dllexport)`. */
+export function executableNapiBundledArgs(platform: string, napi: boolean): string[] {
+  if (!napi) return [];
+  switch (platform) {
+    case "linux":
+      return NAPI_SYMBOL_PATTERNS.map((pattern) => `--export-dynamic-symbol=${pattern}`);
+    case "darwin":
+      return NAPI_SYMBOL_PATTERNS.flatMap((pattern) => ["-exported_symbol", `_${pattern}`]);
     case "win32":
       return [];
     default:

@@ -978,6 +978,7 @@ export class NativeCompiler {
             profileGenerate: profile?.generate !== undefined,
             systemLibraries: earlyPlan.systemLibraries,
             frameworks: ffi?.frameworks ?? [],
+            ...(linkFeatures.napi === true ? { napi: true } : {}),
             ...(options.windowsSubsystem === undefined
               ? {}
               : { windowsSubsystem: options.windowsSubsystem }),
@@ -1148,6 +1149,7 @@ export class NativeCompiler {
                   profileGenerate: profile?.generate !== undefined,
                   systemLibraries: plan.systemLibraries,
                   frameworks: ffi?.frameworks ?? [],
+                  ...(linkFeatures.napi === true ? { napi: true } : {}),
                   ...(options.windowsSubsystem === undefined
                     ? {}
                     : { windowsSubsystem: options.windowsSubsystem }),

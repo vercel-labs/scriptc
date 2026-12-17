@@ -143,6 +143,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.proxy === true ? ["scr_dyn_proxy_ops.c"] : []),
     ...(opts.primitiveWrapper === true ? ["scr_js_wrapper.c"] : []),
     ...(opts.recordSourceGet === true ? ["scr_record_source_get.c"] : []),
+    ...(opts.stringCodepoints === true ? ["scr_str_cp.c"] : []),
     ...(opts.tracebacks === true ? ["scr_traceback.c"] : []),
     ...(opts.floatDigits === true ? ["scr_float_digits.c"] : []),
     ...(opts.arrJoinStr === true ? ["scr_arr_join_str.c"] : []),

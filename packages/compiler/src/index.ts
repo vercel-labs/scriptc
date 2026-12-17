@@ -1047,6 +1047,7 @@ async function compileExecutableNative(
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
+    ...(features.stringCodepoints ? { stringCodepoints: true } : {}),
     ...(features.tracebacks ? { tracebacks: true } : {}),
     ...(features.floatDigits ? { floatDigits: true } : {}),
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
@@ -2898,6 +2899,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // lane selects the same unit from the same fact.
   if (features.proxy) out.proxy = true;
   if (features.recordSourceGet) out.recordSourceGet = true;
+  if (features.stringCodepoints) out.stringCodepoints = true;
   if (features.tracebacks) out.tracebacks = true;
   if (features.floatDigits) out.floatDigits = true;
   if (features.arrJoinStr) out.arrJoinStr = true;

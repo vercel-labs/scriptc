@@ -351,3 +351,36 @@ void scr_bytes_test_copy_bytes_from(void) {
   assert(scr_bytes_live_count() == before);
 }
 
+
+/* Buffer.from(rawString): a raw byte string can store more UTF-8 bytes than
+ * it has UTF-16 units (a continuation byte counts none), so the pooled path's
+ * UTF-16-based reservation is smaller than the output. The bytes past the
+ * reservation must not be copied into the slab: the result is a Buffer that
+ * holds every byte, and the slab and the next view stay intact. */
+void scr_bytes_test_pooled_raw_string(void) {
+  long before = scr_bytes_live_count();
+  scr_buffer_pool_reset();
+  size_t n = 256 * 1024;
+  uint8_t *raw = malloc(n);
+  assert(raw);
+  for (size_t i = 0; i < n; i++) raw[i] = 0x80;
+  ScrBytes *bytes = scr_bytes_from_data(raw, n);
+  ScrStr *s = scr_str_from_bytes_raw(bytes);
+  free(raw);
+  assert(s && s->len == n && scr_str_utf16_len(s) == 0);
+  ScrStr *utf8 = scr_str_new("utf8", 4);
+  ScrBytes *buffer = scr_buffer_from_str(s, utf8);
+  assert(buffer && buffer->is_buffer && buffer->len == n);
+  for (size_t i = 0; i < n; i++) assert(buffer->data[i] == 0x80);
+  /* The slab is still the pool's, usable for the next view. */
+  ScrBytes *next = scr_buffer_alloc_unsafe(8);
+  assert(next && next->backing);
+  assert(memcmp(next->data, (uint8_t[8]){0}, 8) == 0);
+  scr_bytes_release(next);
+  scr_bytes_release(buffer);
+  scr_str_release(s);
+  scr_bytes_release(bytes);
+  scr_str_release(utf8);
+  scr_buffer_pool_reset();
+  assert(scr_bytes_live_count() == before);
+}

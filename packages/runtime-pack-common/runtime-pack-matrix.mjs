@@ -97,6 +97,9 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_stats_bigint.c", "bigstats"],
   // Captured stack frames for producer entry wrappers (scr_traceback.c).
   ["scr_traceback.c", "tracebacks"],
+  // Code-point and raw-byte string operations (scr_str_cp.c). External IR
+  // only; a TypeScript program links none of it.
+  ["scr_str_cp.c", "stringCodepoints"],
   // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
   // External IR only; a TypeScript program links none of it.
   ["scr_float_digits.c", "floatDigits"],

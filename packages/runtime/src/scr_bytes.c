@@ -4133,13 +4133,21 @@ ScrBytes *scr_buffer_from_str(const ScrStr *s, const ScrStr *enc) {
     if (length >= max) return scr_buffer_from_str_unpooled(s, enc, length);
   }
   if (!scr_pool_reserve(length)) return NULL;
-  ScrBytesSink sink = {
-      .at = scr_pool_slab->data + scr_pool_offset, .room = scr_pool_room(), .cap = SIZE_MAX};
+  const size_t room = scr_pool_room();
+  ScrBytesSink sink = {.at = scr_pool_slab->data + scr_pool_offset, .room = room, .cap = SIZE_MAX};
   ScrBytes *b = scr_bytes_encode_str(&sink, s, enc);
   size_t actual = b->len;
   if (b != &sink.header) {
-    /* The encoder's storage bound exceeded the room; the bytes written
-     * never exceed Node's reservation, which fits. */
+    /* The encoder wrote to private storage because its output did not fit
+     * the room. The reservation comes from the UTF-16 length, and a raw byte
+     * string can store more bytes than it has units (its continuation bytes
+     * count none), so the output can exceed the room: copying it here would
+     * write past the slab. It is a Buffer either way, so release the slab
+     * reservation by returning the private storage. */
+    if (actual > room) {
+      b->is_buffer = true;
+      return b;
+    }
     memcpy(scr_pool_slab->data + scr_pool_offset, b->data, actual);
     scr_bytes_release(b);
   }

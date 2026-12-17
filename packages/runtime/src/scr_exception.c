@@ -40,24 +40,47 @@ _Noreturn void scr_trap_fmt(const char *fmt, ...) {
 }
 #endif /* !SCR_LIB */
 
-static SCR_TL ScrExcCell scr_main_exc; /* fiber zero (the main stack) */
+#if (defined(SCR_LIB) && defined(SCR_THREAD_INSTANCES)) || defined(SCR_WORKERS)
+/* Thread-instanced libraries and worker executables keep the thread's
+ * exception state in one thread-local block: the active-cell pointer, the
+ * main stack's cell, and (in worker executables that test the process-wide
+ * alert) the thread's alert share. A thread-local pointer cannot be
+ * initialized with the main cell's address (the address of a thread-local
+ * is not a constant expression), so NULL stands for the main cell and every
+ * read resolves it. Resolving it from two separate thread-locals took two
+ * thread-local address lookups per read, and the compiler computes both
+ * addresses for the select; on Darwin each lookup is a _tlv_get_addr call,
+ * paid by every scr_stack_enter, scr_stack_leave and scr_exc_pending. One
+ * block takes one lookup. Worker executables also switch the pointer as
+ * fibers enter and leave their own exception cells, and scr_init points it
+ * at the context's main cell before program code runs. No emitted code
+ * reads this block: these lanes poll through scr_exc_pending, the alert
+ * word or the ELF pending word. */
+typedef struct ScrExcThread {
+  ScrExcCell *active;
+  ScrExcCell main; /* fiber zero (the main stack) */
+#if defined(SCR_WORKERS) && !defined(SCR_LIB) && !defined(SCR_EXC_FLAG)
+  bool alerted; /* this thread's share of scr_exc_alert is held */
+#endif
+} ScrExcThread;
+static SCR_TL ScrExcThread scr_exc_thread;
+
+static inline ScrExcCell *scr_exc_cur(void) {
+  ScrExcThread *thread = &scr_exc_thread;
+  return thread->active ? thread->active : &thread->main;
+}
+#define SCR_EXC_CUR() (scr_exc_cur())
+#define SCR_EXC_SET_ACTIVE(cell) (scr_exc_thread.active = (cell) ? (cell) : &scr_exc_thread.main)
+#else
+static ScrExcCell scr_main_exc; /* fiber zero (the main stack) */
 /* The active cell is exported so executables can test its kind inline at
  * every exception poll and call scr_exc_pending only on the slow path; the
  * kind is the cell's first field. */
-#if (defined(SCR_LIB) && defined(SCR_THREAD_INSTANCES)) || defined(SCR_WORKERS)
-/* A thread-local pointer cannot be initialized with &scr_main_exc — the
- * address of a thread-local is not a constant expression — so NULL stands
- * for the main cell and every read resolves it. Worker executables also
- * switch this pointer as fibers enter and leave their own exception cells,
- * and scr_init points it at the context's main cell before program code
- * runs, so generated inline polls never read NULL. */
-SCR_TL ScrExcCell *scr_exc_active;
-#define SCR_EXC_CUR() (scr_exc_active ? scr_exc_active : &scr_main_exc)
-#else
 ScrExcCell *scr_exc_active = &scr_main_exc;
 /* What scr_exc_swap_cell(NULL) selects; the inline swap reads it. */
 ScrExcCell *const scr_exc_main_cell = &scr_main_exc;
 #define SCR_EXC_CUR() (scr_exc_active)
+#define SCR_EXC_SET_ACTIVE(cell) (scr_exc_active = (cell) ? (cell) : &scr_main_exc)
 #endif
 
 /* The running stack's overflow guard (scr_runtime.h). It lives beside the
@@ -129,7 +152,7 @@ void scr_exc_alert_thread_exit(void) {}
  * owner changes a thread's share, so a thread's own raise is visible to all
  * of its later checks. */
 _Alignas(64) _Atomic uint32_t scr_exc_alert = 0;
-static SCR_TL bool scr_exc_alerted;
+#define scr_exc_alerted (scr_exc_thread.alerted)
 
 void scr_exc_alert_add(int delta) {
   atomic_fetch_add_explicit(&scr_exc_alert, (uint32_t)delta, memory_order_release);
@@ -165,7 +188,7 @@ void scr_exc_cell_changed(void) {}
  * incoming fiber's cell; returns the previous cell. */
 ScrExcCell *(scr_exc_swap_cell)(ScrExcCell *cell) {
   ScrExcCell *prev = SCR_EXC_CUR();
-  scr_exc_active = cell ? cell : &scr_main_exc;
+  SCR_EXC_SET_ACTIVE(cell);
   scr_exc_cell_changed();
   return prev;
 }
@@ -174,24 +197,27 @@ ScrExcCell *(scr_exc_swap_cell)(ScrExcCell *cell) {
  * (a new-Promise executor throw rejecting the promise). */
 ScrExcCell *scr_exc_current_cell(void) { return SCR_EXC_CUR(); }
 
+/* Each entry resolves the active cell once and reuses it for the push. */
 void scr_stack_enter(ScrStackFrame *frame, const char *text) {
-  frame->previous = SCR_EXC_CUR()->stack;
+  ScrExcCell *cell = SCR_EXC_CUR();
+  frame->previous = cell->stack;
   frame->text = text;
   frame->fn = NULL;
   frame->script = NULL;
   frame->line = 0;
   frame->column = 0;
-  SCR_EXC_CUR()->stack = frame;
+  cell->stack = frame;
 }
 
 void scr_stack_enter_named(ScrStackFrame *frame, const char *name, const char *file) {
-  frame->previous = SCR_EXC_CUR()->stack;
+  ScrExcCell *cell = SCR_EXC_CUR();
+  frame->previous = cell->stack;
   frame->text = NULL;
   frame->fn = name;
   frame->script = file;
   frame->line = 0;
   frame->column = 0;
-  SCR_EXC_CUR()->stack = frame;
+  cell->stack = frame;
 }
 
 void scr_stack_leave(ScrStackFrame *frame) {

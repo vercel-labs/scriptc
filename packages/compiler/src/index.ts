@@ -1114,6 +1114,7 @@ async function compileExecutableNative(
     x509: features.x509,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    ...(features.proxy ? { proxy: true } : {}),
     ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(onArtifactReady === undefined ? {} : { onArtifactReady }),
@@ -2892,6 +2893,10 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // archive must carry the unit or the embedder's link fails on
   // scr_js_wrapper_to_object.
   out.primitiveWrapper = features.primitiveWrapper;
+  // A library that can create a proxy links the proxy unit and its
+  // initializer installs the table (scr_dyn_proxy_ops.h); the executable
+  // lane selects the same unit from the same fact.
+  if (features.proxy) out.proxy = true;
   if (features.recordSourceGet) out.recordSourceGet = true;
   if (features.tracebacks) out.tracebacks = true;
   if (features.floatDigits) out.floatDigits = true;
@@ -3023,6 +3028,10 @@ async function compileLibraryNative(
   if (features.declAdopt === true) archiveOptions.declAdopt = true;
   if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
+  // The library initializer calls scr_dyn_proxy_install when the program can
+  // create a proxy, so the archive must carry scr_dyn_proxy_ops.c or the
+  // embedder's link fails on the symbol.
+  if (features.proxy === true) archiveOptions.proxy = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
   // A library whose program calls util.isDeepStrictEqual (or another util
   // entry) names the comparison unit; the archive must carry it or the

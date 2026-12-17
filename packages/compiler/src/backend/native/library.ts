@@ -136,6 +136,11 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.parseArgs && opts.symbol ? ["scr_util_compare.c"] : []),
     // Object(primitive) in a JavaScript source builds the wrapper through
     // scr_js_wrapper.c, which the archive must carry for the embedder's link.
+    // The library initializer installs the proxy descriptor and set entry
+    // points (scr_dyn_proxy_ops.h) for a program that can create a proxy, as
+    // the executable entry does; leaving the unit out fails the embedder's
+    // link on scr_dyn_proxy_install.
+    ...(opts.proxy === true ? ["scr_dyn_proxy_ops.c"] : []),
     ...(opts.primitiveWrapper === true ? ["scr_js_wrapper.c"] : []),
     ...(opts.recordSourceGet === true ? ["scr_record_source_get.c"] : []),
     ...(opts.tracebacks === true ? ["scr_traceback.c"] : []),

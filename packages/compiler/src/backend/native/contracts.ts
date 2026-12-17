@@ -81,6 +81,8 @@ export interface CcOptions {
    * target the socket units reach: hosts, linux cross, win32 cross.
    * Fetch-free builds keep their exact link line. */
   fetch?: boolean;
+  /** The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.c). */
+  proxy?: boolean;
   /** The URLPattern global (scr_urlpattern.c). */
   urlPattern?: boolean;
   /** The WebSocket client (scr_websocket.c): the global WebSocket class. */
@@ -674,6 +676,10 @@ export interface LibArchiveOptions {
    * Object() in a JavaScript source, and the archive carries
    * scr_js_wrapper.c. */
   primitiveWrapper?: boolean;
+  /** See CcOptions.proxy: a program that can create a proxy, whose
+   * initializer installs the descriptor and set table, and the archive
+   * carries scr_dyn_proxy_ops.c. */
+  proxy?: boolean;
 }
 
 export interface NativeArtifactDependency {

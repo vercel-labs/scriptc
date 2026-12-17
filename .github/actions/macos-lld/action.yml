@@ -25,7 +25,14 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        brew install cmake ninja llvm@22
+        # Take the tools the runner has as they are. brew install upgrades an
+        # outdated formula and its outdated dependencies, and the Intel macOS
+        # runner has no bottles, so that upgrade builds cmake from source
+        # (34 minutes) before the LLVM build starts.
+        export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1
+        for formula in cmake ninja llvm@22; do
+          brew list --versions "$formula" >/dev/null 2>&1 || brew install "$formula"
+        done
         base=https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8
         curl -fL --retry 4 --retry-delay 30 -o "$RUNNER_TEMP/llvm-src.tar.xz" "$base/llvm-project-22.1.8.src.tar.xz"
         sh scripts/verify-toolchain.sh "$RUNNER_TEMP/llvm-src.tar.xz" llvm-project-22.1.8.src.tar.xz

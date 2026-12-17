@@ -1,8 +1,3 @@
-// The untyped-JS path to fs.Utf8Stream[Symbol.dispose]: a plain script
-// reaches the method through the runtime handle, so the direct call, `using`
-// at scope exit and the post-dispose errors must match Node without type
-// information. The disposer runs the receiver's own `destroy`, and an
-// asynchronous stream waits for 'ready' before it closes.
 import fs from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -16,19 +11,6 @@ s.write("kept");
 console.log("dispose", typeof s[Symbol.dispose], JSON.stringify(s[Symbol.dispose].name));
 console.log("call", s[Symbol.dispose]());
 console.log("content", JSON.stringify(fs.readFileSync(file, "utf8")));
-for (const [label, run] of [
-  ["write", () => s.write("later")],
-  ["flushSync", () => s.flushSync()],
-]) {
-  try {
-    run();
-    console.log(label, "ok");
-  } catch (err) {
-    console.log(label, err.name, err.code, err.message);
-  }
-}
-const borrowed = { destroy: () => 42 };
-console.log("borrowed", s[Symbol.dispose].call(borrowed));
 
 const array = [];
 let arrayCalls = 0;

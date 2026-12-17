@@ -1,9 +1,3 @@
-// fs.Utf8Stream[Symbol.dispose]: Node's method body is this.destroy(), so a
-// direct call drops the buffered write and closes the descriptor, `using` runs
-// it at scope exit, and the disposed stream keeps Node's invalid-state errors
-// for write, end and flushSync. The disposer calls whatever `destroy` its
-// receiver answers, an asynchronous stream defers the close until 'ready', and
-// the class has no [Symbol.asyncDispose].
 import * as fs from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";

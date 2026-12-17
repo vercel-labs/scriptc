@@ -783,9 +783,6 @@ static void scr_u8_step_close(ScrClosure *self) {
   scr_u8_release(s);
 }
 
-/* A destroy() or end() call made while the descriptor is still -1: Node
- * registers a one-time 'ready' listener, so the action runs where it was
- * registered. */
 static void scr_u8_queue_action(ScrUtf8Stream *s, ScrU8Action action) {
   ScrU8Listener *l = calloc(1, sizeof *l);
   if (l == NULL) scr_u8_oom();
@@ -797,9 +794,6 @@ static void scr_u8_queue_action(ScrUtf8Stream *s, ScrU8Action action) {
   *tail = l;
 }
 
-/* The queued action at its place in the 'ready' emission. A close repeats as
- * EBADF after 'close'; an end that a close already overtook throws Node's
- * invalid-state error. */
 static void scr_u8_ready_action(ScrUtf8Stream *s, ScrU8Action action) {
   if (action == SCR_U8_ACTION_END) {
     scr_dyn_release(scr_u8_end(s));
@@ -910,7 +904,7 @@ static ScrDyn *scr_u8_end(ScrUtf8Stream *s) {
   if (s->ending) return scr_dyn_retain(scr_dyn_undefined());
   s->ending = true;
   if (s->writing) return scr_dyn_retain(scr_dyn_undefined());
-  if (s->len > 0 && s->fd >= 0) scr_u8_actual_write(s);
+  if (s->len > 0) scr_u8_actual_write(s);
   else scr_u8_begin_close(s);
   if (scr_exc_pending()) return NULL;
   return scr_dyn_retain(scr_dyn_undefined());
@@ -1561,9 +1555,6 @@ static ScrDyn *scr_u8_get(void *h, const char *key, size_t key_len) {
   return NULL;
 }
 
-/* The `destroy` member the receiver answers: Node's [Symbol.dispose] runs
- * `this.destroy()`, the member a property read gives, called with no
- * arguments and its result discarded. */
 static ScrDyn *scr_u8_dispose_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
   (void)clo;
   (void)args;
@@ -1617,9 +1608,6 @@ static ScrDyn *scr_u8_symbol_get(void *h, const ScrDyn *key) {
   return scr_dyn_retain(scr_u8_dispose_value);
 }
 
-/* The Utf8Stream prototype methods a typed call reads as a value: `destroy`
- * for `using`, and flush/flushSync, which the call lowering reads off the
- * receiver rather than invoking by name. */
 static const ScrDynHandleMethod scr_u8_methods[] = {
     {"destroy", 0, false, NULL, NULL},
     {"flush", 0, false, NULL, NULL},

@@ -306,6 +306,7 @@ void scr_dyn_then_spawn(void *ctx, ScrPromise *src);
 typedef struct ScrPromiseReaction {
   void (*react)(void *ctx, ScrPromise *settled);
   void (*drop)(void *ctx);
+  bool traced;
 } ScrPromiseReaction;
 /* Subscribes a native reaction to `p` (the descriptor outlives it) and
  * marks `p` handled, as a `then` does. */

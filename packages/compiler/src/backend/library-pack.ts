@@ -63,6 +63,9 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // wrapper through scr_js_wrapper_to_object; leaving the gate off drops
     // scr_js_wrapper.c from the archive and the embedder's link fails on it.
     ...(options.primitiveWrapper === true ? { primitiveWrapper: true } : {}),
+    // A program that can create a proxy installs the descriptor and set table
+    // from its initializer, so the archive carries scr_dyn_proxy_ops.c.
+    ...(options.proxy === true ? { proxy: true } : {}),
     dc: false,
     dynAsync: false,
     events: false,
@@ -74,7 +77,11 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     utilPromisify: false,
     dynBuiltinClass: false,
     dynBuiltinStream: false,
-    parseArgs: false,
+    // util.isDeepStrictEqual and the other util entries the program calls
+    // live in scr_util.c and, with the symbol unit, scr_util_compare.c;
+    // leaving the gate off drops both from the archive and the embedder's
+    // link fails on scr_util_is_deep_strict_equal.
+    parseArgs: options.parseArgs ?? false,
     stream: false,
     net: false,
     http: false,

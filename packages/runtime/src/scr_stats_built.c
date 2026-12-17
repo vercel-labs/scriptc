@@ -13,16 +13,6 @@
 
 static SCR_TL bool scr_stats_built_warned = false;
 
-/* JavaScript's ToUint32: the bit pattern `mode & S_IFMT` reads, so a negative
- * mode keeps the type bits Node sees (-32768 & 0xF000 is S_IFREG). */
-static uint32_t scr_stats_built_mode(double mode) {
-  if (!isfinite(mode)) return 0;
-  double whole = trunc(mode);
-  double bits = fmod(whole, 4294967296.0);
-  if (bits < 0) bits += 4294967296.0;
-  return (uint32_t)bits;
-}
-
 ScrStats *scr_fs_stats_built(double dev, double mode, double nlink, double uid, double gid,
                              double rdev, double blksize, double ino, double size, double blocks,
                              double atime_ms, double mtime_ms, double ctime_ms,
@@ -49,7 +39,7 @@ ScrStats *scr_fs_stats_built(double dev, double mode, double nlink, double uid, 
     b->nums[i] = ints[i];
     s->fields[i] = ints[i] > 0 ? (uint64_t)ints[i] : 0;
   }
-  s->fields[SCR_STATS_MODE] = scr_stats_built_mode(mode);
+  s->fields[SCR_STATS_MODE] = scr_to_uint32(mode);
   const double ms[4] = {atime_ms, mtime_ms, ctime_ms, birthtime_ms};
   for (size_t i = 0; i < 4; i++) {
     b->nums[SCR_STATS_FIELDS + i] = ms[i];

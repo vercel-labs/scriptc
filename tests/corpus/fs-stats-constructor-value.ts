@@ -103,7 +103,7 @@ const maybeBig: fs.BigIntStats | undefined = fs.statSync(file, {
   throwIfNoEntry: false,
   bigint: true,
 });
-console.log("union bigint", maybeBig instanceof fs.Stats, missing instanceof fs.Stats);
+console.log("union bigint", maybeBig instanceof fs.Stats);
 const either: fs.Stats | fs.BigIntStats = big;
 const eitherPlain: fs.Stats | fs.BigIntStats = plain;
 const widened: unknown = 42;

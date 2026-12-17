@@ -486,11 +486,13 @@ void scr_dyn_install_iterator_symbol(ScrDyn *key) {
 static SCR_TL size_t scr_jb_hint = 64;
 
 /* UTF-16 code units in a UTF-8/WTF-8 span: a BMP character or lone
- * surrogate counts one, an astral character two. */
+ * surrogate counts one, an astral character two. An ASCII prefix counts one
+ * unit per byte, so it is skipped a word at a time: join builders call this
+ * for every piece they write, and most pieces are short ASCII strings. */
 size_t scr_jb_utf16_units(const char *data, size_t len) {
   const unsigned char *d = (const unsigned char *)data;
-  size_t units = 0;
-  for (size_t i = 0; i < len; i++) {
+  size_t units = scr_bytes_ascii_span(data, len);
+  for (size_t i = units; i < len; i++) {
     unsigned char c = d[i];
     if ((c & 0xC0) == 0x80) continue;
     units += c >= 0xF0 ? 2 : 1;

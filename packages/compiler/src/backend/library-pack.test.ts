@@ -76,6 +76,7 @@ describe("library archive runtime gates", () => {
       "mutableBuffers",
       "declAdopt",
       "classTestPrototype",
+      "parseArgs",
       "primitiveWrapper",
     ] as const;
     for (const gate of gates) {

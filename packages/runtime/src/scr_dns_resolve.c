@@ -2353,20 +2353,12 @@ void scr_dns_promises_set_servers(const ScrDyn *servers) {
   scr_dnsq_server_list_free(&list);
 }
 
-/* Whether a query of this resolver is still in flight: the channel's
- * active_query_count, which a settled or cancelled query leaves the live
- * list synchronously. */
 static bool scr_dnsq_resolver_pending(const ScrDnsResolver *r) {
   for (ScrDnsqQuery *q = scr_dnsq_live; q != NULL; q = q->next)
     if (q->r == r) return true;
   return false;
 }
 
-/* ERR_DNS_SET_SERVERS_FAILED: the channel refuses a new server list while
- * queries are pending on it, and the handler reports the refusal with the
- * list the caller passed, formatted as util.format's %s formats it. A
- * custom inspect hook that throws is the caller's exception, which Node
- * raises while it builds the refusal's message. */
 static void scr_dnsq_set_servers_pending(const ScrDyn *servers) {
   ScrStr *rendered = scr_insp_dyn_s((ScrDyn *)servers, 0);
   if (rendered == NULL || scr_exc_pending()) {

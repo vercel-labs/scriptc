@@ -19,9 +19,6 @@ reported("invalid regexp", () => new URLPattern({ pathname: "/(*)" }));
 reported("duplicate name", () => new URLPattern({ pathname: "/:a/:a" }));
 reported("trailing escape", () => new URLPattern({ pathname: "/a\\" }));
 
-const valid = new URLPattern({ pathname: "/a/:x" });
-console.log("valid pattern", valid.pathname, valid.test("https://h/a/1"));
-
 function pending(label, servers) {
   const resolver = new Resolver();
   resolver.setServers(["192.0.2.1"]);

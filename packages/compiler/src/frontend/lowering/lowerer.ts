@@ -3658,10 +3658,10 @@ export function jsFuncNameOf(
 }
 
 /** Answers `fallback` when a checker query panics inside the type checker. */
-/** The storage of a global whose binding type widened. A lexical binding's
- * TDZ guard needs pointer, record or checked-value storage, so a guarded
- * function binding that may now hold undefined is a checked value. */
-function tdzStorage(global: IrGlobal, type: IrType): IrType {
+/** The storage a module global's declared type takes: a binding with a TDZ
+ * guard keeps a pointer slot, so any other type (a union, a date, an array)
+ * lives in the checked-dynamic slot that can hold its absence. */
+export function tdzStorage(global: IrGlobal, type: IrType): IrType {
   return global.tdz && type.kind !== "record" && type.kind !== "func" && type.kind !== "dyn"
     ? DYN
     : type;
@@ -20552,10 +20552,6 @@ export class Lowerer {
     );
   }
 
-  /** The lib fence (SC2020): a reached use of standard-library surface
-   * nothing lowers. Poisons the statement like every other rejection.
-   * `sym`, when given, picks the wording: surface declared only by the
-   * adopted @types/node is blamed at @types/node. */
   /** A host-loop profile/API misuse (SC4027): the diagnostic family the
    * library pipeline owns, raised from lowering where the shape is seen. */
   hostLoopRefusal(detail: string, node: ts.Node): never {
@@ -20563,6 +20559,10 @@ export class Lowerer {
     throw new PoisonError();
   }
 
+  /** The lib fence (SC2020): a reached use of standard-library surface
+   * nothing lowers. Poisons the statement like every other rejection.
+   * `sym`, when given, picks the wording: surface declared only by the
+   * adopted @types/node is blamed at @types/node. */
   noLowering(
     surface: string,
     node: ts.Node,
@@ -24064,6 +24064,16 @@ export class Lowerer {
     expected: IrType | undefined,
     coerceSlot: boolean,
   ): IrExpr {
+    // An enclosing construct already evaluated this expression and holds its
+    // value (an optional chain's receiver, a guarded write's receiver or
+    // value): lowering the node again would run its side effects twice. The
+    // parentheses below are erased before the node reaches lowerExpr, and a
+    // conditional takes the destination-directed path, so the substitution
+    // has to answer here too.
+    const substituted = this.chainRecvByNode.get(node);
+    if (substituted) {
+      return coerceSlot && expected ? this.coerceInto(node, substituted, expected) : substituted;
+    }
     // These wrappers do not change the value or its inferred type. Keep a
     // fresh literal visible to destination-directed construction. Assertions
     // retain their own checked conversion and must not be erased here.

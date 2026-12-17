@@ -38,24 +38,6 @@ permissions:
   contents: read
 
 jobs:
-  # The platforms, from .github/release-platforms.json, for the packs and cli
-  # matrices.
-  plan:
-    name: Plan the platform builds
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      platforms: ${{ steps.platforms.outputs.platforms }}
-      windows: ${{ steps.platforms.outputs.windows }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ inputs.ref }}
-      - id: platforms
-        run: |
-          echo "platforms=$(jq -c . .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
-          echo "windows=$(jq -r 'any(.[]; .platform == "windows-x64")' .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
-
   # Collects the native compiler's function layout on this commit
   # (scripts/refresh-cli-layout.mjs), then its profile with that layout
   # (scripts/refresh-cli-profile.mjs), so every platform's CLI build optimizes
@@ -186,8 +168,6 @@ jobs:
   # from the libxml2-windows-x64 artifact.
   libxml2:
     name: Build static libxml2 (Windows)
-    needs: plan
-    if: needs.plan.outputs.windows == 'true'
     runs-on: windows-2022
     # The action bounds each phase; this bounds the job as a whole.
     timeout-minutes: 30
@@ -208,7 +188,7 @@ jobs:
   # the executables' modes) for that platform's cli job.
   packs:
     name: Build helper and runtime pack (${{ matrix.platform }})
-    needs: [plan, libxml2]
+    needs: [libxml2]
     # Runs after the libxml2 job completes, including when it failed or was
     # skipped: only the Windows leg then fails, on the artifact it needs.
     if: ${{ !cancelled() }}
@@ -221,11 +201,13 @@ jobs:
             helper: llvm-darwin-arm64
             runtime: runtime-darwin-arm64
             cli: cli-darwin-arm64
+            lld_dist: arm64
           - platform: darwin-x64
             runner: macos-15-intel
             helper: llvm-darwin-x64
             runtime: runtime-darwin-x64
             cli: cli-darwin-x64
+            lld_dist: x64
           - platform: linux-x64
             runner: ubuntu-24.04
             helper: llvm-linux-x64-gnu
@@ -432,11 +414,13 @@ jobs:
             helper: llvm-darwin-arm64
             runtime: runtime-darwin-arm64
             cli: cli-darwin-arm64
+            lld_dist: arm64
           - platform: darwin-x64
             runner: macos-15-intel
             helper: llvm-darwin-x64
             runtime: runtime-darwin-x64
             cli: cli-darwin-x64
+            lld_dist: x64
           - platform: linux-x64
             runner: ubuntu-24.04
             helper: llvm-linux-x64-gnu

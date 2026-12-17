@@ -28,7 +28,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #if defined(_WIN32)
 #include <direct.h>
@@ -506,9 +505,19 @@ static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
 }
 #else
 #if defined(__linux__) && defined(SYS_statx)
-/* Whether statx failed as unavailable in this thread, so later stats take
- * the classic call; libuv stops asking the same way. */
-static SCR_TL bool scr_fsp_no_statx = false;
+/* Whether statx failed as unavailable, so later stats take the classic call;
+ * libuv stops asking the same way. Jobs run on the shared worker pool, so
+ * every thread reads and sets this one flag: relaxed accesses, since a job
+ * that misses another job's store only asks the kernel again. */
+static atomic_bool scr_fsp_no_statx = false;
+
+static inline bool scr_fsp_statx_skipped(void) {
+  return atomic_load_explicit(&scr_fsp_no_statx, memory_order_relaxed);
+}
+
+static inline void scr_fsp_skip_statx(void) {
+  atomic_store_explicit(&scr_fsp_no_statx, true, memory_order_relaxed);
+}
 
 /* The raw-stats view of a statx result, field for field what the classic
  * call fills below: the create time is the kernel's, not the change time. */
@@ -541,7 +550,7 @@ static void scr_fsp_stat_from_statx(const ScrStatx *sx, ScrRawStats *out) {
 
 static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
 #if defined(__linux__) && defined(SYS_statx)
-  if (!scr_fsp_no_statx) {
+  if (!scr_fsp_statx_skipped()) {
     ScrStatx sx;
     long statx_rc = syscall(SYS_statx, AT_FDCWD, path,
                             no_follow ? AT_SYMLINK_NOFOLLOW : 0,
@@ -552,7 +561,7 @@ static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
     }
     if (errno != EINVAL && errno != EPERM && errno != ENOSYS && errno != EOPNOTSUPP)
       return errno == 0 ? EIO : errno;
-    scr_fsp_no_statx = true;
+    scr_fsp_skip_statx();
   }
 #endif
   struct stat st;
@@ -754,68 +763,6 @@ static int scr_fsp_rm_recursive(const char *path, bool force) {
   return 0;
 }
 
-/* fs.rm's retry set: the errors a transient holder of the entry clears, and
- * the only ones Node retries. */
-static bool scr_fsp_rm_retryable(int e) {
-  return e == EBUSY || e == EMFILE || e == ENFILE || e == ENOTEMPTY || e == EPERM;
-}
-
-/* One worker-thread attempt of the rm job. The whole attempt is repeated by
- * the job's retry loop, the way the sync lane's scr_fs_rm_opts_retry repeats
- * it: same errors, same linear backoff. */
-static void scr_fsp_rm_attempt(ScrFspJob *job) {
-  if ((job->sub_mode & 1) == 0) {
-#if defined(_WIN32)
-    int link = scr_fsp_win_remove_link(job->path1, job->path1_len);
-    if (link != 0) {
-      job->err = link < 0 ? (errno == 0 ? EIO : errno) : 0;
-      job->err_syscall = "unlink";
-      return;
-    }
-#endif
-    ScrRawStats st;
-    int e = scr_fsp_do_stat(job->path1, true, &st);
-    job->err_syscall = "lstat";
-    if (e == 0 && st.is_dir) {
-      job->err = EISDIR;
-      job->err_kind = SCR_FSP_ERR_EISDIR;
-      job->err_syscall = "rm";
-    } else if (e == ENOENT && (job->sub_mode & 2) != 0) {
-      job->err = 0;
-    } else {
-      job->err = e;
-      if (job->err == 0) {
-#if defined(_WIN32)
-        WCHAR *wide = scr_fsp_win_wide(job->path1, job->path1_len);
-        if (wide == NULL) {
-          job->err = errno == 0 ? EIO : errno;
-        } else {
-          int rc = _wunlink(wide);
-          int unlink_error = errno;
-          free(wide);
-          job->err = rc == 0 ? 0 : (unlink_error == 0 ? EIO : unlink_error);
-        }
-#else
-        job->err = unlink(job->path1) == 0 ? 0 : (errno == 0 ? EIO : errno);
-#endif
-        if (job->err != 0) job->err_syscall = "unlink";
-      }
-    }
-    return;
-  }
-  /* Node's recursive rm also reports a missing root as an lstat failure;
-   * the walk itself reports its own syscall below. */
-  ScrRawStats st;
-  int e = scr_fsp_do_stat(job->path1, true, &st);
-  job->err_syscall = "lstat";
-  if (e != 0) {
-    job->err = ((job->sub_mode & 2) != 0 && e == ENOENT) ? 0 : e;
-    return;
-  }
-  job->err = scr_fsp_rm_recursive(job->path1, (job->sub_mode & 2) != 0);
-  if (job->err != 0) job->err_syscall = "rm";
-}
-
 #if defined(_WIN32)
 static int scr_fsp_copy_raw(const char *src, const char *dest, int flags, int mode) {
   (void)mode;
@@ -918,6 +865,68 @@ static int scr_fsp_copy_raw(const char *src, const char *dest, int flags, int mo
  * readdir lists the same order as canary and Node. */
 static int scr_fsp_dir_entry_cmp(const void *a, const void *b) {
   return strcmp(((const ScrRawDirEntry *)a)->raw, ((const ScrRawDirEntry *)b)->raw);
+}
+
+/* fs.rm's retry set: the errors a transient holder of the entry clears, and
+ * the only ones Node retries. */
+static bool scr_fsp_rm_retryable(int e) {
+  return e == EBUSY || e == EMFILE || e == ENFILE || e == ENOTEMPTY || e == EPERM;
+}
+
+/* One worker-thread attempt of the rm job. The whole attempt is repeated by
+ * the job's retry loop, the way the sync lane's scr_fs_rm_opts_retry repeats
+ * it: same errors, same linear backoff. */
+static void scr_fsp_rm_attempt(ScrFspJob *job) {
+  if ((job->sub_mode & 1) == 0) {
+#if defined(_WIN32)
+    int link = scr_fsp_win_remove_link(job->path1, job->path1_len);
+    if (link != 0) {
+      job->err = link < 0 ? (errno == 0 ? EIO : errno) : 0;
+      job->err_syscall = "unlink";
+      return;
+    }
+#endif
+    ScrRawStats st;
+    int e = scr_fsp_do_stat(job->path1, true, &st);
+    job->err_syscall = "lstat";
+    if (e == 0 && st.is_dir) {
+      job->err = EISDIR;
+      job->err_kind = SCR_FSP_ERR_EISDIR;
+      job->err_syscall = "rm";
+    } else if (e == ENOENT && (job->sub_mode & 2) != 0) {
+      job->err = 0;
+    } else {
+      job->err = e;
+      if (job->err == 0) {
+#if defined(_WIN32)
+        WCHAR *wide = scr_fsp_win_wide(job->path1, job->path1_len);
+        if (wide == NULL) {
+          job->err = errno == 0 ? EIO : errno;
+        } else {
+          int rc = _wunlink(wide);
+          int unlink_error = errno;
+          free(wide);
+          job->err = rc == 0 ? 0 : (unlink_error == 0 ? EIO : unlink_error);
+        }
+#else
+        job->err = unlink(job->path1) == 0 ? 0 : (errno == 0 ? EIO : errno);
+#endif
+        if (job->err != 0) job->err_syscall = "unlink";
+      }
+    }
+    return;
+  }
+  /* Node's recursive rm also reports a missing root as an lstat failure;
+   * the walk itself reports its own syscall below. */
+  ScrRawStats st;
+  int e = scr_fsp_do_stat(job->path1, true, &st);
+  job->err_syscall = "lstat";
+  if (e != 0) {
+    job->err = ((job->sub_mode & 2) != 0 && e == ENOENT) ? 0 : e;
+    return;
+  }
+  job->err = scr_fsp_rm_recursive(job->path1, (job->sub_mode & 2) != 0);
+  if (job->err != 0) job->err_syscall = "rm";
 }
 
 /* The worker half: plain C only. */

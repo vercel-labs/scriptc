@@ -1366,6 +1366,51 @@ function mentionsU8Bytes(t: IrType, tables: TypeTables): boolean {
   return carriesLeaf(t, tables.u8BytesCarriers, u8BytesLeaf, tables);
 }
 
+/** Every local a module initializes with a string literal, by local id. A
+ * computed member read evaluates its key into a local first, so a source that
+ * spells the key as a literal reaches the read as a reference to that local. */
+function stringLiteralLocals(mod: IrModule): Map<string, string> {
+  const literals = new Map<string, string>();
+  const visit = (value: unknown): void => {
+    if (value === null || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      for (const entry of value) visit(entry);
+      return;
+    }
+    const node = value as {
+      kind?: string;
+      localId?: string;
+      init?: { kind?: string; value?: unknown };
+    };
+    if (
+      node.kind === "varDecl" &&
+      typeof node.localId === "string" &&
+      node.init?.kind === "strLit" &&
+      typeof node.init.value === "string"
+    )
+      literals.set(node.localId, node.init.value);
+    for (const entry of Object.values(node)) visit(entry);
+  };
+  visit(mod.functions);
+  return literals;
+}
+
+/** A read of one of the JSPI member names whose key the source computed: the
+ * key local holds the literal, so the read names the member the default build
+ * does not carry. */
+function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
+  const literals = stringLiteralLocals(mod);
+  let found = false;
+  return {
+    expr: (node) => {
+      if (found || node.kind !== "dynKeyGet" || node.key.kind !== "varRef") return;
+      const value = literals.get(node.key.localId);
+      if (value !== undefined && WASM_JSPI_MEMBER_NAMES.has(value)) found = true;
+    },
+    result: () => found,
+  };
+}
+
 /** A checked-dynamic read with a key computed at run time, or one naming a
  * Buffer.prototype method, in a module that makes Buffer values and boxes a
  * value that can hold one: `buf[name]` and `buf.indexOf` read as values
@@ -2368,6 +2413,11 @@ const RUNTIME_FEATURE_RULES = {
    * A program without the read records none: its generators take no
    * dynamic value. */
   genReceiver: rule({ fns: ["dyn.generatorThis"] }),
+  /** Native 64-bit integers and their int.* conversions (scr_ints.c): a
+   * module that uses the `i64`/`u64` kinds or an int.* libCall. TypeScript
+   * never emits either, so no TypeScript program turns this on and no
+   * default runtime object changes. */
+  ints: rule({ prefixes: ["int."], types: ["i64", "u64"] }),
   /** Captured stack frames for producer entry wrappers (scr_traceback.c):
    * the traceback.capture call. Absent for every TypeScript program, whose
    * stacks arrive through Error.stack and util.getCallSites. */
@@ -3150,6 +3200,7 @@ const RUNTIME_FEATURE_RULES = {
         node.key.kind === "strLit" &&
         WASM_JSPI_MEMBER_NAMES.has(node.key.value)) ||
       (node.kind === "dynInvoke" && WASM_JSPI_MEMBER_NAMES.has(node.method)),
+    scan: wasmJspiComputedKeyScan,
   }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value
@@ -3440,6 +3491,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,
+    ints: false,
     tracebacks: false,
     floatDigits: false,
     bufferPrototypeObject: false,

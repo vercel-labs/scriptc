@@ -572,6 +572,36 @@ describe("runtime feature snapshots", () => {
     expect(moduleRuntimeFeatures(ordinary).wasmJspi).toBe(false);
   });
 
+  test("selects the stack-switching build for a JSPI member read under a computed key", () => {
+    // Element access evaluates its key into a local first, so the read names
+    // the member through that local rather than as a literal.
+    const ns = (): IrExpr => ({ kind: "varRef", localId: "ns", type: DYN, loc });
+    const read = (localId: string, key: string): IrModule => {
+      const mod = module();
+      mod.functions[0]!.body.push({
+        kind: "varDecl",
+        localId,
+        init: { kind: "strLit", value: key, type: STRING, loc },
+        loc,
+      } as IrStmt);
+      mod.functions[0]!.body.push({
+        kind: "exprStmt",
+        loc,
+        expr: {
+          kind: "dynKeyGet",
+          value: ns(),
+          key: { kind: "varRef", localId, type: STRING, loc },
+          type: DYN,
+          loc,
+        },
+      });
+      return mod;
+    };
+    for (const name of ["promising", "Suspending", "SuspendError"])
+      expect(moduleRuntimeFeatures(read("%key", name)).wasmJspi, name).toBe(true);
+    expect(moduleRuntimeFeatures(read("%key", "then")).wasmJspi).toBe(false);
+  });
+
   test("selects the JavaScript object model build for writes that spell a sparse index", () => {
     // t262 W7: only a write the source spells an index past the dense
     // prefix's materialization limit (1000000 elements, scr_json.c) selects

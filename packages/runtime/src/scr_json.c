@@ -17668,10 +17668,18 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
   /* A SystemError is Node's internal NodeError class, not a plain Error:
    * its view keeps the shape the constructor read below expects, so
    * `error.constructor` still answers NodeError rather than the Error
-   * prototype's constructor. */
+   * prototype's constructor. A plain Error whose inherited name was
+   * customized (WebAssembly.CompileError, LinkError, RuntimeError,
+   * SuspendError) also needs a prototype carrying that name rather than
+   * Error.prototype's "Error". */
+  const char *default_name =
+      kind == SCR_ERR_ERROR ? "Error" : scr_error_prototype_class_name(kind);
+  bool custom_inherited_name =
+      !e->name_present && e->name != NULL && default_name != NULL &&
+      (e->name->len != strlen(default_name) || memcmp(e->name->data, default_name, e->name->len) != 0);
   bool standard =
-      !domex && e->system_message == NULL && custom_proto == NULL &&
-      (kind == SCR_ERR_ERROR || scr_error_prototype_class_name(kind) != NULL);
+      !domex && e->system_message == NULL && !custom_inherited_name && custom_proto == NULL &&
+      default_name != NULL;
   if (custom_proto != NULL) {
     scr_dyn_release(scr_dyn_set_prototype(d, custom_proto));
     scr_dyn_release(custom_proto);
@@ -17693,6 +17701,11 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
     scr_dyn_release(prototype);
   } else if (domex || !e->name_present || !e->message_present) {
     ScrDyn *prototype = scr_dyn_new_obj();
+    if (custom_inherited_name) {
+      ScrDyn *base = scr_dyn_error_prototype_for_kind(kind);
+      scr_dyn_release(scr_dyn_set_prototype(prototype, base));
+      scr_dyn_release(base);
+    }
     if (!e->name_present) {
       scr_dyn_obj_set(prototype, "name", 4, scr_dyn_new_str(e->name));
       /* A DOMException's name, message and code are enumerable accessors on

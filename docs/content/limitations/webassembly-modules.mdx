@@ -36,7 +36,4 @@ Differences from Node.js:
   Loads whose result is dropped explicitly still trap, and SIMD loads and stores always check their full encoded width, so an out-of-bounds SIMD access traps exactly as in Node.js even when part of it is inside the memory.
 - NaN payloads may differ, for example when a signaling NaN passes through arithmetic or a JavaScript number.
 - `WebAssembly.compile` and `instantiate` with bytes settle after the current microtasks, as in Node.js, but can settle after `setImmediate` callbacks that Node.js would run later.
-- A suspending import whose function answers a thenable that is an instance of a program class is awaited as a plain value; Node adopts it.
-  A plain object whose `then` is a function is adopted.
-- An error class's `name` read through an untyped value answers `Error`; a typed catch reads `CompileError`, `LinkError`, `RuntimeError` or `SuspendError`.
 - The executable reads `.wasm` files at run time from the paths they had when it was built.

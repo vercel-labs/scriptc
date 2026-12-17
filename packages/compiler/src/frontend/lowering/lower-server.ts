@@ -1011,12 +1011,7 @@ function lowerH2HeadersArg(
   const pairs = lowerClientHeadersOption(lowerer, node, false, sensitive);
   return {
     pairs,
-    sensitive: sensitive.value ?? {
-      kind: "arrayLit",
-      elems: [],
-      type: arrayOf(STRING),
-      loc,
-    },
+    sensitive: sensitive.value ?? h2EmptySensitiveArg(loc),
     given: sensitive.value !== null,
   };
 }

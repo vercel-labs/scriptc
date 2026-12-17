@@ -1086,7 +1086,7 @@ typedef struct {
 static void scr_h2_sensitive_init(ScrH2Sensitive *set, ScrArr *sensitive);
 static void scr_h2_sensitive_free(ScrH2Sensitive *set);
 static bool scr_h2_field_never_indexed(const ScrH2Sensitive *set, const char *lower,
-                                       size_t name_len, const char *value, size_t value_len);
+                                       size_t name_len, size_t value_len);
 
 static SCR_TL ScrSym *g_h2_sensitive_symbol;
 static void scr_h2_sensitive_symbol_free(void) {
@@ -4119,7 +4119,7 @@ static bool scr_h2_sensitive_has(const ScrH2Sensitive *set, const char *lower, s
  * shorter than 20 bytes). `lower` is the wire spelling, so a mixed-case key
  * decides exactly as Node's lowercased one. */
 static bool scr_h2_field_never_indexed(const ScrH2Sensitive *set, const char *lower,
-                                       size_t name_len, const char *value, size_t value_len) {
+                                       size_t name_len, size_t value_len) {
   static const char auth[] = "authorization";
   static const char cookie[] = "cookie";
   if (name_len == sizeof auth - 1 && memcmp(lower, auth, name_len) == 0) return true;
@@ -4152,12 +4152,12 @@ static void scr_h2_encode_field(ScrH2Buf *b, const ScrH2Sensitive *set, const ch
       buf[k] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
     }
     low = buf;
-    bool never = scr_h2_field_never_indexed(set, low, name_len, value, value_len);
+    bool never = scr_h2_field_never_indexed(set, low, name_len, value_len);
     scr_h2_hpack_encode_ex(b, low, name_len, value, value_len, never);
     if (buf != stack) free(buf);
     return;
   }
-  bool never = scr_h2_field_never_indexed(set, low, name_len, value, value_len);
+  bool never = scr_h2_field_never_indexed(set, low, name_len, value_len);
   scr_h2_hpack_encode_ex(b, low, name_len, value, value_len, never);
 }
 
@@ -4394,7 +4394,7 @@ static void scr_h2_encode_date(ScrH2Buf *b, const ScrH2Sensitive *set) {
   gmtime_r(&now, &g);
 #endif
   size_t n = strftime(date, sizeof date, "%a, %d %b %Y %H:%M:%S GMT", &g);
-  bool never = scr_h2_field_never_indexed(set, "date", 4, date, n);
+  bool never = scr_h2_field_never_indexed(set, "date", 4, n);
   scr_h2_hpack_encode_ex(b, "date", 4, date, n, never);
 }
 
@@ -4455,7 +4455,7 @@ void scr_http2_stream_respond_wait(ScrH2Stream *st, ScrArr *pairs /*borrowed, nu
   {
     const char *text = status ? status->data : "200";
     size_t text_len = status ? status->len : 3;
-    bool never = scr_h2_field_never_indexed(&names, ":status", 7, text, text_len);
+    bool never = scr_h2_field_never_indexed(&names, ":status", 7, text_len);
     scr_h2_hpack_encode_ex(&block, ":status", 7, text, text_len, never);
   }
   if (status) scr_str_release(status);
@@ -4583,7 +4583,7 @@ void scr_http2_stream_additional_headers(ScrH2Stream *st, ScrArr *pairs /*borrow
   if (status >= 0) {
     char stbuf[16];
     int stn = snprintf(stbuf, sizeof stbuf, "%d", status);
-    bool never = scr_h2_field_never_indexed(&names, ":status", 7, stbuf, (size_t)stn);
+    bool never = scr_h2_field_never_indexed(&names, ":status", 7, (size_t)stn);
     scr_h2_hpack_encode_ex(&block, ":status", 7, stbuf, (size_t)stn, never);
   }
   scr_h2_encode_regulars(&block, pairs, &names);
@@ -8205,13 +8205,13 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
   {
     const char *text = method ? method->data : "GET";
     size_t text_len = method ? method->len : 3;
-    bool never = scr_h2_field_never_indexed(&names, ":method", 7, text, text_len);
+    bool never = scr_h2_field_never_indexed(&names, ":method", 7, text_len);
     scr_h2_hpack_encode_ex(&block, ":method", 7, text, text_len, never);
   }
   {
     const char *text = authority ? authority->data : (s->authority ? s->authority : "");
     size_t text_len = authority ? authority->len : s->authority_len;
-    bool never = scr_h2_field_never_indexed(&names, ":authority", 10, text, text_len);
+    bool never = scr_h2_field_never_indexed(&names, ":authority", 10, text_len);
     scr_h2_hpack_encode_ex(&block, ":authority", 10, text, text_len, never);
   }
   if (!plain_connect) {
@@ -8220,11 +8220,11 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
     const char *dscheme = s->sock != NULL && scr_net_sock_encrypted(s->sock) ? "https" : "http";
     const char *stext = scheme ? scheme->data : dscheme;
     size_t stext_len = scheme ? scheme->len : strlen(dscheme);
-    bool snever = scr_h2_field_never_indexed(&names, ":scheme", 7, stext, stext_len);
+    bool snever = scr_h2_field_never_indexed(&names, ":scheme", 7, stext_len);
     scr_h2_hpack_encode_ex(&block, ":scheme", 7, stext, stext_len, snever);
     const char *ptext = path ? path->data : "/";
     size_t ptext_len = path ? path->len : 1;
-    bool pnever = scr_h2_field_never_indexed(&names, ":path", 5, ptext, ptext_len);
+    bool pnever = scr_h2_field_never_indexed(&names, ":path", 5, ptext_len);
     scr_h2_hpack_encode_ex(&block, ":path", 5, ptext, ptext_len, pnever);
   }
   scr_h2_encode_regulars(&block, pairs, &names);

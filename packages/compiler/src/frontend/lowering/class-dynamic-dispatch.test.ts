@@ -7,6 +7,7 @@ import {
   VOID,
   type IrExpr,
   type IrFunction,
+  type IrType,
   type IrStmt,
 } from "../../ir/ir.js";
 import {
@@ -1242,4 +1243,32 @@ test("the checked-view accessor check rejects malformed tables", () => {
   expect(() =>
     checkViewAccessorTable("StyleView", true, [{ member: "set:color", helper: "a" }], () => true),
   ).toThrow(/not a getter/);
+});
+
+test("an array-typed dispatch receiver keeps class branches", () => {
+  const { lowerer } = context();
+  const dispatch = new ClassDynamicDispatch();
+  const receives = (
+    dispatch as unknown as {
+      dispatchReceivesClass(
+        lowerer: Lowerer,
+        dispatch: { receiverTypes: Map<string, IrExpr["type"]>; receiverOpen: boolean },
+        className: string,
+      ): boolean;
+    }
+  ).dispatchReceivesClass.bind(dispatch);
+  const arrayReceiver: { receiverTypes: Map<string, IrType>; receiverOpen: boolean } = {
+    receiverTypes: new Map<string, IrType>([["array", { kind: "array", elem: F64 }]]),
+    receiverOpen: false,
+  };
+  // An Array subclass instance has the array static type; its class
+  // branches answer the subclass's getters.
+  expect(receives(lowerer, arrayReceiver, "Widget")).toBe(true);
+  const objectReceiver: { receiverTypes: Map<string, IrType>; receiverOpen: boolean } = {
+    receiverTypes: new Map<string, IrType>([
+      ["object:Other", { kind: "object", className: "Other" }],
+    ]),
+    receiverOpen: false,
+  };
+  expect(receives(lowerer, objectReceiver, "Widget")).toBe(false);
 });

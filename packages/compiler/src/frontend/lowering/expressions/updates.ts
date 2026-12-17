@@ -16,6 +16,11 @@ import { isStrictCode } from "../strict-mode.js";
 import { isPrivateWriteReceiver } from "../private-brands.js";
 import { prototypeViewable, receiverPrototypeView } from "../class-prototypes.js";
 import { classPropertiesHelper } from "../class-dynamic-dispatch.js";
+import {
+  dictionaryWriteSite,
+  knownDictionaryWrite,
+  lowerKnownDictionaryWriteValue,
+} from "../dict-writes.js";
 import { runtimeRooted } from "../class-descriptors.js";
 import type { Lowerer } from "../lowerer.js";
 import {
@@ -1053,6 +1058,20 @@ export function fieldSetStmt(
     (target.container === "class" || target.container === "accessor") &&
     target.obj.type.kind === "dyn"
   ) {
+    const site = dictionaryWriteSite(blame);
+    if (site !== null && knownDictionaryWrite(lowerer, site.receiver, site.rhs))
+      return {
+        kind: "exprStmt",
+        expr: lowerKnownDictionaryWriteValue(
+          lowerer,
+          site.receiver,
+          target.obj,
+          target.field,
+          value,
+          loc,
+        ),
+        loc,
+      };
     return {
       kind: "exprStmt",
       expr: {

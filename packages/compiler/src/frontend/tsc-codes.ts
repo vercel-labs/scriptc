@@ -329,6 +329,32 @@ const jsMixedFormOperand = (node: ts.Node, _d: ts.Diagnostic, program: ts.Progra
   );
 };
 
+const booleanOrNumberType = (type: ts.Type): boolean =>
+  (type.flags & ts.TypeFlags.Union) !== 0
+    ? ts.constituentTypes(type).every(booleanOrNumberType)
+    : (type.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike)) !== 0;
+
+/** Primitive boolean/number sums use JavaScript's numeric addition, including
+ * a union such as `false | number`. The ordinary JavaScript `+` lowering
+ * already converts these operands; other operators and operand types keep
+ * their existing boundary, as do files that asked for type checking. */
+const jsBooleanNumberAddition = (
+  node: ts.Node,
+  program: ts.Program,
+  projectCheckJs?: boolean,
+): boolean => {
+  if (
+    !ts.isBinaryExpression(node) ||
+    node.operatorToken.kind !== ts.SyntaxKind.PlusToken ||
+    isCheckedJsSourceFile(ts.getSourceFileOfNode(node), projectCheckJs ?? false)
+  )
+    return false;
+  const checker = program.getTypeChecker();
+  return operatorOperandNodes(node).every((operand) =>
+    booleanOrNumberType(checker.getTypeAtLocation(operand)),
+  );
+};
+
 /** The operands TS2362/2363/2365 admit for arithmetic in plain JavaScript:
  * an `any`, wrapper or BigInt operand the operator converts
  * (coercibleOperatorOperand), and a mixed-form union operand
@@ -2855,13 +2881,15 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
       (node, d, program, projectCheckJs) =>
         coercibleOperatorOperand(node, d, program) ||
         jsRetypedOperatorOperand(node, d, program, projectCheckJs) ||
-        jsMixedFormOperand(node, d, program),
+        jsMixedFormOperand(node, d, program) ||
+        jsBooleanNumberAddition(node, program, projectCheckJs),
       CHECKER(
-        "an 'any', wrapper, BigInt or retyped JavaScript binding operand is plain JavaScript: the operator converts both with ToPrimitive/ToNumeric first",
+        "an 'any', wrapper, BigInt or retyped JavaScript binding operand, or a boolean/number sum, is plain JavaScript: the operator converts both with ToPrimitive/ToNumeric first",
         [
           "tests/corpus/js-primitive-wrappers.js",
           "tests/corpus/1614-js-fence-dodges.cjs",
           "tests/corpus/js-retyped-operator.js",
+          "tests/corpus/js-boolean-number-addition.js",
         ],
       ),
     ),
@@ -3097,10 +3125,10 @@ export function jsOpinion(code: number): Opinion | null {
  * the construct needs a lowering that does not exist yet, so admitting the
  * code would compile a program the lowerer cannot build correctly.
  *
- *  - TS2365 with no BigInt operand (an operator on a STATIC operand the
- *    lowerer cannot convert, `true + 1`) needs ToPrimitive on a static
- *    operand; the arithmetic lowering answers SC1043. Its BigInt forms and a
- *    union operand that mixes the string and numeric arms (`"" | number`,
+ *  - TS2365 outside the admitted operand shapes keeps its refusal. Static
+ *    record/class operands need their own native conversion evidence. Its
+ *    BigInt forms, boolean/number sums and a union operand that mixes the
+ *    string and numeric arms (`"" | number`,
  *    whose value decides between the sum and the concatenation) are admitted
  *    by the row above, because the checked-dynamic arithmetic, bitwise and
  *    comparison lowering already applies ToNumeric/ToPrimitive in Node's

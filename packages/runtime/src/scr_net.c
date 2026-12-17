@@ -1136,36 +1136,18 @@ static const char *const scr_net_dc_names[SCR_NET_DC_CHANNELS] = {
   "tracing:net.server.listen:error",
 };
 
-static SCR_TL double scr_net_dc_handles[SCR_NET_DC_CHANNELS];
-static SCR_TL bool scr_net_dc_resolved[SCR_NET_DC_CHANNELS];
+static SCR_TL ScrDcHandleCache scr_net_dc_cache[SCR_NET_DC_CHANNELS];
 
 static double scr_net_dc_handle(int index) {
-  if (!scr_net_dc_resolved[index]) {
-    scr_net_dc_resolved[index] = true;
-    scr_net_dc_handles[index] = NAN;
-    if (scr_optional_dc != NULL) {
-      const char *name = scr_net_dc_names[index];
-      ScrStr *text = scr_str_new(name, strlen(name));
-      ScrDyn *key = scr_dyn_new_str(text);
-      scr_str_release(text);
-      double handle = scr_optional_dc->channel(key);
-      scr_dyn_release(key);
-      if (handle == handle) scr_net_dc_handles[index] = handle;
-    }
-  }
-  return scr_net_dc_handles[index];
+  return scr_dc_channel_handle(&scr_net_dc_cache[index], scr_net_dc_names[index]);
 }
 
 static bool scr_net_dc_active(int index) {
-  double handle = scr_net_dc_handle(index);
-  return handle == handle && scr_optional_dc != NULL &&
-         scr_optional_dc->chan_has_subscribers(handle);
+  return scr_dc_channel_active(&scr_net_dc_cache[index], scr_net_dc_names[index]);
 }
 
 static void scr_net_dc_publish(int index, ScrDyn *message) {
-  double handle = scr_net_dc_handle(index);
-  if (handle == handle && scr_optional_dc != NULL) scr_optional_dc->publish(handle, message);
-  scr_dyn_release(message);
+  scr_dc_channel_publish(&scr_net_dc_cache[index], scr_net_dc_names[index], message);
 }
 
 /* The socket a channel message carries: the program's own handle. Answers

@@ -4823,37 +4823,19 @@ static const char *const scr_http_srv_dc_names[SCR_HTTP_SRV_DC_CHANNELS] = {
   "http.server.response.finish",
 };
 
-static SCR_TL double scr_http_srv_dc_handles[SCR_HTTP_SRV_DC_CHANNELS];
-static SCR_TL bool scr_http_srv_dc_resolved[SCR_HTTP_SRV_DC_CHANNELS];
+static SCR_TL ScrDcHandleCache scr_http_srv_dc_cache[SCR_HTTP_SRV_DC_CHANNELS];
 
 /* The channel's handle, or NaN when the unit is not linked. */
 static double scr_http_srv_dc_handle(int index) {
-  if (!scr_http_srv_dc_resolved[index]) {
-    scr_http_srv_dc_resolved[index] = true;
-    scr_http_srv_dc_handles[index] = NAN;
-    if (scr_optional_dc != NULL) {
-      const char *name = scr_http_srv_dc_names[index];
-      ScrStr *text = scr_str_new(name, strlen(name));
-      ScrDyn *key = scr_dyn_new_str(text);
-      scr_str_release(text);
-      double handle = scr_optional_dc->channel(key);
-      scr_dyn_release(key);
-      if (handle == handle) scr_http_srv_dc_handles[index] = handle;
-    }
-  }
-  return scr_http_srv_dc_handles[index];
+  return scr_dc_channel_handle(&scr_http_srv_dc_cache[index], scr_http_srv_dc_names[index]);
 }
 
 static bool scr_http_srv_dc_active(int index) {
-  double handle = scr_http_srv_dc_handle(index);
-  return handle == handle && scr_optional_dc != NULL &&
-         scr_optional_dc->chan_has_subscribers(handle);
+  return scr_dc_channel_active(&scr_http_srv_dc_cache[index], scr_http_srv_dc_names[index]);
 }
 
 static void scr_http_srv_dc_publish(int index, ScrDyn *message /*+1*/) {
-  double handle = scr_http_srv_dc_handle(index);
-  if (handle == handle && scr_optional_dc != NULL) scr_optional_dc->publish(handle, message);
-  scr_dyn_release(message);
+  scr_dc_channel_publish(&scr_http_srv_dc_cache[index], scr_http_srv_dc_names[index], message);
 }
 
 /* The message's first two fields, in Node's key order: the request and the
@@ -8252,36 +8234,18 @@ static const char *const scr_http_cli_dc_names[SCR_HTTP_CLI_DC_CHANNELS] = {
   "http.client.response.finish",
 };
 
-static SCR_TL double scr_http_cli_dc_handles[SCR_HTTP_CLI_DC_CHANNELS];
-static SCR_TL bool scr_http_cli_dc_resolved[SCR_HTTP_CLI_DC_CHANNELS];
+static SCR_TL ScrDcHandleCache scr_http_cli_dc_cache[SCR_HTTP_CLI_DC_CHANNELS];
 
 static double scr_http_cli_dc_handle(int index) {
-  if (!scr_http_cli_dc_resolved[index]) {
-    scr_http_cli_dc_resolved[index] = true;
-    scr_http_cli_dc_handles[index] = NAN;
-    if (scr_optional_dc != NULL) {
-      const char *name = scr_http_cli_dc_names[index];
-      ScrStr *text = scr_str_new(name, strlen(name));
-      ScrDyn *key = scr_dyn_new_str(text);
-      scr_str_release(text);
-      double handle = scr_optional_dc->channel(key);
-      scr_dyn_release(key);
-      if (handle == handle) scr_http_cli_dc_handles[index] = handle;
-    }
-  }
-  return scr_http_cli_dc_handles[index];
+  return scr_dc_channel_handle(&scr_http_cli_dc_cache[index], scr_http_cli_dc_names[index]);
 }
 
 static bool scr_http_cli_dc_active(int index) {
-  double handle = scr_http_cli_dc_handle(index);
-  return handle == handle && scr_optional_dc != NULL &&
-         scr_optional_dc->chan_has_subscribers(handle);
+  return scr_dc_channel_active(&scr_http_cli_dc_cache[index], scr_http_cli_dc_names[index]);
 }
 
 static void scr_http_cli_dc_publish(int index, ScrDyn *message) {
-  double handle = scr_http_cli_dc_handle(index);
-  if (handle == handle && scr_optional_dc != NULL) scr_optional_dc->publish(handle, message);
-  scr_dyn_release(message);
+  scr_dc_channel_publish(&scr_http_cli_dc_cache[index], scr_http_cli_dc_names[index], message);
 }
 
 /* { request }: the ClientRequest the program holds, as its own listeners

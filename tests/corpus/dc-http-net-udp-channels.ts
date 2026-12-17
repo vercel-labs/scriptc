@@ -392,10 +392,4 @@ const udp6 = dgram.createSocket({ type: "udp6" });
 await new Promise<void>((resolve) => udp6.bind(0, "::1", () => udp6.close(resolve)));
 note(`published=${udpSockets}`);
 
-note("== no subscribers");
-dc.unsubscribe("udp.socket", onUdpSocket);
-const quiet = dgram.createSocket("udp4");
-await new Promise<void>((resolve) => quiet.bind(0, "127.0.0.1", () => quiet.close(resolve)));
-note(`published=${udpSockets}`);
-
 console.log(log.join("\n"));

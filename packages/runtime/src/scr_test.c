@@ -558,25 +558,13 @@ static void scr_test_ensure_started(ScrTestCtx *t) {
 static SCR_TL ScrStr *scr_test_entry; /* the compiled entry file's path, owned */
 
 enum { SCR_TR_START = 0, SCR_TR_END = 1, SCR_TR_ERROR = 2 };
-static SCR_TL double scr_test_tr_handles[3] = {-1, -1, -1};
+static SCR_TL ScrDcHandleCache scr_test_tr_cache[3];
+static const char *const scr_test_tr_names[] = {"tracing:node.test:start",
+                                               "tracing:node.test:end",
+                                               "tracing:node.test:error"};
 
 static double scr_test_tr_channel(int which) {
-  if (scr_optional_dc == NULL) return NAN;
-  if (scr_test_tr_handles[which] >= 0) return scr_test_tr_handles[which];
-  static const char *const names[] = {"tracing:node.test:start", "tracing:node.test:end",
-                                      "tracing:node.test:error"};
-  const char *name = names[which];
-  ScrStr *text = scr_str_new(name, strlen(name));
-  ScrDyn *key = scr_dyn_new_str(text);
-  scr_str_release(text);
-  double handle = scr_optional_dc->channel(key);
-  scr_dyn_release(key);
-  if (scr_exc_pending()) {
-    scr_exc_clear();
-    handle = NAN;
-  }
-  scr_test_tr_handles[which] = handle;
-  return handle;
+  return scr_dc_channel_handle(&scr_test_tr_cache[which], scr_test_tr_names[which]);
 }
 
 static void scr_test_tr_put(ScrDyn *o, const char *key, size_t key_len, ScrDyn *value /*moves*/) {
@@ -641,11 +629,9 @@ static ScrDyn *scr_test_tr_error_ctx(ScrTestCtx *t, ScrDyn *ctx /*borrowed*/) {
 }
 
 static void scr_test_tr_publish(int which, ScrTestCtx *t, bool with_error) {
-  double handle = scr_test_tr_channel(which);
-  if (isnan(handle)) return;
   /* Node publishes only with a subscriber attached; skip building the
    * message otherwise (every test start and end takes this path). */
-  if (scr_optional_dc == NULL || !scr_optional_dc->chan_has_subscribers(handle)) return;
+  if (!scr_dc_channel_active(&scr_test_tr_cache[which], scr_test_tr_names[which])) return;
   ScrDyn *msg;
   if (with_error && t->err) {
     /* Node's error event is `{ ...channelContext, error }`: a fresh object
@@ -658,8 +644,7 @@ static void scr_test_tr_publish(int which, ScrTestCtx *t, bool with_error) {
   } else {
     msg = scr_test_tr_roster(t);
   }
-  scr_optional_dc->publish(handle, msg);
-  scr_dyn_release(msg);
+  scr_dc_channel_publish(&scr_test_tr_cache[which], scr_test_tr_names[which], msg);
 }
 
 /* The error event, once per failed run (Node publishes the thrown value

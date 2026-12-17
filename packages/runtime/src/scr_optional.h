@@ -44,6 +44,15 @@ typedef struct {
 /* The checked-dynamic box of a dgram socket (scr_dgram_dyn.c). */
 typedef ScrDyn *(*ScrDgramToDynFn)(struct ScrDgramSocket *s);
 
+typedef struct {
+  double handle;
+  bool resolved;
+} ScrDcHandleCache;
+
+double scr_dc_channel_handle(ScrDcHandleCache *channel, const char *name);
+bool scr_dc_channel_active(ScrDcHandleCache *channel, const char *name);
+void scr_dc_channel_publish(ScrDcHandleCache *channel, const char *name, ScrDyn *message);
+
 /* NULL until the unit that provides them is installed. */
 extern const ScrEventTargetOps *scr_optional_event_target;
 extern const ScrDcOps *scr_optional_dc;

@@ -542,29 +542,16 @@ ScrDgramSocket *scr_dgram_create(bool v6, bool reuse_addr, bool ipv6_only, bool 
   return s;
 }
 
-static SCR_TL double scr_dgram_dc_socket_handle = NAN;
-static SCR_TL bool scr_dgram_dc_socket_resolved = false;
+static SCR_TL ScrDcHandleCache scr_dgram_dc_socket_cache;
 
 /* node:dgram's udp.socket channel: the socket as the checked-dynamic value
  * the program itself holds. */
 static void scr_dgram_dc_socket(ScrDgramSocket *s) {
-  if (scr_optional_dc == NULL || scr_optional_dgram_to_dyn == NULL) return;
-  if (!scr_dgram_dc_socket_resolved) {
-    scr_dgram_dc_socket_resolved = true;
-    static const char name[] = "udp.socket";
-    ScrStr *text = scr_str_new(name, sizeof name - 1);
-    ScrDyn *key = scr_dyn_new_str(text);
-    scr_str_release(text);
-    double handle = scr_optional_dc->channel(key);
-    scr_dyn_release(key);
-    if (handle == handle) scr_dgram_dc_socket_handle = handle;
-  }
-  if (scr_dgram_dc_socket_handle != scr_dgram_dc_socket_handle) return;
-  if (!scr_optional_dc->chan_has_subscribers(scr_dgram_dc_socket_handle)) return;
+  if (scr_optional_dgram_to_dyn == NULL) return;
+  if (!scr_dc_channel_active(&scr_dgram_dc_socket_cache, "udp.socket")) return;
   ScrDyn *message = scr_dyn_new_obj();
   scr_dyn_obj_set(message, "socket", 6, scr_optional_dgram_to_dyn(s));
-  scr_optional_dc->publish(scr_dgram_dc_socket_handle, message);
-  scr_dyn_release(message);
+  scr_dc_channel_publish(&scr_dgram_dc_socket_cache, "udp.socket", message);
 }
 
 ScrStr *scr_dgram_type_str(ScrDgramSocket *s) {

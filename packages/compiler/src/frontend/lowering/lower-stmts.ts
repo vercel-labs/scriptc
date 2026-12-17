@@ -82,6 +82,7 @@ import { lowerForAwaitDynStream, nodeStreamInterfaceSide } from "./dyn-streams.j
 import { lowerForAwaitValueStream } from "./builtins/hash-stream.js";
 import {
   TYPED_HANDLE_KINDS,
+  boxedHandleDeleteReceiver,
   boxedHandleReceiver,
   handleMemberGranted,
   lowerChildPropertyWrite,
@@ -10595,8 +10596,15 @@ function freshLiteralSlotTarget(
     return arm ? slot : undefined;
   }
   if (ts.isArrayLiteralExpression(literal) && slot.kind === "array") {
+    // Only a target the source names (an annotation, an assertion or a
+    // satisfies clause) can be wider than the literal's own layout. A binding
+    // the checker inferred from this literal has no contextual type, and its
+    // slot is the checker's reading of the same values: it can be narrower
+    // than they lower to (a missing array element reads undefined while it is
+    // typed as the element), so the literal keeps building its own layout.
     const contextual = lowerer.checker.getContextualType(literal);
-    const mapped = contextual === undefined ? null : lowerer.mapTypeOf(contextual);
+    if (contextual === undefined) return undefined;
+    const mapped = lowerer.mapTypeOf(contextual);
     return mapped && typeEquals(mapped, slot) ? undefined : slot;
   }
   return undefined;
@@ -11866,7 +11874,7 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
   // A typed handle in a program that adds properties to handles: the
   // delete removes an entry of its property table (scr_dyn_handle_props.c).
   {
-    const boxed = boxedHandleReceiver(lowerer, obj);
+    const boxed = boxedHandleDeleteReceiver(lowerer, obj);
     if (boxed) {
       const strict = { kind: "boolLit", value: isStrictCode(expr), type: BOOL, loc } as const;
       if (ts.isElementAccessExpression(target)) {

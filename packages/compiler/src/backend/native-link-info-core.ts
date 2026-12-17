@@ -42,6 +42,15 @@ export interface NativeLinkFeatures {
   /** The WebAssembly API (scr_wasm.c). Absent when unused, so programs
    * without it keep their link identity. */
   wasm?: boolean;
+  /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI): a program that
+   * uses WebAssembly.Suspending, promising or SuspendError. Absent for every
+   * other Wasm program, so their objects stay identical. */
+  wasmJspi?: boolean;
+  /** The program loads a Node-API addon (process.dlopen): links scr_napi.c
+   * and makes the executable export the napi_* / node_api_* symbols an
+   * addon resolves at dlopen time. Absent for every other program, so their
+   * link identity and dynamic symbol table stay unchanged. */
+  napi?: boolean;
   /** The program assigns process.emitWarning: links the
    * SCR_WARNING_REPLACE variant of the dyn-async unit. */
   warningReplace?: boolean;
@@ -50,6 +59,11 @@ export interface NativeLinkFeatures {
    * scr_async.c. Absent for every other program, so their objects stay
    * identical. */
   promiseRejectDyn?: boolean;
+  /** The uncaught-exception path needs no checked-dynamic support: the
+   * program reads no captured stack, catches nothing, throws only Errors
+   * and primitives, and has no dyn tier/async/island/worker surface. Links
+   * the plain build of scr_exception.c (no dyn stack/cause hooks). */
+  plainErrorHandling?: boolean;
   /** The program uses a runtime feature only a JavaScript source reaches:
    * links the SCR_JS_OBJECT_MODEL build of every unit those features touch
    * (t262-da §J). Absent for every other program, so their objects stay
@@ -202,6 +216,9 @@ export interface NativeLinkFeatures {
   /** for await over checked-dynamic values: scr_dyn_for_await.c. Absent
    * (false) for programs without it. */
   dynForAwait?: boolean;
+  /** for-of over a checked-dynamic array stepped by index:
+   * scr_dyn_array_iter.c. Absent (false) for programs without one. */
+  dynArrayIter?: boolean;
   /** The keyed collections' prototype objects and member values, their
    * constructors' adder lookup, Map.prototype's dynamic forEach and the
    * ES2025 Set compositions: scr_dyn_collections.c. Absent (false)
@@ -238,6 +255,11 @@ export interface NativeLinkFeatures {
    * program, including one that only casts records, so a cast alone keeps
    * its runtime objects byte for byte. */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c): external IR only. */
+  tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c):
+   * external IR only. */
+  floatDigits?: boolean;
   /** A join of an array whose elements the compiler knows are strings:
    * scr_arr_join_str.c. Absent (false) for every other program, a join of
    * numbers among them, so they keep their runtime objects byte for byte. */
@@ -690,6 +712,7 @@ export function formatNativeLinkInfo(
     runtimeArchives: pack.selected.archives.map((artifact) => join(pack.root, artifact.path)),
     runtimeSystemLibraries: pack.selected.systemLibraries,
     optimization: pack.flavor,
+    ...(pack.selected.features.napi === true ? { napi: true } : {}),
   });
   return {
     schema: "scriptc.native-link-info.v1",

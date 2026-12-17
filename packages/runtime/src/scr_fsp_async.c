@@ -17,6 +17,8 @@
  * executables and host-loop libraries alike; default libraries and
  * fsp-free programs link nothing of it. */
 #include "scr_runtime.h"
+/* The statx view of libuv's stat results, shared with scr_lib.c. */
+#include "scr_stats_statx.h"
 
 #if !defined(SCR_LIB) || defined(SCR_HOST_LOOP)
 /* The unit is compiled only for programs/archives that select it. */
@@ -503,7 +505,56 @@ static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
   return 0;
 }
 #else
+#if defined(__linux__) && defined(SYS_statx)
+/* Whether statx failed as unavailable in this thread, so later stats take
+ * the classic call; libuv stops asking the same way. */
+static SCR_TL bool scr_fsp_no_statx = false;
+
+/* The raw-stats view of a statx result, field for field what the classic
+ * call fills below: the create time is the kernel's, not the change time. */
+static void scr_fsp_stat_from_statx(const ScrStatx *sx, ScrRawStats *out) {
+  unsigned type = sx->mode & S_IFMT;
+  memset(out, 0, sizeof *out);
+  out->is_file = type == S_IFREG;
+  out->is_dir = type == S_IFDIR;
+  out->is_symlink = type == S_IFLNK;
+  out->fields[SCR_RAW_STATS_DEV] = scr_stats_makedev(sx->dev_major, sx->dev_minor);
+  out->fields[SCR_RAW_STATS_MODE] = (uint64_t)sx->mode;
+  out->fields[SCR_RAW_STATS_NLINK] = (uint64_t)sx->nlink;
+  out->fields[SCR_RAW_STATS_UID] = (uint64_t)sx->uid;
+  out->fields[SCR_RAW_STATS_GID] = (uint64_t)sx->gid;
+  out->fields[SCR_RAW_STATS_RDEV] = scr_stats_makedev(sx->rdev_major, sx->rdev_minor);
+  out->fields[SCR_RAW_STATS_BLKSIZE] = (uint64_t)sx->blksize;
+  out->fields[SCR_RAW_STATS_INO] = (uint64_t)sx->ino;
+  out->fields[SCR_RAW_STATS_SIZE] = (uint64_t)sx->size;
+  out->fields[SCR_RAW_STATS_BLOCKS] = (uint64_t)sx->blocks;
+  out->sec[SCR_RAW_STATS_ATIME] = sx->atime.tv_sec;
+  out->nsec[SCR_RAW_STATS_ATIME] = (int64_t)sx->atime.tv_nsec;
+  out->sec[SCR_RAW_STATS_MTIME] = sx->mtime.tv_sec;
+  out->nsec[SCR_RAW_STATS_MTIME] = (int64_t)sx->mtime.tv_nsec;
+  out->sec[SCR_RAW_STATS_CTIME] = sx->ctime.tv_sec;
+  out->nsec[SCR_RAW_STATS_CTIME] = (int64_t)sx->ctime.tv_nsec;
+  out->sec[SCR_RAW_STATS_BIRTHTIME] = sx->btime.tv_sec;
+  out->nsec[SCR_RAW_STATS_BIRTHTIME] = (int64_t)sx->btime.tv_nsec;
+}
+#endif
+
 static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
+#if defined(__linux__) && defined(SYS_statx)
+  if (!scr_fsp_no_statx) {
+    ScrStatx sx;
+    long statx_rc = syscall(SYS_statx, AT_FDCWD, path,
+                            no_follow ? AT_SYMLINK_NOFOLLOW : 0,
+                            SCR_STATX_BASIC_WITH_BTIME, &sx);
+    if (statx_rc == 0) {
+      scr_fsp_stat_from_statx(&sx, out);
+      return 0;
+    }
+    if (errno != EINVAL && errno != EPERM && errno != ENOSYS && errno != EOPNOTSUPP)
+      return errno == 0 ? EIO : errno;
+    scr_fsp_no_statx = true;
+  }
+#endif
   struct stat st;
   int rc = no_follow ? lstat(path, &st) : stat(path, &st);
   if (rc != 0) return errno == 0 ? EIO : errno;
@@ -537,8 +588,8 @@ static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
   out->nsec[SCR_RAW_STATS_MTIME] = (int64_t)st.st_mtim.tv_nsec;
   out->sec[SCR_RAW_STATS_CTIME] = (int64_t)st.st_ctim.tv_sec;
   out->nsec[SCR_RAW_STATS_CTIME] = (int64_t)st.st_ctim.tv_nsec;
-  /* libuv's birthtime for a platform without a creation time: the change
-   * time, which is what the sync stat path (scr_lib.c) reports there. */
+  /* The classic call has no creation time, so birthtime is the change
+   * time, which is what the sync stat path (scr_lib.c) reports there too. */
 #if defined(__FreeBSD__) || defined(__NetBSD__)
   out->sec[SCR_RAW_STATS_BIRTHTIME] = (int64_t)st.st_birthtim.tv_sec;
   out->nsec[SCR_RAW_STATS_BIRTHTIME] = (int64_t)st.st_birthtim.tv_nsec;

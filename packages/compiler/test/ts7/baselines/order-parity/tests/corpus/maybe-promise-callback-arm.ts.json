@@ -1,0 +1,4 @@
+{
+  "order": ["<repo>/tests/corpus/maybe-promise-callback-arm.ts"],
+  "diags": []
+}

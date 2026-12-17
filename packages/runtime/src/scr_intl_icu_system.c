@@ -14,7 +14,7 @@
  gets a named refusal, never a format from another release's data. */
 #include "scr_intl_icu.h"
 
-#if defined(__APPLE__)
+#if defined(SCR_INTL_ICU_SYSTEM_LIBRARY)
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -49,6 +49,7 @@ __typeof__(&ubrk_next) scr_icu_ubrk_next;
 __typeof__(&ubrk_open) scr_icu_ubrk_open;
 __typeof__(&ucal_clone) scr_icu_ucal_clone;
 __typeof__(&ucal_close) scr_icu_ucal_close;
+__typeof__(&ucal_getDefaultTimeZone) scr_icu_ucal_getDefaultTimeZone;
 __typeof__(&ucal_openTimeZones) scr_icu_ucal_openTimeZones;
 __typeof__(&ucal_setGregorianChange) scr_icu_ucal_setGregorianChange;
 __typeof__(&ucfpos_close) scr_icu_ucfpos_close;
@@ -182,6 +183,7 @@ bool scr_intl_icu_open(void) {
     { "ubrk_open", (void **)&scr_icu_ubrk_open },
     { "ucal_clone", (void **)&scr_icu_ucal_clone },
     { "ucal_close", (void **)&scr_icu_ucal_close },
+    { "ucal_getDefaultTimeZone", (void **)&scr_icu_ucal_getDefaultTimeZone },
     { "ucal_openTimeZones", (void **)&scr_icu_ucal_openTimeZones },
     { "ucal_setGregorianChange", (void **)&scr_icu_ucal_setGregorianChange },
     { "ucfpos_close", (void **)&scr_icu_ucfpos_close },
@@ -311,4 +313,4 @@ bool scr_intl_icu_data(const char *path) {
  * Intl instead of reaching for its system icu.dll. */
 typedef int scr_intl_icu_system_unused;
 
-#endif /* __APPLE__ */
+#endif /* SCR_INTL_ICU_SYSTEM_LIBRARY */

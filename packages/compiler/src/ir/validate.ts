@@ -4590,6 +4590,19 @@ function validateFunction(
         err("libCall array.dynIsClass must name a class that extends Array", e.loc);
       return false;
     }
+    if (e.fn === "array.dynIsClassValue") {
+      const name = e.args[1]?.kind === "strLit" ? e.args[1].value : undefined;
+      const cls = name === undefined ? undefined : classes.get(name);
+      if (cls?.arrayElem === undefined)
+        err("libCall array.dynIsClassValue must name a class that extends Array", e.loc);
+      const classValue = e.args[2];
+      if (
+        classValue?.type.kind !== "classval" ||
+        (name !== undefined && classValue.type.className !== name)
+      )
+        err("libCall array.dynIsClassValue must compare the class's own class value", e.loc);
+      return false;
+    }
     if (e.fn === "array.speciesCreate") {
       if (e.args[0]?.type.kind !== "array" || !typeEquals(e.type, e.args[0].type))
         err("libCall array.speciesCreate must have its receiver's array type", e.loc);
@@ -5341,15 +5354,14 @@ function validateFunction(
       if (!ok) err(`libCall http.resSocket must return the 'Socket | null' union`, e.loc);
       return true;
     }
-    if (e.fn === "http.reqH2Stream") {
+    if (e.fn === "http.reqH2Stream" || e.fn === "http.resH2Stream") {
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =
         def &&
         def.arms.length === 2 &&
         def.arms.some((a) => a.kind === "http2Stream") &&
         def.arms.some((a) => a.kind === "undefinedT");
-      if (!ok)
-        err(`libCall http.reqH2Stream must return the 'Http2Stream | undefined' union`, e.loc);
+      if (!ok) err(`libCall ${e.fn} must return the 'Http2Stream | undefined' union`, e.loc);
       return true;
     }
     if (
@@ -5871,18 +5883,20 @@ function validateFunction(
       e.fn === "process.onBeforeExit" ||
       e.fn === "process.offBeforeExit" ||
       e.fn === "stdin.onData" ||
+      e.fn === "stdin.onDataDyn" ||
       e.fn === "stdin.onError" ||
       e.fn === "stdin.onReadable"
     ) {
       // The listener: a void closure with no params, or exactly the
       // one supported parameter shape per event (code number / data
-      // chunk bytes / error %Error).
+      // chunk bytes or checked-dynamic / error %Error).
       const cbT = e.args[0]?.type;
       let ok = cbT?.kind === "func" && cbT.ret.kind === "void" && cbT.params.length <= 1;
       if (ok && cbT?.kind === "func" && cbT.params.length === 1) {
         const p = cbT.params[0]!;
         if (e.fn === "stdin.onData")
           ok = (p.kind === "bytes" && p.elem === "u8") || p.kind === "string";
+        else if (e.fn === "stdin.onDataDyn") ok = p.kind === "dyn";
         else if (e.fn === "stdin.onError") ok = p.kind === "object" && p.className === "%Error";
         else ok = e.fn !== "stdin.onReadable" && p.kind === "f64";
       }
@@ -7126,6 +7140,13 @@ function validateFunction(
           break;
         }
         const genT = e.gen.type;
+        if (
+          e.rawResult !== undefined &&
+          e.mode !== "next" &&
+          e.mode !== "return" &&
+          e.mode !== "throw"
+        )
+          err(`genResume ${e.mode} with a checked result`, e.loc);
         if (e.mode === "delegate") {
           if (e.arg !== null) {
             if (e.arg.kind === "yieldExpr" && e.arg.delegated) delegatedYield = e.arg;
@@ -7200,13 +7221,22 @@ function validateFunction(
         // Sync resumes return IteratorResult directly; async resumes return
         // Promise<IteratorResult>. The record is { done: bool, value: V }
         // with V dyn (the any/unknown channel) or an undefined-armed union.
-        const resultT = genT.async ? (e.type.kind === "promise" ? e.type.inner : null) : e.type;
+        // A checked-value resume (`rawResult`) answers that same record as a
+        // dyn value instead.
+        const answerT = e.rawResult !== undefined ? e.rawResult.record : (e.type as IrType);
+        const resultT = genT.async ? (answerT.kind === "promise" ? answerT.inner : null) : answerT;
         if (resultT?.kind !== "record") {
           err(
-            `genResume result is ${typeKey(e.type)}, not ${genT.async ? "a promise of " : ""}a record`,
+            `genResume result is ${typeKey(answerT)}, not ${genT.async ? "a promise of " : ""}a record`,
             e.loc,
           );
           break;
+        }
+        if (e.rawResult !== undefined && (genT.async || e.type.kind !== "dyn")) {
+          err(
+            `genResume checked result is ${typeKey(e.type)} on ${genT.async ? "an async" : "a sync"} generator (dyn, sync only)`,
+            e.loc,
+          );
         }
         const rec = records.get(resultT.shapeId);
         const doneF = rec ? recordValidation.get(rec.id)?.fields.get("done") : undefined;

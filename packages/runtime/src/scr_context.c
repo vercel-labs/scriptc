@@ -406,18 +406,19 @@ ScrDyn *scr_worker_thread_name_current(void) {
 #endif
 
 /* ── native stack guard ─────────────────────────────────────────────────
- * Executables call scr_stack_guard_init on every context's thread before
- * compiled code runs; async fibers install their own guard on each switch
- * (scr_async.c). The guard itself is defined in scr_exception.c. Platforms
- * without a known stack extent keep the guard at zero, which leaves the
- * generated entry checks inert. */
+ * Executables and host-loop libraries call scr_stack_guard_init on the
+ * thread they run on before compiled code runs; async fibers install their
+ * own guard on each switch (scr_async.c). A library is entered on a host
+ * thread the runtime did not create, so it asks the thread library for that
+ * thread's stack; every other platform without a known stack extent keeps
+ * the guard at zero, which leaves the generated entry checks inert. */
 #if defined(__linux__) && !defined(SCR_LIB)
 #include <sys/auxv.h>
 #include <sys/resource.h>
-#elif defined(__APPLE__) && !defined(SCR_LIB)
+#elif defined(__APPLE__)
 #include <pthread.h>
 #endif
-#if defined(__linux__) && defined(SCR_WORKERS) && !defined(SCR_LIB)
+#if defined(__linux__) && (defined(SCR_WORKERS) || defined(SCR_LIB))
 #include <pthread.h>
 #endif
 
@@ -463,15 +464,29 @@ uintptr_t scr_stack_guard_get(void) { return scr_stack_guard; }
 #endif
 
 void scr_stack_guard_init(void) {
-#if defined(__APPLE__) && !defined(SCR_LIB)
+#if defined(__APPLE__)
 #ifdef SCR_STACK_GUARD_TSD
   (void)pthread_once(&scr_stack_guard_once, scr_stack_guard_key_init);
 #endif
+  /* Answers for the calling thread, the host's included: a library is
+   * entered on a thread the runtime did not create. */
   pthread_t self = pthread_self();
   uintptr_t high = (uintptr_t)pthread_get_stackaddr_np(self);
   size_t size = pthread_get_stacksize_np(self);
   if (high > size) SCR_STACK_GUARD_SET(scr_stack_guard_for(high - size, size));
-#elif defined(__linux__) && !defined(SCR_LIB)
+#elif defined(__linux__)
+#ifdef SCR_LIB
+  /* A library is entered on a host thread the runtime did not create, and
+   * that thread's own extent is the only description of its stack: the
+   * thread library answers it for the host's main thread too. */
+  pthread_attr_t attr;
+  void *low = NULL;
+  size_t size = 0;
+  if (pthread_getattr_np(pthread_self(), &attr) != 0) return;
+  if (pthread_attr_getstack(&attr, &low, &size) == 0 && low && size)
+    SCR_STACK_GUARD_SET(scr_stack_guard_for((uintptr_t)low, size));
+  pthread_attr_destroy(&attr);
+#else
 #ifdef SCR_WORKERS
   if (!scr_context_is_main()) {
     /* Worker threads: the thread library knows the exact extent. */
@@ -506,6 +521,7 @@ void scr_stack_guard_init(void) {
   if (page == 0 || (page & (page - 1)) != 0) page = 4096;
   high = (high + page - 1) & ~(page - 1);
   if (high > size) scr_stack_guard = scr_stack_guard_for(high - size, size);
+#endif /* SCR_LIB */
 #elif defined(_WIN32)
   /* The reserved extent of the running stack. The guard keeps the usual
    * reserve above the extent's low end, which is the room a trap or an

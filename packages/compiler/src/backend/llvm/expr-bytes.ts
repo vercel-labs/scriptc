@@ -105,12 +105,17 @@ export function emitBytesIndex(
   expr?: IrExpr,
   skipInvalid?: string,
   inBounds = false,
+  wideExact?: string | null,
 ): string {
   const B = host.B;
   const index = value.name;
   // The exact integer, or a wide view that always equals the double (such
-  // as `i + 1` of a speculated counter).
-  const exact = alwaysExactInteger(host, value, exactInteger(host, value, expr));
+  // as `i + 1` of a speculated counter). A caller that already computed the
+  // wide form for the same value passes it instead of converting twice.
+  const exact =
+    wideExact !== undefined
+      ? wideExact
+      : alwaysExactInteger(host, value, exactInteger(host, value, expr));
   if (inBounds && exact !== null) {
     if (host.sizeType === "i64") return exact;
     const narrow = B.tmp();
@@ -345,14 +350,22 @@ function emitScopedBytesGet(
   owned: boolean,
 ): LlValue {
   const B = host.B;
-  // Any invalid index traps (the array runtime's discipline).
-  if (!invalidNaN)
-    return emitBytesLoad(host, elem, receiver, index, expr, inBounds, undefined, owned);
+  // Any invalid index traps (the array runtime's discipline). A read the
+  // bounds proof covers with an exact integer index takes no bounds branch
+  // either, so its NaN arm is unreachable: emit the plain load (whose
+  // integer view the NaN phi would hide) and skip the dead block. The wide
+  // index is computed once and handed to the load, so one conversion serves
+  // the decision and the access.
+  const wide = inBounds
+    ? alwaysExactInteger(host, index, exactInteger(host, index, expr))
+    : undefined;
+  if (!invalidNaN || wide != null)
+    return emitBytesLoad(host, elem, receiver, index, expr, inBounds, undefined, owned, wide);
   // The numeric view of an ordinary read: an invalid index never touches
   // storage and reads as NaN — ToNumber of Node's undefined.
   const invalid = B.newLabel("bytes.read.invalid");
   const done = B.newLabel("bytes.read.done");
-  const loaded = emitBytesLoad(host, elem, receiver, index, expr, inBounds, invalid, owned);
+  const loaded = emitBytesLoad(host, elem, receiver, index, expr, inBounds, invalid, owned, wide);
   const ok = B.newLabel("bytes.read.ok");
   B.br(ok);
   B.startBlock(ok);
@@ -389,6 +402,30 @@ function emitScopedBytesGet(
   return { name: out, type: F64, uint32: u32, ordered: valid, nanInteger: integer };
 }
 
+/** The element of a view at `index`, a loop counter in the target's size
+ * type that the bounds proof keeps below the view's length: the load
+ * emitBytesLoad emits for an in-bounds exact index, without the index's
+ * double. */
+function emitCounterBytesGet(
+  host: LlvmEmitterContext,
+  elem: IrBytesElem,
+  receiver: string,
+  index: string,
+  expr: IrExpr | undefined,
+  owned: boolean,
+  scope = "",
+): LlValue {
+  const outer = host.bytesAccessScope;
+  host.bytesAccessScope = scope;
+  try {
+    if (host.mod.workers && !owned && !plainSharedElement(host, elem, expr))
+      return emitSharedOrLocalLoad(host, elem, receiver, index);
+    return emitBytesLoadAt(host, elem, host.emitBytesData(receiver), index);
+  } finally {
+    host.bytesAccessScope = outer;
+  }
+}
+
 function emitBytesLoad(
   host: LlvmEmitterContext,
   elem: IrBytesElem,
@@ -398,16 +435,17 @@ function emitBytesLoad(
   inBounds: boolean,
   invalid: string | undefined,
   owned: boolean,
+  wideExact?: string | null,
 ): LlValue {
   // `owned`: an enclosing version guard proved the view thread-owned.
   if (host.mod.workers && !owned && !plainSharedElement(host, elem, expr)) {
-    const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds);
+    const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds, wideExact);
     return emitSharedOrLocalLoad(host, elem, receiver, idx);
   }
   // The header is immutable, so the data pointer loads beside the length,
   // ahead of the bounds branch: an unconditional load LICM can hoist.
   const data = host.emitBytesData(receiver);
-  const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds);
+  const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds, wideExact);
   return emitBytesLoadAt(host, elem, data, idx);
 }
 
@@ -919,6 +957,22 @@ export function emitBytesIntrinsic(
     ? host.emitStableReceiver(e.receiver, e.args)
     : emitBorrowedInput(host, e.receiver);
   if (directElementAccess) noteBytesReceiver(host, e.receiver, r.name);
+  if (method === "get" && e.receiver.type.kind === "bytes" && host.bytesBounds.has(e)) {
+    // A proven in-bounds read at a loop's integer counter indexes with the
+    // counter itself: the double and ToUint32 forms of the index that a
+    // read of the local would compute have no use on this path.
+    const counter = host.emitIntegerLoopIndex(e.args[0]!);
+    if (counter !== null)
+      return emitCounterBytesGet(
+        host,
+        e.receiver.type.elem,
+        r.name,
+        counter,
+        e.args[0],
+        host.bytesOwned.has(e),
+        host.bytesAliasScopes.get(e),
+      );
+  }
   // Byte operations borrow every input; views and identity results return
   // independent owners, while writes retain no operand beyond the call.
   const args = e.args.map((a) => emitBorrowedInput(host, a));

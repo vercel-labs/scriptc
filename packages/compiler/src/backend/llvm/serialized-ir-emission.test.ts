@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { compile, deserializeModule } from "../../index.js";
 import { emitLlvmModuleSource, lowRegionTarget } from "./emitter.js";
+import { dataLayoutForTriple, nativeCodegenTarget } from "../targets.js";
 
 const root = join(import.meta.dirname, "../../../../..");
 
@@ -36,8 +37,13 @@ test("sort-heavy programs emit equal LLVM from memory and from serialized IR", a
         expect(llvm.ok, label).toBe(true);
         const ir = await compile(entry, { ...options, outPath: irPath, outputKind: "ir" });
         expect(ir.ok, label).toBe(true);
+        // The module header compile() writes names the target spec's triple
+        // and data layout; the direct emission must name the same ones.
+        const target = nativeCodegenTarget();
+        const triple = target?.llvmTriple ?? process.env["SCRIPTC_TARGET"] ?? "";
         const emitted = emitLlvmModuleSource(deserializeModule(readFileSync(irPath, "utf8")), {
-          targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+          targetTriple: triple,
+          dataLayout: target?.dataLayout ?? dataLayoutForTriple(triple),
           pointerBits: 64,
           wasi: false,
           runtimeAbiMarker: false,

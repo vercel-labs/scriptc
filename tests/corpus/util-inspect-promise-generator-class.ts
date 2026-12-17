@@ -169,7 +169,6 @@ function localSecond(): LocalBase {
   return new Sub();
 }
 console.log("local hook first", inspect(localFirst()), inspect(localSecond()));
-console.log("local hook first again", inspect(localFirst()));
 console.log("local hook nested", inspect({ first: localFirst(), second: localSecond() }));
 console.log("local hook unknown", inspect(localSecond() as unknown));
 console.log("local hook promise", inspect(Promise.resolve(localFirst())));

@@ -1057,7 +1057,18 @@ static bool insp_below_break_length(InspFrame *f, size_t start, const ScrStr *ba
 /* Closes the frame the promise's render opened around one entry: `Promise {
  * entry }`, one brace pair (the layout groups it like a property), and the
  * promise leaves the circle stack again. Borrows the entry. */
-static ScrStr *insp_promise_finish(ScrPromise *p, ScrStr *entry, double recurse) {
+static ScrStr *insp_promise_rejected_entry(ScrStr *text) {
+  ScrStr *tag = insp_styled_lit("<rejected>", 10, INSP_SPECIAL);
+  InspBuf eb = {0};
+  ib_str(&eb, tag);
+  scr_str_release(tag);
+  ib_char(&eb, ' ');
+  ib_bytes(&eb, text->data, text->len);
+  scr_str_release(text);
+  return ib_take(&eb);
+}
+
+static ScrStr *insp_promise_braced(ScrStr *entry, double recurse) {
   scr_insp_entry(entry, false);
   ScrStr *base = scr_str_new("Promise", 7);
   ScrStr *b0 = scr_str_new("{", 1);
@@ -1066,6 +1077,11 @@ static ScrStr *insp_promise_finish(ScrPromise *p, ScrStr *entry, double recurse)
   scr_str_release(base);
   scr_str_release(b0);
   scr_str_release(b1);
+  return out;
+}
+
+static ScrStr *insp_promise_finish(ScrPromise *p, ScrStr *entry, double recurse) {
+  ScrStr *out = insp_promise_braced(entry, recurse);
   if (p == NULL) return out;
   ScrStr *wrapped = scr_insp_ref_wrap(p, out);
   scr_str_release(out);
@@ -1136,14 +1152,7 @@ ScrStr *scr_insp_promise_rejected(ScrPromise *p, double recurse, double depth) {
     insp_promise_abandon(p);
     return NULL;
   }
-  ScrStr *tag = insp_styled_lit("<rejected>", 10, INSP_SPECIAL);
-  InspBuf eb = {0};
-  ib_str(&eb, tag);
-  scr_str_release(tag);
-  ib_char(&eb, ' ');
-  ib_bytes(&eb, text->data, text->len);
-  scr_str_release(text);
-  ScrStr *entry = ib_take(&eb);
+  ScrStr *entry = insp_promise_rejected_entry(text);
   ScrStr *out = insp_promise_finish(p, entry, recurse);
   scr_str_release(entry);
   return out;
@@ -5733,28 +5742,10 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
           if (g_nseen > seen_before) g_nseen = seen_before;
           return NULL;
         }
-        if (rejected) {
-          ScrStr *tag = insp_styled_lit("<rejected>", 10, INSP_SPECIAL);
-          InspBuf eb = {0};
-          ib_str(&eb, tag);
-          scr_str_release(tag);
-          ib_char(&eb, ' ');
-          ib_bytes(&eb, text->data, text->len);
-          scr_str_release(text);
-          entry = ib_take(&eb);
-        } else {
-          entry = text;
-        }
+        entry = rejected ? insp_promise_rejected_entry(text) : text;
       }
-      scr_insp_entry(entry, false);
+      ScrStr *out = insp_promise_braced(entry, recurse);
       scr_str_release(entry);
-      ScrStr *base = scr_str_new("Promise", 7);
-      ScrStr *b0 = scr_str_new("{", 1);
-      ScrStr *b1 = scr_str_new("}", 1);
-      ScrStr *out = scr_insp_end(base, b0, b1, recurse + 1, false, false);
-      scr_str_release(base);
-      scr_str_release(b0);
-      scr_str_release(b1);
       if (g_nseen > seen_before) g_nseen = seen_before;
       return out;
     }

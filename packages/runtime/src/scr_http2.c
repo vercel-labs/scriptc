@@ -7016,6 +7016,29 @@ static void scr_h2_socket_set_timeout(ScrNetSocket *sock, double ms) {
 
 static void scr_h2_on_server_established(void *ctx) { scr_h2_fire_server_session(ctx); }
 
+static size_t scr_h2_settings_entry_write(const ScrH2SettingKey *entry, uint32_t value, ScrH2Settings *after,
+                                          uint8_t *payload) {
+  if (after != NULL) {
+    switch (entry->id) {
+    case 0x1: after->header_table_size = value; break;
+    case 0x2: after->enable_push = value != 0; break;
+    case 0x3: after->max_concurrent_streams = value; break;
+    case 0x4: after->initial_window_size = value; break;
+    case 0x5: after->max_frame_size = value; break;
+    case 0x6: after->max_header_list_size = value; break;
+    case 0x8: after->enable_connect_protocol = value != 0; break;
+    }
+  }
+  payload[0] = (uint8_t)(entry->id >> 8);
+  payload[1] = (uint8_t)entry->id;
+  payload[2] = (uint8_t)(value >> 24);
+  payload[3] = (uint8_t)(value >> 16);
+  payload[4] = (uint8_t)(value >> 8);
+  payload[5] = (uint8_t)value;
+  return 6;
+}
+
+
 /* The frame the server's record names, in Node's id order, and the local
  * record that frame becomes once the peer ACKs it: every recognized setting
  * the record carries, with maxHeaderSize overriding maxHeaderListSize when it
@@ -7029,24 +7052,7 @@ static size_t scr_h2_srv_settings_build(const ScrH2SrvCtx *srv, ScrH2Settings *a
     if (entry->id == 0x6 && srv->settings[SCR_H2_NSETTINGS].present)
       slot = &srv->settings[SCR_H2_NSETTINGS];
     if (!slot->present) continue;
-    if (after != NULL) {
-      switch (entry->id) {
-      case 0x1: after->header_table_size = slot->value; break;
-      case 0x2: after->enable_push = slot->value != 0; break;
-      case 0x3: after->max_concurrent_streams = slot->value; break;
-      case 0x4: after->initial_window_size = slot->value; break;
-      case 0x5: after->max_frame_size = slot->value; break;
-      case 0x6: after->max_header_list_size = slot->value; break;
-      case 0x8: after->enable_connect_protocol = slot->value != 0; break;
-      }
-    }
-    payload[n] = (uint8_t)(entry->id >> 8);
-    payload[n + 1] = (uint8_t)entry->id;
-    payload[n + 2] = (uint8_t)(slot->value >> 24);
-    payload[n + 3] = (uint8_t)(slot->value >> 16);
-    payload[n + 4] = (uint8_t)(slot->value >> 8);
-    payload[n + 5] = (uint8_t)slot->value;
-    n += 6;
+    n += scr_h2_settings_entry_write(entry, slot->value, after, payload + n);
   }
   return n;
 }
@@ -8623,24 +8629,7 @@ static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after,
       if (v->kind != SCR_DYN_NUM) continue;
       value = scr_to_uint32(v->v.num);
     }
-    if (after != NULL) {
-      switch (entry->id) {
-      case 0x1: after->header_table_size = value; break;
-      case 0x2: after->enable_push = value != 0; break;
-      case 0x3: after->max_concurrent_streams = value; break;
-      case 0x4: after->initial_window_size = value; break;
-      case 0x5: after->max_frame_size = value; break;
-      case 0x6: after->max_header_list_size = value; break;
-      case 0x8: after->enable_connect_protocol = value != 0; break;
-      }
-    }
-    payload[n] = (uint8_t)(entry->id >> 8);
-    payload[n + 1] = (uint8_t)entry->id;
-    payload[n + 2] = (uint8_t)(value >> 24);
-    payload[n + 3] = (uint8_t)(value >> 16);
-    payload[n + 4] = (uint8_t)(value >> 8);
-    payload[n + 5] = (uint8_t)value;
-    n += 6;
+    n += scr_h2_settings_entry_write(entry, value, after, payload + n);
   }
   return n;
 }

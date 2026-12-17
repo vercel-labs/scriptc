@@ -26641,6 +26641,12 @@ ScrDyn *scr_dyn_for_in_keys(const ScrDyn *v) {
           scr_dyn_is_error_prototype(current))
         break;
       ScrDyn *own = NULL;
+      /* Every name the level owns, whatever its enumerability, for the
+       * seen set: for-in marks a name seen at the level that owns it, so a
+       * non-enumerable own name hides an enumerable one farther up the
+       * chain. Only a container level needs the second list, because its
+       * key walk already filters out the non-enumerable names. */
+      ScrDyn *own_all = NULL;
       bool enumerable_only = false;
       bool island = current != v && scr_ni_dyn_handle(current);
       if (island) {
@@ -26665,8 +26671,9 @@ ScrDyn *scr_dyn_for_in_keys(const ScrDyn *v) {
       /* The prototype a program gave a plain object through Object.create can
        * be any real container: an array's element storage is not an object's
        * entry table, so each level's own enumerable keys come from its own
-       * kind's walk. A container's own enumerable keys are already filtered;
-       * an object level filters per entry. */
+       * kind's walk. A container's own enumerable keys are already filtered,
+       * so the names it owns but does not list are collected separately for
+       * the seen set; an object level filters per entry. */
       switch (current->kind) {
       case SCR_DYN_OBJ:
         own = scr_dyn_obj_own_keys(current);
@@ -26677,6 +26684,7 @@ ScrDyn *scr_dyn_for_in_keys(const ScrDyn *v) {
       case SCR_DYN_FUNC:
       case SCR_DYN_STR:
         own = scr_dyn_obj_keys(current);
+        own_all = scr_dyn_get_own_property_names(current);
         enumerable_only = true;
         break;
       default:
@@ -26695,6 +26703,19 @@ ScrDyn *scr_dyn_for_in_keys(const ScrDyn *v) {
           scr_dyn_arr_push(keys, scr_dyn_retain(key));
       }
       scr_dyn_release(own);
+      if (own_all != NULL) {
+        /* The names this level owns and does not list are still seen: a
+         * non-enumerable own property of an array, byte view, function or
+         * string shadows the enumerable property of the same name on a
+         * prototype farther up, as it does in Node. */
+        for (size_t i = 0; i < own_all->v.arr.len; i++) {
+          ScrDyn *key = own_all->v.arr.items[i];
+          if (key->kind != SCR_DYN_STR || scr_dyn_has_own(seen, key->v.str)) continue;
+          scr_dyn_obj_set(seen, key->v.str->data, key->v.str->len,
+                          scr_dyn_retain(scr_dyn_undefined()));
+        }
+        scr_dyn_release(own_all);
+      }
     }
     scr_dyn_release(seen);
     return keys;

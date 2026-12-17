@@ -5953,16 +5953,12 @@ export class ClassDynamicDispatch {
             continue;
           dispatch.classes.add(key);
           const value = varRef("p.0", DYN, loc);
-          const type: IrType = { kind: "classval", className: name };
+          // The class object itself, not a subclass of it: a subclass that
+          // took another value on by reflection answers from its own table
+          // below, and a subclass that declares the field has its own arm.
           dispatch.fn.body.unshift({
             kind: "if",
-            cond: {
-              kind: "libCall",
-              fn: "dyn.classIs",
-              args: [value, { kind: "strLit", value: typeKey(type), type: STRING, loc }],
-              type: BOOL,
-              loc,
-            },
+            cond: classValueIdentity(value, name, name, loc),
             then: [{ kind: "return", value: lowerer.coerceToExpected(result, DYN), loc }],
             else_: null,
             loc,

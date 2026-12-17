@@ -39,12 +39,7 @@ console.log("after");
     expect(child.status, child.stdout + child.stderr).toBe(0);
     expect(child.stderr).toBe("");
     expect(child.stdout).toBe(
-      "true\n" +
-        "true\n" +
-        "true\n" +
-        "true\n" +
-        "true\n" +
-        "TypeError SC2020 util.isDeepStrictEqual over native own constructor functions is not supported yet\nafter\n",
+      "true\n" + "true\n" + "true\n" + "true\n" + "true\n" + "true\nafter\n",
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

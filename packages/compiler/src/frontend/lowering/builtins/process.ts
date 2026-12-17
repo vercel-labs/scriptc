@@ -3644,6 +3644,27 @@ export function lowerProcessMethodCall(
   const member = lowerer.stdlibGlobalMember(access, "process");
   if (member === null) return null;
   const loc = locOf(call);
+  // process.dlopen(module, filename[, flags]) — load a Node-API addon. The
+  // module and filename cross as checked-dynamic values because Node's own
+  // loader converts any value (ToObject/ToString) before refusing it, and
+  // the runtime runs that validation in Node's order with Node's errors
+  // (scr_napi.c). The source argument count travels with the call so a
+  // missing argument is ERR_MISSING_ARGS while an explicit undefined value
+  // is the platform loader's own refusal; flags defaults to RTLD_LAZY.
+  if (member === "dlopen") {
+    const args = call.arguments.nodes;
+    if (args.some(ts.isSpreadElement))
+      lowerer.noLowering("process.dlopen with spread arguments", call);
+    const staged: IrExpr[] = args.slice(0, 3).map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+    while (staged.length < 3) staged.push(dynUndefinedExpr(loc));
+    return withIgnoredArguments(lowerer, staged, args.slice(3), (used) => ({
+      kind: "libCall",
+      fn: "process.dlopen",
+      args: [...used, numLit(args.length, loc)],
+      type: VOID,
+      loc,
+    }));
+  }
   // process.on/once/off: the CLI event slice — named OS
   // signal handlers, the 'exit' hook and the 'beforeExit' hook. Signal
   // listeners run as macrotasks at loop turns, replace the default

@@ -1059,7 +1059,11 @@ export function emitErrorsEventsLibCall(host: LlvmEmitterContext, e: LibCallExpr
         fn.sourceName !== undefined &&
         !host.unframedFunctions.has(fn.name)
       )
-        through = host.cstr(frameText(fn.sourceName, host.emittedSourceFile(fn.loc.file)));
+        // A frame without positions holds its name and file, not a line
+        // (emit-function.ts), so the trim compares the interned name.
+        through = host.namedFrame(fn)
+          ? host.cstr(fn.sourceName)
+          : host.cstr(frameText(fn.sourceName, host.emittedSourceFile(fn.loc.file)));
     }
     host.declare(`declare void @scr_error_capture_stack_trace(ptr, ptr, i1)`);
     B.line(

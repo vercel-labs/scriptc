@@ -96,6 +96,8 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // BigIntStats member reads (`statSync(p, { bigint: true })` members). The
   // bigstats gate is narrower than bigint, which every bigint value turns on.
   ["scr_stats_bigint.c", "bigstats"],
+  // Captured stack frames for producer entry wrappers (scr_traceback.c).
+  ["scr_traceback.c", "tracebacks"],
   // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
   // External IR only; a TypeScript program links none of it.
   ["scr_float_digits.c", "floatDigits"],
@@ -177,6 +179,10 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_perf.c", "dynAsync"],
   // perf_hooks event-loop metrics, only for programs that read them.
   ["scr_perf_loop.c", "perfLoop"],
+  // The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.h). Linked
+  // only for a program that can create a proxy, so a program that cannot does
+  // not link the descriptor and set invariants those paths reach.
+  ["scr_dyn_proxy_ops.c", "proxy"],
   // The URLPattern global.
   ["scr_urlpattern.c", "urlPattern"],
   // Module namespace objects as checked-dynamic values.
@@ -220,6 +226,10 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_mime.c", "mime"],
   // node:sqlite over the vendored SQLite archive (see vendorArchives).
   ["scr_sqlite.c", "sqlite"],
+  // The Node-API addon host (scr_napi.c): process.dlopen's loader and the
+  // napi_* C ABI an addon resolves against. Linked only by a program that
+  // loads an addon, and the only unit whose symbols the executable exports.
+  ["scr_napi.c", "napi"],
   // `scriptc build --large-pages`: executable code on transparent huge pages (Linux).
   ["scr_text_pages.c", "largePages"],
   ["scr_webstreams.c", "webStreams"],
@@ -325,6 +335,9 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_conversion_trace.c", "conversionTrace"],
   // for await over checked-dynamic values.
   ["scr_dyn_for_await.c", "dynForAwait"],
+  // for-of over checked-dynamic arrays stepped by index; a unit of its own
+  // so scr_json.c keeps its layout for every program without such a loop.
+  ["scr_dyn_array_iter.c", "dynArrayIter"],
   // Set.prototype method values, the ES2025 Set compositions and
   // Object.getPrototypeOf of a Set.
   ["scr_dyn_collections.c", "dynCollections"],
@@ -543,6 +556,10 @@ export function variantsFor(source) {
   // exceed the dense prefix. A program with both features links this twin;
   // every other program keeps the default object.
   if (source === "scr_stream_pair.c") withJsObjectModel(variants);
+  // The for-of step over an untyped array stops at scr_dyn_arr_length, which
+  // the object model build keeps apart from the dense prefix (an element
+  // stored far past it). A program with both features links this twin.
+  if (source === "scr_dyn_array_iter.c") withJsObjectModel(variants);
   // A dynamic X509 certificate's handle reports its release to the handle
   // own-property table (scr_dyn_handle_props.c), whose hook slot only the
   // object model build of scr_json.c defines. The reference is a weak TLS
@@ -755,6 +772,31 @@ export function variantsFor(source) {
       ],
     ])
       variants.push({ id, when, defines });
+    // A program that compiles WebAssembly binds the wasm unit's per-stack
+    // execution state on every fiber switch (SCR_WASM_FIBER_STATE): each
+    // stack keeps its own trap entries, externref keeps and stack limit, so
+    // a fiber that runs Wasm while another stack's Wasm call is live — a
+    // wasm import starting an async function, or, once stack switching
+    // lands, a suspending import parking its fiber — does not share the
+    // other stack's. Every build above gets its wasm twin; a program
+    // without WebAssembly keeps its object, byte for byte.
+    for (const { id, when, defines } of variants.slice()) {
+      variants.push({
+        id: `${id}-wasm`,
+        when: { ...when, wasm: true },
+        defines: [...defines, "SCR_WASM_FIBER_STATE"],
+      });
+    }
+  }
+  // A program that uses WebAssembly's stack switching (Suspending,
+  // promising, SuspendError) gets the build of the wasm unit that carries
+  // it; every other Wasm program keeps the default object, byte for byte.
+  if (source === "scr_wasm.c") {
+    variants.push({
+      id: "jspi",
+      when: { wasmJspi: true },
+      defines: ["SCR_WASM_JSPI"],
+    });
   }
   // A program that names getColorDepth or hasColors of a process stream it
   // holds as a value: the stream object asks scr_tty_colors.c for the two

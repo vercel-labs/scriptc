@@ -382,7 +382,7 @@ declare module "node:fs" {
    * AbortError when it aborts, as stream.addAbortSignal does; null is in
    * the type as in @types/node, and Node throws for it. */
   export interface StreamOptions {
-    flags?: string;
+    flags?: string | number;
     encoding?: BufferEncoding;
     fd?: number;
     mode?: number | string;
@@ -391,6 +391,7 @@ declare module "node:fs" {
     start?: number;
     signal?: AbortSignal | null;
     highWaterMark?: number;
+    windowsHandle?: bigint;
   }
   export interface ReadStreamOptions extends StreamOptions {
     end?: number;

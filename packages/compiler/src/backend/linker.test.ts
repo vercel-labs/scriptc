@@ -153,6 +153,111 @@ test.skipIf(process.platform === "win32")("a resolved driver wins in that order"
 });
 
 test.skipIf(process.platform === "win32")(
+  "a $CC wrapper belongs to the family its own --version names",
+  () => {
+    const root = fixture();
+    const bin = join(root, "bin");
+    tool(join(bin, "cc"));
+    // A wrapper around GCC under a name that says nothing about its family.
+    // The probe reads GCC's banner, so the wrapper is the host C compiler
+    // standing in for the target's driver.
+    const gccWrapper = wrapper(root, "toolchain-cc", GCC_VERSION_BANNER);
+    expect(
+      selectPlatformLinker({ PATH: bin, CC: gccWrapper }, LINUX_HOST, HOST_X86_64_TRIPLE),
+    ).toEqual({ linker: gccWrapper, nativeHostDriver: true });
+    // The target guard covers $CC as well: a host x64 GCC wrapper does not
+    // link an aarch64 target any more than a `gcc` on PATH does.
+    expect(
+      selectPlatformLinker(
+        { PATH: bin, CC: gccWrapper },
+        { ...LINUX_HOST, linkerTargetTriple: "aarch64-unknown-linux-gnu" },
+        HOST_X86_64_TRIPLE,
+      ),
+    ).toEqual({ linker: "clang", nativeHostDriver: false });
+    // A wrapper around Clang is not a host C compiler: it takes the target
+    // triple, so the link keeps the target pair and may select lld.
+    const clangWrapper = wrapper(root, "toolchain-clang", CLANG_VERSION_BANNER);
+    expect(
+      selectPlatformLinker({ PATH: bin, CC: clangWrapper }, LINUX_HOST, HOST_X86_64_TRIPLE),
+    ).toEqual({ linker: clangWrapper, nativeHostDriver: false });
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "a $CC wrapper whose --version banner goes only to stderr still names its family",
+  () => {
+    const root = fixture();
+    const bin = join(root, "bin");
+    tool(join(bin, "cc"));
+    // Some GCC builds and wrappers print their banner to stderr. A successful
+    // probe that answers on that stream still names GCC, so the wrapper is the
+    // host C compiler even under a name that says nothing about its family.
+    const gccWrapper = wrapper(root, "toolchain-cc", GCC_STDERR_VERSION_BANNER);
+    expect(
+      selectPlatformLinker({ PATH: bin, CC: gccWrapper }, LINUX_HOST, HOST_X86_64_TRIPLE),
+    ).toEqual({ linker: gccWrapper, nativeHostDriver: true });
+    // The same holds the other way: a wrapper a GCC spelling covers that
+    // answers with Clang's banner on stderr is a Clang driver, and keeps the
+    // target pair. Only the banner decides, not the spelling and not the
+    // stream it answers on.
+    const clangWrapper = wrapper(root, "gcc", CLANG_STDERR_VERSION_BANNER);
+    expect(
+      selectPlatformLinker({ PATH: bin, CC: clangWrapper }, LINUX_HOST, HOST_X86_64_TRIPLE),
+    ).toEqual({ linker: clangWrapper, nativeHostDriver: false });
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "a wrapper whose selected driver changes is read again for the next link",
+  () => {
+    const root = fixture();
+    const bin = join(root, "bin");
+    tool(join(bin, "cc"));
+    // A toolchain wrapper runs the driver it selects at run time, the way a
+    // switch between installed compilers moves the compiler behind it. The
+    // wrapper file itself is the same for both links.
+    const selected = join(root, "toolchains", "selected-cc");
+    const toolchain = tool(
+      join(root, "toolchains", "toolchain-cc"),
+      `#!/bin/sh\nexec "${selected}" "$@"\n`,
+    );
+    tool(selected, `#!/bin/sh\n${GCC_VERSION_BANNER}`);
+    expect(
+      selectPlatformLinker({ PATH: bin, CC: toolchain }, LINUX_HOST, HOST_X86_64_TRIPLE),
+    ).toEqual({ linker: toolchain, nativeHostDriver: true });
+    // The same wrapper now runs Clang, and its answer is the only one this
+    // link may use. A classification kept from the wrapper's own file would
+    // still call it the host C compiler and drop the target pair from a Clang
+    // link line.
+    tool(selected, `#!/bin/sh\n${CLANG_VERSION_BANNER}`);
+    expect(
+      selectPlatformLinker({ PATH: bin, CC: toolchain }, LINUX_HOST, HOST_X86_64_TRIPLE),
+    ).toEqual({ linker: toolchain, nativeHostDriver: false });
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "a driver file that cannot be started does not mask one that can",
+  () => {
+    const root = fixture();
+    const bin = join(root, "bin");
+    // A `clang` left behind without its execute bit is present on PATH, but a
+    // spawn cannot start it, so `cc` behind it is the driver.
+    unrunnable(join(bin, "clang"));
+    tool(join(bin, "cc"));
+    expect(selectPlatformLinker({ PATH: bin }, LINUX_HOST, HOST_X86_64_TRIPLE)).toEqual({
+      linker: "cc",
+      nativeHostDriver: true,
+    });
+    // A $CC naming an unrunnable file falls through the same way.
+    const unrunnableWrapper = unrunnable(join(root, "toolchains", "cc-wrapper"));
+    expect(
+      selectPlatformLinker({ PATH: bin, CC: unrunnableWrapper }, LINUX_HOST, HOST_X86_64_TRIPLE),
+    ).toEqual({ linker: "cc", nativeHostDriver: true });
+  },
+);
+
+test.skipIf(process.platform === "win32")(
   "a cross target without clang keeps the missing-clang error",
   () => {
     const root = fixture();
@@ -251,8 +356,7 @@ function fakePlan(root: string, target: NativeTargetSpec): NativeLinkPlan {
 }
 
 /** A driver that records its link line and writes the executable `-o` names. */
-const RECORDING_DRIVER = `#!/bin/sh
-: > "$SCRIPTC_TEST_LINK_ARGV"
+const RECORDING_DRIVER_BODY = `: > "$SCRIPTC_TEST_LINK_ARGV"
 out=
 previous=
 for arg in "$@"; do
@@ -262,6 +366,53 @@ for arg in "$@"; do
 done
 printf 'executable' > "$out"
 `;
+
+const RECORDING_DRIVER = `#!/bin/sh
+${RECORDING_DRIVER_BODY}`;
+
+/** A GCC banner, as a wrapper around GCC prints it for `--version`. */
+const GCC_VERSION_BANNER = `if [ "$1" = "--version" ]; then
+  printf 'gcc (Ubuntu 13.2.0-23ubuntu4) 13.2.0\\n'
+  printf 'Copyright (C) 2023 Free Software Foundation, Inc.\\n'
+  exit 0
+fi
+`;
+
+/** A Clang banner, as a wrapper around Clang prints it for `--version`. */
+const CLANG_VERSION_BANNER = `if [ "$1" = "--version" ]; then
+  printf 'Ubuntu clang version 18.1.3 (1ubuntu1)\\n'
+  exit 0
+fi
+`;
+
+/** A GCC banner printed only to stderr, as some GCC builds and wrappers do. */
+const GCC_STDERR_VERSION_BANNER = `if [ "$1" = "--version" ]; then
+  printf 'gcc (Ubuntu 13.2.0-23ubuntu4) 13.2.0\\n' >&2
+  printf 'Copyright (C) 2023 Free Software Foundation, Inc.\\n' >&2
+  exit 0
+fi
+`;
+
+/** A Clang banner printed only to stderr, as some wrappers do. */
+const CLANG_STDERR_VERSION_BANNER = `if [ "$1" = "--version" ]; then
+  printf 'Ubuntu clang version 18.1.3 (1ubuntu1)\\n' >&2
+  exit 0
+fi
+`;
+
+/** A driver under a name that names no compiler family, as `$CC` may be. */
+function wrapper(root: string, name: string, banner: string, body = "exit 0\n"): string {
+  return tool(join(root, "toolchains", name), `#!/bin/sh\n${banner}${body}`);
+}
+
+/** A file present in a directory but not runnable, as a `clang` left behind by
+ * an incomplete install is. */
+function unrunnable(path: string): string {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, "#!/bin/sh\nexit 0\n");
+  chmodSync(path, 0o644);
+  return path;
+}
 
 test.skipIf(process.platform !== "linux" || LINUX_HOST_TARGET === null)(
   "a Linux link without clang links with the host C compiler",
@@ -324,6 +475,34 @@ test.skipIf(process.platform !== "linux" || LINUX_HOST_TARGET === null)(
         linkNativeExecutable(plan),
       ),
     ).rejects.toThrow('cannot run the link driver "clang"');
+  },
+);
+
+test.skipIf(process.platform !== "linux" || LINUX_HOST_TARGET === null)(
+  "a Linux link through a $CC wrapper drops the clang-only flags",
+  async () => {
+    const target = LINUX_HOST_TARGET;
+    if (target === null) return;
+    const root = fixture();
+    const bin = join(root, "bin");
+    const argvFile = join(root, "link-argv");
+    // A wrapper around GCC that reports GCC's banner and records its link
+    // line. Its name is not one the host C compiler spellings cover.
+    const gccWrapper = wrapper(root, "toolchain-cc", GCC_VERSION_BANNER, RECORDING_DRIVER_BODY);
+    const plan = fakePlan(root, target);
+    await withEnv(
+      { PATH: bin, CC: gccWrapper, SCRIPTC_LINKER: undefined, SCRIPTC_TEST_LINK_ARGV: argvFile },
+      () => linkNativeExecutable(plan),
+    );
+    expect(readFileSync(plan.outputPath, "utf8")).toBe("executable");
+    const argv = readFileSync(argvFile, "utf8").trim().split("\n");
+    // GCC has no `-target`, and a GCC driver does not select lld.
+    expect(argv).not.toContain("-target");
+    expect(argv).not.toContain(target.linkerTargetTriple);
+    expect(argv).not.toContain("-fuse-ld=lld");
+    expect(argv).toEqual(
+      expect.arrayContaining(["-pthread", "-Wl,--gc-sections", "-Wl,-z,relro,-z,now", "-lm"]),
+    );
   },
 );
 

@@ -128,6 +128,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.zlib ? ["scr_zlib.c"] : []),
     ...(opts.x509 ? ["scr_x509.c"] : []),
     ...(opts.copying ? ["scr_copying.c"] : []),
+    ...(opts.ints === true ? ["scr_ints.c"] : []),
     // Native util parsing and comparison: the program names the parser's and
     // the deep comparison's entry points, and the comparison object also
     // needs the symbol unit the program selected. An archive that leaves

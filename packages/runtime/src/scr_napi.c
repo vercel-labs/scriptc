@@ -1372,6 +1372,11 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
      * then reads each prototype with the array as the receiver. */
     return scr_dyn_arr_named_get(target, name);
   }
+  /* A typed array the compiler holds as a checked capsule keeps its
+   * prototype in the native array's storage, so the read goes through the
+   * view the capsule builds. */
+  if (target->kind == SCR_DYN_TYPED_REF)
+    return scr_dyn_option_read(target, name->data, name->len);
   return scr_dyn_obj_read(target, name->data, name->len);
 }
 
@@ -1970,6 +1975,10 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
       ScrStr *key = scr_str_new(key_text, (size_t)length);
       value = scr_dyn_arr_named_get(target, key);
       scr_str_release(key);
+    } else if (target->kind == SCR_DYN_TYPED_REF) {
+      /* Same as the named read: a checked capsule answers from the view it
+       * builds, where the prototype the program gave the array applies. */
+      value = scr_dyn_option_read(target, key_text, (size_t)length);
     } else {
       value = scr_dyn_obj_read(target, key_text, (size_t)length);
     }
@@ -2485,8 +2494,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_run_script(napi_env env, napi_va
 /* ── ArrayBuffers, SharedArrayBuffers, TypedArrays, DataViews and Buffers (PR 6) ── */
 
 typedef struct ScrNapiBytesFinalizer {
-  ScrBytes *bytes; /* borrowed; cleared on release */
-  napi_env env;    /* NULL for noenv_finalize */
+  ScrBytes *bytes;        /* the wrapper it was registered on, or NULL */
+  ScrSharedBytes *shared; /* the shared store it was registered on, or NULL */
+  napi_env env;           /* NULL for noenv_finalize */
   void *external_data;
   napi_finalize finalize_cb;
   node_api_noenv_finalize noenv_cb;
@@ -2501,6 +2511,20 @@ typedef struct ScrNapiDetachedAb {
 } ScrNapiDetachedAb;
 
 static SCR_TL ScrNapiBytesFinalizer *scr_napi_bytes_finalizers;
+/* External shared buffers outlive the wrapper they came from: structured
+ * clones and workers keep the store, so its deleter belongs to the store's
+ * reference count. The last release may run on any thread, so this list and
+ * its lock are process-wide. */
+static ScrNapiBytesFinalizer *scr_napi_shared_finalizers;
+#if defined(_WIN32)
+static SRWLOCK scr_napi_shared_lock = SRWLOCK_INIT;
+#define SCR_NAPI_SHARED_LOCK() AcquireSRWLockExclusive(&scr_napi_shared_lock)
+#define SCR_NAPI_SHARED_UNLOCK() ReleaseSRWLockExclusive(&scr_napi_shared_lock)
+#else
+static pthread_mutex_t scr_napi_shared_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SCR_NAPI_SHARED_LOCK() (void)pthread_mutex_lock(&scr_napi_shared_lock)
+#define SCR_NAPI_SHARED_UNLOCK() (void)pthread_mutex_unlock(&scr_napi_shared_lock)
+#endif
 static SCR_TL ScrNapiDetachedAb *scr_napi_detached_abs;
 
 static void scr_napi_unlink_bytes_finalizer(ScrNapiBytesFinalizer *f) {
@@ -2508,6 +2532,49 @@ static void scr_napi_unlink_bytes_finalizer(ScrNapiBytesFinalizer *f) {
   else if (scr_napi_bytes_finalizers == f) scr_napi_bytes_finalizers = f->next;
   if (f->next) f->next->prev = f->prev;
   f->prev = f->next = NULL;
+}
+
+/** Unlinks every finalizer of a shared store into a list the caller runs
+ * after dropping the lock. */
+static ScrNapiBytesFinalizer *scr_napi_take_shared_finalizers(ScrSharedBytes *storage) {
+  ScrNapiBytesFinalizer *due = NULL;
+  SCR_NAPI_SHARED_LOCK();
+  for (ScrNapiBytesFinalizer *f = scr_napi_shared_finalizers; f != NULL;) {
+    ScrNapiBytesFinalizer *next = f->next;
+    if (f->shared == storage) {
+      if (f->prev) f->prev->next = f->next;
+      else scr_napi_shared_finalizers = f->next;
+      if (f->next) f->next->prev = f->prev;
+      f->next = due;
+      f->prev = NULL;
+      due = f;
+    }
+    f = next;
+  }
+  SCR_NAPI_SHARED_UNLOCK();
+  return due;
+}
+
+static void scr_napi_run_finalizer(ScrNapiBytesFinalizer *f) {
+  if (f->finalize_cb != NULL) {
+    napi_handle_scope scope = NULL;
+    bool opened = f->env != NULL && napi_open_handle_scope(f->env, &scope) == napi_ok;
+    f->finalize_cb(f->env, f->external_data, f->finalize_hint);
+    if (opened) napi_close_handle_scope(f->env, scope);
+  } else if (f->noenv_cb != NULL) {
+    f->noenv_cb(f->external_data, f->finalize_hint);
+  }
+  free(f);
+}
+
+/* scr_shared_release's hook: the store's last reference is gone. */
+static void scr_napi_on_shared_dispose(ScrSharedBytes *storage) {
+  ScrNapiBytesFinalizer *due = scr_napi_take_shared_finalizers(storage);
+  while (due != NULL) {
+    ScrNapiBytesFinalizer *f = due;
+    due = f->next;
+    scr_napi_run_finalizer(f);
+  }
 }
 
 static bool scr_napi_is_ab_detached_local(const ScrBytes *b) {
@@ -2530,6 +2597,17 @@ static void scr_napi_clear_detached_ab(const ScrBytes *b) {
   }
 }
 
+/** Whether a view or buffer's owner is detached: this unit's own record, or
+ * the mutable-buffer registry's detached state. */
+static bool scr_napi_view_detached(const ScrBytes *view) {
+  const ScrBytes *owner = view->backing ? view->backing : view;
+  if (scr_napi_is_ab_detached_local(owner)) return true;
+#ifdef SCR_JS_OBJECT_MODEL
+  if (scr_js_buffer_ops != NULL && scr_js_buffer_ops->owner_detached(owner)) return true;
+#endif
+  return false;
+}
+
 static void scr_napi_on_bytes_dispose(ScrBytes *b) {
   scr_napi_clear_detached_ab(b);
   ScrNapiBytesFinalizer *due = NULL;
@@ -2545,15 +2623,7 @@ static void scr_napi_on_bytes_dispose(ScrBytes *b) {
   while (due != NULL) {
     ScrNapiBytesFinalizer *f = due;
     due = f->next;
-    if (f->finalize_cb != NULL) {
-      napi_handle_scope scope = NULL;
-      bool opened = f->env != NULL && napi_open_handle_scope(f->env, &scope) == napi_ok;
-      f->finalize_cb(f->env, f->external_data, f->finalize_hint);
-      if (opened) napi_close_handle_scope(f->env, scope);
-    } else if (f->noenv_cb != NULL) {
-      f->noenv_cb(f->external_data, f->finalize_hint);
-    }
-    free(f);
+    scr_napi_run_finalizer(f);
   }
 }
 
@@ -2573,6 +2643,29 @@ static bool scr_napi_register_bytes_finalizer(ScrBytes *b, napi_env env, void *d
   if (scr_napi_bytes_finalizers != NULL) scr_napi_bytes_finalizers->prev = f;
   scr_napi_bytes_finalizers = f;
   scr_napi_bytes_dispose_hook = scr_napi_on_bytes_dispose;
+  return true;
+}
+
+/** Registers a deleter on the store's reference count. The wrapper that
+ * presented the store may be released while a clone still holds it, so the
+ * store owns the finalizer instead. */
+static bool scr_napi_register_shared_finalizer(ScrSharedBytes *storage, node_api_noenv_finalize cb,
+                                               void *data, void *hint) {
+  if (cb == NULL) return true;
+  ScrNapiBytesFinalizer *f = (ScrNapiBytesFinalizer *)calloc(1, sizeof *f);
+  if (f == NULL) return false;
+  f->shared = storage;
+  f->external_data = data;
+  f->noenv_cb = cb;
+  f->finalize_hint = hint;
+  /* The hook is in place before the record is visible: a release that drops
+   * the store's last reference must find the deleter listed. */
+  scr_napi_shared_dispose_hook = scr_napi_on_shared_dispose;
+  SCR_NAPI_SHARED_LOCK();
+  f->next = scr_napi_shared_finalizers;
+  if (scr_napi_shared_finalizers != NULL) scr_napi_shared_finalizers->prev = f;
+  scr_napi_shared_finalizers = f;
+  SCR_NAPI_SHARED_UNLOCK();
   return true;
 }
 
@@ -2724,13 +2817,12 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_detach_arraybuffer(napi_env env,
   if (scr_napi_is_ab_detached_local(b)) return scr_napi_clear_last_error(env);
 #ifdef SCR_JS_OBJECT_MODEL
   if (scr_js_buffer_ops != NULL) {
+    /* The registry detaches in place and recomputes every view over the
+     * buffer. Moving the storage to a fresh buffer would make the new
+     * buffer its owner, so external memory would be handed to the
+     * allocator and the finalizer registered here would be lost. */
     if (scr_js_buffer_ops->owner_detached(b)) return scr_napi_clear_last_error(env);
-    ScrDyn *transferred = scr_js_buffer_ops->transfer(b, false, 0, true);
-    if (transferred == NULL) {
-      scr_exc_clear();
-      return scr_napi_set_last_error(env, napi_detachable_arraybuffer_expected);
-    }
-    scr_dyn_release(transferred);
+    scr_js_buffer_ops->detach(b);
     return scr_napi_clear_last_error(env);
   }
 #endif
@@ -2802,8 +2894,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_external_sharedarrayb
   if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
   if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrBytes *b = scr_bytes_new_external_shared(external_data, byte_length);
-  if (!scr_napi_register_bytes_finalizer(b, NULL, external_data, NULL, finalize_cb,
-                                         finalize_hint)) {
+  if (!scr_napi_register_shared_finalizer(b->shared, finalize_cb, external_data, finalize_hint)) {
     scr_bytes_release(b);
     return scr_napi_set_last_error(env, napi_generic_failure);
   }
@@ -2863,11 +2954,12 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_typedarray_info(
     return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrBytes *b = d->v.bytes;
   ScrBytes *owner = b->backing ? b->backing : b;
+  bool detached = scr_napi_view_detached(b);
   if (type != NULL) *type = scr_napi_elem_to_typedarray_type(b->elem);
-  if (length != NULL) *length = b->len;
-  if (data != NULL) *data = b->data;
+  if (length != NULL) *length = detached ? 0 : b->len;
+  if (data != NULL) *data = detached ? NULL : b->data;
   if (byte_offset != NULL)
-    *byte_offset = (b->backing != NULL && b->data != NULL && owner->data != NULL)
+    *byte_offset = (!detached && b->backing != NULL && b->data != NULL && owner->data != NULL)
                        ? (size_t)(b->data - owner->data)
                        : 0;
   if (arraybuffer != NULL) {
@@ -2921,10 +3013,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_dataview_info(
     return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrBytes *b = d->v.bytes;
   ScrBytes *owner = b->backing ? b->backing : b;
-  if (bytelength != NULL) *bytelength = b->len;
-  if (data != NULL) *data = b->data;
+  bool detached = scr_napi_view_detached(b);
+  if (bytelength != NULL) *bytelength = detached ? 0 : b->len;
+  if (data != NULL) *data = detached ? NULL : b->data;
   if (byte_offset != NULL)
-    *byte_offset = (b->backing != NULL && b->data != NULL && owner->data != NULL)
+    *byte_offset = (!detached && b->backing != NULL && b->data != NULL && owner->data != NULL)
                        ? (size_t)(b->data - owner->data)
                        : 0;
   if (arraybuffer != NULL) {
@@ -3002,8 +3095,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_buffer_info(napi_env env, na
   const ScrDyn *d = (const ScrDyn *)value;
   if (d->kind != SCR_DYN_BYTES) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrBytes *b = d->v.bytes;
-  if (data != NULL) *data = b->data;
-  if (length != NULL) *length = b->len * scr_bytes_elem_size(b->elem);
+  bool detached = scr_napi_view_detached(b);
+  if (data != NULL) *data = detached ? NULL : b->data;
+  if (length != NULL) *length = detached ? 0 : b->len * scr_bytes_elem_size(b->elem);
   return scr_napi_clear_last_error(env);
 }
 
@@ -3499,15 +3593,7 @@ static void scr_napi_teardown(void) {
   while (scr_napi_bytes_finalizers != NULL) {
     ScrNapiBytesFinalizer *f = scr_napi_bytes_finalizers;
     scr_napi_unlink_bytes_finalizer(f);
-    if (f->finalize_cb != NULL) {
-      napi_handle_scope scope = NULL;
-      bool opened = f->env != NULL && napi_open_handle_scope(f->env, &scope) == napi_ok;
-      f->finalize_cb(f->env, f->external_data, f->finalize_hint);
-      if (opened) napi_close_handle_scope(f->env, scope);
-    } else if (f->noenv_cb != NULL) {
-      f->noenv_cb(f->external_data, f->finalize_hint);
-    }
-    free(f);
+    scr_napi_run_finalizer(f);
   }
   while (scr_napi_detached_abs != NULL) {
     ScrNapiDetachedAb *dead = scr_napi_detached_abs;

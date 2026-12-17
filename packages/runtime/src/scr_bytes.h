@@ -321,6 +321,10 @@ static inline ScrBytes *scr_bytes_retain(ScrBytes *b) {
 }
 void scr_bytes_release(ScrBytes *b);
 extern SCR_TL void (*scr_napi_bytes_dispose_hook)(ScrBytes *b); /* NULL-tolerant */
+/* Runs when the last reference to a shared store is released, before the
+ * store is freed. A process-wide hook: the last reference can be dropped on
+ * a thread that never registered a finalizer for the store. */
+extern void (*scr_napi_shared_dispose_hook)(ScrSharedBytes *storage);
 void *scr_bytes_retain_v(void *b);
 void scr_bytes_release_v(void *b);
 #ifdef SCR_RC_AUDIT

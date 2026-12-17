@@ -95,8 +95,13 @@ ScrSharedBytes *scr_shared_retain(ScrSharedBytes *storage) {
   return storage;
 }
 
+/* Set by the Node-API unit when an external shared buffer registers its
+ * deleter; the store calls it once, when its last reference is released. */
+void (*scr_napi_shared_dispose_hook)(ScrSharedBytes *storage) = NULL;
+
 void scr_shared_release(ScrSharedBytes *storage) {
   if (!storage || atomic_fetch_sub_explicit(&storage->references, 1, memory_order_acq_rel) != 1) return;
+  if (scr_napi_shared_dispose_hook) scr_napi_shared_dispose_hook(storage);
   scr_array_buffers_sub(true, storage->held);
   if (!storage->external) {
 #if SCR_SHARED_MMAP

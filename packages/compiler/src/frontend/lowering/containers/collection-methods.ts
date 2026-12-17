@@ -32,6 +32,7 @@ import {
   funcOf,
   isPrimitiveCollectionKey,
   isUnitType,
+  NULL_T,
   typeEquals,
   UNDEFINED_T,
 } from "../../../ir/ir.js";
@@ -43,6 +44,11 @@ import {
   SET_METHODS,
 } from "../surfaces.js";
 import { tryLowerExpression } from "../expressions/try-lower-expression.js";
+import {
+  isReadOnlyEvaluation,
+  isSafeToDiscard,
+  isSafeToRepeat,
+} from "../expressions/evaluation-safety.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import { lowerDynDispatchMethodCall } from "../lower-calls.js";
 import { typeKey } from "../../type-mapper.js";
@@ -124,6 +130,268 @@ function unitArmedCollectionArm(
   const arms = lowerer.unions.get(type.unionId)?.arms ?? [];
   const arm = arms.find((a) => a.kind === kind);
   return arm && arms.every((a) => a === arm || isUnitType(a)) ? arm : null;
+}
+
+/** The arms of `type`, or the type itself when it is not a union. */
+function lookupArms(lowerer: Lowerer, type: IrType): IrType[] {
+  return type.kind === "union" ? (lowerer.unions.get(type.unionId)?.arms ?? []) : [type];
+}
+
+/** The unit value an arm of a lookup argument carries when a collection
+ * keyed at `keyType` cannot hold it — the tag-only `null`/`undefined` itself,
+ * a `void`-typed call's undefined — or null for an arm the key type can
+ * match. */
+function unheldUnit(lowerer: Lowerer, keyType: IrType, arm: IrType): IrType | null {
+  if (!isUnitType(arm) && arm.kind !== "void") return null;
+  const unit = arm.kind === "nullT" ? NULL_T : UNDEFINED_T;
+  const holds =
+    keyType.kind === "union"
+      ? lowerer.armTag(keyType.unionId, unit) >= 0
+      : typeEquals(keyType, unit);
+  return holds ? null : unit;
+}
+
+/** The checker's type for a lookup argument, mapped as the lowering maps it,
+ * `"dynamic"` when only the runtime knows what the value holds (`any`, which
+ * has no mapped storage shape), or null when it has no mapping and the
+ * ordinary key lowering decides. */
+function argumentTypeOf(lowerer: Lowerer, node: ts.Expression): IrType | "dynamic" | null {
+  try {
+    const checkerType = lowerer.typeOf(node);
+    const mapped = lowerer.mapTypeOf(checkerType);
+    // Context-free `any` maps to nothing: the value's storage is the lowering
+    // site's choice, and this site stores it as the checked-dynamic value.
+    if (mapped === null && (checkerType.flags & ts.TypeFlags.Any) !== 0) return "dynamic";
+    return mapped;
+  } catch (error) {
+    // An unmappable argument type keeps its ordinary lowering.
+    if (error instanceof InternalCompilerError) return null;
+    throw error;
+  }
+}
+
+/** The undefined value of `type`: a plain unit literal, the union's undefined
+ * arm, or the checked-dynamic undefined. */
+function undefinedMiss(lowerer: Lowerer, type: IrType, loc: SrcLoc): IrExpr {
+  if (type.kind === "dyn") return dynUndefinedExpr(loc);
+  const unit: IrExpr = { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
+  if (type.kind !== "union") return unit;
+  const tag = lowerer.armTag(type.unionId, UNDEFINED_T);
+  return tag < 0 ? unit : { kind: "unionWrap", unionId: type.unionId, tag, value: unit, type, loc };
+}
+
+/** The checked-dynamic kind test that recognizes a key of one IR type, for
+ * the arms of a key type a dynamic argument may hold. */
+type DynKindTest = Extract<IrExpr, { kind: "dynTest" }>["test"];
+
+/** The runtime kind that fills each primitive key type's slot, keyed by the
+ * type's kind. A key type outside this table is a reference type: the
+ * checked-dynamic layer has no kind test that recognizes one. */
+const PRIMITIVE_KEY_KIND_TEST: Partial<Record<IrType["kind"], DynKindTest>> = {
+  string: "string",
+  f64: "number",
+  bigint: "bigint",
+  bool: "boolean",
+  symbol: "symbol",
+  nullT: "null",
+  undefinedT: "undefined",
+};
+
+/** The checked-dynamic kind tests an argument of dynamic type must pass for a
+ * key of `keyType` to hold it — one per distinct runtime kind among the key
+ * type's arms — or null when an arm has no kind test (a reference key type,
+ * which the kind tests cannot recognize). */
+function dynKeyTests(lowerer: Lowerer, keyType: IrType): DynKindTest[] | null {
+  const tests: DynKindTest[] = [];
+  for (const arm of lookupArms(lowerer, keyType)) {
+    const test = PRIMITIVE_KEY_KIND_TEST[arm.kind];
+    if (test === undefined) return null;
+    if (!tests.includes(test)) tests.push(test);
+  }
+  return tests.length === 0 ? null : tests;
+}
+
+/** A collection lookup whose argument has dynamic type — an `any` key, or one
+ * a generic key type left dynamic: the value carries no tags to test, so its
+ * runtime kind decides. A value of any other kind cannot equal a key of
+ * `keyType`, so it answers the miss the wrapper passes; a value of a kind the
+ * key type holds goes through the ordinary checked conversion, which the
+ * branch has already proven cannot throw. */
+function lowerDynCollectionLookup(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  keyType: IrType,
+  tests: DynKindTest[],
+  receiver: IrExpr,
+  miss: (loc: SrcLoc) => IrExpr,
+  lower: (receiver: IrExpr, key: IrExpr) => IrExpr,
+): IrExpr {
+  const loc = locOf(node);
+  const value = lowerer.coerceInto(node, lowerer.lowerExpr(node), DYN);
+  const stmts: IrStmt[] = [];
+  const snapshot = (name: string, expr: IrExpr): IrExpr => {
+    const slot = lowerer.declareHiddenLocal(name, expr.type);
+    stmts.push({ kind: "varDecl", localId: slot.id, init: expr, loc });
+    return varRef(slot.id, expr.type, loc);
+  };
+  // The branch reads the receiver after the argument has been evaluated, so a
+  // receiver the argument may write is read first, as lowerCollectionLookup
+  // does for a tagged argument.
+  const boundReceiver =
+    isSafeToRepeat(receiver) && isReadOnlyEvaluation(value)
+      ? receiver
+      : snapshot("%lookupReceiver", receiver);
+  // The kind tests and the conversion both read the argument: one that is not
+  // a plain read is evaluated once into a slot.
+  const arg = isSafeToRepeat(value) ? value : snapshot("%lookupKey", value);
+  let tested: IrExpr | null = null;
+  for (const test of tests) {
+    const is: IrExpr = { kind: "dynTest", test, value: arg, type: BOOL, loc };
+    tested =
+      tested === null
+        ? is
+        : { kind: "logical", op: "||", left: tested, right: is, type: BOOL, loc };
+  }
+  const result = miss(loc);
+  // A value of the key type's own kind is the only one that can equal a
+  // stored key: it takes the lookup, proven, and every other kind answers the
+  // miss without a conversion.
+  const branch: IrExpr = {
+    kind: "ternary",
+    cond: tested!,
+    then: lower(boundReceiver, lowerer.coerceInto(node, arg, keyType)),
+    else_: result,
+    type: result.type,
+    loc,
+  };
+  return stmts.length === 0
+    ? branch
+    : { kind: "seqExpr", stmts, result: branch, type: branch.type, loc };
+}
+
+/** A collection lookup's argument, lowered so a value the key type cannot
+ * hold answers the method's miss result instead of throwing.
+ *
+ * `Set.prototype.has`/`delete` and `Map.prototype.has`/`delete` answer false,
+ * and `Map.prototype.get` answers undefined, for an argument that cannot
+ * equal any key, null and undefined included: ECMAScript compares the
+ * argument with the stored keys and never converts it. The key lowering would
+ * otherwise coerce the argument into the key type with a checked narrowing
+ * that throws on exactly those arms.
+ *
+ * A nullish arm the key type cannot hold takes a tested branch that answers
+ * `miss`, and the remaining arms narrow to the key `lower` takes with the
+ * receiver. An argument with no arm the collection could hold evaluates its
+ * receiver and itself for their effects, then answers `miss`. An argument
+ * whose arms the key type can all hold keeps the ordinary lowering. A
+ * dynamic argument has no arms to inspect, so its runtime kind decides: a
+ * value the key type cannot hold of a primitive-keyed collection answers
+ * `miss`, and a dynamic argument against a reference key type keeps the
+ * ordinary lowering. */
+function lowerCollectionLookup(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  keyType: IrType,
+  receiver: IrExpr,
+  miss: (loc: SrcLoc) => IrExpr,
+  lower: (receiver: IrExpr, key: IrExpr) => IrExpr,
+): IrExpr {
+  const loc = locOf(node);
+  const plain = (): IrExpr => lower(receiver, lowerer.lowerCollectionKey(node, keyType));
+  // A checked-dynamic key slot holds every value, nullish ones included.
+  if (keyType.kind === "dyn") return plain();
+  const argumentType = argumentTypeOf(lowerer, node);
+  if (argumentType === null) return plain();
+  // A dynamic argument carries no tags: its runtime kind decides.
+  if (typeof argumentType === "string" || argumentType.kind === "dyn") {
+    const tests = dynKeyTests(lowerer, keyType);
+    return tests === null
+      ? plain()
+      : lowerDynCollectionLookup(lowerer, node, keyType, tests, receiver, miss, lower);
+  }
+  let nullish = 0;
+  let mappable = 0;
+  for (const arm of lookupArms(lowerer, argumentType)) {
+    if (unheldUnit(lowerer, keyType, arm) === null) mappable++;
+    else nullish++;
+  }
+  if (nullish === 0) return plain();
+  const value = lowerer.lowerExpr(node);
+  const stmts: IrStmt[] = [];
+  const snapshot = (name: string, expr: IrExpr): IrExpr => {
+    const slot = lowerer.declareHiddenLocal(name, expr.type);
+    stmts.push({ kind: "varDecl", localId: slot.id, init: expr, loc });
+    return varRef(slot.id, expr.type, loc);
+  };
+  // A receiver the tested branch skips must still be evaluated first, and an
+  // argument the branch tests must not be evaluated twice.
+  const bind = (name: string, expr: IrExpr): IrExpr =>
+    isSafeToRepeat(expr) ? expr : snapshot(name, expr);
+  // The branch reads the receiver after the argument has been evaluated, so a
+  // receiver the argument may write is read first and the branch uses that
+  // value: `s.has(key())` looks in the Set `s` held when the call started, even
+  // when `key` reassigns `s` or replaces the field it was read from. A
+  // read-only argument cannot change what a plain read yields, so it keeps the
+  // direct receiver.
+  const boundReceiver =
+    isSafeToRepeat(receiver) && isReadOnlyEvaluation(value)
+      ? receiver
+      : snapshot("%lookupReceiver", receiver);
+  const result = miss(loc);
+  const wrap = (expr: IrExpr): IrExpr =>
+    stmts.length === 0 ? expr : { kind: "seqExpr", stmts, result: expr, type: expr.type, loc };
+  // The lowered value keeps the union the checker named, and its tags are the
+  // ones the branch tests. A value lowered to a checked-dynamic one holds no
+  // tags to test: when no arm of the argument could equal a key it is only
+  // evaluated, and otherwise the ordinary conversion answers it.
+  const kept: number[] = [];
+  const missing: number[] = [];
+  if (value.type.kind === "union")
+    lookupArms(lowerer, value.type).forEach((arm, tag) => {
+      (unheldUnit(lowerer, keyType, arm) === null ? kept : missing).push(tag);
+    });
+  const unionId = value.type.kind === "union" ? value.type.unionId : null;
+  if (unionId === null || missing.length === 0 || kept.length === 0) {
+    if (mappable === 0) {
+      // No arm of the argument can equal a key: the call evaluates its
+      // operands and answers the miss.
+      if (!isSafeToDiscard(value)) stmts.push({ kind: "exprStmt", expr: value, loc });
+      return wrap(result);
+    }
+    return wrap(lower(boundReceiver, lowerer.coerceInto(node, value, keyType)));
+  }
+  const arg = bind("%lookupKey", value);
+  let tested: IrExpr | null = null;
+  for (const tag of missing) {
+    const is: IrExpr = {
+      kind: "unionIsTag",
+      unionId,
+      tag,
+      negated: false,
+      value: arg,
+      type: BOOL,
+      loc,
+    };
+    tested =
+      tested === null
+        ? is
+        : { kind: "logical", op: "||", left: tested, right: is, type: BOOL, loc };
+  }
+  // One arm of the argument is the key type itself: project it, which reads
+  // its payload without retesting the tag the branch just tested.
+  const only = kept.length === 1 ? kept[0]! : -1;
+  const key: IrExpr =
+    only >= 0 && typeEquals(lookupArms(lowerer, value.type)[only]!, keyType)
+      ? { kind: "unionNarrow", unionId, tag: only, value: arg, type: keyType, loc }
+      : lowerer.coerceInto(node, arg, keyType);
+  return wrap({
+    kind: "ternary",
+    cond: tested!,
+    then: result,
+    else_: lower(boundReceiver, key),
+    type: result.type,
+    loc,
+  });
 }
 
 /** Ambient Map method calls. `get`/`set`/`has`/`delete`/`clear` lower to
@@ -215,7 +483,6 @@ export function lowerMapMethodCall(
   }
 
   if (name === "get") {
-    const k = lowerer.lowerCollectionKey(call.arguments.nodes[0]!, receiverIr.key);
     // The checker types the call `V | undefined`, which interns the
     // result union. `undefined` sorts LAST among all possible arm
     // typeKeys, so when V is itself a union its arms keep their tags in
@@ -232,7 +499,14 @@ export function lowerMapMethodCall(
             lowerer.withUndefinedArm(receiverIr.value))
           : lowerer.irTypeOf(call);
     if (type.kind !== "union" && type.kind !== "dyn") lowerer.badType(call, lowerer.typeOf(call));
-    return { kind: "mapIntrinsic", method: "get", receiver, args: [k], type, loc };
+    return lowerCollectionLookup(
+      lowerer,
+      call.arguments.nodes[0]!,
+      receiverIr.key,
+      receiver,
+      (at) => undefinedMiss(lowerer, type, at),
+      (recv, k) => ({ kind: "mapIntrinsic", method: "get", receiver: recv, args: [k], type, loc }),
+    );
   }
   if (name === "set") {
     const k = lowerer.lowerCollectionKey(call.arguments.nodes[0]!, receiverIr.key);
@@ -272,8 +546,21 @@ export function lowerMapMethodCall(
     };
   }
   if (name === "has" || name === "delete") {
-    const k = lowerer.lowerCollectionKey(call.arguments.nodes[0]!, receiverIr.key);
-    return { kind: "mapIntrinsic", method: name, receiver, args: [k], type: BOOL, loc };
+    return lowerCollectionLookup(
+      lowerer,
+      call.arguments.nodes[0]!,
+      receiverIr.key,
+      receiver,
+      (at) => boolLit(false, at),
+      (recv, k) => ({
+        kind: "mapIntrinsic",
+        method: name,
+        receiver: recv,
+        args: [k],
+        type: BOOL,
+        loc,
+      }),
+    );
   }
   if (name === "clear") {
     return { kind: "mapIntrinsic", method: "clear", receiver, args: [], type: VOID, loc };
@@ -825,8 +1112,21 @@ export function lowerSetMethodCall(
     };
   }
   if (name === "has" || name === "delete") {
-    const v = lowerer.lowerCollectionKey(call.arguments.nodes[0]!, receiverIr.elem);
-    return { kind: "setIntrinsic", method: name, receiver, args: [v], type: BOOL, loc };
+    return lowerCollectionLookup(
+      lowerer,
+      call.arguments.nodes[0]!,
+      receiverIr.elem,
+      receiver,
+      (at) => boolLit(false, at),
+      (recv, v) => ({
+        kind: "setIntrinsic",
+        method: name,
+        receiver: recv,
+        args: [v],
+        type: BOOL,
+        loc,
+      }),
+    );
   }
   if (name === "clear") {
     return { kind: "setIntrinsic", method: "clear", receiver, args: [], type: VOID, loc };

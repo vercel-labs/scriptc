@@ -26,6 +26,7 @@ export const ADOPTED_OPTIONS = [
   "allowUnusedLabels",
   "allowUnreachableCode",
   "skipLibCheck",
+  "customConditions",
   // Import-form interop knobs: they only change which import FORMS
   // typecheck (default imports of CJS-shaped types) — the import fence
   // rejects unsupported forms with SC-diagnostics either way, and a

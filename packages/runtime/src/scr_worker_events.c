@@ -1454,7 +1454,8 @@ static ScrDyn *scr_worker_symbol_get(void *ptr, const ScrDyn *key) {
   if (tag_symbol && key->kind == SCR_DYN_SYMBOL &&
       key->v.symbol.value == tag_symbol->v.symbol.value) {
     if (view->port || view->channel) {
-      ScrStr *tag = scr_str_new("EventTarget", 11);
+      const char *name = view->broadcast ? "BroadcastChannel" : "MessagePort";
+      ScrStr *tag = scr_str_new(name, strlen(name));
       ScrDyn *value = scr_dyn_new_str(tag);
       scr_str_release(tag);
       return value;

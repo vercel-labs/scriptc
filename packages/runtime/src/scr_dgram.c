@@ -661,7 +661,6 @@ static void scr_dgram_wait_clear(ScrDgramSocket *s);
 static void scr_dgram_wait_abort(ScrDgramSocket *s);
 static void scr_dgram_close_now(ScrDgramSocket *s);
 static void scr_dgram_connect_lookup(ScrDgramSocket *s, ScrDgramWait *w);
-static void scr_dgram_wait_drain(ScrDgramSocket *s);
 static void scr_dgram_send_lookup(ScrDgramSocket *s, ScrDgramSend *job);
 static ScrDgramWait *scr_dgram_wait_new(ScrDgramSocket *s, ScrDgramWaitKind kind);
 static void scr_dgram_wait_push(ScrDgramSocket *s, ScrDgramWait *w);
@@ -875,13 +874,10 @@ static void scr_dgram_send_raw(ScrDgramSocket *s, const ScrDyn *payload, double 
 static void scr_dgram_send_out(ScrDgramSocket *s, const ScrDyn *payload, size_t offset,
                                size_t length, bool sliced, double port, const ScrStr *host,
                                const ScrDyn *callback);
-static ScrDyn *scr_dgram_send_error(const char *msg);
 static bool scr_dgram_connect_has_dyn(const ScrDyn *dyn_cb);
 static void scr_dgram_connect_fail_dyn(const ScrDyn *dyn_cb, ScrDyn *err);
 static void scr_dgram_connect_impl(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb,
                                    const ScrDyn *dyn_cb);
-static void scr_dgram_connect_to(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb,
-                                 const ScrDyn *dyn_cb, ScrClosure *registered);
 
 /* A bind waiting for the program's resolver to answer its address. */
 typedef struct ScrDgramLkJob {
@@ -1357,9 +1353,8 @@ static void scr_dgram_connect_failed(ScrDgramSocket *s, ScrClosure *registered, 
 
 /* The connect itself, on a socket whose bind and target lookup answered:
  * Node's doConnect and its next-tick 'connect'. */
-static void scr_dgram_connect_to(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb,
-                                 const ScrDyn *dyn_cb, ScrClosure *registered) {
-  (void)cb;
+static void scr_dgram_connect_to(ScrDgramSocket *s, double port, ScrStr *host, const ScrDyn *dyn_cb,
+                                 ScrClosure *registered) {
   if (s->closing || s->close_emitted) {
     s->connecting = false;
     return;
@@ -1395,10 +1390,8 @@ static void scr_dgram_connect_to(ScrDgramSocket *s, double port, ScrStr *host, S
     return;
   }
   if (connect(s->fd, (struct sockaddr *)&sa, salen) != 0) {
-    char msg[128];
-    char ip[64];
-    scr_dgram_sockaddr_ip(&sa, ip, sizeof ip);
-    snprintf(msg, sizeof msg, "connect %s %s:%d", scr_dgram_errname(errno), ip, (int)port);
+    char msg[160];
+    snprintf(msg, sizeof msg, "connect %s %s:%d", scr_dgram_errname(errno), peer_ip, (int)port);
     scr_dgram_connect_failed(s, registered, dyn_cb, msg);
     return;
   }
@@ -1414,7 +1407,7 @@ static void scr_dgram_connect_to(ScrDgramSocket *s, double port, ScrStr *host, S
  * consumes the caller's reference. */
 static void scr_dgram_connect_answer(ScrDgramSocket *s, ScrDgramWait *w, const char *ip) {
   ScrStr *addr = ip != NULL && strcmp(ip, w->host->data) != 0 ? scr_str_new(ip, strlen(ip)) : w->host;
-  scr_dgram_connect_to(s, w->port, addr, w->cb, w->dyn_cb, w->registered);
+  scr_dgram_connect_to(s, w->port, addr, w->dyn_cb, w->registered);
   if (addr != w->host) scr_str_release(addr);
   scr_dgram_wait_release(w);
 }
@@ -1500,8 +1493,6 @@ static void scr_dgram_connect_impl(ScrDgramSocket *s, double port, ScrStr *host,
     scr_closure_release(cb);
     return;
   }
-  /* Node hands the callback to once('connect'), which validates it: a truthy
-   * value that is not a function throws there. */
   if (scr_dgram_connect_has_dyn(dyn_cb) && !scr_dyn_is_callable(dyn_cb)) {
     scr_closure_release(cb);
     scr_dyn_arg_type_fail("listener", "of type function", dyn_cb);
@@ -3996,8 +3987,6 @@ static void scr_dgram_wait_release(ScrDgramWait *w) {
 static void *scr_dgram_wait_retain_v(void *p) { return scr_dgram_wait_retain((ScrDgramWait *)p); }
 static void scr_dgram_wait_release_v(void *p) { scr_dgram_wait_release((ScrDgramWait *)p); }
 
-static void scr_dgram_wait_drain(ScrDgramSocket *s);
-
 static void scr_dgram_wait_drain_listener(ScrClosure *self) {
   ScrDgramSocket *s = (ScrDgramSocket *)scr_box_get_ref(self->caps[0]);
   s->wait_listener = NULL;
@@ -4163,9 +4152,6 @@ static void scr_dgram_send_deliver(ScrDgramSend *job, const char *ip) {
     char shown[64] = "";
     if (ip != NULL) scr_dgram_sockaddr_ip(&sa, shown, sizeof shown);
     snprintf(msg, sizeof msg, "send %s %s:%d", code, shown, (int)job->port);
-    /* A connected send names no address ("send ECONNREFUSED"): cut the
-     * message after the code (one format string keeps the unit's constant
-     * data unchanged). */
     if (ip == NULL) msg[5 + strlen(code)] = '\0';
     scr_dgram_update_read(s);
     scr_dgram_send_fail(job, msg, false);

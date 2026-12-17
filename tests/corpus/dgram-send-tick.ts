@@ -1,8 +1,3 @@
-// send() reports on the next tick, where Node reports it, and the queue behind
-// an implicit bind runs where Node runs it: a bound send queues its address
-// lookup on a plain tick, a send before the bind waits for 'listening', a
-// close made meanwhile runs behind both. The payload and the resolver a send
-// was given are read when the send runs, as Node reads them.
 import * as dgram from "node:dgram";
 import { MessageChannel } from "node:worker_threads";
 import * as net from "node:net";

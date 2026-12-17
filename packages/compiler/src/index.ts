@@ -214,6 +214,7 @@ import {
 import { clearResolveCaches } from "./frontend/resolve.js";
 import { loadFfiProfile, type FfiProfile } from "./ffi/ffi-manifest.js";
 import { carriesDebugSources, executableLinkFeatures } from "./backend/executable-features.js";
+import { jsonSourcesUnobservable, moduleHasJsonParse } from "./ir/json-sources.js";
 import { noLinkFeatures } from "./backend/native-link-info-core.js";
 import { sourceTextLoader } from "./backend/source-text-loader.js";
 import { youngNurseryRequested } from "./backend/young-nursery.js";
@@ -942,6 +943,7 @@ async function compileExecutableNative(
     ...(features.moduleCompileCache ? { moduleCompileCache: true } : {}),
     ...(features.sourceMap ? { sourceMap: true } : {}),
     ...(features.fnMemberProps ? { fnMemberProps: true } : {}),
+    ...(features.discardRecordSources ? { discardRecordSources: true } : {}),
     ...(features.fsBytesWrites ? { fsBytesWrites: true } : {}),
     ...(features.strdecDyn ? { strdecDyn: true } : {}),
     ...(features.processExtras ? { processExtras: true } : {}),
@@ -2775,6 +2777,9 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
     backend,
     mutableBuffers: features.mutableBuffers,
     fnMemberProps: features.fnMemberProps,
+    ...(moduleHasJsonParse(mod) && jsonSourcesUnobservable(mod)
+      ? { discardRecordSources: true }
+      : {}),
   };
   out.regex = features.regex;
   out.assert = features.assert;
@@ -2919,6 +2924,7 @@ async function compileLibraryNative(
   if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
+  if (features.discardRecordSources === true) archiveOptions.discardRecordSources = true;
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);
   else await compileExternalCLibrary(archiveOptions);
 }

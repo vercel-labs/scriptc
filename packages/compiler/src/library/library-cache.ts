@@ -64,6 +64,8 @@ interface EarlyLibraryCacheStamp {
 }
 
 export interface EarlyLibraryNativeFeatures {
+  /** The module cannot observe a kept record source: SCR_JSON_NO_KEPT_SOURCE. */
+  discardRecordSources?: boolean;
   backend: "llvm";
   dynInvoke: boolean;
   /** Buffer.prototype methods on checked-dynamic values (scr_bytes_dyn.c). */

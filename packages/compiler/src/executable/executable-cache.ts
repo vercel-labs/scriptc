@@ -85,6 +85,8 @@ export interface EarlyExecutableNativeFeatures {
   /** A function's inherited member shadowed by an own data property:
    * SCR_FN_MEMBER_PROPS. */
   fnMemberProps?: boolean;
+  /** The module cannot observe a kept record source: SCR_JSON_NO_KEPT_SOURCE. */
+  discardRecordSources?: boolean;
   fsBytesWrites?: boolean;
   strdecDyn?: boolean;
   processExtras?: boolean;

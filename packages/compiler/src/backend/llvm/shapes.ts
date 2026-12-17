@@ -89,6 +89,10 @@ export interface ShapeHost {
   /** The gate a lookup of a checked record's kept source tests
    * (alloc.ts RECORD_KEPT_GATE); RECORD_SOURCES_GATE when absent. */
   readonly recordSourcesGate?: string;
+  /** Whether the module can observe a kept record source at all
+   * (ir/json-sources.ts): false lets the emitter use source-free schemas,
+   * writers and conversion paths. */
+  sourcesUnobservable?: () => boolean;
   /** The counters of a build instrumented for the heap census (heap-census.ts). */
   readonly heapCensus?: HeapCensus | null;
   /** Chunk emitters only (emit-journal.ts): EmitJournal's allocated, built,

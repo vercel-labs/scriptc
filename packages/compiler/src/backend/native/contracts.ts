@@ -303,6 +303,10 @@ export interface CcOptions {
    * data property (`fn.call = f`; that build of scr_json.c and
    * scr_dyn_invoke.c). */
   fnMemberProps?: boolean;
+  /** SCR_JSON_NO_KEPT_SOURCE: the module cannot observe a kept record
+   * source, so scr_json.c's one-pass parse discards undeclared members
+   * instead of building a source view (that build of scr_json.c). */
+  discardRecordSources?: boolean;
   /** The BYTE-data spellings of the options write and
    * fs.promises.writeFile: compiles scr_fs_bytes_write.c. */
   fsBytesWrites?: boolean;
@@ -643,6 +647,9 @@ export interface LibArchiveOptions {
    * exported function that defines one of its own call/apply/bind members
    * runs the write the way the executable lane does. */
   fnMemberProps?: boolean;
+  /** See CcOptions.discardRecordSources: the archive's scr_json.c is the
+   * no-kept-source build, matching the program's fallback-free parse. */
+  discardRecordSources?: boolean;
   /** See CcOptions.declAdopt: a checked cast of a dynamic value adopts the
    * object instead of copying it, and the archive carries scr_decl_adopt.c. */
   declAdopt?: boolean;

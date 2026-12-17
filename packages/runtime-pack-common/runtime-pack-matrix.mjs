@@ -469,6 +469,11 @@ export function variantsFor(source) {
     // carries each define; the object model twins below double it in turn.
     // Every other program keeps the default object, byte for byte.
     withBuildColumn(variants, "fn-member-props", "fnMemberProps", "SCR_FN_MEMBER_PROPS");
+    // A program that cannot observe a kept record source links the build
+    // that compiles the kept-source view out of the one-pass parser (the
+    // compiler's jsonSourcesUnobservable). Every other program keeps the
+    // default object, byte for byte.
+    withBuildColumn(variants, "no-kept-source", "discardRecordSources", "SCR_JSON_NO_KEPT_SOURCE");
     // The JavaScript object model build (t262-da §J): every runtime feature
     // reached only from JavaScript-source facts — builtin intrinsics, array
     // attributes, BigInt views, handle property tables, buffer views —

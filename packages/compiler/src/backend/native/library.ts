@@ -158,6 +158,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     // A function's own call/apply/bind and the other inherited members a
     // data property shadows: the same build the executable lane compiles.
     ...(opts.fnMemberProps === true ? ["-DSCR_FN_MEMBER_PROPS"] : []),
+    ...(opts.discardRecordSources === true ? ["-DSCR_JSON_NO_KEPT_SOURCE"] : []),
     // assert.ifError's inspection table lives only in this build of
     // scr_inspect.c, which the initializer installs.
     ...(opts.assertIfErrorDyn === true ? ["-DSCR_ASSERT_INSPECT_OPS"] : []),

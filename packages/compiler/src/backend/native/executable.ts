@@ -725,6 +725,10 @@ const RUNTIME_DEFINES: readonly {
   // scr_dyn_invoke.c's own call/apply/bind dispatch: the source build must
   // name the builds runtime-pack-matrix.mjs selects.
   { define: "SCR_FN_MEMBER_PROPS", when: (opts) => opts.fnMemberProps },
+  // scr_json.c's no-kept-source build: the source build must name the build
+  // runtime-pack-matrix.mjs selects for the same fact, or the fallback-free
+  // parse helper would run against the kept-source layout.
+  { define: "SCR_JSON_NO_KEPT_SOURCE", when: (opts) => opts.discardRecordSources },
   // scr_child.c's spawnSync and exec/execFile-callback `cwd`/`input`/`shell`
   // entries.
   { define: "SCR_CHILD_CP_OPTIONS", when: (opts) => opts.childOptionExt },

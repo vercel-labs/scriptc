@@ -52,9 +52,7 @@ static ScrDyn *buf(size_t len) {
   return d;
 }
 
-/* A fixture file's bytes as a dyn string: the walks parse the certificate and
- * key before they dial or adopt, so the cases below need material that parses.
- * Answers NULL when the file does not open. */
+/* A fixture file's bytes as a dyn string, or NULL when it does not open. */
 static ScrDyn *fixture(const char *path, size_t cap, char *into) {
   FILE *f = fopen(path, "rb");
   if (f == NULL) return NULL;
@@ -144,14 +142,7 @@ static bool same_live(Live a, Live b) {
   return false;
 }
 
-/* options = { cert, session, ALPNProtocols } with no key: the walk retains
- * the certificate and the session and converts the ALPN list, then refuses
- * the empty protocol, so every one of them must be released on that exit,
- * and the moved callback with them. A certificate with no key is a client
- * identity the handshake simply sends nothing from (Node's own reading), so
- * it reaches the ALPN refusal instead of a certificate-pair one. The
- * counters count the option objects that are allocated here, not the ALPN
- * char list; ASan's leak check covers that one. */
+/* options = { cert, session, ALPNProtocols } with no key: the ALPN refusal releases every retained option and the moved callback. */
 static void empty_alpn_is_released(void) {
   Live base = live();
   for (int i = 0; i < 32; i++) {
@@ -168,12 +159,7 @@ static void empty_alpn_is_released(void) {
   }
 }
 
-/* options = { cert, key, session } with a port the dial refuses: the walk
- * retains the certificate, key and session and builds the client context from
- * them (Node builds it before it validates the port), then the dial's port
- * validation throws before any socket exists and takes the moved callback with
- * it. The exit must release the walk's own retains and the context, and must
- * not touch the callback a second time. */
+/* options = { cert, key, session } with a port the dial refuses: the walk's retains, the context it built and the moved callback are released once. */
 static void invalid_port_is_released(const char *cert_path, const char *key_path) {
   static char cert[8192], key[8192];
   ScrDyn *cert_dyn = fixture(cert_path, sizeof cert, cert);
@@ -196,12 +182,7 @@ static void invalid_port_is_released(const char *cert_path, const char *key_path
   scr_dyn_release(cert_dyn);
 }
 
-/* options = { socket: <unconnected net.Socket>, cert, key, crl, session,
- * ALPNProtocols, checkServerIdentity }: the wrap of a socket that cannot be
- * adopted fails after the context was built from the pair and the walk
- * retained the CRL and the identity verifier (and the certificate, key,
- * session and ALPN list), and all of them must be released, together with the
- * moved callback. */
+/* options = { socket, cert, key, crl, session, ALPNProtocols, checkServerIdentity }: a wrap that cannot adopt the socket releases every retained option and the callback. */
 static void socket_wrap_failure_is_released(const char *crl_path, const char *cert_path,
                                             const char *key_path) {
   static char crl[8192], cert[8192], key[8192];
@@ -281,12 +262,11 @@ static void create_server_failure_is_released(void) {
   }
 }
 
-static void encrypted_key_errors_are_caught(const char *encrypted_key_path, const char *cert_path) {
-  static char encrypted_key[8192], cert[8192];
+static void encrypted_key_errors_are_caught(const char *encrypted_key_path) {
+  static char encrypted_key[8192];
   ScrDyn *key_dyn = fixture(encrypted_key_path, sizeof encrypted_key, encrypted_key);
-  ScrDyn *cert_dyn = fixture(cert_path, sizeof cert, cert);
-  check(key_dyn != NULL && cert_dyn != NULL, "the encrypted key and certificate fixtures open");
-  if (key_dyn == NULL || cert_dyn == NULL) return;
+  check(key_dyn != NULL, "the encrypted key fixture opens");
+  if (key_dyn == NULL) return;
   static const struct {
     const char *passphrase, *code, *message;
   } cases[] = {
@@ -310,17 +290,6 @@ static void encrypted_key_errors_are_caught(const char *encrypted_key_path, cons
   }
   for (int k = 0; k < 4; k++) {
     ScrDyn *opts = scr_dyn_new_obj();
-    scr_dyn_obj_set(opts, "cert", 4, scr_dyn_retain(cert_dyn));
-    scr_dyn_obj_set(opts, "key", 3, scr_dyn_retain(key_dyn));
-    scr_dyn_obj_set(opts, "passphrase", 10, str("wrong-112"));
-    ScrNetServer *s = scr_tls_create_server_dyn(opts, NULL, NULL);
-    scr_dyn_release(opts);
-    check(s == NULL, "a server whose key does not decrypt answers no server");
-    check(take_error("ERR_OSSL_UNSUPPORTED", "unsupported"), "the server throws the key's decode error");
-    check(same_live(live(), base), "the server's decode error releases the key it retained");
-  }
-  for (int k = 0; k < 4; k++) {
-    ScrDyn *opts = scr_dyn_new_obj();
     scr_dyn_obj_set(opts, "key", 3, scr_dyn_retain(key_dyn));
     scr_dyn_obj_set(opts, "passphrase", 10, str("wrong-112"));
     ScrNetSocket *s = scr_tls_connect_dyn(70000, NULL, opts, scr_closure_new(NULL, 0));
@@ -329,7 +298,6 @@ static void encrypted_key_errors_are_caught(const char *encrypted_key_path, cons
     check(take_error("ERR_OSSL_UNSUPPORTED", "unsupported"), "the client throws the key's decode error");
     check(same_live(live(), base), "the client's decode error releases the key and the callback");
   }
-  scr_dyn_release(cert_dyn);
   scr_dyn_release(key_dyn);
 }
 
@@ -369,7 +337,7 @@ int main(int argc, char **argv) {
   socket_wrap_failure_is_released(argv[1], argv[2], argv[3]);
   secure_context_failure_is_released();
   create_server_failure_is_released();
-  encrypted_key_errors_are_caught(argv[4], argv[2]);
+  encrypted_key_errors_are_caught(argv[4]);
   printf("%ld/%ld cases passed\n", total - failed, total);
   return failed == 0 ? 0 : 1;
 }

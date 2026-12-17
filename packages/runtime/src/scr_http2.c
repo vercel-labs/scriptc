@@ -4772,8 +4772,29 @@ static bool scr_h2_fifo_wait_start(ScrH2Stream *st) {
 static void scr_h2_fifo_wait_cancel(ScrH2Stream *st) { (void)st; }
 #endif
 
-static bool scr_h2_file_pump(ScrH2Stream *st) {
-  if (st->file_fd < 0 || st->file_done) return true;
+static int scr_h2_file_nonblock(ScrH2Stream *st) {
+#if defined(_WIN32)
+  (void)st;
+  return -1;
+#else
+  if (!st->file_eof_mode || st->file_owns_fd) return -1;
+  int flags = fcntl(st->file_fd, F_GETFL);
+  if (flags < 0 || (flags & O_NONBLOCK) != 0) return -1;
+  if (fcntl(st->file_fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+  return flags;
+#endif
+}
+
+static void scr_h2_file_restore_flags(int fd, int flags) {
+#if defined(_WIN32)
+  (void)fd;
+  (void)flags;
+#else
+  if (fd >= 0 && flags >= 0) (void)fcntl(fd, F_SETFL, flags);
+#endif
+}
+
+static bool scr_h2_file_pump_pass(ScrH2Stream *st) {
   ScrH2Session *s = st->sess;
   size_t max_frame = s->peer_max_frame ? s->peer_max_frame : SCR_H2_DEFAULT_MAX_FRAME;
   while (st->file_remaining > 0 && !st->destroyed) {
@@ -4914,6 +4935,15 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
     st->want_end = true;
   }
   return true;
+}
+
+static bool scr_h2_file_pump(ScrH2Stream *st) {
+  if (st->file_fd < 0 || st->file_done) return true;
+  int fd = st->file_fd;
+  int flags = scr_h2_file_nonblock(st);
+  bool done = scr_h2_file_pump_pass(st);
+  scr_h2_file_restore_flags(fd, flags);
+  return done;
 }
 
 /* respondWithFile/respondWithFD open, stat and read on a turn of their
@@ -7114,9 +7144,9 @@ ScrNetServer *scr_http2_create_server_req_opts(ScrClosure *handler /*moves*/,
  * with no_application_protocol (Node's h2-only split); a no-ALPN client
  * tears down at establishment (Node parks it as 'unknownProtocol' and
  * destroys at the timeout — this surface destroys now). */
-static ScrNetServer *scr_h2_secure_server(const char *cert, size_t cert_len, const char *key,
-                                          size_t key_len, const ScrStr *passphrase,
-                                          bool enable_connect_protocol) {
+ScrNetServer *scr_http2_create_secure_server(const char *cert, size_t cert_len,
+                                               const char *key, size_t key_len,
+                                               bool enable_connect_protocol) {
   scr_http2_install();
   ScrNetServer *s = scr_net_create_server(NULL, NULL);
   ScrH2SrvCtx *ctx = calloc(1, sizeof *ctx);
@@ -7130,18 +7160,19 @@ static ScrNetServer *scr_h2_secure_server(const char *cert, size_t cert_len, con
   scr_net_server_set_proto_close(s, &scr_h2_srv_close_sessions);
   /* the TLS wrap owns the ctx reference (+1 moved in) and dispatches
    * established h2 connections back into scr_h2_on_connection */
-  if (!scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, passphrase, &scr_h2_on_connection,
-                              ctx, &scr_h2_srv_ctx_free_v, NULL, NULL)) {
+  if (!scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, &scr_h2_on_connection, ctx,
+                              &scr_h2_srv_ctx_free_v, NULL, NULL)) {
     scr_net_server_release(s);
     return NULL;
   }
   return s;
 }
 
-static ScrNetServer *scr_h2_secure_server_allow_http1(
-    const char *cert, size_t cert_len, const char *key, size_t key_len, const ScrStr *passphrase,
+ScrNetServer *scr_http2_create_secure_server_allow_http1(
+    const char *cert, size_t cert_len, const char *key, size_t key_len,
     ScrClosure *handler /*moves, nullable*/, ScrHttpReqFn fn,
-    ScrClosure *sni_cb /*moves, nullable*/, void *sni_answer_fn, bool enable_connect_protocol) {
+    ScrClosure *sni_cb /*moves, nullable*/, void *sni_answer_fn,
+    bool enable_connect_protocol) {
   scr_http2_install();
   ScrNetServer *s = scr_http_create_server(NULL, NULL);
   void *http1_ctx = scr_net_server_get_http_ctx(s);
@@ -7156,27 +7187,12 @@ static ScrNetServer *scr_h2_secure_server_allow_http1(
   scr_net_server_set_proto_settle(s, &scr_h2_srv_ctx_settle);
   scr_net_server_set_proto_close(s, &scr_h2_srv_close_sessions);
   if (handler != NULL) scr_h2_request_hook(ctx, handler, (void *)fn, false);
-  if (!scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, passphrase, &scr_h2_on_connection,
-                              ctx, &scr_h2_srv_ctx_free_v, sni_cb, sni_answer_fn)) {
+  if (!scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, &scr_h2_on_connection, ctx,
+                              &scr_h2_srv_ctx_free_v, sni_cb, sni_answer_fn)) {
     scr_net_server_release(s);
     return NULL;
   }
   return s;
-}
-
-ScrNetServer *scr_http2_create_secure_server(const char *cert, size_t cert_len,
-                                               const char *key, size_t key_len,
-                                               bool enable_connect_protocol) {
-  return scr_h2_secure_server(cert, cert_len, key, key_len, NULL, enable_connect_protocol);
-}
-
-ScrNetServer *scr_http2_create_secure_server_allow_http1(
-    const char *cert, size_t cert_len, const char *key, size_t key_len,
-    ScrClosure *handler /*moves, nullable*/, ScrHttpReqFn fn,
-    ScrClosure *sni_cb /*moves, nullable*/, void *sni_answer_fn,
-    bool enable_connect_protocol) {
-  return scr_h2_secure_server_allow_http1(cert, cert_len, key, key_len, NULL, handler, fn, sni_cb,
-                                          sni_answer_fn, enable_connect_protocol);
 }
 
 /* The h2 ctx behind a net server handle; NULL when the server is not an
@@ -7190,12 +7206,13 @@ static ScrH2SrvCtx *scr_h2_server_ctx(ScrNetServer *s) {
 /* createSecureServer(options, handler): the eager COMPAT handler is the
  * first 'request' listener over the ALPN=h2 server — the
  * create_server_req route, secured. */
-static ScrNetServer *scr_h2_secure_server_req(const char *cert, size_t cert_len, const char *key,
-                                              size_t key_len, const ScrStr *passphrase,
-                                              ScrClosure *handler /*moves, nullable*/,
-                                              ScrHttpReqFn fn, bool enable_connect_protocol) {
-  ScrNetServer *s = scr_h2_secure_server(cert, cert_len, key, key_len, passphrase,
-                                         enable_connect_protocol);
+ScrNetServer *scr_http2_create_secure_server_req(const char *cert, size_t cert_len,
+                                                   const char *key, size_t key_len,
+                                                   ScrClosure *handler /*moves, nullable*/,
+                                                   ScrHttpReqFn fn,
+                                                   bool enable_connect_protocol) {
+  ScrNetServer *s = scr_http2_create_secure_server(cert, cert_len, key, key_len,
+                                                    enable_connect_protocol);
   if (s == NULL) {
     scr_closure_release(handler);
     return NULL;
@@ -7210,15 +7227,6 @@ static ScrNetServer *scr_h2_secure_server_req(const char *cert, size_t cert_len,
     }
   }
   return s;
-}
-
-ScrNetServer *scr_http2_create_secure_server_req(const char *cert, size_t cert_len,
-                                                   const char *key, size_t key_len,
-                                                   ScrClosure *handler /*moves, nullable*/,
-                                                   ScrHttpReqFn fn,
-                                                   bool enable_connect_protocol) {
-  return scr_h2_secure_server_req(cert, cert_len, key, key_len, NULL, handler, fn,
-                                  enable_connect_protocol);
 }
 
 /* createSecureServer with a RUNTIME options record (the divergence-66
@@ -7240,8 +7248,7 @@ ScrNetServer *scr_http2_create_secure_server_dyn(const ScrDyn *opts /*borrowed*/
     }
   }
   ScrBytes *cert, *key;
-  ScrStr *pass = NULL;
-  if (!scr_tls_srv_opts_walk(opts, "http2.createSecureServer", &cert, &key, &pass)) {
+  if (!scr_tls_srv_opts_walk(opts, "http2.createSecureServer", &cert, &key, NULL)) {
     scr_closure_release(handler);
     return NULL;
   }
@@ -7249,12 +7256,12 @@ ScrNetServer *scr_http2_create_secure_server_dyn(const ScrDyn *opts /*borrowed*/
    * endpoint) — the same build the literal options take. An HTTP/1.1-only
    * server would refuse the h2 clients Node accepts. */
   ScrNetServer *s = allow_http1
-      ? scr_h2_secure_server_allow_http1((const char *)cert->data, cert->len,
-                                         (const char *)key->data, key->len, pass, handler, fn, NULL,
-                                         NULL, false)
-      : scr_h2_secure_server_req((const char *)cert->data, cert->len, (const char *)key->data,
-                                 key->len, pass, handler, fn, false);
-  scr_str_release(pass);
+      ? scr_http2_create_secure_server_allow_http1(
+            (const char *)cert->data, cert->len, (const char *)key->data, key->len, handler, fn,
+            NULL, NULL, false)
+      : scr_http2_create_secure_server_req((const char *)cert->data, cert->len,
+                                            (const char *)key->data, key->len, handler, fn,
+                                            false);
   scr_bytes_release(cert);
   scr_bytes_release(key);
   return s;

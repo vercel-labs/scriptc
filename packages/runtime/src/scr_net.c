@@ -4181,7 +4181,6 @@ static bool scr_net_dyn_truthy(const ScrDyn *v) {
  * a caller-supplied lookup at run time) end in the compiler-rendered fence
  * after their validation, never in a silent drop. */
 
-/* isPipeName: a string that is not a number names a Unix socket path. */
 bool scr_net_dyn_pipe_name(const ScrDyn *v) {
   if (v == NULL || v->kind != SCR_DYN_STR) return false;
   double n = scr_string_to_number(v->v.str);

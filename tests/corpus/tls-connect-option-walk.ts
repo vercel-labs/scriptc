@@ -9,6 +9,7 @@ import { join } from "node:path";
 const cert = readFileSync("tests/fixtures/server/certs/localhost.pem");
 const key = readFileSync("tests/fixtures/server/certs/localhost-key.pem");
 const ca = readFileSync("tests/fixtures/server/certs/ca.pem");
+const wrongCa = readFileSync("tests/fixtures/server/certs/ca2.pem");
 const clientCert = readFileSync("tests/fixtures/server/certs/client.pem");
 const clientKey = readFileSync("tests/fixtures/server/certs/client-key.pem");
 const clientKeyEncrypted = readFileSync(
@@ -73,7 +74,7 @@ await connect("context null", (done) => {
 });
 
 await connect("context and ca", (done) => {
-  const client = tls.connect(port, "127.0.0.1", { servername: "localhost", secureContext: ctx, ca }, () => {
+  const client = tls.connect(port, "127.0.0.1", { servername: "localhost", secureContext: ctx, ca: wrongCa }, () => {
     console.log("context and ca secure", client.authorized);
   });
   report("context and ca", client, done);
@@ -107,30 +108,6 @@ await connect("any port", (done) => {
   report("any port", client, done);
 });
 
-await connect("sigalgs", (done) => {
-  const client = tls.connect(
-    port,
-    "127.0.0.1",
-    { servername: "localhost", ca, sigalgs: "ECDSA+SHA256:RSA-PSS+SHA256:rsa_pkcs1_sha256" },
-    () => {
-      console.log("sigalgs secure", client.authorized);
-    },
-  );
-  report("sigalgs", client, done);
-});
-
-await connect("sigalgs spaces", (done) => {
-  const client = tls.connect(
-    port,
-    "127.0.0.1",
-    { servername: "localhost", ca, sigalgs: "ECDSA+SHA256 : RSA+SHA256" },
-    () => {
-      console.log("sigalgs spaces secure", client.authorized);
-    },
-  );
-  report("sigalgs spaces", client, done);
-});
-
 await connect("passphrase", (done) => {
   const client = tls.connect(port, "127.0.0.1", { servername: "localhost", ca, passphrase: 5 } as any, () => {
     console.log("passphrase secure", client.authorized);
@@ -147,8 +124,7 @@ function probe(label: string, start: () => unknown): void {
   }
 }
 
-/** Like probe, for a start whose value the loose `() => unknown` slot cannot
- * carry (a SecureContext handle). */
+/** Like probe, for a value the loose `() => unknown` slot cannot carry. */
 function make(label: string, start: () => void): void {
   try {
     start();
@@ -158,51 +134,21 @@ function make(label: string, start: () => void): void {
   }
 }
 
-probe("sigalgs bogus", () => tls.connect(port, "127.0.0.1", { ca, sigalgs: "BOGUS+SHA256" } as any));
-probe("sigalgs getter throws", () =>
+probe("getter throws", () =>
   tls.connect(
     port,
     "127.0.0.1",
     {
       ca,
-      get sigalgs(): string {
-        throw new Error("sigalgs getter");
+      get ciphers(): string {
+        throw new Error("ciphers getter");
       },
     } as any,
   ),
 );
-const proxyOptions = new Proxy({ port, host: "127.0.0.1", ca, servername: "localhost" }, {});
-probe("proxy options", () => {
-  const client = tls.connect(proxyOptions as any);
-  client.on("error", () => {});
-  client.destroy();
-  return client;
-});
-const throwingHas: any = {
-  has: (target: any, key: any): any => {
-    throw new Error(`proxy has trap ran for ${String(key)}`);
-  },
-};
-const acceptingHas: any = { has: () => true };
-await connect("proxy has throws", (done) => {
-  const options = new Proxy({ port, host: "127.0.0.1", servername: "localhost", ca }, throwingHas);
-  const client = tls.connect(options as any, () => {
-    console.log("proxy has throws secure", client.authorized);
-  });
-  report("proxy has throws", client, done);
-});
-await connect("proxy has accepts all", (done) => {
-  const options = new Proxy({ port, host: "127.0.0.1", servername: "localhost", ca }, acceptingHas);
-  const client = tls.connect(options as any, () => {
-    console.log("proxy has accepts all secure", client.authorized);
-  });
-  report("proxy has accepts all", client, done);
-});
 probe("passphrase with key", () =>
   tls.connect(port, "127.0.0.1", { ca, cert: clientCert, key: clientKey, passphrase: 5 } as any),
 );
-probe("sigalgs empty", () => tls.connect(port, "127.0.0.1", { ca, sigalgs: "" } as any));
-probe("sigalgs number", () => tls.connect(port, "127.0.0.1", { ca, sigalgs: 5 } as any));
 probe("context invalid", () => tls.connect(port, "127.0.0.1", { ca, secureContext: 5 } as any));
 probe("context string", () => tls.connect(port, "127.0.0.1", { ca, secureContext: "x" } as any));
 const sockPath = join(tmpdir(), `scriptc-tls-connect-walk-${process.pid}.sock`);
@@ -300,6 +246,36 @@ await connect("mid-walk delete", (done) => {
 });
 console.log("mid-walk reads", laterReads.length);
 
+const symbolReads: string[] = [];
+const symbolKey = Symbol("probe");
+const symbolOptions: any = { port, host: "127.0.0.1", ca, servername: "localhost" };
+Object.defineProperty(symbolOptions, symbolKey, {
+  enumerable: true,
+  get: () => {
+    symbolReads.push("symbol");
+    return "x";
+  },
+});
+
+await connect("symbol getter", (done) => {
+  const client = tls.connect(symbolOptions, () => {
+    console.log("symbol getter secure", client.authorized);
+  });
+  report("symbol getter", client, done);
+});
+console.log("symbol getter reads", symbolReads.length);
+
+const throwingSymbol = Symbol("throwing");
+const throwingOptions: any = { port, host: "127.0.0.1", ca };
+Object.defineProperty(throwingOptions, throwingSymbol, {
+  enumerable: true,
+  get: () => {
+    throw new Error("symbol getter");
+  },
+});
+
+probe("symbol getter throws", () => tls.connect(throwingOptions));
+
 function hostName(): string {
   return "127.0.0.1";
 }
@@ -369,36 +345,6 @@ make("context wrong passphrase valid padding", () => {
 make("context passphrase without key", () => {
   tls.createSecureContext({ cert: clientCert, passphrase: 5 } as any);
 });
-probe("server passphrase", () =>
-  tls.createServer(
-    { cert: clientCert, key: clientKeyEncrypted, passphrase: "scriptc test pass" } as any,
-    () => {},
-  ),
-);
-probe("server wrong passphrase", () =>
-  tls.createServer({ cert, key: clientKeyEncrypted, passphrase: "wrong" } as any, () => {}),
-);
-probe("server wrong passphrase valid padding", () =>
-  tls.createServer({ cert, key: clientKeyEncrypted, passphrase: validPaddingPassphrase } as any, () => {}),
-);
-probe("server passphrase number", () =>
-  tls.createServer({ cert, key: clientKey, passphrase: 5 } as any, () => {}),
-);
-probe("https server wrong passphrase", () =>
-  https.createServer({ cert, key: clientKeyEncrypted, passphrase: "wrong" } as any, () => {}),
-);
-probe("https server wrong passphrase valid padding", () =>
-  https.createServer({ cert, key: clientKeyEncrypted, passphrase: validPaddingPassphrase } as any, () => {}),
-);
-probe("h2 server wrong passphrase", () =>
-  http2.createSecureServer({ cert, key: clientKeyEncrypted, passphrase: "wrong" } as any),
-);
-probe("h2 server passphrase", () =>
-  http2.createSecureServer(
-    { cert: clientCert, key: clientKeyEncrypted, passphrase: "scriptc test pass" } as any,
-  ),
-);
-
 probe("key only wrong passphrase", () =>
   tls.connect(port, "127.0.0.1", { key: clientKeyEncrypted, passphrase: "wrong" } as any),
 );

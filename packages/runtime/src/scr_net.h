@@ -419,8 +419,7 @@ ScrNetSocket *scr_net_connect_lookup_dyn(double port, ScrStr *host /*borrowed*/,
 /* A client socket for the Unix socket at `path`, dialed now or (deferred)
  * by scr_net_sock_dial_start. A failure is the deferred 'error'. */
 ScrNetSocket *scr_net_connect_path(ScrStr *path /*borrowed*/, bool deferred); /* +1 */
-/* Node's isPipeName: a string that does not read as a number names a Unix
- * socket path. */
+/* Node's isPipeName: a string that does not read as a number names a Unix socket path. */
 bool scr_net_dyn_pipe_name(const ScrDyn *v);
 /* net.connect(path[, cb]) and connect({ path }): with `pipe_name_rule`, a
  * numeric string is a localhost port, as in Node. */

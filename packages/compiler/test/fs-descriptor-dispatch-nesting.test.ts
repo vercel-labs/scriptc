@@ -86,7 +86,9 @@ test("a literal options record lowers once, for a descriptor and a path", async 
 fs.writeFileSync(id(-1), "x", { flag: (console.log("d"), "w"), mode: 0o600 });
 `);
   const [descriptor] = calls(module, "fs.writeFdOptionsDyn");
-  expect((descriptor!["args"] as Rec[])[2]!["kind"]).toBe("varRef");
+  const stagedArg = (descriptor!["args"] as Rec[])[2]!;
+  expect(stagedArg["kind"]).toBe("dynFrom");
+  expect((stagedArg["value"] as Rec)["kind"]).toBe("varRef");
   expect(logs(module)).toBe(2);
   expect(calls(module, "fs.writeFileFlagsSync")).toHaveLength(2);
 }, 120_000);

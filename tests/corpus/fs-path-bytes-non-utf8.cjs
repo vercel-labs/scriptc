@@ -1,5 +1,3 @@
-// A path given as bytes reaches the system as it is, so a name that is not
-// UTF-8 text names the same file Node.js names, and errors render it lossily.
 const fs = require("fs");
 const id = (v) => v;
 function shape(label, fn) {

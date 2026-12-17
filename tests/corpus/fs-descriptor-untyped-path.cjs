@@ -1,5 +1,3 @@
-// readFileSync, writeFileSync and appendFileSync with a file descriptor passed
-// through an untyped value: Node asks isFd first, so the value decides at run time.
 const fs = require("fs");
 const id = (v) => v;
 function shape(label, fn) {
@@ -19,6 +17,8 @@ const file = "t17-fd-" + process.pid + ".bin";
 fs.writeFileSync(file, "abcdef");
 let fd = fs.openSync(file, "r");
 shape("read bytes", () => fs.readFileSync(id(fd)).length);
+fs.closeSync(fd);
+fd = fs.openSync(file, "r");
 shape("read utf8", () => fs.readFileSync(id(fd), "utf8"));
 shape("read at end", () => fs.readFileSync(id(fd), "utf8"));
 fs.closeSync(fd);

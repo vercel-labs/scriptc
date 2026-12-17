@@ -22,7 +22,7 @@ writeFileSync(
     format: "scriptc-ir",
     formatVersion: 1,
     irVersion: 17,
-    runtimeAbi: { min: 54, max: 54 },
+    runtimeAbi: { min: 55, max: 55 },
     capabilities: ["core-static"],
     module: {
       irVersion: 17,

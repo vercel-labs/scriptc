@@ -142,6 +142,16 @@ function validateNativeIntLiteral(
     err(`malformed ${kind} literal spelling ${JSON.stringify(spelling)}`, loc);
     return;
   }
+  /* The grammar admits any number of digits, and BigInt reads a decimal of
+   * any length: the self-hosted compiler's parse is quadratic in the digit
+   * count, so a spelling longer than the kind's widest value is refused by its
+   * length first. 19 digits hold every i64 and 20 every u64 (10^19 exceeds
+   * 2^63, 10^20 exceeds 2^64), so a longer spelling cannot be in range. */
+  const digits = spelling.length - (spelling.charCodeAt(0) === 0x2d ? 1 : 0);
+  if (digits > (kind === "i64" ? 19 : 20)) {
+    err(`${kind} literal with ${digits} decimal digits is out of range`, loc);
+    return;
+  }
   const exact = BigInt(spelling);
   const low = kind === "i64" ? -(2n ** 63n) : 0n;
   const high = kind === "i64" ? 2n ** 63n - 1n : 2n ** 64n - 1n;

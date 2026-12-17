@@ -723,6 +723,27 @@ test("out-of-range, malformed and mixed-kind native integers are refused", () =>
   expect(range.diagnostics.some((d) => d.message.includes("out of range"))).toBe(true);
 });
 
+test("a very long literal is refused by its digit count before any parse", () => {
+  // BigInt reads a decimal of any length, and the self-hosted compiler's parse
+  // is quadratic in the digits, so the validator counts them first: a hostile
+  // module neither spends the build's time nor gets the whole spelling echoed
+  // back in a diagnostic.
+  const spelling = "9".repeat(200_000);
+  const started = performance.now();
+  const result = validateExternalEnvelope(
+    envelope(intModule(intLit(spelling, "u64")), ["core-static", "ints"]),
+  );
+  const elapsed = performance.now() - started;
+  expect(result.ok).toBe(false);
+  const rejected = result.diagnostics.find((d) => d.message.includes("out of range"));
+  expect(rejected).toBeDefined();
+  expect(rejected!.message).toContain("200000");
+  expect(rejected!.message.length).toBeLessThan(200);
+  // Node's own decimal parse is not the compiler's, so this bound only catches
+  // a return to parsing whole spellings; the message assertions pin the gate.
+  expect(elapsed).toBeLessThan(2000);
+});
+
 test("int conversions need the capability too", () => {
   const module = intModule({
     kind: "libCall",

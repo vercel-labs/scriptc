@@ -682,7 +682,8 @@ function programNamesUrlPattern(lowerer: Lowerer): boolean {
           stdlibGlobalNameOf(lowerer, node) === "URLPattern") ||
         (ts.isPropertyAccessExpression(node) &&
           node.name.text === "URLPattern" &&
-          stdlibGlobalNameOf(lowerer, node) === "URLPattern")
+          stdlibGlobalNameOf(lowerer, node) === "URLPattern") ||
+        (ts.isStringLiteralLike(node) && node.text === "URLPattern")
       ) {
         found = true;
         return "stop";

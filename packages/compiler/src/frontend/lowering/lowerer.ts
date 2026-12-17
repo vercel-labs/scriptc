@@ -3659,7 +3659,7 @@ export function jsFuncNameOf(
 /** The storage of a global whose binding type widened. A lexical binding's
  * TDZ guard needs pointer, record or checked-value storage, so a guarded
  * function binding that may now hold undefined is a checked value. */
-function tdzStorage(global: IrGlobal, type: IrType): IrType {
+export function tdzStorage(global: IrGlobal, type: IrType): IrType {
   return global.tdz && type.kind !== "record" && type.kind !== "func" && type.kind !== "dyn"
     ? DYN
     : type;

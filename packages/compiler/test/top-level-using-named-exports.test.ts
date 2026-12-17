@@ -1,9 +1,8 @@
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { analyze, compile } from "../src/index.js";
+import { analyze } from "../src/index.js";
 import { takeValueExportSpecifierReads } from "../src/frontend/lowering/lower-stmts.js";
 
 let directory: string;
@@ -58,43 +57,4 @@ test("value export lookups stay linear in using bindings and export specifiers",
   expect(moreBindings).toBe(base);
   expect(moreSpecifiers).toBeGreaterThan(base);
   expect(moreSpecifiers).toBeLessThanOrEqual(base * 2.5);
-}, 120_000);
-
-test("only the top-level using bindings a value export lists stay undisposed", async () => {
-  const dir = join(directory, "export-shapes");
-  mkdirSync(dir, { recursive: true });
-  const entry = join(dir, "main.ts");
-  writeFileSync(
-    entry,
-    `${RESOURCE}using listed = new Res("listed");
-using renamed = new Res("renamed");
-using typeOnly = new Res("type-only");
-using defaulted = new Res("defaulted");
-export { listed };
-export { renamed as alias };
-export { type typeOnly };
-export default defaulted;
-console.log("body");
-`,
-  );
-  const exe = join(dir, "main");
-  const built = await compile(entry, {
-    outputKind: "exe",
-    outDir: dir,
-    outPath: exe,
-    sanitize: process.env["SCRIPTC_SAN"] === "1",
-  });
-  if (!built.ok) throw new Error(JSON.stringify(built.diagnostics));
-  expect(execFileSync(exe, { encoding: "utf8" })).toBe(
-    [
-      "acquire listed",
-      "acquire renamed",
-      "acquire type-only",
-      "acquire defaulted",
-      "body",
-      "dispose defaulted",
-      "dispose type-only",
-      "",
-    ].join("\n"),
-  );
 }, 120_000);

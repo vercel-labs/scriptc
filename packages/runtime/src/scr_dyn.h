@@ -1399,6 +1399,7 @@ bool scr_dyn_using_sync_fallback(const ScrDyn *method);
 ScrDyn *scr_disposable_stack_new(void);
 bool scr_disposable_stack_is(const ScrDyn *value);
 bool scr_disposable_stack_use(const ScrDyn *stack, const ScrDyn *value);
+bool scr_disposable_callable(const ScrDyn *value);
 bool scr_disposable_stack_use_callback(const ScrDyn *stack, const ScrDyn *value, const ScrDyn *dispose);
 bool scr_disposable_stack_adopt(const ScrDyn *stack, const ScrDyn *value, const ScrDyn *on_dispose);
 /* AsyncDisposableStack (scr_async_disposable.c). scr_async_disposable_stack_new

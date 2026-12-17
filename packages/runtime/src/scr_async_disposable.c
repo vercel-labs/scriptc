@@ -104,19 +104,19 @@ bool scr_async_disposable_stack_is(const ScrDyn *value) { return scr_ads_of(valu
 /* The receiver of AsyncDisposableStack.prototype.<name>, or NULL with Node's
  * TypeError (an incompatible receiver) or ReferenceError (a disposed stack,
  * when `live` is required) pending. */
-static ScrAdsStack *scr_ads_receiver(const ScrDyn *self, const char *name, bool getter, bool live) {
+static ScrAdsStack *scr_ads_receiver(const ScrDyn *self, const char *name) {
   ScrAdsStack *s = scr_ads_of(self);
   ScrJsonBuf message;
   if (!s) {
     scr_jb_init(&message);
-    scr_jb_puts(&message, getter ? "Method get AsyncDisposableStack.prototype." : "Method AsyncDisposableStack.prototype.");
+    scr_jb_puts(&message, "Method AsyncDisposableStack.prototype.");
     scr_jb_puts(&message, name);
     scr_jb_puts(&message, " called on incompatible receiver ");
     scr_ds_put_value(&message, self);
     scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
     return NULL;
   }
-  if (live && s->disposed) {
+  if (s->disposed) {
     scr_jb_init(&message);
     scr_jb_puts(&message, "Cannot call AsyncDisposableStack.prototype.");
     scr_jb_puts(&message, name);
@@ -127,21 +127,8 @@ static ScrAdsStack *scr_ads_receiver(const ScrDyn *self, const char *name, bool 
   return s;
 }
 
-static bool scr_ads_callable(const ScrDyn *value) {
-  ScrStr *type = scr_dyn_typeof(value);
-  bool callable = type->len == 8 && !memcmp(type->data, "function", 8);
-  scr_str_release(type);
-  if (callable) return true;
-  ScrJsonBuf message;
-  scr_jb_init(&message);
-  scr_ds_put_value(&message, value);
-  scr_jb_puts(&message, " is not a function");
-  scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
-  return false;
-}
-
 bool scr_async_disposable_stack_use(const ScrDyn *stack, const ScrDyn *value) {
-  ScrAdsStack *s = scr_ads_receiver(stack, "use", false, true);
+  ScrAdsStack *s = scr_ads_receiver(stack, "use");
   if (!s) return false;
   if (value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_UNDEF) return true;
   ScrDyn *method = scr_dyn_using_method(value, true);
@@ -152,7 +139,7 @@ bool scr_async_disposable_stack_use(const ScrDyn *stack, const ScrDyn *value) {
 
 static bool scr_ads_use_callback(const ScrDyn *stack, const ScrDyn *value,
                                  const ScrDyn *dispose, unsigned kind) {
-  ScrAdsStack *s = scr_ads_receiver(stack, "use", false, true);
+  ScrAdsStack *s = scr_ads_receiver(stack, "use");
   if (!s) return false;
   scr_ads_push(s, scr_dyn_retain((ScrDyn *)value), scr_dyn_retain((ScrDyn *)dispose), kind);
   return true;
@@ -170,15 +157,15 @@ bool scr_async_disposable_stack_use_fallback(const ScrDyn *stack, const ScrDyn *
 
 bool scr_async_disposable_stack_adopt(const ScrDyn *stack, const ScrDyn *value,
                                       const ScrDyn *on_dispose) {
-  ScrAdsStack *s = scr_ads_receiver(stack, "adopt", false, true);
-  if (!s || !scr_ads_callable(on_dispose)) return false;
+  ScrAdsStack *s = scr_ads_receiver(stack, "adopt");
+  if (!s || !scr_disposable_callable(on_dispose)) return false;
   scr_ads_push(s, scr_dyn_retain((ScrDyn *)value), scr_dyn_retain((ScrDyn *)on_dispose), SCR_ADS_ADOPT);
   return true;
 }
 
 static bool scr_ads_defer(const ScrDyn *stack, const ScrDyn *on_dispose) {
-  ScrAdsStack *s = scr_ads_receiver(stack, "defer", false, true);
-  if (!s || !scr_ads_callable(on_dispose)) return false;
+  ScrAdsStack *s = scr_ads_receiver(stack, "defer");
+  if (!s || !scr_disposable_callable(on_dispose)) return false;
   scr_ads_push(s, NULL, scr_dyn_retain((ScrDyn *)on_dispose), SCR_ADS_DEFER);
   return true;
 }
@@ -335,7 +322,6 @@ static const uint32_t scr_ads_method_lengths[] = {1, 2, 1, 0, 0};
 enum { SCR_ADS_M_USE, SCR_ADS_M_ADOPT, SCR_ADS_M_DEFER, SCR_ADS_M_MOVE, SCR_ADS_M_DISPOSE_ASYNC };
 
 static ScrAdsStack *scr_ads_alloc(void);
-static ScrDyn *scr_ads_box(ScrAdsStack *s);
 
 static ScrDyn *scr_ads_method_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
   unsigned index = (unsigned)scr_box_get_f64(clo->caps[0]);
@@ -354,7 +340,7 @@ static ScrDyn *scr_ads_method_call(ScrClosure *clo, ScrDyn *const *args, size_t 
     if (scr_ads_defer(self, arg0)) out = scr_dyn_retain(scr_dyn_undefined());
     break;
   case SCR_ADS_M_MOVE: {
-    ScrAdsStack *s = scr_ads_receiver(self, "move", false, true);
+    ScrAdsStack *s = scr_ads_receiver(self, "move");
     if (!s) break;
     ScrAdsStack *moved = scr_ads_alloc();
     moved->items = s->items;

@@ -756,7 +756,7 @@ static ScrDisposableStack *scr_ds_receiver(const ScrDyn *self, const char *name,
   return s;
 }
 
-static bool scr_ds_callable(const ScrDyn *value) {
+bool scr_disposable_callable(const ScrDyn *value) {
   if (scr_using_typeof_is(value, "function", 8)) return true;
   ScrJsonBuf message;
   scr_jb_init(&message);
@@ -785,14 +785,14 @@ bool scr_disposable_stack_use_callback(const ScrDyn *stack, const ScrDyn *value,
 
 bool scr_disposable_stack_adopt(const ScrDyn *stack, const ScrDyn *value, const ScrDyn *on_dispose) {
   ScrDisposableStack *s = scr_ds_receiver(stack, "adopt", false, true);
-  if (!s || !scr_ds_callable(on_dispose)) return false;
+  if (!s || !scr_disposable_callable(on_dispose)) return false;
   scr_ds_push(s, scr_dyn_retain((ScrDyn *)value), scr_dyn_retain((ScrDyn *)on_dispose), SCR_DS_ADOPT);
   return true;
 }
 
 static bool scr_disposable_stack_defer(const ScrDyn *stack, const ScrDyn *on_dispose) {
   ScrDisposableStack *s = scr_ds_receiver(stack, "defer", false, true);
-  if (!s || !scr_ds_callable(on_dispose)) return false;
+  if (!s || !scr_disposable_callable(on_dispose)) return false;
   scr_ds_push(s, NULL, scr_dyn_retain((ScrDyn *)on_dispose), SCR_DS_DEFER);
   return true;
 }

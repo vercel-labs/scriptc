@@ -240,6 +240,12 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p2c utf8[3] units=3 fffd fffd 0041");
       expect(text).toContain("p2c utf8[4] units=3 fffd fffd 0041");
       expect(text).toContain("p2c utf8[5] units=3 fffd fffd 0041");
+      // PR 8: async contexts, callback scopes, async work, and threadsafe functions.
+      expect(text).toContain("p8 make_cb val=11");
+      expect(text).toContain("p8 tsfn_ctx match=1");
+      expect(text).toContain("p8 tsfn_js ctx=9 val=77");
+      expect(text).toContain("p8 work status=0 out=42");
+      expect(text).toContain("p8 tsfn_fin");
     }
   });
 

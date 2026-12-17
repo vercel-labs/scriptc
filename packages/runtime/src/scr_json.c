@@ -2334,6 +2334,7 @@ static bool scr_dyn_in_on_primitive(const ScrDyn *v, const ScrStr *key);
 /* Pooled dyn nodes report their disposal to weak collections only: they
  * are never the native records the kept-source table is keyed by. */
 static SCR_TL bool scr_weak_observing;
+SCR_TL void (*scr_napi_dispose_hook)(void *obj) = NULL;
 static void scr_weak_disposed(void *key);
 /* One bit per observed address, shared by every client of the dispose hook
  * (weak keys, kept record sources, record links): a client sets the bit when
@@ -2400,10 +2401,14 @@ static inline void scr_dispose_note(const void *obj) {
 static inline void scr_dispose_filter_emptied(void) {
   if (scr_dispose_filter.noted < SCR_DISPOSE_FILTER_STALE) return;
   if (scr_weak_keys_used || scr_record_source_count || scr_record_link_count ||
-      scr_instance_proto_count || scr_deleted_key_count)
+      scr_instance_proto_count || scr_deleted_key_count || scr_napi_dispose_hook != NULL)
     return;
   memset(scr_dispose_filter.bits, 0, sizeof scr_dispose_filter.bits);
   scr_dispose_filter.noted = 0;
+}
+void scr_napi_observe_disposal(const void *obj) {
+  scr_weak_observing = true;
+  scr_dispose_note(obj);
 }
 static inline void scr_dyn_weak_dispose(ScrDyn *d) {
   if (scr_weak_maybe_key(d)) scr_weak_disposed(d);
@@ -29279,6 +29284,7 @@ static void scr_weak_map_gcfree(void *ptr) {
 }
 
 static void scr_weak_disposed(void *key) {
+  if (scr_napi_dispose_hook) scr_napi_dispose_hook(key);
   for (;;) {
     ScrWeakKeySlot *slot = scr_weak_key_slot(key);
     if (!slot) return;

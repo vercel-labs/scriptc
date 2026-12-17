@@ -300,6 +300,7 @@ typedef enum {
  * moved every tag added since the one before it into the pinned list at the
  * values it had, so this one starts at 137. */
 #define SCR_DYNH_NEW_TAGS(Y) \
+  Y(NAPI_EXTERNAL) /* napi_create_external (scr_napi.c) */ \
   Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */
 
 /* Values below the largest pinned one that no tag holds, each with the
@@ -2565,6 +2566,8 @@ bool scr_uncloneable_marked(const ScrDyn *value);
 extern SCR_TL size_t scr_uncloneable_count;
 /* An %Error as the boundary's dyn shape ({name, message[, code]}).
  * Borrows; +1. */
+extern SCR_TL void (*scr_napi_dispose_hook)(void *obj);
+void scr_napi_observe_disposal(const void *obj);
 ScrDyn *scr_dyn_from_error(const ScrError *e);
 /* The Error a dynamic error box was built from (+1), or NULL. */
 ScrError *scr_dyn_error_value(const ScrDyn *d);

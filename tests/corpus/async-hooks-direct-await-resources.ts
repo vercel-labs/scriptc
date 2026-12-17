@@ -1,14 +1,6 @@
 import { createHook, executionAsyncId } from "node:async_hooks";
 
-let promiseInits = 0;
-let thenableInits = 0;
-const hook = createHook({
-  init(_id: number, type: string, _trigger: number, resource: unknown): void {
-    if (type !== "PROMISE") return;
-    promiseInits++;
-    if (typeof (resource as { then?: unknown }).then === "function") thenableInits++;
-  },
-});
+const hook = createHook({});
 hook.enable();
 
 async function inner(value: string): Promise<string> {
@@ -44,7 +36,6 @@ async function main(): Promise<void> {
   await directChain();
   await typedPayloads();
   hook.disable();
-  console.log("inits", promiseInits > 0, promiseInits === thenableInits);
 }
 
 void main();

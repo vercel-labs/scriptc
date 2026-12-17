@@ -12964,6 +12964,30 @@ static bool scr_dyn_descriptor_accessor_field_valid(const ScrDyn *field, bool se
   return false;
 }
 
+static const char *const scr_dyn_descriptor_field_names[] = {"enumerable", "configurable", "value",
+                                                             "writable",   "get",          "set"};
+static const size_t scr_dyn_descriptor_field_lengths[] = {10, 12, 5, 8, 3, 3};
+
+/* The slot of each descriptor field a layout-mode object holds, in the
+ * order of scr_dyn_descriptor_fields_read (UINT32_MAX when absent), from
+ * one pass over its keys instead of one layout lookup per field name. */
+static void scr_dyn_descriptor_layout_slots(const ScrLayout *layout, uint32_t *slots) {
+  for (size_t i = 0; i < 6; i++) slots[i] = UINT32_MAX;
+  for (uint32_t i = 0; i < layout->count; i++) {
+    const ScrLayoutKey *key = &layout->keys[i];
+    size_t field;
+    switch (key->len) {
+    case 10: field = 0; break;
+    case 12: field = 1; break;
+    case 5: field = 2; break;
+    case 8: field = 3; break;
+    case 3: field = key->key[0] == 'g' ? 4 : 5; break;
+    default: continue;
+    }
+    if (memcmp(key->key, scr_dyn_descriptor_field_names[field], key->len) == 0) slots[field] = i;
+  }
+}
+
 /* ToPropertyDescriptor: the present fields of `descriptor` (enumerable,
  * configurable, value, writable, get, set; +1 each, NULL when absent),
  * read in that order through any getters. False with a TypeError pending
@@ -12984,11 +13008,24 @@ static bool scr_dyn_descriptor_fields_read(const ScrDyn *descriptor, ScrDyn **fi
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
     return false;
   }
-  static const char *const names[] = {"enumerable", "configurable", "value", "writable", "get", "set"};
-  static const size_t lengths[] = {10, 12, 5, 8, 3, 3};
+  /* A layout-mode object (an object literal such as React's
+   * `{configurable: false, enumerable: false, writable: true, value}`) holds
+   * only own plain data members, so its present fields are the slots its
+   * layout names: the ones scr_dyn_obj_get finds, with the values
+   * scr_dyn_obj_read answers, and no getter to run. */
+  uint32_t slots[6];
+  bool layout = descriptor->v.obj.layout && descriptor != scr_builtin_object_prototype;
+  if (layout) scr_dyn_descriptor_layout_slots(descriptor->v.obj.layout, slots);
   for (size_t i = 0; i < 6; i++) {
-    if (!scr_dyn_obj_get(descriptor, names[i], lengths[i])) continue;
-    fields[i] = scr_dyn_obj_read(descriptor, names[i], lengths[i]);
+    const char *name = scr_dyn_descriptor_field_names[i];
+    size_t length = scr_dyn_descriptor_field_lengths[i];
+    if (layout) {
+      if (slots[i] == UINT32_MAX) continue;
+      fields[i] = scr_dyn_slot_take(descriptor->v.obj.slots[slots[i]]);
+    } else {
+      if (!scr_dyn_obj_get(descriptor, name, length)) continue;
+      fields[i] = scr_dyn_obj_read(descriptor, name, length);
+    }
     if (!fields[i]) {
       scr_dyn_descriptor_fields_drop(fields);
       return false;

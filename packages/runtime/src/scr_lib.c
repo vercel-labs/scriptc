@@ -1465,6 +1465,8 @@ bool scr_lib_fork_info(double *target, uintptr_t *read_handle,
   return true;
 }
 
+SCR_TL const size_t *scr_context_argv_lengths = NULL;
+
 ScrArr *scr_process_argv(void) {
   if (!scr_argv_arr) {
     /* ["scriptc", argv[0], argv[1], ...]: positions and length line up
@@ -1477,7 +1479,8 @@ ScrArr *scr_process_argv(void) {
      * U+FFFD. */
     for (int i = 0; i < argc; i++) {
       const char *a = scr_lib_arg(i);
-      scr_arr_push_ref(scr_argv_arr, scr_str_from_utf8_lossy((const uint8_t *)a, strlen(a)));
+      size_t length = scr_context_argv_lengths ? scr_context_argv_lengths[i] : strlen(a);
+      scr_arr_push_ref(scr_argv_arr, scr_str_from_utf8_lossy((const uint8_t *)a, length));
     }
     scr_atexit(scr_argv_cleanup);
   }

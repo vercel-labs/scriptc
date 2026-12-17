@@ -481,6 +481,7 @@ double scr_context_thread_number(void);
 double scr_worker_root(void);
 int scr_worker_argc(void);
 char **scr_worker_argv(void);
+extern SCR_TL const size_t *scr_context_argv_lengths;
 
 #ifdef SCR_WORKERS
 #define scr_getenv(name) scr_context_getenv(name)

@@ -74,10 +74,16 @@ export interface EarlyExecutableNativeFeatures {
   bigintBytes: boolean;
   fileHandle: boolean;
   fetch: boolean;
+  proxy?: boolean;
   urlPattern?: boolean;
   webSocket?: boolean;
   eventTarget?: boolean;
   wasm?: boolean;
+  /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI). */
+  wasmJspi?: boolean;
+  /** The Node-API addon host (scr_napi.c) and the executable's exported
+   * napi_* symbols: a program that loads an addon through process.dlopen. */
+  napi?: boolean;
   warningReplace?: boolean;
   promiseRejectDyn?: boolean;
   jsObjectModel?: boolean;
@@ -146,6 +152,7 @@ export interface EarlyExecutableNativeFeatures {
   typeOrigins?: boolean;
   conversionTrace?: boolean;
   dynForAwait?: boolean;
+  dynArrayIter?: boolean;
   dynCollections?: boolean;
   dynIntegrityQueries?: boolean;
   reflectProtoTarget?: boolean;
@@ -157,6 +164,8 @@ export interface EarlyExecutableNativeFeatures {
   /** The kept-source read of a record-to-record conversion:
    * scr_record_source_get.c. Absent (false) otherwise. */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c). */
+  tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c). */
   floatDigits?: boolean;
   /** A join of an array of strings: scr_arr_join_str.c. Absent (false)

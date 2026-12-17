@@ -2191,21 +2191,27 @@ static ScrClosure *scr_ee_capture_new(ScrEmitter *em, ScrDyn *argv, ScrDyn *reas
   return c;
 }
 
-static void scr_ee_capture_error(ScrEmitter *em, ScrDyn *reason) {
-  bool prev = em->reg ? em->reg->capture : false;
-  if (em->reg) em->reg->capture = false;
-  ScrStr *name = scr_str_new("error", 5);
-  ScrDyn *args[1] = {reason};
-  scr_emitter_emit_any(em, name, args, 1);
-  scr_str_release(name);
-  if (em->reg) em->reg->capture = prev;
-}
-
 static void scr_ee_capture_emit_error(ScrEmitter *em, ScrDyn *reason) {
   ScrStr *name = scr_str_new("error", 5);
   ScrDyn *args[1] = {reason};
   scr_emitter_emit_any(em, name, args, 1);
   scr_str_release(name);
+}
+
+static void scr_ee_capture_emit_pending(ScrEmitter *em) {
+  if (!scr_exc_pending()) return;
+  ScrCaught *caught = scr_exc_take();
+  ScrDyn *thrown = scr_caught_to_dyn(caught);
+  scr_caught_release(caught);
+  scr_ee_capture_emit_error(em, thrown);
+  scr_dyn_release(thrown);
+}
+
+static void scr_ee_capture_error(ScrEmitter *em, ScrDyn *reason) {
+  bool prev = em->reg ? em->reg->capture : false;
+  if (em->reg) em->reg->capture = false;
+  scr_ee_capture_emit_error(em, reason);
+  if (em->reg) em->reg->capture = prev;
 }
 
 static void scr_ee_capture_dispatch(ScrEmitter *em, ScrDyn *reason, ScrDyn *argv) {
@@ -2270,13 +2276,7 @@ void scr_emitter_capture(ScrEmitter *em, ScrDyn *argv, ScrDyn *result) {
   }
   ScrDyn *then = scr_ee_read_member(result, "then", 4);
   if (!then) {
-    if (scr_exc_pending()) {
-      ScrCaught *caught = scr_exc_take();
-      ScrDyn *thrown = scr_caught_to_dyn(caught);
-      scr_caught_release(caught);
-      scr_ee_capture_emit_error(em, thrown);
-      scr_dyn_release(thrown);
-    }
+    scr_ee_capture_emit_pending(em);
     scr_dyn_release(argv);
     scr_dyn_release(result);
     return;
@@ -2290,13 +2290,7 @@ void scr_emitter_capture(ScrEmitter *em, ScrDyn *argv, ScrDyn *result) {
     ScrDyn *answered = scr_dyn_call(then, call, 2, "then");
     scr_dyn_this_pop();
     if (answered) scr_dyn_release(answered);
-    if (scr_exc_pending()) {
-      ScrCaught *caught = scr_exc_take();
-      ScrDyn *thrown = scr_caught_to_dyn(caught);
-      scr_caught_release(caught);
-      scr_ee_capture_emit_error(em, thrown);
-      scr_dyn_release(thrown);
-    }
+    scr_ee_capture_emit_pending(em);
     scr_dyn_release(reject);
     scr_closure_release(held);
   } else {

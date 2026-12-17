@@ -1226,6 +1226,8 @@ void scr_dyn_symbol_init_own(ScrDyn *object, ScrDyn *key, const ScrStr *storage,
  * bounds ("length" included); nullish receivers throw Node's ToObject
  * TypeError; every other kind answers false. */
 bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key);
+/* The member-reachability guard of the direct own-key method calls. */
+void scr_dyn_require_own_method(ScrDyn *receiver, const ScrStr *name, const ScrStr *text);
 bool scr_dyn_property_is_enumerable(const ScrDyn *value, const ScrStr *key);
 /* Object.assign over dyn values (+1 target back; ToObject TypeError on a
  * nullish target). Sources visit own keys in order and copy entries that
@@ -2486,6 +2488,11 @@ double scr_dyn_number_constructor(const ScrDyn *d);
 ScrBigInt *scr_dyn_bigint_constructor(const ScrDyn *d);
 ScrBigInt *scr_dyn_bigint_coerce(const ScrDyn *d);
 ScrDyn *scr_dyn_add(const ScrDyn *left, const ScrDyn *right); /* borrowed; +1 or NULL/pending */
+/* The text `"s" + right` appends, for a string left operand: ToPrimitive
+ * with the default hint, then ToString, as scr_dyn_add's string case runs
+ * them but without copying the left operand. +1 or NULL with the exception
+ * pending. */
+ScrStr *scr_dyn_add_string_suffix(const ScrDyn *right);
 ScrDyn *scr_dyn_arithmetic(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);
 bool scr_dyn_compare(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);
 ScrDyn *scr_dyn_bitwise(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);

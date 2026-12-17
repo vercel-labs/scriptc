@@ -1367,9 +1367,14 @@ function unreceivableValue(
   const mapped = lowerer.mapTypeOf(declared);
   // A member with no native representation is refused where it is read.
   if (mapped === null || mapped.kind === "void") return null;
-  // Another view (the marking follows members), or a value that stays
-  // checked-dynamic for a reason of its own.
-  if (mapped.kind === "dyn") return unreceivableMember(lowerer, declared, path, seen, depth + 1);
+  // A program type is another view: the marking follows its members, so
+  // they are read in turn. A library type that stays checked-dynamic for a
+  // reason of its own (querystring's ParsedUrlQuery) is not such a view, so
+  // the member itself is named.
+  if (mapped.kind === "dyn")
+    return programDeclared(declared)
+      ? unreceivableMember(lowerer, declared, path, seen, depth + 1)
+      : { path, type: declared };
   // Byte views share their memory, and an island function is called through
   // the bridge behind a native closure.
   if (copiedType(lowerer, mapped) || mapped.kind === "func") return null;
@@ -1385,6 +1390,17 @@ function unreceivableValue(
   // only hand back one it was given, which the checked conversion unboxes.
   if (mapped.kind === "object" && programClassInstance(declared)) return null;
   return { path, type: declared };
+}
+
+/** A type with a declaration in a program source file, not only in a
+ * declaration file: a view type, rather than a library interface such as
+ * querystring's ParsedUrlQuery. */
+function programDeclared(type: ts.Type): boolean {
+  const symbol = type.getSymbol() ?? type.getAliasSymbol();
+  return (
+    symbol !== undefined &&
+    symbol.declarations.some((d) => !ts.getSourceFileOfNode(d).isDeclarationFile)
+  );
 }
 
 /** An instance of a class the program declares. */

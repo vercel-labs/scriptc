@@ -510,6 +510,14 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_node_version(
 
 typedef uint16_t scr_napi_char16;
 
+/** Whether a decode of `units` input units can be sized at `per_unit` bytes
+ * each plus a terminator without wrapping size_t. Past that the length
+ * cannot describe a real buffer, and the multiplication would size the
+ * allocation below the bytes a decode writes into it. */
+static bool scr_napi_sizes(size_t units, size_t per_unit) {
+  return units <= (SIZE_MAX - 1) / per_unit;
+}
+
 /** Moves a fresh value's +1 reference into the active scope (the handle the
  * caller sees). */
 static napi_value scr_napi_take(napi_env env, ScrDyn *value) {
@@ -530,10 +538,13 @@ static napi_status scr_napi_preamble(napi_env env) {
 
 /** One UTF-8 code point, replacing an invalid sequence with U+FFFD. As
  * V8's decoder does, an invalid sequence is consumed by its maximal
- * subpart: a truncated lead-and-continuations run eats the bytes present,
- * a bad continuation eats the valid prefix before it, and an out-of-range
- * code point (an overlong form, a surrogate, or above U+10FFFF) eats only
- * its lead byte. `adv` is always at least one. */
+ * subpart: a truncated lead-and-continuations run eats the continuation
+ * bytes present and leaves a following valid character alone, a bad
+ * continuation eats the valid prefix before it, and an out-of-range code
+ * point (an overlong form, a surrogate, or above U+10FFFF) eats only its
+ * lead byte. A lead byte above 0xF4 can encode no code point at all, so it
+ * eats only itself and each byte after it starts its own subpart, as V8's
+ * first-byte table answers for 0xF5..0xFF. `adv` is always at least one. */
 static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t *adv) {
   unsigned char b0 = p[0];
   if (b0 < 0x80) {
@@ -550,7 +561,7 @@ static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t 
     need = 3;
     cp = b0 & 0x0F;
     min = 0x800;
-  } else if ((b0 & 0xF8) == 0xF0) {
+  } else if ((b0 & 0xF8) == 0xF0 && b0 <= 0xF4) {
     need = 4;
     cp = b0 & 0x07;
     min = 0x10000;
@@ -574,11 +585,11 @@ static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t 
       return 0xFFFD;
     }
   }
-  if (len < need) {
-    *adv = len; /* the whole truncated run is one replacement */
-    return 0xFFFD;
-  }
   for (size_t i = 1; i < need; i++) {
+    if (i >= len) {
+      *adv = len; /* the continuation bytes present are one replacement */
+      return 0xFFFD;
+    }
     if ((p[i] & 0xC0) != 0x80) {
       *adv = i; /* the valid prefix is one replacement */
       return 0xFFFD;
@@ -635,6 +646,9 @@ static uint32_t scr_napi_decode_wtf8(const unsigned char *p, size_t len, size_t 
 /** A normalized WTF-8 string of `len` UTF-8 bytes (invalid sequences become
  * U+FFFD, as V8 does when it copies one). */
 static ScrStr *scr_napi_str_from_utf8(const char *data, size_t len) {
+  /* Three bytes per input byte is the most a decode writes (an invalid byte
+   * is U+FFFD). */
+  if (!scr_napi_sizes(len, 3)) return NULL;
   char *out = (char *)malloc(len * 3 + 1);
   if (out == NULL) return NULL;
   size_t w = 0, i = 0;
@@ -652,6 +666,7 @@ static ScrStr *scr_napi_str_from_utf8(const char *data, size_t len) {
 /** A WTF-8 string of `units` UTF-16 code units (a pair combines; a lone
  * surrogate keeps its own value). */
 static ScrStr *scr_napi_str_from_utf16(const scr_napi_char16 *units, size_t n) {
+  if (!scr_napi_sizes(n, 3)) return NULL;
   char *out = (char *)malloc(n * 3 + 1);
   if (out == NULL) return NULL;
   size_t w = 0, i = 0;
@@ -672,6 +687,7 @@ static ScrStr *scr_napi_str_from_utf16(const scr_napi_char16 *units, size_t n) {
 
 /** A WTF-8 string of `len` Latin-1 bytes. */
 static ScrStr *scr_napi_str_from_latin1(const char *data, size_t len) {
+  if (!scr_napi_sizes(len, 2)) return NULL;
   char *out = (char *)malloc(len * 2 + 1);
   if (out == NULL) return NULL;
   size_t w = 0;
@@ -1355,6 +1371,8 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
      * then reads each prototype with the array as the receiver. */
     return scr_dyn_arr_named_get(target, name);
   }
+  if (target->kind == SCR_DYN_TYPED_REF)
+    return scr_dyn_option_read(target, name->data, name->len);
   return scr_dyn_obj_read(target, name->data, name->len);
 }
 
@@ -1953,6 +1971,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
       ScrStr *key = scr_str_new(key_text, (size_t)length);
       value = scr_dyn_arr_named_get(target, key);
       scr_str_release(key);
+    } else if (target->kind == SCR_DYN_TYPED_REF) {
+      value = scr_dyn_option_read(target, key_text, (size_t)length);
     } else {
       value = scr_dyn_obj_read(target, key_text, (size_t)length);
     }

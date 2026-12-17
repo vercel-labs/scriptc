@@ -184,6 +184,16 @@ void scr_stack_enter(ScrStackFrame *frame, const char *text) {
   SCR_EXC_CUR()->stack = frame;
 }
 
+void scr_stack_enter_named(ScrStackFrame *frame, const char *name, const char *file) {
+  frame->previous = SCR_EXC_CUR()->stack;
+  frame->text = NULL;
+  frame->fn = name;
+  frame->script = file;
+  frame->line = 0;
+  frame->column = 0;
+  SCR_EXC_CUR()->stack = frame;
+}
+
 void scr_stack_leave(ScrStackFrame *frame) {
   SCR_EXC_CUR()->stack = frame->previous;
 }
@@ -302,20 +312,30 @@ void scr_error_prepare_stack_trace_refuse(void) {
 }
 
 /* One frame's line: its positioned call/throw site when it holds one, and
- * its constant line otherwise. dst may be NULL when only the length is
- * wanted (cap 0). */
+ * its constant line otherwise. A frame entered without a line holds either
+ * that line or, in a build without debug sources, only its name and file,
+ * and reports its position once one is stored over them. dst may be NULL
+ * when only the length is wanted (cap 0). */
 static size_t scr_stack_line(const ScrStackFrame *frame, char *dst, size_t cap) {
-  if (frame->line == 0) {
-    size_t size = strlen(frame->text);
-    if (dst != NULL && cap >= size) memcpy(dst, frame->text, size);
-    return size;
+  if (frame->line != 0) {
+    int n = frame->fn != NULL
+                ? snprintf(dst, cap, "    at %s (%s:%u:%u)", frame->fn, frame->script,
+                           (unsigned)frame->line, (unsigned)frame->column)
+                : snprintf(dst, cap, "    at %s:%u:%u", frame->script, (unsigned)frame->line,
+                           (unsigned)frame->column);
+    return n < 0 ? 0 : (size_t)n;
   }
-  int n = frame->fn != NULL
-              ? snprintf(dst, cap, "    at %s (%s:%u:%u)", frame->fn, frame->script,
-                         (unsigned)frame->line, (unsigned)frame->column)
-              : snprintf(dst, cap, "    at %s:%u:%u", frame->script, (unsigned)frame->line,
-                         (unsigned)frame->column);
-  return n < 0 ? 0 : (size_t)n;
+  if (frame->text == NULL) {
+    /* A frame without positions names itself (scr_stack_enter_named): its
+     * function name and source file build the line its `text` would hold. */
+    const char *file = frame->script != NULL ? frame->script : "";
+    int n = frame->fn != NULL ? snprintf(dst, cap, "    at %s (%s)", frame->fn, file)
+                              : snprintf(dst, cap, "    at %s", file);
+    return n < 0 ? 0 : (size_t)n;
+  }
+  size_t size = strlen(frame->text);
+  if (dst != NULL && cap >= size) memcpy(dst, frame->text, size);
+  return size;
 }
 
 /* The frames from `first` down, at most Error.stackTraceLimit of them, one
@@ -402,7 +422,8 @@ static void scr_call_site_where(const char *s, size_t n, size_t *script_len, uns
 
 /* A frame's call-site fields: its structured position when the build
  * records one, else the positioned `at name (file:line:column)` line a dev
- * build keeps (a release line without a position still names the frame). */
+ * build keeps (a release line without a position still names the frame, and
+ * a frame that entered by name alone answers its name and file). */
 static void scr_call_site_fields(const ScrStackFrame *frame, const char **name, size_t *name_len,
                                  const char **script, size_t *script_len, unsigned *line,
                                  unsigned *column) {
@@ -412,6 +433,16 @@ static void scr_call_site_fields(const ScrStackFrame *frame, const char **name, 
     *script_len = strlen(*script);
     *line = frame->line;
     *column = frame->column;
+    return;
+  }
+  if (frame->text == NULL) {
+    /* A frame entered by its name and file (scr_stack_enter_named) that
+     * recorded no position has none to parse. */
+    scr_call_site_name(frame->fn, name, name_len);
+    *script = frame->script != NULL ? frame->script : "";
+    *script_len = strlen(*script);
+    *line = 0;
+    *column = 0;
     return;
   }
   const char *text = frame->text != NULL ? frame->text : "";
@@ -557,11 +588,18 @@ ScrDyn *scr_util_call_sites(ScrDyn *frame_count, ScrDyn *options) {
 
 /* The frames below the topmost frame whose text is `through` (a function's
  * "    at name (file)" line), as Error.captureStackTrace's constructorOpt
- * leaves them; NULL when no such frame is on the stack. */
+ * leaves them; NULL when no such frame is on the stack. A build without
+ * positions passes the function's interned name instead (emit-function.ts),
+ * and the frame holds it in `fn`. */
 ScrStr *scr_stack_capture_after(const char *through) {
-  for (ScrStackFrame *frame = SCR_EXC_CUR()->stack; frame; frame = frame->previous)
+  for (ScrStackFrame *frame = SCR_EXC_CUR()->stack; frame; frame = frame->previous) {
+    if (frame->text == NULL) {
+      if (through != NULL && frame->fn == through) return scr_stack_capture_from(frame->previous);
+      continue;
+    }
     if (frame->text == through || strcmp(frame->text, through) == 0)
       return scr_stack_capture_from(frame->previous);
+  }
   return NULL;
 }
 
@@ -575,6 +613,17 @@ ScrStr *scr_stack_capture_after_name(const char *name) {
   const size_t plen = sizeof prefix - 1;
   const size_t nlen = strlen(name);
   for (ScrStackFrame *frame = SCR_EXC_CUR()->stack; frame; frame = frame->previous) {
+    if (frame->text == NULL) {
+      /* A frame without positions holds its name in `fn`, spelled as the
+       * line would spell it (scr_stack_enter_named). */
+      const char *fn = frame->fn;
+      if (fn == NULL) continue;
+      size_t rest = strlen(fn);
+      if (rest < nlen || memcmp(fn, name, nlen) != 0) continue;
+      if (rest == nlen || fn[nlen] == ' ' || fn[nlen] == '(')
+        return scr_stack_capture_from(frame->previous);
+      continue;
+    }
     const char *text = frame->text;
     if (strncmp(text, prefix, plen) != 0) continue;
     const char *at = text + plen;

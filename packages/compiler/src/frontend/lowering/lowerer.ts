@@ -539,6 +539,7 @@ import {
   FETCH_AMBIENT_TYPES,
   isOsConstantsSymbol,
   isOverloadedCallableMemberType,
+  isConstAssertionTypeNode,
   isUnitOnlyTsType,
   isWorkerHandleType,
   isFetchHandleType,
@@ -1016,11 +1017,15 @@ import {
   type OptionalChainTail,
 } from "./expressions/optional-chains.js";
 import {
+  armKeepsContextFieldTypes,
   foldedStringKeyOf,
+  literalWrittenKeys,
   lowerDynObjectLiteral,
   lowerObjectLiteral,
   lowerShorthandValue,
   rejectThisInObjectMethod,
+  writtenKeysArm,
+  writtenValuesFitContext,
 } from "./expressions/object-literals.js";
 import type { ExpandoMembers } from "./lower-expando.js";
 import { funduleMemberOf, type FunduleMember } from "./lower-fundule.js";
@@ -24077,6 +24082,37 @@ export class Lowerer {
         }
       }
     }
+    // A fresh literal reaching a union whose checker context names a WIDER
+    // layout (an assertion, or a declaration that admits every optional
+    // key): the record it would build fits several arms by width, so the
+    // destination has no shared discriminant to choose one. The arm whose
+    // field names are exactly the keys the literal writes is the object
+    // Node builds; build at that layout so keys the wider context added
+    // and the literal never wrote are not carried into the value.
+    if (expected?.kind === "union") {
+      let literal: ts.Expression = node;
+      while (
+        ts.isParenthesizedExpression(literal) ||
+        ts.isSatisfiesExpression(literal) ||
+        ts.isAsExpression(literal) ||
+        ts.isTypeAssertion(literal)
+      )
+        literal = literal.expression;
+      if (ts.isObjectLiteralExpression(literal)) {
+        const def = this.unions.get(expected.unionId);
+        const contextual = this.checker.getContextualType(literal);
+        const contextualMapped = contextual === undefined ? null : this.mapTypeOf(contextual);
+        if (def && !(contextualMapped && typeEquals(contextualMapped, expected))) {
+          const arm = writtenKeysArm(this, def, literalWrittenKeys(this, literal));
+          if (
+            arm &&
+            armKeepsContextFieldTypes(this, arm, contextualMapped) &&
+            writtenValuesFitContext(this, literal, contextual)
+          )
+            return this.coerceInto(node, lowerObjectLiteral(this, literal, arm, true), expected);
+        }
+      }
+    }
     // An OBJECT LITERAL against a checked-dynamic slot in a JS file (the
     // getSupportInfo options argument — a dyn-ABI param), or against the
     // standard native option-bag types in TypeScript: the value's world IS the
@@ -26194,6 +26230,10 @@ export class Lowerer {
     if (!(ts.isAsExpression(node) || ts.isTypeAssertion(node))) return null;
     if (expected.kind === "f64" || expected.kind === "dyn" || expected.kind === "union")
       return null;
+    // `as const` is not an assertion to `never`, and the checker panics
+    // answering for the const type node itself (the TupleType upstream bug,
+    // empty-array-places.ts asks its own questions through a guard).
+    if (isConstAssertionTypeNode(node.type)) return null;
     if (!(this.checker.getTypeFromTypeNode(node.type).flags & ts.TypeFlags.Never)) return null;
     const innerTs = this.typeOf(node.expression);
     if (!(innerTs.flags & ts.TypeFlags.Any) && this.mapTypeOf(innerTs)?.kind !== "dyn") return null;

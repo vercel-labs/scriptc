@@ -184,3 +184,34 @@ test("the cached flag is the boolean the protocol decided", () => {
   );
   expect(flagReads).toHaveLength(2);
 });
+
+test("each delegated suspension parks the step object for the resume that answers it", () => {
+  const lowered = delegateLowering();
+  const stmts = (lowered as unknown as { stmts: IrStmt[] }).stmts;
+  const loop = stmts.find((stmt) => stmt.kind === "while") as unknown as {
+    body: readonly Wire[];
+  };
+  expect(loop).toBeDefined();
+  // `yield*` answers with the delegate's OWN IteratorResult object (15.5.5),
+  // so every suspension parks that step before yielding its value; the
+  // untyped consumer resumes with the object rather than a rebuilt record.
+  const park = loop.body[0] as Wire;
+  expect(park.kind).toBe("exprStmt");
+  expect(park.expr).toMatchObject({
+    kind: "libCall",
+    fn: "gen.parkDelegateResult",
+    type: { kind: "void" },
+  });
+  const parked = (park.expr as Wire).args as Wire[];
+  expect(parked).toHaveLength(1);
+  expect(parked[0]).toMatchObject({ kind: "varRef" });
+  expect((parked[0]!.localId as string).startsWith("%delegateStep")).toBe(true);
+  // The yield that follows still carries the step's value, which is what a
+  // typed consumer's record is built from.
+  const yielded = loop.body[1] as Wire;
+  expect(yielded.kind).toBe("varDecl");
+  expect((yielded.init as Wire).kind).toBe("yieldExpr");
+  const value = (yielded.init as Wire).value as Wire;
+  expect(value.kind).toBe("dynKeyGet");
+  expect((value.key as { value?: string }).value).toBe("value");
+});

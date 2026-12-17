@@ -108,6 +108,7 @@ typedef struct {
   ScrBytes *(*kem_decapsulate)(const ScrDyn *algorithm, const ScrDyn *key, const char *method,
                                ScrBytes *ciphertext);
   bool (*is_key)(const ScrDyn *value);
+  bool (*extractable)(const ScrDyn *value);
   /* An asymmetric key's private/public pair member: true for the private
    * key. node:crypto's key type error names the member. */
   bool (*key_is_private)(const ScrDyn *value);

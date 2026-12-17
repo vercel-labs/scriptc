@@ -1752,6 +1752,13 @@
       "status": "static"
     },
     {
+      "id": "node-builtin.fs.streamTest",
+      "kind": "node-builtin",
+      "name": "fs stream class tests",
+      "status": "static",
+      "note": "instanceof and class tests over the runtime's stdio and file stream handles"
+    },
+    {
       "id": "node-builtin.fs.symlinkSync",
       "kind": "node-builtin",
       "name": "fs.symlinkSync",

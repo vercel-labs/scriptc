@@ -4754,8 +4754,29 @@ static bool scr_h2_fifo_wait_start(ScrH2Stream *st) {
 static void scr_h2_fifo_wait_cancel(ScrH2Stream *st) { (void)st; }
 #endif
 
-static bool scr_h2_file_pump(ScrH2Stream *st) {
-  if (st->file_fd < 0 || st->file_done) return true;
+static int scr_h2_file_nonblock(ScrH2Stream *st) {
+#if defined(_WIN32)
+  (void)st;
+  return -1;
+#else
+  if (!st->file_eof_mode || st->file_owns_fd) return -1;
+  int flags = fcntl(st->file_fd, F_GETFL);
+  if (flags < 0 || (flags & O_NONBLOCK) != 0) return -1;
+  if (fcntl(st->file_fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+  return flags;
+#endif
+}
+
+static void scr_h2_file_restore_flags(int fd, int flags) {
+#if defined(_WIN32)
+  (void)fd;
+  (void)flags;
+#else
+  if (fd >= 0 && flags >= 0) (void)fcntl(fd, F_SETFL, flags);
+#endif
+}
+
+static bool scr_h2_file_pump_pass(ScrH2Stream *st) {
   ScrH2Session *s = st->sess;
   size_t max_frame = s->peer_max_frame ? s->peer_max_frame : SCR_H2_DEFAULT_MAX_FRAME;
   while (st->file_remaining > 0 && !st->destroyed) {
@@ -4896,6 +4917,15 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
     st->want_end = true;
   }
   return true;
+}
+
+static bool scr_h2_file_pump(ScrH2Stream *st) {
+  if (st->file_fd < 0 || st->file_done) return true;
+  int fd = st->file_fd;
+  int flags = scr_h2_file_nonblock(st);
+  bool done = scr_h2_file_pump_pass(st);
+  scr_h2_file_restore_flags(fd, flags);
+  return done;
 }
 
 /* respondWithFile/respondWithFD open, stat and read on a turn of their

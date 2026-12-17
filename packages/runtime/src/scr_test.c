@@ -3722,7 +3722,7 @@ double scr_test_mt_set_interval(ScrClosure *cb /*moves*/, double ms) {
  * queue, whichever API created it: a mocked interval is cleared by
  * clearTimeout's bound clear too (both APIs share the one #clearTimer). A
  * handle no mock entry holds is left alone. */
-static void scr_test_mt_clear_mock(double handle) {
+static void scr_test_mt_clear_own(double handle) {
   ScrMockTimer *e = scr_mt_find(handle);
   if (e != NULL && e->owner != NULL && e->pos != 0) scr_mt_clear(e->owner, handle);
 }
@@ -3732,11 +3732,13 @@ static void scr_test_mt_clear_mock(double handle) {
  * leaves a mock Timeout alone — a real timer armed before enable() stays
  * armed through a mocked clearTimeout. */
 void scr_test_mt_clear_timeout(double handle) {
-  if (scr_mt_owner[SCR_MT_TIMEOUT] != NULL) scr_test_mt_clear_mock(handle);
+  ScrMockTimers *m = scr_mt_owner[SCR_MT_TIMEOUT];
+  if (m != NULL) scr_mt_clear(m, handle);
   else scr_clear_interval(handle);
 }
 void scr_test_mt_clear_interval(double handle) {
-  if (scr_mt_owner[SCR_MT_INTERVAL] != NULL) scr_test_mt_clear_mock(handle);
+  ScrMockTimers *m = scr_mt_owner[SCR_MT_INTERVAL];
+  if (m != NULL) scr_mt_clear(m, handle);
   else scr_clear_interval(handle);
 }
 /* Timeout.close() and [Symbol.dispose]() carry their own clear: a mock
@@ -3744,7 +3746,7 @@ void scr_test_mt_clear_interval(double handle) {
  * timer, whether or not timers are mocked now. */
 void scr_test_mt_close(double handle) {
   ScrMockTimer *e = scr_mt_find(handle);
-  if (e != NULL && e->owner != NULL) scr_test_mt_clear_mock(handle);
+  if (e != NULL && e->owner != NULL) scr_test_mt_clear_own(handle);
   else scr_clear_interval(handle);
 }
 /* A mock Timeout's ref() and unref() return it unchanged, refresh() does
@@ -3795,7 +3797,7 @@ void scr_test_mt_clear_immediate(double handle) {
  * removed from its queue; a loop immediate is the loop's to clear. */
 void scr_test_mt_immediate_close(double handle) {
   ScrMockTimer *e = scr_mt_find(handle);
-  if (e != NULL && e->owner != NULL) scr_test_mt_clear_mock(handle);
+  if (e != NULL && e->owner != NULL) scr_test_mt_clear_own(handle);
   else scr_clear_immediate(handle);
 }
 void scr_test_mt_immediate_unref(double handle) {

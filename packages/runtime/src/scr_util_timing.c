@@ -962,11 +962,9 @@ static bool ut_options_object(const ScrDyn *options) {
 }
 
 /* validateAbortSignal(signal, 'options.signal'), then Node's throw for an
- * already-aborted signal. Objects that pass Node's duck-typed check
- * without being AbortSignal instances are refused. */
-static bool ut_signal_option(const ScrDyn *signal, const char *api) {
+ * already-aborted signal. */
+static bool ut_signal_option(const ScrDyn *signal) {
   if (signal->kind == SCR_DYN_UNDEF) return true;
-  (void)api;
   bool native = false;
   if (scr_et_signal_core_fn) {
     bool aborted = false;
@@ -1066,7 +1064,7 @@ ScrDyn *scr_util_debounce(ScrDyn *fn, ScrDyn *wait, ScrDyn *options) {
   ScrDyn *signal = reject_on_cancel ? ut_get(options, "signal") : NULL;
   bool lead = false, reject = false;
   bool ok = signal && ut_boolean(leading, "options.leading", &lead) &&
-            ut_boolean(reject_on_cancel, "options.rejectOnCancel", &reject) && ut_signal_option(signal, "debounce");
+            ut_boolean(reject_on_cancel, "options.rejectOnCancel", &reject) && ut_signal_option(signal);
   ScrDyn *result = NULL;
   if (ok) {
     UtState *s = ut_state_new(false, signal);
@@ -1113,7 +1111,7 @@ ScrDyn *scr_util_throttle(ScrDyn *fn, ScrDyn *limit, ScrDyn *interval, ScrDyn *o
       ok = false;
     }
   }
-  ok = ok && ut_signal_option(values[3], "throttle") && ut_boolean(values[4], "options.strict", &strict);
+  ok = ok && ut_signal_option(values[3]) && ut_boolean(values[4], "options.strict", &strict);
   ScrDyn *result = NULL;
   if (ok) {
     UtState *s = ut_state_new(true, values[3]);

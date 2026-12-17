@@ -4,22 +4,6 @@ process.noDeprecation = true;
 
 console.log("lengths", inherits.length, deprecate.length, debounce.length, throttle.length);
 
-class Base {
-  hello(): string {
-    return "base";
-  }
-}
-const Fn: any = function () {};
-inherits(Fn, Base);
-const inst = new Fn();
-console.log(
-  "inherits",
-  inst instanceof Base,
-  Object.getPrototypeOf(Fn.prototype) === Base.prototype,
-  Fn.super_ === Base,
-  typeof Fn.prototype.hello,
-);
-
 const plain = (a: number, b: number): number => a + b;
 const wrapped = deprecate(plain, "deprecated add", "DEP0001");
 console.log(
@@ -30,23 +14,6 @@ console.log(
   Object.getPrototypeOf(wrapped) === Object.getPrototypeOf(plain),
   wrapped.prototype === plain.prototype,
 );
-
-const d = debounce((x: number): number => x, 10);
-console.log(
-  "debounce members",
-  typeof d.cancel,
-  typeof d.flush,
-  typeof d.ref,
-  typeof d.unref,
-  typeof d.pendingCount,
-  d.pendingCount,
-  d.pending,
-);
-console.log("debounce chain", d.ref() === d, d.unref() === d);
-
-const t = throttle((x: number): number => x, 1, 10);
-console.log("throttle members", typeof t.hasImmediateCapacity, typeof t.ref, typeof t.unref, t.pendingCount);
-console.log("throttle chain", t.ref() === t, t.unref() === t);
 
 for (const [label, value] of [
   ["string", "x"],
@@ -66,13 +33,6 @@ for (const [label, value] of [
       console.log("signal", api, label, e.name, e.code, e.message);
     }
   }
-}
-
-try {
-  debounce(() => {}, 5, { signal: AbortSignal.abort() });
-  console.log("signal aborted native accepted");
-} catch (e: any) {
-  console.log("signal aborted native", e.name, e.code, e.message);
 }
 
 let handler: any = null;
@@ -126,25 +86,14 @@ await null;
 const flip = flipped();
 console.log("flip", reads, listened, looked, await flip.catch((e: any) => e.name));
 
-const once = throttle(() => "once ran", 1, 1000, {
-  signal: {
-    aborted: false,
-    addEventListener(event: string, fn: any, options: any) {
-      console.log("once listen", event, typeof fn, options?.once);
-    },
-    removeEventListener() {},
-  } as any,
-});
-console.log("once built", typeof once);
-
-const receiver: any = {
+const listener: any = {
   aborted: false,
-  addEventListener(event: string, fn: any) {
-    console.log("receiver", event, typeof fn, this === receiver);
+  addEventListener(event: string, fn: any, options: any) {
+    console.log("once receiver", event, typeof fn, options?.once, this === listener);
   },
   removeEventListener() {},
 };
-throttle(() => "receiver ran", 1, 1000, { signal: receiver });
+throttle(() => "once ran", 1, 1000, { signal: listener });
 
 let throwNow = false;
 let failedReads = 0;

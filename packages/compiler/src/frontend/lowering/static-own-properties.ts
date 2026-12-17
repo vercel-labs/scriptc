@@ -1,8 +1,3 @@
-/* A static field update written through a subclass name (`Sub.count++`)
- * creates an own property on the subclass's class object, as an ordinary
- * assignment does in JavaScript. This module finds the update sites that
- * create one, so that a read through a class below the declarer consults
- * that storage first. */
 import * as ts from "../ts7/adapter.js";
 import { BOOL, type IrExpr, type IrType, type SrcLoc } from "../../ir/ir.js";
 import { varRef } from "../../ir/build.js";

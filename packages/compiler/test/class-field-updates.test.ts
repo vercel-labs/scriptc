@@ -5,25 +5,6 @@ import { expect, test } from "vitest";
 import { analyze, compile, deserializeModule, validateModule } from "../src/index.js";
 import type { IrModule } from "../src/ir/ir.js";
 
-test.each(["Child.count++", "++Child.count", "Child.count--", "--Child.count"])(
-  "updates an inherited static through a subclass name: %s",
-  (update) => {
-    const dir = mkdtempSync(join(tmpdir(), "scriptc-static-update-"));
-    try {
-      const entry = join(dir, "main.cjs");
-      writeFileSync(
-        entry,
-        `class Base { static count = 1; } class Child extends Base {} console.log(${update}); ${update};`,
-      );
-      const { coverage } = analyze(entry);
-      const diagnostics = [...coverage.diagnostics, ...(coverage.runtimeFences ?? [])];
-      expect(diagnostics.filter((d) => d.code === "SC1090")).toEqual([]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  },
-);
-
 test("refuses updates to readonly static fields", () => {
   const dir = mkdtempSync(join(tmpdir(), "scriptc-static-readonly-"));
   try {

@@ -1,6 +1,3 @@
-// A static field update through a subclass name creates the subclass's own
-// property, as JavaScript does: the declaring class keeps its value, and a
-// later read through the subclass or a class below it answers that property.
 class Base {
   static count = 1;
   static neg = 5;

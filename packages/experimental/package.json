@@ -29,6 +29,10 @@
       "types": "./register.d.ts",
       "default": "./register.js"
     },
+    "./ir": {
+      "types": "./ir.d.ts",
+      "default": "./ir.js"
+    },
     "./refusals.json": "./refusals.json"
   },
   "files": [
@@ -41,10 +45,13 @@
     "dual-run/reporter.d.ts",
     "register.js",
     "register.d.ts",
+    "ir.js",
+    "ir.d.ts",
     "refusals.json",
     "README.md"
   ],
   "dependencies": {
+    "@scriptc/compiler": "workspace:*",
     "@scriptc/threads": "workspace:*"
   },
   "engines": {

@@ -9,6 +9,7 @@ import { lowerStaticPrivateRead } from "../private-statics.js";
 import { lowerModuleNamespaceProperty } from "../module-namespace-elements.js";
 import { missingNamespaceMemberValue } from "../missing-namespace-member.js";
 import { widthNarrowHelper } from "../coercions/unions.js";
+import { boxesLive, lenientCastStorageOf } from "../dyn-cast-bindings.js";
 /* Property reads (`a.b`): lowerExprInner's property-access branch, intrinsic and union properties, field reads and targets, and match-group reads. */
 import { jsSpecialGlobalValue } from "../global-values.js";
 import {
@@ -666,6 +667,61 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // A member read through a binding a cast-erased dynamic value initialized
+  // reads the typed record when the fit probe built it, and the dynamic
+  // value's own member otherwise (dyn-cast-bindings.ts).
+  if (expr.questionDotToken === undefined) {
+    const storage = lenientCastStorageOf(lowerer, expr.expression);
+    const target = storage?.record?.type;
+    const field =
+      target?.kind === "record"
+        ? lowerer.shapes.get(target.shapeId)?.fields.find((f) => f.name === expr.name.text)
+        : undefined;
+    if (
+      storage !== null &&
+      storage.record !== null &&
+      storage.fits !== null &&
+      target?.kind === "record" &&
+      field !== undefined
+    ) {
+      const typed: IrExpr = {
+        kind: "recordGet",
+        obj: { kind: "varRef", localId: storage.record.id, type: target, loc },
+        shapeId: target.shapeId,
+        field: expr.name.text,
+        type: field.type,
+        loc,
+      };
+      return {
+        kind: "ternary",
+        cond: { kind: "varRef", localId: storage.fits.id, type: BOOL, loc },
+        then: {
+          kind: "dynFrom",
+          value: typed,
+          ...(boxesLive(field.type) ? { liveRef: true as const } : {}),
+          type: DYN,
+          loc,
+        },
+        else_: {
+          kind: "dynKeyGet",
+          key: { kind: "strLit", value: expr.name.text, type: STRING, loc: locOf(expr.name) },
+          value: { kind: "varRef", localId: storage.source.id, type: DYN, loc },
+          type: DYN,
+          loc,
+        },
+        type: DYN,
+        loc,
+      };
+    }
+    if (storage !== null)
+      return {
+        kind: "dynKeyGet",
+        key: { kind: "strLit", value: expr.name.text, type: STRING, loc: locOf(expr.name) },
+        value: { kind: "varRef", localId: storage.source.id, type: DYN, loc },
+        type: DYN,
+        loc,
+      };
+  }
   // `map.keys().next().value` on a fresh iterator: the first key (or value),
   // read through the native iteration primitives (no boxed iterator).
   {
@@ -1402,7 +1458,7 @@ export function lowerPropertyAccessExpr(
   if (expr.name.text === "index" && !expr.questionDotToken && ts.isIdentifier(expr.expression)) {
     const sym = lowerer.checker.getSymbolAtLocation(expr.expression);
     const companion = sym !== undefined ? lowerer.matchAllIndexBindings.get(sym) : undefined;
-    if (companion !== undefined) {
+    if (companion !== undefined && companion.ctx === lowerer.ctx) {
       return {
         kind: "arrayGet",
         arr: { kind: "varRef", localId: companion.idxsLocalId, type: arrayOf(F64), loc },
@@ -1885,8 +1941,11 @@ export function lowerPropertyAccessExpr(
     return iteratorResultValueRead(lowerer, handled, expr) ?? lowerer.maybeNarrow(handled, expr);
   }
   // `globalThis.crypto` is the WebCrypto object the bare `crypto` answers.
+  // An optional step off the global object (`globalThis?.crypto`) is the
+  // same read: the global object is never nullish, so the chain lowering
+  // admitted the guard (chainBlocked, not the raw token).
   if (
-    !expr.questionDotToken &&
+    !lowerer.chainBlocked(expr) &&
     stdlibGlobalNameOf(lowerer, expr.expression) === "globalThis" &&
     stdlibGlobalNameOf(lowerer, expr) === "crypto"
   ) {
@@ -1902,7 +1961,7 @@ export function lowerPropertyAccessExpr(
   // the global object (one the declarations type and Node 24 lacks, the
   // CommonJS module bindings) is not concerned: its member read answers
   // undefined where its bare name throws.
-  if (!expr.questionDotToken && !isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+  if (!lowerer.chainBlocked(expr) && !isJsSourceFile(ts.getSourceFileOfNode(expr))) {
     const member = globalObjectMemberName(lowerer, expr);
     if (
       member !== null &&
@@ -1925,7 +1984,7 @@ export function lowerPropertyAccessExpr(
   // and one Node 24 does not define reads undefined. TypeScript sources
   // keep the SC2020 member fence below, like the bare form.
   if (
-    !expr.questionDotToken &&
+    !lowerer.chainBlocked(expr) &&
     stdlibGlobalNameOf(lowerer, expr.expression) === "globalThis" &&
     isJsSourceFile(ts.getSourceFileOfNode(expr))
   ) {
@@ -3422,6 +3481,14 @@ function dynCollectionCombineValue(
       };
 }
 
+/** `Array.from(s).length` and `[...s].length` measure a fresh code-point array
+ * that exists only to be counted: scr_str_code_point_count answers the string's
+ * code-point count with no array, no character strings and no release. */
+function codePointCountOf(receiver: IrExpr, loc: SrcLoc): IrExpr | null {
+  if (receiver.kind !== "libCall" || receiver.fn !== "str.codePoints") return null;
+  return { kind: "libCall", fn: "str.codePointCount", args: receiver.args, type: F64, loc };
+}
+
 /** Property access on a string or array receiver: `.length` lowers to the
  * matching intrinsic; a bare method reference (`const f = s.slice` — a
  * function value) is rejected with a specific message. Returns null for
@@ -4507,6 +4574,8 @@ export function lowerIntrinsicProperty(
       if (expr.questionDotToken) return read;
       return { kind: "dynCheck", value: read, type: F64, loc: locOf(expr) };
     }
+    const counted = codePointCountOf(receiver, locOf(expr));
+    if (counted !== null) return counted;
     return kind === "string"
       ? { kind: "strIntrinsic", method: "length", receiver, args: [], type: F64, loc: locOf(expr) }
       : { kind: "arrIntrinsic", method: "length", receiver, args: [], type: F64, loc: locOf(expr) };
@@ -7413,6 +7482,52 @@ export function fieldGetExpr(
         };
       }
     }
+    // Node's [[Get]] starts at the receiver too: an own property the
+    // program defined on the instance (Object.defineProperty and friends)
+    // answers the read before the class's getter, whose result it replaces.
+    if (
+      !target.field.startsWith("#") &&
+      !isJsSourceFile(ts.getSourceFileOfNode(blame)) &&
+      lowerer.instanceDefinesAccessor(target.field) &&
+      lowerer.dynConvertible(target.obj.type) &&
+      lowerer.dynConvertible(getF.sig.ret)
+    ) {
+      const receiver = lowerer.declareHiddenLocal("%instanceReadReceiver", target.obj.type);
+      const receiverRef = (): IrExpr => varRef(receiver.id, receiver.type, loc);
+      const key: IrExpr = { kind: "strLit", value: target.field, type: STRING, loc };
+      const dynReceiver = (): IrExpr => lowerer.coerceToExpected(receiverRef(), DYN);
+      const read: IrExpr = {
+        kind: "ternary",
+        cond: {
+          kind: "libCall",
+          fn: "dyn.hasOwn",
+          args: [dynReceiver(), key],
+          type: BOOL,
+          loc,
+        },
+        then: lowerer.coerceToExpected(
+          { kind: "dynKeyGet", value: dynReceiver(), key, type: DYN, loc },
+          getF.sig.ret,
+        ),
+        else_: lowerer.accessorCall(
+          target.className,
+          `get:${target.field}`,
+          receiverRef(),
+          [],
+          getF.sig.ret,
+          loc,
+        ),
+        type: getF.sig.ret,
+        loc,
+      };
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: receiver.id, init: target.obj, loc }],
+        result: read,
+        type: read.type,
+        loc,
+      };
+    }
     if (
       !target.field.startsWith("#") &&
       isJsSourceFile(ts.getSourceFileOfNode(blame)) &&
@@ -7875,6 +7990,7 @@ const GLOBAL_CONSTRUCTOR_VALUES: ReadonlySet<string> = new Set([
   "AbortController",
   "DOMException",
   "MessageChannel",
+  "URLPattern",
 ]);
 
 /** The builtin global functions JavaScript sources read as interned

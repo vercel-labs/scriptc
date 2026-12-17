@@ -12,6 +12,7 @@
 long scr_str_live_count(void);
 long scr_dyn_key_live_count(void);
 void scr_layout_reset_idle(void);
+void scr_layout_key_strs_usage(size_t *bytes, size_t *budget);
 #endif
 
 static void put(ScrDyn *map, ScrDyn *key, ScrDyn *value) {
@@ -900,6 +901,86 @@ static void shared_property_keys(void) {
 #endif
 }
 
+/* The key of `object`'s Object.keys at `i` equals `bytes`. */
+static void assert_walk_key(ScrDyn *keys, size_t i, const char *bytes, size_t len) {
+  assert(keys->kind == SCR_DYN_ARR && i < keys->v.arr.len);
+  ScrStr *key = keys->v.arr.items[i]->v.str;
+  assert(key->len == len && !memcmp(key->data, bytes, len));
+}
+
+/* Key walks over layout-mode objects cache each layout's key strings. A
+ * long key that many layouts extend is one string, not one per layout, the
+ * cache stays within its byte budget however many wide layouts are walked
+ * (walks past it build their keys and report the same ones), and every
+ * cached string goes with the layouts. */
+static void layout_key_strings_bounded(void) {
+#ifdef SCR_RC_AUDIT
+  scr_layout_reset_idle();
+  long strings_before = scr_str_live_count();
+  long keys_before = scr_dyn_key_live_count();
+  size_t bytes, budget;
+  scr_layout_key_strs_usage(&bytes, &budget);
+  assert(bytes == 0);
+#endif
+  enum { LONG_KEY = 64 * 1024, SIBLINGS = 1000 };
+  char *long_key = malloc(LONG_KEY);
+  assert(long_key);
+  memset(long_key, 'k', LONG_KEY);
+  for (int i = 0; i < SIBLINGS; i++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    scr_dyn_obj_set(object, long_key, LONG_KEY, scr_dyn_new_num(i));
+    char name[32];
+    int length = snprintf(name, sizeof name, "sibling-%d", i);
+    scr_dyn_obj_set(object, name, (size_t)length, scr_dyn_new_num(i));
+    assert(object->v.obj.layout);
+    ScrDyn *keys = scr_dyn_obj_keys(object);
+    assert(keys->v.arr.len == 2);
+    assert_walk_key(keys, 0, long_key, LONG_KEY);
+    assert_walk_key(keys, 1, name, (size_t)length);
+    scr_dyn_release(keys);
+    scr_dyn_release(object);
+  }
+#ifdef SCR_RC_AUDIT
+  /* One copy of the long key, plus a small array and key per sibling: a
+   * copy per layout would be SIBLINGS * LONG_KEY. */
+  scr_layout_key_strs_usage(&bytes, &budget);
+  assert(bytes < 2 * (size_t)LONG_KEY + (size_t)SIBLINGS * 256);
+#endif
+  /* Chains of distinct 1 KiB keys walked after every added key: far more
+   * key bytes than the budget once every walk has cached its layout. */
+  enum { KEY = 1024, CHAINS = 12, WIDTH = 250 };
+  char *key = malloc(KEY);
+  assert(key);
+  for (int chain = 0; chain < CHAINS; chain++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < WIDTH; i++) {
+      memset(key, 'a' + chain % 26, KEY);
+      int length = snprintf(key, KEY, "%d-%d", chain, i);
+      key[length] = '_';
+      scr_dyn_obj_set(object, key, KEY, scr_dyn_new_num(i));
+      ScrDyn *keys = scr_dyn_obj_keys(object);
+      assert(keys->v.arr.len == (size_t)(i + 1));
+      assert_walk_key(keys, (size_t)i, key, KEY);
+      scr_dyn_release(keys);
+#ifdef SCR_RC_AUDIT
+      scr_layout_key_strs_usage(&bytes, &budget);
+      assert(bytes <= budget);
+#endif
+    }
+    scr_dyn_release(object);
+  }
+  free(key);
+  free(long_key);
+  assert(!scr_exc_pending());
+#ifdef SCR_RC_AUDIT
+  scr_layout_reset_idle();
+  scr_layout_key_strs_usage(&bytes, &budget);
+  assert(bytes == 0);
+  assert(scr_str_live_count() == strings_before);
+  assert(scr_dyn_key_live_count() == keys_before);
+#endif
+}
+
 static void checked_leaf_cycles(void) {
   /* Object properties omit primitives from trial deletion, while arrays and
    * captured unknown values still trace them. Exercise shared leaves through
@@ -1003,6 +1084,64 @@ static void checked_number_storage(void) {
   assert(isinf(parsed->v.arr.items[7]->v.num));
   scr_dyn_release(parsed);
   scr_str_release(input);
+#ifdef SCR_RC_AUDIT
+  assert(scr_dyn_live_count() == before);
+#endif
+}
+
+/* A number box never carries a NaN payload from outside: a jsval word reads a
+ * bit pattern at or above the double limit as a tag, so a payload in the
+ * tagged range and a positive one are both stored as the canonical quiet NaN. */
+static void checked_number_nan_payload(void) {
+  const uint64_t payloads[] = {UINT64_C(0xfff9123456789abc), UINT64_C(0x7ff9000000000001)};
+  for (size_t i = 0; i < sizeof payloads / sizeof payloads[0]; i++) {
+    double n;
+    uint64_t bits;
+    memcpy(&n, &payloads[i], sizeof n);
+    assert(isnan(n));
+    ScrDyn *value = scr_dyn_new_num(n);
+    assert(value->rc != SIZE_MAX);
+    memcpy(&bits, &value->v.num, sizeof bits);
+    assert(bits == UINT64_C(0x7ff8000000000000));
+    scr_dyn_release(value);
+  }
+}
+
+/* `typeof` names come back as immortal statics a caller releases like any
+ * string it owns, in ScrStr's layout, and hash as Map keys without a write to
+ * their read-only storage. */
+static void dyn_typeof_name_strings(void) {
+#ifdef SCR_RC_AUDIT
+  long before = scr_dyn_live_count();
+#endif
+  ScrStr *text = scr_str_new("text", 4);
+  ScrDyn *values[] = {scr_dyn_new_num(1.5), scr_dyn_new_bool(true), scr_dyn_undefined(),
+                      scr_dyn_new_null(),   scr_dyn_new_obj(),      scr_dyn_new_str(text)};
+  const char *expected[] = {"number", "boolean", "undefined", "object", "object", "string"};
+  scr_str_release(text);
+  ScrMap *map = scr_map_new(SCR_MAP_KEY_STR, SCR_MAP_VAL_F64, NULL);
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+    ScrStr *name = scr_dyn_typeof(values[i]);
+    assert(name->rc == SIZE_MAX);
+    assert(name->len == strlen(expected[i]));
+    assert(memcmp(name->data, expected[i], name->len) == 0);
+    assert(name->data[name->len] == '\0');
+    assert(scr_dyn_typeof(values[i]) == name);
+    scr_str_release(scr_str_retain(name));
+    scr_map_set_str_f64(map, name, (double)i);
+    scr_str_release(name);
+  }
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+    ScrStr *name = scr_dyn_typeof(values[i]);
+    double found = -1;
+    double want = (i == 3) ? 4.0 : (double)i;
+    assert(scr_map_has_str(map, name));
+    assert(scr_map_get_str_f64(map, name, &found));
+    assert(found == want);
+    scr_str_release(name);
+  }
+  scr_map_release(map);
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) scr_dyn_release(values[i]);
 #ifdef SCR_RC_AUDIT
   assert(scr_dyn_live_count() == before);
 #endif
@@ -2034,6 +2173,410 @@ static void stream_ref_member_questions(void) {
   assert(!scr_exc_pending());
 }
 
+/* ── a class capsule's extras fast path ────────────────────────────────
+ * A class capsule whose view this unit's alone answers a key no declared
+ * field, method or accessor claims from its %dynProperties bag, and touches
+ * neither the view nor the native commit. `TestExtras` stands in for the
+ * compiled instance: `bag` is the slot the emitted _cbag returns the address
+ * of, `views` counts materializations and `commits` counts commits. */
+typedef struct {
+  size_t rc;
+  ScrDyn *bag; /* the %dynProperties slot, owned */
+  int views, commits;
+} TestExtras;
+
+static void *test_extras_retain(void *ptr) {
+  ((TestExtras *)ptr)->rc++;
+  return ptr;
+}
+
+static void test_extras_release(void *ptr) {
+  TestExtras *instance = ptr;
+  if (!instance || --instance->rc) return;
+  scr_dyn_release(instance->bag);
+  free(instance);
+}
+
+static ScrDyn **test_extras_bag_slot(void *ptr) { return &((TestExtras *)ptr)->bag; }
+
+/* The instance's view: its declared `label` field from the native slot, then
+ * the bag's properties with their descriptors, as the emitted materializer
+ * builds it. */
+static ScrDyn *test_extras_view(void *ptr) {
+  TestExtras *instance = ptr;
+  if (instance) instance->views++;
+  ScrDyn *view = scr_dyn_new_obj();
+  scr_dyn_obj_set(view, "label", 5, scr_dyn_new_num(7));
+  if (instance) scr_dyn_release(scr_dyn_copy_property_descriptors(view, instance->bag));
+  return view;
+}
+
+/* The commit: the bag rebuilt from the view, descriptors included, without
+ * the declared field. */
+static void test_extras_commit(void *ptr, const ScrDyn *view) {
+  TestExtras *instance = ptr;
+  if (!instance) return;
+  instance->commits++;
+  ScrDyn *bag = scr_dyn_new_obj();
+  scr_dyn_release(scr_dyn_copy_property_descriptors(bag, view));
+  ScrStr *label = scr_str_new("label", 5);
+  scr_dyn_key_delete(bag, label, false);
+  scr_str_release(label);
+  scr_dyn_release(instance->bag);
+  instance->bag = bag;
+}
+
+/* A tuple instance: its declared fields are the elements of an array view. */
+static ScrDyn *test_extras_tuple_view(void *ptr) {
+  TestExtras *instance = ptr;
+  instance->views++;
+  ScrDyn *view = scr_dyn_new_arr();
+  scr_dyn_arr_push(view, scr_dyn_new_num(1));
+  scr_dyn_arr_push(view, scr_dyn_new_num(2));
+  return view;
+}
+
+static void test_extras_tuple_commit(void *ptr, const ScrDyn *view) {
+  TestExtras *instance = ptr;
+  if (!instance) return;
+  instance->commits++;
+  (void)view;
+}
+
+/* The same elements, with the array's own integrity level set, as a frozen
+ * tuple's view takes. */
+static ScrDyn *test_extras_frozen_tuple_view(void *ptr) {
+  ScrDyn *view = test_extras_tuple_view(ptr);
+  view->v.arr.sealed = true;
+  view->v.arr.frozen = true;
+  return view;
+}
+
+/* Callbacks for a capsule whose referent is NULL: nothing to own. */
+static void *test_null_retain(void *ptr) { return ptr; }
+static void test_null_release(void *ptr) { (void)ptr; }
+
+/* An `exact` thunk for a capsule whose referent does not exist: it must not
+ * be called for one. */
+static const ScrDynTypedClassOps *test_exact_ops;
+static int test_extras_exact_calls;
+static const ScrDynTypedClassOps *test_extras_exact(void *instance) {
+  test_extras_exact_calls++;
+  return instance ? test_exact_ops : NULL;
+}
+
+static ScrDyn *test_extras_tuple_capsule(TestExtras **instance, ScrDyn *(*view)(void *)) {
+  *instance = calloc(1, sizeof **instance);
+  assert(*instance);
+  (*instance)->rc = 1;
+  ScrDyn *capsule = scr_dyn_new_typed_ref(*instance, test_extras_retain, test_extras_release,
+                                          "record:TestTuple", 17, view, test_extras_tuple_commit);
+  test_extras_release(*instance);
+  return capsule;
+}
+
+/* Sets one property's attribute bits in place. */
+static int test_extras_attributes(ScrDyn *object, const char *key, bool writable,
+                                  bool configurable) {
+  scr_dyn_to_dictionary(object);
+  size_t key_len = strlen(key);
+  for (size_t i = 0; i < object->v.obj.len; i++) {
+    ScrDynEntry *entry = &object->v.obj.entries[i];
+    if (entry->key_len != key_len || memcmp(entry->key, key, key_len) != 0) continue;
+    entry->writable = writable;
+    entry->configurable = configurable;
+    return 1;
+  }
+  return 0;
+}
+
+/* The keys of an object, joined, for order comparisons. */
+static void test_extras_keys(const ScrDyn *object, char *out, size_t size) {
+  out[0] = '\0';
+  for (size_t i = 0; i < scr_dyn_obj_count(object); i++) {
+    size_t key_len;
+    const char *key = scr_dyn_obj_key_at(object, i, &key_len);
+    if (i > 0) strncat(out, ",", size - strlen(out) - 1);
+    strncat(out, key, key_len < size - strlen(out) - 1 ? key_len : size - strlen(out) - 1);
+  }
+}
+
+static ScrDyn *test_extras_capsule(TestExtras **instance, const ScrDynTypedClassOps *ops,
+                                   const char *type_key) {
+  *instance = calloc(1, sizeof **instance);
+  assert(*instance);
+  (*instance)->rc = 1;
+  ScrDyn *capsule = scr_dyn_new_typed_ref(*instance, test_extras_retain, test_extras_release,
+                                          type_key, strlen(type_key), test_extras_view,
+                                          test_extras_commit);
+  test_extras_release(*instance);
+  if (ops) scr_dyn_typed_ref_bind_class(capsule, ops);
+  return capsule;
+}
+
+static void class_extras_fast_path(void) {
+  ScrStr *label = scr_str_new("label", 5);
+  ScrStr *run = scr_str_new("run", 3);
+  ScrStr *field_names[] = {label};
+  ScrStr *member_names[] = {run};
+  ScrDynTypedClassOps ops = {0};
+  ops.count = 1;
+  ops.names = member_names;
+  ops.field_count = 1;
+  ops.field_names = field_names;
+  ops.bag_slot = test_extras_bag_slot;
+
+  TestExtras *instance;
+  ScrDyn *capsule = test_extras_capsule(&instance, &ops, "object:TestExtras");
+  ScrStr *extra = scr_str_new("extra", 5);
+  ScrDyn *value = scr_dyn_new_num(42);
+
+  /* An absent extra reads undefined with no view and no commit. */
+  ScrDyn *read = scr_dyn_typed_ref_key_get(capsule, extra);
+  assert(read && read->kind == SCR_DYN_UNDEF);
+  scr_dyn_release(read);
+  assert(!scr_dyn_in(capsule, extra) && !scr_dyn_has_own(capsule, extra));
+  assert(instance->views == 0 && instance->commits == 0 && instance->bag == NULL);
+
+  /* A write of one creates the bag. */
+  scr_dyn_key_set(capsule, extra, value);
+  assert(instance->views == 0 && instance->commits == 0);
+  assert(instance->bag && instance->bag->kind == SCR_DYN_OBJ);
+  read = scr_dyn_typed_ref_key_get(capsule, extra);
+  assert(read && read->kind == SCR_DYN_NUM && read->v.num == 42);
+  scr_dyn_release(read);
+  assert(scr_dyn_in(capsule, extra) && scr_dyn_has_own(capsule, extra));
+  assert(instance->views == 0 && instance->commits == 0);
+
+  /* A delete of it leaves the bag empty, still with no view and no commit. */
+  scr_dyn_key_delete(capsule, extra, false);
+  assert(instance->views == 0 && instance->commits == 0);
+  assert(!scr_dyn_has_own(capsule, extra) && !scr_dyn_in(capsule, extra));
+  assert(scr_dyn_obj_count(instance->bag) == 0);
+  read = scr_dyn_typed_ref_key_get(capsule, extra);
+  assert(read && read->kind == SCR_DYN_UNDEF);
+  scr_dyn_release(read);
+  assert(instance->views == 0 && instance->commits == 0);
+
+  /* A declared field name is the view's: its read builds one. */
+  ScrDyn *field = scr_dyn_typed_ref_own_member(capsule, "label", 5);
+  assert(field && field->kind == SCR_DYN_NUM && field->v.num == 7);
+  scr_dyn_release(field);
+  assert(instance->views == 1 && instance->commits == 0);
+
+  /* A write reaches the cached view as well, so both keep the same keys in
+   * the same order and a refresh changes neither. */
+  ScrStr *alpha = scr_str_new("alpha", 5);
+  ScrStr *beta = scr_str_new("beta", 4);
+  scr_dyn_key_set(capsule, alpha, value);
+  scr_dyn_key_set(capsule, beta, value);
+  assert(instance->views == 1 && instance->commits == 0);
+  char bag_keys[64], view_keys[64];
+  test_extras_keys(instance->bag, bag_keys, sizeof bag_keys);
+  assert(strcmp(bag_keys, "alpha,beta") == 0);
+  ScrDyn *view = scr_dyn_typed_ref_materialize(capsule);
+  assert(view && view->kind == SCR_DYN_OBJ);
+  test_extras_keys(view, view_keys, sizeof view_keys);
+  assert(strcmp(view_keys, "label,alpha,beta") == 0);
+  scr_dyn_release(view);
+  assert(instance->views == 2 && instance->commits == 0);
+
+  /* A bag the cached view does not see the same way answers through the
+   * view: the refresh brings the key in. */
+  scr_dyn_obj_set(instance->bag, "bagonly", 7, scr_dyn_new_num(9));
+  ScrStr *bag_only = scr_str_new("bagonly", 7);
+  assert(scr_dyn_has_own(capsule, bag_only));
+  assert(instance->views == 3 && instance->commits == 0);
+
+  /* Names the extras path leaves alone need the view: the read answers
+   * nothing, and no view is built for it here. */
+  static const char *const foreign[] = {"run", "toString", "__proto__", "0", "",
+                                        "hasOwnProperty"};
+  for (size_t i = 0; i < sizeof foreign / sizeof *foreign; i++) {
+    ScrStr *key = scr_str_new(foreign[i], strlen(foreign[i]));
+    assert(scr_dyn_typed_ref_key_get(capsule, key) == NULL);
+    scr_str_release(key);
+  }
+  assert(instance->views == 3 && instance->commits == 0);
+
+  /* A capsule with no bag slot, and one whose prototype a store replaced,
+   * keep the ordinary path: neither answers an absent key itself. */
+  ScrDynTypedClassOps slotted = ops;
+  slotted.bag_slot = NULL;
+  TestExtras *plain;
+  ScrDyn *plain_capsule = test_extras_capsule(&plain, &slotted, "object:TestPlain");
+  ScrStr *other = scr_str_new("other", 5);
+  assert(scr_dyn_typed_ref_key_get(plain_capsule, other) == NULL);
+  assert(plain->views == 0 && plain->commits == 0 && plain->bag == NULL);
+  scr_dyn_release(plain_capsule);
+  /* A prototype on the capsule turns the extras path off. The field is set
+   * directly: the instance-prototype registry is another unit's. */
+  capsule->prototype = scr_dyn_new_obj();
+  int before = instance->views;
+  assert(scr_dyn_typed_ref_key_get(capsule, other) == NULL);
+  assert(instance->views == before && instance->commits == 0);
+  scr_str_release(other);
+
+  /* A found extra the bag does not take, and an absent one a sealed bag
+   * refuses, take the view path. Each case starts from a capsule with no
+   * cached view, so the bag alone decides it. The view copies the bag's
+   * descriptors, so the attributes the bag holds survive the copy. */
+  ScrStr *locked_key = scr_str_new("locked", 6);
+  ScrStr *fixed_key = scr_str_new("fixed", 5);
+  ScrStr *new_key = scr_str_new("newextra", 8);
+  TestExtras *locked;
+  ScrDyn *locked_capsule = test_extras_capsule(&locked, &ops, "object:TestLocked");
+  locked->bag = scr_dyn_new_obj();
+  scr_dyn_obj_set(locked->bag, "locked", 6, scr_dyn_new_num(1));
+  assert(test_extras_attributes(locked->bag, "locked", false, true));
+  scr_dyn_key_set(locked_capsule, locked_key, value);
+  /* The view the fallback builds holds the bag's non-writable descriptor, so
+   * the write refuses instead of changing the value, and nothing commits. */
+  assert(locked->views == 1 && locked->commits == 0);
+  assert(scr_exc_pending());
+  scr_exc_clear();
+  {
+    const ScrDyn *view = locked_capsule->v.typed_ref.materialized;
+    assert(view && view->kind == SCR_DYN_OBJ);
+    ScrDynProp prop = {0};
+    for (size_t i = 0; i < scr_dyn_obj_count(view); i++) {
+      size_t key_len;
+      const char *key = scr_dyn_obj_key_at(view, i, &key_len);
+      if (key_len == 6 && memcmp(key, "locked", 6) == 0) prop = scr_dyn_obj_prop_at(view, i);
+    }
+    assert(!prop.writable && prop.value && prop.value->kind == SCR_DYN_NUM && prop.value->v.num == 1);
+  }
+  scr_str_release(locked_key);
+  scr_dyn_release(locked_capsule);
+
+  TestExtras *fixed;
+  ScrDyn *fixed_capsule = test_extras_capsule(&fixed, &ops, "object:TestFixed");
+  fixed->bag = scr_dyn_new_obj();
+  scr_dyn_obj_set(fixed->bag, "fixed", 5, scr_dyn_new_num(2));
+  assert(test_extras_attributes(fixed->bag, "fixed", true, false));
+  /* A strict delete of the copied non-configurable entry refuses, and the
+   * commit that would write the native value back never runs. */
+  scr_dyn_key_delete(fixed_capsule, fixed_key, true);
+  assert(fixed->views == 1 && fixed->commits == 0);
+  assert(scr_exc_pending());
+  scr_exc_clear();
+  scr_dyn_key_delete(fixed_capsule, fixed_key, false);
+  assert(fixed->commits == 1);
+  scr_str_release(fixed_key);
+  scr_dyn_release(fixed_capsule);
+
+  TestExtras *sealed;
+  ScrDyn *sealed_capsule = test_extras_capsule(&sealed, &ops, "object:TestSealed");
+  sealed->bag = scr_dyn_new_obj();
+  sealed->bag->non_extensible = true;
+  scr_dyn_key_set(sealed_capsule, new_key, value);
+  assert(sealed->views == 1 && sealed->commits == 1);
+  assert(!scr_exc_pending());
+  scr_str_release(new_key);
+  scr_dyn_release(sealed_capsule);
+
+  /* A pending exception leaves the bag and the cached view as they were:
+   * the fast mutators decline before they allocate or store. */
+  TestExtras *pending;
+  ScrDyn *pending_capsule = test_extras_capsule(&pending, &ops, "object:TestPending");
+  ScrStr *held = scr_str_new("held", 4);
+  scr_dyn_key_set(pending_capsule, held, value);
+  assert(pending->bag && scr_dyn_obj_count(pending->bag) == 1);
+  static const char raised[] = "raised first";
+  scr_throw_error_msg(SCR_ERR_TYPE, raised, sizeof raised - 1);
+  assert(scr_exc_pending());
+  scr_dyn_key_set(pending_capsule, held, value);
+  scr_dyn_key_delete(pending_capsule, held, false);
+  ScrStr *unheld = scr_str_new("unheld", 6);
+  scr_dyn_key_set(pending_capsule, unheld, value);
+  scr_str_release(unheld);
+  assert(scr_dyn_obj_count(pending->bag) == 1);
+  assert(scr_dyn_obj_get(pending->bag, "held", 4) != NULL);
+  assert(scr_exc_pending());
+  scr_exc_clear();
+  scr_str_release(held);
+  scr_dyn_release(pending_capsule);
+
+  /* A referent Node holds is none, and the class table is asked only for a
+   * referent that exists: no operation dereferences it or calls `exact`. */
+  ScrDynTypedClassOps exact_ops = ops;
+  exact_ops.exact = test_extras_exact;
+  test_exact_ops = &exact_ops;
+  test_extras_exact_calls = 0;
+  ScrDyn *null_capsule = scr_dyn_new_typed_ref(NULL, test_null_retain, test_null_release,
+                                               "object:TestNull", 14, test_extras_view,
+                                               test_extras_commit);
+  scr_dyn_typed_ref_bind_class(null_capsule, &exact_ops);
+  ScrStr *null_key = scr_str_new("anything", 8);
+  assert(scr_dyn_typed_ref_key_get(null_capsule, null_key) == NULL);
+  (void)scr_dyn_in(null_capsule, null_key);
+  (void)scr_dyn_has_own(null_capsule, null_key);
+  assert(test_extras_exact_calls == 0 && !scr_exc_pending());
+  scr_str_release(null_key);
+  scr_dyn_release(null_capsule);
+
+  /* A record capsule's delete of a key its view does not hold stops before
+   * the commit, and leaves a layout-mode view in layout mode; an Error's
+   * slot names keep theirs. */
+  TestExtras *record;
+  ScrDyn *record_capsule = test_extras_capsule(&record, NULL, "record:TestRecord");
+  ScrStr *absent = scr_str_new("absent", 6);
+  scr_dyn_key_delete(record_capsule, absent, false);
+  assert(record->views == 1 && record->commits == 0);
+  /* The lookup reads the layout slot, so the view stays in layout mode. */
+  assert(record_capsule->v.typed_ref.materialized->v.obj.layout != NULL);
+  scr_dyn_release(record_capsule);
+  /* The same for a strict delete of a key nothing holds. */
+  TestExtras *strict_record;
+  ScrDyn *strict_capsule = test_extras_capsule(&strict_record, NULL, "record:TestRecord");
+  scr_dyn_key_delete(strict_capsule, absent, true);
+  assert(strict_record->views == 1 && strict_record->commits == 0);
+  assert(!scr_exc_pending());
+  assert(strict_capsule->v.typed_ref.materialized->v.obj.layout != NULL);
+  scr_dyn_release(strict_capsule);
+  /* An Error's slot names keep their commit. */
+  ScrStr *message = scr_str_new("message", 7);
+  scr_str_release(absent);
+  TestExtras *slot;
+  ScrDyn *slot_capsule = test_extras_capsule(&slot, NULL, "record:TestRecord");
+  scr_dyn_key_delete(slot_capsule, message, false);
+  assert(slot->views == 1 && slot->commits == 1);
+  scr_dyn_release(slot_capsule);
+  scr_str_release(message);
+
+  /* A live tuple's view is an array: the delete of an index takes the
+   * array's own path and commits, and a frozen tuple refuses first. */
+  ScrStr *zero = scr_str_new("0", 1);
+  TestExtras *tuple;
+  ScrDyn *tuple_capsule = test_extras_tuple_capsule(&tuple, test_extras_tuple_view);
+  scr_dyn_key_delete(tuple_capsule, zero, false);
+  assert(tuple->views == 1 && tuple->commits == 1);
+  const ScrDyn *tuple_view = tuple_capsule->v.typed_ref.materialized;
+  assert(tuple_view && tuple_view->kind == SCR_DYN_ARR && tuple_view->v.arr.len == 2);
+  assert(!scr_dyn_arr_has_index(tuple_view, 0));
+  scr_dyn_release(tuple_capsule);
+
+  TestExtras *frozen;
+  ScrDyn *frozen_capsule = test_extras_tuple_capsule(&frozen, test_extras_frozen_tuple_view);
+  scr_dyn_key_delete(frozen_capsule, zero, true);
+  assert(frozen->views == 1 && frozen->commits == 0);
+  assert(scr_exc_pending());
+  scr_exc_clear();
+  assert(scr_dyn_arr_has_index(frozen_capsule->v.typed_ref.materialized, 0));
+  scr_str_release(zero);
+  scr_dyn_release(frozen_capsule);
+
+  scr_str_release(extra);
+  scr_str_release(alpha);
+  scr_str_release(beta);
+  scr_str_release(bag_only);
+  scr_dyn_release(value);
+  scr_dyn_release(capsule);
+  scr_str_release(label);
+  scr_str_release(run);
+  assert(!scr_exc_pending());
+}
+
 /* scr_dyn_class_value_slot folds a class value's key at 32 bits, as
  * ir/class-key-index.ts classValueSlot does. classval:Foo folds to a word
  * whose length term and tail sum past INT32_MAX, so the arithmetic has to be
@@ -2288,10 +2831,13 @@ int main(void) {
   checked_storage();
   wide_layout_snapshot_growth();
   shared_property_keys();
+  layout_key_strings_bounded();
   named_record_assignment();
   checked_leaf_cycles();
   error_payload_cycles();
   checked_number_storage();
+  checked_number_nan_payload();
+  dyn_typeof_name_strings();
   buffered_leaf_release();
   json_intact_regions();
   parked_capsules();
@@ -2304,6 +2850,7 @@ int main(void) {
   record_source_get();
   record_source_hidden_key();
   stream_ref_member_questions();
+  class_extras_fast_path();
   /* Native Set boxes may own headerless scalar/string maps. Collecting an
    * enclosing cycle must neither trace those leaves nor skip their release. */
   for (int i = 0; i < 2000; i++) {

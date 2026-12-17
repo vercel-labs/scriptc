@@ -96,9 +96,10 @@ export function lanePlansEnabled(emitter: LlEmitter): boolean {
 
 /** Integers per vector for the target. The width is a property of the
  * target, not of a plan, so one plan lowers to every target's width. A
- * target without vector integers (wasm) gets width 1 and no plans. */
+ * WASI target carries SIMD128 (128-bit `v128`) unless the build turned it
+ * off, and a target without vector integers gets width 1 and no plans. */
 export function laneWidth(emitter: LlEmitter): number {
-  if (emitter.wasi) return 1;
+  if (emitter.wasi) return emitter.wasmSimd ? 4 : 1;
   const triple = emitter.targetTriple.toLowerCase();
   const host = triple || `${process.arch}-${process.platform}`;
   if (/^(aarch64|arm64)/.test(host)) return 4;
@@ -160,9 +161,11 @@ export function laneLoopPlan(emitter: LlEmitter, loop: IrStmt): LoweredLanePlan 
   const plan = state.plans.get(loop);
   if (plan === undefined || plan.shape === "outer") return null;
   // The lane body stores the accumulator's double slot directly; an int32
-  // local keeps an integer in that slot, and its copies handle those loops.
+  // local keeps an integer in that slot, and its copies handle those loops,
+  // and a float local keeps a float there.
   if (plan.shape !== "store") {
-    if (emitter.int32Locals.has(plan.accumulator)) return null;
+    if (emitter.int32Locals.has(plan.accumulator) || emitter.floatLocals.has(plan.accumulator))
+      return null;
     const binding = emitter.binding(plan.accumulator);
     if (binding.kind !== "local" || binding.type.kind !== "f64") return null;
   }
@@ -565,30 +568,25 @@ function emitVectorToUint32(emitter: LlEmitter, value: string, width: number): s
   return low;
 }
 
-/** ToUint8Clamp as one lane of a vector, the same branch-free form the
- * scalar store uses: NaN and values at most 0 store 0, values at least 255
- * store 255, and the others round to nearest with ties to even. */
+/** ToUint8Clamp as one lane of a vector, the same form the scalar store uses:
+ * NaN and values at most 0 store 0, values at least 255 store 255, and the
+ * others round to nearest with ties to even. */
 function emitVectorClamp(emitter: LlEmitter, value: string, width: number): string {
   const B = emitter.B;
   const v = `<${width} x double>`;
-  const positive = B.tmp(),
+  emitter.declare(`declare ${v} @llvm.maximumnum.v${width}f64(${v}, ${v})`);
+  emitter.declare(`declare ${v} @llvm.minnum.v${width}f64(${v}, ${v})`);
+  emitter.declare(`declare ${v} @llvm.roundeven.v${width}f64(${v})`);
+  const low = B.tmp(),
     high = B.tmp(),
-    shifted = B.tmp(),
-    rounded = B.tmp(),
-    upper = B.tmp(),
-    clamped = B.tmp();
-  B.line(`${positive} = fcmp ogt ${v} ${value}, ${vectorSplatLiteral("double", "0.0")}`);
-  B.line(`${high} = fcmp oge ${v} ${value}, ${vectorSplatLiteral("double", "255.0")}`);
-  B.line(`${shifted} = fadd ${v} ${value}, ${vectorSplatLiteral("double", "4503599627370496.0")}`);
-  B.line(
-    `${rounded} = fsub ${v} ${shifted}, ${vectorSplatLiteral("double", "4503599627370496.0")}`,
-  );
-  B.line(
-    `${upper} = select <${width} x i1> ${high}, ${v} ${vectorSplatLiteral("double", "255.0")}, ${v} ${rounded}`,
-  );
-  B.line(`${clamped} = select <${width} x i1> ${positive}, ${v} ${upper}, ${v} zeroinitializer`);
+    rounded = B.tmp();
+  const zero = splatValue(emitter, "double", "0.0", width);
+  const ceiling = splatValue(emitter, "double", "255.0", width);
+  B.line(`${low} = call ${v} @llvm.maximumnum.v${width}f64(${v} ${value}, ${v} ${zero})`);
+  B.line(`${high} = call ${v} @llvm.minnum.v${width}f64(${v} ${low}, ${v} ${ceiling})`);
+  B.line(`${rounded} = call ${v} @llvm.roundeven.v${width}f64(${v} ${high})`);
   const out = B.tmp();
-  B.line(`${out} = fptoui ${v} ${clamped} to <${width} x i32>`);
+  B.line(`${out} = fptoui ${v} ${rounded} to <${width} x i32>`);
   return out;
 }
 
@@ -892,8 +890,15 @@ function emitLaneStore(
   B.line(`${more} = icmp ult ${size} ${index}, ${entry.limit}`);
   B.condBr(more, body, exit);
   B.startBlock(body);
+  // The lane indices are 64-bit on every target, so a 32-bit induction (a
+  // wasm32 build's index local) widens at its load: splatting the i32 value
+  // into an i64 vector would be invalid IR.
+  const wideIndex = size === "i64" ? index : B.tmp();
+  if (size !== "i64") B.line(`${wideIndex} = sext i32 ${index} to i64`);
   const indices = B.tmp();
-  B.line(`${indices} = add <${width} x i64> ${steps}, ${splatValue(emitter, "i64", index, width)}`);
+  B.line(
+    `${indices} = add <${width} x i64> ${steps}, ${splatValue(emitter, "i64", wideIndex, width)}`,
+  );
   const ctx: StoreContext = {
     width,
     data: entry.data,
@@ -1189,7 +1194,12 @@ export function outerLanePlan(emitter: LlEmitter, loop: IrStmt): OuterLoop | nul
   // body writes; the integer copies and the int32 kinds keep their values
   // somewhere else.
   const own = (id: string): string | null => {
-    if (emitter.integerLoopBindings.has(id) || emitter.int32Locals.has(id)) return null;
+    if (
+      emitter.integerLoopBindings.has(id) ||
+      emitter.int32Locals.has(id) ||
+      emitter.floatLocals.has(id)
+    )
+      return null;
     const binding = emitter.binding(id);
     return binding.kind === "local" && binding.type.kind === "f64" ? binding.slot : null;
   };

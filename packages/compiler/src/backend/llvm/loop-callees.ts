@@ -1,5 +1,6 @@
 import type { IrExpr, IrModule, IrStmt } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import { expandedNodes, type InlineCost } from "./inline-budget.js";
 
 /** Statements a callee may have, counting nested ones. */
 const MAX_STATEMENTS = 12;
@@ -8,6 +9,10 @@ const MAX_CALL_SITES = 2;
 /** The longest run of bodies a loop may pull in, the leaf included, so that
  * a copied chain stays small. */
 const MAX_INLINE_DEPTH = 4;
+/** The most IR nodes a copied chain may expand to, its leafs included: each
+ * body is copied again at every call site that reaches it, and only chains
+ * whose whole copy fits are marked. */
+const MAX_EXPANDED_NODES = 160;
 
 /** Expressions that run other code: a callee that has none calls nothing,
  * so inlining it never inlines a call chain or a recursion. */
@@ -52,8 +57,10 @@ interface Shape {
   leaf: boolean;
   /** Every call is a direct `call` naming its callee. */
   directCalls: boolean;
-  /** The functions the direct calls name. */
-  calls: Set<string>;
+  /** The functions the direct calls name, once per call site. */
+  calls: Map<string, number>;
+  /** The body's IR nodes, counted until it passes MAX_STATEMENTS. */
+  nodes: number;
 }
 
 /** Small functions that are called only from inside loops: a per-element
@@ -82,26 +89,36 @@ interface Shape {
  * ride along with it, and so does every call of a body those calls reach, so
  * each is marked where its own body is emitted: the loop then holds the whole
  * chain and keeps no per-element call. A function joins only once everything
- * it calls has, so a recursive one never does. */
+ * it calls has, so a recursive one never does.
+ *
+ * The chain is copied at each call site that reaches it, so a chain whose
+ * bodies call their predecessor more than once grows at every layer. A body
+ * therefore joins only while the copy it expands to — its own nodes plus
+ * those of every body it reaches, once per call site — stays within
+ * MAX_EXPANDED_NODES. A chain past the budget keeps LLVM's cost model at
+ * its call sites instead of being expanded. */
 export function findLoopCallees(mod: IrModule): LoopInlining {
   if (mod.lib !== undefined) return NOTHING_INLINED;
   const shapes = new Map<string, Shape>();
   for (const fn of mod.functions) {
     let statements = 0;
+    let nodes = 0;
     let loops = 0;
     let leaf = true;
     let directCalls = true;
-    const calls = new Set<string>();
+    const calls = new Map<string, number>();
     const expr = (e: IrExpr): boolean => {
+      nodes++;
       if (CALLS.has(e.kind)) {
         leaf = false;
-        if (e.kind === "call") calls.add(e.callee);
+        if (e.kind === "call") calls.set(e.callee, (calls.get(e.callee) ?? 0) + 1);
         else directCalls = false;
       }
       return everyExprChild(e, expr, stmt);
     };
     const stmt = (s: IrStmt): boolean => {
       statements++;
+      nodes++;
       if (isLoop(s)) loops++;
       return statements <= MAX_STATEMENTS && loops <= 1 && everyStmtChild(s, expr, stmt);
     };
@@ -113,6 +130,7 @@ export function findLoopCallees(mod: IrModule): LoopInlining {
       leaf,
       directCalls,
       calls,
+      nodes,
     });
   }
   // Bodies a loop may hold: leaves first, then each small function whose
@@ -129,19 +147,20 @@ export function findLoopCallees(mod: IrModule): LoopInlining {
       if (!shape.inlinable || !shape.bounded || !shape.directCalls) continue;
       if (shape.leaf || shape.calls.size === 0) continue;
       let onlyBodies = true;
-      for (const callee of shape.calls) if (!bodies.has(callee)) onlyBodies = false;
+      for (const callee of shape.calls.keys()) if (!bodies.has(callee)) onlyBodies = false;
       if (onlyBodies) added.push(name);
     }
     if (added.length === 0) break;
     for (const name of added) bodies.add(name);
   }
-  if (bodies.size === 0) return NOTHING_INLINED;
+  const inlinable = budgetedBodies(bodies, shapes);
+  if (inlinable.size === 0) return NOTHING_INLINED;
   // Call sites of each candidate, and whether every one is inside a loop.
   const sites = new Map<string, { count: number; inLoops: boolean }>();
   for (const fn of mod.functions) {
     let depth = 0;
     const expr = (e: IrExpr): boolean => {
-      if (e.kind === "call" && bodies.has(e.callee)) {
+      if (e.kind === "call" && inlinable.has(e.callee)) {
         const site = sites.get(e.callee) ?? { count: 0, inLoops: true };
         site.count++;
         if (depth === 0 || e.callee === fn.name) site.inLoops = false;
@@ -181,8 +200,8 @@ export function findLoopCallees(mod: IrModule): LoopInlining {
   const inlined = new Set<string>(callees);
   const pending = [...callees];
   while (pending.length > 0) {
-    for (const callee of shapes.get(pending.pop()!)!.calls) {
-      if (!bodies.has(callee) || inlined.has(callee)) continue;
+    for (const callee of shapes.get(pending.pop()!)!.calls.keys()) {
+      if (!inlinable.has(callee) || inlined.has(callee)) continue;
       inlined.add(callee);
       pending.push(callee);
     }
@@ -190,8 +209,32 @@ export function findLoopCallees(mod: IrModule): LoopInlining {
   const bodyCalls = new Map<string, ReadonlySet<string>>();
   for (const name of inlined) {
     const called = new Set<string>();
-    for (const callee of shapes.get(name)!.calls) if (bodies.has(callee)) called.add(callee);
+    for (const callee of shapes.get(name)!.calls.keys())
+      if (inlinable.has(callee)) called.add(callee);
     if (called.size > 0) bodyCalls.set(name, called);
   }
   return { callees, bodyCalls };
+}
+
+/** The bodies whose copy, with every body they reach, fits
+ * MAX_EXPANDED_NODES. Dropping a body also drops its calls from the
+ * copies around it, so the largest copies go first and the pass repeats
+ * until every remaining copy fits. */
+function budgetedBodies(
+  structural: ReadonlySet<string>,
+  shapes: ReadonlyMap<string, Shape>,
+): Set<string> {
+  let bodies = new Set(structural);
+  for (;;) {
+    const costs = new Map<string, InlineCost>();
+    for (const name of bodies) {
+      const shape = shapes.get(name)!;
+      costs.set(name, { nodes: shape.nodes, calls: shape.calls });
+    }
+    const kept = new Set<string>();
+    for (const name of bodies)
+      if (expandedNodes(name, costs, MAX_EXPANDED_NODES) !== null) kept.add(name);
+    if (kept.size === bodies.size) return bodies;
+    bodies = kept;
+  }
 }

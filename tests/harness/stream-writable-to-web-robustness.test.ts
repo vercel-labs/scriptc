@@ -210,6 +210,172 @@ const outcome = await Promise.race([
 console.log("native sync abort " + outcome);
 `;
 
+// Creating the write's promise runs the async_hooks init callbacks. A hook
+// that destroys the backpressured writable and emits its error there runs the
+// adapter's end-of-stream handling before the write is recorded, so the
+// write must reject with that error rather than wait for a 'drain' the
+// destroyed stream never emits. Node resolves this write (the destroy clears
+// its writableNeedDrain before the adapter reads it) and errors the web
+// stream; the adapter answers it the way it answers a write whose own call
+// retired it, with the recorded error.
+const NATIVE_HOOK_DESTROY_DURING_WRITE = `import { Writable } from "node:stream";
+import { createHook } from "node:async_hooks";
+let armed = false;
+class Stuck extends Writable {
+  constructor() {
+    super({ highWaterMark: 1 });
+  }
+  _write() {
+    armed = true;
+  }
+}
+const target = new Stuck();
+target.on("error", () => {});
+createHook({
+  init(id, type) {
+    if (armed && type === "PROMISE") {
+      armed = false;
+      const error = new Error("hook destroy");
+      target.destroy(error);
+      target.emit("error", error);
+    }
+  },
+}).enable();
+const web = Writable.toWeb(target);
+const outcome = await Promise.race([
+  web.getWriter().write(new Uint8Array([120, 121])).then(
+    () => "resolved",
+    (error) => "rejected " + error.name + " " + error.message,
+  ),
+  new Promise((resolve) => setTimeout(() => resolve("pending"), 200)),
+]);
+console.log("hook destroy write " + outcome);
+console.log("destroyed " + target.destroyed);
+`;
+
+// The same window when the hook only emits 'error': the end-of-stream
+// handling retires the adapter before the write is recorded. Node leaves this
+// write pending; the adapter rejects it with the emitted error so a write
+// cannot strand.
+const NATIVE_HOOK_ERROR_DURING_WRITE = `import { Writable } from "node:stream";
+import { createHook } from "node:async_hooks";
+let armed = false;
+class Stuck extends Writable {
+  constructor() {
+    super({ highWaterMark: 1 });
+  }
+  _write() {
+    armed = true;
+  }
+}
+const target = new Stuck();
+target.on("error", () => {});
+createHook({
+  init(id, type) {
+    if (armed && type === "PROMISE") {
+      armed = false;
+      target.emit("error", new Error("hook error"));
+    }
+  },
+}).enable();
+const web = Writable.toWeb(target);
+const outcome = await Promise.race([
+  web.getWriter().write(new Uint8Array([120, 121])).then(
+    () => "resolved",
+    (error) => "rejected " + error.name + " " + error.message,
+  ),
+  new Promise((resolve) => setTimeout(() => resolve("pending"), 200)),
+]);
+console.log("hook error write " + outcome);
+console.log("destroyed " + target.destroyed);
+`;
+
+// A hook that destroys the backpressured writable without emitting 'error',
+// over a _destroy that holds its callback until the write settles: the
+// stream is errored and destroyed, but no 'error' or 'close' has run, so the
+// adapter's end-of-stream handling has not reached the write. The write must
+// still reject with the destroy's error, read from the stream's own state,
+// rather than wait for a 'drain' that never comes. Node resolves this write
+// (the destroy clears its writableNeedDrain before the adapter reads it).
+const NATIVE_HOOK_DESTROY_ERROR_WITHHELD = `import { Writable } from "node:stream";
+import { createHook } from "node:async_hooks";
+let armed = false;
+let release = null;
+class Stuck extends Writable {
+  constructor() {
+    super({ highWaterMark: 1 });
+  }
+  _write() {
+    armed = true;
+  }
+  _destroy(error, callback) {
+    release = () => callback(error);
+  }
+}
+const target = new Stuck();
+target.on("error", () => {});
+createHook({
+  init(id, type) {
+    if (armed && type === "PROMISE") {
+      armed = false;
+      target.destroy(new Error("boom"));
+    }
+  },
+}).enable();
+const web = Writable.toWeb(target);
+const outcome = await Promise.race([
+  web.getWriter().write(new Uint8Array([120, 121])).then(
+    () => "resolved",
+    (error) => "rejected " + error.name + " " + error.message,
+  ),
+  new Promise((resolve) => setTimeout(() => resolve("pending"), 200)),
+]);
+console.log("withheld destroy error write " + outcome);
+console.log("destroyed " + target.destroyed);
+if (release) release();
+`;
+
+// The same window when the hook destroys the writable without an error: the
+// stream is destroyed with no recorded error and no 'close' has run, so the
+// write rejects with the AbortError of a premature close.
+const NATIVE_HOOK_DESTROY_CLEAN_WITHHELD = `import { Writable } from "node:stream";
+import { createHook } from "node:async_hooks";
+let armed = false;
+let release = null;
+class Stuck extends Writable {
+  constructor() {
+    super({ highWaterMark: 1 });
+  }
+  _write() {
+    armed = true;
+  }
+  _destroy(error, callback) {
+    release = () => callback(error);
+  }
+}
+const target = new Stuck();
+target.on("error", () => {});
+createHook({
+  init(id, type) {
+    if (armed && type === "PROMISE") {
+      armed = false;
+      target.destroy();
+    }
+  },
+}).enable();
+const web = Writable.toWeb(target);
+const outcome = await Promise.race([
+  web.getWriter().write(new Uint8Array([120, 121])).then(
+    () => "resolved",
+    (error) => "rejected " + error.name,
+  ),
+  new Promise((resolve) => setTimeout(() => resolve("pending"), 200)),
+]);
+console.log("withheld clean destroy write " + outcome);
+console.log("destroyed " + target.destroyed);
+if (release) release();
+`;
+
 async function run(source: string): Promise<{ stdout: string; stderr: string; code: number }> {
   const outDir = mkdtempSync(join(tmpdir(), "scriptc-writable-to-web-robustness-"));
   const entry = join(outDir, "main.mjs");
@@ -262,4 +428,31 @@ test("a synchronous error inside a native abort settles the abort", async () => 
   const { stdout, code } = await run(NATIVE_SYNC_ERROR_DURING_ABORT);
   expect(code).toBe(0);
   expect(stdout).toContain("native sync abort resolved");
+});
+
+test("a destroy from an async_hooks init callback settles a backpressured write", async () => {
+  const { stdout, code } = await run(NATIVE_HOOK_DESTROY_DURING_WRITE);
+  expect(code).toBe(0);
+  expect(stdout).toContain("hook destroy write rejected Error hook destroy");
+  expect(stdout).toContain("destroyed true");
+});
+
+test("an error emitted from an async_hooks init callback settles a backpressured write", async () => {
+  const { stdout, code } = await run(NATIVE_HOOK_ERROR_DURING_WRITE);
+  expect(code).toBe(0);
+  expect(stdout).toContain("hook error write rejected Error hook error");
+});
+
+test("a destroy with an error and no 'error' event from an async_hooks init callback rejects a backpressured write", async () => {
+  const { stdout, code } = await run(NATIVE_HOOK_DESTROY_ERROR_WITHHELD);
+  expect(code).toBe(0);
+  expect(stdout).toContain("withheld destroy error write rejected Error boom");
+  expect(stdout).toContain("destroyed true");
+});
+
+test("a destroy without an error from an async_hooks init callback rejects a backpressured write with AbortError", async () => {
+  const { stdout, code } = await run(NATIVE_HOOK_DESTROY_CLEAN_WITHHELD);
+  expect(code).toBe(0);
+  expect(stdout).toContain("withheld clean destroy write rejected AbortError");
+  expect(stdout).toContain("destroyed true");
 });

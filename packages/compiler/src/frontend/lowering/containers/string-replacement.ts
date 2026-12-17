@@ -100,10 +100,11 @@ export function lowerStringReplacement(
     const locals = values.map((value) => lowerer.declareHiddenLocal("%replaceArg", value.type));
     const refs = locals.map((local) => varRef(local.id, local.type, loc));
     const callback = replacement.type.kind === "func";
-    const checkedReplacement =
-      replacement.type.kind === "dyn"
-        ? lowerer.coerceInto(args[1] ?? call, refs[2]!, STRING)
-        : refs[2]!;
+    // A checked replacement keeps its runtime identity: the replacement is
+    // callable or it is converted with ToString, and only the value itself
+    // can tell which. The regex helper makes that choice per match and the
+    // plain search below tests `typeof replacement === "function"`.
+    const dynamicReplacement = replacement.type.kind === "dyn";
     const plainSearch = lowerer.ensureString(refs[1]!, args[0] ?? call);
     const plain = lowerStringReplacementValues(
       lowerer,
@@ -111,34 +112,35 @@ export function lowerStringReplacement(
       method,
       refs[0]!,
       plainSearch,
-      checkedReplacement,
+      refs[2]!,
     );
     const result: IrExpr =
       search.type.kind === "dyn"
         ? {
             kind: "ternary",
             cond: { kind: "libCall", fn: "dyn.nativeRegexIs", args: [refs[1]!], type: BOOL, loc },
-            then: callback
-              ? {
-                  kind: "libCall",
-                  fn: "regex.replaceCallback",
-                  args: [
-                    refs[0]!,
-                    lowerer.coerceInto(args[0] ?? call, refs[1]!, REGEX),
-                    lowerer.coerceToExpected(refs[2]!, DYN),
-                    { kind: "boolLit", value: method === "replaceAll", type: BOOL, loc },
-                  ],
-                  type: STRING,
-                  loc,
-                }
-              : {
-                  kind: "regexIntrinsic",
-                  method,
-                  receiver: refs[0]!,
-                  args: [lowerer.coerceInto(args[0] ?? call, refs[1]!, REGEX), checkedReplacement],
-                  type: STRING,
-                  loc,
-                },
+            then:
+              callback || dynamicReplacement
+                ? {
+                    kind: "libCall",
+                    fn: "regex.replaceCallback",
+                    args: [
+                      refs[0]!,
+                      lowerer.coerceInto(args[0] ?? call, refs[1]!, REGEX),
+                      dynamicReplacement ? refs[2]! : lowerer.coerceToExpected(refs[2]!, DYN),
+                      { kind: "boolLit", value: method === "replaceAll", type: BOOL, loc },
+                    ],
+                    type: STRING,
+                    loc,
+                  }
+                : {
+                    kind: "regexIntrinsic",
+                    method,
+                    receiver: refs[0]!,
+                    args: [lowerer.coerceInto(args[0] ?? call, refs[1]!, REGEX), refs[2]!],
+                    type: STRING,
+                    loc,
+                  },
             else_: plain,
             type: STRING,
             loc,
@@ -184,21 +186,25 @@ function lowerStringReplacementValues(
       loc,
     };
   }
-  const callback = replacement.type;
-  if (callback.kind !== "func") {
-    throw new InternalCompilerError(`string .${method} replacement of type ${callback.kind}`);
+  const replacementType = replacement.type;
+  const dynamic = replacementType.kind === "dyn";
+  if (!dynamic && replacementType.kind !== "func") {
+    throw new InternalCompilerError(
+      `string .${method} replacement of type ${replacementType.kind}`,
+    );
   }
   // A checked parameter receives the boxed argument (undefined after the
   // subject), and a checked, number or boolean result converts with
   // ToString.
   const full = [STRING, F64, STRING];
-  const ret = callback.ret.kind;
+  const ret = dynamic ? null : replacementType.ret.kind;
   if (
-    (ret !== "string" && ret !== "dyn" && ret !== "f64" && ret !== "bool") ||
-    !callback.params.every(
-      (type, index) =>
-        type.kind === "dyn" || (index < full.length && typeEquals(type, full[index]!)),
-    )
+    !dynamic &&
+    ((ret !== "string" && ret !== "dyn" && ret !== "f64" && ret !== "bool") ||
+      !replacementType.params.every(
+        (type, index) =>
+          type.kind === "dyn" || (index < full.length && typeEquals(type, full[index]!)),
+      ))
   ) {
     lowerer.noLowering(
       `string .${method} callback signature`,
@@ -206,14 +212,14 @@ function lowerStringReplacementValues(
       "use a callback returning string with a prefix of (match: string, offset: number, subject: string)",
     );
   }
-  const key = `str.${method}:${typeKey(replacement.type)}`;
+  const key = `str.${method}:${typeKey(replacementType)}`;
   let helper = lowerer.valueHelpers.get(key);
   if (!helper) {
     helper = keyedHelperName(lowerer, `%str.${method}`, key);
     lowerer.valueHelpers.set(key, helper);
     const subject = varRef("s.0", STRING, loc);
     const needle = varRef("search.0", STRING, loc);
-    const replace = varRef("replace.0", replacement.type, loc);
+    const replace = varRef("replace.0", replacementType, loc);
     const cursor = varRef("cursor.0", F64, loc);
     const end = varRef("end.0", F64, loc);
     const match = varRef("match.0", F64, loc);
@@ -221,21 +227,40 @@ function lowerStringReplacementValues(
     const chunksType = arrayOf(STRING);
     const chunks = varRef("chunks.0", chunksType, loc);
     const builder = stringBuilder(loc, chunks);
-    const result: IrExpr = {
-      kind: "callValue",
-      callee: replace,
-      args: callback.params.map((type, index) => {
-        const arg = [needle, match, subject][index];
-        if (arg === undefined) return dynUndefinedExpr(loc);
-        return type.kind === "dyn" ? lowerer.coerceToExpected(arg, DYN) : arg;
-      }),
-      type: callback.ret,
-      loc,
-    };
-    const value: IrExpr =
-      ret === "dyn"
-        ? { kind: "libCall", fn: "dyn.toStringCoerce", args: [result], type: STRING, loc }
-        : lowerer.ensureString(result, call);
+    let value: IrExpr;
+    if (dynamic) {
+      // A callable replacement is invoked as `replace(match, offset,
+      // subject)` and its result converts with ToString.
+      const call: IrExpr = {
+        kind: "dynCall",
+        callee: replace,
+        calleeName: "replacement",
+        args: [
+          lowerer.coerceToExpected(needle, DYN),
+          lowerer.coerceToExpected(match, DYN),
+          lowerer.coerceToExpected(subject, DYN),
+        ],
+        type: DYN,
+        loc,
+      };
+      value = { kind: "libCall", fn: "dyn.toStringCoerce", args: [call], type: STRING, loc };
+    } else {
+      const result: IrExpr = {
+        kind: "callValue",
+        callee: replace,
+        args: replacementType.params.map((type, index) => {
+          const arg = [needle, match, subject][index];
+          if (arg === undefined) return dynUndefinedExpr(loc);
+          return type.kind === "dyn" ? lowerer.coerceToExpected(arg, DYN) : arg;
+        }),
+        type: replacementType.ret,
+        loc,
+      };
+      value =
+        ret === "dyn"
+          ? { kind: "libCall", fn: "dyn.toStringCoerce", args: [result], type: STRING, loc }
+          : lowerer.ensureString(result, call);
+    }
     const stop: IrStmt = { kind: "break", loc };
     const body: IrStmt[] = [
       builder.declare("chunks.0", { kind: "arrayLit", elems: [], type: chunksType, loc }),
@@ -288,7 +313,7 @@ function lowerStringReplacementValues(
     const params = [
       { localId: "s.0", name: "s", type: STRING },
       { localId: "search.0", name: "search", type: STRING },
-      { localId: "replace.0", name: "replace", type: replacement.type },
+      { localId: "replace.0", name: "replace", type: replacementType },
     ];
     lowerer.liftedFns.push({
       name: helper,
@@ -313,7 +338,36 @@ function lowerStringReplacementValues(
       loc,
     });
   }
-  return { kind: "call", callee: helper, args: [receiver, search, replacement], type: STRING, loc };
+  const helperCall: IrExpr = {
+    kind: "call",
+    callee: helper,
+    args: [receiver, search, replacement],
+    type: STRING,
+    loc,
+  };
+  if (!dynamic) return helperCall;
+  // A checked replacement that is not callable is a template: ToString it
+  // and expand `$$`, `$&`, `` $` `` and `$'` in one runtime pass. Only the
+  // chosen branch runs, so a callable is never converted to source text.
+  return {
+    kind: "ternary",
+    cond: { kind: "dynTest", test: "function", value: replacement, type: BOOL, loc },
+    then: helperCall,
+    else_: {
+      kind: "libCall",
+      fn: "str.replaceLiteral",
+      args: [
+        receiver,
+        search,
+        { kind: "libCall", fn: "dyn.toStringCoerce", args: [replacement], type: STRING, loc },
+        { kind: "boolLit", value: method === "replaceAll", type: BOOL, loc },
+      ],
+      type: STRING,
+      loc,
+    },
+    type: STRING,
+    loc,
+  };
 }
 
 function stringBuilder(loc: SrcLoc, chunks: IrExpr) {

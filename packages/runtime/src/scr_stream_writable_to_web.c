@@ -325,20 +325,26 @@ static ScrDyn *stw3_write(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
    * error already took away. */
   ScrStream *w = scr_stream_retain(c->writable);
   bool accepted = scr_stream_write_dyn(w, chunk, NULL);
-  bool retired = c->writable == NULL;
+  /* Creating the promise runs the async_hooks init callbacks, which can end,
+   * destroy or error the writable before this write is recorded anywhere.
+   * The adapter's state is read only after the promise exists, so a hook's
+   * teardown is seen here rather than leaving a drain wait on a stream that
+   * will never emit 'drain'. */
   ScrPromise *p = scr_promise_new();
+  bool retired = c->writable == NULL;
+  ScrError *failed_now = NULL;
   if (scr_exc_pending()) {
     /* The native write refused the chunk outright (write after end, an
      * encoding it does not know): the sink's throw rejects this write. */
     scr_promise_reject_pending(p);
     if (scr_exc_pending()) scr_exc_clear();
   } else if (retired) {
-    /* The write synchronously ended or errored the stream: end-of-stream
-     * handling ran inside it, retired the adapter, and let go of the
-     * writable. Answer this write the way a write that reaches a retired
-     * adapter is answered instead of reading through the cleared pointer; an
-     * error that retired it is this write's error, as the retired branch above
-     * answers it. */
+    /* The write (or a hook run by the promise's creation) synchronously ended
+     * or errored the stream: end-of-stream handling ran, retired the adapter,
+     * and let go of the writable. Answer this write the way a write that
+     * reaches a retired adapter is answered instead of reading through the
+     * cleared pointer; an error that retired it is this write's error, as the
+     * retired branch above answers it. */
     if (c->error) stw3_reject(p, c->error);
     else scr_promise_fulfill_void(p);
   } else if (!needed && accepted) {
@@ -347,6 +353,26 @@ static ScrDyn *stw3_write(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
     /* The write answered false but the stream needs no drain (a synchronous
      * failure clears its queue): Node resolves this write at once. */
     scr_promise_fulfill_void(p);
+  } else if ((failed_now = scr_stream_errored(w)) != NULL ||
+             scr_stream_prop(w, "destroyed") != 0) {
+    /* The write would wait for 'drain', but the stream failed or was
+     * destroyed while the promise was being made and its end-of-stream
+     * handling has not reached this write: no 'drain' can come, so the write
+     * rejects now with the stream's error, as Node's end-of-stream handler
+     * rejects the waiting write (a destroy without an error is its premature
+     * close, an AbortError). */
+    ScrError *reason = failed_now ? failed_now : c->error;
+    if (reason) {
+      stw3_reject(p, reason);
+    } else {
+      ScrError *abort = scr_error_abort(NULL);
+      if (abort) {
+        stw3_reject(p, abort);
+        scr_error_release(abort);
+      } else {
+        scr_promise_fulfill_void(p);
+      }
+    }
   } else {
     if (c->drain_cl) {
       /* A write cannot overtake a waiting one, but a stale wait is settled
@@ -373,6 +399,7 @@ static ScrDyn *stw3_write(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
     c->drain_name = drain_name;
     c->drain_cl = drain_cl;
   }
+  if (failed_now) scr_error_release(failed_now);
   scr_stream_release(w);
   ScrDyn *out = scr_dyn_new_promise(p);
   scr_promise_release(p);

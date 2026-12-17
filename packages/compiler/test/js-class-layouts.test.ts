@@ -246,3 +246,59 @@ console.log(cross(new Square()).size, cross({ sides: 3, label: "plain" }).label)
   expect(helper).toBeDefined();
   expect(JSON.stringify(helper!.body)).toContain('"className":"Square"');
 });
+
+test("a constructor's nested early return keeps JavaScript field creation tracking", async () => {
+  const before = `
+class Job {
+  constructor(kind) {
+    this.kind = kind;
+    if (kind === "skip") return;
+    this.count = 1;
+  }
+  report() {
+    return this.kind;
+  }
+}
+console.log(new Job("skip").report());
+`;
+  expect(layout(await lower(before), "Job").tracks).toBe(true);
+  // A return in a nested function belongs to that function, not to the
+  // constructor, so the fields after the statement that holds it are created
+  // as usual.
+  const nestedFunction = `
+class Job {
+  constructor(kind) {
+    this.kind = kind;
+    const pick = () => {
+      if (!kind) return 0;
+      return 1;
+    };
+    this.count = pick();
+  }
+  report() {
+    return this.kind;
+  }
+}
+console.log(new Job("run").report());
+`;
+  expect(layout(await lower(nestedFunction), "Job").tracks).toBe(false);
+  // A `function` declaration is a statement of its own, and the returns in it
+  // belong to that function, not to the constructor that declares it.
+  const nestedDeclaration = `
+class Job {
+  constructor(kind) {
+    this.kind = kind;
+    function pick(value) {
+      if (!value) return 0;
+      return 1;
+    }
+    this.count = pick(kind);
+  }
+  report() {
+    return this.kind;
+  }
+}
+console.log(new Job("run").report());
+`;
+  expect(layout(await lower(nestedDeclaration), "Job").tracks).toBe(false);
+});

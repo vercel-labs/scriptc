@@ -4,9 +4,18 @@ import { everyStmtList } from "../../ir/traverse.js";
 import type { IrNodeIndex } from "../../ir/node-index.js";
 import { isLazyGroupRun } from "../lazy-initializers.js";
 
-/** The per-function node budget emitFunction has always used for a lifted
- * closure body. */
-export const ALWAYS_INLINE_NODE_BUDGET = 120;
+/** The per-function node budget for the inline hint on a lifted closure
+ * body. */
+export const INLINE_HINT_NODE_BUDGET = 120;
+
+/** How many nodes of closure copies any one caller may be offered. A small
+ * closure's budget is per body, so a large function can still gather dozens
+ * of them (setThumb calls `min()` 15 times, `max()` 9): the inliner weighs
+ * every hinted site, and the address-taken original has to stay, so the
+ * copies a caller takes grow it by their sum. A caller past this budget
+ * keeps no hints; its calls stay direct calls the cost model decides on,
+ * and small functions keep the hint. */
+export const INLINE_HINT_PER_CALLER_BUDGET = INLINE_HINT_NODE_BUDGET;
 
 /** No transitive inlined size ever needs to exceed this: every value at or
  * above it is rejected by the budget, and the cap keeps the multiplications
@@ -42,7 +51,7 @@ function versionedNames(mod: IrModule): Set<string> {
   return names;
 }
 
-/** Whether a lifted closure body may receive the alwaysinline hint at all,
+/** Whether a lifted closure body may receive the inline hint at all,
  * ignoring size: the same shape and name tests emitFunction applies before
  * the size budget. */
 function eligible(fn: IrFunction, versioned: ReadonlySet<string>): boolean {
@@ -66,13 +75,14 @@ function callTarget(
   return undefined;
 }
 
-/** The alwaysinline hint a lifted closure body may carry: its own node count
+/** The inline hint a lifted closure body may carry: its own node count
  * stays small AND its TRANSITIVE inlined expansion stays within the same
  * budget.
  *
- * A closure that calls another alwaysinline closure twice is copied twice
- * into its caller; a chain of such closures turns linear source into 2^depth
- * emitted code. The per-function cap cannot see that: every layer is small.
+ * A closure that calls another hinted closure twice is copied twice into its
+ * caller once the inliner takes both; a chain of such closures can turn
+ * linear source into 2^depth emitted code. The per-function cap cannot see
+ * that: every layer is small.
  * This pass budgets the size LLVM will actually inline — the body's own
  * nodes plus, at every devirtualized call site, the transitive inlined size
  * of the callee — so a chain stops receiving the hint once the expansion
@@ -83,14 +93,14 @@ function callTarget(
  * its direct entry (constant-callbacks.ts): a global or local binding that
  * every write leaves holding one closure is devirtualized in the emitted IR,
  * and only such a site inherits the callee's expansion. */
-export function findAlwaysInlineClosures(
+export function findInlineHintClosures(
   mod: IrModule,
   nodes: IrNodeIndex,
   callbacks: ReadonlyMap<string, ReadonlyMap<string, string>>,
 ): ReadonlySet<string> {
   const byName = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const versioned = versionedNames(mod);
-  // Per function, each devirtualized call site naming an alwaysinline-eligible
+  // Per function, each devirtualized call site naming an inline-hint-eligible
   // closure, and how many times it names it. Everything else cannot be
   // copied into the caller by the hint.
   const calls = new Map<string, Map<string, number>>();
@@ -154,7 +164,143 @@ export function findAlwaysInlineClosures(
   const marked = new Set<string>();
   for (const fn of mod.functions) {
     if (!eligible(fn, versioned)) continue;
-    if (sizeOf(fn.name) <= ALWAYS_INLINE_NODE_BUDGET) marked.add(fn.name);
+    if (sizeOf(fn.name) <= INLINE_HINT_NODE_BUDGET) marked.add(fn.name);
   }
+  // What every caller may copy into itself: each direct call site can copy
+  // its callee's transitive expansion. A caller at or under the budget keeps
+  // all its hints; one past it keeps none, because the hint is per
+  // definition and the copies it invites cannot be limited per call site.
+  const demoted = new Set<string>();
+  for (const fn of mod.functions) {
+    const callees = calls.get(fn.name);
+    if (callees === undefined) continue;
+    let copied = 0;
+    for (const [callee, count] of callees) {
+      if (!marked.has(callee)) continue;
+      const inner = sizeOf(callee);
+      if (Number.isFinite(inner)) copied += inner * count;
+    }
+    if (copied <= INLINE_HINT_PER_CALLER_BUDGET) continue;
+    for (const callee of callees.keys()) if (marked.has(callee)) demoted.add(callee);
+  }
+  for (const name of demoted) marked.delete(name);
   return marked;
+}
+
+/* A bounded transitive cost for inlined call chains.
+ *
+ * An inlined call copies its callee's body into the caller, and
+ * every inlined call inside that body is copied with it. A compact
+ * chain of small functions can therefore expand at each call site to the
+ * size of the whole chain, and a chain that calls its predecessor more than
+ * once multiplies at every layer. The inlining heuristics
+ * (loop-callees.ts, loop-entry-versions.ts) ask this module whether the
+ * expansion a candidate drags in stays within a budget before they mark a
+ * call; a chain that passes the budget, or that revisits a body on its own
+ * copy path, is left to LLVM's cost model. */
+
+/** What one function contributes to an inlined copy. */
+export interface InlineCost {
+  /** The body's size in the units the caller counts (IR nodes or
+   * statements), including nested ones. */
+  readonly nodes: number;
+  /** Direct call sites in the body, by callee name. */
+  readonly calls: ReadonlyMap<string, number>;
+}
+
+/** The size a copy of `name` expands to: its own body plus, for every
+ * direct call it makes, the callee's expanded size counted once per call
+ * site. Calls to functions absent from `costs` (runtime entry points and
+ * other bodies the caller leaves to LLVM) copy nothing.
+ *
+ * Returns null when the expansion passes `budget`, or when the copy path
+ * revisits a body (recursion and mutual recursion never fit).
+ *
+ * The walk keeps its own stack, so a long chain is declined by the budget
+ * rather than by the JS call stack. Each body is entered with only the
+ * budget its callers have left once their own size and their earlier
+ * copies are counted, so a chain that cannot fit stops at the first body
+ * past that budget instead of being walked to its end. */
+export function expandedNodes(
+  name: string,
+  costs: ReadonlyMap<string, InlineCost>,
+  budget: number,
+): number | null {
+  /** A body being expanded: its own size, the calls left to visit, and the
+   * running total of its size plus every copy it reached. */
+  interface Frame {
+    readonly name: string;
+    /** The budget this body and everything it calls may still use. */
+    readonly remaining: number;
+    readonly calls: readonly (readonly [string, number])[];
+    /** Call sites of this body in the copy that opened it. */
+    readonly sites: number;
+    next: number;
+    total: number;
+  }
+  /** A body's finished size (`null` when no copy fits) with its call
+   * sites, or a body opened for expansion. */
+  type Step = { readonly done: number | null; readonly sites: number } | { readonly frame: Frame };
+
+  const memo = new Map<string, number | null>();
+  const onPath = new Set<string>();
+  const stack: Frame[] = [];
+  const key = (current: string, remaining: number): string => `${remaining}\u0000${current}`;
+
+  // Answers a body's contribution directly when it needs no frame: a body
+  // already being copied is recursion, a body whose own size passes what is
+  // left cannot fit, and a body with no entry here copies nothing. A memo
+  // hit repeats a size measured under the same remaining budget; its `null`
+  // says no copy of that body fits in it.
+  const open = (current: string, remaining: number, sites: number): Step => {
+    if (remaining < 0 || onPath.has(current)) return { done: null, sites };
+    const cached = memo.get(key(current, remaining));
+    if (cached !== undefined) return { done: cached, sites };
+    const cost = costs.get(current);
+    if (cost === undefined) return { done: 0, sites };
+    if (cost.nodes > remaining) return { done: null, sites };
+    onPath.add(current);
+    return {
+      frame: {
+        name: current,
+        remaining,
+        calls: [...cost.calls],
+        sites,
+        next: 0,
+        total: cost.nodes,
+      },
+    };
+  };
+
+  const close = (frame: Frame, done: number | null): Step => {
+    stack.pop();
+    onPath.delete(frame.name);
+    memo.set(key(frame.name, frame.remaining), done);
+    return { done, sites: frame.sites };
+  };
+
+  let step = open(name, budget, 1);
+  for (;;) {
+    if ("frame" in step) stack.push(step.frame);
+    else {
+      // The size just measured belongs to the body on top of the stack.
+      if (stack.length === 0) return step.done;
+      const frame = stack[stack.length - 1]!;
+      if (step.done !== null) frame.total += step.done * step.sites;
+      // A copy that does not fit what its caller has left leaves nothing to
+      // count, in that caller or in any body above it.
+      if (step.done === null || frame.total > frame.remaining) {
+        step = close(frame, null);
+        continue;
+      }
+    }
+    // Visit the next call of the body on top, or finish it.
+    const frame = stack[stack.length - 1]!;
+    if (frame.next >= frame.calls.length) {
+      step = close(frame, frame.total);
+      continue;
+    }
+    const [callee, sites] = frame.calls[frame.next++]!;
+    step = open(callee, frame.remaining - frame.total, sites);
+  }
 }

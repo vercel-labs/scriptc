@@ -175,6 +175,36 @@ test("a collected resource cycle queues its destroy", async () => {
   expect(withoutContextWarning(result.stderr)).toBe("");
 });
 
+// A tracker that stores per-asyncId state in init and clears it in destroy is
+// the shape this pins: each tracked Promise closes its id exactly once, and the
+// destroy arrives from a later tick, never inside the release.
+test("dropping a tracked promise queues one destroy per init", async () => {
+  const result = await execFileAsync(bin, ["promdestroy"]);
+  expect(result.stdout).toBe("dropping a tracked promise queues one destroy per init\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("a collected promise cycle queues its destroy", async () => {
+  const result = await execFileAsync(bin, ["promcycledestroy"]);
+  expect(result.stdout).toBe("a collected promise cycle queues its destroy\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("queued promise destroys tear down with the marker", async () => {
+  const result = await execFileAsync(bin, ["promteardown"]);
+  expect(result.stdout).toBe("queued promise destroys tear down with the marker\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+// The tick teardown drops a release-queued destroy marker with the tick that
+// carried the last Promise reference: the queue is reset, not orphaned behind
+// the freed marker, and the next drop still schedules a drain.
+test("a discarded tick drops the promise destroy it queued", async () => {
+  const result = await execFileAsync(bin, ["promdiscard"]);
+  expect(result.stdout).toBe("a discarded tick drops the promise destroy it queued\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
 test("due timers run by deadline, then by creation, before the turn's immediates", async () => {
   const result = await execFileAsync(bin, ["timers"]);
   expect(result.stdout).toBe(

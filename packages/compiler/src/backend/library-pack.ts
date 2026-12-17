@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { installBytes } from "../library/cache-primitives.js";
-import { emitNativeArtifact } from "./native-codegen.js";
+import { emitNativeArtifact, nativeProgramOptimizationLevel } from "./native-codegen.js";
 import { linkNativeExecutable } from "./linker.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { isZigDriver, type CcDriver } from "./native/driver.js";
@@ -41,6 +41,8 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit.
     ...(options.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
     ...(options.recordSourceGet === true ? { recordSourceGet: true } : {}),
+    ...(options.tracebacks === true ? { tracebacks: true } : {}),
+    ...(options.floatDigits === true ? { floatDigits: true } : {}),
     ...(options.arrJoinStr === true ? { arrJoinStr: true } : {}),
     // A checked cast of a dynamic value adopts the object through
     // scr_decl_adopt.c, and an instanceof on one walks the prototype through
@@ -57,6 +59,10 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // the SCR_FN_MEMBER_PROPS builds of scr_json.c and scr_dyn_invoke.c, the
     // same pair the executable lane links.
     ...(options.fnMemberProps === true ? { fnMemberProps: true } : {}),
+    // A JavaScript source that converts a primitive with Object() builds the
+    // wrapper through scr_js_wrapper_to_object; leaving the gate off drops
+    // scr_js_wrapper.c from the archive and the embedder's link fails on it.
+    ...(options.primitiveWrapper === true ? { primitiveWrapper: true } : {}),
     dc: false,
     dynAsync: false,
     events: false,
@@ -68,7 +74,11 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     utilPromisify: false,
     dynBuiltinClass: false,
     dynBuiltinStream: false,
-    parseArgs: false,
+    // util.isDeepStrictEqual and the other util entries the program calls
+    // live in scr_util.c and, with the symbol unit, scr_util_compare.c;
+    // leaving the gate off drops both from the archive and the embedder's
+    // link fails on scr_util_is_deep_strict_equal.
+    parseArgs: options.parseArgs ?? false,
     stream: false,
     net: false,
     http: false,
@@ -124,7 +134,7 @@ export async function compilePackedLibrary(
         llvm: await readFile(options.cPath, "utf8"),
         sourcePath: options.cPath,
         outputKind: "obj",
-        optimization: optimization === "dev" ? "0" : "2",
+        optimization: nativeProgramOptimizationLevel(optimization),
         target,
       });
       await mkdir(dirname(options.outPath), { recursive: true });
@@ -175,7 +185,7 @@ export async function compilePackedLibrary(
           llvm: source,
           sourcePath: options.cPath,
           outputKind: "obj",
-          optimization: optimization === "dev" ? "0" : "2",
+          optimization: nativeProgramOptimizationLevel(optimization),
           target,
         });
         return outputPath;

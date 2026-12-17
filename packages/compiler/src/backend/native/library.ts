@@ -19,6 +19,7 @@ import { type LibArchiveOptions } from "./contracts.js";
 import { clearCcCaches, ensureRuntimeObjects, stageRuntimeObjects } from "./runtime-objects.js";
 import { runtimeSrcDir, LIB_RUNTIME_SOURCES, runtimeFingerprint } from "./runtime-inputs.js";
 import { SANITIZER_FLAG } from "../sanitizer-checks.js";
+import { clangOptimizationFlag } from "../optimization.js";
 import {
   resolveCc,
   targetPlatform,
@@ -127,7 +128,18 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.zlib ? ["scr_zlib.c"] : []),
     ...(opts.x509 ? ["scr_x509.c"] : []),
     ...(opts.copying ? ["scr_copying.c"] : []),
+    // Native util parsing and comparison: the program names the parser's and
+    // the deep comparison's entry points, and the comparison object also
+    // needs the symbol unit the program selected. An archive that leaves
+    // them out links undefined from the embedder.
+    ...(opts.parseArgs ? ["scr_util.c"] : []),
+    ...(opts.parseArgs && opts.symbol ? ["scr_util_compare.c"] : []),
+    // Object(primitive) in a JavaScript source builds the wrapper through
+    // scr_js_wrapper.c, which the archive must carry for the embedder's link.
+    ...(opts.primitiveWrapper === true ? ["scr_js_wrapper.c"] : []),
     ...(opts.recordSourceGet === true ? ["scr_record_source_get.c"] : []),
+    ...(opts.tracebacks === true ? ["scr_traceback.c"] : []),
+    ...(opts.floatDigits === true ? ["scr_float_digits.c"] : []),
     ...(opts.arrJoinStr === true ? ["scr_arr_join_str.c"] : []),
     // A checked cast of a dynamic value adopts the object through
     // scr_decl_adopt.c, and an instanceof on one reads its prototype through
@@ -141,7 +153,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...driver.targetArgs,
     ...(sanitize
       ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionEliminationFlags(targetPlatform(driver)).compile,
     "-fno-math-errno",
     "-fno-strict-aliasing", // the emitted object model type-puns — see compileC's buildArgs

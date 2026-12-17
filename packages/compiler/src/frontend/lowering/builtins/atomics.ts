@@ -1,7 +1,8 @@
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer } from "../lowerer.js";
 import { locOf } from "../../program.js";
-import { BOOL, DYN, F64, type IrExpr, STRING, type SrcLoc } from "../../../ir/ir.js";
+import { BOOL, DYN, F64, type IrExpr, type IrType, STRING, type SrcLoc } from "../../../ir/ir.js";
+import { InternalCompilerError } from "../../../errors.js";
 import { dynArgumentPack } from "../call-arguments.js";
 import { dynUndefinedExpr } from "../../../ir/build.js";
 import { lowerOptionalArgument } from "../optional-arguments.js";
@@ -91,23 +92,24 @@ export function lowerAtomicsCall(
     return { kind: "seqExpr", stmts, result: answer, type: BOOL, loc };
   }
   const operation = OPERATIONS.indexOf(member);
-  if (operation < 0 && member !== "wait" && member !== "notify") {
+  if (operation < 0 && member !== "wait" && member !== "waitAsync" && member !== "notify") {
     lowerer.noLowering(
       `Atomics.${member}`,
       call,
-      "use integer load, store, exchange, compareExchange, add, sub, and, or, xor, wait or notify",
+      "use integer load, store, exchange, compareExchange, add, sub, and, or, xor, wait, waitAsync or notify",
       lowerer.checker.getSymbolAtLocation(access.name),
     );
   }
   const minimum =
-    member === "wait"
+    member === "wait" || member === "waitAsync"
       ? 3
       : member === "notify" || member === "load"
         ? 2
         : member === "compareExchange"
           ? 4
           : 3;
-  const maximum = member === "wait" ? 4 : member === "notify" ? 3 : minimum;
+  const maximum =
+    member === "wait" || member === "waitAsync" ? 4 : member === "notify" ? 3 : minimum;
   if (
     call.arguments.nodes.length < minimum ||
     call.arguments.nodes.length > maximum ||
@@ -127,18 +129,17 @@ export function lowerAtomicsCall(
   // An untyped array (a JavaScript `workerData` or field): the runtime
   // checks its kind and throws Node's TypeError for any other value.
   const dynamic = type?.kind === "dyn";
+  const waitForm = member === "wait" || member === "waitAsync" || member === "notify";
   if (
     !dynamic &&
     (type?.kind !== "bytes" ||
       !["i8", "u8", "i16", "u16", "i32", "u32"].includes(type.elem) ||
-      ((member === "wait" || member === "notify") && type.elem !== "i32"))
+      (waitForm && type.elem !== "i32"))
   ) {
     lowerer.noLowering(
       `Atomics.${member} over this array`,
       source,
-      member === "wait" || member === "notify"
-        ? "use an Int32Array"
-        : "use an 8-, 16-, or 32-bit integer typed array",
+      waitForm ? "use an Int32Array" : "use an 8-, 16-, or 32-bit integer typed array",
     );
   }
   const number = (value: number): IrExpr => ({ kind: "numLit", value, type: F64, loc });
@@ -147,6 +148,134 @@ export function lowerAtomicsCall(
       ? lowerOptionalArgument(lowerer, call.arguments.nodes[index]!, F64, number(fallback))
       : number(fallback);
   const index = arg(1, 0);
+  if (member === "waitAsync") {
+    /* Node's result: { async: false, value: "not-equal" | "timed-out" } or
+     * { async: true, value: Promise<"ok" | "timed-out"> }. The runtime call
+     * reports which arm (0 not-equal, 1 timed-out, 2 pending) and the
+     * pending arm takes the waiting promise from the second call, which
+     * runs only in that arm. */
+    const resultType = lowerer.irTypeOf(call);
+    const info = resultType.kind === "union" ? lowerer.unions.get(resultType.unionId) : undefined;
+    if (!info) {
+      lowerer.noLowering(
+        "Atomics.waitAsync's result",
+        call,
+        "hold the ES2024 WaitAsyncResult union (`{ async: false; value: … } | { async: true; value: Promise<…> }`)",
+      );
+    }
+    const armField = (tag: number, name: string): IrType | null => {
+      const arm = info?.arms[tag];
+      if (!arm || arm.kind !== "record") return null;
+      const shape = lowerer.shapes.get(arm.shapeId);
+      return shape?.fields.find((field) => field.name === name)?.type ?? null;
+    };
+    let pendingTag = -1;
+    let immediateTag = -1;
+    (info?.arms ?? []).forEach((_arm, tag) => {
+      const value = armField(tag, "value");
+      if (pendingTag < 0 && value?.kind === "promise") pendingTag = tag;
+      else if (immediateTag < 0 && value?.kind === "string") immediateTag = tag;
+    });
+    const pendingArm = pendingTag >= 0 ? info?.arms[pendingTag] : undefined;
+    const immediateArm = immediateTag >= 0 ? info?.arms[immediateTag] : undefined;
+    if (
+      !info ||
+      pendingArm?.kind !== "record" ||
+      immediateArm?.kind !== "record" ||
+      armField(pendingTag, "async")?.kind !== "bool" ||
+      armField(immediateTag, "async")?.kind !== "bool"
+    ) {
+      lowerer.noLowering(
+        "Atomics.waitAsync's result",
+        call,
+        "hold the ES2024 WaitAsyncResult union (`{ async: false; value: … } | { async: true; value: Promise<…> }`)",
+      );
+    }
+    const status = lowerer.declareHiddenLocal("%waitAsyncStatus", F64);
+    const statusRef = (): IrExpr => ({ kind: "varRef", localId: status.id, type: F64, loc });
+    const statusIs = (value: number): IrExpr => ({
+      kind: "bin",
+      op: "===",
+      left: statusRef(),
+      right: number(value),
+      type: BOOL,
+      loc,
+    });
+    const buildArm = (tag: number, asyncValue: boolean, value: IrExpr): IrExpr => {
+      const arm = info.arms[tag]!;
+      if (arm.kind !== "record")
+        throw new InternalCompilerError("llvm emitter bug: Atomics.waitAsync arm");
+      const shape = lowerer.shapes.get(arm.shapeId);
+      if (!shape) throw new InternalCompilerError("llvm emitter bug: Atomics.waitAsync shape");
+      const fields: { name: string; value: IrExpr }[] = [];
+      for (const field of shape.fields) {
+        if (field.name === "async")
+          fields.push({
+            name: field.name,
+            value: { kind: "boolLit", value: asyncValue, type: BOOL, loc },
+          });
+        else if (field.name === "value") fields.push({ name: field.name, value });
+        else lowerer.noLowering("Atomics.waitAsync's result", call);
+      }
+      return { kind: "recordLit", fields, type: arm, loc };
+    };
+    const pending: IrExpr = {
+      kind: "unionWrap",
+      unionId: info.id,
+      tag: pendingTag,
+      value: buildArm(pendingTag, true, {
+        kind: "libCall",
+        fn: "atomics.waitAsyncPromise",
+        args: [],
+        type: { kind: "promise", inner: STRING },
+        loc,
+      }),
+      type: resultType,
+      loc,
+    };
+    const immediate: IrExpr = {
+      kind: "unionWrap",
+      unionId: info.id,
+      tag: immediateTag,
+      value: buildArm(immediateTag, false, {
+        kind: "ternary",
+        cond: statusIs(0),
+        then: { kind: "strLit", value: "not-equal", type: STRING, loc },
+        else_: { kind: "strLit", value: "timed-out", type: STRING, loc },
+        type: STRING,
+        loc,
+      }),
+      type: resultType,
+      loc,
+    };
+    return {
+      kind: "seqExpr",
+      stmts: [
+        {
+          kind: "varDecl",
+          localId: status.id,
+          init: {
+            kind: "libCall",
+            fn: dynamic ? "atomics.waitAsyncDyn" : "atomics.waitAsync",
+            args: [array, index, arg(2, 0), arg(3, Infinity)],
+            type: F64,
+            loc,
+          },
+          loc,
+        },
+      ],
+      result: {
+        kind: "ternary",
+        cond: statusIs(2),
+        then: pending,
+        else_: immediate,
+        type: resultType,
+        loc,
+      },
+      type: resultType,
+      loc,
+    };
+  }
   if (member === "wait")
     return {
       kind: "libCall",

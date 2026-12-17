@@ -7,6 +7,8 @@ name: LLVM distribution
 # release archive, requires the two to give identical objects on this
 # checkout's helper inputs (scripts/check-llvm-dist.mjs), prints both
 # helpers' times, and attaches the archive to the LLVM_DIST_TAG release.
+# The macOS job builds static lld libraries for the helper's in-process
+# linker, which Homebrew's lld keg does not ship.
 # The arm64 build uses the profile collected on x64; its job log reports how
 # many functions the profile no longer matches. Run it after a profile refresh
 # or an LLVM version change, with a new LLVM_DIST_TAG.
@@ -45,7 +47,6 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-          cache: pnpm
       - name: Install LLVM's release archive and sources
         run: |
           sudo apt-get update
@@ -96,3 +97,62 @@ jobs:
               --notes "LLVM 22.1.8 built with ThinLTO and the helper profile, for the Linux LLVM helpers (scripts/build-llvm-dist.mjs)." ||
             gh release view "$tag" > /dev/null
           gh release upload "$tag" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+
+  macos-lld:
+    name: Build static lld (macOS ${{ matrix.arch }})
+    if: github.repository == 'vercel-labs/scriptc'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install LLVM 22 and the lld sources
+        run: |
+          brew install llvm@22 cmake ninja
+          base=https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8
+          curl -fL --retry 4 --retry-delay 30 -o "$RUNNER_TEMP/llvm-src.tar.xz" "$base/llvm-project-22.1.8.src.tar.xz"
+          sh scripts/verify-toolchain.sh "$RUNNER_TEMP/llvm-src.tar.xz" llvm-project-22.1.8.src.tar.xz
+          tar -xJf "$RUNNER_TEMP/llvm-src.tar.xz" -C "$RUNNER_TEMP"
+          rm "$RUNNER_TEMP/llvm-src.tar.xz"
+      - name: Build static LLVM and lld
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          prefix="$RUNNER_TEMP/dist/scriptc-lld-22.1.8-darwin-$ARCH"
+          llvm_prefix="$(brew --prefix llvm@22)"
+          # LLVM itself is built static here: Homebrew's LLVM exports a dylib,
+          # and lld built against it would keep that dependency.
+          CC="$llvm_prefix/bin/clang" CXX="$llvm_prefix/bin/clang++" \
+            node scripts/build-static-lld.mjs \
+              --source "$RUNNER_TEMP/llvm-project-22.1.8.src" \
+              --prefix "$prefix" \
+              --work "$RUNNER_TEMP/lld-build-work" \
+              --jobs 4
+          if ls "$prefix"/lib/liblld*.dylib >/dev/null 2>&1; then
+            echo "::error::the lld install is shared"; exit 1
+          fi
+          asset="$RUNNER_TEMP/scriptc-lld-22.1.8-darwin-$ARCH.tar.xz"
+          tar -C "$RUNNER_TEMP/dist" -cJf "$asset" "$(basename "$prefix")"
+          shasum -a 256 "$asset" | tee "$asset.sha256"
+      - name: Attach the archive to the release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          tag=$(node --input-type=module -e "import { LLVM_DIST_TAG } from './native/llvm-codegen/llvm-dist.mjs'; console.log(LLVM_DIST_TAG)")
+          asset="$RUNNER_TEMP/scriptc-lld-22.1.8-darwin-$ARCH.tar.xz"
+          gh release view "$tag" > /dev/null 2>&1 ||
+            gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --latest=false \
+              --notes "LLVM 22.1.8 built with ThinLTO and the helper profile, for the Linux LLVM helpers (scripts/build-llvm-dist.mjs)." ||
+            gh release view "$tag" > /dev/null
+          gh release upload "$tag" "$asset" "$asset.sha256" --clobber

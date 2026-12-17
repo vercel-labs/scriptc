@@ -148,7 +148,7 @@ import {
   generatorParamsBindAtCall,
   type ParamShape,
 } from "./call-signatures.js";
-import { omittedArgFor } from "./call-arguments.js";
+import { completeCallArgs, omittedArgFor, withTrailingEffects } from "./call-arguments.js";
 import {
   checkerTypeDescription,
   isGenericCallableMemberType,
@@ -525,6 +525,83 @@ function constructorReachesInstance(
 function unionHoldsEveryArm(lowerer: Lowerer, unionId: string, type: IrType): boolean {
   const arms = type.kind === "union" ? (lowerer.unions.get(type.unionId)?.arms ?? []) : [type];
   return arms.length > 0 && arms.every((arm) => lowerer.armTag(unionId, arm) >= 0);
+}
+
+/** The Map slots a JavaScript seed array literal cannot prove, or null.
+ * A pair literal's positions are typed by the checker, and a spread's
+ * entry type is evidence too when it is a two-position tuple. An entry
+ * spread typed as an ordinary array — an untyped callback's `[key, value]`
+ * result, or a checked-dynamic iterable — says nothing about either
+ * position: Node reads whatever index 0 and index 1 hold, so the checker's
+ * inferred Map slot types are a guess taken from the other entries and
+ * validating against them throws on the values the spread really
+ * contributes (`new Map([...dynEntries, ...typedEntries])`). The slots
+ * such a spread leaves open are the checked-dynamic ones. */
+function jsSpreadSeedSlots(
+  lowerer: Lowerer,
+  seed: ts.Expression,
+  mapped: IrType & { kind: "map" },
+): { key: IrType; value: IrType } | null {
+  if (!ts.isArrayLiteralExpression(seed)) return null;
+  // A slot holds what the map's entries store: a position type the slot
+  // (or one of its union arms) already admits needs no widening.
+  const admits = (slot: IrType, position: IrType): boolean =>
+    typeEquals(slot, position) ||
+    (slot.kind === "union" &&
+      (lowerer.unions.get(slot.unionId)?.arms.some((arm) => typeEquals(arm, position)) ?? false));
+  let key = mapped.key;
+  let value = mapped.value;
+  let changed = false;
+  for (const element of seed.elements.nodes) {
+    if (!ts.isSpreadElement(element)) continue;
+    const spread = lowerer.typeOf(element.expression);
+    const entry =
+      lowerer.checker.isArrayType(spread) || lowerer.checker.isTupleType(spread)
+        ? lowerer.checker.getTypeArguments(spread as ts.TypeReference)[0]
+        : undefined;
+    const mappedEntry = entry === undefined ? null : lowerer.mapTypeOf(entry);
+    const arms =
+      mappedEntry?.kind === "union"
+        ? (lowerer.unions.get(mappedEntry.unionId)?.arms ?? [])
+        : mappedEntry === null
+          ? []
+          : [mappedEntry];
+    const positions = arms.map((arm) => {
+      const shape = arm.kind === "record" ? lowerer.shapes.get(arm.shapeId) : undefined;
+      const keyField = shape?.tuple ? shape.fields.find((field) => field.name === "0") : undefined;
+      const valueField = shape?.tuple
+        ? shape.fields.find((field) => field.name === "1")
+        : undefined;
+      return keyField !== undefined && valueField !== undefined
+        ? { key: keyField.type, value: valueField.type }
+        : null;
+    });
+    // An entry this spread yields is an array Node reads by index (an
+    // untyped callback's `[k, v]`, a checked-dynamic iterable): its static
+    // type proves neither slot.
+    if (positions.length === 0 || positions.some((position) => position === null)) {
+      if (key.kind !== "dyn") {
+        key = DYN;
+        changed = true;
+      }
+      if (value.kind !== "dyn") {
+        value = DYN;
+        changed = true;
+      }
+      continue;
+    }
+    for (const position of positions as { key: IrType; value: IrType }[]) {
+      if (key.kind !== "dyn" && !admits(key, position.key)) {
+        key = DYN;
+        changed = true;
+      }
+      if (value.kind !== "dyn" && !admits(value, position.value)) {
+        value = DYN;
+        changed = true;
+      }
+    }
+  }
+  return changed ? { key, value } : null;
 }
 
 function indexSignatureLowers(lowerer: Lowerer, member: ts.IndexSignatureDeclaration): boolean {
@@ -1325,6 +1402,10 @@ export interface GenericClassInfo {
   typeParams: ts.Symbol[];
   family: ClassInfo;
   instances: Map<string, { name: string; info: ClassInfo | null; poisoned?: boolean }>;
+  /** The names the instances took, and the ordinal each name key's next
+   * name starts its search at, kept as instances are added. */
+  instanceNames?: Set<string>;
+  nameOrdinals?: Map<string, number>;
   /** The type parameters a conditional type in the class depends on
    * (literalSensitiveTypeParams), computed on first instantiation. */
   literalSensitive?: Set<ts.Symbol>;
@@ -6682,10 +6763,19 @@ export function genericClassInstanceType(
           .join(",")}`
       : "");
   const prefix = `${gci.family.def.name}%`;
-  const taken = new Set([...gci.instances.values()].map((instance) => instance.name));
-  let name = keyedHelperName(lowerer, prefix, nameKey, "");
-  for (let n = 1; taken.has(name); n++)
-    name = keyedHelperName(lowerer, prefix, `${nameKey}#${n}`, "");
+  // Instances are only added, so the names they take and the ordinal each
+  // name key's search ended at are kept with the family: a family with many
+  // alike-described instances probes each ordinal once, not once per
+  // instance.
+  const taken = (gci.instanceNames ??= new Set(
+    [...gci.instances.values()].map((instance) => instance.name),
+  ));
+  const ordinals = (gci.nameOrdinals ??= new Map());
+  let n = ordinals.get(nameKey) ?? 0;
+  let name = keyedHelperName(lowerer, prefix, n === 0 ? nameKey : `${nameKey}#${n}`, "");
+  while (taken.has(name)) name = keyedHelperName(lowerer, prefix, `${nameKey}#${++n}`, "");
+  ordinals.set(nameKey, n + 1);
+  taken.add(name);
   const entry: { name: string; info: ClassInfo | null; poisoned?: boolean } = { name, info: null };
   gci.instances.set(key, entry);
   const bindings = new Map<ts.Symbol, IrType>();
@@ -9456,24 +9546,10 @@ export function lowerClassExpressionInfo(
   // An Array subclass's methods build their results through the class's
   // species helper, which constructs the class by name; a function-local
   // class is constructed from the class value of its evaluation.
-  if (
-    local &&
-    expr.heritageClauses?.nodes.some(
-      (clause) =>
-        clause.token === ts.SyntaxKind.ExtendsKeyword &&
-        clause.types.nodes.some(
-          (base) =>
-            ts.isIdentifier(base.expression) && lowerer.isStdlibGlobal(base.expression, "Array"),
-        ),
-    )
-  ) {
-    lowerer.unsupported(
-      "SC1090",
-      expr,
-      "Array subclasses declared inside functions",
-      "declare the class at module level",
-    );
-  }
+  // An Array subclass declared inside a function is constructed from the
+  // class value its evaluation stored on the receiver the species is built
+  // from (array-classes.ts), so its methods and constructor work like a
+  // module-level class's.
   lowerer.collectingExprClasses.add(expr);
   try {
     // Heritage the class statement evaluates itself: a base chosen at run
@@ -14259,11 +14335,22 @@ function lowerProgramClassNew(
   refuseInheritedBuiltinCtorArgs(lowerer, info, expr);
   // A ctor-less chain into a builtin error base inherits both arguments;
   // each synthesized constructor forwards the same pair to its base.
-  const args = lowerer.inheritsBuiltinErrorCtor(info)
-    ? lowerer.errorConstructorArgs(expr.arguments?.nodes ?? [], loc, expr)
-    : lowerer.completeArgs(expr.arguments?.nodes ?? [], info.ctorParams, loc, expr);
+  // A constructor that names no parameter has no argument slot for a surplus
+  // operand's effects; they come back as `trailing`, to run between the
+  // (empty) argument list and the construction.
+  const { args, trailing } = lowerer.inheritsBuiltinErrorCtor(info)
+    ? { args: lowerer.errorConstructorArgs(expr.arguments?.nodes ?? [], loc, expr), trailing: [] }
+    : completeCallArgs(lowerer, expr.arguments?.nodes ?? [], info.ctorParams, loc, expr);
   for (let current: ClassInfo | null = info; current; current = current.base) {
-    if (current.def.baseValueGlobal)
+    if (current.def.baseValueGlobal) {
+      // The construction reads the class value as its callee, so nothing
+      // may run between the arguments and that read.
+      if (trailing.length > 0)
+        lowerer.unsupported(
+          "SC1090",
+          expr,
+          "surplus arguments with side effects (JS evaluates surplus arguments to a function without a rest parameter, then drops them; only effect-free surplus arguments compile)",
+        );
       return constructedValue(lowerer, info, {
         kind: "newValue",
         callee: classValueRef(lowerer, info, expr),
@@ -14271,14 +14358,18 @@ function lowerProgramClassNew(
         type: { kind: "object", className: info.def.name },
         loc,
       });
+    }
   }
-  return constructedValue(lowerer, info, {
-    kind: "new",
-    className: info.def.name,
-    args,
-    type: { kind: "object", className: info.def.name },
-    loc,
-  });
+  return withTrailingEffects(
+    constructedValue(lowerer, info, {
+      kind: "new",
+      className: info.def.name,
+      args,
+      type: { kind: "object", className: info.def.name },
+      loc,
+    }),
+    trailing,
+  );
 }
 
 /** The supported map layout a contextual type pins for `new Map()`: the type
@@ -15821,6 +15912,27 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
           expr,
           "a source whose map layouts differ (give the empty `new Map()` its type arguments)",
         );
+      }
+      // A JavaScript seed literal whose spreads the checker cannot type per
+      // entry (see jsSpreadSeedSlots): the inferred Map slots are a guess,
+      // and Node stores every entry's own key and value. Only an
+      // ANNOTATED map keeps its declared layout — explicit type arguments,
+      // a JSDoc collection type, or a contextual map type.
+      if (
+        seedArg &&
+        !entriesLit &&
+        mapped?.kind === "map" &&
+        (expr.typeArguments?.nodes.length ?? 0) === 0 &&
+        isJsSourceFile(ts.getSourceFileOfNode(expr))
+      ) {
+        const contextual = lowerer.checker.getContextualType(expr);
+        const declared =
+          inferred !== null ||
+          (contextual !== undefined && contextualMapLayout(lowerer, contextual) !== null);
+        if (!declared) {
+          const slots = jsSpreadSeedSlots(lowerer, seedArg, mapped);
+          if (slots) mapped = { kind: "map", key: slots.key, value: slots.value };
+        }
       }
       // A JavaScript source that patches Map.prototype makes the
       // constructor's `set` lookup observable, for a pair-literal seed too

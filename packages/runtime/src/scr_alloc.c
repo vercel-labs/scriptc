@@ -2956,6 +2956,7 @@ bool scr_sa_test_fail_move_back;
  * window's bounds. A grow never traps for this: the caller copies the block
  * into a fresh run instead, and the range that could not be mapped is burned
  * so no free list hands it out again. */
+#include <stdio.h> /* snprintf: musl's headers do not reach it through errno.h */
 static void scr_sa_move_refused(const char *what, int err, const void *p, size_t have, const void *q,
                                 size_t n) {
   char *w = __atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE);
@@ -3147,8 +3148,10 @@ size_t scr_mem_block_size(const void *p) {
 
 void *scr_mem_realloc(void *p, size_t n) {
   if (!p) return scr_mem_alloc(n);
-  /* A large window block stays in the window. */
-  uintptr_t w = (uintptr_t)scr_sa_window, woff = (uintptr_t)p - w;
+  /* A large window block stays in the window. The start is read atomically:
+   * a worker thread may reserve the window while this one reallocates. */
+  uintptr_t w = (uintptr_t)__atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE),
+            woff = (uintptr_t)p - w;
   if (w && woff < (uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT &&
       (scr_sa_chunks[woff >> SCR_SA_CHUNK_SHIFT] & SCR_SA_LARGE_TAG))
     return scr_mem_realloc_ref(p, n);
@@ -3160,8 +3163,9 @@ void *scr_mem_realloc(void *p, size_t n) {
 #ifdef SCR_WORKERS
   else if ((have = scr_sa_foreign_size(p)) != 0) {
     /* Another arena's block: move it into this thread's allocator. */
-  } else if (scr_sa_window && (uintptr_t)p - (uintptr_t)scr_sa_window <
-                                  (uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT) {
+  } else if (__atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE) &&
+             (uintptr_t)p - (uintptr_t)__atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE) <
+                 (uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT) {
     /* A block that went back with a discarded worker's memory. */
     have = 0;
   }

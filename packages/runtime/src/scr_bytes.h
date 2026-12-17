@@ -824,6 +824,10 @@ void scr_fs_stream_opts_chk(const ScrDyn *path, const ScrDyn *opts, const ScrStr
 bool scr_fs_stream_opts_valid(const ScrDyn *path, const ScrDyn *opts);
 ScrStr *scr_fs_stream_path(const ScrDyn *value);
 int scr_fs_stream_flags(const ScrDyn *flag, const char *fallback);
+/* `x instanceof fs.ReadStream` (readable != 0) or `fs.WriteStream` over the
+ * native stream, and over a checked-dynamic value. */
+bool scr_fs_stream_is(ScrStream *s, double readable);
+bool scr_fs_stream_is_dyn(const ScrDyn *v, double readable);
 bool scr_fs_stream_mode(const ScrDyn *value, double *mode);
 /* The checked-dynamic max-listeners ladders (scr_events_emitter.c). */
 ScrEmitter *scr_emitter_set_max_chk(ScrEmitter *em, const ScrDyn *n);

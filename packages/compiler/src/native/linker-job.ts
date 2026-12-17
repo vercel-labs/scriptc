@@ -107,7 +107,7 @@ export function runEmbeddedLink(
   job: readonly string[],
 ): { output: string; status: number } | null {
   try {
-    const result = spawnSync(helper, ["link-elf", "ld.lld", ...job.slice(1)], {
+    const result = spawnSync(helper, ["link", "elf", "--", ...job.slice(1)], {
       encoding: "utf8",
       stdio: "pipe",
     });
@@ -131,7 +131,7 @@ export function runEmbeddedLink(
  * paths still have those identities runs ld.lld with the job directly; every
  * other link runs through the driver.
  */
-/** A helper that can link in this process (`link-elf`): the job runs there
+/** A helper that can link in this process (`lld-link`): the job runs there
  * instead of in the lld the driver names. */
 export interface EmbeddedLinker {
   helper: string;
@@ -253,7 +253,7 @@ export class LinkerJobs {
       const job = entry.job.map((token) => (typeof token === "number" ? paths[token]! : token));
       const program = this.embedded === undefined ? job[0]! : this.embedded.helper;
       const argv =
-        this.embedded === undefined ? job.slice(1) : ["link-elf", "ld.lld", ...job.slice(1)];
+        this.embedded === undefined ? job.slice(1) : ["link", "elf", "--", ...job.slice(1)];
       const result = spawnSync(program, argv, {
         encoding: "utf8",
         stdio: "pipe",

@@ -5,16 +5,14 @@
  * repository, and scripts/refresh-llvm-profile.mjs collects the profile. */
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 
 export const LLVM_VERSION = "22.1.8";
-/** The commit and repository the release archive was built from. lld writes
- * them into every executable's .comment, so a source-tarball build sets them
- * instead of leaving the line shorter than the release lld's. */
-export const LLVM_REPOSITORY = "https://github.com/llvm/llvm-project";
-export const LLVM_REVISION = "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1";
+/** The LLVM projects the distribution builds: lld runs in process as the
+ * helper's linker. */
+export const LLVM_PROJECTS = "lld";
 /** The release of this repository that holds the distribution archives. A
  * new profile or LLVM version gets a new tag. */
 export const LLVM_DIST_TAG = "llvm-22.1.8-pgo.1";
@@ -23,6 +21,13 @@ export const llvmProfile = fileURLToPath(new URL("./llvm.profdata.gz", import.me
 /** The archive name for a Linux architecture (`x64` or `arm64`). */
 export function llvmDistAsset(arch) {
   return `scriptc-llvm-${LLVM_VERSION}-linux-${arch}.tar.xz`;
+}
+
+/** The archive of static lld libraries for macOS, which Homebrew's lld keg
+ * does not provide (its bottle links lld as dylibs). The llvm-dist workflow
+ * builds it against the pinned Homebrew llvm@22. */
+export function lldDistAsset(arch) {
+  return `scriptc-lld-${LLVM_VERSION}-darwin-${arch}.tar.xz`;
 }
 
 /** Writes the uncompressed profile into `dir` and returns its path. */
@@ -38,7 +43,7 @@ export function writeLlvmProfile(dir, profile = llvmProfile) {
  * ThinLTO; `instrumented` builds the IR-instrumented libraries the profile
  * is collected with. clang and lld come from PATH and must be LLVM_VERSION,
  * since the profile's format and hashes follow the compiler. */
-export function llvmCmakeArgs({ source, build, prefix, profile, instrumented, withLld = false }) {
+export function llvmCmakeArgs({ source, build, prefix, profile, instrumented }) {
   const version = execFileSync("clang", ["--version"], { encoding: "utf8" });
   if (!version.includes(`clang version ${LLVM_VERSION}`))
     throw new Error(`the LLVM distribution is built with clang ${LLVM_VERSION}; found ${version}`);
@@ -51,13 +56,13 @@ export function llvmCmakeArgs({ source, build, prefix, profile, instrumented, wi
     "Ninja",
     "-DCMAKE_BUILD_TYPE=Release",
     `-DCMAKE_INSTALL_PREFIX=${prefix}`,
-    `-DLLVM_FORCE_VC_REPOSITORY=${LLVM_REPOSITORY}`,
-    `-DLLVM_FORCE_VC_REVISION=${LLVM_REVISION}`,
     "-DCMAKE_C_COMPILER=clang",
     "-DCMAKE_CXX_COMPILER=clang++",
     "-DLLVM_USE_LINKER=lld",
     "-DLLVM_TARGETS_TO_BUILD=X86;AArch64;WebAssembly",
-    `-DLLVM_ENABLE_PROJECTS=${withLld ? "lld" : ""}`,
+    // The helper links lld's drivers in process (src/link.cpp), so the
+    // distribution carries lld's static libraries and headers beside LLVM's.
+    `-DLLVM_ENABLE_PROJECTS=${LLVM_PROJECTS}`,
     "-DLLVM_ENABLE_ASSERTIONS=OFF",
     "-DLLVM_ENABLE_ZLIB=FORCE_ON",
     "-DLLVM_ENABLE_ZSTD=FORCE_ON",
@@ -99,20 +104,5 @@ export function helperLlvmDistArgs(build) {
       "-DSCRIPTC_LLVM_PROFILE_GENERATE=ON",
     );
   else args.push("-DSCRIPTC_LLVM_PROFILE_GENERATE=OFF");
-  // SCRIPTC_EMBED_LLD=1 links lld's ELF driver into the helper. The lld
-  // libraries and headers are installed beside the LLVM install named by
-  // LLVM_DIR (scripts/build-static-lld.mjs --libraries). The option is a
-  // CMake cache value, so every configure names it: a build directory first
-  // configured with it on must not keep it on when the environment drops it.
-  if (process.env.SCRIPTC_EMBED_LLD === "1") {
-    const prefix = resolve(process.env.LLVM_DIR ?? "", "../../..");
-    args.push(
-      "-DSCRIPTC_EMBED_LLD=ON",
-      `-DSCRIPTC_LLD_INCLUDE_DIR=${join(prefix, "include")}`,
-      `-DSCRIPTC_LLD_LIBS=${join(prefix, "lib", "liblldELF.a")};${join(prefix, "lib", "liblldCommon.a")}`,
-    );
-  } else {
-    args.push("-DSCRIPTC_EMBED_LLD=OFF", "-DSCRIPTC_LLD_INCLUDE_DIR=", "-DSCRIPTC_LLD_LIBS=");
-  }
   return args;
 }

@@ -272,7 +272,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
         e.fn === "http2.streamRespondWithFile"
           ? "scr_http2_stream_respond_with_file"
           : "scr_http2_stream_respond_with_fd",
-        [...a.slice(0, 8)],
+        [...a.slice(0, 10)],
       );
     }
     case "http2.sessionClose":

@@ -458,7 +458,7 @@ printf ' "/opt/ld.lld" "-z" "relro" "/tmp/a.o" "-o" "out"\\n'
   ]);
 });
 
-test("an embedded link runs link-elf with a synthetic lld argv0", () => {
+test("an embedded link runs link elf -- with the job's arguments", () => {
   const root = mkdtempSync(join(tmpdir(), "scriptc-embedded-job-"));
   directories.push(root);
   const log = join(root, "log");
@@ -473,18 +473,21 @@ exit 1
   const result = runEmbeddedLink(helper, ["/opt/ld.lld", "-o", "out", "/tmp/a.o"]);
   expect(result?.status).toBe(1);
   expect(result?.output).toContain("boom");
-  expect(readFileSync(log, "utf8").trim()).toBe("link-elf ld.lld -o out /tmp/a.o");
+  // The helper names the driver itself, so the job's own argv0 stays out.
+  expect(readFileSync(log, "utf8").trim()).toBe("link elf -- -o out /tmp/a.o");
 });
 
 test.skipIf(process.platform === "win32")(
-  "an embedded helper runs the recorded job with link-elf",
+  "an embedded helper runs the recorded job with link elf",
   () => {
     const f = fixture();
     const helper = script(
       join(f.bin, "scriptc-llvm-codegen"),
       `#!/bin/sh
-[ "$1" = "link-elf" ] || exit 9
-shift 2
+[ "$1" = "link" ] || exit 9
+[ "$2" = "elf" ] || exit 9
+[ "$3" = "--" ] || exit 9
+shift 3
 echo "helper $*" >> "$LOG"
 out=""; prev=""
 for a; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done

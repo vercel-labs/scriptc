@@ -1,8 +1,15 @@
 {
   "schema": 1,
   "heapLimitMb": {
-    "value": 8192,
-    "reason": "The limit every self-compile has run with. At 618fdb8eb a 12288 MB limit builds in the same time (740 s against 744 s) and takes 2.1 GB more memory (10.3 GB peak RSS), so the limit stays. 12288 fits the 16 GB Linux runners; the macOS runners have less memory, so measure there before raising it."
+    "value": 12288,
+    "reason": "The limit every self-compile runs with unless platformHeapLimits names its host. The native CLI self-build crosses 8192 MB of heap inside llvm-emit: the Dec 9 green linux-x64 run peaked at 10313 MB RSS there and completed, while #5173's linux-arm64-musl job (149799165897) and #5184's linux jobs died at 843 s with 6.8 GB live and no room left. 12288 leaves about 2 GB of heap over the observed peak and the 16 GB Linux and Windows runners about 3.5 GB of memory; at 618fdb8eb a 12288 limit built in the same time (740 s against 744 s) and peaked at 10.3 GB RSS."
+  },
+  "platformHeapLimits": {
+    "value": {
+      "darwin-arm64": 8192,
+      "darwin-x64": 10240
+    },
+    "reason": "The macOS standard runners have less memory than the Linux and Windows ones: macos-15 (arm64) has 7 GB and macos-15-intel 14 GB. The arm64 build already swaps at 8192 MB (2 h 09 m against 47 m for linux-x64 on Dec 9), so a higher limit there would only add swap until the emit peak is cut; darwin-x64 takes 10240, which leaves about 3 GB of its 14 GB."
   },
   "loweringPasses": {
     "value": [

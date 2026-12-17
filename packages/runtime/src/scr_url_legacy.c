@@ -498,7 +498,7 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
           LU_SET(self, search, lu_str(r + query_at, rn - query_at));
           if (parse_query) {
             ScrStr *q = lu_str(r + query_at + 1, rn - query_at - 1);
-            lu_take_query(self, scr_qs_parse_dyn(q));
+            lu_take_query(self, scr_qs_parse_dyn(q, NULL, NULL, 1000));
             scr_str_release(q);
           } else {
             LU_SET(self, query, lu_str(r + query_at + 1, rn - query_at - 1));
@@ -811,7 +811,7 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
     LU_SET(self, search, lu_str(rest.p + question, stop - (size_t)question));
     ScrStr *q = lu_str(rest.p + question + 1, stop - (size_t)question - 1);
     if (parse_query) {
-      lu_take_query(self, scr_qs_parse_dyn(q));
+      lu_take_query(self, scr_qs_parse_dyn(q, NULL, NULL, 1000));
       scr_str_release(q);
     } else {
       LU_SET(self, query, q);

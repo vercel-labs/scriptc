@@ -33,6 +33,7 @@ import {
   packStripsUnwindTables,
 } from "../unwind-units.mjs";
 import { assertPackIcu } from "./pack-icu-check.mjs";
+import { packProvenance } from "./provenance.mjs";
 
 const run = promisify(execFile);
 
@@ -52,6 +53,7 @@ if (!packageRoot || !configText)
   throw new Error("runtime-pack build requires package wrapper configuration");
 const config = JSON.parse(configText);
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+
 const runtimeRoot = join(repoRoot, "packages/runtime");
 const runtimeSrc = join(runtimeRoot, "src");
 const vendorRoot = join(runtimeRoot, "vendor");
@@ -963,8 +965,9 @@ async function build() {
       format: 1,
       package: packageManifest.name,
       version: packageManifest.version,
+      built_from: packProvenance(repoRoot),
       target: matrix.target,
-      runtime_abi: { version: 54, marker: "scr_runtime_abi_v54" },
+      runtime_abi: { version: 55, marker: "scr_runtime_abi_v55" },
       compiler: {
         command: compiler,
         identity: compilerVersion,

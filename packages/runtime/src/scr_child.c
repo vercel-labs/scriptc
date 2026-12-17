@@ -138,6 +138,7 @@ static void scr_child_warn_shell_args(void) {
 }
 
 typedef struct ScrIpc ScrIpc;
+static void scr_ipc_listener_hooks_install(void);
 static ScrIpc *scr_ipc_new(ScrChildStream *reader, ScrChildWriter *writer);
 static ScrIpc *scr_ipc_retain(ScrIpc *ipc);
 static void scr_ipc_release(ScrIpc *ipc);
@@ -10689,6 +10690,11 @@ double scr_process_fork_target(double target_count) {
   ScrChildWriter *writer = scr_child_writer_new((int)write_handle);
 #endif
   scr_process_ipc = scr_ipc_new(reader, writer);
+  /* The channel's listener introspection hooks are published here, not from a
+   * unit constructor: a constructor is a link root, and it would keep the
+   * hooks and the dyn/array release paths they call in every program that
+   * links the runtime pack (the tree-shaking contract). */
+  scr_ipc_listener_hooks_install();
   scr_process_fork_id = target;
   return target;
 }
@@ -10914,6 +10920,9 @@ static void scr_ipc_process_remove_everything(void) {
   scr_ipc_listener_balance(scr_process_ipc);
 }
 
+/* Published by scr_process_fork_target when it creates the process channel;
+ * until then the program has no channel, so the introspection entry points
+ * answer as an absent one (scr_async_dyn.c reads these). */
 static ScrProcessIpcListenerHooks scr_ipc_listener_hooks = {
     .listener_count = scr_ipc_process_listener_count,
     .listeners = scr_ipc_process_listeners,
@@ -10921,7 +10930,7 @@ static ScrProcessIpcListenerHooks scr_ipc_listener_hooks = {
     .remove_everything = scr_ipc_process_remove_everything,
 };
 
-__attribute__((constructor)) static void scr_ipc_listener_hooks_install(void) {
+static void scr_ipc_listener_hooks_install(void) {
   scr_process_ipc_listener_hooks = &scr_ipc_listener_hooks;
 }
 

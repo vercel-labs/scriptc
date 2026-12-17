@@ -541,8 +541,18 @@ export function programUsesCompressionStreams(lowerer: Lowerer): boolean {
   const cached = lowerer.compressionStreams;
   if (cached !== undefined) return cached;
   let found = false;
-  for (const file of lowerer.program.getSourceFiles()) {
-    if (file.isDeclarationFile) continue;
+  const files = lowerer.program.getSourceFiles().filter((file) => !file.isDeclarationFile);
+  // The scan asks every identifier for the symbol it reads; one batch
+  // answers them before the walk.
+  const identifiers: ts.Node[] = [];
+  for (const file of files) {
+    ts.walkPreorder(file, (node) => {
+      if (ts.isIdentifier(node)) identifiers.push(node);
+      return undefined;
+    });
+  }
+  lowerer.checker.prefetchSymbolsAtExact(identifiers);
+  for (const file of files) {
     ts.walkPreorder(file, (node) => {
       if (!ts.isIdentifier(node)) return undefined;
       const name = stdlibGlobalNameOf(lowerer, node);

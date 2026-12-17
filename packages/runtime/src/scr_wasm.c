@@ -354,11 +354,14 @@ static void scr_wasm_suspending_release(void *p) {
   free(s);
 }
 
+static ScrDyn *scr_wasm_suspending_prototype(void);
+
 static const ScrDynHandleOps scr_wasm_suspending_ops = {
     .cls = "Suspending",
     .retain = scr_wasm_suspending_retain,
     .release = scr_wasm_suspending_release,
     .to_string_tag = "WebAssembly.Suspending",
+    .prototype = scr_wasm_suspending_prototype,
 };
 
 /* Whether `v` is a WebAssembly.Suspending object. */
@@ -3139,11 +3142,14 @@ enum {
   SCR_WASM_FN_VALIDATE,
 #ifdef SCR_WASM_JSPI
   SCR_WASM_FN_PROMISING,
+  SCR_WASM_FN_SUSPENDING,
+  SCR_WASM_FN_SUSPEND_ERROR,
 #endif
   SCR_WASM_FN_KINDS
 };
 #ifdef SCR_WASM_JSPI
-static const char *const scr_wasm_fn_names[] = {"compile", "instantiate", "validate", "promising"};
+static const char *const scr_wasm_fn_names[] = {
+    "compile", "instantiate", "validate", "promising", "Suspending", "SuspendError"};
 #else
 static const char *const scr_wasm_fn_names[] = {"compile", "instantiate", "validate"};
 #endif
@@ -3167,19 +3173,123 @@ static ScrDyn *scr_wasm_fn_call(ScrClosure *clo, ScrDyn *const *args, size_t arg
 }
 
 /* WebAssembly.compile, instantiate, validate and (in the stack-switching
- * build) promising as function values (+1), one per thread and function, as
- * in Node. */
+ * build) promising, Suspending and SuspendError as function values (+1),
+ * one per thread and function, as in Node. */
 static SCR_TL ScrDyn *scr_wasm_fns[SCR_WASM_FN_KINDS];
 static SCR_TL ScrDyn *scr_wasm_ns;
+#ifdef SCR_WASM_JSPI
+static SCR_TL ScrDyn *scr_wasm_suspending_proto;
+static SCR_TL ScrDyn *scr_wasm_suspend_error_proto;
+
+static void scr_wasm_define_prop(ScrDyn *target, const char *name, ScrDyn *value, bool writable,
+                                 bool enumerable, bool configurable) {
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "value", 5, value);
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(writable));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(enumerable));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(configurable));
+  ScrStr *text = scr_str_new(name, strlen(name));
+  ScrDyn *key = scr_dyn_new_str(text);
+  scr_str_release(text);
+  ScrDyn *defined = scr_dyn_define_property(target, key, descriptor);
+  scr_dyn_release(key);
+  scr_dyn_release(descriptor);
+  if (defined) scr_dyn_release(defined);
+}
+
+static ScrDyn *scr_wasm_suspending_prototype(void) {
+  if (!scr_wasm_suspending_proto) {
+    ScrDyn *ctor = scr_wasm_function((double)SCR_WASM_FN_SUSPENDING);
+    scr_dyn_release(ctor);
+  }
+  return scr_wasm_suspending_proto ? scr_dyn_retain(scr_wasm_suspending_proto) : NULL;
+}
+
+static ScrDyn *scr_wasm_error_proto_for_name(const ScrStr *name) {
+  if (name && name->len == 12 && memcmp(name->data, "SuspendError", 12) == 0 &&
+      scr_wasm_suspend_error_proto)
+    return scr_dyn_retain(scr_wasm_suspend_error_proto);
+  return NULL;
+}
+
+static ScrDyn *scr_wasm_suspending_ctor_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  ScrDyn *self = scr_dyn_this_get();
+  bool constructing = false;
+  if (self && self->kind == SCR_DYN_OBJ && scr_wasm_suspending_proto) {
+    ScrDyn *proto = scr_dyn_get_prototype(self);
+    constructing = proto && proto == scr_wasm_suspending_proto;
+    if (proto) scr_dyn_release(proto);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+  scr_dyn_release(self);
+  if (!constructing) {
+    scr_wasm_type_error(
+        "WebAssembly.Suspending(): WebAssembly.Suspending must be invoked with 'new'");
+    return NULL;
+  }
+  return scr_wasm_suspending_new(argc > 0 ? args[0] : scr_dyn_undefined());
+}
+
+static ScrDyn *scr_wasm_suspend_error_ctor_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  ScrDyn *a0 = argc > 0 ? args[0] : scr_dyn_undefined();
+  ScrDyn *a1 = argc > 1 ? args[1] : scr_dyn_undefined();
+  return scr_wasm_error_new((double)(SCR_WASM_K_ERROR_BASE + SCR_WASM_SUSPEND_ERROR), a0, a1);
+}
+#endif
 
 ScrDyn *scr_wasm_function(double kind) {
   ScrDyn **fns = scr_wasm_fns;
   int k = (int)kind;
   if (!fns[k]) {
-    ScrClosure *closure = scr_closure_new(NULL, 1);
-    closure->caps[0] = scr_box_new(SCR_BOX_F64);
-    scr_box_set_f64(closure->caps[0], (double)k);
-    fns[k] = scr_dyn_new_func(closure, scr_wasm_fn_call, 1, "", scr_wasm_fn_names[k]);
+#ifdef SCR_WASM_JSPI
+    if (k == SCR_WASM_FN_SUSPENDING) {
+      ScrClosure *closure = scr_closure_new(NULL, 0);
+      closure->function_kind = SCR_CLOSURE_KIND_OWN_PROTOTYPE;
+      ScrDyn *ctor =
+          scr_dyn_new_func(closure, scr_wasm_suspending_ctor_call, 1, "native:constructor",
+                           "Suspending");
+      ScrDyn *proto = scr_dyn_new_obj();
+      fns[k] = ctor;
+      scr_wasm_suspending_proto = proto;
+      scr_wasm_define_prop(proto, "constructor", scr_dyn_retain(ctor), true, false, true);
+      scr_wasm_define_prop(ctor, "prototype", scr_dyn_retain(proto), false, false, false);
+    } else if (k == SCR_WASM_FN_SUSPEND_ERROR) {
+      ScrClosure *closure = scr_closure_new(NULL, 0);
+      closure->function_kind = SCR_CLOSURE_KIND_OWN_PROTOTYPE;
+      ScrDyn *ctor =
+          scr_dyn_new_func(closure, scr_wasm_suspend_error_ctor_call, 1, "native:constructor",
+                           "SuspendError");
+      ScrDyn *proto = scr_dyn_new_obj();
+      ScrError *base_err = scr_error_new(SCR_ERR_ERROR, NULL);
+      ScrDyn *base_dyn = scr_dyn_from_error(base_err);
+      scr_error_release(base_err);
+      ScrDyn *err_proto = scr_dyn_get_prototype(base_dyn);
+      scr_dyn_release(base_dyn);
+      if (err_proto) {
+        scr_dyn_release(scr_dyn_set_prototype(proto, err_proto));
+        scr_dyn_release(err_proto);
+      }
+      ScrStr *nm = scr_str_new("SuspendError", 12);
+      ScrStr *empty = scr_str_new("", 0);
+      scr_wasm_define_prop(proto, "name", scr_dyn_new_str(nm), true, false, true);
+      scr_wasm_define_prop(proto, "message", scr_dyn_new_str(empty), true, false, true);
+      scr_str_release(nm);
+      scr_str_release(empty);
+      fns[k] = ctor;
+      scr_wasm_suspend_error_proto = proto;
+      scr_wasm_define_prop(proto, "constructor", scr_dyn_retain(ctor), true, false, true);
+      scr_wasm_define_prop(ctor, "prototype", scr_dyn_retain(proto), false, false, false);
+      scr_error_custom_prototype_hook = scr_wasm_error_proto_for_name;
+    } else
+#endif
+    {
+      ScrClosure *closure = scr_closure_new(NULL, 1);
+      closure->caps[0] = scr_box_new(SCR_BOX_F64);
+      scr_box_set_f64(closure->caps[0], (double)k);
+      fns[k] = scr_dyn_new_func(closure, scr_wasm_fn_call, 1, "", scr_wasm_fn_names[k]);
+    }
   }
   return scr_dyn_retain(fns[k]);
 }
@@ -3241,6 +3351,25 @@ static void scr_wasm_teardown(void) {
   free(scr_wasm_hosts);
   scr_wasm_hosts = NULL;
   scr_wasm_host_count = scr_wasm_host_cap = 0;
+#ifdef SCR_WASM_JSPI
+  scr_error_custom_prototype_hook = NULL;
+  if (scr_wasm_suspending_proto) {
+    ScrStr *key = scr_str_new("constructor", 11);
+    scr_dyn_key_set(scr_wasm_suspending_proto, key, scr_dyn_undefined());
+    scr_str_release(key);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+  if (scr_wasm_suspend_error_proto) {
+    ScrStr *key = scr_str_new("constructor", 11);
+    scr_dyn_key_set(scr_wasm_suspend_error_proto, key, scr_dyn_undefined());
+    scr_str_release(key);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+  scr_dyn_release(scr_wasm_suspending_proto);
+  scr_wasm_suspending_proto = NULL;
+  scr_dyn_release(scr_wasm_suspend_error_proto);
+  scr_wasm_suspend_error_proto = NULL;
+#endif
   for (int k = 0; k < SCR_WASM_FN_KINDS; k++) {
     scr_dyn_release(scr_wasm_fns[k]);
     scr_wasm_fns[k] = NULL;

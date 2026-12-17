@@ -414,6 +414,8 @@ export function lowerWebAssemblyValue(lowerer: Lowerer, expr: ts.Expression): Ir
     "WebAssembly.instantiate",
     "WebAssembly.validate",
     "WebAssembly.promising",
+    "WebAssembly.Suspending",
+    "WebAssembly.SuspendError",
   ].indexOf(surface);
   if (index < 0 || !ts.isPropertyAccessExpression(node)) return null;
   return fn("wasm.function", [{ kind: "numLit", value: index, type: F64, loc }]);

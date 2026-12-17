@@ -40,6 +40,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.reflectGetPrototypeTarget": { argTypes: [DYN], result: VOID },
   "dyn.hasKeyComputed": { argTypes: [DYN, DYN], result: BOOL },
   "dyn.hasOwnComputed": { argTypes: [DYN, DYN], result: BOOL },
+  "dyn.requireOwnMethod": { argTypes: [DYN, STRING, STRING], result: VOID },
   "dyn.propertyIsEnumerableComputed": { argTypes: [DYN, DYN], result: BOOL },
   /** Native own properties on globalThis keyed by symbol identity. */
   "dyn.globalSymbolGet": { argTypes: [SYMBOL_T], result: DYN },

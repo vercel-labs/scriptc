@@ -330,6 +330,10 @@ static void scr_wasm_throw_trap(int code) {
 #ifdef SCR_WASM_JSPI
 /* ── WebAssembly.Suspending ──────────────────────────────────────────── */
 
+/* The instance function an exported WebAssembly function value calls
+ * (defined below the export call). */
+static ScrWasmFuncRef *scr_wasm_funcref_of(const ScrDyn *v);
+
 /* new WebAssembly.Suspending(fn): a handle wrapping the JavaScript function
  * that an imported function marked with it calls. scr_wasm_import_call
  * suspends the calling stack on the promise that function returns. */
@@ -374,6 +378,13 @@ ScrDyn *scr_wasm_suspending_new(ScrDyn *fn) {
   }
   if (!fn || !scr_dyn_is_callable(fn)) {
     scr_wasm_type_error("WebAssembly.Suspending(): Argument 0 must be a function");
+    return NULL;
+  }
+  /* A WebAssembly function is callable, but V8 wraps only a JavaScript
+   * function: a wasm export would be called through this module's import
+   * type, which its own signature need not match. */
+  if (scr_wasm_funcref_of(fn)) {
+    scr_wasm_type_error("WebAssembly.Suspending(): Argument 0 must not be a WebAssembly function");
     return NULL;
   }
   ScrWasmSuspending *s = calloc(1, sizeof *s);
@@ -2441,16 +2452,22 @@ static ScrDyn *scr_wasm_instance_from(const ScrWasmModuleDesc *desc, ScrDyn *imp
   for (uint64_t i = 0; ok && i < n; i++) {
     const ScrWasmImportDesc *im = &desc->imports[i];
     const ScrDyn *v = values[i];
+    /* The function a function import calls: the import itself, or the
+     * function a WebAssembly.Suspending value wraps. Both answer the same
+     * checks, because the call runs the wrapped function under this import's
+     * signature. */
+    const ScrDyn *fn = v;
 #ifdef SCR_WASM_JSPI
     if (im->kind == SCR_WASM_FUNC && scr_wasm_is_suspending(v)) {
-      /* A WebAssembly.Suspending value stands in for its function. */
-    } else
+      ScrWasmSuspending *s = scr_wasm_suspending_of(v);
+      fn = s ? s->fn : NULL;
+    }
 #endif
-    if (im->kind == SCR_WASM_FUNC && !(v && scr_dyn_is_callable(v))) {
+    if (im->kind == SCR_WASM_FUNC && !(fn && scr_dyn_is_callable(fn))) {
       scr_wasm_link_error(what, i, im, "function import requires a callable");
       ok = false;
-    } else if (im->kind == SCR_WASM_FUNC && scr_wasm_funcref_of(v) &&
-               scr_wasm_funcref_of(v)->type != desc->func_types[im->index]) {
+    } else if (im->kind == SCR_WASM_FUNC && scr_wasm_funcref_of(fn) &&
+               scr_wasm_funcref_of(fn)->type != desc->func_types[im->index]) {
       /* An exported WebAssembly function keeps its signature. */
       scr_wasm_link_error(what, i, im, "imported function does not match the expected type");
       ok = false;

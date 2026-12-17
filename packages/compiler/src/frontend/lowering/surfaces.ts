@@ -3631,6 +3631,13 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       fns: ["fs.callbackValue", "fs.callbackCall", "fs.callbackGlob"],
       note: "native filesystem callbacks and stored function values (statSync, lstatSync, readFileSync, writeFileSync, readdirSync, openSync, existsSync, rmSync, mkdirSync and mkdtempSync), including stored platform adapter functions",
     },
+    {
+      id: "node-builtin.fs.streamTest",
+      kind: "node-builtin",
+      name: "fs stream class tests",
+      fns: ["fs.streamIs", "fs.streamIsDyn"],
+      note: "instanceof and class tests over the runtime's stdio and file stream handles",
+    },
     // fs.Utf8Stream lowers in lowerUtf8StreamNew, ahead of the module
     // table (the ambient declaration's constructor value).
     {

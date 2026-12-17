@@ -4906,7 +4906,7 @@ static ScrDyn *scr_av_throws(ScrClosure *c, ScrDyn *const *args, size_t argc) {
   scr_assert_expects_error_dyn(actual, argc > 1, (ScrDyn *)scr_av_arg(args, argc, 1), argc > 2,
                                argc > 2 ? (ScrDyn *)args[2] : NULL, false);
   scr_dyn_release(actual);
-  return scr_av_done(scr_str_new("", 0));
+  return scr_av_done(NULL);
 }
 
 /** assert.match(string, regexp[, message]) through a value: Node's
@@ -4925,7 +4925,7 @@ static ScrDyn *scr_av_match(ScrClosure *c, ScrDyn *const *args, size_t argc) {
     matched = scr_assert_regexp_matches((ScrDyn *)regexp, (ScrDyn *)string);
     if (scr_exc_pending()) return NULL;
   }
-  if (matched) return scr_av_done(scr_str_new("", 0));
+  if (matched) return scr_av_done(NULL);
   const ScrDyn *given = argc > 2 ? args[2] : NULL;
   bool present = given != NULL && scr_dyn_truthy(given);
   if (present && scr_av_message_is_error(given)) {
@@ -4937,7 +4937,7 @@ static ScrDyn *scr_av_match(ScrClosure *c, ScrDyn *const *args, size_t argc) {
   scr_assert_record(scr_dyn_retain((ScrDyn *)string), scr_dyn_retain((ScrDyn *)regexp), "match");
   if (present) {
     scr_assert_fail(text, false);
-    return scr_av_done(scr_str_new("", 0));
+    return scr_av_done(NULL);
   }
   if (!is_string) {
     ScrAssertBuf b = {0};
@@ -4951,10 +4951,10 @@ static ScrDyn *scr_av_match(ScrClosure *c, ScrDyn *const *args, size_t argc) {
     scr_str_release(shown);
     ab_char(&b, ')');
     scr_assert_fail(ab_take(&b), true);
-    return scr_av_done(scr_str_new("", 0));
+    return scr_av_done(NULL);
   }
   scr_assert_fail(scr_av_regex_message(regexp, string->v.str), true);
-  return scr_av_done(scr_str_new("", 0));
+  return scr_av_done(NULL);
 }
 
 static const struct {

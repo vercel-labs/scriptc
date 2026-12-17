@@ -4814,8 +4814,7 @@ static ScrDyn *scr_calltracker_wrap(ScrDyn *check, const ScrDyn *target, const c
   return scr_dyn_new_func(env, scr_calltracker_wrap_thunk, arity, "native:assert", name);
 }
 
-static ScrDyn *scr_calltracker_add(ScrCallTracker *t, double expected, ScrStr *name,
-                                  ScrCallTrackerCheck **out) {
+static ScrDyn *scr_calltracker_add(ScrCallTracker *t, double expected, ScrStr *name) {
   ScrCallTrackerCheck *c = scr_cyc_alloc(sizeof *c, &scr_calltracker_check_cyc);
   c->rc = 1;
   c->expected = expected;
@@ -4827,12 +4826,10 @@ static ScrDyn *scr_calltracker_add(ScrCallTracker *t, double expected, ScrStr *n
   ScrDyn *box = scr_calltracker_check_box(c);
   scr_dyn_arr_push(t->checks, box);
   scr_calltracker_check_release(c);
-  *out = c;
   return scr_dyn_retain(box);
 }
 
-ScrDyn *scr_assert_calltracker_calls(ScrDyn *tracker, ScrDyn *fn, ScrDyn *exact, ScrArr *extra) {
-  (void)extra;
+ScrDyn *scr_assert_calltracker_calls(ScrDyn *tracker, ScrDyn *fn, ScrDyn *exact) {
   if (scr_process_exiting()) {
     static const char text[] = "Cannot call function in process exit handler";
     scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "ERR_UNAVAILABLE_DURING_EXIT");
@@ -4871,8 +4868,7 @@ ScrDyn *scr_assert_calltracker_calls(ScrDyn *tracker, ScrDyn *fn, ScrDyn *exact,
           : "";
   const char *check_name = fn_name[0] != '\0' ? fn_name : "calls";
   ScrStr *name_text = scr_str_new(check_name, strlen(check_name));
-  ScrCallTrackerCheck *c = NULL;
-  ScrDyn *box = scr_calltracker_add(t, expected, name_text, &c);
+  ScrDyn *box = scr_calltracker_add(t, expected, name_text);
   scr_str_release(name_text);
   ScrDyn *wrapper = scr_calltracker_wrap(box, target, fn_name);
   scr_dyn_release(box);
@@ -4965,7 +4961,7 @@ static ScrDyn *scr_calltracker_report_entry(const ScrCallTrackerCheck *c, size_t
   return entry;
 }
 
-static ScrDyn *scr_calltracker_report(ScrDyn *tracker) {
+ScrDyn *scr_assert_calltracker_report(ScrDyn *tracker) {
   ScrDyn *report = scr_dyn_new_arr();
   ScrCallTracker *t = scr_calltracker_of(tracker);
   if (t == NULL) return report;
@@ -4980,10 +4976,8 @@ static ScrDyn *scr_calltracker_report(ScrDyn *tracker) {
   return report;
 }
 
-ScrDyn *scr_assert_calltracker_report(ScrDyn *tracker) { return scr_calltracker_report(tracker); }
-
 void scr_assert_calltracker_verify(ScrDyn *tracker) {
-  ScrDyn *report = scr_calltracker_report(tracker);
+  ScrDyn *report = scr_assert_calltracker_report(tracker);
   size_t count = (size_t)scr_dyn_arr_len(report);
   if (count == 0) {
     scr_dyn_release(report);
@@ -5080,7 +5074,7 @@ static ScrDyn *scr_calltracker_invoke(void *h, ScrDyn *self, const char *method,
   if (strcmp(method, "calls") == 0) {
     ScrDyn *fn = scr_calltracker_arg(args, argc, 0);
     ScrDyn *exact = scr_calltracker_arg(args, argc, 1);
-    ScrDyn *result = scr_assert_calltracker_calls(self, fn, exact, NULL);
+    ScrDyn *result = scr_assert_calltracker_calls(self, fn, exact);
     scr_dyn_release(fn);
     scr_dyn_release(exact);
     return result;

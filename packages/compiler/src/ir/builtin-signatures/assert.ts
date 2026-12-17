@@ -1,4 +1,4 @@
-import { arrayOf, BIGINT_T, BOOL, DYN, F64, REGEX, STRING, VOID } from "../ir.js";
+import { BIGINT_T, BOOL, DYN, F64, REGEX, STRING, VOID } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The assert builtin call slots. */
@@ -73,7 +73,7 @@ export const assertSignatures = defineLibFnSignatures({
   "assert.failDeprecation": { argTypes: [], result: VOID },
   "assert.callTrackerNew": { argTypes: [], result: DYN },
   "assert.callTrackerDeprecation": { argTypes: [], result: VOID },
-  "assert.callTrackerCalls": { argTypes: [DYN, DYN, DYN, arrayOf(DYN)], result: DYN },
+  "assert.callTrackerCalls": { argTypes: [DYN, DYN, DYN], result: DYN },
   "assert.callTrackerGetCalls": { argTypes: [DYN, DYN], result: DYN },
   "assert.callTrackerReport": { argTypes: [DYN], result: DYN },
   "assert.callTrackerVerify": { argTypes: [DYN], result: VOID },

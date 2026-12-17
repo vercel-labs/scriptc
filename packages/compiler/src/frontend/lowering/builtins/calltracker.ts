@@ -4,8 +4,6 @@ import { locOf } from "../../program.js";
 import { dynUndefinedExpr, varRef } from "../../../ir/build.js";
 import { DYN, type IrExpr, type IrStmt, type IrType, VOID } from "../../../ir/ir.js";
 
-const DYN_ARRAY: IrType = { kind: "array", elem: DYN };
-
 export function isCallTrackerClass(lowerer: Lowerer, node: ts.Expression): boolean {
   const builtin = ts.isIdentifier(node)
     ? lowerer.builtinImportOf(node)
@@ -88,9 +86,6 @@ export function lowerCallTrackerMethodCall(
     const callArgs: IrExpr[] = [varRef(trackerSlot.id, DYN, loc)];
     for (let index = 0; index < used; index++) {
       callArgs.push(index < slots.length ? varRef(slots[index]!, DYN, loc) : dynUndefinedExpr(loc));
-    }
-    if (fn === "assert.callTrackerCalls") {
-      callArgs.push({ kind: "arrayLit", elems: [], type: DYN_ARRAY, loc });
     }
     return {
       kind: "seqExpr",

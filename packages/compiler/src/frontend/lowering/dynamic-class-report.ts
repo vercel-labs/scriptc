@@ -55,6 +55,7 @@ import { everyStmtList } from "../../ir/traverse.js";
 import * as ts from "../ts7/adapter.js";
 import { CHECKED_CAST_PREFIX, DISPATCH_HELPER_PREFIX } from "./class-dynamic-dispatch.js";
 import { METHOD_RECEIVER_PREFIX } from "./class-method-values.js";
+import { isDictionaryWriteHelper } from "./dict-writes.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** The class names SCRIPTC_DYNAMIC_CLASSES asks about: empty when unset. */
@@ -145,10 +146,14 @@ export function dynamicClassSites(
     });
   };
   for (const fn of functions) {
+    // The generated dispatch, member-receiver and dictionary-write helpers
+    // are not user code. A user class named `dict` names its own methods
+    // `%dict.<method>`, so the dictionary helper is recognised by its shape
+    // (isDictionaryWriteHelper), not by that prefix.
     if (
       fn.name.startsWith(DISPATCH_HELPER_PREFIX) ||
       fn.name.startsWith(METHOD_RECEIVER_PREFIX) ||
-      fn.name.startsWith("%dict.")
+      isDictionaryWriteHelper(fn)
     )
       continue;
     everyStmtList(fn.body, {

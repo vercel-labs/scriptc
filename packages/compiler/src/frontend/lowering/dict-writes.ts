@@ -112,6 +112,39 @@ function dictionaryWriteHelper(
   return fn;
 }
 
+/** The generated helper's name: `%dict.set:<name>` (`%dict.set.sloppy:<name>`
+ * for an untyped write in a sloppy-mode file). */
+const DICT_WRITE_HELPER_NAME = /^%*(?:m\d+\.)?%*dict\.set(?:\.sloppy)?:/;
+
+/** Whether `fn` is one of the dictionary-write boundary helpers above: its
+ * generated name and its body, one call over its two dynamic parameters (the
+ * `dyn.keySet` libCall, or the dispatch helper it lowers to by the time a
+ * later pass reads it). The passes that skip generated functions test this
+ * instead of the name alone, because a user class named `dict` names its own
+ * methods `%dict.<method>` too. */
+export function isDictionaryWriteHelper(fn: IrFunction): boolean {
+  if (!DICT_WRITE_HELPER_NAME.test(fn.name) || fn.body.length !== 1) return false;
+  if (fn.params.length !== 2) return false;
+  const recv = fn.params[0]!;
+  const value = fn.params[1]!;
+  if (recv.type.kind !== "dyn" || value.type.kind !== "dyn") return false;
+  const stmt = fn.body[0]!;
+  if (stmt.kind !== "exprStmt") return false;
+  const expr = stmt.expr;
+  if (expr.kind !== "call" && expr.kind !== "libCall") return false;
+  const first = expr.args[0];
+  const second = expr.args[1];
+  return (
+    expr.args.length === 2 &&
+    first !== undefined &&
+    second !== undefined &&
+    first.kind === "varRef" &&
+    second.kind === "varRef" &&
+    first.localId === recv.localId &&
+    second.localId === value.localId
+  );
+}
+
 /** The boundary call for a known-name dictionary write. */
 export function lowerKnownDictionaryWrite(
   lowerer: Lowerer,

@@ -100,3 +100,46 @@ write({});
   expect(helperNames(mod)).toEqual([]);
   expect(tierOf(mod, "write")).toBe("dynamic");
 });
+
+test("a user class named dict keeps its own dynamic-tier entry", async () => {
+  // A user class named dict names its methods `%dict.<method>`, as the
+  // generated `%dict.set:<name>` boundary helper is named: strict mode still
+  // names the user's function and the helper stays unnamed.
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-dict-writes-strict-"));
+  try {
+    const entry = join(dir, "main.ts");
+    await writeFile(
+      entry,
+      `
+interface Dict { [key: string]: unknown }
+class dict {
+  inspect(rows: any[]): number {
+    let n = 0;
+    for (const row of rows) n += row.count;
+    return n;
+  }
+}
+function write(d: Dict): void {
+  d.foo = "red";
+}
+const d = new dict();
+const bag: Dict = {};
+write(bag);
+console.log(d.inspect([{ count: 1 }]), bag.foo);
+`,
+    );
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "main.ir.json"),
+      outputKind: "ir",
+      strict: true,
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const named = (result.warnings ?? []).map((d) => d.message).join("\n");
+    expect(named).toContain("dict.inspect");
+    expect(named).not.toContain("dict.set");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

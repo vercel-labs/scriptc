@@ -1,6 +1,3 @@
-// The URLPattern member surface Node exposes: exec and test, the inherited
-// Object.prototype members, the class's @@toStringTag, and Node's TypeError
-// for any other member a dynamically held pattern is asked to call.
 function show(label: string, run: () => unknown): void {
   try {
     console.log(label, String(run()));

@@ -240,6 +240,12 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p2c utf8[3] units=3 fffd fffd 0041");
       expect(text).toContain("p2c utf8[4] units=3 fffd fffd 0041");
       expect(text).toContain("p2c utf8[5] units=3 fffd fffd 0041");
+      // PR 6: ArrayBuffer, SharedArrayBuffer, TypedArray, DataView, and Buffer.
+      expect(text).toContain("p6 ab is=1 sab=0 len=16 same=1 det0=0");
+      expect(text).toContain("p6 ta is=1 dv=0 buf=1 type=5 len=3 off=4 b0=5");
+      expect(text).toContain("p6 dv is=1 ta=0 len=6 off=2 b0=3");
+      expect(text).toContain("p6 bufview is=1 ta=1 len=5 b0=4");
+      expect(text).toContain("p6 buf_sab copy=10,40 sab=1,1 ab_sab=0 det=0/1 len=0");
     }
   });
 

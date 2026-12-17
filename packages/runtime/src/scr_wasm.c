@@ -3246,7 +3246,9 @@ static ScrDyn *scr_wasm_suspending_ctor_call(ScrClosure *clo, ScrDyn *const *arg
         "WebAssembly.Suspending(): WebAssembly.Suspending must be invoked with 'new'");
     return NULL;
   }
-  return scr_wasm_suspending_new(argc > 0 ? args[0] : scr_dyn_undefined());
+  /* The constructor takes no promise reader: only the compiler's pairing of
+   * an imported function with a class-instance thenable supplies one. */
+  return scr_wasm_suspending_new(argc > 0 ? args[0] : scr_dyn_undefined(), NULL);
 }
 
 static ScrDyn *scr_wasm_suspend_error_ctor_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {

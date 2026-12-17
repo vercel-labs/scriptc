@@ -1403,9 +1403,26 @@ function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
   let found = false;
   return {
     expr: (node) => {
-      if (found || node.kind !== "dynKeyGet" || node.key.kind !== "varRef") return;
-      const value = literals.get(node.key.localId);
-      if (value !== undefined && WASM_JSPI_MEMBER_NAMES.has(value)) found = true;
+      if (found || node.kind !== "dynKeyGet") return;
+      const key = node.key;
+      if (key.kind === "varRef") {
+        const literal = literals.get(key.localId);
+        if (literal !== undefined) {
+          if (WASM_JSPI_MEMBER_NAMES.has(literal)) found = true;
+          return;
+        }
+      } else if (key.kind === "strLit") {
+        return;
+      }
+      /* A key the program computes at run time may name one of the members:
+       * a computed read of the namespace object needs the whole namespace. */
+      const value = node.value;
+      if (
+        value.kind === "dynKeyGet" &&
+        value.key.kind === "strLit" &&
+        value.key.value === "WebAssembly"
+      )
+        found = true;
     },
     result: () => found,
   };

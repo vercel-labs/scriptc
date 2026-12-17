@@ -600,6 +600,27 @@ describe("runtime feature snapshots", () => {
     for (const name of ["promising", "Suspending", "SuspendError"])
       expect(moduleRuntimeFeatures(read("%key", name)).wasmJspi, name).toBe(true);
     expect(moduleRuntimeFeatures(read("%key", "then")).wasmJspi).toBe(false);
+    // A key the program computes at run time can name any member of the
+    // namespace, so the read of the namespace object itself selects the build.
+    const computed = module();
+    computed.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "dynKeyGet",
+        value: {
+          kind: "dynKeyGet",
+          value: ns(),
+          key: { kind: "strLit", value: "WebAssembly", type: STRING, loc },
+          type: DYN,
+          loc,
+        },
+        key: { kind: "varRef", localId: "runtimeKey", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(computed).wasmJspi).toBe(true);
   });
 
   test("selects the JavaScript object model build for writes that spell a sparse index", () => {

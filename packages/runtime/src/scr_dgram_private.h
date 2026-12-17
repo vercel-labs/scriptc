@@ -73,5 +73,6 @@ struct ScrDgramSocket {
 /* Re-evaluates the socket's read arming after its 'message' listeners
  * changed (scr_dgram.c). */
 void scr_dgram_rearm(ScrDgramSocket *s);
+void scr_dgram_throw(const char *msg);
 
 #endif /* SCR_DGRAM_PRIVATE_H */

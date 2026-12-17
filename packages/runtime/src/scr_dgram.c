@@ -545,7 +545,7 @@ ScrStr *scr_dgram_type_str(ScrDgramSocket *s) {
   return scr_str_new(s->v6 ? "udp6" : "udp4", 4);
 }
 
-static void scr_dgram_throw(const char *msg) {
+void scr_dgram_throw(const char *msg) {
   /* Node's state errors carry their ERR_SOCKET_* codes; the message IS
    * the discriminant (each arm throws exactly one text). */
   const char *code =

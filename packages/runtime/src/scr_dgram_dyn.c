@@ -392,13 +392,13 @@ static ScrDyn *scr_dgram_dyn_emit(ScrDgramDyn *e, ScrDyn *const *args, size_t ar
   ScrStr *key = scr_emitter_name_dyn(name_value);
   if (key == NULL) return NULL;
   int ev = scr_dgram_dyn_ev_of_key(key);
-  scr_str_release(key);
   ScrDgramSocket *s = e->s;
   bool native = ev >= 0 && !s->close_emitted;
   if (ev == SCR_DGRAM_EV_MESSAGE && scr_dgram_dyn_event_has_typed(e, ev)) {
     static const char msg[] =
       "emit('message') on a dynamic dgram Socket with a typed 'message' listener is not "
       "supported yet";
+    scr_str_release(key);
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
     return NULL;
   }
@@ -406,13 +406,11 @@ static ScrDyn *scr_dgram_dyn_emit(ScrDgramDyn *e, ScrDyn *const *args, size_t ar
   if (native && scr_dgram_dyn_event_has_typed(e, ev)) {
     had = scr_dgram_dyn_emit_native(e, ev, rest, nrest);
   } else {
-    ScrStr *name = scr_emitter_name_dyn(name_value);
-    if (name == NULL) return NULL;
     scr_dyn_this_push(e, SCR_DYNH_DGRAM_SOCKET);
-    had = scr_emitter_emit_any(e->em, name, rest, nrest);
+    had = scr_emitter_emit_any(e->em, key, rest, nrest);
     scr_dyn_this_pop();
-    scr_str_release(name);
   }
+  scr_str_release(key);
   return scr_exc_pending() ? NULL : scr_dyn_new_bool(had);
 }
 
@@ -556,9 +554,10 @@ static void scr_dgram_dyn_bind_watch(ScrDgramDyn *e, const ScrDyn *cb) {
     pairs[i]->caps[SCR_DGRAM_BIND_TARGET] =
         scr_box_new_obj(&scr_dgram_dyn_retain_v, &scr_dgram_dyn_release_v, NULL);
     scr_box_set_ref(pairs[i]->caps[SCR_DGRAM_BIND_TARGET], scr_dgram_dyn_retain_v(e));
-    pairs[i]->caps[SCR_DGRAM_BIND_CB] = scr_box_new_obj(&scr_dyn_retain_v, &scr_dyn_release_v, NULL);
-    scr_box_set_ref(pairs[i]->caps[SCR_DGRAM_BIND_CB], scr_dyn_retain((ScrDyn *)cb));
   }
+  e->bind_listening->caps[SCR_DGRAM_BIND_CB] =
+      scr_box_new_obj(&scr_dyn_retain_v, &scr_dyn_release_v, NULL);
+  scr_box_set_ref(e->bind_listening->caps[SCR_DGRAM_BIND_CB], scr_dyn_retain((ScrDyn *)cb));
   ScrStr *listening = scr_str_new("listening", 9);
   ScrDyn *on_listening =
       scr_dyn_new_func(scr_closure_retain(e->bind_listening), &scr_dgram_dyn_bind_listening, 0,
@@ -595,12 +594,6 @@ static void scr_dgram_dyn_settle(ScrDgramSocket *s, ScrDgramSettlement how) {
   }
 }
 
-/* Node's bind state errors (scr_dgram.c's scr_dgram_throw restated for the
- * two the dynamic bind checks before it installs its completion pair). */
-static void scr_dgram_dyn_state_error(const char *msg, const char *code) {
-  scr_throw_error_msg_code(SCR_ERR_ERROR, msg, strlen(msg), code);
-}
-
 /* bind([port[, address]][, callback]) and bind(options[, callback]):
  * Node's state check, then its completion pair, then the options. */
 static ScrDyn *scr_dgram_dyn_bind(ScrDgramDyn *e, ScrDyn *self, ScrDyn *const *args,
@@ -609,11 +602,11 @@ static ScrDyn *scr_dgram_dyn_bind(ScrDgramDyn *e, ScrDyn *self, ScrDyn *const *a
   const ScrDyn *first = argc > 0 ? args[0] : scr_dyn_undefined();
   const ScrDyn *cb = argc > 0 && args[argc - 1]->kind == SCR_DYN_FUNC ? args[argc - 1] : NULL;
   if (s->closing || s->close_emitted) {
-    scr_dgram_dyn_state_error("Not running", "ERR_SOCKET_DGRAM_NOT_RUNNING");
+    scr_dgram_throw("Not running");
     return NULL;
   }
   if (s->bound || e->binding) {
-    scr_dgram_dyn_state_error("Socket is already bound", "ERR_SOCKET_ALREADY_BOUND");
+    scr_dgram_throw("Socket is already bound");
     return NULL;
   }
   e->binding = true;

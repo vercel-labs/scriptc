@@ -1699,8 +1699,6 @@ export function lowerDynamicEmitterOn(
   };
 }
 
-/** A listener argument: lowered, checked void-returning, and its
- * parameters checked as a typeEquals PREFIX of the event tuple. */
 /** A listener whose own result may reject (a promise or a thenable): the
  * contextual `(...args) => void` slot keeps the value so the capture path
  * can observe it. */
@@ -1724,6 +1722,8 @@ function listenerKeepsValue(lowerer: Lowerer, node: ts.Expression): boolean {
   );
 }
 
+/** A listener argument: lowered, checked void-returning, and its
+ * parameters checked as a typeEquals PREFIX of the event tuple. */
 function lowerListenerArg(
   lowerer: Lowerer,
   member: string,

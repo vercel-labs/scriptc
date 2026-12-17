@@ -817,13 +817,17 @@ static void scr_rgn_walk_arr(ScrRgnWalk *w, ScrArr *a) {
    * for every element type: visit it before the element-type guard, or the
    * reference reads as an outside one and the region is retained. */
   if (scr_arr_ext_of(a)) scr_rgn_enter(w, scr_arr_ext_of(a)->metadata, SCR_RGN_W_DYN, NULL);
-  if (a->elem != SCR_ELEM_REF && a->elem != SCR_ELEM_ARR) return;
+  if (a->elem != SCR_ELEM_REF && a->elem != SCR_ELEM_ARR && a->elem != SCR_ELEM_CREF) return;
   ScrRgnSlotKind k = a->elem == SCR_ELEM_ARR ? (ScrRgnSlotKind){SCR_RGN_W_ARR, NULL}
                                              : scr_rgn_slot_kind(scr_arr_ops(a) ? scr_arr_ops(a)->release : NULL);
   size_t dense = a->len < a->cap ? a->len : a->cap;
   const uint8_t *states = scr_arr_scan_states(a);
+  /* A compact reference slot is 4 bytes and decodes (and resolves a foreign
+   * payload) through scr_arr_dense_get. */
+  bool narrow = a->elem == SCR_ELEM_CREF;
   for (size_t i = 0; i < dense; i++)
-    if (!states || *scr_arr_state_in(states, i) == SCR_ARR_VALUE) scr_rgn_slot_as(w, scr_rgn_slot_ptr(a->data[i]), k);
+    if (!states || *scr_arr_state_in(states, i) == SCR_ARR_VALUE)
+      scr_rgn_slot_as(w, scr_rgn_slot_ptr(narrow ? scr_arr_dense_get(a, i) : a->data[i]), k);
   if (!scr_arr_ext_of(a)) return;
   for (size_t i = 0; i < scr_arr_ext_of(a)->sparse_len; i++)
     if (scr_arr_ext_of(a)->sparse[i].state == SCR_ARR_VALUE) scr_rgn_slot_as(w, scr_rgn_slot_ptr(scr_arr_ext_of(a)->sparse[i].slot), k);

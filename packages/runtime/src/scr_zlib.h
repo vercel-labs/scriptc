@@ -109,6 +109,10 @@ void scr_zstd_install(void);
 bool scr_zlib_check_range(const ScrDyn *v, const char *name, bool prop, double lower, double upper,
                           double def, double *out);
 ScrZlibEngine *scr_zlib_engine_from_options(int mode, ScrZlibOptions *o);
+/* Node's error for an engine failure: Error(message) with errno and code,
+ * except a codec's trailing-junk report, which Node raises as the
+ * ERR_TRAILING_JUNK_AFTER_STREAM_END TypeError carrying no errno. The
+ * stream unit shares it. +1 */
 ScrError *scr_zlib_error_new(const ScrZlibError *ze); /* +1 */
 /* deflateSync(data, options) and the other one-shot forms with an options
  * value (undefined for none): Node's processChunkSync over the engine,

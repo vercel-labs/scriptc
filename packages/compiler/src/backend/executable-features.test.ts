@@ -25,15 +25,25 @@ function holding(type: IrType | null): IrModule {
   };
 }
 
+/* The plain error-handling build is on unless a module catches, reads a
+ * caught stack, or holds a checked-dynamic value; it is asserted separately
+ * so the optional-runtime lists below stay about the units a program adds. */
 const on = (mod: IrModule): string[] =>
   Object.entries(executableLinkFeatures(mod))
-    .filter(([, value]) => value === true)
+    .filter(([name, value]) => value === true && name !== "plainErrorHandling")
     .map(([name]) => name);
 
 describe("the link features of a program", () => {
   test("a program with no optional runtime links none", () => {
     expect(on(holding(null))).toEqual([]);
     expect(executableLinkFeatures(holding(null))).toMatchObject(noLinkFeatures());
+  });
+
+  test("the plain error-handling build is on until a value or a catch needs the dynamic model", () => {
+    expect(executableLinkFeatures(holding(null)).plainErrorHandling).toBe(true);
+    expect(
+      executableLinkFeatures({ ...holding(null), workers: true }).plainErrorHandling,
+    ).toBeUndefined();
   });
 
   test.each(["http2Session", "http2Stream"] as const)(
@@ -71,5 +81,32 @@ describe("the link features of a program", () => {
     // A program without the fact links neither.
     expect(executableLinkFeatures(mod)).toMatchObject({ dynInvoke: false });
     expect(executableLinkFeatures(mod).jsObjectModel).toBeUndefined();
+  });
+
+  test("a Windows async program links the events unit its process listeners call", () => {
+    // A held http2 session type links the checked-dynamic async unit, and a
+    // program's dynamic values (util.parseArgs) link the dyn-invoke unit,
+    // with no events fact of their own. scr_async_dyn.c, which both select,
+    // has process-listener functions that call the scr_events.c registries,
+    // and COFF keeps those functions in a selected object, so the pack link
+    // needs the unit. ELF and Mach-O drop the unreachable callers and keep
+    // the pay-for-use floor.
+    const async = executableLinkFeatures(holding({ kind: "http2Session" }));
+    expect(async).toMatchObject({ dynAsync: true, events: false });
+    expect(
+      executableLinkFeatures(holding({ kind: "http2Session" }), false, false, true),
+    ).toMatchObject({
+      dynAsync: true,
+      events: true,
+    });
+    const dynamic = { ...moduleRuntimeFeatures(holding(null)), dynInvoke: true };
+    expect(executableLinkFeatures(holding(null), false, false, false, dynamic)).toMatchObject({
+      dynInvoke: true,
+      events: false,
+    });
+    expect(executableLinkFeatures(holding(null), false, false, true, dynamic)).toMatchObject({
+      dynInvoke: true,
+      events: true,
+    });
   });
 });

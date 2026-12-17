@@ -14,6 +14,9 @@
  * - EOF closes the stream once its queued bytes drain. cancel() ends the
  *   read side; options.autoClose closes the handle when the stream is
  *   cancelled or finishes.
+ * - The options record is read the way Node destructures it — `type`, then
+ *   `autoClose` — so a throwing `type` getter answers in place of a
+ *   rejected `autoClose`.
  * - The read is issued synchronously and delivered on the next tick, so the
  *   stream's pull settles the way a loop-driven file read does. */
 #include "scr_runtime.h"
@@ -271,10 +274,15 @@ static bool scr_fs_ws_options_type_fail(const ScrDyn *options) {
 }
 
 /* FileHandle.readableWebStream([options]) — the options record's
- * `autoClose` (default false); a `type` other than "bytes" has no effect,
- * as Node's byte-oriented stream is always created. A closed handle throws
- * Node's ERR_INVALID_STATE at the call. The options record is validated as
- * Node's validateObject and validateBoolean do at the call. */
+ * `type` (default "bytes") and `autoClose` (default false), read in that
+ * order, as Node's destructuring reads them: a `type` getter runs before
+ * the `autoClose` getter and its exception answers in place of anything
+ * `autoClose` would report, even when `autoClose` is itself rejected. A
+ * `type` other than "bytes" has no effect, as Node's byte-oriented stream
+ * is always created. A closed handle throws Node's ERR_INVALID_STATE at the
+ * call. The options record is validated as Node's validateObject and
+ * validateBoolean do at the call; `autoClose` names a property, which is
+ * how Node's ERR_INVALID_ARG_TYPE renders an option-bag member. */
 ScrDyn *scr_file_handle_readable_web_stream(ScrFileHandle *h, ScrDyn *options) {
   if (scr_file_handle_fd(h) < 0) {
     static const char message[] = "Invalid state: The FileHandle is closed";
@@ -298,13 +306,20 @@ ScrDyn *scr_file_handle_readable_web_stream(ScrFileHandle *h, ScrDyn *options) {
       scr_fs_ws_options_type_fail(options);
       return NULL;
     }
+    /* Node destructures `type` before `autoClose`, so both reads happen and
+     * a throwing `type` getter wins over an `autoClose` that would be
+     * rejected. The value is discarded: any `type` other than "bytes" leaves
+     * the stream byte-oriented, and Node reads it all the same. */
+    ScrDyn *type = scr_dyn_option_read(options, "type", 4);
+    if (type == NULL) return NULL; /* the getter's exception is pending */
+    scr_dyn_release(type);
     ScrDyn *value = scr_dyn_option_read(options, "autoClose", 9);
     if (value == NULL) return NULL; /* the getter's exception is pending */
     /* Node destructures `autoClose` with a false default and validates the
      * result, so only undefined means the option was not given. */
     if (value->kind != SCR_DYN_UNDEF) {
       if (value->kind != SCR_DYN_BOOL) {
-        scr_dyn_arg_type_fail("options.autoClose", "of type boolean", value);
+        scr_dyn_prop_type_fail("options.autoClose", "of type boolean", value);
         scr_dyn_release(value);
         return NULL;
       }

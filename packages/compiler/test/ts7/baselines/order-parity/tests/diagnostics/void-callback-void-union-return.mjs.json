@@ -1,0 +1,57 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/void-callback-void-union-return.mjs"
+ ],
+ "diags": [
+  {
+   "code": "SC1090",
+   "message": "the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-callback-void-union-return.mjs",
+    "start": 2060,
+    "end": 2070
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-callback-void-union-return.mjs",
+    "start": 1822,
+    "end": 1832
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-callback-void-union-return.mjs",
+    "start": 1583,
+    "end": 1593
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-callback-void-union-return.mjs",
+    "start": 1348,
+    "end": 1358
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-callback-void-union-return.mjs",
+    "start": 1121,
+    "end": 1131
+   },
+   "milestone": "later"
+  }
+ ]
+}

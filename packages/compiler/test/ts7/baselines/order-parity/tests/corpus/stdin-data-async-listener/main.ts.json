@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stdin-data-async-listener/main.ts"
+ ],
+ "diags": []
+}

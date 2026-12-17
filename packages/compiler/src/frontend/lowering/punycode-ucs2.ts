@@ -38,6 +38,13 @@ export function isPunycodeUcs2ObjectExpr(lowerer: Lowerer, expr: ts.Expression):
     const bi = lowerer.builtinMemberOf(value);
     return bi !== null && bi.module === "punycode" && bi.member === "ucs2";
   }
+  // `punycode["ucs2"]` names the same singleton: the module member under a
+  // literal key, which reads the namespace object the property access does.
+  if (ts.isElementAccessExpression(value) && !value.questionDotToken)
+    return (
+      staticMemberKey(lowerer, value) === "ucs2" &&
+      lowerer.builtinNamespaceModuleOf(value.expression) === "punycode"
+    );
   if (!ts.isIdentifier(value)) return false;
   const imported = lowerer.builtinImportOf(value);
   if (imported !== null && imported.module === "punycode" && imported.member === "ucs2")

@@ -166,11 +166,172 @@ function hasEsmSyntax(sf: SourceFile): boolean {
   return false;
 }
 
-/** Whether a resolved star target provably exports nothing: its own lexer
- * names are empty, it carries no ES-module export syntax, and every module
- * it star re-exports is itself provably empty. Anything unprobed (a bare
- * package, a JSON or non-JavaScript target, an unresolved specifier) makes
- * the answer false. */
+/** Whether the node names the export object itself — `exports`,
+ * `module.exports`, or a member of either (through property or element
+ * access, without optional chaining). Writes, defineProperty calls and
+ * copies through it mutate the object a star re-export reads. */
+function rootedAtExportsObject(expr: ts.Expression): boolean {
+  let cur: ts.Expression = expr;
+  for (;;) {
+    if (ts.isIdentifier(cur)) return cur.text === "exports";
+    if (ts.isPropertyAccessExpression(cur)) {
+      if (
+        !cur.questionDotToken &&
+        ts.isIdentifier(cur.expression) &&
+        cur.expression.text === "module" &&
+        ts.isIdentifier(cur.name) &&
+        cur.name.text === "exports"
+      )
+        return true;
+      cur = cur.expression;
+      continue;
+    }
+    if (ts.isElementAccessExpression(cur)) {
+      cur = cur.expression;
+      continue;
+    }
+    return false;
+  }
+}
+
+/** The last helper name of a callee (`__export`, `__reExport2`, …), or
+ * null when the callee is not an identifier or member chain. */
+function calleeBaseName(expr: ts.Expression): string | null {
+  if (ts.isIdentifier(expr)) return expr.text;
+  if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.name)) return expr.name.text;
+  return null;
+}
+
+/** esbuild's dead `0 && (module.exports = {...})` annotation: never
+ * executed, so it neither installs nor mutates the export object. */
+function isDeadAnnotation(node: ts.Node): boolean {
+  let cur: ts.Node = node;
+  while (cur.parent !== undefined && ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+  const parent = cur.parent;
+  return (
+    parent !== undefined &&
+    ts.isBinaryExpression(parent) &&
+    parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+    parent.right === cur &&
+    ts.isNumericLiteral(parent.left) &&
+    parent.left.text === "0"
+  );
+}
+
+/** The value the module's KEPT whole-export assignment installs (the last
+ * top-level `module.exports = …`, declaration and chain spellings
+ * included), or null when it has none. */
+function keptWholeExportOf(sf: SourceFile): ts.Expression | null {
+  const wholeExportOf = (init: ts.Expression): ts.Expression | null => {
+    let e: ts.Expression = init;
+    while (ts.isParenthesizedExpression(e)) e = e.expression;
+    let value: ts.Expression | null = null;
+    for (;;) {
+      if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken) break;
+      if (
+        ts.isPropertyAccessExpression(e.left) &&
+        !e.left.questionDotToken &&
+        ts.isIdentifier(e.left.expression) &&
+        e.left.expression.text === "module" &&
+        ts.isIdentifier(e.left.name) &&
+        e.left.name.text === "exports"
+      ) {
+        value = e.right;
+      }
+      e = e.right;
+      while (ts.isParenthesizedExpression(e)) e = e.expression;
+    }
+    return value;
+  };
+  let kept: ts.Expression | null = null;
+  for (const stmt of sf.statements.nodes) {
+    const init = ts.isExpressionStatement(stmt)
+      ? stmt.expression
+      : ts.isVariableStatement(stmt)
+        ? stmt.declarationList.declarations.nodes[0]?.initializer
+        : undefined;
+    if (init === undefined) continue;
+    const value = wholeExportOf(init);
+    if (value !== null) kept = value;
+  }
+  return kept;
+}
+
+/** True when the identifier names a top-level `var T = {}` table that
+ * nothing else in the file uses: its only occurrences are the declaration
+ * and the install value, so no helper, write or copy can fill it. */
+function localEmptyTable(sf: SourceFile, name: string): boolean {
+  let occurrences = 0;
+  let declaredEmpty = false;
+  ts.walkPreorder(sf, (node) => {
+    if (!ts.isIdentifier(node) || node.text !== name) return undefined;
+    occurrences++;
+    const decl = node.parent;
+    if (
+      ts.isVariableDeclaration(decl) &&
+      decl.name === node &&
+      decl.initializer !== undefined &&
+      ts.isObjectLiteralExpression(
+        ts.isParenthesizedExpression(decl.initializer)
+          ? decl.initializer.expression
+          : decl.initializer,
+      )
+    ) {
+      const init = decl.initializer;
+      const literal = ts.isParenthesizedExpression(init) ? init.expression : init;
+      if (ts.isObjectLiteralExpression(literal) && literal.properties.nodes.length === 0)
+        declaredEmpty = true;
+    }
+    return undefined;
+  });
+  return declaredEmpty && occurrences === 2;
+}
+
+/** True when the value a whole export installs provably carries no own
+ * enumerable keys: an empty object literal, a `var T = {}` name (bare or
+ * through esbuild's `__toCommonJS(T)`), or a `require()` of a module that
+ * is itself provably empty. */
+function emptyExportValue(
+  parser: Ts7SourceParser,
+  file: string,
+  sf: SourceFile,
+  value: ts.Expression,
+  seen: Set<string>,
+): boolean {
+  let e: ts.Expression = value;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (ts.isObjectLiteralExpression(e)) return e.properties.nodes.length === 0;
+  if (ts.isIdentifier(e)) return localEmptyTable(sf, e.text);
+  if (
+    ts.isCallExpression(e) &&
+    e.arguments.nodes.length === 1 &&
+    /^__toCommonJS\d*$/.test(calleeBaseName(e.expression) ?? "")
+  ) {
+    let arg: ts.Expression = e.arguments.nodes[0]!;
+    while (ts.isParenthesizedExpression(arg)) arg = arg.expression;
+    return ts.isIdentifier(arg) && localEmptyTable(sf, arg.text);
+  }
+  if (
+    ts.isCallExpression(e) &&
+    e.arguments.nodes.length === 1 &&
+    calleeBaseName(e.expression) === "require" &&
+    ts.isStringLiteral(e.arguments.nodes[0]!)
+  ) {
+    const target = resolveRelativeCjs(file, (e.arguments.nodes[0] as ts.StringLiteral).text);
+    return target !== null && provablyEmpty(parser, target, seen);
+  }
+  return false;
+}
+
+/** Whether a resolved star target provably exports nothing: it carries no
+ * ES-module export syntax and its runtime export object provably has no
+ * own keys — it never writes `module.exports`/`exports` at all, or installs
+ * an empty table nothing fills. Anything else answers false: Node's star
+ * copy reads the running object, so a member the lexer cannot name
+ * (`module.exports = { enforceAuth: "strict" }` — the scanner stops at the
+ * string value) would still be copied, and guessing "empty" drops it.
+ * Anything unprobed (a bare package, a JSON or non-JavaScript target, an
+ * unresolved specifier) also answers false. */
 function provablyEmpty(parser: Ts7SourceParser, file: string, seen: Set<string>): boolean {
   if (seen.has(file)) return true;
   seen.add(file);
@@ -178,17 +339,58 @@ function provablyEmpty(parser: Ts7SourceParser, file: string, seen: Set<string>)
   const source = trackedReadFile(file);
   if (source === null) return false;
   const sf = parser.parse(file, source, "js");
-  // An ES module's exports are not the CommonJS lexer's to enumerate. The
+  // An ES module's exports are not the CommonJS star's to copy. The
   // parser answers, so compact forms (`export{a}`, `export*from"x"`, a
   // minified `export default`) count too.
   if (hasEsmSyntax(sf)) return false;
-  const lexed = cjsLexedExportsOfFile(sf);
-  if (lexed.exports.size > 0) return false;
-  for (const spec of lexed.reexports) {
-    const next = resolveRelativeCjs(file, spec);
-    if (next === null || !provablyEmpty(parser, next, seen)) return false;
-  }
-  return true;
+  const kept = keptWholeExportOf(sf);
+  let writesExports = false;
+  ts.walkPreorder(sf, (node) => {
+    if (writesExports) return "stop";
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      rootedAtExportsObject(node.left) &&
+      !isDeadAnnotation(node)
+    ) {
+      // The kept whole-export assignment replaces the object and is
+      // classified by its value below; every other write (a member export,
+      // a rebinding, an earlier whole export) attaches runtime keys.
+      writesExports = !(
+        ts.isPropertyAccessExpression(node.left) &&
+        !node.left.questionDotToken &&
+        ts.isIdentifier(node.left.expression) &&
+        node.left.expression.text === "module" &&
+        ts.isIdentifier(node.left.name) &&
+        node.left.name.text === "exports" &&
+        kept !== null &&
+        node.right === kept
+      );
+      return undefined;
+    }
+    if (ts.isCallExpression(node)) {
+      if (/^__(export|exportStar|reExport)\d*$/.test(calleeBaseName(node.expression) ?? "")) {
+        writesExports = true;
+        return "stop";
+      }
+      const callee = calleeBaseName(node.expression);
+      if (
+        (callee === "defineProperty" || callee === "defineProperties" || callee === "assign") &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === "Object" &&
+        node.arguments.nodes.length > 0 &&
+        rootedAtExportsObject(node.arguments.nodes[0]!)
+      ) {
+        writesExports = true;
+        return "stop";
+      }
+    }
+    return undefined;
+  });
+  if (writesExports) return false;
+  return kept === null || emptyExportValue(parser, file, sf, kept, seen);
 }
 
 function starTargetNames(parser: Ts7SourceParser, file: string): Set<string> {

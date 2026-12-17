@@ -63,6 +63,8 @@ bool scr_module_cache_has(ScrStr *filename);
 ScrArr *scr_module_cache_keys(void);
 /* require.cache as a value: the one cache object, shared with Module._cache. */
 ScrDyn *scr_module_cache_object(void);
+/* The one-time stripTypeScriptTypes experimental warning. */
+void scr_module_strip_types_warning(void);
 
 int scr_lib_arg_count(void);
 const char *scr_lib_arg(int i);
@@ -749,6 +751,20 @@ double scr_atomics_op_dyn(const ScrDyn *, double, double, double, double);
 ScrStr *scr_atomics_wait_dyn(const ScrDyn *, double, double, double);
 double scr_atomics_notify_dyn(const ScrDyn *, double, double);
 
+/* Atomics.waitAsync over an Int32Array on shared storage. The first call
+ * registers the waiter and answers 2 (pending; the promise is handed over by
+ * scr_atomics_wait_async_promise), 1 (timed out immediately) or 0 (not
+ * equal); it answers -1 with an exception pending for a bad receiver or
+ * index. The event loop settles pending waiters one turn at a time. */
+double scr_atomics_wait_async(ScrBytes *, double, double, double);
+double scr_atomics_wait_async_dyn(const ScrDyn *, double, double, double);
+bool scr_atomics_waitasync_pending(void);
+double scr_atomics_waitasync_deadline(void);
+int scr_atomics_waitasync_pollfd(void);
+void scr_wait_async_wake(int wake_fd);
+void scr_atomics_waitasync_settle(void);
+void scr_atomics_waitasync_teardown(void);
+
 /* isatty(3) over an fd (0/1/2): a real boolean — false where Node's
  * non-TTY streams expose undefined (SEMANTICS.md). stdin_destroy is a
  * documented no-op. */
@@ -963,6 +979,9 @@ ScrPromise *scr_file_handle_write_file_bytes_promise(ScrFileHandle *h, ScrBytes 
 ScrPromise *scr_file_handle_write_file_data_promise(ScrFileHandle *h, const ScrDyn *data,
                                                     ScrStr *encoding);
 ScrPromise *scr_file_handle_stat_promise(ScrFileHandle *h);
+ScrPromise *scr_file_handle_stat_opts_promise(ScrFileHandle *h, const ScrDyn *options);
+/* The pending exception as a rejected promise (never NULL). */
+ScrPromise *scr_promise_rejected_pending(void);
 
 /* Raw fd operations for worker-pool steps (scr_lib.c): no runtime state
  * and no exceptions; each answers its result or -errno. A negative

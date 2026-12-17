@@ -64,18 +64,16 @@ test("an aliasable copy the program only reads is not a warning", () => {
   expect(seen.warnings).toEqual([]);
 });
 
-test("a copy passed to a function that only reads it still warns", () => {
-  // Aliasing cannot be ruled out cheaply: a callee can mutate the original
-  // through a global, a callback, an await or a promise executor. A copy
-  // handed to a call is therefore reported even when the callee only reads
-  // the parameter.
+test("a copy passed to a function that only reads it is a view", () => {
+  // #4449 keeps one object across an observable record width conversion: the
+  // callee's narrower parameter is a view of `w`, so there is no copy to
+  // classify and nothing to warn about. The corpus row
+  // tests/corpus/record-width-view-identity.ts is Node-compared.
   const seen = facts(
     `${TYPES}const w: W = { a: 1, b: "x" }; function read(n: N): number { return n.a; } console.log(read(w)); const other: N = { a: 2 }; other.a = 3; console.log(other.a);`,
   );
-  expect(seen.facts).toEqual([
-    { kind: "width", depth: "value", aliasable: true, observed: "write" },
-  ]);
-  expect(seen.warnings).toHaveLength(1);
+  expect(seen.facts).toEqual([]);
+  expect(seen.warnings).toEqual([]);
 });
 
 test("a write to either layout makes the copy a warning, wherever the copy went", () => {
@@ -104,19 +102,26 @@ test("a write to either layout makes the copy a warning, wherever the copy went"
   expect(other.facts.map((f) => f.observed)).toEqual([null]);
 });
 
-test("identity comparisons and searches of the copy's type make it a warning", () => {
+test("a width view keeps identity; an array element copy still warns", () => {
+  // #4449 serves a record width conversion the program can observe as a view
+  // of the same object, so identity comparisons are the program's own and
+  // there is nothing to report. An array element keeps a copy (its layout is
+  // the array's), so `includes` still warns.
   const compared = facts(
     `${TYPES}const w: W = { a: 1, b: "x" }; const same = (x: N, y: N): boolean => x === y; console.log(same(w, w));`,
   );
-  expect(compared.facts.map((f) => f.observed)).toEqual(["identity", "identity"]);
+  expect(compared.facts).toEqual([]);
+  expect(compared.warnings).toEqual([]);
   const searched = facts(
     `${TYPES}const w: W = { a: 1, b: "x" }; const xs: N[] = []; xs.push(w); console.log(xs.includes(w));`,
   );
-  expect(new Set(searched.facts.map((f) => f.observed))).toEqual(new Set(["identity"]));
+  expect(searched.facts.map((f) => f.observed)).toEqual(["identity", "identity"]);
+  expect(searched.warnings).toHaveLength(2);
   const untyped = facts(
     `${TYPES}const w: W = { a: 1, b: "x" }; const n: N = w; console.log((n as unknown) === (w as unknown));`,
   );
-  expect(untyped.facts.map((f) => f.observed)).toEqual(["untyped"]);
+  expect(untyped.facts).toEqual([]);
+  expect(untyped.warnings).toEqual([]);
 });
 
 test("a copy inside the converted value is a member fact", () => {

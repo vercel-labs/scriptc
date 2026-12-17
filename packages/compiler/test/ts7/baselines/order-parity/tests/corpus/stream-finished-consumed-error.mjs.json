@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-finished-consumed-error.mjs"
+ ],
+ "diags": []
+}

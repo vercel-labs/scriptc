@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/fsp-path-ops.cjs"
+ ],
+ "diags": []
+}

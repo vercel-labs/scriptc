@@ -34,9 +34,22 @@
  * loop alive, like Node's flowing stdin. */
 typedef struct ScrBytes ScrBytes; /* full definition below (C11 repeat) */
 void scr_events_install(void);
+/* process.listeners/listenerCount/removeAllListeners for the signal, 'exit'
+ * and 'beforeExit' registries. scr_async_dyn.c's dispatcher composes these
+ * with the rejection, exception and warning families; every introspection
+ * program links both units. The no-argument removal form clears every
+ * family. */
+ScrDyn *scr_process_events_listeners(ScrStr *name);
+double scr_process_events_listener_count(ScrStr *name);
+void scr_process_events_remove_all(ScrStr *name);
+void scr_process_events_remove_everything(void);
 void scr_signal_on(ScrStr *name, ScrDyn *cb, bool once);
 void scr_signal_prepend(ScrStr *name, ScrDyn *cb);
 void scr_signal_off(ScrStr *name, ScrDyn *cb);
+/* process.emit('<signal>'): dispatch the signal's listeners synchronously
+ * (once listeners leave first) and answer whether any existed. The OS
+ * default disposition does not run. */
+bool scr_process_emit_signal(ScrStr *name);
 void scr_process_on_exit(ScrClosure *cb, void (*fn)(ScrClosure *, double), bool once);
 void scr_process_prepend_exit(ScrClosure *cb, void (*fn)(ScrClosure *, double));
 double scr_process_stdin_is_raw(void);
@@ -60,11 +73,19 @@ void scr_exit_thunk_code(ScrClosure *cb, double code);
  * object (+1). Its callbacks run from process listeners this unit installs
  * on the first registration for each event. */
 ScrDyn *scr_process_finalization(void);
+/* Registers a resize (SIGWINCH) listener for process stdio fd 1 or 2; the
+ * emitter's static onResize call (lib-process.ts), which moves the closure. */
+void scr_stdio_on_resize_static(double fd, ScrClosure *cb, bool once);
 void scr_stdin_on_data(ScrClosure *cb, void (*fn)(ScrClosure *, ScrBytes *), bool once);
 /* A string 'data' listener (moves cb): receives each chunk decoded by the
  * stdin's setEncoding decoder; with no encoding set, a delivery throws
  * the setEncoding-state TypeError instead (Node would pass a Buffer). */
 void scr_stdin_on_data_str(ScrClosure *cb, void (*fn)(ScrClosure *, ScrStr *), bool once);
+/* A 'data' listener whose chunk is a checked-dynamic value (moves cb):
+ * bytes arrive through fn and, once setEncoding ran, decoded strings
+ * through str_fn; each adapter boxes what it receives. */
+void scr_stdin_on_data_dyn(ScrClosure *cb, void (*fn)(ScrClosure *, ScrBytes *),
+                           void (*str_fn)(ScrClosure *, ScrStr *), bool once);
 /* process.stdin.setEncoding: the canonical encoding (borrowed). */
 void scr_stdin_set_encoding(ScrStr *enc);
 void scr_stdin_data_thunk_str(ScrClosure *cb, ScrStr *text);
@@ -100,7 +121,7 @@ bool scr_stdin_ended(void);
  * position, and a delivery calls them through the emit hook: this unit
  * cannot name scr_node_island_emit itself, because every program that uses
  * process events links it and only an island program links that one. */
-enum { SCR_EVENTS_ISLAND_SIGNAL = 1, SCR_EVENTS_ISLAND_EXIT = 2 };
+enum { SCR_EVENTS_ISLAND_SIGNAL = 1, SCR_EVENTS_ISLAND_EXIT = 2, SCR_EVENTS_ISLAND_SIGNAL_EMIT = 4 };
 void scr_events_set_island_emit(void (*fn)(uint32_t event, uint32_t listener, ScrStr *name, int arg));
 
 #endif /* SCR_EVENTS_H */

@@ -154,3 +154,60 @@ console.log("snapshot-off-wrapper", wrapperRemovedRuns, e10.listenerCount("snap"
   e.rawListeners("abandoned");
 })();
 console.log("abandoned-ok");
+
+// The fired flag is shared with the registration: a wrapper saved before the
+// emit consumed the once does nothing afterwards.
+let emittedOnce = 0;
+const e16 = new EventEmitter();
+e16.once("fired", () => {
+  emittedOnce += 1;
+});
+const savedBeforeEmit = e16.rawListeners("fired")[0];
+e16.emit("fired");
+savedBeforeEmit();
+e16.emit("fired");
+console.log("shared-fired", emittedOnce, e16.listenerCount("fired"));
+
+// A wrapper called before any emit fires once, removes the registration and
+// marks it fired: the later emit does not run the original again.
+let earlyOnce = 0;
+const e17 = new EventEmitter();
+e17.once("earlyOnce", () => {
+  earlyOnce += 1;
+});
+const earlyWrapper = e17.rawListeners("earlyOnce")[0];
+earlyWrapper();
+earlyWrapper();
+e17.emit("earlyOnce");
+console.log("wrapper-first", earlyOnce, e17.listenerCount("earlyOnce"));
+
+// prependOnceListener and listeners() against rawListeners().
+const e18 = new EventEmitter();
+const first18 = () => {};
+const second18 = () => {};
+e18.on("pre", second18);
+e18.prependOnceListener("pre", first18);
+const raw18 = e18.rawListeners("pre");
+const plain18 = e18.listeners("pre");
+console.log(
+  "prepend",
+  plain18.length,
+  plain18[0] === first18,
+  raw18[0] !== first18,
+  raw18[0].listener === first18,
+  raw18[1] === second18,
+);
+
+// An error thrown inside a once listener reaches the caller and the
+// registration is consumed.
+const e19 = new EventEmitter();
+e19.once("boom", () => {
+  throw new Error("once boom");
+});
+let boomOnce = "none";
+try {
+  e19.emit("boom");
+} catch (error) {
+  boomOnce = error.message;
+}
+console.log("once-error", boomOnce, e19.listenerCount("boom"));

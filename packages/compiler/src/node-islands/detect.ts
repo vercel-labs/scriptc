@@ -25,6 +25,8 @@ export interface NodeIslandMarker {
   /** The construct, as a short phrase for messages. */
   construct: string;
   loc: SrcLoc;
+  /** The 1-based source line of the site, for diagnostics that name it. */
+  line?: number;
   /** For `builtin-patch`: the builtin module member the module patches
    * ("fs.readFileSync"; "fs.*" when the source is not an object literal). */
   member?: string;
@@ -139,6 +141,7 @@ const ALLOWED_BUILTIN_WRITES = new Set([
   "process.title",
   "process.env",
   "Error.stackTraceLimit",
+  "Error.prepareStackTrace",
   "Buffer.poolSize",
   "events.defaultMaxListeners",
   "events.EventEmitter.defaultMaxListeners",
@@ -553,11 +556,13 @@ class ModuleScanner {
     member?: string,
   ): void {
     if (this.markers.length >= MARKER_CAP) return;
+    const start = ts.tokenStartOfNode(node);
     this.markers.push({
       rule,
       reason,
       construct,
-      loc: { file: this.sf.fileName, start: ts.tokenStartOfNode(node), end: node.end },
+      loc: { file: this.sf.fileName, start, end: node.end },
+      line: ts.getLineAndCharacterOfPosition(this.sf, start).line + 1,
       ...(member === undefined ? {} : { member }),
     });
   }
@@ -1166,10 +1171,10 @@ class ModuleScanner {
       this.add("R1.5", "engine-internal", `'${text}()'`, call);
       return;
     }
-    if (text === "process.dlopen" && this.isGlobal("process")) {
-      this.add("R1.3", "native-addon", "'process.dlopen()'", call);
-      return;
-    }
+    // process.dlopen is not a marker: the compiler lowers it to the runtime's
+    // Node-API loader (scr_napi.c), so a dependency that loads an N-API
+    // addon runs natively instead of in an island. Static `.node` requires
+    // stay R1.3 until the require lowering ships.
     // loader hooks
     if (resolved === "module.register" || resolved === "module.registerHooks") {
       this.add("R1.4", "loader-hook", `'${resolved}()'`, call);

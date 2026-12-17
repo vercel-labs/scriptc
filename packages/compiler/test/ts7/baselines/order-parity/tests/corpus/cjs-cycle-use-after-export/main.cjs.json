@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-cycle-use-after-export/dep.cjs",
+  "<repo>/tests/corpus/cjs-cycle-use-after-export/main.cjs"
+ ],
+ "diags": []
+}

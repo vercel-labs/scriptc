@@ -11,6 +11,7 @@ import {
   corpusCostFiles,
   corpusSelect,
   loadCorpusCosts,
+  parseCanaryShardSpec,
   parseShardLoads,
   parseShardSpec,
   shardOf,
@@ -59,6 +60,26 @@ describe("parseShardSpec", () => {
     for (const bad of ["0/3", "4/3", "1/0", "1-3", "a/b", "1/3 ", "-1/3", "1/", "/3"]) {
       expect(() => parseShardSpec(bad), bad).toThrow();
     }
+  });
+});
+
+describe("parseCanaryShardSpec", () => {
+  test("reads SCRIPTC_CANARY_SHARD, not SCRIPTC_TEST_SHARD", () => {
+    process.env["SCRIPTC_TEST_SHARD"] = "2/3";
+    process.env["SCRIPTC_CANARY_SHARD"] = "4/5";
+    try {
+      expect(parseCanaryShardSpec()).toEqual({ index: 4, count: 5 });
+      expect(parseShardSpec()).toEqual({ index: 2, count: 3 });
+    } finally {
+      delete process.env["SCRIPTC_TEST_SHARD"];
+      delete process.env["SCRIPTC_CANARY_SHARD"];
+    }
+  });
+
+  test("unset means no canary split, and its errors name the variable", () => {
+    expect(parseCanaryShardSpec(undefined)).toBeUndefined();
+    expect(parseCanaryShardSpec("")).toBeUndefined();
+    expect(() => parseCanaryShardSpec("4/3")).toThrow(/SCRIPTC_CANARY_SHARD/);
   });
 });
 
@@ -244,6 +265,31 @@ test("skipUnownedTest runs each test of a suite on exactly one shard, longest ap
   // The two long tests hold shards of their own.
   expect(shards.find((shard) => shard.includes("case 3"))).toEqual(["case 3"]);
   expect(shards.find((shard) => shard.includes("case 7"))).toEqual(["case 7"]);
+});
+
+test("a test with no parent suite is sharded by its file", () => {
+  // Top-level tests: this Vitest version leaves context.task.suite unset and
+  // puts the file in context.task.file.
+  const names = Array.from({ length: 40 }, (_, index) => `top ${index}`);
+  const runs = (spec: { index: number; count: number } | undefined) => {
+    const file = { tasks: [] as { type: string; name: string; file: unknown }[] };
+    file.tasks = names.map((name) => ({ type: "test", name, file }));
+    return file.tasks
+      .filter((task) => {
+        let skipped = false;
+        skipUnownedTest(
+          { task, skip: () => (skipped = true) } as unknown as Parameters<
+            typeof skipUnownedTest
+          >[0],
+          {},
+          spec,
+        );
+        return !skipped;
+      })
+      .map((task) => task.name);
+  };
+  const shards = Array.from({ length: 4 }, (_, index) => runs({ index: index + 1, count: 4 }));
+  expect(shards.flat().toSorted()).toEqual(names.toSorted());
 });
 
 test("a balance that starts from given loads keeps the partition and avoids the loaded slices", () => {

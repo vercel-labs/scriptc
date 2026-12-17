@@ -71,12 +71,20 @@ describe("interface method dispatch", () => {
   test("calls through an interface reach the implementing methods with typed values", async () => {
     const llvm = await emittedLlvm("direct", shapes(""));
     const run = bodies(llvm, "sc_bf_run");
-    expect(run).toMatch(/(?:call|invoke) double @sc_bf__x25_dyn_class_protocol_\d+/);
+    expect(run).toMatch(/(?:call|invoke) double @sc_bf__x25_union_call_/);
     expect(run).not.toContain("@scr_dyn_call");
     expect(run).not.toContain("@sc_bf__x25_dyn_class_property_");
-    const dispatch = llvm.slice(llvm.indexOf("; %dyn.class.protocol.0"));
-    expect(dispatch).toMatch(/call double @sc_bf__x25_Circle_scale\(ptr [^,]+, double/);
-    expect(dispatch).toMatch(/call double @sc_bf__x25_Rect_scale\(ptr [^,]+, double/);
+    // No untyped source: the interface's values are exactly the two
+    // compiled classes, so its storage is their native union and the call
+    // dispatches on the tag with no checked fallback.
+    const dispatch = llvm.slice(llvm.indexOf("; %union.call."));
+    expect(dispatch).toMatch(
+      /call double @sc_bf__x25_Circle_scale(?:\.\w+)?\(ptr [^,]+, (?:double|i32)/,
+    );
+    expect(dispatch).toMatch(
+      /call double @sc_bf__x25_Rect_scale(?:\.\w+)?\(ptr [^,]+, (?:double|i32)/,
+    );
+    expect(llvm).not.toMatch(/@sc_bf__x25_dyn_class_protocol_fallback_0/);
   });
 
   test("arrays of interface values iterate natively and pass typed receivers", async () => {
@@ -90,7 +98,7 @@ describe("interface method dispatch", () => {
 console.log(sum([circle, new Rect(1)]));`),
     );
     const sum = bodies(llvm, "sc_bf_sum");
-    expect(sum).toMatch(/(?:call|invoke) double @sc_bf__x25_dyn_class_protocol_\d+/);
+    expect(sum).toMatch(/(?:call|invoke) double @sc_bf__x25_union_call_/);
     expect(sum).not.toContain("@scr_dyn_iterator");
     expect(sum).not.toContain("@sc_bf__x25_dyn_class_computed_");
   });
@@ -118,7 +126,13 @@ console.log(size(new Box()));
   });
 
   test("matched receivers unbox without reference counting, ahead of an out-of-line fallback", async () => {
-    const llvm = await emittedLlvm("inline", shapes(""));
+    // A checked-dynamic receiver that is not a compiled class (here a string
+    // from the command line) keeps the checked fallback.
+    const llvm = await emittedLlvm(
+      "inline",
+      shapes(`const untyped: any = process.argv[2];
+console.log(run(untyped, 5));`),
+    );
     const helper = llvm.indexOf("; %dyn.class.protocol.0");
     const dispatch = llvm.slice(llvm.lastIndexOf("define", helper), llvm.indexOf("\n}\n", helper));
     expect(dispatch).toContain("; ->v.typed_ref.ptr");
@@ -139,7 +153,7 @@ console.log(size(new Box()));
 }
 console.log(sum([circle, new Rect(1)]));`),
     );
-    expect(bodies(lent, "sc_bf_sum")).not.toContain("@scr_dyn_retain_v");
+    expect(bodies(lent, "sc_bf_sum")).not.toMatch(/@sc_(?:dyn_retain_v|cretain)/);
     // A method that can empty the array keeps the owned element read.
     const owned = await emittedLlvm(
       "owned",
@@ -158,7 +172,8 @@ function sum(list: Shape[]): number {
 }
 console.log(sum(kept));`),
     );
-    expect(bodies(owned, "sc_bf_sum")).toContain("@scr_dyn_retain_v");
+    expect(bodies(owned, "sc_bf_sum")).toMatch(/@sc_cretain\./);
+    expect(bodies(owned, "sc_bf_sum")).not.toContain("@scr_dyn_retain_v");
   });
 
   test("a method an instance can replace keeps the checked dynamic call", async () => {
@@ -171,4 +186,152 @@ console.log(sum(kept));`),
     expect(dispatch).not.toContain("@sc_bf__x25_Circle_scale(");
     expect(dispatch).not.toContain("@sc_bf__x25_Rect_scale(");
   });
+});
+
+test("a callback-field implementation keeps the checked fallback", async () => {
+  const llvm = await emittedLlvm(
+    "callback-field",
+    `interface Op {
+  apply(n: number): number;
+}
+class Method implements Op {
+  apply(n: number): number {
+    return n * 2;
+  }
+}
+class Callback implements Op {
+  apply = (n: number): number => n + 1;
+}
+function run(op: Op, n: number): number {
+  return op.apply(n);
+}
+const method = new Method();
+const callback = new Callback();
+console.log(run(method, 3), run(callback, 3));
+`,
+  );
+  // The method supplies a native arm; the callback field has none, so the
+  // checked fallback must stay or the callback call becomes a TypeError.
+  expect(llvm).toMatch(/@sc_bf__x25_dyn_class_protocol_fallback_0/);
+  expect(bodies(llvm, "sc_bf_run")).toMatch(/dyn_class_protocol/);
+});
+
+test("a single-implementation interface stores its class without a union", async () => {
+  const llvm = await emittedLlvm(
+    "single-implementation",
+    `interface Single {
+  next(n: number): number;
+}
+class Only implements Single {
+  next(n: number): number {
+    return n + 1;
+  }
+}
+function go(s: Single): number {
+  return s.next(1);
+}
+console.log(go(new Only()));
+`,
+  );
+  const go = bodies(llvm, "sc_bf_go");
+  expect(go).toContain("@sc_bf__x25_Only_next");
+  expect(go).not.toMatch(/union_call|dyn_class_protocol/);
+});
+
+test("an interface-typed callback handed to an untyped callee keeps the checked view", async () => {
+  const llvm = await emittedLlvm(
+    "callback-escape",
+    `interface Op {
+  run(): number;
+}
+class A implements Op {
+  run(): number {
+    return 1;
+  }
+}
+function handler(op: Op): number {
+  return op.run();
+}
+function anyApi(cb: (x: any) => void): void {
+  void cb;
+}
+anyApi(handler);
+console.log(handler(new A()));
+`,
+  );
+  // The callee can invoke handler with a value this program never checks,
+  // so Op cannot be stored as the native class union.
+  expect(llvm).toMatch(/dyn_class_protocol/);
+  expect(bodies(llvm, "sc_bf_handler")).toMatch(/dyn_class_protocol/);
+});
+
+test("a union whose arms all declare fewer parameters still dispatches", async () => {
+  const llvm = await emittedLlvm(
+    "all-fewer",
+    `interface Runner {
+  run(packet: number): number;
+}
+class Zero implements Runner {
+  run(): number {
+    return 1;
+  }
+}
+class AlsoZero implements Runner {
+  run(): number {
+    return 2;
+  }
+}
+function go(r: Runner): number {
+  return r.run(7);
+}
+console.log(go(new Zero()), go(new AlsoZero()));
+`,
+  );
+  expect(bodies(llvm, "sc_bf_go")).not.toContain("dyn_class_protocol");
+  expect(bodies(llvm, "sc_bf_go")).toMatch(/union_call/);
+});
+
+test("an inferred array of structural implementations keeps the checked view", async () => {
+  const llvm = await emittedLlvm(
+    "structural-array",
+    `interface Op {
+  run(): number;
+}
+class Impl implements Op {
+  run(): number {
+    return 1;
+  }
+}
+function sum(ops: Op[]): number {
+  let total = 0;
+  for (const op of ops) total += op.run();
+  return total;
+}
+const structural = [{ run: (): number => 2 }];
+console.log(sum([new Impl()]), sum(structural));
+`,
+  );
+  expect(llvm).toMatch(/dyn_class_protocol/);
+});
+
+test("an any/unknown assertion to a method-only interface keeps the checked view", async () => {
+  const llvm = await emittedLlvm(
+    "asserted-structural",
+    `interface Op {
+  run(): number;
+}
+class Impl implements Op {
+  run(): number {
+    return 1;
+  }
+}
+function go(op: Op): number {
+  return op.run();
+}
+const untyped: any = { run: (): number => 2 };
+const asserted = untyped as Op;
+console.log(go(new Impl()), go(asserted));
+`,
+  );
+  expect(llvm).toMatch(/dyn_class_protocol/);
 });

@@ -36,10 +36,6 @@ test.each([
     'function text() { return "x"; } const key = Symbol.for(text()); class C { [key] = true; }',
   ],
   ["local symbol", 'class C { constructor() { const key = Symbol("x"); this[key] = true; } }'],
-  [
-    "distinct symbol collision",
-    'const key = Symbol("x"); const other = Symbol.for("x"); class C { [key] = true; [other] = false; }',
-  ],
 ])("refuses symbol fields with %s", (_name, source) => {
   const dir = mkdtempSync(join(tmpdir(), "scriptc-symbol-fields-"));
   try {
@@ -58,12 +54,87 @@ test.each([
   }
 });
 
+test("compiles a field keyed by a const a later class is named from a prefix arrow", () => {
+  // The class definition evaluates the field's computed key after the const
+  // initializes, so a prefix statement that names the class (`u => u
+  // instanceof Builder`) cannot read the binding early. Following the
+  // class's body from that reference refused the key (SC1090) and took the
+  // whole class with it.
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-symbol-fields-"));
+  try {
+    const entry = join(dir, "main.js");
+    writeFileSync(
+      entry,
+      `'use strict';
+const seen = new Set();
+const isBuilder = (u) => u instanceof Builder;
+const moved = Symbol("scriptc.test.moved");
+class Builder {
+  [moved] = 0;
+  constructor(n) { this.n = n; }
+  move(d) { this[moved] += d; }
+}
+class Child extends Builder { [moved] = 10; }
+const a = new Builder(1);
+a.move(2);
+const b = new Child(2);
+b.move(3);
+seen.add(a).add(b);
+console.log(isBuilder(a), a.n, a[moved], b.n, b[moved], seen.size);
+`,
+    );
+    const { coverage } = analyze(entry);
+    const diagnostics = [...coverage.diagnostics, ...(coverage.runtimeFences ?? [])];
+    expect(
+      diagnostics.filter(
+        (d) =>
+          d.code === "SC1090" && /symbol|computed class fields|extending classes/i.test(d.message),
+      ),
+      JSON.stringify(diagnostics, null, 2),
+    ).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("refuses a symbol getter read through a class value a subclass overrides", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-symbol-fields-"));
+  try {
+    // A `typeof Base` parameter can hold `Deny`: the runtime class decides
+    // which getter answers, so an exact-class read would ignore the override.
+    const entry = join(dir, "main.ts");
+    writeFileSync(
+      entry,
+      `const gate = Symbol();
+class Base { static get [gate](): boolean { return true; } }
+class Deny extends Base { static get [gate](): boolean { return false; } }
+function check(ctor: typeof Base): boolean { return ctor[gate]; }
+console.log(check(Base), check(Deny));\n`,
+    );
+    const { coverage } = analyze(entry);
+    const diagnostics = [...coverage.diagnostics, ...(coverage.runtimeFences ?? [])];
+    expect(
+      diagnostics.some((d) => d.code === "SC1090" && /class value/.test(d.message)),
+      JSON.stringify(coverage, null, 2),
+    ).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test.each([
   [
     "constant registry name",
     'const text = "x"; const key = Symbol.for(text); class C { [key] = true; }',
   ],
   ["uninitialized JavaScript field", 'const key = Symbol.for("x"); class C { [key]; }'],
+  [
+    // Two distinct symbols may share one description: the slot names carry
+    // the declaring binding, so the fields stay two slots, exactly as the
+    // two keys are two symbols at run time.
+    "distinct symbols sharing a description",
+    'const key = Symbol("x"); const other = Symbol.for("x"); class C { [key] = true; [other] = false; }',
+  ],
 ])("accepts symbol fields with %s", (_name, source) => {
   const dir = mkdtempSync(join(tmpdir(), "scriptc-symbol-fields-"));
   try {

@@ -6,6 +6,8 @@
 
 #include "scr_dyn.h"
 
+#include <stdatomic.h>
+
 /* ── node:timers/promises (scr_async.c) ──────────────────────────────
  * The promisified pair: a PENDING void promise a one-shot heap timer /
  * the immediate queue fulfills (the armed entry keeps the loop alive
@@ -21,6 +23,28 @@ ScrPromise *scr_tp_set_immediate(void);
  * tiebreaks) drives everything after %main returns. See scr_async.c.
  */
 ScrPromise *scr_promise_new(void);
+/* The promise a pending Atomics.waitAsync registered (scr_shared.c);
+ * +1 moved into the result record's value field. */
+ScrPromise *scr_atomics_wait_async_promise(void);
+
+typedef struct ScrWaitAsyncHooks {
+  ScrPromise *(*create)(void);
+  ScrPromise *(*retain)(ScrPromise *);
+  void (*release)(ScrPromise *);
+  void (*fulfill)(ScrPromise *, bool notified);
+  double (*now_ms)(void);
+} ScrWaitAsyncHooks;
+extern const ScrWaitAsyncHooks *scr_wait_async_hooks;
+
+/* The rejectionHandled owed-queue hooks (scr_async.c): main(), and the
+ * library initializer, call scr_rjh_owed_install() only in a program that
+ * can register a rejection listener (process.onRejectionHandled /
+ * process.onUnhandledRejection, any process-event registration, or a Node
+ * island); the queue's code is otherwise unreachable and dropped. */
+typedef struct ScrRjhOwedOps ScrRjhOwedOps;
+/* Written by every thread's entry and read by any thread, so an atomic. */
+extern _Atomic(const ScrRjhOwedOps *) scr_rjh_owed_ops;
+void scr_rjh_owed_install(void);
 /* The identity cell of a promise: what a promise adopted across inner types
  * shares with its source (scr_promise_share_identity) and what a Set or a
  * Map keys a promise by (scr_promise_map_identity). Each promise that points
@@ -66,32 +90,56 @@ void scr_promise_release_v(void *p);
 typedef struct ScrFiber ScrFiber;
 /* Bytes of each async fiber's native stack (scr_async.c), mapped without a
  * guard page: compiled code checks scr_stack_guard instead, which sits
- * scr_stack_guard_for's reserve above the mapping's start. Idle and shallow
- * fibers only touch the pages they use, so the mapping costs address space,
- * not memory.
- *
- * A top-level-await module's initialization runs on its fiber until the first
- * suspension, and that prefix evaluates its whole synchronous import graph:
- * one large program's module initialization nests constructors and generated
- * class helpers hundreds of KiB deep, which a 512 KiB fiber cannot hold (the
- * guard's reserve leaves 384 KiB). 64-bit native targets therefore give a
- * fiber the same budget as the process's main-thread stack, as AddressSanitizer
- * builds already did. WASI and 32-bit targets keep the smaller stack, where
- * address space is scarce. */
+ * scr_stack_guard_for's reserve above the mapping's start. Deep enough for
+ * ordinary recursion inside async bodies and generators once that reserve
+ * is taken off; idle and shallow fibers only touch the pages they use, so
+ * the mapping costs address space, not memory. AddressSanitizer's larger
+ * frames get more. */
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define SCR_FIBER_STACK (8 * 1024 * 1024)
 #endif
 #endif
 #ifndef SCR_FIBER_STACK
-#if defined(__wasi__) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ < 8)
 #define SCR_FIBER_STACK (512 * 1024)
+#endif
+/* Bytes of the stack for a module evaluation body that stays a fiber: a
+ * program with node:test subtests, a debug build, Windows and library
+ * builds cannot lower the body to a stackless coroutine. Its synchronous
+ * prefix evaluates the whole synchronous import graph, whose depth Node
+ * gives the process's main stack, so this fiber gets that budget instead of
+ * an ordinary fiber's. WASI and 32-bit targets keep the smaller stack,
+ * where address space is scarce (WASI evaluates module bodies as
+ * coroutines on the caller's stack). */
+#if defined(__wasi__) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ < 8)
+#define SCR_MODULE_STACK (512 * 1024)
 #else
-#define SCR_FIBER_STACK (8 * 1024 * 1024)
+#define SCR_MODULE_STACK (8 * 1024 * 1024)
 #endif
-#endif
+/* The native stack the running fiber owns: its mapping's base and size.
+ * False on a thread's own stack, inside a stackless body, and where a fiber
+ * owns no mapping the runtime can name (Windows fibers). The wasm trap guard
+ * uses it to protect the real lowest page. */
+bool scr_fiber_native_stack(uintptr_t *low, size_t *size);
+/* Called with a fiber stack's mapping base whenever that mapping is
+ * unmapped (a spare-pool trim, the pool's clear, a free that does not
+ * pool). The wasm trap guard records which mappings already carry a guard
+ * page; a later mmap can hand back the same address for a fresh, writable
+ * stack, so that record must forget the mapping when it goes away. NULL
+ * until the wasm unit installs its handler. */
+extern void (*scr_wasm_stack_unmapped)(uintptr_t low);
+/* The WebAssembly unit's per-stack execution state (scr_wasm.c). The
+ * SCR_WASM_FIBER_STATE build of this unit binds the running stack's record
+ * whenever the current fiber changes: `slot` is the fiber's field for its
+ * record, NULL for the thread's main stack. The record is created on the
+ * fiber's first entry into Wasm and released with the fiber. */
+void scr_wasm_fiber_enter(void **slot);
+void scr_wasm_fiber_state_free(void *state);
 /* Spawn + run eagerly to the first suspension; returns the promise, +1. */
 ScrPromise *scr_async_spawn(void (*entry)(ScrFiber *, void *), void *argpack);
+/* The same for a module evaluation body, with SCR_MODULE_STACK instead of an
+ * ordinary fiber's stack (scr_async.c). */
+ScrPromise *scr_async_spawn_module(void (*entry)(ScrFiber *, void *), void *argpack);
 /* `await f(...)` of a fiber-backed async f: spawn and await in one call,
  * returning the awaited value (a rejection re-throws into the caller). */
 void scr_async_spawn_await_void(void (*entry)(ScrFiber *, void *), void *argpack);
@@ -158,6 +206,15 @@ double scr_coro_await_f64(ScrPromise *p);
 bool scr_coro_await_bool(ScrPromise *p);
 ScrStr *scr_coro_await_str(ScrPromise *p); /* +1 */
 void *scr_coro_await_ref(ScrPromise *p);   /* +1 via the stored retain */
+/* The same extraction without marking the promise handled: the compiler's
+ * module-namespace mapper awaits the import promise it maps, and that
+ * internal wait must not count as the program's reaction (a rejection
+ * nobody awaits still reaches unhandledRejection). */
+void scr_coro_await_void_unobserved(ScrPromise *p);
+double scr_coro_await_f64_unobserved(ScrPromise *p);
+bool scr_coro_await_bool_unobserved(ScrPromise *p);
+ScrStr *scr_coro_await_str_unobserved(ScrPromise *p); /* +1 */
+void *scr_coro_await_ref_unobserved(ScrPromise *p);   /* +1 via the stored retain */
 /* A direct await of a stackless body: its promise stays inside the fiber
  * record the spawn returns, and the awaiter takes the result from it. */
 ScrFiber *scr_async_spawn_direct(void (*entry)(ScrFiber *, void *), void *argpack);
@@ -176,6 +233,18 @@ void scr_await_void(ScrPromise *p);
 /* Internal ESM dependency wait: parks while pending but, unlike a
  * JavaScript await expression, does not hop when already settled. */
 void scr_module_await(ScrPromise *p);
+/* The same wait in a stackless coroutine body, which has no stack to park:
+ * a pending dependency records the continuation and suspends the coroutine
+ * (true), and a settled one continues in place (false). */
+bool scr_coro_module_await_prepare(ScrFiber *self, ScrPromise *p);
+/* After the coroutine resumes (or the dependency had already completed):
+ * observe the settled dependency and re-throw its rejection, no hop. */
+void scr_module_await_settled(ScrPromise *p);
+/* The worker-shutdown unwind of a stackless body's await: true when the
+ * context is stopping, after detaching the body from the promise's waiter
+ * list (the shutdown resumed it without settling the dependency). The body
+ * then takes the termination sentinel from its pending check. */
+bool scr_coro_await_abort(ScrPromise *p);
 /* After the root-aware event loop returns, inspect the executable's async
  * module-root promise without another microtask hop: 0 = fulfilled,
  * 1 = rejected, 13 = still pending with no ref'd work capable of settling
@@ -194,6 +263,9 @@ ScrDyn *scr_await_dyn_value_settled(ScrDyn *value);
  * until the value's promise settled, or taken the non-promise hop. */
 ScrDyn *scr_coro_await_dyn_value(ScrDyn *value);
 void scr_promise_resolve_dyn(ScrPromise *destination, ScrDyn *value);
+/* A dynamic Promise.race entry: a promise (+1), or NULL with the named
+ * thenable refusal pending. */
+ScrPromise *scr_promise_race_dyn_entry(ScrDyn *value);
 /* `new Promise(executor)` of a checked-dynamic value whose resolve function
  * adopts a promise it is given (scr_async_dyn.c). */
 ScrClosure *scr_make_resolve_dyn(ScrPromise *p, ScrClosure *reject);
@@ -404,6 +476,8 @@ typedef struct ScrAsyncHookOps {
   void (*init)(double id, const char *type, size_t type_len, double trigger, ScrDyn *resource);
   void (*before)(double id); /* about to run this resource's callback */
   void (*after)(double id);  /* the callback returned or threw */
+  /* The resource's lifetime ended. A promise reports it at a later runtime
+   * checkpoint, never inside the release or collector pass that ended it. */
   void (*destroy)(double id);
   void (*promise_resolve)(double id); /* a tracked promise settled */
 } ScrAsyncHookOps;
@@ -423,17 +497,23 @@ void scr_async_exec_leave(ScrAsyncExecState prev);
 double scr_async_next_id(void);
 
 /* createHook and the table's installation (scr_async_dyn.c). createHook
- * validates its five callbacks with Node's ERR_ASYNC_CALLBACK and answers a
- * 1-based f64 handle (NaN with the exception pending); enable/disable flip
- * the hook and answer the handle, as Node's methods answer `this`; the
+ * validates its five callbacks with Node's ERR_ASYNC_CALLBACK and answers
+ * the hook as a checked-dynamic handle (+1, or NULL with the exception
+ * pending); enable/disable register or unregister the enabled hook and
+ * answer the hook value itself, as Node's methods answer `this`; the
  * install entry is emitted before the entry of a program whose IR uses
- * async_hooks. */
+ * async_hooks. An enabled hook keeps a registry reference; a disabled one
+ * the program drops is freed with its callbacks, and the exit walk releases
+ * the callbacks of hooks the program still holds. */
 void scr_async_hooks_install(void);
-double scr_ah_create(ScrDyn *options);
-double scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy,
-                    ScrDyn *promise_resolve);
-double scr_ah_enable(double handle);
-double scr_ah_disable(double handle);
+ScrDyn *scr_ah_create(ScrDyn *options);
+ScrDyn *scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy,
+                     ScrDyn *promise_resolve);
+ScrDyn *scr_ah_enable(ScrDyn *handle);
+ScrDyn *scr_ah_disable(ScrDyn *handle);
+/* Live hooks (the runtime's white-box tests): a created hook the program
+ * drops leaves it, whether or not it was enabled. */
+size_t scr_ah_live_hooks(void);
 /* asyncWrapProviders: Node 24's published provider-name → id table as a
  * null-prototype checked-dynamic object (+1). */
 ScrDyn *scr_ah_providers(void);
@@ -537,6 +617,10 @@ void scr_process_set_emit_warning(ScrDyn *fn);
  * made from node_modules) — at once for a static ES import, which Node
  * links before any module evaluates, otherwise on the next tick. */
 void scr_punycode_warn(bool immediate, bool report);
+/* The require() form alone: the same first-load latch and report, queued on
+ * the next tick (a program whose only work is synchronous keeps the loop
+ * live for it). */
+void scr_punycode_warn_deferred(bool report);
 /* The deprecated Buffer() and new Buffer() called outside node_modules
  * (scr_async_dyn.c): DEP0005 on the next tick, once, within Node's
  * 10000-call check (scr_buffer_deprecation_count). */
@@ -560,6 +644,11 @@ extern SCR_TL void (*scr_warning_leak_hook)(ScrDyn *type, double count, ScrDyn *
  * hint follows only the first warning report of the process, whichever
  * unit prints it (scr_lib.c). */
 extern SCR_TL bool scr_warning_trace_hint_shown;
+/* True while a queued warning is delivered (scr_async.c's string tick;
+ * scr_lib.c). Node queues a warning's 'warning' event before it runs, so a
+ * process.emitWarning replacement installed after the queue does not see
+ * that warning. */
+extern SCR_TL bool scr_warning_queued_delivery;
 /* process.noDeprecation (0), process.throwDeprecation (1),
  * process.traceDeprecation (2) and process.traceProcessWarnings (3): the
  * stored value (+1; undefined until assigned), the assignment (borrowed),
@@ -578,6 +667,16 @@ void scr_warning_emit_deferred(ScrDyn *warning);
  * constructor) is undefined (DEP0203). */
 void scr_warning_emit_deferred_undefined_ctor(ScrDyn *warning);
 ScrDyn *scr_warning_new(ScrStr *message, const char *type, const ScrStr *code);
+/* The same report for a unit linked without scr_async_dyn.c: queues
+ * process.emitWarning(message, { type }) on the next tick; `message` moves
+ * in. The 'warning' listeners run when the process-warning unit is linked,
+ * otherwise the default report prints it. */
+void scr_warning_emit_string_next_tick(const char *type, ScrStr *message);
+/* Non-NULL while a process.emitWarning replacement is installed: given a
+ * runtime warning's type and message (+1), it calls the program's function
+ * synchronously and answers true (the message is consumed), or answers false
+ * to leave the default next-tick emission. */
+extern bool (*scr_warning_emit_sync_hook)(const char *type, ScrStr *message);
 /* The promise-or-absent await's unit arm: one microtask hop, like JS's
  * await of any non-thenable (and like awaiting a settled promise). */
 void scr_await_hop(void);
@@ -686,6 +785,7 @@ int scr_promise_payload_kind(const ScrPromise *p);   /* ScrExcKind */
 bool scr_promise_is_rejected(const ScrPromise *p);
 bool scr_promise_is_pending(const ScrPromise *p);
 bool scr_promise_payload_is_dyn(const ScrPromise *p);
+
 double scr_promise_payload_num(const ScrPromise *p);
 bool scr_promise_payload_flag(const ScrPromise *p);
 bool scr_promise_await_settled(ScrPromise *p); /* park/hop; false = rethrown */
@@ -839,5 +939,19 @@ extern SCR_TL void (*scr_raw_tick_teardown_hook)(void);
  * child's 'exit'). false: a tick threw (uncaught, pending). */
 bool scr_loop_drain_checkpoint(void);
 void scr_nticks_teardown(void);
+
+/* process.listeners/listenerCount/removeAllListeners over the IPC channel's
+ * 'message'/'disconnect' registries (scr_child.c). The introspection entry
+ * points live in the dyn-async unit, which a program may link without
+ * child_process; the child unit publishes these hooks when it creates the
+ * process channel, and NULL means the program has no channel, so there are no
+ * IPC listeners. */
+typedef struct {
+  double (*listener_count)(ScrStr *name);
+  ScrDyn *(*listeners)(ScrStr *name);
+  void (*remove_all)(ScrStr *name);
+  void (*remove_everything)(void);
+} ScrProcessIpcListenerHooks;
+extern ScrProcessIpcListenerHooks *scr_process_ipc_listener_hooks;
 
 #endif /* SCR_ASYNC_H */

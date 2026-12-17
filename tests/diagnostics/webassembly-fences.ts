@@ -12,6 +12,11 @@ async function load(bytes: Uint8Array): Promise<void> {
   console.log(Ctor);
   const Memory = WebAssembly.Memory;
   console.log(new Memory({ initial: 1 }));
+  // The v128 boundary's supported spelling is `global.valueOf()`
+  // (tests/corpus/wasm-simd-jsapi); referencing the method through the
+  // prototype is a separate surface and refuses here.
+  const valueOf = WebAssembly.Global.prototype.valueOf;
+  console.log(valueOf.call(undefined));
 }
 
 await load(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));

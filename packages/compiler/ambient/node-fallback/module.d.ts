@@ -72,6 +72,14 @@ declare module "node:module" {
     findEntry(lineOffset: number, columnOffset: number): SourceMapping | {};
     findOrigin(lineNumber: number, columnNumber: number): SourceOrigin | {};
   }
+  export interface StripTypeScriptTypesOptions {
+    mode?: "strip" | "transform" | undefined;
+    sourceMap?: boolean | undefined;
+    sourceUrl?: string | undefined;
+  }
+  /* The code is stripped at build time, in strip mode: the code and the
+   * options are literals, and transform mode is a named refusal. */
+  export function stripTypeScriptTypes(code: string, options?: StripTypeScriptTypesOptions): string;
 }
 
 declare module "module" {

@@ -15,10 +15,17 @@
 #ifndef SCR_NODE_BRIDGE_H
 #define SCR_NODE_BRIDGE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define SCR_NODE_BRIDGE_ABI 21u
+#define SCR_NODE_BRIDGE_ABI 22u
+
+/* The load check: a bridge built against another ABI revision is refused
+ * before any of its entries is called (a runtime and a bridge from
+ * different revisions fail cleanly in both directions, never silently and
+ * never with a crash). */
+static inline bool scr_node_bridge_abi_ok(uint32_t abi) { return abi == SCR_NODE_BRIDGE_ABI; }
 /* The symbol a bridge library exports: `const ScrNodeBridge *(void)`. */
 #define SCR_NODE_BRIDGE_ENTRY "scr_node_bridge_v1"
 
@@ -68,6 +75,9 @@ enum {
 enum {
   SCR_NODE_EVENT_SIGNAL = 1,
   SCR_NODE_EVENT_EXIT = 2,
+  /* process.emit('<signal>') from the runtime: the listener runs on the
+   * emitting stack and a throw propagates to the caller. */
+  SCR_NODE_EVENT_SIGNAL_EMIT = 4,
 };
 
 /* The runtime's I/O as Node's loop sees it (io_state): the fds to watch
@@ -401,6 +411,11 @@ typedef struct ScrNodeBridgeHost {
   /* The index-th own symbol key of export `id` (0, *out), or 2 when it has
    * no such key: what its representative lists beside its own. */
   int (*export_symbol)(uint32_t id, uint32_t index, ScrNodeValue *out);
+  /* A signal-emit listener threw: `value` is the island exception. The
+   * runtime raises it as its pending exception, so the throw reaches the
+   * caller of process.emit exactly as Node's emit propagates a listener's
+   * throw (not Node's uncaught path). Borrowed for the call. */
+  void (*emit_threw)(const ScrNodeValue *value);
 } ScrNodeBridgeHost;
 
 typedef struct ScrNodeBridge {

@@ -108,6 +108,7 @@ typedef struct ScrWs {
  * network callbacks below). */
 static void scr_ws_on_data(void *ctx, const char *buf, size_t n);
 static void scr_ws_on_eof(void *ctx);
+static bool scr_ws_on_sock_err(void *ctx, ScrStr *msg);
 static size_t scr_ws_send_frame(ScrWs *ws, int opcode, const unsigned char *payload,
                                 size_t length);
 
@@ -124,10 +125,14 @@ static void scr_ws_drop_client(ScrWs *ws) {
 
 static void scr_ws_destroy_socket(ScrWs *ws) {
   if (ws->sock == NULL) return;
-  scr_net_sock_clear_native_reader(ws->sock);
-  scr_net_sock_destroy(ws->sock);
-  scr_net_sock_release(ws->sock);
+  ScrNetSocket *sock = ws->sock;
   ws->sock = NULL;
+  /* The WebSocket is about to be freed; no native callback may still hold
+   * its ctx when the socket's teardown reports an error. */
+  scr_net_sock_set_native_events(sock, NULL, NULL);
+  scr_net_sock_clear_native_reader(sock);
+  scr_net_sock_destroy(sock);
+  scr_net_sock_release(sock);
 }
 
 /* A handler that captures its own socket makes a cycle: the socket holds
@@ -216,6 +221,21 @@ static void scr_ws_emit_type(ScrWs *ws, const char *type) {
   scr_dyn_release(self);
 }
 
+/* A failed connection dispatches Node's ErrorEvent: the plain Event fields
+ * with an (empty) message and an error member. */
+static void scr_ws_emit_error(ScrWs *ws) {
+  scr_et_broadcast_install();
+  ScrDyn *self = scr_ws_self(ws);
+  if (self != NULL) {
+    ScrDyn *event = scr_event_new_error("", 0, NULL);
+    if (event != NULL) {
+      scr_et_dispatch(ws->et, self, event);
+      scr_dyn_release(event);
+    }
+  }
+  scr_dyn_release(self);
+}
+
 static void scr_ws_emit_close(ScrWs *ws, int64_t code, ScrStr *reason, bool was_clean) {
   if (ws->close_dispatched) return;
   ws->close_dispatched = true;
@@ -241,7 +261,7 @@ static void scr_ws_fail_impl(ScrWs *ws) {
   }
   scr_ws_destroy_socket(ws);
   if (ws->ready_state == SCR_WS_OPEN || ws->ready_state == SCR_WS_CONNECTING)
-    scr_ws_emit_type(ws, "error");
+    scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -263,7 +283,7 @@ static void scr_ws_fail_close_impl(ScrWs *ws, int code) {
   }
   ws->discard = true;
   scr_ws_destroy_socket(ws);
-  scr_ws_emit_type(ws, "error");
+  scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -332,7 +352,7 @@ static void scr_ws_fail_utf8_impl(ScrWs *ws) {
   }
   ws->discard = true;
   scr_ws_destroy_socket(ws);
-  scr_ws_emit_type(ws, "error");
+  scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -704,7 +724,7 @@ static void scr_ws_on_eof_impl(void *ctx) {
   /* A peer that goes away without a close frame is an unclean closure:
    * Node reports 'error' before the 1006 'close', whether the client was
    * open or already closing. */
-  scr_ws_emit_type(ws, "error");
+  scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -778,8 +798,8 @@ static bool scr_ws_protocol_ok(ScrWs *ws, ScrStr *chosen) {
 static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *socket,
                               ScrBytes *head) {
   ScrWs *ws = scr_ws_from(cb);
-  scr_http_req_release(res);
   if (ws == NULL) {
+    scr_http_req_release(res);
     scr_bytes_release(head);
     scr_net_sock_destroy(socket);
     scr_net_sock_release(socket);
@@ -787,6 +807,7 @@ static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *soc
   }
   if (ws->discard || ws->ready_state == SCR_WS_CLOSED || ws->ready_state == SCR_WS_CLOSING) {
     /* A close() during the handshake fails the connection. */
+    scr_http_req_release(res);
     scr_bytes_release(head);
     scr_net_sock_destroy(socket);
     scr_net_sock_release(socket);
@@ -805,6 +826,7 @@ static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *soc
   ScrStr *protocol_name = scr_str_new("sec-websocket-protocol", 22);
   ScrStr *chosen = scr_http_req_header(res, protocol_name);
   scr_str_release(protocol_name);
+  scr_http_req_release(res);
   bool protocol_ok = scr_ws_protocol_ok(ws, chosen);
   scr_str_release(chosen);
   if (!accept_ok || !protocol_ok) {
@@ -816,9 +838,16 @@ static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *soc
     return;
   }
   ws->sock = socket; /* takes the callback's reference */
-  /* The HTTP parser's context stays registered on the socket (freed at its
-   * death); the frame reader's callbacks receive the WebSocket instead. */
-  scr_net_sock_set_native_reader_keep_ctx(ws->sock, scr_ws_on_data, scr_ws_on_eof, scr_ws_on_eof, ws);
+  scr_ws_drop_client(ws);
+  /* The live socket takes ownership of the WebSocket (retiring the HTTP
+   * parser context until socket death), so an open WebSocket whose listeners
+   * do not capture the handle stays alive after the upgrade HTTP request
+   * settles; scr_ws_destroy_socket breaks the ws->sock edge on teardown. */
+  scr_net_sock_adopt_native_reader(ws->sock, scr_ws_on_data, scr_ws_on_eof, scr_ws_on_eof,
+                                   scr_ws_retain_v(ws), scr_ws_release_v);
+  /* adopt_native_reader moved native_ctx to the WebSocket; the inherited
+   * HTTP error/timeout callbacks would still cast that ctx to ScrHttpConn. */
+  scr_net_sock_set_native_events(ws->sock, NULL, &scr_ws_on_sock_err);
   ws->ready_state = SCR_WS_OPEN;
   scr_ws_emit_type(ws, "open");
   if (head != NULL && head->len > 0) scr_ws_on_data(ws, (const char *)head->data, (size_t)head->len);
@@ -868,6 +897,22 @@ static void scr_ws_on_eof(void *ctx) {
   scr_ws_retain_v(ws);
   scr_ws_on_eof_impl(ws);
   scr_ws_release_v(ws);
+}
+
+/* The socket's error owner after the upgrade. The HTTP client's native error
+ * callback expects its ScrHttpConn as the context; the socket's native_ctx is
+ * now the ScrWs, so that callback would read a ScrHttpConn out of a WebSocket
+ * (a heap-buffer-overflow and a type confusion). The WebSocket owns the
+ * socket's error story: a transport error fails it exactly like an unclean
+ * peer close, and is consumed here. */
+static bool scr_ws_on_sock_err(void *ctx, ScrStr *msg) {
+  (void)msg; /* the socket error is borrowed; the fail path reports its own */
+  ScrWs *ws = ctx;
+  if (ws == NULL) return true;
+  scr_ws_retain_v(ws);
+  scr_ws_fail(ws);
+  scr_ws_release_v(ws);
+  return true;
 }
 
 /* ── the member surface ────────────────────────────────────────────── */
@@ -976,7 +1021,7 @@ static ScrDyn *scr_ws_invoke(void *ptr, ScrDyn *self, const char *method, ScrDyn
       if (!ws->discard) {
         ws->discard = true;
         scr_ws_destroy_socket(ws);
-        scr_ws_emit_type(ws, "error");
+        scr_ws_emit_error(ws);
         ScrStr *empty = scr_str_new("", 0);
         scr_ws_emit_close(ws, 1006, empty, false);
         scr_str_release(empty);
@@ -1153,6 +1198,51 @@ static bool scr_ws_is_token(const char *p, size_t n) {
   return true;
 }
 
+/* The order two subprotocol tokens sort in: bytes first, then length, so a
+ * token that is a prefix of another sorts first. */
+static int scr_ws_token_order(const ScrStr *a, const ScrStr *b) {
+  size_t shared = a->len < b->len ? a->len : b->len;
+  int cmp = memcmp(a->data, b->data, shared);
+  if (cmp != 0) return cmp;
+  return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
+}
+
+/* Whether the offered tokens are pairwise distinct. An index array is sorted
+ * with a stable bottom-up merge sort, whose worst case is O(count log count)
+ * comparisons however the tokens are chosen, and equal neighbours are looked
+ * for once. A list whose tokens all collide in some hash costs no more than
+ * any other list of its size: the constructor's work is bounded by the list's
+ * length, not by an adversary's choice of tokens. */
+static bool scr_ws_tokens_distinct(ScrStr *const *tokens, size_t count) {
+  size_t *order = malloc(count * sizeof *order);
+  size_t *scratch = malloc(count * sizeof *scratch);
+  if (order == NULL || scratch == NULL) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < count; i++) order[i] = i;
+  for (size_t width = 1; width < count; width = width > count / 2 ? count : width * 2) {
+    size_t step = width > count / 2 ? count : width * 2;
+    for (size_t left = 0; left < count; left += step) {
+      size_t mid = width > count - left ? count : left + width;
+      size_t right = step > count - left ? count : left + step;
+      size_t a = left, b = mid, k = left;
+      while (a < mid && b < right) {
+        if (scr_ws_token_order(tokens[order[a]], tokens[order[b]]) <= 0)
+          scratch[k++] = order[a++];
+        else
+          scratch[k++] = order[b++];
+      }
+      while (a < mid) scratch[k++] = order[a++];
+      while (b < right) scratch[k++] = order[b++];
+    }
+    memcpy(order, scratch, count * sizeof *order);
+  }
+  bool distinct = true;
+  for (size_t i = 1; i < count && distinct; i++)
+    if (scr_ws_token_order(tokens[order[i - 1]], tokens[order[i]]) == 0) distinct = false;
+  free(order);
+  free(scratch);
+  return distinct;
+}
+
 /* The Sec-WebSocket-Protocol request value. A string is one protocol, a
  * sequence contributes each element (coerced), and anything else — Node's
  * tolerates a non-iterable second argument — offers none. false = the
@@ -1194,43 +1284,23 @@ static bool scr_ws_protocols(ScrDyn *protocols, ScrStr **offered) {
     if (items == NULL || tokens == NULL) scr_trap("scriptc: out of memory\n");
     for (size_t i = 0; i < count; i++) items[i] = scr_dyn_retain(protocols->v.arr.items[i]);
     bool ok = true;
-    /* Duplicates are found through a hash set: a list of distinct tokens
-     * costs one probe per token, not a comparison per pair. */
-    size_t slots = 16;
-    while (slots <= count && slots <= (SIZE_MAX >> 3)) slots <<= 1;
-    size_t *seen = calloc(slots ? slots : 1, sizeof *seen);
-    if (seen == NULL) scr_trap("scriptc: out of memory\n");
-    for (size_t i = 0; i < count && ok; i++) {
+    /* Node's sequence conversion coerces every element before it looks at
+     * the list, so each element's ToString runs in order; an exception it
+     * throws is the constructor's error, not the list's SyntaxError. */
+    for (size_t i = 0; i < count; i++) {
       tokens[i] = scr_dyn_string_coerce_js(items[i]);
       if (tokens[i] == NULL) {
         ok = false;
         break;
       }
-      if (!scr_ws_is_token(tokens[i]->data, tokens[i]->len)) {
-        ok = false;
-        break;
-      }
-      uint64_t hash = 1469598103934665603ull;
-      for (size_t at = 0; at < tokens[i]->len; at++) {
-        hash ^= (unsigned char)tokens[i]->data[at];
-        hash *= 1099511628211ull;
-      }
-      size_t slot = (size_t)hash & (slots - 1);
-      for (;;) {
-        if (seen[slot] == 0) {
-          seen[slot] = i + 1;
-          break;
-        }
-        ScrStr *other = tokens[seen[slot] - 1];
-        if (other->len == tokens[i]->len &&
-            memcmp(other->data, tokens[i]->data, tokens[i]->len) == 0) {
-          ok = false;
-          break;
-        }
-        slot = (slot + 1) & (slots - 1);
-      }
     }
-    free(seen);
+    for (size_t i = 0; ok && i < count; i++) {
+      if (!scr_ws_is_token(tokens[i]->data, tokens[i]->len)) ok = false;
+    }
+    /* Duplicates are found by sorting an index array and comparing
+     * neighbours: deterministic O(n log n) work whichever tokens the caller
+     * offers, with no hash probe sequence an attacker can lengthen. */
+    if (ok && count > 1) ok = scr_ws_tokens_distinct(tokens, count);
     if (ok) {
       size_t total = 0;
       for (size_t i = 0; i < count; i++) total += tokens[i]->len + (i ? 2 : 0);
@@ -1470,6 +1540,9 @@ ScrDyn *scr_websocket_new(ScrDyn *url, ScrDyn *protocols) {
     scr_str_release(offered);
     scr_str_release(ws_url);
     scr_url_release(parsed);
+    /* An element's ToString threw: Node reports that exception, not the
+     * list's SyntaxError. */
+    if (scr_exc_pending()) return NULL;
     scr_throw_domex("SyntaxError", "Invalid Sec-WebSocket-Protocol value");
     return NULL;
   }

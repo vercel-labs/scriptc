@@ -60,7 +60,10 @@ static void scr_decl_adopt_push(ScrDeclAdoptList *list, ScrDyn *node, ScrDyn *ca
     list->items = realloc(list->items, list->cap * sizeof *list->items);
     if (!list->items) scr_trap("scriptc: out of memory\n");
   }
-  list->items[list->len].node = node;
+  /* The list holds the node: converting a parent releases the source fields
+   * that are this node's only other holders, and the walk converts in
+   * discovery order, so a shared child must stay alive until its own turn. */
+  list->items[list->len].node = scr_dyn_retain(node);
   list->items[list->len].capsule = capsule;
   list->len++;
 }
@@ -89,13 +92,30 @@ static bool scr_decl_adopt_plain(const ScrDyn *n, const ScrDyn *capsule, const S
       want = "a plain object";
     else {
       const bool keeps_attributes = scr_decl_adopt_keeps_attributes(capsule);
+      /* The kept source view marks a declared entry with a data
+       * placeholder and carries an undeclared accessor's descriptor. A
+       * declared accessor has no native field form (the conversion stored
+       * the getter's value once), so adoption refuses it by name. */
+      const ScrDyn *view =
+          keeps_attributes ? scr_record_source_view(capsule->v.typed_ref.ptr) : NULL;
       for (size_t i = 0; i < scr_dyn_obj_count(n) && !want; i++) {
         ScrDynProp e = scr_dyn_obj_prop_at(n, i);
+        bool declared = false;
+        for (size_t k = 0; e.accessor && view && k < scr_dyn_obj_count(view) && !declared; k++) {
+          ScrDynProp v = scr_dyn_obj_prop_at(view, k);
+          declared = !v.accessor && v.key_len == e.key_len &&
+                     memcmp(v.key, e.key, e.key_len) == 0;
+        }
         /* A non-enumerable data property stays one only where the built
          * record keeps a view of its source; a read-only or
-         * non-configurable one has no native form yet. */
-        if (e.accessor) want = "a plain object (this value has accessor properties)";
-        else if (!e.writable || !e.configurable)
+         * non-configurable one has no native form yet. An accessor is kept
+         * through the same source view, which carries its descriptor,
+         * unless the record declares the name. */
+        if (e.accessor && declared)
+          want = "a plain object (this value has a declared accessor property)";
+        else if (e.accessor && !keeps_attributes)
+          want = "a plain object (this value has accessor properties)";
+        else if (!e.accessor && (!e.writable || !e.configurable))
           want = "a plain object (this value has read-only or non-configurable properties)";
         else if (!e.enumerable && !keeps_attributes)
           want = "a plain object (this value has a non-enumerable key its record type cannot keep)";
@@ -290,12 +310,19 @@ static bool scr_decl_adopt_walk(ScrDeclAdoptList *list, ScrDyn *n, ScrDyn *capsu
 /* Whether the walk made every node one object with the built value: false
  * when a node it could not adopt (or could not pair) ended a whole walk. */
 static bool scr_decl_adopt_run(ScrDyn *source, ScrDyn *capsule, bool lenient, bool whole) {
+  /* An array whose native callback loop is running on this thread keeps the
+   * copy: the suspended loop reads the dynamic payload, and adopting the
+   * source in place would replace the representation under it. The value is
+   * still converted; only the one-object identity is given up while the
+   * loop runs. */
+  if (source && source->kind == SCR_DYN_ARR && scr_dyn_arr_iter_active(source)) return true;
   ScrDeclAdoptList list = { NULL, 0, 0, lenient, whole };
   bool ok = scr_decl_adopt_walk(&list, source, scr_dyn_retain(capsule), NULL, 0);
   for (size_t i = 0; i < list.len; i++) {
     ScrDeclAdopt *item = &list.items[i];
     if (ok && item->node->kind != SCR_DYN_TYPED_REF) scr_dyn_decl_become(item->node, item->capsule);
     scr_dyn_release(item->capsule);
+    scr_dyn_release(item->node);
   }
   free(list.items);
   return ok;

@@ -14,6 +14,7 @@
  *       "zod": { "shapes": false }       // no shape-inference overlay
  *     },
  *     "nodeIslands": { "auto": true, "modules": ["src/plugins/*.ts"] },
+ *     "strict": true,                    // performance findings fail a build
  *     "wasm": ["build/module.wasm"],
  *     "source": true,                    // installed elsewhere: program source
  *     "typePatches": {                   // frontend/type-patches/layer.ts
@@ -108,6 +109,9 @@ export interface ProjectConfig {
   manifestText: string | null;
   packages: Map<string, PackageSetting>;
   nodeIslands: NodeIslandsSetting;
+  /** `scriptc.strict`: turn performance diagnostics and Node island use
+   * into build errors, as `--strict` does. */
+  strict: boolean;
   /** `scriptc.wasm`: module paths, resolved against the manifest. */
   wasm: string[];
   /** `scriptc.typePatches`, in manifest order. */
@@ -172,6 +176,7 @@ export function emptyProjectConfig(): ProjectConfig {
     manifestText: null,
     packages: new Map<string, PackageSetting>(),
     nodeIslands: defaultNodeIslands(),
+    strict: false,
     wasm: [],
     typePatches: [],
     localFiles: [],
@@ -390,6 +395,13 @@ export function parseProjectConfig(manifest: string, text: string): ProjectConfi
         else setting.nodeVersion = v;
       }
     }
+  }
+
+  const strict = root["strict"];
+  if (strict !== undefined) {
+    if (typeof strict !== "boolean")
+      problem(["strict"], `must be true or false, not ${shown(strict)}`, `write "strict": true`);
+    else config.strict = strict;
   }
 
   const patches = root["typePatches"];
@@ -646,28 +658,33 @@ class JsonLocator {
       const at = this.keyIn(key, start, end);
       if (at < 0) break;
       found = at;
-      // The key's value: from after the colon to the end of its object.
-      const colon = this.text.indexOf(":", at);
-      if (colon < 0) break;
+      // The key's value: from after the colon that follows the key's closing
+      // quote to the end of its object. A colon inside the key's own text (as
+      // in "file.js:local()") belongs to the key, not to the separator.
+      let colon = this.stringEnd(at) + 1;
+      while (colon < end && /\s/.test(this.text.charAt(colon))) colon++;
+      if (this.text.charCodeAt(colon) !== 58 /* : */) break;
       start = colon + 1;
       end = this.valueEnd(start, end);
     }
     return found;
   }
 
-  /** A direct key of the object starting at or after `start`. */
+  /** The last direct key of the object starting at or after `start`, so a
+   * repeated key resolves to the value `JSON.parse` keeps. */
   private keyIn(key: string, start: number, end: number): number {
     const text = this.text;
     let depth = 0;
+    let found = -1;
     let i = start;
     while (i < end) {
       const ch = text.charCodeAt(i);
       if (ch === 34 /* " */) {
         const close = this.stringEnd(i);
-        if (depth === 1 && text.slice(i + 1, close) === key) {
+        if (depth === 1 && this.keyText(i, close) === key) {
           let j = close + 1;
           while (j < end && /\s/.test(text.charAt(j))) j++;
-          if (text.charAt(j) === ":") return i;
+          if (text.charAt(j) === ":") found = i;
         }
         i = close + 1;
         continue;
@@ -675,11 +692,11 @@ class JsonLocator {
       if (ch === 123 /* { */ || ch === 91 /* [ */) depth++;
       else if (ch === 125 /* } */ || ch === 93 /* ] */) {
         depth--;
-        if (depth <= 0) return -1;
+        if (depth <= 0) return found;
       }
       i++;
     }
-    return -1;
+    return found;
   }
 
   private stringEnd(open: number): number {
@@ -692,6 +709,19 @@ class JsonLocator {
       else i++;
     }
     return text.length;
+  }
+
+  /** The key text between the quotes of the string that opens at `open`,
+   * decoded as JSON reads it, so a key spelled `"\u0073criptc"` matches the
+   * key it names. */
+  private keyText(open: number, close: number): string {
+    const raw = this.text.slice(open + 1, close);
+    if (!raw.includes("\\")) return raw;
+    try {
+      return JSON.parse(this.text.slice(open, close + 1)) as string;
+    } catch {
+      return raw;
+    }
   }
 
   /** The end of the JSON value that starts at or after `start`. */

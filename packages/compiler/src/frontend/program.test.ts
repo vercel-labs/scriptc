@@ -348,10 +348,6 @@ test.for([
     "const Main = require('./main.cjs');\nmodule.exports = { Dep: 1 };\n",
   ],
   [
-    "a top-level use of the cycle binding",
-    "module.exports = 1;\nconst Main = require('./main.cjs');\nnew Main();\n",
-  ],
-  [
     "an escaping export object",
     "module.exports = 1;\nconst Main = require('./main.cjs');\nObject.assign(exports, {});\n",
   ],
@@ -371,7 +367,98 @@ const dep = require('./dep.cjs');
   expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
 });
 
-test("function publication does not admit CommonJS cycles", () => {
+test("a require cycle admits a top-level use after the binding's own export", () => {
+  // Node runs this program: main.cjs initializes the class and exports it
+  // BEFORE it requires the dependency, so the dependency's `new Main()` runs
+  // after the export settled (Node exits 0 with no output, and the corpus
+  // program `cjs-cycle-use-after-export` compares the compiled answer with
+  // Node's). The cycle analysis admits the same shape.
+  const diagnostics = requireOrderDiagnostics(
+    `
+class Main {}
+module.exports = Main;
+const dep = require('./dep.cjs');
+`,
+    "module.exports = 1;\nconst Main = require('./main.cjs');\nnew Main();\n",
+  );
+  expect(diagnostics).toEqual([]);
+});
+
+test("an early call whose function reads a module-scope const keeps SC1016", () => {
+  // Node throws the const's TDZ ReferenceError from the call itself: the
+  // answer depends on the cycle's evaluation order, so the cycle stays
+  // refused by name.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return LIMIT;
+}
+const LIMIT = 7;
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
+  );
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+});
+
+test("an early call whose function uses function-local const and let is admitted", () => {
+  // A function-local binding is initialized by its own statement before any
+  // later statement of the same function reads it, and a local that shadows
+  // a module binding resolves to the local: Node answers the call normally.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  const base = 20;
+  let extra = 1;
+  extra = extra + 1;
+  return base + extra;
+}
+`,
+    'const main = require("./main.cjs");\nconsole.log(main.read());\n',
+  );
+  expect(diagnostics).toEqual([]);
+});
+
+test("an early call whose function reads a let require alias is admitted", () => {
+  // The alias is the cycle's own require binding: an early read is its TDZ
+  // ReferenceError, which the require done flag reproduces at run time, and
+  // a later read answers the module object.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return alias;
+}
+let alias = require('./dep.cjs');
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
+  );
+  expect(diagnostics).toEqual([]);
+});
+
+test("an early call whose function reads a var require alias keeps SC1016", () => {
+  // A var alias is hoisted: an early read answers undefined in Node, and the
+  // alias plumbing has no done flag to answer that with yet, so the call
+  // keeps the refusal instead of reading the module view.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return alias;
+}
+var alias = require('./dep.cjs');
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
+  );
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+});
+
+test("function publication admits a CommonJS cycle whose call keeps the TDZ check", () => {
   const diagnostics = requireOrderDiagnostics(
     `
 exports.read = read;
@@ -380,7 +467,11 @@ function read() { return dep.value; }
 `,
     "const main = require('./main.cjs'); exports.value = main.read();\n",
   );
-  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+  // `read` is published before the require, and the compiled callee reads
+  // `dep` through the TDZ check, so the call is exact: Node throws its
+  // ReferenceError at the same statement (tests/harness/cjs-cycle-publication
+  // .test.ts pins the Node/native parity).
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(false);
 });
 
 test.for([

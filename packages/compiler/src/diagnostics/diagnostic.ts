@@ -28,7 +28,10 @@
  *            alternate backend or execution target does not include it
  *            (SC3001 — LLVM IR tier refusal; SC3002 — target/capability
  *            refusal; SC3003 — helper installation/version failure; SC3004
- *            — helper code-generation failure)
+ *            — helper code-generation failure; SC3010–SC3014, reserved for
+ *            the serialized IR input format — malformed envelope or schema,
+ *            unsupported version/capability, semantic validation failure,
+ *            runtime-ABI mismatch, and privileged construct refusal)
  *   SC4xxx  library-mode/profile refusals (the library-emission mode): profile
  *            malformed (SC4001), export unresolved (SC4002), unmappable
  *            signature (SC4003), async/generator export (SC4004), the
@@ -64,8 +67,10 @@
  *   SC5xxx  native FFI: malformed manifests (SC5001), a configured
  *            binding that is not an ambient function declaration
  *            (SC5002), and a TypeScript signature that does not match its
- *            declared native ABI classes (SC5003), and native toolchain
- *            failures while applying a valid profile (SC5004)
+ *            declared native ABI classes (SC5003), native toolchain
+ *            failures while applying a valid profile (SC5004), and a
+ *            binding the program does not declare, which is a warning
+ *            (SC5005)
  *   SC6xxx  divergences: the program compiles, but the native binary can
  *            behave differently from Node at this site — WARNINGS, never
  *            build failures (coverage --fail-on=divergences opts in):
@@ -111,6 +116,7 @@
  *   SC9xxx  internal compiler errors (still source-anchored)
  */
 import type { SrcLoc } from "../ir/ir.js";
+import type { DynamicTierEntry, DynamicTierPackageCount } from "./dynamic-tier.js";
 import type { NodeIslandPackageMark, NodeIslandPathMark } from "../node-islands/policy.js";
 import type { DiagnosticCode } from "./codes.js";
 
@@ -123,6 +129,12 @@ export interface ScrDiagnostic {
   code: DiagnosticCode;
   message: string;
   loc: SrcLoc;
+  /** Set when the diagnostic's severity differs from what its code implies:
+   * strict mode promotes a performance or divergence finding to an error. */
+  severity?: "error" | "warning";
+  /** SC6101 only: the entries and package counts behind the aggregate
+   * message, so strict mode can drop the functions a line allows. */
+  dynamicTier?: { entries: DynamicTierEntry[]; packages: DynamicTierPackageCount[] };
   milestone?: Milestone;
   hint?: string;
   /** Embedder-authored guidance riding a refusal (the ask-5 teaching
@@ -296,6 +308,28 @@ export function nodeIslandDataFileDiag(message: string, loc: SrcLoc): ScrDiagnos
 
 /* ── SC6xxx: divergences from Node (warnings) ─────────────────────────── */
 
+/** SC6010 — code generation from strings (`new Function`, `Function(...)`,
+ * `eval` with a non-literal) inside an npm package. A compiled program
+ * cannot compile code at run time, so the site throws the catchable EvalError
+ * Node raises under --disallow-code-generation-from-strings. The package
+ * still compiles natively (it is not a Node island); this warning names the
+ * package, file and line so a program that reaches the site knows. */
+export function packageCodeGenerationDiag(
+  pkg: string,
+  file: string,
+  line: number,
+  loc: SrcLoc,
+): ScrDiagnostic {
+  const at = `${file.split("\\").join("/")}:${line}`;
+  return {
+    code: "SC6010",
+    severity: "warning",
+    message: `code generation from strings in npm package '${pkg}' (${at}) throws EvalError at run time in the compiled program; Node compiles it there. Rerun Node with --disallow-code-generation-from-strings to match`,
+    loc,
+    hint: "keep the generated-code path out of the program's reachable paths, or move it to project code the compiler refuses at build time",
+  };
+}
+
 /** SC6008 — tsc drops an import whose only uses it resolves at compile time
  * (const enum members, which it inlines; an import alias of the binding
  * that is used only in types), so its output never loads the module. The
@@ -452,6 +486,27 @@ export function castThroughUnknownDiag(
     message: `'${cast}' asserts '${source}' (of type '${from}') to '${to}' through 'unknown': Node erases both assertions and the value flows on as it is, while the compiled program still has to produce a '${to}' from it and throws a TypeError when the value has another layout`,
     loc,
     hint: `narrow '${source}' to a value that can be checked against '${to}' (a type guard or a schema check), or convert it explicitly; an assertion through 'unknown' is still checked at run time`,
+  };
+}
+
+/** SC2018 — `null` or `undefined` asserted through `unknown` or `any` to a
+ * type whose slot cannot hold it (`model: null as unknown as Model`, a
+ * placeholder the program assigns before its first read). Node erases both
+ * assertions and keeps the unit until a use fails on it; a compiled slot of
+ * a class, record or array type has no null or undefined to store, so the
+ * build refuses the cast by name instead of throwing where the value is
+ * stored. */
+export function unitPlaceholderDiag(
+  cast: string,
+  unit: "null" | "undefined",
+  to: string,
+  loc: SrcLoc,
+): ScrDiagnostic {
+  return {
+    code: "SC2018",
+    message: `'${cast}' puts ${unit} in a '${to}' slot, which cannot hold ${unit} in a compiled program: Node erases both assertions and keeps ${unit} until a use fails on it`,
+    loc,
+    hint: `type the slot as '${to} | ${unit}' and read it with a non-null assertion (\`slot!\`), or create the value where the slot is declared; a class field declared '${to}' with a definite assignment assertion (\`field!: ${to}\`) can also be assigned later`,
   };
 }
 
@@ -1183,6 +1238,23 @@ export function ffiBindingDiag(name: string, detail: string, loc: SrcLoc): ScrDi
   };
 }
 
+/** SC5005 — a manifest binding the program does not declare. A shared
+ * manifest can list the bindings of several programs (a package's
+ * `ffi.json` beside its declarations), so a program that declares none of
+ * one entry's names is not broken: the binding is simply not linked into
+ * it. The build says so and goes on. */
+export function ffiUnusedBindingDiag(name: string, loc: SrcLoc): ScrDiagnostic {
+  return {
+    code: "SC5005",
+    severity: "warning",
+    message: `FFI manifest binding '${name}' is not declared in this program, so it is not bound`,
+    loc,
+    hint:
+      `declare it as a signature-only ambient function to bind it, or keep the entry in a shared ` +
+      `manifest for the programs that do; the build goes on`,
+  };
+}
+
 /** SC5003 — the ambient TypeScript signature and manifest ABI disagree. */
 export function ffiSignatureDiag(name: string, detail: string, loc: SrcLoc): ScrDiagnostic {
   return {
@@ -1314,7 +1386,7 @@ export const UNSUPPORTED: Record<string, UnsupportedEntry> = {
   SC1042: {
     feature: "logical operators on mixed operand types",
     milestone: "later",
-    hint: "give both operands the same type (number, string, or boolean)",
+    hint: "a left operand the checker proves truthy or falsy compiles (the pair answers the operand JS picks); a result with no representable type — a `never` operand or an unmappable union — still stops here",
   },
   SC1043: { feature: "comparing non-number, non-string values", milestone: "M1" },
   SC1045: {

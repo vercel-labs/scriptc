@@ -44,7 +44,7 @@ assert.throws(() => { throw new Error("x"); }, {}); // Node rejects the empty sh
 // (a convertible record VARIABLE as the expected shape lowers now — the
 // errValue key walk; corpus 2556 pins it)
 void assert.doesNotReject(async () => {}, { name: "TypeError" }); // Node's own TypeError (function or RegExp only)
-assert.ifError(new Map<string, number>()); // no honest ifError rendering for this type
+assert.ifError(new Uint8Array(1)); // no honest ifError rendering for a typed array (its brand would not survive the copy)
 
 const throwsFn = assert.throws; // assert.throws as a value: it takes the function to run
 throwsFn(() => {});

@@ -61,6 +61,14 @@ u.decode = replacement;
 console.log("replaced", punycode.ucs2.decode === replacement, named.decode === replacement);
 console.log("replaced-meta", typeof u.decode, u.decode.name, u.decode.length);
 console.log("replaced-call", JSON.stringify(u.decode("x")));
+// A variable initialized from a computed read of the singleton is the same
+// object, so a write through it reaches the direct calls too.
+const computed = punycode["ucs2"];
+computed.decode = replacement;
+console.log("computed-replaced", punycode.ucs2.decode === replacement, computed.decode === replacement);
+console.log("computed-direct-call", JSON.stringify(punycode.ucs2.decode("x")));
+computed.decode = original;
+console.log("computed-restored", punycode.ucs2.decode === original);
 u.decode = original;
 console.log("restored", u.decode === original, Object.keys(u).join(","));
 process.exitCode = 1;

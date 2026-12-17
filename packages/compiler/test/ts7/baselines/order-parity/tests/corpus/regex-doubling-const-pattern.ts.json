@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/regex-doubling-const-pattern.ts"
+ ],
+ "diags": []
+}

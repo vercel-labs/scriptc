@@ -18,7 +18,11 @@ import { NATIVE_TARGETS, nativeCodegenTarget } from "../packages/compiler/src/ba
 import { tsgoExecutable } from "../packages/compiler/src/frontend/ts7/rpc-api.js";
 import { PACK_VERIFIED_FILE } from "../packages/compiler/src/backend/runtime-pack-native.js";
 import { prebuiltLibDiagnosticsText } from "../packages/compiler/src/frontend/ts7/lib-diagnostics.js";
-import { REFRESH_COMMAND, judgeProfileMatch } from "./build-native-cli-profile.mjs";
+import {
+  REFRESH_COMMAND,
+  judgeProfileMatch,
+  profileRecordPath,
+} from "./build-native-cli-profile.mjs";
 import { stageNativeCliAssets } from "./native-cli-assets.mjs";
 import type { NativeToolchainManifest } from "../packages/compiler/src/native/toolchain.js";
 
@@ -29,6 +33,14 @@ const output = resolve(process.argv[2] ?? join(root, ".scriptc/native-cli"));
 const platformPackages = process.argv.includes("--platform-packages");
 const optimization = process.env["SCRIPTC_NATIVE_OPTIMIZATION"] === "dev" ? "dev" : "release";
 const sanitize = process.env["SCRIPTC_SAN"] === "1";
+// The TS-to-IR lowering is the same work on every platform of one host
+// family, and on a small runner it is the phase that drives the build into
+// swap. SCRIPTC_NATIVE_LOWERED_OUT writes the lowered program and stops;
+// SCRIPTC_NATIVE_LOWERED_IN starts a platform build from that file instead of
+// lowering again. The options the manifest records differ only where a path
+// or the FFI manifest's object paths differ, which the release build accepts.
+const loweredOut = process.env["SCRIPTC_NATIVE_LOWERED_OUT"] || undefined;
+const loweredIn = process.env["SCRIPTC_NATIVE_LOWERED_IN"] || undefined;
 // SCRIPTC_NATIVE_PROFILE_GENERATE=<pattern> builds a compiler that writes a
 // raw profile per run (scripts/refresh-cli-profile.mjs). With it, a
 // SCRIPTC_NATIVE_PROFILE_USE profile optimizes the build too and the
@@ -47,12 +59,30 @@ const profileGenerate = process.env["SCRIPTC_NATIVE_PROFILE_GENERATE"] || undefi
 // judged: it is missing, cannot be read, or the build is laid out differently
 // from the instrumented build that collected it.
 const profileCheck = process.env["SCRIPTC_NATIVE_PROFILE_CHECK"] === "1";
+// A pull request reports a profile that moved past its record instead of
+// failing the lane; canary, main and the release build keep the strict check.
+const profileStrict = process.env["SCRIPTC_NATIVE_PROFILE_STRICT"] !== "0";
 const committedProfile = join(root, "packages/compiler/native/cli.profdata.gz");
 const requestedProfile = process.env["SCRIPTC_NATIVE_PROFILE_USE"];
 // The profile this build uses, and how its messages name it.
 const profileInUse = requestedProfile ?? committedProfile;
 const profileName =
   requestedProfile === undefined ? "packages/compiler/native/cli.profdata.gz" : requestedProfile;
+/** The record beside a profile (profileRecordPath), when one is there. */
+function readProfileRecord(profile: string): { annotated: number; mismatched: number } | undefined {
+  try {
+    const record = JSON.parse(readFileSync(profileRecordPath(profile), "utf8")) as {
+      annotated?: unknown;
+      mismatched?: unknown;
+    };
+    if (typeof record.annotated !== "number" || typeof record.mismatched !== "number")
+      return undefined;
+    return { annotated: record.annotated, mismatched: record.mismatched };
+  } catch {
+    return undefined;
+  }
+}
+
 function failProfileCheck(problem: string): never {
   console.error(`error: ${problem}`);
   process.exit(1);
@@ -131,6 +161,39 @@ const bin = join(output, "bin");
 const lib = join(output, "lib");
 const seed = join(dirname(output), ".scriptc", basename(output) + "-seed");
 for (const dir of [bin, lib, seed]) mkdirSync(dir, { recursive: true });
+if (loweredOut !== undefined) {
+  // Lower only. The FFI function list decides what the frontend emits; the
+  // object paths the platform build fills in are not needed to lower.
+  const nativeSources = join(root, "packages/compiler/native");
+  const functions = ["ts7-process", "codegen-process", "host"].flatMap((name) => {
+    const manifest = JSON.parse(readFileSync(join(nativeSources, name + ".ffi.json"), "utf8")) as {
+      functions: unknown[];
+    };
+    return manifest.functions;
+  });
+  const ffi = join(seed, "compiler.ffi.json");
+  writeFileSync(ffi, JSON.stringify({ ffi_format: 6, functions, libraries: [] }, null, 2) + "\n");
+  const lowered = await compile(join(root, "packages/compiler/src/native/cli.ts"), {
+    outDir: seed,
+    outPath: join(seed, "cli.ir.json"),
+    outputKind: "ir",
+    backend: "llvm",
+    optimization,
+    ffiProfilePath: ffi,
+    sanitize,
+    emitLowered: loweredOut,
+  });
+  if (!lowered.ok)
+    throw new Error(
+      lowered.diagnostics
+        .map(
+          (item) =>
+            `${item.loc ? `${item.loc.file}:${item.loc.start}: ` : ""}${item.code}: ${item.message}`,
+        )
+        .join("\n"),
+    );
+  process.exit(0);
+}
 let profileUse: string | undefined;
 if (useProfile) {
   profileUse = profileInUse;
@@ -202,6 +265,12 @@ const result = await compile(join(root, "packages/compiler/src/native/cli.ts"), 
   ...(profileGenerate === undefined ? {} : { profileGenerate }),
   ...(profileUse === undefined ? {} : { profileUse }),
   ...(functionLayout === undefined ? {} : { functionLayout }),
+  // Built from a lowering another job did: only paths, the FFI manifest's
+  // object names and the host environment differ, and this job's checkout is
+  // the same commit the lowering job read.
+  ...(loweredIn === undefined
+    ? {}
+    : { fromLowered: loweredIn, fromLoweredAccept: ["options", "inputs"] as const }),
   // Most of the compiler's runs are short (an unchanged rebuild takes tens of
   // milliseconds), and a run maps every 2 MiB text window it touches whole. Text
   // on 4 KiB pages keeps an unchanged rebuild at about a third of the peak RSS,
@@ -225,7 +294,16 @@ if (!result.ok)
 // profile is, so its summary is printed without a warning.
 const match = useProfile && "artifact" in result ? result.artifact.profileMatch : undefined;
 if (match !== undefined) {
-  const verdict = judgeProfileMatch(match, { layoutMatchesProfile: committedLayoutInUse });
+  // The record beside the profile says how much of it the build that collected
+  // it no longer matched; a build past that by more than the share fails the
+  // check lane, so a profile that compiler code has moved away from is
+  // refreshed instead of sitting in the tree.
+  const recorded = readProfileRecord(profileInUse);
+  const verdict = judgeProfileMatch(match, {
+    layoutMatchesProfile: committedLayoutInUse,
+    recorded,
+    strict: profileStrict,
+  });
   console.log(verdict.summary);
   // The profile lane annotates the run page with the match, so a stale
   // profile is visible without opening the log. The share is reported, not
@@ -236,6 +314,25 @@ if (match !== undefined) {
     console.warn(`warning: ${verdict.warning}`);
     if (annotate) console.log(`::warning title=native compiler profile::${verdict.warning}`);
   }
+  if (verdict.failure !== undefined) {
+    if (profileCheck) failProfileCheck(verdict.failure);
+    console.warn(`warning: ${verdict.failure}`);
+  }
+  // The refresh names the record it commits beside the profile it commits.
+  const recordPath = process.env["SCRIPTC_NATIVE_PROFILE_RECORD"];
+  if (recordPath !== undefined)
+    writeFileSync(
+      recordPath,
+      JSON.stringify(
+        {
+          described: match.annotated + match.mismatched,
+          annotated: match.annotated,
+          mismatched: match.mismatched,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
 }
 const compilerVersion = (
   JSON.parse(readFileSync(join(root, "packages/compiler/package.json"), "utf8")) as {
@@ -250,6 +347,9 @@ const assets = stageNativeCliAssets({
   compilerVersion,
   strip,
   platformPackages,
+  // A profile collection checks the helper it will train with and names it here,
+  // so the compiler bundles that helper rather than the package's copy.
+  helper: process.env.SCRIPTC_LLVM_HELPER,
 });
 // A cross-libc seed may use Zig on the build host. The installed compiler
 // selects the destination platform's ordinary linker and SDK.

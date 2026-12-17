@@ -73,7 +73,7 @@ import {
 import { unionWideningTags } from "./analysis.js";
 import { alwaysReturns } from "./control-flow.js";
 import { dynamicOperationOf, functionTier } from "./tiers.js";
-import { libFnSignatures, pipelinePumpedRuns } from "./builtin-signatures.js";
+import { libFnSignature, pipelinePumpedRuns } from "./builtin-signatures.js";
 import { ALWAYS_THROW_LIB_FNS } from "./builtin-effects.js";
 
 /** The promisified crypto calls' value kinds besides checked-dynamic. */
@@ -132,6 +132,13 @@ export function validateModule(mod: IrModule): IrValidationError[] {
   const moduleLoc: SrcLoc = { file: mod.sourceFile, start: 0, end: 0 };
   if (mod.workers !== undefined && typeof mod.workers !== "boolean")
     errors.push({ message: "worker execution mode must be a boolean", loc: moduleLoc });
+  if (mod.workerThreads !== undefined && typeof mod.workerThreads !== "boolean")
+    errors.push({ message: "workerThreads must be a boolean", loc: moduleLoc });
+  if (mod.workerThreads === true && mod.workers !== true)
+    errors.push({
+      message: "workerThreads requires worker execution mode",
+      loc: moduleLoc,
+    });
   if (mod.declBoundary !== undefined && mod.declBoundary !== true)
     errors.push({ message: "declBoundary must be true when present", loc: moduleLoc });
   const declOrigins = mod.declOrigins;
@@ -563,7 +570,11 @@ export function validateModule(mod: IrModule): IrValidationError[] {
       const global =
         "globalId" in symbol ? mod.globals?.find((global) => global.id === symbol.globalId) : null;
       if (
-        ("globalId" in symbol ? global?.type.kind !== "symbol" : symbol.wellKnown === "") ||
+        ("globalId" in symbol
+          ? global?.type.kind !== "symbol"
+          : "registry" in symbol
+            ? symbol.registry === ""
+            : symbol.wellKnown === "") ||
         !cls.fields.some((field) => field.name === symbol.field)
       ) {
         errors.push({ message: `class ${cls.name}: invalid symbol field metadata`, loc: cls.loc });
@@ -615,6 +626,7 @@ export function validateModule(mod: IrModule): IrValidationError[] {
   // Hierarchy invariants: bases exist, the graph is acyclic, and every
   // derived class's field list starts with its base's EXACTLY (the prefix
   // layout that makes upcasts pointer reinterprets).
+  let classGraphCyclic = false;
   for (const cls of mod.classes ?? []) {
     if (cls.base === undefined) continue;
     const base = classesByName.get(cls.base);
@@ -640,6 +652,7 @@ export function validateModule(mod: IrModule): IrValidationError[] {
     ) {
       if (seen.has(c.name)) {
         errors.push({ message: `class ${cls.name}: cyclic extends chain`, loc: cls.loc });
+        classGraphCyclic = true;
         break;
       }
       seen.add(c.name);
@@ -656,6 +669,10 @@ export function validateModule(mod: IrModule): IrValidationError[] {
       });
     }
   }
+  // A cyclic base chain has already been diagnosed. Every later walk that
+  // follows bases would loop forever (error.stack's receiver is one), so
+  // stop here: the module is invalid and no further check can be trusted.
+  if (classGraphCyclic) return errors;
   // Family membership is nominal; an instance may have a separately
   // specialized base. The family's inherited prefix must remain valid.
   const physicalRoot = (cls: IrClassDef): IrClassDef | undefined => {
@@ -1445,6 +1462,8 @@ function validateFunction(
         return checkUnionExpr(e);
       case "unionRetype":
         return checkUnionRetype(e);
+      case "arrayRetype":
+        return checkArrayRetype(e);
       case "intrinsic":
         return checkIntrinsicExpr(e);
       case "libCall":
@@ -1496,12 +1515,12 @@ function validateFunction(
         // ±Infinity and NaN are real literals (the globals
         // `Infinity`/`NaN`, Number constants) — the backend spells them
         // (bit-encoded f64 in LLVM).
-        // procStream is the ONE non-f64 numLit: process.stdout/stderr as
-        // first-class values mint the stream's fd (1/2) as the scalar —
+        // procStream is the ONE non-f64 numLit: process.stdin/stdout/stderr
+        // as first-class values mint the stream's fd (0/1/2) as the scalar —
         // the prefixStream idiom.
         if (
           e.type.kind !== "f64" &&
-          !(e.type.kind === "procStream" && (e.value === 1 || e.value === 2))
+          !(e.type.kind === "procStream" && (e.value === 0 || e.value === 1 || e.value === 2))
         ) {
           err("numLit must be f64", e.loc);
         }
@@ -3838,6 +3857,24 @@ function validateFunction(
     }
   }
 
+  function checkArrayRetype(e: IrExpr & { kind: "arrayRetype" }): void {
+    checkExpr(e.value);
+    const def = unions.get(e.unionId);
+    if (!def) {
+      err(`arrayRetype of undeclared union "${e.unionId}"`, e.loc);
+      return;
+    }
+    if (e.value.type.kind !== "array")
+      err(`arrayRetype operand is ${e.value.type.kind}, not an array`, e.loc);
+    if (e.type.kind !== "array" || !typeEquals(e.type.elem, { kind: "union", unionId: e.unionId }))
+      err(`arrayRetype type is not an array of union ${e.unionId}`, e.loc);
+    const arm = def.arms[e.tag];
+    if (!Number.isInteger(e.tag) || !arm)
+      err(`arrayRetype tag ${e.tag} is not an arm of ${e.unionId}`, e.loc);
+    else if (e.value.type.kind === "array" && !typeEquals(arm, e.value.type.elem))
+      err(`arrayRetype element is not arm ${e.tag} of ${e.unionId}`, e.loc);
+  }
+
   function checkUnionExpr(
     e: IrExpr & { kind: "unionNarrow" | "unionDisc" | "unionKeyGet" | "unionIsTag" },
   ): void {
@@ -3916,8 +3953,21 @@ function validateFunction(
         // non-unit arms have no keyed read at all. Number keys read ARRAY
         // arms; string keys read RECORD arms.
         const resultUnion = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+        // A checked-dynamic result absorbs every unit answer (dyn
+        // represents undefined and null directly) and every answer that
+        // already is a checked-dynamic value; it never absorbs a static
+        // answer, which would have to be copied into a fresh dyn tree.
+        const dynResult = e.type.kind === "dyn";
         const surfaces = (t: IrType): boolean =>
           typeEquals(t, e.type) ||
+          (dynResult &&
+            (t.kind === "dyn" ||
+              t.kind === "undefinedT" ||
+              t.kind === "nullT" ||
+              (t.kind === "union" &&
+                (unions.get(t.unionId)?.arms ?? []).every(
+                  (a) => a.kind === "undefinedT" || a.kind === "nullT",
+                )))) ||
           !!resultUnion?.arms.some((a) => typeEquals(a, t)) ||
           (t.kind === "union" &&
             !!resultUnion &&
@@ -3927,6 +3977,7 @@ function validateFunction(
             })());
         def.arms.forEach((arm, i) => {
           if (arm.kind === "undefinedT" || arm.kind === "nullT") {
+            if (dynResult) return;
             if (!resultUnion?.arms.some((a) => a.kind === "undefinedT")) {
               err(
                 `unionKeyGet: unit arm ${i} of ${e.unionId} needs an undefined arm in the result`,
@@ -3962,7 +4013,7 @@ function validateFunction(
                 arm.kind === "f64" ||
                 arm.kind === "bool" ||
                 arm.kind === "bigint") &&
-              resultUnion?.arms.some((a) => a.kind === "undefinedT")
+              (dynResult || resultUnion?.arms.some((a) => a.kind === "undefinedT"))
             ) {
               return;
             }
@@ -3991,7 +4042,7 @@ function validateFunction(
           if (
             literal !== null &&
             !shape.indexValue &&
-            resultUnion?.arms.some((a) => a.kind === "undefinedT")
+            (dynResult || resultUnion?.arms.some((a) => a.kind === "undefinedT"))
           )
             return;
           if (!shape.indexValue && !(literal === null && shape.fields.length > 0)) {
@@ -4323,8 +4374,8 @@ function validateFunction(
     }
     if (e.fn === "worker.new" && !workers)
       errors.push({ message: "Worker construction requires worker execution mode", loc: e.loc });
-    const sig = libFnSignatures()[e.fn];
-    if (!sig) {
+    const sig = libFnSignature(e.fn);
+    if (sig === undefined) {
       err(`libCall of unknown library function "${e.fn as string}"`, e.loc);
       return;
     }
@@ -4422,7 +4473,13 @@ function validateFunction(
     ) {
       const recv = e.args[0];
       let cls = recv?.type.kind === "object" ? classes.get(recv.type.className) : undefined;
-      while (cls?.base) cls = classes.get(cls.base);
+      // Guard the walk itself: a caller that ignored the cycle diagnostic
+      // must not hang here. A cycle cannot reach %Error, so the check fails.
+      const seen = new Set<string>();
+      while (cls?.base !== undefined && !seen.has(cls.name)) {
+        seen.add(cls.name);
+        cls = classes.get(cls.base);
+      }
       if (cls?.name !== "%Error") err(`libCall ${e.fn} receiver must be an error object`, e.loc);
     }
     if (e.fn === "error.ctor" || e.fn === "error.ctorOptions" || e.fn === "error.toString") {
@@ -4450,8 +4507,11 @@ function validateFunction(
       e.fn === "text.encodeIntoStr" ||
       // fs.promises.stat/lstat(path, options) answer the call's own promise:
       // Stats, BigIntStats, or either with undefined for a suppressed miss.
+      // FileHandle.stat(options) answers the member table the call's type
+      // names, Stats or BigIntStats.
       e.fn === "fsp.statOpts" ||
-      e.fn === "fsp.lstatOpts";
+      e.fn === "fsp.lstatOpts" ||
+      e.fn === "fileHandle.statOpts";
     if (!variableResult && !typeEquals(e.type, sig.result)) {
       // The stat calls answer the SAME snapshot under either member table:
       // their `bigint` option picks BigIntStats' reads over Stats'. The
@@ -4502,6 +4562,19 @@ function validateFunction(
       const cls = e.args[1]?.kind === "strLit" ? classes.get(e.args[1].value) : undefined;
       if (cls?.arrayElem === undefined)
         err("libCall array.dynIsClass must name a class that extends Array", e.loc);
+      return false;
+    }
+    if (e.fn === "array.dynIsClassValue") {
+      const name = e.args[1]?.kind === "strLit" ? e.args[1].value : undefined;
+      const cls = name === undefined ? undefined : classes.get(name);
+      if (cls?.arrayElem === undefined)
+        err("libCall array.dynIsClassValue must name a class that extends Array", e.loc);
+      const classValue = e.args[2];
+      if (
+        classValue?.type.kind !== "classval" ||
+        (name !== undefined && classValue.type.className !== name)
+      )
+        err("libCall array.dynIsClassValue must compare the class's own class value", e.loc);
       return false;
     }
     if (e.fn === "array.speciesCreate") {
@@ -4871,7 +4944,12 @@ function validateFunction(
       }
       return true;
     }
-    if (e.fn === "process.columns" || e.fn === "process.rows") {
+    if (
+      e.fn === "process.columns" ||
+      e.fn === "process.rows" ||
+      e.fn === "process.columnsOf" ||
+      e.fn === "process.rowsOf"
+    ) {
       // Result is the module's interned `number | undefined` union.
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =
@@ -5250,15 +5328,14 @@ function validateFunction(
       if (!ok) err(`libCall http.resSocket must return the 'Socket | null' union`, e.loc);
       return true;
     }
-    if (e.fn === "http.reqH2Stream") {
+    if (e.fn === "http.reqH2Stream" || e.fn === "http.resH2Stream") {
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =
         def &&
         def.arms.length === 2 &&
         def.arms.some((a) => a.kind === "http2Stream") &&
         def.arms.some((a) => a.kind === "undefinedT");
-      if (!ok)
-        err(`libCall http.reqH2Stream must return the 'Http2Stream | undefined' union`, e.loc);
+      if (!ok) err(`libCall ${e.fn} must return the 'Http2Stream | undefined' union`, e.loc);
       return true;
     }
     if (
@@ -5780,18 +5857,20 @@ function validateFunction(
       e.fn === "process.onBeforeExit" ||
       e.fn === "process.offBeforeExit" ||
       e.fn === "stdin.onData" ||
+      e.fn === "stdin.onDataDyn" ||
       e.fn === "stdin.onError" ||
       e.fn === "stdin.onReadable"
     ) {
       // The listener: a void closure with no params, or exactly the
       // one supported parameter shape per event (code number / data
-      // chunk bytes / error %Error).
+      // chunk bytes or checked-dynamic / error %Error).
       const cbT = e.args[0]?.type;
       let ok = cbT?.kind === "func" && cbT.ret.kind === "void" && cbT.params.length <= 1;
       if (ok && cbT?.kind === "func" && cbT.params.length === 1) {
         const p = cbT.params[0]!;
         if (e.fn === "stdin.onData")
           ok = (p.kind === "bytes" && p.elem === "u8") || p.kind === "string";
+        else if (e.fn === "stdin.onDataDyn") ok = p.kind === "dyn";
         else if (e.fn === "stdin.onError") ok = p.kind === "object" && p.className === "%Error";
         else ok = e.fn !== "stdin.onReadable" && p.kind === "f64";
       }
@@ -6386,7 +6465,7 @@ function validateFunction(
         // (count, s1..sn) → a Duplex (n >= 2), or the lone stream.
         const count = e.args[0];
         const n = count?.kind === "numLit" ? count.value : -1;
-        if (n < 1 || e.args.length !== n + 1) {
+        if (!Number.isSafeInteger(n) || n < 1 || e.args.length !== n + 1) {
           err(`libCall ${e.fn} count/arity mismatch`, e.loc);
           return true;
         }
@@ -6413,6 +6492,25 @@ function validateFunction(
         const [n, k, positions, flags] = e.args
           .slice(0, 4)
           .map((a) => (a?.kind === "numLit" ? a.value : -1));
+        // Every count is producer-controlled. Validate all four before any
+        // loop, shift or exponentiation consumes them: a huge, infinite or
+        // NaN count must fail here, not drive an unbounded stage loop.
+        if (
+          !Number.isSafeInteger(n) ||
+          !Number.isSafeInteger(k) ||
+          !Number.isSafeInteger(positions) ||
+          !Number.isSafeInteger(flags) ||
+          n! < 0 ||
+          k! < 1 ||
+          flags! < 0 ||
+          positions! < 1 ||
+          n! + k! < 2 ||
+          n! + k! > 52 ||
+          positions! >= 2 ** (n! + k!)
+        ) {
+          err(`libCall ${e.fn} count/arity mismatch`, e.loc);
+          return true;
+        }
         const total = n! + k!;
         const destKind = (flags! >> 1) & 3;
         let functions = 0;
@@ -6487,7 +6585,7 @@ function validateFunction(
         // (count, s1..sn, cb) → the destination's type.
         const count = e.args[0];
         const n = count?.kind === "numLit" ? count.value : -1;
-        if (n < 2 || e.args.length !== n + 2) {
+        if (!Number.isSafeInteger(n) || n < 2 || e.args.length !== n + 2) {
           err(`libCall ${e.fn} count/arity mismatch`, e.loc);
           return true;
         }
@@ -6781,7 +6879,7 @@ function validateFunction(
       if (e.fn === "emitter.emitMixed") {
         const count = e.args[2];
         const k = count?.kind === "numLit" ? count.value : -1;
-        if (!Number.isInteger(k) || k < 0 || e.args.length < 3 + k) {
+        if (!Number.isSafeInteger(k) || k < 0 || e.args.length < 3 + k) {
           err("libCall emitter.emitMixed needs a literal argument count", e.loc);
         } else if (e.args.slice(3, 3 + k).some((arg) => arg.type.kind !== "dyn")) {
           err("libCall emitter.emitMixed untyped arguments must be checked-dynamic", e.loc);
@@ -7016,6 +7114,13 @@ function validateFunction(
           break;
         }
         const genT = e.gen.type;
+        if (
+          e.rawResult !== undefined &&
+          e.mode !== "next" &&
+          e.mode !== "return" &&
+          e.mode !== "throw"
+        )
+          err(`genResume ${e.mode} with a checked result`, e.loc);
         if (e.mode === "delegate") {
           if (e.arg !== null) {
             if (e.arg.kind === "yieldExpr" && e.arg.delegated) delegatedYield = e.arg;
@@ -7090,13 +7195,22 @@ function validateFunction(
         // Sync resumes return IteratorResult directly; async resumes return
         // Promise<IteratorResult>. The record is { done: bool, value: V }
         // with V dyn (the any/unknown channel) or an undefined-armed union.
-        const resultT = genT.async ? (e.type.kind === "promise" ? e.type.inner : null) : e.type;
+        // A checked-value resume (`rawResult`) answers that same record as a
+        // dyn value instead.
+        const answerT = e.rawResult !== undefined ? e.rawResult.record : (e.type as IrType);
+        const resultT = genT.async ? (answerT.kind === "promise" ? answerT.inner : null) : answerT;
         if (resultT?.kind !== "record") {
           err(
-            `genResume result is ${typeKey(e.type)}, not ${genT.async ? "a promise of " : ""}a record`,
+            `genResume result is ${typeKey(answerT)}, not ${genT.async ? "a promise of " : ""}a record`,
             e.loc,
           );
           break;
+        }
+        if (e.rawResult !== undefined && (genT.async || e.type.kind !== "dyn")) {
+          err(
+            `genResume checked result is ${typeKey(e.type)} on ${genT.async ? "an async" : "a sync"} generator (dyn, sync only)`,
+            e.loc,
+          );
         }
         const rec = records.get(resultT.shapeId);
         const doneF = rec ? recordValidation.get(rec.id)?.fields.get("done") : undefined;

@@ -9,6 +9,7 @@
  * dummy returns); this file only stores, renders, and releases the value.
  */
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -183,6 +184,16 @@ void scr_stack_enter(ScrStackFrame *frame, const char *text) {
   SCR_EXC_CUR()->stack = frame;
 }
 
+void scr_stack_enter_named(ScrStackFrame *frame, const char *name, const char *file) {
+  frame->previous = SCR_EXC_CUR()->stack;
+  frame->text = NULL;
+  frame->fn = name;
+  frame->script = file;
+  frame->line = 0;
+  frame->column = 0;
+  SCR_EXC_CUR()->stack = frame;
+}
+
 void scr_stack_leave(ScrStackFrame *frame) {
   SCR_EXC_CUR()->stack = frame->previous;
 }
@@ -203,13 +214,18 @@ void scr_stack_limit_set(double limit) {
 }
 
 /* Error.prepareStackTrace is program state, as in Node: a program may save
- * the value, replace it (`Error.prepareStackTrace = void 0`) and restore it.
- * Node's default is V8's formatter; native code has no call-site formatter,
- * so the default here is a function that throws the named refusal if a
- * program calls it. The runtime formats its own stacks, so a program's own
- * formatter is stored and read back but is not called when a stack is
- * formatted. */
+ * the value, replace it (`Error.prepareStackTrace = void 0`, a non-callable
+ * value, which Node formats with its own formatter) and restore it. Node's
+ * default is V8's formatter; native code has no call-site formatter, so the
+ * default here is a function that throws the named refusal if a program
+ * calls it, and the default box itself stands for "format natively" when a
+ * program saved and restored it. Any other callable value is a formatter
+ * this build cannot run: formatting a stack refuses by name instead of
+ * ignoring it. */
+#ifndef SCR_PLAIN_STACK
 static SCR_TL ScrDyn *scr_prepare_stack_trace;
+static SCR_TL ScrDyn *scr_prepare_stack_trace_default;
+static SCR_TL bool scr_prepare_stack_trace_custom_value;
 static SCR_TL bool scr_prepare_stack_trace_reset_registered;
 static ScrDyn *scr_prepare_stack_trace_thunk(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
   (void)clo;
@@ -221,8 +237,11 @@ static ScrDyn *scr_prepare_stack_trace_thunk(ScrClosure *clo, ScrDyn *const *arg
   return NULL;
 }
 static void scr_prepare_stack_trace_reset(void) {
-  if (scr_prepare_stack_trace != NULL) scr_dyn_release(scr_prepare_stack_trace);
+  if (scr_prepare_stack_trace != NULL) scr_dyn_consumer_ops_acquire()->release(scr_prepare_stack_trace);
   scr_prepare_stack_trace = NULL;
+  scr_prepare_stack_trace_custom_value = false;
+  if (scr_prepare_stack_trace_default != NULL) scr_dyn_consumer_ops_acquire()->release(scr_prepare_stack_trace_default);
+  scr_prepare_stack_trace_default = NULL;
   scr_prepare_stack_trace_reset_registered = false;
 }
 /* The stored value is released at exit like every other runtime cache, so a
@@ -239,31 +258,84 @@ ScrDyn *scr_error_prepare_stack_trace_get(void) {
     ScrClosure *clo = scr_closure_new((void *)scr_prepare_stack_trace_thunk, 0);
     scr_prepare_stack_trace = scr_dyn_new_func(clo, scr_prepare_stack_trace_thunk, 0, "",
                                                "prepareStackTrace");
+    scr_prepare_stack_trace_default = scr_dyn_retain(scr_prepare_stack_trace);
   }
   return scr_dyn_retain(scr_prepare_stack_trace);
 }
 void scr_error_prepare_stack_trace_set(ScrDyn *value) {
   scr_prepare_stack_trace_own_cleanup();
   ScrDyn *retained = value == NULL ? scr_dyn_undefined() : scr_dyn_retain(value);
-  if (scr_prepare_stack_trace != NULL) scr_dyn_release(scr_prepare_stack_trace);
+  if (scr_prepare_stack_trace != NULL) scr_dyn_consumer_ops_acquire()->release(scr_prepare_stack_trace);
   scr_prepare_stack_trace = retained;
+  /* Node formats with its own formatter when the member holds no callable
+   * value (undefined, null, a number), so only a program's function is a
+   * formatter this build cannot run. The dynamic object unit answers
+   * callability; asking here, in the write path that only a program touching
+   * the member reaches, keeps that unit out of programs whose typed errors
+   * only read `.stack` (scr_error_stack asks the check below for every
+   * stack). Writing the member needs the dynamic Error constructor, so a
+   * program that never arrives here has no formatter to run. */
+  scr_prepare_stack_trace_custom_value =
+      value != NULL && value != scr_prepare_stack_trace_default && scr_dyn_is_callable(value);
+}
+
+bool scr_error_prepare_stack_trace_custom(void) {
+  return scr_prepare_stack_trace_custom_value;
+}
+#else
+/* The plain build: no program-visible call-site formatter, so the member
+ * answers no value and every stack is formatted natively. No program in
+ * this build reads it (observesStacks gates the whole stack surface). */
+ScrDyn *scr_error_prepare_stack_trace_get(void) {
+  return NULL;
+}
+void scr_error_prepare_stack_trace_set(ScrDyn *value) {
+  (void)value;
+}
+bool scr_error_prepare_stack_trace_custom(void) {
+  return false;
+}
+#endif
+
+/* A program's own Error.prepareStackTrace is a formatter this build cannot
+ * run. Every path that would format a stack — an Error's `stack`, the one
+ * Error.captureStackTrace installs on another object, and console.trace's
+ * frames — asks scr_error_prepare_stack_trace_custom where the format would
+ * run and refuses through here by name, so a formatter is never silently
+ * ignored. A stack that already holds a value is answered without formatting
+ * and never reaches this call. */
+void scr_error_prepare_stack_trace_refuse(void) {
+  static const char msg[] =
+      "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted "
+      "without calling the program's function)";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
 }
 
 /* One frame's line: its positioned call/throw site when it holds one, and
- * its constant line otherwise. dst may be NULL when only the length is
- * wanted (cap 0). */
+ * its constant line otherwise. A frame entered without a line holds either
+ * that line or, in a build without debug sources, only its name and file,
+ * and reports its position once one is stored over them. dst may be NULL
+ * when only the length is wanted (cap 0). */
 static size_t scr_stack_line(const ScrStackFrame *frame, char *dst, size_t cap) {
-  if (frame->line == 0) {
-    size_t size = strlen(frame->text);
-    if (dst != NULL && cap >= size) memcpy(dst, frame->text, size);
-    return size;
+  if (frame->line != 0) {
+    int n = frame->fn != NULL
+                ? snprintf(dst, cap, "    at %s (%s:%u:%u)", frame->fn, frame->script,
+                           (unsigned)frame->line, (unsigned)frame->column)
+                : snprintf(dst, cap, "    at %s:%u:%u", frame->script, (unsigned)frame->line,
+                           (unsigned)frame->column);
+    return n < 0 ? 0 : (size_t)n;
   }
-  int n = frame->fn != NULL
-              ? snprintf(dst, cap, "    at %s (%s:%u:%u)", frame->fn, frame->script,
-                         (unsigned)frame->line, (unsigned)frame->column)
-              : snprintf(dst, cap, "    at %s:%u:%u", frame->script, (unsigned)frame->line,
-                         (unsigned)frame->column);
-  return n < 0 ? 0 : (size_t)n;
+  if (frame->text == NULL) {
+    /* A frame without positions names itself (scr_stack_enter_named): its
+     * function name and source file build the line its `text` would hold. */
+    const char *file = frame->script != NULL ? frame->script : "";
+    int n = frame->fn != NULL ? snprintf(dst, cap, "    at %s (%s)", frame->fn, file)
+                              : snprintf(dst, cap, "    at %s", file);
+    return n < 0 ? 0 : (size_t)n;
+  }
+  size_t size = strlen(frame->text);
+  if (dst != NULL && cap >= size) memcpy(dst, frame->text, size);
+  return size;
 }
 
 /* The frames from `first` down, at most Error.stackTraceLimit of them, one
@@ -350,7 +422,8 @@ static void scr_call_site_where(const char *s, size_t n, size_t *script_len, uns
 
 /* A frame's call-site fields: its structured position when the build
  * records one, else the positioned `at name (file:line:column)` line a dev
- * build keeps (a release line without a position still names the frame). */
+ * build keeps (a release line without a position still names the frame, and
+ * a frame that entered by name alone answers its name and file). */
 static void scr_call_site_fields(const ScrStackFrame *frame, const char **name, size_t *name_len,
                                  const char **script, size_t *script_len, unsigned *line,
                                  unsigned *column) {
@@ -360,6 +433,16 @@ static void scr_call_site_fields(const ScrStackFrame *frame, const char **name, 
     *script_len = strlen(*script);
     *line = frame->line;
     *column = frame->column;
+    return;
+  }
+  if (frame->text == NULL) {
+    /* A frame entered by its name and file (scr_stack_enter_named) that
+     * recorded no position has none to parse. */
+    scr_call_site_name(frame->fn, name, name_len);
+    *script = frame->script != NULL ? frame->script : "";
+    *script_len = strlen(*script);
+    *line = 0;
+    *column = 0;
     return;
   }
   const char *text = frame->text != NULL ? frame->text : "";
@@ -416,6 +499,7 @@ static void scr_call_sites_range(const char *must, double value) {
   scr_throw_error_msg_code(SCR_ERR_RANGE, message, n < 0 ? 0 : (size_t)n, "ERR_OUT_OF_RANGE");
 }
 
+#ifndef SCR_PLAIN_STACK
 ScrDyn *scr_util_call_sites(ScrDyn *frame_count, ScrDyn *options) {
   double count = 10;
   /* getCallSites(options): an object (or null) in the count slot is the
@@ -457,10 +541,10 @@ ScrDyn *scr_util_call_sites(ScrDyn *frame_count, ScrDyn *options) {
     if (!source_map) return NULL;
     if (source_map->kind != SCR_DYN_UNDEF && source_map->kind != SCR_DYN_BOOL) {
       scr_dyn_prop_type_fail("options.sourceMap", "of type boolean", source_map);
-      scr_dyn_release(source_map);
+      scr_dyn_consumer_ops_acquire()->release(source_map);
       return NULL;
     }
-    scr_dyn_release(source_map);
+    scr_dyn_consumer_ops_acquire()->release(source_map);
   }
   ScrDyn *out = scr_dyn_new_arr();
   size_t made = 0;
@@ -492,14 +576,30 @@ ScrDyn *scr_util_call_sites(ScrDyn *frame_count, ScrDyn *options) {
   }
   return out;
 }
+#else
+/* util.getCallSites reads a stack, which observesStacks excludes from this
+ * build; the symbol stays for a caller this build never emits. */
+ScrDyn *scr_util_call_sites(ScrDyn *frame_count, ScrDyn *options) {
+  (void)frame_count;
+  (void)options;
+  return NULL;
+}
+#endif
 
 /* The frames below the topmost frame whose text is `through` (a function's
  * "    at name (file)" line), as Error.captureStackTrace's constructorOpt
- * leaves them; NULL when no such frame is on the stack. */
+ * leaves them; NULL when no such frame is on the stack. A build without
+ * positions passes the function's interned name instead (emit-function.ts),
+ * and the frame holds it in `fn`. */
 ScrStr *scr_stack_capture_after(const char *through) {
-  for (ScrStackFrame *frame = SCR_EXC_CUR()->stack; frame; frame = frame->previous)
+  for (ScrStackFrame *frame = SCR_EXC_CUR()->stack; frame; frame = frame->previous) {
+    if (frame->text == NULL) {
+      if (through != NULL && frame->fn == through) return scr_stack_capture_from(frame->previous);
+      continue;
+    }
     if (frame->text == through || strcmp(frame->text, through) == 0)
       return scr_stack_capture_from(frame->previous);
+  }
   return NULL;
 }
 
@@ -513,6 +613,17 @@ ScrStr *scr_stack_capture_after_name(const char *name) {
   const size_t plen = sizeof prefix - 1;
   const size_t nlen = strlen(name);
   for (ScrStackFrame *frame = SCR_EXC_CUR()->stack; frame; frame = frame->previous) {
+    if (frame->text == NULL) {
+      /* A frame without positions holds its name in `fn`, spelled as the
+       * line would spell it (scr_stack_enter_named). */
+      const char *fn = frame->fn;
+      if (fn == NULL) continue;
+      size_t rest = strlen(fn);
+      if (rest < nlen || memcmp(fn, name, nlen) != 0) continue;
+      if (rest == nlen || fn[nlen] == ' ' || fn[nlen] == '(')
+        return scr_stack_capture_from(frame->previous);
+      continue;
+    }
     const char *text = frame->text;
     if (strncmp(text, prefix, plen) != 0) continue;
     const char *at = text + plen;
@@ -776,7 +887,10 @@ ScrStr *scr_caught_to_string(const ScrCaught *c) {
     /* fall through */
   case SCR_EXC_REF:
   case SCR_EXC_PRIMITIVE_REF:
-    if (c->retain_fn == scr_dyn_retain_v) return scr_dyn_string_constructor(c->payload);
+#ifndef SCR_PLAIN_STACK
+    if (scr_dyn_consumer_ops_acquire() != NULL && c->retain_fn == scr_dyn_consumer_ops_acquire()->retain_v)
+      return scr_dyn_string_constructor(c->payload);
+#endif
     /* Object.prototype.toString — exact for thrown class instances
      * without a toString override; thrown closures and union boxes print
      * this too where Node would vary. Thrown records and arrays arrive as
@@ -1054,9 +1168,12 @@ void scr_exc_print_uncaught(void) {
     /* A checked-dynamic value (`throw v` with v: unknown) prints its
      * primitive the way Node's uncaught report does — a string's own
      * text, numbers/booleans/null/undefined by their names. */
-    if (scr_exc_release_fn == scr_dyn_release_v && scr_exc_payload != NULL &&
+#ifndef SCR_PLAIN_STACK
+    if (scr_dyn_consumer_ops_acquire() != NULL && scr_exc_release_fn == scr_dyn_consumer_ops_acquire()->release_v &&
+        scr_exc_payload != NULL &&
         scr_uncaught_print_dyn_primitive((const ScrDyn *)scr_exc_payload))
       break;
+#endif
     fputs("[object]", stderr);
     break;
   case SCR_EXC_NONE: /* main only calls this when pending */
@@ -1069,3 +1186,22 @@ void scr_exc_print_uncaught(void) {
   scr_exc_reset(); /* the payload counts as live until released */
   scr_exc_cell_changed();
 }
+
+#ifndef SCR_LIB
+/* The uncaught settlement of a hosted callback (scr_ffi_queue.c's
+ * scr_ffi_callback_settle): an escaped exception goes to the runtime's
+ * uncaught machinery; unhandled, it ends the process like main's uncaught
+ * path (report, exit listeners, the noted code). Returns whether an
+ * exception was pending (it is then reported, or was delivered to an
+ * uncaughtException handler). The async unit's loop callbacks call it too.
+ * It lives in this always-linked unit: an FFI program need not link the
+ * async/event units, and a library settle is the trap funnel's instead
+ * (scr_ffi_callback_settle's SCR_LIB arm). */
+bool scr_exc_settle_hosted(void) {
+  if (!scr_exc_pending()) return false;
+  if (scr_exc_handle_uncaught(false)) return true;
+  scr_exc_print_uncaught();
+  scr_process_exit((double)scr_exit_code_hint_get());
+  return true; /* scr_process_exit does not return */
+}
+#endif

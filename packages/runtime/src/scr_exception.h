@@ -66,7 +66,11 @@ typedef struct ScrStackFrame {
   /* The call or throw site the frame is running, when the compiler records
    * positions: `fn` (NULL for a module's top-level code, whose line prints
    * the bare position), the script, and the 1-based line and column. A
-   * frame with line 0 holds its one constant `text` line. */
+   * frame with line 0 holds its one constant `text` line — or, in a build
+   * that records no positions, its `fn` name and `script` file, with `text`
+   * NULL (scr_stack_enter_named): the line `    at name (file)` is built
+   * when a stack is formatted, so the module keeps one copy of the file
+   * path instead of one per function. */
   const char *fn;
   const char *script;
   unsigned line;
@@ -74,6 +78,10 @@ typedef struct ScrStackFrame {
 } ScrStackFrame;
 
 void scr_stack_enter(ScrStackFrame *frame, const char *text);
+/* Enter a frame that names itself by its function name (NULL for a module's
+ * top-level code) and its source file, without positions: the formatter
+ * prints `    at name (file)`, or `    at file` when `name` is NULL. */
+void scr_stack_enter_named(ScrStackFrame *frame, const char *name, const char *file);
 void scr_stack_leave(ScrStackFrame *frame);
 ScrStr *scr_stack_capture(void); /* +1, NULL when no source frames exist */
 /* util.getCallSites([frameCount][, options]): the running source frames as
@@ -92,6 +100,15 @@ void scr_stack_limit_set(double limit);
  * returns +1; set takes its own +1 (a NULL value stores undefined). */
 ScrDyn *scr_error_prepare_stack_trace_get(void);
 void scr_error_prepare_stack_trace_set(ScrDyn *value);
+/* Whether the program installed a formatter this build cannot run: a
+ * callable value other than the default formatter the getter answers. V8
+ * calls it when a stack is formatted; native stacks are formatted here, so
+ * formatting refuses by name instead of ignoring the formatter. */
+bool scr_error_prepare_stack_trace_custom(void);
+/* Raise the named refusal (SC2020) for a stack whose format point found that
+ * custom formatter. Callers ask scr_error_prepare_stack_trace_custom first,
+ * where the format would run. */
+void scr_error_prepare_stack_trace_refuse(void);
 
 typedef struct ScrExcCell {
   ScrExcKind kind;
@@ -252,6 +269,15 @@ void scr_exc_print_uncaught(void);
  * 0 when unhandled, and -1 when a handler itself threw (Node exit 7). */
 extern SCR_TL int (*scr_uncaught_exception_hook)(bool from_promise);
 bool scr_exc_handle_uncaught(bool from_promise);
+/* The runtime's uncaught settlement after a hosted callback: reports an
+ * escaped exception as uncaught (delivering it to an uncaughtException
+ * handler when one takes it), otherwise ends the process like main's
+ * uncaught path. Returns whether an exception was pending. A native host's
+ * callback into compiled code outside any script-initiated FFI call has
+ * no compiled frame above it to raise the flag, so it settles there
+ * (scr_ffi_queue.c's scr_ffi_callback_settle, which this unit defines;
+ * the event loop's callbacks use it too). */
+bool scr_exc_settle_hosted(void);
 void scr_process_on_uncaught_exception(ScrDyn *fn, bool once, bool monitor);
 void scr_process_prepend_uncaught_exception(ScrDyn *fn, bool monitor);
 void scr_process_off_uncaught_exception(ScrDyn *fn, bool monitor);

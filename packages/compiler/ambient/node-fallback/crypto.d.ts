@@ -660,6 +660,9 @@ declare module "crypto" {
     type JsonWebKey = globalThis.JsonWebKey;
     type CryptoKey = globalThis.CryptoKey;
     type CryptoKeyPair = globalThis.CryptoKeyPair;
+    type EncapsulatedBits = globalThis.EncapsulatedBits;
+    type EncapsulatedKey = globalThis.EncapsulatedKey;
+    type MlKemParams = globalThis.MlKemParams;
     type SubtleCrypto = globalThis.SubtleCrypto;
     type Crypto = globalThis.Crypto;
     type BufferSource = globalThis.BufferSource;
@@ -1137,6 +1140,9 @@ declare module "crypto" {
     checkEmail(email: string, options?: X509CheckOptions): string | undefined;
     checkIP(ip: string): string | undefined;
     toLegacyObject(): import("tls").PeerCertificate;
+    /* The certificate's PEM encoding; toJSON answers the same string. */
+    toString(): string;
+    toJSON(): string;
   }
   export interface X509CheckOptions {
     subject?: "always" | "default" | "never";

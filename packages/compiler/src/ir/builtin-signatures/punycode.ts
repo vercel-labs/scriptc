@@ -19,4 +19,7 @@ export const punycodeSignatures = defineLibFnSignatures({
    * from a thunk over the two function values above. */
   "punycode.ucs2Object": { argTypes: [DYN], result: DYN },
   "punycode.warn": { argTypes: [BOOL, BOOL], result: VOID },
+  /** The require() form of the same first load: the DEP0040 report is
+   * queued on the next tick, so the program runs the loop for it. */
+  "punycode.warnDeferred": { argTypes: [BOOL], result: VOID },
 });

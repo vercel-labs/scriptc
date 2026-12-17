@@ -72,10 +72,12 @@ jobs:
     if: ${{ needs.pick.outputs.skip == 'false' }}
     uses: ./.github/workflows/ci.yml
     # This job's permissions are the ceiling for the whole called graph, and GitHub validates every job in it
-    # whether or not the job runs: the lane selector reads pull requests, and CI asks for nothing more.
+    # whether or not the job runs: the lane selector reads pull requests, the fast tier's merge-queue artifact
+    # reuse reads actions, and CI asks for nothing more.
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     with:
       ref: ${{ needs.pick.outputs.sha }}
       only_lane: macos
@@ -153,7 +155,10 @@ jobs:
         with:
           platform: ${{ matrix.platform }}
           llvm-asset: ${{ matrix.llvm_asset }}
-          use-zig: ${{ matrix.use_zig }}
+      # The probes build the Linux runtime packs with the pinned Zig, as the release build does. use_zig is the
+      # string "true" or "false" scripts/postmerge.mjs puts on the matrix.
+      - uses: ./.github/actions/zig
+        if: matrix.setup == 'release-toolchain' && matrix.use_zig == 'true'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: postmerge-state

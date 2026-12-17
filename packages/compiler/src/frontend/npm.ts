@@ -8,6 +8,7 @@ import {
   trackedReadFile,
   trackedRealpath,
 } from "./input-tracker.js";
+import { packageJsonString, parsePackageJson } from "./package-json.js";
 import { isUnloadedPackage } from "./package-shims.js";
 import { resolveExports, resolvePackageImports } from "./resolve.js";
 
@@ -46,6 +47,25 @@ interface PkgJson {
   type?: string;
   exports?: unknown;
   imports?: unknown;
+}
+
+/** The typed view of a manifest's parsed fields; a field of the wrong type
+ * is absent, as in Node. */
+function pkgJsonOfText(text: string): PkgJson | null {
+  const fields = parsePackageJson(text);
+  if (fields === null) return null;
+  const pkg: PkgJson = {};
+  const name = packageJsonString(fields, "name");
+  if (name !== undefined) pkg.name = name;
+  const main = packageJsonString(fields, "main");
+  if (main !== undefined) pkg.main = main;
+  const module = packageJsonString(fields, "module");
+  if (module !== undefined) pkg.module = module;
+  const type = packageJsonString(fields, "type");
+  if (type !== undefined) pkg.type = type;
+  if (fields["exports"] !== undefined) pkg.exports = fields["exports"];
+  if (fields["imports"] !== undefined) pkg.imports = fields["imports"];
+  return pkg;
 }
 
 export function packageNameOfPath(path: string): string | null {
@@ -213,18 +233,11 @@ function commonJsResolveFile(request: string, host: NpmGraphHost): string | null
   if (found !== null) return found;
   if (!host.isDirectory(request)) return null;
   const manifest = host.readFile(join(request, "package.json"));
-  if (manifest !== null) {
-    let main: unknown;
-    try {
-      main = (JSON.parse(manifest) as PkgJson).main;
-    } catch {
-      main = undefined;
-    }
-    if (typeof main === "string" && main !== "") {
-      const entry = resolve(request, main);
-      const found = file(entry) ?? withExtensions(entry) ?? withExtensions(join(entry, "index"));
-      if (found !== null) return found;
-    }
+  const main = manifest === null ? undefined : (pkgJsonOfText(manifest)?.main ?? undefined);
+  if (main !== undefined && main !== "") {
+    const entry = resolve(request, main);
+    const found = file(entry) ?? withExtensions(entry) ?? withExtensions(join(entry, "index"));
+    if (found !== null) return found;
   }
   return withExtensions(join(request, "index"));
 }
@@ -257,11 +270,9 @@ export function probeNodeRequireRefusal(
     // self-reference — conservative null (resolvable or its own story).
     const pkgText = host.readFile(join(dir, "package.json"));
     if (pkgText !== null) {
-      try {
-        if ((JSON.parse(pkgText) as PkgJson).name === name) return null;
-      } catch {
-        return null; // unreadable manifest — conservative
-      }
+      const pkg = pkgJsonOfText(pkgText);
+      if (pkg === null) return null; // unreadable manifest — conservative
+      if (pkg.name === name) return null;
     }
     if (host.isDirectory(join(dir, "node_modules", name))) return null;
     const parent = dirname(dir);
@@ -298,7 +309,7 @@ export class NodePackageResolver {
     let cached = this.pkgJsonCache.get(dir);
     if (cached === undefined) {
       const text = this.host.readFile(join(dir, "package.json"));
-      cached = text === null ? null : (JSON.parse(text) as PkgJson);
+      cached = text === null ? null : pkgJsonOfText(text);
       this.pkgJsonCache.set(dir, cached);
     }
     return cached;

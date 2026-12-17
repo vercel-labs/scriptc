@@ -1,0 +1,17 @@
+{
+  "profile_format": 1,
+  "name": "conformance-dyn-linkage",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "dl_",
+    "init_symbol": "dl_init",
+    "sink_register_symbol": "dl_set_panic_sink",
+    "collect_symbol": "dl_collect",
+    "result_reset_symbol": null
+  },
+  "exports": [
+    { "export": "castField", "symbol": "dl_cast_field", "params": [], "returns": "string" },
+    { "export": "isMarker", "symbol": "dl_is_marker", "params": [], "returns": "bool" }
+  ]
+}

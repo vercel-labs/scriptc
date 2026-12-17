@@ -46,6 +46,18 @@ describe("the features a link feature requires", () => {
     expect(Object.keys(features)).toEqual([...REQUIRED_LINK_FEATURES]);
   });
 
+  test("only a program that iterates a message links the stream unit with http", () => {
+    // An http program that never reaches an IncomingMessage's
+    // Symbol.asyncIterator keeps the stream unit off its link line; the body
+    // bridge is what needs it, and only the httpBodyIter build has one.
+    const plain = withRequiredLinkFeatures({ ...noLinkFeatures(), http: true });
+    expect(plain.stream).toBe(false);
+    expect(plain.emitter).toBe(false);
+    const iterating = withRequiredLinkFeatures({ ...noLinkFeatures(), httpBodyIter: true });
+    expect(iterating.stream).toBe(true);
+    expect(iterating.emitter).toBe(true);
+  });
+
   test("a program without a requiring feature keeps its value", () => {
     for (const name of REQUIRED_LINK_FEATURES) {
       if (LINK_FEATURE_REQUIREMENTS.some(({ feature }) => feature === name)) continue;

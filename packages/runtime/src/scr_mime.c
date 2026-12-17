@@ -213,6 +213,9 @@ static void scr_mime_params_parse(ScrMimeParams *p, const uint16_t *u, size_t n)
       if (inside > 0 && k == inside - 1) value[value_len++] = u[pos + k];
       if (trailing_backslash) value[value_len++] = '\\';
       pos += match;
+      /* WHATWG MIME Sniffing 4.4 step 11.10: after a quoted value, everything
+       * up to the next ';' is ignored (the end-of-iteration pos++ consumes it). */
+      while (pos < n && u[pos] != ';') pos++;
     } else {
       size_t value_end = pos;
       while (value_end < n && u[value_end] != ';') value_end++;

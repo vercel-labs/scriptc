@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-partial-exports-member-call/b.js",
+  "<repo>/tests/corpus/cjs-partial-exports-member-call/a.js",
+  "<repo>/tests/corpus/cjs-partial-exports-member-call/main.js"
+ ],
+ "diags": []
+}

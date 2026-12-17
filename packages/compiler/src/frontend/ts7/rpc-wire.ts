@@ -1,6 +1,13 @@
 /** The pinned TypeScript 7 synchronous API uses MessagePack triples:
  * [message kind, binary method name, binary payload]. Keep framing separate
  * from process creation so the same client runs in Node and native scriptc. */
+/** A closing channel can race the server's teardown: the end-of-stream error
+ * asks the transport again for a moment, bounded well under a quarter second,
+ * so a crashed helper is still named without stalling on a live one. */
+const SERVER_EXIT_RETRIES = 20;
+const SERVER_EXIT_RETRY_MS = 10;
+const serverExitWait = new Int32Array(new SharedArrayBuffer(4));
+
 export const TS7_REQUEST = 1;
 export const TS7_CALLBACK_RESPONSE = 2;
 export const TS7_CALLBACK_ERROR = 3;
@@ -21,6 +28,10 @@ export interface Ts7WireIo {
    * that process's resident memory to decide whether to keep the server for
    * the next load (services.ts). */
   readonly pid?: number | undefined;
+  /** Whether the server process has exited, where the transport can tell.
+   * A read that meets end of stream asks once for the error message; a
+   * transport that cannot tell leaves it out. */
+  readonly serverExited?: (() => boolean) | undefined;
   read: (buffer: Uint8Array, offset: number, length: number) => number;
   write: (buffer: Uint8Array, offset: number, length: number) => number;
   close: () => void;
@@ -119,13 +130,42 @@ export class Ts7Wire {
     throw new Ts7ProtocolError(message);
   }
 
+  /** Whether the transport's server has exited, asked again a few times for a
+   * channel that closed before the process's teardown became observable: the
+   * wait is bounded, so a live server whose channel broke cannot stall the
+   * error. */
+  private serverExited(): boolean {
+    const probe = this.io.serverExited;
+    if (probe === undefined) return false;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (probe()) return true;
+      } catch {
+        // The probe cannot mask the end of stream it describes.
+        return false;
+      }
+      if (attempt >= SERVER_EXIT_RETRIES) return false;
+      Atomics.wait(serverExitWait, 0, 0, SERVER_EXIT_RETRY_MS);
+    }
+  }
+
+  /** The end-of-stream message. A transport that can tell its server is gone
+   * names the process, so a crashed helper does not read as framing damage. */
+  private endOfStream(): string {
+    const message = "unexpected end of stream";
+    if (this.io.serverExited === undefined) return message;
+    const pid = this.io.pid;
+    if (pid === undefined || !this.serverExited()) return message;
+    return `${message}: the TypeScript server process (pid ${pid}) has exited`;
+  }
+
   private readByte(): number {
     if (this.inputOffset === this.inputLength) {
       const count = this.io.read(this.input, 0, this.input.length);
       if (!Number.isSafeInteger(count) || count < 0 || count > this.input.length) {
         this.fail("invalid read count");
       }
-      if (count === 0) this.fail("unexpected end of stream");
+      if (count === 0) this.fail(this.endOfStream());
       this.inputOffset = 0;
       this.inputLength = count;
     }
@@ -172,7 +212,7 @@ export class Ts7Wire {
       const count = this.io.read(this.input, 0, take);
       if (!Number.isSafeInteger(count) || count < 0 || count > take)
         this.fail("invalid read count");
-      if (count === 0) this.fail("unexpected end of stream");
+      if (count === 0) this.fail(this.endOfStream());
       offset += count;
     }
   }
@@ -191,7 +231,7 @@ export class Ts7Wire {
         const count = this.io.read(result, offset, length - offset);
         if (!Number.isSafeInteger(count) || count < 0 || count > length - offset)
           this.fail("invalid read count");
-        if (count === 0) this.fail("unexpected end of stream");
+        if (count === 0) this.fail(this.endOfStream());
         offset += count;
       } else {
         result[offset++] = this.readByte();

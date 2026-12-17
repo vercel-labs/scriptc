@@ -34,12 +34,23 @@ export interface NativeLinkFeatures {
   /** fs.Utf8Stream: scr_fs_utf8_stream.c, the buffered file writer. */
   fsUtf8Stream?: boolean;
   fetch: boolean;
+  /** The URLPattern global: scr_urlpattern.c. */
+  urlPattern?: boolean;
   /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
   webSocket?: boolean;
   eventTarget?: boolean;
   /** The WebAssembly API (scr_wasm.c). Absent when unused, so programs
    * without it keep their link identity. */
   wasm?: boolean;
+  /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI): a program that
+   * uses WebAssembly.Suspending, promising or SuspendError. Absent for every
+   * other Wasm program, so their objects stay identical. */
+  wasmJspi?: boolean;
+  /** The program loads a Node-API addon (process.dlopen): links scr_napi.c
+   * and makes the executable export the napi_* / node_api_* symbols an
+   * addon resolves at dlopen time. Absent for every other program, so their
+   * link identity and dynamic symbol table stay unchanged. */
+  napi?: boolean;
   /** The program assigns process.emitWarning: links the
    * SCR_WARNING_REPLACE variant of the dyn-async unit. */
   warningReplace?: boolean;
@@ -48,6 +59,11 @@ export interface NativeLinkFeatures {
    * scr_async.c. Absent for every other program, so their objects stay
    * identical. */
   promiseRejectDyn?: boolean;
+  /** The uncaught-exception path needs no checked-dynamic support: the
+   * program reads no captured stack, catches nothing, throws only Errors
+   * and primitives, and has no dyn tier/async/island/worker surface. Links
+   * the plain build of scr_exception.c (no dyn stack/cause hooks). */
+  plainErrorHandling?: boolean;
   /** The program uses a runtime feature only a JavaScript source reaches:
    * links the SCR_JS_OBJECT_MODEL build of every unit those features touch
    * (t262-da §J). Absent for every other program, so their objects stay
@@ -105,6 +121,20 @@ export interface NativeLinkFeatures {
   /** The program pipes or unpipes a stream: links scr_stream_pipe_events.c,
    * which installs Node's pipe lifecycle into the stream unit. */
   streamPipeEvents?: boolean;
+  /** The program can reach an IncomingMessage's Symbol.asyncIterator (a
+   * typed for-await over the message, a dynamic for-await, or a dynamic
+   * member read that can name the symbol): links the SCR_HTTP_BODY_ITER
+   * build of scr_http.c, whose body bridge is what needs the stream unit.
+   * Absent for every other program, so a program that never iterates a
+   * message keeps the default scr_http.o and does not link the stream. */
+  httpBodyIter?: boolean;
+  /** assert.ifError needs the inspect unit's scr_insp_dyn entry: links the
+   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, which main() installs by
+   * calling scr_inspect_install(). Absent for every other program, so a
+   * program that only logs records keeps the default inspect object, whose
+   * build without the table drops the dyn renderer and the dyn tier with
+   * it. */
+  assertIfErrorDyn?: boolean;
   /** An fs.ReadStream or fs.WriteStream whose options can hold a `signal`:
    * links the SCR_FS_STREAM_SIGNAL build of the fs stream unit, and the
    * event-target unit its abort listener comes from. */
@@ -183,6 +213,9 @@ export interface NativeLinkFeatures {
   /** for await over checked-dynamic values: scr_dyn_for_await.c. Absent
    * (false) for programs without it. */
   dynForAwait?: boolean;
+  /** for-of over a checked-dynamic array stepped by index:
+   * scr_dyn_array_iter.c. Absent (false) for programs without one. */
+  dynArrayIter?: boolean;
   /** The keyed collections' prototype objects and member values, their
    * constructors' adder lookup, Map.prototype's dynamic forEach and the
    * ES2025 Set compositions: scr_dyn_collections.c. Absent (false)
@@ -203,6 +236,10 @@ export interface NativeLinkFeatures {
   /** A partial record assertion to a type whose values may be frozen
    * compiles scr_record_view_frozen.c; absent (false) otherwise. */
   recordViewFrozen?: boolean;
+  /** A program that can register a rejection listener: the compiler emits
+   * scr_rjh_owed_install() so the owed queue is linked. Absent (false)
+   * otherwise. */
+  rejectionEvents?: boolean;
   /** A generator that binds its parameters at the call: scr_gen_bind.c.
    * Absent (false) for programs without one. */
   genBind?: boolean;
@@ -215,6 +252,11 @@ export interface NativeLinkFeatures {
    * program, including one that only casts records, so a cast alone keeps
    * its runtime objects byte for byte. */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c): external IR only. */
+  tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c):
+   * external IR only. */
+  floatDigits?: boolean;
   /** A join of an array whose elements the compiler knows are strings:
    * scr_arr_join_str.c. Absent (false) for every other program, a join of
    * numbers among them, so they keep their runtime objects byte for byte. */
@@ -480,6 +522,15 @@ interface LinkFeatureRequirement {
  * scr_symbol.c, and its object keeps those functions when Windows links
  * it. */
 export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
+  // The SCR_HTTP_BODY_ITER build of scr_http.c bridges an IncomingMessage
+  // body to a Readable for `for await` and pushes each body chunk through the
+  // stream unit. Only a program that can reach the message's
+  // Symbol.asyncIterator links that build, so an http program that never
+  // iterates a message keeps the stream unit off its link line.
+  { feature: "httpBodyIter", requires: ["stream"] },
+  // scr_stream.c dispatches every stream event through the emitter unit, so
+  // the stream feature links it whatever selected the stream.
+  { feature: "stream", requires: ["emitter"] },
   // scr_http2.c reports DEP0194 (stream.priority) through scr_emit_warning
   // (scr_async_dyn.c, Node's process warning report and listeners).
   { feature: "http2", requires: ["http", "net", "dynAsync"] },
@@ -487,6 +538,10 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // matcher (createSocket's checks and the send/connect filters), so the
   // block-list unit comes with the dgram unit.
   { feature: "dgram", requires: ["net"] },
+  // scr_tls.c builds its peer-certificate object for tls.connect's
+  // checkServerIdentity through scr_tls_x509.c, which builds the legacy
+  // object with scr_x509.c: the certificate units come with the TLS unit.
+  { feature: "tls", requires: ["x509"] },
   // scr_dns_resolve.c encodes query names with scr_idna.c's ToASCII (the
   // unit that rides the regex engine), and its queries ride the dgram
   // unit's poller.
@@ -501,7 +556,12 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // it.
   { feature: "eventTarget", requires: ["emitter", "symbol"] },
   { feature: "abortSignal", requires: ["emitter", "symbol"] },
-  { feature: "fetch", requires: ["emitter", "symbol"] },
+  // fetch's HTTP/1 client and its body streams ride the same IncomingMessage
+  // bridge as http's, so fetch links http (and, through it, stream).
+  { feature: "fetch", requires: ["emitter", "symbol", "http"] },
+  // scr_urlpattern.c compiles each component pattern through the regex
+  // engine (scr_regex.c) at construction, as the standard requires.
+  { feature: "urlPattern", requires: ["regex"] },
   // scr_websocket.c dials through scr_net.c and sc_http.c's client, wraps
   // wss connections with scr_tls.c, and dispatches its events through
   // scr_event_target.c (with the emitter and symbol units that unit needs).
@@ -548,6 +608,13 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // would select them, so the requirement is stated here.
   { feature: "webStreams", requires: ["dynAsync", "dynInvoke"] },
   { feature: "fsOpenAsBlob", requires: ["fileHandle", "dynAsync"] },
+  // scr_cipher.c and scr_ecdh.c format their argument and encoding errors
+  // through scr_crypto_args.h's ca_throw_formatted, which renders numbers and
+  // values with the inspect unit. The typed ECDH methods also fall back to
+  // the checked dispatch for an island-backed value, which lives in the
+  // dyn-invoke unit.
+  { feature: "cipher", requires: ["inspect"] },
+  { feature: "ecdh", requires: ["inspect", "dynInvoke"] },
 ];
 
 /** Turns on, in `features`, every feature that one of its features
@@ -642,6 +709,7 @@ export function formatNativeLinkInfo(
     runtimeArchives: pack.selected.archives.map((artifact) => join(pack.root, artifact.path)),
     runtimeSystemLibraries: pack.selected.systemLibraries,
     optimization: pack.flavor,
+    ...(pack.selected.features.napi === true ? { napi: true } : {}),
   });
   return {
     schema: "scriptc.native-link-info.v1",

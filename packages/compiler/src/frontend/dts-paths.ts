@@ -75,6 +75,7 @@ export function compilerOwnedFileName(file: string): string | null {
     fallbackDtsPath(),
     domExceptionDtsPath(),
     webStreamsDtsPath(),
+    webSocketDtsPath(),
   ]) {
     if (path === declaration) return `scriptc:${path.slice(path.lastIndexOf("/") + 1)}`;
   }
@@ -128,6 +129,16 @@ export function domExceptionDtsPath(): string {
  * standard-library file, like them. */
 export function webStreamsDtsPath(): string {
   return declarationPath("scriptc-web-streams.d.ts");
+}
+
+/** Path of the shipped declaration of the global WebSocket client for a
+ * program that declares none: added only when no file of the program
+ * declares a WebSocket value binding, so a program's own declaration (a DOM
+ * lib, @types/node 22 and later, or a runtime that re-declares the DOM
+ * classes it implements) never meets a second `var` of a different type
+ * (program.ts, webSocketSupplementRoots7). */
+export function webSocketDtsPath(): string {
+  return declarationPath("scriptc-web-socket.d.ts");
 }
 
 const FALLBACK_MODULE_DIRECTORY = "node-fallback";
@@ -271,6 +282,7 @@ export function isFallbackDtsPath(file: string): boolean {
     path === fallbackDtsPath() ||
     path === domExceptionDtsPath() ||
     path === webStreamsDtsPath() ||
+    path === webSocketDtsPath() ||
     path.startsWith(fallbackModuleRoot() + "/")
   );
 }

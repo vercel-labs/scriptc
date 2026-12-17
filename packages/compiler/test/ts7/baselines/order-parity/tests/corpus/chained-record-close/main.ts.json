@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/chained-record-close/main.ts"
+ ],
+ "diags": []
+}

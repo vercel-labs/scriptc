@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/recursive-union-depth-limit-retry.ts"
+ ],
+ "diags": []
+}

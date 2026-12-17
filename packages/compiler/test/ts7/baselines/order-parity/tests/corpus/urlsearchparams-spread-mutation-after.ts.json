@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/urlsearchparams-spread-mutation-after.ts"
+ ],
+ "diags": []
+}

@@ -6,6 +6,11 @@
 #include "scr_bytes.h"
 #include "scr_bigint.h"
 
+/* Installs the assert.ifError inspection table (scr_optional.h): the
+ * compiler emits this call from main() and the library initializer only for
+ * a program that can render a non-Error value through assert.ifError. */
+void scr_inspect_install(void);
+
 /* ── util.inspect (scr_inspect.c — linked ONLY when the program calls
  * util.inspect/format; see native-toolchain.ts) ─────────────────────────────────────
  * The runtime half of the static inspect rendering: the compiler

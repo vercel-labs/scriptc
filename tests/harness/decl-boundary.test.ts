@@ -1,9 +1,11 @@
 /* The declaration-typed boundary's checks (decl-projection.ts): a value
  * zod's declarations type wrongly fails the boundary cast with a TypeError
  * naming the path, and a value the native record cannot represent (a
- * frozen object, a read-only key, an accessor, a non-enumerable key of an
+ * frozen object, a read-only key, a non-enumerable key of an
  * index-signature record) fails with the reason, while a non-enumerable key
- * of a declared-field record crosses. Node does not check, so this is a
+ * of a declared-field record crosses, and an accessor crosses only when the
+ * type does not declare its name (a declared accessor has no native field
+ * form and is refused by name). Node does not check, so this is a
  * native-only test; npm.test.ts runs the differential cases
  * (zod3-boundary, zod3-adoption, zod3-infer, zod4-boundary,
  * hono-zod-validator). The hono test checks that `c.req.valid()` is such a
@@ -20,8 +22,14 @@ import { execFile } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { expect, test } from "vitest";
+import { beforeEach, expect, test } from "vitest";
 import { compile } from "@scriptc/compiler";
+import { skipUnownedCanaryTest, suiteCosts } from "./shard.js";
+
+// This file splits its cases only when the canary runner shards it;
+// every other lane runs it whole (tests/harness/shard.ts).
+const testCosts = suiteCosts(import.meta.filename);
+beforeEach((context) => skipUnownedCanaryTest(context, testCosts));
 
 const execFileAsync = promisify(execFile);
 const repoRoot = join(import.meta.dirname, "../..");
@@ -46,7 +54,7 @@ test(
         "frozen threw expected a plain object (this value is frozen, sealed or not extensible) at $, got object\n" +
         'hidden a n {"n":1}\n' +
         "read-only threw expected a plain object (this value has read-only or non-configurable properties) at $, got object\n" +
-        "accessor threw expected a plain object (this value has accessor properties) at $, got object\n" +
+        "accessor threw expected a plain object (this value has a declared accessor property) at $, got object\n" +
         "index threw expected a plain object (this value has a non-enumerable key its record type cannot keep) at $, got object\n",
     );
   },

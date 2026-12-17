@@ -43,14 +43,24 @@ import {
   islandSubclassCount,
   type NodeIslandSet,
 } from "../../node-islands/boundary.js";
-import { npmStaticDepSf7, resolveImport } from "../program.js";
+import {
+  companionDeclarationFile,
+  isJsSourceFile,
+  npmStaticDepSf7,
+  resolveImport,
+} from "../program.js";
 import { ModuleSpecifierScans } from "../../node-islands/modules.js";
 import { type AdmittedOpinion } from "../tsc-codes.js";
-import { newSymbolProvenanceMemo, type SymbolProvenance } from "../type-mapper.js";
+import {
+  newSymbolProvenanceMemo,
+  type PublicParamShape,
+  type SymbolProvenance,
+} from "../type-mapper.js";
 import { AsyncProtocolHolders } from "./async-protocol-holders.js";
 import { ClassProtocols } from "./class-protocols.js";
 import { inPackageFile } from "./decl-origin.js";
 import { jsDynamicDeclarations } from "./js-dynamic-objects.js";
+import { jsPublicParamShapes } from "./js-public-params.js";
 
 /** SCRIPTC_LOWERING_FACTS_VERIFY: `1` recomputes and compares every shared
  * fact, `stats` does the same and also prints the hit count when the process
@@ -126,6 +136,9 @@ export class LoweringFacts {
   private opinionIndexValue: OpinionIndex | null = null;
   /** jsDynamicDeclarations over the round's moduleOrder. */
   private jsDynamic: ReadonlySet<ts.Node> | null = null;
+  /** jsPublicParamShapes over the round's JavaScript modules
+   * (js-public-params.ts), by function node. */
+  private jsPublicParams: Map<ts.Node, readonly PublicParamShape[]> | null = null;
   /** The opinion index and the JavaScript declaration set are whole-program
    * answers over immutable inputs: the verify mode proves each of them once
    * per round rather than on every hit. */
@@ -330,6 +343,29 @@ export class LoweringFacts {
       `shared JavaScript dynamic-declaration set does not match a fresh one: ` +
         `${known.size} shared, ${fresh.size} recomputed`,
     );
+  }
+
+  /** The JavaScript function values whose record parameters the module's
+   * companion declaration types (js-public-params.ts), with the fields that
+   * declaration guarantees at each parameter position. A round's module files
+   * decide it, and a module's declaration cannot change mid-round. */
+  jsPublicParamShapes(decl: ts.Node): readonly PublicParamShape[] | null {
+    if (this.jsPublicParams === null) {
+      const shapes = new Map<ts.Node, readonly PublicParamShape[]>();
+      for (const sf of this.moduleOrder) {
+        if (sf.isDeclarationFile || !isJsSourceFile(sf)) continue;
+        const path = companionDeclarationFile(sf.fileName);
+        const declaration = path === null ? undefined : this.program.getSourceFile(path);
+        const byFunction = jsPublicParamShapes(
+          sf,
+          this.program.getTypeChecker(),
+          declaration ?? null,
+        );
+        if (byFunction !== null) for (const [fn, promised] of byFunction) shapes.set(fn, promised);
+      }
+      this.jsPublicParams = shapes;
+    }
+    return this.jsPublicParams.get(decl) ?? null;
   }
 
   /** False only when no identifier of `sf` is spelled `name`. A search for

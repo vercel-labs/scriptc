@@ -136,6 +136,7 @@ void scr_node_island_leave_stack(uintptr_t sp);
 enum {
   SCR_NODE_ISLAND_EVENT_SIGNAL = SCR_EVENTS_ISLAND_SIGNAL,
   SCR_NODE_ISLAND_EVENT_EXIT = SCR_EVENTS_ISLAND_EXIT,
+  SCR_NODE_ISLAND_EVENT_SIGNAL_EMIT = SCR_EVENTS_ISLAND_SIGNAL_EMIT,
   SCR_NODE_ISLAND_EVENT_TURN = 3,
 };
 void scr_node_island_emit(uint32_t event, uint32_t listener, ScrStr *name, int arg);
@@ -189,6 +190,37 @@ bool scr_ni_is_function(const ScrDyn *value); /* an island handle that is callab
  * by Node's own util.inspect (+1; "" with the exception pending). */
 ScrStr *scr_ni_inspect(const ScrDyn *value, double recurse, double depth);
 ScrDyn *scr_ni_own_keys(ScrDyn *obj, int mode); /* 0 Object.keys, 1 Reflect.ownKeys */
+/* Object.getOwnPropertyNames of an island object (a native array, +1) and
+ * Object.getOwnPropertyDescriptor of one (a native descriptor object or
+ * undefined, +1), answered by Node's intrinsics; NULL with the exception
+ * pending. */
+ScrDyn *scr_ni_own_names(ScrDyn *obj);
+ScrDyn *scr_ni_own_descriptor(ScrDyn *obj, ScrDyn *key);
+/* Reflect.get(obj, key, receiver) run by Node, for a member a native object
+ * inherits from the island object obj (+1; NULL with the exception
+ * pending). */
+ScrDyn *scr_ni_get_with(ScrDyn *obj, ScrDyn *key, ScrDyn *receiver);
+/* The inherited half of [[Set]] (OrdinarySet) for a native object whose
+ * prototype chain reaches the island object obj, run by Node: 0 none or a
+ * writable data property, 1 an inherited setter ran with the receiver as
+ * `this`, 2 non-writable, 3 getter only, 4 a Proxy or __proto__ (refused); -1
+ * with the exception pending. */
+int scr_ni_inherited_set(ScrDyn *obj, ScrDyn *key, ScrDyn *value, ScrDyn *receiver);
+/* for-in's keys of an island object on a native object's prototype chain
+ * (a native array, +1; NULL with the exception pending). */
+ScrDyn *scr_ni_for_in_keys(ScrDyn *obj);
+/* The constructor name V8 gives a native object whose chain reaches the
+ * island object obj (+1, empty for none; NULL with the exception pending). */
+ScrStr *scr_ni_constructor_name(ScrDyn *obj);
+/* scr_json.c: whether `key` reaches the native object `v` only from an
+ * island object on its prototype chain. */
+bool scr_dyn_key_from_island_prototype(const ScrDyn *v, const ScrStr *key);
+bool scr_dyn_symbol_from_island_prototype(const ScrDyn *v, const ScrDyn *symbol);
+/* scr_json.c: the island object on native object `object`'s prototype
+ * chain (borrowed), or NULL. */
+const ScrDyn *scr_dyn_island_prototype_of(const ScrDyn *object);
+/* scr_json.c: CreateDataProperty of `value` under `key` on `receiver`. */
+bool scr_dyn_reflect_define(ScrDyn *receiver, ScrDyn *raw_key, ScrDyn *value);
 ScrPromise *scr_ni_await(ScrDyn *value);
 /* Island arrays as copies for results typed as arrays of copied values. */
 ScrDyn *scr_node_island_copy_arrays(ScrDyn *value);
@@ -203,6 +235,12 @@ void scr_process_events_to_node(void);
 /* process.on (0), once (1), prependListener (2), removeListener (3),
  * prependOnceListener (4). */
 void scr_ni_process_listen(int mode, const char *event, ScrDyn *listener);
+/* process.listeners/listenerCount/removeAllListeners once Node's `process`
+ * is the registry: Node's answers, in Node's order. A NULL event to
+ * remove_all clears every event. */
+ScrDyn *scr_ni_process_listeners(ScrStr *event);
+double scr_ni_process_listener_count(ScrStr *event);
+void scr_ni_process_remove_all_listeners(ScrStr *event);
 int scr_ni_uncaught(bool from_promise);          /* scr_uncaught_exception_hook */
 void scr_ni_promise_unhandled(ScrPromise *p);    /* scr_urj_node_fn */
 void scr_ni_promise_handled(ScrPromise *p);      /* scr_rjh_notify_fn */
@@ -325,6 +363,27 @@ typedef struct ScrNiDynOps {
    * an entry added in the middle changes the bytes of programs that have
    * no island at all. */
   int (*has_own)(ScrDyn *obj, ScrDyn *key, int enumerable);
+  /* Object.getOwnPropertyNames (scr_ni_own_names) and
+   * Object.getOwnPropertyDescriptor (scr_ni_own_descriptor) of an island
+   * object: the reflection a bundler's interop helper (esbuild's __toESM)
+   * performs on a required module. */
+  ScrDyn *(*own_names)(ScrDyn *obj);
+  ScrDyn *(*own_descriptor)(ScrDyn *obj, ScrDyn *key);
+  /* Reflect.get with an explicit receiver (scr_ni_get_with): the read of a
+   * member a native object inherits from an island prototype, whose getter
+   * must see the native object as `this`. */
+  ScrDyn *(*get_with)(ScrDyn *obj, ScrDyn *key, ScrDyn *receiver);
+  /* The inherited half of [[Set]] (scr_ni_inherited_set): the write of a
+   * key a native object may inherit from an island prototype, whose
+   * non-writable data property refuses it and whose setter runs with the
+   * native object as `this`. */
+  int (*inherited_set)(ScrDyn *obj, ScrDyn *key, ScrDyn *value, ScrDyn *receiver);
+  /* for-in over a native object whose chain reaches an island object: the
+   * keys the island part of the chain contributes (scr_ni_for_in_keys). */
+  ScrDyn *(*for_in_keys)(ScrDyn *obj);
+  /* The #<Name> of such a native object in Node's TypeErrors
+   * (scr_ni_constructor_name). */
+  ScrStr *(*constructor_name)(ScrDyn *obj);
 } ScrNiDynOps;
 extern const ScrNiDynOps *scr_ni_dyn_ops;
 
@@ -373,6 +432,11 @@ void scr_ni_stop(void);
 bool scr_ni_value_out(ScrDyn *v, struct ScrNodeValue *out); /* NI-4's into-V8 conversion */
 ScrDyn *scr_ni_value_in(const struct ScrNodeValue *v);      /* +1 */
 ScrDyn *scr_ni_arg_in(const struct ScrNodeValue *v); /* +1; island Errors as their ScrError */
+/* Leaves a thrown island value pending as the runtime's exception: an
+ * island Error becomes the native error of its nearest class (a native
+ * catch sees instanceof, name, message, stack and code), anything else the
+ * value itself. Borrows `v` for the call. */
+void scr_ni_throw_value_in(const struct ScrNodeValue *v);
 bool scr_ni_exportable(const ScrDyn *v);
 void scr_ni_export_out(ScrDyn *v, struct ScrNodeValue *out);
 uint32_t scr_ni_export_id(ScrDyn *v); /* the export id of `v` (borrowed), minted on first crossing */
@@ -401,6 +465,14 @@ void scr_ni_host_export_release(uint32_t id);
 void scr_node_island_share(ScrStr *path, ScrStr *exports, ScrDyn *accessor);
 ScrDyn *scr_node_island_shared_tdz(void);
 ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *ctor);
+/* Whether the class value `cls` registered with the island runtime (it has
+ * crossed into island code, or is about to): a Symbol.hasInstance hook
+ * added to such a class afterwards would be replaced by the island
+ * representative's own hierarchy check. */
+bool scr_ni_class_crossed(const ScrDyn *cls);
+/* The same check for the units every program links (scr_json.c reads it;
+ * NULL when no island unit is linked). */
+extern bool (*scr_ni_class_crossed_hook)(const ScrDyn *cls);
 void scr_ni_shared_refresh(void);
 void scr_ni_exports_release_all(void); /* at exit, after Node stopped */
 void *scr_ni_value_out_begin(ScrDyn *v, struct ScrNodeValue *out, bool *ok);

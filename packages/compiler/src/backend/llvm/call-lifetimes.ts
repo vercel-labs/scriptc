@@ -9,7 +9,7 @@ import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 import { borrowsStringInputs } from "./string-lifetimes.js";
 import { borrowsMapReadInputs } from "./map-read-lifetimes.js";
 import { LazyCaptures } from "./lazy-captures.js";
-import { BodyLastUses, storedLastUseRead } from "./local-extents.js";
+import { BodyLastUses, movedLastUseRead, returnMoveReads } from "./local-extents.js";
 import { InternalCompilerError } from "../../errors.js";
 
 interface ForwardedUse {
@@ -681,18 +681,27 @@ const verifiesLastUses = process.env["SCRIPTC_EMIT_FACTS_VERIFY"] === "1";
  * read must be the only node of its kind in the function, like every
  * moved read. */
 function consumedParameter(fn: IrFunction, localId: string, lastUses: () => BodyLastUses): boolean {
-  const read = lastUses().storedRead(localId);
-  if (verifiesLastUses && read !== storedLastUseRead(fn.body, -1, localId, true))
+  const last = lastUses().movedRead(localId);
+  if (verifiesLastUses && last !== movedLastUseRead(fn.body, -1, localId, true))
     throw new InternalCompilerError(
       `call lifetimes: the body's last use of ${localId} in ${fn.name} differs`,
     );
-  if (read === null) return false;
-  let count = 0;
-  const expr = (e: IrExpr): boolean => {
-    if (e === read) count++;
-    return everyExprChild(e, expr, stmt);
-  };
-  const stmt = (s: IrStmt): boolean => everyStmtChild(s, expr, stmt);
-  fn.body.every(stmt);
-  return count === 1;
+  // A store moves the binding on its path; a return moves it on its branch.
+  // Either makes the owned convention good for the caller; branches that do
+  // neither release their own reference at function exit.
+  const candidates = last === null ? returnMoveReads(fn.body, localId) : [last];
+  const seen = new Set<IrExpr>();
+  for (const read of candidates) {
+    if (seen.has(read)) continue;
+    seen.add(read);
+    let count = 0;
+    const expr = (e: IrExpr): boolean => {
+      if (e === read) count++;
+      return everyExprChild(e, expr, stmt);
+    };
+    const stmt = (s: IrStmt): boolean => everyStmtChild(s, expr, stmt);
+    fn.body.every(stmt);
+    if (count === 1) return true;
+  }
+  return false;
 }

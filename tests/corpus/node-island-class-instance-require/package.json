@@ -1,0 +1,6 @@
+{
+  "name": "node-island-class-instance-require",
+  "private": true,
+  "type": "commonjs",
+  "scriptc": { "packages": { "method-pkg": "node" } }
+}

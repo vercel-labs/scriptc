@@ -213,7 +213,11 @@ test("ci-flakes reads the failed tests from a job log", () => {
     ],
   ]);
   // Each failed test it finds is matched against the quarantine as the runner matches it.
-  expect(quarantineEntry(found[0]!, entries, "2026-11-22")?.test).toBe("worker-message-map-set.ts");
+  // (The worker-message-map-set entry that once anchored this check lapsed and
+  // its row now passes; the Effect entry is the registry's remaining match.)
+  expect(quarantineEntry(found[1]!, entries, "2026-11-22")?.test).toBe(
+    "the published Effect generator logs and completes statically",
+  );
 });
 
 test("the quarantine file says how entries work", () => {

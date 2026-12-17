@@ -215,6 +215,10 @@ enum {
    * function, which visits only the slots that hold a headed child, never
    * through the inline dense walk. */
   SCR_CYC_KIND_VALUED_ARRAY,
+  /* A cycle-capable array whose dense slots are 4-byte references
+   * (SCR_ELEM_CREF) and whose element type is traced: the collector walks
+   * the slots itself, decoding each. */
+  SCR_CYC_KIND_CREF_ARRAY,
   SCR_CYC_KIND_PROMISE,
   SCR_CYC_KIND_BOX,
   SCR_CYC_KIND_CLOSURE,
@@ -1008,7 +1012,12 @@ void scr_publish_refuse(const char *message);
 struct ScrArr;
 SCR_COLD void scr_throw_published_field(const char *prop, const char *owner);
 int scr_throw_published_array(int op, const struct ScrArr *a, double index, double n);
+int scr_throw_published_array_sloppy(int op, const struct ScrArr *a, double index, double n);
 int scr_throw_published_array_range(int op, const struct ScrArr *a, double x, double y, double z);
+/* The sloppy-mode guard (scr_publish.c): an element write, a length store or
+ * a delete on a FROZEN array answers SCR_FROZEN_NOOP, as Node's sloppy
+ * [[Set]]/[[Delete]] do; every other operation keeps throwing. */
+int scr_throw_published_array_sloppy(int op, const struct ScrArr *a, double index, double n);
 SCR_COLD void scr_throw_published_collection(bool set);
 
 /* Young-in nursery (scr_cycle.c built with SCR_YIN, linked by programs

@@ -37,6 +37,7 @@ import {
   splitRequireCallOf,
 } from "../program.js";
 import { createRequireCalleeFileOf } from "./builtins/module-bindings.js";
+import { cjsGetterTableOf } from "../cjs-getter-table.js";
 import { isCjsRequireGlobal } from "./lower-node-module.js";
 import {
   BOOL,
@@ -612,6 +613,11 @@ export function cjsWholeExportValueOf(
     if (cjs?.kind === "table" && cjsExportDiscardReason(stmt) === null) kept = cjs.expr;
   }
   if (kept === null) return null;
+  // esbuild's getter table is an export TABLE: `__export(T, {...})` defines
+  // the members on T, and `module.exports = T` names it, so requiring
+  // modules read its members like a `module.exports = {...}` table rather
+  // than one whole value.
+  if (cjsGetterTableOf(sf)?.install === kept) return null;
   let rhs: ts.Expression = kept.right;
   while (ts.isParenthesizedExpression(rhs)) rhs = rhs.expression;
   if (ts.isObjectLiteralExpression(rhs) || cjsExportTargetLiteral(rhs, sf) !== null) return null;
@@ -637,8 +643,24 @@ export function cjsRuntimeWholeExportValueWritesOf(
 ): ts.BinaryExpression[] | null {
   if (depth > 32) return null;
   // A top-level whole-export statement keeps its own treatment (alias
-  // plumbing for a value, member slots for a chosen table).
-  if (sf.statements.nodes.some((stmt) => cjsExportAssignmentOf(stmt) !== null)) return null;
+  // plumbing for a value, member slots for a chosen table). A member written
+  // through `module.exports` itself is different: it lands on whatever value
+  // the whole-export writes chose, which is the slot this function fills
+  // (React's `module.exports.default = module.exports` after an
+  // environment-dependent function export). The walker below accepts that
+  // member write; only the other top-level export shapes bail here.
+  if (
+    sf.statements.nodes.some((stmt) => {
+      const cjs = cjsExportAssignmentOf(stmt);
+      if (cjs === null) return false;
+      return !(
+        cjs.kind === "member" &&
+        ts.isPropertyAccessExpression(cjs.expr.left) &&
+        isCjsModuleExports(lowerer, cjs.expr.left.expression)
+      );
+    })
+  )
+    return null;
   if (!ts.sourceTextIncludes(sf, "module.exports")) return null;
   const writes: ts.BinaryExpression[] = [];
   let conforms = true;
@@ -647,14 +669,22 @@ export function cjsRuntimeWholeExportValueWritesOf(
     if (!ts.isBinaryExpression(node)) return undefined;
     // A member export, an `exports` rebinding, or a member write through
     // `module.exports` needs the exports object itself; leave those shapes
-    // to the fences they already have. Comparisons read the objects and do
-    // not change the export, so they stay.
+    // to the fences they already have. The one exception is a plain member
+    // write through `module.exports` in a module whose whole export a
+    // run-time write chooses (a UMD function export with members attached,
+    // `module.exports.unload = unload`): the slot holds the value the
+    // whole-export write stored, so the member write lands on that value's
+    // own property. Comparisons read the objects and do not change the
+    // export, so they stay.
     const operator = node.operatorToken.kind;
     const assigns =
       operator >= ts.SyntaxKind.FirstAssignment && operator <= ts.SyntaxKind.LastAssignment;
+    const memberThroughModuleExports =
+      ts.isPropertyAccessExpression(node.left) && isCjsModuleExports(lowerer, node.left.expression);
     if (
       assigns &&
       !isModuleExportsAccess(node.left) &&
+      !(memberThroughModuleExports && operator === ts.SyntaxKind.EqualsToken) &&
       (isCjsExportsIdentifier(lowerer, node.left) ||
         (ts.isPropertyAccessExpression(node.left) &&
           (isCjsModuleExports(lowerer, node.left.expression) ||
@@ -684,16 +714,143 @@ export function cjsRuntimeWholeExportValueWritesOf(
 }
 
 /** The expression statement a run-time `module.exports = value` write is,
- * through parentheses, or null when the write is nested in another
- * expression (where the statement lowering does not store it). */
+ * through parentheses and comma lists, or null when the write is nested in
+ * another expression (where the statement lowering does not store it).
+ *
+ * A write that is reached through the RIGHT operand of a short circuit
+ * (`cond && (module.exports = value)`, or a comma list among which one element
+ * is the write, the shape a bundler emits for an environment-dependent
+ * export) is also a whole-export write of the statement: Node stores the value
+ * when the operator evaluates its right operand, and the statement lowering
+ * stores it in the module's export slot under the same condition. A write that
+ * is the LEFT operand runs unconditionally but makes the statement's value
+ * depend on it, so it keeps its refusal. A bare comma list that a short
+ * circuit does not select reaches the statement unconditionally, which the
+ * conditional lowering does not represent; it keeps its refusal too. */
 function runtimeWholeExportWriteStatementOf(node: ts.Node): ts.ExpressionStatement | null {
   let current: ts.Node = node;
-  while (current.parent !== undefined && ts.isParenthesizedExpression(current.parent))
-    current = current.parent;
-  const parent = current.parent;
-  return parent !== undefined && ts.isExpressionStatement(parent) && parent.expression === current
-    ? parent
-    : null;
+  let viaShortCircuit = false;
+  let viaComma = false;
+  for (;;) {
+    while (current.parent !== undefined && ts.isParenthesizedExpression(current.parent))
+      current = current.parent;
+    const parent = current.parent;
+    if (
+      parent !== undefined &&
+      ts.isBinaryExpression(parent) &&
+      parent.operatorToken.kind === ts.SyntaxKind.CommaToken
+    ) {
+      viaComma = true;
+      current = parent;
+      continue;
+    }
+    if (
+      parent !== undefined &&
+      ts.isBinaryExpression(parent) &&
+      (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+    ) {
+      // A write the operator evaluates on its left runs unconditionally and
+      // makes the statement's value depend on it; the conditional lowering
+      // does not represent that, so keep the nested-replacement refusal.
+      if (parent.left === current) return null;
+      if (parent.right !== current) return null;
+      viaShortCircuit = true;
+      current = parent;
+      continue;
+    }
+    // A bare comma list that no short circuit selects reaches the statement
+    // unconditionally, which the conditional lowering does not represent.
+    if (
+      parent === undefined ||
+      !ts.isExpressionStatement(parent) ||
+      parent.expression !== current ||
+      (viaComma && !viaShortCircuit)
+    )
+      return null;
+    // The short-circuit form is a module statement: the conditional lowering
+    // runs it at the module's top level, and only the write that statement's
+    // own lowering stores is a whole-export write. A write the statement's
+    // short circuit does not select (an operand of a further `&&`, a second
+    // whole export in the same list) keeps its nested-replacement refusal.
+    if (viaShortCircuit || viaComma) {
+      if (!ts.isSourceFile(parent.parent)) return null;
+      const conditional = conditionalWholeExportWriteOf(parent.expression);
+      if (conditional === null || conditional.write !== node) return null;
+    }
+    return parent;
+  }
+}
+
+function stripExportParens(e: ts.Expression): ts.Expression {
+  let value = e;
+  while (ts.isParenthesizedExpression(value)) value = value.expression;
+  return value;
+}
+
+/** The elements of a comma expression in evaluation order. */
+function commaElements(e: ts.Expression, out: ts.Expression[]): void {
+  const value = stripExportParens(e);
+  if (ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+    commaElements(value.left, out);
+    commaElements(value.right, out);
+    return;
+  }
+  out.push(value);
+}
+
+/** The `cond && (…)` / `cond || (…)` expression statement shape that selects a
+ * whole-export write: the short circuit's right operand is the write itself or
+ * a comma list with exactly one `module.exports = value` element among it. The
+ * statement lowering evaluates the condition once, then the right operand's
+ * elements in order when Node's short-circuit evaluation reaches them, storing
+ * the write's value in the module's export slot at the write's position.
+ * Null for every other expression (a write under `??`, a ternary, a call
+ * argument, or a short circuit with more than one whole-export write keeps
+ * its existing refusal: the statement's representation there has not been
+ * built). */
+export interface ConditionalWholeExportWrite {
+  op: "&&" | "||";
+  condition: ts.Expression;
+  /** The right operand's elements in evaluation order. */
+  elements: ts.Expression[];
+  /** The element index holding the whole-export write. */
+  writeIndex: number;
+  write: ts.BinaryExpression;
+}
+
+export function conditionalWholeExportWriteOf(
+  expr: ts.Expression,
+): ConditionalWholeExportWrite | null {
+  const e = stripExportParens(expr);
+  if (!ts.isBinaryExpression(e)) return null;
+  const operator = e.operatorToken.kind;
+  if (operator !== ts.SyntaxKind.AmpersandAmpersandToken && operator !== ts.SyntaxKind.BarBarToken)
+    return null;
+  const elements: ts.Expression[] = [];
+  commaElements(e.right, elements);
+  let writeIndex = -1;
+  let write: ts.BinaryExpression | null = null;
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i]!;
+    if (
+      ts.isBinaryExpression(element) &&
+      element.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      isModuleExportsAccess(element.left)
+    ) {
+      if (write !== null) return null;
+      write = element;
+      writeIndex = i;
+    }
+  }
+  if (write === null) return null;
+  return {
+    op: operator === ts.SyntaxKind.AmpersandAmpersandToken ? "&&" : "||",
+    condition: e.left,
+    elements,
+    writeIndex,
+    write,
+  };
 }
 
 /** Whether one run-time whole-export write's value converts to the
@@ -1629,15 +1786,23 @@ export function cjsTableExportNamesOf(
       for (const name of innerNames) add(name);
     } else {
       const lit = table.obj ?? cjsExportTargetLiteral(rhs, dep);
-      if (lit === null) return null;
-      for (const prop of lit.properties.nodes) {
-        if (ts.isSpreadAssignment(prop)) return null;
-        const nameNode = prop.name;
-        if (nameNode === undefined || ts.isComputedPropertyName(nameNode)) return null;
-        if (!(ts.isIdentifier(nameNode) || ts.isStringLiteralLike(nameNode))) return null;
-        // `__proto__: value` sets the prototype; it is not an own key.
-        if (nameNode.text === "__proto__" && !ts.isShorthandPropertyAssignment(prop)) continue;
-        add(nameNode.text);
+      if (lit === null) {
+        // esbuild's getter table (`var T = {}; __export(T, {...});
+        // module.exports = T`): the getters are the exports object's own
+        // enumerable keys, in table order.
+        const getter = cjsGetterTableOf(dep);
+        if (getter === null || getter.install !== table.expr) return null;
+        for (const name of getter.entries.keys()) add(name);
+      } else {
+        for (const prop of lit.properties.nodes) {
+          if (ts.isSpreadAssignment(prop)) return null;
+          const nameNode = prop.name;
+          if (nameNode === undefined || ts.isComputedPropertyName(nameNode)) return null;
+          if (!(ts.isIdentifier(nameNode) || ts.isStringLiteralLike(nameNode))) return null;
+          // `__proto__: value` sets the prototype; it is not an own key.
+          if (nameNode.text === "__proto__" && !ts.isShorthandPropertyAssignment(prop)) continue;
+          add(nameNode.text);
+        }
       }
     }
     for (let i = lastTable + 1; i < stmts.length; i++) {
@@ -1846,10 +2011,16 @@ export function cjsRequireSnapshotBindingsOf(
   // exports object's member at this statement — the value Node
   // destructures, undefined included.
   const partial = lowerer.program.analysis.partialCjsCycleMembers.has(dep);
+  // esbuild's getter table: every entry is a getter Node runs once at the
+  // destructuring read, so the binding snapshots the value here even when
+  // the getter returns a plain module-level binding nothing ever writes at
+  // the export property (a later reassignment of that binding must not
+  // reach the destructured copy).
+  const getterTable = lowerer.getterTableOf(dep) !== null;
   for (const element of decl.name.elements.nodes) {
     const binding = cjsNamedBindingOf(lowerer, element);
     if (binding === null) continue;
-    if (partial) {
+    if (partial || getterTable) {
       bindings.set(element, binding);
       continue;
     }
@@ -1931,7 +2102,40 @@ export function cjsExportValueByName(
     if ((ts.isFunctionDeclaration(d) || ts.isClassDeclaration(d)) && d.name !== undefined)
       if (declarationIsModuleLevel(lowerer, d)) return lowerer.lowerExpr(d.name);
   }
+  // esbuild's getter table: a getter body that is not one module-level
+  // identifier (`metaTag: () => pkgmeta.tag`) has no export symbol of its
+  // own. Node runs the getter on every read, so the value is the returned
+  // expression evaluated here, at the read site.
+  const getterValue = lowerer.getterTableOf(dep)?.entries.get(key);
+  if (getterValue !== undefined) return lowerer.lowerExpr(getterValue);
   return null;
+}
+
+/** The export symbol a member of a CommonJS require binding names when the
+ * checker's module shape omits it: esbuild's getter table defines its
+ * exports with `__export(T, { name: () => value })`, so the checker sees
+ * only `module.exports = T` (an empty object) and resolves no member.
+ * The getter's returned identifier is the module-level binding Node's
+ * getter reads — the symbol a plain `exports.name = name` export resolves
+ * to, which every member path (heritage, calls, reads) already handles.
+ * Null for other members and for getter values that are not a single
+ * identifier (those lower through cjsExportValueByName). */
+export function cjsTableMemberSymbolOf(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+): ts.Symbol | null {
+  if (access.questionDotToken !== undefined || !ts.isIdentifier(access.name)) return null;
+  const recv = access.expression;
+  if (!lowerer.cjsLocalModuleBindingOf(recv)) return null;
+  const dep = ts.isIdentifier(recv)
+    ? lowerer.cjsModuleBindingDepOf(recv)
+    : lowerer.cjsModuleRefDepOf(recv);
+  if (dep === null) return null;
+  const value = lowerer.getterTableOf(dep)?.entries.get(access.name.text);
+  if (value === undefined || !ts.isIdentifier(value)) return null;
+  const symbol = lowerer.checker.getSymbolAtLocation(value);
+  if (symbol === undefined) return null;
+  return symbol.flags & ts.SymbolFlags.Alias ? lowerer.checker.getAliasedSymbol(symbol) : symbol;
 }
 
 /** The own property names of Object.prototype: a plain CommonJS exports
@@ -2013,6 +2217,11 @@ export function cjsModuleLacksExport(
   if (cjsExportsObjectIsProxy(target)) return false;
   if (lowerer.cjsModuleExportSymbol(target, name) !== undefined) return false;
   if (lowerer.cjsInFileExportMemberGlobals.get(target)?.has(name) === true) return false;
+  // esbuild's getter table defines its entries as enumerable getters on the
+  // exports object, so `require()` answers them like plain member exports;
+  // Node's lexer does not see them (the ESM facade needs esbuild's dead
+  // `0 && (module.exports = {...})` annotation), but a require read does.
+  if (lowerer.getterTableOf(target)?.entries.has(name) === true) return false;
   return !lowerer.cjsNamespaceOf(target).names.has(name);
 }
 

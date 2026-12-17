@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/http-destroy-error-for-await.ts"
+ ],
+ "diags": []
+}

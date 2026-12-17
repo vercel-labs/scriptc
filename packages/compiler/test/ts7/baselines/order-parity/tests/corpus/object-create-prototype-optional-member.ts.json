@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/object-create-prototype-optional-member.ts"
+ ],
+ "diags": []
+}

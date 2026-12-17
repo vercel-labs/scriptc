@@ -392,7 +392,7 @@ describe("SIMD translation", () => {
     );
     const guarded = translateWasmModule(bytes, SHA, { boundsChecks: false }).text.join("\n");
     expect(guarded).toContain("store <4 x i32>");
-    expect(guarded).toContain("load <4 x i32>, ptr");
+    expect(guarded).toContain("load volatile <4 x i32>, ptr");
     // The memarg alignment is a hint: the same instruction may run unaligned.
     expect(guarded).toContain("align 1");
     expect(guarded).not.toContain("align 16");
@@ -601,7 +601,7 @@ function oneOpModule(sub: number): Uint8Array {
 
 describe("later SIMD instruction families", () => {
   test.each([
-    [1, "load <8 x i8>"], // load8x8_s
+    [1, "load volatile <8 x i8>"], // load8x8_s
     [14, "select <16 x i1>"], // i8x16.swizzle
     [98, "llvm.ctpop.v16i8"], // i8x16.popcnt
     [102, "icmp sgt <16 x i16>"], // narrow_i16x8_u clamps signed inputs
@@ -656,6 +656,33 @@ describe("later SIMD instruction families", () => {
       }
     }
     expect(failures).toEqual([]);
+  });
+
+  test("every SIMD memory instruction checks its full width in guard mode", () => {
+    const found: number[] = [];
+    const failures: string[] = [];
+    for (let sub = 0; sub < 0x100; sub++) {
+      const op = simdOp(sub);
+      if (op === undefined || op.memory === 0) continue;
+      found.push(sub);
+      const text = translateWasmModule(oneOpModule(sub), SHA, { boundsChecks: false }).text.join(
+        "\n",
+      );
+      // Guard mode has no size slot, but a SIMD access still reads the
+      // memory object's size and branches to the out-of-bounds trap.
+      const readsSize = text.includes("getelementptr inbounds i8, ptr %inst, i64 16");
+      const checks =
+        text.includes("icmp ugt i64") && text.includes("call void @scr_wasm_trap(i32 2)");
+      if (!readsSize || !checks) failures.push(`0x${sub.toString(16)}`);
+    }
+    expect(found).toHaveLength(22);
+    expect(failures).toEqual([]);
+    // A scalar access in guard mode still relies on the guard page alone.
+    const scalar = translateWasmModule(loadModule([0x02, 4]), SHA, {
+      boundsChecks: false,
+    }).text.join("\n");
+    expect(scalar).toContain("load i32, ptr");
+    expect(scalar).not.toContain("call void @scr_wasm_trap(i32 2)");
   });
 });
 

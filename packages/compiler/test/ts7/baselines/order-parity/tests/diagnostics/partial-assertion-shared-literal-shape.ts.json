@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/partial-assertion-shared-literal-shape.ts"
+ ],
+ "diags": []
+}

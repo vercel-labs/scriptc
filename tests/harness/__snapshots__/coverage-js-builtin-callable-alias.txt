@@ -1,9 +1,7 @@
 scriptc coverage tests/coverage-fixtures/js-builtin-callable-alias.js
 
   statements analyzed   3
-  compile statically    2  (66%)
+  compile statically    3  (100%)
+    in dynamic tier     1  (operate on values typed only at runtime; --explain-dynamic lists them)
 
-  runs at startup   1 site (JS statements in module top-level code, which runs when the module loads)
-      ×1  SC1090  a builtin function alias as an escaping value (call 'ext' directly)
-          at tests/coverage-fixtures/js-builtin-callable-alias.js:8:13
-          hint: this form is valid TypeScript but does not compile yet — rewrite it with a supported equivalent of the construct the message names (https://scriptc.dev/limitations lists the boundary)
+  fully static — all analyzed statements compile to native code.

@@ -116,7 +116,20 @@ show("encrypted sec1 reimport", () => {
 show("encrypted sec1 as public", () => crypto.createPublicKey({
   key: encryptedSec1, format: "pem", passphrase: "secret",
 }).equals(pair.publicKey));
-show("encrypted sec1 wrong pass", () => crypto.createPrivateKey({ key: encryptedSec1, format: "pem", passphrase: "nope" }));
+// A wrong passphrase is a decoder error whose exact OpenSSL code varies
+// between runs (ERR_OSSL_UNSUPPORTED or ERR_OSSL_ASN1_WRONG_TAG, on Node as
+// well as here), so the stable subset is compared: an Error, its name, and
+// the ERR_OSSL_ code family.
+const showWrongPass = (label, f) => {
+  try {
+    f();
+    console.log(label, "NO THROW");
+  } catch (e) {
+    console.log(label, "THROW", e instanceof Error, e.name,
+      /^ERR_OSSL_/.test(String(e.code)) ? "ERR_OSSL_*" : String(e.code));
+  }
+};
+showWrongPass("encrypted sec1 wrong pass", () => crypto.createPrivateKey({ key: encryptedSec1, format: "pem", passphrase: "nope" }));
 show("encrypted sec1 no pass", () => crypto.createPrivateKey({ key: encryptedSec1, format: "pem" }));
 const encryptedPkcs8 = pair.privateKey.export({
   format: "pem", type: "pkcs8", cipher: "aes-256-cbc", passphrase: "secret",

@@ -8,6 +8,7 @@ import {
   VOID,
   type IrExpr,
   type IrFunction,
+  type IrLocal,
   type IrModule,
   type IrStmt,
   type IrType,
@@ -19,6 +20,7 @@ import {
   UNWIND_CHAIN_MIN_VALUES,
 } from "./emitter.js";
 import { INLINE_STR_RELEASES_PER_FUNCTION } from "./shapes.js";
+import { moduleRuntimeFeatures, type RuntimeFeatures } from "../../ir/runtime-features.js";
 
 /** A pending-exception check: the inline active-cell test or a runtime call. */
 const PENDING_CHECK = /@scr_exc_(?:active|pending)\b/;
@@ -262,6 +264,56 @@ test("a statement's throw sites share the releases of the values it holds", () =
   expect(growth).toBeLessThan(3 * (stringReleases(medium!) - stringReleases(small!)));
 });
 
+/** `n` owned string bindings, each followed by a may-throw call: every call
+ * site sees one more live binding than the previous site, the shape of a
+ * factory that declares a binding between two concatenations. */
+function wideModule(n: number): IrModule {
+  const module = moduleFor([]);
+  const work = module.functions[1]!;
+  const locals: IrLocal[] = [];
+  const body: IrStmt[] = [];
+  for (let i = 0; i < n; i++) {
+    locals.push({ id: `w${i}`, name: `w${i}`, type: STRING, mutable: true });
+    const owned: IrExpr = {
+      kind: "strConcat",
+      left: literal("x"),
+      right: literal("y"),
+      type: STRING,
+      loc,
+    };
+    body.push({ kind: "varDecl", localId: `w${i}`, init: owned, loc });
+    body.push(call());
+  }
+  work.locals = [...work.locals, ...locals];
+  // The param rebinds moduleFor appends stay: they make the parameters owned.
+  work.body = [...body, ...work.body];
+  return module;
+}
+
+test("throw sites with many live bindings release from a shared chain", () => {
+  // Few live bindings keep one cleanup block per site.
+  const few = workBody(emitLlvmModule(wideModule(8)));
+  expect(few).not.toMatch(/^exc\.release\d+:$/m);
+  const releases = (n: number) => stringReleases(workBody(emitLlvmModule(wideModule(n))));
+  // Each site adds one binding and continues into the previous site's
+  // releases: the calls grow with the bindings, not with their square.
+  const small = releases(100);
+  const medium = releases(200);
+  const large = releases(400);
+  expect(medium - small).toBeGreaterThan(0);
+  expect(large - medium).toBeLessThan(2.5 * (medium - small));
+  // Whichever statement values each site also holds add a few per site; the
+  // bindings alone would be one per site. The old emission wrote the whole
+  // live list at every site: quadratic, about 20,000 calls at 200 bindings.
+  expect(large).toBeLessThan(6 * 400);
+  // The chain keeps every release in its own block with the no-merge mark.
+  const blocks = [
+    ...workBody(emitLlvmModule(wideModule(200))).matchAll(/^exc\.release\d+:\n((?:  [^\n]*\n)+)/gm),
+  ];
+  expect(blocks.length).toBeGreaterThan(0);
+  for (const block of blocks) expect(block[1]!).toMatch(/br label %exc\.(?:release|cleanup)\d+\n$/);
+});
+
 test("detached exit defines the runtime opt-in symbol only when requested", () => {
   const module = moduleFor([call()]);
   const plain = emitLlvmModule(module);
@@ -301,8 +353,17 @@ test("native functions get unwind tables and wasm32-wasi functions do not", () =
   expect(emitLlvmModule(module)).toMatch(/^attributes #0 = \{ sanitize_address uwtable \}$/m);
   const wasi = emitLlvmModule(module, { wasi: true, pointerBits: 32, sanitizeAttributes: false });
   expect(wasi).not.toContain("uwtable");
-  // A group needs an attribute: an ignored string attribute stands in.
-  expect(wasi).toMatch(/^attributes #0 = \{ "scriptc-function" \}$/m);
+  // A group needs an attribute: the module's SIMD128 target feature, which a
+  // WASI build carries by default, stands in.
+  expect(wasi).toMatch(/^attributes #0 = \{ "target-features"="\+simd128" \}$/m);
+  // Without the feature an ignored string attribute stands in.
+  const plain = emitLlvmModule(module, {
+    wasi: true,
+    pointerBits: 32,
+    sanitizeAttributes: false,
+    wasmSimd: false,
+  });
+  expect(plain).toMatch(/^attributes #0 = \{ "scriptc-function" \}$/m);
 });
 
 test("inline RC inlines every fast path at speed and keeps box releases as calls in release", () => {
@@ -901,4 +962,90 @@ test("synchronous bodies load the active exception cell once for all pending che
   const looped = body(emitLlvmModule({ ...moduleFor([spin]), workers: true }, elf), "sc_f_work");
   expect(looped.match(/= load atomic i32, ptr @scr_exc_flag monotonic/g)).toHaveLength(1);
   expect(looped).not.toContain("unordered");
+});
+
+test("console.trace tests the pending exception after its write; console.log does not", () => {
+  // console.trace formats an Error stack, and a program's own
+  // Error.prepareStackTrace refuses that format with the named Error, so the
+  // intrinsic leaves an exception pending and the emitter unwinds on it
+  // right after the call (may-throw.ts seeds the same intrinsic).
+  const intrinsic = (name: "console.log" | "console.trace", fnName: string): IrFunction => ({
+    name: fnName,
+    params: [],
+    returnType: VOID,
+    locals: [],
+    body: [{ kind: "exprStmt", expr: { kind: "intrinsic", name, args: [], type: VOID, loc }, loc }],
+    loc,
+  });
+  const base = moduleFor([]);
+  const llvm = emitLlvmModule({
+    ...base,
+    functions: [
+      ...base.functions,
+      intrinsic("console.trace", "traces"),
+      intrinsic("console.log", "logs"),
+    ],
+  });
+  const bodyOf = (name: string): string => {
+    const lines = llvm.split("\n");
+    const start = lines.findIndex((line) => line.endsWith(`{ ; ${name}`));
+    expect(start).toBeGreaterThanOrEqual(0);
+    return lines.slice(start, lines.indexOf("}", start)).join("\n");
+  };
+  expect(bodyOf("traces")).toContain("call void @scr_console_trace");
+  expect(bodyOf("traces")).toMatch(PENDING_CHECK);
+  expect(bodyOf("logs")).toContain("call void @scr_console_log");
+  expect(bodyOf("logs")).not.toMatch(PENDING_CHECK);
+});
+
+test("workerThreads decides the program's own storage, not the runtime units", () => {
+  // A function used as a value and a module variable are program storage.
+  const value: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "closure",
+      fnName: "work",
+      captures: [],
+      type: { kind: "func", params: [], ret: VOID },
+      loc,
+    },
+    loc,
+  };
+  const mod = moduleFor([value]);
+  const withGlobal: IrModule = {
+    ...mod,
+    // A declared function has no captures, so a value of it is the interned
+    // closure global.
+    functions: mod.functions.map(({ captures: _captures, ...fn }) => fn),
+    globals: [{ id: "%g.main.count", name: "count", type: F64, mutable: true }],
+  };
+  const options = { targetTriple: "x86_64-unknown-linux-gnu" };
+
+  // MessageChannel only: the worker-mode runtime units are linked, but
+  // compiled code runs on one thread, so its storage stays ordinary.
+  const units = emitLlvmModule({ ...withGlobal, workers: true, workerThreads: false }, options);
+  expect(units).toMatch(/@sc_fc_work = internal global %ScrClosure/);
+  expect(units).toMatch(/@sc_g_main_count = internal global double/);
+
+  // A Worker can run compiled code on another thread: the same storage is
+  // thread-local, and so is the runtime's (its units are worker-mode).
+  const threaded = emitLlvmModule({ ...withGlobal, workers: true, workerThreads: true }, options);
+  // ELF executables use the local-exec TLS model.
+  expect(threaded).toMatch(
+    /@sc_fc_work = internal thread_local(?:\(localexec\))? global %ScrClosure/,
+  );
+  expect(threaded).toMatch(
+    /@sc_g_main_count = internal thread_local(?:\(localexec\))? global double/,
+  );
+  const errorVts = /@scr_error_vts = external thread_local(?:\(localexec\))? global/;
+  expect(units).toMatch(errorVts);
+  expect(threaded).toMatch(errorVts);
+});
+
+test("emission reports the module's runtime features it computed", () => {
+  const mod = moduleFor([call()]);
+  const out: { runtimeFeatures?: RuntimeFeatures } = {};
+  emitLlvmModuleSource(mod, { runtimeFeaturesOut: out });
+  expect(out.runtimeFeatures).toBeDefined();
+  expect(out.runtimeFeatures).toEqual(moduleRuntimeFeatures(mod));
 });

@@ -1,4 +1,5 @@
 #include "scr_message.h"
+#include "scr_bytes.h"
 #include "scr_mailbox.h"
 
 #include <stdatomic.h>
@@ -558,14 +559,31 @@ static size_t scr_message_value(ScrMessageEncoder *encoder, const ScrDyn *input)
   }
   const ScrMessageWrapperOps *wrapper_ops =
       atomic_load_explicit(&scr_message_wrapper_ops, memory_order_relaxed);
-  if (wrapper_ops && wrapper_ops->is_wrapper(value)) {
-    /* Its [[PrimitiveValue]] rides an internal slot the message format does
-     * not carry; encoding the object would send a silently empty one. */
-    static const char message[] =
-        "carrying a primitive wrapper object (new String/Number/Boolean or Object(primitive)) "
-        "through a message is not supported yet";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-    return SIZE_MAX;
+  if (wrapper_ops && wrapper_ops->primitive) {
+    ScrDyn *primitive = NULL;
+    if (wrapper_ops->primitive(value, &primitive)) {
+      if (!primitive) return SIZE_MAX;
+      node->kind = SCR_MESSAGE_WRAPPER;
+      node->element = (unsigned char)primitive->kind;
+      if (primitive->kind == SCR_DYN_STR) {
+        encoder->visits[id].text = scr_str_retain(primitive->v.str);
+        node->v.text.length = primitive->v.str->len;
+        scr_message_text(encoder, node->v.text.length);
+      } else if (primitive->kind == SCR_DYN_BIGINT) {
+        ScrStr *text = scr_bigint_to_string(primitive->v.bigint, 10);
+        if (!text) {
+          scr_dyn_release(primitive);
+          return SIZE_MAX;
+        }
+        encoder->visits[id].text = text;
+        node->v.text.length = text->len;
+        scr_message_text(encoder, node->v.text.length);
+      } else {
+        node->v.number = primitive->kind == SCR_DYN_NUM ? primitive->v.num : primitive->v.b;
+      }
+      scr_dyn_release(primitive);
+      return id;
+    }
   }
   switch (value->kind) {
   case SCR_DYN_UNDEF: node->kind = SCR_MESSAGE_UNDEFINED; break;
@@ -848,19 +866,44 @@ ScrMessage *scr_message_encode_transfer(const ScrDyn *value, const ScrDyn *trans
     int side = 0;
     ScrChannel *channel = item && item->kind == SCR_DYN_HANDLE && scr_message_port_ops
         ? scr_message_port_ops->channel_of(item, &side) : NULL;
-    if (!channel) {
-      static const char text[] = "Transfer lists with values other than MessagePorts are not supported yet";
-      ScrStr *m = scr_str_new(text, sizeof text - 1);
-      scr_throw_lowering_fence(m);
-      scr_str_release(m);
-      return NULL;
+    if (channel) {
+      scr_message_port_ops->release(channel);
+      continue;
     }
-    scr_message_port_ops->release(channel);
+#ifdef SCR_JS_OBJECT_MODEL
+    /* A listed ArrayBuffer is detached once the message is packed; a
+     * program that linked no buffer unit keeps the refusal. */
+    if (item && scr_array_buffer_is(item) && !scr_shared_array_buffer_is(item) && scr_js_buffer_ops &&
+        scr_js_buffer_ops->transfer)
+      continue;
+#endif
+    static const char text[] = "Transfer lists with values other than MessagePorts are not supported yet";
+    ScrStr *m = scr_str_new(text, sizeof text - 1);
+    scr_throw_lowering_fence(m);
+    scr_str_release(m);
+    return NULL;
   }
   ScrMessage *message = scr_message_encode_with(value, transfer);
   if (!message) return NULL;
   /* the listed ports now belong to the message */
   for (size_t i = 0; i < transfer->v.arr.len; i++) scr_message_port_ops->detach(transfer->v.arr.items[i]);
+#ifdef SCR_JS_OBJECT_MODEL
+  /* The bytes are in the message: a listed buffer detaches now, and every
+   * view over it follows, as Node's transfer does. The moved copy the
+   * transfer hands back is dropped. */
+  const ScrJsBufferOps *buffer_ops = scr_js_buffer_ops;
+  if (buffer_ops && buffer_ops->transfer) {
+    for (size_t i = 0; i < transfer->v.arr.len; i++) {
+      const ScrDyn *item = transfer->v.arr.items[i];
+      if (!item || !scr_array_buffer_is(item)) continue;
+      /* A borrowed mapping (a WebAssembly.Memory buffer) has no allocation
+       * of ours to hand over or free. */
+      if (((const ScrBytes *)item->v.handle.ptr)->external) continue;
+      ScrDyn *moved = buffer_ops->transfer((ScrBytes *)item->v.handle.ptr, false, 0, false);
+      scr_dyn_release(moved);
+    }
+  }
+#endif
   return message;
 }
 
@@ -918,7 +961,9 @@ static ScrMessage *scr_message_pack(ScrMessageEncoder *encoder) {
     node->properties = slots + first;
     first += node->count;
     node->count = 0;
-    if (node->kind == SCR_MESSAGE_STRING || node->kind == SCR_MESSAGE_BIGINT) {
+    if (node->kind == SCR_MESSAGE_STRING || node->kind == SCR_MESSAGE_BIGINT ||
+        (node->kind == SCR_MESSAGE_WRAPPER &&
+         (node->element == SCR_DYN_STR || node->element == SCR_DYN_BIGINT))) {
       memcpy(text, encoder->visits[i].text->data, node->v.text.length);
       text[node->v.text.length] = 0;
       node->v.text.data = text;
@@ -1083,6 +1128,31 @@ ScrDyn *scr_message_decode(const ScrMessage *message) {
         if (integer) { values[i] = scr_dyn_new_bigint(integer); scr_bigint_release(integer); }
       }
       scr_str_release(text);
+      break;
+    }
+    case SCR_MESSAGE_WRAPPER: {
+      ScrDyn *primitive = NULL;
+      if (node->element == SCR_DYN_STR || node->element == SCR_DYN_BIGINT) {
+        ScrStr *text = scr_str_new(node->v.text.data, node->v.text.length);
+        if (node->element == SCR_DYN_STR) primitive = scr_dyn_new_str(text);
+        else {
+          ScrBigInt *integer = scr_bigint_parse(text);
+          if (integer) {
+            primitive = scr_dyn_new_bigint(integer);
+            scr_bigint_release(integer);
+          }
+        }
+        scr_str_release(text);
+      } else if (node->element == SCR_DYN_NUM) {
+        primitive = scr_dyn_new_num(node->v.number);
+      } else {
+        primitive = scr_dyn_new_bool(node->v.number != 0);
+      }
+      const ScrMessageWrapperOps *wrapper_ops =
+          atomic_load_explicit(&scr_message_wrapper_ops, memory_order_relaxed);
+      if (!wrapper_ops) scr_trap("scriptc: message carries a primitive wrapper but no wrapper unit\n");
+      if (primitive) values[i] = wrapper_ops->box(primitive);
+      scr_dyn_release(primitive);
       break;
     }
     case SCR_MESSAGE_ARRAY:

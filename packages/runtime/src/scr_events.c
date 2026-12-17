@@ -10,6 +10,7 @@
  * zero bytes and keep their exact historical link line. */
 #define _XOPEN_SOURCE 700
 #include "scr_runtime.h"
+#include "scr_stdin_console_input_private.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -85,6 +86,17 @@ void scr_events_set_island_emit(void (*fn)(uint32_t, uint32_t, ScrStr *, int)) {
   scr_island_emit = fn;
 }
 
+/* A `once` registration's wrapper state, shared by the registration and
+ * every dispatch snapshot that copied it, so it outlives a removal in the
+ * middle of a dispatch. `fired` is Node's once-wrapper flag: a snapshot
+ * still calls an entry another listener removed before its turn, and an
+ * entry a nested emit already fired makes the outer snapshot's call a
+ * no-op. */
+typedef struct {
+  size_t refs;
+  bool fired;
+} ScrSigOnce;
+
 typedef struct {
   ScrDyn *cb; /* owned; checked callable */
   ScrStr *name; /* aliases of one signum remain distinct event names */
@@ -93,7 +105,12 @@ typedef struct {
   /* Nonzero: a listener island code added (its cb is undefined); the
    * delivery calls it through the bridge at this position. */
   uint32_t island;
+  ScrSigOnce *onceState; /* NULL unless `once` */
 } ScrSigListener;
+
+static void scr_sig_once_release(ScrSigOnce *state) {
+  if (state != NULL && --state->refs == 0) free(state);
+}
 
 typedef struct ScrSigReg {
   int sig;
@@ -150,6 +167,7 @@ static void scr_sig_cleanup(void) {
     for (size_t i = 0; i < reg->n; i++) {
       scr_dyn_release(reg->ls[i].cb);
       scr_str_release(reg->ls[i].name);
+      scr_sig_once_release(reg->ls[i].onceState);
     }
     reg->n = 0;
     scr_sig_reg_drop(reg);
@@ -247,7 +265,14 @@ void scr_signal_on(ScrStr *name, ScrDyn *cb, bool once) {
     reg->ls = realloc(reg->ls, reg->cap * sizeof *reg->ls);
     if (!reg->ls) scr_events_oom();
   }
-  reg->ls[reg->n++] = (ScrSigListener){scr_dyn_retain(cb), scr_str_retain(name), once, ++scr_sig_id, 0};
+  ScrSigOnce *onceState = NULL;
+  if (once) {
+    onceState = calloc(1, sizeof *onceState);
+    if (!onceState) scr_events_oom();
+    onceState->refs = 1;
+  }
+  reg->ls[reg->n++] =
+      (ScrSigListener){scr_dyn_retain(cb), scr_str_retain(name), once, ++scr_sig_id, 0, onceState};
 #endif
 }
 
@@ -297,6 +322,7 @@ static void scr_sig_reg_drop(ScrSigReg *reg) {
 static void scr_sig_remove(ScrSigReg *reg, size_t i) {
   scr_dyn_release(reg->ls[i].cb);
   scr_str_release(reg->ls[i].name);
+  scr_sig_once_release(reg->ls[i].onceState);
   memmove(reg->ls + i, reg->ls + i + 1, (reg->n - i - 1) * sizeof *reg->ls);
   if (--reg->n == 0) scr_sig_reg_drop(reg);
 }
@@ -317,6 +343,86 @@ void scr_signal_off(ScrStr *name, ScrDyn *cb) {
       return;
     }
   }
+}
+
+/* process.emit('<signal>'): dispatch the signal's registered listeners
+ * synchronously, in registration order, as EventEmitter's emit does. A
+ * `once` listener leaves the registry before it runs. Answers whether any
+ * listener existed; the default disposition never runs here (Node's emit
+ * delivers the event, not the OS signal). */
+bool scr_process_emit_signal(ScrStr *name) {
+  if (name == NULL) return false;
+  // Node's process listeners belong to the thread's own process object.
+  // scriptc models the main thread's registry, so a worker's manual emit
+  // answers false rather than reading (and racing) the main thread's list.
+  if (!scr_context_is_main()) return false;
+  int sig = scr_signal_from_name(name);
+  if (sig < 0) sig = 0;
+  ScrSigReg *reg = scr_sig_regs;
+  while (reg && reg->sig != sig) reg = reg->next;
+  if (!reg || reg->n == 0) return false;
+  // Only the emitted NAME's listeners run: several names share one signal
+  // number (SIGABRT and SIGIOT, and every unknown SIG* name in the
+  // unwatched slot), and Node keys listeners by the event name, so an emit
+  // leaves the other names' listeners untouched.
+  size_t n = 0;
+  ScrSigListener *snap = calloc(reg->n, sizeof *snap);
+  if (!snap) scr_events_oom();
+  for (size_t i = 0; i < reg->n; i++) {
+    if (!scr_str_eq(reg->ls[i].name, name)) continue;
+    snap[n] = reg->ls[i];
+    scr_dyn_retain(snap[n].cb);
+    scr_str_retain(snap[n].name);
+    if (snap[n].onceState != NULL) snap[n].onceState->refs++;
+    n++;
+  }
+  if (n == 0) {
+    free(snap);
+    return false;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (!scr_exc_pending()) {
+      // Node's once wrapper carries a `fired` flag, not a presence test: a
+      // snapshot still calls an entry another listener removed before its
+      // turn, and an entry a nested emit already fired is a no-op.
+      bool fired = snap[i].once && snap[i].onceState != NULL && snap[i].onceState->fired;
+      if (snap[i].once && !fired) {
+        // The wrapper drops its registration before it runs; a listener
+        // that removed this one already took it out.
+        bool found = false;
+        for (ScrSigReg *r = scr_sig_regs; r; r = r->next) {
+          for (size_t j = 0; j < r->n; j++) {
+            if (r->ls[j].id == snap[i].id) {
+              scr_sig_remove(r, j);
+              found = true;
+              break;
+            }
+          }
+          if (found) break;
+        }
+        if (snap[i].onceState != NULL) snap[i].onceState->fired = true;
+      }
+      if (fired) {
+        scr_dyn_release(snap[i].cb);
+        scr_str_release(snap[i].name);
+        scr_sig_once_release(snap[i].onceState);
+        continue;
+      }
+      if (snap[i].island != 0 && scr_island_emit != NULL) {
+        // Node calls a signal listener with no arguments, and an emit
+        // passes none (a listener's declared parameters read undefined).
+        scr_island_emit(SCR_EVENTS_ISLAND_SIGNAL_EMIT, snap[i].island, snap[i].name, 0);
+      } else {
+        ScrDyn *result = scr_dyn_call(snap[i].cb, NULL, 0, "listener");
+        scr_dyn_release(result);
+      }
+    }
+    scr_dyn_release(snap[i].cb);
+    scr_str_release(snap[i].name);
+    scr_sig_once_release(snap[i].onceState);
+  }
+  free(snap);
+  return true;
 }
 
 /* Island code's signal listeners (scr_node_island.c forwards Node's
@@ -359,7 +465,8 @@ void scr_signal_on_island(ScrStr *name, uint32_t island) {
     if (!reg->ls) scr_events_oom();
   }
   reg->ls[reg->n++] =
-      (ScrSigListener){scr_dyn_retain(scr_dyn_undefined()), scr_str_retain(name), false, ++scr_sig_id, island};
+      (ScrSigListener){scr_dyn_retain(scr_dyn_undefined()), scr_str_retain(name), false, ++scr_sig_id,
+                       island, NULL};
 #endif
 }
 
@@ -391,14 +498,21 @@ static void scr_signals_drain(void) {
       snap[n] = reg->ls[i];
       scr_dyn_retain(snap[n].cb);
       scr_str_retain(snap[n].name);
+      if (snap[n].onceState != NULL) snap[n].onceState->refs++;
       n++;
     }
   }
   for (size_t i = 0; i < n; i++) {
     if (!scr_exc_pending()) {
-      if (snap[i].once) {
+      // Node's once wrapper carries a `fired` flag, not a presence test: a
+      // snapshot still calls an entry another listener removed before its
+      // turn, and an entry a nested emit already fired is a no-op.
+      bool fired = snap[i].once && snap[i].onceState != NULL && snap[i].onceState->fired;
+      if (snap[i].once && !fired) {
+        // The wrapper drops its registration before it runs; a listener
+        // that removed this one already took it out.
+        bool found = false;
         for (ScrSigReg *reg = scr_sig_regs; reg; reg = reg->next) {
-          bool found = false;
           for (size_t j = 0; j < reg->n; j++) {
             if (reg->ls[j].id == snap[i].id) {
               scr_sig_remove(reg, j);
@@ -408,8 +522,17 @@ static void scr_signals_drain(void) {
           }
           if (found) break;
         }
+        if (snap[i].onceState != NULL) snap[i].onceState->fired = true;
+      }
+      if (fired) {
+        scr_dyn_release(snap[i].cb);
+        scr_str_release(snap[i].name);
+        scr_sig_once_release(snap[i].onceState);
+        continue;
       }
       if (snap[i].island != 0 && scr_island_emit != NULL) {
+        // A real delivery carries the signal's name and number, matching
+        // the native adapter below.
         scr_island_emit(SCR_EVENTS_ISLAND_SIGNAL, snap[i].island, snap[i].name,
                         scr_signal_from_name(snap[i].name));
       } else {
@@ -422,6 +545,7 @@ static void scr_signals_drain(void) {
     }
     scr_dyn_release(snap[i].cb);
     scr_str_release(snap[i].name);
+    scr_sig_once_release(snap[i].onceState);
   }
   free(snap);
 }
@@ -485,7 +609,11 @@ static SCR_TL bool scr_stdin_paused = false;
  * awake for other work, exactly Node's unref'd socket. ref() restores the
  * default. */
 static SCR_TL bool scr_stdin_refed = true;
-static SCR_TL bool scr_stdin_resumed = false;
+/* Flowing mode: a 'data' listener or resume(2) starts it, and pause() stops
+ * it. Removing the last 'data' listener does not stop it (Node), so the
+ * remaining input is discarded rather than left in the pipe and 'end' still
+ * fires. */
+static SCR_TL bool scr_stdin_flowing = false;
 static SCR_TL bool scr_stdin_read_eof = false;
 /* Input held for read() and later consumers, as Node's BufferList: the
  * chunks in arrival order and their total length, so an arrival appends
@@ -552,6 +680,10 @@ static ScrBytes *scr_stdin_take(size_t n) {
       }
     }
   }
+  /* Node's stdin yields Buffers: read() and a for-await iteration get the
+   * same Buffer brand a 'data' chunk carries, which string conversion uses
+   * to decode UTF-8 instead of joining the elements. */
+  out->is_buffer = true;
   memmove(scr_stdin_held, scr_stdin_held + used, (scr_stdin_nheld - used) * sizeof *scr_stdin_held);
   scr_stdin_nheld -= used;
   scr_stdin_buffered -= n;
@@ -591,6 +723,9 @@ static void scr_stdin_add_data(ScrClosure *cb /*moves*/, void (*fn)(ScrClosure *
   scr_stdin_data[scr_stdin_ndata].kind = kind;
   scr_stdin_data[scr_stdin_ndata].once = once;
   scr_stdin_ndata++;
+  /* A data listener starts flowing; a later off() does not pause it. A
+   * listener added to an already-paused stream stays paused, as in Node. */
+  if (!scr_stdin_paused) scr_stdin_flowing = true;
 }
 
 void scr_stdin_on_data(ScrClosure *cb /*moves*/, void (*fn)(ScrClosure *, ScrBytes *),
@@ -601,6 +736,11 @@ void scr_stdin_on_data(ScrClosure *cb /*moves*/, void (*fn)(ScrClosure *, ScrByt
 void scr_stdin_on_data_str(ScrClosure *cb /*moves*/, void (*fn)(ScrClosure *, ScrStr *),
                             bool once) {
   scr_stdin_add_data(cb, NULL, fn, SCR_STDIN_DATA_STRING, once);
+}
+
+void scr_stdin_on_data_dyn(ScrClosure *cb /*moves*/, void (*fn)(ScrClosure *, ScrBytes *),
+                           void (*str_fn)(ScrClosure *, ScrStr *), bool once) {
+  scr_stdin_add_data(cb, fn, str_fn, SCR_STDIN_DATA_DYN, once);
 }
 
 static void scr_stdin_encoding_teardown(void) {
@@ -750,7 +890,7 @@ static bool scr_stdin_watching(void) {
    * while a read wants more than is held (the 64 KiB mark, or a larger
    * read(size)), and stops until something drains it. */
   if (scr_stdin_nreadable) return !scr_stdin_read_eof && scr_stdin_read_demand > scr_stdin_buffered;
-  return (!scr_stdin_paused && (scr_stdin_ndata > 0 || scr_stdin_resumed)) ||
+  return (!scr_stdin_paused && (scr_stdin_ndata > 0 || scr_stdin_flowing)) ||
          scr_stdin_waiter != NULL ||
          (!scr_stdin_read_eof && scr_stdin_read_demand > scr_stdin_buffered);
 }
@@ -830,16 +970,16 @@ static void scr_stdin_finish(bool fire_end) {
 /* process.stdin.pause()/resume(): Node's flowing flag. While paused,
  * arrived input buffers for read() and the 'readable' event instead of
  * reaching 'data' listeners; resume() delivers buffered input to them
- * again (`resumed` also feeds a flowing stream with no listener, as
- * Node's resume() discards it). */
+ * again (`flowing` also reads a stream with no listener and discards the
+ * chunks, as Node does). */
 void scr_stdin_pause(void) {
   scr_stdin_paused = true;
-  scr_stdin_resumed = false;
+  scr_stdin_flowing = false;
 }
 
 void scr_stdin_resume(void) {
   scr_stdin_paused = false;
-  scr_stdin_resumed = true;
+  scr_stdin_flowing = true;
 }
 
 /* process.stdin.ref()/unref(): Node's handle refcount. unref() means a
@@ -897,7 +1037,7 @@ static void scr_stdin_deliver(ScrBytes *chunk);
 /* A chunk that arrived (moves): delivered, or buffered while paused or
  * without a consumer. */
 static void scr_stdin_arrived(ScrBytes *chunk) {
-  if (scr_stdin_paused || scr_stdin_nreadable || (!scr_stdin_ndata && !scr_stdin_resumed && !scr_stdin_waiter)) {
+  if (scr_stdin_paused || scr_stdin_nreadable || (!scr_stdin_ndata && !scr_stdin_flowing && !scr_stdin_waiter)) {
     if (scr_stdin_nreadable && scr_stdin_readable_need) scr_stdin_queue_readable();
     scr_stdin_hold(chunk);
     return;
@@ -906,13 +1046,127 @@ static void scr_stdin_arrived(ScrBytes *chunk) {
   scr_bytes_release(chunk);
 }
 
+#ifdef _WIN32
+/* scr_stdin_console_input_private.h carries the virtual-key codes and
+ * control-key bits so the translation can be checked on any host; the
+ * SDK's names must agree. */
+#define SCR_STDIN_VK_SAME(name) \
+  _Static_assert(SCR_STDIN_VK_##name == VK_##name, "SCR_STDIN_VK_" #name " value")
+SCR_STDIN_VK_SAME(CLEAR);
+SCR_STDIN_VK_SAME(MENU);
+SCR_STDIN_VK_SAME(PRIOR);
+SCR_STDIN_VK_SAME(NEXT);
+SCR_STDIN_VK_SAME(END);
+SCR_STDIN_VK_SAME(HOME);
+SCR_STDIN_VK_SAME(LEFT);
+SCR_STDIN_VK_SAME(UP);
+SCR_STDIN_VK_SAME(RIGHT);
+SCR_STDIN_VK_SAME(DOWN);
+SCR_STDIN_VK_SAME(INSERT);
+SCR_STDIN_VK_SAME(DELETE);
+SCR_STDIN_VK_SAME(NUMPAD0);
+SCR_STDIN_VK_SAME(NUMPAD1);
+SCR_STDIN_VK_SAME(NUMPAD2);
+SCR_STDIN_VK_SAME(NUMPAD3);
+SCR_STDIN_VK_SAME(NUMPAD4);
+SCR_STDIN_VK_SAME(NUMPAD5);
+SCR_STDIN_VK_SAME(NUMPAD6);
+SCR_STDIN_VK_SAME(NUMPAD7);
+SCR_STDIN_VK_SAME(NUMPAD8);
+SCR_STDIN_VK_SAME(NUMPAD9);
+SCR_STDIN_VK_SAME(DECIMAL);
+SCR_STDIN_VK_SAME(F1);
+SCR_STDIN_VK_SAME(F2);
+SCR_STDIN_VK_SAME(F3);
+SCR_STDIN_VK_SAME(F4);
+SCR_STDIN_VK_SAME(F5);
+SCR_STDIN_VK_SAME(F6);
+SCR_STDIN_VK_SAME(F7);
+SCR_STDIN_VK_SAME(F8);
+SCR_STDIN_VK_SAME(F9);
+SCR_STDIN_VK_SAME(F10);
+SCR_STDIN_VK_SAME(F11);
+SCR_STDIN_VK_SAME(F12);
+#undef SCR_STDIN_VK_SAME
+#define SCR_STDIN_STATE_SAME(name) \
+  _Static_assert(SCR_STDIN_##name == name, "SCR_STDIN_" #name " value")
+SCR_STDIN_STATE_SAME(RIGHT_ALT_PRESSED);
+SCR_STDIN_STATE_SAME(LEFT_ALT_PRESSED);
+SCR_STDIN_STATE_SAME(RIGHT_CTRL_PRESSED);
+SCR_STDIN_STATE_SAME(LEFT_CTRL_PRESSED);
+SCR_STDIN_STATE_SAME(SHIFT_PRESSED);
+SCR_STDIN_STATE_SAME(ENHANCED_KEY);
+#undef SCR_STDIN_STATE_SAME
+#define SCR_STDIN_EVENT_SAME(name) \
+  _Static_assert(SCR_STDIN_##name == name, "SCR_STDIN_" #name " value")
+SCR_STDIN_EVENT_SAME(KEY_EVENT);
+SCR_STDIN_EVENT_SAME(MOUSE_EVENT);
+SCR_STDIN_EVENT_SAME(WINDOW_BUFFER_SIZE_EVENT);
+SCR_STDIN_EVENT_SAME(MENU_EVENT);
+SCR_STDIN_EVENT_SAME(FOCUS_EVENT);
+#undef SCR_STDIN_EVENT_SAME
+
+static ScrStdinConsoleInput scr_stdin_console_input;
+
+typedef struct {
+  char *data;
+  size_t len;
+  size_t cap;
+} ScrStdinConsoleBytes;
+
+static void scr_stdin_console_emit(void *ctx, const char *bytes, size_t len) {
+  ScrStdinConsoleBytes *out = ctx;
+  if (len == 0) return;
+  if (out->len + len > out->cap) {
+    size_t cap = out->cap == 0 ? 256 : out->cap;
+    while (cap < out->len + len) cap *= 2;
+    char *grown = realloc(out->data, cap);
+    if (grown == NULL) scr_events_oom();
+    out->data = grown;
+    out->cap = cap;
+  }
+  memcpy(out->data + out->len, bytes, len);
+  out->len += len;
+}
+
+/* One capped pass over a console's pending INPUT_RECORDs: the records that
+ * carry no character are dropped here, so the console's readiness signal
+ * cannot lead a read(2) into blocking until the next keypress. Answers
+ * false when the handle is not a console. */
+static bool scr_stdin_console_service(HANDLE h) {
+  DWORD avail = 0;
+  if (!GetNumberOfConsoleInputEvents(h, &avail)) return false;
+  if (avail == 0) return true;
+  DWORD want = avail < 64 ? avail : 64;
+  INPUT_RECORD records[64];
+  DWORD got = 0;
+  if (!ReadConsoleInputW(h, records, want, &got)) return false;
+  if (got == 0) return true;
+  ScrStdinConsoleBytes out = {NULL, 0, 0};
+  for (DWORD i = 0; i < got; i++) {
+    if (!scr_stdin_console_is_key_event(records[i].EventType)) continue;
+    const KEY_EVENT_RECORD *key = &records[i].Event.KeyEvent;
+    ScrStdinConsoleKey k = {key->bKeyDown != 0, key->wVirtualKeyCode, key->uChar.UnicodeChar,
+                            key->dwControlKeyState, key->wRepeatCount};
+    scr_stdin_console_key(&scr_stdin_console_input, &k, scr_stdin_console_emit, &out);
+  }
+  if (out.len > 0) {
+    ScrBytes *chunk = scr_bytes_new(SCR_BYTES_U8, (double)out.len);
+    memcpy(chunk->data, out.data, out.len);
+    scr_stdin_arrived(chunk);
+  }
+  free(out.data);
+  return true;
+}
+#endif
+
 static void scr_stdin_service(void) {
   if (!scr_stdin_watching()) return;
   /* Buffered input goes to a consumer: 'data' listeners, a resumed
    * stream, or a parked for-await read. After the last 'readable' listener
    * it stays buffered until one arrives, as in Node. */
   if (!scr_stdin_paused && !scr_stdin_nreadable && scr_stdin_buffered &&
-      (scr_stdin_ndata > 0 || scr_stdin_resumed || scr_stdin_waiter != NULL)) {
+      (scr_stdin_ndata > 0 || scr_stdin_flowing || scr_stdin_waiter != NULL)) {
     ScrBytes *chunk = scr_stdin_take(scr_stdin_buffered);
     scr_stdin_deliver(chunk);
     scr_bytes_release(chunk);
@@ -935,8 +1189,9 @@ static void scr_stdin_service(void) {
   /* The poll(2)-probe's win32 spelling, by handle type: a PIPE (the
    * harness/ssh shape) answers PeekNamedPipe — bytes available, or a
    * FALSE return once the writer closed (broken pipe), where read(2)
-   * below delivers the EOF; a CONSOLE answers a zero-timeout wait on the
-   * input handle (cooked mode — a read may still block until Enter, the
+   * below delivers the EOF; a CONSOLE in raw mode is served from its
+   * INPUT_RECORDs above; a cooked console answers a zero-timeout wait on
+   * the input handle (a read there may still block until Enter, the
    * interactive line-buffering Node's cooked stdin shows too); disk
    * files are always readable. A missing handle falls through to read,
    * whose 0/-1 ends the stream. */
@@ -947,6 +1202,12 @@ static void scr_stdin_service(void) {
       DWORD avail = 0;
       if (PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL) && avail == 0) return;
     } else if (type == FILE_TYPE_CHAR) {
+      /* Raw console input arrives as INPUT_RECORDs: key-up, focus, mouse
+       * and window-size records signal the handle without producing bytes,
+       * so they are dropped there instead of waking a read(2) that then
+       * blocks until the next keypress. Cooked console input keeps the
+       * line-buffered read below. */
+      if (scr_process_stdin_raw() && scr_stdin_console_service(h)) return;
       if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0) return;
     }
   }
@@ -957,7 +1218,15 @@ static void scr_stdin_service(void) {
 #else
   struct pollfd pfd = {0 /* stdin */, POLLIN, 0};
   int rc = poll(&pfd, 1, 0);
-  if (rc <= 0 || !(pfd.revents & (POLLIN | POLLHUP | POLLERR))) return;
+  if (rc <= 0 || !(pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) return;
+  if (pfd.revents & POLLNVAL) {
+    /* The descriptor is closed — a daemon or wrapper launched the program
+     * with `<&-`. poll answers POLLNVAL immediately on every call, so the
+     * stream must end here: Node's stdin emits 'end' and lets the loop
+     * exit instead of spinning at 100% CPU. */
+    scr_stdin_reached_eof();
+    return;
+  }
 #endif
   char buf[65536];
   ssize_t n = read(0, buf, sizeof buf);
@@ -1012,6 +1281,8 @@ static void scr_stdin_deliver(ScrBytes *chunk) {
 }
 
 static void scr_stdin_deliver_parts(ScrBytes *chunk, ScrStr *text) {
+  /* Every chunk handed to a stdin consumer is a Buffer, as in Node. */
+  if (chunk != NULL) chunk->is_buffer = true;
   if (scr_stdin_ndata > 0) {
     size_t nd = scr_stdin_ndata;
     ScrStdinDataL *snap = malloc(nd * sizeof *snap);
@@ -1051,8 +1322,6 @@ static void scr_stdin_deliver_parts(ScrBytes *chunk, ScrStr *text) {
   } else if (scr_stdin_waiter && chunk != NULL) {
     ScrPromise *p = scr_stdin_waiter;
     scr_stdin_waiter = NULL;
-    /* Node's stdin yields Buffers. */
-    chunk->is_buffer = true;
     scr_promise_fulfill_ref(p, scr_bytes_retain(chunk), scr_bytes_retain_v,
                              scr_bytes_release_v, NULL);
     scr_promise_release(p);
@@ -1093,6 +1362,10 @@ static const char *const scr_stdio_names[] = {
 };
 static SCR_TL ScrDyn *scr_stdio_methods[STDIO_METHOD_COUNT];
 static SCR_TL bool scr_stdio_initialized;
+/* The static resize registration stores listeners in this registry without
+ * boxing a stream through scr_process_stdio, which sets initialized. Keep a
+ * second live flag so exit-time cleanup frees that registry in every thread. */
+static SCR_TL bool scr_stdio_registry_live;
 
 static ScrDyn *scr_stdio_refusal(const char *name) {
   char message[192];
@@ -1139,12 +1412,21 @@ static ScrClosure *scr_stdio_callback(ScrDyn *fn, void *fire) {
   return cb;
 }
 
+/* A listener the dynamic on/once path registered is a wrapper closure whose
+ * caps hold the function value; compare that value. A statically lowered
+ * stdin registration (stdin.onData and its siblings) stores the program's
+ * own closure and calls it through a typed adapter, so `cb->fn` is the
+ * adapter rather than `fire`; a dynamic off()/removeListener() carries the
+ * same function value boxed. Compare the closures' identities across the
+ * adapter, as Node compares the function object. */
 static bool scr_stdio_matches(ScrClosure *cb, void *fire, ScrDyn *fn) {
-  if (cb->fn != fire) return false;
-  ScrDyn *registered = scr_stdio_listener(cb);
-  bool matches = scr_dyn_strict_eq(registered, fn);
-  scr_dyn_release(registered);
-  return matches;
+  if (cb->fn == fire) {
+    ScrDyn *registered = scr_stdio_listener(cb);
+    bool matches = scr_dyn_strict_eq(registered, fn);
+    scr_dyn_release(registered);
+    if (matches) return true;
+  }
+  return fn->kind == SCR_DYN_FUNC && scr_closure_identity_equal(cb, fn->v.fn.clo);
 }
 
 static void scr_stdio_write_done(ScrClosure *cb) {
@@ -1387,6 +1669,25 @@ static void scr_stdio_resize_listener(ScrStdio *stream, ScrDyn *listener, bool r
     scr_str_release(name);
   }
 #endif
+}
+
+/* The static 'resize' registration: a compiled listener (moved in) is
+ * boxed as a zero-argument function value for the stream's resize list, so
+ * a later dynamic removeListener("resize", fn) matches the program's own
+ * function. The listener runs with the stream as `this`, as Node calls it. */
+static ScrDyn *scr_stdio_static_resize_adapter(ScrClosure *cb, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  ((void (*)(ScrClosure *))cb->fn)(cb);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+void scr_stdio_on_resize_static(double fd, ScrClosure *cb /*moves*/, bool once) {
+  scr_stdio_registry_live = true;
+  ScrStdio *stream = &scr_stdio_streams[fd == 2 ? 2 : 1];
+  ScrDyn *listener = scr_dyn_new_func(cb, scr_stdio_static_resize_adapter, 0, "", "");
+  scr_stdio_resize_listener(stream, listener, false, once);
+  scr_dyn_release(listener);
 }
 
 /* 'close' on a process stream: Node's destroy() tears the stream down and
@@ -1841,6 +2142,7 @@ static void scr_stdio_cleanup(void) {
   scr_dyn_release(scr_stdio_console_handler);
   scr_stdio_console_handler = NULL;
   scr_stdio_initialized = false;
+  scr_stdio_registry_live = false;
 }
 
 static void *scr_stdio_retain(void *ptr) { return ptr; }
@@ -2263,11 +2565,10 @@ static void scr_fin_warn(const char *feature, bool *shown) {
   scr_jb_init(&b);
   scr_jb_puts(&b, feature);
   scr_jb_puts(&b, " is an experimental feature and might change at any time");
-  ScrStr *message = scr_jb_finish(&b);
-  ScrDyn *warning = scr_warning_new(message, "ExperimentalWarning", NULL);
-  scr_str_release(message);
-  scr_warning_emit_deferred(warning);
-  scr_dyn_release(warning);
+  /* Node queues the report on the next tick. The events unit links without
+   * scr_async_dyn.c, so this goes through the base runtime's string form
+   * rather than a dyn Warning object. */
+  scr_warning_emit_string_next_tick("ExperimentalWarning", scr_jb_finish(&b));
 }
 
 /* Node's validateObject(obj, 'obj', kValidateObjectAllowFunction): any
@@ -2579,7 +2880,7 @@ static void scr_events_cleanup_atexit(void) {
   scr_stdin_settle_done();
   scr_stdin_drop_listeners();
   scr_stdin_drop_held();
-  if (scr_stdio_initialized) scr_stdio_cleanup();
+  if (scr_stdio_initialized || scr_stdio_registry_live) scr_stdio_cleanup();
 }
 
 void scr_events_install(void) {
@@ -2603,4 +2904,197 @@ void scr_events_install(void) {
   scr_process_exit_hook = &scr_run_exit_listeners;
   scr_process_before_exit_hook = &scr_run_before_exit_listeners;
   scr_stdin_destroy_hook = &scr_stdin_destroy;
+}
+
+/* ── process listener introspection: the signal, 'exit' and 'beforeExit'
+ * registries ───────────────────────────────────────────────────────────
+ * scr_async_dyn.c's dispatcher composes these with the rejection, exception
+ * and warning families; a program that uses the introspection members links
+ * both units (the compiler's feature sets), so these calls are strong. An
+ * unknown event name answers [] / 0 and removes nothing. A once
+ * registration answers its original listener, and removing a signal's last
+ * listener restores the previous disposition (scr_sig_remove). Internal
+ * finalization listeners are not exposed or removed. */
+
+static bool scr_ev_name_is(const ScrStr *name, const char *literal) {
+  size_t len = strlen(literal);
+  return name->len == len && memcmp(name->data, literal, len) == 0;
+}
+
+static bool scr_ev_signal_name(const ScrStr *name) {
+  return name->len >= 3 && memcmp(name->data, "SIG", 3) == 0;
+}
+
+static ScrSigReg *scr_ev_sig_reg(const ScrStr *name) {
+  int sig = scr_signal_from_name((ScrStr *)name);
+  if (sig < 0) sig = 0;
+  for (ScrSigReg *reg = scr_sig_regs; reg; reg = reg->next)
+    if (reg->sig == sig) return reg;
+  return NULL;
+}
+
+static size_t scr_ev_sig_count(const ScrStr *name) {
+  ScrSigReg *reg = scr_ev_sig_reg(name);
+  if (reg == NULL) return 0;
+  size_t count = 0;
+  for (size_t i = 0; i < reg->n; i++)
+    if (scr_str_eq(reg->ls[i].name, (ScrStr *)name)) count++;
+  return count;
+}
+
+static ScrDyn *scr_ev_sig_listeners(const ScrStr *name) {
+  ScrDyn *out = scr_dyn_new_arr();
+  ScrSigReg *reg = scr_ev_sig_reg(name);
+  if (reg == NULL) return out;
+  for (size_t i = 0; i < reg->n; i++)
+    if (scr_str_eq(reg->ls[i].name, (ScrStr *)name))
+      scr_dyn_arr_push(out, scr_dyn_retain(reg->ls[i].cb));
+  return out;
+}
+
+static void scr_ev_sig_remove_all(const ScrStr *name) {
+  for (;;) {
+    ScrSigReg *reg = scr_ev_sig_reg(name);
+    if (reg == NULL) return;
+    size_t at = SIZE_MAX;
+    for (size_t i = 0; i < reg->n; i++)
+      if (scr_str_eq(reg->ls[i].name, (ScrStr *)name)) at = i;
+    if (at == SIZE_MAX) return;
+    bool last = reg->n == 1;
+    scr_sig_remove(reg, at);
+    if (last) return; /* the register left with its last listener */
+  }
+}
+
+/* A listener value for the closure-based registries: Node answers the
+ * function the program passed, and a fresh box over the same closure is
+ * that same function value (identity lives in the closure). Calling it
+ * delivers the exit code through the registry's adapter. */
+static ScrDyn *scr_ev_exit_value_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  double code = argc > 0 ? scr_dyn_number_coerce(args[0]) : 0;
+  ((void (*)(ScrClosure *, double))clo->fn)(clo, code);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static ScrDyn *scr_ev_exit_value(ScrClosure *cb) {
+  if (cb == NULL) return NULL;
+  return scr_dyn_new_func(scr_closure_retain(cb), scr_ev_exit_value_call, 0, "()", NULL);
+}
+
+/* The finalization registry's own 'exit' listener, which the introspection
+ * members hide. An island listener also has a NULL callback, and the
+ * finalization callback is NULL until that registry registers; the island id
+ * is the sentinel that tells them apart. */
+static bool scr_ev_exit_internal(size_t i) {
+  return scr_exit_ls[i].island == 0 && scr_exit_ls[i].cb == scr_fin_exit_cb;
+}
+
+static size_t scr_ev_exit_count(void) {
+  size_t count = 0;
+  for (size_t i = 0; i < scr_exit_n; i++)
+    if (!scr_ev_exit_internal(i)) count++;
+  return count;
+}
+
+static ScrDyn *scr_ev_exit_listeners(void) {
+  ScrDyn *out = scr_dyn_new_arr();
+  for (size_t i = 0; i < scr_exit_n; i++) {
+    if (scr_ev_exit_internal(i)) continue;
+    // An island listener keeps only its id here; the dispatcher fills this
+    // placeholder from Node's own list (scr_process_fill_island_listeners).
+    if (scr_exit_ls[i].cb == NULL) {
+      scr_dyn_arr_push(out, scr_dyn_retain(scr_dyn_undefined()));
+      continue;
+    }
+    ScrDyn *value = scr_ev_exit_value(scr_exit_ls[i].cb);
+    if (value != NULL) scr_dyn_arr_push(out, value);
+  }
+  return out;
+}
+
+static size_t scr_ev_bx_count(void) {
+  size_t count = 0;
+  for (size_t i = 0; i < scr_bx_n; i++)
+    if (scr_bx_ls[i].cb != NULL && scr_bx_ls[i].cb != scr_fin_bx_cb) count++;
+  return count;
+}
+
+static ScrDyn *scr_ev_bx_listeners(void) {
+  ScrDyn *out = scr_dyn_new_arr();
+  for (size_t i = 0; i < scr_bx_n; i++) {
+    if (scr_bx_ls[i].cb == NULL || scr_bx_ls[i].cb == scr_fin_bx_cb) continue;
+    ScrDyn *value = scr_ev_exit_value(scr_bx_ls[i].cb);
+    if (value != NULL) scr_dyn_arr_push(out, value);
+  }
+  return out;
+}
+
+/* Removes one registry's program listeners. Internal finalization entries
+ * stay: their owning registry unregisters them itself, and freeing one
+ * here would leave its owner holding a dangling pointer. */
+static void scr_ev_exit_remove_all(void) {
+  for (size_t i = scr_exit_n; i-- > 0;) {
+    if (scr_ev_exit_internal(i)) continue;
+    scr_closure_release(scr_exit_ls[i].cb); /* NULL-tolerant: an island entry */
+    memmove(scr_exit_ls + i, scr_exit_ls + i + 1, (scr_exit_n - i - 1) * sizeof *scr_exit_ls);
+    scr_exit_n--;
+  }
+}
+
+static void scr_ev_bx_remove_all(void) {
+  for (size_t i = scr_bx_n; i-- > 0;) {
+    if (scr_bx_ls[i].cb == NULL || scr_bx_ls[i].cb == scr_fin_bx_cb) continue;
+    scr_closure_release(scr_bx_ls[i].cb);
+    memmove(scr_bx_ls + i, scr_bx_ls + i + 1, (scr_bx_n - i - 1) * sizeof *scr_bx_ls);
+    scr_bx_n--;
+  }
+}
+
+double scr_process_events_listener_count(ScrStr *name) {
+  if (name == NULL) return 0;
+  // The signal registry is process-global and main-thread owned: a worker
+  // reads only its own thread-local registries, never the main thread's
+  // storage (which a concurrent registration or dispatch could be walking).
+  if (scr_ev_signal_name(name))
+    return scr_context_is_main() ? (double)scr_ev_sig_count(name) : 0;
+  if (scr_ev_name_is(name, "exit")) return (double)scr_ev_exit_count();
+  if (scr_ev_name_is(name, "beforeExit")) return (double)scr_ev_bx_count();
+  return 0;
+}
+
+ScrDyn *scr_process_events_listeners(ScrStr *name) {
+  if (name == NULL) return scr_dyn_new_arr();
+  if (scr_ev_signal_name(name))
+    return scr_context_is_main() ? scr_ev_sig_listeners(name) : scr_dyn_new_arr();
+  if (scr_ev_name_is(name, "exit")) return scr_ev_exit_listeners();
+  if (scr_ev_name_is(name, "beforeExit")) return scr_ev_bx_listeners();
+  return scr_dyn_new_arr();
+}
+
+void scr_process_events_remove_all(ScrStr *name) {
+  if (name == NULL) return;
+  if (scr_ev_signal_name(name)) {
+    if (scr_context_is_main()) scr_ev_sig_remove_all(name);
+    return;
+  }
+  if (scr_ev_name_is(name, "exit")) {
+    scr_ev_exit_remove_all();
+    return;
+  }
+  if (scr_ev_name_is(name, "beforeExit")) scr_ev_bx_remove_all();
+}
+
+void scr_process_events_remove_everything(void) {
+  // A worker must not clear the main thread's process-global signal registry;
+  // its own 'exit'/'beforeExit' registries are thread-local and safe.
+  while (scr_context_is_main() && scr_sig_regs != NULL) {
+    ScrSigReg *reg = scr_sig_regs;
+    while (reg->n > 0) {
+      size_t n = reg->n;
+      scr_sig_remove(reg, n - 1);
+      if (n == 1) break; /* the register left with its last listener */
+    }
+  }
+  scr_ev_exit_remove_all();
+  scr_ev_bx_remove_all();
 }

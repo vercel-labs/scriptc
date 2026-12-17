@@ -217,6 +217,27 @@ test("ISLAND_ADOPTED_KINDS names conversions the runtime defines", () => {
   }
 });
 
+test("the guard reservation covers every address a SIMD access can form", () => {
+  // A guard-page memory reserves SCR_WASM_GUARD_RESERVATION of address space
+  // and commits only its size; every access the translated code can form
+  // must end inside that reservation, or a fault would land in whatever
+  // mapping follows. The translated address is zext(i32) + offset(u32), and
+  // a SIMD access is at most 16 bytes, so the largest end is 2^33 - 2 + 16.
+  // (SIMD accesses also check their width explicitly in every mode; this
+  // bounds the guard region they no longer rely on.)
+  const c = source("scr_wasm.c");
+  const page = /#define SCR_WASM_PAGE (\d+)u/.exec(c);
+  const guard =
+    /#define SCR_WASM_GUARD_RESERVATION \(\(uint64_t\)(\d+) << (\d+) \| \(uint64_t\)SCR_WASM_PAGE\)/.exec(
+      c,
+    );
+  expect(page).not.toBeNull();
+  expect(guard).not.toBeNull();
+  const reservation = (BigInt(guard![1]!) << BigInt(guard![2]!)) | BigInt(page![1]!);
+  const largestAccessEnd = 2n ** 32n - 1n + (2n ** 32n - 1n) + 16n;
+  expect(reservation >= largestAccessEnd).toBe(true);
+});
+
 test("every entry point that takes a child handle hands an island's to the island", () => {
   // A ChildProcess slot can hold a child a Node island made
   // (scr_node_island_child.c). It has no native state, so an entry point that

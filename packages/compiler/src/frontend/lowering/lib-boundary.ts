@@ -58,7 +58,7 @@ import {
   typeEquals,
   funcHiddenParamCount,
 } from "../../ir/ir.js";
-import { libFnSignatures } from "../../ir/builtin-signatures.js";
+import { libFnSignature } from "../../ir/builtin-signatures.js";
 import { REGEX_INTRINSIC_SIGS, STR_INTRINSIC_SIGS } from "../../ir/intrinsic-signatures.js";
 import { unionMismatchDiag, unsupportedDiag } from "../../diagnostics/diagnostic.js";
 
@@ -176,8 +176,8 @@ function enforceExprBoundary(lowerer: Lowerer, node: IrExpr): void {
   const kind = node.kind;
   if (kind === "libCall") {
     const e = node;
-    const sig = libFnSignatures()[e.fn];
-    if (!sig) return;
+    const sig = libFnSignature(e.fn);
+    if (sig === undefined) return;
     e.args.forEach((a, i) => {
       const want = sig.argTypes[i];
       if (want) e.args[i] = coerceSlot(lowerer, a, want, `argument ${i + 1} of ${e.fn}`);

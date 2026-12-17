@@ -12,11 +12,23 @@ import { type Lowerer } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import { keyedHelperName } from "../stable-names.js";
 import { dynUndefinedExpr, nodeThrowExpr } from "../../../ir/build.js";
+import { completeArgs, completeFuncValueArgs } from "../call-arguments.js";
 import { lowerArrayFromCall, lowerArrayOfCall } from "../containers/array-construction.js";
 import { boundedArrayHofHelper } from "../containers/array-callbacks.js";
-import { storedClassValueType, type ClassInfo } from "../lower-classes.js";
+import {
+  findGenericMethodOn,
+  lowerClassGenericMethodCall,
+  classDeclaresHasInstanceHook,
+  staticHasInstanceHookMembers,
+  storedClassValueType,
+  type ClassInfo,
+} from "../lower-classes.js";
+import { extendsElementOf } from "../../heritage-elements.js";
+import { checkedClassInstanceOf } from "../class-construction.js";
+import { isClassCallback } from "../class-callbacks.js";
 import { isSafeToRepeat } from "../expressions/evaluation-safety.js";
 import { mapExprChildren, mapStmtChildren } from "../../../ir/traverse.js";
+import { ARRAY_METHODS } from "../surfaces.js";
 import { v8CalleeText } from "../expressions/narrowing.js";
 import {
   BOOL,
@@ -24,6 +36,7 @@ import {
   F64,
   STRING,
   UNDEFINED_T,
+  VOID,
   arrayOf,
   typeEquals,
   type IrExpr,
@@ -474,7 +487,6 @@ export function lowerArrayClassInstanceOf(
   expr: ts.BinaryExpression,
   loc: SrcLoc,
 ): IrExpr | null {
-  if (!ts.isIdentifier(expr.right)) return null;
   const leftType = lowerer.mapTypeOf(lowerer.typeOf(expr.left));
   if (lowerer.isStdlibGlobal(expr.right, "Array")) {
     // A checked-dynamic value: the Array.isArray test (one realm).
@@ -495,82 +507,360 @@ export function lowerArrayClassInstanceOf(
       loc,
     };
   }
-  const symbol = lowerer.resolveValueSymbol(expr.right);
+  // An identifier names the class; another expression (a property or a
+  // binding holding the class value) answers for a function-local class,
+  // whose evaluations create distinct classes: its class value is what
+  // `instanceof` compares.
+  const symbol = ts.isIdentifier(expr.right) ? lowerer.resolveValueSymbol(expr.right) : null;
   const decl = symbol?.valueDeclaration;
   let info: ClassInfo | null = null;
+  let className: string;
+  let local: boolean;
   if (decl !== undefined && ts.isClassLikeDeclaration(decl)) {
-    info = arrayClassOfDecl(lowerer, decl);
+    const resolved = arrayClassOfDecl(lowerer, decl);
+    if (resolved !== null) {
+      info = resolved;
+      className = resolved.def.name;
+      local = resolved.localClass !== undefined;
+    } else {
+      // The declaration is not collected yet (the read lowers before the
+      // function body): its heritage and name still answer, and its
+      // instances carry the class value, so no ClassInfo is needed.
+      const named = uncollectedLocalArraySubclass(lowerer, decl);
+      if (named === null) return null;
+      className = named;
+      local = true;
+    }
   } else {
-    // A binding that holds a class value (`const C = class extends Array
-    // {}`): its static class, the only class it can hold while nothing
-    // extends that class.
-    const stored = storedClassValueType(lowerer, expr.right);
-    const held = stored?.kind === "classval" ? lowerer.classes.get(stored.className) : undefined;
-    if (held === undefined || arrayRootOf(held) === null) return null;
-    if (held.subclasses.length > 0)
+    // A binding or property that holds a class value: its static class, the
+    // only class it can hold while nothing extends that class.
+    const held = heldArrayClass(lowerer, expr.right);
+    if (held === null) return null;
+    if (held.info !== null && held.info.subclasses.length > 0)
       lowerer.unsupported(
         "SC1090",
         expr,
         "'instanceof' against a binding holding a class that extends Array and has subclasses",
       );
-    info = held;
+    info = held.info;
+    className = held.className;
+    local = held.local;
   }
-  if (info === null) return null;
   const value = lowerer.lowerExpr(expr.left);
-  if (value.type.kind === "array")
-    return { kind: "instanceOf", value, className: info.def.name, type: BOOL, loc };
-  if (value.type.kind === "union") return arrayClassUnionInstanceOf(lowerer, value, info, loc);
-  if (value.type.kind === "dyn")
+  // Node asks the constructor's `Symbol.hasInstance` hook first and uses
+  // OrdinaryHasInstance only when there is none. A class that declares a
+  // static hook (its bases included) answers through the hook, whatever the
+  // operand is, so the hook runs before the class test below.
+  const hook =
+    info !== null
+      ? classDeclaresHasInstanceHook(info)
+      : decl !== undefined &&
+        ts.isClassLikeDeclaration(decl) &&
+        declaredHasInstanceHook(lowerer, decl);
+  if (hook) {
+    const classValue = hookClassValue(lowerer, className, expr.right);
+    return checkedClassInstanceOf(
+      lowerer,
+      lowerer.coerceInto(expr.left, value, DYN),
+      lowerer.coerceToExpected(classValue, DYN),
+      instanceOfRefusal(expr),
+      loc,
+    );
+  }
+  // Every evaluation of a function-local class creates its own class, so the
+  // declaration-wide class test alone accepts an instance another evaluation
+  // built. The instance carries the class value of the evaluation that made
+  // it (`%classEnvironment`), which is what Node's `instanceof` compares
+  // against the class value in scope.
+  // Node evaluates the right operand before the test, so the class value
+  // is evaluated for a module-level class too: its side effects and
+  // exceptions happen even when the class test alone decides.
+  const classValue = classValueOperandForTest(lowerer, info, className, expr.right);
+  if (value.type.kind === "array") {
+    const held = lowerer.declareHiddenLocal("%instanceofValue", value.type);
+    const ref = (): IrExpr => ({ kind: "varRef", localId: held.id, type: value.type, loc });
+    const stmts: IrStmt[] = [{ kind: "varDecl", localId: held.id, init: value, loc }];
+    const descriptorTest: IrExpr = { kind: "instanceOf", value: ref(), className, type: BOOL, loc };
+    const evaluation = lowerer.declareHiddenLocal("%instanceofClass", classValue.type);
+    stmts.push({ kind: "varDecl", localId: evaluation.id, init: classValue, loc });
     return {
-      kind: "libCall",
-      fn: "array.dynIsClass",
-      args: [value, { kind: "strLit", value: info.def.name, type: STRING, loc }],
+      kind: "seqExpr",
+      stmts,
+      result: local
+        ? {
+            kind: "logical",
+            op: "&&",
+            left: descriptorTest,
+            right: sameEvaluationInstance(
+              ref(),
+              className,
+              { kind: "varRef", localId: evaluation.id, type: classValue.type, loc },
+              loc,
+            ),
+            type: BOOL,
+            loc,
+          }
+        : descriptorTest,
       type: BOOL,
       loc,
     };
-  if (value.type.kind === "object" && value.type.className === info.def.name)
+  }
+  if (value.type.kind === "union")
+    return arrayClassUnionInstanceOf(lowerer, value, className, loc, classValue, local);
+  if (value.type.kind === "dyn") {
+    const held = lowerer.declareHiddenLocal("%instanceofValue", value.type);
+    const ref = (): IrExpr => ({ kind: "varRef", localId: held.id, type: value.type, loc });
+    const stmts: IrStmt[] = [{ kind: "varDecl", localId: held.id, init: value, loc }];
+    const evaluation = lowerer.declareHiddenLocal("%instanceofClass", classValue.type);
+    stmts.push({ kind: "varDecl", localId: evaluation.id, init: classValue, loc });
     return {
       kind: "seqExpr",
-      stmts: [{ kind: "exprStmt", expr: value, loc }],
+      stmts,
+      result: local
+        ? {
+            kind: "libCall",
+            fn: "array.dynIsClassValue",
+            args: [
+              ref(),
+              { kind: "strLit", value: className, type: STRING, loc },
+              { kind: "varRef", localId: evaluation.id, type: classValue.type, loc },
+            ],
+            type: BOOL,
+            loc,
+          }
+        : {
+            kind: "libCall",
+            fn: "array.dynIsClass",
+            args: [ref(), { kind: "strLit", value: className, type: STRING, loc }],
+            type: BOOL,
+            loc,
+          },
+      type: BOOL,
+      loc,
+    };
+  }
+  if (value.type.kind === "object" && value.type.className === className) {
+    return {
+      kind: "seqExpr",
+      stmts: [
+        { kind: "exprStmt", expr: value, loc },
+        { kind: "exprStmt", expr: classValue, loc },
+      ],
       result: { kind: "boolLit", value: true, type: BOOL, loc },
       type: BOOL,
       loc,
     };
+  }
   return null;
 }
 
-/** `x instanceof X` for a class X declared `extends Array` on a union (an
- * element read of an array of X instances is `X | undefined`): an array arm
- * tests the array's class at run time, a checked-dynamic arm asks the
- * runtime, and every other arm is no instance. */
+/** The class a binding or property holding a class value names: its
+ * ClassInfo when collected, or the name of a function-local class that is
+ * not collected yet (its class value is then read from the operand). */
+function heldArrayClass(
+  lowerer: Lowerer,
+  right: ts.Expression,
+): { className: string; local: boolean; info: ClassInfo | null } | null {
+  const stored = storedClassValueType(lowerer, right);
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(right));
+  const name =
+    stored?.kind === "classval"
+      ? stored.className
+      : mapped?.kind === "classval"
+        ? mapped.className
+        : null;
+  const held = name === null ? undefined : lowerer.classes.get(name);
+  if (held !== undefined && arrayRootOf(held) !== null)
+    return { className: held.def.name, local: held.localClass !== undefined, info: held };
+  const decl = lowerer.typeOf(right).getSymbol()?.valueDeclaration;
+  const uncollected =
+    decl !== undefined && ts.isClassLikeDeclaration(decl)
+      ? uncollectedLocalArraySubclass(lowerer, decl)
+      : null;
+  return uncollected === null ? null : { className: uncollected, local: true, info: null };
+}
+
+/** Whether a class declaration or a base it names declares a static
+ * `Symbol.hasInstance` member. */
+function declaredHasInstanceHook(lowerer: Lowerer, decl: ts.ClassLikeDeclaration): boolean {
+  let current: ts.ClassLikeDeclaration | undefined = decl;
+  for (let depth = 0; current !== undefined && depth < 64; depth++) {
+    if (staticHasInstanceHookMembers(lowerer, current).length > 0) return true;
+    const heritage = extendsElementOf(current)?.expression;
+    if (heritage === undefined) return false;
+    let expression: ts.Expression = heritage;
+    while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+    if (!ts.isIdentifier(expression)) return false;
+    const base = lowerer.resolveValueSymbol(expression)?.valueDeclaration;
+    current = base !== undefined && ts.isClassLikeDeclaration(base) ? base : undefined;
+  }
+  return false;
+}
+
+/** The class value an `instanceof` against a hook-bearing class calls. */
+function hookClassValue(lowerer: Lowerer, className: string, right: ts.Expression): IrExpr {
+  const type: IrType = { kind: "classval", className };
+  const value = lowerer.lowerExpr(right);
+  return value.type.kind === "classval" ? value : lowerer.coerceToExpected(value, type);
+}
+
+/** Node's refusal when the right operand of `instanceof` is a native
+ * constructor the hook call cannot reach (the same text relational.ts
+ * builds for its hook paths). */
+function instanceOfRefusal(expr: ts.BinaryExpression): string {
+  const at = locOf(expr);
+  const line = ts.getLineAndCharacterOfPosition(ts.getSourceFileOfNode(expr), at.start).line + 1;
+  return `instanceof against this native constructor [SC1090 at ${at.file}:${line}]`;
+}
+
+/** The mangled name of a class declared inside a function that extends
+ * `Array`, or null. Its instances carry the class value in
+ * `%classEnvironment`, so a test that runs before the class is collected
+ * still answers. */
+function uncollectedLocalArraySubclass(
+  lowerer: Lowerer,
+  decl: ts.ClassLikeDeclaration,
+): string | null {
+  if (!declaredInsideFunction(decl)) return null;
+  return extendsArrayDeclaration(lowerer, decl) ? lowerer.classNamer(decl) : null;
+}
+
+function declaredInsideFunction(decl: ts.Node): boolean {
+  for (let parent: ts.Node | undefined = decl.parent; parent; parent = parent.parent) {
+    if (ts.isSourceFile(parent)) return false;
+    if (ts.isFunctionLike(parent)) return true;
+  }
+  return false;
+}
+
+/** Whether a class declaration's `extends` chain reaches the global
+ * `Array`. */
+function extendsArrayDeclaration(lowerer: Lowerer, decl: ts.ClassLikeDeclaration): boolean {
+  let current: ts.ClassLikeDeclaration | undefined = decl;
+  for (let depth = 0; current !== undefined && depth < 64; depth++) {
+    const heritage = extendsElementOf(current)?.expression;
+    if (heritage === undefined) return false;
+    let expression: ts.Expression = heritage;
+    while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+    if (!ts.isIdentifier(expression)) return false;
+    if (lowerer.isStdlibGlobal(expression, "Array")) return true;
+    const base = lowerer.resolveValueSymbol(expression)?.valueDeclaration;
+    current = base !== undefined && ts.isClassLikeDeclaration(base) ? base : undefined;
+  }
+  return false;
+}
+
+/** The class value `instanceof` compares for a function-local class: the
+ * class's own binding, or the value a binding or property holds, validated
+ * back to the class value it denotes. */
+function classValueOperandForTest(
+  lowerer: Lowerer,
+  info: ClassInfo | null,
+  className: string,
+  right: ts.Expression,
+): IrExpr {
+  const type: IrType = { kind: "classval", className };
+  if (info !== null && ts.isIdentifier(right)) {
+    const decl = lowerer.resolveValueSymbol(right)?.valueDeclaration;
+    if (decl !== undefined && ts.isClassLikeDeclaration(decl))
+      return lowerer.classValueRef(info, right);
+  }
+  const value = lowerer.lowerExpr(right);
+  return value.type.kind === "classval" ? value : lowerer.coerceToExpected(value, type);
+}
+
+/** The class value the instance carries against the class value in scope:
+ * what `instanceof` compares for a function-local class, whose declaration
+ * test alone cannot tell two evaluations apart. */
+function sameEvaluationInstance(
+  value: IrExpr,
+  className: string,
+  classValue: IrExpr,
+  loc: SrcLoc,
+): IrExpr {
+  return {
+    kind: "bin",
+    op: "===",
+    left: {
+      kind: "fieldGet",
+      obj: {
+        kind: "downcast",
+        value,
+        type: { kind: "object", className },
+        loc,
+      },
+      className,
+      field: `%classEnvironment:${className}`,
+      type: { kind: "classval", className },
+      loc,
+    },
+    right: classValue,
+    type: BOOL,
+    loc,
+  };
+}
+
 function arrayClassUnionInstanceOf(
   lowerer: Lowerer,
   value: IrExpr,
-  info: ClassInfo,
+  className: string,
   loc: SrcLoc,
+  classValue: IrExpr,
+  local: boolean,
 ): IrExpr | null {
   if (value.type.kind !== "union") return null;
   const unionId = value.type.unionId;
   const arms = lowerer.unions.get(unionId)?.arms;
   if (arms === undefined) return null;
-  const className = info.def.name;
   const key = `instanceof.arrayClass:${unionId}:${className}`;
   let helper = lowerer.valueHelpers.get(key);
   if (!helper) {
     helper = keyedHelperName(lowerer, "%instanceof.arrayClass", key);
     lowerer.valueHelpers.set(key, helper);
     const param: IrExpr = { kind: "varRef", localId: "value.0", type: value.type, loc };
+    const evaluation = local
+      ? { kind: "varRef" as const, localId: "class.0", type: classValue.type, loc }
+      : null;
     const body: IrStmt[] = [];
     arms.forEach((arm, tag) => {
       if (arm.kind !== "array" && arm.kind !== "dyn") return;
       const narrowed: IrExpr = { kind: "unionNarrow", unionId, tag, value: param, type: arm, loc };
-      const test: IrExpr =
+      const descriptorTest: IrExpr =
         arm.kind === "array"
           ? { kind: "instanceOf", value: narrowed, className, type: BOOL, loc }
           : {
               kind: "libCall",
               fn: "array.dynIsClass",
               args: [narrowed, { kind: "strLit", value: className, type: STRING, loc }],
+              type: BOOL,
+              loc,
+            };
+      // A function-local class's arm also compares the class value the
+      // instance carries with the class value of the call site's evaluation.
+      const sameEvaluation: IrExpr | null =
+        evaluation === null
+          ? null
+          : arm.kind === "array"
+            ? sameEvaluationInstance(narrowed, className, evaluation, loc)
+            : {
+                kind: "libCall",
+                fn: "array.dynIsClassValue",
+                args: [
+                  narrowed,
+                  { kind: "strLit", value: className, type: STRING, loc },
+                  evaluation,
+                ],
+                type: BOOL,
+                loc,
+              };
+      const test: IrExpr =
+        sameEvaluation === null
+          ? descriptorTest
+          : {
+              kind: "logical",
+              op: "&&",
+              left: descriptorTest,
+              right: sameEvaluation,
               type: BOOL,
               loc,
             };
@@ -585,14 +875,20 @@ function arrayClassUnionInstanceOf(
     body.push({ kind: "return", value: { kind: "boolLit", value: false, type: BOOL, loc }, loc });
     lowerer.liftedFns.push({
       name: helper,
-      params: [{ localId: "value.0", name: "value", type: value.type }],
+      params: [
+        { localId: "value.0", name: "value", type: value.type },
+        { localId: "class.0", name: "class", type: classValue.type },
+      ],
       returnType: BOOL,
-      locals: [{ id: "value.0", name: "value", type: value.type, mutable: false }],
+      locals: [
+        { id: "value.0", name: "value", type: value.type, mutable: false },
+        { id: "class.0", name: "class", type: classValue.type, mutable: false },
+      ],
       body,
       loc,
     });
   }
-  return { kind: "call", callee: helper, args: [value], type: BOOL, loc };
+  return { kind: "call", callee: helper, args: [value, classValue], type: BOOL, loc };
 }
 
 /** The class declared `extends Array` that a value of `type` is an instance
@@ -605,22 +901,135 @@ export function arrayClassOfType(lowerer: Lowerer, type: ts.Type): ClassInfo | n
 }
 
 /** `x.constructor` on an instance of a class declared `extends Array`: the
- * class (the class has no subclasses, so the static type names it). */
+ * class. A class declared inside a function has one class value per
+ * evaluation, and the instance carries it (`%classEnvironment`), so the read
+ * answers without resolving the declaration from outside the evaluation. */
 export function lowerArrayClassConstructorRead(
   lowerer: Lowerer,
   access: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr | null {
   if (access.name.text !== "constructor") return null;
-  const info = arrayClassOfType(lowerer, lowerer.typeOf(access.expression));
-  if (info === null) return null;
+  const receiverType = lowerer.typeOf(access.expression);
+  const info = arrayClassOfType(lowerer, receiverType);
   const value = lowerer.lowerExpr(access.expression);
-  const cls = lowerer.classValueRef(info, access);
+  if (info !== null) {
+    if (info.localClass !== undefined)
+      return arrayClassEnvironmentValue(lowerer, value, info.def.name, loc);
+    const cls = lowerer.classValueRef(info, access);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: value, loc }],
+      result: cls,
+      type: cls.type,
+      loc,
+    };
+  }
+  // The declaration may not be collected yet when this read lowers before
+  // the function body: its class value is still on the instance.
+  const decl = receiverType.getSymbol()?.valueDeclaration;
+  const className =
+    decl !== undefined && ts.isClassLikeDeclaration(decl)
+      ? uncollectedLocalArraySubclass(lowerer, decl)
+      : null;
+  return className === null ? null : arrayClassEnvironmentValue(lowerer, value, className, loc);
+}
+
+/** `x.constructor.name` on an instance of a class declared `extends
+ * Array`: the class's own name. A class declared inside a function answers
+ * from the declaration the instance's type names, without collecting it.
+ * Null for a module-level class (its name folds elsewhere) and for every
+ * other read. */
+export function lowerArrayClassConstructorNameRead(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (access.name.text !== "name") return null;
+  const constructorRead = access.expression;
+  if (
+    !ts.isPropertyAccessExpression(constructorRead) ||
+    constructorRead.name.text !== "constructor"
+  )
+    return null;
+  const receiverType = lowerer.typeOf(constructorRead.expression);
+  const info = arrayClassOfType(lowerer, receiverType);
+  if (info !== null && info.localClass === undefined) return null;
+  const decl = receiverType.getSymbol()?.valueDeclaration;
+  const mangled =
+    info !== null
+      ? info.def.name
+      : decl !== undefined && ts.isClassLikeDeclaration(decl)
+        ? uncollectedLocalArraySubclass(lowerer, decl)
+        : null;
+  if (mangled === null) return null;
+  const display =
+    info !== null
+      ? (info.def.jsName ?? info.def.name)
+      : decl !== undefined && ts.isClassLikeDeclaration(decl)
+        ? (decl.name?.text ?? "")
+        : mangled;
+  const value = lowerer.lowerExpr(constructorRead.expression);
+  const held = lowerer.declareHiddenLocal("%constructorReceiver", value.type);
+  const ref: IrExpr = { kind: "varRef", localId: held.id, type: value.type, loc };
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: value, loc }],
-    result: cls,
-    type: cls.type,
+    stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }],
+    result: {
+      kind: "ternary",
+      // A plain array statically typed as the class answers `Array`.
+      cond: { kind: "instanceOf", value: ref, className: mangled, type: BOOL, loc },
+      then: { kind: "strLit", value: display, type: STRING, loc },
+      else_: { kind: "strLit", value: "Array", type: STRING, loc },
+      type: STRING,
+      loc,
+    },
+    type: STRING,
+    loc,
+  };
+}
+
+/** The class value a function-local class's instance carries, read from its
+ * `%classEnvironment` field. The field is part of the subclass layout, so a
+ * plain array statically typed as the class (a checked conversion from
+ * untyped data checks only the element type) must not reach it: the runtime
+ * class test guards the read, and a plain array answers Node's Array
+ * constructor. */
+function arrayClassEnvironmentValue(
+  lowerer: Lowerer,
+  value: IrExpr,
+  className: string,
+  loc: SrcLoc,
+): IrExpr {
+  const held = lowerer.declareHiddenLocal("%constructorReceiver", value.type);
+  const ref: IrExpr = { kind: "varRef", localId: held.id, type: value.type, loc };
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }],
+    result: {
+      kind: "ternary",
+      cond: { kind: "instanceOf", value: ref, className, type: BOOL, loc },
+      then: lowerer.coerceToExpected(
+        {
+          kind: "fieldGet",
+          obj: {
+            kind: "downcast",
+            value: ref,
+            type: { kind: "object", className },
+            loc,
+          },
+          className,
+          field: `%classEnvironment:${className}`,
+          type: { kind: "classval", className },
+          loc,
+        },
+        DYN,
+      ),
+      else_: { kind: "libCall", fn: "dyn.arrayConstructor", args: [], type: DYN, loc },
+      type: DYN,
+      loc,
+    },
+    type: DYN,
     loc,
   };
 }
@@ -748,28 +1157,51 @@ export function arrayClassSpeciesFn(lowerer: Lowerer, info: ClassInfo): IrFuncti
     ];
   }
   if (withLength === null) return null;
+  // A function-local class is constructed from the class value its
+  // evaluation stored on the instance the species is built from; a
+  // module-level class is constructed by name.
+  const self = (): IrExpr => ({ kind: "varRef", localId: "s.0", type: arrT, loc });
   const construct = (args: IrExpr[]): IrStmt => ({
     kind: "return",
     value: arrayOfClassInstance(
       info,
-      {
-        kind: "new",
-        className: info.def.name,
-        args,
-        type: { kind: "object", className: info.def.name },
-        loc,
-      },
+      info.localClass
+        ? {
+            kind: "newValue",
+            callee: {
+              kind: "fieldGet",
+              obj: arrayClassView(info, self(), loc),
+              className: info.def.name,
+              field: `%classEnvironment:${info.def.name}`,
+              type: { kind: "classval", className: info.def.name },
+              loc,
+            },
+            args,
+            type: { kind: "object", className: info.def.name },
+            loc,
+          }
+        : {
+            kind: "new",
+            className: info.def.name,
+            args,
+            type: { kind: "object", className: info.def.name },
+            loc,
+          },
       loc,
     ),
     loc,
   });
+  // The no-argument form has no compiled form when the constructor's length
+  // parameter is required: it cannot take the `undefined` a call without
+  // arguments passes. The branch throws, and the throw is returned as the
+  // species result's type, so the function's end is unreachable.
   const unsupported: IrStmt = {
-    kind: "exprStmt",
-    expr: nodeThrowExpr(
+    kind: "return",
+    value: nodeThrowExpr(
       1,
       "",
       `constructing ${info.def.jsName ?? info.def.name} without arguments is not supported yet`,
-      DYN,
+      arrT,
       loc,
     ),
     loc,
@@ -777,11 +1209,13 @@ export function arrayClassSpeciesFn(lowerer: Lowerer, info: ClassInfo): IrFuncti
   return {
     name: `%${info.def.name}.species`,
     params: [
+      { localId: "s.0", name: "self", type: arrT },
       { localId: "n.0", name: "n", type: F64 },
       { localId: "w.0", name: "withLength", type: BOOL },
     ],
     returnType: arrT,
     locals: [
+      { id: "s.0", name: "self", type: arrT, mutable: false },
       { id: "n.0", name: "n", type: F64, mutable: false },
       { id: "w.0", name: "withLength", type: BOOL, mutable: false },
     ],
@@ -803,6 +1237,284 @@ export function arrayClassSpeciesFn(lowerer: Lowerer, info: ClassInfo): IrFuncti
 export function programDeclaresArrayClass(lowerer: Lowerer): boolean {
   for (const info of lowerer.classes.values()) if (info.extendsArray) return true;
   return false;
+}
+
+/** The method names at least one class declared `extends Array` implements.
+ * Node looks a method up on the receiver's prototype chain, so a call on an
+ * array the checker types as a plain array can reach such a method when the
+ * array is an instance; those calls dispatch on the receiver's class
+ * (lowerWithArrayOverrideDispatch). Programs with no such method keep the
+ * plain lowering, so their IR does not change. */
+export function programOverriddenArrayMethods(lowerer: Lowerer): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const info of lowerer.classes.values()) {
+    if (!info.extendsArray || info.decl === null) continue;
+    for (const name of info.methods.keys()) {
+      if (
+        name.startsWith("get:") ||
+        name.startsWith("set:") ||
+        name.startsWith("#") ||
+        name.startsWith("%")
+      )
+        continue;
+      names.add(name);
+    }
+    for (const name of info.genericMethods?.keys() ?? []) names.add(name);
+    // An own field with an Array method's name shadows the prototype method
+    // on the instance, as a class field always does.
+    for (const name of info.fields.keys()) {
+      if (name.startsWith("#") || name.startsWith("%")) continue;
+      names.add(name);
+    }
+  }
+  return names;
+}
+
+/** The classes declared `extends Array` that implement `name`, in a stable
+ * order: a base-typed call tests the receiver's class against each. A
+ * generic method (`map<U>`) counts: it is the only way a TypeScript class
+ * can override the generic Array methods. */
+function arrayOverrideCandidates(lowerer: Lowerer, name: string): ClassInfo[] {
+  const candidates: ClassInfo[] = [];
+  for (const info of lowerer.classes.values()) {
+    if (!info.extendsArray || info.decl === null) continue;
+    const sig = info.methods.get(name);
+    if (sig !== undefined && sig.abstract !== true) candidates.push(info);
+    else if (info.genericMethods?.has(name)) candidates.push(info);
+    else if (info.fields.has(name)) candidates.push(info);
+  }
+  return candidates.sort((a, b) => (a.def.name < b.def.name ? -1 : 1));
+}
+
+/** Why a direct call of `name` on `info` would bypass a prototype value the
+ * program may have put there: a legacy decorator wraps it, or the program
+ * reads, replaces or defines it on a class prototype. Null when the compiled
+ * method is the only answer. */
+function prototypeBypass(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  name: string,
+): "decorated" | "replaced" | null {
+  if (
+    info.legacyMemberDecorations?.some((d) => !d.static && d.kind === "method" && d.name === name)
+  )
+    return "decorated";
+  return lowerer.prototypeMethodAccesses.has(name) ? "replaced" : null;
+}
+
+/** Throws the named refusal for a prototype value a direct call would
+ * bypass. */
+function refusePrototypeBypass(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+  name: string,
+  why: "decorated" | "replaced",
+): never {
+  return lowerer.unsupported(
+    "SC1090",
+    access,
+    why === "decorated"
+      ? `calling '${name}' on an array where a class that extends Array has a decorated '${name}' (Node calls the prototype's wrapped method; a compiled direct call would bypass the decorator)`
+      : `calling '${name}' on an array where a class that extends Array's '${name}' is read, replaced or defined through its prototype (bind the receiver to the class's own type first)`,
+  );
+}
+
+/** The call `name` on the class `info`'s own method, over the array `ref`
+ * viewed as the class's instance. */
+function arrayOverrideCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  ref: IrExpr,
+  info: ClassInfo,
+  want: IrType,
+): IrExpr | null {
+  const name = access.name.text;
+  const loc = locOf(call);
+  const view = arrayClassView(info, ref, loc);
+  const found = lowerer.findMethodOn(info, name);
+  let direct: IrExpr;
+  if (found === null && info.fields.has(name)) {
+    // An own field shadowing the Array method: Node calls the field's value
+    // (and throws its "is not a function" TypeError when it is not
+    // callable), so the field is read off the class view and called with the
+    // call's arguments.
+    const fieldType = info.fields.get(name)!;
+    const field: IrExpr = {
+      kind: "fieldGet",
+      obj: view,
+      className: info.def.name,
+      field: name,
+      type: fieldType,
+      loc,
+    };
+    if (fieldType.kind === "func") {
+      const args = completeFuncValueArgs(lowerer, call, fieldType, loc);
+      direct = {
+        kind: "callValue",
+        callee: field,
+        receiver: lowerer.receiverFreeCallbackFields.has(name)
+          ? undefined
+          : lowerer.coerceToExpected(view, DYN),
+        args,
+        type: fieldType.ret,
+        loc,
+      } as IrExpr;
+    } else
+      // A field whose value is not a compiled function (an untyped slot, a
+      // union, or data): Node calls whatever the field holds, which the
+      // builtin signature cannot report. Refuse the call by name instead of
+      // running the builtin.
+      lowerer.unsupported(
+        "SC1090",
+        access,
+        `calling '${name}' on an array where a class that extends Array declares a field named '${name}' that is not a compiled function (Node calls the field's value; the builtin would run instead)`,
+      );
+  } else if (found !== null && found.sig.abstract !== true) {
+    // A legacy method decorator wraps the override on the prototype, and a
+    // program that reads or replaces the method's prototype value may run
+    // another function there. The direct call would bypass both, so the
+    // base-typed call refuses instead of answering with the compiled body.
+    const bypass =
+      prototypeBypass(lowerer, info, name) ??
+      (isClassCallback(lowerer, info, name) ? ("replaced" as const) : null);
+    if (bypass !== null) refusePrototypeBypass(lowerer, access, name, bypass);
+    const args = completeArgs(lowerer, call.arguments.nodes, found.sig.params, loc, call);
+    lowerer.noteEdge(`%${found.declarer.def.name}.${name}`);
+    direct = {
+      kind: "call",
+      callee: `%${found.declarer.def.name}.${name}`,
+      args: [view, ...args],
+      type: found.sig.ret,
+      loc,
+    };
+  } else {
+    // A generic override (`map<U>`): the only spelling TypeScript accepts
+    // for the generic Array methods. It monomorphizes per call site like
+    // every generic method.
+    const generic = findGenericMethodOn(lowerer, info, name);
+    if (generic === null) return null;
+    // The same prototype rule as a non-generic override: a program that
+    // reads, replaces or defines the method's prototype value may run
+    // another function there, which a direct call would bypass. A generic
+    // method is no entry in `methods`, so isClassCallback cannot see it.
+    const bypass = prototypeBypass(lowerer, info, name);
+    if (bypass !== null) refusePrototypeBypass(lowerer, access, name, bypass);
+    direct = lowerClassGenericMethodCall(lowerer, call, access, info, generic, view, true);
+  }
+  return typeEquals(direct.type, want)
+    ? direct
+    : lowerer.coerceToExpected(direct, want, direct.type);
+}
+
+/** A call to an Array prototype method on an array the checker types as a
+ * plain array (`const xs: number[] = instance; xs.push(1)`). Node finds the
+ * method on the instance's prototype chain, so an instance of a class
+ * declared `extends Array` that implements the method runs the class's
+ * method; every other array keeps the builtin. The receiver is evaluated
+ * once, the way a call evaluates it before its arguments, and only the
+ * branch the receiver's class selects runs. Programs whose Array subclasses
+ * implement none of the called names keep the plain lowering. */
+export function lowerWithArrayOverrideDispatch(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  lower: () => IrExpr | null,
+): IrExpr | null {
+  const name = access.name.text;
+  if (!programOverriddenArrayMethods(lowerer).has(name)) return lower();
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
+  if (mapped?.kind !== "array") return lower();
+  // Only a name the builtin lowering answers can be dispatched from:
+  // a class member the array lowering does not know (`add`, `top`) is the
+  // class path's call, which runs before this one.
+  if (!arrayMethodLoweringName(call, name)) return lower();
+  const candidates = arrayOverrideCandidates(lowerer, name);
+  if (candidates.length === 0) return lower();
+  const loc = locOf(call);
+  const receiver = lowerer.lowerExpr(access.expression);
+  const arrayType = receiver.type;
+  if (arrayType.kind !== "array") return lower();
+  // An instance has the class's element type: a string[] call never reaches a
+  // class that extends Array<number>.
+  const matching = candidates.filter((info) => {
+    const elem = arrayRootOf(info)?.extendsArray?.elem;
+    return elem !== undefined && typeEquals(elem, arrayType.elem);
+  });
+  if (matching.length === 0) return lower();
+  const local = lowerer.declareHiddenLocal("%arrayBaseReceiver", receiver.type);
+  const ref: IrExpr = { kind: "varRef", localId: local.id, type: receiver.type, loc };
+  const builtin = lowerer.withExpressionOverride(access.expression, ref, lower);
+  if (builtin === null) return null;
+  const branches: IrExpr[] = [];
+  const tests: ClassInfo[] = [];
+  for (const info of matching) {
+    const branch = arrayOverrideCall(lowerer, call, access, ref, info, builtin.type);
+    if (branch === null) continue;
+    branches.push(branch);
+    tests.push(info);
+  }
+  if (builtin.type.kind === "void") {
+    // A method that returns nothing has no value to select between: the
+    // class test becomes control flow, and the call's value is the empty
+    // function's.
+    let otherwise: IrStmt[] = [{ kind: "exprStmt", expr: builtin, loc }];
+    for (let i = branches.length - 1; i >= 0; i--)
+      otherwise = [
+        {
+          kind: "if",
+          cond: { kind: "instanceOf", value: ref, className: tests[i]!.def.name, type: BOOL, loc },
+          then: [{ kind: "exprStmt", expr: branches[i]!, loc }],
+          else_: otherwise,
+          loc,
+        },
+      ];
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: local.id, init: receiver, loc }, ...otherwise],
+      result: { kind: "call", callee: arrayVoidHelper(lowerer, loc), args: [], type: VOID, loc },
+      type: VOID,
+      loc,
+    };
+  }
+  let result: IrExpr = builtin;
+  for (let i = branches.length - 1; i >= 0; i--) {
+    result = {
+      kind: "ternary",
+      cond: { kind: "instanceOf", value: ref, className: tests[i]!.def.name, type: BOOL, loc },
+      then: branches[i]!,
+      else_: result,
+      type: builtin.type,
+      loc,
+    };
+  }
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: local.id, init: receiver, loc }],
+    result,
+    type: builtin.type,
+    loc,
+  };
+}
+
+/** Whether lowerArrayMethodCall answers the call `name(...)` (the names it
+ * lowers, plus the iterator spellings it takes without arguments). */
+function arrayMethodLoweringName(call: ts.CallExpression, name: string): boolean {
+  if (ARRAY_METHODS.has(name) || name === "sort" || name === "shift" || name === "splice")
+    return true;
+  return (
+    (name === "values" || name === "keys" || name === "entries") &&
+    call.arguments.nodes.length === 0
+  );
+}
+
+/** The empty function an override dispatch over a void method calls for
+ * its value (`forEach` returns nothing). */
+function arrayVoidHelper(lowerer: Lowerer, loc: SrcLoc): string {
+  const name = "%arrayDispatchVoid";
+  if (lowerer.liftedFnNamed(name) === undefined)
+    lowerer.liftedFns.push({ name, params: [], returnType: VOID, locals: [], body: [], loc });
+  return name;
 }
 
 /** The Array methods that create their result through ArraySpeciesCreate:
@@ -1003,6 +1715,15 @@ export function lowerArrayClassStaticCall(
   if (decl === undefined || !ts.isClassLikeDeclaration(decl)) return null;
   const info = arrayClassOfDecl(lowerer, decl);
   if (info === null || lowerer.findStaticOn(info, name)) return null;
+  // `Array.of`/`Array.from` adopt their result into an instance built from
+  // the class alone; a function-local class is built from the class value of
+  // its evaluation, which these calls do not carry.
+  if (info.localClass)
+    lowerer.unsupported(
+      "SC1090",
+      call,
+      `Array.${name} on an Array subclass declared inside a function`,
+    );
   const loc = locOf(call);
   const args = call.arguments.nodes;
   let ctorLength: number;

@@ -78,6 +78,15 @@ test("plain arguments keep the original entry points", () => {
   expect(body).not.toContain("_parts");
 });
 
+test("one static string argument takes the string-only entry", () => {
+  const log = logBody("console.log", [text("hello")]);
+  expect(log).toContain("call void @scr_console_log_str(ptr @");
+  expect(log).not.toContain("@scr_console_log(");
+  const error = logBody("console.error", [ref("label")]);
+  expect(error).toContain("call void @scr_console_error_str(ptr %");
+  expect(error).not.toContain("@scr_console_error(");
+});
+
 /** The module of `function take(value: unknown) { <conversion of value to the target>; }`
  * and the LLVM of `take`. The target is number[], or the record `{ x: number }`. */
 function conversionModule(

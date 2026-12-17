@@ -913,19 +913,19 @@
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": " with customInspect: false is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": " is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": "util.inspect of a promise value is not supported yet",
   "code": "SC2020"
  },
@@ -950,7 +950,7 @@
  {
   "file": "scr_inspect.c",
   "function": "scr_insp_format_read_options",
-  "message": "with a sorted option that is not a boolean has no lowering",
+  "message": "with a sorted option that is not a boolean or a comparison function has no lowering",
   "code": "SC2020"
  },
  {
@@ -968,7 +968,7 @@
  {
   "file": "scr_inspect.c",
   "function": "scr_insp_format_read_options",
-  "message": " option has no lowering",
+  "message": "with the showProxy option has no lowering",
   "code": "SC2020"
  },
  {

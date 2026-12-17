@@ -295,8 +295,10 @@ function escapeOfFunction(
       // `f.x`, `f.x = v`: members on the function value, not the value itself.
       // `.prototype` is the exception: its `constructor` is the function
       // again, so `f.prototype.constructor` could be constructed with new.
+      // `.bind` is the other: a bound copy is constructible as `new (f.bind(x))()`.
       if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
         if (parent.name.text === "prototype") reason = "its prototype exposes its constructor";
+        else if (parent.name.text === "bind") reason = "a bound copy of it is constructible";
         return;
       }
       if (ts.isNewExpression(parent) && parent.expression === node) {
@@ -343,8 +345,10 @@ function escapeOfFunction(
  * callers' uses of the result are followed: a result that is only called (or
  * read as a member, or stored once and then used so) cannot be constructed,
  * while a result handed on, cast, stored in a container, returned again, or
- * named by a `new` site can be. Anything the scan cannot follow answers a
- * reason, which keeps the named refusal. */
+ * named by a `new` site can be. Stored copies count under every name they are
+ * bound to, and `owner.call(...)`/`owner.apply(...)` answer the same result.
+ * Anything the scan cannot follow answers a reason, which keeps the named
+ * refusal. */
 function returnedValueEscapes(lowerer: Lowerer, owner: ts.FunctionLikeDeclaration): string | null {
   const ownerSymbols = functionNameSymbols(lowerer, owner);
   if (ownerSymbols.length === 0) return "its enclosing function has no name to follow";
@@ -355,6 +359,50 @@ function returnedValueEscapes(lowerer: Lowerer, owner: ts.FunctionLikeDeclaratio
   ];
   const seen = new Set<ts.Symbol>();
   let reason: string | null = null;
+  /** Follow what the caller does with `invocation`'s value, which is the
+   * returned function: `owner(...)`, `owner.call(...)` and `owner.apply(...)`
+   * all answer it. */
+  const followResult = (invocation: ts.Expression): void => {
+    const use = invocation.parent;
+    if (use === undefined) return;
+    if (ts.isCallExpression(use) && use.expression === invocation) return;
+    if (ts.isTypeOfExpression(use)) return;
+    if (ts.isPropertyAccessExpression(use) && use.expression === invocation) {
+      if (use.name.text === "prototype")
+        reason = "a caller reads the returned function's prototype";
+      return;
+    }
+    if (
+      ts.isVariableDeclaration(use) &&
+      use.initializer === invocation &&
+      ts.isIdentifier(use.name)
+    ) {
+      const stored = lowerer.checker.getSymbolAtLocation(use.name);
+      if (stored !== undefined) queue.push({ symbols: [stored], callResult: true });
+      return;
+    }
+    if (ts.isReturnStatement(use)) {
+      const next = enclosingPlainFunction(use);
+      const nextSymbols = next === null ? [] : functionNameSymbols(lowerer, next);
+      if (nextSymbols.length === 0) {
+        reason = "a caller returns the result again to code this scan cannot follow";
+        return;
+      }
+      queue.push({ symbols: nextSymbols, callResult: false });
+      return;
+    }
+    reason = `a caller uses the returned function ('${use.getText().slice(0, 40)}')`;
+  };
+  /** The call whose callee is `callee`, through parentheses. */
+  const callOfCallee = (callee: ts.Expression): ts.CallExpression | undefined => {
+    let outer = callee;
+    while (outer.parent !== undefined && ts.isParenthesizedExpression(outer.parent))
+      outer = outer.parent;
+    const parent = outer.parent;
+    return parent !== undefined && ts.isCallExpression(parent) && parent.expression === outer
+      ? parent
+      : undefined;
+  };
   while (queue.length > 0 && reason === null) {
     const { symbols, callResult } = queue.shift()!;
     const fresh = symbols.filter((symbol) => {
@@ -381,48 +429,44 @@ function returnedValueEscapes(lowerer: Lowerer, owner: ts.FunctionLikeDeclaratio
           return;
         }
         if (ts.isCallExpression(parent) && parent.expression === node) {
-          if (!callResult) {
-            // `owner(...)` answers the returned function: what the caller
-            // does with it is the next question.
-            const use = parent.parent;
-            if (use === undefined) return;
-            if (ts.isCallExpression(use) && use.expression === parent) return;
-            if (ts.isTypeOfExpression(use)) return;
-            if (ts.isPropertyAccessExpression(use) && use.expression === parent) {
-              if (use.name.text === "prototype")
-                reason = "a caller reads the returned function's prototype";
-              return;
-            }
-            if (
-              ts.isVariableDeclaration(use) &&
-              use.initializer === parent &&
-              ts.isIdentifier(use.name)
-            ) {
-              const stored = lowerer.checker.getSymbolAtLocation(use.name);
-              if (stored !== undefined) queue.push({ symbols: [stored], callResult: true });
-              return;
-            }
-            if (ts.isReturnStatement(use)) {
-              const next = enclosingPlainFunction(use);
-              const nextSymbols = next === null ? [] : functionNameSymbols(lowerer, next);
-              if (nextSymbols.length === 0) {
-                reason = "a caller returns the result again to code this scan cannot follow";
-                return;
-              }
-              queue.push({ symbols: nextSymbols, callResult: false });
-              return;
-            }
-            reason = `a caller uses the returned function ('${use.getText().slice(0, 40)}')`;
+          // `owner(...)` answers the returned function: what the caller does
+          // with it is the next question. Calling the returned function
+          // itself is not.
+          if (!callResult) followResult(parent);
+          return;
+        }
+        if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+          if (parent.name.text === "prototype") {
+            reason = "a caller reads the returned function's prototype";
+            return;
+          }
+          // A bound copy is callable and constructible: `new (f.bind(x))()`
+          // builds a new value from the same function.
+          if (parent.name.text === "bind") {
+            reason = "a caller binds the returned function into a value it can construct";
+            return;
+          }
+          // `owner.call(...)` and `owner.apply(...)` reach the factory without
+          // naming it as the callee, and their value is the returned function
+          // too. Reading those members without calling them is harmless.
+          if (!callResult && (parent.name.text === "call" || parent.name.text === "apply")) {
+            const invocation = callOfCallee(parent);
+            if (invocation !== undefined) followResult(invocation);
             return;
           }
           return;
         }
-        if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
-          if (parent.name.text === "prototype")
-            reason = "a caller reads the returned function's prototype";
-          return;
-        }
         if (ts.isVariableDeclaration(parent) && parent.initializer === node) {
+          // `const alias = value` is the same value under another name, so
+          // the alias's uses are the same question.
+          const alias = ts.isIdentifier(parent.name)
+            ? lowerer.checker.getSymbolAtLocation(parent.name)
+            : undefined;
+          if (alias === undefined) {
+            reason = `a caller hands the returned function on ('${parent.getText().slice(0, 40)}')`;
+            return;
+          }
+          queue.push({ symbols: [alias], callResult });
           return;
         }
         reason = `a caller hands the returned function on ('${parent.getText().slice(0, 40)}')`;

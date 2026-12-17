@@ -1260,16 +1260,15 @@ class Observations {
     }
     const unit = this.unitOf(type);
     if (unit === null) return null;
-    if (HANDLE_KINDS.has(type.kind)) {
-      const dataFields =
-        other !== null && other.kind === "record" ? this.snapshotDataFieldNames(other) : null;
-      if (dataFields !== null && dataFields.length === 0) return null;
-      const any = this.fieldWrites.get(`${unit}\0*`);
-      if (any !== undefined) return any;
-      return this.untypedWrite(type, dataFields);
-    }
+    const handle = HANDLE_KINDS.has(type.kind);
+    const dataFields =
+      handle && other !== null && other.kind === "record"
+        ? this.snapshotDataFieldNames(other)
+        : null;
+    if (handle && dataFields !== null && dataFields.length === 0) return null;
     const any = this.fieldWrites.get(`${unit}\0*`);
     if (any !== undefined) return any;
+    if (handle) return this.untypedWrite(type, dataFields);
     // Only a record or class on the other side narrows the fields that
     // matter: a tuple copied into an array shares every position.
     const shared =

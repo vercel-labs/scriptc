@@ -7576,6 +7576,10 @@ export class Lowerer {
     // What the class-identity helpers were last built as: rebuilt from the
     // class graph whenever an entry is missing.
     "classIdentityBuilt",
+    // The names of the classes whose statics a table reflection mutates
+    // (class-runtime-statics.ts reflectiveStaticClassNames): a memo of the
+    // class graph, recomputed when asked and never part of a unit's emission.
+    "reflectiveStaticClassNames",
     // A memo of each island module graph's top-level-await member
     // (node-islands/tla-graph.ts): a pure answer about files that ship
     // beside the program, recomputed when asked and never part of a unit's

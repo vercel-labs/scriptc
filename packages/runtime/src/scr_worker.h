@@ -78,7 +78,7 @@ ScrMailbox *scr_worker_thread_inbox(uint64_t id);
 bool scr_worker_post_to_inbox(ScrMailbox *inbox, uint64_t source, ScrMessage *message, uint64_t seq);
 /* Answers thread `sender`'s request `seq` with `result`; false when that
  * thread no longer exists. */
-bool scr_worker_post_messaging_result(uint64_t sender, uint64_t seq, int result);
+void scr_worker_post_messaging_result(uint64_t sender, uint64_t seq, int result);
 /* worker_threads.postMessageToThread(threadId, value[, transferList][,
  * timeout]) (the compiler's worker.postMessageToThread libCall): a promise
  * (+1) that settles once the destination thread ran its 'workerMessage'

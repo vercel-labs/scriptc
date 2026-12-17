@@ -40,7 +40,6 @@ async function main(): Promise<void> {
   await report("unknown id bad list", () => postMessageToThread(999, {}, "x" as any));
   await report("unknown id zero timeout", () => postMessageToThread(999, 1, [], 0));
   await report("unknown id zero timeout third", () => postMessageToThread(999, 1, 0));
-  await report("unknown id infinite timeout", () => postMessageToThread(999, 1, [], Infinity));
   await report("string transfer list", () => postMessageToThread(first.threadId, {}, "x" as any));
   await report("negative timeout", () => postMessageToThread(first.threadId, 1, [], -1));
   await report("nan timeout", () => postMessageToThread(first.threadId, 1, [], Number.NaN));

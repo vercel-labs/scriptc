@@ -1088,6 +1088,8 @@ static void scr_worker_port_arm(ScrWorkerPortWait *wait, double remaining) {
 
 /* The request's timeout fired: a wait whose deadline has not passed is
  * armed again, and one that has leaves the list with its promise rejected. */
+static ScrPromise *scr_worker_port_unanswered(ScrPromise *promise, bool timed_out);
+
 static void scr_worker_port_timeout(ScrClosure *closure) {
   ScrWorkerPortWait *wait = scr_box_get_ref(closure->caps[0]);
   if (!wait) return;
@@ -1096,11 +1098,8 @@ static void scr_worker_port_timeout(ScrClosure *closure) {
     if (remaining > 0) {
       scr_worker_port_arm(wait, remaining);
     } else {
-      static const char message[] = "Sending a message to another thread timed out";
       scr_worker_port_wait_unlist(wait);
-      scr_worker_port_reject(wait->promise, message, sizeof message - 1,
-                             "ERR_WORKER_MESSAGING_TIMEOUT");
-      scr_promise_release(wait->promise);
+      scr_promise_release(scr_worker_port_unanswered(wait->promise, true));
       wait->promise = NULL;
     }
   }
@@ -1109,7 +1108,7 @@ static void scr_worker_port_timeout(ScrClosure *closure) {
 
 /* The destination answered request `seq`: 1 delivered, 0 no listener, -1 a
  * listener threw. A request its timeout already settled is not listed. */
-static bool scr_worker_port_settle(uint64_t seq, int result) {
+static void scr_worker_port_settle(uint64_t seq, int result) {
   ScrWorkerPortWait **slot = &scr_worker_port_waits;
   ScrWorkerPortWait *previous = NULL;
   while (*slot && (*slot)->seq != seq) {
@@ -1117,7 +1116,7 @@ static bool scr_worker_port_settle(uint64_t seq, int result) {
     slot = &(*slot)->next;
   }
   ScrWorkerPortWait *wait = *slot;
-  if (!wait) return false;
+  if (!wait) return;
   *slot = wait->next;
   if (scr_worker_port_waits_tail == wait) scr_worker_port_waits_tail = previous;
   wait->next = NULL;
@@ -1130,12 +1129,9 @@ static bool scr_worker_port_settle(uint64_t seq, int result) {
                              "ERR_WORKER_MESSAGING_ERRORED");
       break;
     }
-    case 0: {
-      static const char message[] = "Cannot find the destination thread or listener";
-      scr_worker_port_reject(wait->promise, message, sizeof message - 1,
-                             "ERR_WORKER_MESSAGING_FAILED");
+    case 0:
+      (void)scr_worker_port_unanswered(wait->promise, false);
       break;
-    }
     default:
       scr_promise_fulfill_ref(wait->promise, scr_dyn_undefined(), scr_dyn_retain_v,
                               scr_dyn_release_v, scr_dyn_trace_v);
@@ -1144,7 +1140,6 @@ static bool scr_worker_port_settle(uint64_t seq, int result) {
   scr_promise_release(wait->promise);
   wait->promise = NULL;
   scr_worker_port_wait_release(wait);
-  return true;
 }
 
 /* The requests this thread still waits for when it exits: nothing observes

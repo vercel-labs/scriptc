@@ -2335,11 +2335,10 @@ int scr_process_worker_message_deliver(ScrDyn *value, double source) {
   return 1;
 }
 
+static ScrDyn *scr_pd_rejection_array(const ScrRejListener *list, size_t n);
+
 static ScrDyn *scr_process_worker_message_listeners(void) {
-  ScrDyn *out = scr_dyn_new_arr();
-  for (size_t i = 0; i < scr_nworker_message; i++)
-    scr_dyn_arr_push(out, scr_dyn_retain(scr_worker_message_listeners[i].fn));
-  return out;
+  return scr_pd_rejection_array(scr_worker_message_listeners, scr_nworker_message);
 }
 
 /* process.noDeprecation (0), process.throwDeprecation (1),
@@ -4694,9 +4693,7 @@ double scr_process_dyn_listener_count(ScrStr *name) {
 void scr_process_dyn_remove_all(ScrStr *name) {
   size_t registry;
   if (scr_pd_name(name, "workerMessage")) {
-    for (size_t i = 0; i < scr_nworker_message; i++)
-      scr_rej_release(&scr_worker_message_listeners[i]);
-    scr_nworker_message = 0;
+    scr_pd_clear_rejections(&scr_worker_message_listeners, &scr_nworker_message);
     return;
   }
   if (scr_pd_uncaught(name, &registry)) {
@@ -4741,9 +4738,7 @@ void scr_process_dyn_remove_everything(void) {
   for (size_t i = 0; i < scr_nwarn; i++) scr_dyn_release(scr_warn_listeners[i]);
   scr_nwarn = 0;
   scr_warn_default_removed = true;
-  for (size_t i = 0; i < scr_nworker_message; i++)
-    scr_rej_release(&scr_worker_message_listeners[i]);
-  scr_nworker_message = 0;
+  scr_pd_clear_rejections(&scr_worker_message_listeners, &scr_nworker_message);
 }
 
 /* ── process listeners/listenerCount/removeAllListeners ────────────────

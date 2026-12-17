@@ -207,12 +207,11 @@ bool scr_worker_post_to_inbox(ScrMailbox *inbox, uint64_t source, ScrMessage *me
   return true;
 }
 
-bool scr_worker_post_messaging_result(uint64_t sender, uint64_t seq, int result) {
+void scr_worker_post_messaging_result(uint64_t sender, uint64_t seq, int result) {
   ScrMailbox *inbox = scr_worker_thread_inbox(sender);
-  if (!inbox) return false;
+  if (!inbox) return;
   scr_mailbox_post(inbox, scr_worker_event(SCR_WORKER_MESSAGING_RESULT, seq, result, NULL));
   scr_mailbox_release(inbox);
-  return true;
 }
 
 ScrWorkerThread *scr_worker_thread_retain(ScrWorkerThread *worker) {

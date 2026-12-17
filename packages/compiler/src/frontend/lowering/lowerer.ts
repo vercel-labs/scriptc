@@ -9948,6 +9948,7 @@ export class Lowerer {
    * rejection propagates unchanged. */
   moduleNamespacePromiseDynValue(
     value: IrExpr & { type: IrType & { kind: "promise" } },
+    locals?: IrLocal[],
   ): IrExpr | null {
     const inner = value.type.inner;
     if (inner.kind !== "moduleNs") return null;
@@ -10011,10 +10012,18 @@ export class Lowerer {
     }
     // The mapped promise views the import promise: share its identity so a
     // Set or Map keyed by either one hashes and compares alike, and the
-    // per-site key cache can reuse one view.
+    // per-site key cache can reuse one view. `locals` is the list of the
+    // function the value becomes the body of (an adapter built by
+    // namespacePromiseFnAdapter): the slots then belong to that function, and
+    // the caller's own locals stay untouched.
     const promiseDyn: IrType & { kind: "promise" } = { kind: "promise", inner: DYN };
-    const sourceSlot = this.declareHiddenLocal("%nsPromiseSource", value.type);
-    const mappedSlot = this.declareHiddenLocal("%nsPromiseMapped", promiseDyn);
+    const sourceSlot: IrLocal = locals
+      ? { id: "%nsPromiseSource.0", name: "%nsPromiseSource", type: value.type, mutable: false }
+      : this.declareHiddenLocal("%nsPromiseSource", value.type);
+    const mappedSlot: IrLocal = locals
+      ? { id: "%nsPromiseMapped.0", name: "%nsPromiseMapped", type: promiseDyn, mutable: false }
+      : this.declareHiddenLocal("%nsPromiseMapped", promiseDyn);
+    if (locals) locals.push(sourceSlot, mappedSlot);
     return {
       kind: "seqExpr",
       stmts: [

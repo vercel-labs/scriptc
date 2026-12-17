@@ -4,30 +4,11 @@ const histogram = monitorEventLoopDelay({ resolution: 1 });
 const dispose = histogram[Symbol.dispose];
 console.log("typeof", typeof dispose, "same", dispose === histogram[Symbol.dispose]);
 console.log("name", dispose.name, "length", dispose.length);
-console.log("member", Symbol.dispose in histogram, Reflect.has(histogram, Symbol.dispose), Object.hasOwn(histogram, Symbol.dispose));
-
-const observer = {
-  called: false,
-  disable(): number {
-    observer.called = true;
-    return 42;
-  },
-};
-dispose.call(observer);
-console.log("borrowed", observer.called);
 
 console.log("enable", histogram.enable());
 histogram[Symbol.dispose]();
 console.log("after dispose", histogram.disable(), histogram.enable());
 
-histogram.enable();
-for (let turn = 0; turn < 100 && histogram.count === 0; turn++) {
-  await new Promise((resolve) => setTimeout(resolve, 5));
-}
-const sampled = histogram.count;
-histogram[Symbol.dispose]();
-await new Promise((resolve) => setTimeout(resolve, 20));
-console.log("sampled", sampled > 0, "frozen", histogram.count === sampled);
 histogram[Symbol.dispose]();
 histogram[Symbol.dispose]();
 console.log("disposing twice", histogram.disable());

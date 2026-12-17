@@ -2331,11 +2331,13 @@ static bool scr_dyn_primitive_kind(const ScrDyn *v);
 static ScrStr *scr_dyn_no_side_effects_to_string(const ScrDyn *d);
 static bool scr_dyn_in_on_primitive(const ScrDyn *v, const ScrStr *key);
 
-/* Pooled dyn nodes report their disposal to weak collections only: they
- * are never the native records the kept-source table is keyed by. */
+/* Pooled dyn nodes report their disposal to weak collections and to the
+ * Node-API observer: they are never the native records the kept-source
+ * table is keyed by. */
 static SCR_TL bool scr_weak_observing;
 SCR_TL void (*scr_napi_dispose_hook)(void *obj) = NULL;
 static void scr_weak_disposed(void *key);
+static void scr_dispose_observers(void *object);
 /* One bit per observed address, shared by every client of the dispose hook
  * (weak keys, kept record sources, record links): a client sets the bit when
  * an address enters its table, and the bits are cleared once every table is
@@ -2409,9 +2411,20 @@ static inline void scr_dispose_filter_emptied(void) {
 void scr_napi_observe_disposal(const void *obj) {
   scr_weak_observing = true;
   scr_dispose_note(obj);
+  /* Node-API weak references are state on an arbitrary object, with no
+   * table of its own that the collector could consult: arm the one
+   * weak-dispose hook so every freed object reaches this unit's observer
+   * dispatcher. Without it a ring the collector frees reports no disposal,
+   * and a reference to it would answer freed memory. */
+  scr_weak_dispose_hook = &scr_dispose_observers;
 }
 static inline void scr_dyn_weak_dispose(ScrDyn *d) {
-  if (scr_weak_maybe_key(d)) scr_weak_disposed(d);
+  if (!scr_weak_maybe_key(d)) return;
+  /* A pooled node is not a native record, so the kept-source, record-link
+   * and instance-prototype tables cannot hold it: the Node-API observer and
+   * the weak-key table are the two the pooled free reports. */
+  if (scr_napi_dispose_hook) scr_napi_dispose_hook(d);
+  scr_weak_disposed(d);
 }
 
 /* Prototypes that Object.setPrototypeOf gave program class instances, by
@@ -2437,7 +2450,6 @@ typedef struct {
 } ScrInstanceProto;
 static SCR_TL ScrInstanceProto *scr_instance_protos; /* open addressing, linear probes */
 static SCR_TL size_t scr_instance_proto_capacity;      /* a power of two, or 0 */
-static void scr_dispose_observers(void *object);
 
 static inline size_t scr_instance_proto_bucket(const void *instance) {
   uintptr_t h = (uintptr_t)instance >> 4;
@@ -7216,6 +7228,10 @@ static __attribute__((noinline)) void scr_dispose_observed(void *object) {
   if (scr_deleted_key_count) scr_deleted_key_disposed(object);
   if (scr_record_link_count) scr_record_link_disposed(object);
   if (scr_instance_proto_count) scr_instance_proto_disposed(object);
+  /* Last, so this unit's tables are consistent before a finalizer runs:
+   * Node-API weak references, wraps and type tags on the freed object are
+   * dropped here, and a wrap's callback may free more objects. */
+  if (scr_napi_dispose_hook) scr_napi_dispose_hook(object);
 }
 
 #ifdef SCR_JS_OBJECT_MODEL
@@ -29284,7 +29300,6 @@ static void scr_weak_map_gcfree(void *ptr) {
 }
 
 static void scr_weak_disposed(void *key) {
-  if (scr_napi_dispose_hook) scr_napi_dispose_hook(key);
   for (;;) {
     ScrWeakKeySlot *slot = scr_weak_key_slot(key);
     if (!slot) return;

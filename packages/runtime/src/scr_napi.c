@@ -1363,6 +1363,10 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
      * then reads each prototype with the array as the receiver. */
     return scr_dyn_arr_named_get(target, name);
   }
+  /* A typed capsule answers from its view, which carries the array's own
+   * prototype override, so an inherited index reaches the key. */
+  if (target->kind == SCR_DYN_TYPED_REF)
+    return scr_dyn_option_read(target, name->data, name->len);
   return scr_dyn_obj_read(target, name->data, name->len);
 }
 
@@ -1961,6 +1965,10 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
       ScrStr *key = scr_str_new(key_text, (size_t)length);
       value = scr_dyn_arr_named_get(target, key);
       scr_str_release(key);
+    } else if (target->kind == SCR_DYN_TYPED_REF) {
+      /* A typed capsule answers from its view, so the index the array's own
+       * prototype holds is read like any other inherited element. */
+      value = scr_dyn_option_read(target, key_text, (size_t)length);
     } else {
       value = scr_dyn_obj_read(target, key_text, (size_t)length);
     }

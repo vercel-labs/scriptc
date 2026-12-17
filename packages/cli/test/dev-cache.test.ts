@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import { prepareCacheRoot, trustedCacheEntry } from "../dev/paths.mjs";
+import { entryExists, prepareCacheRoot, trustedCacheEntry } from "../dev/paths.mjs";
 
 const temporary: string[] = [];
 
@@ -75,5 +75,17 @@ describe("a transform cache entry", () => {
 
   test("is refused when it is missing", () => {
     expect(trustedCacheEntry(join(directory(), "absent.js"))).toBe(false);
+  });
+
+  // Windows trusts an entry by its presence alone, since it has no owner or mode
+  // bits, so the presence check is the whole of that platform's decision and is
+  // tested on every platform here.
+  test("is refused when the presence check finds no file", () => {
+    const root = directory();
+    expect(entryExists(join(root, "absent.js"))).toBe(false);
+    mkdirSync(join(root, "entry-dir.js"));
+    expect(entryExists(join(root, "entry-dir.js"))).toBe(false);
+    writeFileSync(join(root, "entry.js"), "export {};\n");
+    expect(entryExists(join(root, "entry.js"))).toBe(true);
   });
 });

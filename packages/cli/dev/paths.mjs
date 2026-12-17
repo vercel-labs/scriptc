@@ -117,8 +117,22 @@ export function ensurePrivateDirectory(directory, { owner = currentUid(), hint }
  * sharing the cache directory can plant or swap an entry, and a cached
  * transform is JavaScript this process runs, so an entry that fails this
  * check is a miss, never a hit. */
+/** Whether an entry path names a regular file, for the platforms whose only
+ * check is that the entry is still there. A path another process removed
+ * between the lookup and the read is a miss, never a hit. */
+export function entryExists(path) {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function trustedCacheEntry(path, { owner = currentUid() } = {}) {
-  if (process.platform === "win32") return true;
+  // Windows has no owner or mode bits to check, but an entry that is not there
+  // is still a miss: another process may remove an entry between a lookup and
+  // its read, and a missing path must never be answered as a trusted hit.
+  if (process.platform === "win32") return entryExists(path);
   let stats;
   try {
     stats = lstatSync(path);

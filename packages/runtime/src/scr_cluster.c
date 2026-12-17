@@ -681,7 +681,7 @@ void scr_cluster_message_dispatch(ScrChild *child, ScrDyn *message) {
     w->state = "online";
     ScrDyn *self = scr_cl_worker_handle(w);
     ScrDyn *args[] = {self};
-    scr_cl_ls_emit(&w->ls, w, "online", args, 1);
+    scr_cl_ls_emit(&w->ls, NULL, "online", args, 1);
     scr_cl_ls_emit(&scr_cl_events, NULL, "online", args, 1);
     scr_dyn_release(self);
   }
@@ -919,7 +919,7 @@ static ScrDyn *scr_cl_worker_invoke(void *h, ScrDyn *self, const char *method,
     return scr_dyn_retain(self);
   }
   if (!strcmp(method, "emit") && a0->kind == SCR_DYN_STR) {
-    scr_cl_ls_emit(&w->ls, w, a0->v.str->data, argc > 1 ? args + 1 : NULL, argc - 1);
+    scr_cl_ls_emit(&w->ls, NULL, a0->v.str->data, argc > 1 ? args + 1 : NULL, argc - 1);
     return scr_dyn_new_bool(true);
   }
   char msg[160];
@@ -982,7 +982,7 @@ static void scr_cl_worker_message(ScrClusterWorker *w, ScrDyn *message) {
   scr_cl_ls_emit(&scr_cl_events, NULL, "message", cluster_args, 3);
   scr_dyn_release(self);
   ScrDyn *worker_args[] = {message, handle};
-  scr_cl_ls_emit(&w->ls, w, "message", worker_args, 2);
+  scr_cl_ls_emit(&w->ls, NULL, "message", worker_args, 2);
   scr_dyn_release(handle);
 }
 
@@ -1011,7 +1011,7 @@ static void scr_cl_child_exit_thunk(ScrClosure *cb, bool has_code, double code,
     scr_str_release(text);
   }
   ScrDyn *worker_args[] = {code_arg, signal_arg};
-  scr_cl_ls_emit(&w->ls, w, "exit", worker_args, 2);
+  scr_cl_ls_emit(&w->ls, NULL, "exit", worker_args, 2);
   ScrDyn *self = scr_cl_worker_handle(w);
   ScrDyn *cluster_args[] = {self, code_arg, signal_arg};
   scr_cl_ls_emit(&scr_cl_events, NULL, "exit", cluster_args, 3);
@@ -1032,7 +1032,7 @@ static void scr_cl_child_disconnect_thunk(ScrClosure *cb) {
   ScrClusterWorker *w = scr_cl_box_of(cb);
   if (w == NULL) return;
   w->state = "disconnected";
-  scr_cl_ls_emit(&w->ls, w, "disconnect", NULL, 0);
+  scr_cl_ls_emit(&w->ls, NULL, "disconnect", NULL, 0);
   ScrDyn *self = scr_cl_worker_handle(w);
   ScrDyn *args[] = {self};
   scr_cl_ls_emit(&scr_cl_events, NULL, "disconnect", args, 1);
@@ -1052,7 +1052,7 @@ static void scr_cl_child_error_thunk(ScrClosure *cb, ScrStr *msg) {
   /* Node answers a launch that could not start on the worker alone: the
    * cluster-level listener does not see it. */
   ScrDyn *worker_args[] = {error};
-  scr_cl_ls_emit(&w->ls, w, "error", worker_args, 1);
+  scr_cl_ls_emit(&w->ls, NULL, "error", worker_args, 1);
   scr_dyn_release(error);
   scr_clw_release(w);
 }
@@ -1305,14 +1305,14 @@ static void scr_cl_self_message(ScrClosure *cb, ScrDyn *message) {
   if (scr_cl_self == NULL) return;
   ScrDyn *handle = scr_cl_undefined();
   ScrDyn *args[] = {message, handle};
-  scr_cl_ls_emit(&scr_cl_self->ls, scr_cl_self, "message", args, 2);
+  scr_cl_ls_emit(&scr_cl_self->ls, NULL, "message", args, 2);
   scr_dyn_release(handle);
 }
 
 static void scr_cl_self_disconnect(ScrClosure *cb) {
   (void)cb;
   if (scr_cl_self == NULL) return;
-  scr_cl_ls_emit(&scr_cl_self->ls, scr_cl_self, "disconnect", NULL, 0);
+  scr_cl_ls_emit(&scr_cl_self->ls, NULL, "disconnect", NULL, 0);
   if (!scr_cl_self->exited_after_disconnect) scr_process_exit(0);
 }
 

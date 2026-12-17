@@ -2008,17 +2008,8 @@ void scr_dgram_bind_sync_chk(ScrDgramSocket *s, const ScrDyn *options) {
   ScrStr *host = has_host && a->kind == SCR_DYN_STR ? scr_str_retain(a->v.str) : scr_str_new("", 0);
   if (has_host && a->kind != SCR_DYN_STR) {
     scr_dyn_arg_type_fail("options.address", "of type string", a);
-  } else {
-    ScrDyn *exclusive = NULL;
-    bool requested_exclusive = false;
-    if (!empty && scr_dgram_opt_read(v, "exclusive", 9, &exclusive)) {
-      requested_exclusive = scr_dgram_dyn_truthy(exclusive);
-      scr_dyn_release(exclusive);
-    }
-    if (!scr_exc_pending()) {
-      scr_dgram_bind_sync(s, port, host, has_host);
-      if (!scr_exc_pending()) s->bind_exclusive = requested_exclusive;
-    }
+  } else if (!scr_exc_pending()) {
+    scr_dgram_bind_sync(s, port, host, has_host);
   }
   scr_str_release(host);
   scr_dyn_release(a);

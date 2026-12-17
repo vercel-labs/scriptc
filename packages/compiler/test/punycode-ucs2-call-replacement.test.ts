@@ -153,3 +153,93 @@ test("a same-named member of another object replaces nothing", async () => {
   expect(lib).toContain("punycode.ucs2Decode");
   expect(dyn).not.toContain("punycode.ucs2.decode");
 });
+
+test("a reflective write to a ucs2 method counts as a replacement", async () => {
+  // Object.defineProperty installs the same property an assignment does, so a
+  // direct call has to read the member off the object just the same. The
+  // extracted call shape reads it already and must keep answering the same
+  // function.
+  const module = await compileToIr([
+    'import * as punycode from "node:punycode";',
+    REPLACEMENT,
+    'Object.defineProperty(punycode.ucs2, "decode", { value: f });',
+    "const extracted = punycode.ucs2.decode;",
+    'console.log(punycode.ucs2.decode("a").join(","), extracted("a").join(","));',
+    "",
+  ]);
+  const { lib, dyn } = calls(module);
+  expect(dyn).toContain("punycode.ucs2.decode");
+  expect(lib).not.toContain("punycode.ucs2Decode");
+});
+
+test("Object.assign, Reflect.set and Reflect.deleteProperty count too", async () => {
+  const assign = await compileToIr([
+    'import * as punycode from "node:punycode";',
+    ENCODE_REPLACEMENT,
+    "Object.assign(punycode.ucs2, { encode: g });",
+    "console.log(punycode.ucs2.encode([109, 97]));",
+    "",
+  ]);
+  expect(calls(assign).dyn).toContain("punycode.ucs2.encode");
+  expect(calls(assign).lib).not.toContain("punycode.ucs2Encode");
+
+  const reflect = await compileToIr([
+    'import * as punycode from "node:punycode";',
+    REPLACEMENT,
+    'Reflect.set(punycode.ucs2, "decode", f);',
+    'console.log(punycode.ucs2.decode("a").join(","));',
+    "",
+  ]);
+  expect(calls(reflect).dyn).toContain("punycode.ucs2.decode");
+  expect(calls(reflect).lib).not.toContain("punycode.ucs2Decode");
+
+  const deleted = await compileToIr([
+    'import * as punycode from "node:punycode";',
+    'Reflect.deleteProperty(punycode.ucs2, "decode");',
+    'try { console.log(punycode.ucs2.decode("a").length); } catch { console.log("threw"); }',
+    "",
+  ]);
+  expect(calls(deleted).dyn).toContain("punycode.ucs2.decode");
+  expect(calls(deleted).lib).not.toContain("punycode.ucs2Decode");
+});
+
+test("a reflective write of another key, or with the object as a source, replaces nothing", async () => {
+  const otherKey = await compileToIr([
+    'import * as punycode from "node:punycode";',
+    REPLACEMENT,
+    'Object.defineProperty(punycode.ucs2, "toString", { value: f });',
+    'console.log(punycode.ucs2.decode("a").join(","));',
+    "",
+  ]);
+  expect(calls(otherKey).lib).toContain("punycode.ucs2Decode");
+
+  const source = await compileToIr([
+    'import * as punycode from "node:punycode";',
+    "const copy = Object.assign({}, punycode.ucs2);",
+    'console.log(copy.decode("a").length, punycode.ucs2.decode("a").length);',
+    "",
+  ]);
+  expect(calls(source).lib).toContain("punycode.ucs2Decode");
+});
+
+test("many writes through a long alias chain still find the replacement", async () => {
+  // The scan resolves each binding once, so this shape costs one chain walk
+  // rather than one per write.
+  const source: string[] = [
+    'import * as punycode from "node:punycode";',
+    REPLACEMENT,
+    "const a0 = punycode.ucs2;",
+  ];
+  for (let i = 1; i < 200; i++) source.push(`const a${i} = a${i - 1};`);
+  for (let i = 0; i < 200; i++) source.push(`a199.decode = f;`);
+  source.push('console.log(punycode.ucs2.decode("a").join(","));', "");
+  const started = performance.now();
+  const module = await compileToIr(source);
+  const elapsed = performance.now() - started;
+  const { lib, dyn } = calls(module);
+  expect(dyn).toContain("punycode.ucs2.decode");
+  expect(lib).not.toContain("punycode.ucs2Decode");
+  // A bound this loose only catches a blow-up; the assertions above are what
+  // pin the answer.
+  expect(elapsed).toBeLessThan(30_000);
+});

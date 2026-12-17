@@ -23,6 +23,7 @@ import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import { isAssignmentOperator, staticMemberKey } from "./builtin-member-writes.js";
 import { lowerSpreadArgsCall } from "./call-arguments.js";
 import { v8CalleeText } from "./expressions/narrowing.js";
+import { stdlibGlobalNameOf } from "./surfaces.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** The members of node:punycode's ucs2 object that a program calls
@@ -31,8 +32,13 @@ const REPLACEABLE_METHODS: ReadonlySet<string> = new Set(["decode", "encode"]);
 
 /** Whether `expr` evaluates to node:punycode's ucs2 object: the module member
  * `punycode.ucs2`, the named import of `ucs2`, or a variable initialized with
- * either. */
-export function isPunycodeUcs2ObjectExpr(lowerer: Lowerer, expr: ts.Expression): boolean {
+ * either. `seen` is the caller's memo of bindings and their answer, so a scan
+ * over many writes that share an alias chain resolves each binding once. */
+export function isPunycodeUcs2ObjectExpr(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen?: Map<ts.Symbol, boolean>,
+): boolean {
   const value = withoutParenthesesTypeWrappers(expr);
   if (ts.isPropertyAccessExpression(value) && !value.questionDotToken) {
     const bi = lowerer.builtinMemberOf(value);
@@ -49,10 +55,20 @@ export function isPunycodeUcs2ObjectExpr(lowerer: Lowerer, expr: ts.Expression):
   const imported = lowerer.builtinImportOf(value);
   if (imported !== null && imported.module === "punycode" && imported.member === "ucs2")
     return true;
-  const decl = lowerer.checker.getSymbolAtLocation(value)?.valueDeclaration;
-  if (decl === undefined || !ts.isVariableDeclaration(decl) || decl.initializer === undefined)
-    return false;
-  return isPunycodeUcs2ObjectExpr(lowerer, decl.initializer);
+  const symbol = lowerer.checker.getSymbolAtLocation(value);
+  if (symbol === undefined) return false;
+  const known = seen?.get(symbol);
+  if (known !== undefined) return known;
+  const decl = symbol.valueDeclaration;
+  let result = false;
+  if (decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
+    // A binding that reaches itself (`const a = a`) answers false rather than
+    // resolving forever.
+    seen?.set(symbol, false);
+    result = isPunycodeUcs2ObjectExpr(lowerer, decl.initializer, seen);
+  }
+  seen?.set(symbol, result);
+  return result;
 }
 
 /** Whether some source replaces or deletes `ucs2.decode` or `ucs2.encode` on
@@ -62,6 +78,13 @@ export function isPunycodeUcs2ObjectExpr(lowerer: Lowerer, expr: ts.Expression):
 export function programReplacesPunycodeUcs2Method(lowerer: Lowerer): boolean {
   if (lowerer.replacesPunycodeUcs2Method !== null) return lowerer.replacesPunycodeUcs2Method;
   let found = false;
+  /** Binding -> whether it holds the ucs2 object. One memo for the whole scan:
+   * a program whose writes share a long alias chain then resolves each binding
+   * once instead of re-walking the chain for every write. */
+  const aliases = new Map<ts.Symbol, boolean>();
+  /** Whether `receiver` is the ucs2 object. */
+  const isObject = (receiver: ts.Expression | undefined): boolean =>
+    receiver !== undefined && isPunycodeUcs2ObjectExpr(lowerer, receiver, aliases);
   /** Whether `target` is a write of one of the object's two methods. */
   const isMethodTarget = (target: ts.Expression): boolean => {
     const member = staticMemberKey(lowerer, target);
@@ -70,7 +93,36 @@ export function programReplacesPunycodeUcs2Method(lowerer: Lowerer): boolean {
       ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)
         ? target.expression
         : undefined;
-    return receiver !== undefined && isPunycodeUcs2ObjectExpr(lowerer, receiver);
+    return isObject(receiver);
+  };
+  /** The calls that write a member of their first argument, as
+   * builtin-member-writes.ts lists them. */
+  const isWriteCall = (holder: string, method: string): boolean => {
+    if (holder === "Object")
+      return method === "defineProperty" || method === "defineProperties" || method === "assign";
+    if (holder === "Reflect")
+      return method === "defineProperty" || method === "set" || method === "deleteProperty";
+    return false;
+  };
+  /** Whether `call` writes a member of the ucs2 object. The key a write names
+   * is read when it is a literal and is unknown otherwise (a computed key, a
+   * descriptor or source held in a variable), so such a call counts: it can
+   * install either method. */
+  const writesMethod = (call: ts.CallExpression): boolean => {
+    const callee = withoutParenthesesTypeWrappers(call.expression);
+    if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression)) return false;
+    const holder = callee.expression.text;
+    const method = callee.name.text;
+    if (!isWriteCall(holder, method)) return false;
+    if (stdlibGlobalNameOf(lowerer, callee.expression) !== holder) return false;
+    const args = call.arguments.nodes;
+    if (!isObject(args[0])) return false;
+    const key = args[1];
+    const spelled = key === undefined ? undefined : withoutParenthesesTypeWrappers(key);
+    if (spelled === undefined) return true;
+    if (ts.isStringLiteral(spelled) || ts.isNoSubstitutionTemplateLiteral(spelled))
+      return REPLACEABLE_METHODS.has(spelled.text);
+    return true;
   };
   const walk = (node: ts.Node): void => {
     if (found) return;
@@ -83,6 +135,10 @@ export function programReplacesPunycodeUcs2Method(lowerer: Lowerer): boolean {
       return;
     }
     if (ts.isDeleteExpression(node) && isMethodTarget(node.expression)) {
+      found = true;
+      return;
+    }
+    if (ts.isCallExpression(node) && writesMethod(node)) {
       found = true;
       return;
     }

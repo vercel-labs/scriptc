@@ -7,7 +7,13 @@ import {
   type BundledLinkOptions,
   type BundledSysroot,
 } from "./bundled-link.js";
-import { LINUX_ARM64_GNU_TARGET, LINUX_X64_GNU_TARGET, LINUX_X64_MUSL_TARGET } from "./targets.js";
+import {
+  LINUX_ARM64_GNU_TARGET,
+  LINUX_X64_GNU_TARGET,
+  LINUX_X64_MUSL_TARGET,
+  MACOS_ARM64_TARGET,
+  WINDOWS_X64_MSVC_TARGET,
+} from "./targets.js";
 
 const GLIBC_FILES = [
   "Scrt1.o",
@@ -115,6 +121,106 @@ describe("bundled ELF link plans", () => {
     );
     expect(plan.args).toContain("aarch64linux");
     expect(plan.args).toContain("/lib/ld-linux-aarch64.so.1");
+  });
+});
+
+const macSysroot: BundledSysroot = {
+  libc: "darwin",
+  version: "14.0",
+  files: ["libSystem.tbd", "libcompiler_rt.a"].map(
+    (id) => ({ id, path: `/sysroot/${id}` }) as never,
+  ),
+};
+
+const windowsSysroot: BundledSysroot = {
+  libc: "ucrt",
+  version: "10.0",
+  files: [
+    "crt2.obj",
+    "libmingw32.lib",
+    "zigc.lib",
+    "compiler_rt.lib",
+    "kernel32.lib",
+    "api-ms-win-crt-runtime-l1-1-0.lib",
+  ].map((id) => ({ id, path: `/sysroot/${id}` }) as never),
+};
+
+describe("bundled Mach-O and COFF link plans", () => {
+  test("a macOS link names libSystem.tbd, compiler-rt and an ad-hoc signature", () => {
+    const plan = bundledLinkPlan(
+      options({
+        target: MACOS_ARM64_TARGET,
+        sysroot: macSysroot,
+        systemLibraries: ["System"],
+      }),
+    );
+    expect(plan.flavor).toBe("macho");
+    expect(plan.args).toContain("-arch");
+    expect(plan.args).toContain("arm64");
+    expect(plan.args).toContain("-platform_version");
+    expect(plan.args).toContain("_main");
+    expect(plan.args).toContain("/sysroot/libSystem.tbd");
+    expect(plan.args).toContain("/sysroot/libcompiler_rt.a");
+    expect(plan.args).toContain("-adhoc_codesign");
+    expect(plan.args).toContain("-dead_strip");
+    const x64 = bundledLinkPlan(
+      options({
+        target: { ...MACOS_ARM64_TARGET, architecture: "x64", name: "macos-x64" },
+        sysroot: macSysroot,
+        systemLibraries: ["System"],
+      }),
+    );
+    expect(x64.args).toContain("x86_64");
+    expect(x64.args).not.toContain("-adhoc_codesign");
+  });
+
+  test("a Windows link uses the MinGW driver with the UCRT imports", () => {
+    const plan = bundledLinkPlan(
+      options({
+        target: WINDOWS_X64_MSVC_TARGET,
+        sysroot: windowsSysroot,
+        systemLibraries: ["kernel32"],
+      }),
+    );
+    expect(plan.flavor).toBe("coff");
+    expect(plan.args).toContain("-lldmingw");
+    expect(plan.args).toContain("-MACHINE:X64");
+    expect(plan.args).toContain("-SUBSYSTEM:CONSOLE");
+    expect(plan.args).toContain("/sysroot/crt2.obj");
+    expect(plan.args).toContain("/sysroot/libmingw32.lib");
+    expect(plan.args).toContain("/sysroot/compiler_rt.lib");
+    expect(plan.args).toContain("/sysroot/api-ms-win-crt-runtime-l1-1-0.lib");
+    const gui = bundledLinkPlan(
+      options({
+        target: WINDOWS_X64_MSVC_TARGET,
+        sysroot: windowsSysroot,
+        systemLibraries: ["kernel32"],
+        windowsSubsystem: "gui",
+      }),
+    );
+    expect(gui.args).toContain("-SUBSYSTEM:WINDOWS");
+  });
+
+  test("platform toolkits the pack lacks need a system driver", () => {
+    expect(
+      bundledLinkRefusal(
+        options({
+          target: MACOS_ARM64_TARGET,
+          sysroot: macSysroot,
+          systemLibraries: ["System"],
+          frameworks: ["Cocoa"],
+        }),
+      ),
+    ).toMatch(/-framework Cocoa/);
+    expect(
+      bundledLinkRefusal(
+        options({
+          target: WINDOWS_X64_MSVC_TARGET,
+          sysroot: windowsSysroot,
+          systemLibraries: ["ssl"],
+        }),
+      ),
+    ).toMatch(/-lssl/);
   });
 });
 

@@ -21,6 +21,7 @@ const artifacts = [
   ...manifest.archives,
   ...(manifest.data ?? []),
   ...(manifest.headers ?? []),
+  ...(manifest.sysroot?.files ?? []),
 ];
 for (const artifact of artifacts) {
   const bytes = await readFile(join(root, artifact.path));

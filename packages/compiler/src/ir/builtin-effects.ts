@@ -460,6 +460,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "insp.formatList",
   "insp.formatWithOptions",
   "insp.inspect",
+  "insp.inspectValue",
   "insp.inspectDir",
   // A getter the walk invokes renders its result, and that rendering can
   // refuse (SC2020) exactly like the walk's own.
@@ -1123,6 +1124,10 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "promise.raceDynEntry",
   "dyn.hasKey",
   "dyn.in",
+  // `receiver.hasOwnProperty(k)` on a null-prototype dictionary, or on an own
+  // member that is not callable, throws Node's TypeError "<access> is not a
+  // function" (scr_dyn_require_own_method, before any key is read).
+  "dyn.requireOwnMethod",
   "child.kill",
   // child.dispose sends SIGTERM through the same kill path; a Node-island
   // child's kill may emit the synchronous 'error' that path can raise.
@@ -1263,6 +1268,11 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "qs.escape",
   "qs.escapeValue",
   "qs.parseCustom",
+  // qs.parseDynCustom calls the program's decodeURIComponent for every key and
+  // value (scr_dyn_call), and raises SC2020 when it answers a value that is
+  // not a string. A decoder that throws is Node's fallback, not a throw of
+  // this call.
+  "qs.parseDynCustom",
   "qs.stringifyCustom",
   "qs.separator",
   "qs.stringify",

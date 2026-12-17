@@ -1790,9 +1790,7 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
     if (!scr_fs_cb_chk(callback, "cb")) return NULL;
     ScrFsCp *job = scr_fs_cp_begin(scr_fs_cb_arg(args, argc, 0), scr_fs_cb_arg(args, argc, 1), options);
     if (!job) return NULL;
-    scr_fs_cp_run(job, true);
-    scr_fs_cp_free(job);
-    scr_fs_cb_schedule(callback, scr_exc_pending() ? NULL : scr_dyn_retain(scr_dyn_undefined()), NULL);
+    scr_fs_cp_cb(job, callback);
     return scr_dyn_retain(scr_dyn_undefined());
   }
   if (!strcmp(op, "statfs")) {

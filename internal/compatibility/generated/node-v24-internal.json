@@ -30662,6 +30662,7 @@
           "tests/corpus/2211-dc-trace-promise.cjs",
           "tests/corpus/2214-dc-bind-store.cjs",
           "tests/corpus/child-process-diagnostics-channel.cjs",
+          "tests/corpus/dc-non-als-bind-store.ts",
           "tests/corpus/diagnostics-channel-audit.cjs",
           "tests/corpus/diagnostics-channel-console-instance.cjs",
           "tests/corpus/diagnostics-channel-console.cjs",
@@ -32574,10 +32575,11 @@
         "inherited": false
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:diagnostics_channel.channel.bindStore",
         "tests": [
           "tests/corpus/2214-dc-bind-store.cjs",
+          "tests/corpus/dc-non-als-bind-store.ts",
           "tests/corpus/diagnostics-channel-store-order.cjs",
           "tests/corpus/diagnostics-channel-store-mutation.cjs",
           "tests/corpus/diagnostics-channel-audit.cjs"
@@ -32603,10 +32605,11 @@
         "inherited": false
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:diagnostics_channel.channel.unbindStore",
         "tests": [
           "tests/corpus/2214-dc-bind-store.cjs",
+          "tests/corpus/dc-non-als-bind-store.ts",
           "tests/corpus/diagnostics-channel-store-order.cjs",
           "tests/corpus/diagnostics-channel-store-mutation.cjs",
           "tests/corpus/diagnostics-channel-audit.cjs"
@@ -32632,10 +32635,11 @@
         "inherited": false
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:diagnostics_channel.channel.runStores",
         "tests": [
           "tests/corpus/2214-dc-bind-store.cjs",
+          "tests/corpus/dc-non-als-bind-store.ts",
           "tests/corpus/diagnostics-channel-store-order.cjs",
           "tests/corpus/diagnostics-channel-store-mutation.cjs",
           "tests/corpus/diagnostics-channel-audit.cjs"
@@ -111905,6 +111909,7 @@
           "tests/corpus/util-inspect-options.ts",
           "tests/corpus/util-inspect-promise-state.ts",
           "tests/corpus/util-inspect-regexp-hidden.ts",
+          "tests/corpus/util-inspect-stylize-options.ts",
           "tests/corpus/util-mark-promise-handled-args.cjs",
           "tests/corpus/util-mark-promise-handled.ts",
           "tests/corpus/util-mime-object-view.ts",
@@ -113407,7 +113412,8 @@
           "tests/corpus/util-inspect-colors-errors.ts",
           "tests/corpus/util-inspect-colors-escaped-cwd.ts",
           "tests/corpus/util-inspect-compact-true.ts",
-          "tests/corpus/util-inspect-options-calls.mjs"
+          "tests/corpus/util-inspect-options-calls.mjs",
+          "tests/corpus/util-inspect-stylize-options.ts"
         ]
       },
       "anchorSource": "exact"
@@ -113447,7 +113453,8 @@
           "tests/corpus/util-inspect-colors-errors.ts",
           "tests/corpus/util-inspect-colors-escaped-cwd.ts",
           "tests/corpus/util-inspect-compact-true.ts",
-          "tests/corpus/util-inspect-options-calls.mjs"
+          "tests/corpus/util-inspect-options-calls.mjs",
+          "tests/corpus/util-inspect-stylize-options.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126279,6 +126286,7 @@
           "tests/corpus/port-post-self-warning.mjs",
           "tests/corpus/port-receive-closed.mjs",
           "tests/corpus/port-transfer-detached.mjs",
+          "tests/corpus/worker-channel-options-transfer/main.ts",
           "tests/corpus/worker-cpu-usage-quiet/main.ts",
           "tests/corpus/worker-cpu-usage.ts",
           "tests/corpus/worker-env-option.ts",
@@ -126387,7 +126395,8 @@
           "tests/corpus/5800-broadcast-channel.ts",
           "tests/corpus/5801-broadcast-channel.cjs",
           "tests/corpus/5802-broadcast-channel-workers.ts",
-          "tests/corpus/broadcast-channel-messageerror.ts"
+          "tests/corpus/broadcast-channel-messageerror.ts",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126416,7 +126425,8 @@
           "tests/corpus/5800-broadcast-channel.ts",
           "tests/corpus/5801-broadcast-channel.cjs",
           "tests/corpus/5802-broadcast-channel-workers.ts",
-          "tests/corpus/broadcast-channel-messageerror.ts"
+          "tests/corpus/broadcast-channel-messageerror.ts",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126445,7 +126455,8 @@
           "tests/corpus/5800-broadcast-channel.ts",
           "tests/corpus/5801-broadcast-channel.cjs",
           "tests/corpus/5802-broadcast-channel-workers.ts",
-          "tests/corpus/broadcast-channel-messageerror.ts"
+          "tests/corpus/broadcast-channel-messageerror.ts",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126474,7 +126485,8 @@
           "tests/corpus/5800-broadcast-channel.ts",
           "tests/corpus/5801-broadcast-channel.cjs",
           "tests/corpus/5802-broadcast-channel-workers.ts",
-          "tests/corpus/broadcast-channel-messageerror.ts"
+          "tests/corpus/broadcast-channel-messageerror.ts",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126503,7 +126515,8 @@
           "tests/corpus/5800-broadcast-channel.ts",
           "tests/corpus/5801-broadcast-channel.cjs",
           "tests/corpus/5802-broadcast-channel-workers.ts",
-          "tests/corpus/broadcast-channel-messageerror.ts"
+          "tests/corpus/broadcast-channel-messageerror.ts",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126532,7 +126545,8 @@
           "tests/corpus/5800-broadcast-channel.ts",
           "tests/corpus/5801-broadcast-channel.cjs",
           "tests/corpus/5802-broadcast-channel-workers.ts",
-          "tests/corpus/broadcast-channel-messageerror.ts"
+          "tests/corpus/broadcast-channel-messageerror.ts",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -126561,7 +126575,8 @@
           "tests/corpus/5800-broadcast-channel.ts",
           "tests/corpus/5801-broadcast-channel.cjs",
           "tests/corpus/5802-broadcast-channel-workers.ts",
-          "tests/corpus/broadcast-channel-messageerror.ts"
+          "tests/corpus/broadcast-channel-messageerror.ts",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -126627,7 +126642,8 @@
           "tests/corpus/port-listeners-typed.ts",
           "tests/corpus/port-event-name-coercion.mjs",
           "tests/corpus/port-listener-order-cycle.mjs",
-          "tests/corpus/port-add-listener-order.mjs"
+          "tests/corpus/port-add-listener-order.mjs",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126692,7 +126708,8 @@
           "tests/corpus/port-post-message-void-value.mjs",
           "tests/corpus/port-post-closed-queue-bound.mjs",
           "tests/corpus/port-post-closed-cross-thread-bound.mjs",
-          "tests/corpus/message-transfer-arraybuffer.mjs"
+          "tests/corpus/message-transfer-arraybuffer.mjs",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126962,7 +126979,8 @@
           "tests/corpus/native-worker-roots/main.ts",
           "tests/corpus/worker-env-option.ts",
           "tests/corpus/worker-share-env.ts",
-          "tests/corpus/worker-listeners.ts"
+          "tests/corpus/worker-listeners.ts",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "exact"
@@ -127076,7 +127094,8 @@
           "tests/corpus/port-post-message-void-value.mjs",
           "tests/corpus/port-post-closed-queue-bound.mjs",
           "tests/corpus/port-post-closed-cross-thread-bound.mjs",
-          "tests/corpus/message-transfer-arraybuffer.mjs"
+          "tests/corpus/message-transfer-arraybuffer.mjs",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "exact"
@@ -127426,7 +127445,8 @@
           "tests/corpus/port-listeners-typed.ts",
           "tests/corpus/port-event-name-coercion.mjs",
           "tests/corpus/port-listener-order-cycle.mjs",
-          "tests/corpus/port-add-listener-order.mjs"
+          "tests/corpus/port-add-listener-order.mjs",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -127880,7 +127900,8 @@
           "tests/corpus/port-listeners-typed.ts",
           "tests/corpus/port-event-name-coercion.mjs",
           "tests/corpus/port-listener-order-cycle.mjs",
-          "tests/corpus/port-add-listener-order.mjs"
+          "tests/corpus/port-add-listener-order.mjs",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "chapter"
@@ -127914,7 +127935,8 @@
           "tests/corpus/port-listeners-typed.ts",
           "tests/corpus/port-event-name-coercion.mjs",
           "tests/corpus/port-listener-order-cycle.mjs",
-          "tests/corpus/port-add-listener-order.mjs"
+          "tests/corpus/port-add-listener-order.mjs",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "chapter"
@@ -128002,7 +128024,8 @@
           "tests/corpus/port-listeners-typed.ts",
           "tests/corpus/port-event-name-coercion.mjs",
           "tests/corpus/port-listener-order-cycle.mjs",
-          "tests/corpus/port-add-listener-order.mjs"
+          "tests/corpus/port-add-listener-order.mjs",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "chapter"
@@ -128063,7 +128086,8 @@
           "tests/corpus/port-listeners-typed.ts",
           "tests/corpus/port-event-name-coercion.mjs",
           "tests/corpus/port-listener-order-cycle.mjs",
-          "tests/corpus/port-add-listener-order.mjs"
+          "tests/corpus/port-add-listener-order.mjs",
+          "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
       "anchorSource": "exact"

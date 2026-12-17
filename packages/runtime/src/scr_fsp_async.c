@@ -505,9 +505,19 @@ static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
 }
 #else
 #if defined(__linux__) && defined(SYS_statx)
-/* Whether statx failed as unavailable in this thread, so later stats take
- * the classic call; libuv stops asking the same way. */
-static SCR_TL bool scr_fsp_no_statx = false;
+/* Whether statx failed as unavailable, so later stats take the classic call;
+ * libuv stops asking the same way. Jobs run on the shared worker pool, so
+ * every thread reads and sets this one flag: relaxed accesses, since a job
+ * that misses another job's store only asks the kernel again. */
+static atomic_bool scr_fsp_no_statx = false;
+
+static inline bool scr_fsp_statx_skipped(void) {
+  return atomic_load_explicit(&scr_fsp_no_statx, memory_order_relaxed);
+}
+
+static inline void scr_fsp_skip_statx(void) {
+  atomic_store_explicit(&scr_fsp_no_statx, true, memory_order_relaxed);
+}
 
 /* The raw-stats view of a statx result, field for field what the classic
  * call fills below: the create time is the kernel's, not the change time. */
@@ -540,7 +550,7 @@ static void scr_fsp_stat_from_statx(const ScrStatx *sx, ScrRawStats *out) {
 
 static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
 #if defined(__linux__) && defined(SYS_statx)
-  if (!scr_fsp_no_statx) {
+  if (!scr_fsp_statx_skipped()) {
     ScrStatx sx;
     long statx_rc = syscall(SYS_statx, AT_FDCWD, path,
                             no_follow ? AT_SYMLINK_NOFOLLOW : 0,
@@ -551,7 +561,7 @@ static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
     }
     if (errno != EINVAL && errno != EPERM && errno != ENOSYS && errno != EOPNOTSUPP)
       return errno == 0 ? EIO : errno;
-    scr_fsp_no_statx = true;
+    scr_fsp_skip_statx();
   }
 #endif
   struct stat st;

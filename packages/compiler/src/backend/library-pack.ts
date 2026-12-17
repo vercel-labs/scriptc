@@ -63,6 +63,9 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // wrapper through scr_js_wrapper_to_object; leaving the gate off drops
     // scr_js_wrapper.c from the archive and the embedder's link fails on it.
     ...(options.primitiveWrapper === true ? { primitiveWrapper: true } : {}),
+    // A program that can create a proxy installs the descriptor and set table
+    // from its initializer, so the archive carries scr_dyn_proxy_ops.c.
+    ...(options.proxy === true ? { proxy: true } : {}),
     dc: false,
     // Checked-dynamic promise work (`.then` over a dynamic value, dynamic
     // Promise.all) needs its own unit; a host-loop library admits it, but

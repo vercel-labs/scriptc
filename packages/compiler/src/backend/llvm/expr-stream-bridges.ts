@@ -474,9 +474,29 @@ export function streamTypedRefCommitAdapter(
         host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
         host.declare(`declare void @${placeholderSet}(ptr, ptr, ${host.sizeType}, ptr)`);
       } else if (withAttributes) host.declare(`declare void @scr_dyn_obj_delete_field(ptr, ptr)`);
+      // A plain bag drops the native fields while it copies the view, so the
+      // copy never adds an entry only to delete it again.
+      const excluded =
+        meta.def.tracksOwnFields || withAttributes
+          ? []
+          : fields.filter((field) => !symbols.has(field.name));
+      const exceptNames = `@${commit}_except`;
+      if (excluded.length > 0) {
+        host.declare(
+          `declare ptr @scr_dyn_copy_property_descriptors_except(ptr, ptr, ptr, ${host.sizeType})`,
+        );
+        host.resolveThunkDefs.push(
+          `${exceptNames} = internal constant [${excluded.length} x ptr] [${excluded
+            .map((field) => `ptr ${host.internLiteral(field.name)}`)
+            .join(", ")}]`,
+          ``,
+        );
+      }
       lines.push(
         `  %bag = call ptr @scr_dyn_new_obj()`,
-        `  %bag_copy = call ptr @scr_dyn_copy_property_descriptors(ptr %bag, ptr %d)`,
+        excluded.length > 0
+          ? `  %bag_copy = call ptr @scr_dyn_copy_property_descriptors_except(ptr %bag, ptr %d, ptr ${exceptNames}, ${host.sizeType} ${excluded.length})`
+          : `  %bag_copy = call ptr @scr_dyn_copy_property_descriptors(ptr %bag, ptr %d)`,
         `  call void @scr_dyn_release_v(ptr %bag_copy)`,
         ...host.pendingTestLines("%bag_pending"),
         `  br i1 %bag_pending, label %bag_fail, label %bag_keys`,
@@ -514,7 +534,7 @@ export function streamTypedRefCommitAdapter(
               `  br label %bag_field${index}_after`,
               `bag_field${index}_after:`,
             );
-          else
+          else if (excluded.length === 0)
             lines.push(
               `  %bag_key${index} = call ptr @scr_str_new(ptr ${host.cstr(field.name)}, ${host.sizeType} ${Buffer.byteLength(field.name, "utf8")})`,
               withAttributes

@@ -74,6 +74,7 @@ export interface EarlyExecutableNativeFeatures {
   bigintBytes: boolean;
   fileHandle: boolean;
   fetch: boolean;
+  proxy?: boolean;
   urlPattern?: boolean;
   webSocket?: boolean;
   eventTarget?: boolean;

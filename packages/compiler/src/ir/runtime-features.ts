@@ -1644,6 +1644,15 @@ const PROTO_KEY_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.keySet",
 ]);
 
+/** The WebAssembly namespace's stack-switching members, which the default
+ * scr_wasm.c build does not carry. A read of one of these names on a dynamic
+ * value reaches the same namespace object the WebAssembly global does. */
+const WASM_JSPI_MEMBER_NAMES: ReadonlySet<string> = new Set([
+  "promising",
+  "Suspending",
+  "SuspendError",
+]);
+
 /** The JavaScript object model build's program facts (t262-da §J): every
  * runtime feature that shares the one SCR_JS_OBJECT_MODEL build ORs in here
  * (BigInt views today, array attributes and handle property tables next), so
@@ -3132,6 +3141,15 @@ const RUNTIME_FEATURE_RULES = {
       (node.fn === "wasm.withoutNew" &&
         node.args[0]?.kind === "numLit" &&
         node.args[0].value === 5),
+    // The same members read from a dynamic value by their literal name: a
+    // cast global object reaches the runtime's namespace object, whose
+    // default build does not carry them, and a call spells the name as the
+    // method.
+    expr: (node) =>
+      (node.kind === "dynKeyGet" &&
+        node.key.kind === "strLit" &&
+        WASM_JSPI_MEMBER_NAMES.has(node.key.value)) ||
+      (node.kind === "dynInvoke" && WASM_JSPI_MEMBER_NAMES.has(node.method)),
   }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value

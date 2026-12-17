@@ -530,6 +530,48 @@ describe("runtime feature snapshots", () => {
     expect(jsObjectModelFact(ordinaryFeatures)).toBe(false);
   });
 
+  test("selects the stack-switching build for a JSPI member read on a dynamic value", () => {
+    // A cast global object reaches the runtime's WebAssembly namespace
+    // through a dynamic member read, so the scan sees the member name rather
+    // than the wasm.function call a typed spelling lowers to. The default
+    // build does not carry promising, Suspending or SuspendError.
+    const ns = (): IrExpr => ({ kind: "varRef", localId: "ns", type: DYN, loc });
+    const key = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+    for (const name of ["promising", "Suspending", "SuspendError"]) {
+      const read = module();
+      read.functions[0]!.body.push({
+        kind: "exprStmt",
+        loc,
+        expr: { kind: "dynKeyGet", value: ns(), key: key(name), type: DYN, loc },
+      });
+      expect(moduleRuntimeFeatures(read).wasmJspi, name).toBe(true);
+    }
+    for (const method of ["promising", "Suspending", "SuspendError"]) {
+      const called = module();
+      called.functions[0]!.body.push({
+        kind: "exprStmt",
+        loc,
+        expr: {
+          kind: "dynInvoke",
+          recv: ns(),
+          method,
+          calleeName: method,
+          args: [],
+          type: DYN,
+          loc,
+        },
+      });
+      expect(moduleRuntimeFeatures(called).wasmJspi, method).toBe(true);
+    }
+    const ordinary = module();
+    ordinary.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: { kind: "dynKeyGet", value: ns(), key: key("then"), type: DYN, loc },
+    });
+    expect(moduleRuntimeFeatures(ordinary).wasmJspi).toBe(false);
+  });
+
   test("selects the JavaScript object model build for writes that spell a sparse index", () => {
     // t262 W7: only a write the source spells an index past the dense
     // prefix's materialization limit (1000000 elements, scr_json.c) selects

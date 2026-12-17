@@ -1468,20 +1468,56 @@ static void lu_set_path(LegacyUrl *r) {
                           lu_truthy(r->search) ? r->search : NULL));
 }
 
+static bool lu_auth_host_split(const ScrStr *text, size_t *auth_len, ScrStr **host);
 /* Splits "auth@host[@...]" stuck in the host (mailto:-style resolutions). */
 static void lu_auth_in_host(LegacyUrl *r) {
   if (!lu_truthy(r->host)) return;
-  const char *at = memchr(r->host->data, '@', r->host->len);
-  if (!at || at == r->host->data) return;
-  size_t first = (size_t)(at - r->host->data);
-  const char *rest = at + 1;
-  size_t rest_len = r->host->len - first - 1;
-  const char *next = memchr(rest, '@', rest_len);
-  size_t second = next ? (size_t)(next - rest) : rest_len;
-  ScrStr *host = lu_str(rest, second);
-  lu_set(&r->auth, lu_str(r->host->data, first));
+  size_t auth_len = 0;
+  ScrStr *host = NULL;
+  if (!lu_auth_host_split(r->host, &auth_len, &host)) return;
+  lu_set(&r->auth, lu_str(r->host->data, auth_len));
   lu_set(&r->hostname, scr_str_retain(host));
   lu_set(&r->host, host);
+}
+
+static void lp_normalize(LuPath *path, bool must_end_abs, bool remove_all_dots, bool has_trailing_slash) {
+  size_t up = 0;
+  for (size_t i = path->len; i-- > 0;) {
+    const ScrStr *seg = path->items[i];
+    if (lu_is(seg, ".")) {
+      lp_remove(path, i);
+    } else if (lu_is(seg, "..")) {
+      lp_remove(path, i);
+      up++;
+    } else if (up) {
+      lp_remove(path, i);
+      up--;
+    }
+  }
+  if (!must_end_abs && !remove_all_dots) {
+    for (; up; up--) lp_unshift(path, lu_str("..", 2));
+  }
+  if (must_end_abs && !lp_first_is(path, "") &&
+      (path->len == 0 || path->items[0]->len == 0 || path->items[0]->data[0] != '/'))
+    lp_unshift(path, lu_str("", 0));
+  if (has_trailing_slash) {
+    ScrStr *joined = lp_join(path);
+    if (joined->len == 0 || joined->data[joined->len - 1] != '/') lp_push(path, lu_str("", 0));
+    scr_str_release(joined);
+  }
+}
+
+static bool lu_auth_host_split(const ScrStr *text, size_t *auth_len, ScrStr **host) {
+  const char *at = memchr(text->data, '@', text->len);
+  if (!at || at == text->data) return false;
+  size_t first = (size_t)(at - text->data);
+  const char *rest = at + 1;
+  size_t rest_len = text->len - first - 1;
+  const char *next = memchr(rest, '@', rest_len);
+  size_t second = next ? (size_t)(next - rest) : rest_len;
+  *auth_len = first;
+  *host = lu_str(rest, second);
+  return true;
 }
 
 /* `relative.search !== null && relative.search !== undefined`: the guard reads
@@ -1496,12 +1532,6 @@ static bool lu_search_present(const ScrDyn *relative) {
     if (!present) return false;
   }
   return true;
-}
-
-/* `o[key]` as an assignment copies it: the value, or undefined. */
-static ScrDyn *lu_src(const ScrDyn *o, const char *key) {
-  ScrDyn *v = lu_read(o, key);
-  return v ? v : scr_dyn_undefined();
 }
 
 /* `o[key]` read for its truthiness alone: false when absent or when a getter
@@ -1608,15 +1638,10 @@ static void lu_auth_in_host_dyn(ScrDyn *result) {
   const ScrDyn *host = lu_unwrap(lu_raw_field(result, "host"));
   if (!host || host->kind != SCR_DYN_STR) return;
   const ScrStr *h = host->v.str;
-  const char *at = memchr(h->data, '@', h->len);
-  if (!at || at == h->data) return;
-  size_t first = (size_t)(at - h->data);
-  const char *rest = at + 1;
-  size_t rest_len = h->len - first - 1;
-  const char *next = memchr(rest, '@', rest_len);
-  size_t second = next ? (size_t)(next - rest) : rest_len;
-  ScrStr *hostname = lu_str(rest, second);
-  lu_put(result, "auth", lu_box_own(lu_str(h->data, first)));
+  size_t auth_len = 0;
+  ScrStr *hostname = NULL;
+  if (!lu_auth_host_split(h, &auth_len, &hostname)) return;
+  lu_put(result, "auth", lu_box_own(lu_str(h->data, auth_len)));
   lu_put(result, "host", lu_box_own(scr_str_retain(hostname)));
   lu_put(result, "hostname", lu_box_own(hostname));
 }
@@ -1640,7 +1665,7 @@ static ScrDyn *lu_resolve_body(const ScrDyn *self, ScrDyn *relative) {
     return NULL;
   }
   scr_dyn_release(assigned);
-  lu_put(result, "hash", lu_src(rel, "hash"));
+  lu_put(result, "hash", lu_read(rel, "hash"));
   if (scr_exc_pending()) {
     scr_dyn_release(result);
     return NULL;
@@ -1732,19 +1757,19 @@ static ScrDyn *lu_resolve_body(const ScrDyn *self, ScrDyn *relative) {
         return NULL;
       }
     } else {
-      lu_put(result, "pathname", lu_src(rel, "pathname"));
+      lu_put(result, "pathname", lu_read(rel, "pathname"));
     }
-    lu_put(result, "search", lu_src(rel, "search"));
-    lu_put(result, "query", lu_src(rel, "query"));
+    lu_put(result, "search", lu_read(rel, "search"));
+    lu_put(result, "query", lu_read(rel, "query"));
     ScrDyn *rel_host = lu_read(rel, "host");
     lu_put(result, "host", lu_dyn_truthy(rel_host) ? scr_dyn_retain(rel_host) : lu_box_own(lu_cstr("")));
     scr_dyn_release(rel_host);
-    lu_put(result, "auth", lu_src(rel, "auth"));
+    lu_put(result, "auth", lu_read(rel, "auth"));
     ScrDyn *rel_hostname = lu_read(rel, "hostname");
     lu_put(result, "hostname",
-           lu_dyn_truthy(rel_hostname) ? scr_dyn_retain(rel_hostname) : lu_src(rel, "host"));
+           lu_dyn_truthy(rel_hostname) ? scr_dyn_retain(rel_hostname) : lu_read(rel, "host"));
     scr_dyn_release(rel_hostname);
-    lu_put(result, "port", lu_src(rel, "port"));
+    lu_put(result, "port", lu_read(rel, "port"));
     if (lu_dyn_truthy(lu_raw_field(result, "pathname")) ||
         lu_dyn_truthy(lu_raw_field(result, "search"))) {
       if (!lu_set_path_dyn(result)) {
@@ -1754,7 +1779,7 @@ static ScrDyn *lu_resolve_body(const ScrDyn *self, ScrDyn *relative) {
       }
     }
     if (!lu_dyn_truthy(lu_raw_field(result, "slashes")))
-      lu_put(result, "slashes", lu_src(rel, "slashes"));
+      lu_put(result, "slashes", lu_read(rel, "slashes"));
     scr_dyn_release(rel_protocol);
     return lu_finish_href(result);
   }
@@ -1870,7 +1895,7 @@ static ScrDyn *lu_resolve_body(const ScrDyn *self, ScrDyn *relative) {
         (rel_host && rel_host->kind == SCR_DYN_STR && rel_host->v.str->len == 0)) {
       if (!lu_same(lu_raw_field(result, "host"), rel_host)) lu_put(result, "auth", scr_dyn_new_null());
       lu_put(result, "host", scr_dyn_retain(rel_host));
-      lu_put(result, "port", lu_src(rel, "port"));
+      lu_put(result, "port", lu_read(rel, "port"));
     }
     scr_dyn_release(rel_host);
     ScrDyn *rel_hostname = lu_read(rel, "hostname");
@@ -1881,16 +1906,16 @@ static ScrDyn *lu_resolve_body(const ScrDyn *self, ScrDyn *relative) {
       lu_put(result, "hostname", scr_dyn_retain(rel_hostname));
     }
     scr_dyn_release(rel_hostname);
-    lu_put(result, "search", lu_src(rel, "search"));
-    lu_put(result, "query", lu_src(rel, "query"));
+    lu_put(result, "search", lu_read(rel, "search"));
+    lu_put(result, "query", lu_read(rel, "query"));
     lp_free(&src_path);
     src_path = rel_path;
     rel_path = (LuPath){0};
   } else if (rel_path.len) {
     if (src_path.len) lp_remove(&src_path, src_path.len - 1);
     for (size_t i = 0; i < rel_path.len; i++) lp_push(&src_path, scr_str_retain(rel_path.items[i]));
-    lu_put(result, "search", lu_src(rel, "search"));
-    lu_put(result, "query", lu_src(rel, "query"));
+    lu_put(result, "search", lu_read(rel, "search"));
+    lu_put(result, "query", lu_read(rel, "query"));
   } else if (lu_search_present(rel)) {
     if (no_leading_slashes) {
       ScrStr *host = src_path.len ? lp_shift(&src_path) : NULL;
@@ -1903,8 +1928,8 @@ static ScrDyn *lu_resolve_body(const ScrDyn *self, ScrDyn *relative) {
       lu_put(result, "host", host_text ? lu_box_own(host_text) : scr_dyn_undefined());
       lu_auth_in_host_dyn(result);
     }
-    lu_put(result, "search", lu_src(rel, "search"));
-    lu_put(result, "query", lu_src(rel, "query"));
+    lu_put(result, "search", lu_read(rel, "search"));
+    lu_put(result, "query", lu_read(rel, "query"));
     if (lu_not_null(lu_raw_field(result, "pathname")) || lu_not_null(lu_raw_field(result, "search")))
       lu_set_path_dyn(result);
     lp_free(&src_path);
@@ -1946,30 +1971,7 @@ static ScrDyn *lu_resolve_body(const ScrDyn *self, ScrDyn *relative) {
          src_path.len > 1) &&
         dots) ||
        last->len == 0);
-  size_t up = 0;
-  for (size_t i = src_path.len; i-- > 0;) {
-    const ScrStr *seg = src_path.items[i];
-    if (lu_is(seg, ".")) {
-      lp_remove(&src_path, i);
-    } else if (lu_is(seg, "..")) {
-      lp_remove(&src_path, i);
-      up++;
-    } else if (up) {
-      lp_remove(&src_path, i);
-      up--;
-    }
-  }
-  if (!must_end_abs && !remove_all_dots) {
-    for (; up; up--) lp_unshift(&src_path, lu_cstr(".."));
-  }
-  if (must_end_abs && !(src_path.len > 0 && src_path.items[0]->len == 0) &&
-      (src_path.len == 0 || src_path.items[0]->data[0] != '/'))
-    lp_unshift(&src_path, lu_cstr(""));
-  if (has_trailing_slash) {
-    ScrStr *joined = lp_join(&src_path);
-    if (joined->len == 0 || joined->data[joined->len - 1] != '/') lp_push(&src_path, lu_cstr(""));
-    scr_str_release(joined);
-  }
+  lp_normalize(&src_path, must_end_abs, remove_all_dots, has_trailing_slash);
   bool is_absolute = src_path.len > 0 && (src_path.items[0]->len == 0 || src_path.items[0]->data[0] == '/');
   if (no_leading_slashes) {
     ScrStr *host = is_absolute ? lu_cstr("") : src_path.len ? lp_shift(&src_path) : lu_cstr("");
@@ -1995,7 +1997,7 @@ static ScrDyn *lu_resolve_body(const ScrDyn *self, ScrDyn *relative) {
   if (lu_dyn_truthy(rel_auth)) lu_put(result, "auth", scr_dyn_retain(rel_auth));
   scr_dyn_release(rel_auth);
   if (!lu_dyn_truthy(lu_raw_field(result, "slashes")))
-    lu_put(result, "slashes", lu_src(rel, "slashes"));
+    lu_put(result, "slashes", lu_read(rel, "slashes"));
   lp_free(&src_path);
   lp_free(&rel_path);
   return lu_finish_href(result);
@@ -2241,30 +2243,7 @@ static void lu_resolve_object(LegacyUrl *result, const LegacyUrl *self, LegacyUr
   bool dots = lu_is(last, ".") || lu_is(last, "..");
   bool has_trailing_slash =
       ((lu_truthy(result->host) || lu_truthy(rel->host) || src_path.len > 1) && dots) || lu_is(last, "");
-  size_t up = 0;
-  for (size_t i = src_path.len; i-- > 0;) {
-    const ScrStr *seg = src_path.items[i];
-    if (lu_is(seg, ".")) {
-      lp_remove(&src_path, i);
-    } else if (lu_is(seg, "..")) {
-      lp_remove(&src_path, i);
-      up++;
-    } else if (up) {
-      lp_remove(&src_path, i);
-      up--;
-    }
-  }
-  if (!must_end_abs && !remove_all_dots) {
-    for (; up; up--) lp_unshift(&src_path, lu_str("..", 2));
-  }
-  if (must_end_abs && !lp_first_is(&src_path, "") &&
-      (src_path.len == 0 || src_path.items[0]->len == 0 || src_path.items[0]->data[0] != '/'))
-    lp_unshift(&src_path, lu_str("", 0));
-  if (has_trailing_slash) {
-    ScrStr *joined = lp_join(&src_path);
-    if (joined->len == 0 || joined->data[joined->len - 1] != '/') lp_push(&src_path, lu_str("", 0));
-    scr_str_release(joined);
-  }
+  lp_normalize(&src_path, must_end_abs, remove_all_dots, has_trailing_slash);
   bool is_absolute = lp_first_is(&src_path, "") ||
                      (src_path.len > 0 && src_path.items[0]->len > 0 && src_path.items[0]->data[0] == '/');
   if (no_leading_slashes) {

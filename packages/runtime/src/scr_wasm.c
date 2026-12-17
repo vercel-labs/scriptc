@@ -3348,17 +3348,13 @@ ScrDyn *scr_wasm_exception_construct(ScrDyn *tag_value, ScrDyn *values, ScrDyn *
         break;
       }
       case 'r':
-        if (!item) {
+        if (!item || (item->kind != SCR_DYN_NULL && !scr_wasm_funcref_of(item))) {
           scr_wasm_type_error("WebAssembly.Exception(): function-typed object must be null (if nullable) or a Wasm "
                               "function object");
           ok = false;
-        } else if (item->kind == SCR_DYN_NULL || scr_wasm_funcref_of(item)) {
+        } else {
           e->traced[i] = (unsigned char)scr_wasm_traced_edge(item);
           e->args[i] = (uint64_t)(uintptr_t)scr_dyn_retain(item);
-        } else {
-          scr_wasm_type_error("WebAssembly.Exception(): function-typed object must be null (if nullable) or a Wasm "
-                              "function object");
-          ok = false;
         }
         break;
       case 'V':

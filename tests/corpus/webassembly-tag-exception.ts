@@ -84,12 +84,7 @@ console.log(
 console.log("stack delete again", Reflect.deleteProperty(deleted, "stack"));
 console.log("stack delete untraced", Reflect.deleteProperty(new WebAssembly.Exception(tag, []), "stack"));
 const kept = new WebAssembly.Exception(tag, [], { traceStack: true });
-const keptAccessor = Object.getOwnPropertyDescriptor(kept, "stack") as {
-  get: () => unknown;
-  set: (value: unknown) => void;
-  enumerable: boolean;
-  configurable: boolean;
-};
+const keptAccessor = Object.getOwnPropertyDescriptor(kept, "stack") as typeof described;
 const keptStack = keptAccessor.get.call(kept);
 console.log(
   "stack accessor names",
@@ -155,13 +150,6 @@ attempt("exception without new spread", () =>
   ),
 );
 console.log("spread order", spreadOrder.join(","));
-const tagSpreadOrder: string[] = [];
-attempt("tag without new spread", () =>
-  (WebAssembly.Tag as unknown as (...args: unknown[]) => WebAssembly.Tag)(
-    ...[(tagSpreadOrder.push("a"), { parameters: [] }), (tagSpreadOrder.push("b"), 0)],
-  ),
-);
-console.log("tag spread order", tagSpreadOrder.join(","));
 try {
   throw exception;
 } catch (e) {

@@ -3110,59 +3110,6 @@ static bool scr_tls_spki_anchor_blocked(const ScrTlsSock *t, const mbedtls_x509_
   return false;
 }
 
-/* The URL standard's IPv4 parser: whether an ASCII host spells an address
- * (the legacy shorthand "127.1", a hexadecimal or octal part, or one 32-bit
- * number), which makes its ToASCII form an IP literal. */
-static bool scr_tls_ident_legacy_ipv4(const char *host) {
-  size_t len = strlen(host);
-  while (len > 0 && host[len - 1] == '.') len--;
-  if (len == 0 || len > 64) return false;
-  char buf[65];
-  memcpy(buf, host, len);
-  buf[len] = 0;
-  double parts[4];
-  size_t count = 0;
-  char *cursor = buf;
-  while (cursor != NULL) {
-    if (count == 4) return false;
-    char *dot = strchr(cursor, '.');
-    size_t part_len = dot != NULL ? (size_t)(dot - cursor) : strlen(cursor);
-    if (part_len == 0) return false;
-    char *end = NULL;
-    unsigned long long value = 0;
-    if (part_len > 2 && cursor[0] == '0' && (cursor[1] == 'x' || cursor[1] == 'X')) {
-      for (size_t i = 2; i < part_len; i++) {
-        char c = cursor[i];
-        if (!isxdigit((unsigned char)c)) return false;
-        value = value * 16 + (unsigned long long)(isdigit((unsigned char)c) ? c - '0'
-                                                  : (tolower((unsigned char)c) - 'a' + 10));
-        if (value > 0xffffffffull) return false;
-      }
-      if (part_len == 2) return false;
-    } else if (part_len > 1 && cursor[0] == '0') {
-      for (size_t i = 1; i < part_len; i++) {
-        if (cursor[i] < '0' || cursor[i] > '7') return false;
-        value = value * 8 + (unsigned long long)(cursor[i] - '0');
-        if (value > 0xffffffffull) return false;
-      }
-    } else {
-      for (size_t i = 0; i < part_len; i++) {
-        if (!isdigit((unsigned char)cursor[i])) return false;
-        value = value * 10 + (unsigned long long)(cursor[i] - '0');
-        if (value > 0xffffffffull) return false;
-      }
-    }
-    (void)end;
-    parts[count++] = (double)value;
-    cursor = dot != NULL ? dot + 1 : NULL;
-  }
-  for (size_t i = 0; i + 1 < count; i++)
-    if (parts[i] > 255) return false;
-  double last_limit = 1;
-  for (size_t i = count; i < 5; i++) last_limit *= 256;
-  return parts[count - 1] < last_limit;
-}
-
 /* checkServerIdentity for an IP literal: the address must be one of the
  * certificate's IP SANs (no DNS SAN or CN applies). */
 static bool scr_tls_leaf_has_ip(const mbedtls_x509_crt *crt, const char *ip) {
@@ -7929,7 +7876,7 @@ ScrDyn *scr_tls_check_server_identity(ScrStr *hostname /*borrowed*/, const ScrDy
   scr_str_release(ascii);
   bool host_is_ip = !host_has_nul && scr_tls_ident_is_ip(hostbuf);
   bool ascii_is_ip = memchr(asciibuf, '\0', alen) == NULL &&
-                     (scr_tls_ident_is_ip(asciibuf) || scr_tls_ident_legacy_ipv4(asciibuf));
+                     (scr_tls_ident_is_ip(asciibuf) || scr_url_ipv4_literal(asciibuf));
 
   ScrDyn *result = NULL;
   if (!host_is_ip && ascii_is_ip) {
@@ -8418,15 +8365,12 @@ static void scr_tls_throw_export_internal_error(void) {
  * PRF to the provider's capped entry point. */
 static int scr_tls_export_into(ScrTlsSock *t, unsigned char *out, size_t key_len,
                                const ScrStr *label, const ScrBytes *ctx, size_t context_len) {
+  if (scr_tls_export_length_ok(t, key_len) != 0) return -1;
   int id = mbedtls_ssl_get_ciphersuite_id_from_ssl(&t->ssl);
   const mbedtls_ssl_ciphersuite_t *suite = mbedtls_ssl_ciphersuite_from_id(id);
-  if (suite == NULL) return -1;
   mbedtls_md_type_t mac = suite->MBEDTLS_PRIVATE(mac);
   if (strcmp(mbedtls_ssl_get_version(&t->ssl), "TLSv1.3") == 0) {
-    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(mac);
-    if (md == NULL) return -1;
-    size_t hash_len = mbedtls_md_get_size(md);
-    if (key_len > 255 * hash_len) return -1;
+    size_t hash_len = mbedtls_md_get_size(mbedtls_md_info_from_type(mac));
     return mbedtls_ssl_tls13_exporter(
         mbedtls_md_psa_alg_from_type(mac),
         t->ssl.MBEDTLS_PRIVATE(session)->MBEDTLS_PRIVATE(app_secrets).exporter_master_secret, hash_len,

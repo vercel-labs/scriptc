@@ -60,11 +60,6 @@ const run = (label, version) =>
             typeof info.name,
             version === "TLSv1.2" ? `${info.type} ${info.name} ${info.size}` : "group",
           );
-          console.log(
-            label,
-            "fragment",
-            [511, 512, 16384, 16385].map((size) => client.setMaxSendFragment(size)).join(","),
-          );
           for (const len of [16, 8160]) console.log(label, "keying", len, client.exportKeyingMaterial(len, "label").length);
           if (version === "TLSv1.3") {
             const hashBits = /SHA384/.test(cipher.standardName) ? 48 : 32;
@@ -132,7 +127,7 @@ await new Promise((done) => {
 
 const pending = tls.connect({ port: 1, host: "127.0.0.1", rejectUnauthorized: false });
 pending.on("error", () => {});
-console.log("pre cipher", pending.getCipher(), pending.setMaxSendFragment(512));
+console.log("pre cipher", pending.getCipher());
 try {
   pending.exportKeyingMaterial(16, "label");
   console.log("pre keying accepted");

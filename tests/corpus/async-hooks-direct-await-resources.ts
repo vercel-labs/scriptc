@@ -1,6 +1,11 @@
 import { createHook, executionAsyncId } from "node:async_hooks";
 
-const hook = createHook({});
+const promiseIds = new Set<number>();
+const hook = createHook({
+  init(id: number, type: string): void {
+    if (type === "PROMISE") promiseIds.add(id);
+  },
+});
 hook.enable();
 
 async function inner(value: string): Promise<string> {
@@ -15,9 +20,10 @@ async function outer(): Promise<string> {
 }
 
 async function directChain(): Promise<void> {
+  const before = executionAsyncId();
   const value = await outer();
   const after = executionAsyncId();
-  console.log("direct", value, typeof after === "number");
+  console.log("direct", value, after !== before, promiseIds.has(after), typeof after === "number");
 }
 
 async function typedPayloads(): Promise<void> {

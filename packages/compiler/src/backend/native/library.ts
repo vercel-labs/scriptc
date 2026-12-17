@@ -128,6 +128,12 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.zlib ? ["scr_zlib.c"] : []),
     ...(opts.x509 ? ["scr_x509.c"] : []),
     ...(opts.copying ? ["scr_copying.c"] : []),
+    // Native util parsing and comparison: the program names the parser's and
+    // the deep comparison's entry points, and the comparison object also
+    // needs the symbol unit the program selected. An archive that leaves
+    // them out links undefined from the embedder.
+    ...(opts.parseArgs ? ["scr_util.c"] : []),
+    ...(opts.parseArgs && opts.symbol ? ["scr_util_compare.c"] : []),
     // Object(primitive) in a JavaScript source builds the wrapper through
     // scr_js_wrapper.c, which the archive must carry for the embedder's link.
     ...(opts.primitiveWrapper === true ? ["scr_js_wrapper.c"] : []),

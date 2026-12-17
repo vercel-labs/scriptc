@@ -161,6 +161,9 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.hasUncaughtCapture",
   "process.setUncaughtCapture",
   "punycode.warn",
+  // The require() form of the same report, which scr_async_dyn.c queues on
+  // the next tick.
+  "punycode.warnDeferred",
   // DEP0005 for the deprecated Buffer constructor.
   "buffer.deprecation",
   // DEP0094 for assert.fail's deprecated multi-argument form.
@@ -446,6 +449,8 @@ const STREAM_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "fileHandle.createReadStreamSignal",
   "fileHandle.createWriteStream",
   "fileHandle.createWriteStreamSignal",
+  "fs.streamIs",
+  "fs.streamIsDyn",
   "fs.createReadStream",
   "fs.createReadStreamSignal",
   "fs.createWriteStream",
@@ -733,6 +738,8 @@ const SYMBOL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
 const QS_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "qs.parse",
   "qs.parseCustom",
+  "qs.parseDyn",
+  "qs.parseDynCustom",
   "qs.stringify",
   "qs.stringifyCustom",
   "qs.separator",
@@ -2384,7 +2391,14 @@ const RUNTIME_FEATURE_RULES = {
   inspectFunctionValue: rule({ fns: ["insp.inspectFunction"] }),
   /** createRequire's require and require.resolve with specifiers computed
    * at run time (scr_require.c). */
-  computedRequire: rule({ fns: ["module.requireComputed", "module.resolveComputed"] }),
+  computedRequire: rule({
+    fns: [
+      "module.requireComputed",
+      "module.resolveComputed",
+      "module.findPackageJSON",
+      "module.findPackageJSONMissing",
+    ],
+  }),
   /** An untyped path of a synchronous fs function in a JavaScript source
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
@@ -2515,6 +2529,12 @@ const RUNTIME_FEATURE_RULES = {
    * vendored SQLite archive). A program that imports the module without
    * reaching a lowered member links neither. */
   sqlite: rule({ prefixes: ["sqlite."] }),
+  /** A program that calls process.dlopen loads a Node-API addon: links
+   * scr_napi.c, the runtime's napi_* C ABI and addon loader. The unit is
+   * the only code an addon resolves against, and the executable link
+   * exports its symbols for that reason alone. Every other program links
+   * neither the unit nor a single exported symbol. */
+  napi: rule({ fns: ["process.dlopen"] }),
   /** Web streams in checked-dynamic code (scr_webstreams.c). */
   webStreams: rule({ prefixes: ["webstream."] }),
   /** A program that builds a Blob or File can hand one to fetch: selects
@@ -3322,6 +3342,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     legacyTextDecoder: false,
     mime: false,
     sqlite: false,
+    napi: false,
     webBodies: false,
     webStreams: false,
     abortSignal: false,

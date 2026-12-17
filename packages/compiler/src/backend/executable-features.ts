@@ -79,6 +79,9 @@ export function executableLinkFeatures(
     ...(features.eventTarget || features.fsWebStream ? { eventTarget: true } : {}),
     ...(features.wasm ? { wasm: true } : {}),
     ...(features.wasmJspi ? { wasmJspi: true } : {}),
+    // A program that loads a Node-API addon: links scr_napi.c and exports
+    // the napi_* ABI from the executable's dynamic symbol table.
+    ...(features.napi ? { napi: true } : {}),
     ...(features.warningReplace ? { warningReplace: true } : {}),
     ...(features.promiseRejectDyn ? { promiseRejectDyn: true } : {}),
     ...(jsObjectModel ? { jsObjectModel: true } : {}),

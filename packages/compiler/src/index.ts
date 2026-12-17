@@ -978,6 +978,10 @@ async function compileExecutableNative(
     ...(features.eventTarget ? { eventTarget: true } : {}),
     ...(features.wasm ? { wasm: true } : {}),
     ...(features.wasmJspi ? { wasmJspi: true } : {}),
+    // The Node-API addon host (scr_napi.c), and the executable's exported
+    // napi_* symbol table: the C-source path (sanitized builds) selects the
+    // same unit and link flags the precompiled pack does.
+    ...(features.napi ? { napi: true } : {}),
     ...(features.warningReplace ? { warningReplace: true } : {}),
     ...(features.promiseRejectDyn ? { promiseRejectDyn: true } : {}),
     ...(jsObjectModelFact(features) ? { jsObjectModel: true } : {}),
@@ -2880,6 +2884,10 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // scr_dyn_inherited_read (scr_dyn_invoke.c), so a program that reaches the
   // object model through a JavaScript-only fact links that unit too.
   out.dynInvoke = features.dynInvoke || jsObjectModelFact(features);
+  // Native util parsing and comparison select scr_util.c and
+  // scr_util_compare.c; the archive must carry both or the embedder's link
+  // fails on scr_util_is_deep_strict_equal.
+  out.parseArgs = features.parseArgs;
   // A JavaScript source's Object(primitive) selects scr_js_wrapper.c; the
   // archive must carry the unit or the embedder's link fails on
   // scr_js_wrapper_to_object.
@@ -3016,6 +3024,10 @@ async function compileLibraryNative(
   if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
+  // A library whose program calls util.isDeepStrictEqual (or another util
+  // entry) names the comparison unit; the archive must carry it or the
+  // embedder's link fails on the symbol.
+  if (features.parseArgs === true) archiveOptions.parseArgs = true;
   // A JavaScript source's Object(primitive) names the wrapper unit; the
   // archive must carry it or the embedder's link fails on the symbol.
   if (features.primitiveWrapper === true) archiveOptions.primitiveWrapper = true;

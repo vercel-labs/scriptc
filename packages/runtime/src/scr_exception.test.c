@@ -207,6 +207,50 @@ static void console_trace_refuses_a_formatter(void) {
   restore_default();
 }
 
+/* A frame that names itself instead of holding a line formats as the line it
+ * stands for, and a frame without a name prints the bare file
+ * (scr_stack_enter_named). */
+static void named_frames_format_like_their_line(void) {
+  ScrStackFrame module;
+  ScrStackFrame named;
+  scr_stack_enter_named(&module, NULL, "app.py");
+  scr_stack_enter_named(&named, "run", "app.py");
+  ScrStr *stack = scr_stack_capture();
+  const char *expected = "\n    at run (app.py)\n    at app.py";
+  assert(stack != NULL);
+  assert(stack->len == strlen(expected) && memcmp(stack->data, expected, stack->len) == 0);
+  scr_str_release(stack);
+  scr_stack_leave(&named);
+  scr_stack_leave(&module);
+}
+
+/* A release build that records call-site positions enters each frame by its
+ * name and file, then stores the running call site's position over them
+ * (scr_stack_enter_named, then the backend's position store), so a frame
+ * keeps line and column while its text stays NULL: the formatter prints the
+ * positioned line, and a module's frame prints the bare position. */
+static void positioned_named_frames_keep_their_position(void) {
+  ScrStackFrame module;
+  ScrStackFrame named;
+  scr_stack_enter_named(&module, NULL, "app.py");
+  scr_stack_enter_named(&named, "run", "app.py");
+  named.fn = "run";
+  named.script = "app.py";
+  named.line = 12;
+  named.column = 5;
+  module.fn = NULL;
+  module.script = "app.py";
+  module.line = 20;
+  module.column = 1;
+  ScrStr *stack = scr_stack_capture();
+  const char *expected = "\n    at run (app.py:12:5)\n    at app.py:20:1";
+  assert(stack != NULL);
+  assert(stack->len == strlen(expected) && memcmp(stack->data, expected, stack->len) == 0);
+  scr_str_release(stack);
+  scr_stack_leave(&named);
+  scr_stack_leave(&module);
+}
+
 int main(void) {
   scr_init();
   scr_lib_init(0, NULL);
@@ -216,6 +260,8 @@ int main(void) {
   formatted_stack_ignores_a_later_formatter();
   assigned_stack_ignores_a_formatter();
   console_trace_refuses_a_formatter();
+  named_frames_format_like_their_line();
+  positioned_named_frames_keep_their_position();
   assert(!scr_exc_pending());
   puts("Error.prepareStackTrace formatters are refused at every stack format point");
 }

@@ -285,6 +285,9 @@ export interface CcOptions {
   /** SCR_WASM_JSPI: the build of scr_wasm.c with WebAssembly.Suspending,
    * WebAssembly.promising and SuspendError. */
   wasmJspi?: boolean;
+  /** Node-API addon loading (process.dlopen): compiles scr_napi.c and
+   * exports the napi_* / node_api_* symbols from the executable. */
+  napi?: boolean;
   /** SCR_WARNING_REPLACE: process.emitWarning replacement support. */
   warningReplace?: boolean;
   /** SCR_PROMISE_REJECT_DYN: the scr_async.c build with the reject closure
@@ -663,6 +666,10 @@ export interface LibArchiveOptions {
   /** See CcOptions.classTestPrototype: an instanceof on an untyped value
    * reads its prototype, and the archive carries scr_dyn_class_test.c. */
   classTestPrototype?: boolean;
+  /** See CcOptions.parseArgs: the program uses native util parsing,
+   * comparison, or styling, and the archive carries scr_util.c and — with
+   * the symbol unit — scr_util_compare.c. */
+  parseArgs?: boolean;
   /** See CcOptions.primitiveWrapper: the program converts a primitive with
    * Object() in a JavaScript source, and the archive carries
    * scr_js_wrapper.c. */

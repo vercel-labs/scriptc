@@ -47817,6 +47817,7 @@
           "tests/corpus/fs-stats-bigint-fields.ts",
           "tests/corpus/fs-stats-fields.ts",
           "tests/corpus/fs-stats-member-tables.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts",
           "tests/corpus/fs-sync-dynamic-control.cjs",
           "tests/corpus/fs-sync-dynamic-descriptors.cjs",
           "tests/corpus/fs-utf8-stream.cjs",
@@ -49901,7 +49902,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -49933,7 +49935,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -53749,7 +53752,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -55808,7 +55812,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -55840,7 +55845,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -55872,7 +55878,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -55904,7 +55911,8 @@
           "tests/corpus/9751-fs-read-stream-signal.ts",
           "tests/corpus/9752-fs-write-stream-signal.ts",
           "tests/corpus/9754-fs-stream-signal-option-values.ts",
-          "tests/corpus/9755-fs-stream-signal-untyped.cjs"
+          "tests/corpus/9755-fs-stream-signal-untyped.cjs",
+          "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts"
         ]
       },
       "anchorSource": "exact"
@@ -99699,6 +99707,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
           "tests/fixtures/node-test/cases/mock-timers-order.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-times.ts",
           "tests/fixtures/node-test/cases/only-false.ts",
@@ -101397,6 +101406,7 @@
         "tests": [
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/harness/node-test.test.ts"
         ]
       },
@@ -101426,6 +101436,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"
@@ -101514,6 +101525,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"
@@ -101591,6 +101603,7 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
+          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"

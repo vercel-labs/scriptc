@@ -15,6 +15,9 @@ const tableModuleBytes = Buffer.from(
   "base64",
 );
 
+// 0. Construct a SuspendError before reading WebAssembly.SuspendError as a value.
+const earlyErr: unknown = new WebAssembly.SuspendError("early");
+
 // 1. WebAssembly.Suspending and WebAssembly.SuspendError as values.
 const S: any = WebAssembly.Suspending;
 const E: any = WebAssembly.SuspendError;
@@ -32,6 +35,7 @@ console.log(
   E.length,
   E === ns.SuspendError,
   P === ns.promising,
+  earlyErr instanceof E,
 );
 
 // 2. Constructing and calling WebAssembly.Suspending via stored value.

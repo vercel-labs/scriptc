@@ -271,9 +271,17 @@ static const char *const scr_wasm_error_names[] = {"CompileError", "LinkError", 
 static const char *const scr_wasm_error_names[] = {"CompileError", "LinkError", "RuntimeError"};
 #endif
 
+#ifdef SCR_WASM_JSPI
+static ScrDyn *scr_wasm_error_proto_for_name(const ScrStr *name);
+#endif
+
 /* A WebAssembly error: an Error whose inherited (not own) name is the
  * class's. Borrows message. +1. */
 static ScrError *scr_wasm_error_make(int which, ScrStr *message) {
+#ifdef SCR_WASM_JSPI
+  if (which == SCR_WASM_SUSPEND_ERROR)
+    scr_error_custom_prototype_hook = scr_wasm_error_proto_for_name;
+#endif
   ScrError *e = scr_error_new(SCR_ERR_ERROR, message);
   scr_str_release(e->name);
   const char *name = scr_wasm_error_names[which];
@@ -3206,9 +3214,13 @@ static ScrDyn *scr_wasm_suspending_prototype(void) {
 }
 
 static ScrDyn *scr_wasm_error_proto_for_name(const ScrStr *name) {
-  if (name && name->len == 12 && memcmp(name->data, "SuspendError", 12) == 0 &&
-      scr_wasm_suspend_error_proto)
-    return scr_dyn_retain(scr_wasm_suspend_error_proto);
+  if (name && name->len == 12 && memcmp(name->data, "SuspendError", 12) == 0) {
+    if (!scr_wasm_suspend_error_proto) {
+      ScrDyn *ctor = scr_wasm_function((double)SCR_WASM_FN_SUSPEND_ERROR);
+      scr_dyn_release(ctor);
+    }
+    return scr_wasm_suspend_error_proto ? scr_dyn_retain(scr_wasm_suspend_error_proto) : NULL;
+  }
   return NULL;
 }
 

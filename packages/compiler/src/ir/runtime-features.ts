@@ -3121,7 +3121,7 @@ const RUNTIME_FEATURE_RULES = {
    * class (the lowering carries its index in `wasm.errorNew` and
    * `wasm.is`). Every other WebAssembly program keeps the default build. */
   wasmJspi: rule({
-    fns: ["wasm.promising", "wasm.suspendingNew", "wasm.notConstructor"],
+    fns: ["wasm.promising", "wasm.suspendingNew", "wasm.notConstructor", "wasm.namespace"],
     libCall: (node) =>
       ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
         node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||

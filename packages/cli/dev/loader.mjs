@@ -19,6 +19,7 @@ import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createResolver } from "./resolve.mjs";
+import { prepareCacheRoot, trustedCacheEntry } from "./paths.mjs";
 
 export const LOADER_VERSION = "1";
 
@@ -96,6 +97,10 @@ function transformCachePath(cacheDirectory, key, format) {
 }
 
 function readTransform(path) {
+  // A cached transform is JavaScript this process runs. A directory another
+  // user can write is a directory they can plant it in, so only an entry
+  // this user owns, that they cannot write, counts as a hit.
+  if (!trustedCacheEntry(path)) return null;
   try {
     return readFileSync(path, "utf8");
   } catch {
@@ -129,6 +134,12 @@ export function registerDevHooks({
 }) {
   if (typeof registerHooks !== "function")
     throw new Error("scriptc dev needs Node.js 24 or newer, for module.registerHooks");
+  // register.mjs takes the directory from the environment too, so the
+  // private-directory rule holds however scriptc dev was started.
+  const cache =
+    cacheDirectory === null || cacheDirectory === ""
+      ? null
+      : prepareCacheRoot(cacheDirectory, "SCRIPTC_DEV_CACHE_DIR or SCRIPTC_CACHE_DIR");
   const refusals = readRefusals(refusalsPath);
   const { resolve } = createResolver({ projectRoot, configFrom, shimsRoots, refusals });
 
@@ -142,12 +153,12 @@ export function registerDevHooks({
     // A cached transform is keyed by the file's own contents, so a saved file
     // misses the cache and every other file hits it.
     const key =
-      cacheDirectory === null
+      cache === null
         ? null
         : transformKey({ url, source, nodeVersion, type: packageType(path) ?? "" });
-    if (cacheDirectory !== null && key !== null) {
+    if (cache !== null && key !== null) {
       for (const format of ["module", "commonjs"]) {
-        const cached = readTransform(transformCachePath(cacheDirectory, key, format));
+        const cached = readTransform(transformCachePath(cache, key, format));
         if (cached !== null) return { format, source: cached, shortCircuit: true };
       }
     }
@@ -177,8 +188,8 @@ export function registerDevHooks({
           ? "commonjs"
           : "module"
         : fallbackFormat(path, code);
-    if (cacheDirectory !== null && key !== null)
-      writeTransform(transformCachePath(cacheDirectory, key, format), code);
+    if (cache !== null && key !== null)
+      writeTransform(transformCachePath(cache, key, format), code);
     return { format, source: code, shortCircuit: true };
   }
 

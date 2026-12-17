@@ -7,12 +7,12 @@
 // Users who never run it download nothing and install nothing.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, watch } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { compareLanes, describeDifferences } from "./compare.mjs";
-import { nodeCacheRoot, devCacheRoot } from "./paths.mjs";
+import { nodeCacheRoot, devCacheRoot, prepareCacheRoot } from "./paths.mjs";
 import { resolveNodeBinary } from "./node-binary.mjs";
 import { discoverEntry, projectRootOf, watchedFile } from "./project.mjs";
 
@@ -379,8 +379,8 @@ async function runTests(options) {
 /** Builds `entry` with the scriptc CLI and runs it. Returns null after
  * printing a build failure. */
 async function buildAndRun(entry, programArgs, projectRoot, options, defineArgs = []) {
-  mkdirSync(devCacheRoot(), { recursive: true, mode: 0o700 });
-  const directory = mkdtempSync(join(devCacheRoot(), "compare-"));
+  const cacheRoot = prepareCacheRoot(devCacheRoot(), "SCRIPTC_DEV_CACHE_DIR or SCRIPTC_CACHE_DIR");
+  const directory = mkdtempSync(join(cacheRoot, "compare-"));
   const output = join(directory, process.platform === "win32" ? "program.exe" : "program");
   try {
     const invocation = scriptcInvocation();

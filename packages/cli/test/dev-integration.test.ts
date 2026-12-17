@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -172,6 +173,28 @@ describe("scriptc dev", () => {
     expect(second.code).toBe(0);
     expect(second.stdout).toBe("cached\n");
   });
+
+  test.skipIf(process.platform === "win32")(
+    "does not serve a transform entry another user could have written",
+    async () => {
+      const directory = project({
+        "package.json": JSON.stringify({ type: "module" }),
+        "app.ts": 'console.log("from source");\n',
+      });
+      const first = await run(directory, [...BASE_ARGS, "app.ts"]);
+      expect(first.code).toBe(0);
+      const root = join(directory, ".dev-cache", "transform", "v1");
+      const planted = readdirSync(join(root, "module")).map((name) => join(root, "module", name));
+      expect(planted.length).toBeGreaterThan(0);
+      for (const path of planted) {
+        chmodSync(path, 0o666);
+        writeFileSync(path, 'console.log("planted");\n');
+      }
+      const second = await run(directory, [...BASE_ARGS, "app.ts"]);
+      expect(second.code).toBe(0);
+      expect(second.stdout).toBe("from source\n");
+    },
+  );
 
   test("refuses a bare specifier that only names a local file, like build", async () => {
     for (const tsconfig of [

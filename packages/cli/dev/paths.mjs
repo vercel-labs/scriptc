@@ -9,7 +9,7 @@
 // not be writable by other users, or another user could replace the cache
 // directory itself.
 
-import { chmodSync, mkdirSync, statSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -37,6 +37,15 @@ export function devCacheRoot(env = process.env) {
   return scriptcCacheRoot("dev", env);
 }
 
+/** A cache root made safe to use: this user's directory, 0700, under
+ * ancestors no other user can replace or write. The transform cache holds
+ * JavaScript the pinned Node.js process runs, so it follows the same rule as
+ * the Node.js binary cache. */
+export function prepareCacheRoot(directory, hint = "SCRIPTC_CACHE_DIR") {
+  assertSafeAncestors(directory, { hint });
+  return ensurePrivateDirectory(directory, { hint });
+}
+
 function currentUid() {
   return typeof process.getuid === "function" ? process.getuid() : null;
 }
@@ -44,8 +53,9 @@ function currentUid() {
 /** Fails when an ancestor of `directory` can be renamed or replaced by
  * another user. A sticky directory such as /tmp is safe for the entry the
  * user owns there, and root-owned system directories are trusted. */
-export function assertSafeAncestors(directory, { owner = currentUid() } = {}) {
+export function assertSafeAncestors(directory, { owner = currentUid(), hint } = {}) {
   if (process.platform === "win32") return directory;
+  const set = hint ?? "SCRIPTC_CACHE_DIR or SCRIPTC_NODE_CACHE_DIR";
   let current = resolve(directory);
   for (;;) {
     const parent = dirname(current);
@@ -63,11 +73,11 @@ export function assertSafeAncestors(directory, { owner = currentUid() } = {}) {
     const ownedByUser = !rootOwned && (owner === null || stats.uid === owner);
     if (!sticky && !rootOwned && !ownedByUser)
       throw new Error(
-        `scriptc will not use a cache under ${parent}: another user owns it; set SCRIPTC_CACHE_DIR or SCRIPTC_NODE_CACHE_DIR to a private directory`,
+        `scriptc will not use a cache under ${parent}: another user owns it; set ${set} to a private directory`,
       );
     if (writableByOthers && !sticky)
       throw new Error(
-        `scriptc will not use a cache under ${parent}: another user can write there; set SCRIPTC_CACHE_DIR or SCRIPTC_NODE_CACHE_DIR to a private directory`,
+        `scriptc will not use a cache under ${parent}: another user can write there; set ${set} to a private directory`,
       );
     current = parent;
   }
@@ -76,7 +86,8 @@ export function assertSafeAncestors(directory, { owner = currentUid() } = {}) {
 /** Creates `directory` (and its parents) private to the user, or repairs an
  * existing directory the user owns that other users can write. Throws when
  * the directory belongs to another user. */
-export function ensurePrivateDirectory(directory, { owner = currentUid() } = {}) {
+export function ensurePrivateDirectory(directory, { owner = currentUid(), hint } = {}) {
+  const set = hint ?? "SCRIPTC_CACHE_DIR or SCRIPTC_NODE_CACHE_DIR";
   const path = resolve(directory);
   mkdirSync(path, { recursive: true, mode: 0o700 });
   if (process.platform === "win32") return path;
@@ -89,12 +100,32 @@ export function ensurePrivateDirectory(directory, { owner = currentUid() } = {})
       chmodSync(path, 0o700);
     } catch (error) {
       throw new Error(
-        `${path} is writable by other users and could not be made private: ${error instanceof Error ? error.message : String(error)}`,
+        `${path} is writable by other users and could not be made private: ${error instanceof Error ? error.message : String(error)}; set ${set} to a private directory`,
       );
     }
     stats = statSync(path);
     if ((stats.mode & 0o022) !== 0)
-      throw new Error(`${path} is writable by other users; scriptc will not use it`);
+      throw new Error(
+        `${path} is writable by other users; scriptc will not use it; set ${set} to a private directory`,
+      );
   }
   return path;
+}
+
+/** Whether a cache entry may be read: a regular file this user owns that
+ * other users cannot write, read without following a link. Another user
+ * sharing the cache directory can plant or swap an entry, and a cached
+ * transform is JavaScript this process runs, so an entry that fails this
+ * check is a miss, never a hit. */
+export function trustedCacheEntry(path, { owner = currentUid() } = {}) {
+  if (process.platform === "win32") return true;
+  let stats;
+  try {
+    stats = lstatSync(path);
+  } catch {
+    return false;
+  }
+  if (!stats.isFile()) return false;
+  if (owner !== null && stats.uid !== owner) return false;
+  return (stats.mode & 0o022) === 0;
 }

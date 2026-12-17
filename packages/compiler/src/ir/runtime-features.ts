@@ -125,6 +125,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // with dyn values (scr_dyn_new_promise, scr_dyn_promise_resolve).
   "promise.genericStatic",
   "fs.callbackCall",
+  "fsp.cp",
+  "fs.cpSync",
   "fs.callbackGlob",
   "fs.callbackValue",
   "process.deprecationFlag",
@@ -256,6 +258,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // buffer.resolveObjectURL rebuilds a Blob handle from a registration.
   "buffer.resolveObjectURL",
   "dc.chanBindStore",
+  "dc.chanBindStoreDyn",
   "dc.chanRunStores",
   "dc.chanUnbindStore",
   "util.callbackify",
@@ -286,6 +289,7 @@ const ASYNC_CONTEXT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "ar.bindStatic",
   "ar.runInScope",
   "dc.chanBindStore",
+  "dc.chanBindStoreDyn",
   "dc.chanRunStores",
   // getTestContext() reads the test runner's entry in the same snapshot.
   "test.context",
@@ -449,6 +453,8 @@ const STREAM_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "fileHandle.createReadStreamSignal",
   "fileHandle.createWriteStream",
   "fileHandle.createWriteStreamSignal",
+  "fs.streamIs",
+  "fs.streamIsDyn",
   "fs.createReadStream",
   "fs.createReadStreamSignal",
   "fs.createWriteStream",
@@ -2135,6 +2141,8 @@ const RUNTIME_FEATURE_RULES = {
       "crypto.ecdhSetPublicKey",
       // crypto.fips reports DEP0093 once per process on its first read.
       "crypto.fipsGet",
+      "webcrypto.keyObjectFrom",
+      "webcrypto.keyObjectToCryptoKey",
       "crypto.generateKeyPairCb",
       "crypto.generateKeyPairSync",
       "crypto.signOneshotCb",
@@ -2389,7 +2397,14 @@ const RUNTIME_FEATURE_RULES = {
   inspectFunctionValue: rule({ fns: ["insp.inspectFunction"] }),
   /** createRequire's require and require.resolve with specifiers computed
    * at run time (scr_require.c). */
-  computedRequire: rule({ fns: ["module.requireComputed", "module.resolveComputed"] }),
+  computedRequire: rule({
+    fns: [
+      "module.requireComputed",
+      "module.resolveComputed",
+      "module.findPackageJSON",
+      "module.findPackageJSONMissing",
+    ],
+  }),
   /** An untyped path of a synchronous fs function in a JavaScript source
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
@@ -2634,6 +2649,17 @@ const RUNTIME_FEATURE_RULES = {
    * program does not resolve to a typed tuple (scr_events_once_signal.c). */
   eventsOnceSignal: rule({ fns: ["events.onceSignal", "events.onceAny"] }),
   fetch: rule({ prefixes: ["fetch."] }),
+  /** The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.c):
+   * every `new Proxy(...)` lowers to dyn.proxyNew, a read of the constructor
+   * as a value builds one through it, and a computed read of the global
+   * object (global.hostAbsent, dyn.globalHas) could reach the constructor by
+   * a name the compiler cannot see. A program that can reach a proxy keeps
+   * the unit, so `Proxy` is never undefined where Node has it, and every
+   * entry point the object model calls stays installed. */
+  proxy: rule({
+    fns: ["dyn.proxyNew", "global.hostAbsent", "dyn.globalHas"],
+    libCall: (node) => readsGlobalConstructor(node, "Proxy"),
+  }),
   /** The URLPattern global: scr_urlpattern.c. A program that only reads the
    * constructor as a value still builds patterns through it, so the read
    * counts like a construction. */
@@ -3273,6 +3299,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
   return {
     assert: false,
     asyncContext: false,
+    proxy: false,
     urlPattern: false,
     webSocket: false,
     asyncHooks: false,

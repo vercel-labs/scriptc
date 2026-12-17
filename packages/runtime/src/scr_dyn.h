@@ -583,7 +583,18 @@ typedef struct ScrDynTypedClassOps {
   size_t accessor_count;
   ScrStr *const *accessor_names; /* immortal member-name strings */
   ScrDyn *(*accessor_get)(void *instance, size_t index);
+  /* Extras fast path (all three zero/NULL disables it):
+   * field_names: the string keys the view takes from native slots
+   *   (classViewFields), immortal, sorted by (byte length, bytes);
+   * bag_slot: address of the instance's %dynProperties slot (an owned
+   *   ScrDyn*, NULL or the undefined value when no bag exists yet). */
+  size_t field_count;
+  ScrStr *const *field_names;
+  ScrDyn **(*bag_slot)(void *instance);
 } ScrDynTypedClassOps;
+_Static_assert(offsetof(ScrDynTypedClassOps, field_count) == 8 * sizeof(void *), "class ops field_count");
+_Static_assert(offsetof(ScrDynTypedClassOps, bag_slot) == 10 * sizeof(void *), "class ops bag_slot");
+_Static_assert(sizeof(ScrDynTypedClassOps) == 11 * sizeof(void *), "class ops size matches the emitted literal");
 
 /* A compiled JavaScript class whose instances record their own properties
  * in a property bag and whose views inherit from the class's prototype
@@ -1232,6 +1243,11 @@ ScrDyn *scr_dyn_assign(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_copy_data_properties(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_object_rest(const ScrDyn *source, const ScrDyn *excluded);
 ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src);
+/* scr_dyn_copy_property_descriptors, then a sloppy delete of each of the
+ * `count` names from a fresh plain `target`, without copying the
+ * configurable properties those deletes would remove. */
+ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *src,
+                                                 ScrStr *const *names, size_t count);
 /* Variadic Object.assign (the spread-source form): the compiler packs
  * every source into one fresh dyn array — pack_push retains a plain
  * source in (BORROWED), pack_push_spread flattens a spread source through

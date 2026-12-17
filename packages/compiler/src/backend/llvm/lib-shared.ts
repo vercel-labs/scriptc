@@ -695,6 +695,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "module.sourceMapsSupport": "scr_module_source_maps_support",
   "module.setSourceMapsSupport": "scr_module_set_source_maps_support",
   "module.findSourceMap": "scr_module_find_source_map",
+  "module.findPackageJSON": "scr_module_find_package_json",
+  "module.findPackageJSONMissing": "scr_module_find_package_json_missing",
   "sourceMap.new": "scr_source_map_new",
   "sourceMap.is": "scr_source_map_is",
   "fs.realpathNativeSync": "scr_fs_realpath_promise",
@@ -1366,6 +1368,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fsp.realpath": "scr_fsp_async_realpath",
   "fsp.lstat": "scr_fsp_async_lstat",
   "fs.opendirSync": "scr_fs_opendir",
+  "fs.streamIs": "scr_fs_stream_is",
+  "fs.streamIsDyn": "scr_fs_stream_is_dyn",
   "fs.createReadStream": "scr_fs_read_stream_new",
   "fs.createWriteStream": "scr_fs_write_stream_new",
   "fs.createReadStreamSignal": "scr_fs_read_stream_new",
@@ -1739,6 +1743,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "insp.formatList": "scr_insp_format_list",
   "insp.formatWithOptions": "scr_insp_format_with_options",
   "insp.inspect": "scr_insp_inspect",
+  "insp.inspectValue": "scr_insp_inspect_value",
   "insp.inspectDir": "scr_insp_inspect_dir",
   "insp.customEnabled": "scr_insp_custom_enabled",
   "insp.registerCustom": "scr_insp_register_custom",
@@ -2426,6 +2431,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "ar.asyncId": "scr_ar_async_id",
   "ar.triggerAsyncId": "scr_ar_trigger_id",
   "dc.chanBindStore": "scr_dc_chan_bind_store",
+  "dc.chanBindStoreDyn": "scr_dc_chan_bind_store_dyn",
   // node:async_hooks (scr_async_dyn.c / scr_async.c): the hook registry
   // (checked-dynamic hook handles) and the execution-id pair.
   "ah.createHook": "scr_ah_create",
@@ -2437,6 +2443,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "ah.triggerId": "scr_async_execution_trigger",
   "ah.executionResource": "scr_ar_execution_resource",
   "dc.chanUnbindStore": "scr_dc_chan_unbind_store",
+  "dc.chanUnbindStoreDyn": "scr_dc_chan_unbind_store_dyn",
   "dc.chanRunStores": "scr_dc_chan_run_stores",
   // node:trace_events (scr_async_dyn.c): native Tracing handles.
   "te.createTracing": "scr_te_create",

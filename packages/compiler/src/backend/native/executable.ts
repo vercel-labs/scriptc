@@ -621,6 +621,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unitArgs((u) => (u.tlsCa && targetPlatform(u.driver) === "win32" ? ["-lcrypt32"] : [])),
   // Fetch uses the native network, TLS, and HTTP runtime.
   unit((u) => u.nativeFetch, "scr_fetch.c"),
+  // The Proxy global's descriptor and set paths, linked only for a program
+  // that can create a proxy (runtime-features.ts proxy).
+  unit((u) => u.opts.proxy === true, "scr_dyn_proxy_ops.c"),
   unit((u) => u.opts.urlPattern === true, "scr_urlpattern.c"),
   unit((u) => u.opts.webSocket === true, "scr_websocket.c"),
   unit(

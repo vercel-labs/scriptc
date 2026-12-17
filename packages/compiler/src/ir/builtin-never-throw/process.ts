@@ -49,4 +49,8 @@ export const processNeverThrow: readonly IrLibFn[] = [
   // Stores the decoder's encoding: a retain of the string and the release
   // of the previous one; the encoding was validated by the caller.
   "stdin.setEncoding",
+  // Registers a data listener in the stdin list: the entry is copied into the
+  // list and the list grows with realloc, whose failure ends the process. The
+  // callback runs when a chunk arrives, not in this call.
+  "stdin.onDataDyn",
 ];

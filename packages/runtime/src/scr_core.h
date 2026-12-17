@@ -98,7 +98,7 @@ void scr_init(void);
 /* Program objects emitted by the bundled LLVM helper reference this symbol.
  * Its versioned spelling makes a mismatched manual runtime link fail before
  * the program can start. */
-void scr_runtime_abi_v54(void);
+void scr_runtime_abi_v55(void);
 void scr_runtime_workers_v8(void);
 
 /* ── the trap funnel (scr_console.c; scr_library.c under -DSCR_LIB) ──────
@@ -513,6 +513,7 @@ double scr_context_thread_number(void);
 double scr_worker_root(void);
 int scr_worker_argc(void);
 char **scr_worker_argv(void);
+extern SCR_TL const size_t *scr_context_argv_lengths;
 
 #ifdef SCR_WORKERS
 #define scr_getenv(name) scr_context_getenv(name)

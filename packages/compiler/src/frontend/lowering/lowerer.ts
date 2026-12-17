@@ -178,6 +178,7 @@ import { lowerKeyObjectCall, lowerKeyObjectFromCall } from "./builtins/key-objec
 import { lowerX509Call, refuseX509DynValues } from "./builtins/x509.js";
 import { lowerCertificateCall } from "./builtins/certificate.js";
 import type { BuiltinMemberWrite } from "./builtin-member-writes.js";
+import { programReplacesPunycodeUcs2Method, lowerPunycodeUcs2MethodCall } from "./punycode-ucs2.js";
 import { refuseUnseenBuiltinMemberWrites } from "./builtin-member-readers.js";
 import { isEcdhType, lowerEcdhCall } from "./builtins/ecdh.js";
 import { isDiffieHellmanType, lowerDiffieHellmanCall } from "./builtins/dh.js";
@@ -3995,6 +3996,9 @@ export class Lowerer {
   /** Whether some source replaces a process output stream's write method
    * (programPatchesStdio in builtins/process.ts). */
   patchesStdio: boolean | null = null;
+  /** Whether some source replaces or deletes node:punycode's ucs2.decode or
+   * ucs2.encode (programReplacesPunycodeUcs2Method in punycode-ucs2.ts). */
+  replacesPunycodeUcs2Method: boolean | null = null;
   /** The writes to members of built-in objects that lowering met, by the
    * node each is reported at: the end of lowering refuses the ones whose
    * member the program also uses natively (builtin-member-readers.ts). */
@@ -6912,6 +6916,7 @@ export class Lowerer {
     "streamPropMutatedSyms",
     "readsExitCode",
     "patchesStdio",
+    "replacesPunycodeUcs2Method",
     "builtinAliasNames",
     "requestInitPropMutatedSyms",
     // familyFieldLayoutFixed and familyAnswersFromInstance answer from the
@@ -25879,6 +25884,26 @@ export class Lowerer {
   ): IrExpr | null {
     const builtin = this.builtinMemberOf(access);
     if (!builtin) return null;
+    // node:punycode's ucs2.decode / ucs2.encode: a program that replaces or
+    // deletes one of them calls whatever the singleton holds at the call, as
+    // Node does, so the call reads the member off the object (the value read
+    // below reads it too) instead of the native entry point. A program that
+    // leaves the pair alone keeps the native call and its static tier.
+    if (
+      builtin.module === "punycode" &&
+      (builtin.member === "ucs2.decode" || builtin.member === "ucs2.encode") &&
+      programReplacesPunycodeUcs2Method(this)
+    ) {
+      const loc = locOf(access);
+      const value = lowerPunycodeUcs2MethodCall(
+        this,
+        call,
+        builtin.member === "ucs2.decode",
+        withoutParenthesesTypeWrappers(call.expression) === access,
+        loc,
+      );
+      return this.withReceiverLoad(access.expression, value, loc);
+    }
     const loc = locOf(access);
     const value = lowerBuiltinCall(this, call, builtin, loc, access.name);
     return value === null ? null : this.withReceiverLoad(access.expression, value, loc);

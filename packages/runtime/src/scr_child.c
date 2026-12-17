@@ -9575,9 +9575,6 @@ static bool scr_child_arg_has_nul(const ScrStr *s) {
   return memchr(s->data, '\0', s->len) != NULL;
 }
 
-/* Node's ERR_INVALID_SYNC_FORK_INPUT for an asynchronous launch's stdio
- * entry: the message embeds util.inspect's rendering of the value. Never
- * returns. Borrows the value. */
 void scr_child_stdio_invalid(ScrStr *value) {
   ScrStr *shown = scr_str_inspect_string(value);
   ScrJsonBuf b;

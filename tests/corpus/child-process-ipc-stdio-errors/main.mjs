@@ -118,16 +118,6 @@ const serialization = () => {
   console.log("step serialization");
   return "json";
 };
-/** @returns {string[]} */
-const execArgv2 = () => {
-  console.log("step execArgv2");
-  return [];
-};
-/** @returns {"json"} */
-const serialization2 = () => {
-  console.log("step serialization2");
-  return "json";
-};
 show("fork effects before stdio", () =>
   fork(worker, [], {
     execArgv: execArgv(),
@@ -138,8 +128,8 @@ show("fork effects before stdio", () =>
 show("fork effects after stdio", () =>
   fork(worker, [], {
     stdio: ["ignore", "pipe"],
-    execArgv: execArgv2(),
-    serialization: serialization2(),
+    execArgv: execArgv(),
+    serialization: serialization(),
   }),
 );
 show("fork two ipc", () =>

@@ -7517,6 +7517,94 @@ export function checkBindingElement(
   }
 }
 
+/** The write of an evolved object property runs conditionally when a
+ * control-flow structure stands between it and the nearest enclosing
+ * function: the property is absent on the paths the structure skips, and
+ * the object can leave its construction without it. A write in the
+ * straight-line flow of its own function is treated as unconditional —
+ * whether that function itself runs on every path is the caller's fact,
+ * not the property's. */
+function propertyWriteRunsConditionally(node: ts.Node): boolean {
+  let n: ts.Node | undefined = node.parent;
+  for (;;) {
+    if (n === undefined) return false;
+    if (
+      ts.isIfStatement(n) ||
+      ts.isForStatement(n) ||
+      ts.isForInStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n) ||
+      ts.isSwitchStatement(n) ||
+      ts.isConditionalExpression(n) ||
+      ts.isTryStatement(n)
+    )
+      return true;
+    if (ts.isFunctionLike(n)) return false;
+    n = n.parent;
+  }
+}
+
+/** A destructured binding of an object property the checker types from
+ * assignment writes alone — never a declaration that promises it on every
+ * path — where at least one write runs conditionally, so the property can
+ * be absent when the destructuring reads it. JavaScript object literals
+ * evolve their type from assignments (`if (flag) bag.isInt = true` still
+ * types `isInt` as the written type); a key the literal does not create
+ * and only a conditional write adds reads undefined on the paths Node
+ * runs fine, and the conversion to the written type would throw there
+ * instead. */
+function evolvingAbsentCapableProperty(lowerer: Lowerer, name: ts.Identifier): boolean {
+  if (!isJsSourceFile(ts.getSourceFileOfNode(name))) return false;
+  const element = name.parent;
+  const decl = hostVariableDeclarationOf(name);
+  if (decl === null || decl.initializer === undefined || decl.type !== undefined) {
+    return false;
+  }
+  let key: string | null = null;
+  let sourceType: ts.Type;
+  if (ts.isBindingElement(element) && element.name === name) {
+    const keyNode = element.propertyName ?? element.name;
+    key =
+      ts.isIdentifier(keyNode) || ts.isStringLiteralLike(keyNode) || ts.isNumericLiteral(keyNode)
+        ? keyNode.text
+        : null;
+    if (key === null) return false;
+    sourceType = lowerer.checker.getTypeAtLocation(decl.initializer);
+  } else if (
+    decl.name === name &&
+    (ts.isPropertyAccessExpression(decl.initializer) ||
+      ts.isElementAccessExpression(decl.initializer))
+  ) {
+    const access = decl.initializer;
+    key = ts.isPropertyAccessExpression(access)
+      ? access.name.text
+      : ts.isStringLiteralLike(access.argumentExpression) ||
+          ts.isNumericLiteral(access.argumentExpression)
+        ? access.argumentExpression.text
+        : null;
+    if (key === null) return false;
+    sourceType = lowerer.checker.getTypeAtLocation(access.expression);
+  } else {
+    return false;
+  }
+  const property = lowerer.checker.getPropertyOfType(sourceType, key);
+  if (property === undefined) return false;
+  const declarations = property.declarations;
+  if (declarations === undefined || declarations.length === 0) return false;
+  // A declaration that promises the property — an object-literal key, a
+  // property signature or declaration, an accessor, a parameter — means it
+  // is not inferred from bare assignments at all.
+  const inferredOnly = declarations.every(
+    (declaration) =>
+      ts.isBinaryExpression(declaration) ||
+      ts.isPropertyAccessExpression(declaration) ||
+      ts.isElementAccessExpression(declaration),
+  );
+  if (!inferredOnly) return false;
+  return declarations.some((declaration) => propertyWriteRunsConditionally(declaration));
+}
+
 export function bindPatternTarget(
   lowerer: Lowerer,
   name: ts.BindingName,
@@ -7532,6 +7620,15 @@ export function bindPatternTarget(
     if (g) {
       if (value.type.kind === "dyn" && jsBindingKeepsCheckedObject(lowerer, name, g.type))
         g.type = DYN;
+      // The same assignment-inferred absence the local path widens for
+      // (#5465): a global slot destructured from a conditionally written
+      // key must bind undefined rather than die in the conversion.
+      if (g.type.kind !== "dyn" && evolvingAbsentCapableProperty(lowerer, name)) {
+        const widened = lowerer.withUndefinedArmOf(g.type);
+        if (widened !== null) {
+          g.type = widened;
+        }
+      }
       out.push({
         kind: "assign",
         localId: g.id,
@@ -7610,6 +7707,27 @@ export function bindPatternTarget(
     ) {
       type = value.type;
       runtimeOptional = true;
+    }
+    // An object-literal key a JavaScript program infers only from
+    // conditional writes (`if (flag) bag.isInt = true`) is not promised on
+    // every path the object leaves its construction, while the checker
+    // still spells the destructured binding at the written type — the
+    // conversion then throws on the absent read Node binds as undefined
+    // (#5465). Adopt the undefined arm exactly as array positions do.
+    const typeAdmitsUndefined =
+      type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0;
+    if (
+      !dynStays &&
+      !runtimeOptional &&
+      type.kind !== "dyn" &&
+      !typeAdmitsUndefined &&
+      evolvingAbsentCapableProperty(lowerer, name)
+    ) {
+      const widened = lowerer.withUndefinedArmOf(type);
+      if (widened !== null) {
+        type = widened;
+        runtimeOptional = true;
+      }
     }
     // A closure created above this declaration captured the binding first:
     // its TDZ box exists, and this binding fills it (the simple declarator's

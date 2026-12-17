@@ -240,6 +240,13 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p2c utf8[3] units=3 fffd fffd 0041");
       expect(text).toContain("p2c utf8[4] units=3 fffd fffd 0041");
       expect(text).toContain("p2c utf8[5] units=3 fffd fffd 0041");
+      // PR 7: classes, prototypes, promises, instance data, cleanup hooks, v9/v10 helpers.
+      expect(text).toContain("p7 class inst=1 not=0 nt=1/0 v=42 tag=77");
+      expect(text).toContain("p7 proto a=9 null_proto=1");
+      expect(text).toContain("p7 promise is=1 non=0");
+      expect(text).toContain("p7 env idata=1 mem_delta=1024 fn=0(0) ext=hey,ok");
+      expect(text).toContain("p7 resolved 42");
+      expect(text).toContain("p7 rejected a");
     }
   });
 

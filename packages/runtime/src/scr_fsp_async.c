@@ -28,6 +28,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* nanosleep, which the rm retry ladder waits with, is declared here on every
+ * target: on wasi, time.h is the only header that declares it. */
+#include <time.h>
 
 #if defined(_WIN32)
 #include <direct.h>

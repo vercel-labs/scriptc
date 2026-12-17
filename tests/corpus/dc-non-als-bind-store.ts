@@ -176,10 +176,8 @@ const override: any = {
   },
 };
 overriding.start.bindStore(override);
-console.log("override:", typeof overriding.tracePromise(() => Promise.resolve(2), {}));
-
-const held = overriding.tracePromise(() => Promise.resolve(2), {});
-console.log("held:", typeof held);
+const overridden = overriding.tracePromise(() => Promise.resolve(2), {});
+console.log("override:", await overridden);
 
 const arrayStore: any = [];
 arrayStore.run = function (context: unknown, next: any): unknown {

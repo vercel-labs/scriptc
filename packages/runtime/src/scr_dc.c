@@ -377,7 +377,7 @@ static bool dc_bind_matches(const ScrDcBinding *b, bool is_als, double als_id,
                             const ScrDyn *store) {
   if (is_als) return b->is_als && b->als_id == als_id;
   if (!b->is_als) return b->store == store || dc_store_same(b->store, store);
-  return store->kind == SCR_DYN_NUM && store->v.num == b->als_id;
+  return false;
 }
 
 static void dc_bind_store(ScrDcChannel *ch, bool is_als, double als_id, ScrDyn *store,
@@ -442,23 +442,19 @@ bool scr_dc_chan_unbind_store_dyn(double handle, ScrDyn *store) {
 }
 
 /* One store the walk will enter, captured before any transform runs. */
-typedef struct {
-  bool is_als;
-  double als_id;
-  ScrDyn *store;
-  ScrDyn *transform; /* owned by the snapshot while the walk runs */
-} ScrDcEnter;
+typedef ScrDcBinding ScrDcEnter;
 
 typedef struct ScrDcRun {
   size_t rc;
   double handle;
+  double trace_handle;
   ScrDcEnter *enters;
   size_t n;
   ScrDyn *data;
-  ScrDyn *fn, *this_arg, *args;
-  ScrDyn *(*body)(void *arg);
-  void *body_arg;
-  void (*body_release)(void *arg);
+  ScrDyn *fn, *this_arg;
+  ScrDyn **items;
+  size_t argc;
+  ScrDyn *(*body)(struct ScrDcRun *run);
 } ScrDcRun;
 
 static ScrDcRun *dc_run_retain(ScrDcRun *run) {
@@ -481,8 +477,8 @@ static void dc_run_release(ScrDcRun *run) {
   scr_dyn_release(run->data);
   scr_dyn_release(run->fn);
   scr_dyn_release(run->this_arg);
-  scr_dyn_release(run->args);
-  if (run->body_release != NULL) run->body_release(run->body_arg);
+  for (size_t i = 0; i < run->argc; i++) scr_dyn_release(run->items[i]);
+  free(run->items);
   scr_cyc_free_inline(run);
 }
 
@@ -490,17 +486,15 @@ static void *dc_run_retain_v(void *run) { return dc_run_retain(run); }
 static void dc_run_release_v(void *run) { dc_run_release(run); }
 
 static ScrDyn *dc_run_innermost(ScrDcRun *run) {
-  if (run->body != NULL) return run->body(run->body_arg);
+  if (run->body != NULL) return run->body(run);
   scr_dc_publish(run->handle, run->data);
   if (scr_exc_pending()) return NULL;
-  size_t argc = run->args->kind == SCR_DYN_ARR ? run->args->v.arr.len : 0;
-  ScrDyn *const *items = run->args->kind == SCR_DYN_ARR ? run->args->v.arr.items : NULL;
   if (!scr_dyn_is_callable(run->fn)) {
     dc_throw_apply(run->fn);
     return NULL;
   }
   scr_dyn_this_push_dyn(run->this_arg);
-  ScrDyn *r = scr_dyn_call(run->fn, items, argc, "runStores");
+  ScrDyn *r = scr_dyn_call(run->fn, run->items, run->argc, "runStores");
   scr_dyn_this_pop();
   return r;
 }
@@ -537,13 +531,13 @@ static void dc_run_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
   if (run->data != NULL) visit(run->data, ctx);
   if (run->fn != NULL) visit(run->fn, ctx);
   if (run->this_arg != NULL) visit(run->this_arg, ctx);
-  if (run->args != NULL) visit(run->args, ctx);
+  for (size_t i = 0; i < run->argc; i++) visit(run->items[i], ctx);
 }
 
 static void dc_run_gcfree(void *ptr) {
   ScrDcRun *run = ptr;
   free(run->enters);
-  if (run->body_release != NULL) run->body_release(run->body_arg);
+  free(run->items);
   scr_cyc_free_inline(run);
 }
 
@@ -622,14 +616,15 @@ static ScrDyn *dc_run_step(ScrDcRun *run, size_t index) {
   return dc_run_innermost(run);
 }
 
-static ScrDyn *dc_stores_run(double handle, ScrDyn *data, ScrDyn *fn, ScrDyn *this_arg,
-                             ScrDyn *args, ScrDyn *(*body)(void *), void *body_arg,
-                             void (*body_release)(void *)) {
+static ScrDyn *dc_stores_run(double handle, double trace_handle, ScrDyn *data, ScrDyn *fn,
+                             ScrDyn *this_arg, ScrDyn *const *items, size_t argc,
+                             ScrDyn *(*body)(ScrDcRun *)) {
   ScrDcChannel *ch = dc_of(handle);
   static ScrCycType cyc_type = { &dc_run_trace, &dc_run_gcfree, SCR_CYC_KIND_DC_RUN };
   ScrDcRun *run = scr_cyc_alloc(sizeof *run, &cyc_type);
   run->rc = 1;
   run->handle = handle;
+  run->trace_handle = trace_handle;
   run->n = ch->nbinds;
   run->enters = NULL;
   if (run->n > 0) {
@@ -639,21 +634,25 @@ static ScrDyn *dc_stores_run(double handle, ScrDyn *data, ScrDyn *fn, ScrDyn *th
       abort();
     }
     for (size_t i = 0; i < run->n; i++) {
-      run->enters[i].is_als = ch->binds[i].is_als;
-      run->enters[i].als_id = ch->binds[i].als_id;
-      run->enters[i].store =
-          ch->binds[i].store != NULL ? scr_dyn_retain(ch->binds[i].store) : NULL;
-      run->enters[i].transform =
-          ch->binds[i].transform != NULL ? scr_dyn_retain(ch->binds[i].transform) : NULL;
+      run->enters[i] = ch->binds[i];
+      if (run->enters[i].store != NULL) scr_dyn_retain(run->enters[i].store);
+      if (run->enters[i].transform != NULL) scr_dyn_retain(run->enters[i].transform);
     }
   }
   run->data = scr_dyn_retain(data);
   run->fn = fn != NULL ? scr_dyn_retain(fn) : NULL;
   run->this_arg = this_arg != NULL ? scr_dyn_retain(this_arg) : NULL;
-  run->args = args != NULL ? scr_dyn_retain(args) : NULL;
+  run->argc = argc;
+  run->items = NULL;
+  if (argc > 0) {
+    run->items = malloc(argc * sizeof *run->items);
+    if (run->items == NULL) {
+      fputs("scriptc: out of memory\n", stderr);
+      abort();
+    }
+    for (size_t i = 0; i < argc; i++) run->items[i] = scr_dyn_retain(items[i]);
+  }
   run->body = body;
-  run->body_arg = body_arg;
-  run->body_release = body_release;
   ScrDyn *r = dc_run_step(run, run->n);
   dc_run_release(run);
   return r;
@@ -661,48 +660,9 @@ static ScrDyn *dc_stores_run(double handle, ScrDyn *data, ScrDyn *fn, ScrDyn *th
 
 ScrDyn *scr_dc_chan_run_stores(double handle, ScrDyn *data, ScrDyn *fn, ScrDyn *this_arg,
                                ScrDyn *args) {
-  return dc_stores_run(handle, data, fn, this_arg, args, NULL, NULL, NULL);
-}
-
-typedef struct {
-  double h;
-  ScrDyn *fn, *ctx, *this_arg;
-  ScrDyn **items;
-  size_t argc;
-} ScrDcTracePack;
-
-static ScrDcTracePack *dc_trace_pack(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_arg,
-                                     ScrDyn *const *items, size_t argc) {
-  ScrDcTracePack *a = malloc(sizeof *a);
-  if (a == NULL) {
-    fputs("scriptc: out of memory\n", stderr);
-    abort();
-  }
-  a->h = h;
-  a->fn = fn != NULL ? scr_dyn_retain(fn) : NULL;
-  a->ctx = scr_dyn_retain(ctx);
-  a->this_arg = this_arg != NULL ? scr_dyn_retain(this_arg) : NULL;
-  a->argc = argc;
-  a->items = NULL;
-  if (argc > 0) {
-    a->items = malloc(argc * sizeof *a->items);
-    if (a->items == NULL) {
-      fputs("scriptc: out of memory\n", stderr);
-      abort();
-    }
-    for (size_t i = 0; i < argc; i++) a->items[i] = scr_dyn_retain(items[i]);
-  }
-  return a;
-}
-
-static void dc_trace_pack_release(void *arg) {
-  ScrDcTracePack *a = arg;
-  scr_dyn_release(a->fn);
-  scr_dyn_release(a->ctx);
-  scr_dyn_release(a->this_arg);
-  for (size_t i = 0; i < a->argc; i++) scr_dyn_release(a->items[i]);
-  free(a->items);
-  free(a);
+  size_t argc = args != NULL && args->kind == SCR_DYN_ARR ? args->v.arr.len : 0;
+  ScrDyn *const *items = argc > 0 ? args->v.arr.items : NULL;
+  return dc_stores_run(handle, 0, data, fn, this_arg, items, argc, NULL);
 }
 
 /* ── TracingChannel ────────────────────────────────────────────────────
@@ -984,10 +944,10 @@ static ScrDyn *dc_tc_trace_sync_body(ScrDcTracing *tc, ScrDyn *fn, ScrDyn *ctx,
   return r;
 }
 
-static ScrDyn *dc_trace_sync_step(void *arg) {
-  ScrDcTracePack *a = arg;
+static ScrDyn *dc_trace_sync_step(ScrDcRun *run) {
   if (scr_exc_pending()) return NULL;
-  return dc_tc_trace_sync_body(dc_tc_of(a->h), a->fn, a->ctx, a->this_arg, a->items, a->argc);
+  return dc_tc_trace_sync_body(dc_tc_of(run->trace_handle), run->fn, run->data, run->this_arg,
+                               run->items, run->argc);
 }
 
 ScrDyn *scr_dc_tc_trace_sync(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_arg, ScrDyn *args) {
@@ -998,9 +958,8 @@ ScrDyn *scr_dc_tc_trace_sync(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_arg
     return dc_tc_apply(fn, this_arg, items, argc, "traceSync");
   }
   /* start.runStores: the body runs inside the start channel's stores. */
-  ScrDcTracePack *pack = dc_trace_pack(h, fn, ctx, this_arg, items, argc);
-  return dc_stores_run((double)(tc->ch[DC_TC_START] + 1), ctx, NULL, NULL, NULL,
-                       dc_trace_sync_step, pack, dc_trace_pack_release);
+  return dc_stores_run((double)(tc->ch[DC_TC_START] + 1), h, ctx, fn, this_arg, items, argc,
+                       dc_trace_sync_step);
 }
 
 /* ── tracePromise ──────────────────────────────────────────────────────
@@ -1066,19 +1025,19 @@ static ScrPromise *dc_tp_promise_of(ScrDyn *r) {
   return fresh;
 }
 
-static ScrDyn *dc_trace_promise_step(void *arg) {
-  ScrDcTracePack *a = arg;
+static ScrDyn *dc_trace_promise_step(ScrDcRun *run) {
   if (scr_exc_pending()) return NULL;
-  ScrDcTracing *tc = dc_tc_of(a->h);
-  dc_tc_publish(tc, DC_TC_START, a->ctx);
+  ScrDcTracing *tc = dc_tc_of(run->trace_handle);
+  ScrDyn *ctx = run->data;
+  dc_tc_publish(tc, DC_TC_START, ctx);
   if (scr_exc_pending()) return NULL;
-  ScrDyn *r = dc_tc_apply(a->fn, a->this_arg, a->items, a->argc, "tracePromise");
+  ScrDyn *r = dc_tc_apply(run->fn, run->this_arg, run->items, run->argc, "tracePromise");
   if (r == NULL) {
     /* ctx.error = err; error.publish; end.publish (finally); rethrow */
     ScrCaught *c = scr_exc_take();
-    if (a->ctx->kind == SCR_DYN_OBJ) scr_dyn_obj_set(a->ctx, "error", 5, scr_caught_to_dyn(c));
-    dc_tc_publish(tc, DC_TC_ERROR, a->ctx);
-    if (!scr_exc_pending()) dc_tc_publish(tc, DC_TC_END, a->ctx);
+    if (ctx->kind == SCR_DYN_OBJ) scr_dyn_obj_set(ctx, "error", 5, scr_caught_to_dyn(c));
+    dc_tc_publish(tc, DC_TC_ERROR, ctx);
+    if (!scr_exc_pending()) dc_tc_publish(tc, DC_TC_END, ctx);
     if (!scr_exc_pending()) scr_rethrow(c);
     scr_caught_release(c);
     return NULL;
@@ -1092,12 +1051,12 @@ static ScrDyn *dc_trace_promise_step(void *arg) {
   }
   p->src = src; /* the +1 moves in */
   p->dst = scr_promise_new();
-  p->h = a->h;
-  p->ctx = scr_dyn_retain(a->ctx);
+  p->h = run->trace_handle;
+  p->ctx = scr_dyn_retain(ctx);
   ScrDyn *box = scr_dyn_new_promise(p->dst);
   ScrPromise *waiter = scr_async_spawn(dc_tp_entry, p);
   scr_promise_release(waiter); /* the entry never rejects; nobody awaits it */
-  dc_tc_publish(tc, DC_TC_END, a->ctx); /* finally */
+  dc_tc_publish(tc, DC_TC_END, ctx);
   if (scr_exc_pending()) {
     scr_dyn_release(box);
     return NULL;
@@ -1126,9 +1085,8 @@ ScrDyn *scr_dc_tc_trace_promise(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_
    * across its awaits (the run-stores suite's shape). The reactions
    * publish OUTSIDE any store (promises have no "after" runStores point,
    * Node's comment). */
-  ScrDcTracePack *pack = dc_trace_pack(h, fn, ctx, this_arg, items, argc);
-  return dc_stores_run((double)(tc->ch[DC_TC_START] + 1), ctx, NULL, NULL, NULL,
-                       dc_trace_promise_step, pack, dc_trace_pack_release);
+  return dc_stores_run((double)(tc->ch[DC_TC_START] + 1), h, ctx, fn, this_arg, items, argc,
+                       dc_trace_promise_step);
 }
 
 /* traceCallback's wrapped callback: caps[0] = the tracing handle (f64),
@@ -1136,24 +1094,24 @@ ScrDyn *scr_dc_tc_trace_promise(double h, ScrDyn *fn, ScrDyn *ctx, ScrDyn *this_
  * error/result off the (err, res) convention, then asyncStart, runs the
  * original with the ambient receiver and ALL arguments forwarded, then
  * asyncEnd (finally — also on a callback throw). */
-static ScrDyn *dc_tc_async_start_step(void *arg) {
-  ScrDcTracePack *a = arg;
+static ScrDyn *dc_tc_async_start_step(ScrDcRun *run) {
   if (scr_exc_pending()) return NULL;
-  ScrDcTracing *tc = dc_tc_of(a->h);
-  dc_tc_publish(tc, DC_TC_ASYNC_START, a->ctx);
+  ScrDcTracing *tc = dc_tc_of(run->trace_handle);
+  ScrDyn *ctx = run->data;
+  dc_tc_publish(tc, DC_TC_ASYNC_START, ctx);
   if (scr_exc_pending()) return NULL;
   ScrDyn *r;
-  scr_dyn_this_push_dyn(a->this_arg);
-  r = scr_dyn_call(a->fn, a->items, a->argc, "callback");
+  scr_dyn_this_push_dyn(run->this_arg);
+  r = scr_dyn_call(run->fn, run->items, run->argc, "callback");
   scr_dyn_this_pop();
   /* finally: asyncEnd fires on the throw path too, exception parked */
   if (r == NULL) {
     ScrCaught *c = scr_exc_take();
-    dc_tc_publish(tc, DC_TC_ASYNC_END, a->ctx);
+    dc_tc_publish(tc, DC_TC_ASYNC_END, ctx);
     if (!scr_exc_pending()) scr_rethrow(c);
     scr_caught_release(c);
   } else {
-    dc_tc_publish(tc, DC_TC_ASYNC_END, a->ctx);
+    dc_tc_publish(tc, DC_TC_ASYNC_END, ctx);
     if (scr_exc_pending()) {
       scr_dyn_release(r);
       r = NULL;
@@ -1181,35 +1139,34 @@ static ScrDyn *dc_tc_wrapped_cb(ScrClosure *clo, ScrDyn *const *cbargs, size_t c
      * callback, and the finally asyncEnd all run inside the asyncStart
      * channel's entered stores (Node's manual context-recovery point). */
     ScrDyn *this_arg = scr_dyn_this_get();
-    ScrDcTracePack *pack = dc_trace_pack(h, cb, ctx, this_arg, cbargs, cbargc);
+    r = dc_stores_run((double)(tc->ch[DC_TC_ASYNC_START] + 1), h, ctx, cb, this_arg, cbargs,
+                      cbargc, dc_tc_async_start_step);
     scr_dyn_release(this_arg);
-    r = dc_stores_run((double)(tc->ch[DC_TC_ASYNC_START] + 1), ctx, NULL, NULL, NULL,
-                      dc_tc_async_start_step, pack, dc_trace_pack_release);
   }
   scr_dyn_release(ctx);
   scr_dyn_release(cb);
   return r;
 }
 
-static ScrDyn *dc_trace_callback_step(void *arg) {
-  ScrDcTracePack *a = arg;
+static ScrDyn *dc_trace_callback_step(ScrDcRun *run) {
   if (scr_exc_pending()) return NULL;
-  ScrDcTracing *tc = dc_tc_of(a->h);
-  dc_tc_publish(tc, DC_TC_START, a->ctx);
+  ScrDcTracing *tc = dc_tc_of(run->trace_handle);
+  ScrDyn *ctx = run->data;
+  dc_tc_publish(tc, DC_TC_START, ctx);
   if (scr_exc_pending()) return NULL;
-  ScrDyn *r = dc_tc_apply(a->fn, a->this_arg, a->items, a->argc, "traceCallback");
+  ScrDyn *r = dc_tc_apply(run->fn, run->this_arg, run->items, run->argc, "traceCallback");
   if (r == NULL) {
     ScrCaught *c = scr_exc_take();
-    if (a->ctx->kind == SCR_DYN_OBJ) scr_dyn_obj_set(a->ctx, "error", 5, scr_caught_to_dyn(c));
-    dc_tc_publish(tc, DC_TC_ERROR, a->ctx);
-    if (!scr_exc_pending()) dc_tc_publish(tc, DC_TC_END, a->ctx);
+    if (ctx->kind == SCR_DYN_OBJ) scr_dyn_obj_set(ctx, "error", 5, scr_caught_to_dyn(c));
+    dc_tc_publish(tc, DC_TC_ERROR, ctx);
+    if (!scr_exc_pending()) dc_tc_publish(tc, DC_TC_END, ctx);
     if (!scr_exc_pending()) scr_rethrow(c);
     scr_caught_release(c);
     return NULL;
   }
   /* No result stamping here — the traced fn's return value is not the
    * traced RESULT (the callback's res is; wrappedCallback stamps it). */
-  dc_tc_publish(tc, DC_TC_END, a->ctx); /* finally */
+  dc_tc_publish(tc, DC_TC_END, ctx);
   if (scr_exc_pending()) {
     scr_dyn_release(r);
     return NULL;
@@ -1259,11 +1216,11 @@ ScrDyn *scr_dc_tc_trace_callback(double h, ScrDyn *fn, double position, ScrDyn *
   }
   /* start.runStores: the start publish, the traced call, and the finally
    * end publish run inside the start channel's entered stores. */
-  ScrDcTracePack *pack = dc_trace_pack(h, fn, ctx, this_arg, call_items, argc);
+  ScrDyn *r = dc_stores_run((double)(tc->ch[DC_TC_START] + 1), h, ctx, fn, this_arg, call_items,
+                            argc, dc_trace_callback_step);
   free(call_items);
   scr_dyn_release(wrapped);
-  return dc_stores_run((double)(tc->ch[DC_TC_START] + 1), ctx, NULL, NULL, NULL,
-                       dc_trace_callback_step, pack, dc_trace_pack_release);
+  return r;
 }
 
 void scr_dc_publish(double handle, ScrDyn *message) {

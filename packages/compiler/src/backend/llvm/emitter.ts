@@ -153,6 +153,7 @@ import {
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
 import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
+import { dropUnusedClassFields } from "../../ir/unused-fields.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
 import { freezeInitOnlyGlobals } from "../../ir/init-only-globals.js";
 import { hoistFinalFieldReads } from "../../ir/field-values.js";
@@ -269,7 +270,7 @@ import { LlvmDebugInfo } from "./debug-info.js";
 import { StackCallbacks } from "./stack-callbacks.js";
 import { findAppendedArrayLiterals, reservedArrayLength } from "./appended-array-literals.js";
 import { AmbientReceiverReaders, findConstantCallbacks } from "./constant-callbacks.js";
-import { findAlwaysInlineClosures } from "./inline-budget.js";
+import { findInlineHintClosures } from "./inline-budget.js";
 import {
   findLentRecordFields,
   findLentStringParameters,
@@ -709,6 +710,11 @@ export interface LlvmTargetOptions {
   boxedUnions?: ReadonlySet<string>;
   /** Select the WASI libc entry-point convention. */
   wasi?: boolean;
+  /** Emit WebAssembly SIMD128 in a WASI module: every function carries
+   * `"target-features"="+simd128"`, so LLVM lowers vector code it derives
+   * to `v128` operations. On unless the build turned it off
+   * (`--no-wasm-simd`), and never on a non-WASI target. */
+  wasmSimd?: boolean;
   /** Library archive assembly may move the volatile identity getters into a
    * separate translation unit. Public/direct emission keeps them by default. */
   emitLibraryIdentity?: boolean;
@@ -970,15 +976,18 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                           inlineArraysPass(
                             options,
                             inlineExpressionFunctions(
-                              dropUnusedConstantGlobals(
-                                foldConstantGlobals(
-                                  copyStableCaptures(
-                                    resolveSelfCaptures(
-                                      hoistFinalFieldReads(
-                                        freezeInitOnlyGlobals(
-                                          holdCharLocalsAsUnits(
-                                            dropUnwrittenPropertyBags(
-                                              runPairedWhileLoopsAsFor(mod, nodes),
+                              dropUnusedClassFields(
+                                dropUnusedConstantGlobals(
+                                  foldConstantGlobals(
+                                    copyStableCaptures(
+                                      resolveSelfCaptures(
+                                        hoistFinalFieldReads(
+                                          freezeInitOnlyGlobals(
+                                            holdCharLocalsAsUnits(
+                                              dropUnwrittenPropertyBags(
+                                                runPairedWhileLoopsAsFor(mod, nodes),
+                                                nodes,
+                                              ),
                                               nodes,
                                             ),
                                             nodes,
@@ -993,7 +1002,6 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                   ),
                                   nodes,
                                 ),
-                                nodes,
                               ),
                               nodes,
                             ),
@@ -1760,6 +1768,9 @@ export class LlEmitter {
    * indices; see ShapeHost.nextCycKind). */
   private cycKinds = 0;
   readonly wasi: boolean;
+  /** Whether the WASI module carries `"target-features"="+simd128"`
+   * (wasmSimd): always false for a native target. */
+  readonly wasmSimd: boolean;
   /** Synchronous generator bodies compile to LLVM switched coroutines (a
    * heap frame resumed by an ordinary call) instead of running on a fiber
    * stack. Worker programs keep fibers (context shutdown unwinds suspended
@@ -1954,8 +1965,8 @@ export class LlEmitter {
   readonly constantCallbacks: Map<string, Map<string, string>>;
   currentConstantCallbacks: ReadonlyMap<string, string> = new Map();
   /** Lifted closures whose body stays under the transitive inline budget
-   * (inline-budget.ts): only these get the alwaysinline hint. */
-  readonly alwaysInlineClosures: ReadonlySet<string>;
+   * (inline-budget.ts): only these get the inline hint. */
+  readonly inlineHintClosures: ReadonlySet<string>;
   /** The current function's running maximum and minimum updates, whose
    * branches are weighted as rarely taken (running-extrema.ts). */
   runningExtrema: ReadonlySet<IrStmt> = new Set();
@@ -2794,6 +2805,7 @@ export class LlEmitter {
     this.ffiExtendNarrowIntegers =
       options.wasi === true || ffiExtendsNarrowIntegers(options.targetTriple);
     this.wasi = options.wasi === true;
+    this.wasmSimd = this.wasi && options.wasmSimd !== false;
     /* Native synchronous generators run as stackless coroutines on
      * single-threaded executables only. Worker executables' async bodies
      * take the same form (stacklessAsyncAllowed): their coroutine frame
@@ -3094,11 +3106,7 @@ export class LlEmitter {
       };
     }
     this.constantCallbacks = findConstantCallbacks(mod, this.callLifetimes, this.nodeIndex);
-    this.alwaysInlineClosures = findAlwaysInlineClosures(
-      mod,
-      this.nodeIndex,
-      this.constantCallbacks,
-    );
+    this.inlineHintClosures = findInlineHintClosures(mod, this.nodeIndex, this.constantCallbacks);
     this.stackCallbacks = new StackCallbacks(this.fnByName);
     this.receiverReaders = new AmbientReceiverReaders(this.fnByName, this.nodeIndex);
     this.stackCaptures = new StackCaptures(this.fnByName, this.callLifetimes, this.stackCallbacks);
@@ -4450,6 +4458,15 @@ export class LlEmitter {
       this.declare("declare void @scr_conversion_trace(ptr)");
       this.B.line(`call void @scr_conversion_trace(ptr ${this.cstr(text)})`);
     };
+  }
+
+  /** Whether `fn`'s frame names itself by its interned function name and file
+   * (scr_stack_enter_named) instead of holding a preformatted line: every
+   * frame without positions does, except the functions
+   * `Error.captureStackTrace` names, which the runtime finds by their text
+   * (frameAnchors). */
+  namedFrame(fn: IrFunction): boolean {
+    return this.framePositionsOf(fn) === null && !this.frameAnchors.has(fn.name);
   }
 
   /** The positions `fn`'s frame takes, or null when its frame (if it has

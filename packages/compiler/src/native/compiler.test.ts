@@ -390,7 +390,8 @@ test.skipIf(process.platform === "win32").each([false, true])(
       const list = args as string[];
       links.push(list);
       if (lldFails && list.includes("-fuse-ld=lld")) throw new Error("lld failed");
-      writeFileSync(list[list.indexOf("-o") + 1]!, "executable");
+      // The helper-feature probe has no output path; only a link writes one.
+      if (list.includes("-o")) writeFileSync(list[list.indexOf("-o") + 1]!, "executable");
       return "";
     });
     const target = LINUX_X64_GNU_TARGET;
@@ -414,9 +415,11 @@ test.skipIf(process.platform === "win32").each([false, true])(
       strip: true,
     });
     expect(result).toMatchObject({ ok: true, binaryPath: output });
-    expect(links[0]).toContain("-fuse-ld=lld");
-    expect(links.length).toBe(lldFails ? 2 : 1);
-    if (lldFails) expect(links[1]).not.toContain("-fuse-ld=lld");
+    // The helper-feature probe runs first; only the links name an output.
+    const linkLines = links.filter((args) => args.includes("-o"));
+    expect(linkLines[0]).toContain("-fuse-ld=lld");
+    expect(linkLines.length).toBe(lldFails ? 2 : 1);
+    if (lldFails) expect(linkLines[1]).not.toContain("-fuse-ld=lld");
   },
 );
 

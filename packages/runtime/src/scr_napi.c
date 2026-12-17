@@ -2724,7 +2724,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_resolve_deferred(napi_env env,
   ScrPromise *p = d->promise;
   scr_napi_unlink_deferred(d);
   free(d);
-  scr_promise_resolve_dyn(p, (ScrDyn *)resolution);
+  /* The resolution is the handle scope's value, and the settle procedure
+   * takes the reference it is handed: the promise keeps its own. */
+  scr_promise_resolve_dyn(p, scr_dyn_retain((ScrDyn *)resolution));
   scr_promise_release(p);
   return scr_napi_clear_last_error(env);
 }
@@ -3395,9 +3397,10 @@ static void scr_napi_teardown(void) {
       env->async_cleanup_hooks = ah->next;
       if (ah->next) ah->next->prev = NULL;
       ah->prev = ah->next = NULL;
-      ah->removed = true;
+      /* The handle and its env stay valid until the addon calls
+       * napi_remove_async_cleanup_hook, which is what frees them: a hook may
+       * still be running its work when teardown invokes it. */
       ah->hook(ah, ah->arg);
-      free(ah);
     }
     while (env->cleanup_hooks != NULL) {
       ScrNapiCleanupHook *h = env->cleanup_hooks;

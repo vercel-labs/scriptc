@@ -1654,6 +1654,8 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   /* A stream constructed in the main body completes its open on the loop
    * and emits from there: the loop must run even with no other async work. */
   if (e.fn === "fs.utf8StreamNew") host.needsLoop = true;
+  if (e.fn === "webcrypto.keyObjectFrom" || e.fn === "webcrypto.keyObjectToCryptoKey")
+    host.needsLoop = true;
   // A Promise static with a foreign constructor creates promises whose
   // jobs and unhandled-rejection accounting need the event loop.
   if (e.fn === "promise.genericStatic") host.usesPromises = true;

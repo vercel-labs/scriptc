@@ -11,6 +11,11 @@ export const stdinSignatures = defineLibFnSignatures({
    * keeps the loop alive — Node's flowing-stdin keep-alive. Never
    * throw. */
   "stdin.onData": { argTypes: [null, BOOL], result: VOID },
+  /** A 'data' listener whose chunk parameter is a checked-dynamic value:
+   * after process.stdin.setEncoding Node passes the decoded string, and a
+   * Buffer before it (the runtime boxes whichever it delivers). args:
+   * [cb, once bool]. Keeps the loop alive exactly like stdin.onData. */
+  "stdin.onDataDyn": { argTypes: [null, BOOL], result: VOID },
   "stdin.onEnd": { argTypes: [{ kind: "func", params: [], ret: VOID }, BOOL], result: VOID },
   "stdin.onError": { argTypes: [null, BOOL], result: VOID },
   /** process.stdin.on/once('keypress', cb) (scr_readline_tty.c): cb is the

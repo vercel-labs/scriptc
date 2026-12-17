@@ -61,6 +61,7 @@ function context() {
     classMethodValueSelections: new Map(),
     ownFieldBagFamilies: new Set(),
     prototypeDataInFlight: new Set<string>(),
+    reflectsDynamicPrototypes: () => false,
     isSubclassOf: () => false,
     nodeAtLoc: () => null,
   } as unknown as Lowerer;

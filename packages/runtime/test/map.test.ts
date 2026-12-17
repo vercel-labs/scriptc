@@ -21,8 +21,6 @@ beforeAll(async () => {
     "-Wextra",
     "-fsanitize=address",
     "-DSCR_RC_AUDIT",
-    // Rebuild-work counters and the bucket reader the amortization and
-    // tombstone-reuse cases read (scr_map.c).
     "-DSCR_MAP_WORK_AUDIT",
     "-o",
     bin,

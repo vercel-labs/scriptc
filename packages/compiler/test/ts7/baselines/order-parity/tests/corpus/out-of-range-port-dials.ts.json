@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/out-of-range-port-dials.ts"
+ ],
+ "diags": []
+}

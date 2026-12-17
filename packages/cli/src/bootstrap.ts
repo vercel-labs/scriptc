@@ -187,6 +187,7 @@ async function tryFastPath(): Promise<number | null> {
     ...(values["detached-exit"] ? { detachedExit: true as const } : {}),
     ...(values["large-pages"] ? { largePages: true as const } : {}),
     ...(values["cpu-dispatch"] === true ? { cpuDispatch: true as const } : {}),
+    ...(values["wasm-simd"] === false ? { wasmSimd: false as const } : {}),
     ...(checker === undefined ? {} : { checker }),
     npmStatic,
     // Only builds with the computed-access shape reach this route, and the
@@ -208,10 +209,7 @@ async function tryFastPath(): Promise<number | null> {
     ],
     nativeEnvironment: () =>
       helperObjectRoute
-        ? startup.executableLinkerEnvironmentFingerprint(
-            process.env,
-            helperRuntimePackTarget.defaultLinker,
-          )
+        ? startup.executableLinkerEnvironmentFingerprint(process.env, helperRuntimePackTarget)
         : startup.executableNativeEnvironmentFingerprint(),
     nodeVersion: process.version,
     // An entry of a program that calls into Node.js serves only the same pack.

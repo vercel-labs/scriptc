@@ -1,4 +1,3 @@
-import type { IrLibFn } from "./builtin-signatures.js";
 /* Object guard groups (shape-tier design 3.3): runs of constant-key reads
  * and stores on one dynamic subject inside one straight-line piece of a
  * function.
@@ -40,7 +39,7 @@ import type { IrLibFn } from "./builtin-signatures.js";
  * other call may run user code that adds, deletes, defines, freezes or
  * replaces a property, so the default for an unrecognized node is a
  * clobber. */
-import type { IrExpr, IrFunction, IrStmt, IrType } from "./ir.js";
+import type { IrExpr, IrFunction, IrLibFn, IrStmt, IrType } from "./ir.js";
 import type { JsIcSites } from "./js-ic.js";
 import { everyExprChild, everyStmtChild } from "./traverse.js";
 

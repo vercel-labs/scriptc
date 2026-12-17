@@ -775,6 +775,62 @@ static void test_copy_property_descriptors(void) {
   scr_dyn_release(getter);
 }
 
+/* The class commit's bag copy (scr_dyn_copy_property_descriptors_except)
+ * leaves the excluded names out exactly as copying everything and then
+ * deleting each of them in sloppy mode would: configurable properties go,
+ * non-configurable ones stay, and the rest keep their attributes and own-key
+ * order. */
+static void test_copy_property_descriptors_except(void) {
+  ScrDyn *view = scr_dyn_new_obj();
+  scr_dyn_obj_set(view, "id", 2, scr_dyn_new_num(1));
+  scr_dyn_release(define_from(view, "hidden", scr_dyn_new_num(2), false, false, true));
+  scr_dyn_obj_set(view, "label", 5, scr_dyn_new_num(3));
+  scr_dyn_release(define_from(view, "fixed", scr_dyn_new_num(4), true, true, false));
+  scr_dyn_obj_set(view, "5", 1, scr_dyn_new_num(5));
+  scr_dyn_obj_set(view, "tag", 3, scr_dyn_new_num(6));
+  ScrStr *names[] = {S("id"), S("label"), S("fixed"), S("5"), S("absent")};
+  size_t count = sizeof names / sizeof *names;
+
+  ScrDyn *expected = scr_dyn_new_obj();
+  scr_dyn_release(scr_dyn_copy_property_descriptors(expected, view));
+  for (size_t i = 0; i < count; i++) scr_dyn_key_delete(expected, names[i], false);
+  ScrDyn *bag = scr_dyn_new_obj();
+  ScrDyn *result = scr_dyn_copy_property_descriptors_except(bag, view, names, count);
+  check(result == bag && !scr_exc_pending(), "except copy answers its target");
+  scr_dyn_release(result);
+
+  ScrDyn *want = scr_dyn_obj_own_keys(expected);
+  ScrDyn *got = scr_dyn_obj_own_keys(bag);
+  bool same = want->v.arr.len == got->v.arr.len && got->v.arr.len == 3;
+  for (size_t i = 0; same && i < got->v.arr.len; i++)
+    same = scr_str_eq(want->v.arr.items[i]->v.str, got->v.arr.items[i]->v.str);
+  check(same, "except copy keeps what copy and delete keep, in order");
+  const char *order[] = {"hidden", "fixed", "tag"};
+  bool ordered = got->v.arr.len == 3;
+  for (size_t i = 0; ordered && i < 3; i++) ordered = str_is(got->v.arr.items[i]->v.str, order[i]);
+  check(ordered, "except copy drops configurable names and keeps a non-configurable one");
+  const ScrDynEntry *hidden = entry_of(bag, "hidden");
+  check(hidden && hidden->value->v.num == 2 && !hidden->writable && !hidden->enumerable &&
+            hidden->configurable,
+        "except copy keeps data attributes");
+  const ScrDynEntry *fixed = entry_of(bag, "fixed");
+  check(fixed && fixed->value->v.num == 4 && !fixed->configurable,
+        "except copy keeps a non-configurable excluded name");
+
+  /* With nothing excluded it is the plain copy. */
+  ScrDyn *all = scr_dyn_new_obj();
+  scr_dyn_release(scr_dyn_copy_property_descriptors_except(all, view, names, 0));
+  check(!scr_exc_pending() && all->v.obj.len == view->v.obj.len, "except copy with no names copies all");
+
+  scr_dyn_release(all);
+  scr_dyn_release(want);
+  scr_dyn_release(got);
+  scr_dyn_release(bag);
+  scr_dyn_release(expected);
+  for (size_t i = 0; i < count; i++) scr_str_release(names[i]);
+  scr_dyn_release(view);
+}
+
 /* A class instance's checked view installs the class's accessor-backed
  * members as getters that run on the instance (scr_dyn_class_view_accessors):
  * a read answers the getter's value, while own-property queries answer as
@@ -1109,6 +1165,7 @@ int main(void) {
   scr_init();
   test_primitive_owners();
   test_copy_property_descriptors();
+  test_copy_property_descriptors_except();
   test_class_view_accessors();
   test_object_accessor_reads();
   test_class_test_walk();

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/string-length-loop-bounds.ts"
+ ],
+ "diags": []
+}

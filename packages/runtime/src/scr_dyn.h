@@ -121,11 +121,10 @@ typedef enum {
  * always-linked storage or code: a program that never boxes the new handle
  * links byte-identical objects. Raising the capacity is a program-wide
  * layout change; do it in a change of its own, measured as neutral, and
- * only when the tags outgrow it. 160: the tags added since the last pin (the
- * URLPattern class's, the WebSocket client's and the compression streams'
- * among them) took the list
- * past 128. The tables are thread-local pointer rows, so the capacity
- * changes no per-value representation. */
+ * only when the tags outgrow it. 160: the tags added since the previous pin
+ * (the URLPattern class's, the WebSocket client's and the compression
+ * streams' among them) took the list past 128. The tables are thread-local
+ * pointer rows, so the capacity changes no per-value representation. */
 #define SCR_DYNH_CAPACITY 160
 
 /* The handle-type tags the checked-dynamic tree can carry. The set is deliberately the
@@ -144,12 +143,13 @@ typedef enum {
  * another one in name order may renumber it; nothing outside the build
  * depends on it.
  *
- * Pin a new tag (move it to SCR_DYNH_TAGS with the value it has now: the
- * largest pinned value + 1 for the first row of SCR_DYNH_NEW_TAGS, + 2 for
- * the second, and so on) only when the LLVM backend needs its number: DYN_HANDLE_TAG_NUM and
+ * Pin new tags (move each to SCR_DYNH_TAGS with the value it has now, in
+ * name order, so no value changes and every object stays byte-identical) in
+ * a change of its own, and only when the list needs it: the previous pin
+ * moved the 33 tags added since the first one (values 104 to 136). A tag the
+ * LLVM backend names by number is pinned first: DYN_HANDLE_TAG_NUM and
  * TEXT_CODEC_TAG_NUM in packages/compiler/src/backend/llvm/dyn.ts may only
- * name pinned tags. Pin the new tags in name order, oldest first, in a change
- * of its own, so their values do not move.
+ * name pinned tags.
  *
  * Checks: a pinned value at or above SCR_DYNH_CAPACITY fails its
  * _Static_assert, two tags with one value are a duplicate case label in
@@ -162,11 +162,16 @@ typedef enum {
   X(ABORT_SIGNAL, 8) /* native static-fetch AbortSignal */ \
   X(ARRAY_BUFFER, 18) /* fixed-length ArrayBuffer storage */ \
   X(ASYMMETRIC_CRYPTO_KEY, 69) /* WebCrypto ECDSA and RSA CryptoKey (scr_webcrypto_pki.c) */ \
+  X(ASYNC_HOOK, 104) /* async_hooks AsyncHook (scr_async_dyn.c) */ \
+  X(ASYNC_RESOURCE, 105) /* async_hooks AsyncResource (scr_async_dyn.c) */ \
   X(BLOB, 41) /* ScrBlob — new Blob() and Blob#slice() */ \
   X(BROADCAST_CHANNEL, 51) /* worker_threads BroadcastChannel (scr_worker_events.c) */ \
   X(BUILTIN_MODULE, 21) /* native builtin export object */ \
   X(CHILD, 16) /* child_process.ChildProcess */ \
+  X(CHILD_CHANNEL, 106) /* subprocess.channel's Control object (scr_child.c) */ \
   X(CIPHER, 45) /* node:crypto Cipheriv (scr_cipher.c) */ \
+  X(CLOSE_EVENT, 107) /* CloseEvent (scr_event_target.c) */ \
+  X(CLUSTER_WORKER, 108) /* node:cluster worker handle (scr_cluster.c) */ \
   X(CONSOLE, 32) /* stored global console value */ \
   X(CONSOLE_INSTANCE, 38) /* node:console Console instance */ \
   X(CRYPTO_KEY, 56) /* WebCrypto CryptoKey (scr_webcrypto.c) */ \
@@ -178,7 +183,10 @@ typedef enum {
   X(DIFFIE_HELLMAN_GROUP, 71) /* node:crypto DiffieHellmanGroup (scr_dh.c) */ \
   X(DIR, 44) /* fs.Dir (scr_lib.c) */ \
   X(DISPOSABLE_STACK, 49) /* DisposableStack (scr_symbol.c) */ \
+  X(DNS_RESOLVER, 109) /* node:dns Resolver (scr_dns_resolve.c) */ \
+  X(DNS_RESOLVER_PROMISES, 110) /* node:dns/promises Resolver (scr_dns_resolve.c) */ \
   X(ECDH, 64) /* node:crypto ECDH (scr_ecdh.c) */ \
+  X(ELD_HISTOGRAM, 111) /* monitorEventLoopDelay IntervalHistogram (scr_perf_loop.c) */ \
   X(EVENT, 14) /* ScrEvent — new Event() and AbortSignal's abort events */ \
   X(EVENT_TARGET, 39) /* ScrEventTarget — new EventTarget() */ \
   X(FETCH_HEADERS, 13) /* native static-fetch response Headers */ \
@@ -191,14 +199,19 @@ typedef enum {
   X(H2_SESSION, 4) /* ScrH2Session — Http2Session (client & server) */ \
   X(H2_STREAM, 5) /* ScrH2Stream — Http2Stream (client & server) */ \
   X(HASH, 52) /* node:crypto Hash (scr_lib.c) */ \
+  X(HISTOGRAM, 112) /* createHistogram RecordableHistogram (scr_perf_loop.c) */ \
   X(HMAC, 53) /* node:crypto Hmac (scr_lib.c) */ \
   X(HTTP_AGENT, 7) /* ScrHttpAgent — http.Agent / https.Agent */ \
   X(HTTP_CLIENT, 6) /* ScrHttpClientReq — http.ClientRequest */ \
   X(HTTP_REQ, 0) /* ScrHttpReq — IncomingMessage (server req & client res) */ \
   X(HTTP_RES, 1) /* ScrHttpRes — ServerResponse */ \
+  X(INTL_DATE_TIME_FORMAT, 113) /* Intl.DateTimeFormat (scr_intl.c) */ \
+  X(INTL_LIST_FORMAT, 114) /* Intl.ListFormat (scr_intl.c) */ \
+  X(INTL_NUMBER_FORMAT, 115) /* Intl.NumberFormat (scr_intl.c) */ \
   X(ITERATOR, 31) /* live native array/string/byte iterator */ \
   X(ITERATOR_HELPER, 54) /* an iterator helper object over a checked iterator (scr_json.c) */ \
   X(KEY_OBJECT, 43) /* node:crypto secret KeyObject (scr_lib.c) */ \
+  X(MAC, 116) /* crypto.createMac's Mac (scr_lib.c) */ \
   X(MAP, 29) /* native Map<unknown, unknown>, shared backing */ \
   X(MATCH_SOURCE, 55) /* a match result's pending metadata (scr_regex.c) */ \
   X(MESSAGE_EVENT, 50) /* ScrEvent with data — BroadcastChannel's 'message' */ \
@@ -209,13 +222,17 @@ typedef enum {
   X(MODULE_NAMESPACE, 79) /* module namespace object read through its exports (scr_module_namespace.c) */ \
   X(NAVIGATOR, 83) /* Node's navigator global (scr_node_builtin.c) */ \
   X(NET_BLOCK_LIST, 48) /* net.BlockList (scr_net.c) */ \
+  X(NET_BOUND_SOCKET, 117) /* net.BoundSocket (scr_net.c) */ \
   X(NET_SERVER, 3) /* ScrNetServer — net.Server (http.Server rides the same handle) */ \
   X(NET_SOCKET, 2) /* ScrNetSocket — net.Socket */ \
   X(NET_SOCKET_ADDRESS, 47) /* net.SocketAddress (scr_net.c) */ \
   X(NODE_ISLAND, 84) /* a Node island value (scr_node_island_handle.c) */ \
+  X(PERF_ENTRY_LIST, 118) /* PerformanceObserverEntryList (scr_perf.c) */ \
+  X(PERF_OBSERVER, 119) /* PerformanceObserver (scr_perf.c) */ \
   X(PRIVATE_KEY, 65) /* node:crypto PrivateKeyObject (scr_pki.c) */ \
   X(PUBLIC_KEY, 66) /* node:crypto PublicKeyObject (scr_pki.c) */ \
   X(REGEXP, 26) /* native RegExp, shared compiled pattern */ \
+  X(RUN_SCOPE, 120) /* async_hooks RunScope — AsyncLocalStorage.withScope (scr_async_dyn.c) */ \
   X(SEARCH_PARAMS, 33) /* live WHATWG URLSearchParams */ \
   X(SEGMENTER, 19) /* default Unicode grapheme segmentation */ \
   X(SEGMENTER_REFUSING, 80) /* word or sentence Segmenter whose segment() throws (scr_grapheme.c) */ \
@@ -225,13 +242,24 @@ typedef enum {
   X(SET, 25) /* native Set<unknown>, shared backing map */ \
   X(SHARED_ARRAY_BUFFER, 37) \
   X(SIGN, 67) /* node:crypto Sign (scr_pki.c) */ \
+  X(SLIDING_HISTOGRAM, 121) /* perf_hooks SlidingWindowHistogram (scr_perf_loop.c) */ \
+  X(SOURCE_MAP, 122) /* node:module SourceMap (scr_source_map.c) */ \
   X(SPAWN_RES, 99) /* child_process spawnSync result (scr_child.c) */ \
+  X(SQLITE_DB, 123) /* node:sqlite DatabaseSync (scr_sqlite.c) */ \
+  X(SQLITE_ITERATOR, 124) /* StatementSync.iterate()'s iterator (scr_sqlite.c) */ \
+  X(SQLITE_LIMITS, 125) /* node:sqlite DatabaseSync#limits (scr_sqlite.c) */ \
+  X(SQLITE_SESSION, 126) /* node:sqlite Session (scr_sqlite.c) */ \
+  X(SQLITE_STATEMENT, 127) /* node:sqlite StatementSync (scr_sqlite.c) */ \
+  X(SQLITE_TAG_STORE, 128) /* node:sqlite SQLTagStore (scr_sqlite.c) */ \
   X(STAT_WATCHER, 103) /* fs.watchFile's StatWatcher (scr_watch_file.c) */ \
   X(STDIO, 27) /* stable process stdin/stdout/stderr values */ \
   X(STRING_DECODER, 78) /* compiled StringDecoder record (scr_text_codec_dyn.c) */ \
   X(TEXT_DECODER, 76) /* compiled TextDecoder record (scr_text_codec_dyn.c) */ \
   X(TEXT_ENCODER, 77) /* compiled TextEncoder record (scr_text_codec_dyn.c) */ \
+  X(TRACING, 129) /* trace_events.Tracing (scr_async_dyn.c) */ \
   X(URL, 28) /* native WHATWG URL */ \
+  X(URL_PATTERN, 130) /* the global URLPattern class (scr_urlpattern.c) */ \
+  X(UTF8_STREAM, 131) /* fs.Utf8Stream (scr_fs_utf8_stream.c) */ \
   X(VERIFY, 68) /* node:crypto Verify (scr_pki.c) */ \
   X(WASM_GLOBAL, 61) /* WebAssembly.Global */ \
   X(WASM_INSTANCE, 58) /* WebAssembly.Instance */ \
@@ -239,7 +267,9 @@ typedef enum {
   X(WASM_MODULE, 57) /* WebAssembly.Module (scr_wasm.c) */ \
   X(WASM_TABLE, 60) /* WebAssembly.Table */ \
   X(WEAK_MAP, 23) /* native weak-key metadata */ \
+  X(WEAK_REF, 132) /* WeakRef (scr_json.c) */ \
   X(WEAK_SET, 24) /* native weak membership */ \
+  X(WEBSOCKET, 133) /* the global WebSocket client (scr_websocket.c) */ \
   X(WEB_CONTROLLER, 11) /* native ReadableStreamDefaultController */ \
   X(WEB_READER, 10) /* native ReadableStreamDefaultReader */ \
   X(WEB_STREAM, 9) /* native WHATWG ReadableStream */ \
@@ -251,7 +281,9 @@ typedef enum {
   X(WS_BYOB_READER, 101) /* ReadableStreamBYOBReader (scr_webstreams.c) */ \
   X(WS_BYOB_REQUEST, 102) /* ReadableStreamBYOBRequest (scr_webstreams.c) */ \
   X(WS_BYTE_STRATEGY, 85) /* ByteLengthQueuingStrategy (scr_webstreams.c) */ \
+  X(WS_COMPRESSION, 134) /* CompressionStream (scr_webstream_compress.c) */ \
   X(WS_COUNT_STRATEGY, 86) /* CountQueuingStrategy (scr_webstreams.c) */ \
+  X(WS_DECOMPRESSION, 135) /* DecompressionStream (scr_webstream_compress.c) */ \
   X(WS_RCONTROLLER, 87) /* ReadableStreamDefaultController (scr_webstreams.c) */ \
   X(WS_READABLE, 88) /* ReadableStream for checked-dynamic code (scr_webstreams.c) */ \
   X(WS_READER, 89) /* ReadableStreamDefaultReader (scr_webstreams.c) */ \
@@ -261,45 +293,14 @@ typedef enum {
   X(WS_TRANSFORM, 93) /* TransformStream for checked-dynamic code (scr_webstreams.c) */ \
   X(WS_WCONTROLLER, 94) /* WritableStreamDefaultController (scr_webstreams.c) */ \
   X(WS_WRITABLE, 95) /* WritableStream for checked-dynamic code (scr_webstreams.c) */ \
-  X(WS_WRITER, 96) /* WritableStreamDefaultWriter (scr_webstreams.c) */
+  X(WS_WRITER, 96) /* WritableStreamDefaultWriter (scr_webstreams.c) */ \
+  X(X509_CERT, 136) /* node:crypto X509Certificate in dynamic slots (scr_x509.c) */
 
-/* Tags added since the last pin, by name only (see above). The byte-stream
- * objects are pinned above at the values they had (100 to 102), so the two
- * Intl formatters could join without renumbering them. */
+/* Tags added since the last pin, by name only (see above). The last pin
+ * moved every tag added since the one before it into the pinned list at the
+ * values it had, so this one starts at 137. */
 #define SCR_DYNH_NEW_TAGS(Y) \
-  Y(ASYNC_HOOK) /* async_hooks AsyncHook (scr_async_dyn.c) */ \
-  Y(ASYNC_RESOURCE) /* async_hooks AsyncResource (scr_async_dyn.c) */ \
-  Y(CHILD_CHANNEL) /* subprocess.channel's Control object (scr_child.c) */ \
-  Y(CLOSE_EVENT) /* CloseEvent (scr_event_target.c) */ \
-  Y(CLUSTER_WORKER) /* node:cluster worker handle (scr_cluster.c) */ \
-  Y(DNS_RESOLVER) /* node:dns Resolver (scr_dns_resolve.c) */ \
-  Y(DNS_RESOLVER_PROMISES) /* node:dns/promises Resolver (scr_dns_resolve.c) */ \
-  Y(ELD_HISTOGRAM) /* monitorEventLoopDelay IntervalHistogram (scr_perf_loop.c) */ \
-  Y(HISTOGRAM) /* createHistogram RecordableHistogram (scr_perf_loop.c) */ \
-  Y(INTL_DATE_TIME_FORMAT) /* Intl.DateTimeFormat (scr_intl.c) */ \
-  Y(INTL_LIST_FORMAT) /* Intl.ListFormat (scr_intl.c) */ \
-  Y(INTL_NUMBER_FORMAT) /* Intl.NumberFormat (scr_intl.c) */ \
-  Y(MAC) /* crypto.createMac's Mac (scr_lib.c) */ \
-  Y(NET_BOUND_SOCKET) /* net.BoundSocket (scr_net.c) */ \
-  Y(PERF_ENTRY_LIST) /* PerformanceObserverEntryList (scr_perf.c) */ \
-  Y(PERF_OBSERVER) /* PerformanceObserver (scr_perf.c) */ \
-  Y(RUN_SCOPE) /* async_hooks RunScope — AsyncLocalStorage.withScope (scr_async_dyn.c) */ \
-  Y(SLIDING_HISTOGRAM) /* perf_hooks SlidingWindowHistogram (scr_perf_loop.c) */ \
-  Y(SOURCE_MAP) /* node:module SourceMap (scr_source_map.c) */ \
-  Y(SQLITE_DB) /* node:sqlite DatabaseSync (scr_sqlite.c) */ \
-  Y(SQLITE_ITERATOR) /* StatementSync.iterate()'s iterator (scr_sqlite.c) */ \
-  Y(SQLITE_LIMITS) /* node:sqlite DatabaseSync#limits (scr_sqlite.c) */ \
-  Y(SQLITE_SESSION) /* node:sqlite Session (scr_sqlite.c) */ \
-  Y(SQLITE_STATEMENT) /* node:sqlite StatementSync (scr_sqlite.c) */ \
-  Y(SQLITE_TAG_STORE) /* node:sqlite SQLTagStore (scr_sqlite.c) */ \
-  Y(TRACING) /* trace_events.Tracing (scr_async_dyn.c) */ \
-  Y(URL_PATTERN) /* the global URLPattern class (scr_urlpattern.c) */ \
-  Y(UTF8_STREAM) /* fs.Utf8Stream (scr_fs_utf8_stream.c) */ \
-  Y(WEAK_REF) /* WeakRef (scr_json.c) */ \
-  Y(WEBSOCKET) /* the global WebSocket client (scr_websocket.c) */ \
-  Y(WS_COMPRESSION) /* CompressionStream (scr_webstream_compress.c) */ \
-  Y(WS_DECOMPRESSION) /* DecompressionStream (scr_webstream_compress.c) */ \
-  Y(X509_CERT) /* node:crypto X509Certificate in dynamic slots (scr_x509.c) */
+  Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */
 
 /* Values below the largest pinned one that no tag holds, each with the
  * reason. Never reuse one without removing it here. */
@@ -414,6 +415,7 @@ typedef enum {
   SCR_MESSAGE_MAP,
   /* A Set: one child per entry, in insertion order. */
   SCR_MESSAGE_SET,
+  SCR_MESSAGE_WRAPPER,
 } ScrMessageKind;
 
 /* Readers for compiled 'message' listeners (ScrDynMessageListener), which
@@ -581,7 +583,18 @@ typedef struct ScrDynTypedClassOps {
   size_t accessor_count;
   ScrStr *const *accessor_names; /* immortal member-name strings */
   ScrDyn *(*accessor_get)(void *instance, size_t index);
+  /* Extras fast path (all three zero/NULL disables it):
+   * field_names: the string keys the view takes from native slots
+   *   (classViewFields), immortal, sorted by (byte length, bytes);
+   * bag_slot: address of the instance's %dynProperties slot (an owned
+   *   ScrDyn*, NULL or the undefined value when no bag exists yet). */
+  size_t field_count;
+  ScrStr *const *field_names;
+  ScrDyn **(*bag_slot)(void *instance);
 } ScrDynTypedClassOps;
+_Static_assert(offsetof(ScrDynTypedClassOps, field_count) == 8 * sizeof(void *), "class ops field_count");
+_Static_assert(offsetof(ScrDynTypedClassOps, bag_slot) == 10 * sizeof(void *), "class ops bag_slot");
+_Static_assert(sizeof(ScrDynTypedClassOps) == 11 * sizeof(void *), "class ops size matches the emitted literal");
 
 /* A compiled JavaScript class whose instances record their own properties
  * in a property bag and whose views inherit from the class's prototype
@@ -851,6 +864,12 @@ typedef struct ScrLayout {
   struct ScrLayout *last_child; /* the most recent transition from here */
   struct ScrLayoutKeys *store;  /* the key array `keys` lives in */
   struct ScrLayout *all_next;
+  /* The keys as strings in own-key order, for key walks (scr_json.c);
+   * built by the first walk, NULL until then. */
+  struct ScrLayoutKeyStrs *key_strs;
+  /* keys[count - 1] as a string, shared by the key strings of this layout
+   * and every layout below it; NULL until a walk needs it. */
+  struct ScrStr *key_str;
   bool owns_store;
 } ScrLayout;
 
@@ -1213,6 +1232,8 @@ void scr_dyn_symbol_init_own(ScrDyn *object, ScrDyn *key, const ScrStr *storage,
  * bounds ("length" included); nullish receivers throw Node's ToObject
  * TypeError; every other kind answers false. */
 bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key);
+/* The member-reachability guard of the direct own-key method calls. */
+void scr_dyn_require_own_method(ScrDyn *receiver, const ScrStr *name, const ScrStr *text);
 bool scr_dyn_property_is_enumerable(const ScrDyn *value, const ScrStr *key);
 /* Object.assign over dyn values (+1 target back; ToObject TypeError on a
  * nullish target). Sources visit own keys in order and copy entries that
@@ -1222,6 +1243,11 @@ ScrDyn *scr_dyn_assign(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_copy_data_properties(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_object_rest(const ScrDyn *source, const ScrDyn *excluded);
 ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src);
+/* scr_dyn_copy_property_descriptors, then a sloppy delete of each of the
+ * `count` names from a fresh plain `target`, without copying the
+ * configurable properties those deletes would remove. */
+ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *src,
+                                                 ScrStr *const *names, size_t count);
 /* Variadic Object.assign (the spread-source form): the compiler packs
  * every source into one fresh dyn array — pack_push retains a plain
  * source in (BORROWED), pack_push_spread flattens a spread source through
@@ -1509,6 +1535,17 @@ bool scr_dyn_arr_has_index(const ScrDyn *arr, size_t index);
 void scr_dyn_arr_push_hole(ScrDyn *arr);
 ScrDyn *scr_dyn_new_obj(void);
 ScrDyn *scr_dyn_iterator(const ScrDyn *value, const ScrStr *spell);
+/* Shared prototype state for the native array iterator and the for-of guard. */
+bool scr_dyn_array_iterator_has_builtin_next(void);
+ScrDyn *scr_dyn_array_iterator_resume(const ScrDyn *source, double index);
+ScrDyn *scr_dyn_array_iterator_step_at(const ScrDyn *source, double index, bool *done);
+ScrDyn *scr_dyn_iterator_prototype_base(void);
+/* for-of over a checked-dynamic array without an iterator object
+ * (scr_dyn_array_iter.c): guard the builtin iterator methods, read an element
+ * at index (+1, or NULL with an exception pending), then read completion. */
+bool scr_dyn_array_iter_fast(const ScrDyn *value);
+ScrDyn *scr_dyn_array_iter_at(const ScrDyn *array, double index);
+bool scr_dyn_array_iter_done(void);
 /* for await over a checked-dynamic value (scr_dyn_for_await.c). */
 ScrDyn *scr_dyn_async_iterator_open(ScrDyn *value, ScrStr *spell);
 bool scr_dyn_async_iterator_was_sync(void);
@@ -1564,6 +1601,9 @@ void scr_dyn_install_to_string_tag_symbol(ScrDyn *key);
 /* Symbol.toStringTag (borrowed), or NULL before the program first
  * evaluates it. */
 const ScrDyn *scr_dyn_to_string_tag_symbol(void);
+/* Symbol.toPrimitive (borrowed), or NULL before the program first
+ * evaluates it. */
+const ScrDyn *scr_dyn_to_primitive_symbol(void);
 /* Whether key is Symbol.asyncIterator. */
 bool scr_dyn_is_async_iterator_symbol(const ScrDyn *key);
 /* Symbol.asyncIterator (+1), or NULL before the symbol unit installed it. */
@@ -1997,15 +2037,18 @@ bool scr_dyn_util_type_is(const ScrDyn *value, const ScrStr *probe);
 extern SCR_TL bool (*scr_module_namespace_dyn_is)(const ScrDyn *value);
 
 /* Primitive wrapper objects (scr_js_wrapper.c, linked only into programs
- * that create one): `new String/Number/Boolean` (kind 0/1/2) and ToObject,
- * with the compiled String, Number and Boolean constructor values; the
- * instanceof, Object.prototype.toString and util.types answers that read
- * the [[PrimitiveValue]] slot; and the guard of the consumers that cannot
- * read it yet. */
-ScrDyn *scr_js_wrapper_new(double kind, ScrDyn *value, ScrDyn *string_ctor, ScrDyn *number_ctor,
-                           ScrDyn *boolean_ctor);
+ * that create one): `new String/Number/Boolean` (kind 0/1/2) and ToObject
+ * of any primitive (String, Number, Boolean, BigInt and Symbol wrappers),
+ * with the compiled String, Number, Boolean, BigInt and Symbol constructor
+ * values; the instanceof, Object.prototype.toString and util.types answers
+ * that read the [[PrimitiveValue]] slot; and the guard of the consumers
+ * that cannot read it yet. */
+ScrDyn *scr_js_wrapper_new(double kind, ScrDyn *value, ScrDyn *constructor);
 ScrDyn *scr_js_wrapper_to_object(ScrDyn *value, ScrDyn *string_ctor, ScrDyn *number_ctor,
-                                 ScrDyn *boolean_ctor);
+                                 ScrDyn *boolean_ctor, ScrDyn *bigint_ctor, ScrDyn *symbol_ctor);
+/* The program's own constructor for a wrapper kind, installed when a module
+ * body starts; the first install for a kind stands. */
+void scr_js_wrapper_install_constructors(double kind, ScrDyn *constructor);
 bool scr_js_wrapper_instance_of(ScrDyn *value, double kind);
 ScrStr *scr_js_wrapper_object_tag(ScrDyn *value);
 bool scr_js_wrapper_type_is(ScrDyn *value, ScrStr *probe);
@@ -2454,6 +2497,11 @@ double scr_dyn_number_constructor(const ScrDyn *d);
 ScrBigInt *scr_dyn_bigint_constructor(const ScrDyn *d);
 ScrBigInt *scr_dyn_bigint_coerce(const ScrDyn *d);
 ScrDyn *scr_dyn_add(const ScrDyn *left, const ScrDyn *right); /* borrowed; +1 or NULL/pending */
+/* The text `"s" + right` appends, for a string left operand: ToPrimitive
+ * with the default hint, then ToString, as scr_dyn_add's string case runs
+ * them but without copying the left operand. +1 or NULL with the exception
+ * pending. */
+ScrStr *scr_dyn_add_string_suffix(const ScrDyn *right);
 ScrDyn *scr_dyn_arithmetic(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);
 bool scr_dyn_compare(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);
 ScrDyn *scr_dyn_bitwise(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);

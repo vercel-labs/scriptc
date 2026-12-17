@@ -1442,7 +1442,8 @@ static void scr_ee_remove_all_named(ScrEmitter *em, ScrEeBucket *b, bool meta) {
 ScrEmitter *scr_emitter_remove_all(ScrEmitter *em, ScrStr *name, bool all) {
   ScrEeReg *reg = em->reg;
   if (!reg) return scr_emitter_retain(em);
-  bool meta = scr_ee_has(reg, "removeListener");
+  ScrEeBucket *rl = scr_ee_bucket_find(reg, "removeListener", 14);
+  bool meta = rl && rl->n > 0;
   if (!all) {
     ScrEeBucket *b = scr_ee_bucket_of(reg, name);
     /* A rank-holding empty bucket is Node's `events[type] === undefined`:
@@ -1467,24 +1468,38 @@ ScrEmitter *scr_emitter_remove_all(ScrEmitter *em, ScrStr *name, bool all) {
     }
     return scr_emitter_retain(em);
   }
-  /* Every event except 'removeListener' first, in bucket order; then
-   * 'removeListener' itself. The bucket list mutates under us (drops,
-   * meta listeners may add), so restart the scan after each bucket. */
-  for (;;) {
-    ScrEeBucket *pick = NULL;
+  if (meta) {
+    /* Node snapshots the event keys before announcing any removals. Hold
+     * keys, not buckets: callbacks can delete and recreate those buckets. */
+    size_t n = 0;
     for (ScrEeBucket *b = reg->head; b; b = b->next) {
-      if (b->name->len == 14 && memcmp(b->name->data, "removeListener", 14) == 0) continue;
-      pick = b;
-      break;
+      if (b != rl) n++;
     }
-    if (!pick) break;
-    scr_ee_remove_all_named(em, pick, meta);
+    struct { ScrStr *name; ScrSym *sym; } *keys = NULL;
+    if (n > 0) {
+      keys = malloc(n * sizeof *keys);
+      if (!keys) scr_ee_oom();
+      size_t i = 0;
+      for (ScrEeBucket *b = reg->head; b; b = b->next) {
+        if (b == rl) continue;
+        keys[i].name = scr_str_retain(b->name);
+        keys[i].sym = scr_ee_sym_hold(b->name);
+        i++;
+      }
+      for (size_t i = 0; i < n; i++) {
+        ScrEeBucket *b = scr_ee_bucket_of(reg, keys[i].name);
+        if (b && b->n > 0) scr_ee_remove_all_named(em, b, scr_ee_has(reg, "removeListener"));
+        scr_ee_sym_release(keys[i].sym);
+        scr_str_release(keys[i].name);
+      }
+      free(keys);
+    }
+    rl = scr_ee_bucket_find(reg, "removeListener", 14);
+    if (rl && rl->n > 0) scr_ee_remove_all_named(em, rl, true);
   }
-  ScrEeBucket *rl = scr_ee_bucket_find(reg, "removeListener", 14);
-  if (rl) scr_ee_remove_all_named(em, rl, meta);
-  /* The wipe replaces _events wholesale in Node — pre-created ranks are
-   * gone and the emitter leaves shape mode. */
-  while (reg->head) scr_ee_bucket_drop(reg, reg->head);
+  /* Node replaces _events wholesale, silently discarding listeners added
+   * by callbacks as well as any pre-created ranks. */
+  while (reg->head) scr_ee_remove_all_named(em, reg->head, false);
   reg->shape = false;
   return scr_emitter_retain(em);
 }

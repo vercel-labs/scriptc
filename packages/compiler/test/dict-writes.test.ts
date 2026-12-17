@@ -101,6 +101,30 @@ write({});
   expect(tierOf(mod, "write")).toBe("dynamic");
 });
 
+test("a checked record or array written through the helper keeps its identity", async () => {
+  // The member's type is checked, so an exact checked cast of the member has
+  // to answer the value the program stored: a typed call through that cast
+  // mutates the stored array, not a copy of it. The assigned literal is
+  // therefore built at its checked type and boxes by reference.
+  const mod = await compileToIr(`
+interface Item { items: number[] }
+interface Dict { [key: string]: unknown }
+function write(d: Dict, untyped: any): void {
+  d.a = { items: [1] };
+  const it = d.a as Item;
+  it.items.push(2);
+  console.log(it.items.length, untyped);
+}
+write({}, 1);
+`);
+  expect(helperNames(mod)).toEqual(["%dict.set:a"]);
+  const body = JSON.stringify((mod.functions ?? []).find((fn) => fn.name === "write")?.body);
+  expect(body).not.toContain("dynObjLit");
+  expect(body).not.toContain("dynArrLit");
+  expect(body).toContain('"liveRef":true');
+  expect(body).toContain('"kind":"recordLit"');
+});
+
 test("a user class named dict keeps its own dynamic-tier entry", async () => {
   // A user class named dict names its methods `%dict.<method>`, as the
   // generated `%dict.set:<name>` boundary helper is named: strict mode still

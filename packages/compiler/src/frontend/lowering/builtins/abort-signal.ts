@@ -2,6 +2,7 @@ import * as ts from "../../ts7/adapter.js";
 import { type Lowerer } from "../lowerer.js";
 import { locOf } from "../../program.js";
 import { builtinCalleeName, refuseWrittenBuiltin } from "../lower-calls.js";
+import { lowerDynMemberStore } from "../lower-exprs.js";
 import {
   BOOL,
   DYN,
@@ -242,6 +243,16 @@ export function lowerAbortHandlePropertyWrite(
   const loc = locOf(target);
   const receiver = lowerer.lowerExpr(target.expression);
   if (receiver.type.kind !== "dyn") return null;
+  const assigned = lowerer.lowerExpr(value);
+  // A unit RHS (`signal.onabort = null`) has no standalone IR value. In
+  // statement position the setter takes the checked-dynamic unit; in
+  // expression position the generic checked store yields it, so a proxy
+  // receiver reaches its set trap and a nullish receiver keeps Node's own
+  // TypeError. The receiver and RHS lowered above are reused for that
+  // store, so the write lowers each exactly once.
+  const unit = isUnitType(assigned.type) || assigned.type.kind === "void";
+  if (unit && !ts.isExpressionStatement(target.parent?.parent))
+    return lowerDynMemberStore(lowerer, target, value, loc, receiver, () => assigned);
   const receiverLocal = lowerer.declareHiddenLocal("%abortReceiver", receiver.type);
   const receiverRef: IrExpr = {
     kind: "varRef",
@@ -249,13 +260,6 @@ export function lowerAbortHandlePropertyWrite(
     type: receiver.type,
     loc,
   };
-  const assigned = lowerer.lowerExpr(value);
-  // A unit RHS (`signal.onabort = null`) has no standalone IR value. In
-  // statement position the write keeps the checked-dynamic unit value and
-  // the setter runs natively; as an expression its type would have to hold
-  // that unit, which the IR cannot represent, so the generic write answers.
-  const unit = isUnitType(assigned.type) || assigned.type.kind === "void";
-  if (unit && !ts.isExpressionStatement(target.parent?.parent)) return null;
   const assignedValue = unit ? lowerer.coerceToExpected(assigned, DYN) : assigned;
   const local = lowerer.declareHiddenLocal("%abortAssigned", assignedValue.type);
   const ref: IrExpr = { kind: "varRef", localId: local.id, type: assignedValue.type, loc };

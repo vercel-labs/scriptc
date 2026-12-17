@@ -23,6 +23,7 @@ import type { Lowerer } from "./lowerer.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
 import { isSloppyAt } from "./frozen-records.js";
 import { isJsSourceFile } from "../program.js";
+import { streamTypedRefEligible } from "../../ir/analysis.js";
 
 const DYN_PARAMS: IrType = DYN;
 
@@ -145,7 +146,28 @@ export function isDictionaryWriteHelper(fn: IrFunction): boolean {
   );
 }
 
-/** The boundary call for a known-name dictionary write. */
+/** The value the boundary helper stores. A checked value keeps its identity
+ * across the conversion: the dictionary's member type is a checked type, so an
+ * exact checked cast of the member has to answer the same record or array that
+ * was assigned. Records and arrays therefore box by reference (dynFrom's
+ * liveRef) instead of entering the checked-dynamic tree as a deep copy, whose
+ * typed reads would answer copies and drop mutation through the member. */
+function dictionaryWriteValue(lowerer: Lowerer, value: IrExpr): IrExpr {
+  if (value.type.kind === "dyn") return value;
+  const boxed = lowerer.coerceToExpected(value, DYN);
+  if (
+    boxed.kind === "dynFrom" &&
+    boxed.liveRef !== true &&
+    (boxed.value.type.kind === "record" || boxed.value.type.kind === "array") &&
+    streamTypedRefEligible(boxed.value.type)
+  )
+    boxed.liveRef = true;
+  return boxed;
+}
+
+/** The boundary call for a known-name dictionary write. The right-hand side
+ * lowers at its checked type, not at `dyn`: the member's stored value keeps
+ * the value the checked program built (see lowerKnownDictionaryWriteValue). */
 export function lowerKnownDictionaryWrite(
   lowerer: Lowerer,
   receiver: ts.Expression,
@@ -154,14 +176,7 @@ export function lowerKnownDictionaryWrite(
   rhs: ts.Expression,
   loc: SrcLoc,
 ): IrExpr {
-  return lowerKnownDictionaryWriteValue(
-    lowerer,
-    receiver,
-    recv,
-    name,
-    lowerer.lowerExprExpecting(rhs, DYN),
-    loc,
-  );
+  return lowerKnownDictionaryWriteValue(lowerer, receiver, recv, name, lowerer.lowerExpr(rhs), loc);
 }
 
 /** The same boundary call for an already-lowered value (a field target's
@@ -178,10 +193,7 @@ export function lowerKnownDictionaryWriteValue(
   return {
     kind: "call",
     callee: helper.name,
-    args: [
-      lowerer.coerceInto(receiver, recv, DYN),
-      value.type.kind === "dyn" ? value : lowerer.coerceToExpected(value, DYN),
-    ],
+    args: [lowerer.coerceInto(receiver, recv, DYN), dictionaryWriteValue(lowerer, value)],
     type: VOID,
     loc,
   };

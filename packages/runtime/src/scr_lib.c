@@ -16,6 +16,8 @@
  */
 #include "scr_optional.h"
 #include "scr_runtime.h"
+/* The statx view of libuv's stat results, shared with scr_fsp_async.c. */
+#include "scr_stats_statx.h"
 #include "scr_system_errors.h"
 #include "scr_dir_private.h"
 #include "scr_stdin_mode_private.h"
@@ -8605,41 +8607,6 @@ static ScrStats *scr_stats_of(const struct stat *st) {
 }
 
 #if defined(__linux__) && defined(SYS_statx)
-/* The kernel's struct statx (include/uapi/linux/stat.h). libuv reads stat
- * results through statx, which also reports the creation time. */
-typedef struct {
-  int64_t tv_sec;
-  uint32_t tv_nsec;
-  int32_t reserved;
-} ScrStatxTime;
-
-typedef struct {
-  uint32_t mask;
-  uint32_t blksize;
-  uint64_t attributes;
-  uint32_t nlink;
-  uint32_t uid;
-  uint32_t gid;
-  uint16_t mode;
-  uint16_t spare0;
-  uint64_t ino;
-  uint64_t size;
-  uint64_t blocks;
-  uint64_t attributes_mask;
-  ScrStatxTime atime, btime, ctime, mtime;
-  uint32_t rdev_major, rdev_minor;
-  uint32_t dev_major, dev_minor;
-  uint64_t spare[14];
-} ScrStatx;
-
-_Static_assert(sizeof(ScrStatx) == 256, "struct statx is 256 bytes");
-
-/* glibc's and musl's makedev encoding, which libuv applies to statx. */
-static uint64_t scr_stats_makedev(uint64_t major, uint64_t minor) {
-  return ((major & 0xfffff000u) << 32) | ((major & 0xfffu) << 8) |
-         ((minor & 0xffffff00u) << 12) | (minor & 0xffu);
-}
-
 static SCR_TL bool scr_stats_no_statx = false;
 
 static ScrStats *scr_stats_of_statx(const ScrStatx *sx) {

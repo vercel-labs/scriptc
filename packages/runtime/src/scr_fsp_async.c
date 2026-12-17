@@ -17,6 +17,8 @@
  * executables and host-loop libraries alike; default libraries and
  * fsp-free programs link nothing of it. */
 #include "scr_runtime.h"
+/* The statx view of libuv's stat results, shared with scr_lib.c. */
+#include "scr_stats_statx.h"
 
 #if !defined(SCR_LIB) || defined(SCR_HOST_LOOP)
 /* The unit is compiled only for programs/archives that select it. */
@@ -502,7 +504,56 @@ static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
   return 0;
 }
 #else
+#if defined(__linux__) && defined(SYS_statx)
+/* Whether statx failed as unavailable in this thread, so later stats take
+ * the classic call; libuv stops asking the same way. */
+static SCR_TL bool scr_fsp_no_statx = false;
+
+/* The raw-stats view of a statx result, field for field what the classic
+ * call fills below: the create time is the kernel's, not the change time. */
+static void scr_fsp_stat_from_statx(const ScrStatx *sx, ScrRawStats *out) {
+  unsigned type = sx->mode & S_IFMT;
+  memset(out, 0, sizeof *out);
+  out->is_file = type == S_IFREG;
+  out->is_dir = type == S_IFDIR;
+  out->is_symlink = type == S_IFLNK;
+  out->fields[SCR_RAW_STATS_DEV] = scr_stats_makedev(sx->dev_major, sx->dev_minor);
+  out->fields[SCR_RAW_STATS_MODE] = (uint64_t)sx->mode;
+  out->fields[SCR_RAW_STATS_NLINK] = (uint64_t)sx->nlink;
+  out->fields[SCR_RAW_STATS_UID] = (uint64_t)sx->uid;
+  out->fields[SCR_RAW_STATS_GID] = (uint64_t)sx->gid;
+  out->fields[SCR_RAW_STATS_RDEV] = scr_stats_makedev(sx->rdev_major, sx->rdev_minor);
+  out->fields[SCR_RAW_STATS_BLKSIZE] = (uint64_t)sx->blksize;
+  out->fields[SCR_RAW_STATS_INO] = (uint64_t)sx->ino;
+  out->fields[SCR_RAW_STATS_SIZE] = (uint64_t)sx->size;
+  out->fields[SCR_RAW_STATS_BLOCKS] = (uint64_t)sx->blocks;
+  out->sec[SCR_RAW_STATS_ATIME] = sx->atime.tv_sec;
+  out->nsec[SCR_RAW_STATS_ATIME] = (int64_t)sx->atime.tv_nsec;
+  out->sec[SCR_RAW_STATS_MTIME] = sx->mtime.tv_sec;
+  out->nsec[SCR_RAW_STATS_MTIME] = (int64_t)sx->mtime.tv_nsec;
+  out->sec[SCR_RAW_STATS_CTIME] = sx->ctime.tv_sec;
+  out->nsec[SCR_RAW_STATS_CTIME] = (int64_t)sx->ctime.tv_nsec;
+  out->sec[SCR_RAW_STATS_BIRTHTIME] = sx->btime.tv_sec;
+  out->nsec[SCR_RAW_STATS_BIRTHTIME] = (int64_t)sx->btime.tv_nsec;
+}
+#endif
+
 static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
+#if defined(__linux__) && defined(SYS_statx)
+  if (!scr_fsp_no_statx) {
+    ScrStatx sx;
+    long statx_rc = syscall(SYS_statx, AT_FDCWD, path,
+                            no_follow ? AT_SYMLINK_NOFOLLOW : 0,
+                            SCR_STATX_BASIC_WITH_BTIME, &sx);
+    if (statx_rc == 0) {
+      scr_fsp_stat_from_statx(&sx, out);
+      return 0;
+    }
+    if (errno != EINVAL && errno != EPERM && errno != ENOSYS && errno != EOPNOTSUPP)
+      return errno == 0 ? EIO : errno;
+    scr_fsp_no_statx = true;
+  }
+#endif
   struct stat st;
   int rc = no_follow ? lstat(path, &st) : stat(path, &st);
   if (rc != 0) return errno == 0 ? EIO : errno;
@@ -527,6 +578,8 @@ static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
   out->nsec[SCR_RAW_STATS_MTIME] = (int64_t)st.st_mtimespec.tv_nsec;
   out->sec[SCR_RAW_STATS_CTIME] = (int64_t)st.st_ctimespec.tv_sec;
   out->nsec[SCR_RAW_STATS_CTIME] = (int64_t)st.st_ctimespec.tv_nsec;
+  out->sec[SCR_RAW_STATS_BIRTHTIME] = (int64_t)st.st_birthtimespec.tv_sec;
+  out->nsec[SCR_RAW_STATS_BIRTHTIME] = (int64_t)st.st_birthtimespec.tv_nsec;
 #else
   out->sec[SCR_RAW_STATS_ATIME] = (int64_t)st.st_atim.tv_sec;
   out->nsec[SCR_RAW_STATS_ATIME] = (int64_t)st.st_atim.tv_nsec;
@@ -534,6 +587,15 @@ static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
   out->nsec[SCR_RAW_STATS_MTIME] = (int64_t)st.st_mtim.tv_nsec;
   out->sec[SCR_RAW_STATS_CTIME] = (int64_t)st.st_ctim.tv_sec;
   out->nsec[SCR_RAW_STATS_CTIME] = (int64_t)st.st_ctim.tv_nsec;
+  /* The classic call has no creation time, so birthtime is the change
+   * time, which is what the sync stat path (scr_lib.c) reports there too. */
+#if defined(__FreeBSD__) || defined(__NetBSD__)
+  out->sec[SCR_RAW_STATS_BIRTHTIME] = (int64_t)st.st_birthtim.tv_sec;
+  out->nsec[SCR_RAW_STATS_BIRTHTIME] = (int64_t)st.st_birthtim.tv_nsec;
+#else
+  out->sec[SCR_RAW_STATS_BIRTHTIME] = (int64_t)st.st_ctim.tv_sec;
+  out->nsec[SCR_RAW_STATS_BIRTHTIME] = (int64_t)st.st_ctim.tv_nsec;
+#endif
 #endif
   return 0;
 }
@@ -795,6 +857,68 @@ static int scr_fsp_dir_entry_cmp(const void *a, const void *b) {
   return strcmp(((const ScrRawDirEntry *)a)->raw, ((const ScrRawDirEntry *)b)->raw);
 }
 
+/* fs.rm's retry set: the errors a transient holder of the entry clears, and
+ * the only ones Node retries. */
+static bool scr_fsp_rm_retryable(int e) {
+  return e == EBUSY || e == EMFILE || e == ENFILE || e == ENOTEMPTY || e == EPERM;
+}
+
+/* One worker-thread attempt of the rm job. The whole attempt is repeated by
+ * the job's retry loop, the way the sync lane's scr_fs_rm_opts_retry repeats
+ * it: same errors, same linear backoff. */
+static void scr_fsp_rm_attempt(ScrFspJob *job) {
+  if ((job->sub_mode & 1) == 0) {
+#if defined(_WIN32)
+    int link = scr_fsp_win_remove_link(job->path1, job->path1_len);
+    if (link != 0) {
+      job->err = link < 0 ? (errno == 0 ? EIO : errno) : 0;
+      job->err_syscall = "unlink";
+      return;
+    }
+#endif
+    ScrRawStats st;
+    int e = scr_fsp_do_stat(job->path1, true, &st);
+    job->err_syscall = "lstat";
+    if (e == 0 && st.is_dir) {
+      job->err = EISDIR;
+      job->err_kind = SCR_FSP_ERR_EISDIR;
+      job->err_syscall = "rm";
+    } else if (e == ENOENT && (job->sub_mode & 2) != 0) {
+      job->err = 0;
+    } else {
+      job->err = e;
+      if (job->err == 0) {
+#if defined(_WIN32)
+        WCHAR *wide = scr_fsp_win_wide(job->path1, job->path1_len);
+        if (wide == NULL) {
+          job->err = errno == 0 ? EIO : errno;
+        } else {
+          int rc = _wunlink(wide);
+          int unlink_error = errno;
+          free(wide);
+          job->err = rc == 0 ? 0 : (unlink_error == 0 ? EIO : unlink_error);
+        }
+#else
+        job->err = unlink(job->path1) == 0 ? 0 : (errno == 0 ? EIO : errno);
+#endif
+        if (job->err != 0) job->err_syscall = "unlink";
+      }
+    }
+    return;
+  }
+  /* Node's recursive rm also reports a missing root as an lstat failure;
+   * the walk itself reports its own syscall below. */
+  ScrRawStats st;
+  int e = scr_fsp_do_stat(job->path1, true, &st);
+  job->err_syscall = "lstat";
+  if (e != 0) {
+    job->err = ((job->sub_mode & 2) != 0 && e == ENOENT) ? 0 : e;
+    return;
+  }
+  job->err = scr_fsp_rm_recursive(job->path1, (job->sub_mode & 2) != 0);
+  if (job->err != 0) job->err_syscall = "rm";
+}
+
 /* The worker half: plain C only. */
 static void scr_fsp_job_work(void *payload) {
   ScrFspJob *job = payload;
@@ -951,55 +1075,24 @@ static void scr_fsp_job_work(void *payload) {
       break;
     }
     case SCR_FSP_RM: {
-      if ((job->sub_mode & 1) == 0) {
-#if defined(_WIN32)
-        int link = scr_fsp_win_remove_link(job->path1, job->path1_len);
-        if (link != 0) {
-          job->err = link < 0 ? (errno == 0 ? EIO : errno) : 0;
-          job->err_syscall = "unlink";
-          break;
+      /* Node retries a removal a transient holder blocks, waiting
+       * retryDelay ms longer on each try (linear backoff). Both the retry
+       * set and the ladder mirror the sync lane's scr_fs_rm_opts_retry. */
+      long tries = job->max_retries > 0 ? job->max_retries : 0;
+      for (long attempt = 0;; attempt++) {
+        scr_fsp_rm_attempt(job);
+        if (job->err == 0) break;
+        if (!scr_fsp_rm_retryable(job->err) || attempt >= tries) break;
+        long ms = (long)job->retry_delay_ms * (attempt + 1);
+        if (ms > 0) {
+          struct timespec pause;
+          pause.tv_sec = ms / 1000;
+          pause.tv_nsec = (ms % 1000) * 1000000L;
+          nanosleep(&pause, NULL);
         }
-#endif
-        ScrRawStats st;
-        int e = scr_fsp_do_stat(job->path1, true, &st);
-        job->err_syscall = "lstat";
-        if (e == 0 && st.is_dir) {
-          job->err = EISDIR;
-          job->err_kind = SCR_FSP_ERR_EISDIR;
-          job->err_syscall = "rm";
-        } else if (e == ENOENT && (job->sub_mode & 2) != 0) {
-          job->err = 0;
-        } else {
-          job->err = e;
-          if (job->err == 0) {
-#if defined(_WIN32)
-            WCHAR *wide = scr_fsp_win_wide(job->path1, job->path1_len);
-            if (wide == NULL) {
-              job->err = errno == 0 ? EIO : errno;
-            } else {
-              int rc = _wunlink(wide);
-              int unlink_error = errno;
-              free(wide);
-              job->err = rc == 0 ? 0 : (unlink_error == 0 ? EIO : unlink_error);
-            }
-#else
-            job->err = unlink(job->path1) == 0 ? 0 : (errno == 0 ? EIO : errno);
-#endif
-            if (job->err != 0) job->err_syscall = "unlink";
-          }
-        }
-      } else {
-        /* Node's recursive rm also reports a missing root as an lstat
-         * failure; the walk itself reports its own syscall below. */
-        ScrRawStats st;
-        int e = scr_fsp_do_stat(job->path1, true, &st);
-        job->err_syscall = "lstat";
-        if (e != 0) {
-          job->err = ((job->sub_mode & 2) != 0 && e == ENOENT) ? 0 : e;
-        } else {
-          job->err = scr_fsp_rm_recursive(job->path1, (job->sub_mode & 2) != 0);
-          if (job->err != 0) job->err_syscall = "rm";
-        }
+        job->err = 0;
+        job->err_kind = SCR_FSP_ERRNO;
+        job->err_syscall = NULL;
       }
       break;
     }

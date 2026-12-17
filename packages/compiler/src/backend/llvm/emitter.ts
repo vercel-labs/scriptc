@@ -12,7 +12,7 @@ import { JsIcSites } from "../../ir/js-ic.js";
 import type { JsGroup, JsGroupPlan } from "../../ir/js-groups.js";
 import { type ArraySearchKind } from "./array-search.js";
 import { emitStringInputs } from "./string-lifetimes.js";
-import { emitThreadSlotsIntrinsic } from "./thread-slots.js";
+import { emitThreadSlotsIntrinsic, threadLocalGlobals } from "./thread-slots.js";
 import { emitParallelIntrinsic } from "./parallel-loops.js";
 import {
   CYC_BUF,
@@ -6022,7 +6022,10 @@ export class LlEmitter {
       B.line(`${fallback} = inttoptr i64 ${raw} to ptr`);
       test(fallback);
     } else {
-      const tl = this.mod.workers === true ? "thread_local " : "";
+      // The runtime declares the guard with SCR_TL, which is thread-local in
+      // a worker executable and in a thread-instanced (instance_per_thread)
+      // library: the declaration has to match or the link fails.
+      const tl = threadLocalGlobals(this.mod) ? "thread_local " : "";
       this.declare(`@scr_stack_guard = external ${tl}global ptr`);
       const guard = B.tmp();
       B.line(`${guard} = load ptr, ptr @scr_stack_guard`);

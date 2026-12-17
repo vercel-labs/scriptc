@@ -9,6 +9,7 @@ import { InternalCompilerError } from "../../errors.js";
 import * as ts from "../ts7/adapter.js";
 import { argumentsAliasingUnobservable, bodyReadsArguments } from "../arguments-usage.js";
 import type { Lowerer } from "./lowerer.js";
+import { isRevocablePairType, proxyTaintedAssignmentSymbols } from "./expressions/proxy-sources.js";
 import {
   canBoxFuncIntoDyn,
   DYN,
@@ -834,6 +835,28 @@ export function restTupleShapes(
 }
 
 /** ParamShapes for a whole parameter list. */
+/** A parameter assigned a Proxy-tainted value keeps checked-dynamic
+ * storage: the value is a live Proxy identity (or the record
+ * `Proxy.revocable` returned), and converting it into the declared
+ * interface/record slot would copy the target. The parameter's ABI changes
+ * with it, for the declaration and its call sites alike. */
+function proxyTaintedParameter(lowerer: Lowerer, param: ts.ParameterDeclaration): boolean {
+  if (!ts.isIdentifier(param.name) || param.dotDotDotToken !== undefined) return false;
+  // A class-typed parameter keeps its nominal brand check: widening its ABI
+  // for one Proxy call would remove the conversion that rejects a forged
+  // plain object for every caller.
+  if (lowerer.mapTypeOf(lowerer.typeOf(param.name))?.kind === "object") return false;
+  // A parameter DECLARED as a revocable pair carries the live `proxy`
+  // member itself: a typed record copy would materialize it at the call.
+  if (isRevocablePairType(lowerer, lowerer.typeOf(param.name))) return true;
+  const symbol = lowerer.checker.getSymbolAtLocation(param.name);
+  if (symbol === undefined) return false;
+  return (
+    lowerer.proxyTaintedSymbols.has(symbol) ||
+    proxyTaintedAssignmentSymbols(lowerer, ts.getSourceFileOfNode(param)).has(symbol)
+  );
+}
+
 export function paramShapes(
   lowerer: Lowerer,
   params: readonly ts.ParameterDeclaration[],
@@ -846,7 +869,14 @@ export function paramShapes(
       if (isThisParameter(param)) continue;
       const flattened = restTupleShapes(lowerer, param);
       if (flattened) out.push(...flattened);
-      else out.push(lowerer.paramShape(param));
+      else {
+        const shape = lowerer.paramShape(param);
+        out.push(
+          proxyTaintedParameter(lowerer, param) && shape.mode !== "rest" && shape.mode !== "dynRest"
+            ? { ...shape, type: DYN }
+            : shape,
+        );
+      }
     }
     return out;
   }
@@ -907,6 +937,9 @@ export function paramShapes(
       lowerer.shapes,
       lowerer.unions,
     );
+    // A parameter a Proxy-tainted value is written to holds the live
+    // identity, not a checked copy of the target.
+    if (proxyTaintedParameter(lowerer, declParam)) mapped = DYN;
     // An instantiation with a literal `undefined` argument (`id(undefined)`
     // binds T = undefined): standalone undefined maps to VOID (the return
     // convention), and a parameter is a value position, so it takes the

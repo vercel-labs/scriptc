@@ -991,6 +991,7 @@ async function compileExecutableNative(
     ...(features.moduleCompileCache ? { moduleCompileCache: true } : {}),
     ...(features.sourceMap ? { sourceMap: true } : {}),
     ...(features.fnMemberProps ? { fnMemberProps: true } : {}),
+    ...(features.nativeProxy ? { nativeProxy: true } : {}),
     ...(features.fsBytesWrites ? { fsBytesWrites: true } : {}),
     ...(features.strdecDyn ? { strdecDyn: true } : {}),
     ...(features.processExtras ? { processExtras: true } : {}),

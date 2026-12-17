@@ -2147,7 +2147,6 @@ static ScrDyn *scr_wasm_table_member(ScrWasmObj *o, const char *method, ScrDyn *
     return scr_dyn_retain(scr_dyn_undefined());
   }
   uint32_t delta;
-  if (strcmp(method, "grow")) return NULL;
   if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.grow(): Argument 0", &delta)) return NULL;
   if (argc > 1) {
     if (!scr_wasm_from_js_as(t->elem, args[1], &value,
@@ -2250,21 +2249,31 @@ static ScrDyn *scr_wasm_method_call(ScrClosure *clo, ScrDyn *const *args, size_t
  * and method, as Node's prototypes hold one function object each. It stays
  * cached only while the thread's cleanup is registered: a value whose
  * registration failed belongs to its caller. */
+static ScrDyn *scr_wasm_method_value(size_t index) {
+  if (!scr_wasm_method_values[index]) {
+    const ScrWasmMethodDef *def = &scr_wasm_method_defs[index];
+    ScrDyn *value = scr_dyn_new_func(scr_wasm_method_closure(index), scr_wasm_method_call, def->arity, "", def->name);
+    if (!scr_wasm_caches_release_registered()) return value;
+    scr_wasm_method_values[index] = value;
+  }
+  return scr_dyn_retain(scr_wasm_method_values[index]);
+}
+
 ScrDyn *scr_wasm_prototype_method(double kind, double method) {
   if (!scr_wasm_exact_index(kind, SCR_WASM_K_GLOBAL + 1) ||
       !scr_wasm_exact_index(method, SCR_WASM_METHOD_DEF_COUNT))
     return scr_dyn_retain(scr_dyn_undefined());
   for (size_t i = 0; i < SCR_WASM_METHOD_DEF_COUNT; i++) {
     const ScrWasmMethodDef *def = &scr_wasm_method_defs[i];
-    if (def->kind != (int)kind || def->method != (int)method) continue;
-    if (!scr_wasm_method_values[i]) {
-      ScrDyn *value = scr_dyn_new_func(scr_wasm_method_closure(i), scr_wasm_method_call, def->arity, "", def->name);
-      if (!scr_wasm_caches_release_registered()) return value;
-      scr_wasm_method_values[i] = value;
-    }
-    return scr_dyn_retain(scr_wasm_method_values[i]);
+    if (def->kind == (int)kind && def->method == (int)method) return scr_wasm_method_value(i);
   }
   return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static ScrDyn *scr_wasm_method_member(int kind, const char *name, size_t len) {
+  const ScrWasmMethodDef *def = scr_wasm_method_named(kind, name, len);
+  if (!def) return NULL;
+  return scr_wasm_method_value((size_t)(def - scr_wasm_method_defs));
 }
 
 static ScrDyn *scr_wasm_get(void *h, const char *key, size_t len) {
@@ -2275,21 +2284,15 @@ static ScrDyn *scr_wasm_get(void *h, const char *key, size_t len) {
       return NULL;
     case SCR_WASM_K_MEMORY: {
       if (len == 6 && !memcmp(key, "buffer", 6)) return scr_wasm_memory_buffer(o->memory);
-      const ScrWasmMethodDef *def = scr_wasm_method_named(o->kind, key, len);
-      if (!def) return NULL;
-      return scr_wasm_prototype_method((double)def->kind, (double)def->method);
+      return scr_wasm_method_member(o->kind, key, len);
     }
     case SCR_WASM_K_TABLE: {
       if (len == 6 && !memcmp(key, "length", 6)) return scr_dyn_new_num(o->table->size);
-      const ScrWasmMethodDef *def = scr_wasm_method_named(o->kind, key, len);
-      if (!def) return NULL;
-      return scr_wasm_prototype_method((double)def->kind, (double)def->method);
+      return scr_wasm_method_member(o->kind, key, len);
     }
     case SCR_WASM_K_GLOBAL: {
       if (len == 5 && !memcmp(key, "value", 5)) return scr_wasm_global_value(o->global, "get WebAssembly.Global.value): ");
-      const ScrWasmMethodDef *def = scr_wasm_method_named(o->kind, key, len);
-      if (!def) return NULL;
-      return scr_wasm_prototype_method((double)def->kind, (double)def->method);
+      return scr_wasm_method_member(o->kind, key, len);
     }
     default:
       return NULL;

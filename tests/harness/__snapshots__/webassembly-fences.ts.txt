@@ -1,44 +1,44 @@
-webassembly-fences.ts:9:26 - error SC2020: 'WebAssembly.instantiateStreaming' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
+webassembly-fences.ts:4:26 - error SC2020: 'WebAssembly.instantiateStreaming' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
 
-   8 |   console.log(WebAssembly.Module.imports(module).length);
-   9 |   const streamed = await WebAssembly.instantiateStreaming(fetch("https://example.com/x.wasm"));
-     |                          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  10 |   console.log(streamed.instance);
-
-  hint: the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)
-
-webassembly-fences.ts:11:16 - error SC2020: 'WebAssembly.Module' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
-
-  10 |   console.log(streamed.instance);
-  11 |   const Ctor = WebAssembly.Module;
-     |                ^~~~~~~~~~~~~~~~~~
-  12 |   console.log(Ctor);
+  3 |   console.log(WebAssembly.Module.imports(module).length);
+  4 |   const streamed = await WebAssembly.instantiateStreaming(fetch("https://example.com/x.wasm"));
+    |                          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  5 |   console.log(streamed.instance);
 
   hint: the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)
 
-webassembly-fences.ts:13:18 - error SC2020: 'WebAssembly.Memory' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
+webassembly-fences.ts:6:16 - error SC2020: 'WebAssembly.Module' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
 
-  12 |   console.log(Ctor);
-  13 |   const Memory = WebAssembly.Memory;
-     |                  ^~~~~~~~~~~~~~~~~~
-  14 |   console.log(new Memory({ initial: 1 }));
+  5 |   console.log(streamed.instance);
+  6 |   const Ctor = WebAssembly.Module;
+    |                ^~~~~~~~~~~~~~~~~~
+  7 |   console.log(Ctor);
 
   hint: the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)
 
-webassembly-fences.ts:17:18 - error SC2020: 'WebAssembly.Memory.prototype.buffer' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
+webassembly-fences.ts:8:18 - error SC2020: 'WebAssembly.Memory' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
 
-  16 |   // surfaces from the method values, and refuse here.
-  17 |   const buffer = WebAssembly.Memory.prototype.buffer;
+  7 |   console.log(Ctor);
+  8 |   const Memory = WebAssembly.Memory;
+    |                  ^~~~~~~~~~~~~~~~~~
+  9 |   console.log(new Memory({ initial: 1 }));
+
+  hint: the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)
+
+webassembly-fences.ts:10:18 - error SC2020: 'WebAssembly.Memory.prototype.buffer' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
+
+   9 |   console.log(new Memory({ initial: 1 }));
+  10 |   const buffer = WebAssembly.Memory.prototype.buffer;
      |                  ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  18 |   console.log(buffer);
+  11 |   console.log(buffer);
 
   hint: the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)
 
-webassembly-fences.ts:19:15 - error SC2020: 'WebAssembly.Table.prototype' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
+webassembly-fences.ts:12:15 - error SC2020: 'WebAssembly.Table.prototype' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
 
-  18 |   console.log(buffer);
-  19 |   console.log(WebAssembly.Table.prototype);
+  11 |   console.log(buffer);
+  12 |   console.log(WebAssembly.Table.prototype);
      |               ^~~~~~~~~~~~~~~~~~~~~~~~~~~
-  20 | }
+  13 | }
 
   hint: the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)

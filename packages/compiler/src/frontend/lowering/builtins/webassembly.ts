@@ -476,6 +476,7 @@ export function lowerWebAssemblyValue(lowerer: Lowerer, expr: ts.Expression): Ir
   const surface = webAssemblySurface(lowerer, expr);
   if (surface === null) return null;
   const loc = locOf(expr);
+  const node = withoutParenthesesTypeWrappers(expr);
   const fn = (name: string, args: IrExpr[]): IrExpr => {
     lowerer.usesWebAssembly = true;
     return { kind: "libCall", fn: name as "wasm.namespace", args, type: DYN, loc };
@@ -500,7 +501,7 @@ export function lowerWebAssemblyValue(lowerer: Lowerer, expr: ts.Expression): Ir
     "WebAssembly.validate",
     "WebAssembly.promising",
   ].indexOf(surface);
-  if (index < 0) return null;
+  if (index < 0 || !ts.isPropertyAccessExpression(node)) return null;
   return fn("wasm.function", [{ kind: "numLit", value: index, type: F64, loc }]);
 }
 

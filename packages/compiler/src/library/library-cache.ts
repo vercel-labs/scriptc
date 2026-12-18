@@ -95,6 +95,9 @@ export interface EarlyLibraryNativeFeatures {
   tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c). */
   floatDigits?: boolean;
+  /** The program reads process.features, so the archive carries the flags
+   * object (scr_process_features.c). Absent (false) otherwise. */
+  processFeatures?: boolean;
   /** A join of an array of strings (scr_arr_join_str.c). Absent (false)
    * otherwise. */
   arrJoinStr?: boolean;

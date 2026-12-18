@@ -728,21 +728,37 @@ void scr_qs_parse_into_custom(ScrMap *out, const ScrStr *qs, const ScrStr *sep,
   qs_parse(&sink, qs, sep, eq, max_keys);
 }
 
-ScrDyn *scr_qs_parse_dyn(const ScrStr *qs) {
-  QsSink sink = {.obj = scr_dyn_new_obj_null_proto()};
-  qs_parse(&sink, qs, NULL, NULL, 1000);
+/* The parsed dictionary as the checked-dynamic object the mapping keeps for
+ * a query dictionary: the same parse rules as scr_qs_parse_into, one object
+ * the program can alias, delete from and grow in place. */
+static ScrDyn *qs_dyn_build(QsSink *sink) {
   /* Rebuild in JS own-key order (array-index keys ascending first), the
    * order Node's object holds them in. */
-  ScrDyn *keys = scr_dyn_obj_keys(sink.obj);
+  ScrDyn *keys = scr_dyn_obj_keys(sink->obj);
   ScrDyn *out = scr_dyn_new_obj_null_proto();
   for (size_t i = 0; i < keys->v.arr.len; i++) {
     const ScrStr *k = keys->v.arr.items[i]->v.str;
-    ScrDyn *v = scr_dyn_obj_get(sink.obj, k->data, k->len);
+    ScrDyn *v = scr_dyn_obj_get(sink->obj, k->data, k->len);
     scr_dyn_obj_set(out, k->data, k->len, scr_dyn_retain(v));
   }
   scr_dyn_release(keys);
-  scr_dyn_release(sink.obj);
+  scr_dyn_release(sink->obj);
   return out;
+}
+
+ScrDyn *scr_qs_parse_dyn(const ScrStr *qs, const ScrStr *sep, const ScrStr *eq,
+                         double max_keys) {
+  QsSink sink = {.obj = scr_dyn_new_obj_null_proto()};
+  qs_parse(&sink, qs, sep, eq, max_keys);
+  return qs_dyn_build(&sink);
+}
+
+ScrDyn *scr_qs_parse_dyn_custom(const ScrStr *qs, const ScrStr *sep, const ScrStr *eq,
+                                double max_keys, const ScrDyn *decoder) {
+  QsSink sink = {.obj = scr_dyn_new_obj_null_proto(),
+                 .decoder = decoder->kind == SCR_DYN_FUNC ? decoder : NULL};
+  qs_parse(&sink, qs, sep, eq, max_keys);
+  return qs_dyn_build(&sink);
 }
 
 /* ── stringify ───────────────────────────────────────────────────────── */

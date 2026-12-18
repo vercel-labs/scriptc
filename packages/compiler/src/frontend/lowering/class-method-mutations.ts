@@ -352,7 +352,19 @@ export function collectClassMethodMutations(
       if (list === undefined) writesOf.set(leaf, [write]);
       else list.push(write);
     }
-    for (const leaf of writesOf.keys()) verdict.set(leaf, true);
+    // A parameter arrives with a value the census never saw: the caller's
+    // argument. One fresh assignment in the body says nothing about that
+    // initial value, so a parameter is never always fresh.
+    const isParameter = (binding: SlotBinding): boolean => {
+      const declarations: readonly ts.Node[] =
+        "declarations" in binding && Array.isArray(binding.declarations)
+          ? binding.declarations
+          : [binding as ts.Node];
+      return declarations.some(
+        (decl: ts.Node) => ts.isParameter(decl) || ts.isBindingElement(decl.parent),
+      );
+    };
+    for (const leaf of writesOf.keys()) verdict.set(leaf, !isParameter(leaf));
     for (let round = 0; round <= writesOf.size; round++) {
       let changed = false;
       for (const [leaf, writes] of writesOf) {

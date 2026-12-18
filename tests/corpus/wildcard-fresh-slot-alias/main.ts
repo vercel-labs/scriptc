@@ -47,3 +47,17 @@ const called = new GenericService(2);
 const callSlot = makeSlot(called);
 callSlot[genericKey] = () => "wrapped";
 console.log(called.check());
+
+// A parameter's caller-supplied value is not something the census saw: a fresh
+// assignment to the parameter later must not make the incoming instance look
+// always fresh, or the wrapper installed through it would be skipped.
+function install(service: Service): void {
+  const installKey: string = process.env["SLOT_KEY"] ?? "check";
+  (service as unknown as { [key: string]: unknown })[installKey] = () => "wrapped";
+  service = new Service();
+  console.log(service.check());
+}
+
+const fromParameter = new Service();
+install(fromParameter);
+console.log(fromParameter.check());

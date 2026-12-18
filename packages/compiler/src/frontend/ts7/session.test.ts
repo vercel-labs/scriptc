@@ -300,7 +300,9 @@ for (const server of ts7TestServers())
       const third = session.updateSnapshot();
       expect(session.cache.size).toBe(1);
       rpc.close();
-      expect(() => session.close()).toThrow("closed");
+      // The server exited with its pipe, so the releases inside close are
+      // advisory no-ops: close seals the object graphs without throwing.
+      expect(() => session.close()).not.toThrow();
       for (const snapshot of [first, second, third]) {
         expect(snapshot.isDisposed()).toBe(true);
         expect(() => snapshot.getProjects()).toThrow("closed");
@@ -313,6 +315,32 @@ for (const server of ts7TestServers())
       expect(() => session.close()).not.toThrow();
     } finally {
       session.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+for (const server of ts7TestServers())
+  test(`a snapshot release over a dead server does not throw (${server.name})`, () => {
+    const dir = mkdtempSync(join(tempRoot, "scriptc-release-dead-"));
+    const file = protocolPath(join(dir, "main.ts"));
+    const config = protocolPath(join(dir, "tsconfig.json"));
+    writeFileSync(file, "export const answer = 42;");
+    writeFileSync(
+      config,
+      JSON.stringify({ compilerOptions: { strict: true, types: [] }, files: [file] }),
+    );
+    const rpc = transport(server, dir);
+    const session = new Ts7Session(rpc);
+    try {
+      const snapshot = session.updateSnapshot({ openProjects: [config] });
+      if (rpc.pid !== undefined) process.kill(rpc.pid, "SIGKILL");
+      expect(() => snapshot.dispose()).not.toThrow();
+    } finally {
+      try {
+        session.close();
+      } catch {
+        // The server is dead; close failure is not what this test checks.
+      }
       rmSync(dir, { recursive: true, force: true });
     }
   });

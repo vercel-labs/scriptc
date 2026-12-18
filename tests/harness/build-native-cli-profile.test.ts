@@ -138,7 +138,7 @@ test("CI checks the committed profile in a build that keeps the committed layout
     step.run?.includes("node scripts/self-compile-budget.mjs --native-build"),
   )!;
   expect(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).toContain(
-    '"build:native-compiler": "node --max-old-space-size=8192 --import tsx scripts/build-native-cli.mts"',
+    '"build:native-compiler": "node --max-old-space-size=12288 --import tsx scripts/build-native-cli.mts"',
   );
   expect(
     readFileSync(new URL("../../scripts/self-compile-budget.mjs", import.meta.url), "utf8"),

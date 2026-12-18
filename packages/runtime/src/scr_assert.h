@@ -37,6 +37,18 @@ struct ScrDyn *scr_assert_method_value(ScrStr *name);
  * true (Node's expectedException), else the AssertionError. Borrows all. */
 void scr_assert_throws_validate(struct ScrDyn *actual, struct ScrDyn *validate, ScrStr *op,
                                 ScrStr *msg, bool has_msg);
+/* Node's expectsError + expectedException over a checked-dynamic caught
+ * value: `actual` is what the callback threw (NULL when it returned), the
+ * expectation and the message value arrive as the call's own arguments. A
+ * string expectation IS the message (and an ambiguous one throws), a RegExp
+ * tests String(actual), a function is a class or a validation callback, an
+ * object is a validation object. Throws on failure, returns on success. */
+void scr_assert_expects_error_dyn(ScrDyn *actual, bool has_expected, ScrDyn *expected,
+                                  bool message_present, ScrDyn *message_value, bool one_message_arg,
+                                  bool rejection);
+/* A property read over an object-like checked-dynamic value, the value as
+ * receiver (+1), or NULL with a throwing getter's exception pending. */
+ScrDyn *scr_assert_dyn_get(const ScrDyn *value, const char *key);
 bool scr_assert_diff_full(void);
 bool scr_assert_skip_prototype(void);
 void scr_assert_record(ScrDyn *actual, ScrDyn *expected, const char *op); /* values move in */
@@ -147,7 +159,7 @@ void scr_assert_expects_err_dyn(ScrDyn *actual, ScrDyn *expected, ScrStr *msg, b
  * callback threw; borrows both. */
 void scr_assert_throws_ambiguous(ScrDyn *actual, ScrStr *message);
 void scr_assert_throws_none(bool rejection, ScrStr *ename, bool has_ename,
-                            ScrStr *msg, bool has_msg);
+                            ScrDyn *expected, ScrStr *msg, bool has_msg);
 void scr_assert_throws_mismatch(ScrStr *expected_name, ScrError *err,
                                 ScrStr *msg, bool has_msg, bool rejection);
 /* assert.throws(fn, <object shape>) — Node's expectedException over the
@@ -210,5 +222,8 @@ bool scr_assert_regex_err_test(ScrRegex *re, ScrError *err);
  * first-difference indicator, v24 exactly (scr_symbol.c). */
 void scr_assert_eq_sym(ScrSym *a, ScrSym *b, bool negated, bool deep,
                        ScrStr *msg, bool has_msg);
+/* assert.rejects as a function value (scr_async_dyn.c's unit): one function
+ * per thread, taking the callback or promise and the expectation args. */
+ScrDyn *scr_assert_rejects_value(void);
 
 #endif /* SCR_ASSERT_H */

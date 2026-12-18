@@ -5,7 +5,10 @@
   `AssertionError` is a value: it can be stored, passed to a function typed `typeof AssertionError`, constructed through, and compared by identity, with Node's `name`.
   Reading `.length` or `.prototype` off that class value throws `SC2020`, and so does passing it where an untyped value is expected, such as the `unknown` element of an array.
   The comparison methods, `ok`, `fail` and `ifError` are function values that assert as the methods do; called through a stored value, `ok` without a message reports `value == true`, where Node quotes the call, and `fail` takes at most one argument.
-  `throws`, `rejects`, `doesNotThrow`, `doesNotReject`, `match` and `doesNotMatch` as values throw `SC2020`.
+  `throws`, `rejects` and `match` as values run Node's own algorithm over their arguments, so the regex, validation-object, error-instance, validation-function, message and ambiguity forms assert as the methods do, and their argument gates throw Node's errors.
+  `doesNotThrow`, `doesNotReject` and `doesNotMatch` as values throw `SC2020`.
+  An expected error class reaches `throws` and `rejects` through the direct call only, because a class value cannot cross into an untyped argument.
+  `match` through a stored value prints a non-string input with the assertion inspection, so an object or array input renders on several lines where Node's own message inspects it compactly; primitives, `null` and `undefined` match Node.
   `strictEqual` and `notStrictEqual` compare a number, string or boolean that can be `null` or `undefined`, such as `child.signalCode`, with any number, string, boolean, `null` or `undefined`.
   They also compare another value that can be `null` or `undefined`, such as `child.stdin`, with that unit or with the composite itself, by the union's arm and the payload's reference identity.
   `strictEqual` of two composite operands compares references only through such a union; naming both values directly throws `SC2020`.

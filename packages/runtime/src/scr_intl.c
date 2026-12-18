@@ -410,253 +410,6 @@ ScrStr *scr_intl_date_locale_time_string(double ms) {
   return scr_intl_format_date(ms, "jms");
 }
 
-/* ── Intl.Segmenter({ granularity: "word" }) ──────────────────────────── */
-
-typedef struct {
-  size_t rc;
-  char *locale; /* NULL: the default locale */
-} ScrIcuWordSegmenter;
-
-static void *scr_icu_word_segmenter_retain(void *ptr) {
-  ScrIcuWordSegmenter *value = ptr;
-  value->rc++;
-  return value;
-}
-
-static void scr_icu_word_segmenter_release(void *ptr) {
-  ScrIcuWordSegmenter *value = ptr;
-  if (--value->rc) return;
-  free(value->locale);
-  free(value);
-}
-
-typedef struct {
-  size_t rc;
-  ScrStr *input; /* retained */
-  UChar *text;   /* UTF-16 mirror of input, NUL-terminated */
-  int32_t units;
-  char *locale;
-} ScrIcuWordSegments;
-
-static void *scr_icu_word_segments_retain(void *ptr) {
-  ScrIcuWordSegments *value = ptr;
-  value->rc++;
-  return value;
-}
-
-static void scr_icu_word_segments_release(void *ptr) {
-  ScrIcuWordSegments *value = ptr;
-  if (--value->rc) return;
-  scr_str_release(value->input);
-  free(value->text);
-  free(value->locale);
-  free(value);
-}
-
-static UBreakIterator *scr_icu_word_iterator(const ScrIcuWordSegments *segments) {
-  /* A word segmenter need not have formatted anything yet: this iterator
-   * can be the program's FIRST ICU use, so the data directory must be
-   * resolved here too, before ubrk_open reads its break rules. */
-  if (!scr_intl_data()) {
-    scr_intl_no_data();
-    return NULL;
-  }
-  UErrorCode status = U_ZERO_ERROR;
-  const char *locale = segments->locale != NULL ? segments->locale : scr_intl_locale;
-  UBreakIterator *iter = ubrk_open(UBRK_WORD, locale, segments->text, segments->units, &status);
-  if (U_FAILURE(status) || iter == NULL) {
-    scr_intl_no_data();
-    return NULL;
-  }
-  return iter;
-}
-
-/* One segment record: { segment, index, input, isWordLike }. Node's own
- * property order (CreateSegmentDataObject creates them in this order), and
- * isWordLike only for word granularity. */
-static ScrDyn *scr_icu_word_record(
-  const ScrIcuWordSegments *segments, int32_t start, int32_t end, bool wordLike) {
-  ScrDyn *record = scr_dyn_new_obj();
-  ScrStr *segment = scr_intl_from_utf16(segments->text + start, end - start);
-  scr_dyn_obj_set(record, "segment", 7, scr_dyn_new_str(segment));
-  scr_str_release(segment);
-  scr_dyn_obj_set(record, "index", 5, scr_dyn_new_num((double)start));
-  scr_dyn_obj_set(record, "input", 5, scr_dyn_new_str(segments->input));
-  scr_dyn_obj_set(record, "isWordLike", 10, scr_dyn_new_bool(wordLike));
-  return record;
-}
-
-static ScrDyn *scr_icu_word_iter_pack(void *ptr) {
-  ScrIcuWordSegments *segments = ptr;
-  ScrDyn *result = scr_dyn_new_arr();
-  UBreakIterator *iter = scr_icu_word_iterator(segments);
-  if (iter == NULL) {
-    scr_dyn_release(result);
-    return NULL;
-  }
-  int32_t start = ubrk_first(iter);
-  for (int32_t end = start < 0 ? -1 : ubrk_next(iter); start >= 0 && end >= 0;
-       start = end, end = ubrk_next(iter)) {
-    bool wordLike = ubrk_getRuleStatus(iter) != UBRK_WORD_NONE;
-    scr_dyn_arr_push(result, scr_icu_word_record(segments, start, end, wordLike));
-  }
-  ubrk_close(iter);
-  return result;
-}
-
-static ScrDyn *scr_icu_word_box_segments(ScrStr *input, const char *locale);
-
-static ScrDyn *scr_icu_word_segments_containing(ScrIcuWordSegments *segments, double index) {
-  index = isnan(index) ? 0 : trunc(index);
-  if (!(index >= 0) || !isfinite(index) || index >= (double)segments->units)
-    return scr_dyn_retain(scr_dyn_undefined());
-  UBreakIterator *iter = scr_icu_word_iterator(segments);
-  if (iter == NULL) return NULL;
-  int32_t start = ubrk_first(iter);
-  ScrDyn *record = NULL;
-  for (int32_t end = start < 0 ? -1 : ubrk_next(iter); start >= 0 && end >= 0;
-       start = end, end = ubrk_next(iter)) {
-    if (index < (double)end) {
-      bool wordLike = ubrk_getRuleStatus(iter) != UBRK_WORD_NONE;
-      record = scr_icu_word_record(segments, start, end, wordLike);
-      break;
-    }
-  }
-  ubrk_close(iter);
-  return record != NULL ? record : scr_dyn_retain(scr_dyn_undefined());
-}
-
-static ScrDyn *scr_icu_word_segmenter_invoke(void *ptr, ScrDyn *self, const char *method,
-    ScrDyn *const *args, size_t argc, const char *what) {
-  (void)self;
-  ScrIcuWordSegmenter *value = ptr;
-  if (strcmp(method, "segment") == 0) {
-    ScrStr *input = scr_dyn_string_coerce_js(argc ? args[0] : scr_dyn_undefined());
-    if (input == NULL) return NULL;
-    ScrDyn *boxed = scr_icu_word_box_segments(input, value->locale);
-    scr_str_release(input);
-    return boxed;
-  }
-  if (strcmp(method, "resolvedOptions") == 0) {
-    static const char message[] = "Intl.Segmenter locale negotiation is not supported yet";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-    return NULL;
-  }
-  ScrJsonBuf message;
-  scr_jb_init(&message);
-  scr_jb_puts(&message, what);
-  scr_jb_puts(&message, " is not a function");
-  scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
-  return NULL;
-}
-
-static ScrDyn *scr_icu_word_segments_invoke(void *ptr, ScrDyn *self, const char *method,
-    ScrDyn *const *args, size_t argc, const char *what) {
-  (void)self;
-  ScrIcuWordSegments *value = ptr;
-  if (strcmp(method, "containing") == 0) {
-    double index;
-    if (!scr_dyn_number_coerce_js(argc ? args[0] : scr_dyn_undefined(), &index)) return NULL;
-    return scr_icu_word_segments_containing(value, index);
-  }
-  ScrJsonBuf message;
-  scr_jb_init(&message);
-  scr_jb_puts(&message, what);
-  scr_jb_puts(&message, " is not a function");
-  scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
-  return NULL;
-}
-
-static ScrDyn *scr_icu_segmenter_get(void *ptr, const char *key, size_t len) {
-  (void)ptr;
-  /* The same stance as the grapheme segmenter (scr_grapheme.c): a stored
-   * method has no representation, so reading one throws rather than
-   * yielding undefined. Only the segmenter's own methods: a Segments
-   * object answers the read as an ordinary missing property would. */
-  if ((len == 7 && memcmp(key, "segment", len) == 0) ||
-      (len == 15 && memcmp(key, "resolvedOptions", len) == 0)) {
-    static const char message[] = "stored Intl.Segmenter methods are not supported yet";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-  }
-  return NULL;
-}
-
-static ScrDyn *scr_icu_segments_get(void *ptr, const char *key, size_t len) {
-  (void)ptr;
-  if (len == 10 && memcmp(key, "containing", len) == 0) {
-    static const char message[] = "stored Intl.Segmenter methods are not supported yet";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-  }
-  return NULL;
-}
-
-static bool scr_icu_segmenter_set(void *ptr, const char *key, size_t len, const ScrDyn *value) {
-  (void)ptr;
-  (void)key;
-  (void)len;
-  (void)value;
-  return false;
-}
-
-static void scr_icu_word_segmenter_ops_install(void) {
-  static const ScrDynHandleOps segmenter = {
-    .cls = "Segmenter",
-    .retain = scr_icu_word_segmenter_retain,
-    .release = scr_icu_word_segmenter_release,
-    .invoke = scr_icu_word_segmenter_invoke,
-    .get = scr_icu_segmenter_get,
-    .set = scr_icu_segmenter_set,
-  };
-  static const ScrDynHandleOps segments = {
-    .cls = "Segments",
-    .retain = scr_icu_word_segments_retain,
-    .release = scr_icu_word_segments_release,
-    .invoke = scr_icu_word_segments_invoke,
-    .get = scr_icu_segments_get,
-    .set = scr_icu_segmenter_set,
-    .iter_pack = scr_icu_word_iter_pack,
-  };
-  scr_dyn_handle_install(SCR_DYNH_SEGMENTER_WORD, &segmenter);
-  scr_dyn_handle_install(SCR_DYNH_SEGMENTS_WORD, &segments);
-}
-
-static ScrDyn *scr_icu_word_box_segments(ScrStr *input, const char *locale) {
-  ScrIcuWordSegments *value = calloc(1, sizeof *value);
-  if (value == NULL) scr_trap("scriptc: out of memory\n");
-  value->rc = 1;
-  value->input = scr_str_retain(input);
-  value->text = scr_intl_to_utf16(input, &value->units);
-  if (locale != NULL) {
-    size_t len = strlen(locale);
-    value->locale = malloc(len + 1);
-    if (value->locale == NULL) scr_trap("scriptc: out of memory\n");
-    memcpy(value->locale, locale, len + 1);
-  }
-  ScrDyn *boxed = scr_dyn_new_handle(value, SCR_DYNH_SEGMENTS_WORD);
-  scr_icu_word_segments_release(value);
-  return boxed;
-}
-
-ScrDyn *scr_intl_segmenter_word_new(ScrStr *locale) {
-  scr_icu_word_segmenter_ops_install();
-  ScrIcuWordSegmenter *value = calloc(1, sizeof *value);
-  if (value == NULL) scr_trap("scriptc: out of memory\n");
-  value->rc = 1;
-  /* The empty tag is the absent locale: NULL selects the default locale
-   * (scr_intl_default_locale), which is what V8 negotiates too, while an
-   * empty locale name would select root. */
-  if (locale != NULL && locale->len > 0) {
-    size_t len = locale->len;
-    value->locale = malloc(len + 1);
-    if (value->locale == NULL) scr_trap("scriptc: out of memory\n");
-    memcpy(value->locale, locale->data, len);
-    value->locale[len] = '\0';
-  }
-  ScrDyn *boxed = scr_dyn_new_handle(value, SCR_DYNH_SEGMENTER_WORD);
-  scr_icu_word_segmenter_release(value);
-  return boxed;
-}
-
 /* ── ECMA-402 option bags ─────────────────────────────────────────────
  * Intl.NumberFormat, Intl.DateTimeFormat and the toLocale*String methods
  * read their options object the way ECMA-402 does, at run time: each
@@ -1455,6 +1208,451 @@ ScrStr *scr_intl_locale_value(ScrDyn *value) {
     return NULL;
   }
   return scr_str_new(SCR_INTL_DEFAULT_TAG, strlen(SCR_INTL_DEFAULT_TAG));
+}
+
+static const char *const SCR_INTL_GRANULARITIES[] = { "grapheme", "word", "sentence" };
+
+typedef struct {
+  size_t rc;
+  char locale[ULOC_FULLNAME_CAPACITY];
+  char tag[ULOC_FULLNAME_CAPACITY];
+  int granularity;
+} ScrIntlSegmenter;
+
+typedef struct {
+  size_t rc;
+  ScrStr *input;
+  UChar *text;
+  int32_t units;
+  char locale[ULOC_FULLNAME_CAPACITY];
+  int granularity;
+} ScrIntlSegments;
+
+static void *scr_intl_segmenter_retain(void *ptr) {
+  ScrIntlSegmenter *value = ptr;
+  value->rc++;
+  return value;
+}
+
+static void scr_intl_segmenter_release(void *ptr) {
+  ScrIntlSegmenter *value = ptr;
+  if (--value->rc) return;
+  free(value);
+}
+
+static void *scr_intl_segments_retain(void *ptr) {
+  ScrIntlSegments *value = ptr;
+  value->rc++;
+  return value;
+}
+
+static void scr_intl_segments_release(void *ptr) {
+  ScrIntlSegments *value = ptr;
+  if (--value->rc) return;
+  scr_str_release(value->input);
+  free(value->text);
+  free(value);
+}
+
+static UBreakIteratorType scr_intl_break_type(int granularity) {
+  if (granularity == 0) return UBRK_CHARACTER;
+  if (granularity == 1) return UBRK_WORD;
+  return UBRK_SENTENCE;
+}
+
+static UBreakIterator *scr_intl_segment_iterator(const ScrIntlSegments *segments) {
+  if (!scr_intl_data()) {
+    scr_intl_no_data();
+    return NULL;
+  }
+  UErrorCode status = U_ZERO_ERROR;
+  UBreakIterator *iter = ubrk_open(scr_intl_break_type(segments->granularity), segments->locale,
+                                   segments->text, segments->units, &status);
+  if (U_FAILURE(status) || iter == NULL) {
+    scr_intl_no_data();
+    return NULL;
+  }
+  return iter;
+}
+
+/* One segment record: { segment, index, input } in Node's property order,
+ * with isWordLike only for word granularity. */
+static ScrDyn *scr_intl_segment_record(
+  const ScrIntlSegments *segments, int32_t start, int32_t end, bool wordLike) {
+  ScrDyn *record = scr_dyn_new_obj();
+  ScrStr *segment = scr_intl_from_utf16(segments->text + start, end - start);
+  scr_dyn_obj_set(record, "segment", 7, scr_dyn_new_str(segment));
+  scr_str_release(segment);
+  scr_dyn_obj_set(record, "index", 5, scr_dyn_new_num((double)start));
+  scr_dyn_obj_set(record, "input", 5, scr_dyn_new_str(segments->input));
+  if (segments->granularity == 1)
+    scr_dyn_obj_set(record, "isWordLike", 10, scr_dyn_new_bool(wordLike));
+  return record;
+}
+
+static ScrDyn *scr_intl_segments_iter_pack(void *ptr) {
+  ScrIntlSegments *segments = ptr;
+  ScrDyn *result = scr_dyn_new_arr();
+  UBreakIterator *iter = scr_intl_segment_iterator(segments);
+  if (iter == NULL) {
+    scr_dyn_release(result);
+    return NULL;
+  }
+  int32_t start = ubrk_first(iter);
+  for (int32_t end = start < 0 ? -1 : ubrk_next(iter); start >= 0 && end >= 0;
+       start = end, end = ubrk_next(iter)) {
+    bool wordLike = segments->granularity == 1 && ubrk_getRuleStatus(iter) != UBRK_WORD_NONE;
+    scr_dyn_arr_push(result, scr_intl_segment_record(segments, start, end, wordLike));
+  }
+  ubrk_close(iter);
+  return result;
+}
+
+static ScrDyn *scr_intl_segments_containing(ScrIntlSegments *segments, double index) {
+  index = isnan(index) ? 0 : trunc(index);
+  if (!(index >= 0) || !isfinite(index) || index >= (double)segments->units)
+    return scr_dyn_retain(scr_dyn_undefined());
+  UBreakIterator *iter = scr_intl_segment_iterator(segments);
+  if (iter == NULL) return NULL;
+  int32_t start = ubrk_first(iter);
+  ScrDyn *record = NULL;
+  for (int32_t end = start < 0 ? -1 : ubrk_next(iter); start >= 0 && end >= 0;
+       start = end, end = ubrk_next(iter)) {
+    if (index < (double)end) {
+      bool wordLike = segments->granularity == 1 && ubrk_getRuleStatus(iter) != UBRK_WORD_NONE;
+      record = scr_intl_segment_record(segments, start, end, wordLike);
+      break;
+    }
+  }
+  ubrk_close(iter);
+  return record != NULL ? record : scr_dyn_retain(scr_dyn_undefined());
+}
+
+static ScrDyn *scr_intl_segments_box(ScrStr *input, const char *locale, int granularity) {
+  ScrIntlSegments *value = calloc(1, sizeof *value);
+  if (value == NULL) scr_trap("scriptc: out of memory\n");
+  value->rc = 1;
+  value->input = scr_str_retain(input);
+  value->text = scr_intl_to_utf16(input, &value->units);
+  snprintf(value->locale, sizeof value->locale, "%s", locale);
+  value->granularity = granularity;
+  ScrDyn *boxed = scr_dyn_new_handle(value, SCR_DYNH_SEGMENTS_WORD);
+  scr_intl_segments_release(value);
+  return boxed;
+}
+
+/** `resolvedOptions()`: { locale, granularity }, in Node's property order. */
+static ScrDyn *scr_intl_segmenter_resolved(const ScrIntlSegmenter *value) {
+  ScrStr *locale = scr_str_new(value->tag, strlen(value->tag));
+  ScrStr *granularity = scr_str_new(SCR_INTL_GRANULARITIES[value->granularity],
+                                    strlen(SCR_INTL_GRANULARITIES[value->granularity]));
+  ScrDyn *mine = scr_dyn_new_str(locale);
+  ScrDyn *level = scr_dyn_new_str(granularity);
+  scr_str_release(locale);
+  scr_str_release(granularity);
+  ScrDyn *result = scr_dyn_new_obj();
+  scr_dyn_obj_set(result, "locale", 6, mine);
+  scr_dyn_obj_set(result, "granularity", 11, level);
+  return result;
+}
+
+static ScrDyn *scr_intl_segmenter_invoke(void *ptr, ScrDyn *self, const char *method,
+    ScrDyn *const *args, size_t argc, const char *what) {
+  (void)self;
+  ScrIntlSegmenter *value = ptr;
+  if (strcmp(method, "segment") == 0) {
+    ScrStr *input = scr_dyn_string_coerce_js(argc ? args[0] : scr_dyn_undefined());
+    if (input == NULL) return NULL;
+    ScrDyn *boxed = scr_intl_segments_box(input, value->locale, value->granularity);
+    scr_str_release(input);
+    return boxed;
+  }
+  if (strcmp(method, "resolvedOptions") == 0) return scr_intl_segmenter_resolved(value);
+  ScrJsonBuf message;
+  scr_jb_init(&message);
+  scr_jb_puts(&message, what);
+  scr_jb_puts(&message, " is not a function");
+  scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
+  return NULL;
+}
+
+static ScrDyn *scr_intl_segments_invoke(void *ptr, ScrDyn *self, const char *method,
+    ScrDyn *const *args, size_t argc, const char *what) {
+  (void)self;
+  ScrIntlSegments *value = ptr;
+  if (strcmp(method, "containing") == 0) {
+    double index;
+    if (!scr_dyn_number_coerce_js(argc ? args[0] : scr_dyn_undefined(), &index)) return NULL;
+    return scr_intl_segments_containing(value, index);
+  }
+  ScrJsonBuf message;
+  scr_jb_init(&message);
+  scr_jb_puts(&message, what);
+  scr_jb_puts(&message, " is not a function");
+  scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
+  return NULL;
+}
+
+/* A member read answers the class's method value: calling it on a receiver
+ * of the class runs it, and any other receiver throws Node's TypeError. */
+static ScrDyn *scr_intl_segmenter_get(void *ptr, const char *key, size_t len) {
+  (void)ptr;
+  if (len == 7 && memcmp(key, "segment", len) == 0)
+    return scr_dyn_handle_class_brand_method(
+      SCR_DYNH_SEGMENTER_WORD, "Intl.Segmenter.prototype", key, len, 1);
+  if (len == 15 && memcmp(key, "resolvedOptions", len) == 0)
+    return scr_dyn_handle_class_brand_method(
+      SCR_DYNH_SEGMENTER_WORD, "Intl.Segmenter.prototype", key, len, 0);
+  return NULL;
+}
+
+static ScrDyn *scr_intl_segments_get(void *ptr, const char *key, size_t len) {
+  (void)ptr;
+  if (len == 10 && memcmp(key, "containing", len) == 0)
+    return scr_dyn_handle_class_brand_method(
+      SCR_DYNH_SEGMENTS_WORD, "%Segments.prototype%", key, len, 1);
+  return NULL;
+}
+
+static bool scr_intl_segmenter_set(void *ptr, const char *key, size_t len, const ScrDyn *value) {
+  (void)ptr;
+  (void)key;
+  (void)len;
+  (void)value;
+  return false;
+}
+
+/** CanonicalizeLocaleList over a locales argument the program computed: the
+ * tags it names, canonicalized and deduplicated, in order. Undefined and a
+ * value without a locale-list length name the empty list; null is Node's
+ * TypeError; a string is its own tag; an element that is no string is
+ * ToString'd, and a structurally invalid tag is the RangeError, both before
+ * any negotiation. +1 array of ScrStr tags. */
+static ScrDyn *scr_intl_locale_list(ScrDyn *locales) {
+  if (locales != NULL && locales->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *view = scr_dyn_typed_ref_materialize(locales);
+    if (view == NULL) return NULL;
+    ScrDyn *list = scr_intl_locale_list(view);
+    scr_dyn_release(view);
+    return list;
+  }
+  ScrDyn *list = scr_dyn_new_arr();
+  if (locales == NULL || locales->kind == SCR_DYN_UNDEF) return list;
+  if (locales->kind == SCR_DYN_NULL) {
+    static const char message[] = "Cannot convert undefined or null to object";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    scr_dyn_release(list);
+    return NULL;
+  }
+  size_t count = 0;
+  if (locales->kind == SCR_DYN_STR) count = 1;
+  else if (locales->kind == SCR_DYN_ARR) count = (size_t)scr_dyn_arr_len(locales);
+  else if (locales->kind == SCR_DYN_OBJ || locales->kind == SCR_DYN_PROXY) {
+    ScrDyn *length = scr_dyn_obj_read(locales, "length", sizeof "length" - 1);
+    if (length == NULL) {
+      scr_dyn_release(list);
+      return NULL;
+    }
+    double n = length->kind == SCR_DYN_NUM ? length->v.num : 0;
+    if (n > 0 && isfinite(n)) count = (size_t)n;
+    scr_dyn_release(length);
+  }
+  for (size_t i = 0; i < count; i++) {
+    ScrDyn *element = NULL;
+    if (locales->kind == SCR_DYN_STR) element = scr_dyn_retain(locales);
+    else if (locales->kind == SCR_DYN_ARR) element = scr_dyn_arr_at(locales, (double)i);
+    else element = scr_dyn_index_get(locales, (double)i);
+    if (element == NULL) {
+      scr_dyn_release(list);
+      return NULL;
+    }
+    if (element->kind != SCR_DYN_STR && (element->kind == SCR_DYN_UNDEF ||
+        element->kind == SCR_DYN_NULL || element->kind == SCR_DYN_BOOL ||
+        element->kind == SCR_DYN_NUM || element->kind == SCR_DYN_BIGINT ||
+        element->kind == SCR_DYN_SYMBOL)) {
+      static const char message[] = "Language ID should be string or object.";
+      scr_dyn_release(element);
+      scr_dyn_release(list);
+      scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+      return NULL;
+    }
+    ScrStr *text = scr_dyn_string_coerce_js(element);
+    scr_dyn_release(element);
+    if (text == NULL) {
+      scr_dyn_release(list);
+      return NULL;
+    }
+    if (!scr_intl_language_tag_valid(text->data, text->len)) {
+      scr_str_release(text);
+      scr_dyn_release(list);
+      scr_intl_bad_locale();
+      return NULL;
+    }
+    bool seen = false;
+    for (size_t j = 0; !seen && j < (size_t)scr_dyn_arr_len(list); j++) {
+      ScrDyn *prior = scr_dyn_arr_at(list, (double)j);
+      if (prior == NULL) {
+        scr_str_release(text);
+        scr_dyn_release(list);
+        return NULL;
+      }
+      seen = prior->kind == SCR_DYN_STR && prior->v.str->len == text->len &&
+             memcmp(prior->v.str->data, text->data, text->len) == 0;
+      scr_dyn_release(prior);
+    }
+    if (!seen) scr_dyn_arr_push(list, scr_dyn_new_str(text));
+    scr_str_release(text);
+  }
+  return list;
+}
+
+/** The requested tag itself, or the prefix of it that ICU lists: Node
+ * reports the truncation it matched, never a maximized tag. A likely-subtag
+ * match counts, but leaves the candidate as the requested subtags spell it. */
+static bool scr_intl_segmenter_lookup(const char *icu, char *out, size_t size) {
+  UErrorCode status = U_ZERO_ERROR;
+  UEnumeration *available = uloc_openAvailableByType(ULOC_AVAILABLE_DEFAULT, &status);
+  if (U_FAILURE(status) || available == NULL) {
+    if (available != NULL) uenum_close(available);
+    return false;
+  }
+  const char *keywords = strchr(icu, '@');
+  const size_t base_len = keywords != NULL ? (size_t)(keywords - icu) : strlen(icu);
+  char candidate[ULOC_FULLNAME_CAPACITY];
+  bool matched = false;
+  if (base_len < sizeof candidate) {
+    memcpy(candidate, icu, base_len);
+    candidate[base_len] = '\0';
+    while (candidate[0] != '\0') {
+      char maximized[ULOC_FULLNAME_CAPACITY];
+      bool likely = false;
+      UErrorCode likelyStatus = U_ZERO_ERROR;
+      int32_t n = uloc_addLikelySubtags(candidate, maximized, (int32_t)sizeof maximized, &likelyStatus);
+      if (U_SUCCESS(likelyStatus) && n > 0 && (size_t)n < sizeof maximized) {
+        size_t underscores = 0;
+        for (size_t i = 0; maximized[i] != '\0'; i++)
+          if (maximized[i] == '_' && ++underscores == 3) maximized[i] = '\0';
+        likely = scr_intl_locale_listed(available, maximized);
+      }
+      if (likely || scr_intl_locale_listed(available, candidate)) {
+        matched = true;
+        break;
+      }
+      char *cut = strrchr(candidate, '_');
+      if (cut == NULL) break;
+      *cut = '\0';
+    }
+  }
+  uenum_close(available);
+  if (!matched) return false;
+  snprintf(out, size, "%s", candidate);
+  return true;
+}
+
+/** The BCP 47 tag of an ICU locale id, extensions dropped, as
+ * resolvedOptions reports it. False with the refusal pending. */
+static bool scr_intl_segmenter_tag(const char *icu, char *tag, size_t size) {
+  UErrorCode status = U_ZERO_ERROR;
+  char full[ULOC_FULLNAME_CAPACITY];
+  int32_t len = uloc_toLanguageTag(icu, full, (int32_t)sizeof full, false, &status);
+  if (U_FAILURE(status) || len <= 0 || len >= (int32_t)sizeof full) {
+    scr_intl_refuse("Intl.Segmenter with a resolved locale tag");
+    return false;
+  }
+  full[len] = '\0';
+  for (char *extension = full; (extension = strstr(extension, "-x-")) != NULL; extension++)
+    if (extension == full || extension[-2] == 'u') extension[0] = '\0';
+  char *unicode = strstr(full, "-u-");
+  if (unicode != NULL) unicode[0] = '\0';
+  snprintf(tag, size, "%s", full);
+  return true;
+}
+
+/** Resolves the segmenter's locale: the first requested tag ICU has,
+ * else the default locale, as V8's ResolveLocale answers for this
+ * service. */
+static bool scr_intl_segmenter_locale(ScrDyn *list, char *icu_out, char *tag_out,
+                                      size_t size) {
+  bool resolved = false;
+  for (size_t i = 0; !resolved && i < (size_t)scr_dyn_arr_len(list); i++) {
+    ScrDyn *tag = scr_dyn_arr_at(list, (double)i);
+    if (tag == NULL) return false;
+    char text[ULOC_FULLNAME_CAPACITY];
+    char parsed_icu[ULOC_FULLNAME_CAPACITY];
+    char canonical[ULOC_FULLNAME_CAPACITY];
+    if (tag->v.str->len < sizeof text) {
+      memcpy(text, tag->v.str->data, tag->v.str->len);
+      text[tag->v.str->len] = '\0';
+      UErrorCode status = U_ZERO_ERROR;
+      int32_t parsed = 0;
+      uloc_forLanguageTag(text, parsed_icu, (int32_t)sizeof parsed_icu, &parsed, &status);
+      if (U_SUCCESS(status) && status != U_STRING_NOT_TERMINATED_WARNING &&
+          parsed == (int32_t)tag->v.str->len) {
+        scr_intl_canonicalize_language(parsed_icu, canonical, sizeof canonical);
+        resolved = scr_intl_segmenter_lookup(canonical, icu_out, size);
+      }
+    }
+    scr_dyn_release(tag);
+  }
+  if (!resolved) snprintf(icu_out, size, "%s", scr_intl_locale);
+  return scr_intl_segmenter_tag(icu_out, tag_out, size);
+}
+
+ScrDyn *scr_intl_segmenter_locales_new(ScrDyn *locales, ScrDyn *optionsValue) {
+  static const ScrDynHandleOps segmenter = {
+    .cls = "Segmenter",
+    .retain = scr_intl_segmenter_retain,
+    .release = scr_intl_segmenter_release,
+    .invoke = scr_intl_segmenter_invoke,
+    .get = scr_intl_segmenter_get,
+    .set = scr_intl_segmenter_set,
+  };
+  static const ScrDynHandleOps segments = {
+    .cls = "Segments",
+    .retain = scr_intl_segments_retain,
+    .release = scr_intl_segments_release,
+    .invoke = scr_intl_segments_invoke,
+    .get = scr_intl_segments_get,
+    .set = scr_intl_segmenter_set,
+    .iter_pack = scr_intl_segments_iter_pack,
+  };
+  scr_dyn_handle_install(SCR_DYNH_SEGMENTER_WORD, &segmenter);
+  scr_dyn_handle_install(SCR_DYNH_SEGMENTS_WORD, &segments);
+  if (!scr_intl_data()) {
+    scr_intl_no_data();
+    return NULL;
+  }
+  ScrDyn *list = scr_intl_locale_list(locales);
+  if (list == NULL) return NULL;
+  ScrIntlOptions options;
+  if (!scr_intl_options(optionsValue, "Intl.Segmenter", &options)) {
+    scr_dyn_release(list);
+    return NULL;
+  }
+  static const char *const MATCHERS[] = { "lookup", "best fit" };
+  if (scr_intl_choice_option(&options, "localeMatcher", MATCHERS, 2, 1) < 0) {
+    scr_dyn_release(list);
+    return NULL;
+  }
+  int granularity = scr_intl_choice_option(
+    &options, "granularity", SCR_INTL_GRANULARITIES, 3, 0);
+  if (granularity < 0) {
+    scr_dyn_release(list);
+    return NULL;
+  }
+  ScrIntlSegmenter *value = calloc(1, sizeof *value);
+  if (value == NULL) scr_trap("scriptc: out of memory\n");
+  value->rc = 1;
+  value->granularity = granularity;
+  if (!scr_intl_segmenter_locale(list, value->locale, value->tag, sizeof value->tag)) {
+    scr_intl_segmenter_release(value);
+    scr_dyn_release(list);
+    return NULL;
+  }
+  scr_dyn_release(list);
+  ScrDyn *boxed = scr_dyn_new_handle(value, SCR_DYNH_SEGMENTER_WORD);
+  scr_intl_segmenter_release(value);
+  return boxed;
 }
 
 /* ── Intl.NumberFormat ────────────────────────────────────────────────
@@ -2867,6 +3065,24 @@ static bool scr_intl_ascii_equal_fold(const char *a, size_t alen, const UChar *b
   return true;
 }
 
+/** Whether a timeZone identifier is one of the tzdata POSIX zone ids that
+ * Node formats with a localized GMT offset instead of a name, compared
+ * without regard to ASCII case when asked. */
+static bool scr_intl_posix_zone_id(const UChar *id, int32_t len, bool fold) {
+  static const char *const IDS[] = { "CST6CDT", "EST5EDT", "MST7MDT", "PST8PDT" };
+  for (size_t i = 0; i < 4; i++) {
+    size_t n = strlen(IDS[i]);
+    bool same = (size_t)len == n;
+    for (size_t k = 0; same && k < n; k++) {
+      UChar c = id[k];
+      if (fold && c < 0x80) c = (UChar)scr_intl_ascii_upper((char)c);
+      same = c == (UChar)IDS[i][k];
+    }
+    if (same) return true;
+  }
+  return false;
+}
+
 /** The ICU time zone for a timeZone option: a zone identifier ICU knows,
  * matched without regard to ASCII case (IANA names are case-insensitive),
  * with the UTC names as V8 folds them, or an offset ("+05:30", "-0800",
@@ -3014,11 +3230,16 @@ static ScrIntlDateTimeFormat *scr_intl_date_time_format_resolve(const ScrStr *lo
   /* The zone: the host's when the option is undefined. */
   UChar zone[64];
   int32_t zoneLen = -1;
+  bool offsetOnly = false;
   {
     ScrStr *text;
     int got = scr_intl_string_option(&options, "timeZone", NULL, 0, &text);
     if (got < 0) return NULL;
     if (got > 0) {
+      UChar optionId[64];
+      int32_t optionLen = text->len < 64 ? (int32_t)text->len : 63;
+      u_charsToUChars(text->data, optionId, optionLen);
+      offsetOnly = scr_intl_posix_zone_id(optionId, optionLen, true);
       if (!scr_intl_time_zone(text, zone, (int32_t)(sizeof zone / sizeof *zone), &zoneLen)) {
         ScrJsonBuf message;
         scr_jb_init(&message);
@@ -3029,6 +3250,13 @@ static ScrIntlDateTimeFormat *scr_intl_date_time_format_resolve(const ScrStr *lo
         return NULL;
       }
       scr_str_release(text);
+    } else {
+      UChar defaultZone[64];
+      UErrorCode zoneStatus = U_ZERO_ERROR;
+      int32_t defaultLen = ucal_getDefaultTimeZone(
+        defaultZone, (int32_t)(sizeof defaultZone / sizeof *defaultZone), &zoneStatus);
+      if (U_SUCCESS(zoneStatus) && defaultLen > 0)
+        offsetOnly = scr_intl_posix_zone_id(defaultZone, defaultLen, false);
     }
   }
 
@@ -3077,6 +3305,7 @@ static ScrIntlDateTimeFormat *scr_intl_date_time_format_resolve(const ScrStr *lo
   static const char *const MINUTE_LETTERS[] = { "mm", "m" };
   static const char *const SECOND_LETTERS[] = { "ss", "s" };
   static const char *const ZONE_LETTERS[] = { "zzzz", "z", "OOOO", "O", "vvvv", "v" };
+  static const char *const ZONE_OFFSET_LETTERS[] = { "OOOO", "O", "OOOO", "O", "OOOO", "O" };
   const ScrIntlDateComponent components[] = {
     { "weekday", WIDTHS, WEEKDAY_LETTERS, 3 },
     { "era", WIDTHS, ERA_LETTERS, 3 },
@@ -3087,7 +3316,7 @@ static ScrIntlDateTimeFormat *scr_intl_date_time_format_resolve(const ScrStr *lo
     { "hour", NUMERIC, HOUR_LETTERS[hc], 2 },
     { "minute", NUMERIC, MINUTE_LETTERS, 2 },
     { "second", NUMERIC, SECOND_LETTERS, 2 },
-    { "timeZoneName", ZONE_NAMES, ZONE_LETTERS, 6 },
+    { "timeZoneName", ZONE_NAMES, offsetOnly ? ZONE_OFFSET_LETTERS : ZONE_LETTERS, 6 },
   };
   char skeleton[96] = "";
   size_t skeletonLen = 0;

@@ -28,7 +28,7 @@ export const assertSignatures = defineLibFnSignatures({
    * assert.sameValue: Object.is over doubles (the deep-equal helpers'
    * number leaf; never throws). assert.match: (s, regex, negated, msg,
    * hasMsg) — a fresh exec from index 0. assert.throwsNone: (rejection,
-   * ename, hasEname, msg, hasMsg) — the "Missing expected
+   * ename, hasEname, expected, msg, hasMsg) — the "Missing expected
    * exception|rejection" throw of assert.throws/rejects whose callback
    * returned (fulfilled) normally, with Node's ` (${expected.name})`
    * detail when the expected class or shape carries a name.
@@ -102,7 +102,7 @@ export const assertSignatures = defineLibFnSignatures({
    * is the matcher string, or the string itself, throws
    * ERR_AMBIGUOUS_ARGUMENT; otherwise returns. */
   "assert.throwsAmbiguous": { argTypes: [DYN, STRING], result: VOID },
-  "assert.throwsNone": { argTypes: [BOOL, STRING, BOOL, STRING, BOOL], result: VOID },
+  "assert.throwsNone": { argTypes: [BOOL, STRING, BOOL, DYN, STRING, BOOL], result: VOID },
   "assert.throwsMismatch": {
     argTypes: [STRING, { kind: "object", className: "%Error" }, STRING, BOOL, BOOL],
     result: VOID,
@@ -125,6 +125,7 @@ export const assertSignatures = defineLibFnSignatures({
   "assert.messageValue": { argTypes: [DYN, BOOL], result: VOID },
   /** An assert method as a function value, by canonical name. */
   "assert.methodValue": { argTypes: [STRING], result: DYN },
+  "assert.rejectsValue": { argTypes: [], result: DYN },
   "assert.messageClear": { argTypes: [], result: VOID },
   "assert.looseResult": { argTypes: [BOOL, BOOL, STRING, STRING, STRING, BOOL], result: VOID },
   // The throws(fn, {shape}) accumulator: begin/slot calls never throw;

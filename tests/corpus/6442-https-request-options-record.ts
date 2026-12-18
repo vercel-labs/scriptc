@@ -14,7 +14,11 @@ const server = https.createServer(
     cert: readFileSync("tests/fixtures/server/certs/localhost.pem"),
     key: readFileSync("tests/fixtures/server/certs/localhost-key.pem"),
   },
-  (req, res) => res.end(`${req.method} ${req.url} host=${(req.headers.host ?? "").replace(/:\d+$/, ":<port>")}`),
+  (req, res) => {
+    const hostHeader = req.headers.host;
+    const host = (typeof hostHeader === "string" ? hostHeader : "").replace(/:\d+$/, ":<port>");
+    res.end(`${req.method} ${req.url} host=${host}`);
+  },
 );
 const unix = https.createServer(
   {

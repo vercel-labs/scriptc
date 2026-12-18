@@ -595,9 +595,16 @@ static void scr_post_warning(ScrStr *message /* moves in */) {
  * argument, the `transfer` member of an options object, and a Worker's
  * transferList option (whose refusals are a DataCloneError rather than the
  * message forms' TypeError). */
-enum { SCR_TRANSFER_POST, SCR_TRANSFER_OPTIONS, SCR_TRANSFER_WORKER };
+enum { SCR_TRANSFER_POST, SCR_TRANSFER_OPTIONS, SCR_TRANSFER_OPTIONS_VALUE, SCR_TRANSFER_WORKER };
 
 static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
+  if (scr_dyn_iterates_by_protocol(arg)) {
+    ScrDyn *items = scr_dyn_destructure_rest(arg, NULL);
+    if (!items) return NULL;
+    ScrDyn *result = scr_worker_transfer_list_form(items, form);
+    scr_dyn_release(items);
+    return result;
+  }
   ScrDyn *value = arg;
   ScrDyn *own = NULL;
   if (value->kind == SCR_DYN_TYPED_REF) {
@@ -614,13 +621,39 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
     scr_dyn_release(own);
     return NULL;
   }
-  if (value->kind == SCR_DYN_OBJ && form != SCR_TRANSFER_WORKER) {
-    ScrDyn *list = scr_dyn_obj_get(value, "transfer", 8);
-    ScrDyn *result =
-        list ? scr_worker_transfer_list_form(list, SCR_TRANSFER_OPTIONS) : NULL;
+  if (form != SCR_TRANSFER_WORKER && form != SCR_TRANSFER_OPTIONS_VALUE &&
+      (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_PROXY ||
+       value->kind == SCR_DYN_TYPED_REF)) {
+    ScrDyn *list = scr_dyn_option_read(value, "transfer", 8);
+    if (!list) {
+      scr_dyn_release(own);
+      return NULL;
+    }
+    ScrDyn *result = list->kind == SCR_DYN_UNDEF
+                       ? NULL : scr_worker_transfer_list_form(list, SCR_TRANSFER_OPTIONS_VALUE);
+    scr_dyn_release(list);
     scr_dyn_release(own);
     return result;
   }
+  if (value->kind != SCR_DYN_ARR) {
+    ScrDynKind kind = value->kind;
+    bool object_like = kind == SCR_DYN_OBJ || kind == SCR_DYN_HANDLE || kind == SCR_DYN_PROXY ||
+                       kind == SCR_DYN_TYPED_REF || kind == SCR_DYN_BYTES;
+    int iterable = object_like ? scr_dyn_iterable_kind(value) : 0;
+    if (iterable < 0) {
+      scr_dyn_release(own);
+      return NULL;
+    }
+    if (iterable > 0) {
+      ScrDyn *items = scr_dyn_destructure_rest(value, NULL);
+      scr_dyn_release(own);
+      if (!items) return NULL;
+      own = items;
+      value = items;
+    }
+  }
+  /* A Set is an iterable Node would walk and this build refuses by name;
+   * everything else is Node's "must be an iterable" TypeError. */
   if (value->kind == SCR_DYN_ARR) {
     if (value->v.arr.len == 0) {
       scr_dyn_release(own);
@@ -695,20 +728,12 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
     scr_dyn_release(own);
     return result;
   }
-  ScrDynKind kind = value->kind;
-  ScrDynHandleTag tag = kind == SCR_DYN_HANDLE ? value->v.handle.tag : (ScrDynHandleTag)0;
   scr_dyn_release(own);
   if (form == SCR_TRANSFER_WORKER) {
     scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
     return NULL;
   }
-  /* A Set is an iterable Node would walk and this build refuses by name;
-   * everything else is Node's "must be an iterable" TypeError. */
-  if (kind == SCR_DYN_HANDLE && tag == SCR_DYNH_SET) {
-    scr_worker_refusal("This postMessage transfer argument is not supported yet");
-    return NULL;
-  }
-  const char *message = form == SCR_TRANSFER_OPTIONS
+  const char *message = form == SCR_TRANSFER_OPTIONS || form == SCR_TRANSFER_OPTIONS_VALUE
                             ? "Optional options.transfer argument must be an iterable"
                             : "Optional transferList argument must be an iterable";
   scr_throw_error_msg_code(SCR_ERR_TYPE, message, strlen(message), "ERR_INVALID_ARG_TYPE");
@@ -1425,7 +1450,18 @@ static ScrDyn *scr_worker_limits_object(const double limits[4]) {
 
 /* worker[Symbol.asyncDispose] */
 static ScrDyn *scr_worker_symbol_get(void *ptr, const ScrDyn *key) {
-  (void)ptr;
+  ScrWorkerView *view = ptr;
+  const ScrDyn *tag_symbol = scr_dyn_to_string_tag_symbol();
+  if (tag_symbol && key->kind == SCR_DYN_SYMBOL &&
+      key->v.symbol.value == tag_symbol->v.symbol.value) {
+    if (view->port || view->channel) {
+      ScrStr *tag = scr_str_new("EventTarget", 11);
+      ScrDyn *value = scr_dyn_new_str(tag);
+      scr_str_release(tag);
+      return value;
+    }
+    return NULL;
+  }
   if (!scr_dyn_is_async_dispose_symbol(key)) return NULL;
   ScrClosure *closure = scr_closure_new((void *)&scr_worker_async_dispose_call, 0);
   return scr_dyn_new_func(closure, &scr_worker_async_dispose_call, 0, "()", "[Symbol.asyncDispose]");
@@ -2106,6 +2142,7 @@ static bool scr_worker_events_install(void) {
   static const ScrDynHandleOps port_ops = {
     .cls = "MessagePort", .retain = scr_worker_view_retain, .release = scr_worker_view_release,
     .invoke = scr_worker_view_invoke, .get = scr_worker_view_get, .set = scr_worker_view_set,
+    .symbol_get = scr_worker_symbol_get,
   };
   scr_dyn_handle_install(SCR_DYNH_WORKER, &worker_ops);
   scr_dyn_handle_install(SCR_DYNH_MESSAGE_PORT, &port_ops);
@@ -2314,6 +2351,7 @@ ScrDyn *scr_worker_broadcast_channel(ScrDyn *args) {
     static const ScrDynHandleOps broadcast_ops = {
       .cls = "BroadcastChannel", .retain = scr_worker_view_retain, .release = scr_worker_view_release,
       .invoke = scr_broadcast_invoke, .get = scr_broadcast_get, .set = scr_broadcast_set,
+      .symbol_get = scr_worker_symbol_get,
     };
     scr_dyn_handle_install(SCR_DYNH_BROADCAST_CHANNEL, &broadcast_ops);
   }
@@ -2535,11 +2573,6 @@ static ScrArr *scr_worker_arguments(ScrStr *filename, ScrDyn *argv) {
       scr_dyn_release(value);
       if (!text || scr_exc_pending()) {
         scr_str_release(text);
-        goto fail;
-      }
-      if (memchr(text->data, 0, text->len)) {
-        scr_str_release(text);
-        scr_worker_refusal("Worker argv strings containing null bytes are not supported yet");
         goto fail;
       }
       scr_arr_push_ref(arguments, text);
@@ -2767,36 +2800,27 @@ static void scr_worker_options_release(ScrWorkerOptions *read) {
  * read (one an argv entry's toString added, say) is never inspected, as in
  * Node. */
 static bool scr_worker_option_read(ScrDyn *options, const char *key, size_t key_len, ScrDyn **slot) {
-  size_t i = options->kind == SCR_DYN_OBJ ? scr_dyn_obj_index_of(options, key, key_len) : SIZE_MAX;
-  if (i == SIZE_MAX) {
+  if (options->kind == SCR_DYN_UNDEF) {
     *slot = scr_dyn_undefined();
     return true;
   }
-  ScrDynProp entry = scr_dyn_obj_prop_at(options, i);
-  if (entry.accessor) {
-    scr_worker_refusal("Worker option accessors are not supported yet");
-    return false;
-  }
-  *slot = scr_dyn_retain(entry.value);
+  ScrDyn *value = scr_dyn_obj_read(options, key, key_len);
+  if (!value) return false;
+  *slot = value;
   return true;
 }
 
 /* Refuses a Node Worker option the constructor does not implement: eval,
  * execArgv and trackUnmanagedFds. Every other property Node does not read is
  * ignored, as Node ignores it. Answers false with the refusal pending. */
-static bool scr_worker_options_supported(ScrDyn *options) {
-  if (options->kind != SCR_DYN_OBJ) return true;
-  static const struct {
-    const char *key;
-    size_t len;
-  } unsupported[] = {{"eval", 4}, {"execArgv", 8}, {"trackUnmanagedFds", 17}};
-  for (size_t i = 0; i < sizeof unsupported / sizeof unsupported[0]; i++) {
-    if (scr_dyn_obj_index_of(options, unsupported[i].key, unsupported[i].len) != SIZE_MAX) {
-      scr_worker_refusal("This Worker constructor option is not supported yet");
-      return false;
-    }
-  }
-  return true;
+static bool scr_worker_option_unsupported(ScrDyn *options, const char *key, size_t key_len) {
+  ScrDyn *value = NULL;
+  if (!scr_worker_option_read(options, key, key_len, &value)) return false;
+  bool present = value->kind != SCR_DYN_UNDEF;
+  scr_dyn_release(value);
+  if (!present) return true;
+  scr_worker_refusal("This Worker constructor option is not supported yet");
+  return false;
 }
 
 /* Publishes 'worker_threads' with the Worker the constructor returns, once the
@@ -2836,28 +2860,27 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
    * every exit releases the set. */
   ScrDyn *handle = NULL;
   ScrArr *arguments = NULL;
+  ScrStr *thread_name = NULL;
+  ScrContextEnv *environment = NULL;
+  bool share_environment = false;
   ScrWorkerOptions read = {0};
   if (options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_OBJ) {
     scr_dyn_arg_type_fail("options", "object", options);
     return NULL;
   }
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
   if (!scr_worker_option_read(options, "argv", 4, &read.argv)) goto done;
   arguments = scr_worker_arguments(filename, read.argv);
   if (!arguments) goto done;
-  if (!scr_worker_options_supported(options)) goto done;
-  if (!scr_worker_option_read(options, "env", 3, &read.env)) goto done;
-  ScrContextEnv *environment;
-  bool share_environment;
-  if (!scr_worker_env_option(read.env, &environment, &share_environment)) goto done;
-  /* Node: a truthy name must be a string, trimmed; otherwise WorkerThread */
-  if (!scr_worker_option_read(options, "name", 4, &read.name)) {
-    scr_context_env_release(environment);
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
+  if (!scr_worker_option_unsupported(options, "eval", 4)) goto done;
+  if (!scr_worker_option_read(options, "env", 3, &read.env) ||
+      !scr_worker_env_option(read.env, &environment, &share_environment))
     goto done;
-  }
-  ScrStr *thread_name;
+  /* Node: a truthy name must be a string, trimmed; otherwise WorkerThread */
+  if (!scr_worker_option_read(options, "name", 4, &read.name)) goto done;
   if (scr_dyn_truthy(read.name)) {
     if (read.name->kind != SCR_DYN_STR) {
-      scr_context_env_release(environment);
       scr_dyn_prop_type_fail("options.name", "of type string", read.name);
       goto done;
     }
@@ -2865,17 +2888,16 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   } else {
     thread_name = scr_str_new("WorkerThread", 12);
   }
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
   /* Node reads resourceLimits and parses it before it reads stdin, stdout,
    * stderr, transferList and workerData, so a limit getter's exception is the
    * one the constructor reports when a later option's getter throws too. */
   size_t stack_size = 0;
   double limits_out[4];
   if (!scr_worker_option_read(options, "resourceLimits", 14, &read.limits) ||
-      !scr_worker_limits(read.limits, &stack_size, limits_out)) {
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
+      !scr_worker_limits(read.limits, &stack_size, limits_out) ||
+      !scr_worker_option_unsupported(options, "trackUnmanagedFds", 17))
     goto done;
-  }
   /* An omitted or null env copies the creating thread's environment now,
    * after the limit getters ran, as Node copies it. */
   if (!environment && !share_environment) environment = scr_context_env_capture();
@@ -2883,11 +2905,8 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
       !scr_worker_option_read(options, "stdout", 6, &read.option_stdout) ||
       !scr_worker_option_read(options, "stderr", 6, &read.option_stderr) ||
       !scr_worker_option_read(options, "transferList", 12, &read.transfer_list) ||
-      !scr_worker_option_read(options, "workerData", 10, &read.data)) {
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
+      !scr_worker_option_read(options, "workerData", 10, &read.data))
     goto done;
-  }
   ScrDyn *data = read.data;
   ScrDyn *transfer_list = read.transfer_list;
   bool option_stdout = scr_dyn_truthy(read.option_stdout);
@@ -2897,26 +2916,18 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
    * the process's own output by the dispatcher, as Node pipes it. */
   capture |= 3;
   ScrDyn *transfer = scr_worker_transfer_list_form(transfer_list, SCR_TRANSFER_WORKER);
-  if (scr_exc_pending()) {
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
-    goto done;
-  }
+  if (scr_exc_pending()) goto done;
   bool environment_data;
   ScrMessage *wire = scr_worker_start_message(data, transfer, &environment_data);
   if (capture & 4) scr_worker_set_stdin_attach(scr_worker_stdin_attach);
   scr_dyn_release(transfer);
-  if (!wire) {
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
-    goto done;
-  }
+  if (!wire) goto done;
   /* The thread record owns the environment; a shared one is the retained
    * reference to the creating thread's environment. */
   ScrWorkerThread *thread = scr_worker_thread_start(sc_worker_entry, (uint32_t)root, wire, environment_data,
                                                     scr_worker_events, arguments, stack_size, limits_out,
                                                     thread_name, capture, environment, share_environment);
-  scr_str_release(thread_name);
+  environment = NULL;
   if (!thread) goto done;
   ScrWorkerView *view = scr_worker_view_new(false);
   view->thread = thread;
@@ -2933,6 +2944,8 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   handle = scr_dyn_new_handle(view, SCR_DYNH_WORKER);
   scr_worker_publish_thread(handle);
 done:
+  scr_context_env_release(environment);
+  scr_str_release(thread_name);
   scr_arr_release(arguments);
   scr_worker_options_release(&read);
   return handle;

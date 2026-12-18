@@ -1173,10 +1173,20 @@ function publicDetail(tier) {
     ) {
       return "Answers what the compiled binary itself provides: inspector, uv, cached_builtins and tls_ocsp are false because it links no V8 inspector, libuv, builtin code cache or OCSP request, typescript is false because it cannot load TypeScript at run time, and ipv6, tls, tls_alpn, tls_sni, require_module and debug keep their Node values.";
     }
+    if (source === "compiler-feature:perf_hooks.'resourcetimingbufferfull'")
+      return "Fires from the check phase once a resource entry overflows the buffer, to the addEventListener listeners and the onresourcetimingbufferfull attribute, and copies held entries in until the timeline fills; listeners run without `this` or an event target, removeEventListener and dispatchEvent are not lowered, and the drain stops on the first non-growing pass (avoiding Node v24.22.1's infinite spin while also truncating finite mid-drain clears).";
     if (source.startsWith("compiler-feature:http.")) {
       return tier.status === "supported"
         ? "Implemented by the node:http server lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http server subset.";
+    }
+    if (source === "compiler-feature:http2.http2session.state" && tier.status === "partial") {
+      return "Implemented for the documented node:http2 subset; its window fields do not reflect local resizing yet.";
+    }
+    if (source.startsWith("compiler-feature:http2.")) {
+      return tier.status === "supported"
+        ? "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node."
+        : "Implemented for the documented node:http2 subset.";
     }
     return "Implemented for the documented scriptc module-loader subset.";
   }

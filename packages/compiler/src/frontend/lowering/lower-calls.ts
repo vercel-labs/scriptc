@@ -327,7 +327,7 @@ import { narrowClassUnion, structuralReadType } from "./class-unions.js";
 import {
   httpClientFnBindingOf,
   httpClientFnRefOf,
-  lowerCompatReqStreamOptionalCall,
+  lowerCompatStreamOptionalCall,
   lowerHttpClientFnCall,
   lowerHttpClientFnRefCall,
   lowerNetConnectCall,
@@ -1386,8 +1386,8 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   if (helperReturn) return helperReturn;
   const processOptional = lowerer.lowerProcessOptionalMethodCall(expr);
   if (processOptional) return processOptional;
-  const reqStreamOptional = lowerCompatReqStreamOptionalCall(lowerer, expr);
-  if (reqStreamOptional) return reqStreamOptional;
+  const compatStreamOptional = lowerCompatStreamOptionalCall(lowerer, expr);
+  if (compatStreamOptional) return compatStreamOptional;
   // `t.unref?.()` on a Timeout handle — same story: the method always
   // exists, so the optional call is the call.
   if (expr.questionDotToken && ts.isPropertyAccessExpression(expr.expression)) {
@@ -4720,6 +4720,31 @@ function lowerObjectOwnCall(
     stmts.push({ kind: "varDecl", localId: local.id, init: receiver, loc });
     receiverRef = varRef(local.id, receiver.type, loc);
   }
+  /* The member must exist to be called: a null-prototype dictionary has no
+   * Object.prototype method, and an own non-callable member is no function
+   * (Node's TypeError names the access, before the key is read). */
+  if (methodAccess !== null && receiverRef.type.kind === "dyn") {
+    stmts.push({
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "dyn.requireOwnMethod",
+        args: [
+          receiverRef,
+          { kind: "strLit", value: method, type: STRING, loc },
+          {
+            kind: "strLit",
+            value: ts.getTextOfNode(methodAccess).replace(/\s+/g, ""),
+            type: STRING,
+            loc,
+          },
+        ],
+        type: VOID,
+        loc,
+      },
+      loc,
+    });
+  }
   // A typed handle in a program that adds properties to handles answers
   // from its own property table (scr_dyn_handle_props.c).
   const handleBox = boxedHandleReceiver(lowerer, receiverRef);
@@ -7683,6 +7708,7 @@ const DYN_DISPATCH_METHODS = new Set([
   "return",
   "writeContinue",
   "writeEarlyHints",
+  "writeInformation",
   "cork",
   "uncork",
   "addTrailers",

@@ -467,7 +467,13 @@ static void scr_promise_trace(void *o, ScrTraceVisit visit, void *ctx) {
       p->trace_fn) {
     visit(p->payload, ctx);
   }
-  for (size_t i = 0; i < p->ncbs; i++) visit(p->cbs[i].dst, ctx);
+  for (size_t i = 0; i < p->ncbs; i++) {
+    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
+      if (p->cbs[i].reaction->traced) visit(p->cbs[i].ctx, ctx);
+    } else {
+      visit(p->cbs[i].dst, ctx);
+    }
+  }
 }
 
 /* Teardown for the collector: release the payload only when the trace does
@@ -492,8 +498,9 @@ static void scr_promise_gcfree(void *o) {
    * is reachable only through them) — release like the untraced payload
    * above; the cb destinations stay untouched (trace visits them). */
   for (size_t i = 0; i < p->ncbs; i++) {
-    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) scr_promise_reaction_drop(&p->cbs[i]);
-    else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
+    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
+      if (!p->cbs[i].reaction->traced) scr_promise_reaction_drop(&p->cbs[i]);
+    } else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
   }
   scr_promise_free_side(p);
   if (p->cbs) free(p->cbs);
@@ -1112,6 +1119,12 @@ struct ScrFiber {
    * or its end), the AsyncLocalStorage slot of the execution that spawned
    * it; NULL afterwards (scr_als_prefix_end). */
   ScrAlsCtx **prefix_slot;
+#ifdef SCR_WASM_FIBER_STATE
+  /* The WebAssembly unit's record for Wasm this fiber runs (scr_wasm.c):
+   * its trap stack, externref keeps and stack limit. Created on the first
+   * entry into Wasm, released by scr_fiber_destroy. */
+  void *wasm_state;
+#endif
 #ifdef SCR_ASAN_FIBERS
   void *fake_stack;
   /* Live stackless async fibers (scr_async_spawn_stackless) form a list
@@ -1640,6 +1653,20 @@ ScrDyn *scr_als_peek(double id) {
 
 static SCR_TL ScrCtx scr_loop_ctx; /* the main stack (scheduler home) */
 static SCR_TL ScrFiber *scr_current = NULL;
+
+/* Makes `f` the current fiber and binds the state that follows it. Every
+ * change of scr_current goes through here, including the manual restores a
+ * spawner makes after a switch back (the switch targeted NULL, the main
+ * stack): the WebAssembly unit keeps each stack's trap entries, externref
+ * keeps and stack limit in a record of its own, created on that stack's
+ * first entry into Wasm. */
+static void scr_current_set(ScrFiber *f) {
+  scr_current = f;
+#ifdef SCR_WASM_FIBER_STATE
+  scr_wasm_fiber_enter(f != NULL ? &f->wasm_state : NULL);
+#endif
+}
+
 /* A finished fiber whose last switch went to the loop (scr_resume_fiber). */
 static SCR_TL ScrFiber *scr_loop_reap = NULL;
 static SCR_TL long scr_fibers_live = 0;
@@ -2253,14 +2280,25 @@ static SCR_TL bool scr_timer_warned_negative = false;
 static SCR_TL bool scr_timer_warned_nan = false;
 SCR_TL int scr_timer_mocked_apis = 0;
 
-static void scr_timer_warn_tick(ScrClosure *self) {
+/* process.emitWarning's string form on the next tick: the 'warning'
+ * listeners see it through the process-warning hook when that unit is
+ * linked, and the default report prints it otherwise. Shared with units
+ * that warn but need not link the dyn unit (the events unit's
+ * experimental-feature warnings). */
+static void scr_warning_string_tick(ScrClosure *self) {
   ScrStr *name = (ScrStr *)scr_box_get_ref(self->caps[0]);
   ScrStr *message = (ScrStr *)scr_box_get_ref(self->caps[1]);
+  /* Node's queued doEmitWarning emits the 'warning' event, so a
+   * process.emitWarning replacement installed after the warning was queued
+   * does not see it: the delivery below skips the replacement. */
+  scr_warning_queued_delivery = true;
   if (scr_warning_emit_hook) {
     char type[32];
     snprintf(type, sizeof type, "%.*s", (int)name->len, name->data);
     scr_warning_emit_hook(type, NULL, message);
-  } else {
+  } else if (!scr_env_no_warnings()) {
+    /* NODE_NO_WARNINGS=1 leaves out the default report, while the
+     * 'warning' listeners still run (Node's onWarning rule). */
     scr_stdout_settle();
     fflush(stdout);
     fprintf(stderr, "(node:%ld) %.*s: %.*s\n", (long)scr_process_pid(), (int)name->len, name->data,
@@ -2270,8 +2308,29 @@ static void scr_timer_warn_tick(ScrClosure *self) {
       fputs("(Use `node --trace-warnings ...` to show where the warning was created)\n", stderr);
     }
   }
+  scr_warning_queued_delivery = false;
   scr_str_release(name);
   scr_str_release(message);
+}
+
+/* Queues one process.emitWarning(message, { type }); `message` moves in. */
+/* Set by the warning-replacement unit (scr_async_dyn.c) when the program
+ * replaced process.emitWarning: a runtime warning then calls the program's
+ * own function synchronously, as Node's internals do, so a throw reaches the
+ * caller; the default emission stays on the next tick. */
+bool (*scr_warning_emit_sync_hook)(const char *type, ScrStr *message) = NULL;
+
+void scr_warning_emit_string_next_tick(const char *type, ScrStr *message) {
+  if (scr_warning_emit_sync_hook != NULL && scr_warning_emit_sync_hook(type, message)) {
+    scr_str_release(message);
+    return;
+  }
+  ScrClosure *tick = scr_closure_new((void *)&scr_warning_string_tick, 2);
+  tick->caps[0] = scr_box_new(SCR_BOX_STR);
+  scr_box_set_ref(tick->caps[0], scr_str_new(type, strlen(type)));
+  tick->caps[1] = scr_box_new(SCR_BOX_STR);
+  scr_box_set_ref(tick->caps[1], message);
+  scr_next_tick(tick);
 }
 
 double scr_timer_user_delay(double after, double kind) {
@@ -2302,12 +2361,7 @@ double scr_timer_user_delay(double after, double kind) {
   ScrStr *message = scr_str_concat(number, suffix);
   scr_str_release(number);
   scr_str_release(suffix);
-  ScrClosure *tick = scr_closure_new((void *)&scr_timer_warn_tick, 2);
-  tick->caps[0] = scr_box_new(SCR_BOX_STR);
-  scr_box_set_ref(tick->caps[0], scr_str_new(type, strlen(type)));
-  tick->caps[1] = scr_box_new(SCR_BOX_STR);
-  scr_box_set_ref(tick->caps[1], message);
-  scr_next_tick(tick);
+  scr_warning_emit_string_next_tick(type, message);
   return after;
 }
 
@@ -2981,7 +3035,7 @@ static void scr_switch(ScrCtx *from, ScrCtx *to, ScrFiber *to_fiber) {
     if (scr_node_stack_has(here)) scr_node_stack_low = here;
   }
 #endif
-  scr_current = to_fiber;
+  scr_current_set(to_fiber);
   scr_exc_swap_cell(to_fiber ? &to_fiber->exc : NULL);
   scr_als_active = to_fiber ? &to_fiber->als : &scr_als_main_slot;
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -3070,7 +3124,7 @@ void *scr_loop_nested_enter(void) {
   s->main_fake = scr_main_fake_stack;
   scr_main_fake_stack = NULL;
 #endif
-  scr_current = NULL;
+  scr_current_set(NULL);
   scr_exc_swap_cell(NULL);
   scr_als_active = &scr_als_main_slot;
   return s;
@@ -3082,7 +3136,7 @@ void scr_loop_nested_leave(void *save) {
 #ifdef SCR_ASAN_FIBERS
   scr_main_fake_stack = s->main_fake;
 #endif
-  scr_current = s->current;
+  scr_current_set(s->current);
   scr_exc_swap_cell(s->current ? &s->current->exc : NULL);
   scr_als_active = s->als;
   free(s);
@@ -3625,6 +3679,15 @@ int scr_promise_payload_kind(const ScrPromise *p) { return (int)p->payload_kind;
 bool scr_promise_is_rejected(const ScrPromise *p) { return p->state == SCR_PROM_REJECTED; }
 bool scr_promise_is_pending(const ScrPromise *p) { return p->state == SCR_PROM_PENDING; }
 bool scr_promise_payload_is_dyn(const ScrPromise *p) { return p->retain_fn == scr_dyn_retain_v; }
+
+/* Weak fallback for the gated dyn-promise unit (scr_async_dyn.c): always-linked
+ * callers such as fs.cp's promise filter resolve with a checked-dynamic value,
+ * and the unit's strong definition takes over whenever a program links it. */
+__attribute__((weak)) void scr_dyn_promise_resolve_with(ScrPromise *target, ScrDyn *value) {
+  scr_promise_fulfill_ref(target, scr_dyn_retain(value), scr_dyn_retain_v, scr_dyn_release_v,
+                          scr_dyn_trace_v);
+}
+
 double scr_promise_payload_num(const ScrPromise *p) { return p->f64; }
 bool scr_promise_payload_flag(const ScrPromise *p) { return p->b; }
 bool scr_promise_await_settled(ScrPromise *p) { return scr_await_settled(p); }
@@ -3795,6 +3858,12 @@ static void scr_fiber_destroy(ScrFiber *f) {
 #endif
   scr_als_ctx_release(f->als);
   if (f->region != NULL) atomic_load_explicit(&scr_region_fiber_hooks, memory_order_relaxed)->drop(f->region);
+#ifdef SCR_WASM_FIBER_STATE
+  /* The fiber can never run again: release the trap entries it kept and the
+   * references they held (an abandoned fiber's record goes with its stack
+   * and is never reached here). */
+  scr_wasm_fiber_state_free(f->wasm_state);
+#endif
 #if !defined(_WIN32) && !defined(__wasi__)
   scr_fiber_stack_free(f->stack, f->stack_size);
 #else
@@ -3844,12 +3913,12 @@ static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void 
   (void)awaiter;
   ScrFiber *spawner = scr_current;
   ScrAlsCtx **spawner_slot = scr_als_active;
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   entry(f, argpack); /* eager prefix; returns at suspend/final suspend */
   scr_als_prefix_end(f);
-  scr_current = spawner;
+  scr_current_set(spawner);
   scr_exc_swap_cell(spawner ? &spawner->exc : NULL);
   scr_als_active = spawner_slot;
   ScrPromise *result = scr_promise_retain(f->promise);
@@ -3887,7 +3956,7 @@ static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void 
    * too, or a fiber that eagerly spawned another keeps throwing/catching
    * against main's cell and completes with its own cell empty (a phantom
    * `undefined` rejection while the real payload leaks). */
-  scr_current = spawner;
+  scr_current_set(spawner);
   scr_exc_swap_cell(spawner ? &spawner->exc : NULL);
   scr_als_active = spawner_slot;
   if (awaited != NULL) {
@@ -3948,11 +4017,11 @@ static void scr_prefix_trampoline(void) {
   ScrFiber *f = scr_prefix_call.body;
   void (*entry)(ScrFiber *, void *) = scr_prefix_call.entry;
   void *argpack = scr_prefix_call.argpack;
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   entry(f, argpack);
-  scr_current = carrier;
+  scr_current_set(carrier);
   carrier->done = true; /* its stack is freed once the spawner is back */
   scr_switch(&carrier->ctx, carrier->return_to, NULL);
   /* unreachable */
@@ -4021,13 +4090,13 @@ static ScrFiber *scr_spawn_stackless_fiber(void (*entry)(ScrFiber *, void *), vo
   } else
 #endif
   {
-    scr_current = f;
+    scr_current_set(f);
     scr_exc_swap_cell(&f->exc);
     scr_als_active = &f->als;
     entry(f, argpack); /* the eager prefix: returns at a suspension or the end */
   }
   scr_als_prefix_end(f);
-  scr_current = spawner;
+  scr_current_set(spawner);
   scr_exc_swap_cell(spawner ? &spawner->exc : NULL);
   scr_als_active = spawner_slot;
   return f;
@@ -6581,7 +6650,7 @@ static void scr_resume_fiber(ScrFiber *f) {
   const ScrRgnFiberHooks *regions = atomic_load_explicit(&scr_region_fiber_hooks, memory_order_relaxed);
   void *region_before = regions != NULL ? regions->resume(f->region) : NULL;
 #ifdef __wasi__
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   if (f->coro != NULL) {
@@ -6593,18 +6662,18 @@ static void scr_resume_fiber(ScrFiber *f) {
     f->entry(f, f->argpack);
     scr_fiber_finish(f);
   }
-  scr_current = NULL;
+  scr_current_set(NULL);
   scr_exc_swap_cell(NULL);
   scr_als_active = &scr_als_main_slot;
   if (regions != NULL) regions->suspend(region_before);
 #else
   if (f->stackless) {
     /* A stackless async body continues on the loop's stack. */
-    scr_current = f;
+    scr_current_set(f);
     scr_exc_swap_cell(&f->exc);
     scr_als_active = &f->als;
     scr_coro_resume(f->coro);
-    scr_current = NULL;
+    scr_current_set(NULL);
     scr_exc_swap_cell(NULL);
     scr_als_active = &scr_als_main_slot;
     if (regions != NULL) regions->suspend(region_before);
@@ -9366,6 +9435,7 @@ void scr_gen_release(ScrGen *g) {
   }
 #endif
   scr_dyn_release(g->receiver);
+  scr_dyn_release(g->delegate_result);
   scr_gen_slot_reset(&g->out);
   scr_gen_slot_reset(&g->in);
   scr_gen_slot_reset(&g->ret);
@@ -9407,6 +9477,46 @@ ScrGen *scr_gen_of_fiber(ScrFiber *f) { return f->gen; }
 ScrDyn *scr_gen_receiver(void) {
   ScrDyn *receiver = scr_current && scr_current->gen ? scr_current->gen->receiver : NULL;
   return scr_dyn_retain(receiver != NULL ? receiver : scr_dyn_undefined());
+}
+
+/* The generator whose body is running on this stack, or NULL outside one. */
+static ScrGen *scr_gen_running(void) { return scr_current != NULL ? scr_current->gen : NULL; }
+
+/* A `yield*` body parks the delegate's own IteratorResult object just before
+ * the suspension that answers with it: the consumer's next(v), return(v) or
+ * throw(e) answers with THAT object (15.5.5), so its identity and any extra
+ * properties survive as they do in Node. The body keeps its own reference to
+ * the step, hence the retain in. */
+void scr_gen_park_delegate_result(ScrDyn *v) {
+  ScrGen *g = scr_gen_running();
+  if (g == NULL || v == NULL) return;
+  scr_dyn_release(g->delegate_result);
+  g->delegate_result = scr_dyn_retain(v);
+}
+
+ScrDyn *scr_gen_take_delegate_result(ScrGen *g) {
+  ScrDyn *v = g->delegate_result;
+  g->delegate_result = NULL;
+  return v;
+}
+
+ScrDyn *scr_gen_delegate_result_or(ScrDyn *parked, ScrDyn *fallback) {
+  if (parked != NULL) {
+    scr_dyn_release(fallback);
+    return parked;
+  }
+  return fallback;
+}
+
+/* A new step starts: the object the previous suspension parked answered the
+ * resume it belonged to (a typed consumer never reads one, so it may still
+ * be parked here). Keeping it would let a later ordinary yield answer with a
+ * stale delegate step. */
+static void scr_gen_clear_delegate_result(ScrGen *g) {
+  ScrDyn *v = g->delegate_result;
+  if (v == NULL) return;
+  g->delegate_result = NULL;
+  scr_dyn_release(v);
 }
 
 /* Slot setters (release the previous occupant; payloads MOVE in). */
@@ -9744,6 +9854,7 @@ static __attribute__((noinline)) void scr_async_gen_step_end(ScrFiber *f) { scr_
 __attribute__((always_inline)) static inline void scr_gen_coro_hop(ScrGen *g, bool retain,
                                                                   bool sync) {
   ScrFiber *f = g->fiber;
+  scr_gen_clear_delegate_result(g);
   if (retain) scr_gen_retain(g);
   /* A synchronous generator has no AsyncLocalStorage context of its own:
    * its step runs in the resumer's slot, as Node runs it in the execution
@@ -9754,7 +9865,7 @@ __attribute__((always_inline)) static inline void scr_gen_coro_hop(ScrGen *g, bo
   g->state = SCR_GEN_RUNNING;
   f->resumer = scr_current;
   ScrAlsCtx **resumer_slot = scr_als_active;
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   if (g->is_async) scr_als_active = &f->als;
   if (f->coro == NULL) f->entry(f, f->argpack);
@@ -9763,7 +9874,7 @@ __attribute__((always_inline)) static inline void scr_gen_coro_hop(ScrGen *g, bo
    * the parked resumer changed while the body ran. */
   f = g->fiber;
   ScrFiber *me = f->resumer;
-  scr_current = me;
+  scr_current_set(me);
   scr_exc_swap_cell(me != NULL ? &me->exc : NULL);
   scr_als_active = resumer_slot;
   if (g->is_async) scr_async_gen_step_end(f);
@@ -9799,6 +9910,7 @@ static void scr_gen_coro_in(ScrGen *g) {
  * releases the consumer's last reference cannot free it mid-run. */
 static void scr_gen_switch_in(ScrGen *g) {
   ScrFiber *f = g->fiber;
+  scr_gen_clear_delegate_result(g);
 #ifndef __wasi__
   if (f->stackless) {
     scr_gen_coro_in(g);
@@ -9821,12 +9933,12 @@ static void scr_gen_switch_in(ScrGen *g) {
   ScrFiber *me = scr_current;
   ScrAlsCtx **resumer_slot = scr_als_active;
 #ifdef __wasi__
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   if (f->coro == NULL) f->entry(f, f->argpack);
   else scr_wasi_coro_resume(f->coro);
-  scr_current = me;
+  scr_current_set(me);
   scr_exc_swap_cell(me != NULL ? &me->exc : NULL);
   scr_als_active = resumer_slot;
 #else
@@ -9834,7 +9946,7 @@ static void scr_gen_switch_in(ScrGen *g) {
   /* Back on the consumer: restore identity, the consumer's cell and its
    * AsyncLocalStorage slot (the yield/finish switch targeted NULL — main's
    * cell and slot). */
-  scr_current = me;
+  scr_current_set(me);
   scr_exc_swap_cell(me != NULL ? &me->exc : NULL);
   scr_als_active = resumer_slot;
 #endif

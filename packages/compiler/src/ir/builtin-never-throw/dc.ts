@@ -17,5 +17,7 @@ export const dcNeverThrow: readonly IrLibFn[] = [
   // hasSubscribers conjunction.
   "dc.tcChannel",
   "dc.tcHasSubscribers",
+  "dc.chanBindStoreDyn",
+  "dc.chanUnbindStoreDyn",
   "dc.chanHasSubscribers",
 ];

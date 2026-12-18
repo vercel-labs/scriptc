@@ -15,6 +15,9 @@
 typedef struct ScrFsCp ScrFsCp;
 ScrFsCp *scr_fs_cp_begin(const ScrDyn *src, const ScrDyn *dest, const ScrDyn *options);
 void scr_fs_cp_run(ScrFsCp *job, bool promise_form);
+/* One fs.cp(…, callback) walk on its own fiber, so it can await a pending
+ * `filter` promise; the callback fires with the walk's outcome. */
+void scr_fs_cp_cb(ScrFsCp *job, const ScrDyn *callback);
 void scr_fs_cp_free(ScrFsCp *job); /* NULL-tolerant */
 void scr_fs_cp_sync(const ScrDyn *src, const ScrDyn *dest, const ScrDyn *options);
 ScrPromise *scr_fsp_cp(const ScrDyn *src, const ScrDyn *dest, const ScrDyn *options);

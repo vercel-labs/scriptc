@@ -129,7 +129,10 @@ export const httpSignatures = defineLibFnSignatures({
   "http.reqSetHeaderName": { argTypes: [HTTPREQ_T, STRING, DYN], result: VOID },
   "http.reqHasHeadersOverride": { argTypes: [HTTPREQ_T], result: BOOL },
   "http.reqHeadersOverride": { argTypes: [HTTPREQ_T], result: DYN },
+  "http.reqHeadersView": { argTypes: [HTTPREQ_T], result: DYN },
   "http.reqHeader": { argTypes: [HTTPREQ_T, STRING], result: VOID },
+  "http.reqHeaderValue": { argTypes: [HTTPREQ_T, STRING], result: DYN },
+  "http.reqHeaderListValue": { argTypes: [HTTPREQ_T, STRING], result: DYN },
   "http.reqTrailer": { argTypes: [HTTPREQ_T, STRING], result: VOID },
   "http.reqHeaderValues": { argTypes: [HTTPREQ_T, STRING], result: VOID },
   "http.reqTrailerValues": { argTypes: [HTTPREQ_T, STRING], result: VOID },
@@ -289,6 +292,8 @@ export const httpSignatures = defineLibFnSignatures({
   // checked in the special libCall cases in validate.ts.
   "http.reqH2Stream": { argTypes: [HTTPREQ_T], result: VOID },
   "http.reqH2StreamOrThrow": { argTypes: [HTTPREQ_T, STRING], result: HTTP2STREAM_T },
+  "http.resH2Stream": { argTypes: [HTTPRES_T], result: VOID },
+  "http.resH2StreamOrThrow": { argTypes: [HTTPRES_T, STRING], result: HTTP2STREAM_T },
   /** req.pipe(dest) — the IncomingMessage body streaming into a
    * ServerResponse (the proxy's response leg), a ClientRequest (the
    * request-body forward), or a raw socket (the upgrade-rejection leg);

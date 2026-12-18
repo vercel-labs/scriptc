@@ -30,7 +30,7 @@ compat-absent-node-apis.ts:22:12 - error SC0001: No overload matches this call.
      |            ^~~~~~~~~~~~~~~
   23 | process.execve("/bin/true", []);
 
-compat-absent-node-apis.ts:23:9 - error SC0001: Property 'execve' does not exist on type '{ getBuiltinModule(id: string): unknown; hrtime: { (time?: [number, number] | undefined): [number, number]; bigint(): bigint; }; argv: string[]; platform: string; readonly arch: string; readonly versions: ProcessVersions; ... 72 more ...; disconnect(): void; }'.
+compat-absent-node-apis.ts:23:9 - error SC0001: Property 'execve' does not exist on type '{ getBuiltinModule(id: string): unknown; hrtime: { (time?: [number, number] | undefined): [number, number]; bigint(): bigint; }; argv: string[]; platform: string; readonly arch: string; readonly versions: ProcessVersions; ... 73 more ...; disconnect(): void; }'.
 
   22 | process.on("workerMessage", () => {});
   23 | process.execve("/bin/true", []);

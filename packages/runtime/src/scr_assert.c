@@ -131,8 +131,6 @@ ScrStr *scr_assert_inspect_str(const ScrStr *s) {
   return ab_take(&b);
 }
 
-/* ── the AssertionError throw ─────────────────────────────────────────── */
-
 /* ── the AssertionError properties ─────────────────────────────────────
  * Every AssertionError carries generatedMessage, code, actual, expected,
  * operator and diff, in that key order. A failure path records actual,
@@ -277,6 +275,67 @@ void scr_assert_message_clear(void) {
   g_message_value = NULL;
 }
 
+/** One failure's message: the caller's string, or the value a stored call
+ * registered. A call carries it rather than reading the thread-local again,
+ * so a nested assertion a predicate or getter runs cannot clear it; the
+ * value is borrowed unless the carrier came from scr_assert_message_carry. */
+typedef struct {
+  ScrStr *text;
+  bool has;
+  ScrDyn *value;
+} ScrAssertMsg;
+
+/** Whether `text` is the registered-value sentinel. */
+static bool scr_assert_message_sentinel(const ScrStr *text) {
+  static const char sentinel[] = SCR_ASSERT_VALUE_MESSAGE;
+  const size_t n = sizeof sentinel - 1;
+  return text->len >= n && memcmp(text->data, sentinel, n) == 0;
+}
+
+/** The message a compiled call carries: a plain string as it is, or the
+ * value the call registered, detached from the thread-local so user code
+ * cannot reach it. The caller owns the value it hands back. */
+static ScrAssertMsg scr_assert_message_carry(ScrStr *text, bool has) {
+  ScrAssertMsg message = {text, has && text->len > 0, NULL};
+  if (has && g_message_value != NULL && scr_assert_message_sentinel(text)) {
+    message.value = g_message_value;
+    g_message_value = NULL;
+    g_message_error = false;
+    message.text = NULL;
+    message.has = message.value != NULL && scr_dyn_truthy(message.value);
+  }
+  return message;
+}
+
+/** The text a carried message stands for on an AssertionError: Node's
+ * String(message). +1, or NULL with the conversion's exception pending. */
+static ScrStr *scr_assert_msg_string(const ScrAssertMsg *message) {
+  if (message->value != NULL) return scr_dyn_string_constructor(message->value);
+  return message->text != NULL ? scr_str_retain(message->text) : scr_str_new("", 0);
+}
+
+/** The text Node interpolates a carried message into a template literal
+ * with: an implicit ToString, which refuses a symbol. +1, or NULL. */
+static ScrStr *scr_assert_msg_interpolated(const ScrAssertMsg *message) {
+  if (message->value != NULL) return scr_dyn_string_coerce_js(message->value);
+  return message->text != NULL ? scr_str_retain(message->text) : scr_str_new("", 0);
+}
+
+/** Whether a message value is an Error instance: Node's innerFail throws it
+ * instead of building an AssertionError. */
+static bool scr_av_message_is_error(const ScrDyn *value) {
+  return scr_dyn_ref_is_error(value) ||
+         (value->kind == SCR_DYN_OBJ && scr_dyn_obj_get(value, "%error", 6) != NULL);
+}
+
+/* The operators whose custom message createErrDiff interpolates into its
+ * header (Node's kMethodsWithCustomMessageDiff): an implicit ToString that
+ * refuses a symbol, where the AssertionError constructor calls String(). */
+static bool scr_assert_diff_message_operator(const char *op) {
+  return op != NULL && (strcmp(op, "strictEqual") == 0 || strcmp(op, "deepStrictEqual") == 0 ||
+                        strcmp(op, "partialDeepStrictEqual") == 0);
+}
+
 /* Throws an AssertionError with `message` (ownership MOVES in) and the
  * frame's actual, expected and operator (which move with it). `generated`
  * says whether the message is Node's generated one. The exception is
@@ -296,7 +355,8 @@ static void scr_assert_fail_frame(ScrStr *message, bool generated, bool generate
       scr_dyn_throw(value);
       return;
     }
-    ScrStr *text = scr_dyn_string_coerce_js(value);
+    ScrStr *text = scr_assert_diff_message_operator(frame->op) ? scr_dyn_string_coerce_js(value)
+                                                              : scr_dyn_string_constructor(value);
     /* AssertionError sets generatedMessage to !message; assert.ok overrides
      * it with its own message == null test, so only the former derives the
      * flag from the value's truthiness. */
@@ -3422,6 +3482,18 @@ void scr_assert_eq_dyn(ScrDyn *a, ScrDyn *b, bool negated, bool deep,
 static ScrStr *scr_assert_generic_message(const ScrDyn *actual, const ScrDyn *expected,
                                           const ScrDyn *op, bool full);
 
+/* strictEqual / notStrictEqual whose verdict the nullable union already
+ * answered by its tag and payload identity, failing: the operands cross
+ * into the checked-dynamic tree here only, to render Node's message.
+ * Borrows everything. */
+void scr_assert_ref_result(ScrDyn *a, ScrDyn *b, bool negated, ScrStr *msg, bool has_msg) {
+  scr_assert_record(scr_dyn_retain(a), scr_dyn_retain(b), scr_assert_eq_operator(negated, false));
+  ScrAssertFrame frame;
+  scr_assert_frame_take(&frame);
+  if (negated) scr_assert_dyn_neq_fail(a, false, msg, has_msg, &frame);
+  else scr_assert_dyn_eq_fail(a, b, false, msg, has_msg, &frame);
+}
+
 /* deepEqual / notDeepEqual's failure: a custom message stands alone
  * (generatedMessage is !message, so an empty one counts as generated);
  * the generated one is Node's loose banner over the recorded values. */
@@ -3557,55 +3629,79 @@ failed:
  * A validation object without keys throws ERR_INVALID_ARG_VALUE, and a
  * primitive caught value fails with the deep-equal message over the two
  * values. The AssertionError's actual and expected are the caught value
- * and the expected object, and its operator names the assert function. */
-void scr_assert_expects_err_dyn(ScrDyn *actual, ScrDyn *expected, ScrStr *msg, bool has_msg,
-                                bool rejection) {
+ * and the expected object, and its operator names the assert function.
+ * The message is acted on only once the matcher fails: Node rethrows an
+ * Error message from innerFail, after compareExceptionKey has run. */
+static void scr_av_expects_err_fail(ScrDyn *actual, ScrDyn *expected, const ScrAssertMsg *message,
+                                   bool rejection) {
   const char *op = rejection ? "rejects" : "throws";
-  if (expected->kind != SCR_DYN_OBJ) {
-    scr_assert_eq_dyn(actual, expected, false, true, msg, has_msg);
+  bool matcher = scr_dyn_is_object(expected);
+  if (!matcher) {
+    if (message->value != NULL) {
+      scr_assert_message_value(message->value, scr_av_message_is_error(message->value));
+      ScrStr *sentinel = scr_str_new(SCR_ASSERT_VALUE_MESSAGE, sizeof SCR_ASSERT_VALUE_MESSAGE - 1);
+      scr_assert_eq_dyn(actual, expected, false, true, sentinel, true);
+      scr_str_release(sentinel);
+      return;
+    }
+    scr_assert_eq_dyn(actual, expected, false, true, message->text, message->has);
     return;
   }
   if (actual->kind == SCR_DYN_NULL || !scr_dyn_is_object(actual)) {
-    /* A primitive caught value fails outright: Node's deep-equal
-     * AssertionError over the two values, named for the assert function. */
+    ScrStr *text = NULL;
+    if (message->has) {
+      text = scr_assert_msg_string(message);
+      if (text == NULL) return;
+    }
     scr_assert_record(scr_dyn_retain(actual), scr_dyn_retain(expected), op);
-    if (has_msg && msg->len > 0) {
-      scr_assert_fail(scr_str_retain(msg), false);
+    ScrStr *empty = scr_str_new("", 0);
+    ScrStr *diff = scr_assert_dyn_diff_message(actual, expected, true, NULL, empty, false,
+                                               scr_assert_diff_full());
+    scr_str_release(empty);
+    if (text == NULL) {
+      scr_assert_fail(diff, true);
       return;
     }
-    scr_assert_fail(scr_assert_dyn_diff_message(actual, expected, true, NULL, msg, has_msg, scr_assert_diff_full()),
-                    true);
+    const char *newline = diff->len > 0 ? memchr(diff->data, '\n', diff->len) : NULL;
+    ScrStr *tail = newline != NULL ? scr_str_new(newline, diff->len - (size_t)(newline - diff->data))
+                                   : scr_str_new("", 0);
+    scr_str_release(diff);
+    ScrStr *shown = scr_str_concat(text, tail);
+    scr_str_release(tail);
+    scr_str_release(text);
+    scr_assert_fail(shown, false);
     return;
   }
-  bool is_error = scr_dyn_obj_get(expected, "%error", 6) != NULL;
-  size_t total = scr_dyn_obj_count(expected);
-  /* ObjectKeys(expected) is the enumerable own keys; an Error instance adds
-   * `name` and `message` on top (they are own non-enumerable properties, or
-   * inherited from the prototype, in an error's encoding). `stack` and the
-   * %error marker are never compared. */
+  bool array_matcher = expected->kind == SCR_DYN_ARR;
+  const ScrDyn *error_probe =
+      expected->kind == SCR_DYN_PROXY ? expected->v.proxy.target : expected;
+  bool is_error = !array_matcher && scr_dyn_obj_get(error_probe, "%error", 6) != NULL;
+  ScrDyn *key_values = scr_dyn_obj_keys(expected);
+  if (key_values == NULL) return;
+  size_t total = key_values->v.arr.len;
   size_t cap = total + (is_error ? 2 : 0);
   ScrStr **keys = cap > 0 ? malloc(cap * sizeof *keys) : NULL;
-  if (cap > 0 && keys == NULL) scr_trap("scriptc: out of memory\n");
-  size_t count = 0;
-  for (size_t i = 0; i < total; i++) {
-    ScrDynProp e = scr_dyn_obj_prop_at(expected, i);
-    if (e.key_len == 6 && memcmp(e.key, "%error", 6) == 0) continue;
-    if (!e.enumerable) continue;
-    keys[count++] = scr_str_new(e.key, e.key_len);
+  if (cap > 0 && keys == NULL) {
+    scr_dyn_release(key_values);
+    scr_trap("scriptc: out of memory\n");
   }
+  size_t count = 0;
+  for (size_t i = 0; i < total; i++) keys[count++] = scr_str_retain(key_values->v.arr.items[i]->v.str);
+  scr_dyn_release(key_values);
   if (is_error) {
     keys[count++] = scr_str_new("name", 4);
     keys[count++] = scr_str_new("message", 7);
   }
   if (count == 0 && !is_error) {
     free(keys);
-    if (total == 0) {
-      /* Node's inspect of the object it rejects */
-      static const char text[] = "The argument 'error' may not be an empty object. Received {}";
-      scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_ARG_VALUE");
-    } else {
-      scr_dyn_arg_value_fail("error", "may not be an empty object", expected);
-    }
+    ScrAssertBuf b = {0};
+    ab_cstr(&b, "The argument 'error' may not be an empty object. Received ");
+    ScrStr *shown = scr_assert_cf_inspect(expected);
+    ab_str(&b, shown);
+    scr_str_release(shown);
+    ScrStr *text = ab_take(&b);
+    scr_throw_error_msg_code(SCR_ERR_TYPE, text->data, text->len, "ERR_INVALID_ARG_VALUE");
+    scr_str_release(text);
     return;
   }
   bool failed = false;
@@ -3633,13 +3729,17 @@ void scr_assert_expects_err_dyn(ScrDyn *actual, ScrDyn *expected, ScrStr *msg, b
     free(keys);
     return;
   }
-  /* Node attaches the caught value and the expected object themselves,
-   * and names the assert function as the operator. */
-  if (has_msg && msg->len > 0) {
+  if (message->has) {
     for (size_t i = 0; i < count; i++) scr_str_release(keys[i]);
     free(keys);
+    if (message->value != NULL && scr_av_message_is_error(message->value)) {
+      scr_dyn_throw(scr_dyn_retain(message->value));
+      return;
+    }
+    ScrStr *text = scr_assert_msg_string(message);
+    if (text == NULL) return;
     scr_assert_record(scr_dyn_retain(actual), scr_dyn_retain(expected), op);
-    scr_assert_fail(scr_str_retain(msg), false);
+    scr_assert_fail(text, false);
     return;
   }
   ScrDyn *have = scr_assert_comparison(actual, keys, count, NULL);
@@ -3652,11 +3752,21 @@ void scr_assert_expects_err_dyn(ScrDyn *actual, ScrDyn *expected, ScrStr *msg, b
   }
   scr_assert_record(scr_dyn_retain(actual), scr_dyn_retain(expected), op);
   scr_assert_comparison_labels = true;
-  ScrStr *text = scr_assert_dyn_diff_message(have, want, true, NULL, msg, has_msg, scr_assert_diff_full());
+  ScrStr *text = scr_assert_dyn_diff_message(have, want, true, NULL, NULL, false,
+                                             scr_assert_diff_full());
   scr_assert_comparison_labels = false;
   scr_dyn_release(have);
   scr_dyn_release(want);
   scr_assert_fail(text, true);
+}
+
+/* The compiler's object-matcher call: the message it registered arrives as
+ * the thread-local value behind the sentinel string. */
+void scr_assert_expects_err_dyn(ScrDyn *actual, ScrDyn *expected, ScrStr *msg, bool has_msg,
+                                bool rejection) {
+  ScrAssertMsg message = scr_assert_message_carry(msg, has_msg);
+  scr_av_expects_err_fail(actual, expected, &message, rejection);
+  scr_dyn_release(message.value);
 }
 
 /* Throws ERR_AMBIGUOUS_ARGUMENT (a TypeError) with `text`; ownership of
@@ -3718,9 +3828,11 @@ void scr_assert_throws_ambiguous(ScrDyn *actual, ScrStr *message) {
 /* assert.throws(fn) that did NOT throw / assert.rejects whose promise
  * fulfilled: "Missing expected exception|rejection" with Node's details —
  * ` (${expected.name})` when the expected class or shape carries a name,
- * then `: message` or `.` (expectsError's NO_EXCEPTION_SENTINEL arm). */
-void scr_assert_throws_none(bool rejection, ScrStr *ename, bool has_ename,
-                            ScrStr *msg, bool has_msg) {
+ * then `: message` or `.` (expectsError's NO_EXCEPTION_SENTINEL arm). Node
+ * reads the name before it coerces the message, so a throwing `toString`
+ * loses to a throwing name getter; the record happens once both are read. */
+static ScrStr *scr_assert_missing_text(bool rejection, const ScrStr *ename, bool has_ename,
+                                       const ScrStr *text, bool shown) {
   ScrAssertBuf b = {0};
   ab_cstr(&b, rejection ? "Missing expected rejection" : "Missing expected exception");
   if (has_ename) {
@@ -3728,15 +3840,31 @@ void scr_assert_throws_none(bool rejection, ScrStr *ename, bool has_ename,
     ab_str(&b, ename);
     ab_char(&b, ')');
   }
-  if (has_msg && msg->len > 0) {
+  if (shown) {
     ab_cstr(&b, ": ");
-    ab_str(&b, msg);
+    ab_str(&b, text);
   } else {
     ab_cstr(&b, ".");
   }
-  /* Node marks the missing-exception message as not generated. */
-  scr_assert_record(NULL, NULL, rejection ? "rejects" : "throws");
-  scr_assert_fail(ab_take(&b), false);
+  return ab_take(&b);
+}
+
+/* The compiler's missing-exception call: its message string, or the value it
+ * registered behind the sentinel. */
+void scr_assert_throws_none(bool rejection, ScrStr *ename, bool has_ename, ScrDyn *expected,
+                            ScrStr *msg, bool has_msg) {
+  ScrAssertMsg message = scr_assert_message_carry(msg, has_msg);
+  ScrStr *text = message.has ? scr_assert_msg_interpolated(&message) : NULL;
+  if (message.has && text == NULL) {
+    scr_dyn_release(message.value);
+    return;
+  }
+  ScrStr *built = scr_assert_missing_text(rejection, ename, has_ename, text, message.has);
+  if (text != NULL) scr_str_release(text);
+  scr_dyn_release(message.value);
+  scr_assert_record(NULL, expected ? scr_dyn_retain(expected) : NULL,
+                    rejection ? "rejects" : "throws");
+  scr_assert_fail(built, false);
 }
 
 /* assert.throws(fn, ErrorClass) where the thrown Error is NOT an instance
@@ -4022,14 +4150,13 @@ bool scr_assert_no_error_predicate(ScrDyn *predicate, ScrDyn *actual) {
   return matched;
 }
 
-/* assert.throws/rejects with a validation function (expectedException's
- * function branch, after its instanceof check): the function runs with a
- * fresh object as `this` and the caught value, and any result but true
- * fails, with Node's generated message unless the call passed one. The
- * caught value and the function are the AssertionError's actual and
- * expected. Borrows all. */
-void scr_assert_throws_validate(ScrDyn *actual, ScrDyn *validate, ScrStr *op, ScrStr *msg,
-                                bool has_msg) {
+/* A validation function that returned anything but true: the function runs
+ * with a fresh object as `this` and the caught value, and Node builds the
+ * AssertionError itself, so a message that is an Error is String()'d rather
+ * than rethrown. The caught value and the function are the error's actual
+ * and expected. Borrows all. */
+static void scr_av_validate_fail(ScrDyn *actual, ScrDyn *validate, const ScrStr *op,
+                                 const ScrAssertMsg *message) {
   ScrDyn *receiver = scr_dyn_new_obj();
   scr_dyn_this_push_dyn(receiver);
   ScrDyn *result = scr_dyn_call(validate, &actual, 1, "expected");
@@ -4040,10 +4167,14 @@ void scr_assert_throws_validate(ScrDyn *actual, ScrDyn *validate, ScrStr *op, Sc
     scr_dyn_release(result);
     return;
   }
-  ScrStr *message;
-  bool generated = !(has_msg && msg->len > 0);
+  ScrStr *text;
+  bool generated = !message->has;
   if (!generated) {
-    message = scr_str_retain(msg);
+    text = scr_assert_msg_string(message);
+    if (text == NULL) {
+      scr_dyn_release(result);
+      return;
+    }
   } else {
     ScrAssertBuf b = {0};
     ab_cstr(&b, "The ");
@@ -4059,21 +4190,30 @@ void scr_assert_throws_validate(ScrDyn *actual, ScrDyn *validate, ScrStr *op, Sc
     ab_bytes(&b, shown->data, shown->len);
     scr_str_release(shown);
     if (scr_dyn_ref_is_error(actual)) {
-      ScrStr *text = scr_dyn_string_coerce_js(actual);
-      if (!text) {
+      ScrStr *caught = scr_dyn_string_coerce_js(actual);
+      if (!caught) {
         scr_dyn_release(result);
         scr_str_release(ab_take(&b));
         return;
       }
       ab_cstr(&b, "\n\nCaught error:\n\n");
-      ab_bytes(&b, text->data, text->len);
-      scr_str_release(text);
+      ab_bytes(&b, caught->data, caught->len);
+      scr_str_release(caught);
     }
-    message = ab_take(&b);
+    text = ab_take(&b);
   }
   scr_dyn_release(result);
-  scr_assert_record_dyn(actual, validate, op);
-  scr_assert_fail(message, generated);
+  scr_assert_record_dyn(actual, validate, (ScrStr *)op);
+  scr_assert_fail(text, generated);
+}
+
+/* The compiler's validation-function call: the message it registered arrives
+ * as the thread-local value behind the sentinel string. */
+void scr_assert_throws_validate(ScrDyn *actual, ScrDyn *validate, ScrStr *op, ScrStr *msg,
+                                bool has_msg) {
+  ScrAssertMsg message = scr_assert_message_carry(msg, has_msg);
+  scr_av_validate_fail(actual, validate, op, &message);
+  scr_dyn_release(message.value);
 }
 
 /* ── assert.ifError ───────────────────────────────────────────────────
@@ -4391,7 +4531,8 @@ ScrError *scr_assert_error_new(ScrDyn *options) {
  * a string, an Error (thrown when the assertion fails), or another value
  * (String(value)). The value is registered as scr_assert_fail reads it; the
  * caller clears it after the assertion. +1 into *msg. */
-static void scr_av_message(ScrDyn *const *args, size_t argc, size_t i, ScrStr **msg, bool *has) {
+static void scr_assert_message_arg(ScrDyn *const *args, size_t argc, size_t i, ScrStr **msg,
+                                   bool *has) {
   const ScrDyn *m = i < argc ? args[i] : NULL;
   if (!m || m->kind == SCR_DYN_UNDEF || m->kind == SCR_DYN_NULL) {
     *msg = scr_str_new("", 0);
@@ -4403,11 +4544,10 @@ static void scr_av_message(ScrDyn *const *args, size_t argc, size_t i, ScrStr **
     *msg = scr_str_retain(m->v.str);
     return;
   }
-  bool error = scr_dyn_ref_is_error(m) ||
-               (m->kind == SCR_DYN_OBJ && scr_dyn_obj_get(m, "%error", 6) != NULL);
-  scr_assert_message_value((ScrDyn *)m, error);
+  scr_assert_message_value((ScrDyn *)m, scr_av_message_is_error(m));
   *msg = scr_str_new(SCR_ASSERT_VALUE_MESSAGE, sizeof SCR_ASSERT_VALUE_MESSAGE - 1);
 }
+
 
 static const ScrDyn *scr_av_arg(ScrDyn *const *args, size_t argc, size_t i) {
   return i < argc ? args[i] : scr_dyn_undefined();
@@ -4434,7 +4574,7 @@ static ScrDyn *scr_av_ok(ScrClosure *c, ScrDyn *const *args, size_t argc) {
   }
   ScrStr *msg;
   bool has;
-  scr_av_message(args, argc, 1, &msg, &has);
+  scr_assert_message_arg(args, argc, 1, &msg, &has);
   if (has) {
     scr_assert_fail(scr_str_retain(msg), false);
     return scr_av_done(msg);
@@ -4458,7 +4598,7 @@ static ScrDyn *scr_av_fail(ScrClosure *c, ScrDyn *const *args, size_t argc) {
   }
   ScrStr *msg;
   bool has;
-  scr_av_message(args, argc, 0, &msg, &has);
+  scr_assert_message_arg(args, argc, 0, &msg, &has);
   scr_assert_record(scr_dyn_retain(scr_dyn_undefined()), scr_dyn_retain(scr_dyn_undefined()), "fail");
   if (has) scr_assert_fail(scr_str_retain(msg), false);
   else scr_assert_fail(scr_str_new("Failed", 6), true);
@@ -4484,7 +4624,7 @@ static ScrDyn *scr_av_loose(ScrDyn *const *args, size_t argc, bool negated) {
   if (negated ? !equal : equal) return scr_dyn_retain(scr_dyn_undefined());
   ScrStr *msg;
   bool has;
-  scr_av_message(args, argc, 2, &msg, &has);
+  scr_assert_message_arg(args, argc, 2, &msg, &has);
   scr_assert_record(scr_dyn_retain((ScrDyn *)a), scr_dyn_retain((ScrDyn *)b), negated ? "!=" : "==");
   ScrStr *ia = scr_assert_cf_inspect(a), *ib = scr_assert_cf_inspect(b);
   scr_assert_loose_result(equal, negated, ia, ib, msg, has);
@@ -4510,7 +4650,7 @@ static ScrDyn *scr_av_compare(ScrDyn *const *args, size_t argc, int form, bool n
   ScrDyn *a = (ScrDyn *)scr_av_arg(args, argc, 0), *b = (ScrDyn *)scr_av_arg(args, argc, 1);
   ScrStr *msg;
   bool has;
-  scr_av_message(args, argc, 2, &msg, &has);
+  scr_assert_message_arg(args, argc, 2, &msg, &has);
   if (form == SCR_AV_DEEP) scr_assert_loose_deep_dyn(a, b, negated, msg, has);
   else if (form == SCR_AV_PARTIAL) scr_assert_partial_deep_dyn(a, b, msg, has);
   else scr_assert_eq_dyn(a, b, negated, form == SCR_AV_DEEP_STRICT, msg, has);
@@ -4552,6 +4692,273 @@ static ScrDyn *scr_av_if_error(ScrClosure *c, ScrDyn *const *args, size_t argc) 
   return scr_exc_pending() ? NULL : scr_dyn_retain(scr_dyn_undefined());
 }
 
+/** A property read over an object-like checked-dynamic value, the value as
+ * receiver; +1, or NULL with a throwing getter's exception pending. A
+ * function's own properties are read from its property table. */
+ScrDyn *scr_assert_dyn_get(const ScrDyn *value, const char *key) {
+  if (value->kind == SCR_DYN_FUNC) return scr_dyn_fn_get(value, key, strlen(key));
+  ScrStr *name = scr_str_new(key, strlen(key));
+  ScrDyn *key_value = scr_dyn_new_str(name);
+  ScrDyn *read = scr_dyn_reflect_get((ScrDyn *)value, key_value, (ScrDyn *)value);
+  scr_dyn_release(key_value);
+  scr_str_release(name);
+  return read;
+}
+
+/** Node's `error?.name` detail of the missing-exception message: two reads
+ * (its truthiness, then its text, as lib/assert.js reads it), ToString'd.
+ * False when the expectation carries no truthy name; +1 into *out. */
+static bool scr_av_expected_name(ScrDyn *expected, ScrStr **out) {
+  *out = NULL;
+  if (!expected || expected->kind == SCR_DYN_NULL || expected->kind == SCR_DYN_UNDEF) return false;
+  if (!scr_dyn_is_callable(expected) && !scr_dyn_is_object(expected)) return false;
+  ScrDyn *probe = scr_assert_dyn_get(expected, "name");
+  if (probe == NULL) return false;
+  bool truthy = scr_dyn_truthy(probe);
+  scr_dyn_release(probe);
+  if (!truthy) return false;
+  ScrDyn *again = scr_assert_dyn_get(expected, "name");
+  if (again == NULL) return false;
+  ScrStr *text = scr_dyn_string_coerce_js(again);
+  scr_dyn_release(again);
+  if (text == NULL) return false;
+  *out = text;
+  return true;
+}
+
+/** The "Missing expected exception|rejection" throw of a callback that
+ * returned, with Node's ` (${expected.name})` detail and its message. */
+static void scr_assert_missing_error_dyn(bool rejection, bool has_expected, ScrDyn *expected,
+                                         const ScrAssertMsg *message) {
+  ScrStr *ename = NULL;
+  bool has_ename = has_expected && scr_av_expected_name(expected, &ename);
+  if (scr_exc_pending()) {
+    if (ename) scr_str_release(ename);
+    return;
+  }
+  ScrStr *text = message->has ? scr_assert_msg_interpolated(message) : NULL;
+  if (message->has && text == NULL) {
+    if (ename) scr_str_release(ename);
+    return;
+  }
+  ScrStr *built = scr_assert_missing_text(rejection, ename, has_ename, text, message->has);
+  if (text != NULL) scr_str_release(text);
+  if (ename) scr_str_release(ename);
+  scr_assert_record(NULL, has_expected ? scr_dyn_retain(expected) : NULL,
+                    rejection ? "rejects" : "throws");
+  scr_assert_fail(built, false);
+}
+
+/** OrdinaryHasInstance over the checked-dynamic tree: `prototype` is on the
+ * value's [[Prototype]] chain. A non-object value is never an instance. */
+static bool scr_av_ordinary_instance(const ScrDyn *value, const ScrDyn *prototype) {
+  switch (value->kind) {
+    case SCR_DYN_OBJ:
+    case SCR_DYN_ARR:
+    case SCR_DYN_BYTES:
+    case SCR_DYN_FUNC:
+    case SCR_DYN_HANDLE:
+    case SCR_DYN_PROMISE:
+    case SCR_DYN_TYPED_REF:
+    case SCR_DYN_PROXY:
+      break;
+    default:
+      return false;
+  }
+  ScrDyn *current = scr_dyn_get_prototype((ScrDyn *)value);
+  bool found = false;
+  while (current != NULL && current->kind != SCR_DYN_NULL && !scr_exc_pending()) {
+    if (current == prototype) {
+      found = true;
+      break;
+    }
+    ScrDyn *next = scr_dyn_get_prototype(current);
+    scr_dyn_release(current);
+    current = next;
+  }
+  scr_dyn_release(current);
+  return found;
+}
+
+/** expectedException's function branch: a class whose prototype the caught
+ * value is an instance of passes, and anything else is a validation
+ * callback Node calls with the caught value, whose result must be true. */
+static void scr_av_validate_dyn(ScrDyn *actual, ScrDyn *validate, const ScrStr *op,
+                                const ScrAssertMsg *message) {
+  ScrDyn *prototype = scr_assert_dyn_get(validate, "prototype");
+  if (scr_exc_pending()) {
+    if (prototype != NULL) scr_dyn_release(prototype);
+    return;
+  }
+  bool testable = (prototype != NULL && scr_dyn_is_object(prototype)) || scr_dyn_is_callable(validate);
+  bool instance = testable && prototype != NULL && scr_av_ordinary_instance(actual, prototype);
+  if (prototype != NULL) scr_dyn_release(prototype);
+  if (instance || scr_exc_pending()) return;
+  scr_av_validate_fail(actual, validate, op, message);
+}
+
+/** Node's regex-mismatch text (assertion_error.js's generated form):
+ * `The input did not match the regular expression /re/flags. Input:\n\n
+ * 'input'\n`. +1. */
+static ScrStr *scr_av_regex_message(const ScrDyn *regexp, const ScrStr *input) {
+  ScrAssertBuf b = {0};
+  ab_cstr(&b, "The input did not match the regular expression ");
+  ScrStr *pattern = scr_assert_cf_inspect(regexp);
+  ab_str(&b, pattern);
+  scr_str_release(pattern);
+  ab_cstr(&b, ". Input:\n\n");
+  ScrStr *shown = scr_assert_inspect_str(input);
+  ab_str(&b, shown);
+  scr_str_release(shown);
+  ab_char(&b, '\n');
+  return ab_take(&b);
+}
+
+/** Node's expectsError + expectedException over a checked-dynamic caught
+ * value (lib/assert.js): `actual` is what the callback threw, NULL when it
+ * returned, and `message_value` the call's third argument. A string
+ * expectation IS the message, and a third argument beside it is refused.
+ * Nothing is coerced before the verdict, so a passing assertion never runs a
+ * message's toString, and a message counts as present from its own
+ * truthiness rather than from the text it converts to. Throws on failure,
+ * returns on success. */
+void scr_assert_expects_error_dyn(ScrDyn *actual, bool has_expected, ScrDyn *expected,
+                                  bool message_present, ScrDyn *message_value, bool one_message_arg,
+                                  bool rejection) {
+  const char *op = rejection ? "rejects" : "throws";
+  if (has_expected && expected->kind == SCR_DYN_STR) {
+    if (one_message_arg) {
+      scr_dyn_arg_type_fail("error", "of type function or an instance of Error, RegExp, or Object",
+                            expected);
+      return;
+    }
+    if (actual != NULL) scr_assert_throws_ambiguous(actual, expected->v.str);
+    if (scr_exc_pending()) return;
+    message_value = expected;
+    message_present = true;
+    has_expected = false;
+  } else if (has_expected && expected->kind != SCR_DYN_UNDEF && expected->kind != SCR_DYN_NULL &&
+             !scr_dyn_is_callable(expected) && !scr_dyn_is_object(expected)) {
+    scr_dyn_arg_type_fail("error", "of type function or an instance of Error, RegExp, or Object",
+                          expected);
+    return;
+  }
+  bool present = message_present && message_value != NULL && scr_dyn_truthy(message_value);
+  ScrAssertMsg message = {NULL, present, present ? message_value : NULL};
+  bool object_expected = has_expected && expected->kind != SCR_DYN_UNDEF &&
+                         expected->kind != SCR_DYN_NULL && !scr_dyn_is_callable(expected) &&
+                         !scr_assert_is_regexp(expected);
+  if (actual != NULL && has_expected && scr_assert_is_regexp(expected)) {
+    ScrStr *input = scr_dyn_string_constructor(actual);
+    if (input == NULL) return;
+    ScrDyn *boxed = scr_dyn_new_str(input);
+    bool matched = scr_assert_regexp_matches(expected, boxed);
+    scr_dyn_release(boxed);
+    if (matched || scr_exc_pending()) {
+      scr_str_release(input);
+      return;
+    }
+    ScrStr *text = present ? scr_dyn_string_constructor(message_value) : NULL;
+    if (present && text == NULL) {
+      scr_str_release(input);
+      return;
+    }
+    scr_assert_record(scr_dyn_retain(actual), scr_dyn_retain(expected), op);
+    if (present) scr_assert_fail(text, false);
+    else scr_assert_fail(scr_av_regex_message(expected, input), true);
+    scr_str_release(input);
+    return;
+  }
+  if (actual != NULL && object_expected) {
+    scr_av_expects_err_fail(actual, expected, &message, rejection);
+    return;
+  }
+  if (actual == NULL) {
+    scr_assert_missing_error_dyn(rejection, has_expected, expected, &message);
+    return;
+  }
+  if (has_expected && expected->kind != SCR_DYN_UNDEF && expected->kind != SCR_DYN_NULL) {
+    ScrStr *op_text = scr_str_new(op, strlen(op));
+    scr_av_validate_dyn(actual, expected, op_text, &message);
+    scr_str_release(op_text);
+  }
+}
+
+/** assert.throws(promiseFn, ...) through a value: getActual then
+ * expectsError. A callback that returns throws "Missing expected
+ * exception", one that throws is judged against the expectation. */
+static ScrDyn *scr_av_throws(ScrClosure *c, ScrDyn *const *args, size_t argc) {
+  (void)c;
+  const ScrDyn *fn = scr_av_arg(args, argc, 0);
+  if (!scr_dyn_is_callable(fn)) {
+    scr_dyn_arg_type_fail("fn", "of type function", fn);
+    return NULL;
+  }
+  ScrDyn *actual = NULL;
+  ScrDyn *result = scr_dyn_call(fn, NULL, 0, "fn");
+  if (result != NULL) {
+    scr_dyn_release(result);
+  } else {
+    ScrCaught *box = scr_exc_take();
+    if (box == NULL) return NULL;
+    actual = scr_caught_to_dyn(box);
+    scr_caught_release(box);
+    if (actual == NULL) return NULL;
+  }
+  scr_assert_expects_error_dyn(actual, argc > 1, (ScrDyn *)scr_av_arg(args, argc, 1), argc > 2,
+                               argc > 2 ? (ScrDyn *)args[2] : NULL, argc == 3, false);
+  scr_dyn_release(actual);
+  return scr_av_done(NULL);
+}
+
+/** assert.match(string, regexp[, message]) through a value: Node's
+ * internalMatch, over untyped arguments. */
+static ScrDyn *scr_av_match(ScrClosure *c, ScrDyn *const *args, size_t argc) {
+  (void)c;
+  const ScrDyn *string = scr_av_arg(args, argc, 0);
+  const ScrDyn *regexp = scr_av_arg(args, argc, 1);
+  if (!scr_assert_is_regexp(regexp)) {
+    scr_dyn_arg_type_fail("regexp", "an instance of RegExp", regexp);
+    return NULL;
+  }
+  bool is_string = string->kind == SCR_DYN_STR;
+  bool matched = false;
+  if (is_string) {
+    matched = scr_assert_regexp_matches((ScrDyn *)regexp, (ScrDyn *)string);
+    if (scr_exc_pending()) return NULL;
+  }
+  if (matched) return scr_av_done(NULL);
+  const ScrDyn *given = argc > 2 ? args[2] : NULL;
+  bool present = given != NULL && scr_dyn_truthy(given);
+  if (present && scr_av_message_is_error(given)) {
+    scr_dyn_throw(scr_dyn_retain((ScrDyn *)given));
+    return NULL;
+  }
+  ScrStr *text = present ? scr_dyn_string_constructor(given) : NULL;
+  if (present && text == NULL) return NULL;
+  scr_assert_record(scr_dyn_retain((ScrDyn *)string), scr_dyn_retain((ScrDyn *)regexp), "match");
+  if (present) {
+    scr_assert_fail(text, false);
+    return scr_av_done(NULL);
+  }
+  if (!is_string) {
+    ScrAssertBuf b = {0};
+    ScrStr *type = scr_dyn_typeof(string);
+    ab_cstr(&b, "The \"string\" argument must be of type string. Received type ");
+    ab_bytes(&b, type->data, type->len);
+    scr_str_release(type);
+    ab_cstr(&b, " (");
+    ScrStr *shown = scr_assert_cf_inspect(string);
+    ab_str(&b, shown);
+    scr_str_release(shown);
+    ab_char(&b, ')');
+    scr_assert_fail(ab_take(&b), true);
+    return scr_av_done(NULL);
+  }
+  scr_assert_fail(scr_av_regex_message(regexp, string->v.str), true);
+  return scr_av_done(NULL);
+}
+
 static const struct {
   const char *name;
   ScrDynThunk thunk;
@@ -4569,6 +4976,8 @@ static const struct {
     {"notDeepStrictEqual", &scr_av_not_deep_strict_equal, 3},
     {"partialDeepStrictEqual", &scr_av_partial_deep_strict_equal, 3},
     {"ifError", &scr_av_if_error, 1},
+    {"throws", &scr_av_throws, 1},
+    {"match", &scr_av_match, 3},
 };
 #define SCR_AV_COUNT (sizeof scr_av_methods / sizeof scr_av_methods[0])
 static SCR_TL ScrDyn *scr_av_values[SCR_AV_COUNT];

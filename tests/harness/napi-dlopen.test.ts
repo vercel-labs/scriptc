@@ -259,6 +259,22 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
     }
   });
 
+  test("an addon's length-and-index loop over a compiled array stays linear", async () => {
+    const addon = buildShared("addon.c", "addon");
+    const { binary } = await compiledDriver();
+    const started = performance.now();
+    const compiled = run(binary, [], { NAPI_MODE: "elements", NAPI_ADDON: addon });
+    const elapsed = performance.now() - started;
+    const oracle = nodeRun("elements", addon);
+    expect(compiled.stderr).toBe("");
+    expect(compiled.stdout).toContain("p10 sum=23997 read=8000 of 8000");
+    expect(oracle.stdout).toContain("p10 sum=23997 read=8000 of 8000");
+    // One read per element: 8000 reads of an 8000-element array is a few
+    // milliseconds of work. A read that rebuilds the array per element makes
+    // it 64 million element conversions, which cannot finish in this budget.
+    expect(elapsed).toBeLessThan(20_000);
+  }, 120_000);
+
   test("a constructor-registered addon loads", async () => {
     const addon = buildShared("legacy.c", "legacy");
     const { binary } = await compiledDriver();

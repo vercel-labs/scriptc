@@ -70,12 +70,12 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "http.resH2StreamOrThrow": "scr_http_res_h2_stream_or_throw",
   "intl.segmenterNew": "scr_intl_segmenter_new",
   "intl.segmenterRefusing": "scr_intl_segmenter_refusing",
-  "icu.segmenterWord": "scr_intl_segmenter_word_new",
   "icu.numFormatDefault": "scr_intl_num_format_default",
   "icu.i18nSupport": "scr_intl_i18n_support",
   "icu.dateLocaleString": "scr_intl_date_locale_string",
   "icu.dateLocaleTimeString": "scr_intl_date_locale_time_string",
   "icu.numberFormatNew": "scr_intl_number_format_new",
+  "icu.segmenterNew": "scr_intl_segmenter_locales_new",
   "icu.listFormatNew": "scr_intl_list_format_new",
   "icu.listFormatFormat": "scr_intl_list_format_format",
   "icu.numberFormatFormat": "scr_intl_number_format_format",
@@ -494,6 +494,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "perf.timerify": "scr_perf_timerify",
   "perf.resourceClear": "scr_perf_resource_clear",
   "perf.resourceBufferSize": "scr_perf_resource_buffer_size",
+  "perf.addListener": "scr_perf_add_listener",
+  "perf.onHandlerSet": "scr_perf_on_handler_set",
   "perf.entryResourceNum": "scr_perf_entry_resource_num",
   "perf.entryResourceHas": "scr_perf_entry_resource_has",
   "perf.entryResourceStr": "scr_perf_entry_resource_str",
@@ -729,6 +731,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "assert.eqBool": "scr_assert_eq_bool",
   "assert.eqSym": "scr_assert_eq_sym",
   "assert.eqDyn": "scr_assert_eq_dyn",
+  "assert.refResult": "scr_assert_ref_result",
+  "assert.rejectsValue": "scr_assert_rejects_value",
   "assert.messageValue": "scr_assert_message_value",
   "assert.methodValue": "scr_assert_method_value",
   "assert.messageClear": "scr_assert_message_clear",
@@ -853,6 +857,10 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.appendFileSyncBytes": "scr_fs_append_file_bytes",
   "fs.appendFileSyncData": "scr_fs_append_file_data",
   "fs.readFdSyncBytes": "scr_fs_read_fd_bytes",
+  "fs.readFdDyn": "scr_fs_read_fd_dyn",
+  "fs.readFdBytesDyn": "scr_value_fs_read_fd_bytes",
+  "fs.writeFdDyn": "scr_value_fs_write_fd",
+  "fs.writeFdOptionsDyn": "scr_value_fs_write_fd_options",
   // Stats snapshots (scr_lib.c): statSync/lstatSync throw like the other
   // sync fs calls; the getters are pure reads.
   "fs.statSync": "scr_fs_stat",
@@ -1283,6 +1291,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "cp.spawnSyncEnv": "scr_spawn_sync_env",
   "cp.spawnSyncExt": "scr_spawn_sync_ext",
   "cp.spawnSyncExtEnv": "scr_spawn_sync_ext_env",
+  "cp.spawnSyncDynamic": "scr_spawn_sync_dynamic",
   "cp.execSync": "scr_exec_sync",
   "cp.execSyncBytes": "scr_exec_sync_bytes",
   "cp.execCapture": "scr_exec_capture",
@@ -1541,7 +1550,9 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "wasm.memoryNew": "scr_wasm_memory_construct",
   "wasm.tableNew": "scr_wasm_table_construct",
   "wasm.globalNew": "scr_wasm_global_construct",
-  "wasm.withoutNew": "scr_wasm_construct_without_new",
+  "wasm.tagNew": "scr_wasm_tag_construct",
+  "wasm.exceptionNew": "scr_wasm_exception_construct",
+  "wasm.newRefusal": "scr_wasm_new_refusal",
   "wasm.moduleImports": "scr_wasm_module_imports",
   "wasm.moduleExports": "scr_wasm_module_exports",
   "wasm.moduleCustomSections": "scr_wasm_module_custom_sections",
@@ -1700,6 +1711,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "child.propsResolve": "scr_dyn_promise_resolve_hp",
   "dyn.typeof": "scr_dyn_typeof",
   "dyn.objectTag": "scr_dyn_object_tag_of",
+  "dyn.tagValue": "scr_dyn_tag_value",
   "dyn.freeze": "scr_dyn_freeze",
   "dyn.isFrozen": "scr_dyn_is_frozen",
   "class.defineField": "scr_class_define_field",
@@ -2489,6 +2501,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.offRejectionHandled": "scr_process_off_rejection_handled",
   "process.onMultipleResolves": "scr_process_on_multiple_resolves",
   "process.offMultipleResolves": "scr_process_off_multiple_resolves",
+  "process.onWorker": "scr_process_on_worker",
+  "process.offWorker": "scr_process_off_worker",
   // process listeners introspection: the entry points live in
   // scr_async_dyn.c and compose its families with scr_events.c's signal and
   // exit registries.
@@ -2775,6 +2789,9 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   // loop a program that only marks would never run the callback (Node's
   // loop drains that immediate), and the queued dispatch would leak.
   "perf.observerNew",
+  "perf.resourceMark",
+  "perf.addListener",
+  "perf.onHandlerSet",
   "abort.controllerNew",
   // AbortSignal.abort(), any and any over an array literal create signal
   // engines whose listeners report exceptions from a nextTick, so the loop

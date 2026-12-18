@@ -3691,6 +3691,8 @@ ScrDyn *scr_dyn_arr_named_get(const ScrDyn *d, const ScrStr *key) {
   return value;
 }
 
+static ScrDynEntry *scr_dyn_dict_append(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value);
+
 /* Borrows key and takes ownership of value. Duplicate keys retain their
  * original spelling/storage and insertion position; the later value wins.
  * A recycled entry can reuse equal key bytes without a malloc/free pair. */
@@ -3739,6 +3741,13 @@ static void scr_dyn_obj_put(ScrDyn *obj, const char *key, size_t key_len, ScrDyn
     scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&buffer));
     return;
   }
+  scr_dyn_dict_append(obj, key, key_len, value);
+}
+
+/* Appends own property `key`, which `obj` (an extensible dictionary-mode
+ * object) does not hold, as a writable, enumerable, configurable data
+ * property owning `value`, and answers its entry. */
+static ScrDynEntry *scr_dyn_dict_append(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value) {
   if (obj->v.obj.len == obj->v.obj.cap) {
     size_t cap = obj->v.obj.cap ? obj->v.obj.cap * 2 : 4;
     ScrDynEntry *entries = scr_mem_realloc(scr_dyn_obj_dict_entries(obj), cap * sizeof *entries);
@@ -3763,6 +3772,7 @@ static void scr_dyn_obj_put(ScrDyn *obj, const char *key, size_t key_len, ScrDyn
   e->enumerable = true;
   e->configurable = true;
   if (obj->v.obj.len >= SCR_DYN_OBJECT_INDEX_MIN) scr_dyn_index_append(obj);
+  return e;
 }
 
 /* ── dyn construction (compiler-emitted converters & overflow reads) ───── */
@@ -12205,7 +12215,8 @@ void scr_throw_prop_type(const ScrStr *name, const ScrStr *expected, const ScrDy
 /* ERR_INVALID_ARG_VALUE's "Received" tail — util.inspect where ARG_TYPE
  * renders determineSpecificType: strings quote, scalars print plain.
  * Deep shapes render their bracket sketch (enough for the validators'
- * ladders; nothing observable pins the deep forms). */
+ * ladders; nothing observable pins the deep forms), and an empty one the
+ * exact spelling util.inspect gives it. */
 const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
   switch (v->kind) {
   case SCR_DYN_NULL: return "null";
@@ -12228,8 +12239,10 @@ const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
     buf[n] = 0;
     return buf;
   }
-  case SCR_DYN_ARR: return "[ ... ]";
-  case SCR_DYN_OBJ: return "{ ... }";
+  case SCR_DYN_ARR:
+    return scr_dyn_arr_length(v) == 0 && v->v.arr.properties == NULL ? "[]" : "[ ... ]";
+  case SCR_DYN_OBJ:
+    return scr_dyn_obj_count(v) == 0 ? "{}" : "{ ... }";
   case SCR_DYN_BYTES: return "<Buffer ...>";
   default: return "[object]";
   }
@@ -12327,12 +12340,12 @@ ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate) {
  * units plus "...", the cap errors.js applies after inspecting. */
 SCR_TL ScrStr *(*scr_str_inspect_value_hook)(ScrStr *s) = NULL;
 
-ScrStr *scr_str_inspect_value(ScrStr *s) {
+ScrStr *scr_str_inspect_string(ScrStr *s) {
   if (scr_str_inspect_value_hook) {
     /* the program read util.inspect.defaultOptions, so its values decide
      * the layout; errors.js's cap still applies to the result */
     ScrStr *inspected = scr_str_inspect_value_hook(s);
-    if (inspected) return scr_inspect_cut128(inspected);
+    if (inspected) return inspected;
   }
   const ScrStr *value = s;
   ScrStr *capped = NULL;
@@ -12367,7 +12380,11 @@ ScrStr *scr_str_inspect_value(ScrStr *s) {
   }
   if (trailer[0]) scr_jb_puts(&out, trailer);
   if (capped) scr_str_release(capped);
-  return scr_inspect_cut128(scr_jb_finish(&out));
+  return scr_jb_finish(&out);
+}
+
+ScrStr *scr_str_inspect_value(ScrStr *s) {
+  return scr_inspect_cut128(scr_str_inspect_string(s));
 }
 
 /* Node's ERR_INVALID_ARG_VALUE thrower: "The <argument|property> '<name>'
@@ -12435,6 +12452,7 @@ ScrDyn *scr_dyn_new_handle(void *h, ScrDynHandleTag tag) {
       tag == SCR_DYNH_INTL_NUMBER_FORMAT || tag == SCR_DYNH_INTL_DATE_TIME_FORMAT ||
       tag == SCR_DYNH_INTL_LIST_FORMAT ||
       tag == SCR_DYNH_X509_CERT ||
+      tag == SCR_DYNH_WASM_EXCEPTION ||
       ((tag == SCR_DYNH_SET || tag == SCR_DYNH_MAP) &&
        ((ScrMap *)h)->traced != 0);
   return d;
@@ -12663,6 +12681,86 @@ static ScrDyn *scr_dynh_method_value(ScrDynHandleTag tag, const ScrDynHandleOps 
     }
     return scr_dyn_retain(*slot);
   }
+}
+
+typedef struct ScrBrandMethod {
+  ScrDynHandleTag tag;
+  const char *name;
+  ScrDyn *value;
+  struct ScrBrandMethod *next;
+} ScrBrandMethod;
+
+static SCR_TL ScrBrandMethod *hc_brand_methods;
+static SCR_TL bool hc_brand_methods_registered;
+
+static void hc_brand_methods_cleanup(void) {
+  while (hc_brand_methods) {
+    ScrBrandMethod *next = hc_brand_methods->next;
+    scr_dyn_release(hc_brand_methods->value);
+    free(hc_brand_methods);
+    hc_brand_methods = next;
+  }
+}
+
+static ScrDyn *hc_brand_method_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  const ScrDynHandleMethod *method = closure->fn;
+  ScrDynHandleTag tag = (ScrDynHandleTag)scr_box_get_f64(closure->caps[0]);
+  const ScrDynHandleOps *brand = scr_dyn_handle_ops(tag);
+  ScrDyn *self = scr_dyn_this_get();
+  ScrDyn *result = NULL;
+  const ScrDynHandleOps *receiver =
+    self->kind == SCR_DYN_HANDLE ? scr_dyn_handle_ops(self->v.handle.tag) : NULL;
+  if (receiver != NULL && brand->cls != NULL && receiver->cls != NULL &&
+      strcmp(brand->cls, receiver->cls) == 0 && receiver->invoke != NULL) {
+    result = receiver->invoke(self->v.handle.ptr, self, method->name, args, argc, method->name);
+  } else {
+    ScrStr *shown = scr_dyn_side_effect_free_string(self);
+    ScrJsonBuf message;
+    scr_jb_init(&message);
+    scr_jb_puts(&message, "Method ");
+    scr_jb_puts(&message, method->owner);
+    scr_jb_puts(&message, ".");
+    scr_jb_puts(&message, method->name);
+    scr_jb_puts(&message, " called on incompatible receiver ");
+    scr_jb_put_str(&message, shown);
+    scr_str_release(shown);
+    ScrStr *text = scr_jb_finish(&message);
+    scr_throw_error_msg(SCR_ERR_TYPE, text->data, text->len);
+    scr_str_release(text);
+  }
+  scr_dyn_release(self);
+  return result;
+}
+
+ScrDyn *scr_dyn_handle_class_brand_method(ScrDynHandleTag tag, const char *owner, const char *name,
+                                          size_t name_len, double length) {
+  for (ScrBrandMethod *entry = hc_brand_methods; entry; entry = entry->next)
+    if (strcmp(entry->name, name) == 0) return scr_dyn_retain(entry->value);
+  static ScrDynHandleMethod *tables[SCR_DYNH_CAPACITY];
+  if (!tables[tag]) {
+    tables[tag] = calloc(4, sizeof(ScrDynHandleMethod));
+    if (!tables[tag]) scr_trap("scriptc: out of memory\n");
+  }
+  size_t slot = 0;
+  while (tables[tag][slot].name) slot++;
+  tables[tag][slot].name = name;
+  tables[tag][slot].owner = owner;
+  ScrClosure *closure = scr_closure_new((void *)&tables[tag][slot], 1);
+  closure->caps[0] = scr_box_new(SCR_BOX_F64);
+  scr_box_set_f64(closure->caps[0], (double)tag);
+  ScrDyn *value = scr_dyn_new_func(closure, hc_brand_method_thunk, length, "(input)", name);
+  ScrBrandMethod *entry = calloc(1, sizeof *entry);
+  if (!entry) scr_trap("scriptc: out of memory\n");
+  entry->tag = tag;
+  entry->name = name;
+  entry->value = scr_dyn_retain(value);
+  entry->next = hc_brand_methods;
+  hc_brand_methods = entry;
+  if (!hc_brand_methods_registered) {
+    hc_brand_methods_registered = true;
+    scr_atexit(hc_brand_methods_cleanup);
+  }
+  return value;
 }
 
 ScrDyn *scr_dyn_handle_key_get(const ScrDyn *d, const ScrStr *k) {
@@ -16507,8 +16605,11 @@ ScrDyn *scr_dyn_define_property_impl(ScrDyn *target, ScrDyn *key, ScrDyn *descri
     prior->enumerable = enumerable;
     prior->configurable = configurable;
   } else {
-    scr_dyn_obj_set(target, name->data, name->len, scr_dyn_retain(value ? value : scr_dyn_undefined()));
-    ScrDynEntry *entry = scr_dyn_entry(target, name);
+    /* The lookup above left `target` in dictionary mode without `name`, and
+     * it is extensible, so the property is appended without searching for
+     * it again. The region barrier at the top already covered the store. */
+    ScrDynEntry *entry = scr_dyn_dict_append(target, name->data, name->len,
+                                             scr_dyn_retain(value ? value : scr_dyn_undefined()));
     entry->accessor = accessor;
     if (get && get->kind != SCR_DYN_UNDEF) entry->getter = scr_dyn_retain(get);
     if (set && set->kind != SCR_DYN_UNDEF) entry->setter = scr_dyn_retain(set);
@@ -17017,6 +17118,11 @@ static ScrStr *scr_dyn_object_tag_body(const ScrDyn *d) {
   return scr_str_new(tag, strlen(tag));
 }
 
+ScrStr *scr_dyn_tag_value(const ScrDyn *value) {
+  if (value == NULL || value->kind != SCR_DYN_STR) return NULL;
+  return scr_str_retain(value->v.str);
+}
+
 /* Object.prototype.toString's tag of `d` (+1). Reading @@toStringTag runs
  * the value's getter, which may delete the property that holds the last
  * reference to `d` and free it; the walk therefore keeps its own reference
@@ -17053,6 +17159,10 @@ ScrStr *scr_dyn_side_effect_free_string(const ScrDyn *value) {
     {SCR_DYNH_SHARED_ARRAY_BUFFER, "SharedArrayBuffer"},
     {SCR_DYNH_WEAK_REF, "WeakRef"},
     {SCR_DYNH_FINALIZATION_REGISTRY, "FinalizationRegistry"},
+    {SCR_DYNH_SEGMENTER, "Segmenter"},
+    {SCR_DYNH_SEGMENTER_WORD, "Segmenter"},
+    {SCR_DYNH_SEGMENTS, "Object"},
+    {SCR_DYNH_SEGMENTS_WORD, "Object"},
   };
   switch (value->kind) {
   case SCR_DYN_UNDEF:
@@ -18921,22 +19031,26 @@ ScrStr *scr_util_to_usv_string(const ScrDyn *input) {
  * NULL with *handled false when the object has no such member, or NULL with
  * the exception pending (a member that is not a function, a throw, or an
  * object result). */
-static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint, bool *handled) {
+static ScrDyn *scr_dyn_exotic_to_primitive_on(const ScrDyn *view, const ScrDyn *receiver,
+                                              const char *hint, bool *handled) {
   *handled = false;
-  if (!scr_to_primitive_symbol || !scr_iterator_object(value)) return NULL;
+  if (!scr_to_primitive_symbol || !scr_iterator_object(view)) return NULL;
   /* The receiver is borrowed from the caller, and both the member lookup
    * and the call below run user code that may drop the last owning
    * reference to it (a getter that deletes its own entry and answers a
    * converter): hold it for the whole protocol. */
-  ScrDyn *self = scr_dyn_retain((ScrDyn *)value);
-  ScrDyn *method = scr_dyn_reflect_get(self, scr_to_primitive_symbol, self);
+  ScrDyn *self = scr_dyn_retain((ScrDyn *)receiver);
+  ScrDyn *lookup = view == receiver ? scr_dyn_retain(self) : scr_dyn_retain((ScrDyn *)view);
+  ScrDyn *method = scr_dyn_reflect_get(lookup, scr_to_primitive_symbol, self);
   if (!method) {
     *handled = true;
+    scr_dyn_release(lookup);
     scr_dyn_release(self);
     return NULL;
   }
   if (method->kind == SCR_DYN_UNDEF || method->kind == SCR_DYN_NULL) {
     scr_dyn_release(method);
+    scr_dyn_release(lookup);
     scr_dyn_release(self);
     return NULL;
   }
@@ -18966,6 +19080,7 @@ static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint
     scr_throw_error_msg(SCR_ERR_TYPE, message->data, message->len);
     scr_str_release(message);
     scr_dyn_release(method);
+    scr_dyn_release(lookup);
     scr_dyn_release(self);
     return NULL;
   }
@@ -18977,6 +19092,7 @@ static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint
   scr_dyn_this_pop();
   scr_dyn_release(argument);
   scr_dyn_release(method);
+  scr_dyn_release(lookup);
   scr_dyn_release(self);
   if (!primitive) return NULL;
   if (scr_dyn_to_primitive_result_is_object(primitive)) {
@@ -18986,6 +19102,10 @@ static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint
     return NULL;
   }
   return primitive;
+}
+
+static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint, bool *handled) {
+  return scr_dyn_exotic_to_primitive_on(value, value, hint, handled);
 }
 
 /* Whether the runtime keeps `d`'s symbol-keyed members where ToPrimitive can
@@ -19026,22 +19146,27 @@ static const char *scr_dyn_hint_text(int hint) {
  * the caller must not read it again. An island object's conversion runs in
  * V8, which performs the same read once, so it answers here as one step.
  * +1, or NULL with the exception pending. */
-static ScrDyn *scr_dyn_object_primitive(const ScrDyn *d, int hint, bool *handled) {
-  if (d->kind == SCR_DYN_HANDLE) {
+static ScrDyn *scr_dyn_object_primitive_on(const ScrDyn *view, const ScrDyn *receiver, int hint,
+                                          bool *handled) {
+  if (view->kind == SCR_DYN_HANDLE) {
     bool island = false;
-    ScrDyn *primitive = scr_dyn_handle_primitive(d, hint, &island);
+    ScrDyn *primitive = scr_dyn_handle_primitive(view, hint, &island);
     if (island) {
       *handled = true;
       return primitive;
     }
   }
   *handled = false;
-  if (!scr_dyn_symbol_holder(d)) return NULL;
+  if (!scr_dyn_symbol_holder(view)) return NULL;
   /* The number and default hints ask once the program reads the symbol
    * (scr_dyn_to_primitive_number_install); the string hint's ToString always
    * asks, and an absent symbol answers immediately. */
   if (hint != SCR_DYN_HINT_STRING && !scr_to_primitive_number_fn) return NULL;
-  return scr_dyn_exotic_to_primitive(d, scr_dyn_hint_text(hint), handled);
+  return scr_dyn_exotic_to_primitive_on(view, receiver, scr_dyn_hint_text(hint), handled);
+}
+
+static ScrDyn *scr_dyn_object_primitive(const ScrDyn *d, int hint, bool *handled) {
+  return scr_dyn_object_primitive_on(d, d, hint, handled);
 }
 
 /* See scr_dyn.h: Buffer.from's Symbol.toPrimitive lookup. Node's from()
@@ -19327,18 +19452,35 @@ double scr_dyn_number_coerce(const ScrDyn *d) {
 
 static ScrDyn *scr_dyn_add_primitive(const ScrDyn *d);
 static ScrDyn *scr_dyn_obj_ordinary_primitive(const ScrDyn *d);
+/* The same conversion for a class instance's materialized `view`, whose
+ * Object.prototype.toString answer comes from the `capsule` it was built
+ * from: the class's Symbol.toStringTag getter or field lives there. */
+static ScrDyn *scr_dyn_obj_ordinary_primitive_of(const ScrDyn *view, const ScrDyn *capsule);
 
 /* OrdinaryToPrimitive with the number hint, after the object's
  * Symbol.toPrimitive member was read and did not answer: the protocol runs
  * with the same hint, and the member is not read a second time. */
-static ScrDyn *scr_dyn_number_primitive_ordinary(const ScrDyn *d) {
+static ScrDyn *scr_dyn_number_primitive_ordinary(const ScrDyn *d, bool hook_checked) {
   if (d->kind == SCR_DYN_PROXY) {
     scr_dyn_proxy_unsupported("Symbol.toPrimitive lookup");
     return NULL;
   }
   if (d->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(d);
-    ScrDyn *out = scr_exc_pending() ? NULL : scr_dyn_number_primitive_ordinary(view);
+    ScrDyn *out = NULL;
+    bool hooked = false;
+    if (!hook_checked && !scr_exc_pending()) {
+      out = scr_dyn_object_primitive_on(view, d, SCR_DYN_HINT_NUMBER, &hooked);
+      if (hooked && (out == NULL || scr_exc_pending())) {
+        if (out != NULL && out != view) scr_dyn_release(out);
+        scr_dyn_release(view);
+        return NULL;
+      }
+    }
+    if (!hooked || scr_dyn_to_primitive_result_is_object(out)) {
+      if (out != NULL && out != view) scr_dyn_release(out);
+      out = scr_dyn_obj_ordinary_primitive_of(view, d);
+    }
     scr_dyn_release(view);
     return out;
   }
@@ -19364,18 +19506,36 @@ static ScrDyn *scr_dyn_number_primitive_held(const ScrDyn *d) {
    * object-like kind. The step is installed only for a program that reads
    * the symbol; without it the ordinary conversion below is the whole of
    * ToPrimitive's object case. */
+  ScrDyn *view = d->kind == SCR_DYN_TYPED_REF && !scr_exc_pending()
+                     ? scr_dyn_typed_ref_materialize(d)
+                     : NULL;
+  const ScrDyn *target = view != NULL ? view : d;
   bool hooked;
-  ScrDyn *primitive = scr_dyn_object_primitive(d, SCR_DYN_HINT_NUMBER, &hooked);
-  if (hooked) return primitive;
-  if (scr_dyn_is_date(d)) return scr_dyn_date_value_of(d);
+  ScrDyn *primitive = scr_dyn_object_primitive_on(target, d, SCR_DYN_HINT_NUMBER, &hooked);
+  if (hooked && (primitive == NULL || scr_exc_pending())) {
+    if (primitive != NULL && primitive != target) scr_dyn_release(primitive);
+    scr_dyn_release(view);
+    return NULL;
+  }
+  if (hooked && !scr_dyn_to_primitive_result_is_object(primitive)) {
+    if (primitive != target) scr_dyn_release(view);
+    return primitive;
+  }
+  if (primitive != NULL && primitive != target) scr_dyn_release(primitive);
+  if (scr_dyn_is_date(d)) {
+    scr_dyn_release(view);
+    return scr_dyn_date_value_of(d);
+  }
   double time;
   if (d->kind == SCR_DYN_TYPED_REF && scr_dyn_date_class_time(d, &time)) {
     ScrDyn *value = scr_dyn_date_class_value_of(d);
     ScrDyn *out = value ? scr_dyn_add_primitive(value) : NULL;
     scr_dyn_release(value);
+    scr_dyn_release(view);
     return out;
   }
-  return scr_dyn_number_primitive_ordinary(d);
+  scr_dyn_release(view);
+  return scr_dyn_number_primitive_ordinary(d, true);
 }
 
 static ScrDyn *scr_dyn_number_primitive(const ScrDyn *d) {
@@ -19441,6 +19601,10 @@ ScrBigInt *scr_dyn_bigint_coerce(const ScrDyn *d) {
  * Symbol.toPrimitive member has already been read and did not answer. +1 /
  * NULL pending. */
 static ScrDyn *scr_dyn_obj_ordinary_primitive(const ScrDyn *d) {
+  return scr_dyn_obj_ordinary_primitive_of(d, NULL);
+}
+
+static ScrDyn *scr_dyn_obj_ordinary_primitive_of(const ScrDyn *d, const ScrDyn *capsule) {
   static const char *const methods[] = { "valueOf", "toString" };
   for (size_t i = 0; i < 2; i++) {
     const ScrDyn *owner = scr_dyn_property_owner(d, methods[i], strlen(methods[i]));
@@ -19454,7 +19618,10 @@ static ScrDyn *scr_dyn_obj_ordinary_primitive(const ScrDyn *d) {
         return out;
       }
       if (i == 1 && scr_dyn_has_object_prototype(d)) {
-        ScrStr *str = scr_str_new("[object Object]", 15);
+        ScrStr *str = d->kind == SCR_DYN_ARR || d->kind == SCR_DYN_BYTES
+                          ? scr_dyn_to_string(d, NULL)
+                          : scr_dyn_object_tag(capsule != NULL ? capsule : d);
+        if (!str) return NULL;
         ScrDyn *out = scr_dyn_new_str(str);
         scr_str_release(str);
         return out;
@@ -19462,7 +19629,7 @@ static ScrDyn *scr_dyn_obj_ordinary_primitive(const ScrDyn *d) {
       continue;
     }
     if (method->kind != SCR_DYN_FUNC) { scr_dyn_release(method); continue; }
-    scr_dyn_this_push_dyn(d);
+    scr_dyn_this_push_dyn(capsule != NULL ? capsule : d);
     ScrDyn *out = scr_dyn_call(method, NULL, 0, methods[i]);
     scr_dyn_this_pop();
     scr_dyn_release(method);
@@ -19496,7 +19663,27 @@ static ScrDyn *scr_dyn_add_primitive_held(const ScrDyn *d) {
       return out;
     }
     ScrDyn *view = scr_dyn_typed_ref_materialize(d);
-    ScrDyn *out = scr_exc_pending() ? NULL : scr_dyn_add_primitive(view);
+    ScrDyn *out = NULL;
+    if (!scr_exc_pending()) {
+      bool handled = false;
+      out = scr_dyn_object_primitive_on(view, d, SCR_DYN_HINT_DEFAULT, &handled);
+      if (handled && (out == NULL || scr_exc_pending())) {
+        if (out != NULL && out != view) scr_dyn_release(out);
+        scr_dyn_release(view);
+        return NULL;
+      }
+      if (!handled || scr_dyn_to_primitive_result_is_object(out)) {
+        if (out != NULL && out != view) scr_dyn_release(out);
+        ScrDyn *fresh = scr_dyn_typed_ref_materialize(d);
+        scr_dyn_release(view);
+        view = fresh;
+        if (scr_exc_pending()) {
+          scr_dyn_release(view);
+          return NULL;
+        }
+        out = scr_dyn_obj_ordinary_primitive_of(view, d);
+      }
+    }
     scr_dyn_release(view);
     return out;
   }
@@ -19515,7 +19702,12 @@ static ScrDyn *scr_dyn_add_primitive_held(const ScrDyn *d) {
    * text. */
   bool hooked;
   ScrDyn *primitive = scr_dyn_object_primitive(d, SCR_DYN_HINT_DEFAULT, &hooked);
-  if (hooked) return primitive;
+  if (hooked && (primitive == NULL || scr_exc_pending())) {
+    if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
+    return NULL;
+  }
+  if (hooked && !scr_dyn_to_primitive_result_is_object(primitive)) return primitive;
+  if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
   /* The member was read above, so the direct rendering answers the ordinary
    * text without running the protocol again. */
   ScrStr *str = scr_dyn_to_string(d, NULL);
@@ -28010,22 +28202,40 @@ ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src) {
   return scr_exc_pending() ? NULL : scr_dyn_retain(target);
 }
 
+/* True when one of the `count` names spells `key`. A NULL table or entry
+ * names nothing. */
 static bool scr_dyn_names_contain(ScrStr *const *names, size_t count, const char *key, size_t key_len) {
+  if (!names) return false;
   for (size_t i = 0; i < count; i++)
-    if (names[i]->len == key_len && memcmp(names[i]->data, key, key_len) == 0) return true;
+    if (names[i] && names[i]->len == key_len && (key_len == 0 || memcmp(names[i]->data, key, key_len) == 0))
+      return true;
   return false;
 }
 
-/* scr_dyn_copy_property_descriptors followed by a sloppy
- * scr_dyn_key_delete of each of `names` on `target`, for a fresh plain
- * `target`: a configurable property of `src` with one of those names is
- * never copied, and a non-configurable one is copied and kept, exactly as
- * the delete would leave it. A class commit drops its native fields from
- * its property bag this way without deleting them one by one. Returns +1
+/* scr_dyn_copy_property_descriptors followed by a delete of each of
+ * `names` on `target`: a sloppy scr_dyn_key_delete when `keep_fixed`, which
+ * leaves a non-configurable property in place, and otherwise
+ * scr_dyn_obj_delete_field, which removes it too. A class commit drops its
+ * native fields from its property bag this way without deleting them one
+ * by one.
+ *
+ * `target` must be a plain object (SCR_DYN_OBJ) and `src` a plain object
+ * or nullish (NULL or undefined, which copies nothing): both paths read the
+ * entries of each, so any other value throws a TypeError. A plain object
+ * `src` copied onto an empty, extensible `target` never copies a property
+ * the delete would remove; otherwise everything is copied and then
+ * deleted. A NULL `names` table or entry excludes nothing. Returns +1
  * target, or NULL with a pending exception. */
-ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *src,
-                                                 ScrStr *const *names, size_t count) {
-  if (src && src->kind == SCR_DYN_OBJ && target->kind == SCR_DYN_OBJ && src != target &&
+static ScrDyn *scr_dyn_copy_property_descriptors_skipping(ScrDyn *target, const ScrDyn *src,
+                                                          ScrStr *const *names, size_t count,
+                                                          bool keep_fixed) {
+  if (!target || target->kind != SCR_DYN_OBJ ||
+      (src && src->kind != SCR_DYN_OBJ && src->kind != SCR_DYN_UNDEF)) {
+    static const char message[] = "a class property bag copy needs plain objects";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return NULL;
+  }
+  if (src && src->kind == SCR_DYN_OBJ && src != target &&
       src != scr_builtin_object_prototype && target != scr_builtin_error_prototype &&
       target->v.obj.len == 0 && !target->non_extensible) {
     if (src->v.obj.len) scr_dyn_region_store(target, NULL);
@@ -28033,7 +28243,8 @@ ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *s
     const size_t *order = scr_dyn_obj_key_order(src, &owned);
     for (size_t i = 0; i < src->v.obj.len && !scr_exc_pending(); i++) {
       const ScrDynEntry *from = &scr_dyn_obj_dict_entries(src)[order ? order[i] : i];
-      if (from->configurable && scr_dyn_names_contain(names, count, from->key, from->key_len)) continue;
+      if ((from->configurable || !keep_fixed) && scr_dyn_names_contain(names, count, from->key, from->key_len))
+        continue;
       scr_dyn_copy_property_descriptor(target, src, from);
     }
     free(owned);
@@ -28054,12 +28265,26 @@ ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *s
   }
   ScrDyn *copied = scr_dyn_copy_property_descriptors(target, src);
   if (!copied) return NULL;
-  for (size_t i = 0; i < count && !scr_exc_pending(); i++) scr_dyn_key_delete(target, names[i], false);
+  for (size_t i = 0; names && i < count && !scr_exc_pending(); i++) {
+    if (!names[i]) continue;
+    if (keep_fixed) scr_dyn_key_delete(target, names[i], false);
+    else scr_dyn_obj_delete_field(target, names[i]);
+  }
   if (scr_exc_pending()) {
     scr_dyn_release(copied);
     return NULL;
   }
   return copied;
+}
+
+ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *src,
+                                                 ScrStr *const *names, size_t count) {
+  return scr_dyn_copy_property_descriptors_skipping(target, src, names, count, true);
+}
+
+ScrDyn *scr_dyn_copy_property_descriptors_except_fields(ScrDyn *target, const ScrDyn *src,
+                                                        ScrStr *const *names, size_t count) {
+  return scr_dyn_copy_property_descriptors_skipping(target, src, names, count, false);
 }
 
 /* Variadic Object.assign's argument pack (the `Object.assign({},

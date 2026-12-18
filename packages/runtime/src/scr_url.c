@@ -422,6 +422,14 @@ static bool url_ipv4_parse(const char *s, size_t n, UrlBuf *out) {
   return true;
 }
 
+bool scr_url_ipv4_literal(const char *host) {
+  UrlBuf out;
+  ub_init(&out);
+  bool literal = url_ipv4_parse(host, strlen(host), &out);
+  ub_free(&out);
+  return literal;
+}
+
 /* Byte classes for the host parser: URL_FORBIDDEN_HOST marks the URL
  * Standard's forbidden host code points (opaque hosts), URL_FORBIDDEN_DOMAIN
  * its forbidden domain code points (those plus the C0 controls, '%' and

@@ -311,6 +311,39 @@ static napi_value cb_fatal(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
+/* ── p10: a length-and-index loop over a compiled array ─────────────────
+ *
+ * The program hands an addon a compiled array, which reaches it as a live
+ * capsule. Each read is one element of that array, so the loop costs one
+ * element per index. A read that rebuilds the whole array for every index
+ * makes the loop quadratic, and the case times out at its size. */
+static napi_value cb_sum_elements(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg = NULL;
+  napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+  napi_value length_value = NULL;
+  int32_t length = 0;
+  if (napi_get_named_property(env, arg, "length", &length_value) != napi_ok ||
+      napi_get_value_int32(env, length_value, &length) != napi_ok) {
+    printf("p10 length failed\n");
+    fflush(stdout);
+    return NULL;
+  }
+  double sum = 0;
+  int32_t read = 0;
+  for (int32_t i = 0; i < length; i++) {
+    napi_value element = NULL;
+    if (napi_get_element(env, arg, (uint32_t)i, &element) != napi_ok) break;
+    double value = 0;
+    if (napi_get_value_double(env, element, &value) != napi_ok) break;
+    sum += value;
+    read++;
+  }
+  printf("p10 sum=%.0f read=%d of %d\n", sum, (int)read, (int)length);
+  fflush(stdout);
+  return NULL;
+}
+
 static void install_callbacks(napi_env env, napi_value exports) {
   napi_value function = NULL;
   napi_create_function(env, "add", 3, cb_add, NULL, &function);
@@ -327,6 +360,8 @@ static void install_callbacks(napi_env env, napi_value exports) {
   napi_set_named_property(env, exports, "thisKind", function);
   napi_create_function(env, "nest", 4, cb_nest, NULL, &function);
   napi_set_named_property(env, exports, "nest", function);
+  napi_create_function(env, "sumElements", 11, cb_sum_elements, NULL, &function);
+  napi_set_named_property(env, exports, "sumElements", function);
   napi_create_function(env, "fatal", 5, cb_fatal, NULL, &function);
   napi_set_named_property(env, exports, "fatal", function);
   napi_property_descriptor descriptor = {"mul", NULL, cb_mul, NULL, NULL, NULL, 6, NULL};

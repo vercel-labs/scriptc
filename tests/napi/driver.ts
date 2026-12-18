@@ -121,6 +121,16 @@ if (mode === "load") {
   } catch {
     console.log("driver caught");
   }
+} else if (mode === "elements") {
+  // A compiled array reaches the addon as a live capsule, and the addon reads
+  // it length-and-index. One element per read keeps the loop linear: a read
+  // that rebuilds the array for every index makes it quadratic.
+  process.dlopen(module, addon);
+  const api: any = module.exports;
+  const size = 8000;
+  const values: number[] = [];
+  for (let i = 0; i < size; i++) values.push(i % 7);
+  api.sumElements(values);
 } else if (mode === "twice") {
   process.dlopen(module, addon);
   const again = { exports: {} };

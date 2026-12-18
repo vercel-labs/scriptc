@@ -209,6 +209,9 @@ export function runtimeClassValueOfType(lowerer: Lowerer, type: ts.Type): string
   const symbol = type.getSymbol();
   if (!symbol || !lowerer.isStdlibSymbol(symbol)) return null;
   let info = lowerer.builtinEmitterInfoOf(symbol) ?? lowerer.builtinStreamInfoOf(symbol);
+  if (!info && ts.symbolName(symbol) === "AssertionError") {
+    info = lowerer.classes.get("%AssertionError") ?? null;
+  }
   if (!info && ts.symbolName(symbol).endsWith("Constructor")) {
     for (const [irName, rec] of RUNTIME_ERROR_CLASSES) {
       if (`${rec.lib}Constructor` === ts.symbolName(symbol))

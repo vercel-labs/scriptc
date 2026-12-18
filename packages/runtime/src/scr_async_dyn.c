@@ -2625,6 +2625,20 @@ static void scr_emit_warning_override_teardown(void) {
   scr_emit_warning_override = NULL;
 }
 
+/* A runtime-built warning while a replacement is installed: Node's modules
+ * call process.emitWarning itself, so the program's function runs now, in
+ * the caller's frame (a throw reaches the caller). Answers false when no
+ * replacement is installed, leaving the default next-tick emission. */
+static void scr_emit_warning_replaced(ScrStr *message, ScrStr *type, ScrStr *code, bool undefined_ctor);
+
+static bool scr_emit_warning_sync(const char *type, ScrStr *message) {
+  if (scr_emit_warning_override == NULL) return false;
+  ScrStr *type_text = scr_str_new(type, strlen(type));
+  scr_emit_warning_replaced(message, type_text, NULL, false);
+  scr_str_release(type_text);
+  return true;
+}
+
 void scr_process_set_emit_warning(ScrDyn *fn) {
   if (scr_emit_warning_override == NULL) scr_atexit(scr_emit_warning_override_teardown);
   ScrDyn *previous = scr_emit_warning_override;
@@ -2634,6 +2648,7 @@ void scr_process_set_emit_warning(ScrDyn *fn) {
    * here once a replacement exists. */
   scr_warning_emit_hook = scr_emit_warning;
   scr_warning_leak_hook = scr_emit_leak_warning;
+  scr_warning_emit_sync_hook = scr_emit_warning_sync;
 }
 
 /* A runtime-built warning while a replacement is installed: Node's modules
@@ -2662,7 +2677,10 @@ static void scr_emit_warning_replaced(ScrStr *message, ScrStr *type, ScrStr *cod
  * Borrows message. */
 static void scr_emit_warning_impl(const char *name, const char *code, ScrStr *message) {
 #ifdef SCR_WARNING_REPLACE
-  if (scr_emit_warning_override != NULL) {
+  /* A warning queued while the property held Node's own function keeps its
+   * 'warning' event and report even when a replacement is installed before
+   * the tick runs. */
+  if (scr_emit_warning_override != NULL && !scr_warning_queued_delivery) {
     ScrStr *type_text = scr_str_new(name ? name : "Warning", strlen(name ? name : "Warning"));
     ScrStr *code_text = code ? scr_str_new(code, strlen(code)) : NULL;
     scr_emit_warning_replaced(message, type_text, code_text, false);
@@ -2693,12 +2711,11 @@ void scr_emit_warning(const char *name, const char *code, ScrStr *message) {
  * then-reaction value that selects it. */
 static SCR_TL bool scr_dep0203_emitted = false;
 
-static void scr_dep0203(void) {
-  if (scr_dep0203_emitted) return;
-  scr_dep0203_emitted = true;
-  static const char text[] = "Passing a CryptoKey to node:crypto functions is deprecated.";
-  ScrStr *message = scr_str_new(text, sizeof text - 1);
-  ScrStr *code = scr_str_new("DEP0203", sizeof "DEP0203" - 1);
+/* `text` and `code_text` name one of this unit's crypto deprecations, each
+ * reported once per process. */
+static void scr_crypto_deprecation(const char *text, const char *code_text) {
+  ScrStr *message = scr_str_new(text, strlen(text));
+  ScrStr *code = scr_str_new(code_text, strlen(code_text));
   ScrDyn *w = scr_warning_new(message, "DeprecationWarning", code);
   scr_warning_emit_deferred_undefined_ctor(w);
   scr_dyn_release(w);
@@ -2706,8 +2723,24 @@ static void scr_dep0203(void) {
   scr_str_release(message);
 }
 
+static void scr_dep0203(void) {
+  if (scr_dep0203_emitted) return;
+  scr_dep0203_emitted = true;
+  scr_crypto_deprecation("Passing a CryptoKey to node:crypto functions is deprecated.", "DEP0203");
+}
+
+static SCR_TL bool scr_dep0204_emitted = false;
+
+static void scr_dep0204(void) {
+  if (scr_dep0204_emitted) return;
+  scr_dep0204_emitted = true;
+  scr_crypto_deprecation(
+      "Passing a non-extractable CryptoKey to KeyObject.from() is deprecated.", "DEP0204");
+}
+
 __attribute__((constructor)) static void scr_dep0203_install(void) {
   scr_crypto_deprecate_crypto_key = scr_dep0203;
+  scr_crypto_deprecate_non_extractable_from = scr_dep0204;
 }
 
 /* Node's emitWarning tail for runtime-built warnings: deprecations are
@@ -2870,8 +2903,6 @@ static char *scr_execve_utf8_copy(const ScrStr *s, bool upto_nul) {
   return out;
 }
 
-/* Node's report for an array entry whose read or conversion threw while the
- * swap marshaled its vectors: a TypeError the call throws instead of swapping. */
 static void scr_execve_deserialize_fail(bool env) {
   static const char arg_text[] = "Failed to deserialize argument.";
   static const char env_text[] = "Failed to deserialize environment variable.";
@@ -2987,6 +3018,14 @@ static bool scr_execve_take_vectors(const ScrDyn *args, const ScrDyn *env, char 
 
 void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *env) {
   scr_execve_warn();
+#ifdef SCR_WORKERS
+  if (!scr_context_is_main()) {
+    static const char message[] = "Calling process.execve is not supported in workers";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1,
+                             "ERR_WORKER_UNSUPPORTED_OPERATION");
+    return;
+  }
+#endif
 #if defined(_WIN32) || defined(__wasi__)
   static const char unavailable[] =
       "The feature process.execve is unavailable on the current platform, which is being used to run Node.js";
@@ -2996,14 +3035,6 @@ void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *en
   scr_throw_error_msg_code(SCR_ERR_TYPE, unavailable, sizeof unavailable - 1,
                            "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM");
 #else
-#ifdef SCR_WORKERS
-  if (!scr_context_is_main()) {
-    static const char message[] = "Calling process.execve is not supported in workers";
-    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1,
-                             "ERR_WORKER_UNSUPPORTED_OPERATION");
-    return;
-  }
-#endif
   if (file->kind != SCR_DYN_STR) {
     scr_dyn_arg_type_fail("execPath", "of type string", file);
     return;
@@ -3051,7 +3082,9 @@ void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *en
     for (size_t i = 0; i < count; i++) {
       ScrStr *key = scr_arr_get_ref(pairs, (double)(i * 2));
       ScrStr *value = scr_arr_get_ref(pairs, (double)(i * 2 + 1));
-      scr_dyn_arr_push(env_list, scr_dyn_new_str(scr_execve_env_text(key, value)));
+      ScrStr *text = scr_execve_env_text(key, value);
+      scr_dyn_arr_push(env_list, scr_dyn_new_str(text));
+      scr_str_release(text);
       scr_str_release(key);
       scr_str_release(value);
     }
@@ -3076,25 +3109,12 @@ void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *en
         scr_dyn_release(env_list);
         goto cleanup;
       }
-      scr_dyn_arr_push(env_list, scr_dyn_new_str(scr_execve_env_text(key, value->v.str)));
+      ScrStr *text = scr_execve_env_text(key, value->v.str);
+      scr_dyn_arr_push(env_list, scr_dyn_new_str(text));
+      scr_str_release(text);
     }
   }
 
-  if (scr_optional_dc != NULL) {
-    ScrStr *channel_name = scr_str_new("process.execve", sizeof "process.execve" - 1);
-    ScrDyn *name = scr_dyn_new_str(channel_name);
-    scr_str_release(channel_name);
-    double handle = scr_optional_dc->channel(name);
-    scr_dyn_release(name);
-    if (handle == handle && scr_optional_dc->chan_has_subscribers(handle)) {
-      ScrDyn *message = scr_dyn_new_obj();
-      scr_dyn_obj_set(message, "execPath", 8, scr_dyn_retain((ScrDyn *)file));
-      scr_dyn_obj_set(message, "args", 4, scr_dyn_retain((ScrDyn *)argv_value));
-      scr_dyn_obj_set(message, "env", 3, scr_dyn_retain(env_list));
-      scr_optional_dc->publish(handle, message);
-      scr_dyn_release(message);
-    }
-  }
   bool taken = scr_execve_take_vectors(argv_value, env_list, &argv, &argv_n, &envp, &envp_n);
   scr_dyn_release(env_list);
   if (!taken) goto cleanup;
@@ -3105,7 +3125,10 @@ void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *en
       scr_fs_throw_errno_exception(errno, "fcntl", NULL);
       goto cleanup;
     }
-    (void)fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC);
+    if (fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) < 0) {
+      scr_fs_throw_errno_exception(errno, "fcntl", NULL);
+      goto cleanup;
+    }
   }
   scr_stdout_settle();
   fflush(stdout);
@@ -3149,6 +3172,12 @@ void scr_punycode_warn(bool immediate, bool report) {
   scr_str_release(code);
   scr_str_release(message);
 }
+
+/* The deferred half alone: a require()'s report is queued on the next tick,
+ * so a program whose only other work is synchronous must still run the loop
+ * for it to be delivered (the compiler keeps the loop live from this entry
+ * point; imports report at link time and need none). */
+void scr_punycode_warn_deferred(bool report) { scr_punycode_warn(false, report); }
 
 
 static void scr_timer_this_fire(ScrClosure *self) {

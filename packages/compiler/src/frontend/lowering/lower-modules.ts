@@ -1,6 +1,8 @@
 import { isIslandPromisifyCall, noteIslandSubclass } from "./lower-node-island.js";
+import { declInitializerIsReceiverFree, recordBindingIsRewritten } from "./receiver-reads.js";
 import { isIslandSubclassDecl } from "../../node-islands/boundary.js";
 import { globalValuesInstall, installsGlobalValues } from "./global-values.js";
+import { programCreatesWrappers, wrapperConstructorInstalls } from "./primitive-wrappers.js";
 import type { TypeFailureSlot } from "../../diagnostics/diagnostic.js";
 import { THREADS_MODULE } from "../threads-import.js";
 import { collectIslandImport, collectIslandRequires } from "./lower-node-island.js";
@@ -17,7 +19,11 @@ import { InternalCompilerError } from "../../errors.js";
  * seeds), npm/JSON import collection, per-file %init functions, %main, and
  * the module artifacts (globals, embedded npm tables) the IR module carries. */
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
+import {
+  withoutParentheses,
+  withoutParenthesesAsSatisfiesNonNull,
+  withoutParenthesesTypeWrappers,
+} from "../outer-expressions.js";
 import { isVoidLiteralCast } from "../js-void-initializers.js";
 import { collectRebindableFunctions, isRebindableFunction } from "./rebindable-functions.js";
 import { collectRebindableRequireDecls, isRebindableRequireDecl } from "./rebindable-requires.js";
@@ -49,6 +55,7 @@ import {
   entryPackageFilePredicate,
   isCjsJsFile,
   isJsSourceFile,
+  isNodeEsmFile,
   isRequireStatement,
   locOf,
   makeCycleAdmission,
@@ -165,6 +172,7 @@ import {
   rawCallAnswer,
   stdlibBufferVarAlias,
 } from "./lower-stmts.js";
+import { lenientDynCastBinding } from "./dyn-cast-bindings.js";
 import { objectFactoryGlobalType } from "./object-factory-new.js";
 import { streamClassAliasDecl } from "./lower-stream.js";
 import { isAssertClassNew } from "./assert-instances.js";
@@ -1171,6 +1179,17 @@ function jsonBindingName(name: ts.Identifier | ts.StringLiteral): string {
 }
 
 export function collectJsonImports(lowerer: Lowerer, parts: FileParts[]): void {
+  // Each import or export statement's specifier is asked for its symbol
+  // below; one batch answers them before the walk.
+  const specifiers: ts.Node[] = [];
+  for (const fp of parts) {
+    for (const stmt of fp.sf.statements.nodes) {
+      if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue;
+      const specifier = stmt.moduleSpecifier;
+      if (specifier !== undefined && ts.isStringLiteral(specifier)) specifiers.push(specifier);
+    }
+  }
+  lowerer.checker.prefetchSymbolsAtExact(specifiers);
   for (const fp of parts) {
     for (const stmt of fp.sf.statements.nodes) {
       let defaultName: ts.Identifier | undefined;
@@ -1372,8 +1391,14 @@ export function moduleArtifacts(
           visitUnion(node.fromId);
           visitUnion(node.unionId);
           break;
+        case "arrayRetype":
+          visitUnion(node.unionId);
+          break;
         case "yieldExpr":
           if (node.captureCompletion !== undefined) visitType(node.captureCompletion.returnType);
+          break;
+        case "genResume":
+          if (node.rawResult !== undefined) visitType(node.rawResult.record);
           break;
         case "instanceOfValue":
           for (const type of [node.value.type, node.classValue.type]) {
@@ -4189,6 +4214,9 @@ export function collectGlobals(
           // assertion left.
           const assertedDictionaryType = assertedDictionaryBindingType(lowerer, decl);
           if (assertedDictionaryType !== null) type = assertedDictionaryType;
+          // `const x = dynValue as T` whose uses only read declared members:
+          // the assertion erases, so the binding holds the dynamic value.
+          if (lenientDynCastBinding(lowerer, decl)) type = DYN;
           // `const made = new V()` where V is a mixin RESULT binding: the
           // checker types the value by the class expression the mixin body
           // returns, but the binding holds the call site's INSTANTIATION
@@ -4546,6 +4574,37 @@ export function collectGlobals(
     registerCjsRuntimeWholeExportValueGlobals(lowerer, sf, tag);
     registerCjsConditionalAliasGlobals(lowerer, sf, tag);
     registerNestedCjsExportMembers(lowerer, sf, tag, topStmts);
+  }
+  // A use may lower before the declaration that binds it: record here, from
+  // the declaration's AST, which module bindings hold receiver-free function
+  // values, so a signature adapter of such a value keeps a static receiver.
+  for (const stmt of topStmts) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations.nodes) {
+      if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) continue;
+      const g = lowerer.globalOf(decl.name);
+      if (g === null) continue;
+      if (declInitializerIsReceiverFree(lowerer, decl.initializer)) {
+        lowerer.receiverFreeGlobalBindings.add(g.id);
+        continue;
+      }
+      const literal = withoutParenthesesAsSatisfiesNonNull(decl.initializer);
+      if (!ts.isObjectLiteralExpression(literal) || recordBindingIsRewritten(lowerer, decl))
+        continue;
+      const fields: string[] = [];
+      for (const property of literal.properties.nodes) {
+        if (!ts.isPropertyAssignment(property)) continue;
+        const name = ts.isIdentifier(property.name)
+          ? property.name.text
+          : ts.isStringLiteral(property.name)
+            ? property.name.text
+            : undefined;
+        if (name !== undefined && declInitializerIsReceiverFree(lowerer, property.initializer))
+          fields.push(name);
+      }
+      if (fields.length > 0)
+        lowerer.receiverFreeGlobalRecordFields.set(g.id, JSON.stringify(fields.sort()));
+    }
   }
 }
 
@@ -5005,6 +5064,13 @@ export function lowerFileInit(
     // stores the global object as a value, installs the program's lookup
     // before its body runs.
     if (installsGlobalValues(lowerer, sf)) header.push(...globalValuesInstall(lowerer, loc0, sf));
+    if (
+      (sf === lowerer.entry ||
+        lowerer.workerTargets.includes(sf) ||
+        lowerer.forkTargets.includes(sf)) &&
+      (lowerer.createsWrappers ??= programCreatesWrappers(lowerer))
+    )
+      header.push(...wrapperConstructorInstalls(lowerer, loc0));
     // Top-level `this` of a CommonJS module: its object exists before the
     // module's first statement (lowerCjsTopLevelThis).
     const exportsThis = lowerer.cjsExportsThis.get(sf);
@@ -5546,13 +5612,19 @@ export function lowerFileInit(
         loc: loc0,
       });
     }
-    if (
-      moduleRef === null &&
-      guardId !== undefined &&
-      !isAsync &&
-      importRetryModules(lowerer).has(sf)
-    ) {
-      rememberEvaluationError(lowerer, guardId, body, loc0);
+    if (moduleRef === null && guardId !== undefined && !isAsync) {
+      if (importRetryModules(lowerer).has(sf)) {
+        rememberEvaluationError(lowerer, guardId, body, loc0);
+      } else if (cjsInitRetriesAfterFailure(lowerer, sf)) {
+        retryInitializerOnThrow(
+          lowerer,
+          guardId,
+          evaluatingId,
+          body,
+          (evaluatingId !== undefined ? 1 : 0) + 2,
+          loc0,
+        );
+      }
     }
     const loc: SrcLoc = { file: sf.fileName, start: 0, end: 0 };
     return {
@@ -5596,6 +5668,59 @@ function importRetryModules(lowerer: Lowerer): ReadonlySet<ts.SourceFile> {
   }
   lowerer.importRetryModules = out;
   return out;
+}
+
+/** Whether a guarded CommonJS initializer can run a second time, so a
+ * failed evaluation must leave the run-once guard clear: Node removes a
+ * module from its cache when its evaluation throws, and the next require()
+ * evaluates the module again. The entry's %init call runs once from %main
+ * (a throw there ends the process), unless a program module requires the
+ * entry itself. A library's init entry runs once per instance. */
+function cjsInitRetriesAfterFailure(lowerer: Lowerer, sf: ts.SourceFile): boolean {
+  if (lowerer.libraryBuild || sf.fileName.endsWith(".json")) return false;
+  if (isNodeEsmFile(sf, lowerer.program)) return false;
+  return sf !== lowerer.entry || lowerer.entryReachedByProgram;
+}
+
+/** Wraps a guarded CommonJS initializer so a thrown evaluation clears its
+ * run-once guard before the error propagates: Node drops the module from
+ * the cache on failure, and a later require() has to evaluate it again. The
+ * first `preamble` statements (the guard check and flag store, plus the
+ * evaluation window flag) stay outside the handler. */
+function retryInitializerOnThrow(
+  lowerer: Lowerer,
+  guardId: string,
+  evaluatingId: string | undefined,
+  body: IrStmt[],
+  preamble: number,
+  loc: SrcLoc,
+): void {
+  const guarded = body.splice(preamble);
+  const caught = lowerer.declareHiddenLocal("%moduleError", CAUGHT);
+  const reset: IrStmt[] = [
+    {
+      kind: "assign",
+      localId: guardId,
+      value: { kind: "boolLit", value: false, type: BOOL, loc },
+      loc,
+    },
+  ];
+  if (evaluatingId !== undefined) {
+    reset.push({
+      kind: "assign",
+      localId: evaluatingId,
+      value: { kind: "boolLit", value: false, type: BOOL, loc },
+      loc,
+    });
+  }
+  body.push({
+    kind: "tryCatch",
+    tryBody: guarded,
+    catchBody: [...reset, { kind: "rethrow", localId: caught.id, loc }],
+    catchLocalId: caught.id,
+    finallyBody: null,
+    loc,
+  });
 }
 
 /** Wraps a guarded module body so a thrown evaluation error is kept and

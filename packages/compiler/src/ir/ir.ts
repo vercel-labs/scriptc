@@ -79,6 +79,17 @@ export const BYTES_ELEMENT_NAME: Record<IrBytesElem, string> = {
 
 export type IrType =
   | { kind: "f64" }
+  /** Native signed 64-bit two's-complement integer. A scalar, never
+   * refcounted, lowered to LLVM `i64`. TypeScript never emits it: it exists
+   * so a frontend for a language with fixed-width integers (Go's int64/int,
+   * Python's typed int boundaries) can target the IR without routing every
+   * value through a double. Wrapping arithmetic, exact division/remainder
+   * semantics, poison-free shifts and saturating float conversions are the
+   * backend's, not the producer's. */
+  | { kind: "i64" }
+  /** Native unsigned 64-bit integer. Same representation and rules as
+   * `i64`, with unsigned comparisons, division, shifts and conversions. */
+  | { kind: "u64" }
   /** An ECMAScript bigint primitive. Runtime values are immutable,
    * arbitrary-precision signed integers (ScrBigInt) whose numeric value,
    * not pointer identity, defines equality. The heap representation is an
@@ -514,6 +525,8 @@ export const POINTER_KINDS = irKindSet(POINTER_KIND_LIST);
  * until its one retain/release family is named here. */
 export const RUNTIME_RC_STEMS: Record<IrType["kind"], string> = {
   f64: "",
+  i64: "",
+  u64: "",
   bigint: "scr_bigint",
   date: "scr_date",
   string: "scr_str",
@@ -636,7 +649,18 @@ export const REF_TRUTHY_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 export const F64: IrType = { kind: "f64" };
+export const I64: IrType = { kind: "i64" };
+export const U64: IrType = { kind: "u64" };
 export const BIGINT_T: IrType = { kind: "bigint" };
+
+/** True for the native fixed-width integer kinds a non-TypeScript frontend
+ * produces. Every TypeScript-driven pass (f64 speculation, int32 slots,
+ * dynamic conversion, JSON, console formatting) must treat these as
+ * foreign scalars and leave them alone. */
+export function isNativeIntType(t: IrType): t is { kind: "i64" | "u64" } {
+  return t.kind === "i64" || t.kind === "u64";
+}
+
 export const DATE_T: IrType = { kind: "date" };
 export const BYTES_U8: IrType = { kind: "bytes", elem: "u8" };
 export const STRING: IrType = { kind: "string" };
@@ -704,6 +728,8 @@ export function isSupportedArrayElem(t: IrType): boolean {
     // temporary vector. User-facing unknown[] still maps to a dyn array.
     case "dyn":
     case "f64":
+    case "i64":
+    case "u64":
     case "bigint":
     case "bool":
     case "string":
@@ -1032,6 +1058,8 @@ export function typeKey(t: IrType): string {
   if (HANDLE_KINDS.has(t.kind)) return t.kind;
   switch (t.kind) {
     case "f64":
+    case "i64":
+    case "u64":
     case "bigint":
     case "date":
     case "string":
@@ -3841,6 +3869,17 @@ export type IrExpr =
       mode: "next" | "return" | "throw" | "step" | "value" | "close" | "delegate";
       gen: IrExpr;
       arg: IrExpr | null;
+      /** The answer as a checked value: the record `rawResult.record` (the
+       * record this resume builds) converted to dyn — except that a
+       * suspension the body reached through `yield*` over a checked iterator
+       * answers the DELEGATE's own IteratorResult object, the object the
+       * delegation loop parked for this resume. 15.5.5 hands that object
+       * through unchanged, so an untyped consumer sees the same object, its
+       * extra properties and all; a typed consumer keeps the record, since
+       * its result type IS the record. Valid only for the record-answering
+       * modes (next, return, throw) of a sync generator, with `type` DYN and
+       * `rawResult.record` the record `type` would otherwise be. */
+      rawResult?: { record: IrType };
       type: IrType;
       loc: SrcLoc;
     }
@@ -3852,7 +3891,10 @@ export type IrExpr =
    * adopts its settlement through a then job: one microtask turn before
    * the await proper. Any enclosing finally runs first, and a rejection
    * leaves the function without reaching its catch handlers. */
-  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; loc: SrcLoc }
+  /** `unobserved` marks an internal await (the module-namespace mapper):
+   * it extracts the settlement without marking the promise handled, so the
+   * program still sees an unhandled rejection it never awaited. */
+  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; unobserved?: true; loc: SrcLoc }
   /** Await of a promise-or-absent union (`Promise<T> | undefined`, the
    * mapped `Promise<T> | void`): `value` is a union whose arm `promiseTag`
    * is a promise and whose other arms are all units. The promise arm awaits
@@ -4290,8 +4332,10 @@ export type IrExpr =
    * a nullish value — the property form "Cannot destructure property
    * 'FIRSTPROP' of 'SPELLING' …" when `firstProp` is set (V8 names the
    * pattern's first property) — and yields the value unchanged otherwise.
-   * `spelling` is the RHS's compile-time source spelling. Value and type
-   * are dyn; the helper throws a catchable error. */
+   * `spelling` is the RHS's compile-time source spelling. `firstProp` is
+   * message text, so a quoted key's embedded NUL bytes belong to it and
+   * the backend passes it length-prefixed, never as a C string. Value and
+   * type are dyn; the helper throws a catchable error. */
   | {
       kind: "dynDestrCheck";
       value: IrExpr;
@@ -4380,6 +4424,23 @@ export type IrExpr =
       unionId: string;
       tags: number[];
       value: IrExpr;
+      type: IrType;
+      loc: SrcLoc;
+    }
+  /** Array conversion of `value` (an array of the record type at arm `tag`
+   * of union `unionId`) into an array of that union (`type`). Where the
+   * union's values are the arm pointers themselves (a shape, class or
+   * single-pointer union with no cycle-carrying arm) the result is the very
+   * same array, its elements already the union's values: array identity and
+   * element identity both hold, as the erased cast does in Node.js. Every
+   * other case calls `fallback` (a lifted `%arr.width` helper) and copies.
+   * Owned (+1). Never throws where it shares the array. */
+  | {
+      kind: "arrayRetype";
+      unionId: string;
+      tag: number;
+      value: IrExpr;
+      fallback: string;
       type: IrType;
       loc: SrcLoc;
     }
@@ -4561,7 +4622,9 @@ export type IrExpr =
         | "console.error"
         /* console.trace: the stderr line "Trace[: args]" and then the
          * captured frames, through the same ScrLogArg protocol as
-         * console.error. Never throws; a write failure is discarded. */
+         * console.error. Formatting the frames refuses a program's own
+         * Error.prepareStackTrace by name (the named Error SC2020 leaves
+         * pending); a write failure is discarded. */
         | "console.trace"
         | "promise.race"
         | "promise.all"
@@ -4782,6 +4845,12 @@ export type IrExpr =
        * in its path (`$.projectId`), where a standalone check names only
        * the root (`$`). */
       pathKey?: string;
+      /** A string target whose value a guarding `dynTest` string already
+       * proved holds a string (the string arm of a dyn receiver's method
+       * call): the conversion reads the string out of the value without
+       * the check, which cannot fail. `value` is a read of a local nothing
+       * rebinds between the test and the conversion. */
+      kindProven?: true;
       type: IrType;
       loc: SrcLoc;
     };
@@ -5025,6 +5094,10 @@ function isJsonSafeAt(
       return runtimeScalars;
     case "caught":
     case "jsval":
+    // Native 64-bit integers have no JSON text form of their own; the
+    // format refuses them rather than silently rounding to a double.
+    case "i64":
+    case "u64":
     case "promise":
     case "generator":
     case "moduleNs":
@@ -5225,6 +5298,8 @@ export function classDynViewSupported(
   return fields.every(
     (field) =>
       !isClassOwnEnumerableFieldName(field.name) ||
+      // A jsval slot (ir/jsval-fields.ts) boxes and takes any dynamic value.
+      field.type.kind === "jsval" ||
       (canConvertToDyn(field.type, getRecord, getUnion) && checkable(field.type)),
   );
 }

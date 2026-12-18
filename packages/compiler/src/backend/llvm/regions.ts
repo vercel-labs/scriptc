@@ -275,7 +275,7 @@ export class LifetimeRegions {
       ? `load atomic i8, ptr @scr_region_counting unordered, align 1`
       : `load i8, ptr @scr_region_counting`;
     const lines = [
-      `define internal ${ret} @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${comment} (region count)` : ""}`,
+      `define internal ${ret} @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${llvmCommentText(comment)} (region count)` : ""}`,
       `entry:`,
       `  %on = ${flag}${this.tag("counting")}`,
       `  %idle = icmp eq i8 %on, 0`,
@@ -433,7 +433,7 @@ export class LifetimeRegions {
       const walk = `@${mangleRecordStruct(shape.id)}.rwalk`;
       out.push(
         ...this.reportBody(
-          `define internal void ${walk}(ptr %o, ptr %w) ${FN_ATTRS} { ; region walk record ${shape.id}`,
+          `define internal void ${walk}(ptr %o, ptr %w) ${FN_ATTRS} { ; region walk record ${llvmCommentText(shape.id)}`,
           mangleRecordStruct(shape.id),
           rcMembers(shape, this.host.inlineUnions, this.host.nullableUnions.fieldBase(shape.id)),
         ),

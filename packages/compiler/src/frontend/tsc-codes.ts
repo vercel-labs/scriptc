@@ -26,6 +26,7 @@ export const ADOPTED_OPTIONS = [
   "allowUnusedLabels",
   "allowUnreachableCode",
   "skipLibCheck",
+  "customConditions",
   // Import-form interop knobs: they only change which import FORMS
   // typecheck (default imports of CJS-shaped types) — the import fence
   // rejects unsupported forms with SC-diagnostics either way, and a
@@ -878,28 +879,27 @@ function functionImplementationOf(
   return null;
 }
 
-/** A runtime module's top-level implementation by local name: a function
- * declaration, a variable's initializer, or a class declaration. */
-function localDeclaration(sf: ts.SourceFile, name: string): ts.Node | undefined {
+/** A runtime module's top-level implementations by local name: a function
+ * declaration, a variable's initializer, or a class declaration. The FIRST
+ * declaration of a name in statement order wins, the order the per-name scan
+ * this replaces read them in. */
+function localDeclarations(sf: ts.SourceFile): Map<string, ts.Node> {
+  const locals = new Map<string, ts.Node>();
+  const add = (name: string, node: ts.Node): void => {
+    if (!locals.has(name)) locals.set(name, node);
+  };
   for (const statement of sf.statements.nodes) {
-    if (
-      ts.isFunctionDeclaration(statement) &&
-      statement.name?.text === name &&
-      statement.body !== undefined
-    )
-      return statement;
-    if (ts.isClassDeclaration(statement) && statement.name?.text === name) return statement;
-    if (ts.isVariableStatement(statement)) {
+    if (ts.isFunctionDeclaration(statement) && statement.body !== undefined) {
+      if (statement.name !== undefined) add(statement.name.text, statement);
+    } else if (ts.isClassDeclaration(statement)) {
+      if (statement.name !== undefined) add(statement.name.text, statement);
+    } else if (ts.isVariableStatement(statement)) {
       for (const declaration of statement.declarationList.declarations.nodes)
-        if (
-          ts.isIdentifier(declaration.name) &&
-          declaration.name.text === name &&
-          declaration.initializer !== undefined
-        )
-          return declaration.initializer;
+        if (ts.isIdentifier(declaration.name) && declaration.initializer !== undefined)
+          add(declaration.name.text, declaration.initializer);
     }
   }
-  return undefined;
+  return locals;
 }
 
 /** The export name a CommonJS assignment target writes: `module.exports`
@@ -928,7 +928,16 @@ function commonJsExportName(left: ts.Expression): string | null {
  * an export list entry (renamed exports and `as default` included), a default
  * export, or a CommonJS assignment. A re-export from another module names no
  * implementation here and is left for the module that holds it. */
+const runtimeExportTables = new WeakMap<ts.SourceFile, Map<string, ts.Node>>();
+
 function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
+  // The table is read from the file's syntax, which is fixed once parsing
+  // completes; a call site per argument must not rescan the module and every
+  // export list's local-declaration walks. Keyed by the SourceFile object,
+  // so a re-parsed copy gets its own entry. The returned map is read-only to
+  // its callers.
+  const cached = runtimeExportTables.get(sf);
+  if (cached !== undefined) return cached;
   const exported = new Map<string, ts.Node>();
   const add = (name: string, value: ts.Node | undefined): void => {
     if (value !== undefined) exported.set(name, value);
@@ -936,6 +945,7 @@ function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
   const hasDefaultModifier = (node: ts.Node): boolean =>
     node.modifiers !== undefined &&
     node.modifiers.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword);
+  const locals = localDeclarations(sf);
   for (const statement of sf.statements.nodes) {
     if (ts.isFunctionDeclaration(statement)) {
       if (statement.name !== undefined) add(statement.name.text, statement);
@@ -955,13 +965,10 @@ function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
       )
         continue;
       for (const specifier of statement.exportClause.elements.nodes)
-        add(
-          specifier.name.text,
-          localDeclaration(sf, specifier.propertyName?.text ?? specifier.name.text),
-        );
+        add(specifier.name.text, locals.get(specifier.propertyName?.text ?? specifier.name.text));
     } else if (ts.isExportAssignment(statement)) {
       const value = statement.expression;
-      add("default", ts.isIdentifier(value) ? localDeclaration(sf, value.text) : value);
+      add("default", ts.isIdentifier(value) ? locals.get(value.text) : value);
     } else if (
       ts.isExpressionStatement(statement) &&
       ts.isBinaryExpression(statement.expression) &&
@@ -971,6 +978,7 @@ function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
       if (name !== null) add(name, statement.expression.right);
     }
   }
+  runtimeExportTables.set(sf, exported);
   return exported;
 }
 
@@ -2018,6 +2026,20 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
   [1533, LEGACY_REGEX_ESCAPE],
   [1534, LEGACY_REGEX_ESCAPE],
   [1536, LEGACY_REGEX_ESCAPE],
+  // A bigint literal property name (`{ 0n: v }`). TypeScript's grammar
+  // rejects it, but it is ordinary JavaScript: Node evaluates the key with
+  // ToPropertyKey, so a BigInt names its decimal text (`{ 0x10n: v }` stores
+  // "16"). The lowering spells that key (propertyKeyText in
+  // expressions/object-literals.ts); a checked project keeps the diagnostic.
+  [
+    1539,
+    inCheckedJs(
+      CHECKER(
+        "a bigint literal property name is legal JavaScript; Node stores the key's decimal text",
+        ["tests/corpus/js-bigint-property-keys.js"],
+      ),
+    ),
+  ],
   // implicit any (params, variables, elements, this, returns, rest,
   // construct signatures, index reads over shapes with no index signature —
   // typeof globalThis)
@@ -3260,7 +3282,6 @@ const TRIAGE_ROWS: readonly (readonly [number, JsTscCodeTriage])[] = [
   [1533, KEEP(KEEP_GRAMMAR)],
   [1534, KEEP(KEEP_GRAMMAR)],
   [1536, KEEP(KEEP_GRAMMAR)],
-  [1539, KEEP(KEEP_GRAMMAR)],
   [2300, KEEP(KEEP_EARLY_ERROR)],
   [2335, KEEP(KEEP_GRAMMAR)],
   [2337, KEEP(KEEP_GRAMMAR)],

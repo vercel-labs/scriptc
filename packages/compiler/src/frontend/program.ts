@@ -43,6 +43,7 @@ import { builtinModules } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as ts from "./ts7/adapter.js";
+import { opensWithUseStrict } from "./directive-prologue.js";
 import { withoutParenthesesTypeWrappers } from "./outer-expressions.js";
 import { padded } from "./define-branches.js";
 import { InternalCompilerError } from "../errors.js";
@@ -59,6 +60,8 @@ import {
   unsupportedDiag,
 } from "../diagnostics/diagnostic.js";
 import {
+  hasProjectCustomConditions,
+  projectModeConditions,
   isInstalledPackagePath,
   isInstalledSourcePackage,
   isNodeModulesPath,
@@ -70,6 +73,7 @@ import {
   packageImportTarget,
   projectDeclarationSiblingOf,
   projectDtsRuntimeSibling,
+  registerPackageImportTwin,
   resolveBareModule,
   resolveNodeRuntimeModule,
   resolveProjectModule,
@@ -80,6 +84,7 @@ import {
   resolveTypeDirective,
   resolveTypesAsProject,
   type ProjectTypeResolution,
+  setProjectCustomConditions,
   setProjectPathMappings,
   setProjectRealm,
 } from "./resolve.js";
@@ -90,6 +95,7 @@ import type { SpecifierBoundContext } from "./specifier-bounds.js";
 import {
   isNpmStaticPackage,
   npmStaticActive,
+  npmStaticDeclarationManifest,
   npmStaticFsShadow,
   programBuiltinAliasSource,
   clearProgramBuiltinAliasCache,
@@ -228,7 +234,6 @@ import { jsInferenceEnabled } from "./js-inference.js";
 import { inferredJsDiagnosticSuppressed } from "./inferred-js-diagnostics.js";
 import {
   containsJsx,
-  firstJsx,
   jsxEmitName,
   jsxEmitPlan,
   jsxPragmas,
@@ -880,18 +885,35 @@ export interface LoadResult {
   libraryWorld?: () => ts.Program;
 }
 
+/** The companion declarations TypeScript pairs with a runtime JavaScript
+ * file (`x.d.mts` with `x.mjs`, `x.d.cts` with `x.cjs`, `x.d.ts` with
+ * `x.js`), in the order its resolver tries them. */
+function declarationCandidatesForRuntimeFile(file: string): string[] {
+  const extension = /\.(mjs|cjs|js)$/.exec(file)?.[1];
+  if (extension === undefined) return [];
+  const stem = file.slice(0, -(extension.length + 1));
+  if (extension === "mjs") return [`${stem}.d.mts`, `${stem}.d.ts`];
+  if (extension === "cjs") return [`${stem}.d.cts`, `${stem}.d.ts`];
+  return [`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`];
+}
+
+/** The companion declaration file of a JavaScript module: the file
+ * TypeScript resolves an import of the module to, so every caller types the
+ * module's exports by it. Null when the module ships no declaration beside
+ * it. The pairing is the one declarationReexportTarget and
+ * declarationHasRuntimeFile use. */
+export function companionDeclarationFile(file: string): string | null {
+  for (const candidate of declarationCandidatesForRuntimeFile(file))
+    if (trackedFileExists(candidate)) return candidate;
+  return null;
+}
+
 function declarationReexportTarget(fromFile: string, specifier: string): string | null {
   const base = resolve(dirname(fromFile), specifier);
   const candidates: string[] = [];
-  const extension = /\.(mjs|cjs|js)$/.exec(base)?.[1];
-  if (extension !== undefined) {
-    const stem = base.slice(0, -(extension.length + 1));
-    if (extension === "mjs") candidates.push(`${stem}.d.mts`, `${stem}.d.ts`);
-    else if (extension === "cjs") candidates.push(`${stem}.d.cts`, `${stem}.d.ts`);
-    else candidates.push(`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`);
-  } else {
-    candidates.push(base, `${base}.d.ts`, `${base}.d.mts`, `${base}.d.cts`);
-  }
+  const paired = declarationCandidatesForRuntimeFile(base);
+  if (paired.length > 0) candidates.push(...paired);
+  else candidates.push(base, `${base}.d.ts`, `${base}.d.mts`, `${base}.d.cts`);
   candidates.push(
     resolve(base, "index.d.ts"),
     resolve(base, "index.d.mts"),
@@ -1315,7 +1337,7 @@ function createRequireProgramRoots7(program: ts.Program): string[] {
     for (const { callee, spec } of calls) {
       if (!isCreateRequireBinding7(program, callee)) continue;
       if (canonicalBuiltinModule(spec) !== null) continue;
-      let target = resolveProjectModule(sf.fileName, spec);
+      let target = resolveProjectModule(sf.fileName, spec, "require");
       if (target === null && !spec.startsWith("#")) {
         const npm = resolveNpmImport7(sf.fileName, spec, "require");
         if (
@@ -1511,7 +1533,15 @@ function entryPackageProgramRoots7(
     // tsconfig path, that lands on the entry package's JavaScript, on an
     // opted-in package's, or on a source package's (tsgo's own walk loads
     // no JavaScript under node_modules).
-    const target = resolveProjectModule(from, spec);
+    const target = resolveProjectModule(from, spec, kind);
+    if (
+      target !== null &&
+      spec.startsWith("#") &&
+      program.getSourceFile(target)?.isDeclarationFile
+    ) {
+      const sibling = registerPackageImportTwin(from, spec, target);
+      if (sibling !== null) return program.getSourceFile(sibling) === undefined ? sibling : null;
+    }
     if (
       target !== null &&
       (belongsToEntry(target) ||
@@ -1562,6 +1592,7 @@ function entryPackageProgramRoots7(
     if (sf.isDeclarationFile) continue;
     for (const specifier of sf.imports) {
       if (!ts.isStringLiteralLike(specifier)) continue;
+      if (specifier.text.startsWith("#") && erasedSpecifier(specifier)) continue;
       const root = rootOf(sf.fileName, specifier.text, moduleSpecifierKind7(specifier));
       if (root !== null) roots.add(root);
     }
@@ -1650,32 +1681,22 @@ function moduleSpecifierKind7(specifier: ts.StringLiteralLike): "import" | "requ
 }
 
 /** The program's files with JSX, lowered with the project's jsx settings
- * and each file's pragmas, or the refusal of a setting that emits no calls.
- * TypeScript files (.ts, .mts, .cts) cannot hold JSX; without a jsx setting
- * the checker already rejects any JSX (TS17004). */
+ * and each file's pragmas. A setting that leaves JSX to another transform
+ * (`preserve`, `react-native`) lowers it with the runtime the file's
+ * settings name, which is the classic factory unless an import source
+ * selects the automatic runtime. TypeScript files (.ts, .mts, .cts) cannot
+ * hold JSX; without a jsx setting the checker already rejects any JSX
+ * (TS17004). */
 function lowerProgramJsx7(
   program: ts.Program,
   options: ts.Ts7CompilerOptions,
-): { sources: Map<string, LoweredJsx>; refusal: ScrDiagnostic | null } {
+): Map<string, LoweredJsx> {
   const sources = new Map<string, LoweredJsx>();
   const mode = jsxEmitName(options.jsx as string | number | undefined);
-  if (mode === undefined) return { sources, refusal: null };
+  if (mode === undefined) return sources;
   const contextTypes = jsxContextTypes7(program);
   for (const sf of program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile || /\.[mc]?ts$/.test(sf.fileName) || !containsJsx(sf)) continue;
-    const at = firstJsx(sf)!;
-    const loc = { file: sf.fileName, start: ts.tokenStartOfNode(at), end: at.end };
-    if (mode === "preserve" || mode === "react-native") {
-      return {
-        sources,
-        refusal: {
-          code: "SC1090",
-          message: `JSX with "jsx": "${mode}" is not supported: that setting keeps JSX in the output instead of lowering it to calls`,
-          loc,
-          hint: 'set "jsx" to "react", "react-jsx" or "react-jsxdev" in the project tsconfig',
-        },
-      };
-    }
     const plan = jsxEmitPlan(
       {
         jsx: mode,
@@ -1688,7 +1709,7 @@ function lowerProgramJsx7(
     );
     sources.set(sf.fileName, lowerJsx(sf, plan, contextTypes));
   }
-  return { sources, refusal: null };
+  return sources;
 }
 
 /** The constraint the rewrite places on a JSX slot expression that needs
@@ -1705,6 +1726,7 @@ function lowerProgramJsx7(
 function jsxContextTypes7(program: ts.Program): JsxContextTypes {
   let checker: ReturnType<ts.Program["getTypeChecker"]> | null = null;
   const cached = new Map<ts.Expression, string | undefined>();
+  const elements = new Map<JsxOpening7, JsxElementProps7 | null>();
   return (expression, helpers) => {
     if (!/\.[mc]?tsx$/i.test(expression.getSourceFile().fileName)) return undefined;
     if (cached.has(expression)) return cached.get(expression);
@@ -1713,7 +1735,16 @@ function jsxContextTypes7(program: ts.Program): JsxContextTypes {
       try {
         checker ??= program.getTypeChecker();
         const slot = jsxSlot7(expression);
-        text = slot === null ? undefined : jsxElementSlotText7(checker, slot, helpers);
+        if (slot !== null) {
+          // All slots of one element use the same arm. Scan its attributes
+          // and spell the selector once, not once per callback.
+          let element = elements.get(slot.opening);
+          if (element === undefined) {
+            element = jsxElementPropsTag7(checker, slot.opening) ?? null;
+            elements.set(slot.opening, element);
+          }
+          if (element !== null) text = jsxElementSlotText7(checker, slot, helpers, element);
+        }
         if (text === undefined) {
           const contextual = jsxContextTypeText7(checker, expression);
           // A spread supplies only the props its object has: the element's
@@ -1742,26 +1773,36 @@ type JsxChecker = ReturnType<ts.Program["getTypeChecker"]>;
  * module-private prop type) usable, because the indexed access resolves where
  * the component is declared. A union props type is narrowed to the arm the
  * element's discriminant selects, since indexing the union itself would lose
- * it. Undefined for an intrinsic tag, a tag that is not an entity name, a
- * `key` or `ref` (which JSX types itself), a union no single discriminant
- * selects, and a generic component (whose instantiated props the printed
- * contextual type names). */
+ * it; a spread reads the whole props type, union or not. Undefined for an
+ * intrinsic tag, a tag that is not an entity name, a `key` or `ref` (which JSX
+ * types itself), a member of a union no single discriminant selects, and a
+ * generic component (whose instantiated props the printed contextual type
+ * names). */
 function jsxElementSlotText7(
   checker: JsxChecker,
   slot: JsxSlot7,
   helpers: JsxTypeHelpers,
+  element: JsxElementProps7,
 ): string | undefined {
-  const element = jsxElementPropsTag7(checker, slot.opening);
-  if (element === undefined) return undefined;
   const props = `${helpers.known()}<${helpers.props()}<typeof ${element.tagText}>>`;
   // A spread provides only some props; the element's other attributes supply
-  // the rest, and which union arm they select is the printed contextual type.
-  if (slot.name === null)
-    return element.arm === undefined
-      ? `${helpers.partial()}<${props} & { ref?: any; key?: any }>`
-      : undefined;
-  const target =
-    element.arm === undefined ? props : `${helpers.arm()}<${props}, ${element.arm.text}>`;
+  // the rest. A spread's contextual type is the whole props type, not the arm
+  // the attributes select, and the partial helper distributes over a union,
+  // so a union props type is named through the tag too rather than printed
+  // whole at every spread.
+  if (slot.name === null) return `${helpers.partial()}<${props} & { ref?: any; key?: any }>`;
+  // A member of a union no single arm answers keeps the printed contextual
+  // type, which is the member's own type rather than the props type.
+  if (element.props.isUnionType() && element.arm === undefined) return undefined;
+  let target = props;
+  if (element.arm !== undefined) {
+    // Omitted discriminants come from the props type, so sites selecting the
+    // same arm share an alias. Explicit literals belong to this element;
+    // all its slots reference one alias instead of repeating the literals.
+    const scope = element.arm.omits ? element.props : slot.opening;
+    const discriminants = helpers.discriminants(scope, element.arm.type, element.arm.discriminants);
+    target = `${helpers.arm()}<${props}, ${discriminants}>`;
+  }
   if (slot.name === "children" && slot.index !== undefined) {
     // One child of several is typed by one member of the children prop, and
     // the element passes them as an array or a tuple in source order.
@@ -1789,14 +1830,18 @@ function jsxPropertyType7(
   return symbol === undefined ? undefined : checker.getTypeOfSymbolAtLocation(symbol, location);
 }
 
+type JsxOpening7 = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
+type JsxElementProps7 = { tagText: string; props: ts.Type; arm?: JsxArm7 };
+
 /** The tag of a value-based element whose props type the tag names exactly:
  * a function component checked against one non-generic call signature, or a
  * class component. A union props type carries the discriminant the element
- * provides, so the selected arm names the callback the site checked. */
+ * provides, so the selected arm, when one is, names the callback the site
+ * checked. */
 function jsxElementPropsTag7(
   checker: JsxChecker,
-  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
-): { tagText: string; props: ts.Type; arm?: { type: ts.Type; text: string } } | undefined {
+  opening: JsxOpening7,
+): JsxElementProps7 | undefined {
   const tagText = jsxValueTagText(opening.tagName);
   if (tagText === undefined) return undefined;
   const tagType = checker.getTypeAtLocation(opening.tagName);
@@ -1817,35 +1862,216 @@ function jsxElementPropsTag7(
   if (!props.isUnionType()) return { tagText, props };
   // Indexing the union would lose the arm the element's discriminant selects.
   const arm = jsxDiscriminant7(checker, props, opening);
-  return arm === undefined ? undefined : { tagText, props, arm };
+  return arm === undefined ? { tagText, props } : { tagText, props, arm };
 }
 
-/** The type literal an element's literal attribute uses to select one arm of
- * a union props type, or undefined when no single arm is selected. */
+/** The arm of a union of props types that the element's discriminants
+ * select, with the discriminants as a type literal. */
+type JsxArm7 = {
+  type: ts.Type;
+  /** The discriminants that narrowed the union, as the type literal the arm
+   * helper's second argument takes: `{ kind: "left"; size: "s" }`. */
+  discriminants: string;
+  /** Whether the discriminants spell an optional member the element omits,
+   * which the props type rather than the element's own text gives. */
+  omits: boolean;
+};
+
+/** A union property symbol's check flags that make it a discriminant: its
+ * type differs between arms and one arm's is a literal type. */
+const JSX_DISCRIMINANT_CHECK_FLAGS = /* HasNonUniformType */ 64 | /* HasLiteralPart */ 128;
+
+/** One value the element gives a discriminant property: an attribute's
+ * literal, or `undefined` for an optional property the element omits. */
+type JsxDiscriminator7 = {
+  name: string;
+  /** The value as type text (`"left"`, `1`, `true`, `undefined`). */
+  text: string;
+  /** An optional property the element omits, read as `undefined`. */
+  omitted: boolean;
+  accepts(member: ts.Symbol, type: ts.Type): boolean;
+};
+
+/** The one arm of a union props type that the element's discriminants
+ * select, the way the checker narrows the contextual type of a JSX element's
+ * attributes: every attribute whose name is a discriminant property and whose
+ * value is a literal, and `undefined` for every optional discriminant
+ * property the element omits, keeps the arms whose member accepts the value;
+ * a discriminant no arm accepts is skipped. Every discriminant takes part, so
+ * an arm the checker excluded through another attribute (an arm with
+ * `kind: string` beside the `kind: "left"` one) is not kept. Undefined when
+ * the discriminants select no single arm, or when the checker would narrow by
+ * a value the rewrite cannot spell. */
 function jsxDiscriminant7(
   checker: JsxChecker,
   props: ts.Type,
   opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
-): { type: ts.Type; text: string } | undefined {
+): JsxArm7 | undefined {
+  const isDiscriminant = (name: string): boolean => {
+    const symbol = checker.getPropertyOfType(props, name);
+    return (
+      symbol !== undefined &&
+      (symbol.checkFlags & JSX_DISCRIMINANT_CHECK_FLAGS) === JSX_DISCRIMINANT_CHECK_FLAGS
+    );
+  };
+  const discriminators: JsxDiscriminator7[] = [];
+  const given = new Set<string>();
   for (const property of opening.attributes.properties.nodes) {
     if (!ts.isJsxAttribute(property) || !ts.isIdentifier(property.name)) continue;
-    const attribute = property.name.text;
-    if (attribute === undefined) continue;
+    const name = property.name.text;
+    if (name === undefined) continue;
+    given.add(name);
+    if (!isDiscriminant(name) || !jsxPossiblyDiscriminantValue7(property.initializer)) continue;
+    // The checker narrows by this value; one the rewrite cannot spell as a
+    // literal type would leave the helper keeping arms the checker excluded.
     const literal = jsxAttributeLiteral7(property.initializer);
-    if (literal === undefined) continue;
-    const name = /^[A-Za-z_$][\w$]*$/.test(attribute) ? attribute : JSON.stringify(attribute);
-    const matches = props.getTypes().filter((arm) => {
-      const member = checker.getPropertyOfType(arm, attribute);
-      if (member === undefined) return false;
-      const type = checker.getTypeOfSymbolAtLocation(member, opening);
-      return checker
-        .typeToString(type)
-        .split(" | ")
-        .some((part) => part === literal);
+    if (literal === undefined) return undefined;
+    const literalType = jsxAttributeLiteralType7(
+      checker,
+      props,
+      name,
+      property.initializer,
+      literal,
+      opening,
+    );
+    if (literalType === undefined) return undefined;
+    discriminators.push({
+      name,
+      text: literal,
+      omitted: false,
+      accepts: (_member, type) => checker.isTypeAssignableTo(literalType, type),
     });
-    if (matches.length === 1) return { type: matches[0]!, text: `{ ${name}: ${literal} }` };
+  }
+  for (const symbol of checker.getPropertiesOfType(props)) {
+    const name = ts.symbolName(symbol);
+    if ((symbol.flags & ts.SymbolFlags.Optional) === 0 || given.has(name)) continue;
+    if (!isDiscriminant(name)) continue;
+    discriminators.push({
+      name,
+      text: "undefined",
+      omitted: true,
+      accepts: (member, type) =>
+        (member.flags & ts.SymbolFlags.Optional) !== 0 || jsxAcceptsUndefined7(type),
+    });
+  }
+  const arms = props.getTypes();
+  let selected = arms.map(() => true);
+  const used: JsxDiscriminator7[] = [];
+  for (const discriminator of discriminators) {
+    const accepted: boolean[] = [];
+    for (const [index, arm] of arms.entries()) {
+      if (!selected[index]) {
+        accepted.push(false);
+        continue;
+      }
+      const member = checker.getPropertyOfType(arm, discriminator.name);
+      // An index signature also answers the member; the helper reads it the
+      // same way, but the rewrite does not judge it here.
+      if (member === undefined && checker.getIndexInfosOfType(arm).length > 0) return undefined;
+      accepted.push(
+        member !== undefined &&
+          discriminator.accepts(member, checker.getTypeOfSymbolAtLocation(member, opening)),
+      );
+    }
+    if (!accepted.some(Boolean)) continue;
+    // An omitted member that keeps every arm still selected changes nothing,
+    // so only the ones that narrow are spelled: the props type has one per
+    // optional discriminant, and an element names few of them.
+    if (discriminator.omitted && accepted.every((keep, index) => keep === selected[index]))
+      continue;
+    selected = accepted;
+    used.push(discriminator);
+  }
+  const chosen = arms.filter((_, index) => selected[index]);
+  if (used.length === 0 || chosen.length !== 1) return undefined;
+  const members = used.map((discriminator) => {
+    const key = /^[A-Za-z_$][\w$]*$/.test(discriminator.name)
+      ? discriminator.name
+      : JSON.stringify(discriminator.name);
+    return `${key}: ${discriminator.text}`;
+  });
+  return {
+    type: chosen[0]!,
+    discriminants: `{ ${members.join("; ")} }`,
+    omits: used.some((discriminator) => discriminator.omitted),
+  };
+}
+
+/** Whether the checker reads a JSX attribute value as a possible discriminant
+ * (TypeScript's isPossiblyDiscriminantValue): a literal, a name, or a
+ * property access, not a computed value. */
+function jsxPossiblyDiscriminantValue7(value: ts.JsxAttributeValue | undefined): boolean {
+  if (value === undefined) return true;
+  if (!ts.isJsxExpression(value)) return jsxPossiblyDiscriminantValue7Expression(value);
+  return (
+    value.expression === undefined || jsxPossiblyDiscriminantValue7Expression(value.expression)
+  );
+}
+
+function jsxPossiblyDiscriminantValue7Expression(expression: ts.Node): boolean {
+  while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+  if (ts.isPropertyAccessExpression(expression))
+    return jsxPossiblyDiscriminantValue7Expression(expression.expression);
+  switch (expression.kind) {
+    case ts.SyntaxKind.Identifier:
+    case ts.SyntaxKind.StringLiteral:
+    case ts.SyntaxKind.NumericLiteral:
+    case ts.SyntaxKind.BigIntLiteral:
+    case ts.SyntaxKind.NoSubstitutionTemplateLiteral:
+    case ts.SyntaxKind.TrueKeyword:
+    case ts.SyntaxKind.FalseKeyword:
+    case ts.SyntaxKind.NullKeyword:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** The literal type of a JSX attribute value whose type text is `literal`,
+ * or undefined when the checker reads it otherwise. The checker does not
+ * answer every attribute value's literal type at its location (a string
+ * attribute reads as `any`), so a literal is also found among the member
+ * types of the arms, where the discriminant property names it. */
+function jsxAttributeLiteralType7(
+  checker: JsxChecker,
+  props: ts.Type,
+  name: string,
+  value: ts.JsxAttributeValue | undefined,
+  literal: string,
+  location: ts.Node,
+): ts.Type | undefined {
+  const isLiteral = (type: ts.Type): boolean =>
+    (type.flags & ts.TypeFlags.Literal) !== 0 && checker.typeToString(type) === literal;
+  const expression =
+    value === undefined ? undefined : ts.isJsxExpression(value) ? value.expression : value;
+  if (expression !== undefined) {
+    const type = checker.getTypeAtLocation(expression);
+    if (isLiteral(type)) return type;
+  }
+  const candidates =
+    value === undefined || literal === "true" || literal === "false"
+      ? [checker.getBooleanType()]
+      : [];
+  for (const arm of props.getTypes()) {
+    const member = checker.getPropertyOfType(arm, name);
+    if (member !== undefined) candidates.push(checker.getTypeOfSymbolAtLocation(member, location));
+  }
+  for (const candidate of candidates) {
+    const parts = candidate.isUnionType() ? ts.constituentTypes(candidate) : [candidate];
+    const found = parts.find(isLiteral);
+    if (found !== undefined) return found;
   }
   return undefined;
+}
+
+/** Whether `undefined` is assignable to a member type. */
+function jsxAcceptsUndefined7(type: ts.Type): boolean {
+  const accepting =
+    ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown;
+  if ((type.flags & accepting) !== 0) return true;
+  return (
+    type.isUnionType() && ts.constituentTypes(type).some((part) => (part.flags & accepting) !== 0)
+  );
 }
 
 /** A JSX attribute value that is a literal type, as type text. */
@@ -1909,7 +2135,7 @@ function jsxContextTypeText7(checker: JsxChecker, expression: ts.Expression): st
  * by JSX.IntrinsicElements; a fragment has no tag; a ref, a key and one of
  * several children keep the contextual type the checker reported). */
 interface JsxSlot7 {
-  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement;
+  opening: JsxOpening7;
   /** The props member the expression fills; null for a spread of props. */
   name: string | null;
   /** For one child of several: its position among the element's children. */
@@ -2013,6 +2239,16 @@ function loadProgram7(
   overlayer?: (program: ts.Program, round: number) => ReadonlyMap<string, string> | null,
 ): LoadResult & { disposeAll: () => void } {
   const config = adoptProjectConfig7(host, entryPath);
+  const customConditions = config.options.customConditions;
+  setProjectCustomConditions(customConditions);
+  // The checker shares its conditions across all packages. A project may
+  // opt into the other loader's branch, but a static package must still
+  // distinguish import from require. Serve those extra matches only in
+  // project manifests, in their original key order.
+  const modes = projectModeConditions();
+  if (packageRoots !== null && customConditions && modes.length > 0) {
+    config.options.customConditions = customConditions.filter((key) => !modes.includes(key));
+  }
   const configuredPaths = config.options["paths"];
   setProjectPathMappings(
     configuredPaths !== undefined && typeof configuredPaths === "object" && configuredPaths !== null
@@ -2255,12 +2491,10 @@ function loadProgram7(
     }
     // JSX: the program above checks the files as written; the program the
     // lowering compiles holds them with their JSX lowered.
-    const jsx = lowerProgramJsx7(program, options);
+    const jsxSources = lowerProgramJsx7(program, options);
     let tscWorld: LoadResult["tscWorld"];
     const declBoundaryNotes: ScrDiagnostic[] = [];
-    if (jsx.refusal !== null) {
-      config.diags.push(jsx.refusal);
-    } else if (jsx.sources.size > 0) {
+    if (jsxSources.size > 0) {
       const original = program;
       // The project world must read the original text too, so it is built
       // before the rewritten files are served, and only when it is needed.
@@ -2271,7 +2505,7 @@ function loadProgram7(
         diagnostics: () => diagnostics,
         projectWorld: errors ? host.createProgram(programRoots, options, false, lineage) : null,
       };
-      for (const [file, lowered] of jsx.sources) host.addVirtualFile(file, lowered.text);
+      for (const [file, lowered] of jsxSources) host.addVirtualFile(file, lowered.text);
       program = host.createProgram([...programRoots, overridesDtsPath()], options, false, lineage);
     } else if (projector !== undefined) {
       // The declaration-typed boundary: user files typed from package
@@ -2337,7 +2571,7 @@ function loadProgram7(
     // tsc gate keeps reading the files as written. loadProgram resets the
     // overlay registry before the lowering world's load.
     const overlayOriginals = new Map<string, string | null>();
-    if (overlayer !== undefined && jsx.refusal === null) {
+    if (overlayer !== undefined) {
       // Rounds: structural rewrites, then the typed overlay of the rebuilt
       // program (shape-inference/index.ts).
       const timeShapes = process.env["SCRIPTC_DEBUG_SHAPE_TIME"] !== undefined;
@@ -2515,9 +2749,9 @@ function loadProgram7(
       },
       externalTypes,
       externalTypeSpecifiersByFile,
-      ...(tscWorld === undefined ? {} : { jsxSources: jsx.sources }),
+      ...(tscWorld === undefined ? {} : { jsxSources }),
       ...(tscWorld === undefined ? {} : { tscWorld }),
-      ...(tscWorld === undefined || jsx.sources.size === 0
+      ...(tscWorld === undefined || jsxSources.size === 0
         ? {}
         : { jsxGateWorld: () => tscWorld.program }),
       projectWorld: () =>
@@ -2795,7 +3029,13 @@ export function loadProgram(
   const scriptcManifest = (path: string): string | undefined => {
     if (!path.endsWith("package.json")) return undefined;
     const source = trackedReadSource(path);
-    return source === null ? undefined : (scriptcConditionManifestAt(path, source) ?? undefined);
+    if (source === null) return undefined;
+    if (hasProjectCustomConditions() && npmStaticPackageOfPath(path) !== null) {
+      const manifest = npmStaticDeclarationManifest(path, source);
+      return scriptcConditionManifestAt(path, manifest) ?? manifest;
+    }
+    const modes = npmShadow === null ? undefined : projectModeConditions();
+    return scriptcConditionManifestAt(path, source, modes) ?? undefined;
   };
   const fsShadow = {
     readFile: (path: string) =>
@@ -3538,9 +3778,18 @@ export function bindingEarlyUse7(
   }
   if (bindings.size === 0) return null;
   const stmts = sf.statements.nodes;
+  // Only hoisted FUNCTIONS are followed transitively. A class statement's
+  // definition-time expressions (heritage, computed keys, static
+  // initializers) run at its own statement, not when the class is named: a
+  // class declared before this binding is a scan root already, and one
+  // declared after it cannot evaluate anything before the binding
+  // initializes. Following classes here also counted a field's computed key
+  // (`[key] = …`) as a read whenever a prefix arrow named the class
+  // (`u => u instanceof C`), which refused a module-level `const key =
+  // Symbol()` that a class defined later keys a field by.
   const hoisted = new Map<ts.Symbol, ts.Statement>();
   for (const s of stmts) {
-    if ((ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s)) && s.name) {
+    if (ts.isFunctionDeclaration(s) && s.name) {
       const sym = checker.getSymbolAtLocation(s.name);
       if (sym) hoisted.set(sym, s);
     }
@@ -4614,6 +4863,25 @@ function voidCallResultReadDiags7(
       return voidType(checker.getTypeAtLocation(parent.left));
     return truthinessPosition(node);
   };
+  // The scan asks the type of every call expression, and the callee checks
+  // ask the symbol and type of each callee — the same nodes the speculative
+  // whole-program analyses that follow ask about again. One batch answers
+  // them all.
+  const callNodes: ts.Node[] = [];
+  const calleeNodes: ts.Node[] = [];
+  for (const sf of files) {
+    if (sf.isDeclarationFile) continue;
+    ts.walkPreorder(sf, (node) => {
+      if (!ts.isCallExpression(node)) return undefined;
+      callNodes.push(node);
+      const callee = node.expression;
+      calleeNodes.push(callee);
+      if (ts.isPropertyAccessExpression(callee)) calleeNodes.push(callee.name);
+      return undefined;
+    });
+  }
+  checker.prefetchTypeQueries(callNodes.concat(calleeNodes));
+  checker.prefetchSymbolsAtExact(calleeNodes);
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
     const stack: ts.Node[] = [sf];
@@ -5149,13 +5417,21 @@ export function isCjsJsFile(sf: ts.SourceFile, program?: ts.Program): boolean {
   return isCjsJsFile7(sf, program);
 }
 
+/** Prologue answers per statement list, read once per list: answering walks
+ * the comments in front of the directive (getText()), and one file-level
+ * prologue is asked about for every unresolved write in its scope. Keys are
+ * per-parse statement lists, so an entry dies with its AST. */
+const strictPrologueAnswers = new WeakMap<readonly ts.Statement[], boolean>();
+
+/** Whether a statement list opens with a "use strict" directive, from the
+ * literal's source text — the same rule the early-error pass applies, so the
+ * lowering and the preflight agree on a scope's strictness. */
 function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
-  for (const statement of statements) {
-    if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression))
-      return false;
-    if (statement.expression.text === "use strict") return true;
-  }
-  return false;
+  const known = strictPrologueAnswers.get(statements);
+  if (known !== undefined) return known;
+  const answer = opensWithUseStrict(statements);
+  strictPrologueAnswers.set(statements, answer);
+  return answer;
 }
 
 /** Whether `node` runs in strict mode code: inside a class body, a function
@@ -8028,7 +8304,7 @@ function resolveImport7(
    * classify it. The walks that model real loads pass the default. */
   reportMiss = true,
 ): ts.SourceFile | null {
-  const resolved = resolveProjectModule(from.fileName, specifier);
+  const resolved = resolveProjectModule(from.fileName, specifier, resolutionKind);
   if (resolved !== null) return program.getSourceFile(resolved) ?? null;
   // A JSON document is data, not a package's module surface: Node reads it in
   // any module system, and a compiled package requires its own data files
@@ -9558,13 +9834,18 @@ function preflightGate7(load: LoadResult): PreflightGate {
   const { program, entry } = load;
   const diags: ScrDiagnostic[] = [];
   const unselectedPackageJsFile = unselectedPackageJsFilePredicate(entry.fileName);
-  const toPassthrough = (d: ts.Diagnostic): ScrDiagnostic => {
+  const toPassthrough = (d: ts.Diagnostic): ScrDiagnostic | null => {
     const message = ts.flattenDiagnosticMessageText(d, "\n");
     // File-less (global/options) diagnostics anchor at the entry with a
     // zero span, exactly like the 5.9.3 lane's `d.start ?? 0` fallback.
     const file = d.fileName ?? entry.fileName;
     const start = d.fileName !== undefined ? d.pos : 0;
     const end = d.fileName !== undefined ? d.end : 0;
+    // A JavaScript class may redeclare an inherited field without an
+    // initializer: Node defines the own property again as undefined at this
+    // class's field position. TypeScript's TS2612 asks for an initializer;
+    // the lowering resets the shared slot instead.
+    if (d.code === 2612 && d.fileName !== undefined && isJsSourceFileName(d.fileName)) return null;
     // A JavaScript source's `refuse`/`rewrite` code names the construct
     // scriptc does not lower (tsc-codes.ts): the user sees what is missing
     // instead of TypeScript's opinion about legal JavaScript.
@@ -10023,6 +10304,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
     const moduleFormat: ScrDiagnostic[] = [];
     for (const d of errorsOf(world)) {
       const diag = toPassthrough(d);
+      if (diag === null) continue;
       if (projectModule !== null && (d.code === 1202 || d.code === 1203)) {
         moduleFormat.push(diag);
         continue;
@@ -10055,6 +10337,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
       const own = [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)];
       for (const d of keptErrors(program, own)) {
         const diag = toPassthrough(d);
+        if (diag === null) continue;
         diag.message = `${diag.message} (in the call this JSX lowers to)`;
         diags.push(diag);
       }

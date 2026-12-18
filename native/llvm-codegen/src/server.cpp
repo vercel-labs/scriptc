@@ -1,6 +1,7 @@
 #include "server.h"
 
 #include "diagnostics.h"
+#include "link.h"
 
 #ifdef _WIN32
 
@@ -296,7 +297,13 @@ void serveOne(int Fd, const std::string &Cwd, std::vector<std::string> &Args) {
 void serveSession(int Fd) {
   std::string Cwd;
   std::vector<std::string> Args;
-  while (readRequest(Fd, Cwd, Args)) serveOne(Fd, Cwd, Args);
+  while (readRequest(Fd, Cwd, Args)) {
+    serveOne(Fd, Cwd, Args);
+    // lld's crash recovery reports that the engine cannot hold another
+    // link. The answer is written; the server stops and the next build
+    // starts a fresh one.
+    if (scriptc::lldCannotRunAgain()) break;
+  }
 }
 
 } // namespace
@@ -368,6 +375,7 @@ int serve(int Argc, char **Argv) {
     }
     serveSession(Client);
     close(Client);
+    if (scriptc::lldCannotRunAgain()) break;
   }
   close(Listener);
   unlink(Address.sun_path);

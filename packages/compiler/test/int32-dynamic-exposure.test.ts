@@ -151,6 +151,42 @@ test("a dynamic TextEncoder input keeps int32 fields", async () => {
   expect(slots.isField(cls.name, "kind")).toBe(true);
 });
 
+const errorTesting = `
+class Node {
+  kind: number;
+  constructor(kind: number) {
+    this.kind = kind;
+  }
+}
+
+function describe(value: unknown): string {
+  return value instanceof Error ? value.message : String(value);
+}
+
+const values: unknown[] = [new Node(1), new Node(2)];
+let total = 0;
+for (const value of values) if (value instanceof Node) total += value.kind;
+console.log(total, values, describe(new Error("x")), describe(3));
+`;
+
+test("an Error test of a dynamic value keeps int32 fields", async () => {
+  const mod = await lowered(errorTesting);
+  const storing = mod.functions
+    .filter((fn) => dynamicFieldStores({ ...mod, functions: [fn] }).all)
+    .map((fn) => fn.name);
+  expect(storing).toEqual([]);
+  expect(
+    mod.functions.some((fn) =>
+      JSON.stringify(fn.body).includes('"fn":"dyn.inheritsErrorPrototype"'),
+    ),
+  ).toBe(true);
+  const slots = analyzeInt32Slots(mod);
+  const cls = mod.classes!.find(
+    (c) => (c.jsName ?? c.name) === "Node" || c.name.endsWith(".Node"),
+  )!;
+  expect(slots.isField(cls.name, "kind")).toBe(true);
+});
+
 test("adopting checked casts keep int32 fields of dynamically reached classes", async () => {
   const mod = await lowered(adopting);
   const adopts = mod.functions.filter((fn) =>

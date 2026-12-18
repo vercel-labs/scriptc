@@ -37,6 +37,7 @@ import { NODE_GLOBALS_WITHOUT_NATIVE } from "./host-globals.js";
 import { hostGlobalValue } from "./host-global-values.js";
 import {
   nodeGlobalKind,
+  nodeGlobalObjectReadsRuntimeMembers,
   nodeGlobalObjectMemberKind,
   nodeGlobalObjectMembers,
   nodeModuleMemberKind,
@@ -551,10 +552,12 @@ export function nodeGlobalObjectOf(lowerer: Lowerer, expr: ts.Expression): strin
  * without a refusal: a name the object does not have (undefined) and the
  * cheap exact data members. Null for everything else — a function member,
  * a value the table only refuses by name, a member whose declaration
- * describes a value the object itself carries. Callers that must fall
- * through to the ordinary member read use this; the property path keeps
- * unloweredGlobalObjectMember, whose refusing function value still models
- * `typeof` and identity for a member without a value lowering. */
+ * describes a value the object itself carries, and a name the census does
+ * not list on an object whose compiled read consults the runtime object
+ * (node-values.ts). Callers that must fall through to the ordinary member
+ * read use this; the property path keeps unloweredGlobalObjectMember, whose
+ * refusing function value still models `typeof` and identity for a member
+ * without a value lowering. */
 export function exactGlobalObjectMember(
   lowerer: Lowerer,
   object: string,
@@ -574,6 +577,12 @@ export function exactGlobalObjectMember(
     return performanceTimeOrigin(lowerer, loc);
   const kind = nodeGlobalObjectMemberKind(object, member);
   if (kind !== null) return null;
+  // A member the census does not list is absent at run time only for an
+  // object whose compiled read answers from the census. `crypto`,
+  // `crypto.subtle` and `Array` keep the ordinary runtime property lookup
+  // (node-values.ts), so a constant-key read answers the value the program
+  // installed, a getter's result, or undefined, as Node does.
+  if (nodeGlobalObjectReadsRuntimeMembers(object)) return null;
   // A name the global function's census does not list is not absent: the
   // function inherits Function.prototype's members.
   if (nodeGlobalKind(object)?.kind === "function") return null;
@@ -623,7 +632,17 @@ export function unloweredGlobalObjectMember(
   }
   if (object === "performance" && member === "timeOrigin")
     return performanceTimeOrigin(lowerer, loc);
-  if (kind === null) return dynUndefinedExpr(loc);
+  if (kind === null) {
+    // A member the census does not list is absent at run time only for an
+    // object whose compiled read answers from the census. `crypto`,
+    // `crypto.subtle` and `Array` keep the ordinary runtime property
+    // lookup: null leaves it to the caller's dynamic read, which answers
+    // the value the program installed, a getter's result, or undefined, as
+    // Node does. Every other object answers from the census
+    // (node-values.ts), which is a statement about the read, not about
+    // Node's object.
+    return nodeGlobalObjectReadsRuntimeMembers(object) ? null : dynUndefinedExpr(loc);
+  }
   if (kind.kind === "function") {
     refuseUnmodeledMember(lowerer, display, node);
     return memberFunctionFence(lowerer, display, member, kind, node, loc);

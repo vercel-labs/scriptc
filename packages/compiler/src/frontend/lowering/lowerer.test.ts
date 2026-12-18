@@ -267,7 +267,18 @@ test("optional union widening keeps refused and missing contracts current", () =
     unionId: lowerer.unions.recursiveRef(recursive, () => "Recursive"),
   };
   expect(lowerer.withUndefinedArmOf(pending)).not.toBeNull();
-  lowerer.unions.finalizeRecursive(recursive, [{ kind: "promise", inner: F64 }, STRING]);
+  const promiseArmed: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([{ kind: "promise", inner: F64 }, STRING]),
+  };
+  const widened = lowerer.withUndefinedArmOf(promiseArmed);
+  expect(widened?.kind).toBe("union");
+  if (widened?.kind !== "union") throw new Error("expected optional promise union");
+  expect(lowerer.unions.get(widened.unionId)?.arms).toHaveLength(3);
+  lowerer.unions.finalizeRecursive(recursive, [
+    { kind: "promise", inner: F64 },
+    { kind: "promise", inner: STRING },
+  ]);
   expect(lowerer.withUndefinedArmOf(pending)).toBeNull();
   expect(lowerer.withUndefinedArmOf(pending)).toBeNull();
 
@@ -667,4 +678,55 @@ test("widthLiftPlan routes a record whose field type widens in a sibling discrim
     }),
   };
   expect(lowerer.widthLiftPlan(armA, union)).toEqual({ how: "discriminantRoute" });
+});
+
+test("reuses completed width plans within one conversion query", () => {
+  const lowerer = context();
+  // Each layer is a record of two fields of the previous layer; the empty
+  // base makes every layer lift into every shallower one, so both fields of
+  // each pair ask the same nested question. The union's two sibling arms
+  // ask it once more apiece.
+  const layers = 30;
+  let prev: IrType = record(lowerer.shapes.intern([]));
+  const levels: IrType[] = [prev];
+  for (let i = 1; i <= layers; i++) {
+    prev = record(
+      lowerer.shapes.intern([
+        { name: "a", type: prev },
+        { name: "b", type: prev },
+      ]),
+    );
+    levels.push(prev);
+  }
+  const union: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([levels[layers - 2]!, levels[layers - 3]!]),
+  };
+  expect(lowerer.widthLiftPlan(levels[layers]!, union)).toBeNull();
+});
+
+test("an overflow plan made under an in-progress assumption does not survive its failure", () => {
+  const lowerer = context();
+  // A source whose index value cannot enter the destination's: the completed
+  // plan is null, but while the pair is marked in progress the overflow
+  // planner answers optimistically. A plan made from that answer must not be
+  // reused by a sibling query after the assumption fails.
+  const sourceId = lowerer.shapes.intern([], false, STRING);
+  const destId = lowerer.shapes.intern([], false, F64);
+  const source = record(sourceId);
+  const dest = record(destId);
+  lowerer.coercions.widthPlanDepth = 1; // an outer conversion query is open
+  try {
+    const key = `ovfp:${sourceId}:${destId}`;
+    lowerer.coercions.planning.add(key);
+    try {
+      expect(lowerer.widthLiftPlan(source, dest)).toEqual({ how: "ovf" });
+    } finally {
+      lowerer.coercions.planning.delete(key);
+    }
+    expect(lowerer.widthLiftPlan(source, dest)).toBeNull();
+  } finally {
+    lowerer.coercions.widthPlanDepth = 0;
+    lowerer.coercions.widthPlans.clear();
+  }
 });

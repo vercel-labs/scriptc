@@ -35,6 +35,12 @@ export function eachStringField(
       visit(node.kind, "kind");
       return;
     }
+    case "arrayRetype": {
+      visit(node.kind, "kind");
+      visit(node.unionId, "unionId");
+      visit(node.fallback, "fallback");
+      return;
+    }
     case "arraySet": {
       visit(node.kind, "kind");
       return;
@@ -676,6 +682,16 @@ export function walkExprFields(node: IrExpr, walker: IrFieldWalker, skipType: bo
       }
       return;
     }
+    case "arrayRetype": {
+      walker.string(node.kind);
+      walker.string(node.unionId);
+      walkExprFields(node.value, walker, skipType);
+      walker.string(node.fallback);
+      if (!skipType) {
+        walkTypeFields(node.type, walker, skipType);
+      }
+      return;
+    }
     case "arrayState": {
       walker.string(node.kind);
       walkExprFields(node.arr, walker, skipType);
@@ -1065,6 +1081,9 @@ export function walkExprFields(node: IrExpr, walker: IrFieldWalker, skipType: bo
       walkExprFields(node.gen, walker, skipType);
       if (node.arg !== undefined && node.arg !== null) {
         walkExprFields(node.arg, walker, skipType);
+      }
+      if (node.rawResult !== undefined && node.rawResult !== null) {
+        walkTypeFields(node.rawResult.record, walker, skipType);
       }
       if (!skipType) {
         walkTypeFields(node.type, walker, skipType);
@@ -2042,6 +2061,10 @@ export function walkTypeFields(node: IrType, walker: IrFieldWalker, skipType: bo
       walker.string(node.kind);
       return;
     }
+    case "i64": {
+      walker.string(node.kind);
+      return;
+    }
     case "jsval": {
       walker.string(node.kind);
       return;
@@ -2130,6 +2153,10 @@ export function walkTypeFields(node: IrType, walker: IrFieldWalker, skipType: bo
       return;
     }
     case "testCtx": {
+      walker.string(node.kind);
+      return;
+    }
+    case "u64": {
       walker.string(node.kind);
       return;
     }
@@ -2222,6 +2249,13 @@ export function replaceChildExpr(node: IrExpr | IrStmt, from: IrExpr, to: IrExpr
     case "arrayNewLen": {
       if (node.length === from) {
         node.length = to;
+        return true;
+      }
+      return false;
+    }
+    case "arrayRetype": {
+      if (node.value === from) {
+        node.value = to;
         return true;
       }
       return false;
@@ -3215,10 +3249,13 @@ export type IrFieldsCurrent = [
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "arrayLit" }>, "kind" | "elems" | "spreads" | "capacity" | "type" | "loc">>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "arrayLit" }>["capacity"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "arrayNewLen" }>, "kind" | "length" | "type" | "loc">>,
+  Unread<FieldsNotRead<Extract<IrExpr, { kind: "arrayRetype" }>, "kind" | "unionId" | "tag" | "value" | "fallback" | "type" | "loc">>,
+  Unread<ValuesNotRead<Extract<IrExpr, { kind: "arrayRetype" }>["tag"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "arrayState" }>, "kind" | "arr" | "index" | "type" | "loc">>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "assignExpr" }>, "kind" | "localId" | "value" | "type" | "loc">>,
-  Unread<FieldsNotRead<Extract<IrExpr, { kind: "awaitExpr" }>, "kind" | "value" | "type" | "adopt" | "loc">>,
+  Unread<FieldsNotRead<Extract<IrExpr, { kind: "awaitExpr" }>, "kind" | "value" | "type" | "adopt" | "unobserved" | "loc">>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "awaitExpr" }>["adopt"]>>,
+  Unread<ValuesNotRead<Extract<IrExpr, { kind: "awaitExpr" }>["unobserved"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "awaitUnionExpr" }>, "kind" | "value" | "promiseTag" | "type" | "loc">>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "awaitUnionExpr" }>["promiseTag"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "bin" }>, "kind" | "op" | "left" | "right" | "type" | "loc">>,
@@ -3248,7 +3285,7 @@ export type IrFieldsCurrent = [
   Unread<FieldsNotRead<Extract<NonNullable<Extract<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>, readonly unknown[]>[number]>, object>, "arg" | "what">>,
   Unread<ValuesNotRead<Extract<NonNullable<Extract<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>, readonly unknown[]>[number]>, object>["arg"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "dynCall" }>, "kind" | "callee" | "receiver" | "calleeName" | "calleeNameValue" | "args" | "spreads" | "type" | "loc">>,
-  Unread<FieldsNotRead<Extract<IrExpr, { kind: "dynCheck" }>, "kind" | "value" | "preserveRefs" | "adopt" | "shared" | "keyIdentity" | "exact" | "partialView" | "inferredSite" | "origin" | "pathIndex" | "pathKey" | "type" | "loc">>,
+  Unread<FieldsNotRead<Extract<IrExpr, { kind: "dynCheck" }>, "kind" | "value" | "preserveRefs" | "adopt" | "shared" | "keyIdentity" | "exact" | "partialView" | "inferredSite" | "origin" | "pathIndex" | "pathKey" | "kindProven" | "type" | "loc">>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["preserveRefs"]>>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["adopt"]>>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["shared"]>>,
@@ -3257,6 +3294,7 @@ export type IrFieldsCurrent = [
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["partialView"]>>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["origin"]>>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["pathIndex"]>>,
+  Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["kindProven"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "dynDestrCheck" }>, "kind" | "value" | "spelling" | "firstProp" | "type" | "loc">>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "dynFrom" }>, "kind" | "value" | "type" | "loc" | "liveRef" | "fnName" | "fnNameMainThreadOnly" | "fnLength">>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynFrom" }>["liveRef"]>>,
@@ -3281,7 +3319,8 @@ export type IrFieldsCurrent = [
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "fieldIncDec" }>, "kind" | "op" | "prefix" | "obj" | "className" | "field" | "fieldDyn" | "type" | "loc">>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "fieldIncDec" }>["prefix"]>>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "fieldIncDec" }>["fieldDyn"]>>,
-  Unread<FieldsNotRead<Extract<IrExpr, { kind: "genResume" }>, "kind" | "mode" | "gen" | "arg" | "type" | "loc">>,
+  Unread<FieldsNotRead<Extract<NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]>, object>, "record">>,
+  Unread<FieldsNotRead<Extract<IrExpr, { kind: "genResume" }>, "kind" | "mode" | "gen" | "arg" | "rawResult" | "type" | "loc">>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "incDec" }>, "kind" | "op" | "prefix" | "localId" | "type" | "loc">>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "incDec" }>["prefix"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "instanceOf" }>, "kind" | "value" | "className" | "type" | "loc">>,
@@ -3442,6 +3481,7 @@ export type IrFieldsCurrent = [
   Unread<FieldsNotRead<Extract<IrType, { kind: "httpClientReq" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "httpReq" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "httpRes" }>, "kind">>,
+  Unread<FieldsNotRead<Extract<IrType, { kind: "i64" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "jsval" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "map" }>, "kind" | "key" | "value">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "mkdtempResult" }>, "kind">>,
@@ -3463,6 +3503,7 @@ export type IrFieldsCurrent = [
   Unread<FieldsNotRead<Extract<IrType, { kind: "string" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "symbol" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "testCtx" }>, "kind">>,
+  Unread<FieldsNotRead<Extract<IrType, { kind: "u64" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "undefinedT" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "union" }>, "kind" | "unionId">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "url" }>, "kind">>,

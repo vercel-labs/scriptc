@@ -118,6 +118,58 @@ interface ClassValidation {
   virtualCalls: Map<string, Map<string, VirtualCallInfo>>;
 }
 
+/** A native integer literal must carry its exact decimal spelling: the
+ * `value` double only reports the nearest double and is never emitted. The
+ * spelling is the closed grammar the format documents, and the range is the
+ * kind's. */
+function validateNativeIntLiteral(
+  kind: "i64" | "u64",
+  spelling: string | undefined,
+  value: number,
+  loc: SrcLoc,
+  err: (message: string, loc: SrcLoc) => void,
+): void {
+  if (spelling === undefined) {
+    err(`${kind} literal requires a decimal spelling`, loc);
+    return;
+  }
+  if (spelling === "-0") {
+    err(`${kind} literal -0 is not allowed`, loc);
+    return;
+  }
+  const decimal = kind === "i64" ? /^-?(?:0|[1-9][0-9]*)$/ : /^(?:0|[1-9][0-9]*)$/;
+  if (!decimal.test(spelling)) {
+    err(`malformed ${kind} literal spelling ${JSON.stringify(spelling)}`, loc);
+    return;
+  }
+  /* The grammar admits any number of digits, and BigInt reads a decimal of
+   * any length: the self-hosted compiler's parse is quadratic in the digit
+   * count, so a spelling longer than the kind's widest value is refused by its
+   * length first. 19 digits hold every i64 and 20 every u64 (10^19 exceeds
+   * 2^63, 10^20 exceeds 2^64), so a longer spelling cannot be in range. */
+  const digits = spelling.length - (spelling.charCodeAt(0) === 0x2d ? 1 : 0);
+  if (digits > (kind === "i64" ? 19 : 20)) {
+    err(`${kind} literal with ${digits} decimal digits is out of range`, loc);
+    return;
+  }
+  const exact = BigInt(spelling);
+  const low = kind === "i64" ? -(2n ** 63n) : 0n;
+  const high = kind === "i64" ? 2n ** 63n - 1n : 2n ** 64n - 1n;
+  if (exact < low || exact > high) err(`${kind} literal ${spelling} is out of range`, loc);
+  if (!Number.isFinite(value)) err(`${kind} literal value must be a finite number`, loc);
+}
+
+/** The arrIntrinsic methods an `i64`/`u64` element array supports: the raw
+ * slot operations, everything that never interprets a slot as a double. */
+const NATIVE_INT_ARRAY_METHODS: ReadonlySet<string> = new Set([
+  "length",
+  "push",
+  "pop",
+  "shift",
+  "slice",
+  "nextPresent",
+]);
+
 export function validateModule(mod: IrModule): IrValidationError[] {
   const errors: IrValidationError[] = [];
   const functionsByName = new Map<string, IrFunction>();
@@ -626,6 +678,7 @@ export function validateModule(mod: IrModule): IrValidationError[] {
   // Hierarchy invariants: bases exist, the graph is acyclic, and every
   // derived class's field list starts with its base's EXACTLY (the prefix
   // layout that makes upcasts pointer reinterprets).
+  let classGraphCyclic = false;
   for (const cls of mod.classes ?? []) {
     if (cls.base === undefined) continue;
     const base = classesByName.get(cls.base);
@@ -651,6 +704,7 @@ export function validateModule(mod: IrModule): IrValidationError[] {
     ) {
       if (seen.has(c.name)) {
         errors.push({ message: `class ${cls.name}: cyclic extends chain`, loc: cls.loc });
+        classGraphCyclic = true;
         break;
       }
       seen.add(c.name);
@@ -667,6 +721,10 @@ export function validateModule(mod: IrModule): IrValidationError[] {
       });
     }
   }
+  // A cyclic base chain has already been diagnosed. Every later walk that
+  // follows bases would loop forever (error.stack's receiver is one), so
+  // stop here: the module is invalid and no further check can be trusted.
+  if (classGraphCyclic) return errors;
   // Family membership is nominal; an instance may have a separately
   // specialized base. The family's inherited prefix must remain valid.
   const physicalRoot = (cls: IrClassDef): IrClassDef | undefined => {
@@ -1112,6 +1170,25 @@ function validateFunction(
   if (fn.asyncCycleCacheGlobal !== undefined && fn.asyncCacheGlobal === undefined) {
     err("an asyncCycleCacheGlobal requires a module asyncCacheGlobal", fn.loc);
   }
+  // Promise and generator payloads travel through the reference settlement
+  // path (retain/release, dyn boxing), which a native 64-bit integer does
+  // not have. Refuse the channel until the payload path carries raw bits.
+  if (fn.async === true && (fn.returnType.kind === "i64" || fn.returnType.kind === "u64")) {
+    err(
+      `an async function cannot return ${fn.returnType.kind} (promise payloads are references)`,
+      fn.loc,
+    );
+  }
+  if (fn.generator !== undefined) {
+    for (const [channel, type] of [
+      ["yield", fn.generator.yieldT],
+      ["return", fn.returnType],
+      ["next", fn.generator.nextT],
+    ] as const) {
+      if (type.kind === "i64" || type.kind === "u64")
+        err(`a generator ${channel} channel cannot be ${type.kind}`, fn.loc);
+    }
+  }
 
   // Virtual slots and constructor ABIs follow physical inheritance only.
   // Erased family identity does not supply their specialized layout or ABI.
@@ -1316,10 +1393,15 @@ function validateFunction(
           e.type.kind !== "f64" &&
           e.type.kind !== "string" &&
           e.type.kind !== "bool" &&
+          e.type.kind !== "i64" &&
+          e.type.kind !== "u64" &&
           e.type.kind !== "union" &&
           e.type.kind !== "dyn"
         ) {
-          err(`logical ${e.op} must be f64|string|bool|union|dyn, got ${e.type.kind}`, e.loc);
+          err(
+            `logical ${e.op} must be f64|string|bool|i64|u64|union|dyn, got ${e.type.kind}`,
+            e.loc,
+          );
         }
         if (e.type.kind === "union") checkTruthyUnion(e.type.unionId, e.loc);
         expectType(e.left, e.type, `logical ${e.op} left`);
@@ -1456,6 +1538,8 @@ function validateFunction(
         return checkUnionExpr(e);
       case "unionRetype":
         return checkUnionRetype(e);
+      case "arrayRetype":
+        return checkArrayRetype(e);
       case "intrinsic":
         return checkIntrinsicExpr(e);
       case "libCall":
@@ -1507,12 +1591,14 @@ function validateFunction(
         // ±Infinity and NaN are real literals (the globals
         // `Infinity`/`NaN`, Number constants) — the backend spells them
         // (bit-encoded f64 in LLVM).
-        // procStream is the ONE non-f64 numLit: process.stdout/stderr as
-        // first-class values mint the stream's fd (1/2) as the scalar —
+        // procStream is the ONE non-f64 numLit: process.stdin/stdout/stderr
+        // as first-class values mint the stream's fd (0/1/2) as the scalar —
         // the prefixStream idiom.
-        if (
+        if (e.type.kind === "i64" || e.type.kind === "u64") {
+          validateNativeIntLiteral(e.type.kind, e.spelling, e.value, e.loc, err);
+        } else if (
           e.type.kind !== "f64" &&
-          !(e.type.kind === "procStream" && (e.value === 1 || e.value === 2))
+          !(e.type.kind === "procStream" && (e.value === 0 || e.value === 1 || e.value === 2))
         ) {
           err("numLit must be f64", e.loc);
         }
@@ -1588,19 +1674,41 @@ function validateFunction(
         } else if (isEq && e.left.type.kind === "bool") {
           // bool === bool: a plain value compare.
           expectType(e.right, { kind: "bool" }, `bin ${e.op} right`);
+        } else if (e.left.type.kind === "i64" || e.left.type.kind === "u64") {
+          // Native 64-bit integers: both operands share one kind, and only
+          // the operations the format defines are allowed.
+          const kind = e.left.type.kind;
+          if (e.right.type.kind !== kind) {
+            err(
+              `bin ${e.op} on ${kind}: right operand is ${e.right.type.kind} (both must be ${kind})`,
+              e.loc,
+            );
+          }
+          if (e.op === ">>>" || e.op === "**") {
+            err(`bin ${e.op} is not defined on ${kind}`, e.loc);
+          }
         } else {
           expectType(e.left, { kind: "f64" }, `bin ${e.op} left`);
           expectType(e.right, { kind: "f64" }, `bin ${e.op} right`);
         }
         const isCompare = ["<", "<=", ">", ">=", "===", "!=="].includes(e.op);
-        if (!typeEquals(e.type, isCompare ? BOOL : { kind: "f64" })) {
-          err(`bin ${e.op} result must be ${isCompare ? "bool" : "f64"}`, e.loc);
+        const intKind =
+          e.left.type.kind === "i64" || e.left.type.kind === "u64"
+            ? e.left.type
+            : { kind: "f64" as const };
+        if (!typeEquals(e.type, isCompare ? BOOL : intKind)) {
+          err(`bin ${e.op} result must be ${isCompare ? "bool" : typeKey(intKind)}`, e.loc);
         }
         break;
       }
       case "unary":
         checkExpr(e.operand);
-        if (e.op === "-" || e.op === "~") {
+        if (e.operand.type.kind === "i64" || e.operand.type.kind === "u64") {
+          if (e.op !== "-" && e.op !== "~")
+            err(`unary ${e.op} is not defined on ${e.operand.type.kind}`, e.loc);
+          if (!typeEquals(e.type, e.operand.type))
+            err(`unary ${e.op} must keep its ${e.operand.type.kind} type`, e.loc);
+        } else if (e.op === "-" || e.op === "~") {
           expectType(e.operand, { kind: "f64" }, `unary ${e.op}`);
           if (e.type.kind !== "f64") err(`unary ${e.op} must be f64`, e.loc);
         } else {
@@ -1756,12 +1864,17 @@ function validateFunction(
         checkExpr(e.operand);
         if (
           e.operand.type.kind !== "f64" &&
+          e.operand.type.kind !== "i64" &&
+          e.operand.type.kind !== "u64" &&
           e.operand.type.kind !== "string" &&
           e.operand.type.kind !== "dyn" &&
           e.operand.type.kind !== "union" &&
           !REF_TRUTHY_KINDS.has(e.operand.type.kind)
         ) {
-          err(`toBool operand must be f64|string|dyn|union|ref, got ${e.operand.type.kind}`, e.loc);
+          err(
+            `toBool operand must be f64|i64|u64|string|dyn|union|ref, got ${e.operand.type.kind}`,
+            e.loc,
+          );
         }
         if (e.operand.type.kind === "union") checkTruthyUnion(e.operand.type.unionId, e.loc);
         if (e.type.kind !== "bool") err("toBool must be bool", e.loc);
@@ -2399,6 +2512,17 @@ function validateFunction(
           break;
         }
         const elem = e.receiver.type.elem;
+        // Native-integer arrays expose only the operations whose storage is
+        // the raw 64-bit slot: reading, growing, removing and slicing. The
+        // numeric search/sort/join family interprets slots as doubles and is
+        // refused rather than quietly reinterpreting bits.
+        if (
+          (elem.kind === "i64" || elem.kind === "u64") &&
+          !NATIVE_INT_ARRAY_METHODS.has(e.method)
+        ) {
+          err(`arrIntrinsic ${e.method} is not supported on an array of ${elem.kind}`, e.loc);
+          break;
+        }
         const sig =
           e.method === "copyWithin"
             ? { argTypes: [F64, F64, F64], result: e.receiver.type }
@@ -3875,6 +3999,24 @@ function validateFunction(
     }
   }
 
+  function checkArrayRetype(e: IrExpr & { kind: "arrayRetype" }): void {
+    checkExpr(e.value);
+    const def = unions.get(e.unionId);
+    if (!def) {
+      err(`arrayRetype of undeclared union "${e.unionId}"`, e.loc);
+      return;
+    }
+    if (e.value.type.kind !== "array")
+      err(`arrayRetype operand is ${e.value.type.kind}, not an array`, e.loc);
+    if (e.type.kind !== "array" || !typeEquals(e.type.elem, { kind: "union", unionId: e.unionId }))
+      err(`arrayRetype type is not an array of union ${e.unionId}`, e.loc);
+    const arm = def.arms[e.tag];
+    if (!Number.isInteger(e.tag) || !arm)
+      err(`arrayRetype tag ${e.tag} is not an arm of ${e.unionId}`, e.loc);
+    else if (e.value.type.kind === "array" && !typeEquals(arm, e.value.type.elem))
+      err(`arrayRetype element is not arm ${e.tag} of ${e.unionId}`, e.loc);
+  }
+
   function checkUnionExpr(
     e: IrExpr & { kind: "unionNarrow" | "unionDisc" | "unionKeyGet" | "unionIsTag" },
   ): void {
@@ -4473,7 +4615,13 @@ function validateFunction(
     ) {
       const recv = e.args[0];
       let cls = recv?.type.kind === "object" ? classes.get(recv.type.className) : undefined;
-      while (cls?.base) cls = classes.get(cls.base);
+      // Guard the walk itself: a caller that ignored the cycle diagnostic
+      // must not hang here. A cycle cannot reach %Error, so the check fails.
+      const seen = new Set<string>();
+      while (cls?.base !== undefined && !seen.has(cls.name)) {
+        seen.add(cls.name);
+        cls = classes.get(cls.base);
+      }
       if (cls?.name !== "%Error") err(`libCall ${e.fn} receiver must be an error object`, e.loc);
     }
     if (e.fn === "error.ctor" || e.fn === "error.ctorOptions" || e.fn === "error.toString") {
@@ -4556,6 +4704,19 @@ function validateFunction(
       const cls = e.args[1]?.kind === "strLit" ? classes.get(e.args[1].value) : undefined;
       if (cls?.arrayElem === undefined)
         err("libCall array.dynIsClass must name a class that extends Array", e.loc);
+      return false;
+    }
+    if (e.fn === "array.dynIsClassValue") {
+      const name = e.args[1]?.kind === "strLit" ? e.args[1].value : undefined;
+      const cls = name === undefined ? undefined : classes.get(name);
+      if (cls?.arrayElem === undefined)
+        err("libCall array.dynIsClassValue must name a class that extends Array", e.loc);
+      const classValue = e.args[2];
+      if (
+        classValue?.type.kind !== "classval" ||
+        (name !== undefined && classValue.type.className !== name)
+      )
+        err("libCall array.dynIsClassValue must compare the class's own class value", e.loc);
       return false;
     }
     if (e.fn === "array.speciesCreate") {
@@ -4925,7 +5086,12 @@ function validateFunction(
       }
       return true;
     }
-    if (e.fn === "process.columns" || e.fn === "process.rows") {
+    if (
+      e.fn === "process.columns" ||
+      e.fn === "process.rows" ||
+      e.fn === "process.columnsOf" ||
+      e.fn === "process.rowsOf"
+    ) {
       // Result is the module's interned `number | undefined` union.
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =
@@ -5304,15 +5470,14 @@ function validateFunction(
       if (!ok) err(`libCall http.resSocket must return the 'Socket | null' union`, e.loc);
       return true;
     }
-    if (e.fn === "http.reqH2Stream") {
+    if (e.fn === "http.reqH2Stream" || e.fn === "http.resH2Stream") {
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =
         def &&
         def.arms.length === 2 &&
         def.arms.some((a) => a.kind === "http2Stream") &&
         def.arms.some((a) => a.kind === "undefinedT");
-      if (!ok)
-        err(`libCall http.reqH2Stream must return the 'Http2Stream | undefined' union`, e.loc);
+      if (!ok) err(`libCall ${e.fn} must return the 'Http2Stream | undefined' union`, e.loc);
       return true;
     }
     if (
@@ -5834,18 +5999,20 @@ function validateFunction(
       e.fn === "process.onBeforeExit" ||
       e.fn === "process.offBeforeExit" ||
       e.fn === "stdin.onData" ||
+      e.fn === "stdin.onDataDyn" ||
       e.fn === "stdin.onError" ||
       e.fn === "stdin.onReadable"
     ) {
       // The listener: a void closure with no params, or exactly the
       // one supported parameter shape per event (code number / data
-      // chunk bytes / error %Error).
+      // chunk bytes or checked-dynamic / error %Error).
       const cbT = e.args[0]?.type;
       let ok = cbT?.kind === "func" && cbT.ret.kind === "void" && cbT.params.length <= 1;
       if (ok && cbT?.kind === "func" && cbT.params.length === 1) {
         const p = cbT.params[0]!;
         if (e.fn === "stdin.onData")
           ok = (p.kind === "bytes" && p.elem === "u8") || p.kind === "string";
+        else if (e.fn === "stdin.onDataDyn") ok = p.kind === "dyn";
         else if (e.fn === "stdin.onError") ok = p.kind === "object" && p.className === "%Error";
         else ok = e.fn !== "stdin.onReadable" && p.kind === "f64";
       }
@@ -6440,7 +6607,7 @@ function validateFunction(
         // (count, s1..sn) → a Duplex (n >= 2), or the lone stream.
         const count = e.args[0];
         const n = count?.kind === "numLit" ? count.value : -1;
-        if (n < 1 || e.args.length !== n + 1) {
+        if (!Number.isSafeInteger(n) || n < 1 || e.args.length !== n + 1) {
           err(`libCall ${e.fn} count/arity mismatch`, e.loc);
           return true;
         }
@@ -6467,6 +6634,25 @@ function validateFunction(
         const [n, k, positions, flags] = e.args
           .slice(0, 4)
           .map((a) => (a?.kind === "numLit" ? a.value : -1));
+        // Every count is producer-controlled. Validate all four before any
+        // loop, shift or exponentiation consumes them: a huge, infinite or
+        // NaN count must fail here, not drive an unbounded stage loop.
+        if (
+          !Number.isSafeInteger(n) ||
+          !Number.isSafeInteger(k) ||
+          !Number.isSafeInteger(positions) ||
+          !Number.isSafeInteger(flags) ||
+          n! < 0 ||
+          k! < 1 ||
+          flags! < 0 ||
+          positions! < 1 ||
+          n! + k! < 2 ||
+          n! + k! > 52 ||
+          positions! >= 2 ** (n! + k!)
+        ) {
+          err(`libCall ${e.fn} count/arity mismatch`, e.loc);
+          return true;
+        }
         const total = n! + k!;
         const destKind = (flags! >> 1) & 3;
         let functions = 0;
@@ -6541,7 +6727,7 @@ function validateFunction(
         // (count, s1..sn, cb) → the destination's type.
         const count = e.args[0];
         const n = count?.kind === "numLit" ? count.value : -1;
-        if (n < 2 || e.args.length !== n + 2) {
+        if (!Number.isSafeInteger(n) || n < 2 || e.args.length !== n + 2) {
           err(`libCall ${e.fn} count/arity mismatch`, e.loc);
           return true;
         }
@@ -6835,7 +7021,7 @@ function validateFunction(
       if (e.fn === "emitter.emitMixed") {
         const count = e.args[2];
         const k = count?.kind === "numLit" ? count.value : -1;
-        if (!Number.isInteger(k) || k < 0 || e.args.length < 3 + k) {
+        if (!Number.isSafeInteger(k) || k < 0 || e.args.length < 3 + k) {
           err("libCall emitter.emitMixed needs a literal argument count", e.loc);
         } else if (e.args.slice(3, 3 + k).some((arg) => arg.type.kind !== "dyn")) {
           err("libCall emitter.emitMixed untyped arguments must be checked-dynamic", e.loc);
@@ -7070,6 +7256,13 @@ function validateFunction(
           break;
         }
         const genT = e.gen.type;
+        if (
+          e.rawResult !== undefined &&
+          e.mode !== "next" &&
+          e.mode !== "return" &&
+          e.mode !== "throw"
+        )
+          err(`genResume ${e.mode} with a checked result`, e.loc);
         if (e.mode === "delegate") {
           if (e.arg !== null) {
             if (e.arg.kind === "yieldExpr" && e.arg.delegated) delegatedYield = e.arg;
@@ -7144,13 +7337,22 @@ function validateFunction(
         // Sync resumes return IteratorResult directly; async resumes return
         // Promise<IteratorResult>. The record is { done: bool, value: V }
         // with V dyn (the any/unknown channel) or an undefined-armed union.
-        const resultT = genT.async ? (e.type.kind === "promise" ? e.type.inner : null) : e.type;
+        // A checked-value resume (`rawResult`) answers that same record as a
+        // dyn value instead.
+        const answerT = e.rawResult !== undefined ? e.rawResult.record : (e.type as IrType);
+        const resultT = genT.async ? (answerT.kind === "promise" ? answerT.inner : null) : answerT;
         if (resultT?.kind !== "record") {
           err(
-            `genResume result is ${typeKey(e.type)}, not ${genT.async ? "a promise of " : ""}a record`,
+            `genResume result is ${typeKey(answerT)}, not ${genT.async ? "a promise of " : ""}a record`,
             e.loc,
           );
           break;
+        }
+        if (e.rawResult !== undefined && (genT.async || e.type.kind !== "dyn")) {
+          err(
+            `genResume checked result is ${typeKey(e.type)} on ${genT.async ? "an async" : "a sync"} generator (dyn, sync only)`,
+            e.loc,
+          );
         }
         const rec = records.get(resultT.shapeId);
         const doneF = rec ? recordValidation.get(rec.id)?.fields.get("done") : undefined;
@@ -7589,6 +7791,12 @@ function validateFunction(
         // reference (the JS-lane `throw err` of a dyn argument).
         if (s.value.type.kind === "void" || s.value.type.kind === "caught") {
           err(`throw of a ${s.value.type.kind} value`, s.loc);
+        }
+        // A thrown value is stored in the exception cell as a reference
+        // (retain/release, dyn boxing); a native 64-bit integer has no such
+        // representation. Refuse it here rather than failing in codegen.
+        if (s.value.type.kind === "i64" || s.value.type.kind === "u64") {
+          err(`throw of a ${s.value.type.kind} value (exception values are references)`, s.loc);
         }
         break;
       case "runtimeFence":

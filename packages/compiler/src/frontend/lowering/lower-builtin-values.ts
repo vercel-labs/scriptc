@@ -73,6 +73,8 @@ const PROTOTYPE_METHODS: Record<string, readonly string[]> = {
     "trimEnd",
     "trimLeft",
     "trimRight",
+    "isWellFormed",
+    "toWellFormed",
   ],
   Number: ["toString", "valueOf"],
   Object: ["hasOwnProperty", "propertyIsEnumerable", "toString", "valueOf"],
@@ -148,11 +150,16 @@ export function reflectMemberValueRead(lowerer: Lowerer, expr: ts.Expression | u
 
 /** These native callables own their argument checks. Unannotated JS aliases
  * keep the checked value instead of narrowing it to the ambient signature.
- * This selects storage only: reassignment still updates a real runtime slot. */
+ * This selects storage only: reassignment still updates a real runtime slot.
+ * `iteratorRuledOut` says isDynIteratorValue already answered false for an
+ * alias whose initializer `expr` is: that walk visits every binding the
+ * alias reaches, so asking again at each hop of an alias chain would walk
+ * the rest of the chain once per hop. */
 export function isNativeBuiltinValueInitializer(
   lowerer: Lowerer,
   expr: ts.Expression | undefined,
   seen = new Set<ts.Symbol>(),
+  iteratorRuledOut = false,
 ): boolean {
   if (!expr) return false;
   while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
@@ -208,7 +215,7 @@ export function isNativeBuiltinValueInitializer(
   if (global && !["undefined", "Infinity", "NaN"].includes(global)) return true;
   if (lowerer.isStdlibGlobal(expr, "console")) return true;
   if (ts.isNewExpression(expr) && lowerer.isStdlibGlobal(expr.expression, "Date")) return true;
-  if (isDynIteratorValue(lowerer, expr)) return true;
+  if (!iteratorRuledOut && isDynIteratorValue(lowerer, expr)) return true;
   if (ts.isConditionalExpression(expr)) {
     return (
       isNativeBuiltinValueInitializer(lowerer, expr.whenTrue, new Set(seen)) ||
@@ -274,10 +281,15 @@ export function isNativeBuiltinValueInitializer(
   const symbol = lowerer.resolveValueSymbol(expr);
   if (!symbol || seen.has(symbol)) return false;
   seen.add(symbol);
+  // isDynIteratorValue answered false for `expr` above (or for an alias
+  // that reaches it), after following every declaration it reaches; in a
+  // JavaScript file, where that walk runs, the initializers below are among
+  // them.
+  const ruledOut = iteratorRuledOut || isJsSourceFile(ts.getSourceFileOfNode(expr));
   return symbol.declarations.some(
     (decl) =>
       ts.isVariableDeclaration(decl) &&
-      isNativeBuiltinValueInitializer(lowerer, decl.initializer, seen),
+      isNativeBuiltinValueInitializer(lowerer, decl.initializer, seen, ruledOut),
   );
 }
 

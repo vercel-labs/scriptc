@@ -3101,11 +3101,11 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
     // carry canonical shapes and route the dispatch). The Channel method
     // surface lowers through lowerDiagnosticsChannelMethodCall/lowerDiagnosticsChannelProperty.
     // node:async_hooks — the hook registry and the execution-id reads. The
-    // callbacks object crosses as a dyn value and AsyncHook values are f64
-    // handles (type-mapper.ts), so the members lower in
+    // callbacks object crosses as a dyn value and AsyncHook values are
+    // checked-dynamic handles (type-mapper.ts), so the members lower in
     // lowerAsyncHooksMethodCall/lowerAsyncHooksCall.
     async_hooks: {
-      createHook: { fn: "ah.createHook", params: [DYN], result: F64 },
+      createHook: { fn: "ah.createHook", params: [DYN], result: DYN },
       executionAsyncId: { fn: "ah.executionId", params: [], result: F64 },
       triggerAsyncId: { fn: "ah.triggerId", params: [], result: F64 },
       executionAsyncResource: { fn: "ah.executionResource", params: [], result: DYN },
@@ -3621,8 +3621,8 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "stdlib.atomics",
       kind: "stdlib",
       name: "Atomics",
-      fns: ["atomics.op", "atomics.wait", "atomics.notify"],
-      note: "8-, 16- and 32-bit integer operations, plus Int32Array wait and notify",
+      fns: ["atomics.op", "atomics.wait", "atomics.waitAsync", "atomics.notify"],
+      note: "8-, 16- and 32-bit integer operations, plus Int32Array wait, waitAsync and notify",
     },
     {
       id: "node-builtin.fs.callbacks",
@@ -3630,6 +3630,13 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       name: "fs callbacks and function values",
       fns: ["fs.callbackValue", "fs.callbackCall", "fs.callbackGlob"],
       note: "native filesystem callbacks and stored function values (statSync, lstatSync, readFileSync, writeFileSync, readdirSync, openSync, existsSync, rmSync, mkdirSync and mkdtempSync), including stored platform adapter functions",
+    },
+    {
+      id: "node-builtin.fs.streamTest",
+      kind: "node-builtin",
+      name: "fs stream class tests",
+      fns: ["fs.streamIs", "fs.streamIsDyn"],
+      note: "instanceof and class tests over the runtime's stdio and file stream handles",
     },
     // fs.Utf8Stream lowers in lowerUtf8StreamNew, ahead of the module
     // table (the ambient declaration's constructor value).
@@ -4098,7 +4105,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "node-builtin.process.hrtime",
       kind: "node-builtin",
       name: "process.hrtime",
-      fns: ["process.hrtimeValue"],
+      fns: ["process.hrtimeValue", "process.hrtimeBigInt"],
       note: "native monotonic tuple clock and bigint member; direct calls and stored JavaScript callable values",
     },
     {
@@ -4132,7 +4139,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       kind: "node-builtin",
       name: "process.features",
       fns: ["process.features"],
-      note: "Node's feature flags as booleans that describe the compiled binary: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
+      note: "Node's feature flags as the mutable object Node exposes: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
     },
     {
       id: "node-builtin.process.chdir",
@@ -4321,21 +4328,21 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "node-builtin.process.isTTY",
       kind: "node-builtin",
       name: "process.isTTY",
-      fns: ["process.isTTY", "process.isTTYValue"],
+      fns: ["process.isTTY", "process.isTTYValue", "process.isTTYOf"],
       note: "the isTTY read on process.stdin/stdout/stderr — one surface across the three streams",
     },
     {
       id: "node-builtin.process.columns",
       kind: "node-builtin",
       name: "process.columns",
-      fns: ["process.columns"],
+      fns: ["process.columns", "process.columnsOf"],
       note: "the columns read on the process stdio streams (terminal geometry)",
     },
     {
       id: "node-builtin.process.rows",
       kind: "node-builtin",
       name: "process.rows",
-      fns: ["process.rows"],
+      fns: ["process.rows", "process.rowsOf"],
       note: "the rows read on process.stdout/stderr (terminal geometry)",
     },
     {
@@ -4788,23 +4795,10 @@ export const BUILTIN_MODULE_FENCE_HINTS: Record<
       "Node's setFips(true) succeeds, getFips() answers 1, and later crypto fetches fail with " +
       "ERR_OSSL_EVP_UNSUPPORTED, so this runtime cannot match it — getFips() answers 0 here",
   },
-  http2: {
-    connect:
-      "HTTP/2 client sessions have no lowering — the lowered http2 surface is the SERVER side: " +
-      "createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 only " +
-      "(ALPN never offers h2 — h2-capable clients negotiate down); an HTTP/1.1 client is https.request",
-    createServer:
-      "cleartext (h2c) servers have no lowering — the lowered http2 surface is " +
-      "createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 over TLS " +
-      "(plain HTTP/1.1 is http.createServer)",
-  },
   tls: {
     createSecureContext:
       "the lowered form is createSecureContext({ cert, key }) — an opaque SecureContext handle " +
       "for SNI callbacks (http2.createSecureServer accepts SNICallback); other options fence by name",
-    connect:
-      "the lowered TLS client is https.request({ hostname, port, path, method, ca?, rejectUnauthorized? }); " +
-      "raw tls.connect sockets have no lowering yet",
   },
 };
 
@@ -5144,8 +5138,10 @@ export function isStdlibSymbol(lowerer: Lowerer, symbol: ts.Symbol | undefined):
  *   - the `global` identifier — Node's alias of globalThis — and
  *     `globalThis` itself both canonicalize to "globalThis";
  *   - a property read off globalThis (`globalThis.process`,
- *     `global.process`) — `declare var` globals ARE properties of
- *     `typeof globalThis`, same symbol either way;
+ *     `global.process`), optional or not (`globalThis?.process`): the
+ *     global object is never nullish, so the guard cannot short-circuit
+ *     and the read is the plain one — `declare var` globals ARE
+ *     properties of `typeof globalThis`, same symbol either way;
  *   - a local alias binding (`const process = globalThis.process`, the
  *     tamper-guard prologue) registered in stdlibGlobalAliases;
  *   - a const binding of the Map or Set constructor (`const M = Map`,
@@ -5159,6 +5155,46 @@ export function identifierReadSymbol(lowerer: Lowerer, expr: ts.Identifier): ts.
       lowerer.checker.getSymbolAtLocation(expr)
     );
   return lowerer.checker.getSymbolAtLocation(expr);
+}
+
+const HTTP_WEB_PLATFORM_GLOBALS: ReadonlySet<string> = new Set([
+  "WebSocket",
+  "CloseEvent",
+  "MessageEvent",
+]);
+
+/** The static member name a dot or a literal-keyed bracket read names
+ * (`mod.member`, `mod["member"]`), or null for every other key. */
+function httpMemberNameOf(expr: ts.Expression): string | null {
+  if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
+  if (!ts.isElementAccessExpression(expr) || expr.questionDotToken !== undefined) return null;
+  const key = expr.argumentExpression;
+  return ts.isStringLiteralLike(key) ? key.text : null;
+}
+
+/** Whether `module`'s member `member` is one of the web-platform globals
+ * `node:http` re-exports in Node 24 (HTTP_WEB_PLATFORM_GLOBALS). */
+export function isHttpWebPlatformMember(module: string | null, member: string): boolean {
+  return module === "http" && HTTP_WEB_PLATFORM_GLOBALS.has(member);
+}
+
+/** The web-platform global a `node:http` member read names, or null. The
+ * member is one of HTTP_WEB_PLATFORM_GLOBALS read through a binding of the
+ * module (a namespace or default import, an import-equals, a require result),
+ * by dot or by a literal bracket key, so every spelling the module offers
+ * answers the global's lowering and the same value at each. */
+export function httpWebPlatformGlobalOf(lowerer: Lowerer, expr: ts.Expression): string | null {
+  const access = withoutParenthesesTypeWrappers(expr);
+  const name = httpMemberNameOf(access);
+  if (name === null || !HTTP_WEB_PLATFORM_GLOBALS.has(name)) return null;
+  let module: string | null = null;
+  if (ts.isPropertyAccessExpression(access)) {
+    module = lowerer.builtinMemberOf(access)?.module ?? null;
+  } else if (ts.isElementAccessExpression(access)) {
+    const receiver: ts.Expression = access.expression;
+    module = lowerer.builtinNamespaceModuleOf(receiver);
+  }
+  return isHttpWebPlatformMember(module, name) ? name : null;
 }
 
 export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): string | null {
@@ -5219,10 +5255,12 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
     }
     return ts.symbolName(resolved) === "global" ? "globalThis" : ts.symbolName(resolved);
   }
-  if (ts.isPropertyAccessExpression(expr) && !expr.questionDotToken) {
+  if (ts.isPropertyAccessExpression(expr)) {
     // The buffer module's Buffer (`require("buffer").Buffer`, `buffer_1.Buffer`)
     // is the global constructor.
     if (bufferNamespaceMember(lowerer, expr)) return "Buffer";
+    const httpGlobal = httpWebPlatformGlobalOf(lowerer, expr);
+    if (httpGlobal !== null) return httpGlobal;
     // A cast of the global object (`(globalThis as { Buffer?: B }).Buffer`,
     // `(globalThis as any).Buffer`) changes only its static type: the
     // member is the global object's own.
@@ -5250,6 +5288,7 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
     if (!symbol || !lowerer.isStdlibSymbol(symbol)) return null;
     return ts.symbolName(symbol) === "global" ? "globalThis" : ts.symbolName(symbol);
   }
+  if (ts.isElementAccessExpression(expr)) return httpWebPlatformGlobalOf(lowerer, expr);
   return null;
 }
 
@@ -5259,14 +5298,16 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
  * is the global's own, so everything that recognizes the bare name by text
  * and provenance recognizes this node as well. `globalThis.fetch(…)` is
  * then the call `fetch(…)` is, and `new globalThis.URL(…)` already takes
- * its class this way. Null for an optional read, for a member that is no
+ * its class this way. An optional step off the global object
+ * (`globalThis?.fetch`) is the same read once the chain lowering admitted
+ * the guard. Null for an un-admitted optional read, for a member that is no
  * standard-library global (a script's own `var`), and for the global
  * object's names for itself. */
 export function globalObjectMemberName(
   lowerer: Lowerer,
   expr: ts.Expression,
 ): ts.Identifier | null {
-  if (!ts.isPropertyAccessExpression(expr) || expr.questionDotToken) return null;
+  if (!ts.isPropertyAccessExpression(expr) || lowerer.chainBlocked(expr)) return null;
   if (!ts.isIdentifier(expr.name)) return null;
   // Most member reads have another receiver: decide those by spelling
   // before asking the checker.

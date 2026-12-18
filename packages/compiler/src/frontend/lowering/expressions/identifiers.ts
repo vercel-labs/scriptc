@@ -3,11 +3,10 @@ import { isJsIteratorGlobal, iteratorConstructorExpr } from "../iterator-prototy
 import { globalMemberValue, tsUntypedGlobalValue } from "../global-values.js";
 import {
   NODE_GLOBALS_WITHOUT_NATIVE,
-  hostGlobalCallTarget,
+  hostGlobalHasValue,
   hostGlobalNameOfIdentifier,
-  hostGlobalNewTarget,
+  hostGlobalReadValue,
 } from "../host-globals.js";
-import { hostGlobalValue } from "../host-global-values.js";
 import { predeclareForwardClass } from "../lower-stmts.js";
 import { bindingNeverReassigned } from "../binding-analysis.js";
 import { presentAtUse } from "../runtime-optional-guards.js";
@@ -25,6 +24,7 @@ import * as ts from "../../ts7/adapter.js";
 import { globalFunctionValue } from "../global-function-values.js";
 import * as posix from "node:path/posix";
 import { type Lowerer, PoisonError } from "../lowerer.js";
+import { functionReadsOwnReceiver as declReadsOwnReceiver } from "../receiver-reads.js";
 import {
   BIGINT_BYTES_NAMES,
   BOOL,
@@ -126,6 +126,7 @@ import {
   builtinModuleConstOf,
   builtinModuleFnOf,
   identifierReadSymbol,
+  isHttpWebPlatformMember,
   stdlibGlobalNameOf,
 } from "../surfaces.js";
 import {
@@ -373,14 +374,7 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
   // never reach here.
   {
     const hostGlobal = hostGlobalNameOfIdentifier(lowerer, expr);
-    if (hostGlobal !== null) {
-      /* `new WebSocket(url)` is the native client's: its lowering runs on
-       * the new-expression before this fence (a plain call stays a fence,
-       * Node throws for one). Every other use of a listed global refuses. */
-      const nativeNew = hostGlobal === "WebSocket" && hostGlobalNewTarget(expr);
-      if (hostGlobalCallTarget(expr) && !nativeNew) lowerer.hostGlobalFence(hostGlobal, expr);
-      return hostGlobalValue(lowerer, hostGlobal, expr);
-    }
+    if (hostGlobal !== null) return hostGlobalReadValue(lowerer, hostGlobal, expr);
   }
   // A global only a types-only package declares (`XRWebGLLayer` from
   // @types/webxr): Node has no such value, so the read is an ordinary
@@ -931,6 +925,18 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       loc,
     };
     const decl = lowerer.resolveValueSymbol(expr)?.valueDeclaration;
+    // A declared function whose source never reads `this` observes no
+    // receiver: a signature adapter may call the value without a dynamic
+    // receiver, keeping the adapter static under --strict. Known from the
+    // declaration here, so the answer does not depend on whether another
+    // reference has already lowered the body.
+    if (
+      decl !== undefined &&
+      ts.isFunctionDeclaration(decl) &&
+      !isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+      !declReadsOwnReceiver(decl)
+    )
+      lowerer.callReceiverFreeFunctions.add(sig.name);
     return decl && ts.isFunctionDeclaration(decl) && funcType.kind === "func"
       ? argumentCountValue(lowerer, decl, expr, { ...closure, type: funcType })
       : closure;
@@ -1138,6 +1144,8 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       // @types/node declares Url as a type only), the class of url.parse()
       // results.
       if (bi.module === "url" && bi.member === "Url") return legacyUrlClassValue(loc);
+      if (isHttpWebPlatformMember(bi.module, bi.member) && hostGlobalHasValue(bi.member))
+        return hostGlobalReadValue(lowerer, bi.member, expr);
       // JavaScript sources: a builtin member no lowering above has a value
       // for reads what Node's own kind of value calls for
       // (node-value-reads.ts): a function or class is a function value that

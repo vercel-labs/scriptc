@@ -129,91 +129,110 @@ export function classPrototypeData(
     info.builtinError
   )
     return null;
+  const inFlightName = `%prototype.data.${info.def.name}`;
+  const inFlight = (lowerer.prototypeDataInFlight ??= new Set<string>());
+  if (inFlight.has(inFlightName)) {
+    // The base recursion reflects this class's descendants, which asks for
+    // its prototype data again while the outer call builds it. The outer
+    // call registers %g.<name>; use that value rather than a second helper.
+    return varRef(`%g.${inFlightName}`, DYN, loc);
+  }
   if (info.def.prototypeDataHelper === undefined) {
-    const base = info.callableBase
-      ? varRef(info.callableBase.prototypeId, DYN, loc)
-      : info.base && !info.base.builtinError
-        ? classPrototypeData(
-            lowerer,
-            info.base,
-            loc,
-            info.def.baseValueGlobal
-              ? varRef(
-                  info.def.baseValueGlobal,
-                  { kind: "classval", className: info.base.def.name },
-                  loc,
-                )
-              : undefined,
-            metadataOnly,
-          )
-        : null;
-    if (info.base && !info.base.builtinError && base === null) return null;
-    const selected = selectedArmPrototype(lowerer, info, loc, metadataOnly);
-    const name = `%prototype.data.${info.def.name}`;
-    const globalId = `%g.${name}`;
-    const readyId = `${globalId}.ready`;
-    info.def.prototypeDataHelper = name;
-    lowerer.shareHelper(name);
-    const className = info.def.jsName ?? info.def.name;
-    lowerer.globalsList.push({
-      id: globalId,
-      name: `${className}.prototype`,
-      type: DYN,
-      mutable: true,
-    });
-    lowerer.globalsList.push({
-      id: readyId,
-      name: `${className}.prototype.ready`,
-      type: BOOL,
-      mutable: true,
-    });
-    const value = varRef(globalId, DYN, loc);
-    const helper: IrFunction = {
-      name,
-      params: [],
-      returnType: DYN,
-      locals: [],
-      loc,
-      speculativeDispatch: true,
-      body: [
-        {
-          kind: "if",
-          cond: { kind: "unary", op: "!", operand: varRef(readyId, BOOL, loc), type: BOOL, loc },
-          then: [
-            {
-              kind: "assign",
-              localId: globalId,
-              value: base
-                ? { kind: "libCall", fn: "dyn.objCreate", args: [selected ?? base], type: DYN, loc }
-                : { kind: "dynObjLit", fields: [], type: DYN, loc },
+    inFlight.add(inFlightName);
+    try {
+      const base = info.callableBase
+        ? varRef(info.callableBase.prototypeId, DYN, loc)
+        : info.base && !info.base.builtinError
+          ? classPrototypeData(
+              lowerer,
+              info.base,
               loc,
-            },
-            // util.inspect prints an instance with its class's name.
-            {
-              kind: "exprStmt",
-              expr: {
-                kind: "libCall",
-                fn: "dyn.nameClassPrototype",
-                args: [value, { kind: "strLit", value: className, type: STRING, loc }],
-                type: VOID,
+              info.def.baseValueGlobal
+                ? varRef(
+                    info.def.baseValueGlobal,
+                    { kind: "classval", className: info.base.def.name },
+                    loc,
+                  )
+                : undefined,
+              metadataOnly,
+            )
+          : null;
+      if (info.base && !info.base.builtinError && base === null) return null;
+      const selected = selectedArmPrototype(lowerer, info, loc, metadataOnly);
+      const name = inFlightName;
+      const globalId = `%g.${name}`;
+      const readyId = `${globalId}.ready`;
+      info.def.prototypeDataHelper = name;
+      lowerer.shareHelper(name);
+      const className = info.def.jsName ?? info.def.name;
+      lowerer.globalsList.push({
+        id: globalId,
+        name: `${className}.prototype`,
+        type: DYN,
+        mutable: true,
+      });
+      lowerer.globalsList.push({
+        id: readyId,
+        name: `${className}.prototype.ready`,
+        type: BOOL,
+        mutable: true,
+      });
+      const value = varRef(globalId, DYN, loc);
+      const helper: IrFunction = {
+        name,
+        params: [],
+        returnType: DYN,
+        locals: [],
+        loc,
+        speculativeDispatch: true,
+        body: [
+          {
+            kind: "if",
+            cond: { kind: "unary", op: "!", operand: varRef(readyId, BOOL, loc), type: BOOL, loc },
+            then: [
+              {
+                kind: "assign",
+                localId: globalId,
+                value: base
+                  ? {
+                      kind: "libCall",
+                      fn: "dyn.objCreate",
+                      args: [selected ?? base],
+                      type: DYN,
+                      loc,
+                    }
+                  : { kind: "dynObjLit", fields: [], type: DYN, loc },
                 loc,
               },
-              loc,
-            },
-            {
-              kind: "assign",
-              localId: readyId,
-              value: { kind: "boolLit", value: true, type: BOOL, loc },
-              loc,
-            },
-          ],
-          else_: null,
-          loc,
-        },
-        { kind: "return", value, loc },
-      ],
-    };
-    lowerer.liftedFns.push(helper);
+              // util.inspect prints an instance with its class's name.
+              {
+                kind: "exprStmt",
+                expr: {
+                  kind: "libCall",
+                  fn: "dyn.nameClassPrototype",
+                  args: [value, { kind: "strLit", value: className, type: STRING, loc }],
+                  type: VOID,
+                  loc,
+                },
+                loc,
+              },
+              {
+                kind: "assign",
+                localId: readyId,
+                value: { kind: "boolLit", value: true, type: BOOL, loc },
+                loc,
+              },
+            ],
+            else_: null,
+            loc,
+          },
+          { kind: "return", value, loc },
+        ],
+      };
+      lowerer.liftedFns.push(helper);
+    } finally {
+      inFlight.delete(inFlightName);
+    }
   }
   if (!metadataOnly && !info.prototypeObservedMethodsReady) {
     info.prototypeObservedMethodsReady = true;
@@ -224,7 +243,34 @@ export function classPrototypeData(
     // abstract declaration emits no prototype member in JavaScript, so it
     // gets no slot: lookup continues to the ancestors, and the concrete
     // descendants' prototypes carry the implementations.
-    for (const [method, access] of lowerer.prototypeMethodAccesses) {
+    const fullView = lowerer.reflectsDynamicPrototypes();
+    // Members a linked module installed on the prototype are part of the
+    // prototype object even though no source read or write named them
+    // (prototype-augmentation.ts): their slots make reflection and
+    // checked-dynamic reads answer them.
+    const slots = new Map(lowerer.prototypeMethodAccesses);
+    for (const [method, fn] of info.installedMethods ?? [])
+      if (!slots.has(method)) slots.set(method, fn);
+    // A reflected prototype's full view defines the class's declared members
+    // below, in declaration order; an installed member is defined after it,
+    // the order a linked module installs it. Declared members still register
+    // their original slot value here: a checked-dynamic call falls back to it
+    // and legacy method decorators require it.
+    const installedSlots: IrStmt[] = [];
+    for (const [method, access] of slots) {
+      const installed = info.installedMethods?.has(method) === true;
+      // A retained installation defines its own property when the module
+      // evaluates; synthesizing the slot too would make that defineProperty
+      // a redefinition of a non-configurable property.
+      if (installed && lowerer.observedInstalledMembers.has(`${info.def.name}\0${method}`))
+        continue;
+      if (
+        !info.methods.has(method) ||
+        info.methods.get(method)?.abstract ||
+        method.startsWith("get:") ||
+        method.startsWith("set:")
+      )
+        continue;
       if (
         !info.methods.has(method) ||
         info.methods.get(method)?.abstract ||
@@ -247,32 +293,55 @@ export function classPrototypeData(
       });
       info.prototypeOriginals ??= new Map();
       info.prototypeOriginals.set(method, originalId);
-      const descriptor: IrExpr = {
-        kind: "dynObjLit",
-        fields: [
-          {
-            key: { kind: "strLit", value: "value", type: STRING, loc },
-            value: varRef(originalId, DYN, loc),
-          },
-          {
-            key: { kind: "strLit", value: "writable", type: STRING, loc },
-            value: lowerer.coerceToExpected({ kind: "boolLit", value: true, type: BOOL, loc }, DYN),
-          },
-          {
-            key: { kind: "strLit", value: "enumerable", type: STRING, loc },
-            value: lowerer.coerceToExpected(
-              { kind: "boolLit", value: false, type: BOOL, loc },
-              DYN,
-            ),
-          },
-          {
-            key: { kind: "strLit", value: "configurable", type: STRING, loc },
-            value: lowerer.coerceToExpected({ kind: "boolLit", value: true, type: BOOL, loc }, DYN),
-          },
-        ],
-        type: DYN,
-        loc,
-      };
+      const definesSlot = !fullView || installed;
+      const descriptor: IrExpr | null = definesSlot
+        ? {
+            kind: "dynObjLit",
+            fields: [
+              {
+                key: { kind: "strLit", value: "value", type: STRING, loc },
+                value: varRef(originalId, DYN, loc),
+              },
+              {
+                key: { kind: "strLit", value: "writable", type: STRING, loc },
+                value: lowerer.coerceToExpected(
+                  {
+                    kind: "boolLit",
+                    value:
+                      info.installedMethodAttributes?.get(method)?.writable ??
+                      !info.installedMethods?.has(method),
+                    type: BOOL,
+                    loc,
+                  },
+                  DYN,
+                ),
+              },
+              {
+                key: { kind: "strLit", value: "enumerable", type: STRING, loc },
+                value: lowerer.coerceToExpected(
+                  { kind: "boolLit", value: false, type: BOOL, loc },
+                  DYN,
+                ),
+              },
+              {
+                key: { kind: "strLit", value: "configurable", type: STRING, loc },
+                value: lowerer.coerceToExpected(
+                  {
+                    kind: "boolLit",
+                    value:
+                      info.installedMethodAttributes?.get(method)?.configurable ??
+                      !info.installedMethods?.has(method),
+                    type: BOOL,
+                    loc,
+                  },
+                  DYN,
+                ),
+              },
+            ],
+            type: DYN,
+            loc,
+          }
+        : null;
       const init = helper.body[0]!;
       if (init.kind === "if") {
         // This adds slots to a helper that an earlier unit may have lifted.
@@ -284,6 +353,42 @@ export function classPrototypeData(
         // nothing.
         lowerer.unitEvents?.touch(info.def.prototypeDataHelper);
         init.then.push({ kind: "assign", localId: originalId, value: boxedValue, loc });
+        // A program that reflects a prototype through an untyped value gets
+        // the full view below, defined in declaration order. The original
+        // slot value is still registered here, because a checked-dynamic
+        // call may fall back to it when nothing replaced the slot.
+        if (descriptor !== null) {
+          const define: IrStmt = {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "dyn.defineProperty",
+              args: [
+                value,
+                lowerer.coerceToExpected({ kind: "strLit", value: method, type: STRING, loc }, DYN),
+                descriptor,
+              ],
+              type: DYN,
+              loc,
+            },
+            loc,
+          };
+          if (fullView) installedSlots.push(define);
+          else init.then.push(define);
+        }
+      }
+    }
+    // A program that reflects a prototype reached through an untyped value
+    // lists what the class declares: its own `constructor`, every declared
+    // method and every accessor, in declaration order, with Node's
+    // descriptors. The view is built once, and only for a class whose
+    // prototype is materialized at all.
+    if (fullView && info.decl !== null) {
+      const helperName = info.def.prototypeDataHelper;
+      const defineEntry = (name: string, fields: [string, IrExpr][], key?: IrExpr): void => {
+        const init = helper.body[0]!;
+        if (init.kind !== "if") return;
+        lowerer.unitEvents?.touch(helperName);
         init.then.push({
           kind: "exprStmt",
           expr: {
@@ -291,15 +396,161 @@ export function classPrototypeData(
             fn: "dyn.defineProperty",
             args: [
               value,
-              lowerer.coerceToExpected({ kind: "strLit", value: method, type: STRING, loc }, DYN),
-              descriptor,
+              lowerer.coerceToExpected(
+                key ?? { kind: "strLit", value: name, type: STRING, loc },
+                DYN,
+              ),
+              {
+                kind: "dynObjLit",
+                fields: [
+                  ...fields.map(([key, fieldValue]) => ({
+                    key: { kind: "strLit" as const, value: key, type: STRING, loc },
+                    value: lowerer.coerceToExpected(fieldValue, DYN),
+                  })),
+                  {
+                    key: { kind: "strLit" as const, value: "enumerable", type: STRING, loc },
+                    value: lowerer.coerceToExpected(
+                      { kind: "boolLit", value: false, type: BOOL, loc },
+                      DYN,
+                    ),
+                  },
+                  {
+                    key: { kind: "strLit" as const, value: "configurable", type: STRING, loc },
+                    value: lowerer.coerceToExpected(
+                      { kind: "boolLit", value: true, type: BOOL, loc },
+                      DYN,
+                    ),
+                  },
+                ],
+                type: DYN,
+                loc,
+              },
             ],
             type: DYN,
             loc,
           },
           loc,
         });
+      };
+      const order: string[] = [];
+      const methodValues = new Map<string, IrExpr>();
+      const accessorHalves = new Map<string, { get?: IrExpr; set?: IrExpr }>();
+      // The property key each member defines: its name, or the symbol a
+      // computed name denotes (`[Symbol.iterator]`), so reference lists the
+      // symbol instead of the internal `sym:` slot name.
+      const memberKeys = new Map<string, IrExpr>();
+      // The members lower as checked-dynamic values on their own receiver,
+      // the same frame a static view uses: a member's body may lower
+      // expressions that need an active function context even when the
+      // request for the view comes from outside any function.
+      const context = newFnCtx(false, null, null, DYN);
+      context.thisBoundary = true;
+      lowerer.fnStack.push(context);
+      try {
+        for (const member of info.decl.members.nodes) {
+          if (
+            (!ts.isMethodDeclaration(member) && !ts.isAccessor(member)) ||
+            !member.body ||
+            ts.isPrivateIdentifier(member.name) ||
+            ts
+              .getModifiers(member)
+              ?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword)
+          )
+            continue;
+          const memberName = classMemberNameOf(lowerer, member.name);
+          if (memberName === null) continue;
+          if (!memberKeys.has(memberName)) {
+            const keyBefore = lowerer.diags.length;
+            try {
+              memberKeys.set(
+                memberName,
+                ts.isComputedPropertyName(member.name)
+                  ? lowerer.lowerExpr(member.name.expression)
+                  : { kind: "strLit", value: memberName, type: STRING, loc },
+              );
+            } catch (error) {
+              if (!(error instanceof PoisonError)) throw error;
+              lowerer.diags.splice(keyBefore);
+              continue;
+            }
+          }
+          const method = ts.isMethodDeclaration(member)
+            ? memberName
+            : `${ts.isGetAccessor(member) ? "get" : "set"}:${memberName}`;
+          if (ts.isMethodDeclaration(member) && info.methods.get(method)?.abstract === true)
+            continue;
+          const before = lowerer.diags.length;
+          let half: IrExpr | null;
+          try {
+            half = ts.isMethodDeclaration(member)
+              ? classMethodValue(lowerer, member, info, method, locOf(member))
+              : (dynamicPrototypeMemberValue(lowerer, info, member) ??
+                classMethodValue(lowerer, member, info, method, locOf(member)));
+          } catch (error) {
+            if (!(error instanceof PoisonError)) throw error;
+            lowerer.diags.splice(before);
+            half = null;
+          }
+          if (!half || !lowerer.dynConvertible(half.type)) continue;
+          if (!methodValues.has(memberName) && !accessorHalves.has(memberName))
+            order.push(memberName);
+          if (ts.isMethodDeclaration(member)) methodValues.set(memberName, half);
+          else {
+            const entry = accessorHalves.get(memberName) ?? {};
+            if (ts.isGetAccessor(member)) entry.get = half;
+            else entry.set = half;
+            accessorHalves.set(memberName, entry);
+          }
+        }
+      } finally {
+        helper.locals.push(...context.locals);
+        lowerer.fnStack.pop();
       }
+      const writable = lowerer.coerceToExpected(
+        { kind: "boolLit", value: true, type: BOOL, loc },
+        DYN,
+      );
+      defineEntry("constructor", [
+        ["value", classValueRef(lowerer, info, info.decl)],
+        ["writable", writable],
+      ]);
+      // The view now has an own constructor: a program that deletes it reads
+      // past the class's prototype, as in Node (prototypeReflectedFlag).
+      {
+        const init = helper.body[0]!;
+        if (init.kind === "if")
+          init.then.push({
+            kind: "assign",
+            localId: prototypeReflectedFlag(lowerer, info),
+            value: { kind: "boolLit", value: true, type: BOOL, loc },
+            loc,
+          });
+      }
+      for (const name of order) {
+        const key = memberKeys.get(name);
+        const halves = accessorHalves.get(name);
+        if (halves !== undefined) {
+          const fields: [string, IrExpr][] = [];
+          if (halves.get !== undefined) fields.push(["get", halves.get]);
+          if (halves.set !== undefined) fields.push(["set", halves.set]);
+          if (fields.length > 0) defineEntry(name, fields, key);
+        } else {
+          const entry = methodValues.get(name);
+          if (entry !== undefined)
+            defineEntry(
+              name,
+              [
+                ["value", entry],
+                ["writable", writable],
+              ],
+              key,
+            );
+        }
+      }
+    }
+    if (installedSlots.length > 0) {
+      const init = helper.body[0]!;
+      if (init.kind === "if") init.then.push(...installedSlots);
     }
   }
   return { kind: "call", callee: info.def.prototypeDataHelper, args: [], type: DYN, loc };
@@ -712,7 +963,11 @@ export function reflectClassPrototype(
           (statement.expr.kind === "call" && statement.expr.callee === "%dyn.class.defineProperty"))
       ),
   );
-  const define = (key: IrExpr, fields: { key: string; value: IrExpr }[]): IrStmt => ({
+  const define = (
+    key: IrExpr,
+    fields: { key: string; value: IrExpr }[],
+    configurable = true,
+  ): IrStmt => ({
     kind: "exprStmt",
     expr: {
       kind: "libCall",
@@ -726,7 +981,7 @@ export function reflectClassPrototype(
             ...fields,
             {
               key: "configurable",
-              value: { kind: "boolLit" as const, value: true, type: BOOL, loc },
+              value: { kind: "boolLit" as const, value: configurable, type: BOOL, loc },
             },
           ].map((field) => ({
             key: { kind: "strLit", value: field.key, type: STRING, loc },
@@ -825,6 +1080,26 @@ export function reflectClassPrototype(
           ts.isMethodDeclaration(member)
             ? [{ key: "value", value }, writable]
             : [{ key: ts.isGetAccessor(member) ? "get" : "set", value }],
+        ),
+      );
+    }
+    // Members a linked module installed on the prototype are not class
+    // declarations; the rebuild above removed their slots with every other
+    // defineProperty statement, so restore them with their own descriptor
+    // attributes.
+    for (const [name, fn] of info.installedMethods ?? []) {
+      if (lowerer.observedInstalledMembers.has(`${info.def.name}\0${name}`)) continue;
+      const value = classMethodValue(lowerer, fn, info, name, locOf(fn));
+      if (value === null || !lowerer.dynConvertible(value.type))
+        return refuse(
+          "prototype reflection with an installed member that cannot cross a checked value boundary is not supported yet",
+        );
+      const attributes = info.installedMethodAttributes?.get(name);
+      initialization.then.push(
+        define(
+          { kind: "strLit", value: name, type: STRING, loc },
+          [{ key: "value", value }, ...(attributes?.writable ? [writable] : [])],
+          attributes?.configurable ?? false,
         ),
       );
     }
@@ -1074,6 +1349,19 @@ function readOnlyPrototypeUse(lowerer: Lowerer, node: ts.Expression, depth: numb
     (parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
       parent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
       (parent.operatorToken.kind === ts.SyntaxKind.InKeyword && parent.right === child))
+  )
+    return true;
+  // The value side of `fn.prototype = C.prototype` (WebIDL's legacy factory
+  // idiom: the function's prototype IS the class's): the read only hands
+  // the shared prototype object to the function's own writable slot, never
+  // writes through it.
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.right === child &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+    ts.isPropertyAccessExpression(parent.left) &&
+    parent.left.name.text === "prototype"
   )
     return true;
   // A member read or call through a binding of the prototype; the direct

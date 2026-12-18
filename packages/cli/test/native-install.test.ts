@@ -515,6 +515,21 @@ test.skipIf(process.platform === "win32")("a bin entry linked elsewhere is left 
   expect(readFileSync(victim, "utf8")).toBe("do not touch\n");
 });
 
+test("the published CLI runs the launcher, not an install script", () => {
+  const manifest = JSON.parse(
+    readFileSync(join(import.meta.dirname, "../package.json"), "utf8"),
+  ) as {
+    bin?: Record<string, string>;
+    files?: string[];
+    scripts?: Record<string, string>;
+  };
+  // npm 12, pnpm and bun block dependency install scripts: the command must
+  // be the launcher, which sets up the native compiler on first use.
+  expect(manifest.bin).toEqual({ scriptc: "launcher.mjs" });
+  expect(manifest.files).toContain("launcher.mjs");
+  expect(manifest.scripts?.postinstall).toBeUndefined();
+});
+
 test("a missing native package fails with the package to install", () => {
   const f = fixture();
   // Nothing resolves for this host: the optional platform package is absent

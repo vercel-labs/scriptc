@@ -84,6 +84,12 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
     return { name: value, type: e.type };
   }
   if (e.kind === "dynCheck" && e.exact) return emitter.emitExactCapsuleObject(e.value, e.type);
+  // A proven string check lends the string its dyn value holds.
+  const proven = emitter.dyn.provenCheck(e);
+  if (proven !== null) {
+    const d = emitter.emitReadReceiver(proven.value);
+    return { name: emitter.dyn.provenStringPayload(emitter.B, d.name), type: e.type };
+  }
   if (e.kind === "chainRecv") {
     // The chain's bind slot holds its receiver unchanged until the body
     // finishes, owned by the slot itself or by the chain's receiver.
@@ -248,6 +254,10 @@ export function canBorrowCallArgument(emitter: LlEmitter, value: IrExpr): boolea
   // An exact capsule owns its instance while the capsule's binding holds it.
   if (value.kind === "dynCheck" && value.exact)
     return value.value.kind === "varRef" && emitter.canBorrowCallArgument(value.value);
+  // So does a dyn string its binding holds, under a proven check.
+  const proven = emitter.dyn.provenCheck(value);
+  if (proven !== null)
+    return proven.value.kind === "varRef" && emitter.canBorrowCallArgument(proven.value);
   // An inline union field has no box to lend, an inline array field no
   // array.
   if (emitter.inlineFieldGet(value) || emitter.inlineArrayRead(value)) return false;

@@ -422,7 +422,7 @@ static void scr_fss_construct(ScrClosure *cb, ScrStream *s) {
 #endif
   int bits = scr_fs_stream_flags(f->flags, f->readable ? "r" : "w");
   double mode = 0;
-  if (bits >= 0) scr_fs_stream_mode(f->mode, &mode);
+  if (!scr_exc_pending()) scr_fs_stream_mode(f->mode, &mode);
   if (scr_exc_pending()) {
     ScrCaught *caught = scr_exc_take();
     ScrError *err = caught && caught->kind == SCR_EXC_OBJ && scr_error_is(caught->payload)
@@ -529,6 +529,38 @@ static ScrDyn *scr_fss_options(const ScrDyn *opts) {
   return scr_dyn_new_obj();
 }
 
+/* Node's copyObject over the record getOptions answers: every key is read in
+ * for-in order, so each getter runs, an inherited enumerable option is copied
+ * and a throwing getter is the call's error, before any check reads a value. A
+ * FileHandle builds its stream from `{ ...options, fd: this }`, whose spread
+ * reads own keys only, so `own_only` keeps that copy to them. Consumes `base`
+ * and answers the copy (+1), or NULL with that error pending. */
+static ScrDyn *scr_fss_options_copy(ScrDyn *base, bool own_only) {
+  if (base == NULL || base->kind != SCR_DYN_OBJ) return base;
+  ScrDyn *copy = scr_dyn_new_obj();
+  ScrArr *keys = own_only ? scr_dyn_obj_key_strs(base) : scr_dyn_for_in_key_strs(base);
+  if (keys == NULL) {
+    scr_dyn_release(copy);
+    scr_dyn_release(base);
+    return NULL;
+  }
+  for (size_t i = 0, n = (size_t)scr_arr_len(keys); i < n; i++) {
+    ScrStr *key = scr_arr_get_ref(keys, (double)i);
+    ScrDyn *value = scr_dyn_obj_read(base, key->data, key->len);
+    if (value != NULL) scr_dyn_obj_set(copy, key->data, key->len, value);
+    scr_str_release(key);
+    if (scr_exc_pending()) {
+      scr_arr_release(keys);
+      scr_dyn_release(copy);
+      scr_dyn_release(base);
+      return NULL;
+    }
+  }
+  scr_arr_release(keys);
+  scr_dyn_release(base);
+  return copy;
+}
+
 static ScrDyn *scr_fss_get(const ScrDyn *o, const char *key) {
   return scr_dyn_obj_read(o, key, strlen(key)); /* +1 */
 }
@@ -561,6 +593,118 @@ static ScrDyn *scr_fss_engine_options(const ScrDyn *o, bool readable) {
   return e;
 }
 
+/* validateFunction(options.fs.<key>, label): the member must be a function. */
+static bool scr_fss_fs_function(const ScrDyn *fs, const char *key, const char *label) {
+  ScrDyn *v = scr_fss_get(fs, key);
+  if (v == NULL) {
+    if (scr_exc_pending()) return false;
+    scr_dyn_prop_type_fail(label, "of type function", scr_dyn_undefined());
+    return false;
+  }
+  bool callable = v->kind == SCR_DYN_FUNC ||
+                  (v->kind == SCR_DYN_TYPED_REF && scr_dyn_ref_typeof_is(v, "function"));
+  if (!callable) scr_dyn_prop_type_fail(label, "of type function", v);
+  scr_dyn_release(v);
+  return callable;
+}
+
+static bool scr_fss_option_default_true(const ScrDyn *o, const char *key) {
+  ScrDyn *v = scr_fss_get(o, key);
+  bool on = v == NULL || v->kind == SCR_DYN_UNDEF || scr_dyn_truthy(v);
+  if (v) scr_dyn_release(v);
+  return on;
+}
+
+/* options.fs.<key>'s truthiness, read as Node reads the member; answers false
+ * with *failed set when the member's getter threw. */
+static bool scr_fss_member_truthy(const ScrDyn *fs, const char *key, bool *failed) {
+  ScrDyn *v = scr_fss_get(fs, key);
+  *failed = v == NULL && scr_exc_pending();
+  if (v == NULL) return false;
+  bool truthy = scr_dyn_truthy(v);
+  scr_dyn_release(v);
+  return truthy;
+}
+
+/* A WriteStream's write and writev in Node's read order: `!write && !writev`
+ * short-circuits, so writev is read only when write is falsy, the error for
+ * both missing reads write once more as its value, and each validateFunction
+ * call reads its member again. */
+static bool scr_fss_writable_members(const ScrDyn *fs) {
+  bool failed = false;
+  bool has_write = scr_fss_member_truthy(fs, "write", &failed);
+  if (failed) return false;
+  bool has_writev = false;
+  if (!has_write) {
+    has_writev = scr_fss_member_truthy(fs, "writev", &failed);
+    if (failed) return false;
+  }
+  if (!has_write && !has_writev) {
+    ScrDyn *value = scr_fss_get(fs, "write");
+    if (value == NULL) {
+      if (scr_exc_pending()) return false;
+    } else {
+      scr_dyn_prop_type_fail("options.fs.write", "of type function", value);
+      scr_dyn_release(value);
+      return false;
+    }
+    scr_dyn_prop_type_fail("options.fs.write", "of type function", scr_dyn_undefined());
+    return false;
+  }
+  if (scr_fss_member_truthy(fs, "write", &failed) &&
+      !scr_fss_fs_function(fs, "write", "options.fs.write"))
+    return false;
+  if (failed) return false;
+  if (scr_fss_member_truthy(fs, "writev", &failed) &&
+      !scr_fss_fs_function(fs, "writev", "options.fs.writev"))
+    return false;
+  return !failed;
+}
+
+/* Node's `if (!this[kFs].write) this._write = null;` and its writev twin read
+ * each member once more, after the fs members and flush are checked. */
+static bool scr_fss_writable_clears(const ScrDyn *fs) {
+  bool failed = false;
+  (void)scr_fss_member_truthy(fs, "write", &failed);
+  if (!failed) (void)scr_fss_member_truthy(fs, "writev", &failed);
+  return !failed;
+}
+
+/* WriteStream's flush: null and undefined read as false, every other value
+ * must be a boolean, and a stream asks the fs record for fsync whenever
+ * flush was given at all, false included. */
+static bool scr_fss_flush_given(const ScrDyn *flush) {
+  return flush != NULL && flush->kind != SCR_DYN_UNDEF && flush->kind != SCR_DYN_NULL;
+}
+
+static bool scr_fss_flush_on(const ScrDyn *flush, bool *on) {
+  bool value = false;
+  if (scr_fss_flush_given(flush)) {
+    if (flush->kind != SCR_DYN_BOOL) {
+      scr_dyn_prop_type_fail("options.flush", "of type boolean", flush);
+      return false;
+    }
+    value = flush->v.b;
+  }
+  if (on != NULL) *on = value;
+  return true;
+}
+
+/* The fs member ladder after options.fs.open: the read a ReadStream needs or
+ * the write/writev a WriteStream needs, then the close the autoDestroy
+ * setting asks for. Node reads autoClose before those members and reads
+ * flush, the flush boolean and fsync after them, so the caller does too. */
+static bool scr_fss_fs_members(const ScrDyn *fs, const ScrDyn *o, bool readable) {
+  bool auto_close = scr_fss_option_default_true(o, "autoClose");
+  if (readable) {
+    if (!scr_fss_fs_function(fs, "read", "options.fs.read")) return false;
+  } else if (!scr_fss_writable_members(fs)) {
+    return false;
+  }
+  if (auto_close && !scr_fss_fs_function(fs, "close", "options.fs.close")) return false;
+  return true;
+}
+
 /* User _read/_write/_destroy/_construct overrides through the options
  * would replace the fs implementation; they are refused. */
 static bool scr_fss_refuse_overrides(const ScrDyn *o) {
@@ -576,20 +720,6 @@ static bool scr_fss_refuse_overrides(const ScrDyn *o) {
       scr_fss_unsupported(msg);
       return false;
     }
-  }
-  ScrDyn *fs = scr_fss_get(o, "fs");
-  bool custom = fs && fs->kind != SCR_DYN_UNDEF && fs->kind != SCR_DYN_NULL;
-  if (fs) scr_dyn_release(fs);
-  if (custom) {
-    scr_fss_unsupported("the fs stream option 'fs' is not supported yet (custom file system implementations)");
-    return false;
-  }
-  ScrDyn *wh = scr_fss_get(o, "windowsHandle");
-  bool handle = wh && wh->kind != SCR_DYN_UNDEF && wh->kind != SCR_DYN_NULL;
-  if (wh) scr_dyn_release(wh);
-  if (handle) {
-    scr_fss_unsupported("the fs stream option 'windowsHandle' is not supported yet");
-    return false;
   }
   return true;
 }
@@ -620,25 +750,48 @@ static bool scr_fss_signal_valid(const ScrDyn *o) {
   scr_dyn_release(signal);
   return valid;
 }
-
-/* The options record in getOptions' order: the options value and its
- * encoding, the signal, then the fd or the path. */
-static ScrDyn *scr_fss_checked_options(const ScrDyn *path, const ScrDyn *opts_in) {
-  if (!scr_fs_stream_opts_valid(NULL, opts_in)) return NULL;
-  ScrDyn *o = scr_fss_options(opts_in);
-  if (scr_fss_signal_valid(o) && (path == NULL || scr_fs_stream_opts_valid(path, opts_in))) return o;
-  scr_dyn_release(o);
-  return NULL;
-}
 #endif
 
+/* getOptions' signal check over the record the stream reads; a build without
+ * the signal option has no signal to check. */
+static bool scr_fss_signal_ok(const ScrDyn *o) {
+#ifdef SCR_FS_STREAM_SIGNAL
+  return scr_fss_signal_valid(o);
+#else
+  (void)o;
+  return true;
+#endif
+}
+
+/* Node's option checks before the stream exists, in Node's order: getOptions'
+ * encoding and signal, the options copy, WriteStream's and ReadStream's
+ * fd/windowsHandle pair (a FileHandle's stream carries its handle as the fd), a
+ * custom fs record's open before the path it would open, the fd or the path, and
+ * then the remaining fs members. A FileHandle's stream spreads its options
+ * first, so its copy is what getOptions checks. A FileHandle refuses a custom fs
+ * record where Node's importFd does, and the stream's own overrides and a custom
+ * fs record are refused last, once every check Node makes has passed. */
 static ScrStream *scr_fss_new(const ScrDyn *path, const ScrDyn *opts_in, bool readable,
                               int owner_fd, void *owner, const ScrFsStreamOwnerOps *owner_ops) {
-#ifdef SCR_FS_STREAM_SIGNAL
-  ScrDyn *o = scr_fss_checked_options(owner ? NULL : path, opts_in);
-#else
-  ScrDyn *o = scr_fs_stream_opts_valid(owner ? NULL : path, opts_in) ? scr_fss_options(opts_in) : NULL;
-#endif
+  ScrDyn *o = NULL;
+  if (owner != NULL) {
+    o = scr_fss_options_copy(scr_fss_options(opts_in), true);
+    if (o != NULL && !scr_fs_stream_opts_valid(NULL, o)) {
+      scr_dyn_release(o);
+      o = NULL;
+    }
+    if (o != NULL && !scr_fss_signal_ok(o)) {
+      scr_dyn_release(o);
+      o = NULL;
+    }
+  } else if (scr_fs_stream_opts_valid(NULL, opts_in)) {
+    o = scr_fss_options(opts_in);
+    if (o != NULL && !scr_fss_signal_ok(o)) {
+      scr_dyn_release(o);
+      o = NULL;
+    }
+    if (o != NULL) o = scr_fss_options_copy(o, false);
+  }
   if (!o) {
     /* The owner moves in, so a refused stream releases it too. */
     if (owner) owner_ops->release(owner);
@@ -650,14 +803,42 @@ static ScrStream *scr_fss_new(const ScrDyn *path, const ScrDyn *opts_in, bool re
   f->readable = readable;
   f->fd = -1;
   f->end = INFINITY;
-  ScrDyn *fd = NULL, *start = NULL, *end = NULL, *flush = NULL;
-  if (!scr_fss_refuse_overrides(o)) goto fail;
-  fd = owner ? NULL : scr_fss_get(o, "fd");
+  ScrDyn *fd = scr_fss_get(o, "fd");
+  ScrDyn *wh = scr_fss_get(o, "windowsHandle");
+  ScrDyn *fsrec = scr_fss_get(o, "fs");
+  ScrDyn *flush = scr_fss_get(o, "flush");
+  ScrDyn *start = NULL, *end = NULL;
+  bool has_fd = owner != NULL || (fd && fd->kind != SCR_DYN_UNDEF && fd->kind != SCR_DYN_NULL);
+  bool handle = wh && wh->kind != SCR_DYN_UNDEF && wh->kind != SCR_DYN_NULL;
+  bool custom = fsrec && scr_dyn_truthy(fsrec);
+  if (handle && has_fd) {
+    static const char message[] =
+        "Option \"windowsHandle\" cannot be used in combination with option \"fd\"";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INCOMPATIBLE_OPTION_PAIR");
+    goto fail;
+  }
+  if (handle) {
+#ifndef _WIN32
+    static const char message[] =
+        "The feature windowsHandle is unavailable on the current platform, which is being used to run Node.js";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM");
+#else
+    scr_fss_unsupported("the fs stream option 'windowsHandle' is not supported yet");
+#endif
+    goto fail;
+  }
   if (owner) {
+    if (custom) {
+      static const char message[] = "The FileHandle with fs method is not implemented";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "ERR_METHOD_NOT_IMPLEMENTED");
+      goto fail;
+    }
     f->fd = owner_fd; /* the FileHandle's descriptor (options.fd is the handle) */
-  } else if (fd && fd->kind != SCR_DYN_UNDEF && fd->kind != SCR_DYN_NULL) {
+  } else if (has_fd) {
+    if (!scr_fs_stream_opts_valid(path, o)) goto fail;
     f->fd = (int)fd->v.num; /* -0 reads as 0; the range was checked */
   } else {
+    if (custom && !scr_fss_fs_function(fsrec, "open", "options.fs.open")) goto fail;
     f->cpath = scr_fs_stream_path(path);
     if (!f->cpath) goto fail;
     f->path = path->kind == SCR_DYN_STR || scr_dyn_bytes_is(path, SCR_BYTES_U8)
@@ -666,15 +847,18 @@ static ScrStream *scr_fss_new(const ScrDyn *path, const ScrDyn *opts_in, bool re
     f->flags = scr_fss_get(o, "flags");
     f->mode = scr_fss_get(o, "mode");
   }
+  if (custom && !scr_fss_fs_members(fsrec, o, readable)) goto fail;
   if (!readable) {
-    flush = scr_fss_get(o, "flush");
-    if (flush && flush->kind != SCR_DYN_UNDEF && flush->kind != SCR_DYN_NULL) {
-      if (flush->kind != SCR_DYN_BOOL) {
-        scr_dyn_prop_type_fail("options.flush", "of type boolean", flush);
-        goto fail;
-      }
-      f->flush = flush->v.b;
-    }
+    if (!scr_fss_flush_on(flush, &f->flush)) goto fail;
+  }
+  if (custom && !readable && scr_fss_flush_given(flush) &&
+      !scr_fss_fs_function(fsrec, "fsync", "options.fs.fsync"))
+    goto fail;
+  if (custom && !readable && !scr_fss_writable_clears(fsrec)) goto fail;
+  if (!scr_fss_refuse_overrides(o)) goto fail;
+  if (custom) {
+    scr_fss_unsupported("the fs stream option 'fs' is not supported yet (custom file system implementations)");
+    goto fail;
   }
   start = scr_fss_get(o, "start");
   if (start && start->kind != SCR_DYN_UNDEF) {
@@ -719,14 +903,19 @@ static ScrStream *scr_fss_new(const ScrDyn *path, const ScrDyn *opts_in, bool re
     /* setDefaultEncoding(options.encoding) after the Writable constructor:
      * 'buffer' is not an encoding there; utf8 is the default */
     ScrDyn *enc = scr_fss_get(o, "encoding");
-    unknown_encoding = enc && enc->kind == SCR_DYN_STR && enc->v.str->len == 6 &&
-        memcmp(enc->v.str->data, "buffer", 6) == 0;
-    bool other = enc && enc->kind == SCR_DYN_STR && enc->v.str->len > 0 && !unknown_encoding &&
-        !(enc->v.str->len == 4 && memcmp(enc->v.str->data, "utf8", 4) == 0) &&
-        !(enc->v.str->len == 5 && memcmp(enc->v.str->data, "utf-8", 5) == 0);
+    bool utf8 = enc == NULL || !scr_dyn_truthy(enc) ||
+                (enc->kind == SCR_DYN_STR && ((enc->v.str->len == 4 && memcmp(enc->v.str->data, "utf8", 4) == 0) ||
+                                              (enc->v.str->len == 5 && memcmp(enc->v.str->data, "utf-8", 5) == 0)));
+    if (!utf8 && enc->kind == SCR_DYN_STR && enc->v.str->len == 6 &&
+        memcmp(enc->v.str->data, "buffer", 6) == 0) {
+      unknown_encoding = true;
+    } else if (!utf8) {
+      ScrStr *name = enc->kind == SCR_DYN_STR ? scr_str_retain(enc->v.str) : scr_dyn_string_coerce_js(enc);
+      if (name) scr_stream_set_write_encoding(s, name);
+      scr_str_release(name);
+    }
     if (enc) scr_dyn_release(enc);
-    if (other) {
-      scr_fss_unsupported("the WriteStream option 'encoding' is not supported yet (utf8, the default, is the write-side string encoding)");
+    if (scr_exc_pending()) {
       scr_stream_release(s);
       s = NULL;
       goto fail;
@@ -763,6 +952,14 @@ static ScrStream *scr_fss_new(const ScrDyn *path, const ScrDyn *opts_in, bool re
     scr_stream_release(same);
   }
 #endif
+  /* A getter that threw while the options were read leaves its exception
+   * pending: Node never opens the path — with the default 'w' flags the open
+   * truncates an existing file — so the construct hook is never scheduled. */
+  if (scr_exc_pending()) {
+    scr_stream_release(s);
+    s = NULL;
+    goto fail;
+  }
   scr_stream_construct(s, scr_fss_hook((void *)&scr_fss_construct), &scr_fss_construct);
   if (unknown_encoding) {
     /* Node's constructor has already scheduled _construct when
@@ -777,11 +974,42 @@ fail:
   if (f) scr_fss_free(f);
   if (owner) owner_ops->release(owner);
   if (fd) scr_dyn_release(fd);
+  if (wh) scr_dyn_release(wh);
+  if (fsrec) scr_dyn_release(fsrec);
   if (start) scr_dyn_release(start);
   if (end) scr_dyn_release(end);
   if (flush) scr_dyn_release(flush);
   scr_dyn_release(o);
   return s;
+}
+
+/* `x instanceof fs.ReadStream` / `fs.WriteStream`: this unit's native state
+ * marks the stream, and its side is the question's. Borrows s. */
+bool scr_fs_stream_is(ScrStream *s, double readable) {
+  ScrFsStream *f = s == NULL ? NULL : scr_fss_of(s);
+  return f != NULL && f->readable == (readable != 0);
+}
+
+/* The same test over a checked-dynamic value: a stream handle or a boxed
+ * stream, false for every other value. The chain is walked in full, with a
+ * tortoise and a hare so a cycle ends the walk instead of running on. */
+bool scr_fs_stream_is_dyn(const ScrDyn *v, double readable) {
+  const ScrDyn *slow = v;
+  const ScrDyn *fast = v;
+  while (slow != NULL) {
+    ScrStream *s = scr_stream_native_of_dyn(slow);
+    if (s != NULL) {
+      ScrFsStream *f = scr_fss_of(s);
+      bool match = f != NULL && f->readable == (readable != 0);
+      scr_stream_release(s);
+      return match;
+    }
+    if (fast != NULL) fast = fast->prototype;
+    if (fast != NULL) fast = fast->prototype;
+    slow = slow->prototype;
+    if (fast == slow) break;
+  }
+  return false;
 }
 
 ScrStream *scr_fs_read_stream_new(ScrDyn *path, ScrDyn *options) {

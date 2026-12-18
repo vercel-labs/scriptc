@@ -56594,6 +56594,10 @@
           "tests/corpus/compat-web-stream-members.ts",
           "tests/corpus/fetch-headers-copy-cache.ts",
           "tests/corpus/fetch-headers-set-cookie-iteration.ts",
+          "tests/corpus/globals-navigator-language-lowercase-tag.mjs",
+          "tests/corpus/globals-navigator-language-script.ts",
+          "tests/corpus/globals-navigator-language-variant-modifier.mjs",
+          "tests/corpus/globals-navigator-language-variant.ts",
           "tests/corpus/globals-navigator.ts",
           "tests/corpus/headers-static-accessors.ts",
           "tests/corpus/js-abort-portable.js",
@@ -59072,6 +59076,10 @@
         "tests": [
           "tests/corpus/8162-navigator-global.cjs",
           "tests/corpus/globals-navigator.ts",
+          "tests/corpus/globals-navigator-language-script.ts",
+          "tests/corpus/globals-navigator-language-lowercase-tag.mjs",
+          "tests/corpus/globals-navigator-language-variant.ts",
+          "tests/corpus/globals-navigator-language-variant-modifier.mjs",
           "tests/fixtures/node-types/navigator.ts"
         ]
       },
@@ -59100,6 +59108,10 @@
         "tests": [
           "tests/corpus/8162-navigator-global.cjs",
           "tests/corpus/globals-navigator.ts",
+          "tests/corpus/globals-navigator-language-script.ts",
+          "tests/corpus/globals-navigator-language-lowercase-tag.mjs",
+          "tests/corpus/globals-navigator-language-variant.ts",
+          "tests/corpus/globals-navigator-language-variant-modifier.mjs",
           "tests/fixtures/node-types/navigator.ts"
         ]
       },

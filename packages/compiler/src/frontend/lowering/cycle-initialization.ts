@@ -224,6 +224,14 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
     if (info.symbolFields === undefined || decl == null) continue;
     if (info.genericInstance !== undefined) continue;
     for (const identity of info.symbolFields.keys()) {
+      // A subclass's map carries the base's entries: the base's declaration
+      // evaluated those keys, and its own scan already checked them here.
+      if (
+        info.base !== null &&
+        info.base.symbolFields !== undefined &&
+        info.base.symbolFields.has(identity)
+      )
+        continue;
       // A registry identity is a string, but the field still READ the binding
       // that named the registry entry: an imported `Symbol.for` binding, or a
       // class whose static table holds it. That binding's TDZ check runs at
@@ -239,10 +247,15 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
       if (global === undefined) continue;
       const flag = lowerer.cycleInitFlags.get(global.id);
       if (flag === undefined || !flag.cycle) continue;
+      // One check per (class, flag): the string key is the flag's identity
+      // here, so the dedupe is a Set lookup instead of a linear scan of the
+      // class's checks on every computed key it declares.
+      const key = `${info.def.name}\0${global.id}`;
+      if (lowerer.cycleSymbolKeyChecks.has(key)) continue;
       const checks = lowerer.heritageClassChecks.get(decl) ?? [];
-      if (!checks.includes(flag)) checks.push(flag);
+      checks.push(flag);
       lowerer.heritageClassChecks.set(decl, checks);
-      lowerer.cycleSymbolKeyChecks.add(`${info.def.name}\0${global.id}`);
+      lowerer.cycleSymbolKeyChecks.add(key);
     }
   }
   // A module's own function declarations are callable before its later
@@ -652,14 +665,6 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
       return lowerer.checker.getSymbolAtLocation(parent.name);
     return undefined;
   };
-  const callsMarked = (expr: ts.Expression): boolean => {
-    const call = withoutParenthesesTypeWrappers(expr);
-    if (!ts.isCallExpression(call)) return false;
-    const callee = withoutParenthesesTypeWrappers(call.expression);
-    if (!ts.isIdentifier(callee)) return false;
-    const symbol = lowerer.resolveValueSymbol(callee);
-    return symbol !== null && markedSymbols.has(symbol);
-  };
   const returnValues = (node: ts.SignatureDeclaration): ts.Expression[] => {
     const body = (node as ts.FunctionLikeDeclaration).body;
     if (body === undefined) return [];
@@ -678,17 +683,53 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
     const symbol = symbolOf(node);
     if (symbol !== undefined) markedSymbols.add(symbol);
   };
-  for (const node of fns) if (returnValues(node).some(readsWidenedVar)) mark(node);
   // A forwarding function answers what the function it calls answers:
-  // `return readC()` returns the widened var's undefined too.
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const node of fns) {
-      if (marked.has(node)) continue;
-      if (returnValues(node).some(callsMarked)) {
-        mark(node);
-        changed = true;
+  // `return readC()` returns the widened var's undefined too. The fixed point
+  // runs as a worklist over inverted edges instead of a fresh body scan per
+  // sweep: every body is walked once into `returns`, every call edge into
+  // `callersOfSymbol` once, and propagation then visits each function and each
+  // edge at most once — O(functions + edges) even for a reverse-ordered chain
+  // of forwarders, where the sweep version was quadratic.
+  const returns = new Map<ts.SignatureDeclaration, ts.Expression[]>();
+  for (const node of fns) returns.set(node, returnValues(node));
+  const calledSymbolsOf = (expr: ts.Expression): ts.Symbol[] => {
+    const symbols: ts.Symbol[] = [];
+    ts.walkPreorder(expr, (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = withoutParenthesesTypeWrappers(node.expression);
+        if (ts.isIdentifier(callee)) {
+          const symbol = lowerer.resolveValueSymbol(callee);
+          if (symbol !== null) symbols.push(symbol);
+        }
       }
+      return undefined;
+    });
+    return symbols;
+  };
+  const callersOfSymbol = new Map<ts.Symbol, ts.SignatureDeclaration[]>();
+  for (const node of fns) {
+    for (const value of returns.get(node)!) {
+      for (const symbol of calledSymbolsOf(value)) {
+        const callers = callersOfSymbol.get(symbol);
+        if (callers === undefined) callersOfSymbol.set(symbol, [node]);
+        else callers.push(node);
+      }
+    }
+  }
+  const queue: ts.SignatureDeclaration[] = [];
+  for (const node of fns) {
+    if (!returns.get(node)!.some(readsWidenedVar)) continue;
+    mark(node);
+    queue.push(node);
+  }
+  while (queue.length > 0) {
+    const node = queue.pop()!;
+    const symbol = symbolOf(node);
+    if (symbol === undefined) continue;
+    for (const caller of callersOfSymbol.get(symbol) ?? []) {
+      if (marked.has(caller)) continue;
+      mark(caller);
+      queue.push(caller);
     }
   }
   for (const node of marked) {

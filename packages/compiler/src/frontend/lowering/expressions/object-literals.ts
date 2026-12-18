@@ -14,11 +14,14 @@ import {
   DYN,
   F64,
   REF_TRUTHY_KINDS,
+  RUNTIME_ERROR_CLASSES,
   STRING,
   UNDEFINED_T,
   VOID,
   arrayOf,
   canDynCheckTo,
+  classDynViewSupported,
+  isClassOwnEnumerableFieldName,
   isUnitType,
   shapeHasAccessorSlots,
   sortArms,
@@ -33,6 +36,7 @@ import {
 } from "../../../diagnostics/diagnostic.js";
 import { PoisonError, jsFuncNameOf, neverTaintedJsType } from "../lowerer.js";
 import type { Lowerer } from "../lowerer.js";
+import type { ClassInfo } from "../lower-classes.js";
 import { lowerDeclaredMemberLiteral, viewLiteralStorage, viewTargetOf } from "../view-literals.js";
 import { lowerIndexMergeHelper } from "../containers/indexed-objects.js";
 import type { IndexMergeContributor } from "../containers/indexed-objects.js";
@@ -4131,10 +4135,11 @@ function spreadSourceNode(lowerer: Lowerer, expr: ts.Expression): ts.Expression 
 }
 
 /** A spread source the record desugar cannot enumerate: an untyped
- * (`unknown`) value, or one whose shape carries an index signature
+ * (`unknown`) value, one whose shape carries an index signature
  * (`Record<string, unknown>`, `{ [key: string]: T }`) so its keys are
- * runtime state. Node copies own enumerable keys in insertion order, which
- * the checked-dynamic object reproduces. */
+ * runtime state, or a class instance, whose own enumerable properties only
+ * its dyn view knows. Node copies own enumerable keys in insertion order,
+ * which the checked-dynamic object reproduces. */
 function dynSpreadSource(lowerer: Lowerer, node: ts.Expression): boolean {
   const e = spreadSourceNode(lowerer, node);
   if ((lowerer.typeOf(e).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
@@ -4145,7 +4150,135 @@ function dynSpreadSource(lowerer: Lowerer, node: ts.Expression): boolean {
     return false;
   };
   const mapped = lowerer.mapTypeOf(lowerer.typeOf(e));
-  return mapped?.kind === "dyn" || indexed(mapped);
+  return mapped?.kind === "dyn" || indexed(mapped) || mapped?.kind === "object";
+}
+
+/** The ClassInfos of `className`'s class and its bases, most derived first,
+ * up to the runtime error layout. Empty for a runtime-provided class. The
+ * name is the IR one, so an instantiated generic class (`Box%0`) resolves to
+ * its own ClassInfo instead of the fieldless family metadata. */
+function classChainOf(lowerer: Lowerer, className: string): ClassInfo[] {
+  const chain: ClassInfo[] = [];
+  for (
+    let info = lowerer.classes.get(className);
+    info && !chain.includes(info);
+    info = info.base ?? undefined
+  ) {
+    if (RUNTIME_ERROR_CLASSES.has(info.def.name)) break;
+    chain.push(info);
+  }
+  return chain;
+}
+
+/** Whether the dyn view of instances of `type` can represent every field it
+ * exposes (classDynViewSupported). A runtime-provided class has no ClassInfo
+ * here; its view is the runtime's own. */
+function classViewAvailable(lowerer: Lowerer, type: IrType & { kind: "object" }): boolean {
+  const info = classChainOf(lowerer, type.className)[0];
+  if (!info) return true;
+  return classDynViewSupported(
+    [...info.fields].map(([name, fieldType]) => ({ name, type: fieldType })),
+    (id) => lowerer.shapes.get(id),
+    (id) => lowerer.unions.get(id),
+  );
+}
+
+/** The own enumerable fields an instance of `type` definitely has, which a
+ * spread of it copies: public data fields the class and its bases declare and
+ * initialize. An accessor, a `#private` field or compiler-owned (`%`) storage
+ * is not an own property; `declare` fields are erased; a field a method
+ * creates lazily may be absent. A runtime error class contributes none:
+ * Error's name, message, stack and cause are not enumerable own properties. */
+function classOwnEnumerableFieldNames(
+  lowerer: Lowerer,
+  type: IrType & { kind: "object" },
+): Set<string> {
+  const names = new Set<string>();
+  for (const info of classChainOf(lowerer, type.className)) {
+    for (const field of info.fieldOrder) {
+      if (field.deferredCreation || field.errorCause) continue;
+      if (!isClassOwnEnumerableFieldName(field.name)) continue;
+      if (info.erasedFields?.has(field.name)) continue;
+      names.add(field.name);
+    }
+  }
+  return names;
+}
+
+/** The class fields the checked-dynamic copy of `expr` relies on to write
+ * every declared field of `type` that has no absent state, or null when one
+ * of them is not guaranteed. The copy enumerates own keys at run time, so a
+ * required field is guaranteed only when the literal itself writes it, a
+ * class spread copies it as an own enumerable field, or a record spread
+ * carries it as a non-absent field. Without that guarantee the conversion
+ * would throw where Node's spread leaves the property absent.
+ *
+ * A class field is returned only when no other contributor supplies that
+ * field: `group` ties the entries of one literal together, so a check can
+ * tell that a field another spread or an explicit property also writes
+ * survives one class's non-enumerable field. */
+function dynSpreadClassGuarantees(
+  lowerer: Lowerer,
+  expr: ts.ObjectLiteralExpression,
+  type: IrType & { kind: "record" },
+): { className: string; field: string; loc: SrcLoc; group: string }[] | null {
+  const shape = lowerer.shapes.get(type.shapeId);
+  if (!shape) return null;
+  const literalLoc = locOf(expr);
+  const group = `${literalLoc.file}:${literalLoc.start}`;
+  const names = new Set<string>();
+  const otherNames = new Set<string>();
+  const classFields: { className: string; field: string; loc: SrcLoc; group: string }[] = [];
+  for (const prop of expr.properties.nodes) {
+    if (ts.isSpreadAssignment(prop)) {
+      const source = spreadSourceNode(lowerer, prop.expression);
+      const mapped = lowerer.mapTypeOf(lowerer.typeOf(source));
+      if (mapped?.kind === "object") {
+        // A class whose view cannot represent one of its fields throws when
+        // the copy materializes it; keep the refusal instead.
+        if (!classViewAvailable(lowerer, mapped)) return null;
+        for (const field of classOwnEnumerableFieldNames(lowerer, mapped)) {
+          names.add(field);
+          classFields.push({ className: mapped.className, field, loc: locOf(prop), group });
+        }
+      } else if (mapped?.kind === "record") {
+        for (const field of lowerer.shapes.get(mapped.shapeId)?.fields ?? [])
+          if (
+            !(field.type.kind === "union" && lowerer.armTag(field.type.unionId, UNDEFINED_T) >= 0)
+          ) {
+            names.add(field.name);
+            otherNames.add(field.name);
+          }
+      }
+      continue;
+    }
+    const name = prop.name;
+    if (
+      name &&
+      (ts.isIdentifier(name) ||
+        ts.isStringLiteral(name) ||
+        ts.isNumericLiteral(name) ||
+        (ts.isComputedPropertyName(name) && literalComputedKey(lowerer, name) !== null))
+    ) {
+      // `__proto__: value` sets the prototype; it defines no own key.
+      if (
+        ts.isPropertyAssignment(prop) &&
+        !ts.isComputedPropertyName(name) &&
+        name.text === "__proto__"
+      )
+        continue;
+      names.add(propNameText(lowerer, name));
+      otherNames.add(propNameText(lowerer, name));
+    }
+  }
+  const required = shape.fields.filter(
+    (field) => lowerer.absentFieldValue(field, literalLoc) === null && field.type.kind !== "dyn",
+  );
+  if (!required.every((field) => names.has(field.name))) return null;
+  return classFields.filter(
+    (guarantee) =>
+      required.some((f) => f.name === guarantee.field) && !otherNames.has(guarantee.field),
+  );
 }
 
 /** The syntax fence for a conditional spread no lowering expresses. Fired
@@ -4180,6 +4313,22 @@ function dynSpreadLiteral(
     !expr.properties.nodes.some((prop) => ts.isSpreadAssignment(prop) && qualifies(prop.expression))
   )
     return null;
+  // A class spread copies only own enumerable keys at run time, while the
+  // checked conversion reads every declared field. Keep the refusal when a
+  // required field is not guaranteed to be written: Node's spread leaves it
+  // absent, and a required record slot cannot answer undefined.
+  const classSpread = expr.properties.nodes.some(
+    (prop) =>
+      ts.isSpreadAssignment(prop) &&
+      lowerer.mapTypeOf(lowerer.typeOf(spreadSourceNode(lowerer, prop.expression)))?.kind ===
+        "object",
+  );
+  let guarantees: { className: string; field: string; loc: SrcLoc; group: string }[] = [];
+  if (classSpread) {
+    const covered = dynSpreadClassGuarantees(lowerer, expr, type);
+    if (covered === null) return null;
+    guarantees = covered;
+  }
   if (
     !canDynCheckTo(
       type,
@@ -4188,6 +4337,14 @@ function dynSpreadLiteral(
     )
   )
     return null;
+  // A field counted on here can still be made non-enumerable by an
+  // Object.defineProperty lowered later; checkSpreadFieldGuarantees refuses
+  // the build when the final class layout gives it an attribute slot.
+  for (const guarantee of guarantees)
+    lowerer.spreadFieldGuarantees.set(
+      `${guarantee.group}:${guarantee.field}:${guarantee.className}`,
+      guarantee,
+    );
   // The target is a declared record, so a conditional source's arm has the
   // record as its checker context: lower the arms as the dyn values whose
   // own keys the copy reads, not against the record one arm need not

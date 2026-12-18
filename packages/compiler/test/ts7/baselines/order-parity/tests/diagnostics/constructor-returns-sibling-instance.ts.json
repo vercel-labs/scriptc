@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/constructor-returns-sibling-instance.ts"
+ ],
+ "diags": []
+}

@@ -272,11 +272,21 @@ function layoutCompatibleReturn(lowerer: Lowerer, info: ClassInfo, mapped: IrTyp
   if (info.base === null || !addsNoRepresentation(info)) return false;
   const mappedInfo = lowerer.classes.get(mapped.className) ?? null;
   if (mappedInfo === null) return false;
-  // A sibling that declares members of its own overrides dispatch the
-  // wrapper's static type resolves statically: devirtualization only walks
-  // the static class's descendants, so the sibling's own method (its
-  // authorization check, say) would be skipped entirely. Refuse the return
-  // instead of answering it through the wrapper's type.
+  // An ancestor's instance reads through the wrapper's type exactly: every
+  // member the wrapper inherits is that ancestor's own, so a static dispatch
+  // reaches the implementation Node reaches.
+  const ancestor = ((): boolean => {
+    for (let c: ClassInfo | null = info.base; c !== null; c = c.base) {
+      if (c.def.name === mappedInfo.def.name) return true;
+    }
+    return false;
+  })();
+  if (ancestor) return true;
+  // A sibling or a descendant that declares members of its own overrides
+  // dispatch the wrapper's static type resolves statically: devirtualization
+  // only walks the static class's descendants, so that class's own method
+  // (its authorization check, say) would be skipped entirely. Refuse the
+  // return instead of answering it through the wrapper's type.
   if (mappedInfo.methods.size > 0 || (mappedInfo.genericMethods?.size ?? 0) > 0) return false;
   for (let c: ClassInfo | null = mappedInfo; c !== null; c = c.base) {
     if (c.def.name === info.base.def.name) return true;

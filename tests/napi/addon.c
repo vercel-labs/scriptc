@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
 #define NAPI_FIXTURE_EXPORT __declspec(dllexport)
@@ -695,9 +696,11 @@ static void run_edge_checks(napi_env env) {
 
   /* Malformed UTF-8, the shapes a maximal-subpart decoder tells apart from one
    * that consumes a whole truncated run: a truncated lead-and-continuation run,
-   * a valid prefix followed by a stray continuation, an invalid subsequence
-   * followed by a valid character, an overlong form, a surrogate, a code point
-   * above U+10FFFF, and an explicit length that cuts a valid sequence short.
+   * a truncated run that ends in a valid character, a valid prefix followed by
+   * a stray continuation, an invalid subsequence followed by a valid character,
+   * an overlong form, a surrogate, a code point above U+10FFFF, an explicit
+   * length that cuts a valid sequence short, and a lead byte above 0xF4,
+   * which starts no sequence at all.
    * U+FFFD is 0xFFFD in the code units printed here. Node is the oracle: the
    * compiled program must print the same units, and node_api_symbol_for must
    * register the key its own string decode names. */
@@ -712,6 +715,7 @@ static void run_edge_checks(napi_env env) {
                  {"\xE0\x80\x80", 3},
                  {"\xE0\xA0", 2},
                  {"\xF0\x90\x80", 3},
+                 {"\xF0\x90\x41", 3},
                  {"\xE0\xA0\x41", 3},
                  {"\xE0\x41", 2},
                  {"\xED\xA0\x80", 3},
@@ -728,13 +732,24 @@ static void run_edge_checks(napi_env env) {
                  {"\xF0\x8F\xBF\xBF", 4},
                  {"\xC1\xBF\x41", 3},
                  {(const char *)auto_tail, (size_t)-1},
-                 {(const char *)two_byte_short, 1}};
+                 {(const char *)two_byte_short, 1},
+                 {"\xF5\x82\x84", 3},
+                 {"\xF5\x82\x41", 3},
+                 {"\xF5", 1},
+                 {"\xF7\x82\x84", 3}};
     for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
       char16_t units[8] = {0};
       size_t copied = 0;
+      /* The label is the case's own bytes, so the expectations in the test
+       * name inputs and adding a case never shifts them. */
+      char label[2 * 16 + 1] = {0};
+      size_t label_len = cases[c].length == (size_t)-1 ? strlen(cases[c].bytes) : cases[c].length;
+      for (size_t i = 0; i < label_len && label_len <= 16; i++) {
+        snprintf(label + 2 * i, sizeof label - 2 * i, "%02x", (unsigned)(unsigned char)cases[c].bytes[i]);
+      }
       napi_create_string_utf8(env, cases[c].bytes, cases[c].length, &value);
       napi_get_value_string_utf16(env, value, units, 8, &copied);
-      printf("p2b utf8[%zu] units=%zu", c, copied);
+      printf("p2b utf8[%s] units=%zu", label, copied);
       for (size_t i = 0; i < copied; i++) printf(" %04x", (unsigned)units[i]);
       /* The symbol registry key must be the string's own decode: rebuild the
        * string from the units just read, register that spelling, and compare

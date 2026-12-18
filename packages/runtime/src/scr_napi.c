@@ -541,6 +541,14 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_node_version(
 
 typedef uint16_t scr_napi_char16;
 
+/** Whether a decode of `units` input units can be sized at `per_unit` bytes
+ * each plus a terminator without wrapping size_t. Past that the length
+ * cannot describe a real buffer, and the multiplication would size the
+ * allocation below the bytes a decode writes into it. */
+static bool scr_napi_sizes(size_t units, size_t per_unit) {
+  return units <= (SIZE_MAX - 1) / per_unit;
+}
+
 /** Moves a fresh value's +1 reference into the active scope (the handle the
  * caller sees). */
 static napi_value scr_napi_take(napi_env env, ScrDyn *value) {
@@ -561,10 +569,13 @@ static napi_status scr_napi_preamble(napi_env env) {
 
 /** One UTF-8 code point, replacing an invalid sequence with U+FFFD. As
  * V8's decoder does, an invalid sequence is consumed by its maximal
- * subpart: a truncated lead-and-continuations run eats the bytes present,
- * a bad continuation eats the valid prefix before it, and an out-of-range
- * code point (an overlong form, a surrogate, or above U+10FFFF) eats only
- * its lead byte. `adv` is always at least one. */
+ * subpart: a truncated lead-and-continuations run eats the continuation
+ * bytes present and leaves a following valid character alone, a bad
+ * continuation eats the valid prefix before it, and an out-of-range code
+ * point (an overlong form, a surrogate, or above U+10FFFF) eats only its
+ * lead byte. A lead byte above 0xF4 can encode no code point at all, so it
+ * eats only itself and each byte after it starts its own subpart, as V8's
+ * first-byte table answers for 0xF5..0xFF. `adv` is always at least one. */
 static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t *adv) {
   unsigned char b0 = p[0];
   if (b0 < 0x80) {
@@ -581,7 +592,7 @@ static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t 
     need = 3;
     cp = b0 & 0x0F;
     min = 0x800;
-  } else if ((b0 & 0xF8) == 0xF0) {
+  } else if ((b0 & 0xF8) == 0xF0 && b0 <= 0xF4) {
     need = 4;
     cp = b0 & 0x07;
     min = 0x10000;
@@ -605,11 +616,11 @@ static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t 
       return 0xFFFD;
     }
   }
-  if (len < need) {
-    *adv = len; /* the whole truncated run is one replacement */
-    return 0xFFFD;
-  }
   for (size_t i = 1; i < need; i++) {
+    if (i >= len) {
+      *adv = len; /* the continuation bytes present are one replacement */
+      return 0xFFFD;
+    }
     if ((p[i] & 0xC0) != 0x80) {
       *adv = i; /* the valid prefix is one replacement */
       return 0xFFFD;
@@ -666,6 +677,9 @@ static uint32_t scr_napi_decode_wtf8(const unsigned char *p, size_t len, size_t 
 /** A normalized WTF-8 string of `len` UTF-8 bytes (invalid sequences become
  * U+FFFD, as V8 does when it copies one). */
 static ScrStr *scr_napi_str_from_utf8(const char *data, size_t len) {
+  /* Three bytes per input byte is the most a decode writes (an invalid byte
+   * is U+FFFD). */
+  if (!scr_napi_sizes(len, 3)) return NULL;
   char *out = (char *)malloc(len * 3 + 1);
   if (out == NULL) return NULL;
   size_t w = 0, i = 0;
@@ -683,6 +697,7 @@ static ScrStr *scr_napi_str_from_utf8(const char *data, size_t len) {
 /** A WTF-8 string of `units` UTF-16 code units (a pair combines; a lone
  * surrogate keeps its own value). */
 static ScrStr *scr_napi_str_from_utf16(const scr_napi_char16 *units, size_t n) {
+  if (!scr_napi_sizes(n, 3)) return NULL;
   char *out = (char *)malloc(n * 3 + 1);
   if (out == NULL) return NULL;
   size_t w = 0, i = 0;
@@ -703,6 +718,7 @@ static ScrStr *scr_napi_str_from_utf16(const scr_napi_char16 *units, size_t n) {
 
 /** A WTF-8 string of `len` Latin-1 bytes. */
 static ScrStr *scr_napi_str_from_latin1(const char *data, size_t len) {
+  if (!scr_napi_sizes(len, 2)) return NULL;
   char *out = (char *)malloc(len * 2 + 1);
   if (out == NULL) return NULL;
   size_t w = 0;
@@ -1386,6 +1402,8 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
      * then reads each prototype with the array as the receiver. */
     return scr_dyn_arr_named_get(target, name);
   }
+  if (target->kind == SCR_DYN_TYPED_REF)
+    return scr_dyn_option_read(target, name->data, name->len);
   return scr_dyn_obj_read(target, name->data, name->len);
 }
 
@@ -1984,6 +2002,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
       ScrStr *key = scr_str_new(key_text, (size_t)length);
       value = scr_dyn_arr_named_get(target, key);
       scr_str_release(key);
+    } else if (target->kind == SCR_DYN_TYPED_REF) {
+      value = scr_dyn_option_read(target, key_text, (size_t)length);
     } else {
       value = scr_dyn_obj_read(target, key_text, (size_t)length);
     }
@@ -2515,11 +2535,25 @@ struct napi_threadsafe_function__;
 typedef struct ScrNapiLoopState {
 #if defined(_WIN32)
   CRITICAL_SECTION mu;
+  CONDITION_VARIABLE jobs_cv;
 #else
   pthread_mutex_t mu;
+  pthread_cond_t jobs_cv;
   int wake_fd[2];
 #endif
+  /* Job lifetime is separate from loop liveness. `jobs` counts the threads
+   * inside a queued job, and teardown waits for it to reach zero before the
+   * state is freed, so a detached job cannot lock or write what teardown
+   * released. */
+  size_t jobs;
   bool stopped;
+  /* One reference for the thread that owns the state, plus one for every
+   * call using it right now (a threadsafe-function wake). The registry is
+   * searched under scr_napi_loops_mu, so a call that arrives after teardown
+   * began gets no reference and touches nothing. */
+  size_t refs;
+  bool retired;
+  struct ScrNapiLoopState *next_loop;
   size_t active_work;
   size_t reffed_tsfns;
   size_t pending_tsfn_items;
@@ -2567,6 +2601,15 @@ typedef struct napi_threadsafe_function__ {
 
 static SCR_TL ScrNapiLoopState *scr_napi_loop;
 
+/* Every live loop state, so a call from another thread can take a reference
+ * without first dereferencing a pointer its owner may be freeing. */
+#if defined(_WIN32)
+static SRWLOCK scr_napi_loops_mu = SRWLOCK_INIT;
+#else
+static pthread_mutex_t scr_napi_loops_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+static ScrNapiLoopState *scr_napi_loops_head = NULL;
+
 static void scr_napi_loop_lock(ScrNapiLoopState *st) {
 #if defined(_WIN32)
   EnterCriticalSection(&st->mu);
@@ -2581,6 +2624,65 @@ static void scr_napi_loop_unlock(ScrNapiLoopState *st) {
 #else
   (void)pthread_mutex_unlock(&st->mu);
 #endif
+}
+
+static void scr_napi_loops_lock(void) {
+#if defined(_WIN32)
+  AcquireSRWLockExclusive(&scr_napi_loops_mu);
+#else
+  (void)pthread_mutex_lock(&scr_napi_loops_mu);
+#endif
+}
+
+static void scr_napi_loops_unlock(void) {
+#if defined(_WIN32)
+  ReleaseSRWLockExclusive(&scr_napi_loops_mu);
+#else
+  (void)pthread_mutex_unlock(&scr_napi_loops_mu);
+#endif
+}
+
+/** Takes a reference on `st` for a call that is about to use it. False when
+ * teardown already retired the state: the call then touches nothing. */
+static bool scr_napi_loop_retain(ScrNapiLoopState *st) {
+  if (st == NULL) return false;
+  scr_napi_loops_lock();
+  bool live = false;
+  for (ScrNapiLoopState *it = scr_napi_loops_head; it != NULL; it = it->next_loop) {
+    if (it != st) continue;
+    if (!st->retired) {
+      st->refs++;
+      live = true;
+    }
+    break;
+  }
+  scr_napi_loops_unlock();
+  return live;
+}
+
+/** Drops one reference. The owner's final reference frees the state; one that
+ * arrives later frees it instead, so the object outlives every call. */
+static void scr_napi_loop_unref(ScrNapiLoopState *st) {
+  if (st == NULL) return;
+  bool last = false;
+  scr_napi_loops_lock();
+  if (st->refs > 0 && --st->refs == 0) {
+    ScrNapiLoopState **link = &scr_napi_loops_head;
+    while (*link != NULL && *link != st) link = &(*link)->next_loop;
+    if (*link == st) *link = st->next_loop;
+    last = true;
+  }
+  scr_napi_loops_unlock();
+  if (!last) return;
+#if defined(_WIN32)
+  DeleteCriticalSection(&st->mu);
+#else
+  (void)pthread_cond_destroy(&st->jobs_cv);
+  if (st->wake_fd[0] >= 0) close(st->wake_fd[0]);
+  if (st->wake_fd[1] >= 0) close(st->wake_fd[1]);
+  (void)pthread_mutex_destroy(&st->mu);
+#endif
+  free(st);
 }
 
 static void scr_napi_loop_wake(ScrNapiLoopState *st) {
@@ -2651,9 +2753,16 @@ static void scr_napi_tsfn_destroy_js(ScrNapiLoopState *st, ScrNapiTsfn *t) {
     if (opened) napi_close_handle_scope(t->env, scope);
   }
   if (t->js_func != NULL) scr_dyn_release(t->js_func);
+  /* A final release on another thread publishes its wake before it unlocks,
+   * so taking the lock once proves every such call has finished with the
+   * function. Nothing of the addon's touches it after that. */
 #if defined(_WIN32)
+  EnterCriticalSection(&t->mu);
+  LeaveCriticalSection(&t->mu);
   DeleteCriticalSection(&t->mu);
 #else
+  (void)pthread_mutex_lock(&t->mu);
+  (void)pthread_mutex_unlock(&t->mu);
   (void)pthread_cond_destroy(&t->cv);
   (void)pthread_mutex_destroy(&t->mu);
 #endif
@@ -2766,11 +2875,20 @@ static bool scr_napi_loop_dispatch(void) {
   return false;
 }
 
-static void scr_napi_loop_stop(void) {
-  ScrNapiLoopState *st = scr_napi_loop;
+static void scr_napi_loop_stop_state(ScrNapiLoopState *st) {
   if (st == NULL) return;
   scr_napi_loop_lock(st);
   st->stopped = true;
+  /* No new job starts after this point, and the jobs already running finish
+   * before the state goes away: their threads lock it and publish a
+   * completion. */
+  while (st->jobs > 0) {
+#if defined(_WIN32)
+    SleepConditionVariableCS(&st->jobs_cv, &st->mu, INFINITE);
+#else
+    (void)pthread_cond_wait(&st->jobs_cv, &st->mu);
+#endif
+  }
   scr_napi_loop_unlock(st);
   /* Finalize any remaining unref'd TSFNs at loop exit so RC audit sees zero leaks. */
   for (;;) {
@@ -2782,14 +2900,18 @@ static void scr_napi_loop_stop(void) {
   }
 }
 
+static void scr_napi_loop_stop(void) { scr_napi_loop_stop_state(scr_napi_loop); }
+
 static ScrNapiLoopState *scr_napi_loop_ensure(void) {
   if (scr_napi_loop != NULL) return scr_napi_loop;
   ScrNapiLoopState *st = (ScrNapiLoopState *)calloc(1, sizeof *st);
   if (st == NULL) return NULL;
 #if defined(_WIN32)
   InitializeCriticalSection(&st->mu);
+  InitializeConditionVariable(&st->jobs_cv);
 #else
   (void)pthread_mutex_init(&st->mu, NULL);
+  (void)pthread_cond_init(&st->jobs_cv, NULL);
   st->wake_fd[0] = st->wake_fd[1] = -1;
   if (pipe(st->wake_fd) == 0) {
     (void)fcntl(st->wake_fd[0], F_SETFL, O_NONBLOCK);
@@ -2798,6 +2920,11 @@ static ScrNapiLoopState *scr_napi_loop_ensure(void) {
     (void)fcntl(st->wake_fd[1], F_SETFD, FD_CLOEXEC);
   }
 #endif
+  st->refs = 1;
+  scr_napi_loops_lock();
+  st->next_loop = scr_napi_loops_head;
+  scr_napi_loops_head = st;
+  scr_napi_loops_unlock();
   scr_napi_loop = st;
   scr_loop_set_napi(scr_napi_loop_pending, scr_napi_loop_dispatch, scr_napi_loop_pollfd,
                     scr_napi_loop_stop);
@@ -2917,11 +3044,24 @@ static void *scr_napi_async_work_thread(void *arg) {
   if (run && work->execute != NULL) work->execute(work->env, work->data);
   scr_napi_loop_lock(st);
   if (work->state == 2) work->state = 3;
-  work->next_ready = NULL;
-  if (st->ready_work_tail != NULL) st->ready_work_tail->next_ready = work;
-  else st->ready_work_head = work;
-  st->ready_work_tail = work;
-  scr_napi_loop_wake(st);
+  /* A stopped loop has already handed its ready queue to nobody: the
+   * completion is dropped rather than published into a state the owner is
+   * about to release. */
+  if (!st->stopped) {
+    work->next_ready = NULL;
+    if (st->ready_work_tail != NULL) st->ready_work_tail->next_ready = work;
+    else st->ready_work_head = work;
+    st->ready_work_tail = work;
+    scr_napi_loop_wake(st);
+  }
+  if (st->jobs > 0) st->jobs--;
+  if (st->jobs == 0) {
+#if defined(_WIN32)
+    WakeAllConditionVariable(&st->jobs_cv);
+#else
+    (void)pthread_cond_broadcast(&st->jobs_cv);
+#endif
+  }
   scr_napi_loop_unlock(st);
 #if defined(_WIN32)
   return 0;
@@ -2936,8 +3076,13 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_queue_async_work(napi_env env,
   if (work == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrNapiLoopState *st = work->loop;
   scr_napi_loop_lock(st);
+  if (st->stopped) {
+    scr_napi_loop_unlock(st);
+    return scr_napi_set_last_error(env, napi_closing);
+  }
   work->state = 1;
   st->active_work++;
+  st->jobs++;
   scr_napi_loop_unlock(st);
 #if defined(_WIN32)
   uintptr_t h = _beginthreadex(NULL, 0, scr_napi_async_work_thread, work, 0, NULL);
@@ -2945,6 +3090,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_queue_async_work(napi_env env,
     scr_napi_loop_lock(st);
     work->state = 0;
     if (st->active_work > 0) st->active_work--;
+    if (st->jobs > 0) st->jobs--;
+    if (st->jobs == 0) WakeAllConditionVariable(&st->jobs_cv);
     scr_napi_loop_unlock(st);
     return scr_napi_set_last_error(env, napi_generic_failure);
   }
@@ -2960,6 +3107,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_queue_async_work(napi_env env,
     scr_napi_loop_lock(st);
     work->state = 0;
     if (st->active_work > 0) st->active_work--;
+    if (st->jobs > 0) st->jobs--;
+    if (st->jobs == 0) (void)pthread_cond_broadcast(&st->jobs_cv);
     scr_napi_loop_unlock(st);
     return scr_napi_set_last_error(env, napi_generic_failure);
   }
@@ -3081,16 +3230,21 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
   else func->q_head = it;
   func->q_tail = it;
   func->queue_len++;
+  /* Same window as the release path: hold the function's lock until the loop
+   * reference is taken, then hand the wake to the retained state. */
+  ScrNapiLoopState *st = scr_napi_loop_retain(func->loop) ? func->loop : NULL;
 #if defined(_WIN32)
   LeaveCriticalSection(&func->mu);
 #else
   (void)pthread_mutex_unlock(&func->mu);
 #endif
-  ScrNapiLoopState *st = func->loop;
-  scr_napi_loop_lock(st);
-  st->pending_tsfn_items++;
-  scr_napi_loop_wake(st);
-  scr_napi_loop_unlock(st);
+  if (st != NULL) {
+    scr_napi_loop_lock(st);
+    st->pending_tsfn_items++;
+    scr_napi_loop_wake(st);
+    scr_napi_loop_unlock(st);
+    scr_napi_loop_unref(st);
+  }
   return napi_ok;
 }
 
@@ -3142,6 +3296,10 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_release_threadsafe_function(
     func->closing = true;
     wake = true;
   }
+  ScrNapiLoopState *st = NULL;
+  /* Taken while the function is still locked: the dispatcher frees it the
+   * moment it sees the function closing. */
+  if (wake && scr_napi_loop_retain(func->loop)) st = func->loop;
 #if defined(_WIN32)
   if (wake) WakeAllConditionVariable(&func->cv);
   LeaveCriticalSection(&func->mu);
@@ -3149,11 +3307,14 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_release_threadsafe_function(
   if (wake) (void)pthread_cond_broadcast(&func->cv);
   (void)pthread_mutex_unlock(&func->mu);
 #endif
-  if (wake) {
-    ScrNapiLoopState *st = func->loop;
+  /* Nothing reads `func` after the unlock: the JS dispatcher may free it as
+   * soon as it sees the function closing, and the wake belongs to the loop
+   * state, which the reference above keeps alive until the wake is done. */
+  if (st != NULL) {
     scr_napi_loop_lock(st);
     scr_napi_loop_wake(st);
     scr_napi_loop_unlock(st);
+    scr_napi_loop_unref(st);
   }
   return napi_ok;
 }
@@ -3659,18 +3820,18 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
  * one that closed everything leaves nothing behind. */
 static void scr_napi_teardown(void) {
   if (scr_napi_loop != NULL) {
-    scr_napi_loop_stop();
-    scr_loop_set_napi(NULL, NULL, NULL, NULL);
     ScrNapiLoopState *st = scr_napi_loop;
     scr_napi_loop = NULL;
-#if defined(_WIN32)
-    DeleteCriticalSection(&st->mu);
-#else
-    if (st->wake_fd[0] >= 0) close(st->wake_fd[0]);
-    if (st->wake_fd[1] >= 0) close(st->wake_fd[1]);
-    (void)pthread_mutex_destroy(&st->mu);
-#endif
-    free(st);
+    /* Retire before stopping: a call arriving from another thread now gets
+     * no reference and touches nothing. stop() waits for the jobs that are
+     * already running, so when it returns no thread holds a job pointer into
+     * the state. */
+    scr_napi_loops_lock();
+    st->retired = true;
+    scr_napi_loops_unlock();
+    scr_napi_loop_stop_state(st);
+    scr_loop_set_napi(NULL, NULL, NULL, NULL);
+    scr_napi_loop_unref(st);
   }
   for (size_t i = 0; i < scr_napi_scope_pool_len; i++) {
     ScrNapiHandleScope *scope = scr_napi_scope_pool[i];

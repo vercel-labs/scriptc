@@ -1,0 +1,133 @@
+import { execFile } from "node:child_process";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { beforeAll, expect, test } from "vitest";
+import { buildCFixture } from "./build-c.js";
+
+const execFileAsync = promisify(execFile);
+const testDir = import.meta.dirname;
+const srcDir = join(testDir, "../src");
+const buildDir = join(testDir, "build");
+const bin = join(buildDir, "test_napi_teardown");
+const addon = join(buildDir, "napi_teardown_addon.node");
+
+// The units a program that loads an addon links: the runtime's base units,
+// the gated units the napi feature selects beside them, and the loader unit
+// itself. Same list as napi-lifetime.test.ts.
+const RUNTIME_SOURCES = [
+  "scr_context.c",
+  "scr_shared.c",
+  "scr_number.c",
+  "scr_bigint.c",
+  "scr_string.c",
+  "scr_grapheme.c",
+  "scr_array.c",
+  "scr_bytes.c",
+  "scr_bytes_io.c",
+  "scr_fs_cp.c",
+  "scr_map.c",
+  "scr_closure.c",
+  "scr_ffi.c",
+  "scr_object.c",
+  "scr_union.c",
+  "scr_exception.c",
+  "scr_unwind.c",
+  "scr_error.c",
+  "scr_console.c",
+  "scr_lib.c",
+  "scr_hash.c",
+  "scr_path.c",
+  "scr_os.c",
+  "scr_url.c",
+  "scr_url_params.c",
+  "scr_json.c",
+  "scr_node_builtin.c",
+  "scr_async.c",
+  "scr_crypto_async.c",
+  "scr_child.c",
+  "scr_cycle.c",
+  "scr_publish.c",
+  "scr_region.c",
+  "scr_arena.c",
+  "scr_itable.c",
+  "scr_slots.c",
+  "scr_parallel.c",
+  "scr_alloc.c",
+  "scr_cipher_info.c",
+  "scr_ieee754.c",
+  "scr_glibc_math.c",
+  "scr_async_dyn.c",
+  "scr_symbol.c",
+  "scr_js_wrapper.c",
+  "scr_assert.c",
+  "scr_dyn_invoke.c",
+  "scr_events.c",
+  "scr_napi.c",
+].map((file) => join(srcDir, file));
+
+const darwin = process.platform === "darwin";
+
+// Built with ASan: a job that locks or writes loop state the loader freed, or
+// a release that reads a freed threadsafe function, is a use after free the
+// sanitizer reports and the process fails on.
+beforeAll(async () => {
+  await mkdir(buildDir, { recursive: true });
+  await buildCFixture({
+    output: bin,
+    sources: [join(testDir, "test_napi_teardown.c"), ...RUNTIME_SOURCES],
+    flags: [
+      "-std=c11",
+      "-O0",
+      "-Wall",
+      "-Wextra",
+      "-fsanitize=address",
+      "-DSCR_JS_OBJECT_MODEL",
+      "-pthread",
+      ...(darwin ? [] : ["-D_GNU_SOURCE"]),
+      // The addon resolves napi_* from this executable, as in a compiled
+      // program whose link plan exports them.
+      darwin ? "-Wl,-export_dynamic" : "-Wl,--export-dynamic",
+      "-I",
+      srcDir,
+    ],
+    libraries: ["-lm"],
+  });
+  await execFileAsync("clang", [
+    "-std=c11",
+    "-O1",
+    "-shared",
+    "-fPIC",
+    "-pthread",
+    "-fsanitize=address",
+    ...(darwin ? [] : ["-D_GNU_SOURCE"]),
+    ...(darwin ? ["-undefined", "dynamic_lookup"] : []),
+    "-o",
+    addon,
+    join(testDir, "test_napi_teardown_addon.c"),
+  ]);
+}, 600_000);
+
+/** The addon's job is still executing when this returns, so the loader's
+ * teardown meets work in flight: it must wait for the job and never publish a
+ * completion into a state it released, and it must not free a threadsafe
+ * function a final release is still using. */
+test.skipIf(process.platform === "win32")(
+  "teardown meets a running job and in-flight threadsafe-function releases",
+  async () => {
+    // Leak detection off: the fixture deliberately exits with the addon's
+    // async-work record outstanding (the loop stops before its completion
+    // runs, so the addon never deletes it). The subject here is the use
+    // after free, which ASan still reports.
+    const native = await execFileAsync(bin, [addon], {
+      timeout: 120_000,
+      env: { ...process.env, ASAN_OPTIONS: "detect_leaks=0" },
+    });
+    expect(native.stderr).toBe("");
+    expect(native.stdout.trimEnd().split("\n")).toEqual([
+      "p9 job queued",
+      "p9 release spawned",
+      "p9 job execute done",
+    ]);
+  },
+);

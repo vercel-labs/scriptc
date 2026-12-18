@@ -1169,6 +1169,15 @@ function publicDetail(tier) {
     ) {
       return "Answers what the compiled binary itself provides: inspector, uv, cached_builtins and tls_ocsp are false because it links no V8 inspector, libuv, builtin code cache or OCSP request, typescript is false because it cannot load TypeScript at run time, and ipv6, tls, tls_alpn, tls_sni, require_module and debug keep their Node values.";
     }
+    if (
+      source === "compiler-feature:events.events.EventEmitterAsyncResource extends EventEmitter" ||
+      source.startsWith("compiler-feature:events.eventemitterasyncresource.") ||
+      /^compiler-feature:events\.(?:asyncId|asyncResource|triggerAsyncId)$/.test(source)
+    ) {
+      return tier.status === "supported"
+        ? "The AsyncResource the emitter carries: its asyncId, triggerAsyncId and handle, the manual emitDestroy, and the emit that runs inside its scope."
+        : "Construction (the name string, the options object and Node's shorthand) and the emit that runs inside the carried AsyncResource's scope are implemented; the instance is the runtime emitter, so its own class test and subclassing remain refused.";
+    }
     if (source === "compiler-feature:perf_hooks.histogram") {
       return "The event-loop histogram is disposable: [Symbol.dispose] disables it and answers nothing, so a `using` declaration disables it when the scope ends.";
     }

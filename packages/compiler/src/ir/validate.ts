@@ -6915,9 +6915,12 @@ function validateFunction(
         }
         return false;
       };
-      if (e.fn === "emitter.new") {
+      if (e.fn === "emitter.new" || e.fn === "emitter.newAsync") {
         if (e.type.kind !== "object" || e.type.className !== RUNTIME_EMITTER_CLASS) {
-          err(`libCall emitter.new must return '%EventEmitter', got ${e.type.kind}`, e.loc);
+          err(`libCall ${e.fn} must return '%EventEmitter', got ${e.type.kind}`, e.loc);
+        }
+        if (e.fn === "emitter.newAsync" && e.args[0]?.type.kind !== "dyn") {
+          err("libCall emitter.newAsync takes the +1 AsyncResource handle", e.loc);
         }
         return true;
       }

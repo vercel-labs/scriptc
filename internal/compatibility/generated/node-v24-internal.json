@@ -45410,6 +45410,7 @@
           "tests/corpus/events-add-abort-listener.ts",
           "tests/corpus/events-capture-rejection-symbol.cjs",
           "tests/corpus/events-capture-rejection-symbol.ts",
+          "tests/corpus/events-emitter-async-resource.ts",
           "tests/corpus/events-erased-emit-args.ts",
           "tests/corpus/events-listener-scan-aliases.ts",
           "tests/corpus/events-listener-scan-any-name.ts",
@@ -45427,7 +45428,6 @@
           "tests/corpus/events-once-event-target.ts",
           "tests/corpus/events-once-node-event-target.ts",
           "tests/corpus/events-once-stream-data.ts",
-          "tests/diagnostics/compat-absent-node-apis.ts",
           "tests/diagnostics/events-once-fences.ts"
         ]
       },
@@ -47342,10 +47342,10 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:events.events.EventEmitterAsyncResource extends EventEmitter",
         "tests": [
-          "tests/diagnostics/compat-absent-node-apis.ts"
+          "tests/corpus/events-emitter-async-resource.ts"
         ]
       },
       "anchorSource": "exact"
@@ -47368,8 +47368,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:events"
+        "status": "supported",
+        "evidence": "compiler-feature:events.eventemitterasyncresource.emitDestroy",
+        "tests": [
+          "tests/corpus/events-emitter-async-resource.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -47391,8 +47394,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:events"
+        "status": "supported",
+        "evidence": "compiler-feature:events.asyncId",
+        "tests": [
+          "tests/corpus/events-emitter-async-resource.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -47414,8 +47420,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:events"
+        "status": "supported",
+        "evidence": "compiler-feature:events.asyncResource",
+        "tests": [
+          "tests/corpus/events-emitter-async-resource.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -47437,8 +47446,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:events"
+        "status": "supported",
+        "evidence": "compiler-feature:events.triggerAsyncId",
+        "tests": [
+          "tests/corpus/events-emitter-async-resource.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },

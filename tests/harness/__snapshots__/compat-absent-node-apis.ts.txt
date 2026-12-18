@@ -1,31 +1,24 @@
-compat-absent-node-apis.ts:5:10 - error SC0001: Module '"node:events"' has no exported member 'EventEmitterAsyncResource'.
+compat-absent-node-apis.ts:5:10 - error SC0001: Module '"node:module"' has no exported member 'register'.
 
   4 | // registry gap.
-  5 | import { EventEmitterAsyncResource } from "node:events";
-    |          ^~~~~~~~~~~~~~~~~~~~~~~~~
-  6 | import { register } from "node:module";
-
-compat-absent-node-apis.ts:6:10 - error SC0001: Module '"node:module"' has no exported member 'register'.
-
-  5 | import { EventEmitterAsyncResource } from "node:events";
-  6 | import { register } from "node:module";
+  5 | import { register } from "node:module";
     |          ^~~~~~~~
-  7 | 
+  6 | 
 
-compat-absent-node-apis.ts:20:12 - error SC0001: No overload matches this call.
+compat-absent-node-apis.ts:17:12 - error SC0001: No overload matches this call.
   The last overload gave the following error.
     Argument of type '"workerMessage"' is not assignable to parameter of type '"uncaughtException" | "uncaughtExceptionMonitor"'.
 
-  19 | 
-  20 | process.on("workerMessage", () => {});
+  16 | process.on("worker", () => {});
+  17 | process.on("workerMessage", () => {});
      |            ^~~~~~~~~~~~~~~
-  21 | process.execve("/bin/true", []);
+  18 | process.execve("/bin/true", []);
 
-compat-absent-node-apis.ts:21:9 - error SC0001: Property 'execve' does not exist on type '{ getBuiltinModule(id: string): unknown; hrtime: { (time?: [number, number] | undefined): [number, number]; bigint(): bigint; }; argv: string[]; platform: string; readonly arch: string; readonly versions: ProcessVersions; ... 73 more ...; disconnect(): void; }'.
+compat-absent-node-apis.ts:18:9 - error SC0001: Property 'execve' does not exist on type '{ getBuiltinModule(id: string): unknown; hrtime: { (time?: [number, number] | undefined): [number, number]; bigint(): bigint; }; argv: string[]; platform: string; readonly arch: string; readonly versions: ProcessVersions; ... 73 more ...; disconnect(): void; }'.
 
-  20 | process.on("workerMessage", () => {});
-  21 | process.execve("/bin/true", []);
+  17 | process.on("workerMessage", () => {});
+  18 | process.execve("/bin/true", []);
      |         ^~~~~~
-  22 | 
+  19 | 
 
   hint: the project has no @types/node, so scriptc types Node with its bundled declarations, which list only the members that compile natively — 'execve' does not compile natively yet (https://scriptc.dev/limitations); installing @types/node turns this into a located refusal with a hint

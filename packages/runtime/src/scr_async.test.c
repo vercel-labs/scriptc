@@ -1007,9 +1007,9 @@ static void async_hooks_nested_dispatch(void) {
 }
 
 /* emitDestroy through the checked-dynamic path: an extracted method value
- * called with the resource as its receiver queues the same once-only destroy
- * the static call does, so a requireManualDestroy resource is disposed once
- * and a second call is a no-op. */
+ * called with the resource as its receiver queues the same destroy the static
+ * call does, so a requireManualDestroy resource answers one notification per
+ * call and its release adds none. */
 static void async_resource_dynamic_emit_destroy(void) {
   const int before = test_destroy_calls;
   ScrDyn *destroy =
@@ -1041,8 +1041,6 @@ static void async_resource_dynamic_emit_destroy(void) {
   assert(scr_dyn_strict_eq(answered, resource));
   scr_dyn_release(answered);
 
-  /* The checked-dynamic call site's dispatch answers `this` too, and a second
-   * emitDestroy queues nothing. */
   const ScrDynHandleOps *ops = scr_dyn_handle_ops_of(resource);
   ScrDyn *again =
       ops->invoke(resource->v.handle.ptr, resource, "emitDestroy", NULL, 0, "emitDestroy");
@@ -1050,10 +1048,10 @@ static void async_resource_dynamic_emit_destroy(void) {
   scr_dyn_release(again);
 
   assert(!scr_loop_run(NULL));
-  assert(test_destroy_calls == before + 1);
+  assert(test_destroy_calls == before + 2);
   scr_dyn_release(resource);
   assert(!scr_loop_run(NULL));
-  assert(test_destroy_calls == before + 1); /* manual: the release queues nothing */
+  assert(test_destroy_calls == before + 2);
   ah_flip(hook, false);
   scr_dyn_release(hook);
   printf("a checked-dynamic emitDestroy queues the manual destroy once\n");

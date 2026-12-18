@@ -2,7 +2,6 @@
 // below is refused by name. The compatibility ledger cites this program
 // for marking the rows a verified absence instead of an unverified
 // registry gap.
-import { EventEmitterAsyncResource } from "node:events";
 import { register } from "node:module";
 
 // timers: closing a Timeout.
@@ -13,9 +12,7 @@ timer.close();
 // module: loader hooks.
 register("./hooks.mjs", import.meta.url);
 
-// events: the EventEmitter that carries an AsyncResource.
-const emitter = new EventEmitterAsyncResource({ name: "Probe" });
-emitter.emit("x");
-
+// process: the worker events and the execve entry point.
+process.on("worker", () => {});
 process.on("workerMessage", () => {});
 process.execve("/bin/true", []);

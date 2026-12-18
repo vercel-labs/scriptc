@@ -333,4 +333,23 @@ extern SCR_TL const ScrNodeEventTargetOps *scr_node_event_target_ops;
  * the stream unit is not linked; emitter behavior is byte-identical. */
 extern SCR_TL void (*scr_emitter_on_hook)(ScrEmitter *em, ScrStr *name);
 
+/* The async scope an EventEmitterAsyncResource's emit runs in, answered by
+ * the AsyncResource unit (scr_async_dyn.c) when it builds the first
+ * resource; the pointer lives in the always-linked core so either unit can
+ * be linked without the other. */
+typedef struct ScrEeAsyncScope {
+  /* Returns the token exit() retires; a throwing before hook ends the
+   * process first. */
+  void *(*enter)(ScrDyn *resource);
+  void (*exit)(void *token);
+  /* Stores the emitter the resource belongs to (+1 view), which
+   * `resource.eventEmitter` answers. */
+  void (*attach_emitter)(ScrDyn *resource, ScrDyn *view);
+} ScrEeAsyncScope;
+extern SCR_TL const ScrEeAsyncScope *scr_ee_async_scope;
+
+/* Borrows the resource handle; the emitter keeps its own reference. */
+ScrEmitter *scr_emitter_new_async(ScrDyn *resource);
+ScrDyn *scr_emitter_async_resource(const ScrEmitter *em);
+
 #endif /* SCR_EVENTS_EMITTER_H */

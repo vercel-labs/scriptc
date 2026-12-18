@@ -10665,8 +10665,6 @@ static ScrDyn *scr_stream_prototype_call(ScrClosure *cb, ScrDyn *const *args, si
   return result;
 }
 
-/* The shared method of the same receiver-resolving form, under
- * Symbol.asyncDispose, which Node's Readable.prototype also owns. */
 void scr_stream_install_async_dispose(ScrDyn *prototype) {
   ScrDyn *key = scr_dyn_async_dispose_symbol_value();
   if (key == NULL) {

@@ -1,5 +1,3 @@
-// The same reflection written as JavaScript, which reaches the symbol without
-// the declarations: the prototype of a plain readable owns the method.
 import { Readable } from "node:stream";
 
 const toAsyncStreamable = Symbol.for("Stream.toAsyncStreamable");

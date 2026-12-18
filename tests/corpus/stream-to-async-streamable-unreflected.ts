@@ -1,5 +1,3 @@
-// A program that never names Readable.prototype still reflects the prototype
-// of a plain readable, which owns the stream/iter protocol method.
 import { Readable } from "node:stream";
 
 const toAsyncStreamable = Symbol.for("Stream.toAsyncStreamable");

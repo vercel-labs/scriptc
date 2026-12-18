@@ -1243,7 +1243,8 @@ static bool bcs_overrides(ScrDyn *dest, const char *name);
 static ScrDyn *bcs_pipe(ScrStream *s, ScrDyn *const *args, size_t argc) {
   ScrDyn *dest = bcs_arg(args, argc, 0);
   ScrDyn *options = bcs_arg(args, argc, 1);
-  ScrStream *d = scr_dyn_builtin_stream_of(dest);
+  ScrStream *d = scr_stream_of_handle(dest);
+  if (!d) d = scr_dyn_builtin_stream_of(dest);
   if (!d) {
     if (!scr_exc_pending()) bcs_unsupported("pipe destinations other than streams are not supported yet");
     return NULL;
@@ -1266,7 +1267,7 @@ static ScrDyn *bcs_pipe(ScrStream *s, ScrDyn *const *args, size_t argc) {
     end = !(option->kind == SCR_DYN_BOOL && !option->v.b);
     scr_dyn_release(option);
   }
-  ScrStream *chained = scr_stream_pipe(s, d, end);
+  ScrStream *chained = scr_stream_pipe_general(s, d, end);
   if (chained) scr_stream_release(chained);
   scr_stream_release(d);
   if (scr_exc_pending()) return NULL;
@@ -1380,7 +1381,7 @@ static ScrDyn *bcs_method_call(ScrClosure *closure, ScrDyn *const *args, size_t 
         result = scr_dyn_new_bool(scr_stream_push_str_enc(s, first->v.str, canonical));
         scr_str_release(canonical);
       }
-    } else if (first->kind == SCR_DYN_UNDEF) {
+    } else if (first->kind == SCR_DYN_UNDEF && !scr_stream_readable_object_entries(s)) {
       ScrStr *empty = scr_str_new("", 0);
       result = scr_dyn_new_bool(scr_stream_push_str(s, empty));
       scr_str_release(empty);

@@ -35224,6 +35224,7 @@
           "tests/corpus/console-error-codes.cjs",
           "tests/corpus/crypto-create-mac-errors.mjs",
           "tests/corpus/crypto-introspection.ts",
+          "tests/corpus/crypto-jwk-export-errors.ts",
           "tests/corpus/crypto-kdf-arguments.cjs",
           "tests/corpus/crypto-sign-callback-types.ts",
           "tests/corpus/dgram-bind-fd.ts",
@@ -35243,6 +35244,7 @@
           "tests/corpus/http2-client-request-header-rules.ts",
           "tests/corpus/http2-connect-url-authority.ts",
           "tests/corpus/http2-connect-url-errors.ts",
+          "tests/corpus/http2-error-codes.ts",
           "tests/corpus/http2-goaway-closed-session-iterator.ts",
           "tests/corpus/http2-goaway-retry.ts",
           "tests/corpus/http2-informational.ts",
@@ -35262,6 +35264,7 @@
           "tests/corpus/node-dns-resolver-class.ts",
           "tests/corpus/node24-crypto-kdf-errors.ts",
           "tests/corpus/os-error-codes.cjs",
+          "tests/corpus/package-exports-error-codes/main.ts",
           "tests/corpus/process-error-codes.cjs",
           "tests/corpus/process-ipc-surface/main.ts",
           "tests/corpus/sqlite-authorizer.ts",
@@ -35275,6 +35278,7 @@
           "tests/corpus/zstd-compress.cjs",
           "tests/diagnostics/compat-absent-node-apis.ts",
           "tests/diagnostics/compat-absent-web-globals.ts",
+          "tests/fixtures/node-test/cases/ctx-plan-options.ts",
           "tests/fixtures/node-types/terminal-error-fields.ts",
           "tests/harness/project-config.test.ts",
           "tests/harness/tls-check-server-identity-leaks.test.ts"
@@ -37063,8 +37067,11 @@
       "anchor": "err_crypto_jwk_unsupported_curve",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:errors"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_CRYPTO_JWK_UNSUPPORTED_CURVE",
+        "tests": [
+          "tests/corpus/crypto-jwk-export-errors.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -37897,8 +37904,11 @@
       "anchor": "err_http2_altsvc_invalid_origin",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_HTTP2_ALTSVC_INVALID_ORIGIN"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_HTTP2_ALTSVC_INVALID_ORIGIN",
+        "tests": [
+          "tests/corpus/http2-error-codes.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -37915,8 +37925,11 @@
       "anchor": "err_http2_altsvc_length",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_HTTP2_ALTSVC_LENGTH"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_HTTP2_ALTSVC_LENGTH",
+        "tests": [
+          "tests/corpus/http2-error-codes.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -38175,8 +38188,11 @@
       "anchor": "err_http2_invalid_origin",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_HTTP2_INVALID_ORIGIN"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_HTTP2_INVALID_ORIGIN",
+        "tests": [
+          "tests/corpus/http2-error-codes.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -38372,8 +38388,11 @@
       "anchor": "err_http2_origin_length",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_HTTP2_ORIGIN_LENGTH"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_HTTP2_ORIGIN_LENGTH",
+        "tests": [
+          "tests/corpus/http2-error-codes.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -38547,8 +38566,11 @@
       "anchor": "err_http2_session_error",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_HTTP2_SESSION_ERROR"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_HTTP2_SESSION_ERROR",
+        "tests": [
+          "tests/corpus/http2-error-codes.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -38643,8 +38665,11 @@
       "anchor": "err_http2_status_invalid",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_HTTP2_STATUS_INVALID"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_HTTP2_STATUS_INVALID",
+        "tests": [
+          "tests/corpus/http2-error-codes.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -39701,8 +39726,11 @@
       "anchor": "err_invalid_package_config",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:errors"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_INVALID_PACKAGE_CONFIG",
+        "tests": [
+          "tests/corpus/package-exports-error-codes/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -39719,8 +39747,11 @@
       "anchor": "err_invalid_package_target",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:errors"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_INVALID_PACKAGE_TARGET",
+        "tests": [
+          "tests/corpus/package-exports-error-codes/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -40682,8 +40713,11 @@
       "anchor": "err_package_import_not_defined",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:errors"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_PACKAGE_IMPORT_NOT_DEFINED",
+        "tests": [
+          "tests/corpus/package-exports-error-codes/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -40754,8 +40788,11 @@
       "anchor": "err_package_path_not_exported",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:errors"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_PACKAGE_PATH_NOT_EXPORTED",
+        "tests": [
+          "tests/corpus/package-exports-error-codes/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -41939,8 +41976,11 @@
       "anchor": "err_test_failure",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:errors"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_TEST_FAILURE",
+        "tests": [
+          "tests/fixtures/node-test/cases/ctx-plan-options.ts"
+        ]
       },
       "anchorSource": "exact"
     },

@@ -88,3 +88,10 @@ test("node:module's Module class links the handle-class unit its value installs"
   ]);
   expect(source({ dnsResolve: true })).toEqual(["scr_async_dyn.c", "scr_dyn_handle_class.c"]);
 });
+
+test("assert.ifError's inspect build links the style unit its color table reads", () => {
+  // scr_inspect.c's SCR_ASSERT_INSPECT_OPS build still answers inspect.colors
+  // through scr_util_style.c, so the source build carries it for the
+  // assert.ifError fact alone, as runtime-pack-matrix.mjs does for the packs.
+  expect(source({ assertIfErrorDyn: true })).toEqual(["scr_inspect.c", "scr_util_style.c"]);
+});

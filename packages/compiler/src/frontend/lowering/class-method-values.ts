@@ -41,7 +41,8 @@ import { exactClassCrossing } from "./exact-class.js";
 export const METHOD_RECEIVER_PREFIX = "%method.receiver:";
 
 export interface ClassMethodValueSelection {
-  expression: ts.PropertyAccessExpression;
+  /** The read site the selector's own refusals name. */
+  blame: ts.Node;
   info: ClassInfo;
   method: string;
   fallback: IrExpr;
@@ -57,12 +58,32 @@ export function lowerClassMethodValue(
   expr: ts.PropertyAccessExpression,
   info: ClassInfo,
 ): IrExpr | null {
-  const method = expr.name.text;
+  return lowerMethodValueSelector(
+    lowerer,
+    expr.name,
+    expr.expression,
+    info,
+    expr.name.text,
+    locOf(expr),
+  );
+}
+
+/** The same selection for a member whose key is not a string a property
+ * access can spell (`obj[Symbol.for("k")]`): the blame node names the read,
+ * the receiver and the member slot are given. A base-typed receiver's
+ * selector grows the same subclass arms, so an override answers. */
+export function lowerMethodValueSelector(
+  lowerer: Lowerer,
+  blame: ts.Node,
+  receiverNode: ts.Expression,
+  info: ClassInfo,
+  method: string,
+  loc: SrcLoc,
+): IrExpr | null {
   if (method === "toString" && findMethodOn(lowerer, info, method)?.declarer.builtinError) {
-    return errorToStringMethod(lowerer, lowerer.lowerExpr(expr.expression));
+    return errorToStringMethod(lowerer, lowerer.lowerExpr(receiverNode));
   }
-  const loc = locOf(expr);
-  const receiver = lowerer.lowerExpr(expr.expression);
+  const receiver = lowerer.lowerExpr(receiverNode);
   const declared = findMethodOn(lowerer, info, method);
   // A JS checker may name a class while the value is held in checked
   // storage. Read its actual property so own replacements and getters
@@ -87,7 +108,7 @@ export function lowerClassMethodValue(
         funcTypeFromParamShapes(declared.sig.params, declared.sig.ret),
         loc,
       )
-    : methodValue(lowerer, expr, info);
+    : methodValue(lowerer, blame, info, method);
   if (!value) return null;
   const callback = isClassCallback(lowerer, info, method);
   const local = callback ? lowerer.declareHiddenLocal("%callbackReceiver", receiver.type) : null;
@@ -110,13 +131,13 @@ export function lowerClassMethodValue(
   // whatever the instance's own class holds. Reading it as a value keeps it
   // checked-dynamic, and every arm boxes its own method without a signature
   // view (a static view would refuse the family).
-  const methodDecl = lowerer.checker.getSymbolAtLocation(expr.name)?.declarations[0];
+  const methodDecl = lowerer.checker.getSymbolAtLocation(blame)?.declarations[0];
   const advisoryDeclaration =
     methodDecl !== undefined &&
     isJsSourceFile(ts.getSourceFileOfNode(methodDecl)) &&
     !lowerer.checkedJsFile(ts.getSourceFileOfNode(methodDecl));
   const checked =
-    (isJsSourceFile(ts.getSourceFileOfNode(expr)) || advisoryDeclaration) &&
+    (isJsSourceFile(ts.getSourceFileOfNode(blame)) || advisoryDeclaration) &&
     lowerer.dynConvertible(value.type);
   if (checked) value = lowerer.coerceToExpected(value, DYN);
   // Select the declaration when extracting the value. Calling the value
@@ -136,7 +157,7 @@ export function lowerClassMethodValue(
     };
     lowerer.liftedFns.push(fn);
     lowerer.classMethodValueSelections.set(name, {
-      expression: expr,
+      blame,
       info,
       method,
       fallback: value,
@@ -208,7 +229,7 @@ function selectedMethodValue(
   candidate: ClassInfo,
 ): IrExpr {
   try {
-    let value = methodValue(lowerer, selection.expression, candidate);
+    let value = methodValue(lowerer, selection.blame, candidate, selection.method);
     if (value && selection.checked) value = lowerer.coerceToExpected(value, DYN);
     if (value && !typeEquals(value.type, selection.fallback.type)) {
       const widened = lowerer.coerceCovariantFunction(value, selection.fallback.type);
@@ -219,7 +240,7 @@ function selectedMethodValue(
     if (!value || !typeEquals(value.type, selection.fallback.type))
       lowerer.unsupported(
         "SC1090",
-        selection.expression,
+        selection.blame,
         "method values with incompatible override signatures",
       );
     return value;
@@ -237,15 +258,16 @@ function selectedMethodValue(
 
 function methodValue(
   lowerer: Lowerer,
-  expr: ts.PropertyAccessExpression,
+  blame: ts.Node,
   info: ClassInfo,
+  method: string,
 ): IrExpr | null {
   // A method read as a value in source: a refused member reports here.
-  const declared = findMethodOn(lowerer, info, expr.name.text);
-  if (declared) checkRefusedMemberUse(lowerer, declared.declarer, expr.name.text, expr.name);
-  const generic = declared ? null : findGenericMethodOn(lowerer, info, expr.name.text);
-  if (generic?.info.refused) reportRefusedMemberUse(lowerer, generic.info.refused, expr.name);
-  return classMethodValue(lowerer, expr, info, expr.name.text, locOf(expr));
+  const declared = findMethodOn(lowerer, info, method);
+  if (declared) checkRefusedMemberUse(lowerer, declared.declarer, method, blame);
+  const generic = declared ? null : findGenericMethodOn(lowerer, info, method);
+  if (generic?.info.refused) reportRefusedMemberUse(lowerer, generic.info.refused, blame);
+  return classMethodValue(lowerer, blame, info, method, locOf(blame));
 }
 
 export function classMethodValue(
@@ -710,6 +732,10 @@ export function runsOverDynamicReceiver(
   );
 }
 
+/** Installed-method values being built: classMethodValue asks the
+ * reflective path first, which asks it back. */
+const installedValuesInProgress = new Set<string>();
+
 function reflectedMethodValue(
   lowerer: Lowerer,
   info: ClassInfo,
@@ -717,6 +743,38 @@ function reflectedMethodValue(
   staticMethod: boolean,
   tableValue = false,
 ): IrExpr | null {
+  // A member a linked module installed on the prototype
+  // (prototype-augmentation.ts): its body is the installed function, and
+  // its value is the ordinary method thunk over `%C.method`.
+  if (!staticMethod) {
+    const installed = info.installedMethods?.get(method);
+    if (installed !== undefined) {
+      // Written as its own statements rather than
+      // `(x ??= new Map()).get(...)`: the self-hosted frontend fences a Map
+      // method call on a receiver it cannot prove is a map, and this
+      // compiler compiles its own source.
+      let cachedValues = info.prototypeMethodValues;
+      if (cachedValues === undefined) {
+        cachedValues = new Map();
+        info.prototypeMethodValues = cachedValues;
+      }
+      const cached = cachedValues.get(method);
+      if (cached !== undefined) return cached;
+      const key = `${info.def.name}\0${method}`;
+      if (!installedValuesInProgress.has(key)) {
+        installedValuesInProgress.add(key);
+        try {
+          const value = classMethodValue(lowerer, installed, info, method, locOf(installed));
+          if (value !== null) {
+            cachedValues.set(method, value);
+            return value;
+          }
+        } finally {
+          installedValuesInProgress.delete(key);
+        }
+      }
+    }
+  }
   const existing = (
     tableValue
       ? info.staticTableMethodValues

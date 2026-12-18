@@ -28,6 +28,7 @@ import { isRelativeSpecifier } from "../workspace-registry.js";
 import type { NodeApiMember } from "../node-api-import.js";
 import { PoisonError, newFnCtx, type Lowerer } from "./lowerer.js";
 import { exactClassCrossing } from "./exact-class.js";
+import { constructedDynValue } from "./constructor-returns.js";
 import { findMethodOn, genericOverrideBelow } from "./lower-classes.js";
 import { isOptionalChainTail } from "./expressions/optional-chains.js";
 import {
@@ -52,7 +53,7 @@ import { claimKey } from "./type-claims.js";
 import { classMethodValue } from "./class-method-values.js";
 import { funcTypeFromParamShapes } from "./call-signatures.js";
 import { resolveBareModule } from "../resolve.js";
-import { islandGraphTopLevelAwait } from "../../node-islands/tla-graph.js";
+import { islandGraphNeedsImport, type IslandSourceParser } from "../../node-islands/tla-graph.js";
 import {
   nativeSubclassOfIslandDiag,
   nodeIslandBoundaryDiag,
@@ -487,16 +488,29 @@ function islandStatementActions(lowerer: Lowerer, sf: ts.SourceFile, stmt: ts.St
   return actions;
 }
 
-/** Whether a static import of the island module at `path` from `sf` loads
- * asynchronously. Node's require(esm) refuses a graph that awaits at its top
- * level (ERR_REQUIRE_ASYNC_MODULE), but an ES module importer links and
- * evaluates that graph with the ES module loader: the load is asynchronous
- * and the importer's body starts only after it. Only an ES module importer
- * can express that wait; a CommonJS importer keeps the synchronous load,
- * and Node throws its own error when the module evaluates. */
+/** Whether a static import of the island module at `path` from `sf` needs
+ * the asynchronous `import()` load. Node's require(esm) refuses a graph
+ * that awaits at its top level (ERR_REQUIRE_ASYNC_MODULE), and answers an
+ * export named `'module.exports'` in place of the namespace, so a default
+ * import would read undefined. An ES module importer links and evaluates
+ * that graph with the ES module loader: the load is asynchronous and the
+ * importer's body starts only after it. Only an ES module importer can
+ * express that wait; a CommonJS importer keeps the synchronous load, where
+ * Node's own require(esm) semantics apply. */
 function islandLoadsAsynchronously(lowerer: Lowerer, sf: ts.SourceFile, path: string): boolean {
   if (!isNodeEsmFile(sf, lowerer.program)) return false;
-  return islandGraphTopLevelAwait(path, lowerer.islandTlaMemo) !== null;
+  return (
+    islandGraphNeedsImport(path, lowerer.islandTlaMemo, islandFrontendParser(lowerer)) !== null
+  );
+}
+
+/** The frontend's syntax parser, when the lowering has one: the same parser
+ * the npm-static passes use, so the scan reads no package of its own. */
+export function islandFrontendParser(lowerer: Lowerer): IslandSourceParser | undefined {
+  const services = lowerer.frontendServices;
+  return services === undefined
+    ? undefined
+    : (file, source, kind) => services.parse(file, source, kind);
 }
 
 /** The load of an asynchronous island module: `nodeIsland.import(path)`, a
@@ -1353,9 +1367,20 @@ function unreceivableValue(
   const mapped = lowerer.mapTypeOf(declared);
   // A member with no native representation is refused where it is read.
   if (mapped === null || mapped.kind === "void") return null;
-  // Another view (the marking follows members), or a value that stays
-  // checked-dynamic for a reason of its own.
-  if (mapped.kind === "dyn") return unreceivableMember(lowerer, declared, path, seen, depth + 1);
+  // A shape whose members are read is another view of the island's own
+  // nested object, however its type spells it: a program type, an
+  // intersection (`Inner & { extra?: string }`) and a dictionary the program
+  // reads through a library alias (`byName: Record<string, Inner>`, an inline
+  // `{ level: number }`) all map to the checked value and all answer their
+  // members from that object. The walk follows the members, so a library type
+  // that maps to the checked value for a reason of its own (querystring's
+  // ParsedUrlQuery) is refused at the member that has no counterpart
+  // (`ParsedUrlQuery`'s index value is a `string[]`), not at the type.
+  if (mapped.kind === "dyn") {
+    if (hasMembers(lowerer, declared))
+      return unreceivableMemberEntries(lowerer, declared, path, seen, depth);
+    return { path, type: declared };
+  }
   // Byte views share their memory, and an island function is called through
   // the bridge behind a native closure.
   if (copiedType(lowerer, mapped) || mapped.kind === "func") return null;
@@ -1370,7 +1395,64 @@ function unreceivableValue(
   // A program class instance is the program's own object: an island can
   // only hand back one it was given, which the checked conversion unboxes.
   if (mapped.kind === "object" && programClassInstance(declared)) return null;
+  // A record is another view as well: the island hands its own nested object
+  // for the member, and each field or index value is read in turn (an inline
+  // `{ level: number }` among them). A tuple is a record by layout and an
+  // array at run time, so it keeps the refusal: the island's array has no
+  // native counterpart.
+  if (mapped.kind === "record") {
+    const shape = lowerer.shapes.get(mapped.shapeId);
+    return shape === undefined || shape.tuple
+      ? { path, type: declared }
+      : unreceivableMemberEntries(lowerer, declared, path, seen, depth);
+  }
   return { path, type: declared };
+}
+
+/** The first member of `type`'s own shape, a field or an index value, that
+ * an island value cannot be read into, walking each as another view.
+ * unreceivableMember's walk without its checked-identity gate: a record and a
+ * dictionary the program reads describe data, so their members alone decide,
+ * and a member of a kind that has no counterpart says so at its own path. */
+function unreceivableMemberEntries(
+  lowerer: Lowerer,
+  type: ts.Type,
+  path: string,
+  seen: Set<ts.Type>,
+  depth: number,
+): { path: string; type: ts.Type } | null {
+  if (depth > MAX_VIEW_DEPTH) return null;
+  if (seen.has(type)) return null;
+  seen.add(type);
+  const at = (name: string): string => (path === "" ? name : `${path}.${name}`);
+  for (const property of lowerer.checker.getPropertiesOfType(type)) {
+    const name = ts.symbolName(property);
+    // A symbol-keyed member is read through the object's own descriptor.
+    if (name.startsWith("__@")) continue;
+    const found = unreceivableValue(
+      lowerer,
+      lowerer.checker.getTypeOfSymbol(property),
+      at(name),
+      seen,
+      depth + 1,
+    );
+    if (found !== null) return found;
+  }
+  for (const index of lowerer.checker.getIndexInfosOfType(type)) {
+    const found = unreceivableValue(lowerer, index.type, at("[key]"), seen, depth + 1);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/** Whether `type` declares data the walk can follow: fields or index values.
+ * A library type that maps to the checked value for a reason of its own still
+ * names its members this way, and each of them is read in turn. */
+function hasMembers(lowerer: Lowerer, type: ts.Type): boolean {
+  return (
+    lowerer.checker.getPropertiesOfType(type).length > 0 ||
+    lowerer.checker.getIndexInfosOfType(type).length > 0
+  );
 }
 
 /** An instance of a class the program declares. */
@@ -1990,8 +2072,11 @@ function workerOnlyValueFence(lowerer: Lowerer, node: ts.Expression, inner: ts.E
 
 /** An argument of a call whose callee is a checked-dynamic (island) value: a class-typed argument
  * crosses with the class it has at run time, and that class's method table is registered beside
- * it. Everything else crosses as it always did. (This runs before the island analysis a full
- * crossing needs, so it uses the class tables directly rather than toIsland.) */
+ * it. Everything else crosses as it always did, through the checked-dynamic destination: a fresh
+ * data literal builds as the plain object the callee receives there (`lowerExprExpecting`'s dyn
+ * rules), not as a record layout a JavaScript callee that reshapes the object — a `delete`, say —
+ * cannot hold. (This runs before the island analysis a full crossing needs, so it uses the class
+ * tables directly rather than toIsland.) */
 export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
   // A fresh literal crosses as the plain object (or array) the island may
   // reshape: deleting a property, adding one, reading the keys back. Build
@@ -2000,23 +2085,30 @@ export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
   const inner = withoutParenthesesTypeWrappers(node);
   if (ts.isObjectLiteralExpression(inner) || ts.isArrayLiteralExpression(inner))
     return lowerer.lowerExprExpecting(node, DYN);
-  const lowered = lowerer.lowerExpr(node);
-  if (lowered.type.kind === "object") {
-    const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
-      withClassMethods(lowerer, lowerer.coerceInto(node, v, DYN), className, node),
-    );
-    if (exact !== null) return exact;
-    // A class below no other has one class to cross at, its own: the tests have nothing to
-    // tell apart, but its method table still has to be registered beside it (an app class's
-    // table exists nowhere else), or the island's call reads undefined.
-    return withClassMethods(
-      lowerer,
-      lowerer.coerceInto(node, lowered, DYN),
-      lowered.type.className,
-      node,
-    );
+  // The crossing is decided before lowering: a class-typed value needs its own layout, and its
+  // lowering asks for no destination. Every other argument keeps the destination-directed build
+  // the checked-dynamic slot gives it.
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(node));
+  if (mapped?.kind === "object") {
+    const lowered = lowerer.lowerExpr(node);
+    if (lowered.type.kind === "object") {
+      const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
+        withClassMethods(lowerer, lowerer.coerceInto(node, v, DYN), className, node),
+      );
+      if (exact !== null) return exact;
+      // A class below no other has one class to cross at, its own: the tests have nothing to
+      // tell apart, but its method table still has to be registered beside it (an app class's
+      // table exists nowhere else), or the island's call reads undefined.
+      return withClassMethods(
+        lowerer,
+        lowerer.coerceInto(node, lowered, DYN),
+        lowered.type.className,
+        node,
+      );
+    }
+    return lowerer.coerceInto(node, lowered, DYN);
   }
-  return lowerer.coerceInto(node, lowered, DYN);
+  return lowerer.lowerExprExpecting(node, DYN);
 }
 
 function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
@@ -2289,10 +2381,10 @@ function classMethodsBuilderOf(
 export function classMethodsBuilder(
   lowerer: Lowerer,
   decl: ts.ClassLikeDeclaration,
-  ident: ts.Identifier,
+  blame: ts.Node,
   loc: SrcLoc,
 ): IrExpr | null {
-  return classMethodsBuilderOf(lowerer, lowerer.classNamer(decl), ident, loc);
+  return classMethodsBuilderOf(lowerer, lowerer.classNamer(decl), blame, loc);
 }
 
 /** NI-6: `new C(...)` from island code for the class a shared module
@@ -2322,24 +2414,24 @@ export function classConstructHelper(
     lowerer.noteEdge(`%${className}.constructor`);
     const params = shapes.map((s, i) => ({ localId: `p${i}`, name: `p${i}`, type: s.type }));
     const objectType: IrType = { kind: "object", className };
+    const instance: IrExpr = {
+      kind: "new",
+      className,
+      args: params.map((p) => varRef(p.localId, p.type, loc)),
+      type: objectType,
+      loc,
+    };
+    // The island gets what Node's `new C(...)` answers: a JavaScript
+    // constructor that returns an object replaces the receiver, so the
+    // construction runs the class's return-slot completion
+    // (constructedDynValue) instead of handing over the raw instance.
+    const result = constructedDynValue(lowerer, info, instance);
     lowerer.liftedFns.push({
       name,
       params,
-      returnType: objectType,
+      returnType: DYN,
       locals: params.map((p) => ({ id: p.localId, name: p.name, type: p.type, mutable: false })),
-      body: [
-        {
-          kind: "return",
-          value: {
-            kind: "new",
-            className,
-            args: params.map((p) => varRef(p.localId, p.type, loc)),
-            type: objectType,
-            loc,
-          },
-          loc,
-        },
-      ],
+      body: [{ kind: "return", value: result, loc }],
       loc,
     });
   }
@@ -2347,7 +2439,7 @@ export function classConstructHelper(
     kind: "closure",
     fnName: name,
     captures: [],
-    type: funcTypeFromParamShapes(shapes, { kind: "object", className }),
+    type: funcTypeFromParamShapes(shapes, DYN),
     loc,
   };
   return lowerer.coerceToExpected(closure, DYN);

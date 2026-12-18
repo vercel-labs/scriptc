@@ -192,13 +192,15 @@ static ScrDyn *scr_js_load_hit(ScrDyn *receiver, const ScrJsIcEntry *entry) {
   return scr_dyn_slot_take(word);
 }
 
-/* An absent entry: its target is this tag and its holder is a placeholder
- * that is never a prototype, so the inline test of entry 0 in compiled code
- * (a prototype hit needs the receiver's prototype to be the holder) always
- * sends such a receiver to the probe. Its holder_layout and slot name the
- * one prototype the read walked past (layout and object), or NULL and 0 when
- * the receiver had no prototype. */
-static const ScrLayout scr_js_absent;
+/* An absent entry: its target is scr_js_absent_layout (scr_js.h) and its
+ * holder is a placeholder that is never a prototype, so a prototype-hit test
+ * (which needs the receiver's prototype to be the holder) never takes it for
+ * a prototype hit. Its holder_layout and slot name the one prototype the read
+ * walked past (layout and object), or NULL and 0 when the receiver had no
+ * prototype. Compiled get sites test it inline exactly as scr_js_absent_hit
+ * does (backend/llvm/js-ic.ts inlineLoad) and answer undefined without a
+ * call. */
+const ScrLayout scr_js_absent_layout;
 static const ScrDyn scr_js_absent_holder;
 
 /* Keys whose read on a plain object is not just its [[Get]]: the members of
@@ -248,7 +250,7 @@ static bool scr_js_absent_hit(const ScrDyn *receiver, const ScrJsIcEntry *entry)
  * longer holds. */
 static inline __attribute__((always_inline)) ScrDyn *scr_js_entry_answer(ScrDyn *receiver,
                                                                      const ScrJsIcEntry *entry) {
-  if (entry->target == &scr_js_absent)
+  if (entry->target == &scr_js_absent_layout)
     return scr_js_absent_hit(receiver, entry) ? scr_dyn_retain(scr_dyn_undefined()) : NULL;
   return scr_js_load_hit(receiver, entry);
 }
@@ -256,7 +258,7 @@ static inline __attribute__((always_inline)) ScrDyn *scr_js_entry_answer(ScrDyn 
 /* The object an entry's answer depends on besides the receiver: the
  * prototype it read from or walked past, or NULL for an own property. */
 static const ScrDyn *scr_js_entry_prototype(const ScrJsIcEntry *entry) {
-  if (entry->target == &scr_js_absent) return (const ScrDyn *)entry->slot;
+  if (entry->target == &scr_js_absent_layout) return (const ScrDyn *)entry->slot;
   return entry->target ? entry->holder : NULL;
 }
 
@@ -293,7 +295,7 @@ static __attribute__((noinline)) ScrDyn *scr_js_probe_load(ScrDyn *receiver, con
   if (ic->count == SCR_JS_IC_WAYS) {
     shared = scr_js_shared_load(shape, key);
     if (shared->key == key->data && shared->entry.layout == shape &&
-        (absent || shared->entry.target != &scr_js_absent)) {
+        (absent || shared->entry.target != &scr_js_absent_layout)) {
       ScrDyn *value = scr_js_entry_answer(receiver, &shared->entry);
       if (value) return value;
     }
@@ -309,8 +311,9 @@ static __attribute__((noinline)) ScrDyn *scr_js_probe_load(ScrDyn *receiver, con
   ScrDyn *holder = receiver->prototype;
   if (!holder) {
     if (!absent) return NULL;
-    scr_js_load_fill(ic, stale, shared, key,
-                     (ScrJsIcEntry){shape, &scr_js_absent, &scr_js_absent_holder, NULL, 0});
+    scr_js_load_fill(
+        ic, stale, shared, key,
+        (ScrJsIcEntry){shape, &scr_js_absent_layout, &scr_js_absent_holder, NULL, 0});
     return scr_dyn_retain(scr_dyn_undefined());
   }
   const ScrLayout *holder_shape = scr_js_layout_of(holder);
@@ -319,8 +322,8 @@ static __attribute__((noinline)) ScrDyn *scr_js_probe_load(ScrDyn *receiver, con
   if (slot == SIZE_MAX) {
     if (!absent || holder->prototype != NULL) return NULL;
     scr_js_load_fill(ic, stale, shared, key,
-                     (ScrJsIcEntry){shape, &scr_js_absent, &scr_js_absent_holder, holder_shape,
-                                    (size_t)holder});
+                     (ScrJsIcEntry){shape, &scr_js_absent_layout, &scr_js_absent_holder,
+                                    holder_shape, (size_t)holder});
     return scr_dyn_retain(scr_dyn_undefined());
   }
   scr_js_load_fill(ic, stale, shared, key, (ScrJsIcEntry){shape, holder_shape, holder, NULL, slot});

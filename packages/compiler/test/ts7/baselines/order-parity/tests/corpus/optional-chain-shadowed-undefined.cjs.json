@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/optional-chain-shadowed-undefined.cjs"
+ ],
+ "diags": []
+}

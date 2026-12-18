@@ -19,6 +19,9 @@ export type JournalEntry =
       readonly name: string;
       readonly op: string;
       readonly args: readonly unknown[];
+      /** The source file of the function (or helper definition) whose
+       * emission took this entry, so a replayed site knows its file. */
+      readonly file?: string | undefined;
     }
   /** The first request of a key of a module-level table made outside any
    * replayable definition, with the value the range's emitter stored. */
@@ -31,6 +34,12 @@ export type JournalEntry =
 
 export class EmitJournal {
   readonly entries: JournalEntry[] = [];
+  constructor(private readonly currentFile?: () => string) {}
+  /** The source file of the emission now running, for a replayed site's
+   * per-file inline-cache table. */
+  private file(): string | undefined {
+    return this.currentFile?.();
+  }
   /** The replayable definitions being built, innermost last. */
   private readonly open: string[] = [];
 
@@ -47,7 +56,7 @@ export class EmitJournal {
    * inside another helper's definition are recorded too. Opens the
    * definition, which the creating entry point closes with `built`. */
   allocated(name: string, op: string, args: readonly unknown[]): void {
-    this.entries.push({ kind: "op", name, op, args });
+    this.entries.push({ kind: "op", name, op, args, file: this.file() });
     this.open.push(op);
   }
 
@@ -64,7 +73,7 @@ export class EmitJournal {
     if (this.open.length !== 0) return;
     if (this.usedNames.has(name)) return;
     this.usedNames.add(name);
-    this.entries.push({ kind: "op", name, op, args });
+    this.entries.push({ kind: "op", name, op, args, file: this.file() });
   }
   private readonly usedNames = new Set<string>();
 
@@ -79,7 +88,8 @@ export class EmitJournal {
   /** An unkeyed site (one per use). Sites taken while a definition is built
    * are taken again when the merging emitter replays that definition. */
   site(name: string, op: string, args: readonly unknown[] = []): void {
-    if (this.open.length === 0) this.entries.push({ kind: "op", name, op, args });
+    if (this.open.length === 0)
+      this.entries.push({ kind: "op", name, op, args, file: this.file() });
   }
 
   /** A request of `key` in a module-level table. Only the first request
@@ -114,6 +124,9 @@ export interface ChunkResult {
     readonly needsBadKey: boolean;
     readonly needsRetainBox: boolean;
   };
+  /** The per-module trace stubs the range's bodies named (shapes.ts
+   * traceAdapter); the merging emitter defines them in helperDefs. */
+  readonly traceStubs: readonly string[];
   readonly publishedNamesSym: string | null;
   readonly rcHelpers: readonly string[];
   readonly immortalValues: readonly string[];
@@ -162,7 +175,18 @@ export function replayJournal(
     const replay = replays.get(entry.op);
     if (replay === undefined)
       throw new Error(`llvm emitter bug: no replay for journal entry ${entry.op}`);
-    const own = stripSigil(replay(emitter, entry.args));
+    // A site replayed outside its function (a range's functions merge
+    // between bodies) still knows the file whose inline-cache table it
+    // belongs to.
+    const previousFile = emitter.currentFunctionFile;
+    if (entry.file !== undefined) emitter.currentFunctionFile = entry.file;
+    let replayed: string;
+    try {
+      replayed = replay(emitter, entry.args);
+    } finally {
+      emitter.currentFunctionFile = previousFile;
+    }
+    const own = stripSigil(replayed);
     const local = stripSigil(entry.name);
     if (contentOps.has(entry.op)) {
       // The name is a digest of the arguments, which replay just repeated:

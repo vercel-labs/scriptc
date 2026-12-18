@@ -58,6 +58,34 @@ export function llvmQuoted(text: string): string {
   return '"' + llvmBytes(Buffer.from(text, "utf8"), false) + '"';
 }
 
+/** Escape the comment part of one LLVM line.
+ *
+ * The first `;` outside an LLVM string literal starts a comment. Everything
+ * after it is escaped by commentText, so a control character or line
+ * separator in user-controlled text (a source path, a name in a note) can
+ * never end the comment and introduce an instruction. Lines without a
+ * comment, and `;` inside quoted string constants, are unchanged. */
+export function sanitizeLlvmComments(line: string): string {
+  let quoted = false;
+  for (let index = 0; index < line.length; index++) {
+    const char = line[index]!;
+    if (quoted) {
+      if (char === "\\") {
+        index++;
+        continue;
+      }
+      if (char === '"') quoted = false;
+      continue;
+    }
+    if (char === '"') {
+      quoted = true;
+      continue;
+    }
+    if (char === ";") return line.slice(0, index + 1) + commentText(line.slice(index + 1));
+  }
+  return line;
+}
+
 /** Escape UTF-16 source-control units without combining surrogate pairs. */
 export function commentText(text: string): string {
   let out = "";

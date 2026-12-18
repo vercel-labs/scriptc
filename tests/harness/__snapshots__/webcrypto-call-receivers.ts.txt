@@ -1,0 +1,8 @@
+webcrypto-call-receivers.ts:10:11 - error SC2020: 'crypto.webcrypto' is part of the standard library types but has no scriptc lowering yet
+
+   9 | 
+  10 | const s = factory().webcrypto.subtle;
+     |           ^~~~~~~~~~~~~~~~~~~
+  11 | s.digest("SHA-256", new Uint8Array([1]));
+
+  hint: the type checker sees the full standard library, but only the supported surface compiles (https://scriptc.dev/limitations)

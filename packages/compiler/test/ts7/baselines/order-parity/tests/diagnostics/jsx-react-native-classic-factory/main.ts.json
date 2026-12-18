@@ -1,0 +1,17 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/jsx-react-native-classic-factory/view.tsx",
+  "<repo>/tests/diagnostics/jsx-react-native-classic-factory/main.ts"
+ ],
+ "diags": [
+  {
+   "code": "SC0001",
+   "message": "Cannot find name 'React'. (in the call this JSX lowers to)",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/jsx-react-native-classic-factory/view.tsx",
+    "start": 159,
+    "end": 164
+   }
+  }
+ ]
+}

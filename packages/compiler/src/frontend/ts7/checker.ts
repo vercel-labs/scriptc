@@ -47,8 +47,15 @@ import type {
 } from "./semantic-types.js";
 import { NODE_BATCH_QUERIES, type SemanticChecker as Checker } from "./semantic-checker.js";
 import { symbolNameOf, type SemanticProject as Project } from "./semantic-model.js";
-import { isTypeNode, walkPreorder } from "./ast.js";
-import { SignatureKind, SyntaxKind, TypeFlags, type SymbolFlags } from "./enums.js";
+import {
+  isCallSignatureDeclaration,
+  isConstructSignatureDeclaration,
+  isObjectLiteralExpression,
+  isTypeLiteralNode,
+  isTypeNode,
+  walkPreorder,
+} from "./ast.js";
+import { ObjectFlags, SignatureKind, SyntaxKind, TypeFlags, type SymbolFlags } from "./enums.js";
 import { getSourceFileOfNode } from "./node-functions.js";
 
 /** Array-overload chunk size: large enough that per-request overhead
@@ -115,6 +122,31 @@ function batchAnswers<I, O>(
  * and tsc-ts before 0.0.7, answer the batch methods this way. */
 function unknownMethod(error: unknown, method: string): boolean {
   return error instanceof Error && error.message.includes(`unknown API method "${method}"`);
+}
+
+/** Empty answers shared by the declaration fast path below. */
+const NO_SIGNATURES: readonly Signature[] = [];
+
+/** The members a type's own declaration states: a type literal's, or an
+ * object literal's. Null for every other type. Only the presence of call
+ * and construct signature members is read: a signature is never derived
+ * from a spread or a contextual type, so the declaration answers that
+ * question even when the type was built from elsewhere. */
+function membersStatedByDeclaration(type: Type): readonly Node[] | null {
+  if (!(type.flags & TypeFlags.Object) || (type.objectFlags & ObjectFlags.Reference) !== 0)
+    return null;
+  let declarations;
+  try {
+    declarations = type.getSymbol()?.declarations;
+  } catch {
+    // A symbol the server cannot produce leaves the question to the checker.
+    return null;
+  }
+  if (declarations === undefined || declarations.length !== 1) return null;
+  const declaration = declarations[0]!;
+  if (isTypeLiteralNode(declaration)) return declaration.members.nodes;
+  if (isObjectLiteralExpression(declaration)) return declaration.properties.nodes;
+  return null;
 }
 
 function chunked<T, R>(items: readonly T[], fetch: (chunk: readonly T[]) => readonly R[]): R[] {
@@ -275,6 +307,16 @@ export class CheckerFacade {
     this.raw.project.ensureActive();
   }
 
+  /** membersStatedByDeclaration, memoized: finding the declaration asks
+   * for the type's symbol, a request of its own. */
+  private declaredMembersOf(type: Type): readonly Node[] | null {
+    if (this.cache.declarationMembersOf.has(type))
+      return this.cache.declarationMembersOf.get(type)!;
+    const members = membersStatedByDeclaration(type);
+    this.cache.declarationMembersOf.set(type, members);
+    return members;
+  }
+
   /** Eagerly release memoized answers when a facade is no longer needed.
    * The semantic project also owns this cleanup, covering session close
    * and snapshot disposal even when callers retain the facade. */
@@ -287,7 +329,11 @@ export class CheckerFacade {
     this.ensureActive();
     let sigs = this.cache.callSigsOf.get(type);
     if (sigs === undefined) {
-      sigs = this.raw.getSignaturesOfType(type, SignatureKind.Call);
+      const members = this.declaredMembersOf(type);
+      sigs =
+        members !== null && !members.some(isCallSignatureDeclaration)
+          ? NO_SIGNATURES
+          : this.raw.getSignaturesOfType(type, SignatureKind.Call);
       this.cache.callSigsOf.set(type, sigs);
     }
     return sigs;
@@ -298,7 +344,11 @@ export class CheckerFacade {
     this.ensureActive();
     let sigs = this.cache.ctorSigsOf.get(type);
     if (sigs === undefined) {
-      sigs = this.raw.getSignaturesOfType(type, SignatureKind.Construct);
+      const members = this.declaredMembersOf(type);
+      sigs =
+        members !== null && !members.some(isConstructSignatureDeclaration)
+          ? NO_SIGNATURES
+          : this.raw.getSignaturesOfType(type, SignatureKind.Construct);
       this.cache.ctorSigsOf.set(type, sigs);
     }
     return sigs;
@@ -987,7 +1037,10 @@ export class CheckerFacade {
     // union/intersection, and type-parameter objects themselves are not
     // arrays (a narrowed array arm arrives as its object type), so avoid a
     // request for every visibly non-object type just as isTupleType does.
+    // An array is a reference, so an object type that is not one is not an
+    // array either.
     if (!(type.flags & TypeFlags.Object)) return false;
+    if ((type.objectFlags & ObjectFlags.Reference) === 0) return false;
     let answer = this.cache.arrayTypeAnswer.get(type);
     if (answer === undefined) {
       answer = this.raw.isArrayType(type);

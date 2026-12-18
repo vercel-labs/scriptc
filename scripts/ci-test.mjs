@@ -67,6 +67,24 @@ export function settleTask({
     );
 }
 
+/** Whether a failed test task should run once more. Vitest reports a worker missing its RPC deadline
+ * ("Timeout calling onTaskUpdate") as an unhandled error even when every test passed; one worker running a long
+ * blocking test causes it, and the quarantine rules cannot pass the run because the error is outside a test.
+ * Retrying is sound only when the task reported no failed test and every error is that deadline; a real unhandled
+ * error, a killed process, or a missing failure report still fails. */
+export function isWorkerRpcTimeout({ code, signal, report }) {
+  if (signal !== null && signal !== undefined) return false;
+  if (code === 0 || code === null || code === undefined) return false;
+  if (report === undefined || report === null) return false;
+  const tests = Array.isArray(report.tests) ? report.tests : [];
+  const other = Array.isArray(report.other) ? report.other : [];
+  return (
+    tests.length === 0 &&
+    other.length > 0 &&
+    other.every((entry) => /Timeout calling ["']onTaskUpdate["']/.test(String(entry)))
+  );
+}
+
 async function main() {
   const plan = ciTestPlan({
     shard: process.env.SCRIPTC_TEST_SHARD,
@@ -88,43 +106,59 @@ async function main() {
     : mkdtempSync(join(tmpdir(), "scriptc-ci-failures-"));
   let taskIndex = 0;
   try {
-    await runCiTestPlan(
-      plan,
-      (task) =>
-        new Promise((resolve, reject) => {
-          const started = Date.now();
-          const reportPath = join(
-            reports,
-            `${taskIndex++}-${task.name.replace(/[^a-z0-9]+/gi, "-")}.json`,
+    const runTask = (task, attempt = 0) =>
+      new Promise((resolve, reject) => {
+        const started = Date.now();
+        const reportPath = join(
+          reports,
+          `${taskIndex++}-${task.name.replace(/[^a-z0-9]+/gi, "-")}.json`,
+        );
+        console.log(
+          attempt === 0
+            ? `[CI] Starting ${task.name} (${task.env.SCRIPTC_TEST_WORKERS} workers)`
+            : `[CI] Retrying ${task.name} after a worker RPC timeout (${task.env.SCRIPTC_TEST_WORKERS} workers)`,
+        );
+        const child = spawn("pnpm", task.args, {
+          cwd: fileURLToPath(new URL("../", import.meta.url)),
+          env: {
+            ...process.env,
+            ...task.env,
+            SCRIPTC_CI_TASK: task.name,
+            SCRIPTC_CI_FAILURES: reportPath,
+          },
+          stdio: "inherit",
+        });
+        child.once("error", reject);
+        child.once("exit", (code, signal) => {
+          console.log(
+            `[CI] ${task.name}: ${signal ?? code} after ${((Date.now() - started) / 1000).toFixed(1)}s`,
           );
-          console.log(`[CI] Starting ${task.name} (${task.env.SCRIPTC_TEST_WORKERS} workers)`);
-          const child = spawn("pnpm", task.args, {
-            cwd: fileURLToPath(new URL("../", import.meta.url)),
-            env: {
-              ...process.env,
-              ...task.env,
-              SCRIPTC_CI_TASK: task.name,
-              SCRIPTC_CI_FAILURES: reportPath,
-            },
-            stdio: "inherit",
-          });
-          child.once("error", reject);
-          child.once("exit", (code, signal) => {
+          let report;
+          try {
+            report = existsSync(reportPath)
+              ? JSON.parse(readFileSync(reportPath, "utf8"))
+              : undefined;
+          } catch (error) {
+            reject(error);
+            return;
+          }
+          if (attempt === 0 && isWorkerRpcTimeout({ code, signal, report })) {
             console.log(
-              `[CI] ${task.name}: ${signal ?? code} after ${((Date.now() - started) / 1000).toFixed(1)}s`,
+              `::warning title=Retried a worker RPC timeout::${task.name} reported every test green and ` +
+                "vitest's worker RPC deadline; it runs once more",
             );
-            try {
-              const report = existsSync(reportPath)
-                ? JSON.parse(readFileSync(reportPath, "utf8"))
-                : undefined;
-              settleTask({ name: task.name, code, signal, report, entries });
-              resolve();
-            } catch (error) {
-              reject(error);
-            }
-          });
-        }),
-    );
+            resolve(runTask(task, 1));
+            return;
+          }
+          try {
+            settleTask({ name: task.name, code, signal, report, entries });
+            resolve();
+          } catch (error) {
+            reject(error);
+          }
+        });
+      });
+    await runCiTestPlan(plan, (task) => runTask(task));
   } finally {
     if (!archive) rmSync(reports, { recursive: true, force: true });
   }

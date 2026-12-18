@@ -47,11 +47,13 @@ import type { FieldTarget } from "./lower-exprs.js";
 import { locOf } from "../program.js";
 import { stdlibGlobalNameOf } from "./surfaces.js";
 
-/** The function object's non-configurable own slots plus the poisoned
- * `caller`/`arguments` pair: no data property of those names can exist on a
- * function, so they are never table data in reads, writes, `in`, `delete` or
- * enumeration. */
-const FUNCTION_FIXED_SLOTS = new Set(["length", "name", "prototype", "caller", "arguments"]);
+/** The function object's fixed own slots whose writes JS refuses in strict
+ * code (`length`, `name`, and the poisoned `caller`/`arguments` pair): no
+ * data property of those names can replace them, so they are never table
+ * data. `prototype` is different: an ordinary function's own `prototype` is
+ * a writable data property (only a class constructor's is non-writable), so
+ * its read and write ARE table operations. It is handled on its own below. */
+const FUNCTION_FIXED_SLOTS = new Set(["length", "name", "caller", "arguments"]);
 
 /** The members a function inherits from Function.prototype and
  * Object.prototype. JS lets an own data property shadow every one of them
@@ -75,7 +77,10 @@ const FUNCTION_INHERITED_MEMBERS = new Set([
  * slots and the `__proto__` accessor never can; every other name, an
  * inherited protocol member included, can. */
 export function isCallableOwnMemberName(name: string): boolean {
-  return !FUNCTION_FIXED_SLOTS.has(name) && name !== "__proto__";
+  // `prototype` is a non-configurable own property of an ordinary function
+  // too, so `delete fn.prototype` keeps its own refusal path (never a table
+  // removal that would succeed).
+  return !FUNCTION_FIXED_SLOTS.has(name) && name !== "prototype" && name !== "__proto__";
 }
 
 /** Whether the value's type declares `property` itself (a user interface or
@@ -165,6 +170,12 @@ function callableTarget(
   const name = access.name.text;
   if (FUNCTION_FIXED_SLOTS.has(name) || name === "__proto__") return null;
   if (receiverIr.kind !== "func") return null;
+  // An ordinary function's `prototype` is its own writable data property
+  // (a class constructor's, which is not a `func` value here, is not): a
+  // read is the table entry the runtime seeds, and a write replaces it. The
+  // checker's function type need not spell the member, so it is admitted
+  // without the declared-member test below.
+  const prototypeSlot = name === "prototype";
   // The value must be a typed callable by the same test every other table
   // form uses. A stdlib function object (`Number.MAX_SAFE_INTEGER`,
   // `String.fromCodePoint`) lowers as a closure too, but its members are
@@ -190,14 +201,17 @@ function callableTarget(
     // its refusals) rather than reading the accessor's value from the table.
     if (property.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) return null;
     if (ts.symbolName(property).startsWith("__@")) return null;
-  } else if (lowerer.checker.getIndexInfosOfType(type).length === 0) {
+  } else if (!prototypeSlot && lowerer.checker.getIndexInfosOfType(type).length === 0) {
     return null;
   }
-  const fieldType = lowerer.mapTypeOf(lowerer.typeOf(access));
-  if (!fieldType || fieldType.kind === "void") return null;
+  // The own `prototype` slot holds whatever the program stores in it (the
+  // checker types a function declaration's `prototype` as `any`, which has
+  // no static layout), so its value crosses checked-dynamically.
+  const declaredType = prototypeSlot ? DYN : lowerer.mapTypeOf(lowerer.typeOf(access));
+  if (!declaredType || declaredType.kind === "void") return null;
   const boxed = callableBox(lowerer, lowerer.lowerExpr(access.expression));
   if (!boxed) return null;
-  return { container: "dynamic", obj: boxed, field: name, fieldType };
+  return { container: "dynamic", obj: boxed, field: name, fieldType: declaredType };
 }
 
 /** A receiver whose ELEMENT access addresses the closure's own-property

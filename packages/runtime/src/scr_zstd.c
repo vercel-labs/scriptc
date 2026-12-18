@@ -313,9 +313,16 @@ static const ScrZlibCodec scr_zstd_codec = {
 
 /* ── lib/zlib.js Zstd() ─────────────────────────────────────────────── */
 
-static const ScrDyn *scr_zstd_opt(const ScrDyn *opts, const char *key) {
-  if (opts == NULL || opts->kind != SCR_DYN_OBJ) return NULL;
-  return scr_dyn_obj_get((ScrDyn *)opts, key, strlen(key));
+/* `opts.params`, `opts.dictionary`, `opts.pledgedSrcSize` and
+ * `opts.rejectGarbageAfterEnd` are ordinary property reads: a getter runs
+ * with the option object as `this`, a member inherited from the prototype
+ * answers, a Proxy's get trap answers, and a missing one reads undefined.
+ * *out is +1 (the undefined value when absent); false means a getter threw
+ * and its exception is pending. NULL opts reads nothing, as Node's
+ * `opts?.member` does. */
+static bool scr_zstd_option(const ScrDyn *opts, const char *key, size_t key_len, ScrDyn **out) {
+  *out = opts == NULL ? NULL : scr_dyn_option_read(opts, key, key_len);
+  return opts == NULL || *out != NULL;
 }
 
 /* Uint32Array element assignment: ToUint32 of a number or boolean. */
@@ -340,58 +347,112 @@ static void scr_zstd_invalid_param(const ScrStr *key) {
   free(message);
 }
 
-/* opts.params: each own key must name a parameter (0..max) once, and each
- * value must be a number or boolean. The array comes back caller-freed,
- * with 0xFFFFFFFF in every slot Node leaves unfilled. */
-static bool scr_zstd_params(const ScrDyn *params, int max, uint32_t **out) {
+/* `opts.params[key]`, the element read Node's loop performs at that key: a
+ * string answers its UTF-16 code unit when the key is one digit (Object.keys
+ * of a string names its indices, but a getter may hand back a string after
+ * an object whose key was `"00"`, which no string element answers), a typed
+ * array its element, and every other value the ordinary member read, so a
+ * getter runs and a Proxy's get trap answers. +1, or NULL with the exception
+ * pending. */
+static ScrDyn *scr_zstd_param_value(const ScrDyn *params, const ScrStr *key, double index) {
+  if (params->kind == SCR_DYN_STR && key->len == 1) {
+    ScrDyn *unit = scr_dyn_string_index_get(params, index);
+    return unit ? unit : scr_dyn_retain(scr_dyn_undefined());
+  }
+  if (params->kind == SCR_DYN_BYTES) return scr_dyn_bytes_key_get(params, key);
+  return scr_dyn_option_read(params, key->data, key->len);
+}
+
+/* Node's member read on a nullish base: TypeError "Cannot read properties
+ * of null (reading '<key>')". */
+static void scr_zstd_nullish_read(const ScrDyn *base, const ScrStr *key) {
+  static const char head[] = "Cannot read properties of ";
+  static const char mid[] = " (reading '";
+  const char *kind = base->kind == SCR_DYN_NULL ? "null" : "undefined";
+  size_t kind_len = strlen(kind);
+  size_t len = sizeof head - 1 + kind_len + sizeof mid - 1 + key->len + 2;
+  char *message = malloc(len);
+  if (!message) scr_zstd_oom();
+  char *at = message;
+  memcpy(at, head, sizeof head - 1);
+  at += sizeof head - 1;
+  memcpy(at, kind, kind_len);
+  at += kind_len;
+  memcpy(at, mid, sizeof mid - 1);
+  at += sizeof mid - 1;
+  memcpy(at, key->data, key->len);
+  at += key->len;
+  memcpy(at, "')", 2);
+  scr_throw_error_msg(SCR_ERR_TYPE, message, len);
+  free(message);
+}
+
+/* A fresh `opts.params[key]`: `opts.params` is read again and indexed with
+ * the original key. The index is not optional, so a nullish `opts.params`
+ * throws Node's property-read TypeError instead of reading undefined. +1, or
+ * NULL with the exception pending. */
+static ScrDyn *scr_zstd_param_reread(const ScrDyn *opts, const ScrStr *key, double index) {
+  ScrDyn *params = scr_dyn_option_read(opts, "params", sizeof "params" - 1);
+  if (params == NULL) return NULL;
+  ScrDyn *value = NULL;
+  if (params->kind == SCR_DYN_UNDEF || params->kind == SCR_DYN_NULL)
+    scr_zstd_nullish_read(params, key);
+  else
+    value = scr_zstd_param_value(params, key, index);
+  scr_dyn_release(params);
+  return value;
+}
+
+/* `opts.params`, read at every point lib/zlib.js Zstd() reads it: once for
+ * the `if (opts?.params)` truthiness check, once as the Object.keys
+ * argument, and once per `opts.params[key]` (and again for the value a type
+ * error names). Each read is a fresh ordinary property read, so a getter
+ * runs once per observation and its throw lands where Node's does. Every key
+ * Object.keys visits must name a parameter (0..max) once, and each value
+ * must be a number or boolean. The array comes back caller-freed, with
+ * 0xFFFFFFFF in every slot Node leaves unfilled. */
+static bool scr_zstd_params(const ScrDyn *opts, int max, uint32_t **out) {
   size_t const count = (size_t)max + 1;
   uint32_t *values = malloc(count * sizeof *values);
   if (!values) scr_zstd_oom();
   for (size_t i = 0; i < count; i++) values[i] = 0xFFFFFFFFu;
   *out = values;
-  if (params == NULL || !scr_dyn_truthy(params)) return true;
-  ScrDyn *view = params->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(params) : NULL;
-  if (scr_exc_pending()) return false;
-  const ScrDyn *p = view ? view : params;
-  if (p->kind == SCR_DYN_STR) {
-    /* Object.keys of a string names its indices; the first value is a
-     * one-character string, which the type check rejects. */
-    ScrStr *first = scr_str_new(p->v.str->data, 1);
-    ScrDyn *value = scr_dyn_new_str(first);
-    scr_str_release(first);
-    scr_dyn_prop_type_fail("options.params[key]", "of type number", value);
-    scr_dyn_release(value);
-    scr_dyn_release(view);
-    return false;
-  }
-  if (p->kind != SCR_DYN_OBJ && p->kind != SCR_DYN_ARR) {
-    scr_dyn_release(view);
-    return true;
-  }
-  ScrDyn *keys = scr_dyn_own_keys(p);
-  bool ok = keys != NULL;
-  size_t const key_count = ok && keys->kind == SCR_DYN_ARR ? keys->v.arr.len : 0;
+  if (opts == NULL) return true;
+  ScrDyn *gate = scr_dyn_option_read(opts, "params", sizeof "params" - 1);
+  if (gate == NULL) return false;
+  bool named = scr_dyn_truthy(gate);
+  scr_dyn_release(gate);
+  if (!named) return true;
+  ScrDyn *params = scr_dyn_option_read(opts, "params", sizeof "params" - 1);
+  if (params == NULL) return false;
+  ScrDyn *keys = scr_dyn_obj_keys(params);
+  scr_dyn_release(params);
+  if (keys == NULL) return false;
+  bool ok = keys->kind == SCR_DYN_ARR;
+  size_t const key_count = ok ? keys->v.arr.len : 0;
   for (size_t i = 0; ok && i < key_count; i++) {
     const ScrDyn *key = keys->v.arr.items[i];
     if (key->kind != SCR_DYN_STR) continue;
     double index = NAN;
-    if (!scr_dyn_number_coerce_js(key, &index)) {
-      ok = false;
-      break;
-    }
-    if (isnan(index) || index < 0 || index > max || trunc(index) != index ||
-        values[(int)index] != 0xFFFFFFFFu) {
+    if (!scr_dyn_number_coerce_js(key, &index) || isnan(index) || index < 0 ||
+        index > max || trunc(index) != index || values[(int)index] != 0xFFFFFFFFu) {
       scr_zstd_invalid_param(key->v.str);
       ok = false;
       break;
     }
-    ScrDyn *value = scr_dyn_obj_read(p, key->v.str->data, key->v.str->len);
-    if (!value) {
+    ScrDyn *value = scr_zstd_param_reread(opts, key->v.str, index);
+    if (value == NULL) {
       ok = false;
       break;
     }
     if (value->kind != SCR_DYN_NUM && value->kind != SCR_DYN_BOOL) {
-      scr_dyn_prop_type_fail("options.params[key]", "of type number", value);
+      /* ERR_INVALID_ARG_TYPE names a fresh `opts.params[key]`: when that read
+       * throws, its exception replaces the type error, as in Node. */
+      ScrDyn *shown = scr_zstd_param_reread(opts, key->v.str, index);
+      if (shown != NULL) {
+        scr_dyn_prop_type_fail("options.params[key]", "of type number", shown);
+        scr_dyn_release(shown);
+      }
       scr_dyn_release(value);
       ok = false;
       break;
@@ -400,34 +461,39 @@ static bool scr_zstd_params(const ScrDyn *params, int max, uint32_t **out) {
     scr_dyn_release(value);
   }
   scr_dyn_release(keys);
-  scr_dyn_release(view);
   return ok;
 }
 
 /* opts.dictionary: an ArrayBufferView, or an ArrayBuffer read as a Buffer.
- * A copy (or NULL for none) in *dict. */
-static bool scr_zstd_dictionary(const ScrDyn *d, unsigned char **dict, size_t *dict_len) {
-  *dict = NULL;
-  *dict_len = 0;
+ * The type check runs where Node's does, but only the view is held here:
+ * Node's handle.init reads the dictionary bytes after the pledgedSrcSize and
+ * rejectGarbageAfterEnd reads, so a getter that mutates the buffer changes
+ * the dictionary the codec sees. scr_zstd_dictionary_copy snapshots it at
+ * that point. *view is +1 (NULL for none). */
+static bool scr_zstd_dictionary(const ScrDyn *d, ScrBytes **view) {
+  *view = NULL;
   if (d == NULL || d->kind == SCR_DYN_UNDEF) return true;
-  ScrBytes *bytes = NULL;
   if (d->kind == SCR_DYN_BYTES) {
-    bytes = scr_bytes_raw_view(d->v.bytes);
+    *view = scr_bytes_raw_view(d->v.bytes);
   } else if (scr_buffer_storage_is(d)) {
-    bytes = scr_array_buffer_view(SCR_BYTES_U8, (ScrDyn *)d, scr_dyn_undefined(), scr_dyn_undefined());
-    if (!bytes) return false;
+    *view = scr_array_buffer_view(SCR_BYTES_U8, (ScrDyn *)d, scr_dyn_undefined(), scr_dyn_undefined());
+    if (!*view) return false;
   } else {
     scr_dyn_prop_type_fail("options.dictionary", "an instance of Buffer, TypedArray, DataView, or ArrayBuffer", d);
     return false;
   }
-  if (bytes->len) {
-    *dict = malloc(bytes->len);
-    if (!*dict) scr_zstd_oom();
-    memcpy(*dict, bytes->data, bytes->len);
-    *dict_len = bytes->len;
-  }
-  scr_bytes_release(bytes);
   return true;
+}
+
+/* The held dictionary view's bytes, copied for the codec. */
+static void scr_zstd_dictionary_copy(const ScrBytes *view, unsigned char **dict, size_t *dict_len) {
+  *dict = NULL;
+  *dict_len = 0;
+  if (view == NULL || view->len == 0) return;
+  *dict = malloc(view->len);
+  if (!*dict) scr_zstd_oom();
+  memcpy(*dict, view->data, view->len);
+  *dict_len = view->len;
 }
 
 /* opts.pledgedSrcSize: the binding's checks, in its order. True with the
@@ -475,30 +541,63 @@ static bool scr_zstd_options_object(int mode, const ScrDyn *opts, ScrZlibOptions
   out->max_output = 9007199254740991.0;
   int const max = scr_zstd_param_max(mode);
   uint32_t *params = NULL;
-  if (!scr_zstd_params(scr_zstd_opt(opts, "params"), max, &params)) {
+  if (!scr_zstd_params(opts, max, &params)) {
     free(params);
     return false;
   }
+  ScrDyn *dictionary = NULL;
+  if (!scr_zstd_option(opts, "dictionary", sizeof "dictionary" - 1, &dictionary)) {
+    free(params);
+    return false;
+  }
+  ScrBytes *dict_view = NULL;
+  bool dict_ok = scr_zstd_dictionary(dictionary, &dict_view);
+  scr_dyn_release(dictionary);
+  if (!dict_ok) {
+    free(params);
+    return false;
+  }
+  /* Node reads pledgedSrcSize, then rejectGarbageAfterEnd while evaluating
+   * handle.init's arguments, and only then does the binding validate the
+   * pledge; a throw from either getter therefore precedes that validation.
+   * The dictionary stays a live view until both reads have run. */
+  ScrDyn *pledged_value = NULL;
+  if (!scr_zstd_option(opts, "pledgedSrcSize", sizeof "pledgedSrcSize" - 1, &pledged_value)) {
+    scr_bytes_release(dict_view);
+    free(params);
+    return false;
+  }
+  ScrDyn *reject_value = NULL;
+  if (!scr_zstd_option(opts, "rejectGarbageAfterEnd", sizeof "rejectGarbageAfterEnd" - 1,
+                       &reject_value)) {
+    scr_dyn_release(pledged_value);
+    scr_bytes_release(dict_view);
+    free(params);
+    return false;
+  }
+  bool reject_garbage =
+      reject_value != NULL && reject_value->kind == SCR_DYN_BOOL && reject_value->v.b;
+  scr_dyn_release(reject_value);
+  uint64_t pledged;
+  bool pledged_ok = scr_zstd_pledged(pledged_value, &pledged);
+  scr_dyn_release(pledged_value);
+  if (!pledged_ok) {
+    scr_bytes_release(dict_view);
+    free(params);
+    return false;
+  }
+  /* handle.init copies the dictionary last, after the reads above. */
   unsigned char *dict;
   size_t dict_len;
-  if (!scr_zstd_dictionary(scr_zstd_opt(opts, "dictionary"), &dict, &dict_len)) {
-    free(params);
-    return false;
-  }
-  uint64_t pledged;
-  if (!scr_zstd_pledged(scr_zstd_opt(opts, "pledgedSrcSize"), &pledged)) {
-    free(dict);
-    free(params);
-    return false;
-  }
-  const ScrDyn *rg = scr_zstd_opt(opts, "rejectGarbageAfterEnd");
+  scr_zstd_dictionary_copy(dict_view, &dict, &dict_len);
+  scr_bytes_release(dict_view);
   ScrZstd *z = calloc(1, sizeof *z);
   if (!z) scr_zstd_oom();
   z->compress = mode == SCR_ZSTD_COMPRESS;
   z->dict = dict;
   z->dict_len = dict_len;
   z->pledged_src_size = pledged;
-  z->reject_garbage = rg != NULL && rg->kind == SCR_DYN_BOOL && rg->v.b;
+  z->reject_garbage = reject_garbage;
   ScrZlibError err;
   bool failed = scr_zstd_init(z, &err);
   for (size_t i = 0; !failed && i <= (size_t)max; i++) {
@@ -516,9 +615,25 @@ static bool scr_zstd_options_object(int mode, const ScrDyn *opts, ScrZlibOptions
   }
   out->codec_state = z;
   out->codec_state_free = scr_zstd_free;
-  /* ZlibBase's `if (opts)`: a falsy value reads no more options. */
+  /* ZlibBase's `if (opts)`: a falsy value reads no more options. A getter
+   * read above can adopt the option bag in place as a typed reference
+   * (scr_dyn_decl_become), whose members the base parser's own-member read
+   * does not answer; hand it the bag's current representation instead. */
   if (opts == NULL || !scr_dyn_truthy(opts)) return true;
-  return scr_zlib_base_options(opts, SCR_ZSTD_FLUSH_MAX, out);
+  const ScrDyn *base = opts;
+  ScrDyn *view = NULL;
+  if (opts->kind == SCR_DYN_TYPED_REF) {
+    view = scr_dyn_typed_ref_materialize(opts);
+    if (view == NULL || scr_exc_pending()) {
+      scr_dyn_release(view);
+      scr_zlib_options_drop(out);
+      return false;
+    }
+    base = view;
+  }
+  bool ok = scr_zlib_base_options(base, SCR_ZSTD_FLUSH_MAX, out);
+  scr_dyn_release(view);
+  return ok;
 }
 
 /* A typed options object is read through its materialized view. */

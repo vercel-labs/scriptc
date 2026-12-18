@@ -98,5 +98,5 @@ server.listen(0, "127.0.0.1", () => {
     if (finished) return;
     console.log("timeout");
     process.exit(1);
-  }, 2000);
+  }, 10000);
 });

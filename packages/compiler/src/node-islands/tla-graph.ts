@@ -32,69 +32,160 @@
  *   the graph's asynchronous member, and its name is what a build refusal
  *   would report.
  *
- * The parse comes from the host (node-islands/host.ts, tla-syntax.ts): the
- * syntax service the compiler already ships, so the self-hosted compiler
- * scans with the same parser as the Node-hosted one. A host without a
- * parser answers no graph facts, and the scan then treats an ES module
- * island as possibly asynchronous — the load still resolves, only a
- * synchronous graph pays one job's wait instead of crashing at run time.
- *
  * An edge this scan cannot resolve is left alone: Node would fail to link
  * the graph there, and the island load reports that failure itself. */
 import { isBuiltin } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as ts from "../frontend/ts7/syntax.js";
+import { parseSourceFile } from "../frontend/ts7/source-parser-node.js";
+import type { ForOfStatement, Node, SourceFile } from "../frontend/ts7/ast-types.js";
 import { nearestPackageType, packageImportTarget, resolveBareModule } from "../frontend/resolve.js";
 import { trackedReadFile, trackedRealpath } from "../frontend/input-tracker.js";
-import { islandBuildHost } from "./host.js";
-import type { IslandModuleSyntax } from "./tla-syntax.js";
 
-/** A syntax scan of one module file, or null when the host has no parser. */
-export type IslandSyntaxScan = (file: string, text: string) => IslandModuleSyntax | null;
+export type IslandSourceKind = "js" | "jsx" | "ts" | "tsx";
+
+/** A syntax-only parse of one source. Lowering passes its frontend's
+ * parser (the same one the npm-static passes use); the Node entry's shared
+ * parser is the default for callers with no frontend at hand. */
+export type IslandSourceParser = (
+  fileName: string,
+  source: string,
+  kind: IslandSourceKind,
+) => SourceFile;
 
 /** The first module of `entry`'s static ES-module graph that awaits at its
  * top level, or null when Node's `require(esm)` loads the graph
  * synchronously. `memo` keeps a build's repeated questions about the same
  * graph cheap (one entry per module file, the answer being the graph's TLA
- * member or null). `syntax` overrides the host's parser (tests). */
+ * member or null). */
 export function islandGraphTopLevelAwait(
   entry: string,
   memo?: Map<string, string | null>,
-  syntax?: IslandSyntaxScan,
+  parse: IslandSourceParser = parseSourceFile,
 ): string | null {
+  const visited = new Set<string>();
+  const queue: string[] = [];
   const start = trackedRealpath(entry) ?? entry;
-  if (memo?.has(start)) return memo.get(start) ?? null;
-  const scan = syntax ?? islandBuildHost().moduleSyntax;
-  const remember = (value: string | null): string | null => {
-    memo?.set(start, value);
-    return value;
+  queue.push(start);
+  let result: string | null = null;
+  const remember = (value: string | null): void => {
+    if (memo !== undefined) memo.set(start, value);
+    result = value;
   };
-  // No parser: an ES module island may await, so it loads asynchronously.
-  // A CommonJS file cannot, so Node's synchronous load (and error) stays.
-  if (scan === undefined) return remember(moduleFormat(start) === "commonjs" ? null : start);
+  if (memo?.has(start)) return memo.get(start) ?? null;
+  while (queue.length > 0) {
+    const file = queue.shift()!;
+    if (visited.has(file)) continue;
+    visited.add(file);
+    const text = trackedReadFile(file);
+    // A file the build cannot read is Node's own failure at the load.
+    if (text === null) continue;
+    const parsed = parseModule(file, text, parse);
+    if (parsed === null) continue;
+    const { sf, format } = parsed;
+    if (format === "commonjs") continue;
+    if (hasTopLevelAwait(sf)) {
+      remember(file);
+      return result;
+    }
+    for (const specifier of staticSpecifiers(sf)) {
+      const next = resolveImport(file, specifier);
+      if (next !== null && !visited.has(next)) queue.push(next);
+    }
+  }
+  remember(null);
+  return result;
+}
+
+/** Whether an `import()` is the only load that answers the module
+ * namespace Node's ES module loader builds. `require(esm)` answers it too,
+ * except when the module's export surface includes a name
+ * `'module.exports'`: Node then answers that export in place of the
+ * namespace, and a default import reads undefined. The surface includes
+ * the names a star re-export passes through, so the scan follows
+ * `export * from` edges from the entry.
+ *
+ * Answers the file responsible (the graph's await member, or the entry)
+ * or null when `require(esm)` answers the namespace. */
+export function islandGraphNeedsImport(
+  entry: string,
+  memo?: Map<string, string | null>,
+  parse: IslandSourceParser = parseSourceFile,
+): string | null {
+  const awaited = islandGraphTopLevelAwait(entry, memo, parse);
+  if (awaited !== null) return awaited;
+  const start = trackedRealpath(entry) ?? entry;
+  return exportsCjsFacade(start, parse) ? start : null;
+}
+
+/** Whether the module or a star re-export it reaches exports the name
+ * `'module.exports'`: Node's `require(esm)` returns that export instead of
+ * the namespace. */
+function exportsCjsFacade(start: string, parse: IslandSourceParser): boolean {
   const visited = new Set<string>();
   const queue: string[] = [start];
   while (queue.length > 0) {
     const file = queue.shift()!;
     if (visited.has(file)) continue;
     visited.add(file);
-    // A file Node would not parse as a module (JSON, a native addon) has no
-    // JavaScript graph to follow.
-    if (/\.(?:json|node)$/.test(file)) continue;
-    if (moduleFormat(file) === "commonjs") continue;
     const text = trackedReadFile(file);
-    // A file the build cannot read is Node's own failure at the load.
     if (text === null) continue;
-    const facts = scan(file, text);
-    // A parse the host refuses is Node's own syntax error at the load.
-    if (facts === null) continue;
-    if (facts.topLevelAwait) return remember(file);
-    for (const specifier of facts.specifiers) {
-      const next = resolveImport(file, specifier);
+    const parsed = parseModule(file, text, parse);
+    if (parsed === null || parsed.format === "commonjs") continue;
+    if (exportsModuleExports(parsed.sf)) return true;
+    // Only a bare star re-export passes another module's export names
+    // through: `export { x } from` and `export * as ns from` name what
+    // they export themselves.
+    for (const stmt of parsed.sf.statements.nodes) {
+      if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly || stmt.exportClause !== undefined)
+        continue;
+      const specifier = stmt.moduleSpecifier;
+      if (specifier === undefined || !ts.isStringLiteralLike(specifier)) continue;
+      const next = resolveImport(file, specifier.text);
       if (next !== null && !visited.has(next)) queue.push(next);
     }
   }
-  return remember(null);
+  return false;
+}
+
+/** Whether the module exports the literal name `'module.exports'`
+ * (`export { x as 'module.exports' }`). */
+function exportsModuleExports(sf: SourceFile): boolean {
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly) continue;
+    const clause = stmt.exportClause;
+    if (clause === undefined || !ts.isNamedExports(clause)) continue;
+    for (const el of clause.elements.nodes) {
+      const name = el.name;
+      if (ts.isStringLiteral(name) && name.text === "module.exports") return true;
+    }
+  }
+  return false;
+}
+
+interface ParsedModule {
+  sf: SourceFile;
+  /** Node's format for the file: an explicit `type` or a module extension
+   * decides; an ambiguous file is already an ES module when this scan
+   * reached it through an import edge (Node resolves it as ESM or refuses
+   * the link). */
+  format: "module" | "commonjs";
+}
+
+/** The parsed module, or null for a file Node would not parse as a module
+ * (JSON, a native addon, a data file). */
+function parseModule(file: string, text: string, parse: IslandSourceParser): ParsedModule | null {
+  if (/\.(?:json|node)$/.test(file)) return null;
+  const explicit = moduleFormat(file);
+  const kind: IslandSourceKind = file.endsWith(".tsx")
+    ? "tsx"
+    : file.endsWith(".jsx")
+      ? "jsx"
+      : /\.(?:[cm]?ts)$/.test(file)
+        ? "ts"
+        : "js";
+  return { sf: parse(file, text, kind), format: explicit === "commonjs" ? "commonjs" : "module" };
 }
 
 /** Node's explicit format for the file: an extension, else the nearest
@@ -104,6 +195,41 @@ export function moduleFormat(file: string): "module" | "commonjs" | null {
   if (file.endsWith(".mjs") || file.endsWith(".mts")) return "module";
   if (file.endsWith(".cjs") || file.endsWith(".cts")) return "commonjs";
   return nearestPackageType(file);
+}
+
+/** Whether the module awaits outside every function body: `await` or
+ * `for await` at its top level. */
+function hasTopLevelAwait(sf: SourceFile): boolean {
+  let found = false;
+  const visit = (node: Node): void => {
+    if (found) return;
+    if (node !== sf && ts.isFunctionLike(node)) return;
+    if (
+      node.kind === ts.SyntaxKind.AwaitExpression ||
+      (node.kind === ts.SyntaxKind.ForOfStatement &&
+        (node as ForOfStatement).awaitModifier !== undefined)
+    ) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(sf, visit);
+  return found;
+}
+
+/** The specifiers of the module's static `import`/`export ... from`
+ * declarations, in source order. A non-literal specifier can only be
+ * `import` of a string at run time; nothing else is a static edge. */
+function staticSpecifiers(sf: SourceFile): string[] {
+  const out: string[] = [];
+  for (const stmt of sf.statements.nodes) {
+    if (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) {
+      const specifier = stmt.moduleSpecifier;
+      if (specifier !== undefined && ts.isStringLiteralLike(specifier)) out.push(specifier.text);
+    }
+  }
+  return out;
 }
 
 /** The file Node's ES module loader resolves `specifier` to from `file`, or

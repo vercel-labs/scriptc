@@ -1,4 +1,5 @@
 #include "partition.h"
+#include "diagnostics.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -6,12 +7,20 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Support/ErrorOr.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/Threading.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <vector>
 
 using namespace llvm;
 
@@ -829,6 +838,14 @@ std::optional<ProgramPartitions> partitionProgramText(StringRef Text,
              (S.Kind == SymbolKind::Function
                   ? std::binary_search(S.Calls.begin(), S.Calls.end(), Ref)
                   : S.Constant));
+      } else if (S.Kind == SymbolKind::Function && Symbols[Ref].Kind == SymbolKind::Function &&
+                 Symbols[Ref].Header.contains("alwaysinline") &&
+                 std::binary_search(S.Calls.begin(), S.Calls.end(), Ref)) {
+        // A later caller's direct call makes an always-inlined definition a
+        // candidate of the partition it already follows: a factory takes the
+        // closure body's address, and the sibling closure that calls it is
+        // the one that can inline it.
+        MayFollow[Ref] = 1;
       } else {
         Referrer[Ref] = Shared;
       }
@@ -1099,6 +1116,82 @@ std::optional<ProgramPartitions> partitionProgramText(StringRef Text,
     Pool.async([&Assemble, P] { Assemble(P); });
   Pool.wait();
   return Result;
+}
+
+int partitionOnly(int Argc, char **Argv) {
+  std::string Input;
+  std::string Symbols;
+  std::vector<std::string> Outputs;
+  unsigned Jobs = 0;
+  for (int I = 2; I < Argc; ++I) {
+    StringRef Arg(Argv[I]);
+    if (!Arg.starts_with("--") || I + 1 >= Argc)
+      return reportError(
+          "usage", "partition requires --input <file> and two or more --output <file>");
+    StringRef Value(Argv[++I]);
+    if (Arg == "--input")
+      Input = Value.str();
+    else if (Arg == "--output")
+      Outputs.push_back(Value.str());
+    else if (Arg == "--symbols")
+      Symbols = Value.str();
+    else if (Arg == "--jobs") {
+      if (Value.getAsInteger(10, Jobs) || Jobs > 1024)
+        return reportError("usage", "--jobs takes a count of at most 1024");
+    } else
+      return reportError(
+          "usage", "partition requires --input <file> and two or more --output <file>");
+  }
+  if (Input.empty() || Outputs.size() < 2)
+    return reportError(
+        "usage", "partition requires --input <file> and two or more --output <file>");
+  ErrorOr<std::unique_ptr<MemoryBuffer>> Buffer =
+      MemoryBuffer::getFile(Input, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+  if (!Buffer)
+    return reportError("partition_read_failed",
+                       Input + ": " + Buffer.getError().message());
+  std::optional<ProgramPartitions> Parts = partitionProgramText(
+      (*Buffer)->getBuffer(), static_cast<unsigned>(Outputs.size()),
+      /*SkipDominated=*/false, Jobs);
+  if (!Parts)
+    return reportError("partition_failed",
+                       "the module is outside the text partitioner's grammar");
+  json::Array Bytes;
+  for (size_t I = 0; I < Outputs.size(); ++I) {
+    std::error_code Error;
+    raw_fd_ostream Output(Outputs[I], Error, sys::fs::OF_None);
+    if (Error)
+      return reportError("output_open_failed",
+                         Outputs[I] + ": " + Error.message());
+    Output << Parts->Sources[I];
+    Output.close();
+    if (Output.has_error())
+      return reportError("output_write_failed",
+                         Outputs[I] + ": " + Output.error().message());
+    Bytes.push_back(Parts->Sources[I].size());
+  }
+  if (!Symbols.empty()) {
+    std::error_code Error;
+    raw_fd_ostream SymbolOutput(Symbols, Error, sys::fs::OF_None);
+    if (Error)
+      return reportError("output_open_failed",
+                         Symbols + ": " + Error.message());
+    std::vector<StringRef> Names;
+    Names.reserve(Parts->PublicSymbols.size());
+    for (const auto &Entry : Parts->PublicSymbols)
+      Names.push_back(Entry.getKey());
+    llvm::sort(Names);
+    for (StringRef Name : Names)
+      SymbolOutput << Name << '\n';
+    SymbolOutput.close();
+    if (SymbolOutput.has_error())
+      return reportError("output_write_failed",
+                         Symbols + ": " + SymbolOutput.error().message());
+  }
+  json::Object Response{
+      {"ok", true}, {"format", "ll"}, {"bytes", std::move(Bytes)}};
+  outs() << formatv("{0}\n", json::Value(std::move(Response)));
+  return 0;
 }
 
 } // namespace scriptc

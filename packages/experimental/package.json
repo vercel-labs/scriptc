@@ -1,6 +1,6 @@
 {
   "name": "@scriptc/experimental",
-  "version": "0.4.17",
+  "version": "0.5.2",
   "description": "Experimental scriptc APIs, with Node.js implementations: lifetime regions for ProgramLifetime objects, intern tables shared between threads, per-thread slots on shared objects, array fields kept in their instances, classes with one owner per instance, and parallel loops",
   "license": "Apache-2.0",
   "homepage": "https://scriptc.dev",
@@ -29,6 +29,10 @@
       "types": "./register.d.ts",
       "default": "./register.js"
     },
+    "./ir": {
+      "types": "./ir.d.ts",
+      "default": "./ir.js"
+    },
     "./refusals.json": "./refusals.json"
   },
   "files": [
@@ -41,10 +45,13 @@
     "dual-run/reporter.d.ts",
     "register.js",
     "register.d.ts",
+    "ir.js",
+    "ir.d.ts",
     "refusals.json",
     "README.md"
   ],
   "dependencies": {
+    "@scriptc/compiler": "workspace:*",
     "@scriptc/threads": "workspace:*"
   },
   "engines": {

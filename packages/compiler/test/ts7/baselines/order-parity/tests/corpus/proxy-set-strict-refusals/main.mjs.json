@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/proxy-set-strict-refusals/main.mjs"
+ ],
+ "diags": []
+}

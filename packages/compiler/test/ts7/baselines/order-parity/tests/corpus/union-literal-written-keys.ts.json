@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/union-literal-written-keys.ts"
+ ],
+ "diags": []
+}

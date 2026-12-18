@@ -2,25 +2,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { closeSourceParser, parseSourceFile } from "../frontend/ts7/source-parser-node.js";
-import { scanModuleSyntax, sourceKindOf } from "./tla-syntax.js";
-import { islandGraphTopLevelAwait as scanGraph } from "./tla-graph.js";
+import { islandGraphNeedsImport, islandGraphTopLevelAwait } from "./tla-graph.js";
 
 const directories: string[] = [];
 
 afterEach(() => {
   for (const directory of directories.splice(0))
     rmSync(directory, { recursive: true, force: true });
-  closeSourceParser();
 });
-
-const syntax = (file: string, text: string) =>
-  scanModuleSyntax(parseSourceFile(file, text, sourceKindOf(file)));
-
-const islandGraphTopLevelAwait = (
-  entry: string,
-  memo?: Map<string, string | null>,
-): string | null => scanGraph(entry, memo, syntax);
 
 /** A temporary package tree: `files` maps package-relative paths to text. */
 function tree(files: Record<string, string>): string {
@@ -95,4 +84,44 @@ test("the build's answer is memoized per entry", () => {
   expect(islandGraphTopLevelAwait(entry, memo)).toBe(entry);
   expect(memo.get(entry)).toBe(entry);
   expect(islandGraphTopLevelAwait(entry, memo)).toBe(entry);
+});
+
+test("a module.exports export needs import(): require() answers it instead of the namespace", () => {
+  const root = tree({
+    "node_modules/facadepkg/package.json": pkg("facadepkg"),
+    "node_modules/facadepkg/index.js":
+      "const shout = (s) => s.toUpperCase();\nexport default shout;\nexport { shout as 'module.exports' };\n",
+  });
+  const entry = join(root, "node_modules/facadepkg/index.js");
+  expect(islandGraphNeedsImport(entry)).toBe(entry);
+});
+
+test("a module.exports export passed through a star re-export needs import()", () => {
+  const root = tree({
+    "node_modules/facadepkg/package.json": pkg("facadepkg"),
+    "node_modules/facadepkg/index.js": "export * from './part.js';\nexport const value = 1;\n",
+    "node_modules/facadepkg/part.js":
+      "export default function part() {}\nexport { part as 'module.exports' };\n",
+  });
+  expect(islandGraphNeedsImport(join(root, "node_modules/facadepkg/index.js"))).not.toBeNull();
+});
+
+test("a named re-export of another name does not add a module.exports export", () => {
+  const root = tree({
+    "node_modules/facadepkg/package.json": pkg("facadepkg"),
+    "node_modules/facadepkg/index.js": "export { part as renamed } from './part.js';\n",
+    "node_modules/facadepkg/part.js":
+      "export default function part() {}\nexport { part as 'module.exports' };\n",
+  });
+  expect(islandGraphNeedsImport(join(root, "node_modules/facadepkg/index.js"))).toBeNull();
+});
+
+test("a namespace re-export does not pass module.exports through", () => {
+  const root = tree({
+    "node_modules/facadepkg/package.json": pkg("facadepkg"),
+    "node_modules/facadepkg/index.js": "export * as part from './part.js';\n",
+    "node_modules/facadepkg/part.js":
+      "export default function part() {}\nexport { part as 'module.exports' };\n",
+  });
+  expect(islandGraphNeedsImport(join(root, "node_modules/facadepkg/index.js"))).toBeNull();
 });

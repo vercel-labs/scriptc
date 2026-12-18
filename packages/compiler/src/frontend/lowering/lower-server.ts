@@ -7200,6 +7200,15 @@ export function lowerServerProperty(
         loc,
       };
     }
+    if (m === "state" || m === "originSet") {
+      return {
+        kind: "libCall",
+        fn: m === "state" ? "http2.sessionState" : "http2.sessionOriginSet",
+        args: [recv()],
+        type: DYN,
+        loc,
+      };
+    }
   }
   if (recvKind === "http2Stream" && lowerer.isStdlibMember(expr)) {
     const m = expr.name.text;

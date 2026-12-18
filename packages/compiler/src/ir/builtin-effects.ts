@@ -163,6 +163,9 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "buffer.slowBuffer",
   "cp.spawnDynamic",
   "cp.checkArgs",
+  "cp.stdioInvalid",
+  "child.disconnect",
+  "process.disconnect",
   "child.onDyn",
   "text.decoderEncoding",
   "strdec.encoding",
@@ -460,6 +463,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "insp.formatList",
   "insp.formatWithOptions",
   "insp.inspect",
+  "insp.inspectValue",
   "insp.inspectDir",
   // A getter the walk invokes renders its result, and that rendering can
   // refuse (SC2020) exactly like the walk's own.
@@ -799,12 +803,14 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // destroyed session throws.
   "http2.sessionAltsvc",
   "http2.sessionOrigin",
+  "http2.sessionOriginSet",
   "http2.streamRespondWait",
   "http2.streamSendTrailers",
   "http2.streamRespondWithFile",
   "http2.streamRespondWithFD",
   "http2.streamAdditionalHeaders",
   "http2.responseWriteInformation",
+  "http2.responseWriteEarlyHints",
   "http2.streamRespond",
   "http2.streamWrite",
   "http2.streamWriteBytes",
@@ -986,6 +992,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "perf.slidingSnapshot",
   "perf.resourceClear",
   "perf.resourceBufferSize",
+  "perf.addListener",
   "perf.measure",
   "perf.entries",
   "perf.clearMarks",
@@ -1511,7 +1518,6 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "fsp.statOpts",
   "fsp.lstatOpts",
   "fs.existsSyncValue",
-  "stats.built",
   "fs.readFileSync",
   "fs.writeFileSync",
   "fs.appendFileSync",
@@ -1573,6 +1579,9 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   // throws the checked conversion's TypeError.
   "fs.statsFromDyn",
   "fs.statsFromDynOpt",
+  // The brand's prototype walk runs Proxy [[GetPrototypeOf]] traps, which a
+  // program can make throw.
+  "stats.isDyn",
   "crypto.randomBytesToString",
   "crypto.randomBytes",
   "crypto.hashDigestStr",
@@ -2181,6 +2190,7 @@ export const ALWAYS_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "error.nodeThrow",
   "error.argTypeThrow",
   "error.propTypeThrow",
+  "cp.stdioInvalid",
   "array.foreignThrow",
   "fs.mkdtempChk",
   "fs.readFileChk",

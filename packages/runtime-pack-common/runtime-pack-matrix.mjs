@@ -81,7 +81,6 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // existsSync over a path value that may not be a string (the DEP0187
   // fallback), apart from scr_lib.c's typed form.
   ["scr_fs_exists_dyn.c", "fsExistsValue"],
-  ["scr_stats_built.c", "fsStatsBuilt"],
   // node:module's compile cache family (enableCompileCache and its
   // neighbours), linked only by a program that names one of them.
   ["scr_module_cache.c", "moduleCompileCache"],
@@ -96,6 +95,11 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // BigIntStats member reads (`statSync(p, { bigint: true })` members). The
   // bigstats gate is narrower than bigint, which every bigint value turns on.
   ["scr_stats_bigint.c", "bigstats"],
+  // Native i64/u64 payload accessors and radix formatting (external IR only:
+  // TypeScript never emits the integer kinds). A unit of its own so a
+  // TypeScript program links none of it and every default object stays
+  // byte-identical.
+  ["scr_ints.c", "ints"],
   // Captured stack frames for producer entry wrappers (scr_traceback.c).
   ["scr_traceback.c", "tracebacks"],
   // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
@@ -166,7 +170,6 @@ export const OPTIONAL_RUNTIME_SOURCES = [
       "nodeTest",
       // The stub resolver settles its promise results through the unit.
       "dnsResolve",
-      "fsStatsBuilt",
     ),
   ],
   // Promise statics with a foreign constructor (Promise.all.call(C, ...)):

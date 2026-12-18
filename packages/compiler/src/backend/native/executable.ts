@@ -180,8 +180,7 @@ function linksDynPromiseUnit(opts: CcOptions): boolean {
     opts.nodeIsland === true ||
     // t.waitFor polls a dyn condition and returns a dyn promise
     // (scr_test.c's waitFor entry).
-    opts.nodeTest === true ||
-    opts.fsStatsBuilt === true
+    opts.nodeTest === true
   );
 }
 const unitArgs = (args: (u: RuntimeUnitContext) => readonly string[]): RuntimeUnit => ({
@@ -204,6 +203,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.genBind === true, "scr_gen_bind.c"),
   // A generator function that reads `this` (scr_gen_receiver.c).
   unit((u) => u.opts.genReceiver === true, "scr_gen_receiver.c"),
+  // Native i64/u64 accessors and formatting (scr_ints.c), linked only by an
+  // external-IR module that declares the `ints` capability.
+  unit((u) => u.opts.ints === true, "scr_ints.c"),
   // The kept-source read a record width copy emits (scr_record_source_get.c).
   unit((u) => u.opts.recordSourceGet === true, "scr_record_source_get.c"),
   // Captured stack frames (scr_traceback.c).
@@ -219,7 +221,6 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.fsFlags === true, "scr_fs_flags.c"),
   // existsSync over a path value that may not be a string (scr_fs_exists_dyn.c).
   unit((u) => u.opts.fsExistsValue === true, "scr_fs_exists_dyn.c"),
-  unit((u) => u.opts.fsStatsBuilt === true, "scr_stats_built.c"),
   // node:module's compile cache family (scr_module_cache.c).
   unit((u) => u.opts.moduleCompileCache === true, "scr_module_cache.c"),
   // node:module's SourceMap class (scr_source_map.c).

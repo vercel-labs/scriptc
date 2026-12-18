@@ -120,12 +120,6 @@ export const fsSignatures = defineLibFnSignatures({
   // `Stats | undefined` union (the runtime's +1-or-NULL answer).
   "stats.isDyn": { argTypes: [DYN], result: BOOL },
   "fs.statsFromDyn": { argTypes: [DYN], result: STATS_T },
-  /** new fs.Stats(dev, mode, …): the fourteen numbers Node's deprecated
-   * constructor takes, answering a fresh Stats snapshot. */
-  "stats.built": {
-    argTypes: [F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64],
-    result: STATS_T,
-  },
   "fs.statsFromDynOpt": { argTypes: [DYN], result: VOID },
   "fs.fstatSync": { argTypes: [F64], result: STATS_T },
   "fs.fchmodSync": { argTypes: [F64, F64], result: VOID },

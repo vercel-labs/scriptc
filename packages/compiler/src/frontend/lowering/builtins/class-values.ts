@@ -44,7 +44,7 @@ export function builtinClassRefOf(lowerer: Lowerer, expr: ts.Expression): Builti
   if (symbol.flags & ts.SymbolFlags.Alias) symbol = lowerer.checker.getAliasedSymbol(symbol);
   const which = stdlibGlobalNameOf(lowerer, e);
   if (which === "Map" || which === "Set") return { kind: "collection", which, name: which };
-  if (fsStatsClassRefOf(lowerer, e)) return { kind: "stats", name: "deprecated" };
+  if (fsStatsClassRefOf(lowerer, e)) return { kind: "stats", name: "Stats" };
   const error = lowerer.builtinErrorInfoOf(symbol);
   if (error) return { kind: "error", info: error, name: runtimeClassName(error) };
   const emitter = lowerer.builtinEmitterInfoOf(symbol);

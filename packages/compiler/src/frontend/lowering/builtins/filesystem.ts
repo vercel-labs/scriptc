@@ -3297,28 +3297,6 @@ export function isFsStatsRef(lowerer: Lowerer, expr: ts.Expression): boolean {
   return builtinClassRefOf(lowerer, expr)?.kind === "stats";
 }
 
-/** `new fs.Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size,
- * blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs)`: Node's deprecated
- * constructor, which builds a snapshot from the numbers it is given
- * (scr_fs_stats_built). */
-export function lowerFsStatsNew(
-  lowerer: Lowerer,
-  expr: ts.NewExpression,
-  loc: SrcLoc,
-): IrExpr | null {
-  if (!isFsStatsRef(lowerer, expr.expression)) return null;
-  const args = expr.arguments?.nodes ?? [];
-  if (args.length !== 14 || args.some(ts.isSpreadElement)) {
-    lowerer.noLowering(
-      `new fs.Stats with ${args.length} arguments`,
-      expr,
-      "the constructor is new fs.Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs)",
-    );
-  }
-  const nums = args.map((arg) => lowerer.coerceToExpected(lowerer.lowerExpr(arg), F64));
-  return { kind: "libCall", fn: "stats.built", args: nums, type: STATS_T, loc };
-}
-
 /** `x instanceof fs.Stats`: true for a Stats snapshot and false for a
  * BigIntStats one (Node's BigIntStats is a class of its own), folded on the
  * operand's static type — a snapshot has no dynamic representation, so a
@@ -3359,9 +3337,10 @@ export function lowerFsStatsInstanceOf(
   if (left.type.kind === "dyn") {
     return { kind: "libCall", fn: "stats.isDyn", args: [left], type: BOOL, loc };
   }
+  const discarded = left.kind === "unitLit" ? lowerer.coerceInto(expr.left, left, DYN) : left;
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: left, loc }],
+    stmts: [{ kind: "exprStmt", expr: discarded, loc }],
     result: { kind: "boolLit", value: false, type: BOOL, loc },
     type: BOOL,
     loc,

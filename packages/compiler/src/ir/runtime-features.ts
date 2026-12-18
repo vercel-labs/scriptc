@@ -125,6 +125,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // with dyn values (scr_dyn_new_promise, scr_dyn_promise_resolve).
   "promise.genericStatic",
   "fs.callbackCall",
+  "fsp.cp",
+  "fs.cpSync",
   "fs.callbackGlob",
   "fs.callbackValue",
   "process.deprecationFlag",
@@ -196,6 +198,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "perf.resourceMark",
   "perf.resourceClear",
   "perf.resourceBufferSize",
+  "perf.addListener",
+  "perf.onHandlerSet",
   "perf.entryResourceNum",
   "perf.entryResourceStr",
   // new PerformanceMark and the PerformanceObserver family: their
@@ -256,6 +260,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // buffer.resolveObjectURL rebuilds a Blob handle from a registration.
   "buffer.resolveObjectURL",
   "dc.chanBindStore",
+  "dc.chanBindStoreDyn",
   "dc.chanRunStores",
   "dc.chanUnbindStore",
   "util.callbackify",
@@ -286,6 +291,7 @@ const ASYNC_CONTEXT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "ar.bindStatic",
   "ar.runInScope",
   "dc.chanBindStore",
+  "dc.chanBindStoreDyn",
   "dc.chanRunStores",
   // getTestContext() reads the test runner's entry in the same snapshot.
   "test.context",
@@ -1967,10 +1973,9 @@ const RUNTIME_FEATURE_RULES = {
       "child.signalCode",
     ],
   }),
-  /** process.features read as a value (an alias, `in`, Object.keys): the
-   * stable flags object of scr_process_features.c, a unit of its own so
-   * every other program keeps scr_lib.c's object. A member read
-   * (`process.features.tls`) is a constant and links nothing. */
+  /** process.features (a flag read, an alias, `in`, Object.keys): the stable
+   * flags object of scr_process_features.c, a unit of its own so every other
+   * program keeps scr_lib.c's object. */
   processFeatures: rule({ fns: ["process.features"] }),
   /** spawnSync's and the exec/execFile callback form's `cwd`/`input`/
    * `shell` entries (SCR_CHILD_CP_OPTIONS): a build of scr_child.c of its
@@ -2137,6 +2142,8 @@ const RUNTIME_FEATURE_RULES = {
       "crypto.ecdhSetPublicKey",
       // crypto.fips reports DEP0093 once per process on its first read.
       "crypto.fipsGet",
+      "webcrypto.keyObjectFrom",
+      "webcrypto.keyObjectToCryptoKey",
       "crypto.generateKeyPairCb",
       "crypto.generateKeyPairSync",
       "crypto.signOneshotCb",
@@ -2353,6 +2360,11 @@ const RUNTIME_FEATURE_RULES = {
    * A program without the read records none: its generators take no
    * dynamic value. */
   genReceiver: rule({ fns: ["dyn.generatorThis"] }),
+  /** Native 64-bit integers and their int.* conversions (scr_ints.c): a
+   * module that uses the `i64`/`u64` kinds or an int.* libCall. TypeScript
+   * never emits either, so no TypeScript program turns this on and no
+   * default runtime object changes. */
+  ints: rule({ prefixes: ["int."], types: ["i64", "u64"] }),
   /** Captured stack frames for producer entry wrappers (scr_traceback.c):
    * the traceback.capture call. Absent for every TypeScript program, whose
    * stacks arrive through Error.stack and util.getCallSites. */
@@ -2496,6 +2508,9 @@ const RUNTIME_FEATURE_RULES = {
       "util.debounce",
       "util.throttle",
       ...ABORT_SIGNAL_LIB_FNS,
+      "perf.resourceMark",
+      "perf.addListener",
+      "perf.onHandlerSet",
     ],
     prefixes: ["event."],
     libCall: (node) =>
@@ -2870,7 +2885,11 @@ const RUNTIME_FEATURE_RULES = {
     // A program that reads the interned RegExp constructor as a value may
     // build or call one: the checked-dynamic construction runs the regex
     // engine, so link it as a regex literal does.
-    libCall: (node) => readsGlobalConstructor(node, "RegExp"),
+    libCall: (node) =>
+      readsGlobalConstructor(node, "RegExp") ||
+      (node.fn === "fs.callbackValue" &&
+        node.args[0]?.kind === "strLit" &&
+        node.args[0].value === "glob"),
     prefixes: URL_PREFIXES,
     expr: (node, _tables) =>
       node.kind === "regexLit" ||
@@ -2971,7 +2990,9 @@ const RUNTIME_FEATURE_RULES = {
    * Symbol.toPrimitive and Symbol.toStringTag through its get trap, which
    * the unit makes (scr_sym_well_known_make_hook). */
   symbol: rule({
-    initial: (mod) => (mod.records ?? []).some(isDirentShape),
+    initial: (mod) =>
+      (mod.records ?? []).some(isDirentShape) ||
+      (mod.classes ?? []).some((c) => (c.symbolFields?.length ?? 0) > 0),
     fns: [...SYMBOL_LIB_FNS, "dir.readCb", "dyn.proxyNew", "readable.iterator"],
     // %Iterator.prototype% (scr_js_iterator.c) defines its Symbol.iterator,
     // Symbol.toStringTag and Symbol.dispose members with the well-known
@@ -3210,9 +3231,6 @@ const RUNTIME_FEATURE_RULES = {
    * scr_fs_exists_dyn.c, which reports DEP0187 through the warning queue the
    * dynAsync rule brings in. */
   fsExistsValue: rule({ fns: ["fs.existsSyncValue"] }),
-  /** new fs.Stats(...): scr_stats_built.c, which reports DEP0180 through the
-   * warning queue scr_async_dyn.c carries (the feature links it too). */
-  fsStatsBuilt: rule({ fns: ["stats.built"] }),
   /** node:module's compile cache family: scr_module_cache.c. */
   moduleCompileCache: rule({ prefixes: ["module.compileCache"] }),
   /** node:module's SourceMap class: scr_source_map.c. */
@@ -3338,7 +3356,6 @@ function noRuntimeFeatures(): RuntimeFeatures {
     fnMemberProps: false,
     fsFlags: false,
     fsExistsValue: false,
-    fsStatsBuilt: false,
     moduleCompileCache: false,
     sourceMap: false,
     moduleClass: false,
@@ -3422,6 +3439,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,
+    ints: false,
     tracebacks: false,
     floatDigits: false,
     bufferPrototypeObject: false,

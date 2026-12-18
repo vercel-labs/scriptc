@@ -8,5 +8,4 @@ export const fsNeverThrow: readonly IrLibFn[] = [
   "fs.existsSyncBytes",
   "fs.streamIs",
   "fs.streamIsDyn",
-  "stats.isDyn",
 ];

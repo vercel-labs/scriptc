@@ -91,7 +91,6 @@ export interface EarlyExecutableNativeFeatures {
   mutableBuffers: boolean;
   fsFlags?: boolean;
   fsExistsValue?: boolean;
-  fsStatsBuilt?: boolean;
   moduleCompileCache?: boolean;
   sourceMap?: boolean;
   /** A function's inherited member shadowed by an own data property:
@@ -162,6 +161,9 @@ export interface EarlyExecutableNativeFeatures {
   recordViewFrozen?: boolean;
   genBind?: boolean;
   genReceiver?: boolean;
+  /** Native i64/u64 accessors and formatting (scr_ints.c). Absent (false)
+   * otherwise. */
+  ints?: boolean;
   /** The kept-source read of a record-to-record conversion:
    * scr_record_source_get.c. Absent (false) otherwise. */
   recordSourceGet?: boolean;

@@ -988,7 +988,6 @@ async function compileExecutableNative(
     ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
     ...(features.fsFlags ? { fsFlags: true } : {}),
     ...(features.fsExistsValue ? { fsExistsValue: true } : {}),
-    ...(features.fsStatsBuilt ? { fsStatsBuilt: true } : {}),
     ...(features.moduleCompileCache ? { moduleCompileCache: true } : {}),
     ...(features.sourceMap ? { sourceMap: true } : {}),
     ...(features.fnMemberProps ? { fnMemberProps: true } : {}),
@@ -1047,6 +1046,7 @@ async function compileExecutableNative(
     ...(features.recordViewFrozen ? { recordViewFrozen: true } : {}),
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
+    ...(features.ints ? { ints: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
     ...(features.tracebacks ? { tracebacks: true } : {}),
     ...(features.floatDigits ? { floatDigits: true } : {}),
@@ -2886,6 +2886,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // scr_dyn_inherited_read (scr_dyn_invoke.c), so a program that reaches the
   // object model through a JavaScript-only fact links that unit too.
   out.dynInvoke = features.dynInvoke || jsObjectModelFact(features);
+  if (features.ints) out.ints = true;
   // Native util parsing and comparison select scr_util.c and
   // scr_util_compare.c; the archive must carry both or the embedder's link
   // fails on scr_util_is_deep_strict_equal.
@@ -2901,6 +2902,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   if (features.recordSourceGet) out.recordSourceGet = true;
   if (features.tracebacks) out.tracebacks = true;
   if (features.floatDigits) out.floatDigits = true;
+  if (features.processFeatures) out.processFeatures = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;
   if (features.dynTier) out.dynTier = true;
@@ -3013,6 +3015,7 @@ async function compileLibraryNative(
   archiveOptions.bigintBytes = features.bigintBytes;
   archiveOptions.dynInvoke = features.dynInvoke;
   if (features.recordSourceGet === true) archiveOptions.recordSourceGet = true;
+  if (features.processFeatures === true) archiveOptions.processFeatures = true;
   if (features.arrJoinStr === true) archiveOptions.arrJoinStr = true;
   if (features.dynBuffer === true) archiveOptions.dynBuffer = true;
   if (features.dynTier === true) archiveOptions.dynTier = true;

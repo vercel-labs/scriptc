@@ -393,6 +393,12 @@ ScrDyn *scr_perf_entry_detail(double i);
 double scr_perf_resource_mark(ScrDyn *args);
 void scr_perf_resource_clear(ScrDyn *args);
 void scr_perf_resource_buffer_size(ScrDyn *args);
+/* performance.addEventListener(type, listener[, options]) (MAY THROW, the
+ * EventTarget argument checks) and the onresourcetimingbufferfull handler
+ * attribute's assignment: both land in performance's EventTarget, which
+ * dispatches 'resourcetimingbufferfull' when the resource buffer is full. */
+void scr_perf_add_listener(ScrDyn *args);
+void scr_perf_on_handler_set(ScrDyn *value);
 double scr_perf_entry_resource_num(double i, double which);
 double scr_perf_entry_resource_has(double i, double which);
 ScrStr *scr_perf_entry_resource_str(double i, double which);
@@ -795,13 +801,6 @@ typedef struct ScrFileHandle ScrFileHandle;
 typedef struct ScrPromise ScrPromise; /* full section further down */
 
 ScrStats *scr_fs_stat(ScrStr *path);  /* +1, or throws */
-/* new fs.Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks,
- * atimeMs, mtimeMs, ctimeMs, birthtimeMs): +1. The values are kept exactly as
- * given, and the first construction reports Node's DEP0180. */
-ScrStats *scr_fs_stats_built(double dev, double mode, double nlink, double uid, double gid,
-                             double rdev, double blksize, double ino, double size, double blocks,
-                             double atime_ms, double mtime_ms, double ctime_ms,
-                             double birthtime_ms);
 ScrStats *scr_fs_lstat(ScrStr *path); /* +1, or throws; NO follow (lstat) */
 /* { throwIfNoEntry }: +1, or throws; with false, NULL when the entry is
  * missing (ENOENT/ENOTDIR) */

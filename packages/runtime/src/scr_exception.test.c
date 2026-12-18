@@ -251,6 +251,62 @@ static void positioned_named_frames_keep_their_position(void) {
   scr_stack_leave(&module);
 }
 
+/* Positions are written digit by digit: one-digit, multi-digit and the
+ * widest unsigned values print in full, and a line longer than any fixed
+ * buffer keeps its name and file whole. */
+static void positioned_frames_print_every_digit(void) {
+  static const char long_name[] =
+      "aVeryLongFunctionNameThatKeepsGoingWellPastAnyShortFixedBufferAFormatterMightUse";
+  ScrStackFrame outer;
+  ScrStackFrame inner;
+  scr_stack_enter_named(&outer, NULL, "src/main.tsx");
+  scr_stack_enter_named(&inner, long_name, "src/components/button.tsx");
+  inner.line = 4294967295u;
+  inner.column = 1234567890u;
+  outer.line = 9;
+  outer.column = 10;
+  ScrStr *stack = scr_stack_capture();
+  const char *expected =
+      "\n    at aVeryLongFunctionNameThatKeepsGoingWellPastAnyShortFixedBufferAFormatterMightUse "
+      "(src/components/button.tsx:4294967295:1234567890)\n    at src/main.tsx:9:10";
+  assert(stack != NULL);
+  assert(stack->len == strlen(expected) && memcmp(stack->data, expected, stack->len) == 0);
+  assert(stack->data[stack->len] == '\0');
+  scr_str_release(stack);
+  scr_stack_leave(&inner);
+  scr_stack_leave(&outer);
+}
+
+/* Column 0 prints as 0, and a frame without a script prints what glibc's %s
+ * printed for NULL: "(null)" in a positioned line, nothing in a named one. */
+static void frames_without_a_script_or_column(void) {
+  ScrStackFrame module;
+  ScrStackFrame positioned;
+  ScrStackFrame named;
+  ScrStackFrame bare;
+  scr_stack_enter_named(&module, NULL, "main.ts");
+  scr_stack_enter_named(&positioned, "load", "main.ts");
+  scr_stack_enter_named(&named, "run", "main.ts");
+  scr_stack_enter_named(&bare, NULL, "main.ts");
+  module.line = 3;
+  module.column = 0;
+  positioned.script = NULL;
+  positioned.line = 7;
+  positioned.column = 2;
+  named.script = NULL;
+  bare.script = NULL;
+  ScrStr *stack = scr_stack_capture();
+  const char *expected = "\n    at \n    at run ()\n    at load ((null):7:2)\n    at main.ts:3:0";
+  assert(stack != NULL);
+  assert(stack->len == strlen(expected) && memcmp(stack->data, expected, stack->len) == 0);
+  assert(stack->data[stack->len] == '\0');
+  scr_str_release(stack);
+  scr_stack_leave(&bare);
+  scr_stack_leave(&named);
+  scr_stack_leave(&positioned);
+  scr_stack_leave(&module);
+}
+
 int main(void) {
   scr_init();
   scr_lib_init(0, NULL);
@@ -262,6 +318,8 @@ int main(void) {
   console_trace_refuses_a_formatter();
   named_frames_format_like_their_line();
   positioned_named_frames_keep_their_position();
+  positioned_frames_print_every_digit();
+  frames_without_a_script_or_column();
   assert(!scr_exc_pending());
   puts("Error.prepareStackTrace formatters are refused at every stack format point");
 }

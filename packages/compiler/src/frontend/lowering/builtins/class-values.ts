@@ -17,7 +17,8 @@ import { RUNTIME_ERROR_CLASSES } from "../../../ir/ir.js";
 export type BuiltinClassRef =
   | { kind: "error" | "emitter" | "stream"; info: ClassInfo; name: string }
   | { kind: "zlib"; mode: number; name: string }
-  | { kind: "collection"; which: "Map" | "Set"; name: string };
+  | { kind: "collection"; which: "Map" | "Set"; name: string }
+  | { kind: "fsStream"; readable: boolean; name: string };
 
 /** The builtin class `expr` names: a direct spelling (`EventEmitter`,
  * `stream.Readable`, `zlib.Gzip`, `Map`, `globalThis.TypeError`) or a
@@ -50,7 +51,37 @@ export function builtinClassRefOf(lowerer: Lowerer, expr: ts.Expression): Builti
   if (stream) return { kind: "stream", info: stream, name: runtimeClassName(stream) };
   const mode = zlibStreamModeOf(lowerer, symbol);
   if (mode !== null) return { kind: "zlib", mode, name: zlibClassName(mode) };
+  const fsStream = fsStreamClassNameOf(lowerer, symbol);
+  if (fsStream !== null)
+    return { kind: "fsStream", readable: fsStream === "ReadStream", name: fsStream };
   return null;
+}
+
+/* `ReadStream` or `WriteStream` when `symbol` is node:fs's class of that
+ * name, in the shipped fallback declarations or @types/node's. */
+function fsStreamClassNameOf(
+  lowerer: Lowerer,
+  symbol: ts.Symbol,
+): "ReadStream" | "WriteStream" | null {
+  const name = ts.symbolName(symbol);
+  if (name !== "ReadStream" && name !== "WriteStream") return null;
+  const declared = symbol.declarations.some(
+    (d) =>
+      ts.isClassDeclaration(d) &&
+      lowerer.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+      isDeclaredInFsModule(d),
+  );
+  return declared ? name : null;
+}
+
+/* Whether `d` sits inside `declare module "fs"` or `declare module
+ * "node:fs"`. */
+function isDeclaredInFsModule(d: ts.Node): boolean {
+  for (let node: ts.Node | undefined = d.parent; node; node = node.parent) {
+    if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name))
+      return node.name.text === "fs" || node.name.text === "node:fs";
+  }
+  return false;
 }
 
 /** The builtin class a `const` binding names (`const E = EventEmitter`,
@@ -129,7 +160,8 @@ export function registerBuiltinClassAlias(
  * null. */
 export function runtimeClassValueOf(lowerer: Lowerer, expr: ts.Expression): ClassInfo | null {
   const ref = builtinClassRefOf(lowerer, expr);
-  if (ref === null || ref.kind === "zlib" || ref.kind === "collection") return null;
+  if (ref === null || ref.kind === "zlib" || ref.kind === "collection" || ref.kind === "fsStream")
+    return null;
   return ref.info.valueCtorParams !== undefined ? ref.info : null;
 }
 
@@ -157,6 +189,9 @@ export function runtimeClassValueOfType(lowerer: Lowerer, type: ts.Type): string
   const symbol = type.getSymbol();
   if (!symbol || !lowerer.isStdlibSymbol(symbol)) return null;
   let info = lowerer.builtinEmitterInfoOf(symbol) ?? lowerer.builtinStreamInfoOf(symbol);
+  if (!info && ts.symbolName(symbol) === "AssertionError") {
+    info = lowerer.classes.get("%AssertionError") ?? null;
+  }
   if (!info && ts.symbolName(symbol).endsWith("Constructor")) {
     for (const [irName, rec] of RUNTIME_ERROR_CLASSES) {
       if (`${rec.lib}Constructor` === ts.symbolName(symbol))
@@ -183,6 +218,7 @@ function commonRuntimeAncestor(infos: ClassInfo[]): ClassInfo | null {
 export function sameBuiltinClass(a: BuiltinClassRef, b: BuiltinClassRef): boolean {
   if (a.kind === "zlib") return b.kind === "zlib" && a.mode === b.mode;
   if (a.kind === "collection") return b.kind === "collection" && a.which === b.which;
+  if (a.kind === "fsStream") return b.kind === "fsStream" && a.readable === b.readable;
   return b.kind === a.kind && b.info === a.info;
 }
 

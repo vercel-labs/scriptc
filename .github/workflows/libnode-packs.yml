@@ -80,7 +80,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # A cold Linux build is ~30 minutes on 8 cores; the 3- and 4-core macOS
     # runners are expected to take well over an hour. A cache hit is minutes.
-    timeout-minutes: 240
+    # A cold V8 build on the Intel macOS runner has reached four hours.
+    timeout-minutes: ${{ matrix.platform == 'darwin-x64' && 300 || 240 }}
     env:
       SCRIPTC_LIBNODE_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
@@ -129,7 +130,13 @@ jobs:
           CXX: clang++
           SCRIPTC_LIBNODE_CACHE: ${{ github.workspace }}/.libnode-cache
         run: |
-          brew install ninja zstd
+          # The Intel macOS runner has no bottles, and brew install would
+          # upgrade an outdated zstd with a cmake built from source (39
+          # minutes) before Node starts building.
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1
+          for formula in ninja zstd; do
+            brew list --versions "$formula" >/dev/null 2>&1 || brew install "$formula"
+          done
           node packages/libnode-${{ matrix.platform }}/scripts/build.mjs --compress
           node packages/libnode-common/scripts/verify.mjs packages/libnode-${{ matrix.platform }}
 

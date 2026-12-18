@@ -218,8 +218,11 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.platforms) }}
     runs-on: ${{ matrix.runner }}
     # The Intel macOS helper and pack take the longest: the static LLVM and
-    # lld build alone approaches an hour and a half there.
-    timeout-minutes: ${{ matrix.platform == 'darwin-x64' && 180 || 90 }}
+    # lld build alone reaches two and a half hours there, and the runtime
+    # pack adds about twenty minutes. A run that reaches this limit is
+    # cancelled mid-build, and its native package job then finds no
+    # packs-darwin-x64 artifact.
+    timeout-minutes: ${{ matrix.platform == 'darwin-x64' && 240 || 90 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

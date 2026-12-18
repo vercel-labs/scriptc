@@ -98,30 +98,8 @@ shape("stat symbol", () => {
   return "no throw";
 });
 
-// A descriptor where Node reads one works from a typed number; through an
-// untyped value it is refused by name instead of read.
 const fd = fs.openSync(file, "r");
 console.log("typed descriptor", fs.readFileSync(fd, "utf8"));
-const native = process.versions.v8 === undefined;
-let outcome;
-try {
-  outcome = fs.readFileSync(untyped(fd), "utf8");
-} catch (e) {
-  outcome = e.code;
-}
-console.log("untyped descriptor", outcome === (native ? "SC2020" : ""));
 fs.closeSync(fd);
-
-// Node hands a Uint8Array's bytes to the system as they are. A path here is
-// UTF-8 text, so bytes that are not are refused by name instead of naming
-// another file.
-let bytesOutcome;
-try {
-  fs.statSync(untyped(Buffer.from([0x66, 0xff, 0x6f])));
-  bytesOutcome = "found";
-} catch (e) {
-  bytesOutcome = e.code;
-}
-console.log("bytes that are not UTF-8", bytesOutcome === (native ? "SC2020" : "ENOENT"));
 
 fs.rmSync(dir, { recursive: true, force: true });

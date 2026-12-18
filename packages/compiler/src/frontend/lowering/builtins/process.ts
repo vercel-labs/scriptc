@@ -72,6 +72,7 @@ import { refuseCallbackThis } from "../callback-arg.js";
 const DISPATCHED_PROCESS_EVENTS: ReadonlySet<string> = new Set([
   "uncaughtException",
   "uncaughtExceptionMonitor",
+  "worker",
 ]);
 
 /** The process events whose emit a checked-dynamic dispatch cannot reproduce
@@ -2189,45 +2190,6 @@ export function processFunctionMemberValue(
   return null;
 }
 
-/** process.features: Node's own keys in Node's order (lib/internal/
- * bootstrap/node.js), each with the value that is true of a compiled
- * binary. Where a flag describes a capability the program can use, the
- * value is whether scriptc implements it; where it describes Node's own
- * build, it says what is linked here. The runtime's process.features
- * object (scr_process_features) holds the same table.
- *
- * - inspector: no V8 inspector is linked (Node reports false too when it is
- *   built without one).
- * - debug: not a debug build of Node.
- * - uv: no libuv is linked; process.versions.uv is absent for the same
- *   reason.
- * - ipv6: the net unit binds and connects over IPv6.
- * - tls, tls_alpn, tls_sni: the tls module, ALPNProtocols and servername
- *   are implemented.
- * - tls_ocsp: requestOCSP has no implementation (a runtime fence), so a
- *   program must not be told to wait for an 'OCSPResponse'.
- * - openssl_is_boringssl: the TLS library is not BoringSSL.
- * - cached_builtins: there are no JavaScript builtins to code-cache.
- * - require_module: require() of an ES module compiles and runs.
- * - quic: no QUIC implementation.
- * - typescript: the binary cannot load TypeScript source at run time;
- *   Node's "strip" would tell a loader that import() of a .ts path works. */
-export const PROCESS_FEATURES: readonly (readonly [name: string, value: boolean])[] = [
-  ["inspector", false],
-  ["debug", false],
-  ["uv", false],
-  ["ipv6", true],
-  ["tls_alpn", true],
-  ["tls_sni", true],
-  ["tls_ocsp", false],
-  ["tls", true],
-  ["openssl_is_boringssl", false],
-  ["cached_builtins", false],
-  ["require_module", true],
-  ["quic", false],
-  ["typescript", false],
-];
-
 /** The three streams Node exposes both as properties of the process global
  * and as members of the node:process module object (module.exports IS the
  * global process object, so `import { stdin } from "node:process"` binds
@@ -2455,11 +2417,6 @@ export function lowerProcessProperty(
       loc,
     };
   }
-  // process.features.<flag>: Node's own keys answer the compiled binary's
-  // value (PROCESS_FEATURES); any other name reads undefined, as it does
-  // on Node's object. The fold is sound because the runtime's object
-  // (scr_process_features) accepts no write and no new key: a program that
-  // holds the object can never make it disagree with these constants.
   // The capability-probe members that honestly DON'T EXIST in a
   // compiled binary — each reads undefined (their declared types carry
   // the undefined arm), so feature probes take their documented
@@ -2468,12 +2425,6 @@ export function lowerProcessProperty(
   // exception below, answered from the binary's linked ICU).
   if (!expr.questionDotToken && ts.isPropertyAccessExpression(expr.expression)) {
     const container = lowerer.stdlibGlobalMember(expr.expression, "process");
-    if (container === "features") {
-      const loc = locOf(expr);
-      const flag = PROCESS_FEATURES.find(([name]) => name === expr.name.text);
-      if (flag === undefined) return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
-      return boolLit(flag[1], loc);
-    }
     if (
       container === "config" &&
       (expr.name.text === "variables" || expr.name.text === "target_defaults")
@@ -3791,6 +3742,30 @@ export function lowerProcessMethodCall(
         kind: "libCall",
         fn: event === "message" ? "process.onMessage" : "process.onDisconnect",
         args: [callback, boolLit(member === "once", loc)],
+        type: VOID,
+        loc,
+      };
+    }
+    if (event === "worker") {
+      if (isPrepend) {
+        lowerer.noLowering(
+          'process.prependListener("worker", ...)',
+          call,
+          "prependListener is supported for signals, 'exit', and 'uncaughtException' (register 'worker' with on/once)",
+        );
+      }
+      if (!resultIsDiscarded(call)) {
+        lowerer.unsupported(
+          "SC1090",
+          call,
+          "chaining process worker listener registration (the result is void here — register each listener as its own statement)",
+        );
+      }
+      const cb = lowerDiagnosticsSubscriber(lowerer, call.arguments.nodes[1]!);
+      return {
+        kind: "libCall",
+        fn: isOff ? "process.offWorker" : "process.onWorker",
+        args: isOff ? [cb] : [cb, boolLit(member === "once", loc)],
         type: VOID,
         loc,
       };

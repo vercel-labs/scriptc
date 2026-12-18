@@ -235,7 +235,6 @@ typedef enum {
   X(RUN_SCOPE, 120) /* async_hooks RunScope — AsyncLocalStorage.withScope (scr_async_dyn.c) */ \
   X(SEARCH_PARAMS, 33) /* live WHATWG URLSearchParams */ \
   X(SEGMENTER, 19) /* default Unicode grapheme segmentation */ \
-  X(SEGMENTER_REFUSING, 80) /* word or sentence Segmenter whose segment() throws (scr_grapheme.c) */ \
   X(SEGMENTER_WORD, 97) /* ICU word-granularity Segmenter (scr_intl.c) */ \
   X(SEGMENTS, 20) /* iterable immutable segmentation result */ \
   X(SEGMENTS_WORD, 98) /* its word segmentation result (scr_intl.c) */ \
@@ -307,6 +306,7 @@ typedef enum {
 /* Values below the largest pinned one that no tag holds, each with the
  * reason. Never reuse one without removing it here. */
 #define SCR_DYNH_UNASSIGNED(Z) \
+  Z(80) /* the retired segmenter that carried a sentence refusal (scr_grapheme.c) */ \
 
 /* One member per pinned tag, sized value + 1, so its size is the largest
  * pinned value + 1: the new tags are numbered from there. Never instantiated. */
@@ -2960,6 +2960,7 @@ typedef struct ScrDynHandleMethod {
   bool rejects;
   const char *invalid_this; /* NULL = the class's (ScrDynHandleOps) */
   const char *same_as;      /* NULL = this entry's own function */
+  const char *owner;
 } ScrDynHandleMethod;
 
 /* A member name with the length it has, so a lookup compares by length and
@@ -3264,6 +3265,13 @@ ScrDyn *scr_dyn_handle_class_value(ScrDynHandleTag tag);
 /* The method `name` of the tag's class as the function value a member
  * read answers (+1), or NULL when the class has no such method. */
 ScrDyn *scr_dyn_handle_class_method(ScrDynHandleTag tag, const char *name);
+/* The method `name` of a handle class that this unit defines itself, as the
+ * function value a member read answers (+1): it runs the method on a
+ * receiver of the tag and otherwise throws Node's
+ * "Method <owner>.<name> called on incompatible receiver <value>". One
+ * function per (tag, method), so every instance answers the same value. */
+ScrDyn *scr_dyn_handle_class_brand_method(
+  ScrDynHandleTag tag, const char *owner, const char *name, size_t name_len, double length);
 /* The tag's prototype (+1), created on first use. */
 ScrDyn *scr_dyn_handle_class_prototype(ScrDynHandleTag tag);
 /* Handles of `tag` (another unit's native representation of the same

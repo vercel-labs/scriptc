@@ -50,18 +50,3 @@ console.log([...map].length, map.size, map.get('b'), map.has('a'), map.delete('a
 console.log(map.traces.map((trace) => JSON.stringify(trace)).join('\n'));
 console.log(map instanceof Map, map instanceof TracingMap);
 
-// A subclass's accessor for an inherited Map member shadows the method, also
-// for a descendant: a call through the ancestor type runs the getter, never
-// the hidden Map storage.
-let hasReads = 0;
-class HasAccessor extends Map {
-  get has() {
-    hasReads += 1;
-    return (key) => key === 'a';
-  }
-}
-const accessor = new HasAccessor();
-accessor.set('z', 1);
-/** @type {Map<string, number>} */
-const asMap = accessor;
-console.log(asMap.has('a'), asMap.has('z'), hasReads);

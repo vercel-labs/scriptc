@@ -360,11 +360,18 @@ function removeListenerHelper(lowerer: Lowerer, loc: SrcLoc): string {
       body: [
         { kind: "varDecl", localId: "arr", init: callHelper(arrayHelper, [sig], DYN, loc), loc },
         { kind: "varDecl", localId: "n", init: arrLen(arr(), loc), loc },
-        { kind: "varDecl", localId: "i", init: num(0, loc), loc },
+        // Node removes the MOST RECENTLY added matching listener, so the scan
+        // runs from the end of the shadow.
+        {
+          kind: "varDecl",
+          localId: "i",
+          init: { kind: "bin", op: "-", left: n(), right: num(1, loc), type: F64, loc },
+          loc,
+        },
         { kind: "varDecl", localId: "found", init: num(-1, loc), loc },
         {
           kind: "while",
-          cond: { kind: "bin", op: "<", left: i(), right: n(), type: BOOL, loc },
+          cond: { kind: "bin", op: ">=", left: i(), right: num(0, loc), type: BOOL, loc },
           body: [
             {
               kind: "if",
@@ -378,13 +385,13 @@ function removeListenerHelper(lowerer: Lowerer, loc: SrcLoc): string {
               },
               then: [
                 { kind: "assign", localId: "found", value: i(), loc },
-                { kind: "assign", localId: "i", value: n(), loc },
+                { kind: "assign", localId: "i", value: num(-1, loc), loc },
               ],
               else_: [
                 {
                   kind: "assign",
                   localId: "i",
-                  value: { kind: "bin", op: "+", left: i(), right: num(1, loc), type: F64, loc },
+                  value: { kind: "bin", op: "-", left: i(), right: num(1, loc), type: F64, loc },
                   loc,
                 },
               ],

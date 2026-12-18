@@ -3722,6 +3722,15 @@ int scr_promise_payload_kind(const ScrPromise *p) { return (int)p->payload_kind;
 bool scr_promise_is_rejected(const ScrPromise *p) { return p->state == SCR_PROM_REJECTED; }
 bool scr_promise_is_pending(const ScrPromise *p) { return p->state == SCR_PROM_PENDING; }
 bool scr_promise_payload_is_dyn(const ScrPromise *p) { return p->retain_fn == scr_dyn_retain_v; }
+
+/* Weak fallback for the gated dyn-promise unit (scr_async_dyn.c): always-linked
+ * callers such as fs.cp's promise filter resolve with a checked-dynamic value,
+ * and the unit's strong definition takes over whenever a program links it. */
+__attribute__((weak)) void scr_dyn_promise_resolve_with(ScrPromise *target, ScrDyn *value) {
+  scr_promise_fulfill_ref(target, scr_dyn_retain(value), scr_dyn_retain_v, scr_dyn_release_v,
+                          scr_dyn_trace_v);
+}
+
 double scr_promise_payload_num(const ScrPromise *p) { return p->f64; }
 bool scr_promise_payload_flag(const ScrPromise *p) { return p->b; }
 bool scr_promise_await_settled(ScrPromise *p) { return scr_await_settled(p); }
@@ -10958,11 +10967,10 @@ void scr_loop_host_runtime_shutdown(void) {
 #else
   scr_fs_renames_shutdown();
 #endif
-#else
-  /* No workers: callback-style operations were queued for the loop thread,
-   * and their closures belong to the session that queued them. */
-  scr_fs_rename_drop_queues();
 #endif
+  /* WASI runs callback-style operations on the loop thread, so it keeps no
+   * work queue to drop: scr_loop_context_shutdown drops the completions the
+   * session queued. */
   scr_loop_context_shutdown();
   /* Reopen a fresh instance on the same thread: the termination sentinel a
    * shutdown installs would otherwise make the next session's first await

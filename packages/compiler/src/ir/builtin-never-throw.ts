@@ -25,6 +25,7 @@ import { globalNeverThrow } from "./builtin-never-throw/global.js";
 import { httpNeverThrow } from "./builtin-never-throw/http.js";
 import { http2NeverThrow } from "./builtin-never-throw/http2.js";
 import { inspNeverThrow } from "./builtin-never-throw/insp.js";
+import { intNeverThrow } from "./builtin-never-throw/int.js";
 import { jsNeverThrow } from "./builtin-never-throw/js.js";
 import { numNeverThrow } from "./builtin-never-throw/num.js";
 import { mkdtempResultNeverThrow } from "./builtin-never-throw/mkdtempResult.js";
@@ -99,6 +100,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...httpNeverThrow,
   ...http2NeverThrow,
   ...inspNeverThrow,
+  ...intNeverThrow,
   ...jsNeverThrow,
   ...numNeverThrow,
   ...mkdtempResultNeverThrow,

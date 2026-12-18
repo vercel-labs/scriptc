@@ -1160,6 +1160,90 @@ static void test_object_accessor_reads(void) {
   option_getter_this = NULL;
 }
 
+/* Whether the pending exception's text is `want`; consumes it. */
+static bool take_exception_text(const char *want) {
+  if (!scr_exc_pending()) return false;
+  ScrCaught *caught = scr_exc_take();
+  ScrStr *text = scr_caught_to_string(caught);
+  bool same = str_is(text, want);
+  scr_str_release(text);
+  scr_caught_release(caught);
+  return same;
+}
+
+static ScrDyn *define_key(ScrDyn *target, const char *key, ScrDyn *descriptor) {
+  ScrStr *name = S(key);
+  ScrDyn *k = scr_dyn_new_str(name);
+  ScrDyn *result = scr_dyn_define_property(target, k, descriptor);
+  scr_dyn_release(k);
+  scr_str_release(name);
+  return result;
+}
+
+/* A layout-mode descriptor's fields come from one pass over its layout:
+ * keys of a field's length that are not the field are no field, and the
+ * accessor checks keep their order and messages. */
+static void test_define_property_layout_descriptor(void) {
+  int calls = option_getter_calls;
+  ScrDyn *target = scr_dyn_new_obj();
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "enumerabl_", 10, scr_dyn_new_bool(true));
+  scr_dyn_obj_set(descriptor, "got", 3, scr_dyn_new_num(1));
+  scr_dyn_obj_set(descriptor, "sat", 3, scr_dyn_new_num(2));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_new_num(42));
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(false));
+  check(descriptor->v.obj.layout != NULL, "a fresh descriptor object is in layout mode");
+  scr_dyn_release(define_key(target, "answer", descriptor));
+  scr_dyn_release(descriptor);
+  const ScrDynEntry *answer = entry_of(target, "answer");
+  check(!scr_exc_pending() && answer && !answer->accessor && answer->value->kind == SCR_DYN_NUM &&
+            answer->value->v.num == 42 && !answer->writable && !answer->enumerable &&
+            answer->configurable,
+        "a layout descriptor defines its present fields only");
+
+  ScrDyn *getter =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), option_getter_call, 0, "native:test", "get");
+  descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "set", 3, scr_dyn_retain(getter));
+  scr_dyn_obj_set(descriptor, "get", 3, scr_dyn_retain(getter));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(true));
+  scr_dyn_release(define_key(target, "computed", descriptor));
+  scr_dyn_release(descriptor);
+  const ScrDynEntry *computed = entry_of(target, "computed");
+  check(!scr_exc_pending() && computed && computed->accessor && computed->getter == getter &&
+            computed->setter == getter && computed->enumerable && !computed->configurable,
+        "a layout descriptor defines an accessor");
+
+  descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "set", 3, scr_dyn_new_num(1));
+  scr_dyn_obj_set(descriptor, "get", 3, scr_dyn_new_num(2));
+  check(define_key(target, "bad", descriptor) == NULL &&
+            take_exception_text("TypeError: Getter must be a function"),
+        "a layout descriptor checks get before set");
+  scr_dyn_release(descriptor);
+
+  descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "set", 3, scr_dyn_new_num(1));
+  check(define_key(target, "bad", descriptor) == NULL &&
+            take_exception_text("TypeError: Setter must be a function"),
+        "a layout descriptor checks set");
+  scr_dyn_release(descriptor);
+
+  descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "get", 3, scr_dyn_retain(getter));
+  scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_new_num(1));
+  check(define_key(target, "bad", descriptor) == NULL &&
+            take_exception_text("TypeError: Invalid property descriptor. Cannot both specify "
+                                "accessors and a value or writable attribute"),
+        "a layout descriptor rejects accessors with a value");
+  scr_dyn_release(descriptor);
+  check(entry_of(target, "bad") == NULL, "a rejected descriptor defines nothing");
+  check(option_getter_calls == calls, "reading accessor fields runs no getter");
+  scr_dyn_release(getter);
+  scr_dyn_release(target);
+}
+
 int main(void) {
   test_class_values();
   scr_init();
@@ -1168,6 +1252,7 @@ int main(void) {
   test_copy_property_descriptors_except();
   test_class_view_accessors();
   test_object_accessor_reads();
+  test_define_property_layout_descriptor();
   test_class_test_walk();
 
   /* ── primitives ─────────────────────────────────────────────────── */

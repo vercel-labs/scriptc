@@ -3,17 +3,23 @@
 // throws throws, before the prototype's member is answered.
 
 let effects = 0;
-function moduleView(): NodeModule {
+function view(): ScriptcModule {
   effects += 1;
   return module;
 }
-console.log(typeof moduleView().load, typeof moduleView()._compile, effects);
 
-function throwing(): NodeModule {
+const first = view().require;
+console.log(typeof first, effects);
+
+const second = view().require;
+console.log(typeof second, effects);
+
+function throwing(): ScriptcModule {
   throw new Error("boom");
 }
 try {
-  console.log(typeof throwing().require);
+  const unreachable = throwing().require;
+  console.log(typeof unreachable, effects);
 } catch (error) {
   console.log((error as Error).message, effects);
 }

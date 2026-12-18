@@ -3,8 +3,8 @@
 // value as a module view first, so a plain object answers its own members
 // and an absent one answers undefined.
 
-const parsed = JSON.parse('{"filename":"a.js","load":7}') as NodeModule;
-console.log(parsed.filename, parsed.load, parsed.id);
+const parsed = JSON.parse('{"filename":"a.js"}') as ScriptcModule;
+console.log(parsed.filename, parsed.id);
 
-const missing = JSON.parse("{}") as NodeModule;
-console.log(missing.filename, missing.load, missing._compile);
+const missing = JSON.parse("{}") as ScriptcModule;
+console.log(missing.filename, typeof missing.require);

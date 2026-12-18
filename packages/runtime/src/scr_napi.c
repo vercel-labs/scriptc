@@ -2583,6 +2583,9 @@ typedef struct napi_threadsafe_function__ {
   size_t max_queue_size;
   size_t queue_len;
   size_t thread_count;
+  /* Calls inside napi_call_threadsafe_function right now. The function is
+   * freed only when this is zero and every acquired producer has released. */
+  size_t in_flight;
   bool reffed;
   bool closing;
   bool aborted;
@@ -2841,9 +2844,11 @@ static bool scr_napi_loop_dispatch(void) {
       (void)scr_loop_drain_checkpoint();
       return true;
     }
-    bool done = t->closing && (t->aborted || t->queue_len == 0);
+    /* An aborted function discards what it queued at once: no callback runs
+     * after the abort, and the producers that still hold it only release. */
+    bool done = t->closing && t->queue_len == 0 && t->thread_count == 0 && t->in_flight == 0;
     size_t dropped = 0;
-    if (done && t->aborted) {
+    if (t->aborted) {
       while (t->q_head != NULL) {
         ScrNapiTsfnItem *it = t->q_head;
         t->q_head = it->next;
@@ -3183,6 +3188,15 @@ napi_get_threadsafe_function_context(napi_threadsafe_function func, void **resul
   return napi_ok;
 }
 
+/* Drops one in-flight call and answers whether the loop must look at the
+ * function now: nothing holds it any more, so the dispatcher may free it.
+ * The caller holds the function's lock and takes the loop reference before
+ * it unlocks. */
+static bool scr_napi_tsfn_call_done(ScrNapiTsfn *func) {
+  if (func->in_flight > 0) func->in_flight--;
+  return func->closing && func->thread_count == 0 && func->in_flight == 0;
+}
+
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
     napi_threadsafe_function func, void *data, napi_threadsafe_function_call_mode is_blocking) {
   if (func == NULL) return napi_invalid_arg;
@@ -3191,15 +3205,13 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
 #else
   (void)pthread_mutex_lock(&func->mu);
 #endif
+  func->in_flight++;
+  napi_status status = napi_ok;
   while (!func->closing && !func->aborted && func->max_queue_size > 0 &&
          func->queue_len >= func->max_queue_size) {
     if (is_blocking == napi_tsfn_nonblocking) {
-#if defined(_WIN32)
-      LeaveCriticalSection(&func->mu);
-#else
-      (void)pthread_mutex_unlock(&func->mu);
-#endif
-      return napi_queue_full;
+      status = napi_queue_full;
+      break;
     }
 #if defined(_WIN32)
     SleepConditionVariableCS(&func->cv, &func->mu, INFINITE);
@@ -3207,32 +3219,27 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
     (void)pthread_cond_wait(&func->cv, &func->mu);
 #endif
   }
-  if (func->closing || func->aborted) {
-#if defined(_WIN32)
-    LeaveCriticalSection(&func->mu);
-#else
-    (void)pthread_mutex_unlock(&func->mu);
-#endif
-    return napi_closing;
+  if (status == napi_ok && (func->closing || func->aborted)) status = napi_closing;
+  ScrNapiTsfnItem *it = NULL;
+  if (status == napi_ok) {
+    it = (ScrNapiTsfnItem *)malloc(sizeof *it);
+    if (it == NULL) status = napi_generic_failure;
   }
-  ScrNapiTsfnItem *it = (ScrNapiTsfnItem *)malloc(sizeof *it);
-  if (it == NULL) {
-#if defined(_WIN32)
-    LeaveCriticalSection(&func->mu);
-#else
-    (void)pthread_mutex_unlock(&func->mu);
-#endif
-    return napi_generic_failure;
+  bool queued = false;
+  if (it != NULL) {
+    it->data = data;
+    it->next = NULL;
+    if (func->q_tail != NULL) func->q_tail->next = it;
+    else func->q_head = it;
+    func->q_tail = it;
+    func->queue_len++;
+    queued = true;
   }
-  it->data = data;
-  it->next = NULL;
-  if (func->q_tail != NULL) func->q_tail->next = it;
-  else func->q_head = it;
-  func->q_tail = it;
-  func->queue_len++;
-  /* Same window as the release path: hold the function's lock until the loop
-   * reference is taken, then hand the wake to the retained state. */
-  ScrNapiLoopState *st = scr_napi_loop_retain(func->loop) ? func->loop : NULL;
+  /* Both the wake and the loop reference happen while the function is still
+   * locked: the dispatcher frees it the moment it sees nothing holding it. */
+  bool finished = scr_napi_tsfn_call_done(func);
+  ScrNapiLoopState *st =
+      (queued || finished) && scr_napi_loop_retain(func->loop) ? func->loop : NULL;
 #if defined(_WIN32)
   LeaveCriticalSection(&func->mu);
 #else
@@ -3240,12 +3247,12 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
 #endif
   if (st != NULL) {
     scr_napi_loop_lock(st);
-    st->pending_tsfn_items++;
+    if (queued) st->pending_tsfn_items++;
     scr_napi_loop_wake(st);
     scr_napi_loop_unlock(st);
     scr_napi_loop_unref(st);
   }
-  return napi_ok;
+  return status;
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL
@@ -3287,15 +3294,14 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_release_threadsafe_function(
     return napi_closing;
   }
   func->thread_count--;
-  bool wake = false;
   if (mode == napi_tsfn_abort) {
     func->aborted = true;
     func->closing = true;
-    wake = true;
-  } else if (func->thread_count == 0) {
-    func->closing = true;
-    wake = true;
   }
+  /* A function an abort closed stays allocated until every producer that
+   * acquired it releases: only then does the dispatcher free it. */
+  if (func->thread_count == 0) func->closing = true;
+  bool wake = func->closing;
   ScrNapiLoopState *st = NULL;
   /* Taken while the function is still locked: the dispatcher frees it the
    * moment it sees the function closing. */

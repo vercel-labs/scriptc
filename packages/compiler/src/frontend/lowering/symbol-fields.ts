@@ -5,6 +5,7 @@ import {
   isCjsExportTableLiteral,
   isModuleExportsAccess,
 } from "../program.js";
+import { cycleEarlyBindings } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
 import { positionTag } from "./structural-positions.js";
 import { STRING, SYMBOL_T, type IrExpr, type IrType, type SrcLoc } from "../../ir/ir.js";
@@ -285,8 +286,11 @@ function staticTableSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymb
   // cannot see it through a registry string.
   const classSym =
     decl.name !== undefined ? (lowerer.checker.getSymbolAtLocation(decl.name) ?? null) : null;
-  if (classSym !== null && !lowerer.registeredClassSymbols.has(call.description))
-    lowerer.registeredClassSymbols.set(call.description, classSym);
+  if (classSym !== null) {
+    if (classBindingReadEarly(lowerer, classSym)) return null;
+    if (!lowerer.registeredClassSymbols.has(call.description))
+      lowerer.registeredClassSymbols.set(call.description, classSym);
+  }
   return {
     identity: `registered:${call.description}`,
     fieldName: `${FIELD_PREFIX}Symbol(${call.description})`,
@@ -455,6 +459,22 @@ function tableFacts(lowerer: Lowerer): StaticTableFacts {
   }
   staticTableFacts.set(lowerer, facts);
   return facts;
+}
+
+/** Whether the class binding can be read before its declaration runs. A fold
+ * replaces that read, so the TDZ check the lowering places on it -- a module
+ * global, or a class init flag where there is no global -- would never run.
+ * The fold is refused instead, and the computed key keeps its own refusal:
+ * a build-time diagnostic is the honest answer, a silently dropped check is
+ * not. */
+function classBindingReadEarly(lowerer: Lowerer, symbol: ts.Symbol): boolean {
+  const bindings = cycleEarlyBindings(
+    lowerer.program,
+    lowerer.entry,
+    lowerer.moduleOrder,
+    lowerer.forkTargets.length === 0 && lowerer.workerTargets.length === 0,
+  );
+  return bindings.some((binding) => binding.symbol === symbol && binding.kind === "class");
 }
 
 /** Whole-program census results by static-table property symbol: the table

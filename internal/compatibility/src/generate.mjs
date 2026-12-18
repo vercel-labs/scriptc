@@ -1178,6 +1178,9 @@ function publicDetail(tier) {
         ? "The AsyncResource the emitter carries: its asyncId, triggerAsyncId and handle, the manual emitDestroy, and the emit that runs inside its scope."
         : "Construction (the name string, the options object and Node's shorthand) and the emit that runs inside the carried AsyncResource's scope are implemented; the instance is the runtime emitter, so its own class test and subclassing remain refused.";
     }
+    if (source === "compiler-feature:perf_hooks.histogram") {
+      return "The event-loop histogram is disposable: [Symbol.dispose] disables it and answers nothing, so a `using` declaration disables it when the scope ends.";
+    }
     if (source === "compiler-feature:perf_hooks.'resourcetimingbufferfull'")
       return "Fires from the check phase once a resource entry overflows the buffer, to the addEventListener listeners and the onresourcetimingbufferfull attribute, and copies held entries in until the timeline fills; listeners run without `this` or an event target, removeEventListener and dispatchEvent are not lowered, and the drain stops on the first non-growing pass (avoiding Node v24.22.1's infinite spin while also truncating finite mid-drain clears).";
     if (source.startsWith("compiler-feature:http.")) {
@@ -1192,6 +1195,9 @@ function publicDetail(tier) {
       return tier.status === "supported"
         ? "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http2 subset.";
+    }
+    if (source.startsWith("compiler-feature:tty.")) {
+      return "The stdin terminal's mode: setRawMode applies libuv's raw ('raw') and binary-safe I/O ('io') termios states, and rawMode reports the mode the last call left, undefined on a pipe.";
     }
     return "Implemented for the documented scriptc module-loader subset.";
   }

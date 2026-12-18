@@ -2312,3 +2312,70 @@ console.log(xs.length, JSON.stringify(xs));
     rmSync(dir, { recursive: true, force: true });
   }, 300_000);
 });
+
+// A write from island code to the length of a native array truncates or
+// extends it, and the Proxy target util.inspect formats keeps up with it: an
+// array truncated to one element inspects as one element, and an extended one
+// shows the holes a Node array does. That target's own length is an Array's
+// length, which no data property can replace, so the mirror takes a length the
+// way the array does (ArrayProxy's MirrorSet).
+describe.skipIf(skip)("an island write to the length of a native array", () => {
+  test("resizes it as Node resizes an array", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-island-array-length-"));
+    const pkg = join(dir, "node_modules/lengthish");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(
+      join(pkg, "package.json"),
+      `{ "name": "lengthish", "version": "1.0.0", "main": "index.js", "types": "index.d.ts" }\n`,
+    );
+    // An island module (its 'vm' import, R1.1), so the write runs in Node and
+    // what Node prints of the array comes from the Proxy's target.
+    writeFileSync(
+      join(pkg, "index.js"),
+      `"use strict";
+require("node:vm");
+const { inspect } = require("node:util");
+exports.resize = function resize(array, length) {
+  array.length = length;
+  return inspect(array) + " length " + array.length;
+};
+`,
+    );
+    writeFileSync(
+      join(pkg, "index.d.ts"),
+      `export function resize(array: string[], length: number): string;\n`,
+    );
+    writeFileSync(
+      join(dir, "main.ts"),
+      `import { resize } from "lengthish";
+
+const xs = ["a", "b", "c"];
+console.log(resize(xs, 1));
+console.log(xs.length, JSON.stringify(xs));
+const ys = ["a"];
+console.log(resize(ys, 3));
+console.log(ys.length, ys.join(","));
+`,
+    );
+    const result = await compile(join(dir, "main.ts"), {
+      outPath: join(dir, "main"),
+      outDir: dir,
+      sanitize,
+      libnode: pack!,
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    expect(result.islands?.packages).toEqual(["lengthish"]);
+    const expected = [
+      `[ 'a' ] length 1`,
+      `1 ["a"]`,
+      `[ 'a', <2 empty items> ] length 3`,
+      `3 a,,`,
+      ``,
+    ].join("\n");
+    const oracle = await run(process.execPath, [join(dir, "main.ts")]);
+    expect(oracle).toEqual({ stdout: expected, stderr: "", code: 0 });
+    expect(await run(result.binaryPath, [])).toEqual(oracle);
+    rmSync(dir, { recursive: true, force: true });
+  }, 300_000);
+});

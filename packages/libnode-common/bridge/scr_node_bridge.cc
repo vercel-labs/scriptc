@@ -1944,9 +1944,22 @@ bool TrapStringKey(Isolate *isolate, Local<Context> context, Local<Value> key, S
 // array crosses into Node, and updated by the island's own writes.
 // The mirror takes the value as its own element: a setter the target
 // inherits never runs for it (InheritedSet decides those before the write).
+// A length is the exception: an Array's own length is non-configurable, so no
+// data property can replace it (CreateDataProperty leaves the target's as it
+// was), while a write to a Node array's length is the array's own write,
+// truncating or extending. The mirror takes it the way the native array took
+// it, so what util.inspect reads of the target keeps up with a resize from
+// island code.
 void MirrorSet(Local<Context> context, Local<Value> target, Local<Value> key, Local<Value> value) {
-  if (target->IsArray() && key->IsName())
-    target.As<Object>()->CreateDataProperty(context, key.As<v8::Name>(), value).FromMaybe(false);
+  if (!target->IsArray() || !key->IsName()) return;
+  Local<v8::String> length = Utf8(context->GetIsolate(), "length");
+  // Every Array has the own length this reaches, so no setter the target
+  // inherits can run for it.
+  if (key->IsString() && key.As<v8::String>()->StringEquals(length)) {
+    target.As<Object>()->Set(context, length, value).FromMaybe(false);
+    return;
+  }
+  target.As<Object>()->CreateDataProperty(context, key.As<v8::Name>(), value).FromMaybe(false);
 }
 
 Local<Value> ArrayLength(Isolate *isolate, Local<Context> context, uint32_t id);

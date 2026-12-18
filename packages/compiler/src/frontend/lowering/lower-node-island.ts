@@ -1367,9 +1367,20 @@ function unreceivableValue(
   const mapped = lowerer.mapTypeOf(declared);
   // A member with no native representation is refused where it is read.
   if (mapped === null || mapped.kind === "void") return null;
-  // Another view (the marking follows members), or a value that stays
-  // checked-dynamic for a reason of its own.
-  if (mapped.kind === "dyn") return unreceivableMember(lowerer, declared, path, seen, depth + 1);
+  // A shape whose members are read is another view of the island's own
+  // nested object, however its type spells it: a program type, an
+  // intersection (`Inner & { extra?: string }`) and a dictionary the program
+  // reads through a library alias (`byName: Record<string, Inner>`, an inline
+  // `{ level: number }`) all map to the checked value and all answer their
+  // members from that object. The walk follows the members, so a library type
+  // that maps to the checked value for a reason of its own (querystring's
+  // ParsedUrlQuery) is refused at the member that has no counterpart
+  // (`ParsedUrlQuery`'s index value is a `string[]`), not at the type.
+  if (mapped.kind === "dyn") {
+    if (hasMembers(lowerer, declared))
+      return unreceivableMemberEntries(lowerer, declared, path, seen, depth);
+    return { path, type: declared };
+  }
   // Byte views share their memory, and an island function is called through
   // the bridge behind a native closure.
   if (copiedType(lowerer, mapped) || mapped.kind === "func") return null;
@@ -1384,7 +1395,64 @@ function unreceivableValue(
   // A program class instance is the program's own object: an island can
   // only hand back one it was given, which the checked conversion unboxes.
   if (mapped.kind === "object" && programClassInstance(declared)) return null;
+  // A record is another view as well: the island hands its own nested object
+  // for the member, and each field or index value is read in turn (an inline
+  // `{ level: number }` among them). A tuple is a record by layout and an
+  // array at run time, so it keeps the refusal: the island's array has no
+  // native counterpart.
+  if (mapped.kind === "record") {
+    const shape = lowerer.shapes.get(mapped.shapeId);
+    return shape === undefined || shape.tuple
+      ? { path, type: declared }
+      : unreceivableMemberEntries(lowerer, declared, path, seen, depth);
+  }
   return { path, type: declared };
+}
+
+/** The first member of `type`'s own shape, a field or an index value, that
+ * an island value cannot be read into, walking each as another view.
+ * unreceivableMember's walk without its checked-identity gate: a record and a
+ * dictionary the program reads describe data, so their members alone decide,
+ * and a member of a kind that has no counterpart says so at its own path. */
+function unreceivableMemberEntries(
+  lowerer: Lowerer,
+  type: ts.Type,
+  path: string,
+  seen: Set<ts.Type>,
+  depth: number,
+): { path: string; type: ts.Type } | null {
+  if (depth > MAX_VIEW_DEPTH) return null;
+  if (seen.has(type)) return null;
+  seen.add(type);
+  const at = (name: string): string => (path === "" ? name : `${path}.${name}`);
+  for (const property of lowerer.checker.getPropertiesOfType(type)) {
+    const name = ts.symbolName(property);
+    // A symbol-keyed member is read through the object's own descriptor.
+    if (name.startsWith("__@")) continue;
+    const found = unreceivableValue(
+      lowerer,
+      lowerer.checker.getTypeOfSymbol(property),
+      at(name),
+      seen,
+      depth + 1,
+    );
+    if (found !== null) return found;
+  }
+  for (const index of lowerer.checker.getIndexInfosOfType(type)) {
+    const found = unreceivableValue(lowerer, index.type, at("[key]"), seen, depth + 1);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/** Whether `type` declares data the walk can follow: fields or index values.
+ * A library type that maps to the checked value for a reason of its own still
+ * names its members this way, and each of them is read in turn. */
+function hasMembers(lowerer: Lowerer, type: ts.Type): boolean {
+  return (
+    lowerer.checker.getPropertiesOfType(type).length > 0 ||
+    lowerer.checker.getIndexInfosOfType(type).length > 0
+  );
 }
 
 /** An instance of a class the program declares. */

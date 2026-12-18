@@ -4070,6 +4070,15 @@ function parseInspectOptions(
         options.runtime = true;
         continue;
       }
+      if (
+        atRunTime &&
+        ts.isMethodDeclaration(prop) &&
+        ts.isIdentifier(prop.name) &&
+        (prop.name.text === "stylize" || prop.name.text === "sorted")
+      ) {
+        options.runtime = true;
+        continue;
+      }
       lowerer.noLowering(
         `${surface} options in this form`,
         prop,
@@ -4155,21 +4164,16 @@ function parseInspectOptions(
     } else if (key === "sorted") {
       const sortedLiteral =
         value.kind === ts.SyntaxKind.TrueKeyword || value.kind === ts.SyntaxKind.FalseKeyword;
-      if (
-        !sortedLiteral &&
-        atRunTime &&
-        !ts.isArrowFunction(value) &&
-        !ts.isFunctionExpression(value)
-      ) {
+      if (!sortedLiteral) {
+        if (!atRunTime) {
+          lowerer.noLowering(
+            `${surface} with this sorted option`,
+            value,
+            "sorted must be true or false here (a comparison function runs at run time)",
+          );
+        }
         options.runtime = true;
         continue;
-      }
-      if (!sortedLiteral) {
-        lowerer.noLowering(
-          `${surface} with this sorted option`,
-          value,
-          "sorted must be true or false (a comparator function has no lowering)",
-        );
       }
       options.sorted = value.kind === ts.SyntaxKind.TrueKeyword;
     } else if (key === "breakLength") {
@@ -4296,6 +4300,15 @@ function parseInspectOptions(
         // walk, so the option takes the runtime reader.
         options.runtime = true;
       }
+    } else if (key === "stylize") {
+      if (!atRunTime) {
+        lowerer.noLowering(
+          `${surface} with the 'stylize' option`,
+          prop,
+          "the callback runs at run time, where the value renders through its checked-dynamic view",
+        );
+      }
+      options.runtime = true;
     } else if (dir && key === "customInspect") {
       // console.dir's own default; only that value is lowered.
       if (value.kind !== ts.SyntaxKind.FalseKeyword) {
@@ -4309,7 +4322,7 @@ function parseInspectOptions(
       lowerer.noLowering(
         `${surface} with the '${key}' option`,
         prop,
-        `the lowered options are depth (numeric literal or null), colors: false, showHidden (true or false), compact (false or a number), breakLength, maxArrayLength and maxStringLength (a non-negative integer or null), getters (true, false, 'get' or 'set'), numericSeparator (true or false), ${dir ? "sorted (true or false), and customInspect: false" : "and sorted (true or false)"}`,
+        `the lowered options are depth (numeric literal or null), colors: false, showHidden (true or false), compact (false or a number), breakLength, maxArrayLength and maxStringLength (a non-negative integer or null), getters (true, false, 'get' or 'set'), numericSeparator (true or false), stylize (a callback), ${dir ? "sorted (true or false), and customInspect: false" : "and sorted (true or false)"}`,
       );
     }
   }
@@ -4591,8 +4604,8 @@ function lowerRuntimeInspect(
   return {
     kind: "seqExpr",
     stmts,
-    result: { kind: "libCall", fn: "insp.inspect", args: operands, type: STRING, loc },
-    type: STRING,
+    result: { kind: "libCall", fn: "insp.inspectValue", args: operands, type: DYN, loc },
+    type: DYN,
     loc,
   };
 }

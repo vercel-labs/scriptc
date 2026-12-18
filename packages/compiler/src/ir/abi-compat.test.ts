@@ -13,7 +13,7 @@ import { IR_VERSION } from "./serialize.js";
 
 const header = (overrides: Partial<IrAbiHeader> = {}): IrAbiHeader => ({
   irVersion: 17,
-  runtimeAbi: { min: 54 },
+  runtimeAbi: { min: 54, max: 55 },
   capabilities: ["core-static"],
   ...overrides,
 });
@@ -35,9 +35,9 @@ test("the table covers the IR version and runtime ABI this compiler emits", () =
   expect(row.minAbi).toBeLessThanOrEqual(RUNTIME_ABI_VERSION);
   expect(RUNTIME_ABI_VERSION).toBeLessThanOrEqual(row.maxAbi);
   expect(IR_VERSION).toBe(17);
-  expect(RUNTIME_ABI_VERSION).toBe(54);
+  expect(RUNTIME_ABI_VERSION).toBe(55);
   expect(row.minAbi).toBe(54);
-  expect(row.maxAbi).toBe(54);
+  expect(row.maxAbi).toBe(55);
 });
 
 test("the table is ordered, names only known capabilities, and keeps floors inside each row", () => {
@@ -62,13 +62,15 @@ test("a header for the current IR version and compiler ABI is compatible", () =>
   const result = expectOk(checkIrAbiCompat({ header: header() }));
   expect(result.irVersion).toBe(17);
   expect(result.minAbi).toBe(54);
-  expect(result.maxAbi).toBe(54);
+  expect(result.maxAbi).toBe(55);
 });
 
 test("an omitted maximum defaults to the minimum", () => {
-  expect(expectOk(checkIrAbiCompat({ header: header({ runtimeAbi: { min: 54 } }) })).minAbi).toBe(
-    54,
-  );
+  // An omitted maximum is the minimum, so this header declares 55..55: inside
+  // the row's 54..55 and around the compiler's own 55.
+  const exact = expectOk(checkIrAbiCompat({ header: header({ runtimeAbi: { min: 55 } }) }));
+  expect(exact.minAbi).toBe(54);
+  expect(exact.maxAbi).toBe(55);
   const failures = expectFailures(
     checkIrAbiCompat({ header: header({ runtimeAbi: { min: 53 } }) }),
   );
@@ -118,13 +120,13 @@ test("an unsupported IR version or capability is rejected before the ABI check",
 });
 
 test("a declared range that misses the table's range is an ABI mismatch", () => {
-  for (const runtimeAbi of [{ min: 55 }, { min: 50, max: 53 }]) {
+  for (const runtimeAbi of [{ min: 56 }, { min: 50, max: 53 }]) {
     const failures = expectFailures(checkIrAbiCompat({ header: header({ runtimeAbi }) }));
     expect(
       failures.map((failure) => failure.code),
       JSON.stringify(runtimeAbi),
     ).toEqual(["SC3013", "SC3013"]);
-    expect(failures[0]?.message).toContain("does not intersect the supported range 54..54");
+    expect(failures[0]?.message).toContain("does not intersect the supported range 54..55");
   }
 });
 
@@ -170,7 +172,7 @@ test("a capability floor raises the minimum ABI for the capabilities a header de
 
 test("a runtime pack must match the compiler ABI and lie inside the declared range", () => {
   const runtimePack = {
-    runtime_abi: { version: 54, marker: "scr_runtime_abi_v54" },
+    runtime_abi: { version: RUNTIME_ABI_VERSION, marker: RUNTIME_ABI_MARKER },
     path: "/packs/linux-x64-gnu/runtime-pack.json",
   };
   expectOk(checkIrAbiCompat({ header: header(), runtimePack }));
@@ -201,12 +203,12 @@ test("the check reads only its input", () => {
   const input = header({ capabilities: ["core-static", "workers"] });
   checkIrAbiCompat({
     header: input,
-    runtimePack: { runtime_abi: { version: 55, marker: "scr_runtime_abi_v55" } },
+    runtimePack: { runtime_abi: { version: RUNTIME_ABI_VERSION, marker: RUNTIME_ABI_MARKER } },
   });
   expect(IR_ABI_COMPAT_TABLE).toEqual(table);
   expect(input).toEqual({
     irVersion: 17,
-    runtimeAbi: { min: 54 },
+    runtimeAbi: { min: 54, max: 55 },
     capabilities: ["core-static", "workers"],
   });
 });

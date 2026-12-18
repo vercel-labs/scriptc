@@ -2559,11 +2559,13 @@ const RUNTIME_FEATURE_RULES = {
    * too, and the value it hands back is a body the same way. An
    * fs.openAsBlob result is such a Blob, and handing it to fetch straight
    * from the promise is the ordinary use, so its call selects the build
+   * too. FormData's entries are Blob/File values and its request bodies
+   * ride the web-bodies fetch variant, so the class selects that build
    * too. Every other program keeps the default fetch unit, byte for byte. */
   webBodies: rule({
     scan: computedBlobBodyScan,
     prefixes: ["blob."],
-    fns: ["fetch.responseBlob", "fs.openAsBlob"],
+    fns: ["fetch.responseBlob", "fs.openAsBlob", "formdata.new", "formdata.class", "formdata.is"],
     expr: (node) =>
       (node.kind === "dynInvoke" && node.method === "blob") ||
       (node.kind === "dynCall" &&
@@ -2679,6 +2681,9 @@ const RUNTIME_FEATURE_RULES = {
   /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
   webSocket: rule({ fns: ["websocket.new", "websocket.is"] }),
   fileHandle: rule({ types: ["fileHandle"] }),
+  /** The global FormData (scr_formdata.c): its constructor, the class value
+   * a computed global read answers, and its brand test. */
+  formData: rule({ fns: ["formdata.new", "formdata.class", "formdata.is"] }),
   /** filehandle.readableWebStream (scr_fs_web_stream.c): the handle's
    * content as a byte-oriented web stream, its own gated unit. */
   fsWebStream: rule({ fns: ["fileHandle.readableWebStream"] }),
@@ -2749,6 +2754,8 @@ const RUNTIME_FEATURE_RULES = {
       "bigint.inspect",
       // ERR_ARG_NOT_ITERABLE renders the value as util.format's %s does.
       "webstream.class",
+      // The FormData class value a computed global read answers.
+      "formdata.class",
       "webstream.from",
       // The compression streams' class and brand test link the web stream
       // unit too.
@@ -3375,6 +3382,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     legacyTextDecoder: false,
     mime: false,
     sqlite: false,
+    formData: false,
     napi: false,
     webBodies: false,
     webStreams: false,

@@ -42,11 +42,12 @@ import { stdlibGlobalNameOf } from "./surfaces.js";
  * same reason.
  */
 export const NODE_GLOBALS_WITHOUT_NATIVE: ReadonlySet<string> = new Set([
+  "CompressionStream",
+  "DecompressionStream",
   // WebSocket has a native client for `new WebSocket(url)`; a VALUE read
   // (name, length, statics, prototype, instanceof) still answers the
   // constructor value here, as it did before the client landed.
   "WebSocket",
-  "FormData",
   "Navigator",
   "Performance",
 ]);

@@ -68,6 +68,7 @@
 #include "scr_urlpattern.h"
 #include "scr_websocket.h"
 #include "scr_blob.h"
+#include "scr_formdata.h"
 #include "scr_object.h"
 #include "scr_region.h"
 #include "scr_arena.h"

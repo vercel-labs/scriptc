@@ -198,7 +198,8 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // %Iterator% and %Iterator.prototype% as values.
   ["scr_js_iterator.c", "iteratorProto"],
   // Blob and File box their reads as dyn promises through scr_async_dyn.c.
-  ["scr_blob.c", "dynAsync"],
+  // FormData builds its File entries here as well.
+  ["scr_blob.c", any("dynAsync", "formData")],
   ["scr_fs_blob.c", "fsOpenAsBlob"],
   ["scr_zlib.c", "zlib"],
   ["scr_brotli.c", all("zlib", "brotli")],
@@ -236,12 +237,15 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // `scriptc build --large-pages`: executable code on transparent huge pages (Linux).
   ["scr_text_pages.c", "largePages"],
   ["scr_webstreams.c", "webStreams"],
+  // The global FormData; its File entries are scr_blob.c's and a refused
+  // value renders through the inspect unit.
+  ["scr_formdata.c", all("formData", "inspect")],
   ["scr_webstream_compress.c", all("webStreams", "zlib", "brotli")],
   ["scr_fs_web_stream.c", "fsWebStream"],
   ["scr_fs_utf8_stream.c", "fsUtf8Stream"],
   // The class installs (scr_dyn_handle_class_install) that web streams and
   // the stub resolver's Resolver classes need.
-  ["scr_dyn_handle_class.c", any("webStreams", "dnsResolve", "moduleClass")],
+  ["scr_dyn_handle_class.c", any("webStreams", "dnsResolve", "formData", "moduleClass")],
   ["scr_util_timing.c", "utilTiming"],
   // util.markPromiseAsHandled boxes and describes its argument through the
   // checked-dynamic units.
@@ -468,6 +472,12 @@ function withJsObjectModel(variants) {
   }
   return variants;
 }
+
+/** A feature that never comes without another: FormData's entries are Blob
+ * and File values and its request bodies ride the web-bodies fetch build, so
+ * a program with `formData` always has `webBodies`, and no build carries
+ * `formData` alone. */
+export const RUNTIME_FEATURE_IMPLIES = { formData: ["webBodies"] };
 
 export function variantsFor(source) {
   const variants = [{ id: "default", when: {}, defines: [] }];
@@ -751,6 +761,20 @@ export function variantsFor(source) {
       id: "handle-classes-web-bodies",
       when: { webStreams: true, webBodies: true },
       defines: ["SCR_HANDLE_CLASSES", "SCR_WEB_BODIES"],
+    });
+    // A program that builds a FormData sends its multipart encoding, so the
+    // unit that carries the class (scr_formdata.c) is linked and the fetch
+    // variant names it. Every other program keeps the plain web-bodies unit,
+    // which references no FormData symbol.
+    variants.push({
+      id: "web-bodies-form-data",
+      when: { webBodies: true, formData: true },
+      defines: ["SCR_WEB_BODIES", "SCR_FORMDATA"],
+    });
+    variants.push({
+      id: "handle-classes-web-bodies-form-data",
+      when: { webStreams: true, webBodies: true, formData: true },
+      defines: ["SCR_HANDLE_CLASSES", "SCR_WEB_BODIES", "SCR_FORMDATA"],
     });
   }
   // Programs with Node islands link the event loop with the Node island slot;

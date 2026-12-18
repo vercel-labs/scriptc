@@ -19,6 +19,7 @@ import { emitterNeverThrow } from "./builtin-never-throw/emitter.js";
 import { errorNeverThrow } from "./builtin-never-throw/error.js";
 import { eventsNeverThrow } from "./builtin-never-throw/events.js";
 import { fetchNeverThrow } from "./builtin-never-throw/fetch.js";
+import { formdataNeverThrow } from "./builtin-never-throw/formdata.js";
 import { fsNeverThrow } from "./builtin-never-throw/fs.js";
 import { genNeverThrow } from "./builtin-never-throw/gen.js";
 import { globalNeverThrow } from "./builtin-never-throw/global.js";
@@ -94,6 +95,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...errorNeverThrow,
   ...eventsNeverThrow,
   ...fetchNeverThrow,
+  ...formdataNeverThrow,
   ...fsNeverThrow,
   ...genNeverThrow,
   ...globalNeverThrow,

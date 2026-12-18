@@ -56585,6 +56585,12 @@
           "tests/corpus/compat-web-stream-members.ts",
           "tests/corpus/fetch-headers-copy-cache.ts",
           "tests/corpus/fetch-headers-set-cookie-iteration.ts",
+          "tests/corpus/formdata-basics.mjs",
+          "tests/corpus/formdata-body-escaping.mjs",
+          "tests/corpus/formdata-boundary.mjs",
+          "tests/corpus/formdata-entries.ts",
+          "tests/corpus/formdata-iteration.mjs",
+          "tests/corpus/formdata-request-body.mjs",
           "tests/corpus/globals-navigator.ts",
           "tests/corpus/headers-static-accessors.ts",
           "tests/corpus/js-abort-portable.js",
@@ -56634,7 +56640,6 @@
           "tests/corpus/webstream-queuing-strategies.ts",
           "tests/corpus/webstream-text-codecs-js.mjs",
           "tests/corpus/webstream-text-codecs.ts",
-          "tests/diagnostics/compat-absent-web-globals.ts",
           "tests/fixtures/node-types/navigator.ts",
           "tests/harness/fetch-conformance.test.ts",
           "tests/harness/project-config.test.ts"
@@ -57367,10 +57372,15 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
+        "status": "supported",
         "evidence": "compiler-feature:globals.FormData",
         "tests": [
-          "tests/diagnostics/compat-absent-web-globals.ts"
+          "tests/corpus/formdata-basics.mjs",
+          "tests/corpus/formdata-entries.ts",
+          "tests/corpus/formdata-iteration.mjs",
+          "tests/corpus/formdata-request-body.mjs",
+          "tests/corpus/formdata-body-escaping.mjs",
+          "tests/corpus/formdata-boundary.mjs"
         ]
       },
       "anchorSource": "exact"

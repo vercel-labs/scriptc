@@ -982,6 +982,7 @@ async function build() {
           "SCR_FS_STREAM_SIGNAL",
           "SCR_HANDLE_CLASSES",
           "SCR_WEB_BODIES",
+          "SCR_FORMDATA",
           "SCR_YIN",
           "SCR_CHILD_ERR_FIELDS",
           "SCR_CHILD_STREAM_FLOW",

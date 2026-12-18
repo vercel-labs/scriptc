@@ -122,9 +122,10 @@ typedef enum {
  * links byte-identical objects. Raising the capacity is a program-wide
  * layout change; do it in a change of its own, measured as neutral, and
  * only when the tags outgrow it. 160: the tags added since the previous pin
- * (the URLPattern class's, the WebSocket client's and the compression
- * streams' among them) took the list past 128. The tables are thread-local
- * pointer rows, so the capacity changes no per-value representation. */
+ * (the FormData class's, the URLPattern class's, the WebSocket client's and
+ * the compression streams' among them) took the list past 128. The tables
+ * are thread-local pointer rows, so the capacity changes no per-value
+ * representation. */
 #define SCR_DYNH_CAPACITY 160
 
 /* The handle-type tags the checked-dynamic tree can carry. The set is deliberately the
@@ -300,7 +301,8 @@ typedef enum {
  * moved every tag added since the one before it into the pinned list at the
  * values it had, so this one starts at 137. */
 #define SCR_DYNH_NEW_TAGS(Y) \
-  Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */
+  Y(FORM_DATA) /* the global FormData class (scr_formdata.c) */ \
+  Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */ \
 
 /* Values below the largest pinned one that no tag holds, each with the
  * reason. Never reuse one without removing it here. */

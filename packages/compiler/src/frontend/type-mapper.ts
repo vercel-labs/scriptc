@@ -290,6 +290,8 @@ const FETCH_HOST_OBJECT_TYPES = [
   "TextDecoderStream",
   "Blob",
   "File",
+  "FormData",
+  "FormDataEntryValue",
 ] as const;
 
 const FETCH_OPTION_BAG_TYPES = [

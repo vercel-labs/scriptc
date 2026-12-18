@@ -68,12 +68,12 @@ console.log(scope[key]);
 test("a computed read of globalThis throws for a host global", async () => {
   const result = await runProgram(
     "computed-global",
-    `const key: string = "FormData";
+    `const key: string = "Navigator";
 console.log(typeof (globalThis as any)[key]);
 `,
   );
   expect(result.exitCode).toBe(1);
-  expect(result.stderr).toContain(`TypeError: ${missing("FormData")}`);
+  expect(result.stderr).toContain(`TypeError: ${missing("Navigator")}`);
 });
 
 test("'X' in globalThis throws for a host global", async () => {
@@ -119,12 +119,22 @@ test("a static host-global spelling through the cast alias is the global read", 
   const result = await runProgram(
     "static-alias",
     `const s = globalThis as Record<string, unknown>;
+console.log(typeof s.WebSocket, (s.WebSocket as any).name);
+console.log(typeof s["Navigator"], (s["Navigator"] as any).name);
 console.log(typeof s.URLPattern, (s.URLPattern as any).name);
 console.log(typeof s["FormData"], (s["FormData"] as any).name);
 `,
   );
   expect(result.exitCode).toBe(0);
-  expect(result.stdout).toBe(["function URLPattern", "function FormData", ""].join("\n"));
+  expect(result.stdout).toBe(
+    [
+      "function WebSocket",
+      "function Navigator",
+      "function URLPattern",
+      "function FormData",
+      "",
+    ].join("\n"),
+  );
 });
 
 test("a computed read through a cast alias reaches the global name table", async () => {

@@ -1984,6 +1984,7 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     // %Iterator% and %Iterator.prototype% (scr_js_iterator.c).
     case "iterator":
       return host.emitGenericLibCall(e);
+    case "formdata":
     // The generator runtime's own hooks (scr_async.c): plain runtime calls
     // with no special ABI.
     case "gen":

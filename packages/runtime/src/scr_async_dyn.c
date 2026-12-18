@@ -3060,22 +3060,27 @@ static bool scr_emit_name_is(const ScrStr *name, const char *lit, size_t len) {
  * existed, Node's return value; a listener's throw stays pending for the
  * call's check. */
 bool scr_process_emit_named(ScrDyn *event, ScrDyn *args) {
+  /* A signal event is the compiler's registry in every program, an island one
+   * included (the lowering's own signal emit is dispatched there too), so it
+   * is answered BEFORE the island refusal below: a captured `process.emit` a
+   * program saved and restored comes through this entry, and the refusal used
+   * to swallow its signal events. The direct CallSignal path never reaches
+   * here. Answers whether a listener existed, Node's return value. */
+  if (event != NULL && event->kind == SCR_DYN_STR) {
+    const ScrStr *signal = event->v.str;
+    if (signal->len >= 3 && memcmp(signal->data, "SIG", 3) == 0)
+      return scr_process_emit_signal((ScrStr *)signal);
+  }
 #ifdef SCR_NODE_ISLANDS
-  /* Node's own `process` owns the listeners in an island program; the
-   * compiler refuses the call there rather than dispatch the wrong list. */
+  /* Node's own `process` owns the other families' listeners in an island
+   * program; the compiler refuses those calls there rather than dispatch the
+   * wrong list. */
   if (scr_pe_node) return false;
 #endif
   if (event == NULL || event->kind != SCR_DYN_STR) return false;
   size_t argc = args != NULL && args->kind == SCR_DYN_ARR ? args->v.arr.len : 0;
   ScrDyn **items = args != NULL && args->kind == SCR_DYN_ARR ? args->v.arr.items : NULL;
   const ScrStr *name = event->v.str;
-  /* A signal event through this generic entry: the captured `process.emit` a
-   * program saved and restored, which Node routes through the same property
-   * the direct call uses. The lowering dispatches a signal emit separately, so
-   * only that captured value reaches these lines; without this branch it
-   * answered false and ran no listener. */
-  if (name->len >= 3 && memcmp(name->data, "SIG", 3) == 0)
-    return scr_process_emit_signal((ScrStr *)name);
   if (SCR_EMIT_IS(name, "uncaughtException") || SCR_EMIT_IS(name, "uncaughtExceptionMonitor")) {
     size_t k = SCR_EMIT_IS(name, "uncaughtExceptionMonitor") ? 1 : 0;
     if (scr_uncaught_n[k] == 0) return false;

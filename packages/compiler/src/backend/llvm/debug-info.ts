@@ -67,6 +67,9 @@ export class LlvmDebugInfo {
      * function-typed field made its holder a dynamic value in the compiler's
      * own build. */
     private readonly sourcePathMap: SourcePathMap | undefined = undefined,
+    /** Whether local variables and their types are described, or only the
+     * line table (dev's default). */
+    private readonly fullVariables = true,
   ) {
     this.source = new SourceLocations(sources);
     this.unit(sourceFile);
@@ -100,8 +103,9 @@ export class LlvmDebugInfo {
     if (unit === undefined) {
       const file = this.file(path);
       const globalList = this.add("!{}");
+      const emissionKind = this.fullVariables ? "FullDebug" : "LineTablesOnly";
       const id = this.add(
-        `distinct !DICompileUnit(language: DW_LANG_C11, file: ${file}, producer: "scriptc", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, globals: ${globalList})`,
+        `distinct !DICompileUnit(language: DW_LANG_C11, file: ${file}, producer: "scriptc", isOptimized: false, runtimeVersion: 0, emissionKind: ${emissionKind}, globals: ${globalList})`,
       );
       unit = { id, globalList, globals: [] };
       this.units.set(path, unit);
@@ -220,6 +224,12 @@ export class LlvmDebugInfo {
     if (known !== undefined) return known;
     let id: string;
     switch (type.kind) {
+      case "i64":
+        id = this.add('!DIBasicType(name: "i64", size: 64, encoding: DW_ATE_signed)');
+        break;
+      case "u64":
+        id = this.add('!DIBasicType(name: "u64", size: 64, encoding: DW_ATE_unsigned)');
+        break;
       case "f64":
       case "procStream":
         id = this.add(
@@ -313,6 +323,10 @@ export class LlvmDebugInfo {
     arg = 0,
     captured = false,
   ): { variable: string; expression: string; location: string } | null {
+    // A line-table build describes no variable: its debugger steps by line
+    // and shows no locals, and the omission is most of what makes dev
+    // emission cheaper.
+    if (!this.fullVariables) return null;
     const before = this.nodes.length;
     const result = this.localNodes(local, fn, arg, captured);
     if (this.requests !== null && fn !== null && result !== null && this.nodes.length > before)

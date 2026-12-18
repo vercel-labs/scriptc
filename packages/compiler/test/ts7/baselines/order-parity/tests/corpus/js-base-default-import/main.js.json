@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/js-base-default-import/base.js",
+  "<repo>/tests/corpus/js-base-default-import/main.js"
+ ],
+ "diags": []
+}

@@ -678,9 +678,29 @@ static void hp_throw_unconfigurable(const ScrDyn *handle, const ScrStr *key) {
   free(msg);
 }
 
+/* Answers a delete of a key of a handle that accepts own properties: a key
+ * the table does not hold is absent (a member lives on the class's
+ * prototype), except RegExp's non-configurable lastIndex. */
 static bool hp_delete_key(ScrDyn *handle, const ScrStr *key, bool strict) {
+  ScrDynHandleTag tag = handle->v.handle.tag;
+  if (!hp_accepts(tag)) return false;
   ScrDyn *props = hp_table_of(handle);
-  if (!hp_has(props, key->data, key->len)) return false;
+  if (!hp_has(props, key->data, key->len)) {
+    if (tag == SCR_DYNH_REGEXP && key->len == 9 && memcmp(key->data, "lastIndex", 9) == 0) {
+      if (strict) hp_throw_unconfigurable(handle, key);
+      return true;
+    }
+    if (tag == SCR_DYNH_CHILD) {
+      const ScrDynHandleOps *orig = hp_wrapped[tag] ? hp_orig[tag] : hp_current_ops(tag);
+      ScrDyn *field = orig->get ? orig->get(handle->v.handle.ptr, key->data, key->len) : NULL;
+      if (field) scr_dyn_release(field);
+      if (field || scr_exc_pending()) {
+        scr_exc_clear();
+        return false;
+      }
+    }
+    return true;
+  }
   ScrDyn *desc = scr_dyn_own_descriptor(props, key);
   bool configurable = true;
   if (desc && desc->kind == SCR_DYN_OBJ) {
@@ -757,7 +777,8 @@ static bool hp_own_descriptor(ScrDyn *handle, ScrDyn *key, ScrDyn **out) {
   return true;
 }
 
-static bool hp_define(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **out) {
+static bool hp_define(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **out,
+                      bool *rejected) {
   if (key->kind == SCR_DYN_SYMBOL) return false;
   ScrStr *name = key->kind == SCR_DYN_STR ? scr_str_retain(key->v.str) : NULL;
   if (!name) {
@@ -782,7 +803,7 @@ static bool hp_define(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **
   }
   ScrDyn *k = scr_dyn_new_str(name);
   scr_str_release(name);
-  ScrDyn *defined = scr_dyn_define_property(props, k, descriptor);
+  ScrDyn *defined = scr_dyn_define_property_impl(props, k, descriptor, rejected);
   scr_dyn_release(k);
   if (!defined) { *out = NULL; return true; }
   scr_dyn_release(defined);
@@ -1065,12 +1086,28 @@ ScrDyn *scr_dyn_define_props_hp(ScrDyn *target, ScrDyn *descs) {
   for (size_t i = 0; i < pending->v.arr.len && ok; i++) {
     ScrDyn *pair = pending->v.arr.items[i];
     ScrDyn *out = NULL;
-    hp_define(target, pair->v.arr.items[0], pair->v.arr.items[1], &out);
+    hp_define(target, pair->v.arr.items[0], pair->v.arr.items[1], &out, NULL);
     if (!out) ok = false;
     else scr_dyn_release(out);
   }
   scr_dyn_release(pending);
   return ok ? scr_dyn_retain(target) : NULL;
+}
+
+/* The `then` of the thenable `scr_dyn_promise_resolve_hp` adopts: it calls
+ * the child's own `then` with the child as `this`, the call Node's
+ * thenable adoption makes. Function.prototype.bind made it a bound
+ * function, whose name and length reads Node never performs on this path;
+ * a throwing accessor there could also leave bind with no function. */
+static ScrDyn *hp_child_then_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  ScrDyn *then = scr_box_get_ref(closure->caps[0]);     /* +1 */
+  ScrDyn *receiver = scr_box_get_ref(closure->caps[1]); /* +1 */
+  scr_dyn_this_push_dyn(receiver);
+  ScrDyn *result = scr_dyn_call(then, args, argc, "then");
+  scr_dyn_this_pop();
+  scr_dyn_release(receiver);
+  scr_dyn_release(then);
+  return result;
 }
 
 /* PromiseResolve for `await`: a child with a callable `then` property is a
@@ -1081,11 +1118,24 @@ ScrPromise *scr_dyn_promise_resolve_hp(ScrDyn *value, ScrDyn *reader) {
     ScrDyn *props = hp_find(value->v.handle.ptr);
     if (hp_has(props, "then", 4)) {
       ScrDyn *then = scr_dyn_obj_read(props, "then", 4);
-      if (!then) return scr_dyn_promise_resolve(value, reader);
+      if (!then) {
+        if (scr_exc_pending()) {
+          /* A `then` accessor threw: Node rejects the resolving promise. */
+          ScrPromise *rejected = scr_promise_new();
+          scr_promise_reject_pending(rejected);
+          return rejected;
+        }
+        return scr_dyn_promise_resolve(value, reader);
+      }
       if (then->kind == SCR_DYN_FUNC) {
-        ScrDyn *bound = scr_dyn_bind(then, &value, 1);
+        ScrClosure *adapter = scr_closure_new(NULL, 2);
+        adapter->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
+        adapter->caps[1] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
+        scr_box_set_ref(adapter->caps[0], scr_dyn_retain(then));
+        scr_box_set_ref(adapter->caps[1], scr_dyn_retain(value));
+        ScrDyn *call = scr_dyn_new_func(adapter, &hp_child_then_call, 1, "%childThen", "then");
         ScrDyn *thenable = scr_dyn_new_obj();
-        scr_dyn_obj_set(thenable, "then", 4, bound);
+        scr_dyn_obj_set(thenable, "then", 4, call); /* moves the +1 */
         ScrPromise *promise = scr_dyn_promise_resolve(thenable, reader);
         scr_dyn_release(thenable);
         scr_dyn_release(then);

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-hook-reflective-reads.cjs"
+ ],
+ "diags": []
+}

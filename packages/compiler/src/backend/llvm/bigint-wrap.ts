@@ -126,6 +126,9 @@ class TreeBuilder {
   /** Bigint leaves (literals included) and BigInt(number) operands. */
   readonly leaves: IrExpr[] = [];
   readonly numbers: IrExpr[] = [];
+  /** Leaves and numbers in source evaluation order, so an operand emitted
+   * after a BigInt(number) call reads what that call wrote. */
+  readonly evalOrder: ({ kind: "leaf"; index: number } | { kind: "number"; index: number })[] = [];
   /** Postfix program for the exact fallback (scr_bigint_wrap_eval). */
   readonly program: string[] = [];
   /** Operations, counting BigInt(number) conversions. */
@@ -164,6 +167,7 @@ class TreeBuilder {
       if (this.mode === "exact" && (value < 0n ? -value : value) >= 1n << 64n) this.ok = false;
       const index = this.leaves.length;
       this.leaves.push(e);
+      this.evalOrder.push({ kind: "leaf", index });
       this.program.push(`L${index}`);
       return { kind: "const", value };
     }
@@ -179,6 +183,7 @@ class TreeBuilder {
     }
     const index = this.leaves.length;
     this.leaves.push(e);
+    this.evalOrder.push({ kind: "leaf", index });
     if (this.mode === "exact") this.strict.add(index);
     this.program.push(`L${index}`);
     return { kind: "leaf", index };
@@ -241,6 +246,7 @@ class TreeBuilder {
       this.place(value);
       const index = this.numbers.length;
       this.numbers.push(value);
+      this.evalOrder.push({ kind: "number", index });
       this.program.push(`F${index}`);
       this.operations++;
       return { kind: "number", index };
@@ -579,8 +585,13 @@ export function emitBigIntWrap(host: LlvmEmitterContext, e: LibCallExpr): LlValu
   const B = host.B;
   const size = host.sizeType;
   // Operands in evaluation order; literals are immortal statics.
-  const values: LlValue[] = tree.leaves.map((leaf) => emitBorrowedInput(host, leaf));
-  const numbers: LlValue[] = tree.numbers.map((n) => host.emitExpr(n));
+  const values: LlValue[] = [];
+  const numbers: LlValue[] = [];
+  for (const step of tree.evalOrder) {
+    if (step.kind === "leaf")
+      values[step.index] = emitBorrowedInput(host, tree.leaves[step.index]!);
+    else numbers[step.index] = host.emitExpr(tree.numbers[step.index]!);
+  }
   const checks: string[] = [];
   const leafValues: Operand[] = values.map((v, i) => {
     if (literalValue(tree.leaves[i]!) !== null) {

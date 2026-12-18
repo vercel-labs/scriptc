@@ -41,7 +41,7 @@ test("an exported class whose conversion nothing calls still compiles", async ()
   expect(llvm).not.toContain("scr_dyn_register_class_to_string");
 });
 
-test("a constructed class still registers its conversion", async () => {
+test("a class whose instance reaches the untyped path registers its conversion", async () => {
   const llvm = await emittedLlvm(
     "used-tostring",
     `class U {
@@ -49,8 +49,25 @@ test("a constructed class still registers its conversion", async () => {
     return 'u';
   }
 }
-export const u = new U();
+const u = new U();
+const untyped: any = u;
+console.log(String(untyped));
 `,
   );
   expect(llvm).toContain("scr_dyn_register_class_to_string");
+});
+
+test("a constructed class the program never makes dynamic does not register", async () => {
+  const llvm = await emittedLlvm(
+    "typed-tostring",
+    `class U {
+  toString(): string {
+    return 'u';
+  }
+}
+const u = new U();
+console.log(u.toString());
+`,
+  );
+  expect(llvm).not.toContain("scr_dyn_register_class_to_string");
 });

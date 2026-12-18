@@ -5,6 +5,7 @@ import {
   type NodeIslandSet,
 } from "../../node-islands/boundary.js";
 import { extendsElementOf } from "../heritage-elements.js";
+import { isJsSourceFile } from "../program.js";
 import { bindsIslandExport } from "./lower-node-island.js";
 
 /** Whether a literal method implements a protocol the ENGINE reaches by
@@ -37,6 +38,12 @@ function conversionProtocolMethod(property: ts.ObjectLiteralElementLike): boolea
 export class ClassProtocols {
   private implemented: Set<ts.Symbol> | null = null;
   private readonly methods = new Map<string, ts.ClassLikeDeclaration[]>();
+  /** The method names each class's instance type carries, own and inherited
+   * (see instanceMethodNames). */
+  private readonly methodNames = new Map<ts.Symbol, ReadonlySet<string> | null>();
+  /** Whether a class's instance type carries a named member, own and
+   * inherited (see instanceHasMembers). */
+  private readonly memberPresence = new Map<ts.Symbol, boolean>();
   private readonly answers = new Map<ts.Type, boolean>();
   /** The program classes each Pick or Omit view accepts (classesAcceptedBy). */
   private readonly accepted = new Map<ts.Type, ts.Symbol[]>();
@@ -47,6 +54,12 @@ export class ClassProtocols {
   /** The value types of the string-keyed dictionaries that keep checked
    * identity (see markDictionaryViews). */
   private readonly dictionaryViews = new Set<ts.Type>();
+  /** The interfaces and type literals with a numeric index signature that
+   * a native Proxy flows into. The Proxy's traps answer their indexed
+   * reads and writes, so the types keep checked identity instead of the
+   * record layout a Proxy cannot enter (see markDictionaryViews). */
+  private readonly indexedViews = new Set<ts.Type>();
+  private readonly indexedViewSymbols = new Set<ts.Symbol>();
   /** The structural types a lib Map or Set flows into while it answers one
    * of their members (see markIdentityFlows). They keep checked identity
    * without protocol dispatch: their members are invoked on the collection
@@ -78,6 +91,20 @@ export class ClassProtocols {
   /** The object types markReceivedView has answered for, so a type that
    * names itself in a member (`interface Node { next?: Node }`) ends. */
   private readonly receivedTypes = new Set<ts.Type>();
+  /** Every program class declaration, in source order (collected by the
+   * index walk): the candidate native arms of a closed interface. */
+  private readonly programClasses: ts.ClassDeclaration[] = [];
+  /** Every program object literal: one whose type is assignable to a
+   * method-only interface is a structural implementation and opens it. */
+  private readonly programLiterals: ts.ObjectLiteralExpression[] = [];
+  /** Interfaces (or types holding one) that an `any`/`unknown` value was
+   * asserted to: the assertion bypasses the flow checks, so the interface
+   * cannot be closed. */
+  private readonly untypedAssertionTargets = new Set<ts.Symbol>();
+  /** The class arm set of each closed interface, or null when some value of
+   * the interface is not one of those class instances. Filled once by
+   * markIdentityFlows. */
+  private readonly closedProtocols = new Map<ts.Symbol, readonly ts.ClassDeclaration[] | null>();
 
   constructor(
     private readonly checker: ts.TypeChecker,
@@ -135,6 +162,7 @@ export class ClassProtocols {
     // Error are marked once the walk ends (markErrorInterfaces).
     const extended: ts.InterfaceDeclaration[] = [];
     const visit = (node: ts.Node): void => {
+      if (ts.isClassDeclaration(node) && node.name !== undefined) this.programClasses.push(node);
       if (ts.isInterfaceDeclaration(node) && node.heritageClauses !== undefined)
         extended.push(node);
       if (ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) {
@@ -167,21 +195,35 @@ export class ClassProtocols {
             for (const protocol of clause.types.nodes)
               add(this.checker.getTypeAtLocation(protocol));
         const symbol = node.name ? this.checker.getSymbolAtLocation(node.name) : undefined;
-        const instance = symbol ? this.checker.getDeclaredTypeOfSymbol(symbol) : undefined;
-        for (const property of instance ? this.checker.getPropertiesOfType(instance) : []) {
-          if (
-            !property.declarations.some(
-              (member) =>
-                ts.isMethodDeclaration(member) &&
-                !member.modifiers?.nodes.some(
-                  (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
-                ),
+        // The method names an instance type carries come from the class and
+        // its base classes. Reading them from the declarations avoids the
+        // checker's flattened member list, whose size is the whole inherited
+        // surface (O(classes x depth) on a deep chain). A member name the
+        // declarations cannot spell keeps the flattened list for that class.
+        const names = this.instanceMethodNames(symbol);
+        if (names === null) {
+          const instance = symbol ? this.checker.getDeclaredTypeOfSymbol(symbol) : undefined;
+          for (const property of instance ? this.checker.getPropertiesOfType(instance) : []) {
+            if (
+              !property.declarations.some(
+                (member) =>
+                  ts.isMethodDeclaration(member) &&
+                  !member.modifiers?.nodes.some(
+                    (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
+                  ),
+              )
             )
-          )
-            continue;
-          const entries = this.methods.get(ts.symbolName(property)) ?? [];
-          entries.push(node);
-          this.methods.set(ts.symbolName(property), entries);
+              continue;
+            const entries = this.methods.get(ts.symbolName(property)) ?? [];
+            entries.push(node);
+            this.methods.set(ts.symbolName(property), entries);
+          }
+        } else {
+          for (const name of names) {
+            const entries = this.methods.get(name) ?? [];
+            entries.push(node);
+            this.methods.set(name, entries);
+          }
         }
       }
       if (ts.isObjectLiteralExpression(node)) {
@@ -234,6 +276,7 @@ export class ClassProtocols {
         // checked once the walk ends, when the accessor-name index above is
         // complete (see markMemberKindViews).
         literals.push(node);
+        this.programLiterals.push(node);
       }
       ts.forEachChild(node, visit);
     };
@@ -243,6 +286,120 @@ export class ClassProtocols {
     if (islands !== null) this.markIslandSites(sites, islands, add);
     this.markIdentityFlows(protocols);
     return protocols;
+  }
+
+  /** The names of the methods a class's instance type carries: its own
+   * non-static method declarations and, recursively, those of every base
+   * class. A member that is not a method shadows the inherited method of its
+   * name, as it does in the checker's flattened list. Null when a member name
+   * is not a plain identifier, string or number, where only the checker's
+   * symbol name keys the map. */
+  private instanceMethodNames(symbol: ts.Symbol | undefined): ReadonlySet<string> | null {
+    if (symbol === undefined) return null;
+    if (this.methodNames.has(symbol)) return this.methodNames.get(symbol) ?? null;
+    this.methodNames.set(symbol, null);
+    const names = new Set<string>();
+    const shadows = new Set<string>();
+    let extendsBase = false;
+    for (const declaration of symbol.declarations) {
+      if (!ts.isClassLikeDeclaration(declaration)) continue;
+      for (const clause of declaration.heritageClauses?.nodes ?? [])
+        if (clause.token === ts.SyntaxKind.ExtendsKeyword) extendsBase = true;
+      for (const member of declaration.members.nodes) {
+        if (
+          !ts.isMethodDeclaration(member) &&
+          !ts.isPropertyDeclaration(member) &&
+          !ts.isGetAccessorDeclaration(member) &&
+          !ts.isSetAccessorDeclaration(member)
+        )
+          continue;
+        if (
+          member.modifiers?.nodes.some(
+            (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
+          ) === true
+        )
+          continue;
+        const name = propertyNameText(member.name);
+        if (name === null) return null;
+        if (ts.isMethodDeclaration(member)) names.add(name);
+        else shadows.add(name);
+      }
+    }
+    // Only a class with an `extends` clause has inherited methods; asking the
+    // checker for a class's base types is a round trip, and most classes have
+    // none.
+    if (extendsBase) {
+      const declared = this.checker.getDeclaredTypeOfSymbol(symbol);
+      const target = declared.isTypeReference() ? declared.getTarget() : declared;
+      if (target?.isClassOrInterface()) {
+        for (const base of this.checker.getBaseTypes(target)) {
+          const baseSymbol = base.getSymbol();
+          // A base type that no class declaration describes (an interface, a
+          // Pick, a mapped or literal type) carries members this walk cannot
+          // see, such as the class methods an interface or a Pick inherits:
+          // answer that class from the flattened list, which holds them.
+          if (
+            baseSymbol === undefined ||
+            !baseSymbol.declarations.some((declaration) => ts.isClassLikeDeclaration(declaration))
+          )
+            return null;
+          const inherited = this.instanceMethodNames(baseSymbol);
+          if (inherited === null) return null;
+          for (const name of inherited) names.add(name);
+        }
+      }
+    }
+    for (const name of shadows) names.delete(name);
+    this.methodNames.set(symbol, names);
+    return names;
+  }
+
+  /** Whether a class's instance type carries a named member: the class or a
+   * base class declares one. An index signature is not a named member. The
+   * base graph shares nodes between paths (an interface DAG), so the answer
+   * is remembered per symbol; a symbol being visited answers false, which is
+   * what a cycle the checker has already reported must answer. */
+  private instanceHasMembers(symbol: ts.Symbol): boolean {
+    const known = this.memberPresence.get(symbol);
+    if (known !== undefined) return known;
+    this.memberPresence.set(symbol, false);
+    let found = false;
+    for (const declaration of symbol.declarations) {
+      if (!ts.isClassLikeDeclaration(declaration)) continue;
+      for (const member of declaration.members.nodes) {
+        if (
+          !ts.isMethodDeclaration(member) &&
+          !ts.isPropertyDeclaration(member) &&
+          !ts.isGetAccessorDeclaration(member) &&
+          !ts.isSetAccessorDeclaration(member)
+        )
+          continue;
+        if (
+          member.modifiers?.nodes.some(
+            (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
+          ) !== true
+        ) {
+          found = true;
+          break;
+        }
+      }
+      if (found) break;
+    }
+    if (!found) {
+      const declared = this.checker.getDeclaredTypeOfSymbol(symbol);
+      const target = declared.isTypeReference() ? declared.getTarget() : declared;
+      if (target?.isClassOrInterface()) {
+        for (const base of this.checker.getBaseTypes(target)) {
+          const baseSymbol = base.getSymbol();
+          if (baseSymbol !== undefined && this.instanceHasMembers(baseSymbol)) {
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+    this.memberPresence.set(symbol, found);
+    return found;
   }
 
   /** Marks the program interfaces that extend a builtin Error (`interface
@@ -1569,12 +1726,16 @@ export class ClassProtocols {
         this.methods.size > 0
       ) {
         const target = attempt(site.target);
-        if (target !== undefined)
+        if (target !== undefined) {
+          const targetSymbols = new Set<ts.Symbol>();
+          this.collectSymbols(target, targetSymbols, 0);
+          for (const symbol of targetSymbols) this.untypedAssertionTargets.add(symbol);
           for (const { classType, view } of attempt(() => this.methodViewSources(target)) ?? []) {
             pending.push({ sourceType: classType, target: () => view, call: undefined });
             const symbol = view.getSymbol();
             if (symbol !== undefined) methodViews.add(symbol);
           }
+        }
         continue;
       }
       pending.push(
@@ -1603,6 +1764,11 @@ export class ClassProtocols {
         }
       });
     }
+    // Whether each marked interface can keep its values native: every flow
+    // site supplies a class instance (or another value of the same
+    // interface), and no value is observed, mutated, or passed where an
+    // untyped callee can receive it.
+    this.computeClosedProtocols(protocols, pending, facts);
     // Every site is revisited until nothing new is marked, so each mark's
     // flows and origins are complete.
     const before = new Set(marked);
@@ -1669,6 +1835,306 @@ export class ClassProtocols {
     }
     for (const symbol of added) if (!kept.has(symbol)) marked.delete(symbol);
     this.facts = null;
+  }
+
+  /** Fill `closedProtocols`: a method-only program interface is closed when
+   * every program class assignable to it is a native arm and every flow
+   * site with the interface as its target supplies one of those classes (or
+   * another value of the interface), never a literal, `any`, or a unit the
+   * slot does not admit. Values that are observed as whole objects, whose
+   * members are written, or that reach an untyped parameter keep the live
+   * checked view: the union representation answers none of those. */
+  /** Whether a value of `symbol` is passed where an untyped callee can
+   * observe it (an `any`/`unknown`/empty-object parameter, or a generic
+   * function that observes its type parameter). */
+  private reachesUntypedParameter(symbol: ts.Symbol, facts: FlowFacts): boolean {
+    return facts.loose.some((loose) => {
+      if (!loose.symbols.has(symbol)) return false;
+      const context = attempt(() => this.checker.getContextualType(loose.node));
+      if (context !== undefined && this.acceptsAnyValue(context)) return true;
+      if (facts.genericObservers.size === 0) return false;
+      const signature = attempt(() => this.checker.getResolvedSignature(loose.call));
+      const declaration = signature?.declaration;
+      return (
+        declaration !== undefined &&
+        (facts.genericObservers.has(declaration) ||
+          (declaration.parent !== undefined && facts.genericObservers.has(declaration.parent)))
+      );
+    });
+  }
+
+  private computeClosedProtocols(
+    protocols: ReadonlySet<ts.Symbol>,
+    pending: readonly {
+      sourceType: ts.Type;
+      target: () => ts.Type | undefined;
+      contextual?: ts.Expression;
+      call?: { node: ts.CallExpression | ts.NewExpression; index: number } | undefined;
+    }[],
+    facts: FlowFacts,
+  ): void {
+    const candidates = new Map<ts.Symbol, ts.ClassDeclaration[]>();
+    for (const symbol of protocols) {
+      const type = attempt(() => this.checker.getDeclaredTypeOfSymbol(symbol));
+      if (type === undefined) continue;
+      const arms = this.closedArmsFor(type);
+      if (arms !== null) candidates.set(symbol, arms);
+    }
+    for (const symbol of [...candidates.keys()]) {
+      if (
+        this.untypedAssertionTargets.has(symbol) ||
+        facts.observed.has(symbol) ||
+        facts.written.has(symbol) ||
+        this.reachesUntypedParameter(symbol, facts)
+      ) {
+        candidates.delete(symbol);
+      }
+    }
+    if (candidates.size > 0 && pending.length > 0) {
+      const armSymbols = new Map<ts.Symbol, ReadonlySet<ts.Symbol>>();
+      for (const [symbol, declarations] of candidates) {
+        const classes = new Set<ts.Symbol>();
+        for (const declaration of declarations) {
+          const name = declaration.name;
+          if (name === undefined) continue;
+          const classSymbol = attempt(() => this.checker.getSymbolAtLocation(name));
+          if (classSymbol !== undefined) classes.add(classSymbol);
+        }
+        armSymbols.set(symbol, classes);
+      }
+      for (const entry of pending) {
+        if (candidates.size === 0) break;
+        // An interface-typed function handed to a callee that can invoke it
+        // with untyped values is an entry point this program does not check,
+        // whatever slot the function itself lands in.
+        for (const symbol of [...candidates.keys()])
+          if (this.escapesToUntypedCaller(entry, symbol, facts)) candidates.delete(symbol);
+        if (candidates.size === 0) break;
+        const target = attempt(entry.target);
+        if (target === undefined) continue;
+        const parts = target.isUnionType() ? ts.constituentTypes(target) : [target];
+        const targetHasUnit = parts.some(
+          (part) =>
+            (part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) !== 0,
+        );
+        for (const part of parts) {
+          const symbol = part.getSymbol();
+          if (symbol === undefined || !candidates.has(symbol)) continue;
+          // A function whose signature mentions the interface cannot be
+          // handed to an untyped caller: that caller can pass a value this
+          // pass cannot see.
+          if (this.escapesToUntypedCaller(entry, symbol, facts)) {
+            candidates.delete(symbol);
+            continue;
+          }
+          if (
+            !this.closedSourceValue(
+              entry.sourceType,
+              symbol,
+              armSymbols.get(symbol) ?? NO_SYMBOLS,
+              targetHasUnit,
+            )
+          ) {
+            candidates.delete(symbol);
+          }
+        }
+      }
+    }
+    for (const symbol of protocols)
+      this.closedProtocols.set(symbol, candidates.get(symbol) ?? null);
+  }
+
+  /** Whether a call argument whose type mentions `protocol` goes to a
+   * parameter that accepts any value, or to a generic observer: the callee
+   * can then call it with a receiver this program does not type-check. */
+  private escapesToUntypedCaller(
+    entry: {
+      sourceType: ts.Type;
+      contextual?: ts.Expression | undefined;
+      call?: { node: ts.CallExpression | ts.NewExpression; index: number } | undefined;
+    },
+    protocol: ts.Symbol,
+    facts: FlowFacts,
+  ): boolean {
+    if (entry.call === undefined || entry.contextual === undefined) return false;
+    if (!this.typeMentions(entry.sourceType, protocol, new Set(), 0)) return false;
+    const context = attempt(() => this.checker.getContextualType(entry.contextual!));
+    if (context === undefined) return false;
+    if (this.acceptsAnyValue(context)) return true;
+    // A callback whose signature mentions the interface can be invoked by
+    // the callee with values this program does not type-check.
+    if (this.checker.getCallSignatures(context).length > 0) return true;
+    if (facts.genericObservers.size === 0) return false;
+    const signature = attempt(() => this.checker.getResolvedSignature(entry.call!.node));
+    const declaration = signature?.declaration;
+    return (
+      declaration !== undefined &&
+      (facts.genericObservers.has(declaration) ||
+        (declaration.parent !== undefined && facts.genericObservers.has(declaration.parent)))
+    );
+  }
+
+  /** Whether every value of `source` that reaches a `protocol` slot is the
+   * interface itself or an instance of one of its native class arms (a unit
+   * only where the slot admits one). */
+  private closedSourceValue(
+    source: ts.Type,
+    protocol: ts.Symbol,
+    arms: ReadonlySet<ts.Symbol>,
+    targetHasUnit: boolean,
+  ): boolean {
+    const parts = source.isUnionType() ? ts.constituentTypes(source) : [source];
+    return parts.every((part) => {
+      if ((part.flags & ts.TypeFlags.Never) !== 0) return true;
+      if ((part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) !== 0)
+        return targetHasUnit;
+      if ((part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return false;
+      if ((part.flags & ts.TypeFlags.TypeParameter) !== 0) return false;
+      if ((part.flags & ts.TypeFlags.Object) === 0) return false;
+      const symbol = part.getSymbol();
+      return symbol !== undefined && (symbol === protocol || arms.has(symbol));
+    });
+  }
+
+  /** The program class arms of a method-only program interface, or null
+   * when the interface is not a closed shape (a property member, an
+   * optional/generic member, a declaration-file or JavaScript declaration, a
+   * generic implementing class, or no implementing class at all). */
+  private closedArmsFor(type: ts.Type): ts.ClassDeclaration[] | null {
+    const symbol = type.getSymbol();
+    if (symbol === undefined || (symbol.flags & ts.SymbolFlags.Interface) === 0) return null;
+    if ((type.getTypeParameters()?.length ?? 0) > 0) return null;
+    const declarations = symbol.declarations ?? [];
+    if (
+      declarations.length === 0 ||
+      !declarations.every((declaration) => {
+        const source = declaration.getSourceFile();
+        return !source.isDeclarationFile && !this.isStdlibFile(source);
+      })
+    )
+      return null;
+    const properties = attempt(() => this.checker.getPropertiesOfType(type));
+    if (properties === undefined || properties.length === 0) return null;
+    for (const property of properties) {
+      // A symbol-keyed method has no property-access spelling for the
+      // union dispatch to lower.
+      if (ts.symbolName(property).startsWith("__@")) return null;
+      const declarations = property.declarations ?? [];
+      const declaration = declarations[0];
+      if (
+        declarations.length !== 1 ||
+        declaration === undefined ||
+        !ts.isMethodSignatureDeclaration(declaration)
+      )
+        return null;
+      if (declaration.questionToken !== undefined || declaration.typeParameters !== undefined)
+        return null;
+      if (
+        declaration.parameters.nodes.some(
+          (param) =>
+            param.dotDotDotToken ||
+            param.questionToken ||
+            param.initializer ||
+            param.type === undefined,
+        )
+      )
+        return null;
+      // A member that names the interface again would map recursively: one
+      // occurrence would fall back to the checked view inside an interface
+      // otherwise stored natively.
+      if (this.memberMentions(type, property, symbol, new Set(), 0)) return null;
+    }
+    if (
+      (attempt(() => this.checker.getIndexInfosOfType(type))?.length ?? 0) > 0 ||
+      (attempt(() => this.checker.getCallSignatures(type))?.length ?? 0) > 0 ||
+      (attempt(() => this.checker.getConstructSignatures(type))?.length ?? 0) > 0
+    )
+      return null;
+    // A structural implementation is never a native class arm, however it
+    // reaches an interface slot (an inferred array, a variable, a call).
+    for (const literal of this.programLiterals) {
+      const literalType = attempt(() => this.checker.getTypeAtLocation(literal));
+      if (
+        literalType !== undefined &&
+        attempt(() => this.checker.isTypeAssignableTo(literalType, type))
+      )
+        return null;
+    }
+    const arms: ts.ClassDeclaration[] = [];
+    for (const declaration of this.programClasses) {
+      const source = declaration.getSourceFile();
+      if (source.isDeclarationFile || this.isStdlibFile(source) || isJsSourceFile(source)) continue;
+      const modifiers = declaration.modifiers?.nodes ?? [];
+      if (
+        modifiers.some(
+          (modifier) =>
+            modifier.kind === ts.SyntaxKind.AbstractKeyword ||
+            modifier.kind === ts.SyntaxKind.DeclareKeyword,
+        )
+      )
+        continue;
+      const name = declaration.name;
+      if (name === undefined) continue;
+      if ((declaration.typeParameters?.nodes.length ?? 0) > 0) return null;
+      const classSymbol = attempt(() => this.checker.getSymbolAtLocation(name));
+      if (classSymbol === undefined) continue;
+      const classType = attempt(() => this.checker.getDeclaredTypeOfSymbol(classSymbol));
+      if (classType === undefined) continue;
+      if (!attempt(() => this.checker.isTypeAssignableTo(classType, type))) continue;
+      arms.push(declaration);
+    }
+    return arms.length === 0 ? null : arms;
+  }
+
+  /** Whether the member's type mentions the interface `type` (directly or
+   * through an array, collection, promise, record or function signature). */
+  private memberMentions(
+    type: ts.Type,
+    property: ts.Symbol,
+    iface: ts.Symbol,
+    seen: Set<ts.Type>,
+    depth: number,
+  ): boolean {
+    return this.typeMentions(this.checker.getTypeOfSymbol(property), iface, seen, depth);
+  }
+
+  private typeMentions(
+    value: ts.Type,
+    iface: ts.Symbol,
+    seen: Set<ts.Type>,
+    depth: number,
+  ): boolean {
+    if (depth > 6 || seen.has(value)) return false;
+    seen.add(value);
+    if (value.getSymbol() === iface) return true;
+    if (value.isUnionType() || value.isIntersectionType())
+      return ts
+        .constituentTypes(value)
+        .some((part) => this.typeMentions(part, iface, seen, depth + 1));
+    if (value.isTypeReference())
+      return this.checker
+        .getTypeArguments(value)
+        .some((argument) => this.typeMentions(argument, iface, seen, depth + 1));
+    if ((value.flags & ts.TypeFlags.Object) !== 0) {
+      for (const property of this.checker.getPropertiesOfType(value))
+        if (this.typeMentions(this.checker.getTypeOfSymbol(property), iface, seen, depth + 1))
+          return true;
+      for (const signature of this.checker.getSignaturesOfType(value, ts.SignatureKind.Call)) {
+        if (
+          this.typeMentions(
+            this.checker.getReturnTypeOfSignature(signature),
+            iface,
+            seen,
+            depth + 1,
+          )
+        )
+          return true;
+        for (const parameter of signature.getParameters())
+          if (this.typeMentions(this.checker.getTypeOfSymbol(parameter), iface, seen, depth + 1))
+            return true;
+      }
+    }
+    return false;
   }
 
   /** The program classes a value asserted from `unknown` or `any` to
@@ -2276,11 +2742,19 @@ export class ClassProtocols {
     );
     const received = new Set<ts.Type>();
     const proxied = new Set<ts.Type>();
+    const proxiedIndexed: ts.Type[] = [];
     for (const { index, sourceType, proxy } of candidates) {
       const target = attempt(sites[index]!.target);
       const parts =
         target === undefined ? [] : target.isUnionType() ? ts.constituentTypes(target) : [target];
       for (const part of parts) {
+        // A Proxy flowing into a numeric-index interface keeps identity:
+        // its traps answer `v[i]` and `v[i] = x`, which a record layout
+        // cannot (see usesCheckedIdentity).
+        if (proxy && this.indexedCollectionType(part)) {
+          proxiedIndexed.push(part);
+          continue;
+        }
         const value = this.dictionaryValueType(part);
         // A dictionary of `unknown` or `any` values is checked-dynamic already.
         if (value === undefined || (value.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) !== 0)
@@ -2290,7 +2764,7 @@ export class ClassProtocols {
           received.add(value);
       }
     }
-    if (received.size === 0 && proxied.size === 0) return;
+    if (received.size === 0 && proxied.size === 0 && proxiedIndexed.length === 0) return;
     // The dictionary values the program writes through or observes.
     const seen = new Set<ts.Type>();
     for (const node of [...writeNodes, ...observedNodes]) {
@@ -2304,13 +2778,49 @@ export class ClassProtocols {
     }
     for (const value of received) if (seen.has(value)) this.dictionaryViews.add(value);
     for (const value of proxied) this.dictionaryViews.add(value);
+    for (const type of proxiedIndexed) {
+      this.indexedViews.add(type);
+      const symbol = type.getSymbol();
+      if (symbol !== undefined) this.indexedViewSymbols.add(symbol);
+      // The type may have been asked earlier in this walk (a target check);
+      // forget that answer so the identity set decides from now on.
+      this.answers.delete(type);
+    }
+  }
+
+  /** A named interface or type literal with a numeric index signature and
+   * no class layout: a Proxy flowing into it keeps checked identity. A
+   * program class instance keeps its native layout (a Proxy is not an
+   * instance of the class), and arrays and tuples keep their element
+   * storage. */
+  private indexedCollectionType(type: ts.Type): boolean {
+    if ((type.flags & ts.TypeFlags.Object) === 0) return false;
+    if (this.checker.isArrayType(type) || this.checker.isTupleType(type)) return false;
+    if (this.checker.getCallSignatures(type).length > 0) return false;
+    if (this.isProgramClassInstance(type)) return false;
+    return this.checker
+      .getIndexInfosOfType(type)
+      .some((index) => (index.keyType.flags & ts.TypeFlags.Number) !== 0);
   }
 
   /** `new Proxy(target, handler)` over the standard library's Proxy
    * constructor: the one construction the compiler lowers to a live native
    * proxy (expressions/native-proxy.ts), a value a dictionary cannot copy. */
-  private nativeProxyConstruction(expr: ts.Expression): boolean {
+  private nativeProxyConstruction(expr: ts.Expression, depth = 0): boolean {
     while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+    // A const binding of a Proxy is the same live object: follow its
+    // initializer so `const p = new Proxy(...); return p` keeps identity.
+    if (ts.isIdentifier(expr) && depth < 8) {
+      const declaration = attempt(() => this.checker.getSymbolAtLocation(expr))?.valueDeclaration;
+      if (
+        declaration !== undefined &&
+        ts.isVariableDeclaration(declaration) &&
+        declaration.initializer !== undefined &&
+        (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+      )
+        return this.nativeProxyConstruction(declaration.initializer, depth + 1);
+      return false;
+    }
     if (!ts.isNewExpression(expr) || !ts.isIdentifier(expr.expression)) return false;
     if (expr.expression.text !== "Proxy") return false;
     const symbol = attempt(() => this.checker.getSymbolAtLocation(expr.expression));
@@ -2412,6 +2922,11 @@ export class ClassProtocols {
     if ((type.flags & ts.TypeFlags.Object) === 0) return undefined;
     if (this.checker.isArrayType(type) || this.checker.isTupleType(type)) return undefined;
     if (this.checker.getCallSignatures(type).length > 0) return undefined;
+    // A type with a named member is not a dictionary. A class instance's
+    // own and base declarations answer that without the checker's flattened
+    // list, which carries the whole inherited surface.
+    const symbol = type.getSymbol();
+    if (symbol !== undefined && this.instanceHasMembers(symbol)) return undefined;
     if (this.checker.getPropertiesOfType(type).length > 0) return undefined;
     return this.checker
       .getIndexInfosOfType(type)
@@ -2670,6 +3185,19 @@ export class ClassProtocols {
     return symbol !== undefined && this.collectionViews.has(symbol);
   }
 
+  /** The program classes every value of a closed class protocol can be, or
+   * null when the live checked-dynamic view must be kept. A closed protocol
+   * is a method-only program interface that every program class structurally
+   * implementing is a native arm for, and whose every flow site in the
+   * program supplies one of those class instances (never a literal, `any`,
+   * or an observed/loose value). */
+  closedProtocolClasses(type: ts.Type): readonly ts.ClassDeclaration[] | null {
+    this.index();
+    const symbol = type.getSymbol();
+    if (symbol === undefined) return null;
+    return this.closedProtocols.get(symbol) ?? null;
+  }
+
   /** Class-backed protocols require live receiver dispatch. Other interfaces,
    * including factories backed by static methods and ordinary records of
    * closures, retain their fixed native layouts. */
@@ -2692,6 +3220,8 @@ export class ClassProtocols {
     const view = type.getSymbol();
     const answer =
       this.protocol(type) ||
+      this.indexedViews.has(type) ||
+      (view !== undefined && this.indexedViewSymbols.has(view)) ||
       (dictionaryValue !== undefined && this.dictionaryViews.has(dictionaryValue)) ||
       // A record view of a Map or Set answers through the collection itself.
       (view !== undefined && this.collectionViews.has(view));
@@ -2702,7 +3232,6 @@ export class ClassProtocols {
   private protocol(type: ts.Type): boolean {
     const protocols = this.index();
     const symbol = type.getSymbol();
-    const properties = this.checker.getPropertiesOfType(type);
     if (symbol && protocols.has(symbol)) return true;
     // A mapped view whose source cannot carry the marking was recorded
     // itself (index): the receiver-dependent literal typed as it needs the
@@ -2726,6 +3255,7 @@ export class ClassProtocols {
         ))
     )
       return false;
+    const properties = this.checker.getPropertiesOfType(type);
     for (const property of properties) {
       const memberType = this.checker.getTypeOfSymbol(property);
       if (this.checker.getCallSignatures(memberType).length === 0) continue;

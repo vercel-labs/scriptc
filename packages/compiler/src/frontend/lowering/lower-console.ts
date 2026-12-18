@@ -1480,21 +1480,25 @@ export function lowerConsoleMethodCall(
     case "profileEnd":
     case "timeStamp": {
       // Inspector-only: without an attached session these print nothing.
-      // V8 still converts the first argument to a string, so only
-      // primitive arguments lower.
+      // Node still evaluates every argument in source order and applies
+      // ToString to the FIRST one (a Symbol, or an object whose toString
+      // throws, raises its TypeError); the rest are ignored. A compiled
+      // program has no inspector, so that is the whole behavior.
+      if (args.length === 0) return seq([], noop(loc), loc);
       const stmts: IrStmt[] = [];
-      for (const arg of args) {
+      const first = lowerer.lowerExpr(args[0]!);
+      const firstSlot = lowerer.declareHiddenLocal("%consoleTimestamp", first.type);
+      stmts.push({ kind: "varDecl", localId: firstSlot.id, init: first, loc });
+      for (const arg of args.slice(1)) {
         const value = lowerer.lowerExpr(arg);
-        const k = value.type.kind;
-        if (k !== "string" && k !== "f64" && k !== "bool" && k !== "undefinedT" && k !== "nullT") {
-          lowerer.noLowering(
-            `console.${member} with a '${lowerer.fmt(value.type)}' argument`,
-            arg,
-            "pass a string label",
-          );
-        }
         if (value.kind !== "unitLit") stmts.push({ kind: "exprStmt", expr: value, loc });
       }
+      const boxed = lowerer.coerceInto(args[0]!, varRef(firstSlot.id, firstSlot.type, loc), DYN);
+      stmts.push({
+        kind: "exprStmt",
+        expr: { kind: "toString", operand: boxed, type: STRING, loc },
+        loc,
+      });
       return seq(stmts, noop(loc), loc);
     }
   }

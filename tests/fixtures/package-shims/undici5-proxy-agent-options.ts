@@ -129,6 +129,7 @@ async function main(): Promise<void> {
   await cell("requestTls timeout", plain, () => new ProxyAgent({ uri, requestTls: { timeout: 5000 } }));
   await cell("requestTls keepAlive", plain, () => new ProxyAgent({ uri, requestTls: { keepAlive: false } }));
   await cell("requestTls servername, plain origin", plain, () => new ProxyAgent({ uri, requestTls: { servername: "x.example" } }));
+  await cell("requestTls ciphers", plain, () => new ProxyAgent({ uri, requestTls: { ciphers: "TLS_AES_256_GCM_SHA384" } }));
   await cell("proxyTls timeout", plain, () => new ProxyAgent({ uri, proxyTls: { timeout: 5000 } }));
   await cell("proxyTls keepAlive", plain, () => new ProxyAgent({ uri, proxyTls: { keepAlive: false } }));
   await cell("proxyTls noDelay", plain, () => new ProxyAgent({ uri, proxyTls: { noDelay: false } }));

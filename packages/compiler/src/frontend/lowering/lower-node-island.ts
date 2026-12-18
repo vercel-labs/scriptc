@@ -22,7 +22,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import * as ts from "../ts7/adapter.js";
 import { fileWritesBinding } from "../binding-writes.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
-import { isJsSourceFile, locOf } from "../program.js";
+import { isJsSourceFile, isNodeEsmFile, locOf } from "../program.js";
 import { extendsElementOf } from "../heritage-elements.js";
 import { isRelativeSpecifier } from "../workspace-registry.js";
 import type { NodeApiMember } from "../node-api-import.js";
@@ -53,6 +53,7 @@ import { claimKey } from "./type-claims.js";
 import { classMethodValue } from "./class-method-values.js";
 import { funcTypeFromParamShapes } from "./call-signatures.js";
 import { resolveBareModule } from "../resolve.js";
+import { islandGraphNeedsImport, type IslandSourceParser } from "../../node-islands/tla-graph.js";
 import {
   nativeSubclassOfIslandDiag,
   nodeIslandBoundaryDiag,
@@ -487,6 +488,46 @@ function islandStatementActions(lowerer: Lowerer, sf: ts.SourceFile, stmt: ts.St
   return actions;
 }
 
+/** Whether a static import of the island module at `path` from `sf` needs
+ * the asynchronous `import()` load. Node's require(esm) refuses a graph
+ * that awaits at its top level (ERR_REQUIRE_ASYNC_MODULE), and answers an
+ * export named `'module.exports'` in place of the namespace, so a default
+ * import would read undefined. An ES module importer links and evaluates
+ * that graph with the ES module loader: the load is asynchronous and the
+ * importer's body starts only after it. Only an ES module importer can
+ * express that wait; a CommonJS importer keeps the synchronous load, where
+ * Node's own require(esm) semantics apply. */
+function islandLoadsAsynchronously(lowerer: Lowerer, sf: ts.SourceFile, path: string): boolean {
+  if (!isNodeEsmFile(sf, lowerer.program)) return false;
+  return (
+    islandGraphNeedsImport(path, lowerer.islandTlaMemo, islandFrontendParser(lowerer)) !== null
+  );
+}
+
+/** The frontend's syntax parser, when the lowering has one: the same parser
+ * the npm-static passes use, so the scan reads no package of its own. */
+export function islandFrontendParser(lowerer: Lowerer): IslandSourceParser | undefined {
+  const services = lowerer.frontendServices;
+  return services === undefined
+    ? undefined
+    : (file, source, kind) => services.parse(file, source, kind);
+}
+
+/** The load of an asynchronous island module: `nodeIsland.import(path)`, a
+ * promise of the module's namespace. lowerFileInit starts it where the
+ * import stands and assigns the module global after every dependency of the
+ * importing module has settled (an `await` that only a module marked
+ * asyncInitFiles can carry). */
+function asyncIslandModule(lowerer: Lowerer, path: string, loc: SrcLoc): IrExpr {
+  return {
+    kind: "libCall",
+    fn: "nodeIsland.import",
+    args: [islandLoadPath(lowerer, path, loc)],
+    type: { kind: "promise", inner: DYN },
+    loc,
+  };
+}
+
 /** A static import (or re-export) of an island package: loads the module
  * in the importer's %init header, in the statement's place among the
  * dependencies' %init calls, as Node evaluates it in source order. Returns
@@ -518,10 +559,17 @@ export function collectIslandImport(
     const exportLoc = locOf(stmt);
     const exported = islandModuleGlobal(lowerer, path);
     const initActions = islandStatementActions(lowerer, sf, stmt);
+    const asyncExport = islandLoadsAsynchronously(lowerer, sf, path);
+    if (asyncExport) {
+      lowerer.asyncInitFiles.add(sf);
+      lowerer.islandAsyncGlobals.add(exported.global.id);
+    }
     initActions.push({
       kind: "assign",
       localId: exported.global.id,
-      value: deferIslandModule(lowerer, path, exportLoc),
+      value: asyncExport
+        ? asyncIslandModule(lowerer, path, exportLoc)
+        : deferIslandModule(lowerer, path, exportLoc),
       loc: exportLoc,
     });
     for (const el of clause.elements.nodes) {
@@ -545,10 +593,17 @@ export function collectIslandImport(
   const loc = locOf(stmt);
   const binding = islandModuleGlobal(lowerer, path);
   const actions = islandStatementActions(lowerer, sf, stmt);
+  const asyncImport = islandLoadsAsynchronously(lowerer, sf, path);
+  if (asyncImport) {
+    lowerer.asyncInitFiles.add(sf);
+    lowerer.islandAsyncGlobals.add(binding.global.id);
+  }
   actions.push({
     kind: "assign",
     localId: binding.global.id,
-    value: deferIslandModule(lowerer, path, loc),
+    value: asyncImport
+      ? asyncIslandModule(lowerer, path, loc)
+      : deferIslandModule(lowerer, path, loc),
     loc,
   });
   // CommonJS named imports: Node's namespace snapshots them once the
@@ -1312,9 +1367,20 @@ function unreceivableValue(
   const mapped = lowerer.mapTypeOf(declared);
   // A member with no native representation is refused where it is read.
   if (mapped === null || mapped.kind === "void") return null;
-  // Another view (the marking follows members), or a value that stays
-  // checked-dynamic for a reason of its own.
-  if (mapped.kind === "dyn") return unreceivableMember(lowerer, declared, path, seen, depth + 1);
+  // A shape whose members are read is another view of the island's own
+  // nested object, however its type spells it: a program type, an
+  // intersection (`Inner & { extra?: string }`) and a dictionary the program
+  // reads through a library alias (`byName: Record<string, Inner>`, an inline
+  // `{ level: number }`) all map to the checked value and all answer their
+  // members from that object. The walk follows the members, so a library type
+  // that maps to the checked value for a reason of its own (querystring's
+  // ParsedUrlQuery) is refused at the member that has no counterpart
+  // (`ParsedUrlQuery`'s index value is a `string[]`), not at the type.
+  if (mapped.kind === "dyn") {
+    if (hasMembers(lowerer, declared))
+      return unreceivableMemberEntries(lowerer, declared, path, seen, depth);
+    return { path, type: declared };
+  }
   // Byte views share their memory, and an island function is called through
   // the bridge behind a native closure.
   if (copiedType(lowerer, mapped) || mapped.kind === "func") return null;
@@ -1329,7 +1395,64 @@ function unreceivableValue(
   // A program class instance is the program's own object: an island can
   // only hand back one it was given, which the checked conversion unboxes.
   if (mapped.kind === "object" && programClassInstance(declared)) return null;
+  // A record is another view as well: the island hands its own nested object
+  // for the member, and each field or index value is read in turn (an inline
+  // `{ level: number }` among them). A tuple is a record by layout and an
+  // array at run time, so it keeps the refusal: the island's array has no
+  // native counterpart.
+  if (mapped.kind === "record") {
+    const shape = lowerer.shapes.get(mapped.shapeId);
+    return shape === undefined || shape.tuple
+      ? { path, type: declared }
+      : unreceivableMemberEntries(lowerer, declared, path, seen, depth);
+  }
   return { path, type: declared };
+}
+
+/** The first member of `type`'s own shape, a field or an index value, that
+ * an island value cannot be read into, walking each as another view.
+ * unreceivableMember's walk without its checked-identity gate: a record and a
+ * dictionary the program reads describe data, so their members alone decide,
+ * and a member of a kind that has no counterpart says so at its own path. */
+function unreceivableMemberEntries(
+  lowerer: Lowerer,
+  type: ts.Type,
+  path: string,
+  seen: Set<ts.Type>,
+  depth: number,
+): { path: string; type: ts.Type } | null {
+  if (depth > MAX_VIEW_DEPTH) return null;
+  if (seen.has(type)) return null;
+  seen.add(type);
+  const at = (name: string): string => (path === "" ? name : `${path}.${name}`);
+  for (const property of lowerer.checker.getPropertiesOfType(type)) {
+    const name = ts.symbolName(property);
+    // A symbol-keyed member is read through the object's own descriptor.
+    if (name.startsWith("__@")) continue;
+    const found = unreceivableValue(
+      lowerer,
+      lowerer.checker.getTypeOfSymbol(property),
+      at(name),
+      seen,
+      depth + 1,
+    );
+    if (found !== null) return found;
+  }
+  for (const index of lowerer.checker.getIndexInfosOfType(type)) {
+    const found = unreceivableValue(lowerer, index.type, at("[key]"), seen, depth + 1);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/** Whether `type` declares data the walk can follow: fields or index values.
+ * A library type that maps to the checked value for a reason of its own still
+ * names its members this way, and each of them is read in turn. */
+function hasMembers(lowerer: Lowerer, type: ts.Type): boolean {
+  return (
+    lowerer.checker.getPropertiesOfType(type).length > 0 ||
+    lowerer.checker.getIndexInfosOfType(type).length > 0
+  );
 }
 
 /** An instance of a class the program declares. */
@@ -1877,6 +2000,13 @@ function handleUseOk(lowerer: Lowerer, node: ts.Expression): boolean {
   }
   if (ts.isVariableDeclaration(p) && p.initializer === n && ts.isIdentifier(p.name))
     return islandHandleBinding(lowerer, p.name);
+  // An array pattern reads its elements from the value, which is how an
+  // island tuple (`const [state, setState] = useState(...)`) reaches the
+  // program: the elements keep island operations (a state array, a dispatch
+  // function), and copying the tuple would copy a member that has no native
+  // form.
+  if (ts.isVariableDeclaration(p) && p.initializer === n && ts.isArrayBindingPattern(p.name))
+    return true;
   if (ts.isBinaryExpression(p) && isIslandIdentityTest(lowerer, p)) return true;
   return ts.isExpressionStatement(p) || ts.isVoidExpression(p);
 }

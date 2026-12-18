@@ -21,6 +21,20 @@ export const fsSignatures = defineLibFnSignatures({
   "fs.readFileSync": { argTypes: [STRING, STRING], result: STRING },
   "fs.readFileEncoded": { argTypes: [STRING, STRING], result: STRING },
   "fs.readFdEncoded": { argTypes: [F64, STRING], result: STRING },
+  /** readFileSync over an untyped file descriptor: Node's options ladder,
+   * then getValidatedFd, then the read of the caller's descriptor, which
+   * stays open. Answers the string, Buffer or unchecked value the options
+   * select. */
+  "fs.readFdDyn": { argTypes: [DYN, DYN, STRING], result: DYN },
+  /** readFileSync over an untyped file descriptor with no options: the
+   * caller's Buffer. */
+  "fs.readFdBytesDyn": { argTypes: [DYN, STRING], result: BYTES_U8 },
+  /** writeFileSync and appendFileSync over an untyped file descriptor: the
+   * data at the descriptor's current offset, the descriptor left open. */
+  "fs.writeFdDyn": { argTypes: [DYN, DYN, STRING], result: VOID },
+  /** The same over a descriptor with an options argument the descriptor
+   * lowering does not model: a named refusal (SC2020). */
+  "fs.writeFdOptionsDyn": { argTypes: [DYN, DYN, DYN, STRING], result: VOID },
   /** readFileSync(path) — the Buffer read (+1 bytes); throws catchably
    * like the utf8 form. */
   "fs.readFileSyncBuf": { argTypes: [STRING], result: BYTES_U8 },
@@ -374,6 +388,10 @@ export const fsSignatures = defineLibFnSignatures({
   "fs.fsStreamPropDyn": { argTypes: [null, STRING], result: DYN },
   "fs.fsStreamClose": { argTypes: [null], result: VOID },
   "fs.fsStreamCloseCb": { argTypes: [null, funcOf([], VOID)], result: VOID },
+  /** `x instanceof fs.ReadStream` / `fs.WriteStream` over the native stream
+   * behind a stream handle, walked through the prototype chain. */
+  "fs.streamIs": { argTypes: [null, F64], result: BOOL },
+  "fs.streamIsDyn": { argTypes: [DYN, F64], result: BOOL },
   /** The Buffer forms of fs: readFileSync(path) with NO
    * encoding → bytes<u8> (+1), writeFileSync/appendFileSync(path, bytes), and the
    * fs/promises readFile(path) no-encoding form (an already-settled

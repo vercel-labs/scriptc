@@ -24,7 +24,15 @@ import {
   sortArms,
   typeEquals,
 } from "../../../ir/ir.js";
-import type { IrExpr, IrLocal, IrRecordShape, IrStmt, IrType, SrcLoc } from "../../../ir/ir.js";
+import type {
+  IrExpr,
+  IrLocal,
+  IrRecordShape,
+  IrStmt,
+  IrType,
+  IrUnionDef,
+  SrcLoc,
+} from "../../../ir/ir.js";
 import { isCjsExportTableLiteral, isJsSourceFile, locOf } from "../../program.js";
 import { NARROW_FIRST } from "../surfaces.js";
 import {
@@ -909,6 +917,138 @@ function literalUnionArmOf(
   return recordArms.find((a) => a.shapeId === only) ?? null;
 }
 
+/** Scalar kinds: a value of one of these is a primitive (or a unit), so it
+ * carries no properties and cannot hold a key a literal writes. */
+const SCALAR_ARM_KINDS: ReadonlySet<IrType["kind"]> = new Set([
+  "string",
+  "f64",
+  "bool",
+  "bigint",
+  "symbol",
+  "nullT",
+  "undefinedT",
+  "void",
+]);
+
+/** The keys a fresh object literal writes, or null when the literal is not
+ * a plain property list (a spread, method, accessor or computed name) or a
+ * written value may be undefined, any or unknown: the union reads those as
+ * the key left out (the `7034-optional-field-union-routes` case). */
+export function literalWrittenKeys(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression,
+): Set<string> | null {
+  const keys = new Set<string>();
+  const mayBeAbsent = (value: ts.Expression): boolean => {
+    const t = lowerer.typeOf(value);
+    if ((t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
+    if ((t.flags & ts.TypeFlags.Undefined) !== 0) return true;
+    return (
+      t.isUnionType() &&
+      ts
+        .constituentTypes(t)
+        .some(
+          (part) =>
+            (part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0,
+        )
+    );
+  };
+  for (const prop of literal.properties.nodes) {
+    if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return null;
+    if (ts.isComputedPropertyName(prop.name)) return null;
+    const name = propNameText(lowerer, prop.name);
+    // `__proto__: v` sets the prototype, not an own key.
+    if (name === "__proto__") return null;
+    const value = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+    if (mayBeAbsent(value)) return null;
+    keys.add(name);
+  }
+  return keys.size > 0 ? keys : null;
+}
+
+/** The record arm of `def` whose field names are exactly the keys a fresh
+ * literal writes, when no other arm may hold those keys. Another record arm
+ * that names one of them (or carries an index signature), or an arm of a
+ * kind that could hold them, makes the value ambiguous. Only scalars and
+ * records missing every written key are ruled out. Null when no single arm
+ * is the literal's. */
+export function writtenKeysArm(
+  lowerer: Lowerer,
+  def: IrUnionDef,
+  keys: ReadonlySet<string> | null,
+): (IrType & { kind: "record" }) | null {
+  if (keys === null || keys.size === 0) return null;
+  let chosen: (IrType & { kind: "record" }) | null = null;
+  for (const arm of def.arms) {
+    if (arm.kind === "record") {
+      const shape = lowerer.shapes.get(arm.shapeId);
+      if (!shape || shape.tuple || shapeHasAccessorSlots(shape) || shape.indexValue) return null;
+      const names = shape.fields.map((f) => f.name);
+      const exact = names.length === keys.size && [...keys].every((k) => names.includes(k));
+      if (!exact) {
+        // A record that declares a written key may hold the literal; one
+        // that declares none of them cannot.
+        if ([...keys].some((k) => names.includes(k))) return null;
+        continue;
+      }
+      if (chosen !== null) return null; // several arms name exactly these keys
+      chosen = arm;
+      continue;
+    }
+    if (!SCALAR_ARM_KINDS.has(arm.kind)) return null;
+  }
+  return chosen;
+}
+
+/** The arm keeps the field types the checker context names for the keys it declares. An assertion
+ * can name a different type for a written key (`{ v: { a, b } } as { v?: Other }`): the literal
+ * converts at the arm's layout only when the two agree, and the assertion's own conversion keeps
+ * the rest. */
+export function armKeepsContextFieldTypes(
+  lowerer: Lowerer,
+  arm: IrType & { kind: "record" },
+  contextual: IrType | null,
+): boolean {
+  if (!contextual || contextual.kind !== "record") return true;
+  const armShape = lowerer.shapes.get(arm.shapeId);
+  const contextShape = lowerer.shapes.get(contextual.shapeId);
+  if (!armShape || !contextShape) return true;
+  for (const field of armShape.fields) {
+    const match = contextShape.fields.find((other) => other.name === field.name);
+    if (match && !typeEquals(match.type, field.type)) return false;
+  }
+  return true;
+}
+
+/** Every value the literal writes is already assignable to the field the
+ * checker context names for that key, so building at the arm's layout
+ * converts each value the way the context does. An assertion can be what
+ * makes a value fit (`{ v: unionValue } as { v?: R }`, comparable to `R` but
+ * not assignable to it): the arm's layout then converts the value without
+ * the assertion's checked conversion and refuses it (SC2002/SC2003). */
+export function writtenValuesFitContext(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression,
+  contextual: ts.Type | undefined,
+): boolean {
+  if (contextual === undefined) return true;
+  for (const prop of literal.properties.nodes) {
+    if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return false;
+    if (ts.isComputedPropertyName(prop.name)) return false;
+    const field = lowerer.checker.getPropertyOfType(contextual, propNameText(lowerer, prop.name));
+    if (!field) continue;
+    const value = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+    if (
+      !lowerer.checker.isTypeAssignableTo(
+        lowerer.typeOf(value),
+        lowerer.checker.getTypeOfSymbol(field),
+      )
+    )
+      return false;
+  }
+  return true;
+}
+
 /** `{ ...unknownValue }` into a pure index-signature record (headers
  * forwarded from an untyped parameter): Node copies the source's own
  * enumerable keys in order, and spreads nothing for null, undefined,
@@ -1534,7 +1674,9 @@ export function lowerObjectLiteral(
           !recordArms.some((a) => a.shapeId === ownShapeId) ||
           expr.properties.nodes.some(ts.isSpreadAssignment)
         ) {
-          const arm = literalUnionArmOf(lowerer, expr, tsType, recordArms);
+          const arm =
+            literalUnionArmOf(lowerer, expr, tsType, recordArms) ??
+            (def ? writtenKeysArm(lowerer, def, literalWrittenKeys(lowerer, expr)) : null);
           if (arm) mapped = arm;
         }
       }
@@ -2803,7 +2945,8 @@ export function lowerObjectLiteral(
         // A runtime-optional source field (an unchecked indexed read the
         // checker calls present) keeps its undefined arm in the copy, as a
         // property initialized from that read would.
-        const promotedField = lowerer.isRuntimeOptionalField(srcType.shapeId, f.name)
+        const runtimeOptionalField = lowerer.isRuntimeOptionalField(srcType.shapeId, f.name);
+        const promotedField = runtimeOptionalField
           ? lowerer.runtimeOptionalWidening(f.type, targetType)
           : null;
         if (promotedField) {
@@ -2899,7 +3042,7 @@ export function lowerObjectLiteral(
           (f.type.kind === "union" && lowerer.armTag(f.type.unionId, UNDEFINED_T) >= 0) ||
           (f.optional === true && f.type.kind === "dyn");
         if (canBeAbsent) {
-          const present: IrExpr =
+          let present: IrExpr =
             obj.type.kind === "dyn"
               ? {
                   kind: "dynHasKey",
@@ -2909,6 +3052,48 @@ export function lowerObjectLiteral(
                   loc: locOf(prop),
                 }
               : lowerer.recordFieldPresent(obj, srcType.shapeId, f.name, locOf(prop));
+          // A source field that can hold the undefined arm and a target
+          // slot that cannot hold it: key presence alone would copy that
+          // arm into the slot, and the narrowing past the present-test traps
+          // on it. The copy takes the spread-override completion instead —
+          // present means the source holds the field AND its value arm, so
+          // an explicitly-undefined key keeps the earlier contributor, the
+          // stance the union-source form below takes. A slot that admits
+          // undefined itself (a promoted runtime-optional field, or a
+          // target field already `T | undefined`) copies the arm as is:
+          // there a present undefined replaces the earlier value, as Node
+          // does.
+          const narrowsUndefinedAway =
+            !runtimeOptionalField &&
+            f.type.kind === "union" &&
+            lowerer.armTag(f.type.unionId, UNDEFINED_T) >= 0 &&
+            targetType.kind !== "dyn" &&
+            !(targetType.kind === "union" && lowerer.armTag(targetType.unionId, UNDEFINED_T) >= 0);
+          if (obj.type.kind !== "dyn" && narrowsUndefinedAway && present.kind === "recordHas") {
+            present = {
+              kind: "logical",
+              op: "&&",
+              left: present,
+              right: {
+                kind: "unionIsTag",
+                unionId: (f.type as IrType & { kind: "union" }).unionId,
+                tag: lowerer.armTag((f.type as IrType & { kind: "union" }).unionId, UNDEFINED_T),
+                negated: true,
+                value: {
+                  kind: "recordGet",
+                  obj,
+                  shapeId: srcType.shapeId,
+                  field: f.name,
+                  type: f.type,
+                  loc: locOf(prop),
+                },
+                type: BOOL,
+                loc: locOf(prop),
+              },
+              type: BOOL,
+              loc: locOf(prop),
+            };
+          }
           const otherwise =
             at >= 0
               ? fields[at]!.value

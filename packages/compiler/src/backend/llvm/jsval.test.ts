@@ -44,6 +44,52 @@ function selfReading(): any {
   out += out;
   return out;
 }
+function expression(): any[] {
+  let out: any = "e";
+  return [(out += 1)];
+}
+let shared: any = "g";
+shared += "!";
+console.log(selfReading(), expression(), shared);
+`);
+  expect(calls(ir, "scr_js_add_move")).toBe(0);
+  expect(calls(ir, "scr_js_add")).toBe(3);
+});
+
+test("`binding += suffix` on a captured any binding adds into its box", async () => {
+  const ir = await llvmFor(`
+function captured(): any {
+  let out: any = "c";
+  const add = (s: string) => {
+    out += s;
+  };
+  const value = (s: string): any => (out += s);
+  add("+");
+  return [value("="), out];
+}
+function calling(): any {
+  let out: any = "c";
+  const next = (): string => {
+    out = "lost";
+    return "+";
+  };
+  const add = () => {
+    out += next();
+  };
+  add();
+  return out;
+}
+console.log(captured(), calling());
+`);
+  // The suffix of calling()'s update runs code that can rebind the box, so
+  // that update keeps the snapshot and the borrowing add.
+  expect(calls(ir, "scr_js_box_add")).toBe(2);
+  expect(calls(ir, "scr_js_add")).toBe(1);
+});
+
+test("32-bit targets keep the runtime add for a captured any binding", async () => {
+  const ir = await llvmFor(
+    `
 function captured(): any {
   let out: any = "c";
   const add = (s: string) => {
@@ -52,16 +98,12 @@ function captured(): any {
   add("+");
   return out;
 }
-function expression(): any[] {
-  let out: any = "e";
-  return [(out += 1)];
-}
-let shared: any = "g";
-shared += "!";
-console.log(selfReading(), captured(), expression(), shared);
-`);
-  expect(calls(ir, "scr_js_add_move")).toBe(0);
-  expect(calls(ir, "scr_js_add")).toBe(4);
+console.log(captured());
+`,
+    32,
+  );
+  expect(calls(ir, "scr_js_box_add")).toBe(0);
+  expect(calls(ir, "scr_js_add")).toBe(1);
 });
 
 test("32-bit targets keep the runtime add for every jsval update", async () => {

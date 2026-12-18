@@ -162,7 +162,11 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "buffer.transcode",
   "buffer.slowBuffer",
   "cp.spawnDynamic",
+  "cp.spawnSyncDynamic",
   "cp.checkArgs",
+  "cp.stdioInvalid",
+  "child.disconnect",
+  "process.disconnect",
   "child.onDyn",
   "text.decoderEncoding",
   "strdec.encoding",
@@ -398,7 +402,9 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.memoryNew",
   "wasm.tableNew",
   "wasm.globalNew",
-  "wasm.withoutNew",
+  "wasm.tagNew",
+  "wasm.exceptionNew",
+  "wasm.newRefusal",
   "wasm.moduleImports",
   "wasm.moduleExports",
   "wasm.moduleCustomSections",
@@ -422,6 +428,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   // proxy trap may run) and raise ECMA-402's RangeError and TypeError;
   // format raises RangeError for a time value out of range.
   "icu.numberFormatNew",
+  "icu.segmenterNew",
   "icu.listFormatNew",
   "icu.listFormatFormat",
   "icu.numberFormatFormat",
@@ -460,6 +467,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "insp.formatList",
   "insp.formatWithOptions",
   "insp.inspect",
+  "insp.inspectValue",
   "insp.inspectDir",
   // A getter the walk invokes renders its result, and that rendering can
   // refuse (SC2020) exactly like the walk's own.
@@ -512,6 +520,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "process.onUncaughtException",
   "process.offUncaughtException",
   "process.prependUncaughtException",
+  "process.onWorker",
+  "process.offWorker",
   "process.onSignal",
   "process.offSignal",
   "process.prependSignal",
@@ -799,12 +809,14 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // destroyed session throws.
   "http2.sessionAltsvc",
   "http2.sessionOrigin",
+  "http2.sessionOriginSet",
   "http2.streamRespondWait",
   "http2.streamSendTrailers",
   "http2.streamRespondWithFile",
   "http2.streamRespondWithFD",
   "http2.streamAdditionalHeaders",
   "http2.responseWriteInformation",
+  "http2.responseWriteEarlyHints",
   "http2.streamRespond",
   "http2.streamWrite",
   "http2.streamWriteBytes",
@@ -986,6 +998,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "perf.slidingSnapshot",
   "perf.resourceClear",
   "perf.resourceBufferSize",
+  "perf.addListener",
   "perf.measure",
   "perf.entries",
   "perf.clearMarks",
@@ -1047,6 +1060,8 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "http2.streamUndefCall",
   "http.reqH2StreamOrThrow",
   "http.resH2StreamOrThrow",
+  "navigator.language",
+  "navigator.languages",
   // A read of a declare-d const nothing defines: always throws Node's
   // catchable ReferenceError.
   "global.undefRead",
@@ -1123,6 +1138,10 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "promise.raceDynEntry",
   "dyn.hasKey",
   "dyn.in",
+  // `receiver.hasOwnProperty(k)` on a null-prototype dictionary, or on an own
+  // member that is not callable, throws Node's TypeError "<access> is not a
+  // function" (scr_dyn_require_own_method, before any key is read).
+  "dyn.requireOwnMethod",
   "child.kill",
   // child.dispose sends SIGTERM through the same kill path; a Node-island
   // child's kill may emit the synchronous 'error' that path can raise.
@@ -1263,6 +1282,11 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "qs.escape",
   "qs.escapeValue",
   "qs.parseCustom",
+  // qs.parseDynCustom calls the program's decodeURIComponent for every key and
+  // value (scr_dyn_call), and raises SC2020 when it answers a value that is
+  // not a string. A decoder that throws is Node's fallback, not a throw of
+  // this call.
+  "qs.parseDynCustom",
   "qs.stringifyCustom",
   "qs.separator",
   "qs.stringify",
@@ -1373,6 +1397,8 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "process.builtinUnsupported",
   "module.requireComputed",
   "module.resolveComputed",
+  "module.findPackageJSON",
+  "module.findPackageJSONMissing",
   "fs.callbackValue",
   "fs.callbackCall",
   "dyn.keyDelete",
@@ -1455,6 +1481,9 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.arrayLikeProtoCall",
   "process.chdir",
   "process.chdirDyn",
+  // Loading an addon throws Node's TypeErrors for a bad argument, and
+  // ERR_DLOPEN_FAILED for a file the platform loader cannot use.
+  "process.dlopen",
   // A worker's scr_process_abort raises Node's catchable
   // ERR_WORKER_UNSUPPORTED_OPERATION, which the program may catch; the main
   // thread settles stdout and raises SIGABRT, so the check after the call
@@ -1500,6 +1529,10 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "fs.readFileSync",
   "fs.writeFileSync",
   "fs.appendFileSync",
+  "fs.readFdDyn",
+  "fs.readFdBytesDyn",
+  "fs.writeFdDyn",
+  "fs.writeFdOptionsDyn",
   "fs.mkdirSync",
   "fs.rmSync",
   "fs.rmdirSync",
@@ -1884,6 +1917,7 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   "assert.eqBool",
   "assert.eqSym",
   "assert.eqDyn",
+  "assert.refResult",
   "assert.looseResult",
   "assert.deepResult",
   "assert.looseDeepResult",
@@ -2166,6 +2200,7 @@ export const ALWAYS_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "error.nodeThrow",
   "error.argTypeThrow",
   "error.propTypeThrow",
+  "cp.stdioInvalid",
   "array.foreignThrow",
   "fs.mkdtempChk",
   "fs.readFileChk",

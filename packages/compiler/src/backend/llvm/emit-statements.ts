@@ -572,6 +572,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         break;
       }
       if (emitter.emitMovedJsSelfAdd(s.localId, s.value)) break;
+      if (!s.initializes && emitter.emitBoxedJsSelfAdd(s.localId, s.value)) break;
       const b = emitter.binding(s.localId);
       if (
         emitter.walkBorrows.has(s.localId) &&

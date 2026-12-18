@@ -5901,6 +5901,39 @@ static void *scr_fs_rename_worker(void *payload) {
 }
 #endif
 
+/** Releases every queued callback-style operation without running it: the
+ * work queue, the completions the loop has not dispatched, and the jobs an
+ * earlier turn completed. WASI runs these operations on the loop thread, so a
+ * shut-down host-loop session leaves the closures it queued here, and the
+ * next session must not run them. */
+#ifndef SCR_ISOLATED_TLS
+static void scr_fs_rename_drop_queues(void) {
+  ScrFsRenameOp *work = scr_fs_rename_work;
+  ScrFsRenameOp *done = scr_fs_rename_done;
+  scr_fs_rename_work = NULL;
+  scr_fs_rename_work_tail = &scr_fs_rename_work;
+  scr_fs_rename_done = NULL;
+  scr_fs_rename_done_tail = &scr_fs_rename_done;
+  scr_fs_rename_pending_count = 0;
+  while (work != NULL) {
+    ScrFsRenameOp *next = work->next;
+    scr_fs_rename_op_release(work);
+    work = next;
+  }
+  while (done != NULL) {
+    ScrFsRenameOp *next = done->next;
+    scr_fs_rename_op_release(done);
+    done = next;
+  }
+  while (scr_fs_rename_next_turn != NULL) {
+    ScrFsRenameOp *next = scr_fs_rename_next_turn->next;
+    scr_fs_rename_op_release(scr_fs_rename_next_turn);
+    scr_fs_rename_next_turn = next;
+  }
+  scr_fs_rename_next_turn_tail = &scr_fs_rename_next_turn;
+}
+#endif
+
 /* Runs before the ordinary runtime atexit cleanup/audit (it is registered
  * lazily by the first rename request, after scr_init/scr_lib_init). Fatal
  * top-level or callback exceptions can stop the loop with requests still in
@@ -5931,30 +5964,8 @@ static void scr_fs_renames_shutdown(void) {
   }
   scr_fs_rename_lock_leave();
 #else
-  ScrFsRenameOp *work = scr_fs_rename_work;
-  ScrFsRenameOp *done = scr_fs_rename_done;
-  scr_fs_rename_work = NULL;
-  scr_fs_rename_work_tail = &scr_fs_rename_work;
-  scr_fs_rename_done = NULL;
-  scr_fs_rename_done_tail = &scr_fs_rename_done;
-  scr_fs_rename_pending_count = 0;
   scr_fs_rename_lock_leave();
-  while (work != NULL) {
-    ScrFsRenameOp *next = work->next;
-    scr_fs_rename_op_release(work);
-    work = next;
-  }
-  while (done != NULL) {
-    ScrFsRenameOp *next = done->next;
-    scr_fs_rename_op_release(done);
-    done = next;
-  }
-  while (scr_fs_rename_next_turn != NULL) {
-    ScrFsRenameOp *next = scr_fs_rename_next_turn->next;
-    scr_fs_rename_op_release(scr_fs_rename_next_turn);
-    scr_fs_rename_next_turn = next;
-  }
-  scr_fs_rename_next_turn_tail = &scr_fs_rename_next_turn;
+  scr_fs_rename_drop_queues();
 #endif
   /* A host-loop library reopens the pool on the next loop_init; executable
    * builds keep their historical shutdown bytes. */
@@ -10990,6 +11001,9 @@ void scr_loop_host_runtime_shutdown(void) {
   scr_fs_renames_shutdown();
 #endif
 #endif
+  /* WASI runs callback-style operations on the loop thread, so it keeps no
+   * work queue to drop: scr_loop_context_shutdown drops the completions the
+   * session queued. */
   scr_loop_context_shutdown();
   /* Reopen a fresh instance on the same thread: the termination sentinel a
    * shutdown installs would otherwise make the next session's first await

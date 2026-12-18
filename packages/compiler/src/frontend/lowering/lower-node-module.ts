@@ -826,12 +826,16 @@ export function lowerNodeModuleProperty(
     // itself, so evaluate the value (its own effects and exceptions stand)
     // and answer the keyed read on it, which is undefined for a plain object.
     const checked = moduleRef;
+    // The value is evaluated ONCE: a call that parses, or a getter, must not
+    // run twice for one member read, and both the effects and the exceptions
+    // belong to that single evaluation.
+    const viewValue = lowerer.declareHiddenLocal("%moduleViewValue", DYN);
     return {
       kind: "seqExpr",
-      stmts: [{ kind: "exprStmt", expr: checked.value, loc: checked.loc }],
+      stmts: [{ kind: "varDecl", localId: viewValue.id, init: checked.value, loc: checked.loc }],
       result: {
         kind: "dynKeyGet",
-        value: checked.value,
+        value: varRef(viewValue.id, DYN, checked.loc),
         key: strLit(member, checked.loc),
         type: DYN,
         loc: checked.loc,

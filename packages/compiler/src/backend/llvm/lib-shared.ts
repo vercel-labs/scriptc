@@ -494,6 +494,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "perf.timerify": "scr_perf_timerify",
   "perf.resourceClear": "scr_perf_resource_clear",
   "perf.resourceBufferSize": "scr_perf_resource_buffer_size",
+  "perf.addListener": "scr_perf_add_listener",
+  "perf.onHandlerSet": "scr_perf_on_handler_set",
   "perf.entryResourceNum": "scr_perf_entry_resource_num",
   "perf.entryResourceHas": "scr_perf_entry_resource_has",
   "perf.entryResourceStr": "scr_perf_entry_resource_str",
@@ -1700,6 +1702,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "child.propsResolve": "scr_dyn_promise_resolve_hp",
   "dyn.typeof": "scr_dyn_typeof",
   "dyn.objectTag": "scr_dyn_object_tag_of",
+  "dyn.tagValue": "scr_dyn_tag_value",
   "dyn.freeze": "scr_dyn_freeze",
   "dyn.isFrozen": "scr_dyn_is_frozen",
   "class.defineField": "scr_class_define_field",
@@ -2764,6 +2767,9 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   // loop a program that only marks would never run the callback (Node's
   // loop drains that immediate), and the queued dispatch would leak.
   "perf.observerNew",
+  "perf.resourceMark",
+  "perf.addListener",
+  "perf.onHandlerSet",
   "abort.controllerNew",
   // AbortSignal.abort(), any and any over an array literal create signal
   // engines whose listeners report exceptions from a nextTick, so the loop

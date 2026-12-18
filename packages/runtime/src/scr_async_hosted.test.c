@@ -362,7 +362,7 @@ static void hosted_ticks_report_their_hooks(void) {
   ScrNtick *migrated = scr_mem_calloc(sizeof *migrated);
   assert(migrated != NULL);
   migrated->cb = scr_closure_new((void *)hosted_tick_callback, 0);
-  migrated->async_ids = scr_async_track("TickObject", 10);
+  migrated->async_ids = scr_async_track("TickObject", 10, scr_dyn_new_obj());
   assert(hosted_tick_ids_len == 1);
   scr_hosted_tick(migrated);
   scr_process_in_exit = false;

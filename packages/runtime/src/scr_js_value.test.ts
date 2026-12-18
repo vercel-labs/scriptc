@@ -53,6 +53,12 @@ const cases = [
   "primitive-suffixes",
   "append-in-place",
   "adopt-unboxes",
+  "box-append-in-place",
+  "box-shared-copies",
+  "box-general",
+  "box-self-append",
+  "box-shared-short-strings",
+  "box-surrogate-seam",
 ];
 
 test.skipIf(process.platform === "win32").each(cases)(

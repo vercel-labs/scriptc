@@ -54,8 +54,12 @@ typedef struct ScrHttpH2Ops {
   /* Send a 1xx informational HEADERS block (res.writeContinue/
    * writeEarlyHints/writeInformation): :status first, then the set
    * headers, no END_STREAM. Throws catchably on an invalid status. */
-  void (*write_info)(void *stream, double status, ScrStr *const *names,
+  bool (*write_info)(void *stream, double status, ScrStr *const *names,
                      ScrStr *const *values, size_t nheaders);
+  /* The h2 unit's per-field rule for an informational block's headers:
+   * pseudo-header, token and connection-specific validation in the given
+   * order. False with the throw pending. */
+  bool (*pairs_valid)(ScrArr *pairs);
   /* Body bytes the compat request handed to the program (or discarded):
    * the h2 receive window's credit for them returns to the peer. Borrows
    * the stream. */
@@ -242,6 +246,10 @@ void scr_http_res_write_head_n(ScrHttpRes *r, double status, ScrArr *names /*bor
 void scr_http_res_write_continue(ScrHttpRes *r);
 void scr_http_res_write_processing(ScrHttpRes *r);
 void scr_http_res_write_early_hints(ScrHttpRes *r, ScrArr *pairs /*borrowed: [name, value, ...] */);
+/* writeEarlyHints on the HTTP/2 compatibility response: Node validates the
+ * link (a missing one throws there) and sends the whole hints object in the
+ * 103 block; answers whether the block went out. */
+bool scr_http_res_write_early_hints_h2(ScrHttpRes *r, ScrArr *pairs);
 /* writeInformation(status[, headers]): the generic informational response,
  * status 100..199 but never 101; answers write()'s backpressure boolean. */
 bool scr_http_res_write_information(ScrHttpRes *r, double status, ScrArr *pairs /*borrowed, nullable*/);

@@ -924,6 +924,9 @@ function publicDetail(tier) {
     if (source === "compiler-feature:process.'unhandledRejection'") {
       return "An unhandled promise rejection reaches the listeners with the rejection value and the promise once the microtask queue drains, before the program's remaining work continues.";
     }
+    if (source === "compiler-feature:process.'worker'") {
+      return "Delivers each Worker the compiled program creates on the next tick, with the creation-time AsyncLocalStorage store, to process.on/once/off, listeners, listenerCount, removeAllListeners and process.emit. In a program with a Node island delivery and introspection answer the compiled registry only and process.emit('worker', ...) is refused there; the listener receives no process receiver, and prependListener, prependOnceListener and using the registration's return value are refused.";
+    }
     if (source === "compiler-feature:process.SIGINT, SIGHUP, etc.") {
       return "Signal listeners keep the event loop alive and receive the signal's name and number; process.kill sends by name or number, and an unknown name throws ERR_UNKNOWN_SIGNAL.";
     }
@@ -1166,10 +1169,20 @@ function publicDetail(tier) {
     ) {
       return "Answers what the compiled binary itself provides: inspector, uv, cached_builtins and tls_ocsp are false because it links no V8 inspector, libuv, builtin code cache or OCSP request, typescript is false because it cannot load TypeScript at run time, and ipv6, tls, tls_alpn, tls_sni, require_module and debug keep their Node values.";
     }
+    if (source === "compiler-feature:perf_hooks.'resourcetimingbufferfull'")
+      return "Fires from the check phase once a resource entry overflows the buffer, to the addEventListener listeners and the onresourcetimingbufferfull attribute, and copies held entries in until the timeline fills; listeners run without `this` or an event target, removeEventListener and dispatchEvent are not lowered, and the drain stops on the first non-growing pass (avoiding Node v24.22.1's infinite spin while also truncating finite mid-drain clears).";
     if (source.startsWith("compiler-feature:http.")) {
       return tier.status === "supported"
         ? "Implemented by the node:http server lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http server subset.";
+    }
+    if (source === "compiler-feature:http2.http2session.state" && tier.status === "partial") {
+      return "Implemented for the documented node:http2 subset; its window fields do not reflect local resizing yet.";
+    }
+    if (source.startsWith("compiler-feature:http2.")) {
+      return tier.status === "supported"
+        ? "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node."
+        : "Implemented for the documented node:http2 subset.";
     }
     if (source.startsWith("compiler-feature:diagnostics_channel.")) {
       return "Published where Node publishes it, with the objects the program itself holds, whenever the channel has a subscriber; differential corpus programs pin the order and the payloads under Node, and the notes record where a shape stays outside that parity.";

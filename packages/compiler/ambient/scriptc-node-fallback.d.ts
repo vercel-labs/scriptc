@@ -97,23 +97,25 @@ declare namespace NodeJS {
   }
   /* process.features: Node's flags, each with the value that holds for a
    * compiled binary (no inspector, not a debug build, no libuv, TLS and
-   * IPv6 present, no run-time TypeScript loading). A name Node does not
-   * define reads undefined through the index signature. */
+   * IPv6 present, no run-time TypeScript loading). The object is Node's:
+   * nine flags are writable data properties, the other four answer through
+   * getters, and a program may add keys of its own, whose values the index
+   * signature types. */
   interface ProcessFeatures {
-    readonly inspector: boolean;
-    readonly debug: boolean;
-    readonly uv: boolean;
-    readonly ipv6: boolean;
-    readonly tls_alpn: boolean;
-    readonly tls_sni: boolean;
-    readonly tls_ocsp: boolean;
-    readonly tls: boolean;
-    readonly openssl_is_boringssl: boolean;
+    inspector: boolean;
+    debug: boolean;
+    uv: boolean;
+    ipv6: boolean;
+    tls_alpn: boolean;
+    tls_sni: boolean;
+    tls_ocsp: boolean;
+    tls: boolean;
+    openssl_is_boringssl: boolean;
     readonly cached_builtins: boolean;
     readonly require_module: boolean;
     readonly quic: boolean;
     readonly typescript: "strip" | "transform" | false;
-    readonly [name: string]: boolean | "strip" | "transform" | undefined;
+    [name: string]: boolean | "strip" | "transform" | undefined;
   }
   interface ProcessRelease {
     name: string;
@@ -653,6 +655,10 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  on(event: "worker", listener: (worker: any) => void): void;
+  once(event: "worker", listener: (worker: any) => void): void;
+  off(event: "worker", listener: (worker: any) => void): void;
+  removeListener(event: "worker", listener: (worker: any) => void): void;
   /* 'uncaughtException' and 'uncaughtExceptionMonitor' — Node's process
    * error channel: the monitor listener observes a thrown error before the
    * default report, the handler listener replaces it, and origin names the
@@ -2039,6 +2045,12 @@ declare module "node:perf_hooks" {
       deliveryType?: string,
     ): PerformanceResourceTiming;
     setResourceTimingBufferSize(maxSize: number): void;
+    addEventListener(
+      type: string,
+      listener: ((event: Event) => void) | { handleEvent(event: Event): void } | null,
+      options?: AddEventListenerOptions | boolean,
+    ): void;
+    onresourcetimingbufferfull: ((event: Event) => void) | null;
     /* performance.toJSON(): nodeTiming, timeOrigin and the event-loop
      * utilization, in that key order. */
     toJSON(): any;

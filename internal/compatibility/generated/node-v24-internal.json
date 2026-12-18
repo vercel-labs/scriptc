@@ -73031,6 +73031,7 @@
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-require-esm/main.cjs",
           "tests/corpus/module-require-extensions/main.cjs"
         ]
@@ -73218,7 +73219,8 @@
         "evidence": "compiler-feature:modules.module",
         "tests": [
           "tests/corpus/cjs-module-object-metadata/main.cjs",
-          "tests/corpus/module-class-instance/main.cjs"
+          "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -73338,6 +73340,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73427,7 +73430,8 @@
         "evidence": "compiler-feature:modules.module",
         "tests": [
           "tests/corpus/cjs-module-object-metadata/main.cjs",
-          "tests/corpus/module-class-instance/main.cjs"
+          "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -73491,6 +73495,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73625,6 +73630,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73657,6 +73663,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73689,6 +73696,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73721,6 +73729,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73753,6 +73762,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73785,6 +73795,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73817,6 +73828,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"

@@ -1,0 +1,10 @@
+const { Writable } = require("node:stream");
+const w = new Writable({ write(chunk, enc, cb) { cb(); } });
+Object.defineProperty(w, "_writev", { configurable: true, get: undefined });
+console.log("read", String(w._writev));
+w.cork();
+w.write("a");
+w.on("finish", () => console.log("finish"));
+w.uncork();
+w.end();
+setTimeout(() => console.log("end"), 100);

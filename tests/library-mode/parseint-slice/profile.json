@@ -1,0 +1,19 @@
+{
+  "profile_format": 1,
+  "name": "conformance-parseint-slice",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "optimization": "speed",
+  "abi": {
+    "prefix": "kp_",
+    "init_symbol": "kp_init",
+    "sink_register_symbol": "kp_set_panic_sink",
+    "collect_symbol": "kp_collect",
+    "result_reset_symbol": null
+  },
+  "exports": [
+    { "export": "total", "symbol": "kp_total", "params": ["string"], "returns": "f64" },
+    { "export": "wide", "symbol": "kp_wide", "params": ["string"], "returns": "f64" },
+    { "export": "astralSplit", "symbol": "kp_astral_split", "params": [], "returns": "f64" }
+  ]
+}

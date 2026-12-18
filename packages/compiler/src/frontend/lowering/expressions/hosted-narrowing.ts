@@ -5,6 +5,7 @@ import {
   type IrType,
   type SrcLoc,
   UNDEFINED_T,
+  isUnitType,
   shapeHasAccessorSlots,
   typeEquals,
 } from "../../../ir/ir.js";
@@ -15,12 +16,15 @@ import {
  * name with `Record<"path", unknown>`. Each narrowed arm then maps to a
  * new record shape that is not an arm of the stored union, although the
  * value never changed layout. A stored record arm HOSTS a narrowed record
- * when both name the same members, each narrowed member refined to a
- * subset of the stored slot type (or to `unknown`); a member an assertion
- * attached to the stored shape (assertion-members.ts) may be missing from
- * the narrowed one. A required member the stored arm does not declare
- * cannot exist on its values: native records are closed, so `in` already
- * answers false there and the narrowed arm is uninhabited.
+ * when every narrowed member keeps a subset of its stored slot type (or
+ * becomes `unknown`), and every stored member the narrowed record does not
+ * name is absent-only (its slot holds nothing but units; the all-optional
+ * arm `{ host?: undefined }` that a union of `{}` and `{ host: string }`
+ * infers). A member an assertion attached to the stored shape
+ * (assertion-members.ts) may be missing from the narrowed one too. A
+ * required member the stored arm does not declare cannot exist on its
+ * values: native records are closed, so `in` already answers false there
+ * and the narrowed arm is uninhabited.
  *
  * Only unions of two or more record arms without a literal discriminant
  * qualify: discriminated unions narrow by their discriminant, and a
@@ -151,14 +155,28 @@ function recordHosts(lowerer: Lowerer, storedId: string, narrowedId: string): bo
   if (stored.indexValue || narrowed.indexValue) return false;
   const attached = lowerer.shapes.attachedNames(storedId);
   for (const sf of stored.fields) {
-    if (!narrowed.fields.some((nf) => nf.name === sf.name) && !attached.includes(sf.name))
-      return false;
+    if (narrowed.fields.some((nf) => nf.name === sf.name) || attached.includes(sf.name)) continue;
+    // A field whose every present value is a UNIT is an all-optional
+    // record's absent-only member (`{ host?: undefined }` from a union of
+    // `{}` and `{ host: string }`): the wider record answers the absent
+    // state for it, so a view that does not name it reads nothing the
+    // stored arm could contradict. A field that can hold a value keeps
+    // the stored arm out — dropping it would hide that value.
+    if (!unitOnlySlot(lowerer, sf.type)) return false;
   }
   for (const nf of narrowed.fields) {
     const sf = stored.fields.find((f) => f.name === nf.name);
     if (!sf || !slotRefines(lowerer, nf.type, sf.type)) return false;
   }
   return true;
+}
+
+/** Whether every arm of the slot type is a unit (`null` or `undefined`):
+ * the slot an all-optional record's absent-only field stores. A field
+ * that can also hold a value fails this and keeps its stored arm. */
+function unitOnlySlot(lowerer: Lowerer, type: IrType): boolean {
+  const arms = type.kind === "union" ? lowerer.unions.get(type.unionId)?.arms : undefined;
+  return arms !== undefined && arms.length > 0 && arms.every(isUnitType);
 }
 
 /** Whether a stored slot of type `stored` can be read as `narrowed`: the

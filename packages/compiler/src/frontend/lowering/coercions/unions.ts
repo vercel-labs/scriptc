@@ -11,25 +11,15 @@ import {
   planRecordUnionWrap,
   buildRecordUnionWrap,
   type UnionClassRoute,
+  type UnionRetagArm,
 } from "../union-retag.js";
 import { InternalCompilerError } from "../../../errors.js";
 import * as ts from "../../ts7/adapter.js";
 import type { IrExpr, IrType, SrcLoc } from "../../../ir/ir.js";
 import { BOOL, F64, isUnitType, STRING, typeEquals } from "../../../ir/ir.js";
 import { typeKey } from "../../type-mapper.js";
-import { widthFromOverflow } from "./structural-plans.js";
+import { armWidthLift } from "./structural-plans.js";
 import type { Lowerer } from "../lowerer.js";
-import type { WidthLift } from "../width-lift.js";
-
-/** An arm conversion reaches for the width plan of its record pair. A source
- * with an index signature can now supply a missing field from its overflow
- * map, so pairs that had no plan have one; a retag keeps the conversion it
- * took before that rule (reading the overflow across a retag would also link
- * the dynamic tier into a program that never reads one). */
-function armWidthLift(lowerer: Lowerer, src: IrType, dst: IrType): WidthLift | null {
-  if (widthFromOverflow(lowerer, src, dst)) return null;
-  return lowerer.widthLiftPlan(src, dst);
-}
 
 /** Validate the complete union conversion before interning helpers.
  * Recursive width plans close through the same in-progress pair guard;
@@ -39,7 +29,10 @@ export function unionRetagMappable(lowerer: Lowerer, fromId: string, toId: strin
   const to = lowerer.unions.get(toId);
   if (!from || !to) return false;
   const key = `u:${fromId}:${toId}`;
-  if (lowerer.coercions.planning.has(key)) return true;
+  if (lowerer.coercions.planning.has(key)) {
+    lowerer.coercions.planningHits++;
+    return true;
+  }
   lowerer.coercions.planning.add(key);
   try {
     return (
@@ -376,6 +369,53 @@ export function recordUnionRouteHelper(
       lowerer.applyWidthLift(lift, value, dst, loc),
     ),
   );
+  return name;
+}
+
+/** Retags a union with one record arm (plus units) whose site checker type
+ * proves the record arm belongs to `ownerTag` of the discriminated destination
+ * union rather than the structurally identical arm `identity`. */
+export function discriminatedSingleArmRetagHelper(
+  lowerer: Lowerer,
+  fromId: string,
+  toId: string,
+  recTag: number,
+  ownerTag: number,
+  loc: SrcLoc,
+): string | null {
+  const from = lowerer.unions.get(fromId);
+  const to = lowerer.unions.get(toId);
+  if (!from || !to) return null;
+  const source = from.arms[recTag];
+  const target = to.arms[ownerTag];
+  if (!source || !target) return null;
+  const lift = armWidthLift(lowerer, source, target);
+  if (!lift) return null;
+  const plan: UnionRetagArm[] = from.arms.map((arm, tag) => {
+    if (tag === recTag) return { kind: "direct", route: { tag: ownerTag, lift, values: [] } };
+    if (!isUnitType(arm)) return { kind: "trap" };
+    const id = to.arms.findIndex((candidate) => typeEquals(candidate, arm));
+    return id < 0
+      ? { kind: "trap" }
+      : { kind: "direct", route: { tag: id, lift: { how: "copy" }, values: [] } };
+  });
+  const key = `${fromId}:${toId}:arm:${recTag}>${ownerTag}`;
+  const existing = lowerer.coercions.retags.get(key);
+  const name = existing ?? keyedHelperName(lowerer, ROUTING_HELPERS.retag, key);
+  if (!existing) {
+    lowerer.coercions.retags.set(key, name);
+    lowerer.liftedFns.push(
+      buildUnionRetag(
+        name,
+        from,
+        to,
+        plan,
+        loc,
+        (armLift, value, dst) => lowerer.applyWidthLift(armLift, value, dst, loc),
+        (type) => lowerer.fmt(type),
+      ),
+    );
+  }
   return name;
 }
 

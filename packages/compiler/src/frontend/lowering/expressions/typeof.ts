@@ -15,7 +15,11 @@ import {
 } from "../../../ir/ir.js";
 import { lowerWebAssemblyTypeof } from "../builtins/webassembly.js";
 import { isNavigatorGlobal } from "../builtins/navigator.js";
-import { processHasIpc } from "../builtins/process.js";
+import {
+  processHasIpc,
+  processStreamHasMethod,
+  processStreamMemberOf,
+} from "../builtins/process.js";
 import { lowerPerfHooksTypeof } from "../builtins/performance.js";
 import {
   isNodeModuleValue,
@@ -25,7 +29,13 @@ import {
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { builtinModuleMemberCensus } from "../builtin-module-members.js";
 import { reflectOverNamespaceExpr } from "../builtin-namespace-probe.js";
-import { STRING_INDEX_METHODS, builtinModuleConstOf, stdlibGlobalNameOf } from "../surfaces.js";
+import {
+  STRING_INDEX_METHODS,
+  builtinModuleConstOf,
+  identifierReadSymbol,
+  isStdlibSymbol,
+  stdlibGlobalNameOf,
+} from "../surfaces.js";
 import {
   constructorGlobalTypeof,
   deferredSlotOr,
@@ -58,6 +68,55 @@ import { erasedGlobalBindingOf, programMayWriteGlobalName } from "../global-obje
 import { staticTypeofAnswer } from "../static-typeof.js";
 import { reboundRequireBindingOf } from "../rebindable-requires.js";
 import { builtinNamespaceBoxServes } from "../module-namespace-elements.js";
+import {
+  builtinMemberKind,
+  builtinMemberMayBeWritten,
+  builtinObjectOf,
+} from "../builtin-member-writes.js";
+
+/** `typeof <builtin namespace>.<member>` where the member is a FUNCTION on
+ * the namespace object: Node answers "function" for the own data property,
+ * and no value lowering is needed, exactly as the typed path's static answer
+ * (a `.ts` `typeof Intl.ListFormat` compiles statically). Asked before the
+ * generic namespace-object build, which for a JavaScript source would
+ * materialize every member of the namespace as a function value and report
+ * one refusal per member. The general answer stays when the program may
+ * replace the namespace object or the member. */
+function builtinNamespaceMemberTypeof(
+  lowerer: Lowerer,
+  expr: ts.TypeOfExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  let operand = expr.expression;
+  while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+  if (!ts.isPropertyAccessExpression(operand) || operand.questionDotToken) return null;
+  if (ts.isPrivateIdentifier(operand.name)) return null;
+  const owner = builtinObjectOf(lowerer, operand.expression);
+  if (owner === null || owner.includes(".")) return null;
+  const member = operand.name.text;
+  if (builtinMemberKind(owner, member) !== "f") return null;
+  if (programMayWriteGlobalName(lowerer, owner, expr)) return null;
+  if (builtinMemberMayBeWritten(lowerer, owner, member)) return null;
+  if (
+    ts.isIdentifier(operand.expression) &&
+    !isStdlibSymbol(lowerer, identifierReadSymbol(lowerer, operand.expression))
+  ) {
+    // A const/import alias (`const ns = JSON`): the read of the BINDING is
+    // part of Node's evaluation and throws while it is in its temporal dead
+    // zone (a closure the program calls before the declaration runs). Keep
+    // the folded answer, but evaluate that read first so the ReferenceError
+    // is not skipped.
+    const receiver = lowerer.lowerExpr(operand.expression);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+      result: { kind: "strLit", value: "function", type: STRING, loc },
+      type: STRING,
+      loc,
+    };
+  }
+  return { kind: "strLit", value: "function", type: STRING, loc };
+}
 
 export function lowerTypeofExpr(lowerer: Lowerer, expr: ts.TypeOfExpression, loc: SrcLoc): IrExpr {
   return withCycleBindingRead(lowerer, expr.expression, lowerTypeofAnswer(lowerer, expr, loc), loc);
@@ -128,6 +187,30 @@ function lowerTypeofAnswer(
   // answer "undefined".
   if (hostGlobalNameOfTypeofOperand(lowerer, expr.expression) !== null)
     return { kind: "strLit", value: "function", type: STRING, loc };
+  // A process stream value (or a `const` alias of one, however its
+  // annotation widens it) is the stream object; the stream model always
+  // answers its unconditional methods, so a typeof probe of one is a
+  // method.
+  {
+    let operand = expr.expression;
+    while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+    if (
+      ts.isPropertyAccessExpression(operand) &&
+      !operand.questionDotToken &&
+      ts.isIdentifier(operand.name) &&
+      processStreamMemberOf(lowerer, operand.expression) !== null
+    ) {
+      const member = processStreamMemberOf(lowerer, operand.expression)!;
+      if (processStreamHasMethod(member, operand.name.text))
+        return { kind: "strLit", value: "function", type: STRING, loc };
+    }
+    if (processStreamMemberOf(lowerer, operand) !== null)
+      return { kind: "strLit", value: "object", type: STRING, loc };
+  }
+  {
+    const builtinMember = builtinNamespaceMemberTypeof(lowerer, expr, loc);
+    if (builtinMember) return builtinMember;
+  }
   const webAssembly = lowerWebAssemblyTypeof(lowerer, expr.expression);
   if (webAssembly) return webAssembly;
   if (lowerer.isStdlibGlobal(expr.expression, "process"))
@@ -179,7 +262,11 @@ function lowerTypeofAnswer(
   // `typeof globalThis.module`, `typeof global.require`: the CommonJS module
   // bindings are not properties of the global object in any module, so the
   // answer is "undefined" (asked before the module-object rule below, which
-  // goes by the declared type of `module`).
+  // goes by the declared type of `module`). The global object is mutable,
+  // though: a program that installs the name there
+  // (`globalThis.require = …`) reads its own value, so typeof follows the
+  // write like any other member read. A name the program never writes stays
+  // the constant.
   {
     let operand = expr.expression;
     while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
@@ -188,8 +275,15 @@ function lowerTypeofAnswer(
       !operand.questionDotToken &&
       COMMONJS_MODULE_BINDINGS.has(operand.name.text) &&
       stdlibGlobalNameOf(lowerer, operand.expression) === "globalThis"
-    )
-      return { kind: "strLit", value: "undefined", type: STRING, loc };
+    ) {
+      if (programMayWriteGlobalName(lowerer, operand.name.text, operand)) {
+        const value = lowerer.lowerExpr(operand);
+        if (value.type.kind === "dyn")
+          return { kind: "libCall", fn: "dyn.typeof", args: [value], type: STRING, loc };
+      } else {
+        return { kind: "strLit", value: "undefined", type: STRING, loc };
+      }
+    }
   }
   {
     const moduleValue = lowerModuleValueTypeof(lowerer, expr.expression);
@@ -329,20 +423,35 @@ function lowerTypeofAnswer(
   // so the type cannot answer; the read has no
   // effects.
   // `typeof globalThis.<temporal>`, `typeof globalThis.localStorage`: the
-  // global object has no such property in Node 24.
+  // global object has no such property in Node 24. The global object is
+  // mutable, so a program that installs the name there reads its own value
+  // (`globalThis.localStorage = …; typeof globalThis.localStorage` is
+  // "object" in Node): the constant is the answer only for a name the
+  // program never writes.
   if (
     ts.isPropertyAccessExpression(tested) &&
     !tested.questionDotToken &&
     stdlibGlobalNameOf(lowerer, tested.expression) === "globalThis" &&
     // The CommonJS module bindings are not properties of the global object
-    // either (`typeof globalThis.require` is "undefined" in every module).
-    (nodeUndefinedGlobalProperty(lowerer, tested) ||
-      COMMONJS_MODULE_BINDINGS.has(stdlibGlobalNameOf(lowerer, tested) ?? ""))
+    // by default either (`typeof globalThis.require` is "undefined" in
+    // every module), but an explicit member the program installs there is
+    // read like any other.
+    (COMMONJS_MODULE_BINDINGS.has(stdlibGlobalNameOf(lowerer, tested) ?? "") ||
+      nodeUndefinedGlobalProperty(lowerer, tested)) &&
+    !programMayWriteGlobalName(lowerer, stdlibGlobalNameOf(lowerer, tested) ?? "", tested)
   ) {
     return { kind: "strLit", value: "undefined", type: STRING, loc };
   }
-  if (constructorGlobalTypeof(lowerer, tested) !== null)
-    return { kind: "strLit", value: "function", type: STRING, loc };
+  {
+    const callable = constructorGlobalTypeof(lowerer, tested);
+    if (callable !== null) {
+      const answer: IrExpr = { kind: "strLit", value: callable, type: STRING, loc };
+      const load = lowerer.httpMemberReceiverLoad(tested, loc);
+      return load === null
+        ? answer
+        : { kind: "seqExpr", stmts: [load], result: answer, type: STRING, loc };
+    }
+  }
   // `typeof global.setTimeout` / `typeof globalThis.queueMicrotask`: a
   // callable standard-library global read through the global object
   // answers like its bare spelling, without reading the value.
@@ -852,6 +961,25 @@ export function lowerDynTypeofTest(
     // Non-literal comparisons use the ordinary typeof string value,
     // preserving both operands' evaluation order without a narrowing test.
     if (!ts.isStringLiteral(b)) continue;
+    // A process stream value (a `const` alias widened to `unknown`
+    // included) is the stream object; the stream model always answers its
+    // unconditional methods. Both probes fold without reading the stream.
+    {
+      let operand = a.expression;
+      while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+      if (
+        ts.isPropertyAccessExpression(operand) &&
+        !operand.questionDotToken &&
+        ts.isIdentifier(operand.name)
+      ) {
+        const member = processStreamMemberOf(lowerer, operand.expression);
+        if (member !== null && processStreamHasMethod(member, operand.name.text)) {
+          return { kind: "boolLit", value: (b.text === "function") !== negated, type: BOOL, loc };
+        }
+      }
+      if (processStreamMemberOf(lowerer, operand) !== null)
+        return { kind: "boolLit", value: (b.text === "object") !== negated, type: BOOL, loc };
+    }
     // A Node value whose kind the pinned-Node census fixes (`typeof
     // performance === "object"`, `typeof crypto`, `typeof
     // performance.now === "function"`): typeof needs no value, and the
@@ -965,7 +1093,8 @@ export function lowerDynTypeofTest(
       // type and Node 24 does not define, or a CommonJS binding in an ES
       // module. Node answers "undefined" without reading it, and a read
       // throws ReferenceError (lowerTypeofExpr folds the bare `typeof` the
-      // same way).
+      // same way). A name the program installs on the global object is
+      // read from it instead: `typeof` follows the write, as in Node.
       if (
         commonJsBindingInEsModule(lowerer, operand) ||
         (ts.isIdentifier(operand) &&
@@ -977,7 +1106,9 @@ export function lowerDynTypeofTest(
         (ts.isPropertyAccessExpression(operand) &&
           !operand.questionDotToken &&
           stdlibGlobalNameOf(lowerer, operand.expression) === "globalThis" &&
-          nodeUndefinedGlobalProperty(lowerer, operand))
+          (COMMONJS_MODULE_BINDINGS.has(stdlibGlobalNameOf(lowerer, operand) ?? "") ||
+            nodeUndefinedGlobalProperty(lowerer, operand)) &&
+          !programMayWriteGlobalName(lowerer, stdlibGlobalNameOf(lowerer, operand) ?? "", operand))
       )
         return {
           kind: "boolLit",

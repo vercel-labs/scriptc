@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/blob-local-class/dom.ts",
+  "<repo>/tests/corpus/blob-local-class/main.ts"
+ ],
+ "diags": []
+}

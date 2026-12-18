@@ -61,6 +61,10 @@ static bool scr_fs_write_mode_ok(double mode) {
  * here). Same error shapes as the plain form. */
 static void scr_fs_write_file_open(ScrStr *path, ScrStr *data, mode_t mode, int extra) {
   if (!scr_fs_path_ok(path, "path")) return;
+  /* The open truncates an existing file: an exception already waiting (an
+   * option or encoding read that threw) stops the write before the path is
+   * touched. */
+  if (scr_exc_pending()) return;
   /* O_BINARY: zero on POSIX; on Windows it keeps the CRT from translating
    * \n in these byte-exact writes (fopen's "wb" path already does). */
   int fd = open(path->data, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY | extra, mode);
@@ -183,6 +187,9 @@ static bool scr_fs_write_flags_dyn(const ScrDyn *value, const char *dflt, int *b
 static void scr_fs_write_bytes_at(ScrStr *path, const uint8_t *bytes, size_t len, mode_t mode,
                                   int flags) {
   if (!scr_fs_path_ok(path, "path")) return;
+  /* The flags may truncate an existing file: no open while an exception from
+   * an option or encoding read is waiting. */
+  if (scr_exc_pending()) return;
   int fd = open(path->data, flags | O_BINARY, mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);

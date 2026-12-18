@@ -10,6 +10,10 @@ $ pnpm install && pnpm -r build
 
 The workspace build compiles the TypeScript packages and checks the compatibility inventory. It does not rebuild packaged native artifacts and needs no local LLVM installation.
 
+## Pull requests
+
+Open pull requests against the `canary` branch. `main` only receives release merges.
+
 ## Code quality
 
 Run `pnpm lint` and `pnpm format:check` before submitting changes. `pnpm lint:fix` applies safe oxlint fixes; review the diff afterward. `pnpm format` applies oxfmt formatting. The commands cover owned JavaScript and TypeScript in packages, repository scripts, compatibility tooling, the test harness, and the root test configuration. CI runs the same checks without waiting for native builds.

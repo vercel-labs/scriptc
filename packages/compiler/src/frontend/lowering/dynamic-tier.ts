@@ -25,6 +25,7 @@ import {
   type DynamicTierPackageCount,
   type HotReason,
   type UntypedCause,
+  type UntypedConstruct,
 } from "../../diagnostics/dynamic-tier.js";
 import type { IrExpr, IrFunction, IrModule, IrStmt, SrcLoc } from "../../ir/ir.js";
 import {
@@ -32,10 +33,11 @@ import {
   dynamicOperationSites,
   type DynamicOperationSite,
 } from "../../ir/tiers.js";
-import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
 import * as ts from "../ts7/adapter.js";
 import { isCheckedJsSourceFile, isJsSourceFile } from "../program.js";
 import { isInstalledPackagePath } from "../resolve.js";
+import { classCrossings, type ClassCrossing } from "./class-crossing.js";
 import type { DynamicSlot, Lowerer } from "./lowerer.js";
 
 export interface HotDynamicFunction {
@@ -46,6 +48,8 @@ export interface HotDynamicFunction {
   /** Dynamic operations inside the function's loops. */
   loopOperations: number;
   cause: UntypedCause;
+  /** The source construct the named dynamic operation came from. */
+  construct: UntypedConstruct | null;
 }
 
 export interface DynamicFunctionFact {
@@ -267,15 +271,10 @@ function nodeCause(lowerer: Lowerer, n: ts.Node): UntypedCause | null {
   return id === null ? null : identifierCause(lowerer, id);
 }
 
-/** Why the dynamic operation at `loc` has no static type, or null when
- * the source does not say. The site's own subexpressions are asked first
- * (the operand of a dynamic `for...of`), then its ancestors. */
-function causeAt(lowerer: Lowerer, loc: SrcLoc): UntypedCause | null {
-  return causeSiteAt(lowerer, loc)?.cause ?? null;
-}
-
-/** causeAt, with the node that names the cause (none for an untyped
- * JavaScript file). */
+/** Why the dynamic operation at `loc` has no static type, and the node
+ * that names the cause (none for an untyped JavaScript file). The site's
+ * own subexpressions are asked first (the operand of a dynamic
+ * `for...of`), then its ancestors. */
 function causeSiteAt(
   lowerer: Lowerer,
   loc: SrcLoc,
@@ -306,14 +305,77 @@ function causeSiteAt(
   return found;
 }
 
-/** The first cause the function's dynamic operations name, loop sites
- * first, or null when none names one. */
-function causeOf(lowerer: Lowerer, sites: readonly { loc: SrcLoc }[]): UntypedCause | null {
+/** The first dynamic operation whose source names an untyped cause, loop
+ * sites first, with the site and the node the cause search named. */
+function namedCause(
+  lowerer: Lowerer,
+  sites: readonly { loc: SrcLoc }[],
+): { site: { loc: SrcLoc }; cause: UntypedCause; node?: ts.Node } | null {
   for (const site of sites) {
-    const cause = causeAt(lowerer, site.loc);
-    if (cause !== null) return cause;
+    const found = causeSiteAt(lowerer, site.loc);
+    if (found !== null) return { site, ...found };
   }
   return null;
+}
+
+/** The checked type of `node` as the warning spells it. */
+function typeText(lowerer: Lowerer, node: ts.Node): string {
+  const text = lowerer.checker.typeToString(lowerer.checker.getTypeAtLocation(node));
+  return text.length > 48 ? `${text.slice(0, 45)}...` : text;
+}
+
+/** The first property or element access in `root`, in source order: the
+ * value a loop's condition reads is usually the untyped one. */
+function firstAccess(
+  root: ts.Node,
+): ts.PropertyAccessExpression | ts.ElementAccessExpression | null {
+  let found: ts.PropertyAccessExpression | ts.ElementAccessExpression | null = null;
+  const walk = (n: ts.Node): void => {
+    if (found !== null) return;
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
+      found = n;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(root);
+  return found;
+}
+
+/** The source construct the named dynamic operation came from: the loop it
+ * runs in (with the type of the value that loop reads) or the operation's
+ * own shape. */
+function constructAt(
+  lowerer: Lowerer,
+  loc: SrcLoc,
+  cause: UntypedCause | null,
+  causeNode: ts.Node | undefined,
+): UntypedConstruct | null {
+  const sf = lowerer.program.getSourceFile(loc.file);
+  if (sf === undefined) return null;
+  const node = nodeAt(sf, loc.start, loc.end);
+  // An untyped JavaScript file has no type annotations: every value a loop
+  // reads there is `any`.
+  const anyFile = cause?.kind === "javascript";
+  for (let n: ts.Node | undefined = node; n !== undefined && n !== sf; n = n.parent) {
+    if (ts.isForOfStatement(n))
+      return { kind: "for-of", type: anyFile ? "any" : typeText(lowerer, n.expression) };
+    if (ts.isForStatement(n) || ts.isWhileStatement(n) || ts.isDoStatement(n)) {
+      const access = firstAccess(n);
+      const source = anyFile ? null : access !== null ? access.expression : (causeNode ?? node);
+      const type = source === null ? "any" : typeText(lowerer, source);
+      return { kind: ts.isForStatement(n) ? "for" : "while", type };
+    }
+    if (ts.isFunctionLike(n)) break;
+  }
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+    return { kind: "property", type: typeText(lowerer, node.expression) };
+  if (ts.isCallExpression(node) || ts.isNewExpression(node))
+    return { kind: "call", type: typeText(lowerer, node.expression) };
+  if (ts.isObjectLiteralExpression(node)) return { kind: "object-literal" };
+  if (ts.isArrayLiteralExpression(node)) return { kind: "array-literal" };
+  const id = causeNode === undefined ? null : rootIdentifier(causeNode);
+  return id === null ? null : { kind: "operation", type: typeText(lowerer, id) };
 }
 
 /** Generated functions (see scanDynamicTier), after any module prefix. */
@@ -323,12 +385,170 @@ const GENERATED = /^%*(?:m\d+\.)?%*(?:dyn|caught|init)\./;
  * on dynamic values; the hot ranking never does. */
 const TOP_LEVEL = /^%*(?:m\d+\.)?%*init\./;
 
+/** A generated class-dispatch helper (`%class.branchProperties:Box`,
+ * `%method.receiver:Box`, `%prototype.data.Box`, `%dyn.class.*`). Strict
+ * mode names them because they compile to the dynamic tier, but they are
+ * the cost of a crossing, not functions an author can type: their cause is
+ * the crossing. */
+const CLASS_HELPER = /^%+(?:m\d+\.)?%*(?:class|method|prototype|dyn)(?:\.|:)/;
+
+/** The generated helpers that belong to one class or one member dispatch
+ * (as opposed to the keyed tables every boxed class shares). Their class
+ * references are the classes a caller actually dispatches on. */
+const CLASS_SPECIFIC_HELPER =
+  /^%+(?:m\d+\.)?%*(?:method\.(?:receiver|value):|prototype\.data\.|dyn\.class\.cast:|dyn\.class\.protocol|class\.[^:]+:)/;
+
+/** The class a generated helper's name spells (`%method.receiver:Box`). */
+const HELPER_CLASS = [
+  /^%+(?:m\d+\.)?%*method\.receiver:(.+)$/,
+  /^%+(?:m\d+\.)?%*prototype\.data\.(.+)$/,
+  /^%+(?:m\d+\.)?%*dyn\.class\.cast:(.+)$/,
+  /^%+(?:m\d+\.)?%*class\.[^:]+:([^:]+)/,
+];
+
+/** The classes a function's body mentions as class-dispatch machinery: the
+ * classes it checks, reads or writes, or whose helpers it names. */
+function classRefsOf(fn: IrFunction): Set<string> {
+  const found = new Set<string>();
+  const addType = (type: { kind: string; className?: string } | undefined): void => {
+    if (type !== undefined && type.kind === "object" && type.className !== undefined)
+      found.add(type.className);
+    else if (type !== undefined && type.kind === "classval" && type.className !== undefined)
+      found.add(type.className);
+  };
+  everyStmtList(fn.body, {
+    stmt: (s) => {
+      if (s.kind === "fieldSet") found.add(s.className);
+      return true;
+    },
+    expr: (e) => {
+      if (e.kind === "call") {
+        for (const pattern of HELPER_CLASS) {
+          const match = pattern.exec(e.callee);
+          if (match !== null) found.add(match[1]!);
+        }
+      } else if (e.kind === "dynCheck") {
+        addType(e.type);
+      } else if (e.kind === "dynFrom") {
+        addType(e.value.type);
+        addType(e.type);
+      } else if (e.kind === "fieldGet") {
+        found.add(e.className);
+      } else if (e.kind === "classRef") {
+        found.add(e.className);
+      } else if (e.kind === "instanceOf") {
+        found.add(e.className);
+      }
+      if (e.kind === "libCall") {
+        for (const arg of e.args)
+          if (arg.kind === "strLit" && arg.value.startsWith("object:"))
+            found.add(arg.value.slice("object:".length));
+      }
+      return true;
+    },
+  });
+  return found;
+}
+
+/** Each function's class references, including the classes it reaches
+ * through the generated helpers it calls (a protocol dispatcher names the
+ * class its branches check). The sets propagate along call edges to their
+ * callers; a function enters the queue again only when its set grew, so a
+ * chain costs one pass per new class, not one pass per round. */
+function classRefsByFunction(functions: readonly IrFunction[]): Map<string, Set<string>> {
+  const refs = new Map<string, Set<string>>();
+  const callers = new Map<string, string[]>();
+  for (const fn of functions) {
+    refs.set(fn.name, classRefsOf(fn));
+    everyStmtList(fn.body, {
+      stmt: () => true,
+      expr: (e) => {
+        // Only the class-dispatch helpers carry a class's identity to their
+        // caller. A shared catch/iterator helper (`%caught.*`) can mention
+        // several unrelated classes, and inheriting those would blame a
+        // typed function for a crossing it does not touch.
+        if (e.kind !== "call" || !CLASS_SPECIFIC_HELPER.test(e.callee)) return true;
+        const list = callers.get(e.callee);
+        if (list === undefined) callers.set(e.callee, [fn.name]);
+        else list.push(fn.name);
+        return true;
+      },
+    });
+  }
+  const queue: string[] = [];
+  const queued = new Set<string>();
+  for (const [name, set] of refs)
+    if (set.size > 0) {
+      queue.push(name);
+      queued.add(name);
+    }
+  while (queue.length > 0) {
+    const name = queue.pop()!;
+    queued.delete(name);
+    const own = refs.get(name)!;
+    for (const caller of callers.get(name) ?? []) {
+      const target = refs.get(caller);
+      if (target === undefined) continue;
+      let grew = false;
+      for (const className of own)
+        if (!target.has(className)) {
+          target.add(className);
+          grew = true;
+        }
+      if (grew && !queued.has(caller)) {
+        queued.add(caller);
+        queue.push(caller);
+      }
+    }
+  }
+  return refs;
+}
+
+/** The cause of a demoted function that the source's untyped values do not
+ * explain: the class crossing that made its operations dynamic. Null when
+ * no crossing of a class it reaches is known. */
+function classCrossingCause(
+  fn: IrFunction,
+  refs: ReadonlyMap<string, ReadonlySet<string>>,
+  crossings: ReadonlyMap<string, readonly ClassCrossing[]>,
+): UntypedCause | null {
+  const classes = refs.get(fn.name);
+  if (classes === undefined || classes.size === 0) return null;
+  const candidates: ClassCrossing[] = [];
+  for (const className of classes) candidates.push(...(crossings.get(className) ?? []));
+  if (candidates.length === 0) return null;
+  // The closest crossing in the same file, else the closest anywhere.
+  const sameFile = candidates.filter((crossing) => crossing.loc.file === fn.loc.file);
+  const pool = sameFile.length > 0 ? sameFile : candidates;
+  let best = pool[0]!;
+  let distance = Math.abs(best.loc.start - fn.loc.start);
+  for (const crossing of pool) {
+    const current = Math.abs(crossing.loc.start - fn.loc.start);
+    if (current < distance) {
+      best = crossing;
+      distance = current;
+    }
+  }
+  return {
+    kind: "class-crossing",
+    name: best.name,
+    className: best.name,
+    where: best.where,
+    ...(best.callback === true ? { callback: true } : {}),
+    ...(best.parameter === undefined ? {} : { parameter: best.parameter }),
+  };
+}
+
 /** Generated helpers that repeat their callers' locations: `%dyn.*` and
  * `%caught.*`, but not a module's top level (`%init.*`). */
 const HELPERS = /^%*(?:m\d+\.)?%*(?:dyn|caught)\./;
 
 /** The likely-hot dynamic-tier functions of `module` (see the header). */
-export function scanDynamicTier(lowerer: Lowerer, module: IrModule): DynamicTierReport {
+export function scanDynamicTier(
+  lowerer: Lowerer,
+  module: IrModule,
+  root: string,
+): DynamicTierReport {
   const facts = new Map<string, FunctionFacts>();
   for (const fn of module.functions) facts.set(fn.name, factsOf(fn));
   // Functions some loop calls directly.
@@ -337,8 +557,15 @@ export function scanDynamicTier(lowerer: Lowerer, module: IrModule): DynamicTier
     const f = facts.get(fn.name)!;
     for (const call of f.calls) if (call.inLoop) calledInLoop.add(call.callee);
   }
-  const hot: HotDynamicFunction[] = [];
-  const all: DynamicFunctionFact[] = [];
+  interface Pending {
+    fn: IrFunction;
+    fact: DynamicFunctionFact;
+    named: ReturnType<typeof namedCause>;
+    reason: HotReason | null;
+    topLevel: boolean;
+    loopOperations: number;
+  }
+  const pending: Pending[] = [];
   const packages = new Map<string, number>();
   for (const fn of module.functions) {
     // Generated `%dyn.*` helpers are dynamic operations lowered out of line
@@ -369,22 +596,61 @@ export function scanDynamicTier(lowerer: Lowerer, module: IrModule): DynamicTier
     // operations without a static lowering would stay dynamic with more types.
     const looped = new Set(inLoops.map((s) => `${s.loc.file}:${s.loc.start}:${s.loc.end}`));
     const rest = sites.filter((s) => !looped.has(`${s.loc.file}:${s.loc.start}:${s.loc.end}`));
-    const cause = causeOf(lowerer, [...inLoops, ...rest]);
+    const named = namedCause(lowerer, [...inLoops, ...rest]);
+    pending.push({
+      fn,
+      fact: { name: fn.name, loc: fn.loc, hot: reason, cause: named?.cause ?? null },
+      named,
+      reason,
+      topLevel,
+      loopOperations: inLoops.length,
+    });
+  }
+  // The class crossings that explain a demoted function whose own source
+  // names no untyped value: the property bag and dispatch helpers exist
+  // because an instance of the class reached untyped code somewhere else.
+  // Most programs need no crossings; the walk runs only when a function has
+  // no named cause or is a generated class helper (whose inherited location
+  // can sit on the untyped access that used it, but whose fixable cause is
+  // the crossing).
+  if (pending.some((p) => p.fact.cause === null || CLASS_HELPER.test(p.fn.name))) {
+    const crossings = new Map<string, ClassCrossing[]>();
+    for (const crossing of classCrossings(lowerer, module.functions, root)) {
+      const list = crossings.get(crossing.className);
+      if (list === undefined) crossings.set(crossing.className, [crossing]);
+      else list.push(crossing);
+    }
+    const classRefs = crossings.size === 0 ? null : classRefsByFunction(module.functions);
+    for (const p of pending) {
+      const helper = CLASS_HELPER.test(p.fn.name);
+      if (p.fact.cause !== null && !helper) continue;
+      const crossing = classRefs === null ? null : classCrossingCause(p.fn, classRefs, crossings);
+      if (crossing !== null) p.fact.cause = crossing;
+    }
+  }
+  const hot: HotDynamicFunction[] = [];
+  const all: DynamicFunctionFact[] = [];
+  for (const { fn, fact, named, reason, topLevel, loopOperations } of pending) {
     // A top level that is dynamic only because the code it runs calls a
     // dynamic function would stay dynamic until that function is fixed; strict
     // mode already fails on the function, so the top level is named only when
     // its own values are untyped.
-    if (topLevel && cause === null) continue;
+    if (topLevel && fact.cause === null) continue;
     // Strict mode names every dynamic function, cold ones included, with the
     // cause when the source gives one.
-    all.push({ name: fn.name, loc: fn.loc, hot: reason, cause });
-    if (reason === null || cause === null) continue;
+    all.push(fact);
+    // SC6101 names only functions whose own source gives the untyped cause;
+    // a class crossing explains strict mode's SC6107 entry, but the hot list
+    // stays as it was so a class view does not turn unrelated typed loops
+    // hot.
+    if (reason === null || named === null) continue;
     hot.push({
       name: fn.name,
       loc: fn.loc,
       hot: reason,
-      loopOperations: inLoops.length,
-      cause,
+      loopOperations,
+      cause: named.cause,
+      construct: constructAt(lowerer, named.site.loc, named.cause, named.node),
     });
   }
   const rank = { loop: 0, "called-in-loop": 1, recursive: 2 } as const;
@@ -463,18 +729,19 @@ export function dynamicTierWarnings(
   module: IrModule,
   root: string,
 ): { hot: ScrDiagnostic | null; strict: ScrDiagnostic | null } {
-  const report = scanDynamicTier(lowerer, module);
+  const report = scanDynamicTier(lowerer, module, root);
   const where = (loc: SrcLoc): string => {
     const sf = lowerer.program.getSourceFile(loc.file);
     const line = sf === undefined ? 0 : ts.getLineAndCharacterOfPosition(sf, loc.start).line + 1;
     return `${relative(root, loc.file) || loc.file}:${line}`;
   };
-  const entry = (f: DynamicFunctionFact) => ({
+  const entry = (f: DynamicFunctionFact, construct?: UntypedConstruct) => ({
     name: displayName(lowerer, f),
     where: where(f.loc),
     loc: f.loc,
     cause: f.cause,
     hot: f.hot,
+    ...(construct === undefined ? {} : { construct }),
   });
   const first = report.hot[0];
   const top = report.all[0];
@@ -482,12 +749,16 @@ export function dynamicTierWarnings(
     hot:
       first === undefined
         ? null
-        : dynamicTierDiag(report.hot.map(entry), report.packages, first.loc),
+        : dynamicTierDiag(
+            report.hot.map((f) => entry(f, f.construct ?? undefined)),
+            report.packages,
+            first.loc,
+          ),
     strict:
       top === undefined && report.packages.length === 0
         ? null
         : strictDynamicTierDiag(
-            report.all.map(entry),
+            report.all.map((f) => entry(f)),
             report.packages,
             top?.loc ?? {
               file: lowerer.moduleOrder[0]?.fileName ?? module.sourceFile,

@@ -43,7 +43,7 @@ const BASE: NativeLinkFeatures = noLinkFeatures();
 
 async function fixture(
   target: NativeTargetSpec = MACOS_ARM64_TARGET,
-  options: { icu?: boolean } = {},
+  options: { icu?: boolean; systemIcu?: boolean } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "scriptc-runtime-pack-unit-"));
   const packagePath = join(root, "package.json");
@@ -70,7 +70,16 @@ async function fixture(
   const staticPasswd = await artifact("artifacts/static.o", "static");
   const regex = await artifact("artifacts/regex.a", "regex");
   const zlib = await artifact("artifacts/zlib.a", "zlib");
-  const intl = options.icu === true ? await artifact("artifacts/intl.o", "intl") : null;
+  const intl =
+    options.icu === true || options.systemIcu === true
+      ? await artifact("artifacts/intl.o", "intl")
+      : null;
+  // A pack that takes ICU from the host links no ICU object and no archive,
+  // but still installs the data file every Intl build needs.
+  const intlSystem =
+    options.systemIcu === true ? await artifact("artifacts/intlSystem.o", "intlSystem") : null;
+  const icuData =
+    options.systemIcu === true ? await artifact("artifacts/icu/icudt78l.dat", "icudt78l") : null;
   await writeFile(join(root, "license.txt"), "license");
   const units = [
     {
@@ -103,8 +112,17 @@ async function fixture(
       : [
           {
             source: "scr_intl.c",
-            predicate: true,
+            predicate: "intl",
             variants: [{ id: "default", when: {}, defines: [], ...intl }],
+          },
+        ]),
+    ...(intlSystem === null
+      ? []
+      : [
+          {
+            source: "scr_intl_icu_system.c",
+            predicate: "intl",
+            variants: [{ id: "default", when: {}, defines: [], ...intlSystem }],
           },
         ]),
   ];
@@ -120,7 +138,7 @@ async function fixture(
       object_format: target.objectFormat,
       minimum_os: target.minimumOs,
     },
-    runtime_abi: { version: 54, marker: "scr_runtime_abi_v54" },
+    runtime_abi: { version: 55, marker: "scr_runtime_abi_v55" },
     compiler: {
       command: "clang",
       identity: "fixture clang",
@@ -139,6 +157,7 @@ async function fixture(
       { id: "libregexp", predicate: { all: ["regex"], not: ["fileHandle"] }, ...regex },
       { id: "zlib", predicate: "fileHandle", ...zlib },
     ],
+    ...(icuData === null ? {} : { data: [icuData] }),
     system_libraries: [{ name: "System", predicate: true }],
     licenses: [{ path: "license.txt", license: "fixture" }],
   };
@@ -159,6 +178,12 @@ describe("runtime pack manifests", () => {
     const toolDir = await mkdtemp(join(tmpdir(), "scriptc-linker-gate-"));
     await writeFile(join(toolDir, "clang"), PROGRAM_IMAGE);
     const env = { PATH: toolDir };
+    // A driver is a program this process can start. A present file without
+    // its execute bit resolves to no driver, so it cannot publish either.
+    expect(
+      platformLinkerSupportsPersistentCache(env, { platform: "linux", defaultLinker: "clang" }),
+    ).toBe(false);
+    await chmod(join(toolDir, "clang"), 0o755);
     expect(
       platformLinkerSupportsPersistentCache(env, { platform: "linux", defaultLinker: "clang" }),
     ).toBe(true);
@@ -291,6 +316,8 @@ describe("runtime pack manifests", () => {
       const env = { SCRIPTC_LINKER: driver, PATH: root };
       const before = await executableLinkerEnvironmentFingerprint(env);
       await writeFile(join(root, "ld"), PROGRAM_IMAGE);
+      // The reported program is a driver's own linker only when it can run.
+      await chmod(join(root, "ld"), 0o755);
       const after = await executableLinkerEnvironmentFingerprint(env);
       expect(after).not.toBe(before);
     },
@@ -319,6 +346,65 @@ describe("runtime pack manifests", () => {
     expect(bigint).toMatchObject({ bigintBytes: true, jsObjectModel: true, dynTier: true });
     const plain = effectiveRuntimeFeatures(BASE);
     expect(plain).toMatchObject({ jsObjectModel: false, dynTier: false, bigintBytes: false });
+  });
+
+  test("an object model program links the dyn-invoke unit its json build calls", async () => {
+    // scr_json.c's SCR_JS_OBJECT_MODEL build reads a descriptor handle's
+    // inherited members through scr_dyn_inherited_read, which scr_dyn_invoke.c
+    // defines. That unit's predicate is dynInvoke, nativeFetch or nodeIsland,
+    // and a program can reach the object model with none of them: every
+    // program that names the WebAssembly global arms the mutable-buffer
+    // registry, and the object model build follows from that fact. Without
+    // the unit the link fails with an undefined reference to
+    // scr_dyn_inherited_read.
+    const { manifest } = await fixture();
+    const release = manifest.flavors.release;
+    if (release === undefined) throw new Error("fixture has no release flavor");
+    const pack: RuntimePackManifest = {
+      ...manifest,
+      flavors: {
+        ...manifest.flavors,
+        release: {
+          ...release,
+          runtime_units: [
+            ...release.runtime_units,
+            {
+              source: "scr_dyn_invoke.c",
+              predicate: { any: ["dynInvoke", "nativeFetch", "nodeIsland"] },
+              variants: [
+                {
+                  id: "default",
+                  when: {},
+                  defines: [],
+                  path: "artifacts/dynInvoke.o",
+                  sha256: "dynInvoke",
+                  size: 1,
+                },
+                {
+                  id: "js-om",
+                  when: { jsObjectModel: true },
+                  defines: ["SCR_JS_OBJECT_MODEL"],
+                  path: "artifacts/dynInvoke-jsom.o",
+                  sha256: "dynInvokeJsom",
+                  size: 1,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const objectModel = selectRuntimePackArtifacts(
+      pack,
+      { ...BASE, mutableBuffers: true },
+      "release",
+    );
+    expect(objectModel.runtime.map((variant) => variant.path)).toContain(
+      "artifacts/dynInvoke-jsom.o",
+    );
+    // A program without the object model links neither variant.
+    const plain = selectRuntimePackArtifacts(pack, BASE, "release");
+    expect(plain.runtime.map((variant) => variant.path)).not.toContain("artifacts/dynInvoke.o");
   });
 
   test("the tty color tables serve the stream methods and the console unit", () => {
@@ -1174,10 +1260,56 @@ describe("runtime pack Intl capability", () => {
     expect(selected.runtime.map((variant) => variant.path)).toContain("artifacts/intl.o");
   });
 
-  test("a pack without ICU refuses Intl by target and names the pack that provides it", async () => {
+  test("a pack without ICU refuses Intl by target and names the packs that provide it", async () => {
     const { manifest } = await fixture(MACOS_ARM64_TARGET);
     expect(() => selectRuntimePackArtifacts(manifest, { ...BASE, intl: true }, "release")).toThrow(
-      /the macos-arm64 runtime pack has no Intl support: it ships no ICU objects, and only the linux-x64-gnu runtime pack \(@scriptc\/runtime-linux-x64-gnu\) provides Intl/,
+      /the macos-arm64 runtime pack built from an unrecorded revision has no Intl support: it carries no ICU, and only the linux-x64-gnu, macos-arm64 and macos-x64 runtime packs \(@scriptc\/runtime-linux-x64-gnu, @scriptc\/runtime-darwin-arm64, @scriptc\/runtime-darwin-x64\) provide Intl/,
     );
+  });
+
+  test("the refusal cites the pack's tree when its manifest records one", async () => {
+    const { manifest } = await fixture(MACOS_ARM64_TARGET);
+    const built_from = {
+      commit: "3714e06125f7d559847a020608308dbe675307af",
+      date: "2026-12-01T00:00:00Z",
+      dirty: false,
+    };
+    const message = (value: unknown): string => {
+      try {
+        selectRuntimePackArtifacts(value as typeof manifest, { ...BASE, intl: true }, "release");
+      } catch (error) {
+        return (error as Error).message;
+      }
+      throw new Error("the pack without Intl units was accepted");
+    };
+    expect(message(manifest)).toContain("built from an unrecorded revision");
+    expect(message(manifest)).toContain("no Intl support");
+    expect(message({ ...manifest, built_from })).toContain(
+      "built from 3714e06125f7d559847a020608308dbe675307af on 2026-12-01T00:00:00Z",
+    );
+    expect(message({ ...manifest, built_from: { ...built_from, dirty: true } })).toContain(
+      "with uncommitted changes",
+    );
+    // A manifest that records a malformed provenance is refused as malformed.
+    expect(() =>
+      parseRuntimePackManifest({ ...manifest, built_from: { commit: 1, date: "", dirty: false } }),
+    ).toThrow("malformed");
+  });
+
+  test("a pack that takes ICU from the system links both Intl units and installs their data", async () => {
+    const { manifest } = await fixture(MACOS_ARM64_TARGET, { systemIcu: true });
+    const selected = selectRuntimePackArtifacts(manifest, { ...BASE, intl: true }, "release");
+    expect(selected.runtime.map((variant) => variant.path)).toEqual([
+      "artifacts/base.o",
+      "artifacts/intl.o",
+      "artifacts/intlSystem.o",
+    ]);
+    // No ICU archive is linked: the loader opens the system library instead.
+    expect(selected.archives).toEqual([]);
+    expect(selected.data.map((entry) => entry.path)).toEqual(["artifacts/icu/icudt78l.dat"]);
+    // A program without Intl installs neither unit nor data.
+    const plain = selectRuntimePackArtifacts(manifest, BASE, "release");
+    expect(plain.runtime.map((variant) => variant.path)).toEqual(["artifacts/base.o"]);
+    expect(plain.data).toEqual([]);
   });
 });

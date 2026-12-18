@@ -1,0 +1,4 @@
+{
+  "order": ["<repo>/tests/corpus/9016-rest-tuple-untyped-let.ts"],
+  "diags": []
+}

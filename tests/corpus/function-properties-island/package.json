@@ -1,0 +1,1 @@
+{ "name": "function-properties-island", "private": true, "type": "module", "scriptc": { "packages": { "hybrid-pkg": "node" } } }

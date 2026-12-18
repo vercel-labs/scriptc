@@ -431,6 +431,41 @@ export function lowerGenericCall(
   return guardEarlyCall(lowerer, info, expr, call);
 }
 
+/** An array type whose element is `any`, or itself such an array
+ * (`any[]`, `any[][]`). A generic result instantiated at one has no static
+ * array representation: the IR has no checked-dynamic element slot, so the
+ * value rides the checked-dynamic kind, the same answer the type mapper's
+ * JS fallback gives for the spelling outside the generic path. */
+function anyElementArrayType(
+  lowerer: Lowerer,
+  t: ts.Type,
+  seen: Set<ts.Type> = new Set(),
+): boolean {
+  if (!lowerer.checker.isArrayType(t)) return false;
+  const elem = lowerer.checker.getTypeArguments(t as ts.TypeReference)[0];
+  if (elem === undefined || seen.has(elem)) return false;
+  if ((elem.flags & ts.TypeFlags.Any) !== 0) return true;
+  seen.add(elem);
+  return anyElementArrayType(lowerer, elem, seen);
+}
+
+/** Whether `t` is the checked-dynamic function value shape: one call
+ * signature whose declaration is a JavaScript function-like with a rest
+ * parameter. A compiled function has no static spelling for a JavaScript
+ * rest's packed argument array, so a value of this type crosses a generic
+ * instance's boundary as the checked-dynamic function it already is; the
+ * type keeps its own fences wherever the program names it directly. */
+function jsRestFunctionType(lowerer: Lowerer, t: ts.Type): boolean {
+  const sigs = lowerer.checker.getCallSignatures(t);
+  if (sigs.length !== 1) return false;
+  const sig = sigs[0]!;
+  if (sig.getTypeParameters().length > 0) return false;
+  const decl = sig.declaration;
+  if (decl === undefined || !ts.isFunctionLike(decl)) return false;
+  if (!isJsSourceFile(ts.getSourceFileOfNode(decl))) return false;
+  return decl.parameters?.nodes.some((p) => p.dotDotDotToken !== undefined) === true;
+}
+
 /** The instance a CALL of a generic function-like names: resolved
  * signature → mapped param shapes/return → interned instance. Shared by
  * top-level generic calls, class generic-method calls (the caller
@@ -501,8 +536,13 @@ export function genericCallInstance(
   // resolve, not a contract.
   const mappedReturn =
     lowerer.mapTypeOf(retTs) ??
-    ((retTs.flags & ts.TypeFlags.Any) !== 0 &&
-    (!isJsSourceFile(ts.getSourceFileOfNode(info.decl)) || retTs.isErrorType())
+    // An `any` result is the checked-dynamic value in untyped code, the
+    // same stance irTypeOf's JS fallback takes for every other JS binding.
+    // An untyped array result (`any[]`, `any[][]`) is that same value: the
+    // static array representation has no checked-dynamic element.
+    ((retTs.flags & ts.TypeFlags.Any) !== 0 ||
+    anyElementArrayType(lowerer, retTs) ||
+    jsRestFunctionType(lowerer, retTs)
       ? DYN
       : null);
   if (!mappedReturn) {
@@ -2779,10 +2819,16 @@ function genericValueInstance(
     const params = paramShapes(lowerer, info.decl.parameters.nodes, declSig);
     const retTs = lowerer.checker.getReturnTypeOfSignature(declSig);
     let returnType = lowerer.mapTypeOf(retTs);
-    // A generic instance whose declared result is `any` has no static type in
-    // the function value's signature. The instance's results are checked at
-    // each call, which is a checked-dynamic value.
-    if (returnType === null && (retTs.flags & ts.TypeFlags.Any) !== 0) {
+    // A generic instance whose declared result is `any` (or an untyped
+    // array, `any[]`) has no static type in the function value's signature.
+    // The instance's results are checked at each call, which is a
+    // checked-dynamic value.
+    if (
+      returnType === null &&
+      ((retTs.flags & ts.TypeFlags.Any) !== 0 ||
+        anyElementArrayType(lowerer, retTs) ||
+        jsRestFunctionType(lowerer, retTs))
+    ) {
       returnType = DYN;
     }
     if (!returnType) {

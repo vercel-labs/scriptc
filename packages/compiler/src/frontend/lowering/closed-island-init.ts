@@ -78,6 +78,8 @@ import { DYN, STRING, type IrExpr, type IrStmt } from "../../ir/ir.js";
 import { varRef } from "../../ir/build.js";
 import type { GeneratedImport, GeneratedModule } from "../../node-islands/generated.js";
 import { isForeignType } from "../../node-islands/boundary.js";
+import { islandGraphNeedsImport } from "../../node-islands/tla-graph.js";
+import { islandFrontendParser } from "./lower-node-island.js";
 import type { Lowerer } from "./lowerer.js";
 import {
   fromIsland,
@@ -914,7 +916,7 @@ function decideStatement(lowerer: Lowerer, statement: ClosedSource): ClosedConst
 function closedStatement(lowerer: Lowerer, statement: ClosedSource): ClosedConstant | null {
   const state = deciding(lowerer);
   const assumed = state.assumed?.get(statement);
-  if (assumed !== undefined) return assumed;
+  if (assumed !== undefined) return isAsyncClosedConstant(lowerer, assumed) ? null : assumed;
   const known = lowerer.closedIslandStatements.get(statement);
   if (known !== undefined) return known;
   // A statement being decided names itself through a cycle of constants:
@@ -924,6 +926,14 @@ function closedStatement(lowerer: Lowerer, statement: ClosedSource): ClosedConst
   let closed: ClosedConstant | null;
   try {
     closed = decideStatement(lowerer, statement);
+    // The island evaluates a closed statement from a generated ES module
+    // that statically imports the islands the statement names. When one of
+    // them awaits at its top level, that module's graph is asynchronous,
+    // and Node's require(esm) — the load a deferred closed module uses —
+    // refuses it. Leave the statement to the ordinary lowering instead: its
+    // island calls run through the bridge at the statement's own position,
+    // which is what Node does with the island already evaluated.
+    if (closed !== null && isAsyncClosedConstant(lowerer, closed)) closed = null;
   } finally {
     state.active.delete(statement);
   }
@@ -931,6 +941,32 @@ function closedStatement(lowerer: Lowerer, statement: ClosedSource): ClosedConst
   // not kept: it is taken again once that table is decided.
   if (state.assumed === null) lowerer.closedIslandStatements.set(statement, closed);
   return closed;
+}
+
+/** Whether the generated module of `constant` would statically import an
+ * island whose ES module graph awaits at its top level: the module's graph
+ * is then asynchronous and cannot be loaded with require(esm). */
+function isAsyncClosedConstant(
+  lowerer: Lowerer,
+  constant: ClosedConstant,
+  seen: Set<ClosedConstant> = new Set(),
+): boolean {
+  if (seen.has(constant)) return false;
+  seen.add(constant);
+  for (const imported of constant.imports.values()) {
+    if (imported.target === "") continue;
+    if (
+      islandGraphNeedsImport(
+        imported.target,
+        lowerer.islandTlaMemo,
+        islandFrontendParser(lowerer),
+      ) !== null
+    )
+      return true;
+  }
+  for (const operand of constant.operands.values())
+    if (isAsyncClosedConstant(lowerer, operand, seen)) return true;
+  return false;
 }
 
 /** The closed constants and statements of `file`, numbered in source

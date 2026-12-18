@@ -38,9 +38,12 @@ const retype = (value: IrExpr): IrExpr => ({
 });
 
 function body(ir: string, name: string): string {
-  const found = new RegExp(`^define internal [^\\n]*@${name}(?:\\.i32)?\\([^]*?^}`, "m").exec(ir);
-  expect(found, name).not.toBeNull();
-  return found![0];
+  const pattern = (n: string) => new RegExp(`^define internal [^\\n]*@${n}\\([^]*?^}`, "m");
+  for (const candidate of [name, name.replace(/^sc_bf_/, "sc_f_")]) {
+    const found = pattern(candidate).exec(ir);
+    if (found) return found[0];
+  }
+  throw new Error(`no definition for ${name}`);
 }
 
 /** `retag(u: narrow): wide` returning the same box, plus a caller that
@@ -106,10 +109,13 @@ function emit(mod: IrModule): string {
   return emitLlvmModule(mod, { pointerBits: 64, ...keepUnionsBoxed(mod) });
 }
 
-test("an identity retype retains the input box instead of allocating", () => {
+test("an identity retype of an owned operand shares the box", () => {
   const ir = emit(fixture());
   const retag = body(ir, "sc_bf_retag");
-  expect(retag).toMatch(/call ptr @scr_union_retain/);
+  // The parameter's last use is the return, so it moves in: the share path
+  // hands the same box to the result instead of retaining a copy.
+  expect(retag).toMatch(/store ptr null, ptr %sc_l_u/);
+  expect(retag).not.toMatch(/@scr_union_retain/);
   expect(retag).toMatch(/retype\.share\d+:\n {2}store ptr/);
   // No cast caches these boxes: the flag is never set and folds to false.
   const guard = /^@(sc_retype_guard_\d+) = internal global i8 0/m.exec(ir)![1];

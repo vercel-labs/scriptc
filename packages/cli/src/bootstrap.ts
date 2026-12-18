@@ -86,6 +86,9 @@ async function tryFastPath(): Promise<number | null> {
   }
   const [command, inputArg] = positionals;
   if (command === "coverage") return coverageFastPath(values, inputArg, positionals.length);
+  // SCRIPTC_UNITS=observe reports from the lowering, which the routed
+  // executable cache below can skip; the full compiler owns it.
+  if ((process.env["SCRIPTC_UNITS"] ?? "") !== "") return null;
   const strict = values.strict === true || (inputArg !== undefined && strictFromConfig(inputArg));
   // Computed-access sites emit different code by default; an explicit value
   // other than "1" is an opt-out or one the full compiler validates
@@ -181,6 +184,7 @@ async function tryFastPath(): Promise<number | null> {
     ...(values["detached-exit"] ? { detachedExit: true as const } : {}),
     ...(values["large-pages"] ? { largePages: true as const } : {}),
     ...(values["cpu-dispatch"] === true ? { cpuDispatch: true as const } : {}),
+    ...(values["wasm-simd"] === false ? { wasmSimd: false as const } : {}),
     ...(checker === undefined ? {} : { checker }),
     npmStatic,
     // Only builds with the computed-access shape reach this route, and the
@@ -202,10 +206,7 @@ async function tryFastPath(): Promise<number | null> {
     ],
     nativeEnvironment: () =>
       helperObjectRoute
-        ? startup.executableLinkerEnvironmentFingerprint(
-            process.env,
-            helperRuntimePackTarget.defaultLinker,
-          )
+        ? startup.executableLinkerEnvironmentFingerprint(process.env, helperRuntimePackTarget)
         : startup.executableNativeEnvironmentFingerprint(),
     nodeVersion: process.version,
     // An entry of a program that calls into Node.js serves only the same pack.

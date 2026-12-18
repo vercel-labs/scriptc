@@ -49,6 +49,16 @@ test("unsupported operations appear as native compilation blockers", async () =>
   );
 });
 
+test("a contract a build rejects blocks coverage", () => {
+  // The frontend compiles the program, but a build's contract check refuses
+  // it: a possibly-missing element widens a NoThrow function's parameter,
+  // whose read can throw. Coverage runs the same check, so the gate that
+  // reported the program fully static now fails it.
+  const { coverage } = analyze(fixture("contract-nothrow.ts"));
+  expect(coverage.diagnostics.map((d) => d.code)).toContain("SC7001");
+  expect(coveragePasses(coverage, "dynamic")).toBe(false);
+});
+
 test("an interface extending a class with a Symbol.toStringTag getter maps as its class", () => {
   // projects/scriptc-gaps msg_ecdb2388: `export function f(b: B): B` with
   // `interface B extends A {}` and `get [Symbol.toStringTag]()` on A was
@@ -97,7 +107,7 @@ test("WebAssembly modules the build can see report with their sources", async ()
       [],
       ["package"],
     ],
-    ["tests/coverage-fixtures/wasm/build/generated.wasm", "unsupported", ["simd"], ["config"]],
+    ["tests/coverage-fixtures/wasm/build/generated.wasm", "valid", [], ["config"]],
   ]);
   const envelope = coverageEnvelope(coverage, { compilerVersion: "test" });
   expect(envelope.wasmModules?.map((m) => m.sha256.length)).toEqual([64, 64, 64, 64, 64]);
@@ -216,11 +226,60 @@ test("the performance warning names the untyped value of each function", () => {
   const { coverage } = analyze(fixture("dynamic-tier/typed-hot.ts"));
   expect(coverage.performance?.[0]?.message.split("\n")).toEqual([
     "4 functions that likely run often use untyped values, which runs slower than typed code:",
-    "  regionTotals (typed-hot.ts:5): `items` is `any`, in a loop",
-    "  entryCount (typed-hot.ts:26): `key` is `any`, in a loop",
-    "  countRegions (typed-hot.ts:11): `parsed` holds an untyped `JSON.parse` result, in a loop",
-    "  weights (typed-hot.ts:18): `rows` is `any`, in a loop",
+    "  regionTotals (typed-hot.ts:5): a for…of loop over `any`, because `items` is `any`",
+    "  entryCount (typed-hot.ts:26): a for…of loop over `any`, because `key` is `any`",
+    "  countRegions (typed-hot.ts:11): a `for` loop over `unknown`, because `parsed` holds an untyped `JSON.parse` result",
+    "  weights (typed-hot.ts:18): a `for` loop over `any`, because `rows` is `any`",
   ]);
+});
+
+test("coverage --explain-dynamic names likely-hot functions and their constructs", () => {
+  const { coverage, sourceTexts } = analyze(fixture("dynamic-tier/typed-hot.ts"), {
+    explainDynamic: true,
+  });
+  const explained = renderCoverage(
+    { ...coverage, file: coverage.file.replace(repoRoot + "/", "") },
+    { root: repoRoot, sourceTexts },
+  );
+  expect(explained).toContain("untyped and likely hot");
+  expect(explained).toContain("regionTotals (typed-hot.ts:5): a for…of loop over `any`");
+  expect(explained).toContain("countRegions (typed-hot.ts:11): a `for` loop over `unknown`");
+});
+
+test("--explain-dynamic names the crossing that demotes a class", () => {
+  const scriptcCli = join(repoRoot, "packages/cli/src/main.ts");
+  const run = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      scriptcCli,
+      "coverage",
+      fixture("dynamic-tier/class-crossing.ts"),
+      "--strict",
+      "--explain-dynamic",
+    ],
+    { cwd: repoRoot, encoding: "utf8", env: { ...process.env, SCRIPTC_NO_CACHE: "1" } },
+  );
+  expect(run.status).toBe(1);
+  // The generated helper's line is longer than the blocker header's cap;
+  // --explain-dynamic prints it whole, ending at the crossing site.
+  expect(run.stdout).toContain(
+    "an instance of `Box` flows into an `any` parameter `value` at class-crossing.ts:18",
+  );
+  // The typed method bodies are not demoted by the crossing.
+  expect(run.stdout).not.toContain("Box.add");
+});
+
+test("TextDecoder and TextEncoder construction stays in the static tier", () => {
+  const { coverage } = analyze(fixture("dynamic-tier/text-codec.ts"), { explainDynamic: true });
+  expect(coverage.diagnostics).toEqual([]);
+  expect(coverage.performance).toBeUndefined();
+  const dynamic = (coverage.tiers?.dynamicFunctions ?? []).map((fn) => fn.name);
+  expect(dynamic).not.toContain("makeDefault");
+  expect(dynamic).not.toContain("makeDecoder");
+  expect(dynamic).not.toContain("makeConfigured");
+  expect(dynamic).not.toContain("makeEncoder");
 });
 
 test("untyped setup code that runs once reports no performance warning", () => {
@@ -233,10 +292,10 @@ test("untyped setup code that runs once reports no performance warning", () => {
 test("the performance warning names function expressions as the source does", () => {
   const { coverage } = analyze(fixture("dynamic-tier/function-names.js"));
   expect(coverage.performance?.[0]?.message.split("\n").slice(1)).toEqual([
-    "  sum (function-names.js:5): untyped JavaScript file, in a loop",
-    "  count (function-names.js:13): untyped JavaScript file, in a loop",
-    "  scale (function-names.js:20): untyped JavaScript file, in a loop",
-    "  anonymous function (function-names.js:27): untyped JavaScript file, in a loop",
+    "  sum (function-names.js:5): a `for` loop over `any`, because the file is untyped JavaScript",
+    "  count (function-names.js:13): a `for` loop over `any`, because the file is untyped JavaScript",
+    "  scale (function-names.js:20): a `for` loop over `any`, because the file is untyped JavaScript",
+    "  anonymous function (function-names.js:27): a `for` loop over `any`, because the file is untyped JavaScript",
   ]);
 });
 
@@ -246,11 +305,21 @@ test("the performance warning names neither type names nor generated helpers", (
   expect(coverage.performance).toBeUndefined();
 });
 
+test("a shared catch helper's classes do not blame a typed loop", () => {
+  const { coverage } = analyze(fixture("dynamic-tier/unnamed.ts"));
+  const entries = coverage.strictDynamic?.dynamicTier?.entries ?? [];
+  const readEntries = entries.find((entry) => entry.name === "readEntries");
+  expect(readEntries).toBeDefined();
+  // `readEntries` uses the same %caught helper as the ReadError throw in
+  // `readAll`; that helper's class must not be attributed to this loop.
+  expect(readEntries?.cause?.kind).not.toBe("class-crossing");
+});
+
 test("dynamic-tier code in npm packages is summarized by package", () => {
   const { coverage } = analyze(fixture("dynamic-tier/package/main.ts"));
   expect(coverage.performance?.[0]?.message.split("\n")).toEqual([
     "1 function that likely runs often uses untyped values, which runs slower than typed code:",
-    "  sumAmounts (main.ts:6): `rows` is `any`, in a loop",
+    "  sumAmounts (main.ts:6): a for…of loop over `any`, because `rows` is `any`",
     "  untyped code in npm packages: untyped-lib (1 function)",
   ]);
 });
@@ -1323,14 +1392,20 @@ test("Node islands (report-only): one package per class, gap islands first", asy
   await expect(report(entry)).toMatchFileSnapshot("__snapshots__/coverage-node-islands.txt");
   const { coverage, sourceTexts } = analyze(entry);
   const islands = coverage.nodeIslands!;
+  // ni-gap compiles statically on this branch (its builtin-alias escape runs
+  // like Node); a package whose code generates code from strings still
+  // diverges (SC6010: it throws where Node compiles), so ni-eval stays a
+  // would-be runtime island even though the build does not refuse it.
   expect(islands.islands.map((i) => [i.package, i.class])).toEqual([
-    ["ni-gap", "gap"],
     ["ni-eval", "runtime"],
     ["ni-ctor", "object-model"],
     ["ni-bundled", "packaging"],
   ]);
+  // ni-gap compiles like Node now, so it is a native package of the program
+  // with no island of its own.
   expect(islands.packages.map((p) => [p.package, p.status, p.islands])).toEqual([
     ["ni-dep", "inside", ["ni-ctor"]],
+    ["ni-gap", "native", []],
     ["ni-typed", "shared", ["ni-ctor"]],
   ]);
   await expect(
@@ -1343,7 +1418,6 @@ test("Node islands (report-only): one package per class, gap islands first", asy
   const envelope = coverageEnvelope(coverage, { compilerVersion: "test", sourceTexts });
   expect(envelope.nodeIslands?.mode).toBe("would-be");
   expect(envelope.nodeIslands?.islands.map((i) => [i.package, i.class, i.at?.line])).toEqual([
-    ["ni-gap", "gap", 7],
     ["ni-eval", "runtime", 4],
     ["ni-ctor", "object-model", 26],
     ["ni-bundled", "packaging", undefined],
@@ -1352,7 +1426,10 @@ test("Node islands (report-only): one package per class, gap islands first", asy
   // ni-bundled with SC2013, and nothing else); the island gates fail on
   // the would-be islands.
   expect(coverage.diagnostics.every((d) => d.code === "SC2013")).toBe(true);
-  expect(coveragePasses(coverage, "island-gaps")).toBe(false);
+  // No package is a gap island on this branch: the builtin-alias escape
+  // compiles and runs like Node, so the gap gate passes; the would-be
+  // runtime island (ni-eval) still fails the islands gate.
+  expect(coveragePasses(coverage, "island-gaps")).toBe(true);
   expect(coveragePasses(coverage, "node-islands")).toBe(false);
 });
 
@@ -1488,7 +1565,6 @@ test("Node island policy from the command line: native, forced, off", () => {
   // compiles: its class is the CLI mark, and its own module body contributes
   // no coverage failures, exactly as a build's SC8001 note reports it.
   expect(forced.islands.map((i) => [i.package, i.class, i.decision])).toEqual([
-    ["ni-gap", "gap", "auto"],
     ["ni-ctor", "object-model", "auto"],
     ["ni-bundled", "packaging", "auto"],
     ["ni-typed", "marked", "cli"],
@@ -1502,16 +1578,16 @@ test("Node island policy from the command line: native, forced, off", () => {
       d.loc.file.includes("ni-typed"),
     ),
   ).toEqual([]);
-  expect(forced.violations.map((v) => v.code)).toEqual(["SC8003"]);
+  // ni-eval's only reason is code generated from strings, which compiles
+  // natively and throws where Node compiles it (SC6010): a native mark builds
+  // it rather than failing it as outside the native subset.
+  expect(forced.violations).toEqual([]);
   expect(forced.unknownPackages).toEqual(["not-a-dependency"]);
   const off = analyze(entry, { nodeIslands: { mode: "off" } }).coverage;
   expect(off.nodeIslands!.islands).toEqual([]);
-  expect(off.nodeIslands!.violations.map((v) => v.code)).toEqual([
-    "SC8002",
-    "SC8002",
-    "SC8002",
-    "SC8002",
-  ]);
+  // ni-eval (code from strings) compiles natively, so the two packages that
+  // cannot are the violations; the comment on the line above names them.
+  expect(off.nodeIslands!.violations.map((v) => v.code)).toEqual(["SC8002", "SC8002"]);
   expect(coveragePasses(off, "island-gaps")).toBe(false);
 });
 
@@ -1554,4 +1630,14 @@ test("island packages: package data types and callable handles cross the boundar
       name,
     ).toContain(pkg);
   }
+});
+
+test("a typed AbortSignal's fixed members compile statically under --strict", () => {
+  // The handle stays checked-dynamic (identity and listener state are the
+  // runtime's), but aborted, the inherited EventTarget methods,
+  // throwIfAborted and AbortController's signal/abort lower to typed native
+  // calls. No function in the fixture may enter the dynamic tier.
+  const { coverage } = analyze(fixture("abort-signal-static.ts"), { strict: true });
+  expect(coverage.diagnostics).toEqual([]);
+  expect(coverage.strictDynamic).toBeUndefined();
 });

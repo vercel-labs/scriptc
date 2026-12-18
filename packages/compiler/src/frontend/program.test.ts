@@ -458,7 +458,7 @@ var alias = require('./dep.cjs');
   expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
 });
 
-test("function publication does not admit CommonJS cycles", () => {
+test("function publication admits a CommonJS cycle whose call keeps the TDZ check", () => {
   const diagnostics = requireOrderDiagnostics(
     `
 exports.read = read;
@@ -467,7 +467,11 @@ function read() { return dep.value; }
 `,
     "const main = require('./main.cjs'); exports.value = main.read();\n",
   );
-  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+  // `read` is published before the require, and the compiled callee reads
+  // `dep` through the TDZ check, so the call is exact: Node throws its
+  // ReferenceError at the same statement (tests/harness/cjs-cycle-publication
+  // .test.ts pins the Node/native parity).
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(false);
 });
 
 test.for([

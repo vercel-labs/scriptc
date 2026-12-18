@@ -1,5 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import type { NativeTargetSpec } from "../packages/compiler/src/backend/targets.js";
 import { copyPackage, llvmNotice } from "./native-cli-bundle.mjs";
@@ -44,6 +52,16 @@ function normalizeLineEndings(directory: string): void {
   }
 }
 
+/** Copies `helperPath` over the codegen helper the staged LLVM package carries,
+ * so the compiler bundles the helper the profile collection checked. */
+export function stageHelperOverride(helperDirectory: string, helperPath: string): string {
+  const staged = join(helperDirectory, "bin", "scriptc-llvm-codegen");
+  mkdirSync(dirname(staged), { recursive: true });
+  cpSync(helperPath, staged);
+  chmodSync(staged, 0o755);
+  return staged;
+}
+
 export function stageNativeCliAssets(options: {
   repository: string;
   output: string;
@@ -56,6 +74,9 @@ export function stageNativeCliAssets(options: {
    * package depends on their packages, and the compiler resolves them
    * beside itself. */
   platformPackages: boolean;
+  /** A helper a profile collection checked, staged over the helper package's
+   * own so the collection trains with the helper it describes. */
+  helper?: string;
 }): Pick<
   NativeToolchainManifest,
   | "ts7"
@@ -80,6 +101,7 @@ export function stageNativeCliAssets(options: {
       helper,
       ["bin"],
     );
+    if (options.helper !== undefined) stageHelperOverride(helper, options.helper);
     copyPackage(
       join(repository, "packages", target.runtimePackPackage.replace("@scriptc/", "")),
       runtime,

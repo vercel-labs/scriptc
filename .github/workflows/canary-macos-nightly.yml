@@ -1,0 +1,98 @@
+name: Canary macOS nightly
+
+# The complete macOS suite (all 8,629 corpus programs plain and sanitized, the arm64/x64 LLVM artifacts, the mobile
+# packs) on canary's head, once a night. Canary otherwise has no macOS-sanitized coverage: ci.yml's nightly sweep
+# runs every lane but macOS, postmerge.yml runs the complete macOS suite on main every three hours, and
+# canary-postmerge.yml runs the plain Linux corpus only. This workflow closes that gap so restricting a pull
+# request's macOS sanitized lane to host-facing programs keeps the full arm64-ASan sweep running on canary.
+#
+# It is not a required check and never blocks a canary merge. A red run is visible in the run list and its summary,
+# and the next night retries the newest canary head (a red head is retried, never skipped).
+on:
+  schedule:
+    # One hour before ci.yml's nightly sweep, off-peak.
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: canary-macos-nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  select:
+    name: Select the canary head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.select.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: canary
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Test canary explicitly: this workflow may load from the default branch (main) once released there, and
+          # schedule/workflow_dispatch only fire from that branch, so the checkout and the suite must name canary.
+          sha=$(git rev-parse HEAD)
+          canary=$(git ls-remote --heads origin refs/heads/canary | cut -f1)
+          if [ "$sha" != "$canary" ]; then
+            echo "::error::checked out $sha, but canary is $canary"
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A failed night retries the same head; only a green run of this exact commit skips it.
+          # Completed runs only: this run is already listed while it executes, and matching it would make every
+          # night rerun an unchanged, already-green head.
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/canary-macos-nightly.yml/runs?status=completed&per_page=1" \
+            --jq '.workflow_runs[0] | "\(.head_sha) \(.conclusion)"' 2>/dev/null || true)
+          if [ "$last" = "$sha success" ]; then
+            echo "::notice::canary $sha already passed the complete macOS suite; nothing to run"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          fi
+
+  macos:
+    needs: select
+    if: ${{ needs.select.outputs.sha != '' }}
+    # The complete macOS suite on that commit: every lane is off except macos, and the suite is the full one
+    # (ten slices per flavor), exactly as postmerge.yml runs it on main.
+    # The local workflow, as the supply-chain policy requires (a nonlocal `uses` needs a commit pin); the job's
+    # `ref` input makes every checkout canary's head, which the select job verified above.
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.select.outputs.sha }}
+      only_lane: macos
+      macos_suite: full
+
+  summary:
+    needs: [select, macos]
+    if: ${{ always() }}
+    name: Canary macOS nightly summary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: |
+          {
+            echo "### Canary macOS nightly"
+            echo ""
+            if [ "${{ needs.select.outputs.sha }}" = "" ]; then
+              echo "The newest canary head already passed the complete macOS suite; nothing ran."
+            else
+              echo "- Commit: \`${{ needs.select.outputs.sha }}\`"
+              echo "- Complete macOS suite: **${{ needs.macos.result }}**"
+              echo ""
+              echo "Not a required check: a red night does not block canary merges. It stays red in the run list and"
+              echo "does not stop the next release; the next night retries the newest head."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

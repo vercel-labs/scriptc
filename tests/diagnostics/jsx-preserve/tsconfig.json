@@ -1,1 +1,1 @@
-{ "compilerOptions": { "strict": true, "jsx": "preserve" } }
+{ "compilerOptions": { "strict": true, "jsx": "preserve", "jsxImportSource": "./runtime" } }

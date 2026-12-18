@@ -1,3 +1,4 @@
+// @requires-icu
 // process.config answers the same build description from a worker: the ICU
 // flag is a property of the linked binary, not of the thread that reads it.
 const { Worker, isMainThread, parentPort } = require("node:worker_threads");

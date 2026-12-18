@@ -820,16 +820,23 @@ export function lowerNodeModuleProperty(
   // the view itself: the checker's handle type must not narrow the read back
   // to a number before the member is chosen.
   if (moduleRef && moduleRef.kind === "dynCheck" && moduleRef.value.type.kind === "dyn") {
-    // The check IS the receiver's evaluation: it reads the expression and
-    // throws when the value is not the module view. Reading through its
-    // inner value keeps the member on the view; dropping the check would
-    // drop the receiver's side effects and exceptions.
+    // A dynamic value the checker asserts is a module is not a module view:
+    // coercing it to the view's type would check the value as a number and
+    // throw before the member was read. Node reads the member off the value
+    // itself, so evaluate the value (its own effects and exceptions stand)
+    // and answer the keyed read on it, which is undefined for a plain object.
     const checked = moduleRef;
-    moduleRef = {
+    return {
       kind: "seqExpr",
-      stmts: [{ kind: "exprStmt", expr: checked, loc: checked.loc }],
-      result: checked.value,
-      type: checked.value.type,
+      stmts: [{ kind: "exprStmt", expr: checked.value, loc: checked.loc }],
+      result: {
+        kind: "dynKeyGet",
+        value: checked.value,
+        key: strLit(member, checked.loc),
+        type: DYN,
+        loc: checked.loc,
+      },
+      type: DYN,
       loc: checked.loc,
     };
   }
@@ -944,7 +951,24 @@ export function lowerNodeModuleProperty(
         type: DYN,
         loc,
       };
-      return { kind: "dynKeyGet", value: prototype, key: strLit(member, loc), type: DYN, loc };
+      const read: IrExpr = {
+        kind: "dynKeyGet",
+        value: prototype,
+        key: strLit(member, loc),
+        type: DYN,
+        loc,
+      };
+      // The receiver is the Module-typed expression, not the shared
+      // prototype: Node evaluates it before the member is read, so a helper
+      // returning a Module runs its effects, and one that throws throws,
+      // exactly once (the dynamic path above sequences it the same way).
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: moduleRef, loc }],
+        result: read,
+        type: DYN,
+        loc,
+      };
     }
     case "parent": {
       if (isAnyTyped(lowerer, expr) || isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)) {

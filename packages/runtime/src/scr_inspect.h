@@ -58,13 +58,7 @@ ScrStr *scr_insp_error_cause(ScrError *e, double recurse, double depth);
  * traversal is here. dyn-boxed bytes render in the checked-dynamic tree's documented
  * Uint8Array identity. */
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth);
-/* `util.inspect(pendingPromise, recurse, depth)`: Node's
- * `Promise { <pending> }` read from the promise's state, so repeated
- * inspection attaches no reaction to a pending promise. */
 ScrStr *scr_insp_promise_pending(ScrPromise *p, double recurse, double depth);
-/* A settled typed promise, inspected from its state without boxing it: the
- * blocked answer (a cycle or the depth budget) comes first, then the
- * caller-rendered body (`fulfilled`) or the reason (`rejected`). */
 bool scr_insp_promise_blocks(ScrPromise *p, double recurse, double depth);
 ScrStr *scr_insp_promise_blocked(ScrPromise *p, double recurse, double depth);
 ScrStr *scr_insp_promise_fulfilled(ScrPromise *p, ScrStr *body, double recurse, double depth);

@@ -8788,9 +8788,6 @@ static bool scr_class_extra_key_delete(ScrDyn *recv, const ScrDynTypedClassOps *
   return true;
 }
 
-/* The compiler type keys of class instance classes, by the class's
- * ScrDynTypedClassOps table: kept beside the table so its published layout
- * stays as it was. */
 typedef struct {
   const ScrDynTypedClassOps *ops;
   const char *type_key;

@@ -309,8 +309,6 @@ export interface CcOptions {
   /** SCR_FS_FLAGS: writeFile's `flag` option and copyFile's mode argument
    * (scr_fs_flags.c and that build of scr_fs_cp.c). */
   fsFlags?: boolean;
-  /** util.inspect of a typed promise: compiles scr_async_dyn.c, whose
-   * reason reader renders the rejection. */
   inspPromise?: boolean;
   /** fs.existsSync over a path value that may not be a string: compiles
    * scr_fs_exists_dyn.c. */

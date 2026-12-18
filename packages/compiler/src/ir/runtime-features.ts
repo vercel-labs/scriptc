@@ -3240,8 +3240,6 @@ const RUNTIME_FEATURE_RULES = {
       "fsp.writeFileFlags",
     ],
   }),
-  /** util.inspect of a typed promise: its rejection reason renders through
-   * the checked-dynamic reason reader (scr_async_dyn.c). */
   inspPromise: rule({
     fns: [
       "insp.promiseIsPending",

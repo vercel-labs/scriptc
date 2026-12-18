@@ -4817,10 +4817,6 @@ void scr_insp_register_custom(ScrStr *type_key, ScrDyn *fn) {
   g_ncustom_classes++;
 }
 
-/** The compiled [util.inspect.custom] for the instance's class. Node
- * dispatches on the instance's own class, whose nearest hook the program
- * registers under that class's own key, before the static key a capsule
- * carries. */
 static ScrDyn *insp_custom_class_fn(const ScrDyn *d) {
   const char *keys[2] = {scr_dyn_typed_ref_class_key(d), d->v.typed_ref.type_key};
   for (size_t k = 0; k < 2; k++) {

@@ -1987,15 +1987,7 @@ ScrDyn *scr_dyn_typed_ref_own_member(const ScrDyn *d, const char *key, size_t ke
  * util.inspect; NULL when the capsule is not a bound class instance, its
  * class is anonymous, or its prototype was replaced. */
 const ScrStr *scr_dyn_typed_ref_class_name(const ScrDyn *d);
-/* The compiler type key of a class instance capsule's own class, for the
- * program's custom inspect table; NULL when the class's table was never
- * registered (a program built against an older runtime) or under the same
- * conditions as scr_dyn_typed_ref_class_name. */
 const char *scr_dyn_typed_ref_class_key(const ScrDyn *d);
-/* Registers the compiler type key of a class instance's own class for the
- * program's custom inspect table. The key lives beside the class's table so
- * ScrDynTypedClassOps keeps its published layout; a table registered again
- * keeps its first key. */
 void scr_dyn_typed_class_set_key(const ScrDynTypedClassOps *ops, const char *type_key);
 /* Whether a class instance capsule's class prototype chain defines a
  * method or accessor named key; false for other values. */

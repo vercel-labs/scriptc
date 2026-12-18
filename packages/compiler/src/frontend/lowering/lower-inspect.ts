@@ -1664,12 +1664,13 @@ function withInspectUnwind(
 
 /** Whether inspecting a `t` value can end in an inspection refusal: `t`
  * or a type reachable from it is a checked-dynamic value, a generator, a
- * promise, a Dirent row or a class instance, or a record or array that can keep
+ * Dirent row or a class instance, or a record or array that can keep
  * undeclared properties, which can render through a checked-dynamic view. */
 function inspectMayRefuse(lowerer: Lowerer, t: IrType): boolean {
   const seen = new Set<string>();
   const walk = (u: IrType): boolean => {
-    if (u.kind === "dyn" || u.kind === "generator" || u.kind === "promise") return true;
+    if (u.kind === "dyn" || u.kind === "generator") return true;
+    if (u.kind === "promise") return true;
     if (u.kind === "record") {
       const shape = lowerer.shapes.get(u.shapeId);
       if (shape && isDirentShape(shape)) return true;
@@ -2032,9 +2033,6 @@ function classInspectsAddedProperties(lowerer: Lowerer, info: ClassInfo): boolea
 
 /** The `[util.inspect.custom]` method a class's instances have, declared
  * on the class or a base; null when they have none. */
-/** `%util.inspPromise.<n>(v, r, d): string` — a typed promise read from its
- * own state: pending and rejected render in place, a fulfilled value renders
- * through its own lowering. Nothing boxes the promise. */
 function promiseInspectHelper(
   lowerer: Lowerer,
   t: IrType & { kind: "promise" },
@@ -2121,8 +2119,6 @@ function customInspectMethodOf(lowerer: Lowerer, className: string) {
   return info ? (lowerer.findMethodOn(info, INSPECT_CUSTOM_MEMBER) ?? null) : null;
 }
 
-/** Whether a subclass of `className` declares `[util.inspect.custom]`, so
- * only the value's run-time class says whether the method runs. */
 function customInspectBelow(lowerer: Lowerer, className: string): boolean {
   const info = lowerer.classes.get(className);
   if (!info) return false;

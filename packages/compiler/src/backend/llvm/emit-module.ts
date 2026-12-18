@@ -641,10 +641,6 @@ function nameSitesByOwner(
  * threshold keeps its strings and touches no file. */
 const OFF_HEAP_TEXT_CHARS = 16 * 1024 * 1024;
 
-/** The calls that register each class instance class's compiler type key
- * beside its ScrDynTypedClassOps table, which keeps the layout runtime ABI
- * version 54 published: the program's custom inspect table dispatches on the
- * key of the instance's own class. */
 function classTypeKeyRegistrationLines(emitter: LlEmitter): string[] {
   if (!emitter.runtimeFeatures.inspectCustom) return [];
   const calls: string[] = [];

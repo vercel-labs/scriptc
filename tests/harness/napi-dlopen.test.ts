@@ -159,37 +159,48 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p2b int64 0 0 0 9223372036854775807 -9223372036854775808");
       expect(text).toContain("p2b latin1 copied=2 bytes=0034");
       expect(text).toContain("p2b utf16 copied=2 u0=0061 u1=d83d");
-      // Malformed UTF-8, one line per case: a truncated run, a stray
-      // continuation, an invalid subsequence before a valid character, an
-      // overlong form, a surrogate, a code point above U+10FFFF, a valid lead
-      // cut by the explicit length, and NAPI_AUTO_LENGTH. Node's answers are
-      // the same lines (compared above); node_api_symbol_for registers the
-      // key its own decode names, so symbol_same is 1 throughout.
+      // Malformed UTF-8, one line per case, labeled by the case's bytes so a
+      // new case never renumbers the others: a stray continuation, an
+      // overlong form, a truncated run, a truncated run that ends in a valid
+      // character, a bad continuation, a surrogate, a code point above
+      // U+10FFFF, a valid sequence followed by a surplus byte, an illegal
+      // lead byte, a lead cut by the explicit length, and NAPI_AUTO_LENGTH.
+      // Node's answers are the same lines (compared above);
+      // node_api_symbol_for registers the key its own decode names, so
+      // symbol_same is 1 throughout.
       const utf8Cases = [
-        "p2b utf8[0] units=1 fffd",
-        "p2b utf8[1] units=2 fffd fffd",
-        "p2b utf8[2] units=3 fffd fffd fffd",
-        "p2b utf8[3] units=1 fffd",
-        "p2b utf8[4] units=1 fffd",
-        "p2b utf8[5] units=2 fffd 0041",
-        "p2b utf8[6] units=2 fffd 0041",
-        "p2b utf8[7] units=3 fffd fffd fffd",
-        "p2b utf8[8] units=4 fffd fffd fffd fffd",
-        "p2b utf8[9] units=2 fffd 0041",
-        "p2b utf8[10] units=3 fffd 0041 0041",
-        "p2b utf8[11] units=2 fffd fffd",
-        "p2b utf8[12] units=2 fffd fffd",
-        "p2b utf8[13] units=4 fffd fffd fffd fffd",
-        "p2b utf8[14] units=2 0800 fffd",
-        "p2b utf8[15] units=2 fffd 00a9",
-        "p2b utf8[16] units=4 d83d dca9 fffd 0041",
-        "p2b utf8[17] units=3 fffd fffd fffd",
-        "p2b utf8[18] units=4 fffd fffd fffd fffd",
-        "p2b utf8[19] units=3 fffd fffd 0041",
-        "p2b utf8[20] units=4 0061 0062 0063 fffd",
-        "p2b utf8[21] units=1 fffd",
+        "p2b utf8[80] units=1 fffd",
+        "p2b utf8[c080] units=2 fffd fffd",
+        "p2b utf8[e08080] units=3 fffd fffd fffd",
+        "p2b utf8[e0a0] units=1 fffd",
+        "p2b utf8[f09080] units=1 fffd",
+        "p2b utf8[f09041] units=2 fffd 0041",
+        "p2b utf8[e0a041] units=2 fffd 0041",
+        "p2b utf8[e041] units=2 fffd 0041",
+        "p2b utf8[eda080] units=3 fffd fffd fffd",
+        "p2b utf8[f4908080] units=4 fffd fffd fffd fffd",
+        "p2b utf8[e18041] units=2 fffd 0041",
+        "p2b utf8[f09f4141] units=3 fffd 0041 0041",
+        "p2b utf8[8080] units=2 fffd fffd",
+        "p2b utf8[feff] units=2 fffd fffd",
+        "p2b utf8[f0808080] units=4 fffd fffd fffd fffd",
+        "p2b utf8[e0a08080] units=2 0800 fffd",
+        "p2b utf8[e180c2a9] units=2 fffd 00a9",
+        "p2b utf8[f09f92a98041] units=4 d83d dca9 fffd 0041",
+        "p2b utf8[e09f80] units=3 fffd fffd fffd",
+        "p2b utf8[f08fbfbf] units=4 fffd fffd fffd fffd",
+        "p2b utf8[c1bf41] units=3 fffd fffd 0041",
+        "p2b utf8[616263e0a0] units=4 0061 0062 0063 fffd",
+        "p2b utf8[c2] units=1 fffd",
+        "p2b utf8[f58284] units=3 fffd fffd fffd",
+        "p2b utf8[f58241] units=3 fffd fffd 0041",
+        "p2b utf8[f5] units=1 fffd",
+        "p2b utf8[f78284] units=3 fffd fffd fffd",
       ];
       for (const line of utf8Cases) expect(text).toContain(`${line} symbol_same=1`);
+      // Every case the fixture prints has an expectation above, so a case
+      // added to addon.c without one fails here.
+      expect(text.match(/p2b utf8\[[0-9a-f]+\] units=/g) ?? []).toHaveLength(utf8Cases.length);
       // PR 3: objects, arrays, properties, prototypes, freeze and seal.
       expect(text).toContain("p3 object set=0 get=1 has=1 own=1 delete=1 after=0");
       expect(text).toContain("p3 array len=3 is=1 first=7 hole=0 had=1 del=1 gone=0");

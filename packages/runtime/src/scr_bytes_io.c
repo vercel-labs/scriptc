@@ -107,7 +107,7 @@ ScrStr *scr_fs_read_fd_encoded(double fd, ScrStr *encoding) {
   if (!scr_fs_read_encoding_valid(encoding)) return NULL;
   if (scr_fs_read_fast_utf8(encoding))
     return scr_fs_decode_read(scr_fs_read_fd_bytes_unchecked(fd), encoding);
-  return scr_fs_decode_read(scr_fs_read_fd_bytes(fd), encoding);
+  return scr_fs_read_fd_encoded_checked(fd, encoding);
 }
 
 /* fs.promises.readFile(fd): Node validates the encoding before the async
@@ -496,22 +496,23 @@ ScrBytes *scr_fs_read_file_bytes_opts(ScrStr *path, const ScrDyn *options) {
   return bytes;
 }
 
-/* The answer of a whole-descriptor read whose size Node's route already
- * judged: the encoding chooses the string or Buffer arm at run time.
- * Consumes the descriptor. */
-static ScrDyn *scr_fs_read_dyn_value(int fd, const ScrFsReadOptions *read) {
+/* The answer of a read over an open descriptor, chosen by the options at run
+ * time: a string or a Buffer dyn value (+1), or NULL with the exception
+ * pending. Closes the descriptor when `close_fd` (the path forms own it); the
+ * fd forms leave the caller's descriptor open. */
+static ScrDyn *scr_fs_read_fd_answer(int fd, bool close_fd, const ScrFsReadOptions *read) {
   ScrDyn *value = NULL;
   if (!read->buffer && read->encoding && scr_bytes_encoding_is_utf8(read->encoding->v.str)) {
     /* Node's utf8 binding reads straight into string storage; a user buffer
      * cannot be in the way here. */
     ScrStr *text = scr_fs_read_fd((double)fd);
-    scr_fs_raw_close(fd);
+    if (close_fd) scr_fs_raw_close(fd);
     if (text) {
       value = scr_dyn_new_str(text);
       scr_str_release(text);
     }
   } else {
-    ScrBytes *bytes = scr_fs_read_sync_result(fd, read);
+    ScrBytes *bytes = scr_fs_read_sync_result_fd(fd, close_fd, read);
     if (bytes) {
       if (!read->encoding) {
         value = scr_dyn_new_buffer(bytes);
@@ -529,7 +530,10 @@ static ScrDyn *scr_fs_read_dyn_value(int fd, const ScrFsReadOptions *read) {
   return value;
 }
 
-static ScrDyn *scr_fs_read_file_dyn(ScrStr *path, const ScrDyn *options, bool always_check) {
+/* The unchecked answer (a JS helper's untyped `enc` parameter —
+ * test/common fixtures.js): a string or Buffer dyn value, chosen by the
+ * encoding at run time. +1 dyn value, or NULL with the exception pending. */
+ScrDyn *scr_fs_read_file_sync_dyn(ScrStr *path, const ScrDyn *options) {
   ScrFsReadOptions read;
   if (!scr_fs_read_options_read(options, &read)) return NULL;
   int fd = scr_fs_read_options_open(path, options, &read);
@@ -537,27 +541,59 @@ static ScrDyn *scr_fs_read_file_dyn(ScrStr *path, const ScrDyn *options, bool al
     scr_fs_read_options_release(&read);
     return NULL;
   }
-  bool size_checked = always_check || (read.buffer == NULL &&
-                      (read.encoding == NULL || !scr_fs_read_fast_utf8(read.encoding->v.str)));
-  if (size_checked && !scr_fs_read_size_ok(fd)) {
+  if (read.buffer == NULL && !scr_fs_read_size_ok(fd)) {
     scr_fs_raw_close(fd);
     scr_fs_read_options_release(&read);
     return NULL;
   }
-  ScrDyn *value = scr_fs_read_dyn_value(fd, &read);
+  ScrDyn *value = scr_fs_read_fd_answer(fd, true, &read);
   scr_fs_read_options_release(&read);
   return value;
 }
 
-ScrDyn *scr_fs_read_file_sync_dyn(ScrStr *path, const ScrDyn *options) {
-  return scr_fs_read_file_dyn(path, options, false);
+/* readFileSync over an untyped descriptor, in Node's order: the options
+ * ladder, then isFd, where the utf8 fast path's two lowercase spellings skip
+ * the range check and the stat. The caller's descriptor stays open (+1 dyn
+ * value). */
+ScrDyn *scr_fs_read_fd_dyn(const ScrDyn *value, const ScrDyn *options, const ScrStr *name) {
+  ScrFsReadOptions read;
+  if (!scr_fs_read_options_read(options, &read)) return NULL;
+  double fd;
+  if (!scr_fs_dyn_descriptor(value, name, &fd)) {
+    scr_fs_read_options_release(&read);
+    return NULL;
+  }
+  bool utf8 = !read.buffer && read.encoding &&
+              (scr_fs_str_is(read.encoding->v.str, "utf8") ||
+               scr_fs_str_is(read.encoding->v.str, "utf-8"));
+  if (!utf8 && (!scr_fs_fd_valid(fd) || !scr_fs_fd_readable(fd))) {
+    scr_fs_read_options_release(&read);
+    return NULL;
+  }
+  ScrDyn *answer = scr_fs_read_fd_answer((int)fd, false, &read);
+  scr_fs_read_options_release(&read);
+  return answer;
 }
 
 /* fs.readFile's runtime options record: Node's async read stats the opened
  * descriptor and refuses an oversized regular file before it validates or
  * fills a user buffer. */
 ScrDyn *scr_fs_read_file_async_dyn(ScrStr *path, const ScrDyn *options) {
-  return scr_fs_read_file_dyn(path, options, true);
+  ScrFsReadOptions read;
+  if (!scr_fs_read_options_read(options, &read)) return NULL;
+  int fd = scr_fs_read_options_open(path, options, &read);
+  if (fd < 0) {
+    scr_fs_read_options_release(&read);
+    return NULL;
+  }
+  if (!scr_fs_read_size_ok(fd)) {
+    scr_fs_raw_close(fd);
+    scr_fs_read_options_release(&read);
+    return NULL;
+  }
+  ScrDyn *value = scr_fs_read_fd_answer(fd, true, &read);
+  scr_fs_read_options_release(&read);
+  return value;
 }
 
 static void scr_fs_write_bytes_common(ScrStr *path, const ScrBytes *data, const char *mode) {

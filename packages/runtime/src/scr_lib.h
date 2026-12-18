@@ -393,6 +393,12 @@ ScrDyn *scr_perf_entry_detail(double i);
 double scr_perf_resource_mark(ScrDyn *args);
 void scr_perf_resource_clear(ScrDyn *args);
 void scr_perf_resource_buffer_size(ScrDyn *args);
+/* performance.addEventListener(type, listener[, options]) (MAY THROW, the
+ * EventTarget argument checks) and the onresourcetimingbufferfull handler
+ * attribute's assignment: both land in performance's EventTarget, which
+ * dispatches 'resourcetimingbufferfull' when the resource buffer is full. */
+void scr_perf_add_listener(ScrDyn *args);
+void scr_perf_on_handler_set(ScrDyn *value);
 double scr_perf_entry_resource_num(double i, double which);
 double scr_perf_entry_resource_has(double i, double which);
 ScrStr *scr_perf_entry_resource_str(double i, double which);

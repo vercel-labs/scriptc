@@ -463,9 +463,6 @@ export function streamTypedRefCommitAdapter(
       host.declare(`declare ptr @scr_dyn_new_obj()`);
       host.declare(`declare ptr @scr_dyn_copy_property_descriptors(ptr, ptr)`);
       host.declare(`declare void @scr_dyn_release_v(ptr)`);
-      host.declare(`declare ptr @scr_str_new(ptr, ${host.sizeType})`);
-      host.declare(`declare void @scr_str_release(ptr)`);
-      host.declare(`declare void @scr_dyn_key_delete(ptr, ptr, i1 zeroext)`);
       // The view of a sealed or frozen instance holds its fields as
       // non-configurable entries, which the bag copies.
       const withAttributes = meta.def.fields.some((field) => field.name === CLASS_ATTRIBUTES);
@@ -473,18 +470,19 @@ export function streamTypedRefCommitAdapter(
       if (meta.def.tracksOwnFields) {
         host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
         host.declare(`declare void @${placeholderSet}(ptr, ptr, ${host.sizeType}, ptr)`);
-      } else if (withAttributes) host.declare(`declare void @scr_dyn_obj_delete_field(ptr, ptr)`);
-      // A plain bag drops the native fields while it copies the view, so the
-      // copy never adds an entry only to delete it again.
-      const excluded =
-        meta.def.tracksOwnFields || withAttributes
-          ? []
-          : fields.filter((field) => !symbols.has(field.name));
+      }
+      // A bag without own-field tracking drops the native fields while it
+      // copies the view, so the copy never adds an entry only to delete it
+      // again. With the integrity word, a non-configurable field goes too.
+      const excluded = meta.def.tracksOwnFields
+        ? []
+        : fields.filter((field) => !symbols.has(field.name));
       const exceptNames = `@${commit}_except`;
+      const copyExcept = withAttributes
+        ? "scr_dyn_copy_property_descriptors_except_fields"
+        : "scr_dyn_copy_property_descriptors_except";
       if (excluded.length > 0) {
-        host.declare(
-          `declare ptr @scr_dyn_copy_property_descriptors_except(ptr, ptr, ptr, ${host.sizeType})`,
-        );
+        host.declare(`declare ptr @${copyExcept}(ptr, ptr, ptr, ${host.sizeType})`);
         host.resolveThunkDefs.push(
           `${exceptNames} = internal constant [${excluded.length} x ptr] [${excluded
             .map((field) => `ptr ${host.internLiteral(field.name)}`)
@@ -495,7 +493,7 @@ export function streamTypedRefCommitAdapter(
       lines.push(
         `  %bag = call ptr @scr_dyn_new_obj()`,
         excluded.length > 0
-          ? `  %bag_copy = call ptr @scr_dyn_copy_property_descriptors_except(ptr %bag, ptr %d, ptr ${exceptNames}, ${host.sizeType} ${excluded.length})`
+          ? `  %bag_copy = call ptr @${copyExcept}(ptr %bag, ptr %d, ptr ${exceptNames}, ${host.sizeType} ${excluded.length})`
           : `  %bag_copy = call ptr @scr_dyn_copy_property_descriptors(ptr %bag, ptr %d)`,
         `  call void @scr_dyn_release_v(ptr %bag_copy)`,
         ...host.pendingTestLines("%bag_pending"),
@@ -519,10 +517,10 @@ export function streamTypedRefCommitAdapter(
           `  call void @scr_dyn_release_v(ptr %with_prototype)`,
         );
       }
-      fields
-        .filter((field) => !symbols.has(field.name))
-        .forEach((field, index) => {
-          if (meta.def.tracksOwnFields)
+      if (meta.def.tracksOwnFields)
+        fields
+          .filter((field) => !symbols.has(field.name))
+          .forEach((field, index) => {
             lines.push(
               `  %bag_field${index} = call ptr @scr_dyn_obj_get(ptr %bag, ptr ${host.cstr(field.name)}, ${host.sizeType} ${Buffer.byteLength(field.name, "utf8")})`,
               `  %bag_present${index} = icmp ne ptr %bag_field${index}, null`,
@@ -534,15 +532,7 @@ export function streamTypedRefCommitAdapter(
               `  br label %bag_field${index}_after`,
               `bag_field${index}_after:`,
             );
-          else if (excluded.length === 0)
-            lines.push(
-              `  %bag_key${index} = call ptr @scr_str_new(ptr ${host.cstr(field.name)}, ${host.sizeType} ${Buffer.byteLength(field.name, "utf8")})`,
-              withAttributes
-                ? `  call void @scr_dyn_obj_delete_field(ptr %bag, ptr %bag_key${index})`
-                : `  call void @scr_dyn_key_delete(ptr %bag, ptr %bag_key${index}, i1 zeroext false)`,
-              `  call void @scr_str_release(ptr %bag_key${index})`,
-            );
-        });
+          });
       if (symbols.size > 0)
         host.declare(
           meta.def.tracksOwnFields

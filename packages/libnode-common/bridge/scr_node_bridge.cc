@@ -90,6 +90,10 @@ void Touch(uint32_t export_id);
 std::unique_ptr<node::MultiIsolatePlatform> g_platform;
 node::EmbedderSnapshotData::Pointer g_snapshot;
 std::unique_ptr<node::CommonEnvironmentSetup> g_setup;
+// The island's isolate on the thread that runs it, from Start to Stop, and
+// null on every other thread: the napi_* overrides ask it before they read
+// any other state, so an addon on a Node worker never reaches the island's.
+thread_local Isolate *t_island_isolate = nullptr;
 Locker *g_locker = nullptr;
 Global<Function> g_call;
 // The bootstrap's hosted-loop helpers (scr_node_island_host.cjs).
@@ -320,6 +324,7 @@ char *Start(const ScrNodeBridgeHost *host, const char *bootstrap, const char *ar
   Isolate *isolate = g_setup->isolate();
   g_locker = new Locker(isolate);
   isolate->Enter();
+  t_island_isolate = isolate;
   // The runtime calls into Node on a dedicated stack of its own
   // (scr_node_island.c), not the thread's: V8's limit follows it, and
   // follows any other stack an entry comes from (StackLimit).
@@ -813,6 +818,7 @@ void Stop() {
        {&g_set_timer, &g_clear_timer, &g_ref_timer, &g_refresh_timer, &g_set_immediate,
         &g_clear_immediate, &g_ref_immediate, &g_next_tick, &g_emit, &g_shared_push})
     fn->Reset();
+  t_island_isolate = nullptr;
   isolate->Exit();
   delete g_locker;
   g_locker = nullptr;
@@ -1936,8 +1942,11 @@ bool TrapStringKey(Isolate *isolate, Local<Context> context, Local<Value> key, S
 // The Proxy target mirrors the native array, for what reads the target
 // directly (util.inspect formats a Proxy's target): refreshed whenever the
 // array crosses into Node, and updated by the island's own writes.
+// The mirror takes the value as its own element: a setter the target
+// inherits never runs for it (InheritedSet decides those before the write).
 void MirrorSet(Local<Context> context, Local<Value> target, Local<Value> key, Local<Value> value) {
-  if (target->IsArray()) target.As<Object>()->Set(context, key, value).FromMaybe(false);
+  if (target->IsArray() && key->IsName())
+    target.As<Object>()->CreateDataProperty(context, key.As<v8::Name>(), value).FromMaybe(false);
 }
 
 Local<Value> ArrayLength(Isolate *isolate, Local<Context> context, uint32_t id);
@@ -1981,6 +1990,46 @@ void ArrayGet(const FunctionCallbackInfo<Value> &info) {
   if (info[0].As<Object>()->Get(context, info[1]).ToLocal(&v)) info.GetReturnValue().Set(v);
 }
 
+// A write to a key the native array does not have meets what the target
+// inherits first, as a write to a Node array does: an inherited accessor
+// takes it (its setter runs with the receiver, or the write fails without
+// one), and so does a read-only inherited value. Returns whether the write
+// was decided here; the native array is then left as it was, also when the
+// setter throws.
+bool InheritedSet(const FunctionCallbackInfo<Value> &info, Local<Context> context) {
+  Isolate *isolate = info.GetIsolate();
+  Local<v8::Name> name = info[1].As<v8::Name>();
+  for (Local<Value> proto = info[0].As<Object>()->GetPrototypeV2();;
+       proto = proto.As<Object>()->GetPrototypeV2()) {
+    if (proto.IsEmpty()) return true;
+    if (!proto->IsObject()) break;
+    Local<Value> desc;
+    if (!proto.As<Object>()->GetOwnPropertyDescriptor(context, name).ToLocal(&desc)) return true;
+    if (!desc->IsObject()) continue;
+    Local<Object> d = desc.As<Object>();
+    Local<Value> setter, writable;
+    v8::Maybe<bool> has_get = d->Has(context, Utf8(isolate, "get"));
+    v8::Maybe<bool> has_set = d->Has(context, Utf8(isolate, "set"));
+    if (has_get.IsNothing() || has_set.IsNothing()) return true;
+    if (!has_get.FromJust() && !has_set.FromJust()) {
+      if (!d->Get(context, Utf8(isolate, "writable")).ToLocal(&writable)) return true;
+      if (writable->BooleanValue(isolate)) return false;
+      info.GetReturnValue().Set(false);
+      return true;
+    }
+    if (!d->Get(context, Utf8(isolate, "set")).ToLocal(&setter)) return true;
+    if (!setter->IsFunction()) {
+      info.GetReturnValue().Set(false);
+      return true;
+    }
+    Local<Value> argv[] = {info[2]};
+    if (!setter.As<Function>()->Call(context, info[3], 1, argv).IsEmpty())
+      info.GetReturnValue().Set(true);
+    return true;
+  }
+  return false;
+}
+
 void ArraySet(const FunctionCallbackInfo<Value> &info) {
   Isolate *isolate = info.GetIsolate();
   Local<Context> context = isolate->GetCurrentContext();
@@ -1991,8 +2040,10 @@ void ArraySet(const FunctionCallbackInfo<Value> &info) {
     info.GetReturnValue().Set(info[0].As<Object>()->Set(context, info[1], info[2]).FromMaybe(false));
     return;
   }
+  uint32_t id = TrapId(info);
+  if (!g_host->export_has(id, &key) && InheritedSet(info, context)) return;
   FromV8(isolate, context, info[2], &value);
-  int status = g_host->export_set(TrapId(info), &key, &value, &out);
+  int status = g_host->export_set(id, &key, &value, &out);
   if (status == 1) {
     isolate->ThrowException(ToV8(isolate, context, &out));
     return;
@@ -3476,7 +3527,83 @@ const ScrNodeBridge kBridge = {
     YoungFlush,
 };
 
+#if defined(__linux__)
+// Whether `value` is an array export (a Proxy over the native array) of the
+// island's isolate. Only the thread running that isolate has it as
+// t_island_isolate, so a value on any other thread is never looked up.
+// An addon may ask outside any entered context (a libuv callback holding a
+// napi_ref), so the island's own context is entered for the lookup.
+bool IsArrayExport(napi_value value) {
+  static_assert(sizeof(napi_value) == sizeof(Local<Value>),
+                "a napi_value is a v8::Local<v8::Value>");
+  Isolate *isolate = t_island_isolate;
+  if (value == nullptr || isolate == nullptr || Isolate::TryGetCurrent() != isolate) return false;
+  HandleScope handles(isolate);
+  Local<Value> v;
+  std::memcpy(static_cast<void *>(&v), &value, sizeof value);
+  if (!v->IsProxy()) return false;
+  Local<Context> context = g_setup->context();
+  v8::Context::Scope scope(context);
+  return ExportIdOf(isolate, context, v) != 0;
+}
+
+// libnode's definition of a napi_* function: from libnode itself (found by
+// the address of a function this library does not define), else the next
+// definition after this library.
+void *NodeApi(const char *name) {
+  static void *libnode = [] {
+    Dl_info info;
+    return dladdr(reinterpret_cast<void *>(&napi_create_function), &info) && info.dli_fname
+               ? dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD)
+               : nullptr;
+  }();
+  void *fn = libnode != nullptr ? dlsym(libnode, name) : nullptr;
+  return fn != nullptr ? fn : dlsym(RTLD_NEXT, name);
+}
+
+using IsArrayFn = napi_status(NAPI_CDECL *)(napi_env, napi_value, bool *);
+using ArrayLengthFn = napi_status(NAPI_CDECL *)(napi_env, napi_value, uint32_t *);
+#endif
+
 }  // namespace
+
+#if defined(__linux__)
+// A native array crosses into Node as a Proxy (ArrayProxy), which V8's
+// IsArray rejects, so an N-API addon handed one (node-pty's spawn arguments)
+// would see no array. Addons resolve napi_* in the global scope, where this
+// library precedes libnode (as for the stack functions below): these two
+// answer for an array export as Node answers for an array, reading its
+// length through the Proxy, and leave every other value to libnode
+// (NodeApi). Elements read and write through the Proxy as for any
+// object, so the addon works on the native array itself and nothing is
+// copied.
+// libnode's own call first validates the arguments and sets the last error.
+extern "C" napi_status NAPI_CDECL napi_is_array(napi_env env, napi_value value, bool *result) {
+  static IsArrayFn next = reinterpret_cast<IsArrayFn>(NodeApi("napi_is_array"));
+  if (next == nullptr) return napi_generic_failure;
+  napi_status status = next(env, value, result);
+  if (status == napi_ok && !*result) *result = IsArrayExport(value);
+  return status;
+}
+
+extern "C" napi_status NAPI_CDECL napi_get_array_length(napi_env env, napi_value value,
+                                                        uint32_t *result) {
+  static ArrayLengthFn next =
+      reinterpret_cast<ArrayLengthFn>(NodeApi("napi_get_array_length"));
+  if (next == nullptr) return napi_generic_failure;
+  napi_status status = next(env, value, result);
+  if (status != napi_array_expected || !IsArrayExport(value)) return status;
+  // The length as the Proxy's get trap reads it (the export is touched),
+  // through libnode's own calls: they refuse to run while an exception is
+  // pending, report a throwing read as napi_pending_exception and a
+  // non-number as napi_number_expected, and their success clears the
+  // napi_array_expected recorded above.
+  napi_value length;
+  status = napi_get_named_property(env, value, "length", &length);
+  if (status != napi_ok) return status;
+  return napi_get_value_uint32(env, length, result);
+}
+#endif
 
 #if defined(__linux__)
 // V8 asks v8::base::Stack for the start of the current thread's stack when

@@ -775,6 +775,62 @@ static void test_copy_property_descriptors(void) {
   scr_dyn_release(getter);
 }
 
+/* The class commit's bag copy (scr_dyn_copy_property_descriptors_except)
+ * leaves the excluded names out exactly as copying everything and then
+ * deleting each of them in sloppy mode would: configurable properties go,
+ * non-configurable ones stay, and the rest keep their attributes and own-key
+ * order. */
+static void test_copy_property_descriptors_except(void) {
+  ScrDyn *view = scr_dyn_new_obj();
+  scr_dyn_obj_set(view, "id", 2, scr_dyn_new_num(1));
+  scr_dyn_release(define_from(view, "hidden", scr_dyn_new_num(2), false, false, true));
+  scr_dyn_obj_set(view, "label", 5, scr_dyn_new_num(3));
+  scr_dyn_release(define_from(view, "fixed", scr_dyn_new_num(4), true, true, false));
+  scr_dyn_obj_set(view, "5", 1, scr_dyn_new_num(5));
+  scr_dyn_obj_set(view, "tag", 3, scr_dyn_new_num(6));
+  ScrStr *names[] = {S("id"), S("label"), S("fixed"), S("5"), S("absent")};
+  size_t count = sizeof names / sizeof *names;
+
+  ScrDyn *expected = scr_dyn_new_obj();
+  scr_dyn_release(scr_dyn_copy_property_descriptors(expected, view));
+  for (size_t i = 0; i < count; i++) scr_dyn_key_delete(expected, names[i], false);
+  ScrDyn *bag = scr_dyn_new_obj();
+  ScrDyn *result = scr_dyn_copy_property_descriptors_except(bag, view, names, count);
+  check(result == bag && !scr_exc_pending(), "except copy answers its target");
+  scr_dyn_release(result);
+
+  ScrDyn *want = scr_dyn_obj_own_keys(expected);
+  ScrDyn *got = scr_dyn_obj_own_keys(bag);
+  bool same = want->v.arr.len == got->v.arr.len && got->v.arr.len == 3;
+  for (size_t i = 0; same && i < got->v.arr.len; i++)
+    same = scr_str_eq(want->v.arr.items[i]->v.str, got->v.arr.items[i]->v.str);
+  check(same, "except copy keeps what copy and delete keep, in order");
+  const char *order[] = {"hidden", "fixed", "tag"};
+  bool ordered = got->v.arr.len == 3;
+  for (size_t i = 0; ordered && i < 3; i++) ordered = str_is(got->v.arr.items[i]->v.str, order[i]);
+  check(ordered, "except copy drops configurable names and keeps a non-configurable one");
+  const ScrDynEntry *hidden = entry_of(bag, "hidden");
+  check(hidden && hidden->value->v.num == 2 && !hidden->writable && !hidden->enumerable &&
+            hidden->configurable,
+        "except copy keeps data attributes");
+  const ScrDynEntry *fixed = entry_of(bag, "fixed");
+  check(fixed && fixed->value->v.num == 4 && !fixed->configurable,
+        "except copy keeps a non-configurable excluded name");
+
+  /* With nothing excluded it is the plain copy. */
+  ScrDyn *all = scr_dyn_new_obj();
+  scr_dyn_release(scr_dyn_copy_property_descriptors_except(all, view, names, 0));
+  check(!scr_exc_pending() && all->v.obj.len == view->v.obj.len, "except copy with no names copies all");
+
+  scr_dyn_release(all);
+  scr_dyn_release(want);
+  scr_dyn_release(got);
+  scr_dyn_release(bag);
+  scr_dyn_release(expected);
+  for (size_t i = 0; i < count; i++) scr_str_release(names[i]);
+  scr_dyn_release(view);
+}
+
 /* A class instance's checked view installs the class's accessor-backed
  * members as getters that run on the instance (scr_dyn_class_view_accessors):
  * a read answers the getter's value, while own-property queries answer as
@@ -1179,13 +1235,99 @@ static void symbol_view_descriptor_refresh_tests(void) {
   scr_str_release(x);
 }
 
+/* Whether the pending exception's text is `want`; consumes it. */
+static bool take_exception_text(const char *want) {
+  if (!scr_exc_pending()) return false;
+  ScrCaught *caught = scr_exc_take();
+  ScrStr *text = scr_caught_to_string(caught);
+  bool same = str_is(text, want);
+  scr_str_release(text);
+  scr_caught_release(caught);
+  return same;
+}
+
+static ScrDyn *define_key(ScrDyn *target, const char *key, ScrDyn *descriptor) {
+  ScrStr *name = S(key);
+  ScrDyn *k = scr_dyn_new_str(name);
+  ScrDyn *result = scr_dyn_define_property(target, k, descriptor);
+  scr_dyn_release(k);
+  scr_str_release(name);
+  return result;
+}
+
+/* A layout-mode descriptor's fields come from one pass over its layout:
+ * keys of a field's length that are not the field are no field, and the
+ * accessor checks keep their order and messages. */
+static void test_define_property_layout_descriptor(void) {
+  int calls = option_getter_calls;
+  ScrDyn *target = scr_dyn_new_obj();
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "enumerabl_", 10, scr_dyn_new_bool(true));
+  scr_dyn_obj_set(descriptor, "got", 3, scr_dyn_new_num(1));
+  scr_dyn_obj_set(descriptor, "sat", 3, scr_dyn_new_num(2));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_new_num(42));
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(false));
+  check(descriptor->v.obj.layout != NULL, "a fresh descriptor object is in layout mode");
+  scr_dyn_release(define_key(target, "answer", descriptor));
+  scr_dyn_release(descriptor);
+  const ScrDynEntry *answer = entry_of(target, "answer");
+  check(!scr_exc_pending() && answer && !answer->accessor && answer->value->kind == SCR_DYN_NUM &&
+            answer->value->v.num == 42 && !answer->writable && !answer->enumerable &&
+            answer->configurable,
+        "a layout descriptor defines its present fields only");
+
+  ScrDyn *getter =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), option_getter_call, 0, "native:test", "get");
+  descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "set", 3, scr_dyn_retain(getter));
+  scr_dyn_obj_set(descriptor, "get", 3, scr_dyn_retain(getter));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(true));
+  scr_dyn_release(define_key(target, "computed", descriptor));
+  scr_dyn_release(descriptor);
+  const ScrDynEntry *computed = entry_of(target, "computed");
+  check(!scr_exc_pending() && computed && computed->accessor && computed->getter == getter &&
+            computed->setter == getter && computed->enumerable && !computed->configurable,
+        "a layout descriptor defines an accessor");
+
+  descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "set", 3, scr_dyn_new_num(1));
+  scr_dyn_obj_set(descriptor, "get", 3, scr_dyn_new_num(2));
+  check(define_key(target, "bad", descriptor) == NULL &&
+            take_exception_text("TypeError: Getter must be a function"),
+        "a layout descriptor checks get before set");
+  scr_dyn_release(descriptor);
+
+  descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "set", 3, scr_dyn_new_num(1));
+  check(define_key(target, "bad", descriptor) == NULL &&
+            take_exception_text("TypeError: Setter must be a function"),
+        "a layout descriptor checks set");
+  scr_dyn_release(descriptor);
+
+  descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "get", 3, scr_dyn_retain(getter));
+  scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_new_num(1));
+  check(define_key(target, "bad", descriptor) == NULL &&
+            take_exception_text("TypeError: Invalid property descriptor. Cannot both specify "
+                                "accessors and a value or writable attribute"),
+        "a layout descriptor rejects accessors with a value");
+  scr_dyn_release(descriptor);
+  check(entry_of(target, "bad") == NULL, "a rejected descriptor defines nothing");
+  check(option_getter_calls == calls, "reading accessor fields runs no getter");
+  scr_dyn_release(getter);
+  scr_dyn_release(target);
+}
+
 int main(void) {
   test_class_values();
   scr_init();
   test_primitive_owners();
   test_copy_property_descriptors();
+  test_copy_property_descriptors_except();
   test_class_view_accessors();
   test_object_accessor_reads();
+  test_define_property_layout_descriptor();
   test_class_test_walk();
 
   /* ── primitives ─────────────────────────────────────────────────── */

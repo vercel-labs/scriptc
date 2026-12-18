@@ -78,6 +78,7 @@ describe("library archive runtime gates", () => {
       "classTestPrototype",
       "parseArgs",
       "primitiveWrapper",
+      "proxy",
     ] as const;
     for (const gate of gates) {
       expect(libraryArchiveFeatures({ ...base, [gate]: true }), gate).toEqual({

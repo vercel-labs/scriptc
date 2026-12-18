@@ -179,6 +179,14 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "math.max": "scr_math_max",
   "math.random": "scr_math_random",
   "num.parseInt": "scr_parse_int",
+  // Native integer text and BigInt conversions (external IR only). The
+  // pure register conversions are emitted inline and have no symbol.
+  "int.i64ToString": "scr_i64_to_str",
+  "int.u64ToString": "scr_u64_to_str",
+  "int.i64ToBigInt": "scr_bigint_from_i64",
+  "int.u64ToBigInt": "scr_bigint_from_u64",
+  "int.bigIntToI64": "scr_bigint_to_i64",
+  "int.bigIntToU64": "scr_bigint_to_u64",
   // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
   "num.f64ShortestDigits": "scr_f64_shortest_digits",
   "num.f32ShortestDigits": "scr_f32_shortest_digits",
@@ -1743,6 +1751,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "insp.formatList": "scr_insp_format_list",
   "insp.formatWithOptions": "scr_insp_format_with_options",
   "insp.inspect": "scr_insp_inspect",
+  "insp.inspectValue": "scr_insp_inspect_value",
   "insp.inspectDir": "scr_insp_inspect_dir",
   "insp.customEnabled": "scr_insp_custom_enabled",
   "insp.registerCustom": "scr_insp_register_custom",
@@ -2430,6 +2439,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "ar.asyncId": "scr_ar_async_id",
   "ar.triggerAsyncId": "scr_ar_trigger_id",
   "dc.chanBindStore": "scr_dc_chan_bind_store",
+  "dc.chanBindStoreDyn": "scr_dc_chan_bind_store_dyn",
   // node:async_hooks (scr_async_dyn.c / scr_async.c): the hook registry
   // (checked-dynamic hook handles) and the execution-id pair.
   "ah.createHook": "scr_ah_create",
@@ -2441,6 +2451,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "ah.triggerId": "scr_async_execution_trigger",
   "ah.executionResource": "scr_ar_execution_resource",
   "dc.chanUnbindStore": "scr_dc_chan_unbind_store",
+  "dc.chanUnbindStoreDyn": "scr_dc_chan_unbind_store_dyn",
   "dc.chanRunStores": "scr_dc_chan_run_stores",
   // node:trace_events (scr_async_dyn.c): native Tracing handles.
   "te.createTracing": "scr_te_create",

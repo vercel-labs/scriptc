@@ -22,6 +22,7 @@
  *   serializers (and the error messages here).
  */
 #include "scr_runtime.h"
+#include "scr_dyn_proxy_ops.h"
 #include "scr_message.h" /* the message format's wrapper hook */
 #include "scr_dyn_ops.h"
 
@@ -47,6 +48,12 @@ static void scr_dyn_publish_slow(void) {
 void scr_dyn_publish_consumers(void) {
   if (scr_dyn_consumer_ops_acquire() != &scr_dyn_consumer_ops_table) scr_dyn_publish_slow();
 }
+
+/* The proxy descriptor and set entry points (scr_dyn_proxy_ops.h), NULL until
+ * the gated scr_dyn_proxy_ops.c installs them. A program that cannot create a
+ * proxy never links that unit, so the branches below refuse and the invariant
+ * code they would reach drops with its last reference. */
+const ScrDynProxyOps *scr_dyn_proxy_ops = NULL;
 
 #include "scr_key.h"
 #include "scr_jsval_bits.h" /* layout slots hold jsval words */
@@ -479,11 +486,13 @@ void scr_dyn_install_iterator_symbol(ScrDyn *key) {
 static SCR_TL size_t scr_jb_hint = 64;
 
 /* UTF-16 code units in a UTF-8/WTF-8 span: a BMP character or lone
- * surrogate counts one, an astral character two. */
+ * surrogate counts one, an astral character two. An ASCII prefix counts one
+ * unit per byte, so it is skipped a word at a time: join builders call this
+ * for every piece they write, and most pieces are short ASCII strings. */
 size_t scr_jb_utf16_units(const char *data, size_t len) {
   const unsigned char *d = (const unsigned char *)data;
-  size_t units = 0;
-  for (size_t i = 0; i < len; i++) {
+  size_t units = scr_bytes_ascii_span(data, len);
+  for (size_t i = units; i < len; i++) {
     unsigned char c = d[i];
     if ((c & 0xC0) == 0x80) continue;
     units += c >= 0xF0 ? 2 : 1;
@@ -6123,8 +6132,8 @@ static bool scr_dyn_builtin_inherited(const ScrDyn *object, const ScrStr *key) {
   return !tail->null_proto && scr_dyn_object_proto_name(key);
 }
 
-static ScrDyn *scr_dyn_proxy_get_receiver_held(const ScrDyn *proxy, const ScrStr *key,
-                                                const ScrDyn *receiver) {
+ScrDyn *scr_dyn_proxy_get_receiver_held(const ScrDyn *proxy, const ScrStr *key,
+                                        const ScrDyn *receiver) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "get");
   if (scr_exc_pending()) return NULL;
   if (!trap) {
@@ -6175,8 +6184,12 @@ static ScrDyn *scr_dyn_proxy_get_receiver_held(const ScrDyn *proxy, const ScrStr
  * the next trap and the invariant checks. It holds its own reference
  * until it returns. */
 static ScrDyn *scr_dyn_proxy_get_receiver(const ScrDyn *proxy, const ScrStr *key, const ScrDyn *receiver) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("property reads through this receiver kind");
+    return NULL;
+  }
   ScrDyn *held = scr_dyn_retain((ScrDyn *)proxy);
-  ScrDyn *result = scr_dyn_proxy_get_receiver_held(held, key, receiver);
+  ScrDyn *result = scr_dyn_proxy_ops->get_receiver(held, key, receiver);
   scr_dyn_release(held);
   return result;
 }
@@ -6185,7 +6198,7 @@ ScrDyn *scr_dyn_proxy_get(const ScrDyn *proxy, const ScrStr *key) {
   return scr_dyn_proxy_get_receiver(proxy, key, proxy);
 }
 
-static bool scr_dyn_proxy_has_held(const ScrDyn *proxy, const ScrStr *key) {
+bool scr_dyn_proxy_has_held(const ScrDyn *proxy, const ScrStr *key) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "has");
   if (scr_exc_pending()) return false;
   if (!trap) return scr_dyn_in(proxy->v.proxy.target, key);
@@ -6202,15 +6215,19 @@ static bool scr_dyn_proxy_has_held(const ScrDyn *proxy, const ScrStr *key) {
 
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
 bool scr_dyn_proxy_has(const ScrDyn *proxy, const ScrStr *key) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("property existence checks through this receiver kind");
+    return false;
+  }
   ScrDyn *held = scr_dyn_retain((ScrDyn *)proxy);
-  bool has = scr_dyn_proxy_has_held(held, key);
+  bool has = scr_dyn_proxy_ops->has(held, key);
   scr_dyn_release(held);
   return has;
 }
 
 static bool scr_dyn_canonical_own_index(const ScrStr *key, size_t length);
 
-static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key);
+ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key);
 
 /* A handle class's own properties, when its ops declare them (a
  * DatabaseSync's limits object). NULL when the class has none, or with an
@@ -6461,7 +6478,10 @@ ScrDyn *scr_dyn_own_descriptor(const ScrDyn *value, const ScrStr *key) {
     return NULL;
   }
   ScrDyn *held = scr_dyn_retain((ScrDyn *)value); /* see scr_dyn_proxy_get_receiver */
-  ScrDyn *out = scr_dyn_proxy_own_descriptor_held(held, key);
+  ScrDyn *out = scr_dyn_proxy_ops != NULL
+                    ? scr_dyn_proxy_ops->own_descriptor(held, key)
+                    : (scr_dyn_proxy_unsupported("property descriptors for this receiver kind"),
+                       NULL);
   scr_dyn_release(held);
   return out;
 }
@@ -6546,7 +6566,7 @@ static bool scr_dyn_target_descriptor_capture_symbol(ScrDynTargetDescriptor *cop
   return ok;
 }
 
-static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key) {
+ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key) {
   ScrDyn *trap = scr_dyn_proxy_trap(value, "getOwnPropertyDescriptor");
   if (scr_exc_pending()) return NULL;
   if (!trap) return scr_dyn_own_descriptor(value->v.proxy.target, key);
@@ -6818,7 +6838,7 @@ void scr_dyn_proxy_set(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
   scr_dyn_release(held);
 }
 
-static void scr_dyn_proxy_delete_held(ScrDyn *proxy, const ScrStr *key) {
+void scr_dyn_proxy_delete_held(ScrDyn *proxy, const ScrStr *key) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "deleteProperty");
   if (scr_exc_pending()) return;
   if (!trap) {
@@ -6841,8 +6861,12 @@ static void scr_dyn_proxy_delete_held(ScrDyn *proxy, const ScrStr *key) {
 
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
 void scr_dyn_proxy_delete(ScrDyn *proxy, const ScrStr *key) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("property deletion through this receiver kind");
+    return;
+  }
   ScrDyn *held = scr_dyn_retain(proxy);
-  scr_dyn_proxy_delete_held(held, key);
+  scr_dyn_proxy_ops->delete_key(held, key);
   scr_dyn_release(held);
 }
 
@@ -11376,6 +11400,32 @@ static ScrDyn *scr_dyn_bytes_method_value(const ScrStr *name, size_t arity) {
   return scr_dyn_retain(value);
 }
 
+/* Own named properties, `length`, and canonical integer indices of a typed
+ * array or Buffer (+1), without referencing %TypedArray%.prototype methods or
+ * constructors so array-like and entry readers do not pull in the full
+ * typed-array method and sort code. */
+static ScrDyn *scr_dyn_bytes_array_like_get(const ScrDyn *value, const char *key, size_t len) {
+  ScrDyn *own = scr_bytes_named_get(value, key, len);
+  if (own || scr_exc_pending()) return own;
+  ScrBytes *bytes = value->v.bytes;
+  if (bytes->is_data_view) return scr_dyn_retain(scr_dyn_undefined());
+  if (len == 6 && memcmp(key, "length", 6) == 0) return scr_dyn_new_num(scr_bytes_len(bytes));
+  if (len && !(len > 1 && key[0] == '0')) {
+    size_t index = 0;
+    bool digits = true;
+    for (size_t i = 0; i < len; i++) {
+      if (key[i] < '0' || key[i] > '9' || index > (SIZE_MAX - 9) / 10) { digits = false; break; }
+      index = index * 10 + (size_t)(key[i] - '0');
+    }
+#ifdef SCR_JS_OBJECT_MODEL
+    if (digits && index < bytes->len && scr_bytes_elem_is_bigint(bytes->elem))
+      return scr_bytes_get_bigint(bytes, (double)index);
+#endif
+    if (digits && index < bytes->len) return scr_dyn_new_num(scr_bytes_get(bytes, (double)index));
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
 /* Shared view metadata and indexed reads for both compiler backends. */
 ScrDyn *scr_dyn_bytes_key_get(const ScrDyn *value, const ScrStr *key) {
   ScrBytes *bytes = value->v.bytes;
@@ -13004,6 +13054,30 @@ static bool scr_dyn_descriptor_accessor_field_valid(const ScrDyn *field, bool se
   return false;
 }
 
+static const char *const scr_dyn_descriptor_field_names[] = {"enumerable", "configurable", "value",
+                                                             "writable",   "get",          "set"};
+static const size_t scr_dyn_descriptor_field_lengths[] = {10, 12, 5, 8, 3, 3};
+
+/* The slot of each descriptor field a layout-mode object holds, in the
+ * order of scr_dyn_descriptor_fields_read (UINT32_MAX when absent), from
+ * one pass over its keys instead of one layout lookup per field name. */
+static void scr_dyn_descriptor_layout_slots(const ScrLayout *layout, uint32_t *slots) {
+  for (size_t i = 0; i < 6; i++) slots[i] = UINT32_MAX;
+  for (uint32_t i = 0; i < layout->count; i++) {
+    const ScrLayoutKey *key = &layout->keys[i];
+    size_t field;
+    switch (key->len) {
+    case 10: field = 0; break;
+    case 12: field = 1; break;
+    case 5: field = 2; break;
+    case 8: field = 3; break;
+    case 3: field = key->key[0] == 'g' ? 4 : 5; break;
+    default: continue;
+    }
+    if (memcmp(key->key, scr_dyn_descriptor_field_names[field], key->len) == 0) slots[field] = i;
+  }
+}
+
 /* ToPropertyDescriptor: the present fields of `descriptor` (enumerable,
  * configurable, value, writable, get, set; +1 each, NULL when absent),
  * read in that order through any getters. False with a TypeError pending
@@ -13024,11 +13098,24 @@ static bool scr_dyn_descriptor_fields_read(const ScrDyn *descriptor, ScrDyn **fi
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
     return false;
   }
-  static const char *const names[] = {"enumerable", "configurable", "value", "writable", "get", "set"};
-  static const size_t lengths[] = {10, 12, 5, 8, 3, 3};
+  /* A layout-mode object (an object literal such as React's
+   * `{configurable: false, enumerable: false, writable: true, value}`) holds
+   * only own plain data members, so its present fields are the slots its
+   * layout names: the ones scr_dyn_obj_get finds, with the values
+   * scr_dyn_obj_read answers, and no getter to run. */
+  uint32_t slots[6];
+  bool layout = descriptor->v.obj.layout && descriptor != scr_builtin_object_prototype;
+  if (layout) scr_dyn_descriptor_layout_slots(descriptor->v.obj.layout, slots);
   for (size_t i = 0; i < 6; i++) {
-    if (!scr_dyn_obj_get(descriptor, names[i], lengths[i])) continue;
-    fields[i] = scr_dyn_obj_read(descriptor, names[i], lengths[i]);
+    const char *name = scr_dyn_descriptor_field_names[i];
+    size_t length = scr_dyn_descriptor_field_lengths[i];
+    if (layout) {
+      if (slots[i] == UINT32_MAX) continue;
+      fields[i] = scr_dyn_slot_take(descriptor->v.obj.slots[slots[i]]);
+    } else {
+      if (!scr_dyn_obj_get(descriptor, name, length)) continue;
+      fields[i] = scr_dyn_obj_read(descriptor, name, length);
+    }
     if (!fields[i]) {
       scr_dyn_descriptor_fields_drop(fields);
       return false;
@@ -15025,6 +15112,7 @@ ScrDyn *scr_dyn_iterator_optional(const ScrDyn *source) {
 ScrDyn *scr_dyn_iterator(const ScrDyn *source, const ScrStr *spell) {
 
   if (source->kind == SCR_DYN_NULL || source->kind == SCR_DYN_UNDEF) return scr_dyn_not_iterable(source, spell);
+  if (scr_dyn_sync_generator(source)) return scr_dyn_retain((ScrDyn *)source);
   ScrDyn *method = scr_iterator_method(source);
   if (!method) return NULL;
   if (method->kind != SCR_DYN_FUNC) {
@@ -15107,12 +15195,7 @@ static ScrDyn *scr_iterator_read(const ScrDyn *value, const char *key, size_t le
    * CreateListFromArrayLike): its length and indexed elements as JS values —
    * numbers, or BigInt for the BigInt element kinds. A detached view answers
    * length 0 and no elements, as it does in Node. */
-  if (value->kind == SCR_DYN_BYTES) {
-    ScrStr *name = scr_str_new(key, len);
-    ScrDyn *result = scr_dyn_bytes_key_get(value, name);
-    scr_str_release(name);
-    return result;
-  }
+  if (value->kind == SCR_DYN_BYTES) return scr_dyn_bytes_array_like_get(value, key, len);
   if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR) return scr_dyn_obj_read(value, key, len);
   if (value->kind == SCR_DYN_FUNC) {
     ScrDyn *result = scr_dyn_fn_get(value, key, len);
@@ -15181,8 +15264,8 @@ static const char *scr_dyn_fn_kind_tag(const ScrDyn *value) {
  * symbol property of the target, the same invariant the string-key path
  * checks. `receiver` is the Proxy for an ordinary read, and Reflect.get's
  * third argument for that call. */
-static ScrDyn *scr_dyn_proxy_symbol_get_held(const ScrDyn *proxy, const ScrDyn *key, bool optional,
-                                             const ScrDyn *receiver) {
+ScrDyn *scr_dyn_proxy_symbol_get_held(const ScrDyn *proxy, const ScrDyn *key, bool optional,
+                                      const ScrDyn *receiver) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "get");
   if (scr_exc_pending()) return NULL;
   if (!trap) {
@@ -15211,8 +15294,12 @@ static ScrDyn *scr_dyn_proxy_symbol_get_held(const ScrDyn *proxy, const ScrDyn *
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
 static ScrDyn *scr_dyn_proxy_symbol_get(const ScrDyn *proxy, const ScrDyn *key, bool optional,
                                         const ScrDyn *receiver) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("symbol reads through this receiver kind");
+    return NULL;
+  }
   ScrDyn *held = scr_dyn_retain((ScrDyn *)proxy);
-  ScrDyn *result = scr_dyn_proxy_symbol_get_held(held, key, optional, receiver);
+  ScrDyn *result = scr_dyn_proxy_ops->symbol_get(held, key, optional, receiver);
   scr_dyn_release(held);
   return result;
 }
@@ -15681,7 +15768,7 @@ static ScrDyn *scr_dyn_symbol_entry_descriptor(const ScrDynEntry *entry) {
 }
 
 static ScrDyn *scr_dyn_symbol_own_descriptor(const ScrDyn *value, const ScrDyn *key);
-static ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key);
+ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key);
 
 /* [[GetOwnProperty]] for a symbol key on a non-Proxy value: its own symbol
  * table, through a typed reference's materialized view. Answers undefined
@@ -15694,7 +15781,13 @@ static ScrDyn *scr_dyn_symbol_own_descriptor(const ScrDyn *value, const ScrDyn *
     scr_dyn_release(view);
     return out;
   }
-  if (value->kind == SCR_DYN_PROXY) return scr_dyn_symbol_proxy_own_descriptor(value, key);
+  if (value->kind == SCR_DYN_PROXY) {
+    if (scr_dyn_proxy_ops == NULL) {
+      scr_dyn_proxy_unsupported("property descriptors for this receiver kind");
+      return NULL;
+    }
+    return scr_dyn_proxy_ops->symbol_own_descriptor(value, key);
+  }
   ScrDyn *symbols = scr_dyn_symbol_receiver(value);
   if (!symbols) return scr_exc_pending() ? NULL : scr_dyn_retain(scr_dyn_undefined());
   ScrDynEntry *entry = scr_dyn_symbol_entry(symbols, key, true);
@@ -15743,7 +15836,7 @@ static ScrDyn *scr_dyn_symbol_proxy_own_descriptor_held(const ScrDyn *proxy, con
 }
 
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
-static ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key) {
+ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key) {
   ScrDyn *held = scr_dyn_retain((ScrDyn *)proxy);
   ScrDyn *out = scr_dyn_symbol_proxy_own_descriptor_held(held, key);
   scr_dyn_release(held);
@@ -15755,8 +15848,8 @@ static ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const Sc
  * a fresh object of the present fields, and the invariants compare the target
  * with the normalized fields rather than with the trap's object. A falsish
  * answer is a rejected definition the caller reports as false. */
-static bool scr_dyn_symbol_proxy_define_held(ScrDyn *proxy, ScrDyn *key, ScrDyn *descriptor,
-                                              bool *rejected, bool *trap_falsish) {
+bool scr_dyn_symbol_proxy_define_held(ScrDyn *proxy, ScrDyn *key, ScrDyn *descriptor,
+                                      bool *rejected, bool *trap_falsish) {
   ScrDyn *snapshot = scr_dyn_descriptor_snapshot(descriptor);
   if (!snapshot) return false;
   ScrDyn *fields[6];
@@ -15839,8 +15932,12 @@ static bool scr_dyn_symbol_proxy_define_held(ScrDyn *proxy, ScrDyn *key, ScrDyn 
  * answered falsish. */
 static bool scr_dyn_symbol_proxy_define(ScrDyn *proxy, ScrDyn *key, ScrDyn *descriptor,
                                         bool *rejected, bool *trap_falsish) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("symbol definitions through this receiver kind");
+    return false;
+  }
   ScrDyn *held = scr_dyn_retain(proxy);
-  bool ok = scr_dyn_symbol_proxy_define_held(held, key, descriptor, rejected, trap_falsish);
+  bool ok = scr_dyn_proxy_ops->symbol_define(held, key, descriptor, rejected, trap_falsish);
   scr_dyn_release(held);
   return ok;
 }
@@ -16478,7 +16575,13 @@ ScrDyn *scr_dyn_get_own_property_descriptor(ScrDyn *target, ScrDyn *key) {
   if (key->kind == SCR_DYN_SYMBOL) {
     /* A Proxy answers a symbol key through its getOwnPropertyDescriptor trap,
      * with the symbol itself; every other kind reads its own symbol table. */
-    if (target->kind == SCR_DYN_PROXY) return scr_dyn_symbol_proxy_own_descriptor(target, key);
+    if (target->kind == SCR_DYN_PROXY) {
+      if (scr_dyn_proxy_ops == NULL) {
+        scr_dyn_proxy_unsupported("property descriptors for this receiver kind");
+        return NULL;
+      }
+      return scr_dyn_proxy_ops->symbol_own_descriptor(target, key);
+    }
     if (target->kind == SCR_DYN_HANDLE) {
       /* The handle value's own symbol properties, then the class's own
        * symbols (DatabaseSync's brand). */
@@ -17690,10 +17793,17 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
   /* A SystemError is Node's internal NodeError class, not a plain Error:
    * its view keeps the shape the constructor read below expects, so
    * `error.constructor` still answers NodeError rather than the Error
-   * prototype's constructor. */
+   * prototype's constructor. A plain Error whose inherited name was
+   * customized (WebAssembly.CompileError, LinkError, RuntimeError,
+   * SuspendError) also needs a prototype carrying that name rather than
+   * Error.prototype's "Error". */
+  const char *default_name =
+      kind == SCR_ERR_ERROR ? "Error" : scr_error_prototype_class_name(kind);
+  bool custom_inherited_name =
+      !e->name_present && e->name != NULL && default_name != NULL &&
+      (e->name->len != strlen(default_name) || memcmp(e->name->data, default_name, e->name->len) != 0);
   bool standard =
-      !domex && e->system_message == NULL &&
-      (kind == SCR_ERR_ERROR || scr_error_prototype_class_name(kind) != NULL);
+      !domex && e->system_message == NULL && !custom_inherited_name && default_name != NULL;
   if (e->system_message != NULL) {
     /* A SystemError is Node's internal NodeError: its view chains to
      * NodeError.prototype, so reflection and the inherited constructor
@@ -17712,6 +17822,11 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
     scr_dyn_release(prototype);
   } else if (domex || !e->name_present || !e->message_present) {
     ScrDyn *prototype = scr_dyn_new_obj();
+    if (custom_inherited_name) {
+      ScrDyn *base = scr_dyn_error_prototype_for_kind(kind);
+      scr_dyn_release(scr_dyn_set_prototype(prototype, base));
+      scr_dyn_release(base);
+    }
     if (!e->name_present) {
       scr_dyn_obj_set(prototype, "name", 4, scr_dyn_new_str(e->name));
       /* A DOMException's name, message and code are enumerable accessors on
@@ -18996,7 +19111,7 @@ ScrDyn *scr_dyn_to_primitive_method(const ScrDyn *value, bool *present) {
  * trap and calls each with the Proxy as `this`. An object
  * answer passes to the next method; exhaustion throws Node's "Cannot
  * convert object to primitive value" TypeError. Returns the primitive, +1. */
-static ScrDyn *scr_dyn_proxy_to_primitive_held(const ScrDyn *proxy, const char *hint) {
+ScrDyn *scr_dyn_proxy_to_primitive_held(const ScrDyn *proxy, const char *hint) {
   scr_dyn_proxy_conversion_symbols();
   bool handled = false;
   ScrDyn *primitive = scr_dyn_exotic_to_primitive(proxy, hint, &handled);
@@ -19040,8 +19155,12 @@ static ScrDyn *scr_dyn_proxy_to_primitive_held(const ScrDyn *proxy, const char *
 
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
 static ScrDyn *scr_dyn_proxy_to_primitive(const ScrDyn *proxy, const char *hint) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("primitive conversion through this receiver kind");
+    return NULL;
+  }
   ScrDyn *held = scr_dyn_retain((ScrDyn *)proxy);
-  ScrDyn *primitive = scr_dyn_proxy_to_primitive_held(held, hint);
+  ScrDyn *primitive = scr_dyn_proxy_ops->to_primitive(held, hint);
   scr_dyn_release(held);
   return primitive;
 }
@@ -20409,7 +20528,11 @@ bool scr_dyn_key_set_record(ScrDyn *recv, ScrStr *key, ScrDyn *value) {
 
 void scr_dyn_key_set(ScrDyn *recv, ScrStr *key, ScrDyn *value) {
   if (scr_dyn_class_reflection_fence(recv) || scr_dyn_error_prototype_fence(recv)) return;
-  if (recv->kind == SCR_DYN_PROXY) { scr_dyn_proxy_set(recv, key, value); return; }
+  if (recv->kind == SCR_DYN_PROXY) {
+    if (scr_dyn_proxy_ops != NULL) scr_dyn_proxy_ops->set(recv, key, value);
+    else scr_dyn_proxy_unsupported("property assignment through this receiver kind");
+    return;
+  }
   if (recv->kind == SCR_DYN_TYPED_REF) {
     if (scr_typed_ref_array_set(recv, key, value)) return;
     if (scr_typed_ref_record_set(recv, key, value)) return;
@@ -26531,7 +26654,7 @@ static ScrDyn *scr_dyn_obj_data_walk(const ScrDyn *v, ScrObjWalk mode) {
 /* A Proxy's own string keys ([[OwnPropertyKeys]]): the ownKeys trap result,
  * validated (array-like, string keys, no duplicates, non-configurable target
  * keys present) before any descriptor or get trap runs. +1 ScrDyn array. */
-static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
+ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   ScrDyn *trap = scr_dyn_proxy_trap(v, "ownKeys");
   if (scr_exc_pending()) return NULL;
   ScrDyn *raw;
@@ -26605,7 +26728,11 @@ static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
 /* Object.keys/values/entries of a native Proxy: its ownKeys,
  * getOwnPropertyDescriptor and get traps. */
 static ScrDyn *scr_dyn_proxy_objwalk_held(const ScrDyn *v, ScrObjWalk mode) {
-  ScrDyn *keys = scr_dyn_proxy_key_list(v);
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("own key enumeration through this receiver kind");
+    return NULL;
+  }
+  ScrDyn *keys = scr_dyn_proxy_ops->key_list(v);
   if (!keys) return NULL;
   ScrDyn *out = scr_dyn_new_arr();
   for (size_t i = 0; i < keys->v.arr.len; i++) {
@@ -26650,7 +26777,11 @@ ScrArr *scr_dyn_own_key_strs_all(const ScrDyn *v) {
   } else if (v->kind == SCR_DYN_FUNC || v->kind == SCR_DYN_ARR) {
     keys = scr_dyn_get_own_property_names(v);
   } else if (v->kind == SCR_DYN_PROXY) {
-    keys = scr_dyn_proxy_key_list(v);
+    if (scr_dyn_proxy_ops == NULL) {
+      scr_dyn_proxy_unsupported("own key enumeration through this receiver kind");
+      return NULL;
+    }
+    keys = scr_dyn_proxy_ops->key_list(v);
   } else {
     return NULL;
   }
@@ -27898,6 +28029,58 @@ ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src) {
     scr_dyn_release(symbols);
   }
   return scr_exc_pending() ? NULL : scr_dyn_retain(target);
+}
+
+static bool scr_dyn_names_contain(ScrStr *const *names, size_t count, const char *key, size_t key_len) {
+  for (size_t i = 0; i < count; i++)
+    if (names[i]->len == key_len && memcmp(names[i]->data, key, key_len) == 0) return true;
+  return false;
+}
+
+/* scr_dyn_copy_property_descriptors followed by a sloppy
+ * scr_dyn_key_delete of each of `names` on `target`, for a fresh plain
+ * `target`: a configurable property of `src` with one of those names is
+ * never copied, and a non-configurable one is copied and kept, exactly as
+ * the delete would leave it. A class commit drops its native fields from
+ * its property bag this way without deleting them one by one. Returns +1
+ * target, or NULL with a pending exception. */
+ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *src,
+                                                 ScrStr *const *names, size_t count) {
+  if (src && src->kind == SCR_DYN_OBJ && target->kind == SCR_DYN_OBJ && src != target &&
+      src != scr_builtin_object_prototype && target != scr_builtin_error_prototype &&
+      target->v.obj.len == 0 && !target->non_extensible) {
+    if (src->v.obj.len) scr_dyn_region_store(target, NULL);
+    size_t *owned;
+    const size_t *order = scr_dyn_obj_key_order(src, &owned);
+    for (size_t i = 0; i < src->v.obj.len && !scr_exc_pending(); i++) {
+      const ScrDynEntry *from = &scr_dyn_obj_dict_entries(src)[order ? order[i] : i];
+      if (from->configurable && scr_dyn_names_contain(names, count, from->key, from->key_len)) continue;
+      scr_dyn_copy_property_descriptor(target, src, from);
+    }
+    free(owned);
+    if (!scr_exc_pending()) {
+      ScrDyn *symbols = scr_dyn_get_own_property_symbols(src);
+      if (!symbols) return NULL;
+      for (size_t i = 0; i < symbols->v.arr.len; i++) {
+        ScrDyn *key = symbols->v.arr.items[i];
+        ScrDyn *descriptor = scr_dyn_get_own_property_descriptor((ScrDyn *)src, key);
+        ScrDyn *result = descriptor ? scr_dyn_define_property(target, key, descriptor) : NULL;
+        scr_dyn_release(descriptor);
+        scr_dyn_release(result);
+        if (scr_exc_pending()) break;
+      }
+      scr_dyn_release(symbols);
+    }
+    return scr_exc_pending() ? NULL : scr_dyn_retain(target);
+  }
+  ScrDyn *copied = scr_dyn_copy_property_descriptors(target, src);
+  if (!copied) return NULL;
+  for (size_t i = 0; i < count && !scr_exc_pending(); i++) scr_dyn_key_delete(target, names[i], false);
+  if (scr_exc_pending()) {
+    scr_dyn_release(copied);
+    return NULL;
+  }
+  return copied;
 }
 
 /* Variadic Object.assign's argument pack (the `Object.assign({},
@@ -30433,6 +30616,7 @@ static ScrDyn *scr_dyn_entry_read(const ScrDyn *entry, unsigned index) {
     return scr_dyn_retain(index < entry->v.arr.len ? entry->v.arr.items[index] : scr_dyn_undefined());
   char name = index ? '1' : '0';
   if (entry->kind == SCR_DYN_OBJ) return scr_dyn_obj_read(entry, &name, 1);
+  if (entry->kind == SCR_DYN_BYTES) return scr_dyn_bytes_array_like_get(entry, &name, 1);
   if (entry->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(entry);
     if (scr_exc_pending()) { scr_dyn_release(view); return NULL; }
@@ -30444,7 +30628,6 @@ static ScrDyn *scr_dyn_entry_read(const ScrDyn *entry, unsigned index) {
   ScrDyn *result = NULL;
   switch (entry->kind) {
   case SCR_DYN_PROXY: result = scr_dyn_proxy_get(entry, key); break;
-  case SCR_DYN_BYTES: result = scr_dyn_bytes_key_get(entry, key); break;
   case SCR_DYN_HANDLE: result = scr_dyn_handle_key_get(entry, key); break;
   case SCR_DYN_FUNC: result = scr_dyn_fn_get(entry, &name, 1); break;
 

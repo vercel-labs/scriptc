@@ -85,6 +85,9 @@ export interface EarlyLibraryNativeFeatures {
   copying: boolean;
   textDecoderLegacy: boolean;
   bigintBytes: boolean;
+  /** Native i64/u64 accessors and formatting (scr_ints.c). Absent (false)
+   * otherwise. */
+  ints?: boolean;
   /** The kept-source read of a record-to-record conversion
    * (scr_record_source_get.c). Absent (false) otherwise. */
   recordSourceGet?: boolean;
@@ -92,6 +95,9 @@ export interface EarlyLibraryNativeFeatures {
   tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c). */
   floatDigits?: boolean;
+  /** The program reads process.features, so the archive carries the flags
+   * object (scr_process_features.c). Absent (false) otherwise. */
+  processFeatures?: boolean;
   /** A join of an array of strings (scr_arr_join_str.c). Absent (false)
    * otherwise. */
   arrJoinStr?: boolean;
@@ -117,6 +123,10 @@ export interface EarlyLibraryNativeFeatures {
   /** Object(primitive) in a JavaScript source builds through
    * scr_js_wrapper.c. Absent (false) otherwise. */
   primitiveWrapper?: boolean;
+  /** A program that can create a proxy: the archive carries
+   * scr_dyn_proxy_ops.c and its initializer installs the table. Absent
+   * (false) otherwise. */
+  proxy?: boolean;
   /** assert.ifError's inspection table: the SCR_ASSERT_INSPECT_OPS build of
    * scr_inspect.c, installed by scr_inspect_install() from the initializer. */
   assertIfErrorDyn?: boolean;

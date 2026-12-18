@@ -130,9 +130,12 @@ _Static_assert(sizeof(void *) != 8 || offsetof(ScrExcCell, stack) == 56,
 
 /* Runtime-internal (fiber machinery in scr_async.c) — never emitted. */
 ScrExcCell *scr_exc_swap_cell(ScrExcCell *cell); /* NULL = main's cell */
-/* The active cell, read inline by generated exception polls (thread-local
- * builds use NULL for the main cell until scr_init installs it). */
-extern SCR_TL ScrExcCell *scr_exc_active;
+#if !((defined(SCR_LIB) && defined(SCR_THREAD_INSTANCES)) || defined(SCR_WORKERS))
+/* The active cell, read inline by generated exception polls. Thread-local
+ * builds keep it private to scr_exception.c (one thread-local block with
+ * the main cell); runtime units there ask scr_exc_current_cell. */
+extern ScrExcCell *scr_exc_active;
+#endif
 ScrExcCell *scr_exc_current_cell(void);          /* the ACTIVE cell */
 /* Runtime code that moved a payload into or out of the active cell (or a
  * cell that may be active) without the throw/take/clear entry points. */

@@ -51630,9 +51630,9 @@
       "anchor": "event-worker",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "detail": "Not implemented: a test pins the refusal a program using this API gets.",
-        "verification": "verified-absence"
+        "status": "partial",
+        "detail": "Delivers each Worker the compiled program creates on the next tick, with the creation-time AsyncLocalStorage store, to process.on/once/off, listeners, listenerCount, removeAllListeners and process.emit. In a program with a Node island delivery and introspection answer the compiled registry only and process.emit('worker', ...) is refused there; the listener receives no process receiver, and prependListener, prependOnceListener and using the registration's return value are refused.",
+        "verification": "test-backed"
       }
     },
     {

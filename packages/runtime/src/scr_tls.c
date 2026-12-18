@@ -313,20 +313,6 @@ static void scr_tls_bad_material(const char *what, int err) {
   _Exit(1);
 }
 
-static bool scr_tls_has_text(const char *text, size_t len, const char *needle) {
-  size_t n = strlen(needle);
-  for (size_t i = 0; i + n <= len; i++) {
-    if (memcmp(text + i, needle, n) == 0) return true;
-  }
-  return false;
-}
-
-static bool scr_tls_key_encrypted(const char *pem, size_t len) {
-  static const char pkcs8[] = "ENCRYPTED PRIVATE KEY";
-  static const char proc[] = "Proc-Type: 4,ENCRYPTED";
-  return scr_tls_has_text(pem, len, pkcs8) || scr_tls_has_text(pem, len, proc);
-}
-
 /* Whether the engine reported a missing or wrong passphrase for an encrypted key. */
 static bool scr_tls_key_password_failed(int r) {
   return r == MBEDTLS_ERR_PK_PASSWORD_REQUIRED || r == MBEDTLS_ERR_PK_PASSWORD_MISMATCH;
@@ -335,6 +321,11 @@ static bool scr_tls_key_password_failed(int r) {
 static SCR_COLD void scr_tls_key_bad_password(void) {
   static const char msg[] = "error:1C800064:Provider routines::bad decrypt";
   scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_OSSL_BAD_DECRYPT");
+}
+
+static SCR_COLD void scr_tls_cert_undecodable(void) {
+  static const char msg[] = "error:0480006C:PEM routines::no start line";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_OSSL_PEM_NO_START_LINE");
 }
 
 static SCR_COLD void scr_tls_key_undecodable(void) {
@@ -347,7 +338,6 @@ static bool scr_tls_key_option(mbedtls_pk_context *pk, const char *pem, size_t l
                                const ScrStr *passphrase) {
   int r = scr_tls_parse_key(pk, pem, len, passphrase);
   if (r == 0) return true;
-  if (!scr_tls_key_encrypted(pem, len)) scr_tls_bad_material("private key", r);
   if (scr_tls_key_password_failed(r)) scr_tls_key_bad_password();
   else scr_tls_key_undecodable();
   return false;
@@ -2835,7 +2825,10 @@ static bool scr_tls_cli_set_own(ScrTlsCli *c, const ScrBytes *cert, const ScrByt
                                 const ScrStr *passphrase) {
   if (cert != NULL && cert->len > 0) {
     int r = scr_tls_parse_crt(&c->own, (const char *)cert->data, cert->len);
-    if (r != 0) scr_tls_bad_material("certificate", r);
+    if (r != 0) {
+      scr_tls_cert_undecodable();
+      return false;
+    }
     if (c->ca.raw.len > 0) scr_tls_auto_chain(&c->own, &c->ca);
   }
   if (key != NULL && key->len > 0 &&
@@ -7272,13 +7265,13 @@ ScrNetSocket *scr_tls_connect_dyn_ctx(double port, ScrStr *host, const ScrDyn *o
 /* tls.connect(path[, options][, callback]): the Unix-socket client. */
 ScrNetSocket *scr_tls_connect_path(ScrStr *path /*borrowed*/, const ScrDyn *opts /*borrowed*/,
                                    ScrClosure *cb /*moves, nullable*/) {
-  return scr_tls_connect_materialized(-1, NULL, opts, cb, path, NULL);
+  return scr_tls_connect_materialized(NAN, NULL, opts, cb, path, NULL);
 }
 
 /* The same client over a Unix socket path with the context the options literal supplied. */
 ScrNetSocket *scr_tls_connect_path_ctx(ScrStr *path, const ScrDyn *opts, ScrSecureCtx *ctx,
                                        ScrClosure *cb) {
-  return scr_tls_connect_materialized(-1, NULL, opts, cb, path, ctx);
+  return scr_tls_connect_materialized(NAN, NULL, opts, cb, path, ctx);
 }
 
 /* typeof v === "object" && v !== null, the test normalizeArgs makes. */
@@ -7316,7 +7309,8 @@ ScrNetSocket *scr_tls_connect_args(const ScrDyn *a0, const ScrDyn *a1, const Scr
   const ScrDyn *merge = scr_tls_arg_object(second) ? second : third;
   ScrDyn *record = NULL;
   if (scr_tls_arg_object(first)) {
-    if (merge->kind == SCR_DYN_UNDEF) return scr_tls_connect_materialized(-1, NULL, first, cb, NULL, NULL);
+    if (merge->kind == SCR_DYN_UNDEF)
+      return scr_tls_connect_materialized(NAN, NULL, first, cb, NULL, NULL);
     record = scr_tls_options_spread(first);
   } else {
     record = scr_dyn_new_obj();
@@ -7338,7 +7332,7 @@ ScrNetSocket *scr_tls_connect_args(const ScrDyn *a0, const ScrDyn *a1, const Scr
     scr_closure_release(cb);
     return NULL;
   }
-  ScrNetSocket *s = scr_tls_connect_materialized(-1, NULL, record, cb, NULL, NULL);
+  ScrNetSocket *s = scr_tls_connect_materialized(NAN, NULL, record, cb, NULL, NULL);
   scr_dyn_release(record);
   return s;
 }
@@ -7354,12 +7348,12 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   ScrBytes *own_cert = NULL, *own_key = NULL; /* the client certificate */
   ScrBytes *session_opt = NULL; /* options.session: the session to resume */
   const ScrStr *servername = NULL;
-  const ScrStr *opt_host = NULL;
   const ScrStr *ciphers = NULL; /* options.ciphers: the cipher string Node splits */
   const ScrStr *passphrase = NULL;
   char **alpn = NULL;
   const ScrDyn *alpn_value = NULL;
   const ScrDyn *timeout_value = NULL;
+  const ScrDyn *path_opt = NULL, *port_opt = NULL, *host_opt = NULL;
   int min_version = 12, max_version = 13;
   ScrNetSocket *wrap = NULL; /* options.socket: the open socket to take over */
   ScrDyn *check_identity = NULL; /* options.checkServerIdentity (+1) */
@@ -7404,35 +7398,19 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
         }
         continue;
       }
-      if (v->kind == SCR_DYN_UNDEF) continue;
       if (strcmp(e.key, "path") == 0) {
-        /* a Unix-socket client (tls.connect({ path })) */
-        if (v->kind != SCR_DYN_STR) {
-          scr_dyn_prop_type_fail("options.path", "of type string", v);
-          ok = false;
-        } else {
-          unix_path = v->v.str;
-        }
+        path_opt = v;
         continue;
       }
       if (strcmp(e.key, "port") == 0) {
-        if (port >= 0) continue; /* the argument form wins, like Node */
-        if (v->kind == SCR_DYN_NUM) port = v->v.num;
-        else if (v->kind == SCR_DYN_STR) port = strtod(v->v.str->data, NULL); /* Node coerces numeric strings */
-        else {
-          scr_dyn_arg_type_fail("options.port", "of type number", v);
-          ok = false;
-        }
+        port_opt = v;
         continue;
       }
       if (strcmp(e.key, "host") == 0) {
-        if (v->kind == SCR_DYN_STR) opt_host = v->v.str;
-        else {
-          scr_dyn_arg_type_fail("options.host", "of type string", v);
-          ok = false;
-        }
+        host_opt = v;
         continue;
       }
+      if (v->kind == SCR_DYN_UNDEF) continue;
       if (strcmp(e.key, "rejectUnauthorized") == 0) {
         reject = scr_tls_dyn_not_false(v);
         continue;
@@ -7556,26 +7534,6 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
       /* anything else: an undocumented key, dropped like Node drops it */
     }
   }
-  if (ok && alpn_value != NULL && !scr_tls_alpn_dyn(alpn_value, &alpn)) ok = false;
-  /* socket.setTimeout(msecs) runs after the TLSSocket exists and before it
-   * connects: Node's msecs checks, then the inactivity timer below. */
-  double timeout_ms = 0;
-  if (ok && timeout_value != NULL) {
-    if (timeout_value->kind != SCR_DYN_NUM) {
-      scr_dyn_arg_type_fail("msecs", "of type number", timeout_value);
-      ok = false;
-    } else if (!isfinite(timeout_value->v.num) || timeout_value->v.num < 0) {
-      char recv[48], msg[160];
-      scr_num_received(timeout_value->v.num, recv);
-      int m = snprintf(msg, sizeof msg,
-                       "The value of \"msecs\" is out of range. It must be a non-negative finite number. Received %s",
-                       recv);
-      scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)m, "ERR_OUT_OF_RANGE");
-      ok = false;
-    } else {
-      timeout_ms = timeout_value->v.num;
-    }
-  }
   /* One exit releases every option resource this walk retained (ca, crl, the
    * client certificate and key, the session, the identity verifier, the ALPN
    * list, the callback and the derived names), so a new check added above
@@ -7583,7 +7541,9 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   if (!ok) goto fail;
   /* SNI + verification see a non-empty servername when given, the host
    * name otherwise (Node's servername default); "" sends no SNI. */
-  ScrStr *dial_host = (ScrStr *)(host != NULL && host->len > 0 ? host : opt_host);
+  ScrStr *dial_host = host_opt != NULL
+                          ? (host_opt->kind == SCR_DYN_STR ? host_opt->v.str : NULL)
+                          : (host != NULL && host->len > 0 ? host : NULL);
   ScrStr *verify_host = dial_host;
   /* over options.socket, the host that socket dialed (Node's socket._host) */
   socket_host = verify_host == NULL && wrap != NULL ? scr_net_sock_dial_name(wrap) : NULL;
@@ -7617,17 +7577,66 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   scr_bytes_release(own_key);
   own_cert = NULL;
   own_key = NULL;
-  if (alpn != NULL) {
+  if (ok && alpn_value != NULL && !scr_tls_alpn_dyn(alpn_value, &alpn)) ok = false;
+  double timeout_ms = 0;
+  if (ok && timeout_value != NULL) {
+    if (timeout_value->kind != SCR_DYN_NUM) {
+      scr_dyn_arg_type_fail("msecs", "of type number", timeout_value);
+      ok = false;
+    } else if (!isfinite(timeout_value->v.num) || timeout_value->v.num < 0) {
+      char recv[48], msg[160];
+      scr_num_received(timeout_value->v.num, recv);
+      int m = snprintf(msg, sizeof msg,
+                       "The value of \"msecs\" is out of range. It must be a non-negative finite number. Received %s",
+                       recv);
+      scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)m, "ERR_OUT_OF_RANGE");
+      ok = false;
+    } else {
+      timeout_ms = timeout_value->v.num;
+    }
+  }
+  const bool path_option_absent =
+      path_opt == NULL || path_opt->kind == SCR_DYN_UNDEF || path_opt->kind == SCR_DYN_NULL;
+  const bool path_absent = path_option_absent && unix_path == NULL;
+  const ScrDyn *port_value = port_opt;
+  const bool port_absent = port_value != NULL ? port_value->kind == SCR_DYN_UNDEF : isnan(port);
+  if (ok && port_absent && path_absent && wrap == NULL) {
+    scr_net_missing_args();
+    ok = false;
+  }
+  const bool pipe = ok && !path_option_absent && scr_tls_dyn_truthy(path_opt);
+  if (pipe) {
+    if (path_opt->kind != SCR_DYN_STR) {
+      scr_dyn_prop_type_fail("options.path", "of type string", path_opt);
+      ok = false;
+    } else {
+      unix_path = path_opt->v.str;
+    }
+  } else if (ok) {
+    if (port_absent) {
+      port = 0;
+    } else if (port_value != NULL) {
+      if (port_value->kind != SCR_DYN_NUM && port_value->kind != SCR_DYN_STR) {
+        scr_dyn_prop_type_fail("options.port", "one of type number or string", port_value);
+        ok = false;
+      } else if (!scr_net_validate_port_dyn(port_value, "Port", &port)) {
+        ok = false;
+      }
+    }
+    if (ok && host_opt != NULL && host_opt->kind != SCR_DYN_STR && host_opt->kind != SCR_DYN_UNDEF &&
+        host_opt->kind != SCR_DYN_NULL) {
+      scr_dyn_arg_type_fail("options.host", "of type string", host_opt);
+      ok = false;
+    }
+    if (ok && !scr_net_host_chk(dial_host)) ok = false;
+  }
+  if (ok && alpn != NULL) {
     cli->alpn = alpn;
     alpn = NULL;
     mbedtls_ssl_conf_alpn_protocols(&cli->conf, (const char **)cli->alpn);
   }
-  if (ctx == NULL) cli->no_protocols = !scr_tls_conf_versions(&cli->conf, min_version, max_version);
-  if (port < 0 && wrap == NULL && unix_path == NULL) {
-    scr_dyn_arg_type_fail("options.port", "of type number", scr_dyn_undefined());
-    ok = false;
-  }
-  if (!scr_net_host_chk(dial_host)) ok = false;
+  if (ok && ctx == NULL)
+    cli->no_protocols = !scr_tls_conf_versions(&cli->conf, min_version, max_version);
   if (!ok) goto fail;
   /* Resolve for the dial only (the http client's rule): verify_host above
    * already holds the NAME, which is what SNI and certificate verification

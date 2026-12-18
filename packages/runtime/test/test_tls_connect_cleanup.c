@@ -143,11 +143,15 @@ static bool same_live(Live a, Live b) {
 }
 
 /* options = { cert, session, ALPNProtocols } with no key: the ALPN refusal releases every retained option and the moved callback. */
-static void empty_alpn_is_released(void) {
+static void empty_alpn_is_released(const char *cert_path) {
+  static char cert[8192];
+  ScrDyn *cert_dyn = fixture(cert_path, sizeof cert, cert);
+  check(cert_dyn != NULL, "the ALPN certificate fixture opens");
+  if (cert_dyn == NULL) return;
   Live base = live();
   for (int i = 0; i < 32; i++) {
     ScrDyn *opts = scr_dyn_new_obj();
-    scr_dyn_obj_set(opts, "cert", 4, str("-----BEGIN CERTIFICATE----- client"));
+    scr_dyn_obj_set(opts, "cert", 4, scr_dyn_retain(cert_dyn));
     scr_dyn_obj_set(opts, "session", 7, buf(8));
     scr_dyn_obj_set(opts, "ALPNProtocols", 13, arr_of_strings("h2", ""));
     ScrNetSocket *s = scr_tls_connect_dyn(443, NULL, opts, scr_closure_new(NULL, 0));
@@ -157,6 +161,7 @@ static void empty_alpn_is_released(void) {
           "an empty ALPN protocol throws its value refusal");
     check(same_live(live(), base), "the ALPN refusal releases every option it retained");
   }
+  scr_dyn_release(cert_dyn);
 }
 
 /* options = { cert, key, session } with a port the dial refuses: the walk's retains, the context it built and the moved callback are released once. */
@@ -313,8 +318,10 @@ int main(int argc, char **argv) {
   /* Warm up the lazy runtime tables once per path so the baseline compares
    * only the option allocations under test. */
   {
+    static char warm_cert[8192];
+    ScrDyn *cert_dyn = fixture(argv[2], sizeof warm_cert, warm_cert);
     ScrDyn *warm = scr_dyn_new_obj();
-    scr_dyn_obj_set(warm, "cert", 4, str("x"));
+    scr_dyn_obj_set(warm, "cert", 4, scr_dyn_retain(cert_dyn));
     ScrDyn *protocols = scr_dyn_new_arr();
     scr_dyn_arr_push(protocols, str("h2"));
     scr_dyn_arr_push(protocols, str(""));
@@ -324,6 +331,7 @@ int main(int argc, char **argv) {
     if (s != NULL) check(false, "warm-up call answers no socket");
     if (!take_error("ERR_INVALID_ARG_VALUE", "protocols[1]"))
       check(false, "warm-up call throws the ALPN refusal");
+    scr_dyn_release(cert_dyn);
   }
   {
     ScrDyn *warm = scr_dyn_new_obj();
@@ -332,7 +340,7 @@ int main(int argc, char **argv) {
     if (s != NULL) check(false, "warm-up dial answers no socket");
     if (!take_error("ERR_SOCKET_BAD_PORT", "Port")) check(false, "warm-up dial throws its range refusal");
   }
-  empty_alpn_is_released();
+  empty_alpn_is_released(argv[2]);
   invalid_port_is_released(argv[2], argv[3]);
   socket_wrap_failure_is_released(argv[1], argv[2], argv[3]);
   secure_context_failure_is_released();

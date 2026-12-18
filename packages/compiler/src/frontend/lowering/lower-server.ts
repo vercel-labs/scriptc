@@ -8652,7 +8652,7 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
     };
   }
 
-  let port: IrExpr = numLit(-1, loc); // -1: the runtime reads options.port
+  let port: IrExpr = numLit(Number.NaN, loc);
   let host: IrExpr = { kind: "strLit", value: "", type: STRING, loc }; // "": options.host / localhost
   let path: IrExpr | null = null; // connect(path[, options][, callback])
   let optsNode: ts.Expression | null = null;

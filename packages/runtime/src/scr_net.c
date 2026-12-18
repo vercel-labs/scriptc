@@ -3941,7 +3941,7 @@ static ScrNetSocket *scr_net_connect_with_attempt(double port, ScrStr *host /*bo
   return s;
 }
 
-static bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out);
+bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out);
 
 ScrNetSocket *scr_net_connect(double port, ScrStr *host /*borrowed, nullable*/,
                                ScrClosure *cb /*moves, nullable*/) {
@@ -3964,8 +3964,8 @@ ScrNetSocket *scr_net_connect(double port, ScrStr *host /*borrowed, nullable*/,
  * left as it is (Node re-dials a live socket and corrupts it — that shape
  * is not modelled). */
 static void scr_net_sock_dial_unix(ScrNetSocket *s);
-static void scr_net_missing_args(void);
-static bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out);
+void scr_net_missing_args(void);
+bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out);
 
 /* socket.connect(): Node's ERR_MISSING_ARGS at the call site (the
  * receiver evaluates first, as Node's method call does). */
@@ -4187,7 +4187,7 @@ bool scr_net_dyn_pipe_name(const ScrDyn *v) {
   return !(n >= 0);
 }
 
-static void scr_net_missing_args(void) {
+void scr_net_missing_args(void) {
   static const char msg[] =
       "The \"options\" or \"port\" or \"path\" argument must be specified";
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg, sizeof msg - 1, "ERR_MISSING_ARGS");
@@ -4196,7 +4196,7 @@ static void scr_net_missing_args(void) {
 /* validatePort: a number, or a non-empty trimmed numeric string, whose
  * value is a 32-bit integer below 65536. 1 with *out set; 0 with
  * ERR_SOCKET_BAD_PORT pending (the received tail is the value as given). */
-static bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out) {
+bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out) {
   double n = 0;
   bool ok = false;
   if (v->kind == SCR_DYN_NUM) {

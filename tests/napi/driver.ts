@@ -58,7 +58,7 @@ Object.defineProperty(module.exports, "sealed", {
 // non-enumerable own key, and a prototype that repeats a name and adds one of
 // its own, so shadowing and dedup are exercised at size as well as at depth.
 const widePrototype = { k0: "shadowed", inherited: 1 };
-const wide: Record<string, number> = Object.create(widePrototype);
+const wide: any = Object.create(widePrototype);
 for (let i = 0; i < 20000; i++) wide[`k${i}`] = i;
 Object.defineProperty(wide, "hidden", { value: 1, enumerable: false, configurable: true });
 Object.defineProperty(module.exports, "wide", {

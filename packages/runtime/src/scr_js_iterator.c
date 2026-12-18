@@ -230,7 +230,16 @@ static ScrDyn *scr_js_iterator_tag_set(ScrClosure *clo, ScrDyn *const *args, siz
   } else if (self == scr_js_iterator_proto) {
     scr_js_iterator_type_error(
         "Cannot assign to read only property 'Symbol(Symbol.toStringTag)' of object '[object Iterator]'");
+  } else if (scr_dyn_has_own_computed(self, key)) {
+    /* An own property keeps its attributes: the setter runs the ordinary
+     * [[Set]] on the receiver, so an accessor's setter runs and a
+     * non-writable data property throws, instead of the descriptor being
+     * redefined with the builtin shape below. */
+    scr_dyn_key_set_computed(self, key, value);
+    if (!scr_exc_pending()) result = scr_dyn_retain(scr_dyn_undefined());
   } else {
+    /* CreateDataPropertyOrThrow: an enumerable, writable, configurable data
+     * property, created even though the chain holds the accessor. */
     ScrDyn *descriptor = scr_dyn_new_obj();
     scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_retain(value));
     scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(true));

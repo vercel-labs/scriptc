@@ -81,6 +81,8 @@ export interface CcOptions {
    * target the socket units reach: hosts, linux cross, win32 cross.
    * Fetch-free builds keep their exact link line. */
   fetch?: boolean;
+  /** The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.c). */
+  proxy?: boolean;
   /** The URLPattern global (scr_urlpattern.c). */
   urlPattern?: boolean;
   /** The WebSocket client (scr_websocket.c): the global WebSocket class. */
@@ -207,6 +209,9 @@ export interface CcOptions {
   /** A generator function that reads `this` (dyn.generatorThis): compiles
    * scr_gen_receiver.c. */
   genReceiver?: boolean;
+  /** Native i64/u64 accessors and formatting (scr_ints.c). External IR
+   * only. */
+  ints?: boolean;
   /** A kept-source read of a record-to-record conversion: compiles
    * scr_record_source_get.c. */
   recordSourceGet?: boolean;
@@ -620,6 +625,8 @@ export interface LibArchiveOptions {
   /** See CcOptions.hostAbsentGlobals: scr_global_host_absent.c and the
    * SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit. */
   hostAbsentGlobals?: boolean;
+  /** See CcOptions.ints: native i64/u64 accessors (scr_ints.c). */
+  ints?: boolean;
   /** See CcOptions.recordSourceGet: the kept-source read of a
    * record-to-record conversion (scr_record_source_get.c). */
   recordSourceGet?: boolean;
@@ -627,6 +634,10 @@ export interface LibArchiveOptions {
   tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c). */
   floatDigits?: boolean;
+  /** See CcOptions.processFeatures: the program reads process.features as a
+   * value or reads a flag, and the archive carries the flags object
+   * (scr_process_features.c). */
+  processFeatures?: boolean;
   /** See CcOptions.arrJoinStr: the join of an array of strings
    * (scr_arr_join_str.c). */
   arrJoinStr?: boolean;
@@ -666,10 +677,18 @@ export interface LibArchiveOptions {
   /** See CcOptions.classTestPrototype: an instanceof on an untyped value
    * reads its prototype, and the archive carries scr_dyn_class_test.c. */
   classTestPrototype?: boolean;
+  /** See CcOptions.parseArgs: the program uses native util parsing,
+   * comparison, or styling, and the archive carries scr_util.c and — with
+   * the symbol unit — scr_util_compare.c. */
+  parseArgs?: boolean;
   /** See CcOptions.primitiveWrapper: the program converts a primitive with
    * Object() in a JavaScript source, and the archive carries
    * scr_js_wrapper.c. */
   primitiveWrapper?: boolean;
+  /** See CcOptions.proxy: a program that can create a proxy, whose
+   * initializer installs the descriptor and set table, and the archive
+   * carries scr_dyn_proxy_ops.c. */
+  proxy?: boolean;
 }
 
 export interface NativeArtifactDependency {

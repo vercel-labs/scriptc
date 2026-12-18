@@ -138,7 +138,7 @@ async function fixture(
       object_format: target.objectFormat,
       minimum_os: target.minimumOs,
     },
-    runtime_abi: { version: 54, marker: "scr_runtime_abi_v54" },
+    runtime_abi: { version: 55, marker: "scr_runtime_abi_v55" },
     compiler: {
       command: "clang",
       identity: "fixture clang",

@@ -744,18 +744,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_glob.c",
-  "function": "scr_fs_glob",
-  "message": "fs.glob exclude functions with withFileTypes have no native lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_glob.c",
-  "function": "scr_fs_glob_callback",
-  "message": "fs.glob callback Dirent results have no native lowering; use fs.globSync or fs/promises glob",
-  "code": "SC2020"
- },
- {
   "file": "scr_grapheme.c",
   "function": "scr_graphemes_invoke",
   "message": "Intl.Segmenter locale negotiation is not supported yet",
@@ -769,12 +757,6 @@
  },
  {
   "file": "scr_http.c",
-  "function": "scr_http_req_set_encoding",
-  "message": "setEncoding('%s') is not supported yet (only 'utf8' here)",
-  "code": "SC2020"
- },
- {
-  "file": "scr_http.c",
   "function": "scr_http_req_signal",
   "message": "IncomingMessage.signal is not supported by this runtime build",
   "code": "SC2020"
@@ -783,12 +765,6 @@
   "file": "scr_http.c",
   "function": "scr_http_res_informational_h1",
   "message": "Http2ServerResponse.%s is not supported by the static runtime yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_http.c",
-  "function": "scr_http_res_on_prefinish",
-  "message": "Http2ServerResponse.on('prefinish') is not supported by the static runtime yet",
   "code": "SC2020"
  },
  {
@@ -913,19 +889,19 @@
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": " with customInspect: false is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": " is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": "util.inspect of a promise value is not supported yet",
   "code": "SC2020"
  },
@@ -950,7 +926,7 @@
  {
   "file": "scr_inspect.c",
   "function": "scr_insp_format_read_options",
-  "message": "with a sorted option that is not a boolean has no lowering",
+  "message": "with a sorted option that is not a boolean or a comparison function has no lowering",
   "code": "SC2020"
  },
  {
@@ -968,7 +944,7 @@
  {
   "file": "scr_inspect.c",
   "function": "scr_insp_format_read_options",
-  "message": " option has no lowering",
+  "message": "with the showProxy option has no lowering",
   "code": "SC2020"
  },
  {
@@ -2179,12 +2155,6 @@
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_transfer_list_form",
-  "message": "This postMessage transfer argument is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
   "function": "scr_worker_view_invoke",
   "message": "prependListener is not supported on a MessagePort",
   "code": "SC2020"
@@ -2203,19 +2173,7 @@
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_arguments",
-  "message": "Worker argv strings containing null bytes are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
-  "function": "scr_worker_option_read",
-  "message": "Worker option accessors are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
-  "function": "scr_worker_options_supported",
+  "function": "scr_worker_option_unsupported",
   "message": "This Worker constructor option is not supported yet",
   "code": "SC2020"
  },

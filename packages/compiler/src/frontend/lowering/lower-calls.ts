@@ -7708,6 +7708,7 @@ const DYN_DISPATCH_METHODS = new Set([
   "return",
   "writeContinue",
   "writeEarlyHints",
+  "writeInformation",
   "cork",
   "uncork",
   "addTrailers",

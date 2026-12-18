@@ -26694,6 +26694,9 @@ static ScrDyn *scr_dyn_obj_data_walk(const ScrDyn *v, ScrObjWalk mode) {
   return out;
 }
 
+/* A Proxy's own string keys ([[OwnPropertyKeys]]): the ownKeys trap result,
+ * validated (array-like, string keys, no duplicates, non-configurable target
+ * keys present) before any descriptor or get trap runs. +1 ScrDyn array. */
 ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   ScrDyn *trap = scr_dyn_proxy_trap(v, "ownKeys");
   if (scr_exc_pending()) return NULL;

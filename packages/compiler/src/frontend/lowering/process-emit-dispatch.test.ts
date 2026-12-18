@@ -69,3 +69,26 @@ test("a program that never assigns process.emit keeps the native walk", async ()
   `);
   expect(applies(mod)).toEqual([]);
 });
+
+test("a no-argument emit and a computed name both reach the replacement", async () => {
+  const noArgs = await build(`
+    process.emit = () => {
+      console.log("replacement");
+      return true;
+    };
+    console.log(process.emit());
+  `);
+  expect(applies(noArgs).filter((e) => e.calleeName === "process.emit").length).toBeGreaterThan(0);
+
+  const computed = await build(`
+    process.emit = (name) => {
+      console.log("replacement", name);
+      return true;
+    };
+    const which = process.env["WHICH"] ?? "custom";
+    console.log(process.emit(which));
+  `);
+  expect(applies(computed).filter((e) => e.calleeName === "process.emit").length).toBeGreaterThan(
+    0,
+  );
+});

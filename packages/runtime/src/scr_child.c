@@ -3787,9 +3787,16 @@ static ScrError *scr_child_spawn_error(ScrChild *c) {
 void scr_child_error_event_install(void) { scr_child_spawn_error_hook = &scr_child_spawn_error; }
 
 void scr_child_on_error(ScrChild *c, ScrClosure *cb /*moves*/, ScrChildErrFn fn) {
-  /* Node's EventEmitter takes a listener whenever it is added, even after a
-   * settle: a queued closed-channel error resolves the listeners at emit
-   * time, so a late registration must be reachable. */
+  /* A settled child keeps no new 'error' listener: nothing can emit after
+   * the settle, and the dynamic adapter retains the child, so a stored late
+   * listener would outlive it. */
+  if (c->settled) {
+    scr_closure_release(cb);
+    return;
+  }
+  /* Node's EventEmitter takes a listener whenever it is added, and a child
+   * that has not settled keeps it: a closed-channel error queued in this
+   * turn resolves the listeners when it is emitted. */
   if (c->n_err == c->cap_err) {
     c->cap_err = c->cap_err ? c->cap_err * 2 : 2;
     c->err_cbs = realloc(c->err_cbs, c->cap_err * sizeof(*c->err_cbs));
@@ -8169,9 +8176,18 @@ void scr_child_error_event_install(void) { scr_child_spawn_error_hook = &scr_chi
 
 void scr_child_on_error(ScrChild *c, ScrClosure *cb /*moves*/, ScrChildErrFn fn) {
   SCR_IF_ISLAND(c, scr_child_island_ops->on(c->island, SCR_CHILD_EV_ERROR, cb, (void *)fn, false); return);
-  /* Node's EventEmitter takes a listener whenever it is added, even after a
-   * settle: a queued closed-channel error resolves the listeners at emit
-   * time, so a late registration must be reachable. */
+  /* A child that settled keeps no new 'error' listener: nothing can emit
+   * after the settle (a queued closed-channel error already took its
+   * listeners' snapshot then), and the dynamic adapter retains the child, so
+   * a stored late listener would keep the child and its closure alive for the
+   * life of the process. */
+  if (c->settled) {
+    scr_closure_release(cb);
+    return;
+  }
+  /* Node's EventEmitter takes a listener whenever it is added, and a child
+   * that has not settled keeps it: a closed-channel error queued in this
+   * turn resolves the listeners when it is emitted. */
   if (c->n_err == c->cap_err) {
     c->cap_err = c->cap_err ? c->cap_err * 2 : 2;
     c->err_cbs = realloc(c->err_cbs, c->cap_err * sizeof(*c->err_cbs));

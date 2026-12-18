@@ -618,12 +618,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_exception.c",
-  "function": "scr_error_prepare_stack_trace_refuse",
-  "message": "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted without calling the program's function)",
-  "code": "SC2020"
- },
- {
   "file": "scr_event_target.c",
   "function": "scr_event_ref_set",
   "message": "writing the inherited member '%.*s' through an untyped value is not supported",
@@ -669,6 +663,12 @@
   "file": "scr_events_emitter.c",
   "function": "scr_emitter_listeners_dyn",
   "message": "listeners() through an untyped value of an event with a typed listener is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_exception.c",
+  "function": "scr_error_prepare_stack_trace_refuse",
+  "message": "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted without calling the program's function)",
   "code": "SC2020"
  },
  {
@@ -727,38 +727,20 @@
  },
  {
   "file": "scr_fs_stream.c",
-  "function": "scr_fss_refuse_overrides",
-  "message": "the fs stream option 'fs' is not supported yet (custom file system implementations)",
-  "code": "SC2020"
- },
- {
-  "file": "scr_fs_stream.c",
-  "function": "scr_fss_refuse_overrides",
+  "function": "scr_fss_new",
   "message": "the fs stream option 'windowsHandle' is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_fs_stream.c",
   "function": "scr_fss_new",
-  "message": "the WriteStream option 'encoding' is not supported yet (utf8, the default, is the write-side string encoding)",
+  "message": "the fs stream option 'fs' is not supported yet (custom file system implementations)",
   "code": "SC2020"
  },
  {
   "file": "scr_fs_utf8_stream.c",
   "function": "scr_u8_invoke",
   "message": "fs.Utf8Stream member is not supported yet [SC2020]",
-  "code": "SC2020"
- },
- {
-  "file": "scr_glob.c",
-  "function": "scr_fs_glob",
-  "message": "fs.glob exclude functions with withFileTypes have no native lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_glob.c",
-  "function": "scr_fs_glob_callback",
-  "message": "fs.glob callback Dirent results have no native lowering; use fs.globSync or fs/promises glob",
   "code": "SC2020"
  },
  {
@@ -775,12 +757,6 @@
  },
  {
   "file": "scr_http.c",
-  "function": "scr_http_req_set_encoding",
-  "message": "setEncoding('%s') is not supported yet (only 'utf8' here)",
-  "code": "SC2020"
- },
- {
-  "file": "scr_http.c",
   "function": "scr_http_req_signal",
   "message": "IncomingMessage.signal is not supported by this runtime build",
   "code": "SC2020"
@@ -789,12 +765,6 @@
   "file": "scr_http.c",
   "function": "scr_http_res_informational_h1",
   "message": "Http2ServerResponse.%s is not supported by the static runtime yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_http.c",
-  "function": "scr_http_res_on_prefinish",
-  "message": "Http2ServerResponse.on('prefinish') is not supported by the static runtime yet",
   "code": "SC2020"
  },
  {
@@ -919,19 +889,19 @@
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": " with customInspect: false is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": " is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": "util.inspect of a promise value is not supported yet",
   "code": "SC2020"
  },
@@ -956,7 +926,7 @@
  {
   "file": "scr_inspect.c",
   "function": "scr_insp_format_read_options",
-  "message": "with a sorted option that is not a boolean has no lowering",
+  "message": "with a sorted option that is not a boolean or a comparison function has no lowering",
   "code": "SC2020"
  },
  {
@@ -974,7 +944,7 @@
  {
   "file": "scr_inspect.c",
   "function": "scr_insp_format_read_options",
-  "message": " option has no lowering",
+  "message": "with the showProxy option has no lowering",
   "code": "SC2020"
  },
  {
@@ -1016,13 +986,7 @@
  {
   "file": "scr_js_wrapper.c",
   "function": "scr_js_wrapper_apply",
-  "message": " called through its function value is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_js_wrapper.c",
-  "function": "scr_js_wrapper_to_object",
-  "message": "Object() of a bigint or symbol is not supported yet",
+  "message": " on a primitive wrapper object is not supported yet",
   "code": "SC2020"
  },
  {
@@ -1087,12 +1051,6 @@
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_get_prototype_unsupported",
-  "message": "Object.getPrototypeOf on this value is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_json.c",
   "function": "scr_dyn_class_integrity_fence",
   "message": " of an object held in an untyped value is not supported yet",
   "code": "SC2020"
@@ -1107,6 +1065,12 @@
   "file": "scr_json.c",
   "function": "scr_dyn_class_integrity_fence",
   "message": " of a class instance held in an untyped value is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_json.c",
+  "function": "scr_dyn_island_set_key",
+  "message": "Assigning a property inherited through a Proxy or __proto__ on a Node island prototype is not supported yet",
   "code": "SC2020"
  },
  {
@@ -1579,12 +1543,6 @@
  },
  {
   "file": "scr_message.c",
-  "function": "scr_message_value",
-  "message": "carrying a primitive wrapper object (new String/Number/Boolean or Object(primitive)) through a message is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_message.c",
   "function": "scr_message_encode_transfer",
   "message": "Transfer lists with values other than MessagePorts are not supported yet",
   "code": "SC2020"
@@ -1779,6 +1737,12 @@
   "file": "scr_require.c",
   "function": "req_refuse",
   "message": "' with a computed specifier is not supported; require it with a string literal",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_shared.c",
+  "function": "scr_wait_async_wake",
+  "message": "Atomics.waitAsync with a pending wait is not supported by this library target",
   "code": "SC2020"
  },
  {
@@ -2136,12 +2100,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_util_style.c",
-  "function": "scr_util_style_text",
-  "message": "util.styleText over native custom streams is not supported yet",
-  "code": "SC2020"
- },
- {
   "file": "scr_util_timing.c",
   "function": "ut_set_ref",
   "message": "util.throttle ref() and unref() after the throttled function is unreachable have no lowering",
@@ -2197,12 +2155,6 @@
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_transfer_list_form",
-  "message": "This postMessage transfer argument is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
   "function": "scr_worker_view_invoke",
   "message": "prependListener is not supported on a MessagePort",
   "code": "SC2020"
@@ -2221,19 +2173,7 @@
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_arguments",
-  "message": "Worker argv strings containing null bytes are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
-  "function": "scr_worker_option_read",
-  "message": "Worker option accessors are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
-  "function": "scr_worker_options_supported",
+  "function": "scr_worker_option_unsupported",
   "message": "This Worker constructor option is not supported yet",
   "code": "SC2020"
  },
@@ -2302,12 +2242,6 @@
   "function": "scr_fs_cb_schedule",
   "message": "Filesystem callbacks require an executable event loop",
   "code": "SC4005"
- },
- {
-  "file": "scr_bytes_io.c",
-  "function": "scr_fs_stream_path",
-  "message": "Runtime numeric filesystem flags have no portable native lowering",
-  "code": "SC2020"
  },
  {
   "file": "scr_bytes_io.c",

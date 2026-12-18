@@ -286,11 +286,57 @@ static void check_define_rejections(void) {
   scr_dyn_release(key);
 }
 
+static ScrDyn *fake_child_get(void *ptr, const char *key, size_t key_len) {
+  (void)ptr;
+  return key_len == 3 && memcmp(key, "pid", 3) == 0 ? scr_dyn_new_num(4242) : NULL;
+}
+
+static const ScrDynHandleOps fake_child_ops = {
+    "ChildProcess", &fake_retain, &fake_release, NULL, &fake_child_get, NULL, NULL};
+
+static void check_delete_answers_the_class_field(void) {
+  scr_dyn_handle_install(SCR_DYNH_CHILD, &fake_child_ops);
+  FakeHandle *child_handle = fake_new();
+  ScrDyn *child_box = scr_dyn_new_handle(child_handle, SCR_DYNH_CHILD);
+  fake_release(child_handle);
+  ScrStr *pid = scr_str_new("pid", 3);
+  scr_dyn_key_delete(child_box, pid, false);
+  scr_str_release(pid);
+  if (!scr_exc_pending()) {
+    fputs("a child field the class answers claimed a successful delete\n", stderr);
+    assert(0);
+  }
+  scr_exc_clear();
+  scr_dyn_release(child_box);
+
+  FakeHandle *tabled_handle = fake_new();
+  ScrDyn *tabled = scr_dyn_new_handle(tabled_handle, SCR_DYNH_DATE);
+  fake_release(tabled_handle);
+  ScrStr *name = scr_str_new("tag", 3);
+  ScrDyn *key = scr_dyn_new_str(name);
+  ScrDyn *one = scr_dyn_new_num(1);
+  setkey(tabled, "tag", 3, one);
+  scr_dyn_release(one);
+  if (!scr_dyn_has_own_computed(tabled, key)) {
+    fputs("an added property is not an own property before its delete\n", stderr);
+    assert(0);
+  }
+  scr_dyn_key_delete(tabled, name, true);
+  if (scr_exc_pending() || scr_dyn_has_own_computed(tabled, key)) {
+    fputs("an added property did not delete from the table\n", stderr);
+    assert(0);
+  }
+  scr_dyn_release(key);
+  scr_str_release(name);
+  scr_dyn_release(tabled);
+}
+
 int main(void) {
   scr_init();
   scr_dyn_handle_install(SCR_DYNH_FETCH_RESPONSE, &fake_ops);
   scr_dyn_handle_install(SCR_DYNH_DATE, &fake_ops);
   scr_dyn_handle_props_install(0.0);
+  check_delete_answers_the_class_field();
   check_backreference_is_collected();
   check_reachable_backreference_survives();
   check_wide_guard_is_linear();

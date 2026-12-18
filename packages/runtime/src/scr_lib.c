@@ -9569,6 +9569,7 @@ ScrStats *scr_stats_from_dyn(const ScrDyn *object) {
   fail:
     scr_stats_release(s);
   }
+  if (scr_exc_pending()) return NULL;
   scr_dyn_check_fail(NULL, "Stats", object);
   return NULL;
 }

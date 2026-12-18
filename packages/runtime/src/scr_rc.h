@@ -200,6 +200,15 @@ typedef struct ScrCycType {
  * hierarchy is traced name it (llvm/classes.ts); their objects are
  * allocated with `buf` SCR_CYC_ACYCLIC. */
 void scr_cyc_no_children(void *obj, ScrTraceVisit visit, void *ctx);
+/* The collector's out-of-line dense array walks, indexed by ScrCycType.kind
+ * (SCR_CYC_KIND_ARRAY = 1, SCR_CYC_KIND_CREF_ARRAY = 3) and installed lazily
+ * by scr_array.c when a thread allocates a cycle-capable array, so array-free
+ * programs drop all six walks during section GC. */
+typedef struct ScrCycArrayWalks ScrCycArrayWalks;
+extern SCR_TL const ScrCycArrayWalks *scr_cyc_kind_walks[4];
+void scr_cyc_install_array_walks(void);
+void scr_cyc_install_cref_array_walks(void);
+
 /* Runtime families' kinds. Emitted descriptors count from
  * SCR_CYC_KIND_EMITTED (llvm/alloc.ts FIRST_EMITTED_CYC_KIND). */
 enum {
@@ -215,6 +224,10 @@ enum {
    * function, which visits only the slots that hold a headed child, never
    * through the inline dense walk. */
   SCR_CYC_KIND_VALUED_ARRAY,
+  /* A cycle-capable array whose dense slots are 4-byte references
+   * (SCR_ELEM_CREF) and whose element type is traced: the collector walks
+   * the slots itself, decoding each. */
+  SCR_CYC_KIND_CREF_ARRAY,
   SCR_CYC_KIND_PROMISE,
   SCR_CYC_KIND_BOX,
   SCR_CYC_KIND_CLOSURE,
@@ -229,6 +242,7 @@ enum {
   SCR_CYC_KIND_STREAM,
   SCR_CYC_KIND_UNION,
   SCR_CYC_KIND_WORKER_VIEW,
+  SCR_CYC_KIND_DC_RUN,
   SCR_CYC_KIND_EMITTED = 32
 };
 /* Eight bytes in front of the object: the descriptor's registry id, the
@@ -659,36 +673,6 @@ static inline void *scr_mem_calloc(size_t n) { return scr_sa_take(n, true, false
 static inline void *scr_mem_alloc_ref(size_t n) { return scr_sa_take(n, false, true); }
 static inline void *scr_mem_calloc_ref(size_t n) { return scr_sa_take(n, true, true); }
 void *scr_mem_realloc_ref(void *p, size_t n);
-/* As scr_mem_alloc_ref, for a block no 32-bit field can name: a string
- * (literals keep 8-byte pointers too, so strings are never a compressed
- * field's target). The window serves it when it can; when it cannot, the
- * block comes from the system allocator even in a program that requires
- * the window (scr_sa_require_window), where the reference form ends the
- * process. Frees and grows route by address like any other block. */
-void *scr_sa_slow_soft_ref(size_t n, bool zero);
-static inline void *scr_mem_alloc_soft_ref(size_t n) {
-  if (n - 1 < SCR_SA_MAX) {
-    unsigned c = scr_sa_class(n);
-    ScrSaBlock *b = scr_sa.free[c];
-    if (b) {
-      scr_sa.free[c] = b->next;
-      return b;
-    }
-    size_t sz = scr_sa_class_size(c);
-    char *p = scr_sa.bump[c];
-    if ((size_t)(scr_sa.lim[c] - p) >= sz) {
-      scr_sa.bump[c] = p + sz;
-      return p;
-    }
-  }
-  return scr_sa_slow_soft_ref(n, false);
-}
-static inline void *scr_mem_calloc_soft_ref(size_t n) {
-  void *p = scr_mem_alloc_soft_ref(n);
-  if (p) memset(p, 0, n);
-  return p;
-}
-void *scr_mem_realloc_soft_ref(void *p, size_t n);
 /* The usable bytes of a block of scr_mem_alloc, scr_mem_alloc_ref or the
  * system allocator. */
 size_t scr_mem_block_size(const void *p);
@@ -761,13 +745,6 @@ static inline void *scr_mem_alloc_ref(size_t n) { return scr_mem_alloc(n); }
 static inline void *scr_mem_calloc_ref(size_t n) { return scr_mem_calloc(n); }
 void *scr_mem_realloc_ref(void *p, size_t n);
 size_t scr_mem_block_size(const void *p);
-/* Every block is a reference block here, so the soft twins are the plain
- * path (a string never needs the window's guarantees). */
-static inline void *scr_mem_alloc_soft_ref(size_t n) { return scr_mem_alloc(n); }
-static inline void *scr_mem_calloc_soft_ref(size_t n) { return scr_mem_calloc(n); }
-static inline void *scr_mem_realloc_soft_ref(void *p, size_t n) {
-  return scr_mem_realloc_ref(p, n);
-}
 #endif
 
 /* Inline twins of scr_cyc_alloc/scr_cyc_free for hot runtime allocation
@@ -1045,6 +1022,7 @@ void scr_publish_refuse(const char *message);
 struct ScrArr;
 SCR_COLD void scr_throw_published_field(const char *prop, const char *owner);
 int scr_throw_published_array(int op, const struct ScrArr *a, double index, double n);
+int scr_throw_published_array_sloppy(int op, const struct ScrArr *a, double index, double n);
 int scr_throw_published_array_range(int op, const struct ScrArr *a, double x, double y, double z);
 /* The sloppy-mode guard (scr_publish.c): an element write, a length store or
  * a delete on a FROZEN array answers SCR_FROZEN_NOOP, as Node's sloppy

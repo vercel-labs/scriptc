@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, test, vi } from "vitest";
 import { compile, compileLibrary } from "../src/index.js";
+import { deserializeModuleBytes } from "../src/ir/serialize.js";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -342,4 +343,115 @@ test.each([
       expect(llvm).not.toContain("thread_local(");
     }
   }
+});
+
+/** The two module facts for `source`, from the emitted IR: `workers` selects
+ * the worker-mode runtime units, and `workerThreads` says compiled code can
+ * run on more than one thread (absent means `workers`, for old IR). */
+async function fixtureName(name: string, source: string) {
+  const outDir = await mkdtemp(join(tmpdir(), "scriptc-worker-facts-"));
+  directories.push(outDir);
+  const entry = join(outDir, name);
+  await writeFile(entry, source);
+  return { entry, outDir, outPath: join(outDir, "program.ll"), outputKind: "llvm" as const };
+}
+
+async function lowerFacts(name: string, source: string) {
+  const { entry, outDir } = await fixtureName(name, source);
+  const outPath = join(outDir, "module.ir");
+  const result = await compile(entry, { entry, outDir, outPath, outputKind: "ir" });
+  if (!result.ok) {
+    throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+  }
+  const mod = deserializeModuleBytes(await readFile(outPath));
+  return {
+    workers: mod.workers === true,
+    workerThreads: mod.workerThreads ?? mod.workers === true,
+  };
+}
+
+test.each([
+  // Port-only shapes link the worker units but never run compiled code on
+  // another thread.
+  [
+    "channel.ts",
+    'import { MessageChannel } from "node:worker_threads"; console.log(typeof new MessageChannel());',
+    { workers: true, workerThreads: false },
+  ],
+  [
+    "channel-global.mjs",
+    "const c = new MessageChannel(); c.port1.close(); console.log(typeof c);",
+    { workers: true, workerThreads: false },
+  ],
+  [
+    "broadcast.ts",
+    'import { BroadcastChannel } from "node:worker_threads"; console.log(new BroadcastChannel("x").name);',
+    { workers: true, workerThreads: false },
+  ],
+  [
+    "receive.ts",
+    'import { MessageChannel, receiveMessageOnPort } from "node:worker_threads"; console.log(receiveMessageOnPort(new MessageChannel().port1));',
+    { workers: true, workerThreads: false },
+  ],
+  // Materializing `process` builds the builtin loader's worker_threads member
+  // table; listing a member is not the program reading worker state.
+  [
+    "channel-process.mjs",
+    "const c = new MessageChannel(); c.port1.close(); c.port2.close(); console.log(process);",
+    { workers: true, workerThreads: false },
+  ],
+  // Worker-capable shapes run compiled code on another thread.
+  [
+    "worker.ts",
+    'import { Worker } from "node:worker_threads"; new Worker(new URL(import.meta.url));',
+    { workers: true, workerThreads: true },
+  ],
+  [
+    "worker-require.cjs",
+    'const { Worker } = require("node:worker_threads"); new Worker(__filename);',
+    { workers: true, workerThreads: true },
+  ],
+  [
+    "worker-metadata.ts",
+    'import { Worker, parentPort } from "node:worker_threads"; if (parentPort === null) new Worker(new URL(import.meta.url));',
+    { workers: true, workerThreads: true },
+  ],
+  [
+    "loader.ts",
+    "const load = process.getBuiltinModule; console.log(typeof load);",
+    { workers: true, workerThreads: true },
+  ],
+])("worker facts for %s", async (name, source, expected) => {
+  expect(await lowerFacts(name as string, source as string)).toEqual(expected);
+});
+
+test.each([
+  [
+    "channel-alias.ts",
+    'import { MessageChannel as MC } from "node:worker_threads"; const C = MC; console.log(typeof new C());',
+    "worker_threads.MessageChannel",
+  ],
+  [
+    "worker-alias.ts",
+    'import { Worker } from "node:worker_threads"; const W: typeof Worker = Worker; new W(new URL(import.meta.url));',
+    "worker_threads.Worker",
+  ],
+])("a worker_threads value held in a binding is refused: %s", async (name, source, member) => {
+  // No alias path can construct a Worker or a port behind the lowering's
+  // back: the value itself is refused before any thread could exist.
+  const entry = await fixtureName(name as string, source as string);
+  const result = await compile(entry.entry, {
+    ...entry,
+    outPath: join(entry.outDir, "program.ll"),
+  });
+  expect(result.ok).toBe(false);
+  if (!result.ok)
+    expect(result.diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "SC2020",
+          message: expect.stringContaining(member as string),
+        }),
+      ]),
+    );
 });

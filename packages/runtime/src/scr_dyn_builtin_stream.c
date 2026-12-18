@@ -281,16 +281,25 @@ static ScrDyn *bcs_done_call(ScrClosure *closure, ScrDyn *const *args, size_t ar
      * asynchronous flush, and a stream destroyed before _final answers
      * never reaches _flush. An error from either ends the flush with it. */
     ScrDyn *object = closure->caps[2] != NULL ? scr_box_get_ref(closure->caps[2]) : NULL;
-    bool failed = false;
     bool destroyed = scr_stream_prop(s, "destroyed") != 0;
-    bool flush = object != NULL && err == NULL && !destroyed &&
-                 bcs_is_function(object, "_flush", &failed) && !failed;
-    if (err != NULL || destroyed || !flush) {
+    /* One read of `_flush`, reused for the call: a stateful or throwing
+     * accessor may answer a function once and raise on the next read, and a
+     * second read would hand NULL to bcs_apply. A lookup that raised ends the
+     * flush with its error, as the call's own throw does. */
+    bool lookup_ran = object != NULL && err == NULL && !destroyed;
+    ScrDyn *fn = lookup_ran ? bcs_get(object, "_flush") : NULL;
+    /* Only a lookup that ran may empty the exception cell: when the skip
+     * conditions below hold (an error answered by `_final`, a destroyed
+     * stream, no receiver object) the property was never read, so anything
+     * pending is not this flush's error. Taking it would drop a worker
+     * termination sentinel that asked the context to stop. */
+    ScrError *lookup = lookup_ran && fn == NULL ? bcs_take_error() : NULL;
+    if (err != NULL || destroyed || fn == NULL || !scr_dyn_is_callable(fn)) {
+      if (fn != NULL) scr_dyn_release(fn);
       if (object != NULL) scr_dyn_release(object);
-      scr_stream_flush_done(s, err, NULL, NULL);
+      scr_stream_flush_done(s, err != NULL ? err : lookup, NULL, NULL);
       break;
     }
-    ScrDyn *fn = bcs_get(object, "_flush");
     ScrDyn *callback = bcs_done(s, BCS_DONE_FLUSH);
     ScrDyn *result = bcs_apply(fn, object, &callback, 1, "_flush");
     scr_dyn_release(callback);

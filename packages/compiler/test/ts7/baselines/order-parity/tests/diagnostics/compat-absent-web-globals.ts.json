@@ -1,16 +1,1 @@
-{
- "order": [
-  "<repo>/tests/diagnostics/compat-absent-web-globals.ts"
- ],
- "diags": [
-  {
-   "code": "SC0001",
-   "message": "Cannot find name 'URLPattern'. Did you mean 'pattern'?",
-   "loc": {
-    "file": "<repo>/tests/diagnostics/compat-absent-web-globals.ts",
-    "start": 484,
-    "end": 494
-   }
-  }
- ]
-}
+{"order":["<repo>/tests/diagnostics/compat-absent-web-globals.ts"],"diags":[{"code":"SC0001","message":"Cannot find name 'FormData'.","loc":{"file":"<repo>/tests/diagnostics/compat-absent-web-globals.ts","start":565,"end":573}}]}

@@ -158,14 +158,19 @@ struct EmitFailure {
   std::string Message;
 };
 
-// Library defaults leave SLP vectorization disabled. Enable both
-// vectorizers for speed builds, without permitting floating-point
-// reassociation or changing the size/debug optimization policies.
+/// The tuning pipeline for `Level`: both vectorizers for optimized builds and
+/// the loop tuning an O3 build expects, without enabling floating-point
+/// reassociation.
 PipelineTuningOptions tuningFor(OptimizationLevel Level) {
   PipelineTuningOptions Tuning;
   if (Level == OptimizationLevel::O2 || Level == OptimizationLevel::O3) {
     Tuning.LoopVectorization = true;
     Tuning.SLPVectorization = true;
+  }
+  if (Level == OptimizationLevel::O3) {
+    Tuning.LoopInterleaving = true;
+    Tuning.LoopUnrolling = true;
+    Tuning.CallGraphProfile = true;
   }
   return Tuning;
 }
@@ -265,16 +270,18 @@ void limitProfileImports() {
 // into every partition that calls it, and each partition then optimizes and
 // compiles its imported copies again. On tsc-ts (64 partitions) a limit of 40
 // takes about 7% off the helper's time, and the program runs as fast; 30 and
-// below made it run 1-8% slower. The limit is a process-wide option; the
-// helper sets it once.
-void limitImports() {
-  static const bool Limited = [] {
-    if (cl::Option *Option =
-            cl::getRegisteredOptions().lookup("import-instr-limit"))
-      Option->addOccurrence(0, "import-instr-limit", ImportInstructionLimit);
-    return true;
-  }();
-  (void)Limited;
+// below made it run 1-8% slower.
+/// Keeps LLVM's default import limit at O3, where the cross-partition inlining
+/// pays for the build time, and caps the other levels at
+/// ImportInstructionLimit. The option is process-wide, so every emit resets it
+/// before choosing.
+void setImportInstructionLimit(OptimizationLevel Level) {
+  cl::Option *Option =
+      cl::getRegisteredOptions().lookup("import-instr-limit");
+  if (Option == nullptr) return;
+  Option->reset();
+  if (Level == OptimizationLevel::O3) return;
+  Option->addOccurrence(0, "import-instr-limit", ImportInstructionLimit);
 }
 
 // The SLP vectorizer's cost model can estimate a break-even gain for packing
@@ -749,6 +756,12 @@ struct Pipeline {
 // most dynamic code runs through, and they keep the program's own level.
 constexpr unsigned LightDispatchMinInstructions = 512;
 
+// Marks the helpers simplifyDispatchHelpers made `optnone`, so code
+// generation can tell them from functions the emitter itself declares
+// `optnone`. A function attribute survives the bitcode a partitioned build
+// passes through its thin link.
+constexpr StringLiteral LightDispatchAttribute = "scriptc-light-dispatch";
+
 // Runs the O1 function simplification over the large generated dispatch
 // helpers and then marks each `optnone noinline`. The module pipeline that
 // runs afterwards through the same PassBuilder — which, given the
@@ -756,7 +769,9 @@ constexpr unsigned LightDispatchMinInstructions = 512;
 // makes it leave `optnone` functions alone — therefore costs a helper
 // nothing: it gets the cheap O1 passes (memory promotion, constant folding,
 // branch simplification) without the O2 passes that scale with the size of a
-// body the program only ever calls.
+// body the program only ever calls. A partitioned build's thin backend skips
+// them the same way through LLVM's own instrumentation. The mark lasts only
+// until code generation (restoreDispatchCodegen).
 void simplifyDispatchHelpers(Module &M, Pipeline &P,
                              DispatchOptimization Mode) {
   if (Mode != DispatchOptimization::Light)
@@ -770,6 +785,23 @@ void simplifyDispatchHelpers(Module &M, Pipeline &P,
     FPM.run(F, P.FAM);
     F.addFnAttr(Attribute::NoInline);
     F.addFnAttr(Attribute::OptimizeNone);
+    F.addFnAttr(LightDispatchAttribute);
+  }
+}
+
+// Takes `optnone` off the helpers simplifyDispatchHelpers marked, once the IR
+// pipelines are done with them. Code generation reads `optnone` too and
+// compiles such a function at -O0: instruction selection then lowers a
+// helper's switch over hundreds of class or property hashes to a chain of
+// compares instead of a jump table, and every dynamic access that reaches the
+// helper walks it. Without the attribute the helper is generated at the
+// module's level like the rest of the program; it stays `noinline`.
+void restoreDispatchCodegen(Module &M) {
+  for (Function &F : M) {
+    if (!F.hasFnAttribute(LightDispatchAttribute))
+      continue;
+    F.removeFnAttr(Attribute::OptimizeNone);
+    F.removeFnAttr(LightDispatchAttribute);
   }
 }
 
@@ -994,6 +1026,7 @@ emitModule(Module &M, TargetMachine &Machine, OptimizationLevel Level,
   if (Annotating)
     Weigher.weigh(ProfileUse, Match);
   useBaselineBodies(M);
+  restoreDispatchCodegen(M);
   if (std::optional<EmitFailure> Failure =
           verify(M, "post_optimization_verification_failed"))
     return Failure;
@@ -1424,6 +1457,7 @@ compileOptimizedPartitions(const EmitOptions &Options,
       // The backend passes the module it owns; only the hook's signature is
       // const.
       Module &Mod = const_cast<Module &>(Optimized);
+      restoreDispatchCodegen(Mod);
       Objects[I].clear();
       raw_svector_ostream Output(Objects[I]);
       CodeGenPasses CodeGeneration(*Machine, CodeGenFileType::ObjectFile);
@@ -1447,7 +1481,9 @@ compileOptimizedPartitions(const EmitOptions &Options,
     // The backend passes the module it owns; only the hook's signature is
     // const.
     Config.PreCodeGenModuleHook = [](unsigned, const Module &Optimized) {
-      useBaselineBodies(const_cast<Module &>(Optimized));
+      Module &Mod = const_cast<Module &>(Optimized);
+      useBaselineBodies(Mod);
+      restoreDispatchCodegen(Mod);
       return true;
     };
 
@@ -1473,7 +1509,7 @@ compileOptimizedPartitions(const EmitOptions &Options,
     }
     return true;
   };
-  limitImports();
+  setImportInstructionLimit(Level);
   if (!Options.ProfileUse.empty())
     limitProfileImports();
   lto::LTO Link(std::move(Config),
@@ -1887,6 +1923,7 @@ emitSplitCodegen(const EmitOptions &Options, Module &M, TargetMachine &Machine,
   if (Annotating)
     Weigher.weigh(Options.ProfileUse, Match);
   useBaselineBodies(M);
+  restoreDispatchCodegen(M);
   if (std::optional<EmitFailure> Failure =
           verify(M, "post_optimization_verification_failed"))
     return Failure;

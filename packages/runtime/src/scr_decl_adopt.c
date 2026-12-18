@@ -60,7 +60,10 @@ static void scr_decl_adopt_push(ScrDeclAdoptList *list, ScrDyn *node, ScrDyn *ca
     list->items = realloc(list->items, list->cap * sizeof *list->items);
     if (!list->items) scr_trap("scriptc: out of memory\n");
   }
-  list->items[list->len].node = node;
+  /* The list holds the node: converting a parent releases the source fields
+   * that are this node's only other holders, and the walk converts in
+   * discovery order, so a shared child must stay alive until its own turn. */
+  list->items[list->len].node = scr_dyn_retain(node);
   list->items[list->len].capsule = capsule;
   list->len++;
 }
@@ -307,12 +310,19 @@ static bool scr_decl_adopt_walk(ScrDeclAdoptList *list, ScrDyn *n, ScrDyn *capsu
 /* Whether the walk made every node one object with the built value: false
  * when a node it could not adopt (or could not pair) ended a whole walk. */
 static bool scr_decl_adopt_run(ScrDyn *source, ScrDyn *capsule, bool lenient, bool whole) {
+  /* An array whose native callback loop is running on this thread keeps the
+   * copy: the suspended loop reads the dynamic payload, and adopting the
+   * source in place would replace the representation under it. The value is
+   * still converted; only the one-object identity is given up while the
+   * loop runs. */
+  if (source && source->kind == SCR_DYN_ARR && scr_dyn_arr_iter_active(source)) return true;
   ScrDeclAdoptList list = { NULL, 0, 0, lenient, whole };
   bool ok = scr_decl_adopt_walk(&list, source, scr_dyn_retain(capsule), NULL, 0);
   for (size_t i = 0; i < list.len; i++) {
     ScrDeclAdopt *item = &list.items[i];
     if (ok && item->node->kind != SCR_DYN_TYPED_REF) scr_dyn_decl_become(item->node, item->capsule);
     scr_dyn_release(item->capsule);
+    scr_dyn_release(item->node);
   }
   free(list.items);
   return ok;

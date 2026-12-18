@@ -99,6 +99,14 @@ export function foldRegexSpanReads(lowerer: Lowerer, fn: IrFunction): void {
       return { read: expr.args[0].value, rest: [] };
     if (
       expr.kind === "call" &&
+      expr.args.length === 1 &&
+      expr.args[0]!.type.kind === "union" &&
+      expr.callee ===
+        lowerer.valueHelpers.get(`number.optionalString:${expr.args[0]!.type.unionId}`)
+    )
+      return { read: expr.args[0]!, rest: [] };
+    if (
+      expr.kind === "call" &&
       expr.args.length === 2 &&
       expr.args[0]!.type.kind === "union" &&
       expr.callee === lowerer.valueHelpers.get(`parseInt.optional:${expr.args[0]!.type.unionId}`)
@@ -188,7 +196,7 @@ function spanRead(consumer: IrExpr, use: CaptureUse): IrExpr {
     };
     return consumer.negated ? { kind: "unary", op: "!", operand: test, type: BOOL, loc } : test;
   }
-  if (consumer.kind === "libCall")
+  if (consumer.kind === "libCall" || (consumer.kind === "call" && consumer.args.length === 1))
     return { kind: "libCall", fn: "regex.groupNumber", args: capture, type: F64, loc };
   const radix = (consumer as IrExpr & { kind: "call" }).args[1]!;
   return { kind: "libCall", fn: "regex.groupParseInt", args: [...capture, radix], type: F64, loc };

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/arraybuffer-transfer-during-typed-sort/main.ts"
+ ],
+ "diags": []
+}

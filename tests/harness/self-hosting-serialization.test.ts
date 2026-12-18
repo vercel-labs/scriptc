@@ -29,6 +29,7 @@ vi.setConfig({ testTimeout: SERIALIZATION_TIMEOUT_MS });
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const entry = join(root, "tests/fixtures/self-hosting/serialize.ts");
+const externalEntry = join(root, "tests/fixtures/self-hosting/external-ir.ts");
 const runOptions = { cwd: root, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 };
 
 function numericModule(): IrModule {
@@ -92,6 +93,16 @@ test("the production IR serialization and validation pipeline lowers entirely st
   expect(coverage.stats.statementsTotal).toBeGreaterThan(3000);
   expect(coverage.stats.statementsFailed).toBe(0);
   expect(coverage.stats.functionsSkipped).toBe(0);
+});
+
+test("the external envelope parser lowers entirely statically", () => {
+  const { coverage } = analyze(externalEntry, {});
+  expect(coverage.preflightFailed).toBe(false);
+  expect(coverage.stats.statementsFailed).toBe(0);
+  expect(coverage.stats.functionsSkipped).toBe(0);
+  expect(coverage.unreached?.stats.statementsTotal ?? 0).toBeGreaterThan(4000);
+  expect(coverage.unreached?.stats.statementsFailed ?? 0).toBe(0);
+  expect(coverage.unreached?.stats.functionsSkipped ?? 0).toBe(0);
 });
 
 for (const backend of ["llvm"] as const) {

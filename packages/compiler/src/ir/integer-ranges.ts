@@ -47,6 +47,14 @@ function merge(into: Facts, left: Facts, right: Facts): void {
     if (other) into.set(id, union(value, other));
   }
 }
+/** Whether a product of a value in `left` and one in `right` can be -0: a
+ * zero of one range times a negative of the other. */
+export function productCanBeNegativeZero(left: IntegerRange, right: IntegerRange): boolean {
+  return (
+    (left.min <= 0 && left.max >= 0 && right.min < 0) ||
+    (right.min <= 0 && right.max >= 0 && left.min < 0)
+  );
+}
 export function integerArithmeticRange(
   op: string,
   left: IntegerRange,
@@ -61,11 +69,7 @@ export function integerArithmeticRange(
     min = left.min - right.max;
     max = left.max - right.min;
   } else if (op === "*") {
-    if (
-      (left.min <= 0 && left.max >= 0 && right.min < 0) ||
-      (right.min <= 0 && right.max >= 0 && left.min < 0)
-    )
-      return null;
+    if (productCanBeNegativeZero(left, right)) return null;
     const products = [
       left.min * right.min,
       left.min * right.max,
@@ -311,11 +315,15 @@ export function analyzeIntegerRanges(fn: IrFunction, slots: IntegerSlotFacts = {
   return analyzeIntegerRangeFacts(fn, slots).ranges;
 }
 
-/** analyzeIntegerRanges with the loop ranges of the function's for loops. */
+/** analyzeIntegerRanges with the loop ranges of the function's for loops.
+ * `inBounds` names the typed-array accesses a bounds proof covers
+ * (findBytesBounds, or a loop version's guard): an integer element read there
+ * cannot answer NaN, so its value has the element's range. */
 export function analyzeIntegerRangeFacts(
   fn: IrFunction,
   slots: IntegerSlotFacts = {},
   entries?: LoopEntryAssumptions,
+  inBounds?: ReadonlySet<IrExpr | IrStmt>,
 ): IntegerRangeFacts {
   const ranges = new Map<IrExpr, IntegerRange | null>();
   const loopRanges = new Map<IrStmt, Map<string, IntegerRange>>();
@@ -833,7 +841,11 @@ export function analyzeIntegerRangeFacts(
         if (numeric && !numeric.write) range = byteNumberRange(numeric);
         else if (e.method === "length" || e.method === "byteLength" || e.method === "byteOffset")
           range = BYTES_LENGTH_RANGE;
-        else if (e.method === "get" && e.invalidNaN !== true && e.receiver.type.kind === "bytes") {
+        else if (
+          e.method === "get" &&
+          (e.invalidNaN !== true || inBounds?.has(e)) &&
+          e.receiver.type.kind === "bytes"
+        ) {
           const elem = e.receiver.type.elem;
           if (elem === "u8" || elem === "u8c") range = { min: 0, max: 255 };
           else if (elem === "i8") range = { min: -128, max: 127 };

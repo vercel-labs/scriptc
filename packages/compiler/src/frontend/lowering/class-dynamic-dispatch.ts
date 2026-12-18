@@ -1,11 +1,19 @@
 import { primitiveConstructorOr } from "./lower-exprs.js";
-import { TO_STRING_TAG_FIELD, wellKnownSymbolOfField } from "./symbol-fields.js";
+import {
+  TO_STRING_TAG_FIELD,
+  registeredSymbolDescriptionOf,
+  symbolIdentityValue,
+  type ClassSymbolIdentity,
+  wellKnownSymbolOfField,
+} from "./symbol-fields.js";
 import { InternalCompilerError } from "../../errors.js";
 import { dynUndefinedExpr, helperLoc, nodeThrowExpr, numLit, varRef } from "../../ir/build.js";
 import { classKeyHash, classValueSlot, classValueSlotBits } from "../../ir/class-key-index.js";
 import { classCaseBranches, isClassCaseDispatch } from "../../ir/class-case.js";
 import { constructedDynValue } from "./constructor-returns.js";
 import { descendantClasses } from "./class-descendants.js";
+import { classConstructHelper, classMethodsBuilder } from "./lower-node-island.js";
+import { classDeclaresHasInstanceHook } from "./lower-classes.js";
 import { eventTargetApiMembers, eventTargetInheritedMember } from "./lower-event-target.js";
 import {
   DATE_PROTOTYPE_METHOD_NAMES,
@@ -104,7 +112,7 @@ import {
   refreshClassMethodValueSelections,
 } from "./class-method-values.js";
 import { classStaticData } from "./class-static-data.js";
-import { isJsSourceFile } from "../program.js";
+import { isJsSourceFile, locOf } from "../program.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import * as ts from "../ts7/adapter.js";
 import { SYMBOL_T, type IrLibFn } from "../../ir/ir.js";
@@ -128,6 +136,15 @@ import {
   reduceSignalSetup,
 } from "./lower-stream.js";
 import { deletedPropertyNames, fixedFieldFamily } from "./js-class-fields.js";
+
+/** A receiver for a `%dyn.class.property` helper, whose parameter is DYN. A
+ * process stream's fd scalar boxes to the stream object Node hands the
+ * dynamic operation; every other value already has the representation the
+ * helper takes, and boxing it would mark class instances and records as
+ * crossing into untyped code. */
+function dynamicReceiver(value: IrExpr, loc: SrcLoc): IrExpr {
+  return value.type.kind === "procStream" ? { kind: "dynFrom", value, type: DYN, loc } : value;
+}
 
 /** The receiver local of a call rewritten for a getter-only name. */
 const GETTER_RECEIVER = "%dispatch.getter.receiver.";
@@ -174,6 +191,15 @@ function streamRooted(info: ClassInfo): boolean {
   }
   return false;
 }
+/** The five instance hooks Node's stream machinery reads as ordinary own
+ * properties when it calls them. */
+const STREAM_HOOK_NAMES: ReadonlySet<string> = new Set([
+  "_flush",
+  "_final",
+  "_transform",
+  "_write",
+  "_writev",
+]);
 const STREAM_BOOL_PROPERTIES = new Set([
   "readable",
   "readableEnded",
@@ -214,6 +240,35 @@ const streamClassHasProperty = (sides: "r" | "w" | "rw", name: string): boolean 
         : name.startsWith("writable")
           ? sides !== "r"
           : true;
+
+/** SCRIPTC_CHECK_VIEW_ACCESSORS=1 checks every checked-view accessor table the
+ * pass installs: the class is boxed, each entry is a `get:` member with a
+ * distinct name, and its helper is rooted. The tables are ignored by programs
+ * today; the check keeps a later pruning pass from mistaking a malformed table
+ * for a reachable one. */
+const CHECK_VIEW_ACCESSORS = process.env["SCRIPTC_CHECK_VIEW_ACCESSORS"] === "1";
+
+export function checkViewAccessorTable(
+  className: string,
+  boxed: boolean,
+  entries: readonly { member: string; helper: string }[],
+  helperExists: (name: string) => boolean,
+): void {
+  if (!boxed)
+    throw new InternalCompilerError(`checked-view accessors for unboxed class ${className}`);
+  const seen = new Set<string>();
+  for (const { member, helper } of entries) {
+    if (!member.startsWith("get:"))
+      throw new InternalCompilerError(
+        `checked-view accessor ${className}.${member} is not a getter`,
+      );
+    if (seen.has(member))
+      throw new InternalCompilerError(`duplicate checked-view accessor ${className}.${member}`);
+    seen.add(member);
+    if (!helperExists(helper))
+      throw new InternalCompilerError(`checked-view accessor ${helper} is not a lifted function`);
+  }
+}
 
 /** `(instance) => string`, the string a class's inherited
  * Symbol.toStringTag getter answers, which the runtime reads for
@@ -335,15 +390,15 @@ function symbolMemberKey(
   if (info.symbolFields !== undefined) {
     for (const [symbol, member] of info.symbolFields) {
       if (member !== name) continue;
-      const global = lowerer.globalsBySymbol.get(symbol);
-      if (global) return lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN);
+      const value = symbolIdentityValue(lowerer, symbol, loc);
+      if (value) return lowerer.coerceToExpected(value, DYN);
     }
   }
   if (info.symbolMethods !== undefined) {
     for (const [symbol, member] of info.symbolMethods) {
       if (member !== name) continue;
-      const global = lowerer.globalsBySymbol.get(symbol);
-      if (global) return lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN);
+      const value = symbolIdentityValue(lowerer, symbol, loc);
+      if (value) return lowerer.coerceToExpected(value, DYN);
     }
   }
   return null;
@@ -3239,6 +3294,70 @@ export class ClassDynamicDispatch {
     }
     return changed;
   }
+  /** Whether a class value boxed into the checked-dynamic tree was
+   * registered with the Node island runtime (method table + constructor
+   * helper), once per class. */
+  private readonly islandRegistered = new Set<string>();
+
+  /** Registers every class value the program boxes with the Node island
+   * runtime (nodeIsland.classMethodsOf): island code that receives the class
+   * value constructs it through the registered constructor helper, and its
+   * instances answer the class's methods (NI-6). Programs without islands
+   * keep their IR. */
+  private installIslandClassRegistration(
+    lowerer: Lowerer,
+    functions: readonly IrFunction[],
+  ): boolean {
+    if (!lowerer.hasNodeIslands() || this.boxedConstructors.size === 0) return false;
+    let changed = false;
+    for (const name of this.boxedConstructors) {
+      if (this.islandRegistered.has(name)) continue;
+      const info = lowerer.classes.get(name);
+      if (!info || !info.decl || info.def.runtime || info.generic || info.localClass) continue;
+      // A class EXPRESSION registers like a declaration: `const A = class {
+      // ... }` (the form bundlers write for a class) boxes the expression's
+      // class value, and the helper names it through the class's IR name. An
+      // anonymous expression has no name node, so the class itself is the
+      // blame for a refused member table.
+      const blame: ts.Node = info.decl.name ?? info.decl;
+      /* An island representative gets the bridge's own Symbol.hasInstance,
+       * so a hook the class (or an ancestor) defines would be silently
+       * replaced and island `instanceof` would answer by the class
+       * hierarchy where the hook would deny, or where it would throw.
+       * Refuse the crossing by name rather than swap the hook. */
+      if (classDeclaresHasInstanceHook(info))
+        lowerer.noLowering(
+          "a class with a Symbol.hasInstance hook that crosses into a Node island",
+          info.decl,
+          "island instanceof answers by the class hierarchy alone, so the hook would be silently replaced",
+        );
+      const loc = locOf(info.decl);
+      let builder: IrExpr | null = null;
+      let ctor: IrExpr | null = null;
+      try {
+        builder = classMethodsBuilder(lowerer, info.decl, blame, loc);
+        ctor = classConstructHelper(lowerer, info.decl, loc);
+      } catch (error) {
+        if (!(error instanceof PoisonError)) throw error;
+        continue;
+      }
+      if (ctor === null) continue;
+      if (
+        !insertIslandClassRegistration(
+          lowerer,
+          info,
+          functions,
+          builder ?? dynUndefinedExpr(loc),
+          ctor,
+        )
+      )
+        continue;
+      this.islandRegistered.add(name);
+      changed = true;
+    }
+    return changed;
+  }
+
   private readonly boxedConstructors = new Set<string>();
   /** Every class a boxed value was statically typed as, runtime error
    * classes included: the value's capsule can be any of its subclasses. */
@@ -3295,9 +3414,12 @@ export class ClassDynamicDispatch {
     helper: IrFunction;
     initialize: Extract<IrStmt, { kind: "fieldSet" }>;
     orEmpty?: boolean;
+    /** An absent bag answers the prototype it would be created from. */
+    lookup?: boolean;
   }[] = [];
-  /** Read-only bags of exactly one class (exactPropertyBag), by class and
-   * whether an absent bag reads as a fresh empty object. */
+  /** Read-only bags of exactly one class (exactPropertyBag), by class,
+   * whether an absent bag reads as a fresh empty object, and whether it
+   * reads as its prototype (lookup). */
   private readonly exactPropertyBags = new Map<string, IrFunction>();
   private readonly generated = new Set<IrFunction>();
   /** Protocol dispatch helpers and callee reads whose receivers normalize. */
@@ -3415,6 +3537,7 @@ export class ClassDynamicDispatch {
     sortAdded(lowerer, this.boxed, boxedBefore);
     sortAdded(lowerer, this.boxedConstructors, boxedConstructorsBefore);
     changed = this.installStaticTables(lowerer, functions) || changed;
+    changed = this.installIslandClassRegistration(lowerer, functions) || changed;
     changed = this.branchComputedStaticWrites(lowerer) || changed;
     changed = this.branchStaticDescriptorWrites(lowerer) || changed;
     changed = this.syncStaticTableWrites(lowerer, functions) || changed;
@@ -3490,8 +3613,13 @@ export class ClassDynamicDispatch {
       if (info.symbolFields && info.def.symbolFields === undefined) {
         info.def.symbolFields = [...info.symbolFields].flatMap(
           ([symbol, field]): NonNullable<IrClassDef["symbolFields"]> => {
-            const global = lowerer.globalsBySymbol.get(symbol);
-            if (global?.type.kind === "symbol") return [{ field, globalId: global.id }];
+            if (typeof symbol !== "string") {
+              const global = lowerer.globalsBySymbol.get(symbol);
+              if (global?.type.kind === "symbol") return [{ field, globalId: global.id }];
+            } else {
+              const registry = registeredSymbolDescriptionOf(symbol);
+              if (registry !== null) return [{ field, registry }];
+            }
             const wellKnown = wellKnownSymbolOfField(field);
             return wellKnown === null ? [] : [{ field, wellKnown }];
           },
@@ -3521,6 +3649,13 @@ export class ClassDynamicDispatch {
           changed = true;
         }
         if (entries.length > 0) current.def.viewAccessors = entries;
+        if (CHECK_VIEW_ACCESSORS)
+          checkViewAccessorTable(
+            current.def.name,
+            this.boxed.has(className),
+            entries,
+            (name) => lowerer.liftedFnNamed(name) !== undefined,
+          );
       }
       if (this.prototypeHelper && !this.prototypeClasses.has(className)) {
         this.prototypeClasses.add(className);
@@ -3864,16 +3999,23 @@ export class ClassDynamicDispatch {
           }
         }
       }
+      let root = info;
+      while (root.base && !root.base.def.runtime) root = root.base;
+      const track = (current: ClassInfo): void => {
+        current.def.tracksOwnFields = true;
+        current.subclasses.forEach(track);
+      };
+      // A statically typed read of one of the family's fields consults the
+      // bag (Lowerer.ownFieldBagReadable): the bag must record field
+      // presence whatever class this plan names, or the read would answer
+      // the prototype for a field that is still there. Asked before the
+      // bagClasses early return, since the read may lower in a later round.
+      if (!root.def.runtime && !root.base?.def.runtime && lowerer.ownFieldBagFamilies.has(root))
+        track(root);
       if (this.bagClasses.has(plan.key)) continue;
       this.bagClasses.add(plan.key);
       this.ensurePropertyBag(info);
       if (info.decl && isJsSourceFile(ts.getSourceFileOfNode(info.decl))) {
-        let root = info;
-        while (root.base && !root.base.def.runtime) root = root.base;
-        const track = (current: ClassInfo): void => {
-          current.def.tracksOwnFields = true;
-          current.subclasses.forEach(track);
-        };
         // Runtime-owned roots keep their dedicated property contracts. A
         // family whose fields all exist from construction and are never
         // deleted keeps a fixed layout, as TypeScript classes do.
@@ -5032,7 +5174,10 @@ export class ClassDynamicDispatch {
             args: reflect
               ? (reflectRead ?? reflectWrite)!.args
               : computedRead
-                ? [computedRead.value, indexKey ? indexKey.operand : computedRead.key]
+                ? [
+                    dynamicReceiver(computedRead.value, expr.loc),
+                    indexKey ? indexKey.operand : computedRead.key,
+                  ]
                 : (computedWrite ?? computedProbe)!.args,
             type: dispatch.fn.returnType,
             loc: expr.loc,
@@ -5235,15 +5380,15 @@ export class ClassDynamicDispatch {
             lowerer.liftedFns.push(helper);
             changed = true;
           }
-          // The helper's parameters are the dynamic ABI: a typed receiver
-          // or value (a narrowed use, a primitive argument) converts here,
-          // so a typed argument never reaches the dynamic helper as-is.
-          const dynArg = (arg: IrExpr): IrExpr =>
-            arg.type.kind === "dyn" ? arg : lowerer.coerceToExpected(arg, DYN);
           return {
             kind: "call",
             callee: dispatch.fn.name,
-            args: read ? [dynArg(read.value)] : [dynArg(write!.args[0]!), dynArg(write!.args[2]!)],
+            // The helper's parameters are DYN: a process stream's fd scalar
+            // boxes to the stream object the dynamic operation reads, as the
+            // computed path's receiver does.
+            args: read
+              ? [dynamicReceiver(read.value, expr.loc)]
+              : [dynamicReceiver(write!.args[0]!, expr.loc), write!.args[2]!],
             type: dispatch.fn.returnType,
             loc: expr.loc,
           };
@@ -5624,7 +5769,9 @@ export class ClassDynamicDispatch {
             loc,
             receiver,
           );
-          const bag = this.branchPropertyBag(lowerer, info, receiver, true, loc);
+          // Only looked up by name through the chain: an instance without
+          // own properties reads its prototype, with no object per call.
+          const bag = this.branchPropertyBag(lowerer, info, receiver, true, loc, true);
           const methodKey: IrExpr = {
             kind: "strLit",
             value: dispatch.source.method,
@@ -5646,6 +5793,14 @@ export class ClassDynamicDispatch {
           const prototype = prototypeMethod
             ? classPrototypeData(lowerer, info, loc, receiver)
             : null;
+          // The bag may be the class's shared prototype itself (lookup), and
+          // the prototype data always is: an accessor found under the name
+          // must run with the instance as `this`, as `o[name]` does, never
+          // with the shared object, where a memoizing getter would cache its
+          // value for every instance.
+          const methodTable: IrExpr = prototype
+            ? { kind: "ternary", cond: bagHas, then: bag, else_: prototype, type: DYN, loc }
+            : bag;
           dispatch.callback.body.unshift({
             kind: "if",
             cond: condition,
@@ -5661,18 +5816,9 @@ export class ClassDynamicDispatch {
                       {
                         key: { kind: "strLit", value: "value", type: STRING, loc },
                         value: {
-                          kind: "dynKeyGet",
-                          value: prototype
-                            ? {
-                                kind: "ternary",
-                                cond: bagHas,
-                                then: bag,
-                                else_: prototype,
-                                type: DYN,
-                                loc,
-                              }
-                            : bag,
-                          key: methodKey,
+                          kind: "libCall",
+                          fn: "dyn.bagGet",
+                          args: [methodTable, methodKey, lowerer.coerceToExpected(receiver, DYN)],
                           type: DYN,
                           loc,
                         },
@@ -6129,6 +6275,74 @@ export class ClassDynamicDispatch {
         }
         const memberBody = (name: string): IrStmt[] => {
           if (
+            streamRooted(info) &&
+            STREAM_HOOK_NAMES.has(name) &&
+            !dispatch.write &&
+            !dispatch.reflect &&
+            !info.fields.has(name) &&
+            lowerer.findMethodOn(info, `get:${name}`) === null
+          ) {
+            // Node reads the five hooks from the instance's own property;
+            // answer from the stream state rather than the class-view copy.
+            const hasOwn: IrExpr = {
+              kind: "libCall",
+              fn: "stream.hookHas",
+              args: [receiver, { kind: "strLit", value: name, type: STRING, loc }],
+              type: BOOL,
+              loc,
+            };
+            if (dispatch.probe === "own") return [{ kind: "return", value: hasOwn, loc }];
+            if (dispatch.probe === "enumerable")
+              // The descriptor's enumerable flag the define or assignment
+              // gave the own hook, not merely the hook's presence.
+              return [
+                {
+                  kind: "return",
+                  value: {
+                    kind: "libCall",
+                    fn: "stream.hookEnumerable",
+                    args: [receiver, { kind: "strLit", value: name, type: STRING, loc }],
+                    type: BOOL,
+                    loc,
+                  },
+                  loc,
+                },
+              ];
+            if (dispatch.probe === "in") {
+              if (findMethodOn(lowerer, info, name) !== null)
+                return [
+                  {
+                    kind: "return",
+                    value: { kind: "boolLit", value: true, type: BOOL, loc },
+                    loc,
+                  },
+                ];
+              return [{ kind: "return", value: hasOwn, loc }];
+            }
+            const method = findMethodOn(lowerer, info, name);
+            const methodValue =
+              method !== null && info.decl !== null
+                ? classMethodValue(lowerer, info.decl, info, name, loc)
+                : null;
+            return [
+              {
+                kind: "return",
+                value: {
+                  kind: "libCall",
+                  fn: "stream.hookGetOr",
+                  args: [
+                    receiver,
+                    { kind: "strLit", value: name, type: STRING, loc },
+                    lowerer.coerceToExpected(methodValue ?? dynUndefinedExpr(loc), DYN),
+                  ],
+                  type: DYN,
+                  loc,
+                },
+                loc,
+              },
+            ];
+          }
+          if (
             dispatch.probe &&
             (name === "message" || name === "name") &&
             lowerer.isSubclassOf(info.def.name, "%Error") &&
@@ -6251,13 +6465,13 @@ export class ClassDynamicDispatch {
         };
         if (dispatch.dynamicKey) {
           const symbols = new Map<string, IrExpr>();
-          const symbolEntries: [ts.Symbol, string][] = [];
+          const symbolEntries: [ClassSymbolIdentity, string][] = [];
           if (info.symbolFields)
             for (const [symbol, name] of info.symbolFields) symbolEntries.push([symbol, name]);
           if (info.symbolMethods)
             for (const [symbol, name] of info.symbolMethods) symbolEntries.push([symbol, name]);
           for (const [symbol, name] of symbolEntries) {
-            const declaration = symbol.valueDeclaration;
+            const declaration = typeof symbol === "string" ? undefined : symbol.valueDeclaration;
             // Module-scope consts and CommonJS key-table properties
             // (classSymbolKeyOfSymbol) both hold their key in a global.
             if (
@@ -6265,12 +6479,21 @@ export class ClassDynamicDispatch {
               ((ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)) ||
                 ts.isPropertyAssignment(declaration))
             ) {
-              const global = lowerer.globalsBySymbol.get(symbol);
-              if (global)
+              const symbolValue =
+                typeof symbol === "string" ? null : lowerer.globalsBySymbol.get(symbol);
+              if (symbolValue)
                 symbols.set(
                   name,
-                  lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN),
+                  lowerer.coerceToExpected(varRef(symbolValue.id, symbolValue.type, loc), DYN),
                 );
+            } else if (typeof symbol === "string") {
+              // A registered identity (`registered:<name>`) has no binding;
+              // its runtime key is the registry entry, which
+              // symbolIdentityValue spells. Without this branch a dynamic
+              // symbol key fell to the property bag and a native symbol field
+              // read as undefined.
+              const registry = symbolIdentityValue(lowerer, symbol, loc);
+              if (registry) symbols.set(name, lowerer.coerceToExpected(registry, DYN));
             } else if (wellKnownSymbolOfField(name) !== null) {
               // A field keyed by a well-known symbol (Symbol.toStringTag).
               symbols.set(name, {
@@ -6519,6 +6742,10 @@ export class ClassDynamicDispatch {
             for (const name of DATE_PROTOTYPE_METHOD_NAMES)
               if (dateInheritedMember(lowerer, info, name)) names.add(name);
         }
+        // The five hook names answer from the stream state on a
+        // stream-rooted class, so their branches must exist even when the
+        // class declares no method of that name.
+        if (streamRooted(info)) for (const hook of STREAM_HOOK_NAMES) names.add(hook);
         const delegateTo = (table: string): IrStmt[] => {
           const call: IrExpr = {
             kind: "call",
@@ -7788,15 +8015,20 @@ export class ClassDynamicDispatch {
   /** The read-only bag a class branch reads for its receiver: the
    * receiver's own field when the branch selected the receiver's exact
    * class, otherwise the dispatch over every class (readPropertyBag, or
-   * readPropertyBagOrEmpty with `orEmpty`). */
+   * readPropertyBagOrEmpty with `orEmpty`). With `lookup`, a site that only
+   * looks a string key up through the prototype chain (`dyn.hasKey`, then a
+   * read of the key) reads an absent bag's prototype itself instead of a
+   * fresh object created from it: `Object.create(p)` holds no key of its own,
+   * so both answer the same, without an object allocated per read. */
   private branchPropertyBag(
     lowerer: Lowerer,
     info: ClassInfo,
     receiver: IrExpr,
     orEmpty: boolean,
     loc: SrcLoc,
+    lookup = false,
   ): IrExpr {
-    const helper = this.exactPropertyBag(lowerer, info, receiver, orEmpty, loc);
+    const helper = this.exactPropertyBag(lowerer, info, receiver, orEmpty, loc, lookup);
     if (helper) return { kind: "call", callee: helper.name, args: [receiver], type: DYN, loc };
     return orEmpty
       ? this.readPropertyBagOrEmpty(lowerer, lowerer.coerceToExpected(receiver, DYN), loc)
@@ -7812,13 +8044,15 @@ export class ClassDynamicDispatch {
    * itself. Null
    * when `receiver` is not typed as `info`, when a runtime or builtin class
    * in the family keeps its own property contract, or before the class has
-   * a bag. */
+   * a bag. With `lookup`, the helper (`%class.branchPropertiesLookup[OrEmpty]:<class>`)
+   * answers an absent bag's prototype in place of the bag (branchPropertyBag). */
   private exactPropertyBag(
     lowerer: Lowerer,
     info: ClassInfo,
     receiver: IrExpr,
     orEmpty: boolean,
     loc: SrcLoc,
+    lookup = false,
   ): IrFunction | null {
     const type = receiver.type;
     if (type.kind !== "object" || type.className !== info.def.name) return null;
@@ -7830,7 +8064,7 @@ export class ClassDynamicDispatch {
         current.builtinError
       )
         return null;
-    const key = `${type.className}:${orEmpty}`;
+    const key = `${type.className}:${orEmpty}${lookup ? ":lookup" : ""}`;
     const existing = this.exactPropertyBags.get(key);
     if (existing) return existing;
     const initializers = this.bagInitializers.get(type.className);
@@ -7851,7 +8085,7 @@ export class ClassDynamicDispatch {
       loc,
     };
     const helper: IrFunction = {
-      name: `%class.branchProperties${orEmpty ? "OrEmpty" : ""}:${type.className}`,
+      name: `%class.branchProperties${lookup ? "Lookup" : ""}${orEmpty ? "OrEmpty" : ""}:${type.className}`,
       params: [{ localId: "p.0", name: "value", type }],
       returnType: DYN,
       locals: [{ id: "p.0", name: "value", type, mutable: false }],
@@ -7871,7 +8105,7 @@ export class ClassDynamicDispatch {
     // finalize then turns the lazy store into the read's result.
     initializers.push(initialize);
     this.exactPropertyBags.set(key, helper);
-    this.readPropertyBags.push({ helper, initialize, orEmpty });
+    this.readPropertyBags.push({ helper, initialize, orEmpty, lookup });
     this.generated.add(helper);
     lowerer.liftedFns.push(helper);
     return helper;
@@ -7980,11 +8214,21 @@ export class ClassDynamicDispatch {
     // Each table serves every site that reaches it.
     if (lowerer) for (const fn of this.generated) lowerer.shareHelper(fn);
     if (lowerer) this.recordBagInitializers(lowerer);
-    for (const { helper, initialize, orEmpty } of this.readPropertyBags) {
+    for (const { helper, initialize, orEmpty, lookup } of this.readPropertyBags) {
       const absent = helper.body[0];
-      if (isEmptyBag(initialize.value) && !orEmpty) helper.body.shift();
+      const value = initialize.value;
+      // A lookup reads the prototype a prototype-backed bag would be created
+      // from (`dyn.objCreate(prototype)`), not a fresh object per read.
+      const prototype =
+        lookup &&
+        value.kind === "libCall" &&
+        value.fn === "dyn.objCreate" &&
+        value.args.length === 1
+          ? value.args[0]!
+          : null;
+      if (isEmptyBag(value) && !orEmpty) helper.body.shift();
       else if (absent?.kind === "if")
-        absent.then = [{ kind: "return", value: initialize.value, loc: initialize.loc }];
+        absent.then = [{ kind: "return", value: prototype ?? value, loc: initialize.loc }];
     }
     // The untyped read-only accessor selects the receiver's class as the
     // complete property-bag dispatch does, without its lazy stores.
@@ -9379,8 +9623,18 @@ export class ClassDynamicDispatch {
             const prototypeMethod =
               info.extendsArray === undefined &&
               observedPrototypeMethod(lowerer, info, name, loc, receiver);
-            // Selecting the method must not give the object own storage.
-            const bag = this.branchPropertyBag(lowerer, info, receiver, false, loc);
+            // Selecting the method must not give the object own storage. A
+            // string key is looked up through the chain (dyn.hasKey, then a
+            // read with the instance as receiver), so an instance without
+            // own properties reads its prototype instead of a fresh bag.
+            const bag = this.branchPropertyBag(
+              lowerer,
+              info,
+              receiver,
+              false,
+              loc,
+              info.extendsArray === undefined && !symbol,
+            );
             const key: IrExpr = symbol ?? { kind: "strLit", value: name, type: STRING, loc };
             body.push({
               kind: "if",
@@ -9618,7 +9872,54 @@ export class ClassDynamicDispatch {
         type: DYN,
         loc,
       };
-      return [
+      const statements: IrStmt[] = [];
+      if (streamRooted(info)) {
+        /* A stream-rooted class instance's own underscore hook is what
+         * Node's machinery reads when it calls the hook: define the value
+         * on the stream's hook state (and the class view its reads use),
+         * exactly as an own property. A non-function value shadows a
+         * prototype hook without being called, and a later delete restores
+         * the prototype. */
+        const hookNames = STREAM_HOOK_NAMES;
+        if (hookNames.has(name)) {
+          const descriptor: IrExpr = {
+            kind: "dynObjLit",
+            type: DYN,
+            loc,
+            fields: [
+              {
+                key: { kind: "strLit", value: "value", type: STRING, loc },
+                value: varRef("p.1", DYN, loc),
+              },
+              ...["writable", "enumerable", "configurable"].map((flag) => ({
+                key: { kind: "strLit" as const, value: flag, type: STRING, loc },
+                value: {
+                  kind: "dynFrom" as const,
+                  value: { kind: "boolLit" as const, value: true, type: BOOL, loc },
+                  type: DYN,
+                  loc,
+                },
+              })),
+            ],
+          };
+          statements.push({
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "dyn.defineProperty",
+              args: [
+                lowerer.coerceToExpected(receiver, DYN),
+                lowerer.coerceToExpected({ kind: "strLit", value: name, type: STRING, loc }, DYN),
+                descriptor,
+              ],
+              type: DYN,
+              loc,
+            },
+            loc,
+          });
+        }
+      }
+      statements.push(
         {
           kind: "exprStmt",
           expr: {
@@ -9636,7 +9937,8 @@ export class ClassDynamicDispatch {
           loc,
         },
         { kind: "return", value: null, loc },
-      ];
+      );
+      return statements;
     }
     if (!field && !accessor)
       return [
@@ -10330,4 +10632,111 @@ function isAsyncGenerator(decl: GenericFnInfo["decl"]): boolean {
     decl.asteriskToken !== undefined &&
     decl.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true
   );
+}
+
+/** Inserts the class's registration with the Node island runtime after its
+ * class statement in the module's %init (the class value exists there):
+ * `nodeIsland.classMethodsOf(value, builder, ctor)`, whose result is
+ * discarded — the call is the island's record of how to construct the class
+ * and answer its method tables. */
+function insertIslandClassRegistration(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  functions: readonly IrFunction[],
+  builder: IrExpr,
+  ctor: IrExpr,
+): boolean {
+  const decl = info.decl;
+  if (!decl) return false;
+  const sf = ts.getSourceFileOfNode(decl);
+  const initName = lowerer.initNameOf.get(sf);
+  if (initName === undefined) return false;
+  const init = functions.find((candidate) => candidate.name === initName);
+  if (!init) return false;
+  const loc = locOf(decl);
+  const call: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "nodeIsland.classMethodsOf",
+      args: [lowerer.coerceToExpected(classValueRef(lowerer, info, decl), DYN), builder, ctor],
+      type: DYN,
+      loc,
+    },
+    loc,
+  };
+  // The class's own statement sits in the statement list the module body was
+  // wrapped in (a CommonJS module's %init runs its body in a tryCatch that
+  // records a failed evaluation), so the registration goes right after the
+  // statement that holds the class: an island call later in the same body
+  // then constructs the class. The search stays in that list and never
+  // descends into a statement's own blocks: a user `try`/`catch` before the
+  // class would otherwise take the registration into its branch, where
+  // normal execution never runs it.
+  const anchor = classStatementAnchor(decl);
+  const body = moduleBodyOf(init.body);
+  body.splice(registrationIndexAfter(body, sf.fileName, anchor), 0, call);
+  return true;
+}
+
+/** The statement list the module's own statements run in: the body of the
+ * bookkeeping tryCatch that wraps a CommonJS module's %init (it records a
+ * failed evaluation around the module's statements), or %init's body itself.
+ * The class's own declaration-time statement can sit AFTER that wrapper in
+ * %init; the registration belongs where the module's statements run. */
+function moduleBodyOf(body: readonly IrStmt[]): IrStmt[] {
+  for (const statement of body) {
+    if (statement.kind !== "tryCatch") continue;
+    const first = statement.tryBody[0];
+    if (first !== undefined && moduleEnterStatement(first)) return statement.tryBody;
+  }
+  return body as IrStmt[];
+}
+
+/** Whether `statement` is the bookkeeping's `module.enter` call. */
+function moduleEnterStatement(statement: IrStmt): boolean {
+  return (
+    statement.kind === "exprStmt" &&
+    statement.expr.kind === "libCall" &&
+    statement.expr.fn === "module.enter"
+  );
+}
+
+/** The statement that declares the class value: the class declaration
+ * itself, or the statement a class expression initializes
+ * (`const A = class { ... };`). */
+function classStatementAnchor(decl: ts.ClassLikeDeclaration): ts.Node {
+  if (!ts.isClassExpression(decl)) return decl;
+  let anchor: ts.Node = decl;
+  while (
+    anchor.parent !== undefined &&
+    !ts.isSourceFile(anchor.parent) &&
+    !ts.isBlock(anchor.parent) &&
+    !ts.isModuleBlock(anchor.parent)
+  )
+    anchor = anchor.parent;
+  return anchor;
+}
+
+/** Where the registration goes in the module body's statement list: right
+ * after the statement that holds the class, else just before the first
+ * module statement that follows it (a statement the module lowering
+ * synthesised with a zero-width location does not count), else at the end. */
+function registrationIndexAfter(body: readonly IrStmt[], file: string, anchor: ts.Node): number {
+  const start = ts.tokenStartOfNode(anchor);
+  const end = anchor.end;
+  let containing = -1;
+  let firstAfter = -1;
+  for (let i = 0; i < body.length; i++) {
+    const statement = body[i]!;
+    if (statement.loc.file !== file) continue;
+    if (statement.loc.start <= start && start < statement.loc.end) {
+      containing = i;
+      continue;
+    }
+    if (firstAfter < 0 && statement.loc.start >= end) firstAfter = i;
+  }
+  if (containing >= 0) return containing + 1;
+  if (firstAfter >= 0) return firstAfter;
+  return body.length;
 }

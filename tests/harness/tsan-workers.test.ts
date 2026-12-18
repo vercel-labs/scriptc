@@ -49,9 +49,13 @@ test("a program that asks for speed compiles at --optimization=speed", () => {
 test("ICU programs are skipped only where the runtime packs have no ICU", () => {
   expect(requiresIcu("// @requires-icu\n")).toBe(true);
   expect(requiresIcu("// @requires-icu-something\n")).toBe(false);
+  // Linux x64 and the macOS packs build the pinned ICU into the pack, so a
+  // macOS host of any release runs them.
   expect(icuAvailable("linux", "x64")).toBe(true);
-  expect(icuAvailable("darwin", "arm64")).toBe(false);
+  expect(icuAvailable("darwin", "arm64")).toBe(true);
+  expect(icuAvailable("darwin", "x64")).toBe(true);
   expect(icuAvailable("linux", "arm64")).toBe(false);
+  expect(icuAvailable("win32", "x64")).toBe(false);
 });
 
 test("the shim swaps the sanitizer and instruments the program's IR", () => {

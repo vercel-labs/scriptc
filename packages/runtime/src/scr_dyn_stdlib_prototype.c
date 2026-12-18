@@ -32,6 +32,8 @@
 #include <stdio.h>
 #include <string.h>
 
+static void dyn_stdlib_define(ScrDyn *target, ScrStr *name, ScrDyn *value);
+
 /* Date.prototype's interface: every method the standard defines, plus the two
  * Annex B ones (getYear, setYear), whose presence the existence tests assert.
  * Each member carries the ECMAScript `length` of the function it holds —
@@ -81,6 +83,8 @@ static void dyn_stdlib_prototype_cleanup(void) {
   dyn_stdlib_prototype_array_buffer = NULL;
 }
 
+
+
 /* Defines `value` (borrowed) on `target` as a non-enumerable, writable,
  * configurable data property named `name` — the shape every built-in
  * prototype method has. The descriptor is a plain object, and an omitted
@@ -120,8 +124,18 @@ static void dyn_stdlib_define_length(ScrDyn *method, size_t length) {
   scr_dyn_release(descriptor);
 }
 
+/* Date.prototype, with its constructor link defined first because that is
+ * where Node's own-key order reports it. */
 static ScrDyn *dyn_stdlib_prototype_build_date(const ScrStr *name) {
   ScrDyn *prototype = scr_dyn_new_obj(); /* an ordinary object: Object.prototype behind it */
+  ScrDyn *ctor = scr_dyn_global_constructor(name);
+  if (ctor) {
+    ScrStr *constructor = scr_str_new("constructor", sizeof "constructor" - 1);
+    dyn_stdlib_define(prototype, constructor, ctor);
+    scr_str_release(constructor);
+    scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(prototype));
+    scr_dyn_release(ctor);
+  }
   for (size_t i = 0; i < sizeof dyn_date_prototype_members / sizeof dyn_date_prototype_members[0]; i++) {
     const DynDatePrototypeMember *member = &dyn_date_prototype_members[i];
     const char *method_name = member->method ? member->method : member->property;
@@ -133,16 +147,6 @@ static ScrDyn *dyn_stdlib_prototype_build_date(const ScrStr *name) {
     dyn_stdlib_define_length(value, member->length);
     scr_dyn_release(value);
     scr_str_release(method);
-  }
-  /* Date.prototype.constructor, and the constructor's own `prototype`, are
-   * this same object, so both directions of the link agree. */
-  ScrDyn *ctor = scr_dyn_global_constructor(name);
-  if (ctor) {
-    ScrStr *constructor = scr_str_new("constructor", sizeof "constructor" - 1);
-    dyn_stdlib_define(prototype, constructor, ctor);
-    scr_str_release(constructor);
-    scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(prototype));
-    scr_dyn_release(ctor);
   }
   return prototype;
 }
@@ -289,6 +293,23 @@ ScrDyn *scr_dyn_stdlib_prototype(const ScrStr *name) {
       scr_atexit(dyn_stdlib_prototype_cleanup);
     }
     return scr_dyn_retain(dyn_stdlib_prototype_array_buffer);
+  }
+  /* The error classes' prototype objects live in the core so the
+   * checked-dynamic prototype edge can answer a subclass instance before the
+   * program reads the prototype object. */
+  if (strcmp(name->data, "Error") == 0) return scr_dyn_error_prototype();
+  {
+    static const struct { const char *name; int kind; } errors[] = {
+        {"TypeError", SCR_ERR_TYPE},
+        {"RangeError", SCR_ERR_RANGE},
+        {"SyntaxError", SCR_ERR_SYNTAX},
+        {"ReferenceError", SCR_ERR_REFERENCE},
+        {"EvalError", SCR_ERR_EVAL},
+        {"URIError", SCR_ERR_URI},
+    };
+    for (size_t i = 0; i < sizeof errors / sizeof errors[0]; i++)
+      if (strcmp(name->data, errors[i].name) == 0)
+        return scr_dyn_error_prototype_for_kind(errors[i].kind);
   }
   static const char message[] = "scriptc: unknown standard library prototype\n";
   scr_trap(message);

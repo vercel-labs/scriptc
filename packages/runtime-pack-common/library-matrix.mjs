@@ -51,6 +51,25 @@ export function withLibraryRuntimeFlavors(matrix) {
     // the installer, so the library flavors carry the unit the executable
     // flavors compile.
     "scr_global_host_absent.c",
+    // The adoption unit: a library whose program checks a dynamic value's
+    // type calls scr_decl_adopt, and the archive must carry it or the
+    // embedder's link fails. The executable flavors compile it the same way.
+    "scr_decl_adopt.c",
+    // The prototype read of a class test's walk: an instanceof on an untyped
+    // value calls scr_dyn_class_test_prototype, so the library flavors carry
+    // the same optional unit the executable flavors compile.
+    "scr_dyn_class_test.c",
+    // Native util parsing and comparison: a library whose program calls
+    // util.isDeepStrictEqual names scr_util_is_deep_strict_equal from
+    // scr_util_compare.c (with the parseArgs unit scr_util.c), so the library
+    // flavors carry the units the executable flavors compile.
+    "scr_util.c",
+    "scr_util_compare.c",
+    // A JavaScript source's Object(primitive) builds through
+    // scr_js_wrapper.c, so the library flavors carry the wrapper unit the
+    // executable flavors compile.
+    "scr_js_wrapper.c",
+    "scr_process_features.c",
   ]);
   const libraryUnits = [
     ...matrix.runtime_units.filter(

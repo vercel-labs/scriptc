@@ -36,7 +36,7 @@ export type IntlFormatter = "NumberFormat" | "DateTimeFormat" | "ListFormat";
 export const INTL_DEFAULT_LOCALE = "\u0001scriptc-default-locale";
 
 export const INTL_FORMATTER_HINT =
-  "what compiles: new Intl.NumberFormat(locale, options), new Intl.DateTimeFormat(locale, options) and new Intl.ListFormat(locale, options) with their format() method, and the toLocaleString(), toLocaleDateString() and toLocaleTimeString() forms with a locale and options, at the default locale (no locale argument, or undefined) or any locale string the program holds (ICU canonicalizes it; an invalid tag throws Node's RangeError); lists of locales, formatToParts, formatRange and resolvedOptions remain unsupported";
+  "what compiles: new Intl.NumberFormat(locale, options), new Intl.DateTimeFormat(locale, options) and new Intl.ListFormat(locale, options) with their format() method, and the toLocaleString(), toLocaleDateString() and toLocaleTimeString() forms with a locale and options, at the default locale (no locale argument, or undefined) or any locale string the program holds (ICU canonicalizes it; an invalid tag throws Node's RangeError); lists of locales and DateTimeFormat/ListFormat resolvedOptions remain unsupported; formatToParts, formatRange and formatRangeToParts compile for NumberFormat and DateTimeFormat, and NumberFormat resolvedOptions does";
 
 /** The formatter interface of the standard library that `type` names, or
  * null. */
@@ -351,6 +351,118 @@ export function lowerIntlFormatterMethodCall(
   if (which === null || !lowerer.isStdlibMember(access)) return null;
   const name = access.name.text;
   const loc = locOf(call);
+  // `nf.resolvedOptions()`: the settings the constructor resolved, built by
+  // the runtime into a checked-dynamic record. DateTimeFormat and
+  // ListFormat keep the refusal below (their resolved settings are not
+  // kept yet).
+  if (name === "resolvedOptions" && which === "NumberFormat") {
+    const receiver = lowerer.lowerExpr(access.expression);
+    if (receiver.type.kind !== "dyn")
+      lowerer.badType(access.expression, lowerer.typeOf(access.expression));
+    // The runtime's formatter handle answers resolvedOptions through its
+    // member dispatch (scr_dyn_handle_install), so the call needs no runtime
+    // export of its own: the receiver is the checked-dynamic handle.
+    return {
+      kind: "dynInvoke",
+      recv: receiver,
+      method: "resolvedOptions",
+      calleeName: ts.getTextOfNode(access),
+      args: [],
+      type: DYN,
+      loc,
+    };
+  }
+  if ((name === "formatRange" || name === "formatRangeToParts") && which !== "ListFormat") {
+    const args = call.arguments.nodes;
+    if (args.length !== 2 || args.some((arg) => ts.isSpreadElement(arg)))
+      lowerer.noLowering(`Intl.${which}.prototype.${name} with ${args.length} arguments`, call);
+    const receiver = lowerer.lowerExpr(access.expression);
+    if (receiver.type.kind !== "dyn")
+      lowerer.badType(access.expression, lowerer.typeOf(access.expression));
+    // Both arguments reach the runtime as checked-dynamic values: a number,
+    // or a Date for a date formatter, or anything ToNumber converts (Node
+    // throws for what it cannot).
+    const lowered = args.map((argNode) => {
+      const value = lowerer.lowerExprExpecting(argNode, DYN);
+      if (value.type.kind === "void") lowerer.badType(argNode, lowerer.typeOf(argNode));
+      return value.type.kind === "dyn" ? value : lowerer.coerceInto(argNode, value, DYN);
+    });
+    return {
+      kind: "dynInvoke",
+      recv: receiver,
+      method: name,
+      calleeName: `Intl.${which}.prototype.${name}`,
+      args: lowered,
+      type: DYN,
+      loc,
+    };
+  }
+  if (name === "formatToParts" && which === "NumberFormat") {
+    const args = call.arguments.nodes;
+    if (args.length > 1 || args.some((arg) => ts.isSpreadElement(arg)))
+      lowerer.noLowering(
+        `Intl.NumberFormat.prototype.formatToParts with ${args.length} arguments`,
+        call,
+      );
+    const receiver = lowerer.lowerExpr(access.expression);
+    if (receiver.type.kind !== "dyn")
+      lowerer.badType(access.expression, lowerer.typeOf(access.expression));
+    const argNode = args[0];
+    const arg: IrExpr =
+      argNode === undefined
+        ? lowerer.coerceToExpected(
+            { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+            DYN,
+          )
+        : (() => {
+            const value = lowerer.lowerExprExpecting(argNode, DYN);
+            if (value.type.kind === "void") lowerer.badType(argNode, lowerer.typeOf(argNode));
+            return value.type.kind === "dyn" ? value : lowerer.coerceInto(argNode, value, DYN);
+          })();
+    // The formatter handle's own method table answers formatToParts at run
+    // time (scr_intl.c), so no new exported entry point is needed.
+    return {
+      kind: "dynInvoke",
+      recv: receiver,
+      method: "formatToParts",
+      calleeName: "Intl.NumberFormat.prototype.formatToParts",
+      args: [arg],
+      type: DYN,
+      loc,
+    };
+  }
+  if (name === "formatToParts" && which === "DateTimeFormat") {
+    const args = call.arguments.nodes;
+    if (args.length > 1 || args.some((arg) => ts.isSpreadElement(arg)))
+      lowerer.noLowering(
+        `Intl.DateTimeFormat.prototype.formatToParts with ${args.length} arguments`,
+        call,
+      );
+    const receiver = lowerer.lowerExpr(access.expression);
+    if (receiver.type.kind !== "dyn")
+      lowerer.badType(access.expression, lowerer.typeOf(access.expression));
+    const argNode = args[0];
+    const arg: IrExpr =
+      argNode === undefined
+        ? lowerer.coerceToExpected(
+            { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+            DYN,
+          )
+        : (() => {
+            const value = lowerer.lowerExprExpecting(argNode, DYN);
+            if (value.type.kind === "void") lowerer.badType(argNode, lowerer.typeOf(argNode));
+            return value.type.kind === "dyn" ? value : lowerer.coerceInto(argNode, value, DYN);
+          })();
+    return {
+      kind: "dynInvoke",
+      recv: receiver,
+      method: "formatToParts",
+      calleeName: "Intl.DateTimeFormat.prototype.formatToParts",
+      args: [arg],
+      type: DYN,
+      loc,
+    };
+  }
   if (name !== "format") {
     lowerer.noLowering(
       `Intl.${which}.prototype.${name}`,

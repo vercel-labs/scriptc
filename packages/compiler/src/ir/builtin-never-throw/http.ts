@@ -51,8 +51,15 @@ export const httpNeverThrow: readonly IrLibFn[] = [
   // request and builds its readable from stored state; an allocation failure
   // ends the process, and no program code runs.
   "http.reqBodyStream",
-  // destroy(err) records the error and queues the deferred 'error'/'close'
-  // emits; the teardown neither throws nor runs a listener now.
-  "http.reqDestroyError",
-  "http.resDestroyError",
+  "http.resH2Stream",
+  // req.headers reads. scr_http_req_headers_view retains the object the
+  // program assigned, or builds the parsed view once from the stored header
+  // pairs and keeps it; scr_http_req_header_value and
+  // scr_http_req_header_list_value then read one member of that view, or the
+  // stored parsed value. The view is a plain object the runtime filled, so no
+  // getter, proxy trap or callback runs; an allocation failure ends the
+  // process.
+  "http.reqHeadersView",
+  "http.reqHeaderValue",
+  "http.reqHeaderListValue",
 ];

@@ -17,6 +17,9 @@
 declare module "http" {
   import { Server as NetServer, Socket } from "net";
   export const METHODS: string[];
+  export const WebSocket: typeof globalThis.WebSocket;
+  export const CloseEvent: typeof globalThis.CloseEvent;
+  export const MessageEvent: typeof globalThis.MessageEvent;
   export const STATUS_CODES: { [status: number]: string | undefined };
   export const maxHeaderSize: number;
   /* Node 24: turn on the module's environment proxy for the default agent.
@@ -90,7 +93,7 @@ declare module "http" {
     readonly statusMessage: string | undefined;
     readonly socket: Socket;
     readonly connection: Socket;
-    headers: { [name: string]: string | undefined };
+    headers: { [name: string]: string | string[] | undefined };
     readonly headersDistinct: { [name: string]: string[] | undefined };
     readonly rawHeaders: string[];
     readonly trailers: { [name: string]: string | undefined };
@@ -162,6 +165,11 @@ declare module "http" {
     readonly connection: Socket | null;
     sendDate: boolean;
     strictContentLength: boolean;
+    /* Whether the connection persists after this response: the request's
+     * verdict, replaced as-is by an assignment, and read when the head is
+     * written (an assignment after the head changes neither the header nor
+     * the close). */
+    shouldKeepAlive: boolean;
     /* Node's writable head properties: the implicit head reads them. */
     statusCode: number;
     statusMessage: string | undefined;
@@ -349,7 +357,7 @@ declare module "http" {
     httpVersion: string;
     httpVersionMajor: number;
     httpVersionMinor: number;
-    headers: { [name: string]: string | undefined };
+    headers: { [name: string]: string | string[] | undefined };
     rawHeaders: string[];
   }
   export interface ClientRequest {

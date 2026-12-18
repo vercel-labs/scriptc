@@ -30,7 +30,7 @@ for (let i = 1; i < 40; i++) {
 console.log(sum);
 `;
 
-test.runIf(process.platform === "linux")(
+test.runIf(process.platform === "linux" || process.platform === "darwin")(
   "--exceptions=rare unwinds through recursive functions without mixing cache variants",
   async () => {
     const dir = await mkdtemp(join("/tmp", "scriptc-exceptions-"));

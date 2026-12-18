@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/crypto-webcrypto-require-reassign.cjs"
+ ],
+ "diags": []
+}

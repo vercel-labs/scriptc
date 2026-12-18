@@ -467,7 +467,13 @@ static void scr_promise_trace(void *o, ScrTraceVisit visit, void *ctx) {
       p->trace_fn) {
     visit(p->payload, ctx);
   }
-  for (size_t i = 0; i < p->ncbs; i++) visit(p->cbs[i].dst, ctx);
+  for (size_t i = 0; i < p->ncbs; i++) {
+    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
+      if (p->cbs[i].reaction->traced) visit(p->cbs[i].ctx, ctx);
+    } else {
+      visit(p->cbs[i].dst, ctx);
+    }
+  }
 }
 
 /* Teardown for the collector: release the payload only when the trace does
@@ -492,8 +498,9 @@ static void scr_promise_gcfree(void *o) {
    * is reachable only through them) — release like the untraced payload
    * above; the cb destinations stay untouched (trace visits them). */
   for (size_t i = 0; i < p->ncbs; i++) {
-    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) scr_promise_reaction_drop(&p->cbs[i]);
-    else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
+    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
+      if (!p->cbs[i].reaction->traced) scr_promise_reaction_drop(&p->cbs[i]);
+    } else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
   }
   scr_promise_free_side(p);
   if (p->cbs) free(p->cbs);
@@ -3672,6 +3679,15 @@ int scr_promise_payload_kind(const ScrPromise *p) { return (int)p->payload_kind;
 bool scr_promise_is_rejected(const ScrPromise *p) { return p->state == SCR_PROM_REJECTED; }
 bool scr_promise_is_pending(const ScrPromise *p) { return p->state == SCR_PROM_PENDING; }
 bool scr_promise_payload_is_dyn(const ScrPromise *p) { return p->retain_fn == scr_dyn_retain_v; }
+
+/* Weak fallback for the gated dyn-promise unit (scr_async_dyn.c): always-linked
+ * callers such as fs.cp's promise filter resolve with a checked-dynamic value,
+ * and the unit's strong definition takes over whenever a program links it. */
+__attribute__((weak)) void scr_dyn_promise_resolve_with(ScrPromise *target, ScrDyn *value) {
+  scr_promise_fulfill_ref(target, scr_dyn_retain(value), scr_dyn_retain_v, scr_dyn_release_v,
+                          scr_dyn_trace_v);
+}
+
 double scr_promise_payload_num(const ScrPromise *p) { return p->f64; }
 bool scr_promise_payload_flag(const ScrPromise *p) { return p->b; }
 bool scr_promise_await_settled(ScrPromise *p) { return scr_await_settled(p); }
@@ -9419,6 +9435,7 @@ void scr_gen_release(ScrGen *g) {
   }
 #endif
   scr_dyn_release(g->receiver);
+  scr_dyn_release(g->delegate_result);
   scr_gen_slot_reset(&g->out);
   scr_gen_slot_reset(&g->in);
   scr_gen_slot_reset(&g->ret);
@@ -9460,6 +9477,46 @@ ScrGen *scr_gen_of_fiber(ScrFiber *f) { return f->gen; }
 ScrDyn *scr_gen_receiver(void) {
   ScrDyn *receiver = scr_current && scr_current->gen ? scr_current->gen->receiver : NULL;
   return scr_dyn_retain(receiver != NULL ? receiver : scr_dyn_undefined());
+}
+
+/* The generator whose body is running on this stack, or NULL outside one. */
+static ScrGen *scr_gen_running(void) { return scr_current != NULL ? scr_current->gen : NULL; }
+
+/* A `yield*` body parks the delegate's own IteratorResult object just before
+ * the suspension that answers with it: the consumer's next(v), return(v) or
+ * throw(e) answers with THAT object (15.5.5), so its identity and any extra
+ * properties survive as they do in Node. The body keeps its own reference to
+ * the step, hence the retain in. */
+void scr_gen_park_delegate_result(ScrDyn *v) {
+  ScrGen *g = scr_gen_running();
+  if (g == NULL || v == NULL) return;
+  scr_dyn_release(g->delegate_result);
+  g->delegate_result = scr_dyn_retain(v);
+}
+
+ScrDyn *scr_gen_take_delegate_result(ScrGen *g) {
+  ScrDyn *v = g->delegate_result;
+  g->delegate_result = NULL;
+  return v;
+}
+
+ScrDyn *scr_gen_delegate_result_or(ScrDyn *parked, ScrDyn *fallback) {
+  if (parked != NULL) {
+    scr_dyn_release(fallback);
+    return parked;
+  }
+  return fallback;
+}
+
+/* A new step starts: the object the previous suspension parked answered the
+ * resume it belonged to (a typed consumer never reads one, so it may still
+ * be parked here). Keeping it would let a later ordinary yield answer with a
+ * stale delegate step. */
+static void scr_gen_clear_delegate_result(ScrGen *g) {
+  ScrDyn *v = g->delegate_result;
+  if (v == NULL) return;
+  g->delegate_result = NULL;
+  scr_dyn_release(v);
 }
 
 /* Slot setters (release the previous occupant; payloads MOVE in). */
@@ -9797,6 +9854,7 @@ static __attribute__((noinline)) void scr_async_gen_step_end(ScrFiber *f) { scr_
 __attribute__((always_inline)) static inline void scr_gen_coro_hop(ScrGen *g, bool retain,
                                                                   bool sync) {
   ScrFiber *f = g->fiber;
+  scr_gen_clear_delegate_result(g);
   if (retain) scr_gen_retain(g);
   /* A synchronous generator has no AsyncLocalStorage context of its own:
    * its step runs in the resumer's slot, as Node runs it in the execution
@@ -9852,6 +9910,7 @@ static void scr_gen_coro_in(ScrGen *g) {
  * releases the consumer's last reference cannot free it mid-run. */
 static void scr_gen_switch_in(ScrGen *g) {
   ScrFiber *f = g->fiber;
+  scr_gen_clear_delegate_result(g);
 #ifndef __wasi__
   if (f->stackless) {
     scr_gen_coro_in(g);

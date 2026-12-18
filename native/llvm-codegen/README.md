@@ -33,6 +33,21 @@ lowering, verifies before and after optimization, and publishes through a
 private sibling file so a failed or interrupted request cannot truncate the
 requested output.
 
+The helper also links, with lld's drivers built in rather than started as a
+separate program:
+
+```console
+scriptc-llvm-codegen link <elf|macho|coff|mingw|wasm> -- <lld arguments>
+```
+
+The arguments after `--` are lld's own, not a compiler driver's. Each host
+build carries the drivers it can link for scriptc: ELF and WebAssembly on
+Linux, Mach-O and WebAssembly on macOS, and COFF, MinGW and WebAssembly on
+Windows. `version --format=json` lists `lld-link` in `features`. The link runs
+through `lld::lldMain`, so on the resident server it answers a request in
+process; when lld reports that its engine cannot be entered again, the server
+writes that answer and exits, and the next build starts a new one.
+
 The helper links its own copy of LLVM 22.1.8's memory dependence analysis (`src/llvm/MemoryDependenceAnalysis.cpp`) with one change from a later LLVM (llvm/llvm-project#223456): an `!invariant.group` load whose pointer is a constant gets no dependency from other loads of that pointer. A constant's uses span every function in the module, and in LLVM 22.1.8 GVN could replace such a load with a load from another function, which crashed the optimizer.
 
 Repeating `--output` divides the program into that many partitions, which are compiled concurrently and linked together. The helper splits the emitter's LLVM assembly text directly, so partitions also parse concurrently; input outside the emitter's narrow grammar is parsed whole and split with LLVM instead. Internal definitions that no other definition reaches are left out of every partition, and the others become hidden so partitions can reference each other. At opt-level 0 each partition is compiled independently. Optimized partitions follow the ThinLTO model: each is simplified and summarized on its own thread, a thin link decides which small functions every partition imports for inlining and which hidden definitions become internal again, and each partition is then optimized and compiled on its own thread. Partition placement depends only on the module and the partition count, so output never depends on the host.

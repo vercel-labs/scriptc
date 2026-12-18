@@ -7,6 +7,7 @@
 #include "../src/scr_runtime.h"
 #include "../src/scr_napi.h"
 
+
 #include <stdio.h>
 #include <string.h>
 
@@ -35,6 +36,17 @@ int main(int argc, char **argv) {
   }
   scr_dyn_release(module);
   fflush(stdout);
+  const char *mode = getenv("NAPI_FIXTURE_MODE");
+  if (mode != NULL && strcmp(mode, "tsfn-abort") == 0) {
+    /* Runs the loop the way the program's own entry does, until no reffed
+     * work is left: the two async works and the threadsafe function above
+     * are all of it. The dispatcher that frees a closed threadsafe function
+     * runs inside it. */
+    (void)scr_loop_run(NULL);
+    printf("p10 loop done\n");
+    fflush(stdout);
+    return 0;
+  }
   /* Returning here tears the loop down while the addon's job and releases
    * are still running. */
   return 0;

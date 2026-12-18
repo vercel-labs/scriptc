@@ -112,6 +112,40 @@ beforeAll(async () => {
  * teardown meets work in flight: it must wait for the job and never publish a
  * completion into a state it released, and it must not free a threadsafe
  * function a final release is still using. */
+/** An abort closes a threadsafe function but must not free it while another
+ * producer still holds it. This one needs the program's own loop, which the
+ * host starts, so it asserts our output and not Node's: Node aborts the
+ * process when a producer releases a function its abort already finalized. */
+test.skipIf(process.platform === "win32")(
+  "an aborted threadsafe function outlives the producer that holds it",
+  async () => {
+    const native = await execFileAsync(bin, [addon], {
+      timeout: 120_000,
+      env: { ...process.env, NAPI_FIXTURE_MODE: "tsfn-abort", ASAN_OPTIONS: "detect_leaks=0" },
+    });
+    expect(native.stderr).toBe("");
+    // The abort closes the function while the producer still holds it, so
+    // the producer's call answers closing rather than touching freed memory.
+    // The finalize belongs to the release that follows, never to the abort:
+    // a run that frees closed functions reports it before the call.
+    const lines = native.stdout.trimEnd().split("\n");
+    // The holder waits for the finalize rather than for a clock, so the
+    // report says whether the function was freed while it still held one:
+    // seen_finalize=0 means it was still allocated when the call ran.
+    expect(lines.slice(0, 3)).toEqual([
+      "p10 started",
+      "p10 abort ok",
+      "p10 call closing seen_finalize=0",
+    ]);
+    expect(lines).toContain("p10 release ok");
+    const call = lines.indexOf("p10 call closing seen_finalize=0");
+    const finalize = lines.indexOf("p10 finalize");
+    expect(finalize).toBeGreaterThan(call);
+    expect(lines[lines.length - 1]).toBe("p10 loop done");
+  },
+  120_000,
+);
+
 test.skipIf(process.platform === "win32")(
   "teardown meets a running job and in-flight threadsafe-function releases",
   async () => {

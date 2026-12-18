@@ -26,6 +26,7 @@
 
 #ifndef _WIN32
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -49,6 +50,11 @@ typedef enum {
   napi_tsfn_abort = 1,
 } napi_threadsafe_function_release_mode;
 
+typedef enum {
+  napi_tsfn_nonblocking = 0,
+  napi_tsfn_blocking = 1,
+} napi_threadsafe_function_call_mode;
+
 typedef void (*napi_async_execute_callback)(napi_env env, void *data);
 typedef void (*napi_async_complete_callback)(napi_env env, napi_status status, void *data);
 typedef void (*napi_threadsafe_function_call_js)(napi_env env, napi_value js_callback, void *context,
@@ -70,6 +76,10 @@ extern napi_status napi_create_threadsafe_function(
     napi_threadsafe_function_call_js call_js_cb, napi_threadsafe_function *result);
 extern napi_status napi_release_threadsafe_function(napi_threadsafe_function func,
                                                     napi_threadsafe_function_release_mode mode);
+extern napi_status napi_acquire_threadsafe_function(napi_threadsafe_function func);
+extern napi_status napi_call_threadsafe_function(napi_threadsafe_function func, void *data,
+                                                 napi_threadsafe_function_call_mode mode);
+extern napi_status napi_delete_async_work(napi_env env, napi_async_work work);
 
 static void job_execute(napi_env env, void *data) {
   (void)env;
@@ -118,6 +128,124 @@ static void release_case(napi_env env, napi_value name) {
 #endif
 }
 
+/* The abort case of napi-teardown.test.ts, driven by the host's own event
+ * loop: one producer acquires the function and calls it from an async work,
+ * a second async work aborts it first. The abort closes the function and
+ * rejects what comes after it, and the function itself stays allocated until
+ * the producer releases it, which is what the loop does next. A run that
+ * frees at the abort makes the producer's call touch memory that is gone. */
+#ifndef _WIN32
+static napi_threadsafe_function abort_tsfn;
+/* The holder does not sleep: it waits on this condition, which the finalize
+ * callback signals. A run that frees the function at the abort signals it
+ * from the loop before the holder's call, and the holder reports that. */
+static pthread_mutex_t abort_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t abort_cv = PTHREAD_COND_INITIALIZER;
+static int abort_finalized;
+
+static void abort_wait_for_finalize(int cap_ms) {
+  struct timespec deadline;
+  clock_gettime(CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += cap_ms / 1000;
+  deadline.tv_nsec += (long)(cap_ms % 1000) * 1000000L;
+  if (deadline.tv_nsec >= 1000000000L) {
+    deadline.tv_sec += 1;
+    deadline.tv_nsec -= 1000000000L;
+  }
+  pthread_mutex_lock(&abort_mu);
+  while (!abort_finalized) {
+    if (pthread_cond_timedwait(&abort_cv, &abort_mu, &deadline) != 0) break;
+  }
+  pthread_mutex_unlock(&abort_mu);
+}
+
+static void abort_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  printf("p10 finalize\n");
+  fflush(stdout);
+  pthread_mutex_lock(&abort_mu);
+  abort_finalized = 1;
+  pthread_cond_broadcast(&abort_cv);
+  pthread_mutex_unlock(&abort_mu);
+}
+
+static void abort_call_js(napi_env env, napi_value js_cb, void *context, void *data) {
+  (void)env;
+  (void)js_cb;
+  (void)context;
+  (void)data;
+}
+
+static void abort_work_complete(napi_env env, napi_status status, void *data) {
+  (void)status;
+  napi_delete_async_work(env, (napi_async_work)data);
+}
+
+static void abort_holder_execute(napi_env env, void *data) {
+  (void)env;
+  (void)data;
+  /* The abort runs first, on the producer's thread. This thread waits for
+   * the function to be finalized, or for the cap when the function stays
+   * allocated: a run that frees it at the abort finalizes it here, before
+   * the call below. */
+  abort_wait_for_finalize(1500);
+  pthread_mutex_lock(&abort_mu);
+  int seen = abort_finalized;
+  pthread_mutex_unlock(&abort_mu);
+  napi_status called = napi_call_threadsafe_function(abort_tsfn, NULL, napi_tsfn_nonblocking);
+  printf("p10 call %s seen_finalize=%d\n", called == napi_ok ? "ok" : "closing", seen);
+  fflush(stdout);
+  napi_status released = napi_release_threadsafe_function(abort_tsfn, napi_tsfn_release);
+  printf("p10 release %s\n", released == napi_ok ? "ok" : "closing");
+  fflush(stdout);
+}
+
+static void abort_producer_execute(napi_env env, void *data) {
+  (void)env;
+  (void)data;
+  NAPI_TEST_SLEEP_MS(20);
+  napi_status aborted = napi_release_threadsafe_function(abort_tsfn, napi_tsfn_abort);
+  /* The release published its wake before it returned: the holder waits for
+   * the loop's answer, never for a clock. */
+  printf("p10 abort %s\n", aborted == napi_ok ? "ok" : "closing");
+  fflush(stdout);
+}
+
+static void abort_case(napi_env env, napi_value name) {
+  if (napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, NULL, abort_finalize, NULL,
+                                      abort_call_js, &abort_tsfn) != napi_ok) {
+    printf("p10 create failed\n");
+    fflush(stdout);
+    return;
+  }
+  if (napi_acquire_threadsafe_function(abort_tsfn) != napi_ok) {
+    printf("p10 acquire failed\n");
+    fflush(stdout);
+    return;
+  }
+  napi_async_work holder = NULL, producer = NULL;
+  if (napi_create_async_work(env, NULL, name, abort_holder_execute, abort_work_complete, NULL,
+                             &holder) != napi_ok ||
+      napi_create_async_work(env, NULL, name, abort_producer_execute, abort_work_complete, NULL,
+                             &producer) != napi_ok) {
+    printf("p10 work failed\n");
+    fflush(stdout);
+    return;
+  }
+  /* The producer is queued first so the pool runs the abort while the
+   * holder is still sleeping in its work. */
+  if (napi_queue_async_work(env, producer) != napi_ok || napi_queue_async_work(env, holder) != napi_ok) {
+    printf("p10 queue failed\n");
+    fflush(stdout);
+    return;
+  }
+  printf("p10 started\n");
+  fflush(stdout);
+}
+#endif
+
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
 int32_t node_api_module_get_api_version_v1(void) { return 9; }
@@ -125,6 +253,13 @@ int32_t node_api_module_get_api_version_v1(void) { return 9; }
 napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   napi_value name = NULL;
   napi_create_string_utf8(env, "p9", 2, &name);
+  if (getenv("NAPI_FIXTURE_MODE") != NULL &&
+      strcmp(getenv("NAPI_FIXTURE_MODE"), "tsfn-abort") == 0) {
+#ifndef _WIN32
+    abort_case(env, name);
+#endif
+    return exports;
+  }
   napi_async_work work = NULL;
   if (napi_create_async_work(env, NULL, name, job_execute, job_complete, NULL, &work) == napi_ok) {
     if (napi_queue_async_work(env, work) == napi_ok) {

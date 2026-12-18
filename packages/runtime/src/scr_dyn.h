@@ -300,7 +300,9 @@ typedef enum {
  * moved every tag added since the one before it into the pinned list at the
  * values it had, so this one starts at 137. */
 #define SCR_DYNH_NEW_TAGS(Y) \
-  Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */
+  Y(WASM_EXCEPTION) \
+  Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */ \
+  Y(WASM_TAG)
 
 /* Values below the largest pinned one that no tag holds, each with the
  * reason. Never reuse one without removing it here. */

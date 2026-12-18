@@ -46,10 +46,7 @@ function analyze(mod: IrModule): { nodes: IrNodeIndex; slots: Int32Slots } {
 
 // A forked process holds its own copy of the module: the encoded analysis
 // names nodes by index position, which resolve in any copy of the module.
-test("the int32 slot analysis decodes against another copy of its module", async (context) => {
-  // The transfer drops fieldNameSets on this branch; deferred to 0.6.1 (it also
-  // failed at 33128f87, before the 0.6.0 fix batch).
-  context.skip();
+test("the int32 slot analysis decodes against another copy of its module", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-int32-transfer-"));
   try {
     let provenWrites = 0;

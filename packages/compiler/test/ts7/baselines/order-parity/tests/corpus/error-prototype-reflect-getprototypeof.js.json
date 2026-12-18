@@ -1,6 +1,0 @@
-{
- "order": [
-  "<repo>/tests/corpus/error-prototype-reflect-getprototypeof.js"
- ],
- "diags": []
-}

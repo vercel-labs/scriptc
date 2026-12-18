@@ -27,16 +27,6 @@ import {
   wantsLegacyDecorators,
 } from "./tsc-legacy-decorators.js";
 import { programDefines } from "./define-directive.js";
-import { loadQuarantine, quarantineEntry, today } from "../../scripts/ci-quarantine.mjs";
-
-/** A case the quarantine covers: this lane runs vitest directly rather than through
- * scripts/ci-test.mjs, so a deferred program skips here instead of failing the lane. */
-const deferred = (rel: string): boolean =>
-  quarantineEntry(
-    { file: "tests/harness/llvm-differential.test.ts", name: rel },
-    loadQuarantine(),
-    today(),
-  ) !== undefined;
 
 type TargetCpu = NonNullable<NonNullable<Parameters<typeof compile>[1]>["targetCpu"]>;
 
@@ -120,8 +110,8 @@ function programEnv(file: string): Record<string, string> {
 }
 
 /** `// @requires-icu` (differential.test.ts's twin): the program's Intl
- * forms are answered by ICU, which only the linux-x64 runtime pack carries
- * in this slice; other lanes skip instead of hitting the refusal. */
+ * forms are answered by ICU, which the linux-x64-gnu and macOS packs build
+ * into the pack; other lanes skip instead of hitting the refusal. */
 function requiresIcu(file: string): boolean {
   return directiveHead(file).some((l) => /^\/\/ @requires-icu\s*$/.test(l));
 }
@@ -330,9 +320,6 @@ describe(`llvm differential corpus (${files.length} programs, ${optimizationMode
     // spawn hiccup the loop above did not cover) re-runs once.
     { retry: 1, timeout: CASE_TIMEOUT_MS },
     async ([rel, file], { skip }) => {
-      if (deferred(rel)) skip();
-      // Same deferral as differential.test.ts (see DEFERRED_CORPUS there).
-      if (rel === "port-post-closed-cross-thread-bound.mjs") skip();
       // Programs that call into Node need a libnode pack (libnode.ts).
       if (requiresLibnode(file) && libnodePack() === null) skip();
       if (requiresIcu(file) && !icuAvailable()) skip();

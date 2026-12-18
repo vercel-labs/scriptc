@@ -485,14 +485,9 @@ test.for([
   ["const value = alias; export function read() { return value; }", null],
   ["class Box { static value = first; } export function read() { return 1; }", null],
   ["class Box { [alias] = 1; } export function read() { return 1; }", null],
-  // A namespace member read answers the exporter's live binding, and the
-  // exact initialization rule checks the read: Node throws its ReferenceError
-  // for `whole.first` before `first` initialized, and the compiled read
-  // throws the same one (node main.ts and the binary both answer
-  // "Cannot access 'first' before initialization").
   [
     'import * as whole from "./main.ts"; const value = whole.first; export function read() { return value; }',
-    null,
+    "the namespace import 'whole'",
   ],
   ["export default first + 1; export function read() { return 1; }", "default export expression"],
 ])("cycle binding indexes preserve initialization safety: %s", ([body, refused]) => {

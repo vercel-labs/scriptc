@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/clamped-signaling-nan.ts"
+ ],
+ "diags": []
+}

@@ -123,6 +123,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     "http2.streamSendTrailers": "scr_http2_stream_send_trailers",
     "http2.streamAdditionalHeaders": "scr_http2_stream_additional_headers",
     "http2.responseWriteInformation": "scr_http_h2_res_write_information",
+    "http2.responseWriteEarlyHints": "scr_http_res_write_early_hints_h2",
     "http2.sessionPingPayload": "scr_http2_session_ping",
     "http2.sessionConnecting": "scr_http2_session_connecting",
     "http2.sessionSetTimeout": "scr_http2_session_set_timeout",
@@ -132,6 +133,8 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     "http2.getUnpackedSettings": "scr_http2_get_unpacked_settings",
     "http2.sessionSettingsGet": "scr_http2_session_settings_get",
     "http2.sessionPendingSettingsAck": "scr_http2_session_pending_settings_ack",
+    "http2.sessionState": "scr_http2_session_state",
+    "http2.sessionOriginSet": "scr_http2_session_origin_set",
     "http2.getDefaultSettings": "scr_http2_get_default_settings",
     "http2.sessionClosed": "scr_http2_session_closed",
     "http2.sessionDestroyed": "scr_http2_session_destroyed",
@@ -272,7 +275,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
         e.fn === "http2.streamRespondWithFile"
           ? "scr_http2_stream_respond_with_file"
           : "scr_http2_stream_respond_with_fd",
-        [...a.slice(0, 8)],
+        [...a.slice(0, 10)],
       );
     }
     case "http2.sessionClose":
@@ -305,24 +308,6 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     case "http2.streamSetTimeoutCb":
       host.toHeap(args[2]!);
       return finishRuntimeCall(host, e, "scr_http2_stream_set_timeout_cb", [a[0]!, a[1]!, a[2]!]);
-    case "http2.serverOffTimeout":
-    case "http2.sessionOffTimeout":
-    case "http2.streamOffTimeout": {
-      /* The removal functions borrow the callback (they only compare it
-       * against the list and release the list's own reference), so the
-       * argument is passed borrowed; transferring ownership here would leak
-       * the closure and everything it captured on every off(). */
-      return finishRuntimeCall(
-        host,
-        e,
-        e.fn === "http2.serverOffTimeout"
-          ? "scr_http2_server_off_timeout"
-          : e.fn === "http2.sessionOffTimeout"
-            ? "scr_http2_session_off_timeout"
-            : "scr_http2_stream_off_timeout",
-        [a[0]!, a[1]!],
-      );
-    }
     case "http2.serverSetTimeoutCb": {
       const cbValue = args[2]!;
       const thunk =

@@ -1,8 +1,0 @@
-atomics-wait-async-result.ts:5:16 - error SC2020: 'Atomics.waitAsync' is part of the standard library types but has no scriptc lowering yet
-
-  4 | const view = new Int32Array(4);
-  5 | const waited = Atomics.waitAsync(view, 0, 0, 1);
-    |                ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  6 | 
-
-  hint: use integer load, store, exchange, compareExchange, add, sub, and, or, xor, wait or notify

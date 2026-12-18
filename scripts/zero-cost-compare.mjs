@@ -377,6 +377,8 @@ export const DYNAMIC_TIER_PREFIXES = [
   "scr_dyn_handle_props",
   // Object.isExtensible/Object.isSealed of a value typed dynamically.
   "scr_dyn_integrity",
+  // for-of over a checked-dynamic array stepped by index.
+  "scr_dyn_array_iter",
 ];
 
 /** Symbols under those prefixes that typed binaries reach today through a
@@ -496,8 +498,9 @@ export function symbolCheck({ typed, allowed, island = false, baseline, candidat
  * node:worker_threads values are dyn objects. bench/json-unions, added
  * later too, decodes JSON.parse trees. bench/throw-chains, also added
  * later, tests caught values with `instanceof`, as bench/validate-errors
- * does. bench/dynamic-methods and
- * bench/dynamic-properties are untyped JavaScript. bench/regex-replacers,
+ * does. bench/dynamic-methods,
+ * bench/dynamic-properties and bench/dynamic-absent-props are untyped
+ * JavaScript. bench/regex-replacers,
  * also added later, passes checked-dynamic values to replace callbacks
  * whose parameters the lib types `any`: captures a match can leave unset
  * and results the checker types `any`. bench/record-untyped-writes, also
@@ -536,6 +539,7 @@ export const DYNAMIC_WORKLOADS = new Set([
   "bench/dynamic-methods",
   "bench/dynamic-properties",
   "bench/dynamic-properties-json",
+  "bench/dynamic-absent-props",
   "bench/untyped-record-probes",
   "bench/worker-messages",
   "bench/typed-array-scan-workers",
@@ -551,13 +555,7 @@ export const DYNAMIC_WORKLOADS = new Set([
   "bench/regex-tokenizer",
   "bench/untyped-handoff",
   "bench/request-context",
-  // async-pipeline links the checked Promise.all combinator again on
-  // canary: main removed this entry before 0.5.1 when it made a typed
-  // promise array settle statically, and the v0.5.2 merge kept main's list
-  // without canary taking the lowering fix. Listed until that lowering is
-  // ported back (agent A owns it). inspect-getters is NOT listed: the
-  // release compile links no listed dynamic-tier symbol.
-  "bench/async-pipeline",
+  "bench/inspect-getters",
 ]);
 
 /** Names of the functions (text and weak symbols) in `nm` output. Mach-O

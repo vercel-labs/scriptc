@@ -17,7 +17,6 @@
  * view over the module's export globals: one object per module (so
  * Node's cache identity holds), live reads, and a read-only surface where
  * Node's exports object accepts writes. */
-import { withoutParentheses } from "../outer-expressions.js";
 import { resolve } from "node:path";
 import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
@@ -783,9 +782,15 @@ function runtimeWholeExportWriteStatementOf(node: ts.Node): ts.ExpressionStateme
   }
 }
 
+function stripExportParens(e: ts.Expression): ts.Expression {
+  let value = e;
+  while (ts.isParenthesizedExpression(value)) value = value.expression;
+  return value;
+}
+
 /** The elements of a comma expression in evaluation order. */
 function commaElements(e: ts.Expression, out: ts.Expression[]): void {
-  const value = withoutParentheses(e);
+  const value = stripExportParens(e);
   if (ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.CommaToken) {
     commaElements(value.left, out);
     commaElements(value.right, out);
@@ -817,7 +822,7 @@ export interface ConditionalWholeExportWrite {
 export function conditionalWholeExportWriteOf(
   expr: ts.Expression,
 ): ConditionalWholeExportWrite | null {
-  const e = withoutParentheses(expr);
+  const e = stripExportParens(expr);
   if (!ts.isBinaryExpression(e)) return null;
   const operator = e.operatorToken.kind;
   if (operator !== ts.SyntaxKind.AmpersandAmpersandToken && operator !== ts.SyntaxKind.BarBarToken)

@@ -94,7 +94,6 @@ export const http2Signatures = defineLibFnSignatures({
   /* The h2 server's own idle timeout: the listeners hear the session and
    * setTimeout(ms, cb) adds one (Node's Http2Server). */
   "http2.serverOnTimeout": { argTypes: [NETSERVER_T, null, BOOL], result: VOID },
-  "http2.serverOffTimeout": { argTypes: [NETSERVER_T, null], result: VOID },
   "http2.serverSetTimeoutCb": { argTypes: [NETSERVER_T, F64, null], result: VOID },
   // connect(authority, reject, ca[, cb]): the TLS client knobs an https
   // authority reads (inert on http ones, exactly Node); ca is a PEM
@@ -123,7 +122,6 @@ export const http2Signatures = defineLibFnSignatures({
   "http2.sessionSetLocalWindowSize": { argTypes: [HTTP2SESSION_T, F64], result: VOID },
   "http2.sessionOnClose": { argTypes: [HTTP2SESSION_T, null, BOOL], result: VOID },
   "http2.sessionOnTimeout": { argTypes: [HTTP2SESSION_T, null, BOOL], result: VOID },
-  "http2.sessionOffTimeout": { argTypes: [HTTP2SESSION_T, null], result: VOID },
   /** goaway([code][, lastStreamID][, opaqueData]) — -1 is the default
    * "last processed stream". */
   "http2.sessionGoaway": { argTypes: [HTTP2SESSION_T, F64, F64], result: VOID },
@@ -164,7 +162,6 @@ export const http2Signatures = defineLibFnSignatures({
   "http2.streamOnContinue": { argTypes: [HTTP2STREAM_T, null, BOOL], result: VOID },
   "http2.streamOnReady": { argTypes: [HTTP2STREAM_T, null, BOOL], result: VOID },
   "http2.streamOnTimeout": { argTypes: [HTTP2STREAM_T, null, BOOL], result: VOID },
-  "http2.streamOffTimeout": { argTypes: [HTTP2STREAM_T, null], result: VOID },
   /** setTimeout(msecs[, callback]) — the stream's own idle timer. */
   "http2.streamSetTimeout": { argTypes: [HTTP2STREAM_T, F64], result: VOID },
   "http2.streamSetTimeoutCb": { argTypes: [HTTP2STREAM_T, F64, null], result: VOID },
@@ -174,6 +171,12 @@ export const http2Signatures = defineLibFnSignatures({
   /** res.writeInformation(statusCode[, headers]) on a compat response. */
   "http2.responseWriteInformation": {
     argTypes: [HTTPRES_T, F64, arrayOf(STRING)],
+    result: BOOL,
+  },
+  /** res.writeEarlyHints(hints) on a compat response: the link is
+   * validated first (a missing one throws, as Node's compat method does). */
+  "http2.responseWriteEarlyHints": {
+    argTypes: [HTTPRES_T, arrayOf(STRING)],
     result: BOOL,
   },
   "http2.streamWrite": { argTypes: [HTTP2STREAM_T, STRING], result: VOID },
@@ -198,6 +201,8 @@ export const http2Signatures = defineLibFnSignatures({
   },
   "http2.sessionSettingsGet": { argTypes: [HTTP2SESSION_T, BOOL], result: DYN },
   "http2.sessionPendingSettingsAck": { argTypes: [HTTP2SESSION_T], result: BOOL },
+  "http2.sessionState": { argTypes: [HTTP2SESSION_T], result: DYN },
+  "http2.sessionOriginSet": { argTypes: [HTTP2SESSION_T], result: DYN },
   "http2.getDefaultSettings": { argTypes: [], result: DYN },
   "http2.getPackedSettings0": { argTypes: [], result: BYTES_U8 },
   "http2.getPackedSettings": { argTypes: [DYN], result: BYTES_U8 },
@@ -218,13 +223,15 @@ export const http2Signatures = defineLibFnSignatures({
   "http2.streamClosed": { argTypes: [HTTP2STREAM_T], result: BOOL },
   "http2.streamAborted": { argTypes: [HTTP2STREAM_T], result: BOOL },
   "http2.streamPending": { argTypes: [HTTP2STREAM_T], result: BOOL },
-  /** ...statCheck: the trailing slot is the (stat, headers) callback. */
+  /** ...(offset, length, hasOffset, hasLength, waitForTrailers, statCheck,
+   * onError): the two presence bits say whether the options spelled offset
+   * and length at all; the trailing slots are the callbacks. */
   "http2.streamRespondWithFile": {
-    argTypes: [HTTP2STREAM_T, STRING, arrayOf(STRING), F64, F64, BOOL, DYN, DYN],
+    argTypes: [HTTP2STREAM_T, STRING, arrayOf(STRING), F64, F64, BOOL, BOOL, BOOL, DYN, DYN],
     result: VOID,
   },
   "http2.streamRespondWithFD": {
-    argTypes: [HTTP2STREAM_T, F64, arrayOf(STRING), F64, F64, BOOL, DYN, DYN],
+    argTypes: [HTTP2STREAM_T, F64, arrayOf(STRING), F64, F64, BOOL, BOOL, BOOL, DYN, DYN],
     result: VOID,
   },
   "http2.streamHeadersSent": { argTypes: [HTTP2STREAM_T], result: BOOL },

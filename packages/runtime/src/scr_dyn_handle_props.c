@@ -678,9 +678,29 @@ static void hp_throw_unconfigurable(const ScrDyn *handle, const ScrStr *key) {
   free(msg);
 }
 
+/* Answers a delete of a key of a handle that accepts own properties: a key
+ * the table does not hold is absent (a member lives on the class's
+ * prototype), except RegExp's non-configurable lastIndex. */
 static bool hp_delete_key(ScrDyn *handle, const ScrStr *key, bool strict) {
+  ScrDynHandleTag tag = handle->v.handle.tag;
+  if (!hp_accepts(tag)) return false;
   ScrDyn *props = hp_table_of(handle);
-  if (!hp_has(props, key->data, key->len)) return false;
+  if (!hp_has(props, key->data, key->len)) {
+    if (tag == SCR_DYNH_REGEXP && key->len == 9 && memcmp(key->data, "lastIndex", 9) == 0) {
+      if (strict) hp_throw_unconfigurable(handle, key);
+      return true;
+    }
+    if (tag == SCR_DYNH_CHILD) {
+      const ScrDynHandleOps *orig = hp_wrapped[tag] ? hp_orig[tag] : hp_current_ops(tag);
+      ScrDyn *field = orig->get ? orig->get(handle->v.handle.ptr, key->data, key->len) : NULL;
+      if (field) scr_dyn_release(field);
+      if (field || scr_exc_pending()) {
+        scr_exc_clear();
+        return false;
+      }
+    }
+    return true;
+  }
   ScrDyn *desc = scr_dyn_own_descriptor(props, key);
   bool configurable = true;
   if (desc && desc->kind == SCR_DYN_OBJ) {
@@ -757,7 +777,8 @@ static bool hp_own_descriptor(ScrDyn *handle, ScrDyn *key, ScrDyn **out) {
   return true;
 }
 
-static bool hp_define(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **out) {
+static bool hp_define(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **out,
+                      bool *rejected) {
   if (key->kind == SCR_DYN_SYMBOL) return false;
   ScrStr *name = key->kind == SCR_DYN_STR ? scr_str_retain(key->v.str) : NULL;
   if (!name) {
@@ -782,7 +803,7 @@ static bool hp_define(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **
   }
   ScrDyn *k = scr_dyn_new_str(name);
   scr_str_release(name);
-  ScrDyn *defined = scr_dyn_define_property(props, k, descriptor);
+  ScrDyn *defined = scr_dyn_define_property_impl(props, k, descriptor, rejected);
   scr_dyn_release(k);
   if (!defined) { *out = NULL; return true; }
   scr_dyn_release(defined);
@@ -1065,7 +1086,7 @@ ScrDyn *scr_dyn_define_props_hp(ScrDyn *target, ScrDyn *descs) {
   for (size_t i = 0; i < pending->v.arr.len && ok; i++) {
     ScrDyn *pair = pending->v.arr.items[i];
     ScrDyn *out = NULL;
-    hp_define(target, pair->v.arr.items[0], pair->v.arr.items[1], &out);
+    hp_define(target, pair->v.arr.items[0], pair->v.arr.items[1], &out, NULL);
     if (!out) ok = false;
     else scr_dyn_release(out);
   }

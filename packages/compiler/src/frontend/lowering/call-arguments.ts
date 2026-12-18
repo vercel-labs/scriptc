@@ -1,6 +1,6 @@
 import { keyedHelperName } from "./stable-names.js";
 import { forwardedTupleType, pureForwardedValues } from "./typed-arguments.js";
-import { dynUndefinedExpr, nodeThrowExpr, varRef } from "../../ir/build.js";
+import { dynUndefinedExpr, varRef } from "../../ir/build.js";
 import { InternalCompilerError } from "../../errors.js";
 import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
@@ -16,12 +16,11 @@ import {
   type SrcLoc,
   UNDEFINED_T,
   VOID,
-  BOOL,
-  NULL_T,
   arrayOf,
   canBoxFuncIntoDyn,
   canConvertToDyn,
   canDynCheckTo,
+  isUnitType,
   typeEquals,
 } from "../../ir/ir.js";
 import { isJsSourceFile, locOf } from "../program.js";
@@ -213,6 +212,55 @@ export function completeArgs(
    * DYN conversion in a dyn rest, element coercion in a typed rest). */
   leading?: readonly IrExpr[],
 ): IrExpr[] {
+  return completeArgsInto(lowerer, argNodes, shapes, loc, blame, leading, null);
+}
+
+/** A completed argument list plus the surplus evaluation it owes past its
+ * last argument. `trailing` is non-empty only when the callee names no
+ * parameter at all, so no argument position exists to run a surplus
+ * operand's effects from: the call site runs them after the (empty) argument
+ * list and before the invocation (withTrailingEffects). */
+export interface CompletedCallArgs {
+  args: IrExpr[];
+  trailing: IrStmt[];
+}
+
+/** completeArgs for a call site that can run trailing surplus effects
+ * between argument evaluation and invocation: a callee with no evaluated
+ * receiver (a named function, a class constructor), so nothing is evaluated
+ * between the arguments and the call itself. */
+export function completeCallArgs(
+  lowerer: Lowerer,
+  argNodes: readonly ts.Expression[],
+  shapes: readonly ParamShape[],
+  loc: SrcLoc,
+  blame: ts.Node,
+  leading?: readonly IrExpr[],
+): CompletedCallArgs {
+  const trailing: IrStmt[] = [];
+  const args = completeArgsInto(lowerer, argNodes, shapes, loc, blame, leading, trailing);
+  return { args, trailing };
+}
+
+/** `call` preceded by the surplus effects its completion carried. Only
+ * sound when `call` evaluates nothing of its own before invoking, which
+ * completeCallArgs' callers guarantee. */
+export function withTrailingEffects(call: IrExpr, trailing: readonly IrStmt[]): IrExpr {
+  if (trailing.length === 0) return call;
+  return { kind: "seqExpr", stmts: [...trailing], result: call, type: call.type, loc: call.loc };
+}
+
+function completeArgsInto(
+  lowerer: Lowerer,
+  argNodes: readonly ts.Expression[],
+  shapes: readonly ParamShape[],
+  loc: SrcLoc,
+  blame: ts.Node,
+  leading: readonly IrExpr[] | undefined,
+  /** Where surplus effects go when no argument position can carry them;
+   * null makes that case fence. */
+  trailing: IrStmt[] | null,
+): IrExpr[] {
   // Conversion eligibility can traverse the whole recursive parameter
   // graph. Ordinary calls and fixed tuples never need that analysis.
   const runtimeSpreads = argNodes.filter(
@@ -287,8 +335,18 @@ export function completeArgs(
     args[0] = { kind: "seqExpr", stmts, result: args[0]!, type: args[0]!.type, loc };
     return args;
   }
-  type ArgSource = ts.Expression | { ir: IrExpr; node?: ts.Expression | undefined };
-  const isIr = (s: ArgSource | undefined): s is { ir: IrExpr } =>
+  /** One argument position: a source node still to lower, or a value lowered
+   * ahead of the completion. `owes` names the evaluation a pre-lowered entry
+   * carries rather than having performed: a fixed tuple spread's fields read a
+   * hidden tuple local that the spread's operand initializes, so the entry's
+   * IR starts with that initialization. Entries already evaluated where they
+   * stood (leading values, forwarded slots) leave it unset. A call that cannot
+   * pass an entry must not assume the entry is effect-free: only `owes`'s own
+   * lowering says whether dropping it drops an observable effect. */
+  type ArgSource =
+    | ts.Expression
+    | { ir: IrExpr; node?: ts.Expression | undefined; owes?: IrExpr | undefined };
+  const isIr = (s: ArgSource | undefined): s is { ir: IrExpr; owes?: IrExpr | undefined } =>
     s !== undefined && !(s instanceof AstNode);
   const sources: ArgSource[] = leading?.map((ir) => ({ ir })) ?? [];
   for (const arg of argNodes) {
@@ -344,6 +402,9 @@ export function completeArgs(
       };
       sources.push({
         node: literal?.elements.nodes[i] as ts.Expression | undefined,
+        // Only the first field's IR initializes the tuple the others read;
+        // every later field is a plain read of it.
+        owes: i === 0 ? value : undefined,
         ir:
           i === 0
             ? {
@@ -450,85 +511,17 @@ export function completeArgs(
         if (absent && effect) return defaultAfterUndefined(effect, absent);
       }
       if (shape.type.kind === "f64") {
-        // A number parameter is a ToNumber sink in the native ABI, but NOT
-        // in Node: a call passes its argument through unchanged, so a
-        // non-null asserted value that still holds undefined at run time
-        // reaches the callee as undefined, and the callee's own checks see
-        // it. The native slot cannot hold undefined, and ToNumber would turn
-        // a missing value into NaN — a number a validating callee accepts.
-        // The asserted value therefore keeps v0.5.2's refusal at the slot:
-        // the unit arm throws when it is read instead of being converted.
-        // The argument lowers EXACTLY ONCE (never by re-lowering through
-        // lowerExprExpecting, which would duplicate side effects and hidden
-        // locals).
+        // A number parameter is a ToNumber sink in Node: a value the checker
+        // types number but whose runtime value may still be undefined — a
+        // non-null asserted dictionary read widened into an undefined-bearing
+        // union — computes NaN, as `undefined + n` does, instead of trapping
+        // at the parameter slot. 0.5.1 and pre-#4946 builds behaved this way.
+        // The argument lowers EXACTLY ONCE: the ToNumber treatment is decided
+        // from the lowered value's type, never by re-lowering through
+        // lowerExprExpecting (a second pass would duplicate side effects and
+        // hidden locals, doubling the work of nested numeric calls level by
+        // level).
         const value = lowerer.lowerExprBeforeSlotCoercion(arg, shape.type);
-        let assertedRead: ts.ElementAccessExpression | null = null;
-        {
-          let node: ts.Expression = arg;
-          while (ts.isParenthesizedExpression(node)) node = node.expression;
-          if (ts.isNonNullExpression(node)) {
-            let read: ts.Expression = node.expression;
-            while (ts.isParenthesizedExpression(read)) read = read.expression;
-            if (ts.isElementAccessExpression(read) && !read.questionDotToken) assertedRead = read;
-          }
-        }
-        if (assertedRead !== null && value.type.kind === "union") {
-          // A read whose every consumer treats undefined like NaN lowers to
-          // the numeric read already (the NaN-coded analysis proved the
-          // callee cannot tell the two apart), so the slot's conversion is
-          // Node-exact and nothing is refused.
-          if (lowerer.nanCodedReads?.isNumericRead(assertedRead) === true) {
-            const converted = lowerScalarUnionNumber(lowerer, value, arg, loc);
-            return converted ?? lowerer.coerceExistingInto(arg, value, shape.type);
-          }
-          const unionId = value.type.unionId;
-          const units = [
-            [lowerer.armTag(unionId, UNDEFINED_T), "undefined"] as const,
-            [lowerer.armTag(unionId, NULL_T), "null"] as const,
-          ].filter(([tag]) => tag >= 0);
-          if (units.length > 0) {
-            const held = lowerer.declareHiddenLocal("%callArgAsserted", value.type);
-            const present = (): IrExpr => varRef(held.id, value.type, loc);
-            // The present value converts exactly as the slot did before;
-            // only a unit arm differs, and it throws instead of becoming
-            // NaN (or 0 for null).
-            let result: IrExpr =
-              lowerScalarUnionNumber(lowerer, present(), arg, loc) ??
-              lowerer.coerceExistingInto(arg, present(), shape.type);
-            for (let i = units.length - 1; i >= 0; i--) {
-              const [tag, unit] = units[i]!;
-              result = {
-                kind: "ternary",
-                cond: {
-                  kind: "unionIsTag",
-                  unionId,
-                  tag,
-                  value: present(),
-                  negated: false,
-                  type: BOOL,
-                  loc,
-                },
-                then: nodeThrowExpr(
-                  1,
-                  "",
-                  `a non-null asserted value passed to a number parameter was ${unit} (Node passes ${unit} through; a native number cannot hold it)`,
-                  F64,
-                  loc,
-                ),
-                else_: result,
-                type: F64,
-                loc,
-              };
-            }
-            return {
-              kind: "seqExpr",
-              stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }],
-              result,
-              type: F64,
-              loc,
-            };
-          }
-        }
         const converted = lowerScalarUnionNumber(lowerer, value, arg, loc);
         return converted ?? lowerer.coerceExistingInto(arg, value, shape.type);
       }
@@ -708,12 +701,24 @@ export function completeArgs(
     // them through would break the one-signature contract (the validator
     // catches exactly that). Effect-free lowerings (literals, plain
     // reads, closures — the recordLit drop-field list) drop at compile
-    // time, JS-exact; an EFFECTFUL surplus (a call, an await, an
-    // assignment) has no evaluation slot in an expression-position
-    // completion, so it fences by name rather than being skipped without a diagnostic.
+    // time, JS-exact. Everything else still runs: a pre-lowered entry that
+    // carries its own evaluation (a fixed tuple spread's field, whose first
+    // value initializes the tuple the fields read) is evaluated after the
+    // last parameter and discarded, and an EFFECTFUL source argument (a
+    // call, an await, an assignment) has no evaluation slot in an
+    // expression-position completion, so it fences by name rather than
+    // being skipped without a diagnostic.
+    const effects: IrStmt[] = [];
     for (let i = positional.length; i < sources.length; i++) {
       const a = sources[i]!;
-      if (isIr(a)) continue; // pre-lowered leading values are effect-free
+      if (isIr(a)) {
+        // A pre-lowered entry is already evaluated, or owes an evaluation that
+        // is itself unobservable (a forwarded slot, a tuple the spread reads
+        // from a name): nothing of its own is left to run.
+        if (a.owes === undefined || isSafeToDiscard(a.owes)) continue;
+        effects.push(...discardedStatements(a.ir));
+        continue;
+      }
       if (ts.isSpreadElement(a)) {
         lowerer.unsupported(
           "SC1090",
@@ -730,8 +735,114 @@ export function completeArgs(
         );
       }
     }
+    if (effects.length > 0) runSurplusEffects(lowerer, out, effects, blame, trailing);
   }
   return out;
+}
+
+/** Whether `value` is built only from literals, so evaluating it later yields
+ * the same value: no read of a variable, field or element that an
+ * intervening effect could write. */
+function isLiteralTree(value: IrExpr): boolean {
+  switch (value.kind) {
+    case "numLit":
+    case "strLit":
+    case "boolLit":
+    case "unitLit":
+    case "fieldAbsent":
+      return true;
+    case "unary":
+    case "toBool":
+      return isLiteralTree(value.operand);
+    case "bin":
+    case "strConcat":
+      return isLiteralTree(value.left) && isLiteralTree(value.right);
+    case "unionWrap":
+    case "dynFrom":
+      return isLiteralTree(value.value);
+    default:
+      return false;
+  }
+}
+
+/** The statements that evaluate `value` and discard it: the statement frame a
+ * pre-lowered entry carries, then the value itself where reading it is
+ * observable. */
+function discardedStatements(value: IrExpr): IrStmt[] {
+  if (value.kind !== "seqExpr") return [{ kind: "exprStmt", expr: value, loc: value.loc }];
+  const stmts = [...value.stmts];
+  if (!isSafeToDiscard(value.result))
+    stmts.push({ kind: "exprStmt", expr: value.result, loc: value.result.loc });
+  return stmts;
+}
+
+/** Runs surplus `effects` where a completed call has no slot for them: after
+ * the last argument evaluates and before the call. The ABI has no slot past the
+ * parameters it names, so a surplus value the call cannot pass runs from the
+ * last argument's own position. The last argument's value is the one JS read
+ * BEFORE the surplus ran: `one(x, ...set())` passes x's old value even when
+ * set() writes x, so a value that discarding would not observe may still change
+ * under the effects. It is snapshotted into a hidden local ahead of them; only
+ * a literal tree, whose value nothing can change, moves behind them (as does a
+ * read of a unit-typed slot, which holds its one value whatever runs). A
+ * callee with no parameter at all has no position: the effects go to
+ * `trailing` for a call site that runs them before invoking, or fence. */
+function runSurplusEffects(
+  lowerer: Lowerer,
+  out: IrExpr[],
+  effects: readonly IrStmt[],
+  blame: ts.Node,
+  trailing: IrStmt[] | null,
+): void {
+  const at = out.length - 1;
+  const last = out[at];
+  if (last === undefined) {
+    if (trailing) {
+      trailing.push(...effects);
+      return;
+    }
+    // The callee names no parameter at all, and this call site evaluates
+    // something between its arguments and the call (a receiver, a callee
+    // value), so the completed call has no position to run them from.
+    lowerer.unsupported(
+      "SC1090",
+      blame,
+      "surplus arguments with side effects (JS evaluates surplus arguments to a function without a rest parameter, then drops them; only effect-free surplus arguments compile)",
+    );
+  }
+  const stmts: IrStmt[] = [];
+  let value = last;
+  if (value.kind === "seqExpr") {
+    stmts.push(...value.stmts);
+    value = value.result;
+  }
+  if (isLiteralTree(value) || (isUnitType(value.type) && isSafeToDiscard(value))) {
+    out[at] = {
+      kind: "seqExpr",
+      stmts: [...stmts, ...effects],
+      result: value,
+      type: value.type,
+      loc: last.loc,
+    };
+    return;
+  }
+  if (value.type.kind === "void" || isUnitType(value.type)) {
+    // No storage to hold a valueless slot's value while the surplus runs.
+    lowerer.unsupported(
+      "SC1090",
+      blame,
+      "surplus arguments with side effects on a call whose last parameter is void or unit-typed",
+    );
+  }
+  const staged = lowerer.declareHiddenLocal("%callArg", value.type);
+  stmts.push({ kind: "varDecl", localId: staged.id, init: value, loc: value.loc }, ...effects);
+  out[at] = {
+    kind: "seqExpr",
+    stmts,
+    result: { kind: "varRef", localId: staged.id, type: value.type, loc: value.loc },
+    type: value.type,
+    loc: last.loc,
+  };
 }
 
 /** The undefined arm of an undefined-armed union `type`, wrapped (a

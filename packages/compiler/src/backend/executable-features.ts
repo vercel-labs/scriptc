@@ -9,6 +9,7 @@ import { hasForeignFfiCallback } from "./ffi-callbacks.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { withRequiredLinkFeatures } from "./native-link-info-core.js";
 import { youngNurseryRequested } from "./young-nursery.js";
+import { observesStacks, uncaughtValuesAreNative } from "./stack-observations.js";
 
 /** Whether a build hands the program's sources to the emitter
  * (LlvmTargetOptions.debugSources): `--optimization dev` without
@@ -56,6 +57,12 @@ export function executableLinkFeatures(
     (features.dynSignalKey && features.http) ||
     features.fsWebStream ||
     (features.nodeIsland && features.eventTarget);
+  // The JavaScript object model build follows from its own fact or from the
+  // facts that share its define (a BigInt view, a mutable buffer, a handle's
+  // own properties). scr_json.c's object model build reads inherited
+  // members through scr_dyn_inherited_read, which scr_dyn_invoke.c defines,
+  // so the link carries that unit whichever fact named the object model.
+  const jsObjectModel = jsObjectModelFact(features);
   // A feature that calls into another feature's units links those too
   // (LINK_FEATURE_REQUIREMENTS), whichever fact selected it.
   const linked = withRequiredLinkFeatures({
@@ -71,9 +78,13 @@ export function executableLinkFeatures(
     fetch: features.fetch,
     ...(features.eventTarget || features.fsWebStream ? { eventTarget: true } : {}),
     ...(features.wasm ? { wasm: true } : {}),
+    ...(features.wasmJspi ? { wasmJspi: true } : {}),
+    // A program that loads a Node-API addon: links scr_napi.c and exports
+    // the napi_* ABI from the executable's dynamic symbol table.
+    ...(features.napi ? { napi: true } : {}),
     ...(features.warningReplace ? { warningReplace: true } : {}),
     ...(features.promiseRejectDyn ? { promiseRejectDyn: true } : {}),
-    ...(jsObjectModelFact(features) ? { jsObjectModel: true } : {}),
+    ...(jsObjectModel ? { jsObjectModel: true } : {}),
     mutableBuffers: features.mutableBuffers,
     ...(features.fsFlags ? { fsFlags: true } : {}),
     ...(features.fsExistsValue ? { fsExistsValue: true } : {}),
@@ -102,11 +113,19 @@ export function executableLinkFeatures(
     ...(features.zstd ? { zstd: true } : {}),
     assert: features.assert,
     inspect: features.inspect,
-    dynInvoke: features.dynInvoke || features.fsWebStream || features.fsOpenAsBlob,
+    dynInvoke: features.dynInvoke || features.fsWebStream || features.fsOpenAsBlob || jsObjectModel,
     dc: features.dc,
     dynAsync: features.dynAsync,
     ...(features.promiseGeneric ? { promiseGeneric: true } : {}),
     ...(features.dynTier ? { dynTier: true } : {}),
+    ...(!observesStacks(mod) &&
+    uncaughtValuesAreNative(mod) &&
+    !features.dynTier &&
+    !features.dynAsync &&
+    !features.nodeIsland &&
+    mod.workers !== true
+      ? { plainErrorHandling: true }
+      : {}),
     ...(features.streamDyn ? { streamDyn: true } : {}),
     ...(features.handleProps ? { handleProps: true } : {}),
     ...(features.childLifecycle ? { childLifecycle: true } : {}),
@@ -122,6 +141,7 @@ export function executableLinkFeatures(
     ...(features.declAdopt ? { declAdopt: true } : {}),
     ...(features.typeOrigins ? { typeOrigins: true } : {}),
     ...(features.dynForAwait ? { dynForAwait: true } : {}),
+    ...(features.dynArrayIter ? { dynArrayIter: true } : {}),
     ...(features.dynCollections ? { dynCollections: true } : {}),
     ...(features.dynIntegrityQueries ? { dynIntegrityQueries: true } : {}),
     ...(features.reflectProtoTarget ? { reflectProtoTarget: true } : {}),
@@ -133,7 +153,10 @@ export function executableLinkFeatures(
       : {}),
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
+    ...(features.ints ? { ints: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
+    ...(features.tracebacks ? { tracebacks: true } : {}),
+    ...(features.floatDigits ? { floatDigits: true } : {}),
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.eventsOnceSignal ? { eventsOnceSignal: true } : {}),
     ...(features.mime ? { mime: true } : {}),
@@ -207,6 +230,7 @@ export function executableLinkFeatures(
     x509: features.x509 || features.tls,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    ...(features.proxy ? { proxy: true } : {}),
     ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(features.icu ? { intl: true } : {}),

@@ -24,15 +24,19 @@ process.env.SCRIPTC_RUNTIME_PACK_CONFIG = JSON.stringify({
     minimum_os: "14.0",
   },
   targetArgs: ["-target", "arm64-apple-macosx14.0.0"],
+  // The ICU archive builds with Zig's C++ driver, which spells the target
+  // its own way.
+  zigTargetArgs: ["-target", "aarch64-macos.14.0"],
   // ld64 dead-strips Mach-O symbol subsections without an ELF-style compile
   // flag; the compiler passes -Wl,-dead_strip when it links.
   compileFlags: [],
-  // Intl over the system ICU: macOS ships libicucore (ICU 78, the same C API
-  // with symbol renaming off), so the pack links no ICU object and carries
-  // only the data file, which the compiler installs beside an Intl binary.
-  // The runtime opens the library and installs that data (see
-  // packages/runtime/src/scr_intl_icu_system.c).
-  icu: "system",
+  // Intl over ICU built into the pack, as linux-x64-gnu builds it: the
+  // pinned ICU 78.3 release compiles with Zig's C++ driver for this target,
+  // so an Intl binary prints what Node's ICU prints on every macOS release,
+  // not only one whose system libicucore happens to be the same major. The
+  // pack ships the same data file the Linux pack ships; programs without Intl
+  // link none of it.
+  icu: true,
   systemLibraries: [{ name: "System", predicate: true }],
 });
 await import("../../runtime-pack-common/scripts/build.mjs");

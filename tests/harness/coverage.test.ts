@@ -1578,11 +1578,16 @@ test("Node island policy from the command line: native, forced, off", () => {
       d.loc.file.includes("ni-typed"),
     ),
   ).toEqual([]);
-  expect(forced.violations.map((v) => v.code)).toEqual(["SC8003"]);
+  // ni-eval's only reason is code generated from strings, which compiles
+  // natively and throws where Node compiles it (SC6010): a native mark builds
+  // it rather than failing it as outside the native subset.
+  expect(forced.violations).toEqual([]);
   expect(forced.unknownPackages).toEqual(["not-a-dependency"]);
   const off = analyze(entry, { nodeIslands: { mode: "off" } }).coverage;
   expect(off.nodeIslands!.islands).toEqual([]);
-  expect(off.nodeIslands!.violations.map((v) => v.code)).toEqual(["SC8002", "SC8002", "SC8002"]);
+  // ni-eval (code from strings) compiles natively, so the two packages that
+  // cannot are the violations; the comment on the line above names them.
+  expect(off.nodeIslands!.violations.map((v) => v.code)).toEqual(["SC8002", "SC8002"]);
   expect(coveragePasses(off, "island-gaps")).toBe(false);
 });
 

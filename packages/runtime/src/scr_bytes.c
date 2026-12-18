@@ -557,7 +557,7 @@ double scr_bytes_byte_len(const ScrBytes *b) {
  * installs it, so a program without the fact pays one pointer test in front
  * of the view hooks below and links no registry at all. Defined in every
  * build: scr_wasm.c is built once and asks the unit the program links. */
-SCR_TL const ScrJsBufferOps *scr_js_buffer_ops = NULL;
+SCR_TL const ScrJsBufferOps *scr_js_buffer_ops;
 
 #ifdef SCR_JS_OBJECT_MODEL
 /* Records a view in the registry when the program may move buffers. */
@@ -3843,8 +3843,10 @@ static ScrBytes *scr_bytes_encode_str(ScrBytesSink *sink, const ScrStr *s, const
   }
   bool hex = scr_enc_is(enc, "hex");
   if (hex || scr_enc_is(enc, "base64") || scr_enc_is(enc, "base64url")) {
-    /* Node interprets encoded text as the low byte of each UTF-16 unit.
-     * ASCII can borrow storage; non-ASCII must preserve that truncation. */
+    /* Node interprets encoded text as the low byte of each UTF-16 unit, so
+     * "0İ0" keeps U+0130 as '0' and an astral pair contributes both low
+     * bytes. ASCII can borrow storage; other text must preserve that
+     * truncation. */
     ScrBytes *narrowed = NULL;
     if (!scr_str_known_ascii(s) && scr_bytes_ascii_prefix(in, n) != n) {
       ScrStr *latin1 = scr_str_new("latin1", 6);

@@ -225,8 +225,14 @@ interface SemanticChildren {
  * through, cached per file: one nodeAtSpan call per lifted closure would
  * otherwise walk the whole statement list from its first child at every
  * call. */
+const semanticChildrenByFile = new WeakMap<AstWireFile, Map<number, SemanticChildren>>();
+
 function semanticChildrenOf(wire: AstWireFile, index: number): SemanticChildren {
-  const byIndex = wire.semanticChildren;
+  let byIndex = semanticChildrenByFile.get(wire);
+  if (byIndex === undefined) {
+    byIndex = new Map();
+    semanticChildrenByFile.set(wire, byIndex);
+  }
   const cached = byIndex.get(index);
   if (cached !== undefined) return cached;
   const nodes: number[] = [];

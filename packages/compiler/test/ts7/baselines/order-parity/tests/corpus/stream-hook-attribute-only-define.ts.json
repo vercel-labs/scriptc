@@ -1,6 +1,0 @@
-{
- "order": [
-  "<repo>/tests/corpus/stream-hook-attribute-only-define.ts"
- ],
- "diags": []
-}

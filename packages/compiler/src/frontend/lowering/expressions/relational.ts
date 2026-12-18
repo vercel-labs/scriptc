@@ -49,6 +49,7 @@ import { lowerDgramSocketInstanceOf } from "../lower-dgram.js";
 import { lowerDnsResolverInstanceOf } from "../lower-dgram.js";
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { lowerZlibInstanceOf } from "../builtins/compression.js";
+import { lowerFsStreamInstanceOf } from "../builtins/filesystem.js";
 import { builtinModuleHasMember } from "../builtin-module-members.js";
 import {
   builtinNamespaceMemberTest,
@@ -665,6 +666,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   if (tlsServerTest !== null) return tlsServerTest;
   const rightClass = builtinClassRefOf(lowerer, expr.right);
   if (rightClass?.kind === "zlib") return lowerZlibInstanceOf(lowerer, expr, rightClass.mode, loc);
+  if (rightClass?.kind === "fsStream")
+    return lowerFsStreamInstanceOf(lowerer, expr, rightClass.readable, loc);
 
   if (rightClass?.kind === "collection") {
     const collection = rightClass.which === "Map" ? "map" : "set";
@@ -745,8 +748,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     const value = lowerer.lowerExpr(expr.left);
     // In a program that creates wrappers, a checked-dynamic value may be
     // one: the kind's prototype on its chain decides.
-    const wrapperKind = (["String", "Number", "Boolean"] as const).find((name) =>
-      lowerer.isStdlibGlobal(expr.right, name),
+    const wrapperKind = (["String", "Number", "Boolean", "BigInt", "Symbol"] as const).find(
+      (name) => lowerer.isStdlibGlobal(expr.right, name),
     );
     if (
       wrapperKind &&
@@ -828,7 +831,29 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     if (eventKind >= 0) {
       const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
       const kind: IrExpr = { kind: "numLit", value: eventKind, type: F64, loc };
-      return { kind: "libCall", fn: "event.is", args: [value, kind], type: BOOL, loc };
+      const test: IrExpr = {
+        kind: "libCall",
+        fn: "event.is",
+        args: [value, kind],
+        type: BOOL,
+        loc,
+      };
+      const load = lowerer.httpMemberReceiverLoad(expr.right, loc);
+      if (load === null) return test;
+      const held = lowerer.declareHiddenLocal("%eventTested", DYN);
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }, load],
+        result: {
+          kind: "libCall",
+          fn: "event.is",
+          args: [varRef(held.id, DYN, loc), kind],
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      };
     }
   }
   {
@@ -1379,13 +1404,12 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
         loc,
       );
     }
-    // `this instanceof Glob` in a JavaScript constructor function: the
-    // function's prototype against the value's prototype chain.
-    if (
-      constructor?.type.kind === "func" &&
-      isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
-      lowerer.dynConvertible(constructor.type)
-    ) {
+    // `value instanceof F` for a function value (a typed function
+    // declaration or expression included): Node's OrdinaryHasInstance over
+    // the function's CURRENT `prototype` — a writable slot a program may
+    // replace, so the answer comes from the value at run time, never from
+    // the static class graph.
+    if (constructor?.type.kind === "func" && lowerer.dynConvertible(constructor.type)) {
       const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
       return {
         kind: "libCall",
@@ -1594,13 +1618,7 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   // constructor function inheriting from it, or Object.create over an
   // error's prototype) is an instance as well. The marker test alone
   // misses those objects, and a program need not name Error.prototype for
-  // one to exist (the prototype can come from Object.getPrototypeOf; the
-  // fact is false only when the program has no such source at all).
-  if (left.type.kind === "dyn" && target.def.name === "%Error" && !lowerer.errorPrototypeValues) {
-    return { kind: "dynTest", test: "error", value: left, type: BOOL, loc };
-  }
-  // An object whose prototype chain reaches Error.prototype (an ES5
-  // constructor function inheriting from it) is an instance as well.
+  // one to exist (the prototype can come from Object.getPrototypeOf).
   if (left.type.kind === "dyn" && target.def.name === "%Error") {
     const local = lowerer.declareHiddenLocal("%instanceofValue", DYN);
     const value = varRef(local.id, DYN, loc);
@@ -3065,10 +3083,7 @@ export function lowerInExpression(
         result: {
           kind: "libCall",
           fn: "dyn.in",
-          args: [
-            lowerer.coerceToExpected(lowerer.lowerExpr(receiver), DYN),
-            varRef(key.id, STRING, loc),
-          ],
+          args: [lowerer.coerceToExpected(receiver.value, DYN), varRef(key.id, STRING, loc)],
           type: BOOL,
           loc,
         },
@@ -3747,6 +3762,24 @@ export function lowerInExpression(
         continue;
       }
       const shape = arm.kind === "record" ? lowerer.shapes.get(arm.shapeId) : undefined;
+      // A typed array arm (`Uint8Array | undefined`, `Uint8Array |
+      // Float64Array`): a literal member name answers Node's prototype
+      // chain for the arm's kind, exactly the lone-receiver path below.
+      // An element index and a Buffer-only name depend on the value and
+      // keep the fence.
+      if (arm.kind === "bytes") {
+        if (key === "-0" || String(Number(key)) === key) {
+          staticAnswers = false;
+          break;
+        }
+        const has = typedArrayHasMember(key, arm.elem === "u8");
+        if (has === null) {
+          staticAnswers = false;
+          break;
+        }
+        answers.push({ tag, has, arm });
+        continue;
+      }
       if (!shape || shape.tuple) {
         staticAnswers = false;
         break;

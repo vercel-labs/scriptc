@@ -1,6 +1,0 @@
-{
- "order": [
-  "<repo>/tests/corpus/stream-hook-readonly-unrelated-assign.mjs"
- ],
- "diags": []
-}

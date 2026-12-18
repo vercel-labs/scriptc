@@ -15,17 +15,6 @@ import {
   WASM32_WASI_TARGET,
 } from "../../packages/compiler/src/backend/targets.js";
 import { ts7Executable } from "../../packages/compiler/src/frontend/ts7/rpc-api.js";
-import { loadQuarantine, quarantineEntry, today } from "../../scripts/ci-quarantine.mjs";
-
-/** A test the quarantine covers but this lane cannot honour: the wasm32 lane runs
- * vitest directly rather than through scripts/ci-test.mjs, so a deferred test
- * skips here instead of failing the lane. */
-const deferred = (name: string): boolean =>
-  quarantineEntry(
-    { file: "tests/harness/wasm-library.test.ts", name },
-    loadQuarantine(),
-    today(),
-  ) !== undefined;
 
 // Run both compiler drivers against the same real checker transport in this
 // harness. The production bootstrap separately exercises the native transport.
@@ -392,9 +381,9 @@ describe.skipIf(!hasZig || !hasWasmPack).each(["node", "native"] as const)(
       }
     });
 
-    for (const optimization of ["release", "dev"] as const) {
-      const name = `published three.js computes animated camera-space vertices in ${optimization}`;
-      test.skipIf(deferred(name))(name, async () => {
+    test.each(["release", "dev"])(
+      "published three.js computes animated camera-space vertices in %s",
+      async (optimization) => {
         const threeProfile = JSON.parse(await readFile(join(fixture, "three.json"), "utf8"));
         const profilePath = join(directory, `three-${optimization}.json`);
         await writeFile(
@@ -458,7 +447,7 @@ describe.skipIf(!hasZig || !hasWasmPack).each(["node", "native"] as const)(
         api.app_collect();
         api.app_init();
         expect(api.app_frame(0, 1)).toBe(24);
-      });
-    }
+      },
+    );
   },
 );

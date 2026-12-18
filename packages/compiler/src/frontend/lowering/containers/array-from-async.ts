@@ -1,4 +1,4 @@
-import { boolLit, numLit, varRef } from "../../../ir/build.js";
+import { boolLit, dynUndefinedExpr, numLit, varRef } from "../../../ir/build.js";
 import * as ts from "../../ts7/adapter.js";
 import type { Lowerer } from "../lowerer.js";
 import {
@@ -14,29 +14,37 @@ import {
   type IrStmt,
   type IrType,
   type SrcLoc,
-  typeEquals,
+  isUnitType,
 } from "../../../ir/ir.js";
 import { locOf } from "../../program.js";
 import { arrayValueRead, arrayValueStore, arrayValueType } from "../array-values.js";
 import { newFnCtx } from "../function-context.js";
 import { lowerArrayCallback } from "./callback-arguments.js";
 import { extractIteratorValue, resultRecordOf, type GenType } from "../lower-generators.js";
+import {
+  maybePromiseAwaitValue,
+  maybePromiseSettledType,
+  promiseArmedUnionOf,
+  type MaybePromiseUnion,
+} from "../maybe-promise.js";
 
-/** `Array.fromAsync(source, mapFn?)` over an array or an async generator,
- * as an async helper with the spec's loop:
+/** `Array.fromAsync(source, mapFn?, thisArg?)` over an array, a string, a
+ * Set or an async generator, as an async helper with the spec's loop:
  *
  *   const out = []; let k = 0;
- *   for await (const v of source) out.push(mapFn ? await mapFn(v, k++) : v);
+ *   for await (const v of source) out.push(mapFn ? await mapFn.call(thisArg, v, k++) : v);
  *   return out;
  *
  * An array iterates through the async-from-sync iterator: each element is
  * awaited (a promise element through its promise, any other value as one
  * resolved promise), and the iterator result is awaited again, which the
  * helper spells as the same microtask hops the `for await` array loop
- * takes. An async generator is driven directly: each next() result is
- * awaited once and its value is used as is. A throwing or rejecting mapFn,
- * and a rejected array element, close the iterator before the returned
- * promise rejects. Null when this is not an `Array.fromAsync` call. */
+ * takes. A source that mixes values and promises awaits each element the
+ * same way, its union tag deciding. An async generator is driven directly:
+ * each next() result is awaited once and its value is used as is. A
+ * throwing or rejecting mapFn, and a rejected array element, close the
+ * iterator before the returned promise rejects. Null when this is not an
+ * `Array.fromAsync` call. */
 export function lowerArrayFromAsyncCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -47,11 +55,11 @@ export function lowerArrayFromAsyncCall(
   if (access.name.text !== "fromAsync") return null;
   const loc = locOf(call);
   const args = call.arguments.nodes;
-  if (args.length < 1 || args.length > 2 || args.some(ts.isSpreadElement)) {
+  if (args.length < 1 || args.length > 3 || args.some(ts.isSpreadElement)) {
     lowerer.noLowering(
       `Array.fromAsync with ${args.length} arguments`,
       call,
-      "pass the source and an optional mapping function",
+      "pass the source, an optional mapping function, and its optional thisArg",
     );
   }
   const resultT = lowerer.mapTypeOf(lowerer.typeOf(call));
@@ -85,6 +93,8 @@ export function lowerArrayFromAsyncCall(
     );
   }
   let mapper: (IrExpr & { type: IrType & { kind: "func" } }) | null = null;
+  let mapMaybe: MaybePromiseUnion | null = null;
+  let mapSettledT: IrType | null = null;
   if (args[1]) {
     const callback = lowerArrayCallback(lowerer, args[1], [step.valueT], outT);
     if (callback.arity > 2)
@@ -92,13 +102,18 @@ export function lowerArrayFromAsyncCall(
     mapper = callback.fnArg;
     const ret = mapper.type.ret;
     if (ret.kind !== "promise" && !nonThenable(lowerer, ret)) {
-      lowerer.noLowering(
-        "an Array.fromAsync mapping function whose result may be a promise or thenable",
-        args[1],
-        "return a value or a Promise",
-      );
+      mapMaybe = promiseArmedUnionOf(lowerer, ret);
+      mapSettledT = mapMaybe === null ? null : maybePromiseSettledType(lowerer, mapMaybe);
+      if (mapSettledT === null || isUnitType(mapSettledT)) {
+        lowerer.noLowering(
+          "an Array.fromAsync mapping function whose result may be a promise or thenable",
+          args[1],
+          "return a value, a Promise, or a union of the two",
+        );
+      }
     }
   }
+  const thisArg: IrExpr | null = args[2] ? lowerer.lowerExprExpecting(args[2], DYN) : null;
   const name = `%array.fromAsync.${lowerer.liftedFns.length}`;
   const context = newFnCtx(false, null, null, outT);
   context.isAsync = true;
@@ -107,10 +122,14 @@ export function lowerArrayFromAsyncCall(
     const src = lowerer.declareHiddenLocal("source", source.type);
     const params: IrParam[] = [{ localId: src.id, name: "source", type: source.type }];
     let mapperRef: (IrExpr & { type: IrType & { kind: "func" } }) | null = null;
+    let thisRef: IrExpr | null = null;
     if (mapper) {
       const local = lowerer.declareHiddenLocal("mapFn", mapper.type);
       params.push({ localId: local.id, name: "mapFn", type: mapper.type });
       mapperRef = { kind: "varRef", localId: local.id, type: mapper.type, loc };
+      const thisLocal = lowerer.declareHiddenLocal("%fromAsyncThis", DYN);
+      params.push({ localId: thisLocal.id, name: "thisArg", type: DYN });
+      thisRef = varRef(thisLocal.id, DYN, loc);
     }
     const out = lowerer.declareHiddenLocal("%fromAsyncOut", outT);
     const k = lowerer.declareHiddenLocal("%fromAsyncIndex", F64);
@@ -119,16 +138,19 @@ export function lowerArrayFromAsyncCall(
     const append = (value: IrExpr): IrStmt[] => {
       const stmts: IrStmt[] = [];
       let item = value;
-      if (mapperRef) {
+      if (mapperRef && thisRef) {
         const mapped: IrExpr = {
           kind: "callValue",
           callee: mapperRef,
           args: [value, kRef].slice(0, mapperRef.type.params.length),
+          receiver: thisRef,
           type: mapperRef.type.ret,
           loc,
         };
         if (mapped.type.kind === "promise") {
           item = { kind: "awaitExpr", value: mapped, type: mapped.type.inner, loc };
+        } else if (mapMaybe !== null && mapSettledT !== null) {
+          item = maybePromiseAwaitValue(lowerer, args[1]!, mapped, mapMaybe, mapSettledT, loc);
         } else {
           // Await of a value that is not a thenable: one resolved promise.
           const held = lowerer.declareHiddenLocal("%fromAsyncMapped", mapped.type);
@@ -136,25 +158,12 @@ export function lowerArrayFromAsyncCall(
           item = varRef(held.id, held.type, loc);
         }
       }
-      stmts.push(
-        arrayValueStore(
-          lowerer,
-          varRef(out.id, outT, loc),
-          kRef,
-          // arrayValueStore stores an undefined arm (a hole) as undefined.
-          typeEquals(item.type, outT.elem) || item.type.kind === "union"
-            ? item
-            : lowerer.coerceToExpected(item, outT.elem),
-          outT.elem,
-          loc,
-        ),
-        {
-          kind: "assign",
-          localId: k.id,
-          value: { kind: "bin", op: "+", left: kRef, right: numLit(1, loc), type: F64, loc },
-          loc,
-        },
-      );
+      stmts.push(arrayValueStore(lowerer, varRef(out.id, outT, loc), kRef, item, outT.elem, loc), {
+        kind: "assign",
+        localId: k.id,
+        value: { kind: "bin", op: "+", left: kRef, right: numLit(1, loc), type: F64, loc },
+        loc,
+      });
       return stmts;
     };
     const body: IrStmt[] = [
@@ -183,7 +192,7 @@ export function lowerArrayFromAsyncCall(
   return {
     kind: "call",
     callee: name,
-    args: mapper ? [source, mapper] : [source],
+    args: mapper ? [source, mapper, thisArg ?? dynUndefinedExpr(loc)] : [source],
     type: resultT,
     loc,
   };
@@ -385,10 +394,13 @@ function closeGenerator(
 /** The `for await` array loop (lowerForOf's async-from-sync form): two
  * hops per element that is not a promise, the element's own await plus
  * one hop for a promise element, two hops before the final done result,
- * and one hop to close the iterator when the body completes abruptly. */
+ * and one hop to close the iterator when the body completes abruptly. An
+ * array that mixes values and promises awaits each element the same way,
+ * its union tag deciding, and takes the same two hops. */
 function arraySourceStep(lowerer: Lowerer, node: ts.Expression, elem: IrType): SourceStep {
   const yieldedT = arrayValueType(lowerer, elem);
   let promiseTag: number | null = null;
+  let maybe: MaybePromiseUnion | null = null;
   let valueT = yieldedT;
   const promiseElem = elem.kind === "promise" ? elem : null;
   if (
@@ -399,11 +411,15 @@ function arraySourceStep(lowerer: Lowerer, node: ts.Expression, elem: IrType): S
     promiseTag = lowerer.armTag(yieldedT.unionId, promiseElem);
     valueT = lowerer.withUndefinedArm(promiseElem.inner);
   } else if (!nonThenable(lowerer, elem)) {
-    lowerer.noLowering(
-      "Array.fromAsync over array values that may be promises or thenables",
-      node,
-      "use an array of values or an array of promises",
-    );
+    maybe = promiseArmedUnionOf(lowerer, yieldedT);
+    valueT = maybe === null ? yieldedT : maybePromiseSettledType(lowerer, maybe);
+    if (maybe === null || isUnitType(valueT)) {
+      lowerer.noLowering(
+        "Array.fromAsync over array values that may be promises or thenables",
+        node,
+        "use an array of values, an array of promises, or an array that mixes them",
+      );
+    }
   }
   return {
     valueT,
@@ -441,6 +457,11 @@ function arraySourceStep(lowerer: Lowerer, node: ts.Expression, elem: IrType): S
       if (promiseTag !== null) {
         next.push(
           awaitInto({ kind: "awaitUnionExpr", value: read, promiseTag, type: valueT, loc }),
+          hop(loc),
+        );
+      } else if (maybe !== null) {
+        next.push(
+          awaitInto(maybePromiseAwaitValue(lowerer, node, read, maybe, valueT, loc)),
           hop(loc),
         );
       } else {
@@ -506,9 +527,10 @@ function arraySourceStep(lowerer: Lowerer, node: ts.Expression, elem: IrType): S
 
 /** The `for await` Set loop: each live entry of the collection's native
  * iterator is an element, awaited through the async-from-sync form (two
- * hops per non-promise element, two before the final done result, and one
- * to close the iterator when the body completes abruptly — the array
- * source's timing). The walk stays live: the element is read through the
+ * hops per element, two before the final done result, and one to close the
+ * iterator when the body completes abruptly — the array source's timing).
+ * A Set that mixes values and promises awaits each entry the same way, its
+ * union tag deciding. The walk stays live: the element is read through the
  * collection's typed entry intrinsic at the runtime iterator's current
  * index, so an entry the mapping function adds is seen and a deleted one
  * is skipped, exactly as Node's Set iterator behaves. */
@@ -518,21 +540,27 @@ function setSourceStep(
   collT: IrType & { kind: "set" },
 ): SourceStep {
   const elem = collT.elem;
-  if (!nonThenable(lowerer, elem)) {
-    lowerer.noLowering(
-      "Array.fromAsync over a Set whose values may be promises or thenables",
-      node,
-      "use a Set of values or an array of promises",
-    );
+  const promiseElem = elem.kind === "promise" ? elem : null;
+  const maybe = promiseElem === null ? promiseArmedUnionOf(lowerer, elem) : null;
+  let valueT = promiseElem === null ? elem : promiseElem.inner;
+  if (promiseElem === null) {
+    if (maybe !== null) valueT = maybePromiseSettledType(lowerer, maybe);
+    if (maybe === null ? !nonThenable(lowerer, elem) : isUnitType(valueT)) {
+      lowerer.noLowering(
+        "Array.fromAsync over a Set whose values may be promises or thenables",
+        node,
+        "use a Set of values, a Set of promises, or a Set that mixes them",
+      );
+    }
   }
   return {
-    valueT: elem,
+    valueT,
     loop(source, append, loc) {
       const coll = lowerer.declareHiddenLocal("%fromAsyncSet", collT);
       const native = lowerer.declareHiddenLocal("%fromAsyncIterator", DYN);
       const index = lowerer.declareHiddenLocal("%fromAsyncEntry", F64);
       index.mutable = true;
-      const value = lowerer.declareHiddenLocal("%fromAsyncValue", elem);
+      const value = lowerer.declareHiddenLocal("%fromAsyncValue", valueT);
       value.mutable = true;
       const needsClose = lowerer.declareHiddenLocal("%fromAsyncNeedsClose", BOOL);
       needsClose.mutable = true;
@@ -544,6 +572,36 @@ function setSourceStep(
         value: boolLit(on, loc),
         loc,
       });
+      const read: IrExpr = {
+        kind: "setIntrinsic",
+        method: "iterKey",
+        receiver: collRef,
+        args: [indexRef],
+        type: elem,
+        loc,
+      };
+      const awaitInto = (awaited: IrExpr): IrStmt => {
+        const error = lowerer.declareHiddenLocal("%fromAsyncNextError", CAUGHT);
+        return {
+          kind: "tryCatch",
+          tryBody: [{ kind: "assign", localId: value.id, value: awaited, loc }],
+          catchBody: [hop(loc), hop(loc), { kind: "rethrow", localId: error.id, loc }],
+          catchLocalId: error.id,
+          finallyBody: null,
+          loc,
+        };
+      };
+      const next: IrStmt[] = [];
+      if (elem.kind === "promise") {
+        next.push(awaitInto({ kind: "awaitExpr", value: read, type: elem.inner, loc }), hop(loc));
+      } else if (maybe !== null) {
+        next.push(
+          awaitInto(maybePromiseAwaitValue(lowerer, node, read, maybe, valueT, loc)),
+          hop(loc),
+        );
+      } else {
+        next.push({ kind: "assign", localId: value.id, value: read, loc }, hop(loc), hop(loc));
+      }
       const loop: IrStmt = {
         kind: "while",
         cond: boolLit(true, loc),
@@ -575,23 +633,9 @@ function setSourceStep(
             else_: null,
             loc,
           },
-          {
-            kind: "assign",
-            localId: value.id,
-            value: {
-              kind: "setIntrinsic",
-              method: "iterKey",
-              receiver: collRef,
-              args: [indexRef],
-              type: elem,
-              loc,
-            },
-            loc,
-          },
-          hop(loc),
-          hop(loc),
+          ...next,
           setClose(true),
-          ...append(varRef(value.id, elem, loc)),
+          ...append(varRef(value.id, valueT, loc)),
         ],
         loc,
       };

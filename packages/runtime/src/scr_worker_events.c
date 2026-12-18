@@ -3,6 +3,7 @@
 
 #ifdef SCR_WORKERS
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef _WIN32
@@ -593,9 +594,57 @@ static void scr_post_warning(ScrStr *message /* moves in */) {
  * argument, the `transfer` member of an options object, and a Worker's
  * transferList option (whose refusals are a DataCloneError rather than the
  * message forms' TypeError). */
-enum { SCR_TRANSFER_POST, SCR_TRANSFER_OPTIONS, SCR_TRANSFER_WORKER };
+enum { SCR_TRANSFER_POST, SCR_TRANSFER_OPTIONS, SCR_TRANSFER_OPTIONS_VALUE, SCR_TRANSFER_WORKER };
 
-static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
+/* ERR_WORKER_HANDLE_NOT_TRANSFERABLE for a listed node:net handle, with
+ * Node's text naming net.<class> in front of its shared tail. */
+static void scr_worker_throw_net_untransferable(const char *cls) {
+  static const char tail[] = " cannot be transferred in its current state; it must be a freshly created or "
+                             "accepted handle that has not started reading and has no pending writes";
+  char message[192];
+  int n = snprintf(message, sizeof message, "net.%s%s", cls, tail);
+  if (n < 0) n = 0;
+  if ((size_t)n >= sizeof message) n = (int)sizeof message - 1;
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, (size_t)n, "ERR_WORKER_HANDLE_NOT_TRANSFERABLE");
+}
+
+/* Node's duplicate-entry refusal for a node:net handle. */
+static void scr_worker_throw_net_duplicate(const char *cls) {
+  char message[64];
+  snprintf(message, sizeof message, "Transfer list contains duplicate %s", cls);
+  scr_throw_domex("DataCloneError", message);
+}
+
+/* The net unit's transfer guard through a weak reference, so a worker build
+ * without node:net links. Mach-O refuses an undefined weak reference in an
+ * executable, so Apple gets a weak definition that answers NULL. */
+#if defined(__APPLE__)
+__attribute__((weak)) const char *scr_net_transfer_name(const ScrDyn *value, bool *refused,
+                                                        const char **state_cls) {
+  (void)value;
+  (void)state_cls;
+  *refused = false;
+  return NULL;
+}
+static bool scr_net_transfer_available(void) {
+  return true;
+}
+#else
+extern const char *scr_net_transfer_name(const ScrDyn *value, bool *refused,
+                                         const char **state_cls) __attribute__((weak));
+static bool scr_net_transfer_available(void) {
+  return scr_net_transfer_name != NULL;
+}
+#endif
+
+static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form, const ScrWorkerView *source) {
+  if (scr_dyn_iterates_by_protocol(arg)) {
+    ScrDyn *items = scr_dyn_destructure_rest(arg, NULL);
+    if (!items) return NULL;
+    ScrDyn *result = scr_worker_transfer_list_form(items, form, source);
+    scr_dyn_release(items);
+    return result;
+  }
   ScrDyn *value = arg;
   ScrDyn *own = NULL;
   if (value->kind == SCR_DYN_TYPED_REF) {
@@ -612,18 +661,45 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
     scr_dyn_release(own);
     return NULL;
   }
-  if (value->kind == SCR_DYN_OBJ && form != SCR_TRANSFER_WORKER) {
-    ScrDyn *list = scr_dyn_obj_get(value, "transfer", 8);
-    ScrDyn *result =
-        list ? scr_worker_transfer_list_form(list, SCR_TRANSFER_OPTIONS) : NULL;
+  if (form != SCR_TRANSFER_WORKER && form != SCR_TRANSFER_OPTIONS_VALUE &&
+      (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_PROXY ||
+       value->kind == SCR_DYN_TYPED_REF)) {
+    ScrDyn *list = scr_dyn_option_read(value, "transfer", 8);
+    if (!list) {
+      scr_dyn_release(own);
+      return NULL;
+    }
+    ScrDyn *result = list->kind == SCR_DYN_UNDEF
+                       ? NULL : scr_worker_transfer_list_form(list, SCR_TRANSFER_OPTIONS_VALUE, source);
+    scr_dyn_release(list);
     scr_dyn_release(own);
     return result;
   }
+  if (value->kind != SCR_DYN_ARR) {
+    ScrDynKind kind = value->kind;
+    bool object_like = kind == SCR_DYN_OBJ || kind == SCR_DYN_HANDLE || kind == SCR_DYN_PROXY ||
+                       kind == SCR_DYN_TYPED_REF || kind == SCR_DYN_BYTES;
+    int iterable = object_like ? scr_dyn_iterable_kind(value) : 0;
+    if (iterable < 0) {
+      scr_dyn_release(own);
+      return NULL;
+    }
+    if (iterable > 0) {
+      ScrDyn *items = scr_dyn_destructure_rest(value, NULL);
+      scr_dyn_release(own);
+      if (!items) return NULL;
+      own = items;
+      value = items;
+    }
+  }
+  /* A Set is an iterable Node would walk and this build refuses by name;
+   * everything else is Node's "must be an iterable" TypeError. */
   if (value->kind == SCR_DYN_ARR) {
     if (value->v.arr.len == 0) {
       scr_dyn_release(own);
       return NULL;
     }
+    const char *net_refusal = NULL;
     for (size_t i = 0; i < value->v.arr.len; i++) {
       ScrDyn *item = value->v.arr.items[i];
       if (item && scr_worker_is_marked_untransferable(item)) {
@@ -636,6 +712,11 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
        * ArrayBuffer or SharedArrayBuffer keeps the documented refusal. */
       if (item && item->kind == SCR_DYN_HANDLE && item->v.handle.tag == SCR_DYNH_MESSAGE_PORT) {
         const ScrWorkerView *port_view = item->v.handle.ptr;
+        if (source != NULL && port_view == source) {
+          scr_dyn_release(own);
+          scr_throw_domex("DataCloneError", "Transfer list contains source port");
+          return NULL;
+        }
         if (port_view->detached || port_view->closed) {
           scr_dyn_release(own);
           scr_throw_domex("DataCloneError", "MessagePort in transfer list is already detached");
@@ -652,6 +733,24 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
           }
         }
         continue;
+      }
+      if (item != NULL && item->kind == SCR_DYN_HANDLE && scr_net_transfer_available()) {
+        bool refused = false;
+        const char *state_cls = NULL;
+        const char *name = scr_net_transfer_name(item, &refused, &state_cls);
+        if (name != NULL) {
+          for (size_t j = 0; j < i; j++) {
+            const ScrDyn *earlier = value->v.arr.items[j];
+            if (earlier && earlier->kind == SCR_DYN_HANDLE && earlier->v.handle.tag == item->v.handle.tag &&
+                earlier->v.handle.ptr == item->v.handle.ptr) {
+              scr_dyn_release(own);
+              scr_worker_throw_net_duplicate(name);
+              return NULL;
+            }
+          }
+          if (refused && net_refusal == NULL) net_refusal = state_cls;
+          continue;
+        }
       }
 #ifdef SCR_JS_OBJECT_MODEL
       /* A listed buffer: Node refuses a shared one as invalid and a
@@ -689,40 +788,30 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
       scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
       return NULL;
     }
+    if (net_refusal != NULL) {
+      scr_dyn_release(own);
+      scr_worker_throw_net_untransferable(net_refusal);
+      return NULL;
+    }
     ScrDyn *result = scr_dyn_retain(value);
     scr_dyn_release(own);
     return result;
   }
-  ScrDynKind kind = value->kind;
-  ScrDynHandleTag tag = kind == SCR_DYN_HANDLE ? value->v.handle.tag : (ScrDynHandleTag)0;
   scr_dyn_release(own);
   if (form == SCR_TRANSFER_WORKER) {
     scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
     return NULL;
   }
-  /* A Set is an iterable Node would walk and this build refuses by name;
-   * everything else is Node's "must be an iterable" TypeError. */
-  if (kind == SCR_DYN_HANDLE && tag == SCR_DYNH_SET) {
-    scr_worker_refusal("This postMessage transfer argument is not supported yet");
-    return NULL;
-  }
-  const char *message = form == SCR_TRANSFER_OPTIONS
+  const char *message = form == SCR_TRANSFER_OPTIONS || form == SCR_TRANSFER_OPTIONS_VALUE
                             ? "Optional options.transfer argument must be an iterable"
                             : "Optional transferList argument must be an iterable";
   scr_throw_error_msg_code(SCR_ERR_TYPE, message, strlen(message), "ERR_INVALID_ARG_TYPE");
   return NULL;
 }
 
-static ScrDyn *scr_worker_transfer_list(ScrDyn *arg) {
-  return scr_worker_transfer_list_form(arg, SCR_TRANSFER_POST);
-}
-
-static bool scr_worker_transfer_has(const ScrDyn *transfer, const ScrWorkerView *view) {
-  for (size_t i = 0; i < transfer->v.arr.len; i++) {
-    const ScrDyn *item = transfer->v.arr.items[i];
-    if (item && item->kind == SCR_DYN_HANDLE && item->v.handle.ptr == view) return true;
-  }
-  return false;
+/* postMessage's transfer list: the posting port may not list itself. */
+static ScrDyn *scr_worker_transfer_list(ScrDyn *arg, const ScrWorkerView *source) {
+  return scr_worker_transfer_list_form(arg, SCR_TRANSFER_POST, source);
 }
 
 /* Whether a method name is `name`: first characters compare inline, so
@@ -1096,13 +1185,8 @@ static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *metho
       }
       return NULL;
     }
-    ScrDyn *transfer = argc > 1 ? scr_worker_transfer_list(args[1]) : NULL;
+    ScrDyn *transfer = argc > 1 ? scr_worker_transfer_list(args[1], view) : NULL;
     if (scr_exc_pending()) return NULL;
-    if (transfer && scr_worker_transfer_has(transfer, view)) {
-      scr_dyn_release(transfer);
-      scr_throw_domex("DataCloneError", "Transfer list contains source port");
-      return NULL;
-    }
     /* Node's self-post case: the transfer list names this port's entangled
      * other end, so a transfer loses the channel. The warning follows a
      * transfer that actually happened (a clone that fails leaves the
@@ -1423,7 +1507,18 @@ static ScrDyn *scr_worker_limits_object(const double limits[4]) {
 
 /* worker[Symbol.asyncDispose] */
 static ScrDyn *scr_worker_symbol_get(void *ptr, const ScrDyn *key) {
-  (void)ptr;
+  ScrWorkerView *view = ptr;
+  const ScrDyn *tag_symbol = scr_dyn_to_string_tag_symbol();
+  if (tag_symbol && key->kind == SCR_DYN_SYMBOL &&
+      key->v.symbol.value == tag_symbol->v.symbol.value) {
+    if (view->port || view->channel) {
+      ScrStr *tag = scr_str_new("EventTarget", 11);
+      ScrDyn *value = scr_dyn_new_str(tag);
+      scr_str_release(tag);
+      return value;
+    }
+    return NULL;
+  }
   if (!scr_dyn_is_async_dispose_symbol(key)) return NULL;
   ScrClosure *closure = scr_closure_new((void *)&scr_worker_async_dispose_call, 0);
   return scr_dyn_new_func(closure, &scr_worker_async_dispose_call, 0, "()", "[Symbol.asyncDispose]");
@@ -2104,6 +2199,7 @@ static bool scr_worker_events_install(void) {
   static const ScrDynHandleOps port_ops = {
     .cls = "MessagePort", .retain = scr_worker_view_retain, .release = scr_worker_view_release,
     .invoke = scr_worker_view_invoke, .get = scr_worker_view_get, .set = scr_worker_view_set,
+    .symbol_get = scr_worker_symbol_get,
   };
   scr_dyn_handle_install(SCR_DYNH_WORKER, &worker_ops);
   scr_dyn_handle_install(SCR_DYNH_MESSAGE_PORT, &port_ops);
@@ -2312,6 +2408,7 @@ ScrDyn *scr_worker_broadcast_channel(ScrDyn *args) {
     static const ScrDynHandleOps broadcast_ops = {
       .cls = "BroadcastChannel", .retain = scr_worker_view_retain, .release = scr_worker_view_release,
       .invoke = scr_broadcast_invoke, .get = scr_broadcast_get, .set = scr_broadcast_set,
+      .symbol_get = scr_worker_symbol_get,
     };
     scr_dyn_handle_install(SCR_DYNH_BROADCAST_CHANNEL, &broadcast_ops);
   }
@@ -2506,21 +2603,24 @@ static ScrArr *scr_worker_arguments(ScrStr *filename, ScrDyn *argv) {
     return result;
   }
   if (argv->kind != SCR_DYN_UNDEF && argv->kind != SCR_DYN_ARR) {
-    scr_dyn_arg_type_fail("options.argv", "an instance of Array", argv);
+    scr_dyn_prop_type_fail("options.argv", "an instance of Array", argv);
     return NULL;
   }
   ScrArr *arguments = scr_arr_new(SCR_ELEM_STR, 0);
   scr_arr_push_ref(arguments, scr_str_retain(filename));
-  if (argv->kind == SCR_DYN_ARR) {
-    /* The conversion below runs program code (an entry's toString or
-     * Symbol.toPrimitive), which may delete options.argv and drop the array's
-     * last reference. Hold the array for the loop and snapshot its length
-     * first, as Node's own walk does: rereading either would be a
-     * use-after-free. */
-    ScrDyn *held = scr_dyn_retain(argv);
-    size_t count = (size_t)scr_dyn_arr_len(held);
-    for (size_t i = 0; i < count; i++) {
-      ScrDyn *value = scr_dyn_arr_at(held, (double)i);
+  /* Node converts options.argv with Array.prototype.map(String): each String()
+   * call runs the element's own toString. That user code can replace or clear
+   * options.argv, dropping the array's last reference, so the walk holds its
+   * own reference to the array for the whole walk. The loop reads the array's
+   * current length on each iteration, as the walk did before that reference
+   * was held, so an array the callback shortened or cleared ends the walk at
+   * its new end and no entry is invented past it. Each element's reference
+   * (scr_dyn_arr_at's +1) stays held across its conversion. */
+  ScrDyn *array = argv->kind == SCR_DYN_ARR ? scr_dyn_retain(argv) : NULL;
+  if (array) {
+    for (size_t i = 0; i < array->v.arr.len; i++) {
+      ScrDyn *value = scr_dyn_arr_at(array, (double)i);
+      if (!value) goto fail; /* a getter threw: the exception is pending */
       /* Node builds each process.argv entry with String(), so an entry's
        * Symbol.toPrimitive member answers the conversion with the "string"
        * hint; a symbol renders and an object without its own conversion
@@ -2530,22 +2630,37 @@ static ScrArr *scr_worker_arguments(ScrStr *filename, ScrDyn *argv) {
       scr_dyn_release(value);
       if (!text || scr_exc_pending()) {
         scr_str_release(text);
-        scr_dyn_release(held);
-        scr_arr_release(arguments);
-        return NULL;
-      }
-      if (memchr(text->data, 0, text->len)) {
-        scr_str_release(text);
-        scr_dyn_release(held);
-        scr_arr_release(arguments);
-        scr_worker_refusal("Worker argv strings containing null bytes are not supported yet");
-        return NULL;
+        goto fail;
       }
       scr_arr_push_ref(arguments, text);
     }
-    scr_dyn_release(held);
   }
+  scr_dyn_release(array);
   return arguments;
+fail:
+  scr_dyn_release(array);
+  scr_arr_release(arguments);
+  return NULL;
+}
+
+/* One member of the limits object as Node's parseResourceLimits reads it: the
+ * first get answers the typeof question and a numeric answer is read again
+ * for the value, converted as Node's Float64Array assignment converts it
+ * (NaN for a value that is not a number). Answers false with the exception
+ * pending when either get throws or the second answer cannot convert. */
+static bool scr_worker_limit_read(ScrDyn *limits, const char *key, size_t key_len, bool *numeric,
+                                  double *value) {
+  ScrDyn *first = scr_dyn_option_read(limits, key, key_len);
+  if (!first) return false;
+  *numeric = first->kind == SCR_DYN_NUM;
+  scr_dyn_release(first);
+  *value = NAN;
+  if (!*numeric) return true;
+  ScrDyn *second = scr_dyn_option_read(limits, key, key_len);
+  if (!second) return false;
+  bool ok = scr_dyn_number_coerce_js(second, value);
+  scr_dyn_release(second);
+  return ok;
 }
 
 /* The resourceLimits option: the thread's stack size in bytes (0 = the
@@ -2554,7 +2669,17 @@ static ScrArr *scr_worker_arguments(ScrStr *filename, ScrDyn *argv) {
  * V8 heap limit and 4 for an unset stack, and the option's own value
  * otherwise; a non-positive stack size is the default. A compiled program
  * has one heap for every thread, so the heap limits are answered and not
- * enforced. */
+ * enforced.
+ *
+ * Each member is read as Node reads it: ordinary property gets in Node's own
+ * order (old generation first), so an accessor runs with the limits object as
+ * receiver, an inherited member is found on the prototype chain and a Proxy
+ * answers through its trap. Node's parseResourceLimits reads a member twice,
+ * once for the typeof test and again for the value it uses, so a getter or
+ * trap runs twice and its second answer is the one applied; either get may
+ * throw, leaving its exception pending for the constructor. Limits are read
+ * only from a value typeof reports as an object; any other kind keeps the
+ * defaults. */
 static bool scr_worker_limits(ScrDyn *limits, size_t *stack_size, double out[4]) {
   out[0] = -1;
   out[1] = -1;
@@ -2566,11 +2691,21 @@ static bool scr_worker_limits(ScrDyn *limits, size_t *stack_size, double out[4])
     scr_dyn_release(view);
     return ok;
   }
-  if (limits->kind != SCR_DYN_OBJ) return true;
-  static const char *const heap[] = {"maxYoungGenerationSizeMb", "maxOldGenerationSizeMb", "codeRangeSizeMb"};
+  if (!scr_dyn_is_object(limits)) return true;
+  static const char *const heap[] = {"maxOldGenerationSizeMb", "maxYoungGenerationSizeMb", "codeRangeSizeMb"};
+  /* Every member is read, in order, before a heap limit is refused: a later
+   * member's getter still runs and its exception is the one reported. */
+  const char *refused = NULL;
   for (size_t i = 0; i < sizeof heap / sizeof heap[0]; i++) {
-    const ScrDyn *value = scr_dyn_obj_get(limits, heap[i], strlen(heap[i]));
-    if (!value || value->kind != SCR_DYN_NUM) continue;
+    bool numeric;
+    double applied;
+    if (!scr_worker_limit_read(limits, heap[i], strlen(heap[i]), &numeric, &applied)) return false;
+    if (numeric && !refused) refused = heap[i];
+  }
+  bool stack_numeric;
+  double stack_mb;
+  if (!scr_worker_limit_read(limits, "stackSizeMb", 11, &stack_numeric, &stack_mb)) return false;
+  if (refused) {
     /* A compiled program has one heap for every thread, so a heap limit
      * cannot be enforced. Requesting one is refused rather than accepted
      * and ignored: a caller that asked for a memory bound must not get a
@@ -2580,14 +2715,15 @@ static bool scr_worker_limits(ScrDyn *limits, size_t *stack_size, double out[4])
     char msg[192];
     int len = snprintf(msg, sizeof msg,
                        "worker threads share the process heap, so resourceLimits.%s cannot be enforced",
-                       heap[i]);
+                       refused);
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)len, "ERR_SCRIPTC_WORKER_HEAP_LIMITS");
     return false;
   }
-  const ScrDyn *megabytes = scr_dyn_obj_get(limits, "stackSizeMb", 11);
-  if (megabytes && megabytes->kind == SCR_DYN_NUM && megabytes->v.num > 0) {
-    out[3] = megabytes->v.num;
-    double bytes = megabytes->v.num * 1048576.0;
+  /* Node applies a positive stack size and keeps the default otherwise; a
+   * second answer that is not a number is NaN here, which is not positive. */
+  if (stack_numeric && stack_mb > 0) {
+    out[3] = stack_mb;
+    double bytes = stack_mb * 1048576.0;
     if (bytes < 192.0 * 1024) bytes = 192.0 * 1024;
     *stack_size = bytes >= (double)(SIZE_MAX / 2) ? SIZE_MAX / 2 : (size_t)bytes;
   }
@@ -2649,16 +2785,16 @@ static bool scr_worker_env_entries(ScrContextEnv *environment, ScrDyn *value) {
 /* Node's env option (lib/internal/worker.js): an object's own enumerable
  * entries become the thread's process.env, null and undefined copy the
  * creating thread's environment, SHARE_ENV shares that environment, and
- * every other value is ERR_INVALID_ARG_TYPE. */
+ * every other value is ERR_INVALID_ARG_TYPE. For null and undefined the
+ * environment is left NULL: Node copies the creating thread's environment
+ * only after resourceLimits is parsed, so the constructor takes that copy
+ * there and a limit getter's change to process.env reaches the worker. */
 static bool scr_worker_env_option(ScrDyn *value, ScrContextEnv **environment, bool *share) {
   static const char expected[] =
       "of type object or one of undefined, null, or worker_threads.SHARE_ENV";
   *environment = NULL;
   *share = false;
-  if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) {
-    *environment = scr_context_env_capture();
-    return true;
-  }
+  if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) return true;
   if (value->kind == SCR_DYN_SYMBOL) {
     ScrSym *shared = scr_worker_share_env();
     bool is_shared = value->v.symbol.value == shared;
@@ -2686,89 +2822,164 @@ static bool scr_worker_env_option(ScrDyn *value, ScrContextEnv **environment, bo
   return true;
 }
 
+/* The option values the constructor reads from a Worker options object. Each
+ * value is retained; scr_worker_options_release drops the set. */
+typedef struct {
+  ScrDyn *data;
+  ScrDyn *argv;
+  ScrDyn *transfer_list;
+  ScrDyn *limits;
+  ScrDyn *name;
+  ScrDyn *env;
+  ScrDyn *option_stdin;
+  ScrDyn *option_stdout;
+  ScrDyn *option_stderr;
+} ScrWorkerOptions;
+
+static void scr_worker_options_release(ScrWorkerOptions *read) {
+  scr_dyn_release(read->data);
+  scr_dyn_release(read->argv);
+  scr_dyn_release(read->transfer_list);
+  scr_dyn_release(read->limits);
+  scr_dyn_release(read->name);
+  scr_dyn_release(read->env);
+  scr_dyn_release(read->option_stdin);
+  scr_dyn_release(read->option_stdout);
+  scr_dyn_release(read->option_stderr);
+  *read = (ScrWorkerOptions){0};
+}
+
+/* Reads the one option `key` of `options` into `*slot`, retained. An option
+ * the object does not name answers undefined, the value Node's own lookup
+ * gives it. An accessor refuses: Node would run its getter, and the
+ * constructor does not take that Get yet. Answers false with the refusal
+ * pending. Only this key is looked up, so a property the constructor does not
+ * read (one an argv entry's toString added, say) is never inspected, as in
+ * Node. */
+static bool scr_worker_option_read(ScrDyn *options, const char *key, size_t key_len, ScrDyn **slot) {
+  if (options->kind == SCR_DYN_UNDEF) {
+    *slot = scr_dyn_undefined();
+    return true;
+  }
+  ScrDyn *value = scr_dyn_obj_read(options, key, key_len);
+  if (!value) return false;
+  *slot = value;
+  return true;
+}
+
+/* Refuses a Node Worker option the constructor does not implement: eval,
+ * execArgv and trackUnmanagedFds. Every other property Node does not read is
+ * ignored, as Node ignores it. Answers false with the refusal pending. */
+static bool scr_worker_option_unsupported(ScrDyn *options, const char *key, size_t key_len) {
+  ScrDyn *value = NULL;
+  if (!scr_worker_option_read(options, key, key_len, &value)) return false;
+  bool present = value->kind != SCR_DYN_UNDEF;
+  scr_dyn_release(value);
+  if (!present) return true;
+  scr_worker_refusal("This Worker constructor option is not supported yet");
+  return false;
+}
+
+/* The 'worker' process event: Node queues process.emit('worker', this) on
+ * the nextTick queue at the end of the constructor, so the delivery runs in
+ * the AsyncLocalStorage store active at construction. */
+static void scr_worker_notify_tick(ScrClosure *self) {
+  ScrDyn *handle = scr_box_get_ref(self->caps[0]);
+  scr_process_emit_worker(handle);
+  scr_dyn_release(handle);
+}
+
+static void scr_worker_notify_created(ScrDyn *handle) {
+  ScrClosure *tick = scr_closure_new((void *)&scr_worker_notify_tick, 1);
+  tick->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
+  scr_box_set_ref(tick->caps[0], scr_dyn_retain(handle));
+  scr_next_tick(tick);
+}
+
 static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *options) {
   if (!scr_worker_events_install()) return NULL;
-  ScrDyn *data = scr_dyn_undefined();
-  ScrDyn *argv = scr_dyn_undefined();
-  ScrDyn *transfer_list = scr_dyn_undefined();
-  ScrDyn *limits = scr_dyn_undefined();
-  ScrDyn *name = scr_dyn_undefined();
-  ScrDyn *env = scr_dyn_undefined();
-  unsigned capture = 0;
-  bool option_stdout = false;
-  bool option_stderr = false;
-  if (options->kind != SCR_DYN_UNDEF) {
-    if (options->kind != SCR_DYN_OBJ) {
-      scr_dyn_arg_type_fail("options", "object", options);
-      return NULL;
-    }
-    for (size_t i = 0; i < scr_dyn_obj_count(options); i++) {
-      ScrDynProp entry = scr_dyn_obj_prop_at(options, i);
-      if (entry.accessor) return scr_worker_refusal("Worker option accessors are not supported yet");
-      if (entry.key_len == 10 && !memcmp(entry.key, "workerData", 10)) data = entry.value;
-      else if (entry.key_len == 4 && !memcmp(entry.key, "argv", 4)) argv = entry.value;
-      else if (entry.key_len == 12 && !memcmp(entry.key, "transferList", 12)) transfer_list = entry.value;
-      else if (entry.key_len == 14 && !memcmp(entry.key, "resourceLimits", 14)) limits = entry.value;
-      else if (entry.key_len == 4 && !memcmp(entry.key, "name", 4)) name = entry.value;
-      else if (entry.key_len == 3 && !memcmp(entry.key, "env", 3)) env = entry.value;
-      else if (entry.key_len == 6 && !memcmp(entry.key, "stdout", 6)) option_stdout = scr_dyn_truthy(entry.value);
-      else if (entry.key_len == 6 && !memcmp(entry.key, "stderr", 6)) option_stderr = scr_dyn_truthy(entry.value);
-      else if (entry.key_len == 5 && !memcmp(entry.key, "stdin", 5)) capture |= scr_dyn_truthy(entry.value) ? 4 : 0;
-      else return scr_worker_refusal("This Worker constructor option is not supported yet");
-    }
-  }
-  /* Both streams are captured: one the options did not ask for is piped to
-   * the process's own output by the dispatcher, as Node pipes it. */
-  capture |= 3;
-  size_t stack_size = 0;
-  double limits_out[4];
-  if (!scr_worker_limits(limits, &stack_size, limits_out)) return NULL;
-  ScrArr *arguments = scr_worker_arguments(filename, argv);
-  if (!arguments) return NULL;
-  ScrContextEnv *environment;
-  bool share_environment;
-  if (!scr_worker_env_option(env, &environment, &share_environment)) {
-    scr_arr_release(arguments);
+  /* Node's constructor converts options.argv with String() first and then
+   * reads and handles the other options from the object in the order env,
+   * name, resourceLimits, stdin, stdout, stderr, transferList, workerData,
+   * parsing resourceLimits where it is read. Each
+   * entry's toString is user code that can replace, delete or add any
+   * property of the same object, so the constructor looks up argv alone,
+   * converts it, and only then looks up each other option by name: a
+   * replacement the callback made is the value the worker uses, options.argv
+   * is never read again, and a property the callback added is ignored, as in
+   * Node. Every value read is retained for the rest of the construction, and
+   * every exit releases the set. */
+  ScrDyn *handle = NULL;
+  ScrArr *arguments = NULL;
+  ScrStr *thread_name = NULL;
+  ScrContextEnv *environment = NULL;
+  bool share_environment = false;
+  ScrWorkerOptions read = {0};
+  if (options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_OBJ) {
+    scr_dyn_arg_type_fail("options", "object", options);
     return NULL;
   }
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
+  if (!scr_worker_option_read(options, "argv", 4, &read.argv)) goto done;
+  arguments = scr_worker_arguments(filename, read.argv);
+  if (!arguments) goto done;
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
+  if (!scr_worker_option_unsupported(options, "eval", 4)) goto done;
+  if (!scr_worker_option_read(options, "env", 3, &read.env) ||
+      !scr_worker_env_option(read.env, &environment, &share_environment))
+    goto done;
   /* Node: a truthy name must be a string, trimmed; otherwise WorkerThread */
-  ScrStr *thread_name;
-  if (scr_dyn_truthy(name)) {
-    if (name->kind != SCR_DYN_STR) {
-      scr_arr_release(arguments);
-      scr_context_env_release(environment);
-      scr_dyn_prop_type_fail("options.name", "of type string", name);
-      return NULL;
+  if (!scr_worker_option_read(options, "name", 4, &read.name)) goto done;
+  if (scr_dyn_truthy(read.name)) {
+    if (read.name->kind != SCR_DYN_STR) {
+      scr_dyn_prop_type_fail("options.name", "of type string", read.name);
+      goto done;
     }
-    thread_name = scr_str_trim(name->v.str);
+    thread_name = scr_str_trim(read.name->v.str);
   } else {
     thread_name = scr_str_new("WorkerThread", 12);
   }
-  ScrDyn *transfer = scr_worker_transfer_list_form(transfer_list, SCR_TRANSFER_WORKER);
-  if (scr_exc_pending()) {
-    scr_arr_release(arguments);
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
-    return NULL;
-  }
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
+  /* Node reads resourceLimits and parses it before it reads stdin, stdout,
+   * stderr, transferList and workerData, so a limit getter's exception is the
+   * one the constructor reports when a later option's getter throws too. */
+  size_t stack_size = 0;
+  double limits_out[4];
+  if (!scr_worker_option_read(options, "resourceLimits", 14, &read.limits) ||
+      !scr_worker_limits(read.limits, &stack_size, limits_out) ||
+      !scr_worker_option_unsupported(options, "trackUnmanagedFds", 17))
+    goto done;
+  /* An omitted or null env copies the creating thread's environment now,
+   * after the limit getters ran, as Node copies it. */
+  if (!environment && !share_environment) environment = scr_context_env_capture();
+  if (!scr_worker_option_read(options, "stdin", 5, &read.option_stdin) ||
+      !scr_worker_option_read(options, "stdout", 6, &read.option_stdout) ||
+      !scr_worker_option_read(options, "stderr", 6, &read.option_stderr) ||
+      !scr_worker_option_read(options, "transferList", 12, &read.transfer_list) ||
+      !scr_worker_option_read(options, "workerData", 10, &read.data))
+    goto done;
+  ScrDyn *data = read.data;
+  ScrDyn *transfer_list = read.transfer_list;
+  bool option_stdout = scr_dyn_truthy(read.option_stdout);
+  bool option_stderr = scr_dyn_truthy(read.option_stderr);
+  unsigned capture = scr_dyn_truthy(read.option_stdin) ? 4 : 0;
+  /* Both streams are captured: one the options did not ask for is piped to
+   * the process's own output by the dispatcher, as Node pipes it. */
+  capture |= 3;
+  ScrDyn *transfer = scr_worker_transfer_list_form(transfer_list, SCR_TRANSFER_WORKER, NULL);
+  if (scr_exc_pending()) goto done;
   bool environment_data;
   ScrMessage *wire = scr_worker_start_message(data, transfer, &environment_data);
   if (capture & 4) scr_worker_set_stdin_attach(scr_worker_stdin_attach);
   scr_dyn_release(transfer);
-  if (!wire) {
-    scr_arr_release(arguments);
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
-    return NULL;
-  }
+  if (!wire) goto done;
   /* The thread record owns the environment; a shared one is the retained
    * reference to the creating thread's environment. */
   ScrWorkerThread *thread = scr_worker_thread_start(sc_worker_entry, (uint32_t)root, wire, environment_data,
                                                     scr_worker_events, arguments, stack_size, limits_out,
                                                     thread_name, capture, environment, share_environment);
-  scr_str_release(thread_name);
-  scr_arr_release(arguments);
-  if (!thread) return NULL;
+  environment = NULL;
+  if (!thread) goto done;
   ScrWorkerView *view = scr_worker_view_new(false);
   view->thread = thread;
   memcpy(view->limits, limits_out, sizeof view->limits);
@@ -2781,7 +2992,14 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   if (view->stdin_captured && scr_worker_stdio_ops) view->stdin_stream = scr_worker_stdin_new(thread);
   view->next = scr_worker_views;
   scr_worker_views = view;
-  return scr_dyn_new_handle(view, SCR_DYNH_WORKER);
+  handle = scr_dyn_new_handle(view, SCR_DYNH_WORKER);
+  scr_worker_notify_created(handle);
+done:
+  scr_context_env_release(environment);
+  scr_str_release(thread_name);
+  scr_arr_release(arguments);
+  scr_worker_options_release(&read);
+  return handle;
 }
 
 ScrDyn *scr_worker_new(double root, ScrStr *filename, ScrDyn *options) {

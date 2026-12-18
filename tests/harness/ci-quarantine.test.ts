@@ -31,10 +31,7 @@ const failure = (name: string, file = "tests/harness/llvm-differential.test.ts")
 test("every quarantine entry names its test, files, owner, reason, evidence and an expiry within 30 days", () => {
   expect(entries.length).toBeGreaterThan(0);
   // A short list: the quarantine holds tests while they are fixed, not for good.
-  // 0.6.0 defers the differential corpus divergences found before its first
-  // release candidate to 0.6.1 (the user's call), so the list carries them
-  // until then; every entry names its run and its expiry.
-  expect(entries.length).toBeLessThanOrEqual(32);
+  expect(entries.length).toBeLessThanOrEqual(20);
   const day = 24 * 60 * 60 * 1000;
   const keys = new Set<string>();
   for (const e of entries) {

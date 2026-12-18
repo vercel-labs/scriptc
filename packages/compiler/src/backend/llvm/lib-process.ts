@@ -21,6 +21,20 @@ import { typedRefRecipe } from "./expr-calls.js";
 import { frameText } from "./frame-positions.js";
 
 export function emitChildProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
+  if (e.fn === "cp.stdioInvalid") {
+    const value = host.emitExpr(e.args[0]!);
+    host.declare(`declare void @scr_child_stdio_invalid(ptr)`);
+    host.B.line(`call void @scr_child_stdio_invalid(ptr ${value.name})`);
+    const ty = host.llType(e.type);
+    if (ty === "void") {
+      host.emitAlwaysPendingUnwind();
+      return { name: "", type: e.type };
+    }
+    const dummy = ty === "double" ? f64Lit(0) : ty === "i1" ? "false" : "null";
+    const out = host.own({ name: dummy, type: e.type });
+    host.emitAlwaysPendingUnwind();
+    return out;
+  }
   const B = host.B;
   // The shell command line reports DEP0190 on a next tick, so the loop runs
   // even when nothing else in the program is asynchronous (the
@@ -290,6 +304,7 @@ export function emitChildProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr
     const child = host.emitExpr(e.args[0]!);
     host.declare(`declare void @scr_child_ipc_disconnect(ptr)`);
     B.line(`call void @scr_child_ipc_disconnect(ptr ${child.name})`);
+    host.emitPendingCheck();
     return { name: "", type: e.type };
   }
   if (e.fn === "child.onMessage" || e.fn === "child.onDisconnect") {
@@ -745,6 +760,7 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     host.usesTimers = true;
     host.declare(`declare void @scr_process_ipc_disconnect()`);
     B.line(`call void @scr_process_ipc_disconnect()`);
+    host.emitPendingCheck();
     return { name: "", type: e.type };
   }
   if (e.fn === "process.onMessage" || e.fn === "process.onDisconnect") {
@@ -797,7 +813,12 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     B.line(`${t} = call ptr @scr_stdin_next_chunk()`);
     return host.own({ name: t, type: e.type });
   }
-  if (e.fn === "stdin.onData" || e.fn === "stdin.onEnd" || e.fn === "stdin.onError") {
+  if (
+    e.fn === "stdin.onData" ||
+    e.fn === "stdin.onDataDyn" ||
+    e.fn === "stdin.onEnd" ||
+    e.fn === "stdin.onError"
+  ) {
     // A stdin listener is a consumer: the loop watches fd 0 and stays
     // alive until EOF, so main must run it. The callback MOVES in.
     host.usesTimers = true;
@@ -810,6 +831,18 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     if (e.fn === "stdin.onEnd") {
       host.declare(`declare void @scr_stdin_on_end(ptr, i1 zeroext)`);
       B.line(`call void @scr_stdin_on_end(ptr ${cb.name}, i1 ${once.name})`);
+      return { name: "", type: e.type };
+    }
+    if (e.fn === "stdin.onDataDyn") {
+      // The chunk is a checked-dynamic value either way: bytes box as the
+      // Buffer the stream carries before setEncoding, the decoded text as
+      // a string after it (the two delivery slots the runtime fills).
+      host.declare(`declare void @scr_stdin_on_data_dyn(ptr, ptr, ptr, i1 zeroext)`);
+      const bytesThunk = host.childDataDynThunkFor("bytes");
+      const strThunk = host.childDataDynThunkFor("str");
+      B.line(
+        `call void @scr_stdin_on_data_dyn(ptr ${cb.name}, ptr @${bytesThunk}, ptr @${strThunk}, i1 ${once.name})`,
+      );
       return { name: "", type: e.type };
     }
     // A string listener takes the setEncoding-decoded chunk.
@@ -1042,7 +1075,11 @@ export function emitErrorsEventsLibCall(host: LlvmEmitterContext, e: LibCallExpr
         fn.sourceName !== undefined &&
         !host.unframedFunctions.has(fn.name)
       )
-        through = host.cstr(frameText(fn.sourceName, host.emittedSourceFile(fn.loc.file)));
+        // A frame without positions holds its name and file, not a line
+        // (emit-function.ts), so the trim compares the interned name.
+        through = host.namedFrame(fn)
+          ? host.cstr(fn.sourceName)
+          : host.cstr(frameText(fn.sourceName, host.emittedSourceFile(fn.loc.file)));
     }
     host.declare(`declare void @scr_error_capture_stack_trace(ptr, ptr, i1)`);
     B.line(

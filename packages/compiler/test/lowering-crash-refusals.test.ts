@@ -145,11 +145,7 @@ console.log(list.length, back.next().value);
 });
 
 // A use the lowering refuses by name is the program's one diagnostic, as it
-// was before such arrays compiled anywhere. The array literal is refused by
-// name first: an optional generator read (`list[0]` armed with undefined)
-// has no union representation outside an Iterable<T>, so the read is the
-// checked-dynamic value and the program's refusal is the one the array itself
-// carries.
+// was before such arrays compiled anywhere.
 test("an element of an array of generators handed to a Node island keeps its refusal", async () => {
   const result = await compileSource(
     `import { keep, kept } from "held";
@@ -162,5 +158,23 @@ console.log(keep(list[0]).next().done);
   expect(result.ok).toBe(false);
   if (result.ok) return;
   expect(result.diagnostics.map((d) => d.code)).toEqual(["SC8010"]);
-  expect(result.diagnostics[0]!.message).toContain("an array that holds generators");
+  expect(result.diagnostics[0]!.message).toContain("has no island export");
+});
+
+// A defaulted parameter takes an undefined arm, and a generator parameter of
+// the iterable form (returns nothing, takes no .next() values) has that arm
+// in its union form: the signature maps, and a call that omits it type-checks.
+test("a defaulted generator parameter keeps its function signature", async () => {
+  const result = await compileSource(`
+function* count(): Generator<number, void, undefined> {
+  yield 1;
+}
+function use(g: Generator<number, void, undefined> = count()): number {
+  return g.next().value as number;
+}
+const viaValue = (g: Generator<number, void, undefined> = count()): number =>
+  g.next().value as number;
+console.log(use(), viaValue());
+`);
+  expect(result.ok, JSON.stringify(result.ok ? [] : result.diagnostics)).toBe(true);
 });

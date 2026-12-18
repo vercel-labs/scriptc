@@ -1,5 +1,4 @@
 import { existsSync } from "node:fs";
-import { parsedNodeCaches } from "./parsed-node-caches.js";
 import * as ts from "./ts7/adapter.js";
 import { bodyReadsArguments } from "./arguments-usage.js";
 import { isNodeModulesPath } from "./resolve.js";
@@ -27,6 +26,7 @@ export const ADOPTED_OPTIONS = [
   "allowUnusedLabels",
   "allowUnreachableCode",
   "skipLibCheck",
+  "customConditions",
   // Import-form interop knobs: they only change which import FORMS
   // typecheck (default imports of CJS-shaped types) — the import fence
   // rejects unsupported forms with SC-diagnostics either way, and a
@@ -928,10 +928,7 @@ function commonJsExportName(left: ts.Expression): string | null {
  * an export list entry (renamed exports and `as default` included), a default
  * export, or a CommonJS assignment. A re-export from another module names no
  * implementation here and is left for the module that holds it. */
-const runtimeExportTables = parsedNodeCaches.runtimeExportTables as unknown as Map<
-  ts.SourceFile,
-  Map<string, ts.Node>
->;
+const runtimeExportTables = new WeakMap<ts.SourceFile, Map<string, ts.Node>>();
 
 function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
   // The table is read from the file's syntax, which is fixed once parsing
@@ -2029,6 +2026,20 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
   [1533, LEGACY_REGEX_ESCAPE],
   [1534, LEGACY_REGEX_ESCAPE],
   [1536, LEGACY_REGEX_ESCAPE],
+  // A bigint literal property name (`{ 0n: v }`). TypeScript's grammar
+  // rejects it, but it is ordinary JavaScript: Node evaluates the key with
+  // ToPropertyKey, so a BigInt names its decimal text (`{ 0x10n: v }` stores
+  // "16"). The lowering spells that key (propertyKeyText in
+  // expressions/object-literals.ts); a checked project keeps the diagnostic.
+  [
+    1539,
+    inCheckedJs(
+      CHECKER(
+        "a bigint literal property name is legal JavaScript; Node stores the key's decimal text",
+        ["tests/corpus/js-bigint-property-keys.js"],
+      ),
+    ),
+  ],
   // implicit any (params, variables, elements, this, returns, rest,
   // construct signatures, index reads over shapes with no index signature —
   // typeof globalThis)
@@ -3271,7 +3282,6 @@ const TRIAGE_ROWS: readonly (readonly [number, JsTscCodeTriage])[] = [
   [1533, KEEP(KEEP_GRAMMAR)],
   [1534, KEEP(KEEP_GRAMMAR)],
   [1536, KEEP(KEEP_GRAMMAR)],
-  [1539, KEEP(KEEP_GRAMMAR)],
   [2300, KEEP(KEEP_EARLY_ERROR)],
   [2335, KEEP(KEEP_GRAMMAR)],
   [2337, KEEP(KEEP_GRAMMAR)],

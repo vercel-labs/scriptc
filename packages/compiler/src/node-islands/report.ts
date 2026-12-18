@@ -208,21 +208,30 @@ export function buildNodeIslandReport(input: NodeIslandReportInput): NodeIslandR
     const forcedNode = policy.forcedNode.get(s.name);
     const forcedNative = policy.forcedNative.get(s.name);
     const outside = s.reasons.length > 0;
+    // A package whose only reasons compile natively is not outside the native
+    // subset: code generated from strings (R1.1) throws where Node compiles it,
+    // which the build reports once per site (SC6010). Islands off, a native
+    // mark, or explicit islands therefore still build such a package; every
+    // other reason (a refusal, a runtime fence, another pre-scan marker) means
+    // it cannot compile natively and keeps failing those builds.
+    const outsideSubset = s.reasons.some(
+      (r) => r.source !== "pre-scan" || r.reason !== "code-from-string",
+    );
     const loc = (s.sites.find((x) => x.from === "") ?? s.sites[0])?.loc ?? fallbackLoc;
     if (forcedNative !== undefined) {
-      if (outside) {
+      if (outsideSubset) {
         s.violation = true;
         violations.push(nativePackageDiag(s.name, describe(s.reasons[0]!), loc));
       }
       continue;
     }
     if (policy.mode === "off") {
-      if (outside || forcedNode !== undefined) {
+      if (outsideSubset || forcedNode !== undefined) {
         s.violation = true;
         violations.push(
           nodeIslandsOffDiag(
             s.name,
-            outside ? describe(s.reasons[0]!) : "it is marked to run in Node",
+            outsideSubset ? describe(s.reasons[0]!) : "it is marked to run in Node",
             loc,
           ),
         );
@@ -236,6 +245,7 @@ export function buildNodeIslandReport(input: NodeIslandReportInput): NodeIslandR
     }
     if (!outside) continue;
     if (policy.mode === "explicit") {
+      if (!outsideSubset) continue;
       s.violation = true;
       violations.push(nodeIslandsOffDiag(s.name, describe(s.reasons[0]!), loc));
       continue;

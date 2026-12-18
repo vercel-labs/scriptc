@@ -5,6 +5,7 @@ import {
   type IrFunction,
   type IrModule,
   type IrRecordShape,
+  type IrStmt,
   type IrType,
   type IrUnionDef,
 } from "./ir.js";
@@ -1366,67 +1367,6 @@ function mentionsU8Bytes(t: IrType, tables: TypeTables): boolean {
   return carriesLeaf(t, tables.u8BytesCarriers, u8BytesLeaf, tables);
 }
 
-/** Every local a module initializes with a string literal, by local id. A
- * computed member read evaluates its key into a local first, so a source that
- * spells the key as a literal reaches the read as a reference to that local. */
-function stringLiteralLocals(mod: IrModule): Map<string, string> {
-  const literals = new Map<string, string>();
-  const visit = (value: unknown): void => {
-    if (value === null || typeof value !== "object") return;
-    if (Array.isArray(value)) {
-      for (const entry of value) visit(entry);
-      return;
-    }
-    const node = value as {
-      kind?: string;
-      localId?: string;
-      init?: { kind?: string; value?: unknown };
-    };
-    if (
-      node.kind === "varDecl" &&
-      typeof node.localId === "string" &&
-      node.init?.kind === "strLit" &&
-      typeof node.init.value === "string"
-    )
-      literals.set(node.localId, node.init.value);
-    for (const entry of Object.values(node)) visit(entry);
-  };
-  visit(mod.functions);
-  return literals;
-}
-
-/** A read of one of the JSPI member names whose key the source computed: the
- * key local holds the literal, so the read names the member the default build
- * does not carry. */
-/** Every local a module initializes with the WebAssembly namespace, by local
- * id. A program that stores the namespace before it indexes it keeps the same
- * fact as one that indexes the global directly. */
-function wasmNamespaceLocals(mod: IrModule): Set<string> {
-  const locals = new Set<string>();
-  const visit = (value: unknown): void => {
-    if (value === null || typeof value !== "object") return;
-    if (Array.isArray(value)) {
-      for (const entry of value) visit(entry);
-      return;
-    }
-    const node = value as {
-      kind?: string;
-      localId?: string;
-      init?: { kind?: string; fn?: string };
-    };
-    if (
-      node.kind === "varDecl" &&
-      typeof node.localId === "string" &&
-      node.init?.kind === "libCall" &&
-      (node.init.fn === "wasm.namespace" || node.init.fn === "wasm.globalView")
-    )
-      locals.add(node.localId);
-    for (const entry of Object.values(node)) visit(entry);
-  };
-  visit(mod.functions);
-  return locals;
-}
-
 /** Whether the expression is the WebAssembly namespace object: the global
  * itself, a local that holds it, or a member read of the global object. */
 function isWasmNamespace(expr: IrExpr, locals: ReadonlySet<string>): boolean {
@@ -1437,9 +1377,34 @@ function isWasmNamespace(expr: IrExpr, locals: ReadonlySet<string>): boolean {
   );
 }
 
+/** Collects every local initialized with a string literal or with the
+ * WebAssembly namespace (including a dynamic member read of a cast global
+ * object) using the typed IR statement traversal. */
+function collectWasmJspiLocals(mod: IrModule): {
+  literals: Map<string, string>;
+  namespaces: Set<string>;
+} {
+  const literals = new Map<string, string>();
+  const namespaces = new Set<string>();
+  const visitor = {
+    expr: () => true,
+    stmt: (node: IrStmt): boolean => {
+      if (node.kind === "varDecl" && node.init !== null) {
+        if (node.init.kind === "strLit") literals.set(node.localId, node.init.value);
+        else if (isWasmNamespace(node.init, namespaces)) namespaces.add(node.localId);
+      } else if (node.kind === "assign") {
+        if (node.value.kind === "strLit") literals.set(node.localId, node.value.value);
+        else if (isWasmNamespace(node.value, namespaces)) namespaces.add(node.localId);
+      }
+      return true;
+    },
+  };
+  for (const fn of mod.functions) everyStmtList(fn.body, visitor);
+  return { literals, namespaces };
+}
+
 function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
-  const literals = stringLiteralLocals(mod);
-  const namespaces = wasmNamespaceLocals(mod);
+  const { literals, namespaces } = collectWasmJspiLocals(mod);
   let found = false;
   return {
     expr: (node) => {

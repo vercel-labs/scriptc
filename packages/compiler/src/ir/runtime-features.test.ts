@@ -642,6 +642,33 @@ describe("runtime feature snapshots", () => {
       },
     });
     expect(moduleRuntimeFeatures(stored).wasmJspi).toBe(true);
+    // Storing the namespace read dynamically off a cast global object keeps the
+    // fact too.
+    const storedCastGlobal = module();
+    storedCastGlobal.functions[0]!.body.push({
+      kind: "varDecl",
+      localId: "%ns",
+      init: {
+        kind: "dynKeyGet",
+        value: { kind: "varRef", localId: "g", type: DYN, loc },
+        key: { kind: "strLit", value: "WebAssembly", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      loc,
+    } as IrStmt);
+    storedCastGlobal.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "dynKeyGet",
+        value: { kind: "varRef", localId: "%ns", type: DYN, loc },
+        key: { kind: "varRef", localId: "runtimeKey", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(storedCastGlobal).wasmJspi).toBe(true);
   });
 
   test("selects the JavaScript object model build for writes that spell a sparse index", () => {

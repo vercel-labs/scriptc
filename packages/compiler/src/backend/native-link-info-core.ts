@@ -550,7 +550,7 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // scr_tls.c builds its peer-certificate object for tls.connect's
   // checkServerIdentity through scr_tls_x509.c, which builds the legacy
   // object with scr_x509.c: the certificate units come with the TLS unit.
-  { feature: "tls", requires: ["x509"] },
+  { feature: "tls", requires: ["x509", "regex"] },
   // scr_dns_resolve.c encodes query names with scr_idna.c's ToASCII (the
   // unit that rides the regex engine), and its queries ride the dgram
   // unit's poller.

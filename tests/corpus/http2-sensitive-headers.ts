@@ -11,9 +11,6 @@ lines.push(
   `symbol ${typeof sensitive} ${String(sensitive)} keyFor=${String(Symbol.keyFor(sensitive))}`,
 );
 
-/** How many fields of a complete HPACK block use the never-indexed form
- * (§6.2.3): strings are skipped by their length prefix, so the scan reads
- * both this encoder's plain strings and Node's Huffman ones. */
 function neverIndexedFields(block: Buffer): number {
   let at = 0;
   const int = (prefix: number): number => {
@@ -54,8 +51,6 @@ function neverIndexedFields(block: Buffer): number {
   return never;
 }
 
-/** The payload of the first HEADERS frame in `all` from byte `from`, or
- * null: the client's stream starts with the 24-byte preface. */
 function firstHeadersBlock(all: Buffer, from = 0): Buffer | null {
   let at = from;
   while (all.length - at >= 9) {
@@ -79,11 +74,6 @@ const frame = (type: number, flags: number, streamId: number, payload: Buffer): 
   return Buffer.concat([head, payload]);
 };
 
-/** The response block `answer(stream)` sends, as a plain peer sees it: the
- * never-indexed field count and the sent-header readback. The respond call
- * stays inside the callback so its headers object is the literal the
- * lowering serves. `read` prints the sent list, which a huge sparse list
- * cannot print whole. */
 function respondBlock(
   answer: (stream: http2.ServerHttp2Stream) => void,
   read: (sent: string[]) => string = (sent) => JSON.stringify(sent),
@@ -319,7 +309,6 @@ const statFd = await fileBlock(
 );
 lines.push(`fd stat sparse never=${statFd}`);
 
-/** The request block `ask(client)` sends, as a raw peer sees it. */
 function requestBlock(
   ask: (client: http2.ClientHttp2Session) => http2.ClientHttp2Stream,
   read: (sent: string[]) => string = (sent) => JSON.stringify(sent),

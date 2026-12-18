@@ -224,6 +224,12 @@ export class LlvmDebugInfo {
     if (known !== undefined) return known;
     let id: string;
     switch (type.kind) {
+      case "i64":
+        id = this.add('!DIBasicType(name: "i64", size: 64, encoding: DW_ATE_signed)');
+        break;
+      case "u64":
+        id = this.add('!DIBasicType(name: "u64", size: 64, encoding: DW_ATE_unsigned)');
+        break;
       case "f64":
       case "procStream":
         id = this.add(

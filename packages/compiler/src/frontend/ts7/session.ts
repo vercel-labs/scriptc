@@ -45,6 +45,9 @@ interface Ts7InitializeReply {
   currentDirectory: string;
   useCaseSensitiveFileNames?: boolean;
   caseSensitivity?: number;
+  /** Whether the server may repeat an object it already sent as its id:
+   * true when the session asked and the server supports it. */
+  objectReferences?: boolean;
 }
 
 /** A project as TypeScript 7.1 reports it: the parsed command line carries
@@ -160,9 +163,12 @@ export class Ts7Session {
   private ts71 = false;
   private closed = false;
 
+  private objectReferences = false;
+
   constructor(
     private readonly rpc: Ts7RpcClient,
     collectTiming = false,
+    private readonly wantsObjectReferences = false,
   ) {
     this.timing = new Ts7Timing(collectTiming);
   }
@@ -201,8 +207,11 @@ export class Ts7Session {
   initialize(): Ts7Paths {
     this.ensureOpen();
     if (this.paths === undefined) {
-      const data = parseSemanticJson<Ts7InitializeReply>(this.text("initialize", "null"));
+      const data = parseSemanticJson<Ts7InitializeReply>(
+        this.text("initialize", this.wantsObjectReferences ? '{"objectReferences":true}' : "null"),
+      );
       this.ts71 = data.caseSensitivity !== undefined;
+      this.objectReferences = data.objectReferences === true;
       this.paths = new Ts7Paths(
         data.currentDirectory,
         this.ts71 ? data.caseSensitivity === 1 : data.useCaseSensitiveFileNames === true,
@@ -221,6 +230,12 @@ export class Ts7Session {
   /** Whether initialize found a TypeScript 7.1 server; false before it. */
   speaksTs71(): boolean {
     return this.ts71;
+  }
+
+  /** Whether the server repeats objects it already sent as their ids
+   * (initialize's objectReferences). */
+  speaksObjectReferences(): boolean {
+    return this.objectReferences;
   }
 
   /** Whether the server speaks TypeScript 7.1's protocol. */

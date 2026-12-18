@@ -397,19 +397,33 @@ export class GeneratorDynamicDispatch {
           });
         const resume = (sent: IrExpr | null): IrStmt => ({
           kind: "return",
-          value: {
-            kind: "dynFrom",
-            value: {
-              kind: "genResume",
-              mode,
-              gen: { kind: "dynCheck", value: receiver, type, loc },
-              arg: sent,
-              type: resultType,
-              loc,
-            },
-            type: DYN,
-            loc,
-          },
+          value: type.async
+            ? {
+                kind: "dynFrom",
+                value: {
+                  kind: "genResume",
+                  mode,
+                  gen: { kind: "dynCheck", value: receiver, type, loc },
+                  arg: sent,
+                  type: resultType,
+                  loc,
+                },
+                type: DYN,
+                loc,
+              }
+            : // A sync generator answers the DELEGATE's own IteratorResult
+              // object when its body suspended through a `yield*` (15.5.5),
+              // and the record as a dyn otherwise — which is what an
+              // untyped consumer observes, extra properties and all.
+              {
+                kind: "genResume",
+                mode,
+                gen: { kind: "dynCheck", value: receiver, type, loc },
+                arg: sent,
+                rawResult: { record: result },
+                type: DYN,
+                loc,
+              },
           loc,
         });
         const valid =

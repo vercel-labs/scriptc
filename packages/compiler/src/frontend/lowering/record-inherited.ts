@@ -36,6 +36,7 @@ import { recordHasOwnHelper } from "./lower-calls.js";
 import { OTHER_ARM_FAILURE_MESSAGE } from "./coercions/unions.js";
 import { recordMayKeepSource } from "./record-sources.js";
 import { recordStringCall } from "./record-links.js";
+import type { ClassInfo } from "./lower-classes.js";
 
 /** Object.prototype's methods a record answers from its prototype. */
 export const RECORD_INHERITED_METHODS: ReadonlySet<string> = new Set([
@@ -664,8 +665,31 @@ function defaultToString(lowerer: Lowerer, className: string): boolean {
     info !== undefined &&
     info.decl !== undefined &&
     lowerer.findMethodOn(info, "toString") === null &&
-    !lowerer.overrideBelow(info, "toString")
+    !lowerer.overrideBelow(info, "toString") &&
+    !anyKeyConversionSymbol(lowerer, info)
   );
+}
+
+/** The reserved `sym:*` names a class declares for the well-known symbols
+ * that answer the conversion themselves: [Symbol.toPrimitive] and
+ * [Symbol.toStringTag], as a method or a getter. */
+const KEY_CONVERSION_SYMBOLS: readonly string[] = [
+  "sym:toPrimitive",
+  "get:sym:toPrimitive",
+  "sym:toStringTag",
+  "get:sym:toStringTag",
+];
+
+/** Whether `info`, a class it inherits from, or a class below it declares a
+ * member keyed by one of those symbols. An instance converts through the
+ * member its chain finds, and an instance of a subclass answers the
+ * subclass's, so a declaration anywhere in the chain or the subtree makes
+ * the property key run code. overrideBelow is the whole-program walk below
+ * `info`, which also sees the subclasses function bodies declare. */
+function anyKeyConversionSymbol(lowerer: Lowerer, info: ClassInfo): boolean {
+  for (let cls: ClassInfo | null = info; cls; cls = cls.base)
+    if (KEY_CONVERSION_SYMBOLS.some((slot) => cls.methods.has(slot))) return true;
+  return KEY_CONVERSION_SYMBOLS.some((slot) => lowerer.overrideBelow(info, slot));
 }
 
 /** `value` returned as `ret`: as is, wrapped into a union arm or a checked
@@ -704,7 +728,12 @@ function convertTo(lowerer: Lowerer, value: IrExpr, want: IrType): IrExpr | null
 
 /** `o.method(...args)` on a record: an own callable entry when the record
  * holds one, else the built-in. `calleeText` names the callee for Node's
- * "is not a function". */
+ * "is not a function". `conversion`: the caller converts the record (a
+ * ToString, whose OrdinaryToPrimitive skips a method that is not callable)
+ * rather than calling the member, whose non-callable value Node's call
+ * rejects. `resolved`: the member's presence and value read before the
+ * call's arguments ran, which is when Node reads the callee; `own` is null
+ * when the caller settled only presence (a non-callable member). */
 export function callOwnOrBuiltin(
   lowerer: Lowerer,
   declare: DeclareLocal,
@@ -715,7 +744,8 @@ export function callOwnOrBuiltin(
   want: IrType,
   calleeText: string,
   loc: SrcLoc,
-  resolved?: { has: IrExpr; own: IrExpr },
+  resolved?: { has: IrExpr; own: IrExpr | null },
+  conversion?: true,
 ): IrExpr {
   const shape = lowerer.shapes.get(shapeId)!;
   const field = shape.fields.find((f) => f.name === method);
@@ -732,7 +762,31 @@ export function callOwnOrBuiltin(
       loc,
     };
   const builtinAsWant = convertTo(lowerer, builtin, want) ?? builtin;
-  if (ownType === undefined || !callableType(lowerer, ownType)) return builtinAsWant;
+  if (ownType === undefined) return builtinAsWant;
+  if (!callableType(lowerer, ownType)) {
+    // An own entry that holds a value which is not callable: Node's call
+    // throws its "is not a function" TypeError rather than reaching the
+    // built-in the entry shadows. Only an entry that is present for certain
+    // throws outright: a declared optional field and an index value may have
+    // no entry at run time, where the built-in answers after all. A
+    // conversion keeps the built-in.
+    if (conversion === true) return builtinAsWant;
+    const thrown = nodeThrowExpr(1, "", `${calleeText} is not a function`, builtinAsWant.type, loc);
+    const present =
+      resolved?.has ??
+      (field !== undefined
+        ? lowerer.recordFieldPresent(o, shapeId, method, loc)
+        : ownEntryTest(lowerer, o, shapeId, method, loc));
+    if (present.kind === "boolLit") return present.value ? thrown : builtinAsWant;
+    return {
+      kind: "ternary",
+      cond: present,
+      then: thrown,
+      else_: builtinAsWant,
+      type: builtinAsWant.type,
+      loc,
+    };
+  }
   const own = resolved?.own ?? ownEntryRead(lowerer, o, shapeId, method, loc);
   const called = callOwn(lowerer, declare, own, args, builtinAsWant.type, calleeText, loc);
   return {
@@ -934,20 +988,39 @@ export function lowerRecordInheritedCall(
   // adds, deletes or replaces the own method does not change the callee.
   const field = shape.fields.find((f) => f.name === method);
   const ownType = field ? field.type : shape.indexValue;
-  let resolved: { has: IrExpr; own: IrExpr } | undefined;
-  if (ownType !== undefined && callableType(lowerer, ownType)) {
+  let resolved: { has: IrExpr; own: IrExpr | null } | undefined;
+  if (ownType !== undefined) {
     const shapeId = receiver.type.shapeId;
-    const hasLocal = lowerer.declareHiddenLocal("%protoHas", BOOL);
-    stmts.push({
-      kind: "varDecl",
-      localId: hasLocal.id,
-      init: ownEntryTest(lowerer, o, shapeId, method, loc),
-      loc,
-    });
-    const read = ownEntryRead(lowerer, o, shapeId, method, loc);
-    const ownLocal = lowerer.declareHiddenLocal("%protoOwn", read.type);
-    stmts.push({ kind: "varDecl", localId: ownLocal.id, init: read, loc });
-    resolved = { has: varRef(hasLocal.id, BOOL, loc), own: varRef(ownLocal.id, read.type, loc) };
+    if (callableType(lowerer, ownType)) {
+      const hasLocal = lowerer.declareHiddenLocal("%protoHas", BOOL);
+      stmts.push({
+        kind: "varDecl",
+        localId: hasLocal.id,
+        init: ownEntryTest(lowerer, o, shapeId, method, loc),
+        loc,
+      });
+      const read = ownEntryRead(lowerer, o, shapeId, method, loc);
+      const ownLocal = lowerer.declareHiddenLocal("%protoOwn", read.type);
+      stmts.push({ kind: "varDecl", localId: ownLocal.id, init: read, loc });
+      resolved = { has: varRef(hasLocal.id, BOOL, loc), own: varRef(ownLocal.id, read.type, loc) };
+    } else {
+      // A member that is present but not callable throws the call's TypeError,
+      // and its presence is read with the callee, before the arguments run: an
+      // argument that adds one does not turn the call the built-in answers
+      // into that throw. A declared field that cannot be absent is settled
+      // here, with no local and no test at run time.
+      const present =
+        field !== undefined
+          ? lowerer.recordFieldPresent(o, shapeId, method, loc)
+          : ownEntryTest(lowerer, o, shapeId, method, loc);
+      if (present.kind === "boolLit") {
+        resolved = { has: present, own: null };
+      } else {
+        const presentLocal = lowerer.declareHiddenLocal("%protoHas", BOOL);
+        stmts.push({ kind: "varDecl", localId: presentLocal.id, init: present, loc });
+        resolved = { has: varRef(presentLocal.id, BOOL, loc), own: null };
+      }
+    }
   }
   const args: IrExpr[] = [];
   for (const node of call.arguments.nodes) {

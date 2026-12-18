@@ -72,11 +72,14 @@ typedef enum {
   SCR_U8_EVENT_COUNT
 } ScrU8Event;
 
+typedef enum { SCR_U8_ACTION_NONE, SCR_U8_ACTION_CLOSE, SCR_U8_ACTION_END } ScrU8Action;
+
 typedef struct ScrU8Listener {
   struct ScrU8Listener *next;
   ScrDyn *fn; /* +1 */
   int event;
   bool once;
+  ScrU8Action action;
 } ScrU8Listener;
 
 typedef struct ScrU8FlushCb {
@@ -98,8 +101,11 @@ typedef struct ScrUtf8Stream {
   bool ending;       /* end() ran */
   bool ready_queued; /* a 'ready' emission is queued */
   bool drain_queued; /* a sync-mode 'drain' tick is queued */
+  bool flush_pending;
   bool open_failed;  /* the asynchronous open failed and reported it */
   bool close_pending; /* destroy/end waits for the write on the worker */
+  bool opening;
+  unsigned close_retries;
   ScrDyn *open_error; /* owned: the deferred open's error value */
   int content_mode;  /* 0 = utf8, 1 = buffer */
   size_t max_length, min_length, hwm;
@@ -131,6 +137,8 @@ static void scr_u8_listener_drop(ScrU8Listener *l) {
 
 static ScrUtf8Stream *scr_u8_retain(ScrUtf8Stream *s);
 static void scr_u8_release(ScrUtf8Stream *s);
+static void scr_u8_ready_action(ScrUtf8Stream *s, ScrU8Action action);
+static ScrDyn *scr_u8_end(ScrUtf8Stream *s);
 
 /* ── live-stream teardown at exit ─────────────────────────────────────
  * A listener often closes over the stream itself (stream -> listener
@@ -238,7 +246,8 @@ static void scr_u8_emit(ScrUtf8Stream *s, int event, ScrDyn *arg) {
     return;
   }
   ScrDyn **fns = malloc(count * sizeof *fns);
-  if (fns == NULL) scr_u8_oom();
+  ScrU8Action *actions = malloc(count * sizeof *actions);
+  if (fns == NULL || actions == NULL) scr_u8_oom();
   size_t at = 0;
   ScrU8Listener **link = &s->listeners;
   while (*link != NULL && at < count) {
@@ -248,12 +257,14 @@ static void scr_u8_emit(ScrUtf8Stream *s, int event, ScrDyn *arg) {
       continue;
     }
     if (l->once) {
-      fns[at++] = l->fn; /* the snapshot takes the unlinking listener's reference */
+      actions[at] = l->action;
+      fns[at++] = l->fn;
       *link = l->next;
       l->next = NULL;
       l->fn = NULL;
       scr_u8_listener_drop(l);
     } else {
+      actions[at] = SCR_U8_ACTION_NONE;
       fns[at++] = scr_dyn_retain(l->fn); /* the list keeps its own */
       link = &l->next;
     }
@@ -266,6 +277,12 @@ static void scr_u8_emit(ScrUtf8Stream *s, int event, ScrDyn *arg) {
    * to each until its own call releases it. */
   size_t called = 0;
   while (called < at) {
+    if (actions[called] != SCR_U8_ACTION_NONE) {
+      scr_u8_ready_action(s, actions[called]);
+      called++;
+      if (scr_exc_pending()) break;
+      continue;
+    }
     ScrDyn *r = scr_dyn_call(fns[called], argv, argc, "listener");
     if (r) scr_dyn_release(r);
     scr_dyn_release(fns[called]);
@@ -274,6 +291,7 @@ static void scr_u8_emit(ScrUtf8Stream *s, int event, ScrDyn *arg) {
   }
   for (size_t i = called; i < count; i++) scr_dyn_release(fns[i]);
   free(fns);
+  free(actions);
 }
 
 /* ── deferred steps ───────────────────────────────────────────────────
@@ -335,8 +353,12 @@ static void scr_u8_tick_dispatch(void) {
   if (scr_u8_tick_head == NULL) scr_u8_tick_tail = NULL;
   ScrUtf8Stream *s = t->s;
   if (!scr_exc_pending()) {
-    if (t->event == SCR_U8_DRAIN) s->drain_queued = false;
-    else if (t->event == SCR_U8_READY) s->ready_queued = false;
+    if (t->event == SCR_U8_DRAIN) {
+      s->drain_queued = false;
+      s->flush_pending = false;
+    } else if (t->event == SCR_U8_READY) {
+      s->ready_queued = false;
+    }
     scr_u8_emit(s, t->event, NULL);
     if (t->event == SCR_U8_DRAIN && !scr_exc_pending()) scr_u8_flush_cbs_run(s);
   }
@@ -544,6 +566,7 @@ static void scr_u8_release_done(ScrUtf8Stream *s, size_t written) {
     scr_u8_close_if_pending(s);
     return;
   }
+  s->flush_pending = false;
   /* A 'write' listener may have destroyed the stream: Node still answers the
    * drain this completion owes, then the close. */
   scr_u8_emit(s, SCR_U8_DRAIN, NULL);
@@ -623,6 +646,7 @@ static void scr_u8_job_after(void *p) {
     s->writing = false;
     s->release_units = 0;
     s->len = s->len >= job->units ? s->len - job->units : 0;
+    s->flush_pending = false;
     ScrError *error = scr_fs_error(job->error, "write", s->file);
     ScrDyn *value = scr_dyn_from_error(error);
     scr_error_release(error);
@@ -639,7 +663,7 @@ static void scr_u8_job_after(void *p) {
  * the call, as writeSync's completion does), otherwise as a deferred
  * completion carrying the byte count. */
 static void scr_u8_actual_write(ScrUtf8Stream *s) {
-  if (s->writing || s->closed || s->fd < 0) return;
+  if (s->writing || s->closed || s->opening || s->fd < 0) return;
   size_t units = s->len; /* everything buffered is in this flush */
   size_t written = 0;
   if (s->sync) {
@@ -689,7 +713,11 @@ static void scr_u8_step_ready(ScrClosure *self) {
   ScrUtf8Stream *s = scr_u8_step_stream(self);
   if (s != NULL && !scr_exc_pending()) {
     s->ready_queued = false;
+    s->opening = false;
     scr_u8_emit(s, SCR_U8_READY, NULL);
+    if (!scr_exc_pending() && !s->closed &&
+        (s->flush_pending || s->len > s->min_length || s->flush_cbs != NULL))
+      scr_u8_actual_write(s);
   }
   scr_u8_release(s);
 }
@@ -702,6 +730,7 @@ static void scr_u8_step_open_error(ScrClosure *self) {
   ScrUtf8Stream *s = scr_u8_step_stream(self);
   if (s != NULL && !scr_exc_pending()) {
     s->open_failed = true;
+    s->opening = false;
     ScrDyn *error = s->open_error;
     s->open_error = NULL;
     if (error != NULL) {
@@ -710,6 +739,21 @@ static void scr_u8_step_open_error(ScrClosure *self) {
     }
   }
   scr_u8_release(s);
+}
+
+/* One 'error' per destroy() that ran after the close had already started: the
+ * repeated fs.close meets the closed descriptor and reports EBADF. */
+static void scr_u8_report_close_retries(ScrUtf8Stream *s) {
+  unsigned retries = s->close_retries;
+  s->close_retries = 0;
+  for (unsigned i = 0; i < retries; i++) {
+    ScrError *error = scr_fs_error(EBADF, "close", NULL);
+    ScrDyn *value = scr_dyn_from_error(error);
+    scr_error_release(error);
+    scr_u8_emit(s, SCR_U8_ERROR, value);
+    scr_dyn_release(value);
+    if (scr_exc_pending()) return;
+  }
 }
 
 /* The close's completion: 'finish' for an ending stream, then 'close'. The
@@ -726,6 +770,7 @@ static void scr_u8_step_close(ScrClosure *self) {
       }
     }
     scr_u8_emit(s, SCR_U8_CLOSE, NULL);
+    scr_u8_report_close_retries(s);
     scr_u8_flush_cbs_run(s);
     s->flush_cbs = NULL;
     scr_u8_listener_drop(s->listeners);
@@ -736,6 +781,29 @@ static void scr_u8_step_close(ScrClosure *self) {
     while (s->flush_cbs != NULL) scr_u8_flush_cbs_run(s);
   }
   scr_u8_release(s);
+}
+
+static void scr_u8_queue_action(ScrUtf8Stream *s, ScrU8Action action) {
+  ScrU8Listener *l = calloc(1, sizeof *l);
+  if (l == NULL) scr_u8_oom();
+  l->event = SCR_U8_READY;
+  l->once = true;
+  l->action = action;
+  ScrU8Listener **tail = &s->listeners;
+  while (*tail != NULL) tail = &(*tail)->next;
+  *tail = l;
+}
+
+static void scr_u8_ready_action(ScrUtf8Stream *s, ScrU8Action action) {
+  if (action == SCR_U8_ACTION_END) {
+    scr_dyn_release(scr_u8_end(s));
+    return;
+  }
+  if (s->closed) {
+    s->close_retries++;
+    return;
+  }
+  scr_u8_begin_close(s);
 }
 
 /* end()/destroy(): stop taking writes, flush nothing more, and let the
@@ -829,16 +897,25 @@ static ScrDyn *scr_u8_end(ScrUtf8Stream *s) {
     scr_u8_throw_invalid_state(message, sizeof message - 1);
     return NULL;
   }
+  if (s->opening || s->fd < 0) {
+    scr_u8_queue_action(s, SCR_U8_ACTION_END);
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
   if (s->ending) return scr_dyn_retain(scr_dyn_undefined());
   s->ending = true;
-  if (s->writing) return scr_dyn_retain(scr_dyn_undefined()); /* the completion closes */
-  if (s->len > 0 && s->fd >= 0) scr_u8_actual_write(s);
+  if (s->writing) return scr_dyn_retain(scr_dyn_undefined());
+  if (s->len > 0) scr_u8_actual_write(s);
   else scr_u8_begin_close(s);
   if (scr_exc_pending()) return NULL;
   return scr_dyn_retain(scr_dyn_undefined());
 }
 
 static ScrDyn *scr_u8_destroy(ScrUtf8Stream *s) {
+  if (s->closed) return scr_dyn_retain(scr_dyn_undefined());
+  if (s->opening || s->fd < 0) {
+    scr_u8_queue_action(s, SCR_U8_ACTION_CLOSE);
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
   scr_u8_begin_close(s);
   return scr_dyn_retain(scr_dyn_undefined());
 }
@@ -850,7 +927,7 @@ static ScrDyn *scr_u8_flush_sync(ScrUtf8Stream *s) {
     scr_u8_throw_invalid_state(destroyed, sizeof destroyed - 1);
     return NULL;
   }
-  if (s->fd < 0) {
+  if (s->opening || s->fd < 0) {
     scr_u8_throw_invalid_state(no_fd, sizeof no_fd - 1);
     return NULL;
   }
@@ -906,6 +983,7 @@ static ScrDyn *scr_u8_flush(ScrUtf8Stream *s, ScrDyn *const *args, size_t argc) 
   }
   /* The flush's completion (drain, or close for an ending stream) answers
    * the queued callbacks. */
+  s->flush_pending = true;
   scr_u8_actual_write(s);
   if (scr_exc_pending()) return NULL;
   return scr_dyn_retain(scr_dyn_undefined());
@@ -1305,6 +1383,7 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
       scr_u8_release(s);
       return NULL;
     }
+    s->opening = !s->sync;
     if (s->mkdir) {
       /* mkdir: true creates the destination's directory. Its asynchronous
        * failure is an 'error' event like the open's, not a constructor throw. */
@@ -1458,7 +1537,7 @@ static ScrDyn *scr_u8_get(void *h, const char *key, size_t key_len) {
     scr_str_release(mode); /* the value holds its own reference */
     return value;
   }
-  if (SCR_U8_KEY("fd")) return scr_dyn_new_num(s->fd);
+  if (SCR_U8_KEY("fd")) return scr_dyn_new_num(s->opening ? -1 : s->fd);
   if (SCR_U8_KEY("file")) {
     if (s->file == NULL) return scr_dyn_new_null();
     return scr_dyn_new_str(s->file);
@@ -1471,10 +1550,70 @@ static ScrDyn *scr_u8_get(void *h, const char *key, size_t key_len) {
     return s->mode_value != NULL ? scr_dyn_retain(s->mode_value) : scr_dyn_retain(scr_dyn_undefined());
   if (SCR_U8_KEY("periodicFlush")) return scr_dyn_new_num(s->periodic_flush);
   if (SCR_U8_KEY("sync")) return scr_dyn_new_bool(s->sync);
-  if (SCR_U8_KEY("writing")) return scr_dyn_new_bool(s->writing);
+  if (SCR_U8_KEY("writing")) return scr_dyn_new_bool(s->opening || s->writing);
 #undef SCR_U8_KEY
   return NULL;
 }
+
+static ScrDyn *scr_u8_dispose_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  (void)args;
+  (void)argc;
+  ScrDyn *self = scr_dyn_this_get();
+  ScrDyn *out = NULL;
+  if (self == NULL || self->kind == SCR_DYN_UNDEF || self->kind == SCR_DYN_NULL) {
+    static const char undefined_receiver[] =
+        "Cannot read properties of undefined (reading 'destroy')";
+    static const char null_receiver[] = "Cannot read properties of null (reading 'destroy')";
+    if (self == NULL || self->kind == SCR_DYN_UNDEF)
+      scr_throw_error_msg(SCR_ERR_TYPE, undefined_receiver, sizeof undefined_receiver - 1);
+    else
+      scr_throw_error_msg(SCR_ERR_TYPE, null_receiver, sizeof null_receiver - 1);
+  } else {
+    ScrDyn *destroy = scr_dyn_option_read(self, "destroy", 7);
+    if (destroy == NULL && !scr_exc_pending()) destroy = scr_dyn_retain(scr_dyn_undefined());
+    if (destroy != NULL) {
+      scr_dyn_this_push_dyn(self);
+      ScrDyn *result = scr_dyn_call(destroy, NULL, 0, "this.destroy");
+      scr_dyn_this_pop();
+      if (result != NULL) {
+        scr_dyn_release(result);
+        out = scr_dyn_retain(scr_dyn_undefined());
+      }
+      scr_dyn_release(destroy);
+    }
+  }
+  scr_dyn_release(self);
+  return out;
+}
+
+static SCR_TL ScrDyn *scr_u8_dispose_value;
+
+static void scr_u8_dispose_teardown(void) {
+  scr_dyn_release(scr_u8_dispose_value);
+  scr_u8_dispose_value = NULL;
+}
+
+/* Utf8Stream.prototype owns [Symbol.dispose] and no other symbol-keyed
+ * member, which `using` and a direct read answer with the same function. */
+static ScrDyn *scr_u8_symbol_get(void *h, const ScrDyn *key) {
+  (void)h;
+  if (!scr_dyn_is_dispose_symbol(key)) return NULL;
+  if (scr_u8_dispose_value == NULL) {
+    ScrClosure *clo = scr_closure_new(NULL, 0);
+    scr_u8_dispose_value =
+        scr_dyn_new_func(clo, scr_u8_dispose_call, 0, "", "[Symbol.dispose]");
+    scr_atexit(scr_u8_dispose_teardown);
+  }
+  return scr_dyn_retain(scr_u8_dispose_value);
+}
+
+static const ScrDynHandleMethod scr_u8_methods[] = {
+    {"destroy", 0, false, NULL, NULL},
+    {"flush", 0, false, NULL, NULL},
+    {"flushSync", 0, false, NULL, NULL},
+    {NULL, 0, false, NULL, NULL},
+};
 
 static const ScrDynHandleOps scr_u8_ops = {
     .cls = "Utf8Stream",
@@ -1482,6 +1621,8 @@ static const ScrDynHandleOps scr_u8_ops = {
     .release = scr_u8_release_v,
     .invoke = scr_u8_invoke,
     .get = scr_u8_get,
+    .methods = scr_u8_methods,
+    .symbol_get = scr_u8_symbol_get,
 };
 
 static void scr_u8_install(void) {

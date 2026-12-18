@@ -37,9 +37,6 @@ ScrH2Session *scr_http2_session_retain(ScrH2Session *s);
 void scr_http2_session_release(ScrH2Session *s);
 void *scr_http2_session_retain_v(void *p);
 void scr_http2_session_release_v(void *p);
-/* http2.sensitiveHeaders: ONE unique Symbol('sensitiveHeaders') per
- * process (+1) — the module export and every header object's property are
- * that same identity. */
 ScrSym *scr_http2_sensitive_symbol(void);
 ScrH2Stream *scr_http2_stream_retain(ScrH2Stream *st);
 void scr_http2_stream_release(ScrH2Stream *st);
@@ -160,6 +157,8 @@ void scr_http2_session_on_settings(ScrH2Session *s, ScrClosure *cb /*moves*/, Sc
                                     bool once, bool local);
 ScrDyn *scr_http2_session_settings_get(ScrH2Session *s, bool local); /* +1 */
 bool scr_http2_session_pending_settings_ack(ScrH2Session *s);
+ScrDyn *scr_http2_session_state(ScrH2Session *s);
+ScrDyn *scr_http2_session_origin_set(ScrH2Session *s);
 ScrDyn *scr_http2_get_default_settings(void); /* +1 */
 ScrBytes *scr_http2_get_packed_settings(const ScrDyn *settings /*borrowed, nullable*/); /* +1; may throw */
 ScrDyn *scr_http2_get_unpacked_settings(ScrBytes *buf /*borrowed*/); /* +1; may throw */
@@ -183,7 +182,7 @@ ScrStr *scr_http2_session_alpn(ScrH2Session *s); /* +1 */
 ScrNetSocket *scr_http2_session_socket(ScrH2Session *s); /* +1, NULL after teardown */
 
 /* stream */
-void scr_http2_stream_respond(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/,
+void scr_http2_stream_respond(ScrH2Stream *st, ScrArr *pairs,
                                ScrArr *sensitive, bool sensitive_given, bool end_stream);
 /* respondWithFile/respondWithFD: the open/fstat/statCheck run on a turn of
  * their own (Node's fs callbacks), then the file's bytes (offset, length;
@@ -194,7 +193,7 @@ void scr_http2_stream_respond(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullabl
  * the fs error on the stream; a failed descriptor read resets it with
  * NGHTTP2_INTERNAL_ERROR, as Node does. `check` moves in (nullable). */
 void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed*/,
-                                       ScrArr *pairs /*borrowed, nullable*/,
+                                       ScrArr *pairs,
                                        ScrArr *sensitive, bool sensitive_given, double offset,
                                        double length, bool has_offset, bool has_length,
                                        bool wait_trailers, ScrDyn *check /*borrowed, nullable*/,
@@ -214,9 +213,9 @@ void scr_http2_stream_respond_wait(ScrH2Stream *st, ScrArr *pairs /*borrowed, nu
 /* additionalHeaders(headers): a 1xx informational block (no END_STREAM);
  * sendTrailers(headers): the trailer block, which ends the stream. Both
  * throw Node's errors when the stream or the response state forbids them. */
-void scr_http2_stream_additional_headers(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/,
+void scr_http2_stream_additional_headers(ScrH2Stream *st, ScrArr *pairs,
                                          ScrArr *sensitive, bool sensitive_given);
-void scr_http2_stream_send_trailers(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/,
+void scr_http2_stream_send_trailers(ScrH2Stream *st, ScrArr *pairs,
                                     ScrArr *sensitive, bool sensitive_given);
 void scr_http2_stream_on_trailers(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool once);
 void scr_http2_stream_on_want_trailers(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool once);

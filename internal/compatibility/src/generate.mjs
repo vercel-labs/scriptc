@@ -924,6 +924,9 @@ function publicDetail(tier) {
     if (source === "compiler-feature:process.'unhandledRejection'") {
       return "An unhandled promise rejection reaches the listeners with the rejection value and the promise once the microtask queue drains, before the program's remaining work continues.";
     }
+    if (source === "compiler-feature:process.'worker'") {
+      return "Delivers each Worker the compiled program creates on the next tick, with the creation-time AsyncLocalStorage store, to process.on/once/off, listeners, listenerCount, removeAllListeners and process.emit. In a program with a Node island delivery and introspection answer the compiled registry only and process.emit('worker', ...) is refused there; the listener receives no process receiver, and prependListener, prependOnceListener and using the registration's return value are refused.";
+    }
     if (source === "compiler-feature:process.SIGINT, SIGHUP, etc.") {
       return "Signal listeners keep the event loop alive and receive the signal's name and number; process.kill sends by name or number, and an unknown name throws ERR_UNKNOWN_SIGNAL.";
     }

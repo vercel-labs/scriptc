@@ -86914,7 +86914,7 @@
       "anchor": "event-worker",
       "nodeStability": null,
       "static": {
-        "status": "supported",
+        "status": "partial",
         "evidence": "compiler-feature:process.'worker'",
         "tests": [
           "tests/corpus/process-worker-event.ts",

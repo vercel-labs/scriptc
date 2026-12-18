@@ -3085,14 +3085,10 @@ static bool scr_emit_name_is(const ScrStr *name, const char *lit, size_t len) {
 
 #define SCR_EMIT_IS(name, lit) scr_emit_name_is((name), (lit), sizeof(lit) - 1)
 
-/* process.emit(event, ...args): Node's EventEmitter emit on process for the
- * exception families and the 'worker' family, whose listeners this unit
- * registers as checked-dynamic callbacks. The compiler lowers only these
- * names here; a custom name becomes the literal false and every other family
- * is refused (its listeners are typed closures, or its emit carries default
- * handling of its own), so an unknown name cannot reach this entry. Answers
- * whether any listener existed, Node's return value; a listener's throw stays
- * pending for the call's check. */
+/* process.emit(event, ...args): dispatch to the listeners of the process
+ * events this unit registers as checked-dynamic callbacks — the exception
+ * families and 'worker' — answering whether any listener existed (Node's
+ * EventEmitter return). A name none of them matches answers false. */
 bool scr_process_emit_named(ScrDyn *event, ScrDyn *args) {
 #ifdef SCR_NODE_ISLANDS
   /* Node's own `process` owns the listeners in an island program; the
@@ -4736,7 +4732,6 @@ void scr_process_dyn_remove_all(ScrStr *name) {
     scr_nwarn = 0;
     // Removing every listener removes Node's startup one for good.
     scr_warn_default_removed = true;
-    return;
   }
   if (scr_pd_name(name, "worker"))
     scr_pd_clear_rejections(&scr_worker_ls, &scr_nworker);

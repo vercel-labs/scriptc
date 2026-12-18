@@ -597,10 +597,9 @@ void scr_process_on_warning(ScrDyn *fn);
 void scr_process_off_warning(ScrDyn *fn);
 void scr_process_emit_warning(ScrDyn *args);
 /* process.emit(event, ...args): dispatch to the listeners of the process
- * events registered as checked-dynamic callbacks — the exception families,
- * 'worker', 'warning' and the rejection families — answering whether any
- * listener existed (Node's EventEmitter return). The compiler refuses the
- * typed listener families, and a name none of these matches answers false. */
+ * events this unit registers as checked-dynamic callbacks — the exception
+ * families and 'worker' — answering whether any listener existed (Node's
+ * EventEmitter return). A name none of them matches answers false. */
 bool scr_process_emit_named(ScrDyn *event, ScrDyn *args);
 /* process.on/once/off('worker', fn) and the emit scr_worker_events.c queues
  * for each created Worker: the listener receives that Worker handle. */

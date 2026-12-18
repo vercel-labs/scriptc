@@ -3556,6 +3556,10 @@ ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate);
  * "N more characters" trailer, then the 128-unit cap) — the whole of
  * ERR_INVALID_ARG_VALUE's "Received" tail for a string. */
 ScrStr *scr_str_inspect_value(ScrStr *s);
+/* util.inspect(s) itself, past that 128-unit cap: the same layout without
+ * it, which is what a Node error message embeds when it prints
+ * inspect(value) (ERR_INVALID_SYNC_FORK_INPUT's stdio entry). */
+ScrStr *scr_str_inspect_string(ScrStr *s);
 /* util.inspect(s) over the program's util.inspect.defaultOptions, which
  * scr_str_inspect_value uses in place of the built-in layout. The inspect
  * unit stores it when the program first reads defaultOptions, the only way

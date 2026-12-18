@@ -198,6 +198,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "perf.resourceMark",
   "perf.resourceClear",
   "perf.resourceBufferSize",
+  "perf.addListener",
+  "perf.onHandlerSet",
   "perf.entryResourceNum",
   "perf.entryResourceStr",
   // new PerformanceMark and the PerformanceObserver family: their
@@ -2506,6 +2508,9 @@ const RUNTIME_FEATURE_RULES = {
       "util.debounce",
       "util.throttle",
       ...ABORT_SIGNAL_LIB_FNS,
+      "perf.resourceMark",
+      "perf.addListener",
+      "perf.onHandlerSet",
     ],
     prefixes: ["event."],
     libCall: (node) =>

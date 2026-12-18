@@ -3960,6 +3960,8 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "perf.resourceMark",
         "perf.resourceClear",
         "perf.resourceBufferSize",
+        "perf.addListener",
+        "perf.onHandlerSet",
         "perf.entryResourceNum",
         "perf.entryResourceHas",
         "perf.entryResourceStr",
@@ -3971,7 +3973,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "perf.entryKeep",
         "perf.entryRef",
       ],
-      note: "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize; the resource fields and toJSON",
+      note: "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize, and the resourcetimingbufferfull event with the listeners addEventListener and onresourcetimingbufferfull give it; the resource fields and toJSON",
     },
     {
       id: "node-builtin.perf_hooks.performance.eventLoopUtilization",

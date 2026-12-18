@@ -987,6 +987,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "perf.slidingSnapshot",
   "perf.resourceClear",
   "perf.resourceBufferSize",
+  "perf.addListener",
   "perf.measure",
   "perf.entries",
   "perf.clearMarks",

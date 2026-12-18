@@ -288,6 +288,25 @@ function staticTableSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymb
     decl.name !== undefined ? (lowerer.checker.getSymbolAtLocation(decl.name) ?? null) : null;
   if (classSym !== null) {
     if (classBindingReadEarly(lowerer, classSym)) return null;
+    // The receiver may be a SUBCLASS: `Sub.Symbol.Name` reads an inherited
+    // static table but evaluates the subclass binding, and a cyclic program
+    // can read Sub before its declaration runs. The folded key replaces that
+    // read, so the receiver's own class must be checkable too.
+    const receiverExpr = (key as ts.PropertyAccessExpression).expression;
+    const receiverClassExpr = ts.isPropertyAccessExpression(receiverExpr)
+      ? receiverExpr.expression
+      : receiverExpr;
+    const receiverSym = ts.isIdentifier(receiverExpr)
+      ? lowerer.resolveValueSymbol(receiverExpr)
+      : ts.isPropertyAccessExpression(receiverExpr) && ts.isIdentifier(receiverClassExpr)
+        ? lowerer.resolveValueSymbol(receiverClassExpr)
+        : null;
+    if (
+      receiverSym !== null &&
+      receiverSym !== classSym &&
+      classBindingReadEarly(lowerer, receiverSym)
+    )
+      return null;
     if (!lowerer.registeredClassSymbols.has(call.description))
       lowerer.registeredClassSymbols.set(call.description, classSym);
   }

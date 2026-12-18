@@ -61,3 +61,18 @@ function install(service: Service): void {
 const fromParameter = new Service();
 install(fromParameter);
 console.log(fromParameter.check());
+
+// An intersection-typed value carries its arms: a service reached only through
+// `Options & { service: Service }` still escapes to the package that installs
+// the wrapper, so the typed call hits the wrapper, not the original method.
+type Options = { readonly label: string };
+type WithService = Options & { readonly service: Service };
+
+function wrapThrough(options: WithService): string {
+  const wrapKey: string = process.env["WRAP_KEY"] ?? "check";
+  (options.service as unknown as { [key: string]: unknown })[wrapKey] = () => "wrapped";
+  return options.service.check();
+}
+
+const intersect = { label: "x", service: new Service() } as WithService;
+console.log(wrapThrough(intersect));

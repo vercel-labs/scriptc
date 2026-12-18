@@ -458,6 +458,13 @@ export function collectClassMethodMutations(
       for (const part of ts.constituentTypes(type)) noteEscapeType(part, depth, returns);
       return;
     }
+    if (type.isIntersectionType()) {
+      // An intersection's arms escape with it. The merged view's properties
+      // and indexes are walked below, but the merged type would never match a
+      // class: an `Options & Service` value carries the Service arm (and a
+      // callable arm's returns), so each constituent is a candidate too.
+      for (const part of ts.constituentTypes(type)) noteEscapeType(part, depth + 1, returns);
+    }
     escapeTypes.push(type);
     if ((type.flags & ts.TypeFlags.Object) === 0) return;
     if (visitedReturnTypes.has(type)) return;

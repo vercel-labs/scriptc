@@ -1248,6 +1248,12 @@ ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src);
  * configurable properties those deletes would remove. */
 ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *src,
                                                  ScrStr *const *names, size_t count);
+/* The same, with scr_dyn_obj_delete_field in place of the sloppy delete:
+ * none of the `count` names is copied, configurable or not. Both need a
+ * plain object `target` and a plain object or nullish `src`, and throw a
+ * TypeError (NULL) for any other. */
+ScrDyn *scr_dyn_copy_property_descriptors_except_fields(ScrDyn *target, const ScrDyn *src,
+                                                        ScrStr *const *names, size_t count);
 /* Variadic Object.assign (the spread-source form): the compiler packs
  * every source into one fresh dyn array — pack_push retains a plain
  * source in (BORROWED), pack_push_spread flattens a spread source through

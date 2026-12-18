@@ -56596,6 +56596,7 @@
           "tests/corpus/9993-resource-timing-buffered.ts",
           "tests/corpus/9996-resource-timing.ts",
           "tests/corpus/abort-signal-static-handles.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/buffer-atob-btoa.js",
           "tests/corpus/cjs-exports-binding/main.cjs",
           "tests/corpus/compat-cjs-module-globals/main.cjs",
@@ -58300,6 +58301,7 @@
         "status": "partial",
         "evidence": "compiler-feature:globals.WebSocket",
         "tests": [
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/websocket-echo.ts",
           "tests/corpus/websocket-validation.mjs"
         ]
@@ -58723,9 +58725,10 @@
         "evidence": "compiler-feature:globals.structuredClone",
         "tests": [
           "tests/corpus/2283-structured-clone.cjs",
-          "tests/corpus/structured-clone-regexp.ts",
           "tests/corpus/5324-structured-clone-documents.ts",
-          "tests/corpus/9917-structured-clone-errors.ts"
+          "tests/corpus/9917-structured-clone-errors.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/structured-clone-regexp.ts"
         ]
       },
       "anchorSource": "exact"
@@ -109898,6 +109901,7 @@
           "tests/corpus/5834-url-search-params-iterators-dynamic.mjs",
           "tests/corpus/9202-url-search-params-foreach-thisarg.ts",
           "tests/corpus/9206-url-revoke-object-url.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/compat-url-search-params.ts",
           "tests/corpus/node24-file-url-buffer.ts",
           "tests/corpus/node24-file-url-errors.js",
@@ -110118,8 +110122,9 @@
         "status": "supported",
         "evidence": "compiler-feature:url.URL.createObjectURL",
         "tests": [
-          "tests/corpus/url-create-object-url.ts",
-          "tests/corpus/url-create-object-url-args.cjs"
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/url-create-object-url-args.cjs",
+          "tests/corpus/url-create-object-url.ts"
         ]
       },
       "anchorSource": "exact"
@@ -110145,9 +110150,10 @@
         "status": "supported",
         "evidence": "compiler-feature:url.URL.revokeObjectURL",
         "tests": [
-          "tests/corpus/url-factories.ts",
-          "tests/corpus/url-factories-js.js",
           "tests/corpus/9206-url-revoke-object-url.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/url-factories-js.js",
+          "tests/corpus/url-factories.ts",
           "tests/corpus/url-revoke-object-url-key.ts"
         ]
       },
@@ -126460,6 +126466,7 @@
           "tests/corpus/5879-worker-stdin.ts",
           "tests/corpus/5990-worker-uncloneable.mjs",
           "tests/corpus/5991-worker-async-dispose.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/broadcast-channel-messageerror.ts",
           "tests/corpus/broadcast-channel-receive-message.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
@@ -126918,6 +126925,7 @@
           "tests/corpus/port-post-closed-queue-bound.mjs",
           "tests/corpus/port-post-closed-cross-thread-bound.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
@@ -127304,6 +127312,7 @@
           "tests/corpus/port-post-closed-queue-bound.mjs",
           "tests/corpus/port-post-closed-cross-thread-bound.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },

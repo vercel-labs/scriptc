@@ -733,11 +733,20 @@ export function lowerNodeModuleProperty(
         recv.text === "undefined" &&
         (() => {
           const symbol = lowerer.resolveValueSymbol(recv);
-          return symbol === null || (symbol.declarations ?? []).every((decl) => decl.getSourceFile().isDeclarationFile);
+          return (
+            symbol === null ||
+            (symbol.declarations ?? []).every((decl) => decl.getSourceFile().isDeclarationFile)
+          );
         })();
       const literalNullish = recv.kind === ts.SyntaxKind.NullKeyword || undefinedLiteral;
       if (literalNullish)
-        return { kind: "seqExpr", stmts: [], result: dynUndefinedExpr(memberLoc), type: DYN, loc: memberLoc };
+        return {
+          kind: "seqExpr",
+          stmts: [],
+          result: dynUndefinedExpr(memberLoc),
+          type: DYN,
+          loc: memberLoc,
+        };
       const recvType = lowerer.mapTypeOf(lowerer.typeOf(recv));
       if (recvType !== null && recvType.kind === "void") {
         return {

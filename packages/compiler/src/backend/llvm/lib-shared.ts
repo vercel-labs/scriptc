@@ -179,6 +179,14 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "math.max": "scr_math_max",
   "math.random": "scr_math_random",
   "num.parseInt": "scr_parse_int",
+  // Native integer text and BigInt conversions (external IR only). The
+  // pure register conversions are emitted inline and have no symbol.
+  "int.i64ToString": "scr_i64_to_str",
+  "int.u64ToString": "scr_u64_to_str",
+  "int.i64ToBigInt": "scr_bigint_from_i64",
+  "int.u64ToBigInt": "scr_bigint_from_u64",
+  "int.bigIntToI64": "scr_bigint_to_i64",
+  "int.bigIntToU64": "scr_bigint_to_u64",
   // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
   "num.f64ShortestDigits": "scr_f64_shortest_digits",
   "num.f32ShortestDigits": "scr_f32_shortest_digits",
@@ -659,6 +667,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "date.toISOStringValue": "scr_date_to_iso",
   "process.chdir": "scr_process_chdir",
   "process.chdirDyn": "scr_process_chdir_dyn",
+  "process.dlopen": "scr_process_dlopen",
   "process.loadEnvFile": "scr_process_load_env_file",
   "fs.writeFileSync": "scr_fs_write_file",
   "fs.appendFileSync": "scr_fs_append_file",
@@ -694,6 +703,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "module.sourceMapsSupport": "scr_module_source_maps_support",
   "module.setSourceMapsSupport": "scr_module_set_source_maps_support",
   "module.findSourceMap": "scr_module_find_source_map",
+  "module.findPackageJSON": "scr_module_find_package_json",
+  "module.findPackageJSONMissing": "scr_module_find_package_json_missing",
   "sourceMap.new": "scr_source_map_new",
   "sourceMap.is": "scr_source_map_is",
   "fs.realpathNativeSync": "scr_fs_realpath_promise",
@@ -1235,6 +1246,10 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "qs.stringifyCustom": "scr_qs_stringify_custom",
   "qs.separator": "scr_qs_separator",
   "qs.unescapeBuffer": "scr_qs_unescape_buffer",
+  // The query dictionary the mapping keeps as a checked-dynamic object: the
+  // runtime builds it directly (generic calls; the result is +1).
+  "qs.parseDyn": "scr_qs_parse_dyn",
+  "qs.parseDynCustom": "scr_qs_parse_dyn_custom",
   // Timer handle bookkeeping (never throws; the comma-shaped chaining
   // forms are special-cased in emitLibCall).
   "timers.hasRef": "scr_timer_has_ref",
@@ -1361,6 +1376,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fsp.realpath": "scr_fsp_realpath",
   "fsp.lstat": "scr_fsp_lstat",
   "fs.opendirSync": "scr_fs_opendir",
+  "fs.streamIs": "scr_fs_stream_is",
+  "fs.streamIsDyn": "scr_fs_stream_is_dyn",
   "fs.createReadStream": "scr_fs_read_stream_new",
   "fs.createWriteStream": "scr_fs_write_stream_new",
   "fs.createReadStreamSignal": "scr_fs_read_stream_new",
@@ -1435,6 +1452,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "bigint.dataViewGet": "scr_bigint_dataview_get",
   "bigint.dataViewSet": "scr_bigint_dataview_set",
   "dyn.sameValue": "scr_dyn_same_value",
+  "dyn.requireOwnMethod": "scr_dyn_require_own_method",
   "dyn.reflectDefineProperty": "scr_dyn_reflect_define_property",
   "error.toString": "scr_error_to_string",
   "error.stack": "scr_error_stack",
@@ -1724,6 +1742,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.this": "scr_dyn_this_get",
   "dyn.registerClassToString": "scr_dyn_register_class_to_string",
   "dyn.generatorThis": "scr_gen_receiver",
+  "gen.parkDelegateResult": "scr_gen_park_delegate_result",
   "insp.dyn": "scr_insp_dyn",
   "insp.dynS": "scr_insp_dyn_s",
   "insp.format": "scr_insp_format_pack",
@@ -1732,6 +1751,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "insp.formatList": "scr_insp_format_list",
   "insp.formatWithOptions": "scr_insp_format_with_options",
   "insp.inspect": "scr_insp_inspect",
+  "insp.inspectValue": "scr_insp_inspect_value",
   "insp.inspectDir": "scr_insp_inspect_dir",
   "insp.customEnabled": "scr_insp_custom_enabled",
   "insp.registerCustom": "scr_insp_register_custom",
@@ -2174,6 +2194,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "http.reqSetHeaderName": "scr_http_req_set_header_name",
   "http.reqHasHeadersOverride": "scr_http_req_has_headers_override",
   "http.reqHeadersOverride": "scr_http_req_headers_override",
+  "http.reqHeadersView": "scr_http_req_headers_view",
   "http.reqSignal": "scr_http_req_signal",
   "http.reqBodyStream": "scr_http_req_body_stream",
   "http.validateHeaderName": "scr_http_validate_header_name",
@@ -2194,6 +2215,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "http.reqRawTrailers": "scr_http_req_raw_trailers",
   "http.reqHeaderPairs": "scr_http_req_header_pairs",
   "http.reqHeaderList": "scr_http_req_header_list",
+  "http.reqHeaderValue": "scr_http_req_header_value",
+  "http.reqHeaderListValue": "scr_http_req_header_list_value",
   "http.reqTrailerPairs": "scr_http_req_trailer_pairs",
   "http.reqPipeRes": "scr_http_req_pipe_res",
   "http.reqPipeClient": "scr_http_req_pipe_client",
@@ -2416,6 +2439,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "ar.asyncId": "scr_ar_async_id",
   "ar.triggerAsyncId": "scr_ar_trigger_id",
   "dc.chanBindStore": "scr_dc_chan_bind_store",
+  "dc.chanBindStoreDyn": "scr_dc_chan_bind_store_dyn",
   // node:async_hooks (scr_async_dyn.c / scr_async.c): the hook registry
   // (checked-dynamic hook handles) and the execution-id pair.
   "ah.createHook": "scr_ah_create",
@@ -2427,6 +2451,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "ah.triggerId": "scr_async_execution_trigger",
   "ah.executionResource": "scr_ar_execution_resource",
   "dc.chanUnbindStore": "scr_dc_chan_unbind_store",
+  "dc.chanUnbindStoreDyn": "scr_dc_chan_unbind_store_dyn",
   "dc.chanRunStores": "scr_dc_chan_run_stores",
   // node:trace_events (scr_async_dyn.c): native Tracing handles.
   "te.createTracing": "scr_te_create",

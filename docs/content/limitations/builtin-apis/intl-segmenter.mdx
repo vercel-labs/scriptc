@@ -1,4 +1,4 @@
-- **Intl.Segmenter:** Unicode grapheme segmentation, iteration, and `containing()` compile, with the default locale or one language tag of the form language[-script][-region] written as a string literal (grapheme clusters do not depend on the locale).
-  Word granularity compiles too, over ICU's UAX #29 word iterator at that locale; its segments carry `isWordLike` exactly as Node.js's do.
-  In JavaScript dependencies, sentence segmenters construct, and their `segment()` throws an SC2020 error; in TypeScript sources the construction is refused.
-  Locale negotiation over several locales, sentence segmentation, `resolvedOptions()`, and detached methods are unsupported.
+- **Intl.Segmenter:** `new Intl.Segmenter()` is the engine-free grapheme segmenter, which needs no ICU data (grapheme clusters do not depend on the locale) and reports the host's default locale from `resolvedOptions()`.
+  A constructor with a locale or an options argument compiles over ICU: the locale argument may be a run-time string or list, negotiated by ECMA-402's lookup over ICU's available locales, and `granularity` selects ICU's UAX #29 grapheme, word or sentence iterator, with word segments carrying `isWordLike` as Node.js's do.
+  `resolvedOptions()` reports `{ locale, granularity }`, and `segment`, `resolvedOptions` and `Segments.prototype.containing` are real method values: stored and called with their own receiver they run, and any other receiver throws Node.js's TypeError.
+  `Intl.Segmenter.supportedLocalesOf` and `Intl.Segmenter.prototype` itself remain unsupported, and a segmenter built over ICU needs the runtime pack's `icudt78l.dat` beside the executable like every other ICU form.

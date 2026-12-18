@@ -975,6 +975,27 @@ static void run_property_walk_checks(napi_env env, napi_value exports) {
     printf("p3 names element 2 type=%d\n", (int)type);
   }
   print_names(env, "array_proto_enum", tailed, 0, 2, 0);
+  {
+    /* A wide object's names: the walk marks every key it meets, so the
+     * prototype level costs one lookup per key instead of a rescan of the
+     * output. The closer level's keys come first, the shadowed name is
+     * skipped, and the prototype's own name comes last. */
+    napi_value wide = NULL, names = NULL, first = NULL, last = NULL;
+    char first_text[16] = "";
+    char last_text[16] = "";
+    size_t written = 0;
+    uint32_t count = 0, own = 0;
+    napi_get_named_property(env, exports, "wide", &wide);
+    napi_get_all_property_names(env, wide, 0, 2, 1, &names);
+    napi_get_array_length(env, names, &count);
+    napi_get_element(env, names, 0, &first);
+    napi_get_value_string_utf8(env, first, first_text, sizeof first_text, &written);
+    napi_get_element(env, names, count - 1, &last);
+    napi_get_value_string_utf8(env, last, last_text, sizeof last_text, &written);
+    napi_get_all_property_names(env, wide, 1, 0, 1, &names);
+    napi_get_array_length(env, names, &own);
+    printf("p3 wide_names count=%u first=%s last=%s own=%u\n", count, first_text, last_text, own);
+  }
 }
 
 static void p5_noop_finalize(napi_env env, void *data, void *hint) {

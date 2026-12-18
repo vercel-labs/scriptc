@@ -9333,6 +9333,51 @@ void scr_net_sock_on_close_dyn(ScrNetSocket *s, const ScrDyn *listener /*borrowe
                  (void *)&scr_net_dyn_fire_arg, once);
 }
 
+/* Whether a socket still owns a live TCP descriptor that has read nothing,
+ * written nothing, buffered nothing and carries no encoding — Node's
+ * assertTransferableSocket in lib/net.js, which also refuses a TLS socket
+ * because its handle is a TLSWrap rather than a TCP. */
+static bool scr_net_sock_transferable(ScrNetSocket *s) {
+  if (s->tops != NULL) return false;
+  if (s->fd < 0 && s->adopted_by == NULL) return false;
+  if (s->connecting || scr_net_sock_destroyed(s)) return false;
+  if (s->unix_path != NULL) return false;
+  if (s->server != NULL && s->server->unix_path != NULL) return false;
+  return s->bytes_read == 0 && s->bytes_written == 0 && s->rlen == s->rhead &&
+         scr_net_sock_writable_length(s) == 0 && s->encoding == NULL;
+}
+
+/* The class name of a listed node:net handle as Node's duplicate-entry
+ * message spells it ("TLSSocket" for a TLS-wrapped socket), or NULL for
+ * every other value; *refused reports a state Node's transfer guard
+ * refuses, whose message names *state_cls. */
+const char *scr_net_transfer_name(const ScrDyn *value, bool *refused, const char **state_cls) {
+  *refused = false;
+  if (value == NULL || value->kind != SCR_DYN_HANDLE) return NULL;
+  switch (value->v.handle.tag) {
+  case SCR_DYNH_NET_SOCKET: {
+    ScrNetSocket *s = value->v.handle.ptr;
+    *state_cls = "Socket";
+    *refused = !scr_net_sock_transferable(s);
+    return s->tops != NULL ? "TLSSocket" : "Socket";
+  }
+  case SCR_DYNH_NET_SERVER: {
+    const ScrNetServer *s = value->v.handle.ptr;
+    *state_cls = "Server";
+    *refused = !(s->fd >= 0 && s->listening && s->unix_path == NULL);
+    return "Server";
+  }
+  case SCR_DYNH_NET_BOUND_SOCKET: {
+    const ScrNetBoundSocket *b = value->v.handle.ptr;
+    *state_cls = "BoundSocket";
+    *refused = !(b->fd >= 0 && !b->is_pipe);
+    return "BoundSocket";
+  }
+  default:
+    return NULL;
+  }
+}
+
 /* ── 'lookup' ─────────────────────────────────────────────────────────── */
 
 typedef struct ScrNetLookupEv {

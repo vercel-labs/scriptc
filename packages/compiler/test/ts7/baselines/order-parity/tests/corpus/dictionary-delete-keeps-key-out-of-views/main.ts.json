@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dictionary-delete-keeps-key-out-of-views/hidden.mjs",
+  "<repo>/tests/corpus/dictionary-delete-keeps-key-out-of-views/main.ts"
+ ],
+ "diags": []
+}

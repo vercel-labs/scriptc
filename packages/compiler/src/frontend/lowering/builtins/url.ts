@@ -572,6 +572,29 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
     return acc;
   }
   const init = lowerer.lowerExpr(arg);
+  // A typed record init (`new URLSearchParams(body)` over
+  // Record<string, string>): Node finds no iterator on a plain object and
+  // enumerates its own enumerable string keys, appending each value as a
+  // USVString. The checked-dynamic constructor runs that same WHATWG
+  // algorithm; an inline `{ key: value }` literal took the static path
+  // above.
+  if (
+    init.type.kind === "record" &&
+    lowerer.shapes.get(init.type.shapeId)?.tuple !== true &&
+    lowerer.dynConvertible(init.type)
+  ) {
+    // The record crosses as a live reference, not a copy: the constructor
+    // enumerates the object's own enumerable keys, and a copy rebuilt from
+    // the record's storage would re-create every captured entry as an
+    // enumerable own property.
+    return {
+      kind: "libCall",
+      fn: "sp.newChecked",
+      args: [{ kind: "dynFrom", value: init, liveRef: true, type: DYN, loc: init.loc }],
+      type: SEARCH_PARAMS_T,
+      loc,
+    };
+  }
   if (init.type.kind === "dyn") {
     return { kind: "libCall", fn: "sp.newChecked", args: [init], type: SEARCH_PARAMS_T, loc };
   }

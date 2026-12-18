@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/10010-record-copy-residuals/helpers.mjs",
+  "<repo>/tests/corpus/10010-record-copy-residuals/main.ts"
+ ],
+ "diags": []
+}

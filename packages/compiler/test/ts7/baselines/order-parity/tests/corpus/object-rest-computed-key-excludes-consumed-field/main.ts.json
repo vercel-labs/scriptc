@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/object-rest-computed-key-excludes-consumed-field/main.ts"
+ ],
+ "diags": []
+}

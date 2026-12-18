@@ -3327,6 +3327,20 @@ function keepWidthSpreads(
       });
       mirror = assign(mirror, { kind: "varRef", localId, type: DYN, loc });
     }
+    // A single-spread copy notes the source VALUE itself (a live capsule for
+    // a record): the runtime materializes it into the record's view, whose
+    // entries carry the source's own keys and property attributes, so a
+    // declared member the source held non-enumerable stays hidden in the
+    // copy. A multi-segment width keeps the enumerable key mirror.
+    const only = width.length === 1 ? width[0] : undefined;
+    let noteSource: IrExpr | null = null;
+    if (only !== undefined && only.kind === "spread") {
+      const value = only.value;
+      if (value.type.kind === "record") {
+        notes.keptSourceShapes.add(value.type.shapeId);
+        noteSource = { kind: "dynFrom", value, liveRef: true, type: DYN, loc };
+      } else if (value.type.kind === "dyn") noteSource = value;
+    }
     const builtId = `%widthKept.${site}`;
     fn.locals.push({ id: builtId, name: "%widthKept", type: literal.type, mutable: false });
     const built: IrExpr = { kind: "varRef", localId: builtId, type: literal.type, loc };
@@ -3334,7 +3348,13 @@ function keepWidthSpreads(
       { kind: "varDecl", localId: builtId, init: literal, loc },
       {
         kind: "exprStmt",
-        expr: { kind: "libCall", fn: "record.sourceNote", args: [built, mirror], type: VOID, loc },
+        expr: {
+          kind: "libCall",
+          fn: "record.sourceNote",
+          args: [built, noteSource ?? mirror],
+          type: VOID,
+          loc,
+        },
         loc,
       },
     );
@@ -3523,16 +3543,12 @@ function keepRecordClones(
           init: {
             kind: "ternary",
             cond: ownRef(),
-            then: assign(
-              { kind: "dynObjLit", fields: [], type: DYN, loc },
-              {
-                kind: "dynFrom",
-                value: srcRef,
-                liveRef: true,
-                type: DYN,
-                loc,
-              },
-            ),
+            // A COPY, not a live capsule: the note's view must carry the
+            // source's property attributes, so a declared member the source
+            // held non-enumerable is hidden in the clone too (Node's spread
+            // copies own enumerable keys only). Override placeholders are
+            // added to the copy below.
+            then: { kind: "dynFrom", value: srcRef, type: DYN, loc },
             else_: dynUndefinedExpr(loc),
             type: DYN,
             loc,

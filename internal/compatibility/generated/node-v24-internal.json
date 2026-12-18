@@ -77749,6 +77749,7 @@
           "tests/corpus/net-create-server-options.ts",
           "tests/corpus/net-is-ip-inputs.ts",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-paused-socket-exit.cjs",
@@ -78504,6 +78505,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78559,6 +78561,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78584,6 +78587,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78609,6 +78613,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"

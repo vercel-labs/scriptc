@@ -1659,29 +1659,116 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_property_names(napi_env env,
   return scr_napi_clear_last_error(env);
 }
 
-/** Whether `object` already holds a string key equal to `name`. */
-static bool scr_napi_names_contain(ScrDyn *names, const ScrStr *name) {
-  for (size_t i = 0; i < scr_dyn_arr_length(names); i++) {
-    ScrDyn *item = scr_dyn_arr_at(names, (double)i);
-    bool same = item != NULL && item->kind == SCR_DYN_STR && item->v.str->len == name->len &&
-                memcmp(item->v.str->data, name->data, name->len) == 0;
-    scr_dyn_release(item);
-    if (same) return true;
+/* Dedup for napi_get_all_property_names' walk up the prototype chain: an
+ * open-addressed table of the string keys listed so far (by content) and the
+ * symbol keys (by identity). A key the walk meets first at a closer level
+ * shadows the one farther up, so every key is marked before the filter
+ * decides whether it is listed. The walk is linear in the keys it meets: a
+ * rescan of the output per key would be quadratic over a large object. */
+typedef struct {
+  ScrStr **strings;
+  ScrDyn **symbols;
+  size_t strings_mask;
+  size_t symbols_mask;
+  size_t strings_len;
+  size_t symbols_len;
+} ScrNapiKeySet;
+
+/** FNV-1a over a key's bytes, folded to the table's size by the caller's
+ * mask. The multiply mixes into the high bits the mask reads. */
+static size_t scr_napi_key_set_hash(const char *data, size_t len) {
+  uint64_t hash = UINT64_C(0xcbf29ce484222325);
+  for (size_t i = 0; i < len; i++) {
+    hash ^= (unsigned char)data[i];
+    hash *= UINT64_C(0x100000001b3);
   }
-  return false;
+  return (size_t)(hash ^ (hash >> 32));
 }
 
-/** Whether `names` already holds the symbol `key`, by identity: two symbols
- * with the same description are different keys. */
-static bool scr_napi_names_contain_symbol(ScrDyn *names, const ScrDyn *key) {
-  for (size_t i = 0; i < scr_dyn_arr_length(names); i++) {
-    ScrDyn *item = scr_dyn_arr_at(names, (double)i);
-    bool same = item != NULL && item->kind == SCR_DYN_SYMBOL &&
-                item->v.symbol.value == key->v.symbol.value;
-    scr_dyn_release(item);
-    if (same) return true;
+/** A symbol key's identity as a table slot: the pointer shifted past its
+ * alignment and multiplied by the 64-bit golden ratio. */
+static size_t scr_napi_key_set_symbol_hash(const void *symbol) {
+  return (size_t)(((uintptr_t)symbol >> 3) * (uintptr_t)UINT64_C(0x9E3779B97F4A7C15));
+}
+
+/** Doubles the string table (64 slots first), rehashing what it holds. */
+static bool scr_napi_key_set_grow_strings(ScrNapiKeySet *set) {
+  size_t mask = set->strings == NULL ? 63 : set->strings_mask * 2 + 1;
+  ScrStr **slots = (ScrStr **)calloc(mask + 1, sizeof *slots);
+  if (slots == NULL) return false;
+  for (size_t i = 0; set->strings != NULL && i <= set->strings_mask; i++) {
+    ScrStr *key = set->strings[i];
+    if (key == NULL) continue;
+    size_t j = scr_napi_key_set_hash(key->data, key->len) & mask;
+    while (slots[j] != NULL) j = (j + 1) & mask;
+    slots[j] = key;
   }
-  return false;
+  free(set->strings);
+  set->strings = slots;
+  set->strings_mask = mask;
+  return true;
+}
+
+/** Adds `name` when the set does not hold it yet: 1 when it is new, 0 when
+ * it was already there, -1 when the table could not grow. */
+static int scr_napi_key_set_add_string(ScrNapiKeySet *set, ScrStr *name) {
+  if (set->strings == NULL || (set->strings_len + 1) * 2 > set->strings_mask + 1) {
+    if (!scr_napi_key_set_grow_strings(set)) return -1;
+  }
+  size_t mask = set->strings_mask;
+  size_t j = scr_napi_key_set_hash(name->data, name->len) & mask;
+  while (set->strings[j] != NULL) {
+    ScrStr *key = set->strings[j];
+    if (key->len == name->len && memcmp(key->data, name->data, name->len) == 0) return 0;
+    j = (j + 1) & mask;
+  }
+  set->strings[j] = scr_str_retain(name);
+  set->strings_len++;
+  return 1;
+}
+
+/** The symbol counterpart of scr_napi_key_set_add_string, by identity: two
+ * symbols with the same description are different keys. The set holds its
+ * own reference to each symbol, so the identity it compares stays alive. */
+static int scr_napi_key_set_add_symbol(ScrNapiKeySet *set, ScrDyn *key) {
+  if (set->symbols == NULL || (set->symbols_len + 1) * 2 > set->symbols_mask + 1) {
+    size_t mask = set->symbols == NULL ? 63 : set->symbols_mask * 2 + 1;
+    ScrDyn **slots = (ScrDyn **)calloc(mask + 1, sizeof *slots);
+    if (slots == NULL) return -1;
+    for (size_t i = 0; set->symbols != NULL && i <= set->symbols_mask; i++) {
+      ScrDyn *held = set->symbols[i];
+      if (held == NULL) continue;
+      size_t j = scr_napi_key_set_symbol_hash(held->v.symbol.value) & mask;
+      while (slots[j] != NULL) j = (j + 1) & mask;
+      slots[j] = held;
+    }
+    free(set->symbols);
+    set->symbols = slots;
+    set->symbols_mask = mask;
+  }
+  size_t mask = set->symbols_mask;
+  size_t j = scr_napi_key_set_symbol_hash(key->v.symbol.value) & mask;
+  while (set->symbols[j] != NULL) {
+    if (set->symbols[j]->v.symbol.value == key->v.symbol.value) return 0;
+    j = (j + 1) & mask;
+  }
+  set->symbols[j] = scr_dyn_retain(key);
+  set->symbols_len++;
+  return 1;
+}
+
+/** Releases the table's own references. */
+static void scr_napi_key_set_free(ScrNapiKeySet *set) {
+  for (size_t i = 0; set->strings != NULL && i <= set->strings_mask; i++)
+    scr_str_release(set->strings[i]);
+  for (size_t i = 0; set->symbols != NULL && i <= set->symbols_mask; i++)
+    scr_dyn_release(set->symbols[i]);
+  free(set->strings);
+  free(set->symbols);
+  set->strings = NULL;
+  set->symbols = NULL;
+  set->strings_mask = 0;
+  set->symbols_mask = 0;
 }
 
 /** Whether the own property `key` of `level` passes the napi_key_filter
@@ -1723,8 +1810,12 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
    * non-enumerable own property hides the enumerable one of the same name
    * farther up the chain, and no key is listed twice. Symbols are compared by
    * identity, and an index key is recorded in its string spelling, which is
-   * what a kept number in `names` was built from. */
-  ScrDyn *seen = scr_dyn_new_arr();
+   * what a kept number in `names` was built from. An own-only walk lists one
+   * level's keys, which are unique already, and keeps no set. */
+  ScrNapiKeySet seen = {0};
+  /* `key_mode` 1 is own only, 0 is own and inherited; a single level
+   * holds each key once, so only the inherited walk keeps the set. */
+  bool own_only = key_mode != 0;
   ScrDyn *level = scr_dyn_retain(target);
   while (level != NULL) {
     /* A builtin prototype's own members are all non-enumerable, so a walk
@@ -1743,16 +1834,24 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
     if (!(key_filter & 8)) {
       ScrDyn *strings = scr_dyn_get_own_property_names(level);
       if (strings == NULL && scr_exc_pending()) {
-        scr_dyn_release(seen);
+        scr_napi_key_set_free(&seen);
         scr_dyn_release(level);
         scr_dyn_release(names);
         return scr_napi_set_last_error(env, napi_pending_exception);
       }
       for (size_t i = 0; strings != NULL && i < scr_dyn_arr_length(strings); i++) {
         ScrDyn *key = scr_dyn_arr_at(strings, (double)i);
-        if (key != NULL && key->kind == SCR_DYN_STR && !scr_napi_names_contain(seen, key->v.str)) {
-          scr_dyn_arr_push(seen, scr_dyn_retain(key));
-          if (scr_napi_key_passes_filter(level, key, level_filter)) {
+        if (key != NULL && key->kind == SCR_DYN_STR) {
+          int added = own_only ? 1 : scr_napi_key_set_add_string(&seen, key->v.str);
+          if (added < 0) {
+            scr_dyn_release(key);
+            scr_dyn_release(strings);
+            scr_napi_key_set_free(&seen);
+            scr_dyn_release(level);
+            scr_dyn_release(names);
+            return scr_napi_set_last_error(env, napi_generic_failure);
+          }
+          if (added > 0 && scr_napi_key_passes_filter(level, key, level_filter)) {
             if (key_conversion == 0) {
               size_t index = 0;
               if (scr_dyn_arr_index_key(key->v.str->data, key->v.str->len, &index))
@@ -1772,9 +1871,17 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
       ScrDyn *symbols = scr_dyn_get_own_property_symbols(level);
       for (size_t i = 0; symbols != NULL && i < scr_dyn_arr_length(symbols); i++) {
         ScrDyn *key = scr_dyn_arr_at(symbols, (double)i);
-        if (key != NULL && !scr_napi_names_contain_symbol(seen, key)) {
-          scr_dyn_arr_push(seen, scr_dyn_retain(key));
-          if (scr_napi_key_passes_filter(level, key, level_filter))
+        if (key != NULL) {
+          int added = own_only ? 1 : scr_napi_key_set_add_symbol(&seen, key);
+          if (added < 0) {
+            scr_dyn_release(key);
+            scr_dyn_release(symbols);
+            scr_napi_key_set_free(&seen);
+            scr_dyn_release(level);
+            scr_dyn_release(names);
+            return scr_napi_set_last_error(env, napi_generic_failure);
+          }
+          if (added > 0 && scr_napi_key_passes_filter(level, key, level_filter))
             scr_dyn_arr_push(names, scr_dyn_retain(key));
         }
         scr_dyn_release(key);
@@ -1790,7 +1897,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
     }
     level = next;
     if (scr_exc_pending()) {
-      scr_dyn_release(seen);
+      scr_napi_key_set_free(&seen);
       scr_dyn_release(level);
       scr_dyn_release(names);
       return scr_napi_set_last_error(env, napi_pending_exception);
@@ -1798,7 +1905,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
   }
   /* An own-only walk leaves the first level retained when it breaks. */
   scr_dyn_release(level);
-  scr_dyn_release(seen);
+  scr_napi_key_set_free(&seen);
   *result = scr_napi_take(env, names);
   return scr_napi_clear_last_error(env);
 }

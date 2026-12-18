@@ -5,6 +5,7 @@
 #include "scr_grapheme_data.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -83,6 +84,7 @@ static size_t scr_grapheme_next(const ScrStr *input, size_t start, size_t *units
 typedef struct {
   size_t rc;
   ScrStr *input; /* NULL for Segmenter, retained text for Segments */
+  char *locale;
 } ScrGraphemes;
 
 static void *scr_graphemes_retain(void *ptr) {
@@ -95,6 +97,7 @@ static void scr_graphemes_release(void *ptr) {
   ScrGraphemes *value = ptr;
   if (--value->rc) return;
   scr_str_release(value->input);
+  free(value->locale);
   free(value);
 }
 
@@ -159,9 +162,15 @@ static ScrDyn *scr_graphemes_invoke(void *ptr, ScrDyn *self, const char *method,
     return scr_dyn_retain(scr_dyn_undefined());
   }
   if (!value->input && strcmp(method, "resolvedOptions") == 0) {
-    static const char msg[] = "Intl.Segmenter locale negotiation is not supported yet";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-    return NULL;
+    ScrStr *locale = scr_str_new(value->locale != NULL ? value->locale : "en-US",
+                                 value->locale != NULL ? strlen(value->locale) : 5);
+    ScrStr *granularity = scr_str_new("grapheme", 8);
+    ScrDyn *result = scr_dyn_new_obj();
+    scr_dyn_obj_set(result, "locale", 6, scr_dyn_new_str(locale));
+    scr_dyn_obj_set(result, "granularity", 11, scr_dyn_new_str(granularity));
+    scr_str_release(locale);
+    scr_str_release(granularity);
+    return result;
   }
   ScrJsonBuf message;
   scr_jb_init(&message);
@@ -173,18 +182,70 @@ static ScrDyn *scr_graphemes_invoke(void *ptr, ScrDyn *self, const char *method,
 
 static ScrDyn *scr_graphemes_get(void *ptr, const char *key, size_t len) {
   ScrGraphemes *value = ptr;
-  if ((!value->input && ((len == 7 && memcmp(key, "segment", len) == 0) ||
-      (len == 15 && memcmp(key, "resolvedOptions", len) == 0))) ||
-      (value->input && len == 10 && memcmp(key, "containing", len) == 0)) {
-    static const char msg[] = "stored Intl.Segmenter methods are not supported yet";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-  }
+  if (!value->input && len == 7 && memcmp(key, "segment", len) == 0)
+    return scr_dyn_handle_class_brand_method(
+      SCR_DYNH_SEGMENTER, "Intl.Segmenter.prototype", key, len, 1);
+  if (!value->input && len == 15 && memcmp(key, "resolvedOptions", len) == 0)
+    return scr_dyn_handle_class_brand_method(
+      SCR_DYNH_SEGMENTER, "Intl.Segmenter.prototype", key, len, 0);
+  if (value->input && len == 10 && memcmp(key, "containing", len) == 0)
+    return scr_dyn_handle_class_brand_method(
+      SCR_DYNH_SEGMENTS, "%Segments.prototype%", key, len, 1);
   return NULL;
 }
 
 static bool scr_graphemes_set(void *ptr, const char *key, size_t len, const ScrDyn *value) {
   (void)ptr; (void)key; (void)len; (void)value;
   return false;
+}
+
+/* The default locale as Node reports it: ICU's default, which follows the
+ * host environment, spelled as a BCP 47 tag. V8 answers en-US for the POSIX
+ * locales (C, POSIX, C.UTF-8), whose locale name is not a language tag, and
+ * ICU spells a modifier that is a valid variant subtag as one (sr_RS@latin
+ * is sr-RS-latin) and any other as a private-use variant. */
+static bool scr_grapheme_variant(const char *text, size_t len) {
+  if (len < 4 || len > 8) return false;
+  for (size_t i = 0; i < len; i++) {
+    char c = text[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+  }
+  return len >= 5 || (text[0] >= '0' && text[0] <= '9');
+}
+
+static char *scr_grapheme_default_locale(void) {
+  static const char *const NAMES[] = { "LC_ALL", "LC_MESSAGES", "LANG" };
+  const char *name = NULL;
+  for (size_t i = 0; i < sizeof NAMES / sizeof *NAMES && name == NULL; i++) {
+    const char *raw = getenv(NAMES[i]);
+    if (raw != NULL && raw[0] != '\0' && strcmp(raw, "C") != 0 && strcmp(raw, "POSIX") != 0 &&
+        strcmp(raw, "C.UTF-8") != 0 && strcmp(raw, "C.utf8") != 0)
+      name = raw;
+  }
+  char tag[128];
+  size_t n = 0;
+  if (name != NULL) {
+    while (name[n] != '\0' && name[n] != '.' && name[n] != '@' && n + 1 < sizeof tag) {
+      tag[n] = name[n] == '_' ? '-' : name[n];
+      n++;
+    }
+  }
+  tag[n] = '\0';
+  if (tag[0] == '\0') snprintf(tag, sizeof tag, "en-US");
+  const char *modifier = name != NULL ? strchr(name, '@') : NULL;
+  if (modifier != NULL && modifier[1] != '\0') {
+    size_t at = strlen(tag);
+    size_t len = strlen(modifier + 1);
+    if (scr_grapheme_variant(modifier + 1, len))
+      snprintf(tag + at, sizeof tag - at, "-%s", modifier + 1);
+    else
+      snprintf(tag + at, sizeof tag - at, "-x-lvariant-%s", modifier + 1);
+  }
+  size_t len = strlen(tag);
+  char *copy = malloc(len + 1);
+  if (copy == NULL) scr_trap("scriptc: out of memory\n");
+  memcpy(copy, tag, len + 1);
+  return copy;
 }
 
 ScrDyn *scr_intl_segmenter_new(void) {
@@ -199,60 +260,8 @@ ScrDyn *scr_intl_segmenter_new(void) {
   };
   scr_dyn_handle_install(SCR_DYNH_SEGMENTER, &segmenter);
   scr_dyn_handle_install(SCR_DYNH_SEGMENTS, &segments);
-  return scr_graphemes_box(NULL, SCR_DYNH_SEGMENTER);
-}
-
-/* A word or sentence Segmenter, which JavaScript dependencies may build at
- * module load and use on some paths only: it constructs, and its segment()
- * throws the compiler's SC2020 message. */
-typedef struct {
-  size_t rc;
-  ScrStr *refusal; /* retained */
-} ScrRefusingSegmenter;
-
-static void *scr_refusing_segmenter_retain(void *ptr) {
-  ScrRefusingSegmenter *value = ptr;
-  value->rc++;
-  return value;
-}
-
-static void scr_refusing_segmenter_release(void *ptr) {
-  ScrRefusingSegmenter *value = ptr;
-  if (--value->rc) return;
-  scr_str_release(value->refusal);
-  free(value);
-}
-
-static ScrDyn *scr_refusing_segmenter_invoke(void *ptr, ScrDyn *self, const char *method,
-    ScrDyn *const *args, size_t argc, const char *what) {
-  ScrRefusingSegmenter *value = ptr;
-  if (strcmp(method, "segment") == 0) {
-    ScrStr *input = scr_dyn_string_coerce_js(argc ? args[0] : scr_dyn_undefined());
-    if (!input) return NULL;
-    scr_str_release(input);
-    scr_throw_error_msg_code(SCR_ERR_ERROR, value->refusal->data, value->refusal->len, "SC2020");
-    return NULL;
-  }
-  return scr_graphemes_invoke(&(ScrGraphemes){ .rc = 1 }, self, method, args, argc, what);
-}
-
-static ScrDyn *scr_refusing_segmenter_get(void *ptr, const char *key, size_t len) {
-  (void)ptr;
-  return scr_graphemes_get(&(ScrGraphemes){ .rc = 1 }, key, len);
-}
-
-ScrDyn *scr_intl_segmenter_refusing(ScrStr *refusal) {
-  static const ScrDynHandleOps segmenter = {
-    .cls = "Segmenter", .retain = scr_refusing_segmenter_retain,
-    .release = scr_refusing_segmenter_release, .invoke = scr_refusing_segmenter_invoke,
-    .get = scr_refusing_segmenter_get, .set = scr_graphemes_set,
-  };
-  scr_dyn_handle_install(SCR_DYNH_SEGMENTER_REFUSING, &segmenter);
-  ScrRefusingSegmenter *value = calloc(1, sizeof *value);
-  if (!value) scr_trap("scriptc: out of memory\n");
-  value->rc = 1;
-  value->refusal = scr_str_retain(refusal);
-  ScrDyn *boxed = scr_dyn_new_handle(value, SCR_DYNH_SEGMENTER_REFUSING);
-  scr_refusing_segmenter_release(value);
+  ScrDyn *boxed = scr_graphemes_box(NULL, SCR_DYNH_SEGMENTER);
+  ScrGraphemes *value = boxed->v.handle.ptr;
+  value->locale = scr_grapheme_default_locale();
   return boxed;
 }

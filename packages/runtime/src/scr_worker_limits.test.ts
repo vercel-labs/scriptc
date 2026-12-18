@@ -29,6 +29,9 @@ const sources = [
   "scr_dyn_invoke.c",
   "scr_async_dyn.c",
   "scr_assert.c",
+  // The proxy case builds a Proxy, so the fixture links the unit a program
+  // that can create one links and installs its table (scr_dyn_proxy_ops.h).
+  "scr_dyn_proxy_ops.c",
 ];
 
 // The sanitizer build (ASan + UBSan + the RC audit) makes a released dyn node

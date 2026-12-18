@@ -82,15 +82,15 @@ child-process.ts:65:41 - error SC2020: 'fork with non-JSON serialization' is par
   64 | const staticWorker = new URL("./child-process.ts", import.meta.url);
   65 | fork(staticWorker, [], { serialization: "advanced" });
      |                                         ^~~~~~~~~~
-  66 | fork(staticWorker, [], { stdio: ["ignore", "ignore", "ignore", "ignore"] });
+  66 | fork(staticWorker, [], { stdio: ["ipc", "ignore", "ignore", "ignore"] });
 
   hint: the static IPC channel supports Node's default serialization or serialization: "json"
 
-child-process.ts:66:64 - error SC2020: 'fork without a fourth-slot IPC channel' is part of the standard library types but has no scriptc lowering yet
+child-process.ts:66:61 - error SC2020: 'fork without a fourth-slot IPC channel' is part of the standard library types but has no scriptc lowering yet
 
   65 | fork(staticWorker, [], { serialization: "advanced" });
-  66 | fork(staticWorker, [], { stdio: ["ignore", "ignore", "ignore", "ignore"] });
-     |                                                                ^~~~~~~~
+  66 | fork(staticWorker, [], { stdio: ["ipc", "ignore", "ignore", "ignore"] });
+     |                                                             ^~~~~~~~
   67 | // Keep each fence on its own statement so diagnostics remain site-specific.
 
   hint: the fourth stdio entry must be "ipc"

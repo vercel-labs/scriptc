@@ -16,6 +16,7 @@ import {
   BOOL,
   CAUGHT,
   DYN,
+  F64,
   type IrExpr,
   type IrLocal,
   type IrType,
@@ -52,6 +53,7 @@ import {
   isTerminalStreamMember,
   isOptionalProcessVersionsRead,
 } from "../builtins/process.js";
+import { isPlatformDependentFsConstantsRead } from "../builtins/constants.js";
 import { requestGeneralStreamSurface } from "../general-streams.js";
 import { builtRecordResultType } from "../built-record-results.js";
 import { dynamicArrayOperand } from "./array-literals.js";
@@ -898,6 +900,12 @@ export function maybeNarrow(lowerer: Lowerer, expr: IrExpr, node: ts.Node): IrEx
     // A process.versions entry declared as a string can be absent here.
     if (isOptionalProcessVersionsRead(lowerer, node))
       return lowerer.coerceToExpected(expr, lowerer.withUndefinedArm(STRING));
+    // An fs.constants member is built from the target's libc macros, so a
+    // name this platform lacks reads as undefined although the
+    // declarations type every name as a number. The read keeps the
+    // undefined arm, as an os.constants member does.
+    if (isPlatformDependentFsConstantsRead(lowerer, node))
+      return lowerer.coerceToExpected(expr, lowerer.withUndefinedArm(F64));
     // A web stream member in JavaScript (a reader's closed promise, a read
     // result's value) keeps the checked-dynamic value its handle answered.
     if (ts.isPropertyAccessExpression(node) && isWebStreamMemberInJavaScript(lowerer, node))

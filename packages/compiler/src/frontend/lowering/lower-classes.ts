@@ -1495,6 +1495,19 @@ const ERROR_CLASS_VALUES: ReadonlySet<string> = new Set([
   "%URIError",
 ]);
 
+/** A builtin error class's value-constructor parameters: the (message?,
+ * options?) pair Error takes, or AssertionError's single options record. */
+function errorValueCtorParams(irName: string): { valueCtorParams?: ParamShape[] } {
+  if (irName === "%AssertionError") return { valueCtorParams: [{ type: DYN, mode: "omittable" }] };
+  if (!ERROR_CLASS_VALUES.has(irName)) return {};
+  return {
+    valueCtorParams: [
+      { type: DYN, mode: "omittable" },
+      { type: DYN, mode: "omittable" },
+    ],
+  };
+}
+
 /**
  * `RUNTIME_ERROR_PREFIX_FIELDS` mirrors scr_error.h's `ScrError` field for
  * field (after its `rc` and `vt` header), because a subclass's struct puts
@@ -1587,14 +1600,7 @@ export function registerBuiltinErrorClasses(lowerer: Lowerer): void {
       // The ECMAScript error constructors take (message?, options?);
       // DOMException, AggregateError, AssertionError and SuppressedError
       // have their own construction and are not values.
-      ...(ERROR_CLASS_VALUES.has(irName)
-        ? {
-            valueCtorParams: [
-              { type: DYN, mode: "omittable" as const },
-              { type: DYN, mode: "omittable" as const },
-            ],
-          }
-        : {}),
+      ...errorValueCtorParams(irName),
       base,
       subclasses: [],
       throwingSetters: [],
@@ -8791,7 +8797,8 @@ function runtimeClassConstruct(info: ClassInfo): IrFunction {
   const ids = params.map((_, i) => `a${i}.0`);
   const args = ids.map((id) => varRef(id, DYN, loc));
   let fn: IrLibFn = "error.newOptions";
-  if (info.builtinEmitter) fn = "emitter.new";
+  if (info.def.name === "%AssertionError") fn = "assert.errorNew";
+  else if (info.builtinEmitter) fn = "emitter.new";
   else if (info.builtinStream !== undefined) {
     fn = `${streamCtorShape(info.def.name).fn}.newDyn` as IrLibFn;
     args.push(dynUndefinedExpr(loc));

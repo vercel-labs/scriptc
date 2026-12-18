@@ -139,33 +139,19 @@ function lowerCompileCacheCall(
  * specifier or base, and a lookup that fails, keep the named refusal. */
 function lowerFindPackageJsonCall(lowerer: Lowerer, expr: ts.CallExpression, loc: SrcLoc): IrExpr {
   const args = expr.arguments.nodes;
-  if (args.some(ts.isSpreadElement) || args.length === 0 || args.length > 2) {
+  if (args.some(ts.isSpreadElement)) {
     lowerer.noLowering(
-      "module.findPackageJSON with this argument list",
+      "module.findPackageJSON with spread arguments",
       expr,
-      "pass a string-literal specifier and an optional static base",
+      "pass the arguments themselves; the runtime reads at most two",
     );
   }
+  if (args.length === 0) return lowerFindPackageJsonRuntime(lowerer, expr, [], loc);
   const specifierNode = withoutParenthesesTypeWrappers(args[0]!);
-  if (!ts.isStringLiteralLike(specifierNode)) {
-    lowerer.noLowering(
-      "module.findPackageJSON with a runtime-computed specifier",
-      args[0]!,
-      "a compiled binary has a fixed module graph; pass a string literal",
-    );
-  }
-  let baseHref = "data:";
-  if (args.length === 2) {
-    const base = findPackageJsonBaseHref(lowerer, args[1]!);
-    if (base === null) {
-      lowerer.noLowering(
-        "module.findPackageJSON with a runtime-computed base",
-        args[1]!,
-        "pass import.meta.url, __filename, or an absolute path or file: URL literal",
-      );
-    }
-    baseHref = base;
-  }
+  const base = args.length >= 2 ? findPackageJsonBaseHref(lowerer, args[1]!) : "data:";
+  if (args.length > 2 || !ts.isStringLiteralLike(specifierNode) || base === null)
+    return lowerFindPackageJsonRuntime(lowerer, expr, args, loc);
+  const baseHref = base;
   if (!findPackageJsonPathsMatchHost(lowerer.targetPlatform)) {
     lowerer.noLowering(
       "module.findPackageJSON for this target",
@@ -184,6 +170,45 @@ function lowerFindPackageJsonCall(lowerer: Lowerer, expr: ts.CallExpression, loc
   const lit: IrExpr = { kind: "strLit", value: answer.path, type: STRING, loc };
   const declared = lowerer.mapTypeOf(lowerer.typeOf(expr));
   return declared === null ? lit : lowerer.coerceToExpected(lit, declared);
+}
+
+/** `module.findPackageJSON(specifier[, base])` for a runtime-computed
+ * specifier or base: the runtime's own lookup, which throws Node's codes.
+ * Every argument is evaluated in source order; a third and later argument is
+ * evaluated and dropped, as Node ignores it. */
+function lowerFindPackageJsonRuntime(
+  lowerer: Lowerer,
+  expr: ts.CallExpression,
+  args: readonly ts.Expression[],
+  loc: SrcLoc,
+): IrExpr {
+  const stmts: IrStmt[] = [];
+  const lowered: IrExpr[] = [];
+  args.forEach((arg, i) => {
+    const value = lowerer.lowerExpr(arg);
+    const argLoc = locOf(arg);
+    if (i >= 2) {
+      stmts.push({ kind: "exprStmt", expr: value, loc: argLoc });
+      return;
+    }
+    const boxed = lowerer.coerceInto(arg, value, DYN);
+    if (i === args.length - 1 && stmts.length === 0) {
+      lowered.push(boxed);
+      return;
+    }
+    const slot = lowerer.declareHiddenLocal(`%findPackageJSONArg${i}`, DYN);
+    stmts.push({ kind: "varDecl", localId: slot.id, init: boxed, loc: argLoc });
+    lowered.push(varRef(slot.id, DYN, argLoc));
+  });
+  const fn = args.length === 0 ? "module.findPackageJSONMissing" : "module.findPackageJSON";
+  if (args.length === 1) lowered.push(dynUndefinedExpr(loc));
+  const call: IrExpr = { kind: "libCall", fn, args: lowered, type: DYN, loc };
+  const declared = lowerer.mapTypeOf(lowerer.typeOf(expr));
+  const result =
+    declared === null || declared.kind === "dyn" || declared.kind === "void"
+      ? call
+      : lowerer.coerceToExpected(call, declared);
+  return stmts.length === 0 ? result : { kind: "seqExpr", stmts, result, type: result.type, loc };
 }
 
 /** The file: URL a findPackageJSON base expression names, or null when it is

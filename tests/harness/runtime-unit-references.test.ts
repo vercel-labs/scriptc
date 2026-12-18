@@ -86,11 +86,6 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
   // symbol keys are scr_symbol.c's, which every feature selecting the unit
   // requires (LINK_FEATURE_REQUIREMENTS).
   "scr_event_target.c -> scr_dyn_invoke.c": ["scr_dyn_invoke"],
-  // process.finalization's one-per-feature ExperimentalWarning asks the
-  // deferred warning queue, and every call that reaches the finalization
-  // registration selects dynAsync (runtime-features.ts). An events program
-  // without the registration (a held procStream type) links neither.
-  "scr_events.c -> scr_async_dyn.c": ["scr_warning_emit_deferred", "scr_warning_new"],
   // createSecureServer and connect's TLS path: every http2.* call selects
   // the tls units, and a held session or stream type reaches neither.
   // The checked-data writes with a mode, a flag or an options record
@@ -322,11 +317,11 @@ const zigAvailable = (() => {
   }
 })();
 
-/* A Mach-O object needs an nm that reads more than the host's own format:
- * GNU nm answers "file format not recognized", so the check below reads the
- * object with an LLVM nm (`llvm-nm`, or the `nm` that is one) and skips when
- * neither is installed. */
-const machONm = (() => {
+/* A Mach-O or COFF object needs an nm that reads more than the host's own
+ * format: GNU nm answers "file format not recognized", so the checks below
+ * read those objects with an LLVM nm (`llvm-nm`, or the `nm` that is one) and
+ * skip when neither is installed. */
+const objectNm = (() => {
   for (const candidate of ["llvm-nm", "nm"]) {
     try {
       const version = execFileSync(candidate, ["--version"], { encoding: "utf8" });
@@ -351,7 +346,7 @@ function symbolsWith(nm: string, path: string): Symbols {
   return symbols;
 }
 
-test.runIf(zigAvailable && machONm !== null)(
+test.runIf(zigAvailable && objectNm !== null)(
   "a unit a web-streams-only program links defines its stream references for Mach-O",
   () => {
     const object = join(mkdtempSync(join(tmpdir(), "scr-macho-")), "scr_webstreams.o");
@@ -371,7 +366,7 @@ test.runIf(zigAvailable && machONm !== null)(
       { stdio: "ignore" },
     );
     /* Mach-O names carry a leading underscore. */
-    const symbols = symbolsWith(machONm!, object);
+    const symbols = symbolsWith(objectNm!, object);
     for (const name of ["scr_stream_web_pair_hook", "scr_stream_duplex_from_web"]) {
       expect(
         symbols.undefined.has(`_${name}`),
@@ -379,5 +374,59 @@ test.runIf(zigAvailable && machONm !== null)(
       ).toBe(false);
       expect(symbols.defined.has(`_${name}`), `${name} must be defined there`).toBe(true);
     }
+  },
+);
+
+/* A pure-native program that writes to the console links the events unit and
+ * nothing of the dynamic tier. The 0.6.0 Windows pack's events object took its
+ * one-per-feature ExperimentalWarning through the dynamic tier
+ * (scr_warning_new and scr_warning_emit_deferred, scr_async_dyn.c), which such
+ * a program does not link, and the x86_64-pc-windows-msvc link failed with
+ * "undefined symbol: scr_warning_new". COFF keeps a selected object's
+ * functions, so a reference ELF's section collection drops still has to
+ * resolve there. The unit answers the warning through the base runtime's
+ * string form instead, which scr_async.c defines in every program's link;
+ * compiling both units for Windows shows the symbols the link reads. */
+test.runIf(zigAvailable && objectNm !== null)(
+  "the events unit a pure-native Windows program links leaves no dynamic warning reference",
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "scr-coff-"));
+    const object = (source: string): string => {
+      const path = join(dir, source.replace(/\.c$/, ".o"));
+      execFileSync(
+        "zig",
+        [
+          "cc",
+          "-target",
+          "x86_64-windows-gnu",
+          "-c",
+          "-O2",
+          "-ffunction-sections",
+          "-fdata-sections",
+          "-I",
+          join(root, "packages/runtime/src"),
+          "-o",
+          path,
+          join(root, "packages/runtime/src", source),
+        ],
+        { stdio: "ignore" },
+      );
+      return path;
+    };
+    const events = symbolsWith(objectNm!, object("scr_events.c"));
+    for (const name of ["scr_warning_new", "scr_warning_emit_deferred"]) {
+      expect(
+        events.undefined.has(name),
+        `${name} is a dynamic-tier reference the Windows events object must not carry`,
+      ).toBe(false);
+    }
+    const warning = "scr_warning_emit_string_next_tick";
+    expect(events.undefined.has(warning), `${warning} must be the events object's warning`).toBe(
+      true,
+    );
+    expect(
+      symbolsWith(objectNm!, object("scr_async.c")).defined.has(warning),
+      `${warning} must be defined in the base unit every program links`,
+    ).toBe(true);
   },
 );

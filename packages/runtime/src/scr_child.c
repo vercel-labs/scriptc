@@ -2204,6 +2204,10 @@ struct ScrChild {
   DWORD pid;
   ScrChildState state;
   bool settled;
+  /* The settle is running its terminal callbacks: an 'error' listener
+   * registered from one of them is accepted (the settle snapshots it for a
+   * queued closed-channel error and releases it right after). */
+  bool in_terminal;
   bool close_done;
   bool spawn_done;
   ScrClosure **spawn_cbs;
@@ -3789,8 +3793,12 @@ void scr_child_error_event_install(void) { scr_child_spawn_error_hook = &scr_chi
 void scr_child_on_error(ScrChild *c, ScrClosure *cb /*moves*/, ScrChildErrFn fn) {
   /* A settled child keeps no new 'error' listener: nothing can emit after
    * the settle, and the dynamic adapter retains the child, so a stored late
-   * listener would outlive it. */
-  if (c->settled) {
+   * listener would outlive it. The exception is a registration made from the
+   * settle's own terminal callbacks: an exit handler that sends on a closed
+   * channel is Node's documented shape, the queued send takes its listener
+   * snapshot after this dispatch, and the settle's drop releases the
+   * listener in the same turn, so no cycle forms. */
+  if (c->settled && !c->in_terminal) {
     scr_closure_release(cb);
     return;
   }
@@ -4055,6 +4063,10 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_writers_service();
   }
   c->settled = true;
+  /* The terminal callbacks below run with the flag set: an exit handler may
+   * register an 'error' listener for a closed-channel error the settle has
+   * already queued (Node resolves those at emit time, on the next tick). */
+  c->in_terminal = true;
   if (scr_exc_pending()) {
     scr_child_drop_listeners(c);
     scr_child_release(c);
@@ -4134,6 +4146,11 @@ static void scr_child_settle_in(ScrChild *c) {
   }
   /* A queued closed-channel 'error' takes the listeners as of this settle,
    * then the terminal listeners drop as usual. */
+  c->in_terminal = false;
+  /* A queued closed-channel 'error' takes the listeners as of this settle (a
+   * listener an exit handler added included), then the terminal listeners
+   * drop as usual, which is what keeps that registration from forming a
+   * child/listener cycle. */
   if (scr_ipc_closed_sends_pending()) scr_ipc_closed_refresh_snapshots(c);
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {
@@ -5825,6 +5842,7 @@ struct ScrChild {
   pid_t pid;
   ScrChildState state;
   bool settled;   /* terminal event delivered; listeners released */
+  bool in_terminal; /* the settle's terminal callbacks are running (see on_error) */
   bool close_done;
   bool spawn_done;
   ScrClosure **spawn_cbs;
@@ -8454,6 +8472,10 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_writers_service();
   }
   c->settled = true;
+  /* The terminal callbacks below run with the flag set: an exit handler may
+   * register an 'error' listener for a closed-channel error the settle has
+   * already queued (Node resolves those at emit time, on the next tick). */
+  c->in_terminal = true;
   if (scr_exc_pending()) {
     /* A data/end listener threw: the loop surfaces it (the exit event is
      * lost with the process, like Node's crash-on-uncaught). */
@@ -8543,6 +8565,11 @@ static void scr_child_settle_in(ScrChild *c) {
   }
   /* A queued closed-channel 'error' takes the listeners as of this settle,
    * then the terminal listeners drop as usual. */
+  c->in_terminal = false;
+  /* A queued closed-channel 'error' takes the listeners as of this settle (a
+   * listener an exit handler added included), then the terminal listeners
+   * drop as usual, which is what keeps that registration from forming a
+   * child/listener cycle. */
   if (scr_ipc_closed_sends_pending()) scr_ipc_closed_refresh_snapshots(c);
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {

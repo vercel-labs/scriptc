@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/child-send-closed-in-exit/main.ts"
+ ],
+ "diags": []
+}

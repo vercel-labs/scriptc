@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/object-tag-getter-loose-equality.mjs"
+ ],
+ "diags": []
+}

@@ -1243,6 +1243,17 @@ ScrDyn *scr_dyn_assign(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_copy_data_properties(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_object_rest(const ScrDyn *source, const ScrDyn *excluded);
 ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src);
+/* scr_dyn_copy_property_descriptors, then a sloppy delete of each of the
+ * `count` names from a fresh plain `target`, without copying the
+ * configurable properties those deletes would remove. */
+ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *src,
+                                                 ScrStr *const *names, size_t count);
+/* The same, with scr_dyn_obj_delete_field in place of the sloppy delete:
+ * none of the `count` names is copied, configurable or not. Both need a
+ * plain object `target` and a plain object or nullish `src`, and throw a
+ * TypeError (NULL) for any other. */
+ScrDyn *scr_dyn_copy_property_descriptors_except_fields(ScrDyn *target, const ScrDyn *src,
+                                                        ScrStr *const *names, size_t count);
 /* Variadic Object.assign (the spread-source form): the compiler packs
  * every source into one fresh dyn array — pack_push retains a plain
  * source in (BORROWED), pack_push_spread flattens a spread source through
@@ -1596,6 +1607,9 @@ void scr_dyn_install_to_string_tag_symbol(ScrDyn *key);
 /* Symbol.toStringTag (borrowed), or NULL before the program first
  * evaluates it. */
 const ScrDyn *scr_dyn_to_string_tag_symbol(void);
+/* The string a value answers as a class's Symbol.toStringTag, or NULL when
+ * it is not a string (+1). */
+ScrStr *scr_dyn_tag_value(const ScrDyn *value);
 /* Symbol.toPrimitive (borrowed), or NULL before the program first
  * evaluates it. */
 const ScrDyn *scr_dyn_to_primitive_symbol(void);
@@ -1736,7 +1750,10 @@ extern SCR_TL ScrDyn *(*scr_dyn_builtin_static_fn)(const ScrDyn *fn, const char 
 /* Installs the program's static-member lookup, a dyn function of the
  * constructor value and the key answering the member's value or null, and
  * for the key "" the name of a constructor the runtime does not intern
- * (borrowed); the first installation stands. */
+ * (borrowed); the first installation stands. The answer for the key "" must
+ * depend only on the function's closure identity root and stay the same
+ * until the statics state is reset at exit: scr_builtin_values.c keeps it
+ * per immortal root (scr_bv_owner_cache). */
 void scr_builtin_statics_install(ScrDyn *lookup);
 /* Installed with scr_dyn_builtin_static_fn: called with a function value
  * and its property table (borrowed) whenever the table is read for a
@@ -3551,6 +3568,10 @@ ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate);
  * "N more characters" trailer, then the 128-unit cap) — the whole of
  * ERR_INVALID_ARG_VALUE's "Received" tail for a string. */
 ScrStr *scr_str_inspect_value(ScrStr *s);
+/* util.inspect(s) itself, past that 128-unit cap: the same layout without
+ * it, which is what a Node error message embeds when it prints
+ * inspect(value) (ERR_INVALID_SYNC_FORK_INPUT's stdio entry). */
+ScrStr *scr_str_inspect_string(ScrStr *s);
 /* util.inspect(s) over the program's util.inspect.defaultOptions, which
  * scr_str_inspect_value uses in place of the built-in layout. The inspect
  * unit stores it when the program first reads defaultOptions, the only way

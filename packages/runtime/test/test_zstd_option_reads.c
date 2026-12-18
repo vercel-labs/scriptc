@@ -16,6 +16,7 @@
  * read that the old own-property-only path skipped shows up as a divergence.
  */
 #include "scr_runtime.h"
+#include "scr_dyn_proxy_ops.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -350,6 +351,7 @@ static void non_enumerable_param_case(ScrDyn *data) {
 }
 
 int main(void) {
+  scr_dyn_proxy_install();
   scr_zstd_install();
   ScrDyn *data = text_value("hi");
   inherited_pledged_case(data);

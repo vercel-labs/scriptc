@@ -3086,10 +3086,7 @@ export function lowerInExpression(
         result: {
           kind: "libCall",
           fn: "dyn.in",
-          args: [
-            lowerer.coerceToExpected(lowerer.lowerExpr(receiver), DYN),
-            varRef(key.id, STRING, loc),
-          ],
+          args: [lowerer.coerceToExpected(receiver.value, DYN), varRef(key.id, STRING, loc)],
           type: BOOL,
           loc,
         },

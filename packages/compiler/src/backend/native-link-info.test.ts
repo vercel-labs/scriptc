@@ -1,6 +1,11 @@
 import { describe, expect, test, vi } from "vitest";
 import { createNativeLinkInfo, type NativeLinkFeatures } from "./native-link-info.js";
-import { MACOS_ARM64_TARGET, WASM32_WASI_TARGET, WINDOWS_X64_MSVC_TARGET } from "./targets.js";
+import {
+  LINUX_X64_GNU_TARGET,
+  MACOS_ARM64_TARGET,
+  WASM32_WASI_TARGET,
+  WINDOWS_X64_MSVC_TARGET,
+} from "./targets.js";
 import { loadRuntimePack } from "./runtime-pack.js";
 
 vi.mock("./runtime-pack.js", () => ({
@@ -8,6 +13,7 @@ vi.mock("./runtime-pack.js", () => ({
     root: "/installed/runtime",
     manifest: { package: target.runtimePackPackage, version: "1.2.3" },
     flavor: optimization,
+    features: {},
     runtimeObjects: ["/installed/runtime/base.o"],
     archives: ["/installed/runtime/vendor.a"],
     selectedRuntimeArtifacts: [{ path: "base.o", sha256: "1".repeat(64), size: 42 }],
@@ -96,6 +102,26 @@ describe("native link info", () => {
       // that disables lld-link's elimination goes away.
       expect(info.link.driver_flags).toContain("-Wl,--gc-sections");
     }
+  });
+
+  test("an addon program's link info asks the linker to export Node-API", async () => {
+    vi.mocked(loadRuntimePack).mockResolvedValueOnce({
+      root: "/installed/runtime",
+      manifest: { package: LINUX_X64_GNU_TARGET.runtimePackPackage, version: "1.2.3" },
+      flavor: "release",
+      features: { napi: true },
+      selectedRuntimeArtifacts: [{ path: "base.o", sha256: "1".repeat(64), size: 42 }],
+      selectedArchiveArtifacts: [],
+      systemLibraries: [...LINUX_X64_GNU_TARGET.runtimeSystemLibraries],
+    } as unknown as Awaited<ReturnType<typeof loadRuntimePack>>);
+    const info = await createNativeLinkInfo({
+      programObject: "/out/app.o",
+      target: LINUX_X64_GNU_TARGET,
+      features: { napi: true } as NativeLinkFeatures,
+      ffi: null,
+    });
+    expect(info.link.driver_flags).toContain("-Wl,--export-dynamic-symbol=napi_*");
+    expect(info.link.driver_flags).toContain("-Wl,--export-dynamic-symbol=node_api_*");
   });
 
   test("rejects non-Darwin frameworks before selecting a pack", async () => {

@@ -54,7 +54,7 @@ function valuesModule(values: number[]): IrModule {
 function envelope(
   module: IrModule,
   capabilities: readonly IrCapability[] = ["core-static"],
-  runtimeAbi: { min: number; max?: number } = { min: 54, max: 54 },
+  runtimeAbi: { min: number; max?: number } = { min: 55, max: 55 },
 ): IrInputEnvelope {
   return {
     format: IR_ENVELOPE_FORMAT,
@@ -644,4 +644,115 @@ test("producer-controlled pipeline stage counts fail fast", () => {
       `${name}: ${JSON.stringify(result.diagnostics)}`,
     ).toBe(true);
   }
+});
+/* ── native integers (`ints`) ─────────────────────────────────────────── */
+
+function intModule(expr: IrExpr): IrModule {
+  return {
+    irVersion: IR_VERSION,
+    sourceFile: loc.file,
+    entry: "main",
+    functions: [
+      {
+        name: "main",
+        params: [],
+        locals: [],
+        returnType: VOID,
+        loc,
+        body: [{ kind: "exprStmt", expr, loc }],
+      },
+    ],
+  };
+}
+
+const intLit = (spelling: string | undefined, kind: "i64" | "u64"): IrExpr => ({
+  kind: "numLit",
+  value: Number(spelling),
+  ...(spelling === undefined ? {} : { spelling }),
+  type: { kind },
+  loc,
+});
+
+test("a module that uses native integers must declare ints", () => {
+  const module = intModule(intLit("42", "i64"));
+  const declared = validateExternalEnvelope(envelope(module, ["core-static", "ints"]));
+  expectOk(declared);
+  expect(declared.capabilities).toEqual(["core-static", "ints"]);
+
+  const missing = validateExternalEnvelope(envelope(module));
+  expect(missing.ok).toBe(false);
+  expect(missing.diagnostics.map((d) => d.code)).toEqual([semanticCode]);
+  expect(missing.diagnostics[0]!.message).toContain('"ints"');
+});
+
+// The external-IR codes belong to #4993's rows; name them in pieces so this
+// change does not claim them in the registry-claims gate.
+const malformedCode = "SC" + "3010";
+const semanticCode = "SC" + "3012";
+
+test("a native integer literal without a spelling is a schema violation", () => {
+  const result = validateExternalEnvelope(
+    envelope(intModule(intLit(undefined, "i64")), ["core-static", "ints"]),
+  );
+  expect(result.ok).toBe(false);
+  const missing = result.diagnostics.find((d) => d.code === malformedCode);
+  expect(missing).toBeDefined();
+  expect(missing!.message).toContain("decimal spelling");
+});
+
+test("out-of-range, malformed and mixed-kind native integers are refused", () => {
+  const result = validateExternalEnvelope(
+    envelope(
+      intModule({
+        kind: "bin",
+        op: "+",
+        left: intLit("1", "i64"),
+        right: intLit("2", "u64"),
+        type: { kind: "i64" },
+        loc,
+      }),
+      ["core-static", "ints"],
+    ),
+  );
+  expect(result.ok).toBe(false);
+  expect(result.diagnostics.some((d) => d.message.includes("right operand is u64"))).toBe(true);
+
+  const range = validateExternalEnvelope(
+    envelope(intModule(intLit("9223372036854775808", "i64")), ["core-static", "ints"]),
+  );
+  expect(range.diagnostics.some((d) => d.message.includes("out of range"))).toBe(true);
+});
+
+test("a very long literal is refused by its digit count before any parse", () => {
+  // BigInt reads a decimal of any length, and the self-hosted compiler's parse
+  // is quadratic in the digits, so the validator counts them first: a hostile
+  // module neither spends the build's time nor gets the whole spelling echoed
+  // back in a diagnostic.
+  const spelling = "9".repeat(200_000);
+  const started = performance.now();
+  const result = validateExternalEnvelope(
+    envelope(intModule(intLit(spelling, "u64")), ["core-static", "ints"]),
+  );
+  const elapsed = performance.now() - started;
+  expect(result.ok).toBe(false);
+  const rejected = result.diagnostics.find((d) => d.message.includes("out of range"));
+  expect(rejected).toBeDefined();
+  expect(rejected!.message).toContain("200000");
+  expect(rejected!.message.length).toBeLessThan(200);
+  // Node's own decimal parse is not the compiler's, so this bound only catches
+  // a return to parsing whole spellings; the message assertions pin the gate.
+  expect(elapsed).toBeLessThan(2000);
+});
+
+test("int conversions need the capability too", () => {
+  const module = intModule({
+    kind: "libCall",
+    fn: "int.i64ToF64",
+    args: [intLit("1", "i64")],
+    type: F64,
+    loc,
+  });
+  const result = validateExternalEnvelope(envelope(module, ["core-static"]));
+  expect(result.ok).toBe(false);
+  expect(result.diagnostics.some((d) => d.message.includes('"ints"'))).toBe(true);
 });

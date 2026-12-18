@@ -206,10 +206,7 @@ async function tryFastPath(): Promise<number | null> {
     ],
     nativeEnvironment: () =>
       helperObjectRoute
-        ? startup.executableLinkerEnvironmentFingerprint(
-            process.env,
-            helperRuntimePackTarget.defaultLinker,
-          )
+        ? startup.executableLinkerEnvironmentFingerprint(process.env, helperRuntimePackTarget)
         : startup.executableNativeEnvironmentFingerprint(),
     nodeVersion: process.version,
     // An entry of a program that calls into Node.js serves only the same pack.

@@ -55,6 +55,7 @@ typedef struct {
    * mark or measure share it, so the compiler's entryKeep finds them. */
   size_t id;
   ScrPerfResource *resource; /* owned (refcounted); NULL for mark/measure */
+  ScrDyn *shape; /* owned: the record a 'function' entry answers the checked selectors */
 } ScrPerfEntry;
 
 /* The entry type name for `kind`. */
@@ -134,6 +135,7 @@ static void scr_perf_entry_release(ScrPerfEntry *e) {
   scr_str_release(e->name);
   scr_dyn_release(e->detail);
   scr_dyn_release(e->ref);
+  scr_dyn_release(e->shape);
   scr_perf_resource_release(e->resource);
 }
 
@@ -1023,7 +1025,7 @@ static ScrDyn *scr_perf_entry_shape_object(const ScrPerfEntry *e);
 ScrDyn *scr_perf_entry_ref(double i) {
   const ScrPerfEntry *e = scr_perf_at(i);
   if (!e->ref) scr_trap("scriptc: performance entry read before it was kept\n");
-  if (e->kind == 2) return scr_perf_entry_shape_object(e);
+  if (e->kind == 2) return scr_dyn_retain(e->shape);
   return scr_dyn_retain(e->ref);
 }
 
@@ -1059,7 +1061,8 @@ static ScrPerfEntry scr_perf_entry_copy(const ScrPerfEntry *e) {
                         e->duration,
                         e->kind,
                         e->id,
-                        scr_perf_resource_retain(e->resource)};
+                        scr_perf_resource_retain(e->resource),
+                        e->shape ? scr_dyn_retain(e->shape) : NULL};
 }
 
 typedef struct ScrPerfObserver {
@@ -1739,6 +1742,7 @@ static void scr_perf_observe_function(const ScrStr *name, double start, double d
   entry.duration = duration;
   entry.kind = 2;
   entry.id = ++scr_perf_next_id;
+  entry.shape = scr_perf_entry_shape_object(&entry);
   scr_perf_arm();
   scr_perf_observers_enqueue(&entry);
   scr_perf_entry_release(&entry);

@@ -153,6 +153,7 @@ import {
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
 import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
+import { dropUnusedClassFields } from "../../ir/unused-fields.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
 import { freezeInitOnlyGlobals } from "../../ir/init-only-globals.js";
 import { hoistFinalFieldReads } from "../../ir/field-values.js";
@@ -269,7 +270,7 @@ import { LlvmDebugInfo } from "./debug-info.js";
 import { StackCallbacks } from "./stack-callbacks.js";
 import { findAppendedArrayLiterals, reservedArrayLength } from "./appended-array-literals.js";
 import { AmbientReceiverReaders, findConstantCallbacks } from "./constant-callbacks.js";
-import { findAlwaysInlineClosures } from "./inline-budget.js";
+import { findInlineHintClosures } from "./inline-budget.js";
 import {
   findLentRecordFields,
   findLentStringParameters,
@@ -975,15 +976,18 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                           inlineArraysPass(
                             options,
                             inlineExpressionFunctions(
-                              dropUnusedConstantGlobals(
-                                foldConstantGlobals(
-                                  copyStableCaptures(
-                                    resolveSelfCaptures(
-                                      hoistFinalFieldReads(
-                                        freezeInitOnlyGlobals(
-                                          holdCharLocalsAsUnits(
-                                            dropUnwrittenPropertyBags(
-                                              runPairedWhileLoopsAsFor(mod, nodes),
+                              dropUnusedClassFields(
+                                dropUnusedConstantGlobals(
+                                  foldConstantGlobals(
+                                    copyStableCaptures(
+                                      resolveSelfCaptures(
+                                        hoistFinalFieldReads(
+                                          freezeInitOnlyGlobals(
+                                            holdCharLocalsAsUnits(
+                                              dropUnwrittenPropertyBags(
+                                                runPairedWhileLoopsAsFor(mod, nodes),
+                                                nodes,
+                                              ),
                                               nodes,
                                             ),
                                             nodes,
@@ -998,7 +1002,6 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                   ),
                                   nodes,
                                 ),
-                                nodes,
                               ),
                               nodes,
                             ),
@@ -1962,8 +1965,8 @@ export class LlEmitter {
   readonly constantCallbacks: Map<string, Map<string, string>>;
   currentConstantCallbacks: ReadonlyMap<string, string> = new Map();
   /** Lifted closures whose body stays under the transitive inline budget
-   * (inline-budget.ts): only these get the alwaysinline hint. */
-  readonly alwaysInlineClosures: ReadonlySet<string>;
+   * (inline-budget.ts): only these get the inline hint. */
+  readonly inlineHintClosures: ReadonlySet<string>;
   /** The current function's running maximum and minimum updates, whose
    * branches are weighted as rarely taken (running-extrema.ts). */
   runningExtrema: ReadonlySet<IrStmt> = new Set();
@@ -3103,11 +3106,7 @@ export class LlEmitter {
       };
     }
     this.constantCallbacks = findConstantCallbacks(mod, this.callLifetimes, this.nodeIndex);
-    this.alwaysInlineClosures = findAlwaysInlineClosures(
-      mod,
-      this.nodeIndex,
-      this.constantCallbacks,
-    );
+    this.inlineHintClosures = findInlineHintClosures(mod, this.nodeIndex, this.constantCallbacks);
     this.stackCallbacks = new StackCallbacks(this.fnByName);
     this.receiverReaders = new AmbientReceiverReaders(this.fnByName, this.nodeIndex);
     this.stackCaptures = new StackCaptures(this.fnByName, this.callLifetimes, this.stackCallbacks);
@@ -3682,6 +3681,11 @@ export class LlEmitter {
     switch (t.kind) {
       case "f64":
         return "double";
+      // Both signed and unsigned 64-bit scalars are LLVM i64; the signedness
+      // is carried by the operation, never by the register type.
+      case "i64":
+      case "u64":
+        return "i64";
       case "bool":
         return "i1";
       case "procStream":
@@ -4459,6 +4463,15 @@ export class LlEmitter {
       this.declare("declare void @scr_conversion_trace(ptr)");
       this.B.line(`call void @scr_conversion_trace(ptr ${this.cstr(text)})`);
     };
+  }
+
+  /** Whether `fn`'s frame names itself by its interned function name and file
+   * (scr_stack_enter_named) instead of holding a preformatted line: every
+   * frame without positions does, except the functions
+   * `Error.captureStackTrace` names, which the runtime finds by their text
+   * (frameAnchors). */
+  namedFrame(fn: IrFunction): boolean {
+    return this.framePositionsOf(fn) === null && !this.frameAnchors.has(fn.name);
   }
 
   /** The positions `fn`'s frame takes, or null when its frame (if it has
@@ -5536,7 +5549,9 @@ export class LlEmitter {
                 ? `ret double ${f64Lit(0)}`
                 : t === "i1"
                   ? "ret i1 false"
-                  : "ret ptr null";
+                  : t === "i64"
+                    ? "ret i64 0"
+                    : "ret ptr null";
     }
     // Copy the scopes now: later declarations extend these lexical scopes.
     // Their bindings release in releaseScope's order: each scope's bindings
@@ -6276,6 +6291,8 @@ export class LlEmitter {
         let valueName = "false";
         if (arm.kind === "f64" || arm.kind === "procStream") {
           valueName = this.unionGetF64(v.name);
+        } else if (arm.kind === "i64" || arm.kind === "u64") {
+          valueName = this.unionGetI64(v.name);
         } else if (arm.kind === "bool") {
           valueName = this.unionGetBool(v.name);
         } else if (arm.kind === "string") {
@@ -6308,6 +6325,12 @@ export class LlEmitter {
       case "f64": {
         const truthy = B.tmp();
         B.line(`${truthy} = fcmp one double ${valueName}, ${f64Lit(0)}`);
+        return truthy;
+      }
+      case "i64":
+      case "u64": {
+        const truthy = B.tmp();
+        B.line(`${truthy} = icmp ne i64 ${valueName}, 0`);
         return truthy;
       }
       case "string": {
@@ -6486,6 +6509,7 @@ export class LlEmitter {
    * a retained peek. */
   unionExtract(uName: string, unionId: string, arm: IrType): string {
     if (arm.kind === "f64" || arm.kind === "procStream") return this.unionGetF64(uName);
+    if (arm.kind === "i64" || arm.kind === "u64") return this.unionGetI64(uName);
     if (arm.kind === "bool") return this.unionGetBool(uName);
     return this.retainFrame(this.unionPeek(uName, unionId), arm);
   }
@@ -6497,6 +6521,16 @@ export class LlEmitter {
     const t = this.B.tmp();
     this.B.line(`${p} = getelementptr inbounds %ScrUnion, ptr ${uName}, i64 0, i32 5`);
     this.B.line(`${t} = load double, ptr ${p}`);
+    return t;
+  }
+
+  /** A native 64-bit integer arm's payload: the slot's raw bits, loaded as
+   * i64 so a signaling-NaN-shaped value never crosses a double register. */
+  unionGetI64(uName: string): string {
+    const p = this.B.tmp();
+    const t = this.B.tmp();
+    this.B.line(`${p} = getelementptr inbounds %ScrUnion, ptr ${uName}, i64 0, i32 5`);
+    this.B.line(`${t} = load i64, ptr ${p}`);
     return t;
   }
 
@@ -6529,6 +6563,13 @@ export class LlEmitter {
     if (v.type.kind === "f64" || v.type.kind === "procStream") {
       this.declare(`declare ptr @scr_union_new_f64(i32, double)`);
       B.line(`${t} = call ptr @scr_union_new_f64(i32 ${tag}, double ${v.name})`);
+      return t;
+    }
+    if (v.type.kind === "i64" || v.type.kind === "u64") {
+      // The slot is uint64_t: the value must not cross a double register,
+      // where a signaling-NaN bit pattern would be quieted.
+      this.declare(`declare ptr @scr_union_new_i64(i32, i64)`);
+      B.line(`${t} = call ptr @scr_union_new_i64(i32 ${tag}, i64 ${v.name})`);
       return t;
     }
     if (v.type.kind === "bool") {
@@ -7336,6 +7377,10 @@ export class LlEmitter {
         `${raw} = load i64, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
       );
       B.line(`${r} = icmp ne i64 ${raw}, 0`);
+    } else if (acc === "i64") {
+      B.line(
+        `${r} = load i64, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
+      );
     } else {
       this.declare(`declare ptr @scr_box_get_ref(ptr)`);
       B.line(`${r} = call ptr @scr_box_get_ref(ptr ${box})`); // returns +1
@@ -7356,6 +7401,10 @@ export class LlEmitter {
       B.line(`${raw} = zext i1 ${value} to i64`);
       B.line(
         `store i64 ${raw}, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
+      );
+    } else if (acc === "i64") {
+      B.line(
+        `store i64 ${value}, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
       );
     } else {
       this.declare(`declare void @scr_box_set_ref(ptr, ptr)`);
@@ -7493,7 +7542,7 @@ export class LlEmitter {
     const acc = boxAccess(t);
     const cell = B.tmp();
     B.line(`${cell} = ${arrNewCall(this.shapeHost, t, "1")} ; TDZ cell`);
-    this.arrPush(cell, acc === "bool" ? "bool" : "f64", value, null);
+    this.arrPush(cell, acc === "bool" ? "bool" : acc === "i64" ? "i64" : "f64", value, null);
     this.declare(`declare void @scr_box_set_ref(ptr, ptr)`);
     B.line(`call void @scr_box_set_ref(ptr ${box}, ptr ${cell})`);
   }
@@ -7576,7 +7625,7 @@ export class LlEmitter {
     // retain/release pair is needed for the copied-out scalar.
     const cell = B.tmp();
     B.line(`${cell} = inttoptr i64 ${slotv} to ptr`);
-    const accTy = acc === "bool" ? "i1" : "double";
+    const accTy = acc === "bool" ? "i1" : acc === "i64" ? "i64" : "double";
     this.declare(
       `declare ${acc === "bool" ? "zeroext i1" : accTy} @scr_arr_get_${acc}(ptr, double)`,
     );
@@ -7603,7 +7652,7 @@ export class LlEmitter {
         else {
           const cell = this.B.tmp();
           this.B.line(`${cell} = inttoptr i64 ${slotv!} to ptr`);
-          const ty = acc === "bool" ? "i1" : "double";
+          const ty = acc === "bool" ? "i1" : acc === "i64" ? "i64" : "double";
           this.declare(
             `declare void @scr_arr_set_${acc}(ptr, double, ${acc === "bool" ? "i1 zeroext" : ty})`,
           );
@@ -10706,7 +10755,7 @@ export class LlEmitter {
     return arrPush(this, arr, acc, value, element);
   }
 
-  emitArrayCopyLoop(dst: string, src: string, acc: "f64" | "bool" | "ref"): void {
+  emitArrayCopyLoop(dst: string, src: string, acc: ArrayAccess): void {
     return emitArrayCopyLoop(this, dst, src, acc);
   }
 

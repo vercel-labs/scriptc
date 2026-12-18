@@ -56609,6 +56609,7 @@
           "tests/corpus/9993-resource-timing-buffered.ts",
           "tests/corpus/9996-resource-timing.ts",
           "tests/corpus/abort-signal-static-handles.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/buffer-atob-btoa.js",
           "tests/corpus/cjs-exports-binding/main.cjs",
           "tests/corpus/compat-cjs-module-globals/main.cjs",
@@ -58313,6 +58314,7 @@
         "status": "partial",
         "evidence": "compiler-feature:globals.WebSocket",
         "tests": [
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/websocket-echo.ts",
           "tests/corpus/websocket-validation.mjs"
         ]
@@ -58736,9 +58738,10 @@
         "evidence": "compiler-feature:globals.structuredClone",
         "tests": [
           "tests/corpus/2283-structured-clone.cjs",
-          "tests/corpus/structured-clone-regexp.ts",
           "tests/corpus/5324-structured-clone-documents.ts",
-          "tests/corpus/9917-structured-clone-errors.ts"
+          "tests/corpus/9917-structured-clone-errors.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/structured-clone-regexp.ts"
         ]
       },
       "anchorSource": "exact"
@@ -77759,6 +77762,7 @@
           "tests/corpus/net-create-server-options.ts",
           "tests/corpus/net-is-ip-inputs.ts",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-paused-socket-exit.cjs",
@@ -78514,6 +78518,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78569,6 +78574,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78594,6 +78600,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78619,6 +78626,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -82140,6 +82148,8 @@
           "tests/corpus/perf-entry-globals.cjs",
           "tests/corpus/perf-entry-object-tag.ts",
           "tests/corpus/perf-event-loop-utilization.ts",
+          "tests/corpus/perf-histogram-dispose.mjs",
+          "tests/corpus/perf-histogram-dispose.ts",
           "tests/corpus/perf-histogram-ewma.ts",
           "tests/corpus/perf-histogram-inference.ts",
           "tests/corpus/perf-hooks-event-loop-histogram.ts",
@@ -82150,6 +82160,7 @@
           "tests/corpus/perf-loop-metrics-sync.ts",
           "tests/corpus/perf-loop-metrics-timer.ts",
           "tests/corpus/perf-loop-metrics-turns.ts",
+          "tests/corpus/perf-node-entry-flags-kind.ts",
           "tests/corpus/perf-node-timing-dyn.cjs",
           "tests/corpus/perf-node-timing-receiver.ts",
           "tests/corpus/perf-node-timing.ts",
@@ -82776,7 +82787,8 @@
         "status": "partial",
         "evidence": "compiler-feature:perf_hooks.PerformanceNodeEntry",
         "tests": [
-          "tests/corpus/9976-timerify.js"
+          "tests/corpus/9976-timerify.js",
+          "tests/corpus/perf-node-entry-flags-kind.ts"
         ]
       },
       "anchorSource": "exact"
@@ -85298,8 +85310,12 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:perf_hooks"
+        "status": "supported",
+        "evidence": "compiler-feature:perf_hooks.histogram",
+        "tests": [
+          "tests/corpus/perf-histogram-dispose.ts",
+          "tests/corpus/perf-histogram-dispose.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -107849,10 +107865,13 @@
         "tests": [
           "tests/corpus/1448-stream-columns.ts",
           "tests/corpus/2992-stream-rows.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts",
           "tests/corpus/terminal-stream-properties.ts",
           "tests/corpus/tty-write-stream-color-methods.ts",
           "tests/corpus/tty-write-stream-cursor-methods.ts",
           "tests/fixtures/node-types/terminal-error-fields.ts",
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
           "tests/harness/terminal-geometry.test.ts",
           "tests/harness/tty-color-methods.test.ts",
           "tests/harness/tty-cursor-methods.test.ts"
@@ -107901,8 +107920,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:tty"
+        "status": "partial",
+        "evidence": "compiler-feature:tty.readStream.setRawMode",
+        "tests": [
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -107977,8 +108001,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:tty"
+        "status": "partial",
+        "evidence": "compiler-feature:tty.rawMode",
+        "tests": [
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -109910,6 +109939,7 @@
           "tests/corpus/5834-url-search-params-iterators-dynamic.mjs",
           "tests/corpus/9202-url-search-params-foreach-thisarg.ts",
           "tests/corpus/9206-url-revoke-object-url.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/compat-url-search-params.ts",
           "tests/corpus/node24-file-url-buffer.ts",
           "tests/corpus/node24-file-url-errors.js",
@@ -110130,8 +110160,9 @@
         "status": "supported",
         "evidence": "compiler-feature:url.URL.createObjectURL",
         "tests": [
-          "tests/corpus/url-create-object-url.ts",
-          "tests/corpus/url-create-object-url-args.cjs"
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/url-create-object-url-args.cjs",
+          "tests/corpus/url-create-object-url.ts"
         ]
       },
       "anchorSource": "exact"
@@ -110157,9 +110188,10 @@
         "status": "supported",
         "evidence": "compiler-feature:url.URL.revokeObjectURL",
         "tests": [
-          "tests/corpus/url-factories.ts",
-          "tests/corpus/url-factories-js.js",
           "tests/corpus/9206-url-revoke-object-url.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/url-factories-js.js",
+          "tests/corpus/url-factories.ts",
           "tests/corpus/url-revoke-object-url-key.ts"
         ]
       },
@@ -126472,6 +126504,7 @@
           "tests/corpus/5879-worker-stdin.ts",
           "tests/corpus/5990-worker-uncloneable.mjs",
           "tests/corpus/5991-worker-async-dispose.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/broadcast-channel-messageerror.ts",
           "tests/corpus/broadcast-channel-receive-message.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
@@ -126931,6 +126964,7 @@
           "tests/corpus/port-post-closed-queue-bound.mjs",
           "tests/corpus/port-post-closed-cross-thread-bound.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
@@ -127317,6 +127351,7 @@
           "tests/corpus/port-post-closed-queue-bound.mjs",
           "tests/corpus/port-post-closed-cross-thread-bound.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },

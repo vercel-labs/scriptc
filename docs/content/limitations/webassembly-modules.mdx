@@ -37,7 +37,4 @@ Differences from Node.js:
 - NaN payloads may differ, for example when a signaling NaN passes through arithmetic or a JavaScript number.
 - `WebAssembly.compile` and `instantiate` with bytes settle after the current microtasks, as in Node.js, but can settle after `setImmediate` callbacks that Node.js would run later.
   The streaming forms settle once their response's body has been read to its end, which is also later than Node.js may settle them, and stop reading a body that grows past the largest module the build translated, which rejects with the `CompileError` every untranslated module gets.
-- A suspending import whose function answers a thenable that is an instance of a program class is awaited as a plain value; Node adopts it.
-  A plain object whose `then` is a function is adopted.
-- An error class's `name` read through an untyped value answers `Error`; a typed catch reads `CompileError`, `LinkError`, `RuntimeError` or `SuspendError`.
 - The executable reads `.wasm` files at run time from the paths they had when it was built.

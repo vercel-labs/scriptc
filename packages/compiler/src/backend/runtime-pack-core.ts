@@ -128,6 +128,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   recordViewFrozen: boolean;
   genBind: boolean;
   genReceiver: boolean;
+  ints: boolean;
   recordSourceGet: boolean;
   tracebacks: boolean;
   floatDigits: boolean;
@@ -462,6 +463,7 @@ export function effectiveRuntimeFeatures(
     recordViewFrozen: features.recordViewFrozen === true,
     genBind: features.genBind === true,
     genReceiver: features.genReceiver === true,
+    ints: features.ints === true,
     recordSourceGet: features.recordSourceGet === true,
     tracebacks: features.tracebacks === true,
     floatDigits: features.floatDigits === true,

@@ -8,6 +8,8 @@ import { dynUndefinedExpr } from "../../../ir/build.js";
 import { lowerDynObjectLiteral } from "../expressions/object-literals.js";
 import { stdlibGlobalNameOf } from "../surfaces.js";
 import { isWebAssemblyType } from "../../type-mapper.js";
+import { thenReader } from "../checked-promise-all.js";
+import { programMayDefineThenables } from "../thenables.js";
 
 /* The WebAssembly API. scriptc.d.ts declares its types (lib.dom's
  * namespace) and the type mapper gives them the checked-dynamic
@@ -365,9 +367,18 @@ export function lowerWebAssemblyNew(lowerer: Lowerer, expr: ts.NewExpression): I
   lowerer.usesWebAssembly = true;
   let result: IrExpr;
   if (isError) result = errorNew(member, args, loc);
-  else if (member === "Suspending")
-    result = { kind: "libCall", fn: "wasm.suspendingNew", args: [args[0]!], type: DYN, loc };
-  else if (member === "Module")
+  else if (member === "Suspending") {
+    const reader = programMayDefineThenables(lowerer)
+      ? thenReader(lowerer, loc)
+      : dynUndefinedExpr(loc);
+    result = {
+      kind: "libCall",
+      fn: "wasm.suspendingNew",
+      args: [args[0]!, reader],
+      type: DYN,
+      loc,
+    };
+  } else if (member === "Module")
     result = { kind: "libCall", fn: "wasm.moduleNew", args: [args[0]!], type: DYN, loc };
   else if (member === "Memory")
     result = { kind: "libCall", fn: "wasm.memoryNew", args: [args[0]!], type: DYN, loc };

@@ -95,6 +95,11 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // BigIntStats member reads (`statSync(p, { bigint: true })` members). The
   // bigstats gate is narrower than bigint, which every bigint value turns on.
   ["scr_stats_bigint.c", "bigstats"],
+  // Native i64/u64 payload accessors and radix formatting (external IR only:
+  // TypeScript never emits the integer kinds). A unit of its own so a
+  // TypeScript program links none of it and every default object stays
+  // byte-identical.
+  ["scr_ints.c", "ints"],
   // Captured stack frames for producer entry wrappers (scr_traceback.c).
   ["scr_traceback.c", "tracebacks"],
   // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).

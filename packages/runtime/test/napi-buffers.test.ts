@@ -20,6 +20,7 @@ const SOURCES = [
     "scr_arena.c",
     "scr_array.c",
     "scr_arr_join_str.c",
+    "scr_assert.c",
     "scr_async.c",
     "scr_async_dyn.c",
     "scr_bigint.c",

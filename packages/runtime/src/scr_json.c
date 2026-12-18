@@ -12175,7 +12175,8 @@ void scr_throw_prop_type(const ScrStr *name, const ScrStr *expected, const ScrDy
 /* ERR_INVALID_ARG_VALUE's "Received" tail — util.inspect where ARG_TYPE
  * renders determineSpecificType: strings quote, scalars print plain.
  * Deep shapes render their bracket sketch (enough for the validators'
- * ladders; nothing observable pins the deep forms). */
+ * ladders; nothing observable pins the deep forms), and an empty one the
+ * exact spelling util.inspect gives it. */
 const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
   switch (v->kind) {
   case SCR_DYN_NULL: return "null";
@@ -12198,8 +12199,10 @@ const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
     buf[n] = 0;
     return buf;
   }
-  case SCR_DYN_ARR: return "[ ... ]";
-  case SCR_DYN_OBJ: return "{ ... }";
+  case SCR_DYN_ARR:
+    return scr_dyn_arr_length(v) == 0 && v->v.arr.properties == NULL ? "[]" : "[ ... ]";
+  case SCR_DYN_OBJ:
+    return scr_dyn_obj_count(v) == 0 ? "{}" : "{ ... }";
   case SCR_DYN_BYTES: return "<Buffer ...>";
   default: return "[object]";
   }

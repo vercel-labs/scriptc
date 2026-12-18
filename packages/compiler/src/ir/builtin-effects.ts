@@ -162,6 +162,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "buffer.transcode",
   "buffer.slowBuffer",
   "cp.spawnDynamic",
+  "cp.spawnSyncDynamic",
   "cp.checkArgs",
   "cp.stdioInvalid",
   "child.disconnect",

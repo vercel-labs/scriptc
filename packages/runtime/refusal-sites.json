@@ -199,7 +199,7 @@
  },
  {
   "file": "scr_child.c",
-  "function": "scr_spawn_refuse",
+  "function": "scr_spawn_refuse_form",
   "message": " has no native lowering",
   "code": "SC2020"
  },

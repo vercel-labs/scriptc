@@ -160,6 +160,17 @@ function replyElement<T extends object, R>(
     if (parseJsonSlice<null>(bytes, start, end) !== null) malformedReply();
     return null;
   }
+  // A server asked for object references repeats an object it already sent
+  // as that object's number. The caller holds it under that id, or the reply
+  // names something it never carried.
+  const first = bytes[start]!;
+  if (first >= 0x30 && first <= 0x39) {
+    const number = parseJsonSlice<number>(bytes, start, end);
+    if (typeof number !== "number" || !Number.isInteger(number)) malformedReply();
+    const known = cached(number);
+    if (known === undefined) malformedReply();
+    return known;
+  }
   const id = leadingId(bytes, start, end);
   if (id >= 0) {
     const known = cached(id);

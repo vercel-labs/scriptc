@@ -52,4 +52,14 @@ export const httpNeverThrow: readonly IrLibFn[] = [
   // ends the process, and no program code runs.
   "http.reqBodyStream",
   "http.resH2Stream",
+  // req.headers reads. scr_http_req_headers_view retains the object the
+  // program assigned, or builds the parsed view once from the stored header
+  // pairs and keeps it; scr_http_req_header_value and
+  // scr_http_req_header_list_value then read one member of that view, or the
+  // stored parsed value. The view is a plain object the runtime filled, so no
+  // getter, proxy trap or callback runs; an allocation failure ends the
+  // process.
+  "http.reqHeadersView",
+  "http.reqHeaderValue",
+  "http.reqHeaderListValue",
 ];

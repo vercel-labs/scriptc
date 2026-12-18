@@ -467,7 +467,13 @@ static void scr_promise_trace(void *o, ScrTraceVisit visit, void *ctx) {
       p->trace_fn) {
     visit(p->payload, ctx);
   }
-  for (size_t i = 0; i < p->ncbs; i++) visit(p->cbs[i].dst, ctx);
+  for (size_t i = 0; i < p->ncbs; i++) {
+    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
+      if (p->cbs[i].reaction->traced) visit(p->cbs[i].ctx, ctx);
+    } else {
+      visit(p->cbs[i].dst, ctx);
+    }
+  }
 }
 
 /* Teardown for the collector: release the payload only when the trace does
@@ -492,8 +498,9 @@ static void scr_promise_gcfree(void *o) {
    * is reachable only through them) — release like the untraced payload
    * above; the cb destinations stay untouched (trace visits them). */
   for (size_t i = 0; i < p->ncbs; i++) {
-    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) scr_promise_reaction_drop(&p->cbs[i]);
-    else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
+    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
+      if (!p->cbs[i].reaction->traced) scr_promise_reaction_drop(&p->cbs[i]);
+    } else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
   }
   scr_promise_free_side(p);
   if (p->cbs) free(p->cbs);
@@ -3672,6 +3679,15 @@ int scr_promise_payload_kind(const ScrPromise *p) { return (int)p->payload_kind;
 bool scr_promise_is_rejected(const ScrPromise *p) { return p->state == SCR_PROM_REJECTED; }
 bool scr_promise_is_pending(const ScrPromise *p) { return p->state == SCR_PROM_PENDING; }
 bool scr_promise_payload_is_dyn(const ScrPromise *p) { return p->retain_fn == scr_dyn_retain_v; }
+
+/* Weak fallback for the gated dyn-promise unit (scr_async_dyn.c): always-linked
+ * callers such as fs.cp's promise filter resolve with a checked-dynamic value,
+ * and the unit's strong definition takes over whenever a program links it. */
+__attribute__((weak)) void scr_dyn_promise_resolve_with(ScrPromise *target, ScrDyn *value) {
+  scr_promise_fulfill_ref(target, scr_dyn_retain(value), scr_dyn_retain_v, scr_dyn_release_v,
+                          scr_dyn_trace_v);
+}
+
 double scr_promise_payload_num(const ScrPromise *p) { return p->f64; }
 bool scr_promise_payload_flag(const ScrPromise *p) { return p->b; }
 bool scr_promise_await_settled(ScrPromise *p) { return scr_await_settled(p); }

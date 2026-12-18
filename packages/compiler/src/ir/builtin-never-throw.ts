@@ -4,6 +4,7 @@ import { ahNeverThrow } from "./builtin-never-throw/ah.js";
 import { alsNeverThrow } from "./builtin-never-throw/als.js";
 import { arNeverThrow } from "./builtin-never-throw/ar.js";
 import { arrayNeverThrow } from "./builtin-never-throw/array.js";
+import { atomicsNeverThrow } from "./builtin-never-throw/atomics.js";
 import { bytesNeverThrow } from "./builtin-never-throw/bytes.js";
 import { childNeverThrow } from "./builtin-never-throw/child.js";
 import { closureNeverThrow } from "./builtin-never-throw/closure.js";
@@ -24,6 +25,7 @@ import { globalNeverThrow } from "./builtin-never-throw/global.js";
 import { httpNeverThrow } from "./builtin-never-throw/http.js";
 import { http2NeverThrow } from "./builtin-never-throw/http2.js";
 import { inspNeverThrow } from "./builtin-never-throw/insp.js";
+import { intNeverThrow } from "./builtin-never-throw/int.js";
 import { jsNeverThrow } from "./builtin-never-throw/js.js";
 import { numNeverThrow } from "./builtin-never-throw/num.js";
 import { mkdtempResultNeverThrow } from "./builtin-never-throw/mkdtempResult.js";
@@ -34,6 +36,7 @@ import { perfNeverThrow } from "./builtin-never-throw/perf.js";
 import { processNeverThrow } from "./builtin-never-throw/process.js";
 import { promiseNeverThrow } from "./builtin-never-throw/promise.js";
 import { punycodeNeverThrow } from "./builtin-never-throw/punycode.js";
+import { qsNeverThrow } from "./builtin-never-throw/qs.js";
 import { readableNeverThrow } from "./builtin-never-throw/readable.js";
 import { recordNeverThrow } from "./builtin-never-throw/record.js";
 import { seaNeverThrow } from "./builtin-never-throw/sea.js";
@@ -56,6 +59,7 @@ import { weakRefNeverThrow } from "./builtin-never-throw/weakRef.js";
 import { websocketNeverThrow } from "./builtin-never-throw/websocket.js";
 import { webstreamNeverThrow } from "./builtin-never-throw/webstream.js";
 import { workerNeverThrow } from "./builtin-never-throw/worker.js";
+import { wrapperNeverThrow } from "./builtin-never-throw/wrapper.js";
 import { zlibNeverThrow } from "./builtin-never-throw/zlib.js";
 
 /** Builtins decided never to throw: the runtime function behind the call
@@ -75,6 +79,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...alsNeverThrow,
   ...arNeverThrow,
   ...arrayNeverThrow,
+  ...atomicsNeverThrow,
   ...bytesNeverThrow,
   ...childNeverThrow,
   ...closureNeverThrow,
@@ -95,6 +100,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...httpNeverThrow,
   ...http2NeverThrow,
   ...inspNeverThrow,
+  ...intNeverThrow,
   ...jsNeverThrow,
   ...numNeverThrow,
   ...mkdtempResultNeverThrow,
@@ -105,6 +111,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...processNeverThrow,
   ...promiseNeverThrow,
   ...punycodeNeverThrow,
+  ...qsNeverThrow,
   ...readableNeverThrow,
   ...recordNeverThrow,
   ...seaNeverThrow,
@@ -127,5 +134,6 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...websocketNeverThrow,
   ...webstreamNeverThrow,
   ...workerNeverThrow,
+  ...wrapperNeverThrow,
   ...zlibNeverThrow,
 ]);

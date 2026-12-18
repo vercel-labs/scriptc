@@ -179,6 +179,12 @@ static ScrDyn *fd_entry_value(const ScrDyn *value, const ScrDyn *filename_arg,
     return NULL;
   }
   if (is_blob) {
+    /* Node stores a File exactly as it was given when the call names no
+     * filename: the entry keeps that File's identity and its lastModified.
+     * A Blob, and a File given a new filename, becomes a new File. */
+    if (value->v.handle.tag == SCR_DYNH_FILE &&
+        (filename_arg == NULL || filename_arg->kind == SCR_DYN_UNDEF))
+      return scr_dyn_retain((ScrDyn *)value);
     ScrStr *filename = fd_entry_filename(value, filename_arg);
     if (!filename) return NULL;
     ScrDyn *file = fd_file_value(value, filename);
@@ -402,9 +408,11 @@ static bool fd_op_set(void *ptr, const char *key, size_t len, const ScrDyn *valu
 
 /* The prototype's methods, with Node's Function.prototype.length. */
 static const ScrDynHandleMethod fd_methods[] = {
-    {"append", 2, false, NULL, NULL}, {"delete", 1, false, NULL, NULL},
-    {"get", 1, false, NULL, NULL},    {"getAll", 1, false, NULL, NULL},
-    {"has", 1, false, NULL, NULL},    {"set", 2, false, NULL, NULL},
+    {"append", 2, false, NULL, NULL},  {"delete", 1, false, NULL, NULL},
+    {"entries", 0, false, NULL, NULL}, {"forEach", 1, false, NULL, NULL},
+    {"get", 1, false, NULL, NULL},     {"getAll", 1, false, NULL, NULL},
+    {"has", 1, false, NULL, NULL},     {"keys", 0, false, NULL, NULL},
+    {"set", 2, false, NULL, NULL},     {"values", 0, false, NULL, NULL},
     {NULL, 0, false, NULL, NULL},
 };
 

@@ -473,6 +473,12 @@ function withJsObjectModel(variants) {
   return variants;
 }
 
+/** A feature that never comes without another: FormData's entries are Blob
+ * and File values and its request bodies ride the web-bodies fetch build, so
+ * a program with `formData` always has `webBodies`, and no build carries
+ * `formData` alone. */
+export const RUNTIME_FEATURE_IMPLIES = { formData: ["webBodies"] };
+
 export function variantsFor(source) {
   const variants = [{ id: "default", when: {}, defines: [] }];
   // scr_json.c builds one object per flavor (and workers mode): its paths
@@ -764,6 +770,11 @@ export function variantsFor(source) {
       id: "web-bodies-form-data",
       when: { webBodies: true, formData: true },
       defines: ["SCR_WEB_BODIES", "SCR_FORMDATA"],
+    });
+    variants.push({
+      id: "handle-classes-web-bodies-form-data",
+      when: { webStreams: true, webBodies: true, formData: true },
+      defines: ["SCR_HANDLE_CLASSES", "SCR_WEB_BODIES", "SCR_FORMDATA"],
     });
   }
   // Programs with Node islands link the event loop with the Node island slot;

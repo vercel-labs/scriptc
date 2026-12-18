@@ -2194,7 +2194,13 @@ static ScrDyn *scr_napi_function_thunk(ScrClosure *clo, ScrDyn *const *args, siz
   info.argc = argc;
   info.argv = argc == 0 ? NULL : (ScrDyn **)malloc(argc * sizeof *info.argv);
   info.data = fn->data;
+  /* new.target belongs to a construction of this addon function. A
+   * constructor's body stays active for its whole run, so a callback it
+   * calls would otherwise inherit the constructor's target. */
   ScrDyn *active_nt = scr_dyn_active_new_target;
+  if (active_nt != NULL &&
+      (active_nt->kind != SCR_DYN_FUNC || active_nt->v.fn.thunk != scr_napi_function_thunk))
+    active_nt = NULL;
   scr_dyn_active_new_target = NULL;
   info.new_target = active_nt != NULL ? (ScrDyn *)scr_napi_take((napi_env)env, scr_dyn_retain(active_nt)) : NULL;
   ScrDyn *raw_this = scr_dyn_this_get(); /* +1 */
@@ -2600,6 +2606,14 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_instanceof(napi_env env, napi_va
   ScrDyn *ctor = (ScrDyn *)constructor;
   if (ctor->kind != SCR_DYN_FUNC) return scr_napi_set_last_error(env, napi_function_expected);
   ScrDyn *obj = (ScrDyn *)object;
+  /* Symbol.hasInstance decides the operator's answer for every operand,
+   * primitives included, before the ordinary prototype walk. */
+  int hooked = scr_dyn_has_instance_hook(obj, ctor);
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (hooked >= 0) {
+    *result = hooked == 1;
+    return scr_napi_clear_last_error(env);
+  }
   if (!scr_napi_object_like(obj)) {
     *result = false;
     return scr_napi_clear_last_error(env);
@@ -2760,18 +2774,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_set_instance_data(napi_env env, 
                                                                   napi_finalize finalize_cb,
                                                                   void *finalize_hint) {
   if (env == NULL) return napi_invalid_arg;
-  if (env->instance_data_finalize != NULL) {
-    napi_finalize prev_cb = env->instance_data_finalize;
-    void *prev_data = env->instance_data;
-    void *prev_hint = env->instance_data_hint;
-    env->instance_data = NULL;
-    env->instance_data_finalize = NULL;
-    env->instance_data_hint = NULL;
-    napi_handle_scope scope = NULL;
-    bool opened = napi_open_handle_scope(env, &scope) == napi_ok;
-    prev_cb(env, prev_data, prev_hint);
-    if (opened) napi_close_handle_scope(env, scope);
-  }
+  /* A second call replaces the data the first one stored. Node does not run
+   * the replaced finalizer here: it belongs to the data it was given, which
+   * the addon may still be using, and the call keeps no record of it. */
   env->instance_data = data;
   env->instance_data_finalize = finalize_cb;
   env->instance_data_hint = finalize_hint;

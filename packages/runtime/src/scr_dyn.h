@@ -583,7 +583,18 @@ typedef struct ScrDynTypedClassOps {
   size_t accessor_count;
   ScrStr *const *accessor_names; /* immortal member-name strings */
   ScrDyn *(*accessor_get)(void *instance, size_t index);
+  /* Extras fast path (all three zero/NULL disables it):
+   * field_names: the string keys the view takes from native slots
+   *   (classViewFields), immortal, sorted by (byte length, bytes);
+   * bag_slot: address of the instance's %dynProperties slot (an owned
+   *   ScrDyn*, NULL or the undefined value when no bag exists yet). */
+  size_t field_count;
+  ScrStr *const *field_names;
+  ScrDyn **(*bag_slot)(void *instance);
 } ScrDynTypedClassOps;
+_Static_assert(offsetof(ScrDynTypedClassOps, field_count) == 8 * sizeof(void *), "class ops field_count");
+_Static_assert(offsetof(ScrDynTypedClassOps, bag_slot) == 10 * sizeof(void *), "class ops bag_slot");
+_Static_assert(sizeof(ScrDynTypedClassOps) == 11 * sizeof(void *), "class ops size matches the emitted literal");
 
 /* A compiled JavaScript class whose instances record their own properties
  * in a property bag and whose views inherit from the class's prototype
@@ -1226,6 +1237,8 @@ void scr_dyn_symbol_init_own(ScrDyn *object, ScrDyn *key, const ScrStr *storage,
  * bounds ("length" included); nullish receivers throw Node's ToObject
  * TypeError; every other kind answers false. */
 bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key);
+/* The member-reachability guard of the direct own-key method calls. */
+void scr_dyn_require_own_method(ScrDyn *receiver, const ScrStr *name, const ScrStr *text);
 bool scr_dyn_property_is_enumerable(const ScrDyn *value, const ScrStr *key);
 /* Object.assign over dyn values (+1 target back; ToObject TypeError on a
  * nullish target). Sources visit own keys in order and copy entries that
@@ -1235,6 +1248,11 @@ ScrDyn *scr_dyn_assign(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_copy_data_properties(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_object_rest(const ScrDyn *source, const ScrDyn *excluded);
 ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src);
+/* scr_dyn_copy_property_descriptors, then a sloppy delete of each of the
+ * `count` names from a fresh plain `target`, without copying the
+ * configurable properties those deletes would remove. */
+ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *src,
+                                                 ScrStr *const *names, size_t count);
 /* Variadic Object.assign (the spread-source form): the compiler packs
  * every source into one fresh dyn array — pack_push retains a plain
  * source in (BORROWED), pack_push_spread flattens a spread source through
@@ -2487,6 +2505,11 @@ double scr_dyn_number_constructor(const ScrDyn *d);
 ScrBigInt *scr_dyn_bigint_constructor(const ScrDyn *d);
 ScrBigInt *scr_dyn_bigint_coerce(const ScrDyn *d);
 ScrDyn *scr_dyn_add(const ScrDyn *left, const ScrDyn *right); /* borrowed; +1 or NULL/pending */
+/* The text `"s" + right` appends, for a string left operand: ToPrimitive
+ * with the default hint, then ToString, as scr_dyn_add's string case runs
+ * them but without copying the left operand. +1 or NULL with the exception
+ * pending. */
+ScrStr *scr_dyn_add_string_suffix(const ScrDyn *right);
 ScrDyn *scr_dyn_arithmetic(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);
 bool scr_dyn_compare(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);
 ScrDyn *scr_dyn_bitwise(const ScrDyn *left, const ScrDyn *right, const ScrStr *operation);

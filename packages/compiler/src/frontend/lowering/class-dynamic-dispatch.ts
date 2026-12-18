@@ -5383,7 +5383,12 @@ export class ClassDynamicDispatch {
           return {
             kind: "call",
             callee: dispatch.fn.name,
-            args: read ? [read.value] : [write!.args[0]!, write!.args[2]!],
+            // The helper's parameters are DYN: a process stream's fd scalar
+            // boxes to the stream object the dynamic operation reads, as the
+            // computed path's receiver does.
+            args: read
+              ? [dynamicReceiver(read.value, expr.loc)]
+              : [dynamicReceiver(write!.args[0]!, expr.loc), write!.args[2]!],
             type: dispatch.fn.returnType,
             loc: expr.loc,
           };

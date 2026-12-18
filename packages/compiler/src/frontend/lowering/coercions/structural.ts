@@ -428,9 +428,13 @@ export function applyWidthLift(
       if (dst.kind !== "dyn")
         throw new InternalCompilerError("lowerer bug: dynIn lift against a non-dyn slot");
       // The declaration-typed boundary keeps user values' identity when
-      // they cross into package code (decl-projection.ts).
+      // they cross into package code (decl-projection.ts). A header or query
+      // dictionary is one live object too: the dynamic view a typed alias
+      // takes of it must share its members (a repeated header/query value is
+      // the same string[] the record holds), so a push or delete through the
+      // alias is visible on the original.
       if (
-        lowerer.declBoundary &&
+        (lowerer.declBoundary || headerDictionaryRecord(lowerer, value.type)) &&
         !/[\\/]node_modules[\\/]/.test(loc.file) &&
         liveBoxable(lowerer, value.type)
       )
@@ -1357,6 +1361,22 @@ function buildRecordProjection(
 
 /** Records and arrays (and unions holding them), whose identity a live
  * capsule keeps. */
+/** A pure index-signature record whose slot carries a string[] arm: the
+ * header/query dictionary shape. Its repeated members are the record's own
+ * arrays, so a dynamic view of it is boxed live (dynIn) instead of copied. */
+function headerDictionaryRecord(lowerer: Lowerer, t: IrType): boolean {
+  if (t.kind !== "record") return false;
+  const shape = lowerer.shapes.get(t.shapeId);
+  if (shape === undefined || shape.tuple || shape.fields.length !== 0) return false;
+  const iv = shape.indexValue;
+  if (iv === undefined || iv.kind !== "union") return false;
+  return (
+    lowerer.unions
+      .get(iv.unionId)
+      ?.arms.some((arm) => arm.kind === "array" && arm.elem.kind === "string") ?? false
+  );
+}
+
 function liveBoxable(lowerer: Lowerer, t: IrType, seen = new Set<string>()): boolean {
   if (t.kind === "record") {
     const shape = lowerer.shapes.get(t.shapeId);

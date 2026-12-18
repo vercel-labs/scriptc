@@ -138,6 +138,7 @@ static void scr_child_warn_shell_args(void) {
 }
 
 typedef struct ScrIpc ScrIpc;
+static void scr_ipc_listener_hooks_install(void);
 static ScrIpc *scr_ipc_new(ScrChildStream *reader, ScrChildWriter *writer);
 static ScrIpc *scr_ipc_retain(ScrIpc *ipc);
 static void scr_ipc_release(ScrIpc *ipc);
@@ -7629,18 +7630,91 @@ static void scr_spawn_drop_unlock(void) {
 #endif
 }
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include <libproc.h>
+#endif
+#endif
+
+#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)
+#if defined(__linux__)
+struct scr_child_dirent64 {
+  unsigned long long d_ino;
+  long long d_off;
+  unsigned short d_reclen;
+  unsigned char d_type;
+  char d_name[];
+};
+#endif
+
+static int scr_child_close_from_proc(unsigned int lo) {
+  (void)close((int)lo);
+#if defined(__APPLE__)
+  struct proc_fdinfo entries[256];
+  for (;;) {
+    int n = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, entries, sizeof entries);
+    if (n <= 0) return n < 0 && errno != 0 ? errno : EIO;
+    size_t count = (size_t)n / sizeof entries[0];
+    size_t closed = 0;
+    for (size_t i = 0; i < count; i++) {
+      int fd = entries[i].proc_fd;
+      if (fd < 3 || (unsigned int)fd < lo) continue;
+      if (close(fd) == 0) closed++;
+    }
+    if ((size_t)n < sizeof entries) return 0;
+    if (closed == 0) return EIO;
+  }
+#else
+  int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dir < 0) return errno != 0 ? errno : EIO;
+  int err = 0;
+  for (;;) {
+    char entries[1024];
+    ssize_t n = syscall(SYS_getdents64, dir, entries, sizeof entries);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      err = errno;
+      break;
+    }
+    if (n == 0) break;
+    for (ssize_t off = 0; off < n;) {
+      const struct scr_child_dirent64 *entry = (const struct scr_child_dirent64 *)(entries + off);
+      if (entry->d_reclen == 0) {
+        err = EIO;
+        break;
+      }
+      off += entry->d_reclen;
+      unsigned int fd = 0;
+      const char *name = entry->d_name;
+      if (*name < '0' || *name > '9') continue;
+      while (*name >= '0' && *name <= '9') fd = fd * 10 + (unsigned int)(*name++ - '0');
+      if (*name != '\0' || fd == (unsigned int)dir || fd < lo) continue;
+      (void)close((int)fd);
+    }
+    if (err != 0) break;
+  }
+  close(dir);
+  return err;
+#endif
+}
+#endif
+
 /* Closes every descriptor in [lo, hi], or up to the table's end when `to_end`:
  * one close_range call on Linux and a close loop otherwise, which the launch's
  * measured limit bounds. */
-static void scr_child_close_interval(unsigned int lo, unsigned int hi, bool to_end,
-                                     int fallback_hi) {
-  if (!to_end && lo > hi) return;
+static int scr_child_close_interval(unsigned int lo, unsigned int hi, bool to_end) {
+  if (!to_end && lo > hi) return 0;
 #if defined(__linux__) && defined(SYS_close_range)
-  if (syscall(SYS_close_range, lo, to_end ? ~0U : hi, 0) == 0) return;
+  if (syscall(SYS_close_range, lo, to_end ? ~0U : hi, 0) == 0) return 0;
 #endif
-  int end = to_end ? fallback_hi : (int)hi;
-  if (end >= INT_MAX) end = INT_MAX - 1;
-  for (int fd = (int)lo; fd <= end; fd++) (void)close(fd);
+#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)
+  if (to_end) return scr_child_close_from_proc(lo);
+#else
+  if (to_end) return ENOSYS;
+#endif
+  for (int fd = (int)lo; fd <= (int)hi; fd++) (void)close(fd);
+  return 0;
 }
 
 /* uv_spawn's child for a credentialed launch: fork, stdio dups, chdir, drop and
@@ -7662,11 +7736,6 @@ static int scr_spawn_drop(pid_t *pid_out, const char *file, char *const *argv,
   sigset_t all, empty, previous;
   sigfillset(&all);
   sigemptyset(&empty);
-  long open_max = sysconf(_SC_OPEN_MAX);
-  int max_fd_err = errno;
-  int max_fd = 0;
-  if (open_max > 0) max_fd = open_max < (long)INT_MAX ? (int)open_max : INT_MAX - 1;
-  else if (max_fd_err == 0) max_fd_err = EMFILE;
   scr_child_keep_exit_status();
   int mask_err = pthread_sigmask(SIG_BLOCK, &all, &previous);
   if (mask_err != 0) {
@@ -7728,7 +7797,6 @@ static int scr_spawn_drop(pid_t *pid_out, const char *file, char *const *argv,
       }
       if (opened >= 0) close(opened);
     }
-    if (failed == 0 && max_fd <= 0) failed = max_fd_err;
     if (failed == 0) {
       int kept[3];
       size_t kept_n = 0;
@@ -7750,10 +7818,10 @@ static int scr_spawn_drop(pid_t *pid_out, const char *file, char *const *argv,
       for (size_t i = 0; i < kept_n; i++) {
         unsigned int fd = (unsigned int)kept[i];
         if (fd < lo) continue;
-        scr_child_close_interval(lo, fd - 1, false, max_fd);
+        if (failed == 0) failed = scr_child_close_interval(lo, fd - 1, false);
         lo = fd + 1;
       }
-      scr_child_close_interval(lo, 0, true, max_fd);
+      if (failed == 0) failed = scr_child_close_interval(lo, 0, true);
     }
     if (failed == 0) {
       (void)setgroups(0, NULL);
@@ -11030,6 +11098,11 @@ double scr_process_fork_target(double target_count) {
   ScrChildWriter *writer = scr_child_writer_new((int)write_handle);
 #endif
   scr_process_ipc = scr_ipc_new(reader, writer);
+  /* The channel's listener introspection hooks are published here, not from a
+   * unit constructor: a constructor is a link root, and it would keep the
+   * hooks and the dyn/array release paths they call in every program that
+   * links the runtime pack (the tree-shaking contract). */
+  scr_ipc_listener_hooks_install();
   scr_process_fork_id = target;
   return target;
 }
@@ -11255,6 +11328,9 @@ static void scr_ipc_process_remove_everything(void) {
   scr_ipc_listener_balance(scr_process_ipc);
 }
 
+/* Published by scr_process_fork_target when it creates the process channel;
+ * until then the program has no channel, so the introspection entry points
+ * answer as an absent one (scr_async_dyn.c reads these). */
 static ScrProcessIpcListenerHooks scr_ipc_listener_hooks = {
     .listener_count = scr_ipc_process_listener_count,
     .listeners = scr_ipc_process_listeners,
@@ -11262,7 +11338,7 @@ static ScrProcessIpcListenerHooks scr_ipc_listener_hooks = {
     .remove_everything = scr_ipc_process_remove_everything,
 };
 
-__attribute__((constructor)) static void scr_ipc_listener_hooks_install(void) {
+static void scr_ipc_listener_hooks_install(void) {
   scr_process_ipc_listener_hooks = &scr_ipc_listener_hooks;
 }
 

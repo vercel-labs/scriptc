@@ -3621,8 +3621,8 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "stdlib.atomics",
       kind: "stdlib",
       name: "Atomics",
-      fns: ["atomics.op", "atomics.wait", "atomics.notify"],
-      note: "8-, 16- and 32-bit integer operations, plus Int32Array wait and notify",
+      fns: ["atomics.op", "atomics.wait", "atomics.waitAsync", "atomics.notify"],
+      note: "8-, 16- and 32-bit integer operations, plus Int32Array wait, waitAsync and notify",
     },
     {
       id: "node-builtin.fs.callbacks",
@@ -3630,6 +3630,13 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       name: "fs callbacks and function values",
       fns: ["fs.callbackValue", "fs.callbackCall", "fs.callbackGlob"],
       note: "native filesystem callbacks and stored function values (statSync, lstatSync, readFileSync, writeFileSync, readdirSync, openSync, existsSync, rmSync, mkdirSync and mkdtempSync), including stored platform adapter functions",
+    },
+    {
+      id: "node-builtin.fs.streamTest",
+      kind: "node-builtin",
+      name: "fs stream class tests",
+      fns: ["fs.streamIs", "fs.streamIsDyn"],
+      note: "instanceof and class tests over the runtime's stdio and file stream handles",
     },
     // fs.Utf8Stream lowers in lowerUtf8StreamNew, ahead of the module
     // table (the ambient declaration's constructor value).
@@ -3953,6 +3960,8 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "perf.resourceMark",
         "perf.resourceClear",
         "perf.resourceBufferSize",
+        "perf.addListener",
+        "perf.onHandlerSet",
         "perf.entryResourceNum",
         "perf.entryResourceHas",
         "perf.entryResourceStr",
@@ -3964,7 +3973,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "perf.entryKeep",
         "perf.entryRef",
       ],
-      note: "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize; the resource fields and toJSON",
+      note: "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize, and the resourcetimingbufferfull event with the listeners addEventListener and onresourcetimingbufferfull give it; the resource fields and toJSON",
     },
     {
       id: "node-builtin.perf_hooks.performance.eventLoopUtilization",
@@ -4132,7 +4141,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       kind: "node-builtin",
       name: "process.features",
       fns: ["process.features"],
-      note: "Node's feature flags as booleans that describe the compiled binary: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
+      note: "Node's feature flags as the mutable object Node exposes: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
     },
     {
       id: "node-builtin.process.chdir",

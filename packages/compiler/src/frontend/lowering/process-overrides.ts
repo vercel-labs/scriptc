@@ -150,6 +150,48 @@ function ready(name: ProcessOverrideName): string {
   return name === PROCESS_EMIT ? EMIT_READY : REALLY_EXIT_READY;
 }
 
+/** Whether a source assigns a member of the global process -- the fact a
+ * DIRECT `process.emit(...)` call needs, because the runtime dispatch
+ * answers the native listeners and would bypass the replacement. The scan
+ * looks for assignments to `process.emit` only; the write lowering refuses
+ * the ones it cannot model. */
+export function programPatchesEmit(lowerer: Lowerer): boolean {
+  if (lowerer.patchesEmit !== null) return lowerer.patchesEmit;
+  let found = false;
+  const isProcess = (expr: ts.Expression): boolean =>
+    expr.kind === ts.SyntaxKind.Identifier &&
+    (expr as ts.Identifier).text === "process" &&
+    lowerer.isStdlibGlobal(expr, "process");
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (found) break;
+    if (sf.isDeclarationFile) continue;
+    ts.walkPreorder(sf, (node) => {
+      if (found) return "stop";
+      if (node.kind !== ts.SyntaxKind.BinaryExpression) return undefined;
+      const bin = node as ts.BinaryExpression;
+      const op = bin.operatorToken.kind;
+      if (
+        op !== ts.SyntaxKind.EqualsToken &&
+        op !== ts.SyntaxKind.PlusEqualsToken &&
+        op !== ts.SyntaxKind.QuestionQuestionEqualsToken
+      )
+        return undefined;
+      const left = bin.left;
+      const target =
+        left.kind === ts.SyntaxKind.PropertyAccessExpression
+          ? (left as ts.PropertyAccessExpression)
+          : null;
+      if (target === null) return undefined;
+      if (target.name.text !== "emit" || target.questionDotToken !== undefined) return undefined;
+      if (!isProcess(target.expression)) return undefined;
+      found = true;
+      return "stop";
+    });
+  }
+  lowerer.patchesEmit = found;
+  return found;
+}
+
 /** A read of process.emit / process.reallyExit: the program's replacement
  * once it stored one, the native value before that. */
 export function processOverrideRead(

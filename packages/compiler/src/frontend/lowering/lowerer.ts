@@ -4360,6 +4360,9 @@ export class Lowerer {
   /** Whether some source writes a member of the global console
    * (programPatchesConsole in console-overrides.ts). */
   consolePatched: boolean | null = null;
+  /** Whether some source assigns process.emit (programPatchesEmit in
+   * process-overrides.ts). */
+  patchesEmit: boolean | null = null;
   /** Whether some source writes process.hrtime or its bigint member
    * (programPatchesHrtime in builtins/process.ts). */
   patchesHrtime: boolean | null = null;
@@ -7711,6 +7714,7 @@ export class Lowerer {
     "readsExitCode",
     "patchesStdio",
     "consolePatched",
+    "patchesEmit",
     "patchesHrtime",
     "builtinAliasNames",
     "requestInitPropMutatedSyms",

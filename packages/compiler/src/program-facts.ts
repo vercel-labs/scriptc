@@ -349,6 +349,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["readsExitCode"],
   },
   {
+    name: "patches-emit",
+    file: `${SRC}/frontend/lowering/process-overrides.ts`,
+    symbol: "programPatchesEmit",
+    source: "symbols",
+    scope: "program",
+    setBy: "an assignment to process.emit",
+    gates:
+      "every direct process.emit call dispatches through the override slot instead of the native walk, and the write stores the replacement there",
+    narrower:
+      "the emit slot, at run time: the gate answers the slot only after a write stored a replacement",
+    tracked: null,
+    lowererFields: ["patchesEmit"],
+  },
+  {
     name: "patches-console",
     file: `${SRC}/frontend/lowering/console-overrides.ts`,
     symbol: "programPatchesConsole",
@@ -967,6 +981,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   decides("frontend/lowering/builtins/process.ts#programReadsExitCode", 1, "reads-exit-code"),
   decides("frontend/lowering/builtins/process.ts#programPatchesStdio", 1, "patches-stdio"),
   decides("frontend/lowering/console-overrides.ts#programPatchesConsole", 1, "patches-console"),
+  decides("frontend/lowering/process-overrides.ts#programPatchesEmit", 1, "patches-emit"),
   decides("frontend/lowering/builtins/process.ts#programPatchesHrtime", 1, "patches-hrtime"),
   scan(
     "frontend/lowering/builtins/process.ts#programMentionsVersions",

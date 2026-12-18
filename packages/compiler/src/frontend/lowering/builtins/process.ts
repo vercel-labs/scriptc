@@ -20,6 +20,7 @@ import {
 } from "../../../ir/build.js";
 import { withIgnoredArguments } from "./call-arguments.js";
 import { dynArgumentPack } from "../call-arguments.js";
+import { PROCESS_EMIT, processOverrideRead, programPatchesEmit } from "../process-overrides.js";
 import { checkedTimerStyleCallback } from "../lower-timers.js";
 import { isTimerHandleTyped } from "./timers.js";
 import * as ts from "../../ts7/adapter.js";
@@ -4080,6 +4081,31 @@ export function lowerProcessMethodCall(
         call,
         "process.emit in a program with Node islands (the listeners belong to Node's process)",
       );
+    }
+    // A program that replaced process.emit sees its replacement run for a
+    // DIRECT call too: Node dispatches every emit through the property, so the
+    // replacement receives ('event', ...args) whatever the event is. The
+    // vector is built once and applied through dynApply, the run-time-arity
+    // call shape.
+    if (programPatchesEmit(lowerer)) {
+      const { stmts: packStmts, pack: allArgs } = dynArgumentPack(
+        lowerer,
+        call.arguments.nodes,
+        loc,
+        { blame: call },
+      );
+      const applied: IrExpr = {
+        kind: "dynApply",
+        callee: processOverrideRead(lowerer, PROCESS_EMIT, loc),
+        args: allArgs(),
+        calleeName: "process.emit",
+        type: DYN,
+        loc,
+      };
+      const result = lowerer.coerceInto(call, applied, BOOL);
+      return packStmts.length === 0
+        ? result
+        : { kind: "seqExpr", stmts: packStmts, result, type: BOOL, loc };
     }
     if (name === "error") {
       // Node's EventEmitter throws when 'error' is emitted and no 'error'

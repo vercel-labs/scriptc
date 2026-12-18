@@ -4149,6 +4149,24 @@ export type IrExpr =
       type: IrType;
       loc: SrcLoc;
     }
+  /** A call whose ARGUMENTS are the ELEMENTS of one checked-dynamic array:
+   * the argument vector is built at run time (a rest parameter, a dispatch
+   * table entry), so no fixed `args` list describes it. The array is
+   * BORROWED; its elements are applied exactly as `dynCall` applies a fixed
+   * list (the runtime's scr_dyn_apply, which scr_dyn_call's spread form
+   * already uses), and ownership of the result is the callee's, as there.
+   * `calleeName` is the source spelling for Node's "<name> is not a
+   * function"; `calleeNameValue` overrides it with a run-time string. */
+  | {
+      kind: "dynApply";
+      callee: IrExpr;
+      receiver?: IrExpr;
+      calleeName: string;
+      calleeNameValue?: IrExpr;
+      args: IrExpr;
+      type: IrType;
+      loc: SrcLoc;
+    }
   /** Prototype-method DISPATCH on a dyn receiver — `recv.m(...)` where `m`
    * is a name a dyn-representable prototype declares (Array/String/
    * Function shared names: push, slice, join, forEach, map, apply, ...),

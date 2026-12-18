@@ -59,6 +59,8 @@ export function withLibraryRuntimeFlavors(matrix) {
     // value calls scr_dyn_class_test_prototype, so the library flavors carry
     // the same optional unit the executable flavors compile.
     "scr_dyn_class_test.c",
+    // Object coercion and wrapper prototype calls use this unit in libraries too.
+    "scr_js_wrapper.c",
   ]);
   const libraryUnits = [
     ...matrix.runtime_units.filter(

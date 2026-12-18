@@ -114,6 +114,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "dyn.promiseAllSettled",
   "dyn.promiseAny",
   "dyn.promiseResolve",
+  "assert.rejectsValue",
   // A promise boxed as a weak collection's key (scr_dyn_new_promise).
   "weakMap.promiseKey",
   // Formatting a checked-dynamic value from a retained snapshot boxes any
@@ -152,6 +153,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.onUncaughtException",
   "process.prependUncaughtException",
   "process.onUnhandledRejection",
+  "process.onWorker",
+  "process.offWorker",
   // The process listener introspection entry points live in this unit (they
   // dispatch to scr_events.c's signal/exit registries and these families);
   // naming one links both units so the calls need no weak references.
@@ -1989,6 +1992,7 @@ const RUNTIME_FEATURE_RULES = {
     fns: [
       "cp.spawnSyncExt",
       "cp.spawnSyncExtEnv",
+      "cp.spawnSyncDynamic",
       "cp.execFileCwd",
       "cp.execFileOpts",
       "cp.spawnArmed",
@@ -2418,7 +2422,16 @@ const RUNTIME_FEATURE_RULES = {
   /** An untyped path of a synchronous fs function in a JavaScript source
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
-  fsPathValue: rule({ fns: ["dyn.validateFsPath", "dyn.validateFsPathValue"] }),
+  fsPathValue: rule({
+    fns: [
+      "dyn.validateFsPath",
+      "dyn.validateFsPathValue",
+      "fs.readFdDyn",
+      "fs.readFdBytesDyn",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
+    ],
+  }),
   /** Builtin functions read as values (scr_builtin_values.c). */
   builtinValues: rule({
     fns: [
@@ -3145,14 +3158,14 @@ const RUNTIME_FEATURE_RULES = {
       ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
         node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||
       // WebAssembly.promising read as a value (wasm.function's kind 3), and
-      // WebAssembly.Suspending called without new (wasm.withoutNew's kind 5):
+      // WebAssembly.Suspending called without new (wasm.newRefusal's kind 7):
       // both name members the default build does not carry.
       (node.fn === "wasm.function" &&
         node.args[0]?.kind === "numLit" &&
         node.args[0].value === 3) ||
-      (node.fn === "wasm.withoutNew" &&
+      (node.fn === "wasm.newRefusal" &&
         node.args[0]?.kind === "numLit" &&
-        node.args[0].value === 5),
+        node.args[0].value === 7),
   }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value
@@ -3263,6 +3276,7 @@ const RUNTIME_FEATURE_RULES = {
       "fs.writeFileDataOptionsDynModeSync",
       "fs.appendFileDataOptionsDynModeSync",
       "fs.writeFileSyncFdData",
+      "fs.writeFdDyn",
     ],
   }),
   /** string_decoder's checked-dynamic chunk forms (a stream "data" payload):

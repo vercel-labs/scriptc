@@ -1042,6 +1042,12 @@ _Static_assert(offsetof(ScrCtx, fpr) == 104, "scr_ctx_swap's AArch64 register-fi
 extern void scr_ctx_swap(ScrCtx *from, ScrCtx *to);
 #endif
 
+typedef struct {
+  double id;
+  double trigger;
+  bool tracked;
+} ScrAsyncPromCapture;
+
 struct ScrFiber {
 #ifdef SCR_WORKERS
   struct ScrFiber *context_next;
@@ -1116,6 +1122,8 @@ struct ScrFiber {
   struct ScrFiber *awaiter;
   /* This fiber was parked by such a child; set before the switch away. */
   bool await_parked;
+  ScrPromise *wake_promise;
+  ScrAsyncPromCapture wake_capture;
   /* A stackless body spawned for a direct await (scr_async_spawn_direct):
    * its promise lives in the same block (ScrDirectFiber) and nothing else
    * sees it. Once the awaiting coroutine suspends it is direct_awaiter, the
@@ -1153,10 +1161,17 @@ SCR_TL const ScrAsyncHookOps *scr_async_hook_ops = NULL;
 typedef struct {
   double id;
   double trigger;
+  ScrDyn *resource;
 } ScrAsyncIds;
 static SCR_TL double scr_async_id_counter = 1;
 static SCR_TL double scr_async_exec_id_value = 1;
 static SCR_TL double scr_async_exec_trigger_value = 0;
+static SCR_TL ScrDyn *scr_async_exec_resource_value = NULL;
+static SCR_TL ScrPromise *scr_async_exec_promise_value = NULL;
+
+ScrDyn *scr_async_execution_resource(void) { return scr_async_exec_resource_value; }
+
+ScrPromise *scr_async_execution_promise(void) { return scr_async_exec_promise_value; }
 
 double scr_async_next_id(void) { return ++scr_async_id_counter; }
 
@@ -1168,19 +1183,55 @@ ScrAsyncExecState scr_async_exec_enter(double id, double trigger) {
   ScrAsyncExecState prev;
   prev.id = scr_async_exec_id_value;
   prev.trigger = scr_async_exec_trigger_value;
+  prev.resource = scr_async_exec_resource_value;
+  prev.promise = scr_async_exec_promise_value;
   scr_async_exec_id_value = id;
   scr_async_exec_trigger_value = trigger;
+  scr_async_exec_resource_value = NULL;
+  scr_async_exec_promise_value = NULL;
   return prev;
 }
 
 void scr_async_exec_leave(ScrAsyncExecState prev) {
   scr_async_exec_id_value = prev.id;
   scr_async_exec_trigger_value = prev.trigger;
+  scr_async_exec_resource_value = prev.resource;
+  scr_async_exec_promise_value = prev.promise;
 }
 
-static ScrAsyncIds *scr_async_track(const char *type, size_t type_len) {
+static ScrDyn *scr_async_kind_resource(void) {
+  return scr_async_hook_ops != NULL ? scr_dyn_new_obj() : NULL;
+}
+
+static ScrDyn *scr_async_tick_callback_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  ((void (*)(ScrClosure *))clo->fn)(clo);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static ScrDyn *scr_async_tick_resource(ScrClosure *cb) {
+  if (scr_async_hook_ops == NULL) return NULL;
+  ScrDyn *resource = scr_dyn_new_obj();
+  if (cb == NULL) return resource;
+  ScrDyn *callback =
+      scr_dyn_new_func(scr_closure_retain(cb), scr_async_tick_callback_call, 0, "()", "callback");
+  scr_dyn_obj_set(resource, "callback", 8, callback);
+  scr_dyn_obj_set(resource, "args", 4, scr_dyn_undefined());
+  return resource;
+}
+
+static void scr_async_ids_free(ScrAsyncIds *ids) {
+  scr_dyn_release(ids->resource);
+  free(ids);
+}
+
+static ScrAsyncIds *scr_async_track(const char *type, size_t type_len, ScrDyn *resource) {
   const ScrAsyncHookOps *ops = scr_async_hook_ops;
-  if (ops == NULL) return NULL;
+  if (ops == NULL || resource == NULL) {
+    scr_dyn_release(resource);
+    return NULL;
+  }
   ScrAsyncIds *ids = malloc(sizeof *ids);
   if (ids == NULL) {
     fputs("scriptc: out of memory\n", stderr);
@@ -1188,11 +1239,8 @@ static ScrAsyncIds *scr_async_track(const char *type, size_t type_len) {
   }
   ids->id = scr_async_next_id();
   ids->trigger = scr_async_exec_id_value;
-  if (ops->init != NULL) {
-    ScrDyn *resource = scr_dyn_new_obj(); /* the runtime's kinds carry no object */
-    ops->init(ids->id, type, type_len, ids->trigger, resource);
-    scr_dyn_release(resource);
-  }
+  ids->resource = resource;
+  if (ops->init != NULL) ops->init(ids->id, type, type_len, ids->trigger, resource);
   return ids;
 }
 
@@ -1200,6 +1248,7 @@ static ScrAsyncExecState scr_async_fire_begin(ScrAsyncIds *ids) {
   ScrAsyncExecState prev = {0, 0};
   if (ids == NULL) return prev;
   prev = scr_async_exec_enter(ids->id, ids->trigger);
+  scr_async_exec_resource_value = ids->resource;
   const ScrAsyncHookOps *ops = scr_async_hook_ops;
   if (ops != NULL && ops->before != NULL) ops->before(ids->id);
   return prev;
@@ -1211,7 +1260,7 @@ static void scr_async_fire_end(ScrAsyncIds *ids, ScrAsyncExecState prev, bool de
   if (ops != NULL && ops->after != NULL) ops->after(ids->id);
   scr_async_exec_leave(prev);
   if (destroy && ops != NULL && ops->destroy != NULL) ops->destroy(ids->id);
-  free(ids);
+  scr_async_ids_free(ids);
 }
 
 /* The after hook alone: the timer loop decides destruction after it runs, so
@@ -1228,7 +1277,7 @@ static void scr_async_fire_destroy(ScrAsyncIds *ids) {
   if (ids == NULL) return;
   const ScrAsyncHookOps *ops = scr_async_hook_ops;
   if (ops != NULL && ops->destroy != NULL) ops->destroy(ids->id);
-  free(ids);
+  scr_async_ids_free(ids);
 }
 
 static void scr_async_fire_end_keep(ScrAsyncIds *ids, ScrAsyncExecState prev) {
@@ -1242,7 +1291,7 @@ static void scr_async_fire_cancel(ScrAsyncIds *ids) {
   if (ids == NULL) return;
   const ScrAsyncHookOps *ops = scr_async_hook_ops;
   if (ops != NULL && ops->destroy != NULL) ops->destroy(ids->id);
-  free(ids);
+  scr_async_ids_free(ids);
 }
 
 /* ── PROMISE resources of node:async_hooks ────────────────────────────
@@ -1344,9 +1393,9 @@ static ScrAsyncPromEntry *scr_async_prom_find(const ScrPromise *p) {
   if (scr_async_proms_cap == 0) return NULL;
   size_t at = scr_async_prom_home(p);
   /* Bounded by the capacity: a table of live entries and tombstones can
-   * have no empty bucket left, and an absent key is ordinary (a directly
-   * awaited promise is not registered), so an unbounded probe would wrap
-   * forever on the event-loop thread. */
+   * have no empty bucket left, and an absent key is ordinary (a promise
+   * created while no hook was active is not registered), so an unbounded
+   * probe would wrap forever on the event-loop thread. */
   for (size_t probes = 0; probes < scr_async_proms_cap; probes++) {
     ScrAsyncPromEntry *e = &scr_async_proms[at];
     if (e->key == p) return e;
@@ -1397,7 +1446,7 @@ static void scr_async_prom_init(ScrPromise *p) {
   double trigger = scr_async_exec_id_value;
   scr_async_prom_insert(p, id, trigger);
   if (ops->init != NULL) {
-    ScrDyn *resource = scr_dyn_new_obj();
+    ScrDyn *resource = ops->box_promise != NULL ? ops->box_promise(p) : NULL;
     ops->init(id, "PROMISE", 7, trigger, resource);
     scr_dyn_release(resource);
   }
@@ -1423,7 +1472,7 @@ typedef struct {
 } ScrAsyncPromScope;
 
 static ScrAsyncPromScope scr_async_prom_scope_enter(ScrPromise *p) {
-  ScrAsyncPromScope scope = {{0, 0}, 0, false};
+  ScrAsyncPromScope scope = {{0, 0, NULL, NULL}, 0, false};
   const ScrAsyncHookOps *ops = scr_async_hook_ops;
   if (ops == NULL) return scope;
   ScrAsyncPromEntry *e = scr_async_prom_find(p);
@@ -1431,7 +1480,30 @@ static ScrAsyncPromScope scr_async_prom_scope_enter(ScrPromise *p) {
   scope.prev = scr_async_exec_enter(e->id, e->trigger);
   scope.id = e->id;
   scope.tracked = true;
+  scr_async_exec_promise_value = p;
   if (ops->before != NULL) ops->before(e->id);
+  return scope;
+}
+
+static ScrAsyncPromCapture scr_async_prom_scope_capture(const ScrPromise *p) {
+  ScrAsyncPromCapture captured = {0, 0, false};
+  if (scr_async_hook_ops == NULL) return captured;
+  ScrAsyncPromEntry *e = scr_async_prom_find(p);
+  if (e == NULL) return captured;
+  captured.id = e->id;
+  captured.trigger = e->trigger;
+  captured.tracked = true;
+  return captured;
+}
+
+static ScrAsyncPromScope scr_async_prom_scope_enter_captured(ScrAsyncPromCapture captured) {
+  ScrAsyncPromScope scope = {{0, 0, NULL, NULL}, 0, false};
+  const ScrAsyncHookOps *ops = scr_async_hook_ops;
+  if (ops == NULL || !captured.tracked) return scope;
+  scope.prev = scr_async_exec_enter(captured.id, captured.trigger);
+  scope.id = captured.id;
+  scope.tracked = true;
+  if (ops->before != NULL) ops->before(captured.id);
   return scope;
 }
 
@@ -2376,7 +2448,7 @@ double scr_timer_user_delay(double after, double kind) {
 void scr_set_timeout(ScrClosure *cb, double ms) {
   ms = scr_timer_coerce_ms(ms);
   ScrTimer t = {scr_now_ms() + ms, scr_timer_seq++, cb /* ownership moves in */, 0, 0, true, ms,
-                scr_async_track("Timeout", 7)};
+                scr_async_track("Timeout", 7, scr_async_kind_resource())};
   scr_timer_push(t);
 }
 
@@ -2456,7 +2528,7 @@ double scr_set_interval(ScrClosure *cb, double ms) {
   ms = scr_timer_coerce_ms(ms); /* Node's clamp-and-trunc, like setTimeout */
   unsigned long id = scr_interval_next_id++;
   ScrTimer t = {scr_now_ms() + ms, scr_timer_seq++, cb /* ownership moves in */, ms, id, true, ms,
-                scr_async_track("Timeout", 7)};
+                scr_async_track("Timeout", 7, scr_async_kind_resource())};
   scr_timer_push(t);
   return (double)id;
 }
@@ -2468,7 +2540,7 @@ double scr_set_timeout_handle(ScrClosure *cb, double ms) {
   ms = scr_timer_coerce_ms(ms);
   unsigned long id = scr_interval_next_id++;
   ScrTimer t = {scr_now_ms() + ms, scr_timer_seq++, cb /* ownership moves in */, 0, id, true, ms,
-                scr_async_track("Timeout", 7)};
+                scr_async_track("Timeout", 7, scr_async_kind_resource())};
   scr_timer_push(t);
   return (double)id;
 }
@@ -2638,7 +2710,7 @@ void scr_next_tick(ScrClosure *cb /*moves*/) {
   ScrNtick *t = scr_mem_calloc(sizeof *t);
   if (!t) scr_oom();
   t->cb = scr_als_bind(cb);
-  t->async_ids = scr_async_track("TickObject", 10);
+  t->async_ids = scr_async_track("TickObject", 10, scr_async_tick_resource(t->cb));
 #ifdef SCR_NODE_ISLANDS
   if (scr_loop_hosted != NULL) {
     scr_hosted_tick(t);
@@ -2873,7 +2945,7 @@ double scr_set_immediate(ScrClosure *cb) {
    * slots of their own (Node queues them before this one, and they run
    * first). Tracking also may grow the queue, so the capacity check must
    * follow it, not precede it. */
-  ScrAsyncIds *async_ids = scr_async_track("Immediate", 9);
+  ScrAsyncIds *async_ids = scr_async_track("Immediate", 9, scr_async_kind_resource());
   if (scr_nimmediates == scr_immediates_cap) {
     scr_immediates_cap = scr_immediates_cap ? scr_immediates_cap * 2 : 16;
     scr_immediates = realloc(scr_immediates, scr_immediates_cap * sizeof *scr_immediates);
@@ -3240,10 +3312,19 @@ static void scr_promise_all_settle(ScrAllState *st, ScrPromise *result, size_t i
   }
 }
 
-static inline void scr_promise_wake_one(ScrFiber *f) {
+static inline void scr_promise_wake_one(ScrPromise *p, ScrFiber *f) {
 #ifdef SCR_WORKERS
   f->waiting = NULL;
 #endif
+  scr_promise_release(f->wake_promise);
+  f->wake_promise = NULL;
+  f->wake_capture.id = 0;
+  f->wake_capture.trigger = 0;
+  f->wake_capture.tracked = false;
+  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
+    if (p->rc == SIZE_MAX) f->wake_capture = scr_async_prom_scope_capture(p);
+    else f->wake_promise = scr_promise_retain(p);
+  }
   scr_ready_push(f);
 }
 
@@ -3385,26 +3466,10 @@ static void scr_promise_settle_wake_cbs(ScrPromise *p) {
   for (size_t i = 0; i < ncbs; i++) {
     const struct ScrPromiseCbWaiter *cb = &cbs[i];
     if (cb->job_at == SCR_CB_SYNC) continue;
-    if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
-      for (; w < cb->job_at && w < p->nwaiters; w++) {
-        ScrAsyncPromScope async_scope = scr_async_prom_scope_enter(p);
-        scr_promise_wake_one(p->waiters[w]);
-        scr_async_prom_scope_leave(async_scope);
-      }
-    } else {
-      for (; w < cb->job_at && w < p->nwaiters; w++) scr_promise_wake_one(p->waiters[w]);
-    }
+    for (; w < cb->job_at && w < p->nwaiters; w++) scr_promise_wake_one(p, p->waiters[w]);
     scr_promise_cb_queue(cb, p);
   }
-  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
-    for (; w < p->nwaiters; w++) {
-      ScrAsyncPromScope async_scope = scr_async_prom_scope_enter(p);
-      scr_promise_wake_one(p->waiters[w]);
-      scr_async_prom_scope_leave(async_scope);
-    }
-  } else {
-    for (; w < p->nwaiters; w++) scr_promise_wake_one(p->waiters[w]);
-  }
+  for (; w < p->nwaiters; w++) scr_promise_wake_one(p, p->waiters[w]);
   p->nwaiters = 0;
   for (size_t i = 0; i < ncbs; i++) {
     if (cbs[i].job_at == SCR_CB_SYNC) scr_promise_cb_run(&cbs[i], p);
@@ -3424,15 +3489,7 @@ static void scr_promise_settle_wake(ScrPromise *p) {
   if (p->ncbs != 0) {
     scr_promise_settle_wake_cbs(p);
   } else {
-    if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
-      for (size_t i = 0; i < p->nwaiters; i++) {
-        ScrAsyncPromScope async_scope = scr_async_prom_scope_enter(p);
-        scr_promise_wake_one(p->waiters[i]);
-        scr_async_prom_scope_leave(async_scope);
-      }
-    } else {
-      for (size_t i = 0; i < p->nwaiters; i++) scr_promise_wake_one(p->waiters[i]);
-    }
+    for (size_t i = 0; i < p->nwaiters; i++) scr_promise_wake_one(p, p->waiters[i]);
     p->nwaiters = 0;
   }
   if (p->state == SCR_PROM_REJECTED) scr_track_rejection(p);
@@ -3874,6 +3931,7 @@ static void scr_fiber_destroy(ScrFiber *f) {
 #endif
 #endif
   scr_als_ctx_release(f->als);
+  scr_promise_release(f->wake_promise);
   if (f->region != NULL) atomic_load_explicit(&scr_region_fiber_hooks, memory_order_relaxed)->drop(f->region);
 #ifdef SCR_WASM_FIBER_STATE
   /* The fiber can never run again: release the trap entries it kept and the
@@ -4068,7 +4126,7 @@ typedef struct {
 
 /* Creates a stackless body's fiber and runs its eager prefix, which
  * returns at the first suspension or the end. A direct fiber's promise is
- * embedded and immortal (retains and releases skip it). */
+ * embedded (immortal) or, with a hook active, a tracked heap promise. */
 static ScrFiber *scr_spawn_stackless_fiber(void (*entry)(ScrFiber *, void *), void *argpack,
                                            bool direct) {
   ScrFiber *f;
@@ -4079,6 +4137,7 @@ static ScrFiber *scr_spawn_stackless_fiber(void (*entry)(ScrFiber *, void *), vo
     f->promise = &block->promise;
     f->promise->rc = SIZE_MAX;
     f->direct = true;
+    if (__builtin_expect(scr_async_hook_ops != NULL, 0)) f->promise = scr_promise_new();
   } else {
     f = scr_mem_calloc(sizeof *f);
     if (!f) scr_oom();
@@ -4341,6 +4400,8 @@ static void scr_await_park(ScrPromise *p) {
   /* Resumed by the loop: return_to must now point at the loop's context. */
 }
 
+static void scr_coro_hop_push(ScrFiber *self);
+
 #ifdef __wasi__
 /* The emitted coroutine suspends immediately after these preparation
  * calls. Settled promises still queue one ready turn; pending promises own
@@ -4350,11 +4411,11 @@ void scr_wasi_await_prepare(ScrFiber *self, ScrPromise *p) {
     scr_promise_add_waiter(p, self);
     scr_promise_reacted(p);
   } else {
-    scr_ready_push(self);
+    scr_coro_hop_push(self);
   }
 }
 
-void scr_wasi_await_hop_prepare(ScrFiber *self) { scr_ready_push(self); }
+void scr_wasi_await_hop_prepare(ScrFiber *self) { scr_coro_hop_push(self); }
 
 bool scr_wasi_module_await_prepare(ScrFiber *self, ScrPromise *p) {
   if (p->state != SCR_PROM_PENDING) return false;
@@ -4388,9 +4449,21 @@ void scr_gen_coro_finish(ScrFiber *self) {
  * one microtask turn on the READY queue, except where scr_await_yield
  * continues a fiber in place: resumed by the loop's drain with nothing
  * else queued, this body is the very next job either way. */
-static bool scr_coro_hop_needed(ScrFiber *self) {
-  if (self->return_to == &scr_loop_ctx && SCR_READY_IDLE()) return false;
+static void scr_coro_hop_push(ScrFiber *self) {
+  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
+    ScrPromise *hop = scr_promise_new();
+    scr_promise_fulfill_void(hop);
+    scr_promise_release(self->wake_promise);
+    self->wake_promise = hop;
+  }
   scr_ready_push(self);
+}
+
+static bool scr_coro_hop_needed(ScrFiber *self) {
+  if (self->return_to == &scr_loop_ctx && SCR_READY_IDLE() &&
+      !__builtin_expect(scr_async_hook_ops != NULL, 0))
+    return false;
+  scr_coro_hop_push(self);
   return true;
 }
 
@@ -4450,14 +4523,7 @@ static void scr_direct_finish(ScrFiber *self) {
   if (p->state == SCR_PROM_PENDING)
     scr_trap("scriptc: internal error: directly awaited body finished unsettled\n");
   self->done = true;
-  if (self->direct_awaiter != NULL) {
-    ScrAsyncPromScope async_scope;
-    bool async_tracked =
-        __builtin_expect(scr_async_hook_ops != NULL, 0) && self->promise != NULL;
-    if (async_tracked) async_scope = scr_async_prom_scope_enter(self->promise);
-    scr_promise_wake_one(self->direct_awaiter);
-    if (async_tracked) scr_async_prom_scope_leave(async_scope);
-  }
+  if (self->direct_awaiter != NULL) scr_promise_wake_one(p, self->direct_awaiter);
 }
 
 void scr_coro_async_finish(ScrFiber *self) {
@@ -4531,6 +4597,7 @@ static inline void scr_direct_destroy(ScrFiber *f) {
   /* Only a rejection reason is left: values moved out, and nothing waits
    * on or shares the promise. */
   if (f->promise->payload_kind != SCR_EXC_NONE) scr_promise_release_payload(f->promise);
+  scr_promise_release(f->promise);
   scr_fiber_destroy(f);
   scr_fibers_live--;
 }
@@ -4600,6 +4667,18 @@ static void scr_await_yield(void) {
    * resumed by its spawner (the eager prefix) must still hop: the spawner
    * has code to run first. */
   ScrCtx *to = scr_fiber_park_awaiters(self);
+  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
+    ScrPromise *hop = scr_promise_new();
+    scr_promise_add_waiter(hop, self);
+#ifdef SCR_WORKERS
+    self->waiting = hop;
+#endif
+    scr_promise_reacted(hop);
+    scr_promise_fulfill_void(hop);
+    scr_promise_release(hop);
+    scr_switch(&self->ctx, to, NULL);
+    return;
+  }
   if (to == &scr_loop_ctx && SCR_READY_IDLE()) return;
   scr_ready_push(self);
   scr_switch(&self->ctx, to, NULL);
@@ -6629,6 +6708,11 @@ void scr_loop_set_events(bool (*pending)(void), bool (*watching)(void),
 
 /* ── the event loop ───────────────────────────────────────────────────── */
 
+static void scr_fiber_wake_scope_leave(ScrPromise *wake, ScrAsyncPromScope scope) {
+  scr_async_prom_scope_leave(scope);
+  scr_promise_release(wake);
+}
+
 static void scr_resume_fiber(ScrFiber *f) {
   if (f->gen_job != NULL) {
     ScrGen *g = f->gen_job;
@@ -6662,6 +6746,16 @@ static void scr_resume_fiber(ScrFiber *f) {
    * fiber handle (a no-op after the first conversion). */
   (void)scr_win_self();
 #endif
+  ScrPromise *wake = f->wake_promise;
+  f->wake_promise = NULL;
+  ScrAsyncPromCapture capture = f->wake_capture;
+  f->wake_capture.id = 0;
+  f->wake_capture.trigger = 0;
+  f->wake_capture.tracked = false;
+  ScrAsyncPromScope async_scope = {{0, 0, NULL, NULL}, 0, false};
+  bool async_tracked = wake != NULL;
+  if (async_tracked) async_scope = scr_async_prom_scope_enter(wake);
+  else async_scope = scr_async_prom_scope_enter_captured(capture);
   f->return_to = &scr_loop_ctx;
   /* The body continues in the lifetime region it was spawned in. */
   const ScrRgnFiberHooks *regions = atomic_load_explicit(&scr_region_fiber_hooks, memory_order_relaxed);
@@ -6683,6 +6777,7 @@ static void scr_resume_fiber(ScrFiber *f) {
   scr_exc_swap_cell(NULL);
   scr_als_active = &scr_als_main_slot;
   if (regions != NULL) regions->suspend(region_before);
+  scr_fiber_wake_scope_leave(wake, async_scope);
 #else
   if (f->stackless) {
     /* A stackless async body continues on the loop's stack. */
@@ -6694,9 +6789,11 @@ static void scr_resume_fiber(ScrFiber *f) {
     scr_exc_swap_cell(NULL);
     scr_als_active = &scr_als_main_slot;
     if (regions != NULL) regions->suspend(region_before);
+    scr_fiber_wake_scope_leave(wake, async_scope);
   } else {
     scr_switch(&scr_loop_ctx, &f->ctx, f);
     if (regions != NULL) regions->suspend(region_before);
+    scr_fiber_wake_scope_leave(wake, async_scope);
     f = scr_loop_reap;
     if (f == NULL) return;
     scr_loop_reap = NULL;

@@ -12,6 +12,7 @@
  * (scr_dns_resolver_new) for both Resolver classes and reports what the call
  * returned, which getters ran and in what order, and the error it carried. */
 #include "scr_runtime.h"
+#include "scr_dyn_proxy_ops.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -344,6 +345,10 @@ int main(void) {
   /* main() emits this when the dns unit is linked; it registers the two
    * Resolver handle classes the constructor boxes its result in. */
   scr_dns_resolve_install();
+  /* main() also emits the proxy table's install when the program can create
+   * a proxy (scr_dyn_proxy_ops.h); the transparent proxy case below needs it
+   * as much as a compiled program does. */
+  scr_dyn_proxy_install();
   own_key_order_case(false);
   own_key_order_case(true);
   throwing_getter_case(false);

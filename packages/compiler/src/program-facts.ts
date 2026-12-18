@@ -135,7 +135,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
       "the mapping of the boxed interface types (`String`, `Number`, `Boolean`) to the checked-dynamic value",
     narrower: "a per-value wrapper tag; closed-world today",
     tracked: "designs/t262-primitive-wrappers",
-    lowererFields: ["createsWrappers"],
+    lowererFields: ["createsWrappers", "wrapperKinds"],
   },
   {
     name: "typed-web-streams",
@@ -176,6 +176,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     narrower: "the construction or brand-test site",
     tracked: null,
     lowererFields: ["compressionStreams"],
+  },
+  {
+    name: "dynamic-prototype-reflection",
+    file: `${SRC}/frontend/lowering/lowerer.ts`,
+    symbol: "reflectsDynamicPrototypes",
+    source: "types",
+    scope: "program",
+    setBy:
+      "a `.prototype` member access whose receiver's type is `any` or `unknown` in a program source",
+    gates:
+      "every materialized class prototype view: it holds the class's constructor, declared methods and accessors instead of only the methods the program was seen to access",
+    narrower:
+      "the class the dynamic constructor value denotes: the view materializes on the reflection, but lowering does not know which class a boxed constructor holds, so the switch is program-wide; a class-value tag carried to the reflection would narrow it to the classes it can reach",
+    tracked: null,
+    lowererFields: ["dynamicPrototypeReflectionCache"],
   },
   {
     name: "reads-node-object-value",
@@ -269,6 +284,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["socketEncodingReachable"],
   },
   {
+    name: "stdin-encoding-reachable",
+    file: `${SRC}/frontend/lowering/builtins/process.ts`,
+    symbol: "stdinEncodingReachable",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "a `setEncoding` call whose receiver resolves to process.stdin (spelled, imported, or a const alias)",
+    gates:
+      "the chunk type of every inline, unannotated process.stdin `data` listener: `Buffer | string` checked-dynamic instead of Buffer",
+    narrower: "the listener's own stream, which is always the one process.stdin",
+    tracked: null,
+    lowererFields: ["stdinEncodingReachable"],
+  },
+  {
     name: "unix-listen-reachable",
     file: `${SRC}/frontend/lowering/lower-server.ts`,
     symbol: "unixListenReachable",
@@ -348,6 +377,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: [],
   },
   {
+    name: "handle-deletes",
+    file: `${SRC}/frontend/lowering/handle-properties.ts`,
+    symbol: "programDeletesHandleProperties",
+    source: "types",
+    scope: "program",
+    setBy:
+      "a delete of a property of a handle, or of a checked-dynamic value that may hold one, and any use of Reflect.deleteProperty",
+    gates:
+      "%main installs the handle property table, so the delete hook answers a handle's delete (and a typed handle target is boxed for it) even when the program adds no own property, and every graph walker guard is on from that install",
+    narrower:
+      "the deleted value at run time: a checked-dynamic value can hold a handle, so every delete of one counts",
+    tracked: "designs/handle-expandos",
+    lowererFields: ["handleDeletes"],
+  },
+  {
     name: "fetch-handle-additions",
     file: `${SRC}/frontend/lowering/handle-properties.ts`,
     symbol: "functionsUseFetch",
@@ -403,6 +447,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
       "method calls and instanceof on instances of those classes test at run time whether the instance's prototype was replaced (after one global test), and take the checked-dynamic call or prototype walk when it was",
     narrower:
       "the instances that reach the call, by value flow; what is left is the run-time test on the instance",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
+    name: "instance-defined-accessors",
+    file: `${SRC}/frontend/lowering/class-method-mutations.ts`,
+    symbol: "collectClassMethodMutations",
+    source: "types",
+    scope: "program",
+    setBy:
+      "an Object.defineProperty, Object.defineProperties or Reflect.defineProperty call with a literal or literal-typed key naming an accessor of the receiver's class, or one whose receiver type or key bounds nothing (`any`, `unknown`, a type parameter, a plain `string`), which marks the name for every class",
+    gates:
+      "reads and writes of that accessor name on class instances consult the instance's own property first (a dyn.hasOwn read, and the property bag's own descriptor before the setter) instead of calling the class getter or setter directly, as Node's [[Get]] and [[Set]] do",
+    narrower:
+      "the receiver's class and the definition site's value flow; a definition through an untyped receiver or an unnameable key guards every class that declares an accessor",
     tracked: null,
     lowererFields: [],
   },
@@ -1015,6 +1074,11 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides("frontend/lowering/handle-properties.ts#childAdditions", 2, "child-additions"),
   decides("frontend/lowering/handle-properties.ts#handleAdditions", 1, "handle-additions"),
+  decides(
+    "frontend/lowering/handle-properties.ts#programDeletesHandleProperties",
+    1,
+    "handle-deletes",
+  ),
   decides("frontend/lowering/handle-properties.ts#fetchAdditions", 1, "fetch-member-additions"),
   scan(
     "frontend/lowering/handle-properties.ts#programHasJsSource",
@@ -1083,6 +1147,11 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "socket-encoding-reachable",
   ),
   decides("frontend/lowering/lower-server.ts#unixListenReachable", 2, "unix-listen-reachable"),
+  decides(
+    "frontend/lowering/builtins/process.ts#stdinEncodingReachable",
+    2,
+    "stdin-encoding-reachable",
+  ),
   scan(
     "frontend/lowering/lower-shared-modules.ts#sharedModulePlans",
     1,

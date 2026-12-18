@@ -40,7 +40,11 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // A computed global-object read names the host-absent unit and the
     // SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit.
     ...(options.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
+    ...(options.ints === true ? { ints: true } : {}),
     ...(options.recordSourceGet === true ? { recordSourceGet: true } : {}),
+    ...(options.tracebacks === true ? { tracebacks: true } : {}),
+    ...(options.floatDigits === true ? { floatDigits: true } : {}),
+    ...(options.processFeatures === true ? { processFeatures: true } : {}),
     ...(options.arrJoinStr === true ? { arrJoinStr: true } : {}),
     // A checked cast of a dynamic value adopts the object through
     // scr_decl_adopt.c, and an instanceof on one walks the prototype through
@@ -57,6 +61,13 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // the SCR_FN_MEMBER_PROPS builds of scr_json.c and scr_dyn_invoke.c, the
     // same pair the executable lane links.
     ...(options.fnMemberProps === true ? { fnMemberProps: true } : {}),
+    // A JavaScript source that converts a primitive with Object() builds the
+    // wrapper through scr_js_wrapper_to_object; leaving the gate off drops
+    // scr_js_wrapper.c from the archive and the embedder's link fails on it.
+    ...(options.primitiveWrapper === true ? { primitiveWrapper: true } : {}),
+    // A program that can create a proxy installs the descriptor and set table
+    // from its initializer, so the archive carries scr_dyn_proxy_ops.c.
+    ...(options.proxy === true ? { proxy: true } : {}),
     dc: false,
     dynAsync: false,
     events: false,
@@ -68,7 +79,11 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     utilPromisify: false,
     dynBuiltinClass: false,
     dynBuiltinStream: false,
-    parseArgs: false,
+    // util.isDeepStrictEqual and the other util entries the program calls
+    // live in scr_util.c and, with the symbol unit, scr_util_compare.c;
+    // leaving the gate off drops both from the archive and the embedder's
+    // link fails on scr_util_is_deep_strict_equal.
+    parseArgs: options.parseArgs ?? false,
     stream: false,
     net: false,
     http: false,

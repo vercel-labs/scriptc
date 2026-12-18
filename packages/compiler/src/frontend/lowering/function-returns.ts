@@ -29,7 +29,11 @@ import {
 } from "./call-signatures.js";
 import { PoisonError, dynFallbackType } from "./lowerer.js";
 import { functionCanReturnUndefined } from "../function-completion.js";
-import { jsBindingAppendsOnly, jsBindingHasOpenWrites } from "./lower-stmts.js";
+import {
+  jsBindingAppendsOnly,
+  jsBindingHasOpenWrites,
+  jsTypeAnnotationMemo,
+} from "./lower-stmts.js";
 import type { FnCtx } from "./function-context.js";
 import { constituentTypes } from "../ts7/checker.js";
 import { returnsGuessedOverloadValue } from "./overload-choice.js";
@@ -282,6 +286,165 @@ export function returnsOpenJsBinding(lowerer: Lowerer, decl: ts.SignatureDeclara
   if (ts.isArrowFunction(decl) && decl.body && !ts.isBlock(decl.body)) open = opens(decl.body);
   else scan(decl);
   return open;
+}
+
+/** The operators whose result is a BigInt when their operands convert to
+ * BigInts: the arithmetic five (not `+`, which tsc already types `any` over
+ * an `any` operand) and the bitwise five (not `>>>`, which has no BigInt
+ * form and always answers a Number), plain or compound. */
+const BIGINT_CAPABLE_BINARY = new Set([
+  ts.SyntaxKind.MinusToken,
+  ts.SyntaxKind.AsteriskToken,
+  ts.SyntaxKind.SlashToken,
+  ts.SyntaxKind.PercentToken,
+  ts.SyntaxKind.AsteriskAsteriskToken,
+  ts.SyntaxKind.AmpersandToken,
+  ts.SyntaxKind.BarToken,
+  ts.SyntaxKind.CaretToken,
+  ts.SyntaxKind.LessThanLessThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanToken,
+  ts.SyntaxKind.MinusEqualsToken,
+  ts.SyntaxKind.AsteriskEqualsToken,
+  ts.SyntaxKind.SlashEqualsToken,
+  ts.SyntaxKind.PercentEqualsToken,
+  ts.SyntaxKind.AsteriskAsteriskEqualsToken,
+  ts.SyntaxKind.AmpersandEqualsToken,
+  ts.SyntaxKind.BarEqualsToken,
+  ts.SyntaxKind.CaretEqualsToken,
+  ts.SyntaxKind.LessThanLessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanGreaterThanEqualsToken,
+]);
+
+/** Whether a JavaScript expression, past its parentheses, is itself a
+ * numeric operation tsc types as a Number although an operand is
+ * `any`/`unknown`, so the runtime operands can be BigInts and the operation
+ * answers a BigInt: `a - b`, `a & b`, `a -= b`, `-a`, `~a`, `++a`, `a--`,
+ * `o.v++`. */
+function numericAnyOperation(lowerer: Lowerer, value: ts.Expression): boolean {
+  const loose = (operand: ts.Expression): boolean =>
+    (lowerer.typeOf(operand).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  if (ts.isBinaryExpression(value))
+    return (
+      BIGINT_CAPABLE_BINARY.has(value.operatorToken.kind) &&
+      (loose(value.left) || loose(value.right))
+    );
+  if (ts.isPrefixUnaryExpression(value))
+    return (
+      (value.operator === ts.SyntaxKind.MinusToken ||
+        value.operator === ts.SyntaxKind.TildeToken ||
+        value.operator === ts.SyntaxKind.PlusPlusToken ||
+        value.operator === ts.SyntaxKind.MinusMinusToken) &&
+      loose(value.operand)
+    );
+  if (ts.isPostfixUnaryExpression(value)) return loose(value.operand);
+  return false;
+}
+
+/** The steps numericAnyValue has taken: each expression it looks at (a
+ * returned value or an alias binding's initializer) and each declarator
+ * whose `@type` comment it reads. A function costs about one step per
+ * return, binding and declarator when every chain is followed once; a regression
+ * test reads this count for functions of different sizes instead of timing
+ * them. */
+let numericAnySteps = 0;
+
+/** The steps numericAnyValue has taken since the last read. */
+export function takeNumericAnySteps(): number {
+  const count = numericAnySteps;
+  numericAnySteps = 0;
+  return count;
+}
+
+/** What numericAnyValue has learned while one function's returns are
+ * checked, so that each binding of an alias chain (`const r = a - b; const
+ * s = r; return s`) is resolved once however many returns and aliases reach
+ * it, and each declaration list's `@type` comments are read in one pass. */
+interface NumericAnyMemo {
+  readonly scope: ts.Node;
+  /** Per alias binding: its answer, or undefined while the walk that reached
+   * it is still following its chain (reaching it again is a cycle). */
+  readonly bindings: Map<ts.Node, boolean | undefined>;
+  /** hasJsTypeAnnotation, each declaration list read once. */
+  readonly annotated: (decl: ts.VariableDeclaration) => boolean;
+}
+
+/** The unannotated local declared inside the memo's scope that `name`
+ * resolves to and whose initializer an alias chain follows, or undefined. */
+function aliasBinding(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  memo: NumericAnyMemo,
+): ts.VariableDeclaration | undefined {
+  const binding = lowerer.resolveValueSymbol(name)?.valueDeclaration;
+  if (
+    binding === undefined ||
+    !ts.isVariableDeclaration(binding) ||
+    binding.type !== undefined ||
+    binding.initializer === undefined ||
+    ts.getSourceFileOfNode(binding) !== ts.getSourceFileOfNode(memo.scope) ||
+    binding.pos < memo.scope.pos ||
+    binding.end > memo.scope.end
+  )
+    return undefined;
+  return memo.annotated(binding) ? undefined : binding;
+}
+
+/** Whether a JavaScript expression is a numeric operation over an
+ * `any`/`unknown` operand (numericAnyOperation), through parentheses, or an
+ * unannotated local declared inside the memo's scope and initialized with
+ * one, directly or through other such locals (`const r = a - b; return r`).
+ * The walk is iterative and every binding it passes takes the chain's
+ * answer, so a chain is followed once per function. */
+function numericAnyValue(lowerer: Lowerer, value: ts.Expression, memo: NumericAnyMemo): boolean {
+  const chain: ts.Node[] = [];
+  let answer = false;
+  for (;;) {
+    numericAnySteps++;
+    while (ts.isParenthesizedExpression(value)) value = value.expression;
+    if (!ts.isIdentifier(value)) {
+      answer = numericAnyOperation(lowerer, value);
+      break;
+    }
+    const binding = aliasBinding(lowerer, value, memo);
+    if (binding === undefined) break;
+    if (memo.bindings.has(binding)) {
+      // Known, or a cycle back into this walk (which answers false).
+      answer = memo.bindings.get(binding) ?? false;
+      break;
+    }
+    memo.bindings.set(binding, undefined);
+    chain.push(binding);
+    value = binding.initializer!;
+  }
+  for (const binding of chain) memo.bindings.set(binding, answer);
+  return answer;
+}
+
+/** Whether a JavaScript function returns a numeric operation over an
+ * `any`/`unknown` operand (numericAnyValue), which tsc types as a Number
+ * although BigInt operands answer a BigInt. Answered once per function. */
+function returnsNumericAnyValue(lowerer: Lowerer, decl: ts.SignatureDeclaration): boolean {
+  const cached = lowerer.numericAnyReturns.get(decl);
+  if (cached !== undefined) return cached;
+  const memo: NumericAnyMemo = {
+    scope: decl,
+    bindings: new Map(),
+    annotated: jsTypeAnnotationMemo((declarators) => (numericAnySteps += declarators)),
+  };
+  let found = false;
+  const check = (node: ts.Node): void => {
+    if (found || (node !== decl && ts.isFunctionLike(node))) return;
+    const value = ts.isReturnStatement(node)
+      ? node.expression
+      : node === decl && ts.isArrowFunction(decl) && !ts.isBlock(decl.body)
+        ? decl.body
+        : undefined;
+    if (value && numericAnyValue(lowerer, value, memo)) found = true;
+    ts.forEachChild(node, check);
+  };
+  check(decl);
+  lowerer.numericAnyReturns.set(decl, found);
+  return found;
 }
 
 /** `type` when it is the ambient Promise, or its one Promise arm when it is
@@ -587,35 +750,7 @@ function declaredReturnTypeInner(
     !hasExplicitJsDocReturn(decl) &&
     mappedReturn?.kind === "f64"
   ) {
-    let numericAnyReturn = false;
-    const numeric = new Set([
-      ts.SyntaxKind.MinusToken,
-      ts.SyntaxKind.AsteriskToken,
-      ts.SyntaxKind.SlashToken,
-      ts.SyntaxKind.PercentToken,
-      ts.SyntaxKind.AsteriskAsteriskToken,
-    ]);
-    const check = (node: ts.Node): void => {
-      if (node !== decl && ts.isFunctionLike(node)) return;
-      const value = ts.isReturnStatement(node)
-        ? node.expression
-        : node === decl && ts.isArrowFunction(decl) && !ts.isBlock(decl.body)
-          ? decl.body
-          : undefined;
-      if (
-        value &&
-        ts.isBinaryExpression(value) &&
-        numeric.has(value.operatorToken.kind) &&
-        [value.left, value.right].some(
-          (operand) =>
-            (lowerer.typeOf(operand).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0,
-        )
-      )
-        numericAnyReturn = true;
-      ts.forEachChild(node, check);
-    };
-    check(decl);
-    if (numericAnyReturn) return DYN;
+    if (returnsNumericAnyValue(lowerer, decl)) return DYN;
   }
   if (
     isJsSourceFile(ts.getSourceFileOfNode(decl)) &&

@@ -1744,7 +1744,10 @@ extern SCR_TL ScrDyn *(*scr_dyn_builtin_static_fn)(const ScrDyn *fn, const char 
 /* Installs the program's static-member lookup, a dyn function of the
  * constructor value and the key answering the member's value or null, and
  * for the key "" the name of a constructor the runtime does not intern
- * (borrowed); the first installation stands. */
+ * (borrowed); the first installation stands. The answer for the key "" must
+ * depend only on the function's closure identity root and stay the same
+ * until the statics state is reset at exit: scr_builtin_values.c keeps it
+ * per immortal root (scr_bv_owner_cache). */
 void scr_builtin_statics_install(ScrDyn *lookup);
 /* Installed with scr_dyn_builtin_static_fn: called with a function value
  * and its property table (borrowed) whenever the table is read for a

@@ -368,12 +368,19 @@ export function collectClassMethodMutations(
     for (let round = 0; round <= writesOf.size; round++) {
       let changed = false;
       for (const [leaf, writes] of writesOf) {
-        const fresh = writes.every((write) => {
-          if (!write.plain) return false;
-          if (freshAllocation(write.value)) return true;
-          const source = slotChainOf(write.value);
-          return source !== null && verdict.get(source[source.length - 1]!) === true;
-        });
+        // A parameter is never proved fresh, at any round: its FIRST value is
+        // the caller's argument, which the census never saw, so one fresh
+        // assignment in the body says nothing about it. The seed below is not
+        // enough on its own — the fixed point would upgrade it again from its
+        // writes alone.
+        const fresh =
+          !isParameter(leaf) &&
+          writes.every((write) => {
+            if (!write.plain) return false;
+            if (freshAllocation(write.value)) return true;
+            const source = slotChainOf(write.value);
+            return source !== null && verdict.get(source[source.length - 1]!) === true;
+          });
         if (fresh !== verdict.get(leaf)) {
           verdict.set(leaf, fresh);
           changed = true;

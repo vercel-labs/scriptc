@@ -742,6 +742,7 @@ export function prepareNativeExecutable(
       ? []
       : emitLlvmModuleParts(prepared.mod, {
           targetTriple: toolchain.target.llvmTriple,
+          dataLayout: toolchain.target.dataLayout,
           pointerBits: toolchain.target.pointerBits,
           profileGuided: options.profileUse !== undefined,
           wasi: toolchain.target.platform === "wasi",
@@ -765,6 +766,9 @@ export function prepareNativeExecutable(
           ...(options.exceptions === "rare" ? { rareExceptions: true } : {}),
           ...targetCpuField(options.targetCpu),
           ...(options.cpuDispatch === true && outputKind === "exe" ? { cpuDispatch: true } : {}),
+          ...(toolchain.target.platform === "wasi" && options.wasmSimd === false
+            ? { wasmSimd: false }
+            : {}),
           ...(carriesDebugSources(options.optimization, options.strip)
             ? {
                 debugSources: prepared.sourceTexts,
@@ -913,8 +917,12 @@ export function prepareNativeLibrary(
   if (!prepared.ok) return prepared;
   const llvm = emitLlvmModuleParts(prepared.mod, {
     targetTriple: toolchain.target.llvmTriple,
+    dataLayout: toolchain.target.dataLayout,
     pointerBits: toolchain.target.pointerBits,
     wasi: toolchain.target.platform === "wasi",
+    ...(toolchain.target.platform === "wasi" && options.wasmSimd === false
+      ? { wasmSimd: false }
+      : {}),
     objectAudit: options.sanitize === true,
     sanitizeAttributes: options.sanitize === true,
     timing,

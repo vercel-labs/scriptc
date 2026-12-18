@@ -1,8 +1,3 @@
-// node:querystring's sep and eq arguments as values: stringify appends each
-// one with `+=`, so an object converts at every separator it joins and a
-// symbol throws the concatenation's TypeError, while parse converts them once
-// with String(value) after the empty-query check. The function-valued encode
-// and decode options run in those same loops.
 import qs from "node:querystring";
 
 function attempt(label, fn) {

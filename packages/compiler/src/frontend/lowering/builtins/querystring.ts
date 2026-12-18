@@ -115,27 +115,39 @@ export function lowerQuerystringParseCall(
       "the `{ [key: string]: string | string[] }` shape is the supported result",
     );
   const result = lowerer.mapTypeOf(lowerer.typeOf(call));
-  if (result?.kind !== "record") fence();
-  const dictShape = lowerer.shapes.get(result.shapeId);
-  if (!dictShape || dictShape.tuple || dictShape.fields.length > 0 || !dictShape.indexValue)
+  /* The dictionary maps to the checked-dynamic object (one live object the
+   * program can alias and edit); the runtime then builds that object. A
+   * record mapping still takes the map-filling parse. */
+  const dynResult = result?.kind === "dyn";
+  if (!dynResult && result?.kind !== "record") fence();
+  const dictShape = dynResult ? null : lowerer.shapes.get((result as { shapeId: string }).shapeId);
+  if (
+    !dynResult &&
+    (!dictShape || dictShape.tuple || dictShape.fields.length > 0 || !dictShape.indexValue)
+  )
     fence();
-  const iv = dictShape.indexValue;
-  if (iv.kind !== "union") fence();
-  const ivDef = lowerer.unions.get(iv.unionId);
-  if (!ivDef) fence();
-  let sawStr = false;
-  let sawArr = false;
-  for (const arm of ivDef.arms) {
-    if (arm.kind === "string") sawStr = true;
-    else if (arm.kind === "array" && arm.elem.kind === "string") sawArr = true;
-    // undefined rides @types/node's Dict; the f64 arm is the
-    // header-family canonicalization (type-mapper.ts interns every
-    // `string | string[]`-slotted dictionary as the one canonical
-    // header shape, whose slot adds number type-level only — parse
-    // never stores one).
-    else if (arm.kind !== "undefinedT" && arm.kind !== "f64") fence();
+  let sawStr = dynResult;
+  let sawArr = dynResult;
+  /* The record path reads the dictionary's value slot: it must be
+   * `string | string[]` (plus the arms above). The dynamic result is the
+   * runtime's own object and has no shape to read. */
+  if (!dynResult) {
+    const iv = dictShape!.indexValue;
+    if (iv === undefined || iv.kind !== "union") fence();
+    const ivDef = lowerer.unions.get(iv.unionId);
+    if (!ivDef) fence();
+    for (const arm of ivDef.arms) {
+      if (arm.kind === "string") sawStr = true;
+      else if (arm.kind === "array" && arm.elem.kind === "string") sawArr = true;
+      // undefined rides @types/node's Dict; the f64 arm is the
+      // header-family canonicalization (type-mapper.ts interns every
+      // `string | string[]`-slotted dictionary as the one canonical
+      // header shape, whose slot adds number type-level only — parse
+      // never stores one).
+      else if (arm.kind !== "undefinedT" && arm.kind !== "f64") fence();
+    }
+    if (!sawStr || !sawArr) fence();
   }
-  if (!sawStr || !sawArr) fence();
   // Node's parse answers an empty object for a query that is not a string,
   // an omitted one included.
   const argument = call.arguments.nodes[0];
@@ -213,6 +225,12 @@ export function lowerQuerystringParseCall(
         );
       }
     }
+  }
+  if (dynResult) {
+    const fn = `qs.parseDyn${sepEq.live ? "Live" : ""}${decoder ? "Custom" : ""}` as const;
+    const args: IrExpr[] = [str, sepEq.sep, sepEq.eq, maxKeys];
+    if (decoder) args.push(decoder);
+    return { kind: "libCall", fn, args, type: DYN, loc };
   }
   const fn = `qs.parse${sepEq.live ? "Live" : ""}${decoder ? "Custom" : ""}` as const;
   const args: IrExpr[] = [str, sepEq.sep, sepEq.eq, maxKeys];

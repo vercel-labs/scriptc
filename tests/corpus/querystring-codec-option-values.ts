@@ -1,7 +1,3 @@
-// node:querystring's function-valued codec options over typed values: the
-// encoder runs once per key and once per value in Node's own order and its
-// throw stops stringify, and a decoder that throws falls back to the lenient
-// unescape. A live separator hook reads the record as the loop reaches it.
 import * as qs from "node:querystring";
 
 function attempt(label: string, fn: () => unknown): void {

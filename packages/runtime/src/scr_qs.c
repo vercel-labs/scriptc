@@ -528,9 +528,7 @@ static QsSepPair qs_live_pair(const ScrDyn *sep, const ScrDyn *eq) {
                      .eq = {.live = eq, .dflt = "=", .dflt_len = 1}};
 }
 
-/* JS `'' + value`: the conversion `fields += sep` runs, its symbol TypeError
- * and any object hook's throw propagating. +1, or NULL with the exception
- * pending. */
+/* JS `'' + value` (Node's `fields += sep`), +1, or NULL with its throw pending. */
 static ScrStr *qs_concat_text(const ScrDyn *value) {
   ScrStr *empty = scr_str_empty_value();
   ScrDyn *base = scr_dyn_new_str(empty);
@@ -822,22 +820,56 @@ void scr_qs_parse_into_live_custom(ScrMap *out, const ScrStr *qs, const ScrDyn *
   qs_parse(&sink, qs, &args, max_keys);
 }
 
-ScrDyn *scr_qs_parse_dyn(const ScrStr *qs) {
-  QsSink sink = {.obj = scr_dyn_new_obj_null_proto()};
-  const QsSepPair args = qs_fixed_pair(NULL, NULL);
-  qs_parse(&sink, qs, &args, 1000);
+/* The parsed dictionary as the checked-dynamic object the mapping keeps for
+ * a query dictionary: the same parse rules as scr_qs_parse_into, one object
+ * the program can alias, delete from and grow in place. */
+static ScrDyn *qs_dyn_build(QsSink *sink) {
   /* Rebuild in JS own-key order (array-index keys ascending first), the
    * order Node's object holds them in. */
-  ScrDyn *keys = scr_dyn_obj_keys(sink.obj);
+  ScrDyn *keys = scr_dyn_obj_keys(sink->obj);
   ScrDyn *out = scr_dyn_new_obj_null_proto();
   for (size_t i = 0; i < keys->v.arr.len; i++) {
     const ScrStr *k = keys->v.arr.items[i]->v.str;
-    ScrDyn *v = scr_dyn_obj_get(sink.obj, k->data, k->len);
+    ScrDyn *v = scr_dyn_obj_get(sink->obj, k->data, k->len);
     scr_dyn_obj_set(out, k->data, k->len, scr_dyn_retain(v));
   }
   scr_dyn_release(keys);
-  scr_dyn_release(sink.obj);
+  scr_dyn_release(sink->obj);
   return out;
+}
+
+ScrDyn *scr_qs_parse_dyn(const ScrStr *qs, const ScrStr *sep, const ScrStr *eq,
+                         double max_keys) {
+  QsSink sink = {.obj = scr_dyn_new_obj_null_proto()};
+  const QsSepPair args = qs_fixed_pair(sep, eq);
+  qs_parse(&sink, qs, &args, max_keys);
+  return qs_dyn_build(&sink);
+}
+
+ScrDyn *scr_qs_parse_dyn_custom(const ScrStr *qs, const ScrStr *sep, const ScrStr *eq,
+                                double max_keys, const ScrDyn *decoder) {
+  QsSink sink = {.obj = scr_dyn_new_obj_null_proto(),
+                 .decoder = decoder->kind == SCR_DYN_FUNC ? decoder : NULL};
+  const QsSepPair args = qs_fixed_pair(sep, eq);
+  qs_parse(&sink, qs, &args, max_keys);
+  return qs_dyn_build(&sink);
+}
+
+ScrDyn *scr_qs_parse_dyn_live(const ScrStr *qs, const ScrDyn *sep, const ScrDyn *eq,
+                              double max_keys) {
+  QsSink sink = {.obj = scr_dyn_new_obj_null_proto()};
+  const QsSepPair args = qs_live_pair(sep, eq);
+  qs_parse(&sink, qs, &args, max_keys);
+  return qs_dyn_build(&sink);
+}
+
+ScrDyn *scr_qs_parse_dyn_live_custom(const ScrStr *qs, const ScrDyn *sep, const ScrDyn *eq,
+                                     double max_keys, const ScrDyn *decoder) {
+  QsSink sink = {.obj = scr_dyn_new_obj_null_proto(),
+                 .decoder = decoder->kind == SCR_DYN_FUNC ? decoder : NULL};
+  const QsSepPair args = qs_live_pair(sep, eq);
+  qs_parse(&sink, qs, &args, max_keys);
+  return qs_dyn_build(&sink);
 }
 
 /* ── stringify ───────────────────────────────────────────────────────── */
@@ -1005,8 +1037,6 @@ static ScrStr *qs_stringify_run(const ScrDyn *obj, const QsSepPair *args) {
           ScrDyn *item = member_view ? qs_element(v, j) : scr_dyn_arr_at(v, (double)j);
           qs_stringify_value(&fields, item);
           scr_dyn_release(item);
-          /* A lone surrogate in an element raises URIError: Node stops
-           * before reading the next element. */
           if (scr_exc_pending()) {
             failed = true;
             goto key_done;
@@ -1248,3 +1278,4 @@ ScrStr *scr_qs_stringify_live_custom(const ScrDyn *obj, const ScrDyn *sep, const
   const QsSepPair args = qs_live_pair(sep, eq);
   return qs_stringify_custom_run(obj, &args, encoder);
 }
+

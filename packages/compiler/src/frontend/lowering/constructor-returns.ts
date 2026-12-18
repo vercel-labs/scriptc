@@ -272,22 +272,27 @@ function layoutCompatibleReturn(lowerer: Lowerer, info: ClassInfo, mapped: IrTyp
   if (info.base === null || !addsNoRepresentation(info)) return false;
   const mappedInfo = lowerer.classes.get(mapped.className) ?? null;
   if (mappedInfo === null) return false;
-  // An ancestor's instance reads through the wrapper's type exactly: every
-  // member the wrapper inherits is that ancestor's own, so a static dispatch
-  // reaches the implementation Node reaches.
-  const ancestor = ((): boolean => {
-    for (let c: ClassInfo | null = info.base; c !== null; c = c.base) {
-      if (c.def.name === mappedInfo.def.name) return true;
+  // An ancestor's instance reads through the wrapper's type exactly when no
+  // class BETWEEN them adds a runtime representation: an intermediate class
+  // with optional fields owns native slots the ancestor's allocation does not
+  // have, so a typed read or write through the wrapper would run past the
+  // object. Every class on the way up must add no representation; the
+  // returned ancestor itself may (its members are what the wrapper inherits).
+  let ancestor = false;
+  for (let c: ClassInfo | null = info.base; c !== null; c = c.base) {
+    if (c.def.name === mappedInfo.def.name) {
+      ancestor = true;
+      break;
     }
-    return false;
-  })();
+    if (!addsNoRepresentation(c)) return false;
+  }
   if (ancestor) return true;
-  // A sibling or a descendant that declares members of its own overrides
-  // dispatch the wrapper's static type resolves statically: devirtualization
-  // only walks the static class's descendants, so that class's own method
-  // (its authorization check, say) would be skipped entirely. Refuse the
-  // return instead of answering it through the wrapper's type.
-  if (mappedInfo.methods.size > 0 || (mappedInfo.genericMethods?.size ?? 0) > 0) return false;
+  // A sibling or a descendant that declares ANY representation of its own --
+  // fields, methods, accessors (which land in `methods`), generic methods or
+  // a refused member -- can shadow what the wrapper's static type resolves, so
+  // dispatch would skip it (an authorization check, say). Refuse the return
+  // instead of answering it through the wrapper's type.
+  if (!addsNoRepresentation(mappedInfo)) return false;
   for (let c: ClassInfo | null = mappedInfo; c !== null; c = c.base) {
     if (c.def.name === info.base.def.name) return true;
   }

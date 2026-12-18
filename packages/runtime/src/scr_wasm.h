@@ -29,9 +29,12 @@ ScrDyn *scr_wasm_module_custom_sections(ScrDyn *module, ScrDyn *name);
 ScrDyn *scr_wasm_value_of(ScrDyn *value);
 #ifdef SCR_WASM_JSPI
 /* new WebAssembly.Suspending(fn) and WebAssembly.promising(export), in the
- * stack-switching build of the unit. */
-ScrDyn *scr_wasm_suspending_new(ScrDyn *fn);
+ * stack-switching build of the unit. `reader` is the program's class-thenable
+ * reader (or undefined when no program class defines `then`). */
+ScrDyn *scr_wasm_suspending_new(ScrDyn *fn, ScrDyn *reader);
 ScrDyn *scr_wasm_promising(ScrDyn *fn);
+/* new WebAssembly.promising(fn): Node's "not a constructor" TypeError. */
+ScrDyn *scr_wasm_not_constructor(ScrDyn *arg);
 #endif
 
 #endif /* SCR_WASM_H */

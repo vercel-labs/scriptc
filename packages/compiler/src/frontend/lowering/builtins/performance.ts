@@ -40,6 +40,7 @@ import { nullishBranches } from "../lower-exprs.js";
 import { nullishReadTypeError } from "../primitive-throws.js";
 import { lowerOptionalArgument } from "../optional-arguments.js";
 import { checkedIterableSpread } from "../checked-iterable-spread.js";
+import { noteEventListeners } from "../lower-event-target.js";
 
 /** True for any spelling of node:perf_hooks' `performance` object — the
  * named import binding, a namespace/default-import member, the require
@@ -380,14 +381,65 @@ export function lowerPerfHooksCall(
       loc,
     };
   }
+  if (
+    access.name.text === "addEventListener" &&
+    isPerfHooksPerformanceExpr(lowerer, access.expression)
+  ) {
+    noteEventListeners(lowerer, loc);
+    return {
+      kind: "libCall",
+      fn: "perf.addListener",
+      args: [lowerPerfArguments(lowerer, expr, loc)],
+      type: VOID,
+      loc,
+    };
+  }
   if (isPerfHooksPerformanceExpr(lowerer, access.expression)) {
     lowerer.noLowering(
       `perf_hooks performance.${access.name.text}`,
       expr,
-      "performance.now() (and its .bind(performance) function value), nodeTiming, timeOrigin, toJSON, mark, measure, the getEntries family, clearMarks, clearMeasures, eventLoopUtilization and markResourceTiming are the lowered surface",
+      "performance.now() (and its .bind(performance) function value), nodeTiming, timeOrigin, toJSON, mark, measure, the getEntries family, clearMarks, clearMeasures, eventLoopUtilization, markResourceTiming and addEventListener are the lowered surface",
     );
   }
   return null;
+}
+
+/** `performance.onresourcetimingbufferfull = value`: the runtime keeps the
+ * value as Node's event handler attribute, and the assignment yields it. */
+export function lowerPerfHandlerWrite(
+  lowerer: Lowerer,
+  target: ts.PropertyAccessExpression,
+  value: ts.Expression,
+): IrExpr | null {
+  if (target.questionDotToken) return null;
+  if (target.name.text !== "onresourcetimingbufferfull") return null;
+  if (!isPerfHooksPerformanceExpr(lowerer, target.expression)) return null;
+  const loc = locOf(target);
+  const assigned = lowerer.lowerExpr(value);
+  const unit = isUnitType(assigned.type) || assigned.type.kind === "void";
+  const assignedValue = unit ? lowerer.coerceToExpected(assigned, DYN) : assigned;
+  const local = lowerer.declareHiddenLocal("%perfHandler", assignedValue.type);
+  const ref = (): IrExpr => varRef(local.id, assignedValue.type, loc);
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: local.id, init: assignedValue, loc },
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "perf.onHandlerSet",
+          args: [lowerer.coerceToExpected(ref(), DYN)],
+          type: VOID,
+          loc,
+        },
+        loc,
+      },
+    ],
+    result: ref(),
+    type: assignedValue.type,
+    loc,
+  };
 }
 
 /** The memoized () => number lifted wrapper behind

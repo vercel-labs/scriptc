@@ -78,6 +78,14 @@ try {
   console.log("viaJs:", error.name, error.message, e instanceof WebAssembly.SuspendError);
 }
 
+// WebAssembly.promising as a value: the namespace holds one function, and
+// calling it through the stored value promises an export too.
+const promising = WebAssembly.promising;
+const againRun = promising(instance.exports.run as WasmCall) as (
+  value: number,
+) => Promise<number>;
+console.log("value", await againRun(2), WebAssembly.promising === promising);
+
 // Each promising call is a fresh function named after its export, with the
 // export's parameter count.
 const again = WebAssembly.promising(instance.exports.run as WasmCall) as WasmCall;
@@ -223,6 +231,14 @@ try {
 } catch (e) {
   const error = e as Error;
   console.log("promising a function:", error.name, error.message);
+}
+try {
+  new (WebAssembly.promising as unknown as new (fn: Function) => unknown)(
+    instance.exports.run as WasmCall,
+  );
+} catch (e) {
+  const error = e as Error;
+  console.log("new promising:", error.name, error.message);
 }
 try {
   (WebAssembly.promising as () => unknown)();

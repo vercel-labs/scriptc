@@ -475,7 +475,11 @@ static void scr_promise_trace(void *o, ScrTraceVisit visit, void *ctx) {
     visit(p->payload, ctx);
   }
   for (size_t i = 0; i < p->ncbs; i++) {
-    if (p->cbs[i].dst) visit(p->cbs[i].dst, ctx);
+    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
+      if (p->cbs[i].reaction->traced) visit(p->cbs[i].ctx, ctx);
+    } else {
+      visit(p->cbs[i].dst, ctx);
+    }
     if (p->cbs[i].traced) visit(p->cbs[i].traced, ctx);
   }
 }
@@ -502,8 +506,9 @@ static void scr_promise_gcfree(void *o) {
    * is reachable only through them) — release like the untraced payload
    * above; the cb destinations stay untouched (trace visits them). */
   for (size_t i = 0; i < p->ncbs; i++) {
-    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) scr_promise_reaction_free_ctx(&p->cbs[i]);
-    else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
+    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
+      if (!p->cbs[i].reaction->traced) scr_promise_reaction_free_ctx(&p->cbs[i]);
+    } else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
   }
   scr_promise_free_side(p);
   if (p->cbs) free(p->cbs);
@@ -2283,14 +2288,25 @@ static SCR_TL bool scr_timer_warned_negative = false;
 static SCR_TL bool scr_timer_warned_nan = false;
 SCR_TL int scr_timer_mocked_apis = 0;
 
-static void scr_timer_warn_tick(ScrClosure *self) {
+/* process.emitWarning's string form on the next tick: the 'warning'
+ * listeners see it through the process-warning hook when that unit is
+ * linked, and the default report prints it otherwise. Shared with units
+ * that warn but need not link the dyn unit (the events unit's
+ * experimental-feature warnings). */
+static void scr_warning_string_tick(ScrClosure *self) {
   ScrStr *name = (ScrStr *)scr_box_get_ref(self->caps[0]);
   ScrStr *message = (ScrStr *)scr_box_get_ref(self->caps[1]);
+  /* Node's queued doEmitWarning emits the 'warning' event, so a
+   * process.emitWarning replacement installed after the warning was queued
+   * does not see it: the delivery below skips the replacement. */
+  scr_warning_queued_delivery = true;
   if (scr_warning_emit_hook) {
     char type[32];
     snprintf(type, sizeof type, "%.*s", (int)name->len, name->data);
     scr_warning_emit_hook(type, NULL, message);
-  } else {
+  } else if (!scr_env_no_warnings()) {
+    /* NODE_NO_WARNINGS=1 leaves out the default report, while the
+     * 'warning' listeners still run (Node's onWarning rule). */
     scr_stdout_settle();
     fflush(stdout);
     fprintf(stderr, "(node:%ld) %.*s: %.*s\n", (long)scr_process_pid(), (int)name->len, name->data,
@@ -2300,8 +2316,29 @@ static void scr_timer_warn_tick(ScrClosure *self) {
       fputs("(Use `node --trace-warnings ...` to show where the warning was created)\n", stderr);
     }
   }
+  scr_warning_queued_delivery = false;
   scr_str_release(name);
   scr_str_release(message);
+}
+
+/* Queues one process.emitWarning(message, { type }); `message` moves in. */
+/* Set by the warning-replacement unit (scr_async_dyn.c) when the program
+ * replaced process.emitWarning: a runtime warning then calls the program's
+ * own function synchronously, as Node's internals do, so a throw reaches the
+ * caller; the default emission stays on the next tick. */
+bool (*scr_warning_emit_sync_hook)(const char *type, ScrStr *message) = NULL;
+
+void scr_warning_emit_string_next_tick(const char *type, ScrStr *message) {
+  if (scr_warning_emit_sync_hook != NULL && scr_warning_emit_sync_hook(type, message)) {
+    scr_str_release(message);
+    return;
+  }
+  ScrClosure *tick = scr_closure_new((void *)&scr_warning_string_tick, 2);
+  tick->caps[0] = scr_box_new(SCR_BOX_STR);
+  scr_box_set_ref(tick->caps[0], scr_str_new(type, strlen(type)));
+  tick->caps[1] = scr_box_new(SCR_BOX_STR);
+  scr_box_set_ref(tick->caps[1], message);
+  scr_next_tick(tick);
 }
 
 double scr_timer_user_delay(double after, double kind) {
@@ -2332,12 +2369,7 @@ double scr_timer_user_delay(double after, double kind) {
   ScrStr *message = scr_str_concat(number, suffix);
   scr_str_release(number);
   scr_str_release(suffix);
-  ScrClosure *tick = scr_closure_new((void *)&scr_timer_warn_tick, 2);
-  tick->caps[0] = scr_box_new(SCR_BOX_STR);
-  scr_box_set_ref(tick->caps[0], scr_str_new(type, strlen(type)));
-  tick->caps[1] = scr_box_new(SCR_BOX_STR);
-  scr_box_set_ref(tick->caps[1], message);
-  scr_next_tick(tick);
+  scr_warning_emit_string_next_tick(type, message);
   return after;
 }
 
@@ -3664,6 +3696,15 @@ int scr_promise_payload_kind(const ScrPromise *p) { return (int)p->payload_kind;
 bool scr_promise_is_rejected(const ScrPromise *p) { return p->state == SCR_PROM_REJECTED; }
 bool scr_promise_is_pending(const ScrPromise *p) { return p->state == SCR_PROM_PENDING; }
 bool scr_promise_payload_is_dyn(const ScrPromise *p) { return p->retain_fn == scr_dyn_retain_v; }
+
+/* Weak fallback for the gated dyn-promise unit (scr_async_dyn.c): always-linked
+ * callers such as fs.cp's promise filter resolve with a checked-dynamic value,
+ * and the unit's strong definition takes over whenever a program links it. */
+__attribute__((weak)) void scr_dyn_promise_resolve_with(ScrPromise *target, ScrDyn *value) {
+  scr_promise_fulfill_ref(target, scr_dyn_retain(value), scr_dyn_retain_v, scr_dyn_release_v,
+                          scr_dyn_trace_v);
+}
+
 double scr_promise_payload_num(const ScrPromise *p) { return p->f64; }
 bool scr_promise_payload_flag(const ScrPromise *p) { return p->b; }
 bool scr_promise_await_settled(ScrPromise *p) { return scr_await_settled(p); }
@@ -9411,6 +9452,7 @@ void scr_gen_release(ScrGen *g) {
   }
 #endif
   scr_dyn_release(g->receiver);
+  scr_dyn_release(g->delegate_result);
   scr_gen_slot_reset(&g->out);
   scr_gen_slot_reset(&g->in);
   scr_gen_slot_reset(&g->ret);
@@ -9452,6 +9494,46 @@ ScrGen *scr_gen_of_fiber(ScrFiber *f) { return f->gen; }
 ScrDyn *scr_gen_receiver(void) {
   ScrDyn *receiver = scr_current && scr_current->gen ? scr_current->gen->receiver : NULL;
   return scr_dyn_retain(receiver != NULL ? receiver : scr_dyn_undefined());
+}
+
+/* The generator whose body is running on this stack, or NULL outside one. */
+static ScrGen *scr_gen_running(void) { return scr_current != NULL ? scr_current->gen : NULL; }
+
+/* A `yield*` body parks the delegate's own IteratorResult object just before
+ * the suspension that answers with it: the consumer's next(v), return(v) or
+ * throw(e) answers with THAT object (15.5.5), so its identity and any extra
+ * properties survive as they do in Node. The body keeps its own reference to
+ * the step, hence the retain in. */
+void scr_gen_park_delegate_result(ScrDyn *v) {
+  ScrGen *g = scr_gen_running();
+  if (g == NULL || v == NULL) return;
+  scr_dyn_release(g->delegate_result);
+  g->delegate_result = scr_dyn_retain(v);
+}
+
+ScrDyn *scr_gen_take_delegate_result(ScrGen *g) {
+  ScrDyn *v = g->delegate_result;
+  g->delegate_result = NULL;
+  return v;
+}
+
+ScrDyn *scr_gen_delegate_result_or(ScrDyn *parked, ScrDyn *fallback) {
+  if (parked != NULL) {
+    scr_dyn_release(fallback);
+    return parked;
+  }
+  return fallback;
+}
+
+/* A new step starts: the object the previous suspension parked answered the
+ * resume it belonged to (a typed consumer never reads one, so it may still
+ * be parked here). Keeping it would let a later ordinary yield answer with a
+ * stale delegate step. */
+static void scr_gen_clear_delegate_result(ScrGen *g) {
+  ScrDyn *v = g->delegate_result;
+  if (v == NULL) return;
+  g->delegate_result = NULL;
+  scr_dyn_release(v);
 }
 
 /* Slot setters (release the previous occupant; payloads MOVE in). */
@@ -9789,6 +9871,7 @@ static __attribute__((noinline)) void scr_async_gen_step_end(ScrFiber *f) { scr_
 __attribute__((always_inline)) static inline void scr_gen_coro_hop(ScrGen *g, bool retain,
                                                                   bool sync) {
   ScrFiber *f = g->fiber;
+  scr_gen_clear_delegate_result(g);
   if (retain) scr_gen_retain(g);
   /* A synchronous generator has no AsyncLocalStorage context of its own:
    * its step runs in the resumer's slot, as Node runs it in the execution
@@ -9844,6 +9927,7 @@ static void scr_gen_coro_in(ScrGen *g) {
  * releases the consumer's last reference cannot free it mid-run. */
 static void scr_gen_switch_in(ScrGen *g) {
   ScrFiber *f = g->fiber;
+  scr_gen_clear_delegate_result(g);
 #ifndef __wasi__
   if (f->stackless) {
     scr_gen_coro_in(g);

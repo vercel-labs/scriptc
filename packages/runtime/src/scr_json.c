@@ -22,6 +22,7 @@
  *   serializers (and the error messages here).
  */
 #include "scr_runtime.h"
+#include "scr_dyn_proxy_ops.h"
 #include "scr_message.h" /* the message format's wrapper hook */
 #include "scr_dyn_ops.h"
 
@@ -47,6 +48,12 @@ static void scr_dyn_publish_slow(void) {
 void scr_dyn_publish_consumers(void) {
   if (scr_dyn_consumer_ops_acquire() != &scr_dyn_consumer_ops_table) scr_dyn_publish_slow();
 }
+
+/* The proxy descriptor and set entry points (scr_dyn_proxy_ops.h), NULL until
+ * the gated scr_dyn_proxy_ops.c installs them. A program that cannot create a
+ * proxy never links that unit, so the branches below refuse and the invariant
+ * code they would reach drops with its last reference. */
+const ScrDynProxyOps *scr_dyn_proxy_ops = NULL;
 
 #include "scr_key.h"
 #include "scr_jsval_bits.h" /* layout slots hold jsval words */
@@ -479,11 +486,13 @@ void scr_dyn_install_iterator_symbol(ScrDyn *key) {
 static SCR_TL size_t scr_jb_hint = 64;
 
 /* UTF-16 code units in a UTF-8/WTF-8 span: a BMP character or lone
- * surrogate counts one, an astral character two. */
+ * surrogate counts one, an astral character two. An ASCII prefix counts one
+ * unit per byte, so it is skipped a word at a time: join builders call this
+ * for every piece they write, and most pieces are short ASCII strings. */
 size_t scr_jb_utf16_units(const char *data, size_t len) {
   const unsigned char *d = (const unsigned char *)data;
-  size_t units = 0;
-  for (size_t i = 0; i < len; i++) {
+  size_t units = scr_bytes_ascii_span(data, len);
+  for (size_t i = units; i < len; i++) {
     unsigned char c = d[i];
     if ((c & 0xC0) == 0x80) continue;
     units += c >= 0xF0 ? 2 : 1;
@@ -3682,6 +3691,8 @@ ScrDyn *scr_dyn_arr_named_get(const ScrDyn *d, const ScrStr *key) {
   return value;
 }
 
+static ScrDynEntry *scr_dyn_dict_append(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value);
+
 /* Borrows key and takes ownership of value. Duplicate keys retain their
  * original spelling/storage and insertion position; the later value wins.
  * A recycled entry can reuse equal key bytes without a malloc/free pair. */
@@ -3730,6 +3741,13 @@ static void scr_dyn_obj_put(ScrDyn *obj, const char *key, size_t key_len, ScrDyn
     scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&buffer));
     return;
   }
+  scr_dyn_dict_append(obj, key, key_len, value);
+}
+
+/* Appends own property `key`, which `obj` (an extensible dictionary-mode
+ * object) does not hold, as a writable, enumerable, configurable data
+ * property owning `value`, and answers its entry. */
+static ScrDynEntry *scr_dyn_dict_append(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value) {
   if (obj->v.obj.len == obj->v.obj.cap) {
     size_t cap = obj->v.obj.cap ? obj->v.obj.cap * 2 : 4;
     ScrDynEntry *entries = scr_mem_realloc(scr_dyn_obj_dict_entries(obj), cap * sizeof *entries);
@@ -3754,6 +3772,7 @@ static void scr_dyn_obj_put(ScrDyn *obj, const char *key, size_t key_len, ScrDyn
   e->enumerable = true;
   e->configurable = true;
   if (obj->v.obj.len >= SCR_DYN_OBJECT_INDEX_MIN) scr_dyn_index_append(obj);
+  return e;
 }
 
 /* ── dyn construction (compiler-emitted converters & overflow reads) ───── */
@@ -5389,9 +5408,12 @@ ScrDyn *scr_dyn_set_prototype(ScrDyn *object, ScrDyn *prototype) {
   }
   ScrDyn *replacement = prototype->kind == SCR_DYN_NULL ? NULL : scr_dyn_retain(prototype);
   scr_dyn_region_store(object, replacement ? replacement : scr_dyn_undefined());
-  scr_dyn_release(object->prototype);
+  /* Store before releasing: the old prototype's teardown can run a
+   * collector pass that traces `object`. */
+  ScrDyn *old = object->prototype;
   object->prototype = replacement;
   object->null_proto = replacement ? false : true;
+  scr_dyn_release(old);
   return scr_dyn_retain(object);
 }
 
@@ -5942,11 +5964,11 @@ static bool scr_dyn_name_in(const ScrStr *key, const char *const *names, size_t 
   return false;
 }
 
-/* Own string keys of Object.prototype. Most misses stop at the length
- * and first-character filter. */
-static bool scr_dyn_object_proto_name(const ScrStr *key) {
-  if (key->len < 7 || key->len > 20) return false;
-  switch (key->data[0]) {
+/* Own string keys of Object.prototype, by bytes. Most misses stop at the
+ * length and first-character filter. */
+static bool scr_dyn_object_proto_name_bytes(const char *key, size_t len) {
+  if (len < 7 || len > 20) return false;
+  switch (key[0]) {
   case 'c': case '_': case 'h': case 'i': case 'p': case 't': case 'v': break;
   default: return false;
   }
@@ -5955,7 +5977,15 @@ static bool scr_dyn_object_proto_name(const ScrStr *key) {
     "__lookupGetter__", "__lookupSetter__", "isPrototypeOf", "propertyIsEnumerable",
     "toString", "valueOf", "__proto__", "toLocaleString"
   };
-  return scr_dyn_name_in(key, names, sizeof names / sizeof names[0]);
+  for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+    size_t name_len = strlen(names[i]);
+    if (name_len == len && memcmp(key, names[i], len) == 0) return true;
+  }
+  return false;
+}
+
+static bool scr_dyn_object_proto_name(const ScrStr *key) {
+  return scr_dyn_object_proto_name_bytes(key->data, key->len);
 }
 
 /* Own string keys of Array.prototype. */
@@ -6112,8 +6142,8 @@ static bool scr_dyn_builtin_inherited(const ScrDyn *object, const ScrStr *key) {
   return !tail->null_proto && scr_dyn_object_proto_name(key);
 }
 
-static ScrDyn *scr_dyn_proxy_get_receiver_held(const ScrDyn *proxy, const ScrStr *key,
-                                                const ScrDyn *receiver) {
+ScrDyn *scr_dyn_proxy_get_receiver_held(const ScrDyn *proxy, const ScrStr *key,
+                                        const ScrDyn *receiver) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "get");
   if (scr_exc_pending()) return NULL;
   if (!trap) {
@@ -6164,8 +6194,12 @@ static ScrDyn *scr_dyn_proxy_get_receiver_held(const ScrDyn *proxy, const ScrStr
  * the next trap and the invariant checks. It holds its own reference
  * until it returns. */
 static ScrDyn *scr_dyn_proxy_get_receiver(const ScrDyn *proxy, const ScrStr *key, const ScrDyn *receiver) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("property reads through this receiver kind");
+    return NULL;
+  }
   ScrDyn *held = scr_dyn_retain((ScrDyn *)proxy);
-  ScrDyn *result = scr_dyn_proxy_get_receiver_held(held, key, receiver);
+  ScrDyn *result = scr_dyn_proxy_ops->get_receiver(held, key, receiver);
   scr_dyn_release(held);
   return result;
 }
@@ -6174,7 +6208,7 @@ ScrDyn *scr_dyn_proxy_get(const ScrDyn *proxy, const ScrStr *key) {
   return scr_dyn_proxy_get_receiver(proxy, key, proxy);
 }
 
-static bool scr_dyn_proxy_has_held(const ScrDyn *proxy, const ScrStr *key) {
+bool scr_dyn_proxy_has_held(const ScrDyn *proxy, const ScrStr *key) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "has");
   if (scr_exc_pending()) return false;
   if (!trap) return scr_dyn_in(proxy->v.proxy.target, key);
@@ -6191,15 +6225,19 @@ static bool scr_dyn_proxy_has_held(const ScrDyn *proxy, const ScrStr *key) {
 
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
 bool scr_dyn_proxy_has(const ScrDyn *proxy, const ScrStr *key) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("property existence checks through this receiver kind");
+    return false;
+  }
   ScrDyn *held = scr_dyn_retain((ScrDyn *)proxy);
-  bool has = scr_dyn_proxy_has_held(held, key);
+  bool has = scr_dyn_proxy_ops->has(held, key);
   scr_dyn_release(held);
   return has;
 }
 
 static bool scr_dyn_canonical_own_index(const ScrStr *key, size_t length);
 
-static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key);
+ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key);
 
 /* A handle class's own properties, when its ops declare them (a
  * DatabaseSync's limits object). NULL when the class has none, or with an
@@ -6450,7 +6488,10 @@ ScrDyn *scr_dyn_own_descriptor(const ScrDyn *value, const ScrStr *key) {
     return NULL;
   }
   ScrDyn *held = scr_dyn_retain((ScrDyn *)value); /* see scr_dyn_proxy_get_receiver */
-  ScrDyn *out = scr_dyn_proxy_own_descriptor_held(held, key);
+  ScrDyn *out = scr_dyn_proxy_ops != NULL
+                    ? scr_dyn_proxy_ops->own_descriptor(held, key)
+                    : (scr_dyn_proxy_unsupported("property descriptors for this receiver kind"),
+                       NULL);
   scr_dyn_release(held);
   return out;
 }
@@ -6535,7 +6576,7 @@ static bool scr_dyn_target_descriptor_capture_symbol(ScrDynTargetDescriptor *cop
   return ok;
 }
 
-static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key) {
+ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key) {
   ScrDyn *trap = scr_dyn_proxy_trap(value, "getOwnPropertyDescriptor");
   if (scr_exc_pending()) return NULL;
   if (!trap) return scr_dyn_own_descriptor(value->v.proxy.target, key);
@@ -6807,7 +6848,7 @@ void scr_dyn_proxy_set(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
   scr_dyn_release(held);
 }
 
-static void scr_dyn_proxy_delete_held(ScrDyn *proxy, const ScrStr *key) {
+void scr_dyn_proxy_delete_held(ScrDyn *proxy, const ScrStr *key) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "deleteProperty");
   if (scr_exc_pending()) return;
   if (!trap) {
@@ -6830,8 +6871,12 @@ static void scr_dyn_proxy_delete_held(ScrDyn *proxy, const ScrStr *key) {
 
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
 void scr_dyn_proxy_delete(ScrDyn *proxy, const ScrStr *key) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("property deletion through this receiver kind");
+    return;
+  }
   ScrDyn *held = scr_dyn_retain(proxy);
-  scr_dyn_proxy_delete_held(held, key);
+  scr_dyn_proxy_ops->delete_key(held, key);
   scr_dyn_release(held);
 }
 
@@ -8520,9 +8565,227 @@ ScrDyn *scr_dyn_typed_ref_bag_method(const ScrDyn *d, const char *key, size_t ke
 }
 
 static const ScrDynTypedClassOps *scr_typed_ref_class_ops(const ScrDyn *d) {
-  if (!d->v.typed_ref.klass) return NULL;
+  if (!d->v.typed_ref.klass || !d->v.typed_ref.ptr) return NULL;
   const ScrDynTypedClassOps *ops = (const ScrDynTypedClassOps *)(const void *)d->v.typed_ref.array;
   return ops->exact ? ops->exact(d->v.typed_ref.ptr) : ops;
+}
+
+/* A class capsule's extras fast path (ScrDynTypedClassOps.bag_slot): a
+ * string key that no declared field, method or accessor claims is the
+ * instance's own property in its %dynProperties bag and nowhere else, so a
+ * read, `in`, hasOwnProperty, write or delete of it needs neither the view
+ * nor a commit. The compiler emits the hooks for a class whose views are
+ * this unit's alone (no Error root, no own-field tracking, no attributes
+ * word, no stream view, and no subclass whose view another materializer
+ * builds). */
+
+static bool scr_dyn_stream_hook_name_bytes(const char *key, size_t len);
+
+/* `key` names a member of one of `names`, by bytes. No ScrStr is made. */
+static bool scr_dyn_name_in_strs_bytes(const char *key, size_t key_len, ScrStr *const *names,
+                                       size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    const ScrStr *name = names[i];
+    if (name->len == key_len && (key_len == 0 || memcmp(name->data, key, key_len) == 0))
+      return true;
+  }
+  return false;
+}
+
+/* Whether `key` is one of the field names the view takes from native
+ * slots. `ops->field_names` holds them sorted by (byte length, bytes). */
+static bool scr_dyn_class_field_name(const ScrDynTypedClassOps *ops, const char *key,
+                                     size_t key_len) {
+  size_t lo = 0, hi = ops->field_count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    const ScrStr *name = ops->field_names[mid];
+    if (name->len == key_len) {
+      int order = memcmp(name->data, key, key_len);
+      if (order == 0) return true;
+      if (order < 0) lo = mid + 1;
+      else hi = mid;
+    } else if (name->len < key_len) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return false;
+}
+
+/* The class ops of a capsule whose `key` is such an extra, or NULL when the
+ * view has to answer it. */
+static const ScrDynTypedClassOps *scr_typed_ref_class_extras(const ScrDyn *d, const char *key,
+                                                             size_t key_len) {
+  if (d->kind != SCR_DYN_TYPED_REF || !d->v.typed_ref.klass) return NULL;
+  if (d->prototype || scr_typed_ref_instance_proto(d)) return NULL;
+  /* A referent Node holds is a published object: its writes go through
+   * publish, which freezes what it reaches. The class table is asked only
+   * for a referent that exists. */
+  if (!d->v.typed_ref.ptr || SCR_RC_PUBLISHED(d->v.typed_ref.ptr)) return NULL;
+  const ScrDynTypedClassOps *ops = scr_typed_ref_class_ops(d);
+  if (!ops || !ops->bag_slot) return NULL;
+  /* Indexes and numeric names belong to the view, and so does every name a
+   * closed prototype table answers: Object.prototype's, a stream's. */
+  if (key_len == 0 || (key[0] >= '0' && key[0] <= '9') || key[0] == '-') return NULL;
+  if (scr_dyn_object_proto_name_bytes(key, key_len)) return NULL;
+  if (scr_dyn_stream_hook_name_bytes(key, key_len)) return NULL;
+  /* A declared field takes its value from the native slot, and a method or
+   * accessor from the class's prototype. */
+  if (scr_dyn_class_field_name(ops, key, key_len)) return NULL;
+  if (scr_dyn_name_in_strs_bytes(key, key_len, ops->names, ops->count)) return NULL;
+  if (scr_dyn_name_in_strs_bytes(key, key_len, ops->accessor_names, ops->accessor_count))
+    return NULL;
+  return ops;
+}
+
+/* An object's own `key` entry, without moving a layout-mode object to
+ * dictionary mode. */
+typedef struct {
+  bool found;
+  bool plain; /* a data property, not an accessor or fence */
+  bool writable;
+  bool configurable;
+} ScrClassExtraProbe;
+
+static void scr_class_extra_probe(const ScrDyn *object, const char *key, size_t key_len,
+                                  ScrClassExtraProbe *out) {
+  out->found = false;
+  out->plain = true;
+  out->writable = true;
+  out->configurable = true;
+  if (!object || object->kind != SCR_DYN_OBJ) return;
+  if (object->v.obj.layout) {
+    /* Every own property of a layout is an ordinary writable data
+     * property. */
+    out->found = scr_dyn_layout_slot(object, key, key_len) != NULL;
+    return;
+  }
+  const ScrDynEntry *entry = scr_dyn_find_entry(object, key, key_len);
+  if (!entry) return;
+  out->found = true;
+  out->plain = !entry->accessor && !entry->fenced && !entry->class_view;
+  out->writable = entry->writable;
+  out->configurable = entry->configurable;
+}
+
+/* The +1 value `object` holds for `key`, undefined when it holds none. */
+static ScrDyn *scr_class_extra_value(const ScrDyn *object, const char *key, size_t key_len) {
+  if (object->v.obj.layout) {
+    void **slot = scr_dyn_layout_slot(object, key, key_len);
+    return scr_dyn_slot_take(slot ? *slot : NULL);
+  }
+  const ScrDynEntry *entry = scr_dyn_find_entry(object, key, key_len);
+  if (entry && !entry->accessor) return scr_dyn_retain(entry->value);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+/* Whether Object.prototype, once the program made it a value, answers `key`
+ * with an own property. */
+static bool scr_class_extra_objproto_owns(const char *key, size_t key_len) {
+  return scr_builtin_object_prototype &&
+         scr_dyn_property_owner(scr_builtin_object_prototype, key, key_len) != NULL;
+}
+
+/* The five names an Error's slots keep live (scr_error_sync_slots). */
+static bool scr_error_slot_name_bytes(const char *key, size_t key_len) {
+  switch (key_len) {
+  case 4: return memcmp(key, "name", 4) == 0 || memcmp(key, "code", 4) == 0;
+  case 5: return memcmp(key, "cause", 5) == 0 || memcmp(key, "stack", 5) == 0;
+  case 7: return memcmp(key, "message", 7) == 0;
+  default: return false;
+  }
+}
+
+/* The instance's bag and cached view, and the bag's probe for `key`, when
+ * both answer the extra the same way. False when the view has to answer:
+ * a bag or view another materializer shapes answers what the bag does not
+ * hold. `*bag_out` is NULL when the instance has no bag yet, and `*view_out`
+ * is the cached view or NULL. All borrowed. */
+static bool scr_class_extra_state(const ScrDyn *d, const ScrDynTypedClassOps *ops, const char *key,
+                                  size_t key_len, ScrDyn **bag_out, ScrDyn **view_out,
+                                  ScrClassExtraProbe *b_out) {
+  ScrDyn **slot = ops->bag_slot(d->v.typed_ref.ptr);
+  if (!slot) return false;
+  ScrDyn *bag = *slot;
+  if (bag && bag->kind == SCR_DYN_UNDEF) bag = NULL;
+  if (bag && (bag->kind != SCR_DYN_OBJ || bag->prototype)) return false;
+  ScrDyn *view = d->v.typed_ref.materialized;
+  if (view && (view->kind != SCR_DYN_OBJ || view->prototype || view->null_proto)) return false;
+  ScrClassExtraProbe bag_probe;
+  scr_class_extra_probe(bag, key, key_len, &bag_probe);
+  if (view) {
+    ScrClassExtraProbe view_probe;
+    scr_class_extra_probe(view, key, key_len, &view_probe);
+    if (view_probe.found != bag_probe.found || view_probe.plain != bag_probe.plain ||
+        view_probe.writable != bag_probe.writable ||
+        view_probe.configurable != bag_probe.configurable)
+      return false;
+  }
+  *bag_out = bag;
+  *view_out = view;
+  *b_out = bag_probe;
+  return true;
+}
+
+/* An extra's write, when the bag (and the cached view) take it without the
+ * view path. True when the write happened. */
+static bool scr_class_extra_key_set(ScrDyn *recv, const ScrDynTypedClassOps *ops, const char *key,
+                                    size_t key_len, ScrStr *name, ScrDyn *value) {
+  if (scr_exc_pending()) return false;
+  ScrDyn *bag = NULL, *view = NULL;
+  ScrClassExtraProbe probe;
+  if (!scr_class_extra_state(recv, ops, key, key_len, &bag, &view, &probe)) return false;
+  if (probe.found) {
+    if (!probe.plain || !probe.writable) return false;
+  } else if (scr_dyn_typed_ref_frozen(recv) || (view != NULL && bag == NULL) ||
+             (bag && bag->non_extensible) || (view && view->non_extensible) ||
+             scr_class_extra_objproto_owns(key, key_len)) {
+    /* A sealed or frozen object, and a prototype's member, answer a write
+     * for an absent key themselves. */
+    return false;
+  }
+  if (bag == NULL) {
+    ScrDyn **slot = ops->bag_slot(recv->v.typed_ref.ptr);
+    if (!slot) return false;
+    bag = scr_dyn_new_obj();
+    ScrDyn *old = *slot;
+    *slot = bag;
+    scr_dyn_release(old);
+  }
+  /* The view keeps the instance's own keys and their order, so a bag the
+   * view does not see the same way falls back above; the write reaches both
+   * and the next refresh reads it back from the bag. */
+  scr_dyn_retain(bag);
+  if (view) scr_dyn_retain(view);
+  scr_dyn_key_set(bag, name, value);
+  if (!scr_exc_pending() && view) scr_dyn_key_set(view, name, value);
+  scr_dyn_release(view);
+  scr_dyn_release(bag);
+  return true;
+}
+
+/* An extra's delete, when the bag (and the cached view) lose it without the
+ * view path. True when the delete happened, including the delete of a key
+ * nothing holds. */
+static bool scr_class_extra_key_delete(ScrDyn *recv, const ScrDynTypedClassOps *ops,
+                                       const char *key, size_t key_len, const ScrStr *name,
+                                       bool strict) {
+  if (scr_exc_pending()) return false;
+  ScrDyn *bag = NULL, *view = NULL;
+  ScrClassExtraProbe probe;
+  if (!scr_class_extra_state(recv, ops, key, key_len, &bag, &view, &probe)) return false;
+  /* An absent key deletes nothing: no view, no commit. */
+  if (!probe.found) return true;
+  if (!probe.plain || !probe.configurable || scr_dyn_typed_ref_frozen(recv)) return false;
+  if (bag) scr_dyn_retain(bag);
+  if (view) scr_dyn_retain(view);
+  if (bag) scr_dyn_key_delete(bag, name, strict);
+  if (!scr_exc_pending() && view) scr_dyn_key_delete(view, name, strict);
+  scr_dyn_release(view);
+  scr_dyn_release(bag);
+  return true;
 }
 
 const ScrStr *scr_dyn_typed_ref_class_name(const ScrDyn *d) {
@@ -8565,10 +8828,18 @@ ScrDyn *scr_dyn_typed_ref_own_member(const ScrDyn *d, const char *key, size_t ke
      * instance) for it. Other capsules answer through scr_dyn_invoke. */
     const ScrDynTypedClassOps *klass = scr_typed_ref_class_ops(d);
     if (!klass) return NULL;
-    ScrStr *name = scr_str_new(key, key_len);
-    bool member = scr_dyn_name_in_strs(name, klass->names, klass->count) || scr_dyn_object_proto_name(name);
-    scr_str_release(name);
-    if (member) return NULL;
+    const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(d, key, key_len);
+    if (extras) {
+      ScrDyn *bag = NULL, *view = NULL;
+      ScrClassExtraProbe probe;
+      if (scr_class_extra_state(d, extras, key, key_len, &bag, &view, &probe)) {
+        if (!probe.found || !probe.plain) return NULL;
+        return scr_class_extra_value(bag, key, key_len);
+      }
+    }
+    if (scr_dyn_name_in_strs_bytes(key, key_len, klass->names, klass->count) ||
+        scr_dyn_object_proto_name_bytes(key, key_len))
+      return NULL;
     ScrDyn *view = scr_dyn_typed_ref_materialize(d);
     if (scr_exc_pending()) {
       scr_dyn_release(view);
@@ -9023,13 +9294,17 @@ static inline bool scr_typed_ref_stream(const ScrDyn *d) {
 
 /* The five underscore hooks a stream keeps in its own state rather than in
  * a class field; reflective reads ask the stream unit for these names. */
-static bool scr_dyn_stream_hook_name(const ScrStr *key) {
+static bool scr_dyn_stream_hook_name_bytes(const char *key, size_t len) {
   static const char *const names[] = {"_write", "_writev", "_transform", "_flush", "_final"};
   for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
-    size_t len = strlen(names[i]);
-    if (key->len == len && memcmp(key->data, names[i], len) == 0) return true;
+    size_t name_len = strlen(names[i]);
+    if (len == name_len && memcmp(key, names[i], len) == 0) return true;
   }
   return false;
+}
+
+static bool scr_dyn_stream_hook_name(const ScrStr *key) {
+  return scr_dyn_stream_hook_name_bytes(key->data, key->len);
 }
 
 /* What the view of live stream capsule `d` holds under `key`, which is no
@@ -9077,6 +9352,16 @@ static ScrDyn *scr_typed_ref_unowned_get(const ScrDyn *d, const ScrStr *key) {
   if (scr_dyn_object_proto_name(key)) return NULL;
   if (d->v.typed_ref.record)
     return scr_typed_ref_plain_record(d) ? scr_dyn_retain(scr_dyn_undefined()) : NULL;
+  /* A class instance's extra that the bag does not hold, and that no
+   * Object.prototype member answers, is absent: no view is built. */
+  {
+    const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(d, key->data, key->len);
+    ScrDyn *bag = NULL, *view = NULL;
+    ScrClassExtraProbe probe;
+    if (extras && scr_class_extra_state(d, extras, key->data, key->len, &bag, &view, &probe) &&
+        !probe.found && !scr_class_extra_objproto_owns(key->data, key->len))
+      return scr_dyn_retain(scr_dyn_undefined());
+  }
   /* Of the capsules that reach this line, only a stream's has an answer. */
   if (!scr_typed_ref_plain_array(d) || key->len == 0)
     return scr_typed_ref_stream(d) ? scr_stream_ref_hooks.get(d, key) : NULL;
@@ -9098,6 +9383,27 @@ ScrDyn *scr_dyn_typed_ref_key_get(const ScrDyn *d, const ScrStr *key) {
   return scr_typed_ref_unowned_get(d, key);
 }
 
+/* \`receiver.hasOwnProperty(k)\` and \`receiver.propertyIsEnumerable(k)\` lower
+ * to the direct own-key probes; JavaScript first reads the member on the
+ * receiver. A null-prototype dictionary (querystring.parse, url.parse with
+ * parseQueryString) has no Object.prototype method at all, and an own member
+ * that is not callable is no function either: both are Node's TypeError
+ * "<access text> is not a function", before any key is looked at. */
+void scr_dyn_require_own_method(ScrDyn *receiver, const ScrStr *name, const ScrStr *text) {
+  if (receiver == NULL || receiver->kind != SCR_DYN_OBJ) return;
+  bool own = scr_dyn_has_own(receiver, name);
+  if (!own && !receiver->null_proto) return;
+  if (own) {
+    ScrDyn *member = scr_dyn_obj_get(receiver, name->data, name->len);
+    if (member == NULL || member->kind == SCR_DYN_FUNC) return;
+  }
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_write(&b, text->data, text->len);
+  scr_jb_puts(&b, " is not a function");
+  scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&b));
+}
+
 ScrDyn *scr_dyn_typed_ref_own_get(const ScrDyn *d, const ScrStr *key) {
   if (d->v.typed_ref.record) return scr_typed_ref_record_get(d, key);
   if (scr_event_ref_hooks) {
@@ -9106,6 +9412,15 @@ ScrDyn *scr_dyn_typed_ref_own_get(const ScrDyn *d, const ScrStr *key) {
   }
   ScrDyn *date_method = scr_dyn_date_class_member(d, key->data, key->len);
   if (date_method) return date_method;
+  /* An extra answers from the bag, so a read of one needs no view. */
+  {
+    const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(d, key->data, key->len);
+    ScrDyn *bag = NULL, *view = NULL;
+    ScrClassExtraProbe probe;
+    if (extras && scr_class_extra_state(d, extras, key->data, key->len, &bag, &view, &probe) &&
+        probe.found && probe.plain)
+      return scr_class_extra_value(bag, key->data, key->len);
+  }
   if (!scr_dyn_typed_ref_array_ops(d)) return NULL;
   if (scr_typed_ref_is_length(key)) return scr_dyn_new_num((double)((ScrArr *)d->v.typed_ref.ptr)->len);
   double number;
@@ -11043,6 +11358,32 @@ static ScrDyn *scr_dyn_bytes_method_value(const ScrStr *name, size_t arity) {
   return scr_dyn_retain(value);
 }
 
+/* Own named properties, `length`, and canonical integer indices of a typed
+ * array or Buffer (+1), without referencing %TypedArray%.prototype methods or
+ * constructors so array-like and entry readers do not pull in the full
+ * typed-array method and sort code. */
+static ScrDyn *scr_dyn_bytes_array_like_get(const ScrDyn *value, const char *key, size_t len) {
+  ScrDyn *own = scr_bytes_named_get(value, key, len);
+  if (own || scr_exc_pending()) return own;
+  ScrBytes *bytes = value->v.bytes;
+  if (bytes->is_data_view) return scr_dyn_retain(scr_dyn_undefined());
+  if (len == 6 && memcmp(key, "length", 6) == 0) return scr_dyn_new_num(scr_bytes_len(bytes));
+  if (len && !(len > 1 && key[0] == '0')) {
+    size_t index = 0;
+    bool digits = true;
+    for (size_t i = 0; i < len; i++) {
+      if (key[i] < '0' || key[i] > '9' || index > (SIZE_MAX - 9) / 10) { digits = false; break; }
+      index = index * 10 + (size_t)(key[i] - '0');
+    }
+#ifdef SCR_JS_OBJECT_MODEL
+    if (digits && index < bytes->len && scr_bytes_elem_is_bigint(bytes->elem))
+      return scr_bytes_get_bigint(bytes, (double)index);
+#endif
+    if (digits && index < bytes->len) return scr_dyn_new_num(scr_bytes_get(bytes, (double)index));
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
 /* Shared view metadata and indexed reads for both compiler backends. */
 ScrDyn *scr_dyn_bytes_key_get(const ScrDyn *value, const ScrStr *key) {
   ScrBytes *bytes = value->v.bytes;
@@ -11956,12 +12297,12 @@ ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate) {
  * units plus "...", the cap errors.js applies after inspecting. */
 SCR_TL ScrStr *(*scr_str_inspect_value_hook)(ScrStr *s) = NULL;
 
-ScrStr *scr_str_inspect_value(ScrStr *s) {
+ScrStr *scr_str_inspect_string(ScrStr *s) {
   if (scr_str_inspect_value_hook) {
     /* the program read util.inspect.defaultOptions, so its values decide
      * the layout; errors.js's cap still applies to the result */
     ScrStr *inspected = scr_str_inspect_value_hook(s);
-    if (inspected) return scr_inspect_cut128(inspected);
+    if (inspected) return inspected;
   }
   const ScrStr *value = s;
   ScrStr *capped = NULL;
@@ -11996,7 +12337,11 @@ ScrStr *scr_str_inspect_value(ScrStr *s) {
   }
   if (trailer[0]) scr_jb_puts(&out, trailer);
   if (capped) scr_str_release(capped);
-  return scr_inspect_cut128(scr_jb_finish(&out));
+  return scr_jb_finish(&out);
+}
+
+ScrStr *scr_str_inspect_value(ScrStr *s) {
+  return scr_inspect_cut128(scr_str_inspect_string(s));
 }
 
 /* Node's ERR_INVALID_ARG_VALUE thrower: "The <argument|property> '<name>'
@@ -12672,6 +13017,30 @@ static bool scr_dyn_descriptor_accessor_field_valid(const ScrDyn *field, bool se
   return false;
 }
 
+static const char *const scr_dyn_descriptor_field_names[] = {"enumerable", "configurable", "value",
+                                                             "writable",   "get",          "set"};
+static const size_t scr_dyn_descriptor_field_lengths[] = {10, 12, 5, 8, 3, 3};
+
+/* The slot of each descriptor field a layout-mode object holds, in the
+ * order of scr_dyn_descriptor_fields_read (UINT32_MAX when absent), from
+ * one pass over its keys instead of one layout lookup per field name. */
+static void scr_dyn_descriptor_layout_slots(const ScrLayout *layout, uint32_t *slots) {
+  for (size_t i = 0; i < 6; i++) slots[i] = UINT32_MAX;
+  for (uint32_t i = 0; i < layout->count; i++) {
+    const ScrLayoutKey *key = &layout->keys[i];
+    size_t field;
+    switch (key->len) {
+    case 10: field = 0; break;
+    case 12: field = 1; break;
+    case 5: field = 2; break;
+    case 8: field = 3; break;
+    case 3: field = key->key[0] == 'g' ? 4 : 5; break;
+    default: continue;
+    }
+    if (memcmp(key->key, scr_dyn_descriptor_field_names[field], key->len) == 0) slots[field] = i;
+  }
+}
+
 /* ToPropertyDescriptor: the present fields of `descriptor` (enumerable,
  * configurable, value, writable, get, set; +1 each, NULL when absent),
  * read in that order through any getters. False with a TypeError pending
@@ -12692,11 +13061,24 @@ static bool scr_dyn_descriptor_fields_read(const ScrDyn *descriptor, ScrDyn **fi
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
     return false;
   }
-  static const char *const names[] = {"enumerable", "configurable", "value", "writable", "get", "set"};
-  static const size_t lengths[] = {10, 12, 5, 8, 3, 3};
+  /* A layout-mode object (an object literal such as React's
+   * `{configurable: false, enumerable: false, writable: true, value}`) holds
+   * only own plain data members, so its present fields are the slots its
+   * layout names: the ones scr_dyn_obj_get finds, with the values
+   * scr_dyn_obj_read answers, and no getter to run. */
+  uint32_t slots[6];
+  bool layout = descriptor->v.obj.layout && descriptor != scr_builtin_object_prototype;
+  if (layout) scr_dyn_descriptor_layout_slots(descriptor->v.obj.layout, slots);
   for (size_t i = 0; i < 6; i++) {
-    if (!scr_dyn_obj_get(descriptor, names[i], lengths[i])) continue;
-    fields[i] = scr_dyn_obj_read(descriptor, names[i], lengths[i]);
+    const char *name = scr_dyn_descriptor_field_names[i];
+    size_t length = scr_dyn_descriptor_field_lengths[i];
+    if (layout) {
+      if (slots[i] == UINT32_MAX) continue;
+      fields[i] = scr_dyn_slot_take(descriptor->v.obj.slots[slots[i]]);
+    } else {
+      if (!scr_dyn_obj_get(descriptor, name, length)) continue;
+      fields[i] = scr_dyn_obj_read(descriptor, name, length);
+    }
     if (!fields[i]) {
       scr_dyn_descriptor_fields_drop(fields);
       return false;
@@ -14688,6 +15070,7 @@ ScrDyn *scr_dyn_iterator_optional(const ScrDyn *source) {
 ScrDyn *scr_dyn_iterator(const ScrDyn *source, const ScrStr *spell) {
 
   if (source->kind == SCR_DYN_NULL || source->kind == SCR_DYN_UNDEF) return scr_dyn_not_iterable(source, spell);
+  if (scr_dyn_sync_generator(source)) return scr_dyn_retain((ScrDyn *)source);
   ScrDyn *method = scr_iterator_method(source);
   if (!method) return NULL;
   if (method->kind != SCR_DYN_FUNC) {
@@ -14770,12 +15153,7 @@ static ScrDyn *scr_iterator_read(const ScrDyn *value, const char *key, size_t le
    * CreateListFromArrayLike): its length and indexed elements as JS values —
    * numbers, or BigInt for the BigInt element kinds. A detached view answers
    * length 0 and no elements, as it does in Node. */
-  if (value->kind == SCR_DYN_BYTES) {
-    ScrStr *name = scr_str_new(key, len);
-    ScrDyn *result = scr_dyn_bytes_key_get(value, name);
-    scr_str_release(name);
-    return result;
-  }
+  if (value->kind == SCR_DYN_BYTES) return scr_dyn_bytes_array_like_get(value, key, len);
   if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR) return scr_dyn_obj_read(value, key, len);
   if (value->kind == SCR_DYN_FUNC) {
     ScrDyn *result = scr_dyn_fn_get(value, key, len);
@@ -14844,8 +15222,8 @@ static const char *scr_dyn_fn_kind_tag(const ScrDyn *value) {
  * symbol property of the target, the same invariant the string-key path
  * checks. `receiver` is the Proxy for an ordinary read, and Reflect.get's
  * third argument for that call. */
-static ScrDyn *scr_dyn_proxy_symbol_get_held(const ScrDyn *proxy, const ScrDyn *key, bool optional,
-                                             const ScrDyn *receiver) {
+ScrDyn *scr_dyn_proxy_symbol_get_held(const ScrDyn *proxy, const ScrDyn *key, bool optional,
+                                      const ScrDyn *receiver) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "get");
   if (scr_exc_pending()) return NULL;
   if (!trap) {
@@ -14874,8 +15252,12 @@ static ScrDyn *scr_dyn_proxy_symbol_get_held(const ScrDyn *proxy, const ScrDyn *
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
 static ScrDyn *scr_dyn_proxy_symbol_get(const ScrDyn *proxy, const ScrDyn *key, bool optional,
                                         const ScrDyn *receiver) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("symbol reads through this receiver kind");
+    return NULL;
+  }
   ScrDyn *held = scr_dyn_retain((ScrDyn *)proxy);
-  ScrDyn *result = scr_dyn_proxy_symbol_get_held(held, key, optional, receiver);
+  ScrDyn *result = scr_dyn_proxy_ops->symbol_get(held, key, optional, receiver);
   scr_dyn_release(held);
   return result;
 }
@@ -15009,8 +15391,11 @@ static ScrDyn *scr_dyn_symbol_key_get_receiver(const ScrDyn *value, const ScrDyn
 void scr_dyn_symbol_key_placeholder(ScrDyn *value, ScrDyn *key) {
   ScrDynEntry *entry = scr_dyn_symbol_entry(value, key, true);
   if (!entry || entry->accessor) return;
-  scr_dyn_release(entry->value);
+  /* Store before releasing: the release can run a collector pass that
+   * traces the table. */
+  ScrDyn *old = entry->value;
   entry->value = scr_dyn_retain(scr_dyn_undefined());
+  scr_dyn_release(old);
 }
 
 /* Symbol keys that the runtime reads from a view's prototype without
@@ -15341,7 +15726,7 @@ static ScrDyn *scr_dyn_symbol_entry_descriptor(const ScrDynEntry *entry) {
 }
 
 static ScrDyn *scr_dyn_symbol_own_descriptor(const ScrDyn *value, const ScrDyn *key);
-static ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key);
+ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key);
 
 /* [[GetOwnProperty]] for a symbol key on a non-Proxy value: its own symbol
  * table, through a typed reference's materialized view. Answers undefined
@@ -15354,7 +15739,13 @@ static ScrDyn *scr_dyn_symbol_own_descriptor(const ScrDyn *value, const ScrDyn *
     scr_dyn_release(view);
     return out;
   }
-  if (value->kind == SCR_DYN_PROXY) return scr_dyn_symbol_proxy_own_descriptor(value, key);
+  if (value->kind == SCR_DYN_PROXY) {
+    if (scr_dyn_proxy_ops == NULL) {
+      scr_dyn_proxy_unsupported("property descriptors for this receiver kind");
+      return NULL;
+    }
+    return scr_dyn_proxy_ops->symbol_own_descriptor(value, key);
+  }
   ScrDyn *symbols = scr_dyn_symbol_receiver(value);
   if (!symbols) return scr_exc_pending() ? NULL : scr_dyn_retain(scr_dyn_undefined());
   ScrDynEntry *entry = scr_dyn_symbol_entry(symbols, key, true);
@@ -15403,7 +15794,7 @@ static ScrDyn *scr_dyn_symbol_proxy_own_descriptor_held(const ScrDyn *proxy, con
 }
 
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
-static ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key) {
+ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const ScrDyn *key) {
   ScrDyn *held = scr_dyn_retain((ScrDyn *)proxy);
   ScrDyn *out = scr_dyn_symbol_proxy_own_descriptor_held(held, key);
   scr_dyn_release(held);
@@ -15415,8 +15806,8 @@ static ScrDyn *scr_dyn_symbol_proxy_own_descriptor(const ScrDyn *proxy, const Sc
  * a fresh object of the present fields, and the invariants compare the target
  * with the normalized fields rather than with the trap's object. A falsish
  * answer is a rejected definition the caller reports as false. */
-static bool scr_dyn_symbol_proxy_define_held(ScrDyn *proxy, ScrDyn *key, ScrDyn *descriptor,
-                                              bool *rejected, bool *trap_falsish) {
+bool scr_dyn_symbol_proxy_define_held(ScrDyn *proxy, ScrDyn *key, ScrDyn *descriptor,
+                                      bool *rejected, bool *trap_falsish) {
   ScrDyn *snapshot = scr_dyn_descriptor_snapshot(descriptor);
   if (!snapshot) return false;
   ScrDyn *fields[6];
@@ -15499,8 +15890,12 @@ static bool scr_dyn_symbol_proxy_define_held(ScrDyn *proxy, ScrDyn *key, ScrDyn 
  * answered falsish. */
 static bool scr_dyn_symbol_proxy_define(ScrDyn *proxy, ScrDyn *key, ScrDyn *descriptor,
                                         bool *rejected, bool *trap_falsish) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("symbol definitions through this receiver kind");
+    return false;
+  }
   ScrDyn *held = scr_dyn_retain(proxy);
-  bool ok = scr_dyn_symbol_proxy_define_held(held, key, descriptor, rejected, trap_falsish);
+  bool ok = scr_dyn_proxy_ops->symbol_define(held, key, descriptor, rejected, trap_falsish);
   scr_dyn_release(held);
   return ok;
 }
@@ -16087,8 +16482,11 @@ ScrDyn *scr_dyn_define_property_impl(ScrDyn *target, ScrDyn *key, ScrDyn *descri
     prior->enumerable = enumerable;
     prior->configurable = configurable;
   } else {
-    scr_dyn_obj_set(target, name->data, name->len, scr_dyn_retain(value ? value : scr_dyn_undefined()));
-    ScrDynEntry *entry = scr_dyn_entry(target, name);
+    /* The lookup above left `target` in dictionary mode without `name`, and
+     * it is extensible, so the property is appended without searching for
+     * it again. The region barrier at the top already covered the store. */
+    ScrDynEntry *entry = scr_dyn_dict_append(target, name->data, name->len,
+                                             scr_dyn_retain(value ? value : scr_dyn_undefined()));
     entry->accessor = accessor;
     if (get && get->kind != SCR_DYN_UNDEF) entry->getter = scr_dyn_retain(get);
     if (set && set->kind != SCR_DYN_UNDEF) entry->setter = scr_dyn_retain(set);
@@ -16138,7 +16536,13 @@ ScrDyn *scr_dyn_get_own_property_descriptor(ScrDyn *target, ScrDyn *key) {
   if (key->kind == SCR_DYN_SYMBOL) {
     /* A Proxy answers a symbol key through its getOwnPropertyDescriptor trap,
      * with the symbol itself; every other kind reads its own symbol table. */
-    if (target->kind == SCR_DYN_PROXY) return scr_dyn_symbol_proxy_own_descriptor(target, key);
+    if (target->kind == SCR_DYN_PROXY) {
+      if (scr_dyn_proxy_ops == NULL) {
+        scr_dyn_proxy_unsupported("property descriptors for this receiver kind");
+        return NULL;
+      }
+      return scr_dyn_proxy_ops->symbol_own_descriptor(target, key);
+    }
     if (target->kind == SCR_DYN_HANDLE) {
       /* The handle value's own symbol properties, then the class's own
        * symbols (DatabaseSync's brand). */
@@ -16589,6 +16993,11 @@ static ScrStr *scr_dyn_object_tag_body(const ScrDyn *d) {
   }
   }
   return scr_str_new(tag, strlen(tag));
+}
+
+ScrStr *scr_dyn_tag_value(const ScrDyn *value) {
+  if (value == NULL || value->kind != SCR_DYN_STR) return NULL;
+  return scr_str_retain(value->v.str);
 }
 
 /* Object.prototype.toString's tag of `d` (+1). Reading @@toStringTag runs
@@ -17350,10 +17759,17 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
   /* A SystemError is Node's internal NodeError class, not a plain Error:
    * its view keeps the shape the constructor read below expects, so
    * `error.constructor` still answers NodeError rather than the Error
-   * prototype's constructor. */
+   * prototype's constructor. A plain Error whose inherited name was
+   * customized (WebAssembly.CompileError, LinkError, RuntimeError,
+   * SuspendError) also needs a prototype carrying that name rather than
+   * Error.prototype's "Error". */
+  const char *default_name =
+      kind == SCR_ERR_ERROR ? "Error" : scr_error_prototype_class_name(kind);
+  bool custom_inherited_name =
+      !e->name_present && e->name != NULL && default_name != NULL &&
+      (e->name->len != strlen(default_name) || memcmp(e->name->data, default_name, e->name->len) != 0);
   bool standard =
-      !domex && e->system_message == NULL &&
-      (kind == SCR_ERR_ERROR || scr_error_prototype_class_name(kind) != NULL);
+      !domex && e->system_message == NULL && !custom_inherited_name && default_name != NULL;
   if (e->system_message != NULL) {
     /* A SystemError is Node's internal NodeError: its view chains to
      * NodeError.prototype, so reflection and the inherited constructor
@@ -17372,6 +17788,11 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
     scr_dyn_release(prototype);
   } else if (domex || !e->name_present || !e->message_present) {
     ScrDyn *prototype = scr_dyn_new_obj();
+    if (custom_inherited_name) {
+      ScrDyn *base = scr_dyn_error_prototype_for_kind(kind);
+      scr_dyn_release(scr_dyn_set_prototype(prototype, base));
+      scr_dyn_release(base);
+    }
     if (!e->name_present) {
       scr_dyn_obj_set(prototype, "name", 4, scr_dyn_new_str(e->name));
       /* A DOMException's name, message and code are enumerable accessors on
@@ -18483,22 +18904,26 @@ ScrStr *scr_util_to_usv_string(const ScrDyn *input) {
  * NULL with *handled false when the object has no such member, or NULL with
  * the exception pending (a member that is not a function, a throw, or an
  * object result). */
-static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint, bool *handled) {
+static ScrDyn *scr_dyn_exotic_to_primitive_on(const ScrDyn *view, const ScrDyn *receiver,
+                                              const char *hint, bool *handled) {
   *handled = false;
-  if (!scr_to_primitive_symbol || !scr_iterator_object(value)) return NULL;
+  if (!scr_to_primitive_symbol || !scr_iterator_object(view)) return NULL;
   /* The receiver is borrowed from the caller, and both the member lookup
    * and the call below run user code that may drop the last owning
    * reference to it (a getter that deletes its own entry and answers a
    * converter): hold it for the whole protocol. */
-  ScrDyn *self = scr_dyn_retain((ScrDyn *)value);
-  ScrDyn *method = scr_dyn_reflect_get(self, scr_to_primitive_symbol, self);
+  ScrDyn *self = scr_dyn_retain((ScrDyn *)receiver);
+  ScrDyn *lookup = view == receiver ? scr_dyn_retain(self) : scr_dyn_retain((ScrDyn *)view);
+  ScrDyn *method = scr_dyn_reflect_get(lookup, scr_to_primitive_symbol, self);
   if (!method) {
     *handled = true;
+    scr_dyn_release(lookup);
     scr_dyn_release(self);
     return NULL;
   }
   if (method->kind == SCR_DYN_UNDEF || method->kind == SCR_DYN_NULL) {
     scr_dyn_release(method);
+    scr_dyn_release(lookup);
     scr_dyn_release(self);
     return NULL;
   }
@@ -18528,6 +18953,7 @@ static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint
     scr_throw_error_msg(SCR_ERR_TYPE, message->data, message->len);
     scr_str_release(message);
     scr_dyn_release(method);
+    scr_dyn_release(lookup);
     scr_dyn_release(self);
     return NULL;
   }
@@ -18539,6 +18965,7 @@ static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint
   scr_dyn_this_pop();
   scr_dyn_release(argument);
   scr_dyn_release(method);
+  scr_dyn_release(lookup);
   scr_dyn_release(self);
   if (!primitive) return NULL;
   if (scr_dyn_to_primitive_result_is_object(primitive)) {
@@ -18548,6 +18975,10 @@ static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint
     return NULL;
   }
   return primitive;
+}
+
+static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint, bool *handled) {
+  return scr_dyn_exotic_to_primitive_on(value, value, hint, handled);
 }
 
 /* Whether the runtime keeps `d`'s symbol-keyed members where ToPrimitive can
@@ -18588,22 +19019,27 @@ static const char *scr_dyn_hint_text(int hint) {
  * the caller must not read it again. An island object's conversion runs in
  * V8, which performs the same read once, so it answers here as one step.
  * +1, or NULL with the exception pending. */
-static ScrDyn *scr_dyn_object_primitive(const ScrDyn *d, int hint, bool *handled) {
-  if (d->kind == SCR_DYN_HANDLE) {
+static ScrDyn *scr_dyn_object_primitive_on(const ScrDyn *view, const ScrDyn *receiver, int hint,
+                                          bool *handled) {
+  if (view->kind == SCR_DYN_HANDLE) {
     bool island = false;
-    ScrDyn *primitive = scr_dyn_handle_primitive(d, hint, &island);
+    ScrDyn *primitive = scr_dyn_handle_primitive(view, hint, &island);
     if (island) {
       *handled = true;
       return primitive;
     }
   }
   *handled = false;
-  if (!scr_dyn_symbol_holder(d)) return NULL;
+  if (!scr_dyn_symbol_holder(view)) return NULL;
   /* The number and default hints ask once the program reads the symbol
    * (scr_dyn_to_primitive_number_install); the string hint's ToString always
    * asks, and an absent symbol answers immediately. */
   if (hint != SCR_DYN_HINT_STRING && !scr_to_primitive_number_fn) return NULL;
-  return scr_dyn_exotic_to_primitive(d, scr_dyn_hint_text(hint), handled);
+  return scr_dyn_exotic_to_primitive_on(view, receiver, scr_dyn_hint_text(hint), handled);
+}
+
+static ScrDyn *scr_dyn_object_primitive(const ScrDyn *d, int hint, bool *handled) {
+  return scr_dyn_object_primitive_on(d, d, hint, handled);
 }
 
 /* See scr_dyn.h: Buffer.from's Symbol.toPrimitive lookup. Node's from()
@@ -18656,7 +19092,7 @@ ScrDyn *scr_dyn_to_primitive_method(const ScrDyn *value, bool *present) {
  * trap and calls each with the Proxy as `this`. An object
  * answer passes to the next method; exhaustion throws Node's "Cannot
  * convert object to primitive value" TypeError. Returns the primitive, +1. */
-static ScrDyn *scr_dyn_proxy_to_primitive_held(const ScrDyn *proxy, const char *hint) {
+ScrDyn *scr_dyn_proxy_to_primitive_held(const ScrDyn *proxy, const char *hint) {
   scr_dyn_proxy_conversion_symbols();
   bool handled = false;
   ScrDyn *primitive = scr_dyn_exotic_to_primitive(proxy, hint, &handled);
@@ -18700,8 +19136,12 @@ static ScrDyn *scr_dyn_proxy_to_primitive_held(const ScrDyn *proxy, const char *
 
 /* Holds the Proxy across its traps (see scr_dyn_proxy_get_receiver). */
 static ScrDyn *scr_dyn_proxy_to_primitive(const ScrDyn *proxy, const char *hint) {
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("primitive conversion through this receiver kind");
+    return NULL;
+  }
   ScrDyn *held = scr_dyn_retain((ScrDyn *)proxy);
-  ScrDyn *primitive = scr_dyn_proxy_to_primitive_held(held, hint);
+  ScrDyn *primitive = scr_dyn_proxy_ops->to_primitive(held, hint);
   scr_dyn_release(held);
   return primitive;
 }
@@ -18885,18 +19325,35 @@ double scr_dyn_number_coerce(const ScrDyn *d) {
 
 static ScrDyn *scr_dyn_add_primitive(const ScrDyn *d);
 static ScrDyn *scr_dyn_obj_ordinary_primitive(const ScrDyn *d);
+/* The same conversion for a class instance's materialized `view`, whose
+ * Object.prototype.toString answer comes from the `capsule` it was built
+ * from: the class's Symbol.toStringTag getter or field lives there. */
+static ScrDyn *scr_dyn_obj_ordinary_primitive_of(const ScrDyn *view, const ScrDyn *capsule);
 
 /* OrdinaryToPrimitive with the number hint, after the object's
  * Symbol.toPrimitive member was read and did not answer: the protocol runs
  * with the same hint, and the member is not read a second time. */
-static ScrDyn *scr_dyn_number_primitive_ordinary(const ScrDyn *d) {
+static ScrDyn *scr_dyn_number_primitive_ordinary(const ScrDyn *d, bool hook_checked) {
   if (d->kind == SCR_DYN_PROXY) {
     scr_dyn_proxy_unsupported("Symbol.toPrimitive lookup");
     return NULL;
   }
   if (d->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(d);
-    ScrDyn *out = scr_exc_pending() ? NULL : scr_dyn_number_primitive_ordinary(view);
+    ScrDyn *out = NULL;
+    bool hooked = false;
+    if (!hook_checked && !scr_exc_pending()) {
+      out = scr_dyn_object_primitive_on(view, d, SCR_DYN_HINT_NUMBER, &hooked);
+      if (hooked && (out == NULL || scr_exc_pending())) {
+        if (out != NULL && out != view) scr_dyn_release(out);
+        scr_dyn_release(view);
+        return NULL;
+      }
+    }
+    if (!hooked || scr_dyn_to_primitive_result_is_object(out)) {
+      if (out != NULL && out != view) scr_dyn_release(out);
+      out = scr_dyn_obj_ordinary_primitive_of(view, d);
+    }
     scr_dyn_release(view);
     return out;
   }
@@ -18922,18 +19379,36 @@ static ScrDyn *scr_dyn_number_primitive_held(const ScrDyn *d) {
    * object-like kind. The step is installed only for a program that reads
    * the symbol; without it the ordinary conversion below is the whole of
    * ToPrimitive's object case. */
+  ScrDyn *view = d->kind == SCR_DYN_TYPED_REF && !scr_exc_pending()
+                     ? scr_dyn_typed_ref_materialize(d)
+                     : NULL;
+  const ScrDyn *target = view != NULL ? view : d;
   bool hooked;
-  ScrDyn *primitive = scr_dyn_object_primitive(d, SCR_DYN_HINT_NUMBER, &hooked);
-  if (hooked) return primitive;
-  if (scr_dyn_is_date(d)) return scr_dyn_date_value_of(d);
+  ScrDyn *primitive = scr_dyn_object_primitive_on(target, d, SCR_DYN_HINT_NUMBER, &hooked);
+  if (hooked && (primitive == NULL || scr_exc_pending())) {
+    if (primitive != NULL && primitive != target) scr_dyn_release(primitive);
+    scr_dyn_release(view);
+    return NULL;
+  }
+  if (hooked && !scr_dyn_to_primitive_result_is_object(primitive)) {
+    if (primitive != target) scr_dyn_release(view);
+    return primitive;
+  }
+  if (primitive != NULL && primitive != target) scr_dyn_release(primitive);
+  if (scr_dyn_is_date(d)) {
+    scr_dyn_release(view);
+    return scr_dyn_date_value_of(d);
+  }
   double time;
   if (d->kind == SCR_DYN_TYPED_REF && scr_dyn_date_class_time(d, &time)) {
     ScrDyn *value = scr_dyn_date_class_value_of(d);
     ScrDyn *out = value ? scr_dyn_add_primitive(value) : NULL;
     scr_dyn_release(value);
+    scr_dyn_release(view);
     return out;
   }
-  return scr_dyn_number_primitive_ordinary(d);
+  scr_dyn_release(view);
+  return scr_dyn_number_primitive_ordinary(d, true);
 }
 
 static ScrDyn *scr_dyn_number_primitive(const ScrDyn *d) {
@@ -18999,6 +19474,10 @@ ScrBigInt *scr_dyn_bigint_coerce(const ScrDyn *d) {
  * Symbol.toPrimitive member has already been read and did not answer. +1 /
  * NULL pending. */
 static ScrDyn *scr_dyn_obj_ordinary_primitive(const ScrDyn *d) {
+  return scr_dyn_obj_ordinary_primitive_of(d, NULL);
+}
+
+static ScrDyn *scr_dyn_obj_ordinary_primitive_of(const ScrDyn *d, const ScrDyn *capsule) {
   static const char *const methods[] = { "valueOf", "toString" };
   for (size_t i = 0; i < 2; i++) {
     const ScrDyn *owner = scr_dyn_property_owner(d, methods[i], strlen(methods[i]));
@@ -19012,7 +19491,10 @@ static ScrDyn *scr_dyn_obj_ordinary_primitive(const ScrDyn *d) {
         return out;
       }
       if (i == 1 && scr_dyn_has_object_prototype(d)) {
-        ScrStr *str = scr_str_new("[object Object]", 15);
+        ScrStr *str = d->kind == SCR_DYN_ARR || d->kind == SCR_DYN_BYTES
+                          ? scr_dyn_to_string(d, NULL)
+                          : scr_dyn_object_tag(capsule != NULL ? capsule : d);
+        if (!str) return NULL;
         ScrDyn *out = scr_dyn_new_str(str);
         scr_str_release(str);
         return out;
@@ -19020,7 +19502,7 @@ static ScrDyn *scr_dyn_obj_ordinary_primitive(const ScrDyn *d) {
       continue;
     }
     if (method->kind != SCR_DYN_FUNC) { scr_dyn_release(method); continue; }
-    scr_dyn_this_push_dyn(d);
+    scr_dyn_this_push_dyn(capsule != NULL ? capsule : d);
     ScrDyn *out = scr_dyn_call(method, NULL, 0, methods[i]);
     scr_dyn_this_pop();
     scr_dyn_release(method);
@@ -19054,7 +19536,27 @@ static ScrDyn *scr_dyn_add_primitive_held(const ScrDyn *d) {
       return out;
     }
     ScrDyn *view = scr_dyn_typed_ref_materialize(d);
-    ScrDyn *out = scr_exc_pending() ? NULL : scr_dyn_add_primitive(view);
+    ScrDyn *out = NULL;
+    if (!scr_exc_pending()) {
+      bool handled = false;
+      out = scr_dyn_object_primitive_on(view, d, SCR_DYN_HINT_DEFAULT, &handled);
+      if (handled && (out == NULL || scr_exc_pending())) {
+        if (out != NULL && out != view) scr_dyn_release(out);
+        scr_dyn_release(view);
+        return NULL;
+      }
+      if (!handled || scr_dyn_to_primitive_result_is_object(out)) {
+        if (out != NULL && out != view) scr_dyn_release(out);
+        ScrDyn *fresh = scr_dyn_typed_ref_materialize(d);
+        scr_dyn_release(view);
+        view = fresh;
+        if (scr_exc_pending()) {
+          scr_dyn_release(view);
+          return NULL;
+        }
+        out = scr_dyn_obj_ordinary_primitive_of(view, d);
+      }
+    }
     scr_dyn_release(view);
     return out;
   }
@@ -19073,7 +19575,12 @@ static ScrDyn *scr_dyn_add_primitive_held(const ScrDyn *d) {
    * text. */
   bool hooked;
   ScrDyn *primitive = scr_dyn_object_primitive(d, SCR_DYN_HINT_DEFAULT, &hooked);
-  if (hooked) return primitive;
+  if (hooked && (primitive == NULL || scr_exc_pending())) {
+    if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
+    return NULL;
+  }
+  if (hooked && !scr_dyn_to_primitive_result_is_object(primitive)) return primitive;
+  if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
   /* The member was read above, so the direct rendering answers the ordinary
    * text without running the protocol again. */
   ScrStr *str = scr_dyn_to_string(d, NULL);
@@ -19125,6 +19632,23 @@ ScrDyn *scr_dyn_add(const ScrDyn *left, const ScrDyn *right) {
   }
   scr_dyn_release(l);
   scr_dyn_release(r);
+  return out;
+}
+
+/* The text a string left operand of `+` takes from `right`: ToPrimitive with
+ * the default hint, then ToString, in the spec's order and through the same
+ * protocol scr_dyn_add runs (an object's Symbol.toPrimitive, valueOf and
+ * toString members, a BigInt's digits, a symbol's TypeError). The caller
+ * appends the answer in place, so a string the binding alone holds is not
+ * re-copied per append. +1, or NULL with the exception pending. */
+ScrStr *scr_dyn_add_string_suffix(const ScrDyn *right) {
+  ScrDyn *primitive = scr_dyn_add_primitive(right);
+  if (!primitive || scr_exc_pending()) {
+    scr_dyn_release(primitive);
+    return NULL;
+  }
+  ScrStr *out = scr_dyn_string_coerce(primitive);
+  scr_dyn_release(primitive);
   return out;
 }
 
@@ -19510,6 +20034,15 @@ bool scr_dyn_in(const ScrDyn *v, const ScrStr *key) {
     if (scr_typed_ref_adapted_stream(v)) {
       int has = scr_stream_ref_hooks.has(v, key);
       if (has >= 0) return has != 0;
+    }
+    /* An extra is an own property of the instance and of nothing else; a
+     * name the bag does not hold answers only through Object.prototype. */
+    {
+      const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(v, key->data, key->len);
+      ScrDyn *bag = NULL, *view = NULL;
+      ScrClassExtraProbe probe;
+      if (extras && scr_class_extra_state(v, extras, key->data, key->len, &bag, &view, &probe))
+        return probe.found || scr_class_extra_objproto_owns(key->data, key->len);
     }
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(v);
     if (scr_exc_pending()) { scr_dyn_release(materialized); return false; }
@@ -20043,7 +20576,11 @@ bool scr_dyn_key_set_record(ScrDyn *recv, ScrStr *key, ScrDyn *value) {
 
 void scr_dyn_key_set(ScrDyn *recv, ScrStr *key, ScrDyn *value) {
   if (scr_dyn_class_reflection_fence(recv) || scr_dyn_error_prototype_fence(recv)) return;
-  if (recv->kind == SCR_DYN_PROXY) { scr_dyn_proxy_set(recv, key, value); return; }
+  if (recv->kind == SCR_DYN_PROXY) {
+    if (scr_dyn_proxy_ops != NULL) scr_dyn_proxy_ops->set(recv, key, value);
+    else scr_dyn_proxy_unsupported("property assignment through this receiver kind");
+    return;
+  }
   if (recv->kind == SCR_DYN_TYPED_REF) {
     if (scr_typed_ref_array_set(recv, key, value)) return;
     if (scr_typed_ref_record_set(recv, key, value)) return;
@@ -20051,6 +20588,11 @@ void scr_dyn_key_set(ScrDyn *recv, ScrStr *key, ScrDyn *value) {
         scr_typed_ref_adapted_stream(recv))
       return;
     if (scr_event_ref_hooks && scr_event_ref_hooks->set(recv, key, value)) return;
+    /* An extra the instance's bag takes needs no view and no commit. */
+    if (recv->v.typed_ref.commit) {
+      const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(recv, key->data, key->len);
+      if (extras && scr_class_extra_key_set(recv, extras, key->data, key->len, key, value)) return;
+    }
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(recv);
     scr_dyn_key_set(materialized, key, value);
     if (!scr_exc_pending()) {
@@ -22445,11 +22987,28 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
   if (recv->kind == SCR_DYN_TYPED_REF && recv->v.typed_ref.commit &&
       (!strncmp(recv->v.typed_ref.type_key, "record:", 7) ||
        !strncmp(recv->v.typed_ref.type_key, "object:", 7))) {
+    /* A class instance's extra leaves its bag (and the cached view) without
+     * building the view, and a delete of a key nothing holds stops here. */
+    const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(recv, key->data, key->len);
+    if (extras && scr_class_extra_key_delete(recv, extras, key->data, key->len, key, strict))
+      return;
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(recv);
-    bool own = !scr_exc_pending() && materialized->kind == SCR_DYN_OBJ &&
-               scr_dyn_entry(materialized, key) != NULL;
+    /* A tuple's view is an array, whose own entries the general delete below
+     * already handles; only an object view answers this question without one,
+     * and a layout-mode object answers it without leaving layout mode. */
+    bool has_own = !scr_exc_pending() && materialized->kind == SCR_DYN_OBJ &&
+                   (scr_dyn_is_layout(materialized)
+                        ? scr_dyn_layout_slot(materialized, key->data, key->len) != NULL
+                        : scr_dyn_entry(materialized, key) != NULL);
+    /* Nothing changed, so the native value needs no commit either. An
+     * Error's slot names keep theirs. */
+    if (!scr_exc_pending() && materialized->kind == SCR_DYN_OBJ && !has_own &&
+        !scr_error_slot_name_bytes(key->data, key->len)) {
+      scr_dyn_release(materialized);
+      return;
+    }
     if (!scr_exc_pending()) scr_dyn_key_delete(materialized, key, strict);
-    bool deleted = own && !scr_exc_pending();
+    bool deleted = has_own && !scr_exc_pending();
     if (!scr_exc_pending()) {
       scr_dyn_typed_ref_commit(recv);
       /* The native layout requires this field, so the commit rejected the
@@ -22546,8 +23105,11 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
       memset(recv->v.arr.presence, 1, recv->v.arr.len);
     }
     recv->v.arr.presence[index] = 0;
-    scr_dyn_release(recv->v.arr.items[index]);
+    /* Store before releasing: the release can run a collector pass that
+     * traces this array. */
+    ScrDyn *old = recv->v.arr.items[index];
     recv->v.arr.items[index] = scr_dyn_retain(scr_dyn_undefined());
+    scr_dyn_release(old);
     return;
   }
   if (recv->kind == SCR_DYN_ARR && recv->v.arr.properties &&
@@ -24990,7 +25552,11 @@ static ScrDyn *scr_dyn_obj_read_receiver(const ScrDyn *d, const char *key, size_
       return result;
     }
   }
-  ScrDyn *own = scr_dyn_obj_get(d, key, key_len);
+  /* An ordinary object's own properties were the walk's first stop, which
+   * answers every own data property scr_dyn_obj_get would find (layout slot
+   * or entry), so a miss there needs no second lookup. Other receivers keep
+   * scr_dyn_obj_get's answer. */
+  ScrDyn *own = d->kind == SCR_DYN_OBJ ? NULL : scr_dyn_obj_get(d, key, key_len);
   if (own) return scr_dyn_retain(own);
   /* An error island code threw is a V8 error, and its view holds only what
    * every error has (name, message, stack, a string code). Anything else
@@ -26132,7 +26698,7 @@ static ScrDyn *scr_dyn_obj_data_walk(const ScrDyn *v, ScrObjWalk mode) {
 /* A Proxy's own string keys ([[OwnPropertyKeys]]): the ownKeys trap result,
  * validated (array-like, string keys, no duplicates, non-configurable target
  * keys present) before any descriptor or get trap runs. +1 ScrDyn array. */
-static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
+ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   ScrDyn *trap = scr_dyn_proxy_trap(v, "ownKeys");
   if (scr_exc_pending()) return NULL;
   ScrDyn *raw;
@@ -26206,7 +26772,11 @@ static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
 /* Object.keys/values/entries of a native Proxy: its ownKeys,
  * getOwnPropertyDescriptor and get traps. */
 static ScrDyn *scr_dyn_proxy_objwalk_held(const ScrDyn *v, ScrObjWalk mode) {
-  ScrDyn *keys = scr_dyn_proxy_key_list(v);
+  if (scr_dyn_proxy_ops == NULL) {
+    scr_dyn_proxy_unsupported("own key enumeration through this receiver kind");
+    return NULL;
+  }
+  ScrDyn *keys = scr_dyn_proxy_ops->key_list(v);
   if (!keys) return NULL;
   ScrDyn *out = scr_dyn_new_arr();
   for (size_t i = 0; i < keys->v.arr.len; i++) {
@@ -26251,7 +26821,11 @@ ScrArr *scr_dyn_own_key_strs_all(const ScrDyn *v) {
   } else if (v->kind == SCR_DYN_FUNC || v->kind == SCR_DYN_ARR) {
     keys = scr_dyn_get_own_property_names(v);
   } else if (v->kind == SCR_DYN_PROXY) {
-    keys = scr_dyn_proxy_key_list(v);
+    if (scr_dyn_proxy_ops == NULL) {
+      scr_dyn_proxy_unsupported("own key enumeration through this receiver kind");
+      return NULL;
+    }
+    keys = scr_dyn_proxy_ops->key_list(v);
   } else {
     return NULL;
   }
@@ -27501,6 +28075,91 @@ ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src) {
   return scr_exc_pending() ? NULL : scr_dyn_retain(target);
 }
 
+/* True when one of the `count` names spells `key`. A NULL table or entry
+ * names nothing. */
+static bool scr_dyn_names_contain(ScrStr *const *names, size_t count, const char *key, size_t key_len) {
+  if (!names) return false;
+  for (size_t i = 0; i < count; i++)
+    if (names[i] && names[i]->len == key_len && (key_len == 0 || memcmp(names[i]->data, key, key_len) == 0))
+      return true;
+  return false;
+}
+
+/* scr_dyn_copy_property_descriptors followed by a delete of each of
+ * `names` on `target`: a sloppy scr_dyn_key_delete when `keep_fixed`, which
+ * leaves a non-configurable property in place, and otherwise
+ * scr_dyn_obj_delete_field, which removes it too. A class commit drops its
+ * native fields from its property bag this way without deleting them one
+ * by one.
+ *
+ * `target` must be a plain object (SCR_DYN_OBJ) and `src` a plain object
+ * or nullish (NULL or undefined, which copies nothing): both paths read the
+ * entries of each, so any other value throws a TypeError. A plain object
+ * `src` copied onto an empty, extensible `target` never copies a property
+ * the delete would remove; otherwise everything is copied and then
+ * deleted. A NULL `names` table or entry excludes nothing. Returns +1
+ * target, or NULL with a pending exception. */
+static ScrDyn *scr_dyn_copy_property_descriptors_skipping(ScrDyn *target, const ScrDyn *src,
+                                                          ScrStr *const *names, size_t count,
+                                                          bool keep_fixed) {
+  if (!target || target->kind != SCR_DYN_OBJ ||
+      (src && src->kind != SCR_DYN_OBJ && src->kind != SCR_DYN_UNDEF)) {
+    static const char message[] = "a class property bag copy needs plain objects";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return NULL;
+  }
+  if (src && src->kind == SCR_DYN_OBJ && src != target &&
+      src != scr_builtin_object_prototype && target != scr_builtin_error_prototype &&
+      target->v.obj.len == 0 && !target->non_extensible) {
+    if (src->v.obj.len) scr_dyn_region_store(target, NULL);
+    size_t *owned;
+    const size_t *order = scr_dyn_obj_key_order(src, &owned);
+    for (size_t i = 0; i < src->v.obj.len && !scr_exc_pending(); i++) {
+      const ScrDynEntry *from = &scr_dyn_obj_dict_entries(src)[order ? order[i] : i];
+      if ((from->configurable || !keep_fixed) && scr_dyn_names_contain(names, count, from->key, from->key_len))
+        continue;
+      scr_dyn_copy_property_descriptor(target, src, from);
+    }
+    free(owned);
+    if (!scr_exc_pending()) {
+      ScrDyn *symbols = scr_dyn_get_own_property_symbols(src);
+      if (!symbols) return NULL;
+      for (size_t i = 0; i < symbols->v.arr.len; i++) {
+        ScrDyn *key = symbols->v.arr.items[i];
+        ScrDyn *descriptor = scr_dyn_get_own_property_descriptor((ScrDyn *)src, key);
+        ScrDyn *result = descriptor ? scr_dyn_define_property(target, key, descriptor) : NULL;
+        scr_dyn_release(descriptor);
+        scr_dyn_release(result);
+        if (scr_exc_pending()) break;
+      }
+      scr_dyn_release(symbols);
+    }
+    return scr_exc_pending() ? NULL : scr_dyn_retain(target);
+  }
+  ScrDyn *copied = scr_dyn_copy_property_descriptors(target, src);
+  if (!copied) return NULL;
+  for (size_t i = 0; names && i < count && !scr_exc_pending(); i++) {
+    if (!names[i]) continue;
+    if (keep_fixed) scr_dyn_key_delete(target, names[i], false);
+    else scr_dyn_obj_delete_field(target, names[i]);
+  }
+  if (scr_exc_pending()) {
+    scr_dyn_release(copied);
+    return NULL;
+  }
+  return copied;
+}
+
+ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *src,
+                                                 ScrStr *const *names, size_t count) {
+  return scr_dyn_copy_property_descriptors_skipping(target, src, names, count, true);
+}
+
+ScrDyn *scr_dyn_copy_property_descriptors_except_fields(ScrDyn *target, const ScrDyn *src,
+                                                        ScrStr *const *names, size_t count) {
+  return scr_dyn_copy_property_descriptors_skipping(target, src, names, count, false);
+}
+
 /* Variadic Object.assign's argument pack (the `Object.assign({},
  * ...arr.map(f), tail)` shape): the compiler builds one fresh dyn array
  * of sources — plain arguments push borrowed (+1 in), spread arguments
@@ -27824,6 +28483,15 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
         scr_stream_ref_hooks.member != NULL) {
       int member = scr_stream_ref_hooks.member(v->v.typed_ref.ptr, key->data, key->len, NULL);
       if (member >= 0) return member == 1;
+    }
+    /* An extra is an own property exactly when the instance's bag holds
+     * it. */
+    {
+      const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(v, key->data, key->len);
+      ScrDyn *bag = NULL, *view = NULL;
+      ScrClassExtraProbe probe;
+      if (extras && scr_class_extra_state(v, extras, key->data, key->len, &bag, &view, &probe))
+        return probe.found;
     }
     /* The capsule's view is rebuilt from its native source on every check:
      * a property added, deleted or redefined there since the last check has
@@ -30025,6 +30693,7 @@ static ScrDyn *scr_dyn_entry_read(const ScrDyn *entry, unsigned index) {
     return scr_dyn_retain(index < entry->v.arr.len ? entry->v.arr.items[index] : scr_dyn_undefined());
   char name = index ? '1' : '0';
   if (entry->kind == SCR_DYN_OBJ) return scr_dyn_obj_read(entry, &name, 1);
+  if (entry->kind == SCR_DYN_BYTES) return scr_dyn_bytes_array_like_get(entry, &name, 1);
   if (entry->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(entry);
     if (scr_exc_pending()) { scr_dyn_release(view); return NULL; }
@@ -30036,7 +30705,6 @@ static ScrDyn *scr_dyn_entry_read(const ScrDyn *entry, unsigned index) {
   ScrDyn *result = NULL;
   switch (entry->kind) {
   case SCR_DYN_PROXY: result = scr_dyn_proxy_get(entry, key); break;
-  case SCR_DYN_BYTES: result = scr_dyn_bytes_key_get(entry, key); break;
   case SCR_DYN_HANDLE: result = scr_dyn_handle_key_get(entry, key); break;
   case SCR_DYN_FUNC: result = scr_dyn_fn_get(entry, &name, 1); break;
 

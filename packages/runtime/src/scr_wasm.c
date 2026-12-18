@@ -137,8 +137,9 @@ typedef struct ScrWasmInst {
 #ifdef SCR_WASM_JSPI
   /* Imported functions bound from a WebAssembly.Suspending value: the
    * import call suspends the calling stack on the promise its function
-   * returns. */
+   * returns, adopting class-instance thenables through the paired reader. */
   bool *func_suspending;
+  ScrDyn **func_suspending_readers;
 #endif
   ScrWasmMemory *memory;
   ScrWasmTable **tables;
@@ -330,12 +331,17 @@ static void scr_wasm_throw_trap(int code) {
 #ifdef SCR_WASM_JSPI
 /* ── WebAssembly.Suspending ──────────────────────────────────────────── */
 
+/* The instance function an exported WebAssembly function value calls
+ * (defined below the export call). */
+static ScrWasmFuncRef *scr_wasm_funcref_of(const ScrDyn *v);
+
 /* new WebAssembly.Suspending(fn): a handle wrapping the JavaScript function
  * that an imported function marked with it calls. scr_wasm_import_call
  * suspends the calling stack on the promise that function returns. */
 typedef struct ScrWasmSuspending {
   size_t rc;
   ScrDyn *fn; /* owned */
+  ScrDyn *reader; /* owned, or NULL when no program class defines `then` */
 } ScrWasmSuspending;
 
 static void *scr_wasm_suspending_retain(void *p) {
@@ -347,6 +353,7 @@ static void scr_wasm_suspending_release(void *p) {
   ScrWasmSuspending *s = p;
   if (--s->rc) return;
   scr_dyn_release(s->fn);
+  scr_dyn_release(s->reader);
   free(s);
 }
 
@@ -366,7 +373,7 @@ static ScrWasmSuspending *scr_wasm_suspending_of(const ScrDyn *v) {
   return scr_wasm_is_suspending(v) ? v->v.handle.ptr : NULL;
 }
 
-ScrDyn *scr_wasm_suspending_new(ScrDyn *fn) {
+ScrDyn *scr_wasm_suspending_new(ScrDyn *fn, ScrDyn *reader) {
   static SCR_TL bool installed;
   if (!installed) {
     installed = true;
@@ -376,10 +383,18 @@ ScrDyn *scr_wasm_suspending_new(ScrDyn *fn) {
     scr_wasm_type_error("WebAssembly.Suspending(): Argument 0 must be a function");
     return NULL;
   }
+  /* A WebAssembly function is callable, but V8 wraps only a JavaScript
+   * function: a wasm export would be called through this module's import
+   * type, which its own signature need not match. */
+  if (scr_wasm_funcref_of(fn)) {
+    scr_wasm_type_error("WebAssembly.Suspending(): Argument 0 must not be a WebAssembly function");
+    return NULL;
+  }
   ScrWasmSuspending *s = calloc(1, sizeof *s);
   if (!s) scr_trap("scriptc: out of memory\n");
   s->rc = 1;
   s->fn = scr_dyn_retain(fn);
+  s->reader = reader && scr_dyn_is_callable(reader) ? scr_dyn_retain(reader) : NULL;
   ScrDyn *d = scr_dyn_new_handle(s, SCR_DYNH_WASM_SUSPENDING);
   scr_wasm_suspending_release(s); /* the box holds its own reference */
   return d;
@@ -1833,6 +1848,14 @@ static ScrDyn *scr_wasm_promising_call(ScrClosure *clo, ScrDyn *const *args, siz
   return boxed;
 }
 
+/* `new WebAssembly.promising(fn)`: the argument evaluated, then Node's
+ * TypeError. */
+ScrDyn *scr_wasm_not_constructor(ScrDyn *arg) {
+  (void)arg;
+  scr_wasm_type_error("WebAssembly.promising is not a constructor");
+  return NULL;
+}
+
 /* WebAssembly.promising(fn): a fresh function each call that answers a
  * promise, named and with the length of the export it wraps, as in Node. */
 ScrDyn *scr_wasm_promising(ScrDyn *fn) {
@@ -1871,6 +1894,21 @@ ScrDyn *scr_wasm_promising(ScrDyn *fn) {
 #endif /* SCR_WASM_JSPI */
 
 /* ── imported functions ──────────────────────────────────────────────── */
+
+#ifdef SCR_WASM_JSPI
+/* The await of a suspending import's answer. Resolution reads the answer's
+ * `then` once, so a getter runs once as in Node, adopting a thenable or
+ * fulfilling at once for any other value; the caller resumes after the one
+ * microtask turn either way. A rejection, including one this read throws,
+ * is left pending for the trap below to carry out. */
+static ScrDyn *scr_wasm_await_suspending(ScrDyn *v, const ScrDyn *reader) {
+  if (v->kind == SCR_DYN_PROMISE) return scr_await_dyn(v->v.promise);
+  ScrPromise *adopted = scr_dyn_promise_resolve(v, reader);
+  ScrDyn *fulfilled = scr_await_dyn(adopted);
+  scr_promise_release(adopted);
+  return fulfilled;
+}
+#endif
 
 /* Calls JavaScript for an import, or returns the results of a suspending
  * one. The import is called with `this` undefined, its arguments converted
@@ -1926,10 +1964,12 @@ void scr_wasm_import_call(void *hostp, int32_t index, const uint64_t *args, uint
         scr_dyn_release(res);
         res = NULL;
       } else {
-        /* The suspending import's promise: parks the fiber until it settles,
-         * or takes the one microtask turn a plain value's await takes. A
-         * rejection is left pending for the trap below to carry out. */
-        ScrDyn *fulfilled = scr_await_dyn_value(res);
+        /* The suspending import's answer: parks the fiber until its promise
+         * settles (a thenable is adopted), or takes the one microtask turn a
+         * plain value's await takes. A rejection is left pending for the
+         * trap below to carry out. */
+        const ScrDyn *reader = host->func_suspending_readers ? host->func_suspending_readers[index] : NULL;
+        ScrDyn *fulfilled = scr_wasm_await_suspending(res, reader);
         scr_dyn_release(res);
         res = fulfilled;
       }
@@ -2416,16 +2456,22 @@ static ScrDyn *scr_wasm_instance_from(const ScrWasmModuleDesc *desc, ScrDyn *imp
   for (uint64_t i = 0; ok && i < n; i++) {
     const ScrWasmImportDesc *im = &desc->imports[i];
     const ScrDyn *v = values[i];
+    /* The function a function import calls: the import itself, or the
+     * function a WebAssembly.Suspending value wraps. Both answer the same
+     * checks, because the call runs the wrapped function under this import's
+     * signature. */
+    const ScrDyn *fn = v;
 #ifdef SCR_WASM_JSPI
     if (im->kind == SCR_WASM_FUNC && scr_wasm_is_suspending(v)) {
-      /* A WebAssembly.Suspending value stands in for its function. */
-    } else
+      ScrWasmSuspending *s = scr_wasm_suspending_of(v);
+      fn = s ? s->fn : NULL;
+    }
 #endif
-    if (im->kind == SCR_WASM_FUNC && !(v && scr_dyn_is_callable(v))) {
+    if (im->kind == SCR_WASM_FUNC && !(fn && scr_dyn_is_callable(fn))) {
       scr_wasm_link_error(what, i, im, "function import requires a callable");
       ok = false;
-    } else if (im->kind == SCR_WASM_FUNC && scr_wasm_funcref_of(v) &&
-               scr_wasm_funcref_of(v)->type != desc->func_types[im->index]) {
+    } else if (im->kind == SCR_WASM_FUNC && scr_wasm_funcref_of(fn) &&
+               scr_wasm_funcref_of(fn)->type != desc->func_types[im->index]) {
       /* An exported WebAssembly function keeps its signature. */
       scr_wasm_link_error(what, i, im, "imported function does not match the expected type");
       ok = false;
@@ -2503,6 +2549,7 @@ static ScrDyn *scr_wasm_instance_from(const ScrWasmModuleDesc *desc, ScrDyn *imp
   host->funcs = calloc(nf ? nf : 1, sizeof *host->funcs);
 #ifdef SCR_WASM_JSPI
   host->func_suspending = calloc(nf ? nf : 1, sizeof *host->func_suspending);
+  host->func_suspending_readers = calloc(nf ? nf : 1, sizeof *host->func_suspending_readers);
 #endif
   host->funcrefs = calloc(nf ? nf : 1, sizeof *host->funcrefs);
   host->export_fns = calloc(nf ? nf : 1, sizeof *host->export_fns);
@@ -2515,7 +2562,7 @@ static ScrDyn *scr_wasm_instance_from(const ScrWasmModuleDesc *desc, ScrDyn *imp
   host->global_objs = calloc(desc->global_count ? desc->global_count : 1, sizeof *host->global_objs);
   if (!host->inst || !host->funcs ||
 #ifdef SCR_WASM_JSPI
-      !host->func_suspending ||
+      !host->func_suspending || !host->func_suspending_readers ||
 #endif
       !host->funcrefs || !host->export_fns || !host->export_names ||
       !host->tables || !host->globals || !host->data_dropped || !host->elem_dropped || !host->table_objs ||
@@ -2544,6 +2591,7 @@ static ScrDyn *scr_wasm_instance_from(const ScrWasmModuleDesc *desc, ScrDyn *imp
            * promise; the handle itself is not what runs. */
           host->funcs[im->index] = scr_dyn_retain(s->fn);
           host->func_suspending[im->index] = true;
+          host->func_suspending_readers[im->index] = s->reader ? scr_dyn_retain(s->reader) : NULL;
           scr_dyn_release(v);
         } else {
           host->funcs[im->index] = v;
@@ -3091,13 +3139,28 @@ ScrDyn *scr_wasm_error_new(double kind, ScrDyn *message, ScrDyn *options) {
 
 /* ── the namespace and its functions as values ───────────────────────── */
 
-enum { SCR_WASM_FN_COMPILE, SCR_WASM_FN_INSTANTIATE, SCR_WASM_FN_VALIDATE };
+enum {
+  SCR_WASM_FN_COMPILE,
+  SCR_WASM_FN_INSTANTIATE,
+  SCR_WASM_FN_VALIDATE,
+#ifdef SCR_WASM_JSPI
+  SCR_WASM_FN_PROMISING,
+#endif
+  SCR_WASM_FN_KINDS
+};
+#ifdef SCR_WASM_JSPI
+static const char *const scr_wasm_fn_names[] = {"compile", "instantiate", "validate", "promising"};
+#else
 static const char *const scr_wasm_fn_names[] = {"compile", "instantiate", "validate"};
+#endif
 
 static ScrDyn *scr_wasm_fn_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
   int kind = (int)scr_box_get_f64(clo->caps[0]);
   ScrDyn *a0 = argc > 0 ? args[0] : scr_dyn_undefined();
   ScrDyn *a1 = argc > 1 ? args[1] : scr_dyn_undefined();
+#ifdef SCR_WASM_JSPI
+  if (kind == SCR_WASM_FN_PROMISING) return scr_wasm_promising(a0);
+#endif
   if (kind == SCR_WASM_FN_VALIDATE) {
     bool ok = scr_wasm_validate(a0);
     if (scr_exc_pending()) return NULL;
@@ -3109,9 +3172,10 @@ static ScrDyn *scr_wasm_fn_call(ScrClosure *clo, ScrDyn *const *args, size_t arg
   return boxed;
 }
 
-/* WebAssembly.compile, instantiate and validate as function values (+1),
- * one per thread and function, as in Node. */
-static SCR_TL ScrDyn *scr_wasm_fns[3];
+/* WebAssembly.compile, instantiate, validate and (in the stack-switching
+ * build) promising as function values (+1), one per thread and function, as
+ * in Node. */
+static SCR_TL ScrDyn *scr_wasm_fns[SCR_WASM_FN_KINDS];
 static SCR_TL ScrDyn *scr_wasm_ns;
 
 ScrDyn *scr_wasm_function(double kind) {
@@ -3121,8 +3185,7 @@ ScrDyn *scr_wasm_function(double kind) {
     ScrClosure *closure = scr_closure_new(NULL, 1);
     closure->caps[0] = scr_box_new(SCR_BOX_F64);
     scr_box_set_f64(closure->caps[0], (double)k);
-    fns[k] = scr_dyn_new_func(closure, scr_wasm_fn_call, k == SCR_WASM_FN_INSTANTIATE ? 1 : 1, "",
-                              scr_wasm_fn_names[k]);
+    fns[k] = scr_dyn_new_func(closure, scr_wasm_fn_call, 1, "", scr_wasm_fn_names[k]);
   }
   return scr_dyn_retain(fns[k]);
 }
@@ -3133,7 +3196,7 @@ ScrDyn *scr_wasm_function(double kind) {
 ScrDyn *scr_wasm_namespace(void) {
   if (!scr_wasm_ns) {
     scr_wasm_ns = scr_dyn_new_obj();
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < SCR_WASM_FN_KINDS; k++)
       scr_dyn_obj_set(scr_wasm_ns, scr_wasm_fn_names[k], strlen(scr_wasm_fn_names[k]), scr_wasm_function(k));
   }
   return scr_dyn_retain(scr_wasm_ns);
@@ -3162,6 +3225,9 @@ static void scr_wasm_teardown(void) {
     for (uint64_t f = 0; f < desc->func_count; f++) {
       scr_dyn_release(host->export_fns[f]);
       scr_dyn_release(host->funcs[f]);
+#ifdef SCR_WASM_JSPI
+      if (host->func_suspending_readers) scr_dyn_release(host->func_suspending_readers[f]);
+#endif
       free(host->export_names[f]);
     }
     scr_wasm_memory_release(host->memory);
@@ -3170,6 +3236,7 @@ static void scr_wasm_teardown(void) {
     free(host->funcs);
 #ifdef SCR_WASM_JSPI
     free(host->func_suspending);
+    free(host->func_suspending_readers);
 #endif
     free(host->funcrefs);
     free(host->export_fns);
@@ -3184,7 +3251,7 @@ static void scr_wasm_teardown(void) {
   free(scr_wasm_hosts);
   scr_wasm_hosts = NULL;
   scr_wasm_host_count = scr_wasm_host_cap = 0;
-  for (int k = 0; k < 3; k++) {
+  for (int k = 0; k < SCR_WASM_FN_KINDS; k++) {
     scr_dyn_release(scr_wasm_fns[k]);
     scr_wasm_fns[k] = NULL;
   }

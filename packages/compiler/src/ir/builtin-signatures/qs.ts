@@ -29,10 +29,12 @@ export const qsSignatures = defineLibFnSignatures({
    * All borrow; string results +1; escape and stringify throw URIError
    * [ERR_INVALID_URI] on a lone surrogate. */
   "qs.parse": { argTypes: [STRING, STRING, STRING, F64], result: VOID },
+  "qs.parseDyn": { argTypes: [STRING, STRING, STRING, F64], result: DYN },
   /** parse with a decodeURIComponent option: qs, sep, eq, maxKeys and
    * the option's value (a function decodes; any other value means the
    * default decoder). The result is the same dictionary as qs.parse's. */
   "qs.parseCustom": { argTypes: [STRING, STRING, STRING, F64, DYN], result: VOID },
+  "qs.parseDynCustom": { argTypes: [STRING, STRING, STRING, F64, DYN], result: DYN },
   "qs.stringify": { argTypes: [DYN, STRING, STRING], result: STRING },
   /** stringify with an encodeURIComponent option's value. */
   "qs.stringifyCustom": { argTypes: [DYN, STRING, STRING, DYN], result: STRING },

@@ -201,6 +201,8 @@ jobs:
     needs: check-release
     if: needs.check-release.outputs.should_release == 'true' && needs.check-release.outputs.reuse_artifacts != 'true'
     uses: ./.github/workflows/libnode-packs.yml
+    with:
+      cache: false
 
   # Releases require a green CI run on their commit. This waits for the CI
   # run on this commit beside the builds, and fails with its link when it did
@@ -581,6 +583,8 @@ jobs:
       - name: Install Zig
         if: runner.os == 'Windows'
         uses: ./.github/actions/zig
+        with:
+          cache: false
       - name: Install, build and run hello world from npm
         run: node scripts/release-registry-smoke.mjs ${{ needs.check-release.outputs.version }}
 

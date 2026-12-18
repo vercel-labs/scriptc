@@ -2345,6 +2345,7 @@ static bool scr_dyn_in_on_primitive(const ScrDyn *v, const ScrStr *key);
  * table is keyed by. */
 static SCR_TL bool scr_weak_observing;
 SCR_TL void (*scr_napi_dispose_hook)(void *obj) = NULL;
+SCR_TL void (*scr_napi_weak_clear_hook)(void *obj) = NULL;
 static void scr_weak_disposed(void *key);
 static void scr_dispose_observers(void *object);
 /* One bit per observed address, shared by every client of the dispose hook
@@ -2430,8 +2431,11 @@ void scr_napi_observe_disposal(const void *obj) {
 static inline void scr_dyn_weak_dispose(ScrDyn *d) {
   if (!scr_weak_maybe_key(d)) return;
   /* A pooled node is not a native record, so the kept-source, record-link
-   * and instance-prototype tables cannot hold it: the Node-API observer and
-   * the weak-key table are the two the pooled free reports. */
+   * and instance-prototype tables cannot hold it: the Node-API observers and
+   * the weak-key table are what the pooled free reports. A Node-API weak
+   * reference to the node answers NULL before the weak-key cleanup runs,
+   * since that cleanup can run a collection's value finalizer. */
+  if (scr_napi_weak_clear_hook) scr_napi_weak_clear_hook(d);
   if (scr_napi_dispose_hook) scr_napi_dispose_hook(d);
   scr_weak_disposed(d);
 }
@@ -7250,6 +7254,11 @@ static void scr_deleted_key_fill(ScrDyn *capsule, ScrDyn *view) {
  * scr_record_link_find, scr_js_buffer_disposed's own). A call for an
  * address no table holds changes nothing in any state. */
 static __attribute__((noinline)) void scr_dispose_observed(void *object) {
+  /* Weak references to the dying object answer NULL before any observer that
+   * can release a value or run a finalizer: a weak collection's value
+   * finalizer is the first of those, and it must not read a reference to an
+   * object the collection is about to free. */
+  if (scr_napi_weak_clear_hook) scr_napi_weak_clear_hook(object);
 #ifdef SCR_JS_OBJECT_MODEL
   /* The mutable-buffers registry forgets a freed view or owner (t262-dc);
    * a program without the fact has no table to consult. */

@@ -2590,6 +2590,10 @@ extern SCR_TL size_t scr_uncloneable_count;
 /* An %Error as the boundary's dyn shape ({name, message[, code]}).
  * Borrows; +1. */
 extern SCR_TL void (*scr_napi_dispose_hook)(void *obj);
+/* Clears the Node-API weak references that point at an object about to be
+ * freed. Runs before any collector observer that can release a value or run
+ * a finalizer, so a reference read during that work answers NULL. */
+extern SCR_TL void (*scr_napi_weak_clear_hook)(void *obj);
 void scr_napi_observe_disposal(const void *obj);
 ScrDyn *scr_dyn_from_error(const ScrError *e);
 /* The Error a dynamic error box was built from (+1), or NULL. */

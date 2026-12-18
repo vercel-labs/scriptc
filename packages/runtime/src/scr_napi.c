@@ -1974,6 +1974,13 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
    * prototype chain like any other property. */
   if (target->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(target, index)) {
     value = scr_dyn_arr_at(target, (double)index);
+  } else if (target->kind != SCR_DYN_ARR &&
+             (value = scr_dyn_index_get(target, (double)index)) != NULL) {
+    /* A live array capsule answers one element from the array it holds,
+     * without rebuilding its snapshot, so an addon's length-and-index loop
+     * over a compiled array stays linear. A hole, an index past the end and
+     * a name the capsule does not hold answer nothing here and take the
+     * keyed read below, which follows the prototype chain. */
   } else {
     char key_text[16];
     int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);
@@ -2601,11 +2608,18 @@ static void scr_napi_unlink_external(ScrNapiExternal *ext) {
   ext->prev = ext->next = NULL;
 }
 
-static void scr_napi_on_dispose(void *obj) {
-  /* Clear weak references pointing at `obj`. */
+/* Weak references to an object the collector is freeing answer NULL from the
+ * moment the collection starts its cleanup: they run before the observer
+ * below, and one of them can read a reference to this object. */
+static void scr_napi_on_weak_clear(void *obj) {
   for (ScrNapiRef *r = scr_napi_refs; r != NULL; r = r->next) {
     if (r->value == obj && !r->strong) r->value = NULL;
   }
+}
+
+static void scr_napi_on_dispose(void *obj) {
+  /* The weak references were cleared before the collection's own cleanup ran
+   * (scr_napi_on_weak_clear). */
   /* Remove any type tag on `obj`. */
   for (ScrNapiTypeTagEntry *t = scr_napi_type_tags; t != NULL;) {
     ScrNapiTypeTagEntry *next = t->next;
@@ -2637,6 +2651,7 @@ static void scr_napi_on_dispose(void *obj) {
 
 static void scr_napi_watch_object(const ScrDyn *obj) {
   scr_napi_dispose_hook = scr_napi_on_dispose;
+  scr_napi_weak_clear_hook = scr_napi_on_weak_clear;
   scr_napi_observe_disposal(obj);
 }
 
@@ -3478,6 +3493,7 @@ static void scr_napi_teardown(void) {
     free(t);
   }
   scr_napi_dispose_hook = NULL;
+  scr_napi_weak_clear_hook = NULL;
   for (size_t i = 0; i < scr_napi_scope_pool_len; i++) {
     ScrNapiHandleScope *scope = scr_napi_scope_pool[i];
     free(scope->slots);

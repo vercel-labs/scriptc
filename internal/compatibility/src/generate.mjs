@@ -1169,6 +1169,9 @@ function publicDetail(tier) {
     ) {
       return "Answers what the compiled binary itself provides: inspector, uv, cached_builtins and tls_ocsp are false because it links no V8 inspector, libuv, builtin code cache or OCSP request, typescript is false because it cannot load TypeScript at run time, and ipv6, tls, tls_alpn, tls_sni, require_module and debug keep their Node values.";
     }
+    if (source === "compiler-feature:perf_hooks.histogram") {
+      return "The event-loop histogram is disposable: [Symbol.dispose] disables it and answers nothing, so a `using` declaration disables it when the scope ends.";
+    }
     if (source === "compiler-feature:perf_hooks.'resourcetimingbufferfull'")
       return "Fires from the check phase once a resource entry overflows the buffer, to the addEventListener listeners and the onresourcetimingbufferfull attribute, and copies held entries in until the timeline fills; listeners run without `this` or an event target, removeEventListener and dispatchEvent are not lowered, and the drain stops on the first non-growing pass (avoiding Node v24.22.1's infinite spin while also truncating finite mid-drain clears).";
     if (source.startsWith("compiler-feature:http.")) {
@@ -1183,6 +1186,9 @@ function publicDetail(tier) {
       return tier.status === "supported"
         ? "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http2 subset.";
+    }
+    if (source.startsWith("compiler-feature:tty.")) {
+      return "The stdin terminal's mode: setRawMode applies libuv's raw ('raw') and binary-safe I/O ('io') termios states, and rawMode reports the mode the last call left, undefined on a pipe.";
     }
     if (source.startsWith("compiler-feature:diagnostics_channel.")) {
       return "Published where Node publishes it, with the objects the program itself holds, whenever the channel has a subscriber; differential corpus programs pin the order and the payloads under Node, and the notes record where a shape stays outside that parity.";

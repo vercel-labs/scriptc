@@ -1313,8 +1313,7 @@ static int scr_net_bind_listen(int fd, const struct sockaddr *sa, socklen_t sale
   if (reuse_port && scr_net_listen_reuseport(fd) != 0) return -1;
   scr_net_nonblock(fd);
   int rc = bind(fd, sa, salen);
-  /* Node's listenOnServerFD: `backlog ||= 511` (511 is the kernel's 512) */
-  if (rc == 0) rc = listen(fd, backlog > 0 ? backlog : 511);
+  if (rc == 0) rc = listen(fd, backlog);
   return rc;
 }
 
@@ -5437,18 +5436,19 @@ static double scr_net_dyn_to_number(const ScrDyn *v, bool present) {
   return n >= 0 ? n : 0;
 }
 
+static int scr_net_to_int32(double n) {
+  if (!isfinite(n)) return 0;
+  double t = fmod(trunc(n), 4294967296.0);
+  if (t < 0) t += 4294967296.0;
+  return (int)(t >= 2147483648.0 ? t - 4294967296.0 : t);
+}
+
 /* The resolved backlog: Node's `options.backlog || backlogFromArgs`, then
  * listenOnServerFD's `backlog ||= 511`. */
 static int scr_net_dyn_backlog(const ScrDyn *opt, double from_args) {
-  double n = 0;
-  if (opt != NULL && scr_net_dyn_truthy(opt)) {
-    n = scr_dyn_number_coerce(opt);
-    if (!(n > 0) || n != n) n = 0;
-  } else if (from_args > 0) {
-    n = from_args;
-  }
-  if (n <= 0) return 0; /* 0 = the callers' default (511) */
-  return n > 0x7fffffff ? 0x7fffffff : (int)n;
+  if (opt != NULL && scr_net_dyn_truthy(opt))
+    return scr_net_to_int32(scr_dyn_number_coerce(opt));
+  return from_args != 0 ? scr_net_to_int32(from_args) : 511;
 }
 
 /* The option values a dynamic listen bag answers. Coercing the backlog,
@@ -5661,7 +5661,7 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
       return;
     }
     int fd = (int)fdv;
-    if (listen(fd, backlog > 0 ? backlog : 511) != 0) {
+    if (listen(fd, backlog) != 0) {
       int err = scr_net_fd_uv_errno(errno);
       char msg[96];
       int len = snprintf(msg, sizeof msg, "listen %s: %s", scr_net_errname(err),
@@ -6299,7 +6299,7 @@ static int scr_net_unix_listen_mode(const ScrStr *path, int backlog, mode_t mode
     goto fail;
   }
   bound = true;
-  if (listen(fd, backlog > 0 ? backlog : 511) != 0) {
+  if (listen(fd, backlog) != 0) {
     err = errno;
     goto fail;
   }
@@ -6549,7 +6549,7 @@ static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, 
         err = errno;
         close(fd);
         fd = -1;
-      } else if (listen(fd, backlog > 0 ? backlog : 511) != 0) {
+      } else if (listen(fd, backlog) != 0) {
         err = errno;
         close(fd);
         (void)unlink(path->data);

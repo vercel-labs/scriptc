@@ -24060,6 +24060,16 @@ export class Lowerer {
     expected: IrType | undefined,
     coerceSlot: boolean,
   ): IrExpr {
+    // An enclosing construct already evaluated this expression and holds its
+    // value (an optional chain's receiver, a guarded write's receiver or
+    // value): lowering the node again would run its side effects twice. The
+    // parentheses below are erased before the node reaches lowerExpr, and a
+    // conditional takes the destination-directed path, so the substitution
+    // has to answer here too.
+    const substituted = this.chainRecvByNode.get(node);
+    if (substituted) {
+      return coerceSlot && expected ? this.coerceInto(node, substituted, expected) : substituted;
+    }
     // These wrappers do not change the value or its inferred type. Keep a
     // fresh literal visible to destination-directed construction. Assertions
     // retain their own checked conversion and must not be erased here.

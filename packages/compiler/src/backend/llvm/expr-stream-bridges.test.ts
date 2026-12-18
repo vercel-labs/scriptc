@@ -350,3 +350,34 @@ test("class capsules whose view another materializer shapes keep extras off", ()
   expect(llvm).not.toMatch(/_ffields = /);
   expect(llvm).not.toMatch(/; property bag slot of/);
 });
+
+test("class commits leave native fields out of the bag copy", () => {
+  for (const [extra, copy] of [
+    [[], "scr_dyn_copy_property_descriptors_except"],
+    [[{ name: "%attributes", type: F64 }], "scr_dyn_copy_property_descriptors_except_fields"],
+  ] as const) {
+    const llvm = emitLlvmModule(bagClassModule([...extra]), { pointerBits: 64 });
+    const literals = new Map(
+      [...llvm.matchAll(/^@(sc_lit_\d+) = [^\n]*c"((?:[^"\\]|\\.)*?)\\00"/gm)].map(
+        (match) => [match[1]!, match[2]!] as const,
+      ),
+    );
+    // The commit names the native fields in an interned table, in
+    // declaration order, and hands it to the copy.
+    const table = llvm.match(
+      /^@(\S+_commit_except) = internal constant \[(\d+) x ptr\] \[(.+)\]$/m,
+    );
+    expect(table).not.toBeNull();
+    expect([...table![3]!.matchAll(/@(sc_lit_\d+)/g)].map((m) => literals.get(m[1]!))).toEqual([
+      "b",
+      "aa",
+      "a",
+    ]);
+    expect(llvm).toContain(`declare ptr @${copy}(ptr, ptr, ptr, i64)`);
+    expect(llvm).toMatch(
+      new RegExp(`%bag_copy = call ptr @${copy}\\(ptr %bag, ptr %d, ptr @${table![1]}, i64 3\\)`),
+    );
+    // No field is deleted from the bag one by one.
+    expect(llvm).not.toMatch(/call void @scr_dyn_(?:obj_delete_field|key_delete)\(ptr %bag/);
+  }
+});

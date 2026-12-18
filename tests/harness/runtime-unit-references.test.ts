@@ -86,6 +86,13 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
   // symbol keys are scr_symbol.c's, which every feature selecting the unit
   // requires (LINK_FEATURE_REQUIREMENTS).
   "scr_event_target.c -> scr_dyn_invoke.c": ["scr_dyn_invoke"],
+  "scr_perf.c -> scr_event_target.c": [
+    "scr_et_add_listener",
+    "scr_et_core_init",
+    "scr_et_dispatch",
+    "scr_et_handler_set",
+    "scr_event_new_trusted",
+  ],
   // process.finalization's one-per-feature ExperimentalWarning asks the
   // deferred warning queue, and every call that reaches the finalization
   // registration selects dynAsync (runtime-features.ts). An events program

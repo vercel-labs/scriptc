@@ -173,6 +173,12 @@ export const http2Signatures = defineLibFnSignatures({
     argTypes: [HTTPRES_T, F64, arrayOf(STRING)],
     result: BOOL,
   },
+  /** res.writeEarlyHints(hints) on a compat response: the link is
+   * validated first (a missing one throws, as Node's compat method does). */
+  "http2.responseWriteEarlyHints": {
+    argTypes: [HTTPRES_T, arrayOf(STRING)],
+    result: BOOL,
+  },
   "http2.streamWrite": { argTypes: [HTTP2STREAM_T, STRING], result: VOID },
   "http2.streamWriteBytes": { argTypes: [HTTP2STREAM_T, BYTES_U8], result: VOID },
   "http2.streamEnd": { argTypes: [HTTP2STREAM_T], result: VOID },
@@ -195,6 +201,8 @@ export const http2Signatures = defineLibFnSignatures({
   },
   "http2.sessionSettingsGet": { argTypes: [HTTP2SESSION_T, BOOL], result: DYN },
   "http2.sessionPendingSettingsAck": { argTypes: [HTTP2SESSION_T], result: BOOL },
+  "http2.sessionState": { argTypes: [HTTP2SESSION_T], result: DYN },
+  "http2.sessionOriginSet": { argTypes: [HTTP2SESSION_T], result: DYN },
   "http2.getDefaultSettings": { argTypes: [], result: DYN },
   "http2.getPackedSettings0": { argTypes: [], result: BYTES_U8 },
   "http2.getPackedSettings": { argTypes: [DYN], result: BYTES_U8 },

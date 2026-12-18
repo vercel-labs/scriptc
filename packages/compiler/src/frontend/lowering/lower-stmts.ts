@@ -486,7 +486,7 @@ import { constructorStaticValue } from "./builtin-statics.js";
 import { packageBuiltWithoutMember } from "./package-built-values.js";
 import { fenceNodeModuleMutation, isNodeModuleHandle } from "./lower-node-module.js";
 import { builtinConstantsModuleOf } from "./builtins/constants.js";
-import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
+import { fencePerfEntryKeyWalk, lowerPerfHandlerWrite } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
@@ -13498,6 +13498,10 @@ export function lowerExprStatement(
         {
           const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
           if (abortWrite) return { kind: "exprStmt", expr: abortWrite, loc: locOf(expr) };
+        }
+        {
+          const perfWrite = lowerPerfHandlerWrite(lowerer, expr.left, expr.right);
+          if (perfWrite) return { kind: "exprStmt", expr: perfWrite, loc: locOf(expr) };
         }
         // The writable Event accessors on Event subclass instances.
         {

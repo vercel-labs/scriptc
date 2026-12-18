@@ -304,4 +304,5 @@ export const cpSignatures = defineLibFnSignatures({
     argTypes: [F64, STRING, arrayOf(STRING), arrayOf(STRING), STRING],
     result: VOID,
   },
+  "cp.stdioInvalid": { argTypes: [STRING], result: VOID },
 });

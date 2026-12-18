@@ -1244,6 +1244,115 @@ static void test_define_property_layout_descriptor(void) {
   scr_dyn_release(target);
 }
 
+static ScrDyn *data_descriptor(ScrDyn *value, bool writable, bool enumerable, bool configurable) {
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "value", 5, value);
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(writable));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(enumerable));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(configurable));
+  return descriptor;
+}
+
+/* A definition of an absent property appends one entry after the existing
+ * ones, with the descriptor's attributes, whether the target starts in
+ * layout mode, is a compact dictionary, or is wide enough to carry a hash
+ * index; a non-extensible target rejects it and gains nothing. */
+static void test_define_property_absent_append(void) {
+  ScrDyn *target = scr_dyn_new_obj();
+  scr_dyn_obj_set(target, "$$typeof", 8, scr_dyn_new_num(1));
+  scr_dyn_obj_set(target, "type", 4, scr_dyn_new_num(2));
+  scr_dyn_obj_set(target, "props", 5, scr_dyn_new_num(3));
+  check(target->v.obj.layout != NULL, "a fresh element object is in layout mode");
+  static const char *const names[] = {"_debugInfo", "_debugStack", "_debugTask"};
+  for (size_t i = 0; i < 3; i++) {
+    ScrDyn *descriptor = data_descriptor(scr_dyn_new_num((double)(10 + i)), true, false, false);
+    scr_dyn_release(define_key(target, names[i], descriptor));
+    scr_dyn_release(descriptor);
+  }
+  static const char *const order[] = {"$$typeof", "type", "props", "_debugInfo", "_debugStack", "_debugTask"};
+  bool ordered = !scr_exc_pending() && target->v.obj.layout == NULL && target->v.obj.len == 6;
+  for (size_t i = 0; ordered && i < 6; i++) {
+    size_t key_len;
+    const char *key = scr_dyn_obj_key_at(target, i, &key_len);
+    ordered = key_len == strlen(order[i]) && memcmp(key, order[i], key_len) == 0;
+  }
+  check(ordered, "absent definitions append after the existing properties in order");
+  const ScrDynEntry *stack = entry_of(target, "_debugStack");
+  check(stack && !stack->accessor && stack->value->kind == SCR_DYN_NUM && stack->value->v.num == 11 &&
+            stack->writable && !stack->enumerable && !stack->configurable && !stack->getter &&
+            !stack->setter,
+        "an appended data property takes the descriptor's attributes");
+  const ScrDynEntry *props = entry_of(target, "props");
+  check(props && props->writable && props->enumerable && props->configurable,
+        "the converted properties stay ordinary data properties");
+
+  ScrDyn *getter =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), option_getter_call, 0, "native:test", "get");
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "get", 3, scr_dyn_retain(getter));
+  scr_dyn_release(define_key(target, "ref", descriptor));
+  scr_dyn_release(descriptor);
+  const ScrDynEntry *ref = entry_of(target, "ref");
+  check(!scr_exc_pending() && target->v.obj.len == 7 && ref && ref->accessor && ref->getter == getter &&
+            !ref->setter && ref->value->kind == SCR_DYN_UNDEF && !ref->writable && !ref->enumerable &&
+            !ref->configurable,
+        "an absent accessor definition appends a getter-only accessor");
+
+  descriptor = scr_dyn_new_obj();
+  scr_dyn_release(define_key(target, "empty", descriptor));
+  scr_dyn_release(descriptor);
+  const ScrDynEntry *empty = entry_of(target, "empty");
+  check(!scr_exc_pending() && empty && !empty->accessor && empty->value->kind == SCR_DYN_UNDEF &&
+            !empty->writable && !empty->enumerable && !empty->configurable,
+        "an empty descriptor appends an undefined, locked data property");
+
+  descriptor = data_descriptor(scr_dyn_new_num(99), true, true, true);
+  check(define_key(target, "_debugInfo", descriptor) == NULL &&
+            take_exception_text("TypeError: Cannot redefine property: _debugInfo"),
+        "redefining a non-configurable property rejects it by name");
+  scr_dyn_release(descriptor);
+  check(target->v.obj.len == 8 && entry_of(target, "_debugInfo")->value->v.num == 10,
+        "a rejected redefinition appends nothing and keeps the value");
+  scr_dyn_release(target);
+
+  ScrDyn *wide = scr_dyn_new_obj();
+  char key[16];
+  for (int i = 0; i < 40; i++) {
+    snprintf(key, sizeof key, "k%d", i);
+    descriptor = data_descriptor(scr_dyn_new_num(i), false, i % 2 == 0, true);
+    scr_dyn_release(define_key(wide, key, descriptor));
+    scr_dyn_release(descriptor);
+  }
+  bool found = !scr_exc_pending() && wide->v.obj.len == 40 && wide->v.obj.index != NULL;
+  for (int i = 0; found && i < 40; i++) {
+    int n = snprintf(key, sizeof key, "k%d", i);
+    ScrDyn *value = scr_dyn_obj_get(wide, key, (size_t)n);
+    found = value && value->kind == SCR_DYN_NUM && value->v.num == i &&
+            scr_dyn_obj_enumerable(wide, key, (size_t)n) == (i % 2 == 0);
+  }
+  check(found, "a wide object finds every appended property through its index");
+  descriptor = data_descriptor(scr_dyn_new_num(-1), true, true, true);
+  scr_dyn_release(define_key(wide, "k7", descriptor));
+  scr_dyn_release(descriptor);
+  ScrDyn *k7 = scr_dyn_obj_get(wide, "k7", 2);
+  check(!scr_exc_pending() && wide->v.obj.len == 40 && k7 && k7->v.num == -1,
+        "a present property of a wide object is redefined in place");
+  scr_dyn_release(wide);
+
+  ScrDyn *sealed = scr_dyn_new_obj();
+  scr_dyn_obj_set(sealed, "a", 1, scr_dyn_new_num(1));
+  scr_dyn_release(scr_dyn_prevent_extensions(sealed));
+  descriptor = data_descriptor(scr_dyn_new_num(2), true, true, true);
+  check(define_key(sealed, "b", descriptor) == NULL &&
+            take_exception_text("TypeError: Cannot define property b, object is not extensible"),
+        "a non-extensible target rejects an absent definition");
+  scr_dyn_release(descriptor);
+  check(sealed->v.obj.len == 1 && scr_dyn_obj_get(sealed, "b", 1) == NULL,
+        "a rejected absent definition adds nothing");
+  scr_dyn_release(sealed);
+  scr_dyn_release(getter);
+}
+
 int main(void) {
   test_class_values();
   scr_init();
@@ -1253,6 +1362,7 @@ int main(void) {
   test_class_view_accessors();
   test_object_accessor_reads();
   test_define_property_layout_descriptor();
+  test_define_property_absent_append();
   test_class_test_walk();
 
   /* ── primitives ─────────────────────────────────────────────────── */

@@ -21,6 +21,20 @@ import { typedRefRecipe } from "./expr-calls.js";
 import { frameText } from "./frame-positions.js";
 
 export function emitChildProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
+  if (e.fn === "cp.stdioInvalid") {
+    const value = host.emitExpr(e.args[0]!);
+    host.declare(`declare void @scr_child_stdio_invalid(ptr)`);
+    host.B.line(`call void @scr_child_stdio_invalid(ptr ${value.name})`);
+    const ty = host.llType(e.type);
+    if (ty === "void") {
+      host.emitAlwaysPendingUnwind();
+      return { name: "", type: e.type };
+    }
+    const dummy = ty === "double" ? f64Lit(0) : ty === "i1" ? "false" : "null";
+    const out = host.own({ name: dummy, type: e.type });
+    host.emitAlwaysPendingUnwind();
+    return out;
+  }
   const B = host.B;
   // The shell command line reports DEP0190 on a next tick, so the loop runs
   // even when nothing else in the program is asynchronous (the
@@ -290,6 +304,7 @@ export function emitChildProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr
     const child = host.emitExpr(e.args[0]!);
     host.declare(`declare void @scr_child_ipc_disconnect(ptr)`);
     B.line(`call void @scr_child_ipc_disconnect(ptr ${child.name})`);
+    host.emitPendingCheck();
     return { name: "", type: e.type };
   }
   if (e.fn === "child.onMessage" || e.fn === "child.onDisconnect") {
@@ -745,6 +760,7 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     host.usesTimers = true;
     host.declare(`declare void @scr_process_ipc_disconnect()`);
     B.line(`call void @scr_process_ipc_disconnect()`);
+    host.emitPendingCheck();
     return { name: "", type: e.type };
   }
   if (e.fn === "process.onMessage" || e.fn === "process.onDisconnect") {

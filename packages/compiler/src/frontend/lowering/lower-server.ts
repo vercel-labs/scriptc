@@ -7234,6 +7234,15 @@ export function lowerServerProperty(
         loc,
       };
     }
+    if (m === "state" || m === "originSet") {
+      return {
+        kind: "libCall",
+        fn: m === "state" ? "http2.sessionState" : "http2.sessionOriginSet",
+        args: [recv()],
+        type: DYN,
+        loc,
+      };
+    }
   }
   if (recvKind === "http2Stream" && lowerer.isStdlibMember(expr)) {
     const m = expr.name.text;
@@ -12733,12 +12742,8 @@ function lowerHttpResMethodCall(
           lowerer.noLowering("res.writeEarlyHints arguments", call, "pass one header object");
         return {
           kind: "libCall",
-          fn: "http2.responseWriteInformation",
-          args: [
-            receiver,
-            numLit(103, loc),
-            h2HeaderPairsArg(lowerer, args[0]!, "writeEarlyHints headers"),
-          ],
+          fn: "http2.responseWriteEarlyHints",
+          args: [receiver, h2HeaderPairsArg(lowerer, args[0]!, "writeEarlyHints headers")],
           type: BOOL,
           loc,
         };

@@ -69,7 +69,10 @@ ScrStr *scr_qs_separator(const struct ScrDyn *value, const ScrStr *fallback, boo
 /* querystring.parse(qs) with the default separators and maxKeys, as a
  * fresh checked-dynamic null-prototype object (url.parse's parsed query).
  * Borrows qs; +1; never throws. */
-struct ScrDyn *scr_qs_parse_dyn(const ScrStr *qs);
+struct ScrDyn *scr_qs_parse_dyn(const ScrStr *qs, const ScrStr *sep, const ScrStr *eq,
+                                double max_keys);
+struct ScrDyn *scr_qs_parse_dyn_custom(const ScrStr *qs, const ScrStr *sep, const ScrStr *eq,
+                                       double max_keys, const ScrDyn *decoder);
 
 /* node:util.parseArgs — the static checked-dynamic boundary. `config` is
  * the documented JSON-safe configuration object; the returned dyn tree is

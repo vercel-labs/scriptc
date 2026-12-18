@@ -1403,6 +1403,10 @@ export interface GenericClassInfo {
   typeParams: ts.Symbol[];
   family: ClassInfo;
   instances: Map<string, { name: string; info: ClassInfo | null; poisoned?: boolean }>;
+  /** The names the instances took, and the ordinal each name key's next
+   * name starts its search at, kept as instances are added. */
+  instanceNames?: Set<string>;
+  nameOrdinals?: Map<string, number>;
   /** The type parameters a conditional type in the class depends on
    * (literalSensitiveTypeParams), computed on first instantiation. */
   literalSensitive?: Set<ts.Symbol>;
@@ -6760,10 +6764,19 @@ export function genericClassInstanceType(
           .join(",")}`
       : "");
   const prefix = `${gci.family.def.name}%`;
-  const taken = new Set([...gci.instances.values()].map((instance) => instance.name));
-  let name = keyedHelperName(lowerer, prefix, nameKey, "");
-  for (let n = 1; taken.has(name); n++)
-    name = keyedHelperName(lowerer, prefix, `${nameKey}#${n}`, "");
+  // Instances are only added, so the names they take and the ordinal each
+  // name key's search ended at are kept with the family: a family with many
+  // alike-described instances probes each ordinal once, not once per
+  // instance.
+  const taken = (gci.instanceNames ??= new Set(
+    [...gci.instances.values()].map((instance) => instance.name),
+  ));
+  const ordinals = (gci.nameOrdinals ??= new Map());
+  let n = ordinals.get(nameKey) ?? 0;
+  let name = keyedHelperName(lowerer, prefix, n === 0 ? nameKey : `${nameKey}#${n}`, "");
+  while (taken.has(name)) name = keyedHelperName(lowerer, prefix, `${nameKey}#${++n}`, "");
+  ordinals.set(nameKey, n + 1);
+  taken.add(name);
   const entry: { name: string; info: ClassInfo | null; poisoned?: boolean } = { name, info: null };
   gci.instances.set(key, entry);
   const bindings = new Map<ts.Symbol, IrType>();
@@ -11159,7 +11172,7 @@ function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLi
  * `get:x` and `set:x`). A call on `base`'s class then dispatches on the
  * receiver; devirtualization turns it back into a direct call when no such
  * override is reachable. */
-function localOverrideBelow(
+export function localOverrideBelow(
   lowerer: Lowerer,
   base: ts.Node,
   name: string,
@@ -11183,37 +11196,11 @@ function localOverrideBelow(
               : ts.isSetAccessorDeclaration(m)) &&
           m.body !== undefined &&
           m.name !== undefined &&
-          (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) &&
-          m.name.text === member &&
+          (name === INSPECT_CUSTOM_MEMBER
+            ? ts.isComputedPropertyName(m.name) && isInspectCustomAccess(lowerer, m.name.expression)
+            : (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) && m.name.text === member) &&
           !ts.getModifiers(m)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
       ) || localOverrideBelow(lowerer, sub, name, visited),
-  );
-}
-
-/** True when a function-local class below the class node `base` declares a
- * `[util.inspect.custom]` method. Those classes lower on demand, so a
- * decision about whether a value's own class or a subclass answers the hook
- * cannot wait for them to register. */
-export function localCustomInspectBelow(
-  lowerer: Lowerer,
-  base: ts.Node,
-  visited?: Set<ts.Node>,
-): boolean {
-  const subclasses = localSubclassesOf(lowerer, base);
-  if (subclasses.length === 0) return false;
-  visited ??= new Set();
-  if (visited.has(base)) return false;
-  visited.add(base);
-  return subclasses.some(
-    (sub) =>
-      sub.members.nodes.some(
-        (m) =>
-          ts.isMethodDeclaration(m) &&
-          m.body !== undefined &&
-          ts.isComputedPropertyName(m.name) &&
-          isInspectCustomAccess(lowerer, m.name.expression) &&
-          !ts.getModifiers(m)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
-      ) || localCustomInspectBelow(lowerer, sub, visited),
   );
 }
 

@@ -82,6 +82,7 @@ import { lowerForAwaitDynStream, nodeStreamInterfaceSide } from "./dyn-streams.j
 import { lowerForAwaitValueStream } from "./builtins/hash-stream.js";
 import {
   TYPED_HANDLE_KINDS,
+  boxedHandleDeleteReceiver,
   boxedHandleReceiver,
   handleMemberGranted,
   lowerChildPropertyWrite,
@@ -119,12 +120,23 @@ import {
 import { lowerCollectionSpread } from "./containers/collection-methods.js";
 import { lowerEventObjectPropertyWrite } from "./lower-event-target.js";
 import { lowerAbortHandlePropertyWrite } from "./builtins/abort-signal.js";
-import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
+import {
+  literalWrittenKeys,
+  lowerDynObjectLiteral,
+  writtenKeysArm,
+} from "./expressions/object-literals.js";
 import { lowerDeclaredMemberLiteral, viewTargetOf } from "./view-literals.js";
 import { importMetaBindingSource } from "./import-meta.js";
 import { lowerTupleOrEmptyPattern, nullishEmptyPatternSource } from "./nullish-empty-pattern.js";
 import { anyResidueReplacedBy } from "./any-collection-residue.js";
-import { iteratorCanStep, iteratorValue } from "./iterator-consumption.js";
+import {
+  arrayLoop,
+  iteratorCanStep,
+  iteratorForClose,
+  iteratorNext,
+  iteratorValue,
+  openIterator,
+} from "./iterator-consumption.js";
 import { notIterableSpelling } from "./iterable-spelling.js";
 import { isPrivateSplitConsumer } from "./split-consumers.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -257,6 +269,7 @@ import {
   dynFallbackType,
   neverTaintedJsType,
   staticImportNamespaceType,
+  tdzStorage,
 } from "./lowerer.js";
 import { enforceLibBoundary, lowerSurplusCalls } from "./lib-boundary.js";
 import { isPrimitiveValueType, lowerPrimitiveBaseDelete } from "./primitive-throws.js";
@@ -9126,7 +9139,10 @@ export function lowerVarDecl(
       lowerer.armTag(raw.type.unionId, UNDEFINED_T) >= 0 &&
       typeEquals(lowerer.stripUndefinedArm(raw.type), g.type)
     ) {
-      g.type = raw.type;
+      // The absence the checker does not admit needs storage that can hold it.
+      // A lexical binding's slot is its TDZ guard, a pointer, so it takes the
+      // checked-dynamic value there (tdzStorage); a `var` keeps the union.
+      g.type = tdzStorage(g, raw.type);
       lowerer.runtimeOptionalGlobals.add(g);
     }
     const init = lowerer.coerceInto(decl.initializer, raw, g.type);
@@ -10554,6 +10570,50 @@ function isJsPromiseStaticCall(value: IrExpr): boolean {
   return result.kind === "libCall" && result.fn === "promise.genericStatic";
 }
 
+/** The destination a fresh literal should build at when the declaration's
+ * slot supplies one and the checker's contextual type names a wider layout
+ * (an assertion or a satisfies target): the union slot whose arm the
+ * literal's written keys name, or the declared array layout. Undefined when
+ * the literal is not that shape or the contextual type already is the slot,
+ * so every other initializer keeps its current path. */
+function freshLiteralSlotTarget(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  slot: IrType | undefined,
+): IrType | undefined {
+  if (slot === undefined) return undefined;
+  let literal: ts.Expression = node;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(literal) ||
+      ts.isNonNullExpression(literal) ||
+      ts.isSatisfiesExpression(literal) ||
+      ts.isAsExpression(literal) ||
+      ts.isTypeAssertion(literal)
+    )
+      literal = literal.expression;
+    else break;
+  }
+  if (ts.isObjectLiteralExpression(literal) && slot.kind === "union") {
+    const def = lowerer.unions.get(slot.unionId);
+    const arm = def ? writtenKeysArm(lowerer, def, literalWrittenKeys(lowerer, literal)) : null;
+    return arm ? slot : undefined;
+  }
+  if (ts.isArrayLiteralExpression(literal) && slot.kind === "array") {
+    // Only a target the source names (an annotation, an assertion or a
+    // satisfies clause) can be wider than the literal's own layout. A binding
+    // the checker inferred from this literal has no contextual type, and its
+    // slot is the checker's reading of the same values: it can be narrower
+    // than they lower to (a missing array element reads undefined while it is
+    // typed as the element), so the literal keeps building its own layout.
+    const contextual = lowerer.checker.getContextualType(literal);
+    if (contextual === undefined) return undefined;
+    const mapped = lowerer.mapTypeOf(contextual);
+    return mapped && typeEquals(mapped, slot) ? undefined : slot;
+  }
+  return undefined;
+}
+
 function lowerVariableInitializer(
   lowerer: Lowerer,
   node: ts.Expression,
@@ -10581,7 +10641,7 @@ function lowerVariableInitializer(
     // (`slot`: the binding's type where that is known before the
     // initializer lowers), so the binding holds it without an adapter.
     return ts.isArrayLiteralExpression(value) || ts.isConditionalExpression(value)
-      ? lowerer.lowerExprExpecting(node, expected)
+      ? lowerer.lowerExprExpecting(node, expected ?? freshLiteralSlotTarget(lowerer, node, slot))
       : lowerer.lowerAtSlot(node, slot);
   }
 
@@ -10615,7 +10675,10 @@ function lowerVariableInitializer(
     lowerer.chainRecvByNode.set(keyNode, lowerer.ensureString(optional, keyNode));
   }
   try {
-    return lowerer.lowerExprExpecting(node, expected);
+    return lowerer.lowerExprExpecting(
+      node,
+      expected ?? freshLiteralSlotTarget(lowerer, node, slot),
+    );
   } finally {
     for (const [keyNode, prior] of previous) {
       if (prior) lowerer.chainRecvByNode.set(keyNode, prior);
@@ -11815,7 +11878,7 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
   // A typed handle in a program that adds properties to handles: the
   // delete removes an entry of its property table (scr_dyn_handle_props.c).
   {
-    const boxed = boxedHandleReceiver(lowerer, obj);
+    const boxed = boxedHandleDeleteReceiver(lowerer, obj);
     if (boxed) {
       const strict = { kind: "boolLit", value: isStrictCode(expr), type: BOOL, loc } as const;
       if (ts.isElementAccessExpression(target)) {
@@ -18277,6 +18340,7 @@ function lowerForOfDyn(
   needsClose.mutable = true;
   const error = lowerer.declareHiddenLocal("%dofError", CAUGHT);
   const syncIterator = asyncLoop ? lowerer.declareHiddenLocal("%dofSync", BOOL) : null;
+  const array = asyncLoop ? null : arrayLoop(lowerer);
   lowerer.untypedLoops.set(generator, {
     kind: generator.id,
     value: value.id,
@@ -18307,11 +18371,11 @@ function lowerForOfDyn(
     type: DYN,
     loc,
   });
-  const call = (callee: IrExpr): IrExpr =>
+  const call = (callee: IrExpr, receiver: IrExpr): IrExpr =>
     check({
       kind: "dynCall",
       callee,
-      receiver: varRef(iterator.id, DYN, loc),
+      receiver,
       calleeName: "iterator method",
       args: [],
       type: DYN,
@@ -18323,11 +18387,11 @@ function lowerForOfDyn(
     value: { kind: "boolLit", value, type: BOOL, loc },
     loc,
   });
-  const close = (): IrStmt[] => [
+  const closeWith = (target: IrExpr): IrStmt[] => [
     {
       kind: "varDecl",
       localId: returned.id,
-      init: get(varRef(iterator.id, DYN, loc), "return"),
+      init: get(target, "return"),
       loc,
     },
     {
@@ -18355,14 +18419,14 @@ function lowerForOfDyn(
                 awaitDyn({
                   kind: "dynCall",
                   callee: varRef(returned.id, DYN, loc),
-                  receiver: varRef(iterator.id, DYN, loc),
+                  receiver: target,
                   calleeName: "iterator method",
                   args: [],
                   type: DYN,
                   loc,
                 }),
               )
-            : call(varRef(returned.id, DYN, loc)),
+            : call(varRef(returned.id, DYN, loc), target),
           loc,
         },
         // A synchronous iterator's return() result is read as the
@@ -18391,6 +18455,20 @@ function lowerForOfDyn(
       loc,
     },
   ];
+  const close = (): IrStmt[] => {
+    const original = varRef(iterator.id, DYN, loc);
+    if (array === null) return closeWith(original);
+    const receiver = lowerer.declareHiddenLocal("%dofCloseIterator", DYN);
+    return [
+      {
+        kind: "varDecl",
+        localId: receiver.id,
+        init: iteratorForClose(array, original, loc),
+        loc,
+      },
+      ...closeWith(varRef(receiver.id, DYN, loc)),
+    ];
+  };
   const elemInit = (): IrExpr => varRef(value.id, DYN, loc);
   lowerer.scopes.push(new Map());
   try {
@@ -18484,6 +18562,7 @@ function lowerForOfDyn(
                 done,
                 loc,
                 "iterator method",
+                array,
               ),
           loc,
         },
@@ -18504,18 +18583,21 @@ function lowerForOfDyn(
     return {
       kind: "block",
       body: [
-        {
-          kind: "varDecl",
-          localId: iterator.id,
-          init: check({
-            kind: "libCall",
-            fn: asyncLoop && !syncOpen ? "dyn.asyncIteratorOpen" : "dyn.iterator",
-            args: [iterable, { kind: "strLit", value: spell, type: STRING, loc }],
-            type: DYN,
-            loc,
-          }),
+        ...openIterator(
+          lowerer,
+          array,
+          iterator,
+          iterable,
+          (source) =>
+            check({
+              kind: "libCall",
+              fn: asyncLoop && !syncOpen ? "dyn.asyncIteratorOpen" : "dyn.iterator",
+              args: [source, { kind: "strLit", value: spell, type: STRING, loc }],
+              type: DYN,
+              loc,
+            }),
           loc,
-        },
+        ),
         ...(syncIterator
           ? [
               {
@@ -18537,7 +18619,7 @@ function lowerForOfDyn(
         {
           kind: "varDecl",
           localId: next.id,
-          init: get(varRef(iterator.id, DYN, loc), "next"),
+          init: iteratorNext(array, get(varRef(iterator.id, DYN, loc), "next"), loc),
           loc,
         },
         {

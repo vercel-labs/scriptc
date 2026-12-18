@@ -604,6 +604,7 @@ export function lowerLambda(
     if (ts.isFunctionExpression(node) && lowerer.typedArgumentsLambdas.has(node))
       declareTypedArguments(lowerer, node, shapes, params, prologue);
     declareFunctionArguments(lowerer, node, shapes, params, prologue, loc, argumentsSlot);
+    separateParamShadowingVars(lowerer, node, prologue);
     // An async arrow a field initializer calls on the spot is where a
     // membership test inside it can land on either side of a suspension:
     // the fields defined after the initializer exist only once the
@@ -966,6 +967,7 @@ export function lowerFunction(lowerer: Lowerer, decl: ts.FunctionDeclaration): I
       locOf(decl),
       argumentsSlot,
     );
+    separateParamShadowingVars(lowerer, decl, prologue);
     const bodyBlock = blockBodyOf(decl);
     if (!bodyBlock) {
       lowerer.unsupported(
@@ -1110,6 +1112,95 @@ function undefinedResultParam(
       ? errorSymbol
       : null;
   return { symbol, name: decl.name, error, onlyAdapterCalls };
+}
+
+/** A body `var` that redeclares a parameter of a function whose parameter
+ * list has expressions names a binding of its own (ECMA-262
+ * FunctionDeclarationInstantiation): it starts with the parameter's value,
+ * and a closure created in the parameter list keeps reading the parameter.
+ * The checker merges the two declarations into one symbol, which
+ * hoistVarBinding resolves to the parameter's local, so once the parameters
+ * have bound, each such symbol is bound again to a fresh local copied from
+ * the parameter's. Only a closure in the parameter list can tell the two
+ * bindings apart, so every other function keeps the one slot. */
+function separateParamShadowingVars(
+  lowerer: Lowerer,
+  node: ts.SignatureDeclaration,
+  prologue: IrStmt[],
+): void {
+  const body = (node as { body?: ts.Node }).body;
+  if (body === undefined || !ts.isBlock(body)) return;
+  if (!node.parameters.nodes.some(containsClosure)) return;
+  const ctx = lowerer.ctx;
+  const rebind = (name: ts.Identifier): void => {
+    const symbol = lowerer.checker.getSymbolAtLocation(name);
+    if (symbol === undefined || !symbol.declarations.some(isFunctionScopedVar)) return;
+    const param = lowerer.bindingIn(ctx, symbol);
+    if (param === null || ctx.hoistedVars.has(symbol)) return;
+    const local = declareContextLocal(ctx, param.name, param.type, true, undefined, param.source);
+    for (let i = ctx.scopes.length - 1; i >= 0; i--) {
+      if (!ctx.scopes[i]!.has(symbol)) continue;
+      ctx.scopes[i]!.set(symbol, local);
+      break;
+    }
+    ctx.hoistedVars.set(symbol, local);
+    const root = lowerer.runtimeOptionalRootOf(param);
+    if (lowerer.runtimeOptionalLocals.has(root)) lowerer.runtimeOptionalLocals.add(local);
+    if (lowerer.runtimeOptionalStorageLocals.has(root))
+      lowerer.runtimeOptionalStorageLocals.add(local);
+    const loc = locOf(name);
+    prologue.push({
+      kind: "varDecl",
+      localId: local.id,
+      init: varRef(param.id, param.type, loc),
+      loc,
+    });
+  };
+  const visitName = (name: ts.BindingName): void => {
+    if (ts.isIdentifier(name)) {
+      rebind(name);
+      return;
+    }
+    for (const element of name.elements.nodes)
+      if (ts.isBindingElement(element) && element.name !== undefined) visitName(element.name);
+  };
+  for (const param of node.parameters.nodes) if (!isThisParameter(param)) visitName(param.name);
+}
+
+/** Whether a parameter's subtree creates a closure that could capture a
+ * parameter binding. */
+function containsClosure(node: ts.Node): boolean {
+  let found = false;
+  const visit = (n: ts.Node): void => {
+    if (found) return;
+    if (
+      ts.isArrowFunction(n) ||
+      ts.isFunctionExpression(n) ||
+      ts.isClassExpression(n) ||
+      ts.isMethodDeclaration(n) ||
+      ts.isGetAccessorDeclaration(n) ||
+      ts.isSetAccessorDeclaration(n)
+    ) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(node);
+  return found;
+}
+
+/** Whether `decl` is a `var` declaration (or a name in a `var` pattern). */
+function isFunctionScopedVar(decl: ts.Node): boolean {
+  let n: ts.Node | undefined = decl;
+  while (ts.isBindingElement(n) || ts.isArrayBindingPattern(n) || ts.isObjectBindingPattern(n))
+    n = n.parent;
+  return (
+    n !== undefined &&
+    ts.isVariableDeclaration(n) &&
+    !ts.isCatchClause(n.parent) &&
+    (ts.getCombinedNodeFlags(n) & ts.NodeFlags.BlockScoped) === 0
+  );
 }
 
 /** Whether `body` reads `symbol` (other than at its declaration `name`). */

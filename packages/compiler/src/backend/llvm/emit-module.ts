@@ -863,6 +863,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // The URLPattern global's handle ops: the registry is thread-local, so
   // every execution context (main and each worker) installs them.
   const usesUrlPattern = runtimeFeatures.urlPattern;
+  // The Proxy global's descriptor and set paths: the object model reaches them
+  // through the table this installs (scr_dyn_proxy_ops.h).
+  const usesProxy = runtimeFeatures.proxy === true;
   // Fetch-referencing programs register native fetch before main.
   // Runtime selection compiles scr_fetch.c on the same predicate.
   const usesFetch = runtimeFeatures.fetch;
@@ -995,6 +998,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (usesHttp2) emitter.declare(`declare void @scr_http2_dyn_install()`);
   if (usesHttp) emitter.declare(`declare void @scr_http_dyn_install()`);
   if (usesUrlPattern) emitter.declare(`declare void @scr_urlpattern_install()`);
+  // The proxy descriptor and set entry points, before any program code can
+  // create a proxy (runtime-features.ts proxy).
+  if (usesProxy) emitter.declare(`declare void @scr_dyn_proxy_install()`);
   if (usesFetch) emitter.declare(`declare void @scr_fetch_install()`);
   if (usesAsyncHooks) emitter.declare(`declare void @scr_async_hooks_install()`);
   if (usesUrlIdna) emitter.declare(`declare void @scr_url_idna_install()`);
@@ -1747,7 +1753,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (ffiCallbacks.globals.length > 0) out.push(``);
   for (const g of globals) {
     const ty = emitter.llType(g.type);
-    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
+    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : ty === "i64" ? "0" : "false";
     const debug = emitter.debug?.global(g);
     out.push(
       `@${mangleGlobal(g.id)} = internal ${codeTl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${llvmCommentText(g.name)}`,
@@ -1990,6 +1996,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(usesWebSocket && !usesNet ? [`  call void @scr_net_install()`] : []),
     ...(usesNetLookup ? [`  call void @scr_net_lookup_install()`] : []),
     ...(usesHttp ? [`  call void @scr_http_dyn_install()`] : []),
+    ...(usesProxy ? [`  call void @scr_dyn_proxy_install()`] : []),
     ...(usesUrlPattern ? [`  call void @scr_urlpattern_install()`] : []),
     ...(usesDgram ? [`  call void @scr_dgram_install()`] : []),
     ...(usesDnsResolve ? [`  call void @scr_dns_resolve_install()`] : []),
@@ -3044,7 +3051,7 @@ export function emitLibDefs(
   // the executable main, %main itself, and the escaped-exception check.
   const zeroStores = globals.map((g) => {
     const ty = emitter.llType(g.type);
-    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
+    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : ty === "i64" ? "0" : "false";
     return `  store ${ty} ${zero}, ptr @${mangleGlobal(g.id)} ; ${llvmCommentText(g.name)}`;
   });
   const libClassKeyCalls = classTypeKeyRegistrationLines(emitter);
@@ -3066,6 +3073,12 @@ export function emitLibDefs(
     ...(libUsesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(libUsesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(libUsesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
+    // A library constructs a proxy through its exports and, with no @main,
+    // has no other place to install the table the object model reaches the
+    // proxy descriptor and set paths through (scr_dyn_proxy_ops.h), so its
+    // initializer installs it before the program runs, as the executable
+    // entry does.
+    ...(emitter.runtimeFeatures.proxy === true ? [`  call void @scr_dyn_proxy_install()`] : []),
     ...(emitter.runtimeFeatures.assertIfErrorDyn === true
       ? [`  call void @scr_inspect_install()`]
       : []),

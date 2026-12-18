@@ -60,6 +60,9 @@ export const inspSignatures = defineLibFnSignatures({
    * count: the runtime reads the options and renders the checked-dynamic
    * view. */
   "insp.inspect": { argTypes: [DYN, DYN, DYN, DYN, F64], result: STRING },
+  /** insp.inspect as the value it answers: a stylize callback that answers a
+   * non-string for a top-level primitive answers that value itself. */
+  "insp.inspectValue": { argTypes: [DYN, DYN, DYN, DYN, F64], result: DYN },
   "insp.inspectDir": { argTypes: [DYN, DYN, F64], result: STRING },
   /** A [util.inspect.custom] method's call: whether ctx.customInspect is
    * set, its depth argument (the remaining depth at recursion r of depth

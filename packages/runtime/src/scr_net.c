@@ -7535,6 +7535,11 @@ ScrStr *scr_net_sock_remote_family(ScrNetSocket *s) {
   return s->remote_v6_cache ? scr_str_new("IPv6", 4) : scr_str_new("IPv4", 4);
 }
 
+ScrStr *scr_net_sock_servername(ScrNetSocket *s) {
+  if (s->tops == NULL || s->tops->servername == NULL) return NULL;
+  return s->tops->servername(s->tctx);
+}
+
 /* socket.localAddress / localPort / localFamily: read from the open
  * socket (undefined while connecting and after close, as in Node). */
 static bool scr_net_sock_local(ScrNetSocket *s, char *addr, size_t cap, int *port, bool *v6) {

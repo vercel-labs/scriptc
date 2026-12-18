@@ -1169,10 +1169,20 @@ function publicDetail(tier) {
     if (source === "compiler-feature:cluster.'listening'") {
       return "Reports each successful TCP, HTTP or UDP bind from a worker to the primary, which emits Worker 'listening' with Node's address, port and addressType before cluster's own; a Unix-socket listen, or one requested with reusePort or exclusive, stays local, and cluster-namespace listeners are not bound to a this value.";
     }
+    if (source === "compiler-feature:perf_hooks.'resourcetimingbufferfull'")
+      return "Fires from the check phase once a resource entry overflows the buffer, to the addEventListener listeners and the onresourcetimingbufferfull attribute, and copies held entries in until the timeline fills; listeners run without `this` or an event target, removeEventListener and dispatchEvent are not lowered, and the drain stops on the first non-growing pass (avoiding Node v24.22.1's infinite spin while also truncating finite mid-drain clears).";
     if (source.startsWith("compiler-feature:http.")) {
       return tier.status === "supported"
         ? "Implemented by the node:http server lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http server subset.";
+    }
+    if (source === "compiler-feature:http2.http2session.state" && tier.status === "partial") {
+      return "Implemented for the documented node:http2 subset; its window fields do not reflect local resizing yet.";
+    }
+    if (source.startsWith("compiler-feature:http2.")) {
+      return tier.status === "supported"
+        ? "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node."
+        : "Implemented for the documented node:http2 subset.";
     }
     return "Implemented for the documented scriptc module-loader subset.";
   }

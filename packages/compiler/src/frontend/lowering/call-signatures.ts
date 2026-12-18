@@ -1711,6 +1711,7 @@ export function lambdaSignature(
             ? { type: DYN, mode: "omittable", bodyType: DYN }
             : { type: DYN, mode: param.questionToken ? "omittable" : "required" },
       );
+    appendArgumentsParameter(lowerer, node, shapes, "arguments");
     const isAsync = node.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
     const ret = isAsync ? lowerer.declaredReturnType(node, node) : VOID;
     return { shapes, funcType: funcTypeFromParamShapes(shapes, ret) };

@@ -8983,7 +8983,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
           if (refusal !== null) {
             refuse(
               refusal.message,
-              "%Error",
+              refusal.errorName === "TypeError" ? "%TypeError" : "%Error",
               `the '${spec}' package (its runtime resolution fails: ${refusal.message})`,
               refusal.code,
             );
@@ -9063,7 +9063,12 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
             const ambientNote = ambientDeclared(spec)
               ? `the '${spec}' module (it exists only as an ambient 'declare module' type surface — there is no runtime module to import)`
               : `the '${spec}' package (nothing installed resolves it)`;
-            refuse(refusal.message, "%Error", ambientNote, refusal.code);
+            refuse(
+              refusal.message,
+              refusal.errorName === "TypeError" ? "%TypeError" : "%Error",
+              ambientNote,
+              refusal.code,
+            );
             continue;
           }
           // Runtime-resolvable (or a shape the probe stays conservative

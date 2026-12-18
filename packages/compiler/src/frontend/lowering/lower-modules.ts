@@ -911,7 +911,7 @@ function dynamicImportRejectionOf(
       ? null
       : {
           message: refusal.message,
-          className: "%Error",
+          className: refusal.errorName === "TypeError" ? "%TypeError" : "%Error",
           code: refusal.code,
           ...(refusal.url === undefined ? {} : { url: refusal.url }),
           loc: locOf(call),

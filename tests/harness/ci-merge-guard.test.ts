@@ -312,8 +312,9 @@ test("the guard restores the helper native-packages built, without the runtime p
   expect(restore.with?.path).toBe("packages/llvm-linux-x64-gnu/bin");
   const nativeHelper = nativePackages.runs.steps.find((step) => step.id === "helper");
   // The same key means a lane that already built the helper for these sources hands it over, and this action
-  // does not invalidate the native-packages caches.
-  const hashInputs = (key: string | undefined) => key?.slice(key.indexOf("hashFiles("));
+  // does not invalidate the native-packages caches: both name the hash native-packages computes from
+  // cache-inputs.json, so the lists cannot drift apart.
+  const hashInputs = (key: string | undefined) => key?.slice(key.indexOf("${{ steps.inputs.outputs.helper }}"));
   expect(hashInputs(restore.with?.key)).toBe(hashInputs(nativeHelper?.with?.key));
   const build = stepNamed(action.runs.steps, "Build the LLVM helper");
   expect(build.if).toContain("cache-hit != 'true'");

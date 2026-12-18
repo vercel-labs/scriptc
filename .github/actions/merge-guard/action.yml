@@ -86,12 +86,17 @@ runs:
       run: |
         echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
         echo "zig=$(zig version)" >> "$GITHUB_OUTPUT"
+    - name: Hash the helper's build inputs
+      id: inputs
+      shell: bash
+      run: |
+        echo "helper=$(node scripts/cache-input-hash.mjs helper)" >> "$GITHUB_OUTPUT"
     - name: Restore the LLVM helper
       id: helper
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: packages/llvm-linux-x64-gnu/bin
-        key: helper-v1-linux-x64-gnu-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ hashFiles('.node-version', '.github/actions/native-packages/action.yml', '.github/actions/llvm-linux/action.yml', 'native/llvm-codegen/**', 'packages/llvm-*/package.json', 'packages/llvm-*/scripts/**', 'packages/runtime/vendor/quickjs-ng/**', 'packages/runtime/src/scr_ieee754.*') }}
+        key: helper-v3-linux-x64-gnu-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ steps.inputs.outputs.helper }}
     - name: Build the LLVM helper
       if: steps.helper.outputs.cache-hit != 'true'
       shell: bash

@@ -11213,6 +11213,7 @@ for (const op of [
   "dyn.jsEntryThunk",
   "dyn.unnamedFuncBoxHelper",
   "dyn.dynFuncAdapterHelper",
+  "dyn.dynCheckBoundFuncHelper",
   "dyn.messageListenerHelper",
   "dyn.messageReaderHelper",
 ])

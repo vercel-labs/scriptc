@@ -108,6 +108,40 @@ test("a Promise.all tuple adapter requested in a range is defined", async () => 
   }
 }, 60_000);
 
+test("a checked conversion with callable fields emitted in ranges defines its bound adapter", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-chunked-bound-adapter-"));
+  try {
+    const entry = join(dir, "main.ts");
+    await writeFile(
+      entry,
+      [
+        "interface ErasedReader {",
+        "  read(): Promise<{ done: boolean }>;",
+        "  cancel?(): Promise<void>;",
+        "}",
+        "export function convert(raw: unknown): ErasedReader {",
+        "  return raw as ErasedReader;",
+        "}",
+        "console.log(typeof convert);",
+        "",
+      ].join("\n"),
+    );
+    const outPath = join(dir, "main.ir.json");
+    const result = await compile(entry, { outDir: dir, outPath, outputKind: "ir" });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const ir = await readFile(outPath, "utf8");
+    const serial = text(emitLlvmModuleSource(deserializeModule(ir), {}));
+    expect(serial).toMatch(/define internal ptr @sc_dcbf_\d+\(/);
+    for (const functionChunks of [2, 3]) {
+      const chunked = text(emitLlvmModuleSource(deserializeModule(ir), { functionChunks }));
+      expect(chunked === serial, `${functionChunks} chunks`).toBe(true);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 60_000);
+
 // Debug builds journal their metadata requests (debug-info.ts): ranges
 // merged in function order number every node as one emitter does.
 const DEBUG_PROGRAMS: { entry: string; sources: string[] }[] = [

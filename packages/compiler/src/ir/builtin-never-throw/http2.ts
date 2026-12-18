@@ -68,4 +68,5 @@ export const http2NeverThrow: readonly IrLibFn[] = [
   "http2.sessionOnTimeout",
   "http2.sessionRef",
   "http2.sessionUnref",
+  "http2.sensitiveSymbol",
 ];

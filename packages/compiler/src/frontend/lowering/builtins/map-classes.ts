@@ -50,10 +50,20 @@ export function isMapInheritedMethod(name: string): boolean {
  * at a class declared `extends Map` and no class in the chain declares it. */
 export function mapInheritedMember(info: ClassInfo, name: string): boolean {
   if (mapRootOf(info) === null || !isMapInheritedMethod(name)) return false;
-  // Any declaration in the chain owns the member: an ordinary method, a
-  // generic or implicit-monomorphized method (an untyped npm-static
-  // JavaScript body), or a field.
+  // Any declaration in the chain owns the member: an ordinary method, an
+  // accessor for it (a `get has()` shadows the inherited method and Node
+  // runs the getter), a generic or implicit-monomorphized method (an untyped
+  // npm-static JavaScript body), or a field.
   for (let c: ClassInfo | null = info; c; c = c.base)
-    if (c.methods.has(name) || c.genericMethods?.has(name) || c.fields.has(name)) return false;
+    if (
+      c.methods.has(name) ||
+      c.methods.has(`get:${name}`) ||
+      c.methods.has(`set:${name}`) ||
+      c.genericMethods?.has(name) ||
+      c.genericMethods?.has(`get:${name}`) ||
+      c.genericMethods?.has(`set:${name}`) ||
+      c.fields.has(name)
+    )
+      return false;
   return true;
 }

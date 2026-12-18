@@ -353,8 +353,17 @@ test("native functions get unwind tables and wasm32-wasi functions do not", () =
   expect(emitLlvmModule(module)).toMatch(/^attributes #0 = \{ sanitize_address uwtable \}$/m);
   const wasi = emitLlvmModule(module, { wasi: true, pointerBits: 32, sanitizeAttributes: false });
   expect(wasi).not.toContain("uwtable");
-  // A group needs an attribute: an ignored string attribute stands in.
-  expect(wasi).toMatch(/^attributes #0 = \{ "scriptc-function" \}$/m);
+  // A group needs an attribute: the module's SIMD128 target feature, which a
+  // WASI build carries by default, stands in.
+  expect(wasi).toMatch(/^attributes #0 = \{ "target-features"="\+simd128" \}$/m);
+  // Without the feature an ignored string attribute stands in.
+  const plain = emitLlvmModule(module, {
+    wasi: true,
+    pointerBits: 32,
+    sanitizeAttributes: false,
+    wasmSimd: false,
+  });
+  expect(plain).toMatch(/^attributes #0 = \{ "scriptc-function" \}$/m);
 });
 
 test("inline RC inlines every fast path at speed and keeps box releases as calls in release", () => {
@@ -953,6 +962,84 @@ test("synchronous bodies load the active exception cell once for all pending che
   const looped = body(emitLlvmModule({ ...moduleFor([spin]), workers: true }, elf), "sc_f_work");
   expect(looped.match(/= load atomic i32, ptr @scr_exc_flag monotonic/g)).toHaveLength(1);
   expect(looped).not.toContain("unordered");
+});
+
+test("console.trace tests the pending exception after its write; console.log does not", () => {
+  // console.trace formats an Error stack, and a program's own
+  // Error.prepareStackTrace refuses that format with the named Error, so the
+  // intrinsic leaves an exception pending and the emitter unwinds on it
+  // right after the call (may-throw.ts seeds the same intrinsic).
+  const intrinsic = (name: "console.log" | "console.trace", fnName: string): IrFunction => ({
+    name: fnName,
+    params: [],
+    returnType: VOID,
+    locals: [],
+    body: [{ kind: "exprStmt", expr: { kind: "intrinsic", name, args: [], type: VOID, loc }, loc }],
+    loc,
+  });
+  const base = moduleFor([]);
+  const llvm = emitLlvmModule({
+    ...base,
+    functions: [
+      ...base.functions,
+      intrinsic("console.trace", "traces"),
+      intrinsic("console.log", "logs"),
+    ],
+  });
+  const bodyOf = (name: string): string => {
+    const lines = llvm.split("\n");
+    const start = lines.findIndex((line) => line.endsWith(`{ ; ${name}`));
+    expect(start).toBeGreaterThanOrEqual(0);
+    return lines.slice(start, lines.indexOf("}", start)).join("\n");
+  };
+  expect(bodyOf("traces")).toContain("call void @scr_console_trace");
+  expect(bodyOf("traces")).toMatch(PENDING_CHECK);
+  expect(bodyOf("logs")).toContain("call void @scr_console_log");
+  expect(bodyOf("logs")).not.toMatch(PENDING_CHECK);
+});
+
+test("workerThreads decides the program's own storage, not the runtime units", () => {
+  // A function used as a value and a module variable are program storage.
+  const value: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "closure",
+      fnName: "work",
+      captures: [],
+      type: { kind: "func", params: [], ret: VOID },
+      loc,
+    },
+    loc,
+  };
+  const mod = moduleFor([value]);
+  const withGlobal: IrModule = {
+    ...mod,
+    // A declared function has no captures, so a value of it is the interned
+    // closure global.
+    functions: mod.functions.map(({ captures: _captures, ...fn }) => fn),
+    globals: [{ id: "%g.main.count", name: "count", type: F64, mutable: true }],
+  };
+  const options = { targetTriple: "x86_64-unknown-linux-gnu" };
+
+  // MessageChannel only: the worker-mode runtime units are linked, but
+  // compiled code runs on one thread, so its storage stays ordinary.
+  const units = emitLlvmModule({ ...withGlobal, workers: true, workerThreads: false }, options);
+  expect(units).toMatch(/@sc_fc_work = internal global %ScrClosure/);
+  expect(units).toMatch(/@sc_g_main_count = internal global double/);
+
+  // A Worker can run compiled code on another thread: the same storage is
+  // thread-local, and so is the runtime's (its units are worker-mode).
+  const threaded = emitLlvmModule({ ...withGlobal, workers: true, workerThreads: true }, options);
+  // ELF executables use the local-exec TLS model.
+  expect(threaded).toMatch(
+    /@sc_fc_work = internal thread_local(?:\(localexec\))? global %ScrClosure/,
+  );
+  expect(threaded).toMatch(
+    /@sc_g_main_count = internal thread_local(?:\(localexec\))? global double/,
+  );
+  const errorVts = /@scr_error_vts = external thread_local(?:\(localexec\))? global/;
+  expect(units).toMatch(errorVts);
+  expect(threaded).toMatch(errorVts);
 });
 
 test("emission reports the module's runtime features it computed", () => {

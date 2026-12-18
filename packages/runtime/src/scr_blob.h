@@ -6,6 +6,8 @@
 
 #include "scr_dyn.h"
 
+#include <stdatomic.h>
+
 /* ── Blob / File (scr_blob.c) ──────────────────────────────────────────
  * Node 24's lib/internal/blob.js and file.js: immutable bytes copied from
  * the sources at construction, shared by slices and structured clones.
@@ -44,9 +46,19 @@ bool scr_blob_body_info(const ScrDyn *value, ScrBytes **bytes, ScrStr **type);
  * (the Blob frees the source record itself). Slices
  * share the source (rc), so scr_blob_from_source moves the source's
  * reference in, borrows type, and answers +1 (NULL with the exception
- * pending). */
+ * pending).
+ *
+ * A resolved object URL's Blob and its clones keep the source too, and a
+ * message payload carries it to the receiving thread, so rc is atomic and
+ * the read and release hooks run on whichever thread holds a reference:
+ * they must not touch per-thread state beyond their own allocation and
+ * exception store, and the context must not own a value another thread
+ * created (a ScrStr's release, for one, updates the releasing thread's
+ * audit count and caches). scr_fs_blob.c keeps the path as plain bytes,
+ * reads the held descriptor with pread and stats the file, so concurrent
+ * readers share it safely. */
 typedef struct ScrBlobSource {
-  size_t rc; /* the Blob unit's slices' references */
+  _Atomic size_t rc; /* every Blob, clone, resolved copy and payload reference */
   void *ctx;
   bool (*read)(void *ctx, size_t off, size_t len, uint8_t *dst);
   void (*release)(void *ctx);
@@ -174,6 +186,11 @@ bool scr_dyn_process_stdio_is(const ScrDyn *value);
  * stream object's getColorDepth or hasColors function for that member name
  * (+1), NULL for any other name; and the release of both at exit. */
 ScrDyn *scr_tty_colors_method(const char *key, size_t length);
+/* The emitter's static getColorDepth/hasColors calls (lib-shared.ts): Node's
+ * color depth over the environment object, and hasColors over up to two
+ * arguments plus their count. */
+double scr_tty_color_depth_static(const ScrDyn *env);
+bool scr_tty_has_colors_static(const ScrDyn *first, const ScrDyn *second, double argc);
 /* Console colorMode 'auto': Node's shouldColorize over the target — the
  * environment's FORCE_COLOR first, then the terminal's color depth. */
 bool scr_tty_console_auto_colors(bool is_tty);

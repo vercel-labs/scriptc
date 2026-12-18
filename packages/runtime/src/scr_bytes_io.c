@@ -22,6 +22,13 @@ static ScrArrOps scr_bytes_io_bytes_ops = { scr_bytes_retain_v, scr_bytes_releas
 #ifndef O_SYNC
 #define O_SYNC 0 /* Windows CRT opens have no separate synchronous flag. */
 #endif
+#if defined(_WIN32) && defined(_O_NOINHERIT)
+#define SCR_FS_OPEN_NOINHERIT _O_NOINHERIT
+#elif defined(O_CLOEXEC)
+#define SCR_FS_OPEN_NOINHERIT O_CLOEXEC
+#else
+#define SCR_FS_OPEN_NOINHERIT 0
+#endif
 #ifdef __APPLE__
 #include <sys/stat.h> /* lchmod(2) — the fs.lchmodSync ladder's real tail */
 #endif
@@ -923,6 +930,12 @@ static void scr_fs_flag_invalid(const ScrStr *f) {
 static bool scr_fs_cb_open_bits(const ScrDyn *flag, const char *fallback, int *bits) {
   if (flag == NULL || scr_fs_dyn_absent(flag)) {
     *bits = scr_fs_flag_bits(fallback, strlen(fallback));
+    if (*bits < 0) {
+      ScrStr *text = scr_str_new(fallback, strlen(fallback));
+      scr_fs_flag_invalid(text);
+      scr_str_release(text);
+      return false;
+    }
     return true;
   }
   if (flag->kind == SCR_DYN_NUM) {
@@ -954,6 +967,7 @@ static double scr_fs_cb_open(const ScrStr *path, const ScrDyn *flag, double mode
   int bits;
   if (!scr_fs_cb_open_bits(flag, fallback, &bits)) return -1;
   if (scr_exc_pending()) return -1;
+  bits |= SCR_FS_OPEN_NOINHERIT;
   int fd = open(path->data, bits, (mode_t)mode);
   if (fd < 0) scr_fs_throw(errno, "open", path);
   return fd;
@@ -1495,6 +1509,58 @@ static bool scr_fs_cb_member_present(const ScrDyn *options, const char *name, bo
   return true;
 }
 
+/* fs.rm's options (validateRmdirOptions, then the force check): undefined
+ * or a function (the callback in the options position) means the defaults;
+ * anything else must be a non-array object. Its own enumerable members are
+ * copied once, in the object's own order (`{ ...defaults, ...options }`),
+ * and the copy is validated: recursive, retryDelay, maxRetries, then force.
+ * A member the copy carries is validated even when it is undefined. False
+ * with the exception pending, before anything is removed. */
+static bool scr_fs_cb_rm_options(const ScrDyn *options, bool *recursive, bool *force, double *max_retries,
+                                 double *retry_delay) {
+  *recursive = false;
+  *force = false;
+  *max_retries = 0;
+  *retry_delay = 100;
+  if (options->kind == SCR_DYN_UNDEF || options->kind == SCR_DYN_FUNC) return true;
+  if (options->kind == SCR_DYN_NULL || options->kind == SCR_DYN_ARR || scr_dyn_ref_is_array(options) ||
+      !scr_dyn_is_object(options)) {
+    scr_dyn_arg_type_fail("options", "of type object", options);
+    return false;
+  }
+  ScrDyn *copy = scr_dyn_new_obj();
+  ScrDyn *copied = scr_dyn_copy_data_properties(copy, options);
+  scr_dyn_release(copied);
+  bool ok = !scr_exc_pending();
+  static const char *const members[4] = {"recursive", "retryDelay", "maxRetries", "force"};
+  for (int i = 0; ok && i < 4; i++) {
+    if (!scr_fs_cb_option_present(copy, members[i])) continue;
+    ScrDyn *value = scr_fs_cb_option(copy, members[i]);
+    if (!value) {
+      ok = false;
+      break;
+    }
+    char name[32];
+    snprintf(name, sizeof name, "options.%s", members[i]);
+    bool boolean = i == 0 || i == 3;
+    if (boolean ? value->kind != SCR_DYN_BOOL : value->kind != SCR_DYN_NUM) {
+      scr_dyn_prop_type_fail(name, boolean ? "of type boolean" : "of type number", value);
+      ok = false;
+    } else if (i == 0) {
+      *recursive = value->v.b;
+    } else if (i == 3) {
+      *force = value->v.b;
+    } else {
+      ok = scr_bytes_validate_off(name, value->v.num, i == 1 ? 2147483647.0 : 4294967295.0);
+      if (i == 1) *retry_delay = value->v.num;
+      else *max_retries = value->v.num;
+    }
+    scr_dyn_release(value);
+  }
+  scr_dyn_release(copy);
+  return ok && !scr_exc_pending();
+}
+
 /* mkdir's options: a function (the callback) or nothing means the
  * defaults, a number or string is the mode, and an object may carry a
  * boolean recursive and a mode. */
@@ -1703,6 +1769,12 @@ static bool scr_fs_sync_member(const char *name) {
          !strcmp(name, "mkdtempSync");
 }
 
+#if defined(__APPLE__)
+__attribute__((weak)) void (*scr_fs_glob_callback_hook)(ScrDyn *args) = NULL;
+#else
+extern void (*scr_fs_glob_callback_hook)(ScrDyn *args) __attribute__((weak));
+#endif
+
 static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc) {
   /* The synchronous members share this entry with the error-first callbacks
    * (fs.callbackValue): a synchronous call has no callback slot and answers
@@ -1711,6 +1783,18 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
   /* fs.realpath.native is Node's realpath binding under a second name, so
    * both spellings take the realpath path. */
   const char *op = !strcmp(member->data, "realpath.native") ? "realpath" : member->data;
+  if (!strcmp(op, "glob")) {
+    if (scr_fs_glob_callback_hook == NULL) {
+      static const char message[] = "fs.glob stored as a value has no native lowering; call fs.glob directly";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+      return NULL;
+    }
+    ScrDyn *argv = scr_dyn_new_arr();
+    for (size_t i = 0; i < argc; i++) scr_dyn_arr_push(argv, scr_dyn_retain(args[i]));
+    scr_fs_glob_callback_hook(argv);
+    scr_dyn_release(argv);
+    return scr_exc_pending() ? NULL : scr_dyn_retain(scr_dyn_undefined());
+  }
   if (!strcmp(op, "cp")) {
     /* fs.cp(src, dest[, options], callback): makeCallback, then the option
      * and path validation (thrown), then the copy, whose error reaches the
@@ -1724,9 +1808,7 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
     if (!scr_fs_cb_chk(callback, "cb")) return NULL;
     ScrFsCp *job = scr_fs_cp_begin(scr_fs_cb_arg(args, argc, 0), scr_fs_cb_arg(args, argc, 1), options);
     if (!job) return NULL;
-    scr_fs_cp_run(job, true);
-    scr_fs_cp_free(job);
-    scr_fs_cb_schedule(callback, scr_exc_pending() ? NULL : scr_dyn_retain(scr_dyn_undefined()), NULL);
+    scr_fs_cp_cb(job, callback);
     return scr_dyn_retain(scr_dyn_undefined());
   }
   if (!strcmp(op, "statfs")) {
@@ -1848,8 +1930,7 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
   if (vector && !scr_fs_int_range_chk(scr_fs_cb_arg(args, argc, 0), "fd", 0, 2147483647.0, ">= 0 && <= 2147483647")) return NULL;
   ScrArr *vectors = vector ? scr_fs_cb_vectors(scr_fs_cb_arg(args, argc, 1)) : NULL;
   if (vector && !vectors) return NULL;
-  /* glob and rm keep the last argument as their callback. */
-  bool legacy = !strcmp(op, "glob") || !strcmp(op, "rm");
+  bool legacy = !strcmp(op, "rm");
   size_t slot = timestamp ? 3 : legacy ? (argc ? argc - 1 : 0) : scr_fs_cb_slot(op, args, argc);
   const ScrDyn *callback = scr_fs_cb_arg(args, argc, slot);
   /* These check their callback after the arguments Node validates first
@@ -2026,6 +2107,16 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
     scr_str_release(path);
     return scr_dyn_retain(scr_dyn_undefined());
   }
+  /* rm validates its path, then its options; every option read and check
+   * finishes before the removal, and a failing one throws at the call. A
+   * function in the options position (fs.rm(path, cb)) is the callback. */
+  bool rm_recursive = false, rm_force = false;
+  double rm_max_retries = 0, rm_retry_delay = 100;
+  if (!strcmp(op, "rm") &&
+      !scr_fs_cb_rm_options(ARG(1), &rm_recursive, &rm_force, &rm_max_retries, &rm_retry_delay)) {
+    scr_str_release(path);
+    return NULL;
+  }
   if (timestamp && !timestamp_fd && !scr_fs_callback_times(ARG(1), ARG(2), false, &access, &modified)) { scr_str_release(path); return NULL; }
   if ((timestamp_fd || !strcmp(op, "fchown")) && !scr_fs_int_range_chk(ARG(0), "fd", 0, 2147483647.0, ">= 0 && <= 2147483647")) return NULL;
   double chmod_mode = 0, open_mode = 0666;
@@ -2095,12 +2186,24 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
     scr_dyn_release(encoding);
   } else if (!strcmp(op, "writeFile") || !strcmp(op, "appendFile")) {
     const ScrDyn *options = ARG(2);
-    ScrDyn *encoding = options->kind == SCR_DYN_STR ? scr_dyn_retain((ScrDyn *)options) : scr_fs_cb_option(options, "encoding");
-    ScrStr *codec = encoding && encoding->kind == SCR_DYN_STR ? scr_str_retain(encoding->v.str) : scr_str_new("utf8", 4);
+    /* A Buffer or view writes its raw window: the conversion reads no option
+     * at all (Node's writeFile reads options.encoding exactly twice, in
+     * getOptions, for view data — a third read here would run a stateful
+     * getter one time too many, and a throw from it must never reach the
+     * open below). A string re-reads the encoding for Buffer.from, as Node
+     * does at the call. */
+    ScrDyn *encoding = NULL;
+    ScrStr *codec = NULL;
+    if (ARG(1)->kind != SCR_DYN_BYTES) {
+      encoding = options->kind == SCR_DYN_STR ? scr_dyn_retain((ScrDyn *)options) : scr_fs_cb_option(options, "encoding");
+      codec = encoding && encoding->kind == SCR_DYN_STR ? scr_str_retain(encoding->v.str) : scr_str_new("utf8", 4);
+    }
     ScrBytes *data = scr_fs_write_data_bytes(ARG(1), encoding, codec);
-    scr_str_release(codec);
-    scr_dyn_release(encoding);
-    if (data) {
+    if (codec) scr_str_release(codec);
+    if (encoding) scr_dyn_release(encoding);
+    /* Never open (and, for the path form, truncate) the target when the
+     * conversion left an exception pending. */
+    if (data && !scr_exc_pending()) {
       double fd = write_descriptor ? write_fd : -1;
       if (!write_descriptor) {
         /* The mode and flag were parsed synchronously above, after the path
@@ -2132,7 +2235,7 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
       else if (first) scr_str_release(first);
     } else scr_fs_mkdir_mode(path, mkdir_mode);
   } else if (!strcmp(op, "mkdtemp")) result = scr_fs_cb_encoded_path(scr_fs_mkdtemp_async(path), ARG(1));
-  else if (!strcmp(op, "rm")) scr_fs_rm_opts_retry(path, scr_fs_cb_option_bool(ARG(1), "recursive"), scr_fs_cb_option_bool(ARG(1), "force"), scr_fs_cb_option_number(ARG(1), "maxRetries", 0), scr_fs_cb_option_number(ARG(1), "retryDelay", 100));
+  else if (!strcmp(op, "rm")) scr_fs_rm_opts_retry(path, rm_recursive, rm_force, rm_max_retries, rm_retry_delay);
   else if (!strcmp(op, "rmdir")) scr_fs_rmdir(path);
   else if (!strcmp(op, "unlink")) scr_fs_unlink(path);
   else if (!strcmp(op, "chmod")) scr_fs_chmod(path, chmod_mode);
@@ -2199,11 +2302,6 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
   else if (!strcmp(op, "open")) {
     double opened = scr_fs_cb_open(path, ARG(1), open_mode, "r");
     if (!scr_exc_pending()) result = scr_dyn_new_num(opened);
-  } else if (!strcmp(op, "glob")) {
-    /* Direct fs.glob calls lower to scr_fs_glob_callback (scr_glob.c); a
-     * stored fs.glob value is not supported. */
-    const char *message = "fs.glob stored as a value has no native lowering; call fs.glob directly";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, strlen(message), "SC2020");
   } else if (!strcmp(op, "write") && ARG(1)->kind == SCR_DYN_STR) {
     /* write(fd, string[, position[, encoding]], callback): a non-number
      * position writes at the current offset; the encoding defaults to
@@ -2778,18 +2876,53 @@ static ScrBytes *scr_buffer_from_dyn_impl(const ScrDyn *value, const ScrStr *enc
   }
   if (value->kind == SCR_DYN_HANDLE && value->v.handle.tag == SCR_DYNH_DATE) {
     /* Node's from() finds no length, buffer or Buffer shape on a Date and
-     * falls to Symbol.toPrimitive, whose "string" hint renders the date as
-     * its toString does. */
-    ScrStr *text = scr_dyn_to_string(value, NULL);
-    if (!text || scr_exc_pending()) {
-      scr_str_release(text);
-      return NULL;
+     * tests typeof value[Symbol.toPrimitive]; a callable member is read again
+     * and called with the "string" hint. Only a string answer becomes bytes:
+     * from() keeps its own argument check for every other answer, so a
+     * number, null or object answer is ERR_INVALID_ARG_TYPE for the Date
+     * rather than text. A Date that owns no such member inherits
+     * Date.prototype's conversion and keeps its class's toString text; an own
+     * member that is not callable shadows that inherited conversion and
+     * leaves the argument check in charge too. */
+    bool present = false;
+    ScrDyn *method = scr_dyn_to_primitive_method(value, &present);
+    if (!method && scr_exc_pending()) return NULL;
+    ScrDyn *primitive = NULL;
+    if (method) {
+      ScrStr *hint = scr_str_new("string", sizeof "string" - 1);
+      ScrDyn *argument = scr_dyn_new_str(hint);
+      scr_str_release(hint);
+      scr_dyn_this_push_dyn(value);
+      primitive = scr_dyn_call(method, &argument, 1, "Symbol.toPrimitive");
+      scr_dyn_this_pop();
+      scr_dyn_release(argument);
+      scr_dyn_release(method);
+      if (!primitive) return NULL;
     }
-    ScrBytes *out = scr_buffer_from_dyn_str(text, encoding, second);
-    scr_str_release(text);
-    return out;
+    if (primitive) {
+      if (primitive->kind == SCR_DYN_STR) {
+        ScrBytes *out = scr_buffer_from_dyn_str(primitive->v.str, encoding, second);
+        scr_dyn_release(primitive);
+        return out;
+      }
+      scr_dyn_release(primitive);
+    } else if (!present) {
+      ScrStr *text = scr_dyn_to_string(value, NULL);
+      if (!text || scr_exc_pending()) {
+        scr_str_release(text);
+        return NULL;
+      }
+      ScrBytes *out = scr_buffer_from_dyn_str(text, encoding, second);
+      scr_str_release(text);
+      return out;
+    }
+    /* The member answered a non-string, which leaves from()'s own argument
+     * validation in charge below. */
   }
-  if (value->kind == SCR_DYN_TYPED_REF || value->kind == SCR_DYN_HANDLE) {
+  if (value->kind == SCR_DYN_TYPED_REF ||
+      (value->kind == SCR_DYN_HANDLE && value->v.handle.tag != SCR_DYNH_DATE)) {
+    /* A Date that reached here answered a non-string from its member; its
+     * own path above leaves from()'s argument check to refuse it below. */
     return scr_buffer_from_refusal("with an opaque reference");
   }
   char detail[64];
@@ -2989,10 +3122,11 @@ static bool scr_fs_utf8_encoding(const ScrDyn *enc) {
 }
 
 /* getOptions: null, undefined and functions take the defaults; a string
- * is the encoding; any other non-object throws ERR_INVALID_ARG_TYPE. The
- * encoding (the string, or an object's `encoding` member) then goes
- * through assertEncoding unless it is 'buffer': Node throws
- * ERR_INVALID_ARG_VALUE for any truthy value Buffer.isEncoding rejects. */
+ * is the encoding; any other non-object throws ERR_INVALID_ARG_TYPE. Node
+ * reads `encoding` for its `!== 'buffer'` guard and, unless that answer is
+ * exactly 'buffer', reads it again and asserts the second answer through
+ * assertEncoding, which throws ERR_INVALID_ARG_VALUE for a truthy value
+ * Buffer.isEncoding rejects. */
 static bool scr_fs_encoding_chk(const ScrDyn *opts) {
   if (opts->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(opts);
@@ -3016,18 +3150,20 @@ static bool scr_fs_encoding_chk(const ScrDyn *opts) {
     enc = enc_owned;
   }
   bool valid = true;
-  if (scr_fs_dyn_absent(enc)) valid = true;
-  else if (enc->kind == SCR_DYN_STR) {
-    if (enc->v.str->len == 0) valid = true; /* falsy: assertEncoding's `encoding &&` gate */
-    else valid = scr_bytes_is_encoding(enc->v.str) || scr_fs_str_is(enc->v.str, "buffer");
-  } else if (enc->kind == SCR_DYN_BOOL && !enc->v.b) {
-    valid = true;
-  } else if (enc->kind == SCR_DYN_NUM && (enc->v.num == 0 || enc->v.num != enc->v.num)) {
-    valid = true; /* 0, NaN */
-  } else {
-    valid = false;
+  if (!(enc->kind == SCR_DYN_STR && scr_fs_str_is(enc->v.str, "buffer"))) {
+    if (opts->kind != SCR_DYN_STR) {
+      ScrDyn *asserted = scr_dyn_option_read(opts, "encoding", 8);
+      if (asserted == NULL) {
+        scr_dyn_release(enc_owned);
+        return false;
+      }
+      scr_dyn_release(enc_owned);
+      enc_owned = asserted;
+      enc = asserted;
+    }
+    valid = !scr_dyn_truthy(enc) || (enc->kind == SCR_DYN_STR && scr_bytes_is_encoding(enc->v.str));
+    if (!valid) scr_dyn_arg_value_fail("encoding", "is invalid encoding", enc);
   }
-  if (!valid) scr_dyn_arg_value_fail("encoding", "is invalid encoding", enc);
   scr_dyn_release(enc_owned);
   return valid;
 }
@@ -3677,26 +3813,8 @@ void scr_fs_stream_opts_chk(const ScrDyn *path, const ScrDyn *opts, const ScrStr
 ScrStr *scr_fs_stream_path(const ScrDyn *value) { return scr_fs_checked_path(value, "path"); }
 
 int scr_fs_stream_flags(const ScrDyn *flag, const char *fallback) {
-  bool absent = scr_fs_dyn_absent(flag);
-  const char *f = absent ? fallback : flag->kind == SCR_DYN_STR ? flag->v.str->data : NULL;
-  if (!f) {
-    static const char message[] = "Runtime numeric filesystem flags have no portable native lowering";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-    return -1;
-  }
-  int bits = absent ? scr_fs_flag_bits(fallback, strlen(fallback))
-                    : scr_fs_flag_bits(flag->v.str->data, flag->v.str->len);
-  if (bits < 0) {
-    if (!absent) {
-      scr_fs_flag_invalid(flag->v.str);
-    } else {
-      /* the compiler's own fallback is a name from the table; a miss here
-       * still refuses through the same safe message */
-      ScrStr *text = scr_str_new(fallback, strlen(fallback));
-      scr_fs_flag_invalid(text);
-      scr_str_release(text);
-    }
-  }
+  int bits = 0;
+  if (!scr_fs_cb_open_bits(flag, fallback, &bits)) return -1;
   return bits;
 }
 

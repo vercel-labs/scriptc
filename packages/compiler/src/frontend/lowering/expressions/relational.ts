@@ -1,5 +1,6 @@
 /* instanceof and in, including private-name and runtime-key in. */
 import { withoutParentheses } from "../../outer-expressions.js";
+import { processStreamHasMethod, processStreamMemberOf } from "../builtins/process.js";
 import { classSymbolKeyOf } from "../symbol-fields.js";
 import { literalRegistrySlot } from "../symbol-methods.js";
 import { reprototypedGuard, reprototypedReceiver } from "../reprototyped-reads.js";
@@ -48,6 +49,7 @@ import { lowerDgramSocketInstanceOf } from "../lower-dgram.js";
 import { lowerDnsResolverInstanceOf } from "../lower-dgram.js";
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { lowerZlibInstanceOf } from "../builtins/compression.js";
+import { lowerFsStreamInstanceOf } from "../builtins/filesystem.js";
 import { builtinModuleHasMember } from "../builtin-module-members.js";
 import {
   builtinNamespaceMemberTest,
@@ -450,17 +452,54 @@ function hostGlobalInstanceOfAnswer(
   };
 }
 
+/** The right operand's receiver, lowered for its effects: in
+ * `x instanceof ns.X509Certificate` the expression that produces `ns` (a
+ * call, a getter, a dynamic import) runs, and can throw, after the left
+ * value, as Node evaluates the operands in source order. The member read
+ * itself has no effects. Null for an imported class binding, and for a
+ * receiver that only reads a binding or a namespace token. */
+function x509NamespaceReceiver(lowerer: Lowerer, right: ts.Expression): IrExpr | null {
+  if (!ts.isPropertyAccessExpression(right)) return null;
+  const receiver = lowerer.lowerExpr(right.expression);
+  // A namespace token names the module without running anything; every
+  // other pure read is unobservable too.
+  if (receiver.kind === "moduleNsRef" || isSafeToDiscard(receiver)) return null;
+  return receiver;
+}
+
+/** A statically-decided answer whose operands still evaluate in source
+ * order, each exactly once: the left value, then the right operand's
+ * receiver (absent when it has no effects). */
+function staticInstanceOfAnswerAfter(
+  value: IrExpr,
+  receiver: IrExpr | null,
+  answer: boolean,
+  loc: SrcLoc,
+): IrExpr {
+  const stmts: IrStmt[] = [];
+  if (!isSafeToDiscard(value)) stmts.push({ kind: "exprStmt", expr: value, loc });
+  if (receiver !== null) stmts.push({ kind: "exprStmt", expr: receiver, loc });
+  const result: IrExpr = { kind: "boolLit", value: answer, type: BOOL, loc };
+  if (stmts.length === 0) return result;
+  return { kind: "seqExpr", stmts, result, type: BOOL, loc };
+}
+
 /** `x instanceof crypto.X509Certificate`: a statically typed certificate
  * is one, a dynamic value answers from its handle's tag, and any other
- * value is not one. */
+ * value is not one. The right operand's receiver still evaluates after the
+ * left value, before the test answers. */
 function lowerX509InstanceOf(
   lowerer: Lowerer,
   expr: ts.BinaryExpression,
   loc: SrcLoc,
 ): IrExpr | null {
   const right = expr.right;
+  // An optional access (`x!?.X509Certificate`) can produce `undefined` at
+  // run time, and Node then throws for a non-object right operand; only a
+  // plain member read can take the fast path.
   const isX509 =
     (ts.isPropertyAccessExpression(right) &&
+      right.questionDotToken === undefined &&
       right.name.text === "X509Certificate" &&
       lowerer.builtinNamespaceModuleOf(right.expression) === "crypto") ||
     (ts.isIdentifier(right) &&
@@ -470,15 +509,38 @@ function lowerX509InstanceOf(
       })());
   if (!isX509) return null;
   const value = lowerer.lowerExpr(expr.left);
-  if (isX509Type(lowerer, value.type)) return staticAnswerAfter(value, true, loc);
-  if (value.type.kind === "dyn")
-    return { kind: "libCall", fn: "crypto.x509IsDyn", args: [value], type: BOOL, loc };
+  const receiver = x509NamespaceReceiver(lowerer, right);
+  if (isX509Type(lowerer, value.type))
+    return staticInstanceOfAnswerAfter(value, receiver, true, loc);
+  if (value.type.kind === "dyn") {
+    if (receiver === null)
+      return { kind: "libCall", fn: "crypto.x509IsDyn", args: [value], type: BOOL, loc };
+    // The value reads once, before the receiver runs: the receiver may
+    // reassign what the value expression read.
+    const local = lowerer.declareHiddenLocal("%x509Value", value.type);
+    return {
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: local.id, init: value, loc },
+        { kind: "exprStmt", expr: receiver, loc },
+      ],
+      result: {
+        kind: "libCall",
+        fn: "crypto.x509IsDyn",
+        args: [varRef(local.id, value.type, loc)],
+        type: BOOL,
+        loc,
+      },
+      type: BOOL,
+      loc,
+    };
+  }
   /* A union holding a certificate (a populated certificate lookup, say):
    * the answer reads which arm the value carries, and a dynamic arm asks
    * its handle. */
   if (value.type.kind === "union") {
     const union = lowerer.unions.get(value.type.unionId);
-    if (!union) return staticAnswerAfter(value, false, loc);
+    if (!union) return staticInstanceOfAnswerAfter(value, receiver, false, loc);
     const local = lowerer.declareHiddenLocal("%x509Test", value.type);
     const reference = varRef(local.id, value.type, loc);
     const tagTest = (tag: number): IrExpr => ({
@@ -513,16 +575,18 @@ function lowerX509InstanceOf(
           ? answer
           : { kind: "logical", op: "||", left: result, right: answer, type: BOOL, loc };
     });
-    if (result === null) return staticAnswerAfter(value, false, loc);
+    if (result === null) return staticInstanceOfAnswerAfter(value, receiver, false, loc);
+    const stmts: IrStmt[] = [{ kind: "varDecl", localId: local.id, init: value, loc }];
+    if (receiver !== null) stmts.push({ kind: "exprStmt", expr: receiver, loc });
     return {
       kind: "seqExpr",
-      stmts: [{ kind: "varDecl", localId: local.id, init: value, loc }],
+      stmts,
       result,
       type: BOOL,
       loc,
     };
   }
-  return staticAnswerAfter(value, false, loc);
+  return staticInstanceOfAnswerAfter(value, receiver, false, loc);
 }
 
 /** `x instanceof C` for a program-declared class C. When x's static
@@ -602,6 +666,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   if (tlsServerTest !== null) return tlsServerTest;
   const rightClass = builtinClassRefOf(lowerer, expr.right);
   if (rightClass?.kind === "zlib") return lowerZlibInstanceOf(lowerer, expr, rightClass.mode, loc);
+  if (rightClass?.kind === "fsStream")
+    return lowerFsStreamInstanceOf(lowerer, expr, rightClass.readable, loc);
 
   if (rightClass?.kind === "collection") {
     const collection = rightClass.which === "Map" ? "map" : "set";
@@ -682,8 +748,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     const value = lowerer.lowerExpr(expr.left);
     // In a program that creates wrappers, a checked-dynamic value may be
     // one: the kind's prototype on its chain decides.
-    const wrapperKind = (["String", "Number", "Boolean"] as const).find((name) =>
-      lowerer.isStdlibGlobal(expr.right, name),
+    const wrapperKind = (["String", "Number", "Boolean", "BigInt", "Symbol"] as const).find(
+      (name) => lowerer.isStdlibGlobal(expr.right, name),
     );
     if (
       wrapperKind &&
@@ -765,7 +831,29 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     if (eventKind >= 0) {
       const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
       const kind: IrExpr = { kind: "numLit", value: eventKind, type: F64, loc };
-      return { kind: "libCall", fn: "event.is", args: [value, kind], type: BOOL, loc };
+      const test: IrExpr = {
+        kind: "libCall",
+        fn: "event.is",
+        args: [value, kind],
+        type: BOOL,
+        loc,
+      };
+      const load = lowerer.httpMemberReceiverLoad(expr.right, loc);
+      if (load === null) return test;
+      const held = lowerer.declareHiddenLocal("%eventTested", DYN);
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }, load],
+        result: {
+          kind: "libCall",
+          fn: "event.is",
+          args: [varRef(held.id, DYN, loc), kind],
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      };
     }
   }
   {
@@ -1316,13 +1404,12 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
         loc,
       );
     }
-    // `this instanceof Glob` in a JavaScript constructor function: the
-    // function's prototype against the value's prototype chain.
-    if (
-      constructor?.type.kind === "func" &&
-      isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
-      lowerer.dynConvertible(constructor.type)
-    ) {
+    // `value instanceof F` for a function value (a typed function
+    // declaration or expression included): Node's OrdinaryHasInstance over
+    // the function's CURRENT `prototype` — a writable slot a program may
+    // replace, so the answer comes from the value at run time, never from
+    // the static class graph.
+    if (constructor?.type.kind === "func" && lowerer.dynConvertible(constructor.type)) {
       const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
       return {
         kind: "libCall",
@@ -1527,11 +1614,11 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     })
   )
     return classInstanceOf(lowerer, lowerer.coerceToExpected(left, DYN), target, loc);
-  if (left.type.kind === "dyn" && target.def.name === "%Error" && !lowerer.errorPrototypeValues) {
-    return { kind: "dynTest", test: "error", value: left, type: BOOL, loc };
-  }
   // An object whose prototype chain reaches Error.prototype (an ES5
-  // constructor function inheriting from it) is an instance as well.
+  // constructor function inheriting from it, or Object.create over an
+  // error's prototype) is an instance as well. The marker test alone
+  // misses those objects, and a program need not name Error.prototype for
+  // one to exist (the prototype can come from Object.getPrototypeOf).
   if (left.type.kind === "dyn" && target.def.name === "%Error") {
     const local = lowerer.declareHiddenLocal("%instanceofValue", DYN);
     const value = varRef(local.id, DYN, loc);
@@ -1607,6 +1694,12 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
           arm.kind === "set" ||
           arm.kind === "record" ||
           arm.kind === "array" ||
+          // A Date is the scalar date kind, not a class instance: a
+          // compiled Date carries its time value and holds no per-class
+          // layout, so it is never an instance of a program class (a
+          // declared class extending Date is an object-kind arm of its
+          // own, with the prototype test below).
+          arm.kind === "date" ||
           arm.kind === "f64" ||
           arm.kind === "string" ||
           arm.kind === "bool" ||
@@ -2886,6 +2979,15 @@ export function lowerInExpression(
     const has = consoleHasKey(lowerer, expr.left, loc);
     if (has) return has;
   }
+  // `'ref' in stream` for a process stream value (a `const` alias included,
+  // however its annotation widens it): the stream model always answers its
+  // unconditional methods, so the check is a static true.
+  {
+    const member = processStreamMemberOf(lowerer, expr.right);
+    const key = lowerer.foldedStringKeyOf(expr.left);
+    if (member !== null && key !== null && processStreamHasMethod(member, key))
+      return { kind: "boolLit", value: true, type: BOOL, loc };
+  }
   // `#name in obj` — the ergonomic brand check (ES2022) — resolves
   // before any string-key machinery: the left operand is a private
   // NAME, not a value.
@@ -3663,6 +3765,24 @@ export function lowerInExpression(
         continue;
       }
       const shape = arm.kind === "record" ? lowerer.shapes.get(arm.shapeId) : undefined;
+      // A typed array arm (`Uint8Array | undefined`, `Uint8Array |
+      // Float64Array`): a literal member name answers Node's prototype
+      // chain for the arm's kind, exactly the lone-receiver path below.
+      // An element index and a Buffer-only name depend on the value and
+      // keep the fence.
+      if (arm.kind === "bytes") {
+        if (key === "-0" || String(Number(key)) === key) {
+          staticAnswers = false;
+          break;
+        }
+        const has = typedArrayHasMember(key, arm.elem === "u8");
+        if (has === null) {
+          staticAnswers = false;
+          break;
+        }
+        answers.push({ tag, has, arm });
+        continue;
+      }
       if (!shape || shape.tuple) {
         staticAnswers = false;
         break;

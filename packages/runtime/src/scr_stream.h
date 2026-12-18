@@ -444,6 +444,9 @@ extern struct ScrDyn *(*scr_stream_iterator_hook)(ScrStream *s, struct ScrDyn *c
 struct ScrDyn *scr_stream_dyn_iterator(ScrStream *s, struct ScrDyn *const *args, size_t argc);
 /* The native readable stream behind a checked-dynamic value (+1), or NULL. */
 ScrStream *scr_stream_native_readable_of_dyn(const struct ScrDyn *value);
+/* The native stream behind a checked-dynamic value (+1), either side, or
+ * NULL for a value that holds none. */
+ScrStream *scr_stream_native_of_dyn(const struct ScrDyn *value);
 /* for await over a checked-dynamic value in a program with streams
  * (scr_stream_ops.c): a native readable stream iterates as a typed loop
  * does; any other value takes scr_dyn_async_iterator_open. */
@@ -666,6 +669,7 @@ ScrPromise *scr_sp_pipeline_stages_opts(double n, ScrStream **streams, double co
                                         ScrDyn *outer, ScrAbortAddFn add);
 double scr_stream_prop(ScrStream *s, const char *name);
 ScrError *scr_stream_errored(ScrStream *s); /* +1 or NULL */
+bool scr_stream_is_destroyed(const ScrStream *s);
 /* stream.isDestroyed / isErrored / isDisturbed / isReadable / isWritable
  * (`which` 0 to 4, in that order): a boolean, or null where Node answers
  * null. scr_stream_util_is_dyn takes any checked-dynamic value: a native stream

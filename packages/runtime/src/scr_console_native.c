@@ -1058,10 +1058,16 @@ void scr_console_inst_clear(ScrDyn *console) {
 /* console.trace on an instance: "Trace[: text]" and the captured frames,
  * written to the instance's stderr as one chunk, under its indentation.
  * The frames are scriptc's own function and file text (SEMANTICS.md
- * divergence 11). Borrows text. */
+ * divergence 11). Node prints an object whose `stack` its formatter
+ * produced, so a program's own Error.prepareStackTrace refuses the trace by
+ * name. Borrows text. */
 void scr_console_inst_trace(ScrDyn *console, ScrStr *text) {
   ScrConsoleInst *inst = scr_console_inst_of(console, "console.trace");
   if (!inst) return;
+  if (scr_error_prepare_stack_trace_custom()) {
+    scr_error_prepare_stack_trace_refuse();
+    return;
+  }
   ScrStr *head = text->len == 0 ? scr_str_new("Trace", 5) : scr_str_new("Trace: ", 7);
   ScrStr *body = scr_str_concat(head, text);
   ScrStr *frames = scr_stack_capture();
@@ -1237,7 +1243,12 @@ static ScrStr *scr_console_trace_line(ScrStr *text) {
 }
 
 /* console.trace: the heading from formatWithOptions over the arguments,
- * then the captured frames, to the instance's stderr. */
+ * then the captured frames, to the instance's stderr. Node prints an object
+ * whose `stack` its formatter produced, so a program's own
+ * Error.prepareStackTrace refuses the trace by name. The check runs after
+ * the heading formatted, as Node formats the arguments before it reads the
+ * formatter: formatting runs program code (%s with an own `toString`), and
+ * that code can install or restore the formatter before the frames. */
 void scr_console_inst_trace_args(ScrDyn *console, ScrDyn *pack) {
   ScrConsoleInst *inst = scr_console_inst_peek(console);
   bool global = inst == NULL && scr_console_is_global_value(console);
@@ -1252,6 +1263,11 @@ void scr_console_inst_trace_args(ScrDyn *console, ScrDyn *pack) {
     text = inst != NULL ? scr_console_inst_format(inst, 1, "console.trace", pack)
                         : scr_console_global_format(pack, "console.trace", 1);
     if (text == NULL) return;
+  }
+  if (scr_error_prepare_stack_trace_custom()) {
+    scr_str_release(text);
+    scr_error_prepare_stack_trace_refuse();
+    return;
   }
   ScrStr *line = scr_console_trace_line(text);
   if (inst != NULL) scr_console_inst_print(inst, 1, line);

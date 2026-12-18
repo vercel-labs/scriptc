@@ -24,6 +24,7 @@ import {
 import { cleanFuncAdaptable } from "../coercions/function-adapters.js";
 import { checkedNarrowOperand } from "../coercions/unions.js";
 import { type Lowerer, jsFuncNameOf } from "../lowerer.js";
+import { processStreamMemberOf } from "../builtins/process.js";
 import { refuseCopiedStore } from "../structural-instances.js";
 import { recordMayKeepSource } from "../record-sources.js";
 import { recordStringCall } from "../record-links.js";
@@ -1259,8 +1260,18 @@ function lowerConstructorGlobalTypeofTest(
   for (const [a, b] of operandPairs(expr)) {
     if (!ts.isTypeOfExpression(a) || !ts.isStringLiteral(b)) continue;
     const answer = constructorGlobalTypeof(lowerer, a.expression);
-    if (answer !== null)
-      return { kind: "boolLit", value: (answer === b.text) !== negated, type: BOOL, loc };
+    if (answer !== null) {
+      const verdict: IrExpr = {
+        kind: "boolLit",
+        value: (answer === b.text) !== negated,
+        type: BOOL,
+        loc,
+      };
+      const load = lowerer.httpMemberReceiverLoad(a.expression, loc);
+      return load === null
+        ? verdict
+        : { kind: "seqExpr", stmts: [load], result: verdict, type: BOOL, loc };
+    }
   }
   return null;
 }
@@ -1329,6 +1340,12 @@ export function ensureString(
   if (e.type.kind === "bytes") {
     // Preserve the runtime brand: typed arrays join numeric elements,
     // while a Buffer stored in a Uint8Array slot decodes its bytes.
+    const boxed: IrExpr = { kind: "dynFrom", value: e, type: DYN, loc: e.loc };
+    return { kind: "toString", operand: boxed, type: STRING, loc: e.loc };
+  }
+  if (e.type.kind === "procStream") {
+    // String(stream) / `${stream}`: the stream object's Object.prototype
+    // toString ("[object Object]"), through the boxed handle.
     const boxed: IrExpr = { kind: "dynFrom", value: e, type: DYN, loc: e.loc };
     return { kind: "toString", operand: boxed, type: STRING, loc: e.loc };
   }
@@ -1988,6 +2005,106 @@ function strictUndeclaredWrite(
     : strictUndeclaredWriteValue(lowerer, name, rhs, loc);
 }
 
+/** `u < s` where `u` is a `string | undefined` union (a RegExp capture or an
+ * unchecked index read): ToPrimitive/ToNumber of an absent value is NaN, so
+ * every relational comparison with it is false; a present value compares as
+ * its string. The operands are evaluated once. Null when neither side has
+ * that shape, or when the other side is not a string (its numeric
+ * conversion would change the result). */
+function lowerOptionalStringCompare(
+  lowerer: Lowerer,
+  left: IrExpr,
+  right: IrExpr,
+  op: "<" | "<=" | ">" | ">=",
+  loc: SrcLoc,
+): IrExpr | null {
+  const optionalString = (
+    type: IrType,
+  ): { unionId: string; stringTag: number; undefinedTag: number } | null => {
+    if (type.kind !== "union") return null;
+    const def = lowerer.unions.get(type.unionId);
+    if (!def || def.arms.length !== 2) return null;
+    const undefinedTag = lowerer.armTag(type.unionId, UNDEFINED_T);
+    const stringTag = lowerer.armTag(type.unionId, STRING);
+    if (undefinedTag < 0 || stringTag < 0) return null;
+    return { unionId: type.unionId, stringTag, undefinedTag };
+  };
+  const leftOptional = optionalString(left.type);
+  const rightOptional = optionalString(right.type);
+  if (leftOptional === null && rightOptional === null) return null;
+  if (leftOptional === null && left.type.kind !== "string") return null;
+  if (rightOptional === null && right.type.kind !== "string") return null;
+  const stmts: IrStmt[] = [];
+  const stable = (value: IrExpr): IrExpr => {
+    /* A literal cannot change and runs no code; every other operand is
+     * evaluated into a hidden local here, in source order, because the other
+     * operand may write a variable this one reads. */
+    if (
+      value.kind === "strLit" ||
+      value.kind === "numLit" ||
+      value.kind === "boolLit" ||
+      value.kind === "unitLit"
+    )
+      return value;
+    const local = lowerer.declareHiddenLocal("%compareOperand", value.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: value, loc });
+    return varRef(local.id, value.type, loc);
+  };
+  const l = stable(left);
+  const r = stable(right);
+  // The absent arm makes the whole comparison false, whichever operand holds
+  // it; a present operand extracts the string arm.
+  let absent: IrExpr | null = null;
+  const addAbsent = (value: IrExpr, shape: { unionId: string; undefinedTag: number }): void => {
+    const test: IrExpr = {
+      kind: "unionIsTag",
+      unionId: shape.unionId,
+      tag: shape.undefinedTag,
+      negated: false,
+      value,
+      type: BOOL,
+      loc,
+    };
+    absent =
+      absent === null
+        ? test
+        : { kind: "logical", op: "||", left: absent, right: test, type: BOOL, loc };
+  };
+  if (leftOptional) addAbsent(l, leftOptional);
+  if (rightOptional) addAbsent(r, rightOptional);
+  const present = (value: IrExpr, shape: { unionId: string; stringTag: number } | null): IrExpr =>
+    shape === null
+      ? value
+      : {
+          kind: "unionNarrow",
+          unionId: shape.unionId,
+          tag: shape.stringTag,
+          value,
+          type: STRING,
+          loc,
+        };
+  const compare: IrExpr = {
+    kind: "strCmp",
+    op,
+    left: present(l, leftOptional),
+    right: present(r, rightOptional),
+    type: BOOL,
+    loc,
+  };
+  const result: IrExpr =
+    absent === null
+      ? compare
+      : {
+          kind: "ternary",
+          cond: absent,
+          then: { kind: "boolLit", value: false, type: BOOL, loc },
+          else_: compare,
+          type: BOOL,
+          loc,
+        };
+  return stmts.length === 0 ? result : { kind: "seqExpr", stmts, result, type: BOOL, loc };
+}
+
 export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr {
   fenceConsoleMutation(lowerer, expr);
   const loc = locOf(expr);
@@ -2597,6 +2714,22 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     // before its declaration ran keeps its checked read.
     if (test) return withTypeofTestCycleRead(lowerer, expr, test, loc);
   }
+  // A process stream value (a `const` alias widened to `unknown` included)
+  // is the stream object, never null: `stream === null` folds.
+  if (
+    op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+    op === ts.SyntaxKind.ExclamationEqualsEqualsToken
+  ) {
+    const negated = op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+    for (const [side, other] of [
+      [expr.left, expr.right],
+      [expr.right, expr.left],
+    ] as const) {
+      if (!ts.isNullLiteral(withoutParentheses(other))) continue;
+      if (processStreamMemberOf(lowerer, side) === null) continue;
+      return { kind: "boolLit", value: negated, type: BOOL, loc };
+    }
+  }
   // `Object.getPrototypeOf(value) === Object.prototype`: the plain-object
   // test, answered from the value's kind (a primitive, a Date, an array or a
   // class instance is not one), intercepted BEFORE the call lowers.
@@ -2983,6 +3116,11 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
         }
       }
       if (cmp && lowerer.dynConvertible(left.type) && lowerer.dynConvertible(right.type)) {
+        // A `string | undefined` operand compares statically: an absent
+        // value makes the comparison false, a present one compares as its
+        // string.
+        const optionalStrings = lowerOptionalStringCompare(lowerer, left, right, cmp, loc);
+        if (optionalStrings !== null) return optionalStrings;
         return {
           kind: "libCall",
           fn: "dyn.compare",
@@ -3107,8 +3245,24 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
       op === ts.SyntaxKind.GreaterThanToken ||
       op === ts.SyntaxKind.GreaterThanEqualsToken
     ) {
-      const big = left.type.kind === "bigint" ? left : right;
-      const num = left.type.kind === "f64" ? left : right;
+      const leftBig = left.type.kind === "bigint";
+      const big = leftBig ? left : right;
+      // `bigint.cmpNumber` takes the bigint operand first, so the number
+      // operand of `number <op> bigint` would otherwise be evaluated after
+      // the right one. JavaScript reads both operands left to right, so the
+      // number operand is held in a hidden local ahead of the call whenever
+      // either side does more than read: a read the bigint side may write
+      // (`held + 1 < setHeld()`, `box.n < setField()`), or a number operand
+      // whose own evaluation has effects (a call, an assignment). A pair that
+      // only reads keeps its place and costs nothing.
+      const prefix: IrStmt[] = [];
+      const holdNumberOperand = (operand: IrExpr): IrExpr => {
+        const tmp = lowerer.declareHiddenLocal("%bignum", F64);
+        prefix.push({ kind: "varDecl", localId: tmp.id, init: operand, loc });
+        return { kind: "varRef", localId: tmp.id, type: F64, loc };
+      };
+      const readsOnly = isReadOnlyEvaluation(left) && isReadOnlyEvaluation(right);
+      const num = leftBig ? right : readsOnly ? left : holdNumberOperand(left);
       const cmp: IrExpr = {
         kind: "libCall",
         fn: "bigint.cmpNumber",
@@ -3127,7 +3281,6 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
         loc,
       };
       const zero: IrExpr = { kind: "numLit", value: 0, type: F64, loc };
-      const leftBig = left.type.kind === "bigint";
       const cmpOp = leftBig
         ? op === ts.SyntaxKind.LessThanToken
           ? "<"
@@ -3153,7 +3306,7 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
       };
       return {
         kind: "seqExpr",
-        stmts: [{ kind: "varDecl", localId: cmpLocal.id, init: cmp, loc }],
+        stmts: [...prefix, { kind: "varDecl", localId: cmpLocal.id, init: cmp, loc }],
         result,
         type: BOOL,
         loc,
@@ -3569,6 +3722,9 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
         };
       }
       if (lowerer.dynConvertible(left.type) && lowerer.dynConvertible(right.type)) {
+        // `string | undefined` against a string compares statically.
+        const optionalStrings = lowerOptionalStringCompare(lowerer, left, right, cmpOp, loc);
+        if (optionalStrings !== null) return optionalStrings;
         return {
           kind: "libCall",
           fn: "dyn.compare",
@@ -4777,7 +4933,52 @@ function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
   // copied — at any depth of const copies — so any value that flows through
   // one is not literal and the pair keeps the ordinary lowering (SC1042 when
   // no operand representation fits).
-  return !literalValueAt(lowerer, node, new Set(), new Map());
+  return !literalValueAt(lowerer, node, new Set(), lowerer.currentLiteralValueMemo());
+}
+
+/** The checker symbols the literal-value proof has walked, across every pair
+ * and lowering pass since the last read. The proof's work is proportional to
+ * the program when one memo serves the pass (literalValueAt); a regression
+ * test reads this count for chains of different lengths instead of timing
+ * them. */
+let literalValueProofSymbols = 0;
+
+/** The proof symbols walked since the last read. */
+export function takeLiteralValueProofSymbols(): number {
+  const count = literalValueProofSymbols;
+  literalValueProofSymbols = 0;
+  return count;
+}
+
+/** While a test watches (watchLiteralValueProofContexts), the binding context
+ * that proved each memo entry, so the test can see whether a memo handed one
+ * instantiation of a generic body another instantiation's answer. Null in an
+ * ordinary build: the record would hold a symbol per entry for the whole
+ * pass. The context is the identity of the type mapper's memo for it
+ * (Lowerer.currentTypeMemo), which is one object per binding context. */
+let watchedLiteralValueProofContexts: Map<ts.Symbol, object> | null = null;
+
+/** The proof answers a memo handed to a binding context other than the one
+ * that proved them, since the last read. */
+let crossContextLiteralValueReads = 0;
+
+/** Start watching the binding context each literal-value answer is proved
+ * in. The proof reads the active type-parameter bindings, so a memo must
+ * never answer for a context other than the one it proved in
+ * (Lowerer.currentLiteralValueMemo); a regression test reads
+ * takeCrossContextLiteralValueReads for that. */
+export function watchLiteralValueProofContexts(): void {
+  watchedLiteralValueProofContexts = new Map();
+  crossContextLiteralValueReads = 0;
+}
+
+/** The answers a memo handed to another binding context than the one that
+ * proved them since the last read, and stop watching. */
+export function takeCrossContextLiteralValueReads(): number {
+  const count = crossContextLiteralValueReads;
+  watchedLiteralValueProofContexts = null;
+  crossContextLiteralValueReads = 0;
+  return count;
 }
 
 /** A literal expression whose runtime value the source fixes here. */
@@ -4799,7 +5000,12 @@ function isLiteralAtSource(expr: ts.Expression): boolean {
  * initializer, and only a const or a binding its file never writes may be
  * trusted to hold that initializer; a parameter or import has no such
  * initializer, and a call, an await or any other expression is not a
- * literal. */
+ * literal. `memo` keeps each declaration's answer for the rest of the
+ * binding context (Lowerer.currentLiteralValueMemo: the proof reads the
+ * active type-parameter bindings, so an answer proved inside one
+ * instantiation of a generic body is no other instantiation's answer), and
+ * `seen` is the DFS path being walked, so an initializer chain is proved
+ * once however many pairs read it. */
 function literalValueAt(
   lowerer: Lowerer,
   node: ts.Expression,
@@ -4846,6 +5052,9 @@ function literalValueAt(
   // A nested logical pair whose operands are both literal-valued (or fresh
   // references) answers one of them, so its own value is literal too: the
   // chain `(alwaysTrue && one && text) || "unused"` is fixed at the use.
+  // The operands are siblings, not ancestors: the walk removes every symbol
+  // it adds before it returns, so both share the one active set instead of
+  // copying the ancestry at every pair.
   if (
     ts.isBinaryExpression(expr) &&
     (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
@@ -4853,8 +5062,8 @@ function literalValueAt(
       expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
   )
     return (
-      literalValueAt(lowerer, expr.left, new Set(seen), memo) &&
-      literalValueAt(lowerer, expr.right, new Set(seen), memo)
+      literalValueAt(lowerer, expr.left, seen, memo) &&
+      literalValueAt(lowerer, expr.right, seen, memo)
     );
   if (!ts.isIdentifier(expr)) return false;
   const symbol = lowerer.checker.getSymbolAtLocation(expr);
@@ -4862,33 +5071,48 @@ function literalValueAt(
   if (symbol === undefined || declaration === undefined) return false;
   // A const referenced more than once (a chain where each step uses the
   // previous one twice) must not expand again per reference: one answer per
-  // declaration keeps the analysis linear in the program's size. The `seen`
-  // set is the in-progress path, so a cycle answers false instead of
-  // recursing.
+  // declaration, kept for the rest of the binding context, keeps the
+  // analysis linear in the program's size. The `seen` set is the in-progress
+  // DFS path, added on entry and removed in `finally`, so a cycle answers
+  // false instead of recursing and a sibling operand sees the ancestry its
+  // parent had.
   const cached = memo.get(symbol);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    // A watcher (watchLiteralValueProofContexts) compares the context the
+    // answer was proved in with the one asking for it.
+    const proved = watchedLiteralValueProofContexts?.get(symbol);
+    if (proved !== undefined && proved !== lowerer.currentTypeMemo())
+      crossContextLiteralValueReads++;
+    return cached;
+  }
+  literalValueProofSymbols++;
   if (seen.has(symbol)) return false;
   seen.add(symbol);
-  let result: boolean;
-  // A parameter's value comes from the caller and an import's from another
-  // module: neither has a literal initializer here.
-  if (!ts.isVariableDeclaration(declaration)) result = false;
-  else {
-    const list = declaration.parent;
-    const isConst = ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
-    // A binding the file writes can hold another value by the time the copy
-    // runs, whatever its initializer says.
-    if (!isConst && !bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration))
-      result = false;
-    else if (declaration.initializer === undefined) result = false;
-    else
-      result =
-        literalValueAt(lowerer, declaration.initializer, seen, memo) ||
-        producesReferenceValue(lowerer, declaration.initializer);
+  try {
+    let result: boolean;
+    // A parameter's value comes from the caller and an import's from another
+    // module: neither has a literal initializer here.
+    if (!ts.isVariableDeclaration(declaration)) result = false;
+    else {
+      const list = declaration.parent;
+      const isConst = ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+      // A binding the file writes can hold another value by the time the copy
+      // runs, whatever its initializer says.
+      if (!isConst && !bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration))
+        result = false;
+      else if (declaration.initializer === undefined) result = false;
+      else
+        result =
+          literalValueAt(lowerer, declaration.initializer, seen, memo) ||
+          producesReferenceValue(lowerer, declaration.initializer);
+    }
+    memo.set(symbol, result);
+    if (watchedLiteralValueProofContexts !== null)
+      watchedLiteralValueProofContexts.set(symbol, lowerer.currentTypeMemo());
+    return result;
+  } finally {
+    seen.delete(symbol);
   }
-  seen.delete(symbol);
-  memo.set(symbol, result);
-  return result;
 }
 
 /** Whether `expr` produces a reference value (object, array, function, map,

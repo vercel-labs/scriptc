@@ -180,18 +180,25 @@ const HTTP_REQUEST_OPTION_MODULES: ReadonlySet<string> = new Set([
   "node:https",
 ]);
 
+const WEBCRYPTO_HOST_OBJECT_TYPES: ReadonlySet<string> = new Set([
+  "Crypto",
+  "SubtleCrypto",
+  "CryptoKey",
+]);
+
 /** The WebCrypto interfaces whose values are checked-dynamic: the crypto
  * global, SubtleCrypto, CryptoKey handles and the algorithm dictionaries
  * (scr_webcrypto.c). */
 export const WEBCRYPTO_DYN_TYPES: ReadonlySet<string> = new Set([
-  "Crypto",
-  "SubtleCrypto",
-  "CryptoKey",
+  ...WEBCRYPTO_HOST_OBJECT_TYPES,
   "Algorithm",
   "KeyAlgorithm",
   "HmacImportParams",
   "HmacKeyAlgorithm",
   "CryptoKeyPair",
+  "EncapsulatedBits",
+  "EncapsulatedKey",
+  "MlKemParams",
   "EcKeyAlgorithm",
   "RsaHashedKeyAlgorithm",
   "EcKeyGenParams",
@@ -249,20 +256,14 @@ export const CRYPTO_KEY_OPTION_DYN_TYPES: ReadonlySet<string> = new Set([
   "X509CheckOptions",
 ]);
 
-export const FETCH_AMBIENT_TYPES = [
+const FETCH_HOST_OBJECT_TYPES = [
   "Response",
   "Request",
-  "ResponseInit",
-  "RequestInit",
   "Event",
   "CustomEvent",
   "MessageEvent",
   "CloseEvent",
   "EventTarget",
-  "AddEventListenerOptions",
-  "EventListenerOptions",
-  "EventInit",
-  "CustomEventInit",
   "AbortController",
   "AbortSignal",
   "URLPattern",
@@ -276,9 +277,6 @@ export const FETCH_AMBIENT_TYPES = [
   "ReadableByteStreamController",
   "ReadableStreamBYOBRequest",
   "ReadableStreamDefaultController",
-  "ReadableStreamReadResult",
-  "ReadableStreamReadValueResult",
-  "ReadableStreamReadDoneResult",
   "TransformStream",
   "TransformStreamDefaultController",
   "WritableStream",
@@ -290,14 +288,28 @@ export const FETCH_AMBIENT_TYPES = [
   "CompressionStream",
   "DecompressionStream",
   "TextDecoderStream",
-  "QueuingStrategy",
   "Blob",
   "File",
+] as const;
+
+const FETCH_OPTION_BAG_TYPES = [
+  "ResponseInit",
+  "RequestInit",
+  "AddEventListenerOptions",
+  "EventListenerOptions",
+  "EventInit",
+  "CustomEventInit",
+  "ReadableStreamReadResult",
+  "ReadableStreamReadValueResult",
+  "ReadableStreamReadDoneResult",
+  "QueuingStrategy",
   "BlobPropertyBag",
   "FilePropertyBag",
   "BlobOptions",
   "FileOptions",
 ] as const;
+
+export const FETCH_AMBIENT_TYPES = [...FETCH_HOST_OBJECT_TYPES, ...FETCH_OPTION_BAG_TYPES] as const;
 
 /** The DOM interfaces a page's runtime hands to a listener or callback: an
  * input, key or pointer event, or an element a callback parameter names,
@@ -313,6 +325,10 @@ export const DOM_CHECKED_DYN_TYPES = [
   "KeyboardEvent",
   "MouseEvent",
   "HTMLInputElement",
+  // The ErrorEvent a WebSocket error listener receives (Node's global
+  // WebSocket dispatches one): the runtime builds the event value, and its
+  // members read through the checked-dynamic view.
+  "ErrorEvent",
 ] as const;
 
 /** node:crypto's Cipheriv and Decipheriv names in @types/node. */
@@ -914,6 +930,77 @@ export class ShapeRegistry {
     }
     return id;
   }
+
+  /** Mints an empty placeholder shape for a recursive layout a caller builds
+   * from IR types rather than checker types (widenPublicParamRecord): a
+   * back-edge under construction names the placeholder, and the caller fills
+   * it with finalizePlaceholder once its fields are known. `description`
+   * names the placeholder the way a checker type's description names a
+   * recursive one. */
+  placeholder(description: string): string {
+    const id = recursivePlaceholderName(this, "r", description, (name) => this.byId.has(name));
+    const shape: IrRecordShape = { id, fields: [] };
+    this.byId.set(id, shape);
+    this.shapes.push(shape);
+    return id;
+  }
+
+  /** Completes a placeholder from `placeholder` with its computed field list
+   * and registers the structural key (first writer wins, as
+   * finalizeRecursive: the placeholder id stays authoritative for what
+   * already named it). */
+  finalizePlaceholder(
+    id: string,
+    fields: IrRecordField[],
+    indexValue?: IrType,
+    declaredOrder?: string[],
+    tuple = false,
+  ): void {
+    const shape = this.byId.get(id);
+    if (shape === undefined)
+      throw new InternalCompilerError(
+        "shape registry bug: finalizePlaceholder without a placeholder",
+      );
+    shape.fields = fields;
+    if (tuple) shape.tuple = true;
+    if (indexValue) shape.indexValue = indexValue;
+    // No journal entry: the placeholder itself is not an intern op (as with a
+    // checker type's recursive placeholder), so a replay must not meet a
+    // declared-order change naming a shape nothing interned. The widened
+    // layout has the source shape's field names, so it keeps their order.
+    if (declaredOrder !== undefined) shape.declaredOrder = declaredOrder.slice();
+    this.revision++;
+    const key = this.keyOf(fields, tuple, indexValue);
+    if (!this.byKey.has(key)) this.byKey.set(key, id);
+  }
+
+  /** Removes a placeholder nothing referenced, so a widening that never
+   * recurs leaves the registry as it found it. */
+  discardPlaceholder(id: string): void {
+    if (!this.byId.delete(id)) return;
+    const index = this.shapes.findIndex((shape) => shape.id === id);
+    if (index >= 0) this.shapes.splice(index, 1);
+  }
+
+  /** The public-parameter widening memo of one declared shape
+   * (widenPublicParamRecord): its widened layouts by implementation shape id.
+   * The registry owns the entries, so every call in this build names one
+   * layout for one implementation shape. */
+  publicParamWidening(declared: PublicParamShape): Map<string, { type: IrType; used: boolean }> {
+    let byShape = this.publicParamWidenings.get(declared);
+    if (byShape === undefined) {
+      byShape = new Map();
+      this.publicParamWidenings.set(declared, byShape);
+    }
+    return byShape;
+  }
+
+  /** The registry owns each widening for the build's lifetime, so this stays
+   * a plain Map: the compiled compiler does not depend on weak keys. */
+  private readonly publicParamWidenings = new Map<
+    PublicParamShape,
+    Map<string, { type: IrType; used: boolean }>
+  >();
 
   /** The FINALIZED recursive shape for a checker type — undefined while
    * never mapped, mid-construction, or permanently failed. */
@@ -1699,6 +1786,12 @@ export function formatIrType(
         return append("symbol");
       case "bigint":
         return append("bigint");
+      // Producer-only scalar kinds: no TypeScript source maps to them, but an
+      // external IR diagnostic may name one.
+      case "i64":
+        return append("i64");
+      case "u64":
+        return append("u64");
       case "stats":
         return append("Stats");
       case "bigintStats":
@@ -2293,6 +2386,14 @@ export interface TypeMapperCtx {
    * the checked-dynamic representation holds (js-dynamic-objects.ts).
    * Absent when the program has none: every mapping is unchanged. */
   jsDynamicDeclaration?: (decl: ts.Node) => boolean;
+  /** A JavaScript function value whose record parameters the module's
+   * companion declaration types (js-public-params.ts): for each parameter
+   * position, the fields the declaration guarantees. A field the declaration
+   * never names, a field it makes optional, and a nested field it does not
+   * guarantee are compiled as `T | undefined` in the parameter's record.
+   * Absent, or null for a declaration it does not type, leaves the mapping
+   * unchanged. */
+  jsPublicParamShapes?: (decl: ts.Node) => readonly PublicParamShape[] | null;
   /** Set while mapping a generic callable member's erased type
    * (erasedGenericMemberType): the signature's own type parameters
    * resolve to `unknown` instead of refusing the mapping. */
@@ -2420,6 +2521,11 @@ export interface TypeMapperCtx {
    * and static types name the compiled class rather than a structural
    * copy. */
   classTwinDeclaration?: (decl: ts.ClassLikeDeclaration) => ts.ClassLikeDeclaration | null;
+  /** An ambient enum the checker declares in a project declaration that has
+   * a runtime sibling (`shapes.d.mts` beside `shapes.mjs`): the enum object
+   * is the module's ordinary JavaScript object, so `typeof E` is the
+   * checked-dynamic value rather than a declaration-only refusal. */
+  enumTwinDeclaration?: (decl: ts.EnumDeclaration) => boolean;
   /** A JavaScript parameter whose storage is checked-dynamic because a
    * caller through a project declaration passed a value its documented
    * type does not accept (analyzeDeclarationTwinCallArguments): a function
@@ -2454,6 +2560,15 @@ export interface TypeMapperCtx {
   verifySymbolProvenance?: (sym: ts.Symbol, answer: SymbolProvenance) => void;
 
   isNpmFile: (sf: ts.SourceFile) => boolean;
+  /** Whether `sf` holds the fallback declarations of the Node surface
+   * (dts-paths.ts's isFallbackDtsPath): the files scriptc ships when a project
+   * has no @types/node. A type literal written there stands in for a fenced
+   * surface (`{ handleEvent(event: Event): void }` for addEventListener), so
+   * it stays unmapped; a literal in any other declaration file
+   * (`{ async: false; value: ... }`, the immediate arm of Atomics.waitAsync's
+   * result) is a structural data shape and maps by its members like the same
+   * literal in program code. Absent: every literal maps. */
+  isFallbackDeclarationFile?: (sf: ts.SourceFile) => boolean;
   /** True for a declaration file explicitly mapped by coverage's
    * --external-types option. These declarations are trusted as structural
    * type descriptions for project-owned values, but their imported runtime
@@ -3822,6 +3937,176 @@ export function isFetchHandleType(
   return handle;
 }
 
+const FETCH_HOST_OBJECT_TYPE_SET: ReadonlySet<string> = new Set(FETCH_HOST_OBJECT_TYPES);
+const DOM_CHECKED_DYN_TYPE_SET: ReadonlySet<string> = new Set(DOM_CHECKED_DYN_TYPES);
+const STDLIB_DYN_HOST_OBJECT_NAMES: ReadonlySet<string> = new Set([
+  "ArrayBuffer",
+  "BlockList",
+  "BoundSocket",
+  "Console",
+  "DatabaseSync",
+  "DatabaseSyncLimits",
+  "DateTimeFormat",
+  "DisposableStack",
+  "FinalizationRegistry",
+  "Histogram",
+  "IntervalHistogram",
+  "KeyObject",
+  "ListFormat",
+  "MapIterator",
+  "MIMEParams",
+  "MIMEType",
+  "NumberFormat",
+  "ReadableStreamAsyncIterator",
+  "RecordableHistogram",
+  "Segmenter",
+  "Segments",
+  "Session",
+  "SetIterator",
+  "SharedArrayBuffer",
+  "SlidingWindowHistogram",
+  "SocketAddress",
+  "SQLTagStore",
+  "StatementSync",
+  "StatementSyncIterator",
+  "WeakMap",
+  "WeakRef",
+  "WeakSet",
+]);
+const WEBASSEMBLY_HOST_OBJECT_TYPES: ReadonlySet<string> = new Set([
+  "Global",
+  "Instance",
+  "Memory",
+  "Module",
+  "Table",
+]);
+
+/** Whether `type` is a live stdlib or ambient native host object whose values lower to checked-dynamic handles rather than plain option dictionaries. */
+export function isDynHostObjectType(
+  type: ts.Type,
+  ctx: Pick<TypeMapperCtx, "checker" | "isStdlibFile">,
+): boolean {
+  if ((type.flags & ts.TypeFlags.Object) === 0) return false;
+  if (ctx.checker.getConstructSignatures(type).length > 0) return false;
+  const aliasSym = type.getAliasSymbol();
+  const sym = type.getSymbol();
+  const dhSym = aliasSym ?? sym;
+  if (dhSym !== undefined) {
+    const dhName = ts.symbolName(dhSym);
+    if (
+      (dhName === "DiffieHellman" || dhName === "DiffieHellmanGroup") &&
+      dhSym.declarations.some(
+        (d) =>
+          (ts.isClassDeclaration(d) || ts.isTypeAliasDeclaration(d)) &&
+          ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+      )
+    )
+      return true;
+  }
+  if (sym === undefined) return false;
+  const name = ts.symbolName(sym);
+  const decls = sym.declarations;
+  if (decls.some((d) => isFallbackConsoleType(d, ctx))) return true;
+  if (isWorkerHandleSymbol(sym, ctx) || isProcessChannelSymbol(sym, ctx)) return true;
+  if (CIPHER_TYPE_NAMES.has(name) && decls.some((d) => ctx.isStdlibFile(ts.getSourceFileOfNode(d))))
+    return true;
+  const hasStdlibTypeDecl = decls.some(
+    (d) =>
+      (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+      ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+  );
+  if (!hasStdlibTypeDecl) return false;
+  if (FETCH_HOST_OBJECT_TYPE_SET.has(name) || DOM_CHECKED_DYN_TYPE_SET.has(name)) {
+    if (
+      (name === "ReadableStream" || name === "WritableStream") &&
+      decls.some((d) => ts.isInterfaceDeclaration(d) && isDeclaredInAmbientNamespace(d, "NodeJS"))
+    )
+      return false;
+    return true;
+  }
+  if (WEBCRYPTO_HOST_OBJECT_TYPES.has(name) || STDLIB_DYN_HOST_OBJECT_NAMES.has(name)) return true;
+  if (name === "ECDH")
+    return decls.some(
+      (d) => ts.isClassDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+    );
+  if (
+    (name === "Sign" || name === "Verify" || name === "Mac") &&
+    decls.some(
+      (d) =>
+        (ts.isClassDeclaration(d) || ts.isInterfaceDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "crypto"),
+    )
+  )
+    return true;
+  if (
+    (name === "AsyncHook" || name === "AsyncResource" || name === "RunScope") &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "async_hooks"),
+    )
+  )
+    return true;
+  if (
+    name === "Tracing" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "trace_events"),
+    )
+  )
+    return true;
+  if (
+    name === "Resolver" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        (isDeclaredInAmbientModule(d, "dns") || isDeclaredInAmbientModule(d, "dns/promises")),
+    )
+  )
+    return true;
+  if (
+    name === "Worker" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "cluster"),
+    )
+  )
+    return true;
+  if (
+    name === "Control" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "child_process"),
+    )
+  )
+    return true;
+  if (
+    name === "SourceMap" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "module"),
+    )
+  )
+    return true;
+  if (
+    WEBASSEMBLY_HOST_OBJECT_TYPES.has(name) &&
+    declaresWebAssemblyNamespace(decls, ctx.isStdlibFile)
+  )
+    return true;
+  return false;
+}
+
 /** The array type a class declared `extends Array` maps to (its base type,
  * `T[]`), or null for every other class. */
 function arrayClassBaseType(
@@ -3885,6 +4170,22 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   {
     const twinClass = mapTwinClassInstance(type, ctx);
     if (twinClass !== null) return twinClass;
+  }
+  // The OBJECT of an enum a project declaration declares beside its runtime
+  // module (`shapes.d.mts` beside `shapes.mjs`): the module exports that
+  // object, an ordinary JavaScript object, so `typeof E` is the
+  // checked-dynamic value. The enum TYPE itself stays its primitive.
+  if (
+    ctx.enumTwinDeclaration !== undefined &&
+    (flags & (ts.TypeFlags.EnumLike | ts.TypeFlags.Object)) === ts.TypeFlags.Object
+  ) {
+    const symbol = type.getSymbol();
+    if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Enum) !== 0) {
+      const decls = symbol.declarations.filter((d): d is ts.EnumDeclaration =>
+        ts.isEnumDeclaration(d),
+      );
+      if (decls.length > 0 && decls.every((d) => ctx.enumTwinDeclaration!(d))) return DYN;
+    }
   }
   const localValue = ctx.localClassValue?.(type);
   if (localValue) {
@@ -5337,9 +5638,9 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   ) {
     return F64;
   }
-  // async_hooks.AsyncLocalStorage: the store value is an f64 handle into
-  // the runtime's store id space (the Channel story — stores are
-  // process-lived; contexts ride the fiber machinery).
+  // Only AsyncLocalStorage instances have numeric store IDs. The constructor
+  // shares their symbol, but a read of `typeof AsyncLocalStorage` can be a
+  // probe for an absent global and must not check the value as a number.
   if (
     psym !== undefined &&
     psymName === "AsyncLocalStorage" &&
@@ -5350,10 +5651,11 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         isDeclaredInAmbientModule(d, "async_hooks"),
     )
   ) {
-    return F64;
+    return checker.getConstructSignatures(widened).length === 0 ? F64 : null;
   }
-  // async_hooks.AsyncHook: a 1-based f64 handle into the runtime's hook
-  // registry (the AsyncLocalStorage story).
+  // async_hooks.AsyncHook: a checked-dynamic handle over the runtime's hook
+  // registry, so the value's lifetime is the program's last reference to it
+  // and a disabled hook it drops releases its callbacks.
   if (
     psym !== undefined &&
     psymName === "AsyncHook" &&
@@ -5364,7 +5666,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         isDeclaredInAmbientModule(d, "async_hooks"),
     )
   ) {
-    return F64;
+    return DYN;
   }
   // async_hooks.AsyncResource: a checked-dynamic handle whose payload lives
   // exactly as long as the value does, so a resource the program drops is
@@ -5507,59 +5809,6 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         { name: "%pending", type: F64 },
       ]),
     };
-  }
-  // Promise.withResolvers's return type — `{ promise, resolve, reject }`
-  // from the overrides declaration (or es2024's PromiseWithResolvers,
-  // the same shape): a real data record, but its anonymous literal lives
-  // in a declaration file, which recordProvenanceOk rightly refuses for
-  // lib type worlds. Map it manually with the executor's own scriptc
-  // field shapes (plain-value resolve — () => void for Promise<void> —
-  // and the reject the promise's own reason representation picks: Error
-  // for a typed payload, the checked-dynamic value for a promise whose
-  // settled value is unknown), so both the destructured and the
-  // record-holding binding forms compile. User-declared literals with
-  // these member names keep the ordinary record path (their declarations
-  // are not in declaration files).
-  const promiseDeclarations = psym ? psym.declarations : [];
-  if (
-    flags & ts.TypeFlags.Object &&
-    promiseDeclarations.length > 0 &&
-    promiseDeclarations.every((d) => ts.getSourceFileOfNode(d).isDeclarationFile)
-  ) {
-    const props = checker.getPropertiesOfType(widened);
-    if (
-      props.length === 3 &&
-      ["promise", "resolve", "reject"].every((n) => props.some((p) => ts.symbolName(p) === n))
-    ) {
-      const promProp = props.find((p) => ts.symbolName(p) === "promise")!;
-      const promT = mapType(checker.getTypeOfSymbol(promProp), ctx);
-      if (promT?.kind === "promise") {
-        const inner = promT.inner;
-        return {
-          kind: "record",
-          shapeId: ctx.shapes.intern(
-            [
-              { name: "promise", type: promT },
-              {
-                name: "reject",
-                type: {
-                  kind: "func",
-                  params: [inner.kind === "dyn" ? DYN : { kind: "object", className: "%Error" }],
-                  ret: VOID,
-                },
-              },
-              {
-                name: "resolve",
-                type: { kind: "func", params: inner.kind === "void" ? [] : [inner], ret: VOID },
-              },
-            ],
-            false,
-            undefined,
-            ["promise", "resolve", "reject"],
-          ),
-        };
-      }
-    }
   }
   // NodeJS.ErrnoException (@types/node): an Error with optional
   // code/errno/syscall/path members. The VALUE is a plain runtime error
@@ -6454,6 +6703,27 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
           (isDeclaredInAmbientModule(d, "tty") || isDeclaredInAmbientNamespace(d, "NodeJS")),
       )) ||
     nodeWritableInterface
+  ) {
+    return PROCSTREAM_T;
+  }
+  // tty.ReadStream (process.stdin) as a first-class value: the same fd
+  // scalar `NodeJS.WriteStream` maps to, with 0 as its descriptor. The
+  // fallback declarations name the stdin shape `StdinStream` (they ship
+  // only when the project has no @types/node).
+  if (
+    (psym !== undefined &&
+      psymName === "ReadStream" &&
+      psym.declarations.some(
+        (d) =>
+          (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+          ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+          (isDeclaredInAmbientModule(d, "tty") || isDeclaredInAmbientNamespace(d, "NodeJS")),
+      )) ||
+    (psym !== undefined &&
+      psymName === "StdinStream" &&
+      psym.declarations.some(
+        (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+      ))
   ) {
     return PROCSTREAM_T;
   }
@@ -8923,6 +9193,13 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
   let typedRest = false;
   let dynRest = false;
   const signatureParams = sig.getParameters();
+  // A JavaScript module's companion declaration is the contract its callers
+  // are typed by: for each parameter position, a record field the
+  // implementation's JSDoc names and that declaration does not guarantee is
+  // compiled with the undefined arm (js-public-params.ts), so a
+  // public-shaped argument converts into this signature.
+  const publicParamShapes =
+    sig.declaration === undefined ? null : (ctx.jsPublicParamShapes?.(sig.declaration) ?? null);
   for (let paramIndex = 0; paramIndex < signatureParams.length; paramIndex++) {
     const p = signatureParams[paramIndex]!;
     const decl = p.valueDeclaration;
@@ -9119,6 +9396,12 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
       continue;
     }
     if (!pt) return null;
+    // The declaration places each exported name's parameter by position, so
+    // this signature's slot widens against the shape its own position has
+    // (js-public-params.ts).
+    const publicShape = publicParamShapes?.[paramIndex];
+    if (publicShape !== undefined)
+      pt = widenPublicParamRecord(pt, publicShape, ctx.shapes, ctx.unions);
     if (rest) {
       if (pt.kind !== "array") return null;
       typedRest = true;
@@ -9266,21 +9549,28 @@ function unionDiscriminant(
       byTag.set(tag, grouped);
     }
     if (complete) {
-      return {
-        field: ts.symbolName(candidate),
-        cases: [...byTag]
-          .sort(([a], [b]) => a - b)
-          .map(([tag, values]) => ({
-            tag,
-            values: values.sort((a, b) =>
-              JSON.stringify(a) < JSON.stringify(b)
-                ? -1
-                : JSON.stringify(a) > JSON.stringify(b)
-                  ? 1
-                  : 0,
-            ),
-          })),
-      };
+      const cases = [...byTag]
+        .sort(([a], [b]) => a - b)
+        .map(([tag, values]) => ({
+          tag,
+          values: values.sort((a, b) =>
+            JSON.stringify(a) < JSON.stringify(b)
+              ? -1
+              : JSON.stringify(a) > JSON.stringify(b)
+                ? 1
+                : 0,
+          ),
+        }));
+      // Every record arm must own a case. A generic instantiation can add
+      // record arms the mapped parts do not cover (the type parameter's
+      // instantiation beside the substituted union's arms): a discriminant
+      // over the covered arms alone cannot dispatch the others, and the
+      // union keeps its structural boundary behavior instead.
+      const covered = new Set(cases.map((entry) => entry.tag));
+      for (let tag = 0; tag < arms.length; tag++) {
+        if (arms[tag]!.kind === "record" && !covered.has(tag)) return undefined;
+      }
+      return { field: ts.symbolName(candidate), cases };
     }
   }
   return undefined;
@@ -10370,6 +10660,7 @@ function evalMappedTemplate(
     if (!checked) return null;
     const inferred =
       primitiveExtendsCheck(checked, extendsType, ctx) ??
+      unknownExtendsBoundParam(checked, extendsType, ctx) ??
       matchInferReference(checked, extendsType, ctx) ??
       (ctx.memberPatterns
         ? memberPatternExtendsCheck(checked, extendsType, keys, scope, ctx)
@@ -10404,6 +10695,27 @@ function primitiveExtendsCheck(
   const extendsParts = extendsType.isUnionType() ? ts.constituentTypes(extendsType) : [extendsType];
   if (!isPrimitive(checked) || !extendsParts.every(isPrimitive)) return undefined;
   return ctx.checker.isTypeAssignableTo(checked, extendsType) ? new Map() : false;
+}
+
+/** `unknown extends T ? A : B` over a bound type parameter (scriptc's
+ * Promise executor reject reason): true exactly when the instance binds T to
+ * the checked-dynamic value — `unknown extends T` holds for `unknown` and an
+ * untyped JavaScript executor's `any` — and false for every narrower
+ * binding. Undecided without a binding. */
+function unknownExtendsBoundParam(
+  checked: ts.Type,
+  extendsType: ts.Type,
+  ctx: TypeMapperCtx,
+): Map<ts.Symbol, ts.Type> | false | undefined {
+  if ((checked.flags & ts.TypeFlags.Unknown) === 0) return undefined;
+  if ((extendsType.flags & ts.TypeFlags.TypeParameter) === 0) return undefined;
+  if (!ctx.resolveTypeParam) return undefined;
+  const bound = ctx.resolveTypeParam(extendsType);
+  if (!bound) return undefined;
+  // The branch follows the instance's binding, like every other conditional
+  // over a bound parameter.
+  contextResolutions++;
+  return bound.kind === "dyn" ? new Map() : false;
 }
 
 /** `checked extends { k: T }` where the extends side is an object type that
@@ -10938,8 +11250,10 @@ function boundVoidReturnType(p: ts.Type, resolveTypeParam?: TypeParamResolver): 
  * ts-union branch of mapType (typeKey-sorted arms, deduplicated;
  * Date/dyn/void arms unrepresentable; a func arm IS representable — the
  * result is exactly the nullable-callback shape mapType's union branch
- * admits, `(() => void) | undefined`) so the interned union is IDENTICAL
- * to what mapping the checker's own `T | undefined` produces. */
+ * admits, `(() => void) | undefined`; a promise arm sits beside data arms
+ * only as the maybe-promise union, `number | Promise<number> | undefined`)
+ * so the interned union is IDENTICAL to what mapping the checker's own
+ * `T | undefined` produces. */
 /** The X509Certificate record's hidden slot for its publicKey KeyObject,
  * filled on the first read (builtins/x509.ts). */
 export const X509_PUBLIC_KEY_FIELD = "%publicKey";
@@ -11003,14 +11317,21 @@ export function withUnitArm(
     if (!def) return null;
     if (def.arms.some((a) => a.kind === kind)) return t;
     const arms = [...def.arms, unit];
-    // Date and Promise arms beside other data arms have no union home.
-    if (!unionContainerArmsOk(arms)) return null;
+    if (
+      !unionContainerArmsOk(arms) &&
+      !(maybePromiseUnionArmsOk(arms) && maybePromiseFuncArmsArePayload(arms))
+    )
+      return null;
     sortArms(arms);
     return { kind: "union", unionId: unions.transform(def, arms) };
   }
   if (
     t.kind === "void" ||
     t.kind === "dyn" ||
+    // A generator takes a unit arm only in its iterable form: a synchronous
+    // generator over T that returns nothing and takes no .next() values.
+    // Any other generator has no union home beside a unit.
+    (t.kind === "generator" && iterableArmsElem([t, unit]) === null) ||
     // A bare unit field type cannot occur (units live only inside unions),
     // but guard against constructing a single-arm union from one.
     isUnitType(t)
@@ -11020,6 +11341,175 @@ export function withUnitArm(
   const arms = [t, unit];
   sortArms(arms);
   return { kind: "union", unionId: unions.intern(arms) };
+}
+
+/** One field a module's companion declaration names in a parameter's record
+ * type (js-public-params.ts). `guaranteed` is true only when the declaration
+ * makes the field required and its declared type excludes undefined, so a
+ * caller typed by that declaration always supplies a value. `nested` describes
+ * the shape the field's own declared type names, when it names one: the fields
+ * of a record type, or the element shape of a sequence (an array, however it
+ * is spelled, or a tuple); a field declared `any` or `unknown` nests the
+ * `namesNothing` shape, which leaves everything inside it unguaranteed. */
+export interface PublicParamField {
+  readonly guaranteed: boolean;
+  readonly nested: PublicParamShape | null;
+}
+
+/** The shape a companion declaration names for one parameter position (or for
+ * a field inside one) of an exported function value (js-public-params.ts).
+ * A record type names its `fields`. An array or tuple type is a sequence: it
+ * marks `sequence`, names the positions it spells in `fields` (a tuple's own
+ * positions as `"0".."n-1"`, the way the IR spells them; none for an array)
+ * and the shape every one of its elements has in `element`, which is also
+ * what a position past the spelled ones carries. `namesNothing` marks a
+ * position the declaration types `any` or `unknown`: it names no field and
+ * guarantees none inside the value, so a record the implementation holds
+ * there widens every field, however deep. */
+export interface PublicParamShape {
+  readonly fields: ReadonlyMap<string, PublicParamField>;
+  readonly namesNothing?: boolean;
+  readonly sequence?: boolean;
+  readonly element?: PublicParamShape;
+}
+
+/** The shape of a declared position typed `any` or `unknown`, which
+ * guarantees no field at any depth (js-public-params.ts). */
+export const NAMES_NOTHING_PUBLIC_PARAM_SHAPE: PublicParamShape = {
+  fields: new Map(),
+  namesNothing: true,
+};
+
+/** What a declared shape guarantees at one position of a value: the field of
+ * that name, or the tuple position spelled by its index, and — for a position
+ * past the ones a declared sequence spells — the shape every element of that
+ * sequence has, with no guarantee that a caller put a value there
+ * (js-public-params.ts). */
+export function publicParamFieldInfo(
+  declared: PublicParamShape,
+  name: string,
+): PublicParamField | undefined {
+  if (declared.namesNothing === true) return undefined;
+  const info = declared.fields.get(name);
+  if (info !== undefined) return info;
+  return declared.sequence === true && declared.element !== undefined
+    ? { guaranteed: false, nested: declared.element }
+    : undefined;
+}
+
+/** A record parameter type of a JavaScript function whose module's companion
+ * declaration guarantees the fields `declared` names: a field the declaration
+ * never names carries the undefined arm, because a caller typed by that
+ * declaration cannot set it (js-public-params.ts). A field the declaration
+ * makes optional carries the undefined arm too, and a field whose declared
+ * type names a shape is widened recursively against it: the fields the
+ * declaration names inside a record, or the shape it guarantees inside each
+ * element of a sequence (an array, however it is spelled, or a tuple). A
+ * declared tuple widens its positional fields the way the IR spells them
+ * (`"0".."n-1"`), and a tuple widened here stays a tuple; a position past the
+ * ones the declaration spells widens against the shape every element of it
+ * has, and carries the undefined arm because the declaration does not promise
+ * a value there at all. A sequence the implementation holds as an array widens
+ * inside the array's elements, so a homogeneous rest tuple (`[T, ...T[]]`)
+ * reaching the IR as an array keeps the declaration's element guarantees. A
+ * position the declaration types `any` or `unknown` widens recursively
+ * against every field the implementation holds there, arrays included, since
+ * the declaration guarantees none of them. A field already typed
+ * `T | undefined` and a checked-dynamic field keep their type; a field whose
+ * type has no undefined arm (`void`, a bare unit) keeps its own too — the
+ * shape never changes kind. The shape registry memoizes each record shape
+ * per declared shape while it is being widened: a record that contains itself
+ * under the same declared shape pre-registers its widened layout before it
+ * descends into its fields, so the back-edge names that widened layout at
+ * every depth instead of the implementation's original one; a layout widened
+ * against another declared shape is a different question and still widens.
+ * The memo is keyed by the declared shape itself, so every call about that
+ * declaration (a parameter's type, body type and slot type) names one layout
+ * for one implementation shape. */
+interface PendingPublicParamWidening {
+  type: IrType;
+  used: boolean;
+}
+
+export function widenPublicParamRecord(
+  type: IrType,
+  declared: PublicParamShape,
+  shapes: ShapeRegistry,
+  unions: UnionRegistry,
+): IrType {
+  if (type.kind === "union") {
+    const def = unions.get(type.unionId);
+    if (def === undefined) return type;
+    let changed = false;
+    const arms = def.arms.map((arm) => {
+      const widened = widenPublicParamRecord(arm, declared, shapes, unions);
+      if (widened !== arm) changed = true;
+      return widened;
+    });
+    return changed ? { kind: "union", unionId: unions.transform(def, arms) } : type;
+  }
+  // An array widens inside its elements: the declaration names an element
+  // shape, or (typing the position `any` or `unknown`) guarantees nothing
+  // inside each element. A declaration that names neither leaves the array
+  // as it is.
+  if (type.kind === "array") {
+    const element = declared.namesNothing === true ? declared : declared.element;
+    if (element === undefined) return type;
+    const elem = widenPublicParamRecord(type.elem, element, shapes, unions);
+    return elem === type.elem ? type : { ...type, elem };
+  }
+  if (type.kind !== "record") return type;
+  const shape = shapes.get(type.shapeId);
+  if (shape === undefined) return type;
+  const tuple = shape.tuple === true;
+  // A declared sequence names nothing inside a record: the value's kind
+  // answers for the declaration being applied.
+  if (declared.sequence === true && !tuple) return type;
+  const byShape = shapes.publicParamWidening(declared);
+  const known = byShape.get(type.shapeId);
+  if (known !== undefined) {
+    // A back-edge of the widening under way: its outer frame already named
+    // the widened layout and fills it in once its own fields are computed.
+    known.used = true;
+    return known.type;
+  }
+  const placeholderId = shapes.placeholder(`public-param:${type.shapeId}`);
+  const placeholder: IrType = { kind: "record", shapeId: placeholderId };
+  const pending: PendingPublicParamWidening = { type: placeholder, used: false };
+  byShape.set(type.shapeId, pending);
+  let changed = false;
+  const fields = shape.fields.map((field) => {
+    const info = publicParamFieldInfo(declared, field.name);
+    let fieldType = field.type;
+    if (declared.namesNothing === true)
+      fieldType = widenPublicParamRecord(fieldType, declared, shapes, unions);
+    else if (info !== undefined && info.nested !== null)
+      fieldType = widenPublicParamRecord(fieldType, info.nested, shapes, unions);
+    if (info === undefined || !info.guaranteed) {
+      const armed = withUndefinedArm(fieldType, unions);
+      if (armed !== null) fieldType = armed;
+    }
+    if (fieldType === field.type) return field;
+    changed = true;
+    return { ...field, type: fieldType };
+  });
+  if (pending.used) {
+    // The layout contains itself under this declaration, so the repeat names
+    // the placeholder: complete it with the fields just computed.
+    shapes.finalizePlaceholder(placeholderId, fields, shape.indexValue, shape.declaredOrder, tuple);
+    return placeholder;
+  }
+  // Nothing named the placeholder, so the widening does not recur here: keep
+  // the layout's canonical identity.
+  shapes.discardPlaceholder(placeholderId);
+  const widened = changed
+    ? {
+        kind: "record" as const,
+        shapeId: shapes.intern(fields, tuple, shape.indexValue, shape.declaredOrder),
+      }
+    : type;
+  pending.type = widened;
+  return widened;
 }
 
 /** The chalk-shape recognizer behind mapType's hybrid branch: an
@@ -11656,20 +12146,34 @@ function recordProvenanceOk(t: ts.Type, ctx: TypeMapperCtx): boolean {
   if (!decls || decls.length === 0) {
     // Inferred destructuring parameters can have a synthesized anonymous
     // shape with no declaration or member symbols to trace to a source.
-    return checker
-      .getPropertiesOfType(t)
-      .every((property) =>
-        property.declarations.every(
-          (decl) =>
-            !ts.getSourceFileOfNode(decl).isDeclarationFile ||
-            ctx.isExternalTypeFile(ts.getSourceFileOfNode(decl)) ||
-            packageTypeFile(ts.getSourceFileOfNode(decl), ctx),
-        ),
-      );
+    return checker.getPropertiesOfType(t).every((property) =>
+      property.declarations.every((decl) => {
+        const sf = ts.getSourceFileOfNode(decl);
+        return (
+          !sf.isDeclarationFile ||
+          ctx.isExternalTypeFile(sf) ||
+          packageTypeFile(sf, ctx) ||
+          (ts.isTypeLiteralNode(decl.parent) && ctx.isFallbackDeclarationFile?.(sf) !== true)
+        );
+      }),
+    );
   }
   return !decls.some((d) => {
     const sf = ts.getSourceFileOfNode(d);
-    return sf.isDeclarationFile && !ctx.isExternalTypeFile(sf) && !packageTypeFile(sf, ctx);
+    // An anonymous type literal written inline in a declaration file is a
+    // structural data shape, mapped by its members exactly like the same
+    // literal in program code. The Node fallback declarations are the
+    // exception: a literal there describes the surface the compiler fences
+    // (`{ handleEvent(event: Event): void }` for addEventListener), so it
+    // keeps the refusal. The named ambient declarations (`Object`,
+    // `Function`, `Boolean`, ...) keep it too: they exist only to satisfy tsc
+    // and must not become zero-field records.
+    return (
+      sf.isDeclarationFile &&
+      !ctx.isExternalTypeFile(sf) &&
+      !packageTypeFile(sf, ctx) &&
+      !(ts.isTypeLiteralNode(d) && ctx.isFallbackDeclarationFile?.(sf) !== true)
+    );
   });
 }
 
@@ -12735,6 +13239,35 @@ function mapRecordTypeInner(
           .getPropertiesOfType(widened)
           .every((p) => fits(mapType(checker.getTypeOfSymbol(p), ctx)))
       ) {
+        /* The INCOMING-header VALUE ({ [name]: string | string[] |
+         * undefined }, with or without declared optional members such as
+         * `host?: string`) is the runtime IncomingMessage.headers object. It
+         * stays the checked-dynamic object through EVERY static type it is
+         * written under — the IncomingMessage property, a locally declared
+         * interface, a type alias, a Record<> instantiation, a typed
+         * parameter — because a copy would answer a fresh object: a
+         * sanitizer that deletes `authorization` through an interface-typed
+         * alias would edit only the copy and the live headers would keep the
+         * secret.
+         *
+         * The same shape is a query dictionary (querystring's ParsedUrlQuery,
+         * url.parse's parsed query): it too is one live object whose
+         * repeated-key string[] values a program edits in place through an
+         * alias, so it takes the checked-dynamic object as well; the
+         * querystring.parse lowering builds that object (qs.parseDyn). The
+         * one shape that stays a record is an object literal: a spread such
+         * as { ...req.headers, host } builds a new record by construction.
+         * The outgoing slot (a number arm) and the tls attribute records (no
+         * undefined arm) keep the record too. */
+        const incomingHeaderValue = (() => {
+          if (slotDef.arms.some((arm) => arm.kind === "f64")) return false;
+          if (!slotDef.arms.some((arm) => arm.kind === "undefinedT")) return false;
+          const decls = widened.getSymbol()?.declarations;
+          if (decls !== undefined && decls.some((d) => ts.isObjectLiteralExpression(d)))
+            return false;
+          return true;
+        })();
+        if (incomingHeaderValue) return DYN;
         return { kind: "record", shapeId: shapes.intern([], false, canonical, []) };
       }
     }
@@ -13113,11 +13646,30 @@ export function isAnyArrayType(t: ts.Type, checker: ts.TypeChecker): boolean {
   return elem !== undefined && (elem.flags & ts.TypeFlags.Any) !== 0;
 }
 
+/** Whether every function arm of a promise-armed union is the promise arm's
+ * own payload: `T | Promise<T>` with T a function type (the codec that
+ * answers a callback directly or in a promise). That is the one function
+ * shape the maybe-promise dispatch reads correctly: the union tag is the
+ * `instanceof Promise` test, so awaiting the function arm answers the
+ * function itself (`await` never calls it) and the non-promise path
+ * converts it to the awaited type unchanged. A function beside a promise
+ * that is NOT its payload (`Promise<T> | (() => Promise<T>)`, the
+ * assert.rejects argument) keeps the existing refusal: callers dispatch on
+ * callability, not on a then-able promise. */
+function maybePromiseFuncArmsArePayload(arms: readonly IrType[]): boolean {
+  const funcArms = arms.filter((arm) => arm.kind === "func");
+  if (funcArms.length === 0) return true;
+  const promise = arms.find((arm) => arm.kind === "promise");
+  if (promise === undefined || promise.kind !== "promise") return false;
+  return funcArms.every((arm) => typeEquals(arm, promise.inner));
+}
+
 /** The maybe-promise union rule (mapTypeInner's union rule; IR
  * maybePromiseUnionArmsOk): at most one promise arm, and when it has data
  * siblings none of them may be thenable — `await` and async `return`
  * dispatch on the union tag, so a data arm whose type declares `then`
- * would skip the thenable adoption JS performs. */
+ * would skip the thenable adoption JS performs. A function arm is admitted
+ * when it is the promise's own payload (maybePromiseFuncArmsArePayload). */
 function maybePromiseUnionOk(
   parts: readonly ts.Type[],
   arms: IrType[],
@@ -13125,10 +13677,7 @@ function maybePromiseUnionOk(
 ): boolean {
   if (unionContainerArmsOk(arms)) return true;
   if (!maybePromiseUnionArmsOk(arms)) return false;
-  // A function beside a promise (`Promise<T> | (() => Promise<T>)`, the
-  // assert.rejects argument) keeps its existing representation: callers
-  // dispatch on callability, not on a then-able promise.
-  if (arms.some((arm) => arm.kind === "func")) return false;
+  if (!maybePromiseFuncArmsArePayload(arms)) return false;
   return maybePromiseThenableArm(parts, ctx) === null;
 }
 
@@ -13402,9 +13951,13 @@ export function describeComponentBlocker(
       return `the union shape is supported, but its promise arms ('${text(promiseArms[0]!.p)}' and '${text(promiseArms[1]!.p)}') do not merge into one promise (their payloads have no common union layout)`;
     }
     if (promiseArms.length === 1 && dataArms.length > 1) {
+      // A function arm that IS the promise's payload (`T | Promise<T>` with
+      // T a function) is admitted, so only a function arm the mapper still
+      // refuses gets the callability story (maybePromiseFuncArmsArePayload).
       const callable = mappedArms.find(({ mapped }) => mapped?.kind === "func");
-      if (callable) {
-        return `the union shape is supported, but its function arm '${text(callable.p)}' sits beside a promise arm, and a maybe-promise union holds only data arms beside its promise`;
+      const mappedTypes = mappedArms.map(({ mapped }) => mapped!);
+      if (callable && !maybePromiseFuncArmsArePayload(mappedTypes)) {
+        return `the union shape is supported, but its function arm '${text(callable.p)}' sits beside a promise arm, and a maybe-promise union holds only data arms or its promise's own payload beside its promise`;
       }
       const thenable = maybePromiseThenableArm(parts, ctx);
       if (thenable) {

@@ -2,6 +2,7 @@ import type { IrExpr } from "../../ir/ir.js";
 import * as ts from "../ts7/adapter.js";
 import { withoutParentheses } from "../outer-expressions.js";
 import { definedValue } from "../define-branches.js";
+import { constantStringKey } from "./constant-keys.js";
 import { isWriteTarget } from "./binding-analysis.js";
 import { denotesEnvironment } from "./builtins/environment.js";
 import type { Lowerer } from "./lowerer.js";
@@ -157,7 +158,9 @@ function definedConditionsFollowTheRun(lowerer: Lowerer): boolean {
  * (refuseDefinedEnvWrite reads literal names). Every form that targets the
  * member counts, whether or not its write reaches the environment today:
  * the compound assignments, `++`, a destructuring pattern, a `for` loop's
- * variable. */
+ * variable. A key that reads a `const` string binding names the same
+ * variable in every run, so the build can read it and it is not counted
+ * here (constant-keys.ts). */
 function changesEnvironmentByComputedName(lowerer: Lowerer): boolean {
   if (lowerer.computedEnvironmentWrite !== null) return lowerer.computedEnvironmentWrite;
   let found = false;
@@ -169,6 +172,7 @@ function changesEnvironmentByComputedName(lowerer: Lowerer): boolean {
       if (
         ts.isElementAccessExpression(node) &&
         !ts.isStringLiteralLike(withoutParentheses(node.argumentExpression)) &&
+        constantStringKey(lowerer, node.argumentExpression) === null &&
         isWritten(node) &&
         denotesEnvironment(lowerer, node.expression)
       )
@@ -206,6 +210,38 @@ function isWritten(access: ts.Expression): boolean {
     }
     return isWriteTarget(node as ts.Expression);
   }
+}
+
+/** Whether a condition that has one value in every run also runs nothing:
+ * a literal, `!` or `&&`/`||` over those, and the reads of variables
+ * `--define` fixes (definedCondition). Such a condition never needs
+ * lowering, so the `if` it decides emits no instruction for it and no
+ * storage it would have read; lower-stmts.ts asks before lowering the
+ * test. A `const` read is left out: a binding that can be read before its
+ * declaration runs throws there, and that read has to run. */
+export function pureConstantCondition(lowerer: Lowerer, expr: ts.Expression): boolean {
+  return pureConditionValue(lowerer, expr) !== null;
+}
+
+function pureConditionValue(lowerer: Lowerer, expr: ts.Expression): boolean | null {
+  const e = withoutParentheses(expr);
+  if (e.kind === ts.SyntaxKind.TrueKeyword) return true;
+  if (e.kind === ts.SyntaxKind.FalseKeyword) return false;
+  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+    const operand = pureConditionValue(lowerer, e.operand);
+    return operand === null ? null : !operand;
+  }
+  if (ts.isBinaryExpression(e)) {
+    const op = e.operatorToken.kind;
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+      const isAnd = op === ts.SyntaxKind.AmpersandAmpersandToken;
+      const left = pureConditionValue(lowerer, e.left);
+      if (left === null) return null;
+      if (left !== isAnd) return left;
+      return pureConditionValue(lowerer, e.right);
+    }
+  }
+  return definedCondition(lowerer, e);
 }
 
 /** Whether a constant condition, lowered to `cond`, runs nothing, so that

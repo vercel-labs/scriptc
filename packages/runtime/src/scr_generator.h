@@ -115,6 +115,20 @@ void scr_gen_bind(ScrGen *g);
 void scr_gen_close(ScrGen *g);
 void scr_gen_resume_throw(ScrGen *g);
 bool scr_gen_done(ScrGen *g);
+/* yield* hands the delegate's own IteratorResult object to the consumer that
+ * resumes the delegating generator (15.5.5: the object the delegate's step
+ * answered passes through unchanged). The body parks it just before the
+ * suspension it answers with; the caller's reference to the step stays with
+ * the caller, so parking retains in. A resume with nothing parked answers a
+ * fresh record, which is what a suspension at an ordinary yield needs. */
+void scr_gen_park_delegate_result(ScrDyn *v);
+/* The object parked for the resume that just returned (+1, NULL when the
+ * body suspended at an ordinary yield). Moves the slot out. */
+ScrDyn *scr_gen_take_delegate_result(ScrGen *g);
+/* A checked-value resume's answer: the parked object when the delegation
+ * answered, else `fallback` (the record as a dyn). Takes ownership of both
+ * and releases the one it does not answer. +1. */
+ScrDyn *scr_gen_delegate_result_or(ScrDyn *parked, ScrDyn *fallback);
 
 /* Async-generator resume methods. Reference arguments move into the
  * queued request; every function returns a +1 Promise<IteratorResult>. */
@@ -227,6 +241,14 @@ ScrDyn *scr_fetch_response_clone(ScrDyn *response); /* +1 Response handle or NUL
 ScrDyn *scr_fetch_headers_get(ScrDyn *headers, ScrDyn *name); /* +1 string or null */
 bool scr_fetch_headers_has(ScrDyn *headers, ScrDyn *name);
 void scr_fetch_headers_for_each(ScrDyn *headers, ScrDyn *callback, ScrDyn *this_arg);
+/* The same methods with the argument at its static string type: a typed
+ * call does not box the name/value into a checked-dynamic value. */
+ScrDyn *scr_fetch_headers_get_str(ScrDyn *headers, ScrStr *name); /* +1 string or null */
+bool scr_fetch_headers_has_str(ScrDyn *headers, ScrStr *name);
+void scr_fetch_headers_set_str(ScrDyn *headers, ScrStr *name, ScrStr *value);
+void scr_fetch_headers_append_str(ScrDyn *headers, ScrStr *name, ScrStr *value);
+void scr_fetch_headers_delete_str(ScrDyn *headers, ScrStr *name);
+void scr_fetch_headers_for_each_typed(ScrDyn *headers, ScrDyn *callback, ScrDyn *this_arg);
 /* The typed RequestInit literal (lowerStaticRequestInit): the fields a
  * static literal names at their static types; absent fields carry a false
  * flag. +1 dictionary for the existing constructor. */

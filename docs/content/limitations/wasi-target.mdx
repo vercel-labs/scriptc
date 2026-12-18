@@ -2,7 +2,8 @@ The `wasm32-wasi` executable target supports async/await, promises, generators, 
 
 WASI Preview 1 does not provide sockets, process spawning, OS signals, network interfaces, or filesystem notifications.
 Networking/fetch, child processes, signal APIs, `os.networkInterfaces()`, the `os` host facts without a WASI equivalent (`cpus()`, `hostname()`, `freemem()`, `loadavg()`, `uptime()`, `getPriority()`), and `fs.watch` are rejected before linking with `SC3002`.
-`--sanitize` and native FFI are unavailable.
+`--sanitize` is unavailable.
+A native FFI manifest links wasm32 objects and archives from its `libraries`; `system_libraries` and `frameworks` have no meaning on wasm and are rejected with `SC3002`.
 
 Library mode emits an async-free Wasm reactor with named host imports.
 Native runtime localization and thread instances are unsupported.

@@ -63,6 +63,17 @@ export function collectHelperProblem({ root, helper, published }) {
   }
   if (llvm !== LLVM_VERSION)
     return `${helper} links LLVM ${llvm}, the pin is ${LLVM_VERSION}; ${BUILD_IT}`;
+  // A shallow checkout grafts the tip commit with no parents, so a
+  // path-limited log reports that tip as the commit that introduced every
+  // file, including the helper's sources. Its date then says nothing about
+  // when native/llvm-codegen last changed, and a helper restored from the
+  // content-keyed cache (built from these exact sources before the tip
+  // landed) would look stale. Name the real cause instead.
+  const shallow = spawnSync("git", ["-C", root, "rev-parse", "--is-shallow-repository"], {
+    encoding: "utf8",
+  });
+  if (shallow.status === 0 && shallow.stdout.trim() === "true")
+    return `${helper} cannot be dated against native/llvm-codegen in a shallow checkout; fetch full history (actions/checkout fetch-depth: 0) before collecting the profile`;
   // The newest commit that touched the helper's sources, so a checkout's file
   // times do not decide it: git writes those when it writes the sources.
   const sourceLog = spawnSync(

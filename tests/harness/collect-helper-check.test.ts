@@ -81,6 +81,24 @@ test("a helper written before the sources' last commit is rejected", () => {
   );
 });
 
+test("a shallow checkout cannot date the helper against the source history", () => {
+  // A shallow clone grafts the tip with no parents, so a path-limited log
+  // reports the tip that never touched native/llvm-codegen as its last
+  // change. Comparing the helper's build time with that would reject a
+  // content-correct helper restored from the cache; the check names the
+  // shallow checkout instead.
+  const origin = committedSources();
+  writeFileSync(join(origin, "README.md"), "unrelated\n");
+  git(origin, ["add", "."]);
+  git(origin, ["commit", "-q", "-m", "unrelated"]);
+  const clone = join(tempDir("collect-helper-shallow-"), "clone");
+  execFileSync("git", ["clone", "-q", "--depth", "1", `file://${origin}`, clone], {
+    stdio: "ignore",
+  });
+  const helper = helperStub(tempDir("collect-helper-bin-"));
+  expect(collectHelperProblem({ root: clone, helper })).toMatch(/shallow checkout/);
+});
+
 test("a helper older than an uncommitted source edit is rejected", () => {
   const root = committedSources();
   const helper = helperStub(tempDir("collect-helper-bin-"));

@@ -24,13 +24,7 @@ import { profileMatchSummary } from "./profile-match.mjs";
 import { zlibInputs } from "./zlib-inputs.mjs";
 import { zstdInputs } from "./zstd-inputs.mjs";
 import { sqliteInputs } from "./sqlite-inputs.mjs";
-import {
-  ICU_DATA_FILE,
-  ensurePackIcuData,
-  ensureDarwinPackIcuData,
-  ensureIcuSources,
-  icuSourceList,
-} from "./icu-data.mjs";
+import { ICU_DATA_FILE, ensurePackIcuData, ensureIcuSources, icuSourceList } from "./icu-data.mjs";
 import { unitVendorIncludes } from "./unit-includes.mjs";
 import { assertUnwindTails, moveUnwindTailLast, unwindTailCompileFlags } from "./unwind-tail.mjs";
 import {
@@ -39,6 +33,7 @@ import {
   packStripsUnwindTables,
 } from "../unwind-units.mjs";
 import { assertPackIcu } from "./pack-icu-check.mjs";
+import { packProvenance } from "./provenance.mjs";
 
 const run = promisify(execFile);
 
@@ -58,6 +53,7 @@ if (!packageRoot || !configText)
   throw new Error("runtime-pack build requires package wrapper configuration");
 const config = JSON.parse(configText);
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+
 const runtimeRoot = join(repoRoot, "packages/runtime");
 const runtimeSrc = join(runtimeRoot, "src");
 const vendorRoot = join(runtimeRoot, "vendor");
@@ -66,11 +62,13 @@ const manifestPath = join(packageRoot, "runtime-pack.json");
 // ICU (and so every ICU-answered Intl form) ships only in the packs that opt
 // in with `icu`. Two shapes:
 //   - `icu: true` builds the pinned ICU into the pack (libscriptc-icu.a via
-//     Zig's C++ driver for a glibc target): linux-x64-gnu.
+//     Zig's C++ driver for the pack's target): linux-x64-gnu and the macOS
+//     packs.
 //   - `icu: "system"` links no ICU at all and calls the host's library
-//     through scr_intl_icu_system.c (macOS: /usr/lib/libicucore.A.dylib is
-//     the same ICU 78 C API with symbol renaming off), shipping only the
-//     data file so the formats match the Linux pack's.
+//     through scr_intl_icu_system.c (on macOS /usr/lib/libicucore.A.dylib),
+//     shipping the same filtered data file as a built-in-ICU pack. No pack in
+//     this repository takes that shape; it stays for a pack built for a host
+//     whose ICU it does not build.
 // Every other pack omits the unit, the archive and the data, and the
 // compiler refuses Intl there (SC3002).
 const icuBuiltIn = config.icu === true;
@@ -224,9 +222,9 @@ async function build() {
   const speedProfile = !unitProfiles
     ? null
     : process.env.SCRIPTC_RUNTIME_PROFILE_GENERATE === "1"
-      ? { args: ["--opt-level", "2", "--profile-generate", ""] }
+      ? { args: ["--opt-level", "3", "--profile-generate", ""] }
       : existsSync(committedProfile)
-        ? { args: ["--opt-level", "2", "--profile-use", unpackedProfile], unpack: true }
+        ? { args: ["--opt-level", "3", "--profile-use", unpackedProfile], unpack: true }
         : null;
   // Speed units the helper optimizes without the profile (at the same level).
   // scr_message.c: with the profile on its decoding, a program whose workers
@@ -303,7 +301,10 @@ async function build() {
     const root = join(stagedOutputRoot, "vendor", "icu");
     const objectRoot = join(root, "objects");
     const libDir = await zigLibDir();
-    const cxx = ["zig", "c++", ...config.targetArgs];
+    // Zig spells the target its own way (`aarch64-macos.14.0`, not the
+    // compiler's `arm64-apple-macosx14.0.0`), so a platform gives it its own
+    // arguments.
+    const cxx = ["zig", "c++", ...(config.zigTargetArgs ?? config.targetArgs)];
     const optimize = ["-Os"];
     const commonFlags = [
       "-std=c++17",
@@ -312,6 +313,18 @@ async function build() {
       "-ffunction-sections",
       "-fdata-sections",
     ];
+    // ICU includes <tzfile.h> under U_PLATFORM_IS_DARWIN_BASED, and Zig's
+    // bundled macOS libc headers do not carry it; the macOS SDK's include
+    // directory has the file. It joins the search path with -idirafter, so
+    // only a header Zig does not provide comes from the SDK, and the
+    // toolchain stays Zig's own for everything else.
+    const icuSystemIncludes = async () => {
+      if (!matrix.target.llvm_triple.includes("-apple-")) return [];
+      const sdk =
+        process.env.SDKROOT ??
+        (await run("xcrun", ["--show-sdk-path"], { encoding: "utf8" })).stdout.trim();
+      return ["-idirafter", join(sdk, "usr", "include")];
+    };
     const icuFlags = [
       ...commonFlags,
       "-DU_STATIC_IMPLEMENTATION",
@@ -322,6 +335,7 @@ async function build() {
       join(icu, "common"),
       "-I",
       join(icu, "i18n"),
+      ...(await icuSystemIncludes()),
     ];
     // libc++ 20 sources need C++20 (`constinit`, ranges) and libc++'s
     // charconv reads a header from `libcxx/libc`.
@@ -456,9 +470,9 @@ async function build() {
           "--optimization=speed builds of this pack will link the release runtime units\n",
       );
     }
-    // A system-ICU pack (darwin) takes Darwin's resource-type cut; the S
-    // opt-in (SCRIPTC_DARWIN_ICU_DATA=system) ships no data at all and
-    // compiles the runtime's system-data branch instead.
+    // A system-ICU pack (darwin) ships the same filtered data file as a
+    // built-in-ICU pack; the S opt-in (SCRIPTC_DARWIN_ICU_DATA=system) ships
+    // no data at all and compiles the runtime's system-data branch instead.
     const darwinSystemPack = config.icu === "system";
     const systemOnlyData = darwinSystemPack && process.env.SCRIPTC_DARWIN_ICU_DATA === "system";
     const flavorPlan = [
@@ -469,6 +483,7 @@ async function build() {
     ];
     for (const [flavor, flavorSpec] of flavorPlan) {
       process.stdout.write(`building ${packageManifest.name} ${flavor} runtime\n`);
+      const flavorCompileLevel = flavor === "speed" ? "-O3" : flavorSpec.optimization;
       // Release and speed x86-64 ELF runtime objects carry no asynchronous
       // unwind tables: an Error's backtrace shows the program's own frames,
       // which the program object describes, and the runtime frames below
@@ -508,6 +523,7 @@ async function build() {
               defines: [
                 ...(flavorSpec.defines ?? []),
                 ...(systemOnlyData ? ["SCR_INTL_SYSTEM_DATA"] : []),
+                ...(icuFromSystem ? ["SCR_INTL_ICU_SYSTEM_LIBRARY"] : []),
                 ...baseVariant.defines,
               ],
             };
@@ -568,7 +584,7 @@ async function build() {
                 : [];
             const unitFlags = [
               ...commonFlags,
-              flavorSpec.optimization,
+              flavorCompileLevel,
               ...debugFlags,
               ...variant.defines.map((define) => `-D${define}`),
               // Debug flavors keep the process stack budget for their fibers.
@@ -577,12 +593,12 @@ async function build() {
               // optimized form), so a top-level-await module's synchronous
               // import graph still evaluates on a fiber and needs the depth
               // Node's main stack gives it.
-              ...(flavorSpec.optimization === "-O0" ? ["-DSCR_FIBER_STACK=(8*1024*1024)"] : []),
+              ...(flavorCompileLevel === "-O0" ? ["-DSCR_FIBER_STACK=(8*1024*1024)"] : []),
               ...tlsFlags,
               ...includeFlags,
               // Zero-initialized small locals and, on Linux, stack-clash probes.
               ...runtimeHardeningFlags(config, {
-                optimized: flavorSpec.optimization !== "-O0",
+                optimized: flavorCompileLevel !== "-O0",
                 ...hardeningSupport,
               }),
             ];
@@ -599,17 +615,19 @@ async function build() {
                     ...(unitUnwindTables ? unwindTailFlags : []),
                     ...unitFlags,
                     "-g0",
-                    ...(speedProfile === null ? [] : ["-Xclang", "-disable-llvm-passes"]),
+                    ...(unitProfiles ? ["-Xclang", "-disable-llvm-passes"] : []),
                     "-emit-llvm",
                     "-c",
                     join(runtimeSrc, unit.source),
                     "-o",
                     optimized,
                   ]),
-                helperArgs:
-                  speedProfile?.unpack && unprofiledUnits.has(unit.source)
-                    ? ["--opt-level", "2"]
-                    : (speedProfile?.args ?? []),
+                helperArgs: !unitProfiles
+                  ? []
+                  : speedProfile === null ||
+                      (speedProfile.unpack && unprofiledUnits.has(unit.source))
+                    ? ["--opt-level", "3"]
+                    : speedProfile.args,
                 object: output,
                 triple: matrix.target.llvm_triple,
                 tag: unit.source.replace(/\.c$/, ""),
@@ -834,11 +852,9 @@ async function build() {
     // S mode ships no data: the manifest carries no data entry at all.
     if (hasIcu && !systemOnlyData) {
       process.stdout.write(`building ${packageManifest.name} icu data\n`);
-      const source = darwinSystemPack
-        ? await ensureDarwinPackIcuData(
-            join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
-          )
-        : await ensurePackIcuData(join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"));
+      const source = await ensurePackIcuData(
+        join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
+      );
       const destination = join(stagedOutputRoot, "icu", ICU_DATA_FILE);
       await mkdir(dirname(destination), { recursive: true });
       await copyFile(source, destination);
@@ -949,8 +965,9 @@ async function build() {
       format: 1,
       package: packageManifest.name,
       version: packageManifest.version,
+      built_from: packProvenance(repoRoot),
       target: matrix.target,
-      runtime_abi: { version: 54, marker: "scr_runtime_abi_v54" },
+      runtime_abi: { version: 55, marker: "scr_runtime_abi_v55" },
       compiler: {
         command: compiler,
         identity: compilerVersion,

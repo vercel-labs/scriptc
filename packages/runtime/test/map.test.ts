@@ -21,6 +21,7 @@ beforeAll(async () => {
     "-Wextra",
     "-fsanitize=address",
     "-DSCR_RC_AUDIT",
+    "-DSCR_MAP_WORK_AUDIT",
     "-o",
     bin,
     join(testDir, "test_map.c"),

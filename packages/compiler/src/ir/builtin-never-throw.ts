@@ -4,6 +4,7 @@ import { ahNeverThrow } from "./builtin-never-throw/ah.js";
 import { alsNeverThrow } from "./builtin-never-throw/als.js";
 import { arNeverThrow } from "./builtin-never-throw/ar.js";
 import { arrayNeverThrow } from "./builtin-never-throw/array.js";
+import { assertNeverThrow } from "./builtin-never-throw/assert.js";
 import { atomicsNeverThrow } from "./builtin-never-throw/atomics.js";
 import { bytesNeverThrow } from "./builtin-never-throw/bytes.js";
 import { childNeverThrow } from "./builtin-never-throw/child.js";
@@ -25,6 +26,7 @@ import { globalNeverThrow } from "./builtin-never-throw/global.js";
 import { httpNeverThrow } from "./builtin-never-throw/http.js";
 import { http2NeverThrow } from "./builtin-never-throw/http2.js";
 import { inspNeverThrow } from "./builtin-never-throw/insp.js";
+import { intNeverThrow } from "./builtin-never-throw/int.js";
 import { jsNeverThrow } from "./builtin-never-throw/js.js";
 import { numNeverThrow } from "./builtin-never-throw/num.js";
 import { mkdtempResultNeverThrow } from "./builtin-never-throw/mkdtempResult.js";
@@ -78,6 +80,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...alsNeverThrow,
   ...arNeverThrow,
   ...arrayNeverThrow,
+  ...assertNeverThrow,
   ...atomicsNeverThrow,
   ...bytesNeverThrow,
   ...childNeverThrow,
@@ -99,6 +102,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...httpNeverThrow,
   ...http2NeverThrow,
   ...inspNeverThrow,
+  ...intNeverThrow,
   ...jsNeverThrow,
   ...numNeverThrow,
   ...mkdtempResultNeverThrow,

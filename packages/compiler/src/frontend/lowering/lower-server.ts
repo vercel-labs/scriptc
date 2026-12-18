@@ -4474,9 +4474,12 @@ function lowerNetSocketMethodCall(
       loc,
     };
     const declared = lowerer.mapTypeOf(lowerer.typeOf(call));
-    return declared === null || declared.kind === "dyn"
-      ? value
-      : lowerer.coerceInto(call, value, declared);
+    if (declared === null || declared.kind === "dyn") return value;
+    const nullable =
+      name === "getCipher"
+        ? (lowerer.withNullArmOf(lowerer.withUndefinedArm(declared)) ?? declared)
+        : declared;
+    return lowerer.coerceInto(call, value, nullable);
   }
   if (name === "getEphemeralKeyInfo" && args.length === 0) {
     // TLSSocket.getEphemeralKeyInfo(): an object, or null server-side and
@@ -7196,6 +7199,15 @@ export function lowerServerProperty(
         kind: "libCall",
         fn: "http2.sessionSettingsGet",
         args: [recv(), boolLit(m === "localSettings", loc)],
+        type: DYN,
+        loc,
+      };
+    }
+    if (m === "state" || m === "originSet") {
+      return {
+        kind: "libCall",
+        fn: m === "state" ? "http2.sessionState" : "http2.sessionOriginSet",
+        args: [recv()],
         type: DYN,
         loc,
       };
@@ -12699,12 +12711,8 @@ function lowerHttpResMethodCall(
           lowerer.noLowering("res.writeEarlyHints arguments", call, "pass one header object");
         return {
           kind: "libCall",
-          fn: "http2.responseWriteInformation",
-          args: [
-            receiver,
-            numLit(103, loc),
-            h2HeaderPairsArg(lowerer, args[0]!, "writeEarlyHints headers"),
-          ],
+          fn: "http2.responseWriteEarlyHints",
+          args: [receiver, h2HeaderPairsArg(lowerer, args[0]!, "writeEarlyHints headers")],
           type: BOOL,
           loc,
         };

@@ -159,6 +159,32 @@ function lowerDiagnosticsMessage(lowerer: Lowerer, node: ts.Expression): IrExpr 
   );
 }
 
+function lowerDiagnosticsStore(lowerer: Lowerer, node: ts.Expression): IrExpr {
+  const value = lowerer.lowerExpr(node);
+  if (value.type.kind === "dyn") return value;
+  if (value.type.kind === "record" || value.type.kind === "object") {
+    lowerer.unsupported(
+      "SC1090",
+      node,
+      `Channel stores of type '${lowerer.fmt(value.type)}' (Node keys a store by identity and calls its run member by name; a record has no identity and a class instance's methods are not visible by name — keep the store in an untyped binding, such as \`const store: any = …\`)`,
+    );
+  }
+  if (
+    canConvertToDyn(
+      value.type,
+      (id) => lowerer.shapes.get(id),
+      (id) => lowerer.unions.get(id),
+    )
+  ) {
+    return { kind: "dynFrom", value, type: DYN, loc: locOf(node) };
+  }
+  lowerer.unsupported(
+    "SC1090",
+    node,
+    `Channel store values of type '${lowerer.fmt(value.type)}' (a store crosses as a checked-dynamic value — an AsyncLocalStorage, or any object carrying a run(context, next) method)`,
+  );
+}
+
 /** Method calls on diagnostics_channel Channel receivers:
  * publish(message), subscribe(fn), unsubscribe(fn) — over the f64
  * channel handle. The rest of the declared surface (bindStore,
@@ -213,19 +239,19 @@ export function lowerDiagnosticsChannelMethodCall(
     call.arguments.nodes.length >= 1 &&
     call.arguments.nodes.length <= (name === "bindStore" ? 2 : 1)
   ) {
-    if (!isBuiltinClassInstance(lowerer, call.arguments.nodes[0]!, "AsyncLocalStorage")) {
-      lowerer.noLowering(
-        `Channel.${name} with this store argument`,
-        call.arguments.nodes[0]!,
-        "an AsyncLocalStorage instance (node:async_hooks) is the supported store",
-      );
-    }
     const receiver = lowerer.lowerExprExpecting(access.expression, F64);
-    const store = lowerer.lowerExprExpecting(call.arguments.nodes[0]!, F64);
+    const isAlStore = isBuiltinClassInstance(
+      lowerer,
+      call.arguments.nodes[0]!,
+      "AsyncLocalStorage",
+    );
+    const store: IrExpr = isAlStore
+      ? lowerer.lowerExprExpecting(call.arguments.nodes[0]!, F64)
+      : lowerDiagnosticsStore(lowerer, call.arguments.nodes[0]!);
     if (name === "unbindStore") {
       return {
         kind: "libCall",
-        fn: "dc.chanUnbindStore",
+        fn: isAlStore ? "dc.chanUnbindStore" : "dc.chanUnbindStoreDyn",
         args: [receiver, store],
         type: BOOL,
         loc,
@@ -237,7 +263,7 @@ export function lowerDiagnosticsChannelMethodCall(
         : dynUndefinedExpr(loc);
     return {
       kind: "libCall",
-      fn: "dc.chanBindStore",
+      fn: isAlStore ? "dc.chanBindStore" : "dc.chanBindStoreDyn",
       args: [receiver, store, transform],
       type: VOID,
       loc,
@@ -729,7 +755,7 @@ export function lowerTracingChannelMethodCall(
         kind: "libCall",
         fn: "dc.tcTracePromise",
         args: [receiver, fn, ctx, thisArg, rest],
-        type: { kind: "promise", inner: DYN },
+        type: DYN,
         loc,
       };
     }

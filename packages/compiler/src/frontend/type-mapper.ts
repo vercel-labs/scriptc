@@ -1786,6 +1786,12 @@ export function formatIrType(
         return append("symbol");
       case "bigint":
         return append("bigint");
+      // Producer-only scalar kinds: no TypeScript source maps to them, but an
+      // external IR diagnostic may name one.
+      case "i64":
+        return append("i64");
+      case "u64":
+        return append("u64");
       case "stats":
         return append("Stats");
       case "bigintStats":
@@ -6994,6 +7000,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   if (
     psym !== undefined &&
     (psymName === "ResolvedNumberFormatOptions" ||
+      psymName === "ResolvedSegmenterOptions" ||
       psymName === "NumberFormatPart" ||
       psymName === "DateTimeFormatPart") &&
     psym.declarations.some(

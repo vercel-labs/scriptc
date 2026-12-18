@@ -279,6 +279,14 @@ function staticTableSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymb
     decl.name !== undefined ? (lowerer.checker.getSymbolAtLocation(decl.name) ?? null) : null,
   );
   if (!immutable) return null;
+  // The fold replaces a READ of the class binding (`Table.Symbol.Name`): a
+  // cyclic program's TDZ check for that class still has to run at the class
+  // statement, so the class symbol is recorded for the cycle census, which
+  // cannot see it through a registry string.
+  const classSym =
+    decl.name !== undefined ? (lowerer.checker.getSymbolAtLocation(decl.name) ?? null) : null;
+  if (classSym !== null && !lowerer.registeredClassSymbols.has(call.description))
+    lowerer.registeredClassSymbols.set(call.description, classSym);
   return {
     identity: `registered:${call.description}`,
     fieldName: `${FIELD_PREFIX}Symbol(${call.description})`,

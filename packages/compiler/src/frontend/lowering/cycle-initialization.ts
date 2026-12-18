@@ -224,8 +224,18 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
     if (info.symbolFields === undefined || decl == null) continue;
     if (info.genericInstance !== undefined) continue;
     for (const identity of info.symbolFields.keys()) {
-      if (typeof identity === "string") continue;
-      const global = lowerer.globalsBySymbol.get(identity);
+      // A registry identity is a string, but the field still READ the binding
+      // that named the registry entry: an imported `Symbol.for` binding, or a
+      // class whose static table holds it. That binding's TDZ check runs at
+      // the class statement, as a symbol identity's does.
+      const declared =
+        typeof identity === "string"
+          ? identity.startsWith("registered:")
+            ? lowerer.registeredClassSymbols.get(identity.slice("registered:".length))
+            : undefined
+          : identity;
+      if (declared === undefined) continue;
+      const global = lowerer.globalsBySymbol.get(declared);
       if (global === undefined) continue;
       const flag = lowerer.cycleInitFlags.get(global.id);
       if (flag === undefined || !flag.cycle) continue;

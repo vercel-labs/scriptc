@@ -140,9 +140,9 @@ export function isBuiltinObjectName(name: string): boolean {
   return table().has(name);
 }
 
-/** The names built-in operations ask every object for, whether or not a built-in defines them (none
- * defines Symbol.asyncIterator, which for await asks for): adding one to a built-in prototype
- * changes what awaiting, serializing, iterating, async-iterating or converting its values does. */
+/** The names built-in operations ask every object for, whether or not a
+ * built-in defines them: adding one to a built-in prototype changes what
+ * awaiting, serializing, iterating or converting its values does. */
 const PROTOCOL_MEMBERS: ReadonlySet<string> = new Set([
   "then",
   "toJSON",

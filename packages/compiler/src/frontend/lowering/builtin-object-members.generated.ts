@@ -250,9 +250,8 @@ export const BUILTIN_INSTANCE_OWN_MEMBERS: Readonly<Record<string, string>> = {
  * comma-separated, each a prototype's name or a primitive's type. `string`
  * is ToString (a template literal, `String(v)`), `concat` is ToPrimitive
  * without a hint (`v + ""`), `number` is ToNumber, `iterate` is for…of,
- * spread and array destructuring, `iterateAsync` is for await (which asks
- * for the async iterator and then for the sync one), `await` and `resolve`
- * are an awaited value and the value a promise is resolved with, `json` is
+ * spread and array destructuring, `await` and `resolve` are an awaited
+ * value and the value a promise is resolved with, `json` is
  * `JSON.stringify(v)`. */
 export const BUILTIN_CONSTRUCT_READS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   "await": {

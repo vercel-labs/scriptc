@@ -91,6 +91,9 @@ export interface EarlyLibraryNativeFeatures {
   copying: boolean;
   textDecoderLegacy: boolean;
   bigintBytes: boolean;
+  /** Native i64/u64 accessors and formatting (scr_ints.c). Absent (false)
+   * otherwise. */
+  ints?: boolean;
   /** The kept-source read of a record-to-record conversion
    * (scr_record_source_get.c). Absent (false) otherwise. */
   recordSourceGet?: boolean;
@@ -98,6 +101,9 @@ export interface EarlyLibraryNativeFeatures {
   tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c). */
   floatDigits?: boolean;
+  /** The program reads process.features, so the archive carries the flags
+   * object (scr_process_features.c). Absent (false) otherwise. */
+  processFeatures?: boolean;
   /** A join of an array of strings (scr_arr_join_str.c). Absent (false)
    * otherwise. */
   arrJoinStr?: boolean;

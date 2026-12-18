@@ -25,6 +25,22 @@ typedef struct ScrDynProxyOps {
   ScrDyn *(*symbol_own_descriptor)(const ScrDyn *proxy, const ScrDyn *key);
   /* [[Set]] through the proxy's handler. */
   void (*set)(ScrDyn *proxy, ScrStr *key, ScrDyn *value);
+  /* [[DefineOwnProperty]] for a symbol key on a held proxy. */
+  bool (*symbol_define)(ScrDyn *held, ScrDyn *key, ScrDyn *descriptor,
+                        bool *rejected, bool *trap_falsish);
+  /* [[Get]] for a string key on a held proxy. */
+  ScrDyn *(*get_receiver)(const ScrDyn *held, const ScrStr *key, const ScrDyn *receiver);
+  /* [[HasProperty]] for a string key on a held proxy. */
+  bool (*has)(const ScrDyn *held, const ScrStr *key);
+  /* [[Delete]] for a string key on a held proxy. */
+  void (*delete_key)(ScrDyn *held, const ScrStr *key);
+  /* [[Get]] for a symbol key on a held proxy. */
+  ScrDyn *(*symbol_get)(const ScrDyn *held, const ScrDyn *key, bool optional,
+                        const ScrDyn *receiver);
+  /* ToPrimitive on a held proxy. */
+  ScrDyn *(*to_primitive)(const ScrDyn *held, const char *hint);
+  /* [[OwnPropertyKeys]] string key list on a proxy. */
+  ScrDyn *(*key_list)(const ScrDyn *proxy);
 } ScrDynProxyOps;
 
 /* Defined NULL in scr_json.c, installed by scr_dyn_proxy_ops.c. */

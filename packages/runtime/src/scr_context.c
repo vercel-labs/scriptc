@@ -40,11 +40,18 @@ static SCR_TL uint64_t scr_context_id;
  * worker points it at the flag its owner sets to terminate it (the owner
  * also raises the exception alert, so emitted polls take that slow path),
  * and a stopping context points it at a constant raised flag so every later
- * poll reinstalls the termination sentinel. It is never NULL. */
+ * poll reinstalls the termination sentinel. It is never NULL. The signal and
+ * the stopped flag share one thread-local block, so the poll's fast path
+ * takes one thread-local address lookup (a _tlv_get_addr call on Darwin)
+ * instead of one per variable. */
 static const atomic_bool scr_context_unsignaled = false;
 static const atomic_bool scr_context_raised = true;
-static SCR_TL const atomic_bool *scr_context_signal = &scr_context_unsignaled;
-static SCR_TL bool scr_context_stopped;
+static SCR_TL struct {
+  const atomic_bool *signal;
+  bool stopped;
+} scr_context_poll = {&scr_context_unsignaled, false};
+#define scr_context_signal (scr_context_poll.signal)
+#define scr_context_stopped (scr_context_poll.stopped)
 SCR_TL void (*scr_context_report_error)(void);
 SCR_TL bool scr_context_report_rejection;
 

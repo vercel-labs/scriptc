@@ -1287,6 +1287,18 @@ export function emitDynamicExpr(
             B.line(`store i1 ${t}, ptr ${slot}`);
             break;
           }
+          case "i64":
+          case "u64": {
+            // A native-integer arm compares its 64-bit payload, never the
+            // payload slot read as a pointer: a pointer compare truncates the
+            // value on wasm32, where 1 and 4294967297 would answer equal.
+            const a = host.unionGetI64(l.name);
+            const b = host.unionGetI64(r.name);
+            const t = B.tmp();
+            B.line(`${t} = icmp eq i64 ${a}, ${b}`);
+            B.line(`store i1 ${t}, ptr ${slot}`);
+            break;
+          }
           default: {
             // Ref arms: pointer identity, exactly JS object equality.
             // Function arms compare identity roots (adapters included),

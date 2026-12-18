@@ -1615,10 +1615,21 @@ static ScrCycType scr_arr_cyc_cref_type;
  * scr_arr_trace_v and skip the untraced slots. */
 static inline __attribute__((always_inline)) const ScrCycType *scr_arr_cyc_desc(
     ScrElemKind elem, const ScrArrOps *ops) {
-  if (elem == SCR_ELEM_ARR) return &scr_arr_cyc_type;
-  if (elem == SCR_ELEM_REF && ops != NULL && ops->trace != NULL) return &scr_arr_cyc_type;
-  if (elem == SCR_ELEM_CREF && ops != NULL && ops->trace != NULL && !scr_arr_ops_release_nothing_flag(ops))
+  if (elem == SCR_ELEM_ARR) {
+    if (__builtin_expect(scr_cyc_kind_walks[SCR_CYC_KIND_ARRAY] == NULL, 0))
+      scr_cyc_install_array_walks();
+    return &scr_arr_cyc_type;
+  }
+  if (elem == SCR_ELEM_REF && ops != NULL && ops->trace != NULL) {
+    if (__builtin_expect(scr_cyc_kind_walks[SCR_CYC_KIND_ARRAY] == NULL, 0))
+      scr_cyc_install_array_walks();
+    return &scr_arr_cyc_type;
+  }
+  if (elem == SCR_ELEM_CREF && ops != NULL && ops->trace != NULL && !scr_arr_ops_release_nothing_flag(ops)) {
+    if (__builtin_expect(scr_cyc_kind_walks[SCR_CYC_KIND_CREF_ARRAY] == NULL, 0))
+      scr_cyc_install_cref_array_walks();
     return &scr_arr_cyc_cref_type;
+  }
   return &scr_arr_cyc_valued_type;
 }
 

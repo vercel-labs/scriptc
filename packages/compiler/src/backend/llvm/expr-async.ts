@@ -889,7 +889,8 @@ export function emitAsyncExpr(
         host.emitPendingCheck();
         return { name: d, type: e.type };
       }
-      const resultT = genT.async ? (e.type.kind === "promise" ? e.type.inner : null) : e.type;
+      const answerT = e.rawResult !== undefined ? e.rawResult.record : e.type;
+      const resultT = genT.async ? (answerT.kind === "promise" ? answerT.inner : null) : answerT;
       if (resultT?.kind !== "record")
         throw new InternalCompilerError(
           "llvm emitter bug: genResume result is not an IteratorResult record",
@@ -1032,9 +1033,28 @@ export function emitAsyncExpr(
       // body exception) releases it as the frame's never-read dummy.
       const t = B.tmp();
       B.line(`${t} = call ptr @${helper}(ptr ${g.name})`);
-      const out = host.own({ name: t, type: e.type });
+      if (e.rawResult === undefined) {
+        const out = host.own({ name: t, type: e.type });
+        host.emitPendingCheck();
+        return out;
+      }
+      // A checked-value answer: a suspension the body reached through
+      // `yield*` over a checked iterator hands the delegate's own
+      // IteratorResult object through (15.5.5), so a consumer that reads
+      // the answer as a dyn value sees that object, extra properties and
+      // all; every other suspension answers the record as a dyn. Both are
+      // +1 here, and the select releases the one it does not answer.
+      const record = host.own({ name: t, type: e.rawResult.record });
       host.emitPendingCheck();
-      return out;
+      host.declare(`declare ptr @scr_gen_take_delegate_result(ptr)`);
+      host.declare(`declare ptr @scr_gen_delegate_result_or(ptr, ptr)`);
+      const parked = B.tmp();
+      const converted = B.tmp();
+      const answer = B.tmp();
+      B.line(`${parked} = call ptr @scr_gen_take_delegate_result(ptr ${g.name})`);
+      B.line(`${converted} = call ptr @${host.dyn.toDynHelper(record.type)}(ptr ${record.name})`);
+      B.line(`${answer} = call ptr @scr_gen_delegate_result_or(ptr ${parked}, ptr ${converted})`);
+      return host.own({ name: answer, type: e.type });
     }
     case "awaitExpr": {
       // Parks the fiber until the promise settles; rejected promises

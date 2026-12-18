@@ -4,9 +4,18 @@
  * for the helper/runtime-pack executable route to compile generated or
  * runtime C as part of linking.
  */
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import {
+  accessSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { copyFile, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { delimiter } from "node:path";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -34,7 +43,14 @@ import {
   type RuntimePackSelection,
 } from "./runtime-pack.js";
 import type { NativeLinkPlan } from "./link-plan.js";
-import { inputsWithoutLld, lldLinkerArgs, resolveCommandFile, resolvedLldFile } from "./lld.js";
+import {
+  inputsWithoutLld,
+  lldFailureLine,
+  lldFallbackWarning,
+  lldLinkerArgs,
+  resolveCommandFile,
+  resolvedLldFile,
+} from "./lld.js";
 import { hugeTextLinkerArgs, rewriteHugeTextExecutable } from "./huge-text.js";
 import { systemLibraryLinkerArgs } from "./link-plan-core.js";
 import {
@@ -71,12 +87,109 @@ export function hostNativeLinkerTriple(
 }
 
 /** Whether `linker` is a host C compiler's driver (GCC, or a `cc` that stands
- * for it), by the file name the driver is spelled with. Only these drivers
- * are offered as the fallback below, and only they need a link line without
- * `-target`. A driver under another name is not assumed to reject it. */
-function isHostCCompilerDriver(linker: string): boolean {
+ * for it). Its own `--version` answer decides the family, because the name a
+ * driver is spelled with is not evidence of what it runs: `$CC` may name a
+ * wrapper that runs GCC, and a wrapper called `toolchain` is not spelled
+ * `gcc`. Only these drivers are offered as the fallback below, and only they
+ * need a link line without `-target`. A driver of another family is not
+ * assumed to reject the pair. */
+function isHostCCompilerDriver(env: NodeJS.ProcessEnv, linker: string): boolean {
+  const probed = probeHostCDriverFamily(env, linker);
+  if (probed === "gcc") return true;
+  if (probed === "clang") return false;
+  // A driver that names no family in its `--version` line, or does not answer
+  // at all, keeps the rule its spelling gives.
   const name = basename(linker.replace(/\\/g, "/")).replace(/\.exe$/i, "");
   return /^(?:(?:[a-z0-9_]+-)*gcc(?:-[0-9][0-9.]*)?|cc|c\+\+|g\+\+)$/.test(name);
+}
+
+/** The C compiler family a driver reports for itself. */
+type HostCDriverFamily = "gcc" | "clang" | "unknown";
+
+/** Families already read from a driver program image, keyed by the identity
+ * that tells one generation of that file from its replacement and by the
+ * environment the probe answered under. One build links several executables
+ * with one driver, and a probe starts the driver every time. Only a program
+ * image is cached: its `--version` answer is the answer of its own bytes. */
+const hostCDriverFamilies = new Map<string, HostCDriverFamily>();
+
+const HOST_C_DRIVER_FAMILY_CACHE_LIMIT = 128;
+
+/** The environment a probe runs under: the caller's, with the C locale pinned
+ * so a translated banner cannot change the answer. It is also what the cache
+ * records, so a driver that dispatches from its environment is read again
+ * when that environment changes. */
+function hostCDriverProbeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...env, LC_ALL: "C" };
+}
+
+/** What a family is cached under: the generation of the file the spelling
+ * resolves to, and the environment the probe ran under. A driver is not
+ * always the file it runs: a `ccache`-style shim is a program image of its
+ * own that answers as the compiler its `PATH` or `CC` selects, so the
+ * environment is part of what its answer says. */
+function hostCDriverFamilyKey(identity: string, probeEnv: NodeJS.ProcessEnv): string {
+  const digest = createHash("sha256").update(identity);
+  for (const name of Object.keys(probeEnv).sort()) {
+    const value = probeEnv[name];
+    if (value === undefined) continue;
+    digest.update("\0").update(name).update("=").update(value);
+  }
+  return digest.digest("hex");
+}
+
+/** The family a driver's own `--version` output names. GCC and Clang both
+ * answer `--version` with their project name; `-dumpmachine` cannot separate
+ * them, because Clang prints a target triple for it as well. */
+function classifyDriverVersion(text: string): HostCDriverFamily {
+  const lower = text.toLowerCase();
+  if (/\bclang\b|\bllvm\b/.test(lower)) return "clang";
+  if (/\bgcc\b|\bg\+\+\b|gnu compiler collection|free software foundation/.test(lower))
+    return "gcc";
+  return "unknown";
+}
+
+/** Reads the family from the program file itself. The probe environment is
+ * pinned to the C locale so a translated banner cannot change the answer. Both
+ * streams are read whether the driver exits zero or not: some GCC builds and
+ * wrappers print their `--version` banner to stderr, so the exit status does
+ * not say which stream carries it, and a wrapper's own exit status does not
+ * hide a banner either. */
+function readHostCDriverFamily(path: string, probeEnv: NodeJS.ProcessEnv): HostCDriverFamily {
+  const probe = spawnSync(path, ["--version"], {
+    env: probeEnv,
+    encoding: "utf8",
+    maxBuffer: 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 5_000,
+    windowsHide: true,
+  });
+  const output = [probe.stdout, probe.stderr]
+    .filter((part): part is string => typeof part === "string")
+    .join("\n");
+  return classifyDriverVersion(output);
+}
+
+/** The family the driver `linker` resolves to reports, or null when the
+ * spelling resolves to no file this process may run. */
+function probeHostCDriverFamily(env: NodeJS.ProcessEnv, linker: string): HostCDriverFamily | null {
+  const program = resolvePlatformLinkerProgram(env, linker);
+  if (program === null) return null;
+  const probeEnv = hostCDriverProbeEnv(env);
+  // A script wrapper answers with the driver it runs, and it chooses that
+  // driver at run time: from its arguments, from its environment, or from a
+  // compiler that replaces another on the path it searches. The wrapper file
+  // is the same for every one of those, so no key the file gives separates
+  // them, and a family kept from an earlier link would hand this link the
+  // driver it no longer runs. Its answer is read again instead of kept.
+  if (!programIsSelfContained(program.path)) return readHostCDriverFamily(program.path, probeEnv);
+  const key = hostCDriverFamilyKey(program.identity, probeEnv);
+  const known = hostCDriverFamilies.get(key);
+  if (known !== undefined) return known;
+  const family = readHostCDriverFamily(program.path, probeEnv);
+  if (hostCDriverFamilies.size >= HOST_C_DRIVER_FAMILY_CACHE_LIMIT) hostCDriverFamilies.clear();
+  hostCDriverFamilies.set(key, family);
+  return family;
 }
 
 /** Driver spellings a native link may try, in order: the target's own driver,
@@ -110,7 +223,8 @@ export interface PlatformLinkerSelection {
 }
 
 /** The driver a native link runs. A resolved driver is preferred in the order
- * platformLinkerCandidates gives; when none resolves, the target's own driver
+ * platformLinkerCandidates gives; a candidate whose file is present but not
+ * executable does not resolve. When none resolves, the target's own driver
  * spelling is returned so the spawn names the driver to install. */
 export function selectPlatformLinker(
   env: NodeJS.ProcessEnv = process.env,
@@ -126,10 +240,11 @@ export function selectPlatformLinker(
     return { linker: explicit, nativeHostDriver: false };
   for (const candidate of platformLinkerCandidates(env, target.defaultLinker)) {
     if (resolvePlatformLinkerProgram(env, candidate) === null) continue;
-    const nativeHostDriver = isHostCCompilerDriver(candidate);
+    const nativeHostDriver = isHostCCompilerDriver(env, candidate);
     // A host C compiler links the host's own target only. With any other
     // target the link keeps the missing-driver error, which names the driver
-    // the target actually needs.
+    // the target actually needs. This covers `$CC`: a wrapper around GCC is
+    // that same driver whatever it is called.
     if (nativeHostDriver && hostTriple !== target.linkerTargetTriple) continue;
     return { linker: candidate, nativeHostDriver };
   }
@@ -191,6 +306,9 @@ function resolvePlatformLinkerProgram(
         const canonical = realpathSync(candidate);
         const info = statSync(canonical);
         if (!info.isFile()) continue;
+        // A file a spawn cannot start is not a driver: a `clang` left behind
+        // without its execute bit must not mask the `cc` behind it.
+        if (!isRunnableFile(canonical)) continue;
         return {
           path: canonical,
           identity: [canonical, info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(
@@ -203,6 +321,17 @@ function resolvePlatformLinkerProgram(
     }
   }
   return null;
+}
+
+/** Whether `path` may be started as a program. Windows has no execute
+ * permission bit, and Node's access check there only asks for existence. */
+function isRunnableFile(path: string): boolean {
+  try {
+    accessSync(path, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function platformLinkerIdentity(
@@ -623,6 +752,18 @@ function reportDroppedSymbolOrder(
  * extensions cannot cover every language a driver accepts. */
 const LINKABLE_INPUT = /\.(?:o|obj|lo|a|lib|so(?:\.\d+)*|dylib|dll|tbd|ld|lds|lscript)$/i;
 
+/** Whether the process already warned that a link fell back from lld. One
+ * warning per build is enough to make the size cost visible. */
+let warnedAboutLldFallback = false;
+
+/** Warns once that a link used the driver's default linker instead of lld,
+ * which produces much larger executables. */
+function warnLldFallback(reason: string): void {
+  if (warnedAboutLldFallback) return;
+  warnedAboutLldFallback = true;
+  process.stderr.write(lldFallbackWarning(reason));
+}
+
 export async function linkNativeExecutable(
   plan: NativeLinkPlan,
   options: {
@@ -779,6 +920,7 @@ export async function linkNativeExecutable(
       // A driver the host cannot start is not retried, since the same command
       // cannot succeed.
       if (lld.length === 0 || error instanceof CcCompileError) throw error;
+      warnLldFallback(`ld.lld failed (${lldFailureLine(subprocessFailureDetail(error))})`);
       await link(false);
       linkedWithDefaultLinker = true;
       // The ordering file named only lld's layout; this link did not use it.

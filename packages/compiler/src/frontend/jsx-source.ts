@@ -235,8 +235,18 @@ export interface JsxTypeHelpers {
   known(): string;
   /** A helper that makes every member of a type optional. */
   partial(): string;
-  /** A helper that answers the arm of a union a discriminant selects. */
+  /** A helper that answers the arms of a union whose members accept every
+   * discriminant value the element gives: `arm<Props, { kind: "left"; size:
+   * "s" }>`. An arm is kept when it has each member and the member's type
+   * accepts the value, as the checker narrows a JSX element's union props
+   * type, so a union-literal member (`kind: "a" | "b"`) or an optional one
+   * (`active?: false`) selects its arm, and an arm whose member is wider
+   * (`kind: string`) is still excluded by the element's other discriminants. */
   arm(): string;
+  /** The name of a type alias the rewrite declares once per scope and arm.
+   * The scope is the element for explicit discriminants, or the union props
+   * type for omitted ones. `text` must name no binding, only literal types. */
+  discriminants(scope: object, arm: object, text: string): string;
 }
 
 /** The file's text with its JSX replaced by the calls TypeScript emits for
@@ -440,7 +450,25 @@ class JsxRewriter {
     known: () => this.helperName("known"),
     partial: () => this.helperName("partial"),
     arm: () => this.helperName("arm"),
+    discriminants: (scope, arm, text) => {
+      let arms = this.discriminantNames.get(scope);
+      if (arms === undefined) {
+        arms = new Map();
+        this.discriminantNames.set(scope, arms);
+      }
+      let name = arms.get(arm);
+      if (name === undefined) {
+        name = this.uniqueName("__jsx_discriminants");
+        arms.set(arm, name);
+        this.discriminantDeclarations.push(`type ${name} = ${text};`);
+      }
+      return name;
+    },
   };
+  /** The discriminants aliases, by scope and arm, and their
+   * declarations in the order of first use. */
+  private readonly discriminantNames = new Map<object, Map<object, string>>();
+  private readonly discriminantDeclarations: string[] = [];
 
   private helperName(kind: "props" | "known" | "partial" | "arm"): string {
     this.helpersUsed.add(kind);
@@ -471,7 +499,10 @@ class JsxRewriter {
     if (this.helpersUsed.has("partial"))
       parts.push(`type ${this.helperName("partial")}<T> = { [K in keyof T]?: T[K] };`);
     if (this.helpersUsed.has("arm"))
-      parts.push(`type ${this.helperName("arm")}<T, K> = T extends K ? T : never;`);
+      parts.push(
+        `type ${this.helperName("arm")}<T, D> = T extends unknown ? ({ [K in keyof D]: K extends keyof T ? (D[K] extends T[K] ? true : false) : false }[keyof D] extends true ? T : never) : never;`,
+      );
+    for (const declaration of this.discriminantDeclarations) parts.push(declaration);
     return `${parts.join(" ")} `;
   }
 
@@ -501,11 +532,19 @@ class JsxRewriter {
       visit(this.sf);
       this.names = names;
     }
-    let name = base;
-    for (let i = 1; this.names.has(name); i++) name = `${base}_${i}`;
+    // The names only grow, so every suffix below the one a base last took is
+    // still taken: the search resumes there, and a file that asks for one
+    // base per site (a discriminants alias per component) probes each
+    // suffix once rather than once per site.
+    let i = this.nextSuffix.get(base) ?? 0;
+    let name = i === 0 ? base : `${base}_${i}`;
+    while (this.names.has(name)) name = `${base}_${++i}`;
+    this.nextSuffix.set(base, i + 1);
     this.names.add(name);
     return name;
   }
+  /** The suffix each base's next unique name starts its search at. */
+  private readonly nextSuffix = new Map<string, number>();
 
   /** Where the runtime imports go: after the leading "use strict"-style
    * directives, else before the first statement, so the inserted text shares

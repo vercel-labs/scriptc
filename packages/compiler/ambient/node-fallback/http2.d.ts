@@ -9,6 +9,7 @@
  * through sessionError. */
 declare module "http2" {
   import { Socket } from "net";
+  import * as tls from "tls";
   export interface Http2Stream {
     on(event: "error" | "close", listener: (err: Error) => void): void;
     once(event: "error" | "close", listener: (err: Error) => void): void;
@@ -28,7 +29,7 @@ declare module "http2" {
     readonly rawTrailers: string[];
     readonly statusCode: number | undefined;
     readonly socket: Socket;
-    readonly headers: { [name: string]: string | undefined };
+    readonly headers: { [name: string]: string | string[] | undefined };
     readonly stream: ServerHttp2Stream;
     /* The request's :authority and :scheme pseudo-headers. */
     readonly authority: string;
@@ -63,6 +64,7 @@ declare module "http2" {
     once(event: "error", listener: (err: Error) => void): void;
   }
   export interface Http2ServerResponse {
+    readonly stream: ServerHttp2Stream;
     readonly headersSent: boolean;
     readonly writableEnded: boolean;
     readonly writableCorked: number;
@@ -109,12 +111,12 @@ declare module "http2" {
     end(data?: string | Uint8Array, callback?: () => void): void;
     end(callback: () => void): void;
     destroy(): void;
-    on(event: "close", listener: () => void): void;
+    on(event: "close" | "prefinish", listener: () => void): void;
     /* addListener IS on (Node aliases them) — and the compat res IS the
      * http.ServerResponse surface (assignability into ServerResponse
      * unions — IncomingMessage.pipe's destination — needs the alias). */
-    addListener(event: "close", listener: () => void): void;
-    once(event: "close", listener: () => void): void;
+    addListener(event: "close" | "prefinish", listener: () => void): void;
+    once(event: "close" | "prefinish", listener: () => void): void;
   }
   export interface Http2SecureServer {
     listen(port?: number, callback?: () => void): void;
@@ -488,6 +490,60 @@ declare module "http2" {
     [name: string]: number | string | string[] | undefined;
   }
 
+  /* The session option records. Nothing reads them at runtime here — no
+   * session is opened from createServer's allowHTTP1 lowering or from
+   * connect() — but widely-used dependencies put them in their public
+   * declarations (undici 8's Client H2Options is built from
+   * SessionOptions), so a program that never opens an h2 session still
+   * needs them to resolve (issue #5497). */
+
+  /** The SETTINGS frame's parameters, http2.getDefaultSettings()'s shape. */
+  export interface Settings {
+    headerTableSize?: number;
+    enablePush?: boolean;
+    initialWindowSize?: number;
+    maxFrameSize?: number;
+    maxConcurrentStreams?: number;
+    maxHeaderListSize?: number;
+    enableConnectProtocol?: boolean;
+    customSettings?: { [key: number]: number };
+  }
+  export interface SessionOptions {
+    maxDeflateDynamicTableSize?: number;
+    maxSettings?: number;
+    maxSessionMemory?: number;
+    maxHeaderListPairs?: number;
+    maxOutstandingPings?: number;
+    maxSendHeaderBlockLength?: number;
+    paddingStrategy?: number;
+    peerMaxConcurrentStreams?: number;
+    settings?: Settings;
+    remoteCustomSettings?: number[];
+    unknownProtocolTimeout?: number;
+    strictFieldWhitespaceValidation?: boolean;
+  }
+  export interface ClientSessionOptions extends SessionOptions {
+    maxReservedRemoteStreams?: number;
+    /** The stream to run the session over; Node returns a Duplex. */
+    createConnection?: (authority: URL, option: SessionOptions) => import("stream").Duplex;
+    protocol?: "http:" | "https:";
+  }
+  /* @types/node's four generic parameters name the compat classes an
+   * allowHTTP1 server instantiates; the declarations here have no
+   * constructor values to name them with, so the members take unknown. */
+  export interface ServerSessionOptions extends SessionOptions {
+    maxSessionRejectedStreams?: number;
+    maxSessionInvalidFrames?: number;
+    streamResetBurst?: number;
+    streamResetRate?: number;
+    Http1IncomingMessage?: unknown;
+    Http1ServerResponse?: unknown;
+    Http2ServerRequest?: unknown;
+    Http2ServerResponse?: unknown;
+  }
+  export interface SecureClientSessionOptions extends ClientSessionOptions, tls.ConnectionOptions {}
+  export interface SecureServerSessionOptions extends ServerSessionOptions, tls.TlsOptions {}
+
   export interface Http2Session {
     close(callback?: () => void): void;
     destroy(): void;
@@ -515,6 +571,11 @@ declare module "http2" {
     settings(settings?: any, callback?: any): void;
     readonly localSettings: any;
     readonly remoteSettings: any;
+    /* The session's state numbers, Node's nine fields (empty while the
+     * session is connecting or after a destroy). */
+    readonly state: any;
+    /* The origins this session is authoritative for (TLS sessions only). */
+    readonly originSet: any;
     goaway(code?: number, lastStreamID?: number, opaqueData?: Uint8Array): void;
     /* Node validates the argument and applies no observable change (the
      * local settings record and the peer's view stay as they were). */

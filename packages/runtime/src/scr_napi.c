@@ -1984,6 +1984,13 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
    * prototype chain like any other property. */
   if (target->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(target, index)) {
     value = scr_dyn_arr_at(target, (double)index);
+  } else if (target->kind != SCR_DYN_ARR &&
+             (value = scr_dyn_index_get(target, (double)index)) != NULL) {
+    /* A live array capsule answers one element from the array it holds,
+     * without rebuilding its snapshot, so an addon's length-and-index loop
+     * over a compiled array stays linear. A hole, an index past the end and
+     * a name the capsule does not hold answer nothing here and take the
+     * keyed read below, which follows the prototype chain. */
   } else {
     char key_text[16];
     int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);
@@ -2842,20 +2849,13 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_detach_arraybuffer(napi_env env,
     return scr_napi_clear_last_error(env);
   }
 #endif
-  ScrNapiDetachedAb *node = (ScrNapiDetachedAb *)malloc(sizeof *node);
-  if (node == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
-  node->bytes = b;
-  node->next = scr_napi_detached_abs;
-  scr_napi_detached_abs = node;
-  scr_napi_bytes_dispose_hook = scr_napi_on_bytes_dispose;
-  if (!b->external && b->backing == NULL && b->shared == NULL && b->data != NULL) {
-    scr_array_buffers_sub(false, scr_bytes_held(b));
-    scr_bytes_set_held(b, 0);
-    free(b->data);
-  }
-  b->data = NULL;
-  b->len = 0;
-  return scr_napi_clear_last_error(env);
+  /* Without the views registry this build cannot reach the TypedArray and
+   * DataView objects over the storage, so detaching would leave every one of
+   * them reading and writing memory this call released. The registry is
+   * linked for an addon program, so a build that reaches this line holds no
+   * view that could be invalidated, and refusing keeps the rule for the ones
+   * it cannot see. */
+  return scr_napi_set_last_error(env, napi_generic_failure);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_is_detached_arraybuffer(napi_env env,

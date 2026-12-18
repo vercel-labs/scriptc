@@ -14,6 +14,9 @@ export const jsSignatures = defineLibFnSignatures({
    * over jsvals, with identical JS semantics. */
   "js.fromDyn": { argTypes: [DYN], result: JSVAL },
   "js.toDyn": { argTypes: [JSVAL], result: DYN },
+  /** Bare `typeof` of a jsval: dyn.typeof's answers, read from the word's tag
+   * instead of by boxing it. */
+  "js.typeof": { argTypes: [JSVAL], result: STRING },
   "js.fromF64": { argTypes: [F64], result: JSVAL },
   "js.fromBool": { argTypes: [BOOL], result: JSVAL },
   "js.fromStr": { argTypes: [STRING], result: JSVAL },
@@ -27,4 +30,8 @@ export const jsSignatures = defineLibFnSignatures({
   "js.increment": { argTypes: [JSVAL, BOOL], result: JSVAL },
   "js.negate": { argTypes: [JSVAL], result: JSVAL },
   "js.toNumberCoerce": { argTypes: [JSVAL], result: F64 },
+  /** ToNumber whose undefined value is NaN inline (a missing dictionary
+   * key) and whose present number takes js.toF64's inline unbox; every
+   * other value keeps js.toF64's checked TypeError. */
+  "js.toNumberOrNaN": { argTypes: [JSVAL], result: F64 },
 });

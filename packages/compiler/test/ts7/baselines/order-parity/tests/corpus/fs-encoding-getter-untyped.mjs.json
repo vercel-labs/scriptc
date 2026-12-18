@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/fs-encoding-getter-untyped.mjs"
+ ],
+ "diags": []
+}

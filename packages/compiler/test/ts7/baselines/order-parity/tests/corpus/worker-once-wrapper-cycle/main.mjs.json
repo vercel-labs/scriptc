@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/worker-once-wrapper-cycle/main.mjs"
+ ],
+ "diags": []
+}

@@ -25,12 +25,14 @@ export const CLI_OPTIONS = {
   exceptions: { type: "string" },
   "target-cpu": { type: "string" },
   "cpu-dispatch": { type: "boolean" },
+  "wasm-simd": { type: "boolean", default: true },
   "profile-generate": { type: "string" },
   "profile-use": { type: "string" },
   sparse: { type: "boolean", default: false },
   range: { type: "string" },
   "dry-run": { type: "boolean", default: false },
   "keep-llvm": { type: "boolean", default: true },
+  debug: { type: "string" },
   "emit-ir": { type: "boolean", default: false },
   "emit-lowered": { type: "string" },
   "from-lowered": { type: "string" },
@@ -53,6 +55,7 @@ export const CLI_OPTIONS = {
   native: { type: "string", multiple: true },
   node: { type: "string" },
   "explain-island": { type: "string" },
+  strict: { type: "boolean", default: false },
   "strict-user-js": { type: "boolean", default: false },
   lib: { type: "boolean", default: false },
   profile: { type: "string" },
@@ -186,9 +189,10 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
           "native optimization posture (default: release/-O2). dev",
           "uses -O0, source breakpoints, and cached LLVM object shards;",
           "macOS executable builds also produce an adjacent .dSYM.",
-          "speed trades larger executables and longer builds for",
-          "faster programs (runtime inlining, inline reference",
-          "counting, cache-line-aligned runtime code on x86-64)",
+          "speed uses -O3 and trades larger executables and longer",
+          "builds for faster programs (runtime inlining, inline",
+          "reference counting, cache-line-aligned runtime code on",
+          "x86-64)",
         ],
       },
     ],
@@ -291,11 +295,11 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       {
         term: "--exceptions <common|rare>",
         help: [
-          "Linux: how often the program throws (default: common).",
-          "rare lets recursive functions and functions near a",
-          "throw propagate exceptions by unwinding: their calls",
-          "need no exception check, and a throw that crosses them",
-          "costs a native unwind of several microseconds",
+          "Linux and macOS: how often the program throws (default: common).",
+          "rare lets non-throwing and recursive functions propagate",
+          "exceptions by unwinding: their calls need no exception",
+          "check, and a throw that crosses them costs a native unwind",
+          "of several microseconds. On macOS, common keeps status checks",
         ],
       },
     ],
@@ -329,13 +333,26 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       },
     ],
   },
+  "wasm-simd": {
+    entries: [
+      {
+        term: "--no-wasm-simd",
+        help: [
+          "wasm32-wasi: emit the module without the SIMD128 target",
+          "feature. SIMD128 is on by default; turn it off only for a",
+          "runtime that predates WebAssembly SIMD (pre-2021)",
+        ],
+      },
+    ],
+  },
   "profile-generate": {
     entries: [
       {
         term: "--profile-generate <pattern>",
         help: [
-          "Linux: instrument the executable for profile-guided",
-          "optimization. Each run writes a raw profile to the",
+          "Linux and macOS: instrument the executable for",
+          "profile-guided optimization. Each run writes a raw",
+          "profile to the",
           "pattern (%p expands to the process id; the",
           "LLVM_PROFILE_FILE environment variable overrides it).",
           "Instrumented programs run slower (--emit=exe only)",
@@ -365,6 +382,18 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
     entries: [
       { term: "--keep-llvm", help: ["keep generated LLVM IR beside the executable (default)"] },
       { term: "--no-keep-llvm", help: ["delete generated LLVM IR after compiling"] },
+    ],
+  },
+  debug: {
+    entries: [
+      {
+        term: "--debug <mode>",
+        help: [
+          "debug info in dev builds: line-tables (default) keeps",
+          "source lines for breakpoints and stepping; full adds",
+          "local variables and types for debugger inspection",
+        ],
+      },
     ],
   },
   "emit-ir": {
@@ -616,6 +645,22 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       },
     ],
   },
+  strict: {
+    entries: [
+      {
+        term: "--strict",
+        help: [
+          "build, run and coverage: fail on the findings that measure",
+          "distance from optimal code (SC6001/SC6007 conversions that copy,",
+          "every SC61xx performance hint including SC6107 dynamic-tier",
+          "functions, cold code included) and on any Node island use.",
+          "A // scriptc-allow <code> comment on the finding's line",
+          'opts that line out. "scriptc": { "strict": true } in',
+          "package.json turns it on too",
+        ],
+      },
+    ],
+  },
   "strict-user-js": {
     entries: [
       {
@@ -708,6 +753,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "backend",
   "optimization",
   "strip",
+  "debug",
   "static",
   "windows-subsystem",
   "detached-exit",
@@ -717,6 +763,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "exceptions",
   "target-cpu",
   "cpu-dispatch",
+  "wasm-simd",
   "profile-generate",
   "profile-use",
   "keep-llvm",
@@ -731,6 +778,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "dynamic-tier-warning",
   "copy-warning",
   "key-order-warning",
+  "strict",
   ...NODE_ISLAND_OPTIONS,
 ];
 
@@ -797,6 +845,7 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
       "dynamic-tier-warning",
       "copy-warning",
       "key-order-warning",
+      "strict",
       ...NODE_ISLAND_OPTIONS,
       "explain-island",
       "strict-user-js",
@@ -833,9 +882,13 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
           "contract sidecar JSON beside the archive",
         ],
       },
+      {
+        term: "scriptc build --lib --profile <p.json> --print=diagnostics",
+        help: ["write the versioned JSON diagnostics envelope to stdout"],
+      },
     ],
     positionals: [],
-    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm"],
+    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm", "print", "wasm-simd"],
     toleratedOptions: [
       "libnode",
       "shape-overlay",
@@ -844,6 +897,43 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
       "wasm",
     ],
     requiredOptions: ["profile"],
+    diagnostics: true,
+    effect: "write",
+  },
+  {
+    name: "build-ir",
+    argv: ["build-ir"],
+    usage: [
+      {
+        term: "scriptc build-ir <envelope.json> -o <out> [options]",
+        help: [
+          "build a native binary or object from an",
+          "external IR envelope, validating it first",
+        ],
+      },
+    ],
+    positionals: [
+      {
+        name: "envelope",
+        summary: "the external IR envelope (UTF-8 JSON, or the framed binary form)",
+        required: true,
+        variadic: false,
+      },
+    ],
+    options: [
+      "out",
+      "emit",
+      "optimization",
+      "strip",
+      "static",
+      "windows-subsystem",
+      "target-cpu",
+      "sanitize",
+      "ffi",
+      "keep-llvm",
+    ],
+    toleratedOptions: [],
+    requiredOptions: ["out"],
     diagnostics: false,
     effect: "write",
   },
@@ -1012,12 +1102,14 @@ export const CLI_FAST_PATHS = {
       "libnode",
       "large-pages",
       "cpu-dispatch",
+      "wasm-simd",
       "keep-llvm",
       "sanitize",
       "ffi",
       "npm-static",
       "shape-overlay",
       "dynamic-tier-warning",
+      "strict",
     ],
   },
   /** `coverage` replaying the verdict of an unchanged program. */
@@ -1030,6 +1122,7 @@ export const CLI_FAST_PATHS = {
       "dynamic-tier-warning",
       "copy-warning",
       "key-order-warning",
+      "strict",
     ],
   },
 } satisfies Record<string, CliFastPath>;

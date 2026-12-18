@@ -6,6 +6,6 @@ function take(x: unknown): unknown {
 
 const inferred = { json: JSON };
 const loose: any = { escape: escape };
-const timers: Record<string, unknown> = { setTimeout };
+const escaped: Record<string, unknown> = { unescape };
 const list: any[] = [Array, parseInt];
-console.log(inferred, loose, timers, list, take(process));
+console.log(inferred, loose, escaped, list, take(process));

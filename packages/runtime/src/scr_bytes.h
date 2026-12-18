@@ -191,6 +191,10 @@ void scr_worker_stdio_install(const struct ScrChildStreamOps *ops, ScrDyn *(*rea
                               ScrDyn *(*writable_box)(void *));
 void scr_worker_stdio_default(const struct ScrChildStreamOps *ops, ScrDyn *(*view)(void *));
 ScrDyn *scr_worker_new(double root, ScrStr *filename, ScrDyn *options);
+/* worker.getHeapStatistics(): the worker thread's heap figures in V8's
+ * field names, a promise that rejects with ERR_WORKER_NOT_RUNNING before
+ * the worker's 'online' event and after it exits (scr_worker_events.c). */
+ScrPromise *scr_worker_heap_statistics(ScrDyn *worker);
 bool scr_shared_array_buffer_is(const ScrDyn *);
 bool scr_buffer_storage_is(const ScrDyn *);
 ScrBytes *scr_bytes_from_external(void *data, size_t length);
@@ -351,7 +355,6 @@ bool scr_bytes_view_usable(const ScrBytes *b);
  * in a build without the JavaScript object model. */
 bool scr_bytes_view_byte_length(const ScrBytes *b, double *length);
 
-#ifdef SCR_JS_OBJECT_MODEL
 /* ── mutable buffers (t262-dc) ────────────────────────────────────────
  * A JavaScript program with the `mutableBuffers` fact may resize, grow or
  * detach an ArrayBuffer, so a view's header (its length and data pointer)
@@ -362,7 +365,10 @@ bool scr_bytes_view_byte_length(const ScrBytes *b, double *length);
  * reach it through this one per-thread table, so a program without the fact
  * links no part of the registry: the pointer stays NULL and each hook below
  * costs one branch. scr_js_buffers_arm, lowered into the top of %main, sets
- * the table. */
+ * the table. The table and its pointer are declared in every build because
+ * a unit built once (scr_wasm.c, for a program whose memory may grow) asks
+ * the build of this unit the program links; only an object-model build
+ * defines the pointer. */
 typedef struct ScrJsBufferOps {
   /* Record (or update) a view over its owner (`view->backing`) with the
    * view's declared byte offset and either its fixed element count or, for
@@ -393,10 +399,19 @@ typedef struct ScrJsBufferOps {
    * false with the exception pending on a bad receiver or argument. */
   bool (*resize)(ScrBytes *owner, double length);
   bool (*grow)(ScrBytes *owner, double length);
+  /* The clone of a SharedArrayBuffer: a fresh owner over the same store at
+   * the source's current byte length, and a growable source's capacity and
+   * growable flag (+1). NULL for a source that has no shared store. */
+  ScrBytes *(*shared_clone)(const ScrBytes *source);
+  /* Detaches `owner` (and the views over it) in place: Node's WebAssembly
+   * memory growth does this to every ArrayBuffer it handed out. The
+   * caller's storage stays where it is; only the views stop being usable. */
+  void (*detach)(ScrBytes *owner);
 } ScrJsBufferOps;
 
 extern SCR_TL const ScrJsBufferOps *scr_js_buffer_ops;
 
+#ifdef SCR_JS_OBJECT_MODEL
 /* `new ArrayBuffer(len, options)` / `new SharedArrayBuffer(len, options)`
  * (the options object's maxByteLength; undefined or a non-object is a
  * fixed buffer). +1. */
@@ -809,6 +824,10 @@ void scr_fs_stream_opts_chk(const ScrDyn *path, const ScrDyn *opts, const ScrStr
 bool scr_fs_stream_opts_valid(const ScrDyn *path, const ScrDyn *opts);
 ScrStr *scr_fs_stream_path(const ScrDyn *value);
 int scr_fs_stream_flags(const ScrDyn *flag, const char *fallback);
+/* `x instanceof fs.ReadStream` (readable != 0) or `fs.WriteStream` over the
+ * native stream, and over a checked-dynamic value. */
+bool scr_fs_stream_is(ScrStream *s, double readable);
+bool scr_fs_stream_is_dyn(const ScrDyn *v, double readable);
 bool scr_fs_stream_mode(const ScrDyn *value, double *mode);
 /* The checked-dynamic max-listeners ladders (scr_events_emitter.c). */
 ScrEmitter *scr_emitter_set_max_chk(ScrEmitter *em, const ScrDyn *n);

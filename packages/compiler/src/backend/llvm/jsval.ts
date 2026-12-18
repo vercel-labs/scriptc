@@ -78,6 +78,19 @@ function boxDouble(host: Host, d: string): string {
   return wordOf(host, bits);
 }
 
+/** An arithmetic result as a jsval word. `canonical` says the result cannot
+ * be a NaN outside its canonical form — the operation read only doubles that
+ * are already valid jsval words (a word below the limit, which carries every
+ * NaN in its canonical form, or a NUM cell's value, which is canonical too),
+ * or it widened an integer to a double — so the select that canonicalizes a
+ * NaN is skipped. */
+function boxArithDouble(host: Host, d: string, canonical: boolean): string {
+  if (!canonical) return boxDouble(host, d);
+  const raw = host.B.tmp();
+  host.B.line(`${raw} = bitcast double ${d} to i64`);
+  return wordOf(host, raw);
+}
+
 /** An operand of a number fast path: its jsval word (computed on demand
  * for a static number), and the double a fast path computes with. */
 interface Operand {
@@ -85,6 +98,10 @@ interface Operand {
   /** Emits the number test: returns the double and branches to `slow`
    * when the operand is not a number; a static number needs no test. */
   number: (slow: string) => string;
+  /** Whether a double of this operand is a valid jsval word: false only for a
+   * static double, which may be a NaN with a payload from outside unless it is
+   * a non-NaN literal. */
+  canonical: boolean;
 }
 
 /** A static value crossing into jsval: emitted, and its dyn converter
@@ -101,7 +118,8 @@ function emitStaticSource(host: Host, value: IrExpr): LlValue {
 function operand(host: Host, e: IrExpr): Operand {
   const B = host.B;
   if (e.kind === "libCall" && e.fn === "js.fromF64") {
-    const d = emitStaticSource(host, e.args[0]!).name;
+    const source = e.args[0]!;
+    const d = emitStaticSource(host, source).name;
     const word: string[] = [];
     return {
       word: () => {
@@ -109,11 +127,13 @@ function operand(host: Host, e: IrExpr): Operand {
         return word[0]!;
       },
       number: () => d,
+      canonical: source.kind === "numLit" && !Number.isNaN(source.value),
     };
   }
   const v = host.emitExpr(e).name;
   return {
     word: () => v,
+    canonical: true,
     number: (slow) => {
       const bits = bitsOf(host, v);
       const isDouble = B.tmp();
@@ -366,6 +386,80 @@ export function emitJsLibCall(host: Host, e: LibCallExpr): LlValue {
       );
       return host.own({ name: out, type: DYN });
     }
+    case "js.typeof": {
+      const v = host.emitExpr(e.args[0]!).name;
+      const slot = B.slot();
+      B.entryAllocas.push(`${slot} = alloca ptr`);
+      const bits = bitsOf(host, v);
+      const numberBlock = B.newLabel("js.typeof.n");
+      const tagged = B.newLabel("js.typeof.t");
+      const notCell = B.newLabel("js.typeof.nc");
+      const notStr = B.newLabel("js.typeof.ns");
+      const notBigint = B.newLabel("js.typeof.nb");
+      const cellBlock = B.newLabel("js.typeof.c");
+      const strBlock = B.newLabel("js.typeof.s");
+      const bigintBlock = B.newLabel("js.typeof.b");
+      const specialBlock = B.newLabel("js.typeof.u");
+      const notUndefined = B.newLabel("js.typeof.nu");
+      const undefinedBlock = B.newLabel("js.typeof.x");
+      const nullBlock = B.newLabel("js.typeof.z");
+      const boolBlock = B.newLabel("js.typeof.k");
+      const done = B.newLabel("js.typeof.j");
+      const answer = (block: string, text: string): void => {
+        B.startBlock(block);
+        B.line(`store ptr ${host.internLiteral(text)}, ptr ${slot}`);
+        B.br(done);
+      };
+      const isDouble = B.tmp();
+      B.line(`${isDouble} = icmp ult i64 ${bits}, ${JS_BITS.limit}`);
+      B.condBr(isDouble, numberBlock, tagged);
+      answer(numberBlock, "number");
+      B.startBlock(tagged);
+      const tag = B.tmp();
+      const isCell = B.tmp();
+      B.line(`${tag} = lshr i64 ${bits}, 48`);
+      B.line(`${isCell} = icmp eq i64 ${tag}, ${JS_TAGS.cell}`);
+      B.condBr(isCell, cellBlock, notCell);
+      B.startBlock(notCell);
+      const isStr = B.tmp();
+      B.line(`${isStr} = icmp eq i64 ${tag}, ${JS_TAGS.str}`);
+      B.condBr(isStr, strBlock, notStr);
+      B.startBlock(notStr);
+      const isBigint = B.tmp();
+      B.line(`${isBigint} = icmp eq i64 ${tag}, ${JS_TAGS.bigint}`);
+      B.condBr(isBigint, bigintBlock, notBigint);
+      B.startBlock(notBigint);
+      const isSpecial = B.tmp();
+      B.line(`${isSpecial} = icmp ule i64 ${bits}, ${JS_BITS.true}`);
+      B.condBr(isSpecial, specialBlock, undefinedBlock);
+      B.startBlock(cellBlock);
+      const addr = B.tmp();
+      const cell = B.tmp();
+      const named = B.tmp();
+      B.line(`${addr} = and i64 ${bits}, ${JS_BITS.payloadMask}`);
+      B.line(`${cell} = inttoptr i64 ${addr} to ptr`);
+      host.declare(`declare ptr @scr_dyn_typeof(ptr)`);
+      B.line(`${named} = call ptr @scr_dyn_typeof(ptr ${cell})`);
+      B.line(`store ptr ${named}, ptr ${slot}`);
+      B.br(done);
+      answer(strBlock, "string");
+      answer(bigintBlock, "bigint");
+      B.startBlock(specialBlock);
+      const isUndefined = B.tmp();
+      B.line(`${isUndefined} = icmp eq i64 ${bits}, ${JS_BITS.undefined}`);
+      B.condBr(isUndefined, undefinedBlock, notUndefined);
+      B.startBlock(notUndefined);
+      const isNull = B.tmp();
+      B.line(`${isNull} = icmp eq i64 ${bits}, ${JS_BITS.null}`);
+      B.condBr(isNull, nullBlock, boolBlock);
+      answer(undefinedBlock, "undefined");
+      answer(nullBlock, "object");
+      answer(boolBlock, "boolean");
+      B.startBlock(done);
+      const out = B.tmp();
+      B.line(`${out} = load ptr, ptr ${slot}`);
+      return host.own({ name: out, type: e.type });
+    }
     case "js.fromF64":
       return immediate(boxDouble(host, emitStaticSource(host, e.args[0]!).name));
     case "js.fromBool": {
@@ -406,6 +500,124 @@ export function emitJsLibCall(host: Host, e: LibCallExpr): LlValue {
       );
       return { name: out, type: e.type };
     }
+    case "js.toNumberOrNaN": {
+      // ToNumber with the values a missing or null dictionary entry answers:
+      // undefined is NaN (what `undefined + n` computes) and null is 0.
+      // Undefined reaches here as its immediate word or as a dyn cell of kind
+      // SCR_DYN_UNDEF, null as its word or kind SCR_DYN_NULL; a present
+      // number unboxes on js.toF64's inline fast path, and every other value
+      // keeps js.toF64's checked TypeError.
+      const a = operand(host, e.args[0]!);
+      const word = a.word();
+      const slot = B.slot();
+      B.entryAllocas.push(`${slot} = alloca double`);
+      const undefBlock = B.newLabel("js.non.u");
+      const nullBlock = B.newLabel("js.non.z");
+      const classify = B.newLabel("js.non.y");
+      const classifyAfterNull = B.newLabel("js.non.y2");
+      const doubleBlock = B.newLabel("js.non.d");
+      const cellBlock = B.newLabel("js.non.c");
+      const live = B.newLabel("js.non.l");
+      const kindCheck = B.newLabel("js.non.k");
+      const numBlock = B.newLabel("js.non.n");
+      const slowBlock = B.newLabel("js.non.s");
+      const done = B.newLabel("js.non.j");
+      let cell = word;
+      if (jsImmediates(host)) {
+        const bits = bitsOf(host, word);
+        const isUndef = B.tmp();
+        B.line(`${isUndef} = icmp eq i64 ${bits}, ${JS_BITS.undefined}`);
+        B.condBr(isUndef, undefBlock, classify);
+        B.startBlock(classify);
+        const isNull = B.tmp();
+        B.line(`${isNull} = icmp eq i64 ${bits}, ${JS_BITS.null}`);
+        B.condBr(isNull, nullBlock, classifyAfterNull);
+        B.startBlock(classifyAfterNull);
+        const isDouble = B.tmp();
+        const tagBlock = B.newLabel("js.non.t");
+        B.line(`${isDouble} = icmp ult i64 ${bits}, ${JS_BITS.limit}`);
+        B.condBr(isDouble, doubleBlock, tagBlock);
+        B.startBlock(tagBlock);
+        const tag = B.tmp();
+        const isCell = B.tmp();
+        B.line(`${tag} = lshr i64 ${bits}, 48`);
+        B.line(`${isCell} = icmp eq i64 ${tag}, ${JS_TAGS.cell}`);
+        const addr = B.tmp();
+        const p = B.tmp();
+        B.line(`${addr} = and i64 ${bits}, ${JS_BITS.payloadMask}`);
+        B.line(`${p} = inttoptr i64 ${addr} to ptr`);
+        B.condBr(isCell, cellBlock, slowBlock);
+        cell = p;
+      } else {
+        B.br(cellBlock);
+      }
+      B.startBlock(undefBlock);
+      B.line(`store double 0x7FF8000000000000, ptr ${slot}`);
+      B.br(done);
+      B.startBlock(nullBlock);
+      B.line(`store double 0x0000000000000000, ptr ${slot}`);
+      B.br(done);
+      if (jsImmediates(host)) {
+        B.startBlock(doubleBlock);
+        const bits = bitsOf(host, word);
+        const d = B.tmp();
+        B.line(`${d} = bitcast i64 ${bits} to double`);
+        B.line(`store double ${d}, ptr ${slot}`);
+        B.br(done);
+      }
+      B.startBlock(cellBlock);
+      const nonNull = B.tmp();
+      B.line(`${nonNull} = icmp ne ptr ${cell}, null`);
+      // A missing dictionary key arrives as a cell-tagged null payload: the
+      // checked-dynamic tree's absent value, which is undefined.
+      B.condBr(nonNull, live, undefBlock);
+      B.startBlock(live);
+      const kp = B.tmp();
+      const kind = B.tmp();
+      B.line(
+        `${kp} = getelementptr inbounds i8, ptr ${cell}, i64 ${host.abiOffset(8, 4)} ; ->kind`,
+      );
+      B.line(`${kind} = load i32, ptr ${kp}`);
+      const isNum = B.tmp();
+      B.line(`${isNum} = icmp eq i32 ${kind}, 2`);
+      B.condBr(isNum, numBlock, kindCheck);
+      B.startBlock(kindCheck);
+      const isUndefKind = B.tmp();
+      // SCR_DYN_UNDEF: the checked-dynamic tree's undefined.
+      B.line(`${isUndefKind} = icmp eq i32 ${kind}, 6`);
+      const nullKindBlock = B.newLabel("js.non.m");
+      B.condBr(isUndefKind, undefBlock, nullKindBlock);
+      B.startBlock(nullKindBlock);
+      // SCR_DYN_NULL: ToNumber(null) is 0.
+      const isNullKind = B.tmp();
+      B.line(`${isNullKind} = icmp eq i32 ${kind}, 0`);
+      B.condBr(isNullKind, nullBlock, slowBlock);
+      B.startBlock(numBlock);
+      const np = B.tmp();
+      const n = B.tmp();
+      B.line(
+        `${np} = getelementptr inbounds i8, ptr ${cell}, i64 ${host.abiOffset(16, 8)} ; ->v.num`,
+      );
+      B.line(`${n} = load double, ptr ${np}`);
+      B.line(`store double ${n}, ptr ${slot}`);
+      B.br(done);
+      B.startBlock(slowBlock);
+      // js.toF64's checked conversion: box the jsval as a dyn cell (a no-op
+      // for a cell), then dynCheck's number test, so a string or BigInt
+      // reports the same TypeError as a direct checked read.
+      const boxed = call(host, "ptr", "scr_js_to_dyn_borrow", [["ptr", word]]);
+      const helper = host.dyn.dynCheckHelper(e.type, undefined);
+      const d = B.tmp();
+      B.line(`${d} = call double @${helper}(ptr ${boxed}, ptr null)`);
+      B.line(`call void ${releaseSym(host.shapeHost, DYN)}(ptr ${boxed})`);
+      B.line(`store double ${d}, ptr ${slot}`);
+      host.emitPendingCheck(undefined, false, undefined, host.conversionTraceAt(e.loc));
+      B.br(done);
+      B.startBlock(done);
+      const result = B.tmp();
+      B.line(`${result} = load double, ptr ${slot}`);
+      return { name: result, type: e.type };
+    }
     case "js.add":
     case "js.arithmetic": {
       const op = e.fn === "js.add" ? "+" : literalOp(e.args[2]!);
@@ -439,7 +651,7 @@ export function emitJsLibCall(host: Host, e: LibCallExpr): LlValue {
           const y = b.number(slow);
           const r = op === "%" ? remainder(host, x, y) : B.tmp();
           if (op !== "%") B.line(`${r} = ${inst} double ${x}, ${y}`);
-          return boxDouble(host, r);
+          return boxArithDouble(host, r, op !== "%" && a.canonical && b.canonical);
         },
         runtime,
         true,
@@ -483,12 +695,12 @@ export function emitJsLibCall(host: Host, e: LibCallExpr): LlValue {
         "ptr",
         (slow) => {
           const x = a.number(slow);
-          if (step === null) return boxDouble(host, x);
+          if (step === null) return boxArithDouble(host, x, a.canonical);
           const delta = B.tmp();
           const r = B.tmp();
           B.line(`${delta} = select i1 ${step}, double ${f64Lit(1)}, double ${f64Lit(-1)}`);
           B.line(`${r} = fadd double ${x}, ${delta}`);
-          return boxDouble(host, r);
+          return boxArithDouble(host, r, a.canonical);
         },
         () =>
           step === null
@@ -520,7 +732,7 @@ export function emitJsLibCall(host: Host, e: LibCallExpr): LlValue {
         (slow) => {
           const negated = B.tmp();
           B.line(`${negated} = fneg double ${a.number(slow)}`);
-          return boxDouble(host, negated);
+          return boxArithDouble(host, negated, a.canonical);
         },
         () => call(host, "ptr", "scr_js_negate", [["ptr", a.word()]]),
         true,
@@ -529,6 +741,44 @@ export function emitJsLibCall(host: Host, e: LibCallExpr): LlValue {
     }
     case "js.bitwise": {
       const op = literalOp(e.args[2]!);
+      if (op === "~") {
+        // `~x` is unary: the frontend passes an undefined dummy as the right
+        // operand, which only the runtime call reads. A number of magnitude
+        // below 2^63 has ToInt32 = truncation and wrapping, so the complement
+        // runs on i32; anything else (NaN, the infinities, larger magnitudes,
+        // strings, BigInts, objects) takes the runtime.
+        const a = operand(host, e.args[0]!);
+        const out = withSlowPath(
+          host,
+          "ptr",
+          (slow) => {
+            const x = int32Operand(host, a.number(slow), slow);
+            const r = B.tmp();
+            const d = B.tmp();
+            B.line(`${r} = xor i32 ${x}, -1`);
+            B.line(`${d} = sitofp i32 ${r} to double`);
+            // An i32 widened to a double is never NaN, so no select
+            // canonicalizes one.
+            return boxArithDouble(host, d, true);
+          },
+          () => {
+            const right = host.emitExpr(e.args[1]!);
+            const r = call(host, "ptr", "scr_js_bitwise", [
+              ["ptr", a.word()],
+              ["ptr", right.name],
+              ["ptr", host.emitExpr(e.args[2]!).name],
+            ]);
+            // The dummy is built on the slow path, so its reference ends
+            // there too: the statement frames' release runs where the fast
+            // path joins, which the dummy does not reach.
+            host.toFrame(right);
+            host.releaseFrame(right.name, right.type);
+            return r;
+          },
+          true,
+        );
+        return jsval(out);
+      }
       const inst = op !== null ? BITWISE_OPS[op] : undefined;
       if (inst === undefined) {
         const a = host.emitExpr(e.args[0]!).name;
@@ -565,7 +815,9 @@ export function emitJsLibCall(host: Host, e: LibCallExpr): LlValue {
             B.line(`${r} = ${inst} i32 ${x}, ${y}`);
           }
           B.line(`${d} = ${op === ">>>" ? "uitofp" : "sitofp"} i32 ${r} to double`);
-          return boxDouble(host, d);
+          // An i32 widened to a double is never NaN, so no select
+          // canonicalizes one.
+          return boxArithDouble(host, d, true);
         },
         () =>
           call(host, "ptr", "scr_js_bitwise", [
@@ -580,6 +832,45 @@ export function emitJsLibCall(host: Host, e: LibCallExpr): LlValue {
     default:
       throw new InternalCompilerError(`llvm emitter bug: unknown jsval builtin ${e.fn}`);
   }
+}
+
+/** `local = js.add(local, suffix)` on an unboxed jsval local the suffix
+ * cannot read or write (the jsval twin of emitMovedSelfConcat): the
+ * suffix is evaluated first, which reads the local's value unchanged. Two
+ * doubles add inline; anything else moves the binding's reference into
+ * scr_js_add_move, so a string nobody else holds takes the suffix in its
+ * own block instead of being copied on every append. The result (on a
+ * throw, the old value) replaces the binding before the pending check. */
+export function emitJsMovedSelfAdd(host: Host, slot: string, suffix: IrExpr): void {
+  const B = host.B;
+  const right = operand(host, suffix);
+  const head = B.tmp();
+  B.line(`${head} = load ptr, ptr ${slot}`);
+  const bits = bitsOf(host, head);
+  const isDouble = B.tmp();
+  B.line(`${isDouble} = icmp ult i64 ${bits}, ${JS_BITS.limit}`);
+  const fast = B.newLabel("js.addm.n");
+  const slow = B.newLabel("js.addm.slow");
+  const done = B.newLabel("js.addm.done");
+  B.condBr(isDouble, fast, slow);
+  B.startBlock(fast);
+  // An immediate double owns nothing, so the binding drops no reference.
+  const x = B.tmp();
+  B.line(`${x} = bitcast i64 ${bits} to double`);
+  const y = right.number(slow);
+  const sum = B.tmp();
+  B.line(`${sum} = fadd double ${x}, ${y}`);
+  B.line(`store ptr ${boxDouble(host, sum)}, ptr ${slot}`);
+  B.br(done);
+  B.startBlock(slow);
+  const moved = call(host, "ptr", "scr_js_add_move", [
+    ["ptr", head],
+    ["ptr", right.word()],
+  ]);
+  B.line(`store ptr ${moved}, ptr ${slot}`);
+  host.emitPendingCheck();
+  B.br(done);
+  B.startBlock(done);
 }
 
 /** 32-bit targets: a jsval is a ScrDyn cell, so the conversions to and from
@@ -598,6 +889,8 @@ function emitBoxedJsLibCall(host: Host, e: LibCallExpr): LlValue {
       const v = host.emitExpr(e.args[0]!);
       return owned(takeOwned(host, v));
     }
+    case "js.typeof":
+      return owned(call(host, "ptr", "scr_dyn_typeof", [["ptr", args()[0]!.name]]));
     case "js.fromF64":
       return owned(
         call(host, "ptr", "scr_dyn_new_num", [["double", emitStaticSource(host, e.args[0]!).name]]),
@@ -624,6 +917,54 @@ function emitBoxedJsLibCall(host: Host, e: LibCallExpr): LlValue {
       // A checked conversion to a number: a dev build reports its failure.
       host.emitPendingCheck(undefined, false, undefined, host.conversionTraceAt(e.loc));
       return { name: d, type: e.type };
+    }
+    case "js.toNumberOrNaN": {
+      // The cell form (no immediates): the undefined kind answers NaN, every
+      // other value keeps js.toF64's checked unbox.
+      const v = host.emitExpr(e.args[0]!).name;
+      const slot = B.slot();
+      B.entryAllocas.push(`${slot} = alloca double`);
+      const undefBlock = B.newLabel("js.non.u");
+      const nullBlock = B.newLabel("js.non.z");
+      const kindBlock = B.newLabel("js.non.k");
+      const numberBlock = B.newLabel("js.non.n");
+      const done = B.newLabel("js.non.j");
+      const nonNull = B.tmp();
+      B.line(`${nonNull} = icmp ne ptr ${v}, null`);
+      // A missing dictionary key arrives as a null cell: undefined.
+      B.condBr(nonNull, kindBlock, undefBlock);
+      B.startBlock(kindBlock);
+      const kp = B.tmp();
+      const kind = B.tmp();
+      const undef = B.tmp();
+      B.line(`${kp} = getelementptr inbounds i8, ptr ${v}, i64 ${host.abiOffset(8, 4)} ; ->kind`);
+      B.line(`${kind} = load i32, ptr ${kp}`);
+      // SCR_DYN_UNDEF is the checked-dynamic tree's undefined, SCR_DYN_NULL
+      // its null (ToNumber(null) is 0).
+      B.line(`${undef} = icmp eq i32 ${kind}, 6`);
+      const nullKindCheck = B.newLabel("js.non.m");
+      const nullKind = B.tmp();
+      B.line(`${nullKind} = icmp eq i32 ${kind}, 0`);
+      B.condBr(undef, undefBlock, nullKindCheck);
+      B.startBlock(nullKindCheck);
+      B.condBr(nullKind, nullBlock, numberBlock);
+      B.startBlock(undefBlock);
+      B.line(`store double 0x7FF8000000000000, ptr ${slot}`);
+      B.br(done);
+      B.startBlock(nullBlock);
+      B.line(`store double 0x0000000000000000, ptr ${slot}`);
+      B.br(done);
+      B.startBlock(numberBlock);
+      const helper = host.dyn.dynCheckHelper(e.type, undefined);
+      const d = B.tmp();
+      B.line(`${d} = call double @${helper}(ptr ${v}, ptr null)`);
+      host.emitPendingCheck(undefined, false, undefined, host.conversionTraceAt(e.loc));
+      B.line(`store double ${d}, ptr ${slot}`);
+      B.br(done);
+      B.startBlock(done);
+      const result = B.tmp();
+      B.line(`${result} = load double, ptr ${slot}`);
+      return { name: result, type: e.type };
     }
     case "js.add": {
       const [a, b] = args();

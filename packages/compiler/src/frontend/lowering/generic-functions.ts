@@ -431,6 +431,41 @@ export function lowerGenericCall(
   return guardEarlyCall(lowerer, info, expr, call);
 }
 
+/** An array type whose element is `any`, or itself such an array
+ * (`any[]`, `any[][]`). A generic result instantiated at one has no static
+ * array representation: the IR has no checked-dynamic element slot, so the
+ * value rides the checked-dynamic kind, the same answer the type mapper's
+ * JS fallback gives for the spelling outside the generic path. */
+function anyElementArrayType(
+  lowerer: Lowerer,
+  t: ts.Type,
+  seen: Set<ts.Type> = new Set(),
+): boolean {
+  if (!lowerer.checker.isArrayType(t)) return false;
+  const elem = lowerer.checker.getTypeArguments(t as ts.TypeReference)[0];
+  if (elem === undefined || seen.has(elem)) return false;
+  if ((elem.flags & ts.TypeFlags.Any) !== 0) return true;
+  seen.add(elem);
+  return anyElementArrayType(lowerer, elem, seen);
+}
+
+/** Whether `t` is the checked-dynamic function value shape: one call
+ * signature whose declaration is a JavaScript function-like with a rest
+ * parameter. A compiled function has no static spelling for a JavaScript
+ * rest's packed argument array, so a value of this type crosses a generic
+ * instance's boundary as the checked-dynamic function it already is; the
+ * type keeps its own fences wherever the program names it directly. */
+function jsRestFunctionType(lowerer: Lowerer, t: ts.Type): boolean {
+  const sigs = lowerer.checker.getCallSignatures(t);
+  if (sigs.length !== 1) return false;
+  const sig = sigs[0]!;
+  if (sig.getTypeParameters().length > 0) return false;
+  const decl = sig.declaration;
+  if (decl === undefined || !ts.isFunctionLike(decl)) return false;
+  if (!isJsSourceFile(ts.getSourceFileOfNode(decl))) return false;
+  return decl.parameters?.nodes.some((p) => p.dotDotDotToken !== undefined) === true;
+}
+
 /** The instance a CALL of a generic function-like names: resolved
  * signature → mapped param shapes/return → interned instance. Shared by
  * top-level generic calls, class generic-method calls (the caller
@@ -439,6 +474,11 @@ export function genericCallInstance(
   lowerer: Lowerer,
   expr: ts.CallExpression,
   info: GenericFnInfo,
+  /** The call's resolved signature belongs to an INHERITED method the
+   * declaration overrides (`map<U>` over Array.map): its parameter list is
+   * the override's prefix, and the substituted types at those positions
+   * are the override's too. Base-typed Array dispatch passes this. */
+  allowShorterDeclaration = false,
 ): GenericInstance {
   if (info.refused !== undefined) reportRefusedMemberUse(lowerer, info.refused, expr);
   const rsig = lowerer.checker.getResolvedSignature(expr);
@@ -465,7 +505,12 @@ export function genericCallInstance(
       );
     }
   }
-  if (!rsig || rsig.getParameters().length !== info.decl.parameters.nodes.length) {
+  const declaredParams = info.decl.parameters.nodes.length;
+  if (
+    !rsig ||
+    (rsig.getParameters().length !== declaredParams &&
+      !(allowShorterDeclaration && declaredParams <= rsig.getParameters().length))
+  ) {
     lowerer.unsupported("SC1090", expr, "this call form");
   }
   const chosen = chosenBindingsInstance(lowerer, expr, info, rsig);
@@ -491,8 +536,13 @@ export function genericCallInstance(
   // resolve, not a contract.
   const mappedReturn =
     lowerer.mapTypeOf(retTs) ??
-    ((retTs.flags & ts.TypeFlags.Any) !== 0 &&
-    (!isJsSourceFile(ts.getSourceFileOfNode(info.decl)) || retTs.isErrorType())
+    // An `any` result is the checked-dynamic value in untyped code, the
+    // same stance irTypeOf's JS fallback takes for every other JS binding.
+    // An untyped array result (`any[]`, `any[][]`) is that same value: the
+    // static array representation has no checked-dynamic element.
+    ((retTs.flags & ts.TypeFlags.Any) !== 0 ||
+    anyElementArrayType(lowerer, retTs) ||
+    jsRestFunctionType(lowerer, retTs)
       ? DYN
       : null);
   if (!mappedReturn) {
@@ -2109,12 +2159,6 @@ export function lowerGenericFnValue(
       `generic arrow/function-expression bindings declared inside functions as values (each call of the enclosing function makes a new '${info.baseName}' function object, while its compiled instances are shared module functions — call '${info.baseName}' directly, or declare it at module scope)`,
     );
   }
-  const fenceUnpinned: () => never = () =>
-    lowerer.unsupported(
-      "SC1090",
-      ref,
-      `generic functions as values without a pinned concrete signature (annotate the destination — e.g. 'const f: (x: number) => number = ${info.baseName}' — instantiate explicitly ('${info.baseName}<number>'), or call '${info.baseName}' directly)`,
-    );
   // The PINNING type: an instantiation expression's own checker type
   // (explicit type arguments applied), else the reference's contextual
   // type — the slot or argument the value flows into. Namespace/CJS
@@ -2154,23 +2198,24 @@ export function lowerGenericFnValue(
   // instantiating call converts its arguments in and its result out
   // (lower-calls.ts, genericValueCall). `f === f` still holds: the erased
   // instance is one interned closure per declaration.
-  if (!target || target.getTypeParameters().length > 0) {
-    return aliasTdzGuard(
+  // No concrete pin, or a pin that keeps its own type parameters (the slot
+  // type is the generic signature itself): the value is the erased instance
+  // (below). A pin that names the enclosing scope's parameters monomorphizes
+  // when every declared parameter binds (a bound parameter substitutes a
+  // concrete type), and falls back to the erased instance when the unifier
+  // cannot bind them all (a parameter that only reaches a multi-arm union
+  // return has no positional correspondence to bind from). `f === f` holds
+  // in both cases: one interned closure per declaration.
+  const erased = (): IrExpr =>
+    aliasTdzGuard(
       lowerer,
       ref,
       guardEarlyBindingValue(lowerer, info, ref, erasedGenericFnValue(lowerer, ref, info)),
     );
-  }
-  return aliasTdzGuard(
-    lowerer,
-    ref,
-    guardEarlyBindingValue(
-      lowerer,
-      info,
-      ref,
-      pinnedGenericClosure(lowerer, ref, info, target, fenceUnpinned),
-    ),
-  );
+  if (!target || target.getTypeParameters().length > 0) return erased();
+  const pinned = pinnedGenericClosure(lowerer, ref, info, target, null);
+  if (pinned === null) return erased();
+  return aliasTdzGuard(lowerer, ref, guardEarlyBindingValue(lowerer, info, ref, pinned));
 }
 
 /** A read of a generic ALIAS binding (`const h = id`) that can run before
@@ -2290,6 +2335,8 @@ export function genericBindingStoredValue(
   const sigs = lowerer.checker.getCallSignatures(lowerer.typeOf(name));
   if (sigs.length !== 1) fenceUnpinned();
   const pinned = pinnedGenericClosure(lowerer, name, info, sigs[0]!, fenceUnpinned);
+  // With a fence this is unreachable: the fence throws instead of answering.
+  if (pinned === null) return fenceUnpinned();
   const async = ts.getModifiers(info.decl)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
   if (pinned.kind !== "closure" || pinned.type.kind !== "func" || pinned.type.rest || async)
     return lowerer.unsupported(
@@ -2360,8 +2407,8 @@ function pinnedGenericClosure(
   ref: ts.Expression,
   info: GenericFnInfo,
   target: ts.Signature,
-  fenceUnpinned: () => never,
-): IrExpr {
+  fenceUnpinned: (() => never) | null,
+): IrExpr | null {
   const loc = locOf(ref);
   const bindings = new Map<ts.Symbol, IrType>();
   unifySignatureBindings(lowerer, info, target, bindings);
@@ -2371,7 +2418,10 @@ function pinnedGenericClosure(
   // A pinning signature that itself keeps type parameters (`let g: <T>(x:
   // T) => T = identity` — storing the generic signature as such) binds
   // nothing: mapType answers null for an unsubstituted parameter.
-  if (info.typeParams.some((tp) => !bindings.get(tp))) fenceUnpinned();
+  if (info.typeParams.some((tp) => !bindings.get(tp))) {
+    if (fenceUnpinned !== null) fenceUnpinned();
+    return null;
+  }
   const inst = genericValueInstance(lowerer, ref, info, bindings);
   noteValueInstance(info, inst.name);
   notePinnedBinding(lowerer, ref, info, inst.name);
@@ -2768,7 +2818,19 @@ function genericValueInstance(
     if (!declSig) lowerer.unsupported("SC1090", ref, "this function form");
     const params = paramShapes(lowerer, info.decl.parameters.nodes, declSig);
     const retTs = lowerer.checker.getReturnTypeOfSignature(declSig);
-    const returnType = lowerer.mapTypeOf(retTs);
+    let returnType = lowerer.mapTypeOf(retTs);
+    // A generic instance whose declared result is `any` (or an untyped
+    // array, `any[]`) has no static type in the function value's signature.
+    // The instance's results are checked at each call, which is a
+    // checked-dynamic value.
+    if (
+      returnType === null &&
+      ((retTs.flags & ts.TypeFlags.Any) !== 0 ||
+        anyElementArrayType(lowerer, retTs) ||
+        jsRestFunctionType(lowerer, retTs))
+    ) {
+      returnType = DYN;
+    }
     if (!returnType) {
       fenceGenericSignatureResult(lowerer, ref, retTs);
       lowerer.badType(ref, retTs);

@@ -13,6 +13,8 @@
   "<repo>/packages/compiler/shims/undici/core/agent.ts",
   "<repo>/packages/compiler/shims/undici/core/api.ts",
   "<repo>/packages/compiler/shims/undici/core/fetch.ts",
+  "<repo>/packages/compiler/shims/undici/core/proxy-agent.ts",
+  "<repo>/packages/compiler/shims/undici/core/env-http-proxy-agent.ts",
   "<repo>/packages/compiler/shims/undici/core/errors-v8.ts",
   "<repo>/packages/compiler/shims/undici/v8.ts",
   "<repo>/tests/fixtures/npm/cases/undici8/peers.ts",

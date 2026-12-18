@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/elision-instantiation-expression/a.ts",
+  "<repo>/tests/corpus/elision-instantiation-expression/main.ts"
+ ],
+ "diags": []
+}

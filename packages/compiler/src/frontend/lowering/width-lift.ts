@@ -6,6 +6,10 @@ import type { IrType } from "../../ir/ir.js";
 export type WidthLift =
   | { how: "copy" }
   | { how: "wrap"; tag: number }
+  /** A builtin handle (a process or child stdio handle, a socket, ...) into
+   * a record of members it has: the projection builtinMemberHelper interns,
+   * read once for data members and invoked through for methods. */
+  | { how: "builtinMembers" }
   | { how: "discriminantWrap" }
   | { how: "discriminantRoute" }
   | { how: "retag" }
@@ -46,6 +50,10 @@ export type WidthLift =
    * every arm converts on its own tag, unit arms take the stranded
    * TypeError. */
   | { how: "unionArr" }
+  /** An array whose element type IS one arm of the destination array's
+   * union element type: an identity conversion (arrayRetype), answered with
+   * the very same array where the union's values are the arm pointers. */
+  | { how: "arrayRetype"; tag: number }
   | { how: "arr" }
   | { how: "tupleArr" }
   /** An array claimed as a fixed tuple (`table as [Handler]` where the

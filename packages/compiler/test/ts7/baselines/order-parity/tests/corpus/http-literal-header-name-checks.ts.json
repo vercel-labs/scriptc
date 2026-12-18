@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/http-literal-header-name-checks.ts"
+ ],
+ "diags": []
+}

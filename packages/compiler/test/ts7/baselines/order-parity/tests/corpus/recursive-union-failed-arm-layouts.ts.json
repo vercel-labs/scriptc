@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/recursive-union-failed-arm-layouts.ts"
+ ],
+ "diags": []
+}

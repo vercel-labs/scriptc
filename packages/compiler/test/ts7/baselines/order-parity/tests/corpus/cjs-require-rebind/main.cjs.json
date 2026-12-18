@@ -1,0 +1,10 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-require-rebind/table.cjs",
+  "<repo>/tests/corpus/cjs-require-rebind/main.cjs",
+  "<repo>/tests/corpus/cjs-require-rebind/json.cjs",
+  "<repo>/tests/corpus/cjs-require-rebind/text.cjs",
+  "<repo>/tests/corpus/cjs-require-rebind/cond.cjs"
+ ],
+ "diags": []
+}

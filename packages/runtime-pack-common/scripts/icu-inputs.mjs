@@ -34,10 +34,14 @@ export const ICU_DATA_SIZE = 33_107_232;
  * collation, display names of languages, spell-out rules and
  * transliterators. An Intl form that needs one of them removes it from this
  * list and updates the two pins below in the same change.
- * tests/harness/icu-data-filter.test.ts runs every `@requires-icu` corpus
- * program with the pack's file and with the full one and fails when their
- * outputs differ. */
+ * The macOS packs, which call the host's ICU, ship this same file: once the
+ * pack's data is installed with udata_setCommonData the host library's own
+ * data is not merged in, so the cut is the same for every pack that answers
+ * Intl. tests/harness/icu-data-filter.test.ts runs every `@requires-icu`
+ * corpus program with the pack's file and with the full one and fails when
+ * their outputs differ. */
 export const ICU_DATA_DROPPED = ["*.cnv", "coll/", "lang/", "rbnf/", "translit/"];
+
 /** icudt78l.dat without the ICU_DATA_DROPPED items (icu-data.mjs, filterIcuData). */
 export const ICU_PACK_DATA_SHA256 =
   "0a8eee0ff6089533112dc0c04756303e5ba019286e0e0c2284e4b5a1418826cc";

@@ -34,6 +34,7 @@ header expect: threw NotSupportedError UND_ERR_NOT_SUPPORTED: expect header not 
 requestTls timeout: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
 requestTls keepAlive: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
 requestTls servername, plain origin: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
+requestTls ciphers: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
 proxyTls timeout: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
 proxyTls keepAlive: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
 proxyTls noDelay: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close

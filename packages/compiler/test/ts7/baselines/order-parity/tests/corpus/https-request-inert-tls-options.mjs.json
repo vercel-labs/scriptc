@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/https-request-inert-tls-options.mjs"
+ ],
+ "diags": []
+}

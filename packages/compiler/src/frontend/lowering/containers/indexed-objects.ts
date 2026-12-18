@@ -1,4 +1,8 @@
-import { lowerWrapperToObject, programCreatesWrappers } from "../primitive-wrappers.js";
+import {
+  lowerWrapperToObject,
+  programCreatesWrappers,
+  STATIC_WRAPPER_KIND,
+} from "../primitive-wrappers.js";
 import { keyedHelperName } from "../stable-names.js";
 import { COPY_HELPERS } from "../width-lift.js";
 import { nullProtoRecordShape, recordNullProtoTest } from "../null-prototype.js";
@@ -19,6 +23,7 @@ import {
   type IrRecordShape,
   type IrStmt,
   type IrType,
+  KEY_ORDER_FIELD,
   STRING,
   type SrcLoc,
   UNDEFINED_T,
@@ -57,10 +62,15 @@ export function lowerObjectConstructor(
   // ToObject of a value that may be a primitive, once the program creates
   // wrapper objects (programCreatesWrappers counts this very call).
   if (
-    ["dyn", "string", "f64", "bool"].includes(value.type.kind) &&
+    ["dyn", "string", "f64", "bool", "bigint", "symbol"].includes(value.type.kind) &&
     (lowerer.createsWrappers ??= programCreatesWrappers(lowerer))
   )
-    return lowerWrapperToObject(lowerer, lowerer.coerceToExpected(value, DYN), loc);
+    return lowerWrapperToObject(
+      lowerer,
+      lowerer.coerceToExpected(value, DYN),
+      loc,
+      STATIC_WRAPPER_KIND[value.type.kind] ?? null,
+    );
   if (value.kind === "dynObjLit" || value.kind === "dynArrLit") return value;
   if (
     [
@@ -924,7 +934,11 @@ export function recordOvfCapturePlan(
   // Recursive shapes re-enter their own pair through a field: assume the
   // pair is coercible while the outer plan checks its other fields (the
   // same rule recordWidthPlan applies).
-  if (lowerer.coercions.planning.has(planningKey))
+  if (lowerer.coercions.planning.has(planningKey)) {
+    // A result computed from this optimistic "assume the pair coerces"
+    // answer is only valid while that assumption holds; taint the memo so a
+    // failed trial's overflow plan is not reused across sibling union arms.
+    lowerer.coercions.planningHits++;
     return {
       inits: [],
       fieldLifts: new Map(),
@@ -932,6 +946,7 @@ export function recordOvfCapturePlan(
       consumed: new Set(),
       ovfLift: null,
     };
+  }
   lowerer.coercions.planning.add(planningKey);
   try {
     const fIv = from.indexValue ?? null;
@@ -962,6 +977,10 @@ export function recordOvfCapturePlan(
     const inits: RecordOvfFieldInit[] = [];
     const consumed = new Set<string>();
     for (const tf of to.fields) {
+      // The hidden key-order slot is the witness pass's: a copy literal
+      // records its source's order, so the plan neither requires nor
+      // writes it.
+      if (tf.name === KEY_ORDER_FIELD) continue;
       const sf = from.fields.find((f) => f.name === tf.name);
       const directLift = sf ? lowerer.widthLiftPlan(sf.type, tf.type) : null;
       if (sf && directLift) {
@@ -1472,6 +1491,10 @@ export function lowerObjectAssignIndexShape(
     fromId: string;
     fields: { name: string; type: IrType; lift: WidthLift | "dyn" }[];
     ovfLift: (WidthLift | "dyn") | null;
+    /** An OPTIONAL source (`Record<string, T> | undefined`): the value is
+     * held at this union and the merge runs only on the record arm — Node's
+     * rule that Object.assign SKIPS a nullish source. */
+    optional?: { unionId: string; tag: number; unionT: IrType };
   }
   /** A source the frontend could only map to the checked-dynamic tree (an
    * `unknown`/`any` argument, a value whose type it cannot model): nothing
@@ -1498,7 +1521,28 @@ export function lowerObjectAssignIndexShape(
         ) && to.fields.every((f) => typeEquals(f.type, tIv));
   const plans: SourcePlan[] = [];
   for (const argNode of call.arguments.nodes.slice(1)) {
-    const srcIr = lowerer.mapTypeOf(lowerer.typeOf(argNode));
+    let srcIr = lowerer.mapTypeOf(lowerer.typeOf(argNode));
+    // A source the checker types `Record | undefined` (an optional override
+    // record): Node's Object.assign skips a nullish source, so the merge
+    // runs only on the record arm — the plan carries the union and tag and
+    // the call site guards it.
+    let optional: RecordSourcePlan["optional"];
+    if (srcIr?.kind === "union") {
+      const def = lowerer.unions.get(srcIr.unionId);
+      const recordArms = def?.arms.filter((arm) => arm.kind === "record") ?? [];
+      if (
+        def !== undefined &&
+        recordArms.length === 1 &&
+        def.arms.every((arm) => arm.kind === "record" || isUnitType(arm))
+      ) {
+        optional = {
+          unionId: srcIr.unionId,
+          tag: def.arms.indexOf(recordArms[0]!),
+          unionT: srcIr,
+        };
+        srcIr = recordArms[0]!;
+      }
+    }
     if (srcIr?.kind === "dyn") {
       // The target keeps its typed representation while the checker's
       // `T & U` answer for a dyn `U` is some other type, so only the
@@ -1529,7 +1573,13 @@ export function lowerObjectAssignIndexShape(
       ovfLift = slotLift(from.indexValue);
       if (ovfLift === null) return null;
     }
-    plans.push({ kind: "record", fromId: srcIr.shapeId, fields, ovfLift });
+    plans.push({
+      kind: "record",
+      fromId: srcIr.shapeId,
+      fields,
+      ovfLift,
+      ...(optional ? { optional } : {}),
+    });
   }
   const helperFor = (plan: RecordSourcePlan): string => {
     const key = `assign:${targetIr.shapeId}:${plan.fromId}`;
@@ -1769,24 +1819,135 @@ export function lowerObjectAssignIndexShape(
     lowerer.liftedFns.push(fn);
     return name;
   };
-  let acc = lowerer.lowerExprExpecting(call.arguments.nodes[0]!, targetIr);
+  // Node evaluates every argument before the first merge: the target, then
+  // each source in argument order (side effects included), and only then
+  // copies. Bind the target and each source to hidden locals in that order,
+  // then chain the merges over the locals.
+  const prelude: IrStmt[] = [];
+  const target = lowerer.declareHiddenLocal("%assignTarget", targetIr, true);
+  prelude.push({
+    kind: "varDecl",
+    localId: target.id,
+    init: lowerer.lowerExprExpecting(call.arguments.nodes[0]!, targetIr),
+    loc,
+  });
+  const targetRef = (): IrExpr => varRef(target.id, targetIr, loc);
+  const sources: { plan: SourcePlan; ref: () => IrExpr }[] = [];
   for (let i = 0; i < plans.length; i++) {
     const plan = plans[i]!;
     const argNode = call.arguments.nodes[i + 1]!;
-    const src: IrExpr =
-      plan.kind === "dyn"
-        ? lowerer.coerceToExpected(lowerer.lowerExpr(argNode), DYN)
-        : lowerer.lowerExprExpecting(argNode, { kind: "record", shapeId: plan.fromId });
-    const callee = plan.kind === "dyn" ? dynHelperFor() : helperFor(plan);
-    acc = { kind: "call", callee, args: [acc, src], type: targetIr, loc };
+    if (plan.kind === "record" && plan.optional !== undefined) {
+      const optional = plan.optional;
+      const source = lowerer.declareHiddenLocal("%assignSource", optional.unionT);
+      prelude.push({
+        kind: "varDecl",
+        localId: source.id,
+        init: lowerer.lowerExpr(argNode),
+        loc,
+      });
+      sources.push({ plan, ref: (): IrExpr => varRef(source.id, optional.unionT, loc) });
+      continue;
+    }
+    if (plan.kind === "dyn") {
+      const source = lowerer.declareHiddenLocal("%assignSource", DYN);
+      prelude.push({
+        kind: "varDecl",
+        localId: source.id,
+        init: lowerer.coerceToExpected(lowerer.lowerExpr(argNode), DYN),
+        loc,
+      });
+      sources.push({ plan, ref: (): IrExpr => varRef(source.id, DYN, loc) });
+      continue;
+    }
+    const recordT: IrType = { kind: "record", shapeId: plan.fromId };
+    const source = lowerer.declareHiddenLocal("%assignSource", recordT);
+    prelude.push({
+      kind: "varDecl",
+      localId: source.id,
+      init: lowerer.lowerExprExpecting(argNode, recordT),
+      loc,
+    });
+    sources.push({ plan, ref: (): IrExpr => varRef(source.id, recordT, loc) });
   }
-  return acc;
+  // Each merge step assigns ONE accumulator local. A ternary over the
+  // accumulated expression would copy it into both branches, so N optional
+  // sources would grow the emitted IR exponentially; a statement per step
+  // keeps it linear (a 30-source merge compiles fast).
+  const steps: IrStmt[] = [];
+  for (const { plan, ref } of sources) {
+    if (plan.kind === "record" && plan.optional !== undefined) {
+      const { unionId, tag } = plan.optional;
+      steps.push({
+        kind: "if",
+        cond: {
+          kind: "unionIsTag",
+          unionId,
+          tag,
+          negated: false,
+          value: ref(),
+          type: BOOL,
+          loc,
+        },
+        then: [
+          {
+            kind: "assign",
+            localId: target.id,
+            value: {
+              kind: "call",
+              callee: helperFor(plan),
+              args: [
+                targetRef(),
+                {
+                  kind: "unionNarrow",
+                  unionId,
+                  tag,
+                  value: ref(),
+                  type: { kind: "record", shapeId: plan.fromId },
+                  loc,
+                },
+              ],
+              type: targetIr,
+              loc,
+            },
+            loc,
+          },
+        ],
+        else_: null,
+        loc,
+      });
+      continue;
+    }
+    const callee = plan.kind === "dyn" ? dynHelperFor() : helperFor(plan);
+    steps.push({
+      kind: "assign",
+      localId: target.id,
+      value: { kind: "call", callee, args: [targetRef(), ref()], type: targetIr, loc },
+      loc,
+    });
+  }
+  return {
+    kind: "seqExpr",
+    stmts: [...prelude, ...steps],
+    result: targetRef(),
+    type: targetIr,
+    loc,
+  };
 }
 
 /** One contributor of a pure-index-record MERGE literal: a full spread of
  * an index-signature record, or one explicit key. */
 export type IndexMergeContributor =
-  | { kind: "spread"; shapeId: string; value: IrExpr }
+  | {
+      kind: "spread";
+      shapeId: string;
+      value: IrExpr;
+      /** The source may hold the record or nothing (`Row | undefined`, a
+       * declared record with required fields, so no empty value of its
+       * shape exists): `value` is that union, and the helper writes the
+       * record's keys only when the value holds the record. CopyDataProperties
+       * spreads nothing for a nullish source. */
+      maybeAbsent?: { unionId: string; recordTag: number; undefinedTag: number };
+    }
   | { kind: "field"; name: string; value: IrExpr }
   /** A RUNTIME-keyed property (`{ ...m, ["a" + "b"]: v }`, `{ [K]: v }`
    * over a runtime string K): the key is its own helper argument, passed
@@ -1913,7 +2074,7 @@ export function lowerIndexMergeHelper(
     contributors
       .map((c) =>
         c.kind === "spread"
-          ? `s${c.shapeId}`
+          ? `s${c.shapeId}${c.maybeAbsent ? "?" : ""}`
           : c.kind === "condField"
             ? `c${c.name}`
             : c.kind === "keyedField"
@@ -2010,9 +2171,47 @@ export function lowerIndexMergeHelper(
     const from = lowerer.shapes.get(plan.shapeId)!;
     const fromT: IrType = { kind: "record", shapeId: plan.shapeId };
     const sid = `s.${ci}`;
-    params.push({ localId: sid, name: `s${ci}`, type: fromT });
-    locals.push({ id: sid, name: `s${ci}`, type: fromT, mutable: false });
-    const sRef = varRef(sid, fromT, loc);
+    // A source that may hold nothing arrives as its `Record | undefined`
+    // union; the record's keys copy only when the value holds the record.
+    const paramT: IrType = c.maybeAbsent ? c.value.type : fromT;
+    params.push({ localId: sid, name: `s${ci}`, type: paramT });
+    locals.push({ id: sid, name: `s${ci}`, type: paramT, mutable: false });
+    const heldRef = varRef(sid, paramT, loc);
+    const sRef: IrExpr =
+      c.maybeAbsent === undefined
+        ? heldRef
+        : {
+            kind: "unionNarrow",
+            unionId: c.maybeAbsent.unionId,
+            tag: c.maybeAbsent.recordTag,
+            value: heldRef,
+            type: fromT,
+            loc,
+          };
+    // The statements one present source contributes, in order: guarded
+    // below so a nullish source contributes none.
+    const present: IrStmt[] = [];
+    const emit = (): void => {
+      if (c.maybeAbsent === undefined) {
+        body.push(...present);
+        return;
+      }
+      body.push({
+        kind: "if",
+        cond: {
+          kind: "unionIsTag",
+          unionId: c.maybeAbsent.unionId,
+          tag: c.maybeAbsent.undefinedTag,
+          negated: true,
+          value: heldRef,
+          type: BOOL,
+          loc,
+        },
+        then: present,
+        else_: null,
+        loc,
+      });
+    };
     // A FIXED-shape source: each declared field keyed-writes through its
     // own planned lift (absent optionals skip — the unset convention);
     // no overflow exists to walk.
@@ -2189,7 +2388,8 @@ export function lowerIndexMergeHelper(
           { kind: "if", cond: recordSourceTest(sRef, loc), then: fromView, else_: fields, loc },
         ];
       });
-      body.push(group);
+      present.push(group);
+      emit();
       return;
     }
     const fIv = from.indexValue!;
@@ -2226,7 +2426,7 @@ export function lowerIndexMergeHelper(
         overflowOnly: true,
         loc,
       };
-      body.push(
+      present.push(
         utag >= 0 && ff.type.kind === "union"
           ? {
               kind: "if",
@@ -2247,7 +2447,7 @@ export function lowerIndexMergeHelper(
       { id: iv, name: `i${n}`, type: F64, mutable: true },
       { id: kv, name: `k${n}`, type: STRING, mutable: false },
     );
-    body.push(
+    present.push(
       {
         kind: "varDecl",
         localId: ks,
@@ -2319,6 +2519,7 @@ export function lowerIndexMergeHelper(
         loc,
       },
     );
+    emit();
   });
   body.push({ kind: "return", value: outRef, loc });
   lowerer.liftedFns.push({ name, params, returnType: toT, locals, body, loc });
@@ -2336,6 +2537,7 @@ export function lowerEnvToPairsHelper(
   lowerer: Lowerer,
   shapeId: string,
   loc: SrcLoc,
+  markArrays = false,
 ): string | null {
   const shape = lowerer.shapes.get(shapeId);
   if (!shape || shape.tuple) return null;
@@ -2389,7 +2591,13 @@ export function lowerEnvToPairsHelper(
     if (!slotOk(f.type)) return null;
   }
   if (shape.indexValue && !slotOk(shape.indexValue)) return null;
-  const key = `env.pairs:${shapeId}`;
+  /* A request-header helper marks its array values (a one-element array
+   * must still answer the array); other callers take the plain names. */
+  if (markArrays && shape.indexValue) {
+    const arms = headerArms(shape.indexValue);
+    if (arms !== null && arms.arr >= 0) return null;
+  }
+  const key = `env.pairs:${markArrays ? "header:" : ""}${shapeId}`;
   const existing = lowerer.valueHelpers.get(key);
   if (existing) return existing;
   const name = keyedHelperName(lowerer, "%env.pairs", key);
@@ -2426,7 +2634,22 @@ export function lowerEnvToPairsHelper(
   // f64 formats via toString, string[] expands element-wise — repeated
   // same-name pairs, one per element — and units skip).
   let siteNo = 0;
-  const writeFor = (k: IrExpr, raw: IrExpr, t: IrType): IrStmt => {
+  /* A request-header key is a user value here (a record's field or a run-time
+   * key), and a NUL in it is not a header name Node accepts — it would also
+   * read as the array marker further down. The check runs before the entry's
+   * value is looked at, as Node validates the name whatever the value. */
+  const keyCheck = (k: IrExpr): IrStmt => ({
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "http.validateHeaderName",
+      args: [k, { kind: "strLit", value: "", type: STRING, loc }],
+      type: { kind: "void" },
+      loc,
+    },
+    loc,
+  });
+  const writeForInner = (k: IrExpr, raw: IrExpr, t: IrType): IrStmt => {
     const st = strArmTag(t);
     if (st !== null) {
       const write = push(k, asStr(raw, t));
@@ -2472,6 +2695,9 @@ export function lowerEnvToPairsHelper(
     let chain: IrStmt[] = [];
     if (ha.arr >= 0) {
       const uid = siteNo++;
+      const arrName: IrExpr = markArrays
+        ? { kind: "strLit", value: "\u0000" + (k as { value: string }).value, type: STRING, loc }
+        : k;
       const aT = arrayOf(STRING);
       locals.push(
         { id: `a.${uid}`, name: `a${uid}`, type: aT, mutable: false },
@@ -2485,6 +2711,31 @@ export function lowerEnvToPairsHelper(
           cond: isTag(ha.arr),
           then: [
             { kind: "varDecl", localId: `a.${uid}`, init: narrowTo(ha.arr, aT), loc },
+            ...(markArrays
+              ? [
+                  {
+                    kind: "if" as const,
+                    cond: {
+                      kind: "bin" as const,
+                      op: "===" as const,
+                      left: {
+                        kind: "arrIntrinsic" as const,
+                        method: "length" as const,
+                        receiver: aRef,
+                        args: [],
+                        type: F64,
+                        loc,
+                      },
+                      right: numLit(0, loc),
+                      type: BOOL,
+                      loc,
+                    },
+                    then: [push(arrName, { kind: "strLit", value: "\u0000", type: STRING, loc })],
+                    else_: null,
+                    loc,
+                  },
+                ]
+              : []),
             {
               kind: "for",
               init: { kind: "varDecl", localId: `j.${uid}`, init: numLit(0, loc), loc },
@@ -2509,7 +2760,9 @@ export function lowerEnvToPairsHelper(
                 value: { kind: "bin", op: "+", left: jRef, right: numLit(1, loc), type: F64, loc },
                 loc,
               },
-              body: [push(k, { kind: "arrayGet", arr: aRef, index: jRef, type: STRING, loc })],
+              body: [
+                push(arrName, { kind: "arrayGet", arr: aRef, index: jRef, type: STRING, loc }),
+              ],
               loc,
             },
           ],
@@ -2541,6 +2794,10 @@ export function lowerEnvToPairsHelper(
       ];
     }
     return { kind: "block", body: chain, loc };
+  };
+  const writeFor = (k: IrExpr, raw: IrExpr, t: IrType): IrStmt => {
+    const body = writeForInner(k, raw, t);
+    return markArrays ? { kind: "block", body: [keyCheck(k), body], loc } : body;
   };
   const body: IrStmt[] = [
     {

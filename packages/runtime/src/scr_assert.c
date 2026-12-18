@@ -21,10 +21,11 @@
  *
  * Ownership: all ScrStr arguments are BORROWED; the throw helpers that
  * take ownership say so. Value inspection follows util.inspect's default
- * quoting (single quotes, then double, then backtick; C0 controls and
- * DEL escaped) — exotic C1/Unicode escapes are out of scope
- * (SEMANTICS.md 106). */
+ * quoting (single quotes, then double, then backtick — never a backtick
+ * over a backtick or a `${`; C0 controls and DEL escaped) — exotic
+ * C1/Unicode escapes are out of scope (SEMANTICS.md 106). */
 #include "scr_runtime.h"
+#include "scr_optional.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -83,17 +84,24 @@ static size_t scr_assert_inspect_f64(double x, char *buf /* >= 33 */) {
 }
 
 /* String inspection: util.inspect's quoting — single quotes by default,
- * double quotes when the text contains ' but no ", backticks when it
- * contains both; backslash/quote/C0/DEL escaped (\b \t \n \f \r named,
- * \x0B and the rest as \xNN — inspect's own table). +1. */
+ * double quotes when the text contains ' but no ", backticks when it has
+ * both but neither ` nor ${, and single quotes (escaping each ') when it
+ * has all of them. strEscape's ladder in scr_inspect.c (insp_pick_quote)
+ * is the same rule over the same bytes; backslash/quote/C0/DEL escaped
+ * (\b \t \n \f \r named, \x0B and the rest as \xNN — inspect's own
+ * table). +1. */
 ScrStr *scr_assert_inspect_str(const ScrStr *s) {
   char quote = '\'';
-  bool hasSingle = false, hasDouble = false;
+  bool hasSingle = false, hasDouble = false, hasBacktick = false, hasInterp = false;
   for (size_t i = 0; i < s->len; i++) {
-    if (s->data[i] == '\'') hasSingle = true;
-    if (s->data[i] == '"') hasDouble = true;
+    char c = s->data[i];
+    if (c == '\'') hasSingle = true;
+    else if (c == '"') hasDouble = true;
+    else if (c == '`') hasBacktick = true;
+    else if (c == '$' && i + 1 < s->len && s->data[i + 1] == '{') hasInterp = true;
   }
-  if (hasSingle) quote = hasDouble ? '`' : '"';
+  if (hasSingle && !hasDouble) quote = '"';
+  else if (hasSingle && hasDouble && !hasBacktick && !hasInterp) quote = '`';
   ScrAssertBuf b = {0};
   ab_char(&b, quote);
   for (size_t i = 0; i < s->len; i++) {
@@ -144,6 +152,36 @@ void scr_assert_record(ScrDyn *actual, ScrDyn *expected, const char *op) {
   g_record_operator = op;
 }
 
+/* One failure's recorded operands, owned by the frame that renders them.
+ * A failure renders both operands into its message before it throws, and
+ * the rendering inspects with getters on, so a getter can start another
+ * assertion whose scr_assert_record() releases what the record holds — the
+ * outer frame's operand when the record is its only owner (the
+ * recorded-result paths take theirs straight from the record). The frame
+ * that is about to render therefore takes the record's references for
+ * itself: a nested assertion moves its own record in and out without
+ * freeing them, and this frame throws with the operands it took. */
+typedef struct {
+  ScrDyn *actual;   /* +1, NULL when the failure recorded none */
+  ScrDyn *expected; /* +1, NULL when the failure recorded none */
+  const char *op;   /* static operator text, NULL for undefined */
+} ScrAssertFrame;
+
+static void scr_assert_frame_take(ScrAssertFrame *f) {
+  f->actual = g_record_actual;
+  f->expected = g_record_expected;
+  f->op = g_record_operator;
+  g_record_actual = g_record_expected = NULL;
+  g_record_operator = NULL;
+}
+
+static void scr_assert_frame_drop(ScrAssertFrame *f) {
+  scr_dyn_release(f->actual);
+  scr_dyn_release(f->expected);
+  f->actual = f->expected = NULL;
+  f->op = NULL;
+}
+
 /* The compiler's form: borrowed values and an operator string. */
 void scr_assert_record_dyn(ScrDyn *actual, ScrDyn *expected, ScrStr *op) {
   static const char *const operators[] = {
@@ -188,25 +226,21 @@ static void scr_assert_attach_values(ScrError *e, bool generated, ScrDyn *actual
   if (leftover) scr_error_set_prop(e, "generatedMessage", 16, leftover);
 }
 
-static ScrError *scr_assert_error(ScrStr *message, bool generated, const char *diff) {
+/* Builds the AssertionError from a frame's operands, which move into the
+ * error (`message` moves in too). */
+static ScrError *scr_assert_error(ScrStr *message, bool generated, const char *diff, ScrAssertFrame *f) {
   ScrError *e = scr_error_new(SCR_ERR_ASSERTION, message);
   scr_str_release(message); /* scr_error_new retained its copy */
   e->name_present = true;
-  ScrDyn *actual = g_record_actual ? g_record_actual : scr_dyn_retain(scr_dyn_undefined());
-  ScrDyn *expected = g_record_expected ? g_record_expected : scr_dyn_retain(scr_dyn_undefined());
-  ScrDyn *op = g_record_operator ? scr_assert_dyn_text(g_record_operator)
-                                 : scr_dyn_retain(scr_dyn_undefined());
-  g_record_actual = g_record_expected = NULL;
-  g_record_operator = NULL;
+  ScrDyn *actual = f->actual ? f->actual : scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *expected = f->expected ? f->expected : scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *op = f->op ? scr_assert_dyn_text(f->op) : scr_dyn_retain(scr_dyn_undefined());
+  f->actual = f->expected = NULL;
+  f->op = NULL;
   scr_assert_attach_values(e, generated, actual, expected, op, scr_assert_dyn_text(diff));
   return e;
 }
 
-/* Throws an AssertionError with `message` (ownership MOVES in) and the
- * recorded actual, expected and operator. `generated` says whether the
- * message is Node's generated one. The exception is pending on return —
- * callers return through the emitter's pending check like every other
- * throwing libCall. */
 /* The options of the node:assert Assert instance whose call is running. The
  * compiled call sets them right before the runtime call
  * (scr_assert_set_options), the next AssertionError consumes them, and a
@@ -243,7 +277,13 @@ void scr_assert_message_clear(void) {
   g_message_value = NULL;
 }
 
-static void scr_assert_fail_with(ScrStr *message, bool generated, bool generated_from_truthiness) {
+/* Throws an AssertionError with `message` (ownership MOVES in) and the
+ * frame's actual, expected and operator (which move with it). `generated`
+ * says whether the message is Node's generated one. The exception is
+ * pending on return — callers return through the emitter's pending check
+ * like every other throwing libCall. */
+static void scr_assert_fail_frame(ScrStr *message, bool generated, bool generated_from_truthiness,
+                                  ScrAssertFrame *frame) {
   static const char sentinel[] = SCR_ASSERT_VALUE_MESSAGE;
   const size_t n = sizeof sentinel - 1;
   if (g_message_value && message->len >= n && memcmp(message->data, sentinel, n) == 0) {
@@ -251,7 +291,7 @@ static void scr_assert_fail_with(ScrStr *message, bool generated, bool generated
     g_message_value = NULL;
     if (g_message_error) {
       scr_str_release(message);
-      scr_assert_record(NULL, NULL, NULL);
+      scr_assert_frame_drop(frame);
       g_instance_options = 0;
       scr_dyn_throw(value);
       return;
@@ -264,6 +304,7 @@ static void scr_assert_fail_with(ScrStr *message, bool generated, bool generated
     scr_dyn_release(value);
     if (!text) {
       scr_str_release(message);
+      scr_assert_frame_drop(frame);
       return;
     }
     ScrJsonBuf b;
@@ -274,9 +315,17 @@ static void scr_assert_fail_with(ScrStr *message, bool generated, bool generated
     scr_str_release(message);
     message = scr_jb_finish(&b);
   }
-  ScrError *e = scr_assert_error(message, generated, scr_assert_diff_full() ? "full" : "simple");
+  ScrError *e = scr_assert_error(message, generated, scr_assert_diff_full() ? "full" : "simple", frame);
   g_instance_options = 0;
   scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+
+/* The ordinary failure: it takes the record as its frame, so rendering the
+ * recorded operands cannot be invalidated by a nested assertion. */
+static void scr_assert_fail_with(ScrStr *message, bool generated, bool generated_from_truthiness) {
+  ScrAssertFrame frame;
+  scr_assert_frame_take(&frame);
+  scr_assert_fail_frame(message, generated, generated_from_truthiness, &frame);
 }
 
 void scr_assert_fail(ScrStr *message, bool generated) {
@@ -571,16 +620,21 @@ static ScrStr *scr_assert_dyn_neq_message(ScrDyn *a, bool deep, bool full);
 void scr_assert_deep_result(bool equal, bool negated, ScrStr *msg, bool has_msg) {
   if ((negated && !equal) || (!negated && equal)) return;
   /* The compiled caller recorded actual and expected when both have a
-   * checked-dynamic form; the message renders them as Node does. */
-  ScrDyn *actual = g_record_actual, *expected = g_record_expected;
+   * checked-dynamic form; the message renders them as Node does. The frame
+   * takes those references before anything renders: the record is often
+   * their only owner, and inspecting them runs getters that can start
+   * another assertion. */
+  ScrAssertFrame frame;
+  scr_assert_frame_take(&frame);
+  ScrDyn *actual = frame.actual, *expected = frame.expected;
   if (actual && expected && actual->kind != SCR_DYN_UNDEF && expected->kind != SCR_DYN_UNDEF) {
     if (!negated) {
-      scr_assert_fail(scr_assert_dyn_eq_message(actual, expected, true, msg, has_msg, scr_assert_diff_full()),
-                      !(has_msg && msg->len > 0));
+      scr_assert_fail_frame(scr_assert_dyn_eq_message(actual, expected, true, msg, has_msg, scr_assert_diff_full()),
+                            !(has_msg && msg->len > 0), true, &frame);
     } else if (has_msg) {
-      scr_assert_fail_custom(msg);
+      scr_assert_fail_frame(scr_str_retain(msg), msg->len == 0, true, &frame);
     } else {
-      scr_assert_fail(scr_assert_dyn_neq_message(actual, true, scr_assert_diff_full()), true);
+      scr_assert_fail_frame(scr_assert_dyn_neq_message(actual, true, scr_assert_diff_full()), true, true, &frame);
     }
     return;
   }
@@ -589,11 +643,11 @@ void scr_assert_deep_result(bool equal, bool negated, ScrStr *msg, bool has_msg)
      * the equal operators use it as the diff HEADER when non-empty —
      * without a rendered diff below it the two collapse to the same
      * shape here. */
-    scr_assert_fail_custom(msg);
+    scr_assert_fail_frame(scr_str_retain(msg), msg->len == 0, true, &frame);
     return;
   }
   const char *base = negated ? scr_assert_neq_header(true) : scr_assert_eq_header(true);
-  scr_assert_fail_msg(scr_str_new(base, strlen(base)));
+  scr_assert_fail_frame(scr_str_new(base, strlen(base)), true, true, &frame);
 }
 
 /* deepStrictEqual's content comparison over bytes values (the brand is
@@ -694,13 +748,44 @@ static bool scr_assert_dyn_same_value(const ScrDyn *a, const ScrDyn *b) {
 
 /* Node's strict deep equality over two dyn values: kind-wise — Object.is
  * numbers, byte-equal strings, units by kind, per-element arrays,
- * key-set-plus-values objects (dyn keys are unique, so equal lengths and
- * an a⊆b value walk prove the bijection), brand-aware bytes (the buffer
+ * key-set-plus-values objects (dyn keys are unique, both enumerable key lists
+ * are snapshotted before any getter runs, the lists' shared ordered prefix
+ * compares through live reads on both sides, and every remaining expected key
+ * must still be an own enumerable actual property with a live expected read),
+ * brand-aware bytes (the buffer
  * flavor bit IS the Buffer-vs-Uint8Array prototype Node compares first),
  * reference identity for functions (boxed closure). Plain recursion:
  * JSON-origin dyn values are trees; a keyed-write cycle (h.self = h) has no
  * memo here where Node carries one (documented divergence). */
 static const ScrDyn *scr_assert_loose_error_prop(const ScrDyn *d, const char *key, size_t len);
+/* Node's error arm under the strict walk (defined with the loose helpers). */
+static bool scr_assert_dyn_error(const ScrDyn *a, const ScrDyn *b);
+/* The class name Node's error rendering prints (defined with ifError). */
+static ScrDyn *scr_assert_constructor_name(const ScrDyn *v);
+
+/* Node's strict prototype test for two error views: an error's observable
+ * prototype (Error.prototype, a subclass's own class prototype) compares
+ * by identity. A builtin error view other than a plain Error answers a
+ * synthesized prototype per view, so the class its `constructor` read
+ * names answers in that case. A read that throws leaves the exception
+ * pending and answers false. */
+static bool scr_assert_same_error_class(const ScrDyn *a, const ScrDyn *b) {
+  ScrDyn *pa = scr_dyn_get_prototype((ScrDyn *)a);
+  ScrDyn *pb = pa != NULL ? scr_dyn_get_prototype((ScrDyn *)b) : NULL;
+  bool same = pa != NULL && pb != NULL && pa == pb;
+  scr_dyn_release(pa);
+  scr_dyn_release(pb);
+  if (same) return true;
+  if (scr_exc_pending()) return false;
+  ScrDyn *ca = scr_dyn_obj_read(a, "constructor", 11);
+  if (ca == NULL) return false;
+  ScrDyn *cb = scr_dyn_obj_read(b, "constructor", 11);
+  same = cb != NULL && scr_dyn_strict_eq(ca, cb);
+  scr_dyn_release(ca);
+  scr_dyn_release(cb);
+  if (scr_exc_pending()) return false;
+  return same;
+}
 
 /* The value a deep comparison reads for own property `ent` of `owner`. Node
  * reads `owner[key]`, so an accessor answers what its getter returns
@@ -708,30 +793,458 @@ static const ScrDyn *scr_assert_loose_error_prop(const ScrDyn *d, const char *ke
 static ScrDyn *scr_assert_own_value(const ScrDyn *owner, ScrDynProp ent) {
   if (!ent.accessor) return scr_dyn_retain(ent.value);
   if (!ent.getter) return scr_dyn_retain(scr_dyn_undefined());
-  /* The getter runs as a method of the object it is read from. */
+  /* The getter runs as a method of the object it is read from. It is
+   * retained for the call: a configurable accessor's getter can delete its
+   * own property while it runs, which would release the only reference to
+   * the function box the call is executing. */
+  ScrDyn *getter = scr_dyn_retain(ent.getter);
   scr_dyn_this_push_dyn(owner);
-  ScrDyn *value = scr_dyn_call(ent.getter, NULL, 0, "get");
+  ScrDyn *value = scr_dyn_call(getter, NULL, 0, "get");
   scr_dyn_this_pop();
+  scr_dyn_release(getter);
   return value;
 }
 
-/* Compares own property `ea` of `a` with own property `eb` of `b` through
- * `eq`, the comparison the walk is running. A getter that throws leaves
- * its exception pending and the answer false: every assertion returns
- * without a verdict while an exception is pending. */
-static bool scr_assert_own_pair(const ScrDyn *a, ScrDynProp ea, const ScrDyn *b, ScrDynProp eb,
-                                bool (*eq)(const ScrDyn *, const ScrDyn *)) {
-  if (!ea.accessor && !eb.accessor) return eq(ea.value, eb.value);
-  if (scr_exc_pending()) return false;
-  ScrDyn *va = scr_assert_own_value(a, ea);
-  ScrDyn *vb = va ? scr_assert_own_value(b, eb) : NULL;
-  bool same = va && vb && eq(va, vb);
+static bool scr_assert_dyn_deep_eq(const ScrDyn *a, const ScrDyn *b);
+static bool scr_assert_loose_eq(const ScrDyn *a, const ScrDyn *b);
+static bool scr_assert_loose_counted(ScrDynProp ent);
+
+/* ── Node's array arm ──────────────────────────────────────────────────
+ * comparisons.js walks an array pair in two passes: the expected side's own
+ * ENUMERABLE NAMED keys first (getOwnNonIndexProperties), then the elements,
+ * following the ACTUAL array's LIVE length (`for (i = 0; i < a.length;
+ * i++)`, re-read every step). A getter the walk runs can therefore truncate
+ * either array, append to one, or delete an index; an expected index the
+ * actual side no longer owns hands the rest of the walk to sparseArrayEquiv,
+ * which snapshots Object.keys of both sides once, then compares the keys from
+ * that snapshot by their live values. The helpers below are that model over
+ * the runtime's dense prefix (with its presence bits) plus the array's
+ * property table. */
+
+/* Node's `arr.length`. */
+static size_t scr_assert_arr_len(const ScrDyn *arr) { return (size_t)scr_dyn_arr_length(arr); }
+
+/* Whether index `i` is an own element (hasOwn(arr, i)); a hole is absent. */
+static bool scr_assert_arr_has(const ScrDyn *arr, size_t i) {
+#ifdef SCR_JS_OBJECT_MODEL
+  if (i >= arr->v.arr.len && i < scr_assert_arr_len(arr)) {
+    char key[24];
+    int n = snprintf(key, sizeof key, "%zu", i);
+    const ScrDyn *props = arr->v.arr.properties;
+    return n > 0 && props != NULL && scr_dyn_obj_index_of(props, key, (size_t)n) != SIZE_MAX;
+  }
+#endif
+  return scr_dyn_arr_has_index(arr, i);
+}
+
+/* Node's `arr[i]`: the element, undefined past the end or for a hole whose
+ * read finds nothing on the prototype; +1. */
+static ScrDyn *scr_assert_arr_at(const ScrDyn *arr, size_t i) {
+  return scr_dyn_arr_at(arr, (double)i);
+}
+
+/* The canonical array index `key` spells (0…2^32-2, no leading zero), into
+ * `*index`; false for a key Object.keys lists among the named properties. The
+ * same rule the runtime's index writes apply. */
+static bool scr_assert_arr_index_value(const char *key, size_t len, size_t *index) {
+  if (len == 0 || len > 10 || (len > 1 && key[0] == '0')) return false;
+  size_t value = 0;
+  for (size_t i = 0; i < len; i++) {
+    if (key[i] < '0' || key[i] > '9') return false;
+    if (value > (4294967294ULL - (size_t)(key[i] - '0')) / 10) return false;
+    value = value * 10 + (size_t)(key[i] - '0');
+  }
+  *index = value;
+  return true;
+}
+
+/* Whether `key` spells a canonical array index: a key Object.keys lists
+ * among the integer indices, not among the named properties. */
+static bool scr_assert_arr_index_key(const char *key, size_t len) {
+  size_t index = 0;
+  return scr_assert_arr_index_value(key, len, &index);
+}
+
+/* Whether the dense prefix STORES element `i`, as opposed to a hole there.
+ * `arr->v.arr.len` is the allocated prefix, which a length assignment far
+ * past it leaves far below the logical length; the elements past it are own
+ * index properties of the array's property table. */
+static bool scr_assert_arr_dense_has(const ScrDyn *arr, size_t i) {
+  return i < arr->v.arr.len && (arr->v.arr.presence == NULL || arr->v.arr.presence[i] != 0);
+}
+
+/* One key of a snapshotted Object.keys(arr): an own index key, or an
+ * enumerable named property whose bytes the snapshot owns. Node reads
+ * Object.keys(a) and Object.keys(b) once as a sparse comparison starts and
+ * then walks those lists by position, so a getter the comparison runs that
+ * deletes or replaces a property changes the value read for a key but never
+ * which keys the walk visits — and one walk costs one enumeration instead of
+ * one per key. A named key from an array's live property table is borrowed
+ * until a getter runs, which is why the bytes are copied here. */
+typedef struct {
+  bool is_index;
+  size_t index;   /* the element index of an index key */
+  char *name;     /* owned bytes of a named key, NULL for an index key */
+  size_t name_len;
+} ScrAssertKey;
+
+/* The array's own index properties that its property table holds, ascending.
+ * A stored element is either a present slot of the dense prefix or such a
+ * table entry; the hole run between the two is never walked, so enumerating a
+ * sparse array costs the stored keys, never its logical length. */
+typedef struct {
+  size_t *items;
+  size_t len;
+} ScrAssertIndexList;
+
+static int scr_assert_index_order(const void *a, const void *b) {
+  size_t x = *(const size_t *)a;
+  size_t y = *(const size_t *)b;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static void scr_assert_arr_index_list(const ScrDyn *arr, ScrAssertIndexList *list) {
+  list->items = NULL;
+  list->len = 0;
+  const ScrDyn *props = arr->v.arr.properties;
+  size_t count = props != NULL ? scr_dyn_obj_count(props) : 0;
+  if (count == 0) return;
+  size_t *items = malloc(count * sizeof *items);
+  if (items == NULL) scr_assert_oom();
+  size_t n = 0;
+  for (size_t i = 0; i < count; i++) {
+    ScrDynProp ent = scr_dyn_obj_prop_at(props, i);
+    if (!scr_assert_loose_counted(ent)) continue;
+    size_t index = 0;
+    if (scr_assert_arr_index_value(ent.key, ent.key_len, &index)) items[n++] = index;
+  }
+  /* The table holds creation order; Object.keys lists indices ascending. */
+  qsort(items, n, sizeof *items, scr_assert_index_order);
+  list->items = items;
+  list->len = n;
+}
+
+/* One own index key of the array, in ascending order: a present dense
+ * element, or a table entry at an index the dense prefix does not store.
+ * Answers the number of keys, appending their ScrAssertKey entries to `out`
+ * when it is non-NULL. */
+static size_t scr_assert_arr_walk_indexes(const ScrDyn *arr, const ScrAssertIndexList *indexes,
+                                          ScrAssertKey *out) {
+  size_t n = 0;
+  size_t next = 0;
+  for (size_t i = 0; i < arr->v.arr.len; i++) {
+    if (next < indexes->len && indexes->items[next] == i) {
+      /* The index reads this element whether the dense slot is a hole or a
+       * value, so the pair of storages contributes one key. */
+      if (out != NULL) {
+        out[n].is_index = true;
+        out[n].index = i;
+        out[n].name = NULL;
+        out[n].name_len = 0;
+      }
+      n++;
+      next++;
+      continue;
+    }
+    if (!scr_assert_arr_dense_has(arr, i)) continue;
+    if (out != NULL) {
+      out[n].is_index = true;
+      out[n].index = i;
+      out[n].name = NULL;
+      out[n].name_len = 0;
+    }
+    n++;
+  }
+  for (; next < indexes->len; next++) {
+    if (out != NULL) {
+      out[n].is_index = true;
+      out[n].index = indexes->items[next];
+      out[n].name = NULL;
+      out[n].name_len = 0;
+    }
+    n++;
+  }
+  return n;
+}
+
+/* The length of Object.keys(arr): own index keys ascending, then the
+ * enumerable named properties in table order. */
+static size_t scr_assert_arr_key_count(const ScrDyn *arr, const ScrAssertIndexList *indexes) {
+  size_t n = scr_assert_arr_walk_indexes(arr, indexes, NULL);
+  const ScrDyn *props = arr->v.arr.properties;
+  for (size_t i = 0; props != NULL && i < scr_dyn_obj_count(props); i++) {
+    ScrDynProp ent = scr_dyn_obj_prop_at(props, i);
+    if (scr_assert_loose_counted(ent) && !scr_assert_arr_index_key(ent.key, ent.key_len)) n++;
+  }
+  return n;
+}
+
+typedef struct {
+  ScrAssertKey *items;
+  size_t len;
+} ScrAssertKeyList;
+
+static void scr_assert_key_list_release(ScrAssertKeyList *list) {
+  for (size_t i = 0; i < list->len; i++) free(list->items[i].name);
+  free(list->items);
+  list->items = NULL;
+  list->len = 0;
+}
+
+/* Key predicates for the snapshot below: Object.keys lists an own enumerable
+ * string property; the loose walk leaves the runtime's private %error marker
+ * out, and an array's named keys leave its canonical index keys to the element
+ * walk. */
+static bool scr_assert_object_key_counted(ScrDynProp ent) { return ent.enumerable; }
+
+static bool scr_assert_named_key_counted(ScrDynProp ent) {
+  return scr_assert_loose_counted(ent) && !scr_assert_arr_index_key(ent.key, ent.key_len);
+}
+
+/* The length of Object.keys over the counted own properties. The lists are
+ * read before any getter runs; a caller that only needs the count (Node's
+ * up-front key-count test) pays no key copies. */
+static size_t scr_assert_obj_key_count(const ScrDyn *obj, bool (*counted)(ScrDynProp)) {
+  size_t count = 0;
+  for (size_t i = 0; obj != NULL && i < scr_dyn_obj_count(obj); i++)
+    count += counted(scr_dyn_obj_prop_at(obj, i));
+  return count;
+}
+
+/* Copies one counted own property's key into the snapshot. */
+static void scr_assert_key_list_append(ScrAssertKey *items, size_t *n, ScrDynProp ent) {
+  char *name = malloc(ent.key_len + 1);
+  if (name == NULL) scr_assert_oom();
+  memcpy(name, ent.key, ent.key_len);
+  name[ent.key_len] = '\0';
+  items[*n].is_index = false;
+  items[*n].index = 0;
+  items[*n].name = name;
+  items[*n].name_len = ent.key_len;
+  (*n)++;
+}
+
+static int scr_assert_key_index_order(const void *x, const void *y) {
+  size_t a = 0, b = 0;
+  scr_assert_arr_index_value(((const ScrAssertKey *)x)->name,
+                             ((const ScrAssertKey *)x)->name_len, &a);
+  scr_assert_arr_index_value(((const ScrAssertKey *)y)->name,
+                             ((const ScrAssertKey *)y)->name_len, &b);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/* Object.keys(obj) over an ordinary object's property table: its enumerable
+ * own keys, `counted` selecting the walk's key set. The order is Object.keys'
+ * — canonical index keys ascending, then the rest in table order — because
+ * Node's ordered key-prefix comparison compares the two lists by position.
+ * Every key's bytes are copied into owned storage, because a getter the
+ * comparison runs can delete the property, reallocate the table, or replace
+ * the object the borrowed key pointed into. `obj` may be NULL (an array with
+ * no named-property table). Enumerating the stored entries costs the table,
+ * never a logical length. */
+static void scr_assert_obj_key_list_snapshot(ScrAssertKeyList *list, const ScrDyn *obj,
+                                             bool (*counted)(ScrDynProp)) {
+  list->items = NULL;
+  list->len = 0;
+  size_t count = scr_assert_obj_key_count(obj, counted);
+  if (count == 0) return;
+  ScrAssertKey *items = malloc(count * sizeof *items);
+  if (items == NULL) scr_assert_oom();
+  size_t n = 0;
+  for (size_t i = 0; obj != NULL && i < scr_dyn_obj_count(obj); i++) {
+    ScrDynProp ent = scr_dyn_obj_prop_at(obj, i);
+    if (counted(ent) && scr_assert_arr_index_key(ent.key, ent.key_len))
+      scr_assert_key_list_append(items, &n, ent);
+  }
+  qsort(items, n, sizeof *items, scr_assert_key_index_order);
+  for (size_t i = 0; obj != NULL && i < scr_dyn_obj_count(obj); i++) {
+    ScrDynProp ent = scr_dyn_obj_prop_at(obj, i);
+    if (counted(ent) && !scr_assert_arr_index_key(ent.key, ent.key_len))
+      scr_assert_key_list_append(items, &n, ent);
+  }
+  list->items = items;
+  list->len = n;
+}
+
+/* Whether two snapshotted keys name the same key. */
+static bool scr_assert_key_same(const ScrAssertKey *a, const ScrAssertKey *b) {
+  if (a->is_index != b->is_index) return false;
+  if (a->is_index) return a->index == b->index;
+  return a->name_len == b->name_len && memcmp(a->name, b->name, a->name_len) == 0;
+}
+
+static ScrDyn *scr_assert_arr_key_read(const ScrDyn *arr, const ScrAssertKey *key);
+
+/* Node's ordered key-prefix comparison: both lists name the same key at the
+ * same position, so the pair is compared through live reads on BOTH sides —
+ * `a[key]`, then `b[key]`. A getter that ran for an earlier key may have
+ * deleted this key or replaced its value on either side; the read sees that,
+ * including a deleted own property resolving through the prototype chain. */
+static bool scr_assert_ordered_key_pair(const ScrDyn *a, const ScrDyn *b,
+                                        const ScrAssertKey *key,
+                                        bool (*eq)(const ScrDyn *, const ScrDyn *)) {
+  if (a == NULL || b == NULL) return false;
+  ScrDyn *va = scr_assert_arr_key_read(a, key);
+  ScrDyn *vb = va != NULL ? scr_assert_arr_key_read(b, key) : NULL;
+  bool same = va != NULL && vb != NULL && eq(va, vb);
   scr_dyn_release(va);
   scr_dyn_release(vb);
   return same;
 }
 
-static bool scr_assert_dyn_deep_eq(const ScrDyn *a, const ScrDyn *b) {
+/* Node's unordered key comparison: when the key's turn comes the actual side
+ * must still hold it as an own enumerable property (Node reads that
+ * descriptor), while the expected side is a live read, so a key an earlier
+ * getter deleted still answers its inherited or undefined value. The actual
+ * accessor, if any, runs as the value read. */
+static bool scr_assert_unordered_key_pair(const ScrDyn *a, const ScrDyn *b,
+                                          const ScrAssertKey *key,
+                                          bool (*counted)(ScrDynProp),
+                                          bool (*eq)(const ScrDyn *, const ScrDyn *)) {
+  if (a == NULL || b == NULL || key->is_index) return false;
+  size_t i = scr_dyn_obj_index_of(a, key->name, key->name_len);
+  if (i == SIZE_MAX) return false;
+  ScrDynProp ea = scr_dyn_obj_prop_at(a, i);
+  if (!counted(ea)) return false;
+  ScrDyn *va = scr_assert_own_value(a, ea);
+  ScrDyn *vb = va != NULL ? scr_dyn_obj_read(b, key->name, key->name_len) : NULL;
+  bool same = va != NULL && vb != NULL && eq(va, vb);
+  scr_dyn_release(va);
+  scr_dyn_release(vb);
+  return same;
+}
+
+/* Object.keys(arr) as it stands now: own index keys ascending, then the
+ * enumerable named properties in table order, every named key's bytes copied
+ * so no later getter can invalidate them. Both storages are walked once: the
+ * dense prefix with its presence bits, and the property table's index and
+ * named keys. A logical length far past the stored elements costs nothing
+ * here. */
+static void scr_assert_key_list_snapshot(ScrAssertKeyList *list, const ScrDyn *arr) {
+  list->items = NULL;
+  list->len = 0;
+  ScrAssertIndexList indexes;
+  scr_assert_arr_index_list(arr, &indexes);
+  size_t count = scr_assert_arr_key_count(arr, &indexes);
+  if (count == 0) {
+    free(indexes.items);
+    return;
+  }
+  ScrAssertKey *items = malloc(count * sizeof *items);
+  if (items == NULL) scr_assert_oom();
+  size_t n = scr_assert_arr_walk_indexes(arr, &indexes, items);
+  free(indexes.items);
+  const ScrDyn *props = arr->v.arr.properties;
+  for (size_t i = 0; props != NULL && i < scr_dyn_obj_count(props); i++) {
+    ScrDynProp ent = scr_dyn_obj_prop_at(props, i);
+    if (!scr_assert_loose_counted(ent) || scr_assert_arr_index_key(ent.key, ent.key_len)) continue;
+    char *name = malloc(ent.key_len + 1);
+    if (name == NULL) scr_assert_oom();
+    memcpy(name, ent.key, ent.key_len);
+    name[ent.key_len] = '\0';
+    items[n].is_index = false;
+    items[n].index = 0;
+    items[n].name = name;
+    items[n].name_len = ent.key_len;
+    n++;
+  }
+  list->items = items;
+  list->len = n;
+}
+
+/* Whether a snapshotted key is an own property of `arr` right now, without
+ * running user code: Node's hasOwn(arr, key). */
+static bool scr_assert_arr_key_own(const ScrDyn *arr, const ScrAssertKey *key) {
+  if (key->is_index) return scr_assert_arr_has(arr, key->index);
+  const ScrDyn *props = arr->v.arr.properties;
+  return props != NULL && scr_dyn_obj_index_of(props, key->name, key->name_len) != SIZE_MAX;
+}
+
+/* `arr[key]` for one snapshotted key: a live read that runs the accessor the
+ * property stands for and, when the own property is gone, resolves through the
+ * prototype chain as Node's read does; +1, or NULL with the getter's
+ * exception pending. */
+static ScrDyn *scr_assert_arr_key_read(const ScrDyn *arr, const ScrAssertKey *key) {
+  if (key->is_index) return scr_assert_arr_at(arr, key->index);
+  return scr_dyn_obj_read(arr, key->name, key->name_len);
+}
+
+/* Node's keyCheck named-key pass over an array pair: the expected side's own
+ * enumerable named keys are snapshotted before any getter runs, and the
+ * actual side must hold the same NUMBER of them (Node compares counts, so the
+ * test costs no actual-side key copies). Each expected key then matches an own
+ * enumerable actual property, with a live expected-side read: a getter that
+ * deletes a later named key cannot end the walk before that key is visited,
+ * and the deleted key reads as the expected array answers it now. */
+static bool scr_assert_array_named_keys(const ScrDyn *pa, const ScrDyn *pb,
+                                        bool (*eq)(const ScrDyn *, const ScrDyn *)) {
+  size_t expected = scr_assert_obj_key_count(pb, scr_assert_named_key_counted);
+  if (expected != scr_assert_obj_key_count(pa, scr_assert_named_key_counted)) return false;
+  if (expected == 0) return true;
+  ScrAssertKeyList keys_b;
+  scr_assert_obj_key_list_snapshot(&keys_b, pb, scr_assert_named_key_counted);
+  bool same = keys_b.len == expected;
+  for (size_t i = 0; same && i < keys_b.len; i++)
+    same = scr_assert_unordered_key_pair(pa, pb, &keys_b.items[i],
+                                         scr_assert_named_key_counted, eq);
+  scr_assert_key_list_release(&keys_b);
+  return same;
+}
+
+/* Node's sparseArrayEquiv(a, b, mode, memos, i): once the expected side has
+ * lost an index the actual side still owns, the two Object.keys lists must
+ * have the same length, and every remaining expected key must read a value on
+ * the actual side that is own or not undefined, and compare through `eq`.
+ * `start` is the walk's position in Object.keys(b), exactly the value Node
+ * passes. Both lists are snapshotted before the first comparison, as Node's
+ * are, so a getter a comparison runs cannot change which keys the rest of the
+ * walk visits; the values stay live reads by those stable keys. */
+static bool scr_assert_sparse_array_equiv(const ScrDyn *a, const ScrDyn *b,
+                                          bool (*eq)(const ScrDyn *, const ScrDyn *), size_t start) {
+  ScrAssertKeyList keys_a, keys_b;
+  scr_assert_key_list_snapshot(&keys_a, a);
+  scr_assert_key_list_snapshot(&keys_b, b);
+  bool same = keys_a.len == keys_b.len;
+  for (size_t k = start; same && k < keys_b.len; k++) {
+    const ScrAssertKey *key = &keys_b.items[k];
+    ScrDyn *x = scr_assert_arr_key_read(a, key);
+    if (x == NULL) {
+      same = false;
+      break;
+    }
+    if (x->kind == SCR_DYN_UNDEF && !scr_assert_arr_key_own(a, key)) {
+      scr_dyn_release(x);
+      same = false;
+      break;
+    }
+    ScrDyn *y = scr_assert_arr_key_read(b, key);
+    same = y != NULL && eq(x, y);
+    scr_dyn_release(x);
+    scr_dyn_release(y);
+  }
+  scr_assert_key_list_release(&keys_a);
+  scr_assert_key_list_release(&keys_b);
+  return same;
+}
+
+/* Node's objEquiv array element test, strict mode: an expected element that
+ * is undefined must be an own undefined on the actual side (a hole does not
+ * match), and every other expected element compares through the walk. */
+static bool scr_assert_array_element_strict(const ScrDyn *x, const ScrDyn *y, bool x_own) {
+  if (y->kind == SCR_DYN_UNDEF) return x->kind == SCR_DYN_UNDEF && x_own;
+  return x->kind != SCR_DYN_UNDEF && scr_assert_dyn_deep_eq(x, y);
+}
+
+/* The same test in loose mode: a null expected element matches anything, and
+ * a null actual element matches an expected undefined. */
+static bool scr_assert_array_element_loose(const ScrDyn *x, const ScrDyn *y, bool x_own) {
+  if (y->kind == SCR_DYN_NULL) return true;
+  if (y->kind == SCR_DYN_UNDEF) return x->kind == SCR_DYN_UNDEF ? x_own : x->kind == SCR_DYN_NULL;
+  if (x->kind == SCR_DYN_UNDEF) return false;
+  return scr_assert_loose_eq(x, y);
+}
+
+static bool scr_assert_dyn_deep_eq_body(const ScrDyn *a, const ScrDyn *b) {
   if (a == b) return true;
   if (a->kind == SCR_DYN_PROXY || b->kind == SCR_DYN_PROXY) {
     scr_dyn_proxy_unsupported("deep equality");
@@ -745,6 +1258,19 @@ static bool scr_assert_dyn_deep_eq(const ScrDyn *a, const ScrDyn *b) {
                      ? scr_dyn_typed_ref_materialize(b)
                      : scr_dyn_retain((ScrDyn *)b);
     bool same = scr_assert_dyn_deep_eq(ma, mb);
+    /* Two program class instances of error classes stay distinguishable
+     * only through their typed references: both materialized views answer
+     * the builtin Error constructor and a subclass view's synthesized
+     * prototype is per view. Node's strict pass compares the class before
+     * its error arm, so the class key answers here. */
+    if (same && a->kind == SCR_DYN_TYPED_REF && b->kind == SCR_DYN_TYPED_REF &&
+        !scr_assert_skip_prototype() && ma != NULL && mb != NULL && ma->kind == SCR_DYN_OBJ &&
+        mb->kind == SCR_DYN_OBJ && scr_dyn_obj_get(ma, "%error", 6) != NULL &&
+        scr_dyn_obj_get(mb, "%error", 6) != NULL &&
+        (a->v.typed_ref.type_key_len != b->v.typed_ref.type_key_len ||
+         memcmp(a->v.typed_ref.type_key, b->v.typed_ref.type_key,
+                a->v.typed_ref.type_key_len) != 0))
+      same = false;
     scr_dyn_release(ma);
     scr_dyn_release(mb);
     return same;
@@ -790,48 +1316,78 @@ static bool scr_assert_dyn_deep_eq(const ScrDyn *a, const ScrDyn *b) {
       return scr_assert_bytes_content_eq(x, y);
     }
     case SCR_DYN_ARR: {
-      if (a->v.arr.len != b->v.arr.len) return false;
-      for (size_t i = 0; i < a->v.arr.len; i++) {
-        if (!scr_assert_dyn_deep_eq(a->v.arr.items[i], b->v.arr.items[i])) return false;
-      }
-      if (a->v.arr.properties || b->v.arr.properties) {
-        if (!a->v.arr.properties || !b->v.arr.properties) {
-          const ScrDyn *table = a->v.arr.properties ? a->v.arr.properties : b->v.arr.properties;
-          if (scr_dyn_obj_count(table) != 0) return false;
-        } else if (!scr_assert_dyn_deep_eq(a->v.arr.properties, b->v.arr.properties)) return false;
+      /* Node's array arm: equal lengths, then the expected side's named keys,
+       * then the element loop over the ACTUAL side's live length. An
+       * expected index the actual side has lost hands the rest to the sparse
+       * arm; an index the actual side gained is compared too, and an absent
+       * expected index never matches, not even the undefined an append
+       * leaves there. Both element values are held for their comparison. */
+      if (scr_assert_arr_len(a) != scr_assert_arr_len(b)) return false;
+      /* The named tables belong to the arrays: a getter the pass runs can
+       * replace either one. */
+      ScrDyn *held_pa = a->v.arr.properties ? scr_dyn_retain(a->v.arr.properties) : NULL;
+      ScrDyn *held_pb = b->v.arr.properties ? scr_dyn_retain(b->v.arr.properties) : NULL;
+      bool named = scr_assert_array_named_keys(held_pa, held_pb, scr_assert_dyn_deep_eq);
+      scr_dyn_release(held_pa);
+      scr_dyn_release(held_pb);
+      if (!named) return false;
+      for (size_t i = 0; i < scr_assert_arr_len(a); i++) {
+        if (!scr_assert_arr_has(b, i)) return scr_assert_sparse_array_equiv(a, b, scr_assert_dyn_deep_eq, i);
+        ScrDyn *y = scr_assert_arr_at(b, i);
+        ScrDyn *x = y != NULL ? scr_assert_arr_at(a, i) : NULL;
+        bool same = x != NULL && y != NULL &&
+                    scr_assert_array_element_strict(x, y, scr_assert_arr_has(a, i));
+        scr_dyn_release(x);
+        scr_dyn_release(y);
+        if (!same) return false;
       }
       return true;
     }
     case SCR_DYN_OBJ: {
-      if (scr_assert_skip_prototype()) {
-        /* Node's error arm runs without the prototype check: both sides
-         * are errors with the same name and message. */
-        bool ea = scr_dyn_obj_get(a, "%error", 6) != NULL;
-        bool eb = scr_dyn_obj_get(b, "%error", 6) != NULL;
-        if (ea != eb) return false;
-        if (ea && (!scr_assert_dyn_deep_eq(scr_assert_loose_error_prop(a, "name", 4),
-                                           scr_assert_loose_error_prop(b, "name", 4)) ||
-                   !scr_assert_dyn_deep_eq(scr_assert_loose_error_prop(a, "message", 7),
-                                           scr_assert_loose_error_prop(b, "message", 7))))
-          return false;
-      } else if (a->null_proto != b->null_proto || a->prototype != b->prototype) {
+      const bool error_a = scr_dyn_obj_get(a, "%error", 6) != NULL;
+      const bool error_b = scr_dyn_obj_get(b, "%error", 6) != NULL;
+      if (error_a || error_b) {
+        if (error_a != error_b) return false;
+        /* Node's strict pass compares the two errors' class before its
+         * error arm (comparisons.js compares `constructor`), so a subclass
+         * instance never equals the base class's error; skipPrototype
+         * asserts skip it. */
+        if (!scr_assert_skip_prototype() && !scr_assert_same_error_class(a, b)) return false;
+        /* Node's error arm: name, message, cause and `errors` are compared
+         * whatever their enumerability and the stack never is. */
+        if (!scr_assert_dyn_error(a, b)) return false;
+      } else if (!scr_assert_skip_prototype() &&
+                 (a->null_proto != b->null_proto || a->prototype != b->prototype)) {
         return false;
       }
       /* Node compares the enumerable own properties: a non-enumerable one
-       * (a class view's accessor-backed members among them) takes no part. */
-      size_t na = 0, nb = 0;
-      for (size_t i = 0; i < scr_dyn_obj_count(a); i++) na += scr_dyn_obj_prop_at(a, i).enumerable;
-      for (size_t i = 0; i < scr_dyn_obj_count(b); i++) nb += scr_dyn_obj_prop_at(b, i).enumerable;
-      if (na != nb) return false;
-      for (size_t i = 0; i < scr_dyn_obj_count(a); i++) {
-        ScrDynProp ent = scr_dyn_obj_prop_at(a, i);
-        if (!ent.enumerable) continue;
-        size_t j = scr_dyn_obj_index_of(b, ent.key, ent.key_len);
-        if (j == SIZE_MAX) return false;
-        ScrDynProp other = scr_dyn_obj_prop_at(b, j);
-        if (!other.enumerable || !scr_assert_own_pair(a, ent, b, other, scr_assert_dyn_deep_eq)) return false;
+       * (a class view's accessor-backed members among them) takes no part.
+       * Both Object.keys lists are snapshotted before any getter runs, and
+       * their counts must match. The keys the lists share at the same
+       * position (Node's ordered prefix) compare through live reads on both
+       * sides; from the first differing key each expected key must still be
+       * an own enumerable property of the actual side, and its expected value
+       * is a live read. */
+      size_t count_a = scr_assert_obj_key_count(a, scr_assert_object_key_counted);
+      size_t count_b = scr_assert_obj_key_count(b, scr_assert_object_key_counted);
+      if (count_a != count_b) return false;
+      if (count_b == 0) return true;
+      ScrAssertKeyList keys_a, keys_b;
+      scr_assert_obj_key_list_snapshot(&keys_a, a, scr_assert_object_key_counted);
+      scr_assert_obj_key_list_snapshot(&keys_b, b, scr_assert_object_key_counted);
+      bool same = true;
+      size_t i = 0;
+      for (; same && i < keys_b.len && i < keys_a.len; i++) {
+        if (!scr_assert_key_same(&keys_a.items[i], &keys_b.items[i])) break;
+        same = scr_assert_ordered_key_pair(a, b, &keys_b.items[i], scr_assert_dyn_deep_eq);
       }
-      return true;
+      for (; same && i < keys_b.len; i++)
+        same = scr_assert_unordered_key_pair(a, b, &keys_b.items[i],
+                                             scr_assert_object_key_counted,
+                                             scr_assert_dyn_deep_eq);
+      scr_assert_key_list_release(&keys_a);
+      scr_assert_key_list_release(&keys_b);
+      return same;
     }
 
     case SCR_DYN_TYPED_REF:
@@ -847,6 +1403,21 @@ static bool scr_assert_dyn_deep_eq(const ScrDyn *a, const ScrDyn *b) {
  * tag with float elements compared by ===, and Sets and Maps match their
  * entries in Node's order, including the loosely equal primitive keys.
  * Like the strict walk, it has no cycle memo. */
+
+/* A depth-first comparison borrows the values it descends through. A user
+ * getter the walk runs (a property read, the error class check) can drop the
+ * last reference to an ancestor the walk still holds, freeing it mid-walk;
+ * each visited pair is therefore retained for the whole visit, so the walk
+ * only ever reads storage its own frames own. */
+static bool scr_assert_dyn_deep_eq(const ScrDyn *a, const ScrDyn *b) {
+  if (a == NULL || b == NULL) return a == b;
+  ScrDyn *held_a = scr_dyn_retain((ScrDyn *)a);
+  ScrDyn *held_b = scr_dyn_retain((ScrDyn *)b);
+  bool same = scr_assert_dyn_deep_eq_body(a, b);
+  scr_dyn_release(held_a);
+  scr_dyn_release(held_b);
+  return same;
+}
 
 static bool scr_assert_loose_eq(const ScrDyn *a, const ScrDyn *b);
 
@@ -881,28 +1452,30 @@ static bool scr_assert_loose_counted(ScrDynProp ent) {
   return ent.enumerable && !(ent.key_len == 6 && memcmp(ent.key, "%error", 6) == 0);
 }
 
-/* Whether `a` has enumerable own property `eb` of `b` with a value `eq`
- * accepts (scr_assert_own_pair). */
-static bool scr_assert_own_entries(const ScrDyn *a, const ScrDyn *b, ScrDynProp eb,
-                                   bool (*eq)(const ScrDyn *, const ScrDyn *)) {
-  size_t i = scr_dyn_obj_index_of(a, eb.key, eb.key_len);
-  if (i == SIZE_MAX) return false;
-  ScrDynProp ea = scr_dyn_obj_prop_at(a, i);
-  return ea.enumerable && scr_assert_own_pair(a, ea, b, eb, eq);
-}
-
-/* keyCheck and objEquiv over two objects' enumerable own keys. */
+/* Node's keyCheck and objEquiv over two objects' enumerable own keys under
+ * the loose walk: the same snapshotted lists, count test, ordered live-read
+ * prefix and unordered own-descriptor remainder as the strict pass, with
+ * `scr_assert_loose_eq` as the comparison. */
 static bool scr_assert_loose_keys(const ScrDyn *a, const ScrDyn *b) {
-  size_t na = 0, nb = 0;
-  for (size_t i = 0; i < scr_dyn_obj_count(a); i++) na += scr_assert_loose_counted(scr_dyn_obj_prop_at(a, i));
-  for (size_t i = 0; i < scr_dyn_obj_count(b); i++) nb += scr_assert_loose_counted(scr_dyn_obj_prop_at(b, i));
-  if (na != nb) return false;
-  for (size_t i = 0; i < scr_dyn_obj_count(b); i++) {
-    ScrDynProp ent = scr_dyn_obj_prop_at(b, i);
-    if (!scr_assert_loose_counted(ent)) continue;
-    if (!scr_assert_own_entries(a, b, ent, scr_assert_loose_eq)) return false;
+  size_t count_a = scr_assert_obj_key_count(a, scr_assert_loose_counted);
+  size_t count_b = scr_assert_obj_key_count(b, scr_assert_loose_counted);
+  if (count_a != count_b) return false;
+  if (count_b == 0) return true;
+  ScrAssertKeyList keys_a, keys_b;
+  scr_assert_obj_key_list_snapshot(&keys_a, a, scr_assert_loose_counted);
+  scr_assert_obj_key_list_snapshot(&keys_b, b, scr_assert_loose_counted);
+  bool same = true;
+  size_t i = 0;
+  for (; same && i < keys_b.len && i < keys_a.len; i++) {
+    if (!scr_assert_key_same(&keys_a.items[i], &keys_b.items[i])) break;
+    same = scr_assert_ordered_key_pair(a, b, &keys_b.items[i], scr_assert_loose_eq);
   }
-  return true;
+  for (; same && i < keys_b.len; i++)
+    same = scr_assert_unordered_key_pair(a, b, &keys_b.items[i],
+                                         scr_assert_loose_counted, scr_assert_loose_eq);
+  scr_assert_key_list_release(&keys_a);
+  scr_assert_key_list_release(&keys_b);
+  return same;
 }
 
 /* An error property read through the prototype chain; undefined when
@@ -915,19 +1488,74 @@ static const ScrDyn *scr_assert_loose_error_prop(const ScrDyn *d, const char *ke
   return scr_dyn_undefined();
 }
 
+/* Node's `d[key]` for the error arm: the prototype chain's first entry for
+ * the key, running an accessor's getter with `d` as the receiver (V8 reads
+ * the property, so a getter's value is compared and a getter's throw is
+ * the exception the assertion propagates). +1, or NULL with the getter's
+ * exception pending. */
+static ScrDyn *scr_assert_error_prop(const ScrDyn *d, const char *key, size_t len) {
+  for (const ScrDyn *o = d; o && o->kind == SCR_DYN_OBJ; o = o->prototype) {
+    size_t i = scr_dyn_obj_index_of(o, key, len);
+    if (i == SIZE_MAX) continue;
+    ScrDynProp ent = scr_dyn_obj_prop_at(o, i);
+    if (!ent.accessor) return scr_dyn_retain(ent.value);
+    if (!ent.getter) return scr_dyn_retain(scr_dyn_undefined());
+    /* The getter is retained for the call: a configurable accessor's getter
+     * can delete its own property while it runs, releasing the only
+     * reference to the function box being executed. */
+    ScrDyn *getter = scr_dyn_retain(ent.getter);
+    scr_dyn_this_push_dyn(d);
+    ScrDyn *value = scr_dyn_call(getter, NULL, 0, key);
+    scr_dyn_this_pop();
+    scr_dyn_release(getter);
+    return value;
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+/* Whether the property exists as an own property of `d` (Node's
+ * hasOwn(d, key): an accessor counts, whatever its enumerability). */
+static bool scr_assert_has_own(const ScrDyn *d, const char *key, size_t len) {
+  return scr_dyn_obj_index_of(d, key, len) != SIZE_MAX;
+}
+
 /* isError's arm: message, name, cause and errors compare unless the
  * expected side has them as enumerable own keys, and an own cause must
- * be own on both sides. */
+ * be own on both sides. The reads are property reads (getters run, their
+ * throws propagate). */
 static bool scr_assert_loose_error(const ScrDyn *a, const ScrDyn *b) {
   static const char *const props[] = {"message", "name", "cause", "errors"};
   for (size_t i = 0; i < 4; i++) {
     size_t len = strlen(props[i]);
     if (scr_assert_loose_entry(b, props[i], len)) continue;
-    if (!scr_assert_loose_eq(scr_assert_loose_error_prop(a, props[i], len),
-                             scr_assert_loose_error_prop(b, props[i], len)))
-      return false;
+    ScrDyn *va = scr_assert_error_prop(a, props[i], len);
+    ScrDyn *vb = va != NULL ? scr_assert_error_prop(b, props[i], len) : NULL;
+    bool same = va != NULL && vb != NULL && scr_assert_loose_eq(va, vb);
+    scr_dyn_release(va);
+    scr_dyn_release(vb);
+    if (!same || scr_exc_pending()) return false;
   }
-  if ((scr_dyn_obj_get(a, "cause", 5) != NULL) != (scr_dyn_obj_get(b, "cause", 5) != NULL)) return false;
+  if (scr_assert_has_own(a, "cause", 5) != scr_assert_has_own(b, "cause", 5)) return false;
+  return true;
+}
+
+/* Node's error arm under the strict walk (comparisons.js): name, message,
+ * cause and `errors` are compared whatever their enumerability, and the
+ * stack never is. A property that is an own ENUMERABLE member of the
+ * expected side is left to the caller's own-property walk. */
+static bool scr_assert_dyn_error(const ScrDyn *a, const ScrDyn *b) {
+  static const char *const props[] = {"message", "name", "cause", "errors"};
+  for (size_t i = 0; i < 4; i++) {
+    size_t len = strlen(props[i]);
+    if (scr_assert_loose_entry(b, props[i], len)) continue;
+    ScrDyn *va = scr_assert_error_prop(a, props[i], len);
+    ScrDyn *vb = va != NULL ? scr_assert_error_prop(b, props[i], len) : NULL;
+    bool same = va != NULL && vb != NULL && scr_assert_dyn_deep_eq(va, vb);
+    scr_dyn_release(va);
+    scr_dyn_release(vb);
+    if (!same || scr_exc_pending()) return false;
+  }
+  if (scr_assert_has_own(a, "cause", 5) != scr_assert_has_own(b, "cause", 5)) return false;
   return true;
 }
 
@@ -1270,29 +1898,42 @@ static bool scr_assert_loose_handle(const ScrDyn *a, const ScrDyn *b) {
 }
 
 static bool scr_assert_loose_array(const ScrDyn *a, const ScrDyn *b) {
-  if (a->v.arr.len != b->v.arr.len) return false;
-  const ScrDyn *pa = a->v.arr.properties, *pb = b->v.arr.properties;
-  if (pa || pb) {
-    if (!pa || !pb) {
-      const ScrDyn *table = pa ? pa : pb;
-      for (size_t i = 0; i < scr_dyn_obj_count(table); i++)
-        if (scr_assert_loose_counted(scr_dyn_obj_prop_at(table, i))) return false;
-    } else if (!scr_assert_loose_keys(pa, pb)) {
-      return false;
-    }
-  }
-  for (size_t i = 0; i < a->v.arr.len; i++) {
-    const ScrDyn *x = a->v.arr.items[i], *y = b->v.arr.items[i];
-    if (y->kind == SCR_DYN_UNDEF) {
-      if (x->kind != SCR_DYN_UNDEF && x->kind != SCR_DYN_NULL) return false;
-    } else if ((x->kind == SCR_DYN_UNDEF || !scr_assert_loose_eq(x, y)) && y->kind != SCR_DYN_NULL) {
-      return false;
-    }
+  /* The loose walk is Node's objEquiv over the same key order as the strict
+   * one: the expected side's named keys first, then the elements over the
+   * actual side's live length, with a lost expected index handing the rest
+   * to the sparse arm. */
+  if (scr_assert_arr_len(a) != scr_assert_arr_len(b)) return false;
+  ScrDyn *held_pa = a->v.arr.properties ? scr_dyn_retain(a->v.arr.properties) : NULL;
+  ScrDyn *held_pb = b->v.arr.properties ? scr_dyn_retain(b->v.arr.properties) : NULL;
+  bool named = scr_assert_array_named_keys(held_pa, held_pb, scr_assert_loose_eq);
+  scr_dyn_release(held_pa);
+  scr_dyn_release(held_pb);
+  if (!named) return false;
+  for (size_t i = 0; i < scr_assert_arr_len(a); i++) {
+    if (!scr_assert_arr_has(b, i)) return scr_assert_sparse_array_equiv(a, b, scr_assert_loose_eq, i);
+    ScrDyn *y = scr_assert_arr_at(b, i);
+    ScrDyn *x = y != NULL ? scr_assert_arr_at(a, i) : NULL;
+    bool same = x != NULL && y != NULL &&
+                scr_assert_array_element_loose(x, y, scr_assert_arr_has(a, i));
+    scr_dyn_release(x);
+    scr_dyn_release(y);
+    if (!same) return false;
   }
   return true;
 }
 
+static bool scr_assert_loose_eq_body(const ScrDyn *a, const ScrDyn *b);
 static bool scr_assert_loose_eq(const ScrDyn *a, const ScrDyn *b) {
+  if (a == NULL || b == NULL) return a == b;
+  ScrDyn *held_a = scr_dyn_retain((ScrDyn *)a);
+  ScrDyn *held_b = scr_dyn_retain((ScrDyn *)b);
+  bool same = scr_assert_loose_eq_body(a, b);
+  scr_dyn_release(held_a);
+  scr_dyn_release(held_b);
+  return same;
+}
+
+static bool scr_assert_loose_eq_body(const ScrDyn *a, const ScrDyn *b) {
   if (a == b) return true;
   if (a->kind == SCR_DYN_PROXY || b->kind == SCR_DYN_PROXY) {
     scr_dyn_proxy_unsupported("deep equality");
@@ -1416,6 +2057,7 @@ static int scr_assert_cf_entry_cmp(const void *pa, const void *pb) {
 /* Renders `d` at `indent` (the column its CONTINUATION lines start at);
  * the first line is appended in place. */
 static void scr_assert_cf_value(ScrAssertBuf *b, const ScrDyn *d, size_t indent, size_t depth);
+static void scr_assert_cf_value_body(ScrAssertBuf *b, const ScrDyn *d, size_t indent, size_t depth);
 
 /* A property's value in the comparison message. The message inspects with
  * `getters: true`, so an accessor shows what its getter answers, as
@@ -1425,7 +2067,11 @@ static void scr_assert_cf_value(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
 static void scr_assert_cf_entry(ScrAssertBuf *b, const ScrDyn *owner, ScrDynProp ent, size_t indent,
                                 size_t depth) {
   if (!ent.accessor) {
+    /* The render runs getters in nested values, and one of them can drop the
+     * last reference this entry's value has. Hold the value for the render. */
+    ScrDyn *held = scr_dyn_retain((ScrDyn *)ent.value);
     scr_assert_cf_value(b, ent.value, indent, depth);
+    scr_dyn_release(held);
     return;
   }
   if (!ent.getter) {
@@ -1467,9 +2113,12 @@ static void scr_assert_cf_entry(ScrAssertBuf *b, const ScrDyn *owner, ScrDynProp
 }
 
 /* A plain or class-instance object: `Cls {`, the null-prototype prefix,
- * or `{`, then its entries. */
+ * or `{`, then its entries. The renderer holds the object for its whole
+ * run: a getter it invokes can drop the last reference the program had, and
+ * the loop that follows still reads the object's property table. */
 static void scr_assert_cf_object(ScrAssertBuf *b, const ScrDyn *d, size_t indent, size_t depth,
                                  const char *cls) {
+  ScrDyn *held = scr_dyn_retain((ScrDyn *)d);
   /* The message shows the enumerable own properties, the ones the
    * comparison reads. */
   size_t shown = 0;
@@ -1478,9 +2127,11 @@ static void scr_assert_cf_object(ScrAssertBuf *b, const ScrDyn *d, size_t indent
     if (cls) {
       ab_cstr(b, cls);
       ab_cstr(b, " {}");
+      scr_dyn_release(held);
       return;
     }
     ab_cstr(b, d->null_proto ? "[Object: null prototype] {}" : "{}");
+    scr_dyn_release(held);
     return;
   }
   if (depth == 0) {
@@ -1488,9 +2139,11 @@ static void scr_assert_cf_object(ScrAssertBuf *b, const ScrDyn *d, size_t indent
       ab_cstr(b, "[");
       ab_cstr(b, cls);
       ab_cstr(b, "]");
+      scr_dyn_release(held);
       return;
     }
     ab_cstr(b, d->null_proto ? "[Object: null prototype]" : "[Object]");
+    scr_dyn_release(held);
     return;
   }
   if (cls) {
@@ -1524,6 +2177,7 @@ static void scr_assert_cf_object(ScrAssertBuf *b, const ScrDyn *d, size_t indent
   ab_char(b, '\n');
   scr_assert_cf_pad(b, indent);
   ab_char(b, '}');
+  scr_dyn_release(held);
 }
 
 static const char *scr_assert_cf_bytes_class(ScrBytesElem elem) {
@@ -1554,10 +2208,24 @@ static bool scr_assert_cf_error_extra(ScrDynProp ent) {
            (ent.key_len == 5 && memcmp(ent.key, "stack", 5) == 0));
 }
 
+/* The error property Node's formatError prints whatever its enumerability:
+ * an own `cause`. A non-enumerable one renders as the bracketed meta key,
+ * `[cause]: value` (an assigned enumerable one as an ordinary
+ * `cause: value`). An AggregateError's own `errors` is NOT printed: the
+ * assert diff inspects with showHidden off, which hides it. */
+static bool scr_assert_cf_error_meta(ScrDynProp ent) {
+  return ent.key_len == 5 && memcmp(ent.key, "cause", 5) == 0;
+}
+
+static bool scr_assert_cf_error_shown(ScrDynProp ent) {
+  return scr_assert_cf_error_extra(ent) || scr_assert_cf_error_meta(ent);
+}
+
 /* An encoded Error: Node's stackless `[Name: message]` (assertion_error.js
  * drops the stacks when both sides are errors), then any other
  * enumerable own properties in a `{ ... }` block. */
 static void scr_assert_cf_error(ScrAssertBuf *b, const ScrDyn *d, size_t indent, size_t depth) {
+  ScrDyn *held = scr_dyn_retain((ScrDyn *)d);
   const ScrDyn *name = scr_assert_loose_error_prop(d, "name", 4);
   const ScrDyn *message = scr_assert_loose_error_prop(d, "message", 7);
   ab_char(b, '[');
@@ -1571,19 +2239,40 @@ static void scr_assert_cf_error(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
   size_t extra = 0;
   for (size_t i = 0; i < scr_dyn_obj_count(d); i++) {
     ScrDynProp ent = scr_dyn_obj_prop_at(d, i);
-    if (scr_assert_cf_error_extra(ent)) extra++;
+    if (scr_assert_cf_error_shown(ent)) extra++;
   }
-  if (extra == 0) return;
-  if (depth == 0) return;
+  if (extra == 0) {
+    scr_dyn_release(held);
+    return;
+  }
+  if (depth == 0) {
+    scr_dyn_release(held);
+    return;
+  }
   ScrCfEntries ents = {0};
   size_t n = 0;
   for (size_t i = 0; i < scr_dyn_obj_count(d); i++) {
     ScrDynProp ent = scr_dyn_obj_prop_at(d, i);
-    if (!scr_assert_cf_error_extra(ent)) continue;
+    if (!scr_assert_cf_error_shown(ent)) continue;
     ScrAssertBuf eb = {0};
-    scr_assert_cf_key(&eb, ent.key, ent.key_len);
+    const bool meta = !ent.enumerable && scr_assert_cf_error_meta(ent);
+    if (meta) {
+      ab_char(&eb, '[');
+      ab_bytes(&eb, ent.key, ent.key_len);
+      ab_char(&eb, ']');
+    } else {
+      scr_assert_cf_key(&eb, ent.key, ent.key_len);
+    }
     ab_cstr(&eb, ": ");
-    scr_assert_cf_entry(&eb, d, ent, indent + 2, depth - 1);
+    if (meta && ent.accessor) {
+      /* Node's formatError reads err.cause and inspects the value, so an
+       * accessor shows what its getter answers, not a [Getter] marker. */
+      ScrDyn *value = scr_assert_error_prop(d, ent.key, ent.key_len);
+      if (value != NULL) scr_assert_cf_value(&eb, value, indent + 2, depth - 1);
+      scr_dyn_release(value);
+    } else {
+      scr_assert_cf_entry(&eb, d, ent, indent + 2, depth - 1);
+    }
     scr_assert_cf_entries_push(&ents, eb.data ? eb.data : scr_assert_cf_entry_copy("", 0), eb.len);
     n++;
   }
@@ -1600,6 +2289,7 @@ static void scr_assert_cf_error(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
   ab_char(b, '\n');
   scr_assert_cf_pad(b, indent);
   ab_char(b, '}');
+  scr_dyn_release(held);
 }
 
 /* A Set or Map handle: `Set(n) {` / `Map(n) {` with one entry per line
@@ -1652,8 +2342,25 @@ static void scr_assert_cf_collection(ScrAssertBuf *b, const ScrDyn *d, size_t in
   scr_assert_loose_list_free(&values);
 }
 
-static void scr_assert_cf_value(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
-                                size_t depth) {
+/* Rendering a value runs program getters (the message inspects with
+ * getters: true), and a getter can truncate the array or delete the property
+ * that holds the very value being rendered. The failure frame that started
+ * the render owns the two operands (ScrAssertFrame), so a nested assertion
+ * cannot free them; this hold covers the values reached THROUGH them, whose
+ * owning entry the getter may drop, and containers inside the body re-read
+ * their members per step. */
+static void scr_assert_cf_value(ScrAssertBuf *b, const ScrDyn *d, size_t indent, size_t depth) {
+  if (d == NULL) {
+    ab_cstr(b, "undefined");
+    return;
+  }
+  ScrDyn *held = scr_dyn_retain((ScrDyn *)d);
+  scr_assert_cf_value_body(b, d, indent, depth);
+  scr_dyn_release(held);
+}
+
+static void scr_assert_cf_value_body(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
+                                     size_t depth) {
   switch (d->kind) {
     case SCR_DYN_UNDEF:
       ab_cstr(b, "undefined");
@@ -1783,13 +2490,21 @@ static void scr_assert_cf_value(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
         ab_cstr(b, "[Array]");
         return;
       }
+      /* A getter in an element can rewrite the array. Node reads the element
+       * just before printing it, so an element a getter replaced later in the
+       * same render prints its new value; hold the element for its own render
+       * only, and re-read the length each turn. */
+      ScrDyn *held = scr_dyn_retain((ScrDyn *)d);
       ab_char(b, '[');
       for (size_t i = 0; i < d->v.arr.len; i++) {
+        ScrDyn *item = scr_dyn_retain(d->v.arr.items[i]);
         ab_char(b, '\n');
         scr_assert_cf_pad(b, indent + 2);
-        scr_assert_cf_value(b, d->v.arr.items[i], indent + 2, depth - 1);
+        scr_assert_cf_value(b, item, indent + 2, depth - 1);
+        scr_dyn_release(item);
         if (i + 1 < d->v.arr.len) ab_char(b, ',');
       }
+      scr_dyn_release(held);
       ab_char(b, '\n');
       scr_assert_cf_pad(b, indent);
       ab_char(b, ']');
@@ -1807,9 +2522,12 @@ static void scr_assert_cf_value(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
       scr_dyn_release(materialized);
       return;
     }
-    case SCR_DYN_PROXY:
-      scr_assert_cf_value(b, d->v.proxy.target, indent, depth);
+    case SCR_DYN_PROXY: {
+      ScrDyn *target = scr_dyn_retain(d->v.proxy.target);
+      scr_assert_cf_value(b, target, indent, depth);
+      scr_dyn_release(target);
       return;
+    }
     case SCR_DYN_OBJ: {
       if (scr_dyn_obj_get(d, "%error", 6) != NULL) {
         scr_assert_cf_error(b, d, indent, depth);
@@ -2173,9 +2891,9 @@ static ScrStr *scr_assert_dyn_diff_message(ScrDyn *a, ScrDyn *b, bool deep, cons
 }
 
 static void scr_assert_dyn_eq_fail(ScrDyn *a, ScrDyn *b, bool deep,
-                                   ScrStr *msg, bool has_msg) {
-  scr_assert_fail(scr_assert_dyn_eq_message(a, b, deep, msg, has_msg, scr_assert_diff_full()),
-                  !(has_msg && msg->len > 0));
+                                   ScrStr *msg, bool has_msg, ScrAssertFrame *frame) {
+  scr_assert_fail_frame(scr_assert_dyn_eq_message(a, b, deep, msg, has_msg, scr_assert_diff_full()),
+                        !(has_msg && msg->len > 0), true, frame);
 }
 
 static ScrStr *scr_assert_dyn_eq_message(ScrDyn *a, ScrDyn *b, bool deep,
@@ -2192,14 +2910,22 @@ static ScrStr *scr_assert_dyn_eq_message(ScrDyn *a, ScrDyn *b, bool deep,
 
 static bool scr_assert_partial_eq(const ScrDyn *a, const ScrDyn *b);
 
-/* objEquiv over the expected side's enumerable own keys. */
+/* objEquiv in kPartial mode over the expected side's enumerable own keys,
+ * snapshotted before any getter runs. kPartial takes no actual-side key list,
+ * so there is no ordered prefix and no count test: every expected key is an
+ * unordered match against an own enumerable actual property, with a live
+ * expected-side read. A getter that deletes a later expected key therefore
+ * cannot end the walk before that key is compared, and the deleted key reads
+ * as the expected object answers it now. */
 static bool scr_assert_partial_keys(const ScrDyn *a, const ScrDyn *b) {
-  for (size_t i = 0; i < scr_dyn_obj_count(b); i++) {
-    ScrDynProp ent = scr_dyn_obj_prop_at(b, i);
-    if (!scr_assert_loose_counted(ent)) continue;
-    if (!scr_assert_own_entries(a, b, ent, scr_assert_partial_eq)) return false;
-  }
-  return true;
+  ScrAssertKeyList keys_b;
+  scr_assert_obj_key_list_snapshot(&keys_b, b, scr_assert_loose_counted);
+  bool same = true;
+  for (size_t i = 0; same && i < keys_b.len; i++)
+    same = scr_assert_unordered_key_pair(a, b, &keys_b.items[i],
+                                         scr_assert_loose_counted, scr_assert_partial_eq);
+  scr_assert_key_list_release(&keys_b);
+  return same;
 }
 
 /* isError's arm: message, name, cause and errors compare unless the
@@ -2240,24 +2966,104 @@ static bool scr_assert_partial_bytes(const ScrBytes *x, const ScrBytes *y) {
   return true;
 }
 
-/* partialArrayEquiv over dense arrays: b's elements in order within a's. */
-static bool scr_assert_partial_array(const ScrDyn *a, const ScrDyn *b) {
-  size_t la = a->v.arr.len, lb = b->v.arr.len;
-  if (la < lb) return false;
-  const ScrDyn *pb = b->v.arr.properties;
-  if (pb) {
-    const ScrDyn *pa = a->v.arr.properties;
-    for (size_t i = 0; i < scr_dyn_obj_count(pb); i++) {
-      ScrDynProp ent = scr_dyn_obj_prop_at(pb, i);
-      if (!scr_assert_loose_counted(ent)) continue;
-      if (!pa || !scr_assert_own_entries(pa, pb, ent, scr_assert_partial_eq)) return false;
+/* Node's keyCheck/objEquiv unordered pass over an array pair in kPartial
+ * mode: the expected side's own enumerable named keys are snapshotted before
+ * any getter runs, and each must be an own enumerable property of the actual
+ * side whose live-expected value the partial walk accepts. kPartial has no
+ * key-count test, so the two sides' named key sets need not match. */
+static bool scr_assert_partial_array_named(const ScrDyn *pa, const ScrDyn *pb) {
+  ScrAssertKeyList keys_b;
+  scr_assert_obj_key_list_snapshot(&keys_b, pb, scr_assert_named_key_counted);
+  bool same = true;
+  for (size_t i = 0; same && i < keys_b.len; i++)
+    same = scr_assert_unordered_key_pair(pa, pb, &keys_b.items[i],
+                                         scr_assert_named_key_counted, scr_assert_partial_eq);
+  scr_assert_key_list_release(&keys_b);
+  return same;
+}
+
+/* Node's partialSparseArrayEquiv: the ordered-subsequence budget over the two
+ * Object.keys lists, from `start_a` in the actual list and `start_b` in the
+ * expected one, which a hole ends the dense walk with. Node snapshots both
+ * lists before the first comparison, so the k-th remaining expected key is
+ * matched against remaining actual keys by VALUE — not by key text — and a
+ * getter a comparison runs can change what a key holds but not which keys the
+ * walk reads; a key it deleted still reads live as the array answers it now.
+ * Both values are held for their comparison. */
+static bool scr_assert_partial_sparse_array_equiv(const ScrDyn *a, const ScrDyn *b, size_t start_a,
+                                                  size_t start_b) {
+  ScrAssertKeyList keys_a, keys_b;
+  scr_assert_key_list_snapshot(&keys_a, a);
+  scr_assert_key_list_snapshot(&keys_b, b);
+  bool same = start_a <= keys_a.len && start_b <= keys_b.len;
+  size_t len_b = same ? keys_b.len - start_b : 0;
+  if (same && keys_a.len - start_a < len_b) same = false;
+  size_t a_pos = start_a;
+  for (size_t i = 0; same && i < len_b; i++) {
+    for (;;) {
+      ScrDyn *x = scr_assert_arr_key_read(a, &keys_a.items[a_pos]);
+      if (x == NULL) {
+        same = false;
+        break;
+      }
+      ScrDyn *y = scr_assert_arr_key_read(b, &keys_b.items[start_b + i]);
+      if (y == NULL) {
+        scr_dyn_release(x);
+        same = false;
+        break;
+      }
+      bool match = scr_assert_partial_eq(x, y);
+      scr_dyn_release(x);
+      scr_dyn_release(y);
+      /* A read that threw, or a comparison that left its exception pending,
+       * ends the walk: the assertion answers with that exception, as Node's
+       * propagates it out of the comparison. */
+      if (scr_exc_pending()) {
+        same = false;
+        break;
+      }
+      if (match) break;
+      a_pos++;
+      if (a_pos > keys_a.len - len_b + i) {
+        same = false;
+        break;
+      }
     }
+    a_pos++;
   }
+  scr_assert_key_list_release(&keys_a);
+  scr_assert_key_list_release(&keys_b);
+  return same;
+}
+
+/* partialArrayEquiv over the live arrays: b's elements in order within a's,
+ * the expected side's named keys first (keyCheck → objEquiv), and both walks
+ * following the lengths as they are at each step — a getter an element
+ * comparison runs can empty the expected array during a successful step, and
+ * Node's loop then ends with the comparison holding. */
+static bool scr_assert_partial_array(const ScrDyn *a, const ScrDyn *b) {
+  if (scr_assert_arr_len(a) < scr_assert_arr_len(b)) return false;
+  ScrDyn *held_pa = a->v.arr.properties ? scr_dyn_retain(a->v.arr.properties) : NULL;
+  ScrDyn *held_pb = b->v.arr.properties ? scr_dyn_retain(b->v.arr.properties) : NULL;
+  bool named = scr_assert_partial_array_named(held_pa, held_pb);
+  scr_dyn_release(held_pa);
+  scr_dyn_release(held_pb);
+  if (!named) return false;
   size_t pos = 0;
-  for (size_t i = 0; i < lb; i++) {
-    while (!scr_assert_partial_eq(a->v.arr.items[pos], b->v.arr.items[i])) {
+  for (size_t i = 0; i < scr_assert_arr_len(b); i++) {
+    if (!scr_assert_arr_has(b, i)) return scr_assert_partial_sparse_array_equiv(a, b, pos, i);
+    for (;;) {
+      if (!scr_assert_arr_has(a, pos)) return scr_assert_partial_sparse_array_equiv(a, b, pos, i);
+      ScrDyn *x = scr_assert_arr_at(a, pos);
+      ScrDyn *y = scr_assert_arr_at(b, i);
+      bool same = x != NULL && y != NULL && scr_assert_partial_eq(x, y);
+      scr_dyn_release(x);
+      scr_dyn_release(y);
+      if (same) break;
       pos++;
-      if (pos > la - lb + i) return false;
+      ptrdiff_t limit =
+          (ptrdiff_t)scr_assert_arr_len(a) - (ptrdiff_t)scr_assert_arr_len(b) + (ptrdiff_t)i;
+      if ((ptrdiff_t)pos > limit) return false;
     }
     pos++;
   }
@@ -2460,7 +3266,7 @@ static bool scr_assert_partial_handle(const ScrDyn *a, const ScrDyn *b) {
   }
 }
 
-static bool scr_assert_partial_eq(const ScrDyn *a, const ScrDyn *b) {
+static bool scr_assert_partial_eq_body(const ScrDyn *a, const ScrDyn *b) {
   if (a == b) return true;
   if (a->kind == SCR_DYN_PROXY || b->kind == SCR_DYN_PROXY) {
     scr_dyn_proxy_unsupported("deep equality");
@@ -2495,6 +3301,20 @@ static bool scr_assert_partial_eq(const ScrDyn *a, const ScrDyn *b) {
   }
 }
 
+/* A partial comparison runs user getters too (an accessor's read, the error
+ * arm's cause read), and one can drop the last reference to either operand
+ * while the body still reads it. Retain both for the visit, as the strict
+ * and loose walks do. */
+static bool scr_assert_partial_eq(const ScrDyn *a, const ScrDyn *b) {
+  if (a == NULL || b == NULL) return a == b;
+  ScrDyn *held_a = scr_dyn_retain((ScrDyn *)a);
+  ScrDyn *held_b = scr_dyn_retain((ScrDyn *)b);
+  bool same = scr_assert_partial_eq_body(a, b);
+  scr_dyn_release(held_a);
+  scr_dyn_release(held_b);
+  return same;
+}
+
 /* The typed path's fallback for subtrees it does not cover. */
 bool scr_assert_partial_eq_dyn(const ScrDyn *a, const ScrDyn *b) {
   return scr_assert_partial_eq(a, b);
@@ -2506,11 +3326,13 @@ bool scr_assert_partial_eq_dyn(const ScrDyn *a, const ScrDyn *b) {
 void scr_assert_partial_deep_result(bool equal, bool negated, ScrStr *msg, bool has_msg) {
   (void)negated;
   if (equal) return;
+  ScrAssertFrame frame;
+  scr_assert_frame_take(&frame);
   ScrDyn *undef = scr_dyn_undefined();
-  scr_assert_fail(scr_assert_dyn_diff_message(g_record_actual ? g_record_actual : undef,
-                                              g_record_expected ? g_record_expected : undef, true,
-                                              scr_assert_partial_header, msg, has_msg, false),
-                  !(has_msg && msg->len > 0));
+  scr_assert_fail_frame(scr_assert_dyn_diff_message(frame.actual ? frame.actual : undef,
+                                                    frame.expected ? frame.expected : undef, true,
+                                                    scr_assert_partial_header, msg, has_msg, false),
+                        !(has_msg && msg->len > 0), true, &frame);
 }
 
 /* partialDeepStrictEqual where the operands are checked-dynamic values.
@@ -2520,10 +3342,12 @@ void scr_assert_partial_deep_dyn(ScrDyn *a, ScrDyn *b, ScrStr *msg, bool has_msg
   bool same = scr_assert_partial_eq(a, b);
   if (scr_exc_pending() || same) return;
   scr_assert_record(scr_dyn_retain(a), scr_dyn_retain(b), "partialDeepStrictEqual");
-  scr_assert_fail(
-      scr_assert_dyn_diff_message(a, b, true, scr_assert_partial_header, msg, has_msg,
-                                              scr_assert_diff_full()),
-                  !(has_msg && msg->len > 0));
+  /* The frame owns the operands the message renders. */
+  ScrAssertFrame frame;
+  scr_assert_frame_take(&frame);
+  scr_assert_fail_frame(scr_assert_dyn_diff_message(a, b, true, scr_assert_partial_header, msg, has_msg,
+                                                    scr_assert_diff_full()),
+                        !(has_msg && msg->len > 0), true, &frame);
 }
 
 /* The failing NOT-equal operators over dyn operands (values compared
@@ -2565,12 +3389,13 @@ static ScrStr *scr_assert_dyn_neq_message(ScrDyn *a, bool deep, bool full) {
   return ab_take(&out);
 }
 
-static void scr_assert_dyn_neq_fail(ScrDyn *a, bool deep, ScrStr *msg, bool has_msg) {
+static void scr_assert_dyn_neq_fail(ScrDyn *a, bool deep, ScrStr *msg, bool has_msg,
+                                    ScrAssertFrame *frame) {
   if (has_msg) {
-    scr_assert_fail_custom(msg);
+    scr_assert_fail_frame(scr_str_retain(msg), msg->len == 0, true, frame);
     return;
   }
-  scr_assert_fail(scr_assert_dyn_neq_message(a, deep, scr_assert_diff_full()), true);
+  scr_assert_fail_frame(scr_assert_dyn_neq_message(a, deep, scr_assert_diff_full()), true, true, frame);
 }
 
 /* strictEqual / notStrictEqual / deepStrictEqual / notDeepStrictEqual
@@ -2583,10 +3408,14 @@ void scr_assert_eq_dyn(ScrDyn *a, ScrDyn *b, bool negated, bool deep,
   if (scr_exc_pending()) return;
   if ((negated && !same) || (!negated && same)) return;
   scr_assert_record(scr_dyn_retain(a), scr_dyn_retain(b), scr_assert_eq_operator(negated, deep));
+  /* The message renders the recorded operands, and rendering runs getters:
+   * the frame owns those references for the whole render. */
+  ScrAssertFrame frame;
+  scr_assert_frame_take(&frame);
   if (negated) {
-    scr_assert_dyn_neq_fail(a, deep, msg, has_msg);
+    scr_assert_dyn_neq_fail(a, deep, msg, has_msg, &frame);
   } else {
-    scr_assert_dyn_eq_fail(a, b, deep, msg, has_msg);
+    scr_assert_dyn_eq_fail(a, b, deep, msg, has_msg, &frame);
   }
 }
 
@@ -2596,15 +3425,16 @@ static ScrStr *scr_assert_generic_message(const ScrDyn *actual, const ScrDyn *ex
 /* deepEqual / notDeepEqual's failure: a custom message stands alone
  * (generatedMessage is !message, so an empty one counts as generated);
  * the generated one is Node's loose banner over the recorded values. */
-static void scr_assert_loose_fail(ScrDyn *a, ScrDyn *b, bool negated, ScrStr *msg, bool has_msg) {
+static void scr_assert_loose_fail(ScrDyn *a, ScrDyn *b, bool negated, ScrStr *msg, bool has_msg,
+                                  ScrAssertFrame *frame) {
   if (has_msg) {
-    scr_assert_fail_custom(msg);
+    scr_assert_fail_frame(scr_str_retain(msg), msg->len == 0, true, frame);
     return;
   }
   ScrDyn *op = scr_assert_dyn_text(negated ? "notDeepEqual" : "deepEqual");
   ScrStr *message = scr_assert_generic_message(a, b, op, scr_assert_diff_full());
   scr_dyn_release(op);
-  scr_assert_fail(message, true);
+  scr_assert_fail_frame(message, true, true, frame);
 }
 
 /* deepEqual / notDeepEqual where an operand is a checked-dynamic value
@@ -2614,7 +3444,11 @@ void scr_assert_loose_deep_dyn(ScrDyn *a, ScrDyn *b, bool negated, ScrStr *msg, 
   if (scr_exc_pending()) return;
   if (negated ? !same : same) return;
   scr_assert_record(scr_dyn_retain(a), scr_dyn_retain(b), negated ? "notDeepEqual" : "deepEqual");
-  scr_assert_loose_fail(a, b, negated, msg, has_msg);
+  /* The message renders the recorded operands, and rendering runs getters:
+   * the frame owns those references for the whole render. */
+  ScrAssertFrame frame;
+  scr_assert_frame_take(&frame);
+  scr_assert_loose_fail(a, b, negated, msg, has_msg, &frame);
 }
 
 /* deepEqual / notDeepEqual over statically typed values: the compiled
@@ -2622,9 +3456,13 @@ void scr_assert_loose_deep_dyn(ScrDyn *a, ScrDyn *b, bool negated, ScrStr *msg, 
  * expected. */
 void scr_assert_loose_deep_result(bool equal, bool negated, ScrStr *msg, bool has_msg) {
   if (negated ? !equal : equal) return;
+  /* The record is often the operands' only owner, so the frame takes it
+   * before the message renders them. */
+  ScrAssertFrame frame;
+  scr_assert_frame_take(&frame);
   ScrDyn *undef = scr_dyn_undefined();
-  scr_assert_loose_fail(g_record_actual ? g_record_actual : undef,
-                        g_record_expected ? g_record_expected : undef, negated, msg, has_msg);
+  scr_assert_loose_fail(frame.actual ? frame.actual : undef, frame.expected ? frame.expected : undef,
+                        negated, msg, has_msg, &frame);
 }
 
 /* actual[key], read through the prototype chain (+1), or NULL with an
@@ -3280,20 +4118,133 @@ void scr_assert_iferror_bool(bool v) {
  * caughtToDyn encoding) throw with the error's message (its name when
  * the message is empty, Node's rule), everything else throws with the
  * value's inspection. */
+/* Node's `err.constructor.name` for ifError's empty message. A class
+ * instance answers its class; a runtime error answers its constructor
+ * token's name; the runtime's own Object.prototype is a method table with
+ * no data `constructor`, so a plain body whose prototype is not null
+ * answers the builtin class Node would (Object, Array). +1, or NULL when
+ * there is no name (a null-prototype body, a nameless constructor) or a
+ * getter threw. */
+static ScrDyn *scr_assert_constructor_name(const ScrDyn *v) {
+  if (v->kind == SCR_DYN_TYPED_REF) {
+    const ScrStr *cls = scr_dyn_typed_ref_class_name(v);
+    if (cls != NULL && cls->len > 0) return scr_dyn_new_str(scr_str_retain((ScrStr *)cls));
+  }
+  ScrDyn *ctor = scr_dyn_obj_read((ScrDyn *)v, "constructor", 11);
+  if (scr_exc_pending()) {
+    scr_dyn_release(ctor);
+    return NULL;
+  }
+  if (ctor != NULL && ctor->kind == SCR_DYN_FUNC) {
+    ScrDyn *name = scr_dyn_fn_get(ctor, "name", 4);
+    scr_dyn_release(ctor);
+    if (name != NULL) return name;
+  } else {
+    if (ctor != NULL && ctor->kind != SCR_DYN_UNDEF && ctor->kind != SCR_DYN_NULL) {
+      /* A data constructor that is not a function: Node reads `.name` off
+       * it, which is undefined for a plain value. */
+      scr_dyn_release(ctor);
+      return NULL;
+    }
+    scr_dyn_release(ctor);
+    /* The runtime's own Object.prototype carries no data constructor, so a
+     * body whose prototype is not null answers the builtin class Node
+     * would (Object, Array). */
+    const char *builtin =
+        v->kind == SCR_DYN_ARR ? "Array" : v->kind == SCR_DYN_OBJ ? "Object" : NULL;
+    if (builtin == NULL) return NULL;
+    ScrDyn *proto = scr_dyn_get_prototype((ScrDyn *)v);
+    const bool no_proto = proto == NULL || proto->kind == SCR_DYN_NULL;
+    scr_dyn_release(proto);
+    if (no_proto) return NULL;
+    ScrStr *text = scr_str_new(builtin, strlen(builtin));
+    ScrDyn *name = scr_dyn_new_str(text);
+    scr_str_release(text);
+    return name;
+  }
+  return NULL;
+}
+
+
+/* assert.js's ifError: for an object whose `message` reads as a string the
+ * message is that string — the constructor's name when the string is empty
+ * — and every other value renders with util.inspect's defaults (compact,
+ * depth 2). An error is not special-cased: a plain object with a message
+ * answers the same way. The reads are property reads (prototype chain and
+ * getters); a getter's throw is the exception the assertion propagates. */
 void scr_assert_iferror_dyn(const ScrDyn *v) {
   if (v->kind == SCR_DYN_UNDEF || v->kind == SCR_DYN_NULL) return;
-  if (v->kind == SCR_DYN_OBJ && scr_dyn_obj_get(v, "%error", 6) != NULL) {
-    const ScrDyn *msg = scr_dyn_obj_get(v, "message", 7);
-    const ScrDyn *name = scr_dyn_obj_get(v, "name", 4);
-    const ScrDyn *d = msg != NULL && msg->kind == SCR_DYN_STR && msg->v.str->len > 0 ? msg : name;
-    if (d != NULL && d->kind == SCR_DYN_STR) {
-      scr_assert_iferror_fail(d->v.str->data, d->v.str->len, scr_dyn_retain((ScrDyn *)v));
+  /* A typed capsule's members answer through the view it shows (the
+   * runtime's ordinary read does not walk a capsule's materialized
+   * fields). */
+  ScrDyn *readable =
+      v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize((ScrDyn *)v)
+                                   : scr_dyn_retain((ScrDyn *)v);
+  if (readable == NULL) return; /* the materialization threw */
+  if (scr_assert_dyn_is_object(readable)) {
+    ScrDyn *message = scr_dyn_obj_read(readable, "message", 7);
+    if (message == NULL || scr_exc_pending()) {
+      /* The message getter threw: its exception is the one to propagate. */
+      scr_dyn_release(message);
+      scr_dyn_release(readable);
       return;
     }
+    if (message->kind == SCR_DYN_STR) {
+      if (message->v.str->len > 0) {
+        scr_assert_iferror_fail(message->v.str->data, message->v.str->len,
+                                scr_dyn_retain((ScrDyn *)v));
+        scr_dyn_release(message);
+        scr_dyn_release(readable);
+        return;
+      }
+      /* `err.message.length === 0 && err.constructor`: its name. */
+      ScrDyn *name = scr_assert_constructor_name(readable);
+      if (scr_exc_pending()) {
+        /* The constructor getter threw: its exception is the one to
+         * propagate, not an AssertionError built from the empty message. */
+        scr_dyn_release(name);
+        scr_dyn_release(message);
+        scr_dyn_release(readable);
+        return;
+      }
+      if (name != NULL && name->kind == SCR_DYN_STR) {
+        scr_assert_iferror_fail(name->v.str->data, name->v.str->len,
+                                scr_dyn_retain((ScrDyn *)v));
+        scr_dyn_release(name);
+        scr_dyn_release(message);
+        scr_dyn_release(readable);
+        return;
+      }
+      scr_dyn_release(name);
+      /* No constructor name to add: Node appends the empty message. */
+      scr_assert_iferror_fail(message->v.str->data, message->v.str->len,
+                              scr_dyn_retain((ScrDyn *)v));
+      scr_dyn_release(message);
+      scr_dyn_release(readable);
+      return;
+    }
+    scr_dyn_release(message);
   }
-  ScrStr *q = scr_assert_cf_inspect(v);
+  /* Node's ifError renders any other value with util.inspect's defaults
+   * (compact, depth 2), so a short object or array stays on one line. The
+   * unit is reached through scr_optional.h: a program links it for this
+   * call (the assert.ifErrorDyn feature), and the local renderer answers
+   * if it is not linked. */
+  /* The inspect renderer takes the value itself (a capsule's materialized
+   * view loses the class's own custom inspector; the unit materializes what
+   * it needs). */
+  ScrStr *q = scr_optional_inspect != NULL ? scr_optional_inspect->dyn((ScrDyn *)v, 0, 2)
+                                           : scr_assert_cf_inspect((ScrDyn *)v);
+  if (q == NULL || scr_exc_pending()) {
+    /* A custom inspector (util.inspect.custom) or a getter it reads threw:
+     * that exception propagates, as Node's does. */
+    scr_str_release(q);
+    scr_dyn_release(readable);
+    return;
+  }
   scr_assert_iferror_fail(q->data, q->len, scr_dyn_retain((ScrDyn *)v));
   scr_str_release(q);
+  scr_dyn_release(readable);
 }
 
 /* ── new AssertionError(options) ───────────────────────────────────────

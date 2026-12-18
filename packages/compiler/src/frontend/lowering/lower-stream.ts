@@ -51,7 +51,7 @@ import {
 import { isJsSourceFile, locOf } from "../program.js";
 import { newFnCtx, own } from "./lowerer.js";
 import { appendImplicitUndefinedReturn } from "./function-returns.js";
-import { bufEncoding, knownBufEncoding } from "./containers/bytes.js";
+import { bufEncoding, knownBufEncoding, lowerEncodingArgument } from "./containers/bytes.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { sideEffectFreeOptionValue } from "./surfaces.js";
 import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
@@ -569,10 +569,28 @@ interface StreamOptions {
    * _construct/_writev), applied with stream.setWritev and
    * stream.setConstruct right after construction. */
   extras: { name: string; cb: IrExpr }[];
+  /** Function-valued option hooks (`write`, `writev`, `transform`, `flush`,
+   * `final`): Node stores each on the instance as an own property, so the
+   * constructor also hands the same value to the stream hook state. */
+  hookValues: { name: string; value: IrExpr }[];
+  /** Method-shorthand option hooks: the source function lowered as an
+   * ordinary function value, which is the instance's own property a read
+   * answers while dispatch keeps the typed callback. */
+  hookShadows: { name: string; value: IrExpr }[];
   /** Present callbacks in canonical order with their flag bits. */
   flags: number;
   cbs: IrExpr[];
 }
+
+/** The five hook properties Node assigns from callable constructor options
+ * (option name -> instance property). */
+const STREAM_HOOK_OPTION_KEYS: ReadonlyMap<string, string> = new Map([
+  ["write", "_write"],
+  ["writev", "_writev"],
+  ["transform", "_transform"],
+  ["flush", "_flush"],
+  ["final", "_final"],
+]);
 
 /** The objectMode, readableObjectMode and writableObjectMode members of a
  * stream options literal (boolean literals; the sided keys count only on
@@ -700,6 +718,245 @@ function propMutatedSymbols(lowerer: Lowerer): Set<ts.Symbol> {
   return set;
 }
 
+/** Whether some module can read one of the five underscore stream hooks as
+ * an ordinary property: by name (`w._write`) or through a run-time key
+ * (`w[k]`), with a stream-rooted (or checked-dynamic, which could hold one)
+ * receiver. Only then does a reader observe the shadow value, so only then
+ * is an inline option callback lowered a second time as that shadow. Pure
+ * whole-program scan, computed on first ask — the propMutatedSymbols
+ * precedent. */
+function programReadsStreamHooksDynamically(lowerer: Lowerer): boolean {
+  if (lowerer.streamHookShadowsNeeded !== null) return lowerer.streamHookShadowsNeeded;
+  const hookNames = new Set(STREAM_HOOK_OPTION_KEYS.values());
+  let needed = false;
+  const streamish = (expr: ts.Expression): boolean => {
+    try {
+      const mapped = lowerer.mapTypeOf(lowerer.typeOf(expr));
+      // A slot with no static mapping (an `any` value, a type this pass does
+      // not map) could hold a stream at run time: count it so a probe of it
+      // still gets the readable shadow.
+      if (mapped === null || mapped === undefined) return true;
+      if (mapped.kind === "dyn") return true;
+      if (mapped.kind === "object")
+        return streamSidesOf(lowerer, lowerer.classes.get(mapped.className)) !== null;
+      if (mapped.kind === "union") {
+        const def = lowerer.unions.get(mapped.unionId);
+        return (
+          def?.arms.some(
+            (arm) =>
+              arm.kind === "dyn" ||
+              (arm.kind === "object" &&
+                streamSidesOf(lowerer, lowerer.classes.get(arm.className)) !== null),
+          ) ?? false
+        );
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+  // Only a plain `=`, a destructuring target or `delete` consumes the
+  // member without reading its value; a compound assignment, `++` and every
+  // other use read it, and a read is what observes the shadow.
+  const isRead = (node: ts.Node): boolean => {
+    const parent = node.parent;
+    if (
+      ts.isBinaryExpression(parent) &&
+      parent.left === node &&
+      parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    )
+      return false;
+    if (ts.isDeleteExpression(parent)) return false;
+    return true;
+  };
+  const keyOf = (node: ts.PropertyAccessExpression | ts.ElementAccessExpression): string | null => {
+    if (ts.isPropertyAccessExpression(node)) return node.name.text;
+    try {
+      return lowerer.foldedStringKeyOf(node.argumentExpression);
+    } catch {
+      return null;
+    }
+  };
+  // Reflective APIs read the same own properties as a member access. A
+  // keyed lookup observes the hook only for a hook name or a key the
+  // compiler cannot fold; the enumerating forms read every own property, so
+  // any stream-ish receiver reaches the hook. The spellings cover the
+  // `Object.prototype.hasOwnProperty.call(w, k)` shape too.
+  const KEYED_REFLECTIVE = new Set([
+    "Reflect.get",
+    "Reflect.has",
+    "Reflect.getOwnPropertyDescriptor",
+    "Object.hasOwn",
+    "Object.getOwnPropertyDescriptor",
+  ]);
+  const ENUMERATING_REFLECTIVE = new Set([
+    "Reflect.ownKeys",
+    "Object.keys",
+    "Object.values",
+    "Object.entries",
+    "Object.getOwnPropertyNames",
+  ]);
+  const keyReadsHook = (key: ts.Expression | undefined): boolean => {
+    if (key === undefined) return false;
+    try {
+      const folded = lowerer.foldedStringKeyOf(key);
+      if (folded !== null) return hookNames.has(folded);
+    } catch {
+      /* not a folded string: it may name a hook at run time */
+    }
+    return true;
+  };
+  /** The property path a binding element extracts, outermost first:
+   * `const { get: g }` is ["get"], `const { prototype: { get: g } }` is
+   * ["prototype", "get"]. A default (`= Reflect.get`) changes no path. */
+  const bindingProbePath = (element: ts.BindingElement): string[] | null => {
+    const name = element.propertyName ?? element.name;
+    if (!ts.isIdentifier(name)) return null;
+    const pattern = element.parent;
+    const parent = pattern?.parent;
+    if (parent !== undefined && ts.isBindingElement(parent)) {
+      const outer = bindingProbePath(parent);
+      return outer === null ? null : [...outer, name.text];
+    }
+    return [name.text];
+  };
+  /** The variable declaration a (possibly nested) binding element hangs
+   * from, whose initializer names the object being destructured. */
+  const bindingVariableOf = (element: ts.BindingElement): ts.VariableDeclaration | null => {
+    let pattern = element.parent;
+    for (;;) {
+      const parent = pattern?.parent;
+      if (parent !== undefined && ts.isBindingElement(parent)) {
+        pattern = parent.parent;
+        continue;
+      }
+      return parent !== undefined && ts.isVariableDeclaration(parent) ? parent : null;
+    }
+  };
+  /** The reflective global a callee names, following local aliases and
+   * destructuring (`const get = Reflect.get`, `const { get: g } = Reflect`,
+   * `const R = Reflect; R.get(...)`), or null for any other callee. */
+  const canonicalCallee = (expr: ts.Expression, depth = 0): string | null => {
+    if (depth > 6) return null;
+    if (ts.isIdentifier(expr)) {
+      if (expr.text === "Reflect" || expr.text === "Object") return expr.text;
+      try {
+        const declaration = lowerer.checker.getSymbolAtLocation(expr)?.valueDeclaration;
+        if (
+          declaration !== undefined &&
+          ts.isVariableDeclaration(declaration) &&
+          declaration.initializer !== undefined
+        )
+          return canonicalCallee(declaration.initializer, depth + 1);
+        if (declaration !== undefined && ts.isBindingElement(declaration)) {
+          const fromProperty = ((): string | null => {
+            const path = bindingProbePath(declaration);
+            const variable = bindingVariableOf(declaration);
+            if (path === null || variable === null || variable.initializer === undefined)
+              return null;
+            const base = canonicalCallee(variable.initializer, depth + 1);
+            return base === null ? null : [base, ...path].join(".");
+          })();
+          // A default (`const { hasOwn: owns = Reflect.hasOwn } = ...`) is
+          // the value the call takes when the property read is undefined.
+          const fromDefault =
+            declaration.initializer === undefined
+              ? null
+              : canonicalCallee(declaration.initializer, depth + 1);
+          if (fromProperty !== null || fromDefault !== null) return fromProperty ?? fromDefault;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+    if (ts.isPropertyAccessExpression(expr)) {
+      const base = canonicalCallee(expr.expression, depth + 1);
+      return base === null ? null : `${base}.${expr.name.text}`;
+    }
+    return null;
+  };
+  const callReadsHooks = (call: ts.CallExpression): boolean => {
+    const args = call.arguments.nodes;
+    // `w.hasOwnProperty("_write")` (and propertyIsEnumerable): the receiver
+    // owns the method, so no global spelling is involved.
+    if (
+      ts.isPropertyAccessExpression(call.expression) &&
+      (call.expression.name.text === "hasOwnProperty" ||
+        call.expression.name.text === "propertyIsEnumerable")
+    ) {
+      return streamish(call.expression.expression) && keyReadsHook(args[0]);
+    }
+    const callee = canonicalCallee(call.expression) ?? ts.getTextOfNode(call.expression);
+    // `Object.assign({}, w)` copies every own enumerable property of each
+    // source; the target is not the receiver that matters.
+    if (callee === "Object.assign") return args.slice(1).some((arg) => streamish(arg));
+    const receiver = args[0];
+    if (receiver === undefined || !streamish(receiver)) return false;
+    if (KEYED_REFLECTIVE.has(callee)) return keyReadsHook(args[1]);
+    if (callee.endsWith(".hasOwnProperty.call") || callee.endsWith(".propertyIsEnumerable.call"))
+      return keyReadsHook(args[1]);
+    if (ENUMERATING_REFLECTIVE.has(callee)) return true;
+    return false;
+  };
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    const walk = (node: ts.Node): void => {
+      if (needed) return;
+      if (
+        (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+        isRead(node)
+      ) {
+        const key = keyOf(node);
+        if ((key === null || hookNames.has(key)) && streamish(node.expression)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isBindingElement(node)) {
+        // `const { _write } = stream` reads the member too, without a
+        // member-access node; the receiver's type is not worth resolving —
+        // a binding named a hook is rare enough to count conservatively.
+        const name = node.propertyName ?? node.name;
+        if ((ts.isIdentifier(name) || ts.isStringLiteral(name)) && hookNames.has(name.text)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isCallExpression(node)) {
+        if (callReadsHooks(node)) {
+          needed = true;
+          return;
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.InKeyword
+      ) {
+        // `"key" in w` asks whether the property is present; a stream's
+        // hooks live in its state, so the shadow is what makes them answer.
+        if (streamish(node.right) && keyReadsHook(node.left)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isForInStatement(node)) {
+        // `for (const k in w)` enumerates the own enumerable properties.
+        if (streamish(node.expression)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isSpreadAssignment(node)) {
+        // `{ ...w }` copies every own enumerable property.
+        if (streamish(node.expression)) {
+          needed = true;
+          return;
+        }
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(sf);
+  }
+  lowerer.streamHookShadowsNeeded = needed;
+  return needed;
+}
+
 /** Follows a non-literal options argument to its compile-time object
  * literal: a chain of const-declared, initialized variables ending at an
  * object literal (`const opts = { read() {} }; new Readable(opts)`).
@@ -760,7 +1017,10 @@ function lowerStreamCallbackValue(
   which: string,
   node: ts.Expression,
   fullLen: number,
-): IrExpr {
+  /** Also answer the value for an instance read: evaluate it once into a
+   * hidden local the caller declares and use it for the adapter too. */
+  withRead = false,
+): { cb: IrExpr; dyn: IrExpr; decl: IrStmt | null } {
   const loc = locOf(node);
   const getRecord = (id: string) => lowerer.shapes.get(id);
   const getUnion = (id: string) => lowerer.unions.get(id);
@@ -801,7 +1061,16 @@ function lowerStreamCallbackValue(
     Array.from({ length: fullLen }, () => DYN),
     VOID,
   );
-  return { kind: "dynCheck", value: cbDyn, type: adapterT, loc };
+  /* A constructor option's function value is evaluated once: the adapter and
+   * the instance read Node gives the option share it, so it goes through a
+   * hidden local the caller declares before the constructor call. A caller
+   * that only needs the adapter takes the value directly. */
+  if (!withRead)
+    return { cb: { kind: "dynCheck", value: cbDyn, type: adapterT, loc }, dyn: cbDyn, decl: null };
+  const local = lowerer.declareHiddenLocal("%hookOption", DYN);
+  const decl: IrStmt = { kind: "varDecl", localId: local.id, init: cbDyn, loc };
+  const ref = varRef(local.id, DYN, loc);
+  return { cb: { kind: "dynCheck", value: ref, type: adapterT, loc }, dyn: ref, decl };
 }
 
 /** A checked-dynamic options VALUE (the JS lane's `super(options)`
@@ -1044,6 +1313,8 @@ function parseStreamOptions(
     decodeStringsOff: false,
     writeEncoding: null,
     extras: [],
+    hookValues: [],
+    hookShadows: [],
     flags: 0,
     cbs: [],
   };
@@ -1138,10 +1409,17 @@ function parseStreamOptions(
           `the ${ctorName} option '${name}' as a function value`,
           "the stream",
         );
-        present.set(
+        const lowered = lowerStreamCallbackValue(
+          lowerer,
+          ctorName,
           name,
-          lowerStreamCallbackValue(lowerer, ctorName, name, valueNode, tuples[name]!.length),
+          valueNode,
+          tuples[name]!.length,
+          true,
         );
+        out.valueDecls.push(lowered.decl!);
+        present.set(name, lowered.cb);
+        if (STREAM_HOOK_OPTION_KEYS.has(name)) out.hookValues.push({ name, value: lowered.dyn });
         continue;
       }
       const full = tuples[name]!.map((t) => (t === "fn" ? null : t));
@@ -1178,6 +1456,19 @@ function parseStreamOptions(
           name,
           lowerStreamCallback(lowerer, name, fnNode, thisType, tuple, writesValues),
         );
+        if (STREAM_HOOK_OPTION_KEYS.has(name) && programReadsStreamHooksDynamically(lowerer)) {
+          // The method is an own function value in Node. Lower it once more
+          // as an ordinary function (its call-site receiver is `this`) for
+          // the read; the machinery keeps the stream-bound callback above.
+          // Nothing can observe that value unless some module reads the
+          // hook, and lowering it unconditionally charged every nested
+          // stream-constructor body twice per level (exponential frontend
+          // work): the whole-program read scan decides.
+          const value = lowerer.coerceToExpected(lowerer.lowerLambda(fnNode, true), DYN);
+          const local = lowerer.declareHiddenLocal("%hookShadow", DYN);
+          out.valueDecls.push({ kind: "varDecl", localId: local.id, init: value, loc });
+          out.hookShadows.push({ name, value: varRef(local.id, DYN, loc) });
+        }
       } finally {
         if (pinned) lowerer.stageSourceTypes.delete(pinned);
         if (anyChunk) lowerer.anySymbols.delete(anyChunk);
@@ -1448,6 +1739,8 @@ function streamCtorArgs(
   decodeStringsOff: boolean;
   writeEncoding: string | null;
   extras: { name: string; cb: IrExpr }[];
+  hookValues: { name: string; value: IrExpr }[];
+  hookShadows: { name: string; value: IrExpr }[];
 } {
   const shape = streamCtorShape(cls);
   const o = parseStreamOptions(
@@ -1486,6 +1779,8 @@ function streamCtorArgs(
     decodeStringsOff: o.decodeStringsOff,
     writeEncoding: o.writeEncoding,
     extras: o.extras,
+    hookValues: o.hookValues,
+    hookShadows: o.hookShadows,
   };
 }
 
@@ -1654,26 +1949,57 @@ export function lowerStreamNew(lowerer: Lowerer, expr: ts.NewExpression, info: C
       loc,
     };
   }
-  if (!parsed.decodeStringsOff && parsed.writeEncoding === null && parsed.extras.length === 0) {
+  if (
+    !parsed.decodeStringsOff &&
+    parsed.writeEncoding === null &&
+    parsed.extras.length === 0 &&
+    parsed.hookValues.length === 0 &&
+    parsed.hookShadows.length === 0
+  ) {
     return parsed.valueDecls.length > 0
       ? { kind: "seqExpr", stmts: parsed.valueDecls, result: built, type: thisType, loc }
       : built;
   }
   const fresh = lowerer.declareHiddenLocal("%stream", thisType);
-  const followUps = streamOptionFollowUps(
-    parsed,
-    () => varRef(fresh.id, thisType, loc),
-    thisType,
+  const recv = (): IrExpr => varRef(fresh.id, thisType, loc);
+  const followUps = streamOptionFollowUps(parsed, recv, thisType, loc);
+  // Node assigns a callable option hook onto the instance (`this._flush =
+  // options.flush`), so the same function value is the hook the machinery
+  // reads; the constructor keeps the typed callback it took.
+  const hookSets: IrStmt[] = parsed.hookValues.map((hook) => ({
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "stream.setHookValue",
+      args: [recv(), strLit(STREAM_HOOK_OPTION_KEYS.get(hook.name)!, loc), hook.value],
+      type: VOID,
+      loc,
+    },
     loc,
-  );
+  }));
+  // A method-shorthand option's read value is the source function as an
+  // ordinary function value; dispatch keeps the constructor's typed callback.
+  const inlineSets: IrStmt[] = parsed.hookShadows.map((hook) => ({
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "stream.setHookShadow",
+      args: [recv(), strLit(STREAM_HOOK_OPTION_KEYS.get(hook.name)!, loc), hook.value],
+      type: VOID,
+      loc,
+    },
+    loc,
+  }));
   return {
     kind: "seqExpr",
     stmts: [
       ...parsed.valueDecls,
       { kind: "varDecl", localId: fresh.id, init: built, loc },
       ...followUps,
+      ...hookSets,
+      ...inlineSets,
     ],
-    result: varRef(fresh.id, thisType, loc),
+    result: recv(),
     type: thisType,
     loc,
   };
@@ -1887,6 +2213,52 @@ function streamMethodWrapper(
   }
 }
 
+/** The five hook callbacks a constructor option can set: Node assigns each
+ * to the instance as its own property (`this._write = options.write`), so
+ * the machinery reads it there. */
+const STREAM_HOOK_OPTIONS: ReadonlySet<string> = new Set([
+  "write",
+  "final",
+  "transform",
+  "flush",
+  "writev",
+]);
+
+/** Whether `node` is an options literal naming one of the five hook
+ * callbacks this class's constructor accepts. */
+function literalCarriesStreamHookOption(
+  node: ts.ObjectLiteralExpression,
+  shape: { accepted: readonly string[] },
+): boolean {
+  let hook = false;
+  for (const prop of node.properties.nodes) {
+    if (
+      !ts.isMethodDeclaration(prop) &&
+      !ts.isPropertyAssignment(prop) &&
+      !ts.isShorthandPropertyAssignment(prop)
+    )
+      continue;
+    const name = prop.name;
+    const text = ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : null;
+    // The dyn-options twin refuses `signal`; a literal carrying one keeps
+    // the static path, which applies it with addAbortSignal. The whole
+    // literal is scanned: a hook before `signal` must not decide first.
+    if (text === "signal") return false;
+    if (text === null || !STREAM_HOOK_OPTIONS.has(text)) continue;
+    if (text === "writev" || shape.accepted.includes(text)) hook = true;
+  }
+  return hook;
+}
+
+/** The five underscore hook methods an instance assignment can set. */
+const STREAM_HOOK_METHODS: ReadonlySet<string> = new Set([
+  "_flush",
+  "_final",
+  "_transform",
+  "_write",
+  "_writev",
+]);
+
 /** `super(options?)` in a class whose direct base chain lands on a
  * runtime stream class: lowers to the stream.init libCall over `this`
  * (the emitted allocation already stamped the subclass vtable and
@@ -1932,7 +2304,21 @@ export function lowerStreamSuperCall(
   };
   const thisRef = (): IrExpr => ({ kind: "varRef", localId: thisLocal.id, type: thisType, loc });
   if (argNodes[0] !== undefined) {
-    const dynOpts = dynOptionsValue(lowerer, argNodes[0]);
+    let dynOpts = dynOptionsValue(lowerer, argNodes[0]);
+    if (dynOpts === null) {
+      // A literal that carries one of the five hook callbacks takes the
+      // dyn-options twin: the option is Node's own instance property, and
+      // the runtime stores it in the hook state the machinery reads (the
+      // class's overridden method stays the fallback).
+      const followed = followOptionsArg(lowerer, argNodes[0]);
+      if (
+        followed !== null &&
+        followed !== undefined &&
+        ts.isObjectLiteralExpression(followed) &&
+        literalCarriesStreamHookOption(followed, shape)
+      )
+        dynOpts = lowerDynObjectLiteral(lowerer, followed);
+    }
     if (dynOpts !== null) {
       // The dyn-options twin: the runtime walks the record; the class's
       // overridden underscore methods ride as FALLBACK wrappers (an
@@ -2151,6 +2537,50 @@ export function lowerStreamUnderscoreAssign(
   const tuples = cbTuples(lowerer);
   let cb: IrExpr;
   const rhs = expr.right;
+  /* Node assigns whatever value the program gives as the instance's own
+   * property, a function included: the machinery reads it back from there
+   * at call time, and a delete removes it. Define the value on the stream
+   * hook state rather than only in a machinery callback slot, so a
+   * function assignment is the same own property a define makes: reads
+   * answer it, the machinery runs it, and a delete takes it away. */
+  if (STREAM_HOOK_METHODS.has(methodName)) {
+    const value = lowerer.lowerExpr(rhs);
+    const descriptor: IrExpr = {
+      kind: "dynObjLit",
+      type: DYN,
+      loc,
+      fields: [
+        {
+          key: { kind: "strLit", value: "value", type: STRING, loc },
+          value: lowerer.coerceToExpected(value, DYN),
+        },
+        ...["writable", "enumerable", "configurable"].map((flag) => ({
+          key: { kind: "strLit" as const, value: flag, type: STRING, loc },
+          value: {
+            kind: "dynFrom" as const,
+            value: { kind: "boolLit" as const, value: true, type: BOOL, loc },
+            type: DYN,
+            loc,
+          },
+        })),
+      ],
+    };
+    return {
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "dyn.defineProperty",
+        args: [
+          lowerer.coerceToExpected(recv, DYN),
+          lowerer.coerceToExpected({ kind: "strLit", value: methodName, type: STRING, loc }, DYN),
+          descriptor,
+        ],
+        type: DYN,
+        loc,
+      },
+      loc,
+    };
+  }
   if (ts.isFunctionExpression(rhs) || ts.isArrowFunction(rhs)) {
     const full = tuples[which]!.map((t) => (t === "fn" ? null : t));
     const { funcType } = lowerer.lambdaSignature(rhs);
@@ -2167,7 +2597,7 @@ export function lowerStreamUnderscoreAssign(
     });
     cb = lowerStreamCallback(lowerer, which, rhs, thisType, tuple);
   } else {
-    cb = lowerStreamCallbackValue(lowerer, clsName, which, rhs, tuples[which]!.length);
+    cb = lowerStreamCallbackValue(lowerer, clsName, which, rhs, tuples[which]!.length).cb;
   }
   const SET_FNS: Record<string, IrLibFn> = {
     read: "stream.setRead",
@@ -2822,6 +3252,7 @@ function lowerFromSource(
         encodingName: null,
         badEncoding: null,
         encodingExpr: null,
+        optionExprs: [],
       };
   if (parsedOptions && parsedOptions.badEncoding !== null) {
     return throwAfterCallArguments(
@@ -2858,12 +3289,19 @@ function lowerFromSource(
     return out;
   };
   // Node evaluates Readable.from's arguments before from.js runs: the source
-  // value, then the options object (a non-literal `encoding` initializer
-  // among them) — and only then does from.js open the source's iterator.
-  // Binding both in that order keeps an encoding helper's effects and throws
-  // ahead of the source's own protocol calls.
-  const orderedBuild = (sourceValue: IrExpr, build: (source: IrExpr) => IrExpr): IrExpr => {
-    if (!parsedOptions || parsedOptions.encodingExpr === null) return build(sourceValue);
+  // value, then the options object's initializers (an expression-valued
+  // highWaterMark or encoding among them), in property order — and only then
+  // does from.js open the source's iterator. Binding both keeps an
+  // initializer's effects and throws ahead of the source's protocol calls and
+  // hands the parsed highWaterMark to the builder.
+  const orderedFrom = (
+    sourceValue: IrExpr,
+    build: (source: IrExpr, hwm: IrExpr | null) => IrExpr,
+  ): IrExpr => {
+    const options = parsedOptions?.optionExprs ?? [];
+    const hwmNode = parsedOptions?.hwm ?? null;
+    if (options.length === 0)
+      return build(sourceValue, hwmNode ? lowerer.lowerExprExpecting(hwmNode, F64) : null);
     const stmts: IrStmt[] = [];
     const bind = (value: IrExpr, name: string): IrExpr => {
       const local = lowerer.declareHiddenLocal(name, value.type);
@@ -2871,24 +3309,25 @@ function lowerFromSource(
       return varRef(local.id, value.type, loc);
     };
     const sourceRef = bind(sourceValue, "%fromSource");
-    const encodingRef = bind(
-      lowerer.lowerExprExpecting(parsedOptions.encodingExpr, DYN),
-      "%fromEncoding",
-    );
-    const built = build(sourceRef);
-    return {
-      kind: "seqExpr",
-      stmts,
-      result: {
-        kind: "libCall",
-        fn: "readable.setEncodingOption",
-        args: [built, encodingRef],
-        type: built.type,
-        loc,
-      },
-      type: built.type,
-      loc,
-    };
+    let hwmRef: IrExpr | null = null;
+    let encodingRef: IrExpr | null = null;
+    for (const option of options) {
+      if (option.kind === "hwm")
+        hwmRef = bind(lowerer.lowerExprExpecting(option.node, F64), "%fromHwm");
+      else encodingRef = bind(lowerer.lowerExprExpecting(option.node, DYN), "%fromEncoding");
+    }
+    if (hwmRef === null && hwmNode) hwmRef = lowerer.lowerExprExpecting(hwmNode, F64);
+    const built = build(sourceRef, hwmRef);
+    const result: IrExpr = encodingRef
+      ? {
+          kind: "libCall",
+          fn: "readable.setEncodingOption",
+          args: [built, encodingRef],
+          type: built.type,
+          loc,
+        }
+      : built;
+    return { kind: "seqExpr", stmts, result, type: built.type, loc };
   };
   // A web ReadableStream is async iterable: from.js reads its iterator.
   // Duplex.from takes _duplexify({ readable: Readable.fromWeb(body) }).
@@ -2911,7 +3350,7 @@ function lowerFromSource(
   if (srcNode && webElem !== null) {
     const sourceValue = lowerer.lowerExprExpecting(srcNode, DYN);
     return withEncoding(
-      orderedBuild(sourceValue, (ref) => {
+      orderedFrom(sourceValue, (ref, hwm) => {
         const source = lowerWebStreamSourceValue(lowerer, ref, webElem, loc);
         const helpers = source ? fromGenHelpers(lowerer, source.out, loc) : null;
         const opts = parsedOptions ? { flags: parsedOptions.flags, hwm: parsedOptions.hwm } : null;
@@ -2921,7 +3360,7 @@ function lowerFromSource(
             srcNode,
           );
         }
-        const hwm = opts!.hwm ? lowerer.lowerExprExpecting(opts!.hwm, F64) : numLit(0, loc);
+        const streamHwm = hwm ?? numLit(0, loc);
         const gen: IrExpr = {
           kind: "callValue",
           callee: source!.closure,
@@ -2932,7 +3371,7 @@ function lowerFromSource(
         return {
           kind: "libCall",
           fn: "readable.fromAsyncGen",
-          args: [gen, ...helpers!, numLit(opts!.flags, loc), hwm],
+          args: [gen, ...helpers!, numLit(opts!.flags, loc), streamHwm],
           type,
           loc,
         };
@@ -2946,6 +3385,42 @@ function lowerFromSource(
   const elem = srcT?.kind === "array" ? typedElem(srcT.elem) : null;
   const opts0 = parsedOptions ? { flags: parsedOptions.flags, hwm: parsedOptions.hwm } : null;
   const opts = opts0 ? { ...opts0, flags: opts0.flags | duplexFlag } : opts0;
+  // A readable stream is the async iterable from.js pumps into a fresh
+  // object-mode stream. The native fast path drives the built-in stream
+  // state, so it applies only when the effective Symbol.asyncIterator is the
+  // built-in one; a class that overrides it (to check access or redact
+  // chunks) takes the class-iterable lowering below, which calls the method
+  // from.js would. The iterator's return() only stops the iteration, so the
+  // source keeps its own life-cycle, as in Node.
+  const streamInfo = srcT?.kind === "object" ? lowerer.classes.get(srcT.className) : undefined;
+  const streamSides = streamSidesOf(lowerer, streamInfo);
+  // A JS class can shadow the method with an accessor (`get
+  // [Symbol.asyncIterator]()`): from.js reads the member off the value, so
+  // the getter runs (an access check or a redaction) before the iterator is
+  // opened. The accessor collects under the `get:` slot, so both spellings
+  // are an override of the built-in iterator.
+  const asyncIteratorMember = (
+    info: NonNullable<ReturnType<Lowerer["classes"]["get"]>>,
+  ): ReturnType<Lowerer["findMethodOn"]> =>
+    lowerer.findMethodOn(info, "sym:asyncIterator") ??
+    lowerer.findMethodOn(info, "get:sym:asyncIterator");
+  const iteratorOverride =
+    srcT?.kind === "object" ? asyncIteratorMember(lowerer.classes.get(srcT.className)!) : null;
+  // The built-in streams answer their iterator natively (no class-table
+  // method); a subclass declaring one overrides it. The static class alone
+  // is not enough: a value passed through a base-typed slot keeps its own
+  // class, so a source that is not a fresh construction of its static class
+  // may be a descendant whose iterator must run (an access check or a
+  // redaction this fast path would skip). Such a source is refused below
+  // when the program declares such a descendant.
+  const overridesBelow =
+    streamInfo !== undefined &&
+    (lowerer.overrideBelow(streamInfo, "sym:asyncIterator") ||
+      lowerer.overrideBelow(streamInfo, "get:sym:asyncIterator"));
+  const exactSource = srcNode !== undefined && constructsStaticClass(lowerer, srcNode, srcT);
+  const builtinIterator =
+    (iteratorOverride === null || iteratorOverride.declarer.builtinStream != null) &&
+    !(overridesBelow && !exactSource);
   // The source as an instance of `t`, the class the checker gives it. The
   // value can be held another way: a JavaScript source infers the class of
   // `this.inner.make()` while the call goes through an untyped member and
@@ -2959,6 +3434,69 @@ function lowerFromSource(
     const checked = lowerer.coerceToExpected(held, t);
     return checked.type.kind === "object" ? checked : null;
   };
+
+  // The source must reach `readable.iterator` as a stream-hierarchy value.
+  // A JavaScript source can infer the class while the call answers a
+  // checked-dynamic value (a factory's fenced construction), which crosses
+  // into its class here, as at any typed slot; a value with no such
+  // conversion takes the forms below instead of an iterator call the IR
+  // cannot type.
+  if (
+    srcNode &&
+    srcT?.kind === "object" &&
+    (streamSides === "r" || streamSides === "rw") &&
+    builtinIterator &&
+    opts
+  ) {
+    const streamSource = sourceInstance(srcNode, srcT);
+    if (streamSource)
+      return withEncoding(
+        orderedFrom(streamSource, (ref, hwm) => {
+          // from.js opens the source's iterator with the default
+          // destroyOnReturn: true, so destroying the wrapper (or its
+          // iterator's return()) destroys the source stream. A file stream
+          // the wrapper never read to EOF is closed with its descriptor
+          // instead of staying open.
+          const iter: IrExpr = {
+            kind: "libCall",
+            fn: "readable.iterator",
+            args: [ref, boolLit(true, loc)],
+            type: DYN,
+            loc,
+          };
+          // SCR_FROM_HAS_HWM (8) and the parsed option flags, so that
+          // objectMode: false builds a byte-mode wrapper. Node's
+          // highWaterMark for a stream body is 1 unless the options name one.
+          return {
+            kind: "libCall",
+            fn: "readable.fromAsyncIter",
+            args: [iter, numLit(opts.flags | 8, loc), hwm ?? numLit(1, loc)],
+            type,
+            loc,
+          };
+        }),
+      );
+  }
+  // The static class is the stream base, but a descendant in this program
+  // overrides Symbol.asyncIterator and the source is not a fresh instance of
+  // the static class: it may be that descendant, whose guard or redaction
+  // must run, and the class-iterable lowering needs the value's own class,
+  // which the static type does not name. Refuse instead of driving the
+  // built-in state past the override.
+  if (
+    srcNode &&
+    opts &&
+    (streamSides === "r" || streamSides === "rw") &&
+    streamInfo !== undefined &&
+    !builtinIterator &&
+    (iteratorOverride === null || iteratorOverride.declarer.builtinStream != null)
+  ) {
+    lowerer.noLowering(
+      `${what} over a stream whose subclasses override Symbol.asyncIterator`,
+      srcNode,
+      "the iterator is chosen by the value's class at run time; give the source a type that declares its own Symbol.asyncIterator, or iterate the stream directly",
+    );
+  }
   // A class whose [Symbol.iterator]() or [Symbol.asyncIterator]() is a
   // generator method: from.js calls the method when the stream is built,
   // then reads the generator like any other.
@@ -2967,24 +3505,33 @@ function lowerFromSource(
   // A compiled generator: the runtime pulls it through interned helpers.
   const genRecv =
     srcNode && genT && opts && fromGenChunk(lowerer, genT.yieldT)
-      ? genMethod && srcT?.kind === "object"
-        ? sourceInstance(srcNode, srcT)
-        : lowerer.lowerExpr(srcNode)
+      ? (() => {
+          if (genMethod && srcT?.kind === "object") return sourceInstance(srcNode, srcT);
+          // An inline iterator expression (obj[Symbol.iterator]()) lowers
+          // through the checked-dynamic call path and answers a dyn value:
+          // from.js reads it as the generator the method returned, so that
+          // value is coerced — never the class instance a generator method is
+          // called on, which the accessor call below takes as its receiver.
+          const raw = lowerer.lowerExpr(srcNode);
+          if (raw === null) return null;
+          const coerced = raw.type.kind === "generator" ? raw : lowerer.coerceToExpected(raw, genT);
+          return coerced.type.kind === "generator" ? coerced : null;
+        })()
       : null;
   if (genRecv && genT && opts) {
     const helpers = fromGenHelpers(lowerer, genT, loc);
     if (helpers) {
       return withEncoding(
-        orderedBuild(genRecv, (ref) => {
+        orderedFrom(genRecv, (ref, hwm) => {
           const gen =
             genMethod && srcT?.kind === "object"
               ? accessorCall(lowerer, srcT.className, genMethod.method, ref, [], genT, loc)
               : ref;
-          const hwm = opts.hwm ? lowerer.lowerExprExpecting(opts.hwm, F64) : numLit(0, loc);
+          const streamHwm = hwm ?? numLit(0, loc);
           return {
             kind: "libCall",
             fn: genT.async ? "readable.fromAsyncGen" : "readable.fromGen",
-            args: [gen, ...helpers, numLit(opts.flags, loc), hwm],
+            args: [gen, ...helpers, numLit(opts.flags, loc), streamHwm],
             type,
             loc,
           };
@@ -2997,7 +3544,7 @@ function lowerFromSource(
   const asyncOpen =
     srcT?.kind === "object" &&
     lowerer.classes.has(srcT.className) &&
-    lowerer.findMethodOn(lowerer.classes.get(srcT.className)!, "sym:asyncIterator") !== null;
+    asyncIteratorMember(lowerer.classes.get(srcT.className)!) !== null;
   const cit = srcT?.kind === "object" && !asyncOpen ? classIteratorOf(lowerer, srcT) : null;
   const citRecv =
     srcNode && srcT?.kind === "object" && cit && opts && fromGenChunk(lowerer, cit.valueT)
@@ -3009,15 +3556,14 @@ function lowerFromSource(
     // pulls it through a checked-dynamic { next } object. Class iterators
     // declare no return() or throw(), so destroy calls neither.
     return withEncoding(
-      orderedBuild(citRecv, (ref) => {
-        const hwm = opts.hwm ? lowerer.lowerExprExpecting(opts.hwm, F64) : numLit(0, loc);
+      orderedFrom(citRecv, (ref, hwm) => {
         return {
           kind: "libCall",
           fn: "readable.fromIter",
           args: [
             classIteratorObject(lowerer, cit, classIteratorOpenCall(lowerer, cit, ref, loc), loc),
             numLit(opts.flags, loc),
-            hwm,
+            hwm ?? numLit(0, loc),
           ],
           type,
           loc,
@@ -3032,12 +3578,15 @@ function lowerFromSource(
       : null;
   if (acitRecv && acit && opts) {
     return withEncoding(
-      orderedBuild(acitRecv, (ref) => {
-        const hwm = opts.hwm ? lowerer.lowerExprExpecting(opts.hwm, F64) : numLit(0, loc);
+      orderedFrom(acitRecv, (ref, hwm) => {
         return {
           kind: "libCall",
           fn: "readable.fromAsyncIter",
-          args: [classAsyncIteratorObject(lowerer, acit, ref, loc), numLit(opts.flags, loc), hwm],
+          args: [
+            classAsyncIteratorObject(lowerer, acit, ref, loc),
+            numLit(opts.flags, loc),
+            hwm ?? numLit(0, loc),
+          ],
           type,
           loc,
         };
@@ -3047,8 +3596,7 @@ function lowerFromSource(
   if (srcNode && (single || elem) && opts) {
     const sourceValue = lowerer.lowerExpr(srcNode);
     return withEncoding(
-      orderedBuild(sourceValue, (ref) => {
-        const hwm = opts.hwm ? lowerer.lowerExprExpecting(opts.hwm, F64) : numLit(0, loc);
+      orderedFrom(sourceValue, (ref, hwm) => {
         const arr: IrExpr = single
           ? { kind: "arrayLit", elems: [ref], type: arrayOf(ref.type), loc }
           : ref;
@@ -3058,7 +3606,7 @@ function lowerFromSource(
         return {
           kind: "libCall",
           fn: "readable.fromArr",
-          args: [arr, numLit(flags, loc), hwm],
+          args: [arr, numLit(flags, loc), hwm ?? numLit(0, loc)],
           type,
           loc,
         };
@@ -3528,6 +4076,82 @@ function encodingLiteralOf(
   return null;
 }
 
+/** Whether `node` is a fresh instance of exactly its static class: a `new`
+ * of that class (possibly behind parentheses or an assertion that keeps the
+ * type), or a `const` bound to one. Any other expression — a parameter, a
+ * field, a call's result — may hold an instance of a subclass. */
+function constructsStaticClass(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  staticType: IrType | null,
+): boolean {
+  let e = node;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isTypeAssertion(e) ||
+      ts.isSatisfiesExpression(e) ||
+      ts.isNonNullExpression(e)
+    ) {
+      e = e.expression;
+      continue;
+    }
+    if (ts.isIdentifier(e)) {
+      const symbol = lowerer.checker.getSymbolAtLocation(e);
+      const declaration = symbol?.valueDeclaration;
+      if (
+        declaration &&
+        ts.isVariableDeclaration(declaration) &&
+        declaration.initializer &&
+        (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+      ) {
+        e = declaration.initializer;
+        continue;
+      }
+    }
+    break;
+  }
+  if (!ts.isNewExpression(e) || staticType === null) return false;
+  // The callee must BE the class, not a value of the class's constructor
+  // type: `new Ctor()` through a parameter or a field can construct a
+  // subclass whose Symbol.asyncIterator guard would not run (a base-typed
+  // `Ctor: typeof Readable` may hold a subclass's constructor).
+  const callee = e.expression;
+  let calleeSymbol = lowerer.checker.getSymbolAtLocation(callee);
+  if (calleeSymbol && (calleeSymbol.flags & ts.SymbolFlags.Alias) !== 0)
+    calleeSymbol = lowerer.checker.getAliasedSymbol(calleeSymbol);
+  const calleeDeclaration = calleeSymbol?.valueDeclaration;
+  if (
+    calleeDeclaration === undefined ||
+    !(ts.isClassDeclaration(calleeDeclaration) || ts.isClassExpression(calleeDeclaration))
+  )
+    return false;
+  const constructed = lowerer.mapTypeOf(lowerer.typeOf(e));
+  return constructed !== null && typeEquals(constructed, staticType);
+}
+
+/** The compile-time value of a `highWaterMark` initializer that is
+ * effect-free to read: a number literal, or a `const` bound to one. Null for
+ * every other expression: it must be evaluated at the call. */
+function numberLiteralOf(lowerer: Lowerer, node: ts.Expression): number | null {
+  let e = node;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (ts.isNumericLiteral(e)) return Number(e.text);
+  if (ts.isIdentifier(e)) {
+    const symbol = lowerer.checker.getSymbolAtLocation(e);
+    const declaration = symbol?.valueDeclaration;
+    if (
+      declaration &&
+      ts.isVariableDeclaration(declaration) &&
+      declaration.initializer &&
+      (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+    )
+      return numberLiteralOf(lowerer, declaration.initializer);
+  }
+  return null;
+}
+
 function fromOptions(
   lowerer: Lowerer,
   node: ts.Expression,
@@ -3540,6 +4164,10 @@ function fromOptions(
   /** An encoding initializer that is not an effect-free literal: it is
    * evaluated once at the call and checked by the runtime. */
   encodingExpr: ts.Expression | null;
+  /** The option initializers Node evaluates as the call's arguments run,
+   * in the literal's property order (an expression-valued highWaterMark or
+   * encoding): bound before the source's iterator opens. */
+  optionExprs: { kind: "hwm" | "encoding"; node: ts.Expression }[];
 } | null {
   if (!ts.isObjectLiteralExpression(node)) return null;
   let flags = 0;
@@ -3548,6 +4176,7 @@ function fromOptions(
   let encodingName: string | null = null;
   let badEncoding: string | null = null;
   let encodingExpr: ts.Expression | null = null;
+  const optionExprs: { kind: "hwm" | "encoding"; node: ts.Expression }[] = [];
   for (const prop of node.properties.nodes) {
     if (
       !ts.isPropertyAssignment(prop) ||
@@ -3564,6 +4193,7 @@ function fromOptions(
       if (lowerer.mapTypeOf(lowerer.typeOf(value))?.kind !== "f64") return null;
       flags |= 8;
       hwm = value;
+      if (numberLiteralOf(lowerer, value) === null) optionExprs.push({ kind: "hwm", node: value });
     } else if (prop.name.text === "encoding") {
       // The readable state's decoder: an effect-free literal folds to its
       // canonical name (a literal Node does not know is the constructor's
@@ -3573,6 +4203,7 @@ function fromOptions(
       const literal = encodingLiteralOf(lowerer, value);
       if (literal === null) {
         encodingExpr = value;
+        optionExprs.push({ kind: "encoding", node: value });
         continue;
       }
       if ("falsy" in literal) continue;
@@ -3587,7 +4218,7 @@ function fromOptions(
       return null;
     }
   }
-  return { flags, hwm, encoding, encodingName, badEncoding, encodingExpr };
+  return { flags, hwm, encoding, encodingName, badEncoding, encodingExpr, optionExprs };
 }
 
 /** `const Writable = stream.Writable` — a runtime stream CLASS bound
@@ -3645,6 +4276,15 @@ function unboxDynStage(lowerer: Lowerer, v: IrExpr, node: ts.Expression): IrExpr
   };
 }
 
+/** Whether the class declares (or inherits) a zero-parameter
+ * `[Symbol.asyncIterator]`, which makes its instances async iterables a
+ * pipeline source may be. */
+function classDeclaresAsyncIterator(lowerer: Lowerer, className: string): boolean {
+  const info = lowerer.classes.get(className);
+  const open = info === undefined ? null : lowerer.findMethodOn(info, "sym:asyncIterator");
+  return open !== null && open.sig.abstract !== true && open.sig.params.length === 0;
+}
+
 /** A pipeline whose first stage is checked-dynamic, lowered with that
  * stage already evaluated: `expr` is the stream it unboxes to, or, when
  * `iterable` is set, the value to pump as an iterable source. */
@@ -3669,6 +4309,30 @@ function lowerDynSourcePipeline(
   if (pipelineStageFunction(lowerer, node) !== null) return null;
   if (iterableSourceType(lowerer, node) !== null || isValueStream(lowerer, node)) return null;
   let value = lowerer.lowerExpr(node);
+  // A class instance whose class declares its own [Symbol.asyncIterator]
+  // is an async iterable, and Node's pipeline pumps it like any other
+  // iterable source. It takes the same checked-dynamic iterable path an
+  // untyped source takes (`stream.dynIterableSource` steps it), because
+  // the pump is the one already lowered for untyped iterables.
+  if (value.type.kind === "object" && classDeclaresAsyncIterator(lowerer, value.type.className)) {
+    const held = lowerer.declareHiddenLocal("%pipelineSource", DYN);
+    const ref = varRef(held.id, DYN, loc);
+    const iterable = build({ expr: ref, iterable: true });
+    return {
+      kind: "seqExpr",
+      stmts: [
+        {
+          kind: "varDecl",
+          localId: held.id,
+          init: { kind: "dynFrom", value, type: DYN, loc },
+          loc,
+        },
+      ],
+      result: iterable,
+      type: iterable.type,
+      loc,
+    };
+  }
   // A Set, a Map or a generator object is iterated through its
   // checked-dynamic value.
   if (BOXED_SOURCE_KINDS.has(value.type.kind) && lowerer.dynConvertible(value.type)) {
@@ -3727,8 +4391,10 @@ interface DynStagePlan {
   source: DynPipelineSource | null;
   /** argument values evaluated before the branches, in argument order */
   bound: ReadonlyMap<number, IrExpr>;
-  /** a typed iterable first stage's source, lowered before the branches */
+  /** a typed iterable first stage's source, lowered before the branches,
+   * and the value itself (one binding) for a stage that is handed it */
   preSource?: { closure: IrExpr; out: SyncGenType } | undefined;
+  preValue?: IrExpr | undefined;
   /** the checked-dynamic stages this branch takes as functions */
   fns: ReadonlySet<number>;
 }
@@ -3765,13 +4431,32 @@ function lowerDynStagePipeline(
   const source = src !== null && !src.iterable ? { expr: bind(src.expr), iterable: false } : src;
   const bound = new Map<number, IrExpr>();
   let preSource: DynStagePlan["preSource"];
+  let preValue: DynStagePlan["preValue"];
   for (let j = src !== null ? 1 : 0; j < stageArgs.length; j++) {
     const arg = stageArgs[j]!;
     if (pipelineStageFunction(lowerer, arg) !== null) continue;
-    if (j === 0 && iterableSourceType(lowerer, arg) !== null) {
-      const lowered = lowerIterableSource(lowerer, arg, null, loc);
+    const webElem =
+      j === 0 && pipelineStageFunction(lowerer, arg) === null
+        ? staticReadableStreamElementType(lowerer, arg)
+        : null;
+    if (webElem !== null) {
+      /* Same one binding: the web adapter the pipeline reads and the value a
+       * plain stage is handed both build from it. */
+      const sourceValue = bind(lowerer.lowerExprExpecting(arg, DYN));
+      const lowered = lowerWebStreamSourceValue(lowerer, sourceValue, webElem!, loc);
       if (lowered === null) lowerer.noLowering("pipeline over this source", arg);
       preSource = { closure: bind(lowered!.closure), out: lowered!.out };
+      preValue = sourceValue;
+      continue;
+    }
+    if (j === 0 && iterableSourceType(lowerer, arg) !== null) {
+      /* The source expression runs once: the generator the pipeline reads
+       * and the value a plain stage is handed both build from this binding. */
+      const sourceValue = bind(lowerer.lowerExpr(arg));
+      const lowered = lowerIterableSourceValue(lowerer, sourceValue, loc);
+      if (lowered === null) lowerer.noLowering("pipeline over this source", arg);
+      preSource = { closure: bind(lowered!.closure), out: lowered!.out };
+      preValue = sourceValue;
       continue;
     }
     let value = lowerer.lowerExpr(arg);
@@ -3790,7 +4475,7 @@ function lowerDynStagePipeline(
     .filter((j) => bound.get(j)!.type.kind === "dyn")
     .slice(0, MAX_DYN_FUNCTION_STAGES);
   const branch = (i: number, fns: ReadonlySet<number>): IrExpr => {
-    if (i === dynStages.length) return build({ source, bound, preSource, fns });
+    if (i === dynStages.length) return build({ source, bound, preSource, preValue, fns });
     const j = dynStages[i]!;
     const asStream = branch(i + 1, fns);
     const asFunction = branch(i + 1, new Set([...fns, j]));
@@ -5752,17 +6437,17 @@ function lowerDynSourceStage(
       },
     ];
     if (give) {
-      // the untyped function stage after the source takes the iterable
-      // itself, as Node's makeAsyncIterable answers it; a stream (a pair's
-      // readable side) goes as the generator over it, as Node iterates a
-      // stream there
+      // the function stage after the source takes the value itself, as
+      // Node's makeAsyncIterable answers an iterable (a native readable
+      // stream answers its iterator too); a stream-like JavaScript object
+      // goes as the generator over it
       const v = varRef(valueId, DYN, loc);
       body.push(
         handoffPut(
           varRef(cellId, DYN, loc),
           {
             kind: "ternary",
-            cond: { kind: "libCall", fn: "stream.dynIterableSource", args: [v], type: BOOL, loc },
+            cond: { kind: "libCall", fn: "stream.dynHandsValue", args: [v], type: BOOL, loc },
             then: v,
             else_: { kind: "dynFrom", value: varRef(genId, out, loc), type: DYN, loc },
             type: DYN,
@@ -5853,6 +6538,16 @@ function lowerIterableSource(
   } else {
     value = lowerer.lowerExpr(node);
   }
+  return lowerIterableSourceValue(lowerer, value, loc);
+}
+
+/** The source stage over an already-lowered pipeline source value: the
+ * generator the pipeline reads. */
+function lowerIterableSourceValue(
+  lowerer: Lowerer,
+  value: IrExpr,
+  loc: SrcLoc,
+): { closure: IrExpr; out: SyncGenType } | null {
   const srcT = value.type;
   const elemT: IrType | null =
     srcT.kind === "func" && srcT.ret.kind === "generator"
@@ -5960,6 +6655,79 @@ function lowerIterableSource(
   };
 }
 
+/** A source stage that also hands the source value itself to the next
+ * function stage, as Node's makeAsyncIterable passes an iterable on: the
+ * stage still answers the generator the pipeline reads, and a plain stage
+ * after it takes the value the source was declared with. */
+function handoffSourceStage(
+  lowerer: Lowerer,
+  inner: IrExpr,
+  out: SyncGenType,
+  value: IrExpr,
+  cell: IrLocal,
+  loc: SrcLoc,
+): IrExpr {
+  const genT = funcOf([], out);
+  const key = `pipelineSourceHandoff:${typeKey(value.type)}:${typeKey(out)}`;
+  let name = lowerer.valueHelpers.get(key);
+  if (!name) {
+    name = `%stream.pipelineSourceHandoff.${lowerer.valueHelpers.size}`;
+    lowerer.valueHelpers.set(key, name);
+    const frame = new LiftedFrame(loc);
+    const valueId = frame.local("value", DYN, false);
+    const cellId = frame.local("cell", DYN, false);
+    const genId = frame.local("gen", genT, false);
+    const body: IrStmt[] = [
+      handoffPut(varRef(cellId, DYN, loc), varRef(valueId, DYN, loc), loc),
+      {
+        kind: "return",
+        value: { kind: "callValue", callee: varRef(genId, genT, loc), args: [], type: out, loc },
+        loc,
+      },
+    ];
+    for (const id of [valueId, cellId, genId]) frame.locals.find((l) => l.id === id)!.boxed = true;
+    lowerer.liftedFns.push({
+      name,
+      params: [],
+      returnType: out,
+      captures: [
+        { localId: valueId, name: "value", type: DYN },
+        { localId: cellId, name: "cell", type: DYN },
+        { localId: genId, name: "gen", type: genT },
+      ],
+      locals: frame.locals,
+      body,
+      loc,
+    });
+  }
+  const valueLocal = lowerer.declareHiddenLocal("%pipelineSrc", DYN);
+  const genLocal = lowerer.declareHiddenLocal("%pipelineGen", genT);
+  valueLocal.boxed = true;
+  genLocal.boxed = true;
+  cell.boxed = true;
+  return {
+    kind: "seqExpr",
+    stmts: [
+      {
+        kind: "varDecl",
+        localId: valueLocal.id,
+        init: { kind: "dynFrom", value, type: DYN, loc },
+        loc,
+      },
+      { kind: "varDecl", localId: genLocal.id, init: inner, loc },
+    ],
+    result: {
+      kind: "closure",
+      fnName: name,
+      captures: [valueLocal.id, cell.id, genLocal.id],
+      type: genT,
+      loc,
+    },
+    type: genT,
+    loc,
+  };
+}
+
 /** The lowered function stages of a pipeline: the libcall head [n, k,
  * positions, flags, mask, streams..., stages..., helpers..., box?,
  * (signal, abort)?], the destination's type (the last stream, or the
@@ -5975,6 +6743,27 @@ interface PipelineStagesLowering {
   dest: 0 | 1 | 2 | 3;
   destPromise: (IrType & { kind: "promise" }) | null;
   wrap: (call: IrExpr) => IrExpr;
+}
+
+/** The async-protocol interface a plain pipeline stage's source parameter
+ * is declared with, or null. Those types hold a compiled generator in
+ * typed code, which the checked-dynamic stage call cannot rebuild from
+ * the stream or generator the pipeline passes it. */
+const ASYNC_PROTOCOL_PARAMETERS: ReadonlySet<string> = new Set([
+  "AsyncIterable",
+  "AsyncIterableIterator",
+  "AsyncIterator",
+  "AsyncGenerator",
+]);
+
+function asyncProtocolParameterName(
+  lowerer: Lowerer,
+  param: ts.ParameterDeclaration,
+): string | null {
+  const type = lowerer.checker.getTypeAtLocation(param.name);
+  const symbol = type.getAliasSymbol() ?? type.getSymbol();
+  const name = symbol === undefined ? undefined : ts.symbolName(symbol);
+  return name !== undefined && ASYNC_PROTOCOL_PARAMETERS.has(name) ? name : null;
 }
 
 /** pipeline(...) with function stages (pipeline.js). A function may
@@ -6016,6 +6805,9 @@ function lowerPipelineStages(
   // before all stages, so when a stage precedes a stream the arguments
   // are bound to locals first, keeping JavaScript's evaluation order.
   const argOrder: { list: IrExpr[]; index: number }[] = [];
+  /* A source value that is handed to a plain stage as well as read by the
+   * generator: bound once, so an effectful source expression runs once. */
+  const sourceValueDecls: IrStmt[] = [];
   // An untyped stage followed by an untyped function stage hands its value
   // over through one cell per call (DynStageHandoff).
   let handoffCell: IrLocal | null = null;
@@ -6023,10 +6815,31 @@ function lowerPipelineStages(
     handoffCell ??= lowerer.declareHiddenLocal("%pipelineHandoff", DYN);
     return varRef(handoffCell.id, DYN, loc);
   };
+  const bindSourceValue = (init: IrExpr): IrExpr => {
+    const local = lowerer.declareHiddenLocal("%pipelineSrcValue", init.type);
+    sourceValueDecls.push({ kind: "varDecl", localId: local.id, init, loc: init.loc });
+    return varRef(local.id, init.type, init.loc);
+  };
   let takes = false;
+  // Whether the j-th argument is a plain function stage (the branch below
+  // that lowers the function value and lets the checked-dynamic stage call
+  // it): a function that is not an async generator, after the source
+  // position. A stage that hands its result over through the handoff cell
+  // gives it to such a stage too, as Node's pipeline passes a transform's
+  // returned async iterable itself.
+  const plainStageAt = (i: number): boolean => {
+    if (i <= 0 || i >= stageArgs.length || preLowered?.has(i) === true) return false;
+    if (plan?.fns.has(i) === true) return false;
+    const f = pipelineStageFunction(lowerer, stageArgs[i]!);
+    if (f === null) return false;
+    const isLastI = i === stageArgs.length - 1;
+    const isAsyncI = (f.modifiers?.nodes ?? []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
+    const isGenI = !ts.isArrowFunction(f) && f.asteriskToken !== undefined;
+    return !isAsyncI || (!isGenI && !isLastI);
+  };
   for (let j = 0; j < stageArgs.length; j++) {
     const arg = stageArgs[j]!;
-    const givesToNext = plan?.fns.has(j + 1) === true;
+    const givesToNext = plan?.fns.has(j + 1) === true || plainStageAt(j + 1);
     if (j === 0 && dynSource !== undefined) {
       const source = lowerDynSourceStage(
         lowerer,
@@ -6092,13 +6905,41 @@ function lowerPipelineStages(
       !preLowered?.has(j) &&
       (syncSourceFn || (fn === null && iterableSourceType(lowerer, arg) !== null))
     ) {
-      const source =
-        (syncSourceFn ? undefined : plan?.preSource) ??
-        lowerIterableSource(lowerer, arg, syncSourceFn ? fn : null, loc);
+      // A source value followed by a function stage hands that value to the
+      // stage itself, as Node's makeAsyncIterable passes an iterable on; the
+      // source stage still answers the generator the pipeline reads. A
+      // source function's own result and a checked-dynamic plan's source
+      // keep the generator.
+      let source: { closure: IrExpr; out: SyncGenType } | null;
+      let handed: IrExpr | null = null;
+      const webElem =
+        !syncSourceFn && fn === null ? staticReadableStreamElementType(lowerer, arg) : null;
+      if (syncSourceFn) {
+        source = lowerIterableSource(lowerer, arg, fn, loc);
+      } else if (plan?.preSource !== undefined) {
+        source = plan.preSource;
+      } else if (webElem !== null) {
+        let value: IrExpr = lowerer.lowerExprExpecting(arg, DYN);
+        if (givesToNext) value = bindSourceValue(value);
+        source = lowerWebStreamSourceValue(lowerer, value, webElem, loc);
+        if (givesToNext) handed = value;
+      } else {
+        let value = lowerer.lowerExpr(arg);
+        if (givesToNext) value = bindSourceValue(value);
+        source = lowerIterableSourceValue(lowerer, value, loc);
+        if (givesToNext) handed = value;
+      }
       if (source === null) lowerer.noLowering("pipeline over this source", arg);
+      if (plan?.preValue !== undefined && givesToNext) handed = plan.preValue;
+      let closure = source!.closure;
+      if (handed !== null) {
+        takes = true;
+        handoffCell ??= lowerer.declareHiddenLocal("%pipelineHandoff", DYN);
+        closure = handoffSourceStage(lowerer, closure, source!.out, handed, handoffCell, loc);
+      }
       positions += 1;
       argOrder.push({ list: stages, index: stages.length });
-      stages.push(source!.closure);
+      stages.push(closure);
       srcT = source!.out;
       continue;
     }
@@ -6134,18 +6975,125 @@ function lowerPipelineStages(
       srcT = stream.type;
       continue;
     }
+    // A synchronous source function: pipeline calls it with { signal } and
+    // pumps what it returns — a stream, an iterable or an async iterable — so
+    // the first stage is the checked-dynamic source stage, whose runtime
+    // answers Node's invalid-return error for anything else.
+    const sourceIsAsync = (fn.modifiers?.nodes ?? []).some(
+      (m) => m.kind === ts.SyntaxKind.AsyncKeyword,
+    );
+    const sourceIsGen = !ts.isArrowFunction(fn) && fn.asteriskToken !== undefined;
+    if (j === 0 && srcT === null && !sourceIsAsync && !sourceIsGen) {
+      const value = lowerer.lowerExpr(arg);
+      const dynValue: IrExpr =
+        value.type.kind === "dyn" ? value : { kind: "dynFrom", value, type: DYN, loc };
+      const source = lowerDynSourceStage(
+        lowerer,
+        dynValue,
+        loc,
+        givesToNext ? cellRef() : undefined,
+      );
+      if (source === null) lowerer.noLowering("a pipeline source function with this result", arg);
+      takes = givesToNext;
+      mask |= 1 << stages.length;
+      positions += 1;
+      argOrder.push({ list: stages, index: stages.length });
+      stages.push(source!.closure);
+      srcT = source!.out;
+      continue;
+    }
     const isLast = j === stageArgs.length - 1;
     const isAsync = (fn.modifiers?.nodes ?? []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
     const isGen = !ts.isArrowFunction(fn) && fn.asteriskToken !== undefined;
-    if (!isAsync || (!isGen && !isLast)) {
+    // A stage that is not an async generator (a plain function, an async
+    // function that is not the destination, a synchronous generator) is
+    // Node's plain function stage: pipelineImpl calls it with the previous
+    // stage's stream or async iterable and requires an async iterable back
+    // (ERR_INVALID_RETURN_VALUE otherwise); a destination's promise settles
+    // the pipeline's value and an async iterable it returns is pumped into
+    // the PassThrough pipeline() answers. The checked-dynamic stage runs
+    // exactly that protocol, so the stage is lowered as the function value
+    // it is and the runtime drives it.
+    const plain = !isAsync || (!isGen && !isLast);
+    if (plain && srcT === null && !isLast && preLowered?.has(0) !== true) {
+      // Node's source branch: the function is called with { signal } while
+      // the pipeline is set up and must answer an iterable (sync or async)
+      // or a stream, which is read as an async iterable; another value
+      // throws ERR_INVALID_RETURN_VALUE naming the source.
+      const fnValue = lowerer.lowerExprExpecting(arg, DYN);
+      const source = lowerDynSourceStage(
+        lowerer,
+        fnValue,
+        loc,
+        givesToNext ? cellRef() : undefined,
+      );
+      if (source === null) lowerer.noLowering("pipeline over this source", arg);
+      takes = givesToNext;
+      mask |= 1 << stages.length;
+      positions += 1;
+      argOrder.push({ list: stages, index: stages.length });
+      stages.push(source!.closure);
+      srcT = source!.out;
+      continue;
+    }
+    if (plain && srcT !== null) {
+      // A source parameter typed as one of the async-protocol interfaces
+      // is the pipeline's own object held as a compiled generator, which
+      // the checked-dynamic call cannot rebuild from the stream or
+      // generator the stage receives: the typed stage takes the fence.
+      const sourceParam = fn.parameters.nodes[0];
+      const protocol =
+        sourceParam !== undefined && ts.isIdentifier(sourceParam.name)
+          ? asyncProtocolParameterName(lowerer, sourceParam)
+          : null;
+      if (protocol === null) {
+        const take = takes;
+        const give = givesToNext && !isLast;
+        takes = give;
+        const fnValue = lowerer.lowerExprExpecting(arg, DYN);
+        const lowered = lowerDynFunctionStage(
+          lowerer,
+          fnValue,
+          srcT,
+          j,
+          isLast,
+          loc,
+          take || give ? { cell: cellRef(), take, give } : undefined,
+        );
+        mask |= 1 << stages.length;
+        positions += 2 ** j;
+        argOrder.push({ list: stages, index: stages.length });
+        stages.push(lowered.closure);
+        if (isLast) {
+          // its result is classified at run time: a promise settles the
+          // pipeline's value, and an async iterable is pumped into the
+          // PassThrough
+          const genT = dynStageGenType();
+          const helpers = fromGenHelpers(lowerer, genT, loc);
+          if (!helpers) lowerer.noLowering("a pipeline destination with this generator type", arg);
+          helperArgs.push(helpers![0]!, helpers![1]!, helpers![2]!);
+          dest = 3;
+          destPromise = { kind: "promise", inner: DYN };
+          srcT = null;
+        } else {
+          srcT = lowered.out;
+        }
+        continue;
+      }
       lowerer.noLowering(
-        isLast
-          ? "a pipeline destination that is not an async function"
-          : srcT === null
-            ? "a pipeline source function that is not an async generator function"
-            : "pipeline stages that are not async generator functions",
+        `a pipeline stage whose source parameter is typed '${protocol}'`,
+        sourceParam!,
+        "type the source parameter as the stream the stage receives, or write the stage as async function* (source)",
+      );
+    }
+    if (plain) {
+      // The source branch above handles a plain function followed by other
+      // stages; a lone function is Node's source branch with no stage after
+      // it, whose result the pipeline would answer itself.
+      lowerer.noLowering(
+        "a pipeline whose only stage is a plain function",
         arg,
-        "write the stage as async function* (source) { for await (const chunk of source) ... }",
+        "give the pipeline a stage after the source: a stream, or an async function whose value settles the pipeline",
       );
     }
     const optionsAt = srcT === null ? 0 : 1;
@@ -6206,7 +7154,7 @@ function lowerPipelineStages(
   } else if (dest === 3) {
     helperArgs.push(dynStageIterHelper(lowerer, loc));
   }
-  const argDecls: IrStmt[] = [];
+  const argDecls: IrStmt[] = [...sourceValueDecls];
   const firstStage = argOrder.findIndex((a) => a.list === stages);
   if (firstStage >= 0 && argOrder.slice(firstStage).some((a) => a.list === streams)) {
     for (const a of argOrder) {
@@ -8732,12 +9680,12 @@ export function lowerStreamMethodCall(
         "one literal encoding is the supported form",
       );
     }
-    const enc = bufEncoding(lowerer, "setEncoding", args[0]!);
+    const enc = lowerEncodingArgument(lowerer, args[0]!);
     const receiver = streamReceiverExpr(lowerer, access.expression);
     return {
       kind: "libCall",
       fn: "readable.setEncoding",
-      args: [receiver, strLit(enc, loc)],
+      args: [receiver, enc],
       type: receiver.type,
       loc,
     };

@@ -100,6 +100,7 @@ const EXPR_FIELDS: Classified<IrExpr> = {
   fieldAbsent: { unionId: "other" },
   unionWrap: { unionId: "other" },
   unionRetype: { unionId: "other", fromId: "other" },
+  arrayRetype: { unionId: "other", fallback: "callee" },
   unionFuncEq: { unionId: "other" },
   caughtTest: { className: "other" },
   caughtCheck: { className: "other" },
@@ -110,6 +111,7 @@ const EXPR_FIELDS: Classified<IrExpr> = {
   unionEq: { unionId: "other" },
   jsonStringify: { indent: "other" },
   dynCheck: { inferredSite: "other", pathKey: "other" },
+  libCall: { fn: "other" },
 };
 
 const STMT_FIELDS: Classified<IrStmt> = {
@@ -180,6 +182,7 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "classes[].symbolFields[].field": "other",
   "classes[].symbolFields[].globalId": "other",
   "classes[].symbolFields[].wellKnown": "other",
+  "classes[].symbolFields[].registry": "other",
   "classes[].fields[].name": "other",
   "classes[].methods[]": "method",
   "classes[].prototypeNames[]": "other",
@@ -253,6 +256,7 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "nodeIsland.modules.links[].path": "other",
   "nodeIsland.modules.links[].target": "other",
   "sloppyDynWrites[]": "other",
+  "sloppyArrayWrites[]": "other",
   "inferredFactFiles[].file": "other",
   "inferredFactFiles[].pkg": "other",
   "declOrigins[]": "other",

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/tls-secure-context-optional-cert-evaluated-once.ts"
+ ],
+ "diags": []
+}

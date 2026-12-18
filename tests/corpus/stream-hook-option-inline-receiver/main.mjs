@@ -1,0 +1,11 @@
+import { Transform } from "node:stream";
+const other = { name: "other" };
+const t = new Transform({ transform(chunk, enc, cb) { console.log("transform", this === t, this === other, this === undefined, chunk.toString()); cb(null, chunk); } });
+const f = t._transform;
+console.log("read", typeof f, f === t._transform);
+f.call(other, Buffer.from("d1"), "buffer", (err, data) => console.log("detached cb", err === null, data.toString()));
+f.call(undefined, Buffer.from("d2"), "buffer", (err, data) => console.log("detached2 cb", err === null, data.toString()));
+t.resume();
+t.on("finish", () => console.log("finish"));
+t.end("m");
+setTimeout(() => console.log("done"), 100);

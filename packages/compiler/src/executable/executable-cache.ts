@@ -18,9 +18,18 @@ import type { FrontendInputSnapshot } from "../frontend/input-tracker.js";
 import { frontendInputsStillMatch, validFrontendInputSnapshot } from "../frontend/input-tracker.js";
 import { compilerReleaseVersion } from "../library/sidecar.js";
 import { nativeArtifactDependenciesStillMatch } from "../backend/native/artifact-stamps.js";
-import { type NativeArtifactDependency } from "../backend/native/contracts.js";
+import {
+  type NativeArtifactDependency,
+  type NativeSymbolOrderState,
+} from "../backend/native/contracts.js";
+import { runtimeSymbolOrderRequired } from "../backend/linker.js";
 import { optimizationKeyParts } from "../backend/optimization.js";
-import { type TargetCpu, cpuDispatchKeyParts, targetCpuKeyParts } from "../backend/target-cpu.js";
+import {
+  type TargetCpu,
+  cpuDispatchKeyParts,
+  targetCpuKeyParts,
+  wasmSimdKeyParts,
+} from "../backend/target-cpu.js";
 import { laneShapesFromEnvironment, laneShapesKeyParts } from "../ir/lane-plans.js";
 import { nativeBuildPartitions } from "../backend/native-codegen-core.js";
 import { privateSiblingPath } from "../backend/build-cache.js";
@@ -65,8 +74,16 @@ export interface EarlyExecutableNativeFeatures {
   bigintBytes: boolean;
   fileHandle: boolean;
   fetch: boolean;
+  proxy?: boolean;
+  urlPattern?: boolean;
+  webSocket?: boolean;
   eventTarget?: boolean;
   wasm?: boolean;
+  /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI). */
+  wasmJspi?: boolean;
+  /** The Node-API addon host (scr_napi.c) and the executable's exported
+   * napi_* symbols: a program that loads an addon through process.dlopen. */
+  napi?: boolean;
   warningReplace?: boolean;
   promiseRejectDyn?: boolean;
   jsObjectModel?: boolean;
@@ -96,6 +113,11 @@ export interface EarlyExecutableNativeFeatures {
   streamPipeEvents?: boolean;
   /** fs stream options that can hold a signal: SCR_FS_STREAM_SIGNAL. */
   fsStreamSignal?: boolean;
+  /** The IncomingMessage body bridge, the http unit's only code that
+   * reaches the stream unit: SCR_HTTP_BODY_ITER. */
+  httpBodyIter?: boolean;
+  /** assert.ifError: the SCR_ASSERT_INSPECT_OPS build of scr_inspect.c. */
+  assertIfErrorDyn?: boolean;
   /** The spawnSync result's `.error` errnoException fields: SCR_CHILD_ERR_FIELDS. */
   childErrorFields?: boolean;
   /** A child output stream's flowing state: SCR_CHILD_STREAM_FLOW. */
@@ -130,6 +152,7 @@ export interface EarlyExecutableNativeFeatures {
   typeOrigins?: boolean;
   conversionTrace?: boolean;
   dynForAwait?: boolean;
+  dynArrayIter?: boolean;
   dynCollections?: boolean;
   dynIntegrityQueries?: boolean;
   reflectProtoTarget?: boolean;
@@ -138,9 +161,16 @@ export interface EarlyExecutableNativeFeatures {
   recordViewFrozen?: boolean;
   genBind?: boolean;
   genReceiver?: boolean;
+  /** Native i64/u64 accessors and formatting (scr_ints.c). Absent (false)
+   * otherwise. */
+  ints?: boolean;
   /** The kept-source read of a record-to-record conversion:
    * scr_record_source_get.c. Absent (false) otherwise. */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c). */
+  tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c). */
+  floatDigits?: boolean;
   /** A join of an array of strings: scr_arr_join_str.c. Absent (false)
    * otherwise. */
   arrJoinStr?: boolean;
@@ -151,6 +181,7 @@ export interface EarlyExecutableNativeFeatures {
   webStreams?: boolean;
   /** filehandle.readableWebStream: scr_fs_web_stream.c. */
   fsWebStream?: boolean;
+  fsUtf8Stream?: boolean;
   webBodies?: boolean;
   abortSignal?: boolean;
   utilTiming?: boolean;
@@ -252,6 +283,10 @@ interface EarlyExecutableCacheStamp {
   libnode?: string;
   /** How a --profile-use build's profile matched, which a cache hit reports. */
   profileMatch?: NativeProfileMatch;
+  /** Whether the link that produced the executable applied the symbol ordering
+   * file the program needed. CI fails a link that drops one, so its reader
+   * must not restore an entry that recorded the drop. */
+  symbolOrder?: NativeSymbolOrderState;
   /** The partitions the executable was linked from (native-codegen-core.ts
    * nativeBuildPartitions; one for a module small enough to stay whole, and
    * left out of a link of a single native object). Part of the entry rather
@@ -266,12 +301,18 @@ export interface EarlyExecutableCacheOptions {
   outDir: string;
   outPath: string;
   emitIr: boolean;
+  /** The digest of a module supplied without the frontend
+   * (CompileOptions.fromModule); omitted for every other build. */
+  moduleDigest?: string;
   sanitize: boolean;
   backend: "llvm";
   /** Omitted is the historical release posture and preserves v1 keys. */
   optimization?: "dev" | "speed";
   /** Omitted retains the unstripped executable's historical cache key. */
   strip?: true;
+  /** The dev build's debug info: line tables or locals too. Omitted is the
+   * default, line tables. */
+  debugInfo?: "full" | "line-tables";
   /** Omitted unless --static is set. */
   staticLink?: true;
   /** Omitted for the default Windows console subsystem. */
@@ -296,6 +337,8 @@ export interface EarlyExecutableCacheOptions {
   targetCpu?: TargetCpu;
   /** Omitted for builds without runtime CPU dispatch. */
   cpuDispatch?: true;
+  /** Omitted for a WASI module with its default SIMD128 target feature. */
+  wasmSimd?: false;
   /** Omitted without --profile-generate/--profile-use; otherwise the
    * pattern, or the digest of the profile's bytes. */
   profile?: string;
@@ -396,6 +439,8 @@ export interface EarlyExecutableCacheHit {
 
 export interface EarlyExecutableCachePublish extends EarlyExecutableCacheHit {
   nativeDependencies?: NativeArtifactDependency[];
+  /** Set when the link had a symbol ordering file to apply. */
+  symbolOrder?: NativeSymbolOrderState;
   /** The partitions the native helper compiled, when the build divided the
    * module; omitted when it linked one object. */
   partitions?: number;
@@ -479,6 +524,12 @@ function validNativeFeatures(value: unknown): value is EarlyExecutableNativeFeat
   );
 }
 
+function validSymbolOrder(value: unknown): value is NativeSymbolOrderState {
+  if (value === null || typeof value !== "object") return false;
+  const order = value as Record<string, unknown>;
+  return typeof order.required === "boolean" && typeof order.applied === "boolean";
+}
+
 function cacheKey(options: EarlyExecutableCacheOptions): string {
   const ffiParts: (string | Uint8Array)[] =
     options.ffiProfile === null
@@ -489,10 +540,12 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     resolve(options.outDir),
     resolve(options.outPath),
     options.emitIr ? "emit-ir" : "no-ir",
+    ...(options.moduleDigest === undefined ? [] : [`module:${options.moduleDigest}`]),
     options.sanitize ? "sanitize" : "plain",
     "static",
     options.backend,
     ...optimizationKeyParts(options.optimization),
+    ...(options.debugInfo === undefined ? [] : [`debug-info:${options.debugInfo}`]),
     ...(options.strip ? ["strip"] : []),
     ...(options.staticLink ? ["static-link"] : []),
     ...(options.windowsSubsystem === "gui" ? ["windows-subsystem-gui"] : []),
@@ -503,6 +556,7 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     ...(options.exceptions === "rare" ? ["exceptions-rare"] : []),
     ...targetCpuKeyParts(options.targetCpu),
     ...cpuDispatchKeyParts(options.cpuDispatch),
+    ...wasmSimdKeyParts(options.wasmSimd),
     ...laneShapesKeyParts(laneShapesFromEnvironment()),
     ...(options.profile !== undefined ? [options.profile] : []),
     ...(options.functionLayout !== undefined ? [`layout:${options.functionLayout}`] : []),
@@ -544,7 +598,9 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
     .update(resolve(options.outPath))
     .update("\0")
     .update(options.emitIr ? "emit-ir" : "no-ir")
-    .update("\0")
+    .update("\0");
+  if (options.moduleDigest !== undefined) hash.update(`module:${options.moduleDigest}\0`);
+  hash
     .update(options.sanitize ? "sanitize" : "plain")
     .update("\0")
     .update("static")
@@ -552,6 +608,7 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
     .update(options.backend)
     .update("\0");
   for (const part of optimizationKeyParts(options.optimization)) hash.update(`${part}\0`);
+  if (options.debugInfo !== undefined) hash.update(`debug-info:${options.debugInfo}\0`);
   if (options.strip) hash.update("strip\0");
   if (options.staticLink) hash.update("static-link\0");
   if (options.windowsSubsystem === "gui") hash.update("windows-subsystem-gui\0");
@@ -562,6 +619,7 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
   if (options.exceptions === "rare") hash.update("exceptions-rare\0");
   for (const part of targetCpuKeyParts(options.targetCpu)) hash.update(`${part}\0`);
   for (const part of cpuDispatchKeyParts(options.cpuDispatch)) hash.update(`${part}\0`);
+  for (const part of wasmSimdKeyParts(options.wasmSimd)) hash.update(`${part}\0`);
   for (const part of laneShapesKeyParts(laneShapesFromEnvironment())) hash.update(`${part}\0`);
   if (options.profile !== undefined) hash.update(`${options.profile}\0`);
   if (options.functionLayout !== undefined) hash.update(`layout:${options.functionLayout}\0`);
@@ -790,6 +848,7 @@ async function readExecutableCache(
       (stamp.nativeDependencies !== null && !Array.isArray(stamp.nativeDependencies)) ||
       (stamp.partitions !== undefined &&
         (!Number.isInteger(stamp.partitions) || stamp.partitions < 1)) ||
+      (stamp.symbolOrder !== undefined && !validSymbolOrder(stamp.symbolOrder)) ||
       (stamp.files.ir !== null) !== options.emitIr ||
       stampIntegrity(unsigned) !== integrity ||
       (stamp.native.nodeIsland === true &&
@@ -798,6 +857,18 @@ async function readExecutableCache(
         validateRoute === undefined ? stamp.frontend : routedFrontendCandidate(stamp.frontend),
         executableFrontendOutputExclusions(options, stamp.native.backend),
       )
+    )
+      return null;
+
+    // A link that dropped the symbol ordering file the program needed is a
+    // warning outside CI and an error in it. CI must not answer such a build
+    // from an entry a local link published, or the failure would never run:
+    // the build relinks and reports it.
+    if (
+      stamp.files.executable !== null &&
+      stamp.symbolOrder?.required === true &&
+      !stamp.symbolOrder.applied &&
+      runtimeSymbolOrderRequired()
     )
       return null;
 
@@ -1145,6 +1216,7 @@ export async function publishEarlyExecutableCache(
         ...(debugSymbols === undefined ? {} : { debugSymbols }),
       },
       nativeDependencies: executable === null ? null : result.nativeDependencies!,
+      ...(result.symbolOrder === undefined ? {} : { symbolOrder: result.symbolOrder }),
       native: result.native,
       ...(executable !== null && result.partitions !== undefined
         ? { partitions: result.partitions }

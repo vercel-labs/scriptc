@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-read-throws-many/main.ts"
+ ],
+ "diags": []
+}

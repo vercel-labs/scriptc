@@ -1,5 +1,7 @@
+import { voidThunkValue } from "../void-thunk.js";
 import { keyedHelperName } from "../stable-names.js";
 import { stdinKeypressListener } from "./readline.js";
+import { lowerWithCheckedParams } from "./child-process-methods.js";
 import { envSnapshotHelper, lowerProcessLoadEnvFile } from "./environment.js";
 import {
   dynUndefinedExpr,
@@ -16,7 +18,12 @@ import { isTimerHandleTyped } from "./timers.js";
 import * as ts from "../../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { requestGeneralStreamSurface } from "../general-streams.js";
-import { isGeneralNodeStreamInterface } from "../../type-mapper.js";
+import {
+  isDeclaredInAmbientModule,
+  isDeclaredInAmbientNamespace,
+  isGeneralNodeStreamInterface,
+} from "../../type-mapper.js";
+import { knownBufEncoding, lowerEncodingArgument } from "../containers/bytes.js";
 import { type Lowerer, own } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import { isSafeToDiscard } from "../expressions/evaluation-safety.js";
@@ -24,6 +31,7 @@ import { resultIsDiscarded } from "../call-position.js";
 import { defaultAfterUndefined, lowerStaticallyUndefinedArgument } from "../optional-arguments.js";
 import { voidizedCallback } from "../lower-server.js";
 import {
+  BIGINT_T,
   BOOL,
   BYTES_U8,
   DYN,
@@ -297,10 +305,176 @@ export function programPatchesStdio(lowerer: Lowerer): boolean {
   return found;
 }
 
+/** Whether the program may write `process.hrtime` or its `bigint` member
+ * (fail closed). A direct `process.hrtime.bigint()` call site compiles to the
+ * runtime's clock, which is only Node's answer while nothing can replace
+ * the member. So the fact is set by any write that could reach it: an
+ * assignment (any operator), delete, or increment/decrement whose target is
+ * the hrtime object, the process global's `hrtime` member, or any value of a
+ * type that may hold the hrtime (untyped, or callable with a `bigint`
+ * member — an inferred alias keeps that shape), through dot or bracket
+ * access; and any `Object.assign`/`defineProperty`/`defineProperties` or
+ * `Reflect.set` on such a value. Such a program keeps the dynamic call,
+ * which reads the live member. Cached per program. */
+export function programPatchesHrtime(lowerer: Lowerer): boolean {
+  if (lowerer.patchesHrtime !== null) return lowerer.patchesHrtime;
+  let found = false;
+  /** Whether a value could be the hrtime object. */
+  const isHrtimeValue = (recv: ts.Expression): boolean => {
+    const bare = withoutParenthesesTypeWrappers(recv);
+    if (ts.isPropertyAccessExpression(bare)) {
+      if (lowerer.stdlibGlobalMember(bare, "process") === "hrtime") return true;
+    }
+    if (lowerer.isStdlibGlobal(bare, "process")) return true;
+    try {
+      const type = lowerer.typeOf(recv);
+      if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
+      // process.hrtime's type is a callable with a `bigint` member; an
+      // inferred alias of it keeps that shape.
+      if (
+        lowerer.checker.getCallSignatures(type).length > 0 &&
+        lowerer.checker.getPropertyOfType(type, "bigint") !== undefined
+      )
+        return true;
+      return lowerer.mapTypeOf(type)?.kind === "dyn";
+    } catch (e) {
+      // A checker panic cannot prove the write absent: fail closed.
+      if (!isCheckerPanic(e)) throw e;
+      return true;
+    }
+  };
+  const isProcessGlobal = (expr: ts.Expression): boolean =>
+    lowerer.isStdlibGlobal(withoutParenthesesTypeWrappers(expr), "process");
+  /** Whether a write target can reach the hrtime member. */
+  const isTarget = (node: ts.Expression): boolean => {
+    if (ts.isPropertyAccessExpression(node)) {
+      if (node.name.text === "hrtime" && isProcessGlobal(node.expression)) return true;
+      // Any member of the hrtime object could be the one that matters
+      // (`bigint`), or change whether it is callable.
+      return !isProcessGlobal(node.expression) && isHrtimeValue(node.expression);
+    }
+    if (ts.isElementAccessExpression(node)) {
+      if (isProcessGlobal(node.expression)) {
+        const key = node.argumentExpression;
+        // A computed key cannot be proven not to be "hrtime".
+        return key === undefined || !ts.isStringLiteralLike(key) || key.text === "hrtime";
+      }
+      return isHrtimeValue(node.expression);
+    }
+    return false;
+  };
+  /** The name of a global constructor receiver (`Object`, `Reflect`,
+   * `globalThis.Object`, …), or null. */
+  const globalCtorName = (expr: ts.Expression): string | null => {
+    const bare = withoutParenthesesTypeWrappers(expr);
+    if (ts.isIdentifier(bare)) return lowerer.isStdlibGlobal(bare, bare.text) ? bare.text : null;
+    if (ts.isPropertyAccessExpression(bare) && ts.isIdentifier(bare.expression)) {
+      const root = bare.expression;
+      if (root.text === "globalThis" && lowerer.isStdlibGlobal(root, "globalThis")) {
+        return bare.name.text;
+      }
+    }
+    return null;
+  };
+  /** Object.assign/defineProperty/defineProperties and Reflect.set on a
+   * value that could hold the hrtime object install or replace the member. */
+  const isMemberInstall = (node: ts.CallExpression): boolean => {
+    const callee = withoutParenthesesTypeWrappers(node.expression);
+    if (!ts.isPropertyAccessExpression(callee)) return false;
+    const method = callee.name.text;
+    const base = globalCtorName(callee.expression);
+    const installs =
+      (base === "Object" &&
+        (method === "assign" || method === "defineProperty" || method === "defineProperties")) ||
+      (base === "Reflect" && method === "set");
+    if (!installs) return false;
+    const target = node.arguments.nodes[0];
+    return target !== undefined && isHrtimeValue(target);
+  };
+  const walk = (node: ts.Node): void => {
+    if (found) return;
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      isTarget(node.left)
+    ) {
+      found = true;
+      return;
+    }
+    if (ts.isDeleteExpression(node) && isTarget(node.expression)) {
+      found = true;
+      return;
+    }
+    if (
+      ts.isPrefixUnaryExpression(node) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken ||
+        node.operator === ts.SyntaxKind.MinusMinusToken) &&
+      isTarget(node.operand)
+    ) {
+      found = true;
+      return;
+    }
+    if (ts.isCallExpression(node) && isMemberInstall(node)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, walk);
+  };
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    walk(sf);
+    if (found) break;
+  }
+  lowerer.patchesHrtime = found;
+  return found;
+}
+
 /** The pinned Node release the runtime reports as process.versions.node
  * (packages/runtime/src/scr_lib.c SCR_NODE_COMPAT_VERSION, kept equal to
  * internal/compatibility/node-v24.json by test/node-pin.test.ts). */
 export const NODE_COMPAT_VERSION = "24.22.1";
+
+/** Whether an expression names the std IN stream: the global itself, an
+ * alias or a parameter of tty.ReadStream (or the fallback declarations'
+ * StdinStream). The value is the process stream scalar like stdout's, but
+ * only stdin has the read side (pause, read, setEncoding, 'data'). */
+export function isStdinStreamValue(lowerer: Lowerer, node: ts.Expression): boolean {
+  if (processStreamMemberOf(lowerer, node) === "stdin") return true;
+  const seen = new Set<ts.Type>();
+  const derives = (type: ts.Type, depth: number): boolean => {
+    if (depth > 8 || seen.has(type)) return false;
+    seen.add(type);
+    if (type.isUnionType() || type.isIntersectionType())
+      return ts.constituentTypes(type).some((part) => derives(part, depth + 1));
+    const sym = type.getSymbol();
+    if (sym !== undefined && isStdinStreamSymbol(lowerer, sym)) return true;
+    if (type.isClassOrInterface()) {
+      for (const base of lowerer.checker.getBaseTypes(type))
+        if (derives(base, depth + 1)) return true;
+    }
+    return false;
+  };
+  return derives(lowerer.checker.getNonNullableType(lowerer.typeOf(node)), 0);
+}
+
+function isStdinStreamSymbol(lowerer: Lowerer, symbol: ts.Symbol): boolean {
+  return symbol.declarations.some((declaration) => {
+    const name =
+      declaration.name !== undefined && ts.isIdentifier(declaration.name)
+        ? declaration.name.text
+        : ts.symbolName(symbol);
+    if (!(ts.isInterfaceDeclaration(declaration) || ts.isClassDeclaration(declaration)))
+      return false;
+    if (!lowerer.isStdlibFile(ts.getSourceFileOfNode(declaration))) return false;
+    if (name === "StdinStream") return true;
+    return (
+      name === "ReadStream" &&
+      (isDeclaredInAmbientModule(declaration, "tty") ||
+        isDeclaredInAmbientNamespace(declaration, "NodeJS"))
+    );
+  });
+}
 
 /** Method calls on first-class process-stream receivers (procStream —
  * a WritableStream-typed value like prefixStream's `output` param):
@@ -524,6 +698,495 @@ function lowerProcStreamCursorCall(
   };
 }
 
+/** A stdin setEncoding argument whose type is a literal spelling Node
+ * knows (any letter case): its canonical name and the argument's
+ * evaluation when that is observable (a helper can return the literal type
+ * after a check or throw). Null for a run-time value, which normalizes at
+ * the call instead. */
+function stdinLiteralEncoding(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): { encoding: string; effect: IrExpr | null } | null {
+  const type = lowerer.typeOf(node);
+  const known = type.isStringLiteralType() ? knownBufEncoding(type.value) : undefined;
+  if (known === undefined) return null;
+  const evaluated = lowerer.lowerExpr(node);
+  return { encoding: known, effect: isSafeToDiscard(evaluated) ? null : evaluated };
+}
+
+/** Run a folded setEncoding argument's side effects before the native call. */
+function withEncodingEffect(
+  spec: { encoding: string; effect: IrExpr | null } | null,
+  call: IrExpr,
+  loc: SrcLoc,
+): IrExpr {
+  if (spec === null || spec.effect === null) return call;
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "exprStmt", expr: spec.effect, loc: spec.effect.loc }],
+    result: call,
+    type: call.type,
+    loc,
+  };
+}
+
+/** An event-name argument folded from its literal type still evaluates: a
+ * helper can return the literal type after an authorization check or throw,
+ * so the call reads it before registering its listener. Null when evaluating
+ * the expression is unobservable. */
+function eventArgumentEffect(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
+  const value = lowerer.lowerExpr(node);
+  return isSafeToDiscard(value) ? null : value;
+}
+
+/** Run an event-name argument's side effects before a registration whose
+ * event was folded from the argument's type. */
+function withEventEffect(effect: IrExpr | null, call: IrExpr, loc: SrcLoc): IrExpr {
+  if (effect === null) return call;
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "exprStmt", expr: effect, loc: effect.loc }],
+    result: call,
+    type: call.type,
+    loc,
+  };
+}
+
+/** `out.on("resize", cb)` / `out.once("resize", cb)` on a process stream
+ * value: a compiled zero-argument listener joins the stream's resize list
+ * (Node registers it on the tty.WriteStream and fires it on SIGWINCH). A
+ * write-position call or a listener with parameters keeps the dynamic
+ * stream-object path. */
+function lowerStaticResizeRegistration(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  receiver?: IrExpr,
+): IrExpr | null {
+  const name = access.name.text;
+  if (name !== "on" && name !== "once") return null;
+  const args = call.arguments.nodes;
+  if (args.length !== 2 || args.some(ts.isSpreadElement)) return null;
+  if (!resultIsDiscarded(call)) return null;
+  const event = lowerer.typeOf(args[0]!);
+  if (!event.isStringLiteralType() || event.value !== "resize") return null;
+  const eventEffect = eventArgumentEffect(lowerer, args[0]!);
+  // stdin's value is not a WriteStream; a resize listener there is no
+  // lowered surface.
+  if (isStdinStreamValue(lowerer, access.expression)) return null;
+  const cb = lowerer.lowerExpr(args[1]!);
+  if (cb.type.kind !== "func" || cb.type.params.length !== 0) return null;
+  const listener = voidThunkValue(lowerer, cb, locOf(args[1]!));
+  if (listener === null) return null;
+  const stream = receiver ?? lowerer.lowerExpr(access.expression);
+  if (stream.type.kind !== "procStream") return null;
+  if (eventEffect === null) {
+    return {
+      kind: "libCall",
+      fn: "stdio.onResize",
+      args: [stream, listener, boolLit(name === "once", locOf(call))],
+      type: VOID,
+      loc: locOf(call),
+    };
+  }
+  // Node evaluates the receiver, then the event argument, then the listener.
+  // The event's value is folded from its type, so it is held only for its
+  // effects; the receiver is held so those effects still follow it.
+  const slot = lowerer.declareHiddenLocal("%resizeStream", stream.type);
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: slot.id, init: stream, loc: stream.loc },
+      { kind: "exprStmt", expr: eventEffect, loc: eventEffect.loc },
+    ],
+    result: {
+      kind: "libCall",
+      fn: "stdio.onResize",
+      args: [
+        { kind: "varRef", localId: slot.id, type: stream.type, loc: stream.loc },
+        listener,
+        boolLit(name === "once", locOf(call)),
+      ],
+      type: VOID,
+      loc: locOf(call),
+    },
+    type: VOID,
+    loc: locOf(call),
+  };
+}
+
+/** `out.getColorDepth([env])` / `out.hasColors([...])` on a process stream
+ * value: the runtime's color rules over the environment argument, guarded
+ * by the terminal test Node's tty.WriteStream performs by having the method
+ * at all. A pipe or file has neither method: an optional call answers
+ * undefined without evaluating its arguments, while a plain call evaluates
+ * its arguments in order and then throws the is-not-a-function TypeError,
+ * as Node does. */
+function lowerStaticColorMethod(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  name: string,
+  loc: SrcLoc,
+): IrExpr | null {
+  const args = call.arguments.nodes;
+  if (args.some(ts.isSpreadElement)) return null;
+  if (args.length > (name === "getColorDepth" ? 1 : 2)) return null;
+  const stream = lowerer.lowerExpr(access.expression);
+  if (stream.type.kind !== "procStream") return null;
+  refuseAssertedTerminalAnswer(lowerer, call, access, name);
+  const optional = call.questionDotToken !== undefined;
+  const base: IrType = name === "getColorDepth" ? F64 : BOOL;
+  const resultType = optional ? lowerer.withUndefinedArmOf(base) : base;
+  if (resultType === null) return null;
+  const held = lowerer.declareHiddenLocal("%colorStream", stream.type);
+  const receiver = varRef(held.id, stream.type, loc);
+  // Node evaluates a plain call's arguments before the callable test fails;
+  // an optional call skips them when the method is absent.
+  const outerStmts: IrStmt[] = [{ kind: "varDecl", localId: held.id, init: stream, loc }];
+  const thenStmts: IrStmt[] = [];
+  const argStmts = optional ? thenStmts : outerStmts;
+  const hold = (label: string, node: ts.Expression): IrExpr => {
+    const value = lowerer.lowerExprExpecting(node, DYN);
+    const slot = lowerer.declareHiddenLocal(label, DYN);
+    argStmts.push({ kind: "varDecl", localId: slot.id, init: value, loc: locOf(node) });
+    return varRef(slot.id, DYN, loc);
+  };
+  let body: IrExpr;
+  if (name === "getColorDepth") {
+    const env = args[0] === undefined ? dynUndefinedExpr(loc) : hold("%colorEnv", args[0]);
+    body = { kind: "libCall", fn: "stdio.colorDepth", args: [env], type: F64, loc };
+  } else {
+    const first = args[0] === undefined ? dynUndefinedExpr(loc) : hold("%colorFirst", args[0]);
+    const second = args[1] === undefined ? dynUndefinedExpr(loc) : hold("%colorSecond", args[1]);
+    body = {
+      kind: "libCall",
+      fn: "stdio.hasColors",
+      args: [first, second, numLit(args.length, loc)],
+      type: BOOL,
+      loc,
+    };
+  }
+  if (thenStmts.length > 0)
+    body = { kind: "seqExpr", stmts: thenStmts, result: body, type: body.type, loc };
+  const absent: IrExpr = optional
+    ? lowerer.coerceToExpected(
+        { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+        resultType,
+      )
+    : nodeThrowExpr(1, "", `${ts.getTextOfNode(call.expression)} is not a function`, base, loc);
+  return {
+    kind: "seqExpr",
+    stmts: outerStmts,
+    result: {
+      kind: "ternary",
+      cond: { kind: "libCall", fn: "process.isTTYOf", args: [receiver], type: BOOL, loc },
+      then: lowerer.coerceToExpected(body, resultType),
+      else_: absent,
+      type: resultType,
+      loc,
+    },
+    type: resultType,
+    loc,
+  };
+}
+
+/** Evaluate a stdin-typed receiver expression before the native stdin call.
+ * Node evaluates the receiver (and so runs an authorizing helper's throw or a
+ * getter) even though the runtime operation addresses fd 0. Only a plain
+ * process.stdin member read is side-effect free and skipped. */
+function lowerStdinValueCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  const statements: IrStmt[] = [];
+  let receiver: IrExpr | null = null;
+  if (processStreamMemberOf(lowerer, access.expression) !== "stdin") {
+    const value = lowerer.lowerExpr(access.expression);
+    const loc = locOf(access.expression);
+    const slot = lowerer.declareHiddenLocal("%stdinReceiver", value.type);
+    statements.push({ kind: "varDecl", localId: slot.id, init: value, loc });
+    receiver = varRef(slot.id, value.type, loc);
+  }
+  const lowered = lowerStdinValueCallBody(lowerer, call, access, receiver);
+  if (lowered === null || statements.length === 0) return lowered;
+  return {
+    kind: "seqExpr",
+    stmts: statements,
+    result: lowered,
+    type: lowered.type,
+    loc: locOf(call),
+  };
+}
+
+/** Method calls on a std IN stream VALUE (an alias or parameter of
+ * process.stdin). The runtime's stdin surface takes no receiver: there is
+ * one stdin, so the lowering dispatches to the same lib calls the spelled
+ * `process.stdin.m(...)` uses. Null for a member this does not cover. */
+function lowerStdinValueCallBody(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  receiver: IrExpr | null,
+): IrExpr | null {
+  const name = access.name.text;
+  const loc = locOf(call);
+  const args = call.arguments.nodes;
+  const statementPosition = (): boolean => {
+    if (ts.isExpressionStatement(call.parent) || ts.isArrowFunction(call.parent)) return true;
+    lowerer.unsupported(
+      "SC1090",
+      call,
+      `using the result of stdin.${name}(...) (the ReadStream chain — call it as its own statement)`,
+    );
+    return false;
+  };
+  if (name === "setEncoding") {
+    if (args.length > 1 || args.some(ts.isSpreadElement)) return null;
+    const folded =
+      args[0] === undefined
+        ? { encoding: "utf8", effect: null }
+        : stdinLiteralEncoding(lowerer, args[0]);
+    // A literal spelling keeps its compile-time name and evaluation order;
+    // any other value normalizes at the call (Node's StringDecoder read).
+    const encoding =
+      folded !== null ? strLit(folded.encoding, loc) : lowerEncodingArgument(lowerer, args[0]!);
+    if (!resultIsDiscarded(call)) {
+      // Node answers `this`; a used result keeps the dynamic invocation,
+      // exactly as the spelled process.stdin.setEncoding does.
+      return withEncodingEffect(
+        folded,
+        {
+          kind: "dynInvoke",
+          recv: lowerer.coerceToExpected(receiver ?? lowerer.lowerExpr(access.expression), DYN),
+          method: "setEncoding",
+          calleeName: ts.getTextOfNode(call.expression),
+          args: [lowerer.coerceToExpected(encoding, DYN)],
+          type: DYN,
+          loc,
+        },
+        loc,
+      );
+    }
+    return withEncodingEffect(
+      folded,
+      { kind: "libCall", fn: "stdin.setEncoding", args: [encoding], type: VOID, loc },
+      loc,
+    );
+  }
+  if (name === "setRawMode") {
+    if (args.length !== 1 || args.some(ts.isSpreadElement)) return null;
+    if (!statementPosition()) return null;
+    const mode = lowerer.lowerExprExpecting(args[0]!, BOOL);
+    const modeLoc = locOf(args[0]!);
+    const held = lowerer.declareHiddenLocal("%rawMode", BOOL);
+    // Node's stdin is a Socket without setRawMode on a pipe, so the call
+    // throws a TypeError naming the CALLEE the program wrote (an alias's
+    // text differs from process.stdin's); a terminal runs the mode switch.
+    // A plain call evaluates the callee and then its arguments before the
+    // callable test fails, so the mode is held first: its effects run on a
+    // pipe too, and its own exception replaces the TypeError.
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: held.id, init: mode, loc: modeLoc }],
+      result: {
+        kind: "ternary",
+        cond: { kind: "libCall", fn: "process.isTTY", args: [numLit(0, loc)], type: BOOL, loc },
+        then: {
+          kind: "seqExpr",
+          stmts: [
+            {
+              kind: "exprStmt",
+              expr: {
+                kind: "libCall",
+                fn: "process.stdinSetRawMode",
+                args: [varRef(held.id, BOOL, modeLoc)],
+                type: VOID,
+                loc,
+              },
+              loc,
+            },
+          ],
+          result: boolLit(true, loc),
+          type: BOOL,
+          loc,
+        },
+        else_: nodeThrowExpr(1, "", `${ts.getTextOfNode(access)} is not a function`, BOOL, loc),
+        type: BOOL,
+        loc,
+      },
+      type: BOOL,
+      loc,
+    };
+  }
+  if (name === "pause" || name === "resume" || name === "ref" || name === "unref") {
+    if (args.length !== 0) return null;
+    if (!statementPosition()) return null;
+    return {
+      kind: "libCall",
+      fn:
+        name === "pause"
+          ? "stdin.pause"
+          : name === "resume"
+            ? "stdin.resume"
+            : name === "ref"
+              ? "stdin.ref"
+              : "stdin.unref",
+      args: [],
+      type: VOID,
+      loc,
+    };
+  }
+  if (name === "isPaused") {
+    if (args.length !== 0) return null;
+    return { kind: "libCall", fn: "stdin.isPaused", args: [], type: BOOL, loc };
+  }
+  if (name === "destroy") {
+    if (args.length !== 0) return null;
+    return { kind: "libCall", fn: "process.stdinDestroy", args: [], type: VOID, loc };
+  }
+  if (name === "read") {
+    if (args.length > 1 || args.some(ts.isSpreadElement)) return null;
+    const sizeNode = args[0];
+    const all =
+      sizeNode === undefined || (lowerer.typeOf(sizeNode).flags & ts.TypeFlags.Undefined) !== 0;
+    const size: IrExpr = !all
+      ? lowerer.lowerExprExpecting(sizeNode!, F64)
+      : sizeNode === undefined
+        ? numLit(0, loc)
+        : {
+            kind: "seqExpr",
+            stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(sizeNode), loc }],
+            result: numLit(0, loc),
+            type: F64,
+            loc,
+          };
+    const arms: IrType[] = [BYTES_U8, { kind: "nullT" }];
+    arms.sort((a, b) => (typeKey(a) < typeKey(b) ? -1 : 1));
+    const type: IrType = { kind: "union", unionId: lowerer.unions.intern(arms) };
+    return lowerer.maybeNarrow(
+      { kind: "libCall", fn: "stdin.read", args: [boolLit(all, loc), size], type, loc },
+      call,
+    );
+  }
+  if (
+    (name === "off" || name === "removeListener" || name === "addListener") &&
+    args.length === 2 &&
+    !args.some(ts.isSpreadElement)
+  ) {
+    // Removal matches the runtime's adapter target (an async listener is
+    // registered through a void thunk), so it keeps the stream object's
+    // own method rather than the static registration list.
+    const evT = lowerer.typeOf(args[0]!);
+    const event = evT.isStringLiteralType() ? evT.value : null;
+    if (
+      event !== "data" &&
+      event !== "end" &&
+      event !== "error" &&
+      event !== "readable" &&
+      event !== "keypress"
+    )
+      return null;
+    return {
+      kind: "dynInvoke",
+      recv: lowerer.coerceToExpected(receiver ?? lowerer.lowerExpr(access.expression), DYN),
+      method: name === "removeListener" ? "removeListener" : name === "addListener" ? "on" : "off",
+      calleeName: ts.getTextOfNode(call.expression),
+      args: args.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+      type: DYN,
+      loc,
+    };
+  }
+  if ((name === "on" || name === "once") && args.length === 2 && !args.some(ts.isSpreadElement)) {
+    const once = name === "once";
+    const evT = lowerer.typeOf(args[0]!);
+    const event = evT.isStringLiteralType() ? evT.value : null;
+    if (
+      event !== "data" &&
+      event !== "end" &&
+      event !== "error" &&
+      event !== "readable" &&
+      event !== "keypress"
+    )
+      return null;
+    const eventEffect = eventArgumentEffect(lowerer, args[0]!);
+    if (!resultIsDiscarded(call)) {
+      lowerer.unsupported(
+        "SC1090",
+        call,
+        "chaining stdin listener registration (the result is void here — register each listener as its own statement)",
+      );
+      return null;
+    }
+    const onceArg: IrExpr = { kind: "boolLit", value: once, type: BOOL, loc };
+    if (event === "keypress") {
+      return withEventEffect(
+        eventEffect,
+        {
+          kind: "libCall",
+          fn: "stdin.onKeypress",
+          args: [stdinKeypressListener(lowerer, args[1]!), onceArg],
+          type: VOID,
+          loc,
+        },
+        loc,
+      );
+    }
+    const dataChunk = event === "data" ? untypedStdinDataChunk(lowerer, args[1]!) : null;
+    const cb =
+      dataChunk !== null
+        ? lowerStdinDataListener(lowerer, args[1]!, dataChunk)
+        : lowerer.lowerExpr(args[1]!);
+    if (cb.type.kind !== "func" || cb.type.params.length > 1) return null;
+    const listener = voidThunkValue(lowerer, cb, loc);
+    if (listener === null) return null;
+    const param = cb.type.params[0];
+    if (event === "data") {
+      if (
+        param !== undefined &&
+        !(param.kind === "bytes" && param.elem === "u8") &&
+        param.kind !== "string" &&
+        param.kind !== "dyn"
+      )
+        return null;
+      return withEventEffect(
+        eventEffect,
+        {
+          kind: "libCall",
+          fn: param?.kind === "dyn" ? "stdin.onDataDyn" : "stdin.onData",
+          args: [listener, onceArg],
+          type: VOID,
+          loc,
+        },
+        loc,
+      );
+    }
+    if (event === "end" || event === "readable") {
+      if (param !== undefined) return null;
+      return withEventEffect(
+        eventEffect,
+        {
+          kind: "libCall",
+          fn: event === "end" ? "stdin.onEnd" : "stdin.onReadable",
+          args: [listener, onceArg],
+          type: VOID,
+          loc,
+        },
+        loc,
+      );
+    }
+    if (param !== undefined && !(param.kind === "object" && param.className === "%Error"))
+      return null;
+    return withEventEffect(
+      eventEffect,
+      { kind: "libCall", fn: "stdin.onError", args: [listener, onceArg], type: VOID, loc },
+      loc,
+    );
+  }
+  return null;
+}
+
 export function lowerProcStreamMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -537,20 +1200,65 @@ export function lowerProcStreamMethodCall(
       : (lowerer.peekLocal(access.expression)?.type ?? lowerer.globalOf(access.expression)?.type);
   // A binding that kept the descriptor of a stream under a record
   // annotation (`const sink: Sink = process.stdout`) still names that
-  // stream: its `write` member is the stream's own method.
-  if (declared?.kind !== "procStream" && stored?.kind !== "procStream") return null;
-  if (!lowerer.isStdlibMember(access) && access.name.text !== "write") return null;
+  // stream: its `write` member is the stream's own method. A `const` alias
+  // of a stream member (even one widened to `unknown`) names it too, but a
+  // widened or record-typed binding does not hold the descriptor scalar:
+  // its members keep the lowering their value type names (the dynamic call,
+  // or the record's own function member), so only stdin's value calls are
+  // answered from the model the alias still names.
+  const streamAlias = processStreamMemberOf(lowerer, access.expression);
+  const nativeReceiver = declared?.kind === "procStream" || stored?.kind === "procStream";
   const name = access.name.text;
+  const stdinAlias =
+    !nativeReceiver && streamAlias === "stdin" && !isJsSourceFile(ts.getSourceFileOfNode(call));
+  if (!nativeReceiver && !stdinAlias) return null;
+  if (nativeReceiver && !lowerer.isStdlibMember(access) && name !== "write") return null;
+  if (stdinAlias) {
+    const stdinCall = lowerStdinValueCall(lowerer, call, access);
+    if (stdinCall !== null) return stdinCall;
+    // A member the stdin lowering does not model keeps the ordinary dynamic
+    // call, as the widened alias did before.
+    return null;
+  }
+  if (
+    !isJsSourceFile(ts.getSourceFileOfNode(call)) &&
+    isStdinStreamValue(lowerer, access.expression)
+  ) {
+    const stdinCall = lowerStdinValueCall(lowerer, call, access);
+    if (stdinCall !== null) return stdinCall;
+  }
   const loc = locOf(call);
   if (isJsSourceFile(ts.getSourceFileOfNode(call))) {
     const receiver = lowerer.lowerExpr(access.expression);
     if (receiver.type.kind === "dyn") {
+      // A JavaScript stdin 'data' listener reaches the runtime's standard
+      // stream object, which boxes either chunk kind; its unannotated
+      // parameter binds as that checked-dynamic value, as on a child
+      // stream (the declarations say Buffer, Node passes the decoded
+      // string once setEncoding ran).
+      const args = call.arguments.nodes;
+      const dataChunk =
+        (name === "on" ||
+          name === "once" ||
+          name === "addListener" ||
+          name === "prependListener" ||
+          name === "prependOnceListener") &&
+        args.length === 2 &&
+        ts.isStringLiteralLike(args[0]!) &&
+        args[0]!.text === "data" &&
+        processStreamMemberOf(lowerer, access.expression) === "stdin"
+          ? untypedStdinDataChunk(lowerer, args[1]!)
+          : null;
       return {
         kind: "dynInvoke",
         recv: receiver,
         method: name,
         calleeName: ts.getTextOfNode(call.expression),
-        args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+        args: args.map((arg, i) =>
+          i === 1 && dataChunk !== null
+            ? lowerer.coerceToExpected(lowerStdinDataListener(lowerer, arg, dataChunk), DYN)
+            : lowerer.lowerExprExpecting(arg, DYN),
+        ),
         type: DYN,
         loc,
       };
@@ -568,6 +1276,10 @@ export function lowerProcStreamMethodCall(
     !call.arguments.nodes.some(ts.isSpreadElement)
   ) {
     noteTerminalColorRefusal(lowerer, call, name);
+    if (name === "getColorDepth" || name === "hasColors") {
+      const staticColor = lowerStaticColorMethod(lowerer, call, access, name, loc);
+      if (staticColor !== null) return staticColor;
+    }
     const invoke = (stream: IrExpr): IrExpr =>
       lowerer.coerceInto(
         call,
@@ -617,6 +1329,8 @@ export function lowerProcStreamMethodCall(
       loc,
     };
   }
+  const staticResize = lowerStaticResizeRegistration(lowerer, call, access);
+  if (staticResize !== null) return staticResize;
   const viaObject = lowerProcStreamObjectCall(lowerer, call, access);
   if (viaObject !== null) return viaObject;
   if (name === "write" && call.arguments.nodes.length === 1) {
@@ -641,7 +1355,7 @@ export function lowerProcStreamMethodCall(
       lowerer.typeCtx,
     )
       ? "write(data) with one string and getWindowSize() are the supported stream-value methods"
-      : "write(data[, encoding][, callback]), listeners for 'resize' and 'error' (as literals), getWindowSize(), getColorDepth([env]) and hasColors([count][, env]) are the supported stream-value methods",
+      : "write(data[, encoding][, callback]), listeners for 'resize', 'error' and 'close' (as literals), getWindowSize(), getColorDepth([env]) and hasColors([count][, env]) are the supported stream-value methods",
     lowerer.checker.getSymbolAtLocation(access.name),
   );
 }
@@ -744,7 +1458,7 @@ export function isTerminalStreamMethodRead(lowerer: Lowerer, node: ts.Expression
 
 /** The event names the runtime's process stream object takes listeners
  * for on stdout and stderr. */
-const PROC_STREAM_EVENTS: ReadonlySet<string> = new Set(["resize", "error"]);
+const PROC_STREAM_EVENTS: ReadonlySet<string> = new Set(["resize", "error", "close"]);
 
 /** The listener methods of the runtime's process stream object. */
 const PROC_STREAM_LISTENER_METHODS: ReadonlySet<string> = new Set([
@@ -782,10 +1496,16 @@ function lowerProcStreamObjectCall(
   const args = call.arguments.nodes;
   if (args.some(ts.isSpreadElement)) return null;
   const listener = PROC_STREAM_LISTENER_METHODS.has(name);
+  // destroy() tears the stream down; the runtime's stream object fires the
+  // 'close' listeners on the next tick and later writes still reach the
+  // descriptor, as in Node 24.
+  const destroy = name === "destroy";
   if (listener) {
     if (args.length !== 2) return null;
     const event = lowerer.typeOf(args[0]!);
     if (!event.isStringLiteralType() || !PROC_STREAM_EVENTS.has(event.value)) return null;
+  } else if (destroy) {
+    if (args.length !== 0) return null;
   } else if (name !== "write" || args.length < 1 || args.length > 3) {
     return null;
   }
@@ -797,6 +1517,8 @@ function lowerProcStreamObjectCall(
   let lowered: IrExpr[];
   if (listener) {
     lowered = args.map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+  } else if (destroy) {
+    lowered = [];
   } else {
     const chunk = lowerer.lowerExpr(args[0]!);
     // The one-string write is the direct descriptor write.
@@ -809,6 +1531,31 @@ function lowerProcStreamObjectCall(
         args[0]!,
         "a string or a Uint8Array is the supported data here — narrow unions first",
       );
+    }
+    // A string | Uint8Array (or untyped) chunk with no encoding or
+    // callback: the runtime's stream write validates the chunk and writes
+    // it through the target descriptor's write slot, exactly as the direct
+    // process.stdout.write union does.
+    if (
+      args.length === 1 &&
+      (chunk.type.kind === "dyn" ||
+        (chunk.type.kind === "bytes" && chunk.type.elem === "u8") ||
+        (chunk.type.kind === "union" && lowerer.dynConvertible(chunk.type)))
+    ) {
+      const fd: IrExpr = {
+        kind: "libCall",
+        fn: "process.stdioFdOf",
+        args: [{ kind: "dynFrom", value: stream, type: DYN, loc }],
+        type: F64,
+        loc,
+      };
+      return {
+        kind: "libCall",
+        fn: "process.stdioWriteDyn",
+        args: [fd, lowerer.coerceToExpected(chunk, DYN)],
+        type: BOOL,
+        loc,
+      };
     }
     lowered = [
       lowerer.coerceToExpected(chunk, DYN),
@@ -826,8 +1573,8 @@ function lowerProcStreamObjectCall(
   });
   if (resultIsDiscarded(call)) return invoke(stream);
   // write answers Node's boolean.
-  if (!listener) return lowerer.coerceToExpected(invoke(stream), BOOL);
-  // A listener method answers the stream it was called on.
+  if (!listener && !destroy) return lowerer.coerceToExpected(invoke(stream), BOOL);
+  // A listener method and destroy answer the stream they were called on.
   const kept = lowerer.declareHiddenLocal("%procStream", PROCSTREAM_T);
   const receiver = varRef(kept.id, PROCSTREAM_T, loc);
   return {
@@ -981,9 +1728,11 @@ export const PROCESS_STREAM_VALUE_MEMBERS: readonly string[] = [
   "rows",
   "fd",
   "isRaw",
+  "readableLength",
   "writableLength",
   "writableHighWaterMark",
   "writableNeedDrain",
+  "destroyed",
 ];
 
 /** The members of a process output stream that do not depend on the stream:
@@ -1011,10 +1760,74 @@ export function processStreamValueMember(
   member: string,
   receiver: IrExpr,
   loc: SrcLoc,
+  stdin = false,
 ): IrExpr | null {
   if (!PROCESS_STREAM_VALUE_MEMBERS.includes(member)) return null;
+  // A member answered without reading the descriptor still evaluates the
+  // receiver: a helper or getter that returns the stdin value runs its side
+  // effects (and throws) once, in order, as the property read would.
+  const withEffect = (value: IrExpr): IrExpr => {
+    if (isSafeToDiscard(receiver)) return value;
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: receiver, loc: receiver.loc }],
+      result: value,
+      type: value.type,
+      loc,
+    };
+  };
   const constant = processStreamConstantMember(member, loc);
-  if (constant !== null) return constant;
+  if (constant !== null) return withEffect(constant);
+  // The members a stream VALUE answers: the descriptor scalar names the
+  // stream, and the runtime's probes read it directly — no property lookup
+  // on a checked-dynamic object, so a typed function that reads them stays
+  // in the static tier.
+  if (member === "isTTY") {
+    const type = lowerer.withUndefinedArm(BOOL);
+    return {
+      kind: "ternary",
+      cond: { kind: "libCall", fn: "process.isTTYOf", args: [receiver], type: BOOL, loc },
+      then: lowerer.coerceToExpected(boolLit(true, loc), type),
+      else_: lowerer.coerceToExpected(
+        { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+        type,
+      ),
+      type,
+      loc,
+    };
+  }
+  if (member === "columns" || member === "rows") {
+    return {
+      kind: "libCall",
+      fn: member === "rows" ? "process.rowsOf" : "process.columnsOf",
+      args: [receiver],
+      type: lowerer.withUndefinedArm(F64),
+      loc,
+    };
+  }
+  if (member === "fd") {
+    return {
+      kind: "libCall",
+      fn: "process.stdioFdOf",
+      args: [{ kind: "dynFrom", value: receiver, type: DYN, loc }],
+      type: F64,
+      loc,
+    };
+  }
+  if (stdin && member === "isRaw") {
+    return withEffect({
+      kind: "libCall",
+      fn: "process.stdinIsRaw",
+      args: [],
+      type: lowerer.withUndefinedArm(BOOL),
+      loc,
+    });
+  }
+  if (stdin && member === "readableLength") {
+    return withEffect({ kind: "libCall", fn: "stdin.readableLength", args: [], type: F64, loc });
+  }
+  // `destroyed` has no static accessor yet; a checked-dynamic read keeps
+  // Node's value (the stdin socket flips it, stdout/stderr stay false).
   return lowerer.coerceToExpected(
     {
       kind: "dynKeyGet",
@@ -1023,7 +1836,7 @@ export function processStreamValueMember(
       type: DYN,
       loc,
     },
-    lowerer.withUndefinedArm(member === "isTTY" ? BOOL : F64),
+    member === "destroyed" ? BOOL : lowerer.withUndefinedArm(member === "isTTY" ? BOOL : F64),
   );
 }
 
@@ -1116,10 +1929,12 @@ export function lowerProcessStreamProperty(
     member !== "columns" &&
     member !== "rows" &&
     member !== "writableLength" &&
+    member !== "readableLength" &&
     member !== "fd" &&
     member !== "isRaw" &&
     member !== "writableHighWaterMark" &&
-    member !== "writableNeedDrain"
+    member !== "writableNeedDrain" &&
+    member !== "destroyed"
   )
     return null;
   let recv: ts.Expression = expr.expression;
@@ -1171,6 +1986,7 @@ export function lowerProcessStreamProperty(
       member,
       lowerer.lowerExpr(expr.expression),
       locOf(expr),
+      isStdinStreamValue(lowerer, expr.expression),
     );
   }
   if (!ts.isPropertyAccessExpression(recv)) return null;
@@ -1223,6 +2039,12 @@ export function lowerProcessStreamProperty(
       loc,
     };
   }
+  // Node's special stdout/stderr streams answer destroyed=false, before and
+  // after destroy() (the stdin socket keeps its own flag, which the value
+  // path serves). Without this branch the read fell through to the terminal
+  // geometry tail below and answered process.columns.
+  if (member === "destroyed" && stream !== "stdin")
+    return { kind: "boolLit", value: false, type: BOOL, loc };
   if (stream === "stdin") {
     if (member !== "isRaw") return null;
     // Node answers the raw-mode flag of a TTY stdin and undefined on
@@ -1317,21 +2139,21 @@ export function processDataMemberValue(
  * what `process.<member>` read as a value answers, and what the same member
  * of a stored process object answers (node-value-reads.ts), so the two are
  * one function. Null for the members that are call-only or have no
- * lowering. `js` is whether the read is in a JavaScript source; `held` is
- * whether the member is built for a stored process object, not spelled. */
+ * lowering. `held` is whether the member is built for a stored process
+ * object, not spelled. */
 export function processFunctionMemberValue(
   lowerer: Lowerer,
   member: string,
   loc: SrcLoc,
-  js: boolean,
   held = false,
 ): IrExpr | null {
   if (member === "hrtime") {
     return { kind: "libCall", fn: "process.hrtimeValue", args: [], type: DYN, loc };
   }
-  // A stored process.nextTick in JavaScript (`cond ? setImmediate :
-  // process.nextTick`): the interned builtin function value.
-  if (member === "nextTick" && js) return builtinFunctionValue("process.nextTick", loc);
+  // A stored process.nextTick (`cond ? setImmediate : process.nextTick`):
+  // the interned builtin function value, the same function the direct call
+  // runs.
+  if (member === "nextTick") return builtinFunctionValue("process.nextTick", loc);
   if (member === "getBuiltinModule") {
     // Keep the native loader's argument validation when the function is
     // stored. The declaration's string signature must not insert a checked
@@ -1367,45 +2189,6 @@ export function processFunctionMemberValue(
   return null;
 }
 
-/** process.features: Node's own keys in Node's order (lib/internal/
- * bootstrap/node.js), each with the value that is true of a compiled
- * binary. Where a flag describes a capability the program can use, the
- * value is whether scriptc implements it; where it describes Node's own
- * build, it says what is linked here. The runtime's process.features
- * object (scr_process_features) holds the same table.
- *
- * - inspector: no V8 inspector is linked (Node reports false too when it is
- *   built without one).
- * - debug: not a debug build of Node.
- * - uv: no libuv is linked; process.versions.uv is absent for the same
- *   reason.
- * - ipv6: the net unit binds and connects over IPv6.
- * - tls, tls_alpn, tls_sni: the tls module, ALPNProtocols and servername
- *   are implemented.
- * - tls_ocsp: requestOCSP has no implementation (a runtime fence), so a
- *   program must not be told to wait for an 'OCSPResponse'.
- * - openssl_is_boringssl: the TLS library is not BoringSSL.
- * - cached_builtins: there are no JavaScript builtins to code-cache.
- * - require_module: require() of an ES module compiles and runs.
- * - quic: no QUIC implementation.
- * - typescript: the binary cannot load TypeScript source at run time;
- *   Node's "strip" would tell a loader that import() of a .ts path works. */
-export const PROCESS_FEATURES: readonly (readonly [name: string, value: boolean])[] = [
-  ["inspector", false],
-  ["debug", false],
-  ["uv", false],
-  ["ipv6", true],
-  ["tls_alpn", true],
-  ["tls_sni", true],
-  ["tls_ocsp", false],
-  ["tls", true],
-  ["openssl_is_boringssl", false],
-  ["cached_builtins", false],
-  ["require_module", true],
-  ["quic", false],
-  ["typescript", false],
-];
-
 /** The three streams Node exposes both as properties of the process global
  * and as members of the node:process module object (module.exports IS the
  * global process object, so `import { stdin } from "node:process"` binds
@@ -1431,9 +2214,125 @@ export function processStreamMemberOf(
   }
   if (!ts.isIdentifier(expr)) return null;
   const binding = lowerer.builtinImportOf(expr);
-  return binding?.module === "process" && isProcessStreamMember(binding.member)
-    ? binding.member
-    : null;
+  if (binding?.module === "process" && isProcessStreamMember(binding.member)) return binding.member;
+  return aliasedStreamMember(lowerer, expr, 0);
+}
+
+/** The member a `const` binding holds a process stream value under, however
+ * its annotation widens it (`const input: unknown = process.stdin` still
+ * holds the stream descriptor at run time). Aliases chain; reassignable
+ * bindings name no stream. */
+function aliasedStreamMember(
+  lowerer: Lowerer,
+  ident: ts.Identifier,
+  depth: number,
+): ProcessStreamMember | null {
+  if (depth > 8) return null;
+  const symbol = lowerer.resolveValueSymbol(ident) ?? lowerer.checker.getSymbolAtLocation(ident);
+  const declaration = symbol?.valueDeclaration;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return null;
+  if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0) return null;
+  if (declaration.initializer === undefined) return null;
+  const init = withoutParenthesesTypeWrappers(declaration.initializer);
+  if (ts.isPropertyAccessExpression(init)) {
+    const member = lowerer.stdlibGlobalMember(init, "process");
+    return isProcessStreamMember(member) ? member : null;
+  }
+  return ts.isIdentifier(init) ? aliasedStreamMember(lowerer, init, depth + 1) : null;
+}
+
+/** Whether some `setEncoding` call in this program targets process.stdin
+ * (spelled, imported, or through a const alias): Node's stdin then passes
+ * strings to its 'data' listeners, so an unannotated chunk parameter holds
+ * a Buffer (a chunk delivered before the call) or a string. Cached, since
+ * every stdin data listener asks. */
+export function stdinEncodingReachable(lowerer: Lowerer): boolean {
+  if (lowerer.stdinEncodingReachable !== null) return lowerer.stdinEncodingReachable;
+  let reachable = false;
+  for (const file of lowerer.program.getImplementationSourceFiles()) {
+    if (!ts.sourceTextIncludes(file, "setEncoding")) continue;
+    ts.walkPreorder(file, (node) => {
+      if (reachable) return "skip";
+      if (!ts.isCallExpression(node)) return undefined;
+      const callee = node.expression;
+      const receiver =
+        ts.isPropertyAccessExpression(callee) && callee.name.text === "setEncoding"
+          ? callee.expression
+          : ts.isElementAccessExpression(callee) &&
+              ts.isStringLiteralLike(callee.argumentExpression) &&
+              callee.argumentExpression.text === "setEncoding"
+            ? callee.expression
+            : null;
+      if (receiver !== null && processStreamMemberOf(lowerer, receiver) === "stdin")
+        reachable = true;
+      return undefined;
+    });
+    if (reachable) break;
+  }
+  lowerer.stdinEncodingReachable = reachable;
+  return reachable;
+}
+
+/** An inline 'data' listener whose chunk parameter has no annotation, for a
+ * program whose stdin may have an encoding set: the declarations type the
+ * chunk as Buffer (net.Socket's 'data' overload), while Node passes the
+ * decoded string once setEncoding ran. Its parameter binds as a
+ * checked-dynamic value (the child-stream listener's shape), so the body
+ * observes whichever Node passes. Null for every other listener. */
+function untypedStdinDataChunk(lowerer: Lowerer, listener: ts.Expression): ts.Identifier | null {
+  if (!ts.isArrowFunction(listener) && !ts.isFunctionExpression(listener)) return null;
+  const params = listener.parameters.nodes;
+  if (params.length !== 1) return null;
+  const chunk = params[0]!;
+  if (chunk.type !== undefined || chunk.dotDotDotToken || !ts.isIdentifier(chunk.name)) return null;
+  return stdinEncodingReachable(lowerer) ? chunk.name : null;
+}
+
+/** Lowers an inline stdin 'data' listener whose unannotated chunk must hold
+ * either kind Node passes. */
+function lowerStdinDataListener(
+  lowerer: Lowerer,
+  listener: ts.Expression,
+  chunk: ts.Identifier,
+): IrExpr {
+  const symbol = lowerer.checker.getSymbolAtLocation(chunk);
+  return symbol ? lowerWithCheckedParams(lowerer, listener, [symbol]) : lowerer.lowerExpr(listener);
+}
+
+/** Methods every process stream value answers in the runtime's stream model,
+ * so `'name' in value` and `typeof value.name` answer without reading the
+ * stream. Conditional members (`setRawMode`, `getWindowSize`, the color
+ * methods) are absent here. */
+const STDIN_ALWAYS_METHODS: ReadonlySet<string> = new Set([
+  "on",
+  "once",
+  "removeListener",
+  "addListener",
+  "off",
+  "pause",
+  "resume",
+  "isPaused",
+  "read",
+  "setEncoding",
+  "destroy",
+  "ref",
+  "unref",
+]);
+const OUTPUT_ALWAYS_METHODS: ReadonlySet<string> = new Set([
+  "on",
+  "once",
+  "removeListener",
+  "addListener",
+  "off",
+  "write",
+  "setEncoding",
+  "destroy",
+]);
+
+/** Whether the runtime stream model always answers `name` as a method on
+ * the named process stream. */
+export function processStreamHasMethod(member: ProcessStreamMember, name: string): boolean {
+  return (member === "stdin" ? STDIN_ALWAYS_METHODS : OUTPUT_ALWAYS_METHODS).has(name);
 }
 
 /** The VALUE of a process stream. A TypeScript source reads the
@@ -1447,11 +2346,15 @@ function processStreamValue(
   js: boolean,
   loc: SrcLoc,
 ): IrExpr {
-  if (member === "stdin" || js) {
+  if (js) {
     const fd = member === "stdin" ? 0 : member === "stdout" ? 1 : 2;
     return { kind: "libCall", fn: "process.stdio", args: [numLit(fd, loc)], type: DYN, loc };
   }
-  return { kind: "numLit", value: member === "stdout" ? 1 : 2, type: PROCSTREAM_T, loc };
+  // The TypeScript value is the fd scalar, stdin's included (0). The
+  // member and method lowerings know which stream a value names from the
+  // descriptor it carries.
+  const fd = member === "stdin" ? 0 : member === "stdout" ? 1 : 2;
+  return { kind: "numLit", value: fd, type: PROCSTREAM_T, loc };
 }
 
 export function lowerProcessProperty(
@@ -1513,11 +2416,6 @@ export function lowerProcessProperty(
       loc,
     };
   }
-  // process.features.<flag>: Node's own keys answer the compiled binary's
-  // value (PROCESS_FEATURES); any other name reads undefined, as it does
-  // on Node's object. The fold is sound because the runtime's object
-  // (scr_process_features) accepts no write and no new key: a program that
-  // holds the object can never make it disagree with these constants.
   // The capability-probe members that honestly DON'T EXIST in a
   // compiled binary — each reads undefined (their declared types carry
   // the undefined arm), so feature probes take their documented
@@ -1526,12 +2424,6 @@ export function lowerProcessProperty(
   // exception below, answered from the binary's linked ICU).
   if (!expr.questionDotToken && ts.isPropertyAccessExpression(expr.expression)) {
     const container = lowerer.stdlibGlobalMember(expr.expression, "process");
-    if (container === "features") {
-      const loc = locOf(expr);
-      const flag = PROCESS_FEATURES.find(([name]) => name === expr.name.text);
-      if (flag === undefined) return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
-      return boolLit(flag[1], loc);
-    }
     if (
       container === "config" &&
       (expr.name.text === "variables" || expr.name.text === "target_defaults")
@@ -1684,12 +2576,7 @@ export function lowerProcessProperty(
     return strLit(`v${NODE_COMPAT_VERSION}`, loc);
   }
   {
-    const value = processFunctionMemberValue(
-      lowerer,
-      member,
-      loc,
-      isJsSourceFile(ts.getSourceFileOfNode(expr)),
-    );
+    const value = processFunctionMemberValue(lowerer, member, loc);
     if (value !== null) return value;
   }
   if (member === "argv") {
@@ -1830,6 +2717,42 @@ export function lowerProcessMethodCall(
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
   if (call.questionDotToken) return null;
+  // process.hrtime.bigint(...) at a direct call site: read the monotonic
+  // clock into one bigint instead of going through the dynamic hrtime
+  // object's key lookup and closure call. The member answers the same
+  // function (scr_process_hrtime_value's bigint calls this one), so a
+  // stored value still takes the dynamic path; Node ignores the call's
+  // arguments, which are evaluated here for their side effects alone. A
+  // program that writes the property keeps the dynamic call, which reads
+  // whatever was installed there, as Node does.
+  if (
+    access.name.text === "bigint" &&
+    ts.isPropertyAccessExpression(access.expression) &&
+    lowerer.stdlibGlobalMember(access.expression, "process") === "hrtime" &&
+    !programPatchesHrtime(lowerer) &&
+    !call.arguments.nodes.some(ts.isSpreadElement)
+  ) {
+    const loc = locOf(call);
+    const callExpr: IrExpr = {
+      kind: "libCall",
+      fn: "process.hrtimeBigInt",
+      args: [],
+      type: BIGINT_T,
+      loc,
+    };
+    if (call.arguments.nodes.length === 0) return callExpr;
+    return {
+      kind: "seqExpr",
+      stmts: call.arguments.nodes.map((arg): IrStmt => ({
+        kind: "exprStmt",
+        expr: lowerer.lowerExpr(arg),
+        loc: locOf(arg),
+      })),
+      result: callExpr,
+      type: BIGINT_T,
+      loc,
+    };
+  }
   if (
     isJsSourceFile(ts.getSourceFileOfNode(call)) &&
     ts.isPropertyAccessExpression(access.expression)
@@ -1860,12 +2783,33 @@ export function lowerProcessMethodCall(
           loc,
         };
       }
+      // process.stdin.on("data", (chunk) => ...) in a JavaScript file: the
+      // runtime's stream object boxes either chunk kind, and an unannotated
+      // parameter binds as that checked-dynamic value (the declarations say
+      // Buffer, Node passes the decoded string once setEncoding ran).
+      const args = call.arguments.nodes;
+      const dataChunk =
+        stream === "stdin" &&
+        (access.name.text === "on" ||
+          access.name.text === "once" ||
+          access.name.text === "addListener" ||
+          access.name.text === "prependListener" ||
+          access.name.text === "prependOnceListener") &&
+        args.length === 2 &&
+        ts.isStringLiteralLike(args[0]!) &&
+        args[0]!.text === "data"
+          ? untypedStdinDataChunk(lowerer, args[1]!)
+          : null;
       return {
         kind: "dynInvoke",
         recv: lowerer.lowerExpr(access.expression),
         method: access.name.text,
         calleeName: ts.getTextOfNode(access),
-        args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+        args: args.map((arg, i) =>
+          i === 1 && dataChunk !== null
+            ? lowerer.coerceToExpected(lowerStdinDataListener(lowerer, arg, dataChunk), DYN)
+            : lowerer.lowerExprExpecting(arg, DYN),
+        ),
         type: DYN,
         loc,
       };
@@ -1952,6 +2896,33 @@ export function lowerProcessMethodCall(
       lowerer.noLowering("stdin.destroy with arguments", call);
     }
     return { kind: "libCall", fn: "process.stdinDestroy", args: [], type: VOID, loc: locOf(call) };
+  }
+  // process.stdin.setEncoding(encoding): the static encoding name, folded
+  // from the literal spelling (the runtime decodes later 'data' chunks with
+  // it). A discarded call keeps the direct lib call; a used one answers
+  // Node's `this`, which the dynamic invocation form keeps.
+  if (
+    access.name.text === "setEncoding" &&
+    ts.isPropertyAccessExpression(access.expression) &&
+    lowerer.stdlibGlobalMember(access.expression, "process") === "stdin" &&
+    !isJsSourceFile(ts.getSourceFileOfNode(call)) &&
+    resultIsDiscarded(call) &&
+    call.arguments.nodes.length <= 1 &&
+    !call.arguments.nodes.some(ts.isSpreadElement)
+  ) {
+    const folded =
+      call.arguments.nodes[0] === undefined
+        ? { encoding: "utf8", effect: null }
+        : stdinLiteralEncoding(lowerer, call.arguments.nodes[0]);
+    const encoding =
+      folded !== null
+        ? strLit(folded.encoding, locOf(call))
+        : lowerEncodingArgument(lowerer, call.arguments.nodes[0]!);
+    return withEncodingEffect(
+      folded,
+      { kind: "libCall", fn: "stdin.setEncoding", args: [encoding], type: VOID, loc: locOf(call) },
+      locOf(call),
+    );
   }
   // process.stdin.setRawMode(mode): termios raw mode when stdin IS a
   // TTY (libuv's UV_TTY_MODE_RAW — the flag set Node applies; false
@@ -2159,6 +3130,8 @@ export function lowerProcessMethodCall(
       evT.isStringLiteralType() &&
       evT.value === "resize"
     ) {
+      const staticResize = lowerStaticResizeRegistration(lowerer, call, access);
+      if (staticResize !== null) return staticResize;
       const loc = locOf(call);
       const receiverLocal = lowerer.declareHiddenLocal("%stdioReceiver", DYN);
       const receiver = varRef(receiverLocal.id, DYN, loc);
@@ -2247,18 +3220,38 @@ export function lowerProcessMethodCall(
         "chaining stdin listener registration (the result is void here — register each listener as its own statement)",
       );
     }
+    const eventEffect = eventArgumentEffect(lowerer, call.arguments.nodes[0]!);
     if (event === "keypress") {
       // readline.emitKeypressEvents' (str, key) events
       const listener = stdinKeypressListener(lowerer, call.arguments.nodes[1]!);
       const onceKp: IrExpr = { kind: "boolLit", value: once, type: BOOL, loc };
-      return { kind: "libCall", fn: "stdin.onKeypress", args: [listener, onceKp], type: VOID, loc };
+      return withEventEffect(
+        eventEffect,
+        { kind: "libCall", fn: "stdin.onKeypress", args: [listener, onceKp], type: VOID, loc },
+        loc,
+      );
     }
-    const cb = lowerer.lowerExpr(call.arguments.nodes[1]!);
-    if (cb.type.kind !== "func" || cb.type.ret.kind !== "void" || cb.type.params.length > 1) {
+    const dataChunk =
+      event === "data" ? untypedStdinDataChunk(lowerer, call.arguments.nodes[1]!) : null;
+    const cb =
+      dataChunk !== null
+        ? lowerStdinDataListener(lowerer, call.arguments.nodes[1]!, dataChunk)
+        : lowerer.lowerExpr(call.arguments.nodes[1]!);
+    if (cb.type.kind !== "func" || cb.type.params.length > 1) {
       lowerer.unsupported(
         "SC1090",
         call.arguments.nodes[1]!,
-        "stdin listeners with more than one parameter or a return value",
+        "stdin listeners with more than one parameter",
+      );
+    }
+    // Node ignores a listener's return value: an async listener registers
+    // through a void thunk that drops the promise it answers.
+    const listener = voidThunkValue(lowerer, cb, loc);
+    if (listener === null) {
+      lowerer.unsupported(
+        "SC1090",
+        call.arguments.nodes[1]!,
+        "stdin listeners that are not function values",
       );
     }
     const param = cb.type.params[0];
@@ -2270,15 +3263,26 @@ export function lowerProcessMethodCall(
       if (
         param !== undefined &&
         !(param.kind === "bytes" && param.elem === "u8") &&
-        param.kind !== "string"
+        param.kind !== "string" &&
+        param.kind !== "dyn"
       ) {
         lowerer.unsupported(
           "SC1090",
           call.arguments.nodes[1]!,
-          `data listeners whose parameter is not 'Uint8Array' or 'string' (got '${lowerer.fmt(param)}')`,
+          `data listeners whose parameter is not 'Uint8Array', 'string' or a checked value (got '${lowerer.fmt(param)}')`,
         );
       }
-      return { kind: "libCall", fn: "stdin.onData", args: [cb, onceArg], type: VOID, loc };
+      return withEventEffect(
+        eventEffect,
+        {
+          kind: "libCall",
+          fn: param?.kind === "dyn" ? "stdin.onDataDyn" : "stdin.onData",
+          args: [listener, onceArg],
+          type: VOID,
+          loc,
+        },
+        loc,
+      );
     }
     if (event === "end" || event === "readable") {
       if (param !== undefined) {
@@ -2288,13 +3292,17 @@ export function lowerProcessMethodCall(
           `${event} listeners with parameters (use ())`,
         );
       }
-      return {
-        kind: "libCall",
-        fn: event === "end" ? "stdin.onEnd" : "stdin.onReadable",
-        args: [cb, onceArg],
-        type: VOID,
+      return withEventEffect(
+        eventEffect,
+        {
+          kind: "libCall",
+          fn: event === "end" ? "stdin.onEnd" : "stdin.onReadable",
+          args: [listener, onceArg],
+          type: VOID,
+          loc,
+        },
         loc,
-      };
+      );
     }
     if (param !== undefined && !(param.kind === "object" && param.className === "%Error")) {
       lowerer.unsupported(
@@ -2303,7 +3311,11 @@ export function lowerProcessMethodCall(
         `error listeners whose parameter is not 'Error' (got '${lowerer.fmt(param)}')`,
       );
     }
-    return { kind: "libCall", fn: "stdin.onError", args: [cb, onceArg], type: VOID, loc };
+    return withEventEffect(
+      eventEffect,
+      { kind: "libCall", fn: "stdin.onError", args: [listener, onceArg], type: VOID, loc },
+      loc,
+    );
   }
   if (access.name.text === "write" && ts.isPropertyAccessExpression(access.expression)) {
     const stream = lowerer.stdlibGlobalMember(access.expression, "process");
@@ -2582,6 +3594,27 @@ export function lowerProcessMethodCall(
   const member = lowerer.stdlibGlobalMember(access, "process");
   if (member === null) return null;
   const loc = locOf(call);
+  // process.dlopen(module, filename[, flags]) — load a Node-API addon. The
+  // module and filename cross as checked-dynamic values because Node's own
+  // loader converts any value (ToObject/ToString) before refusing it, and
+  // the runtime runs that validation in Node's order with Node's errors
+  // (scr_napi.c). The source argument count travels with the call so a
+  // missing argument is ERR_MISSING_ARGS while an explicit undefined value
+  // is the platform loader's own refusal; flags defaults to RTLD_LAZY.
+  if (member === "dlopen") {
+    const args = call.arguments.nodes;
+    if (args.some(ts.isSpreadElement))
+      lowerer.noLowering("process.dlopen with spread arguments", call);
+    const staged: IrExpr[] = args.slice(0, 3).map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+    while (staged.length < 3) staged.push(dynUndefinedExpr(loc));
+    return withIgnoredArguments(lowerer, staged, args.slice(3), (used) => ({
+      kind: "libCall",
+      fn: "process.dlopen",
+      args: [...used, numLit(args.length, loc)],
+      type: VOID,
+      loc,
+    }));
+  }
   // process.on/once/off: the CLI event slice — named OS
   // signal handlers, the 'exit' hook and the 'beforeExit' hook. Signal
   // listeners run as macrotasks at loop turns, replace the default
@@ -2608,13 +3641,61 @@ export function lowerProcessMethodCall(
       "use prependListener or once (prependOnceListener has no lowering)",
     );
   }
+  // process.listeners / listenerCount / removeAllListeners: the runtime's
+  // process-event introspection. Node answers a fresh Function[] for the
+  // first (a once registration answers its original listener), the matching
+  // number for the second, and removes the event's listeners (or, without
+  // an argument, every registered process listener) for the third.
+  if (member === "listeners" || member === "listenerCount" || member === "removeAllListeners") {
+    const args = call.arguments.nodes;
+    if (member === "removeAllListeners" ? args.length > 1 : args.length !== 1) {
+      lowerer.noLowering(`process.${member} with ${args.length} arguments`, call);
+    }
+    if (member === "removeAllListeners" && !resultIsDiscarded(call)) {
+      lowerer.unsupported(
+        "SC1090",
+        call,
+        "chaining process.removeAllListeners (it answers the process object; call it in its own statement)",
+      );
+    }
+    if (member === "removeAllListeners" && args.length === 0) {
+      return {
+        kind: "libCall",
+        fn: "process.removeAllListenersAll",
+        args: [],
+        type: VOID,
+        loc,
+      };
+    }
+    // The runtime keys listeners by a string name; a symbol event name is
+    // not modeled (Node accepts one for a listener nobody could have
+    // registered here anyway), so only string and checked-dynamic names
+    // reach the runtime.
+    const name = lowerer.coerceToExpected(lowerer.lowerExpr(args[0]!), STRING);
+    if (name.type.kind !== "string" && name.type.kind !== "dyn") {
+      lowerer.noLowering(`process.${member} with a non-string event name`, args[0]!);
+    }
+    const event: IrExpr =
+      name.type.kind === "string" ? name : { kind: "dynCheck", value: name, type: STRING, loc };
+    if (member === "listeners")
+      return { kind: "libCall", fn: "process.listeners", args: [event], type: DYN, loc };
+    if (member === "listenerCount")
+      return { kind: "libCall", fn: "process.listenerCount", args: [event], type: F64, loc };
+    return {
+      kind: "libCall",
+      fn: "process.removeAllListeners",
+      args: [event],
+      type: VOID,
+      loc,
+    };
+  }
   if (member === "on" || member === "once" || isOff || isPrepend) {
     if (call.arguments.nodes.length !== 2) {
       lowerer.noLowering(`process.${member} with ${call.arguments.nodes.length} arguments`, call);
     }
     const evT = lowerer.typeOf(call.arguments.nodes[0]!);
     const event = evT.isStringLiteralType() ? evT.value : null;
-    if ((event === "message" || event === "disconnect") && !isOff) {
+    if (event === "message" || event === "disconnect") {
       if (isPrepend) {
         lowerer.noLowering(
           `process.prependListener("${event}", ...)`,
@@ -2628,6 +3709,29 @@ export function lowerProcessMethodCall(
           call,
           "chaining process IPC listener registration (register each listener as its own statement)",
         );
+      }
+      // off / removeListener removes the listener the program registered, by
+      // the value it holds: the same compiled function value must reach both
+      // calls, so a listener that is not one of this shape (an untyped value,
+      // or a listener the registration itself would refuse) is refused here.
+      if (isOff) {
+        const listener = lowerer.lowerExpr(call.arguments.nodes[1]!);
+        const params = event === "message" ? 2 : 0;
+        if (listener.type.kind !== "func" || listener.type.params.length > params) {
+          lowerer.unsupported(
+            "SC1090",
+            call.arguments.nodes[1]!,
+            `process.${member}("${event}", ...) with a listener that is not a compiled function of the shape the registration accepts ` +
+              `(bind the listener to a const and pass the same value to both calls)`,
+          );
+        }
+        return {
+          kind: "libCall",
+          fn: event === "message" ? "process.offMessage" : "process.offDisconnect",
+          args: [listener],
+          type: VOID,
+          loc,
+        };
       }
       const callback =
         event === "message"
@@ -2893,15 +3997,6 @@ export function lowerProcessMethodCall(
   // family (Node's emit prints the default report as well), and the
   // rejection families (their listeners take a promise).
   if (member === "emit") {
-    // Island code's listeners live in Node's own `process`; the native
-    // registries are not the ones an emit would have to reach.
-    if (lowerer.nodeIslands !== null) {
-      lowerer.unsupported(
-        "SC1090",
-        call,
-        "process.emit in a program with Node islands (the listeners belong to Node's process)",
-      );
-    }
     const eventArg = call.arguments.nodes[0];
     // Node answers false for a missing event (`process.emit()`).
     if (eventArg === undefined) return boolLit(false, loc);
@@ -2914,6 +4009,17 @@ export function lowerProcessMethodCall(
       );
     }
     const name = eventArg.text;
+    // In a program with Node islands the exception families' listeners
+    // live in Node's own process object, so a native dispatch would miss
+    // them (the stance this branch kept before signals lowered). The signal
+    // family dispatches the native registry the compiler owns.
+    if (lowerer.nodeIslands !== null && !name.startsWith("SIG")) {
+      lowerer.unsupported(
+        "SC1090",
+        call,
+        "process.emit in a program with Node islands (the listeners belong to Node's process)",
+      );
+    }
     if (name === "error") {
       // Node's EventEmitter throws when 'error' is emitted and no 'error'
       // listener is registered, and `process.on("error", ...)` has no
@@ -2946,7 +4052,29 @@ export function lowerProcessMethodCall(
         ? dispatch
         : { kind: "seqExpr", stmts, result: dispatch, type: BOOL, loc };
     }
-    if (UNSUPPORTED_PROCESS_EVENTS.has(name) || name.startsWith("SIG")) {
+    // process.emit('SIG…'): dispatch the signal's registered listeners
+    // synchronously, as Node's EventEmitter emit does. A signal listener
+    // takes (name, number) in this runtime and receives no emit arguments,
+    // so extra arguments are refused rather than silently dropped.
+    if (name.startsWith("SIG")) {
+      if (rest.length > 0) {
+        lowerer.unsupported(
+          "SC1090",
+          call,
+          `process.emit('${name}', ...) (a signal listener receives no arguments)`,
+        );
+      }
+      const signal = lowerer.coerceToExpected(lowerer.lowerExpr(eventArg), STRING);
+      if (signal.type.kind !== "string" && signal.type.kind !== "dyn") {
+        lowerer.noLowering("process signal event name that is not a string", eventArg);
+      }
+      const value =
+        signal.type.kind === "string"
+          ? signal
+          : { kind: "dynCheck" as const, value: signal, type: STRING, loc };
+      return { kind: "libCall", fn: "process.emitSignal", args: [value], type: BOOL, loc };
+    }
+    if (UNSUPPORTED_PROCESS_EVENTS.has(name)) {
       lowerer.unsupported(
         "SC1090",
         call,

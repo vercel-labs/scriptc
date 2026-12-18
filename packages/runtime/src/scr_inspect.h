@@ -6,6 +6,11 @@
 #include "scr_bytes.h"
 #include "scr_bigint.h"
 
+/* Installs the assert.ifError inspection table (scr_optional.h): the
+ * compiler emits this call from main() and the library initializer only for
+ * a program that can render a non-Error value through assert.ifError. */
+void scr_inspect_install(void);
+
 /* ── util.inspect (scr_inspect.c — linked ONLY when the program calls
  * util.inspect/format; see native-toolchain.ts) ─────────────────────────────────────
  * The runtime half of the static inspect rendering: the compiler
@@ -83,6 +88,13 @@ typedef struct ScrInspFormatOptions {
   double break_length;
   double compact; /* -1 for false */
   bool sorted;
+  /* ctx.sorted when it is a comparator function (owned): the sort orders the
+   * rendered entries by its answer instead of their text. */
+  ScrDyn *sorted_comparator;
+  /* The options' stylize callback (owned), installed for the renders that
+   * follow: every styled leaf answers its call instead of the palette's
+   * codes. Null when the options do not name one. */
+  ScrDyn *stylize;
   double max_array_length; /* Infinity for null */
   bool numeric_separator;
   double max_string_length; /* Infinity for null */
@@ -98,6 +110,9 @@ void scr_insp_format_defaults(ScrInspFormatOptions *o, const char *surface);
 /* Reads inspect's options from an options object into o; false with the
  * SC2020 refusal pending for values that have no lowering. */
 bool scr_insp_format_read_options(const ScrDyn *options, ScrInspFormatOptions *o);
+/* Releases the function values an options read retained; every caller of
+ * scr_insp_format_read_options calls it once its renders are done. */
+void scr_insp_format_options_release(ScrInspFormatOptions *o);
 ScrStr *scr_insp_format(ScrDyn *const *args, size_t argc, const ScrInspFormatOptions *o);
 /* new StringDecoder(encoding) for an encoding of any type: Node's
  * normalizeEncoding, ERR_UNKNOWN_ENCODING formatted with %s (+1 or NULL). */
@@ -123,6 +138,12 @@ ScrStr *scr_insp_format_with_options(ScrDyn *options, ScrDyn *pack);
  * argument count (+1, or NULL with the exception pending). */
 ScrStr *scr_insp_inspect(ScrDyn *value, ScrDyn *options, ScrDyn *depth, ScrDyn *colors,
                          double argc);
+/* scr_insp_inspect's answer as a checked-dynamic value: a stylize callback
+ * that answers a non-string for a top-level primitive answers that value
+ * itself, as Node's inspect returns it (+1, or NULL with the exception
+ * pending). */
+ScrDyn *scr_insp_inspect_value(ScrDyn *value, ScrDyn *options, ScrDyn *depth, ScrDyn *colors,
+                               double argc);
 /* console.dir(value[, options]) over a checked-dynamic value: inspect with
  * custom inspection off over the program's util.inspect.defaultOptions,
  * then the call's own options; argc is the call's argument count (+1, or

@@ -1,6 +1,8 @@
 import type { TypePatchCommandRequest } from "../frontend/type-patches/command.js";
-import type { CoverageMode } from "../compile-types.js";
-import { rmSync, statSync } from "node:fs";
+import type { CompileRequestOptions, CoverageMode } from "../compile-types.js";
+import { prepareIrBuild, type IrBuildOptions } from "../ir/external-build.js";
+import type { DiagnosticCode } from "../diagnostics/codes.js";
+import { rmSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { isExactExternalTypeSpecifier } from "../frontend/program.js";
@@ -22,6 +24,8 @@ import {
 import { TIER_MODES, type TierMode } from "../frontend/tier-analysis.js";
 import { buildEnvelope } from "../diagnostics/envelope.js";
 import { buildWarnings, renderBuildWarnings } from "../diagnostics/build-warnings.js";
+import { strictErrors, strictIslandError } from "../diagnostics/strict.js";
+import { readProjectConfig } from "../project-config.js";
 import { isNativeOptimization } from "../backend/optimization.js";
 import { renderNativeProfileMatch } from "../backend/native-profile.js";
 import {
@@ -246,6 +250,109 @@ async function main(args: string[], host: CliHost): Promise<number> {
     process.stderr.write(result.stderr);
     return result.exitCode;
   }
+  if (command === "build-ir") {
+    if (inputArg === undefined) fail(`scriptc build-ir needs an envelope file\n\n${USAGE}`);
+    if (firstUnacceptedOption("build-ir", values) !== undefined)
+      fail(
+        `scriptc build-ir takes only --out, --emit=exe|obj, --optimization, --strip, --static, --windows-subsystem, --target-cpu, --sanitize, --ffi and --keep-llvm\n\n${USAGE}`,
+      );
+    if (values.out === undefined) fail(`scriptc build-ir needs -o <out>\n\n${USAGE}`);
+    const emit = values.emit ?? "exe";
+    if (emit !== "exe" && emit !== "obj")
+      fail(`scriptc build-ir --emit takes exe or obj, not ${JSON.stringify(emit)}\n\n${USAGE}`);
+    const optimization = values.optimization;
+    if (optimization !== undefined && !isNativeOptimization(optimization))
+      fail(`unknown optimization "${optimization}" (supported: release, dev, speed)\n\n${USAGE}`);
+    const envelopePath = resolve(inputArg);
+    let input: Buffer;
+    try {
+      input = readFileSync(envelopePath);
+    } catch (error) {
+      fail(
+        `scriptc build-ir: cannot read ${envelopePath}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const windowsSubsystem: "gui" | "console" | undefined =
+      values["windows-subsystem"] === undefined
+        ? undefined
+        : values["windows-subsystem"] === "gui"
+          ? "gui"
+          : "console";
+    let targetCpu: TargetCpu | undefined;
+    if (values["target-cpu"] !== undefined) {
+      if (!isTargetCpuOption(values["target-cpu"]))
+        fail(`unknown --target-cpu "${values["target-cpu"]}"\n\n${USAGE}`);
+      targetCpu =
+        values["target-cpu"] === "native"
+          ? (hostTargetCpu() ??
+            fail(`--target-cpu=native: this host's CPU level is not known\n\n${USAGE}`))
+          : values["target-cpu"];
+    }
+    const buildOptions: IrBuildOptions = {
+      outPath: resolve(values.out),
+      outDir: dirname(resolve(values.out)),
+      outputKind: emit,
+      entryPath: envelopePath,
+      ...(optimization === undefined ? {} : { optimization }),
+      sanitize: values.sanitize,
+      strip: values.strip,
+      staticLink: values.static,
+      ...(windowsSubsystem === undefined ? {} : { windowsSubsystem }),
+      ...(targetCpu === undefined ? {} : { targetCpu }),
+      ...(values.ffi === undefined ? {} : { ffiProfilePath: resolve(values.ffi) }),
+    };
+    const prepared = prepareIrBuild(input, buildOptions);
+    if (!prepared.ok) {
+      const color = process.stderr.isTTY ?? false;
+      const diagnostics = prepared.diagnostics.map((diagnostic) => ({
+        code: diagnostic.code as DiagnosticCode,
+        message:
+          diagnostic.irPath === undefined
+            ? diagnostic.message
+            : `${diagnostic.message} (at ${diagnostic.irPath})`,
+        loc: {
+          file: diagnostic.file ?? envelopePath,
+          start: diagnostic.start ?? 0,
+          end: diagnostic.end ?? 0,
+        },
+      }));
+      process.stderr.write(renderDiagnostics(diagnostics, new Map(), { color }) + "\n");
+      const n = diagnostics.length;
+      process.stderr.write(`\n${n} error${n === 1 ? "" : "s"}.\n`);
+      return 1;
+    }
+    const { module, sourceTexts, digest, entryPath, compileOptions } = prepared.prepared;
+    const request: CompileRequestOptions = {
+      ...compileOptions,
+      outPath: resolve(values.out),
+      outDir: dirname(resolve(values.out)),
+      outputKind: emit,
+      fromModule: { module, sourceTexts, digest },
+    };
+    let result;
+    try {
+      result = await host.compile(entryPath, request);
+    } catch (error) {
+      // The entry never prints a stack trace for a build that failed; a
+      // throw here is a compiler defect, reported as one line.
+      process.stderr.write(
+        `scriptc build-ir: internal error: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      return 1;
+    }
+    if (!result.ok) {
+      const color = process.stderr.isTTY ?? false;
+      process.stderr.write(
+        renderDiagnostics(result.diagnostics, result.sourceTexts, { color }) + "\n",
+      );
+      const n = result.diagnostics.length;
+      process.stderr.write(`\n${n} error${n === 1 ? "" : "s"}.\n`);
+      return 1;
+    }
+    if (!values["keep-llvm"] && "llvmPath" in result) rmSync(result.llvmPath, { force: true });
+    process.stdout.write(`${result.artifact.path}\n`);
+    return 0;
+  }
   if (values.range !== undefined || values["dry-run"])
     fail(`--range and --dry-run are scriptc types patch options\n\n${USAGE}`);
   if (values.sparse) fail(`--sparse is a merge-profiles option\n\n${USAGE}`);
@@ -268,9 +375,15 @@ async function main(args: string[], host: CliHost): Promise<number> {
     }
     if (firstUnacceptedOption("build-lib", values) !== undefined) {
       fail(
-        "scriptc build --lib takes no --backend/--emit/--print/--optimization/--strip/--static/--windows-subsystem/--detached-exit/--large-pages/--stdout-buffering/--exceptions/--target-cpu/--cpu-dispatch/--profile-generate/--profile-use/--npm-static/--define/--ffi/--external-types/--tier/--explain-dynamic: the profile pins the emission and optimization, npm imports are judged automatically, --define and outbound FFI belong to executable builds, external type mappings belong to coverage, and library artifacts are static-tier only",
+        "scriptc build --lib takes no --backend/--emit/--optimization/--strip/--static/--windows-subsystem/--detached-exit/--large-pages/--stdout-buffering/--exceptions/--target-cpu/--cpu-dispatch/--profile-generate/--profile-use/--npm-static/--define/--ffi/--external-types/--tier/--explain-dynamic: the profile pins the emission and optimization, npm imports are judged automatically, --define and outbound FFI belong to executable builds, external type mappings belong to coverage, and library artifacts are static-tier only",
       );
     }
+    if (values.print !== undefined && values.print !== "diagnostics") {
+      fail(
+        `unknown print kind "${values.print}" for a library build (supported: diagnostics)\n\n${USAGE}`,
+      );
+    }
+    const printDiagnostics = values.print === "diagnostics";
     const profilePath = resolve(profileArg);
     const libOutDir = values.out
       ? dirname(resolve(values.out))
@@ -281,8 +394,23 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(values.out ? { outPath: resolve(values.out) } : {}),
       emitIr: values["emit-ir"],
       sanitize: values.sanitize,
+      wasmSimd: values["wasm-simd"],
     });
     if (!result.ok) {
+      if (printDiagnostics) {
+        // Keep stdout pure JSON for tooling, as executable builds do. The
+        // profile names the invocation; every diagnostic keeps the span of
+        // the source file it reports.
+        const envelope = buildEnvelope({
+          compilerVersion: host.version(),
+          entry: profilePath,
+          ok: false,
+          diagnostics: result.diagnostics,
+          sourceTexts: result.sourceTexts,
+        });
+        process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+        return 1;
+      }
       const color = process.stderr.isTTY ?? false;
       process.stderr.write(
         renderDiagnostics(result.diagnostics, result.sourceTexts, { color }) + "\n",
@@ -292,6 +420,18 @@ async function main(args: string[], host: CliHost): Promise<number> {
       return 1;
     }
     if (!values["keep-llvm"]) rmSync(result.llvmPath, { force: true });
+    if (printDiagnostics) {
+      const envelope = buildEnvelope({
+        compilerVersion: host.version(),
+        entry: profilePath,
+        ok: true,
+        artifact: result.archivePath,
+        ...(result.sidecarPath === undefined ? {} : { sidecar: result.sidecarPath }),
+        diagnostics: [],
+      });
+      process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+      return 0;
+    }
     process.stdout.write(`${result.archivePath}\n`);
     // The contract sidecar rides the same invocation when the profile
     // declares one — name it so the embedder's tooling knows where to look.
@@ -381,6 +521,14 @@ async function main(args: string[], host: CliHost): Promise<number> {
     fail(`--fail-on is a coverage option (a build already fails on blockers)\n\n${USAGE}`);
   }
   const failOn = failOnRaw as CoverageFailOn | undefined;
+  // Strict mode: --strict, or "scriptc": { "strict": true } in the project's
+  // package.json. It fails on the findings that measure distance from
+  // optimal code, so a flag that hides one of them cannot be combined.
+  const strict = values.strict === true || readProjectConfig(input).strict;
+  if (strict && !dynamicTierWarning)
+    fail(`--strict checks the warning --no-dynamic-tier-warning leaves out\n\n${USAGE}`);
+  if (strict && !copyWarning)
+    fail(`--strict checks the warning --no-copy-warning leaves out\n\n${USAGE}`);
   const tierRaw = values.tier;
   if (tierRaw !== undefined && !(TIER_MODES as readonly string[]).includes(tierRaw)) {
     fail(`unknown --tier value "${tierRaw}" (supported: ${TIER_MODES.join(", ")})\n\n${USAGE}`);
@@ -526,6 +674,10 @@ async function main(args: string[], host: CliHost): Promise<number> {
       fail(`--target-cpu=native needs an x86-64 Linux or macOS build host; name a level instead`);
     targetCpu = level;
   }
+  const debugMode = values["debug"];
+  if (debugMode !== undefined && debugMode !== "full" && debugMode !== "line-tables") {
+    fail(`unknown debug info "${debugMode}" (supported: line-tables, full)\n\n${USAGE}`);
+  }
   const output =
     command === "coverage"
       ? null
@@ -544,6 +696,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
           stdoutBuffering: values["stdout-buffering"],
           largePages: values["large-pages"],
           ...(values["cpu-dispatch"] === undefined ? {} : { cpuDispatch: values["cpu-dispatch"] }),
+          wasmSimd: values["wasm-simd"],
           ...(values["profile-generate"] === undefined
             ? {}
             : { profileGenerate: values["profile-generate"] }),
@@ -596,6 +749,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
   if (command === "coverage") {
     const { coverage, sourceTexts } = await host.analyze(input, {
       ...(npmStatic !== undefined ? { npmStatic } : {}),
+      ...(strict ? { strict: true } : {}),
       ...(define !== undefined ? { define } : {}),
       ...(ffiProfilePath !== undefined ? { ffiProfilePath } : {}),
       ...(Object.keys(externalTypes).length > 0 ? { externalTypes } : {}),
@@ -610,6 +764,54 @@ async function main(args: string[], host: CliHost): Promise<number> {
       coverage.divergences = coverage.divergences.filter((d) => d.code !== "SC6001");
     if (!keyOrderWarning && coverage.divergences !== undefined)
       coverage.divergences = coverage.divergences.filter((d) => d.code !== "SC6014");
+    let strictFailed = false;
+    if (strict) {
+      const islandDiags = [
+        ...(coverage.nodeIslands?.islands ?? []).map((island) =>
+          strictIslandError(
+            island.importedFrom[0] ?? { file: input, start: 0, end: 0 },
+            [island.package],
+            island.reason,
+          ),
+        ),
+        ...(coverage.nodeIslands?.userModules ?? []).map((module) =>
+          strictIslandError(
+            { file: module.file, start: 0, end: 0 },
+            [module.file],
+            `user module, marked by ${module.source}`,
+          ),
+        ),
+      ];
+      const promoted = strictErrors(
+        [
+          ...(coverage.divergences ?? []),
+          ...(coverage.performance ?? []),
+          ...(coverage.strictDynamic === undefined ? [] : [coverage.strictDynamic]),
+          ...islandDiags,
+        ],
+        sourceTexts,
+      );
+      if (promoted.length > 0) {
+        strictFailed = true;
+        const lifted = new Set(promoted.map((d) => `${d.code}\0${d.loc.file}\0${d.loc.start}`));
+        coverage.divergences = (coverage.divergences ?? []).filter(
+          (d) => !lifted.has(`${d.code}\0${d.loc.file}\0${d.loc.start}`),
+        );
+        coverage.performance = (coverage.performance ?? []).filter(
+          (d) => !lifted.has(`${d.code}\0${d.loc.file}\0${d.loc.start}`),
+        );
+        coverage.diagnostics = [...coverage.diagnostics, ...promoted];
+      }
+      // A finding every function of which is allowed stays visible as a
+      // warning: strict mode keeps the finding, only the failure goes. It
+      // joins the performance notes, never `diagnostics`: a warning must not
+      // trip the blocker gates.
+      if (coverage.strictDynamic !== undefined && !promoted.some((d) => d.code === "SC6107"))
+        coverage.performance = [
+          ...(coverage.performance ?? []),
+          { ...coverage.strictDynamic, severity: "warning" },
+        ];
+    }
     if (printDiagnostics) {
       // Keep stdout pure JSON for tooling.
       const envelope = coverageEnvelope(coverage, {
@@ -647,7 +849,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
         );
       }
     }
-    return coveragePasses(coverage, failOn) ? 0 : 1;
+    return coveragePasses(coverage, failOn) && !strictFailed ? 0 : 1;
   }
 
   if (output === null || !output.ok) throw new Error("internal output-option state");
@@ -670,8 +872,10 @@ async function main(args: string[], host: CliHost): Promise<number> {
       outputKind: output.outputKind,
       emitIr: output.emitIr,
       sanitize: values.sanitize,
+      ...(strict ? { strict: true } : {}),
       ...(backend !== undefined ? { backend } : {}),
       ...(optimization !== undefined ? { optimization } : {}),
+      ...(debugMode === undefined ? {} : { debugInfo: debugMode }),
       ...(values.strip ? { strip: true } : {}),
       ...(values.static ? { staticLink: true } : {}),
       ...(windowsSubsystem !== undefined ? { windowsSubsystem } : {}),
@@ -689,6 +893,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(exceptions === "rare" ? { exceptions: "rare" as const } : {}),
       ...targetCpuField(targetCpu),
       ...(values["cpu-dispatch"] === undefined ? {} : { cpuDispatch: values["cpu-dispatch"] }),
+      wasmSimd: values["wasm-simd"],
       // The instrumented program resolves a relative pattern against its own
       // working directory; resolve it here, where the user wrote it.
       ...(values["profile-generate"] === undefined
@@ -736,7 +941,45 @@ async function main(args: string[], host: CliHost): Promise<number> {
       dynamicTier: dynamicTierWarning,
       copy: copyWarning,
       keyOrder: keyOrderWarning,
+      ...(strict ? { strict: true } : {}),
     });
+    if (strict) {
+      const texts = result.sourceTexts ?? new Map<string, string>();
+      // The build's own SC8001 notes carry each island's import site, so
+      // the allow comment works at the import that makes the island.
+      const islands = result.islands;
+      const islandDiags =
+        islands === undefined ||
+        islands.packages.length + islands.modules.length === 0 ||
+        warnings.some((warning) => warning.code === "SC8001")
+          ? []
+          : [
+              strictIslandError({ file: input, start: 0, end: 0 }, [
+                ...islands.packages,
+                ...islands.modules,
+              ]),
+            ];
+      const promoted = strictErrors([...warnings, ...islandDiags], texts);
+      if (promoted.length > 0) {
+        if (printDiagnostics) {
+          const envelope = buildEnvelope({
+            compilerVersion: host.version(),
+            entry: input,
+            ok: false,
+            diagnostics: promoted,
+            sourceTexts: texts,
+          });
+          process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+          throw new CliExit(1);
+        }
+        const color = process.stderr.isTTY ?? false;
+        process.stderr.write(
+          renderDiagnostics(promoted, texts, { color }) +
+            `\n\n${promoted.length} error${promoted.length === 1 ? "" : "s"}: strict mode requires optimal code; fix the findings above or add a // scriptc-allow <code> comment on the line.\n`,
+        );
+        throw new CliExit(1);
+      }
+    }
     if (printDiagnostics) {
       diagnosticsEnvelope = buildEnvelope({
         compilerVersion: host.version(),

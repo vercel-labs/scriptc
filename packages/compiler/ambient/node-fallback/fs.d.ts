@@ -224,17 +224,21 @@ declare module "node:fs" {
     options: string | { encoding?: string | null } | null,
     callback: (err: NodeJS.ErrnoException | null, target: string | Buffer) => void,
   ): void;
-  export function readlinkSync(
+  export function readlinkSync<U extends { readonly __untyped: never }>(
     path: string | Uint8Array | URL,
-    options: "buffer" | { encoding: "buffer" },
-  ): Buffer;
+    options: U,
+  ): string | Buffer;
   export function readlinkSync(
     path: string | Uint8Array | URL,
     options?: BufferEncoding | { encoding?: BufferEncoding | null } | null,
   ): string;
   export function readlinkSync(
     path: string | Uint8Array | URL,
-    options: string | { encoding?: string | null } | null,
+    options: "buffer" | { encoding: "buffer" },
+  ): Buffer;
+  export function readlinkSync(
+    path: string | Uint8Array | URL,
+    options?: string | { encoding?: string | null } | null,
   ): string | Buffer;
   export function chownSync(path: string | URL, uid: number, gid: number): void;
   export function lchownSync(path: string | URL, uid: number, gid: number): void;
@@ -378,7 +382,7 @@ declare module "node:fs" {
    * AbortError when it aborts, as stream.addAbortSignal does; null is in
    * the type as in @types/node, and Node throws for it. */
   export interface StreamOptions {
-    flags?: string;
+    flags?: string | number;
     encoding?: BufferEncoding;
     fd?: number;
     mode?: number | string;
@@ -387,6 +391,7 @@ declare module "node:fs" {
     start?: number;
     signal?: AbortSignal | null;
     highWaterMark?: number;
+    windowsHandle?: bigint;
   }
   export interface ReadStreamOptions extends StreamOptions {
     end?: number;
@@ -406,6 +411,27 @@ declare module "node:fs" {
     readonly pending: boolean;
     close(callback?: () => void): void;
   }
+  /** fs.Utf8Stream([options]): Node's buffered file writer — an
+   * EventEmitter whose writes are buffered and flushed to a file. */
+  export interface Utf8StreamOptions {
+    fd?: number;
+    dest?: string;
+    append?: boolean;
+    contentMode?: "utf8" | "buffer";
+    fsync?: boolean;
+    maxLength?: number;
+    minLength?: number;
+    mkdir?: boolean;
+    mode?: number;
+    periodicFlush?: number;
+    sync?: boolean;
+  }
+  /** The class value: `new fs.Utf8Stream([options])` builds the stream.
+   * Its members are answered by the runtime's handle (Node's class is an
+   * EventEmitter rather than a Writable), so the instance is untyped here. */
+  export const Utf8Stream: {
+    new (options?: Utf8StreamOptions): any;
+  };
   export function createReadStream(
     path: string | Buffer | URL,
     options?: BufferEncoding | ReadStreamOptions,
@@ -573,6 +599,9 @@ declare module "node:fs" {
   export interface StatSyncOptions extends StatOptions {
     throwIfNoEntry?: boolean;
   }
+  /* The promise forms read both members: throwIfNoEntry: false resolves
+   * undefined for a missing entry instead of rejecting. */
+  export interface StatPromiseOptions extends StatSyncOptions {}
   export function statSync(path: string | URL, options?: undefined): Stats;
   export function statSync(
     path: string | URL,
@@ -703,9 +732,42 @@ declare module "node:fs" {
   export function fstatSync(fd: number, options: StatSyncOptions): Stats | BigIntStats;
   /* realpath(3) — resolves symlinks, `.`/`..`, throwing Node's fs error
    * shapes for missing paths. */
-  export function realpathSync(path: string | URL): string;
+  /* The encoding options decide the result: a literal "buffer" answers a
+   * Buffer, a known string encoding a string, and an answer the checker
+   * cannot prove -- an untyped argument, or a getter typed string -- the
+   * union Node's runtime can produce. The first overload matches only an
+   * argument with no static type (any): its phantom member is never
+   * satisfiable by a typed value. */
+  export function realpathSync<U extends { readonly __untyped: never }>(
+    path: string | URL,
+    options: U,
+  ): string | Buffer;
+  export function realpathSync(
+    path: string | URL,
+    options?: BufferEncoding | { encoding?: BufferEncoding | null } | null,
+  ): string;
+  export function realpathSync(
+    path: string | URL,
+    options: "buffer" | { encoding: "buffer" },
+  ): Buffer;
+  export function realpathSync(
+    path: string | URL,
+    options?: string | { encoding?: string | null } | null,
+  ): string | Buffer;
   export namespace realpathSync {
-    function native(path: string | URL): string;
+    function native<U extends { readonly __untyped: never }>(
+      path: string | URL,
+      options: U,
+    ): string | Buffer;
+    function native(
+      path: string | URL,
+      options?: BufferEncoding | { encoding?: BufferEncoding | null } | null,
+    ): string;
+    function native(path: string | URL, options: "buffer" | { encoding: "buffer" }): Buffer;
+    function native(
+      path: string | URL,
+      options?: string | { encoding?: string | null } | null,
+    ): string | Buffer;
   }
   /* statfs(2)/statvfs(3) — the filesystem-capacity snapshot (the fields
    * Node's statfsSync reports; bavail × bsize is the free-space probe). */
@@ -771,15 +833,15 @@ declare module "node:fs" {
      * watcher; the bundle's handles answer void, like dgram's. */
     ref(): void;
     unref(): void;
-    on(event: "change", listener: (eventType: string, filename: string | Buffer) => void): this;
+    on(event: "change", listener: (eventType: string, filename: string | null) => void): this;
     on(event: "error", listener: (error: Error) => void): this;
     on(event: "close", listener: () => void): this;
-    once(event: "change", listener: (eventType: string, filename: string | Buffer) => void): this;
+    once(event: "change", listener: (eventType: string, filename: string | null) => void): this;
     once(event: "error", listener: (error: Error) => void): this;
     once(event: "close", listener: () => void): this;
     addListener(
       event: "change",
-      listener: (eventType: string, filename: string | Buffer) => void,
+      listener: (eventType: string, filename: string | null) => void,
     ): this;
     addListener(event: "error", listener: (error: Error) => void): this;
     addListener(event: "close", listener: () => void): this;

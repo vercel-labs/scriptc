@@ -28,6 +28,7 @@ import { parseKeepAliveTimeout, parseOrigin } from "./util.ts";
 import type {
   ClientOptions,
   Connector,
+  ConnectorBuildOptions,
   ConnectorOptions,
   DispatchHandlers,
   DispatchOptions,
@@ -38,6 +39,17 @@ const TIMEOUT_NONE = 0;
 const TIMEOUT_HEADERS = 1;
 const TIMEOUT_BODY = 2;
 const TIMEOUT_IDLE = 3;
+
+/** undici's util.bodyIteratorReturn: let a failed source's return() settle
+ * without the rejection becoming an unhandled one — a Web-stream source can
+ * reject it after the destination disconnected or the request aborted. */
+async function settleReturn(returned: Promise<unknown>): Promise<void> {
+  try {
+    await returned;
+  } catch {
+    /* the source already failed; the request carries its own error */
+  }
+}
 
 export class Client extends DispatcherBase {
   __url: URL;
@@ -68,7 +80,24 @@ export class Client extends DispatcherBase {
   __sockNoRef: boolean;
   __sockReset: boolean;
   __sockBlocking: boolean;
+  /** How many streamed request bodies are still being written. Kept apart
+   * from __sockBlocking, which the response headers clear: the next
+   * request must not be written into an unfinished body. A count, not a
+   * flag, because a pump on a socket that is being replaced may finish
+   * after a new one starts. */
+  __bodyUploads: number;
+  /** The streamed uploads in flight. A socket teardown aborts them and
+   * frees the connection slot: a source that never yields another chunk
+   * must not keep the client busy (and the pool's only slot) forever. */
+  __uploads: {
+    stream: AsyncIterable<Uint8Array | string>;
+    request: Request;
+    cancel: (err?: Error) => void;
+  }[];
   __sockCounter: number;
+  /** Resolvers waiting for the socket's next 'drain' (streamed request
+   * bodies). The 'drain' listener in __onConnected flushes them. */
+  __drainWaiters: (() => void)[];
   __parser: ResponseParser | null;
   __sockError: Error | null;
   // The parser timer, held as closures over its handle (a nullable timer
@@ -131,19 +160,55 @@ export class Client extends DispatcherBase {
     if (!Number.isInteger(maxResponseSize) || maxResponseSize < -1) {
       throw new InvalidArgumentError("maxResponseSize must be a positive number");
     }
+    // undici 7/8 declare allowH2, and 8.x defaults it on: it permits the
+    // ALPN h2 negotiation and falls back to HTTP/1.1 when the server does not
+    // take it. This client answers over HTTP/1.1 with the same fallback (its
+    // TLS dial never offers h2), so allowH2 is accepted and asks for nothing
+    // it cannot do.
+    const allowH2: unknown = opts.allowH2;
+    if (allowH2 !== undefined && allowH2 !== null && typeof allowH2 !== "boolean") {
+      throw new InvalidArgumentError("allowH2 must be a valid boolean value");
+    }
+    // Only a session the request actually requires is refused, and only 8.x
+    // declares one: `h2Options.useH2c` is HTTP/2 over plain text, with no
+    // HTTP/1.1 connection underneath to fall back to. undici 5.x/7.x have no
+    // such option and ignore it, so the 7.x code path leaves it alone.
+    const h2Options = profile.major >= 8 ? opts.h2Options : undefined;
+    if (h2Options !== undefined && h2Options !== null) {
+      const useH2c: unknown = h2Options.useH2c;
+      if (useH2c !== undefined && useH2c !== null && typeof useH2c !== "boolean") {
+        throw new InvalidArgumentError("h2Options.useH2c must be a valid boolean value");
+      }
+      if (useH2c === true) {
+        throw new NotSupportedError(
+          "scriptc's undici client does not speak HTTP/2: h2Options.useH2c requires an HTTP/2 session over plain text, which is refused",
+        );
+      }
+    }
 
     const connect = opts.connect ?? null;
     if (typeof connect === "function") {
       this.__connector = connect;
     } else {
-      this.__connector = buildConnector(
-        connect !== null
+      // The connection fields undici declares beside `connect` fold into the
+      // connector record, `connect` itself winning, as undici folds them: a
+      // socketPath is refused by name there and a maxCachedSessions is
+      // validated rather than dropped.
+      const record: ConnectorBuildOptions = connect ?? {};
+      const connectorOptions: ConnectorBuildOptions = {
+        socketPath: opts.socketPath,
+        maxCachedSessions: opts.maxCachedSessions,
+        ...(typeof opts.autoSelectFamily === "boolean"
           ? {
-              ...connect,
-              timeout: connect.timeout !== undefined ? connect.timeout : connectTimeout,
+              autoSelectFamily: opts.autoSelectFamily,
+              autoSelectFamilyAttemptTimeout: opts.autoSelectFamilyAttemptTimeout,
             }
-          : { timeout: connectTimeout },
-      );
+          : undefined),
+        timeout: connectTimeout,
+        ...record,
+      };
+      if (connectorOptions.timeout === undefined) connectorOptions.timeout = connectTimeout;
+      this.__connector = buildConnector(connectorOptions);
     }
     // 5.x composes `interceptors.Client` around dispatch; 7.x dropped the
     // option and ignores it.
@@ -180,7 +245,10 @@ export class Client extends DispatcherBase {
     this.__sockNoRef = false;
     this.__sockReset = false;
     this.__sockBlocking = false;
+    this.__bodyUploads = 0;
+    this.__uploads = [];
     this.__sockCounter = 0;
+    this.__drainWaiters = [];
     this.__parser = null;
     this.__sockError = null;
     this.__timerCancel = null;
@@ -211,7 +279,8 @@ export class Client extends DispatcherBase {
 
   __busy(): boolean {
     return (
-      (this.__socket !== null && (this.__sockReset || this.__sockBlocking)) ||
+      (this.__socket !== null &&
+        (this.__sockReset || this.__sockBlocking || this.__bodyUploads > 0)) ||
       this.__sizeCount() >= (this.__pipelining || 1) ||
       this.__pendingCount() > 0
     );
@@ -413,6 +482,7 @@ export class Client extends DispatcherBase {
     this.__sockBlocking = false;
     this.__sockCounter = 0;
     this.__sockError = null;
+    this.__flushDrainWaiters();
     const parser = new ResponseParser(this, socket);
     this.__parser = parser;
     socket.on("data", (chunk: Buffer) => {
@@ -426,6 +496,9 @@ export class Client extends DispatcherBase {
     });
     socket.on("close", () => {
       if (this.__socket === socket) this.__onSocketClose(socket);
+    });
+    socket.on("drain", () => {
+      if (this.__socket === socket) this.__flushDrainWaiters();
     });
     if (channels.connected.hasSubscribers) {
       channels.connected.publish({ connectParams, connector: this.__connector, socket });
@@ -465,6 +538,7 @@ export class Client extends DispatcherBase {
   }
 
   __onSocketError(socket: Socket, err: Error): void {
+    this.__flushDrainWaiters();
     const parser = this.__parser;
     if (
       errorCode(err) === "ECONNRESET" &&
@@ -514,8 +588,43 @@ export class Client extends DispatcherBase {
       if (request !== null && request !== undefined) this.__errorRequest(request, err);
     }
     this.__pendingIdx = this.__runningIdx;
+    /* The socket is gone: abort any streamed upload it was still writing
+     * and free its slot, so a stalled source cannot keep the connection
+     * reserved (the request itself was failed above). */
+    this.__abortUploads(err);
     this.emit("disconnect", this.__url, [this as Dispatcher], err);
     this.__resume(false);
+  }
+
+  /** A socket teardown releases every upload it carried: the request was
+   * failed above, the source is destroyed with the socket's error as
+   * undici's util.destroy(body, err) does (so a stalled Readable reports
+   * the error and closes, and its pending read stops holding the request),
+   * and the busy count is cleared so the pool can replace the connection. */
+  __abortUploads(err: Error): void {
+    if (this.__uploads.length === 0) return;
+    const uploads = this.__uploads;
+    this.__uploads = [];
+    this.__bodyUploads = 0;
+    for (const upload of uploads) {
+      /* undici's util.destroy(body, err): a Readable reports the socket's
+       * error and closes, releasing everything it holds with the request. */
+      upload.cancel(err);
+    }
+  }
+
+  /** undici's writeStream abort: the request's own source is destroyed with
+   * the error that ended it, so the body observes a user abort's AbortError
+   * exactly as Node's Readable does, while the other uploads keep going. */
+  __abortUpload(request: Request, err: Error): void {
+    for (let i = 0; i < this.__uploads.length; i++) {
+      const upload = this.__uploads[i];
+      if (upload === undefined || upload.request !== request) continue;
+      this.__uploads.splice(i, 1);
+      this.__bodyUploads -= 1;
+      upload.cancel(err);
+      return;
+    }
   }
 
   __emitDrain(): void {
@@ -598,7 +707,8 @@ export class Client extends DispatcherBase {
         this.__connect();
         continue;
       }
-      if (socket.destroyed || this.__sockReset || this.__sockBlocking) return;
+      if (socket.destroyed || this.__sockReset || this.__sockBlocking || this.__bodyUploads > 0)
+        return;
       if (this.__runningCount() > 0 && !request.idempotent) return;
 
       if (!request.aborted && this.__write(request, socket)) {
@@ -619,8 +729,10 @@ export class Client extends DispatcherBase {
       method === "PATCH" ||
       ((this.__profile.major >= 7 || request.framedAsNode) &&
         (method === "QUERY" || method === "PROPFIND" || method === "PROPPATCH"));
-    // util.bodyLength: a missing body has length 0.
-    let contentLength: number | null = body !== null ? body.length : 0;
+    // util.bodyLength: a missing body has length 0, a streamed body has
+    // whatever content-length the request declared (or none).
+    let contentLength: number | null =
+      request.bodyStream !== null ? request.contentLength : body !== null ? body.length : 0;
     if (contentLength === 0 && !expectsPayload) contentLength = null;
     const declared = request.contentLength;
     const sendsLength =
@@ -639,7 +751,9 @@ export class Client extends DispatcherBase {
 
     const abort = (err?: Error): void => {
       if (request.aborted || request.completed) return;
-      this.__errorRequest(request, err ?? new RequestAbortedError());
+      const reason = err ?? new RequestAbortedError();
+      this.__errorRequest(request, reason);
+      this.__abortUpload(request, reason);
       this.__destroySocket(socket, new InformationalError("aborted"));
     };
     try {
@@ -666,6 +780,30 @@ export class Client extends DispatcherBase {
     if (channels.sendHeaders.hasSubscribers) {
       channels.sendHeaders.publish({ request: request.diagnosticView(), headers: header, socket });
     }
+    if (request.bodyStream !== null) {
+      // A streamed body: the socket stays blocked to other requests while
+      // its chunks are written; chunked framing unless the request
+      // declared a content-length.
+      this.__bodyUploads += 1;
+      if (request.contentLength !== null) {
+        socket.write(`${header}content-length: ${request.contentLength}\r\n\r\n`);
+      } else {
+        socket.write(`${header}transfer-encoding: chunked\r\n\r\n`);
+      }
+      try {
+        this.__streamBody(request, socket);
+      } catch (err) {
+        /* undici's writeIterable: a source whose Symbol.asyncIterator
+         * throws fails the request — the upload was never registered, so
+         * its slot comes back — instead of escaping the dispatch path. */
+        this.__bodyUploads -= 1;
+        this.__errorRequest(request, err as Error);
+        this.__destroySocket(socket, err as Error);
+        if (!this.destroyed) this.__resume(false);
+        return false;
+      }
+      return true;
+    }
     if (body === null) {
       if (contentLength === 0) socket.write(`${header}content-length: 0\r\n\r\n`);
       else socket.write(`${header}\r\n`);
@@ -678,6 +816,121 @@ export class Client extends DispatcherBase {
     }
     request.onRequestSent();
     return true;
+  }
+
+  /** Writes one chunk, resolving when the socket can take more. */
+  __writeChunk(socket: Socket, chunk: Buffer): Promise<void> {
+    if (socket.destroyed) return Promise.resolve();
+    if (socket.write(chunk)) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.__drainWaiters.push(resolve);
+    });
+  }
+
+  __flushDrainWaiters(): void {
+    const waiting = this.__drainWaiters;
+    this.__drainWaiters = [];
+    for (const resolve of waiting) resolve();
+  }
+
+  /** Writes an async-iterable body chunk by chunk, waiting for the
+   * socket's drain between writes. When the request declared a
+   * content-length, the bytes written must be exactly that many: a stream
+   * that writes more or fewer fails the request and destroys the
+   * connection, so the excess can never be parsed as the next request on a
+   * kept-alive connection. A source that fails is handled the same way, as
+   * undici's writeBody does. */
+  __streamBody(request: Request, socket: Socket): void {
+    const stream = request.bodyStream;
+    if (stream === null) return;
+    const declared = request.contentLength;
+    const chunked = declared === null;
+    const iterator = stream[Symbol.asyncIterator]();
+    const upload = {
+      stream,
+      request,
+      /* A Node Readable reports the error and closes, as undici's
+       * util.destroy(body, err) does; another iterable stops through its
+       * iterator. undici's util.bodyIteratorReturn takes the returned
+       * promise without letting a source that already failed surface as an
+       * unhandled rejection: a Web-stream source can reject return() after
+       * the request ended. */
+      cancel: (err?: Error): void => {
+        try {
+          if (request.bodyReadable !== null) {
+            if (err !== undefined) request.bodyReadable.destroy(err);
+            else request.bodyReadable.destroy();
+            return;
+          }
+          if (iterator.return === undefined) return;
+          const returned = iterator.return();
+          if (returned !== undefined && returned !== null) void settleReturn(returned);
+        } catch {
+          /* a source whose teardown throws synchronously still releases */
+        }
+      },
+    };
+    this.__uploads.push(upload);
+    const pump = async (): Promise<void> => {
+      let failed = false;
+      let written = 0;
+      let completed = false;
+      try {
+        for (;;) {
+          const step = await iterator.next();
+          if (step.done === true) {
+            completed = true;
+            break;
+          }
+          const chunk = step.value;
+          if (request.aborted || socket.destroyed) break;
+          const bytes = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
+          if (bytes.length === 0) continue;
+          if (declared !== null && written + bytes.length > declared) {
+            throw new RequestContentLengthMismatchError();
+          }
+          if (chunked) {
+            await this.__writeChunk(socket, Buffer.from(`${bytes.length.toString(16)}\r\n`));
+            await this.__writeChunk(socket, bytes);
+            await this.__writeChunk(socket, Buffer.from("\r\n"));
+          } else {
+            await this.__writeChunk(socket, bytes);
+          }
+          written += bytes.length;
+          request.onBodySent(bytes);
+        }
+        if (!request.aborted && !socket.destroyed) {
+          if (declared !== null && written !== declared) {
+            throw new RequestContentLengthMismatchError();
+          }
+          if (chunked) await this.__writeChunk(socket, Buffer.from("0\r\n\r\n"));
+          request.onRequestSent();
+        }
+      } catch (err) {
+        failed = true;
+        this.__errorRequest(request, err as Error);
+        /* undici's onFinished destroys the body with the write error. */
+        this.__abortUpload(request, err as Error);
+        this.__destroySocket(socket, new InformationalError("aborted"));
+      } finally {
+        /* A teardown already dropped this upload's token (and the count);
+         * the pump only keeps the books for an upload still registered. */
+        const idx = this.__uploads.indexOf(upload);
+        if (idx !== -1) {
+          this.__uploads.splice(idx, 1);
+          this.__bodyUploads -= 1;
+          /* The loop stopped on a request abort or a socket teardown, which
+           * a for-await loop would exit through the iterator's return().
+           * The socket's close event may already have passed this upload by,
+           * so close the source here; the socket's recorded error, when
+           * there is one, is what a Readable reports. */
+          if (!completed)
+            upload.cancel(this.__sockError ?? new SocketError("closed", this.__socketInfo()));
+        }
+        if (!this.destroyed && (idx !== -1 || failed)) this.__resume(false);
+      }
+    };
+    pump();
   }
 
   // ResponseParser callbacks.
@@ -766,6 +1019,14 @@ export class Client extends DispatcherBase {
       this.__errorRequest(request, err as Error);
     }
     this.__queue[this.__runningIdx++] = null;
+    if (this.__bodyUploads > 0) {
+      // The response completed before the streamed upload did. The peer
+      // cannot take the rest, and the next request must never be written
+      // into the unfinished body: destroy the connection, as undici does
+      // when a response completes while the socket is still writing.
+      this.__destroySocket(socket, new InformationalError("reset"));
+      return false;
+    }
     if (!shouldKeepAlive) {
       this.__destroySocket(socket, new InformationalError("reset"));
       return false;

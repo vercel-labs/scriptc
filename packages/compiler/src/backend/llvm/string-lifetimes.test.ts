@@ -108,18 +108,16 @@ test("string comparisons borrow parameters while owned entry adapters release th
   }
 });
 
-test("returning a borrowed input acquires a result owner", () => {
+test("returning a borrowed input hands the owned reference back", () => {
   const identity = fn("identity", ["text"], ref("text"));
   expect(facts(identity).parameters.size).toBe(0);
-  // The borrowing body returns its input without a reference; direct
-  // callers own it themselves and the owned adapter retains the result
-  // before releasing the parameter.
-  const ir = body(mod(identity), "sc_bf_identity");
+  // The input's last use is the return, so the parameter takes the owned
+  // convention: the body moves it to the result instead of acquiring a new
+  // owner while releasing the parameter.
+  const ir = body(mod(identity), "sc_f_identity");
   expect(ir).not.toContain("@scr_str_retain_v");
   expect(ir).not.toContain("@scr_str_release");
-  const adapter = body(mod(identity), "sc_f_identity");
-  expect(adapter.indexOf("@scr_str_retain_v")).toBeGreaterThan(0);
-  expect(adapter.indexOf("@scr_str_release")).toBeGreaterThan(adapter.indexOf("@scr_str_retain_v"));
+  expect(ir).toMatch(/ret ptr %/);
 });
 
 test("literal arguments remain immortal while the called body borrows them", () => {
@@ -357,8 +355,12 @@ test.each(methodCases)(
       expect(ir).toContain(`@${inline ? "sc" : "scr"}_str_${target}(`);
       expect(ir).not.toContain("@scr_str_retain_v");
       // Throwing methods release their owned result on the unwind path.
-      if (method !== "normalize" && method !== "repeat")
-        expect(ir).not.toContain("@scr_str_release");
+      const throwing =
+        method === "normalize" ||
+        method === "repeat" ||
+        method === "padStart" ||
+        method === "padEnd";
+      if (!throwing) expect(ir).not.toContain("@scr_str_release");
       expect(ir).toContain(
         result.kind === "f64" ? "ret double" : result.kind === "bool" ? "ret i1" : "ret ptr",
       );

@@ -1,7 +1,9 @@
 #include "scr_worker.h"
+#include "scr_symbol.h"
 
 #ifdef SCR_WORKERS
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef _WIN32
@@ -27,6 +29,15 @@ typedef struct ScrCpuWait {
   ScrPromise *promise;
   struct ScrCpuWait *next;
 } ScrCpuWait;
+
+/* One type's place in a port's shared listener order. The surface that
+ * registered the type first decides which kind Node's emit reaches first:
+ * Node keeps one ordered set, and the two stores here cannot interleave
+ * further than that. */
+typedef struct {
+  ScrStr *name; /* +1 */
+  bool core_first;
+} ScrWorkerOrderEntry;
 
 typedef struct ScrWorkerView {
   size_t rc;
@@ -64,6 +75,11 @@ typedef struct ScrWorkerView {
   bool broadcast;
   ScrStr *name;
   ScrEventTargetCore *et;
+  /* NodeEventTarget lists its EventEmitter and EventTarget types from one
+   * map, in first-registration order; the two surfaces are separate stores
+   * here, so a port keeps that order beside them. */
+  ScrWorkerOrderEntry *order;
+  size_t order_n;
   /* A Worker's stdout/stderr streams (the stdout and stderr options) and
    * their checked-dynamic boxes, made on first read */
   ScrStream *stdio[2];
@@ -88,10 +104,17 @@ typedef struct ScrWorkerView {
   ScrCpuWait *cpu_wait;
   int cpu_seq;
   struct ScrWorkerView *next;
+  /* This thread's live views, for the owner hook: the emitter can outlive its
+   * view, and the collector can free the view before a queued notification
+   * arrives, so the hook answers only contexts that are still in this list. */
+  struct ScrWorkerView *live_next;
 } ScrWorkerView;
 
 static SCR_TL ScrMailbox *scr_worker_events;
 static SCR_TL ScrWorkerView *scr_worker_views;
+/* Every live view on this thread, in one list the owner hook can check a
+ * context against (views whose emitter outlived them are gone from it). */
+static SCR_TL ScrWorkerView *scr_worker_live_views;
 static SCR_TL ScrWorkerView *scr_worker_port;
 /* this thread's MessageChannel ports (registry references) */
 static SCR_TL ScrWorkerView *scr_channel_ports;
@@ -128,8 +151,9 @@ static bool scr_worker_batch_next(void) {
 static const char *const scr_worker_method_names[] = {
   "ref", "unref", "hasRef", "terminate", "postMessage", "on", "once", "addListener",
   "prependListener", "prependOnceListener", "off", "removeListener", "removeAllListeners",
-  "listenerCount", "close", "start", "cpuUsage", "addEventListener", "removeEventListener",
-  "dispatchEvent",
+  "listenerCount", "close", "start", "cpuUsage", "getHeapStatistics", "addEventListener",
+  "removeEventListener", "dispatchEvent", "emit", "eventNames", "getMaxListeners",
+  "setMaxListeners", "listeners", "rawListeners",
 };
 static SCR_TL ScrDyn *scr_worker_methods[sizeof scr_worker_method_names / sizeof scr_worker_method_names[0]];
 static const char *const scr_broadcast_method_names[] = {
@@ -139,6 +163,8 @@ static SCR_TL ScrDyn *scr_broadcast_methods[sizeof scr_broadcast_method_names / 
 
 /* a port's EventTarget core, created on first use (defined below) */
 static ScrEventTargetCore *scr_port_core(ScrWorkerView *view);
+static void scr_worker_drop_if_empty(ScrWorkerView *view, const ScrStr *name);
+static void scr_worker_order_clear(ScrWorkerView *view);
 
 
 /* The stream unit's half of worker.stdout, worker.stderr and
@@ -216,6 +242,21 @@ static void scr_worker_view_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
 
 static void scr_worker_view_gcfree(void *ptr) {
   ScrWorkerView *view = ptr;
+  /* Both the reference-count destructor and the cycle collector end here,
+   * so the port's listener order (its allocation and its retained event
+   * names) is released on either path. The live-view list drops this view
+   * first: an owner notification arriving later finds the context gone and
+   * returns without reading it. This path must not dereference the tracked
+   * emitter child, because the collector frees in traversal order and can
+   * free it first; the destructor detaches the hook when it runs. */
+  for (ScrWorkerView **slot = &scr_worker_live_views; *slot != NULL;
+       slot = &(*slot)->live_next) {
+    if (*slot != view) continue;
+    *slot = view->live_next;
+    break;
+  }
+  view->live_next = NULL;
+  scr_worker_order_clear(view);
   scr_worker_thread_release(view->thread);
   if (view->broadcast && view->channel && !view->closed) scr_broadcast_leave(view->channel);
   scr_channel_release(view->channel);
@@ -232,7 +273,13 @@ static void scr_worker_view_gcfree(void *ptr) {
 
 static void scr_worker_view_destroy(void *ptr) {
   ScrWorkerView *view = ptr;
+  /* The registry can outlive the view: a once() wrapper taken from
+   * rawListeners() keeps the emitter alive, and a later add or remove runs
+   * the owner hook. The hook's context is the view itself, so it is cleared
+   * here rather than left pointing at freed state. */
+  scr_emitter_observe(view->events, NULL, NULL);
   scr_emitter_release(view->events);
+  view->events = NULL; /* gcfree runs after this on the refcount path */
   while (view->termination) {
     ScrTermWait *wait = view->termination;
     view->termination = wait->next;
@@ -307,8 +354,95 @@ static void scr_port_message_refs(ScrWorkerView *view) {
   }
 }
 
+/* ── NodeEventTarget's one listener map ──────────────────────────────
+ * A Node MessagePort keeps its EventTarget listeners and its EventEmitter
+ * listeners in one map, so eventNames() lists both spellings in
+ * first-registration order and the counting and removal methods walk the
+ * same entries. The two surfaces are separate stores here (an emitter
+ * registry and an EventTarget core), so a port keeps the shared order
+ * beside them: a type enters with its first listener anywhere and leaves
+ * when its last one is gone. */
+static void scr_worker_order_note(ScrWorkerView *view, const ScrStr *name, bool from_core) {
+  if (!view->port || scr_str_is_symbol_key(name)) return;
+  for (size_t i = 0; i < view->order_n; i++)
+    if (view->order[i].name->len == name->len &&
+        !memcmp(view->order[i].name->data, name->data, name->len)) return;
+  ScrWorkerOrderEntry *grown = realloc(view->order, (view->order_n + 1) * sizeof *grown);
+  if (!grown) scr_trap("scriptc: out of memory\n");
+  view->order = grown;
+  view->order[view->order_n].name = scr_str_retain((ScrStr *)name);
+  view->order[view->order_n].core_first = from_core;
+  view->order_n++;
+}
+
+/* The surface that registered the type first; emit walks that one first, as
+ * Node's single ordered set does for the usual monotone registrations. */
+static bool scr_worker_order_core_first(ScrWorkerView *view, const ScrStr *name) {
+  for (size_t i = 0; i < view->order_n; i++)
+    if (view->order[i].name->len == name->len &&
+        !memcmp(view->order[i].name->data, name->data, name->len))
+      return view->order[i].core_first;
+  return false;
+}
+
+static void scr_worker_order_drop(ScrWorkerView *view, const ScrStr *name) {
+  for (size_t i = 0; i < view->order_n; i++) {
+    if (view->order[i].name->len != name->len ||
+        memcmp(view->order[i].name->data, name->data, name->len)) continue;
+    scr_str_release(view->order[i].name);
+    memmove(view->order + i, view->order + i + 1, (view->order_n - i - 1) * sizeof *view->order);
+    view->order_n--;
+    return;
+  }
+}
+
+static void scr_worker_order_clear(ScrWorkerView *view) {
+  for (size_t i = 0; i < view->order_n; i++) scr_str_release(view->order[i].name);
+  free(view->order);
+  view->order = NULL;
+  view->order_n = 0;
+}
+
+/* The type's listeners on the port's EventTarget core (the on<type>
+ * attribute counts as one, as Node's port bookkeeping does). */
+static double scr_worker_core_count(ScrWorkerView *view, const ScrStr *name) {
+  if (!view->port || !view->et || !scr_et_broadcast_ops || !scr_et_broadcast_ops->listener_count)
+    return 0;
+  if (scr_str_is_symbol_key(name)) return 0;
+  return scr_et_broadcast_ops->listener_count(view->et, name->data);
+}
+
+/* Whether the core still holds a map entry for the type: a root outlives its
+ * last listener when a `{ once: true }` listener fired or the on<type>
+ * attribute was cleared by assignment, and Node keeps reporting such a type
+ * from eventNames() until an explicit removal deletes it. */
+static bool scr_worker_core_has_type(ScrWorkerView *view, const ScrStr *name) {
+  if (!view->port || !view->et || !scr_et_broadcast_ops || !scr_et_broadcast_ops->has_type)
+    return false;
+  if (scr_str_is_symbol_key(name)) return false;
+  return scr_et_broadcast_ops->has_type(view->et, name->data);
+}
+
+/* A type whose last listener left both surfaces leaves the order. */
+static void scr_worker_drop_if_empty(ScrWorkerView *view, const ScrStr *name) {
+  if (!view->port || scr_str_is_symbol_key(name)) return;
+  if (scr_emitter_listener_count(view->events, (ScrStr *)name) > 0) return;
+  if (scr_worker_core_has_type(view, name)) return;
+  scr_worker_order_drop(view, name);
+}
+
 static void scr_worker_message_listeners(void *ptr, const ScrStr *name, bool present) {
+  bool live = false;
+  for (ScrWorkerView *candidate = scr_worker_live_views; candidate != NULL;
+       candidate = candidate->live_next)
+    if ((void *)candidate == ptr) {
+      live = true;
+      break;
+    }
+  if (!live) return; /* the view is gone; its emitter outlived it */
   ScrWorkerView *view = ptr;
+  if (present) scr_worker_order_note(view, name, false);
+  else scr_worker_drop_if_empty(view, name);
   if (name->len != 7 || memcmp(name->data, "message", 7)) return;
   if (!view->port) view->message_port_ref = present;
   else scr_port_message_refs(view);
@@ -346,6 +480,8 @@ static ScrWorkerView *scr_worker_view_new(bool port) {
   view->rc = 1;
   view->port = port;
   view->referenced = !port;
+  view->live_next = scr_worker_live_views;
+  scr_worker_live_views = view;
   view->events = scr_emitter_new();
   view->events->cls = port ? "MessagePort" : "Worker";
   scr_emitter_observe(view->events, scr_worker_message_listeners, view);
@@ -442,7 +578,32 @@ void scr_worker_mark_untransferable(ScrDyn *value) {
 
 /* postMessage's transfer argument: an array, or { transfer } (+1, or NULL
  * when empty) */
-static ScrDyn *scr_worker_transfer_list(ScrDyn *arg) {
+/* Node reports the self-post warning through process.emitWarning(message):
+ * a replacement installed at the call sees it there with the arguments the
+ * call passes (type undefined), and the default report and the 'warning'
+ * listeners run on the next tick, one tick per warning. */
+static void scr_post_warning(ScrStr *message /* moves in */) {
+  ScrDyn *args = scr_dyn_new_arr();
+  scr_dyn_arr_push(args, scr_dyn_new_str(message));
+  scr_process_emit_warning(args);
+  scr_dyn_release(args);
+  scr_str_release(message);
+}
+
+/* The three shapes Node reads a transfer list in: postMessage's second
+ * argument, the `transfer` member of an options object, and a Worker's
+ * transferList option (whose refusals are a DataCloneError rather than the
+ * message forms' TypeError). */
+enum { SCR_TRANSFER_POST, SCR_TRANSFER_OPTIONS, SCR_TRANSFER_OPTIONS_VALUE, SCR_TRANSFER_WORKER };
+
+static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
+  if (scr_dyn_iterates_by_protocol(arg)) {
+    ScrDyn *items = scr_dyn_destructure_rest(arg, NULL);
+    if (!items) return NULL;
+    ScrDyn *result = scr_worker_transfer_list_form(items, form);
+    scr_dyn_release(items);
+    return result;
+  }
   ScrDyn *value = arg;
   ScrDyn *own = NULL;
   if (value->kind == SCR_DYN_TYPED_REF) {
@@ -453,13 +614,50 @@ static ScrDyn *scr_worker_transfer_list(ScrDyn *arg) {
     }
     value = own;
   }
-  if (value->kind == SCR_DYN_OBJ) {
-    ScrDyn *list = scr_dyn_obj_get(value, "transfer", 8);
-    ScrDyn *result = list ? scr_worker_transfer_list(list) : NULL;
+  /* No second argument, null or undefined: there is no transfer list, as in
+   * Node. */
+  if (value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_UNDEF) {
+    scr_dyn_release(own);
+    return NULL;
+  }
+  if (form != SCR_TRANSFER_WORKER && form != SCR_TRANSFER_OPTIONS_VALUE &&
+      (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_PROXY ||
+       value->kind == SCR_DYN_TYPED_REF)) {
+    ScrDyn *list = scr_dyn_option_read(value, "transfer", 8);
+    if (!list) {
+      scr_dyn_release(own);
+      return NULL;
+    }
+    ScrDyn *result = list->kind == SCR_DYN_UNDEF
+                       ? NULL : scr_worker_transfer_list_form(list, SCR_TRANSFER_OPTIONS_VALUE);
+    scr_dyn_release(list);
     scr_dyn_release(own);
     return result;
   }
-  if (value->kind == SCR_DYN_ARR && value->v.arr.len > 0) {
+  if (value->kind != SCR_DYN_ARR) {
+    ScrDynKind kind = value->kind;
+    bool object_like = kind == SCR_DYN_OBJ || kind == SCR_DYN_HANDLE || kind == SCR_DYN_PROXY ||
+                       kind == SCR_DYN_TYPED_REF || kind == SCR_DYN_BYTES;
+    int iterable = object_like ? scr_dyn_iterable_kind(value) : 0;
+    if (iterable < 0) {
+      scr_dyn_release(own);
+      return NULL;
+    }
+    if (iterable > 0) {
+      ScrDyn *items = scr_dyn_destructure_rest(value, NULL);
+      scr_dyn_release(own);
+      if (!items) return NULL;
+      own = items;
+      value = items;
+    }
+  }
+  /* A Set is an iterable Node would walk and this build refuses by name;
+   * everything else is Node's "must be an iterable" TypeError. */
+  if (value->kind == SCR_DYN_ARR) {
+    if (value->v.arr.len == 0) {
+      scr_dyn_release(own);
+      return NULL;
+    }
     for (size_t i = 0; i < value->v.arr.len; i++) {
       ScrDyn *item = value->v.arr.items[i];
       if (item && scr_worker_is_marked_untransferable(item)) {
@@ -471,6 +669,12 @@ static ScrDyn *scr_worker_transfer_list(ScrDyn *arg) {
        * duplicate, and a value that is no transferable at all is invalid. An
        * ArrayBuffer or SharedArrayBuffer keeps the documented refusal. */
       if (item && item->kind == SCR_DYN_HANDLE && item->v.handle.tag == SCR_DYNH_MESSAGE_PORT) {
+        const ScrWorkerView *port_view = item->v.handle.ptr;
+        if (port_view->detached || port_view->closed) {
+          scr_dyn_release(own);
+          scr_throw_domex("DataCloneError", "MessagePort in transfer list is already detached");
+          return NULL;
+        }
         for (size_t j = 0; j < i; j++) {
           const ScrDyn *earlier = value->v.arr.items[j];
           if (earlier && earlier->kind == SCR_DYN_HANDLE &&
@@ -483,7 +687,38 @@ static ScrDyn *scr_worker_transfer_list(ScrDyn *arg) {
         }
         continue;
       }
+#ifdef SCR_JS_OBJECT_MODEL
+      /* A listed buffer: Node refuses a shared one as invalid and a
+       * detached one as untransferable. */
+      if (scr_shared_array_buffer_is(item)) {
+        scr_dyn_release(own);
+        scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
+        return NULL;
+      }
+      if (item && scr_array_buffer_is(item)) {
+        if (!scr_bytes_view_usable((const ScrBytes *)item->v.handle.ptr)) {
+          scr_dyn_release(own);
+          scr_throw_domex("DataCloneError", "Cannot transfer object of unsupported type.");
+          return NULL;
+        }
+        /* One buffer listed twice is a duplicate, as a MessagePort is:
+         * Node rejects the list before it detaches or sends anything. */
+        for (size_t j = 0; j < i; j++) {
+          const ScrDyn *earlier = value->v.arr.items[j];
+          if (earlier && scr_array_buffer_is(earlier) &&
+              earlier->v.handle.ptr == item->v.handle.ptr) {
+            scr_dyn_release(own);
+            scr_throw_domex("DataCloneError", "Transfer list contains duplicate ArrayBuffer");
+            return NULL;
+          }
+        }
+        continue;
+      }
+#else
+      /* Without the buffer unit a listed buffer cannot be detached; the
+       * encoder refuses the list by name, as before this change. */
       if (scr_array_buffer_is(item) || scr_shared_array_buffer_is(item)) continue;
+#endif
       scr_dyn_release(own);
       scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
       return NULL;
@@ -492,10 +727,20 @@ static ScrDyn *scr_worker_transfer_list(ScrDyn *arg) {
     scr_dyn_release(own);
     return result;
   }
-  bool empty = scr_worker_empty_transfer(value);
   scr_dyn_release(own);
-  if (!empty) scr_worker_refusal("This postMessage transfer argument is not supported yet");
+  if (form == SCR_TRANSFER_WORKER) {
+    scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
+    return NULL;
+  }
+  const char *message = form == SCR_TRANSFER_OPTIONS || form == SCR_TRANSFER_OPTIONS_VALUE
+                            ? "Optional options.transfer argument must be an iterable"
+                            : "Optional transferList argument must be an iterable";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, message, strlen(message), "ERR_INVALID_ARG_TYPE");
   return NULL;
+}
+
+static ScrDyn *scr_worker_transfer_list(ScrDyn *arg) {
+  return scr_worker_transfer_list_form(arg, SCR_TRANSFER_POST);
 }
 
 static bool scr_worker_transfer_has(const ScrDyn *transfer, const ScrWorkerView *view) {
@@ -725,6 +970,45 @@ static bool scr_worker_cpu_settle(ScrWorkerView *view, int seq, double user, dou
 
 /* worker.cpuUsage([prev]): the worker's thread measures its own CPU usage,
  * which Node reads from the worker's isolate. */
+/* worker.getHeapStatistics(): the runtime's heap figures in V8's field
+ * names and order. A compiled program has one heap for every thread, so the
+ * numbers describe the process's runtime heap (the same sample
+ * v8.getHeapStatistics() takes) rather than a per-thread V8 isolate. */
+ScrPromise *scr_worker_heap_statistics(ScrDyn *value) {
+  ScrPromise *promise = scr_promise_new();
+  ScrWorkerView *view = NULL;
+  if (value != NULL && value->kind == SCR_DYN_HANDLE && value->v.handle.tag == SCR_DYNH_WORKER)
+    view = value->v.handle.ptr;
+  if (view == NULL || !view->online || view->closed) {
+    static const char message[] = "Worker instance not running";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "ERR_WORKER_NOT_RUNNING");
+    scr_promise_reject_pending(promise);
+    return promise;
+  }
+  double heap_total = 0, heap_used = 0;
+  scr_heap_stats(&heap_total, &heap_used);
+  double limit = scr_available_memory() + heap_used;
+  ScrDyn *stats = scr_dyn_new_obj();
+  scr_dyn_obj_set(stats, "total_heap_size", 15, scr_dyn_new_num(heap_total));
+  scr_dyn_obj_set(stats, "total_heap_size_executable", 26, scr_dyn_new_num(0));
+  scr_dyn_obj_set(stats, "total_physical_size", 19, scr_dyn_new_num(heap_total));
+  scr_dyn_obj_set(stats, "total_available_size", 20,
+                  scr_dyn_new_num(limit > heap_used ? limit - heap_used : 0));
+  scr_dyn_obj_set(stats, "used_heap_size", 14, scr_dyn_new_num(heap_used));
+  scr_dyn_obj_set(stats, "heap_size_limit", 15, scr_dyn_new_num(limit));
+  scr_dyn_obj_set(stats, "malloced_memory", 15, scr_dyn_new_num(0));
+  scr_dyn_obj_set(stats, "peak_malloced_memory", 20, scr_dyn_new_num(0));
+  scr_dyn_obj_set(stats, "does_zap_garbage", 16, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(stats, "number_of_native_contexts", 25, scr_dyn_new_num(1));
+  scr_dyn_obj_set(stats, "number_of_detached_contexts", 27, scr_dyn_new_num(0));
+  scr_dyn_obj_set(stats, "total_global_handles_size", 25, scr_dyn_new_num(0));
+  scr_dyn_obj_set(stats, "used_global_handles_size", 24, scr_dyn_new_num(0));
+  scr_dyn_obj_set(stats, "external_memory", 15, scr_dyn_new_num(0));
+  /* The promise keeps the sample's reference (the cpuUsage pattern). */
+  scr_promise_fulfill_ref(promise, stats, scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
+  return promise;
+}
+
 static ScrDyn *scr_worker_cpu_usage(ScrWorkerView *view, ScrDyn *prev) {
   double prev_user = 0;
   double prev_system = 0;
@@ -751,6 +1035,31 @@ static ScrDyn *scr_worker_cpu_usage(ScrWorkerView *view, ScrDyn *prev) {
   return result;
 }
 
+/* An event key. A Worker's emitter follows property-key conversion: a symbol
+ * stays a symbol key and every other value converts with String(). A
+ * MessagePort's on/once/off names are DOM strings, which a symbol has no
+ * conversion for — Node reports that as ERR_INVALID_ARG_TYPE rather than the
+ * language's TypeError. */
+static ScrStr *scr_worker_event_name(const ScrWorkerView *view, const ScrDyn *value) {
+  if (view->port && value->kind == SCR_DYN_SYMBOL) {
+    static const char message[] = "Value is a Symbol and cannot be converted to a string.";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_ARG_TYPE");
+    return NULL;
+  }
+  return scr_emitter_name_dyn(value);
+}
+
+/* A name for the key-table walks. Node's NodeEventTarget converts a symbol
+ * with String() in listenerCount() and removeAllListeners(), so Symbol("s")
+ * names the string key "Symbol(s)" — a port cannot register a listener under
+ * a symbol (its on, once and off convert with the DOM string conversion and
+ * throw), so that string key is the only one it can match. A Worker is an
+ * EventEmitter: a symbol there stays its own key, as in Node. */
+static ScrStr *scr_worker_key_table_name(const ScrWorkerView *view, const ScrDyn *value) {
+  if (view->port && value->kind == SCR_DYN_SYMBOL) return scr_sym_to_string(value->v.symbol.value);
+  return scr_emitter_name_dyn(value);
+}
+
 static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *method,
                                      ScrDyn *const *args, size_t argc, const char *what) {
   (void)what;
@@ -766,6 +1075,13 @@ static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *metho
     return scr_dyn_new_bool(view->referenced && (!view->closed || (view->channel && view->closing)));
   if (!view->port && method_is(method, "cpuUsage"))
     return scr_worker_cpu_usage(view, argc ? args[0] : scr_dyn_undefined());
+  if (!view->port && method_is(method, "getHeapStatistics")) {
+    /* The dyn view retains the promise; the sample's reference is dropped. */
+    ScrPromise *promise = scr_worker_heap_statistics(self);
+    ScrDyn *result = scr_dyn_new_promise(promise);
+    scr_promise_release(promise);
+    return result;
+  }
   if (!view->port && method_is(method, "terminate")) {
     /* Node's terminate() returns a fresh promise per call. It refs the worker
      * before stopping the thread, so the loop stays up until the exit event
@@ -813,55 +1129,123 @@ static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *metho
       scr_throw_domex("DataCloneError", "Transfer list contains source port");
       return NULL;
     }
+    /* Node's self-post case: the transfer list names this port's entangled
+     * other end, so a transfer loses the channel. The warning follows a
+     * transfer that actually happened (a clone that fails leaves the
+     * channel intact), and it is reported on the next tick. */
+    bool self_post = false;
+    if (view->port && view->channel && transfer) {
+      for (size_t i = 0; i < transfer->v.arr.len; i++) {
+        ScrDyn *item = transfer->v.arr.items[i];
+        if (!item || item->kind != SCR_DYN_HANDLE || item->v.handle.tag != SCR_DYNH_MESSAGE_PORT)
+          continue;
+        ScrWorkerView *peer = item->v.handle.ptr;
+        if (peer->channel != view->channel || peer->side == view->side) continue;
+        self_post = true;
+        break;
+      }
+    }
     ScrMessage *message = scr_message_encode_transfer(args[0], transfer);
     scr_dyn_release(transfer);
     if (!message) return NULL;
-    if (view->closed) scr_message_free(message);
-    else if (view->channel)
+    if (self_post) {
+      static const char text[] =
+          "The target port was posted to itself, and the communication channel was lost";
+      scr_post_warning(scr_str_new(text, sizeof text - 1));
+    }
+    if (view->closed) {
+      scr_message_free(message);
+      return scr_dyn_retain(scr_dyn_undefined());
+    }
+    if (view->channel)
       scr_channel_post(view->channel, view->side, message, SCR_WORKER_MESSAGE, SCR_WORKER_WAKE);
     else if (view->port) scr_worker_post_parent(message);
     else scr_worker_thread_post(view->thread, message);
-    return scr_dyn_retain(scr_dyn_undefined());
+    /* A MessagePort answers true, a Worker undefined, as in Node. */
+    return view->port ? scr_dyn_new_bool(true) : scr_dyn_retain(scr_dyn_undefined());
   }
   bool once = method_is(method, "once") || method_is(method, "prependOnceListener");
   bool prepend = method_is(method, "prependListener") || method_is(method, "prependOnceListener");
+  /* Node's MessagePort has no prepend* listeners; registering one anyway
+   * would answer a call Node refuses. */
+  if (view->port && prepend)
+    return scr_worker_refusal("prependListener is not supported on a MessagePort");
   if (once || prepend || method_is(method, "on") || method_is(method, "addListener")) {
     ScrDyn *listener = argc > 1 ? args[1] : scr_dyn_undefined();
     scr_dyn_check_listener(listener, "listener");
     if (scr_exc_pending()) return NULL;
-    if (!argc || args[0]->kind != SCR_DYN_STR)
-      return scr_worker_refusal("Worker event names must be strings");
+    ScrStr *name = scr_worker_event_name(view, argc ? args[0] : scr_dyn_undefined());
+    if (!name) return NULL;
     /* NodeEventTarget keeps one entry per listener (Node's Set holds the
      * original function, once() included): any second registration of the
      * same function is a no-op. A Worker is an EventEmitter and adds the
      * same function again. */
-    if (view->port && scr_emitter_has_listener_fn(view->events, args[0]->v.str, listener))
+    if (view->port && scr_emitter_has_listener_fn(view->events, name, listener)) {
+      scr_str_release(name);
       return scr_dyn_retain(self);
-    scr_emitter_release(scr_emitter_on_flex(view->events, args[0]->v.str, listener, once, prepend));
+    }
+    scr_emitter_release(scr_emitter_on_flex(view->events, name, listener, once, prepend));
+    scr_str_release(name);
     return scr_exc_pending() ? NULL : scr_dyn_retain(self);
   }
   if (method_is(method, "off") || method_is(method, "removeListener")) {
     ScrDyn *listener = argc > 1 ? args[1] : scr_dyn_undefined();
     scr_dyn_check_listener(listener, "listener");
     if (scr_exc_pending()) return NULL;
-    if (!argc || args[0]->kind != SCR_DYN_STR)
-      return scr_worker_refusal("Worker event names must be strings");
-    scr_emitter_release(scr_emitter_off_dyn(view->events, args[0]->v.str, listener));
+    ScrStr *name = scr_worker_event_name(view, argc ? args[0] : scr_dyn_undefined());
+    if (!name) return NULL;
+    scr_emitter_release(scr_emitter_off_dyn(view->events, name, listener));
+    /* NodeEventTarget's off removes an addEventListener listener too; the
+     * on<type> attribute keeps its registration, as Node's does. */
+    if (view->port && !scr_exc_pending() && view->et && scr_et_broadcast_ops &&
+        scr_worker_core_count(view, name) > 0) {
+      ScrDyn *type = scr_dyn_new_str(name);
+      ScrDyn *core_args[2] = {type, (ScrDyn *)listener};
+      ScrDyn *out = NULL;
+      scr_et_broadcast_ops->method(view->et, self, "removeEventListener", core_args, 2, &out);
+      scr_dyn_release(out);
+      scr_dyn_release(type);
+      if (scr_exc_pending()) {
+        scr_str_release(name);
+        return NULL;
+      }
+      scr_worker_drop_if_empty(view, name);
+    }
+    scr_str_release(name);
     return scr_exc_pending() ? NULL : scr_dyn_retain(self);
   }
   if (method_is(method, "removeAllListeners")) {
     bool all = !argc || args[0]->kind == SCR_DYN_UNDEF;
-    if (!all && args[0]->kind != SCR_DYN_STR)
-      return scr_worker_refusal("Worker event names must be strings");
-    scr_emitter_release(scr_emitter_remove_all(view->events, all ? NULL : args[0]->v.str, all));
+    /* No DOMString here: Node's removeAllListeners walks the key table, so a
+     * symbol name is its String() form instead of throwing. */
+    ScrStr *name = all ? NULL : scr_worker_key_table_name(view, args[0]);
+    if (!all && !name) return NULL;
+    scr_emitter_release(scr_emitter_remove_all(view->events, name, all));
+    /* One map in Node: the EventTarget listeners leave too, the on<type>
+     * attribute's registration with them. */
+    if (view->port && view->et && scr_et_broadcast_ops) {
+      scr_et_broadcast_ops->remove_all(view->et, name ? name->data : NULL);
+      if (name) scr_worker_drop_if_empty(view, name);
+      else scr_worker_order_clear(view);
+    }
+    scr_str_release(name);
     return scr_exc_pending() ? NULL : scr_dyn_retain(self);
   }
   if (method_is(method, "listenerCount")) {
-    if (!argc || args[0]->kind != SCR_DYN_STR)
-      return scr_worker_refusal("Worker event names must be strings");
-    return scr_dyn_new_num(argc > 1 && args[1]->kind != SCR_DYN_UNDEF
-      ? scr_emitter_listener_count_dyn(view->events, args[0]->v.str, args[1])
-      : scr_emitter_listener_count(view->events, args[0]->v.str));
+    ScrStr *name = scr_worker_key_table_name(view, argc ? args[0] : scr_dyn_undefined());
+    if (!name) return NULL;
+    double count;
+    if (view->port) {
+      /* NodeEventTarget counts both surfaces' listeners and ignores the
+       * function argument. */
+      count = scr_emitter_listener_count(view->events, name) + scr_worker_core_count(view, name);
+    } else {
+      count = argc > 1 && args[1]->kind != SCR_DYN_UNDEF
+        ? scr_emitter_listener_count_dyn(view->events, name, args[1])
+        : scr_emitter_listener_count(view->events, name);
+    }
+    scr_str_release(name);
+    return scr_dyn_new_num(count);
   }
   /* NodeEventTarget's emit/eventNames/setMaxListeners/getMaxListeners —
    * the surface MessagePort and Worker share with EventEmitter. A port's
@@ -871,7 +1255,9 @@ static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *metho
    * registry. A Worker's emit is EventEmitter's: every argument reaches
    * the listeners, and an unhandled 'error' throws. */
   if (method_is(method, "emit")) {
-    if (!argc || args[0]->kind != SCR_DYN_STR) {
+    /* A port's raw dispatch takes a string type only (Node's error is
+     * reproduced below); a Worker's EventEmitter takes any key. */
+    if (view->port && (!argc || args[0]->kind != SCR_DYN_STR)) {
       char detail[64];
       const char *received =
         scr_dyn_specific_type(argc ? args[0] : scr_dyn_undefined(), detail, sizeof detail);
@@ -881,18 +1267,67 @@ static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *metho
       scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)n, "ERR_INVALID_ARG_TYPE");
       return NULL;
     }
+    ScrStr *name = scr_emitter_name_dyn(argc ? args[0] : scr_dyn_undefined());
+    if (!name) return NULL;
     bool had;
     if (view->port) {
-      /* Node's kHybridDispatch always hands the listener exactly one value. */
+      /* One map in Node: the EventTarget listeners and the EventEmitter
+       * listeners run in registration order, the first with a plain Event of
+       * the type and the second with the raw argument. Which kind goes first
+       * is the one that registered the type first. */
+      had = false;
+      bool core = view->et && scr_et_broadcast_ops && scr_worker_core_count(view, name) > 0;
+      bool core_first = scr_worker_order_core_first(view, name);
       ScrDyn *arg = argc > 1 ? args[1] : scr_dyn_undefined();
-      had = scr_emitter_emit_flex(view->events, args[0]->v.str, &arg, 1);
+      for (int pass = 0; pass < 2; pass++) {
+        bool take_core = core_first ? pass == 0 : pass == 1;
+        if (take_core) {
+          if (core) {
+            scr_et_broadcast_ops->dispatch_type(view->et, self, name->data);
+            had = true;
+          }
+        } else if (scr_emitter_emit_flex(view->events, name, &arg, 1)) {
+          had = true;
+        }
+      }
     } else {
-      had = scr_emitter_emit_any(view->events, args[0]->v.str, args + 1,
-                                 argc > 1 ? argc - 1 : 0);
+      had = scr_emitter_emit_any(view->events, name, args + 1, argc > 1 ? argc - 1 : 0);
     }
+    scr_str_release(name);
     return scr_exc_pending() ? NULL : scr_dyn_new_bool(had);
   }
-  if (method_is(method, "eventNames")) return scr_emitter_event_names(view->events);
+  /* A Worker's listener lists: the registered functions in order, and for
+   * rawListeners the once() wrapper with its `listener` property. A port
+   * has neither. An omitted name is the key "undefined", as Node's table
+   * has it. */
+  if (!view->port && (method_is(method, "listeners") || method_is(method, "rawListeners"))) {
+    ScrStr *name = argc && args[0]->kind != SCR_DYN_UNDEF ? scr_emitter_name_dyn(args[0])
+                                                          : scr_str_new("undefined", 9);
+    if (!name) return NULL;
+    ScrDyn *out = method_is(method, "rawListeners")
+      ? scr_emitter_raw_listeners_dyn(view->events, name)
+      : scr_emitter_listeners_dyn(view->events, name);
+    scr_str_release(name);
+    /* The list helpers answer an empty array beside a pending refusal (a
+     * listener with no checked-dynamic value); the call throws instead. */
+    if (scr_exc_pending()) {
+      scr_dyn_release(out);
+      return NULL;
+    }
+    return out;
+  }
+  if (method_is(method, "eventNames")) {
+    if (!view->port) return scr_emitter_event_names(view->events);
+    ScrDyn *out = scr_dyn_new_arr();
+    for (size_t i = 0; i < view->order_n; i++) {
+      /* A type that lost its listeners without a notification is not
+       * reported; the order normally drops it as it empties. */
+      if (scr_emitter_listener_count(view->events, view->order[i].name) == 0 &&
+          !scr_worker_core_has_type(view, view->order[i].name)) continue;
+      scr_dyn_arr_push(out, scr_dyn_new_str(view->order[i].name));
+    }
+    return out;
+  }
   if (method_is(method, "setMaxListeners")) {
     scr_emitter_release(
       scr_emitter_set_max_chk(view->events, argc ? args[0] : scr_dyn_undefined()));
@@ -901,9 +1336,9 @@ static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *metho
   if (method_is(method, "getMaxListeners"))
     return scr_dyn_new_num(scr_emitter_get_max(view->events));
   if (view->port && method_is(method, "close")) {
-    if (argc && args[0]->kind != SCR_DYN_UNDEF) {
-      scr_dyn_check_listener(args[0], "callback");
-      if (scr_exc_pending()) return NULL;
+    /* Node's close(callback) registers a one-shot 'close' listener; a value
+     * that is not callable is ignored. */
+    if (argc && scr_dyn_is_callable(args[0])) {
       ScrStr *name = scr_str_new("close", 5);
       scr_emitter_release(scr_emitter_on_flex(view->events, name, args[0], true, false));
       scr_str_release(name);
@@ -930,8 +1365,25 @@ static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *metho
    * the port, as Node does. */
   if (view->port && (method_is(method, "addEventListener") ||
                      method_is(method, "removeEventListener") || method_is(method, "dispatchEvent"))) {
-    ScrDyn *out = NULL;
     ScrEventTargetCore *core = scr_port_core(view);
+    /* addEventListener runs the core's DOM steps — the options are read
+     * first, an aborted signal returns before the type is read, then the
+     * type is converted once — and hands the registered name back for the
+     * eventNames order. */
+    if (core && method_is(method, "addEventListener") && scr_et_broadcast_ops->add_listener) {
+      ScrStr *type = NULL;
+      ScrDyn *added = scr_et_broadcast_ops->add_listener(core, args, argc, &type);
+      if (type) {
+        if (type->len == 7 && !memcmp(type->data, "message", 7)) scr_port_message_refs(view);
+        if (!scr_exc_pending()) {
+          if (scr_worker_core_count(view, type) > 0) scr_worker_order_note(view, type, true);
+          else scr_worker_drop_if_empty(view, type);
+        }
+        scr_str_release(type);
+      }
+      return scr_exc_pending() ? NULL : added;
+    }
+    ScrDyn *out = NULL;
     if (core && scr_et_broadcast_ops->method(core, self, method, args, argc, &out)) {
       if (argc > 0 && args[0]->kind == SCR_DYN_STR && args[0]->v.str->len == 7 &&
           !memcmp(args[0]->v.str->data, "message", 7))
@@ -997,7 +1449,18 @@ static ScrDyn *scr_worker_limits_object(const double limits[4]) {
 
 /* worker[Symbol.asyncDispose] */
 static ScrDyn *scr_worker_symbol_get(void *ptr, const ScrDyn *key) {
-  (void)ptr;
+  ScrWorkerView *view = ptr;
+  const ScrDyn *tag_symbol = scr_dyn_to_string_tag_symbol();
+  if (tag_symbol && key->kind == SCR_DYN_SYMBOL &&
+      key->v.symbol.value == tag_symbol->v.symbol.value) {
+    if (view->port || view->channel) {
+      ScrStr *tag = scr_str_new("EventTarget", 11);
+      ScrDyn *value = scr_dyn_new_str(tag);
+      scr_str_release(tag);
+      return value;
+    }
+    return NULL;
+  }
   if (!scr_dyn_is_async_dispose_symbol(key)) return NULL;
   ScrClosure *closure = scr_closure_new((void *)&scr_worker_async_dispose_call, 0);
   return scr_dyn_new_func(closure, &scr_worker_async_dispose_call, 0, "()", "[Symbol.asyncDispose]");
@@ -1008,8 +1471,13 @@ static ScrDyn *scr_worker_symbol_get(void *ptr, const ScrDyn *key) {
  * 'message' listener moves the port's loop reference, as Node's
  * setupPortReferencing hooks only that event. */
 static void scr_port_listeners_changed(void *ctx, const ScrStr *type) {
-  if (type == NULL || type->len != 7 || memcmp(type->data, "message", 7) != 0) return;
-  scr_port_message_refs((ScrWorkerView *)ctx);
+  if (type == NULL) return;
+  ScrWorkerView *view = ctx;
+  /* A type whose last listener left the EventTarget surface leaves the
+   * eventNames order unless the EventEmitter surface still holds one. */
+  scr_worker_drop_if_empty(view, type);
+  if (type->len != 7 || memcmp(type->data, "message", 7) != 0) return;
+  scr_port_message_refs(view);
 }
 
 /* A port's EventTarget core, created on first use (Node's MessagePort is an
@@ -1078,7 +1546,12 @@ static ScrDyn *scr_worker_view_get(void *ptr, const char *key, size_t length) {
   for (size_t i = 0; i < sizeof scr_worker_methods / sizeof scr_worker_methods[0]; i++) {
     const char *name = scr_worker_method_names[i];
     if (strlen(name) != length || memcmp(name, key, length)) continue;
-    if ((view->port && (!strcmp(name, "terminate") || !strcmp(name, "cpuUsage"))) ||
+    /* A port's NodeEventTarget has no listeners()/rawListeners() and no
+     * prepend* listeners (Node answers undefined for all four), and a Worker
+     * has none of the port-only names. */
+    if ((view->port && (!strcmp(name, "terminate") || !strcmp(name, "cpuUsage") ||
+                        !strcmp(name, "listeners") || !strcmp(name, "rawListeners") ||
+                        !strcmp(name, "prependListener") || !strcmp(name, "prependOnceListener"))) ||
         (!view->port && (!strcmp(name, "start") || !strcmp(name, "close") || !strcmp(name, "hasRef") ||
                          !strcmp(name, "addEventListener") || !strcmp(name, "removeEventListener") ||
                          !strcmp(name, "dispatchEvent")))) return NULL;
@@ -1106,6 +1579,10 @@ static bool scr_worker_view_set(void *ptr, const char *key, size_t length, const
     ScrEventTargetCore *core = scr_port_core(view);
     if (!core) return false;
     scr_et_broadcast_ops->handler_set(core, type, value);
+    ScrStr *name = scr_str_new(type, strlen(type));
+    if (scr_worker_core_count(view, name) > 0) scr_worker_order_note(view, name, true);
+    else scr_worker_drop_if_empty(view, name);
+    scr_str_release(name);
     if (!strcmp(type, "message")) scr_port_message_refs(view);
     return true;
   }
@@ -1664,6 +2141,7 @@ static bool scr_worker_events_install(void) {
   static const ScrDynHandleOps port_ops = {
     .cls = "MessagePort", .retain = scr_worker_view_retain, .release = scr_worker_view_release,
     .invoke = scr_worker_view_invoke, .get = scr_worker_view_get, .set = scr_worker_view_set,
+    .symbol_get = scr_worker_symbol_get,
   };
   scr_dyn_handle_install(SCR_DYNH_WORKER, &worker_ops);
   scr_dyn_handle_install(SCR_DYNH_MESSAGE_PORT, &port_ops);
@@ -1872,6 +2350,7 @@ ScrDyn *scr_worker_broadcast_channel(ScrDyn *args) {
     static const ScrDynHandleOps broadcast_ops = {
       .cls = "BroadcastChannel", .retain = scr_worker_view_retain, .release = scr_worker_view_release,
       .invoke = scr_broadcast_invoke, .get = scr_broadcast_get, .set = scr_broadcast_set,
+      .symbol_get = scr_worker_symbol_get,
     };
     scr_dyn_handle_install(SCR_DYNH_BROADCAST_CHANNEL, &broadcast_ops);
   }
@@ -1904,12 +2383,22 @@ static ScrMailEvent *scr_port_take(ScrWorkerView *view) {
  * undefined */
 ScrDyn *scr_worker_receive_message_on_port(ScrDyn *port) {
   ScrWorkerView *view = scr_port_view_of(port);
-  if (!view) {
+  bool broadcast = false;
+  /* A BroadcastChannel carries a port of its own: an open one answers its
+   * queued messages, and a closed one has no port left to answer for, so it
+   * fails the check as any other value does. */
+  if (!view && port && port->kind == SCR_DYN_HANDLE && port->v.handle.tag == SCR_DYNH_BROADCAST_CHANNEL) {
+    view = port->v.handle.ptr;
+    broadcast = true;
+  }
+  if (!view || (broadcast && view->closed)) {
     static const char message[] = "The \"port\" argument must be a MessagePort instance";
     scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_ARG_TYPE");
     return NULL;
   }
-  ScrMailEvent *event = view->closed || view->detached ? NULL : scr_port_take(view);
+  /* A closed port keeps the messages queued before the close: Node drains
+   * them here. A detached port's queue went with the transfer. */
+  ScrMailEvent *event = view->detached ? NULL : scr_port_take(view);
   if (!event) return scr_dyn_retain(scr_dyn_undefined());
   ScrDyn *value = event->message ? scr_message_decode(event->message) : NULL;
   scr_mail_event_free(event);
@@ -2056,31 +2545,64 @@ static ScrArr *scr_worker_arguments(ScrStr *filename, ScrDyn *argv) {
     return result;
   }
   if (argv->kind != SCR_DYN_UNDEF && argv->kind != SCR_DYN_ARR) {
-    scr_dyn_arg_type_fail("options.argv", "an instance of Array", argv);
+    scr_dyn_prop_type_fail("options.argv", "an instance of Array", argv);
     return NULL;
   }
   ScrArr *arguments = scr_arr_new(SCR_ELEM_STR, 0);
   scr_arr_push_ref(arguments, scr_str_retain(filename));
-  if (argv->kind == SCR_DYN_ARR) {
-    for (size_t i = 0; i < argv->v.arr.len; i++) {
-      ScrDyn *value = scr_dyn_arr_at(argv, (double)i);
-      ScrStr *text = scr_dyn_to_string(value, NULL);
+  /* Node converts options.argv with Array.prototype.map(String): each String()
+   * call runs the element's own toString. That user code can replace or clear
+   * options.argv, dropping the array's last reference, so the walk holds its
+   * own reference to the array for the whole walk. The loop reads the array's
+   * current length on each iteration, as the walk did before that reference
+   * was held, so an array the callback shortened or cleared ends the walk at
+   * its new end and no entry is invented past it. Each element's reference
+   * (scr_dyn_arr_at's +1) stays held across its conversion. */
+  ScrDyn *array = argv->kind == SCR_DYN_ARR ? scr_dyn_retain(argv) : NULL;
+  if (array) {
+    for (size_t i = 0; i < array->v.arr.len; i++) {
+      ScrDyn *value = scr_dyn_arr_at(array, (double)i);
+      if (!value) goto fail; /* a getter threw: the exception is pending */
+      /* Node builds each process.argv entry with String(), so an entry's
+       * Symbol.toPrimitive member answers the conversion with the "string"
+       * hint; a symbol renders and an object without its own conversion
+       * answers "[object Object]" (scr_dyn_to_string would bypass the
+       * member). */
+      ScrStr *text = scr_dyn_string_constructor(value);
       scr_dyn_release(value);
       if (!text || scr_exc_pending()) {
         scr_str_release(text);
-        scr_arr_release(arguments);
-        return NULL;
-      }
-      if (memchr(text->data, 0, text->len)) {
-        scr_str_release(text);
-        scr_arr_release(arguments);
-        scr_worker_refusal("Worker argv strings containing null bytes are not supported yet");
-        return NULL;
+        goto fail;
       }
       scr_arr_push_ref(arguments, text);
     }
   }
+  scr_dyn_release(array);
   return arguments;
+fail:
+  scr_dyn_release(array);
+  scr_arr_release(arguments);
+  return NULL;
+}
+
+/* One member of the limits object as Node's parseResourceLimits reads it: the
+ * first get answers the typeof question and a numeric answer is read again
+ * for the value, converted as Node's Float64Array assignment converts it
+ * (NaN for a value that is not a number). Answers false with the exception
+ * pending when either get throws or the second answer cannot convert. */
+static bool scr_worker_limit_read(ScrDyn *limits, const char *key, size_t key_len, bool *numeric,
+                                  double *value) {
+  ScrDyn *first = scr_dyn_option_read(limits, key, key_len);
+  if (!first) return false;
+  *numeric = first->kind == SCR_DYN_NUM;
+  scr_dyn_release(first);
+  *value = NAN;
+  if (!*numeric) return true;
+  ScrDyn *second = scr_dyn_option_read(limits, key, key_len);
+  if (!second) return false;
+  bool ok = scr_dyn_number_coerce_js(second, value);
+  scr_dyn_release(second);
+  return ok;
 }
 
 /* The resourceLimits option: the thread's stack size in bytes (0 = the
@@ -2089,7 +2611,17 @@ static ScrArr *scr_worker_arguments(ScrStr *filename, ScrDyn *argv) {
  * V8 heap limit and 4 for an unset stack, and the option's own value
  * otherwise; a non-positive stack size is the default. A compiled program
  * has one heap for every thread, so the heap limits are answered and not
- * enforced. */
+ * enforced.
+ *
+ * Each member is read as Node reads it: ordinary property gets in Node's own
+ * order (old generation first), so an accessor runs with the limits object as
+ * receiver, an inherited member is found on the prototype chain and a Proxy
+ * answers through its trap. Node's parseResourceLimits reads a member twice,
+ * once for the typeof test and again for the value it uses, so a getter or
+ * trap runs twice and its second answer is the one applied; either get may
+ * throw, leaving its exception pending for the constructor. Limits are read
+ * only from a value typeof reports as an object; any other kind keeps the
+ * defaults. */
 static bool scr_worker_limits(ScrDyn *limits, size_t *stack_size, double out[4]) {
   out[0] = -1;
   out[1] = -1;
@@ -2101,11 +2633,21 @@ static bool scr_worker_limits(ScrDyn *limits, size_t *stack_size, double out[4])
     scr_dyn_release(view);
     return ok;
   }
-  if (limits->kind != SCR_DYN_OBJ) return true;
-  static const char *const heap[] = {"maxYoungGenerationSizeMb", "maxOldGenerationSizeMb", "codeRangeSizeMb"};
+  if (!scr_dyn_is_object(limits)) return true;
+  static const char *const heap[] = {"maxOldGenerationSizeMb", "maxYoungGenerationSizeMb", "codeRangeSizeMb"};
+  /* Every member is read, in order, before a heap limit is refused: a later
+   * member's getter still runs and its exception is the one reported. */
+  const char *refused = NULL;
   for (size_t i = 0; i < sizeof heap / sizeof heap[0]; i++) {
-    const ScrDyn *value = scr_dyn_obj_get(limits, heap[i], strlen(heap[i]));
-    if (!value || value->kind != SCR_DYN_NUM) continue;
+    bool numeric;
+    double applied;
+    if (!scr_worker_limit_read(limits, heap[i], strlen(heap[i]), &numeric, &applied)) return false;
+    if (numeric && !refused) refused = heap[i];
+  }
+  bool stack_numeric;
+  double stack_mb;
+  if (!scr_worker_limit_read(limits, "stackSizeMb", 11, &stack_numeric, &stack_mb)) return false;
+  if (refused) {
     /* A compiled program has one heap for every thread, so a heap limit
      * cannot be enforced. Requesting one is refused rather than accepted
      * and ignored: a caller that asked for a memory bound must not get a
@@ -2115,14 +2657,15 @@ static bool scr_worker_limits(ScrDyn *limits, size_t *stack_size, double out[4])
     char msg[192];
     int len = snprintf(msg, sizeof msg,
                        "worker threads share the process heap, so resourceLimits.%s cannot be enforced",
-                       heap[i]);
+                       refused);
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)len, "ERR_SCRIPTC_WORKER_HEAP_LIMITS");
     return false;
   }
-  const ScrDyn *megabytes = scr_dyn_obj_get(limits, "stackSizeMb", 11);
-  if (megabytes && megabytes->kind == SCR_DYN_NUM && megabytes->v.num > 0) {
-    out[3] = megabytes->v.num;
-    double bytes = megabytes->v.num * 1048576.0;
+  /* Node applies a positive stack size and keeps the default otherwise; a
+   * second answer that is not a number is NaN here, which is not positive. */
+  if (stack_numeric && stack_mb > 0) {
+    out[3] = stack_mb;
+    double bytes = stack_mb * 1048576.0;
     if (bytes < 192.0 * 1024) bytes = 192.0 * 1024;
     *stack_size = bytes >= (double)(SIZE_MAX / 2) ? SIZE_MAX / 2 : (size_t)bytes;
   }
@@ -2184,16 +2727,16 @@ static bool scr_worker_env_entries(ScrContextEnv *environment, ScrDyn *value) {
 /* Node's env option (lib/internal/worker.js): an object's own enumerable
  * entries become the thread's process.env, null and undefined copy the
  * creating thread's environment, SHARE_ENV shares that environment, and
- * every other value is ERR_INVALID_ARG_TYPE. */
+ * every other value is ERR_INVALID_ARG_TYPE. For null and undefined the
+ * environment is left NULL: Node copies the creating thread's environment
+ * only after resourceLimits is parsed, so the constructor takes that copy
+ * there and a limit getter's change to process.env reaches the worker. */
 static bool scr_worker_env_option(ScrDyn *value, ScrContextEnv **environment, bool *share) {
   static const char expected[] =
       "of type object or one of undefined, null, or worker_threads.SHARE_ENV";
   *environment = NULL;
   *share = false;
-  if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) {
-    *environment = scr_context_env_capture();
-    return true;
-  }
+  if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) return true;
   if (value->kind == SCR_DYN_SYMBOL) {
     ScrSym *shared = scr_worker_share_env();
     bool is_shared = value->v.symbol.value == shared;
@@ -2221,89 +2764,148 @@ static bool scr_worker_env_option(ScrDyn *value, ScrContextEnv **environment, bo
   return true;
 }
 
+/* The option values the constructor reads from a Worker options object. Each
+ * value is retained; scr_worker_options_release drops the set. */
+typedef struct {
+  ScrDyn *data;
+  ScrDyn *argv;
+  ScrDyn *transfer_list;
+  ScrDyn *limits;
+  ScrDyn *name;
+  ScrDyn *env;
+  ScrDyn *option_stdin;
+  ScrDyn *option_stdout;
+  ScrDyn *option_stderr;
+} ScrWorkerOptions;
+
+static void scr_worker_options_release(ScrWorkerOptions *read) {
+  scr_dyn_release(read->data);
+  scr_dyn_release(read->argv);
+  scr_dyn_release(read->transfer_list);
+  scr_dyn_release(read->limits);
+  scr_dyn_release(read->name);
+  scr_dyn_release(read->env);
+  scr_dyn_release(read->option_stdin);
+  scr_dyn_release(read->option_stdout);
+  scr_dyn_release(read->option_stderr);
+  *read = (ScrWorkerOptions){0};
+}
+
+/* Reads the one option `key` of `options` into `*slot`, retained. An option
+ * the object does not name answers undefined, the value Node's own lookup
+ * gives it. An accessor refuses: Node would run its getter, and the
+ * constructor does not take that Get yet. Answers false with the refusal
+ * pending. Only this key is looked up, so a property the constructor does not
+ * read (one an argv entry's toString added, say) is never inspected, as in
+ * Node. */
+static bool scr_worker_option_read(ScrDyn *options, const char *key, size_t key_len, ScrDyn **slot) {
+  if (options->kind == SCR_DYN_UNDEF) {
+    *slot = scr_dyn_undefined();
+    return true;
+  }
+  ScrDyn *value = scr_dyn_obj_read(options, key, key_len);
+  if (!value) return false;
+  *slot = value;
+  return true;
+}
+
+/* Refuses a Node Worker option the constructor does not implement: eval,
+ * execArgv and trackUnmanagedFds. Every other property Node does not read is
+ * ignored, as Node ignores it. Answers false with the refusal pending. */
+static bool scr_worker_option_unsupported(ScrDyn *options, const char *key, size_t key_len) {
+  ScrDyn *value = NULL;
+  if (!scr_worker_option_read(options, key, key_len, &value)) return false;
+  bool present = value->kind != SCR_DYN_UNDEF;
+  scr_dyn_release(value);
+  if (!present) return true;
+  scr_worker_refusal("This Worker constructor option is not supported yet");
+  return false;
+}
+
 static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *options) {
   if (!scr_worker_events_install()) return NULL;
-  ScrDyn *data = scr_dyn_undefined();
-  ScrDyn *argv = scr_dyn_undefined();
-  ScrDyn *transfer_list = scr_dyn_undefined();
-  ScrDyn *limits = scr_dyn_undefined();
-  ScrDyn *name = scr_dyn_undefined();
-  ScrDyn *env = scr_dyn_undefined();
-  unsigned capture = 0;
-  bool option_stdout = false;
-  bool option_stderr = false;
-  if (options->kind != SCR_DYN_UNDEF) {
-    if (options->kind != SCR_DYN_OBJ) {
-      scr_dyn_arg_type_fail("options", "object", options);
-      return NULL;
-    }
-    for (size_t i = 0; i < scr_dyn_obj_count(options); i++) {
-      ScrDynProp entry = scr_dyn_obj_prop_at(options, i);
-      if (entry.accessor) return scr_worker_refusal("Worker option accessors are not supported yet");
-      if (entry.key_len == 10 && !memcmp(entry.key, "workerData", 10)) data = entry.value;
-      else if (entry.key_len == 4 && !memcmp(entry.key, "argv", 4)) argv = entry.value;
-      else if (entry.key_len == 12 && !memcmp(entry.key, "transferList", 12)) transfer_list = entry.value;
-      else if (entry.key_len == 14 && !memcmp(entry.key, "resourceLimits", 14)) limits = entry.value;
-      else if (entry.key_len == 4 && !memcmp(entry.key, "name", 4)) name = entry.value;
-      else if (entry.key_len == 3 && !memcmp(entry.key, "env", 3)) env = entry.value;
-      else if (entry.key_len == 6 && !memcmp(entry.key, "stdout", 6)) option_stdout = scr_dyn_truthy(entry.value);
-      else if (entry.key_len == 6 && !memcmp(entry.key, "stderr", 6)) option_stderr = scr_dyn_truthy(entry.value);
-      else if (entry.key_len == 5 && !memcmp(entry.key, "stdin", 5)) capture |= scr_dyn_truthy(entry.value) ? 4 : 0;
-      else return scr_worker_refusal("This Worker constructor option is not supported yet");
-    }
-  }
-  /* Both streams are captured: one the options did not ask for is piped to
-   * the process's own output by the dispatcher, as Node pipes it. */
-  capture |= 3;
-  size_t stack_size = 0;
-  double limits_out[4];
-  if (!scr_worker_limits(limits, &stack_size, limits_out)) return NULL;
-  ScrArr *arguments = scr_worker_arguments(filename, argv);
-  if (!arguments) return NULL;
-  ScrContextEnv *environment;
-  bool share_environment;
-  if (!scr_worker_env_option(env, &environment, &share_environment)) {
-    scr_arr_release(arguments);
+  /* Node's constructor converts options.argv with String() first and then
+   * reads and handles the other options from the object in the order env,
+   * name, resourceLimits, stdin, stdout, stderr, transferList, workerData,
+   * parsing resourceLimits where it is read. Each
+   * entry's toString is user code that can replace, delete or add any
+   * property of the same object, so the constructor looks up argv alone,
+   * converts it, and only then looks up each other option by name: a
+   * replacement the callback made is the value the worker uses, options.argv
+   * is never read again, and a property the callback added is ignored, as in
+   * Node. Every value read is retained for the rest of the construction, and
+   * every exit releases the set. */
+  ScrDyn *handle = NULL;
+  ScrArr *arguments = NULL;
+  ScrStr *thread_name = NULL;
+  ScrContextEnv *environment = NULL;
+  bool share_environment = false;
+  ScrWorkerOptions read = {0};
+  if (options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_OBJ) {
+    scr_dyn_arg_type_fail("options", "object", options);
     return NULL;
   }
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
+  if (!scr_worker_option_read(options, "argv", 4, &read.argv)) goto done;
+  arguments = scr_worker_arguments(filename, read.argv);
+  if (!arguments) goto done;
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
+  if (!scr_worker_option_unsupported(options, "eval", 4)) goto done;
+  if (!scr_worker_option_read(options, "env", 3, &read.env) ||
+      !scr_worker_env_option(read.env, &environment, &share_environment))
+    goto done;
   /* Node: a truthy name must be a string, trimmed; otherwise WorkerThread */
-  ScrStr *thread_name;
-  if (scr_dyn_truthy(name)) {
-    if (name->kind != SCR_DYN_STR) {
-      scr_arr_release(arguments);
-      scr_context_env_release(environment);
-      scr_dyn_prop_type_fail("options.name", "of type string", name);
-      return NULL;
+  if (!scr_worker_option_read(options, "name", 4, &read.name)) goto done;
+  if (scr_dyn_truthy(read.name)) {
+    if (read.name->kind != SCR_DYN_STR) {
+      scr_dyn_prop_type_fail("options.name", "of type string", read.name);
+      goto done;
     }
-    thread_name = scr_str_trim(name->v.str);
+    thread_name = scr_str_trim(read.name->v.str);
   } else {
     thread_name = scr_str_new("WorkerThread", 12);
   }
-  ScrDyn *transfer = scr_worker_transfer_list(transfer_list);
-  if (scr_exc_pending()) {
-    scr_arr_release(arguments);
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
-    return NULL;
-  }
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
+  /* Node reads resourceLimits and parses it before it reads stdin, stdout,
+   * stderr, transferList and workerData, so a limit getter's exception is the
+   * one the constructor reports when a later option's getter throws too. */
+  size_t stack_size = 0;
+  double limits_out[4];
+  if (!scr_worker_option_read(options, "resourceLimits", 14, &read.limits) ||
+      !scr_worker_limits(read.limits, &stack_size, limits_out) ||
+      !scr_worker_option_unsupported(options, "trackUnmanagedFds", 17))
+    goto done;
+  /* An omitted or null env copies the creating thread's environment now,
+   * after the limit getters ran, as Node copies it. */
+  if (!environment && !share_environment) environment = scr_context_env_capture();
+  if (!scr_worker_option_read(options, "stdin", 5, &read.option_stdin) ||
+      !scr_worker_option_read(options, "stdout", 6, &read.option_stdout) ||
+      !scr_worker_option_read(options, "stderr", 6, &read.option_stderr) ||
+      !scr_worker_option_read(options, "transferList", 12, &read.transfer_list) ||
+      !scr_worker_option_read(options, "workerData", 10, &read.data))
+    goto done;
+  ScrDyn *data = read.data;
+  ScrDyn *transfer_list = read.transfer_list;
+  bool option_stdout = scr_dyn_truthy(read.option_stdout);
+  bool option_stderr = scr_dyn_truthy(read.option_stderr);
+  unsigned capture = scr_dyn_truthy(read.option_stdin) ? 4 : 0;
+  /* Both streams are captured: one the options did not ask for is piped to
+   * the process's own output by the dispatcher, as Node pipes it. */
+  capture |= 3;
+  ScrDyn *transfer = scr_worker_transfer_list_form(transfer_list, SCR_TRANSFER_WORKER);
+  if (scr_exc_pending()) goto done;
   bool environment_data;
   ScrMessage *wire = scr_worker_start_message(data, transfer, &environment_data);
   if (capture & 4) scr_worker_set_stdin_attach(scr_worker_stdin_attach);
   scr_dyn_release(transfer);
-  if (!wire) {
-    scr_arr_release(arguments);
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
-    return NULL;
-  }
+  if (!wire) goto done;
   /* The thread record owns the environment; a shared one is the retained
    * reference to the creating thread's environment. */
   ScrWorkerThread *thread = scr_worker_thread_start(sc_worker_entry, (uint32_t)root, wire, environment_data,
                                                     scr_worker_events, arguments, stack_size, limits_out,
                                                     thread_name, capture, environment, share_environment);
-  scr_str_release(thread_name);
-  scr_arr_release(arguments);
-  if (!thread) return NULL;
+  environment = NULL;
+  if (!thread) goto done;
   ScrWorkerView *view = scr_worker_view_new(false);
   view->thread = thread;
   memcpy(view->limits, limits_out, sizeof view->limits);
@@ -2316,7 +2918,13 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   if (view->stdin_captured && scr_worker_stdio_ops) view->stdin_stream = scr_worker_stdin_new(thread);
   view->next = scr_worker_views;
   scr_worker_views = view;
-  return scr_dyn_new_handle(view, SCR_DYNH_WORKER);
+  handle = scr_dyn_new_handle(view, SCR_DYNH_WORKER);
+done:
+  scr_context_env_release(environment);
+  scr_str_release(thread_name);
+  scr_arr_release(arguments);
+  scr_worker_options_release(&read);
+  return handle;
 }
 
 ScrDyn *scr_worker_new(double root, ScrStr *filename, ScrDyn *options) {

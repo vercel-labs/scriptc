@@ -2,6 +2,7 @@ import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import { arrayOf, type IrExpr, STRING, type SrcLoc, VOID } from "../../ir/ir.js";
 import type { Lowerer } from "./lowerer.js";
+import { hostGlobalValue } from "./host-global-values.js";
 import { stdlibGlobalNameOf } from "./surfaces.js";
 
 /* Node 24 globals the native runtime does not implement. Reading one is NOT
@@ -41,13 +42,13 @@ import { stdlibGlobalNameOf } from "./surfaces.js";
  * same reason.
  */
 export const NODE_GLOBALS_WITHOUT_NATIVE: ReadonlySet<string> = new Set([
-  "CompressionStream",
-  "DecompressionStream",
+  // WebSocket has a native client for `new WebSocket(url)`; a VALUE read
+  // (name, length, statics, prototype, instanceof) still answers the
+  // constructor value here, as it did before the client landed.
+  "WebSocket",
   "FormData",
   "Navigator",
   "Performance",
-  "URLPattern",
-  "WebSocket",
 ]);
 
 /** Whether the read is the callee of a call or `new` — the one use a listed
@@ -74,6 +75,46 @@ export function hostGlobalCallTarget(node: ts.Expression): boolean {
       (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === current
     );
   }
+}
+
+/** Whether the read is the callee of `new` (through parentheses, casts and
+ * non-null assertions): the shape whose native constructor lowerings run
+ * before the host-global fence (WebSocket keeps its native client while its
+ * value read answers the constructor). */
+export function hostGlobalNewTarget(node: ts.Expression): boolean {
+  let current: ts.Node = node;
+  for (;;) {
+    const parent = current.parent;
+    if (parent === undefined) return false;
+    if (
+      ts.isParenthesizedExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isTypeAssertion(parent) ||
+      ts.isNonNullExpression(parent)
+    ) {
+      if (parent.expression !== current) return false;
+      current = parent;
+      continue;
+    }
+    return ts.isNewExpression(parent) && parent.expression === current;
+  }
+}
+
+/** Whether the Node 24 global `name` has the constructor value a read
+ * answers (NODE_GLOBALS_WITHOUT_NATIVE): native code provides no other, so
+ * the read is the value rather than a fence. */
+export function hostGlobalHasValue(name: string): boolean {
+  return NODE_GLOBALS_WITHOUT_NATIVE.has(name);
+}
+
+/** The value a read of the listed global `name` answers at `node`: the
+ * constructor itself, with the call and `new` fences a direct use of the
+ * global reports. A read that only stores or compares the value reports
+ * none. */
+export function hostGlobalReadValue(lowerer: Lowerer, name: string, node: ts.Expression): IrExpr {
+  const nativeNew = name === "WebSocket" && hostGlobalNewTarget(node);
+  if (hostGlobalCallTarget(node) && !nativeNew) lowerer.hostGlobalFence(name, node);
+  return hostGlobalValue(lowerer, name, node);
 }
 
 /** Whether `id` reads one of those globals. Own bindings — imports, locals
@@ -187,6 +228,13 @@ export const HOST_GLOBAL_VALUE_MEMBERS: ReadonlySet<string> = new Set([
  * carries the class's instance methods (`FormData.prototype.append`), which
  * native code does not have; reading one refuses (SC2020, host-global). */
 export const HOST_GLOBAL_PROTOTYPE_MEMBERS: ReadonlySet<string> = new Set(["constructor"]);
+
+/** Static members a listed global's constructor value answers from its
+ * native class: WebSocket's four readyState constants, which #4237's client
+ * supplies and the host-global value must not refuse. */
+export const HOST_GLOBAL_STATICS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["WebSocket", new Set(["CONNECTING", "OPEN", "CLOSING", "CLOSED"])],
+]);
 
 /** The listed global whose `prototype` object `node` reads — a member read's
  * receiver (`FormData.prototype.append`), a `const` holding that object

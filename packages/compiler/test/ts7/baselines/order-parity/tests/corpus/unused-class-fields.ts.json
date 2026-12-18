@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/unused-class-fields.ts"
+ ],
+ "diags": []
+}

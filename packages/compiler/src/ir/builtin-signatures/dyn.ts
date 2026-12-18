@@ -17,6 +17,12 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.keySet": { argTypes: [DYN, STRING, DYN], result: VOID },
   "dyn.fnOwnSet": { argTypes: [DYN, STRING, DYN], result: VOID },
   "dyn.keySetComputed": { argTypes: [DYN, DYN, DYN], result: VOID },
+  /** A write of an array's `length` through a checked-dynamic value whose
+   * static type is an array (a `T[]` that reaches checked-dynamic code as
+   * itself): the runtime applies the array-length rules of `dyn.keySet` on
+   * "length". The receiver is an array, so no class instance's property bag
+   * can be written by this store. */
+  "dyn.arrayLengthSet": { argTypes: [DYN, STRING, DYN], result: VOID },
   /** Delete an ordinary checked-native object's own key. Borrows both
    * arguments; other receiver representations retain a runtime refusal. */
   "dyn.keyDelete": { argTypes: [DYN, STRING, BOOL], result: VOID },
@@ -34,6 +40,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.reflectGetPrototypeTarget": { argTypes: [DYN], result: VOID },
   "dyn.hasKeyComputed": { argTypes: [DYN, DYN], result: BOOL },
   "dyn.hasOwnComputed": { argTypes: [DYN, DYN], result: BOOL },
+  "dyn.requireOwnMethod": { argTypes: [DYN, STRING, STRING], result: VOID },
   "dyn.propertyIsEnumerableComputed": { argTypes: [DYN, DYN], result: BOOL },
   /** Native own properties on globalThis keyed by symbol identity. */
   "dyn.globalSymbolGet": { argTypes: [SYMBOL_T], result: DYN },
@@ -108,7 +115,16 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.iteratorCanStep": { argTypes: [DYN, DYN], result: BOOL },
   "dyn.iteratorStep": { argTypes: [DYN], result: DYN },
   "dyn.iteratorStepDone": { argTypes: [DYN], result: BOOL },
-  "dyn.setGeneratorMembers": { argTypes: [DYN, DYN], result: VOID },
+  /** for-of over a checked-dynamic array whose Symbol.iterator is still the
+   * builtin values() (scr_dyn_array_iter.c): whether the value is one,
+   * decided without reading the method; the element at an index, or
+   * completion past the live length (a hole reads through the prototype,
+   * which can throw); and that step's completion. */
+  "dyn.arrayIterFast": { argTypes: [DYN], result: BOOL },
+  "dyn.arrayIterResume": { argTypes: [DYN, F64], result: DYN },
+  "dyn.arrayIterAt": { argTypes: [DYN, F64], result: DYN },
+  "dyn.arrayIterDone": { argTypes: [], result: BOOL },
+  "dyn.setGeneratorMembers": { argTypes: [DYN, DYN, DYN], result: VOID },
   "dyn.iteratorHelperMethod": { argTypes: [STRING], result: DYN },
   "dyn.collectionIteratorIndex": { argTypes: [DYN], result: F64 },
   "dyn.mapSeedEntries": { argTypes: [DYN], result: DYN },
@@ -177,6 +193,10 @@ export const dynSignatures = defineLibFnSignatures({
    * object and reads each field through [[HasProperty]] and [[Get]]. */
   "dyn.definePropsShapes": { argTypes: [DYN, DYN], result: DYN },
   "dyn.definePropertyShapes": { argTypes: [DYN, DYN, DYN], result: DYN },
+  /** Reflect.defineProperty: the definition above, answering true or false;
+   * a rejected definition is false, and an invalid descriptor or a user
+   * getter's error still throws. */
+  "dyn.reflectDefineProperty": { argTypes: [DYN, DYN, DYN], result: BOOL },
   "dyn.objCreateWithPropertiesShapes": { argTypes: [DYN, DYN], result: DYN },
   "dyn.getOwnPropertyDescriptor": { argTypes: [DYN, DYN], result: DYN },
   "dyn.arrayProtoCall": { argTypes: [DYN, STRING, DYN], result: DYN },
@@ -222,6 +242,12 @@ export const dynSignatures = defineLibFnSignatures({
    * no file system state, so it is not an ambient operation (the fs call
    * that takes the path is). */
   "dyn.validateFsPath": { argTypes: [DYN, STRING, BOOL], result: STRING },
+  /** getValidatedPath as a value over an untyped path of an fs.promises
+   * function (JavaScript sources): [value, Node's parameter name]. A
+   * string, a URL or a Uint8Array answers its path; anything else answers
+   * Node's ERR_INVALID_ARG_TYPE as a value, so the call rejects the
+   * returned promise instead of throwing. Never throws. */
+  "dyn.validateFsPathValue": { argTypes: [DYN, STRING], result: DYN },
   /** markAsUncloneable(value) (scr_json.c; the value borrowed). */
   "dyn.markUncloneable": { argTypes: [DYN], result: VOID },
   "dyn.this": { argTypes: [], result: DYN },
@@ -249,6 +275,10 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.numberConstructor": { argTypes: [DYN], result: F64 },
   "dyn.bigintConstructor": { argTypes: [DYN], result: BIGINT_T },
   "dyn.toNumberCoerce": { argTypes: [DYN], result: F64 },
+  /** ToNumber where the undefined value is NaN and a present number takes
+   * the inline jsval unbox (js.toNumberOrNaN): a non-null asserted
+   * dictionary read consumed numerically. Borrowed dyn; f64 result. */
+  "dyn.toNumberOrNaN": { argTypes: [DYN], result: F64 },
   "dyn.add": { argTypes: [DYN, DYN], result: DYN },
   "dyn.arithmetic": { argTypes: [DYN, DYN, STRING], result: DYN },
   "dyn.compare": { argTypes: [DYN, DYN, STRING], result: BOOL },
@@ -393,6 +423,7 @@ export const dynSignatures = defineLibFnSignatures({
    * unit in scr_data_view_proto.c. */
   "dyn.dataViewPrototype": { argTypes: [DYN], result: DYN },
   "dyn.classPrototype": { argTypes: [DYN, DYN], result: DYN },
+  "dyn.classPrototypeData": { argTypes: [DYN], result: DYN },
   "dyn.classBasePrototype": { argTypes: [DYN], result: DYN },
   "dyn.classInherit": { argTypes: [DYN, DYN], result: DYN },
   /** EventEmitter (0), Stream (1), Readable (2), Writable (3), Duplex (4),
@@ -451,7 +482,9 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.objEntries": { argTypes: [DYN], result: DYN },
   /** structuredClone over the checked-dynamic tree (scr_json.c): the JSON-safe subset plus
    * bytes (a fresh copy — a Buffer clones as a plain Uint8Array, like
-   * Node), deep. Functions and handle kinds throw the spec's catchable
+   * Node), deep. A value the source holds twice answers one copy, as
+   * Node's serializer does, and views of one buffer answer views of one
+   * copy. Functions and handle kinds throw the spec's catchable
    * DataCloneError; CYCLES throw the scriptc fence (the checked-dynamic tree cannot
    * represent them — Node clones cycles; documented divergence). The
    * options dyn value validates with Node's exact errors (dictionary

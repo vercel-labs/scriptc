@@ -1,11 +1,16 @@
 /* White-box memory contract: small suspended fibers must not commit their
  * whole stack, but large live frames must still survive awaits and yields.
  * With the argument `timers`: the order of a loop turn's due timers and
- * immediates. With `timerwrap`: the timer sequence's ordering across the
- * 2^32 boundary. */
+ * immediates. With `resolve`: the off-loop lookup the WebSocket dial runs
+ * through the worker pool, and with `timerwrap`: the timer sequence's
+ * ordering across the 2^32 boundary. */
 #undef NDEBUG
 #include "scr_async.c"
 #include <assert.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netdb.h>
+#endif
 
 static void assert_sparse(ScrFiber *f, const void *anchor) {
   size_t used = 0;
@@ -81,6 +86,15 @@ static void deep_gen(ScrFiber *f, void *unused) {
   (void)unused;
   large_frame(NULL, true, 91);
   scr_gen_out_f64(scr_gen_of_fiber(f), 92);
+}
+
+/* A module evaluation body's fiber carries the process stack budget: its
+ * synchronous import graph is as deep as the process's main stack allows
+ * (scr_async.h SCR_MODULE_STACK). */
+static void module_stack_probe(ScrFiber *f, void *gate) {
+  assert(f->stack_size == SCR_MODULE_STACK);
+  scr_await_void(gate);
+  scr_promise_fulfill_void(scr_fiber_promise(f));
 }
 
 /* The order of one loop turn whose timers are all due when it starts. Every
@@ -389,6 +403,13 @@ static void async_resource_execution_resource_owns_its_reference(void) {
 
 static int test_destroy_calls;
 
+/* enable()/disable() answer the hook value itself, so each call hands back a
+ * reference the caller owns: the test keeps the hook in one box and releases
+ * every answered reference. */
+static void ah_flip(ScrDyn *hook, bool enable) {
+  scr_dyn_release(enable ? scr_ah_enable(hook) : scr_ah_disable(hook));
+}
+
 static ScrDyn *ar_test_destroy(ScrClosure *self, ScrDyn *const *args, size_t argc) {
   (void)self;
   (void)args;
@@ -405,9 +426,9 @@ static ScrDyn *ar_test_destroy(ScrClosure *self, ScrDyn *const *args, size_t arg
 static void async_resource_disposal_queues_its_destroy(void) {
   ScrDyn *destroy = scr_dyn_new_func(scr_closure_new(NULL, 0), ar_test_destroy, 1, "(asyncId)",
                                      "destroy");
-  double hook = scr_ah_parts(NULL, NULL, NULL, destroy, NULL);
+  ScrDyn *hook = scr_ah_parts(NULL, NULL, NULL, destroy, NULL);
   scr_dyn_release(destroy);
-  scr_ah_enable(hook);
+  ah_flip(hook, true);
 
   ScrStr *name = scr_str_new("AUTO", 4);
   ScrDyn *type = scr_dyn_new_str(name);
@@ -437,7 +458,8 @@ static void async_resource_disposal_queues_its_destroy(void) {
   assert(test_destroy_calls == 2);
 
   scr_dyn_release(type);
-  scr_ah_disable(hook);
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
   printf("async resource disposal queues its destroy\n");
 }
 
@@ -488,9 +510,9 @@ static void async_resource_binding_disposal_queues_its_destroy(void) {
   const int before = test_destroy_calls;
   ScrDyn *destroy = scr_dyn_new_func(scr_closure_new(NULL, 0), ar_test_destroy, 1, "(asyncId)",
                                      "destroy");
-  double hook = scr_ah_parts(NULL, NULL, NULL, destroy, NULL);
+  ScrDyn *hook = scr_ah_parts(NULL, NULL, NULL, destroy, NULL);
   scr_dyn_release(destroy);
-  scr_ah_enable(hook);
+  ah_flip(hook, true);
   ScrStr *name = scr_str_new("BINDAUTO", 8);
   ScrDyn *type = scr_dyn_new_str(name);
   scr_str_release(name);
@@ -514,7 +536,8 @@ static void async_resource_binding_disposal_queues_its_destroy(void) {
 
   scr_dyn_release(fn);
   scr_dyn_release(type);
-  scr_ah_disable(hook);
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
   printf("async resource bindings queue their destroy\n");
 }
 
@@ -525,9 +548,9 @@ static void async_resource_collected_cycle_queues_its_destroy(void) {
   const int before = test_destroy_calls;
   ScrDyn *destroy = scr_dyn_new_func(scr_closure_new(NULL, 0), ar_test_destroy, 1, "(asyncId)",
                                      "destroy");
-  double hook = scr_ah_parts(NULL, NULL, NULL, destroy, NULL);
+  ScrDyn *hook = scr_ah_parts(NULL, NULL, NULL, destroy, NULL);
   scr_dyn_release(destroy);
-  scr_ah_enable(hook);
+  ah_flip(hook, true);
   const double store_id = scr_als_new();
   ScrStr *name = scr_str_new("CYCLEDESTROY", 12);
   ScrDyn *type = scr_dyn_new_str(name);
@@ -552,7 +575,8 @@ static void async_resource_collected_cycle_queues_its_destroy(void) {
   scr_collect_cycles();
   assert(!scr_loop_run(NULL));
   assert(test_destroy_calls == before + CYCLES);
-  scr_ah_disable(hook);
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
   printf("collected async resources queue their destroy\n");
 }
 
@@ -693,16 +717,611 @@ static void promise_resolve_hook_can_drop_the_settling_promise(void) {
   scr_async_hooks_install();
   ScrClosure *closure = scr_closure_new(NULL, 0);
   ScrDyn *release = scr_dyn_new_func(closure, settle_hook_release, 1, "(id)", "release");
-  double handle = scr_ah_parts(NULL, NULL, NULL, NULL, release); /* promiseResolve slot */
-  assert(handle >= 1);
-  scr_ah_enable(handle);
+  ScrDyn *handle = scr_ah_parts(NULL, NULL, NULL, NULL, release); /* promiseResolve slot */
+  assert(handle != NULL);
+  ah_flip(handle, true);
   scr_dyn_release(release);
   ScrPromise *p = scr_promise_new();
   settle_hook_promise = p; /* the program keeps exactly this one reference */
   scr_promise_fulfill_void(p); /* the hook releases it mid-settlement */
   assert(settle_hook_promise == NULL);
+  ah_flip(handle, false);
+  scr_dyn_release(handle);
   printf("a promiseResolve hook may drop the settling promise's owner\n");
 }
+
+/* ── the hook value's lifetime ──────────────────────────────────────── */
+
+/* Runtime-internal entry points the emitted code and this white-box test
+ * reach directly (scr_json.c): a handle's member read answers the extracted
+ * method value, and the ops table is the one its dynamic call dispatches
+ * through. */
+ScrDyn *scr_dyn_handle_key_get(const ScrDyn *d, const ScrStr *k);
+const ScrDynHandleOps *scr_dyn_handle_ops_of(const ScrDyn *d);
+/* Creating an AsyncResource runs the registry's init dispatch, so enabled
+ * init hooks see the resource. */
+static void ah_trigger_init(void) {
+  ScrStr *name = scr_str_new("HOOKTEST", 8);
+  ScrDyn *type = scr_dyn_new_str(name);
+  scr_str_release(name);
+  ScrDyn *resource = scr_ar_new(type, NULL);
+  scr_dyn_release(type);
+  assert(resource != NULL);
+  scr_dyn_release(resource);
+}
+
+/* A callback that checks the data it captured and counts its calls. */
+static int ah_capture_calls;
+static ScrDyn *ah_capture_cb(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  ScrDyn *captured = scr_box_get_ref(self->caps[0]); /* +1 */
+  assert(captured != NULL && captured->kind == SCR_DYN_STR);
+  assert(captured->v.str->len == 8 && memcmp(captured->v.str->data, "CAPTURED", 8) == 0);
+  scr_dyn_release(captured);
+  ah_capture_calls++;
+  return scr_dyn_undefined();
+}
+
+/* create/enable/disable/drop retains nothing: the hook and the callback that
+ * captured its data are released with the program's last reference, so the
+ * live count comes back to where it started. The sanitized lane's leak check
+ * and exit audit are the hard proof — SCR_RC_AUDIT counts every dyn value, so
+ * a retained callback fails the run. */
+static void async_hooks_reclaim_disabled(void) {
+  const size_t before = scr_ah_live_hooks();
+  ScrStr *text = scr_str_new("CAPTURED", 8);
+  ScrDyn *captured = scr_dyn_new_str(text);
+  scr_str_release(text);
+  for (int i = 0; i < 64; i++) {
+    ScrClosure *closure = scr_closure_new(NULL, 1);
+    closure->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
+    scr_box_set_ref(closure->caps[0], scr_dyn_retain(captured));
+    ScrDyn *init =
+        scr_dyn_new_func(closure, ah_capture_cb, 4, "(id, type, trigger, resource)", "init");
+    ScrDyn *hook = scr_ah_parts(init, NULL, NULL, NULL, NULL);
+    scr_dyn_release(init);
+    assert(hook != NULL);
+    ah_flip(hook, true);
+    const int calls = ah_capture_calls;
+    ah_trigger_init();
+    assert(ah_capture_calls == calls + 1);
+    ah_flip(hook, false);
+    scr_dyn_release(hook);
+    assert(scr_ah_live_hooks() == before);
+  }
+  scr_dyn_release(captured);
+  assert(scr_ah_live_hooks() == before);
+  printf("disabled async hooks release their callbacks\n");
+}
+
+static int ah_count_calls;
+static ScrDyn *ah_count_cb(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  (void)args;
+  (void)argc;
+  ah_count_calls++;
+  return scr_dyn_undefined();
+}
+
+/* A disabled hook the program still holds keeps its callbacks: enable()
+ * registers it again and its callbacks fire. */
+static void async_hooks_reenable(void) {
+  const size_t before = scr_ah_live_hooks();
+  ScrDyn *init = scr_dyn_new_func(scr_closure_new(NULL, 0), ah_count_cb, 4,
+                                  "(id, type, trigger, resource)", "init");
+  ScrDyn *hook = scr_ah_parts(init, NULL, NULL, NULL, NULL);
+  scr_dyn_release(init);
+  assert(hook != NULL);
+  const int start = ah_count_calls;
+  ah_trigger_init();
+  assert(ah_count_calls == start); /* not enabled yet */
+  ah_flip(hook, true);
+  ah_trigger_init();
+  assert(ah_count_calls == start + 1);
+  ah_flip(hook, false);
+  ah_trigger_init();
+  assert(ah_count_calls == start + 1); /* disabled: no dispatch */
+  /* The value is still live, so the same handle enables again. */
+  ah_flip(hook, true);
+  ah_trigger_init();
+  assert(ah_count_calls == start + 2);
+  ah_flip(hook, false);
+  /* A checked-dynamic method call reaches the same registry through the
+   * handle's invoke, and answers the receiver. */
+  const ScrDynHandleOps *ops = scr_dyn_handle_ops_of(hook);
+  ScrDyn *answered = ops->invoke(hook->v.handle.ptr, hook, "enable", NULL, 0, "enable");
+  assert(answered != NULL && scr_dyn_strict_eq(answered, hook));
+  scr_dyn_release(answered);
+  ah_trigger_init();
+  assert(ah_count_calls == start + 3);
+  answered = ops->invoke(hook->v.handle.ptr, hook, "disable", NULL, 0, "disable");
+  assert(answered != NULL && scr_dyn_strict_eq(answered, hook));
+  scr_dyn_release(answered);
+  ah_trigger_init();
+  assert(ah_count_calls == start + 3);
+  scr_dyn_release(hook);
+  assert(scr_ah_live_hooks() == before);
+  printf("a re-enabled async hook fires again\n");
+}
+
+static ScrDyn *ah_self_hook;  /* the program's only reference to the first hook */
+static ScrDyn *ah_other_hook; /* the second hook, disabled by the first */
+static int ah_self_calls, ah_other_calls;
+
+static ScrDyn *ah_disable_hooks_cb(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  (void)args;
+  (void)argc;
+  ah_self_calls++;
+  /* Disable this hook and drop the program's only reference to it from inside
+   * its own callback: the dispatch pass holds its own reference. */
+  ah_flip(ah_self_hook, false);
+  scr_dyn_release(ah_self_hook);
+  ah_self_hook = NULL;
+  /* A hook disabled before its turn still runs in this pass. */
+  ah_flip(ah_other_hook, false);
+  return scr_dyn_undefined();
+}
+
+static ScrDyn *ah_other_cb(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  (void)args;
+  (void)argc;
+  ah_other_calls++;
+  return scr_dyn_undefined();
+}
+
+static void async_hooks_disable_during_dispatch(void) {
+  const size_t before = scr_ah_live_hooks();
+  ah_self_calls = 0;
+  ah_other_calls = 0;
+  ScrDyn *first = scr_dyn_new_func(scr_closure_new(NULL, 0), ah_disable_hooks_cb, 4,
+                                   "(id, type, trigger, resource)", "init");
+  ScrDyn *second = scr_dyn_new_func(scr_closure_new(NULL, 0), ah_other_cb, 4,
+                                    "(id, type, trigger, resource)", "init");
+  ah_self_hook = scr_ah_parts(first, NULL, NULL, NULL, NULL);
+  ah_other_hook = scr_ah_parts(second, NULL, NULL, NULL, NULL);
+  scr_dyn_release(first);
+  scr_dyn_release(second);
+  assert(ah_self_hook != NULL && ah_other_hook != NULL);
+  ah_flip(ah_self_hook, true);
+  ah_flip(ah_other_hook, true);
+  ah_trigger_init();
+  /* A pass runs the hooks the enabled list held when it began: disabling a
+   * hook before its turn leaves it in this pass, and the callback that
+   * disabled itself and dropped the program's reference still runs. */
+  assert(ah_self_calls == 1);
+  assert(ah_other_calls == 1);
+  /* Neither is registered any more, so the next pass runs neither. */
+  ah_trigger_init();
+  assert(ah_self_calls == 1);
+  assert(ah_other_calls == 1);
+  /* The second hook's registry reference went with its disable, so dropping
+   * the program's value frees it. */
+  scr_dyn_release(ah_other_hook);
+  ah_other_hook = NULL;
+  assert(scr_ah_live_hooks() == before);
+  printf("a hook callback can disable and drop hooks\n");
+}
+
+/* The type string the init dispatch passes as its second argument. */
+static bool ah_arg_type_is(ScrDyn *const *args, size_t argc, const char *type, size_t len) {
+  if (argc < 2 || args[1] == NULL || args[1]->kind != SCR_DYN_STR) return false;
+  return args[1]->v.str->len == len && memcmp(args[1]->v.str->data, type, len) == 0;
+}
+
+/* Create and dispose one resource of the given type, which runs the init
+ * dispatch. */
+static void ah_new_resource(const char *type, size_t len) {
+  ScrStr *name = scr_str_new(type, len);
+  ScrDyn *kind = scr_dyn_new_str(name);
+  scr_str_release(name);
+  ScrDyn *resource = scr_ar_new(kind, NULL);
+  scr_dyn_release(kind);
+  assert(resource != NULL);
+  scr_dyn_release(resource);
+}
+
+static ScrDyn *ah_nested_a, *ah_nested_b, *ah_nested_c;
+static int ah_nested_a_calls, ah_nested_b_outer, ah_nested_b_inner;
+static int ah_nested_c_outer, ah_nested_c_inner;
+static bool ah_nested_armed;
+
+/* The first hook's init disables the second, enables the third, then creates
+ * an inner resource: the nested dispatch must run the list the outer pass
+ * committed (the second hook), not the list as it now stands (the third). */
+static ScrDyn *ah_nested_a_cb(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  ah_nested_a_calls++;
+  if (!ah_nested_armed || !ah_arg_type_is(args, argc, "OUTER", 5)) return scr_dyn_undefined();
+  ah_nested_armed = false;
+  ah_flip(ah_nested_b, false);
+  ah_flip(ah_nested_c, true);
+  ah_new_resource("INNER", 5);
+  return scr_dyn_undefined();
+}
+
+static ScrDyn *ah_nested_b_cb(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  if (ah_arg_type_is(args, argc, "INNER", 5)) ah_nested_b_inner++;
+  else if (ah_arg_type_is(args, argc, "OUTER", 5)) ah_nested_b_outer++;
+  return scr_dyn_undefined();
+}
+
+static ScrDyn *ah_nested_c_cb(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  if (ah_arg_type_is(args, argc, "INNER", 5)) ah_nested_c_inner++;
+  else if (ah_arg_type_is(args, argc, "OUTER", 5)) ah_nested_c_outer++;
+  return scr_dyn_undefined();
+}
+
+/* Node holds the committed list until the outermost dispatch completes: with
+ * A and B enabled at the outer pass's start, A's callback disabling B
+ * and enabling C, and then creating an inner resource, B runs for the inner
+ * resource and C does not (B=1 C=0). */
+static void async_hooks_nested_dispatch(void) {
+  const size_t before = scr_ah_live_hooks();
+  ah_nested_a_calls = 0;
+  ah_nested_b_outer = ah_nested_b_inner = 0;
+  ah_nested_c_outer = ah_nested_c_inner = 0;
+  ah_nested_armed = true;
+  ScrDyn *a_init = scr_dyn_new_func(scr_closure_new(NULL, 0), ah_nested_a_cb, 4,
+                                    "(id, type, trigger, resource)", "init");
+  ScrDyn *b_init = scr_dyn_new_func(scr_closure_new(NULL, 0), ah_nested_b_cb, 4,
+                                    "(id, type, trigger, resource)", "init");
+  ScrDyn *c_init = scr_dyn_new_func(scr_closure_new(NULL, 0), ah_nested_c_cb, 4,
+                                    "(id, type, trigger, resource)", "init");
+  ah_nested_a = scr_ah_parts(a_init, NULL, NULL, NULL, NULL);
+  ah_nested_b = scr_ah_parts(b_init, NULL, NULL, NULL, NULL);
+  ah_nested_c = scr_ah_parts(c_init, NULL, NULL, NULL, NULL);
+  scr_dyn_release(a_init);
+  scr_dyn_release(b_init);
+  scr_dyn_release(c_init);
+  assert(ah_nested_a != NULL && ah_nested_b != NULL && ah_nested_c != NULL);
+  ah_flip(ah_nested_a, true);
+  ah_flip(ah_nested_b, true);
+  /* C starts disabled, so the outer pass commits [A, B]. */
+  ah_new_resource("OUTER", 5);
+  /* The nested pass reuses [A, B]: B sees the inner resource, C does not. */
+  assert(ah_nested_b_inner == 1);
+  assert(ah_nested_c_inner == 0);
+  /* The outer pass finishes over the same list: B also sees the outer
+   * resource and C still does not. */
+  assert(ah_nested_b_outer == 1);
+  assert(ah_nested_c_outer == 0);
+  assert(ah_nested_a_calls == 2); /* outer and inner */
+  /* The next top-level pass commits the updated list: A and C, not B. */
+  ah_new_resource("OUTER", 5);
+  assert(ah_nested_b_outer == 1);
+  assert(ah_nested_c_outer == 1);
+  assert(ah_nested_a_calls == 3);
+  ah_flip(ah_nested_a, false);
+  ah_flip(ah_nested_c, false);
+  scr_dyn_release(ah_nested_a);
+  scr_dyn_release(ah_nested_b);
+  scr_dyn_release(ah_nested_c);
+  ah_nested_a = ah_nested_b = ah_nested_c = NULL;
+  assert(scr_ah_live_hooks() == before);
+  printf("a nested dispatch runs the outermost committed hook list\n");
+}
+
+/* emitDestroy through the checked-dynamic path: an extracted method value
+ * called with the resource as its receiver queues the same once-only destroy
+ * the static call does, so a requireManualDestroy resource is disposed once
+ * and a second call is a no-op. */
+static void async_resource_dynamic_emit_destroy(void) {
+  const int before = test_destroy_calls;
+  ScrDyn *destroy =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), ar_test_destroy, 1, "(asyncId)", "destroy");
+  ScrDyn *hook = scr_ah_parts(NULL, NULL, NULL, destroy, NULL);
+  scr_dyn_release(destroy);
+  ah_flip(hook, true);
+  ScrStr *name = scr_str_new("MANUALDYN", 9);
+  ScrDyn *type = scr_dyn_new_str(name);
+  scr_str_release(name);
+  ScrDyn *options = scr_dyn_new_obj();
+  scr_dyn_obj_set(options, "requireManualDestroy", 20, scr_dyn_new_bool(true));
+  ScrDyn *resource = scr_ar_new(type, options);
+  scr_dyn_release(options);
+  scr_dyn_release(type);
+  assert(resource != NULL);
+  assert(test_destroy_calls == before);
+
+  /* The extracted method, called with the resource as `this`. */
+  ScrStr *key = scr_str_new("emitDestroy", 11);
+  ScrDyn *method = scr_dyn_handle_key_get(resource, key);
+  scr_str_release(key);
+  assert(method != NULL && scr_dyn_is_callable(method));
+  scr_dyn_this_push_dyn(resource);
+  ScrDyn *answered = scr_dyn_call(method, NULL, 0, "emitDestroy");
+  scr_dyn_this_pop();
+  scr_dyn_release(method);
+  assert(answered != NULL);
+  assert(scr_dyn_strict_eq(answered, resource));
+  scr_dyn_release(answered);
+
+  /* The checked-dynamic call site's dispatch answers `this` too, and a second
+   * emitDestroy queues nothing. */
+  const ScrDynHandleOps *ops = scr_dyn_handle_ops_of(resource);
+  ScrDyn *again =
+      ops->invoke(resource->v.handle.ptr, resource, "emitDestroy", NULL, 0, "emitDestroy");
+  assert(again != NULL);
+  scr_dyn_release(again);
+
+  assert(!scr_loop_run(NULL));
+  assert(test_destroy_calls == before + 1);
+  scr_dyn_release(resource);
+  assert(!scr_loop_run(NULL));
+  assert(test_destroy_calls == before + 1); /* manual: the release queues nothing */
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
+  printf("a checked-dynamic emitDestroy queues the manual destroy once\n");
+}
+
+/* ── PROMISE destroys of node:async_hooks ───────────────────────────── */
+
+enum { PROM_TEST_IDS = 256 };
+static double prom_test_init_ids[PROM_TEST_IDS];
+static size_t prom_test_init_count;
+static double prom_test_destroy_ids[PROM_TEST_IDS];
+static size_t prom_test_destroy_count;
+
+static ScrDyn *prom_test_init(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  assert(argc == 4); /* id, type, trigger, resource */
+  if (prom_test_init_count < PROM_TEST_IDS) {
+    prom_test_init_ids[prom_test_init_count++] = scr_dyn_number_coerce(args[0]);
+  }
+  return scr_dyn_undefined();
+}
+
+static ScrDyn *prom_test_destroy(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  assert(argc == 1);
+  if (prom_test_destroy_count < PROM_TEST_IDS) {
+    prom_test_destroy_ids[prom_test_destroy_count++] = scr_dyn_number_coerce(args[0]);
+  }
+  return scr_dyn_undefined();
+}
+
+/* The caller owns the answered handle and the enable() reference; ah_flip
+ * releases the latter, and each test releases the handle it kept. */
+static ScrDyn *prom_test_install_hooks(void) {
+  ScrDyn *init = scr_dyn_new_func(scr_closure_new(NULL, 0), prom_test_init, 4,
+                                  "(asyncId, type, triggerAsyncId, resource)", "init");
+  ScrDyn *destroy =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), prom_test_destroy, 1, "(asyncId)", "destroy");
+  ScrDyn *hook = scr_ah_parts(init, NULL, NULL, destroy, NULL);
+  scr_dyn_release(init);
+  scr_dyn_release(destroy);
+  ah_flip(hook, true);
+  prom_test_init_count = prom_test_destroy_count = 0;
+  return hook;
+}
+
+/* Every id an init reported is closed by exactly one destroy — no promise is
+ * destroyed twice (the collector freeing what a release dropped reaches a
+ * tombstoned entry) and none is left open. */
+static void prom_test_assert_each_init_destroyed(void) {
+  assert(prom_test_init_count == prom_test_destroy_count);
+  for (size_t i = 0; i < prom_test_init_count; i++) {
+    size_t seen = 0;
+    for (size_t j = 0; j < prom_test_destroy_count; j++) {
+      if (prom_test_destroy_ids[j] == prom_test_init_ids[i]) seen++;
+    }
+    assert(seen == 1);
+  }
+}
+
+/* A tracking helper stores per-asyncId state in init and clears it in
+ * destroy; a promise that never reports its destroy keeps its entry forever.
+ * Each tracked promise therefore closes its id exactly once — dropped bare,
+ * dropped after settling, or reclaimed as a cycle — and never from inside the
+ * release or the collector pass, where hook code must not run. */
+static void promise_drop_queues_one_destroy_per_init(void) {
+  enum { COUNT = 64 };
+  scr_async_hooks_install();
+  ScrDyn *hook = prom_test_install_hooks();
+  for (int i = 0; i < COUNT; i++) {
+    ScrPromise *bare = scr_promise_new();
+    scr_promise_release(bare);
+  }
+  for (int i = 0; i < COUNT; i++) {
+    ScrPromise *settled = scr_promise_new();
+    scr_promise_fulfill_void(settled);
+    scr_promise_release(settled);
+  }
+  assert(prom_test_init_count == 2 * COUNT);
+  /* Deferred: the release itself dispatched nothing... */
+  assert(prom_test_destroy_count == 0);
+  /* ...and the table holds no live entry, so an address the allocator hands
+   * to a later promise cannot answer a dropped one's id. */
+  assert(scr_async_proms_len == 0);
+  assert(!scr_loop_run(NULL));
+  assert(prom_test_destroy_count == 2 * COUNT);
+  prom_test_assert_each_init_destroyed();
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
+  printf("dropping a tracked promise queues one destroy per init\n");
+}
+
+/* The collector's teardown of a promise goes through the same drop: a
+ * promise that is its own reaction target is unreachable from outside, so a
+ * pass reclaims it and its destroy is queued once. */
+static void promise_collected_cycle_queues_its_destroy(void) {
+  enum { CYCLES = 16 };
+  scr_async_hooks_install();
+  ScrDyn *hook = prom_test_install_hooks();
+  for (int i = 0; i < CYCLES; i++) {
+    ScrPromise *p = scr_promise_new();
+    scr_promise_race_join(p, p, NULL); /* only p refers to p */
+    scr_promise_release(p);            /* the program's only reference */
+  }
+  assert(prom_test_init_count == CYCLES);
+  scr_collect_cycles();
+  assert(scr_async_proms_len == 0);
+  assert(prom_test_destroy_count == 0);
+  assert(!scr_loop_run(NULL));
+  assert(prom_test_destroy_count == CYCLES);
+  prom_test_assert_each_init_destroyed();
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
+  printf("a collected promise cycle queues its destroy\n");
+}
+
+/* Ids queued behind a drain the program never reaches go with the marker that
+ * carried them: dropping the tick resets the queue, and the table's teardown
+ * then has nothing left to free. */
+static void promise_destroy_queue_tears_down_clean(void) {
+  scr_async_hooks_install();
+  ScrDyn *hook = prom_test_install_hooks();
+  for (int i = 0; i < 8; i++) {
+    ScrPromise *p = scr_promise_new();
+    scr_promise_release(p);
+  }
+  assert(prom_test_destroy_count == 0);
+  assert(scr_async_prom_destroy_scheduled);
+  scr_nticks_teardown(); /* loop exit: the drain marker never runs */
+  assert(!scr_async_prom_destroy_scheduled);
+  assert(!scr_async_prom_destroy_pending);
+  assert(scr_async_prom_destroy_len == 0 && scr_async_prom_destroy_ids == NULL);
+  assert(scr_nt_head == NULL && scr_nt_tail == NULL);
+  scr_async_prom_teardown();
+  assert(!scr_loop_run(NULL));
+  assert(prom_test_destroy_count == 0);
+  assert(scr_async_proms_len == 0);
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
+  printf("queued promise destroys tear down with the marker\n");
+}
+
+/* A discarded tick that owns the last reference to a tracked promise: its
+ * release queues a destroy drain, and the teardown must drop that marker with
+ * the queue attached to it (head and tail both empty), not leave it behind
+ * the freed tick. A later drop then arms a fresh drain. */
+static void discarded_tick_drops_the_destroy_it_queued(void) {
+  scr_async_hooks_install();
+  ScrDyn *hook = prom_test_install_hooks();
+  ScrPromise *p = scr_promise_new();
+  const double p_id = prom_test_init_ids[prom_test_init_count - 1];
+  ScrBox *held = scr_box_new_obj(scr_promise_retain_v, scr_promise_release_v, NULL);
+  scr_box_set_ref(held, p); /* the box takes the program's reference */
+  ScrClosure *cb = scr_closure_new(NULL, 1);
+  cb->caps[0] = held;
+  scr_next_tick(cb); /* the tick's closure now owns the only reference to p */
+  assert(scr_async_proms_len == 1);
+  scr_nticks_teardown();
+  /* The release inside the teardown queued p's destroy behind a marker the
+   * teardown dropped in turn: the queue is reset, and the marker is not
+   * orphaned on the freed tick. */
+  assert(scr_nt_head == NULL && scr_nt_tail == NULL);
+  assert(scr_async_proms_len == 0);
+  assert(!scr_async_prom_destroy_scheduled);
+  assert(scr_async_prom_destroy_len == 0 && scr_async_prom_destroy_ids == NULL);
+  bool p_reported = false;
+  for (size_t i = 0; i < prom_test_destroy_count; i++) {
+    if (prom_test_destroy_ids[i] == p_id) p_reported = true;
+  }
+  assert(!p_reported); /* its drain never ran; the queue went with the marker */
+  /* The dropped marker is the only thing that reset the flag: the next drop
+   * still schedules a drain of its own. */
+  ScrPromise *q = scr_promise_new();
+  const double q_id = prom_test_init_ids[prom_test_init_count - 1];
+  scr_promise_release(q);
+  assert(scr_async_prom_destroy_scheduled);
+  assert(!scr_loop_run(NULL));
+  assert(scr_async_prom_destroy_len == 0);
+  bool q_reported = false;
+  for (size_t i = 0; i < prom_test_destroy_count; i++) {
+    if (prom_test_destroy_ids[i] == q_id) q_reported = true;
+  }
+  assert(q_reported);
+  ah_flip(hook, false);
+  scr_dyn_release(hook);
+  printf("a discarded tick drops the promise destroy it queued\n");
+}
+
+/* ── the off-loop lookup (scr_net.c's scr_net_resolve_async) ─────────── */
+
+#ifndef _WIN32
+/* Interposed for this binary: the resolve the WebSocket dial submits must
+ * spend its time on a pool thread, so the loop keeps turning while it
+ * waits. POSIX-only; the Windows build calls Winsock's getaddrinfo. */
+int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
+                struct addrinfo **res) {
+  (void)service;
+  (void)hints;
+  if (strcmp(node, "slow.invalid") != 0) return EAI_NONAME;
+  scr_loop_sleep(120);
+  struct addrinfo *ai = calloc(1, sizeof *ai);
+  struct sockaddr_in *addr = calloc(1, sizeof *addr);
+  assert(ai != NULL && addr != NULL);
+  addr->sin_family = AF_INET;
+  addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ai->ai_family = AF_INET;
+  ai->ai_socktype = SOCK_STREAM;
+  ai->ai_addrlen = sizeof *addr;
+  ai->ai_addr = (struct sockaddr *)addr;
+  *res = ai;
+  return 0;
+}
+
+void freeaddrinfo(struct addrinfo *res) {
+  if (res == NULL) return;
+  free(res->ai_addr);
+  free(res);
+}
+
+static char lookup_order[8];
+static size_t lookup_order_len;
+static int lookup_answers;
+
+static void lookup_notes(char at) {
+  if (lookup_order_len < sizeof lookup_order) lookup_order[lookup_order_len++] = at;
+}
+
+static void lookup_timer_second(ScrClosure *self) {
+  (void)self;
+  lookup_notes('u');
+}
+
+static void lookup_timer_first(ScrClosure *self) {
+  (void)self;
+  lookup_notes('t');
+  scr_set_timeout(scr_closure_new((void *)lookup_timer_second, 0), 0);
+}
+
+static void lookup_answered(void *ctx, ScrStr **ips, size_t n) {
+  (void)ctx;
+  lookup_notes('r');
+  lookup_answers = (int)n;
+  if (n == 1) assert(strcmp(ips[0]->data, "127.0.0.1") == 0);
+}
+
+static void lookup_cancelled(void *ctx) {
+  (void)ctx;
+  lookup_notes('c');
+}
+
+/* The dial's lookup runs on a worker thread: both timers armed before it
+ * fire while the resolver is still waiting, and the answer arrives through
+ * the loop afterwards. A resolver run on the loop thread would hold the
+ * second timer behind the answer. */
+static void async_lookup_leaves_the_loop_free(void) {
+  lookup_order_len = 0;
+  lookup_answers = -1;
+  scr_set_timeout(scr_closure_new((void *)lookup_timer_first, 0), 0);
+  ScrStr *host = scr_str_new("slow.invalid", 12);
+  scr_net_resolve_async(host, &lookup_answered, &lookup_cancelled, NULL);
+  scr_str_release(host);
+  assert(!scr_loop_run(NULL));
+  assert(!scr_exc_pending());
+  assert(lookup_answers == 1);
+  assert(lookup_order_len == 3 && memcmp(lookup_order, "tur", 3) == 0);
+  puts("the dial's lookup runs off the loop thread");
+}
+#endif
 
 /* The timer heap's FIFO tiebreak and the turn's eligibility snapshot order
  * timers by this sequence, so it must keep counting past 2^32: on Windows an
@@ -722,8 +1341,104 @@ static void timer_sequence_orders_past_the_32_bit_boundary(void) {
   printf("timer sequence orders past the 32-bit boundary\n");
 }
 
+
+static int traced_react_v, traced_drop_v, plain_react_v, plain_drop_v, other_drop_v;
+
+static void *own_box(ScrPromise *p) {
+  ScrBox *b = scr_box_new_obj(&scr_promise_retain_v, &scr_promise_release_v,
+                              &scr_promise_trace_v);
+  scr_box_set_ref(b, scr_promise_retain_v(p));
+  return b;
+}
+
+static void traced_react(void *ctx, ScrPromise *settled) {
+  (void)ctx;
+  (void)settled;
+  traced_react_v++;
+}
+
+static void traced_drop(void *ctx) {
+  if (ctx != NULL) scr_box_release(ctx);
+  traced_drop_v++;
+}
+
+static void plain_react(void *ctx, ScrPromise *settled) {
+  (void)ctx;
+  (void)settled;
+  plain_react_v++;
+}
+
+static void plain_drop(void *ctx) {
+  free(ctx);
+  plain_drop_v++;
+}
+
+static void other_drop(void *ctx) {
+  free(ctx);
+  other_drop_v++;
+}
+
+static const ScrPromiseReaction traced_reaction = {traced_react, traced_drop, true};
+static const ScrPromiseReaction plain_reaction = {plain_react, plain_drop, false};
+static const ScrPromiseReaction other_reaction = {plain_react, other_drop, false};
+
+static void unsettled_cycle(void) {
+  ScrPromise *p = scr_promise_new();
+  scr_promise_react(p, &traced_reaction, own_box(p));
+  scr_promise_react(p, &other_reaction, calloc(1, 1));
+  scr_promise_release(p);
+  scr_cyc_collect_scheduled();
+  assert(traced_react_v == 0 && traced_drop_v == 0);
+  assert(other_drop_v == 1);
+  assert(scr_cyc_live == 0);
+}
+
+static void settlement(void) {
+  ScrPromise *settled_first = scr_promise_new();
+  scr_promise_fulfill_void(settled_first);
+  scr_promise_react(settled_first, &traced_reaction, NULL);
+  scr_promise_react(settled_first, &plain_reaction, calloc(1, 1));
+  scr_promise_release(settled_first);
+  scr_loop_run(NULL);
+
+  ScrPromise *pending = scr_promise_new();
+  scr_promise_react(pending, &traced_reaction, own_box(pending));
+  scr_promise_react(pending, &plain_reaction, calloc(1, 1));
+  scr_promise_fulfill_void(pending);
+  scr_promise_release(pending);
+  scr_loop_run(NULL);
+  assert(traced_react_v == 2 && traced_drop_v == 2);
+  assert(plain_react_v == 2 && plain_drop_v == 2);
+  scr_cyc_collect_scheduled();
+  assert(scr_cyc_live == 0);
+}
+
+static void unsettled_release(void) {
+  ScrPromise *p = scr_promise_new();
+  ScrBox *ctx = scr_box_new_obj(&scr_promise_retain_v, &scr_promise_release_v,
+                                &scr_promise_trace_v);
+  scr_promise_react(p, &traced_reaction, ctx);
+  scr_promise_react(p, &plain_reaction, calloc(1, 1));
+  scr_promise_release(p);
+  scr_cyc_collect_scheduled();
+  assert(traced_react_v == 2 && traced_drop_v == 3);
+  assert(plain_react_v == 2 && plain_drop_v == 3);
+  assert(scr_cyc_live == 0);
+}
+
+static void reaction_trace_checks(void) {
+  unsettled_cycle();
+  settlement();
+  unsettled_release();
+  printf("reaction trace checks pass\n");
+}
+
 int main(int argc, char **argv) {
   scr_init();
+  if (argc > 1 && strcmp(argv[1], "reactiontrace") == 0) {
+    reaction_trace_checks();
+    return 0;
+  }
   if (argc > 1 && strcmp(argv[1], "promises") == 0) {
     promise_table_survives_tombstone_churn();
     return 0;
@@ -738,6 +1453,12 @@ int main(int argc, char **argv) {
     tick_armed_timer_runs_before_turn_immediates();
     return 0;
   }
+#ifndef _WIN32
+  if (argc > 1 && strcmp(argv[1], "resolve") == 0) {
+    async_lookup_leaves_the_loop_free();
+    return 0;
+  }
+#endif
   if (argc > 1 && strcmp(argv[1], "timerwrap") == 0) {
     timer_sequence_orders_past_the_32_bit_boundary();
     return 0;
@@ -756,6 +1477,42 @@ int main(int argc, char **argv) {
   }
   if (argc > 1 && strcmp(argv[1], "settlehook") == 0) {
     promise_resolve_hook_can_drop_the_settling_promise();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "hookreclaim") == 0) {
+    async_hooks_reclaim_disabled();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "hookreenable") == 0) {
+    async_hooks_reenable();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "hookdisable") == 0) {
+    async_hooks_disable_during_dispatch();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "hooknested") == 0) {
+    async_hooks_nested_dispatch();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "dynamicemitdestroy") == 0) {
+    async_resource_dynamic_emit_destroy();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "promdestroy") == 0) {
+    promise_drop_queues_one_destroy_per_init();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "promcycledestroy") == 0) {
+    promise_collected_cycle_queues_its_destroy();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "promteardown") == 0) {
+    promise_destroy_queue_tears_down_clean();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "promdiscard") == 0) {
+    discarded_tick_drops_the_destroy_it_queued();
     return 0;
   }
   if (argc > 1 && strcmp(argv[1], "bindings") == 0) {
@@ -834,6 +1591,33 @@ int main(int argc, char **argv) {
    * the exhaustion bookkeeping now that every generator has completed. */
   assert(!scr_loop_run(NULL));
   assert(scr_fibers_live == 0);
+
+  /* A module evaluation body spawned with scr_async_spawn_module runs on
+   * SCR_MODULE_STACK, not the ordinary fiber stack. */
+  gate = scr_promise_new();
+  ScrPromise *module_job = scr_async_spawn_module(module_stack_probe, gate);
+  scr_promise_fulfill_void(gate);
+  assert(!scr_loop_run(NULL));
+  assert(!scr_exc_pending());
+  scr_promise_release(gate);
+  scr_promise_release(module_job);
+  assert(scr_fibers_live == 0);
+
+  /* Identity equality answers a missing view as different, never
+   * dereferencing it; shared identities compare equal. */
+  {
+    ScrPromise *a = scr_promise_new();
+    ScrPromise *b = scr_promise_new();
+    assert(scr_promise_identity_equal(a, a));
+    assert(!scr_promise_identity_equal(a, NULL));
+    assert(!scr_promise_identity_equal(NULL, a));
+    assert(scr_promise_identity_equal(NULL, NULL));
+    scr_promise_share_identity(b, a);
+    assert(scr_promise_identity_equal(a, b));
+    scr_promise_release(b);
+    scr_promise_release(a);
+  }
+
   puts("fiber stacks stay lazy and preserve large suspended frames");
   return 0;
 }

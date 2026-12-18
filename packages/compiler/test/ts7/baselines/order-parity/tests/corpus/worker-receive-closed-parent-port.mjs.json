@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/worker-receive-closed-parent-port.mjs"
+ ],
+ "diags": []
+}

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/6598-child-remove-all-listeners-close.cjs"
+ ],
+ "diags": []
+}

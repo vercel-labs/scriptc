@@ -94,8 +94,12 @@ static void wrap_destroy_self(WrapCtx *c) {
   if (d) scr_stream_release(d);
 }
 
-/* 'data': push the chunk; pause the source while the readable is full. */
-static void wrap_data(ScrClosure *cl, ScrBytes *bytes, ScrStr *str, ScrDyn *value) {
+/* 'data': push the chunk; pause the source while the readable is full. The
+ * fixed3 thunk calls it through (ScrClosure *, void *, void *, void *). */
+static void wrap_data(ScrClosure *cl, void *bytes_arg, void *str_arg, void *value_arg) {
+  ScrBytes *bytes = bytes_arg;
+  ScrStr *str = str_arg;
+  ScrDyn *value = value_arg;
   WrapCtx *c = wrap_of(cl);
   if (c->self == NULL) {
     wrap_unref(c);

@@ -80,6 +80,7 @@ struct ScrWorkerThread {
   double limits[4];
   int argc;
   char **argv;
+  size_t *argv_len;
   bool joined;
   uint64_t spawned_ns; /* SCRIPTC_WORKER_STATS only */
 #ifdef _WIN32
@@ -137,6 +138,7 @@ void scr_worker_thread_release(ScrWorkerThread *worker) {
   free(worker->name);
   for (int i = 0; i < worker->argc; i++) free(worker->argv[i]);
   free(worker->argv);
+  free(worker->argv_len);
 #ifdef SCR_EXC_FLAG
   pthread_mutex_destroy(&worker->flag_lock);
 #endif
@@ -408,7 +410,9 @@ static void scr_worker_thread_run(ScrWorkerThread *worker) {
   scr_context_stop_flag(&worker->cancel);
   scr_context_env_enter(worker->environment);
   worker->environment = NULL;
+  scr_env_no_warnings_init();
   scr_worker_current = worker;
+  scr_context_argv_lengths = worker->argv_len;
   /* worker.performance reads this thread's loop metrics from its creator. */
   scr_context_publish_loop_metrics = scr_worker_publish_loop_metrics;
   /* The inbox is watched from the first loop pass: worker.cpuUsage() is
@@ -520,15 +524,19 @@ ScrWorkerThread *scr_worker_thread_start(ScrWorkerEntry entry, uint32_t root,
     worker->argc = (int)arguments->len;
     worker->argv = calloc(arguments->len + 1, sizeof(*worker->argv));
     if (!worker->argv) scr_trap("scriptc: out of memory\n");
+    worker->argv_len = calloc(arguments->len, sizeof(*worker->argv_len));
+    if (!worker->argv_len) scr_trap("scriptc: out of memory\n");
     for (size_t i = 0; i < arguments->len; i++) {
       ScrStr *text = scr_arr_get_ref(arguments, (double)i);
       worker->argv[i] = malloc(text->len + 1);
       if (!worker->argv[i]) scr_trap("scriptc: out of memory\n");
-      memcpy(worker->argv[i], text->data, text->len + 1);
+      memcpy(worker->argv[i], text->data, text->len);
+      worker->argv[i][text->len] = '\0';
+      worker->argv_len[i] = text->len;
       scr_str_release(text);
     }
   }
-  worker->inbox = scr_mailbox_new();
+  worker->inbox = scr_mailbox_new_thread();
   if (!worker->inbox) goto failed;
   if (scr_worker_stats()) worker->spawned_ns = scr_hrtime_ns();
 #ifdef _WIN32
@@ -538,12 +546,12 @@ ScrWorkerThread *scr_worker_thread_start(ScrWorkerEntry entry, uint32_t root,
 #else
   /* An explicit size keeps recursion depth independent of the C library's
    * default thread stack (as small as 128 KiB with musl and 512 KiB on
-   * macOS): workers get the 8 MiB a main thread usually has, or
+   * macOS): workers get Node's default worker stack (4 MiB), or
    * resourceLimits.stackSizeMb. Pages are committed only as the stack
    * grows. */
   pthread_attr_t attr;
   if (pthread_attr_init(&attr) != 0) goto failed;
-  if (!stack_size) stack_size = (size_t)8 << 20;
+  if (!stack_size) stack_size = (size_t)4 << 20;
   long page = sysconf(_SC_PAGESIZE);
   if (page > 0 && stack_size % (size_t)page) stack_size += (size_t)page - stack_size % (size_t)page;
   if (pthread_attr_setstacksize(&attr, stack_size) != 0) {
@@ -558,6 +566,7 @@ ScrWorkerThread *scr_worker_thread_start(ScrWorkerEntry entry, uint32_t root,
 failed:
   for (int i = 0; i < worker->argc; i++) free(worker->argv[i]);
   free(worker->argv);
+  free(worker->argv_len);
   free(worker->name);
   scr_context_env_release(worker->environment);
   scr_mailbox_release(worker->inbox);

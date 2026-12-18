@@ -51,6 +51,7 @@ import {
   funcOf,
 } from "../../../ir/ir.js";
 import { lowerFfiMemoryModule } from "../native-ffi.js";
+import { StripUnsupportedSyntax, stripTypeScriptTypesStrip } from "../../strip-typescript-types.js";
 import {
   createRequireSpecOf,
   createRequireProgramModuleOf,
@@ -138,33 +139,19 @@ function lowerCompileCacheCall(
  * specifier or base, and a lookup that fails, keep the named refusal. */
 function lowerFindPackageJsonCall(lowerer: Lowerer, expr: ts.CallExpression, loc: SrcLoc): IrExpr {
   const args = expr.arguments.nodes;
-  if (args.some(ts.isSpreadElement) || args.length === 0 || args.length > 2) {
+  if (args.some(ts.isSpreadElement)) {
     lowerer.noLowering(
-      "module.findPackageJSON with this argument list",
+      "module.findPackageJSON with spread arguments",
       expr,
-      "pass a string-literal specifier and an optional static base",
+      "pass the arguments themselves; the runtime reads at most two",
     );
   }
+  if (args.length === 0) return lowerFindPackageJsonRuntime(lowerer, expr, [], loc);
   const specifierNode = withoutParenthesesTypeWrappers(args[0]!);
-  if (!ts.isStringLiteralLike(specifierNode)) {
-    lowerer.noLowering(
-      "module.findPackageJSON with a runtime-computed specifier",
-      args[0]!,
-      "a compiled binary has a fixed module graph; pass a string literal",
-    );
-  }
-  let baseHref = "data:";
-  if (args.length === 2) {
-    const base = findPackageJsonBaseHref(lowerer, args[1]!);
-    if (base === null) {
-      lowerer.noLowering(
-        "module.findPackageJSON with a runtime-computed base",
-        args[1]!,
-        "pass import.meta.url, __filename, or an absolute path or file: URL literal",
-      );
-    }
-    baseHref = base;
-  }
+  const base = args.length >= 2 ? findPackageJsonBaseHref(lowerer, args[1]!) : "data:";
+  if (args.length > 2 || !ts.isStringLiteralLike(specifierNode) || base === null)
+    return lowerFindPackageJsonRuntime(lowerer, expr, args, loc);
+  const baseHref = base;
   if (!findPackageJsonPathsMatchHost(lowerer.targetPlatform)) {
     lowerer.noLowering(
       "module.findPackageJSON for this target",
@@ -183,6 +170,45 @@ function lowerFindPackageJsonCall(lowerer: Lowerer, expr: ts.CallExpression, loc
   const lit: IrExpr = { kind: "strLit", value: answer.path, type: STRING, loc };
   const declared = lowerer.mapTypeOf(lowerer.typeOf(expr));
   return declared === null ? lit : lowerer.coerceToExpected(lit, declared);
+}
+
+/** `module.findPackageJSON(specifier[, base])` for a runtime-computed
+ * specifier or base: the runtime's own lookup, which throws Node's codes.
+ * Every argument is evaluated in source order; a third and later argument is
+ * evaluated and dropped, as Node ignores it. */
+function lowerFindPackageJsonRuntime(
+  lowerer: Lowerer,
+  expr: ts.CallExpression,
+  args: readonly ts.Expression[],
+  loc: SrcLoc,
+): IrExpr {
+  const stmts: IrStmt[] = [];
+  const lowered: IrExpr[] = [];
+  args.forEach((arg, i) => {
+    const value = lowerer.lowerExpr(arg);
+    const argLoc = locOf(arg);
+    if (i >= 2) {
+      stmts.push({ kind: "exprStmt", expr: value, loc: argLoc });
+      return;
+    }
+    const boxed = lowerer.coerceInto(arg, value, DYN);
+    if (i === args.length - 1 && stmts.length === 0) {
+      lowered.push(boxed);
+      return;
+    }
+    const slot = lowerer.declareHiddenLocal(`%findPackageJSONArg${i}`, DYN);
+    stmts.push({ kind: "varDecl", localId: slot.id, init: boxed, loc: argLoc });
+    lowered.push(varRef(slot.id, DYN, argLoc));
+  });
+  const fn = args.length === 0 ? "module.findPackageJSONMissing" : "module.findPackageJSON";
+  if (args.length === 1) lowered.push(dynUndefinedExpr(loc));
+  const call: IrExpr = { kind: "libCall", fn, args: lowered, type: DYN, loc };
+  const declared = lowerer.mapTypeOf(lowerer.typeOf(expr));
+  const result =
+    declared === null || declared.kind === "dyn" || declared.kind === "void"
+      ? call
+      : lowerer.coerceToExpected(call, declared);
+  return stmts.length === 0 ? result : { kind: "seqExpr", stmts, result, type: result.type, loc };
 }
 
 /** The file: URL a findPackageJSON base expression names, or null when it is
@@ -278,6 +304,222 @@ function lowerSourceMapsCall(
  * statement it refreshes the events module's ES module namespace copy of
  * defaultMaxListeners (lowerExprStatement), the one builtin export a program
  * can change. */
+/** Node's util.inspect-shaped description of a `code` argument that is not a
+ * string, or null for a shape this check does not reproduce. */
+function stripCodeReceivedText(lowerer: Lowerer, arg: ts.Expression): string | null {
+  const a = withoutParenthesesTypeWrappers(arg);
+  if (ts.isNumericLiteral(a)) return `type number (${a.text})`;
+  if (a.kind === ts.SyntaxKind.TrueKeyword) return "type boolean (true)";
+  if (a.kind === ts.SyntaxKind.FalseKeyword) return "type boolean (false)";
+  if (a.kind === ts.SyntaxKind.NullKeyword) return "null";
+  if (ts.isIdentifier(a) && lowerer.isStdlibGlobal(a, "undefined")) return "undefined";
+  if (ts.isObjectLiteralExpression(a) && a.properties.nodes.length === 0)
+    return "an instance of Object";
+  if (ts.isArrayLiteralExpression(a) && a.elements.nodes.length === 0)
+    return "an instance of Array";
+  return null;
+}
+
+/** One option as Node's Get reads it: the value the first level of the
+ * options literal chain carries under the name, `absent` when no level does,
+ * or null when a level could answer something this build cannot see — an
+ * accessor, a spread, a computed name, or a prototype computed at run time.
+ * Node reads `options.mode`, `options.sourceMap` and `options.sourceUrl`
+ * through the prototype chain, and an options literal sets that chain with
+ * `__proto__`; an inherited value that is silently ignored would answer a
+ * different mode than Node does. */
+function stripOptionValueOf(
+  root: ts.ObjectLiteralExpression,
+  name: string,
+): { kind: "absent" } | { kind: "value"; node: ts.Expression } | null {
+  let level: ts.ObjectLiteralExpression | null = root;
+  while (level !== null) {
+    let value: ts.Expression | null = null;
+    let proto: ts.PropertyAssignment | null = null;
+    for (const prop of level.properties.nodes) {
+      if (ts.isSpreadAssignment(prop)) return null;
+      if (prop.name === undefined || !ts.isIdentifier(prop.name)) return null;
+      const propName = prop.name.text;
+      // Only a `__proto__: <expr>` property assignment sets the prototype
+      // (a method or shorthand of that name is an ordinary property).
+      if (propName === "__proto__" && ts.isPropertyAssignment(prop)) {
+        proto = prop;
+        continue;
+      }
+      if (propName !== name) continue;
+      if (!ts.isPropertyAssignment(prop)) return null;
+      value = withoutParenthesesTypeWrappers(prop.initializer);
+    }
+    if (value !== null) return { kind: "value", node: value };
+    if (proto === null) return { kind: "absent" };
+    const inherited = withoutParenthesesTypeWrappers(proto.initializer);
+    if (inherited.kind === ts.SyntaxKind.NullKeyword) return { kind: "absent" };
+    if (!ts.isObjectLiteralExpression(inherited)) return null;
+    level = inherited;
+  }
+  return { kind: "absent" };
+}
+
+/** Whether the value's static type is undefined, so a binding shadowing the
+ * global name with another type is not mistaken for it: Node's Get on an
+ * option answers its default then, and an undefined argument is the
+ * undefined node util.inspect describes. */
+function isUndefinedTyped(lowerer: Lowerer, node: ts.Expression): boolean {
+  return (lowerer.typeOf(node).flags & ts.TypeFlags.Undefined) !== 0;
+}
+
+/** module.stripTypeScriptTypes(code, options): a compiled program strips the
+ * code at build time, so the code and the options must be written literally.
+ * Node's argument checks (the code's type, the mode, sourceMap, sourceUrl)
+ * and the strip-mode syntax refusals answer Node's own errors and messages;
+ * the options are read the way Node reads them — through the literal's
+ * `__proto__` chain, and before the first of them is checked —
+ * `mode: "transform"` is a named refusal (it re-prints the program through
+ * SWC's code generator). The first call reports Node's one-time
+ * ExperimentalWarning, then answers the stripped text. */
+export function lowerStripTypeScriptTypesCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  loc: SrcLoc,
+): IrExpr {
+  const args = call.arguments.nodes;
+  const refuse = (what: string, hint: string): never =>
+    lowerer.noLowering(`module.stripTypeScriptTypes ${what}`, call, hint);
+  // Node evaluates every argument before the call body runs, so an error the
+  // checks raise happens after them — an ignored option value or an extra
+  // argument keeps its side effects and its own exceptions on every path.
+  const evaluation: IrStmt[] = args.map((arg) => ({
+    kind: "exprStmt",
+    expr: lowerer.lowerExpr(arg),
+    loc: locOf(arg),
+  }));
+  const fail = (thrown: IrExpr): IrExpr =>
+    evaluation.length === 0
+      ? thrown
+      : { kind: "seqExpr", stmts: evaluation, result: thrown, type: thrown.type, loc };
+  if (args.some(ts.isSpreadElement))
+    refuse("with a spread argument", "stripTypeScriptTypes(code, options) takes written literals");
+  const codeNode = args[0];
+  let code: string | null = null;
+  if (codeNode !== undefined) {
+    const a = withoutParenthesesTypeWrappers(codeNode);
+    if (ts.isStringLiteralLike(a)) code = a.text;
+  }
+  if (code === null) {
+    const received =
+      codeNode === undefined ? "undefined" : stripCodeReceivedText(lowerer, codeNode);
+    if (received !== null)
+      return fail(
+        nodeThrowExpr(
+          1,
+          "ERR_INVALID_ARG_TYPE",
+          `The "code" argument must be of type string. Received ${received}`,
+          DYN,
+          loc,
+        ),
+      );
+    return refuse(
+      "with runtime-computed code",
+      "the code must be a string literal: a compiled program strips it at build time",
+    );
+  }
+  let sourceUrl: string | null = null;
+  const optionsNode = args[1];
+  if (optionsNode !== undefined) {
+    const o = withoutParenthesesTypeWrappers(optionsNode);
+    if (!ts.isObjectLiteralExpression(o))
+      return refuse(
+        "with runtime-computed options",
+        'pass an options literal: { mode: "strip" }, sourceMap or sourceUrl',
+      );
+    const mode = stripOptionValueOf(o, "mode");
+    const sourceMap = stripOptionValueOf(o, "sourceMap");
+    const url = stripOptionValueOf(o, "sourceUrl");
+    if (mode === null || sourceMap === null || url === null)
+      return refuse(
+        "with an option the object computes at run time",
+        'write each option by name: { mode: "strip" }, sourceMap, sourceUrl (a getter, a spread or a computed prototype cannot be folded)',
+      );
+    // Node reads the three options before it checks any of them, and checks
+    // them in this order: mode, sourceMap, sourceUrl. An undefined value is
+    // the option's default.
+    const modeValue =
+      mode.kind === "value" && !isUndefinedTyped(lowerer, mode.node) ? mode.node : null;
+    if (modeValue !== null) {
+      if (!ts.isStringLiteralLike(modeValue))
+        return refuse("with a runtime-computed mode", 'write the mode as a string: "strip"');
+      if (modeValue.text === "transform") {
+        return refuse(
+          "in transform mode",
+          "transform mode re-prints the program through SWC's code generator; only strip mode is implemented",
+        );
+      }
+      if (modeValue.text !== "strip") {
+        return fail(
+          nodeThrowExpr(
+            1,
+            "ERR_INVALID_ARG_VALUE",
+            "The property 'options.mode' must be one of: 'strip', 'transform'. " +
+              `Received '${modeValue.text}'`,
+            DYN,
+            loc,
+          ),
+        );
+      }
+    }
+    const mapValue =
+      sourceMap.kind === "value" && !isUndefinedTyped(lowerer, sourceMap.node)
+        ? sourceMap.node
+        : null;
+    if (mapValue !== null) {
+      if (mapValue.kind === ts.SyntaxKind.TrueKeyword)
+        return fail(
+          nodeThrowExpr(
+            1,
+            "ERR_INVALID_ARG_VALUE",
+            "The property 'options.sourceMap' must be one of: false, undefined. Received true",
+            DYN,
+            loc,
+          ),
+        );
+      if (mapValue.kind !== ts.SyntaxKind.FalseKeyword)
+        return refuse("with a runtime-computed sourceMap", "write sourceMap as false");
+    }
+    const urlValue = url.kind === "value" && !isUndefinedTyped(lowerer, url.node) ? url.node : null;
+    if (urlValue !== null) {
+      if (ts.isStringLiteralLike(urlValue)) sourceUrl = urlValue.text;
+      else
+        return refuse("with a runtime-computed sourceUrl", "write sourceUrl as a string literal");
+    }
+  }
+  let stripped: string;
+  try {
+    stripped = stripTypeScriptTypesStrip(code as string);
+  } catch (err) {
+    if (!(err instanceof StripUnsupportedSyntax)) throw err;
+    // The refusal carries Node's own code: the strip-only syntax errors are
+    // ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX, and pre-strip validation (an
+    // `override` with no base class) is ERR_INVALID_TYPESCRIPT_SYNTAX.
+    return fail(nodeThrowExpr(3, err.code, err.message, DYN, loc));
+  }
+  const text = sourceUrl === null ? stripped : `${stripped}\n\n//# sourceURL=${sourceUrl}`;
+  // Node evaluates every argument before the call returns: an ignored option
+  // value, an extra argument, their side effects and their exceptions all
+  // happen where the call stands.
+  const warning: IrStmt = {
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "module.stripTypesWarning", args: [], type: VOID, loc },
+    loc,
+  };
+  return {
+    kind: "seqExpr",
+    stmts: [...evaluation, warning],
+    result: { kind: "strLit", value: text, type: STRING, loc },
+    type: STRING,
+    loc,
+  };
+}
+
 export function lowerNodeModuleCall(
   lowerer: Lowerer,
   expr: ts.CallExpression,
@@ -289,6 +531,8 @@ export function lowerNodeModuleCall(
     return lowerCompileCacheCall(lowerer, expr, bi.member as CompileCacheMember, loc);
   }
   if (bi.member === "findPackageJSON") return lowerFindPackageJsonCall(lowerer, expr, loc);
+  if (bi.member === "stripTypeScriptTypes")
+    return lowerStripTypeScriptTypesCall(lowerer, expr, loc);
   if (Object.hasOwn(SOURCE_MAP_CALLS, bi.member)) {
     return lowerSourceMapsCall(lowerer, expr, bi.member as SourceMapMember, loc);
   }
@@ -319,13 +563,113 @@ export function lowerNodeModuleCall(
   }
   const argumentNode = expr.arguments.nodes[0]!;
   const argument = lowerer.lowerExpr(argumentNode);
-  if (argument.type.kind !== "string") {
-    if (argument.type.kind === "dyn" || argument.type.kind === "union") {
-      lowerer.noLowering(
-        "module.isBuiltin with a runtime-polymorphic argument",
-        argumentNode,
-        "narrow the module name to a string first; statically non-string values return false",
-      );
+  const accepted = NODE_BUILTIN_MODULES_V24.flatMap((name) =>
+    name.startsWith("node:") ? [name] : [name, `node:${name}`],
+  );
+  const argumentType = argument.type;
+  if (argumentType.kind !== "string") {
+    // Node's isBuiltin answers false for every non-string value, whatever its
+    // kind (undefined, null, numbers, bigints, booleans, symbols, objects,
+    // arrays, functions and boxed strings), and never throws for them. A
+    // TypeScript parameter declared `string` may still hold a missing element
+    // at run time (the optional-read analysis widens its storage), so the
+    // argument arrives as a union or a checked-dynamic value here. Match
+    // Node: the string arm checks the builtin table, every other arm is false.
+    if (argumentType.kind === "union") {
+      const tag = lowerer.armTag(argumentType.unionId, STRING);
+      const slot = lowerer.declareHiddenLocal("%builtinArg", argumentType);
+      const ref = (): IrExpr => varRef(slot.id, argumentType, loc);
+      let result: IrExpr = boolLit(false, loc);
+      if (tag >= 0) {
+        const stringSlot = lowerer.declareHiddenLocal("%builtinName", STRING);
+        const narrowed: IrExpr = {
+          kind: "unionNarrow",
+          unionId: argumentType.unionId,
+          tag,
+          value: ref(),
+          type: STRING,
+          loc,
+        };
+        result = {
+          kind: "ternary",
+          cond: {
+            kind: "unionIsTag",
+            unionId: argumentType.unionId,
+            tag,
+            negated: false,
+            value: ref(),
+            type: BOOL,
+            loc,
+          },
+          then: {
+            kind: "seqExpr",
+            stmts: [{ kind: "varDecl", localId: stringSlot.id, init: narrowed, loc }],
+            result: builtinNameTest(() => varRef(stringSlot.id, STRING, loc), accepted, loc),
+            type: BOOL,
+            loc,
+          },
+          else_: boolLit(false, loc),
+          type: BOOL,
+          loc,
+        };
+      }
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: slot.id, init: argument, loc }],
+        result,
+        type: BOOL,
+        loc,
+      };
+    }
+    if (argumentType.kind === "dyn") {
+      // `typeof value === "string"` decides first (a boxed String object is
+      // an object in Node, so it is false); only the string arm converts the
+      // value, once, and compares it.
+      const slot = lowerer.declareHiddenLocal("%builtinArg", DYN);
+      const ref = (): IrExpr => varRef(slot.id, DYN, loc);
+      const stringSlot = lowerer.declareHiddenLocal("%builtinName", STRING);
+      const typeOf: IrExpr = {
+        kind: "libCall",
+        fn: "dyn.typeof",
+        args: [ref()],
+        type: STRING,
+        loc,
+      };
+      const isString: IrExpr = {
+        kind: "strEq",
+        negated: false,
+        left: typeOf,
+        right: strLit("string", loc),
+        type: BOOL,
+        loc,
+      };
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: slot.id, init: argument, loc }],
+        result: {
+          kind: "ternary",
+          cond: isString,
+          then: {
+            kind: "seqExpr",
+            stmts: [
+              {
+                kind: "varDecl",
+                localId: stringSlot.id,
+                init: lowerer.coerceInto(argumentNode, ref(), STRING),
+                loc,
+              },
+            ],
+            result: builtinNameTest(() => varRef(stringSlot.id, STRING, loc), accepted, loc),
+            type: BOOL,
+            loc,
+          },
+          else_: boolLit(false, loc),
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      };
     }
     return {
       kind: "seqExpr",
@@ -336,10 +680,6 @@ export function lowerNodeModuleCall(
     };
   }
   const slot = lowerer.declareHiddenLocal("%builtinName", STRING);
-  const ref = (): IrExpr => varRef(slot.id, STRING, loc);
-  const accepted = NODE_BUILTIN_MODULES_V24.flatMap((name) =>
-    name.startsWith("node:") ? [name] : [name, `node:${name}`],
-  );
   let staticArgument: ts.Expression = argumentNode;
   while (
     ts.isParenthesizedExpression(staticArgument) ||
@@ -352,25 +692,31 @@ export function lowerNodeModuleCall(
   if (ts.isStringLiteralLike(staticArgument)) {
     return boolLit(accepted.includes(staticArgument.text), loc);
   }
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: slot.id, init: argument, loc }],
+    result: builtinNameTest(() => varRef(slot.id, STRING, loc), accepted, loc),
+    type: BOOL,
+    loc,
+  };
+}
+
+/** `accepted.includes(value)` over the accepted builtin spellings, as a
+ * chain of string comparisons. `value` is read once per comparison. */
+function builtinNameTest(value: () => IrExpr, accepted: readonly string[], loc: SrcLoc): IrExpr {
   let result: IrExpr = boolLit(false, loc);
   for (let i = accepted.length - 1; i >= 0; i--) {
     const equal: IrExpr = {
       kind: "strEq",
       negated: false,
-      left: ref(),
+      left: value(),
       right: strLit(accepted[i]!, loc),
       type: BOOL,
       loc,
     };
     result = { kind: "logical", op: "||", left: equal, right: result, type: BOOL, loc };
   }
-  return {
-    kind: "seqExpr",
-    stmts: [{ kind: "varDecl", localId: slot.id, init: argument, loc }],
-    result,
-    type: BOOL,
-    loc,
-  };
+  return result;
 }
 
 /** The run-time arguments of scr_require.c's computed require and

@@ -29,6 +29,9 @@ typedef void (*ScrH2ConnectFn)(ScrClosure *cb, ScrH2Session *sess, ScrNetSocket 
 typedef void (*ScrH2GoawayFn)(ScrClosure *cb, double code, double last,
                               ScrBytes *opaque /*borrowed, NULL = none*/);
 typedef void (*ScrH2SettingsFn)(ScrClosure *cb, ScrDyn *settings /*+1*/);
+typedef void (*ScrH2AltsvcFn)(ScrClosure *cb, ScrStr *alt /*+1*/, ScrStr *origin /*+1*/,
+                              double stream_id);
+typedef void (*ScrH2OriginFn)(ScrClosure *cb, ScrArr *origins /*+1*/);
 
 ScrH2Session *scr_http2_session_retain(ScrH2Session *s);
 void scr_http2_session_release(ScrH2Session *s);
@@ -69,6 +72,12 @@ ScrNetServer *scr_http2_create_secure_server_dyn(const struct ScrDyn *opts /*bor
 bool scr_tls_srv_opts_walk(const struct ScrDyn *opts, const char *api, ScrBytes **cert_out, ScrBytes **key_out);
 void scr_http2_server_on_stream(ScrNetServer *s, ScrClosure *cb /*moves*/, ScrH2StreamFn fn, bool once);
 void scr_http2_server_on_session(ScrNetServer *s, ScrClosure *cb /*moves*/, ScrH2SessionFn fn, bool once);
+/* server.setTimeout(msecs[, callback]) / server.on('timeout'): the value
+ * lives in the net server, the listeners in the h2 server context. */
+void scr_http2_server_on_timeout(ScrNetServer *srv, ScrClosure *cb /*moves*/, ScrH2SessionFn fn,
+                                 bool once);
+void scr_http2_server_set_timeout_cb(ScrNetServer *srv, double ms, ScrClosure *cb /*moves*/,
+                                     ScrH2SessionFn fn);
 
 /* http2.performServerHandshake(socket): a server session over an existing
  * connected socket (the peer's prior-knowledge preface is expected), +1. */
@@ -90,6 +99,22 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
 
 /* session */
 void scr_http2_session_close(ScrH2Session *s, ScrClosure *cb /*moves, nullable*/);
+/* serverhttp2session.altsvc(alt, originOrStream) and origin(...origins):
+ * the RFC 7838 / RFC 8336 frames. A numeric originOrStream rides that
+ * stream's ALTSVC frame; a string sends it on stream 0. */
+void scr_http2_session_altsvc(ScrH2Session *s, ScrStr *alt /*borrowed*/,
+                               const struct ScrDyn *origin_or_stream /*borrowed*/);
+void scr_http2_session_origin(ScrH2Session *s, ScrArr *origins /*borrowed*/);
+void scr_http2_session_on_altsvc(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrH2AltsvcFn fn,
+                                  bool once);
+void scr_http2_session_on_origin(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrH2OriginFn fn,
+                                  bool once);
+void scr_http2_altsvc_thunk3(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id);
+void scr_http2_altsvc_thunk2(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id);
+void scr_http2_altsvc_thunk1(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id);
+void scr_http2_altsvc_thunk0(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id);
+void scr_http2_origin_thunk(ScrClosure *cb, ScrArr *origins);
+void scr_http2_origin_thunk0(ScrClosure *cb, ScrArr *origins);
 void scr_http2_session_destroy(ScrH2Session *s);
 /* setLocalWindowSize(windowSize): validated, then a no-op (Node 24). */
 void scr_http2_session_set_local_window_size(ScrH2Session *s, double window_size);
@@ -157,16 +182,19 @@ void scr_http2_stream_respond(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullabl
 /* respondWithFile/respondWithFD: the open/fstat/statCheck run on a turn of
  * their own (Node's fs callbacks), then the file's bytes (offset, length;
  * -1 = from the start / to EOF) stream as the peer's windows open, with
- * END_STREAM (deferred for waitForTrailers). A failed open/stat reports
+ * END_STREAM (deferred for waitForTrailers). has_offset/has_length say
+ * whether the options spelled each at all: a non-regular path source with
+ * either is refused, whatever the value. A failed open/stat reports
  * the fs error on the stream; a failed descriptor read resets it with
  * NGHTTP2_INTERNAL_ERROR, as Node does. `check` moves in (nullable). */
 void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed*/,
                                        ScrArr *pairs /*borrowed, nullable*/, double offset,
-                                       double length, bool wait_trailers,
-                                       ScrDyn *check /*borrowed, nullable*/,
+                                       double length, bool has_offset, bool has_length,
+                                       bool wait_trailers, ScrDyn *check /*borrowed, nullable*/,
                                        ScrDyn *on_error /*borrowed, nullable*/);
 void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs /*borrowed, nullable*/,
-                                      double offset, double length, bool wait_trailers,
+                                      double offset, double length, bool has_offset,
+                                      bool has_length, bool wait_trailers,
                                       ScrDyn *check /*borrowed, nullable*/,
                                       ScrDyn *on_error /*borrowed, nullable*/);
 /* respond(headers, { endStream, waitForTrailers }): a waiting response's

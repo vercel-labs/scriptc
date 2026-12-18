@@ -3,6 +3,8 @@
 #ifndef SCR_NET_H
 #define SCR_NET_H
 
+#include <ctype.h>
+
 #include "scr_bytes.h"
 
 /* ── node:net (scr_net.c — compiled and linked ONLY when the program
@@ -105,6 +107,13 @@ void scr_net_sock_adopt_native_reader(ScrNetSocket *s, ScrNetNativeDataFn data,
 void scr_net_sock_set_native_idle_checker(ScrNetSocket *s, bool (*fn)(void *));
 /* The upgrade handover: clear the reader's fn pointers, keep the ctx. */
 void scr_net_sock_clear_native_reader(ScrNetSocket *s);
+/* Install reader callbacks while the registered protocol context (and its
+ * free hook) stays with the socket, freed at its death: the upgrade
+ * handover, where a parser hands the socket to a frame reader without
+ * orphaning its own context. The callbacks receive `reader_ctx`. */
+void scr_net_sock_set_native_reader_keep_ctx(ScrNetSocket *s, ScrNetNativeDataFn data,
+                                              ScrNetNativeEventFn eof,
+                                              ScrNetNativeEventFn closed, void *reader_ctx);
 /* The accepting server (BORROWED; NULL on client sockets) — the protocol
  * layer's receiver for server-level fires ('request': this === server). */
 ScrNetServer *scr_net_sock_server(ScrNetSocket *s);
@@ -126,6 +135,7 @@ bool scr_net_sock_writable(ScrNetSocket *s);  /* socket.writable */
 bool scr_net_sock_established(ScrNetSocket *s); /* connected, including TLS handshake */
 void scr_net_sock_set_native_events(ScrNetSocket *s, ScrNetNativeEventFn timeout, ScrNetNativeErrFn err);
 void scr_net_sock_set_native_http_timeout(ScrNetSocket *s, ScrNetNativeTimeoutHandledFn fn);
+void scr_net_sock_set_native_write_progress(ScrNetSocket *s, ScrNetNativeEventFn fn);
 void scr_net_sock_write_native(ScrNetSocket *s, const char *buf, size_t n);
 /* Several protocol-layer slices in order as one write: a single vectored
  * syscall when the bytes can go out immediately, else the same buffering
@@ -382,10 +392,29 @@ void scr_net_sock_destroy_soon(ScrNetSocket *s);
 void scr_net_sock_on_finish(ScrNetSocket *s, ScrClosure *cb /*moves*/);
 void scr_net_sock_on_write_flush(ScrNetSocket *s, ScrClosure *cb /*moves*/);
 double scr_net_sock_bytes_written(ScrNetSocket *s);
+double scr_net_sock_bytes_flushed(ScrNetSocket *s);
 bool scr_net_sock_readable(ScrNetSocket *s);
 /* The deferred dial (the http agent's maxSockets queue): the socket
  * registers "connecting" and buffers writes; dial_start runs the dial. */
 ScrNetSocket *scr_net_connect_deferred(double port, ScrStr *host /*borrowed, nullable*/); /* +1 */
+/* A client dial whose name is resolved off the loop thread: whether the
+ * dial needs a lookup at all (an address literal does not), and the lookup
+ * itself. `answered` runs on the loop thread with the resolver's addresses
+ * (in resolver order, duplicates dropped; `ips` and each string are +1 and
+ * the pair is owned by the callback's context, not retained by the
+ * runtime), or with n == 0 when the lookup failed. `cancel` runs instead
+ * when the loop ends before the answer arrives, so the context still
+ * frees. Both callbacks are required. */
+bool scr_net_host_needs_lookup(const ScrStr *host);
+typedef void (*ScrNetResolveFn)(void *ctx, ScrStr **ips, size_t n);
+typedef void (*ScrNetResolveCancelFn)(void *ctx);
+void scr_net_resolve_async(ScrStr *host /*borrowed*/, ScrNetResolveFn answered,
+                           ScrNetResolveCancelFn cancel, void *ctx);
+/* The dial over answers that lookup produced: the addresses are tried in
+ * order, like the socket's own chain, and `name` stays the peer the errors
+ * and events report. */
+ScrNetSocket *scr_net_connect_resolved(double port, ScrStr *name /*borrowed*/,
+                                       ScrStr **ips, size_t n); /* +1 */
 ScrNetSocket *scr_net_connect_lookup_dyn(double port, ScrStr *host /*borrowed*/, const ScrDyn *lookup /*borrowed*/, const ScrDyn *attempt /*borrowed, nullable*/); /* +1, NULL on throw */
 /* A client socket for the Unix socket at `path`, dialed now or (deferred)
  * by scr_net_sock_dial_start. A failure is the deferred 'error'. */
@@ -481,11 +510,92 @@ void scr_net_sock_set_timeout_cb(ScrNetSocket *s, double ms, ScrClosure *cb /*mo
 double scr_net_is_ip(const ScrDyn *input);
 bool scr_net_is_ipv4(const ScrDyn *input);
 bool scr_net_is_ipv6(const ScrDyn *input);
+/* net.isIP's own text tests, as Node's IPv4Reg and IPv6Reg match: dotted
+ * decimal without leading zeros, and the RFC 4291 text forms (one "::"
+ * standing for at least one group, an IPv4 tail as two groups) with an
+ * optional nonempty %zone of [0-9a-zA-Z-.:]. The zone is validated separately
+ * from the address it follows, so a scoped literal keeps its zone. Inline
+ * here so a unit that needs the test without scr_net.c's link (the dgram
+ * unit's dns literal checks) shares this one definition. */
+static inline bool scr_net_ipv4_text(const char *p, size_t n) {
+  size_t i = 0;
+  for (int part = 0; part < 4; part++) {
+    if (part > 0) {
+      if (i >= n || p[i] != '.') return false;
+      i++;
+    }
+    size_t start = i;
+    int value = 0;
+    while (i < n && p[i] >= '0' && p[i] <= '9' && i - start < 3) value = value * 10 + (p[i++] - '0');
+    size_t digits = i - start;
+    if (digits == 0 || (digits > 1 && p[start] == '0') || value > 255) return false;
+  }
+  return i == n;
+}
+
+static inline bool scr_net_ipv6_text(const char *p, size_t n) {
+  /* an optional zone: '%' and at least one of [0-9a-zA-Z-.:] */
+  for (size_t i = 0; i < n; i++) {
+    if (p[i] != '%') continue;
+    if (i + 1 == n) return false;
+    for (size_t j = i + 1; j < n; j++) {
+      char c = p[j];
+      if (!(isalnum((unsigned char)c) || c == '-' || c == '.' || c == ':')) return false;
+    }
+    n = i;
+    break;
+  }
+  int groups = 0;
+  bool compressed = false;
+  size_t i = 0;
+  if (n >= 2 && p[0] == ':' && p[1] == ':') {
+    compressed = true;
+    i = 2;
+    if (i == n) return true;
+  } else if (n >= 1 && p[0] == ':') {
+    return false;
+  }
+  while (i < n) {
+    size_t start = i;
+    while (i < n && isxdigit((unsigned char)p[i]) && i - start < 5) i++;
+    size_t digits = i - start;
+    if (i < n && p[i] == '.') {
+      /* the IPv4 tail ends the address */
+      if (!scr_net_ipv4_text(p + start, n - start)) return false;
+      groups += 2;
+      i = n;
+      break;
+    }
+    if (digits == 0 || digits > 4) return false;
+    groups++;
+    if (i == n) break;
+    if (p[i] != ':') return false;
+    i++;
+    if (i < n && p[i] == ':') {
+      if (compressed) return false;
+      compressed = true;
+      i++;
+      if (i == n) break;
+    } else if (i == n) {
+      return false; /* a single trailing ':' */
+    }
+  }
+  return compressed ? groups <= 7 : groups == 8;
+}
+
+/* 4 for an IPv4 literal, 6 for an IPv6 one, 0 otherwise. */
+static inline double scr_net_ip_text_family(const char *text, size_t len) {
+  return scr_net_ipv4_text(text, len) ? 4 : scr_net_ipv6_text(text, len) ? 6 : 0;
+}
+
 bool scr_net_sock_encrypted(ScrNetSocket *s); /* true = TLS transport (false maps to the undefined arm) */
 void scr_net_sock_pipe(ScrNetSocket *src, ScrNetSocket *dst);
 void scr_net_sock_on_data(ScrNetSocket *s, ScrClosure *cb /*moves*/, ScrNetDataFn fn, bool once);
 void scr_net_sock_on_end(ScrNetSocket *s, ScrClosure *cb /*moves*/, bool once);
 void scr_net_sock_on_close(ScrNetSocket *s, ScrClosure *cb /*moves*/, bool once);
+/* Unregisters a specific close callback again (the deferred-close watch is
+ * removed when its deferral resolves). A closed socket ignores it. */
+void scr_net_sock_off_close(ScrNetSocket *s, ScrClosure *cb /*borrowed*/);
 void scr_net_sock_on_error(ScrNetSocket *s, ScrClosure *cb /*moves*/, ScrChildErrFn fn, bool once);
 void scr_net_sock_on_connect(ScrNetSocket *s, ScrClosure *cb /*moves*/, bool once);
 /* The paused-mode surface (the demux path: once('readable') + read(1) +
@@ -616,6 +726,9 @@ void scr_net_sock_transport_report(ScrNetSocket *s, const char *msg, const char 
 /* The same with the error's code given (static storage), for messages
  * whose text does not name it. */
 void scr_net_sock_transport_error_code(ScrNetSocket *s, const char *msg, const char *code);
+/* A transport failure carrying its own error object (moves): the socket
+ * emits that error with its message and code. */
+void scr_net_sock_transport_error_obj(ScrNetSocket *s, ScrDyn *err);
 /* The peer closed before the handshake finished on a wrapped socket:
  * 'end', then 'close' without an error. */
 void scr_net_sock_transport_eof(ScrNetSocket *s);

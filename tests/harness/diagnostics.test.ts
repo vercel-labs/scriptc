@@ -6,9 +6,15 @@
 import { globSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test } from "vitest";
 import { compile, renderDiagnostics } from "@scriptc/compiler";
 import { programDefines } from "./define-directive.js";
+import { skipUnownedCanaryTest, suiteCosts } from "./shard.js";
+
+// This file splits its cases only when the canary runner shards it;
+// every other lane runs it whole (tests/harness/shard.ts).
+const testCosts = suiteCosts(import.meta.filename);
+beforeEach((context) => skipUnownedCanaryTest(context, testCosts));
 
 const repoRoot = join(import.meta.dirname, "../..");
 const diagDir = join(repoRoot, "tests/diagnostics");
@@ -26,9 +32,14 @@ describe(`diagnostics corpus (${files.length} programs)`, () => {
       // Flavor-split scratch: some entries reach the backend and emit
       // artifacts (.ll etc.) before failing, and the other flavor's
       // concurrent suite writes the same names — never share the dir.
+      // Flavor- and shard-split scratch: other processes of this suite run
+      // their own diagnostic programs concurrently, and every one writes the
+      // same output name.
       const outDir = join(
         tmpdir(),
-        `scriptc-diag-${process.env["SCRIPTC_SAN"] === "1" ? "san" : "plain"}`,
+        `scriptc-diag-${process.env["SCRIPTC_SAN"] === "1" ? "san" : "plain"}-${
+          process.env["SCRIPTC_CANARY_SHARD"]?.replace("/", "-") ?? "all"
+        }`,
       );
       // Deliberately NO backend pin: every program here must fail before
       // any backend runs (that is the suite's contract), so the default

@@ -1,4 +1,15 @@
-import { arrayOf, BOOL, BYTES_U8, DYN, F64, PROCSTREAM_T, STRING, VOID, setOf } from "../ir.js";
+import {
+  arrayOf,
+  BIGINT_T,
+  BOOL,
+  BYTES_U8,
+  DYN,
+  F64,
+  PROCSTREAM_T,
+  STRING,
+  VOID,
+  setOf,
+} from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The process builtin call slots. */
@@ -13,6 +24,13 @@ export const processSignatures = defineLibFnSignatures({
    * exits while any exist; ticks scheduled from 'exit' listeners never
    * run (Node). The enqueue itself never throws. */
   "process.nextTick": { argTypes: [{ kind: "func", params: [], ret: VOID }], result: VOID },
+  /** process.dlopen(module, filename[, flags]) — load a Node-API addon. The
+   * module and filename are checked-dynamic because Node's own loader
+   * converts any value (ToObject/ToString) before failing; `argc` is the
+   * source argument count, which distinguishes a missing argument
+   * (ERR_MISSING_ARGS) from an explicit undefined one. The runtime
+   * implements Node's validation order and errors exactly (scr_napi.c). */
+  "process.dlopen": { argTypes: [DYN, DYN, DYN, F64], result: VOID },
   /** The process introspection statics. uptime: seconds since the
    * binary's own start (fractional — a load-time monotonic anchor).
    * availableMemory/constrainedMemory: libuv's numbers (free-ish bytes;
@@ -68,6 +86,14 @@ export const processSignatures = defineLibFnSignatures({
    * two differ only in dispatch order). Never `once` — that is
    * prependOnceListener, which has no lowering. */
   "process.prependSignal": { argTypes: [STRING, DYN], result: VOID },
+  /** The event-listener introspection members: a fresh checked-dynamic
+   * Function[] (once registrations answer their original listener), the
+   * matching count, and removal with a name or, in the All form, for every
+   * event. Unknown names answer [] / 0 and remove nothing. */
+  "process.listeners": { argTypes: [STRING], result: DYN },
+  "process.listenerCount": { argTypes: [STRING], result: F64 },
+  "process.removeAllListeners": { argTypes: [STRING], result: VOID },
+  "process.removeAllListenersAll": { argTypes: [], result: VOID },
   /** The process 'exit' event — process.on/once/off("exit"). args: [cb,
    * once bool] / [cb]. Listeners run SYNCHRONOUSLY at termination
    * (normal exit, process.exit(), the uncaught/unhandled exit-1 paths)
@@ -129,6 +155,10 @@ export const processSignatures = defineLibFnSignatures({
   "process.disconnect": { argTypes: [], result: VOID },
   "process.onMessage": { argTypes: [null, BOOL], result: VOID },
   "process.onDisconnect": { argTypes: [null, BOOL], result: VOID },
+  /** process.off / removeListener on those two events: the listener is a
+   * borrowed closure compared by value identity. */
+  "process.offMessage": { argTypes: [null], result: VOID },
+  "process.offDisconnect": { argTypes: [null], result: VOID },
   /** The Buffer overloads of the raw stream writes — same promptly
    * submitted streams as process.stdoutWrite/stderrWrite, constantly true.
    * The encoding arg is evaluated but ignored for bytes, like Node. The Cb
@@ -275,8 +305,8 @@ export const processSignatures = defineLibFnSignatures({
    * (name, lts, sourceUrl, headersUrl, and libUrl on Windows). +1. */
   "process.release": { argTypes: [], result: DYN },
   /** process.features: the stable object of Node's feature flags with a
-   * compiled binary's values (the lowering's PROCESS_FEATURES table, in
-   * Node's key order). +1. */
+   * compiled binary's values, in Node's key order (scr_process_features).
+   * +1. */
   "process.features": { argTypes: [], result: DYN },
   /** process.execPath: the compiled binary's own resolved absolute path
    * (one interned string, +1 per read) — the honest answer where Node's
@@ -294,6 +324,11 @@ export const processSignatures = defineLibFnSignatures({
   "process.builtinObject": { argTypes: [STRING, DYN, arrayOf(STRING)], result: DYN },
   "process.builtinUnsupported": { argTypes: [STRING, STRING], result: DYN },
   "process.hrtimeValue": { argTypes: [], result: DYN },
+  /** process.hrtime.bigint(): the monotonic clock (ns) as one bigint.
+   * A direct call site takes this instead of the dynamic hrtime object's
+   * bigint member, skipping the key lookup and the closure call; the
+   * object's member answers the same function, so both paths agree. */
+  "process.hrtimeBigInt": { argTypes: [], result: BIGINT_T },
   /** process.versions.node: the runtime's Node COMPATIBILITY TARGET —
    * there is no Node under the binary, so this reports the version whose
    * semantics the runtime implements (SEMANTICS.md divergence 60, the
@@ -327,6 +362,22 @@ export const processSignatures = defineLibFnSignatures({
   /** The same stream object for a procStream VALUE (the cursor methods'
    * receiver): its scalar representation IS the descriptor. */
   "process.stdioOf": { argTypes: [PROCSTREAM_T], result: DYN },
+  /** The descriptor a process-stream value names, read from the stream
+   * object it boxes to (scr_dyn_process_stdio_fd). */
+  "process.stdioFdOf": { argTypes: [DYN], result: F64 },
+  /** tty.WriteStream#getColorDepth(env?) on a stream value: Node's color
+   * rules over the environment value (undefined reads process.env). */
+  "stdio.colorDepth": { argTypes: [DYN], result: F64 },
+  /** tty.WriteStream#hasColors(...) with the original argument count and
+   * both argument slots, reproducing Node's overload reading and count
+   * validation. */
+  "stdio.hasColors": { argTypes: [DYN, DYN, F64], result: BOOL },
+  /** A compiled 'resize' listener on a process stream value: the listener
+   * (moved in) joins the stream's resize list, on or once. */
+  "stdio.onResize": {
+    argTypes: [PROCSTREAM_T, { kind: "func", params: [], ret: VOID }, BOOL],
+    result: VOID,
+  },
   /** The same stream object, reached by the typed write-slot lowering
    * (the write method as a value, its replacement, a patched program's
    * typed writes): identical at run time. */
@@ -379,6 +430,10 @@ export const processSignatures = defineLibFnSignatures({
    * event name and its argument vector arrive as checked values; the
    * result is whether any listener existed. */
   "process.emit": { argTypes: [DYN, DYN], result: BOOL },
+  /** process.emit('SIG…'): dispatch the signal's registered listeners
+   * synchronously, as Node's EventEmitter emit does, and answer whether any
+   * existed. */
+  "process.emitSignal": { argTypes: [STRING], result: BOOL },
   /** process.emit('error', ...): no listener can be registered for it, so
    * the runtime throws Node's unhandled-error contract. */
   "process.emitError": { argTypes: [DYN], result: VOID },
@@ -396,6 +451,8 @@ export const processSignatures = defineLibFnSignatures({
   /** Validated isatty(3) probe. Stream property lowering maps false to
    * undefined; tty.isatty exposes the boolean result directly. */
   "process.isTTY": { argTypes: [F64], result: BOOL },
+  /** The isatty(3) probe over a process-stream VALUE. */
+  "process.isTTYOf": { argTypes: [PROCSTREAM_T], result: BOOL },
   "process.isTTYValue": { argTypes: [DYN], result: BOOL },
   // Like process.envGet: the result is the module's interned
   // `number | undefined` union — checked by arms in the libCall case.
@@ -405,6 +462,10 @@ export const processSignatures = defineLibFnSignatures({
    * yields the undefined arm, exactly Node's missing `.columns`. Never
    * throws. */
   "process.columns": { argTypes: [F64], result: VOID },
+  /** The same geometry over a process-stream VALUE (its fd is the scalar
+   * the type carries). */
+  "process.columnsOf": { argTypes: [PROCSTREAM_T], result: VOID },
+  "process.rowsOf": { argTypes: [PROCSTREAM_T], result: VOID },
   /** Terminal height, with the same fd and optional-number contract. */
   "process.rows": { argTypes: [F64], result: VOID },
   /** process.stdin.isRaw: the raw-mode flag of a TTY stdin as the

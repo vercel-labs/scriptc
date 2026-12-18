@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/1784-http-response-paused-close-order.ts"
+ ],
+ "diags": []
+}

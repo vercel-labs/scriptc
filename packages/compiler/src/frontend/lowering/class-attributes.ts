@@ -28,6 +28,7 @@ import { type Lowerer, PoisonError } from "./lowerer.js";
 import type { ClassInfo } from "./lower-classes.js";
 import type { FunctionCensus } from "./function-census.js";
 import { classPropertiesHelper } from "./class-dynamic-dispatch.js";
+import { symbolIdentityValue } from "./symbol-fields.js";
 import { runtimeRooted } from "./class-descriptors.js";
 
 /* Object.freeze, Object.seal, Object.preventExtensions and
@@ -359,15 +360,9 @@ function symbolFieldKey(
   if (info.symbolFields === undefined) return null;
   for (const [symbol, name] of info.symbolFields) {
     if (name !== field) continue;
-    const global = lowerer.globalsBySymbol.get(symbol);
-    if (global?.type.kind !== "symbol") return null;
-    return {
-      kind: "libCall",
-      fn: "sym.toString",
-      args: [varRef(global.id, global.type, loc)],
-      type: STRING,
-      loc,
-    };
+    const value = symbolIdentityValue(lowerer, symbol, loc);
+    if (value === null || value.type.kind !== "symbol") return null;
+    return { kind: "libCall", fn: "sym.toString", args: [value], type: STRING, loc };
   }
   return null;
 }

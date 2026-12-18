@@ -91,6 +91,10 @@ export const http2Signatures = defineLibFnSignatures({
   "http2.createServerReqOpts": { argTypes: [null, BOOL], result: NETSERVER_T },
   "http2.serverOnStream": { argTypes: [NETSERVER_T, null, BOOL], result: VOID },
   "http2.serverOnSession": { argTypes: [NETSERVER_T, null, BOOL], result: VOID },
+  /* The h2 server's own idle timeout: the listeners hear the session and
+   * setTimeout(ms, cb) adds one (Node's Http2Server). */
+  "http2.serverOnTimeout": { argTypes: [NETSERVER_T, null, BOOL], result: VOID },
+  "http2.serverSetTimeoutCb": { argTypes: [NETSERVER_T, F64, null], result: VOID },
   // connect(authority, reject, ca[, cb]): the TLS client knobs an https
   // authority reads (inert on http ones, exactly Node); ca is a PEM
   // string/Buffer ("" = the system anchors).
@@ -98,8 +102,9 @@ export const http2Signatures = defineLibFnSignatures({
    * closure (if any) is the 'connect' once-listener. */
   "http2.connect": { argTypes: [STRING, BOOL, null], result: HTTP2SESSION_T },
   "http2.performServerHandshake": { argTypes: [NETSOCKET_T], result: HTTP2SESSION_T },
-  /** performServerHandshake(socket, options): the options literal still
-   * evaluates (its calls and spreads run); the value is inert here. */
+  /** performServerHandshake(socket, options): the options record still
+   * evaluates (its calls and spreads run) and reaches the runtime, which
+   * applies its maxSessionMemory budget and settings.maxConcurrentStreams. */
   "http2.performServerHandshakeOpts": {
     argTypes: [NETSOCKET_T, DYN],
     result: HTTP2SESSION_T,
@@ -210,13 +215,15 @@ export const http2Signatures = defineLibFnSignatures({
   "http2.streamClosed": { argTypes: [HTTP2STREAM_T], result: BOOL },
   "http2.streamAborted": { argTypes: [HTTP2STREAM_T], result: BOOL },
   "http2.streamPending": { argTypes: [HTTP2STREAM_T], result: BOOL },
-  /** ...statCheck: the trailing slot is the (stat, headers) callback. */
+  /** ...(offset, length, hasOffset, hasLength, waitForTrailers, statCheck,
+   * onError): the two presence bits say whether the options spelled offset
+   * and length at all; the trailing slots are the callbacks. */
   "http2.streamRespondWithFile": {
-    argTypes: [HTTP2STREAM_T, STRING, arrayOf(STRING), F64, F64, BOOL, DYN, DYN],
+    argTypes: [HTTP2STREAM_T, STRING, arrayOf(STRING), F64, F64, BOOL, BOOL, BOOL, DYN, DYN],
     result: VOID,
   },
   "http2.streamRespondWithFD": {
-    argTypes: [HTTP2STREAM_T, F64, arrayOf(STRING), F64, F64, BOOL, DYN, DYN],
+    argTypes: [HTTP2STREAM_T, F64, arrayOf(STRING), F64, F64, BOOL, BOOL, BOOL, DYN, DYN],
     result: VOID,
   },
   "http2.streamHeadersSent": { argTypes: [HTTP2STREAM_T], result: BOOL },
@@ -231,6 +238,10 @@ export const http2Signatures = defineLibFnSignatures({
   // the string[] a headers object holds for set-cookie.
   "http2.pairsValues": { argTypes: [arrayOf(STRING), STRING], result: arrayOf(STRING) },
   "http2.streamSession": { argTypes: [HTTP2STREAM_T], result: HTTP2SESSION_T },
+  "http2.sessionAltsvc": { argTypes: [HTTP2SESSION_T, STRING, DYN], result: VOID },
+  "http2.sessionOrigin": { argTypes: [HTTP2SESSION_T, arrayOf(STRING)], result: VOID },
+  "http2.sessionOnAltsvc": { argTypes: [HTTP2SESSION_T, null, BOOL], result: VOID },
+  "http2.sessionOnOrigin": { argTypes: [HTTP2SESSION_T, null, BOOL], result: VOID },
   // Http2ServerResponse.statusMessage writes: evaluate the value, warn once.
   "http2.statusMessageUnsupported": { argTypes: [HTTPRES_T, DYN], result: VOID },
   "http2.statusMessageRead": { argTypes: [HTTPRES_T], result: VOID },

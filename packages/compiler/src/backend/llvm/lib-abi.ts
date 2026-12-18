@@ -93,6 +93,20 @@ export function caBytes(host: LlvmEmitterContext, value: LlValue): AbiArgument[]
   return [ptr(pointer), length!];
 }
 
+/** caBytes with the source kind in the length's top bit: Node's agent key
+ * serializes a string ca and a Buffer with the same bytes differently, and
+ * the frozen runtime signatures (one pointer plus a length) carry no
+ * separate flag. The runtime masks the bit off before using the length. */
+export function caBytesTagged(host: LlvmEmitterContext, value: LlValue): AbiArgument[] {
+  const [data, length] = caBytes(host, value);
+  if (value.type.kind !== "string") return [data!, length!];
+  const B = host.B;
+  const tagged = B.tmp();
+  const tag = host.sizeType === "i32" ? "-2147483648" : "-9223372036854775808";
+  B.line(`${tagged} = or ${host.sizeType} ${length!.name}, ${tag}`);
+  return [data!, { type: host.sizeType, name: tagged }];
+}
+
 export function callbackType(value: LlValue): IrType & { kind: "func" } {
   if (value.type.kind !== "func")
     throw new InternalCompilerError("runtime callback must be a function");

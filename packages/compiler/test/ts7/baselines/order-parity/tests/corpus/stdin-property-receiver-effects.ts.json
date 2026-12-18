@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stdin-property-receiver-effects.ts"
+ ],
+ "diags": []
+}

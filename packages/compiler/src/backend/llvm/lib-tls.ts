@@ -8,7 +8,7 @@ import {
   finishRuntimeCall,
   nullableReference,
   ptr,
-  caBytes,
+  caBytesTagged,
   rawBytes,
   requestHandler,
 } from "./lib-abi.js";
@@ -109,6 +109,10 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
       ]);
     case "tls.sockAuthorized":
       return finishRuntimeCall(host, e, "scr_tls_sock_authorized", a);
+    case "tls.sockIsSessionReused":
+      return finishRuntimeCall(host, e, "scr_tls_sock_is_session_reused", a);
+    case "tls.sockSetSession":
+      return finishRuntimeCall(host, e, "scr_tls_sock_set_session", a);
     case "tls.sockGetProtocol":
       return finishRuntimeCall(host, e, "scr_tls_sock_get_protocol", a);
     case "tls.sockGetCipher":
@@ -250,7 +254,7 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
             );
       return finishRuntimeCall(host, e, "scr_https_request_agent", [
         ...a.slice(0, 8),
-        ...caBytes(host, args[8]!),
+        ...caBytesTagged(host, args[8]!),
         a[9]!,
         ...handler,
       ]);
@@ -270,7 +274,7 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
               ["ptr", "ptr"],
             );
       // Evaluate arguments once before selecting which transport consumes the callback.
-      const pem = caBytes(host, args[9]!);
+      const pem = caBytesTagged(host, args[9]!);
       const B = host.B,
         tls = B.newLabel("request.tls"),
         plain = B.newLabel("request.plain"),

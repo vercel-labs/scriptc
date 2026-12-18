@@ -34,11 +34,14 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
         return { name: "", type: e.type };
       }
       if (e.name === "module.await") {
-        // Internal ESM dependency wait: pending promises park the module
-        // fiber, while settled ones continue synchronously.
+        // Internal ESM dependency wait: pending promises suspend the module
+        // body, while settled ones continue synchronously with no hop. A
+        // fiber body parks its stack (scr_module_await); a coroutine body
+        // suspends itself (scr_coro_module_await_prepare) and observes the
+        // settled dependency without a hop.
         const p = host.emitExpr(e.args[0]!);
+        const coro = host.currentCoro;
         if (host.wasi) {
-          const coro = host.currentCoro;
           if (coro === null)
             throw new InternalCompilerError(
               "llvm emitter bug: module await outside wasm coroutine",
@@ -57,6 +60,21 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
           B.startBlock(ready);
           host.declare(`declare void @scr_module_await(ptr)`);
           B.line(`call void @scr_module_await(ptr ${p.name})`);
+        } else if (coro !== null) {
+          host.declare(`declare zeroext i1 @scr_coro_module_await_prepare(ptr, ptr)`);
+          const needsSuspend = B.tmp();
+          const suspend = B.newLabel("ma.suspend");
+          const ready = B.newLabel("ma.ready");
+          B.line(
+            `${needsSuspend} = call zeroext i1 @scr_coro_module_await_prepare(ptr ${coro.self}, ptr ${p.name})`,
+          );
+          B.condBr(needsSuspend, suspend, ready);
+          B.startBlock(suspend);
+          host.emitCoroSuspendPrepared();
+          B.br(ready);
+          B.startBlock(ready);
+          host.declare(`declare void @scr_module_await_settled(ptr)`);
+          B.line(`call void @scr_module_await_settled(ptr ${p.name})`);
         } else {
           host.declare(`declare void @scr_module_await(ptr)`);
           B.line(`call void @scr_module_await(ptr ${p.name})`);
@@ -228,6 +246,21 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
       if (e.name !== "console.log" && e.name !== "console.error" && e.name !== "console.trace") {
         throw new LlvmUnsupportedError(`intrinsic:${e.name}`, e.loc);
       }
+      // One statically-typed string argument prints as that string and a
+      // newline. Taking that path directly keeps the value renderer and the
+      // number formatting it reaches out of programs that only log strings.
+      if (
+        e.name !== "console.trace" &&
+        e.args.length === 1 &&
+        e.args[0]!.kind !== "strConcat" &&
+        e.args[0]!.type.kind === "string"
+      ) {
+        const s = host.emitExpr(e.args[0]!);
+        const fn = e.name === "console.log" ? "scr_console_log_str" : "scr_console_error_str";
+        host.declare(`declare void @${fn}(ptr)`);
+        B.line(`call void @${fn}(ptr ${s.name})`);
+        return { name: "", type: e.type };
+      }
       // The ScrLogArg protocol: one entry-block array (sized to the
       // function's max arity), tag + 8-byte union slot per argument.
       // String args are BORROWED — their temps stay frame-owned and
@@ -291,6 +324,10 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
       const fn = consoleFn + (usesParts ? "_parts" : "");
       host.declare(`declare void @${fn}(${host.sizeType}, ptr)`);
       B.line(`call void @${fn}(${host.sizeType} ${args.length}, ptr %logargs)`);
+      // console.trace formats an Error stack, and a program's own
+      // Error.prepareStackTrace refuses that format (may-throw.ts seeds the
+      // same call), so the write can leave an exception pending.
+      if (e.name === "console.trace") host.emitPendingCheck();
       return { name: "", type: e.type };
     }
     default: {
@@ -403,6 +440,16 @@ export function emitSerializationExpr(
               named();
               trace();
             };
+      // A string its guarding test already proved (dynCheck.kindProven):
+      // the payload, retained for the owned result; nothing can fail.
+      if (host.dyn.provenCheck(e) !== null) {
+        host.declare(`declare ptr @scr_str_retain_v(ptr)`);
+        const d = host.emitReadReceiver(e.value);
+        const s = host.dyn.provenStringPayload(B, d.name);
+        const retained = B.tmp();
+        B.line(`${retained} = call ptr @scr_str_retain_v(ptr ${s})`);
+        return host.own({ name: retained, type: e.type });
+      }
       const parsed = e.value;
       if (!e.preserveRefs && parsed.kind === "libCall" && parsed.fn === "json.parse") {
         const fused = host.dyn.jsonParseHelper(e.type);
@@ -842,7 +889,8 @@ export function emitAsyncExpr(
         host.emitPendingCheck();
         return { name: d, type: e.type };
       }
-      const resultT = genT.async ? (e.type.kind === "promise" ? e.type.inner : null) : e.type;
+      const answerT = e.rawResult !== undefined ? e.rawResult.record : e.type;
+      const resultT = genT.async ? (answerT.kind === "promise" ? answerT.inner : null) : answerT;
       if (resultT?.kind !== "record")
         throw new InternalCompilerError(
           "llvm emitter bug: genResume result is not an IteratorResult record",
@@ -985,9 +1033,28 @@ export function emitAsyncExpr(
       // body exception) releases it as the frame's never-read dummy.
       const t = B.tmp();
       B.line(`${t} = call ptr @${helper}(ptr ${g.name})`);
-      const out = host.own({ name: t, type: e.type });
+      if (e.rawResult === undefined) {
+        const out = host.own({ name: t, type: e.type });
+        host.emitPendingCheck();
+        return out;
+      }
+      // A checked-value answer: a suspension the body reached through
+      // `yield*` over a checked iterator hands the delegate's own
+      // IteratorResult object through (15.5.5), so a consumer that reads
+      // the answer as a dyn value sees that object, extra properties and
+      // all; every other suspension answers the record as a dyn. Both are
+      // +1 here, and the select releases the one it does not answer.
+      const record = host.own({ name: t, type: e.rawResult.record });
       host.emitPendingCheck();
-      return out;
+      host.declare(`declare ptr @scr_gen_take_delegate_result(ptr)`);
+      host.declare(`declare ptr @scr_gen_delegate_result_or(ptr, ptr)`);
+      const parked = B.tmp();
+      const converted = B.tmp();
+      const answer = B.tmp();
+      B.line(`${parked} = call ptr @scr_gen_take_delegate_result(ptr ${g.name})`);
+      B.line(`${converted} = call ptr @${host.dyn.toDynHelper(record.type)}(ptr ${record.name})`);
+      B.line(`${answer} = call ptr @scr_gen_delegate_result_or(ptr ${parked}, ptr ${converted})`);
+      return host.own({ name: answer, type: e.type });
     }
     case "awaitExpr": {
       // Parks the fiber until the promise settles; rejected promises
@@ -1054,8 +1121,9 @@ export function emitAsyncExpr(
         }
       }
       if (host.coroAwait) host.emitCoroAwait(pr.name);
+      const unobserved = e.unobserved === true;
       if (e.type.kind === "void") {
-        const voidAwait = host.awaitResultFn("void");
+        const voidAwait = host.awaitResultFn("void", unobserved);
         host.declare(`declare void @${voidAwait}(ptr)`);
         B.line(`call void @${voidAwait}(ptr ${pr.name})`);
         host.emitPendingCheck();
@@ -1063,19 +1131,19 @@ export function emitAsyncExpr(
       }
       const t = B.tmp();
       if (e.type.kind === "f64") {
-        const f64Await = host.awaitResultFn("f64");
+        const f64Await = host.awaitResultFn("f64", unobserved);
         host.declare(`declare double @${f64Await}(ptr)`);
         B.line(`${t} = call double @${f64Await}(ptr ${pr.name})`);
       } else if (e.type.kind === "bool") {
-        const boolAwait = host.awaitResultFn("bool");
+        const boolAwait = host.awaitResultFn("bool", unobserved);
         host.declare(`declare zeroext i1 @${boolAwait}(ptr)`);
         B.line(`${t} = call zeroext i1 @${boolAwait}(ptr ${pr.name})`);
       } else if (e.type.kind === "string") {
-        const strAwait = host.awaitResultFn("str");
+        const strAwait = host.awaitResultFn("str", unobserved);
         host.declare(`declare ptr @${strAwait}(ptr)`);
         B.line(`${t} = call ptr @${strAwait}(ptr ${pr.name})`);
       } else {
-        const refAwait = host.awaitResultFn("ref");
+        const refAwait = host.awaitResultFn("ref", unobserved);
         host.declare(`declare ptr @${refAwait}(ptr)`);
         B.line(`${t} = call ptr @${refAwait}(ptr ${pr.name})`);
       }

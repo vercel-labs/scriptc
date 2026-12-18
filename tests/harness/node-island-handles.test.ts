@@ -295,7 +295,7 @@ describe.skipIf(skip)("Node island handles", () => {
     if (!result.ok)
       throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
     expect(await refusal(result.binaryPath)).toContain(
-      "TypeError: expected string at $, got number",
+      "TypeError: expected string at $.fg, got number",
     );
   }, 300_000);
 

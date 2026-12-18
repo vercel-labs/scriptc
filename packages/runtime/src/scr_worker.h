@@ -31,7 +31,7 @@ enum {
 
 /* Consumes data, including on failure. Borrows the parent's mailbox. With
  * environment_data, data encodes [workerData, environment entries]. A
- * stack_size of 0 selects the default 8 MiB thread stack. limits are the
+ * stack_size of 0 selects Node's default 4 MiB worker stack. limits are the
  * resourceLimits the constructor asked for, in Node's key order (young,
  * old, codeRange, stack); the thread record keeps them for the worker's own
  * resourceLimits read. capture (1 stdout, 2 stderr) posts the worker's

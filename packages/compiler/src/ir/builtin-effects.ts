@@ -42,9 +42,25 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "nodeIsland.hasExitCode",
   // Node's argument, cipher-name, IV, tag-length and key-length errors.
   "crypto.cipherNew",
+  // The typed cipher methods raise Node's data, encoding, state and tag
+  // errors.
+  "crypto.cipherUpdate",
+  "crypto.cipherFinal",
+  "crypto.cipherSetAAD",
+  "crypto.cipherSetAutoPadding",
+  "crypto.cipherGetAuthTag",
+  "crypto.cipherSetAuthTag",
   // Node's curve, key, point, encoding and format errors.
   "crypto.ecdhNew",
   "crypto.ecdhConvertKey",
+  // The typed ECDH methods raise Node's curve, key, point and encoding
+  // errors.
+  "crypto.ecdhGenerateKeys",
+  "crypto.ecdhComputeSecret",
+  "crypto.ecdhGetPublicKey",
+  "crypto.ecdhGetPrivateKey",
+  "crypto.ecdhSetPrivateKey",
+  "crypto.ecdhSetPublicKey",
   // Node's prime, generator, size, encoding and group-name errors.
   "crypto.dhNew",
   "crypto.dhGroupNew",
@@ -131,6 +147,10 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "worker.setEnvironmentData",
   "worker.getEnvironmentData",
   "worker.broadcastChannel",
+  // callback while the lock is held.
+
+  // The heap figures are sampled and the promise may reject.
+
   "process.exit",
   // process.exit(expr) and the exitCode writes convert the value with
   // Node's setter rules: the non-numeric-string TypeError, the Symbol and
@@ -159,6 +179,11 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "dyn.reflectSet",
   "dyn.reflectDefine",
   "dyn.abstractEq",
+  // ToNumber of a value that may be an object: the conversion runs the
+  // value's valueOf/toString, and a value that is not a number throws the
+  // checked TypeError.
+  "dyn.toNumberOrNaN",
+  "js.toNumberOrNaN",
   "text.decodeOptions",
   "text.decodeStream",
   "text.decodeLegacyOptions",
@@ -187,6 +212,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "stream.isDyn",
   "stream.stateDyn",
   "stream.dynIterableSource",
+  "stream.dynHandsValue",
   "stream.dynSourceValue",
   "stream.unboxDynStage",
   "stream.dynTransformResult",
@@ -239,6 +265,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "atomics.opDyn",
   "atomics.waitDyn",
   "atomics.notifyDyn",
+  "atomics.waitAsync",
+  "atomics.waitAsyncDyn",
   // The typed-array builtins' detached-receiver guard (t262-dc2): Node's
   // TypeError, raised at the entry of sort/toSorted and the iterator
   // factories. Emitted only under the mutableBuffers fact, but the check
@@ -280,12 +308,58 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "bigint.dataViewSet",
   "fetch.requestNew",
   "fetch.headersNew",
+  // A header pair the HeadersInit literal names can fail Node's WebIDL
+  // name/value conversion; the dictionary builder itself cannot throw.
+  "fetch.headersBuilderAdd",
   "fetch.responseNew",
   "fetch.responseError",
   "fetch.responseRedirect",
   "fetch.responseJsonStatic",
+  // The typed Response property reads throw Node's "Illegal invocation"
+  // for a receiver that is not a Response handle; clone also throws the
+  // consumed-body TypeError.
+  "fetch.responseStatus",
+  "fetch.responseOk",
+  "fetch.responseStatusText",
+  "fetch.responseUrl",
+  "fetch.responseRedirected",
+  "fetch.responseType",
+  "fetch.responseBodyUsed",
+  "fetch.responseHeaders",
+  "fetch.responseBody",
+  // Response.clone throws the consumed-body TypeError, and the Headers
+  // methods throw for an invalid name, a non-function callback, or a
+  // receiver that is not a Headers handle.
+  "fetch.responseClone",
+  "fetch.headersGet",
+  "fetch.headersHas",
+  "fetch.headersForEach",
+  "fetch.headersGetStr",
+  "fetch.headersHasStr",
+  "fetch.headersSetStr",
+  "fetch.headersAppendStr",
+  "fetch.headersDeleteStr",
+  "fetch.headersForEachTyped",
+  // Response.blob() is a body collector like the siblings above: a receiver
+  // that is not a fetch response throws "Illegal invocation" before its
+  // promise exists.
+  "fetch.responseBlob",
   "abort.timeout",
   "abort.any",
+  "abort.anyArray",
+  // The signal and controller members validate their receiver
+  // ("Illegal invocation"), and add/remove/dispatch/throwIfAborted raise
+  // Node's argument errors or the abort reason.
+  "abort.controllerSignal",
+  "abort.controllerAbort",
+  "abort.signalAborted",
+  "abort.signalReason",
+  "abort.signalOnAbort",
+  "abort.signalOnAbortSet",
+  "abort.signalThrowIfAborted",
+  "abort.signalAddEventListener",
+  "abort.signalRemoveEventListener",
+  "abort.signalDispatchEvent",
   "event.new",
   "event.customNew",
   "event.messageNew",
@@ -329,6 +403,9 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.moduleExports",
   "wasm.moduleCustomSections",
   "wasm.valueOf",
+  "wasm.suspendingNew",
+  "wasm.promising",
+  "wasm.notConstructor",
   "events.addAbortListener",
   "fetch.streamNew",
   "fetch.streamFrom",
@@ -345,11 +422,17 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   // proxy trap may run) and raise ECMA-402's RangeError and TypeError;
   // format raises RangeError for a time value out of range.
   "icu.numberFormatNew",
+  "icu.listFormatNew",
+  "icu.listFormatFormat",
   "icu.numberFormatFormat",
   "icu.numberFormatFormatDyn",
 ];
 
 const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
+  // A per-name write to req.headers copies an assigned record's view and
+  // stores a property; a frozen or non-object target keeps the runtime's
+  // "not supported yet" Error, which the call delivers.
+  "http.reqSetHeaderName",
   // node:cluster validates its env argument and refuses setupPrimary in a
   // worker process (ERR_WORKER_INIT_FAILED).
   "cluster.fork",
@@ -377,6 +460,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "insp.formatList",
   "insp.formatWithOptions",
   "insp.inspect",
+  "insp.inspectValue",
   "insp.inspectDir",
   // A getter the walk invokes renders its result, and that rendering can
   // refuse (SC2020) exactly like the walk's own.
@@ -432,6 +516,10 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "process.onSignal",
   "process.offSignal",
   "process.prependSignal",
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.onBeforeExit",
   "process.offBeforeExit",
   "process.prependBeforeExit",
@@ -476,6 +564,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http.resOnWriteFlush",
   "http.resWriteProcessingCb",
   "http.resWriteEarlyHintsCb",
+  "http.resWriteInformationCb",
   "http.validateHeaderName",
   "http.validateHeaderValue",
   "http.setMaxIdleParsers",
@@ -586,6 +675,10 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // setMaxSendFragment throws Node's ERR_OUT_OF_RANGE for NaN, an infinity
   // or a fraction.
   "tls.sockSetMaxFragment",
+  // setSession throws Node's ERR_INVALID_ARG_TYPE ("Session must be a
+  // buffer") for an argument that is neither a Buffer, a typed array nor a
+  // string.
+  "tls.sockSetSession",
   "net.sockWriteDyn",
   "net.sockEndDyn",
   // socket.write/end(data, encoding): Buffer.from's encoding ladder throws
@@ -598,6 +691,12 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "net.sockEndBytesEnc",
   "http.resWriteDyn",
   "http.resEndDyn",
+  // write/end with extra arguments throw Node's chunk TypeError, the
+  // unknown-encoding error, and run the flush callback (user code).
+  "http.resWriteArgs",
+  "http.resEndArgs",
+  "http.clientWriteArgs",
+  "http.clientEndArgs",
   // setHeaders walks the argument (a Map's entries) and throws Node's
   // ERR_INVALID_ARG_TYPE for anything else, ERR_HTTP_HEADERS_SENT once the
   // head is out, and the header name/value checks. pipe() emits
@@ -625,6 +724,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // construction), and setHeader throws Node's name and value checks.
   "http.clientSetHeader",
   "http.clientSetHeaderDyn",
+  "http.clientSetHeaders",
+  "http.clientSetHeaderArray",
   "http.clientAppendHeaderDyn",
   "http.clientRemoveHeader",
   "http.clientFlushHeaders",
@@ -694,6 +795,11 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http2.sessionPingPayload",
   "http2.getPackedSettings",
   "http2.getUnpackedSettings",
+  // altsvc()/origin() parse each string origin as a URL (ERR_INVALID_URL)
+  // and validate the argument shape, ranges and frame-length caps; a
+  // destroyed session throws.
+  "http2.sessionAltsvc",
+  "http2.sessionOrigin",
   "http2.streamRespondWait",
   "http2.streamSendTrailers",
   "http2.streamRespondWithFile",
@@ -840,6 +946,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "process.emitWarning",
   // A listener the emit reaches may throw; the exception is the call's.
   "process.emit",
+  "process.emitSignal",
   "process.emitError",
   // cpuUsage(prev)'s field validation: negative/non-finite prev fields
   // throw Node's ERR_INVALID_ARG_VALUE RangeError, catchably.
@@ -910,6 +1017,8 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "perf.histoRecordCorrected",
   // add/subtract reject a non-RecordableHistogram argument.
   "perf.histoAdd",
+  // new URLPattern: a bad pattern or regexp throws catchably.
+  "urlpattern.new",
   "perf.histoSubtract",
   // The comparisons reject an `other` that is not a Histogram with Node's
   // ERR_INVALID_ARG_TYPE.
@@ -927,6 +1036,9 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "perf.histoLinearView",
   "perf.histoLogView",
   "perf.histoPercentilesAtView",
+  // new WebSocket(url[, protocols]): Node's URL and protocol validation
+  // throw catchably (a SyntaxError for the URL, a TypeError for protocols).
+  "websocket.new",
   // Non-TTY stdin: Node's stdin has no setRawMode member, so the call is
   // the exact catchable TypeError.
   "process.stdinSetRawMode",
@@ -935,6 +1047,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // The unguarded h2-only stream call: always throws Node's TypeError.
   "http2.streamUndefCall",
   "http.reqH2StreamOrThrow",
+  "http.resH2StreamOrThrow",
   // A read of a declare-d const nothing defines: always throws Node's
   // catchable ReferenceError.
   "global.undefRead",
@@ -949,6 +1062,13 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // USVString coercion runs user toString/valueOf — throws propagate.
   "dyn.toStringCoerce",
   "dyn.stringConstructor",
+  // The typed ToString boundary runs the same object protocol (a throwing
+  // toString/valueOf propagates catchably).
+  "string.constructor",
+  // Node's color rules run user-visible environment access (a Proxy or an
+  // accessor throws), validate hasColors' count, and refuse null.
+  "stdio.colorDepth",
+  "stdio.hasColors",
   "dyn.propertyKey",
   "dyn.toNumeric",
   "dyn.increment",
@@ -966,9 +1086,11 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "js.toNumberCoerce",
   // Error messages use the same coercion protocol before installing cause.
   "error.newOptions",
+  "error.throwCoded",
   "error.captureStackTrace",
   "error.ctorOptions",
   "error.newAggregate",
+  "error.newDom",
   "error.newSuppressed",
   "error.toString",
   "error.stack",
@@ -987,14 +1109,25 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "dyn.bitwise",
   "dyn.proxyNew",
   "dyn.classBasePrototype",
+  // A class's materialized prototype: a non-constructor value throws the
+  // type error, and a prototype its class statement never made throws.
+  "dyn.classPrototypeData",
+  // Reading a stream hook answers an own or option hook and delivers the
+  // runtime's pending error (the emitter arm calls emitPendingCheck).
+  "stream.hookGetOr",
   "dyn.classInherit",
   "dyn.classSuper",
   // Promise.<s>.call(C, …) validates its `this` and runs C's constructor and
   // resolve — every throw (a non-object this, a non-constructor, a throwing
   // executor or resolve) rejects the capability or propagates.
   "promise.genericStatic",
+  "promise.raceDynEntry",
   "dyn.hasKey",
   "dyn.in",
+  // `receiver.hasOwnProperty(k)` on a null-prototype dictionary, or on an own
+  // member that is not callable, throws Node's TypeError "<access> is not a
+  // function" (scr_dyn_require_own_method, before any key is read).
+  "dyn.requireOwnMethod",
   "child.kill",
   // child.dispose sends SIGTERM through the same kill path; a Node-island
   // child's kill may emit the synchronous 'error' that path can raise.
@@ -1090,6 +1223,9 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "date.checkedValue",
   "util.parseArgs",
   "util.getCallSites",
+  // A stack read: the call site must record the frame's position before the
+  // capture runs (the same treatment as util.getCallSites).
+  "traceback.capture",
   "util.parseEnv",
   "util.getSystemErrorName",
   "util.getSystemErrorMessage",
@@ -1132,6 +1268,11 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "qs.escape",
   "qs.escapeValue",
   "qs.parseCustom",
+  // qs.parseDynCustom calls the program's decodeURIComponent for every key and
+  // value (scr_dyn_call), and raises SC2020 when it answers a value that is
+  // not a string. A decoder that throws is Node's fallback, not a throw of
+  // this call.
+  "qs.parseDynCustom",
   "qs.stringifyCustom",
   "qs.separator",
   "qs.stringify",
@@ -1233,6 +1374,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "regex.callChecked",
   "regex.replaceCallback",
   "dyn.keySet",
+  "dyn.arrayLengthSet",
   "dyn.fnOwnSet",
   "dyn.keySetComputed",
   "process.builtinId",
@@ -1241,6 +1383,8 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "process.builtinUnsupported",
   "module.requireComputed",
   "module.resolveComputed",
+  "module.findPackageJSON",
+  "module.findPackageJSONMissing",
   "fs.callbackValue",
   "fs.callbackCall",
   "dyn.keyDelete",
@@ -1265,6 +1409,8 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.asyncIteratorOpen",
   "dyn.iteratorResult",
   "dyn.iteratorStep",
+  // An array hole reads through the prototype, whose getter can throw.
+  "dyn.arrayIterAt",
   "dyn.mapSeedEntries",
   "dyn.mapSeedEntry",
   "dyn.freeze",
@@ -1300,6 +1446,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.bagGet",
   "dyn.bagSet",
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   // The same operations for a descriptor built by an expression; they throw
   // the same TypeErrors, and a getter on the descriptor can throw.
   "dyn.definePropsShapes",
@@ -1320,6 +1467,9 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.arrayLikeProtoCall",
   "process.chdir",
   "process.chdirDyn",
+  // Loading an addon throws Node's TypeErrors for a bad argument, and
+  // ERR_DLOPEN_FAILED for a file the platform loader cannot use.
+  "process.dlopen",
   // A worker's scr_process_abort raises Node's catchable
   // ERR_WORKER_UNSUPPORTED_OPERATION, which the program may catch; the main
   // thread settles stdout and raises SIGABRT, so the check after the call
@@ -1355,6 +1505,12 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "process.loadEnvFile",
   "fs.realpathSync",
   "fs.realpathNativeSync",
+  // The dynamic realpath form, and stat/lstat over checked options, run the
+  // same argument ladders and raise the fs error (a bad path, EACCES,
+  // ENOENT) into their promise.
+  "fsp.realpathDyn",
+  "fsp.statOpts",
+  "fsp.lstatOpts",
   "fs.existsSyncValue",
   "fs.readFileSync",
   "fs.writeFileSync",
@@ -1529,6 +1685,7 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   "fs.readFileChk",
   "fs.opendirChk",
   "fs.watchFileChk",
+  "fs.utf8StreamNew",
   "fs.lchmodChk",
   "fs.lchmodSyncChk",
   "fsp.lchmodChk",
@@ -1567,6 +1724,9 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   // fchown(2) over the handle raises for a closed descriptor and for an id
   // outside Node's range.
   "fileHandle.chown",
+  // fstat(2) over the handle raises for a closed descriptor and for a bad
+  // option set, delivered through the promise.
+  "fileHandle.statOpts",
   "zlib.inflateSync",
   "zlib.inflateRawSync",
   "zlib.gunzipSync",
@@ -1663,6 +1823,11 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   "http.serverOnDropRequest",
   "http2.serverOnStream",
   "http2.serverOnSession",
+  /* goaway() on a destroyed session throws Node's invalid-session error. */
+  "http2.sessionGoaway",
+  "http2.sessionGoawayData",
+  "http2.serverOnTimeout",
+  "http2.serverSetTimeoutCb",
   "http2.serverOnSessionError",
   "tls.serverOnClientError",
   // resetAndDestroy on a TLS socket throws ERR_INVALID_HANDLE_TYPE.
@@ -1940,6 +2105,7 @@ const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
   "crypto.x509Raw",
   "crypto.x509RawDer",
   "crypto.x509RawStr",
+  "crypto.x509RawDyn",
   // Node's argument errors (name, options, pkey) and the key parse.
   "crypto.x509CheckHost",
   "crypto.x509CheckEmail",
@@ -1958,6 +2124,24 @@ const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
   // ReadableStreamTee's argument TypeError and a locked stream's state
   // error, which Node raises from the call itself.
   "webstream.tee",
+  // String builders whose result can pass Node's maximum string length:
+  // replace, replaceAll and String.raw raise its catchable RangeError
+  // "Invalid string length" (the runtime checks the UTF-16 length), so the
+  // call site runs the pending check.
+  "str.replaceLiteral",
+  "str.replaceChars",
+  "str.growthCheck",
+  "string.raw",
+  // The fs stat option ladders raise their catchable errors before the
+  // promise is built, and the two destroy(error) entries deliver an 'error'
+  // event whose listeners run program code; inspectQuoted builds a copy
+  // that can pass the maximum string length.
+  "fsp.statOpts",
+  "fsp.lstatOpts",
+  "fileHandle.statOpts",
+  "http.reqDestroyError",
+  "http.resDestroyError",
+  "str.inspectQuoted",
 ];
 
 /** The may-throw seed: libCall members that can raise. Every fs.* member

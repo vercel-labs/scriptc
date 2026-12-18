@@ -102,7 +102,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     source: "symbols",
     scope: "file",
     setBy:
-      "a CommonJS module binding or inline require() of a table module used as a value (anything but a static export's member read or call), or a plain write of one of its exports",
+      "a CommonJS module binding or inline require() of a table module used as a value (anything but a static export's member read or call), a plain write of one of its exports, or the module handing its own exports object to a reflective Object/Reflect call",
     gates:
       "that module's exports: its export writes also fill a real exports object, and every static member read, call and write of the module goes through that object",
     narrower:
@@ -135,7 +135,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
       "the mapping of the boxed interface types (`String`, `Number`, `Boolean`) to the checked-dynamic value",
     narrower: "a per-value wrapper tag; closed-world today",
     tracked: "designs/t262-primitive-wrappers",
-    lowererFields: ["createsWrappers"],
+    lowererFields: ["createsWrappers", "wrapperKinds"],
   },
   {
     name: "typed-web-streams",
@@ -162,6 +162,35 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     narrower: "the name read",
     tracked: null,
     lowererFields: ["namesWebStreamClass"],
+  },
+  {
+    name: "uses-compression-streams",
+    file: `${SRC}/frontend/lowering/builtins/web-streams-dyn.ts`,
+    symbol: "programUsesCompressionStreams",
+    source: "symbols",
+    scope: "runtime-build",
+    setBy:
+      "an identifier naming CompressionStream or DecompressionStream that resolves to the global",
+    gates:
+      "the compression streams' unit links with its zlib and Brotli engines; every construction, brand test and computed global read of the two classes lowers to its runtime entry",
+    narrower: "the construction or brand-test site",
+    tracked: null,
+    lowererFields: ["compressionStreams"],
+  },
+  {
+    name: "dynamic-prototype-reflection",
+    file: `${SRC}/frontend/lowering/lowerer.ts`,
+    symbol: "reflectsDynamicPrototypes",
+    source: "types",
+    scope: "program",
+    setBy:
+      "a `.prototype` member access whose receiver's type is `any` or `unknown` in a program source",
+    gates:
+      "every materialized class prototype view: it holds the class's constructor, declared methods and accessors instead of only the methods the program was seen to access",
+    narrower:
+      "the class the dynamic constructor value denotes: the view materializes on the reflection, but lowering does not know which class a boxed constructor holds, so the switch is program-wide; a class-value tag carried to the reflection would narrow it to the classes it can reach",
+    tracked: null,
+    lowererFields: ["dynamicPrototypeReflectionCache"],
   },
   {
     name: "reads-node-object-value",
@@ -199,6 +228,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     setBy: "a class that extends Array",
     gates: "every species-creating Array method consults the receiver's species",
     narrower: "the receiver's static type",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
+    name: "overrides-array-methods",
+    file: `${SRC}/frontend/lowering/builtins/array-classes.ts`,
+    symbol: "programOverriddenArrayMethods",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "a class that extends Array implementing a method whose name an Array prototype method also has",
+    gates:
+      "a call to that method on an array the checker types as a plain array tests the receiver's class and calls the class's method when the array is its instance",
+    narrower: "the receiver's static type and the classes reachable at the call site",
     tracked: null,
     lowererFields: [],
   },
@@ -241,6 +284,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["socketEncodingReachable"],
   },
   {
+    name: "stdin-encoding-reachable",
+    file: `${SRC}/frontend/lowering/builtins/process.ts`,
+    symbol: "stdinEncodingReachable",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "a `setEncoding` call whose receiver resolves to process.stdin (spelled, imported, or a const alias)",
+    gates:
+      "the chunk type of every inline, unannotated process.stdin `data` listener: `Buffer | string` checked-dynamic instead of Buffer",
+    narrower: "the listener's own stream, which is always the one process.stdin",
+    tracked: null,
+    lowererFields: ["stdinEncodingReachable"],
+  },
+  {
     name: "unix-listen-reachable",
     file: `${SRC}/frontend/lowering/lower-server.ts`,
     symbol: "unixListenReachable",
@@ -265,6 +322,19 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     narrower: "none wanted: a closed-world fact about two host members",
     tracked: "designs/host-patching",
     lowererFields: ["patchesStdio"],
+  },
+  {
+    name: "patches-hrtime",
+    file: `${SRC}/frontend/lowering/builtins/process.ts`,
+    symbol: "programPatchesHrtime",
+    source: "symbols",
+    scope: "program",
+    setBy: "an assignment to or delete of `process.hrtime` or `process.hrtime.bigint`",
+    gates:
+      "a direct `process.hrtime.bigint()` call site lowers to the typed builtin; when set, every such site takes the dynamic call so a replacement is honoured",
+    narrower: "none wanted: a closed-world fact about two host members",
+    tracked: "designs/host-patching",
+    lowererFields: ["patchesHrtime"],
   },
   {
     name: "reads-exit-code",
@@ -305,6 +375,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     narrower: "per handle class already; per value needs a table on the handle",
     tracked: "designs/handle-expandos",
     lowererFields: [],
+  },
+  {
+    name: "handle-deletes",
+    file: `${SRC}/frontend/lowering/handle-properties.ts`,
+    symbol: "programDeletesHandleProperties",
+    source: "types",
+    scope: "program",
+    setBy:
+      "a delete of a property of a handle, or of a checked-dynamic value that may hold one, and any use of Reflect.deleteProperty",
+    gates:
+      "%main installs the handle property table, so the delete hook answers a handle's delete (and a typed handle target is boxed for it) even when the program adds no own property, and every graph walker guard is on from that install",
+    narrower:
+      "the deleted value at run time: a checked-dynamic value can hold a handle, so every delete of one counts",
+    tracked: "designs/handle-expandos",
+    lowererFields: ["handleDeletes"],
   },
   {
     name: "fetch-handle-additions",
@@ -366,6 +451,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: [],
   },
   {
+    name: "instance-defined-accessors",
+    file: `${SRC}/frontend/lowering/class-method-mutations.ts`,
+    symbol: "collectClassMethodMutations",
+    source: "types",
+    scope: "program",
+    setBy:
+      "an Object.defineProperty, Object.defineProperties or Reflect.defineProperty call with a literal or literal-typed key naming an accessor of the receiver's class, or one whose receiver type or key bounds nothing (`any`, `unknown`, a type parameter, a plain `string`), which marks the name for every class",
+    gates:
+      "reads and writes of that accessor name on class instances consult the instance's own property first (a dyn.hasOwn read, and the property bag's own descriptor before the setter) instead of calling the class getter or setter directly, as Node's [[Get]] and [[Set]] do",
+    narrower:
+      "the receiver's class and the definition site's value flow; a definition through an untyped receiver or an unnameable key guards every class that declares an accessor",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
     name: "member-assigned",
     file: `${SRC}/frontend/lowering/lower-classes.ts`,
     symbol: "memberAssigned",
@@ -407,6 +507,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
       "the reader: a mark on the member that only its native readers test at run time, which every typed call of the member would pay for",
     tracked: "pi-decisions 2026-11-07 (replacing a built-in member)",
     lowererFields: [],
+  },
+  {
+    name: "builtin-prototype-computed-writes",
+    file: `${SRC}/frontend/lowering/builtin-member-writes.ts`,
+    symbol: "builtinUnknownKeyPrototypeWrites",
+    source: "syntax",
+    scope: "program",
+    setBy:
+      "a write of a member of a built-in prototype under a key the source does not spell out (`Object.defineProperty(Map.prototype, key, …)`, `Map.prototype[key] = f`), anywhere in a program",
+    gates:
+      "whether a map's `values().next().value` / `keys().next().value` chain keeps its direct-storage fold or is refused (SC1090): the write can name the member the chain reads",
+    narrower:
+      "the key, once a computed key that resolves to a literal (a constant join) is folded; and the site, by reading the member from the map itself",
+    tracked: null,
+    lowererFields: ["builtinUnknownKeyPrototypeWrites"],
   },
   {
     name: "node-stream-modes",
@@ -704,6 +819,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     tracked: "pi-decisions DECISIONS.md 2026-11-09, the integrity flag rulings",
     lowererFields: ["computedEnvironmentWrite"],
   },
+  {
+    name: "stream-hook-shadows",
+    file: `${SRC}/frontend/lowering/lower-stream.ts`,
+    symbol: "programReadsStreamHooksDynamically",
+    source: "types",
+    scope: "program",
+    setBy:
+      "a read of one of the five underscore stream hooks on a stream-rooted or checked-dynamic receiver, by name or through a run-time key, or through a keyed or enumerating reflective probe (`Reflect.get`, `Object.keys`, `hasOwnProperty.call`, ...)",
+    gates:
+      "an inline stream-constructor option callback for that hook is lowered a second time as the readable hook shadow, so an `in` or a property read on the instance observes it",
+    narrower:
+      "the hook name and the receiver whose value the callback reaches, by escape analysis of the callback value; today any hook read anywhere in the program arms every inline option callback",
+    tracked: null,
+    lowererFields: ["streamHookShadowsNeeded"],
+  },
 ];
 
 /** Why a whole-program scan decides no registered fact.
@@ -749,11 +879,29 @@ const decides = (site: string, count: number, fact: string): ProgramScan =>
 
 export const PROGRAM_SCANS: readonly ProgramScan[] = [
   scan(
+    "frontend/lowering/lower-calls.ts#membersWithReceiverReadingValues",
+    1,
+    "discovery",
+    "every member name whose stored function values can read their call receiver (a method, a non-arrow function spelling `this`, a reference, including one assigned after construction through a property or a const-keyed element access, under a plain, literal or constant-computed key the checker can name), which decides whether a call through that field name keeps the checked union dispatch; a computed key the checker cannot name can carry any member, and keeps the checked dispatch for every name; one pass, cached per lowering pass",
+  ),
+  scan(
+    "frontend/program.ts#voidCallResultReadDiags7",
+    1,
+    "discovery",
+    "every program source, walked for a read of a void-typed call's result; each site the walk finds is refused by name on its own",
+  ),
+  scan(
     "frontend/lowering/held-constructors.ts#programHoldsConstructorValue",
     1,
     "fact",
     "",
     "held-constructor-values",
+  ),
+  scan(
+    "frontend/cjs-getter-table.ts#cjsGetterTableOf",
+    1,
+    "prefilter",
+    "an esbuild getter table's module has to spell `__export`; the walk behind it decides the shape from the module's syntax tree (the `__export(T, {...})` call and the kept `module.exports = T`), one module at a time",
   ),
   scan(
     "frontend/fork-target.ts#namesChildProcess",
@@ -797,8 +945,14 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "closed-world",
     "whether one binding is never read",
   ),
+  decides(
+    "frontend/lowering/lower-stream.ts#programReadsStreamHooksDynamically",
+    1,
+    "stream-hook-shadows",
+  ),
   decides("frontend/lowering/builtins/process.ts#programReadsExitCode", 1, "reads-exit-code"),
   decides("frontend/lowering/builtins/process.ts#programPatchesStdio", 1, "patches-stdio"),
+  decides("frontend/lowering/builtins/process.ts#programPatchesHrtime", 1, "patches-hrtime"),
   scan(
     "frontend/lowering/builtins/process.ts#programMentionsVersions",
     2,
@@ -821,13 +975,18 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "web-stream-only-members",
   ),
   decides(
+    "frontend/lowering/builtins/web-streams-dyn.ts#programUsesCompressionStreams",
+    1,
+    "uses-compression-streams",
+  ),
+  decides(
     "frontend/lowering/constant-conditions.ts#changesEnvironmentByComputedName",
     1,
     "computed-environment-write",
   ),
   decides(
     "frontend/lowering/cjs-exports-object-value.ts#cjsExportsObjectModules",
-    1,
+    2,
     "cjs-exports-object",
   ),
   scan(
@@ -915,6 +1074,11 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides("frontend/lowering/handle-properties.ts#childAdditions", 2, "child-additions"),
   decides("frontend/lowering/handle-properties.ts#handleAdditions", 1, "handle-additions"),
+  decides(
+    "frontend/lowering/handle-properties.ts#programDeletesHandleProperties",
+    1,
+    "handle-deletes",
+  ),
   decides("frontend/lowering/handle-properties.ts#fetchAdditions", 1, "fetch-member-additions"),
   scan(
     "frontend/lowering/handle-properties.ts#programHasJsSource",
@@ -945,6 +1109,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     1,
     "prefilter",
     "a require of a JSON file spells `.json`",
+  ),
+  scan(
+    "frontend/lowering/lower-classes.ts#collectVirtualJsMethods",
+    1,
+    "prefilter",
+    "only JavaScript declares a method a class overrides, so a program without a JavaScript file skips the override census",
   ),
   decides("frontend/lowering/lower-classes.ts#memberAssigned", 2, "member-assigned"),
   scan(
@@ -977,6 +1147,11 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "socket-encoding-reachable",
   ),
   decides("frontend/lowering/lower-server.ts#unixListenReachable", 2, "unix-listen-reachable"),
+  decides(
+    "frontend/lowering/builtins/process.ts#stdinEncodingReachable",
+    2,
+    "stdin-encoding-reachable",
+  ),
   scan(
     "frontend/lowering/lower-shared-modules.ts#sharedModulePlans",
     1,
@@ -997,15 +1172,21 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lowerer.ts#Lowerer",
-    1,
+    4,
     "prefilter",
-    "analyzeDateJsonResults: a toJSON call spells `toJSON`; the result types individual bindings",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units; isNativeProxyTargetSymbol walks the sources once for the bindings a `new Proxy(binding, ...)` uses as its target, which decides that binding's checked-dynamic storage (the Proxy's own property table)",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",
     1,
     "discovery",
     "the declarations that carry a configured binding's name",
+  ),
+  scan(
+    "frontend/lowering/native-ffi.ts#programDeclaresOrdinaryName",
+    1,
+    "discovery",
+    "whether the program implements a manifest name as an ordinary declaration",
   ),
   scan(
     "frontend/lowering/open-enumerations.ts#analyzeOpenEnumerations",
@@ -1107,6 +1288,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides("frontend/program.ts#programNamesTemporal7", 2, "names-temporal"),
   scan(
+    "frontend/program.ts#programNamesWebStreams7",
+    2,
+    "prefilter",
+    "whether any program source names a web stream global; the declaration joins only when no declaration file of the program declares the global (programDeclaresWebStreamGlobals7)",
+  ),
+  scan(
     "frontend/program.ts#lowerProgramJsx7",
     1,
     "discovery",
@@ -1135,6 +1322,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     1,
     "closed-world",
     "the importers of one exported createRequire loader",
+  ),
+  scan(
+    "frontend/program.ts#exportedMemberCallIsExact7",
+    1,
+    "closed-world",
+    "the module a require-bound member call names, whose publish timing decides the call's exact cycle answer",
   ),
   scan("frontend/program.ts#registerWorkspaceEdges", 1, "discovery", "workspace package edges"),
   scan(

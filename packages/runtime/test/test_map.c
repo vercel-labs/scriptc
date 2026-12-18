@@ -14,6 +14,11 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <time.h>
+
+#ifdef SCR_MAP_WORK_AUDIT
+extern unsigned long scr_map_audit_probe_steps; /* provided by scr_map.c */
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -142,6 +147,52 @@ static void test_string_keys(void) {
   scr_map_release(m);
 }
 
+/* scr_set_add_all: `new Set(values)` seeds in order and reserves the seed
+ * length up front, so construction does not walk the capacity chain; a
+ * duplicate-heavy seed array stays bounded instead of sizing to its length. */
+static void test_seeded_set(void) {
+  char buf[16];
+  ScrArr *values = scr_arr_new(SCR_ELEM_STR, 0);
+  for (int i = 0; i < 600; i++) {
+    snprintf(buf, sizeof buf, "s%d", i % 400); /* 400 distinct, 200 duplicates */
+    (void)scr_arr_push_ref(values, S(buf));
+  }
+  ScrMap *set = scr_map_new(SCR_MAP_KEY_STR, SCR_MAP_VAL_F64, NULL);
+  scr_set_add_all(set, values);
+  check(scr_map_size(set) == 400, "seeded Set holds one entry per distinct value");
+  check(set->nentries == 400 && set->ecap >= 400, "seeded Set reserved its entries up front");
+  ScrStr *probe = S("s399"), *absent = S("absent");
+  check(scr_map_has_str(set, probe), "seeded Set contains a seeded value");
+  check(!scr_map_has_str(set, absent), "seeded Set rejects an absent value");
+
+  ScrArr *three = scr_arr_new(SCR_ELEM_STR, 0);
+  for (int i = 0; i < 3; i++) {
+    snprintf(buf, sizeof buf, "t%d", i);
+    (void)scr_arr_push_ref(three, S(buf));
+  }
+  ScrMap *small = scr_map_new(SCR_MAP_KEY_STR, SCR_MAP_VAL_F64, NULL);
+  scr_set_add_all(small, three);
+  check(scr_map_size(small) == 3 && small->ecap == 4, "a three-element seed grows once");
+
+  ScrArr *dup = scr_arr_new(SCR_ELEM_STR, 0);
+  for (int i = 0; i < 900; i++) {
+    snprintf(buf, sizeof buf, "d%d", i % 3);
+    (void)scr_arr_push_ref(dup, S(buf));
+  }
+  ScrMap *capped = scr_map_new(SCR_MAP_KEY_STR, SCR_MAP_VAL_F64, NULL);
+  scr_set_add_all(capped, dup);
+  check(scr_map_size(capped) == 3 && capped->ecap <= 256, "duplicate-heavy seed stays bounded");
+
+  scr_str_release(probe);
+  scr_str_release(absent);
+  scr_map_release(capped);
+  scr_map_release(small);
+  scr_map_release(set);
+  scr_arr_release(dup);
+  scr_arr_release(three);
+  scr_arr_release(values);
+}
+
 /* scr_map_entry_str: the entry of a string key, for generated code that
  * reads the value slot and retains it with the value type's own retain. The
  * lookup itself takes no reference, in linear and bucketed maps alike. */
@@ -161,6 +212,12 @@ static void test_string_entries(void) {
     ScrStr *v = (ScrStr *)(uintptr_t)e->val;
     check(v->len == 4 && memcmp(v->data, "key0", 4) == 0, "entry value slot holds the value");
     check(v->rc == 1, "entry lookup takes no reference");
+#if SCR_STR_HASH_CACHE
+    /* The hash-carrying flavor the compiler emits after its inline filter
+     * test agrees with the complete lookup. */
+    check(probe->hash != 0 && scr_map_entry_str_h(m, probe, probe->hash) == e,
+          "hash-carrying entry lookup agrees");
+#endif
     scr_str_release(probe);
   }
   check(scr_map_entry_str(m, missing) == NULL, "absent key has no entry");
@@ -380,6 +437,82 @@ static void test_churn_stays_bounded(void) {
    * set, not to the 100k total insertions */
   check(m->nentries <= 64, "tombstones compacted under churn");
   scr_map_release(m);
+}
+
+static double monotonic_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+/* A Map-backed LRU refresh deletes and reinserts the same key. A delete leaves
+ * the key's bucket dead but keeps it so the chain stays searchable; if the
+ * reinsert does not reuse that dead bucket, every cycle appends another dead
+ * bucket for the same hash and the next probe walks a chain that grows with
+ * the refresh count, so 10k/20k/40k refreshes cost about 1:4:16. Bucket reuse
+ * keeps the chain at one slot and the cost linear, 1:2:4. The ratios are the
+ * test: absolute times differ per host and per sanitizer. */
+static void refresh_time(size_t refreshes, double *ms, unsigned long *steps) {
+  /* Bucket-backed keys, not a dense number index: the chain this measures is
+   * the hash probe's, and 15000 live keys keep compaction from clearing the
+   * tombstones inside 40000 refreshes (compaction needs nlive below a quarter
+   * of the entries). */
+  enum { LIVE = 15000 };
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_STR, SCR_MAP_VAL_F64, NULL);
+  char name[32];
+  for (int i = 0; i < LIVE; i++) {
+    snprintf(name, sizeof name, "live-%d", i);
+    ScrStr *key = S(name);
+    scr_map_set_str_f64(m, key, (double)i); /* the map retains its own reference */
+    scr_str_release(key);
+  }
+  ScrStr *refresh = S("refresh");
+  scr_map_set_str_f64(m, refresh, 1);
+  double best = 0;
+  for (int round = 0; round < 3; round++) {
+#ifdef SCR_MAP_WORK_AUDIT
+    if (round == 0) scr_map_audit_probe_steps = 0;
+#endif
+    double start = monotonic_ms();
+    for (size_t i = 0; i < refreshes; i++) {
+      scr_map_delete_str(m, refresh); /* content-equal delete releases the stored key */
+      scr_map_set_str_f64(m, refresh, 1);
+    }
+    double elapsed = monotonic_ms() - start;
+#ifdef SCR_MAP_WORK_AUDIT
+    if (round == 0) *steps = scr_map_audit_probe_steps;
+#endif
+    if (round == 0 || elapsed < best) best = elapsed;
+  }
+  check(scr_map_size(m) == LIVE + 1, "refresh keeps the map size");
+  scr_str_release(refresh);
+  scr_map_release(m);
+  *ms = best;
+}
+
+static void test_delete_reinsert_refresh_stays_linear(void) {
+  double m10, m20, m40;
+  unsigned long s10 = 0, s20 = 0, s40 = 0;
+  refresh_time(10000, &m10, &s10);
+  refresh_time(20000, &m20, &s20);
+  refresh_time(40000, &m40, &s40);
+#ifdef SCR_MAP_WORK_AUDIT
+  /* Probe steps are deterministic, so the assertion does not depend on the
+   * host: linear is 1:2:4, a chain that grows with the refresh count is
+   * ~1:4:16. */
+  check(s20 <= 3.5 * (double)s10 + 1000.0, "20k delete/reinsert refreshes use linear probe work");
+  check(s40 <= 6.5 * (double)s10 + 1000.0, "40k delete/reinsert refreshes use linear probe work");
+#ifdef SCR_MAP_WORK_AUDIT_VERBOSE
+  fprintf(stderr, "refresh probe steps 10k/20k/40k: %lu / %lu / %lu (ms %.3f / %.3f / %.3f)\n",
+          s10, s20, s40, m10, m20, m40);
+#endif
+#else
+  check(m20 <= 3.5 * m10 + 10.0, "20k delete/reinsert refreshes scale linearly");
+  check(m40 <= 6.5 * m10 + 20.0, "40k delete/reinsert refreshes scale linearly");
+#ifdef SCR_MAP_WORK_AUDIT_VERBOSE
+  fprintf(stderr, "refresh ms 10k/20k/40k: %.3f / %.3f / %.3f\n", m10, m20, m40);
+#endif
+#endif
 }
 
 static void test_live_iteration_indices(void) {
@@ -887,6 +1020,11 @@ static void test_compact_values(void) {
   check(all, "cref: get and entry_str_c find every value");
   ScrStr *missing = S("absent");
   check(!scr_map_get_str_ref(m, missing) && !scr_map_entry_str_c(m, missing), "cref: absent key");
+#if SCR_STR_HASH_CACHE
+  check(keys[7]->hash != 0 &&
+            scr_map_entry_str_c_h(m, keys[7], keys[7]->hash) == scr_map_entry_str_c(m, keys[7]),
+        "cref: hash-carrying lookup agrees");
+#endif
   check(scr_map_get_span_ref(m, "k7", 2) == cref_ref(7), "cref: span lookup");
   /* A key object other than the stored one, equal bytes. */
   ScrStr *again = S("k42");
@@ -950,6 +1088,7 @@ int main(void) {
   test_key_bytes();
   test_string_bucket_collisions();
   test_string_keys();
+  test_seeded_set();
   test_string_entries();
   test_compact_values();
   test_same_value_zero();
@@ -960,6 +1099,7 @@ int main(void) {
   test_rc_accounting();
 #endif
   test_churn_stays_bounded();
+  test_delete_reinsert_refresh_stays_linear();
   test_live_iteration_indices();
   test_small_storage_transitions();
   test_identity_key_ownership();

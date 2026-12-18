@@ -392,7 +392,7 @@ describe("SIMD translation", () => {
     );
     const guarded = translateWasmModule(bytes, SHA, { boundsChecks: false }).text.join("\n");
     expect(guarded).toContain("store <4 x i32>");
-    expect(guarded).toContain("load <4 x i32>, ptr");
+    expect(guarded).toContain("load volatile <4 x i32>, ptr");
     // The memarg alignment is a hint: the same instruction may run unaligned.
     expect(guarded).toContain("align 1");
     expect(guarded).not.toContain("align 16");
@@ -479,8 +479,8 @@ describe("SIMD translation", () => {
           0x20,
           0x00,
           0xfd,
-          0x80,
-          0x02, // i8x16.relaxed_swizzle: relaxed SIMD is not translated yet
+          0x94,
+          0x02, // 0xfd 276: outside the instruction table
         ]),
       ),
     );
@@ -503,29 +503,68 @@ describe("SIMD translation", () => {
     expect(text).toContain("add <16 x i8>");
   });
 
-  test("refuses the v128 boundaries it cannot represent yet", () => {
+  const descLine = (out: ReturnType<typeof translateWasmModule>): string =>
+    out.text
+      .join("\n")
+      .split("\n")
+      .find((line) => line.startsWith(`${out.descriptor} =`))!;
+
+  test("represents v128 exports, globals and imports at the boundary", () => {
+    // An exported v128 function: no slot thunk, and the descriptor is ABI 3.
     const exported = simdModule(
       simdTypes(simdType([], [SIMD_V128])),
       simdFuncs(0),
       simdExports([...simdName("f"), 0x00, 0x00]),
       simdCode(simdBody(V128_CONST(new Array(16).fill(0)))),
     );
-    expect(() => translateWasmModule(exported, SHA, { boundsChecks: false })).toThrow(
-      /v128 in an exported function signature/,
-    );
+    const out = translateWasmModule(exported, SHA, { boundsChecks: false });
+    expect(out.text.join("\n")).not.toContain(`${wasmSymbolPrefix(SHA)}_x0`);
+    expect(descLine(out)).toContain("i64 3, i64 0,");
+    // A v128 global with a 16-byte cell accessed at align 8.
     const global = simdModule(
-      section(6, vec([[SIMD_V128, 0x00, ...V128_CONST(new Array(16).fill(0)), 0x0b]])),
+      section(
+        6,
+        vec([[SIMD_V128, 0x00, ...V128_CONST(Array.from({ length: 16 }, (_, i) => i)), 0x0b]]),
+      ),
     );
-    expect(() => translateWasmModule(global, SHA, { boundsChecks: false })).toThrow(
-      /v128 globals are not supported yet/,
+    const globalOut = translateWasmModule(global, SHA, { boundsChecks: false });
+    expect(globalOut.text.join("\n")).toContain("store <4 x i32>");
+    expect(globalOut.text.join("\n")).toContain(", align 8");
+    expect(descLine(globalOut)).toContain("i64 3, i64 0,");
+    // A v128 import calls the imported function's code directly.
+    const imported = simdModule(
+      simdTypes(simdType([SIMD_V128, SIMD_V128], [SIMD_V128]), simdType([], [])),
+      section(2, vec([[...simdName("m"), ...simdName("f"), 0x00, ...leb(0)]])),
+      simdFuncs(1),
+      simdCode(
+        simdBody([
+          ...V128_CONST(new Array(16).fill(1)),
+          ...V128_CONST(new Array(16).fill(2)),
+          0x10,
+          0x00,
+          0x1a,
+        ]),
+      ),
     );
+    const importedOut = translateWasmModule(imported, SHA, { boundsChecks: false });
+    const importedText = [...importedOut.decls, ...importedOut.text].join("\n");
+    expect(importedText).toContain("declare ptr @scr_wasm_import_funcref(ptr, i32)");
+    expect(importedText).toContain("@scr_wasm_import_funcref(ptr %host, i32 0)");
+    expect(importedText).toContain("%code(ptr %cinst, <4 x i32> %p0, <4 x i32> %p1)");
+    // A JavaScript-backed v128 import must throw, never be dereferenced.
+    expect(importedText).toContain("icmp eq ptr %ref, null");
+    expect(importedText).toContain("call void @scr_wasm_trap(i32 101)");
+    // A scalar module keeps descriptor ABI 2.
+    const scalar = translateWasmModule(ADD, SHA, { boundsChecks: false });
+    expect(descLine(scalar)).toContain("i64 2, i64 0,");
+    // Relaxed SIMD is still not translated.
     const unsupported = simdModule(
       simdTypes(simdType([], [])),
       simdFuncs(0),
-      simdCode(simdBody([0xfd, 0x80, 0x02])), // i8x16.relaxed_swizzle
+      simdCode(simdBody([0xfd, 0x94, 0x02])), // 0xfd 276: outside the table
     );
     expect(() => translateWasmModule(unsupported, SHA, { boundsChecks: false })).toThrow(
-      /SIMD instruction 0xfd 256 is not supported yet/,
+      /opcode 0xfd 276 is not supported/,
     );
   });
 });
@@ -562,7 +601,7 @@ function oneOpModule(sub: number): Uint8Array {
 
 describe("later SIMD instruction families", () => {
   test.each([
-    [1, "load <8 x i8>"], // load8x8_s
+    [1, "load volatile <8 x i8>"], // load8x8_s
     [14, "select <16 x i1>"], // i8x16.swizzle
     [98, "llvm.ctpop.v16i8"], // i8x16.popcnt
     [102, "icmp sgt <16 x i16>"], // narrow_i16x8_u clamps signed inputs
@@ -579,6 +618,33 @@ describe("later SIMD instruction families", () => {
     expect(text).toContain(fragment);
   });
 
+  test("every relaxed SIMD instruction translates", () => {
+    const failures: string[] = [];
+    for (let sub = 0x100; sub <= 0x113; sub++) {
+      if (simdOp(sub) === undefined) continue;
+      try {
+        translateWasmModule(oneOpModule(sub), SHA, { boundsChecks: false });
+      } catch (error) {
+        failures.push(`0x${sub.toString(16)}: ${(error as Error).message}`);
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  test.each([
+    [256, "select <16 x i1>"], // relaxed_swizzle
+    [261, "fmul <4 x float>"], // relaxed_madd
+    [262, "fsub <4 x float>"], // relaxed_nmadd
+    [265, "xor <4 x i32>"], // relaxed_laneselect as bitselect
+    [269, "fcmp olt <4 x float>"], // relaxed_min as pmin
+    [273, "ashr <8 x i32>"], // relaxed_q15mulr
+    [274, "add <8 x i16>"], // relaxed dot
+    [275, "add <4 x i32>"], // relaxed dot-add
+  ])("lowers relaxed 0xfd %i to %s", (sub, fragment) => {
+    const out = translateWasmModule(oneOpModule(sub), SHA, { boundsChecks: false });
+    expect([...out.decls, ...out.text].join("\n")).toContain(fragment);
+  });
+
   test("every standard SIMD instruction translates", () => {
     const failures: string[] = [];
     for (let sub = 0; sub < 0x100; sub++) {
@@ -590,6 +656,33 @@ describe("later SIMD instruction families", () => {
       }
     }
     expect(failures).toEqual([]);
+  });
+
+  test("every SIMD memory instruction checks its full width in guard mode", () => {
+    const found: number[] = [];
+    const failures: string[] = [];
+    for (let sub = 0; sub < 0x100; sub++) {
+      const op = simdOp(sub);
+      if (op === undefined || op.memory === 0) continue;
+      found.push(sub);
+      const text = translateWasmModule(oneOpModule(sub), SHA, { boundsChecks: false }).text.join(
+        "\n",
+      );
+      // Guard mode has no size slot, but a SIMD access still reads the
+      // memory object's size and branches to the out-of-bounds trap.
+      const readsSize = text.includes("getelementptr inbounds i8, ptr %inst, i64 16");
+      const checks =
+        text.includes("icmp ugt i64") && text.includes("call void @scr_wasm_trap(i32 2)");
+      if (!readsSize || !checks) failures.push(`0x${sub.toString(16)}`);
+    }
+    expect(found).toHaveLength(22);
+    expect(failures).toEqual([]);
+    // A scalar access in guard mode still relies on the guard page alone.
+    const scalar = translateWasmModule(loadModule([0x02, 4]), SHA, {
+      boundsChecks: false,
+    }).text.join("\n");
+    expect(scalar).toContain("load i32, ptr");
+    expect(scalar).not.toContain("call void @scr_wasm_trap(i32 2)");
   });
 });
 

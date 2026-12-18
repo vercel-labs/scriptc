@@ -127,6 +127,17 @@ export class GeneratorDynamicDispatch {
         lowerer.shapes.get(type.shapeId)?.fields.forEach((field) => discover(field.type));
       else if (type.kind === "union") lowerer.unions.get(type.unionId)?.arms.forEach(discover);
     };
+    // Every signature counts: a generator a function returns can reach a
+    // runtime step (Readable.from over an untyped iterable, for instance)
+    // without appearing at a dynamic site of its own.
+    // Signatures count too: a generator a function returns can reach a
+    // runtime step (Readable.from over an untyped iterable, for instance)
+    // without appearing at a dynamic site of its own. The lowerer's own
+    // lifted helpers carry their type under `type`.
+    for (const fn of functions) {
+      const carried = (fn as IrFunction & { type?: IrType }).type;
+      if (carried !== undefined) discover(carried);
+    }
     for (const fn of functions) {
       const found = sites.of(fn);
       found.values.forEach(discover);
@@ -252,7 +263,7 @@ export class GeneratorDynamicDispatch {
       runtimeSteps &&
       !this.membersRegistered &&
       firstFn !== undefined &&
-      [...this.generators.values()].some((t) => t.async !== true)
+      this.generators.size > 0
     ) {
       const loc = firstFn.loc;
       const read = (method: string): KeyGet => ({
@@ -279,7 +290,7 @@ export class GeneratorDynamicDispatch {
         expr: {
           kind: "libCall",
           fn: "dyn.setGeneratorMembers",
-          args: [getterValue("next"), getterValue("return")],
+          args: [getterValue("next"), getterValue("return"), getterValue("throw")],
           type: VOID,
           loc,
         },
@@ -386,19 +397,33 @@ export class GeneratorDynamicDispatch {
           });
         const resume = (sent: IrExpr | null): IrStmt => ({
           kind: "return",
-          value: {
-            kind: "dynFrom",
-            value: {
-              kind: "genResume",
-              mode,
-              gen: { kind: "dynCheck", value: receiver, type, loc },
-              arg: sent,
-              type: resultType,
-              loc,
-            },
-            type: DYN,
-            loc,
-          },
+          value: type.async
+            ? {
+                kind: "dynFrom",
+                value: {
+                  kind: "genResume",
+                  mode,
+                  gen: { kind: "dynCheck", value: receiver, type, loc },
+                  arg: sent,
+                  type: resultType,
+                  loc,
+                },
+                type: DYN,
+                loc,
+              }
+            : // A sync generator answers the DELEGATE's own IteratorResult
+              // object when its body suspended through a `yield*` (15.5.5),
+              // and the record as a dyn otherwise — which is what an
+              // untyped consumer observes, extra properties and all.
+              {
+                kind: "genResume",
+                mode,
+                gen: { kind: "dynCheck", value: receiver, type, loc },
+                arg: sent,
+                rawResult: { record: result },
+                type: DYN,
+                loc,
+              },
           loc,
         });
         const valid =

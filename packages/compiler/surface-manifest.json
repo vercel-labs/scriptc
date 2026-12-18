@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "compilerVersion": "0.4.17",
+  "compilerVersion": "0.5.2",
   "coverage": [
     "Entries are projected mechanically from the compiler's own decision tables: the diagnostics registry, the unsupported-syntax dispatch tables, the stdlib and node-builtin lowering tables, and the supported-builtin-module list. Nothing is hand-maintained; the manifest regenerates byte-identically from the source tree at this version.",
     "Absence from this manifest means 'not projected', never 'unsupported'. Surfaces lowered through dedicated code paths rather than tables are not yet projected: console, JSON, Promise/async and the timer surface, the net/http/tls/https/dgram/dns/assert/test/stream/readline module member surfaces, template literals, the regex slice, global functions (parseInt, parseFloat, isNaN, isFinite), and the process surface outside its ambient slice.",
@@ -95,7 +95,7 @@
       "name": "logical operators on mixed operand types",
       "status": "unsupported",
       "code": "SC1042",
-      "note": "give both operands the same type (number, string, or boolean)"
+      "note": "a left operand the checker proves truthy or falsy compiles (the pair answers the operand JS picks); a result with no representable type — a `never` operand or an unmappable union — still stops here"
     },
     {
       "id": "diagnostic.sc1043",
@@ -1311,9 +1311,9 @@
     {
       "id": "node-builtin.fs.callbacks",
       "kind": "node-builtin",
-      "name": "fs error-first callbacks",
+      "name": "fs callbacks and function values",
       "status": "static",
-      "note": "native filesystem callbacks, including stored platform adapter functions"
+      "note": "native filesystem callbacks and stored function values (statSync, lstatSync, readFileSync, writeFileSync, readdirSync, openSync, existsSync, rmSync, mkdirSync and mkdtempSync), including stored platform adapter functions"
     },
     {
       "id": "node-builtin.fs.chmodSync",
@@ -1752,6 +1752,13 @@
       "status": "static"
     },
     {
+      "id": "node-builtin.fs.streamTest",
+      "kind": "node-builtin",
+      "name": "fs stream class tests",
+      "status": "static",
+      "note": "instanceof and class tests over the runtime's stdio and file stream handles"
+    },
+    {
       "id": "node-builtin.fs.symlinkSync",
       "kind": "node-builtin",
       "name": "fs.symlinkSync",
@@ -1775,6 +1782,13 @@
       "name": "fs.unwatchFile",
       "status": "static",
       "note": "removes one listener, or every listener, from a resolved path's poller"
+    },
+    {
+      "id": "node-builtin.fs.utf8Stream",
+      "kind": "node-builtin",
+      "name": "fs.Utf8Stream",
+      "status": "static",
+      "note": "Node's buffered file writer: write/end/flush/flushSync/destroy/reopen, the ready/write/drop/drain/finish/close events, and its option and property surface"
     },
     {
       "id": "node-builtin.fs.utimesSync",
@@ -1833,22 +1847,6 @@
       "name": "http2",
       "status": "static",
       "note": "recognized module (bare and node:-prefixed specifiers)"
-    },
-    {
-      "id": "node-builtin.http2.connect",
-      "kind": "node-builtin",
-      "name": "http2.connect",
-      "status": "unsupported",
-      "code": "SC2020",
-      "note": "HTTP/2 client sessions have no lowering — the lowered http2 surface is the SERVER side: createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 only (ALPN never offers h2 — h2-capable clients negotiate down); an HTTP/1.1 client is https.request"
-    },
-    {
-      "id": "node-builtin.http2.createServer",
-      "kind": "node-builtin",
-      "name": "http2.createServer",
-      "status": "unsupported",
-      "code": "SC2020",
-      "note": "cleartext (h2c) servers have no lowering — the lowered http2 surface is createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 over TLS (plain HTTP/1.1 is http.createServer)"
     },
     {
       "id": "node-builtin.https",
@@ -2652,7 +2650,7 @@
       "kind": "node-builtin",
       "name": "process.features",
       "status": "static",
-      "note": "Node's feature flags as booleans that describe the compiled binary: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node"
+      "note": "Node's feature flags as the mutable object Node exposes: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node"
     },
     {
       "id": "node-builtin.process.finalization",
@@ -3157,14 +3155,6 @@
       "name": "tls.DEFAULT_MIN_VERSION",
       "status": "static",
       "note": "constant value read"
-    },
-    {
-      "id": "node-builtin.tls.connect",
-      "kind": "node-builtin",
-      "name": "tls.connect",
-      "status": "unsupported",
-      "code": "SC2020",
-      "note": "the lowered TLS client is https.request({ hostname, port, path, method, ca?, rejectUnauthorized? }); raw tls.connect sockets have no lowering yet"
     },
     {
       "id": "node-builtin.tls.createSecureContext",
@@ -5017,7 +5007,7 @@
       "kind": "stdlib",
       "name": "Atomics",
       "status": "static",
-      "note": "8-, 16- and 32-bit integer operations, plus Int32Array wait and notify"
+      "note": "8-, 16- and 32-bit integer operations, plus Int32Array wait, waitAsync and notify"
     },
     {
       "id": "stdlib.blob",

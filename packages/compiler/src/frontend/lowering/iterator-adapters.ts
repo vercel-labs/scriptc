@@ -3,6 +3,7 @@ import { keyedHelperName } from "./stable-names.js";
 import { dynUndefinedExpr, varRef } from "../../ir/build.js";
 import {
   BOOL,
+  CAUGHT,
   DYN,
   F64,
   STRING,
@@ -18,6 +19,7 @@ import {
 import { streamTypedRefEligible } from "../../ir/analysis.js";
 import { typeKey, genResultRecord } from "../type-mapper.js";
 import type { Lowerer } from "./lowerer.js";
+import { collectionMemberGranted } from "./handle-properties.js";
 import { extractIteratorValue, genStep, genValue, stepDrivable } from "./lower-generators.js";
 import { lowerSafeIndexRead } from "./array-values.js";
 import { requireLiveBytes } from "./buffers.js";
@@ -63,6 +65,15 @@ function collectionIteratorSlotValue(
   const receiver = expr.recv.value;
   const collT = receiver.type;
   if (collT.kind !== "map" && collT.kind !== "set") return null;
+  // Only the typed collection lowering's own call names the builtin
+  // iteration method: an own member the program gave the collection lowers
+  // to the same `dynInvoke` shape, and its result is the program's own
+  // iterator, not a native cursor over the collection.
+  if (!lowerer.builtinCollectionIteratorCalls.has(expr)) return null;
+  // The walk opens the collection's builtin `values` cursor and indexes it,
+  // so a program that gave the collection an own `values` member must keep
+  // the checked adapter over the invocation it wrote.
+  if (collectionMemberGranted(lowerer, collT.kind === "map" ? "Map" : "Set", "values")) return null;
   if (expected.async || expected.yieldT.kind === "void") return null;
   if (expected.retT.kind !== "void" && expected.retT.kind !== "dyn") return null;
   if (expected.nextT.kind !== "undefinedT" && expected.nextT.kind !== "dyn") return null;
@@ -350,6 +361,19 @@ function dynIteratorAdapter(
     };
     const resumedFlag = local("resumed.0", BOOL, true);
     const closer = local("closer.0", DYN);
+    /* A consumer's throw resumes into this adapter while it is suspended in
+     * the yield below. The source iterator is the one Node's pipeline would
+     * have thrown into, so the adapter forwards the error to its throw when
+     * it has one (letting the source's own catch run) and follows the result;
+     * a source without one rethrows, as the consumer sees the failure. */
+    local("caught.0", CAUGHT);
+    const caughtDyn = (): IrExpr => ({
+      kind: "caughtToDyn",
+      value: varRef("caught.0", CAUGHT, loc),
+      type: DYN,
+      loc,
+    });
+    local("thrower.0", DYN);
     const stepOnce = (): IrStmt => ({
       kind: "assign",
       localId: "step.0",
@@ -445,8 +469,72 @@ function dynIteratorAdapter(
           {
             kind: "tryCatch",
             tryBody: [suspend(), setResumed(true, loc)],
-            catchBody: null,
-            catchLocalId: null,
+            catchBody: [
+              { kind: "varDecl", localId: "thrower.0", init: get(iterator, "throw"), loc },
+              {
+                kind: "if",
+                cond: {
+                  kind: "unary",
+                  op: "!",
+                  operand: {
+                    kind: "dynTest",
+                    test: "nullish",
+                    value: varRef("thrower.0", DYN, loc),
+                    type: BOOL,
+                    loc,
+                  },
+                  type: BOOL,
+                  loc,
+                },
+                then: [
+                  {
+                    kind: "assign",
+                    localId: "step.0",
+                    value: {
+                      kind: "libCall",
+                      fn: "dyn.iteratorResult",
+                      args: [
+                        {
+                          kind: "dynCall",
+                          callee: varRef("thrower.0", DYN, loc),
+                          receiver: iterator,
+                          calleeName: "iterator.throw",
+                          args: [caughtDyn()],
+                          type: DYN,
+                          loc,
+                        },
+                      ],
+                      type: DYN,
+                      loc,
+                    },
+                    loc,
+                  },
+                  /* The source stepped itself to answer the throw, so the
+                   * finally must leave it alone: resumed marks the yield as
+                   * resolved and the source advanced, and a throw the source
+                   * handled is that resolution. Set before the done check,
+                   * whose return runs the finally too. */
+                  setResumed(true, loc),
+                  {
+                    kind: "if",
+                    cond: {
+                      kind: "dynTest",
+                      test: "truthy",
+                      value: get(step, "done"),
+                      type: BOOL,
+                      loc,
+                    },
+                    then: [finish],
+                    else_: null,
+                    loc,
+                  },
+                  { kind: "continue", loc },
+                ],
+                else_: [{ kind: "throw", value: caughtDyn(), loc }],
+                loc,
+              },
+            ],
+            catchLocalId: "caught.0",
             finallyBody: [closeOrPark],
             loc,
           },
@@ -487,6 +575,10 @@ export function lowerCollectionIteratorValue(
   const collT = receiver.type;
   if ((collT.kind !== "map" && collT.kind !== "set") || type.kind !== "generator") return null;
   if (type.retT.kind !== "void" || type.nextT.kind !== "undefinedT") return null;
+  // The walk opens the collection's builtin `values` cursor and indexes it:
+  // a program that gave the collection an own `values` member keeps the
+  // ordinary path over the member it wrote instead.
+  if (collectionMemberGranted(lowerer, collT.kind === "map" ? "Map" : "Set", "values")) return null;
   const keyT = collT.kind === "map" ? collT.key : collT.elem;
   const valueT = collT.kind === "map" ? collT.value : collT.elem;
   const resultType = genResultRecord(type.yieldT, type.retT, lowerer.shapes, lowerer.unions);

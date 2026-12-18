@@ -2,16 +2,21 @@
 import { heritageArmReaches } from "./relational.js";
 import { consoleInto, isConsoleObjectRead, isConsoleTyped } from "../coercions/console-records.js";
 import { declBoundaryOrigin } from "../../decl-projection.js";
+import { ORIGIN_SEPARATOR } from "../decl-origin.js";
 import {
   isWebStreamMemberInJavaScript,
   typeInvolvesWebStream,
 } from "../builtins/web-streams-dyn.js";
+import { presentAtUse } from "../runtime-optional-guards.js";
+import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import * as ts from "../../ts7/adapter.js";
+import { declaredTupleRestStart } from "../tuple-rest.js";
 import { type Lowerer, dynFallbackType } from "../lowerer.js";
 import {
   BOOL,
   CAUGHT,
   DYN,
+  F64,
   type IrExpr,
   type IrLocal,
   type IrType,
@@ -48,6 +53,7 @@ import {
   isTerminalStreamMember,
   isOptionalProcessVersionsRead,
 } from "../builtins/process.js";
+import { isPlatformDependentFsConstantsRead } from "../builtins/constants.js";
 import { requestGeneralStreamSurface } from "../general-streams.js";
 import { builtRecordResultType } from "../built-record-results.js";
 import { dynamicArrayOperand } from "./array-literals.js";
@@ -68,7 +74,6 @@ import { nodeThrowExpr, strLit, varRef } from "../../../ir/build.js";
 import { throwTypeError } from "../primitive-throws.js";
 import { InternalCompilerError } from "../../../errors.js";
 import {
-  hasClassPayload,
   runtimeOptionalAssertionErases,
   runtimeOptionalLocalOf,
   runtimeOptionalUseOf,
@@ -677,13 +682,121 @@ export function isRuntimeOptionalHttp2StreamRead(lowerer: Lowerer, node: ts.Expr
     expr = expr.expression;
   if (!ts.isPropertyAccessExpression(expr) || expr.name.text !== "stream") return false;
   const receiver = lowerer.typeOf(expr.expression);
+  const kind = lowerer.mapTypeOf(receiver)?.kind;
+  const symbol = ts.symbolNameOf(receiver.getSymbol());
   return (
-    lowerer.mapTypeOf(receiver)?.kind === "httpReq" &&
-    ts.symbolNameOf(receiver.getSymbol()) === "Http2ServerRequest"
+    (kind === "httpReq" && symbol === "Http2ServerRequest") ||
+    (kind === "httpRes" && symbol === "Http2ServerResponse")
   );
 }
 
+/** The name a member read selects: a property name, or a literal bracket
+ * key. Null for a computed key. */
+function memberReadName(e: ts.Expression): string | null {
+  if (ts.isPropertyAccessExpression(e)) return e.name.text;
+  if (ts.isElementAccessExpression(e)) {
+    const key = withoutParenthesesTypeWrappers(e.argumentExpression);
+    if (
+      ts.isStringLiteral(key) ||
+      ts.isNumericLiteral(key) ||
+      ts.isNoSubstitutionTemplateLiteral(key)
+    )
+      return key.text;
+  }
+  return null;
+}
+
+/** Whether `a` and `b` name the same read path: the same binding selected
+ * by the same property names (a literal bracket key counts as the
+ * property's name). */
+function sameReadPath(lowerer: Lowerer, a: ts.Expression, b: ts.Expression): boolean {
+  const l = withoutParenthesesTypeWrappers(a);
+  const r = withoutParenthesesTypeWrappers(b);
+  if (ts.isIdentifier(l) || ts.isIdentifier(r)) {
+    if (!ts.isIdentifier(l) || !ts.isIdentifier(r) || l.text !== r.text) return false;
+    const left = lowerer.checker.getSymbolAtLocation(l);
+    const right = lowerer.checker.getSymbolAtLocation(r);
+    return left === undefined || right === undefined || left === right;
+  }
+  if (l.kind === ts.SyntaxKind.ThisKeyword || r.kind === ts.SyntaxKind.ThisKeyword)
+    return l.kind === r.kind;
+  const ln = memberReadName(l);
+  const rn = memberReadName(r);
+  if (ln === null || rn === null || ln !== rn) return false;
+  const lb = (l as ts.PropertyAccessExpression | ts.ElementAccessExpression).expression;
+  const rb = (r as ts.PropertyAccessExpression | ts.ElementAccessExpression).expression;
+  return sameReadPath(lowerer, lb, rb);
+}
+
+/** Control flow proves a member read's value present: a positive typeof,
+ * instanceof, Array.isArray or discriminant test, `!== undefined`,
+ * `!= null`, truthiness, a dereference, or an earlier guard that exits for
+ * absence. Only then can a hidden missing-key arm be dropped. */
+function memberReadPresentAtUse(
+  lowerer: Lowerer,
+  node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+): boolean {
+  return presentAtUse(node, {
+    sameBinding: () => false,
+    sameValue: (other) => sameReadPath(lowerer, node, other),
+    isUndefined: (identifier) =>
+      identifier.text === "undefined" &&
+      (lowerer.typeOf(identifier).flags & ts.TypeFlags.Undefined) !== 0,
+    neverReturns: (call) => (lowerer.typeOf(call).flags & ts.TypeFlags.Never) !== 0,
+    isPresentCall: (call) => {
+      const callee = withoutParenthesesTypeWrappers(call.expression);
+      if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "isArray") return false;
+      const receiver = withoutParenthesesTypeWrappers(callee.expression);
+      return (
+        ts.isIdentifier(receiver) &&
+        receiver.text === "Array" &&
+        lowerer.isStdlibGlobal(receiver, "Array")
+      );
+    },
+  });
+}
+
+/** Whether `narrowed` names a strict part of `declared`'s arms: the checker
+ * narrowed the read below the type stored for it (a guard on an indexed
+ * member then a method call on the same expression). */
+function strictNarrowingOf(lowerer: Lowerer, narrowed: IrType | null, declared: IrType): boolean {
+  if (narrowed === null || typeEquals(narrowed, declared)) return false;
+  const arms = (type: IrType): readonly IrType[] =>
+    type.kind === "union" ? (lowerer.unions.get(type.unionId)?.arms ?? [type]) : [type];
+  const declaredArms = arms(declared);
+  const narrowedArms = arms(narrowed);
+  return (
+    narrowedArms.length > 0 &&
+    narrowedArms.every((arm) => declaredArms.some((own) => typeEquals(own, arm)))
+  );
+}
+
+/** A numeric read of a tuple-typed binding at a rest position (or of a rest
+ * parameter): the checked-dynamic value can be absent, so it must not be
+ * validated into the checker's element type. */
+function dynTupleRestRead(lowerer: Lowerer, node: ts.ElementAccessExpression): boolean {
+  const key = node.argumentExpression;
+  if (!ts.isNumericLiteral(key)) return false;
+  let receiver = node.expression;
+  while (ts.isParenthesizedExpression(receiver)) receiver = receiver.expression;
+  if (!ts.isIdentifier(receiver)) return false;
+  const decl = lowerer.checker.getSymbolAtLocation(receiver)?.valueDeclaration;
+  if (decl === undefined || (!ts.isVariableDeclaration(decl) && !ts.isParameter(decl)))
+    return false;
+  if (ts.isParameter(decl) && decl.dotDotDotToken !== undefined) return true;
+  const rest = declaredTupleRestStart(lowerer, receiver);
+  return rest !== null && Number(key.text) >= rest;
+}
+
 export function maybeNarrow(lowerer: Lowerer, expr: IrExpr, node: ts.Node): IrExpr {
+  // A checked-dynamic tuple binding read at a rest slot answers whatever
+  // the array holds there (undefined when shorter than this position).
+  if (
+    expr.type.kind === "dyn" &&
+    ts.isElementAccessExpression(node) &&
+    dynTupleRestRead(lowerer, node)
+  )
+    return expr;
   if (
     (expr.type.kind === "union" || expr.type.kind === "dyn") &&
     isJsSourceFile(ts.getSourceFileOfNode(node)) &&
@@ -787,6 +900,12 @@ export function maybeNarrow(lowerer: Lowerer, expr: IrExpr, node: ts.Node): IrEx
     // A process.versions entry declared as a string can be absent here.
     if (isOptionalProcessVersionsRead(lowerer, node))
       return lowerer.coerceToExpected(expr, lowerer.withUndefinedArm(STRING));
+    // An fs.constants member is built from the target's libc macros, so a
+    // name this platform lacks reads as undefined although the
+    // declarations type every name as a number. The read keeps the
+    // undefined arm, as an os.constants member does.
+    if (isPlatformDependentFsConstantsRead(lowerer, node))
+      return lowerer.coerceToExpected(expr, lowerer.withUndefinedArm(F64));
     // A web stream member in JavaScript (a reader's closed promise, a read
     // result's value) keeps the checked-dynamic value its handle answered.
     if (ts.isPropertyAccessExpression(node) && isWebStreamMemberInJavaScript(lowerer, node))
@@ -984,6 +1103,23 @@ export function maybeNarrow(lowerer: Lowerer, expr: IrExpr, node: ts.Node): IrEx
       guessedOverloadValue(lowerer, node)
     )
       return expr;
+    // `record[key]!`: the checker asserts the read present and JavaScript's
+    // `!` performs no check, so the read keeps the direct value. The
+    // assertion's own consumer decides what it observes: a numeric use
+    // coerces it with ToNumber (a present number unboxes in place, a MISSING
+    // key answers NaN, exactly what `undefined + n` computes), while a
+    // value or string use sees the undefined itself (`String(x)` is
+    // "undefined", JSON.stringify answers undefined). lower-exprs.ts
+    // (assertedDictionaryRead) applies the use's conversion; a checked
+    // extraction here would throw its value TypeError for the missing key.
+    // The validated `T | undefined` read below is for reads whose absence
+    // the program observes.
+    if (
+      node.parent !== undefined &&
+      ts.isNonNullExpression(node.parent) &&
+      node.parent.expression === node
+    )
+      return expr;
     // A dynamic read names the member it validated, so a failing check
     // reports `$.projectId` (or `$[0]`) instead of the bare `$`. The path
     // spelling is a dot for a name and a decimal index for a position, so a
@@ -1117,8 +1253,29 @@ export function maybeNarrow(lowerer: Lowerer, expr: IrExpr, node: ts.Node): IrEx
       lowerer.armTag(expr.type.unionId, UNDEFINED_T) >= 0 &&
       declared &&
       !(declared.kind === "union" && lowerer.armTag(declared.unionId, UNDEFINED_T) >= 0)
-    )
-      return expr;
+    ) {
+      // A guard on the read (`Array.isArray(sandbox.ports)`, typeof, in,
+      // instanceof, a discriminant test) narrows the checker's type for the
+      // member to one of the index value's arms. Keep the missing-key
+      // undefined arm only when the checker narrowed nothing, and keep the
+      // stored union when a call or a write since the narrowing may have
+      // replaced the member (TypeScript keeps property narrowing across
+      // calls): re-tagging a stale read would trap on the value the call
+      // stored.
+      const checkerNarrowed = lowerer.mapTypeOf(lowerer.typeOf(node));
+      if (!strictNarrowingOf(lowerer, checkerNarrowed, declared)) return expr;
+      // A call or write since the guard may have replaced the member: the
+      // checker's narrowing is stale, so the read keeps the signed union
+      // (its consumers answer by the value the record holds now).
+      if (lowerer.narrowing.untrusted(node, checkerNarrowed!)) return expr;
+      // The declared index value cannot spell the arm a missing key stores:
+      // a negative guard (`typeof bag.x !== "number"`, `bag.x !== 3`)
+      // accepts undefined, so dropping the arm would make the read trust a
+      // value Node leaves absent. Keep it unless control flow proves the
+      // read present, which is what noUncheckedIndexedAccess's own type
+      // would say.
+      if (!memberReadPresentAtUse(lowerer, node)) return expr;
+    }
     // The same for a field holding a Date's toJSON() result, whose null
     // the declared string does not represent.
     if (
@@ -2193,12 +2350,157 @@ function assertedBindingUsesIdentity(lowerer: Lowerer, expr: ts.Expression): boo
   return bindingIdentityUse(decl, lowerer.checker);
 }
 
+/** The inner assertion of a double assertion (`value as unknown as T`), when
+ * its asserted type is `unknown` or `any`: the hop the checker used to
+ * relate two types it cannot. Null for every other operand. */
+function throughUnknownAssertion(
+  operand: ts.Expression,
+): ts.AsExpression | ts.TypeAssertion | null {
+  let e = operand;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isAsExpression(e) && !ts.isTypeAssertion(e)) return null;
+  return e;
+}
+
+/** Whether `expr` is the outer assertion of a double assertion whose inner
+ * hop asserts `unknown` or `any` (`value as unknown as T`). */
+function assertsThroughUnknown(
+  lowerer: Lowerer,
+  expr: ts.AsExpression | ts.TypeAssertion,
+): boolean {
+  const inner = throughUnknownAssertion(expr.expression);
+  if (inner === null) return false;
+  try {
+    const asserted = lowerer.checker.getTypeFromTypeNode(inner.type);
+    return (asserted.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether no value of static type `from` can have the layout `to`: the two
+ * are different layout families (an array is never a record or a class, and
+ * a record is never an array), or `from` is no layout at all. Record and
+ * class are left to the checker: an instance's fields can serve a record,
+ * and a class assertion is checked against the class at run time. */
+function layoutKindsCannotMatch(lowerer: Lowerer, from: IrType, to: IrType): boolean {
+  // A dynamic source is not judged: its value can be anything.
+  if (from.kind === "union" || from.kind === "dyn") return false;
+  // A tuple is a record with positional fields, and a tuple and an array of
+  // the matching elements convert on either side (arrTuple/tupleArr), so an
+  // assertion between them is representable rather than impossible.
+  const tuple = (type: IrType): boolean =>
+    type.kind === "record" && lowerer.shapes.get(type.shapeId)?.tuple === true;
+  if (tuple(from) || tuple(to)) return false;
+  const family = (t: IrType): "array" | "record" | "object" | "other" =>
+    t.kind === "array"
+      ? "array"
+      : t.kind === "record"
+        ? "record"
+        : t.kind === "object"
+          ? "object"
+          : "other";
+  const source = family(from);
+  const target = family(to);
+  if (source === target) return false;
+  if (target === "array") return true;
+  return source === "array" || source === "other";
+}
+
+/** `<file>:<line>:<column>` of `loc`, for a cast origin note. */
+function castWhere(lowerer: Lowerer, loc: SrcLoc): string {
+  const name = loc.file.split(/[\\/]/).pop() ?? loc.file;
+  const source = lowerer.program.getSourceFile(loc.file);
+  if (source === undefined) return name;
+  const at = ts.getLineAndCharacterOfPosition(source, loc.start);
+  return `${name}:${at.line + 1}:${at.character + 1}`;
+}
+
+/** SC6016: name a double assertion whose target layout the source's static
+ * type cannot have, before any branch of the lowering runs, so the warning
+ * covers the erased form (`arr as unknown as Row` is pure typing here) as
+ * well as the checked one. */
+export function noteDoubleAssertionWarning(
+  lowerer: Lowerer,
+  expr: ts.AsExpression | ts.TypeAssertion,
+): void {
+  const inner = throughUnknownAssertion(expr.expression);
+  if (inner === null) return;
+  let asserted: ts.Type;
+  let target: IrType | null;
+  try {
+    asserted = lowerer.checker.getTypeFromTypeNode(inner.type);
+    target = lowerer.mapAssertionTargetType(lowerer.checker.getTypeFromTypeNode(expr.type));
+  } catch {
+    return;
+  }
+  if ((asserted.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) === 0) return;
+  if (
+    target === null ||
+    (target.kind !== "array" && target.kind !== "record" && target.kind !== "object")
+  )
+    return;
+  let sourceNode = inner.expression;
+  while (ts.isParenthesizedExpression(sourceNode)) sourceNode = sourceNode.expression;
+  const sourceType = (() => {
+    try {
+      return lowerer.mapTypeOf(lowerer.typeOf(sourceNode));
+    } catch {
+      return null;
+    }
+  })();
+  // A `null` or `undefined` source is a placeholder: a layout slot refuses
+  // the cast by name (SC2018), and a slot that can hold it keeps it.
+  if (sourceType !== null && (isUnitType(sourceType) || sourceType.kind === "void")) return;
+  if (sourceType !== null && layoutKindsCannotMatch(lowerer, sourceType, target))
+    lowerer.noteCastThroughUnknown(
+      expr,
+      ts.getTextOfNode(expr),
+      ts.getTextOfNode(sourceNode),
+      lowerer.fmt(sourceType),
+      lowerer.fmt(target),
+    );
+}
+
+/** A double assertion's origin note (decl-origin.ts, the `cast` kind): the
+ * cast as written, where it is, and the expression it applies to, so a
+ * failing checked cast names all three (the message already names the
+ * value's actual kind and path). */
+function doubleAssertionNote(
+  lowerer: Lowerer,
+  expr: ts.AsExpression | ts.TypeAssertion,
+  target: IrType,
+): number | undefined {
+  if (target.kind !== "array" && target.kind !== "record" && target.kind !== "object")
+    return undefined;
+  const inner = throughUnknownAssertion(expr.expression);
+  if (inner === null) return undefined;
+  let asserted: ts.Type;
+  try {
+    asserted = lowerer.checker.getTypeFromTypeNode(inner.type);
+  } catch {
+    return undefined;
+  }
+  if ((asserted.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) === 0) return undefined;
+  let sourceNode = inner.expression;
+  while (ts.isParenthesizedExpression(sourceNode)) sourceNode = sourceNode.expression;
+  return lowerer.declOriginIndex(
+    [
+      "cast",
+      ts.getTextOfNode(expr),
+      castWhere(lowerer, locOf(expr)),
+      ts.getTextOfNode(sourceNode),
+    ].join(ORIGIN_SEPARATOR),
+  );
+}
+
 /** `e as T` and the old-style assertion `<T>e` — one node shape (both
  * carry `.type` and `.expression`), one lowering. */
 export function lowerAsExpression(
   lowerer: Lowerer,
   expr: ts.AsExpression | ts.TypeAssertion,
 ): IrExpr {
+  noteDoubleAssertionWarning(lowerer, expr);
   // `[] as const` — tsgo panics computing the expression's `readonly []`
   // type (the facade's fence answers `any`), but the syntax pins the
   // value exactly: the empty tuple, ridden as the unit-element array
@@ -2272,6 +2574,18 @@ export function lowerAsExpression(
   } finally {
     if (assertedOperand) lowerer.coercions.assertedOperand--;
   }
+  // `null as unknown as Model`: a placeholder the program assigns before its
+  // first read. Node erases both assertions, and so does the lowering: the
+  // unit flows on to its slot, where a slot that holds it (`Model | null`,
+  // an unused value) keeps it, and a class, record or array slot refuses
+  // the cast by name (coerceToExpected, SC2018) rather than trap where
+  // Node runs on.
+  if (isUnitType(inner.type) && assertsThroughUnknown(lowerer, expr)) {
+    lowerer.unitPlaceholders.set(inner, expr);
+    const target = lowerer.mapAssertionTargetType(lowerer.checker.getTypeFromTypeNode(expr.type));
+    if (target?.kind === "object" || target?.kind === "record" || target?.kind === "array")
+      return inner;
+  }
   const use = runtimeOptionalUseOf(expr);
   if (inner.type.kind === "union" && runtimeOptionalAssertionErases(lowerer, expr, inner, use))
     return inner;
@@ -2343,21 +2657,12 @@ export function lowerAsExpression(
       // undefined arm stays undefined, as in Node.
       if (classInstanceOrAbsent(lowerer, inner.type) && lowerer.classImplementedProtocol(targetTs0))
         return lowerer.coerceInto(expr, inner, DYN);
-      const sourceShape =
-        inner.type.kind === "record" ? lowerer.shapes.get(inner.type.shapeId) : undefined;
-      if (
-        hasClassPayload(lowerer, inner.type) ||
-        (sourceShape && shapeHasAccessorSlots(sourceShape))
-      ) {
-        lowerer.unsupported(
-          "SC1090",
-          expr,
-          "opaque structural views of classes or accessor records (name the property's concrete type to retain native accessor dispatch)",
-        );
-      }
       const boxed = lowerer.coerceInto(expr, inner, DYN);
       // Only references box live; a scalar or unit source (`value as
-      // unknown as View`) is an ordinary snapshot.
+      // unknown as View`) is an ordinary snapshot. A class instance boxes
+      // live too: the view denotes the instance, so its fields, accessors
+      // and methods answer through the class, and an assignment through the
+      // view runs the setter.
       const seen = new Set<string>();
       const live = (type: IrType): boolean => {
         if (
@@ -2645,7 +2950,7 @@ export function lowerAsExpression(
         `(${lowerer.dynCheckBlocker(target) ?? "this target"} is outside the checked conversion's domain)`,
     );
   }
-  return checkedDynCast(lowerer, expr, inner, target);
+  return checkedDynCast(lowerer, expr, inner, target, doubleAssertionNote(lowerer, expr, target));
 }
 
 /** `value as undefined` over a dynamic value: the checked conversion into
@@ -2708,11 +3013,25 @@ function checkedUndefinedCast(
  * a value another holder may still reference keeps one identity with it
  * (adoptingCast); only a source nothing else can hold (freshDynSource)
  * converts outright, which keeps the fused `JSON.parse(text) as T`. */
+/** The value a cast from a dynamic value produces: the checked conversion,
+ * adopting a source another holder can still reach (checkedDynCast). The
+ * lenient binding's fit probe stores this value, so its reads see the
+ * source's live state rather than a snapshot. */
+export function dynCastValue(
+  lowerer: Lowerer,
+  expr: ts.AsExpression | ts.TypeAssertion,
+  inner: IrExpr,
+  target: IrType,
+): IrExpr {
+  return checkedDynCast(lowerer, expr, inner, target);
+}
+
 function checkedDynCast(
   lowerer: Lowerer,
   expr: ts.AsExpression | ts.TypeAssertion,
   inner: IrExpr,
   target: IrType,
+  originId?: number,
 ): IrExpr {
   if (
     holdsReference(lowerer, target) &&
@@ -2727,9 +3046,15 @@ function checkedDynCast(
     // form instead, and every key of the assertion rides the source's own
     // keyed reads and writes.
     if (overflowMapRecord(lowerer, target)) return inner;
-    return adoptingCast(lowerer, inner, target, locOf(expr), "dyn.adoptShared");
+    return adoptingCast(lowerer, inner, target, locOf(expr), "dyn.adoptShared", originId);
   }
-  return { kind: "dynCheck", value: inner, type: target, loc: locOf(expr) };
+  return {
+    kind: "dynCheck",
+    value: inner,
+    type: target,
+    loc: locOf(expr),
+    ...(originId === undefined ? {} : { origin: originId }),
+  };
 }
 
 /** The checked conversion of a dynamic value where a typed slot takes it
@@ -2862,7 +3187,7 @@ function resultOnlyRead(lowerer: Lowerer, expr: ts.AsExpression | ts.TypeAsserti
  * runtime delivers once and the program reads at this site only (`workerData`
  * read nowhere else; the parameter of the program's one `"message"`
  * listener, read nowhere else in it). Anything else is adopted. */
-function freshDynSource(
+export function freshDynSource(
   lowerer: Lowerer,
   expr: ts.AsExpression | ts.TypeAssertion,
   inner: IrExpr,

@@ -79,6 +79,17 @@ export const BYTES_ELEMENT_NAME: Record<IrBytesElem, string> = {
 
 export type IrType =
   | { kind: "f64" }
+  /** Native signed 64-bit two's-complement integer. A scalar, never
+   * refcounted, lowered to LLVM `i64`. TypeScript never emits it: it exists
+   * so a frontend for a language with fixed-width integers (Go's int64/int,
+   * Python's typed int boundaries) can target the IR without routing every
+   * value through a double. Wrapping arithmetic, exact division/remainder
+   * semantics, poison-free shifts and saturating float conversions are the
+   * backend's, not the producer's. */
+  | { kind: "i64" }
+  /** Native unsigned 64-bit integer. Same representation and rules as
+   * `i64`, with unsigned comparisons, division, shifts and conversions. */
+  | { kind: "u64" }
   /** An ECMAScript bigint primitive. Runtime values are immutable,
    * arbitrary-precision signed integers (ScrBigInt) whose numeric value,
    * not pointer identity, defines equality. The heap representation is an
@@ -514,6 +525,8 @@ export const POINTER_KINDS = irKindSet(POINTER_KIND_LIST);
  * until its one retain/release family is named here. */
 export const RUNTIME_RC_STEMS: Record<IrType["kind"], string> = {
   f64: "",
+  i64: "",
+  u64: "",
   bigint: "scr_bigint",
   date: "scr_date",
   string: "scr_str",
@@ -636,7 +649,18 @@ export const REF_TRUTHY_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 export const F64: IrType = { kind: "f64" };
+export const I64: IrType = { kind: "i64" };
+export const U64: IrType = { kind: "u64" };
 export const BIGINT_T: IrType = { kind: "bigint" };
+
+/** True for the native fixed-width integer kinds a non-TypeScript frontend
+ * produces. Every TypeScript-driven pass (f64 speculation, int32 slots,
+ * dynamic conversion, JSON, console formatting) must treat these as
+ * foreign scalars and leave them alone. */
+export function isNativeIntType(t: IrType): t is { kind: "i64" | "u64" } {
+  return t.kind === "i64" || t.kind === "u64";
+}
+
 export const DATE_T: IrType = { kind: "date" };
 export const BYTES_U8: IrType = { kind: "bytes", elem: "u8" };
 export const STRING: IrType = { kind: "string" };
@@ -704,6 +728,8 @@ export function isSupportedArrayElem(t: IrType): boolean {
     // temporary vector. User-facing unknown[] still maps to a dyn array.
     case "dyn":
     case "f64":
+    case "i64":
+    case "u64":
     case "bigint":
     case "bool":
     case "string":
@@ -777,7 +803,24 @@ export function isIdentityCollectionKey(t: IrType): boolean {
     // (scr_bytes_retain/release_v, no trace).
     t.kind === "map" ||
     t.kind === "set" ||
-    t.kind === "bytes"
+    t.kind === "bytes" ||
+    // A spawned child handle is one object for its whole life (a Set of
+    // live children, a Map keyed by child): pointer identity is JS
+    // identity, and the runtime's scr_child_retain/release_v adapters
+    // serve the ref slot. The child drops its listener closures at its
+    // terminal event, so a held child cannot cycle through the
+    // collection for longer than the child lives (the same stance as a
+    // Map value).
+    t.kind === "child" ||
+    // The net Socket and http ClientRequest handles are one object each
+    // for their whole life (a pool's Set of sockets/requests): pointer
+    // identity is JS identity, and scr_net_sock_retain/release_v and
+    // scr_http_client_retain/release_v serve the ref slot. Each handle
+    // drops its listener closures at its terminal event (Socket close,
+    // ClientRequest settle), so a held handle cannot cycle through the
+    // collection past that event — the child stance.
+    t.kind === "netSocket" ||
+    t.kind === "httpClientReq"
   );
 }
 
@@ -987,10 +1030,36 @@ export function maybePromiseUnionArmsOk(arms: IrType[]): boolean {
  * Nested records/unions are represented by their (already interned, already
  * canonical) shapeId/unionId, so keys stay finite and comparable. Lives in
  * the IR (not the frontend) because both ends need it. */
+/** Value kinds a record view's source may hold without the pair being
+ * refused: a value of any other kind can reference an arbitrary object (a
+ * function, a class instance, an untyped value, a promise or a handle), so
+ * the record that holds it counts as holding every record type
+ * (backend/llvm/record-views.ts, the frontend's view eligibility in
+ * frontend/lowering/width-copies.ts). */
+export const RECORD_VIEW_LEAF_KINDS: ReadonlySet<IrType["kind"]> = new Set<IrType["kind"]>([
+  "f64",
+  "bool",
+  "string",
+  "bigint",
+  "date",
+  "regex",
+  "bytes",
+  "symbol",
+  "url",
+  "searchParams",
+  "stats",
+  "bigintStats",
+  "undefinedT",
+  "nullT",
+  "void",
+]);
+
 export function typeKey(t: IrType): string {
   if (HANDLE_KINDS.has(t.kind)) return t.kind;
   switch (t.kind) {
     case "f64":
+    case "i64":
+    case "u64":
     case "bigint":
     case "date":
     case "string":
@@ -1222,8 +1291,23 @@ export interface IrModule {
   unions?: IrUnionDef[];
   /** Name of the synthetic function holding top-level statements. */
   entry: string;
-  /** Executable roots run in isolated native worker contexts. */
+  /** The program links the worker-mode runtime units: it uses `Worker` or
+   * another thread API, or the web `MessageChannel`/`MessagePort` pair the
+   * worker unit serves. Selecting the units does not by itself mean compiled
+   * code runs on more than one thread (`workerThreads`). */
   workers?: boolean;
+  /** Compiled code can run on more than one thread: the program constructs a
+   * `Worker`, is a worker entry, or can obtain `worker_threads` at run time
+   * (`process.getBuiltinModule`). The emitter then puts the program's own
+   * mutable storage — module globals, closure globals, class objects, IC
+   * sites, the FFI callback table — in thread-local storage. A program that
+   * only uses `MessageChannel`, `MessagePort`, `BroadcastChannel` or the
+   * other port APIs links the worker runtime units (`workers`) but never runs
+   * compiled code on another thread, so it keeps ordinary storage.
+   *
+   * Absent on IR from before the fact existed, and then `workers === true`
+   * is the answer: those programs were compiled thread-local. */
+  workerThreads?: boolean;
   /** The program has declaration-typed boundary casts (decl-projection.ts):
    * closures boxed for package code return records and arrays as live
    * capsules, so a value that comes back keeps its identity. */
@@ -1292,6 +1376,9 @@ export interface IrModule {
    * their dyn.keySet/keySetComputed calls ignore an assignment that strict
    * mode refuses with a TypeError. */
   sloppyDynWrites?: string[];
+  /** Array element writes in sloppy-mode code (loc keys): a write to a
+   * frozen array is ignored there, where strict code throws. */
+  sloppyArrayWrites?: string[];
   /** The program freezes, seals or prevents extensions of untyped values
    * (frontend frozen-records.ts noteUntypedIntegrity). Class hierarchies
    * that can be held there carry an integrity word, which the runtime sets
@@ -1779,7 +1866,11 @@ export interface IrClassDef {
   /** Stable symbol identities for public instance layout fields: the
    * module global holding the key, or the name of the well-known symbol
    * (`toStringTag` for `Symbol.toStringTag`). */
-  symbolFields?: ({ field: string } & ({ globalId: string } | { wellKnown: string }))[];
+  symbolFields?: ({ field: string } & (
+    | { globalId: string }
+    | { wellKnown: string }
+    | { registry: string }
+  ))[];
   /** RUNTIME-PROVIDED class (the builtin Error hierarchy): the struct, RC
    * helpers, and vtable live in the runtime (ScrError / scr_error_*), so
    * backends emit no definitions for it — only the preorder-interval
@@ -2703,7 +2794,17 @@ export type IrStmt =
    * `try` block of a `try`/`catch` of the same function, in the source: the
    * program has its own handler for the statement, so the build names the
    * site (SC6012) and the run reports it only when asked to. */
-  | { kind: "runtimeFence"; code: string; message: string; guarded?: true; loc: SrcLoc }
+  | {
+      kind: "runtimeFence";
+      code: string;
+      message: string;
+      guarded?: true;
+      /** A parameter boundary the compiler guards Node's way: throws a
+       * TypeError (a value outside the declared parameter type) rather
+       * than the generic Error a deferred compiler fence throws. */
+      errorClass?: "type";
+      loc: SrcLoc;
+    }
   /** Rethrow of a catch binding (`throw e` where e is the binding):
    * re-raises the SAVED exception exactly — kind and payload preserved,
    * payload retained (the binding stays live until its scope exits).
@@ -2828,6 +2929,10 @@ export const MAY_THROW_ARR_METHODS: ReadonlySet<IrArrIntrinsicMethod> = new Set(
   "withUndefined",
   "sortValues",
   "sortDense",
+  // A join past the maximum string length throws Node's RangeError, and an
+  // element's ToString can throw; callers of a helper that joins must keep
+  // their exception check.
+  "join",
 ]);
 
 /** Element types whose comparator sort can run in the runtime over raw
@@ -3757,6 +3862,17 @@ export type IrExpr =
       mode: "next" | "return" | "throw" | "step" | "value" | "close" | "delegate";
       gen: IrExpr;
       arg: IrExpr | null;
+      /** The answer as a checked value: the record `rawResult.record` (the
+       * record this resume builds) converted to dyn — except that a
+       * suspension the body reached through `yield*` over a checked iterator
+       * answers the DELEGATE's own IteratorResult object, the object the
+       * delegation loop parked for this resume. 15.5.5 hands that object
+       * through unchanged, so an untyped consumer sees the same object, its
+       * extra properties and all; a typed consumer keeps the record, since
+       * its result type IS the record. Valid only for the record-answering
+       * modes (next, return, throw) of a sync generator, with `type` DYN and
+       * `rawResult.record` the record `type` would otherwise be. */
+      rawResult?: { record: IrType };
       type: IrType;
       loc: SrcLoc;
     }
@@ -3768,7 +3884,10 @@ export type IrExpr =
    * adopts its settlement through a then job: one microtask turn before
    * the await proper. Any enclosing finally runs first, and a rejection
    * leaves the function without reaching its catch handlers. */
-  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; loc: SrcLoc }
+  /** `unobserved` marks an internal await (the module-namespace mapper):
+   * it extracts the settlement without marking the promise handled, so the
+   * program still sees an unhandled rejection it never awaited. */
+  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; unobserved?: true; loc: SrcLoc }
   /** Await of a promise-or-absent union (`Promise<T> | undefined`, the
    * mapped `Promise<T> | void`): `value` is a union whose arm `promiseTag`
    * is a promise and whose other arms are all units. The promise arm awaits
@@ -4192,8 +4311,10 @@ export type IrExpr =
    * a nullish value — the property form "Cannot destructure property
    * 'FIRSTPROP' of 'SPELLING' …" when `firstProp` is set (V8 names the
    * pattern's first property) — and yields the value unchanged otherwise.
-   * `spelling` is the RHS's compile-time source spelling. Value and type
-   * are dyn; the helper throws a catchable error. */
+   * `spelling` is the RHS's compile-time source spelling. `firstProp` is
+   * message text, so a quoted key's embedded NUL bytes belong to it and
+   * the backend passes it length-prefixed, never as a C string. Value and
+   * type are dyn; the helper throws a catchable error. */
   | {
       kind: "dynDestrCheck";
       value: IrExpr;
@@ -4282,6 +4403,23 @@ export type IrExpr =
       unionId: string;
       tags: number[];
       value: IrExpr;
+      type: IrType;
+      loc: SrcLoc;
+    }
+  /** Array conversion of `value` (an array of the record type at arm `tag`
+   * of union `unionId`) into an array of that union (`type`). Where the
+   * union's values are the arm pointers themselves (a shape, class or
+   * single-pointer union with no cycle-carrying arm) the result is the very
+   * same array, its elements already the union's values: array identity and
+   * element identity both hold, as the erased cast does in Node.js. Every
+   * other case calls `fallback` (a lifted `%arr.width` helper) and copies.
+   * Owned (+1). Never throws where it shares the array. */
+  | {
+      kind: "arrayRetype";
+      unionId: string;
+      tag: number;
+      value: IrExpr;
+      fallback: string;
       type: IrType;
       loc: SrcLoc;
     }
@@ -4463,7 +4601,9 @@ export type IrExpr =
         | "console.error"
         /* console.trace: the stderr line "Trace[: args]" and then the
          * captured frames, through the same ScrLogArg protocol as
-         * console.error. Never throws; a write failure is discarded. */
+         * console.error. Formatting the frames refuses a program's own
+         * Error.prepareStackTrace by name (the named Error SC2020 leaves
+         * pending); a write failure is discarded. */
         | "console.trace"
         | "promise.race"
         | "promise.all"
@@ -4684,6 +4824,12 @@ export type IrExpr =
        * in its path (`$.projectId`), where a standalone check names only
        * the root (`$`). */
       pathKey?: string;
+      /** A string target whose value a guarding `dynTest` string already
+       * proved holds a string (the string arm of a dyn receiver's method
+       * call): the conversion reads the string out of the value without
+       * the check, which cannot fail. `value` is a read of a local nothing
+       * rebinds between the test and the conversion. */
+      kindProven?: true;
       type: IrType;
       loc: SrcLoc;
     };
@@ -4927,6 +5073,10 @@ function isJsonSafeAt(
       return runtimeScalars;
     case "caught":
     case "jsval":
+    // Native 64-bit integers have no JSON text form of their own; the
+    // format refuses them rather than silently rounding to a double.
+    case "i64":
+    case "u64":
     case "promise":
     case "generator":
     case "moduleNs":
@@ -4991,6 +5141,7 @@ function isJsonSafeAt(
 export const DYN_HANDLE_KINDS: ReadonlyMap<string, { tag: string; cls: string }> = new Map([
   ["child", { tag: "SCR_DYNH_CHILD", cls: "ChildProcess" }],
   ["fileHandle", { tag: "SCR_DYNH_FILE_HANDLE", cls: "FileHandle" }],
+  ["utf8Stream", { tag: "SCR_DYNH_UTF8_STREAM", cls: "Utf8Stream" }],
   ["httpReq", { tag: "SCR_DYNH_HTTP_REQ", cls: "IncomingMessage" }],
   ["httpRes", { tag: "SCR_DYNH_HTTP_RES", cls: "ServerResponse" }],
   ["netSocket", { tag: "SCR_DYNH_NET_SOCKET", cls: "Socket" }],
@@ -5126,6 +5277,8 @@ export function classDynViewSupported(
   return fields.every(
     (field) =>
       !isClassOwnEnumerableFieldName(field.name) ||
+      // A jsval slot (ir/jsval-fields.ts) boxes and takes any dynamic value.
+      field.type.kind === "jsval" ||
       (canConvertToDyn(field.type, getRecord, getUnion) && checkable(field.type)),
   );
 }
@@ -5250,11 +5403,15 @@ function canBoxDynCompositeAt(
     case "date":
       return true;
     case "generator":
-      // A generator boxes by identity wherever the walker meets it, exactly
-      // as at the top level: a method whose result is a union with a
-      // generator arm (a promise settled with one, a record field holding
-      // one) still has a checked-dynamic form.
-      return true;
+      // An ASYNC generator boxes by identity wherever the walker meets it,
+      // exactly as at the top level: a method whose result is a union with
+      // one (a promise settled with it, a record field holding it) still has
+      // a checked-dynamic form. A SYNCHRONOUS generator does not: the value
+      // a program reads back is not the iterator (a native read answers
+      // undefined for its typeof, DIFFERENT for its identity, and an empty
+      // iteration), so it keeps the conversion fence instead of boxing into
+      // an answer that differs from Node's.
+      return t.async === true;
     case "func":
       return canBoxFuncIntoDyn(t, getRecord, getUnion, visiting);
     case "promise":

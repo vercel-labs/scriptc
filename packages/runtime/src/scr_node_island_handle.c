@@ -42,14 +42,13 @@
 #include "scr_node_bridge.h"
 #include "scr_node_island.h"
 
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32) && !defined(__wasi__)
+#if !defined(__wasi__)
 
 typedef struct ScrNodeRef {
   /* Native worker threads hold island values too (K4), so the ref count
@@ -92,7 +91,7 @@ static bool ni_stopped = false;
 static inline bool nh_stopped(void) { return ni_stopped; }
 #endif
 /* Worker threads reach the same island values, so the table is shared. */
-static pthread_mutex_t nh_refs_lock = PTHREAD_MUTEX_INITIALIZER;
+static ScrNiLock nh_refs_lock = SCR_NI_LOCK_INITIALIZER;
 
 /* Whether a thread other than the island's has used the island (K4).
  * Until then the island's thread is the only one that touches the refs,
@@ -112,14 +111,14 @@ static inline bool nh_shared(void) {
 }
 
 /* Takes `m` when the tables are shared; answers whether it did. */
-static inline bool nh_lock(pthread_mutex_t *m) {
+static inline bool nh_lock(ScrNiLock *m) {
   if (!nh_shared()) return false;
-  pthread_mutex_lock(m);
+  scr_ni_lock_enter(m);
   return true;
 }
 
-static inline void nh_unlock(pthread_mutex_t *m, bool held) {
-  if (held) pthread_mutex_unlock(m);
+static inline void nh_unlock(ScrNiLock *m, bool held) {
+  if (held) scr_ni_lock_leave(m);
 }
 
 static inline void nh_rc_inc(struct ScrNodeRef *ref) {
@@ -236,7 +235,7 @@ typedef struct {
  * nh_pins_lock once the tables are shared (nh_lock). */
 static NhPin *nh_pins = NULL;
 static size_t nh_npins = 0, nh_pins_cap = 0;
-static pthread_mutex_t nh_pins_lock = PTHREAD_MUTEX_INITIALIZER;
+static ScrNiLock nh_pins_lock = SCR_NI_LOCK_INITIALIZER;
 /* The count of its own pins at which this thread sweeps them next. */
 static SCR_TL size_t nh_sweep_at = 64;
 /* Pins from here on were made since the island thread's last entry
@@ -747,7 +746,7 @@ static void nh_young_flush(void) {
 
 /* ── runtime bytes V8 freed (any thread) ─────────────────────────────── */
 
-static pthread_mutex_t nh_freed_lock = PTHREAD_MUTEX_INITIALIZER;
+static ScrNiLock nh_freed_lock = SCR_NI_LOCK_INITIALIZER;
 static void **nh_freed = NULL;
 static size_t nh_nfreed = 0, nh_freed_cap = 0;
 /* How many are queued, for the island thread's test at every entry, which
@@ -755,7 +754,7 @@ static size_t nh_nfreed = 0, nh_freed_cap = 0;
 static atomic_size_t nh_freed_len;
 
 void scr_ni_bytes_free(void *owner) {
-  pthread_mutex_lock(&nh_freed_lock);
+  scr_ni_lock_enter(&nh_freed_lock);
   if (nh_nfreed == nh_freed_cap) {
     size_t cap = nh_freed_cap ? nh_freed_cap * 2 : 16;
     void **grown = realloc(nh_freed, cap * sizeof *grown);
@@ -765,16 +764,16 @@ void scr_ni_bytes_free(void *owner) {
   }
   nh_freed[nh_nfreed++] = owner;
   atomic_fetch_add_explicit(&nh_freed_len, 1, memory_order_release);
-  pthread_mutex_unlock(&nh_freed_lock);
+  scr_ni_lock_leave(&nh_freed_lock);
 }
 
 /* On the island's thread: the storages are its objects. */
 static void nh_drain_freed(void) {
   for (;;) {
-    pthread_mutex_lock(&nh_freed_lock);
+    scr_ni_lock_enter(&nh_freed_lock);
     void *owner = nh_nfreed > 0 ? nh_freed[--nh_nfreed] : NULL;
     if (owner != NULL) atomic_fetch_sub_explicit(&nh_freed_len, 1, memory_order_relaxed);
-    pthread_mutex_unlock(&nh_freed_lock);
+    scr_ni_lock_leave(&nh_freed_lock);
     if (owner == NULL) return;
     /* The store is gone: its reference no longer counts as V8's. */
     bool held = nh_lock(&nh_pins_lock);
@@ -867,7 +866,7 @@ static bool nh_can_drop(uint32_t id) {
  * so a drop a worker thread releases is queued for that thread instead of
  * being posted: a release may run under the pin lock, and posting from
  * there would wait on a thread that may want the lock. */
-static pthread_mutex_t nh_dropq_lock = PTHREAD_MUTEX_INITIALIZER;
+static ScrNiLock nh_dropq_lock = SCR_NI_LOCK_INITIALIZER;
 static uint32_t *nh_dropq = NULL;
 static size_t nh_ndropq = 0, nh_dropq_cap = 0;
 static atomic_size_t nh_dropq_len;
@@ -875,10 +874,10 @@ static atomic_size_t nh_dropq_len;
 static void nh_drop_drain(void) {
   if (atomic_load_explicit(&nh_dropq_len, memory_order_acquire) == 0) return;
   for (;;) {
-    pthread_mutex_lock(&nh_dropq_lock);
+    scr_ni_lock_enter(&nh_dropq_lock);
     uint32_t id = nh_ndropq > 0 ? nh_dropq[--nh_ndropq] : 0;
     if (id != 0) atomic_fetch_sub_explicit(&nh_dropq_len, 1, memory_order_relaxed);
-    pthread_mutex_unlock(&nh_dropq_lock);
+    scr_ni_lock_leave(&nh_dropq_lock);
     if (id == 0) return;
     bool held = nh_lock(&nh_refs_lock);
     bool can = nh_can_drop(id);
@@ -911,7 +910,7 @@ static void nh_drop(uint32_t id) {
     }
     return;
   }
-  pthread_mutex_lock(&nh_dropq_lock);
+  scr_ni_lock_enter(&nh_dropq_lock);
   if (nh_ndropq == nh_dropq_cap) {
     size_t cap = nh_dropq_cap ? nh_dropq_cap * 2 : 16;
     uint32_t *grown = realloc(nh_dropq, cap * sizeof *grown);
@@ -921,7 +920,7 @@ static void nh_drop(uint32_t id) {
   }
   nh_dropq[nh_ndropq++] = id;
   atomic_fetch_add_explicit(&nh_dropq_len, 1, memory_order_release);
-  pthread_mutex_unlock(&nh_dropq_lock);
+  scr_ni_lock_leave(&nh_dropq_lock);
 }
 
 static void nh_lazy_free(ScrNodeRef *ref) {
@@ -1743,6 +1742,11 @@ static void nh_throw_value(const ScrNodeValue *v) {
   if (d == NULL) return; /* a conversion error is pending */
   scr_dyn_throw(d);
 }
+
+/* The conversion for a throw that starts outside this file (a signal
+ * listener of process.emit): the same one every other thrown island value
+ * takes, so the native catch sees the same shape. */
+void scr_ni_throw_value_in(const ScrNodeValue *v) { nh_throw_value(v); }
 
 /* V8's reaction job for a promise native code reacted to (a mirror, or the
  * promise of an awaited island value). This job is the turn the native
@@ -2646,7 +2650,27 @@ ScrStr *scr_ni_typeof(ScrDyn *value) {
   return scr_str_new(s, strlen(s));
 }
 
+static ScrDyn *nh_helper(ScrDyn **slot, const char *path, size_t len);
+/* The host's instanceOfVia, loaded once per thread. */
+static SCR_TL ScrDyn *nh_instance_of_via_fn = NULL;
+
 int scr_ni_instanceof(ScrDyn *value, ScrDyn *ctor) {
+  /* A native object whose chain reaches an island object (Object.create of
+   * an island prototype): it crosses into Node as its export, whose chain
+   * is not that one, so Node answers for the island link instead
+   * (scr_node_island_host.cjs instanceOfVia), with the native object as the
+   * argument of a custom Symbol.hasInstance. */
+  const ScrDyn *link = scr_dyn_island_prototype_of(value);
+  if (link != NULL) {
+    ScrDyn *fn = nh_helper(&nh_instance_of_via_fn, "scriptc:instanceOfVia", 21);
+    if (fn == NULL) return -1;
+    ScrDyn *args[3] = {(ScrDyn *)link, ctor, value};
+    ScrDyn *answer = scr_ni_call(fn, scr_dyn_undefined(), args, 3);
+    if (answer == NULL) return -1;
+    int is = answer->kind == SCR_DYN_BOOL && answer->v.b ? 1 : 0;
+    scr_dyn_release(answer);
+    return is;
+  }
   /* A stub class before Node starts: no island object exists yet, and a
    * native value crossing into Node is never an instance of an ordinary
    * island class (the snapshot says whether the class is one). */
@@ -2728,16 +2752,11 @@ static int nh_error_has(const ScrDyn *view, const char *key, size_t len) {
   return found == 1 ? 1 : 0;
 }
 
-ScrDyn *scr_ni_own_keys(ScrDyn *obj, int mode) {
-  uint32_t id;
-  if (!nh_receiver(obj, &id, "Object.keys")) return NULL;
-  nh_enter();
-  ScrNodeValue out;
-  NhCall c = {.op = NH_KEYS, .h = id, .mode = mode, .out = &out};
-  nh_run(&c);
-  ScrDyn *array = nh_outcome(&c);
-  if (array == NULL) return NULL;
-  /* A fresh V8 array of keys: read its elements, then let it go. */
+/* The elements of a fresh V8 array of property keys as a native array
+ * (+1), the island array released; NULL with the exception pending. An
+ * answer that crossed as a native array already is the array itself. */
+static ScrDyn *nh_key_array(ScrDyn *array) {
+  if (array->kind == SCR_DYN_ARR) return array;
   ScrDyn *keys = scr_dyn_new_arr();
   ScrDyn *length = scr_ni_get_str(array, "length", 6);
   double n = length != NULL && length->kind == SCR_DYN_NUM ? length->v.num : 0;
@@ -2755,6 +2774,169 @@ ScrDyn *scr_ni_own_keys(ScrDyn *obj, int mode) {
   }
   scr_dyn_release(array);
   return keys;
+}
+
+ScrDyn *scr_ni_own_keys(ScrDyn *obj, int mode) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "Object.keys")) return NULL;
+  nh_enter();
+  ScrNodeValue out;
+  NhCall c = {.op = NH_KEYS, .h = id, .mode = mode, .out = &out};
+  nh_run(&c);
+  ScrDyn *array = nh_outcome(&c);
+  if (array == NULL) return NULL;
+  /* A fresh V8 array of keys: read its elements, then let it go. */
+  return nh_key_array(array);
+}
+
+/* The host's Object.getOwnPropertyNames and its packed
+ * Object.getOwnPropertyDescriptor (scr_node_island_host.cjs), loaded once
+ * per thread like the probes above. */
+static SCR_TL ScrDyn *nh_own_names_fn = NULL;
+static SCR_TL ScrDyn *nh_own_descriptor_fn = NULL;
+static SCR_TL ScrDyn *nh_get_with_fn = NULL;
+static SCR_TL ScrDyn *nh_inherited_set_fn = NULL;
+static SCR_TL ScrDyn *nh_for_in_keys_fn = NULL;
+static SCR_TL ScrDyn *nh_constructor_name_fn = NULL;
+
+static ScrDyn *nh_helper(ScrDyn **slot, const char *path, size_t len) {
+  if (*slot == NULL) {
+    ScrStr *name = scr_str_new(path, len);
+    *slot = nh_load(name, 0);
+    scr_str_release(name);
+  }
+  return *slot;
+}
+
+/* Object.getOwnPropertyNames of an island object, answered by Node: its own
+ * string keys, enumerable or not, as a native array (+1); NULL with the
+ * exception pending (a Proxy's ownKeys trap threw). */
+ScrDyn *scr_ni_own_names(ScrDyn *obj) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "Object.getOwnPropertyNames")) return NULL;
+  ScrDyn *fn = nh_helper(&nh_own_names_fn, "scriptc:ownNames", 16);
+  if (fn == NULL) return NULL;
+  ScrDyn *args[1] = {obj};
+  ScrDyn *array = scr_ni_call(fn, scr_dyn_undefined(), args, 1);
+  if (array == NULL) return NULL;
+  return nh_key_array(array);
+}
+
+/* Reflect.get(obj, key, receiver), answered by Node: a member the native
+ * object `receiver` inherits from the island object `obj`. The receiver
+ * crosses as itself (an exported native object), so an inherited getter
+ * runs with it as `this` and anything the getter writes lands on it, never
+ * on the shared prototype. +1; NULL with the exception pending. */
+ScrDyn *scr_ni_get_with(ScrDyn *obj, ScrDyn *key, ScrDyn *receiver) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "a property read")) return NULL;
+  ScrDyn *fn = nh_helper(&nh_get_with_fn, "scriptc:getWith", 15);
+  if (fn == NULL) return NULL;
+  ScrDyn *args[3] = {obj, key, receiver};
+  return scr_ni_call(fn, scr_dyn_undefined(), args, 3);
+}
+
+/* The inherited half of [[Set]] for a native object `receiver` whose
+ * prototype chain reaches the island object `obj`, answered by Node
+ * (scr_node_island_host.cjs inheritedSet): 0 when the chain has no property
+ * `key` or a writable data one (the receiver defines its own), 1 when an
+ * inherited setter ran with the receiver as `this`, 2 for a non-writable
+ * data property, 3 for an accessor without a setter, 4 for a link the runtime
+ * refuses (a Proxy, Object.prototype's __proto__ setter); -1 with the
+ * exception pending (the setter threw). */
+int scr_ni_inherited_set(ScrDyn *obj, ScrDyn *key, ScrDyn *value, ScrDyn *receiver) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "a property assignment")) return -1;
+  ScrDyn *fn = nh_helper(&nh_inherited_set_fn, "scriptc:inheritedSet", 20);
+  if (fn == NULL) return -1;
+  ScrDyn *args[4] = {obj, key, value, receiver};
+  ScrDyn *answer = scr_ni_call(fn, scr_dyn_undefined(), args, 4);
+  if (answer == NULL) return -1;
+  int code = answer->kind == SCR_DYN_NUM ? (int)answer->v.num : 4;
+  scr_dyn_release(answer);
+  return code;
+}
+
+/* for-in's keys of an island object on a native object's prototype chain,
+ * answered by Node (its own and inherited enumerable string keys, in V8's
+ * order) as a native array (+1); NULL with the exception pending. */
+ScrDyn *scr_ni_for_in_keys(ScrDyn *obj) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "for-in")) return NULL;
+  ScrDyn *fn = nh_helper(&nh_for_in_keys_fn, "scriptc:forInKeys", 17);
+  if (fn == NULL) return NULL;
+  ScrDyn *args[1] = {obj};
+  ScrDyn *array = scr_ni_call(fn, scr_dyn_undefined(), args, 1);
+  if (array == NULL) return NULL;
+  return nh_key_array(array);
+}
+
+/* The name V8 gives, in a TypeError, a native object whose chain reaches
+ * the island object `obj` (scr_node_island_host.cjs constructorName): +1,
+ * empty when the chain names none; NULL with the exception pending. */
+ScrStr *scr_ni_constructor_name(ScrDyn *obj) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "a constructor name")) return NULL;
+  ScrDyn *fn = nh_helper(&nh_constructor_name_fn, "scriptc:constructorName", 23);
+  if (fn == NULL) return NULL;
+  ScrDyn *args[1] = {obj};
+  ScrDyn *answer = scr_ni_call(fn, scr_dyn_undefined(), args, 1);
+  if (answer == NULL) return NULL;
+  ScrStr *name = answer->kind == SCR_DYN_STR ? scr_str_retain(answer->v.str) : scr_str_new("", 0);
+  scr_dyn_release(answer);
+  return name;
+}
+
+/* Element `i` of the host's packed descriptor (+1; NULL with the exception
+ * pending). */
+static ScrDyn *nh_packed_at(ScrDyn *packed, double i) {
+  if (packed->kind == SCR_DYN_ARR) return scr_dyn_arr_at(packed, i);
+  ScrDyn *index = scr_dyn_new_num(i);
+  ScrDyn *part = scr_ni_get(packed, index);
+  scr_dyn_release(index);
+  return part;
+}
+
+/* Object.getOwnPropertyDescriptor of an island object, answered by Node:
+ * the descriptor as a fresh native object (+1) whose members are the ones
+ * Node's descriptor has, in its order ({value, writable} or {get, set},
+ * then enumerable and configurable), the undefined value when the object
+ * has no own property `key`, or NULL with the exception pending. A getter,
+ * setter or value that is an island object stays one. */
+ScrDyn *scr_ni_own_descriptor(ScrDyn *obj, ScrDyn *key) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "Object.getOwnPropertyDescriptor")) return NULL;
+  ScrDyn *fn = nh_helper(&nh_own_descriptor_fn, "scriptc:ownDescriptor", 21);
+  if (fn == NULL) return NULL;
+  ScrDyn *args[2] = {obj, key};
+  ScrDyn *packed = scr_ni_call(fn, scr_dyn_undefined(), args, 2);
+  if (packed == NULL || packed->kind == SCR_DYN_UNDEF) return packed;
+  ScrDyn *flags = nh_packed_at(packed, 0);
+  if (flags == NULL) {
+    scr_dyn_release(packed);
+    return NULL;
+  }
+  unsigned bits = flags->kind == SCR_DYN_NUM ? (unsigned)flags->v.num : 0;
+  scr_dyn_release(flags);
+  bool accessor = (bits & 1) != 0;
+  ScrDyn *first = nh_packed_at(packed, 1);
+  ScrDyn *second = first != NULL && accessor ? nh_packed_at(packed, 2) : NULL;
+  scr_dyn_release(packed);
+  if (first == NULL || (accessor && second == NULL)) {
+    if (first != NULL) scr_dyn_release(first);
+    return NULL;
+  }
+  ScrDyn *out = scr_dyn_new_obj();
+  if (accessor) {
+    scr_dyn_obj_set(out, "get", 3, first);
+    scr_dyn_obj_set(out, "set", 3, second);
+  } else {
+    scr_dyn_obj_set(out, "value", 5, first);
+    scr_dyn_obj_set(out, "writable", 8, scr_dyn_new_bool((bits & 2) != 0));
+  }
+  scr_dyn_obj_set(out, "enumerable", 10, scr_dyn_new_bool((bits & 4) != 0));
+  scr_dyn_obj_set(out, "configurable", 12, scr_dyn_new_bool((bits & 8) != 0));
+  return out;
 }
 
 ScrPromise *scr_ni_await(ScrDyn *value) {
@@ -2983,28 +3165,155 @@ void *scr_ni_gc_ref(const ScrDyn *box, size_t *rc, uint32_t *id) {
  * An island array whose declared native type is an array of primitives or
  * strings (or arrays of those) crosses as a copy of its elements, the
  * values the checked cast then meets; nested island arrays copy too, any
- * other value (a native export coming back, an island object) is itself. */
+ * other value (a native export coming back, an island object) is itself.
+ *
+ * The copy is iterative and remembers every source array it has copied, so
+ * a client-built array that nests a hundred thousand levels deep cannot
+ * exhaust the native stack (finding 1566), and a cyclic one copies to a
+ * cyclic native array the way structuredClone keeps a cycle instead of
+ * recursing forever. One copy per source array also keeps aliasing: two
+ * references to the same island array answer the same copied array. */
+typedef struct {
+  ScrDyn *src; /* the island array; the map owns its reference */
+  ScrDyn *dst; /* the native copy this frame fills, owned unless it is the root */
+  double next;
+  double len;
+} NhCopyFrame;
+
+typedef struct {
+  const ScrNodeRef *ref; /* the map owns src, so the ref stays alive: a stable key */
+  ScrDyn *src;           /* owned: keeps the ref and its id alive for the copy */
+  ScrDyn *dst;           /* borrowed through the slot that holds it */
+} NhCopySeen;
+
+static int nh_copy_length(ScrDyn *value, double *len) {
+  ScrDyn *count = scr_ni_get_str(value, "length", 6);
+  if (count == NULL) return 0;
+  *len = count->kind == SCR_DYN_NUM ? count->v.num : 0;
+  scr_dyn_release(count);
+  return 1;
+}
+
+static ScrDyn *nh_copy_seen_get(const NhCopySeen *seen, size_t cap, const ScrNodeRef *ref) {
+  size_t mask = cap - 1;
+  size_t i = ((uintptr_t)ref >> 3) & mask;
+  while (seen[i].ref != NULL) {
+    if (seen[i].ref == ref) return seen[i].dst;
+    i = (i + 1) & mask;
+  }
+  return NULL;
+}
+
+static void nh_copy_seen_put(NhCopySeen **seen, size_t *cap, size_t *used, const ScrNodeRef *ref,
+                             ScrDyn *src, ScrDyn *dst) {
+  if ((*used + 1) * 10 >= *cap * 7) {
+    size_t grown = *cap * 2;
+    NhCopySeen *next = calloc(grown, sizeof *next);
+    if (next == NULL) nh_oom();
+    size_t mask = grown - 1;
+    for (size_t i = 0; i < *cap; i++) {
+      if ((*seen)[i].ref == NULL) continue;
+      size_t j = ((uintptr_t)(*seen)[i].ref >> 3) & mask;
+      while (next[j].ref != NULL) j = (j + 1) & mask;
+      next[j] = (*seen)[i];
+    }
+    free(*seen);
+    *seen = next;
+    *cap = grown;
+  }
+  size_t mask = *cap - 1;
+  size_t i = ((uintptr_t)ref >> 3) & mask;
+  while ((*seen)[i].ref != NULL) i = (i + 1) & mask;
+  (*seen)[i].ref = ref;
+  (*seen)[i].src = src;
+  (*seen)[i].dst = dst;
+  (*used)++;
+}
+
 ScrDyn *scr_node_island_copy_arrays(ScrDyn *value) {
   ScrNodeRef *ref = nh_ref_of(value);
   if (ref == NULL || (ref->flags & SCR_NVF_ARRAY) == 0) return scr_dyn_retain(value);
-  ScrDyn *len = scr_ni_get_str(value, "length", 6);
-  if (len == NULL) return NULL;
-  double n = len->kind == SCR_DYN_NUM ? len->v.num : 0;
-  scr_dyn_release(len);
-  ScrDyn *out = scr_dyn_new_arr();
-  for (double i = 0; i < n; i++) {
-    ScrDyn *key = scr_dyn_new_num(i);
-    ScrDyn *element = scr_ni_get(value, key);
-    scr_dyn_release(key);
-    ScrDyn *copy = element != NULL ? scr_node_island_copy_arrays(element) : NULL;
-    scr_dyn_release(element);
-    if (copy == NULL) {
-      scr_dyn_release(out);
-      return NULL;
+  double len = 0;
+  if (!nh_copy_length(value, &len)) return NULL;
+  ScrDyn *root = scr_dyn_new_arr();
+  if (root == NULL) nh_oom();
+  size_t seen_cap = 16, seen_used = 0;
+  NhCopySeen *seen = calloc(seen_cap, sizeof *seen);
+  if (seen == NULL) nh_oom();
+  /* The map keeps a reference to every source array it has copied, so the
+   * ref a later element read resolves to is the same live pointer: a key
+   * that stayed borrowed could be freed and its address reused by a
+   * different array, and the copy would alias unrelated arrays. */
+  nh_copy_seen_put(&seen, &seen_cap, &seen_used, ref, scr_dyn_retain(value), root);
+  size_t frames_cap = 16, frames_n = 0;
+  NhCopyFrame *frames = malloc(frames_cap * sizeof *frames);
+  if (frames == NULL) nh_oom();
+  frames[frames_n++] = (NhCopyFrame){value, root, 0, len};
+  int ok = 1;
+  while (frames_n > 0) {
+    NhCopyFrame *frame = &frames[frames_n - 1];
+    if (frame->next >= frame->len) {
+      ScrDyn *done = frame->dst;
+      int isRoot = done == root;
+      frames_n--;
+      /* The creator's reference of a child copy; a parent slot holds its
+       * own. The source reference belongs to the map until the copy ends. */
+      if (!isRoot) scr_dyn_release(done);
+      continue;
     }
-    scr_dyn_arr_push(out, copy);
+    double index = frame->next++;
+    ScrDyn *key = scr_dyn_new_num(index);
+    ScrDyn *element = scr_ni_get(frame->src, key);
+    scr_dyn_release(key);
+    if (element == NULL) {
+      ok = 0;
+      break;
+    }
+    ScrNodeRef *elementRef = nh_ref_of(element);
+    if (elementRef == NULL || (elementRef->flags & SCR_NVF_ARRAY) == 0) {
+      scr_dyn_arr_push(frame->dst, element); /* ownership moves into the array */
+      continue;
+    }
+    ScrDyn *known = nh_copy_seen_get(seen, seen_cap, elementRef);
+    if (known != NULL) {
+      scr_dyn_arr_push(frame->dst, scr_dyn_retain(known));
+      scr_dyn_release(element);
+      continue;
+    }
+    double childLen = 0;
+    if (!nh_copy_length(element, &childLen)) {
+      scr_dyn_release(element);
+      ok = 0;
+      break;
+    }
+    ScrDyn *child = scr_dyn_new_arr();
+    if (child == NULL) {
+      scr_dyn_release(element);
+      ok = 0;
+      break;
+    }
+    /* The map takes the element's reference; the frame borrows it. */
+    nh_copy_seen_put(&seen, &seen_cap, &seen_used, elementRef, element, child);
+    /* The parent slot holds the copy before the copy is filled: a cycle
+     * back to this array reads the same object, and an alias sees one. */
+    scr_dyn_arr_push(frames[frames_n - 1].dst, scr_dyn_retain(child));
+    if (frames_n == frames_cap) {
+      frames_cap *= 2;
+      NhCopyFrame *grown = realloc(frames, frames_cap * sizeof *grown);
+      if (grown == NULL) nh_oom();
+      frames = grown;
+    }
+    frames[frames_n++] = (NhCopyFrame){element, child, 0, childLen};
   }
-  return out;
+  if (!ok) {
+    for (size_t i = 1; i < frames_n; i++) scr_dyn_release(frames[i].dst);
+    scr_dyn_release(root);
+  }
+  for (size_t i = 0; i < seen_cap; i++)
+    if (seen[i].ref != NULL) scr_dyn_release(seen[i].src);
+  free(frames);
+  free(seen);
+  return ok ? root : NULL;
 }
 
 static void nh_copy_fulfilled(ScrPromise *dst, ScrPromise *src) {
@@ -3269,6 +3578,34 @@ static void nh_caches_release(void) {
   if (nh_is_enumerable_fn != NULL) {
     scr_dyn_release(nh_is_enumerable_fn);
     nh_is_enumerable_fn = NULL;
+  }
+  if (nh_own_names_fn != NULL) {
+    scr_dyn_release(nh_own_names_fn);
+    nh_own_names_fn = NULL;
+  }
+  if (nh_own_descriptor_fn != NULL) {
+    scr_dyn_release(nh_own_descriptor_fn);
+    nh_own_descriptor_fn = NULL;
+  }
+  if (nh_get_with_fn != NULL) {
+    scr_dyn_release(nh_get_with_fn);
+    nh_get_with_fn = NULL;
+  }
+  if (nh_inherited_set_fn != NULL) {
+    scr_dyn_release(nh_inherited_set_fn);
+    nh_inherited_set_fn = NULL;
+  }
+  if (nh_for_in_keys_fn != NULL) {
+    scr_dyn_release(nh_for_in_keys_fn);
+    nh_for_in_keys_fn = NULL;
+  }
+  if (nh_constructor_name_fn != NULL) {
+    scr_dyn_release(nh_constructor_name_fn);
+    nh_constructor_name_fn = NULL;
+  }
+  if (nh_instance_of_via_fn != NULL) {
+    scr_dyn_release(nh_instance_of_via_fn);
+    nh_instance_of_via_fn = NULL;
   }
   if (nh_spread_fn != NULL) {
     scr_dyn_release(nh_spread_fn);
@@ -3644,6 +3981,12 @@ static const ScrNiDynOps nh_dyn_ops = {
     .promise_set = nh_promise_set,
     .set = scr_ni_set,
     .has_own = scr_ni_has_own,
+    .own_names = scr_ni_own_names,
+    .own_descriptor = scr_ni_own_descriptor,
+    .get_with = scr_ni_get_with,
+    .inherited_set = scr_ni_inherited_set,
+    .for_in_keys = scr_ni_for_in_keys,
+    .constructor_name = scr_ni_constructor_name,
 };
 
 __attribute__((constructor)) static void nh_install(void) {
@@ -3651,4 +3994,4 @@ __attribute__((constructor)) static void nh_install(void) {
   scr_promise_subscribe_fn = nh_promise_subscribe;
 }
 
-#endif /* !_WIN32 && !__wasi__ */
+#endif /* !__wasi__ */

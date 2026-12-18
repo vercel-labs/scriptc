@@ -34,6 +34,7 @@ node_modules/
 !tests/fixtures/npm/cases/*/node_modules/
 !tests/library-mode/*/node_modules/
 !tests/fixtures/provenance/node_modules/
+!tests/fixtures/provenance-published/node_modules/
 !tests/fixtures/fetch/node_modules/
 !tests/fixtures/gateway-e2e/node_modules/
 !tests/fixtures/node-types/node_modules/
@@ -63,6 +64,7 @@ output/
 !tests/fixtures/npm/cases/workspace-copied/members/*/dist/
 !tests/fixtures/npm/cases/workspace-copied/node_modules/*/dist/
 !tests/fixtures/provenance/node_modules/*/dist/
+!tests/fixtures/provenance-published/node_modules/*/dist/
 !tests/fixtures/npm-static/node_modules/*/dist/
 !tests/corpus/*/node_modules/*/dist/
 !tests/fixtures/island-conformance/node_modules/*/dist/
@@ -89,3 +91,7 @@ tmp-*/
 # Vercel CI bootstrapping toolchain and turbo cache
 .ci/
 .turbo/
+
+# Corpus fixtures under a scoped package ship their dist/ (the Level-1 exception above
+# only reaches unscoped packages).
+!tests/corpus/*/node_modules/@*/*/dist/

@@ -191,6 +191,7 @@ export const fsSignatures = defineLibFnSignatures({
    * provided); an open watcher keeps the loop alive until watcher.close()
    * (idempotent, receiver borrowed, statement position only). */
   "fs.watch": { argTypes: [STRING, BOOL, BOOL], result: FSWATCHER_T },
+  "fs.utf8StreamNew": { argTypes: [DYN], result: DYN },
   "fs.watchCb": { argTypes: [STRING, null, BOOL, BOOL], result: FSWATCHER_T },
   /** fs.watchFile(path, interval, persistent, listener) → void
    * (scr_watch_file.c — its own gated unit; moduleUsesFsWatchFile is the
@@ -373,6 +374,10 @@ export const fsSignatures = defineLibFnSignatures({
   "fs.fsStreamPropDyn": { argTypes: [null, STRING], result: DYN },
   "fs.fsStreamClose": { argTypes: [null], result: VOID },
   "fs.fsStreamCloseCb": { argTypes: [null, funcOf([], VOID)], result: VOID },
+  /** `x instanceof fs.ReadStream` / `fs.WriteStream` over the native stream
+   * behind a stream handle, walked through the prototype chain. */
+  "fs.streamIs": { argTypes: [null, F64], result: BOOL },
+  "fs.streamIsDyn": { argTypes: [DYN, F64], result: BOOL },
   /** The Buffer forms of fs: readFileSync(path) with NO
    * encoding → bytes<u8> (+1), writeFileSync/appendFileSync(path, bytes), and the
    * fs/promises readFile(path) no-encoding form (an already-settled

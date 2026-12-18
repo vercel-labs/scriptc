@@ -17,6 +17,7 @@ import {
   nodeIslandUnmatchedPackageDiag,
   npmStaticRefusalDiag,
   nativePackageDiag,
+  packageCodeGenerationDiag,
   iceDiag,
   type ScrDiagnostic,
 } from "../diagnostics/diagnostic.js";
@@ -34,6 +35,7 @@ import type { Frontend, FrontendFactory } from "../frontend/pipeline.js";
 import { shapeOverlayEnabled } from "../frontend/shape-inference/index.js";
 import type { NpmStaticStatus } from "../coverage/report.js";
 import type { UnitStore } from "../frontend/lowering/unit-reuse.js";
+import type { UnitObservation } from "../units/types.js";
 import type { CompilationTiming } from "../timing.js";
 import { readProjectConfig } from "../project-config.js";
 import {
@@ -54,6 +56,7 @@ import type { IslandModule, IslandPackage, NodeIslandSet } from "../node-islands
 import {
   classifyDiagnostic,
   classifyMarker,
+  classifyRefusal,
   isIslandReasonCode,
 } from "../node-islands/classify.js";
 import { packageDirOf, packageVersionOf } from "../node-islands/origin.js";
@@ -88,6 +91,9 @@ export interface PreparedExecutableModule {
   /** The first place the program reached into Node (LowerResult), for
    * SC8005's hint when no pack can be recorded. */
   nodeIslandUse?: { file: string; api: string };
+  /** SCRIPTC_UNITS=observe: the unit observation the host reports and
+   * stores (units/observe.ts). Absent in every other build. */
+  unitObservation?: UnitObservation;
 }
 
 /** prepareRounds, with each diagnostic and warning on a line a source shadow
@@ -434,6 +440,7 @@ function prepareRound(
     first = createFrontend(entryPath, opts.npmStatic, undefined, undefined, {
       islandScan,
       ...(opts.define !== undefined ? { define: opts.define } : {}),
+      ...(opts.strict === true ? { strict: true } : {}),
     });
     timing("frontend-load");
     // A mark that names nothing the build could act on is refused instead of
@@ -491,6 +498,7 @@ function prepareRound(
       // The reload re-reads the program: the define values still decide its
       // branches and set its variables at startup.
       ...(opts.define !== undefined ? { define: opts.define } : {}),
+      ...(opts.strict === true ? { strict: true } : {}),
     });
     timing("frontend-island-reload");
   } else {
@@ -771,8 +779,17 @@ function prepareRound(
       if (opts.sanitize) {
         return fail([targetRefusalDiag("wasm32-wasi", "--sanitize", entryLoc)]);
       }
-      if (ffi !== null) {
-        return fail([targetRefusalDiag("wasm32-wasi", "native FFI manifests", entryLoc)]);
+      if (ffi !== null && (ffi.systemLibraries.length > 0 || (ffi.frameworks?.length ?? 0) > 0)) {
+        // A wasm32-wasi module links its C dependencies as wasm objects and
+        // archives; there is no system library directory to resolve -l
+        // names against and no Darwin framework loader.
+        return fail([
+          targetRefusalDiag(
+            "wasm32-wasi",
+            "system libraries or frameworks in an FFI manifest (link the code into a wasm archive under 'libraries' instead)",
+            entryLoc,
+          ),
+        ]);
       }
       fenceSpeculativeWasiFunctions(lowered.module);
       const unavailable = moduleWasiUnavailableSurface(lowered.module);
@@ -824,10 +841,20 @@ function prepareRound(
     stats: lowered.stats,
     ...(lowered.changedUnits !== undefined ? { changedUnits: lowered.changedUnits } : {}),
     ...(lowered.nodeIslandUse !== undefined ? { nodeIslandUse: lowered.nodeIslandUse } : {}),
+    ...(lowered.unitObservation !== undefined ? { unitObservation: lowered.unitObservation } : {}),
     warnings: [
       ...(islandDecision?.notes ?? []),
+      ...(islandDecision?.warnings ?? []),
       ...(fe.warnings ?? []),
       ...(lowered.divergences ?? []),
+      // Strict mode's dynamic-tier finding (SC6107) rides with the build's
+      // warnings so its cache entry keeps it; whether the build reports it
+      // is decided where the result and the command's output are assembled
+      // (a --strict build of a cached ordinary build still sees it). An
+      // ordinary compile leaves it out (index.ts, withCompileWarnings) and
+      // the command drops it while printing (diagnostics/build-warnings.ts);
+      // --strict keeps it and promotes it to an error.
+      ...(lowered.strictDynamic === undefined ? [] : [lowered.strictDynamic]),
       ...(lowered.performance ?? []),
       ...contractWarnings,
     ],
@@ -1026,7 +1053,13 @@ function decideNodeIslands(
   fe: IslandDecisionInputs,
   lowerIslands: ReadonlyMap<string, IslandPackage>,
   lowerModules: ReadonlyMap<string, IslandModule>,
-): (NodeIslandSet & { notes: ScrDiagnostic[]; errors: ScrDiagnostic[] }) | null {
+):
+  | (NodeIslandSet & {
+      notes: ScrDiagnostic[];
+      errors: ScrDiagnostic[];
+      warnings: ScrDiagnostic[];
+    })
+  | null {
   const policy = nodeIslandPolicy(readProjectConfig(entryPath), opts.nodeIslands, entryPath);
   if (policy.mode === "off" || fe.nodeIslandScan === undefined) return null;
   // A package marked native stays refused: the build reports it rather
@@ -1047,6 +1080,7 @@ function decideNodeIslands(
       ? { marked: (file: string) => isMarkedUserModule(policy, file) !== null }
       : {}),
   });
+  const codeGenerationSites = packageCodeGenerationSites(scan);
   const moduleDecision = moduleIslands(entryPath, policy, scan);
   const modules = moduleDecision.modules;
   // A sloppy write to an undeclared name creates a global — a sloppy-only
@@ -1213,7 +1247,13 @@ function decideNodeIslands(
       }
     }
   }
-  if (errors.length > 0) return { ...nodeIslandSet(new Map(), new Map()), notes: [], errors };
+  if (errors.length > 0)
+    return {
+      ...nodeIslandSet(new Map(), new Map()),
+      notes: [],
+      errors,
+      warnings: codeGenerationSites.map((site) => site.diag),
+    };
   // A user module that reads a patched member runs in a Node island, so its
   // read goes through the patched object exactly as in Node (H3.4).
   for (const [file, reader] of readerModules) {
@@ -1232,7 +1272,14 @@ function decideNodeIslands(
     readerPackages.size === 0 &&
     readerGlobals.size === 0
   )
-    return null;
+    return codeGenerationSites.length === 0
+      ? null
+      : {
+          ...nodeIslandSet(new Map(), new Map()),
+          notes: [],
+          errors: [],
+          warnings: codeGenerationSites.map((site) => site.diag),
+        };
   const report = buildNodeIslandReport({
     entry: entryPath,
     scan,
@@ -1373,6 +1420,7 @@ function decideNodeIslands(
     return {
       ...nodeIslandSet(new Map(), new Map()),
       notes: [],
+      warnings: codeGenerationSites.map((site) => site.diag),
       errors: unhonored.map((mark) =>
         nodeIslandUnmatchedPackageDiag(
           mark,
@@ -1388,9 +1436,49 @@ function decideNodeIslands(
       ),
     };
   }
-  return packages.size === 0 && modules.size === 0
-    ? null
-    : { ...nodeIslandSet(packages, modules), notes, errors };
+  const codeGenerationWarnings = codeGenerationSites
+    .filter((site) => !packages.has(site.package))
+    .map((site) => site.diag);
+  if (packages.size === 0 && modules.size === 0) {
+    return codeGenerationWarnings.length === 0
+      ? null
+      : {
+          ...nodeIslandSet(new Map(), new Map()),
+          notes: [],
+          errors: [],
+          warnings: codeGenerationWarnings,
+        };
+  }
+  return { ...nodeIslandSet(packages, modules), notes, errors, warnings: codeGenerationWarnings };
+}
+
+/** SC6010 warnings for code generation from strings in npm package code:
+ * each site compiles natively and throws EvalError where it runs. The
+ * message names the package, the file relative to it, and the line. */
+function packageCodeGenerationSites(
+  scan: NodeIslandScan,
+): { package: string; diag: ScrDiagnostic }[] {
+  const out: { package: string; diag: ScrDiagnostic }[] = [];
+  const seen = new Set<string>();
+  for (const m of scan.modules) {
+    if (m.origin !== "npm" || m.packageName === null) continue;
+    for (const marker of m.markers) {
+      if (marker.reason !== "code-from-string") continue;
+      const key = `${m.packageName}\0${m.file}\0${marker.loc.start}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const line = marker.line ?? 0;
+      const file =
+        m.packageDir !== null && m.file.startsWith(m.packageDir + "/")
+          ? m.file.slice(m.packageDir.length + 1)
+          : m.file;
+      out.push({
+        package: m.packageName,
+        diag: packageCodeGenerationDiag(m.packageName, file, line, marker.loc),
+      });
+    }
+  }
+  return out;
 }
 
 /** What to do about a package that neither compiles nor runs in a Node
@@ -1471,12 +1559,25 @@ function refusalIslands(
     // A refusal whose directory cannot be resolved has nothing to island;
     // the fatal diagnostic keeps it visible.
     if (dir === null) continue;
+    // The class and reason the island report gives this refusal: both paths
+    // name one island the same way (a createRequire refusal is the runtime
+    // class, rule R1.2, reason dynamic-require).
+    const classified = classifyRefusal(entry.detail ?? "", {
+      package: entry.package,
+      kind: "offender",
+      diag: null,
+    });
     grown.set(entry.package, {
       name: entry.package,
       version: packageVersionOf(dir),
       dir,
-      class: "packaging",
-      reason: entry.detail ?? "its static compilation was refused",
+      class: classified?.class ?? "packaging",
+      // A classified rule names the reason id; every other refusal keeps its
+      // own detail, which names the construct.
+      reason:
+        classified !== null && classified.rule !== null
+          ? classified.reason
+          : (entry.detail ?? "its static compilation was refused"),
     });
   }
   return grown.size === known.size ? null : grown;

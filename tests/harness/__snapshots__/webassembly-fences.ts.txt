@@ -24,3 +24,12 @@ webassembly-fences.ts:13:18 - error SC2020: 'WebAssembly.Memory' is not supporte
   14 |   console.log(new Memory({ initial: 1 }));
 
   hint: the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)
+
+webassembly-fences.ts:18:19 - error SC2020: 'WebAssembly.Global.prototype.valueOf' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, and the error classes over modules translated at build time, but not this part of the API
+
+  17 |   // prototype is a separate surface and refuses here.
+  18 |   const valueOf = WebAssembly.Global.prototype.valueOf;
+     |                   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  19 |   console.log(valueOf.call(undefined));
+
+  hint: the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)

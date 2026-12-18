@@ -384,8 +384,9 @@ function walkVariadicFunctions(lowerer: Lowerer, functions: readonly IrFunction[
   // closure of its own body: not the content of a slot.
   const plainFunction = (value: IrExpr): boolean =>
     value.kind === "closure" && value.adapts !== true;
-  const refuseNativeCall = (loc: SrcLoc): void =>
+  const refuseNativeCall = (loc: SrcLoc): void => {
     lowerer.pushDiag(unsupportedDiag("SC1090", loc, NATIVE_CALL));
+  };
 
   // A value boxed where nothing is called through the box: an operand of a
   // comparison (`f === g`), the receiver of a call.

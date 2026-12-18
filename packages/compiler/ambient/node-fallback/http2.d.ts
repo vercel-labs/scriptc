@@ -29,7 +29,7 @@ declare module "http2" {
     readonly rawTrailers: string[];
     readonly statusCode: number | undefined;
     readonly socket: Socket;
-    readonly headers: { [name: string]: string | undefined };
+    readonly headers: { [name: string]: string | string[] | undefined };
     readonly stream: ServerHttp2Stream;
     /* The request's :authority and :scheme pseudo-headers. */
     readonly authority: string;
@@ -64,6 +64,7 @@ declare module "http2" {
     once(event: "error", listener: (err: Error) => void): void;
   }
   export interface Http2ServerResponse {
+    readonly stream: ServerHttp2Stream;
     readonly headersSent: boolean;
     readonly writableEnded: boolean;
     readonly writableCorked: number;
@@ -110,12 +111,12 @@ declare module "http2" {
     end(data?: string | Uint8Array, callback?: () => void): void;
     end(callback: () => void): void;
     destroy(): void;
-    on(event: "close", listener: () => void): void;
+    on(event: "close" | "prefinish", listener: () => void): void;
     /* addListener IS on (Node aliases them) — and the compat res IS the
      * http.ServerResponse surface (assignability into ServerResponse
      * unions — IncomingMessage.pipe's destination — needs the alias). */
-    addListener(event: "close", listener: () => void): void;
-    once(event: "close", listener: () => void): void;
+    addListener(event: "close" | "prefinish", listener: () => void): void;
+    once(event: "close" | "prefinish", listener: () => void): void;
   }
   export interface Http2SecureServer {
     listen(port?: number, callback?: () => void): void;
@@ -152,17 +153,12 @@ declare module "http2" {
       listener: (stream: ServerHttp2Stream, headers: IncomingHttpHeaders, flags: number) => void,
     ): void;
     on(event: "session", listener: (session: ServerHttp2Session) => void): void;
-    /* A handshake whose ALPN settled on no protocol this server speaks (an
-     * h2-only server with a client that offered none): the listener owns
-     * the socket, and with none the server answers a 403 and destroys it
-     * after unknownProtocolTimeout. */
     on(event: "unknownProtocol", listener: (socket: import("tls").TLSSocket) => void): void;
     /* HTTP CONNECT (and, in Node, the h2 extended CONNECT — which the
      * allowHTTP1 lowering never sees): the second argument is the raw
      * socket on HTTP/1.1 connections; narrow with instanceof. */
     on(event: "connect", listener: (req: any, resOrSocket: any, head?: Buffer) => void): void;
     once(event: "connection", listener: (socket: Socket) => void): void;
-    /* The handshake-complete event (tls.Server's), deferred like 'connection'. */
     on(event: "secureConnection", listener: (socket: import("tls").TLSSocket) => void): void;
     once(event: "secureConnection", listener: (socket: import("tls").TLSSocket) => void): void;
     once(
@@ -220,8 +216,6 @@ declare module "http2" {
   }
   export interface SecureServerOptions {
     allowHTTP1?: boolean;
-    /* How long a socket whose ALPN settled on no protocol this server
-     * speaks lives before it is destroyed (Node's default 10000 ms). */
     unknownProtocolTimeout?: number;
     cert?: string | Uint8Array;
     key?: string | Uint8Array;
@@ -590,6 +584,11 @@ declare module "http2" {
     settings(settings?: any, callback?: any): void;
     readonly localSettings: any;
     readonly remoteSettings: any;
+    /* The session's state numbers, Node's nine fields (empty while the
+     * session is connecting or after a destroy). */
+    readonly state: any;
+    /* The origins this session is authoritative for (TLS sessions only). */
+    readonly originSet: any;
     goaway(code?: number, lastStreamID?: number, opaqueData?: Uint8Array): void;
     /* Node validates the argument and applies no observable change (the
      * local settings record and the peer's view stay as they were). */

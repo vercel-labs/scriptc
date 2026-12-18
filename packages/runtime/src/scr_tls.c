@@ -82,6 +82,7 @@
  * own name check and the verify callback runs it: an IP literal must be
  * one of the certificate's IP SANs (Node's checkServerIdentity), any other
  * name follows mbedTLS's DNS SAN / CN rules. */
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
 #include "scr_runtime.h"
 
 #include <errno.h>
@@ -104,10 +105,12 @@
 #include "mbedtls/md.h"
 #include "mbedtls/net_sockets.h" /* the MBEDTLS_ERR_NET_* codes the BIOs answer */
 #include "mbedtls/pk.h"
+#include "mbedtls/psa_util.h"
 #include "mbedtls/sha256.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/ssl_ticket.h"
 #include "mbedtls/x509_crt.h"
+#include "../vendor/mbedtls/library/ssl_misc.h"
 
 static void scr_tls_oom(void) {
   fputs("scriptc: out of memory\n", stderr);
@@ -2823,6 +2826,12 @@ typedef struct ScrTlsSock {
   ScrTlsCli *cli;     /* owned client side, NULL server side */
   bool notify_sent;
   bool established; /* the handshake stood — socket.authorized reads gate on it */
+  uint16_t group_tls_id;
+  unsigned ffdh_bits;
+  unsigned char tls12_master[48];
+  unsigned char tls12_client_random[32];
+  unsigned char tls12_server_random[32];
+  bool tls12_secrets;
   /* the handshake returned success but establishment has not run yet: a
    * custom checkServerIdentity reads the peer certificate in that window */
   bool handshake_done;
@@ -3885,6 +3894,7 @@ static SCR_TL ScrTlsSock *scr_tls_current = NULL;
 /* Defined with the other transport ops below; the answer path needs the
  * table's identity to re-find its engine from the boxed socket. */
 static const ScrNetTransportOps SCR_TLS_OPS;
+static ScrStr *scr_tls_ops_servername(void *tctx);
 
 static int scr_tls_f_sni(void *p, mbedtls_ssl_context *ssl, const unsigned char *name,
                           size_t len) {
@@ -4359,6 +4369,27 @@ static bool scr_tls_run_check_identity(ScrTlsSock *t) {
  * verification (defined with the client surface below). */
 static void scr_tls_resume_refused(ScrNetSocket *sock, uint32_t verdict);
 
+/* The ephemeral key's group, read while the handshake still holds it: a
+ * TLS 1.3 connection names the selected group and a TLS 1.2 one the ECDH
+ * curve its key exchange set up. */
+static void scr_tls_record_group(ScrTlsSock *t) {
+  mbedtls_ssl_handshake_params *hs = t->ssl.MBEDTLS_PRIVATE(handshake);
+  if (hs == NULL) return;
+  t->group_tls_id = 0;
+  t->ffdh_bits = 0;
+  if (hs->offered_group_id != 0 &&
+      mbedtls_ssl_get_version_number(&t->ssl) == MBEDTLS_SSL_VERSION_TLS1_3) {
+    t->group_tls_id = hs->offered_group_id;
+  } else {
+    mbedtls_ecp_group_id grp = mbedtls_ecdh_get_grp_id(&hs->ecdh_ctx);
+    if (grp != MBEDTLS_ECP_DP_NONE) {
+      t->group_tls_id = mbedtls_ssl_get_tls_id_from_ecp_group_id(grp);
+    } else {
+      t->ffdh_bits = (unsigned)mbedtls_dhm_get_bitlen(&hs->dhm_ctx);
+    }
+  }
+}
+
 static int scr_tls_handshake(void *tctx) {
   ScrTlsSock *t = (ScrTlsSock *)tctx;
   t->handshake_started = true;
@@ -4381,6 +4412,7 @@ static int scr_tls_handshake(void *tctx) {
               ? scr_tls_handshake_requiring_cert(t)
               : mbedtls_ssl_handshake(&t->ssl);
   scr_tls_current = NULL;
+  scr_tls_record_group(t);
 #if defined(MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
   if (r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
     /* a TLS 1.3 ticket that rode the final handshake flight: its 'session'
@@ -4644,6 +4676,7 @@ static const ScrNetTransportOps SCR_TLS_OPS = {
   .settle = scr_tls_settle,
   .after_established = scr_tls_after_established,
   .drain = scr_tls_drain,
+  .servername = scr_tls_ops_servername,
 };
 
 /* ── the server surface ──────────────────────────────────────────────── */
@@ -7430,10 +7463,10 @@ void scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len,
   scr_net_server_get_native_conn(s, &srv->inner_conn, &srv->inner_ctx, &srv->inner_ctx_free);
   mbedtls_ssl_conf_alpn_protocols(
       &srv->conf, srv->inner_conn != NULL ? SCR_TLS_ALPN_H2_HTTP11 : SCR_TLS_ALPN_H2);
+  mbedtls_ssl_conf_sni(&srv->conf, &scr_tls_f_sni, NULL);
   if (sni_cb != NULL) {
     srv->sni_cb = sni_cb;
     srv->sni_answer_fn = sni_answer_fn;
-    mbedtls_ssl_conf_sni(&srv->conf, &scr_tls_f_sni, NULL);
   }
   scr_net_server_set_native_conn(s, &scr_tls_srv_on_conn, srv, &scr_tls_srv_release_v);
   scr_net_server_set_native_settle(s, &scr_tls_srv_settle);
@@ -7766,6 +7799,9 @@ static ScrDyn *scr_tls_ident_fail(const char *reason, size_t reason_n, const Scr
   scr_str_release(msg);
   scr_error_set_code(e, "ERR_TLS_CERT_ALTNAME_INVALID");
   ScrDyn *view = scr_dyn_from_error(e);
+  ScrStr *reason_value = scr_str_new(reason, reason_n);
+  scr_dyn_obj_set(view, "reason", 6, scr_dyn_new_str(reason_value));
+  scr_str_release(reason_value);
   scr_dyn_obj_set(view, "host", 4, scr_dyn_new_str((ScrStr *)host));
   scr_dyn_obj_set(view, "cert", 4, scr_dyn_retain((ScrDyn *)cert));
   scr_error_release(e);
@@ -7838,9 +7874,22 @@ ScrDyn *scr_tls_check_server_identity(ScrStr *hostname /*borrowed*/, const ScrDy
   /* an embedded NUL makes the host un-matchable (Node's checks reject such
    * bytes) and would truncate every C-string comparison below */
   bool host_has_nul = memchr(hostbuf, '\0', hlen) != NULL;
+  char asciibuf[512];
+  ScrStr *ascii = scr_idna_to_ascii(host, hostname->len);
+  size_t alen = ascii->len < sizeof asciibuf - 1 ? ascii->len : sizeof asciibuf - 1;
+  if (alen != 0) memcpy(asciibuf, ascii->data, alen);
+  asciibuf[alen] = 0;
+  if (alen > 0 && asciibuf[alen - 1] == '.') asciibuf[--alen] = 0;
+  scr_str_release(ascii);
+  bool host_is_ip = !host_has_nul && scr_tls_ident_is_ip(hostbuf);
+  bool ascii_is_ip = memchr(asciibuf, '\0', alen) == NULL &&
+                     (scr_tls_ident_is_ip(asciibuf) || scr_url_ipv4_literal(asciibuf));
 
   ScrDyn *result = NULL;
-  if (!host_has_nul && scr_tls_ident_is_ip(hostbuf)) {
+  if (!host_is_ip && ascii_is_ip) {
+    static const char reason_text[] = "Host is a non-canonical IP address";
+    result = scr_tls_ident_fail(reason_text, sizeof reason_text - 1, hostname, cert);
+  } else if (host_is_ip) {
     char canon[INET6_ADDRSTRLEN + 8];
     scr_tls_ident_canon_ip(hostbuf, strlen(hostbuf), canon, sizeof canon);
     bool valid = false;
@@ -7864,7 +7913,7 @@ ScrDyn *scr_tls_check_server_identity(ScrStr *hostname /*borrowed*/, const ScrDy
     }
   } else if (ctx.dns.n > 0 || cn != NULL) {
     char host_lc[512];
-    scr_tls_ident_normalize(hostbuf, hlen, host_lc, sizeof host_lc);
+    scr_tls_ident_normalize(asciibuf, alen, host_lc, sizeof host_lc);
     bool valid = false;
     if (!host_has_nul) {
       if (ctx.dns.n > 0) {
@@ -8127,13 +8176,18 @@ static void scr_tls_keylog_cb(void *ctx, mbedtls_ssl_key_export_type type,
                               const unsigned char client_random[32],
                               const unsigned char server_random[32],
                               mbedtls_tls_prf_types tls_prf_type) {
-  (void)server_random;
   (void)tls_prf_type;
   ScrTlsSock *t = ctx;
   const char *label = NULL;
   switch (type) {
     case MBEDTLS_SSL_KEY_EXPORT_TLS12_MASTER_SECRET:
       label = "CLIENT_RANDOM";
+      if (secret_len == sizeof t->tls12_master) {
+        memcpy(t->tls12_master, secret, secret_len);
+        memcpy(t->tls12_client_random, client_random, 32);
+        memcpy(t->tls12_server_random, server_random, 32);
+        t->tls12_secrets = true;
+      }
       break;
 #if defined(MBEDTLS_SSL_PROTO_TLS1_3)
     case MBEDTLS_SSL_KEY_EXPORT_TLS1_3_CLIENT_EARLY_SECRET:
@@ -8224,19 +8278,25 @@ static bool scr_tls_sock_verdict(const ScrTlsSock *t) {
          (t->established || t->vrfy_seen);
 }
 
+static ScrStr *scr_tls_recorded_name(ScrTlsSock *t) {
+  if (t == NULL) return NULL;
+  if (t->cli != NULL) {
+    if (t->cli->hostname != NULL)
+      return scr_str_new(t->cli->hostname, strlen(t->cli->hostname));
+  } else if (t->sni_name != NULL) {
+    return scr_str_retain(t->sni_name);
+  }
+  return NULL;
+}
+
+static ScrStr *scr_tls_ops_servername(void *tctx) {
+  return scr_tls_recorded_name((ScrTlsSock *)tctx);
+}
+
 /* tlsSocket.servername: the client's SNI name on a server socket, the
  * name this client offered otherwise; false when there is none. +1. */
 ScrDyn *scr_tls_sock_servername(ScrNetSocket *s) {
-  ScrTlsSock *t = scr_tls_sock_of(s);
-  ScrStr *name = NULL;
-  if (t != NULL) {
-    if (t->cli != NULL) {
-      if (t->cli->hostname != NULL)
-        name = scr_str_new(t->cli->hostname, strlen(t->cli->hostname));
-    } else if (t->sni_name != NULL) {
-      name = scr_str_retain(t->sni_name);
-    }
-  }
+  ScrStr *name = scr_tls_recorded_name(scr_tls_sock_of(s));
   if (name == NULL) return scr_dyn_new_bool(false);
   /* the dyn owns its own reference; the one taken here is released now */
   ScrDyn *answer = scr_dyn_new_str(name);
@@ -8284,6 +8344,82 @@ static void scr_tls_throw_illegal_exporter_label(void) {
     scr_str_release(value);
   }
   scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+
+/* The vendored provider's TLS 1.3 exporter, whose length bound is the
+ * key schedule's own (255 blocks of the suite's hash). */
+int mbedtls_ssl_tls13_exporter(const psa_algorithm_t hash_alg, const unsigned char *secret,
+                               size_t secret_len, const unsigned char *label, size_t label_len,
+                               const unsigned char *context_value, size_t context_len,
+                               unsigned char *out, size_t out_len);
+
+/* Whether the negotiated connection's exporter reaches `key_len`: TLS 1.3
+ * reaches 255 blocks of the suite's hash (Node's ceiling), and TLS 1.2 the
+ * provider's cap. */
+static int scr_tls_export_length_ok(const ScrTlsSock *t, size_t key_len) {
+  int id = mbedtls_ssl_get_ciphersuite_id_from_ssl(&t->ssl);
+  const mbedtls_ssl_ciphersuite_t *suite = mbedtls_ssl_ciphersuite_from_id(id);
+  if (suite == NULL) return -1;
+  if (strcmp(mbedtls_ssl_get_version(&t->ssl), "TLSv1.3") != 0)
+    return t->tls12_secrets ? 0 : (key_len > MBEDTLS_SSL_EXPORT_MAX_KEY_LEN ? -1 : 0);
+  const mbedtls_md_info_t *md = mbedtls_md_info_from_type(suite->MBEDTLS_PRIVATE(mac));
+  if (md == NULL) return -1;
+  return key_len > 255 * mbedtls_md_get_size(md) ? -1 : 0;
+}
+
+/* Node's answer when the exporter cannot reach the requested length. */
+static void scr_tls_throw_export_internal_error(void) {
+  static const char msg[] = "error:0A0C0103:SSL routines::internal error";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_SSL_INTERNAL_ERROR");
+}
+
+/* RFC 8446's exporter over the negotiated connection, at any length the
+ * provider's key schedule reaches (Node's own ceiling), leaving the TLS 1.2
+ * PRF to the provider's capped entry point. */
+static int scr_tls_export_into(ScrTlsSock *t, unsigned char *out, size_t key_len,
+                               const ScrStr *label, const ScrBytes *ctx, size_t context_len) {
+  if (scr_tls_export_length_ok(t, key_len) != 0) return -1;
+  int id = mbedtls_ssl_get_ciphersuite_id_from_ssl(&t->ssl);
+  const mbedtls_ssl_ciphersuite_t *suite = mbedtls_ssl_ciphersuite_from_id(id);
+  mbedtls_md_type_t mac = suite->MBEDTLS_PRIVATE(mac);
+  if (strcmp(mbedtls_ssl_get_version(&t->ssl), "TLSv1.3") == 0) {
+    size_t hash_len = mbedtls_md_get_size(mbedtls_md_info_from_type(mac));
+    return mbedtls_ssl_tls13_exporter(
+        mbedtls_md_psa_alg_from_type(mac),
+        t->ssl.MBEDTLS_PRIVATE(session)->MBEDTLS_PRIVATE(app_secrets).exporter_master_secret, hash_len,
+        (const unsigned char *)label->data, label->len, ctx != NULL ? ctx->data : NULL,
+        context_len, out, key_len);
+  }
+  if (key_len <= MBEDTLS_SSL_EXPORT_MAX_KEY_LEN)
+    return mbedtls_ssl_export_keying_material(&t->ssl, out, key_len, (const char *)label->data,
+                                              label->len, ctx != NULL ? ctx->data : NULL,
+                                              context_len, ctx != NULL ? 1 : 0);
+  if (!t->tls12_secrets || context_len > 0xffff || memchr(label->data, '\0', label->len) != NULL)
+    return -1;
+  size_t seed_len = 64 + (ctx != NULL ? 2 + context_len : 0);
+  unsigned char *seed = malloc(seed_len);
+  char *text = malloc(label->len + 1);
+  if (seed == NULL || text == NULL) {
+    free(seed);
+    free(text);
+    return -1;
+  }
+  memcpy(seed, t->tls12_client_random, 32);
+  memcpy(seed + 32, t->tls12_server_random, 32);
+  if (ctx != NULL) {
+    seed[64] = (unsigned char)(context_len >> 8);
+    seed[65] = (unsigned char)(context_len & 0xff);
+    memcpy(seed + 66, ctx->data, context_len);
+  }
+  memcpy(text, label->data, label->len);
+  text[label->len] = 0;
+  mbedtls_tls_prf_types prf =
+      mac == MBEDTLS_MD_SHA384 ? MBEDTLS_SSL_TLS_PRF_SHA384 : MBEDTLS_SSL_TLS_PRF_SHA256;
+  int rc = mbedtls_ssl_tls_prf(prf, t->tls12_master, sizeof t->tls12_master, text, seed, seed_len,
+                               out, key_len);
+  free(seed);
+  free(text);
+  return rc;
 }
 
 /* tlsSocket.exportKeyingMaterial(length, label[, context]): Node's
@@ -8347,20 +8483,19 @@ ScrBytes *scr_tls_sock_export_keying_material(ScrNetSocket *s, const ScrDyn *len
     scr_tls_throw_illegal_exporter_label();
     return NULL;
   }
-  size_t key_len = (size_t)len;
   /* A typed-array context counts bytes, not elements: a Uint16Array view's
    * suffix reaches the provider, so distinct contexts stay distinct. */
   size_t context_len = ctx != NULL ? (size_t)scr_bytes_byte_len(ctx) : 0;
-  ScrBytes *out = scr_bytes_new(SCR_BYTES_U8, (double)key_len);
+  size_t key_len = (size_t)len;
+  if (scr_tls_export_length_ok(t, key_len) != 0) {
+    scr_tls_throw_export_internal_error();
+    return NULL;
+  }
+  ScrBytes *out = scr_bytes_new(SCR_BYTES_U8, len);
   out->is_buffer = true;
-  int rc = mbedtls_ssl_export_keying_material(
-    &t->ssl, out->data, key_len, (const char *)label->v.str->data, label->v.str->len,
-    ctx != NULL ? ctx->data : NULL, context_len, ctx != NULL ? 1 : 0);
-  if (rc != 0) {
+  if (scr_tls_export_into(t, out->data, key_len, label->v.str, ctx, context_len) != 0) {
     scr_bytes_release(out);
-    static const char msg[] =
-      "the TLS provider cannot export keying material for these parameters";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_SSL_TLS_ILLEGAL_EXPORTER_LABEL");
+    scr_tls_throw_export_internal_error();
     return NULL;
   }
   return out;
@@ -8440,16 +8575,74 @@ void scr_tls_sock_set_session(ScrNetSocket *s, const ScrDyn *session) {
   scr_bytes_release(bytes);
 }
 
+/* The negotiated group's OpenSSL spelling and bit count: TLS 1.3 reports
+ * the selected group alone, and a TLS 1.2 connection the curve its ECDH
+ * key exchange used. */
+static bool scr_tls_group_facts(uint16_t tls_id, const char **name, unsigned *bits) {
+  switch (tls_id) {
+    case 0x0014: *name = "secp256k1"; *bits = 256; return true;
+    case 0x0017: *name = "prime256v1"; *bits = 256; return true;
+    case 0x0018: *name = "secp384r1"; *bits = 384; return true;
+    case 0x0019: *name = "secp521r1"; *bits = 521; return true;
+    case 0x001d: *name = "X25519"; *bits = 253; return true;
+    case 0x001e: *name = "X448"; *bits = 448; return true;
+    case 0x0100: *name = "ffdhe2048"; *bits = 2048; return true;
+    case 0x0101: *name = "ffdhe3072"; *bits = 3072; return true;
+    case 0x0102: *name = "ffdhe4096"; *bits = 4096; return true;
+    case 0x0103: *name = "ffdhe6144"; *bits = 6144; return true;
+    case 0x0104: *name = "ffdhe8192"; *bits = 8192; return true;
+    default: return false;
+  }
+}
+
+static bool scr_tls_group_is_ff(uint16_t tls_id) { return tls_id >= 0x0100 && tls_id <= 0x0104; }
+
+static bool scr_tls_group_hybrid(uint16_t tls_id, const char **name) {
+  switch (tls_id) {
+    case 0x11eb: *name = "SecP256r1MLKEM768"; return true;
+    case 0x11ec: *name = "X25519MLKEM768"; return true;
+    case 0x6399: *name = "X25519Kyber768Draft00"; return true;
+    case 0x639a: *name = "SecP256r1Kyber768Draft00"; return true;
+    default: return false;
+  }
+}
+
 /* tlsSocket.getEphemeralKeyInfo(): Node answers the negotiated ephemeral
  * key's facts (null on a server-side socket, before the handshake and
- * after destroy). The bundled provider does not surface the negotiated
- * group, so a client answers an empty object — Node's shape without the
  * provider-specific members. */
 ScrDyn *scr_tls_sock_ephemeral_key_info(ScrNetSocket *s) {
   ScrTlsSock *t = scr_tls_sock_of(s);
   if (t == NULL || scr_net_sock_destroyed(s)) return scr_dyn_new_null();
   if (!t->established || t->srv != NULL) return scr_dyn_new_null();
-  return scr_dyn_new_obj();
+  const char *name = NULL;
+  unsigned bits = 0;
+  bool classic = scr_tls_group_facts(t->group_tls_id, &name, &bits);
+  bool hybrid = !classic && scr_tls_group_hybrid(t->group_tls_id, &name);
+  bool finite_field = classic && scr_tls_group_is_ff(t->group_tls_id);
+  ScrDyn *out = scr_dyn_new_obj();
+  if (t->group_tls_id == 0 || (!classic && !hybrid)) {
+    if (t->ffdh_bits == 0) return out;
+    ScrStr *dh = scr_str_new("DH", 2);
+    scr_dyn_obj_set(out, "type", 4, scr_dyn_new_str(dh));
+    scr_str_release(dh);
+    scr_dyn_obj_set(out, "name", 4, scr_dyn_retain(scr_dyn_undefined()));
+    scr_dyn_obj_set(out, "size", 4, scr_dyn_new_num((double)t->ffdh_bits));
+    return out;
+  }
+  const char *type_name = hybrid ? "TLSGroup" : finite_field ? "DH" : "ECDH";
+  ScrStr *type = scr_str_new(type_name, strlen(type_name));
+  scr_dyn_obj_set(out, "type", 4, scr_dyn_new_str(type));
+  scr_str_release(type);
+  if (finite_field) {
+    scr_dyn_obj_set(out, "name", 4, scr_dyn_retain(scr_dyn_undefined()));
+  } else {
+    ScrStr *group = scr_str_new(name, strlen(name));
+    scr_dyn_obj_set(out, "name", 4, scr_dyn_new_str(group));
+    scr_str_release(group);
+  }
+  scr_dyn_obj_set(out, "size", 4, hybrid ? scr_dyn_retain(scr_dyn_undefined())
+                                         : scr_dyn_new_num((double)bits));
+  return out;
 }
 
 /* tlsSocket.setMaxSendFragment(size): Node's ladder over the C++ call.

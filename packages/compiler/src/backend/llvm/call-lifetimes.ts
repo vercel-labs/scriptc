@@ -103,7 +103,12 @@ function eligible(local: IrLocal): boolean {
 export type NullableFieldTest = (className: string, field: string) => boolean;
 
 function scalarValue(value: IrExpr): boolean {
-  return value.type.kind === "f64" || value.type.kind === "bool";
+  return (
+    value.type.kind === "f64" ||
+    value.type.kind === "bool" ||
+    value.type.kind === "i64" ||
+    value.type.kind === "u64"
+  );
 }
 
 /** Record and class fields that store a scalar union's tag and bits inline

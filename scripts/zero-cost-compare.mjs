@@ -498,8 +498,9 @@ export function symbolCheck({ typed, allowed, island = false, baseline, candidat
  * node:worker_threads values are dyn objects. bench/json-unions, added
  * later too, decodes JSON.parse trees. bench/throw-chains, also added
  * later, tests caught values with `instanceof`, as bench/validate-errors
- * does. bench/dynamic-methods and
- * bench/dynamic-properties are untyped JavaScript. bench/regex-replacers,
+ * does. bench/dynamic-methods,
+ * bench/dynamic-properties and bench/dynamic-absent-props are untyped
+ * JavaScript. bench/regex-replacers,
  * also added later, passes checked-dynamic values to replace callbacks
  * whose parameters the lib types `any`: captures a match can leave unset
  * and results the checker types `any`. bench/record-untyped-writes, also
@@ -538,6 +539,7 @@ export const DYNAMIC_WORKLOADS = new Set([
   "bench/dynamic-methods",
   "bench/dynamic-properties",
   "bench/dynamic-properties-json",
+  "bench/dynamic-absent-props",
   "bench/untyped-record-probes",
   "bench/worker-messages",
   "bench/typed-array-scan-workers",

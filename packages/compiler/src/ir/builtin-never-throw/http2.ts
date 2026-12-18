@@ -36,6 +36,7 @@ export const http2NeverThrow: readonly IrLibFn[] = [
   // Copies the values a name has in a string pairs array.
   "http2.pairsValues",
   "http2.sessionOnAltsvc",
+  "http2.serverOnUnknownProtocol",
   "http2.sessionOnOrigin",
   "http2.statusMessageUnsupported",
   "http2.statusMessageRead",
@@ -47,6 +48,7 @@ export const http2NeverThrow: readonly IrLibFn[] = [
   "http2.streamSentInfoHeaders",
   "http2.streamSentTrailers",
   "http2.streamState",
+  "http2.sessionState",
   // The connect-protocol server constructors: they create the server and
   // put the eager handler into internal lists; no listener runs inside the
   // call, and a failed allocation ends the process.

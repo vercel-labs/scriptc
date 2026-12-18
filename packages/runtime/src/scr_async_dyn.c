@@ -3495,7 +3495,7 @@ ScrDyn *scr_dyn_thenable_function(const ScrDyn *value, const ScrDyn *reader) {
   } else {
     then = scr_dyn_obj_read(value, "then", 4);
   }
-  if (then && then->kind == SCR_DYN_FUNC) return then;
+  if (then && scr_dyn_is_callable(then)) return then;
   scr_dyn_release(then);
   return NULL;
 }
@@ -4930,4 +4930,215 @@ void scr_process_remove_all_listener_events(void) {
     scr_process_ipc_listener_hooks->remove_everything();
   scr_process_events_remove_everything();
   scr_process_dyn_remove_everything();
+}
+
+/* One assert.rejects call in flight: its own promise, the expectation
+ * arguments, and the promise it waits on. */
+typedef struct {
+  SCR_DYN_PENDING
+  ScrPromise *result;
+  ScrDyn *expected;
+  ScrDyn *message_value;
+  ScrDyn *actual;
+  bool has_expected;
+  bool message_present;
+  bool one_message_arg;
+  bool rejected;
+  bool hop_queued;
+} ScrAssertRejects;
+
+typedef struct {
+  ScrAssertRejects *ctx;
+} ScrAssertRejectsHop;
+
+/** The call is over, settled or abandoned: its promise, its arguments and
+ * the context itself go. */
+static void scr_assert_rejects_drop(void *raw) {
+  ScrAssertRejects *ctx = raw;
+  SCR_DYN_PENDING_UNLINK(ctx);
+  scr_promise_release(ctx->result);
+  scr_dyn_release(ctx->expected);
+  scr_dyn_release(ctx->message_value);
+  scr_dyn_release(ctx->actual);
+  free(ctx);
+}
+
+/** The assertion's verdict settles its promise: a pending exception becomes
+ * the rejection, otherwise it fulfills with the undefined dyn value the
+ * box's boundary contract asks for. */
+static void scr_assert_rejects_settle(ScrAssertRejects *ctx) {
+  if (scr_exc_pending()) {
+    scr_promise_reject_pending(ctx->result);
+    return;
+  }
+  scr_promise_fulfill_ref(ctx->result, scr_dyn_retain(scr_dyn_undefined()), scr_dyn_retain_v,
+                          scr_dyn_release_v, scr_dyn_trace_v);
+}
+
+/** A call that never reaches the reaction: settle the promise it answers and
+ * release the context. */
+static void scr_assert_rejects_abandon(ScrAssertRejects *ctx) {
+  scr_assert_rejects_settle(ctx);
+  scr_assert_rejects_drop(ctx);
+}
+
+/** Node's rejects awaits waitForActual, so expectsError runs one microtask
+ * turn after the rejection arrives: this is that turn. */
+static void scr_assert_rejects_judge(void *raw, ScrPromise *settled) {
+  (void)settled;
+  ScrAssertRejects *ctx = ((ScrAssertRejectsHop *)raw)->ctx;
+  if (!ctx->rejected || ctx->actual != NULL) {
+    scr_assert_expects_error_dyn(ctx->actual, ctx->has_expected, ctx->expected, ctx->message_present,
+                                 ctx->message_value, ctx->one_message_arg, true);
+  }
+  scr_assert_message_clear();
+  scr_assert_rejects_settle(ctx);
+}
+
+static void scr_assert_rejects_hop_drop(void *raw) {
+  ScrAssertRejectsHop *hop = raw;
+  if (hop->ctx != NULL) scr_assert_rejects_drop(hop->ctx);
+  free(hop);
+}
+
+static const ScrPromiseReaction scr_assert_rejects_judge_reaction = {
+    scr_assert_rejects_judge, scr_assert_rejects_hop_drop};
+
+/** Node's waitForActual lands here: the rejection is the caught value
+ * expectsError judges, and a fulfillment is the missing rejection. */
+static void scr_assert_rejects_react(void *raw, ScrPromise *settled) {
+  ScrAssertRejects *ctx = raw;
+  ctx->rejected = scr_promise_is_rejected(settled);
+  if (ctx->rejected) ctx->actual = scr_promise_reason_dyn(settled);
+  ScrAssertRejectsHop *hop = calloc(1, sizeof *hop);
+  ScrPromise *tick = scr_promise_settled_void();
+  if (hop == NULL || tick == NULL) {
+    free(hop);
+    if (tick != NULL) scr_promise_release(tick);
+    ScrAssertRejectsHop local = {ctx};
+    scr_assert_rejects_judge(&local, NULL);
+    return;
+  }
+  hop->ctx = ctx;
+  ctx->hop_queued = true;
+  scr_promise_react(tick, &scr_assert_rejects_judge_reaction, hop);
+  scr_promise_release(tick);
+}
+
+static void scr_assert_rejects_hold(void *raw) {
+  ScrAssertRejects *ctx = raw;
+  if (!ctx->hop_queued) scr_assert_rejects_drop(ctx);
+}
+
+static const ScrPromiseReaction scr_assert_rejects_reaction = {
+    scr_assert_rejects_react, scr_assert_rejects_hold};
+
+/* Node's checkIsPromise: a native promise, or an object whose `then` and
+ * `catch` are functions. Reads both, so a throwing getter's exception stays
+ * pending. */
+static bool scr_assert_rejects_promise_like(const ScrDyn *value) {
+  if (value->kind == SCR_DYN_PROMISE) return true;
+  switch (value->kind) {
+    case SCR_DYN_OBJ:
+    case SCR_DYN_ARR:
+    case SCR_DYN_BYTES:
+    case SCR_DYN_HANDLE:
+    case SCR_DYN_TYPED_REF:
+    case SCR_DYN_PROXY:
+      break;
+    default:
+      return false;
+  }
+  ScrDyn *then = scr_assert_dyn_get(value, "then");
+  if (then == NULL) return false;
+  bool callable = scr_dyn_is_callable(then);
+  scr_dyn_release(then);
+  if (!callable) return false;
+  ScrDyn *handle = scr_assert_dyn_get(value, "catch");
+  if (handle == NULL) return false;
+  callable = scr_dyn_is_callable(handle);
+  scr_dyn_release(handle);
+  return callable;
+}
+
+/* ERR_INVALID_RETURN_VALUE: "Expected instance of Promise to be returned
+ * from the "promiseFn" function but got type number (5)." */
+static void scr_assert_rejects_invalid_return(const ScrDyn *got) {
+  char detail[160];
+  const char *type = scr_dyn_specific_type(got, detail, sizeof detail);
+  char text[384];
+  int n = snprintf(text, sizeof text,
+                   "Expected instance of Promise to be returned from the \"promiseFn\" function "
+                   "but got %s.",
+                   type);
+  if (n < 0) n = 0;
+  if ((size_t)n >= sizeof text) n = (int)sizeof text - 1;
+  scr_throw_error_msg_code(SCR_ERR_TYPE, text, (size_t)n, "ERR_INVALID_RETURN_VALUE");
+}
+
+/** assert.rejects through its function value: the callback or promise it
+ * takes, the expectation arguments, and the assertion's own promise, which
+ * settles from the verdict. */
+static ScrDyn *scr_assert_rejects_call(ScrClosure *c, ScrDyn *const *args, size_t argc) {
+  (void)c;
+  const ScrDyn *first = argc > 0 ? args[0] : scr_dyn_undefined();
+  ScrAssertRejects *ctx = calloc(1, sizeof *ctx);
+  if (ctx == NULL) scr_trap("scriptc: out of memory\n");
+  SCR_DYN_PENDING_LINK(ctx);
+  ctx->result = scr_promise_new();
+  ctx->has_expected = argc > 1;
+  ctx->expected = scr_dyn_retain(argc > 1 ? args[1] : scr_dyn_undefined());
+  ctx->message_present = argc > 2;
+  ctx->one_message_arg = argc == 3;
+  if (argc > 2) ctx->message_value = scr_dyn_retain(args[2]);
+  ScrDyn *boxed = scr_dyn_new_promise(ctx->result);
+  ScrDyn *target = NULL;
+  if (scr_dyn_is_callable(first)) {
+    target = scr_dyn_call(first, NULL, 0, "promiseFn");
+    if (target == NULL) {
+      scr_assert_rejects_abandon(ctx);
+      return boxed;
+    }
+    if (!scr_assert_rejects_promise_like(target)) {
+      if (!scr_exc_pending()) scr_assert_rejects_invalid_return(target);
+      scr_dyn_release(target);
+      scr_assert_rejects_abandon(ctx);
+      return boxed;
+    }
+  } else if (scr_assert_rejects_promise_like(first)) {
+    if (scr_exc_pending()) {
+      scr_assert_rejects_abandon(ctx);
+      return boxed;
+    }
+    target = scr_dyn_retain((ScrDyn *)first);
+  } else {
+    if (!scr_exc_pending())
+      scr_dyn_arg_type_fail("promiseFn", "of type function or an instance of Promise", first);
+    scr_assert_rejects_abandon(ctx);
+    return boxed;
+  }
+  ScrPromise *adopted = scr_dyn_promise_resolve(target, NULL);
+  scr_dyn_release(target);
+  if (adopted == NULL) {
+    scr_assert_rejects_abandon(ctx);
+    return boxed;
+  }
+  scr_promise_react(adopted, &scr_assert_rejects_reaction, ctx);
+  scr_promise_release(adopted);
+  return boxed;
+}
+
+static SCR_TL ScrDyn *scr_assert_rejects_value_fn;
+static void scr_assert_rejects_value_cleanup(void) {
+  scr_dyn_release(scr_assert_rejects_value_fn);
+  scr_assert_rejects_value_fn = NULL;
+}
+ScrDyn *scr_assert_rejects_value(void) {
+  if (scr_assert_rejects_value_fn == NULL) {
+    scr_assert_rejects_value_fn =
+        scr_dyn_new_func(scr_closure_new(NULL, 0), scr_assert_rejects_call, 1, "native:assert",
+                         "rejects");
+    scr_atexit(scr_assert_rejects_value_cleanup);
+  }
+  return scr_dyn_retain(scr_assert_rejects_value_fn);
 }

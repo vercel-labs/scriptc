@@ -1913,6 +1913,7 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   "assert.eqBool",
   "assert.eqSym",
   "assert.eqDyn",
+  "assert.refResult",
   "assert.looseResult",
   "assert.deepResult",
   "assert.looseDeepResult",

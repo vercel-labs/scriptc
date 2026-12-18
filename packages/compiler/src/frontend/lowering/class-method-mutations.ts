@@ -710,9 +710,26 @@ export function collectClassMethodMutations(
     const callee = withoutParenthesesAssertionsNonNull(call.expression);
     if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) return;
     const receiver = withoutParenthesesAssertionsNonNull(callee.expression);
-    // `super.m()` runs with the derived `this`; the enclosing call's own
-    // receiver carries it, so the SuperKeyword itself is not a value.
-    if (receiver.kind === ts.SyntaxKind.SuperKeyword) return;
+    // `super.m()` runs with the derived `this`: when the method it names is a
+    // package's own, that code receives the subclass instance and can wrap the
+    // subclass's methods through a computed key, so the subclass (and its own
+    // subclasses, by assignability) escapes into the package even though no
+    // argument carries it.
+    if (receiver.kind === ts.SyntaxKind.SuperKeyword) {
+      let enclosing: ts.Node | undefined = call.parent;
+      while (
+        enclosing !== undefined &&
+        !ts.isClassDeclaration(enclosing) &&
+        !ts.isClassExpression(enclosing)
+      )
+        enclosing = enclosing.parent;
+      if (enclosing !== undefined) {
+        const derived = enclosing;
+        const instance = escapeQuery(() => lowerer.checker.getTypeAtLocation(derived));
+        if (instance !== undefined) noteEscapeType(instance);
+      }
+      return;
+    }
     lowerer.checker.prefetchRoots([receiver]);
     noteEscape(receiver);
   };

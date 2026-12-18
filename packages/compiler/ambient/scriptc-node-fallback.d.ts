@@ -655,6 +655,10 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  on(event: "worker", listener: (worker: any) => void): void;
+  once(event: "worker", listener: (worker: any) => void): void;
+  off(event: "worker", listener: (worker: any) => void): void;
+  removeListener(event: "worker", listener: (worker: any) => void): void;
   /* 'workerMessage' — worker_threads.postMessageToThread delivers (value,
    * source) here in the receiving thread; source is the sending thread's
    * id. A listener that throws is reported to the sender as

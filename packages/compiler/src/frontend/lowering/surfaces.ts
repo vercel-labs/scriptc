@@ -3286,6 +3286,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.readFdEncoded",
       "fs.readFdSync",
       "fs.readFdSyncBytes",
+      "fs.readFdDyn",
+      "fs.readFdBytesDyn",
       // The runtime encoding's check before a URL path converts
       // (fs-paths.ts).
       "fs.checkReadEncoding",
@@ -3315,6 +3317,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.writeFileOptionsDynModeSync",
       "fs.writeFileBytesOptionsDynModeSync",
       "fs.writeFileDataOptionsDynModeSync",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
     ],
     // The data forms (bytes, and the checked argument whose type the call
     // site did not pin down) and the { encoding, mode, flag } option-record
@@ -3328,6 +3332,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.appendFileOptionsDynModeSync",
       "fs.appendFileBytesOptionsDynModeSync",
       "fs.appendFileDataOptionsDynModeSync",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
     ],
     // The fs stream members (bytesRead/bytesWritten, pending, path, close),
     // and the constructor's spelling for options that can hold a signal.

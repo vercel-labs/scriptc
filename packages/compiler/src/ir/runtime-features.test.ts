@@ -621,6 +621,27 @@ describe("runtime feature snapshots", () => {
       },
     });
     expect(moduleRuntimeFeatures(computed).wasmJspi).toBe(true);
+    // Storing the namespace in a local keeps the fact: the stored value is
+    // the same namespace object.
+    const stored = module();
+    stored.functions[0]!.body.push({
+      kind: "varDecl",
+      localId: "%ns",
+      init: { kind: "libCall", fn: "wasm.namespace", args: [], type: DYN, loc },
+      loc,
+    } as IrStmt);
+    stored.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "dynKeyGet",
+        value: { kind: "varRef", localId: "%ns", type: DYN, loc },
+        key: { kind: "varRef", localId: "runtimeKey", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(stored).wasmJspi).toBe(true);
   });
 
   test("selects the JavaScript object model build for writes that spell a sparse index", () => {

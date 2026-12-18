@@ -1398,8 +1398,48 @@ function stringLiteralLocals(mod: IrModule): Map<string, string> {
 /** A read of one of the JSPI member names whose key the source computed: the
  * key local holds the literal, so the read names the member the default build
  * does not carry. */
+/** Every local a module initializes with the WebAssembly namespace, by local
+ * id. A program that stores the namespace before it indexes it keeps the same
+ * fact as one that indexes the global directly. */
+function wasmNamespaceLocals(mod: IrModule): Set<string> {
+  const locals = new Set<string>();
+  const visit = (value: unknown): void => {
+    if (value === null || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      for (const entry of value) visit(entry);
+      return;
+    }
+    const node = value as {
+      kind?: string;
+      localId?: string;
+      init?: { kind?: string; fn?: string };
+    };
+    if (
+      node.kind === "varDecl" &&
+      typeof node.localId === "string" &&
+      node.init?.kind === "libCall" &&
+      (node.init.fn === "wasm.namespace" || node.init.fn === "wasm.globalView")
+    )
+      locals.add(node.localId);
+    for (const entry of Object.values(node)) visit(entry);
+  };
+  visit(mod.functions);
+  return locals;
+}
+
+/** Whether the expression is the WebAssembly namespace object: the global
+ * itself, a local that holds it, or a member read of the global object. */
+function isWasmNamespace(expr: IrExpr, locals: ReadonlySet<string>): boolean {
+  if (expr.kind === "libCall") return expr.fn === "wasm.namespace" || expr.fn === "wasm.globalView";
+  if (expr.kind === "varRef") return locals.has(expr.localId);
+  return (
+    expr.kind === "dynKeyGet" && expr.key.kind === "strLit" && expr.key.value === "WebAssembly"
+  );
+}
+
 function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
   const literals = stringLiteralLocals(mod);
+  const namespaces = wasmNamespaceLocals(mod);
   let found = false;
   return {
     expr: (node) => {
@@ -1415,14 +1455,9 @@ function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
         return;
       }
       /* A key the program computes at run time may name one of the members:
-       * a computed read of the namespace object needs the whole namespace. */
-      const value = node.value;
-      if (
-        value.kind === "dynKeyGet" &&
-        value.key.kind === "strLit" &&
-        value.key.value === "WebAssembly"
-      )
-        found = true;
+       * a computed read of the namespace object needs the whole namespace,
+       * whether the source reads the global or a local that holds it. */
+      if (isWasmNamespace(node.value, namespaces)) found = true;
     },
     result: () => found,
   };

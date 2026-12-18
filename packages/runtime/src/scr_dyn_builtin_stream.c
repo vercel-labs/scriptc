@@ -1420,7 +1420,8 @@ static ScrDyn *bcs_method_call(ScrClosure *closure, ScrDyn *const *args, size_t 
     result = bcs_pipe(s, args, argc);
     break;
   case BCS_M_UNPIPE: {
-    ScrStream *d = first->kind == SCR_DYN_UNDEF ? NULL : scr_dyn_builtin_stream_of(first);
+    ScrStream *d = first->kind == SCR_DYN_UNDEF ? NULL : scr_stream_of_handle(first);
+    if (!d && first->kind != SCR_DYN_UNDEF) d = scr_dyn_builtin_stream_of(first);
     if (first->kind == SCR_DYN_UNDEF || d) {
       scr_stream_release(scr_stream_unpipe(s, d));
       if (d) scr_stream_release(d);

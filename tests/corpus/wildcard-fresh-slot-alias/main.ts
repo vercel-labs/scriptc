@@ -76,3 +76,13 @@ function wrapThrough(options: WithService): string {
 
 const intersect = { label: "x", service: new Service() } as WithService;
 console.log(wrapThrough(intersect));
+
+// A destructuring assignment writes every target it names: a binding that
+// started as a fresh literal and is rebound to a class instance this way is not
+// always fresh, so the wrapper installed through it is seen by the typed call.
+let destructured: unknown = {};
+[destructured] = [new Service()];
+const rebound = destructured as Service;
+const reboundKey: string = process.env["DESTRUCTURED_KEY"] ?? "check";
+(rebound as unknown as { [key: string]: unknown })[reboundKey] = () => "wrapped";
+console.log(rebound.check());

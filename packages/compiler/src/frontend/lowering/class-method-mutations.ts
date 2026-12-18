@@ -318,6 +318,45 @@ export function collectClassMethodMutations(
           if (base !== null) unknownSlotWrites.push(base);
         }
       }
+      // A destructuring assignment writes every target it names (`[x] = [inst]`,
+      // `({ v: x } = obj)`, nested), and the census cannot attribute which
+      // element each target receives: every one of them is recorded as a
+      // non-fresh write, so a binding that started as a fresh literal and is
+      // rebound to a class instance this way is not treated as always fresh and
+      // the wrapper installed through it survives.
+      if (
+        !declaration &&
+        (ts.isArrayLiteralExpression(unwrapped) || ts.isObjectLiteralExpression(unwrapped))
+      ) {
+        const targets: ts.Expression[] = [];
+        const collect = (expr: ts.Expression): void => {
+          const inner = withoutParenthesesAssertionsNonNull(expr);
+          if (ts.isArrayLiteralExpression(inner)) {
+            for (const element of inner.elements.nodes) {
+              if (ts.isOmittedExpression(element)) continue;
+              collect(ts.isSpreadElement(element) ? element.expression : element);
+            }
+            return;
+          }
+          if (ts.isObjectLiteralExpression(inner)) {
+            for (const property of inner.properties.nodes) {
+              if (ts.isShorthandPropertyAssignment(property))
+                targets.push(property.name as unknown as ts.Expression);
+              else if (ts.isPropertyAssignment(property)) collect(property.initializer);
+              else if (ts.isSpreadAssignment(property)) collect(property.expression);
+            }
+            return;
+          }
+          targets.push(inner);
+        };
+        collect(unwrapped);
+        for (const destructured of targets) {
+          const destructuredChain = slotChainOf(destructured);
+          if (destructuredChain === null) continue;
+          slotWrites.push({ chain: destructuredChain, value, plain: false, declaration: false });
+          slotRebindings.push(destructuredChain);
+        }
+      }
       return;
     }
     slotWrites.push({ chain, value, plain, declaration });
@@ -451,6 +490,9 @@ export function collectClassMethodMutations(
    * hands it to untyped code, or the callback's returns stay untracked. */
   const visitedPlainTypes = new Set<ts.Type>();
   const visitedReturnTypes = new Set<ts.Type>();
+  /** The candidates already collected, so a type reached from many fields is
+   * listed once. */
+  const escapeTypeSet = new Set<ts.Type>();
   /** `returns`: the value is a spread element handed to untyped code, which
    * can call a function among the elements and keep what it answers, so a
    * callable type's return types escape too. Ordinary escapes leave it off:
@@ -465,14 +507,15 @@ export function collectClassMethodMutations(
       for (const part of ts.constituentTypes(type)) noteEscapeType(part, depth, returns);
       return;
     }
-    if (type.isIntersectionType()) {
-      // An intersection's arms escape with it. The merged view's properties
-      // and indexes are walked below, but the merged type would never match a
-      // class: an `Options & Service` value carries the Service arm (and a
-      // callable arm's returns), so each constituent is a candidate too.
-      for (const part of ts.constituentTypes(type)) noteEscapeType(part, depth + 1, returns);
+    // Dedupe by identity first: the census collects candidate types, and the
+    // same type reached from many fields must appear once. Then the visited
+    // guards and the depth cap run BEFORE any descent, so a wide intersection
+    // shared by N fields is expanded once, not once per field, and a type at
+    // the cap is not walked at all.
+    if (!escapeTypeSet.has(type)) {
+      escapeTypeSet.add(type);
+      escapeTypes.push(type);
     }
-    escapeTypes.push(type);
     if ((type.flags & ts.TypeFlags.Object) === 0) return;
     if (visitedReturnTypes.has(type)) return;
     if (!returns && visitedPlainTypes.has(type)) return;
@@ -481,6 +524,15 @@ export function collectClassMethodMutations(
     if (depth > 6) {
       escapeUnjudged = true;
       return;
+    }
+    if (type.isIntersectionType()) {
+      // An intersection's arms escape with it. The merged view's properties
+      // and indexes are walked below, but the merged type would never match a
+      // class: an `Options & Service` value carries the Service arm (and a
+      // callable arm's returns), so each constituent is a candidate too. The
+      // descent sits after the guards so the arms are visited once per type,
+      // and the plain and return-aware visits keep their own memo.
+      for (const part of ts.constituentTypes(type)) noteEscapeType(part, depth + 1, returns);
     }
     const signatures = escapeQuery(() => [
       ...lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Call),
@@ -1733,10 +1785,13 @@ export function collectClassMethodMutations(
     if (type === null && writePackage === null) return null;
     // A string-keyed dictionary may be a live view of a class instance (a
     // cast of the instance to the dictionary type), which the dictionary type
-    // cannot name: outside a package the class census cannot bound it.
+    // cannot name. Outside a package the class census cannot bound it; inside
+    // one it cannot either, because the cast is written in the package and can
+    // name an instance of any class the program handed it -- the class's own
+    // missing index signature is exactly what the cast papers over. The
+    // conservative answer is the same on both sides of the package boundary.
     if (
       type !== null &&
-      writePackage === null &&
       lowerer.checker
         .getIndexInfosOfType(type)
         .some((index) => (index.keyType.flags & ts.TypeFlags.StringLike) !== 0)

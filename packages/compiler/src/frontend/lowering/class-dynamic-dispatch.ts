@@ -3686,7 +3686,6 @@ export class ClassDynamicDispatch {
         changed = true;
       }
       for (const current of tagged(info)) {
-        if (current.def.viewAccessors !== undefined) continue;
         // Emit accessors only when a consumer can materialize this class:
         // with none that can hold the class no view reads them. A class only
         // reached by a no-replacer JSON.stringify keeps its `toJSON` hook,
@@ -3695,11 +3694,20 @@ export class ClassDynamicDispatch {
         const toJsonOnly =
           !allAccessors && (this.toJsonAll || this.toJsonClasses.has(current.def.name));
         if (!allAccessors && !toJsonOnly) continue;
-        const entries: NonNullable<IrClassDef["viewAccessors"]> = [];
+        // A table an earlier pass emitted is extended here rather than
+        // treated as final: a consumer first reached from a `toJSON` getter
+        // body is lowered in a later pass, and the accessors it reads are
+        // added to the class's table then.
+        const entries: NonNullable<IrClassDef["viewAccessors"]> = [
+          ...(current.def.viewAccessors ?? []),
+        ];
+        const listed = new Set(entries.map((entry) => entry.member));
         for (const { member, ret } of viewAccessorsOf(lowerer, current)) {
           if (toJsonOnly && member !== "get:toJSON") continue;
+          if (listed.has(member)) continue;
           const fn = viewAccessorHelper(lowerer, current, member, ret, functions[0]!.loc);
           entries.push({ member, helper: fn.name });
+          listed.add(member);
           this.generated.add(fn);
           lowerer.liftedFns.push(fn);
           changed = true;

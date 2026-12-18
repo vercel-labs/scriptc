@@ -800,7 +800,7 @@ static bool scr_cl_worker_send(ScrClusterWorker *w, ScrDyn *message, ScrDyn *cal
 static ScrDyn *scr_cl_worker_disconnect_method(ScrClusterWorker *w) {
   w->exited_after_disconnect = true;
   if (w->self) {
-    scr_process_ipc_disconnect();
+    scr_process_ipc_close();
   } else {
     scr_cl_send_act(w->child, "disconnect");
     scr_cl_maybe_remove(w);

@@ -30679,6 +30679,7 @@
           "tests/corpus/2211-dc-trace-promise.cjs",
           "tests/corpus/2214-dc-bind-store.cjs",
           "tests/corpus/child-process-diagnostics-channel.cjs",
+          "tests/corpus/dc-http-net-udp-channels.ts",
           "tests/corpus/dc-non-als-bind-store.ts",
           "tests/corpus/diagnostics-channel-audit.cjs",
           "tests/corpus/diagnostics-channel-console-instance.cjs",
@@ -31311,8 +31312,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.client.request.created'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31334,8 +31338,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.client.request.start'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31357,8 +31364,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.client.request.error'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31380,8 +31390,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.client.response.finish'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32036,8 +32049,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'net.client.socket'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32059,8 +32075,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'net.server.socket'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32082,8 +32101,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'tracing:net.server.listen:asyncStart'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32105,8 +32127,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'tracing:net.server.listen:asyncEnd'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32128,8 +32153,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'tracing:net.server.listen:error'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32174,8 +32202,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'udp.socket'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },

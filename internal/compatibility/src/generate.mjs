@@ -1190,6 +1190,9 @@ function publicDetail(tier) {
     if (source.startsWith("compiler-feature:tty.")) {
       return "The stdin terminal's mode: setRawMode applies libuv's raw ('raw') and binary-safe I/O ('io') termios states, and rawMode reports the mode the last call left, undefined on a pipe.";
     }
+    if (source.startsWith("compiler-feature:diagnostics_channel.")) {
+      return "Published where Node publishes it, with the objects the program itself holds, whenever the channel has a subscriber; differential corpus programs pin the order and the payloads under Node, and the notes record where a shape stays outside that parity.";
+    }
     return "Implemented for the documented scriptc module-loader subset.";
   }
   if (source.startsWith("compiler-chapter-policy:")) {

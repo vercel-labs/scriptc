@@ -63,6 +63,7 @@
 #include "scr_runtime.h"
 #include "scr_system_errors.h"
 #include "scr_dgram_private.h"
+#include "scr_optional.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -552,6 +553,18 @@ ScrDgramSocket *scr_dgram_create(bool v6, bool reuse_addr, bool ipv6_only, bool 
   scr_dgram_live++;
 #endif
   return s;
+}
+
+static SCR_TL ScrDcHandleCache scr_dgram_dc_socket_cache;
+
+/* node:dgram's udp.socket channel: the socket as the checked-dynamic value
+ * the program itself holds. */
+static void scr_dgram_dc_socket(ScrDgramSocket *s) {
+  if (scr_optional_dgram_to_dyn == NULL) return;
+  if (!scr_dc_channel_active(&scr_dgram_dc_socket_cache, "udp.socket")) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "socket", 6, scr_optional_dgram_to_dyn(s));
+  scr_dc_channel_publish(&scr_dgram_dc_socket_cache, "udp.socket", message);
 }
 
 ScrStr *scr_dgram_type_str(ScrDgramSocket *s) {
@@ -1970,6 +1983,7 @@ ScrDgramSocket *scr_dgram_create_chk(const ScrDyn *arg, ScrClosure *cb, ScrDgram
   }
   scr_dyn_release(owned);
   if (cb) scr_dgram_on_message(s, cb, fn, false);
+  scr_dgram_dc_socket(s);
   return s;
 }
 

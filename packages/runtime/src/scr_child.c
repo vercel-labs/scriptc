@@ -61,25 +61,15 @@ static void scr_child_warn_shell_args(void);
  * keeps the constructor's publish out of that window. */
 static SCR_TL int scr_child_dc_defer = 0;
 
+static SCR_TL ScrDcHandleCache scr_child_dc_cache;
+
 static void scr_child_dc_publish(ScrChild *c) {
-  static SCR_TL int resolved = 0;
-  static SCR_TL double handle = NAN;
   if (scr_child_dc_defer > 0) return;
-  if (scr_optional_dc == NULL) return;
-  if (!resolved) {
-    resolved = 1;
-    ScrStr *text = scr_str_new("child_process", 13);
-    ScrDyn *key = scr_dyn_new_str(text);
-    scr_str_release(text);
-    handle = scr_optional_dc->channel(key);
-    scr_dyn_release(key);
-  }
-  if (handle != handle || !scr_optional_dc->chan_has_subscribers(handle)) return;
+  if (!scr_dc_channel_active(&scr_child_dc_cache, "child_process")) return;
   scr_child_dyn_install();
   ScrDyn *message = scr_dyn_new_obj();
   scr_dyn_obj_set(message, "process", 7, scr_dyn_new_handle(c, SCR_DYNH_CHILD));
-  scr_optional_dc->publish(handle, message);
-  scr_dyn_release(message);
+  scr_dc_channel_publish(&scr_child_dc_cache, "child_process", message);
 }
 
 /* Node's shell form: the command line [file, ...args].join(' '), the string

@@ -19209,3 +19209,32 @@ ScrDyn *scr_crypto_get_random_values_dyn(ScrDyn *value) {
 const ScrEventTargetOps *scr_optional_event_target = NULL;
 const ScrDcOps *scr_optional_dc = NULL;
 const ScrInspectOps *scr_optional_inspect = NULL;
+ScrDgramToDynFn scr_optional_dgram_to_dyn = NULL;
+
+double scr_dc_channel_handle(ScrDcHandleCache *channel, const char *name) {
+  if (!channel->resolved) {
+    channel->resolved = true;
+    channel->handle = NAN;
+    if (scr_optional_dc != NULL) {
+      ScrStr *text = scr_str_new(name, strlen(name));
+      ScrDyn *key = scr_dyn_new_str(text);
+      scr_str_release(text);
+      double handle = scr_optional_dc->channel(key);
+      scr_dyn_release(key);
+      if (handle == handle) channel->handle = handle;
+    }
+  }
+  return channel->handle;
+}
+
+bool scr_dc_channel_active(ScrDcHandleCache *channel, const char *name) {
+  double handle = scr_dc_channel_handle(channel, name);
+  return handle == handle && scr_optional_dc != NULL &&
+         scr_optional_dc->chan_has_subscribers(handle);
+}
+
+void scr_dc_channel_publish(ScrDcHandleCache *channel, const char *name, ScrDyn *message) {
+  double handle = scr_dc_channel_handle(channel, name);
+  if (handle == handle && scr_optional_dc != NULL) scr_optional_dc->publish(handle, message);
+  scr_dyn_release(message);
+}

@@ -468,7 +468,10 @@ export function collectClassMethodMutations(
           if (answer !== undefined) noteEscapeType(answer, depth + 1, returns);
         }
       }
-      return;
+      // A function value carries properties of its own (an expando holding a
+      // service, a merged namespace's members, an intersection's callable
+      // arm), and they escape with it: walk them under the same visited-set
+      // and depth guards as any object type below.
     }
     if (((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0) {
       const elements = escapeQuery(() =>
@@ -684,7 +687,16 @@ export function collectClassMethodMutations(
     };
     // A value handed to a package's own function or constructor can reach
     // that package's untyped code, whatever the declaration says.
-    const calleeSymbol = lowerer.checker.getSymbolAtLocation(call.expression);
+    // An imported name is an alias symbol whose declaration is the import,
+    // not the function: resolve it first, so a package's exported function is
+    // attributed to the package that declares it.
+    const calleeSymbolRaw = lowerer.checker.getSymbolAtLocation(call.expression);
+    const calleeSymbol =
+      calleeSymbolRaw !== undefined && (calleeSymbolRaw.flags & ts.SymbolFlags.Alias) !== 0
+        ? (escapeQuery(() => lowerer.checker.getAliasedSymbol(calleeSymbolRaw)) ?? calleeSymbolRaw)
+        : calleeSymbolRaw;
+    if (calleeSymbol !== undefined && calleeSymbol.flags & ts.SymbolFlags.Alias)
+      escapeUnjudged = true;
     const calleeDeclaration = calleeSymbol?.declarations[0];
     const calleeFile =
       calleeDeclaration === undefined ? undefined : ts.getSourceFileOfNode(calleeDeclaration);
@@ -1020,30 +1032,26 @@ export function collectClassMethodMutations(
           ts.isStringLiteralLike(node.name) ||
           ts.isNumericLiteral(node.name))
       ) {
-        const initializer = withoutParenthesesAssertionsNonNull(node.initializer);
-        if (
-          freshAllocation(initializer) ||
-          ts.isIdentifier(initializer) ||
-          ts.isPropertyAccessExpression(initializer)
-        )
-          noteSlotWrite(node.name as ts.Expression, node.initializer, true, true);
+        // Every initializer is a write. freshAllocation decides whether it
+        // stores a fresh value, so an initializer the census cannot judge (a
+        // constructor call, an ordinary call, an element read) leaves the
+        // slot's initial state unknown and the slot is not always fresh.
+        noteSlotWrite(node.name as ts.Expression, node.initializer, true, true);
       }
       if (ts.isBinaryExpression(node) && ASSIGNMENT_OPERATORS.has(node.operatorToken.kind))
         noteSlotWrite(node.left, node.right, node.operatorToken.kind === ts.SyntaxKind.EqualsToken);
-      // Only the program's own code hands values to untyped code; a package's
-      // internal any-typed values are the package's own and never a reason to
-      // mark an application class.
-      const applicationFile = npmPackageNameOf(file.fileName) === null;
-      if (applicationFile && (ts.isCallExpression(node) || ts.isNewExpression(node))) {
+      // A value crossing a package boundary escapes from whichever compiled
+      // file hands it over: a package's own factory can build a service that
+      // another package wraps, so escape collection runs in every file.
+      if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         lowerer.checker.prefetchRoots(node.arguments?.nodes ?? []);
         noteEscapeArgument(node);
-      } else if (applicationFile && ts.isReturnStatement(node) && node.expression !== undefined) {
+      } else if (ts.isReturnStatement(node) && node.expression !== undefined) {
         if (isAnyOrUnknown(enclosingReturnType(node))) {
           lowerer.checker.prefetchRoots([node.expression]);
           noteEscape(node.expression);
         }
       } else if (
-        applicationFile &&
         (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) &&
         node.initializer !== undefined &&
         node.type !== undefined &&
@@ -1052,7 +1060,6 @@ export function collectClassMethodMutations(
         lowerer.checker.prefetchRoots([node.initializer]);
         noteEscape(node.initializer);
       } else if (
-        applicationFile &&
         ts.isBinaryExpression(node) &&
         node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
         (ts.isIdentifier(node.left) ||
@@ -1664,6 +1671,14 @@ export function collectClassMethodMutations(
     }
     const nodes = new Set<ts.Node>();
     for (const cls of allClasses) {
+      // A generic class's declaration type is `Service<T>`, which no escaped
+      // `Service<string>` is assignable to, so the assignability test would
+      // drop it. Its specializations can all reach the same untyped code, so
+      // a generic class keeps its marks.
+      if ((cls.typeParameters?.nodes.length ?? 0) > 0) {
+        nodes.add(cls);
+        continue;
+      }
       const instance = escapeQuery(() => lowerer.checker.getTypeAtLocation(cls));
       if (instance === undefined) {
         nodes.add(cls);

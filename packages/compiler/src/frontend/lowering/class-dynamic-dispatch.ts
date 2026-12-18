@@ -5462,10 +5462,11 @@ export class ClassDynamicDispatch {
           invoke.method,
           invoke.args.length,
           // A spread call packs its arguments differently from a plain call
-          // of the same arity; the helper's parameter list and its static
-          // dispatch arm must not be shared between them (or between two
-          // spread sites with different positions/spellings).
-          ...(invoke.spreads ?? []).map((spread) => `${spread.arg}:${spread.what}`),
+          // of the same arity, so the position is part of the key. The source
+          // spelling is not: it only names the value in an error message, and
+          // it arrives as a parameter, so every site with the same layout
+          // shares one helper.
+          ...(invoke.spreads ?? []).map((spread) => String(spread.arg)),
           iterator?.fn,
           ...(iterator?.args.slice(1).map((argument) => typeKey(argument.type)) ?? []),
         ]);
@@ -5485,6 +5486,12 @@ export class ClassDynamicDispatch {
             }),
           );
           params.push({ localId: "p.calleeName", name: "calleeName", type: STRING });
+          for (const spread of [...(invoke.spreads ?? [])].sort((a, b) => a.arg - b.arg))
+            params.push({
+              localId: `p.spreadWhat.${spread.arg}`,
+              name: `spreadWhat${spread.arg}`,
+              type: STRING,
+            });
           const callback: IrFunction = {
             name: keyedHelperName(lowerer, "%dyn.class.callback", key),
             params: [params[0]!],
@@ -5597,6 +5604,14 @@ export class ClassDynamicDispatch {
                 type: STRING,
                 loc: expr.loc,
               },
+              ...[...(invoke.spreads ?? [])]
+                .sort((a, b) => a.arg - b.arg)
+                .map((spread) => ({
+                  kind: "strLit" as const,
+                  value: spread.what,
+                  type: STRING,
+                  loc: expr.loc,
+                })),
             ],
             type: DYN,
             loc: expr.loc,
@@ -10500,11 +10515,7 @@ export class ClassDynamicDispatch {
               : {
                   kind: "libCall",
                   fn: "dyn.packPushSpread",
-                  args: [
-                    packRef(),
-                    incoming[i]!,
-                    { kind: "strLit", value: what, type: STRING, loc },
-                  ],
+                  args: [packRef(), incoming[i]!, varRef(`p.spreadWhat.${i}`, STRING, loc)],
                   type: VOID,
                   loc,
                 },

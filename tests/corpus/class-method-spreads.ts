@@ -49,3 +49,21 @@ function fail(): number[] { events.push("throw"); throw new Error("stop"); }
 events.length = 0;
 try { receiver().collect(...fail(), ...values("unreachable", 8)); }
 catch (error) { console.log(error instanceof Error, events.join(",")); }
+
+// Two spread calls of one layout share a dispatch helper whatever their
+// variables are called: the spelling reaches the helper as a parameter, so the
+// error a non-iterable spread raises still names the site's own expression.
+function notIterable(): number[] {
+  return 1 as unknown as number[];
+}
+const firstValues: number[] = [1, 2];
+const secondValues: number[] = [3];
+console.log(collector.collect(...firstValues), collector.collect(...secondValues));
+for (const site of [1, 2]) {
+  const spreadSource = site === 1 ? notIterable : notIterable;
+  try {
+    collector.collect(...spreadSource());
+  } catch (error) {
+    console.log((error as Error).message);
+  }
+}

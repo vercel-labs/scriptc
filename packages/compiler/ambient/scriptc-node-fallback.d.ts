@@ -2160,6 +2160,8 @@ declare module "node:perf_hooks" {
   export interface IntervalHistogram extends Histogram {
     enable(): boolean;
     disable(): boolean;
+    /* Disables the histogram when the scope of a `using` declaration ends. */
+    [Symbol.dispose](): void;
   }
   export function monitorEventLoopDelay(options?: EventLoopMonitorOptions): IntervalHistogram;
   /* createHistogram's options and the RecordableHistogram its histograms

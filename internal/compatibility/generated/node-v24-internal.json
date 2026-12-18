@@ -82135,6 +82135,8 @@
           "tests/corpus/perf-entry-globals.cjs",
           "tests/corpus/perf-entry-object-tag.ts",
           "tests/corpus/perf-event-loop-utilization.ts",
+          "tests/corpus/perf-histogram-dispose.mjs",
+          "tests/corpus/perf-histogram-dispose.ts",
           "tests/corpus/perf-histogram-ewma.ts",
           "tests/corpus/perf-histogram-inference.ts",
           "tests/corpus/perf-hooks-event-loop-histogram.ts",
@@ -85295,8 +85297,12 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:perf_hooks"
+        "status": "supported",
+        "evidence": "compiler-feature:perf_hooks.histogram",
+        "tests": [
+          "tests/corpus/perf-histogram-dispose.ts",
+          "tests/corpus/perf-histogram-dispose.mjs"
+        ]
       },
       "anchorSource": "exact"
     },

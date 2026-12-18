@@ -4474,9 +4474,12 @@ function lowerNetSocketMethodCall(
       loc,
     };
     const declared = lowerer.mapTypeOf(lowerer.typeOf(call));
-    return declared === null || declared.kind === "dyn"
-      ? value
-      : lowerer.coerceInto(call, value, declared);
+    if (declared === null || declared.kind === "dyn") return value;
+    const nullable =
+      name === "getCipher"
+        ? (lowerer.withNullArmOf(lowerer.withUndefinedArm(declared)) ?? declared)
+        : declared;
+    return lowerer.coerceInto(call, value, nullable);
   }
   if (name === "getEphemeralKeyInfo" && args.length === 0) {
     // TLSSocket.getEphemeralKeyInfo(): an object, or null server-side and

@@ -95,6 +95,27 @@ export function programReplacesPunycodeUcs2Method(lowerer: Lowerer): boolean {
         : undefined;
     return isObject(receiver);
   };
+  /** Whether `node` hands the object somewhere the scan cannot follow, so a
+   * callee there may install a replacement this module cannot name. A call or
+   * constructor argument, a returned or stored value, and an object or array
+   * literal member all escape. */
+  const escapes = (node: ts.Expression): boolean => {
+    const parent = node.parent;
+    if (parent === undefined) return false;
+    // Object.assign({}, ucs2) and its kin only read the object: the call is a
+    // mutator of its first argument, which is not the object here.
+    const writerCall =
+      (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && writerCallee(parent);
+    if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && !writerCall)
+      return parent.arguments.nodes.some((arg) => !ts.isSpreadElement(arg) && arg === node);
+    if (ts.isReturnStatement(parent) && parent.expression === node) return true;
+    if (ts.isArrowFunction(parent) && parent.body === node) return true;
+    if (ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent)) return true;
+    if (ts.isPropertyAssignment(parent) && parent.initializer === node) return true;
+    if (ts.isArrayLiteralExpression(parent)) return true;
+    if (ts.isBinaryExpression(parent) && parent.right === node) return true;
+    return false;
+  };
   /** The calls that write a member of their first argument, as
    * builtin-member-writes.ts lists them. */
   const isWriteCall = (holder: string, method: string): boolean => {
@@ -103,6 +124,15 @@ export function programReplacesPunycodeUcs2Method(lowerer: Lowerer): boolean {
     if (holder === "Reflect")
       return method === "defineProperty" || method === "set" || method === "deleteProperty";
     return false;
+  };
+  /** Whether `call` is a mutator call on the global Object or Reflect, whose
+   * first argument is the target it writes. */
+  const writerCallee = (call: ts.CallExpression | ts.NewExpression): boolean => {
+    const callee = withoutParenthesesTypeWrappers(call.expression);
+    if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression)) return false;
+    const holder = callee.expression.text;
+    if (!isWriteCall(holder, callee.name.text)) return false;
+    return stdlibGlobalNameOf(lowerer, callee.expression) === holder;
   };
   /** Whether `call` writes a member of the ucs2 object. The key a write names
    * is read when it is a literal and is unknown otherwise (a computed key, a
@@ -141,6 +171,20 @@ export function programReplacesPunycodeUcs2Method(lowerer: Lowerer): boolean {
     if (ts.isCallExpression(node) && writesMethod(node)) {
       found = true;
       return;
+    }
+    // A value the scan cannot follow may reach code that installs a
+    // replacement: a call or constructor that takes the object (outside a
+    // write the scan recognizes), a returned or stored value. A later direct
+    // call then reads the member off the object, as Node does, instead of
+    // keeping the native entry point.
+    if (ts.isExpression(node) && isPunycodeUcs2ObjectExpr(lowerer, node, aliases)) {
+      const parent = node.parent;
+      const writerArgument =
+        parent !== undefined && ts.isCallExpression(parent) && writesMethod(parent);
+      if (!writerArgument && escapes(node)) {
+        found = true;
+        return;
+      }
     }
     ts.forEachChild(node, walk);
   };

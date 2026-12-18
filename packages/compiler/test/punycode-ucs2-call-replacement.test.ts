@@ -243,3 +243,72 @@ test("many writes through a long alias chain still find the replacement", async 
   // pin the answer.
   expect(elapsed).toBeLessThan(30_000);
 });
+
+test("an object handed to a callee the scan cannot follow keeps the live lookup", async () => {
+  // `install` writes whatever it is given, through a reflective call whose
+  // target the scan cannot name. The object escapes there, so the direct call
+  // below reads the member off it instead of the native entry point.
+  const module = await compileToIr([
+    'import * as punycode from "node:punycode";',
+    REPLACEMENT,
+    "function install(target: object, value: unknown): void {",
+    '  Reflect.set(target, "decode", value);',
+    "}",
+    "install(punycode.ucs2, f);",
+    'console.log(punycode.ucs2.decode("a").join(","));',
+    "",
+  ]);
+  const { lib, dyn } = calls(module);
+  expect(dyn).toContain("punycode.ucs2.decode");
+  expect(lib).not.toContain("punycode.ucs2Decode");
+});
+
+test("the object read back from a callee's argument answers the installed validator", async () => {
+  // The direct call and the extracted call both go through the object, so a
+  // validator installed reflectively runs for each.
+  const module = await compileToIr([
+    'import * as punycode from "node:punycode";',
+    REPLACEMENT,
+    'Object.defineProperty(punycode.ucs2, "decode", { value: f });',
+    "const extracted = punycode.ucs2.decode;",
+    'console.log(punycode.ucs2.decode("a").join(","), extracted("a").join(","));',
+    "",
+  ]);
+  const { lib, dyn } = calls(module);
+  expect(dyn).toContain("punycode.ucs2.decode");
+  expect(lib).not.toContain("punycode.ucs2Decode");
+  // Both spellings read the member: the extracted value is the object's
+  // current property, not the native function value.
+  const text = JSON.stringify(module);
+  expect(text).toContain('"key":{"kind":"strLit","value":"decode"');
+});
+
+test("a stored or returned object keeps the live lookup", async () => {
+  const stored = await compileToIr([
+    'import * as punycode from "node:punycode";',
+    REPLACEMENT,
+    "function replace(target: object, value: unknown): void {",
+    '  Reflect.set(target, "decode", value);',
+    "}",
+    "const holder = { ucs2: punycode.ucs2 };",
+    "replace(holder.ucs2, f);",
+    'console.log(punycode.ucs2.decode("a").join(","));',
+    "",
+  ]);
+  expect(calls(stored).dyn).toContain("punycode.ucs2.decode");
+
+  const returned = await compileToIr([
+    'import * as punycode from "node:punycode";',
+    REPLACEMENT,
+    "function ucs2(): object {",
+    "  return punycode.ucs2;",
+    "}",
+    "function replace(target: object, value: unknown): void {",
+    '  Reflect.set(target, "decode", value);',
+    "}",
+    "replace(ucs2(), f);",
+    'console.log(punycode.ucs2.decode("a").join(","));',
+    "",
+  ]);
+  expect(calls(returned).dyn).toContain("punycode.ucs2.decode");
+});

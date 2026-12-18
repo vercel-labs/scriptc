@@ -1,6 +1,12 @@
 import { expect, test } from "vitest";
 import { BOOL, F64, arrayOf, type IrExpr, type IrStmt, type IrType } from "../../ir/ir.js";
-import { lastUseRead, storedLastUseRead } from "./local-extents.js";
+import {
+  lastUseRead,
+  movedLastUseRead,
+  movedReturnRead,
+  returnMoveReads,
+  storedLastUseRead,
+} from "./local-extents.js";
 
 const loc = { file: "extents.ts", start: 0, end: 0 };
 const cell: IrType = { kind: "object", className: "Cell" };
@@ -79,6 +85,136 @@ test("repeated reads, loops and try statements keep the reference", () => {
     },
   ];
   expect(lastUseRead(looped, 0, "row")).toBeNull();
+});
+
+const union: IrType = { kind: "union", unionId: "u" };
+const wrapped = (value: IrExpr): IrExpr => ({
+  kind: "unionWrap",
+  unionId: "u",
+  tag: 1,
+  value,
+  type: union,
+  loc,
+});
+const set = (value: IrExpr): IrStmt => ({
+  kind: "arraySet",
+  arr: ref("out", arrayOf(union)),
+  index: { kind: "numLit", value: 0, type: F64, loc },
+  value,
+  loc,
+});
+
+test("a store through a union wrap keeps the read countable", () => {
+  // `out[0] = row!` wraps the reference into a nullable union: the wrap
+  // moves the payload, so the store still moves the binding.
+  const read = ref("row");
+  const stmts = [decl("row", fresh), set(wrapped(read))];
+  expect(storedLastUseRead(stmts, 0, "row")).toBe(read);
+});
+
+test("a store through an identity union retype keeps the read countable", () => {
+  // `out[0] = row as Cell | null` retypes the same pointer in place.
+  const read = ref("row", union);
+  const retyped: IrExpr = {
+    kind: "unionRetype",
+    fromId: "u",
+    unionId: "v",
+    tags: [0, 1],
+    value: read,
+    type: union,
+    loc,
+  };
+  const stmts = [decl("row", fresh), set(retyped)];
+  expect(storedLastUseRead(stmts, 0, "row")).toBe(read);
+});
+
+test("a tag test beside the consuming read blocks the move", () => {
+  const isTag = (value: IrExpr): IrExpr => ({
+    kind: "unionIsTag",
+    unionId: "u",
+    tag: 1,
+    negated: false,
+    value,
+    type: BOOL,
+    loc,
+  });
+  const then = ref("row");
+  const ternary = (else_: IrExpr): IrExpr => ({
+    kind: "ternary",
+    cond: isTag(ref("row", union)),
+    then,
+    else_,
+    type: cell,
+    loc,
+  });
+  const once = [decl("row", fresh), push("out", ternary(fresh))];
+  // The condition's tag test and the arm's value read are two reads: the
+  // test would reload the slot a move had cleared on some evaluation
+  // orders, so no move is allowed.
+  expect(lastUseRead(once, 0, "row")).toBeNull();
+  const twice = [decl("row", fresh), push("out", ternary(ref("row")))];
+  expect(lastUseRead(twice, 0, "row")).toBeNull();
+});
+
+test("a later field's tag test blocks the store move", () => {
+  // `{ first: row, same: row === null }`: storing the first field moves the
+  // reference, then the second field's test would reload the cleared slot.
+  const isTag = (value: IrExpr): IrExpr => ({
+    kind: "unionIsTag",
+    unionId: "u",
+    tag: 1,
+    negated: false,
+    value,
+    type: BOOL,
+    loc,
+  });
+  const lit: IrExpr = {
+    kind: "recordLit",
+    fields: [
+      { name: "first", value: wrapped(ref("row")) },
+      { name: "same", value: isTag(ref("row", union)) },
+    ],
+    type: cell,
+    loc,
+  };
+  const stmts = [decl("row", fresh), use(lit)];
+  expect(lastUseRead(stmts, 0, "row")).toBeNull();
+  expect(storedLastUseRead(stmts, 0, "row")).toBeNull();
+});
+
+test("a return through an identity union retype moves the binding", () => {
+  const read = ref("row", union);
+  const retyped: IrExpr = {
+    kind: "unionRetype",
+    fromId: "u",
+    unionId: "v",
+    tags: [0, 1],
+    value: read,
+    type: union,
+    loc,
+  };
+  const stmts = [decl("row", fresh), { kind: "return" as const, value: retyped, loc }];
+  expect(movedReturnRead(stmts, 0, "row")).toBe(read);
+  expect(movedLastUseRead(stmts, 0, "row")).toBe(read);
+});
+
+test("a return inside a try keeps the binding for its finally", () => {
+  const read = ref("row", union);
+  const stmts = [
+    decl("row", fresh),
+    {
+      kind: "tryCatch" as const,
+      tryBody: [{ kind: "return" as const, value: read, loc }],
+      catchBody: null,
+      catchLocalId: null,
+      finallyBody: [use(ref("row"))],
+      loc,
+    },
+  ];
+  // The finally runs after the return value is evaluated and can read the
+  // binding, so a return inside a try is never a move.
+  expect(returnMoveReads(stmts, "row")).toEqual([]);
+  expect(movedLastUseRead(stmts, 0, "row")).toBeNull();
 });
 
 test("parameters count rebound locals as derived only when asked", () => {

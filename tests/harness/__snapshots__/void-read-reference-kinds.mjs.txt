@@ -1,0 +1,27 @@
+void-read-reference-kinds.mjs:6:38 - error SC1090: the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet
+
+  5 | 
+  6 | function byTypeof() { return Boolean(value()); }
+    |                                      ^~~~~~~
+  7 | console.log("t", typeof byTypeof);
+
+void-read-reference-kinds.mjs:9:43 - error SC1090: the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet
+
+   8 | 
+   9 | function byComputedKey() { return Boolean(value()); }
+     |                                           ^~~~~~~
+  10 | const key = "byComputedKey";
+
+void-read-reference-kinds.mjs:14:42 - error SC1090: the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet
+
+  13 | 
+  14 | function byClassField() { return Boolean(value()); }
+     |                                          ^~~~~~~
+  15 | class C { field = byClassField; }
+
+void-read-reference-kinds.mjs:18:39 - error SC1090: the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet
+
+  17 | 
+  18 | function byDefault() { return Boolean(value()); }
+     |                                       ^~~~~~~
+  19 | const { at = byDefault } = {};

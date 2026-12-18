@@ -26,7 +26,26 @@ import {
 } from "../../../ir/ir.js";
 import type { Lowerer } from "../lowerer.js";
 
-export function lowerWorkerMetadata(lowerer: Lowerer, member: string, loc: SrcLoc): IrExpr | null {
+export function lowerWorkerMetadata(
+  lowerer: Lowerer,
+  member: string,
+  loc: SrcLoc,
+  synthetic = false,
+): IrExpr | null {
+  const value = lowerWorkerMetadataValue(lowerer, member, loc);
+  // A worker_threads member value means the program runs or reads worker
+  // state: prepared to run on a worker thread, it keeps its generated storage
+  // thread-local (ir.ts workerThreads). Port-only shapes below do not.
+  //
+  // `synthetic` marks a call that builds a module object's member table
+  // (the process object's builtin loader lists worker_threads members, and a
+  // namespace value lists them for its getter): listing a member is not the
+  // program reading it, so it does not decide the fact.
+  if (value !== null && !synthetic) lowerer.workerThreads = true;
+  return value;
+}
+
+function lowerWorkerMetadataValue(lowerer: Lowerer, member: string, loc: SrcLoc): IrExpr | null {
   switch (member) {
     case "SHARE_ENV":
       // The env option's "share the parent's environment" marker. The worker
@@ -169,6 +188,9 @@ function lowerStaticWorkerNew(
   }
   refuseWorkerShape(lowerer, expression, [path], args);
   lowerer.usesWorkers = true;
+  // This Worker can run compiled code on another thread: the program's own
+  // mutable storage is thread-local (ir.ts workerThreads).
+  lowerer.workerThreads = true;
   const loc = locOf(expression);
   const options = args[1] ? lowerer.lowerExprExpecting(args[1], DYN) : workerUndefinedOptions(loc);
   const create = workerCreate(root, path, options, loc);
@@ -218,6 +240,7 @@ function lowerBoundedWorkerNew(
     args,
   );
   lowerer.usesWorkers = true;
+  lowerer.workerThreads = true;
   const loc = locOf(expression);
   const entry = lowerer.declareHiddenLocal("%workerEntry", DYN);
   const entryPath = lowerer.declareHiddenLocal("%workerEntryPath", STRING);

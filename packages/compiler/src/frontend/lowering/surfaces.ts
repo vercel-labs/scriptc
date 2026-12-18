@@ -31,6 +31,7 @@ import { isJsSourceFile, isNodeTypesPath, requireSpecOf } from "../program.js";
 import { ZLIB_CONSTANTS } from "./zlib-constants.js";
 import { NODE_BUILTIN_MODULES_V24, V8_MEMBER_REASON } from "../builtin-modules.js";
 import { globalObjectMember } from "./global-object-names.js";
+import { bindingNeverReassigned } from "../binding-writes.js";
 
 /** zlib stream instances: runtime Transform streams (scr_zlib_stream.c). */
 const ZLIB_STREAM: IrType = { kind: "object", className: "%Transform" };
@@ -3100,11 +3101,11 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
     // carry canonical shapes and route the dispatch). The Channel method
     // surface lowers through lowerDiagnosticsChannelMethodCall/lowerDiagnosticsChannelProperty.
     // node:async_hooks — the hook registry and the execution-id reads. The
-    // callbacks object crosses as a dyn value and AsyncHook values are f64
-    // handles (type-mapper.ts), so the members lower in
+    // callbacks object crosses as a dyn value and AsyncHook values are
+    // checked-dynamic handles (type-mapper.ts), so the members lower in
     // lowerAsyncHooksMethodCall/lowerAsyncHooksCall.
     async_hooks: {
-      createHook: { fn: "ah.createHook", params: [DYN], result: F64 },
+      createHook: { fn: "ah.createHook", params: [DYN], result: DYN },
       executionAsyncId: { fn: "ah.executionId", params: [], result: F64 },
       triggerAsyncId: { fn: "ah.triggerId", params: [], result: F64 },
       executionAsyncResource: { fn: "ah.executionResource", params: [], result: DYN },
@@ -3620,15 +3621,22 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "stdlib.atomics",
       kind: "stdlib",
       name: "Atomics",
-      fns: ["atomics.op", "atomics.wait", "atomics.notify"],
-      note: "8-, 16- and 32-bit integer operations, plus Int32Array wait and notify",
+      fns: ["atomics.op", "atomics.wait", "atomics.waitAsync", "atomics.notify"],
+      note: "8-, 16- and 32-bit integer operations, plus Int32Array wait, waitAsync and notify",
     },
     {
       id: "node-builtin.fs.callbacks",
       kind: "node-builtin",
-      name: "fs error-first callbacks",
+      name: "fs callbacks and function values",
       fns: ["fs.callbackValue", "fs.callbackCall", "fs.callbackGlob"],
-      note: "native filesystem callbacks, including stored platform adapter functions",
+      note: "native filesystem callbacks and stored function values (statSync, lstatSync, readFileSync, writeFileSync, readdirSync, openSync, existsSync, rmSync, mkdirSync and mkdtempSync), including stored platform adapter functions",
+    },
+    {
+      id: "node-builtin.fs.streamTest",
+      kind: "node-builtin",
+      name: "fs stream class tests",
+      fns: ["fs.streamIs", "fs.streamIsDyn"],
+      note: "instanceof and class tests over the runtime's stdio and file stream handles",
     },
     // fs.Utf8Stream lowers in lowerUtf8StreamNew, ahead of the module
     // table (the ambient declaration's constructor value).
@@ -4097,7 +4105,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "node-builtin.process.hrtime",
       kind: "node-builtin",
       name: "process.hrtime",
-      fns: ["process.hrtimeValue"],
+      fns: ["process.hrtimeValue", "process.hrtimeBigInt"],
       note: "native monotonic tuple clock and bigint member; direct calls and stored JavaScript callable values",
     },
     {
@@ -4131,7 +4139,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       kind: "node-builtin",
       name: "process.features",
       fns: ["process.features"],
-      note: "Node's feature flags as booleans that describe the compiled binary: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
+      note: "Node's feature flags as the mutable object Node exposes: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
     },
     {
       id: "node-builtin.process.chdir",
@@ -4320,21 +4328,21 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "node-builtin.process.isTTY",
       kind: "node-builtin",
       name: "process.isTTY",
-      fns: ["process.isTTY", "process.isTTYValue"],
+      fns: ["process.isTTY", "process.isTTYValue", "process.isTTYOf"],
       note: "the isTTY read on process.stdin/stdout/stderr — one surface across the three streams",
     },
     {
       id: "node-builtin.process.columns",
       kind: "node-builtin",
       name: "process.columns",
-      fns: ["process.columns"],
+      fns: ["process.columns", "process.columnsOf"],
       note: "the columns read on the process stdio streams (terminal geometry)",
     },
     {
       id: "node-builtin.process.rows",
       kind: "node-builtin",
       name: "process.rows",
-      fns: ["process.rows"],
+      fns: ["process.rows", "process.rowsOf"],
       note: "the rows read on process.stdout/stderr (terminal geometry)",
     },
     {
@@ -4640,6 +4648,39 @@ export const FS_CALLBACK_VALUE_LENGTHS: Readonly<Record<string, number | undefin
   readdir: 3,
 };
 
+/** The `length` Node's synchronous filesystem functions carry
+ * (`fs.writeFileSync.length` is 3). The value adapters report it through
+ * Function.length and their name through Function.name. */
+export const FS_SYNC_VALUE_LENGTHS: Readonly<Record<string, number | undefined>> = {
+  statSync: 1,
+  lstatSync: 1,
+  readFileSync: 2,
+  writeFileSync: 3,
+  readdirSync: 2,
+  openSync: 3,
+  existsSync: 1,
+  rmSync: 2,
+  mkdirSync: 2,
+  mkdtempSync: 2,
+  createReadStream: 2,
+  createWriteStream: 2,
+};
+
+/** The synchronous members whose value is the checked-dynamic function the
+ * fs.callbackValue entry dispatches (the stream factories and existsSync
+ * keep lifted adapters of their own). */
+export const FS_SYNC_VALUE_MEMBERS: ReadonlySet<string> = new Set([
+  "statSync",
+  "lstatSync",
+  "readFileSync",
+  "writeFileSync",
+  "readdirSync",
+  "openSync",
+  "rmSync",
+  "mkdirSync",
+  "mkdtempSync",
+]);
+
 /** One member's fence hint, own-property-safe (a collision would print an
  * inherited function into the diagnostic text). */
 export function builtinFenceHintOf(module: string, member: string): string | undefined {
@@ -4754,23 +4795,10 @@ export const BUILTIN_MODULE_FENCE_HINTS: Record<
       "Node's setFips(true) succeeds, getFips() answers 1, and later crypto fetches fail with " +
       "ERR_OSSL_EVP_UNSUPPORTED, so this runtime cannot match it — getFips() answers 0 here",
   },
-  http2: {
-    connect:
-      "HTTP/2 client sessions have no lowering — the lowered http2 surface is the SERVER side: " +
-      "createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 only " +
-      "(ALPN never offers h2 — h2-capable clients negotiate down); an HTTP/1.1 client is https.request",
-    createServer:
-      "cleartext (h2c) servers have no lowering — the lowered http2 surface is " +
-      "createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 over TLS " +
-      "(plain HTTP/1.1 is http.createServer)",
-  },
   tls: {
     createSecureContext:
       "the lowered form is createSecureContext({ cert, key }) — an opaque SecureContext handle " +
       "for SNI callbacks (http2.createSecureServer accepts SNICallback); other options fence by name",
-    connect:
-      "the lowered TLS client is https.request({ hostname, port, path, method, ca?, rejectUnauthorized? }); " +
-      "raw tls.connect sockets have no lowering yet",
   },
 };
 
@@ -4973,9 +5001,10 @@ export function stdlibMemberFence(lowerer: Lowerer, access: ts.PropertyAccessExp
       "localeCompare stance: code-unit order, no collation) — what lowers: Intl.NumberFormat " +
       "and Intl.DateTimeFormat objects with format(), the toLocaleString(), " +
       "toLocaleDateString() and toLocaleTimeString() forms with a locale and options (the " +
-      "default locale, or one string tag validated and negotiated as Node does), and " +
-      "Intl.Segmenter with grapheme or word granularity; sentence segmentation, " +
-      "resolvedOptions, locale lists, and the remaining Intl constructors remain unsupported";
+      "default locale, or one string tag validated and negotiated as Node does), " +
+      "Intl.NumberFormat's resolvedOptions(), and Intl.Segmenter with grapheme or word " +
+      "granularity; sentence segmentation, DateTimeFormat/ListFormat resolvedOptions, " +
+      "locale lists, and the remaining Intl constructors remain unsupported";
   } else if (container === "Object" && member === "assign") {
     hint =
       "spread instead: { ...a, ...b } builds the merged record; what lowers: the empty-target " +
@@ -5109,8 +5138,10 @@ export function isStdlibSymbol(lowerer: Lowerer, symbol: ts.Symbol | undefined):
  *   - the `global` identifier — Node's alias of globalThis — and
  *     `globalThis` itself both canonicalize to "globalThis";
  *   - a property read off globalThis (`globalThis.process`,
- *     `global.process`) — `declare var` globals ARE properties of
- *     `typeof globalThis`, same symbol either way;
+ *     `global.process`), optional or not (`globalThis?.process`): the
+ *     global object is never nullish, so the guard cannot short-circuit
+ *     and the read is the plain one — `declare var` globals ARE
+ *     properties of `typeof globalThis`, same symbol either way;
  *   - a local alias binding (`const process = globalThis.process`, the
  *     tamper-guard prologue) registered in stdlibGlobalAliases;
  *   - a const binding of the Map or Set constructor (`const M = Map`,
@@ -5124,6 +5155,46 @@ export function identifierReadSymbol(lowerer: Lowerer, expr: ts.Identifier): ts.
       lowerer.checker.getSymbolAtLocation(expr)
     );
   return lowerer.checker.getSymbolAtLocation(expr);
+}
+
+const HTTP_WEB_PLATFORM_GLOBALS: ReadonlySet<string> = new Set([
+  "WebSocket",
+  "CloseEvent",
+  "MessageEvent",
+]);
+
+/** The static member name a dot or a literal-keyed bracket read names
+ * (`mod.member`, `mod["member"]`), or null for every other key. */
+function httpMemberNameOf(expr: ts.Expression): string | null {
+  if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
+  if (!ts.isElementAccessExpression(expr) || expr.questionDotToken !== undefined) return null;
+  const key = expr.argumentExpression;
+  return ts.isStringLiteralLike(key) ? key.text : null;
+}
+
+/** Whether `module`'s member `member` is one of the web-platform globals
+ * `node:http` re-exports in Node 24 (HTTP_WEB_PLATFORM_GLOBALS). */
+export function isHttpWebPlatformMember(module: string | null, member: string): boolean {
+  return module === "http" && HTTP_WEB_PLATFORM_GLOBALS.has(member);
+}
+
+/** The web-platform global a `node:http` member read names, or null. The
+ * member is one of HTTP_WEB_PLATFORM_GLOBALS read through a binding of the
+ * module (a namespace or default import, an import-equals, a require result),
+ * by dot or by a literal bracket key, so every spelling the module offers
+ * answers the global's lowering and the same value at each. */
+export function httpWebPlatformGlobalOf(lowerer: Lowerer, expr: ts.Expression): string | null {
+  const access = withoutParenthesesTypeWrappers(expr);
+  const name = httpMemberNameOf(access);
+  if (name === null || !HTTP_WEB_PLATFORM_GLOBALS.has(name)) return null;
+  let module: string | null = null;
+  if (ts.isPropertyAccessExpression(access)) {
+    module = lowerer.builtinMemberOf(access)?.module ?? null;
+  } else if (ts.isElementAccessExpression(access)) {
+    const receiver: ts.Expression = access.expression;
+    module = lowerer.builtinNamespaceModuleOf(receiver);
+  }
+  return isHttpWebPlatformMember(module, name) ? name : null;
 }
 
 export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): string | null {
@@ -5184,10 +5255,12 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
     }
     return ts.symbolName(resolved) === "global" ? "globalThis" : ts.symbolName(resolved);
   }
-  if (ts.isPropertyAccessExpression(expr) && !expr.questionDotToken) {
+  if (ts.isPropertyAccessExpression(expr)) {
     // The buffer module's Buffer (`require("buffer").Buffer`, `buffer_1.Buffer`)
     // is the global constructor.
     if (bufferNamespaceMember(lowerer, expr)) return "Buffer";
+    const httpGlobal = httpWebPlatformGlobalOf(lowerer, expr);
+    if (httpGlobal !== null) return httpGlobal;
     // A cast of the global object (`(globalThis as { Buffer?: B }).Buffer`,
     // `(globalThis as any).Buffer`) changes only its static type: the
     // member is the global object's own.
@@ -5215,6 +5288,7 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
     if (!symbol || !lowerer.isStdlibSymbol(symbol)) return null;
     return ts.symbolName(symbol) === "global" ? "globalThis" : ts.symbolName(symbol);
   }
+  if (ts.isElementAccessExpression(expr)) return httpWebPlatformGlobalOf(lowerer, expr);
   return null;
 }
 
@@ -5224,14 +5298,16 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
  * is the global's own, so everything that recognizes the bare name by text
  * and provenance recognizes this node as well. `globalThis.fetch(…)` is
  * then the call `fetch(…)` is, and `new globalThis.URL(…)` already takes
- * its class this way. Null for an optional read, for a member that is no
+ * its class this way. An optional step off the global object
+ * (`globalThis?.fetch`) is the same read once the chain lowering admitted
+ * the guard. Null for an un-admitted optional read, for a member that is no
  * standard-library global (a script's own `var`), and for the global
  * object's names for itself. */
 export function globalObjectMemberName(
   lowerer: Lowerer,
   expr: ts.Expression,
 ): ts.Identifier | null {
-  if (!ts.isPropertyAccessExpression(expr) || expr.questionDotToken) return null;
+  if (!ts.isPropertyAccessExpression(expr) || lowerer.chainBlocked(expr)) return null;
   if (!ts.isIdentifier(expr.name)) return null;
   // Most member reads have another receiver: decide those by spelling
   // before asking the checker.
@@ -5284,25 +5360,334 @@ export function stdlibGlobalMember(
  * nothing. Only the globals with lowered member surfaces alias this
  * way; aliasing, say, `Math` would change nothing (its members lower
  * by receiver too). Returns true when recognized. */
+
+/** The function or source file a node runs in. */
+function runtimeScopeOf(node: ts.Node): ts.Node | undefined {
+  for (let n: ts.Node | undefined = node; n !== undefined; n = n.parent) {
+    if (ts.isSourceFile(n) || ts.isFunctionLike(n)) return n;
+  }
+  return undefined;
+}
+
+/** Whether a node sits directly in a function body or the source file. */
+function unconditionalOwner(owner: ts.Node | undefined): boolean {
+  return (
+    owner !== undefined &&
+    (ts.isSourceFile(owner) ||
+      (ts.isBlock(owner) && owner.parent !== undefined && ts.isFunctionLike(owner.parent)))
+  );
+}
+
+/** The statement holding `node`. */
+function enclosingStatementOf(node: ts.Node): ts.Node | undefined {
+  let n: ts.Node | undefined = node;
+  while (n !== undefined && n.parent !== undefined && !ts.isStatement(n)) n = n.parent;
+  return n === node ? undefined : n;
+}
+
+/** Whether every direct call of `fn` runs in `scope` after `after`, and the
+ * function is never used as a value: a reference could run before the
+ * initializer. */
+function functionCalledOnlyAfter(
+  lowerer: Lowerer,
+  fn: ts.FunctionDeclaration,
+  scope: ts.Node,
+  after: number,
+): boolean {
+  if (fn.name === undefined) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(fn.name);
+  if (symbol === undefined) return false;
+  const name = fn.name.text;
+  let calls = 0;
+  let ok = true;
+  const visit = (n: ts.Node): void => {
+    if (!ok) return;
+    if (ts.isIdentifier(n) && n.text === name && n !== fn.name) {
+      const sym = lowerer.checker.getSymbolAtLocation(n);
+      if (sym === symbol) {
+        const parent = n.parent;
+        if (parent === undefined || !ts.isCallExpression(parent) || parent.expression !== n) {
+          ok = false;
+        } else if (n.getStart() <= after || runtimeScopeOf(parent) !== scope) {
+          ok = false;
+        } else {
+          calls++;
+        }
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  ts.forEachChild(ts.getSourceFileOfNode(fn), visit);
+  return ok && calls > 0;
+}
+
+/** Whether a non-const binding's initializer provably ran before `use`
+ * reads it. The declaration must sit directly in a function body or the
+ * source file. A use in the same scope must follow it. A use in a nested
+ * function is safe when the function is an expression or arrow created after
+ * the initializer, or a declaration every direct call of which runs in the
+ * same scope after it. Anything else keeps the checked lane. */
+function bindingInitializerDominates(
+  lowerer: Lowerer,
+  symbol: ts.Symbol,
+  decl: ts.Node,
+  use: ts.Node | undefined,
+): boolean {
+  if (use === undefined || !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
+    return false;
+  let statement: ts.Node | undefined = decl;
+  while (statement !== undefined && !ts.isVariableStatement(statement))
+    statement = statement.parent;
+  if (statement === undefined || !unconditionalOwner(statement.parent)) return false;
+  const initEnd = statement.getEnd();
+  const scope = runtimeScopeOf(decl);
+  if (scope === undefined) return false;
+  if (runtimeScopeOf(use) === scope) return use.getStart() > initEnd;
+  const fn = runtimeScopeOf(use);
+  if (fn === undefined || fn === scope) return false;
+  if (ts.isFunctionDeclaration(fn)) return functionCalledOnlyAfter(lowerer, fn, scope, initEnd);
+  if (!ts.isFunctionLike(fn)) return false;
+  const created = enclosingStatementOf(fn);
+  return (
+    created !== undefined &&
+    unconditionalOwner(created.parent) &&
+    runtimeScopeOf(created) === scope &&
+    created.getStart() > initEnd
+  );
+}
+
+/** The initializer of a never-reassigned `let` binding declared directly
+ * with a value. Null for any other binding. */
+function letBindingInitializer(lowerer: Lowerer, id: ts.Identifier): ts.Expression | null {
+  const symbol = lowerer.checker.getSymbolAtLocation(id);
+  const decl = symbol?.declarations[0];
+  if (
+    symbol === undefined ||
+    decl === undefined ||
+    !ts.isVariableDeclaration(decl) ||
+    decl.initializer === undefined
+  )
+    return null;
+  const list = decl.parent;
+  if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.Let) === 0) return null;
+  if (!bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)) return null;
+  return decl.initializer;
+}
+
+/** Whether a never-reassigned let binding's initializer provably names the
+ * module's own object or its webcrypto member. Such a binding can hold only
+ * the module, or be in its temporal dead zone, so a use may take the fast
+ * path after reading the binding: the read throws where Node throws. */
+export function letBindingNamesCrypto(lowerer: Lowerer, id: ts.Identifier): boolean {
+  const init = letBindingInitializer(lowerer, id);
+  return (
+    init !== null &&
+    (isCryptoModuleReceiver(lowerer, init, new Set(), undefined, true) ||
+      isWebcryptoObject(lowerer, init, new Set(), undefined, true))
+  );
+}
+
+/** Whether a never-reassigned let binding's initializer provably names the
+ * module object itself, not its webcrypto member. */
+export function letBindingNamesModule(lowerer: Lowerer, id: ts.Identifier): boolean {
+  const init = letBindingInitializer(lowerer, id);
+  return init !== null && isCryptoModuleReceiver(lowerer, init, new Set(), undefined, true);
+}
+
+/** Whether `expr` is the node:crypto module object with provable provenance:
+ * the crypto global, a namespace import of the module, a require binding of
+ * it, or an import-equals of it. An expression merely TYPED as the module
+ * (a call result, a parameter) is not one: a WebCrypto alias declaration
+ * emits no code, so its receiver must be the module's own object for the
+ * evaluation to be droppable. */
+export function isCryptoModuleReceiver(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen = new Set<ts.Symbol>(),
+  use?: ts.Node,
+  trusted = false,
+): boolean {
+  const e = withoutParenthesesTypeWrappers(expr);
+  const cryptoSpecifier = (spec: string | null | undefined): boolean =>
+    spec === "crypto" || spec === "node:crypto";
+  if (ts.isCallExpression(e)) return cryptoSpecifier(requireSpecOf(e));
+  if (!ts.isIdentifier(e)) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(e);
+  const decl = symbol?.declarations[0];
+  if (decl === undefined) return false;
+  if (ts.isNamespaceImport(decl)) {
+    const parent = decl.parent?.parent;
+    const spec =
+      parent !== undefined && ts.isImportDeclaration(parent) ? parent.moduleSpecifier : undefined;
+    return cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null);
+  }
+  if (ts.isImportClause(decl)) {
+    // A default import of the module object (`import crypto from "node:crypto"`).
+    const importDecl = decl.parent;
+    const spec =
+      importDecl !== undefined && ts.isImportDeclaration(importDecl)
+        ? importDecl.moduleSpecifier
+        : undefined;
+    return cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null);
+  }
+  if (ts.isImportSpecifier(decl)) {
+    // `import { default as crypto } from "node:crypto"` binds the module
+    // object through a named import whose imported name is "default".
+    const imported = decl.propertyName ?? decl.name;
+    const parent = decl.parent?.parent?.parent;
+    const spec =
+      parent !== undefined && ts.isImportDeclaration(parent) ? parent.moduleSpecifier : undefined;
+    return (
+      ts.isIdentifier(imported) &&
+      imported.text === "default" &&
+      cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null)
+    );
+  }
+  if (ts.isImportEqualsDeclaration(decl)) {
+    const ref = decl.moduleReference;
+    const spec =
+      ts.isExternalModuleReference(ref) && ts.isStringLiteral(ref.expression)
+        ? ref.expression.text
+        : null;
+    return cryptoSpecifier(spec);
+  }
+  if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
+    // Follow a const binding, or a let/var the program never reassigns: a
+    // reassigned binding can hold anything later.
+    const list = decl.parent;
+    const constBinding =
+      ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+    if (symbol === undefined) return false;
+    if (
+      !constBinding &&
+      !(trusted
+        ? bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)
+        : bindingInitializerDominates(lowerer, symbol, decl, use))
+    )
+      return false;
+    if (cryptoSpecifier(requireSpecOf(decl.initializer))) return true;
+    if (seen.has(symbol)) return false;
+    seen.add(symbol);
+    return isCryptoModuleReceiver(lowerer, decl.initializer, seen, use, trusted);
+  }
+  return false;
+}
+
+/** The crypto module export a binding names after following import aliases
+ * and re-exports: "webcrypto" or "subtle" for the module's own exports. A
+ * user module's own binding of that name resolves to a user declaration and
+ * answers null. */
+export function cryptoModuleMemberOfBinding(
+  lowerer: Lowerer,
+  id: ts.Identifier,
+): "webcrypto" | "subtle" | null {
+  const symbol = lowerer.checker.getSymbolAtLocation(id);
+  if (symbol === undefined) return null;
+  const resolved =
+    (symbol.flags & ts.SymbolFlags.Alias) !== 0 ? lowerer.checker.getAliasedSymbol(symbol) : symbol;
+  if (!lowerer.isStdlibSymbol(resolved)) return null;
+  const name = ts.symbolName(resolved);
+  return name === "webcrypto" || name === "subtle" ? name : null;
+}
+
+/** Whether `expr` is the module's `webcrypto` object with provable
+ * provenance: `<module>.webcrypto` over a provable receiver, a named import
+ * of it, or a destructured require binding of it. */
+export function isWebcryptoObject(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen = new Set<ts.Symbol>(),
+  use?: ts.Node,
+  trusted = false,
+): boolean {
+  const e = withoutParenthesesTypeWrappers(expr);
+  const cryptoSpecifier = (spec: string | null | undefined): boolean =>
+    spec === "crypto" || spec === "node:crypto";
+  if (ts.isPropertyAccessExpression(e) && !e.questionDotToken && e.name.text === "webcrypto")
+    return isCryptoModuleReceiver(lowerer, e.expression, new Set(), use, trusted);
+  if (ts.isElementAccessExpression(e) && !e.questionDotToken) {
+    const key = withoutParentheses(e.argumentExpression);
+    if (ts.isStringLiteralLike(key) && key.text === "webcrypto")
+      return isCryptoModuleReceiver(lowerer, e.expression, new Set(), use, trusted);
+  }
+  if (!ts.isIdentifier(e)) return false;
+  if (cryptoModuleMemberOfBinding(lowerer, e) === "webcrypto") return true;
+  const symbol = lowerer.checker.getSymbolAtLocation(e);
+  const decl = symbol?.declarations[0];
+  if (decl === undefined) return false;
+  if (ts.isImportSpecifier(decl)) {
+    const imported = decl.propertyName ?? decl.name;
+    const parent = decl.parent?.parent?.parent;
+    const spec =
+      parent !== undefined && ts.isImportDeclaration(parent) ? parent.moduleSpecifier : undefined;
+    return (
+      ts.isIdentifier(imported) &&
+      imported.text === "webcrypto" &&
+      cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null)
+    );
+  }
+  if (ts.isBindingElement(decl)) {
+    // A destructuring keeps the module's own object while the binding is
+    // const or never reassigned.
+    const name = decl.propertyName ?? decl.name;
+    const declarator = decl.parent?.parent;
+    if (declarator === undefined || !ts.isVariableDeclaration(declarator)) return false;
+    const list = declarator.parent;
+    const constBinding =
+      ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+    if (
+      symbol === undefined ||
+      (!constBinding && !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
+    )
+      return false;
+    const init = declarator.initializer;
+    return (
+      ts.isIdentifier(name) &&
+      name.text === "webcrypto" &&
+      cryptoSpecifier(init ? requireSpecOf(init) : null)
+    );
+  }
+  if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
+    // A binding of the module's webcrypto object (`const w = crypto.webcrypto`)
+    // is followed while it is const or never reassigned.
+    const list = decl.parent;
+    const constBinding =
+      ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+    if (symbol === undefined || seen.has(symbol)) return false;
+    if (
+      !constBinding &&
+      !(trusted
+        ? bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)
+        : bindingInitializerDominates(lowerer, symbol, decl, use))
+    )
+      return false;
+    seen.add(symbol);
+    return isWebcryptoObject(lowerer, decl.initializer, seen, use, trusted);
+  }
+  return false;
+}
+
 /** The WebCrypto object a `const` initializer names: the `subtle` member of
  * a Crypto receiver ("crypto.subtle"), or node:crypto's `webcrypto` member
- * ("crypto", the Crypto object). Null for anything else. */
+ * ("crypto", the Crypto object). The receiver must have provable module
+ * provenance (isCryptoModuleReceiver); anything else keeps its ordinary
+ * lane, so its own evaluation happens. Null for every other initializer. */
 function webcryptoAliasNameOf(lowerer: Lowerer, expr: ts.Expression): string | null {
   let e = expr;
   while (ts.isParenthesizedExpression(e)) e = e.expression;
   if (!ts.isPropertyAccessExpression(e) || e.questionDotToken) return null;
   if (e.name.text === "subtle") {
-    const member = lowerer.builtinMemberOf(e);
-    if (member?.module === "crypto" && member.member === "subtle") return "crypto.subtle";
+    // The crypto global, the module namespace (its `subtle` is the same
+    // object) and a Crypto object all answer the module's subtle.
     if (stdlibGlobalNameOf(lowerer, e.expression) === "crypto") return "crypto.subtle";
-    if (ts.isPropertyAccessExpression(e.expression)) {
-      const receiver = lowerer.builtinMemberOf(e.expression);
-      if (receiver?.module === "crypto" && receiver.member === "webcrypto") return "crypto.subtle";
-    }
+    if (isCryptoModuleReceiver(lowerer, e.expression, new Set(), expr)) return "crypto.subtle";
+    if (isWebcryptoObject(lowerer, e.expression, new Set(), expr)) return "crypto.subtle";
     return null;
   }
-  const member = lowerer.builtinMemberOf(e);
-  if (member?.module === "crypto" && member.member === "webcrypto") return "crypto";
+  // Only the module's `webcrypto` member names the Crypto object; another
+  // member of the same chain is not this alias.
+  if (e.name.text !== "webcrypto") return null;
+  if (isWebcryptoObject(lowerer, e, new Set(), expr)) return "crypto";
   return null;
 }
 
@@ -5310,18 +5695,17 @@ function webcryptoAliasNameOf(lowerer: Lowerer, expr: ts.Expression): string | n
  * code, so an awaited initializer (a literal import's microtask hop) would
  * be dropped; such declarations keep their ordinary lane. */
 function containsAwait(node: ts.Node): boolean {
-  // An explicit stack: the walk visits a program's whole initializer, and a
-  // deeply nested expression (a 7000-level cast chain) would overflow the
-  // call stack before the lowering's own depth fence reports it.
-  const pending: ts.Node[] = [node];
-  while (pending.length > 0) {
-    const n = pending.pop()!;
-    if (ts.isAwaitExpression(n)) return true;
-    ts.forEachChild(n, (child) => {
-      pending.push(child);
-    });
-  }
-  return false;
+  let found = false;
+  // Iterative walking keeps absurd nesting (the binderBinaryExpressionStress
+  // program) from overflowing the stack before the lowering's nesting fence.
+  ts.walkPreorder(node, (child) => {
+    if (ts.isAwaitExpression(child)) {
+      found = true;
+      return "stop";
+    }
+    return undefined;
+  });
+  return found;
 }
 
 export function stdlibGlobalAliasNameOf(

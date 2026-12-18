@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-hook-define-class-accessor-final/main.cjs"
+ ],
+ "diags": []
+}

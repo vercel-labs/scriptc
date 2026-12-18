@@ -46,7 +46,7 @@ export const REFRESH_COMMAND = "node scripts/refresh-cli-profile.mjs --tsc-ts <t
  * comparable match, so it gets neither. */
 export function judgeProfileMatch(
   match,
-  { layoutMatchesProfile = true, recorded = undefined } = {},
+  { layoutMatchesProfile = true, recorded = undefined, strict = true } = {},
 ) {
   const profiled = match.annotated + match.mismatched;
   const share = profiled === 0 ? 0 : match.annotated / profiled;
@@ -70,12 +70,24 @@ export function judgeProfileMatch(
       : "");
   if (match.unknownPartitions > 0 || !layoutMatchesProfile) return { summary };
   const failure = recorded === undefined ? null : judgeProfileRecord(match, recorded);
-  const fail = failure === null ? {} : { failure };
-  if (share < WARN_BELOW)
-    return {
-      summary,
-      warning: `the native compiler profile matches ${percent}% of the functions it describes, below ${WARN_BELOW * 100}%; refresh packages/compiler/native/cli.profdata.gz with \`${REFRESH_COMMAND}\` on a Linux x64 host and commit it`,
-      ...fail,
-    };
-  return { summary, ...fail };
+  const stale =
+    failure === null
+      ? null
+      : strict
+        ? { failure }
+        : {
+            warning: `${failure}; a pull request warns here instead of failing, and the profile refresh moves the committed profile forward`,
+          };
+  const below =
+    share < WARN_BELOW
+      ? `the native compiler profile matches ${percent}% of the functions it describes, below ${WARN_BELOW * 100}%; refresh packages/compiler/native/cli.profdata.gz with \`${REFRESH_COMMAND}\` on a Linux x64 host and commit it`
+      : null;
+  const warnings = [below, stale?.warning].filter(
+    (entry) => typeof entry === "string" && entry !== "",
+  );
+  return {
+    summary,
+    ...(warnings.length === 0 ? {} : { warning: warnings.join(" ") }),
+    ...(stale?.failure === undefined ? {} : { failure: stale.failure }),
+  };
 }

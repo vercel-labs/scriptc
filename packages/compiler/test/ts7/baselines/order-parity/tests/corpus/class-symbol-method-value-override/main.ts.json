@@ -1,0 +1,4 @@
+{
+ "order": ["<repo>/tests/corpus/class-symbol-method-value-override/main.ts"],
+ "diags": []
+}

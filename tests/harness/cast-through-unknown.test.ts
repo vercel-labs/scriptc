@@ -1,12 +1,13 @@
-/* Assertions through `unknown` (`value as unknown as T`) are checked when
- * they run, and their failures are attributable: the TypeError names the
- * cast, where it is, and the expression it applies to. A cast whose target
- * layout the source's static type cannot have is also named at build time
- * (SC6016), because Node erases the assertion and the program can only fail
- * later.
+/* Assertions through `unknown` (`value as unknown as T`) are checked where a
+ * typed slot converts the value, and their failures are attributable: the
+ * TypeError names the cast, where it is, and the expression it applies to.
+ * A cast whose target layout the source's static type cannot have is also
+ * named at build time (SC6016), because Node erases the assertion and the
+ * program can only fail later. The default tier erases the assertion itself;
+ * the static-only tier (`--strict`) checks it at the cast.
  *
  * These cannot be corpus programs: Node passes the value through, while the
- * compiled program throws the checked cast's TypeError. */
+ * compiled program reports the checked conversion's TypeError. */
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,14 +28,18 @@ interface ProgramResult {
   readonly warnings: readonly { code: string; loc: { start: number }; message: string }[];
 }
 
-async function runProgram(name: string, source: string): Promise<ProgramResult> {
+async function runProgram(
+  name: string,
+  source: string,
+  tier?: "auto" | "static-only",
+): Promise<ProgramResult> {
   mkdirSync(outDir, { recursive: true });
   const dir = mkdtempSync(join(tmpdir(), `scriptc-cast-unknown-${name}-`));
   const file = join(dir, `${name}.ts`);
   writeFileSync(file, source);
   try {
     const outPath = join(outDir, name);
-    const result = await compile(file, { outPath, outDir, sanitize });
+    const result = await compile(file, { outPath, outDir, sanitize, ...(tier ? { tier } : {}) });
     if (!result.ok)
       throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
     const warnings = "warnings" in result ? (result.warnings ?? []) : [];
@@ -78,9 +83,15 @@ catch (error) {
   console.log((error as Error).message);
 }
 `;
+  // The default tier erases the assertion, as Node does: the binding reads
+  // the array's own member, and nothing throws.
   const { stdout, warnings } = await runProgram("warned-cast", source);
-  expect(stdout).toBe("true\nexpected object at $, got array\n");
+  expect(stdout).toBe("undefined\n");
   const castWarnings = warnings.filter((w) => w.code === "SC6016");
   expect(castWarnings.map((w) => w.loc.start)).toEqual([source.indexOf("arr as unknown as Row")]);
   expect(castWarnings[0]?.message).toContain("of type 'number[]'");
+
+  // The static-only tier checks the cast itself when it runs.
+  const strict = await runProgram("warned-cast-strict", source, "static-only");
+  expect(strict.stdout).toBe("true\nexpected object at $, got array\n");
 });

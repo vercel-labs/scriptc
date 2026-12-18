@@ -1,0 +1,44 @@
+date-prototype-value-binding.ts:6:11 - error SC2020: 'Date.prototype bound as a value' is part of the standard library types but has no scriptc lowering yet
+
+  5 | // named refusal; Date.prototype.getTime is a member read and still lowers.
+  6 | const p = Date.prototype;
+    |           ^~~~~~~~~~~~~~
+  7 | const q = Date.prototype;
+
+  hint: read a member through the prototype (`Date.prototype.getTime`); the prototype object is not a Date
+
+date-prototype-value-binding.ts:7:11 - error SC2020: 'Date.prototype bound as a value' is part of the standard library types but has no scriptc lowering yet
+
+  6 | const p = Date.prototype;
+  7 | const q = Date.prototype;
+    |           ^~~~~~~~~~~~~~
+  8 | console.log(p === q);
+
+  hint: read a member through the prototype (`Date.prototype.getTime`); the prototype object is not a Date
+
+date-prototype-value-binding.ts:9:20 - error SC2020: 'Date.prototype bound as a value' is part of the standard library types but has no scriptc lowering yet
+
+   8 | console.log(p === q);
+   9 | console.log(typeof Date.prototype);
+     |                    ^~~~~~~~~~~~~~
+  10 | console.log(Object.prototype.toString.call(Date.prototype));
+
+  hint: read a member through the prototype (`Date.prototype.getTime`); the prototype object is not a Date
+
+date-prototype-value-binding.ts:10:44 - error SC2020: 'Date.prototype bound as a value' is part of the standard library types but has no scriptc lowering yet
+
+   9 | console.log(typeof Date.prototype);
+  10 | console.log(Object.prototype.toString.call(Date.prototype));
+     |                                            ^~~~~~~~~~~~~~
+  11 | function kindOf(value: unknown): string {
+
+  hint: read a member through the prototype (`Date.prototype.getTime`); the prototype object is not a Date
+
+date-prototype-value-binding.ts:14:20 - error SC2020: 'Date.prototype bound as a value' is part of the standard library types but has no scriptc lowering yet
+
+  13 | }
+  14 | console.log(kindOf(Date.prototype));
+     |                    ^~~~~~~~~~~~~~
+  15 | console.log(Date.prototype.getTime);
+
+  hint: read a member through the prototype (`Date.prototype.getTime`); the prototype object is not a Date

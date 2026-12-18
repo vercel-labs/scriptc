@@ -430,6 +430,41 @@ export function lowerFsLadderCall(
   }
 }
 
+/** `x instanceof fs.ReadStream` / `fs.WriteStream`: the runtime marks its
+ * own streams, so the test is the native state's side, whichever type the
+ * operand has. */
+export function lowerFsStreamInstanceOf(
+  lowerer: Lowerer,
+  expr: ts.BinaryExpression,
+  readable: boolean,
+  loc: SrcLoc,
+): IrExpr {
+  const value = lowerer.lowerExpr(expr.left);
+  const side = numLit(readable ? 1 : 0, loc);
+  const type = value.type;
+  const streamTyped =
+    type.kind === "object" && (type.className === "%Readable" || type.className === "%Writable");
+  if (streamTyped) {
+    return { kind: "libCall", fn: "fs.streamIs", args: [value, side], type: BOOL, loc };
+  }
+  if (type.kind === "dyn" || type.kind === "union") {
+    return {
+      kind: "libCall",
+      fn: "fs.streamIsDyn",
+      args: [lowerer.coerceToExpected(value, DYN), side],
+      type: BOOL,
+      loc,
+    };
+  }
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "exprStmt", expr: value, loc }],
+    result: boolLit(false, loc),
+    type: BOOL,
+    loc,
+  };
+}
+
 /** A valid string/byte overload must select its runtime entry from the live
  * union tag. Coercing the whole argument to the string overload loses bytes. */
 export function lowerStringOrBytesWrite(
@@ -1502,9 +1537,9 @@ function watchListenerArity(lowerer: Lowerer, cb: IrExpr): 0 | 1 | 2 | null {
  * shape). The listener fires with "rename"/"change" and takes zero
  * parameters, the eventType string, or (eventType, filename: string |
  * null) — the filename is the entry name on a directory watch and the
- * watched file's basename otherwise (Linux inotify names both; a
- * non-recursive macOS directory watch does not pass the entry name
- * through yet). The options record follows the options-record
+ * watched file's basename otherwise (Linux inotify and the macOS FSEvents
+ * arm name both, the directory entry relative to the watched root). The
+ * options record follows the options-record
  * stance: persistent (default true) is the watcher's loop liveness and is
  * passed through, recursive is a run-time truthiness read the platform
  * backends honor (a directory subtree on Linux and Windows, the FSEvents

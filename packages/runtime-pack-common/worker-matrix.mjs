@@ -24,7 +24,22 @@ export function withWorkerRuntimeVariants(matrix) {
       ...sources.map((source) => ({
         source,
         predicate: "workers",
-        variants: [{ id: "workers", when: { workers: true }, defines: ["SCR_WORKERS"] }],
+        // scr_message.c also has an object model build: a message's transfer
+        // list can detach an ArrayBuffer through the mutable-buffers registry,
+        // whose table exists only in SCR_JS_OBJECT_MODEL builds. A worker
+        // program with the object model links that twin; every other worker
+        // program keeps the plain worker object.
+        variants:
+          source === "scr_message.c" || source === "scr_worker_events.c"
+            ? [
+                { id: "workers", when: { workers: true }, defines: ["SCR_WORKERS"] },
+                {
+                  id: "js-om-workers",
+                  when: { workers: true, jsObjectModel: true },
+                  defines: ["SCR_WORKERS", "SCR_JS_OBJECT_MODEL"],
+                },
+              ]
+            : [{ id: "workers", when: { workers: true }, defines: ["SCR_WORKERS"] }],
       })),
     ],
   };

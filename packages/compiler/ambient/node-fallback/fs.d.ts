@@ -382,7 +382,7 @@ declare module "node:fs" {
    * AbortError when it aborts, as stream.addAbortSignal does; null is in
    * the type as in @types/node, and Node throws for it. */
   export interface StreamOptions {
-    flags?: string;
+    flags?: string | number;
     encoding?: BufferEncoding;
     fd?: number;
     mode?: number | string;
@@ -391,6 +391,7 @@ declare module "node:fs" {
     start?: number;
     signal?: AbortSignal | null;
     highWaterMark?: number;
+    windowsHandle?: bigint;
   }
   export interface ReadStreamOptions extends StreamOptions {
     end?: number;
@@ -832,15 +833,15 @@ declare module "node:fs" {
      * watcher; the bundle's handles answer void, like dgram's. */
     ref(): void;
     unref(): void;
-    on(event: "change", listener: (eventType: string, filename: string | Buffer) => void): this;
+    on(event: "change", listener: (eventType: string, filename: string | null) => void): this;
     on(event: "error", listener: (error: Error) => void): this;
     on(event: "close", listener: () => void): this;
-    once(event: "change", listener: (eventType: string, filename: string | Buffer) => void): this;
+    once(event: "change", listener: (eventType: string, filename: string | null) => void): this;
     once(event: "error", listener: (error: Error) => void): this;
     once(event: "close", listener: () => void): this;
     addListener(
       event: "change",
-      listener: (eventType: string, filename: string | Buffer) => void,
+      listener: (eventType: string, filename: string | null) => void,
     ): this;
     addListener(event: "error", listener: (error: Error) => void): this;
     addListener(event: "close", listener: () => void): this;

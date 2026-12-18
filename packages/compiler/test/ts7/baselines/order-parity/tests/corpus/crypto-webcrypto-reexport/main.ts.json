@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/crypto-webcrypto-reexport/lib.js",
+  "<repo>/tests/corpus/crypto-webcrypto-reexport/main.ts"
+ ],
+ "diags": []
+}

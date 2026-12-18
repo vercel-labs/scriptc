@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/callable-object-assign-shadowing/main.js"
+ ],
+ "diags": []
+}

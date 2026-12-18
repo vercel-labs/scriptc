@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/array-join-sparse-max-length/main.ts"
+ ],
+ "diags": []
+}

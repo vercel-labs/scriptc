@@ -1,3 +1,4 @@
+// @requires-icu
 // Element reads carry the type the checker gives them, as tsc and Node do.
 // Without noUncheckedIndexedAccess an array, tuple, readonly-array or
 // index-signature read is the element type, so a method call on it needs no

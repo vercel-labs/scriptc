@@ -246,6 +246,21 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
       if (e.name !== "console.log" && e.name !== "console.error" && e.name !== "console.trace") {
         throw new LlvmUnsupportedError(`intrinsic:${e.name}`, e.loc);
       }
+      // One statically-typed string argument prints as that string and a
+      // newline. Taking that path directly keeps the value renderer and the
+      // number formatting it reaches out of programs that only log strings.
+      if (
+        e.name !== "console.trace" &&
+        e.args.length === 1 &&
+        e.args[0]!.kind !== "strConcat" &&
+        e.args[0]!.type.kind === "string"
+      ) {
+        const s = host.emitExpr(e.args[0]!);
+        const fn = e.name === "console.log" ? "scr_console_log_str" : "scr_console_error_str";
+        host.declare(`declare void @${fn}(ptr)`);
+        B.line(`call void @${fn}(ptr ${s.name})`);
+        return { name: "", type: e.type };
+      }
       // The ScrLogArg protocol: one entry-block array (sized to the
       // function's max arity), tag + 8-byte union slot per argument.
       // String args are BORROWED — their temps stay frame-owned and
@@ -309,6 +324,10 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
       const fn = consoleFn + (usesParts ? "_parts" : "");
       host.declare(`declare void @${fn}(${host.sizeType}, ptr)`);
       B.line(`call void @${fn}(${host.sizeType} ${args.length}, ptr %logargs)`);
+      // console.trace formats an Error stack, and a program's own
+      // Error.prepareStackTrace refuses that format (may-throw.ts seeds the
+      // same call), so the write can leave an exception pending.
+      if (e.name === "console.trace") host.emitPendingCheck();
       return { name: "", type: e.type };
     }
     default: {
@@ -355,22 +374,22 @@ export function emitSerializationExpr(
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_jb_finish(ptr ${buf})`);
         compact = host.own({ name: t, type: e.type });
-        // A result past Node's maximum string length throws its catchable
-        // RangeError from scr_jb_finish, and a cycle-capable root can
-        // throw the circular-structure TypeError mid-walk (a record
-        // serialized through its kept checked source can throw from the
-        // dyn walker): finish still runs (frees the buffer, the partial
-        // string joins the frame and releases on unwind), then the
-        // pending check unwinds — the runtime ABI’s contract exactly.
-        // Under %j the runtime first turns a circular-structure TypeError
-        // into the text "[Circular]".
-        if (e.circular && host.walkers.jsonWriteMayThrow(e.value.type)) {
-          host.declare(`declare ptr @scr_util_format_j_text(ptr)`);
-          const shown = B.tmp();
-          B.line(`${shown} = call ptr @scr_util_format_j_text(ptr ${t})`);
-          compact = host.own({ name: shown, type: e.type });
+        // A cycle-capable root can throw the circular-structure
+        // TypeError mid-walk, and a record serialized through its kept
+        // checked source can throw from the dyn walker: finish still runs
+        // (frees the buffer, the partial string joins the frame and
+        // releases on unwind), then the pending check unwinds — the
+        // runtime ABI’s contract exactly. Under %j the runtime first turns
+        // a circular-structure TypeError into the text "[Circular]".
+        if (host.walkers.jsonWriteMayThrow(e.value.type)) {
+          if (e.circular) {
+            host.declare(`declare ptr @scr_util_format_j_text(ptr)`);
+            const shown = B.tmp();
+            B.line(`${shown} = call ptr @scr_util_format_j_text(ptr ${t})`);
+            compact = host.own({ name: shown, type: e.type });
+          }
+          host.emitPendingCheck();
         }
-        host.emitPendingCheck();
       }
       // A pretty-print form (`stringify(v, null, 2)`): the frontend
       // resolved the space to a compile-time indent string (Node's
@@ -384,12 +403,7 @@ export function emitSerializationExpr(
       B.line(
         `${t2} = call ptr @${rewriter}(ptr ${compact.name}, ptr ${host.cstr(indent)}, ${host.sizeType} ${Buffer.byteLength(indent, "utf8")})`,
       );
-      // The re-indenter builds the document through the same builder: a
-      // result past the maximum string length throws there, so the poll runs
-      // once the frame owns the result.
-      const pretty = host.own({ name: t2, type: e.type });
-      host.emitPendingCheck();
-      return pretty;
+      return host.own({ name: t2, type: e.type });
     }
     case "dynCheck": {
       // The dynamic boundary: validate the checked-dynamic tree against the target type
@@ -426,6 +440,16 @@ export function emitSerializationExpr(
               named();
               trace();
             };
+      // A string its guarding test already proved (dynCheck.kindProven):
+      // the payload, retained for the owned result; nothing can fail.
+      if (host.dyn.provenCheck(e) !== null) {
+        host.declare(`declare ptr @scr_str_retain_v(ptr)`);
+        const d = host.emitReadReceiver(e.value);
+        const s = host.dyn.provenStringPayload(B, d.name);
+        const retained = B.tmp();
+        B.line(`${retained} = call ptr @scr_str_retain_v(ptr ${s})`);
+        return host.own({ name: retained, type: e.type });
+      }
       const parsed = e.value;
       if (!e.preserveRefs && parsed.kind === "libCall" && parsed.fn === "json.parse") {
         const fused = host.dyn.jsonParseHelper(e.type);
@@ -865,7 +889,8 @@ export function emitAsyncExpr(
         host.emitPendingCheck();
         return { name: d, type: e.type };
       }
-      const resultT = genT.async ? (e.type.kind === "promise" ? e.type.inner : null) : e.type;
+      const answerT = e.rawResult !== undefined ? e.rawResult.record : e.type;
+      const resultT = genT.async ? (answerT.kind === "promise" ? answerT.inner : null) : answerT;
       if (resultT?.kind !== "record")
         throw new InternalCompilerError(
           "llvm emitter bug: genResume result is not an IteratorResult record",
@@ -1008,9 +1033,28 @@ export function emitAsyncExpr(
       // body exception) releases it as the frame's never-read dummy.
       const t = B.tmp();
       B.line(`${t} = call ptr @${helper}(ptr ${g.name})`);
-      const out = host.own({ name: t, type: e.type });
+      if (e.rawResult === undefined) {
+        const out = host.own({ name: t, type: e.type });
+        host.emitPendingCheck();
+        return out;
+      }
+      // A checked-value answer: a suspension the body reached through
+      // `yield*` over a checked iterator hands the delegate's own
+      // IteratorResult object through (15.5.5), so a consumer that reads
+      // the answer as a dyn value sees that object, extra properties and
+      // all; every other suspension answers the record as a dyn. Both are
+      // +1 here, and the select releases the one it does not answer.
+      const record = host.own({ name: t, type: e.rawResult.record });
       host.emitPendingCheck();
-      return out;
+      host.declare(`declare ptr @scr_gen_take_delegate_result(ptr)`);
+      host.declare(`declare ptr @scr_gen_delegate_result_or(ptr, ptr)`);
+      const parked = B.tmp();
+      const converted = B.tmp();
+      const answer = B.tmp();
+      B.line(`${parked} = call ptr @scr_gen_take_delegate_result(ptr ${g.name})`);
+      B.line(`${converted} = call ptr @${host.dyn.toDynHelper(record.type)}(ptr ${record.name})`);
+      B.line(`${answer} = call ptr @scr_gen_delegate_result_or(ptr ${parked}, ptr ${converted})`);
+      return host.own({ name: answer, type: e.type });
     }
     case "awaitExpr": {
       // Parks the fiber until the promise settles; rejected promises
@@ -1077,8 +1121,9 @@ export function emitAsyncExpr(
         }
       }
       if (host.coroAwait) host.emitCoroAwait(pr.name);
+      const unobserved = e.unobserved === true;
       if (e.type.kind === "void") {
-        const voidAwait = host.awaitResultFn("void");
+        const voidAwait = host.awaitResultFn("void", unobserved);
         host.declare(`declare void @${voidAwait}(ptr)`);
         B.line(`call void @${voidAwait}(ptr ${pr.name})`);
         host.emitPendingCheck();
@@ -1086,19 +1131,19 @@ export function emitAsyncExpr(
       }
       const t = B.tmp();
       if (e.type.kind === "f64") {
-        const f64Await = host.awaitResultFn("f64");
+        const f64Await = host.awaitResultFn("f64", unobserved);
         host.declare(`declare double @${f64Await}(ptr)`);
         B.line(`${t} = call double @${f64Await}(ptr ${pr.name})`);
       } else if (e.type.kind === "bool") {
-        const boolAwait = host.awaitResultFn("bool");
+        const boolAwait = host.awaitResultFn("bool", unobserved);
         host.declare(`declare zeroext i1 @${boolAwait}(ptr)`);
         B.line(`${t} = call zeroext i1 @${boolAwait}(ptr ${pr.name})`);
       } else if (e.type.kind === "string") {
-        const strAwait = host.awaitResultFn("str");
+        const strAwait = host.awaitResultFn("str", unobserved);
         host.declare(`declare ptr @${strAwait}(ptr)`);
         B.line(`${t} = call ptr @${strAwait}(ptr ${pr.name})`);
       } else {
-        const refAwait = host.awaitResultFn("ref");
+        const refAwait = host.awaitResultFn("ref", unobserved);
         host.declare(`declare ptr @${refAwait}(ptr)`);
         B.line(`${t} = call ptr @${refAwait}(ptr ${pr.name})`);
       }

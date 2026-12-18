@@ -7,6 +7,7 @@
  * squaring against the schoolbook product, and BigInt.asIntN/asUintN. */
 #include "../src/scr_runtime.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -235,6 +236,31 @@ static void test_widths(void) {
   for (size_t i = 0; i < sizeof vals / sizeof vals[0]; i++) scr_bigint_release(vals[i]);
 }
 
+/* ToIndex (ECMA-262 7.1.22): NaN is 0 and a finite value truncates toward
+ * zero before the 0 <= index <= 2^53 - 1 range check. */
+static void test_index_coercion(void) {
+  ScrBigInt *v123 = P("123"), *v300 = P("300"), *v200 = P("200");
+  ScrBigInt *a = scr_bigint_as_int_n(NAN, v123), *b = scr_bigint_as_uint_n(NAN, v123);
+  ScrBigInt *c = scr_bigint_as_uint_n(8.9, v300), *d = scr_bigint_as_int_n(8.9, v200);
+  ScrBigInt *e = scr_bigint_as_int_n(-0.5, v123), *f = scr_bigint_as_uint_n(-0.9, v123);
+  check(a && text_is(a, 10, "0"), "asIntN(NaN, 123n)");
+  check(b && text_is(b, 10, "0"), "asUintN(NaN, 123n)");
+  check(c && text_is(c, 10, "44"), "asUintN(8.9, 300n)");
+  check(d && text_is(d, 10, "-56"), "asIntN(8.9, 200n)");
+  check(e && text_is(e, 10, "0"), "asIntN(-0.5, 123n)");
+  check(f && text_is(f, 10, "0"), "asUintN(-0.9, 123n)");
+  ScrBigInt *g = scr_bigint_as_int_n(64.9, v123);
+  check(g && text_is(g, 10, "123"), "asIntN(64.9, 123n) truncates to 64");
+  ScrBigInt *h = scr_bigint_as_int_n(-1.0, v123);
+  check(!h && scr_exc_pending(), "asIntN(-1, 123n) throws");
+  scr_exc_clear();
+  ScrBigInt *i = scr_bigint_as_uint_n(INFINITY, v123);
+  check(!i && scr_exc_pending(), "asUintN(Infinity, 123n) throws");
+  scr_exc_clear();
+  ScrBigInt *vals[] = {v123, v300, v200, a, b, c, d, e, f, g};
+  for (size_t k = 0; k < sizeof vals / sizeof vals[0]; k++) scr_bigint_release(vals[k]);
+}
+
 static void test_wrap_eval(void) {
   ScrBigInt *a = random_big(5), *b = P("-85968058271978839505460"), *c = P("0x100000001b3");
   ScrBigInt *leaves[] = {a, b, c};
@@ -297,6 +323,7 @@ int main(void) {
   test_radix();
   test_products();
   test_widths();
+  test_index_coercion();
   fprintf(stderr, "%ld/%ld cases passed\n", total - failed, total);
   return failed != 0;
 }

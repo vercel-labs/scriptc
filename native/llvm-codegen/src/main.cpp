@@ -1,5 +1,7 @@
 #include "diagnostics.h"
 #include "emit.h"
+#include "link.h"
+#include "partition.h"
 #include "profile.h"
 #include "runtime-unit.h"
 #include "server.h"
@@ -63,7 +65,8 @@ int version(int Argc, char **Argv) {
       // that also run against older helpers.
       {"features", json::Array{"runtime-unit-profile", "profile-functions",
                                 "runtime-unit-optional-bitcode",
-                                "partition-jobs", "dispatch-opt"}},
+                                "partition-jobs", "dispatch-opt", "partition",
+                                "lld-link"}},
   };
   outs() << formatv("{0}\n", json::Value(std::move(Response)));
   return 0;
@@ -79,6 +82,8 @@ int scriptc::runCommand(int Argc, char **Argv) {
     report_fatal_error("scriptc LLVM fatal diagnostic self-test");
   if (Argc >= 2 && StringRef(Argv[1]) == "version")
     return version(Argc, Argv);
+  if (Argc >= 2 && StringRef(Argv[1]) == "link")
+    return scriptc::link(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "runtime-unit")
     return scriptc::runtimeUnit(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "prune-import")
@@ -87,6 +92,8 @@ int scriptc::runCommand(int Argc, char **Argv) {
     return scriptc::mergeProfiles(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "profile-functions")
     return scriptc::profileFunctions(Argc, Argv);
+  if (Argc >= 2 && StringRef(Argv[1]) == "partition")
+    return scriptc::partitionOnly(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "emit") {
     std::optional<scriptc::EmitOptions> Options =
         scriptc::parseEmitOptions(Argc, Argv);
@@ -101,9 +108,9 @@ int scriptc::runCommand(int Argc, char **Argv) {
     return scriptc::emit(*Options);
   }
   return scriptc::reportError("usage",
-                              "expected 'version --format=json', 'emit', 'runtime-unit', "
-                              "'prune-import', 'merge-profiles', 'profile-functions', "
-                              "or 'serve --socket <path>'");
+                              "expected 'version --format=json', 'emit', 'link', 'partition', "
+                              "'runtime-unit', 'prune-import', 'merge-profiles', "
+                              "'profile-functions', or 'serve --socket <path>'");
 }
 
 int main(int Argc, char **Argv) {

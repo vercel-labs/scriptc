@@ -11,6 +11,7 @@ import {
   type IrType,
   type SrcLoc,
   isUnitType,
+  sortArms,
   typeEquals,
 } from "../../../ir/ir.js";
 import { locOf, isJsSourceFile } from "../../program.js";
@@ -174,6 +175,39 @@ function sharedFieldType(
   return null;
 }
 
+/** A data part of the field read's static type whose values `await` and an
+ * async `return` would adopt as thenables (a callable `then` that is not a
+ * promise), or null. The join below mints a union the type mapper did not:
+ * a promise arm beside such a part would take the maybe-promise union tag,
+ * whose non-promise arms the lowerings treat as plain values, so the part's
+ * `then` would never be called (maybePromiseUnionOk keeps that shape out of
+ * mapped unions). */
+function fieldThenablePart(lowerer: Lowerer, access: ts.PropertyAccessExpression): ts.Type | null {
+  const { checker } = lowerer;
+  const type = lowerer.typeOf(access);
+  const skip =
+    ts.TypeFlags.Undefined |
+    ts.TypeFlags.Void |
+    ts.TypeFlags.Null |
+    ts.TypeFlags.Any |
+    ts.TypeFlags.Unknown;
+  for (const part of type.isUnionType() ? ts.constituentTypes(type) : [type]) {
+    if (part.flags & skip) continue;
+    if (lowerer.mapTypeOf(part)?.kind === "promise") continue;
+    const then = checker.getPropertyOfType(part, "then");
+    if (then === undefined) continue;
+    const member = checker.getTypeOfSymbolAtLocation(then, access);
+    for (const arm of member.isUnionType() ? ts.constituentTypes(member) : [member]) {
+      if (
+        arm.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ||
+        checker.getCallSignatures(arm).length > 0
+      )
+        return part;
+    }
+  }
+  return null;
+}
+
 /** Read a data field from a union of classes and records whose arms declare
  * it with DIFFERENT but compatible types (`T | undefined` beside `T`, a base
  * class beside a subclass, `T` beside `unknown`). Each tag reads its own slot
@@ -198,8 +232,48 @@ export function lowerUnionFieldRead(
     fields.push(field);
   }
   const loc = locOf(access);
-  const type = sharedFieldType(lowerer, unionId, receiver, fields, name, loc, true);
-  if (type === null) return null;
+  let type = sharedFieldType(lowerer, unionId, receiver, fields, name, loc, true);
+  if (type === null) {
+    // No single arm type holds every field. When each arm's field converts
+    // into one representable union of the distinct field types, read each
+    // tag's slot and retag the answer into that union (Atomics.waitAsync's
+    // `value`: the immediate string beside the promise arm).
+    // Union arms are flat: a field that is itself a union contributes its
+    // arms, not a nested union.
+    const parts: IrType[] = [];
+    const add = (t: IrType): void => {
+      if (t.kind === "union") {
+        const nested = lowerer.unions.get(t.unionId);
+        if (nested !== undefined) {
+          for (const arm of nested.arms) add(arm);
+          return;
+        }
+      }
+      if (!parts.some((p) => typeEquals(p, t))) parts.push(t);
+    };
+    for (const field of fields) add(field.type);
+    if (parts.length < 2) return null;
+    // The join can put a promise arm beside a data arm the type mapper never
+    // vetted: a data part declaring a callable `then` would be treated as a
+    // plain value by `await` and an async `return` (which dispatch on the
+    // union tag), so its adoption would never run. Programs that read such a
+    // union were refused before the join existed; keep that refusal.
+    if (
+      parts.some((part) => part.kind === "promise") &&
+      fieldThenablePart(lowerer, access) !== null
+    )
+      return null;
+    const joined: IrType = {
+      kind: "union",
+      unionId: lowerer.unions.intern(sortArms(parts)),
+    };
+    const converts = fields.every((field, tag) => {
+      const probe = unionFieldRead(unionId, tag, receiver, field, name, loc);
+      return typeEquals(lowerer.coerceToExpected(probe, joined).type, joined);
+    });
+    if (!converts) return null;
+    type = joined;
+  }
   const object = lowerer.declareHiddenLocal("%unionReadObject", receiver.type);
   const objectRef = varRef(object.id, object.type, loc);
   let dispatch: IrExpr = lowerer.coerceToExpected(

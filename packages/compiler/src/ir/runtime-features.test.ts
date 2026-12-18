@@ -762,6 +762,28 @@ describe("runtime feature snapshots", () => {
     expect(lifted(boxed(recordValue), boxed(str("constructor")))).toBe(false);
     expect(lifted(receiver, boxed(str("toString")))).toBe(false);
     expect(lifted(receiver, { kind: "varRef", localId: "k", type: DYN, loc })).toBe(false);
+    // `Object.assign(fn, exports)` copies keys the IR cannot spell. The
+    // target proves whether the function-property path can see them: a
+    // boxed callable and a checked-dynamic value can, a boxed record cannot.
+    const assigned = (target: IrExpr): boolean => {
+      const mod = module();
+      mod.functions[0]!.body.push({
+        kind: "exprStmt",
+        loc,
+        expr: {
+          kind: "libCall",
+          fn: "dyn.assignAll",
+          args: [target, { kind: "dynArrLit", elems: [boxed(receiver)], type: DYN, loc }],
+          type: DYN,
+          loc,
+        },
+      });
+      return moduleRuntimeFeatures(mod).fnMemberProps;
+    };
+    expect(assigned(boxed(fnValue))).toBe(true);
+    expect(assigned(boxed(classValue))).toBe(true);
+    expect(assigned(receiver)).toBe(true);
+    expect(assigned(boxed(recordValue))).toBe(false);
     // A key computed at run time cannot be proven a protocol member.
     expect(
       selects("dyn.keySetComputed", receiver, { kind: "varRef", localId: "k", type: DYN, loc }),
@@ -869,6 +891,27 @@ describe("runtime feature snapshots", () => {
     // An own `toString` is an ordinary property in the default build.
     expect(keyed("dyn.keySet", "toString")).toBe(false);
     expect(keyed("dyn.keyDelete", "extra")).toBe(false);
+  });
+
+  test("links the proxy unit for a construction, a constructor read, or a computed global read", () => {
+    // scr_dyn_proxy_ops.c installs the descriptor and set entry points the
+    // object model calls. Every `new Proxy(...)` lowers to dyn.proxyNew, a
+    // computed read of the global object could reach the constructor by a
+    // name the compiler cannot see, and a static read of it as a value builds
+    // one through the read.
+    for (const fn of ["dyn.proxyNew", "global.hostAbsent", "dyn.globalHas"] as const) {
+      const mod = module();
+      mod.functions[0]!.body.push(call(fn));
+      expect(moduleRuntimeFeatures(mod).proxy, fn).toBe(true);
+    }
+    const read = module();
+    read.functions[0]!.body.push(readConstructor("Proxy"));
+    expect(moduleRuntimeFeatures(read).proxy).toBe(true);
+    // A program that reads no global by name and constructs no proxy cannot
+    // hold one, so it links neither the unit nor the invariants behind it.
+    const plain = module();
+    plain.functions[0]!.body.push(readConstructor("RegExp"));
+    expect(moduleRuntimeFeatures(plain).proxy).toBe(false);
   });
 
   test("arms the host-global check for a computed global read and `in`", () => {

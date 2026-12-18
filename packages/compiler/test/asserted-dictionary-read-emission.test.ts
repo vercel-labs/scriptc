@@ -123,3 +123,45 @@ console.log(member(true), root(false));
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// An asserted dictionary read used as a computed write key is the key, not
+// the store's receiver: `d[d["missing"]!] = "v"` writes the property named
+// "undefined" for a missing key, as Node's ToPropertyKey does, instead of
+// throwing at an unchecked extraction of the receiver.
+test("an asserted dictionary read used as a computed write key keeps its arm", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-asserted-dict-key-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const outPath = join(dir, "main.ir");
+    await writeFile(
+      entry,
+      `
+interface Dict {
+  [k: string]: string;
+}
+function write(d: Dict): void {
+  d[d["missing"]!] = "v";
+}
+write({});
+`,
+    );
+    const result = await compile(entry, { outDir: dir, outPath, outputKind: "ir" });
+    expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+    const ir = JSON.parse(await readFile(outPath, "utf8")) as {
+      unions: { id: string; arms: { kind: string }[] }[];
+      functions: {
+        body: unknown;
+      }[];
+    };
+    const text = JSON.stringify(ir.functions);
+    // The write key is ToString of the read, whose union still holds the
+    // missing-key arm.
+    expect(text).toContain('"kind":"toString"');
+    const undefinedArmed = ir.unions.filter((union) =>
+      union.arms.some((arm) => arm.kind === "undefinedT"),
+    );
+    expect(undefinedArmed.length).toBeGreaterThan(0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

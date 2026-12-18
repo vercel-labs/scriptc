@@ -249,6 +249,54 @@ describe.each(EMISSIONS)("library mode, %s emission", (emission) => {
     expect([...undef].filter((s) => loopish.test(s))).toEqual([]);
   });
 
+  /* ── K17: a split piece in a boxed union key ─────────────────────────────
+   * The piece's inferred `string | undefined` type is the key of a Map and
+   * the element of a Set. A library build represents that union as a tagged
+   * box (string-key unions are boxed there), so the piece local must hold
+   * the box; a streamed split cursor's raw string pointer would be read as
+   * a ScrUnion (memory unsafety). The loop therefore keeps the eager array
+   * when the piece's representation is a boxed union. */
+  test("K17: split pieces into boxed union keys", async () => {
+    const expected = "set: 2\nkey: 3\neach set: 2\nkept each: 8\nkept of: 8\n";
+    const plain = await buildLibrary("split-union-piece", emission);
+    const plainProbe = buildProbe("split-union-piece", plain.archive, plain.outDir);
+    const run = runProbe(plainProbe);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(expected);
+    if (process.platform === "linux") {
+      const sanitized = await buildLibrary("split-union-piece", emission, { sanitize: true });
+      const probe = buildProbe("split-union-piece", sanitized.archive, sanitized.outDir, {
+        sanitize: true,
+      });
+      const sanRun = runProbe(probe);
+      expect(sanRun.signal).toBeNull();
+      expect(sanRun.status).toBe(0);
+      expect(sanRun.stdout).toBe(expected);
+    }
+  });
+
+  /* ── K18: parseInt over a slice range in a library ────────────────────── */
+  test("K18: parseInt slices parse in place", async () => {
+    const expected = "total: 21\nwide: 42\nastral: 2\n";
+    const plain = await buildLibrary("parseint-slice", emission);
+    const plainProbe = buildProbe("parseint-slice", plain.archive, plain.outDir);
+    const run = runProbe(plainProbe);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(expected);
+    if (process.platform === "linux") {
+      const sanitized = await buildLibrary("parseint-slice", emission, { sanitize: true });
+      const probe = buildProbe("parseint-slice", sanitized.archive, sanitized.outDir, {
+        sanitize: true,
+      });
+      const sanRun = runProbe(probe);
+      expect(sanRun.signal).toBeNull();
+      expect(sanRun.status).toBe(0);
+      expect(sanRun.stdout).toBe(expected);
+    }
+  });
+
   /* ── K12: the npm posture's compile side ─────────────────────────────── */
 
   test("K12: an eligible npm package (and its own dep) compiles statically", async () => {
@@ -464,6 +512,25 @@ globals: undefined fenced
     expect(run.signal).toBeNull();
     expect(run.status).toBe(0);
     expect(run.stdout).toBe("run: 40000\n".repeat(3));
+  });
+
+  test("K4: process.features answers a flag, takes a write, and resets per session", async () => {
+    const { archive, outDir } = await buildLibrary("features", emission);
+    const probe = buildProbe("features", archive, outDir);
+    const run = runProbe(probe);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(
+      `tls: 1
+quic: 0
+keys: 13
+write: 0
+after write: 0
+second tls: 1
+second quic: 0
+second keys: 13
+`,
+    );
   });
 
   /* ── K5/K6/K7: the trap channel ──────────────────────────────────────── */
@@ -884,18 +951,6 @@ describe("K9: library-mode refusals", () => {
     expect(diags[0]!.note).toBe(
       "from the 'refusal-fixture' profile: schedule through the embedder frame loop",
     );
-  });
-
-  test("SC4005: process.features as a value", async () => {
-    // The flags object is a gated runtime unit no library archive carries,
-    // so the value form is refused by name instead of leaving the archive
-    // with an undefined symbol.
-    const diags = await refusal(
-      `export function f(): number { return "tls" in process.features ? 1 : 0; }\n`,
-      { exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }] },
-    );
-    expect(diags[0]!.code).toBe("SC4005");
-    expect(diags[0]!.message).toContain("process.features as a value");
   });
 
   test("SC4005: process.nextTick refuses instead of leaving an undefined scr_next_tick", async () => {

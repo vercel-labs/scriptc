@@ -8,7 +8,7 @@ import { expect, test } from "vitest";
 const exec = promisify(execFile);
 
 test.skipIf(process.platform === "win32")(
-  "handle property tables are traced with their handle, and the guard is linear",
+  "handle property tables are traced with their handle, the guard is linear, and a refused definition is Reflect's false",
   async () => {
     const scratch = await mkdtemp(join(tmpdir(), "scriptc-handle-props-"));
     const src = import.meta.dirname;
@@ -24,6 +24,8 @@ test.skipIf(process.platform === "win32")(
         "-DSCR_CYC_TESTING",
         // The object model owns the handle-props hooks (scr_json.c).
         "-DSCR_JS_OBJECT_MODEL",
+        // The cleanup test hook.
+        "-DSCR_HANDLE_PROPS_TEST",
         "-ffunction-sections",
         "-fdata-sections",
         "-I",
@@ -42,6 +44,7 @@ test.skipIf(process.platform === "win32")(
           "scr_record_source_get.c",
           "scr_string.c",
           "scr_array.c",
+          "scr_context.c",
           "scr_arena.c",
           "scr_map.c",
           "scr_exception.c",
@@ -66,7 +69,9 @@ test.skipIf(process.platform === "win32")(
         "-pthread",
       ]);
       const result = await exec(binary, []);
-      expect(result.stdout).toBe("handle property ownership and guard width ok\n");
+      expect(result.stdout).toBe(
+        "handle property ownership, guard width and define rejections ok\n",
+      );
       expect(result.stderr).toBe("");
     } finally {
       await rm(scratch, { recursive: true, force: true });

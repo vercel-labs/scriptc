@@ -1,5 +1,5 @@
 {
-  "note": "Stripped --optimization=release executable sizes (bytes) of the programs tests/harness/runtime-dce-guard.test.ts compiles, recorded on Linux x64 with the 0.4.17 LLVM helper and a Zig 0.16-built linux-x64-gnu pack. A change that grows one of them past the allowance records the new size here, so the growth shows up as a diff in review. http-plain's entry was raised for the commit that links the x509/TLS-verifier units wherever TLS links: scr_x509.o and scr_tls_x509.o (~110 KB) join every TLS-linking program so tls.connect's checkServerIdentity can verify the peer certificate, and the entry now records the resulting size.",
+  "note": "Stripped --optimization=release executable sizes (bytes) of the programs tests/harness/runtime-dce-guard.test.ts compiles, recorded on Linux x64 with the 0.4.17 LLVM helper and a Zig 0.16-built linux-x64-gnu pack. A change that grows one of them past the allowance records the new size here, so the growth shows up as a diff in review. http-plain's entry was raised for the commit that links the x509/TLS-verifier units wherever TLS links: scr_x509.o and scr_tls_x509.o (~110 KB) join every TLS-linking program so tls.connect's checkServerIdentity can verify the peer certificate, and the entry now records the resulting size. http-iterate's entry was raised for the async-iteration and HTTP/2 concurrency work on canary, which grew the linked stream bridge to 1,010,688 B. http-plain's entry was raised again for the JSON parser's checked-dynamic object work in 0.5.1 (scr_json.c), which its response-body parsing links.",
   "allowance": {
     "percent": 2,
     "bytes": 2048
@@ -8,12 +8,12 @@
     "linux-x64-gnu": {
       "hello": 49888,
       "n-body": 179040,
-      "dynamic-properties": 970360,
-      "http-signal": 1178040,
+      "dynamic-properties": 855384,
+      "http-signal": 1156328,
       "abort-controller": 1503272,
       "inspect-stack": 816272,
-      "http-plain": 1663064,
-      "http-iterate": 972568
+      "http-plain": 1700408,
+      "http-iterate": 1010688
     }
   }
 }

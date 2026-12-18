@@ -438,6 +438,7 @@ void scr_net_sock_on_timeout(ScrNetSocket *s, ScrClosure *cb /*moves*/, bool onc
 ScrStr *scr_net_sock_remote_address(ScrNetSocket *s); /* +1 or NULL (undefined arm) */
 double scr_net_sock_remote_port(ScrNetSocket *s);    /* NaN = undefined */
 ScrStr *scr_net_sock_remote_family(ScrNetSocket *s); /* +1 or NULL */
+ScrStr *scr_net_sock_servername(ScrNetSocket *s);
 ScrStr *scr_net_sock_local_address(ScrNetSocket *s); /* +1 or NULL */
 double scr_net_sock_local_port(ScrNetSocket *s);     /* NaN = undefined */
 ScrStr *scr_net_sock_local_family(ScrNetSocket *s);  /* +1 or NULL */
@@ -665,6 +666,7 @@ typedef struct ScrNetTransportOps {
   /* nullable: the established socket's fd is writable; the transport
    * writes what it holds back (TLS holds its final handshake flight) */
   void (*drain)(void *tctx);
+  ScrStr *(*servername)(void *tctx);
 } ScrNetTransportOps;
 void scr_net_sock_set_transport(ScrNetSocket *s, const ScrNetTransportOps *ops, void *tctx);
 /* new tls.TLSSocket(socket) and tls.connect({ socket }): a fresh socket

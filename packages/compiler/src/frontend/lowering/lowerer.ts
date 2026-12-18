@@ -139,6 +139,7 @@ import { guardedDeferredFences, type GuardedDeferredFence } from "../../ir/defer
 import {
   absentDefaultStopDiag,
   castThroughUnknownDiag,
+  unitPlaceholderDiag,
   deferredRefusalDiag,
   strandedInstanceArmDiag,
   guardedDeferredFenceDiag,
@@ -406,7 +407,7 @@ export { newFnCtx, type FnCtx } from "./function-context.js";
  */
 import { dirname, resolve } from "node:path";
 import { bindingSource } from "../binding-source.js";
-import { compilerOwnedFileName, tsgoPath } from "../dts-paths.js";
+import { compilerOwnedFileName, isFallbackDtsPath, tsgoPath } from "../dts-paths.js";
 import * as ts from "../ts7/adapter.js";
 import type { IndexInfo } from "../ts7/semantic-types.js";
 import {
@@ -538,6 +539,7 @@ import {
   FETCH_AMBIENT_TYPES,
   isOsConstantsSymbol,
   isOverloadedCallableMemberType,
+  isConstAssertionTypeNode,
   isUnitOnlyTsType,
   isWorkerHandleType,
   isFetchHandleType,
@@ -1015,11 +1017,15 @@ import {
   type OptionalChainTail,
 } from "./expressions/optional-chains.js";
 import {
+  armKeepsContextFieldTypes,
   foldedStringKeyOf,
+  literalWrittenKeys,
   lowerDynObjectLiteral,
   lowerObjectLiteral,
   lowerShorthandValue,
   rejectThisInObjectMethod,
+  writtenKeysArm,
+  writtenValuesFitContext,
 } from "./expressions/object-literals.js";
 import type { ExpandoMembers } from "./lower-expando.js";
 import { funduleMemberOf, type FunduleMember } from "./lower-fundule.js";
@@ -3650,10 +3656,10 @@ export function jsFuncNameOf(
 }
 
 /** Answers `fallback` when a checker query panics inside the type checker. */
-/** The storage of a global whose binding type widened. A lexical binding's
- * TDZ guard needs pointer, record or checked-value storage, so a guarded
- * function binding that may now hold undefined is a checked value. */
-function tdzStorage(global: IrGlobal, type: IrType): IrType {
+/** The storage a module global's declared type takes: a binding with a TDZ
+ * guard keeps a pointer slot, so any other type (a union, a date, an array)
+ * lives in the checked-dynamic slot that can hold its absence. */
+export function tdzStorage(global: IrGlobal, type: IrType): IrType {
   return global.tdz && type.kind !== "record" && type.kind !== "func" && type.kind !== "dyn"
     ? DYN
     : type;
@@ -4275,6 +4281,11 @@ export class Lowerer {
    * (`x as T` keeps x's representation): a slot that no ordinary
    * conversion reaches converts them as asserted (assertedConversion). */
   readonly assertedValues = new Map<IrExpr, IrType>();
+  /** `null` or `undefined` values a double assertion produced (`null as
+   * unknown as Model`), with that assertion: a class, record or array slot
+   * refuses the cast by name (SC2018) instead of trapping when the value is
+   * stored, which Node would not. */
+  readonly unitPlaceholders = new Map<IrExpr, ts.AsExpression | ts.TypeAssertion>();
   /** Non-null while an IMPLICIT-ANY instance body lowers (npm-static JS;
    * see generic-functions.ts): bound param symbol →
    * the call site's checker type, consulted by typeOf for identifier
@@ -4591,6 +4602,9 @@ export class Lowerer {
    * that can add own properties to a handle, so a typed handle operation of
    * a program without one keeps its own lowering (handle-properties.ts). */
   handleJsSources: boolean | undefined = undefined;
+  /** Whether the program deletes a key of a handle, or Reflect.deleteProperty
+   * reaches a value that may be one (handle-properties.ts). */
+  handleDeletes: boolean | undefined = undefined;
   /** The member names the program's own writes and definitions add, and
    * whether one of them is computed (handle-properties.ts). */
   fetchAdditions:
@@ -7721,6 +7735,7 @@ export class Lowerer {
     // its modules, so the answer is a memo computed on first use and the
     // census in handle-properties.ts reads it again when a unit replays.
     "handleJsSources",
+    "handleDeletes",
     "collectionPrototypePatches",
     // The inline `comptime` callbacks of a source file are its text, read
     // again when a unit replays (comptimeCallbacksOf in lower-comptime.ts).
@@ -7851,6 +7866,7 @@ export class Lowerer {
     "structuredCloneReadCounts",
     // state of the unit being lowered
     "assertedValues",
+    "unitPlaceholders",
     "timeValueDateLocals",
     "speculatedClosures",
     "fsPathPlans",
@@ -8100,6 +8116,8 @@ export class Lowerer {
       fixed("errorPropertyDispatchRevision", () => this.errorPropertyDispatchRevision),
       fixed("childAdditions", () => this.childAdditions),
       fixed("handleAdditions", () => this.handleAdditions),
+      fixed("handleDeletes", () => this.handleDeletes),
+      fixed("fetchAdditions", () => this.fetchAdditions),
       fixed("emitterEventTable", () => this.emitterEventTable),
       fixed("emitterAnyNameListener", () => this.emitterAnyNameListener),
       fixed("globalObjectWrites", () => this.globalObjectWrites),
@@ -9066,6 +9084,7 @@ export class Lowerer {
       isStdlibFile: (sf) => this.isStdlibFile(sf),
       primitiveWrappers: () => (this.createsWrappers ??= programCreatesWrappers(this)),
       isNpmFile: (sf) => this.isNpmFile(sf),
+      isFallbackDeclarationFile: (sf) => isFallbackDtsPath(sf.fileName),
       // The declaration-typed boundary's generated types (decl-projection.ts)
       // describe data, like an explicitly mapped external type surface.
       isExternalTypeFile: this.isExternalTypeFile,
@@ -9929,6 +9948,7 @@ export class Lowerer {
    * rejection propagates unchanged. */
   moduleNamespacePromiseDynValue(
     value: IrExpr & { type: IrType & { kind: "promise" } },
+    locals?: IrLocal[],
   ): IrExpr | null {
     const inner = value.type.inner;
     if (inner.kind !== "moduleNs") return null;
@@ -9992,10 +10012,18 @@ export class Lowerer {
     }
     // The mapped promise views the import promise: share its identity so a
     // Set or Map keyed by either one hashes and compares alike, and the
-    // per-site key cache can reuse one view.
+    // per-site key cache can reuse one view. `locals` is the list of the
+    // function the value becomes the body of (an adapter built by
+    // namespacePromiseFnAdapter): the slots then belong to that function, and
+    // the caller's own locals stay untouched.
     const promiseDyn: IrType & { kind: "promise" } = { kind: "promise", inner: DYN };
-    const sourceSlot = this.declareHiddenLocal("%nsPromiseSource", value.type);
-    const mappedSlot = this.declareHiddenLocal("%nsPromiseMapped", promiseDyn);
+    const sourceSlot: IrLocal = locals
+      ? { id: "%nsPromiseSource.0", name: "%nsPromiseSource", type: value.type, mutable: false }
+      : this.declareHiddenLocal("%nsPromiseSource", value.type);
+    const mappedSlot: IrLocal = locals
+      ? { id: "%nsPromiseMapped.0", name: "%nsPromiseMapped", type: promiseDyn, mutable: false }
+      : this.declareHiddenLocal("%nsPromiseMapped", promiseDyn);
+    if (locals) locals.push(sourceSlot, mappedSlot);
     return {
       kind: "seqExpr",
       stmts: [
@@ -11901,15 +11929,17 @@ export class Lowerer {
    * reporting is on, delivers the warning (immediately, or on the next
    * tick like process.emitWarning). */
   private punycodeWarn(immediate: boolean, report: boolean, loc: SrcLoc): IrStmt {
+    // Only a deferred REPORT queues a tick, and so keeps the loop live for a
+    // program whose only other work is synchronous (USES_TIMERS_LIB_FNS). A
+    // require that latches the module without reporting does neither.
+    const deferredReport = !immediate && report;
+    const bool = (value: boolean): IrExpr => ({ kind: "boolLit", value, type: BOOL, loc });
     return {
       kind: "exprStmt",
       expr: {
         kind: "libCall",
-        fn: "punycode.warn",
-        args: [
-          { kind: "boolLit", value: immediate, type: BOOL, loc },
-          { kind: "boolLit", value: report, type: BOOL, loc },
-        ],
+        fn: deferredReport ? "punycode.warnDeferred" : "punycode.warn",
+        args: deferredReport ? [bool(true)] : [bool(immediate), bool(report)],
         type: VOID,
         loc,
       },
@@ -17997,7 +18027,12 @@ export class Lowerer {
     // add properties to a handle. It visits every body, reached or not, so
     // batch the receiver types it reads before collection; the census then
     // makes no per-node checker request inside a deferred body.
-    this.checker.prefetchCollectionTypes(handlePropertyScanRoots(parts.map((fp) => fp.sf)));
+    this.checker.prefetchCollectionTypes(
+      handlePropertyScanRoots(
+        this,
+        parts.map((fp) => fp.sf),
+      ),
+    );
     // Signature collection may read the initializer type of a default whose
     // body type still admits undefined (for example `value =
     // process.env.VALUE`). The expression executes only when reached, but
@@ -22395,7 +22430,29 @@ export class Lowerer {
         // sight — the flow compiles to the catchable TypeError, where
         // Node lets the impossible value ride until (unless) it is used.
         const trap = this.strandedUnitTrap(expr, expected, expr.loc);
-        if (trap) return trap;
+        if (trap) {
+          // A placeholder the program wrote on purpose (`model: null as
+          // unknown as Model`, assigned before its first read) would trap
+          // where Node runs on: the build names the cast instead. Only the
+          // layout slots (a class, record or array) the placeholder idiom
+          // reserves; a primitive slot keeps the trap.
+          const placeholder = this.unitPlaceholders.get(expr);
+          if (
+            placeholder &&
+            (expected.kind === "object" || expected.kind === "record" || expected.kind === "array")
+          ) {
+            this.pushDiag(
+              unitPlaceholderDiag(
+                ts.getTextOfNode(placeholder),
+                expr.type.kind === "nullT" ? "null" : "undefined",
+                ts.getTextOfNode(placeholder.type),
+                locOf(placeholder),
+              ),
+            );
+            throw new PoisonError();
+          }
+          return trap;
+        }
       }
       return expr;
     }
@@ -23998,6 +24055,16 @@ export class Lowerer {
     expected: IrType | undefined,
     coerceSlot: boolean,
   ): IrExpr {
+    // An enclosing construct already evaluated this expression and holds its
+    // value (an optional chain's receiver, a guarded write's receiver or
+    // value): lowering the node again would run its side effects twice. The
+    // parentheses below are erased before the node reaches lowerExpr, and a
+    // conditional takes the destination-directed path, so the substitution
+    // has to answer here too.
+    const substituted = this.chainRecvByNode.get(node);
+    if (substituted) {
+      return coerceSlot && expected ? this.coerceInto(node, substituted, expected) : substituted;
+    }
     // These wrappers do not change the value or its inferred type. Keep a
     // fresh literal visible to destination-directed construction. Assertions
     // retain their own checked conversion and must not be erased here.
@@ -24043,6 +24110,37 @@ export class Lowerer {
           const values = literalValues(this.checker.getTypeOfSymbol(property));
           const arm = values && this.literalUnionArm(def.id, values);
           if (arm) return this.coerceInto(node, this.lowerObjectLiteral(node, arm), expected);
+        }
+      }
+    }
+    // A fresh literal reaching a union whose checker context names a WIDER
+    // layout (an assertion, or a declaration that admits every optional
+    // key): the record it would build fits several arms by width, so the
+    // destination has no shared discriminant to choose one. The arm whose
+    // field names are exactly the keys the literal writes is the object
+    // Node builds; build at that layout so keys the wider context added
+    // and the literal never wrote are not carried into the value.
+    if (expected?.kind === "union") {
+      let literal: ts.Expression = node;
+      while (
+        ts.isParenthesizedExpression(literal) ||
+        ts.isSatisfiesExpression(literal) ||
+        ts.isAsExpression(literal) ||
+        ts.isTypeAssertion(literal)
+      )
+        literal = literal.expression;
+      if (ts.isObjectLiteralExpression(literal)) {
+        const def = this.unions.get(expected.unionId);
+        const contextual = this.checker.getContextualType(literal);
+        const contextualMapped = contextual === undefined ? null : this.mapTypeOf(contextual);
+        if (def && !(contextualMapped && typeEquals(contextualMapped, expected))) {
+          const arm = writtenKeysArm(this, def, literalWrittenKeys(this, literal));
+          if (
+            arm &&
+            armKeepsContextFieldTypes(this, arm, contextualMapped) &&
+            writtenValuesFitContext(this, literal, contextual)
+          )
+            return this.coerceInto(node, lowerObjectLiteral(this, literal, arm, true), expected);
         }
       }
     }
@@ -26163,6 +26261,10 @@ export class Lowerer {
     if (!(ts.isAsExpression(node) || ts.isTypeAssertion(node))) return null;
     if (expected.kind === "f64" || expected.kind === "dyn" || expected.kind === "union")
       return null;
+    // `as const` is not an assertion to `never`, and the checker panics
+    // answering for the const type node itself (the TupleType upstream bug,
+    // empty-array-places.ts asks its own questions through a guard).
+    if (isConstAssertionTypeNode(node.type)) return null;
     if (!(this.checker.getTypeFromTypeNode(node.type).flags & ts.TypeFlags.Never)) return null;
     const innerTs = this.typeOf(node.expression);
     if (!(innerTs.flags & ts.TypeFlags.Any) && this.mapTypeOf(innerTs)?.kind !== "dyn") return null;

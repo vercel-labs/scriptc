@@ -3991,6 +3991,7 @@ static SCR_TL ScrTlsSock *scr_tls_current = NULL;
 /* Defined with the other transport ops below; the answer path needs the
  * table's identity to re-find its engine from the boxed socket. */
 static const ScrNetTransportOps SCR_TLS_OPS;
+static ScrStr *scr_tls_ops_servername(void *tctx);
 
 static int scr_tls_f_sni(void *p, mbedtls_ssl_context *ssl, const unsigned char *name,
                           size_t len) {
@@ -4748,6 +4749,7 @@ static const ScrNetTransportOps SCR_TLS_OPS = {
   .settle = scr_tls_settle,
   .after_established = scr_tls_after_established,
   .drain = scr_tls_drain,
+  .servername = scr_tls_ops_servername,
 };
 
 /* ── the server surface ──────────────────────────────────────────────── */
@@ -7715,10 +7717,10 @@ bool scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len,
   scr_net_server_get_native_conn(s, &srv->inner_conn, &srv->inner_ctx, &srv->inner_ctx_free);
   mbedtls_ssl_conf_alpn_protocols(
       &srv->conf, srv->inner_conn != NULL ? SCR_TLS_ALPN_H2_HTTP11 : SCR_TLS_ALPN_H2);
+  mbedtls_ssl_conf_sni(&srv->conf, &scr_tls_f_sni, NULL);
   if (sni_cb != NULL) {
     srv->sni_cb = sni_cb;
     srv->sni_answer_fn = sni_answer_fn;
-    mbedtls_ssl_conf_sni(&srv->conf, &scr_tls_f_sni, NULL);
   }
   scr_net_server_set_native_conn(s, &scr_tls_srv_on_conn, srv, &scr_tls_srv_release_v);
   scr_net_server_set_native_settle(s, &scr_tls_srv_settle);
@@ -8510,19 +8512,25 @@ static bool scr_tls_sock_verdict(const ScrTlsSock *t) {
          (t->established || t->vrfy_seen);
 }
 
+static ScrStr *scr_tls_recorded_name(ScrTlsSock *t) {
+  if (t == NULL) return NULL;
+  if (t->cli != NULL) {
+    if (t->cli->hostname != NULL)
+      return scr_str_new(t->cli->hostname, strlen(t->cli->hostname));
+  } else if (t->sni_name != NULL) {
+    return scr_str_retain(t->sni_name);
+  }
+  return NULL;
+}
+
+static ScrStr *scr_tls_ops_servername(void *tctx) {
+  return scr_tls_recorded_name((ScrTlsSock *)tctx);
+}
+
 /* tlsSocket.servername: the client's SNI name on a server socket, the
  * name this client offered otherwise; false when there is none. +1. */
 ScrDyn *scr_tls_sock_servername(ScrNetSocket *s) {
-  ScrTlsSock *t = scr_tls_sock_of(s);
-  ScrStr *name = NULL;
-  if (t != NULL) {
-    if (t->cli != NULL) {
-      if (t->cli->hostname != NULL)
-        name = scr_str_new(t->cli->hostname, strlen(t->cli->hostname));
-    } else if (t->sni_name != NULL) {
-      name = scr_str_retain(t->sni_name);
-    }
-  }
+  ScrStr *name = scr_tls_recorded_name(scr_tls_sock_of(s));
   if (name == NULL) return scr_dyn_new_bool(false);
   /* the dyn owns its own reference; the one taken here is released now */
   ScrDyn *answer = scr_dyn_new_str(name);

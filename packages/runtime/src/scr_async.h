@@ -306,6 +306,7 @@ void scr_dyn_then_spawn(void *ctx, ScrPromise *src);
 typedef struct ScrPromiseReaction {
   void (*react)(void *ctx, ScrPromise *settled);
   void (*drop)(void *ctx);
+  bool traced;
 } ScrPromiseReaction;
 /* Subscribes a native reaction to `p` (the descriptor outlives it) and
  * marks `p` handled, as a `then` does. */
@@ -617,6 +618,10 @@ void scr_process_set_emit_warning(ScrDyn *fn);
  * made from node_modules) — at once for a static ES import, which Node
  * links before any module evaluates, otherwise on the next tick. */
 void scr_punycode_warn(bool immediate, bool report);
+/* The require() form alone: the same first-load latch and report, queued on
+ * the next tick (a program whose only work is synchronous keeps the loop
+ * live for it). */
+void scr_punycode_warn_deferred(bool report);
 /* The deprecated Buffer() and new Buffer() called outside node_modules
  * (scr_async_dyn.c): DEP0005 on the next tick, once, within Node's
  * 10000-call check (scr_buffer_deprecation_count). */
@@ -640,6 +645,11 @@ extern SCR_TL void (*scr_warning_leak_hook)(ScrDyn *type, double count, ScrDyn *
  * hint follows only the first warning report of the process, whichever
  * unit prints it (scr_lib.c). */
 extern SCR_TL bool scr_warning_trace_hint_shown;
+/* True while a queued warning is delivered (scr_async.c's string tick;
+ * scr_lib.c). Node queues a warning's 'warning' event before it runs, so a
+ * process.emitWarning replacement installed after the queue does not see
+ * that warning. */
+extern SCR_TL bool scr_warning_queued_delivery;
 /* process.noDeprecation (0), process.throwDeprecation (1),
  * process.traceDeprecation (2) and process.traceProcessWarnings (3): the
  * stored value (+1; undefined until assigned), the assignment (borrowed),
@@ -658,6 +668,16 @@ void scr_warning_emit_deferred(ScrDyn *warning);
  * constructor) is undefined (DEP0203). */
 void scr_warning_emit_deferred_undefined_ctor(ScrDyn *warning);
 ScrDyn *scr_warning_new(ScrStr *message, const char *type, const ScrStr *code);
+/* The same report for a unit linked without scr_async_dyn.c: queues
+ * process.emitWarning(message, { type }) on the next tick; `message` moves
+ * in. The 'warning' listeners run when the process-warning unit is linked,
+ * otherwise the default report prints it. */
+void scr_warning_emit_string_next_tick(const char *type, ScrStr *message);
+/* Non-NULL while a process.emitWarning replacement is installed: given a
+ * runtime warning's type and message (+1), it calls the program's function
+ * synchronously and answers true (the message is consumed), or answers false
+ * to leave the default next-tick emission. */
+extern bool (*scr_warning_emit_sync_hook)(const char *type, ScrStr *message);
 /* The promise-or-absent await's unit arm: one microtask hop, like JS's
  * await of any non-thenable (and like awaiting a settled promise). */
 void scr_await_hop(void);
@@ -924,8 +944,9 @@ void scr_nticks_teardown(void);
 /* process.listeners/listenerCount/removeAllListeners over the IPC channel's
  * 'message'/'disconnect' registries (scr_child.c). The introspection entry
  * points live in the dyn-async unit, which a program may link without
- * child_process; the child unit installs these hooks at startup, and NULL
- * means the program has no channel, so there are no IPC listeners. */
+ * child_process; the child unit publishes these hooks when it creates the
+ * process channel, and NULL means the program has no channel, so there are no
+ * IPC listeners. */
 typedef struct {
   double (*listener_count)(ScrStr *name);
   ScrDyn *(*listeners)(ScrStr *name);

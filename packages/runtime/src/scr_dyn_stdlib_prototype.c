@@ -124,8 +124,18 @@ static void dyn_stdlib_define_length(ScrDyn *method, size_t length) {
   scr_dyn_release(descriptor);
 }
 
+/* Date.prototype, with its constructor link defined first because that is
+ * where Node's own-key order reports it. */
 static ScrDyn *dyn_stdlib_prototype_build_date(const ScrStr *name) {
   ScrDyn *prototype = scr_dyn_new_obj(); /* an ordinary object: Object.prototype behind it */
+  ScrDyn *ctor = scr_dyn_global_constructor(name);
+  if (ctor) {
+    ScrStr *constructor = scr_str_new("constructor", sizeof "constructor" - 1);
+    dyn_stdlib_define(prototype, constructor, ctor);
+    scr_str_release(constructor);
+    scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(prototype));
+    scr_dyn_release(ctor);
+  }
   for (size_t i = 0; i < sizeof dyn_date_prototype_members / sizeof dyn_date_prototype_members[0]; i++) {
     const DynDatePrototypeMember *member = &dyn_date_prototype_members[i];
     const char *method_name = member->method ? member->method : member->property;
@@ -137,16 +147,6 @@ static ScrDyn *dyn_stdlib_prototype_build_date(const ScrStr *name) {
     dyn_stdlib_define_length(value, member->length);
     scr_dyn_release(value);
     scr_str_release(method);
-  }
-  /* Date.prototype.constructor, and the constructor's own `prototype`, are
-   * this same object, so both directions of the link agree. */
-  ScrDyn *ctor = scr_dyn_global_constructor(name);
-  if (ctor) {
-    ScrStr *constructor = scr_str_new("constructor", sizeof "constructor" - 1);
-    dyn_stdlib_define(prototype, constructor, ctor);
-    scr_str_release(constructor);
-    scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(prototype));
-    scr_dyn_release(ctor);
   }
   return prototype;
 }

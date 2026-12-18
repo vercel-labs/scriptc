@@ -155,6 +155,8 @@ void scr_http2_session_on_settings(ScrH2Session *s, ScrClosure *cb /*moves*/, Sc
                                     bool once, bool local);
 ScrDyn *scr_http2_session_settings_get(ScrH2Session *s, bool local); /* +1 */
 bool scr_http2_session_pending_settings_ack(ScrH2Session *s);
+ScrDyn *scr_http2_session_state(ScrH2Session *s);
+ScrDyn *scr_http2_session_origin_set(ScrH2Session *s);
 ScrDyn *scr_http2_get_default_settings(void); /* +1 */
 ScrBytes *scr_http2_get_packed_settings(const ScrDyn *settings /*borrowed, nullable*/); /* +1; may throw */
 ScrDyn *scr_http2_get_unpacked_settings(ScrBytes *buf /*borrowed*/); /* +1; may throw */

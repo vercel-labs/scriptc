@@ -809,6 +809,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http2.streamRespondWithFD",
   "http2.streamAdditionalHeaders",
   "http2.responseWriteInformation",
+  "http2.responseWriteEarlyHints",
   "http2.streamRespond",
   "http2.streamWrite",
   "http2.streamWriteBytes",

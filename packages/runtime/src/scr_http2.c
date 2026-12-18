@@ -4057,18 +4057,57 @@ static bool scr_h2_pseudo_allowed(const ScrStr *name) {
   return false;
 }
 
+static bool scr_h2_single_value_field(const ScrStr *name);
+
 static bool scr_h2_regular_names_valid(ScrArr *pairs /*borrowed, nullable*/) {
   size_t n = pairs ? (size_t)scr_arr_len(pairs) : 0;
-  for (size_t i = 0; i + 1 < n; i += 2) {
+  ScrStr **singles = n > 0 ? calloc(n / 2 + 1, sizeof *singles) : NULL;
+  size_t nsingle = 0;
+  if (n > 0 && singles == NULL) scr_h2_oom();
+  bool ok = true;
+  for (size_t i = 0; i + 1 < n && ok; i += 2) {
     ScrStr *name = scr_arr_get_ref(pairs, (double)i);
     ScrStr *value = scr_arr_get_ref(pairs, (double)(i + 1));
+    if (name->len > 0 && name->data[0] != ':' && scr_h2_single_value_field(name)) {
+      bool duplicate = false;
+      for (size_t k = 0; k < nsingle && !duplicate; k++) {
+        if (singles[k]->len != name->len) continue;
+        duplicate = true;
+        for (size_t j = 0; j < name->len && duplicate; j++) {
+          char a = singles[k]->data[j];
+          char b = name->data[j];
+          if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+          if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+          duplicate = a == b;
+        }
+      }
+      if (duplicate) {
+        ScrJsonBuf b;
+        scr_jb_init(&b);
+        scr_jb_puts(&b, "Header field \"");
+        for (size_t k = 0; k < name->len; k++) {
+          char c = name->data[k];
+          scr_jb_putc(&b, c >= 'A' && c <= 'Z' ? (char)(c + 32) : c);
+        }
+        scr_jb_puts(&b, "\" must only have a single value");
+        ScrStr *msg = scr_jb_finish(&b);
+        scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
+                                 "ERR_HTTP2_HEADER_SINGLE_VALUE");
+        scr_str_release(msg);
+        ok = false;
+      } else {
+        singles[nsingle++] = scr_str_retain(name);
+      }
+    }
     bool valid = true;
     /* Node lowercases every key before any check, so the messages below
      * carry the lowercased field name. A pseudo-header is validated first
      * (processHeader's ':' branch): only the fields the specification
      * defines may appear. An empty name is dropped at encoding, as Node
      * drops it; any other name must be an HTTP token. */
-    if (name->len > 0 && name->data[0] == ':' && !scr_h2_pseudo_allowed(name)) {
+    if (!ok) {
+      valid = false;
+    } else if (name->len > 0 && name->data[0] == ':' && !scr_h2_pseudo_allowed(name)) {
       ScrJsonBuf b;
       scr_jb_init(&b);
       scr_jb_putc(&b, '"');
@@ -4112,9 +4151,11 @@ static bool scr_h2_regular_names_valid(ScrArr *pairs /*borrowed, nullable*/) {
     }
     scr_str_release(name);
     scr_str_release(value);
-    if (!valid) return false;
+    if (!valid) ok = false;
   }
-  return true;
+  for (size_t k = 0; k < nsingle; k++) scr_str_release(singles[k]);
+  free(singles);
+  return ok;
 }
 
 /* The implicit date header's text, +1 (the statCheck header record carries
@@ -5888,7 +5929,7 @@ static bool scr_h2_single_value_field(const ScrStr *name) {
     "retry-after", "tk", "upgrade-insecure-requests", "user-agent", "x-content-type-options",
   };
   for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
-    if (name->len == strlen(fields[i]) && memcmp(name->data, fields[i], name->len) == 0) return true;
+    if (scr_h2_name_is_ci(name, fields[i])) return true;
   }
   return false;
 }
@@ -6682,12 +6723,12 @@ static void scr_h2_compat_consumed(void *p, size_t n) {
   scr_h2_stream_consume((ScrH2Stream *)p, n);
 }
 
-static void scr_h2_compat_write_info(void *p, double status, ScrStr *const *names,
-                                      ScrStr *const *values, size_t nheaders) {
+static bool scr_h2_compat_write_info(void *p, double status, ScrStr *const *names,
+                                     ScrStr *const *values, size_t nheaders) {
   ScrH2Stream *st = (ScrH2Stream *)p;
   if (st->destroyed || st->close_queued || st->respond_sent ||
       scr_h2_stream_local_closed(st)) {
-    return;
+    return false;
   }
   ScrH2Buf block = {0};
   char stbuf[16];
@@ -6702,6 +6743,7 @@ static void scr_h2_compat_write_info(void *p, double status, ScrStr *const *name
   }
   scr_h2_send_headers(st->sess, st->id, &block, false);
   free(block.data);
+  return true;
 }
 
 static const ScrHttpH2Ops scr_h2_compat_ops = {
@@ -6712,6 +6754,7 @@ static const ScrHttpH2Ops scr_h2_compat_ops = {
   &scr_h2_compat_end,
   &scr_h2_compat_destroy,
   &scr_h2_compat_write_info,
+  &scr_h2_regular_names_valid,
   &scr_h2_compat_consumed,
 };
 

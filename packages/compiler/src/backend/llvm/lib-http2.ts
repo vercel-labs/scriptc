@@ -123,6 +123,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     "http2.streamSendTrailers": "scr_http2_stream_send_trailers",
     "http2.streamAdditionalHeaders": "scr_http2_stream_additional_headers",
     "http2.responseWriteInformation": "scr_http_h2_res_write_information",
+    "http2.responseWriteEarlyHints": "scr_http_res_write_early_hints_h2",
     "http2.sessionPingPayload": "scr_http2_session_ping",
     "http2.sessionConnecting": "scr_http2_session_connecting",
     "http2.sessionSetTimeout": "scr_http2_session_set_timeout",

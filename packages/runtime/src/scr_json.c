@@ -12175,7 +12175,8 @@ void scr_throw_prop_type(const ScrStr *name, const ScrStr *expected, const ScrDy
 /* ERR_INVALID_ARG_VALUE's "Received" tail — util.inspect where ARG_TYPE
  * renders determineSpecificType: strings quote, scalars print plain.
  * Deep shapes render their bracket sketch (enough for the validators'
- * ladders; nothing observable pins the deep forms). */
+ * ladders; nothing observable pins the deep forms), and an empty one the
+ * exact spelling util.inspect gives it. */
 const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
   switch (v->kind) {
   case SCR_DYN_NULL: return "null";
@@ -12196,8 +12197,10 @@ const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
     scr_str_release(shown);
     return buf;
   }
-  case SCR_DYN_ARR: return "[ ... ]";
-  case SCR_DYN_OBJ: return "{ ... }";
+  case SCR_DYN_ARR:
+    return scr_dyn_arr_length(v) == 0 && v->v.arr.properties == NULL ? "[]" : "[ ... ]";
+  case SCR_DYN_OBJ:
+    return scr_dyn_obj_count(v) == 0 ? "{}" : "{ ... }";
   case SCR_DYN_BYTES: return "<Buffer ...>";
   default: return "[object]";
   }
@@ -12699,6 +12702,7 @@ ScrDyn *scr_dyn_new_handle(void *h, ScrDynHandleTag tag) {
       tag == SCR_DYNH_INTL_NUMBER_FORMAT || tag == SCR_DYNH_INTL_DATE_TIME_FORMAT ||
       tag == SCR_DYNH_INTL_LIST_FORMAT ||
       tag == SCR_DYNH_X509_CERT ||
+      tag == SCR_DYNH_WASM_EXCEPTION ||
       ((tag == SCR_DYNH_SET || tag == SCR_DYNH_MAP) &&
        ((ScrMap *)h)->traced != 0);
   return d;
@@ -12927,6 +12931,86 @@ static ScrDyn *scr_dynh_method_value(ScrDynHandleTag tag, const ScrDynHandleOps 
     }
     return scr_dyn_retain(*slot);
   }
+}
+
+typedef struct ScrBrandMethod {
+  ScrDynHandleTag tag;
+  const char *name;
+  ScrDyn *value;
+  struct ScrBrandMethod *next;
+} ScrBrandMethod;
+
+static SCR_TL ScrBrandMethod *hc_brand_methods;
+static SCR_TL bool hc_brand_methods_registered;
+
+static void hc_brand_methods_cleanup(void) {
+  while (hc_brand_methods) {
+    ScrBrandMethod *next = hc_brand_methods->next;
+    scr_dyn_release(hc_brand_methods->value);
+    free(hc_brand_methods);
+    hc_brand_methods = next;
+  }
+}
+
+static ScrDyn *hc_brand_method_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  const ScrDynHandleMethod *method = closure->fn;
+  ScrDynHandleTag tag = (ScrDynHandleTag)scr_box_get_f64(closure->caps[0]);
+  const ScrDynHandleOps *brand = scr_dyn_handle_ops(tag);
+  ScrDyn *self = scr_dyn_this_get();
+  ScrDyn *result = NULL;
+  const ScrDynHandleOps *receiver =
+    self->kind == SCR_DYN_HANDLE ? scr_dyn_handle_ops(self->v.handle.tag) : NULL;
+  if (receiver != NULL && brand->cls != NULL && receiver->cls != NULL &&
+      strcmp(brand->cls, receiver->cls) == 0 && receiver->invoke != NULL) {
+    result = receiver->invoke(self->v.handle.ptr, self, method->name, args, argc, method->name);
+  } else {
+    ScrStr *shown = scr_dyn_side_effect_free_string(self);
+    ScrJsonBuf message;
+    scr_jb_init(&message);
+    scr_jb_puts(&message, "Method ");
+    scr_jb_puts(&message, method->owner);
+    scr_jb_puts(&message, ".");
+    scr_jb_puts(&message, method->name);
+    scr_jb_puts(&message, " called on incompatible receiver ");
+    scr_jb_put_str(&message, shown);
+    scr_str_release(shown);
+    ScrStr *text = scr_jb_finish(&message);
+    scr_throw_error_msg(SCR_ERR_TYPE, text->data, text->len);
+    scr_str_release(text);
+  }
+  scr_dyn_release(self);
+  return result;
+}
+
+ScrDyn *scr_dyn_handle_class_brand_method(ScrDynHandleTag tag, const char *owner, const char *name,
+                                          size_t name_len, double length) {
+  for (ScrBrandMethod *entry = hc_brand_methods; entry; entry = entry->next)
+    if (strcmp(entry->name, name) == 0) return scr_dyn_retain(entry->value);
+  static ScrDynHandleMethod *tables[SCR_DYNH_CAPACITY];
+  if (!tables[tag]) {
+    tables[tag] = calloc(4, sizeof(ScrDynHandleMethod));
+    if (!tables[tag]) scr_trap("scriptc: out of memory\n");
+  }
+  size_t slot = 0;
+  while (tables[tag][slot].name) slot++;
+  tables[tag][slot].name = name;
+  tables[tag][slot].owner = owner;
+  ScrClosure *closure = scr_closure_new((void *)&tables[tag][slot], 1);
+  closure->caps[0] = scr_box_new(SCR_BOX_F64);
+  scr_box_set_f64(closure->caps[0], (double)tag);
+  ScrDyn *value = scr_dyn_new_func(closure, hc_brand_method_thunk, length, "(input)", name);
+  ScrBrandMethod *entry = calloc(1, sizeof *entry);
+  if (!entry) scr_trap("scriptc: out of memory\n");
+  entry->tag = tag;
+  entry->name = name;
+  entry->value = scr_dyn_retain(value);
+  entry->next = hc_brand_methods;
+  hc_brand_methods = entry;
+  if (!hc_brand_methods_registered) {
+    hc_brand_methods_registered = true;
+    scr_atexit(hc_brand_methods_cleanup);
+  }
+  return value;
 }
 
 ScrDyn *scr_dyn_handle_key_get(const ScrDyn *d, const ScrStr *k) {
@@ -17325,6 +17409,10 @@ ScrStr *scr_dyn_side_effect_free_string(const ScrDyn *value) {
     {SCR_DYNH_SHARED_ARRAY_BUFFER, "SharedArrayBuffer"},
     {SCR_DYNH_WEAK_REF, "WeakRef"},
     {SCR_DYNH_FINALIZATION_REGISTRY, "FinalizationRegistry"},
+    {SCR_DYNH_SEGMENTER, "Segmenter"},
+    {SCR_DYNH_SEGMENTER_WORD, "Segmenter"},
+    {SCR_DYNH_SEGMENTS, "Object"},
+    {SCR_DYNH_SEGMENTS_WORD, "Object"},
   };
   switch (value->kind) {
   case SCR_DYN_UNDEF:

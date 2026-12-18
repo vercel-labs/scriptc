@@ -3297,6 +3297,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.readFdEncoded",
       "fs.readFdSync",
       "fs.readFdSyncBytes",
+      "fs.readFdDyn",
+      "fs.readFdBytesDyn",
       // The runtime encoding's check before a URL path converts
       // (fs-paths.ts).
       "fs.checkReadEncoding",
@@ -3326,6 +3328,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.writeFileOptionsDynModeSync",
       "fs.writeFileBytesOptionsDynModeSync",
       "fs.writeFileDataOptionsDynModeSync",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
     ],
     // The data forms (bytes, and the checked argument whose type the call
     // site did not pin down) and the { encoding, mode, flag } option-record
@@ -3339,6 +3343,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.appendFileOptionsDynModeSync",
       "fs.appendFileBytesOptionsDynModeSync",
       "fs.appendFileDataOptionsDynModeSync",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
     ],
     // The fs stream members (bytesRead/bytesWritten, pending, path, close),
     // and the constructor's spelling for options that can hold a signal.
@@ -5018,9 +5024,10 @@ export function stdlibMemberFence(lowerer: Lowerer, access: ts.PropertyAccessExp
       "and Intl.DateTimeFormat objects with format(), the toLocaleString(), " +
       "toLocaleDateString() and toLocaleTimeString() forms with a locale and options (the " +
       "default locale, or one string tag validated and negotiated as Node does), " +
-      "Intl.NumberFormat's resolvedOptions(), and Intl.Segmenter with grapheme or word " +
-      "granularity; sentence segmentation, DateTimeFormat/ListFormat resolvedOptions, " +
-      "locale lists, and the remaining Intl constructors remain unsupported";
+      "Intl.NumberFormat's resolvedOptions(), and Intl.Segmenter over a locale list or " +
+      "options (grapheme, word and sentence granularity, with resolvedOptions()); " +
+      "DateTimeFormat/ListFormat resolvedOptions, supportedLocalesOf and the remaining Intl " +
+      "constructors remain unsupported";
   } else if (container === "Object" && member === "assign") {
     hint =
       "spread instead: { ...a, ...b } builds the merged record; what lowers: the empty-target " +

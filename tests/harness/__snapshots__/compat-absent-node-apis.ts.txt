@@ -12,20 +12,11 @@ compat-absent-node-apis.ts:6:10 - error SC0001: Module '"node:module"' has no ex
     |          ^~~~~~~~
   7 | 
 
-compat-absent-node-apis.ts:21:12 - error SC0001: No overload matches this call.
-  The last overload gave the following error.
-    Argument of type '"worker"' is not assignable to parameter of type '"uncaughtException" | "uncaughtExceptionMonitor"'.
-
-  20 | // process: the worker events.
-  21 | process.on("worker", () => {});
-     |            ^~~~~~~~
-  22 | process.on("workerMessage", () => {});
-
-compat-absent-node-apis.ts:22:12 - error SC0001: No overload matches this call.
+compat-absent-node-apis.ts:20:12 - error SC0001: No overload matches this call.
   The last overload gave the following error.
     Argument of type '"workerMessage"' is not assignable to parameter of type '"uncaughtException" | "uncaughtExceptionMonitor"'.
 
-  21 | process.on("worker", () => {});
-  22 | process.on("workerMessage", () => {});
+  19 | 
+  20 | process.on("workerMessage", () => {});
      |            ^~~~~~~~~~~~~~~
-  23 | 
+  21 | 

@@ -568,8 +568,9 @@ export function lowerForOfMap(
   mapT: IrType & { kind: "map" },
   proj?: ForOfIterProjection,
   awaitsResults = false,
+  labels?: string[],
 ): IrStmt {
-  return lowerForOfMapOrSet(lowerer, stmt, iterable, mapT, proj, awaitsResults);
+  return lowerForOfMapOrSet(lowerer, stmt, iterable, mapT, proj, awaitsResults, labels);
 }
 
 /** `for (const v of s)` — for-of over a Set: the Map desugar with iterKey
@@ -581,8 +582,9 @@ export function lowerForOfSet(
   setT: IrType & { kind: "set" },
   proj?: ForOfIterProjection,
   awaitsResults = false,
+  labels?: string[],
 ): IrStmt {
-  return lowerForOfMapOrSet(lowerer, stmt, iterable, setT, proj, awaitsResults);
+  return lowerForOfMapOrSet(lowerer, stmt, iterable, setT, proj, awaitsResults, labels);
 }
 
 function lowerForOfMapOrSet(
@@ -592,6 +594,7 @@ function lowerForOfMapOrSet(
   contT: (IrType & { kind: "map" }) | (IrType & { kind: "set" }),
   proj?: ForOfIterProjection,
   awaitsResults = false,
+  labels?: string[],
 ): IrStmt {
   const loc = locOf(stmt);
   const isMap = contT.kind === "map";
@@ -784,7 +787,7 @@ function lowerForOfMapOrSet(
         }
       }
     }
-    const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement));
+    const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
     const exitStmt = (): IrStmt => ({ kind: "exprStmt", expr: iter("iterExit", [], VOID), loc });
     // iterStart is the first live index: a map that removes its oldest
     // entries skips its deleted prefix once (the walk would skip those
@@ -849,6 +852,7 @@ function lowerForOfMapOrSet(
             liveEntry(),
           ]
         : [liveEntry()],
+      ...(labels && { labels }),
       loc,
     };
     const caught = needsClose ? null : lowerer.declareHiddenLocal("%iterexc", CAUGHT);
@@ -893,7 +897,7 @@ function lowerForOfMapOrSet(
               finallyBody: null,
               loc,
             },
-        exitStmt(),
+        ...(needsClose ? [] : [exitStmt()]),
       ],
       loc,
     };

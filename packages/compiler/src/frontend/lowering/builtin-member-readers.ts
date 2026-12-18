@@ -416,7 +416,11 @@ function siteReads(lowerer: Lowerer, site: Site, write: BuiltinMemberWrite): str
     const untyped = site.classes === null;
     const classes: Classes = DEEP_CONSTRUCTS.has(site.construct) ? null : site.classes;
     // The runtime's untyped iteration reads an array's iterator from the object.
-    const servedKey = site.served && untyped && key === "@@iterator" && owner === "Array.prototype";
+    const servedKey =
+      site.served &&
+      untyped &&
+      (key === "@@iterator" || key === "@@asyncIterator") &&
+      owner === "Array.prototype";
     const reads = someClass(classes, (cls) => {
       const row = byClass.get(cls);
       if (row === undefined) return false;
@@ -773,12 +777,7 @@ function collectSites(
       conversion("number", n.operand);
     } else if (ts.isForOfStatement(n)) {
       // for await falls back to the sync iterator, which no reader serves.
-      construct(
-        n.awaitModifier === undefined ? "iterate" : "iterateAsync",
-        n,
-        n.expression,
-        n.awaitModifier === undefined,
-      );
+      construct(n.awaitModifier === undefined ? "iterate" : "iterateAsync", n, n.expression, true);
     } else if (ts.isSpreadElement(n)) {
       construct(
         "iterate",

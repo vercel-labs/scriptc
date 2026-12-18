@@ -117,6 +117,7 @@ import {
   noteBuiltinMemberWrite,
 } from "./builtin-member-writes.js";
 import { lowerCollectionSpread } from "./containers/collection-methods.js";
+import { nonThenable } from "./containers/array-from-async.js";
 import { lowerEventObjectPropertyWrite } from "./lower-event-target.js";
 import { lowerAbortHandlePropertyWrite } from "./builtins/abort-signal.js";
 import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
@@ -16489,31 +16490,6 @@ function isUntypedIterable(lowerer: Lowerer, node: ts.Expression): boolean {
   return lowerer.mapTypeOf(type)?.kind === "dyn";
 }
 
-function nonThenableType(lowerer: Lowerer, type: IrType): boolean {
-  if (type.kind === "union") {
-    const arms = lowerer.unions.get(type.unionId)?.arms;
-    return arms !== undefined && arms.every((arm) => nonThenableType(lowerer, arm));
-  }
-  if (type.kind === "record") {
-    const shape = lowerer.shapes.get(type.shapeId);
-    return (
-      shape !== undefined &&
-      !shape.indexValue &&
-      !shape.fields.some((field) => field.name === "then")
-    );
-  }
-  return (
-    type.kind === "f64" ||
-    type.kind === "bigint" ||
-    type.kind === "string" ||
-    type.kind === "bool" ||
-    type.kind === "symbol" ||
-    type.kind === "array" ||
-    type.kind === "undefinedT" ||
-    type.kind === "nullT"
-  );
-}
-
 function collectionIteratorCall(
   lowerer: Lowerer,
   head: ts.Expression,
@@ -16563,7 +16539,7 @@ function lowerForAwaitCollection(
         ? sourceT.key
         : sourceT.value
       : sourceT.elem;
-  if (yielded !== null && !nonThenableType(lowerer, yielded)) {
+  if (yielded !== null && !nonThenable(lowerer, yielded)) {
     lowerer.unsupported(
       "SC1070",
       stmt.expression,
@@ -16572,9 +16548,9 @@ function lowerForAwaitCollection(
   }
   const container = lowerer.lowerExpr(source);
   if (container.type.kind === "map")
-    return lowerForOfMap(lowerer, stmt, container, container.type, proj, true);
+    return lowerForOfMap(lowerer, stmt, container, container.type, proj, true, labels);
   if (container.type.kind === "set")
-    return lowerForOfSet(lowerer, stmt, container, container.type, proj, true);
+    return lowerForOfSet(lowerer, stmt, container, container.type, proj, true, labels);
   return null;
 }
 
@@ -17243,7 +17219,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
     ) {
       awaitPromiseTag = lowerer.armTag(yieldedT.unionId, promiseElem);
       elemValueT = lowerer.withUndefinedArm(promiseElem.inner);
-    } else if (!nonThenableType(lowerer, elementType)) {
+    } else if (!nonThenable(lowerer, elementType)) {
       lowerer.unsupported(
         "SC1070",
         stmt.expression,
@@ -18952,7 +18928,6 @@ function lowerForOfString(
           loc,
         };
     const walkBody: IrStmt[] = awaitsResults ? [end(), ...head, ...body] : [...head, ...body];
-    /** The walk: the labels ride the WHILE, whose continue re-enters at its condition, so a labeled continue never re-reads a character. */
     const walk = (): IrStmt => ({
       kind: "while",
       cond: walkCond,

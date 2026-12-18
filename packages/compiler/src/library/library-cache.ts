@@ -76,6 +76,7 @@ export interface EarlyLibraryNativeFeatures {
   assert: boolean;
   inspect: boolean;
   symbol: boolean;
+  parseArgs: boolean;
   bigint: boolean;
   searchParams: boolean;
   emitter: boolean;
@@ -160,6 +161,7 @@ const BOOLEAN_NATIVE_KEYS = [
   "assert",
   "inspect",
   "symbol",
+  "parseArgs",
   "bigint",
   "searchParams",
   "emitter",

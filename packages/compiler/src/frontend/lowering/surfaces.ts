@@ -2626,6 +2626,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.debounce",
         params: [DYN, DYN, DYN],
         result: DYN,
+        valueLength: 2,
         valueParams: [
           { mode: "optional", type: DYN, defaultValue: undefined },
           { mode: "optional", type: DYN, defaultValue: undefined },
@@ -2636,6 +2637,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.throttle",
         params: [DYN, DYN, DYN, DYN],
         result: DYN,
+        valueLength: 3,
         valueParams: [
           { mode: "optional", type: DYN, defaultValue: undefined },
           { mode: "optional", type: DYN, defaultValue: undefined },
@@ -2707,6 +2709,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.deprecate",
         params: [DYN, DYN, DYN, DYN],
         result: DYN,
+        valueLength: 3,
         valueParams: [
           { mode: "required", type: DYN },
           { mode: "required", type: DYN },
@@ -3960,6 +3963,8 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "perf.resourceMark",
         "perf.resourceClear",
         "perf.resourceBufferSize",
+        "perf.addListener",
+        "perf.onHandlerSet",
         "perf.entryResourceNum",
         "perf.entryResourceHas",
         "perf.entryResourceStr",
@@ -3971,7 +3976,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "perf.entryKeep",
         "perf.entryRef",
       ],
-      note: "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize; the resource fields and toJSON",
+      note: "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize, and the resourcetimingbufferfull event with the listeners addEventListener and onresourcetimingbufferfull give it; the resource fields and toJSON",
     },
     {
       id: "node-builtin.perf_hooks.performance.eventLoopUtilization",

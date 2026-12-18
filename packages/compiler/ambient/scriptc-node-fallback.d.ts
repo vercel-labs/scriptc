@@ -2046,6 +2046,12 @@ declare module "node:perf_hooks" {
       deliveryType?: string,
     ): PerformanceResourceTiming;
     setResourceTimingBufferSize(maxSize: number): void;
+    addEventListener(
+      type: string,
+      listener: ((event: Event) => void) | { handleEvent(event: Event): void } | null,
+      options?: AddEventListenerOptions | boolean,
+    ): void;
+    onresourcetimingbufferfull: ((event: Event) => void) | null;
     /* performance.toJSON(): nodeTiming, timeOrigin and the event-loop
      * utilization, in that key order. */
     toJSON(): any;

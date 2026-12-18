@@ -3419,13 +3419,19 @@ static void scr_napi_teardown(void) {
     ScrNapiEnv *next = env->next;
     while (env->async_cleanup_hooks != NULL) {
       ScrNapiAsyncCleanupHook *ah = env->async_cleanup_hooks;
+      /* The hook runs while it is still the env's: the addon is allowed to
+       * call napi_remove_async_cleanup_hook from inside it, and that call
+       * then unlinks and frees the one handle. */
+      ah->hook(ah, ah->arg);
+      if (env->async_cleanup_hooks != ah) continue;
+      /* The addon kept the handle. It stays valid until the addon removes
+       * it, so teardown neither frees it nor leaves it pointing at the env
+       * this loop releases: a completion that removes it later finds no env
+       * to unlink from and only frees the handle. */
       env->async_cleanup_hooks = ah->next;
       if (ah->next) ah->next->prev = NULL;
       ah->prev = ah->next = NULL;
-      /* The handle and its env stay valid until the addon calls
-       * napi_remove_async_cleanup_hook, which is what frees them: a hook may
-       * still be running its work when teardown invokes it. */
-      ah->hook(ah, ah->arg);
+      ah->env = NULL;
     }
     while (env->cleanup_hooks != NULL) {
       ScrNapiCleanupHook *h = env->cleanup_hooks;

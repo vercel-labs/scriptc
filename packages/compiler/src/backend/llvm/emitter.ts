@@ -7,7 +7,7 @@ import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { analyzeFrameEscapes, type FrameEscapes } from "./frame-escapes.js";
 import { wasmBoundsChecks } from "./wasm-modules.js";
-import { emitJsMovedSelfAdd, jsImmediates, jsTruthy } from "./jsval.js";
+import { emitJsBoxedSelfAdd, emitJsMovedSelfAdd, jsImmediates, jsTruthy } from "./jsval.js";
 import { JsIcSites } from "../../ir/js-ic.js";
 import type { JsGroup, JsGroupPlan } from "../../ir/js-groups.js";
 import { type ArraySearchKind } from "./array-search.js";
@@ -1346,6 +1346,29 @@ export function boxSlotCount(fn: IrFunction): number {
  * captures). */
 /** Typed-array loop versions nest at most this deep (each doubles a body). */
 export const MAX_BYTES_LOOP_VERSION_DEPTH = 3;
+
+/** Whether evaluating `e` runs no code that could read or write a binding:
+ * a variable read, a literal, or a jsval conversion of one. */
+function inertJsSuffix(e: IrExpr): boolean {
+  switch (e.kind) {
+    case "varRef":
+    case "strLit":
+    case "numLit":
+    case "boolLit":
+      return true;
+    case "libCall":
+      return (
+        (e.fn === "js.fromDyn" ||
+          e.fn === "js.fromStr" ||
+          e.fn === "js.fromF64" ||
+          e.fn === "js.fromBool") &&
+        e.args.length === 1 &&
+        inertJsSuffix(e.args[0]!)
+      );
+    default:
+      return false;
+  }
+}
 
 function mentionsLocal(e: IrExpr, localId: string): boolean {
   const exprNames = (node: IrExpr): boolean => {
@@ -9338,6 +9361,36 @@ export class LlEmitter {
     this.materializeSplitLocal(localId);
     emitJsMovedSelfAdd(this, b.slot, suffix);
     return true;
+  }
+
+  /** `local = js.toDyn(js.add(js.fromDyn(local), suffix))` (an untyped
+   * `local += suffix`) on a boxed dyn binding, such as a `var` a closure
+   * appends to: the add and the store run in scr_js_box_add, which appends
+   * in place to a string only the box holds (emitJsBoxedSelfAdd). The
+   * suffix is evaluated before the box is read, so it must run no code
+   * (inertJsSuffix): another closure could otherwise rebind the box in
+   * between. The result is the sum, +1 and owned by the current frame;
+   * null when the general path is needed. */
+  emitBoxedJsSelfAdd(localId: string, value: IrExpr): LlValue | null {
+    if (value.kind !== "libCall" || value.fn !== "js.toDyn" || !jsImmediates(this)) return null;
+    const sum = value.args[0];
+    if (sum?.kind !== "libCall" || sum.fn !== "js.add") return null;
+    const [left, suffix] = sum.args;
+    const b = this.binding(localId);
+    if (
+      b.kind !== "boxed" ||
+      b.local === undefined ||
+      b.local.tdz ||
+      b.type.kind !== "dyn" ||
+      left?.kind !== "libCall" ||
+      left.fn !== "js.fromDyn" ||
+      left.args[0]?.kind !== "varRef" ||
+      left.args[0].localId !== localId ||
+      suffix === undefined ||
+      !inertJsSuffix(suffix)
+    )
+      return null;
+    return emitJsBoxedSelfAdd(this, this.loadBox(b.slot), suffix);
   }
 
   emitContainerExpr(

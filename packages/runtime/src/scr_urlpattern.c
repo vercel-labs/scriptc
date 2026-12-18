@@ -2511,11 +2511,9 @@ static ScrDyn *ws_get(void *ptr, const char *key, size_t len) {
 static ScrDyn *ws_invoke(void *ptr, ScrDyn *self, const char *method, ScrDyn *const *args,
                          size_t argc, const char *what) {
   (void)self;
-  (void)what;
   bool is_test = strcmp(method, "test") == 0;
   if (!is_test && strcmp(method, "exec") != 0) {
-    static const char message[] = "This URLPattern method is not implemented";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+    scr_dyn_call(scr_dyn_undefined(), NULL, 0, what);
     return NULL;
   }
   ScrDyn *input = argc > 0 ? args[0] : scr_dyn_undefined();
@@ -2534,6 +2532,7 @@ static ScrDyn *ws_invoke(void *ptr, ScrDyn *self, const char *method, ScrDyn *co
 
 static const ScrDynHandleOps ws_ops = {
     .cls = "URLPattern",
+    .to_string_tag = "URLPattern",
     .retain = ws_retain_v,
     .release = ws_release_v,
     .invoke = ws_invoke,

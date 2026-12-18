@@ -655,6 +655,10 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  on(event: "worker", listener: (worker: any) => void): void;
+  once(event: "worker", listener: (worker: any) => void): void;
+  off(event: "worker", listener: (worker: any) => void): void;
+  removeListener(event: "worker", listener: (worker: any) => void): void;
   /* 'uncaughtException' and 'uncaughtExceptionMonitor' — Node's process
    * error channel: the monitor listener observes a thrown error before the
    * default report, the handler listener replaces it, and origin names the
@@ -2041,6 +2045,12 @@ declare module "node:perf_hooks" {
       deliveryType?: string,
     ): PerformanceResourceTiming;
     setResourceTimingBufferSize(maxSize: number): void;
+    addEventListener(
+      type: string,
+      listener: ((event: Event) => void) | { handleEvent(event: Event): void } | null,
+      options?: AddEventListenerOptions | boolean,
+    ): void;
+    onresourcetimingbufferfull: ((event: Event) => void) | null;
     /* performance.toJSON(): nodeTiming, timeOrigin and the event-loop
      * utilization, in that key order. */
     toJSON(): any;

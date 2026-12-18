@@ -1,5 +1,5 @@
 import * as ts from "../../ts7/adapter.js";
-import { dynUndefinedExpr, nodeThrowExpr, varRef } from "../../../ir/build.js";
+import { dynUndefinedExpr, nodeThrowExpr, numLit, varRef } from "../../../ir/build.js";
 import { type Lowerer } from "../lowerer.js";
 import { locOf } from "../../program.js";
 import { DYN, type IrExpr, type IrStmt } from "../../../ir/ir.js";
@@ -105,6 +105,23 @@ export function lowerCreateEcdh(lowerer: Lowerer, call: ts.CallExpression): IrEx
   };
 }
 
+/** Methods an ECDH handle answers through its prototype chain: `constructor`
+ * is ECDH.prototype's own method, and the rest are inherited from
+ * Object.prototype, including the legacy __defineGetter__ family. */
+const PROTOTYPE_METHODS = new Set([
+  "constructor",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "toString",
+  "valueOf",
+]);
+
 const ECDH_METHODS = new Set([
   "generateKeys",
   "computeSecret",
@@ -113,6 +130,18 @@ const ECDH_METHODS = new Set([
   "setPrivateKey",
   "setPublicKey",
 ]);
+
+/** The typed entry, maximum argument count and whether the call's argument
+ * count crosses for each ECDH method. */
+const ECDH_METHOD_ENTRIES: ReadonlyMap<string, { fn: string; arity: number; countArgs: boolean }> =
+  new Map([
+    ["generateKeys", { fn: "crypto.ecdhGenerateKeys", arity: 2, countArgs: true }],
+    ["computeSecret", { fn: "crypto.ecdhComputeSecret", arity: 3, countArgs: false }],
+    ["getPublicKey", { fn: "crypto.ecdhGetPublicKey", arity: 2, countArgs: true }],
+    ["getPrivateKey", { fn: "crypto.ecdhGetPrivateKey", arity: 1, countArgs: true }],
+    ["setPrivateKey", { fn: "crypto.ecdhSetPrivateKey", arity: 2, countArgs: true }],
+    ["setPublicKey", { fn: "crypto.ecdhSetPublicKey", arity: 2, countArgs: true }],
+  ]);
 
 /** Whether the checker resolved the call to a declaration the shipped
  * fallback owns (rather than @types/node's). The fallback declares Node's
@@ -198,9 +227,20 @@ export function lowerEcdhCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr
   }
   if (!isEcdhType(lowerer, lowerer.typeOf(access.expression))) return null;
   const loc = locOf(call);
+  if (call.arguments.nodes.some(ts.isSpreadElement))
+    lowerer.noLowering(`ECDH.${name} with spread arguments`, call);
   if (!ECDH_METHODS.has(name)) {
-    // Node reads the member as undefined and throws a TypeError once the
-    // receiver and arguments are evaluated.
+    // Prototype methods answer in Node through the handle's prototype
+    // chain, which the native handle cannot reproduce, so the call is
+    // refused. Any other member is undefined and throws a TypeError once
+    // the receiver and arguments are evaluated.
+    if (PROTOTYPE_METHODS.has(name))
+      lowerer.noLowering(
+        `ECDH.${name}`,
+        call,
+        "generateKeys(), computeSecret(), getPublicKey(), getPrivateKey(), " +
+          "setPrivateKey() and setPublicKey() are supported",
+      );
     const evaluated = [access.expression, ...call.arguments.nodes].map((node): IrStmt => ({
       kind: "exprStmt",
       expr: lowerer.lowerExpr(node),
@@ -214,20 +254,22 @@ export function lowerEcdhCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr
       loc,
     };
   }
-  if (call.arguments.nodes.some(ts.isSpreadElement))
-    lowerer.noLowering(`ECDH.${name} with spread arguments`, call);
   refuseViewKeyWithEncoding(lowerer, call, name);
   // setPublicKey has no @types/node declaration.
   if (name !== "setPublicKey") refuseUnmatchedOverload(lowerer, call, `ECDH.${name}`);
-  const invoke: IrExpr = {
-    kind: "dynInvoke",
-    recv: lowerer.lowerExprExpecting(access.expression, DYN),
-    method: name,
-    calleeName: v8CalleeText(access),
-    args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
-    type: DYN,
-    loc,
-  };
+  const entry = ECDH_METHOD_ENTRIES.get(name)!;
+  // A surplus argument is legal JavaScript but not in this signature; the
+  // checked-dynamic call keeps Node's evaluation of it.
+  if (call.arguments.nodes.length > entry.arity) return null;
+  const recv = lowerer.lowerExprExpecting(access.expression, DYN);
+  const args = call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+  while (args.length < entry.arity) args.push(dynUndefinedExpr(loc));
+  const irArgs: IrExpr[] = [
+    recv,
+    ...args,
+    ...(entry.countArgs ? [numLit(call.arguments.nodes.length, loc)] : []),
+  ];
+  const invoke: IrExpr = { kind: "libCall", fn: entry.fn, args: irArgs, type: DYN, loc };
   // The arguments match a declared overload, so a Buffer or string result
   // takes its static representation.
   if (name === "setPrivateKey" || name === "setPublicKey") return invoke;

@@ -39,6 +39,7 @@
  * 1 when any non-todo test failed (todo failures print ⚠ and list in the
  * failing section but exit 0, Node's contract), else 0. */
 #include "scr_platform.h"
+#include "scr_optional.h"
 #include "scr_runtime.h"
 #include "scr_abort_signal.h"
 
@@ -550,27 +551,9 @@ static void scr_test_ensure_started(ScrTestCtx *t) {
  * thrown error on error). The diagnostics_channel unit links only for a
  * program that uses it (a subscriber lives in the program), so its entry
  * points are weak: a program without subscribers has nothing to publish. */
-#if defined(__APPLE__)
-/* Mach-O refuses an undefined weak reference; these weak definitions stand in
- * until the diagnostics_channel unit's strong ones are linked. The channel
- * lookup answers NAN when the unit is absent, so nothing is published. */
-__attribute__((weak)) double scr_dc_channel(ScrDyn *name) {
-  (void)name;
-  return NAN;
-}
-__attribute__((weak)) void scr_dc_publish(double handle, ScrDyn *message) {
-  (void)handle;
-  (void)message;
-}
-__attribute__((weak)) bool scr_dc_chan_has_subscribers(double handle) {
-  (void)handle;
-  return false;
-}
-#else
-extern double scr_dc_channel(ScrDyn *name) __attribute__((weak));
-extern void scr_dc_publish(double handle, ScrDyn *message) __attribute__((weak));
-extern bool scr_dc_chan_has_subscribers(double handle) __attribute__((weak));
-#endif
+/* The entries are read from the unit's table (scr_optional.h), which is NULL
+ * when the program links no diagnostics channel, so a program without
+ * subscribers links nothing for it on any object format. */
 
 static SCR_TL ScrStr *scr_test_entry; /* the compiled entry file's path, owned */
 
@@ -578,7 +561,7 @@ enum { SCR_TR_START = 0, SCR_TR_END = 1, SCR_TR_ERROR = 2 };
 static SCR_TL double scr_test_tr_handles[3] = {-1, -1, -1};
 
 static double scr_test_tr_channel(int which) {
-  if (!scr_dc_channel) return NAN;
+  if (scr_optional_dc == NULL) return NAN;
   if (scr_test_tr_handles[which] >= 0) return scr_test_tr_handles[which];
   static const char *const names[] = {"tracing:node.test:start", "tracing:node.test:end",
                                       "tracing:node.test:error"};
@@ -586,7 +569,7 @@ static double scr_test_tr_channel(int which) {
   ScrStr *text = scr_str_new(name, strlen(name));
   ScrDyn *key = scr_dyn_new_str(text);
   scr_str_release(text);
-  double handle = scr_dc_channel(key);
+  double handle = scr_optional_dc->channel(key);
   scr_dyn_release(key);
   if (scr_exc_pending()) {
     scr_exc_clear();
@@ -662,7 +645,7 @@ static void scr_test_tr_publish(int which, ScrTestCtx *t, bool with_error) {
   if (isnan(handle)) return;
   /* Node publishes only with a subscriber attached; skip building the
    * message otherwise (every test start and end takes this path). */
-  if (scr_dc_chan_has_subscribers && !scr_dc_chan_has_subscribers(handle)) return;
+  if (scr_optional_dc == NULL || !scr_optional_dc->chan_has_subscribers(handle)) return;
   ScrDyn *msg;
   if (with_error && t->err) {
     /* Node's error event is `{ ...channelContext, error }`: a fresh object
@@ -675,7 +658,7 @@ static void scr_test_tr_publish(int which, ScrTestCtx *t, bool with_error) {
   } else {
     msg = scr_test_tr_roster(t);
   }
-  scr_dc_publish(handle, msg);
+  scr_optional_dc->publish(handle, msg);
   scr_dyn_release(msg);
 }
 
@@ -3754,7 +3737,7 @@ double scr_test_mt_set_interval(ScrClosure *cb /*moves*/, double ms) {
  * queue, whichever API created it: a mocked interval is cleared by
  * clearTimeout's bound clear too (both APIs share the one #clearTimer). A
  * handle no mock entry holds is left alone. */
-static void scr_test_mt_clear_mock(double handle) {
+static void scr_test_mt_clear_own(double handle) {
   ScrMockTimer *e = scr_mt_find(handle);
   if (e != NULL && e->owner != NULL && e->pos != 0) scr_mt_clear(e->owner, handle);
 }
@@ -3764,11 +3747,13 @@ static void scr_test_mt_clear_mock(double handle) {
  * leaves a mock Timeout alone — a real timer armed before enable() stays
  * armed through a mocked clearTimeout. */
 void scr_test_mt_clear_timeout(double handle) {
-  if (scr_mt_owner[SCR_MT_TIMEOUT] != NULL) scr_test_mt_clear_mock(handle);
+  ScrMockTimers *m = scr_mt_owner[SCR_MT_TIMEOUT];
+  if (m != NULL) scr_mt_clear(m, handle);
   else scr_clear_interval(handle);
 }
 void scr_test_mt_clear_interval(double handle) {
-  if (scr_mt_owner[SCR_MT_INTERVAL] != NULL) scr_test_mt_clear_mock(handle);
+  ScrMockTimers *m = scr_mt_owner[SCR_MT_INTERVAL];
+  if (m != NULL) scr_mt_clear(m, handle);
   else scr_clear_interval(handle);
 }
 /* Timeout.close() and [Symbol.dispose]() carry their own clear: a mock
@@ -3776,7 +3761,7 @@ void scr_test_mt_clear_interval(double handle) {
  * timer, whether or not timers are mocked now. */
 void scr_test_mt_close(double handle) {
   ScrMockTimer *e = scr_mt_find(handle);
-  if (e != NULL && e->owner != NULL) scr_test_mt_clear_mock(handle);
+  if (e != NULL && e->owner != NULL) scr_test_mt_clear_own(handle);
   else scr_clear_interval(handle);
 }
 /* A mock Timeout's ref() and unref() return it unchanged, refresh() does
@@ -3827,7 +3812,7 @@ void scr_test_mt_clear_immediate(double handle) {
  * removed from its queue; a loop immediate is the loop's to clear. */
 void scr_test_mt_immediate_close(double handle) {
   ScrMockTimer *e = scr_mt_find(handle);
-  if (e != NULL && e->owner != NULL) scr_test_mt_clear_mock(handle);
+  if (e != NULL && e->owner != NULL) scr_test_mt_clear_own(handle);
   else scr_clear_immediate(handle);
 }
 void scr_test_mt_immediate_unref(double handle) {

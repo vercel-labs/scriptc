@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/json-import-attribute-missing/main.ts"
+ ],
+ "diags": []
+}

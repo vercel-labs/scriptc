@@ -111,12 +111,6 @@ function numberOfPrimitive(
   operator: "Number" | "unary plus",
 ): IrExpr {
   const loc = value.loc;
-  if (operator === "unary plus" && mayBeBigint(lowerer, value.type))
-    lowerer.unsupported(
-      "SC1090",
-      node,
-      "unary plus of class instances whose conversion can return a bigint",
-    );
   switch (value.type.kind) {
     case "f64":
       return value;
@@ -132,26 +126,21 @@ function numberOfPrimitive(
         loc,
       };
     case "bigint":
-      return { kind: "libCall", fn: "bigint.toF64", args: [value], type: F64, loc };
-    default:
-      if (!lowerer.dynConvertible(value.type))
-        lowerer.unsupported("SC1090", node, "number conversions of this class's primitive value");
-      return {
-        kind: "libCall",
-        fn: "dyn.numberConstructor",
-        args: [lowerer.coerceToExpected(value, DYN)],
-        type: F64,
-        loc,
-      };
+      // Number() converts the BigInt; unary plus is ToNumber, which throws
+      // instead, as the checked-dynamic conversion below does.
+      if (operator === "Number")
+        return { kind: "libCall", fn: "bigint.toF64", args: [value], type: F64, loc };
+      break;
   }
-}
-
-function mayBeBigint(lowerer: Lowerer, type: IrType): boolean {
-  if (type.kind === "bigint") return true;
-  return (
-    type.kind === "union" &&
-    lowerer.unions.get(type.unionId)?.arms.some((arm) => arm.kind === "bigint") === true
-  );
+  if (!lowerer.dynConvertible(value.type))
+    lowerer.unsupported("SC1090", node, "number conversions of this class's primitive value");
+  return {
+    kind: "libCall",
+    fn: operator === "unary plus" ? "dyn.toNumberCoerce" : "dyn.numberConstructor",
+    args: [lowerer.coerceToExpected(value, DYN)],
+    type: F64,
+    loc,
+  };
 }
 
 function classConversion(
@@ -478,10 +467,16 @@ export function classToStringRegistrations(lowerer: Lowerer, loc: SrcLoc): IrStm
     // no instance, and its conversion method is not a lowered unit: calling
     // it here would name an undeclared function.
     if (!lowerer.classCanBeConstructed(info)) continue;
+    // A registration exists for the untyped conversion path. A class the
+    // program never makes a dynamic value has no instance that path can
+    // receive, so registering it would link the dynamic runtime for code
+    // nothing can call.
+    if (lowerer.classStringBoxed !== null && !lowerer.classStringBoxed.has(info.def.name)) continue;
     const plan = classStringMethod(lowerer, info, loc);
     if (!plan) continue;
     const t = { kind: "object" as const, className: info.def.name };
     const fn = classToStringDynHelper(lowerer, t, plan.method, plan.ret, plan.params, loc);
+    lowerer.classStringHelpers.set(info.def.name, fn);
     stmts.push({
       kind: "exprStmt",
       expr: {
@@ -509,6 +504,24 @@ export function classToStringRegistrations(lowerer: Lowerer, loc: SrcLoc): IrStm
     });
   }
   return stmts;
+}
+
+/** Drop the dynamic String(instance) helpers generated before the class
+ * boxes settled for classes the program never makes dynamic values. %main
+ * no longer registers them (classToStringRegistrations), so nothing
+ * references them, and keeping them would link the dynamic runtime for
+ * code no source can reach. */
+export function pruneClassStringHelpers(lowerer: Lowerer): void {
+  if (lowerer.classStringBoxed === null) return;
+  const dropped = new Set<string>();
+  for (const [className, helper] of lowerer.classStringHelpers) {
+    if (lowerer.classStringBoxed.has(className)) continue;
+    dropped.add(helper);
+    lowerer.classStringHelpers.delete(className);
+  }
+  if (dropped.size === 0) return;
+  for (let i = lowerer.liftedFns.length - 1; i >= 0; i--)
+    if (dropped.has(lowerer.liftedFns[i]!.name)) lowerer.liftedFns.splice(i, 1);
 }
 
 /** A class of the program whose chain reaches no base that converts

@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, expect, test, vi } from "vitest";
 import type { CompileRequestOptions, CompileRequestResult } from "../compile-types.js";
 import { compile } from "../index.js";
 import type { IrModule } from "../ir/ir.js";
+import { serializeModuleParts } from "../ir/serialize.js";
 import {
   decodeLoweredProgram,
   encodeLoweredProgram,
@@ -112,7 +113,7 @@ test("a build from the file writes what a build from the sources writes", async 
 test("the file holds the program, its sources and what it was lowered from", () => {
   const bytes = readFileSync(lowered);
   expect(isLoweredProgram(bytes)).toBe(true);
-  const program = decodeLoweredProgram(bytes);
+  const program = decodeLoweredProgram(bytes, { entryPath: entry });
   expect(program.manifest).toMatchObject({
     schema: "scriptc.lowered.v1",
     entry,
@@ -180,7 +181,7 @@ test("a changed option or variable refuses the file by name", async () => {
 }, 120_000);
 
 test("the entry, the target platform and the FFI manifest are options too", () => {
-  const program = decodeLoweredProgram(readFileSync(lowered));
+  const program = decodeLoweredProgram(readFileSync(lowered), { entryPath: entry });
   const manifest = program.manifest!;
   expect(loweredMismatches(program, manifest)).toEqual([]);
   expect(
@@ -200,7 +201,7 @@ test("the entry, the target platform and the FFI manifest are options too", () =
 
 test("another build of the compiler refuses the file until it is accepted", async () => {
   vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-  const program = decodeLoweredProgram(readFileSync(lowered));
+  const program = decodeLoweredProgram(readFileSync(lowered), { entryPath: entry });
   const manifest = program.manifest!;
   const { mod, sourceTexts } = program.rest();
   const other = join(project, "other.lowered");
@@ -367,7 +368,7 @@ test("contradictory options are refused", async () => {
 });
 
 test("an object whose keys the binary encoding would reorder reads back as it was", () => {
-  const program = decodeLoweredProgram(readFileSync(lowered));
+  const program = decodeLoweredProgram(readFileSync(lowered), { entryPath: entry });
   const manifest = program.manifest!;
   const { mod, sourceTexts } = program.rest();
   const fn = mod.functions[0]!;
@@ -386,7 +387,7 @@ test("an object whose keys the binary encoding would reorder reads back as it wa
     manifest,
     program.inputs!,
   );
-  const back = decodeLoweredProgram(bytes).rest().mod;
+  const back = decodeLoweredProgram(bytes, { entryPath: entry }).rest().mod;
   expect(JSON.stringify(back)).toBe(JSON.stringify(shuffled));
   expect(Object.keys(back).at(-1)).toBe("irVersion");
   expect(Object.keys(back.functions[0]!).at(-1)).toBe("name");
@@ -396,7 +397,7 @@ test("an object whose keys the binary encoding would reorder reads back as it wa
 test("a build without the options is the frontend's result, untouched", () => {
   const prepared: PreparedExecutableModule = {
     ok: true,
-    mod: decodeLoweredProgram(readFileSync(lowered)).rest().mod,
+    mod: decodeLoweredProgram(readFileSync(lowered), { entryPath: entry }).rest().mod,
     sourceTexts: new Map(),
     stats: { statementsTotal: 0, statementsFailed: 0, functionsSkipped: 0 },
     warnings: [],
@@ -434,3 +435,47 @@ test("the options lowering reads leave out the outputs and the file itself", () 
     }),
   ).toEqual({ tier: "static-only", sanitize: true });
 });
+
+test("the same tree lowered from two roots writes the same IR and identity", async () => {
+  const roots = [
+    mkdtempSync(join(tmpdir(), "scriptc-lowered-a-")),
+    mkdtempSync(join(tmpdir(), "scriptc-lowered-b-")),
+  ];
+  try {
+    const lowered = roots.map((root) => join(root, "main.lowered"));
+    for (const [index, root] of roots.entries()) {
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(
+        join(root, "src/main.ts"),
+        'const xs: number[] = [1, 2, 3];\nconsole.log(xs.map((x) => x * 2).join(","));\n',
+      );
+      const result = await compile(join(root, "src/main.ts"), {
+        outDir: join(root, "out"),
+        outPath: join(root, "out/main.ir.json"),
+        outputKind: "ir",
+        emitLowered: lowered[index]!,
+      });
+      expect(result.ok).toBe(true);
+    }
+    const bytes = lowered.map((path) => readFileSync(path));
+    const plain = bytes.map((value) => decodeLoweredProgram(value));
+    const ir = (value: (typeof plain)[number]): string =>
+      serializeModuleParts(value.rest().mod).join("");
+    // The file spells its project as a placeholder, so both checkouts write
+    // the same IR and the same compiler identity.
+    expect(ir(plain[0]!)).toBe(ir(plain[1]!));
+    expect(plain[0]!.manifest!.compiler).toBe(plain[1]!.manifest!.compiler);
+    expect(plain[0]!.manifest!.entry).toBe(plain[1]!.manifest!.entry);
+    // Each build respells the placeholder with its own checkout path.
+    const own = roots.map((root, index) =>
+      decodeLoweredProgram(bytes[index]!, { entryPath: join(root, "src/main.ts") }),
+    );
+    const rest0 = own[0]!.rest();
+    const rest1 = own[1]!.rest();
+    expect(rest0.mod.sourceFile).toBe(join(roots[0]!, "src/main.ts"));
+    expect(rest1.mod.sourceFile).toBe(join(roots[1]!, "src/main.ts"));
+    expect(rest0.sourceTexts.has(join(roots[0]!, "src/main.ts"))).toBe(true);
+  } finally {
+    for (const root of roots) rmSync(root, { recursive: true, force: true });
+  }
+}, 120_000);

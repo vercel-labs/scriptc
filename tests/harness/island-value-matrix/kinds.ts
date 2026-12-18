@@ -588,6 +588,31 @@ export const KINDS: Kind[] = [
     natWrite: `v[0].a = 100; v[1].push(3);`,
     islWrite: `v[0].a = 200; v[1].push(4);`,
   },
+  {
+    // React's useState returns [state, dispatch]: the state copies and the
+    // callback crosses as the island's handle (the same field type as
+    // Dispatch<SetStateAction<S>>, a callable interface the checker types
+    // with a call signature and no data shape).
+    id: "tuple-fn",
+    family: "array",
+    prelude: `interface Handler { (n: number): number }\nconst addOne = (n: number): number => n + 1;`,
+    jsPrelude: `const addOne = (n) => n + 1;`,
+    dtsPrelude: `export interface IHandler { (n: number): number }`,
+    types: {
+      p: { t: "[number, Handler]", generic: true },
+      i: { t: "[number, IHandler]" },
+      w: { t: "[number, Handler]", generic: true },
+    },
+    vals: [{ name: "pair", nat: `[1, addOne]`, isl: `[1, addOne]` }],
+    reads: [
+      ["t0", "v[0]"],
+      ["call", "v[1](41)"],
+      len,
+      json,
+      ["isArr", "Array.isArray(v)"],
+      ["destr", "(([x, f]) => f(x))(v)"],
+    ],
+  },
   // --------------------------------------------------------------------- bytes
   {
     id: "u8",

@@ -1,4 +1,5 @@
 import type { NativeOptimization } from "../backend/optimization.js";
+import { SANITIZER_FLAG } from "../backend/sanitizer-checks.js";
 import { compilationTiming } from "../timing.js";
 import {
   existsSync,
@@ -10,6 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { availableParallelism } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { writeTextPartsSync } from "./text-file.js";
 import type {
@@ -26,8 +28,11 @@ import { executableLinkInputs, systemLibraryLinkerArgs } from "../backend/link-p
 import { formatNativeLinkInfo } from "../backend/native-link-info-core.js";
 import {
   emitNativeObject,
+  helperHasFeature,
+  partitionNativeObject,
   requireNativeArtifact,
   runNativeTool,
+  runNativeToolAsync,
   verifyNativeHelper,
   type NativeHelperVerification,
 } from "../backend/native-tools.js";
@@ -41,11 +46,13 @@ import {
 } from "../backend/runtime-pack-native.js";
 import { RuntimePackError } from "../backend/runtime-pack-core.js";
 import { codegenServerName } from "../backend/codegen-server.js";
+import { nativeProgramOptimizationLevel } from "../backend/native-codegen.js";
 import {
   failureText,
   NativeCodegenError,
   nativePartitionPaths,
   nativeProgramPartitions,
+  GENERATED_DISPATCH_OPT,
 } from "../backend/native-codegen-core.js";
 import { llvmRefusalDiags } from "../backend/target-diagnostics.js";
 import { nativeCodegenDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
@@ -80,27 +87,64 @@ import {
 } from "../backend/native-profile.js";
 import { splitLlvmLibraryProgram } from "../backend/llvm/split.js";
 import {
+  deferredFrontendCacheWrite,
   nativeFrontendExclusions,
   prepareNativeExecutable,
   prepareNativeLibrary,
 } from "./prepare.js";
+import { unitsModeValue } from "../units/mode.js";
 import { usesLoweredProgram } from "../executable/lowered.js";
 import { readUnchangedBuild, recordUnchangedBuild, unchangedBuildKey } from "./unchanged.js";
 import { buildSanitizedRuntime, sanitizerDriver, sanitizerFlags } from "./sanitizer.js";
-import { inputsWithoutLld, lldLinkerArgs } from "../backend/lld.js";
+import { resolvedTool } from "../backend/native/tool-identity.js";
+import {
+  toolchainEnvironmentCachePolicy,
+  toolchainEnvironmentFingerprint,
+} from "../backend/toolchain-environment.js";
+import {
+  inputsWithoutLld,
+  lldFailureLine,
+  lldFallbackWarning,
+  lldLinkerArgs,
+} from "../backend/lld.js";
 import {
   hugeTextLinkerArgs,
   hugeTextProgram,
   rewriteHugeTextExecutable,
 } from "../backend/huge-text.js";
 import { openNativeExecutableCache } from "./executable-cache.js";
-import { LinkerJobs } from "./linker-job.js";
+import { LinkerJobs, runEmbeddedLink, traceLinkerJob } from "./linker-job.js";
+
+/** Whether the helper carries lld's ELF driver. A helper that cannot answer
+ * its version probe simply does not link in process; the driver path reports
+ * the failure. */
+function helperReportsEmbeddedLld(
+  toolchain: NativeToolchain,
+  target: NativeTargetSpec,
+  server: string | null,
+): boolean {
+  try {
+    return helperHasFeature(
+      {
+        executable: toolchain.helperExecutable,
+        compilerVersion: toolchain.compilerVersion,
+        target,
+        helper: toolchain.helper,
+        server,
+      },
+      "lld-link",
+    );
+  } catch {
+    return false;
+  }
+}
 import { nativeFileIdentity } from "./file-identity.js";
 import {
   staticExecutableRefusal,
   staticLinkFailureNote,
   staticLinkMapArgs,
   staticLinkRefusal,
+  type NativeTargetSpec,
 } from "../backend/targets.js";
 
 /** The first partition keeps the whole-object key used before partitioning. */
@@ -370,6 +414,9 @@ export class NativeCompiler {
             llvm: llvmDigest(),
             outputKind,
             optimization,
+            ...(optimization === "speed"
+              ? { optimizationLevel: nativeProgramOptimizationLevel(optimization) }
+              : {}),
             source,
             target: toolchain.target,
             helper: identity,
@@ -421,6 +468,7 @@ export class NativeCompiler {
       outputKind,
       partitions,
       ...(partitionCache === null ? {} : { partitionCache }),
+      ...(optimization === "release" ? { dispatchOpt: GENERATED_DISPATCH_OPT } : {}),
       ...(profile === undefined ? {} : { profile }),
     });
     if (this.cache !== null && key !== null) {
@@ -497,9 +545,124 @@ export class NativeCompiler {
     return { paths: [output] };
   }
 
-  compile(entry: string, options: CompileRequestOptions): CompileRequestResult {
+  /** The program objects of a sanitized build. One clang on a large module
+   * idles the host's other cores (and, on the self-host lane, swaps the whole
+   * 348 MB translation unit); the helper's text partitioner divides the
+   * module into independently compilable partitions, which up to four clangs
+   * compile at once. Each object is keyed by its own partition text, so a
+   * small compiler edit recompiles only the partitions it changed. */
+  private async sanitizedProgramObjects(
+    input: string,
+    single: string,
+    optimization: NativeOptimization,
+    stage: string,
+  ): Promise<string[]> {
+    const toolchain = this.toolchain;
+    const driver = sanitizerDriver(toolchain);
+    const flags = sanitizerFlags(toolchain, optimization);
+    const compileSingle = async (): Promise<string[]> => {
+      await runNativeToolAsync(driver, [...flags, "-c", input, "-o", single]);
+      requireNativeArtifact(single);
+      return [single];
+    };
+    const partitions = nativeProgramPartitions(statSync(input).size, optimization === "dev");
+    if (partitions < 2) return compileSingle();
+    const directory = join(stage, "sanitize-partitions");
+    mkdirSync(directory, { recursive: true });
+    const stem = (index: number) => `partition-${index.toString().padStart(3, "0")}`;
+    const shards = Array.from({ length: partitions }, (_, index) =>
+      join(directory, stem(index) + ".ll"),
+    );
+    const objects = Array.from({ length: partitions }, (_, index) =>
+      join(directory, stem(index) + toolchain.target.outputSuffixes.obj),
+    );
+    let sizes: number[] | null;
+    try {
+      sizes = partitionNativeObject({
+        executable: toolchain.helperExecutable,
+        packageRoot: toolchain.helperPackageRoot,
+        compilerVersion: toolchain.compilerVersion,
+        target: toolchain.target,
+        helper: toolchain.helper,
+        server: this.codegenServer,
+        inputPath: input,
+        outputPaths: shards,
+        ...this.helperVerification(),
+      });
+    } catch {
+      // Partitioning is an optimization: a helper that cannot divide this
+      // module leaves the single translation unit the build used before.
+      return compileSingle();
+    }
+    if (sizes === null) return compileSingle();
+    let driverIdentity: string;
+    try {
+      driverIdentity = runNativeTool(driver, ["--version"]);
+    } catch {
+      driverIdentity = driver;
+    }
+    // Everything besides a partition's own bytes that decides its object:
+    // the driver's own bytes (a wrapper can change without its --version
+    // changing), every environment variable the driver reads, the flags and
+    // the target. A header, SDK or clang config file behind a stable path can
+    // still change an object in place, so the toolchain posture that disables
+    // other runtime-object reuse disables this cache too.
+    let driverPath = driver;
+    let driverContent: string | null = null;
+    try {
+      const resolved = await resolvedTool(driver);
+      if (resolved !== null) {
+        driverPath = resolved.canonicalPath;
+        driverContent = contentDigest(readFileSync(resolved.canonicalPath));
+      }
+    } catch {
+      // An unreadable driver still keys by its spelling and version.
+    }
+    const salt = contentDigest(
+      JSON.stringify({
+        schema: 2,
+        driver: { spelling: driver, path: driverPath, content: driverContent },
+        driverIdentity,
+        target: toolchain.target,
+        optimization,
+        flags,
+        environment: toolchainEnvironmentFingerprint(),
+      }),
+    );
+    const cache =
+      this.cache !== null && toolchainEnvironmentCachePolicy().runtimeObjects ? this.cache : null;
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const index = next++;
+        if (index >= shards.length) return;
+        const shard = shards[index]!;
+        const object = objects[index]!;
+        const key = contentDigest(
+          JSON.stringify({ salt, partition: contentDigest(readFileSync(shard)) }),
+        );
+        const cached = cache?.read("sanitizer-object", key) ?? null;
+        if (cached !== null && cached !== undefined) {
+          writeFileSync(object, cached);
+          continue;
+        }
+        await runNativeToolAsync(driver, [...flags, "-c", shard, "-o", object]);
+        requireNativeArtifact(object);
+        try {
+          cache?.write("sanitizer-object", key, readFileSync(object));
+        } catch {
+          /* An unavailable cache only prevents reuse. */
+        }
+      }
+    };
+    const workers = Math.min(4, availableParallelism(), shards.length);
+    await Promise.all(Array.from({ length: workers }, worker));
+    return objects;
+  }
+
+  async compile(entry: string, options: CompileRequestOptions): Promise<CompileRequestResult> {
     const sink: NativeCompileSink = { warnings: [], sources: new Map() };
-    const result = this.compileWithWarnings(entry, options, sink);
+    const result = await this.compileWithWarnings(entry, options, sink);
     // Divergence warnings and the islands the build ran ride a successful
     // result (never a failure).
     if (!result.ok) return result;
@@ -509,11 +672,11 @@ export class NativeCompiler {
     return { ...result, ...islands, warnings: sink.warnings, sourceTexts: sink.sources };
   }
 
-  private compileWithWarnings(
+  private async compileWithWarnings(
     entry: string,
     options: CompileRequestOptions,
     sink: NativeCompileSink,
-  ): CompileRequestResult {
+  ): Promise<CompileRequestResult> {
     const timing = compilationTiming();
     const toolchain = this.toolchain;
     const target = toolchain.target;
@@ -567,8 +730,11 @@ export class NativeCompiler {
       // An unchanged build keeps what the last build of the same inputs left
       // in place (native/unchanged.ts), before the frontend reads a source. A
       // build that writes or reads a lowered program always runs.
+      // SCRIPTC_UNITS reports from a lowering: an unchanged build returns the
+      // kept executable without one, and would also skip the mode check.
+      const observingUnits = (unitsModeValue() ?? "") !== "";
       const unchangedKey =
-        outputKind === "exe" && !usesLoweredProgram(options)
+        outputKind === "exe" && !usesLoweredProgram(options) && !observingUnits
           ? unchangedBuildKey({
               entry,
               options,
@@ -637,6 +803,22 @@ export class NativeCompiler {
       // JavaScript compiler.
       const linkFeatures =
         options.staticLink === true ? { ...features, staticLink: true } : features;
+      // Node-API addon loading needs the dynamic loader and a glibc ABI.
+      if (linkFeatures.napi === true && options.staticLink === true)
+        throw new NativeCodegenError(
+          "SC3002",
+          "--static cannot load Node-API addons: a static executable has no dynamic loader; build without --static",
+        );
+      if (linkFeatures.napi === true && target.name.endsWith("-musl"))
+        throw new NativeCodegenError(
+          "SC3002",
+          `Node-API addon loading is not supported on ${target.name}: prebuilt .node files are linked against glibc; build for the host's glibc target instead`,
+        );
+      if (linkFeatures.napi === true && target.objectFormat === "wasm")
+        throw new NativeCodegenError(
+          "SC3002",
+          `Node-API addon loading is not supported on ${target.name}: a .node addon is a host shared object and wasm has no dynamic loader; build for the host's native target instead`,
+        );
       // The executable and object caches key the same LLVM text.
       let llvmDigest: string | undefined;
       const digestLlvm = (): string => (llvmDigest ??= prepared.llvmDigest ?? partsDigest(llvm));
@@ -695,14 +877,12 @@ export class NativeCompiler {
         if (outputKind === "exe") selectPack();
         let programObjects = [object];
         if (options.sanitize) {
-          runNativeTool(sanitizerDriver(toolchain), [
-            ...sanitizerFlags(toolchain, optimization),
-            "-c",
+          programObjects = await this.sanitizedProgramObjects(
             llvmInput,
-            "-o",
             object,
-          ]);
-          requireNativeArtifact(object);
+            optimization,
+            stage,
+          );
         } else if (outputKind === "exe") {
           const objects = this.emitProgramObject(
             llvmInput,
@@ -770,7 +950,7 @@ export class NativeCompiler {
         timing("runtime-stage");
         const plan = executableLinkInputs({
           target,
-          programObject: object,
+          programObject: programObjects[0] ?? object,
           programPartitions: programObjects.slice(1),
           ffiLibraries: ffi?.libraries ?? [],
           ffiSystemLibraries: ffi?.systemLibraries ?? [],
@@ -781,23 +961,37 @@ export class NativeCompiler {
           optimization,
           strip: options.strip ?? false,
           staticLink: options.staticLink ?? false,
+          ...(linkFeatures.napi === true ? { napi: true } : {}),
           ...(options.windowsSubsystem === undefined
             ? {}
             : { windowsSubsystem: options.windowsSubsystem }),
           ...(profile?.generate === undefined ? {} : { profileGenerate: true }),
           ...(nativeProfileLayout(profile) ? { profileLayout: true } : {}),
         });
+        // A helper that carries lld's ELF driver links in this process: the
+        // driver supplies the job for the helper and never runs a linker
+        // itself. The feature is absent unless the helper was built with it.
+        const embedded =
+          !options.sanitize &&
+          target.platform === "linux" &&
+          process.env["SCRIPTC_LINKER"] === undefined &&
+          helperReportsEmbeddedLld(toolchain, target, this.codegenServer);
         // Linux links with lld when the driver finds it.
-        const lld = options.sanitize ? [] : lldLinkerArgs(target.platform, toolchain.linker);
+        const lld = options.sanitize
+          ? []
+          : lldLinkerArgs(target.platform, toolchain.linker, process.env, toolchain.lld);
+        const lldArgs = embedded
+          ? ["-fuse-ld=lld", `--ld-path=${toolchain.helperExecutable}`]
+          : lld;
         const hugeText =
           !options.sanitize && hugeTextProgram(target, [object, ...programObjects.slice(1)]);
         const zig = process.env["SCRIPTC_LINKER"] === undefined && target.defaultLinker === "zig";
         const linkMap = join(stage, "link.map");
         const mapArgs = staticLinkMapArgs(target, options.staticLink === true, linkMap);
         const linkArgsWith = (withLld: boolean): string[] => [
-          ...(options.sanitize ? ["-fsanitize=address"] : toolchain.linkerArgs),
-          ...(withLld ? lld : []),
-          ...hugeTextLinkerArgs(hugeText, (withLld && lld.length !== 0) || zig),
+          ...(options.sanitize ? [SANITIZER_FLAG] : toolchain.linkerArgs),
+          ...(withLld ? lldArgs : []),
+          ...hugeTextLinkerArgs(hugeText, (withLld && lldArgs.length !== 0) || zig),
           ...plan.driverFlags,
           ...mapArgs,
           ...(withLld ? plan.inputs : inputsWithoutLld(target, plan.inputs)),
@@ -805,15 +999,16 @@ export class NativeCompiler {
           "-o",
           stagedOutput,
         ];
-        const linkArgs = linkArgsWith(lld.length !== 0);
+        const linkArgs = linkArgsWith(embedded || lld.length !== 0);
         // Host Linux links with lld run the linker job the driver would. The
         // job depends only on the driver and its environment, so the
         // compiler-level store keeps it across builds.
         const jobs = LinkerJobs.open(
           this.state ?? this.cache,
           toolchain,
-          lld,
+          lldArgs,
           options.sanitize ?? false,
+          embedded ? { helper: toolchain.helperExecutable } : undefined,
         );
         const job = jobs?.link(
           [...plan.inputs, stagedOutput, ...(mapArgs.length === 0 ? [] : [linkMap])],
@@ -826,13 +1021,34 @@ export class NativeCompiler {
         if (!cacheable && (job?.run(linkArgs, true) ?? null) === null) {
           const driver = options.sanitize ? sanitizerDriver(toolchain) : toolchain.linker;
           try {
-            try {
-              runNativeTool(driver, linkArgs);
-            } catch (error) {
-              // A failed link with lld runs again with the driver's default
-              // linker, whose error (if any) is the one reported.
-              if (lld.length === 0) throw error;
-              runNativeTool(driver, linkArgsWith(false));
+            if (embedded) {
+              const traced = traceLinkerJob(driver, linkArgs);
+              const attempt =
+                traced === null ? null : runEmbeddedLink(toolchain.helperExecutable, traced);
+              if (attempt === null || attempt.status !== 0) {
+                process.stderr.write(
+                  lldFallbackWarning(
+                    `embedded ld.lld failed (${lldFailureLine(
+                      attempt?.output ?? "the driver produced no link job",
+                    )})`,
+                  ),
+                );
+                runNativeTool(driver, linkArgsWith(false));
+              }
+            } else {
+              try {
+                runNativeTool(driver, linkArgs);
+              } catch (error) {
+                // A failed link with lld runs again with the driver's default
+                // linker, whose error (if any) is the one reported.
+                if (lld.length === 0) throw error;
+                process.stderr.write(
+                  lldFallbackWarning(
+                    `ld.lld failed (${lldFailureLine(error instanceof Error ? error.message : String(error))})`,
+                  ),
+                );
+                runNativeTool(driver, linkArgsWith(false));
+              }
             }
           } catch (error) {
             const note = staticLinkFailureNote(target, options.staticLink === true);
@@ -965,6 +1181,7 @@ export class NativeCompiler {
     const toolchain = this.toolchain;
     let sourceTexts = new Map<string, string>();
     let stage: string | null = null;
+    let finishCacheWrite: (() => void) | null = null;
     try {
       const loaded = loadLibraryProfile(resolve(options.profilePath));
       if (!loaded.ok) return { ok: false, diagnostics: loaded.diagnostics, sourceTexts };
@@ -980,7 +1197,7 @@ export class NativeCompiler {
         options.outPath ?? join(options.outDir, `${stem}${wasm ? ".wasm" : ".lib.a"}`),
       );
       const llvmPath = join(options.outDir, `${stem}.lib.ll`);
-      const prepared = prepareNativeLibrary(
+      const preparation = prepareNativeLibrary(
         profile,
         options,
         archivePath,
@@ -989,7 +1206,8 @@ export class NativeCompiler {
         this.cache,
         timing,
       );
-      if (!prepared.ok) return prepared;
+      if (!preparation.ok) return preparation;
+      const prepared = preparation.input;
       sourceTexts = new Map(prepared.sources);
       if (archivePath === profile.entry)
         throw new Error("output path must differ from the entry source");
@@ -1021,6 +1239,9 @@ export class NativeCompiler {
           )
         : stageNativeRuntimeSelection(pack, join(stage, "runtime"), this.runtimePackStore());
       timing("runtime-stage");
+      // The frontend cache entry writes in a forked process while the
+      // objects compile; the wait for it happens before the build returns.
+      finishCacheWrite = deferredFrontendCacheWrite(preparation.publish);
       const stagedArchive = join(stage, wasm ? "output.wasm" : "output.a");
       const localizeSymbols = libraryLocalizeSymbols(profile);
       const program = join(stage, "program" + toolchain.target.outputSuffixes.obj);
@@ -1063,7 +1284,15 @@ export class NativeCompiler {
         });
       }
       timing("native-archive");
-      writeTextPartsSync(llvmPath, llvm);
+      // The helper's staged IR is the text beside the archive: move it
+      // rather than write the same text a second time. A build whose paths
+      // are on different filesystems writes it as before.
+      rmSync(llvmPath, { force: true });
+      try {
+        renameSync(llvmInput, llvmPath);
+      } catch {
+        writeTextPartsSync(llvmPath, llvm);
+      }
       let irPath: string | undefined;
       if (options.emitIr) {
         irPath = join(options.outDir, `${stem}.lib.ir.json`);
@@ -1118,6 +1347,7 @@ export class NativeCompiler {
         };
       return failure(error, options.profilePath, sourceTexts);
     } finally {
+      if (finishCacheWrite !== null) finishCacheWrite();
       if (stage !== null) removeStagingDir(stage);
       this.cache?.prune();
       timing("complete");

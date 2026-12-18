@@ -153,6 +153,11 @@ ScrStream *scr_stream_consumer_source(const struct ScrDyn *value, const ScrStr *
  * to pump rather than as a stream (false with an exception pending when
  * reading the value's members throws). */
 bool scr_stream_dyn_iterable_source(const struct ScrDyn *value);
+/* Whether a checked-dynamic source's value reaches the next function
+ * stage as itself: Node's makeAsyncIterable answers an iterable, and a
+ * native readable stream answers its iterator; a JS stream-like object
+ * goes as the generator over it. */
+bool scr_stream_dyn_hands_value(const struct ScrDyn *value);
 /* A checked-dynamic pipeline() stage the pipeline takes as a stream: a
  * native stream (+1), or Duplex.from of a value that is not stream-like
  * or a function, which the pipeline uses without piping into it; NULL
@@ -165,6 +170,10 @@ struct ScrDyn *scr_stream_dyn_source_value(const struct ScrDyn *value, bool retu
 /* An untyped function stage's result before the last pipeline stage: the
  * async iterable itself (+1), or NULL with ERR_INVALID_RETURN_VALUE. */
 struct ScrDyn *scr_stream_dyn_transform_result(const struct ScrDyn *value, const ScrStr *label);
+/* duplexify's function body: the value the function answered, when it is
+ * a synchronous or asynchronous iterable or a native readable stream
+ * (+1), else NULL with the "body" form of ERR_INVALID_RETURN_VALUE. */
+struct ScrDyn *scr_stream_duplex_body_value(const struct ScrDyn *value);
 /* Handles that are Transforms (ScrDynHandleOps.transform: Cipheriv and
  * Decipheriv). scr_stream_of_handle: the handle's Transform (+1), built on
  * first use, or NULL when the value is not such a handle.
@@ -381,7 +390,7 @@ bool scr_stream_unshift_str(ScrStream *s, ScrStr *str);
 bool scr_stream_unshift_dyn(ScrStream *s, const ScrDyn *d);
 ScrBytes *scr_stream_read(ScrStream *s, double size);
 ScrStream *scr_stream_on_dyn(ScrStream *s, ScrStr *name, ScrDyn *cb, bool once, bool prepend);
-ScrDyn *scr_stream_read_dyn(ScrStream *s, ScrDyn *size); /* +1 or NULL; size < 0 = all/first; throws once encoded (the static type is Buffer|null) */
+ScrDyn *scr_stream_read_dyn(ScrStream *s, ScrDyn *size); /* +1 or NULL; a NaN size = all/first; throws once encoded (the static type is Buffer|null) */
 /* setEncoding(enc): string-chunk mode — pushes decode through the
  * StringDecoder, 'data' delivers strings (the emit ABI carries both
  * payload slots; see scr_stream_emit_data), lengths count JS string
@@ -435,6 +444,9 @@ extern struct ScrDyn *(*scr_stream_iterator_hook)(ScrStream *s, struct ScrDyn *c
 struct ScrDyn *scr_stream_dyn_iterator(ScrStream *s, struct ScrDyn *const *args, size_t argc);
 /* The native readable stream behind a checked-dynamic value (+1), or NULL. */
 ScrStream *scr_stream_native_readable_of_dyn(const struct ScrDyn *value);
+/* The native stream behind a checked-dynamic value (+1), either side, or
+ * NULL for a value that holds none. */
+ScrStream *scr_stream_native_of_dyn(const struct ScrDyn *value);
 /* for await over a checked-dynamic value in a program with streams
  * (scr_stream_ops.c): a native readable stream iterates as a typed loop
  * does; any other value takes scr_dyn_async_iterator_open. */
@@ -657,6 +669,7 @@ ScrPromise *scr_sp_pipeline_stages_opts(double n, ScrStream **streams, double co
                                         ScrDyn *outer, ScrAbortAddFn add);
 double scr_stream_prop(ScrStream *s, const char *name);
 ScrError *scr_stream_errored(ScrStream *s); /* +1 or NULL */
+bool scr_stream_is_destroyed(const ScrStream *s);
 /* stream.isDestroyed / isErrored / isDisturbed / isReadable / isWritable
  * (`which` 0 to 4, in that order): a boolean, or null where Node answers
  * null. scr_stream_util_is_dyn takes any checked-dynamic value: a native stream
@@ -688,6 +701,30 @@ void scr_stream_set_final(ScrStream *s, ScrClosure *cb, ScrStreamPlainInv inv);
 void scr_stream_set_destroy(ScrStream *s, ScrClosure *cb, ScrStreamErrInv inv);
 void scr_stream_set_transform(ScrStream *s, ScrClosure *cb, ScrStreamChunkInv inv);
 void scr_stream_set_flush(ScrStream *s, ScrClosure *cb, ScrStreamPlainInv inv);
+/* Compiler-emitted reads and deletes of an instance hook Node keeps as an
+ * own property (the five underscore names). hook_get answers the own value
+ * the machinery would read (+1; a defined getter runs), or `fallback`
+ * (ownership moves in and out) when the instance holds no own hook, so the
+ * caller's class/prototype value answers. `has_own`, when given, receives
+ * whether the instance holds an own hook; with a NULL `fallback` the call
+ * only answers `*has_own` and never runs a getter. hook_delete removes the
+ * own hook and answers whether `key` named one of the five. */
+struct ScrDyn *scr_stream_hook_get(ScrStream *s, const char *key, size_t key_len,
+                                   struct ScrDyn *fallback, bool *has_own);
+bool scr_stream_hook_delete(ScrStream *s, const char *key, size_t key_len);
+/* Whether the instance's own hook `key` is enumerable: the descriptor's
+ * flag (a plain assignment and a define with enumerable: true), false when
+ * the instance holds no own hook. */
+bool scr_stream_hook_enumerable(ScrStream *s, const char *key, size_t key_len);
+/* A statically lowered constructor option hook stored as the instance's own
+ * callable property (the value is borrowed; the hook state retains it). */
+void scr_stream_set_hook_value(struct ScrStream *s, const char *key, size_t key_len,
+                               struct ScrDyn *value);
+/* A method-shorthand constructor option hook: store the function value a
+ * read answers as the instance's own callable property, marked so the
+ * machinery keeps dispatching the typed callback the constructor took. */
+void scr_stream_set_hook_shadow(struct ScrStream *s, const char *key, size_t key_len,
+                                struct ScrDyn *value);
 /* Runtime-built Transforms (scr_zlib_stream.c): the flush starts at
  * 'prefinish' and 'finish' does not wait for it (a _final that completes
  * at once). set_native moves one reference to the stream's own state,
@@ -798,7 +835,22 @@ void scr_stream_writev_fill_encodings(struct ScrDyn *chunks);
  * the Readable.from builders with SCR_FROM_DUPLEX. */
 ScrStream *scr_stream_duplex_from_gen(ScrClosure *stage, ScrClosure *source, ScrClosure *next,
                                       ScrClosure *read, ScrClosure *ret, ScrClosure *thr);
+/* The same for a body without a source parameter: the stage is called
+ * with no argument and the source generator is released. */
+ScrStream *scr_stream_duplex_from_gen_nosource(ScrClosure *stage, ScrClosure *source,
+                                              ScrClosure *next, ScrClosure *read, ScrClosure *ret,
+                                              ScrClosure *thr);
 ScrStream *scr_stream_duplex_from_dyn(struct ScrDyn *body);
+/* Duplex.from over a checked-dynamic compose stage in a position before the
+ * last: a web stream pair answers a Duplex whose chunks stay web values
+ * (object mode), as the pipeline's stages do; any other body is Duplex.from's
+ * (borrowed). +1. */
+ScrStream *scr_stream_duplex_stage_dyn(struct ScrDyn *body);
+/* Duplex.from over a checked-dynamic compose stage in the last position: a
+ * web stream pair answers duplexify's byte-for-byte sides (the composed Duplex
+ * reads them as Buffers), and a lone web WritableStream answers a writable
+ * Duplex that keeps the chunks the stage before it writes (borrowed). +1. */
+ScrStream *scr_stream_duplex_tail_dyn(struct ScrDyn *body);
 /* Readable.fromWeb(readableStream, { objectMode, highWaterMark, encoding })
  * (scr_stream_from_web.c): hwm < 0 is the mode's default, encoding NULL or
  * a known name; web and encoding borrowed. +1, or NULL with the error. */
@@ -807,6 +859,10 @@ ScrStream *scr_stream_readable_from_web(struct ScrDyn *web, bool object_mode, do
  * generator and answers its promise; source and the promise's box helper
  * borrowed): a writable Duplexify whose final waits for the promise. +1. */
 ScrStream *scr_stream_duplex_from_async_fn(ScrClosure *stage, ScrClosure *source, ScrClosure *box);
+/* The same for a body without a source parameter: the stage is called
+ * with no argument and the source generator is released. */
+ScrStream *scr_stream_duplex_from_async_fn_nosource(ScrClosure *stage, ScrClosure *source,
+                                                    ScrClosure *box);
 /* The same for a body that declares the options argument: it takes
  * { signal } (signal borrowed), and destroy calls abort(err) (borrowed),
  * the AbortController's abort, before it settles (fromAsyncGen's

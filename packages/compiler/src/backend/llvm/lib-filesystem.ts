@@ -194,6 +194,28 @@ export function emitFilesystemLibCall(host: LlvmEmitterContext, e: LibCallExpr):
   // The value form reports DEP0187 on a next tick, so the loop runs even when
   // nothing else in the program is asynchronous.
   if (e.fn === "fs.existsSyncValue") host.usesTimers = true;
+  if (e.fn === "fsp.realpathDyn") {
+    // fs.promises.realpath(path, options): getOptions reads the members,
+    // then the binding resolves with the one encoding read the promise
+    // entry point performs (Node's fsp form passes options.encoding to the
+    // binding directly). settled_ref turns a pending getter exception into
+    // the promise's rejection and keeps the answer it returned otherwise.
+    const args = e.args.map((a) => host.emitExpr(a));
+    host.declare(`declare ptr @scr_fs_realpath_value(ptr, ptr, i1 zeroext)`);
+    const value = B.tmp();
+    B.line(
+      `${value} = call ptr @scr_fs_realpath_value(ptr ${args[0]!.name}, ptr ${args[1]!.name}, i1 true)`,
+    );
+    host.declare(`declare ptr @scr_promise_settled_ref(ptr, ptr, ptr, ptr)`);
+    host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+    host.declare(`declare void @scr_dyn_release_v(ptr)`);
+    host.declare(`declare void @scr_dyn_trace_v(ptr, ptr, ptr)`);
+    const promise = B.tmp();
+    B.line(
+      `${promise} = call ptr @scr_promise_settled_ref(ptr ${value}, ptr @scr_dyn_retain_v, ptr @scr_dyn_release_v, ptr @scr_dyn_trace_v)`,
+    );
+    return host.own({ name: promise, type: e.type });
+  }
   const alwaysThrowSym = FS_ALWAYS_THROW_SYMS[e.fn];
   if (alwaysThrowSym !== undefined) {
     return emitAlwaysThrowLibCall(host, e, alwaysThrowSym);
@@ -534,8 +556,7 @@ export function emitFilesystemLibCall(host: LlvmEmitterContext, e: LibCallExpr):
     // The callback MOVES into the watcher's registry; the adapter is
     // runtime-provided per listener shape (zero-param, the eventType
     // string, or the compiler's (eventType, filename) adapter). May
-    // throw (ENOENT, or the macOS directory-names refusal) — the
-    // standard pending check.
+    // throw (ENOENT) — the standard pending check.
     host.usesTimers = true;
     const cbT = e.args[1]!.type;
     if (cbT.kind !== "func")
@@ -666,7 +687,7 @@ export function emitFilesystemLibCall(host: LlvmEmitterContext, e: LibCallExpr):
     // (recv, event, flags, listener) — flags: 1 once, 2 prepend. The
     // listener MOVES in; the adapter follows the event (0 change, 1
     // error, 2 close — CLOSE takes no adapter, a plain zero-arg call).
-    // Registration can throw (the macOS directory-names refusal).
+    // A closed watcher drops the listener at once instead of adding it.
     const flagsArg = e.args[2]!;
     if (flagsArg.kind !== "numLit")
       throw new InternalCompilerError("llvm emitter bug: watcher.on flags not a literal");

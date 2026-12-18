@@ -18,6 +18,20 @@ function diagnostics(library: string, main: string, extension = "js") {
   }
 }
 
+/** Preflight diagnostics over a multi-file program. */
+function projectDiagnostics(files: Record<string, string>) {
+  const directory = mkdtempSync(join(tmpdir(), "scriptc-inferred-js-"));
+  writeFileSync(join(directory, "package.json"), '{"type":"module"}');
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(directory, name), text);
+  const load = loadProgram(join(directory, "main.ts"));
+  try {
+    return checkPreflight(load);
+  } finally {
+    load.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 test("TypeScript callers can pass arguments to inferred JavaScript functions that read arguments", () => {
   expect(
     diagnostics(
@@ -331,6 +345,55 @@ test("JavaScript drops the diagnostic of a discarded negation of a void call", (
   ).toEqual([]);
 });
 
+const DISCARDED_VOID_NEGATION_CHAINS = `/** @param {() => void} callback */
+function invoke(callback) {
+  !!callback();
+  !!!(callback());
+}
+invoke(() => console.log("registered"));`;
+
+test("JavaScript drops the diagnostic of discarded negation chains of a void-typed callback", () => {
+  expect(
+    diagnostics(
+      DISCARDED_VOID_NEGATION_CHAINS,
+      'import * as library from "./library.js"; console.log(library);',
+    ),
+  ).toEqual([]);
+});
+
+const DISCARDED_VOID_AND_COMMA = `var cancelTimeout = (handle) => {
+  void handle;
+};
+const root = { timeoutHandle: -1 };
+let timeoutHandle = root.timeoutHandle;
+-1 !== timeoutHandle &&
+  ((root.timeoutHandle = -1), cancelTimeout(timeoutHandle));
+console.log(root.timeoutHandle);`;
+
+test("JavaScript drops the diagnostic of a void call in a guarded comma nobody reads", () => {
+  // The shape react-dom's prepareFreshStack writes: the `&&` right operand is
+  // the whole expression statement, so both the comma and its right operand
+  // answer nothing.
+  expect(
+    diagnostics(
+      DISCARDED_VOID_AND_COMMA,
+      'import * as library from "./library.js"; console.log(library);',
+    ),
+  ).toEqual([]);
+});
+
+test("a consumed negation chain of a void-typed callback keeps the diagnostic", () => {
+  const kept = diagnostics(
+    `/** @param {() => void} callback */
+function invoke(callback) {
+  return !!callback();
+}
+console.log(invoke(() => console.log("registered")));`,
+    'import * as library from "./library.js"; console.log(library);',
+  ).map((diagnostic) => diagnostic.message);
+  expect(kept.some((message) => message.includes("truthiness"))).toBe(true);
+});
+
 test("a checked JavaScript file keeps the void-negation diagnostic", () => {
   // TS1345 is a `checkedJs: "enforce"` row: a project that asked tsc to check
   // its JavaScript keeps the refusal (named here by the code's triage row).
@@ -446,7 +509,9 @@ test("a class declaration assignment names the mutable outer binding", () => {
   const kept = refusal("class Value {}\nValue = class Replacement {};\nexport { Value };");
   expect(kept.message).toContain("assigning to a class binding");
   expect(kept.hint).toContain("outer binding is mutable");
-  expect(kept.hint).toContain("named class expression's inner binding");
+  expect(kept.hint).toContain(
+    "immutable inner binding for a declaration and a named class expression",
+  );
   expect(kept.hint).not.toContain("read-only");
 });
 
@@ -455,7 +520,28 @@ test("a named class expression's inner binding names the immutable inner binding
     "const Outer = class Inner { static reset() { Inner = null; } };\nexport { Outer };",
   );
   expect(kept.message).toContain("assigning to a class binding");
-  expect(kept.hint).toContain("named class expression's inner binding");
+  expect(kept.hint).toContain(
+    "immutable inner binding for a declaration and a named class expression",
+  );
+  expect(kept.hint).toContain("TypeError assigning it once initialized");
+});
+
+test("a class declaration's inner name is immutable too, unlike its outer binding", () => {
+  const kept = refusal("class Value { static reset() { Value = null; } }\nexport { Value };");
+  expect(kept.message).toContain("assigning to a class binding");
+  expect(kept.hint).toContain("outer binding is mutable");
+  expect(kept.hint).toContain("immutable inner binding for a declaration");
+  expect(kept.hint).toContain("TypeError assigning it once initialized");
+});
+
+test("a class-binding write before initialization names the ReferenceError", () => {
+  const kept = diagnostics(
+    "class Value { [Value = null]() {} }\nexport { Value };",
+    'import * as library from "./library.js"; console.log(library);',
+  );
+  const binding = kept.find((diagnostic) => diagnostic.code === "SC1090");
+  expect(binding?.message).toContain("assigning to a class binding");
+  expect(binding?.hint).toContain("ReferenceError assigning (or reading) it before initialization");
 });
 
 test("a function declaration assignment compiles: the binding is mutable", () => {
@@ -702,4 +788,31 @@ test("a let read above its declaration keeps the temporal-dead-zone refusal", ()
     'import { read } from "./library.js"; console.log(read());',
   );
   expect(kept.some((diagnostic) => diagnostic.code === "SC1090")).toBe(true);
+});
+
+test("a new expression may pass extra arguments to a JavaScript constructor that reads arguments", () => {
+  expect(
+    projectDiagnostics({
+      "library.js": "export class Box { constructor() { this.n = arguments.length; } }",
+      "main.ts": 'import { Box } from "./library.js"; new Box(1, 2);',
+    }),
+  ).toEqual([]);
+});
+
+test("a new expression keeps the arity error when the JavaScript constructor ignores arguments", () => {
+  expect(
+    projectDiagnostics({
+      "library.js": "export class Box { constructor() { this.n = 0; } }",
+      "main.ts": 'import { Box } from "./library.js"; new Box(1, 2);',
+    }).some((diagnostic) => diagnostic.message.includes("Expected 0 arguments")),
+  ).toBe(true);
+});
+
+test("a TypeScript constructor keeps its declared arity even when it reads arguments", () => {
+  expect(
+    projectDiagnostics({
+      "library.ts": "export class Box { constructor() { this.n = arguments.length; } }",
+      "main.ts": 'import { Box } from "./library.js"; new Box(1, 2);',
+    }).some((diagnostic) => diagnostic.message.includes("Expected 0 arguments")),
+  ).toBe(true);
 });

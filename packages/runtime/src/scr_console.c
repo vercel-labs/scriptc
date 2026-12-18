@@ -67,6 +67,15 @@ bool scr_exit_frees(void) {
 #endif
 }
 
+static SCR_TL bool scr_env_no_warnings_flag;
+
+void scr_env_no_warnings_init(void) {
+  const char *value = scr_getenv("NODE_NO_WARNINGS");
+  scr_env_no_warnings_flag = value != NULL && strcmp(value, "1") == 0;
+}
+
+bool scr_env_no_warnings(void) { return scr_env_no_warnings_flag; }
+
 #ifndef SCR_LIB
 #ifdef SCR_RC_AUDIT
 extern long scr_str_live_count(void);     /* scr_string.c */
@@ -172,13 +181,16 @@ static void scr_enable_utf8_console_output(void) {
 }
 #endif
 
-void scr_runtime_abi_v52(void) {}
+void scr_runtime_abi_v55(void) {}
 
 void scr_init(void) {
 #ifdef SCR_WORKERS
   /* Generated inline exception polls read the active cell directly. */
   scr_exc_swap_cell(NULL);
   if (scr_context_is_main()) {
+    scr_env_no_warnings_init();
+#else
+  scr_env_no_warnings_init();
 #endif
 #ifdef _WIN32
   /* The CRT opens std streams in TEXT mode, which writes \n as \r\n. Node
@@ -529,6 +541,31 @@ static size_t scr_console_render(char *line, size_t n, const ScrLogArg *args, bo
  * it. */
 SCR_TL char *(*scr_console_indenter)(const char *line, size_t *used) = NULL;
 
+/* Submits one rendered line: group indentation, a patched write, or the
+ * stream. Takes over `line`: when `heap` it is freed here, and an indenter
+ * returns a different buffer that is freed instead. */
+static void scr_console_emit(int fd, char *line, size_t used, bool wide, bool heap, bool global,
+                             bool ignore_errors) {
+  if (global && scr_console_indenter) {
+    char *indented = scr_console_indenter(line, &used);
+    if (indented != line) {
+      if (heap) free(line);
+      line = indented;
+      heap = true;
+    }
+  }
+  if (scr_stdio_write_hook) {
+    /* A patched write receives the JavaScript string, lone surrogates kept. */
+    scr_stdio_write_hook(fd, line, used,
+                         (wide ? SCR_STDIO_HOOK_WIDE : 0) | (ignore_errors ? SCR_STDIO_HOOK_CONSOLE : 0));
+    if (ignore_errors && scr_exc_pending()) scr_exc_clear();
+  } else {
+    if (wide) scr_wtf8_to_utf8(line, used);
+    (void)scr_stdio_write_raw(fd, line, used);
+  }
+  if (heap) free(line);
+}
+
 /* Console methods submit one formatted chunk to their backing stream before
  * returning, as Node's console does: a caller observing a live child sees
  * this line before the next JS turn. With ignoreErrors (the global console,
@@ -560,22 +597,44 @@ static void scr_console_write(int fd, size_t n, const ScrLogArg *args, bool glob
   if (!line) scr_trap("scriptc: out of memory\n");
   bool wide = false;
   size_t used = scr_console_render(line, n, args, &wide);
-  if (global && scr_console_indenter) {
-    char *indented = scr_console_indenter(line, &used);
-    if (line != stack) free(line);
-    line = indented;
-  }
-  if (scr_stdio_write_hook) {
-    /* A patched write receives the JavaScript string, lone surrogates kept. */
-    scr_stdio_write_hook(fd, line, used,
-                         (wide ? SCR_STDIO_HOOK_WIDE : 0) | (ignore_errors ? SCR_STDIO_HOOK_CONSOLE : 0));
-    if (ignore_errors && scr_exc_pending()) scr_exc_clear();
-  } else {
-    if (wide) scr_wtf8_to_utf8(line, used);
-    (void)scr_stdio_write_raw(fd, line, used);
-  }
-  if (line != stack) free(line);
+  scr_console_emit(fd, line, used, wide, line != stack, global, ignore_errors);
 }
+
+/* console.log/console.error of one string argument, the common case. The
+ * line is the string and a newline, with the same indentation, patched
+ * write and lone-surrogate handling as the general renderer; a program
+ * whose console calls are all strings links neither that renderer nor the
+ * number formatting it alone reaches. */
+static void scr_console_write_text_line(int fd, const ScrStr *s, bool global, bool ignore_errors) {
+#if SCR_STDIO_DIRECT
+  /* The zero-copy path the general writer uses for one large string. */
+  if (!scr_stdio_write_hook && !scr_stdio_capture && !(global && scr_console_indenter) &&
+      s->len >= SCR_CONSOLE_STACK_LINE) {
+    char *owned;
+    const char *bytes = scr_str_utf8(s, &owned);
+    FILE *locked = scr_fd_stream_lock(fd);
+    scr_stdout_pending_flush();
+    struct iovec iov[2] = {{(void *)bytes, s->len}, {(void *)"\n", 1}};
+    (void)scr_fd_writev_all(fd, iov, 2);
+    scr_fd_stream_unlock(locked);
+    scr_str_utf8_end(owned);
+    return;
+  }
+#endif
+  size_t capacity = s->len + 2;
+  char stack[SCR_CONSOLE_STACK_LINE];
+  char *line = capacity <= sizeof stack ? stack : malloc(capacity);
+  if (!line) scr_trap("scriptc: out of memory\n");
+  bool wide = scr_wtf8_any() && !s->ascii;
+  if (s->len) memcpy(line, s->data, s->len);
+  size_t used = s->len;
+  line[used++] = '\n';
+  scr_console_emit(fd, line, used, wide, line != stack, global, ignore_errors);
+}
+
+void scr_console_log_str(ScrStr *s) { scr_console_write_text_line(1, s, true, true); }
+
+void scr_console_error_str(ScrStr *s) { scr_console_write_text_line(2, s, true, true); }
 
 void scr_console_log(size_t n, const ScrLogArg *args) {
   scr_console_write(1, n, args, true, true);
@@ -654,9 +713,15 @@ static bool scr_console_message_empty(size_t n, const ScrLogArg *args) {
  * is not. The capture happens before the write, as Node captures the
  * stack when console.trace runs: a patched write that changes
  * Error.stackTraceLimit cannot change this call's frames. Writes swallow
- * what a patched stream throws, as every console method does. Borrows the
+ * what a patched stream throws, as every console method does. Node prints an
+ * object whose `stack` its formatter produced, so a program's own
+ * Error.prepareStackTrace refuses the trace by name here too. Borrows the
  * arguments. */
 void scr_console_trace(size_t n, const ScrLogArg *args) {
+  if (scr_error_prepare_stack_trace_custom()) {
+    scr_error_prepare_stack_trace_refuse();
+    return;
+  }
   ScrStr *frames = scr_stack_capture();
   bool empty = scr_console_message_empty(n, args);
   ScrLogArg *line = malloc((n + 2) * sizeof *line);

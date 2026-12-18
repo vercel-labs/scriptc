@@ -25,11 +25,21 @@
 //   build, any of which can leave the committed profile describing functions that no longer match. Compiler tests are
 //   not part of the compiler it builds, so they do not turn it on. The same job holds that build to the self-compile
 //   budget, so a change to the budget or to one of its scripts (the judge, the heap probe) turns it on too.
+// - self_build: the compiler compiles itself (pnpm build:native-compiler). On when the change touches
+//   packages/compiler/src: a source shape scriptc refuses only shows up when the compiler's own source goes through
+//   its own lowering, and no test compiles that program. The seed and bootstrap lanes run it on full runs; this lane
+//   runs it on a pull request's fast tier too, so the break cannot reach canary unbuilt.
 // - islands: the Node island conformance lane (tests/harness/island-conformance.test.ts), which builds every package
 //   program again with each package forced into a Node island. On when the change touches the island decision
 //   (packages/compiler/src/node-islands), the boundary lowering, the island runtime units and their host scripts, the
 //   libnode bridge, or the lane itself and the programs and packages it runs (the npm suite's fixtures, the pinned
 //   packages, and a corpus program's own node_modules).
+// - ir_contract: the external-IR contract. On when the change touches the IR surface (packages/compiler/src/ir,
+//   packages/experimental, docs/content/docs/ir-format.mdx, or conformance/ir). Runs build-ir --check over the
+//   checked-in golden and negative fixtures, Node only.
+// - frontend_python and frontend_go: the optional typed-Python and Go frontends. Each is on for its own directory,
+//   its conformance corpus, or the IR contract (the frontends consume the IR). A frontend-only change runs only its
+//   own lane, so a TypeScript-only change starts neither and a frontend-only change runs no TypeScript lane.
 // Every lane is on when the change touches CI configuration, the workspace manifests or lockfile, vitest
 // configuration, the shared test harness modules or this script, or when the diff cannot be computed. Pushes to main,
 // merge queue groups, the nightly sweep and manual runs do not use this script: pushes to main and merge queue groups
@@ -37,7 +47,18 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
-const lanes = ["linux", "macos", "effects", "bootstrap", "profile", "islands"];
+const lanes = [
+  "linux",
+  "macos",
+  "effects",
+  "bootstrap",
+  "profile",
+  "islands",
+  "self_build",
+  "ir_contract",
+  "frontend_python",
+  "frontend_go",
+];
 
 const everything = [
   /^\.github\//,
@@ -54,6 +75,12 @@ const everything = [
   /^packages\/[^/]+\/package\.json$/,
 ];
 const documentation = [/^docs\//, /\.mdx?$/, /^LICENSE$/, /^CHANGELOG\.md$/];
+// The contract every frontend consumes: the IR types, the public experimental entry, the format document and the
+// conformance fixtures. Any of these runs all three contract lanes.
+const irContractPath =
+  /^packages\/compiler\/src\/ir\/|^packages\/experimental\/|^docs\/content\/docs\/ir-format\.mdx$|^conformance\/ir\//;
+const frontendPythonPath = /^frontends\/python\/|^conformance\/python\//;
+const frontendGoPath = /^frontends\/go\/|^conformance\/go\//;
 const darwinPath = /darwin|macos|ios|apple|mach-?o|kqueue/i;
 // Native code generation and runtime packs every platform shares.
 const sharedNative = /^native\/|^packages\/(llvm-[^/]+|runtime-pack-common)\//;
@@ -100,6 +127,9 @@ const bootstrapPath =
 const profilePath =
   /^packages\/compiler\/(src|native)\/|^native\/|^packages\/llvm-[^/]+\/|^scripts\/(build-native-cli|self-compile-)/;
 
+// The compiler's own source, which the native CLI build compiles with scriptc.
+const selfBuildPath = /^packages\/compiler\/src\//;
+
 // Where a Node island is decided, lowered, run and tested package by package.
 const islandPath =
   /^packages\/compiler\/src\/node-islands\/|^packages\/compiler\/src\/frontend\/lowering\/[^/]*node-island|^packages\/runtime\/src\/scr_node_|^packages\/libnode-[^/]+\/|^tests\/harness\/(island-conformance|npm-suite\.ts|npm-cases\.ts|libnode\.ts)|^tests\/fixtures\/(island-conformance|npm|commander-calc)\/|^tests\/corpus\/[^/]+\/node_modules\//;
@@ -124,6 +154,27 @@ export function select(files, changedLines) {
       all(file);
       continue;
     }
+    // The optional frontends: a frontend-only file runs its own lane and no TypeScript lane.
+    if (frontendPythonPath.test(file)) {
+      if (!on.frontend_python) reasons.push(`${file}: frontend python`);
+      on.frontend_python = true;
+      continue;
+    }
+    if (frontendGoPath.test(file)) {
+      if (!on.frontend_go) reasons.push(`${file}: frontend go`);
+      on.frontend_go = true;
+      continue;
+    }
+    // The IR contract turns all three contract lanes on. The format document and the fixtures stop there; the IR
+    // types and the experimental entry are compiler sources, so they fall through to the compiler-source rules below
+    // (Linux, and the Effects, profile and self-build lanes a compiler source change runs).
+    if (irContractPath.test(file)) {
+      if (!on.ir_contract) reasons.push(`${file}: IR contract`);
+      on.ir_contract = true;
+      on.frontend_python = true;
+      on.frontend_go = true;
+      if (file.startsWith("docs/") || file.startsWith("conformance/")) continue;
+    }
     if (documentation.some((re) => re.test(file))) continue;
     on.linux = true;
     if (darwinPath.test(file) || darwinFiles.includes(file) || sharedNative.test(file)) {
@@ -146,6 +197,10 @@ export function select(files, changedLines) {
       if (!on.profile) reasons.push(`${file}: profile`);
       on.profile = true;
     }
+    if (selfBuildPath.test(file)) {
+      if (!on.self_build) reasons.push(`${file}: self-build`);
+      on.self_build = true;
+    }
     if (islandPath.test(file)) {
       if (!on.islands) reasons.push(`${file}: islands`);
       on.islands = true;
@@ -156,7 +211,8 @@ export function select(files, changedLines) {
     reasons.push(`${line.file}: a changed line mentions a darwin-specific API: macos`);
     on.macos = true;
   }
-  if (files.length > 0 && !on.linux) reasons.push("documentation only");
+  if (files.length > 0 && !on.linux && !on.ir_contract && !on.frontend_python && !on.frontend_go)
+    reasons.push("documentation only");
   return { on, reasons, effectShards: on.effects && !everyEffectShard ? "sample" : "all" };
 }
 

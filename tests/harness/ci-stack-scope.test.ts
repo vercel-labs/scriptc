@@ -20,10 +20,8 @@ const scopeScript = scopeJob.steps!.find((step) => step.id === "scope")!.run!;
 // Validation jobs that run only nightly and on manual runs, outside the
 // required check (the shape overlay over the real-package suites).
 const nightlyJobs = ["shape_overlay_native", "shape_overlay"];
-// The tag job follows the required check and is not part of it.
 const heavyJobs = Object.keys(workflow.jobs).filter(
-  (name) =>
-    !["validation_scope", "code_quality", "test", "green_tag", ...nightlyJobs].includes(name),
+  (name) => !["validation_scope", "code_quality", "test", ...nightlyJobs].includes(name),
 );
 
 const repository = "vercel-labs/scriptc";
@@ -193,39 +191,22 @@ const laneNames = [
   "islands",
   "macos_smoke",
   "fast",
+  "ir_contract",
+  "frontend_python",
+  "frontend_go",
 ];
 const laneOf = (name: string) => {
   const condition = workflow.jobs[name]!.if ?? "";
   return laneNames.find((lane) => condition.includes(`needs.lanes.outputs.${lane} == 'true'`));
 };
 
-test("a pull request into canary runs the fast tier, and ci:full opts it into the full suite", () => {
-  // Canary's merge queue and post-merge runs take the lighter canary tier; main's keep the full tier. A pull
-  // request into canary stays fast, and the ci:full label still opts it into the full suite.
-  expect(
-    runScopeOutputs("push", { repository: { full_name: repository }, ref: "refs/heads/canary" }),
-  ).toBe("full=true\ntier=canary\n");
-  expect(
-    runScopeOutputs("push", { repository: { full_name: repository }, ref: "refs/heads/main" }),
-  ).toBe("full=true\ntier=full\n");
-  expect(
-    runScopeOutputs("merge_group", {
-      repository: { full_name: repository },
-      merge_group: { base_ref: "refs/heads/canary" },
-    }),
-  ).toBe("full=true\ntier=canary\n");
-  expect(
-    runScopeOutputs("merge_group", {
-      repository: { full_name: repository },
-      merge_group: { base_ref: "refs/heads/main" },
-    }),
-  ).toBe("full=true\ntier=full\n");
+test("a pull request runs the fast tier unless the ci:full label asks for the full suite", () => {
   const ordinary = {
-    repository: { full_name: repository, default_branch: "canary" },
+    repository: { full_name: repository, default_branch: "main" },
     pull_request: {
       author_association: "MEMBER",
       head: { repo: { full_name: repository } },
-      base: { ref: "canary", repo: { full_name: repository } },
+      base: { ref: "main", repo: { full_name: repository } },
       labels: [{ name: "enhancement" }],
     },
   };
@@ -265,8 +246,9 @@ test("a superseded dispatch passes the required check and reports no status", ()
 test("nightly validation jobs run only on schedule or manual runs, outside the required check", () => {
   for (const name of nightlyJobs) {
     expect(workflow.jobs[name], name).toBeDefined();
+    // A post-merge call (only_lane) starts from a schedule or manual caller too, and runs none of them.
     expect(workflow.jobs[name]!.if, name).toBe(
-      "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.pr == '' }}",
+      "${{ !inputs.only_lane && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.pr == '') }}",
     );
     expect(workflow.jobs.test!.needs, name).not.toContain(name);
   }
@@ -300,9 +282,11 @@ test("the queue runs the fast gate, and a push to main runs the global lanes it 
     "coverage",
     "three_nodes_san",
     "native_frontend_san",
-    "bootstrap_seed",
-    "native_profile",
-    "bootstrap",
+    "bootstrap_seed_plain",
+    "bootstrap_seed_san",
+    "native_compiler",
+    "bootstrap_plain",
+    "bootstrap_san",
     "linux_host_clang",
     "checker_identity",
     "llvm_artifacts_linux_x64",
@@ -342,6 +326,9 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "bootstrap",
     "effects",
     "fast",
+    "frontend_go",
+    "frontend_python",
+    "ir_contract",
     "islands",
     "linux",
     "macos",
@@ -349,6 +336,7 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "post",
     "profile",
     "queue",
+    "self_build",
   ]);
   for (const [lane, output] of Object.entries(outputs))
     expect(output, lane).toBe(`\${{ steps.lanes.outputs.${lane} || 'false' }}`);
@@ -363,6 +351,9 @@ const queueJobs = new Set([
   "code_quality",
   "native_linux",
   "tests",
+  "ir_contract",
+  "frontend_python",
+  "frontend_go",
 ]);
 const postJobs = new Set([
   "validation_scope",
@@ -371,14 +362,19 @@ const postJobs = new Set([
   "code_quality",
   "native_linux",
   "tests",
+  "ir_contract",
+  "frontend_python",
+  "frontend_go",
+  "native_compiler",
   "effects",
   "island_conformance",
   "three_nodes_san",
   "coverage",
   "native_frontend_san",
-  "bootstrap_seed",
-  "native_profile",
-  "bootstrap",
+  "bootstrap_seed_plain",
+  "bootstrap_seed_san",
+  "bootstrap_plain",
+  "bootstrap_san",
   "linux_host_clang",
   "ts7_parity",
   "checker_identity",
@@ -401,6 +397,10 @@ function runGate(
     bootstrap: "true",
     macos_smoke: "true",
     fast: "true",
+    self_build: "true",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
   },
   tier = "full",
   mode: "full" | "queue" | "post" = "full",
@@ -444,26 +444,17 @@ function runGate(
   return spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], { encoding: "utf8" });
 }
 
-test("a pull request into canary runs the fast tier, and the release pull request into main the full tier", () => {
+test("the fast tier needs no gate on the default branch, and other events never take it", () => {
   const ordinary = {
-    repository: { full_name: repository, default_branch: "canary" },
+    repository: { full_name: repository, default_branch: "main" },
     pull_request: {
       author_association: "MEMBER",
       head: { repo: { full_name: repository } },
-      base: { ref: "canary", repo: { full_name: repository } },
+      base: { ref: "main", repo: { full_name: repository } },
       labels: [],
     },
   };
   expect(runScopeOutputs("pull_request", ordinary)).toBe("full=true\ntier=fast\n");
-  // The canary -> main release pull request runs the full tier.
-  const release = {
-    ...ordinary,
-    pull_request: {
-      ...ordinary.pull_request,
-      base: { ref: "main", repo: { full_name: repository } },
-    },
-  };
-  expect(runScopeOutputs("pull_request", release)).toBe("full=true\ntier=full\n");
   // The label asks for the full suite in the pull request's own run.
   const labeled = {
     ...ordinary,
@@ -475,29 +466,6 @@ test("a pull request into canary runs the fast tier, and the release pull reques
   );
 });
 
-test("a canary post-merge passes on the fast jobs and the canary tests, not the heavy lanes", () => {
-  const canaryLanes = {
-    linux: "false",
-    macos: "false",
-    effects: "false",
-    bootstrap: "false",
-    macos_smoke: "false",
-    fast: "true",
-  };
-  expect(runGate("true", {}, canaryLanes, "canary").status).toBe(0);
-  // The fast tier and the canary tests are required on canary.
-  expect(runGate("true", { fast_tests: "failure" }, canaryLanes, "canary").status).toBe(1);
-  // The lane selector picks the canary tier, and the fast job adds the source-rule and snapshot tests there.
-  const lanesScript = workflow.jobs.lanes!.steps!.find((step) => step.id === "lanes")!.run!;
-  expect(lanesScript).toContain('"$TIER" = canary');
-  const canaryStep = workflow.jobs.fast_tests!.steps!.find(
-    (step) => step.name === "Canary source-rule and snapshot tests",
-  )!;
-  expect(canaryStep.if).toBe("needs.validation_scope.outputs.tier == 'canary'");
-  expect(canaryStep.run).toContain("tests/harness/diagnostics.test.ts");
-  expect(canaryStep.run).toContain("tests/harness/surface-manifest.test.ts");
-});
-
 test("the required test check passes only after full validation", () => {
   expect(runGate("true").status).toBe(0);
   // A lane that is off may skip its jobs; a lane that is on may not.
@@ -507,6 +475,9 @@ test("the required test check passes only after full validation", () => {
     effects: "false",
     bootstrap: "false",
     macos_smoke: "false",
+    ir_contract: "false",
+    frontend_python: "false",
+    frontend_go: "false",
   };
   expect(runGate("true", {}, linuxOnly).status).toBe(0);
   expect(runGate("true", { tests_macos: "skipped" }).status).toBe(1);
@@ -517,6 +488,9 @@ test("the required test check passes only after full validation", () => {
     effects: "true",
     bootstrap: "true",
     macos_smoke: "true",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
   };
   expect(runGate("true", {}, mainPush).status).toBe(0);
   expect(runGate("true", { tests_macos_smoke: "skipped" }, mainPush).status).toBe(1);
@@ -541,6 +515,10 @@ test("the fast tier passes the required check on its own jobs, with every lane o
     profile: "false",
     islands: "false",
     fast: "true",
+    self_build: "false",
+    ir_contract: "false",
+    frontend_python: "false",
+    frontend_go: "false",
   };
   expect(runGate("true", {}, fastTier, "fast").status).toBe(0);
   for (const result of ["failure", "cancelled", "skipped"])
@@ -554,6 +532,37 @@ test("full validation rejects any failed, cancelled or skipped expensive job", (
       expect(runGate("true", { [job]: result }).status, `${job}: ${result}`).toBe(1);
 });
 
+test("a selected contract or frontend lane failing fails the required check in every mode", () => {
+  const selected = {
+    linux: "true",
+    macos: "false",
+    effects: "true",
+    bootstrap: "true",
+    profile: "true",
+    islands: "true",
+    macos_smoke: "true",
+    fast: "false",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
+  };
+  for (const mode of ["full", "queue", "post"] as const)
+    for (const job of ["ir_contract", "frontend_python", "frontend_go"])
+      expect(
+        runGate("true", { [job]: "failure" }, selected, "full", mode).status,
+        `${mode}: ${job}`,
+      ).toBe(1);
+  // A lane that is off may skip its job in every mode.
+  const off = {
+    ...selected,
+    ir_contract: "false",
+    frontend_python: "false",
+    frontend_go: "false",
+  };
+  for (const mode of ["full", "queue", "post"] as const)
+    expect(runGate("true", {}, off, "full", mode).status, mode).toBe(0);
+});
+
 test("the merge queue's required check passes on the fast gate alone", () => {
   const queue = {
     linux: "true",
@@ -564,6 +573,9 @@ test("the merge queue's required check passes on the fast gate alone", () => {
     islands: "false",
     macos_smoke: "false",
     fast: "false",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
   };
   expect(runGate("true", {}, queue, "full", "queue").status).toBe(0);
   for (const job of ["queue_plan", "native_linux", "tests"])
@@ -582,6 +594,9 @@ test("a push to main requires the global lanes, including the sanitized shards",
     islands: "true",
     macos_smoke: "true",
     fast: "false",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
   };
   expect(runGate("true", {}, post, "full", "post").status).toBe(0);
   for (const job of [
@@ -589,9 +604,11 @@ test("a push to main requires the global lanes, including the sanitized shards",
     "tests",
     "effects",
     "island_conformance",
-    "bootstrap_seed",
-    "bootstrap",
-    "native_profile",
+    "bootstrap_seed_plain",
+    "bootstrap_seed_san",
+    "bootstrap_plain",
+    "bootstrap_san",
+    "native_compiler",
     "checker_identity",
     "ts7_parity",
     "windows_cli",

@@ -64,11 +64,59 @@ test.each([
       },
     });
     expect(result.stdout).toBe(`allocator checks passed: ${mode}\n`);
-    expect(result.stderr).toBe("");
+    // A grow whose new run cannot be mapped reports it and recovers; the
+    // checks force those maps to fail, so a size-class build prints one line
+    // per forced failure and nothing else.
+    const lines = result.stderr.split("\n").filter((line) => line !== "");
+    for (const line of lines)
+      expect(line).toMatch(
+        /^scriptc: grow could not map (the new run|the old run back) \(errno \d+\): run 0x[0-9a-f]+ of \d+ bytes, new run 0x[0-9a-f]+ of \d+ bytes, window 0x[0-9a-f]+ of \d+ chunks$/,
+      );
+    // The failure injection compiles only for Linux's fixed remap: the other
+    // platforms force nothing and report nothing. A worker build forces two
+    // more (the keep-registry cases), so it prints four lines.
+    const forced =
+      process.platform !== "linux"
+        ? 0
+        : mode === "size-class"
+          ? 2
+          : mode === "size-class workers"
+            ? 4
+            : 0;
+    expect(lines).toHaveLength(forced);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
 });
+
+// A program whose allocations are only its startup objects keeps the window
+// out of startup: small blocks come from the system allocator until the
+// scratch budget is spent, then the window is reserved.
+test.skipIf(process.platform === "win32")(
+  "startup allocations stay on the system allocator until the scratch budget is spent",
+  async () => {
+    const scratch = await mkdtemp(join(tmpdir(), "scriptc-alloc-"));
+    try {
+      const binary = join(scratch, "alloc");
+      await exec("clang", [
+        "-std=c11",
+        "-O1",
+        "-Wall",
+        "-Wextra",
+        ...(process.platform === "linux" ? ["-D_GNU_SOURCE"] : []),
+        join(import.meta.dirname, "scr_alloc.test.c"),
+        join(import.meta.dirname, "scr_alloc.c"),
+        "-o",
+        binary,
+      ]);
+      const result = await exec(binary, ["scratch-handoff"]);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe("");
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  },
+);
 
 // The window's start is drawn per process, a whole number of 4 MiB chunks
 // past its lowest address: runs differ, and a process started with
@@ -84,6 +132,7 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
         "-std=c11",
         "-O1",
         ...(process.platform === "linux" ? ["-D_GNU_SOURCE"] : []),
+        "-DSCR_SA_TEST",
         join(import.meta.dirname, "scr_alloc.test.c"),
         join(import.meta.dirname, "scr_alloc.c"),
         "-o",

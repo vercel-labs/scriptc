@@ -4,6 +4,7 @@
  * and participates in the runtime allocation audit. */
 import type { HeapCensus } from "./heap-census.js";
 import type { IrClassDef, IrModule, IrRecordLink, IrRecordShape, IrType } from "../../ir/ir.js";
+import { bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
 import {
   isIdentityCollectionKey,
   isRefCounted,
@@ -26,6 +27,8 @@ import {
   mangleRecordGcFree,
   mangleRecordClone,
   mangleRecordNew,
+  mangleRecordProtoGet,
+  mangleRecordProtoSet,
   mangleRecordRelease,
   mangleRecordRetain,
   mangleRecordStruct,
@@ -111,6 +114,9 @@ export interface ShapeHost {
   /** Byte offset from an object pointer back to ScrCycHdr.buf. */
   readonly cycleBufOffset: number;
   declare(decl: string): void;
+  /** The kinds whose per-module trace stubs this module must define
+   * (traceAdapter records a kind the first time it is named). */
+  readonly traceStubs: Set<string>;
   /** The module constant for a string (LlEmitter.cstr), for a trap message
    * an emitted accessor passes to the runtime. */
   cstr(text: string): string;
@@ -171,10 +177,28 @@ export interface ShapeHost {
   readonly sizeType: "i32" | "i64";
   /** Worker executables: the inline allocator state is thread-local. */
   readonly threadLocalAlloc?: boolean;
+  /** Compiled code can run on more than one thread: the program's own
+   * mutable storage is thread-local (LlEmitter.threadLocalCode). */
+  readonly threadLocalCode?: boolean;
   /** The inline frees read the chunk map (alloc.ts AllocHost.windowMap). */
   readonly windowMap?: boolean;
   readonly tracedShapes: Set<string>;
   readonly tracedUnions: Set<string>;
+  /** The SCR_ELEM_* kinds the program gives a prototype
+   * (IrModule.prototypeOverrideArrayKinds): emit-module stamps them into the
+   * runtime before %main, so every array of such a kind is allocated with
+   * the collector header however acyclic its elements are. Their type is
+   * therefore traced: a closure capturing one reports the edge, and a
+   * capsule over one is a traced capsule. Absent: no array carries a
+   * prototype and nothing is forced. */
+  readonly forcedCyclicArrayKinds?: ReadonlySet<number>;
+  /** The record shapes the program gives a prototype with
+   * Object.setPrototypeOf (prototypeOverrides(mod).shapes): each carries one
+   * hidden pointer slot after its declared fields (and its overflow map)
+   * holding the prototype, so the reference is the record's own — traced,
+   * released and cloned with it — and a prototype whose closure captures
+   * the record forms a cycle the collector reclaims. */
+  readonly prototypeOverrideShapes?: ReadonlySet<string>;
   /** Present when the program makes weak-collection entries. `cyclic` holds
    * the shapes that can be on a cycle of counted references
    * (cycle-analysis.ts, computeCyclic). A traced shape outside it carries
@@ -273,7 +297,12 @@ export interface RegionHooks {
  * emit-module.ts functionAttributes). */
 export const FN_ATTRS = "#0";
 
-export { computeCyclic, computeTraced } from "../cycle-analysis.js";
+export {
+  computeCyclic,
+  computeTraced,
+  prototypeOverrides,
+  prototypeShapeIds,
+} from "../cycle-analysis.js";
 
 /* ── RC dispatch ──────────────────────────────────────────────────────── */
 
@@ -567,6 +596,33 @@ function nullableRetainSym(host: ShapeHost, arm: IrType): string {
   return sym;
 }
 
+/** A `void *`-shaped release wrapper around `arm`'s typed release, for a
+ * store site whose pointer type is `void (*)(void *)` (a box). Objects and
+ * records use their emitted helpers, which already have that shape. */
+function nullableReleaseSym(host: ShapeHost, arm: IrType): string {
+  if (arm.kind === "object" || arm.kind === "record") return releaseSym(host, arm);
+  const sym = `@sc_nrelease_${arm.kind}`;
+  if (!host.nullableUnions.releaseWrappers.has(sym))
+    host.nullableUnions.releaseWrappers.set(sym, releaseSym(host, arm));
+  host.journalEntry?.("releaseWrapper", sym, host.nullableUnions.releaseWrappers.get(sym));
+  return sym;
+}
+
+/** Definitions of the requested `void *`-shaped release wrappers. */
+export function emitNullableReleaseWrappers(host: ShapeHost): string[] {
+  const out: string[] = [];
+  for (const [sym, inner] of host.nullableUnions.releaseWrappers)
+    out.push(
+      `define internal void ${sym}(ptr %o) ${FN_ATTRS} { ; void *-shaped release`,
+      `entry:`,
+      `  call void ${inner}(ptr %o)`,
+      `  ret void`,
+      `}`,
+      ``,
+    );
+  return out;
+}
+
 /** Definitions of the requested NULL-skipping retain wrappers. */
 export function emitNullableRetainWrappers(host: ShapeHost): string[] {
   const out: string[] = [];
@@ -651,7 +707,7 @@ function jsvalRcHelper(host: ShapeHost, op: RcOp, attrs: string): string[] {
   // line. dyn's release tolerates NULL; its retain does not.
   const inline = host.rcHelpersNoinline === true ? attrs : `alwaysinline ${attrs}`;
   return [
-    `define internal ${op === "retain" ? "ptr" : "void"} @sc_rc_${op}_js(ptr %o) ${inline} { ; jsval ${op}: cells, strings and BigInts`,
+    `define internal ${op === "retain" ? "ptr" : "void"} @sc_rc_${op}_js(ptr %o) ${inline} { ; jsval ${llvmCommentText(op)}: cells, strings and BigInts`,
     `entry:`,
     `  %b = ptrtoint ptr %o to i64`,
     `  %tag = lshr i64 %b, 48`,
@@ -856,9 +912,9 @@ export const INLINE_STR_RELEASES_PER_FUNCTION = 8;
  * module, given as parts joined by newlines. A function can span parts
  * (main's lines) and a part can hold several functions. */
 export function limitInlineReleases(
-  parts: readonly string[],
+  parts: readonly TextPart[],
   mode: InlineRcMode | undefined,
-): string[] {
+): TextPart[] {
   const families: readonly ("dyn" | "str")[] = mode === "release" ? ["dyn", "str"] : ["dyn"];
   const limits = families.map((family) =>
     family === "dyn" ? INLINE_DYN_RELEASES_PER_FUNCTION : INLINE_STR_RELEASES_PER_FUNCTION,
@@ -899,7 +955,7 @@ export function limitInlineReleases(
   for (const part of parts) {
     spans.push(fn);
     fn = sites(
-      part,
+      textOfPart(part),
       (_, family, f) => counts[family]!.set(f, (counts[family]!.get(f) ?? 0) + 1),
       fn,
     );
@@ -925,12 +981,13 @@ export function limitInlineReleases(
   return parts.map((part, index) => {
     const from = spans[2 * index]!;
     if (!touches(from, spans[2 * index + 1]!)) return part;
+    const text = textOfPart(part);
     const cuts: { at: number; family: number }[] = [];
     sites(
-      part,
+      text,
       (at, family, f) => {
         if (!over[family]!.has(f)) return;
-        if (family === dynFamily && inLoop(part, at)) {
+        if (family === dynFamily && inLoop(text, at)) {
           const kept = keptInLoops.get(f) ?? 0;
           if (kept < limits[family]!) {
             keptInLoops.set(f, kept + 1);
@@ -945,10 +1002,11 @@ export function limitInlineReleases(
     let out = "";
     let next = 0;
     for (const cut of cuts) {
-      out += part.slice(next, cut.at) + runtimes[cut.family]!;
+      out += text.slice(next, cut.at) + runtimes[cut.family]!;
       next = cut.at + head.length + calls[cut.family]!.length;
     }
-    return out + part.slice(next);
+    out += text.slice(next);
+    return typeof part === "string" ? out : bytesOfText(out);
   });
 }
 
@@ -1014,7 +1072,7 @@ function rcHeaderTest(cycle: "arr" | "map", yes: string, no: string): string[] {
 function retainHelper(host: ShapeHost, family: string, row: InlineRcFamily): string[] {
   const S = host.sizeType;
   return [
-    `define internal ptr @${inlineRcName(family, "retain")}(ptr %o) ${rcHelperAttrs(host)} { ; scr_${family}_retain fast path`,
+    `define internal ptr @${inlineRcName(family, "retain")}(ptr %o) ${rcHelperAttrs(host)} { ; scr_${llvmCommentText(family)}_retain fast path`,
     `entry:`,
     ...(row.retainNull
       ? [`  %isnull = icmp eq ptr %o, null`, `  br i1 %isnull, label %done, label %check`, `check:`]
@@ -1037,7 +1095,7 @@ function releaseHelper(host: ShapeHost, family: string, row: InlineRcFamily): st
   const S = host.sizeType;
   const cycle = row.cycle;
   return [
-    `define internal void @${inlineRcName(family, "release")}(ptr %o) ${rcHelperAttrs(host)} { ; ${row.release} fast path`,
+    `define internal void @${inlineRcName(family, "release")}(ptr %o) ${rcHelperAttrs(host)} { ; ${llvmCommentText(row.release ?? "")} fast path`,
     `entry:`,
     `  %isnull = icmp eq ptr %o, null`,
     `  br i1 %isnull, label %done, label %check`,
@@ -1248,8 +1306,28 @@ export function traceAdapter(host: ShapeHost, t: IrType, inside?: Set<string>): 
       if (traceAdapter(host, t.elem, inside) === null) return null;
       host.declare(`declare void @scr_map_trace_v(ptr, ptr, ptr)`);
       return "@scr_map_trace_v";
+    case "httpReq":
+    case "httpRes": {
+      // The http messages are collector nodes (scr_http.c): a value a
+      // program hangs off one — an assigned headers object above all — can
+      // point back at it, so a capture must keep that edge visible. The
+      // trace only hands the referent to the visit callback; the collector
+      // reads the referent's own registered descriptor. A per-module stub
+      // keeps the call local, so the runtime exports nothing for it.
+      host.traceStubs.add(t.kind);
+      return t.kind === "httpReq" ? "@__sc_trace_http_req" : "@__sc_trace_http_res";
+    }
     case "array":
-      if (traceAdapter(host, t.elem, inside) === null) return null;
+      // An array the program gives a prototype carries the collector header
+      // even when its elements are acyclic (forcedCyclicArrayKinds): the
+      // stored prototype is a traced child of every such array, so the type
+      // must be traced where it is held — a value capture, a box, a field —
+      // for a cycle through that prototype to be walked and reclaimed.
+      if (
+        traceAdapter(host, t.elem, inside) === null &&
+        host.forcedCyclicArrayKinds?.has(arrayAllocKind(t.elem)) !== true
+      )
+        return null;
       host.declare(`declare void @scr_arr_trace_v(ptr, ptr, ptr)`);
       return "@scr_arr_trace_v";
     default:
@@ -1287,14 +1365,81 @@ export function typedRefConstructor(host: ShapeHost, t: IrType): string {
 
 /** Runtime accessor suffix for an element type (matches types.ts:
  * f64 and bool unboxed, everything refcounted through the `_ref` family). */
-export function elemAccess(elem: IrType): "f64" | "bool" | "ref" {
-  return elem.kind === "f64" ? "f64" : elem.kind === "bool" ? "bool" : "ref";
+export function elemAccess(elem: IrType): "f64" | "bool" | "i64" | "ref" {
+  return elem.kind === "f64"
+    ? "f64"
+    : elem.kind === "bool"
+      ? "bool"
+      : elem.kind === "i64" || elem.kind === "u64"
+        ? "i64"
+        : "ref";
+}
+
+/** The accessor family of a Map value or Set element. Native integers are
+ * fenced from maps and sets in this ABI (validation refuses them), so a
+ * dynamic path that meets one fails closed instead of guessing. */
+export function mapValueAccess(t: IrType): "f64" | "bool" | "ref" {
+  const acc = elemAccess(t);
+  if (acc === "i64")
+    throw new LlvmUnsupportedError(`mapValue:${t.kind}`, undefined, `a Map value of ${typeKey(t)}`);
+  return acc;
+}
+
+/** The SCR_ELEM_* kind an array of `elem` is allocated with, as the frontend
+ * records it for Object.setPrototypeOf (builtins/reflection.ts,
+ * arrayElemKindNumber): the plain scr_arr_new kinds, and SCR_ELEM_REF (5)
+ * for everything else. The forced set also holds CREF (6), which the runtime
+ * stamping forwards from REF. */
+/** SCR_ELEM_ARR: the kind an array of arrays allocates as (scr_array.h). */
+export const SCR_ELEM_ARR_KIND = 3;
+
+/** The largest SCR_ELEM_* kind (SCR_ELEM_I32, scr_array.h). */
+export const SCR_ELEM_LAST_KIND = 7;
+
+/** The kinds whose arrays carry the collector header: the kinds the program
+ * names, and every kind when it names an array-of-arrays kind. The runtime's
+ * scr_arr_force_cyclic_kind expands that way too — a traced outer array
+ * visits its row children, so every row needs the header — and the compiler
+ * expands before it decides layouts, trace adapters and Array-subclass
+ * headers, not only in the allocator. */
+export function expandedForcedArrayKinds(kinds: readonly number[] | undefined): Set<number> {
+  const forced = new Set(kinds ?? []);
+  if (forced.has(SCR_ELEM_ARR_KIND))
+    for (let kind = 0; kind <= SCR_ELEM_LAST_KIND; kind++) forced.add(kind);
+  return forced;
+}
+
+export function arrayAllocKind(elem: IrType): number {
+  switch (elem.kind) {
+    case "f64":
+    // Native integers share the 8-byte slot layout with doubles; the
+    // compiler reads their bits back through the _i64 accessors, never as
+    // doubles, so no signaling-NaN payload is ever quieted.
+    case "i64":
+    case "u64":
+      return 0; // SCR_ELEM_F64
+    case "bool":
+      return 1; // SCR_ELEM_BOOL
+    case "string":
+      return 2; // SCR_ELEM_STR
+    case "array":
+      return 3; // SCR_ELEM_ARR
+    case "bytes":
+      return 4; // SCR_ELEM_BYTES
+    default:
+      return 5; // SCR_ELEM_REF (CREF arrays are stamped as REF)
+  }
 }
 
 /** The ScrElemKind constant for the plain (non-REF) construction path. */
 function elemKindNum(elem: IrType): number {
   switch (elem.kind) {
     case "f64":
+    // Native integers share the 8-byte slot layout with doubles; the
+    // compiler reads their bits back through the _i64 accessors, never as
+    // doubles, so no signaling-NaN payload is ever quieted.
+    case "i64":
+    case "u64":
       return 0; // SCR_ELEM_F64
     case "bool":
       return 1; // SCR_ELEM_BOOL
@@ -1424,6 +1569,10 @@ export function boxNewCall(host: ShapeHost, t: IrType): string {
   const plain: Partial<Record<IrType["kind"], number>> = {
     f64: 0,
     procStream: 0,
+    // Native integers share SCR_BOX_F64's scalar payload: the box releases
+    // nothing by kind, and the accessors move the raw 64 bits.
+    i64: 0,
+    u64: 0,
     bool: 1,
     string: 2,
     func: 4,
@@ -1437,6 +1586,16 @@ export function boxNewCall(host: ShapeHost, t: IrType): string {
     host.declare(`declare ptr @scr_box_new(i32)`);
     return `call ptr @scr_box_new(i32 3)`; // SCR_BOX_ARR
   }
+  if (t.kind === "caught") {
+    // A captured exception's typed entry points (ScrCaught *) are not the
+    // box's `void *`-shaped RC adapters; the sanitized lane's function-type
+    // check traps that indirect call. Emitted thunks wrap the typed entry
+    // points, so nothing new is exported by the runtime.
+    host.declare(`declare ptr @scr_box_new_obj(ptr, ptr, ptr)`);
+    const retain = nullableRetainSym(host, t);
+    const release = nullableReleaseSym(host, t);
+    return `call ptr @scr_box_new_obj(ptr ${retain}, ptr ${release}, ptr ${traceArg(host, t)})`;
+  }
   if (isRefCounted(t)) {
     const v = vAdapters(host, t);
     host.declare(`declare ptr @scr_box_new_obj(ptr, ptr, ptr)`);
@@ -1446,8 +1605,14 @@ export function boxNewCall(host: ShapeHost, t: IrType): string {
 }
 
 /** Box accessor suffix (boxAccess): scalars unboxed, ref kinds pointers. */
-export function boxAccess(t: IrType): "f64" | "bool" | "ref" {
-  return t.kind === "f64" || t.kind === "procStream" ? "f64" : t.kind === "bool" ? "bool" : "ref";
+export function boxAccess(t: IrType): "f64" | "bool" | "i64" | "ref" {
+  return t.kind === "f64" || t.kind === "procStream"
+    ? "f64"
+    : t.kind === "bool"
+      ? "bool"
+      : t.kind === "i64" || t.kind === "u64"
+        ? "i64"
+        : "ref";
 }
 
 /* ── record shapes ────────────────────────────────────────────────────── */
@@ -1458,13 +1623,16 @@ export function boxAccess(t: IrType): "f64" | "bool" | "ref" {
 export function llFieldType(
   t: IrType,
   inline: boolean,
-): "double" | "i8" | "ptr" | typeof INLINE_UNION_FIELD {
+): "double" | "i8" | "i64" | "ptr" | typeof INLINE_UNION_FIELD {
   if (inline) return INLINE_UNION_FIELD;
   if (POINTER_KINDS.has(t.kind)) return "ptr";
   switch (t.kind) {
     case "f64":
     case "procStream":
       return "double";
+    case "i64":
+    case "u64":
+      return "i64";
     case "bool":
       return "i8";
     default:
@@ -1590,6 +1758,16 @@ export function rcMembers(
   ];
 }
 
+/** The struct index of a record shape's hidden prototype slot, or -1 when
+ * the shape has none (ShapeHost.prototypeOverrideShapes). The slot follows
+ * the declared fields and the overflow map, and is not a member:
+ * Object.setPrototypeOf's prototype is not an own property, so nothing that
+ * enumerates fields (the dynamic views, equality, clone) may see it. */
+export function recordPrototypeIndex(host: ShapeHost, shape: IrRecordShape): number {
+  if (host.prototypeOverrideShapes?.has(shape.id) !== true) return -1;
+  return host.nullableUnions.fieldBase(shape.id) + shape.fields.length + (shape.indexValue ? 1 : 0);
+}
+
 /** The integer type a release or retain loads and stores the count as:
  * the rc word, or its low half (an i32 at offset 0) for class instances that
  * keep their class number in the high half (classes.ts LlClassMeta.idInRc). */
@@ -1609,7 +1787,7 @@ export function retainBody(
   const S = count;
   if (immortal) return immortalRcBody(host, fnName, "ptr", comment, nullSentinel);
   return [
-    `define internal ptr @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${comment}` : ""}`,
+    `define internal ptr @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${llvmCommentText(comment)}` : ""}`,
     `entry:`,
     `  %isnull = icmp eq ptr %o, null`,
     `  br i1 %isnull, label %done, label %check`,
@@ -1642,7 +1820,7 @@ function immortalRcBody(
   const regions: RegionHooks | null = host.regions ?? null;
   if (regions !== null) return regions.rcBody(fnName, ret, comment, nullSentinel);
   return [
-    `define internal ${ret} @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${comment} (immortal)` : ""}`,
+    `define internal ${ret} @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${llvmCommentText(comment)} (immortal)` : ""}`,
     `entry:`,
     ret === "ptr" ? `  ret ptr %o` : `  ret void`,
     `}`,
@@ -1706,9 +1884,9 @@ export function directChildReleaseLines(
     `  %${tag}.last = icmp eq ${C} %${tag}.rc, 1`,
     `  br i1 %${tag}.last, label %${tag}.dead, label %${tag}.shared`,
     `${tag}.shared:`,
-    `  call void ${target.release}(ptr ${value}) ; ${comment}`,
+    `  call void ${target.release}(ptr ${value}) ; ${llvmCommentText(comment)}`,
     `  br label %${tag}.next`,
-    `${tag}.dead: ; ${comment}: the last reference`,
+    `${tag}.dead: ; ${llvmCommentText(comment)}: the last reference`,
     `  store ${C} 0, ptr ${value}`,
   ];
   if (target.traced) {
@@ -2326,7 +2504,7 @@ export function releaseBody(
       frozen,
       nullSentinel,
     ),
-    `define internal void @${fnName}_slow(ptr %o) noinline ${FN_ATTRS} {${comment ? ` ; ${comment}` : ""}`,
+    `define internal void @${fnName}_slow(ptr %o) noinline ${FN_ATTRS} {${comment ? ` ; ${llvmCommentText(comment)}` : ""}`,
     `entry:`,
     `  %isnull = icmp eq ptr %o, null`,
     `  br i1 %isnull, label %done, label %check`,
@@ -2379,7 +2557,7 @@ export function releaseFastPath(
   // `slow`.
   const notFrozen = ~recordFrozenBit(S);
   return [
-    `define internal void @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${comment} (fast path)` : ""}`,
+    `define internal void @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${llvmCommentText(comment)} (fast path)` : ""}`,
     `entry:`,
     `  %isnull = icmp eq ptr %o, null`,
     `  br i1 %isnull, label %done, label %check`,
@@ -2429,7 +2607,7 @@ export function traceFieldVisitLines(
     `  %z${i} = icmp eq ptr %v${i}, null`,
     `  br i1 %z${i}, label %tv${i}.next, label %tv${i}.visit`,
     `tv${i}.visit:`,
-    `  call void %visit(ptr %v${i}, ptr %ctx) ; ${comment}`,
+    `  call void %visit(ptr %v${i}, ptr %ctx) ; ${llvmCommentText(comment)}`,
     `  br label %tv${i}.next`,
     `tv${i}.next:`,
   ];
@@ -2518,11 +2696,13 @@ export function emitRecordShapes(
       llFieldType(f.type, host.inlineUnions.record(f.type)),
     );
     if (shape.indexValue) fieldTys.push("ptr"); // the overflow ScrMap *
+    // The hidden prototype slot (recordPrototypeIndex), after every field.
+    if (recordPrototypeIndex(host, shape) >= 0) fieldTys.push("ptr");
     // A tagged shape (an arm of a shape union) carries its shape number.
     if (host.nullableUnions.shapeNumber(shape.id) !== 0) fieldTys.unshift("i32");
     typeDefs.push(
       `%${struct} = type { ${host.sizeType}${fieldTys.length ? ", " + fieldTys.join(", ") : ""} } ` +
-        `; record ${shape.id} { ${shape.fields.map((f) => llvmCommentText(f.name)).join("; ")}${shape.indexValue ? "; [key: string]" : ""} }`,
+        `; record ${llvmCommentText(shape.id)} { ${llvmCommentText(shape.fields.map((f) => llvmCommentText(f.name)).join("; "))}${llvmCommentText(shape.indexValue ? "; [key: string]" : "")} }`,
     );
   }
 
@@ -2554,6 +2734,17 @@ export function emitRecordShapes(
     const shapeNumber = host.nullableUnions.shapeNumber(shape.id);
     const members = rcMembers(shape, host.inlineUnions, base);
     const refMembers = members.filter((m) => isRefCounted(m.type));
+    /** The hidden prototype slot's index, or -1. */
+    const proto = recordPrototypeIndex(host, shape);
+    /** Release the prototype the record owns, if it holds one. */
+    const protoRelease = (n: string): string[] =>
+      proto < 0
+        ? []
+        : [
+            `  %${n}f = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${proto}`,
+            `  %${n}v = load ptr, ptr %${n}f`,
+            `  call void ${releaseSym(host, DYN)}(ptr %${n}v) ; [Prototype]`,
+          ];
     const sizeOf = `ptrtoint (ptr getelementptr (%${struct}, ptr null, i32 1) to ${host.sizeType})`;
 
     defs.push(...retainBody(host, mangleRecordRetain(shape.id)), ``);
@@ -2621,12 +2812,21 @@ export function emitRecordShapes(
       freeBody.push(
         ...segmentPrologueLines(),
         ...loads,
+        // The [Prototype] slot is read while the record still owns its block:
+        // emitObjectFree keeps a block of the calling thread's, but frees one
+        // the system or another arena owns, and segmentTeardownLines ends the
+        // function with its `ret`.
+        ...protoRelease("tdp"),
         ...emitObjectFree(host, traced, observers, "%sg.own", sizeOf),
         ...segmentTeardownLines(ownType, (prefix) =>
           refMembers.flatMap((m, i) => release(prefix, m, i)),
         ),
       );
-    else freeBody.push(...emitObjectFree(host, traced, observers, null, sizeOf));
+    else
+      freeBody.push(
+        ...protoRelease("tdp"),
+        ...emitObjectFree(host, traced, observers, null, sizeOf),
+      );
     // A segmented shape whose every reference field holds its own type, with
     // no collector header and no frozen bit in its count, tears down in one
     // loop (iterativeTeardownDefinitions).
@@ -2740,9 +2940,8 @@ export function emitRecordShapes(
       );
       if (dispose !== null)
         defs.push(
-          ...arenaDisposeLines(
-            newSym,
-            refMembers.flatMap((m, i) =>
+          ...arenaDisposeLines(newSym, [
+            ...refMembers.flatMap((m, i) =>
               disposeFieldLines(
                 i,
                 `getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${m.index}`,
@@ -2751,7 +2950,16 @@ export function emitRecordShapes(
                 llvmCommentText(m.name),
               ),
             ),
-          ),
+            ...(proto >= 0
+              ? disposeFieldLines(
+                  proto,
+                  `getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${proto}`,
+                  false,
+                  releaseSym(host, DYN),
+                  "[Prototype]",
+                )
+              : []),
+          ]),
         );
     }
 
@@ -2820,6 +3028,10 @@ export function emitRecordShapes(
         );
         i++;
       }
+      // The hidden prototype slot stays zero (the default Object.prototype):
+      // an object spread copies the source's own enumerable fields, never
+      // its [[Prototype]], so the clone must not inherit a prototype the
+      // source was given.
       clone.push(`  ret ptr %o`, `}`, ``);
       defs.push(...clone);
     }
@@ -2843,6 +3055,11 @@ export function emitRecordShapes(
       tracedMembers.forEach((m, i) => {
         tr.push(...traceFieldVisitLines(struct, m.index, i, llvmCommentText(m.name)));
       });
+      // The prototype slot is an edge of the shape: the weak analysis reads
+      // it here too. For a weak-only shape the collector's descriptor names
+      // no trace, so its gcFree releases the slot (below).
+      if (proto >= 0)
+        tr.push(...traceFieldVisitLines(struct, proto, tracedMembers.length, "[Prototype]"));
       tr.push(`  ret void`, `}`, ``);
       defs.push(...tr);
 
@@ -2857,9 +3074,50 @@ export function emitRecordShapes(
           `  call void ${releaseSym(host, m.type)}(ptr %v${i}) ; ${llvmCommentText(m.name)} (acyclic)`,
         );
       });
+      if (proto >= 0 && weakOnly)
+        gf.push(
+          `  %gfp = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${proto}`,
+          `  %gpv = load ptr, ptr %gfp`,
+          `  call void ${releaseSym(host, DYN)}(ptr %gpv) ; [Prototype] (acyclic)`,
+        );
       gf.push(...emitObjectFree(host, true, observers, null, sizeOf), `  ret void`, `}`, ``);
       defs.push(...gf);
     }
+
+    if (proto >= 0)
+      defs.push(
+        `define internal ptr @${mangleRecordProtoGet(shape.id)}(ptr %o) ${FN_ATTRS} { ; [Prototype] of ${llvmCommentText(shape.id)}`,
+        `entry:`,
+        `  %gf = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${proto}`,
+        `  %gv = load ptr, ptr %gf`,
+        `  %gn = icmp eq ptr %gv, null`,
+        `  br i1 %gn, label %proto.none, label %proto.some`,
+        `proto.some:`,
+        `  %gr = call ptr ${retainSym(host, DYN)}(ptr %gv)`,
+        `  ret ptr %gr`,
+        `proto.none:`,
+        `  ret ptr null`,
+        `}`,
+        ``,
+        `define internal void @${mangleRecordProtoSet(shape.id)}(ptr %o, ptr %prototype) ${FN_ATTRS} { ; [Prototype] of ${llvmCommentText(shape.id)}`,
+        `entry:`,
+        `  %sf = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${proto}`,
+        `  %sv = load ptr, ptr %sf`,
+        `  %sn = icmp eq ptr %prototype, null`,
+        `  br i1 %sn, label %proto.none, label %proto.some`,
+        `proto.some:`,
+        `  %sr = call ptr ${retainSym(host, DYN)}(ptr %prototype)`,
+        `  store ptr %sr, ptr %sf`,
+        `  br label %proto.join`,
+        `proto.none:`,
+        `  store ptr null, ptr %sf`,
+        `  br label %proto.join`,
+        `proto.join:`,
+        `  call void ${releaseSym(host, DYN)}(ptr %sv)`,
+        `  ret void`,
+        `}`,
+        ``,
+      );
   }
   return { typeDefs, defs };
 }

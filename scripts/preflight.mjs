@@ -10,13 +10,13 @@ import { fileURLToPath } from "node:url";
 export const preflightChecks = [
   { run: "pnpm format:check" },
   { run: "pnpm lint" },
-  {
-    run: "[ ! -f scripts/check-relocated-runtime-headers.mjs ] || node scripts/check-relocated-runtime-headers.mjs",
-  },
+  { run: "sh scripts/check-workflows.sh" },
+  { run: "node scripts/check-relocated-runtime-headers.mjs" },
   { run: "pnpm test:ts7 --baselines-only" },
+  { run: "node scripts/registry-claims.mjs --check" },
   { run: "pnpm build" },
   {
-    run: "pnpm test tests/harness/code-quality.test.ts tests/harness/ci-stack-scope.test.ts tests/harness/ci-preflight.test.ts",
+    run: "pnpm test tests/harness/code-quality.test.ts tests/harness/ci-stack-scope.test.ts tests/harness/ci-preflight.test.ts tests/harness/ci-canary-suite.test.ts",
     env: { SCRIPTC_TEST_WORKERS: "1" },
   },
   { run: "pnpm generate:ts7-ast --check" },

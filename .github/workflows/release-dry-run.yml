@@ -6,16 +6,23 @@ name: Release dry run
 # the packages the way the publish job does, checks their versions, packs
 # each one, and packages the standalone compilers the GitHub release
 # attaches. A package that no longer builds or packs on one platform then
-# fails here, nightly or on the pull request that caused it, and not in the
-# release run.
+# fails here, on the newest green main commit (the post-merge lanes,
+# postmerge.yml, call this workflow) or on the pull request that caused it,
+# and not in the release run.
 #
 # The native CLIs build with the committed profile and layout (release.yml's
 # cli-profile job collects a fresh one for about two hours; the dry run does
 # not need it), which is what a release falls back to when that job fails.
 
 on:
-  schedule:
-    - cron: "41 5 * * *"
+  # The post-merge lanes call it with the commit to rehearse; every checkout
+  # reads ref, so the run builds that commit and not the caller's.
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to rehearse. Empty rehearses the caller's commit.
+        type: string
+        default: ""
   workflow_dispatch:
   pull_request:
     # A release-prep pull request bumps packages/cli/package.json; the other
@@ -34,15 +41,19 @@ on:
       - "packages/cli-*/package.json"
       - "packages/cli-*/scripts/**"
       - "native/**"
+      - "scripts/build-native-cli.mts"
       - "scripts/sync-versions.mjs"
       - "scripts/verify-native-cli.mjs"
       - "scripts/package-native-cli.mjs"
       - "scripts/verify-llvm-package.mjs"
       - "scripts/verify-llvm-package-mode.mjs"
+      - "scripts/verify-native-cli-package-mode.mjs"
       - "scripts/smoke-native-install.mjs"
 
 concurrency:
-  group: release-dry-run-${{ github.event.pull_request.number || github.ref }}
+  # A post-merge call runs in a group of its own run, so a manual dry run on
+  # main does not cancel it.
+  group: release-dry-run-${{ inputs.ref && format('postmerge-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -52,10 +63,14 @@ jobs:
   build:
     name: Build
     uses: ./.github/workflows/release-build.yml
+    with:
+      ref: ${{ inputs.ref }}
 
   libnode:
     name: libnode
     uses: ./.github/workflows/libnode-packs.yml
+    with:
+      ref: ${{ inputs.ref }}
 
   # The publish job's preparation, up to the upload: the same assembly,
   # build and version check, then a pack of every package it publishes.
@@ -66,6 +81,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: native-*
@@ -103,7 +120,7 @@ jobs:
             cp -R "libnode-artifacts/libnode-$platform/." "packages/libnode-$platform/"
           done
           find packages -type f \( -path '*/bin/scriptc-llvm-codegen' -o -path '*/bin/scriptc-comptime' \) -exec chmod 755 {} +
-          find packages -type f \( -path '*/dist/bin/scriptc' -o -path '*/dist/lib/typescript/lib/tsc' \) -exec chmod 755 {} +
+          find packages -type f \( -path '*/dist/bin/scriptc' -o -path '*/dist/lib/typescript/lib/tsc' -o -path '*/dist/lib/tsc-ts/lib/tsc-ts' \) -exec chmod 755 {} +
           pnpm -r build
       - name: Check version sync
         run: |
@@ -120,7 +137,8 @@ jobs:
           done
       # Every package the publish job uploads, packed the way it packs them
       # (pnpm pack runs each package's prepack verification), and the LLVM
-      # helpers' file modes checked as it checks them before upload.
+      # helpers' and platform CLIs' file modes checked as it checks them
+      # before upload.
       - name: Pack every package
         run: |
           mkdir -p "$RUNNER_TEMP/packed"
@@ -152,6 +170,9 @@ jobs:
             case "$pkg" in
               packages/llvm-darwin-*|packages/llvm-linux-*)
                 node scripts/verify-llvm-package-mode.mjs "$tarball" "$name" || { echo "::error::$name failed its file mode check"; failed=1; }
+                ;;
+              packages/cli-*)
+                node scripts/verify-native-cli-package-mode.mjs "$tarball" "$name" || { echo "::error::$name failed its file mode check"; failed=1; }
                 ;;
             esac
             echo "$name: $(basename "$tarball")"

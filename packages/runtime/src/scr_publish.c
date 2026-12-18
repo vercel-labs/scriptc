@@ -107,6 +107,7 @@ static void *scr_pub_grow(void *p, size_t *cap, size_t size, void *inline_buf) {
 }
 
 void scr_pub_str_fn(void *v, ScrPub *ctx);
+void scr_pub_dyn_fn(void *v, ScrPub *ctx);
 
 void scr_pub_push(ScrPub *ctx, void *v, ScrPubFn fn) {
   if (!v || SCR_RC_PUBLISHED(v) || ctx->refusal) return;
@@ -207,17 +208,43 @@ static __attribute__((noinline)) void scr_pub_cref_elems(ScrArr *a, ScrPub *ctx,
   size_t dense = a->len < a->cap ? a->len : a->cap;
   const uint32_t *refs = (const uint32_t *)a->data;
   const uint8_t *states = scr_arr_has_states(a) ? scr_arr_states_end_w(a, sizeof(uint32_t)) : NULL;
-  for (size_t i = 0; i < dense; i++)
-    if (!states || *scr_arr_state_in(states, i)) scr_pub_slot(ctx, scr_cref_decode(refs[i]), fn);
+  /* Only present values are shared: holes and present undefined carry no
+   * element. A foreign payload is a dynamic value and is published as one. */
+  for (size_t i = 0; i < dense; i++) {
+    if (!states) {
+      scr_pub_slot(ctx, scr_cref_decode(refs[i]), fn);
+      continue;
+    }
+    uint8_t state = *scr_arr_state_in(states, i);
+    if (state == SCR_ARR_VALUE) scr_pub_slot(ctx, scr_cref_decode(refs[i]), fn);
+    else if (state == SCR_ARR_FOREIGN)
+      scr_pub_slot(ctx, scr_arr_foreign_token_value(a, refs[i]), scr_pub_dyn_fn);
+  }
   if (scr_arr_ext_of(a))
-    for (size_t i = 0; i < scr_arr_ext_of(a)->sparse_len; i++)
-      if (scr_arr_ext_of(a)->sparse[i].state) scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, fn);
+    for (size_t i = 0; i < scr_arr_ext_of(a)->sparse_len; i++) {
+      uint8_t state = scr_arr_ext_of(a)->sparse[i].state;
+      if (state == SCR_ARR_VALUE) scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, fn);
+      else if (state == SCR_ARR_FOREIGN)
+        scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, scr_pub_dyn_fn);
+    }
 }
 
 void scr_pub_arr(void *v, ScrPub *ctx, ScrPubFn elem) {
   ScrArr *a = v;
-  if (scr_arr_ext_of(a) && (scr_arr_ext_of(a)->props || scr_arr_ext_of(a)->metadata)) {
+  /* A stored prototype is mutable, refcounted state of this thread: a
+   * published array is shared across workers by pointer, so it is refused
+   * like the array's other out-of-line state. */
+  if (scr_arr_ext_of(a) &&
+      (scr_arr_ext_of(a)->props || scr_arr_ext_of(a)->metadata ||
+       scr_arr_ext_of(a)->prototype)) {
     scr_pub_refuse(ctx, "Cannot publish an array with non-index properties");
+    return;
+  }
+  /* An instance of a program class that extends Array keeps the class's own
+   * fields after the array header, and its class descriptor owns them; the
+   * shared array would expose and outlive that state. */
+  if (scr_arr_ext_of(a) && scr_arr_ext_of(a)->cls) {
+    scr_pub_refuse(ctx, "Cannot publish an Array subclass instance");
     return;
   }
   if (!scr_pub_mark(ctx, a, a->cyc != 0, SCR_PUB_KIND_ARRAY)) return;
@@ -230,11 +257,23 @@ void scr_pub_arr(void *v, ScrPub *ctx, ScrPubFn elem) {
   /* String and reference elements have 8-byte slots. */
   size_t dense = a->len < a->cap ? a->len : a->cap;
   const uint8_t *states = scr_arr_scan_states(a);
-  for (size_t i = 0; i < dense; i++)
-    if (!states || *scr_arr_state_in(states, i)) scr_pub_slot(ctx, a->data[i], fn);
+  for (size_t i = 0; i < dense; i++) {
+    if (!states) {
+      scr_pub_slot(ctx, a->data[i], fn);
+      continue;
+    }
+    uint8_t state = *scr_arr_state_in(states, i);
+    if (state == SCR_ARR_VALUE) scr_pub_slot(ctx, a->data[i], fn);
+    else if (state == SCR_ARR_FOREIGN)
+      scr_pub_slot(ctx, a->data[i], scr_pub_dyn_fn);
+  }
   if (scr_arr_ext_of(a))
-    for (size_t i = 0; i < scr_arr_ext_of(a)->sparse_len; i++)
-      if (scr_arr_ext_of(a)->sparse[i].state) scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, fn);
+    for (size_t i = 0; i < scr_arr_ext_of(a)->sparse_len; i++) {
+      uint8_t state = scr_arr_ext_of(a)->sparse[i].state;
+      if (state == SCR_ARR_VALUE) scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, fn);
+      else if (state == SCR_ARR_FOREIGN)
+        scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, scr_pub_dyn_fn);
+    }
 }
 
 /* publish() of a scalar Node.js refuses (a Date): nothing to walk. */
@@ -539,6 +578,18 @@ int scr_throw_published_array(int op, const ScrArr *a, double index, double n) {
 
 int scr_throw_published_array_range(int op, const ScrArr *a, double x, double y, double z) {
   return scr_array_frozen_guard(op, a, a->len, x, y, z);
+}
+
+/* A sloppy-mode element write (op 0) or delete (op 5) on an array that was
+ * FROZEN is ignored: Node's [[Set]]/[[Delete]] answer false there and the
+ * caller's escape is the sloppy one. Every other operation — a mutating
+ * method, or an array that is only published — keeps throwing. */
+int scr_throw_published_array_sloppy(int op, const ScrArr *a, double index, double n) {
+  /* An element write (0), a delete (5) and a length store (3) on a FROZEN
+   * array answer false from Node's [[Set]]/[[Delete]]/length setter in
+   * sloppy code, so they are ignored; everything else keeps throwing. */
+  if ((op == 0 || op == 3 || op == 5) && scr_arr_frozen(a)) return SCR_FROZEN_NOOP;
+  return scr_array_frozen_guard(op, a, a->len, index, n, 0);
 }
 
 void scr_throw_published_collection(bool set) {

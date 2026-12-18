@@ -1,0 +1,9 @@
+{
+ "order": [
+  "<repo>/tests/corpus/esm-declared-nested-enum/runtime.d.mts",
+  "<repo>/tests/corpus/esm-declared-nested-enum/globals.d.mts",
+  "<repo>/tests/corpus/esm-declared-nested-enum/listed.d.mts",
+  "<repo>/tests/corpus/esm-declared-nested-enum/main.ts"
+ ],
+ "diags": []
+}

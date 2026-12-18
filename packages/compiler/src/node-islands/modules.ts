@@ -30,7 +30,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import {
   isVirtualSource,
   trackedAccessibleEntries,
@@ -165,6 +165,26 @@ function importTargets(value: unknown): string[] {
   if (value !== null && typeof value === "object")
     return Object.values(value).flatMap(importTargets);
   return [];
+}
+
+/** The path a root-first walk of `path` reaches through `api`, keeping the
+ * path's own root: a drive path stays on its volume ("C:\\Users\\a"), a network
+ * path keeps its share, and neither becomes the rooted "\\C:" spelling a walk
+ * from `api.sep` would build. */
+export function walkedPath(
+  path: string,
+  api: { resolve: typeof resolve; parse: typeof parse; join: typeof join; sep: string },
+  visit?: (lexical: string) => string,
+): string {
+  const resolved = api.resolve(path);
+  const root = api.parse(resolved).root;
+  let real: string = root;
+  for (const part of resolved.slice(root.length).split(api.sep)) {
+    if (part === "") continue;
+    const lexical = api.join(real, part);
+    real = visit === undefined ? lexical : visit(lexical);
+  }
+  return real;
 }
 
 function portable(path: string): string {
@@ -352,15 +372,14 @@ export class NodeIslandModuleCollector {
    * that is a symbolic link (a linked directory on the way, or the file
    * itself), so that the path resolves inside the tree as it does here. */
   private placed(path: string): string {
-    let real: string = sep;
-    for (const part of resolve(path).split(sep)) {
-      if (part === "") continue;
-      const lexical = join(real, part);
+    // walkedPath keeps the path's own root, so a drive path stays on its
+    // volume ("C:\Users\…") and never becomes the rooted "\C:\Users\…"
+    // spelling, which is a different path (and unreadable).
+    return walkedPath(path, { resolve, parse, join, sep }, (lexical) => {
       const target = trackedRealpath(lexical) ?? lexical;
       if (target !== lexical) this.links.set(lexical, target);
-      real = target;
-    }
-    return real;
+      return target;
+    });
   }
 
   /** The real path of the file an absolute or relative `specifier` names

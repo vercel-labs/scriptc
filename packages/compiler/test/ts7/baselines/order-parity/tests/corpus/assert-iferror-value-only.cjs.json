@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/assert-iferror-value-only.cjs"
+ ],
+ "diags": []
+}

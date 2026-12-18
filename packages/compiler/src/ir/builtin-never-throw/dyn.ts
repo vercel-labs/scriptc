@@ -2,6 +2,8 @@ import type { IrLibFn } from "../builtin-signatures.js";
 
 /** The builtins in the dyn module decided never to throw. */
 export const dynNeverThrow: readonly IrLibFn[] = [
+  // scr_dyn_truthy compares the value's kind; no program code runs.
+  "dyn.truthy",
   "dyn.moduleClassValue",
   // scr_dyn_native_search_params_is compares the value's kind and handle tag.
   "dyn.nativeSearchParamsIs",
@@ -26,4 +28,13 @@ export const dynNeverThrow: readonly IrLibFn[] = [
   // A count and a table lookup by the wrapped instance's address.
   "dyn.prototypesReplaced",
   "dyn.prototypeReplaced",
+  // The guard inspects data descriptors without calling getters; resume
+  // allocates a native iterator but does not read any methods, and done
+  // reads a thread-local flag.
+  "dyn.arrayIterFast",
+  "dyn.arrayIterResume",
+  "dyn.arrayIterDone",
+  // scr_value_fs_path_value catches the conversion's error and returns it
+  // as a value; the call answers a string or that error.
+  "dyn.validateFsPathValue",
 ];

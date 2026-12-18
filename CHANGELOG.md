@@ -4,7 +4,236 @@ All notable changes to scriptc will be documented in this file.
 
 ## Unreleased
 
+- **Array destructuring:** a default that pushes to the source array no longer surfaces at a later position. Array destructuring walks the array iterator, which answers `undefined` for every later position once a step finds the index past the end, so `const [a = (xs.push("a"), "a"), b] = xs` binds `undefined` for `b` as Node.js does. A pattern whose earlier element cannot run program code keeps its plain reads.
+- **TypeScript parity:**
+  - An enum declared in the `.d.mts`, `.d.ts` or `.d.cts` beside the JavaScript module that implements it is typed from its declaration and read from that module at run time: `proto.History.Kind.FULL` through an exported `declare namespace` answers the value the module exports instead of compiling to `ReferenceError: Kind is not defined`, and the enum object reads as a value (`Object.values`, a parameter, a binding), as it does under Node. The enum must be declared in that companion itself and reachable through a binding the module exports as a value, whether the declaration carries `export` or the name reaches an export list (`export { listed }`); a namespace the module names `global` is an ordinary export, while a `declare global` augmentation is not part of the module's exports, and a companion that only re-exports the declaration from a types-only file does not route the read.
+- **Diagnostics:**
+  - A `null` or `undefined` placeholder asserted through `unknown` or `any` to a class, record or array type (`model: null as unknown as Model`) is refused at build time with `SC2018`, which names the cast, instead of building a program that throws `TypeError: null is not representable in a 'Model' slot` where it stores the value. A slot that holds the unit, such as a `Model | null` parameter or a value nothing stores, keeps the placeholder as Node does.
+
+- **Compiler:**
+  - A JavaScript constructor that returns early from inside an `if`, a `try`, a loop or a `switch` creates only the fields it reached. The fields assigned after that return are no longer treated as created on every instance, so `Object.keys`, `in`, `JSON.stringify` and a field read report what Node reports for the instance that took the early return. A `return` inside a nested function or class returns from that function and leaves the constructor's sequence alone.
+  - A JavaScript object literal that sets `__proto__` defines the data properties it names after it, as PropertyDefinitionEvaluation specifies, instead of assigning them. A setter, a getter, or a non-writable data property on the new prototype no longer intercepts a later field of that literal, and each field lands as an own property that is writable, enumerable, and configurable.
+  - A computed module load — a `new Worker(...)` entry or an `import()` specifier — is bounded through the value a private, zero-parameter method returns (`new Worker(this.#entry())`, `import(pool.#entry())`) when every reference to the method in its declaring class is a direct call and every path through the method returns a bounded value. A method marked with the `private` modifier can still be replaced through a bracket access, so its returns bound a `new Worker(...)` entry with the named-error arm kept for any other value, and an `import()` of it keeps the refusal. A public or protected method, a method with parameters, a method value that escapes its class, and an unbounded return keep the refusal. Bounding a computed load reuses the answer for each binding, function and method it reads, so a chain of bindings that each read the one before more than once no longer takes exponential compile time, and a site that needs too many steps to bound keeps the refusal.
+
 <!-- release:start -->
+
+## 0.5.2
+
+### Fixes
+
+- **compiler:** closures that capture an `http.IncomingMessage` or `http.ServerResponse` no longer fail to link in a large program.
+
+<!-- release:end -->
+
+## 0.5.1
+
+### Features
+
+- WebAssembly SIMD instructions are translated, and every SIMD memory access is bounds-checked.
+- Other languages can target scriptc through an experimental IR input in `@scriptc/experimental`.
+- **crypto:** DSA keys can be generated, imported, and used to sign and verify.
+- **Intl:** every locale's data ships on macOS.
+- **Intl:** the macOS x64 runtime pack ships ICU.
+- **Node islands:** a Windows x64 build uses the libnode pack.
+
+### Node.js and TypeScript parity
+
+- **crypto:** `X509Certificate.toString()` and `toJSON()` return PEM text.
+- **crypto:** `X509Certificate` values cross untyped and checked-dynamic values.
+- **crypto:** `crypto.subtle` reads as a value, and a call on a non-alias receiver evaluates that receiver before the native call.
+- **fetch:** `NO_PROXY` matching follows the installed undici version.
+- **http:** `Response` body reads settle in Node's order.
+- **http:** `ServerResponse.shouldKeepAlive` matches Node.
+- **http:** a framing header that is an empty array frames the body like Node.
+- **http2:** session limits are applied in `performServerHandshake`.
+- **http2:** a compatibility request supports `destroy()`.
+- **http2:** configured settings are applied in a socket handshake, and a header-block failure ends with `COMPRESSION_ERROR`.
+- **http2:** stream diagnostics channels are published.
+- **http2:** a session keeps its timeout through a graceful close, a server releases only its own sessions at peer EOF, and two timers that share a deadline emit the timeout once.
+- **https:** an Agent's TLS options are passed to connections, and agent sockets are named like Node's.
+- **websocket:** the socket error callback is owned after the upgrade.
+- **tls:** object `pfx` entries convert with `toString` like Node.
+- **net:** `net.connect(path)` works from JavaScript.
+- **net:** `net.createServer` reads options from an array options bag.
+- **streams:** `_final` is called on constructor-function Transforms.
+- **streams:** a throwing hook's error completes the stream like Node.
+- **streams:** a `TransformStream` body read settles before the writer's close.
+- **streams:** a destroyed stream's iterator reports premature close.
+- **streams:** stream and dgram errors carry their own name.
+- **streams:** async dispose on a stream reports `AbortError`.
+- **process:** stdin chunks are delivered as Buffers, and stdin listeners are removed and signals are typed like Node.
+- **process:** an unhandled rejection reports like Node.
+- **process:** a strict write to an undeclared name throws `ReferenceError`.
+- **module:** a project JavaScript module's exports are read the way Node reads them, including an undefined missing namespace member and a namespace re-export.
+- **module:** the JSON import attribute is required like Node.
+- **objects:** Error classes have Node's prototype chain.
+- **objects:** an interface-typed value reports its `Symbol.toStringTag`.
+- **objects:** `structuredClone` shares a `SharedArrayBuffer`'s memory, including growable and resizable buffers.
+- **Intl:** `Intl` members read from JavaScript, `NumberFormat.resolvedOptions` answers, and formatting and range gaps are filled.
+- **Atomics:** `Atomics.isLockFree` works.
+- **functions:** `bind`, `call`, and `apply` work on dynamic function values, and the `Function` interface works on them.
+- **islands:** tuples of copied values cross the island boundary.
+- **islands:** a program class can be constructed from Node island code.
+- **fs:** `fs.watch` listeners are typed and take an abort signal.
+- `undefined` optional options are treated as absent.
+- **TypeScript:** a method call on a union receiver resolves.
+- **TypeScript:** a `useRef` object stays stable when narrowed.
+- **TypeScript:** a method call through an optional chain on a possibly undefined value runs.
+- **TypeScript:** `https.Server` secure context methods are typed.
+- **TypeScript:** a package's declaration file beside its runtime file is used for types.
+- **TypeScript:** class members keyed by `Symbol.for` compile.
+- **TypeScript:** `Symbol` and `Array` members read through computed keys.
+- **TypeScript:** `any[]` rest parameters and spreads are accepted.
+- **TypeScript:** an unchecked JavaScript call to a JSDoc-typed parameter is admitted.
+- **TypeScript:** a JavaScript raw value that receives untyped data widens.
+- **TypeScript:** overlapping records route into a discriminated union by discriminant.
+- **TypeScript:** array mutations lower on an array-or-nullish receiver.
+- **TypeScript:** a `void` call's result is allowed in return and discard positions.
+- **TypeScript:** a checked dictionary read keeps its null arm, and widened array elements keep their elements.
+- **TypeScript:** `AbortSignal`, `fetch`, and cipher values stay static under `--strict`.
+- **TypeScript:** a receiver-free closure adapter and a primitive record key stay static.
+- **TypeScript:** a `NoThrow` function can call a module const arrow declared before any statement that runs code.
+- **diagnostics:** SC6101's diagnostic names the function and construct, and a strict diagnostic names the class crossing.
+
+### Fixes
+
+- **islands:** a throwing signal listener's error reaches `process.emit`.
+- **objects:** an expando that shadows an Array subclass method is stored on the instance.
+- **compiler:** emitting a large program no longer overflows the stack.
+- **compiler:** a call through an exported member is analyzed like the same call written directly.
+- **compiler:** a checked-dynamic object's own-key check sees a property added through its native source.
+- **compiler:** the parameter guard throws `TypeError` for a JavaScript caller.
+- **compiler:** an `undefined` value in an untyped `let` keeps `undefined` in its type, so a `--strict` build no longer throws where Node prints `undefined`.
+- **compiler:** an optional chain on a literal nullish receiver answers `undefined`.
+- **compiler:** a union value that crosses into a narrower union keeps the arm the destination accepts.
+- **runtime:** error constructors are restored on shared error prototypes.
+- **runtime:** a library archive links the runtime units its code uses.
+- **wasm:** a deep WebAssembly recursion trap is caught on Windows.
+- **tls:** a failed entry read in a `pfx` array throws instead of crashing.
+- **agent:** the host stays alive while `Agent.getName` converts its options.
+
+### Performance
+
+- Class ancestry lookups are cached.
+- A UTF-8 read stream frees its decoder state, and a finished `Utf8Stream` unlinks in constant time.
+- A function that only reads module constants declared before it stays in the static tier, and a `TextDecoder` construction stays in the static tier.
+- `Map` collection ingestion folds into one pass, and a static `RegExp` pattern is folded with its named groups traced through helpers.
+- A small closure called from a sibling closure is inlined.
+- An Array subclass method is read without copying the array.
+- Finished HTTP messages and their headers are freed.
+- Island bridge scratch is released after each emitted event.
+- The promise rejection queue is linked only where rejections are tracked, and the value renderer used by `assert.ifError` is linked only by programs that can call it.
+- Startup time and binary size are back to 0.5.0's levels.
+
+### Security
+
+- `repeat()`, `padStart()` and `padEnd()` throw Node's `RangeError` when the result passes the maximum string length, instead of producing a wrong or oversized string.
+- TLS checks a directly trusted intermediate certificate against its issuer's CRL.
+- An HTTP/2 client honors the peer's `maxConcurrentStreams`, and a server never opens a stream past its newest SETTINGS.
+
+## 0.5.0
+
+### Highlights
+
+- **Strict mode:** `--strict` fails the build on every untyped or `any` value and dynamic-tier fallback anywhere, every conversion that copies, every SC61xx performance hint and every Node island, with an explicit per-line `// scriptc-allow <code>` escape.
+- **Node.js parity:** the global `WebSocket` client, `CompressionStream`/`DecompressionStream`, `Intl.ListFormat`, `fs.Utf8Stream` and `fs.openAsBlob()`, the crypto DH and X448 key surfaces with ML-KEM encapsulation, TLS session tickets and certificate revocation lists, async-iterable HTTP and HTTP/2 streams with ALTSVC and ORIGIN frames, `module.stripTypeScriptTypes`, and Node islands on Windows x64.
+- **TypeScript:** legacy class, method, property and parameter decorators lower, generic function values instantiated with the enclosing type parameters compile, and mapped sources compile under `--strict`.
+- **Faster builds:** cold release builds compile faster in the LLVM backend, unchanged compile partitions survive an edit, and a linked executable is reused when every input is a known linkable artifact.
+
+### Breaking
+
+- Reading the result of a `void`-typed call is now a build error (SC1090). This covers a read used as an argument, as a member or element, from a `Map.get()`, from a destructured value, through a callback parameter or alias, through an optional chain, a non-null assertion or an angle-bracket assertion, and a conditional arm. Version 0.4.17 compiled these reads and answered `undefined`; return the value from the callee instead, or drop the read.
+- A truthiness test of a `void`-typed expression that can hold a value, including an awaited `void` call, is now a build error (SC1090). 0.4.17 compiled it.
+- A partial record assertion whose key order the compiler cannot prove is now refused (SC3001, `partialRecordAssertion:layout`): a literal with required properties unwritten when the asserted type is a tuple, has an index signature or accessors, or keeps more than one property order, and a literal whose shared source shape leaves the asserted order unproven. 0.4.17 compiled a literal such as `{ from: 1, to: 2 } as Span` in these shapes; write every required property in the asserted type's order, or collect the properties in a `Partial<T>` or `Record<string, T>` value and assert it once complete.
+- Conditional object spreads beyond `...(c ? { field: v } : {})`, `...(c ? record : {})` and one `...(c ? { a } : { b })` after properties without effects are refused (SC1090). Spell other shapes as optional fields.
+- A variadic function value stored under a narrower function type is refused (SC1090) when a caller may pass more arguments than the type names, because the stored function would not receive them.
+- Destructuring a method from a process stream (`write`, `writable`) is refused (SC1031); the stream's data members answer and methods are called through the stream.
+- `instanceof` a built-in class that has no run-time class test yet, such as `Iterator` or `MessagePort`, is refused (SC1090); test the members the value has instead.
+- `Object.getPrototypeOf()` on a value whose prototype has no representation (a generator object among them) is now a named refusal (SC1090) instead of a plain object whose chain would disagree with Node.
+- Boxing a synchronous generator into a checked-dynamic value is refused (SC1090).
+- Class decorators on a factory-base class that declares statics, and parameter decorators on function-local classes, are refused.
+- A NUL in an HTTP header name built from a dynamic record is refused.
+- `X509Certificate` values in `unknown` or `any` slots, `for...in` over them, object spread over them and `Object.getOwnPropertyDescriptor()` on them have no lowering (SC1090). Their own-key walks answer Node's empty result: `Object.keys()`, `Object.getOwnPropertyNames()` and `Object.entries()` are empty, and `hasOwnProperty()` and `Object.hasOwn()` answer false.
+- An own-property check on the global object through a checked-dynamic value raises the named refusal `Own-property checks on this checked-dynamic kind are not supported yet` (SC1090) instead of silently answering `false`.
+- Behaviour that changes output: `padStart()` and `padEnd()` past Node's maximum string length, and a `repeat()` result past it, now throw Node's `RangeError` instead of producing a wrong result; `process.send` serializes records like `JSON.stringify`; `structuredClone` keeps object aliases and shared `ArrayBuffer`s.
+
+### Added
+
+- **Node.js:** the global `WebSocket` client, `CompressionStream` and `DecompressionStream`, `AbortSignal.any`, a natively compiled `FinalizationRegistry`, `process.config`, `Object.getPrototypeOf()` over every runtime value, `Intl.ListFormat`, and an `Intl` locale decided at run time.
+- **crypto:** `crypto.diffieHellman` with DH keys and KeyObjects, key generation on the Koblitz and brainpool curves, explicit EC curve parameters, raw X448 keys (Ed448 is refused clearly), WebCrypto ML-KEM encapsulation, `crypto.parsePKCS12`, and `X509Certificate` reflection and construction.
+- **tls:** session resumption with tickets and `setSession()`, `getEphemeralKeyInfo()`, `setMaxSendFragment()`, certificate revocation list checks in `tls.connect`, and `getTicketKeys()`/`setTicketKeys()`.
+- **http and http2:** `IncomingMessage` and HTTP/2 streams are async-iterable, `writeInformation()` takes its callback form, `ClientRequest.setHeaders()` takes a `Headers` object or a `Map`, request header and trailer objects take array values, ALTSVC and ORIGIN frames are sent and received, `performServerHandshake()`, `goaway`/`setTimeout`/`ref`/`unref` on sessions, stream timeouts, priority and `ready`, `session.setLocalWindowSize()`, and a server closes its sessions with GOAWAY on `server.close()`.
+- **streams:** async iteration and disposal across the stream classes, plain function stages in `pipeline()` and `stream.compose()`, `Readable.from()` over iterables, generators and a signal, `Duplex.from()` over a lone web `WritableStream`, and `stream/consumers` handling that matches Node.
+- **fs:** `fs.Utf8Stream`, `fs.openAsBlob()`, `stat`/`lstat` options on the promise API, `FileHandle.stat` with `bigint`, and a file-backed `Blob` read through its creation descriptor.
+- **worker_threads:** a worker's heap statistics through `worker.performance`, Node's `postMessage` results and transfer-list validation, clone-error messages, the `messageerror` surface, Worker and MessagePort event keys, and listener counting and removal on MessagePorts.
+- **node:module:** `module.stripTypeScriptTypes` in strip mode, `SourceMap` and source-map support in a compiled program, `require.extensions`, `require.cache` and `module.exports` kept in step, `createRequire` filename validation, named imports and re-exports from JSON modules, and a literal `import("pkg")` joined to the compiled module graph.
+- **TypeScript:** legacy class, method, property and parameter decorators lower, including on generic and factory-base classes; generic function values instantiated with the enclosing type parameters; mapped sources under `--strict`; classes extending namespace members; symbol-keyed class fields; `??` chains whose last operand the checker calls unreachable; optional chains narrowed above their result; a tuple's `length` through an optional chain; indexed-access member calls; `typeof` folded for a known type; unions with checked-dynamic members in spreads and destructuring; `Map` value types seeded from constructor entries; and `Array.from({ length })` without a mapper.
+- **Diagnostics:** SC8002 when islands are off and a package cannot compile, a cast named in a failed unknown-cast check, a warning on impossible layout casts, and no suggested rewrite that would change output.
+- **Windows:** Node islands on Windows x64, with island cache ownership and DACLs verified before reuse.
+
+### Changed
+
+- Faster release builds: large dynamic-dispatch helpers compile with a lighter pipeline.
+- **Faster builds:** cold release builds compile faster in the LLVM backend, unchanged compile partitions survive an edit, a linked executable is reused when every input is a known linkable artifact, a large module's function text stays off the V8 heap, and codegen memory accounting counts reclaimable page cache as available on Linux.
+- **Release and CI:** the release reuses the canary build in merge-queue runs that do not change build inputs, requires a green CI run on the release commit, and guards the native compiler profile against drift; canary merges run the plain corpus shards, and the sanitized tier is sharded across lanes.
+
+### Fixed
+
+- A WebCrypto namespace alias initializer no longer drops its call, arguments or exceptions.
+- **fetch:** a buffered body's read now settles its job after its chunks, matching Node's order.
+- **http:** a destroyed request reports its own `'close'` before the response's, `getHeader()` returns the value as set, pipelined responses finish when their bytes are written, writes to `IncomingMessage` members land like Node, header values survive reentrant coercion, a header array with holes writes like Node, `off`/`removeListener`/`unpipe` work on messages, and a `createConnection` dial for an Agent the program did not create is refused.
+- **http2:** session state around connect, settings and timeouts matches Node, CONNECT `req.url` and untyped `dropRequest` listeners match Node, a second `sendTrailers` answers like Node, and pseudo- and connection-specific headers are validated.
+- **streams:** a destroy error reaches a stored iterator's `catch`, the readable watermark grows from at least 1, `readable.read()` validates its size, readers, encodings and pipe destinations stay alive through reentrant calls, `once()` wrappers come back from `rawListeners()`, and a checked-dynamic stream runs its `Symbol.asyncDispose`.
+- **net and dgram:** the event loop no longer spins when a corked write meets a drained peer, `socket.write()` and `socket.end()` take an encoding, `net.connect` takes Node's options, an idle socket connects to a Unix path, `createServer` reads array-backed options, and dgram socket and bind options match Node.
+- **crypto and tls:** OpenSSL ASN.1 error codes are reported for malformed DER private keys, an ECDSA hash error matches Node, a JWK import's usages are checked before its contents, SubtleCrypto methods read as values answer, the hash context is released, invalid `secureProtocol` values raise Node's errors, and a certificate's materialized identifiers are released on a bad SAN.
+- **worker_threads, cluster and process:** cluster settings are read through getters before the credential check, a failed worker launch stays alive until it finishes initializing, IPC close and child exit follow Node's order, `process.send` serializes records like `JSON.stringify`, and IPC message and disconnect listeners can be removed.
+- **events, timers and promises:** `errorMonitor` runs before the unhandled-error decision, the `rejectionHandled` queue survives a recovered throw, the timer sequence no longer wraps at 2^32, `Promise.all` takes a Set, `race` takes plain entries, a dynamic `allSettled` input routes to the checked combinator, and JavaScript thenable awaits match Node.
+- **objects, records and arrays:** per-instance key order is kept across shared literal shapes, conditional keys, re-added optional keys and dynamic-data records, `structuredClone` preserves object aliases and shared ArrayBuffers, `Object.assign` skips an optional source record, writes to a frozen array are ignored in sloppy code, cycles held through an `Error` payload are collected, and `Error.prepareStackTrace` reads and writes behave like Node.
+- **strings, numbers and JSON:** `Symbol.toPrimitive` is invoked with the string hint during `ToString`, `JSON.stringify` returns `undefined` for a maybe-undefined value and writes through a getter's `this`, `toFixed` takes untyped digits, and TextEncoder and TextDecoder match Node's encoding rules.
+- **fs and Blob:** Blob reads are iterative, validate before allocating and open with `O_CLOEXEC`, a file-backed Blob reads through its creation descriptor, macOS directory-watch writes are reported, `fs.watchFile` keeps Node's registration baseline, and FileHandle web streams close and keep `toWeb` writes and sized reads safe.
+- **memory safety:** a segmented record's prototype is released before its block is freed, a region held only by an array's metadata is collected, stackless coroutine frames allocate on the inline small-block fast path, and an allocation grow that cannot map its new run copies instead of trapping.
+- **security:** registry tokens, the regex scan cache and histogram buckets are hardened, the WebSocket subprotocol duplicate check is bounded, header names from dynamic records refuse NUL, TLS checks certificate revocation lists, an island tree another process may be loading from is never deleted, island directories are created owned by the user, and Windows island cache ownership and DACLs are verified before reuse.
+
+## 0.4.17
+
+### Highlights
+
+- **Node.js parity:**
+  - **http and http2:** HTTP/2 streams send trailers through `sendTrailers` and the `'trailers'` and `'wantTrailers'` paths, send informational responses through `additionalHeaders`, `writeContinue`, `writeEarlyHints` and `writeInformation`, answer the client's `'headers'` and `'continue'` events, and keep `sentHeaders`, `sentInfoHeaders`, `sentTrailers` and `state` readable for the stream's lifetime; `respondWithFile` and `respondWithFD` send files with `statCheck`, `onError`, range and blocked-response handling, and the compatibility request and stream state follows Node's `endAfterHeaders`, `authority` and `statusMessage` behavior. Sessions answer `session.encrypted` and `session.alpnProtocol`, responses take `sendDate`, servers dispose through `[Symbol.asyncDispose]()`, session failures report Node's `ERR_HTTP2_ERROR`, and `Expect: 100-continue` requests route through `checkContinue`. `writeHead(status, headers)` sends its headers without adding them to `getHeaders`, `getHeader`, or `getHeaderNames`, a CONNECT or upgrade response takes its socket out of the agent before the listener runs, a request waiting for a free slot emits `'socket'` when the agent assigns it one, and a pooled socket whose peer closed is not reused. `server.on('connect')` and `server.on('upgrade')` listeners written in plain JavaScript compile with Node's request, socket and head arguments, and `http.setGlobalProxyFromEnv` proxies plain HTTP requests with Node's `NO_PROXY` routing, credentials, variable precedence and `NODE_USE_ENV_PROXY` switch, including CONNECT tunnels for HTTPS targets.
+  - **stream:** `stream.compose` and `stream.pipeline` take a `TransformStream` or any readable/writable pair as a stage, `stream/consumers` reads web streams and constructor-function streams, `Readable.from` takes its `encoding` option, `Readable.toWeb` and `Duplex.toWeb` take `type: 'bytes'` and `readableType` so a BYOB reader reads into its own view and a chunk larger than that view keeps its remainder for the next read, `Writable.toWeb` accepts any writable-like object with Node's cancellation and premature-close behavior, and queued reads on a byte stream are served one pull at a time instead of recursing on the same stack.
+  - **tls:** `tlsSocket.getTLSTicket()` answers the ticket the client received, a `TLSSocket` emits `'keylog'` and `'session'` events, `tls.createServer` and `https.createServer` refuse `ALPNCallback` together with `ALPNProtocols` with `ERR_TLS_ALPN_CALLBACK_WITH_PROTOCOLS`, and a `TLSSocket` refuses a `secureContext` that is not a context with `ERR_TLS_INVALID_CONTEXT`.
+  - **crypto:** `crypto.subtle.wrapKey` and `unwrapKey` take asymmetric keys, including RSA-OAEP wrapping and unwrapping, `crypto.setFips(true)` succeeds with `getFips()` answering 1 and later fetches failing with `ERR_OSSL_EVP_UNSUPPORTED`, and the remaining unsupported key types and WebCrypto algorithms refuse with documented errors.
+  - **child_process and cluster:** `spawnSync(...).pid` answers the child's process id, or 0 when the spawn failed, `child.stdio` is Node's per-child array holding the same stream objects as `child.stdin`, `stdout` and `stderr` with `null` at unpiped slots, `spawn`, `spawnSync` and the callback `execFile` accept `shell: true` with separate arguments, an `exec` or `execFile` call stops through its `signal`, keeps the output it produced, and hands the same `AbortError` to its callback and listeners, a bridged child stdin write answers by the writer's own result and the child's `'close'` waits for its bridged stdout and stderr, and `node:cluster` runs with forked workers and IPC, including `setupPrimary` credentials, worker messages and send outcomes.
+  - **net, dgram and perf_hooks:** `new net.Socket()` builds an idle socket with Node's address, pending and stream flags, `socket.connect(port[, host][, listener])` dials it and `allowHalfOpen` keeps the write half open after the peer ends, a dgram resolver's own error reaches the callback, and the perf_hooks histogram bucket helpers answer Node's bucket maps and error codes while resource-timing fields the timing info omits read as `undefined` and drop out of `toJSON`.
+  - **events, timers and Windows:** a `'newListener'` or `'removeListener'` listener receives a symbol-keyed event's name as the symbol itself, the check phase runs before the next timers phase when a poll callback has queued an immediate, `test(fn)`, `test("", fn)`, `describe(fn)` and `suite(fn)` take their name from the function at run time, or `<anonymous>`, as Node does, `node:test` mocks without an implementation compile, and `performance.now()` and `process.uptime()` on Windows read the high-resolution counter instead of a clock that moves in 15.6 ms steps.
+  - **diagnostics_channel:** a console method held as a separate function value publishes on its `console.*` channel, and a channel's bound stores are snapshotted before its transforms run.
+  - **the environment:** every runtime read of the process environment goes through the lock, so a `SHARE_ENV` worker writing `process.env` can no longer crash a concurrent read.
+- **TypeScript parity:**
+  - A React and Ink terminal app's compile gaps close: `execFileSync` with a shell, a `process.env` value read through an import, `Reflect.construct` with `new.target` in a Node island, `process` and `statfs` reads, sloppy-mode `arguments` passed to `apply`, and `process.stdin.ref` and `unref` compile and match Node.
+  - React's module shapes compile statically: a JSX automatic runtime loaded from an npm package, React's default export aliasing and re-exports, a conditional CommonJS export alias, exports added after `module.exports`, and react-reconciler's CommonJS function export no longer fall back to Node.
+  - An array literal that spreads a variable-length array into a destructuring tuple context compiles, and a closure created above a destructuring declaration can capture its targets with the same temporal dead zone check as a plain `const`.
+  - A callback written as a bare expression where a `void` return is expected, such as `pipeline(..., (err) => err ? reject(err) : resolve())`, compiles and discards its value, `void e` used as a value evaluates `e` for its effects and answers `undefined`, and a JavaScript function inferred to return `never` that still returns an expression answers a checked-dynamic value instead of compiling as divergent.
+  - A member call through a generic receiver whose method has no compiled body dispatches at run time instead of being deferred, so a call such as `querySelector` on an element in a UI library runs instead of throwing.
+- **CommonJS and islands:**
+  - A CommonJS import binds to the export of the module it names, so a declaration file that re-exports a name from another module no longer points the import at that other module's value, which fixes a startup crash in React 19 apps when `@types/react` is installed deduplicated.
+  - A literal `import("ms")` refused with SC2013 now names the runtime package (`ms`, or `@scope/name`) and hints that a static import joins the graph or that the package can run in a Node island, and a coverage report's island header says the build needs the libnode pack for its target.
+- **Faster builds:**
+  - Long runs of class branches in the dynamic static-field and property helpers become one switch on the class key, or chunk functions called in order: cold builds of large React and three.js apps are 13% to 23% faster with 3% to 4% smaller binaries, hello world is 1.7% faster, ui-settings is 1.3% faster with 1.1% to 1.6% smaller executables, and a five-page WPT program's static-field helper frame drops from 110,136 to 1,112 bytes, with byte-identical output.
+  - The class-case table that selected a property helper's class now covers every generated class table, so cold builds are 1.40% faster for hello world and 1.35% for ui-settings.
+  - Emission writes the module to a file and the frontend process exits before code generation, so the program text is not held during codegen: peak memory falls 31% for a dev build and 18% for a release build of the counter app, with identical executables.
+  - The finish-module passes do less work in devirtualization, cycle checks and jsval promotion: the counter app's finish-module phase is 16.8% faster and its total lowering 5.2% faster, with byte-identical IR.
+  - The checker memoizes immediate aliases and module export lists, so the effect/metric-counter workload drops from 87,608 to 914 raw checker queries and lowers 10.2% faster, and a held-constructor diagnostic is marked only where lowering meets a constructor, which makes ui-settings lowering 1.75 times faster, both with byte-identical IR.
+  - Dynamic-class dispatch helpers are named from their dispatch key instead of a counter, so names stay stable across edits: ui-settings cold builds 2.5% faster with a 16 KB smaller binary, and an in-place lifted-helper write is carried in the unit's record, so journal-serial lowering keeps the change instead of failing.
+
+### Fixes
+
+- A build whose executable was already written no longer fails when OneDrive or another sync client still holds a handle on the scratch directory: the staging directory removal retries on `EPERM` and `EBUSY` and leaves a directory that still cannot be removed instead of failing a successful build.
+- A dev library build keeps its TypeScript sources through the emitter, so debuggers and stack frames name the TypeScript lines.
+- A program with HTTP/2 or TLS event listeners and a net socket `'data'` listener no longer fails to compile with a duplicate function definition.
+- A large string or JSON builder past 4 MiB no longer crashes on older kernels when its fixed move fails, and a region held only by an array's metadata is collected.
+- An async fiber gets the main thread's 8 MiB stack budget on 64-bit native targets (WASI and 32-bit targets keep 512 KiB), so a nine-module top-level-await program with deep frames starts instead of throwing `RangeError`.
+- Performance warnings are quieter on ordinary code: SC6001 no longer reports a record copy passed to a parameter that is only read, SC6014 no longer reports plain same-shape spreads and clones, and SC6101 prints one line by default with the function list kept in the JSON diagnostic and `coverage --explain-dynamic`.
+- A release publishes every package under `next`, installs it from npm and runs a smoke test on Linux x64 and arm64, macOS arm64 and x64, and Windows x64 before moving `latest`, and never reuses a version whose publish failed partway, so a retried release cannot mix runtime packs from an earlier attempt.
 
 ## 0.4.16
 
@@ -12,7 +241,6 @@ All notable changes to scriptc will be documented in this file.
 
 - **Fixes:**
   - The npm runtime and LLVM helper packages now match the CLI. In 0.4.15 they were stale: an earlier, failed release attempt had published them for an older runtime ABI, so every 0.4.15 install rejected its runtime pack with SC3003 ("installed runtime-pack.json is malformed or incompatible") on every platform (#4011). The release now publishes a version npm already has only when npm holds the same files.
-<!-- release:end -->
 
 ## 0.4.15
 

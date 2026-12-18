@@ -1,4 +1,5 @@
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -112,6 +113,7 @@ ScrArrExt *scr_arr_ext(ScrArr *a) {
 /* Registry of element ops by id (scr_arr_ops); slot 0 is no ops. */
 const ScrArrOps *scr_arr_ops_table[SCR_ARR_OPS_OVERFLOW] = {0};
 uint8_t scr_arr_ops_release_nothing[SCR_ARR_OPS_OVERFLOW + 1] = {0};
+uint8_t scr_arr_ops_null_is_undef[SCR_ARR_OPS_OVERFLOW + 1] = {0};
 static uint32_t scr_arr_ops_count = 1;
 
 /* Assign `ops` its id on its first array; any thread may get there first,
@@ -126,6 +128,7 @@ uint32_t scr_arr_ops_register(ScrArrOps *ops) {
     /* Before the id is published: an array that carries the id can be
      * released on any thread. */
     scr_arr_ops_release_nothing[fresh] = scr_arr_ops_release_nothing_flag(ops);
+    scr_arr_ops_null_is_undef[fresh] = scr_arr_ops_null_is_undef_flag(ops);
     __atomic_store_n(&scr_arr_ops_table[fresh], ops, __ATOMIC_RELEASE);
   } else {
     fresh = SCR_ARR_OPS_OVERFLOW;
@@ -240,10 +243,28 @@ static bool scr_arr_has_ops(const ScrArr *a) {
   return a->elem == SCR_ELEM_REF || a->elem == SCR_ELEM_CREF;
 }
 
+/* The identity array conversion (scr_array.h): the array's elements are one
+ * arm of the union whose descriptor `ops` is, so from now on its element
+ * releases and traces dispatch over that union's arms. The element kind and
+ * the cycle header are the array's own and do not change; only the ops id
+ * does, once, at a source-level conversion. */
+void scr_arr_retype_ops(ScrArr *a, ScrArrOps *ops) {
+  if (!scr_arr_has_ops(a)) return;
+  uint32_t id = scr_arr_ops_id(ops);
+  // Allocate the ext (and move inline slots) BEFORE reading the flags:
+  // scr_arr_ext sets SCR_ARR_HAS_EXT and may move the dense storage, so
+  // writing stale flags back would drop the ext pointer and let the next
+  // operation treat the array as having no extended storage.
+  if (id == SCR_ARR_OPS_OVERFLOW) scr_arr_ext(a)->ops = ops;
+  uint16_t flags = (uint16_t)(a->spare & ((1u << SCR_ARR_OPS_SHIFT) - 1));
+  a->spare = (uint16_t)(flags | (id << SCR_ARR_OPS_SHIFT));
+}
+
 /* Releases an element slot of kind `elem`, with element ops `ops` for
- * SCR_ELEM_REF. An array's kind and ops never change, so loops look them up
- * once (element releases may run teardown, which reloads anything read
- * through the array). */
+ * SCR_ELEM_REF. An array's kind never changes, and its ops change only at
+ * an arrayRetype (never between a release loop's iterations), so loops look
+ * them up once (element releases may run teardown, which reloads anything
+ * read through the array). */
 static inline void scr_elem_release_with(uint8_t elem, const ScrArrOps *ops, uint64_t slot) {
   void *p = scr_slot_to_ptr(slot);
   if (!p) return;
@@ -251,9 +272,18 @@ static inline void scr_elem_release_with(uint8_t elem, const ScrArrOps *ops, uin
   else if (elem == SCR_ELEM_ARR) scr_arr_release((ScrArr *)p);
   else if (elem == SCR_ELEM_BYTES) scr_bytes_release((ScrBytes *)p);
   else if (elem == SCR_ELEM_REF) ops->release(p);
+  /* A compact reference array's element type counts unless it is
+   * program-lifetime (SCR_ARR_OPS_RELEASE_NOTHING): the slot holds the same
+   * pointer, encoded. */
+  else if (elem == SCR_ELEM_CREF && ops != NULL && !scr_arr_ops_release_nothing_flag(ops))
+    ops->release(p);
 }
 
 static inline uint64_t scr_elem_retain_with(uint8_t elem, const ScrArrOps *ops, uint64_t slot) {
+  if (elem == SCR_ELEM_CREF)
+    return ops != NULL && !scr_arr_ops_release_nothing_flag(ops) && slot != 0
+               ? scr_slot_from_ptr(ops->retain(scr_slot_to_ptr(slot)))
+               : slot;
   if (!scr_elem_is_ref(elem)) return slot;
   void *p = scr_slot_to_ptr(slot);
   if (!p) return slot;
@@ -270,6 +300,10 @@ static void scr_elem_release(const ScrArr *a, uint64_t slot) {
 
 static uint64_t scr_elem_retain_slot(const ScrArr *a, uint64_t slot) {
   return scr_elem_retain_with(a->elem, scr_arr_ops(a), slot);
+}
+
+void scr_arr_release_element(ScrArr *a, void *p) {
+  scr_elem_release(a, scr_slot_from_ptr(p));
 }
 
 /* ToNumber and ToString of a foreign element. Both can run user code and
@@ -297,6 +331,49 @@ static inline bool scr_arr_may_hold_foreign(const ScrArr *a) {
   return SCR_AX(a)->foreign;
 }
 
+/* ── foreign elements of narrow arrays ───────────────────────────────
+ * A SCR_ELEM_CREF slot is 4 bytes, too narrow for a SCR_ARR_FOREIGN
+ * payload (a ScrDyn *). The dense slot then holds a 1-based token into the
+ * array's out-of-line vector of dynamic values, and nonzero tokens stay far
+ * below any window reference (address >> 3). Sparse entries and named
+ * properties keep 8-byte slots and hold the pointer themselves. */
+static uint32_t scr_arr_foreign_add(ScrArr *a, ScrDyn *v) {
+  ScrArrExt *x = scr_arr_ext(a);
+  if (x->foreign_free_len) {
+    uint32_t token = x->foreign_free[--x->foreign_free_len];
+    x->foreign_values[token - 1] = v;
+    return token;
+  }
+  if (x->foreign_len == x->foreign_cap) {
+    if (x->foreign_len >= UINT32_MAX) scr_arr_oom();
+    size_t cap = x->foreign_cap ? x->foreign_cap * 2 : 4;
+    ScrDyn **grown = realloc(x->foreign_values, cap * sizeof(*grown));
+    if (!grown) scr_arr_oom();
+    x->foreign_values = grown;
+    x->foreign_cap = cap;
+  }
+  x->foreign_values[x->foreign_len] = v;
+  return (uint32_t)++x->foreign_len;
+}
+
+/* Marks token `token`'s slot free; the value is released by the caller. A
+ * token already freed is left alone: a replace drops it once through
+ * scr_arr_foreign_publish and once for the element it replaced. */
+static void scr_arr_foreign_drop(ScrArr *a, uint32_t token) {
+  ScrArrExt *x = scr_arr_ext_of(a);
+  if (x == NULL || token == 0 || token > x->foreign_len || x->foreign_values[token - 1] == NULL)
+    return;
+  x->foreign_values[token - 1] = NULL;
+  if (x->foreign_free_len == x->foreign_free_cap) {
+    size_t cap = x->foreign_free_cap ? x->foreign_free_cap * 2 : 4;
+    uint32_t *grown = realloc(x->foreign_free, cap * sizeof(*grown));
+    if (!grown) scr_arr_oom();
+    x->foreign_free = grown;
+    x->foreign_free_cap = cap;
+  }
+  x->foreign_free[x->foreign_free_len++] = token;
+}
+
 /* `dst` takes slots of `src` (moved or retained): it may hold foreign
  * elements too. Marking allocates the out-of-line storage, which can move
  * the dense slots: mark before taking pointers into them. */
@@ -304,8 +381,9 @@ static inline void scr_arr_inherit_foreign(ScrArr *dst, const ScrArr *src) {
   if (scr_arr_may_hold_foreign(src)) scr_arr_ext(dst)->foreign = true;
 }
 
-static uint64_t scr_arr_retain_state_slot(const ScrArr *a, uint64_t slot,
-                                          uint8_t state) {
+/* Retains what a slot in `state` owns for a copy (its slot already resolved
+ * a narrow array's foreign payload, see scr_arr_dense_get). */
+static uint64_t scr_arr_retain_state_slot(const ScrArr *a, uint64_t slot, uint8_t state) {
   if (state == SCR_ARR_FOREIGN) {
     scr_dyn_retain(scr_slot_to_ptr(slot));
     return slot;
@@ -314,13 +392,21 @@ static uint64_t scr_arr_retain_state_slot(const ScrArr *a, uint64_t slot,
 }
 
 /* Releases what a slot in `state` owns: a reference element, or the value
- * of a foreign element. */
+ * of a foreign element (whose slot resolves to the pointer, see
+ * scr_arr_dense_get). */
 static void scr_arr_release_state_slot(const ScrArr *a, uint64_t slot, uint8_t state) {
   if (state == SCR_ARR_VALUE) {
-    if (scr_elem_is_ref(a->elem)) scr_elem_release(a, slot);
+    if (scr_arr_needs_rc(a)) scr_elem_release(a, slot);
   } else if (state == SCR_ARR_FOREIGN) {
-    scr_dyn_release(scr_slot_to_ptr(slot));
+    scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(slot));
   }
+}
+
+/* The element kind of a fresh array that copies `a`'s elements: an int32
+ * array's copy escapes as an ordinary number[], so it is a double array.
+ * Copying methods (slice, splice, toSorted, toReversed, with) share it. */
+static uint8_t scr_arr_copy_kind(const ScrArr *a) {
+  return a->elem == SCR_ELEM_I32 ? SCR_ELEM_F64 : a->elem;
 }
 
 /* ── storage and lifecycle ─────────────────────────────────────────────── */
@@ -336,11 +422,19 @@ typedef struct {
   /* The dense allocation that owns the slots, or NULL when there is none to
    * free (no slots, or inline slots in the array's own block). */
   void *block;
+  /* The array the storage was detached from: a narrow array's foreign
+   * slots hold tokens into its out-of-line vector. */
+  const ScrArr *owner;
 } ScrArrStorage;
 
 static uint64_t scr_arr_storage_get(const ScrArrStorage *s, size_t index) {
   if (s->elem == SCR_ELEM_BOOL) return ((const uint8_t *)s->data)[index];
-  if (s->elem == SCR_ELEM_CREF) return scr_cref_decode(((const uint32_t *)s->data)[index]);
+  if (s->elem == SCR_ELEM_CREF) {
+    uint32_t ref = ((const uint32_t *)s->data)[index];
+    if (s->states != NULL && *scr_arr_state_in(s->states, index) == SCR_ARR_FOREIGN)
+      return scr_arr_foreign_token_value(s->owner, ref);
+    return scr_cref_decode(ref);
+  }
   if (s->elem == SCR_ELEM_I32) return scr_arr_f64_slot((double)((const int32_t *)s->data)[index]);
   return s->data[index];
 }
@@ -710,19 +804,21 @@ static size_t scr_arr_block_cap(size_t cap, size_t unit) {
  * capacity always starts as holes; slot payloads past len stay unwritten. */
 static void scr_arr_grow_dense_slow(ScrArr *a, size_t need, ScrArrGrow mode);
 
-/* Arrays of 8-byte slots with their own storage block and no sparse entries,
- * growing below the cutoff, take a path with a constant slot size and no
- * sparse absorption; every other array takes scr_arr_grow_dense_slow. Both
- * paths pick the same capacity. */
+/* Arrays of 4- or 8-byte slots with their own storage block and no sparse
+ * entries, growing below the cutoff, take a path with a constant slot size
+ * and no sparse absorption; every other array (booleans, head room, ext)
+ * takes scr_arr_grow_dense_slow. Both paths pick the same capacity. */
 static inline void scr_arr_grow_dense_to(ScrArr *a, size_t need, ScrArrGrow mode) {
   if (need <= a->cap) return;
-  if (a->elem == SCR_ELEM_BOOL || a->elem == SCR_ELEM_CREF || a->elem == SCR_ELEM_I32 ||
-      (a->spare & (SCR_ARR_INLINE_SLOTS | SCR_ARR_HEAD_ROOM | SCR_ARR_HAS_EXT)) || need > SCR_ARR_DENSE_LIMIT) {
+  size_t width = scr_elem_slot_width(a->elem);
+  if (a->elem == SCR_ELEM_BOOL || width > sizeof(uint64_t) ||
+      (a->spare & (SCR_ARR_INLINE_SLOTS | SCR_ARR_HEAD_ROOM | SCR_ARR_HAS_EXT)) ||
+      need > SCR_ARR_DENSE_LIMIT) {
     scr_arr_grow_dense_slow(a, need, mode);
     return;
   }
   bool states = scr_arr_has_states(a);
-  size_t unit = sizeof(uint64_t) + (states ? 1 : 0);
+  size_t unit = width + (states ? 1 : 0);
   size_t cap;
   if (mode == SCR_ARR_GROW_EXACT) {
     cap = scr_arr_block_cap(need, unit);
@@ -736,8 +832,8 @@ static inline void scr_arr_grow_dense_to(ScrArr *a, size_t need, ScrArrGrow mode
   if (!data) scr_arr_oom();
   if (states) {
     /* The states end the allocation: move them to its new end. */
-    uint8_t *end = (uint8_t *)(data + cap) + cap;
-    if (old) memmove(end - old, (uint8_t *)(data + old), old);
+    uint8_t *end = (uint8_t *)data + cap * (width + 1);
+    if (old) memmove(end - old, (uint8_t *)data + old * width, old);
     memset(end - cap, SCR_ARR_HOLE, cap - old);
   }
   a->data = data;
@@ -749,8 +845,18 @@ static void scr_arr_absorb_sparse(ScrArr *a) {
   if (!(a->spare & SCR_ARR_HAS_EXT)) return;
   size_t moved = scr_arr_sparse_lower_bound(SCR_AX(a)->sparse, SCR_AX(a)->sparse_len, a->cap);
   for (size_t i = 0; i < moved; i++) {
-    scr_arr_dense_put(a, SCR_AX(a)->sparse[i].index, SCR_AX(a)->sparse[i].slot);
-    *scr_arr_state_ptr(a, SCR_AX(a)->sparse[i].index) = SCR_AX(a)->sparse[i].state;
+    size_t index = SCR_AX(a)->sparse[i].index;
+    uint64_t slot = SCR_AX(a)->sparse[i].slot;
+    uint8_t state = SCR_AX(a)->sparse[i].state;
+    if (state == SCR_ARR_FOREIGN && a->elem == SCR_ELEM_CREF) {
+      /* A narrow array's foreign payload lives out of line: the dense slot
+       * takes its token, as scr_arr_foreign_publish stores one. */
+      uint32_t token = scr_arr_foreign_add(a, (ScrDyn *)(uintptr_t)slot);
+      ((uint32_t *)a->data)[index] = token;
+    } else {
+      scr_arr_dense_put(a, index, slot);
+    }
+    *scr_arr_state_ptr(a, index) = state;
   }
   scr_arr_sparse_drop_prefix(a, moved);
 }
@@ -962,12 +1068,21 @@ static uint8_t scr_arr_state_at_storage(const ScrArrStorage *s, size_t index,
                                          uint64_t *out) {
   if (index < s->cap) {
     if (*scr_arr_state_in(s->states, index) == SCR_ARR_HOLE) return SCR_ARR_HOLE;
-    if (out) *out = scr_arr_storage_get(s, index);
-    return *scr_arr_state_in(s->states, index);
+    uint64_t slot = scr_arr_storage_get(s, index);
+    if (out) *out = slot;
+    uint8_t state = *scr_arr_state_in(s->states, index);
+    if (state == SCR_ARR_VALUE && slot == 0 && s->owner != NULL &&
+        scr_arr_null_is_undef(s->owner))
+      return SCR_ARR_UNDEFINED;
+    return state;
   }
   size_t pos = scr_arr_sparse_lower_bound(s->sparse, s->sparse_len, index);
   if (pos == s->sparse_len || s->sparse[pos].index != index) return SCR_ARR_HOLE;
   if (out) *out = s->sparse[pos].slot;
+  /* A flagged array's NULL value slot is the present undefined here too. */
+  if (s->sparse[pos].state == SCR_ARR_VALUE && s->sparse[pos].slot == 0 && s->owner != NULL &&
+      scr_arr_null_is_undef(s->owner))
+    return SCR_ARR_UNDEFINED;
   return s->sparse[pos].state;
 }
 
@@ -995,11 +1110,17 @@ static inline uint8_t scr_arr_state_at(const ScrArr *a, size_t index, uint64_t *
   if (index < a->cap) {
     uint8_t state = scr_arr_dense_state(a, index);
     if (state == SCR_ARR_HOLE) return SCR_ARR_HOLE;
-    if (out) *out = scr_arr_dense_get(a, index);
+    uint64_t slot = scr_arr_dense_get(a, index);
+    if (out) *out = slot;
+    /* A flagged array's NULL value slot is the present undefined. */
+    if (state == SCR_ARR_VALUE && slot == 0 && scr_arr_null_is_undef(a))
+      return SCR_ARR_UNDEFINED;
     return state;
   }
   ScrArrStateSlot sparse = scr_arr_sparse_state_at(a, index);
   if (sparse.state != SCR_ARR_HOLE && out) *out = sparse.slot;
+  if (sparse.state == SCR_ARR_VALUE && sparse.slot == 0 && scr_arr_null_is_undef(a))
+    return SCR_ARR_UNDEFINED;
   return sparse.state;
 }
 
@@ -1027,6 +1148,16 @@ static inline bool scr_arr_slot_at(const ScrArr *a, size_t index, uint64_t *out)
  * already; an array without states takes only a value at its length,
  * whose caller then raises the length, and gets states for any other
  * store. */
+/* Publishes an owned foreign payload (a ScrDyn *, in `slot`) at dense
+ * `index` of a narrow array: the 4-byte slot holds its token. */
+static void scr_arr_foreign_publish(ScrArr *a, size_t index, uint64_t slot) {
+  /* The replaced element, when it was foreign too, gives up its slot: its
+   * payload is owned by whoever moved it (the incoming value replaces it). */
+  if (scr_arr_has_states(a) && *scr_arr_state_ptr(a, index) == SCR_ARR_FOREIGN)
+    scr_arr_foreign_drop(a, ((const uint32_t *)a->data)[index]);
+  ((uint32_t *)a->data)[index] = scr_arr_foreign_add(a, scr_slot_to_ptr(slot));
+}
+
 static void scr_arr_store_state_owned(ScrArr *a, size_t index, uint64_t slot,
                                       uint8_t state) {
   if (state != SCR_ARR_VALUE) scr_arr_cut(a, index);
@@ -1034,7 +1165,8 @@ static void scr_arr_store_state_owned(ScrArr *a, size_t index, uint64_t slot,
   if (!scr_arr_has_states(a) && (state != SCR_ARR_VALUE || index != a->len)) scr_arr_add_states(a);
   scr_arr_grow_for_index(a, index);
   if (index < a->cap) {
-    scr_arr_dense_put(a, index, slot);
+    if (state == SCR_ARR_FOREIGN && a->elem == SCR_ELEM_CREF) scr_arr_foreign_publish(a, index, slot);
+    else scr_arr_dense_put(a, index, slot);
     if (scr_arr_has_states(a)) *scr_arr_state_ptr(a, index) = state;
     return;
   }
@@ -1061,6 +1193,8 @@ static bool scr_arr_take_state(ScrArr *a, size_t index, uint64_t *out,
     scr_arr_cut(a, index);
     scr_arr_need_states(a);
     *out = scr_arr_dense_get(a, index);
+    if (state == SCR_ARR_FOREIGN && a->elem == SCR_ELEM_CREF)
+      scr_arr_foreign_drop(a, ((const uint32_t *)a->data)[index]);
     *scr_arr_state_ptr(a, index) = SCR_ARR_HOLE;
     scr_arr_dense_put(a, index, 0);
     if (state_out) *state_out = state;
@@ -1095,8 +1229,19 @@ static void scr_arr_replace_state_owned(ScrArr *a, size_t index, uint64_t slot,
   }
   if (index < a->cap) {
     old_state = scr_arr_dense_state(a, index);
-    if (old_state == SCR_ARR_VALUE || old_state == SCR_ARR_FOREIGN) old = scr_arr_dense_get(a, index);
-    scr_arr_dense_put(a, index, slot);
+    uint32_t old_token = 0;
+    if (old_state == SCR_ARR_VALUE || old_state == SCR_ARR_FOREIGN) {
+      old = scr_arr_dense_get(a, index);
+      if (old_state == SCR_ARR_FOREIGN && a->elem == SCR_ELEM_CREF)
+        old_token = ((const uint32_t *)a->data)[index];
+    }
+    if (state == SCR_ARR_FOREIGN && a->elem == SCR_ELEM_CREF) {
+      /* Publishing the new payload frees the replaced one's token itself. */
+      scr_arr_foreign_publish(a, index, slot);
+    } else {
+      if (old_token != 0) scr_arr_foreign_drop(a, old_token);
+      scr_arr_dense_put(a, index, slot);
+    }
     if (scr_arr_has_states(a)) *scr_arr_state_ptr(a, index) = state;
   } else {
     size_t pos = scr_arr_sparse_lower_bound(SCR_AX(a)->sparse, SCR_AX(a)->sparse_len, index);
@@ -1160,7 +1305,7 @@ static void scr_arr_prop_set(ScrArr *a, double key, uint64_t slot) {
     SCR_AX(a)->props[pos].slot = slot;
     uint8_t old_state = SCR_AX(a)->props[pos].state;
     SCR_AX(a)->props[pos].state = SCR_ARR_VALUE;
-    if (old_state == SCR_ARR_VALUE && scr_elem_is_ref(a->elem)) {
+    if (old_state == SCR_ARR_VALUE && scr_arr_needs_rc(a)) {
       scr_elem_release(a, old);
     }
     return;
@@ -1181,7 +1326,7 @@ static void scr_arr_prop_set_undefined(ScrArr *a, double key) {
     uint8_t old_state = SCR_AX(a)->props[pos].state;
     SCR_AX(a)->props[pos].slot = 0;
     SCR_AX(a)->props[pos].state = SCR_ARR_UNDEFINED;
-    if (old_state == SCR_ARR_VALUE && scr_elem_is_ref(a->elem)) {
+    if (old_state == SCR_ARR_VALUE && scr_arr_needs_rc(a)) {
       scr_elem_release(a, old);
     }
     return;
@@ -1204,7 +1349,7 @@ static bool scr_arr_prop_delete(ScrArr *a, double key) {
   memmove(SCR_AX(a)->props + pos, SCR_AX(a)->props + pos + 1,
           (SCR_AX(a)->prop_len - pos - 1) * sizeof(*SCR_AX(a)->props));
   scr_arr_ext_of(a)->prop_len--;
-  if (old_state == SCR_ARR_VALUE && scr_elem_is_ref(a->elem)) {
+  if (old_state == SCR_ARR_VALUE && scr_arr_needs_rc(a)) {
     scr_elem_release(a, old);
   }
   return true;
@@ -1218,7 +1363,7 @@ static ScrArrStorage scr_arr_take_storage(ScrArr *a) {
   ScrArrExt *x = scr_arr_ext_of(a);
   ScrArrStorage old = {a->data, scr_arr_states_end(a), a->cap, SCR_AX(a)->sparse,
                        SCR_AX(a)->sparse_len, SCR_AX(a)->sparse_cap, a->elem,
-                       scr_arr_inline(a) ? NULL : scr_arr_alloc_start(a)};
+                       scr_arr_inline(a) ? NULL : scr_arr_alloc_start(a), a};
   a->spare &= (uint16_t)~(SCR_ARR_INLINE_SLOTS | SCR_ARR_HEAD_ROOM | SCR_ARR_HAS_EXT);
   a->data = NULL;
   a->cap = 0;
@@ -1239,6 +1384,16 @@ static ScrArrStorage scr_arr_take_storage(ScrArr *a) {
 }
 
 static void scr_arr_free_storage(ScrArrStorage *s) {
+  /* Every element the detached slots held was republished into the array,
+   * which gave each foreign one a fresh token: the tokens up to
+   * foreign_base are dead, and freeing them keeps the vector from growing
+   * once per rebuild. */
+  ScrArr *owner = (ScrArr *)s->owner;
+  if (owner != NULL && s->states != NULL && s->elem == SCR_ELEM_CREF &&
+      scr_arr_ext_of(owner) != NULL)
+    for (size_t i = 0; i < s->cap; i++)
+      if (*scr_arr_state_in(s->states, i) == SCR_ARR_FOREIGN)
+        scr_arr_foreign_drop(owner, ((const uint32_t *)s->data)[i]);
   scr_mem_free(s->block);
   scr_arr_sparse_free(s->sparse);
   memset(s, 0, sizeof(*s));
@@ -1360,7 +1515,7 @@ static void scr_arr_copy_dense(ScrArr *dst, size_t to, const ScrArr *src,
    * (which a self-copy reads after moving them, past the length). */
   bool values = !scr_arr_has_states(src) || scr_arr_dense_run_values(src, from, count);
   if (!values) scr_arr_need_states(dst);
-  bool refs = scr_elem_is_ref(src->elem);
+  bool refs = scr_arr_needs_rc(src);
   if (!scr_arr_has_states(dst)) {
     if (!reverse && wide) {
       scr_arr_copy_slots(dst->data + to, src->data + from, count);
@@ -1406,11 +1561,29 @@ static void scr_arr_copy_dense(ScrArr *dst, size_t to, const ScrArr *src,
   if (!refs && !foreign && (!materialize_holes || values)) return;
   uint8_t elem = src->elem;
   const ScrArrOps *ops = scr_arr_ops(src);
+  bool narrow = width != sizeof(uint64_t);
   for (size_t i = to; i < to + count; i++) {
+    size_t source = reverse ? from + count - 1 - (i - to) : from + (i - to);
     if (*scr_arr_state_in(dst_states, i) == SCR_ARR_VALUE) {
-      if (refs) dst->data[i] = scr_elem_retain_with(elem, ops, dst->data[i]);
+      if (refs) {
+        if (wide) dst->data[i] = scr_elem_retain_with(elem, ops, dst->data[i]);
+        else scr_arr_dense_put(dst, i, scr_elem_retain_with(elem, ops, scr_arr_dense_get(dst, i)));
+      }
     } else if (*scr_arr_state_in(dst_states, i) == SCR_ARR_FOREIGN) {
-      scr_dyn_retain(scr_slot_to_ptr(dst->data[i]));
+      /* A narrow destination resolves the payload out of line, so the value
+       * comes from the source rather than its own 4-byte slot. */
+      ScrDyn *v = (ScrDyn *)scr_slot_to_ptr(wide ? scr_arr_dense_get(dst, i)
+                                                  : scr_arr_dense_get(src, source));
+      scr_dyn_retain(v);
+      if (narrow) {
+        /* The copied slot holds the source's token, which names nothing in
+         * this array: clear it so publishing the copy cannot free another
+         * element's payload. */
+        ((uint32_t *)dst->data)[i] = 0;
+        scr_arr_foreign_publish(dst, i, scr_slot_from_ptr(v));
+      } else {
+        scr_arr_dense_put(dst, i, scr_slot_from_ptr(v));
+      }
     } else if (materialize_holes && *scr_arr_state_in(dst_states, i) == SCR_ARR_HOLE) {
       scr_arr_dense_put(dst, i, 0);
       *scr_arr_state_in(dst_states, i) = SCR_ARR_UNDEFINED;
@@ -1432,17 +1605,44 @@ static void scr_arr_put_slots(ScrArr *a, size_t to, size_t count, const uint64_t
 static void scr_arr_arena_dispose(void *object);
 static void scr_arr_arena_dispose_closed(void *object);
 static ScrCycType scr_arr_cyc_type;
+static ScrCycType scr_arr_cyc_valued_type;
+static ScrCycType scr_arr_cyc_cref_type;
+
+/* The collector descriptor of a cycle-capable array: the dense walk kind only
+ * when every slot holds an object the collector can walk (arrays, bytes, and
+ * references of a traced element type); a forced-cyclic array of a value or
+ * untraced kind takes the valued descriptor, whose walks go through
+ * scr_arr_trace_v and skip the untraced slots. */
+static inline __attribute__((always_inline)) const ScrCycType *scr_arr_cyc_desc(
+    ScrElemKind elem, const ScrArrOps *ops) {
+  if (elem == SCR_ELEM_ARR) {
+    if (__builtin_expect(scr_cyc_kind_walks[SCR_CYC_KIND_ARRAY] == NULL, 0))
+      scr_cyc_install_array_walks();
+    return &scr_arr_cyc_type;
+  }
+  if (elem == SCR_ELEM_REF && ops != NULL && ops->trace != NULL) {
+    if (__builtin_expect(scr_cyc_kind_walks[SCR_CYC_KIND_ARRAY] == NULL, 0))
+      scr_cyc_install_array_walks();
+    return &scr_arr_cyc_type;
+  }
+  if (elem == SCR_ELEM_CREF && ops != NULL && ops->trace != NULL && !scr_arr_ops_release_nothing_flag(ops)) {
+    if (__builtin_expect(scr_cyc_kind_walks[SCR_CYC_KIND_CREF_ARRAY] == NULL, 0))
+      scr_cyc_install_cref_array_walks();
+    return &scr_arr_cyc_cref_type;
+  }
+  return &scr_arr_cyc_valued_type;
+}
 
 /* An array block of `size` bytes in the current group arena, or NULL.
  * Its storage beyond the block is the heap's, so it goes on the arena's
  * dispose list even when the arena is closed; there, its elements are
  * arena objects and immortal values, which need no release. */
-static inline ScrArr *scr_arr_arena_block(size_t size, bool cyc) {
+static inline ScrArr *scr_arr_arena_block(size_t size, const ScrCycType *cyc) {
   void *arena = scr_arena_cur;
   if (!arena) return NULL;
   size_t hdr = cyc ? sizeof(ScrCycHdr) : 0;
   size_t n = (hdr + size + 7) & ~(size_t)7;
-  uint32_t id = cyc ? scr_cyc_type_id(&scr_arr_cyc_type) : 0;
+  uint32_t id = cyc ? scr_cyc_type_id(cyc) : 0;
   char *block = scr_arena_bump(arena, n);
   ScrArr *a;
   if (block) {
@@ -1451,13 +1651,31 @@ static inline ScrArr *scr_arr_arena_block(size_t size, bool cyc) {
     if (cyc) *(ScrCycHdr *)block = (ScrCycHdr){.id = (uint16_t)id, .buf = SCR_CYC_ACYCLIC};
     a = (ScrArr *)(block + hdr);
   } else {
-    a = scr_arena_obj(arena, size, cyc ? &scr_arr_cyc_type : NULL);
+    a = scr_arena_obj(arena, size, cyc);
     if (!a) return NULL;
   }
   scr_arena_dispose_later(arena, a,
                           scr_arena_is_closed(arena) ? scr_arr_arena_dispose_closed
                                                      : scr_arr_arena_dispose);
   return a;
+}
+
+/* Element kinds whose arrays can receive a prototype (see the header): a
+ * thread flag, set before any module runs, so every array of the kind is
+ * born with the collector header. */
+static SCR_TL bool scr_arr_force_cyclic[SCR_ELEM_I32 + 1];
+void scr_arr_force_cyclic_kind(double kind) {
+  if (!(kind >= 0 && kind <= SCR_ELEM_I32)) return;
+  scr_arr_force_cyclic[(int)kind] = true;
+  /* An element type the compiler could not place is a typed reference,
+   * compact or not: force both slot kinds. */
+  if ((int)kind == SCR_ELEM_REF) scr_arr_force_cyclic[SCR_ELEM_CREF] = true;
+  /* An array of arrays' child slots are arrays, which its trace hands to the
+   * collector as objects: every array kind the program builds must then
+   * carry the header too, because the trace cannot tell a headered child
+   * from a plain one. */
+  if ((int)kind == SCR_ELEM_ARR)
+    for (int k = 0; k <= SCR_ELEM_I32; k++) scr_arr_force_cyclic[k] = true;
 }
 
 static inline __attribute__((always_inline)) ScrArr *scr_arr_make(ScrElemKind elem,
@@ -1468,18 +1686,20 @@ static inline __attribute__((always_inline)) ScrArr *scr_arr_make(ScrElemKind el
   size_t inline_cap = small ? scr_arr_small_cap(SCR_ARR_INLINE_OFFSET, unit)
                             : scr_arr_known_cap(SCR_ARR_INLINE_OFFSET, initial_cap, unit);
   size_t size = inline_cap ? SCR_ARR_INLINE_OFFSET + inline_cap * unit : sizeof(ScrArr);
-  ScrArr *a = arena ? scr_arr_arena_block(size, false) : NULL;
+  bool cyc = scr_arr_force_cyclic[elem];
+  const ScrCycType *cyc_type = cyc ? scr_arr_cyc_desc(elem, NULL) : NULL;
+  ScrArr *a = arena ? scr_arr_arena_block(size, cyc_type) : NULL;
   if (a)
     a->rc = SCR_ARENA_RC;
   else {
-    a = scr_mem_alloc_ref(size);
+    a = cyc ? scr_cyc_alloc_inline(size, cyc_type) : scr_mem_alloc_ref(size);
     if (!a) scr_arr_oom();
     a->rc = 1;
   }
   a->len = 0;
   a->cap = 0;
   a->elem = (uint8_t)elem;
-  a->cyc = 0;
+  a->cyc = cyc ? 1 : 0;
   a->spare = 0;
   a->filled = 0;
   a->data = NULL;
@@ -1516,13 +1736,19 @@ ScrArr *scr_arr_new_inline(ScrElemKind elem, size_t cap, bool states) {
   }
   if (cap > SCR_ARR_MAX_LENGTH) scr_arr_oom();
   size_t unit = scr_elem_slot_width(elem) + (states ? 1 : 0);
-  ScrArr *a = scr_mem_alloc_ref(SCR_ARR_INLINE_OFFSET + cap * unit);
+  /* An element kind the program gives a prototype is born with the collector
+   * header here too: split and match results are ordinary arrays to the
+   * program, and their type is traced. */
+  bool cyc = scr_arr_force_cyclic[elem];
+  const ScrCycType *cyc_type = cyc ? scr_arr_cyc_desc(elem, NULL) : NULL;
+  ScrArr *a = cyc ? scr_cyc_alloc_inline(SCR_ARR_INLINE_OFFSET + cap * unit, cyc_type)
+                  : scr_mem_alloc_ref(SCR_ARR_INLINE_OFFSET + cap * unit);
   if (!a) scr_arr_oom();
   a->rc = 1;
   a->len = 0;
   a->cap = 0;
   a->elem = (uint8_t)elem;
-  a->cyc = 0;
+  a->cyc = cyc ? 1 : 0;
   a->spare = states ? SCR_ARR_STATES : 0;
   a->filled = 0;
   a->data = NULL;
@@ -1536,15 +1762,22 @@ ScrArr *scr_arr_new_inline(ScrElemKind elem, size_t cap, bool states) {
 ScrArr *scr_arr_window_header(const ScrArr *image, ScrArr **slot) {
   ScrArr *known = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
   if (known) return known;
-  ScrArr *made = scr_mem_alloc_ref(sizeof(ScrArr));
+  /* A kind the program gives a prototype carries the collector header, so
+   * the run-time copy is one the collector may walk. */
+  bool cyc = scr_arr_force_cyclic[image->elem];
+  ScrArr *made =
+      cyc ? scr_cyc_alloc_inline(sizeof(ScrArr), scr_arr_cyc_desc(image->elem, NULL))
+          : scr_mem_alloc_ref(sizeof(ScrArr));
   if (!made) scr_arr_oom();
   memcpy(made, image, sizeof(ScrArr));
+  if (cyc) made->cyc = 1;
   /* Other threads reach the copy through the slot. */
   scr_sa_thread_shares();
   ScrArr *expected = NULL;
   if (__atomic_compare_exchange_n(slot, &expected, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
     return made;
-  scr_mem_free(made);
+  if (cyc) scr_cyc_free_inline(made);
+  else scr_mem_free(made);
   return expected;
 }
 
@@ -1576,35 +1809,133 @@ void scr_arr_swap_indexed_ext(ScrArr *a, ScrArr *b) {
   wb->prop_cap = t.prop_cap;
 }
 
+/* Whether the array's elements are the collector's children: a reference
+ * element kind whose type carries the cycle header (an array forced cyclic
+ * only for the prototype it received may hold elements that do not). */
+static bool scr_arr_elements_traced(const ScrArr *a) {
+  /* A traced subclass of an array-of-arrays holds rows of an element type
+   * the program never made cycle-capable: they carry no header, so only the
+   * teardown may touch them. */
+  const ScrArrExt *x = scr_arr_ext_of(a);
+  if (x != NULL && x->untraced_rows) return false;
+  switch (a->elem) {
+  /* Arrays are always collector objects. Bytes are not: their blocks have no
+   * collector header, so a forced-cyclic array of them keeps them as value
+   * slots the teardown releases. */
+  case SCR_ELEM_ARR:
+    return true;
+  /* A typed reference's header exists only when its element type is
+   * traceable; strings and values carry none. A compact reference array's
+   * slots hold the same pointers, 4 bytes wide. */
+  case SCR_ELEM_REF: {
+    const ScrArrOps *ops = scr_arr_ops(a);
+    return ops != NULL && ops->trace != NULL;
+  }
+  case SCR_ELEM_CREF: {
+    if (a->spare & SCR_ARR_BORROWED) return false;
+    const ScrArrOps *ops = scr_arr_ops(a);
+    return ops != NULL && ops->trace != NULL && !scr_arr_ops_release_nothing_flag(ops);
+  }
+  default:
+    return false;
+  }
+}
+
+/* The teardown complement for a forced-cyclic array whose element type
+ * carries no header: its VALUE slots are the array's own references, so the
+ * teardown releases them (foreign slots are dynamic values the collector
+ * visits, so they stay). */
+static void scr_arr_release_untraced_elements(ScrArr *a) {
+  size_t end = a->len < a->cap ? a->len : a->cap;
+  uint8_t elem = a->elem;
+  const ScrArrOps *ops = scr_arr_ops(a);
+  if (!scr_arr_has_states(a)) {
+    for (size_t i = 0; i < end; i++) {
+      /* A slot's width is the element kind's: one byte for booleans, four
+       * for compact references and int32s, eight otherwise. */
+      uint64_t old = scr_arr_dense_get(a, i);
+      scr_arr_dense_put(a, i, 0);
+      scr_elem_release_with(elem, ops, old);
+    }
+  } else {
+    uint8_t *states = scr_arr_states_end(a);
+    for (size_t i = 0; i < end; i++) {
+      if (*scr_arr_state_in(states, i) != SCR_ARR_VALUE) continue;
+      uint64_t old = scr_arr_dense_get(a, i);
+      scr_arr_dense_put(a, i, 0);
+      *scr_arr_state_in(states, i) = 0;
+      scr_elem_release_with(elem, ops, old);
+    }
+  }
+  if (scr_arr_ext_of(a)) {
+    while (scr_arr_ext_of(a)->sparse_len > 0) {
+      size_t i = scr_arr_ext_of(a)->sparse_len - 1;
+      uint64_t old = scr_arr_ext_of(a)->sparse[i].slot;
+      uint8_t state = scr_arr_ext_of(a)->sparse[i].state;
+      scr_arr_ext_of(a)->sparse_len = i;
+      if (state == SCR_ARR_VALUE) scr_elem_release_with(elem, ops, old);
+    }
+    while (scr_arr_ext_of(a)->prop_len > 0) {
+      size_t i = scr_arr_ext_of(a)->prop_len - 1;
+      uint64_t old = scr_arr_ext_of(a)->props[i].slot;
+      uint8_t state = scr_arr_ext_of(a)->props[i].state;
+      free(scr_arr_ext_of(a)->props[i].key);
+      scr_arr_ext_of(a)->prop_len = i;
+      if (state == SCR_ARR_VALUE) scr_elem_release_with(elem, ops, old);
+    }
+  }
+}
+
 /* Collector trace of a cycle-capable array: every element is a headered
  * child (`cyc` means the element TYPE carries a header, and
  * arrays are monomorphic), so trace visits all of them and the teardown
  * below releases none — the complement contract in scr_runtime.h. */
 void scr_arr_trace_v(void *a0, ScrTraceVisit visit, void *ctx) {
   ScrArr *a = (ScrArr *)a0;
-  if (SCR_AX(a)->metadata) visit(SCR_AX(a)->metadata, ctx);
+  if (SCR_AX(a)->metadata) {
+    visit(SCR_AX(a)->metadata, ctx);
+  }
+  if (SCR_AX(a)->prototype) visit(SCR_AX(a)->prototype, ctx);
   /* Growth and truncation leave spare capacity empty. Sparse slots and
    * named properties are separate edges, independent of dense length. */
   size_t end = a->len < a->cap ? a->len : a->cap;
+  /* An array forced cyclic for a prototype it received may hold VALUE
+   * slots of a primitive kind: those slots are the values themselves, not
+   * references. A foreign slot is always a dyn pointer. */
+  bool ref_elem = scr_arr_elements_traced(a);
+  /* A compact reference slot is 4 bytes and its foreign payload lives out of
+   * line: those slots come from scr_arr_dense_get, which decodes either. */
+  bool narrow = a->elem == SCR_ELEM_CREF;
   if (!scr_arr_has_states(a)) {
-    for (size_t i = 0; i < end; i++) visit(scr_slot_to_ptr(a->data[i]), ctx);
+    if (ref_elem) {
+      if (narrow)
+        for (size_t i = 0; i < end; i++) visit(scr_slot_to_ptr(scr_arr_dense_get(a, i)), ctx);
+      else
+        for (size_t i = 0; i < end; i++) visit(scr_slot_to_ptr(a->data[i]), ctx);
+    }
   } else {
     const uint8_t *states = scr_arr_states_end(a);
     for (size_t i = 0; i < end; i++) {
       uint8_t state = *scr_arr_state_in(states, i);
-      if (state == SCR_ARR_VALUE || state == SCR_ARR_FOREIGN) visit(scr_slot_to_ptr(a->data[i]), ctx);
+      if (state == SCR_ARR_FOREIGN || (state == SCR_ARR_VALUE && ref_elem)) {
+        uint64_t slot = narrow ? scr_arr_dense_get(a, i) : a->data[i];
+        visit(scr_slot_to_ptr(slot), ctx);
+      }
     }
   }
   for (size_t i = 0; i < SCR_AX(a)->sparse_len; i++) {
     uint8_t state = SCR_AX(a)->sparse[i].state;
-    if (state == SCR_ARR_VALUE || state == SCR_ARR_FOREIGN) {
+    if (state == SCR_ARR_FOREIGN || (state == SCR_ARR_VALUE && ref_elem)) {
       visit(scr_slot_to_ptr(SCR_AX(a)->sparse[i].slot), ctx);
     }
   }
   for (size_t i = 0; i < SCR_AX(a)->prop_len; i++) {
-    if (SCR_AX(a)->props[i].state == SCR_ARR_VALUE) {
+    /* A named property holds the element kind's own value: a raw boolean or
+     * number for a value kind, a pointer to a collector object only for a
+     * traced reference kind. */
+    uint8_t state = SCR_AX(a)->props[i].state;
+    if (state == SCR_ARR_FOREIGN || (state == SCR_ARR_VALUE && ref_elem))
       visit(scr_slot_to_ptr(SCR_AX(a)->props[i].slot), ctx);
-    }
   }
 }
 
@@ -1616,6 +1947,10 @@ static void scr_arr_ext_free(ScrArr *a) {
   scr_arr_sparse_free(x->sparse);
   for (size_t i = 0; i < x->prop_len; i++) free(x->props[i].key);
   free(x->props);
+  /* The vector of a narrow array's foreign payloads is empty by now (the
+   * releases above); only its storage goes. */
+  free(x->foreign_values);
+  free(x->foreign_free);
   scr_mem_free(x);
 }
 
@@ -1627,6 +1962,9 @@ static inline __attribute__((always_inline)) void scr_arr_free_parts(ScrArr *a) 
 
 static void scr_arr_gc_free(void *a0) {
   ScrArr *a = (ScrArr *)a0;
+  /* A borrowed view (an inline array field) owns none of its slots. */
+  if (!scr_arr_elements_traced(a) && !(a->spare & SCR_ARR_BORROWED))
+    scr_arr_release_untraced_elements(a);
   scr_arr_free_parts(a);
 #ifdef SCR_RC_AUDIT
   scr_live_arrays--;
@@ -1635,6 +1973,14 @@ static void scr_arr_gc_free(void *a0) {
 }
 
 static ScrCycType scr_arr_cyc_type = {&scr_arr_trace_v, &scr_arr_gc_free, SCR_CYC_KIND_ARRAY};
+static ScrCycType scr_arr_cyc_valued_type = {&scr_arr_trace_v, &scr_arr_gc_free,
+                                             SCR_CYC_KIND_VALUED_ARRAY};
+/* A traced SCR_ELEM_CREF array: the collector walks its 4-byte slots
+ * itself (SCR_CYC_KIND_CREF_ARRAY), half the cache lines of the 8-byte
+ * walk, and the teardown releases nothing (the trace visits every
+ * element). */
+static ScrCycType scr_arr_cyc_cref_type = {&scr_arr_trace_v, &scr_arr_gc_free,
+                                           SCR_CYC_KIND_CREF_ARRAY};
 
 /* Inlined into each constructor like scr_arr_make: with `small`, the count
  * and `elem` constant, scr_arr_new_ops_small's size class folds to a table
@@ -1645,19 +1991,20 @@ static inline __attribute__((always_inline)) ScrArr *scr_arr_make_ops_kind(const
                                                                            uint8_t elem,
                                                                            bool arena) {
   ScrArr *a;
-  bool cyc = ops->trace != NULL;
+  bool cyc = ops->trace != NULL || scr_arr_force_cyclic[elem];
+  const ScrCycType *cyc_type = cyc ? scr_arr_cyc_desc((ScrElemKind)elem, ops) : NULL;
   /* The array starts without states: slots of the value width alone. */
   size_t unit = scr_elem_slot_width(elem);
   size_t prefix = SCR_ARR_INLINE_OFFSET + (cyc ? sizeof(ScrCycHdr) : 0);
   size_t inline_cap =
       small ? scr_arr_small_cap(prefix, unit) : scr_arr_known_cap(prefix, initial_cap, unit);
   size_t size = inline_cap ? SCR_ARR_INLINE_OFFSET + inline_cap * unit : sizeof(ScrArr);
-  a = arena ? scr_arr_arena_block(size, cyc) : NULL;
+  a = arena ? scr_arr_arena_block(size, cyc_type) : NULL;
   if (a)
     a->rc = SCR_ARENA_RC;
   else {
     if (cyc)
-      a = scr_cyc_alloc_inline(size, &scr_arr_cyc_type);
+      a = scr_cyc_alloc_inline(size, cyc_type);
     else {
       a = scr_mem_alloc_ref(size);
       if (!a) scr_arr_oom();
@@ -1734,7 +2081,7 @@ ScrArr *scr_arr_view_cref(const ScrArrOps *ops, uint32_t *slots, uint32_t len) {
   }
   a->len = len;
   a->filled = len;
-  a->spare |= SCR_ARR_FROZEN;
+  a->spare |= SCR_ARR_FROZEN | SCR_ARR_BORROWED;
   return a;
 }
 
@@ -1781,10 +2128,12 @@ static void scr_arr_release_foreign(ScrArr *a) {
   uint8_t *states = scr_arr_has_states(a) ? scr_arr_states_end(a) : NULL;
   for (size_t i = 0, end = states ? (a->len < a->cap ? a->len : a->cap) : 0; i < end; i++) {
     if (*scr_arr_state_in(states, i) != SCR_ARR_FOREIGN) continue;
-    uint64_t old = a->data[i];
+    uint64_t old = scr_arr_dense_get(a, i);
+    if (a->elem == SCR_ELEM_CREF)
+      scr_arr_foreign_drop(a, ((const uint32_t *)a->data)[i]);
     *scr_arr_state_in(states, i) = SCR_ARR_HOLE;
-    a->data[i] = 0;
-    scr_dyn_release(scr_slot_to_ptr(old));
+    scr_arr_dense_put(a, i, 0);
+    scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(old));
   }
   ScrArrExt *x = scr_arr_ext_of(a);
   for (size_t i = 0; i < x->sparse_len; i++) {
@@ -1792,7 +2141,7 @@ static void scr_arr_release_foreign(ScrArr *a) {
     uint64_t old = x->sparse[i].slot;
     x->sparse[i].state = SCR_ARR_HOLE;
     x->sparse[i].slot = 0;
-    scr_dyn_release(scr_slot_to_ptr(old));
+    scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(old));
   }
   x->foreign = false;
 }
@@ -1800,37 +2149,45 @@ static void scr_arr_release_foreign(ScrArr *a) {
 /* Releases an array's elements and ext contents (destroy's first half). */
 static void scr_arr_release_contents(ScrArr *a) {
   if (scr_arr_ext_of(a)) {
-    scr_dyn_release(scr_arr_ext_of(a)->metadata);
+    scr_dyn_consumer_ops_acquire()->release(scr_arr_ext_of(a)->metadata);
     scr_arr_ext_of(a)->metadata = NULL;
+    scr_dyn_consumer_ops_acquire()->release(scr_arr_ext_of(a)->prototype);
+    scr_arr_ext_of(a)->prototype = NULL;
     if (scr_arr_ext_of(a)->foreign) scr_arr_release_foreign(a);
   }
-  if (scr_elem_is_ref(a->elem)) {
+  if (scr_arr_needs_rc(a)) {
     size_t end = a->len < a->cap ? a->len : a->cap;
     if (a->elem == SCR_ELEM_STR) {
       /* Releasing a string runs no user code, so the slots need no clearing
        * first (and the storage cannot move under the loop); immortal strings
        * (interned characters, literals) need no call. */
-      const uint64_t *data = a->data;
+      uint64_t *data = a->data;
       /* Slots below the hole-free prefix bound hold values, as do all
-       * slots below the length of an array without states. */
+       * slots below the length of an array without states. Each slot is
+       * cleared before its release, so the collector-path teardown cannot
+       * release the same string again. */
       size_t filled = !scr_arr_has_states(a) ? end : a->filled < end ? a->filled : end;
       for (size_t i = 0; i < filled; i++) {
         ScrStr *s = (ScrStr *)scr_slot_to_ptr(data[i]);
+        data[i] = 0;
         if (s && s->rc != SIZE_MAX) scr_str_release(s);
       }
-      const uint8_t *states = scr_arr_states_end_w(a, 8);
+      uint8_t *states = scr_arr_states_end_w(a, 8);
       for (size_t i = filled; i < end; i++) {
         if (*scr_arr_state_in(states, i) != SCR_ARR_VALUE) continue;
         ScrStr *s = (ScrStr *)scr_slot_to_ptr(data[i]);
+        data[i] = 0;
+        *scr_arr_state_in(states, i) = 0;
         if (s && s->rc != SIZE_MAX) scr_str_release(s);
       }
     } else if (!scr_arr_has_states(a)) {
-      /* Each slot is cleared before its release, as with states. */
+      /* Each slot is cleared before its release, as with states. Slots are
+       * read through scr_arr_dense_get, so a 4-byte reference decodes. */
       uint8_t elem = a->elem;
       const ScrArrOps *ops = scr_arr_ops(a);
       for (size_t i = 0; i < end; i++) {
-        uint64_t old = a->data[i];
-        a->data[i] = 0;
+        uint64_t old = scr_arr_dense_get(a, i);
+        scr_arr_dense_put(a, i, 0);
         scr_elem_release_with(elem, ops, old);
       }
     } else {
@@ -1839,10 +2196,10 @@ static void scr_arr_release_contents(ScrArr *a) {
       const ScrArrOps *ops = scr_arr_ops(a);
       for (size_t i = 0; i < end; i++) {
         if (*scr_arr_state_in(states, i) != SCR_ARR_HOLE) {
-          uint64_t old = a->data[i];
+          uint64_t old = scr_arr_dense_get(a, i);
           uint8_t state = *scr_arr_state_in(states, i);
           *scr_arr_state_in(states, i) = 0;
-          a->data[i] = 0;
+          scr_arr_dense_put(a, i, 0);
           if (state == SCR_ARR_VALUE) scr_elem_release_with(elem, ops, old);
         }
       }
@@ -1865,6 +2222,10 @@ static void scr_arr_release_contents(ScrArr *a) {
       }
     }
   }
+  /* Everything was released here: a teardown that runs next (the collector
+   * path of a cycle-capable array) finds no slot to release again. */
+  a->len = 0;
+  a->filled = 0;
 }
 
 static void scr_arr_destroy(void *object) {
@@ -1907,6 +2268,9 @@ void scr_arr_subclass_init(ScrArr *a, uint8_t elem, const ScrArrOps *ops, const 
   ScrArrExt *x = scr_arr_ext(a);
   if (id == SCR_ARR_OPS_OVERFLOW) x->ops = ops;
   x->cls = cls;
+  /* Rows of an array-of-arrays subclass whose element type is not
+   * cycle-capable carry no header: the collector must not walk them. */
+  if (cyc && elem == SCR_ELEM_ARR && ops == NULL) x->untraced_rows = true;
 #ifdef SCR_RC_AUDIT
   scr_live_arrays++;
 #endif
@@ -1969,8 +2333,8 @@ void scr_arr_subclass_construct_dyn(ScrArr *a, const ScrDyn *args, bool dyn_elem
 
 static void scr_arr_set_slot(ScrArr *a, double i, uint64_t slot);
 
-static ScrArr *scr_arr_species_fill(const ScrArrClass *cls, ScrArr *result, double ctor_length,
-                                    bool with_length, bool set_length);
+static ScrArr *scr_arr_species_fill(const ScrArrClass *cls, ScrArr *self, ScrArr *result,
+                                    double ctor_length, bool with_length, bool set_length);
 static ScrArr *scr_arr_species_move(ScrArr *species, ScrArr *result, bool set_length);
 
 /* Gives an Array subclass instance holding no elements (only holes) another
@@ -1978,36 +2342,146 @@ static ScrArr *scr_arr_species_move(ScrArr *species, ScrArr *result, bool set_le
 static void scr_arr_retype_empty(ScrArr *a, uint8_t elem, const ScrArrOps *ops) {
   uint32_t len = a->len;
   ScrArrExt *x = scr_arr_ext_of(a);
-  const ScrArrClass *cls = x->cls;
-  scr_arr_free_parts(a);
-  a->data = NULL;
-  a->len = a->cap = a->filled = 0;
+  const ScrArrClass *cls = x ? x->cls : NULL;
+  const uint8_t old_elem = a->elem;
+  const ScrArrOps *old_ops = scr_arr_ops(a);
+  /* The species result keeps the state its constructor installed: a
+   * replaced prototype especially, which Node's retyped result inherits
+   * from the constructor call. Only the element storage is replaced, and no
+   * collection may run between unlinking an edge and releasing its payload. */
+  scr_cyc_suspend();
+  if (x != NULL) {
+    const size_t n = x->sparse_len + x->prop_len;
+    uint64_t *payloads = n > 0 ? malloc(n * sizeof *payloads) : NULL;
+    uint8_t *states = n > 0 ? malloc(n) : NULL;
+    if (n > 0 && (payloads == NULL || states == NULL)) scr_arr_oom();
+    /* Out-of-line named properties and sparse slots carry the OLD element
+     * kind's payloads, and they are edges the collector traces while the
+     * array is a candidate. Unlink every edge first (a hole state and a null
+     * slot), then release: a release may run a collection synchronously, and
+     * a trace must never see a pointer this cleanup is about to free. */
+    size_t at = 0;
+    for (size_t i = 0; i < x->sparse_len; i++, at++) {
+      states[at] = x->sparse[i].state;
+      payloads[at] = x->sparse[i].slot;
+      x->sparse[i].state = SCR_ARR_HOLE;
+      x->sparse[i].slot = 0;
+    }
+    for (size_t i = 0; i < x->prop_len; i++, at++) {
+      states[at] = x->props[i].state;
+      payloads[at] = x->props[i].slot;
+      x->props[i].state = SCR_ARR_HOLE;
+      x->props[i].slot = 0;
+    }
+    /* The dense slots are holes (the caller checked), so freeing the
+     * allocation releases no payload; the extension's pointer word is
+     * re-created around the same extension below. */
+    if (!scr_arr_inline(a) && a->data != NULL) scr_mem_free(scr_arr_alloc_start(a));
+    a->data = NULL;
+    a->len = a->cap = a->filled = 0;
+    /* No dense storage is left to describe: a collection during the releases
+     * below must not compute state or inline addresses from the old flags. */
+    a->spare = (uint16_t)SCR_ARR_HAS_EXT;
+    for (size_t i = 0; i < n; i++) {
+      if (states[i] == SCR_ARR_VALUE)
+        scr_elem_release_with(old_elem, old_ops, payloads[i]);
+      else if (states[i] == SCR_ARR_FOREIGN)
+        scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(payloads[i]));
+    }
+    for (size_t i = 0; i < x->prop_len; i++) free(x->props[i].key);
+    scr_arr_sparse_free(x->sparse);
+    free(x->props);
+    x->sparse = NULL;
+    x->sparse_len = x->sparse_cap = 0;
+    x->props = NULL;
+    x->prop_len = x->prop_cap = 0;
+    x->foreign = false;
+    free(payloads);
+    free(states);
+  } else if (!scr_arr_inline(a) && a->data != NULL) {
+    scr_mem_free(scr_arr_alloc_start(a));
+    a->data = NULL;
+    a->len = a->cap = a->filled = 0;
+  }
   a->elem = elem;
   uint32_t id = ops ? scr_arr_ops_id(ops) : 0;
-  a->spare = (uint16_t)(id << SCR_ARR_OPS_SHIFT);
-  x = scr_arr_ext(a);
-  if (id == SCR_ARR_OPS_OVERFLOW) x->ops = ops;
-  x->cls = cls;
+  a->spare = (uint16_t)((id << SCR_ARR_OPS_SHIFT) | (x != NULL ? SCR_ARR_HAS_EXT : 0));
+  if (x != NULL) {
+    char *start = scr_mem_alloc(SCR_ARR_EXT_PREFIX);
+    if (!start) scr_arr_oom();
+    memcpy(start, &x, sizeof x);
+    a->data = (uint64_t *)(start + SCR_ARR_EXT_PREFIX);
+    if (id == SCR_ARR_OPS_OVERFLOW) x->ops = ops;
+    x->cls = cls;
+    /* The new element type decides whether its rows carry the collector
+     * header, exactly as scr_arr_subclass_init does for a fresh instance. */
+    x->untraced_rows = a->cyc && elem == SCR_ELEM_ARR && ops == NULL;
+  }
   scr_arr_set_len(a, (double)len);
+  scr_cyc_resume();
+}
+
+/* Whether the species constructor Node resolves is this class. Get(recv,
+ * "constructor") walks the instance's prototype chain, so a prototype the
+ * program replaced (in the class's constructor, say) can answer another
+ * constructor; Node's ArraySpeciesCreate then builds a plain array, and that
+ * result must not carry the replaced prototype. */
+static bool scr_arr_species_is_class(ScrArr *recv, const ScrArrClass *cls) {
+  ScrArrExt *x = scr_arr_ext_of(recv);
+  if (x == NULL || x->prototype == NULL) return true;
+  if (cls == NULL || cls->name == NULL) return false;
+  ScrDyn *cur = scr_dyn_retain(x->prototype);
+  bool same = false;
+  for (int hop = 0; cur != NULL && hop < 16; hop++) {
+    if (cur->kind != SCR_DYN_OBJ && cur->kind != SCR_DYN_FUNC && cur->kind != SCR_DYN_ARR &&
+        cur->kind != SCR_DYN_HANDLE)
+      break;
+    ScrDyn *ctor = scr_dyn_obj_get(cur, "constructor", 11); /* borrowed */
+    if (ctor != NULL) {
+      /* The constructor's own class name: scr_dyn_class_name walks an
+       * object's prototype chain, which a class constructor value does not
+       * carry its name on. A class value is identified by its class object. */
+      const char *name = ctor->kind == SCR_DYN_FUNC && ctor->v.fn.class_obj != NULL
+                             ? ctor->v.fn.name
+                             : NULL;
+      same = name != NULL && strcmp(name, cls->name) == 0;
+      break;
+    }
+    ScrDyn *next = scr_dyn_get_prototype(cur);
+    scr_dyn_consumer_ops_acquire()->release(cur);
+    cur = next;
+  }
+  if (cur != NULL) scr_dyn_consumer_ops_acquire()->release(cur);
+  /* A replaced prototype whose chain does not name this class as its
+   * constructor makes Node's species the Array constructor; the result must
+   * not inherit the replaced prototype. */
+  return same;
 }
 
 ScrArr *scr_arr_species_adopt(ScrArr *recv, ScrArr *result, double ctor_length, bool set_length) {
   const ScrArrClass *cls = scr_arr_class_of(recv);
-  if (cls == NULL) return result;
+  if (cls == NULL || !scr_arr_species_is_class(recv, cls)) return result;
   if (ctor_length < 0) ctor_length = (double)result->len;
-  return scr_arr_species_fill(cls, result, ctor_length, true, set_length);
+  return scr_arr_species_fill(cls, recv, result, ctor_length, true, set_length);
 }
 
 ScrArr *scr_arr_species_create(ScrArr *recv, double ctor_length) {
   const ScrArrClass *cls = scr_arr_class_of(recv);
-  if (cls == NULL) return scr_arr_retain(recv);
+  if (cls == NULL || !scr_arr_species_is_class(recv, cls)) {
+    /* Node's Array species: a plain array of the receiver's length. */
+    ScrArr *plain = scr_arr_new((ScrElemKind)recv->elem, 0);
+    if (ctor_length > 0) scr_arr_set_len(plain, ctor_length);
+    return plain;
+  }
   if (cls->species == NULL) {
     static const char msg[] =
         "this Array subclass's constructor cannot construct a species result (Symbol.species)";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
     return scr_arr_retain(recv);
   }
-  ScrArr *species = cls->species(ctor_length, true);
+  /* The species pointer is an owning wrapper: it releases the receiver it is
+   * given, as the field lister's does, so the receiver is passed owned. */
+  ScrArr *species = cls->species(scr_arr_retain(recv), ctor_length, true);
   if (scr_exc_pending()) {
     scr_arr_release(species);
     return scr_arr_retain(recv);
@@ -2021,18 +2495,20 @@ ScrArr *scr_arr_species_finish(ScrArr *species, ScrArr *result, bool set_length)
 }
 
 ScrArr *scr_arr_class_construct_adopt(const ScrArrClass *cls, ScrArr *result, double ctor_length) {
-  return scr_arr_species_fill(cls, result, ctor_length < 0 ? 0 : ctor_length, ctor_length >= 0, true);
+  return scr_arr_species_fill(cls, NULL, result, ctor_length < 0 ? 0 : ctor_length,
+                              ctor_length >= 0, true);
 }
 
-static ScrArr *scr_arr_species_fill(const ScrArrClass *cls, ScrArr *result, double ctor_length,
-                                    bool with_length, bool set_length) {
+static ScrArr *scr_arr_species_fill(const ScrArrClass *cls, ScrArr *self, ScrArr *result,
+                                    double ctor_length, bool with_length, bool set_length) {
   if (cls->species == NULL) {
     static const char msg[] =
         "this Array subclass's constructor cannot construct a species result (Symbol.species)";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
     return result;
   }
-  ScrArr *species = cls->species(ctor_length, with_length);
+  ScrArr *species =
+      cls->species(self == NULL ? NULL : scr_arr_retain(self), ctor_length, with_length);
   if (scr_exc_pending()) {
     scr_arr_release(species);
     return result;
@@ -2079,6 +2555,24 @@ static ScrArr *scr_arr_species_move(ScrArr *species, ScrArr *result, bool set_le
   return species;
 }
 
+/* `x instanceof C` for a class declared `extends Array` inside a function:
+ * each evaluation of the class creates its own class value, which the
+ * instance carries in its `%classEnvironment` field (at `class_offset`), so
+ * the declaration's class descriptor alone cannot tell two evaluations
+ * apart. A checked-dynamic value that is a live instance of the class is
+ * compared through that field; snapshots and every other value answer false
+ * (a snapshot carries the class's name, not the class value). */
+bool scr_dyn_array_is_class_value(const ScrDyn *d, const ScrArrClass *cls, size_t class_offset,
+                                  const void *class_value) {
+  if (d == NULL) return false;
+  if (d->kind != SCR_DYN_TYPED_REF || d->v.typed_ref.array == NULL || d->v.typed_ref.record ||
+      d->v.typed_ref.klass || d->v.typed_ref.bag_class)
+    return false;
+  const ScrArr *a = d->v.typed_ref.ptr;
+  if (scr_arr_class_of(a) != cls) return false;
+  return *(const void *const *)((const char *)a + class_offset) == class_value;
+}
+
 bool scr_dyn_is_array_class(const ScrDyn *d, const ScrArrClass *cls) {
   if (d == NULL) return false;
   /* A live view of the native instance. */
@@ -2109,11 +2603,17 @@ static bool scr_arr_subclass_elements_traced(const ScrArr *a) {
 }
 
 void scr_arr_subclass_trace(void *a, ScrTraceVisit visit, void *ctx) {
-  if (scr_arr_subclass_elements_traced((ScrArr *)a)) scr_arr_trace_v(a, visit, ctx);
+  /* The array's metadata and its installed prototype are traced whatever the
+   * element type is; scr_arr_trace_v visits the elements only when their kind
+   * carries references the collector walks. */
+  scr_arr_trace_v(a, visit, ctx);
 }
 
 void scr_arr_subclass_gc_drop(ScrArr *a) {
-  if (!scr_arr_subclass_elements_traced(a)) scr_arr_release_contents(a);
+  /* Complement of scr_arr_subclass_trace: the metadata, the prototype and
+   * the traced elements were visited, so only the untraced element slots are
+   * released here. */
+  if (!scr_arr_subclass_elements_traced(a)) scr_arr_release_untraced_elements(a);
   scr_arr_free_parts(a);
   a->data = NULL;
   a->len = a->cap = a->filled = 0;
@@ -2139,9 +2639,9 @@ void scr_arr_subclass_drop(ScrArr *a) {
  * references whose release does nothing (SCR_ARR_OPS_RELEASE_NOTHING). */
 static inline bool scr_arr_releases_nothing(const ScrArr *a) {
   if (a->spare & SCR_ARR_HAS_EXT) return false;
-  if (!scr_elem_is_ref(a->elem)) return true;
-  return a->elem == SCR_ELEM_REF &&
-         scr_arr_ops_release_nothing[(uint32_t)a->spare >> SCR_ARR_OPS_SHIFT];
+  if (a->elem == SCR_ELEM_REF)
+    return scr_arr_ops_release_nothing[(uint32_t)a->spare >> SCR_ARR_OPS_SHIFT];
+  return !scr_arr_needs_rc(a);
 }
 
 void scr_arr_release(ScrArr *a) {
@@ -2220,6 +2720,35 @@ static bool scr_frozen_present(const ScrArr *a, size_t len, size_t index) {
   return scr_arr_state_at(a, index, NULL) != SCR_ARR_HOLE;
 }
 
+/* The largest present index below `before`, or SIZE_MAX when there is none.
+ * A scan of the dense states from the end, then the sorted sparse store: the
+ * same order scr_arr_next_present reads in the other direction, so a sparse
+ * array with a huge length costs its present entries, not its holes. */
+static size_t scr_frozen_prev_present(const ScrArr *a, size_t len, size_t before) {
+  /* The sparse tail's entries sit above the dense prefix, so the largest
+   * present index below `before` is there whenever the tail has one inside
+   * that bound; only otherwise does the dense scan decide. Reading the
+   * dense side first would return a smaller index and hide the write the
+   * sparse entry names. */
+  size_t pos = scr_arr_sparse_lower_bound(SCR_AX(a)->sparse, SCR_AX(a)->sparse_len, before);
+  while (pos > 0) {
+    size_t index = SCR_AX(a)->sparse[pos - 1].index;
+    if (index < len && scr_frozen_present(a, len, index)) return index;
+    pos--;
+  }
+  size_t end = a->cap < len ? a->cap : len;
+  if (before < end) end = before;
+  if (scr_arr_has_states(a)) {
+    const uint8_t *states = scr_arr_states_end(a);
+    for (size_t i = end; i > 0; i--) {
+      if (*scr_arr_state_in(states, i - 1) != SCR_ARR_HOLE) return i - 1;
+    }
+  } else if (end > 0) {
+    return end - 1;
+  }
+  return SIZE_MAX;
+}
+
 /* Each case finds the operation's first write in the order the spec makes
  * its writes, among the elements the receiver actually holds, and answers
  * SCR_FROZEN_NOOP when that walk finds no write at all — reversing an
@@ -2229,8 +2758,11 @@ static bool scr_frozen_present(const ScrArr *a, size_t len, size_t index) {
  * array that stays as it is. */
 int scr_array_frozen_guard(int op, const ScrArr *a, size_t len, double x, double y, double z) {
   switch (op) {
-  case 0:
-    if (x >= 0 && x < (double)len && x == (double)(size_t)x) scr_frozen_read_only(x);
+  case 0: /* a set of an index the array holds is read-only; one it does not
+           * hold (or a non-index property) is a new property. */
+    if (x >= 0 && x < (double)len && x == (double)(size_t)x &&
+        scr_frozen_present(a, len, (size_t)x))
+      scr_frozen_read_only(x);
     else scr_frozen_not_extensible(x);
     return SCR_FROZEN_THREW;
   case 1:
@@ -2248,23 +2780,43 @@ int scr_array_frozen_guard(int op, const ScrArr *a, size_t len, double x, double
     if (y == 0) break;
     scr_frozen_not_extensible(len ? (double)len + y - 1 : 0);
     return SCR_FROZEN_THREW;
-  case 5:
+  case 5: /* a delete removes an index the array holds; deleting a hole
+           * writes nothing, so the caller's helper may run and answer like
+           * Node's successful delete. */
     if (!(x >= 0 && x < (double)len && x == (double)(size_t)x)) return SCR_FROZEN_RUN;
+    if (!scr_frozen_present(a, len, (size_t)x)) return SCR_FROZEN_RUN;
     scr_frozen_undeletable(x);
     return SCR_FROZEN_THREW;
   case 7: { /* reverse: each pair swaps, and a hole paired with a hole is
-             * no write; the middle of an odd length is never written. */
-    for (size_t lower = 0; lower < len / 2; lower++) {
-      size_t upper = len - 1 - lower;
-      bool lower_p = scr_frozen_present(a, len, lower);
-      bool upper_p = scr_frozen_present(a, len, upper);
-      if (lower_p && upper_p) scr_frozen_read_only((double)lower);
-      else if (lower_p) scr_frozen_undeletable((double)lower);
-      else if (upper_p) scr_frozen_not_extensible((double)lower);
-      else continue;
+             * no write; the middle of an odd length is never written. Walk
+             * the pairs a present element names, lowest first, never the
+             * holes between them. */
+    if (a == NULL) {
+      if (len < 2) return SCR_FROZEN_RUN;
+      scr_frozen_read_only(0);
       return SCR_FROZEN_THREW;
     }
-    return a == NULL ? SCR_FROZEN_RUN : SCR_FROZEN_NOOP;
+    /* The first pair in spec order (lowest index first) that writes is the
+     * one whose lower half is the lowest of the present entries' lower
+     * halves. */
+    size_t first = SIZE_MAX;
+    for (double at = scr_arr_next_present(a, 0); at < (double)len;
+         at = scr_arr_next_present(a, at + 1)) {
+      size_t lower = (size_t)at;
+      size_t upper = len - 1 - lower;
+      if (lower == upper) continue; /* the middle of an odd length */
+      if (lower > upper) lower = upper; /* this entry is the pair's upper half */
+      if (lower < first) first = lower;
+    }
+    if (first == SIZE_MAX) return SCR_FROZEN_NOOP;
+    size_t upper = len - 1 - first;
+    if (scr_frozen_present(a, len, first)) {
+      if (scr_frozen_present(a, len, upper)) scr_frozen_read_only((double)first);
+      else scr_frozen_undeletable((double)first);
+    } else {
+      scr_frozen_not_extensible((double)first);
+    }
+    return SCR_FROZEN_THREW;
   }
   case 8: { /* fill: the range's first index, present or not, decides. */
     size_t k = scr_frozen_relative_index(x, len), final = scr_frozen_relative_index(y, len);
@@ -2278,19 +2830,48 @@ int scr_array_frozen_guard(int op, const ScrArr *a, size_t len, double x, double
     size_t final = scr_frozen_relative_index(z, len);
     if (final <= from || len <= to) return a == NULL ? SCR_FROZEN_RUN : SCR_FROZEN_NOOP;
     size_t count = final - from < len - to ? final - from : len - to;
-    /* An overlapping copy toward the end writes its last index first. */
+    /* An overlapping copy toward the end writes its last index first. A
+     * step writes when the source or the target it names is present, so the
+     * first write is the first (or, backwards, the last) present index of
+     * either range, found through the sparse store rather than by visiting
+     * the holes between them. */
     bool backwards = from < to && to < from + count;
-    for (size_t step = 0; step < count; step++) {
-      size_t k = backwards ? count - 1 - step : step;
-      bool source_p = scr_frozen_present(a, len, from + k);
-      bool target_p = scr_frozen_present(a, len, to + k);
-      if (!source_p && !target_p) continue;
-      if (!source_p) scr_frozen_undeletable((double)(to + k));
-      else if (target_p) scr_frozen_read_only((double)(to + k));
-      else scr_frozen_not_extensible((double)(to + k));
+    if (a == NULL) {
+      scr_frozen_read_only((double)(to + (backwards ? count - 1 : 0)));
       return SCR_FROZEN_THREW;
     }
-    return a == NULL ? SCR_FROZEN_RUN : SCR_FROZEN_NOOP;
+    bool found = false;
+    size_t hit = 0;
+    if (backwards) {
+      size_t source = scr_frozen_prev_present(a, len, from + count);
+      size_t target = scr_frozen_prev_present(a, len, to + count);
+      if (source != SIZE_MAX && source >= from && (!found || source - from > hit)) {
+        hit = source - from;
+        found = true;
+      }
+      if (target != SIZE_MAX && target >= to && (!found || target - to > hit)) {
+        hit = target - to;
+        found = true;
+      }
+    } else {
+      double source = scr_arr_next_present(a, (double)from);
+      double target = scr_arr_next_present(a, (double)to);
+      if (source < (double)(from + count) && (!found || source - (double)from < (double)hit)) {
+        hit = (size_t)(source - (double)from);
+        found = true;
+      }
+      if (target < (double)(to + count) && (!found || target - (double)to < (double)hit)) {
+        hit = (size_t)(target - (double)to);
+        found = true;
+      }
+    }
+    if (!found) return SCR_FROZEN_NOOP;
+    bool source_p = scr_frozen_present(a, len, from + hit);
+    bool target_p = scr_frozen_present(a, len, to + hit);
+    if (!source_p) scr_frozen_undeletable((double)(to + hit));
+    else if (target_p) scr_frozen_read_only((double)(to + hit));
+    else scr_frozen_not_extensible((double)(to + hit));
+    return SCR_FROZEN_THREW;
   }
   case 10: {
     size_t start = scr_frozen_relative_index(x, len);
@@ -2318,11 +2899,7 @@ int scr_array_frozen_guard(int op, const ScrArr *a, size_t len, double x, double
   }
   case 11: { /* the default sort: one element (or none) is written none. */
     if (len < 2) return a == NULL ? SCR_FROZEN_RUN : SCR_FROZEN_NOOP;
-    if (a != NULL) {
-      bool any = false;
-      for (size_t i = 0; i < len && !any; i++) any = scr_frozen_present(a, len, i);
-      if (!any) return SCR_FROZEN_NOOP;
-    }
+    if (a != NULL && scr_arr_next_present(a, 0) >= (double)len) return SCR_FROZEN_NOOP;
     /* The sorted values are written from index 0 up. */
     if (scr_frozen_present(a, len, 0)) scr_frozen_read_only(0);
     else scr_frozen_not_extensible(0);
@@ -2416,10 +2993,10 @@ void scr_arr_set_len(ScrArr *a, double length) {
        * length drops first, so a release that reads the array sees the
        * values that remain. */
       a->len = (uint32_t)next;
-      if (scr_elem_is_ref(a->elem)) {
+      if (scr_arr_needs_rc(a)) {
         for (size_t i = dense_stop; i < dense_end; i++) {
-          uint64_t old = a->data[i];
-          a->data[i] = 0;
+          uint64_t old = scr_arr_dense_get(a, i);
+          scr_arr_dense_put(a, i, 0);
           scr_elem_release(a, old);
         }
       } else if (dense_stop < dense_end) {
@@ -2427,13 +3004,15 @@ void scr_arr_set_len(ScrArr *a, double length) {
       }
       return;
     }
-    if (scr_elem_is_ref(a->elem) || scr_arr_may_hold_foreign(a)) {
+    if (scr_arr_needs_rc(a) || scr_arr_may_hold_foreign(a)) {
       for (size_t i = dense_stop; i < dense_end; i++) {
         if (*scr_arr_state_ptr(a, i) != SCR_ARR_HOLE) {
-          uint64_t old = a->data[i];
+          uint64_t old = scr_arr_dense_get(a, i);
           uint8_t state = *scr_arr_state_ptr(a, i);
+          if (state == SCR_ARR_FOREIGN && a->elem == SCR_ELEM_CREF)
+            scr_arr_foreign_drop(a, ((const uint32_t *)a->data)[i]);
           *scr_arr_state_ptr(a, i) = 0;
-          a->data[i] = 0;
+          scr_arr_dense_put(a, i, 0);
           scr_arr_release_state_slot(a, old, state);
         }
       }
@@ -2495,6 +3074,28 @@ void scr_arr_copy_range_ex(ScrArr *dst, size_t dst_start, const ScrArr *src,
                            size_t src_start, size_t count, bool reverse,
                            bool materialize_holes) {
   if (count == 0) return;
+  /* An int32 array's copy into a double array converts each element: the
+   * result escapes as an ordinary number[]. */
+  if (src->elem == SCR_ELEM_I32 && dst->elem == SCR_ELEM_F64) {
+    /* State bytes keep a copied hole a hole rather than reading an
+     * uninitialized slot as a value. */
+    scr_arr_need_states(dst);
+    size_t end = dst_start + count;
+    if (end > dst->len) dst->len = (uint32_t)end;
+    for (size_t k = 0; k < count; k++) {
+      size_t si = reverse ? src_start + count - 1 - k : src_start + k;
+      uint64_t slot;
+      uint8_t state = scr_arr_state_at(src, si, &slot);
+      if (state == SCR_ARR_HOLE) {
+        if (materialize_holes)
+          scr_arr_replace_state_owned(dst, dst_start + k, 0, SCR_ARR_UNDEFINED);
+        continue;
+      }
+      scr_arr_replace_state_owned(dst, dst_start + k, state == SCR_ARR_VALUE ? slot : 0, state);
+    }
+    scr_arr_refill_to(dst, end);
+    return;
+  }
   scr_arr_copy_range_states(dst, dst_start, src, src_start, count, reverse, materialize_holes);
   scr_arr_refill_to(dst, dst_start + count);
 }
@@ -2568,8 +3169,8 @@ ScrArr *scr_arr_copy_within(ScrArr *a, double target, double start, double end) 
   size_t count = last > from ? last - from : 0;
   if (count > a->len - to) count = a->len - to;
   if (count == 0 || from == to) return scr_arr_retain(a);
-  if (!scr_elem_is_ref(a->elem) && from < a->cap && count <= a->cap - from &&
-      to < a->cap && count <= a->cap - to) {
+  if (!scr_arr_needs_rc(a) && !scr_arr_may_hold_foreign(a) && from < a->cap &&
+      count <= a->cap - from && to < a->cap && count <= a->cap - to) {
     /* Values moved within the hole-free prefix keep it. */
     size_t f = a->filled;
     scr_arr_move_dense(a, to, from, count);
@@ -2600,7 +3201,13 @@ static ScrArr *scr_arr_fill_slot(ScrArr *a, uint64_t slot, uint8_t state,
   size_t from = scr_arr_relative_index(start, a->len);
   size_t until = scr_arr_relative_index(end, a->len);
   if (from >= until) return scr_arr_retain(a);
-  bool refs = scr_elem_is_ref(a->elem);
+  /* A flagged array's present undefined IS its NULL slot (SCR_ARR_OPS_
+   * NULL_IS_UNDEF): filling with it stays state-free and hole-free. */
+  if (state == SCR_ARR_UNDEFINED && scr_arr_null_is_undef(a)) {
+    state = SCR_ARR_VALUE;
+    slot = 0;
+  }
+  bool refs = scr_arr_needs_rc(a);
   if (scr_arr_dense_ok(a, until, until - from)) scr_arr_grow_dense(a, until);
   if (state != SCR_ARR_VALUE) scr_arr_need_states(a);
   if (!refs && until <= a->cap && !scr_arr_may_hold_foreign(a)) {
@@ -2670,7 +3277,7 @@ static double *scr_arr_coerced_numbers(const ScrArr *a, size_t *count) {
       out[i] = scr_arr_foreign_conversions()->to_number(held[i]);
       failed = scr_exc_pending();
     }
-    scr_dyn_release(held[i]);
+    scr_dyn_consumer_ops_acquire()->release(held[i]);
   }
   free(held);
   if (failed) {
@@ -2871,7 +3478,7 @@ double scr_arr_get_number(const ScrArr *a, double i) {
     /* The conversion can call user code that removes the element. */
     ScrDyn *value = scr_dyn_retain(scr_slot_to_ptr(slot));
     double number = scr_arr_foreign_conversions()->to_number(value);
-    scr_dyn_release(value);
+    scr_dyn_consumer_ops_acquire()->release(value);
     return number;
   }
   return state == SCR_ARR_VALUE ? scr_slot_to_f64(slot) : NAN;
@@ -2922,6 +3529,10 @@ void *scr_arr_get_ref(ScrArr *a, double i) {
   else if (a->elem == SCR_ELEM_BYTES) scr_bytes_retain((ScrBytes *)p);
   else if (a->elem == SCR_ELEM_REF) p = scr_arr_ops(a)->retain(p);
   else if (a->elem == SCR_ELEM_ARR) scr_arr_retain((ScrArr *)p);
+  else if (a->elem == SCR_ELEM_CREF) {
+    const ScrArrOps *ops = scr_arr_ops(a);
+    if (ops != NULL && !scr_arr_ops_release_nothing_flag(ops)) p = ops->retain(p);
+  }
   return p;
 }
 
@@ -2973,6 +3584,12 @@ void scr_arr_set_undefined(ScrArr *a, double i) {
     scr_arr_prop_set_undefined(a, i);
     return;
   }
+  if (scr_arr_null_is_undef(a)) {
+    /* The element type's NULL slot is the present undefined: store it as a
+     * value, so the array keeps no state bytes and `filled == len`. */
+    scr_arr_set_slot(a, i, 0);
+    return;
+  }
   scr_arr_need_states(a);
   if (idx >= a->len) a->len = idx + 1;
   scr_arr_replace_state_owned(a, idx, 0, SCR_ARR_UNDEFINED);
@@ -2986,9 +3603,11 @@ bool scr_arr_set_foreign(ScrArr *a, double i, ScrDyn *v) {
     return true;
   }
   /* A foreign element keeps a pointer in its slot: int32 slots widen to
-   * doubles first, and 1-byte and compact slots cannot hold one. */
+   * doubles first, and a 1-byte boolean slot cannot hold one. A compact
+   * reference slot is 4 bytes too, so its payload lives in the array's
+   * out-of-line side table (scr_arr_foreign_publish). */
   if (a->elem == SCR_ELEM_I32) scr_arr_widen_i32(a);
-  if (scr_arr_slot_width(a) != sizeof(uint64_t)) return false;
+  if (a->elem == SCR_ELEM_BOOL) return false;
   __atomic_store_n(&scr_arr_conversions, &scr_arr_dyn_conversions, __ATOMIC_RELAXED);
   scr_dyn_retain(v);
   scr_arr_need_states(a);
@@ -3008,12 +3627,12 @@ ScrDyn *scr_arr_get_foreign(const ScrArr *a, double i) {
 void scr_arr_foreign_throw(const ScrArr *a, double i, const ScrStr *want) {
   ScrDyn *value = scr_arr_get_foreign(a, i);
   scr_dyn_check_fail(NULL, want->data, value ? value : scr_dyn_undefined());
-  scr_dyn_release(value);
+  scr_dyn_consumer_ops_acquire()->release(value);
 }
 
 void scr_dyn_foreign_throw(ScrDyn *value, const char *want) {
   scr_dyn_check_fail(NULL, want, value);
-  scr_dyn_release(value);
+  scr_dyn_consumer_ops_acquire()->release(value);
 }
 
 bool scr_arr_delete(ScrArr *a, double i) {
@@ -3203,7 +3822,7 @@ static double scr_arr_unshift_slot(ScrArr *a, uint64_t slot) {
   if (scr_arr_is_dense(a) && scr_arr_open_head(a, 1)) {
     /* The prefix stays put in front of the new first value. */
     size_t f = a->filled;
-    a->data[0] = slot;
+    scr_arr_dense_put(a, 0, slot);
     if (scr_arr_has_states(a)) *scr_arr_state_ptr(a, 0) = SCR_ARR_VALUE;
     a->len++;
     a->filled = (uint32_t)(f + 1);
@@ -3343,15 +3962,22 @@ double scr_arr_unshift_spread(ScrArr *a, const ScrArr *src) {
   return SCR_ARR_LEN_F64(a->len);
 }
 
+/* Swaps two dense slot payloads without decoding them: a narrow array's
+ * SCR_ARR_FOREIGN slot holds a token into the array's own side vector, which
+ * stays valid where it moves. */
+static inline void scr_arr_dense_swap(ScrArr *a, size_t i, size_t j) {
+  size_t width = scr_arr_slot_width(a);
+  uint8_t *left = scr_arr_dense_at(a, i), *right = scr_arr_dense_at(a, j);
+  uint8_t tmp[sizeof(uint64_t)];
+  memcpy(tmp, left, width);
+  memcpy(left, right, width);
+  memcpy(right, tmp, width);
+}
+
 ScrArr *scr_arr_reverse(ScrArr *a) {
   size_t len = a->len;
   if (!scr_arr_has_states(a)) {
-    for (size_t i = 0; i < len / 2; i++) {
-      size_t j = len - i - 1;
-      uint64_t slot = scr_arr_dense_get(a, i);
-      scr_arr_dense_put(a, i, scr_arr_dense_get(a, j));
-      scr_arr_dense_put(a, j, slot);
-    }
+    for (size_t i = 0; i < len / 2; i++) scr_arr_dense_swap(a, i, len - i - 1);
     return scr_arr_retain(a);
   }
   if (scr_arr_is_dense(a)) {
@@ -3360,9 +3986,7 @@ ScrArr *scr_arr_reverse(ScrArr *a) {
     uint8_t *states = scr_arr_states_end(a);
     for (size_t i = 0; i < len / 2; i++) {
       size_t j = len - i - 1;
-      uint64_t slot = scr_arr_dense_get(a, i);
-      scr_arr_dense_put(a, i, scr_arr_dense_get(a, j));
-      scr_arr_dense_put(a, j, slot);
+      scr_arr_dense_swap(a, i, j);
       uint8_t state = *scr_arr_state_in(states, i);
       *scr_arr_state_in(states, i) = *scr_arr_state_in(states, j);
       *scr_arr_state_in(states, j) = state;
@@ -3499,12 +4123,15 @@ ScrArr *scr_arr_splice(ScrArr *a, double start, double deleteCount) {
   /* A dense receiver bounds the removed range by its own packed storage;
    * otherwise the range may be mostly holes, so the capacity is a hint. */
   size_t hint = scr_arr_is_dense(a) || n <= SCR_ARR_DENSE_LIMIT ? n : SCR_ARR_DENSE_LIMIT;
-  ScrArr *out =
-      scr_arr_has_ops(a)
-          ? scr_arr_new_ops(scr_arr_ops(a), hint ? hint : 1)
-          : scr_arr_new(a->elem, hint ? hint : 1);
+  ScrArr *out = scr_arr_has_ops(a)
+                    ? scr_arr_new_ops(scr_arr_ops(a), hint ? hint : 1)
+                    : scr_arr_new(scr_arr_copy_kind(a), hint ? hint : 1);
   size_t old_len = a->len;
-  if (scr_arr_is_dense(a)) {
+  /* The dense path moves slots without touching ownership: it cannot move an
+   * int32 source into the double result, and a narrow array's foreign
+   * payload lives out of line, so those take the element-wise path. */
+  if (scr_arr_is_dense(a) && a->elem != SCR_ELEM_I32 &&
+      !(a->elem == SCR_ELEM_CREF && scr_arr_may_hold_foreign(a))) {
     if (n) {
       scr_arr_inherit_foreign(out, a);
       /* The removed elements keep their states unless all are values. */
@@ -3563,6 +4190,60 @@ ScrArr *scr_arr_splice(ScrArr *a, double start, double deleteCount) {
   return out;
 }
 
+/* An int32 receiver's copying methods answer double arrays, so an argument
+ * array (or the receiver's own slice) has 8-byte slots while the receiver's
+ * are 4: those splices rebuild the receiver element by element, holes and
+ * present undefined included, and answer the removed values as a double
+ * array. Reads both sources before the receiver's storage moves. */
+static ScrArr *scr_arr_splice_insert_i32(ScrArr *a, size_t from, size_t n, const ScrArr *items) {
+  size_t old_len = a->len, add = items->len;
+  size_t next_len = old_len - n + add;
+  uint64_t *vals = old_len ? scr_mem_alloc(old_len * sizeof *vals) : NULL;
+  uint8_t *states = old_len ? scr_mem_alloc(old_len) : NULL;
+  if (old_len && (!vals || !states)) scr_arr_oom();
+  for (size_t i = 0; i < old_len; i++) states[i] = scr_arr_state_at(a, i, &vals[i]);
+  uint64_t *adds = add ? scr_mem_alloc(add * sizeof *adds) : NULL;
+  uint8_t *add_states = add ? scr_mem_alloc(add) : NULL;
+  if (add && (!adds || !add_states)) scr_arr_oom();
+  for (size_t i = 0; i < add; i++) add_states[i] = scr_arr_state_at(items, i, &adds[i]);
+  ScrArr *removed = scr_arr_new(SCR_ELEM_F64, n ? n : 1);
+  for (size_t i = 0; i < n; i++) {
+    uint8_t state = states[from + i];
+    scr_arr_store_state_owned(removed, i, state == SCR_ARR_VALUE ? vals[from + i] : 0, state);
+  }
+  removed->len = (uint32_t)n;
+  scr_arr_refill(removed);
+  ScrArrStorage old = scr_arr_take_storage(a);
+  a->len = 0;
+  for (size_t k = 0; k < next_len; k++) {
+    uint8_t state;
+    uint64_t value;
+    if (k < from) {
+      state = states[k];
+      value = vals[k];
+    } else if (k < from + add) {
+      /* The inserted range is iterated, as a spread is: a hole in it is a
+       * present undefined. */
+      state = add_states[k - from];
+      value = adds[k - from];
+      if (state == SCR_ARR_HOLE) state = SCR_ARR_UNDEFINED;
+    } else {
+      size_t j = k - add + n;
+      state = states[j];
+      value = vals[j];
+    }
+    scr_arr_store_state_owned(a, k, state == SCR_ARR_VALUE ? value : 0, state);
+  }
+  a->len = (uint32_t)next_len;
+  scr_arr_free_storage(&old);
+  scr_arr_refill(a);
+  scr_mem_free(vals);
+  scr_mem_free(states);
+  scr_mem_free(adds);
+  scr_mem_free(add_states);
+  return removed;
+}
+
 /* Insert the evaluated arguments at the original start position. The first
  * splice moves removed slots out, and the second moves the remaining tail
  * out. Appending items follows array iteration (a hole becomes undefined);
@@ -3578,19 +4259,27 @@ ScrArr *scr_arr_splice_insert(ScrArr *a, double start, double deleteCount,
   size_t n = d0 <= 0 ? 0 : d0 >= avail ? (size_t)avail : (size_t)d0;
   if (items->len > SCR_ARR_MAX_LENGTH - (a->len - n)) scr_arr_oom();
   size_t add = items->len, next_len = a->len - n + add;
-  if (scr_arr_is_dense(a) && scr_arr_is_dense(items) &&
+  /* An int32 receiver's slots are 4 bytes and every copying method (and so
+   * its own slice) answers doubles: rebuild it element-wise. */
+  if (a->elem == SCR_ELEM_I32) return scr_arr_splice_insert_i32(a, from, n, items);
+  /* An aliased argument (a direct self-spread runtime call) is snapshotted
+   * before the receiver changes; both paths below take the snapshot. */
+  ScrArr *snapshot = NULL;
+  if (items == a) {
+    snapshot = scr_arr_slice(a, 0, INFINITY);
+    items = snapshot;
+    add = items->len;
+    next_len = a->len - n + add;
+  }
+  if (scr_arr_is_dense(a) && scr_arr_is_dense(items) && items->elem == a->elem &&
+      !(a->elem == SCR_ELEM_CREF && scr_arr_may_hold_foreign(a)) &&
       scr_arr_dense_ok(a, next_len, add)) {
-    /* Snapshot an aliased argument before changing the receiver. Ordinary
-     * callers have already materialized variadic arguments, so this copy
-     * is needed only by direct self-spread runtime callers. */
-    ScrArr *snapshot = items == a ? scr_arr_slice(a, 0, INFINITY) : NULL;
-    if (snapshot) items = snapshot;
     /* Holes and present undefined among the items become present
      * undefined: the receiver needs states, before its elements move. */
     if (!scr_arr_dense_run_values(items, 0, add)) scr_arr_need_states(a);
     ScrArr *removed = scr_arr_has_ops(a)
         ? scr_arr_new_ops(scr_arr_ops(a), n)
-        : scr_arr_new(a->elem, n);
+        : scr_arr_new(scr_arr_copy_kind(a), n);
     if (n) {
       scr_arr_inherit_foreign(removed, a);
       if (!scr_arr_dense_run_values(a, from, n)) scr_arr_add_states(removed);
@@ -3614,6 +4303,7 @@ ScrArr *scr_arr_splice_insert(ScrArr *a, double start, double deleteCount,
   scr_arr_push_spread(a, items);
   scr_arr_concat_copy(a, tail);
   scr_arr_release(tail);
+  scr_arr_release(snapshot);
   return removed;
 }
 
@@ -3635,11 +4325,13 @@ void scr_arr_splice_drop(ScrArr *a, double start, double deleteCount, size_t cou
   size_t n = d0 <= 0 ? 0 : d0 >= avail ? (size_t)avail : (size_t)d0;
   if (count > SCR_ARR_MAX_LENGTH - (a->len - n)) scr_arr_oom();
   size_t next_len = a->len - n + count;
-  bool refs = scr_elem_is_ref(a->elem);
-  if (!scr_arr_is_dense(a) || !scr_arr_dense_ok(a, next_len, count)) {
+  bool refs = scr_arr_needs_rc(a);
+  bool may_hold_foreign_narrow = a->elem == SCR_ELEM_CREF && scr_arr_may_hold_foreign(a);
+  if (!scr_arr_is_dense(a) || may_hold_foreign_narrow ||
+      !scr_arr_dense_ok(a, next_len, count)) {
     ScrArr *items = scr_arr_has_ops(a)
         ? scr_arr_new_ops(scr_arr_ops(a), count)
-        : scr_arr_new(a->elem, count);
+        : scr_arr_new(scr_arr_copy_kind(a), count);
     scr_arr_push_many(items, count, slots);
     scr_arr_release(scr_arr_splice_insert(a, start, deleteCount, items));
     scr_arr_release(items);
@@ -3661,7 +4353,7 @@ void scr_arr_splice_drop(ScrArr *a, double start, double deleteCount, size_t cou
       uint8_t state = scr_arr_dense_state(a, i);
       if ((refs && state == SCR_ARR_VALUE) || state == SCR_ARR_FOREIGN) {
         removed_states[kept] = state;
-        removed[kept++] = a->data[i];
+        removed[kept++] = scr_arr_dense_get(a, i);
       }
     }
   }
@@ -3729,7 +4421,8 @@ ScrArr *scr_arr_flat_copy(const ScrArr *a, ScrArr *out, bool flatten) {
 static bool scr_arr_ref_eq(const ScrArr *a, uint64_t slot, void *v) {
   void *p = scr_slot_to_ptr(slot);
   if (a->elem == SCR_ELEM_STR) return scr_str_eq((ScrStr *)p, (ScrStr *)v);
-  if (a->elem == SCR_ELEM_REF && scr_arr_ops(a)->retain == scr_dyn_retain_v) {
+  if (a->elem == SCR_ELEM_REF && scr_dyn_consumer_ops_acquire() != NULL &&
+      scr_arr_ops(a)->retain == scr_dyn_consumer_ops_acquire()->retain_v) {
     return scr_dyn_strict_eq((ScrDyn *)p, (ScrDyn *)v);
   }
   if (a->elem == SCR_ELEM_REF && scr_arr_ops(a)->retain == scr_closure_retain_v)
@@ -3740,6 +4433,20 @@ static bool scr_arr_ref_eq(const ScrArr *a, uint64_t slot, void *v) {
 #define SCR_ARR_SCAN_VALUE(states, i) (!(states) || *scr_arr_state_in((states), (i)) == SCR_ARR_VALUE)
 
 double scr_arr_index_of_f64(ScrArr *a, double v) {
+  if (__builtin_expect(a->elem == SCR_ELEM_I32, 0)) {
+    /* The needle converts once; -0 matches 0, and NaN, a fractional value
+     * or one outside int32 cannot appear in the array. */
+    if (!(v >= -2147483648.0 && v <= 2147483647.0) || (double)(int32_t)v != v) return -1;
+    int32_t iv = (int32_t)v;
+    const int32_t *data = (const int32_t *)a->data;
+    const uint8_t *states = scr_arr_scan_states(a);
+    for (size_t i = 0; i < a->cap && i < a->len; i++)
+      if (SCR_ARR_SCAN_VALUE(states, i) && data[i] == iv) return (double)i;
+    for (size_t i = 0; i < SCR_AX(a)->sparse_len; i++)
+      if (SCR_AX(a)->sparse[i].state == SCR_ARR_VALUE && (int32_t)scr_slot_to_f64(SCR_AX(a)->sparse[i].slot) == iv)
+        return (double)SCR_AX(a)->sparse[i].index;
+    return -1;
+  }
   const uint8_t *states = scr_arr_scan_states(a);
   for (size_t i = 0; i < a->cap && i < a->len; i++) {
     if (SCR_ARR_SCAN_VALUE(states, i) && scr_slot_to_f64(a->data[i]) == v) return (double)i;
@@ -3773,6 +4480,7 @@ double scr_arr_index_of_ref(ScrArr *a, void *v) {
 }
 
 bool scr_arr_includes_f64(ScrArr *a, double v) {
+  if (__builtin_expect(a->elem == SCR_ELEM_I32, 0)) return scr_arr_index_of_f64(a, v) >= 0;
   const uint8_t *states = scr_arr_scan_states(a);
   for (size_t i = 0; i < a->cap && i < a->len; i++) {
     if (!SCR_ARR_SCAN_VALUE(states, i)) continue;
@@ -3792,7 +4500,8 @@ bool scr_arr_includes_bool(ScrArr *a, bool v) {
 }
 
 bool scr_arr_includes_ref(ScrArr *a, void *v) {
-  if (a->elem == SCR_ELEM_REF && scr_arr_ops(a)->retain == scr_dyn_retain_v) {
+  if (a->elem == SCR_ELEM_REF && scr_dyn_consumer_ops_acquire() != NULL &&
+      scr_arr_ops(a)->retain == scr_dyn_consumer_ops_acquire()->retain_v) {
     const ScrDyn *needle = (const ScrDyn *)v;
     if (needle->kind == SCR_DYN_NUM && needle->v.num != needle->v.num) {
       const uint8_t *states = scr_arr_scan_states(a);
@@ -3822,18 +4531,28 @@ static size_t scr_join_size(size_t len, size_t extra) {
 /* The builder owns the final string allocation throughout construction.
  * It has no aliases or index-cache entries, and no user callbacks run while
  * appending primitive array values. Finish by publishing the terminator. */
-static void scr_join_append(ScrStr **out, const char *bytes, size_t n) {
+/* Appends one piece, first adding its UTF-16 length to the running count:
+ * false when the result would pass Node's maximum string length (the caller
+ * throws its RangeError). `piece_units` is the piece's UTF-16 length
+ * (scr_str_units_count for a string, the byte length for formatted text). */
+static bool scr_join_append(ScrStr **out, size_t *units, const char *bytes, size_t n,
+                            size_t piece_units) {
   ScrStr *s = *out;
   size_t need = scr_join_size(s->len, n);
+  if (!scr_str_units_fit(*units + piece_units)) return false;
+  *units += piece_units;
   if (need > s->cap) {
     const size_t limit = SIZE_MAX - sizeof(ScrStr) - 1;
     size_t cap = s->cap;
-    while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
+    /* A doubling that would pass the capacity field's 31 bits takes the
+     * exact length instead (the length check above keeps it inside). */
+    while (cap < need) cap = cap > limit / 2 || cap > SCR_STR_MAX_CAP / 2 ? need : cap * 2;
     s = scr_str_regrow(s, cap);
     *out = s;
   }
   memcpy(s->data + s->len, bytes, n);
   s->len = need;
+  return true;
 }
 
 /* `a.slice(start?, end?)` — a fresh shallow copy of the index range,
@@ -3854,12 +4573,11 @@ ScrArr *scr_arr_slice(ScrArr *a, double start, double end) {
   /* A range inside packed storage copies densely; a range reaching the
    * sparse side store may be mostly holes, so its capacity is a hint. */
   size_t hint = to <= a->cap || n <= SCR_ARR_DENSE_LIMIT ? n : SCR_ARR_DENSE_LIMIT;
-  ScrArr *out =
-      scr_arr_has_ops(a)
-          ? scr_arr_new_ops(scr_arr_ops(a), hint ? hint : 1)
-          : scr_arr_new(a->elem, hint ? hint : 1);
+  ScrArr *out = scr_arr_has_ops(a)
+                    ? scr_arr_new_ops(scr_arr_ops(a), hint ? hint : 1)
+                    : scr_arr_new(scr_arr_copy_kind(a), hint ? hint : 1);
   if (to <= a->cap && to <= a->filled && scr_arr_slot_width(a) == sizeof(uint64_t) &&
-      !scr_elem_is_ref(a->elem)) {
+      !scr_arr_needs_rc(a)) {
     /* Numbers below the source's hole-free prefix: values only. */
     scr_arr_copy_slots(out->data, a->data + from, n);
     out->len = (uint32_t)n;
@@ -3867,7 +4585,10 @@ ScrArr *scr_arr_slice(ScrArr *a, double start, double end) {
     return out;
   }
   if (to <= a->cap) {
-    scr_arr_copy_dense(out, 0, a, from, n, false, false);
+    /* An int32 source converts into the double copy; other sources copy
+     * densely. */
+    if (a->elem == SCR_ELEM_I32) scr_arr_copy_range_ex(out, 0, a, from, n, false, false);
+    else scr_arr_copy_dense(out, 0, a, from, n, false, false);
     out->len = (uint32_t)n;
     /* States copied from below the source's bound are present values. */
     if (n > 0 && from < a->filled)
@@ -4067,7 +4788,7 @@ static ScrArr *scr_arr_sort_foreign(ScrArr *a, bool copy) {
     if (copy) {
       /* The values, then present undefined for every other index. */
       out = scr_arr_has_ops(a) ? scr_arr_new_ops(scr_arr_ops(a), length)
-                               : scr_arr_new(a->elem, length);
+                               : scr_arr_new(scr_arr_copy_kind(a), length);
       for (size_t i = 0; i < length; i++) {
         if (i < count) scr_arr_store_state_owned(out, i, slots[order_of[i]], states[order_of[i]]);
         else scr_arr_store_state_owned(out, i, 0, SCR_ARR_UNDEFINED);
@@ -4107,18 +4828,24 @@ static ScrArr *scr_arr_sort_foreign(ScrArr *a, bool copy) {
   free(states);
   free(keys);
   free(order_of);
-  if (failed) return copy ? scr_arr_new(a->elem, 0) : scr_arr_retain(a);
+  if (failed) return copy ? scr_arr_new(scr_arr_copy_kind(a), 0) : scr_arr_retain(a);
   return copy ? out : scr_arr_retain(a);
 }
 
 static ScrArr *scr_arr_sort_default(ScrArr *a, bool copy, ScrStr *(*text)(void *));
 
 static ScrArr *scr_arr_new_like(const ScrArr *a, size_t cap) {
-  return a->elem == SCR_ELEM_REF ? scr_arr_new_ops(scr_arr_ops(a), cap) : scr_arr_new(a->elem, cap);
+  /* A copying method's result is a fresh array the program may hold as an
+   * ordinary number[]: an int32 array's copy is a double array. Copying
+   * methods that share the ops (reference kinds) keep them. */
+  if (a->elem == SCR_ELEM_I32) return scr_arr_new(SCR_ELEM_F64, cap);
+  return scr_arr_has_ops(a) ? scr_arr_new_ops(scr_arr_ops(a), cap)
+                            : scr_arr_new(a->elem, cap);
 }
 
 ScrArr *scr_arr_sort_primitive(ScrArr *a, bool copy) {
-  if (a->elem != SCR_ELEM_STR && a->elem != SCR_ELEM_F64 && a->elem != SCR_ELEM_BOOL)
+  if (a->elem != SCR_ELEM_STR && a->elem != SCR_ELEM_F64 && a->elem != SCR_ELEM_BOOL &&
+      a->elem != SCR_ELEM_I32)
     scr_trap("scriptc: invalid primitive array ordering\n");
   if (a->len > 0 && scr_arr_may_hold_foreign(a)) return scr_arr_sort_foreign(a, copy);
   return scr_arr_sort_default(a, copy, NULL);
@@ -4155,7 +4882,7 @@ static ScrArr *scr_arr_sort_default(ScrArr *a, bool copy, ScrStr *(*text)(void *
   for (size_t i = 0; i < SCR_AX(a)->sparse_len; i++)
     if (SCR_AX(a)->sparse[i].state == SCR_ARR_VALUE) values[used++] = SCR_AX(a)->sparse[i].slot;
   ScrNumberSortKey *numbers = NULL;
-  if (a->elem == SCR_ELEM_F64 && count > 1) {
+  if ((a->elem == SCR_ELEM_F64 || a->elem == SCR_ELEM_I32) && count > 1) {
     if (count > SIZE_MAX / sizeof(*numbers)) scr_arr_oom();
     numbers = malloc(count * sizeof(*numbers));
     if (!numbers) scr_arr_oom();
@@ -4311,7 +5038,10 @@ static bool scr_sort_keys_valid(int32_t order) {
 
 static ScrSortCompare scr_sort_compare_for(const ScrArr *a, ScrClosure *f, uint32_t arity,
                                            int32_t order, ScrClosure *key) {
-  ScrSortCompare c = {f, NULL, arity, a->elem == SCR_ELEM_F64, false, order, key};
+  /* Number elements are their own keys: a double array's slots are the
+   * numbers, and an int32 array's resolve to them through scr_arr_dense_get. */
+  ScrSortCompare c = {f, NULL, arity, a->elem == SCR_ELEM_F64 || a->elem == SCR_ELEM_I32,
+                      false, order, key};
   bool multi = order >= 2;
   if (order != 0 &&
       (arity != 2 || (order != 1 && order != -1 && !scr_sort_keys_valid(order)) ||
@@ -5184,7 +5914,10 @@ void scr_bytes_sort_compare(ScrBytes *b, ScrClosure *f, uint32_t arity) {
   scr_dyn_this_push_dyn(NULL);
   bool sorted = scr_bytes_merge_sort(work2, 0, n, work1, &c);
   scr_dyn_this_pop();
-  if (sorted) {
+  /* A comparator can transfer the receiver's buffer. Node stops writing
+   * then (the detached view reports no elements), so a completed sort does
+   * not touch the storage once the view is no longer live. */
+  if (sorted && scr_bytes_view_usable(b)) {
     for (size_t i = 0; i < n; i++) scr_bytes_sort_store(b, i, scr_slot_to_f64(work1[i]));
   }
   free(work1);
@@ -5941,25 +6674,51 @@ bool scr_arr_sort_dense(ScrArr *a, ScrClosure *f, uint32_t arity, bool owned, in
   if (n < 2) return true;
   uint8_t elem = a->elem;
   const ScrArrOps *ops = scr_arr_ops(a);
-  /* Compact references sort through the snapshot path, which reads and
-   * writes 8-byte slots. */
-  if (a->rc == SIZE_MAX || elem == SCR_ELEM_CREF || !scr_arr_dense_values(a)) return false;
+  /* A narrow array's slots (compact references, int32s) and one that may
+   * hold foreign payloads sort through the snapshot path. */
+  size_t width = scr_arr_slot_width(a);
+  /* A compact reference array sorts through the snapshot path: that path
+   * already reads and writes its slots through the element accessors. */
+  if (a->rc == SIZE_MAX || !scr_arr_dense_values(a) || scr_arr_may_hold_foreign(a) ||
+      a->elem == SCR_ELEM_CREF)
+    return false;
   /* A frozen array takes the snapshot path, whose write-back throws. */
   if (scr_arr_frozen(a)) return false;
   if (n > SIZE_MAX / 2 / sizeof(uint64_t)) scr_arr_oom();
   ScrSortCompare c = scr_sort_compare_for(a, f, arity, order, key);
+  bool wide = width == sizeof(uint64_t);
   /* Nothing else can reach a private copy: its own storage is sorted, and
    * the same owned slots only permute. A keyed sort runs no user code, so
-   * it permutes a shared array's slots in place too. */
-  if (order != 0 && scr_sort_keyed(a->data, n, &c)) return true;
-  if (owned) {
-    scr_sort_slots(a->data, n, &c, false);
-    return true;
+   * it permutes a shared array's slots in place too. A narrow array's
+   * slots unpack to the 8-byte form first. */
+  if (wide) {
+    if (order != 0 && scr_sort_keyed(a->data, n, &c)) return true;
+    if (owned) {
+      scr_sort_slots(a->data, n, &c, false);
+      return true;
+    }
   }
   bool retained = !c.numbers;
   uint64_t *src = malloc(n * sizeof(*src));
   if (!src) scr_arr_oom();
-  memcpy(src, a->data, n * sizeof(*src));
+  if (wide) memcpy(src, a->data, n * sizeof(*src));
+  else for (size_t i = 0; i < n; i++) src[i] = scr_arr_dense_get(a, i);
+  if (!wide) {
+    /* The unpacked buffer: a keyed sort permutes it, and a private copy's
+     * slots are the array's own, so neither retains. The values go back into
+     * the narrow slots. */
+    if (order != 0 && scr_sort_keyed(src, n, &c)) {
+      for (size_t i = 0; i < n; i++) scr_arr_dense_put(a, i, src[i]);
+      free(src);
+      return true;
+    }
+    if (owned) {
+      scr_sort_slots(src, n, &c, false);
+      for (size_t i = 0; i < n; i++) scr_arr_dense_put(a, i, src[i]);
+      free(src);
+      return true;
+    }
+  }
   if (retained)
     for (size_t i = 0; i < n; i++) src[i] = scr_elem_retain_with(elem, ops, src[i]);
   if (!scr_sort_slots(src, n, &c, true)) {
@@ -5977,7 +6736,8 @@ bool scr_arr_sort_dense(ScrArr *a, ScrClosure *f, uint32_t arity, bool owned, in
   } else if (a->len >= n && a->cap >= n) {
     /* The comparator may have stored foreign elements through a view. */
     if (!retained && !scr_arr_may_hold_foreign(a)) {
-      memcpy(a->data, src, n * sizeof(*src));
+      if (wide) memcpy(a->data, src, n * sizeof(*src));
+      else for (size_t i = 0; i < n; i++) scr_arr_dense_put(a, i, src[i]);
       if (scr_arr_has_states(a)) memset(scr_arr_state_run(a, 0, n), SCR_ARR_VALUE, n);
     } else {
       /* Publish each new edge before releasing the value it replaces: a
@@ -5985,8 +6745,14 @@ bool scr_arr_sort_dense(ScrArr *a, ScrClosure *f, uint32_t arity, bool owned, in
        * yet written. */
       for (size_t i = 0; i < n; i++) {
         uint8_t old_state = scr_arr_dense_state(a, i);
-        uint64_t old = old_state == SCR_ARR_VALUE || old_state == SCR_ARR_FOREIGN ? a->data[i] : 0;
-        a->data[i] = src[i];
+        uint64_t old = old_state == SCR_ARR_VALUE || old_state == SCR_ARR_FOREIGN
+                           ? scr_arr_dense_get(a, i)
+                           : 0;
+        uint32_t old_token = old_state == SCR_ARR_FOREIGN && elem == SCR_ELEM_CREF
+                                 ? ((const uint32_t *)a->data)[i]
+                                 : 0;
+        scr_arr_dense_put(a, i, src[i]);
+        if (old_token != 0) scr_arr_foreign_drop(a, old_token);
         if (scr_arr_has_states(a)) *scr_arr_state_ptr(a, i) = SCR_ARR_VALUE;
         scr_arr_release_state_slot(a, old, old_state);
       }
@@ -6001,6 +6767,14 @@ bool scr_arr_sort_dense(ScrArr *a, ScrClosure *f, uint32_t arity, bool owned, in
 
 ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
   size_t cap = 64;
+  /* The separators alone can pass Node's maximum string length. A sparse
+   * array's result would be preallocated below first (its byte capacity can
+   * exceed the string cap and trap), so fail with Node's RangeError here. */
+  size_t sep_units = scr_str_units_count(sep);
+  if (a->len > 1 && sep_units > SCR_STR_MAX_UNITS / (a->len - 1)) {
+    scr_str_throw_too_long();
+    return scr_str_empty_value();
+  }
   /* String widths are already known. Size once to avoid growth and copying
    * even when the array holds holes, explicit undefined or sparse slots.
    * Numeric formatting stays single-pass rather than formatting twice. */
@@ -6008,11 +6782,24 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
     const size_t limit = SIZE_MAX - sizeof(ScrStr) - 1;
     if (a->len > 1 && sep->len > limit / (a->len - 1)) scr_arr_oom();
     cap = a->len > 1 ? (a->len - 1) * sep->len : 0;
+    /* The result's byte capacity is summed before anything is appended; the
+     * elements can size it past the string cap even when the separators fit
+     * (two near-maximum strings), and the allocation would trap before the
+     * append guard reported Node's RangeError. Count the pieces' UTF-16
+     * length here and fail with that RangeError first. */
+    size_t units = a->len > 1 ? (a->len - 1) * sep_units : 0;
     for (size_t i = 0; i < a->len; i++) {
       uint64_t slot;
       if (scr_arr_state_at(a, i, &slot) != SCR_ARR_VALUE) continue;
       const ScrStr *s = (const ScrStr *)scr_slot_to_ptr(slot);
-      if (s) cap = scr_join_size(cap, s->len);
+      if (!s) continue;
+      cap = scr_join_size(cap, s->len);
+      size_t piece = scr_str_units_count(s);
+      if (piece > SCR_STR_MAX_UNITS - units) {
+        scr_str_throw_too_long();
+        return scr_str_empty_value();
+      }
+      units += piece;
     }
   }
   ScrStr *out = scr_str_alloc_raw(0, cap);
@@ -6020,11 +6807,15 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
    * across its seam; the finished string then needs fusing. */
   bool lone = scr_wtf8_any();
   bool lead_low = lone && a->len > 1 && scr_wtf8_low_at(sep->data);
+  /* The result's UTF-16 length against Node's maximum, accumulated as the
+   * pieces are appended (scr_join_append). */
+  size_t units = 0;
   /* The length is read once: a conversion that shortens the array leaves
    * the indices past its new end empty. */
   size_t length = a->len;
   for (size_t i = 0; i < length; i++) {
-    if (i > 0) scr_join_append(&out, sep->data, sep->len);
+    if (i > 0 && !scr_join_append(&out, &units, sep->data, sep->len, sep_units))
+      goto too_long;
     if (i >= a->len) continue;
     uint64_t slot;
     uint8_t state = scr_arr_state_at(a, i, &slot);
@@ -6036,29 +6827,43 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
       if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) continue;
       scr_dyn_retain(value);
       ScrStr *text = scr_arr_foreign_conversions()->to_string(value);
-      scr_dyn_release(value);
-      if (!text) break;
-      scr_join_append(&out, text->data, text->len);
+      scr_dyn_consumer_ops_acquire()->release(value);
+      if (!text) {
+        /* ToString threw: the exception is pending, and the partially built
+         * result must not escape. Compiled code polls the exception as the
+         * call returns, so hand back the empty sentinel (as the length guard
+         * does) instead of leaking the builder. */
+        scr_str_release(out);
+        return scr_str_empty_value();
+      }
+      if (!scr_join_append(&out, &units, text->data, text->len, scr_str_units_count(text))) {
+        scr_str_release(text);
+        goto too_long;
+      }
       scr_str_release(text);
       continue;
     }
     if (state != SCR_ARR_VALUE) continue;
     switch (a->elem) {
-      case SCR_ELEM_F64: {
+      case SCR_ELEM_F64:
+      case SCR_ELEM_I32: {
+        /* An int32 slot resolves to its double bits (scr_arr_dense_get). */
         char nb[32];
         size_t n = scr_f64_to_str(scr_slot_to_f64(slot), nb);
-        scr_join_append(&out, nb, n);
+        if (!scr_join_append(&out, &units, nb, n, n)) goto too_long; /* ASCII digits */
         break;
       }
       case SCR_ELEM_BOOL:
-        if (slot != 0) scr_join_append(&out, "true", 4);
-        else scr_join_append(&out, "false", 5);
+        if (!scr_join_append(&out, &units, slot != 0 ? "true" : "false", slot != 0 ? 4 : 5,
+                             slot != 0 ? 4 : 5))
+          goto too_long;
         break;
       case SCR_ELEM_STR: {
         const ScrStr *s = (const ScrStr *)scr_slot_to_ptr(slot);
         if (!s) break;
         if (lone) lead_low |= scr_wtf8_low_at(s->data);
-        scr_join_append(&out, s->data, s->len);
+        if (!scr_join_append(&out, &units, s->data, s->len, scr_str_units_count(s)))
+          goto too_long;
         break;
       }
       case SCR_ELEM_ARR:
@@ -6072,32 +6877,44 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
   out->data[out->len] = '\0';
   if (lead_low) scr_str_fuse_surrogates(out);
   return out;
+too_long:
+  scr_str_release(out);
+  scr_str_throw_too_long();
+  return scr_str_empty_value();
 }
 
 /* String.raw over the template's raw literals and PRE-STRINGIFIED
  * substitutions (the frontend applies the static ToString per value):
  * raw[0] sub[0] raw[1] sub[1] ... — substitutions beyond raw.len-1 drop,
  * missing ones skip, exactly the spec's loop. Both arrays are
- * SCR_ELEM_STR; borrows both; +1 result. Never throws. */
+ * SCR_ELEM_STR; borrows both; +1 result. A result past Node's maximum
+ * string length throws its RangeError. */
 ScrStr *scr_str_raw(ScrArr *raw, ScrArr *subs) {
   ScrStr *out = scr_str_alloc_raw(0, 64);
+  size_t units = 0;
   for (size_t i = 0; i < raw->len; i++) {
     uint64_t raw_slot;
     if (scr_arr_slot_at(raw, i, &raw_slot)) {
       const ScrStr *s = (const ScrStr *)scr_slot_to_ptr(raw_slot);
-      if (s) scr_join_append(&out, s->data, s->len);
+      if (s && !scr_join_append(&out, &units, s->data, s->len, scr_str_units_count(s)))
+        goto too_long;
     }
     if (i + 1 < raw->len && i < subs->len) {
       uint64_t sub_slot;
       if (scr_arr_slot_at(subs, i, &sub_slot)) {
         const ScrStr *v = (const ScrStr *)scr_slot_to_ptr(sub_slot);
-        if (v) scr_join_append(&out, v->data, v->len);
+        if (v && !scr_join_append(&out, &units, v->data, v->len, scr_str_units_count(v)))
+          goto too_long;
       }
     }
   }
   out->data[out->len] = '\0';
   scr_str_fuse_surrogates(out); /* pieces may complete surrogate pairs */
   return out;
+too_long:
+  scr_str_release(out);
+  scr_str_throw_too_long();
+  return scr_str_empty_value();
 }
 
 bool scr_arr_numeric_key(const char *key, size_t len, double *out) {
@@ -6137,6 +6954,26 @@ static ScrDyn *scr_arr_class_fields(ScrArr *a) {
   return cls->fields(scr_arr_retain(a));
 }
 
+/* Object.setPrototypeOf's prototype for this array, owned by the array's own
+ * out-of-line storage: the collector visits it with the array and the
+ * teardown releases it, and no JavaScript property can observe or collide
+ * with it. NULL means the array has no prototype of its own; a null-kind
+ * value is the null prototype. */
+ScrDyn *scr_arr_prototype_override(ScrArr *a, bool *present) {
+  ScrArrExt *x = scr_arr_ext_of(a);
+  *present = x != NULL && x->prototype != NULL;
+  return *present ? scr_dyn_retain(x->prototype) : NULL;
+}
+
+void scr_arr_set_prototype_override(ScrArr *a, ScrDyn *prototype) {
+  ScrArrExt *x = scr_arr_ext(a);
+  if (!x) return;
+  ScrDyn *held = prototype ? scr_dyn_retain(prototype) : scr_dyn_new_null();
+  ScrDyn *old = x->prototype;
+  x->prototype = held;
+  scr_dyn_consumer_ops_acquire()->release(old);
+}
+
 void scr_arr_copy_metadata(ScrArr *a, ScrDyn *target) {
   const ScrArrClass *cls = scr_arr_class_of(a);
   if (cls) {
@@ -6148,7 +6985,7 @@ void scr_arr_copy_metadata(ScrArr *a, ScrDyn *target) {
     if (fields) {
       for (size_t i = 0; i < scr_dyn_obj_count(fields); i++)
         scr_dyn_copy_prop_at(target, fields, i);
-      scr_dyn_release(fields);
+      scr_dyn_consumer_ops_acquire()->release(fields);
     }
     return;
   }
@@ -6176,7 +7013,7 @@ ScrArr *scr_arr_named_keys(ScrArr *a) {
       ScrDynProp entry = scr_dyn_obj_prop_at(fields, i);
       if (entry.enumerable) scr_arr_push_ref(keys, scr_str_new(entry.key, entry.key_len));
     }
-    scr_dyn_release(fields);
+    scr_dyn_consumer_ops_acquire()->release(fields);
     return keys;
   }
   const ScrDyn *metadata = x->metadata;
@@ -6195,12 +7032,25 @@ ScrArr *scr_arr_named_keys(ScrArr *a) {
 }
 
 bool scr_arr_has_named_key(ScrArr *a, ScrStr *key) {
+  ScrDyn *fields = scr_arr_class_fields(a);
+  if (fields != NULL) {
+    /* An Array subclass's declared fields are own properties of the
+     * instance, whether or not a view has copied them. */
+    bool found = scr_dyn_obj_get(fields, key->data, key->len) != NULL;
+    scr_dyn_consumer_ops_acquire()->release(fields);
+    if (found) return true;
+  }
   const ScrArrExt *x = scr_arr_ext_of(a);
   if (!x) return false;
   if (scr_arr_prop_index(a, key->data, key->len) != SIZE_MAX) return true;
   const ScrDyn *metadata = x->metadata;
   if (metadata && metadata->kind == SCR_DYN_HANDLE && metadata->v.handle.tag == SCR_DYNH_MATCH_SOURCE)
-    return true; /* index, input and groups, the only keys a pending result lists */
+    /* A pending match result's own named properties are index, input and
+     * groups (groups is own even when the pattern names no group); indices
+     * exists only with the `d` flag, which this engine refuses. */
+    return (key->len == 5 &&
+            (memcmp(key->data, "index", 5) == 0 || memcmp(key->data, "input", 5) == 0)) ||
+           (key->len == 6 && memcmp(key->data, "groups", 6) == 0);
   if (!metadata || metadata->kind != SCR_DYN_OBJ) return false;
   for (size_t i = 0; i < scr_dyn_obj_count(metadata); i++) {
     ScrDynProp entry = scr_dyn_obj_prop_at(metadata, i);
@@ -6211,12 +7061,35 @@ bool scr_arr_has_named_key(ScrArr *a, ScrStr *key) {
 
 void scr_arr_adopt_view_properties(ScrArr *a, ScrDyn *view, ScrArr *target) {
   ScrArrExt *from = scr_arr_ext_of(target);
+  /* The prototype the array stored is the array's, not the storage block's:
+   * the commit gives `a`'s storage to `target`, so the reference moves to
+   * `a`'s out-of-line storage with the rest of the properties. */
+  if (from && from->prototype) {
+    ScrArrExt *x = scr_arr_ext(a);
+    ScrDyn *old = x->prototype;
+    x->prototype = from->prototype;
+    from->prototype = NULL;
+    scr_dyn_consumer_ops_acquire()->release(old);
+  }
   /* An Array subclass instance's class is in its out-of-line storage, which
    * the commit gives to `a`: the class moves to `a`'s, and so stays with the
    * instance, while `a` is released as a plain array. */
   if (from && from->cls) {
     scr_arr_ext(a)->cls = from->cls;
     from->cls = NULL;
+  }
+  /* The commit puts the two arrays' storage in each other's place, so both
+   * sides' flags must survive: a traced Array subclass of an array-of-arrays
+   * must keep skipping its header-less rows, and slots either side marks
+   * foreign stay foreign. The flags say "some slot may be foreign" / "rows
+   * carry no header", so keeping a true from either side is safe and losing
+   * one is not: a cleared foreign flag makes a following slice copy the
+   * pointer without retaining it, and replacing the source slot then leaves
+   * a dangling value in the copy. */
+  if (from) {
+    ScrArrExt *x = scr_arr_ext(a);
+    x->untraced_rows = x->untraced_rows || from->untraced_rows;
+    x->foreign = x->foreign || from->foreign;
   }
   if (from && from->prop_len) {
     /* Both arrays have the same element type, so the slots keep their owner. */
@@ -6255,6 +7128,6 @@ void scr_arr_adopt_view_properties(ScrArr *a, ScrDyn *view, ScrArr *target) {
   ScrArrExt *x = scr_arr_ext(a);
   ScrDyn *old = x->metadata;
   x->metadata = scr_dyn_obj_count(named) ? named : NULL;
-  if (!x->metadata) scr_dyn_release(named);
-  scr_dyn_release(old);
+  if (!x->metadata) scr_dyn_consumer_ops_acquire()->release(named);
+  scr_dyn_consumer_ops_acquire()->release(old);
 }

@@ -16,6 +16,7 @@ import {
   type SrcLoc,
   VOID,
   funcOf,
+  isUnitType,
   mapOf,
   typeKey,
 } from "../../../ir/ir.js";
@@ -35,6 +36,8 @@ import {
   uvMetricsShape,
 } from "../../type-mapper.js";
 import { builtinImportOf } from "./module-bindings.js";
+import { nullishBranches } from "../lower-exprs.js";
+import { nullishReadTypeError } from "../primitive-throws.js";
 import { lowerOptionalArgument } from "../optional-arguments.js";
 import { checkedIterableSpread } from "../checked-iterable-spread.js";
 
@@ -178,68 +181,129 @@ export function lowerPerfHooksCall(
     };
   }
   if (
+    access.name.text === "bind" &&
+    ts.isPropertyAccessExpression(access.expression) &&
+    !access.expression.questionDotToken &&
+    access.expression.name.text === "measure" &&
+    isPerfHooksPerformanceExpr(lowerer, access.expression.expression)
+  ) {
+    // Node evaluates the receiver of `measure` before `bind` and the bound
+    // arguments. A non-binding receiver (a call, or a member read one of
+    // those returns) can run code or throw, and the lowered helper runs the
+    // intrinsic measure without it, so only a binding read lowers; the value
+    // a call or accessor returns is never evaluated away.
+    const receiver = access.expression.expression;
+    if (!ts.isIdentifier(receiver)) {
+      lowerer.noLowering(
+        "performance.measure.bind where the performance receiver is not a binding",
+        expr,
+        "bind the performance binding itself: performance.measure.bind(performance, ...)",
+      );
+    }
+    return lowerPerfMeasureBind(lowerer, expr, loc);
+  }
+  if (
     access.name.text === "toJSON" &&
     isPerfEntryType(lowerer, lowerer.mapTypeOf(lowerer.typeOf(access.expression)))
   ) {
     if (expr.arguments.nodes.length !== 0) {
       lowerer.noLowering("PerformanceEntry toJSON with arguments", expr);
     }
-    const entry = lowerer.lowerExpr(access.expression);
-    if (entry.type.kind !== "record")
-      lowerer.badType(access.expression, lowerer.typeOf(access.expression));
-    const entryT = entry.type;
-    if (perfValueIsResourceTiming(lowerer, access.expression)) {
-      return {
-        kind: "dynFrom",
-        value: perfResourceJson(lowerer, entry, entryT, loc),
-        type: DYN,
-        loc,
-      };
-    }
     // A PerformanceEntry-typed value may be any entry class: answer the
     // resource toJSON for a resource entry and the base one otherwise,
     // exactly as the class's own toJSON would. The receiver is bound once,
     // so a call expression runs once.
-    const local = lowerer.declareHiddenLocal("%perfEntryToJson", entryT);
-    const ref = (): IrExpr => varRef(local.id, entryT, loc);
-    return {
-      kind: "seqExpr",
-      stmts: [{ kind: "varDecl", localId: local.id, init: entry, loc }],
-      result: {
-        kind: "ternary",
-        cond: {
-          kind: "strEq",
-          negated: false,
-          left: {
-            kind: "recordGet",
-            obj: ref(),
-            shapeId: entryT.shapeId,
-            field: "entryType",
-            type: STRING,
-            loc,
-          },
-          right: { kind: "strLit", value: "resource", type: STRING, loc },
-          type: BOOL,
-          loc,
-        },
-        then: {
+    const buildJson = (value: IrExpr, entryT: IrType & { kind: "record" }): IrExpr => {
+      if (perfValueIsResourceTiming(lowerer, access.expression)) {
+        return {
           kind: "dynFrom",
-          value: perfResourceJson(lowerer, ref(), entryT, loc),
+          value: perfResourceJson(lowerer, value, entryT, loc),
           type: DYN,
           loc,
-        },
-        else_: {
-          kind: "dynFrom",
-          value: perfEntryJson(lowerer, ref(), entryT, loc),
+        };
+      }
+      const local = lowerer.declareHiddenLocal("%perfEntryToJson", entryT);
+      const ref = (): IrExpr => varRef(local.id, entryT, loc);
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: local.id, init: value, loc }],
+        result: {
+          kind: "ternary",
+          cond: {
+            kind: "strEq",
+            negated: false,
+            left: {
+              kind: "recordGet",
+              obj: ref(),
+              shapeId: entryT.shapeId,
+              field: "entryType",
+              type: STRING,
+              loc,
+            },
+            right: { kind: "strLit", value: "resource", type: STRING, loc },
+            type: BOOL,
+            loc,
+          },
+          then: {
+            kind: "dynFrom",
+            value: perfResourceJson(lowerer, ref(), entryT, loc),
+            type: DYN,
+            loc,
+          },
+          else_: {
+            kind: "dynFrom",
+            value: perfEntryJson(lowerer, ref(), entryT, loc),
+            type: DYN,
+            loc,
+          },
           type: DYN,
           loc,
         },
         type: DYN,
         loc,
-      },
-      type: DYN,
-      loc,
+      };
     };
+    const entry = lowerer.lowerExpr(access.expression);
+    if (entry.type.kind === "record") return buildJson(entry, entry.type);
+    // An indexed read of an entry list (`getEntries()[0]`, `entries[0]`)
+    // lowers to the entry beside an absent arm; Node throws its TypeError
+    // when the element is missing, and the entry's own toJSON otherwise.
+    if (entry.type.kind === "union") {
+      const unionType = entry.type;
+      const arms = lowerer.unions.get(unionType.unionId)?.arms ?? [];
+      const present = arms.filter((arm) => !isUnitType(arm));
+      const only = present[0];
+      if (
+        present.length === 1 &&
+        only !== undefined &&
+        only.kind === "record" &&
+        isPerfEntryType(lowerer, only)
+      ) {
+        const unit = arms.some((arm) => arm.kind === "nullT") ? "null" : "undefined";
+        return nullishBranches(
+          lowerer,
+          entry,
+          unionType,
+          arms,
+          DYN,
+          loc,
+          () => nullishReadTypeError(unit, "toJSON", DYN, loc),
+          (stable) =>
+            buildJson(
+              {
+                kind: "unionNarrow",
+                unionId: unionType.unionId,
+                tag: arms.indexOf(only),
+                value: stable,
+                type: only,
+                loc,
+              },
+              only,
+            ),
+        );
+      }
+    }
+    lowerer.badType(access.expression, lowerer.typeOf(access.expression));
   }
   if (
     access.name.text === "toJSON" &&
@@ -349,6 +413,164 @@ function perfNowFnValueOf(lowerer: Lowerer): string {
     });
   }
   return name;
+}
+
+/** performance.measure.bind(performance, ...bound): the partial application
+ * Node accepts and React's development profiler builds,
+ * `performance.measure.bind(performance, name, options)`, whose result
+ * `task.run` calls with no arguments. Node evaluates the bound arguments at
+ * bind time and runs measure with them (then any call arguments) at each
+ * call, answering the new PerformanceMeasure, which the timeline keeps.
+ *
+ * One lifted helper per bound count and result type: its captures are the
+ * bound values, its params the bound function's remaining parameters, and
+ * its body hands measure the concatenated argument vector and builds the
+ * entry record from the produced measure. */
+function lowerPerfMeasureBind(lowerer: Lowerer, expr: ts.CallExpression, loc: SrcLoc): IrExpr {
+  const args = expr.arguments.nodes;
+  if (
+    args.length === 0 ||
+    args.some(ts.isSpreadElement) ||
+    !isPerfHooksPerformanceExpr(lowerer, args[0]!)
+  ) {
+    lowerer.noLowering(
+      "this performance.measure.bind form",
+      expr,
+      "performance.measure.bind(performance, ...boundArgs) is the lowered spelling",
+    );
+  }
+  const boundType = lowerer.mapTypeOf(lowerer.typeOf(expr));
+  if (
+    boundType === null ||
+    boundType.kind !== "func" ||
+    boundType.ret.kind !== "record" ||
+    !isPerfEntryType(lowerer, boundType.ret)
+  ) {
+    lowerer.noLowering(
+      "performance.measure.bind where the result is not () => PerformanceMeasure",
+      expr,
+    );
+  }
+  const entry: IrType & { kind: "record" } = boundType.ret;
+  const helper = keyedHelperName(
+    lowerer,
+    "%perf.measure.bind",
+    `${args.length - 1}:${typeKey(boundType)}`,
+  );
+  if (lowerer.liftedFnNamed(helper) === undefined) {
+    const captures = args.slice(1).map((_, i) => ({
+      localId: `c.${i}`,
+      name: `c.${i}`,
+      type: DYN,
+    }));
+    const params = boundType.params.map((type, i) => ({
+      localId: `p.${i}`,
+      name: `p.${i}`,
+      type,
+    }));
+    const elements: IrExpr[] = [
+      ...captures.map((capture) => varRef(capture.localId, DYN, loc)),
+      ...params.map((param) =>
+        lowerer.coerceToExpected(varRef(param.localId, param.type, loc), DYN),
+      ),
+    ];
+    const entryRef = varRef("e.0", entry, loc);
+    lowerer.liftedFns.push({
+      name: helper,
+      params,
+      returnType: entry,
+      captures,
+      locals: [
+        ...captures.map((capture) => ({
+          id: capture.localId,
+          name: capture.name,
+          type: DYN,
+          mutable: false,
+          boxed: true,
+        })),
+        ...params.map((param) => ({
+          id: param.localId,
+          name: param.name,
+          type: param.type,
+          mutable: false,
+        })),
+        { id: "e.0", name: "e", type: entry, mutable: false },
+      ],
+      body: [
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "perf.measure",
+            args: [{ kind: "dynArrLit", elems: elements, type: DYN, loc }],
+            type: F64,
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "varDecl",
+          localId: "e.0",
+          init: perfEntryRecord(lowerer, entry, numLit(0, loc), loc),
+          loc,
+        },
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "perf.entryKeep",
+            args: [{ kind: "dynFrom", value: entryRef, liveRef: true, type: DYN, loc }],
+            type: VOID,
+            loc,
+          },
+          loc,
+        },
+        { kind: "return", value: entryRef, loc },
+      ],
+      loc,
+    });
+  }
+  // The this argument evaluates first, once, in source order: Node reads the
+  // expression (a namespace-member read can run a getter, or throw) before
+  // the bound arguments. The lowered helper runs the runtime's measure,
+  // which does not read this, so the value is discarded — the read itself
+  // still has to happen.
+  const stmts: IrStmt[] = [];
+  const thisArg = args[0]!;
+  if (ts.isPropertyAccessExpression(thisArg) && !thisArg.questionDotToken) {
+    // A member read: perform the [[Get]] on the receiver as written, so an
+    // accessor on the module object runs and an exception propagates.
+    const receiver = lowerer.coerceToExpected(lowerer.lowerExpr(thisArg.expression), DYN);
+    stmts.push({
+      kind: "exprStmt",
+      expr: {
+        kind: "dynKeyGet",
+        value: receiver,
+        key: { kind: "strLit", value: thisArg.name.text, type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      loc,
+    });
+  }
+  // A bare identifier is a binding read — the standard-library global or an
+  // import binding — with no user accessor to run, and the compiled
+  // global's own value has no separate lowering; the predicate admits no
+  // other shape, so nothing else needs evaluating here.
+  // The bound arguments evaluate next, in source order, and the closure
+  // keeps their values.
+  const captures: string[] = [];
+  for (const arg of args.slice(1)) {
+    const value = lowerer.lowerExprExpecting(arg, DYN);
+    const slot = lowerer.declareHiddenLocal("%perfMeasureBound", DYN);
+    slot.boxed = true;
+    stmts.push({ kind: "varDecl", localId: slot.id, init: value, loc });
+    captures.push(slot.id);
+  }
+  const bound: IrExpr = { kind: "closure", fnName: helper, captures, type: boundType, loc };
+  return stmts.length === 0
+    ? bound
+    : { kind: "seqExpr", stmts, result: bound, type: boundType, loc };
 }
 
 /** True when `t` is the PerformanceEntry record (type-mapper's

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/recursive-json-alias-declaration/main.ts"
+ ],
+ "diags": []
+}

@@ -29,6 +29,7 @@ import {
   BUILTIN_MODULE_CONSTS,
   builtinModuleFnOf,
   builtinModuleFns,
+  FS_SYNC_VALUE_LENGTHS,
   OBJECT_CALLABLE_VALUES,
   builtinConstLit,
   builtinModuleConstOf,
@@ -42,6 +43,11 @@ import { isDynIteratorValue } from "./iterator-prototype.js";
 import type { FunctionCensus } from "./function-census.js";
 
 const PROTOTYPE_METHODS: Record<string, readonly string[]> = {
+  // Function.prototype's methods are read as values by libraries that
+  // inspect or forward calls (`const functionToString =
+  // Function.prototype.toString`, then `functionToString.call(fn)`), so
+  // call, apply, bind and toString have interned values of their own.
+  Function: ["call", "apply", "bind", "toString"],
   Date: ["getTime", "valueOf", "toISOString", "toJSON"],
   Map: ["get", "set", "has", "delete", "clear", "keys", "values", "entries", "forEach"],
   Set: ["add", "has", "delete", "clear", "keys", "values", "entries", "forEach"],
@@ -67,6 +73,8 @@ const PROTOTYPE_METHODS: Record<string, readonly string[]> = {
     "trimEnd",
     "trimLeft",
     "trimRight",
+    "isWellFormed",
+    "toWellFormed",
   ],
   Number: ["toString", "valueOf"],
   Object: ["hasOwnProperty", "propertyIsEnumerable", "toString", "valueOf"],
@@ -142,11 +150,16 @@ export function reflectMemberValueRead(lowerer: Lowerer, expr: ts.Expression | u
 
 /** These native callables own their argument checks. Unannotated JS aliases
  * keep the checked value instead of narrowing it to the ambient signature.
- * This selects storage only: reassignment still updates a real runtime slot. */
+ * This selects storage only: reassignment still updates a real runtime slot.
+ * `iteratorRuledOut` says isDynIteratorValue already answered false for an
+ * alias whose initializer `expr` is: that walk visits every binding the
+ * alias reaches, so asking again at each hop of an alias chain would walk
+ * the rest of the chain once per hop. */
 export function isNativeBuiltinValueInitializer(
   lowerer: Lowerer,
   expr: ts.Expression | undefined,
   seen = new Set<ts.Symbol>(),
+  iteratorRuledOut = false,
 ): boolean {
   if (!expr) return false;
   while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
@@ -174,6 +187,27 @@ export function isNativeBuiltinValueInitializer(
     builtinModuleFnOf(lowerer, builtin.module, builtin.member)?.fn === "fs.callbackCall"
   )
     return true;
+  // fs.realpathSync and its .native read as values answer the runtime's
+  // validated realpath callable (fs.realpathValue, via
+  // lowerBuiltinCallableValue), whatever the ambient declaration's shape is.
+  // #4689 gave the member an overload set with a generic arm, which the type
+  // mapper cannot intern: without this the binding's declared type maps to
+  // null and the module's `var origRealpathSync = fs.realpathSync` is
+  // refused (and every read of it cascades as SC1030).
+  if (
+    builtin?.module === "fs" &&
+    (builtin.member === "realpathSync" || builtin.member === "realpathSync.native") &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr))
+  )
+    return true;
+  // fs's synchronous functions read as values answer the checked-dynamic
+  // callable the runtime validates each argument of (the fs.callbackValue
+  // entry), or the lifted adapter for the stream factories and existsSync.
+  // npm code binds them at file scope (`var origStatSync = fs.statSync`) and
+  // calls the binding from separately declared functions; the shared slot
+  // keeps that call on the dispatcher instead of cascading to a per-reference
+  // fence.
+  if (builtin?.module === "fs" && FS_SYNC_VALUE_LENGTHS[builtin.member] !== undefined) return true;
   // JS global snapshots may use an opaque builtin identity rather than
   // the ambient constructor's callable ABI. Store that actual value in
   // the checked representation, including optional capability probes.
@@ -181,7 +215,7 @@ export function isNativeBuiltinValueInitializer(
   if (global && !["undefined", "Infinity", "NaN"].includes(global)) return true;
   if (lowerer.isStdlibGlobal(expr, "console")) return true;
   if (ts.isNewExpression(expr) && lowerer.isStdlibGlobal(expr.expression, "Date")) return true;
-  if (isDynIteratorValue(lowerer, expr)) return true;
+  if (!iteratorRuledOut && isDynIteratorValue(lowerer, expr)) return true;
   if (ts.isConditionalExpression(expr)) {
     return (
       isNativeBuiltinValueInitializer(lowerer, expr.whenTrue, new Set(seen)) ||
@@ -247,10 +281,15 @@ export function isNativeBuiltinValueInitializer(
   const symbol = lowerer.resolveValueSymbol(expr);
   if (!symbol || seen.has(symbol)) return false;
   seen.add(symbol);
+  // isDynIteratorValue answered false for `expr` above (or for an alias
+  // that reaches it), after following every declaration it reaches; in a
+  // JavaScript file, where that walk runs, the initializers below are among
+  // them.
+  const ruledOut = iteratorRuledOut || isJsSourceFile(ts.getSourceFileOfNode(expr));
   return symbol.declarations.some(
     (decl) =>
       ts.isVariableDeclaration(decl) &&
-      isNativeBuiltinValueInitializer(lowerer, decl.initializer, seen),
+      isNativeBuiltinValueInitializer(lowerer, decl.initializer, seen, ruledOut),
   );
 }
 
@@ -667,7 +706,10 @@ function moduleValue(lowerer: Lowerer, module: string, loc: SrcLoc): IrExpr {
         add(member, moduleMemberUnsupported(module, key, loc));
         continue;
       }
-      const worker = module === "worker_threads" ? lowerWorkerMetadata(lowerer, member, loc) : null;
+      // This builds the module object's member table; the program reads a
+      // member only when it names one, so the table does not set the fact.
+      const worker =
+        module === "worker_threads" ? lowerWorkerMetadata(lowerer, member, loc, true) : null;
       const value = builtinModuleConstOf(lowerer, module, member);
       if (worker) add(member, worker);
       else if (value !== undefined) add(member, builtinConstLit(value, loc));
@@ -681,7 +723,7 @@ function moduleValue(lowerer: Lowerer, module: string, loc: SrcLoc): IrExpr {
     }
     if (module === "worker_threads") {
       for (const member of ["isInternalThread", "parentPort", "workerData"])
-        add(member, lowerWorkerMetadata(lowerer, member, loc)!);
+        add(member, lowerWorkerMetadata(lowerer, member, loc, true)!);
     }
     // A path family, like node:sea, is the whole of Node's object, so
     // another key is absent there too.
@@ -865,6 +907,10 @@ export function lowerBuiltinLoaderValue(lowerer: Lowerer, loc: SrcLoc, held = fa
   // the program asked for `process`, not for the loader, and holding it
   // decides nothing (settleLoaderShareEnv).
   if (!held) lowerer.usesWorkers = true;
+  // Spelled, the loader can hand the program worker_threads at run time and
+  // it can construct a Worker through it: compiled code can then run on
+  // another thread.
+  if (!held) lowerer.workerThreads = true;
   const cacheKey = "%builtin.process.getBuiltinModule";
   let name = lowerer.builtinCallableValueFns.get(cacheKey);
   if (!name) {
@@ -1127,6 +1173,8 @@ export function checkedNativeCallableValue(
       fn.valueName ?? display.slice(display.lastIndexOf(".") + 1),
     );
     if (fn.valueNameMainThreadOnly) lowerer.builtinCallableValueMainThreadNames.add(fnName);
+    if (fn.valueLength !== undefined)
+      lowerer.builtinCallableValueLengths.set(fnName, fn.valueLength);
     const params = valueParams.map((_, index) => ({
       localId: `arg.${index}`,
       name: `arg${index}`,
@@ -1192,7 +1240,11 @@ export function checkedNativeCallableValue(
     const call: IrExpr = {
       kind: "libCall",
       fn: callee,
-      args: [...args, ...(fn.checked?.args ?? []).map((value) => boolLit(value, loc))],
+      args: [
+        ...(fn.checked?.leadingArgs ?? []).map((value) => boolLit(value, loc)),
+        ...args,
+        ...(fn.checked?.args ?? []).map((value) => boolLit(value, loc)),
+      ],
       type: result,
       loc,
     };
@@ -1232,7 +1284,8 @@ function checkedTwinSignature(fn: BuiltinModuleFn): {
     type: DYN,
   }));
   const funcType = funcTypeFromParamShapes(shapes, result);
-  const key = `checked:${callee}:${JSON.stringify(fn.checked?.args ?? [])}:${typeKey(funcType)}`;
+  const leading = fn.checked?.leadingArgs;
+  const key = `checked:${callee}:${leading === undefined ? "" : `${JSON.stringify(leading)}:`}${JSON.stringify(fn.checked?.args ?? [])}:${typeKey(funcType)}`;
   return { callee, result, funcType, key };
 }
 

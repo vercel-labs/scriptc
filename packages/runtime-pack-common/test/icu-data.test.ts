@@ -1,5 +1,14 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "vitest";
-import { filterIcuData, icuDataItemDropped, icuDataItems } from "../scripts/icu-data.mjs";
+import {
+  filterIcuData,
+  icuDataItemDropped,
+  icuDataItems,
+  publishBytes,
+  readVerifiedArchive,
+} from "../scripts/icu-data.mjs";
 
 /** A common data file in ICU's layout: a 32-byte header with the 0xda27
  * magic, the table of contents, the names, and each item at a 16-byte
@@ -79,4 +88,57 @@ test("keeping every item reproduces each item", () => {
 
 test("a file without ICU's magic is refused", () => {
   expect(() => icuDataItems(Buffer.alloc(64))).toThrow("not an ICU data file");
+});
+
+test("a published archive is never observed partially written", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "scriptc-icu-publish-"));
+  try {
+    const path = join(directory, "icu4c-78.3-sources.tgz");
+    const payload = Buffer.alloc(4 * 1024 * 1024, 0x5a);
+    let observing = true;
+    const reader = (async () => {
+      const lengths: number[] = [];
+      while (observing) {
+        try {
+          lengths.push((await readFile(path)).length);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      return lengths;
+    })();
+    for (let round = 0; round < 5; round++) {
+      payload[0] = round;
+      await publishBytes(path, payload);
+    }
+    observing = false;
+    const lengths = await reader;
+    expect(lengths.length).toBeGreaterThan(0);
+    // Every read that found the file found all of it: the rename publishes
+    // the complete bytes, so a concurrent reader never sees a prefix.
+    for (const length of lengths) expect(length).toBe(payload.length);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a partial cached archive is refused by name before any extraction", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "scriptc-icu-verify-"));
+  try {
+    const path = join(directory, "icu4c-78.3-sources.tgz");
+    await writeFile(path, Buffer.from("not the whole archive"));
+    const pin = {
+      url: "https://example.invalid/icu4c-78.3-sources.tgz",
+      size: 27_977_255,
+      expectedSha256: "0".repeat(64),
+      label: "ICU source tarball",
+    };
+    await expect(readVerifiedArchive(path, pin)).rejects.toThrow("ICU source tarball at");
+    await expect(readVerifiedArchive(path, pin)).rejects.toThrow("expected 27977255 bytes");
+    // A complete file that does not match the pin is refused the same way.
+    const matching = { ...pin, size: Buffer.byteLength("not the whole archive") };
+    await expect(readVerifiedArchive(path, matching)).rejects.toThrow("sha256");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

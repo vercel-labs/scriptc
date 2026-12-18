@@ -92,6 +92,7 @@ const PRODUCERS: Readonly<Record<string, string>> = {
 const CONSUMERS: Readonly<Record<string, string>> = {
   "dyn.compare": "js.compare",
   "dyn.toNumberCoerce": "js.toNumberCoerce",
+  "dyn.toNumberOrNaN": "js.toNumberOrNaN",
 };
 
 function isProducerCall(e: IrExpr): boolean {
@@ -719,6 +720,10 @@ function scanBindingCosts(
         if (!js && candidates.has(e.localId)) candidates.get(e.localId)!.added += weight;
         return;
       case "libCall":
+        if (e.fn === "dyn.typeof") {
+          expr(e.args[0]!, true, weight);
+          return;
+        }
         if (isProducerCall(e) || isConsumerCall(e)) {
           for (const arg of e.args) expr(arg, arg.type.kind === "dyn", weight);
           return;
@@ -938,6 +943,8 @@ function promoteFunction(
         e.type,
       );
     }
+    if (e.kind === "libCall" && e.fn === "dyn.typeof" && producesJs(e.args[0]!))
+      return libCall("js.typeof", [toJs(e.args[0]!)], e, e.type);
     if (
       e.kind === "dynCheck" &&
       e.type.kind === "f64" &&

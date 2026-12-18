@@ -944,3 +944,21 @@ test("unreachable statements do not seed", () => {
   );
   expect([...answer.fns].sort()).toEqual(["reachable", "thrower"]);
 });
+
+test("console.trace seeds a throw for the formatter refusal; console.log does not", () => {
+  // A program's own Error.prepareStackTrace refuses the trace's frames by
+  // name, so the intrinsic leaves an exception pending; console.log and
+  // console.error write no stack and stay outside the may-throw set.
+  const trace: IrExpr = { kind: "intrinsic", name: "console.trace", args: [], type: VOID, loc };
+  const log: IrExpr = { kind: "intrinsic", name: "console.log", args: [], type: VOID, loc };
+  const answer = computeMayThrow(
+    moduleWith(
+      fn("caller", [exprStmt({ kind: "call", callee: "traces", args: [], type: VOID, loc })], []),
+      fn("traces", [exprStmt(trace)], []),
+      fn("logs", [exprStmt(log)], []),
+    ),
+  );
+  // The pending exception follows the direct call edge to the caller.
+  expect([...answer.fns].sort()).toEqual(["caller", "traces"]);
+  expect(answer.indirect).toBe(false);
+});

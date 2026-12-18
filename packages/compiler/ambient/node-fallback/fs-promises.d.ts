@@ -130,7 +130,8 @@ declare module "fs/promises" {
         | { encoding?: BufferEncoding | null; mode?: number | string; flag?: string | number }
         | null,
     ): Promise<void>;
-    stat(): Promise<import("node:fs").Stats>;
+    stat(options?: { bigint?: false }): Promise<import("node:fs").Stats>;
+    stat(options: { bigint: true }): Promise<import("node:fs").BigIntStats>;
     [Symbol.asyncDispose](): Promise<void>;
   }
   export function open(path: string | URL, flags?: string, mode?: number): Promise<FileHandle>;
@@ -148,17 +149,21 @@ declare module "fs/promises" {
     destination: string | URL,
     options?: import("node:fs").CopyOptions,
   ): Promise<void>;
-  export function readlink(
+  export function readlink<U extends { readonly __untyped: never }>(
     path: string | Uint8Array | URL,
-    options: "buffer" | { encoding: "buffer" },
-  ): Promise<Buffer>;
+    options: U,
+  ): Promise<string | Buffer>;
   export function readlink(
     path: string | Uint8Array | URL,
     options?: BufferEncoding | { encoding?: BufferEncoding | null } | null,
   ): Promise<string>;
   export function readlink(
     path: string | Uint8Array | URL,
-    options: string | { encoding?: string | null } | null,
+    options: "buffer" | { encoding: "buffer" },
+  ): Promise<Buffer>;
+  export function readlink(
+    path: string | Uint8Array | URL,
+    options?: string | { encoding?: string | null } | null,
   ): Promise<string | Buffer>;
   export function utimes(
     path: string | Uint8Array | URL,
@@ -232,6 +237,36 @@ declare module "fs/promises" {
     options: { recursive?: boolean; force?: boolean; maxRetries?: number; retryDelay?: number },
   ): Promise<void>;
   export function stat(path: string | URL): Promise<import("node:fs").Stats>;
+  export function stat(
+    path: string | URL,
+    options: import("node:fs").StatPromiseOptions & { bigint?: false; throwIfNoEntry: false },
+  ): Promise<import("node:fs").Stats | undefined>;
+  export function stat(
+    path: string | URL,
+    options: import("node:fs").StatPromiseOptions & { bigint: true; throwIfNoEntry: false },
+  ): Promise<import("node:fs").BigIntStats | undefined>;
+  export function stat(
+    path: string | URL,
+    options?: import("node:fs").StatPromiseOptions & { bigint?: false; throwIfNoEntry?: true },
+  ): Promise<import("node:fs").Stats>;
+  export function stat(
+    path: string | URL,
+    options: import("node:fs").StatPromiseOptions & { bigint: true; throwIfNoEntry?: true },
+  ): Promise<import("node:fs").BigIntStats>;
+  /* A throwIfNoEntry the checker cannot pin: false can suppress a missing
+   * entry, so the result carries the undefined arm. */
+  export function stat(
+    path: string | URL,
+    options: import("node:fs").StatPromiseOptions & { bigint?: false },
+  ): Promise<import("node:fs").Stats | undefined>;
+  export function stat(
+    path: string | URL,
+    options: import("node:fs").StatPromiseOptions & { bigint: true },
+  ): Promise<import("node:fs").BigIntStats | undefined>;
+  export function stat(
+    path: string | URL,
+    options?: import("node:fs").StatPromiseOptions,
+  ): Promise<import("node:fs").Stats | import("node:fs").BigIntStats | undefined>;
   export function statfs(
     path: string | Uint8Array | URL,
     options?: import("node:fs").StatFsOptions & { bigint?: false },
@@ -244,8 +279,37 @@ declare module "fs/promises" {
     path: string | Uint8Array | URL,
     options?: import("node:fs").StatFsOptions,
   ): Promise<import("node:fs").StatsFs | import("node:fs").BigIntStatsFs>;
-  export function realpath(path: string | URL): Promise<string>;
+  export function realpath<U extends { readonly __untyped: never }>(
+    path: string | Uint8Array | URL,
+    options: U,
+  ): Promise<string | Buffer>;
+  export function realpath(
+    path: string | Uint8Array | URL,
+    options?: BufferEncoding | { encoding?: BufferEncoding | null } | null,
+  ): Promise<string>;
+  export function realpath(
+    path: string | Uint8Array | URL,
+    options: "buffer" | { encoding: "buffer" },
+  ): Promise<Buffer>;
+  export function realpath(
+    path: string | Uint8Array | URL,
+    options?: string | { encoding?: string | null } | null,
+  ): Promise<string | Buffer>;
+  /* Node's promise lstat never reads throwIfNoEntry: a missing entry always
+   * rejects, so the result never carries the undefined arm. */
   export function lstat(path: string | URL): Promise<import("node:fs").Stats>;
+  export function lstat(
+    path: string | URL,
+    options?: import("node:fs").StatPromiseOptions & { bigint?: false },
+  ): Promise<import("node:fs").Stats>;
+  export function lstat(
+    path: string | URL,
+    options: import("node:fs").StatPromiseOptions & { bigint: true },
+  ): Promise<import("node:fs").BigIntStats>;
+  export function lstat(
+    path: string | URL,
+    options?: import("node:fs").StatPromiseOptions,
+  ): Promise<import("node:fs").Stats | import("node:fs").BigIntStats>;
   export function unlink(path: string | URL): Promise<void>;
   export function chmod(path: string | URL, mode: number): Promise<void>;
   export function chown(path: string | URL, uid: number, gid: number): Promise<void>;

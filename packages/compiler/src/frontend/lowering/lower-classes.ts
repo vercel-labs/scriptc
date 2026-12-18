@@ -16,7 +16,9 @@ import {
   isDatePrototypeMethod,
   lowerDateSuperMethodCall,
 } from "./builtins/date-classes.js";
+import type { FieldTarget } from "./lower-exprs.js";
 import { predeclareForwardClass } from "./lower-stmts.js";
+import { classInitFlagStore } from "./cycle-initialization.js";
 import {
   arrayClassBase,
   arrayClassFieldsFn,
@@ -73,6 +75,11 @@ import { staticsEvaluationStatementOf } from "../class-statics-position.js";
 import { inertReadOf } from "./inert-reads.js";
 import { withoutParentheses } from "../outer-expressions.js";
 import { lowerZlibStreamNew, zlibClassName, zlibStreamModeOf } from "./builtins/compression.js";
+import {
+  classMetadata,
+  declarationMetadata,
+  wantsDecoratorMetadata,
+} from "./decorator-metadata.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import {
   type BuiltinClassRef,
@@ -80,7 +87,11 @@ import {
   builtinClassRefOf,
 } from "./builtins/class-values.js";
 import type { FnCtx, Lowerer } from "./lowerer.js";
-import { inlineNamespaceRequireOf, lowerWithInlineRequireInit } from "./cjs-inline-require.js";
+import {
+  cjsTableMemberSymbolOf,
+  inlineNamespaceRequireOf,
+  lowerWithInlineRequireInit,
+} from "./cjs-inline-require.js";
 import {
   BIGINT_BYTES_NAMES,
   BOOL,
@@ -137,7 +148,7 @@ import {
   generatorParamsBindAtCall,
   type ParamShape,
 } from "./call-signatures.js";
-import { omittedArgFor } from "./call-arguments.js";
+import { completeCallArgs, omittedArgFor, withTrailingEffects } from "./call-arguments.js";
 import {
   checkerTypeDescription,
   isGenericCallableMemberType,
@@ -190,6 +201,8 @@ import { lowerObjectConstructor } from "./containers/indexed-objects.js";
 import { knownBufEncoding, lowerBufferConstruct } from "./containers/bytes.js";
 import { lowerSearchParamsNew } from "./builtins/url.js";
 import { lowerTextCodecNew } from "./builtins/text-codecs.js";
+import { lowerUrlPatternNew } from "./builtins/urlpattern.js";
+import { lowerWebSocketNew } from "./builtins/websocket.js";
 import {
   lowerBroadcastChannelNew,
   lowerMessageChannelNew,
@@ -233,6 +246,7 @@ import {
   classSymbolKeyOf,
   classSymbolKeyOfSymbol,
   symbolFieldDisplayName,
+  type ClassSymbolIdentity,
 } from "./symbol-fields.js";
 import {
   lowerHttpAgentNew,
@@ -254,6 +268,7 @@ import {
   nsUndefRead,
   isNodeUndefinedGlobalRoot,
 } from "./lower-namespaces.js";
+import { missingLinkRead } from "./missing-link-read.js";
 import { refusingFunctionNameOf } from "./builtin-function-fences.js";
 import { isGlobalMember } from "./global-values.js";
 import { isConstructibleGlobalClass } from "./node-value-reads.js";
@@ -278,7 +293,11 @@ import {
 import { lowerObjectFactoryNew, objectReturningConstructorRefusal } from "./object-factory-new.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { lowerInstanceConstructorNew } from "./class-instance-constructor.js";
-import { classPrototypeData, reflectClassPrototype } from "./class-prototypes.js";
+import {
+  classPrototypeData,
+  prototypeViewable,
+  reflectClassPrototype,
+} from "./class-prototypes.js";
 import { constructionEscape } from "./construction-escapes.js";
 import { type ConstructionReads, constructionReads } from "./construction-reads.js";
 import {
@@ -508,6 +527,83 @@ function unionHoldsEveryArm(lowerer: Lowerer, unionId: string, type: IrType): bo
   return arms.length > 0 && arms.every((arm) => lowerer.armTag(unionId, arm) >= 0);
 }
 
+/** The Map slots a JavaScript seed array literal cannot prove, or null.
+ * A pair literal's positions are typed by the checker, and a spread's
+ * entry type is evidence too when it is a two-position tuple. An entry
+ * spread typed as an ordinary array — an untyped callback's `[key, value]`
+ * result, or a checked-dynamic iterable — says nothing about either
+ * position: Node reads whatever index 0 and index 1 hold, so the checker's
+ * inferred Map slot types are a guess taken from the other entries and
+ * validating against them throws on the values the spread really
+ * contributes (`new Map([...dynEntries, ...typedEntries])`). The slots
+ * such a spread leaves open are the checked-dynamic ones. */
+function jsSpreadSeedSlots(
+  lowerer: Lowerer,
+  seed: ts.Expression,
+  mapped: IrType & { kind: "map" },
+): { key: IrType; value: IrType } | null {
+  if (!ts.isArrayLiteralExpression(seed)) return null;
+  // A slot holds what the map's entries store: a position type the slot
+  // (or one of its union arms) already admits needs no widening.
+  const admits = (slot: IrType, position: IrType): boolean =>
+    typeEquals(slot, position) ||
+    (slot.kind === "union" &&
+      (lowerer.unions.get(slot.unionId)?.arms.some((arm) => typeEquals(arm, position)) ?? false));
+  let key = mapped.key;
+  let value = mapped.value;
+  let changed = false;
+  for (const element of seed.elements.nodes) {
+    if (!ts.isSpreadElement(element)) continue;
+    const spread = lowerer.typeOf(element.expression);
+    const entry =
+      lowerer.checker.isArrayType(spread) || lowerer.checker.isTupleType(spread)
+        ? lowerer.checker.getTypeArguments(spread as ts.TypeReference)[0]
+        : undefined;
+    const mappedEntry = entry === undefined ? null : lowerer.mapTypeOf(entry);
+    const arms =
+      mappedEntry?.kind === "union"
+        ? (lowerer.unions.get(mappedEntry.unionId)?.arms ?? [])
+        : mappedEntry === null
+          ? []
+          : [mappedEntry];
+    const positions = arms.map((arm) => {
+      const shape = arm.kind === "record" ? lowerer.shapes.get(arm.shapeId) : undefined;
+      const keyField = shape?.tuple ? shape.fields.find((field) => field.name === "0") : undefined;
+      const valueField = shape?.tuple
+        ? shape.fields.find((field) => field.name === "1")
+        : undefined;
+      return keyField !== undefined && valueField !== undefined
+        ? { key: keyField.type, value: valueField.type }
+        : null;
+    });
+    // An entry this spread yields is an array Node reads by index (an
+    // untyped callback's `[k, v]`, a checked-dynamic iterable): its static
+    // type proves neither slot.
+    if (positions.length === 0 || positions.some((position) => position === null)) {
+      if (key.kind !== "dyn") {
+        key = DYN;
+        changed = true;
+      }
+      if (value.kind !== "dyn") {
+        value = DYN;
+        changed = true;
+      }
+      continue;
+    }
+    for (const position of positions as { key: IrType; value: IrType }[]) {
+      if (key.kind !== "dyn" && !admits(key, position.key)) {
+        key = DYN;
+        changed = true;
+      }
+      if (value.kind !== "dyn" && !admits(value, position.value)) {
+        value = DYN;
+        changed = true;
+      }
+    }
+  }
+  return changed ? { key, value } : null;
+}
+
 function indexSignatureLowers(lowerer: Lowerer, member: ts.IndexSignatureDeclaration): boolean {
   if (!isInstanceIndexSignature(member)) return false;
   const parameter = member.parameters.nodes.length === 1 ? member.parameters.nodes[0] : undefined;
@@ -644,6 +740,14 @@ export function storedClassValueType(
   if (ts.isPropertyAccessExpression(expression) && !expression.questionDotToken) {
     const member = nsMemberIdentOf(lowerer, expression);
     if (member) return storedClassValueType(lowerer, member, visiting);
+    // A member of a CommonJS require binding over esbuild's getter table:
+    // the checker types it `any`, so the entry's own value binding — the
+    // class its getter returns — is the class the access holds. The plain
+    // `exports.name = name` spelling types as the class constructor and
+    // needs no such step.
+    const entry = cjsTableMemberSymbolOf(lowerer, expression);
+    const info = entry ? lowerer.classBySymbol.get(entry) : undefined;
+    if (info) return { kind: "classval", className: info.def.name };
   }
   if (expression.kind === ts.SyntaxKind.ThisKeyword) {
     const stored = lowerer.resolveThis();
@@ -933,6 +1037,13 @@ export interface ClassInfo {
    * no-dynamic-dispatch semantics by construction). A `gen` entry has a
    * generator body whose direct calls enter through its spawn wrapper. */
   methods: Map<string, ClassMethodSignature>;
+  /** Members a linked module installed on this class's prototype once at
+   * its top level (prototype-augmentation.ts): the function expression the
+   * method body lowers from. Absent for a class nothing augments. */
+  installedMethods?: Map<string, ts.FunctionExpression | ts.MethodDeclaration>;
+  /** The descriptor flags an installed member was defined with; omitted
+   * fields default to false, as Object.defineProperty's do. */
+  installedMethodAttributes?: Map<string, { writable: boolean; configurable: boolean }>;
   /** Own JS overrides whose signature cannot use the inherited ABI. The slot
    * retains that ABI, but its implementation throws before executing. */
   methodEntryFences?: Map<string, ScrDiagnostic>;
@@ -1142,9 +1253,9 @@ export interface ClassInfo {
    * goes key identity → reserved layout field name; inspect recovers the
    * Symbol(limit) spelling. Inherited entries are seeded from the base.
    * Absent on builtin classes and classes with no symbol-keyed fields. */
-  symbolFields?: Map<ts.Symbol, string>;
+  symbolFields?: Map<ClassSymbolIdentity, string>;
   /** Stable symbol keys for computed instance methods. */
-  symbolMethods?: Map<ts.Symbol, string>;
+  symbolMethods?: Map<ClassSymbolIdentity, string>;
   /** GENERIC class FAMILY (`class Box<T>` itself): the synthetic,
    * never-constructed ancestor every instantiation extends. It owns what
    * JS's one runtime `Box` owns — the statics (one storage location for
@@ -1184,6 +1295,15 @@ export interface ClassInfo {
    * pass (a decorator's return type may name a subclass declared BELOW the
    * class, so analysis cannot run while shapes are still collecting). */
   classDecorators?: ClassDecorationInfo;
+  /** LEGACY (`experimentalDecorators`) decorated members, in tsc's emit
+   * order — instance members in declaration order, then static properties —
+   * lowered at the class statement after the static initializers and blocks
+   * (lowerLegacyMemberDecorations). */
+  legacyMemberDecorations?: LegacyMemberDecoration[];
+  /** LEGACY constructor PARAMETER decorators, in parameter order; their
+   * `__param(i, d)` applications run with the class decorations
+   * (lowerLegacyClassDecoration). */
+  legacyConstructorDecorations?: LegacyParameterDecoration[];
   /** The class's decoration PROVABLY throws before anything else in its
    * definition evaluates (the first effectful item in TC39 evaluation
    * order — class decorators, then heritage, then member decorators and
@@ -1198,10 +1318,41 @@ export interface ClassInfo {
   decorationThrows?: { name: string };
 }
 
+/** The decorators of one parameter, as TS's `__param(index, d)` entry
+ * orders them. */
+export interface LegacyParameterDecoration {
+  index: number;
+  decorators: ts.Decorator[];
+}
+
+/** One legacy (`experimentalDecorators`) decorated member: its decorator
+ * expressions, applied at the class statement after the static initializers.
+ * A METHOD gets the observed prototype's descriptor (whose original value
+ * lives in `ClassInfo.prototypeOriginals`); a PROPERTY gets `undefined` as
+ * its descriptor. `name` is the declared string key. */
+export interface LegacyMemberDecoration {
+  kind: "method" | "property" | "accessor";
+  member:
+    | ts.MethodDeclaration
+    | ts.PropertyDeclaration
+    | ts.GetAccessorDeclaration
+    | ts.SetAccessorDeclaration;
+  decorators: ts.Decorator[];
+  name: string;
+  static: boolean;
+  /** Methods: the decorated parameters, in parameter order. */
+  parameters: LegacyParameterDecoration[];
+}
+
 /** A decorated class's decoration state (see ClassInfo.classDecorators). */
 export interface ClassDecorationInfo {
   /** The class-level decorator nodes, source order. */
   nodes: ts.Decorator[];
+  /** `experimentalDecorators` semantics: decorator expressions evaluate and
+   * apply AFTER the class definition's heritage and static initializers
+   * (tsc's legacy emit order), and every decorator is called with the legacy
+   * argument list. Absent: TC39 standard semantics. */
+  legacy?: true;
   /** Per-decorator analysis (parallel to `nodes`). `call`: the decorator
    * expression's completed function type — the type its VALUE lowers to
    * and the ABI the application call dispatches — and whether it can
@@ -1214,6 +1365,12 @@ export interface ClassDecorationInfo {
   shapes?: (
     | { kind: "call"; funcType: Extract<IrType, { kind: "func" }>; replaces: boolean }
     | { kind: "ambientThrow"; name: string }
+    /** A legacy decorator whose signature has no concrete nominal call ABI
+     * (the standard library's generic `ClassDecorator`, `Function`-typed
+     * parameters, union returns): called through the checked-dynamic path
+     * with the class value; a result other than the class itself is a
+     * runtime refusal. */
+    | { kind: "dynamic" }
   )[];
   /** Analysis fenced — diagnostics already reported; emission skips. */
   poisoned?: true;
@@ -1245,6 +1402,10 @@ export interface GenericClassInfo {
   typeParams: ts.Symbol[];
   family: ClassInfo;
   instances: Map<string, { name: string; info: ClassInfo | null; poisoned?: boolean }>;
+  /** The names the instances took, and the ordinal each name key's next
+   * name starts its search at, kept as instances are added. */
+  instanceNames?: Set<string>;
+  nameOrdinals?: Map<string, number>;
   /** The type parameters a conditional type in the class depends on
    * (literalSensitiveTypeParams), computed on first instantiation. */
   literalSensitive?: Set<ts.Symbol>;
@@ -1288,7 +1449,7 @@ function lateBoundKeySymOf(lowerer: Lowerer, p: ts.Symbol): ts.Symbol | null {
 function symbolSlotReturnType(
   lowerer: Lowerer,
   fnLike: ts.MethodDeclaration,
-  symbolFields: ReadonlyMap<ts.Symbol, string>,
+  symbolFields: ReadonlyMap<ClassSymbolIdentity, string>,
   fields: ReadonlyMap<string, IrType>,
 ): IrType | null {
   if (symbolFields.size === 0) return null;
@@ -1780,6 +1941,13 @@ function inheritedJsFieldType(
   type: IrType,
 ): IrType {
   for (const expression of lowerer.inheritedJsFieldWrites.get(decl)?.get(name) ?? []) {
+    if (expression === null) {
+      // A bare redeclaration in a descendant defines `undefined` at that
+      // class's field position, so the shared slot must hold undefined.
+      const widened = lowerer.withUndefinedArmOf(type) ?? DYN;
+      if (!typeEquals(type, widened)) type = widened;
+      continue;
+    }
     // Keep one shared layout, including sibling subclasses. A descendant
     // initializer that exceeds the base slot needs checked JS storage.
     if (!typeEquals(type, jsFieldInitializerType(lowerer, type, expression))) return DYN;
@@ -2007,6 +2175,14 @@ export function decoratorNodesOf(n: ts.Node): ts.Decorator[] {
   return (
     ((n as { modifiers?: ts.NodeArray<ts.Node> }).modifiers?.nodes ?? []) as ts.Node[]
   ).filter((m): m is ts.Decorator => m.kind === ts.SyntaxKind.Decorator);
+}
+
+/** Whether the file declaring `node` compiles under `experimentalDecorators`
+ * (LoadResult.typeWorld.legacyDecoratorFiles): its decorators take the legacy
+ * calling convention, evaluation order and descriptor rules. */
+export function isLegacyDecoratorSite(lowerer: Lowerer, node: ts.Node): boolean {
+  if (lowerer.legacyDecoratorFiles === null) return false;
+  return lowerer.legacyDecoratorFiles.has(ts.getSourceFileOfNode(node).fileName);
 }
 
 /** The AMBIENT name a decorator expression's evaluation throws on, or
@@ -2347,6 +2523,96 @@ function widenJsFieldsForUndefinedWrites(
   }
 }
 
+/** Whether `expr` names a member of a namespace binding without evaluating
+ * anything: a dotted chain of identifiers (`a.B`, `a.b.C`) or string-literal
+ * element accesses (`a["B"]`), never a computed key, call, or `this`. The
+ * heritage path resolves such a member statically, so the expression is not
+ * evaluated at the class statement; anything with a possible effect keeps
+ * the computed-expression fence. */
+function sideEffectFreeHeritageMember(expr: ts.Expression): boolean {
+  let current: ts.Expression = expr;
+  for (;;) {
+    if (ts.isPropertyAccessExpression(current)) {
+      if (current.questionDotToken !== undefined) return false;
+      current = current.expression;
+      continue;
+    }
+    if (ts.isElementAccessExpression(current)) {
+      if (current.questionDotToken !== undefined) return false;
+      const key = current.argumentExpression;
+      if (!ts.isStringLiteralLike(key)) return false;
+      current = current.expression;
+      continue;
+    }
+    return ts.isIdentifier(current);
+  }
+}
+
+/** The root binding of a member heritage expression (`dep.a.B` ->
+ * `dep`), or null when the chain does not start at an identifier. */
+function heritageRootIdentifier(expr: ts.Expression): ts.Identifier | null {
+  let current: ts.Expression = expr;
+  for (;;) {
+    if (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
+      current = current.expression;
+      continue;
+    }
+    return ts.isIdentifier(current) ? current : null;
+  }
+}
+
+/** The import statement whose execution binds `node` (`import x = N`,
+ * `import * as ns from "m"`, `import { x } from "m"`), walking up from the
+ * binding node; null for a declaration outside an import statement. */
+function importStatementContaining(
+  node: ts.Node,
+): ts.ImportDeclaration | ts.ImportEqualsDeclaration | null {
+  for (let current: ts.Node | undefined = node; current !== undefined; current = current.parent) {
+    if (ts.isImportDeclaration(current) || ts.isImportEqualsDeclaration(current)) return current;
+    if (ts.isSourceFile(current) || ts.isBlock(current)) return null;
+  }
+  return null;
+}
+
+/** Whether the binding `root` holds a value before the class `decl`
+ * evaluates. An ESM import declaration's alias is hoisted and initialized
+ * before the module's statements; an `import x = N` alias is assigned where
+ * its statement runs, so it must precede the class like a variable; a
+ * same-module variable must be declared with an initializer in a statement
+ * that precedes the class. A binding declared in another module is
+ * initialized by that module's evaluation. */
+function heritageBindingInitializedBefore(
+  lowerer: Lowerer,
+  root: ts.Identifier,
+  decl: ts.ClassLikeDeclaration,
+): boolean {
+  const symbol = lowerer.checker.getSymbolAtLocation(root);
+  if (symbol === undefined) return true;
+  // An import alias's symbol often carries no valueDeclaration (the checker
+  // binds the alias to its import clause); the declaration list names the
+  // node that binds it — `import x = N`, `import * as ns`, `import { x }`.
+  const declaration = symbol.valueDeclaration ?? symbol.declarations[0];
+  if (declaration === undefined) return true;
+  const declarationNode = declaration as unknown as ts.Node;
+  const declarationFile = ts.getSourceFileOfNode(declarationNode);
+  if (declarationFile !== ts.getSourceFileOfNode(decl)) return true;
+  if ((symbol.flags & ts.SymbolFlags.Alias) !== 0) {
+    // `import x = N` emits `var x = N` where its statement runs — a class
+    // above the statement reads an uninitialized binding and Node throws —
+    // while a plain ESM import is hoisted and initialized before any
+    // statement of the module.
+    const statement = importStatementContaining(declarationNode);
+    if (statement === null || ts.isImportDeclaration(statement)) return true;
+    return ts.tokenStartOfNode(statement) < ts.tokenStartOfNode(decl);
+  }
+  if (!ts.isVariableDeclaration(declarationNode)) return true;
+  const statement = declarationNode.parent?.parent;
+  if (statement === undefined || !ts.isVariableStatement(statement)) return true;
+  if (statement.parent !== ts.getSourceFileOfNode(decl)) return true;
+  if (declarationNode.initializer === undefined) return false;
+  return ts.tokenStartOfNode(statement) < ts.tokenStartOfNode(decl);
+}
+
 export function collectClassShapeInner(
   lowerer: Lowerer,
   decl: ts.ClassLikeDeclaration,
@@ -2398,10 +2664,28 @@ export function collectClassShapeInner(
     // decorators are not valid ES decorators — the checker rejects
     // them first.
     const classDecoratorNodes: ts.Decorator[] = [];
+    const legacyMembers: LegacyMemberDecoration[] = [];
+    const legacyCtorParameters: LegacyParameterDecoration[] = [];
+    const legacyDecorators = isLegacyDecoratorSite(lowerer, decl);
     {
       classDecoratorNodes.push(...decoratorNodesOf(decl));
       const decoratedMembers = decl.members.nodes.filter((m) => decoratorNodesOf(m).length > 0);
-      if (classDecoratorNodes.length > 0 || decoratedMembers.length > 0) {
+      // A constructor parameter decorator is a decoration event of its own
+      // (tsc emits `__param` entries even with no class decorator).
+      const hasParameterDecorators = decl.members.nodes.some((member) =>
+        (
+          (member as { parameters?: ts.NodeArray<ts.ParameterDeclaration> }).parameters?.nodes ?? []
+        ).some((parameter) =>
+          ((parameter as { modifiers?: ts.NodeArray<ts.Node> }).modifiers?.nodes ?? []).some(
+            (m) => m.kind === ts.SyntaxKind.Decorator,
+          ),
+        ),
+      );
+      if (
+        classDecoratorNodes.length > 0 ||
+        decoratedMembers.length > 0 ||
+        (legacyDecorators && hasParameterDecorators)
+      ) {
         // Node itself cannot execute decorator syntax in a JavaScript
         // source (V8 has not shipped the proposal; the type-stripping
         // loaders leave `@dec` in place) — there is no runtime behavior
@@ -2409,7 +2693,19 @@ export function collectClassShapeInner(
         if (isJsSourceFile(ts.getSourceFileOfNode(decl))) {
           lowerer.unsupported(
             "SC1090",
-            (classDecoratorNodes[0] ?? decoratorNodesOf(decoratedMembers[0]!)[0])!,
+            (classDecoratorNodes[0] ??
+              (decoratedMembers.length > 0
+                ? decoratorNodesOf(decoratedMembers[0]!)[0]
+                : undefined) ??
+              (
+                (decl.members.nodes[0] as { parameters?: ts.NodeArray<ts.ParameterDeclaration> })
+                  .parameters?.nodes ?? []
+              ).flatMap((parameter) =>
+                (
+                  (parameter as { modifiers?: ts.NodeArray<ts.Node> }).modifiers?.nodes ?? []
+                ).filter((m) => m.kind === ts.SyntaxKind.Decorator),
+              )[0] ??
+              decl)!,
             "decorators in JavaScript sources (V8 has not shipped decorators — Node cannot execute this file)",
           );
         }
@@ -2419,6 +2715,7 @@ export function collectClassShapeInner(
         if (
           inst === undefined &&
           mixin === undefined &&
+          !legacyDecorators &&
           ts.isClassDeclaration(decl) &&
           decl.typeParameters === undefined
         ) {
@@ -2459,8 +2756,144 @@ export function collectClassShapeInner(
             return;
           }
         }
-        for (const member of decoratedMembers) {
-          const dec = decoratorNodesOf(member)[0]!;
+        const parameterDecoratorsOf = (member: ts.Node): LegacyParameterDecoration[] => {
+          const parameters =
+            (member as { parameters?: ts.NodeArray<ts.ParameterDeclaration> }).parameters?.nodes ??
+            [];
+          const found: LegacyParameterDecoration[] = [];
+          for (let index = 0; index < parameters.length; index++) {
+            const decorators = (
+              (parameters[index] as { modifiers?: ts.NodeArray<ts.Node> }).modifiers?.nodes ?? []
+            ).filter((m): m is ts.Decorator => m.kind === ts.SyntaxKind.Decorator);
+            if (decorators.length > 0) found.push({ index, decorators });
+          }
+          return found;
+        };
+        // tsc decorates an accessor PROPERTY once, at its first declaration:
+        // a getter's member decorator and a setter's parameter decorators
+        // form one array (member decorators first, then __param entries).
+        const accessorGroups = new Map<
+          string,
+          {
+            first: ts.GetAccessorDeclaration | ts.SetAccessorDeclaration;
+            /** The declaration carrying the member decorators: tsc emits the
+             * pair's single decoration at that declaration's position (a
+             * setter's parameter decorators alone keep the first
+             * declaration's position). */
+            memberDecorated: ts.GetAccessorDeclaration | ts.SetAccessorDeclaration | null;
+            decorators: ts.Decorator[];
+            parameters: LegacyParameterDecoration[];
+          }
+        >();
+        if (legacyDecorators)
+          for (const member of decl.members.nodes) {
+            if (!ts.isGetAccessorDeclaration(member) && !ts.isSetAccessorDeclaration(member))
+              continue;
+            if (
+              ts.getModifiers(member)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword) === true
+            )
+              continue;
+            const name =
+              ts.isIdentifier(member.name) ||
+              ts.isStringLiteral(member.name) ||
+              ts.isNumericLiteral(member.name)
+                ? member.name.text
+                : null;
+            if (name === null) continue;
+            const decorators = decoratorNodesOf(member);
+            const parameters = ts.isSetAccessorDeclaration(member)
+              ? parameterDecoratorsOf(member)
+              : [];
+            if (decorators.length === 0 && parameters.length === 0) continue;
+            const group = accessorGroups.get(name);
+            if (group === undefined)
+              accessorGroups.set(name, {
+                first: member,
+                memberDecorated: decorators.length > 0 ? member : null,
+                decorators: [...decorators],
+                parameters: [...parameters],
+              });
+            else {
+              group.decorators.push(...decorators);
+              group.parameters.push(...parameters);
+              if (decorators.length > 0) group.memberDecorated = member;
+            }
+          }
+        if (legacyDecorators) {
+          // Constructor parameter decorators apply with the class decorations
+          // (`__param(i, d)` entries on the class's `__decorate`), even when
+          // no class decorator exists.
+          // Overload signatures precede the implementation; the parameter
+          // decorators live on the implementation (with a body).
+          const constructor =
+            decl.members.nodes.find(
+              (member): member is ts.ConstructorDeclaration =>
+                ts.isConstructorDeclaration(member) && member.body !== undefined,
+            ) ??
+            decl.members.nodes.find((member): member is ts.ConstructorDeclaration =>
+              ts.isConstructorDeclaration(member),
+            );
+          if (constructor !== undefined) {
+            const entries = parameterDecoratorsOf(constructor);
+            // A parameter decorator can install a validating setter on the
+            // prototype for its parameter property. With constructor-assigned
+            // fields Node's `this.x = x` goes through that setter, but
+            // compiled parameter-property initialization writes the field
+            // directly, so the pattern is refused there.
+            if (
+              entries.length > 0 &&
+              lowerer.parameterPropertiesFirst?.has(
+                ts.getSourceFileOfNode(constructor).fileName,
+              ) === true
+            )
+              for (const entry of entries) {
+                const parameter = constructor.parameters.nodes[entry.index]!;
+                const isParameterProperty = (
+                  (parameter as { modifiers?: ts.NodeArray<ts.Node> }).modifiers?.nodes ?? []
+                ).some((modifier) =>
+                  [
+                    ts.SyntaxKind.PublicKeyword,
+                    ts.SyntaxKind.PrivateKeyword,
+                    ts.SyntaxKind.ProtectedKeyword,
+                    ts.SyntaxKind.ReadonlyKeyword,
+                  ].includes(modifier.kind),
+                );
+                if (isParameterProperty)
+                  lowerer.unsupported(
+                    "SC1090",
+                    entry.decorators[0]!,
+                    "constructor parameter decorators on a parameter property in a project whose fields are assigned in the constructor (useDefineForClassFields: false or a target below ES2022; a decorator-installed prototype accessor would be bypassed by the compiled field write)",
+                  );
+              }
+            legacyCtorParameters.push(...entries);
+          }
+        }
+        const legacyDecoratedMembers = legacyDecorators
+          ? decl.members.nodes.filter(
+              (m) => decoratorNodesOf(m).length > 0 || parameterDecoratorsOf(m).length > 0,
+            )
+          : decoratedMembers;
+        if (
+          legacyDecorators &&
+          legacyDecoratedMembers.length > 0 &&
+          (!ts.isClassDeclaration(decl) || decl.typeParameters !== undefined)
+        )
+          lowerer.unsupported(
+            "SC1090",
+            (decoratorNodesOf(legacyDecoratedMembers[0]!)[0] ??
+              parameterDecoratorsOf(legacyDecoratedMembers[0]!)[0]!.decorators[0])!,
+            'member decorators under "experimentalDecorators" on a class expression or a generic class (only a top-level class declaration has one decoration event)',
+          );
+        // tsc emits the instance group in declaration order, then the static
+        // group in declaration order.
+        const legacyInstanceMembers: LegacyMemberDecoration[] = [];
+        const legacyStaticMembers: LegacyMemberDecoration[] = [];
+        for (const member of legacyDecoratedMembers) {
+          // The constructor's parameter decorators are collected above and
+          // applied with the class decorations.
+          if (ts.isConstructorDeclaration(member)) continue;
+          const decorators = decoratorNodesOf(member);
+          const dec = decorators[0];
           const kind = ts.isMethodDeclaration(member)
             ? "method decorators"
             : ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)
@@ -2470,12 +2903,90 @@ export function collectClassShapeInner(
                   ? "auto-accessor decorators"
                   : "field decorators"
                 : "member decorators";
+          if (legacyDecorators) {
+            // Legacy instance METHODS and PROPERTY decorators lower: a method
+            // application gets the observed prototype's descriptor, a
+            // property application gets `undefined`; parameter decorators
+            // ride the member's `__decorate` array. Accessors, static
+            // methods, and computed names keep named fences for the next
+            // packet.
+            const staticMember =
+              ts.getModifiers(member)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword) === true;
+            const literalName =
+              (ts.isMethodDeclaration(member) ||
+                ts.isPropertyDeclaration(member) ||
+                ts.isGetAccessorDeclaration(member) ||
+                ts.isSetAccessorDeclaration(member)) &&
+              (ts.isIdentifier(member.name) ||
+                ts.isStringLiteral(member.name) ||
+                ts.isNumericLiteral(member.name));
+            const parameters = parameterDecoratorsOf(member);
+            if (ts.isMethodDeclaration(member) && !staticMember && literalName) {
+              legacyInstanceMembers.push({
+                kind: "method",
+                member,
+                decorators,
+                name: (member.name as ts.Identifier | ts.StringLiteral | ts.NumericLiteral).text,
+                static: false,
+                parameters,
+              });
+              continue;
+            }
+            if (ts.isPropertyDeclaration(member) && literalName) {
+              const entry: LegacyMemberDecoration = {
+                kind: "property",
+                member,
+                decorators,
+                name: (member.name as ts.Identifier | ts.StringLiteral | ts.NumericLiteral).text,
+                static: staticMember,
+                parameters: [],
+              };
+              (staticMember ? legacyStaticMembers : legacyInstanceMembers).push(entry);
+              continue;
+            }
+            if (
+              (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) &&
+              !staticMember &&
+              literalName
+            ) {
+              const name = (member.name as ts.Identifier | ts.StringLiteral | ts.NumericLiteral)
+                .text;
+              const group = accessorGroups.get(name);
+              // One event per property, at its FIRST declaration; the other
+              // half only contributes its decorators/parameters to the group.
+              if (group === undefined || (group.memberDecorated ?? group.first) !== member)
+                continue;
+              // tsc emits the accessor pair's single decoration only when a
+              // member decorator exists; setter parameter decorators alone
+              // produce no decoration at all.
+              if (group.decorators.length === 0) continue;
+              legacyInstanceMembers.push({
+                kind: "accessor",
+                member: group.memberDecorated ?? group.first,
+                decorators: group.decorators,
+                name,
+                static: false,
+                parameters: group.parameters,
+              });
+              continue;
+            }
+            const at = dec ?? parameters[0]!.decorators[0]!;
+            lowerer.unsupported(
+              "SC1090",
+              at,
+              staticMember
+                ? `${kind} on a static member under "experimentalDecorators" (static method and accessor decoration lands with the next packet)`
+                : `${kind} under "experimentalDecorators" (instance methods and properties lower in this change; accessors and computed names land next)`,
+            );
+            continue;
+          }
           lowerer.unsupported(
             "SC1090",
-            dec,
+            dec!,
             `${kind} (the standard context object and member replacement have no static lowering — class decorators and provably-throwing ambient decorations compile)`,
           );
         }
+        legacyMembers.push(...legacyInstanceMembers, ...legacyStaticMembers);
       }
       if (classDecoratorNodes.length > 0) {
         // Each evaluation of a class EXPRESSION decorates a freshly
@@ -2607,7 +3118,10 @@ export function collectClassShapeInner(
       // `extends events.EventEmitter` — the namespace-member spelling of
       // the ambient emitter base resolves like the named import.
       if (t && ts.isPropertyAccessExpression(t.expression) && ts.isIdentifier(t.expression.name)) {
-        const memberSym = lowerer.checker.getSymbolAtLocation(t.expression.name);
+        const memberSym =
+          lowerer.checker.getSymbolAtLocation(t.expression.name) ??
+          cjsTableMemberSymbolOf(lowerer, t.expression) ??
+          undefined;
         const resolved =
           memberSym && memberSym.flags & ts.SymbolFlags.Alias
             ? lowerer.checker.getAliasedSymbol(memberSym)
@@ -2755,6 +3269,59 @@ export function collectClassShapeInner(
       ) {
         lowerer.pushDiag(nativeSubclassOfIslandDiag(locOf(t)));
         throw new PoisonError();
+      }
+      // `class X extends ns.Base` (a class named through a module
+      // namespace, the form compiled CommonJS packages write): the property
+      // resolves to the class itself, so the base is that class — the same
+      // chain an identifier base takes. Only a SIDE-EFFECT-FREE member of
+      // the namespace is admitted: the static base is resolved at compile
+      // time and the heritage expression is not evaluated at the class
+      // statement, so a computed key (`ns[f()]`) or any other evaluation in
+      // the expression would silently lose its effects. Those keep the
+      // computed-expression fence.
+      if (
+        t &&
+        !t.typeArguments?.nodes &&
+        (ts.isPropertyAccessExpression(t.expression) ||
+          ts.isElementAccessExpression(t.expression)) &&
+        sideEffectFreeHeritageMember(t.expression)
+      ) {
+        let symbol = lowerer.checker.getSymbolAtLocation(t.expression);
+        // `ns["Base"]`: the checker may not resolve an element access, so the
+        // member is looked up in the receiver's export table by its
+        // (string-literal) name.
+        if (
+          symbol === undefined &&
+          ts.isElementAccessExpression(t.expression) &&
+          ts.isStringLiteralLike(t.expression.argumentExpression)
+        ) {
+          let receiver = lowerer.checker.getSymbolAtLocation(t.expression.expression);
+          if (receiver !== undefined && (receiver.flags & ts.SymbolFlags.Alias) !== 0)
+            receiver = lowerer.checker.getAliasedSymbol(receiver);
+          symbol = receiver
+            ?.getExports()
+            .get(ts.escapedSymbolName(t.expression.argumentExpression.text));
+        }
+        if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+          symbol = lowerer.checker.getAliasedSymbol(symbol);
+        const info = symbol === undefined ? undefined : lowerer.classBySymbol.get(symbol);
+        if (info !== undefined && info.decl !== null) {
+          if (info.generic !== undefined)
+            lowerer.unsupported(
+              "SC1090",
+              t,
+              `extending the generic class '${info.def.jsName ?? info.def.name}' through '${ts.getTextOfNode(t.expression)}' (its instantiation is not modeled here — extend a non-generic class, or name the base by its instantiated class)`,
+            );
+          const root = heritageRootIdentifier(t.expression);
+          if (root !== null && !heritageBindingInitializedBefore(lowerer, root, decl))
+            lowerer.unsupported(
+              "SC1090",
+              t,
+              `extending '${ts.getTextOfNode(t.expression)}' above the statement that initializes its binding (the value is still undefined when this class evaluates — Node throws here; initialize it first)`,
+            );
+          base = info;
+          continue;
+        }
       }
       if (!t || !ts.isIdentifier(t.expression)) {
         if (t && adoptCallableBase(t.expression)) continue;
@@ -2941,10 +3508,10 @@ export function collectClassShapeInner(
       for (let c = base; c; c = c.base) if (c.builtinError) return true;
       return false;
     })();
-    const symbolFields = new Map<ts.Symbol, string>();
+    const symbolFields = new Map<ClassSymbolIdentity, string>();
     if (base?.symbolFields)
       for (const [symbol, name] of base.symbolFields) symbolFields.set(symbol, name);
-    const symbolMethods = new Map<ts.Symbol, string>();
+    const symbolMethods = new Map<ClassSymbolIdentity, string>();
     if (base?.symbolMethods)
       for (const [symbol, name] of base.symbolMethods) symbolMethods.set(symbol, name);
     const fieldOrder: ClassInfo["fieldOrder"] = [];
@@ -3249,9 +3816,23 @@ export function collectClassShapeInner(
         // chain. Class-VALUE receivers fence for privates (a classval
         // slot can hold a descendant at runtime, and only the declaring
         // class object carries the brand in JS).
+        // A symbol-keyed static field (`static [kError] = true`) stores under
+        // the same hidden `%symbol:` name an instance field of that key uses,
+        // as a module global beside the named statics: the read through the
+        // class value (`C[kError]`) resolves the key to that name.
+        const staticSymbol =
+          (ts.isPropertyDeclaration(member) ||
+            ts.isMethodDeclaration(member) ||
+            ts.isGetAccessorDeclaration(member) ||
+            ts.isSetAccessorDeclaration(member)) &&
+          ts.isComputedPropertyName(member.name)
+            ? (classSymbolKeyOf(lowerer, member.name.expression)?.fieldName ?? null)
+            : null;
         if (
           ts.isPropertyDeclaration(member) &&
-          (ts.isIdentifier(member.name) || ts.isPrivateIdentifier(member.name)) &&
+          (ts.isIdentifier(member.name) ||
+            ts.isPrivateIdentifier(member.name) ||
+            staticSymbol !== null) &&
           member.initializer &&
           member.postfixToken?.kind !== ts.SyntaxKind.QuestionToken
         ) {
@@ -3267,14 +3848,18 @@ export function collectClassShapeInner(
             !lowerer.enumObjects.has(initializerSymbol)
           )
             continue;
-          let type = lowerer.irTypeOf(member.name);
+          const typeSite: ts.Node = staticSymbol !== null ? member : member.name;
+          let type: IrType =
+            staticSymbol !== null
+              ? (lowerer.mapTypeOf(lowerer.typeOf(member)) ?? DYN)
+              : lowerer.irTypeOf(member.name);
           // A JSDoc-typed static field the program writes values outside
           // the annotation to holds them (analyzeJsWidenedFields), like an
           // instance field of the same class.
           const widened =
             ts.isIdentifier(member.name) && lowerer.jsFieldWidened(decl, member.name.text);
           if (widened) type = DYN;
-          if (type.kind === "void") lowerer.badType(member.name, lowerer.typeOf(member.name));
+          if (type.kind === "void") lowerer.badType(typeSite, lowerer.typeOf(typeSite));
           if (
             type.kind === "dyn" &&
             !lowerer.liftDynFieldPolicy &&
@@ -3288,12 +3873,14 @@ export function collectClassShapeInner(
               `${dynFieldTypeSpelling(lowerer, member.name)}-typed static fields`,
             );
           }
+          const staticName =
+            staticSymbol !== null ? staticSymbol : (member.name as ts.Identifier).text;
           staticFields.push({
-            name: member.name.text,
+            name: staticName,
             type,
             ...(widened ? { widened: true as const } : {}),
             initializer: member.initializer,
-            globalId: `%g.s.${lowerer.classNamer(decl)}.${member.name.text}`,
+            globalId: `%g.s.${lowerer.classNamer(decl)}.${staticName}`,
             readonly: modifiers.some((m) => m.kind === ts.SyntaxKind.ReadonlyKeyword),
             declaration: member,
           });
@@ -3303,7 +3890,9 @@ export function collectClassShapeInner(
         // wrapper), no vtable in sight — statics never dispatch.
         if (
           ts.isMethodDeclaration(member) &&
-          (ts.isIdentifier(member.name) || ts.isPrivateIdentifier(member.name)) &&
+          (ts.isIdentifier(member.name) ||
+            ts.isPrivateIdentifier(member.name) ||
+            staticSymbol !== null) &&
           member.body &&
           member.typeParameters === undefined
         ) {
@@ -3311,6 +3900,8 @@ export function collectClassShapeInner(
           // like a static accessor whose type has none (below): statics
           // never live on instances, so the class stays, and each use
           // reports the method's own refusal (checkRefusedStaticUse).
+          const staticMethodName =
+            staticSymbol !== null ? staticSymbol : (member.name as ts.Identifier).text;
           const staticMark = memberRefusalMark(lowerer);
           let staticSignature: ReturnType<Lowerer["lambdaSignature"]>;
           try {
@@ -3323,14 +3914,21 @@ export function collectClassShapeInner(
             }
           } catch (e) {
             if (!(e instanceof PoisonError) || !confinesMemberRefusals) throw e;
-            const refused = takeMemberRefusal(lowerer, staticMark, memberDisplay(member.name.text));
+            const refused = takeMemberRefusal(
+              lowerer,
+              staticMark,
+              memberDisplay(
+                staticSymbol === null ? staticMethodName : symbolFieldDisplayName(staticMethodName),
+              ),
+            );
             if (refused === null) throw e;
-            refusedStatics.set(member.name.text, refused);
+            refusedStatics.set(staticMethodName, refused);
             continue;
           }
           const { shapes, funcType: ft } = staticSignature;
-          staticMethods.set(member.name.text, { params: shapes, ret: ft.ret, member });
+          staticMethods.set(staticMethodName, { params: shapes, ret: ft.ret, member });
           if (
+            ts.isIdentifier(member.name) &&
             implicitMonoFile(ts.getSourceFileOfNode(decl)) &&
             !perEvaluationClass(decl) &&
             inst === undefined &&
@@ -3357,21 +3955,25 @@ export function collectClassShapeInner(
         // accessors in the constructor's property table (checkedStatics).
         if (
           (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) &&
-          ts.isIdentifier(member.name) &&
+          (ts.isIdentifier(member.name) || staticSymbol !== null) &&
           member.body &&
           !isJsSourceFile(ts.getSourceFileOfNode(member))
         ) {
           const isGet = ts.isGetAccessorDeclaration(member);
           // A setter takes its parameter's type, which may differ from the
           // getter's (tsc 5.1+ admits unrelated annotated halves): a write
-          // converts into it and a read answers the getter's type.
+          // converts into it and a read answers the getter's type. A
+          // computed symbol name reads its type from the accessor itself
+          // (the name node's type is the key, not the member).
           const parameter = isGet ? undefined : member.parameters.nodes[0];
+          const typeSite: ts.Node =
+            staticSymbol !== null && parameter === undefined ? member : member.name;
           const type = lowerer.mapTypeOf(
-            parameter ? lowerer.typeOf(parameter.name) : lowerer.typeOf(member.name),
+            parameter ? lowerer.typeOf(parameter.name) : lowerer.typeOf(typeSite),
           );
           if (type && type.kind !== "void" && (isGet || member.parameters.nodes.length === 1)) {
             staticMethods.set(
-              `${isGet ? "get" : "set"}:${member.name.text}`,
+              `${isGet ? "get" : "set"}:${staticSymbol ?? member.name.text}`,
               isGet
                 ? { params: [], ret: type, member }
                 : { params: [{ type, mode: "required" }], ret: VOID, member },
@@ -3478,13 +4080,14 @@ export function collectClassShapeInner(
       // The EventEmitter API surface is runtime-provided: a subclass
       // member with one of its names would shadow behavior the runtime
       // dispatches internally (meta events, once removal), so the
-      // override is fenced instead of compiling to split behavior — with ONE
-      // exception: `emit` in the forwarding shape on a plain (non-
-      // stream) emitter-rooted class monomorphizes per event name
-      // (lower-event-emitter.ts's emit-overrides block). Stream-rooted classes
-      // keep the fence for emit too: the runtime stream machinery emits
-      // 'data'/'end'/... internally, which could never route through
-      // the override.
+      // override is fenced instead of compiling to split behavior — with
+      // two exceptions: `on` on a plain (non-stream) emitter-rooted class
+      // compiles as an ordinary method whose `super.on` registers through
+      // the emitter spoke, and `emit` in the forwarding shape
+      // monomorphizes per event name (lower-event-emitter.ts). Stream-rooted
+      // classes keep the fence for both: the runtime stream machinery emits
+      // 'data'/'end'/... and adds listeners internally, which could never
+      // route through an override.
       if (
         memberName &&
         ts.isIdentifier(memberName) &&
@@ -3498,34 +4101,60 @@ export function collectClassShapeInner(
           for (let c = base; c; c = c.base) if (c.builtinStream !== undefined) return true;
           return false;
         })();
-        if (
-          memberName.text === "emit" &&
+        // `on` is an ordinary overridable method on a plain emitter: calls
+        // through the subclass dispatch to the override, and its
+        // `super.on(...)` lowers through the emitter spoke as the runtime
+        // registration (lower-event-emitter.ts's any-name path). The rest of
+        // the surface keeps the fence: the runtime fires the meta events,
+        // removes once wrappers and dispatches streams internally, past an
+        // override.
+        const instanceMethodOn =
+          memberName.text === "on" &&
           !streamRooted &&
           !inst &&
           !mixin &&
           ts.isMethodDeclaration(member) &&
-          !member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)
-        ) {
-          const reason = emitOverrideShapeReason(lowerer, member);
-          if (reason === null) {
-            const eventSym = lowerer.checker.getSymbolAtLocation(member.parameters.nodes[0]!.name);
-            const restSym = lowerer.checker.getSymbolAtLocation(member.parameters.nodes[1]!.name);
-            if (eventSym && restSym) {
-              emitOverride = { decl: member, eventSym, restSym };
-              continue;
+          !member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.StaticKeyword);
+        if (instanceMethodOn && (member as ts.MethodDeclaration).typeParameters !== undefined) {
+          lowerer.unsupported(
+            "SC1090",
+            memberName,
+            "a generic 'on' override has no lowering (declare on(event: string, listener): this without type parameters)",
+          );
+        }
+        const overridableOn = instanceMethodOn;
+        if (!overridableOn) {
+          if (
+            memberName.text === "emit" &&
+            !streamRooted &&
+            !inst &&
+            !mixin &&
+            ts.isMethodDeclaration(member) &&
+            !member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)
+          ) {
+            const reason = emitOverrideShapeReason(lowerer, member);
+            if (reason === null) {
+              const eventSym = lowerer.checker.getSymbolAtLocation(
+                member.parameters.nodes[0]!.name,
+              );
+              const restSym = lowerer.checker.getSymbolAtLocation(member.parameters.nodes[1]!.name);
+              if (eventSym && restSym) {
+                emitOverride = { decl: member, eventSym, restSym };
+                continue;
+              }
             }
+            lowerer.unsupported(
+              "SC1090",
+              memberName,
+              `overriding EventEmitter's 'emit' outside the forwarding shape (${reason ?? "its parameters do not resolve statically"}; the compiled form is \`emit(event: string, ...args: unknown[]): boolean\`)`,
+            );
           }
           lowerer.unsupported(
             "SC1090",
             memberName,
-            `overriding EventEmitter's 'emit' outside the forwarding shape (${reason ?? "its parameters do not resolve statically"}; the compiled form is \`emit(event: string, ...args: unknown[]): boolean\`)`,
+            `overriding the EventEmitter member '${memberName.text}' (the runtime owns the emitter surface)`,
           );
         }
-        lowerer.unsupported(
-          "SC1090",
-          memberName,
-          `overriding the EventEmitter member '${memberName.text}' (the runtime owns the emitter surface)`,
-        );
       }
       // The inherited EventTarget/Event members read the engine's own
       // state: dispatch never calls a subclass override, and the engine
@@ -3877,8 +4506,20 @@ export function collectClassShapeInner(
             `${dynFieldTypeSpelling(lowerer, member.name)}-typed class fields`,
           );
         }
+        // A JavaScript class field without an initializer is [[Define]]d as
+        // `undefined` at its declaration position, before the constructor
+        // body runs. The widened type (`T | undefined`, or the checked-
+        // dynamic type) stores that value; the field-order statement below
+        // records the own property at the same position Node defines it.
         const undefinedInitializer =
-          type.kind === "dyn" && !member.initializer ? locOf(member) : undefined;
+          isJsSourceFile(ts.getSourceFileOfNode(member)) &&
+          !member.initializer &&
+          (type.kind === "dyn" ||
+            (type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0))
+            ? locOf(member)
+            : type.kind === "dyn" && !member.initializer
+              ? locOf(member)
+              : undefined;
         if (fields.has(member.name.text)) {
           // REDECLARING an inherited field: Node [[Define]]s the OWN
           // property again when THIS class's field initializers run
@@ -3892,7 +4533,23 @@ export function collectClassShapeInner(
           // JS dyn redeclaration resets the existing slot to undefined.
           // Other bare or type-changing redeclarations keep the fence.
           const baseType = fields.get(member.name.text)!;
-          if ((member.initializer || type.kind === "dyn") && typeEquals(type, baseType)) {
+          // A JavaScript bare redeclaration defines `undefined` at this
+          // class's field position over a base slot that may already hold a
+          // value; the slot was widened with it before collection.
+          const jsBareRedeclare =
+            isJsSourceFile(ts.getSourceFileOfNode(member)) &&
+            !member.initializer &&
+            !ts.isPrivateIdentifier(member.name);
+          if (
+            jsBareRedeclare &&
+            (baseType.kind === "dyn" ||
+              (baseType.kind === "union" && lowerer.armTag(baseType.unionId, UNDEFINED_T) >= 0))
+          )
+            type = baseType;
+          if (
+            (member.initializer || type.kind === "dyn" || jsBareRedeclare) &&
+            typeEquals(type, baseType)
+          ) {
             fieldOrder.push({
               name: member.name.text,
               type,
@@ -3995,8 +4652,11 @@ export function collectClassShapeInner(
           );
           if (!isParamProp) {
             // Non-keyword modifiers (parameter decorators) are rejected
-            // by tsc under standard decorators; defensive.
-            if (p.modifiers?.nodes.length) lowerer.unsupported("SC1090", p, "this parameter form");
+            // by tsc under standard decorators; under
+            // `experimentalDecorators` they are legal and belong to the
+            // decoration event (legacyCtorParameters), not to the fields.
+            if (p.modifiers?.nodes.some((m) => m.kind !== ts.SyntaxKind.Decorator) === true)
+              lowerer.unsupported("SC1090", p, "this parameter form");
             continue;
           }
           // tsc rejects binding patterns (TS1187) and rest params
@@ -4165,6 +4825,10 @@ export function collectClassShapeInner(
           !lowerer.prototypeMethodAccesses.has(member.name.text) &&
           inst === undefined &&
           decl.typeParameters === undefined &&
+          // An emitter `on` override is an ordinary method the spoke leaves
+          // to the class: implicit-any monomorphization would keep it off the
+          // vtable, so direct subclass calls would bypass it.
+          !(member.name.text === "on" && emitterRooted(lowerer, base)) &&
           !fields.has(member.name.text) &&
           !lowerer.findMethodOn(base, member.name.text) &&
           !findGenericMethodOn(lowerer, base, member.name.text)
@@ -4626,7 +5290,6 @@ export function collectClassShapeInner(
           !returnAdapters.has(mName) &&
           !refusedMembers.has(mName) &&
           (asyncMember || overridden.sig.async === true) &&
-          !isJsSourceFile(ts.getSourceFileOfNode(member)) &&
           !perEvaluationClass(decl) &&
           member.asteriskToken === undefined &&
           overridden.sig.gen === undefined &&
@@ -5420,7 +6083,9 @@ export function collectClassShapeInner(
               );
             }
             const propSym = key
-              ? lateBoundByKey.get(key.sym)
+              ? key.sym === undefined
+                ? undefined
+                : lateBoundByKey.get(key.sym)
               : instType
                 ? lowerer.checker.getPropertyOfType(instType, fieldName)
                 : undefined;
@@ -5561,6 +6226,16 @@ export function collectClassShapeInner(
 
     if (isJsSourceFile(ts.getSourceFileOfNode(decl))) {
       widenJsFieldsForUndefinedWrites(lowerer, decl, fields, fieldOrder, runtimeOptionalFields);
+      // A slot an inherited bare redeclaration widened (a descendant
+      // defines the field as undefined at its own position) holds undefined
+      // at run time; this class's own reads of it must keep the stored
+      // union, like the local widenings above. A method returning the field
+      // then crosses as a checked value instead of converting the slot's
+      // undefined to its inferred stem and aborting.
+      for (const [name, t] of fields) {
+        if (t.kind === "union" && lowerer.armTag(t.unionId, UNDEFINED_T) >= 0)
+          runtimeOptionalFields.add(name);
+      }
       // The member loop above ran before the constructor scan settled the
       // field slots, so a method returning a runtime-optional field (`return
       // this.ready` after `this.ready = void 0`) still carries the checker's
@@ -5752,7 +6427,16 @@ export function collectClassShapeInner(
       ...(symbolFields.size > 0 ? { symbolFields } : {}),
       ...(symbolMethods.size > 0 ? { symbolMethods } : {}),
       ...(classDecoratorNodes.length > 0
-        ? { classDecorators: { nodes: classDecoratorNodes } }
+        ? {
+            classDecorators: {
+              nodes: classDecoratorNodes,
+              ...(legacyDecorators ? { legacy: true as const } : {}),
+            },
+          }
+        : {}),
+      ...(legacyMembers.length > 0 ? { legacyMemberDecorations: legacyMembers } : {}),
+      ...(legacyCtorParameters.length > 0
+        ? { legacyConstructorDecorations: legacyCtorParameters }
         : {}),
       ...(deferredInitFields.size > 0 ? { deferredInitFields } : {}),
       ...(escape.escapes ? { constructionEscapes: true as const } : {}),
@@ -5969,7 +6653,11 @@ export function genericClassInstanceType(
     .getTypeArguments(ref as ts.TypeReference)
     .slice(0, gci.typeParams.length);
   const mapped: IrType[] = [];
-  const tsArgs: ts.Type[] = [];
+  /** The checker type of each type parameter's argument, index-aligned with
+   * `gci.typeParams`. A parameter whose checker type is unknown here gets
+   * `undefined`: the self-reference below has one only for the parameters
+   * the members bind (literal-sensitive ones). */
+  const tsArgs: (ts.Type | undefined)[] = [];
   if (args.length === gci.typeParams.length) {
     for (const a of args) {
       tsArgs.push(lowerer.typeParamTsResolver(a) ?? a);
@@ -6007,8 +6695,11 @@ export function genericClassInstanceType(
       const b = lowerer.typeParamBindings?.get(tp);
       if (!b) return null;
       mapped.push(b);
-      const bound = lowerer.typeParamTsBindings?.get(tp);
-      if (bound) tsArgs.push(bound);
+      // Push for every parameter so an index still names its own type
+      // parameter. The members bind only literal-sensitive parameters,
+      // and their checker types are the ones the key needs: dropping them
+      // (or shifting the array) would name a second instance for `this`.
+      tsArgs.push(lowerer.typeParamTsBindings?.get(tp));
     }
   }
   // A type parameter that a conditional type in the class depends on
@@ -6018,9 +6709,17 @@ export function genericClassInstanceType(
   // "optional"> would otherwise share one layout. The other parameters get
   // no checker binding, so nothing in the members depends on a literal
   // the key does not carry.
+  //
+  // A parameter is keyed by its checker type whenever this reference knows
+  // one. A reference with an argument list knows every argument; the
+  // `this` reference inside the body knows the bound ones, which are the
+  // same checker types the instantiation was created from. Requiring the
+  // whole argument list here did neither: it dropped the bound types of a
+  // partially bound parameter list, so `this` keyed (and named) a second
+  // instance of the very instantiation being collected.
   gci.literalSensitive ??= literalSensitiveTypeParams(lowerer, gci);
   const sensitive = (i: number): boolean =>
-    tsArgs.length === gci.typeParams.length && gci.literalSensitive!.has(gci.typeParams[i]!);
+    gci.literalSensitive!.has(gci.typeParams[i]!) && tsArgs[i] !== undefined;
   const checkerKey = gci.typeParams
     .map((_, i) => (sensitive(i) ? `#${tsArgs[i]!.id}` : "*"))
     .join(",");
@@ -6064,10 +6763,19 @@ export function genericClassInstanceType(
           .join(",")}`
       : "");
   const prefix = `${gci.family.def.name}%`;
-  const taken = new Set([...gci.instances.values()].map((instance) => instance.name));
-  let name = keyedHelperName(lowerer, prefix, nameKey, "");
-  for (let n = 1; taken.has(name); n++)
-    name = keyedHelperName(lowerer, prefix, `${nameKey}#${n}`, "");
+  // Instances are only added, so the names they take and the ordinal each
+  // name key's search ended at are kept with the family: a family with many
+  // alike-described instances probes each ordinal once, not once per
+  // instance.
+  const taken = (gci.instanceNames ??= new Set(
+    [...gci.instances.values()].map((instance) => instance.name),
+  ));
+  const ordinals = (gci.nameOrdinals ??= new Map());
+  let n = ordinals.get(nameKey) ?? 0;
+  let name = keyedHelperName(lowerer, prefix, n === 0 ? nameKey : `${nameKey}#${n}`, "");
+  while (taken.has(name)) name = keyedHelperName(lowerer, prefix, `${nameKey}#${++n}`, "");
+  ordinals.set(nameKey, n + 1);
+  taken.add(name);
   const entry: { name: string; info: ClassInfo | null; poisoned?: boolean } = { name, info: null };
   gci.instances.set(key, entry);
   const bindings = new Map<ts.Symbol, IrType>();
@@ -6262,11 +6970,16 @@ export function lowerStaticFieldInits(lowerer: Lowerer, info: ClassInfo): IrStmt
 }
 
 function lowerStaticFieldInitsInner(lowerer: Lowerer, info: ClassInfo): IrStmt[] {
-  // Decoration first: TC39 evaluates decorator expressions, creates the
-  // class, applies the decorators, and only THEN runs static field
-  // initializers and static blocks (verified against Node — the
-  // decorated result is what `this`/the class name mean inside them).
-  const out: IrStmt[] = [...lowerClassDecoration(lowerer, info)];
+  // Standard semantics decorates first: TC39 evaluates decorator
+  // expressions, creates the class, applies the decorators, and only THEN
+  // runs static field initializers and static blocks (verified against
+  // Node — the decorated result is what `this`/the class name mean inside
+  // them). Legacy (`experimentalDecorators`) emits the opposite order: the
+  // class definition, its heritage and every static initializer and block
+  // run before the first decorator expression evaluates, so those calls
+  // are appended after the items below.
+  const legacy = info.decl !== null && isLegacyDecoratorSite(lowerer, info.decl);
+  const out: IrStmt[] = legacy ? [] : [...lowerClassDecoration(lowerer, info)];
   const computedBase = info.decl
     ? lowerer.computedClassBases.get(lowerer.classNamer(info.decl))
     : undefined;
@@ -6372,6 +7085,18 @@ function lowerStaticFieldInitsInner(lowerer: Lowerer, info: ClassInfo): IrStmt[]
         loc,
       },
       loc,
+    });
+  }
+  if (legacy && info.decl !== null && info.classDecorators?.valueGlobalId !== undefined) {
+    // The class binding exists once the class definition (heritage included)
+    // completes. References to the name lower through this mutable global
+    // when a decorator can replace the class, so it must already hold the
+    // class while the static initializers and decorator bodies run.
+    out.push({
+      kind: "assign",
+      localId: info.classDecorators.valueGlobalId,
+      value: classValueRef(lowerer, info, info.decl),
+      loc: locOf(info.decl),
     });
   }
   if (info.runtimeStatics && !info.localClass && info.decl) {
@@ -6494,7 +7219,675 @@ function lowerStaticFieldInitsInner(lowerer: Lowerer, info: ClassInfo): IrStmt[]
       }
     }
   }
+  // Legacy decorators evaluate and apply once the whole class definition,
+  // static initializers and static blocks have run: member decorators first
+  // (instance members in declaration order), then class decorators. The
+  // class binding is initialized before the first decorator body runs, so a
+  // cycle class's initialization flag is set here too (withClassInitFlag
+  // also sets it after the statement; the second store is inert).
+  if (legacy && info.decl !== null) {
+    const flagStore = classInitFlagStore(lowerer, info.def.name, locOf(info.decl));
+    if (flagStore !== null) out.push(flagStore);
+    out.push(...lowerLegacyMemberDecorations(lowerer, info));
+    if (info.classDecorators !== undefined) out.push(...lowerClassDecoration(lowerer, info));
+    else out.push(...lowerLegacyConstructorDecorations(lowerer, info));
+  }
   return out;
+}
+
+/** The `__param(i, d)` applications of a legacy declaration: every
+ * decorator expression evaluates in parameter order first, then each applies
+ * in REVERSE order as `(target, key, index)`; the return value is ignored
+ * (tsc's `__param` answers undefined, so `d(...) || r` leaves `r` alone).
+ * `key` is null for constructor parameters, whose call receives `undefined`
+ * as the member name and the class itself as the target. */
+function lowerLegacyParameterApplications(
+  lowerer: Lowerer,
+  entries: readonly LegacyParameterDecoration[],
+  targetValue: IrExpr,
+  keyValue: IrExpr | null,
+  at: SrcLoc,
+  /** `emitDecoratorMetadata` values: tsc's `__metadata` entries follow the
+   * `__param` entries in the array, so they EVALUATE after the parameter
+   * decorator expressions and APPLY before them. A class's design:paramtypes
+   * entry is a class decorator: it receives the class value alone. */
+  metadata: readonly IrExpr[] = [],
+): IrStmt[] {
+  const stmts: IrStmt[] = [];
+  const targetLocal = lowerer.declareHiddenLocal("legacyparamtarget", DYN);
+  const targetId = targetLocal.id;
+  stmts.push({
+    kind: "varDecl",
+    localId: targetId,
+    init: lowerer.coerceToExpected(targetValue, DYN),
+    loc: at,
+  });
+  let keyId: string | null = null;
+  if (keyValue !== null) {
+    const local = lowerer.declareHiddenLocal("legacyparamkey", DYN);
+    stmts.push({
+      kind: "varDecl",
+      localId: local.id,
+      init: lowerer.coerceToExpected(keyValue, DYN),
+      loc: at,
+    });
+    keyId = local.id;
+  }
+  const callees: { localId: string; index: number }[] = [];
+  for (const entry of entries)
+    for (const d of entry.decorators) {
+      const callee = lowerer.declareHiddenLocal("legacyparam", DYN);
+      stmts.push({
+        kind: "varDecl",
+        localId: callee.id,
+        init: lowerer.lowerExprExpecting(d.expression, DYN),
+        loc: locOf(d),
+      });
+      callees.push({ localId: callee.id, index: entry.index });
+    }
+  // The metadata entries evaluate after every parameter decorator expression
+  // (they follow the __param entries in tsc's array).
+  const metadataCallees: string[] = [];
+  for (const value of metadata) {
+    const callee = lowerer.declareHiddenLocal("legacymeta", DYN);
+    stmts.push({ kind: "varDecl", localId: callee.id, init: value, loc: at });
+    metadataCallees.push(callee.id);
+  }
+  // ...and apply before them, in reverse array order. Each application is
+  // skipped when its decorator is falsy, as tsc's helper skips a falsy
+  // array entry (Reflect.metadata is undefined without the polyfill).
+  for (let i = metadataCallees.length - 1; i >= 0; i--)
+    stmts.push({
+      kind: "exprStmt",
+      expr: {
+        kind: "logical",
+        op: "&&",
+        left: { kind: "varRef", localId: metadataCallees[i]!, type: DYN, loc: at },
+        right: {
+          kind: "dynCall",
+          callee: { kind: "varRef", localId: metadataCallees[i]!, type: DYN, loc: at },
+          calleeName: "decorator",
+          args: [{ kind: "varRef", localId: targetId, type: DYN, loc: at }],
+          type: DYN,
+          loc: at,
+        },
+        type: DYN,
+        loc: at,
+      },
+      loc: at,
+    });
+  for (let i = callees.length - 1; i >= 0; i--) {
+    const p = callees[i]!;
+    stmts.push({
+      kind: "exprStmt",
+      expr: {
+        kind: "dynCall",
+        callee: { kind: "varRef", localId: p.localId, type: DYN, loc: at },
+        calleeName: "decorator",
+        args: [
+          { kind: "varRef", localId: targetId, type: DYN, loc: at },
+          keyId === null
+            ? dynUndefinedExpr(at)
+            : { kind: "varRef", localId: keyId, type: DYN, loc: at },
+          lowerer.coerceToExpected({ kind: "numLit", value: p.index, type: F64, loc: at }, DYN),
+        ],
+        type: DYN,
+        loc: at,
+      },
+      loc: at,
+    });
+  }
+  return stmts;
+}
+
+/** Constructor parameter decorations of a legacy class with NO class
+ * decorators: tsc still emits a decoration step for them (and a `C =
+ * __decorate(...)` rebinding), so the applications run at the class
+ * statement's decoration position over the class value. */
+function lowerLegacyConstructorDecorations(lowerer: Lowerer, info: ClassInfo): IrStmt[] {
+  const entries = info.legacyConstructorDecorations;
+  if (entries === undefined || entries.length === 0 || info.decl === null) return [];
+  const loc = locOf(info.decl);
+  try {
+    return lowerLegacyParameterApplications(
+      lowerer,
+      entries,
+      classValueRef(lowerer, info, info.decl),
+      null,
+      loc,
+      wantsDecoratorMetadata(lowerer, info.decl) ? classMetadata(lowerer, info.decl) : [],
+    );
+  } catch (e) {
+    if (!(e instanceof PoisonError)) throw e;
+    lowerer.stats.statementsFailed++;
+    lowerer.bumpFileStat(loc.file, "failed");
+    return [];
+  }
+}
+
+/** Legacy (`experimentalDecorators`) member decoration statements, emitted at
+ * the class statement after the static initializers and blocks, in tsc's
+ * emit order (instance members in declaration order, then static properties).
+ * A METHOD evaluates its decorator expressions in source order, then its
+ * parameter decorators, then applies everything in REVERSE order: parameter
+ * decorators last-parameter-first as `(prototype, key, index)`, then the
+ * method decorators with `(prototype, key, descriptor)` where the descriptor
+ * starts as the observed prototype slot's. A truthy return replaces the
+ * descriptor (`r = d(...) || r`), and the final descriptor is defined on the
+ * prototype. A PROPERTY evaluates its decorator expressions and applies them
+ * in reverse with `(target, key, undefined)`; a truthy return is defined on
+ * the target. The census made every decorated method name an observed
+ * prototype slot, so calls and reads see a replaced value. */
+function lowerLegacyMemberDecorations(lowerer: Lowerer, info: ClassInfo): IrStmt[] {
+  const members = info.legacyMemberDecorations;
+  if (members === undefined || members.length === 0 || info.decl === null) return [];
+  const loc = locOf(info.decl);
+  const stmts: IrStmt[] = [];
+  const runtimeRootedAncestor = (start: ClassInfo | null): boolean => {
+    for (let current = start; current; current = current.base)
+      if (
+        current.def.runtime ||
+        current.builtinError ||
+        current.builtinEmitter ||
+        current.builtinStream
+      )
+        return true;
+    return false;
+  };
+  if (runtimeRootedAncestor(info)) {
+    // Instance reads and calls on a class rooted in a runtime-provided
+    // built-in answer from the compiled/rooted class, not from a reflected
+    // prototype, so a decorator-installed replacement would never run.
+    const first = members[0]!;
+    lowerer.unsupported(
+      "SC1090",
+      first.decorators[0] ?? first.parameters[0]!.decorators[0]!,
+      `legacy ${first.kind} decorators on a class rooted in a built-in error ('${info.def.jsName ?? info.def.name}' instances answer from the runtime class, so a decorator-installed replacement would not run)`,
+    );
+  }
+  try {
+    let prototypeLocal: string | null = null;
+    const prototypeTarget = (at: SrcLoc): string => {
+      if (prototypeLocal === null) {
+        const prototype = classPrototypeData(lowerer, info, loc);
+        if (prototype === null) {
+          lowerer.unsupported(
+            "SC1090",
+            members[0]!.decorators[0] ?? members[0]!.parameters[0]!.decorators[0]!,
+            'member decorators under "experimentalDecorators" (this class has no static prototype object to decorate)',
+          );
+        }
+        const local = lowerer.declareHiddenLocal("legacyproto", DYN);
+        stmts.push({
+          kind: "varDecl",
+          localId: local.id,
+          init: lowerer.coerceToExpected(prototype, DYN),
+          loc: at,
+        });
+        prototypeLocal = local.id;
+      }
+      return prototypeLocal;
+    };
+    let accessorProtoLocal: string | null = null;
+    const accessorTarget = (at: SrcLoc): string => {
+      if (accessorProtoLocal === null) {
+        const view = reflectClassPrototype(
+          lowerer,
+          info,
+          loc,
+          classValueRef(lowerer, info, info.decl!),
+        );
+        if (view === null) {
+          lowerer.unsupported(
+            "SC1090",
+            members[0]!.decorators[0]!,
+            'accessor decorators under "experimentalDecorators" (this class has no reflectable prototype to decorate)',
+          );
+        }
+        const local = lowerer.declareHiddenLocal("legacyaccessor", DYN);
+        stmts.push({
+          kind: "varDecl",
+          localId: local.id,
+          init: lowerer.coerceToExpected(view, DYN),
+          loc: at,
+        });
+        accessorProtoLocal = local.id;
+      }
+      return accessorProtoLocal;
+    };
+    let classLocal: string | null = null;
+    const classTarget = (at: SrcLoc): string => {
+      if (classLocal === null) {
+        const local = lowerer.declareHiddenLocal("legacyclass", DYN);
+        stmts.push({
+          kind: "varDecl",
+          localId: local.id,
+          init: lowerer.coerceToExpected(classValueRef(lowerer, info, info.decl!), DYN),
+          loc: at,
+        });
+        classLocal = local.id;
+      }
+      return classLocal;
+    };
+    const dateRooted = (start: ClassInfo | null): boolean => {
+      for (let current = start; current; current = current.base)
+        if (current.extendsDate !== undefined) return true;
+      return false;
+    };
+    for (const entry of members) {
+      const at = locOf(entry.member);
+      // A Date subclass's instance accessor reads answer from the runtime
+      // date class, not the reflected prototype, so a decorator-installed
+      // replacement would be bypassed. Refuse the combination instead.
+      if (entry.kind === "accessor" && dateRooted(info))
+        lowerer.unsupported(
+          "SC1090",
+          entry.decorators[0]!,
+          "accessor decorators on a class extending Date (instance accessor reads answer from the runtime date class, so a decorator-installed replacement would be bypassed)",
+        );
+      const targetId =
+        entry.kind === "accessor"
+          ? accessorTarget(at)
+          : entry.static
+            ? classTarget(at)
+            : prototypeTarget(at);
+      const target = (dLoc: SrcLoc): IrExpr => ({
+        kind: "varRef",
+        localId: targetId,
+        type: DYN,
+        loc: dLoc,
+      });
+      const keyLocal = lowerer.declareHiddenLocal("legacykey", DYN);
+      stmts.push({
+        kind: "varDecl",
+        localId: keyLocal.id,
+        init: lowerer.coerceToExpected(
+          { kind: "strLit", value: entry.name, type: STRING, loc: at },
+          DYN,
+        ),
+        loc: at,
+      });
+      const key = (dLoc: SrcLoc): IrExpr => ({
+        kind: "varRef",
+        localId: keyLocal.id,
+        type: DYN,
+        loc: dLoc,
+      });
+      // Every decorator expression evaluates in SOURCE order before the
+      // first application runs: the member decorators first, then the
+      // parameter decorators in parameter order (tsc's array order).
+      const callees: { localId: string; decorator: ts.Decorator }[] = [];
+      const paramCallees: { localId: string; index: number }[] = [];
+      for (const d of entry.decorators) {
+        const callee = lowerer.declareHiddenLocal("legacydec", DYN);
+        stmts.push({
+          kind: "varDecl",
+          localId: callee.id,
+          init: lowerer.lowerExprExpecting(d.expression, DYN),
+          loc: locOf(d),
+        });
+        callees.push({ localId: callee.id, decorator: d });
+      }
+      for (const parameter of entry.parameters)
+        for (const d of parameter.decorators) {
+          const callee = lowerer.declareHiddenLocal("legacyparam", DYN);
+          stmts.push({
+            kind: "varDecl",
+            localId: callee.id,
+            init: lowerer.lowerExprExpecting(d.expression, DYN),
+            loc: locOf(d),
+          });
+          paramCallees.push({ localId: callee.id, index: parameter.index });
+        }
+      // `emitDecoratorMetadata` design-type entries follow the __param
+      // entries in tsc's array: evaluated after every decorator expression
+      // and applied before them, in reverse array order.
+      const metaCallees: string[] = [];
+      if (wantsDecoratorMetadata(lowerer, entry.member))
+        for (const value of declarationMetadata(lowerer, entry.member, info.decl)) {
+          const callee = lowerer.declareHiddenLocal("legacymeta", DYN);
+          stmts.push({ kind: "varDecl", localId: callee.id, init: value, loc: at });
+          metaCallees.push(callee.id);
+        }
+      if (entry.kind === "method" && entry.decorators.length === 0 && metaCallees.length === 0) {
+        // Only parameter decorators: they receive the prototype, the key
+        // and the index; the member's own descriptor is unchanged, so no
+        // descriptor object or definition is needed.
+        for (let i = paramCallees.length - 1; i >= 0; i--) {
+          const p = paramCallees[i]!;
+          stmts.push({
+            kind: "exprStmt",
+            expr: {
+              kind: "dynCall",
+              callee: { kind: "varRef", localId: p.localId, type: DYN, loc: at },
+              calleeName: "decorator",
+              args: [
+                target(at),
+                key(at),
+                lowerer.coerceToExpected(
+                  { kind: "numLit", value: p.index, type: F64, loc: at },
+                  DYN,
+                ),
+              ],
+              type: DYN,
+              loc: at,
+            },
+            loc: at,
+          });
+        }
+      } else if (entry.kind === "method" || entry.kind === "accessor") {
+        if (entry.kind === "method" && info.prototypeOriginals?.get(entry.name) === undefined) {
+          lowerer.unsupported(
+            "SC1090",
+            entry.decorators[0] ?? entry.parameters[0]!.decorators[0]!,
+            `method decorators under "experimentalDecorators" on '${entry.name}' (its prototype slot has no static lowering)`,
+          );
+        }
+        // The descriptor is read from the prototype at decoration time, as
+        // tsc's `Object.getOwnPropertyDescriptor(target, key)` does: a static
+        // block or an earlier decorator factory may already have replaced the
+        // method, and that definition is what the decorators must see and
+        // redefine.
+        let descriptorId = lowerer.declareHiddenLocal("legacydesc", DYN).id;
+        stmts.push({
+          kind: "varDecl",
+          localId: descriptorId,
+          init: {
+            kind: "libCall",
+            fn: "dyn.getOwnPropertyDescriptor",
+            args: [target(at), key(at)],
+            type: DYN,
+            loc: at,
+          },
+          loc: at,
+        });
+        // The design-type decorators apply before the parameter decorators
+        // (tsc's array order is [member decorators, __param entries,
+        // __metadata entries], applied in reverse), each skipped when
+        // falsy, as the helper skips a falsy array entry.
+        for (let i = metaCallees.length - 1; i >= 0; i--) {
+          const calleeRef = varRef(metaCallees[i]!, DYN, at);
+          const previous = varRef(descriptorId, DYN, at);
+          const result = lowerer.declareHiddenLocal("legacyres", DYN);
+          stmts.push({
+            kind: "varDecl",
+            localId: result.id,
+            init: {
+              kind: "logical",
+              op: "||",
+              left: {
+                kind: "logical",
+                op: "&&",
+                left: calleeRef,
+                right: {
+                  kind: "logical",
+                  op: "||",
+                  left: {
+                    kind: "dynCall",
+                    callee: calleeRef,
+                    calleeName: "decorator",
+                    args: [target(at), key(at), previous],
+                    type: DYN,
+                    loc: at,
+                  },
+                  right: previous,
+                  type: DYN,
+                  loc: at,
+                },
+                type: DYN,
+                loc: at,
+              },
+              right: previous,
+              type: DYN,
+              loc: at,
+            },
+            loc: at,
+          });
+          descriptorId = result.id;
+        }
+        // Parameter decorators apply first (reverse parameter order, and
+        // within one parameter reverse source order); __param ignores the
+        // descriptor and its undefined result leaves `r` alone.
+        for (let i = paramCallees.length - 1; i >= 0; i--) {
+          const p = paramCallees[i]!;
+          const dLoc = at;
+          stmts.push({
+            kind: "exprStmt",
+            expr: {
+              kind: "dynCall",
+              callee: { kind: "varRef", localId: p.localId, type: DYN, loc: dLoc },
+              calleeName: "decorator",
+              args: [
+                target(dLoc),
+                key(dLoc),
+                lowerer.coerceToExpected(
+                  { kind: "numLit", value: p.index, type: F64, loc: dLoc },
+                  DYN,
+                ),
+              ],
+              type: DYN,
+              loc: dLoc,
+            },
+            loc: dLoc,
+          });
+        }
+        for (let i = callees.length - 1; i >= 0; i--) {
+          const d = callees[i]!.decorator;
+          const dLoc = locOf(d);
+          const callee = callees[i]!.localId;
+          const previous: IrExpr = { kind: "varRef", localId: descriptorId, type: DYN, loc: dLoc };
+          const calleeRef: IrExpr = { kind: "varRef", localId: callee, type: DYN, loc: dLoc };
+          const call: IrExpr = {
+            kind: "dynCall",
+            callee: calleeRef,
+            calleeName: "decorator",
+            args: [target(dLoc), key(dLoc), previous],
+            type: DYN,
+            loc: dLoc,
+          };
+          const result = lowerer.declareHiddenLocal("legacyres", DYN);
+          // `d && (d(...) || r) || r`: a falsy decorator is skipped, as
+          // tsc's helper does, and the accumulated result survives.
+          stmts.push({
+            kind: "varDecl",
+            localId: result.id,
+            init: {
+              kind: "logical",
+              op: "||",
+              left: {
+                kind: "logical",
+                op: "&&",
+                left: calleeRef,
+                right: {
+                  kind: "logical",
+                  op: "||",
+                  left: call,
+                  right: previous,
+                  type: DYN,
+                  loc: dLoc,
+                },
+                type: DYN,
+                loc: dLoc,
+              },
+              right: previous,
+              type: DYN,
+              loc: dLoc,
+            },
+            loc: dLoc,
+          });
+          descriptorId = result.id;
+        }
+        stmts.push({
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "dyn.defineProperty",
+            args: [
+              target(at),
+              key(at),
+              { kind: "varRef", localId: descriptorId, type: DYN, loc: at },
+            ],
+            type: DYN,
+            loc: at,
+          },
+          loc: at,
+        });
+      } else {
+        // A property decorator's descriptor argument is `undefined`; a
+        // truthy return is defined on the target. A returned accessor
+        // descriptor would be bypassed by a constructor-assigned field
+        // (useDefineForClassFields: false), so that shape is a named fence.
+        const defineSemantics = !parameterPropertiesFirst(lowerer, info);
+        // A decorator can install an accessor on the prototype even when its
+        // declared return is void. With constructor-assigned fields Node's
+        // `this.x = v` goes through that setter, but compiled field writes are
+        // direct own-field stores, so the pattern is refused rather than
+        // silently diverging.
+        if (!entry.static && !defineSemantics)
+          lowerer.unsupported(
+            "SC1090",
+            entry.decorators[0]!,
+            'instance property decorators under "experimentalDecorators" in a project whose fields are assigned in the constructor (useDefineForClassFields: false or a target below ES2022; a decorator-installed prototype accessor would be bypassed by the compiled field write)',
+          );
+        for (const d of entry.decorators) {
+          const mapped = lowerer.mapTypeOf(lowerer.typeOf(d.expression));
+          const voidReturn =
+            mapped !== null &&
+            mapped.kind === "func" &&
+            (mapped.ret.kind === "void" || mapped.ret.kind === "undefinedT");
+          if (!voidReturn && (entry.static || !defineSemantics))
+            lowerer.unsupported(
+              "SC1090",
+              d,
+              entry.static
+                ? 'static property decorators that return a descriptor under "experimentalDecorators" (static reads keep their direct field lowering)'
+                : 'property decorators that return a descriptor under "experimentalDecorators" in a project with constructor-assigned fields (useDefineForClassFields: false; the field write would bypass the descriptor)',
+            );
+        }
+        // tsc passes the accumulated result (initially undefined) as the
+        // decorator's third argument and keeps a truthy return; after the
+        // reverse applications a truthy result is defined on the target. The
+        // design-type entries follow the member decorators in the array, so
+        // they apply first.
+        const propertyChain = [
+          ...callees.map((c) => ({ localId: c.localId, loc: locOf(c.decorator) })),
+          ...metaCallees.map((localId) => ({ localId, loc: at })),
+        ];
+        let resultId: string | null = null;
+        for (let i = propertyChain.length - 1; i >= 0; i--) {
+          const dLoc = propertyChain[i]!.loc;
+          const previous: IrExpr =
+            resultId === null
+              ? dynUndefinedExpr(dLoc)
+              : { kind: "varRef", localId: resultId, type: DYN, loc: dLoc };
+          const calleeRef: IrExpr = {
+            kind: "varRef",
+            localId: propertyChain[i]!.localId,
+            type: DYN,
+            loc: dLoc,
+          };
+          const result = lowerer.declareHiddenLocal("legacyres", DYN);
+          stmts.push({
+            kind: "varDecl",
+            localId: result.id,
+            init: {
+              kind: "logical",
+              op: "||",
+              left: {
+                kind: "logical",
+                op: "&&",
+                left: calleeRef,
+                right: {
+                  kind: "logical",
+                  op: "||",
+                  left: {
+                    kind: "dynCall",
+                    callee: calleeRef,
+                    calleeName: "decorator",
+                    args: [target(dLoc), key(dLoc), previous],
+                    type: DYN,
+                    loc: dLoc,
+                  },
+                  right: previous,
+                  type: DYN,
+                  loc: dLoc,
+                },
+                type: DYN,
+                loc: dLoc,
+              },
+              right: previous,
+              type: DYN,
+              loc: dLoc,
+            },
+            loc: dLoc,
+          });
+          resultId = result.id;
+        }
+        if (resultId !== null) {
+          stmts.push({
+            kind: "if",
+            cond: {
+              kind: "dynTest",
+              test: "truthy",
+              value: { kind: "varRef", localId: resultId, type: DYN, loc: at },
+              type: BOOL,
+              loc: at,
+            },
+            then: [
+              {
+                kind: "exprStmt",
+                expr: {
+                  kind: "libCall",
+                  fn: "dyn.defineProperty",
+                  args: [
+                    target(at),
+                    key(at),
+                    { kind: "varRef", localId: resultId, type: DYN, loc: at },
+                  ],
+                  type: DYN,
+                  loc: at,
+                },
+                loc: at,
+              },
+            ],
+            else_: null,
+            loc: at,
+          });
+        }
+      }
+    }
+    return stmts;
+  } catch (e) {
+    if (!(e instanceof PoisonError)) throw e;
+    lowerer.stats.statementsFailed++;
+    lowerer.bumpFileStat(loc.file, "failed");
+    return [];
+  }
+}
+
+/** Legacy member decorations on a class with a GENERIC subclass cannot stay
+ * exact: a generic subclass compiles per instantiation, and an instantiated
+ * family has no reflected prototype of its own, so calls on its instances
+ * would run the declared member and silently bypass a decorator-installed
+ * replacement (a security wrapper, for example). Refuse the combination with
+ * a named diagnostic instead of diverging. */
+export function validateLegacyMemberDispatch(lowerer: Lowerer): void {
+  for (const info of lowerer.classes.values()) {
+    const members = info.legacyMemberDecorations;
+    if (members === undefined || members.length === 0) continue;
+    for (const candidate of lowerer.classes.values()) {
+      if (candidate === info) continue;
+      if (candidate.generic === undefined && candidate.genericInstance === undefined) continue;
+      if (candidate.def.name === info.def.name) continue;
+      if (!lowerer.isSubclassOf(candidate.def.name, info.def.name)) continue;
+      const first = members[0]!;
+      lowerer.unsupported(
+        "SC1090",
+        first.decorators[0] ?? first.parameters[0]!.decorators[0]!,
+        `legacy ${first.kind} decorators on '${info.def.jsName ?? info.def.name}' with a generic subclass ('${candidate.def.jsName ?? candidate.def.name}' instances would run the declared member and bypass the decorated one)`,
+      );
+    }
+  }
 }
 
 /** Post-collection analysis of a decorated class (all shapes registered —
@@ -6564,6 +7957,10 @@ export function analyzeClassDecoration(lowerer: Lowerer, info: ClassInfo): void 
       }
       const mapped = lowerer.mapTypeOf(t);
       if (!mapped || mapped.kind !== "func" || mapped.rest === true || mapped.params.length > 1) {
+        if (cd.legacy === true) {
+          shapes.push({ kind: "dynamic" });
+          continue;
+        }
         lowerer.unsupported(
           "SC1090",
           d,
@@ -6584,6 +7981,10 @@ export function analyzeClassDecoration(lowerer: Lowerer, info: ClassInfo): void 
                 return sup !== undefined && !sup.generic && ctorAbiEquals(lowerer, info, sup);
               })()));
         if (!paramOk) {
+          if (cd.legacy === true) {
+            shapes.push({ kind: "dynamic" });
+            continue;
+          }
           lowerer.unsupported(
             "SC1090",
             d,
@@ -6614,6 +8015,10 @@ export function analyzeClassDecoration(lowerer: Lowerer, info: ClassInfo): void 
           );
         }
       } else if (ret.kind !== "void") {
+        if (cd.legacy === true) {
+          shapes.push({ kind: "dynamic" });
+          continue;
+        }
         lowerer.unsupported(
           "SC1090",
           d,
@@ -6622,21 +8027,50 @@ export function analyzeClassDecoration(lowerer: Lowerer, info: ClassInfo): void 
       }
       shapes.push({ kind: "call", funcType: mapped, replaces });
     }
-    if (shapes.some((s) => s.kind === "call" && s.replaces)) {
+    // A dynamic decorator's result cannot be checked at compile time, and a
+    // replacement constructor would be invisible to already-compiled
+    // subclasses (they extend the original class), so the combination is
+    // refused rather than silently bypassed.
+    if (shapes.some((s) => s.kind === "dynamic") && info.subclasses.length > 0)
+      lowerer.unsupported(
+        "SC1090",
+        cd.nodes[0]!,
+        `legacy class decorators that the compiled call cannot verify on '${display}', which has subclasses ('${info.subclasses[0]!.def.jsName ?? info.subclasses[0]!.def.name}' extends '${display}': a replacement constructor would be bypassed by the compiled subclass — decorate the leaf classes)`,
+      );
+    // A class whose base comes from a factory call answers its statics
+    // through the run-time base, and a decoration body cannot read or
+    // replace those statics there; typed static calls keep reading the
+    // compiled method, so a decorator that installs a replacement would be
+    // bypassed (and its reads of the statics differ from Node's). Refuse
+    // the combination instead of compiling it with the guard skipped.
+    if (
+      (info.factoryBaseExpression !== undefined || info.def.baseValueGlobal !== undefined) &&
+      ((info.staticMethods?.size ?? 0) > 0 ||
+        info.staticFields.length > 0 ||
+        (info.staticBlocks?.length ?? 0) > 0)
+    )
+      lowerer.unsupported(
+        "SC1090",
+        cd.nodes[0]!,
+        "legacy class decorators on a class whose base comes from a factory call and that declares static members (the decorator cannot observe or replace those statics, and typed static calls keep the compiled method — extend a named class, or declare the statics on the named base)",
+      );
+    const typedReplace = shapes.some((s) => s.kind === "call" && s.replaces);
+    if (typedReplace || shapes.some((s) => s.kind === "dynamic")) {
       // The name can rebind at runtime: every reference must route
-      // through the decoration result. Two shapes cannot: a compiled
-      // subclass (its base pointer, vtable prefix, and interval are
-      // fixed at build time, but JS would extend the decoration result)
-      // and namespace-nested declarations (the qualified-access paths
-      // resolve the class directly, not through the rebound binding).
-      if (info.subclasses.length > 0) {
+      // through the decoration result. A TYPED replacing decorator cannot
+      // keep a compiled subclass (its base pointer, vtable prefix, and
+      // interval are fixed at build time, but JS would extend the
+      // decoration result) or a namespace-nested declaration exact; the
+      // dynamic path checks the result against the class at run time, so
+      // those shapes stay available there.
+      if (typedReplace && info.subclasses.length > 0) {
         lowerer.unsupported(
           "SC1090",
           cd.nodes[0]!,
           `class decorators that can replace a class with subclasses ('${info.subclasses[0]!.def.jsName ?? info.subclasses[0]!.def.name}' extends '${display}', but the runtime base would be the decoration result — return void, or decorate the leaf classes)`,
         );
       }
-      if (info.decl && !ts.isSourceFile(info.decl.parent)) {
+      if (typedReplace && info.decl && !ts.isSourceFile(info.decl.parent)) {
         lowerer.unsupported(
           "SC1090",
           cd.nodes[0]!,
@@ -6681,11 +8115,15 @@ function lowerClassDecoration(lowerer: Lowerer, info: ClassInfo): IrStmt[] {
     // ReferenceError HERE: earlier expressions still evaluate, nothing
     // after — expression, application, or the class's own static
     // initializers — ever runs (the %init unwinds).
-    const temps: {
-      localId: string;
-      funcType: Extract<IrType, { kind: "func" }>;
-      replaces: boolean;
-    }[] = [];
+    const temps: (
+      | {
+          kind: "call";
+          localId: string;
+          funcType: Extract<IrType, { kind: "func" }>;
+          replaces: boolean;
+        }
+      | { kind: "dynamic"; localId: string }
+    )[] = [];
     for (let i = 0; i < cd.nodes.length; i++) {
       const d = cd.nodes[i]!;
       const shape = cd.shapes[i]!;
@@ -6697,20 +8135,107 @@ function lowerClassDecoration(lowerer: Lowerer, info: ClassInfo): IrStmt[] {
         });
         return stmts;
       }
+      if (shape.kind === "dynamic") {
+        const value = lowerer.lowerExprExpecting(d.expression, DYN);
+        const local = lowerer.declareHiddenLocal("dec", DYN);
+        stmts.push({ kind: "varDecl", localId: local.id, init: value, loc: locOf(d) });
+        temps.push({ kind: "dynamic", localId: local.id });
+        continue;
+      }
       const value = lowerer.lowerExprExpecting(d.expression, shape.funcType);
       const local = lowerer.declareHiddenLocal("dec", shape.funcType);
       stmts.push({ kind: "varDecl", localId: local.id, init: value, loc: locOf(d) });
-      temps.push({ localId: local.id, funcType: shape.funcType, replaces: shape.replaces });
+      temps.push({
+        kind: "call",
+        localId: local.id,
+        funcType: shape.funcType,
+        replaces: shape.replaces,
+      });
     }
-    // 1b. The heritage is read after every decorator factory evaluated and
-    // before the class exists: a cycle class read there throws its
-    // ReferenceError at this point, exactly where Node throws it.
-    stmts.push(...lowerer.heritageChecksFor(info.decl, loc));
+    // 1b. LEGACY constructor parameter decorators evaluate after the class
+    // decorator expressions and apply before them (tsc's `__param` entries
+    // follow the class decorators in the array). `emitDecoratorMetadata`
+    // appends a `design:paramtypes` entry after them.
+    if (cd.legacy === true) {
+      const parameters = info.legacyConstructorDecorations ?? [];
+      const metadata = wantsDecoratorMetadata(lowerer, info.decl)
+        ? classMetadata(lowerer, info.decl)
+        : [];
+      if (parameters.length > 0 || metadata.length > 0)
+        stmts.push(
+          ...lowerLegacyParameterApplications(
+            lowerer,
+            parameters,
+            classValueRef(lowerer, info, info.decl),
+            null,
+            loc,
+            metadata,
+          ),
+        );
+    }
+    // 1c. STANDARD semantics: the heritage is read after every decorator
+    // factory evaluated and before the class exists, so a cycle class read
+    // there throws its ReferenceError at this point, exactly where Node
+    // throws it. LEGACY semantics evaluates heritage at the head of the class
+    // statement (withClassInitFlag emits those checks there) — decorators come
+    // after the class body, so nothing here may re-read it.
+    if (cd.legacy !== true) stmts.push(...lowerer.heritageChecksFor(info.decl, loc));
     // 2. Applications, reverse order, over the accumulating class value.
     let current: IrExpr = classValueRef(lowerer, info, info.decl);
     for (let i = temps.length - 1; i >= 0; i--) {
       const t = temps[i]!;
       const dLoc = locOf(cd.nodes[i]!);
+      if (t.kind === "dynamic") {
+        const target: IrType = { kind: "classval", className: info.def.name };
+        const call: IrExpr = {
+          kind: "dynCall",
+          callee: { kind: "varRef", localId: t.localId, type: DYN, loc: dLoc },
+          calleeName: "decorator",
+          args: [lowerer.coerceToExpected(current, DYN)],
+          type: DYN,
+          loc: dLoc,
+        };
+        // `result || current`, then the checked cast back to the class value:
+        // a decorator that returns a different constructor is refused at run
+        // time rather than silently ignored.
+        const chained: IrExpr = {
+          kind: "logical",
+          op: "||",
+          left: call,
+          right: lowerer.coerceToExpected(current, DYN),
+          type: DYN,
+          loc: dLoc,
+        };
+        const calleeRef: IrExpr = { kind: "varRef", localId: t.localId, type: DYN, loc: dLoc };
+        const res = lowerer.declareHiddenLocal("decres", target);
+        // falsy decorator skipped; the class value otherwise takes the
+        // chained result (tsc's `if (d = decorators[i]) ... || r`).
+        stmts.push({
+          kind: "varDecl",
+          localId: res.id,
+          init: lowerer.coerceToExpected(
+            {
+              kind: "logical",
+              op: "||",
+              left: {
+                kind: "logical",
+                op: "&&",
+                left: calleeRef,
+                right: chained,
+                type: DYN,
+                loc: dLoc,
+              },
+              right: lowerer.coerceToExpected(current, DYN),
+              type: DYN,
+              loc: dLoc,
+            },
+            target,
+          ),
+          loc: dLoc,
+        });
+        current = { kind: "varRef", localId: res.id, type: target, loc: dLoc };
+        continue;
+      }
       const callee: IrExpr = { kind: "varRef", localId: t.localId, type: t.funcType, loc: dLoc };
       const args: IrExpr[] = [];
       if (t.funcType.params.length === 1) {
@@ -6961,10 +8486,11 @@ export function staticAccessorRead(
   const accessor = findStaticAccessorOn(receiver, name);
   if (!accessor) return null;
   if (!accessor.get) {
+    const display = name.startsWith("%symbol:") ? symbolFieldDisplayName(name) : name;
     lowerer.unsupported(
       "SC1090",
       site,
-      `reading the static '${name}' of class '${accessor.declarer.def.jsName ?? accessor.declarer.def.name}', which declares a setter and no getter (the read is undefined in JavaScript)`,
+      `reading the static '${display}' of class '${accessor.declarer.def.jsName ?? accessor.declarer.def.name}', which declares a setter and no getter (the read is undefined in JavaScript)`,
     );
   }
   const target = staticMethodFunctionFor(lowerer, site, receiver, `get:${name}`);
@@ -7002,6 +8528,78 @@ export function staticAccessorWrite(
     args: [lowerer.lowerExprExpecting(value, target.params[0]!.type)],
     type: target.ret,
     loc,
+  };
+}
+
+/** A write of the static accessor `name` through the class `receiver`
+ * over an ALREADY-LOWERED value (a compound assignment's computed
+ * result). Null when the name is not an accessor there. */
+export function staticAccessorWriteValue(
+  lowerer: Lowerer,
+  receiver: ClassInfo,
+  name: string,
+  value: IrExpr,
+  site: ts.Node,
+  loc: SrcLoc,
+): IrExpr | null {
+  const accessor = findStaticAccessorOn(receiver, name);
+  if (!accessor) return null;
+  if (!accessor.set) {
+    lowerer.unsupported(
+      "SC1090",
+      site,
+      `assigning the static '${name}' of class '${accessor.declarer.def.jsName ?? accessor.declarer.def.name}', which declares a getter and no setter (a TypeError in JavaScript)`,
+    );
+  }
+  const target = staticMethodFunctionFor(lowerer, site, receiver, `set:${name}`);
+  if (!target) return null;
+  if (!target.receiverDependent) lowerer.noteEdge(target.fn);
+  return {
+    kind: "call",
+    callee: target.fn,
+    args: [lowerer.coerceInto(site, value, target.params[0]!.type)],
+    type: target.ret,
+    loc,
+  };
+}
+
+/** A static accessor of a program class named through the class itself
+ * (`C.x`, or `this.x` in a static member) as an assignable target for an
+ * in-place update: its getter serves the read and its setter the write,
+ * with the class (or the subclass receiver) as `this`. The placeholder
+ * `obj` carries no receiver — updates save it like any other target's.
+ * Null when the name is not a static accessor of an exactly known class,
+ * or its setter cannot lower (the ordinary paths report those). */
+export function staticAccessorFieldTarget(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+): FieldTarget | null {
+  if (access.questionDotToken || ts.isPrivateIdentifier(access.name)) return null;
+  return staticAccessorFieldTargetForName(lowerer, access.expression, access.name.text, access);
+}
+
+/** `staticAccessorFieldTarget` for a name spelled outside a dot access —
+ * `C["x"]` or `C[key]` with a literal key. */
+export function staticAccessorFieldTargetForName(
+  lowerer: Lowerer,
+  receiverNode: ts.Expression,
+  name: string,
+  site: ts.Node,
+): FieldTarget | null {
+  if (!ts.isIdentifier(receiverNode) && receiverNode.kind !== ts.SyntaxKind.ThisKeyword)
+    return null;
+  const info = lowerer.exactClassOfReceiver(receiverNode);
+  if (!info) return null;
+  const accessor = findStaticAccessorOn(info, name);
+  if (!accessor?.set) return null;
+  const setter = staticMethodFunctionFor(lowerer, site, info, `set:${name}`);
+  if (!setter) return null;
+  return {
+    container: "staticAccessor",
+    obj: { kind: "numLit", value: 0, type: F64, loc: locOf(site) },
+    className: info.def.name,
+    field: name,
+    fieldType: setter.params[0]!.type,
   };
 }
 
@@ -7269,7 +8867,15 @@ export function staticFieldWriteTarget(
     return null;
   const info = lowerer.exactClassOfReceiver(access.expression);
   if (!info) return null;
-  fenceStaticAccessorUpdate(lowerer, access);
+  // A static accessor has no storage to update in place: updates that can
+  // lower read its getter and write its setter (staticAccessorFieldTarget);
+  // the others keep the named refusal.
+  const accessor = findStaticAccessorOn(info, access.name.text);
+  if (accessor) {
+    if (accessor.set && staticAccessorFieldTarget(lowerer, access) === null)
+      fenceStaticAccessorUpdate(lowerer, access);
+    return null;
+  }
   const found = lowerer.findStaticOn(info, access.name.text);
   if (!found?.field) return null;
   if (found.declarer !== info) {
@@ -7896,6 +9502,17 @@ export function lowerClassExpressionInfo(
     }
   }
   const local = perEvaluationClass(expr);
+  // Parameter decorators ride a member's decoration event; a function-local
+  // class has none, so they would silently never run. Count them with the
+  // member decorators the refusal below covers.
+  const memberHasParameterDecorators = (member: ts.ClassElement): boolean =>
+    (
+      (member as { parameters?: ts.NodeArray<ts.ParameterDeclaration> }).parameters?.nodes ?? []
+    ).some((parameter) =>
+      ((parameter as { modifiers?: ts.NodeArray<ts.Node> }).modifiers?.nodes ?? []).some(
+        (modifier) => modifier.kind === ts.SyntaxKind.Decorator,
+      ),
+    );
   if (
     local &&
     expr.members.nodes.some((member) => member.name && ts.isPrivateIdentifier(member.name)) &&
@@ -7910,6 +9527,7 @@ export function lowerClassExpressionInfo(
       expr.members.nodes.some(
         (member) =>
           decoratorNodesOf(member).length ||
+          memberHasParameterDecorators(member) ||
           (!isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
             ts.isClassStaticBlockDeclaration(member)) ||
           (ts.isMethodDeclaration(member) && member.typeParameters?.nodes.length),
@@ -7928,24 +9546,10 @@ export function lowerClassExpressionInfo(
   // An Array subclass's methods build their results through the class's
   // species helper, which constructs the class by name; a function-local
   // class is constructed from the class value of its evaluation.
-  if (
-    local &&
-    expr.heritageClauses?.nodes.some(
-      (clause) =>
-        clause.token === ts.SyntaxKind.ExtendsKeyword &&
-        clause.types.nodes.some(
-          (base) =>
-            ts.isIdentifier(base.expression) && lowerer.isStdlibGlobal(base.expression, "Array"),
-        ),
-    )
-  ) {
-    lowerer.unsupported(
-      "SC1090",
-      expr,
-      "Array subclasses declared inside functions",
-      "declare the class at module level",
-    );
-  }
+  // An Array subclass declared inside a function is constructed from the
+  // class value its evaluation stored on the receiver the species is built
+  // from (array-classes.ts), so its methods and constructor work like a
+  // module-level class's.
   lowerer.collectingExprClasses.add(expr);
   try {
     // Heritage the class statement evaluates itself: a base chosen at run
@@ -8568,7 +10172,11 @@ export function lowerStaticMethodCall(
  * rebindable global). Exactly then a #private static access through
  * the value always carries the declaring class's brand — Node's
  * TypeError cannot arise. */
-function classValueIsExactlyOwn(lowerer: Lowerer, recv: ts.Expression, info: ClassInfo): boolean {
+export function classValueIsExactlyOwn(
+  lowerer: Lowerer,
+  recv: ts.Expression,
+  info: ClassInfo,
+): boolean {
   return exactClassOfReceiver(lowerer, recv) === info || info.subclasses.length === 0;
 }
 
@@ -9654,8 +11262,8 @@ export function collectInheritedJsFieldWrites(
         !node.heritageClauses?.nodes.length
       )
         return;
-      const writes = new Map<string, ts.Expression[]>();
-      const addWrite = (name: string, expression: ts.Expression): void => {
+      const writes = new Map<string, (ts.Expression | null)[]>();
+      const addWrite = (name: string, expression: ts.Expression | null): void => {
         const existing = writes.get(name);
         if (existing) existing.push(expression);
         else writes.set(name, [expression]);
@@ -9689,12 +11297,12 @@ export function collectInheritedJsFieldWrites(
           member.modifiers?.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword)
         )
           continue;
-        if (ts.isPropertyDeclaration(member) && member.initializer) {
+        if (ts.isPropertyDeclaration(member)) {
           const name = ts.isPrivateIdentifier(member.name)
             ? null
             : classMemberNameOf(lowerer, member.name);
-          if (name !== null) addWrite(name, member.initializer);
-          scan(member.initializer);
+          if (name !== null) addWrite(name, member.initializer ?? null);
+          if (member.initializer) scan(member.initializer);
         }
         if (
           ts.isConstructorDeclaration(member) ||
@@ -9748,6 +11356,12 @@ export function collectInheritedJsFieldWrites(
 export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.SourceFile[]): void {
   const families: [ts.MethodDeclaration, ts.MethodDeclaration][] = [];
   lowerer.speculativeTypeQueries(() => collectClassMethodMutations(lowerer, files));
+  // Every declaration these walks look for lives in a JavaScript source, so a
+  // program with none cannot have one: skip the per-base, per-member checker
+  // queries, which are O(classes x ancestors x members) on a deep chain. The
+  // whole program counts, not only the lowered files: a JavaScript package's
+  // type-included sources declare the bases a TypeScript class may override.
+  const hasJsSources = lowerer.program.getSourceFiles().some((sf) => isJsSourceFile(sf));
   const visit = (node: ts.Node): void => {
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
       const accessors = node.members.nodes.filter(
@@ -9759,6 +11373,7 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
           ),
       );
       if (
+        hasJsSources &&
         node.heritageClauses?.nodes.length &&
         accessors.length &&
         isJsSourceFile(ts.getSourceFileOfNode(node))
@@ -9805,7 +11420,7 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
             (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
           ),
       );
-      if (node.heritageClauses?.nodes.length && members.length > 0) {
+      if (hasJsSources && node.heritageClauses?.nodes.length && members.length > 0) {
         const symbol = lowerer.typeOf(node).getSymbol();
         const instance = symbol ? lowerer.checker.getDeclaredTypeOfSymbol(symbol) : null;
         const seen = new Set<ts.Type>();
@@ -10009,6 +11624,9 @@ export function lowerClassGenericMethodCall(
   recvInfo: ClassInfo,
   found: { declarer: ClassInfo; info: GenericFnInfo },
   recvIr?: IrExpr,
+  /** The resolved signature covers an inherited parameter list the override
+   * shortens (see genericCallInstance). */
+  allowShorterDeclaration = false,
 ): IrExpr {
   const name = access.name.text;
   let { declarer, info } = found;
@@ -10030,7 +11648,7 @@ export function lowerClassGenericMethodCall(
   // resolution, the exactness rule above — is the generic story.
   const instance = info.implicitParams
     ? implicitCallInstance(lowerer, call, info)
-    : genericCallInstance(lowerer, call, info);
+    : genericCallInstance(lowerer, call, info, allowShorterDeclaration);
   const receiver = recvIr ?? lowerer.lowerExpr(access.expression);
   const loc = locOf(call);
   // The declarer sits at/above the receiver's static class on the plain
@@ -10047,14 +11665,40 @@ export function lowerClassGenericMethodCall(
           loc,
         }
       : upcastTo(lowerer, receiver, declarer.def.name);
-  const args = lowerer.completeArgs(call.arguments.nodes, instance.params, loc, call);
-  const result: IrExpr = {
+  // A base-typed Array call may supply the inherited parameters the override
+  // shortens (map's thisArg). The override ignores them, but Node evaluates
+  // them, so they are lowered in source order and only their effects remain.
+  const surplus = allowShorterDeclaration && call.arguments.nodes.length > instance.params.length;
+  const held: IrStmt[] = [];
+  const args: IrExpr[] =
+    surplus &&
+    instance.params.every((shape) => shape.mode === "required") &&
+    !call.arguments.nodes.some(ts.isSpreadElement)
+      ? (() => {
+          const values = call.arguments.nodes.map((node) => {
+            const value = lowerer.lowerExpr(node);
+            const local = lowerer.declareHiddenLocal("%genericArg", value.type);
+            held.push({ kind: "varDecl", localId: local.id, init: value, loc });
+            return { node, local, value };
+          });
+          return instance.params.map((shape, i) => {
+            const entry = values[i]!;
+            return lowerer.coerceInto(
+              entry.node,
+              varRef(entry.local.id, entry.value.type, loc),
+              shape.type,
+            );
+          });
+        })()
+      : lowerer.completeArgs(call.arguments.nodes, instance.params, loc, call);
+  let result: IrExpr = {
     kind: "call",
     callee: instance.name,
     args: [thisArg, ...args],
     type: instance.returnType,
     loc,
   };
+  if (held.length > 0) result = { kind: "seqExpr", stmts: held, result, type: result.type, loc };
   // A fluent JavaScript method (every return ends in `this`, jose's claim
   // setters) answers the receiver: the instance returns the declarer's
   // class, a used result's checker type is the receiver's subclass.
@@ -10195,7 +11839,11 @@ export function lowerClassMembers(lowerer: Lowerer, info: ClassInfo): IrFunction
   for (const { mName, member } of lowerer.classMethodMembers(info)) {
     if (!always && !lowerer.wantBody(`%${className}.${mName}`)) continue;
     try {
-      const fn = lowerer.lowerClassMethodMember(info, member);
+      const fn = lowerer.lowerClassMethodMember(
+        info,
+        member,
+        info.installedMethods?.get(mName) === member ? mName : undefined,
+      );
       if (fn) out.push(fn);
     } catch (e) {
       if (!(e instanceof PoisonError)) throw e;
@@ -10545,6 +12193,30 @@ export function classMemberNameOf(lowerer: Lowerer, name: ts.PropertyName): stri
       (member === "toStringTag" && !ts.isPropertyDeclaration(name.parent))
     ) {
       return `sym:${member}`;
+    }
+  }
+  // A key spelled directly as `Symbol.for(<constant>)` names a registry
+  // entry: its slot takes the same reserved name a module-scope symbol
+  // binding of that name interns, so a method keyed this way is a method
+  // of the class like any other. A key held in a binding keeps the
+  // classSymbolKeyOf path below.
+  {
+    let e2 = name.expression;
+    while (ts.isParenthesizedExpression(e2)) e2 = e2.expression;
+    if (ts.isCallExpression(e2) && !e2.questionDotToken) {
+      const callee = e2.expression;
+      if (
+        ts.isPropertyAccessExpression(callee) &&
+        !callee.questionDotToken &&
+        ts.isIdentifier(callee.expression) &&
+        lowerer.isStdlibGlobal(callee.expression, "Symbol") &&
+        ts.isIdentifier(callee.name) &&
+        callee.name.text === "for"
+      ) {
+        const arg = e2.arguments.nodes[0];
+        const description = arg !== undefined && ts.isStringLiteralLike(arg) ? arg.text : null;
+        if (description !== null && description !== "") return `%symbol:Symbol(${description})`;
+      }
     }
   }
   return (
@@ -10988,9 +12660,14 @@ export function classIteratorRestDrainCall(
 export function lowerClassMethodMember(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
+  mName?: string,
 ): IrFunction | null {
   if (info.localClass?.ready) {
+    if (mName !== undefined)
+      return info.localClass.bodies.get(`%${info.def.name}.${mName}`) ?? null;
+    if (!ts.isMethodDeclaration(fnLike) && !ts.isGetAccessor(fnLike) && !ts.isSetAccessor(fnLike))
+      return null;
     const member = classMemberNameOf(lowerer, fnLike.name);
     const name = ts.isMethodDeclaration(fnLike)
       ? member
@@ -10998,28 +12675,37 @@ export function lowerClassMethodMember(
     return info.localClass.bodies.get(`%${info.def.name}.${name}`) ?? null;
   }
   return withInstanceBindings(lowerer, info, () =>
-    lowerClassMethodMemberInner(lowerer, info, fnLike),
+    lowerClassMethodMemberInner(lowerer, info, fnLike, mName),
   );
 }
 
 function lowerClassMethodMemberInner(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
+  nameOverride?: string,
 ): IrFunction | null {
   const className = info.def.name;
   const thisType: IrType = { kind: "object", className };
-  const memberName = classMemberNameOf(lowerer, fnLike.name);
+  const blameNode: ts.Node = fnLike.name ?? fnLike;
+  let memberName: string | null = nameOverride ?? null;
+  if (memberName === null) {
+    if (!ts.isMethodDeclaration(fnLike) && !ts.isGetAccessor(fnLike) && !ts.isSetAccessor(fnLike))
+      return null;
+    memberName = classMemberNameOf(lowerer, fnLike.name);
+  }
   if (memberName === null) return null;
-  const mName = ts.isMethodDeclaration(fnLike)
-    ? memberName
-    : `${ts.isGetAccessor(fnLike) ? "get" : "set"}:${memberName}`;
+  const mName = ts.isGetAccessor(fnLike)
+    ? `get:${memberName}`
+    : ts.isSetAccessor(fnLike)
+      ? `set:${memberName}`
+      : memberName;
   const sig = info.methods.get(mName);
   if (!sig || !fnLike.body) return null;
   const entryFence = info.methodEntryFences?.get(mName);
   if (entryFence) {
     lowerer.runtimeFences.push(entryFence);
-    return lowerer.deferToRuntimeFence(lowerer.diags.length, fnLike.name, {
+    return lowerer.deferToRuntimeFence(lowerer.diags.length, blameNode, {
       kind: "function",
       name: `%${className}.${mName}`,
       params: [
@@ -11066,14 +12752,14 @@ function lowerClassMethodMemberInner(
           return (
             narrowOverrideArgument(
               lowerer,
-              fnLike.name,
+              blameNode,
               ref,
               adapter.params[i - 1]!.type,
               `${info.def.jsName ?? className.replace(/^%/, "")}.${mName}`,
               declared !== undefined && ts.isIdentifier(declared.name)
                 ? declared.name.text
                 : `#${i}`,
-            ) ?? lowerer.coerceInto(fnLike.name, ref, adapter.params[i - 1]!.type)
+            ) ?? lowerer.coerceInto(blameNode, ref, adapter.params[i - 1]!.type)
           );
         }),
         type: adapter.ret,
@@ -11089,7 +12775,7 @@ function lowerClassMethodMemberInner(
         if (!absent)
           lowerer.unsupported(
             "SC1090",
-            fnLike.name,
+            blameNode,
             "an override's extra trailing parameter has no omitted value",
           );
         call.args.push(absent);
@@ -11103,8 +12789,8 @@ function lowerClassMethodMemberInner(
         mName === "toString" && sig.ret.kind === "string"
           ? call.type.kind === "dyn"
             ? { kind: "libCall", fn: "dyn.stringConstructor", args: [call], type: STRING, loc }
-            : lowerer.ensureString(call, fnLike.name)
-          : lowerer.coerceInto(fnLike.name, call, sig.ret);
+            : lowerer.ensureString(call, blameNode)
+          : lowerer.coerceInto(blameNode, call, sig.ret);
       const body: IrStmt[] =
         sig.ret.kind === "void"
           ? [
@@ -11133,7 +12819,7 @@ function lowerClassMethodMemberInner(
 function lowerClassMethodBody(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
   fnName: string,
   sig: ClassMethodSignature,
 ): IrFunction | null {
@@ -11390,12 +13076,18 @@ export function fieldInitStmts(lowerer: Lowerer, info: ClassInfo, thisLocal: IrL
     }
     if (f.undefinedInitializer) {
       const loc = f.undefinedInitializer;
+      // The slot's own let-undefined spelling: the checked-dynamic undefined
+      // for a dyn slot, the interned undefined arm for `T | undefined`.
+      const value =
+        f.type.kind === "dyn"
+          ? dynUndefinedExpr(loc)
+          : (lowerer.wrappedUndefined(f.type, loc) ?? dynUndefinedExpr(loc));
       out.push({
         kind: "fieldSet",
         obj: { kind: "varRef", localId: thisLocal.id, type: thisType, loc },
         className: info.def.name,
         field: f.name,
-        value: dynUndefinedExpr(loc),
+        value,
         define: true,
         loc,
       });
@@ -11900,6 +13592,23 @@ export function superCallStmt(
   );
 }
 
+/** Whether class `info` declares instance method `name` with a `this`
+ * return type: `super.m(...)` then answers the receiver itself, typed as
+ * the lexical class's `this` rather than the declaring base class. */
+function methodDeclaresThisReturn(info: ClassInfo, name: string): boolean {
+  if (!info.decl) return false;
+  let found = false;
+  for (const member of info.decl.members.nodes) {
+    if (!ts.isMethodDeclaration(member) || !ts.isIdentifier(member.name)) continue;
+    if (member.name.text !== name) continue;
+    // Every overload (and the implementation) must answer `this`; a
+    // numeric or other overload must keep its own result type.
+    if (member.type === undefined || !ts.isThisTypeNode(member.type)) return false;
+    found = true;
+  }
+  return found;
+}
+
 /** `super.method(args)`: the base chain's implementation, called
  * DIRECTLY over this method's own `this` (upcast to the declarer) —
  * super dispatch is static in JS too, never through the dynamic class. */
@@ -11930,6 +13639,15 @@ export function lowerSuperMethodCall(
       access,
       `'super.${memberName}' (Date.prototype does not declare it)`,
     );
+  }
+  // `super.splice(...)` in a class declared `extends Array`: the
+  // Array.prototype method over this instance as an array. `super`
+  // dispatches above the class, so its own overrides never answer.
+  if (cls?.extendsArray && ts.isPropertyAccessExpression(access)) {
+    const thisL = lowerer.resolveThis();
+    if (!thisL) lowerer.unsupported("SC1080", access);
+    const arraySuper = lowerer.lowerArraySuperMethodCall(call, access, thisL);
+    if (arraySuper !== null) return arraySuper;
   }
   if (!cls?.base) {
     // tsc rejects super outside derived-class bodies first; defensive.
@@ -12087,13 +13805,18 @@ export function lowerSuperMethodCall(
     };
   }
   const args = lowerer.completeArgs(call.arguments.nodes, found.sig.params, loc, call);
-  return {
+  // A method declared to return `this` answers the receiver, whose static
+  // type here is the lexical class's `this`, not the declaring base class.
+  const returnsThis =
+    thisRef.type.kind === "object" && methodDeclaresThisReturn(found.declarer, memberName);
+  const result: IrExpr = {
     kind: "call",
     callee: `%${found.declarer.def.name}.${memberName}`,
     args: [lowerer.upcastTo(thisRef, found.declarer.def.name), ...args],
     type: found.sig.ret,
     loc,
   };
+  return returnsThis ? { kind: "downcast", value: result, type: thisRef.type, loc } : result;
 }
 
 /** A static element key — a string literal, a numeric literal or a
@@ -12250,6 +13973,39 @@ export function lowerSuperAccessorRead(
   }
   checkRefusedMemberUse(lowerer, found.declarer, `get:${name}`, access.name);
   lowerer.noteEdge(`%${found.declarer.def.name}.get:${name}`);
+  // A decorated accessor's replacement lives on the base's REFLECTED
+  // prototype, which is what instance reads dispatch through; `super.x`
+  // must see the same accessor (a security wrapper installed by a
+  // decorator cannot be bypassed through super).
+  if (
+    lowerer.prototypeMethodAccesses.has(name) &&
+    prototypeViewable(found.declarer) &&
+    found.declarer.decl !== null
+  ) {
+    const view = reflectClassPrototype(
+      lowerer,
+      found.declarer,
+      locOf(access),
+      classValueRef(lowerer, found.declarer, found.declarer.decl),
+    );
+    if (view !== null) {
+      const read: IrExpr = {
+        kind: "libCall",
+        fn: "dyn.reflectGet",
+        args: [
+          lowerer.coerceToExpected(view, DYN),
+          lowerer.coerceToExpected(
+            { kind: "strLit", value: name, type: STRING, loc: locOf(access) },
+            DYN,
+          ),
+          lowerer.coerceToExpected(thisRef, DYN),
+        ],
+        type: DYN,
+        loc: locOf(access),
+      };
+      return lowerer.coerceToExpected(read, found.sig.ret);
+    }
+  }
   return {
     kind: "call",
     callee: `%${found.declarer.def.name}.get:${name}`,
@@ -12284,6 +14040,38 @@ export function lowerSuperAccessorWrite(
   checkRefusedMemberUse(lowerer, found.declarer, `set:${name}`, access.name);
   lowerer.noteEdge(`%${found.declarer.def.name}.set:${name}`);
   const value = lowerer.lowerExprExpecting(rhs, found.sig.params[0]!.type);
+  // Same rule as the read: a replaced setter on the base's reflected
+  // prototype must receive `super.x = v`.
+  if (
+    lowerer.prototypeMethodAccesses.has(name) &&
+    prototypeViewable(found.declarer) &&
+    found.declarer.decl !== null
+  ) {
+    const view = reflectClassPrototype(
+      lowerer,
+      found.declarer,
+      loc,
+      classValueRef(lowerer, found.declarer, found.declarer.decl),
+    );
+    if (view !== null) {
+      return {
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "dyn.reflectSet",
+          args: [
+            lowerer.coerceToExpected(view, DYN),
+            lowerer.coerceToExpected({ kind: "strLit", value: name, type: STRING, loc }, DYN),
+            lowerer.coerceToExpected(value, DYN),
+            lowerer.coerceToExpected(thisRef, DYN),
+          ],
+          type: BOOL,
+          loc,
+        },
+        loc,
+      };
+    }
+  }
   return {
     kind: "exprStmt",
     expr: {
@@ -12547,11 +14335,22 @@ function lowerProgramClassNew(
   refuseInheritedBuiltinCtorArgs(lowerer, info, expr);
   // A ctor-less chain into a builtin error base inherits both arguments;
   // each synthesized constructor forwards the same pair to its base.
-  const args = lowerer.inheritsBuiltinErrorCtor(info)
-    ? lowerer.errorConstructorArgs(expr.arguments?.nodes ?? [], loc, expr)
-    : lowerer.completeArgs(expr.arguments?.nodes ?? [], info.ctorParams, loc, expr);
+  // A constructor that names no parameter has no argument slot for a surplus
+  // operand's effects; they come back as `trailing`, to run between the
+  // (empty) argument list and the construction.
+  const { args, trailing } = lowerer.inheritsBuiltinErrorCtor(info)
+    ? { args: lowerer.errorConstructorArgs(expr.arguments?.nodes ?? [], loc, expr), trailing: [] }
+    : completeCallArgs(lowerer, expr.arguments?.nodes ?? [], info.ctorParams, loc, expr);
   for (let current: ClassInfo | null = info; current; current = current.base) {
-    if (current.def.baseValueGlobal)
+    if (current.def.baseValueGlobal) {
+      // The construction reads the class value as its callee, so nothing
+      // may run between the arguments and that read.
+      if (trailing.length > 0)
+        lowerer.unsupported(
+          "SC1090",
+          expr,
+          "surplus arguments with side effects (JS evaluates surplus arguments to a function without a rest parameter, then drops them; only effect-free surplus arguments compile)",
+        );
       return constructedValue(lowerer, info, {
         kind: "newValue",
         callee: classValueRef(lowerer, info, expr),
@@ -12559,14 +14358,18 @@ function lowerProgramClassNew(
         type: { kind: "object", className: info.def.name },
         loc,
       });
+    }
   }
-  return constructedValue(lowerer, info, {
-    kind: "new",
-    className: info.def.name,
-    args,
-    type: { kind: "object", className: info.def.name },
-    loc,
-  });
+  return withTrailingEffects(
+    constructedValue(lowerer, info, {
+      kind: "new",
+      className: info.def.name,
+      args,
+      type: { kind: "object", className: info.def.name },
+      loc,
+    }),
+    trailing,
+  );
 }
 
 /** The supported map layout a contextual type pins for `new Map()`: the type
@@ -12926,6 +14729,50 @@ function stdlibUrlClassOf(
   return null;
 }
 
+/** True when the callee names the fs module's Utf8Stream class — either
+ * `fs.Utf8Stream` or a named import of the same class. */
+function isUtf8StreamRef(lowerer: Lowerer, callee: ts.Expression): boolean {
+  let e = callee;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  const bi = ts.isIdentifier(e)
+    ? lowerer.builtinImportOf(e)
+    : ts.isPropertyAccessExpression(e) && !e.questionDotToken
+      ? lowerer.builtinMemberOf(e)
+      : null;
+  return bi !== null && bi.module === "fs" && bi.member === "Utf8Stream";
+}
+
+/** `new fs.Utf8Stream(options?)`: the buffered file writer as a
+ * checked-dynamic handle (scr_fs_utf8_stream.c). The options record crosses
+ * as one dyn value for the runtime's Node-order checks. */
+function lowerUtf8StreamNew(lowerer: Lowerer, expr: ts.NewExpression, loc: SrcLoc): IrExpr | null {
+  if (!isUtf8StreamRef(lowerer, expr.expression)) return null;
+  const args = expr.arguments?.nodes ?? [];
+  if (args.length > 1 || args.some(ts.isSpreadElement)) {
+    lowerer.noLowering(
+      `new fs.Utf8Stream with ${args.length} arguments`,
+      expr,
+      "the constructor is new fs.Utf8Stream([options])",
+    );
+  }
+  let options: IrExpr = dynUndefinedExpr(loc);
+  if (args[0] !== undefined) {
+    const raw = lowerer.lowerExpr(args[0]);
+    if (raw.type.kind === "dyn") {
+      options = raw;
+    } else if (raw.kind === "unitLit" || lowerer.dynConvertible(raw.type)) {
+      options = { kind: "dynFrom", value: raw, type: DYN, loc };
+    } else {
+      lowerer.noLowering(
+        `new fs.Utf8Stream with a '${lowerer.fmt(raw.type)}' options value`,
+        args[0],
+        "the options are a plain object",
+      );
+    }
+  }
+  return { kind: "libCall", fn: "fs.utf8StreamNew", args: [options], type: DYN, loc };
+}
+
 export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
   const loc = locOf(expr);
   // Constructing a Node 24 global the native runtime does not provide
@@ -12934,7 +14781,11 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
   // which a JavaScript source defers to the throw at this statement.
   {
     const hostGlobal = hostGlobalNameOfRead(lowerer, expr.expression);
-    if (hostGlobal !== null) lowerer.hostGlobalFence(hostGlobal, expr.expression);
+    /* WebSocket keeps its native client: `new WebSocket(url)` lowers below
+     * (builtins/websocket.ts) and only the value read answers the
+     * constructor value. Every other listed global refuses construction. */
+    if (hostGlobal !== null && hostGlobal !== "WebSocket")
+      lowerer.hostGlobalFence(hostGlobal, expr.expression);
   }
   // The deprecated `new Buffer(...)` (containers/bytes.ts).
   {
@@ -12987,6 +14838,17 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
     if (urlClass === "URL") return lowerUrlNew(lowerer, expr);
     if (urlClass === "URLSearchParams") return lowerSearchParamsNew(lowerer, expr, loc);
   }
+  // `new URLPattern(...)`: the runtime compiles and matches the pattern
+  // (urlpattern.ts).
+  {
+    const pattern = lowerUrlPatternNew(lowerer, expr);
+    if (pattern) return pattern;
+  }
+  // `new fs.Utf8Stream(options?)`: the fs module's buffered file writer.
+  {
+    const utf8 = lowerUtf8StreamNew(lowerer, expr, loc);
+    if (utf8) return utf8;
+  }
   // `new util.TextEncoder()` / `new util.TextDecoder()`: the util module's
   // members are the global classes of the same name in Node
   // (global-values.ts GLOBAL_MEMBERS), so they take the global
@@ -13015,6 +14877,10 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
     lowerMessagePortNew(lowerer, expr) ??
     lowerBroadcastChannelNew(lowerer, expr);
   if (channel) return channel;
+  // `new WebSocket(url[, protocols])`: the runtime dials, upgrades and
+  // carries the connection (websocket.ts).
+  const webSocket = lowerWebSocketNew(lowerer, expr);
+  if (webSocket) return webSocket;
   let intlConstructor = expr.expression;
   if (ts.isIdentifier(intlConstructor)) {
     const symbol = lowerer.resolveValueSymbol(intlConstructor);
@@ -13025,7 +14891,7 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
   const intl = ts.isPropertyAccessExpression(intlConstructor)
     ? lowerer.stdlibGlobalMember(intlConstructor, "Intl")
     : null;
-  if (intl === "NumberFormat" || intl === "DateTimeFormat")
+  if (intl === "NumberFormat" || intl === "DateTimeFormat" || intl === "ListFormat")
     return lowerIntlFormatterNew(lowerer, expr, intl);
   if (intl && intl !== "Segmenter")
     lowerer.noLowering(
@@ -13193,6 +15059,14 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
       const t = ambientUndefReadType(lowerer, expr) ?? DYN;
       return nsUndefRead(lowerer, expr.expression.text, expr, t);
     }
+  }
+  // A constructor Node's linker proved missing never runs: the program
+  // throws the link error before any module evaluates, so the construction
+  // is a dead value (lowering it as a refusal would fail a program Node
+  // rejects at start-up with a different message).
+  if (ts.isIdentifier(expr.expression)) {
+    const unbound = missingLinkRead(lowerer, expr.expression);
+    if (unbound !== null) return unbound;
   }
   // A package declaration without a compiled constructor cannot provide
   // a runtime value. Report the package at the construction site.
@@ -13386,11 +15260,14 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
   // CONSTRUCTION, when Node parses too, so unparseable input throws
   // Node's exact PEM error here (ERR_OSSL_PEM_NO_START_LINE) and the
   // handle never exists. Both import forms (`crypto.X509Certificate`
-  // through the namespace, named `X509Certificate`); Buffer input only
-  // — the readFileSync idiom. mapType interns the matching record, so
-  // locals and the composed member reads all flow. The data argument
-  // feeds THREE field computations, so construction goes through an
-  // interned helper whose parameter evaluates it exactly once.
+  // through the namespace, named `X509Certificate`); a PEM string or
+  // Buffer takes the static helper, and any other argument type goes
+  // through the runtime's dispatch (crypto.x509RawDyn) so a dynamic
+  // value parses or throws Node's argument error. mapType interns the
+  // matching record, so locals and the composed member reads all flow.
+  // The data argument feeds THREE field computations, so construction
+  // goes through an interned helper whose parameter evaluates it exactly
+  // once.
   // It runs before the standard-library constructor fence below, which
   // also sees `const X = require("crypto").X509Certificate` as the
   // builtin class.
@@ -13407,25 +15284,36 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
         })());
     if (isX509) {
       const args: readonly ts.Expression[] = expr.arguments?.nodes ?? [];
-      if (args.length !== 1) {
+      if (args.length > 1) {
         lowerer.noLowering(
           "X509Certificate with this argument shape",
           expr,
-          "the supported form is new X509Certificate(readFileSync(path))",
-        );
-      }
-      const data = lowerer.lowerExpr(args[0]!);
-      const isBytes = data.type.kind === "bytes" && data.type.elem === "u8";
-      if (!isBytes && data.type.kind !== "string") {
-        lowerer.noLowering(
-          `X509Certificate over '${lowerer.fmt(data.type)}' data`,
-          args[0]!,
-          "pass the certificate Buffer or PEM string (an fs.readFileSync result)",
+          "the supported form is new X509Certificate(data)",
         );
       }
       const t = lowerer.mapTypeOf(lowerer.typeOf(expr));
       if (t?.kind !== "record") lowerer.badType(expr, lowerer.typeOf(expr));
-      return x509RecordCall(lowerer, data, t, loc);
+      const arg = args[0];
+      // A statically known PEM string or Buffer takes the field-by-field
+      // helper. Any other argument — `unknown`, `any`, a primitive, a
+      // union — becomes a dynamic value the runtime dispatches on: a
+      // string or Buffer parses as those do, and every other value throws
+      // Node's ERR_INVALID_ARG_TYPE for "buffer" (Node validates the
+      // argument before it parses, so the error names the received value).
+      // No argument at all reads as Node's undefined.
+      const staticType = arg === undefined ? null : lowerer.mapTypeOf(lowerer.typeOf(arg));
+      const isStatic =
+        staticType?.kind === "string" || (staticType?.kind === "bytes" && staticType.elem === "u8");
+      if (arg !== undefined && isStatic)
+        return x509RecordCall(lowerer, lowerer.lowerExpr(arg), t, loc);
+      const decoded: IrExpr = {
+        kind: "libCall",
+        fn: "crypto.x509RawDyn",
+        args: [arg === undefined ? dynUndefinedExpr(loc) : lowerer.lowerExprExpecting(arg, DYN)],
+        type: BYTES_U8,
+        loc,
+      };
+      return x509RecordCall(lowerer, decoded, t, loc, true);
     }
   }
   // `new crypto.Certificate()` — the SPKAC class. Its instance holds no
@@ -13716,7 +15604,78 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
         const time: IrExpr = { kind: "libCall", fn: "date.getTime", args: [arg], type: F64, loc };
         return { kind: "libCall", fn: "date.newMs", args: [time], type: DATE_T, loc };
       }
-      // A union (`Date | string | number`) or checked-dynamic value: the
+      // A union of numbers, strings and Dates selects the constructor's
+      // own path per arm: a Date copies its time value, a string parses,
+      // and a number is TimeClip'd. The value is bound once, so the tag
+      // tests read the same stored value. Other unions (an undefined arm,
+      // a class arm) keep the runtime constructor below.
+      if (arg.type.kind === "union") {
+        const unionType = arg.type;
+        const arms = lowerer.unions.get(unionType.unionId)?.arms ?? [];
+        if (
+          arms.length > 0 &&
+          arms.every((arm) => arm.kind === "f64" || arm.kind === "string" || arm.kind === "date")
+        ) {
+          const stmts: IrStmt[] = [];
+          let value = arg;
+          if (value.kind !== "varRef") {
+            const local = lowerer.declareHiddenLocal("%dateArg", unionType);
+            stmts.push({ kind: "varDecl", localId: local.id, init: arg, loc });
+            value = varRef(local.id, unionType, loc);
+          }
+          const construct = (arm: IrType, tag: number): IrExpr => {
+            const narrowed: IrExpr = {
+              kind: "unionNarrow",
+              unionId: unionType.unionId,
+              tag,
+              value,
+              type: arm,
+              loc,
+            };
+            if (arm.kind === "date") {
+              const time: IrExpr = {
+                kind: "libCall",
+                fn: "date.getTime",
+                args: [narrowed],
+                type: F64,
+                loc,
+              };
+              return { kind: "libCall", fn: "date.newMs", args: [time], type: DATE_T, loc };
+            }
+            return {
+              kind: "libCall",
+              fn: arm.kind === "string" ? "date.newString" : "date.newMs",
+              args: [narrowed],
+              type: DATE_T,
+              loc,
+            };
+          };
+          let result = construct(arms[arms.length - 1]!, arms.length - 1);
+          for (let i = arms.length - 2; i >= 0; i--) {
+            result = {
+              kind: "ternary",
+              cond: {
+                kind: "unionIsTag",
+                unionId: unionType.unionId,
+                tag: i,
+                negated: false,
+                value,
+                type: BOOL,
+                loc,
+              },
+              then: construct(arms[i]!, i),
+              else_: result,
+              type: DATE_T,
+              loc,
+            };
+          }
+          return stmts.length === 0
+            ? result
+            : { kind: "seqExpr", stmts, result, type: DATE_T, loc };
+        }
+      }
+      // A union the per-arm paths do not cover (`Date | string | number`
+      // beside an undefined or class arm) or a checked-dynamic value: the
       // runtime's constructor reads a Date's time value, parses a string
       // and converts anything else to a primitive and a number.
       if (
@@ -13953,6 +15912,27 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
           expr,
           "a source whose map layouts differ (give the empty `new Map()` its type arguments)",
         );
+      }
+      // A JavaScript seed literal whose spreads the checker cannot type per
+      // entry (see jsSpreadSeedSlots): the inferred Map slots are a guess,
+      // and Node stores every entry's own key and value. Only an
+      // ANNOTATED map keeps its declared layout — explicit type arguments,
+      // a JSDoc collection type, or a contextual map type.
+      if (
+        seedArg &&
+        !entriesLit &&
+        mapped?.kind === "map" &&
+        (expr.typeArguments?.nodes.length ?? 0) === 0 &&
+        isJsSourceFile(ts.getSourceFileOfNode(expr))
+      ) {
+        const contextual = lowerer.checker.getContextualType(expr);
+        const declared =
+          inferred !== null ||
+          (contextual !== undefined && contextualMapLayout(lowerer, contextual) !== null);
+        if (!declared) {
+          const slots = jsSpreadSeedSlots(lowerer, seedArg, mapped);
+          if (slots) mapped = { kind: "map", key: slots.key, value: slots.value };
+        }
       }
       // A JavaScript source that patches Map.prototype makes the
       // constructor's `set` lookup observable, for a pair-literal seed too

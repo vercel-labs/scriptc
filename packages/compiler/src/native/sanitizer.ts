@@ -1,4 +1,5 @@
 import type { NativeOptimization } from "../backend/optimization.js";
+import { SANITIZER_FLAG } from "../backend/sanitizer-checks.js";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -42,7 +43,7 @@ export function sanitizerFlags(
     toolchain.target.llvmTriple,
     optimization === "dev" ? "-O0" : "-O1",
     "-g",
-    "-fsanitize=address",
+    SANITIZER_FLAG,
   ];
 }
 
@@ -63,6 +64,9 @@ function sourceFingerprint(root: string): string {
   visit(join(root, "vendor"));
   return hash.digest("hex");
 }
+
+/** The runtime units that include ICU's headers. */
+const SCR_IN_INTL_UNITS = new Set(["scr_intl.c", "scr_intl_icu_system.c"]);
 
 /** The include root of the ICU C API headers the pack ships for
  * scr_intl.c (manifest `headers`, all under `<root>/unicode/`), after each
@@ -193,13 +197,13 @@ export function buildSanitizedRuntime(
   ];
   // The units and variants the pack selection chose, compiled from source.
   const units = selectedRuntimeUnits(flavor, selection.selected.features);
-  const icuInclude = units.some(({ source }) => source === "scr_intl.c")
+  const icuInclude = units.some(({ source }) => SCR_IN_INTL_UNITS.has(source))
     ? ["-I", icuIncludeRoot(selection, manifest)]
     : [];
   const runtimeObjects = units.map(({ source, variant }) =>
     compile(join(src, source), source.replace(/\.c$/, ".o"), [
       ...common,
-      ...(source === "scr_intl.c" ? icuInclude : []),
+      ...(SCR_IN_INTL_UNITS.has(source) ? icuInclude : []),
       ...variant.defines.map((define) => "-D" + define),
     ]),
   );

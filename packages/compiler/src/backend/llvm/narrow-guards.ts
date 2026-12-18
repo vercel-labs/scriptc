@@ -1,3 +1,4 @@
+import { llvmCommentText } from "./common.js";
 /* Runtime guards for checker-proven narrowings.
  *
  * `unionNarrow`, `downcast` and `caughtNarrow` extract a payload whose arm,
@@ -89,7 +90,7 @@ export function emitClassMembership(
       test = B.tmp();
     B.line(`${ge} = icmp uge ${host.sizeType} ${pre}, ${interval.pre}`);
     B.line(`${le} = icmp ule ${host.sizeType} ${pre}, ${interval.post}`);
-    B.line(`${test} = and i1 ${ge}, ${le} ; ${comment}`);
+    B.line(`${test} = and i1 ${ge}, ${le} ; ${llvmCommentText(comment)}`);
     if (result === undefined) result = test;
     else {
       const combined = B.tmp();

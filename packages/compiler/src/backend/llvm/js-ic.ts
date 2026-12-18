@@ -4,9 +4,9 @@
  * A property site in a dynamic-tier function owns one zeroed thread-local
  * ScrJsIc record (`@sc_js_ic_N`). The code at the site is fixed:
  *
- *   load   ordinary object whose layout is entry 0's own-property layout:
- *          read slot `slot` inline; otherwise scr_js_get_probe
- *          (polymorphic, prototype hits, absent keys, misses)
+ *   load   ordinary object whose layout matches entry 0 or 1: read an own
+ *          or prototype slot, or answer undefined for a cached absent key,
+ *          inline; otherwise scr_js_get_probe (more layouts, misses)
  *   store  ordinary object whose layout is entry 0's replace layout,
  *          outside an intact parse region (or storing an inert value,
  *          which leaves a region intact): replace inline; otherwise
@@ -27,14 +27,23 @@
  * Layout facts (64-bit only; 32-bit targets keep the helper calls):
  *   ScrDyn       kind +8; v.obj {len +16, slots +32, region +72,
  *                layout +80}; v.arr {len +16, items +32, presence +56};
- *                v.num +16. Every property of an object with a layout is
- *                a writable data property (scr_dyn.h's layout mode);
- *                dictionary-mode objects have a null layout.
+ *                v.num +16; v.str +16. Every property of an object with
+ *                a layout is a writable data property (scr_dyn.h's layout
+ *                mode); dictionary-mode objects have a null layout.
  *                v.typed_ref {ptr +16, type_key +40}.
  *   ScrJsIc      entries of 40 bytes {layout, target, holder,
  *                holder_layout, slot}; 168 bytes in all */
 import { classCaseBranches, isClassCaseDispatch } from "../../ir/class-case.js";
-import { BOOL, DYN, F64, STRING, type IrExpr, type IrFunction, type IrStmt } from "../../ir/ir.js";
+import {
+  BOOL,
+  DYN,
+  F64,
+  STRING,
+  type IrExpr,
+  type IrFunction,
+  type IrStmt,
+  type IrType,
+} from "../../ir/ir.js";
 import { CLASS_NORMALIZER } from "../../ir/function-references.js";
 import { inertValue } from "../../ir/js-groups.js";
 import { jsIcMethodSites, DYN_INDEX_FASTPATH, type JsIcSite } from "../../ir/js-ic.js";
@@ -46,14 +55,21 @@ import { DYN_INDEX_SET } from "./common.js";
 import { DYN_KIND } from "./dyn.js";
 import { dispatchesCall } from "./integer-clones.js";
 import type { ExprOf, LlValue, LlvmEmitterContext } from "./expr-context.js";
-import { JS_BITS } from "./jsval-encoding.js";
+import { JS_BITS, JS_TAGS } from "./jsval-encoding.js";
 import { emitGroupedGet, emitGroupedSet } from "./js-groups.js";
+import { STRING_UTF16_LEN_DECL } from "./string-reads.js";
 import { jsImmediates } from "./jsval.js";
 
 type Host = LlvmEmitterContext;
 
 /** Words of one ScrJsIc record. */
 export const JS_IC_WORDS = 21;
+
+/** The site's record address: the record itself, or in table mode its place
+ * in the per-thread table of the site's source file (emitter.jsIcPointer). */
+function sitePointer(host: Host): string {
+  return host.jsIcPointer(host.jsIcSite());
+}
 
 /** The cache site a call is, when it is emitted in a dynamic-tier function
  * of a 64-bit target. */
@@ -138,7 +154,8 @@ const LITERAL_PROBE: string =
   IC_WAYS_DEBUG === null ? "scr_js_store_probe" : "scr_js_literal_probe";
 const INLINE_PROTO = true;
 
-/** The address of slot `slot` of layout-mode object `d`. */
+/** The address of slot `slot` of layout-mode object `d`. The slot holds one
+ * jsval word (scr_dyn.h's layout slots), not a ScrDyn pointer. */
 function slotAt(host: Host, d: string, slot: string): string {
   const B = host.B;
   const slots = load(host, "ptr", d, 32);
@@ -147,18 +164,203 @@ function slotAt(host: Host, d: string, slot: string): string {
   return address;
 }
 
+/** The cell pointer a cell-tagged jsval word holds. */
+function cellOf(host: Host, word: string): string {
+  const B = host.B;
+  const bits = B.tmp();
+  const address = B.tmp();
+  const cell = B.tmp();
+  B.line(`${bits} = ptrtoint ptr ${word} to i64`);
+  B.line(`${address} = and i64 ${bits}, ${JS_BITS.payloadMask}`);
+  B.line(`${cell} = inttoptr i64 ${address} to ptr`);
+  return cell;
+}
+
+/** A layout slot's word as an OWNED value of `type`. The slot holds a jsval
+ * (scr_dyn.h): an immediate owns nothing, a cell is retained, and a string
+ * or bigint word (which no store here writes) is boxed by the generic
+ * rising entry. On a 32-bit target the word is the cell pointer itself. */
+export function slotValue(host: Host, word: string, type: IrType): string {
+  const B = host.B;
+  const jsval = type.kind === "jsval";
+  if (!jsImmediates(host)) return host.retainFrame(word, type);
+  host.declare(`declare ptr @scr_dyn_new_num(double)`);
+  host.declare(`declare ptr @scr_dyn_slot_take(ptr)`);
+  const done = B.newLabel("slv.j");
+  const incoming: string[] = [];
+  const bits = B.tmp();
+  const isDouble = B.tmp();
+  B.line(`${bits} = ptrtoint ptr ${word} to i64`);
+  B.line(`${isDouble} = icmp ult i64 ${bits}, ${JS_BITS.limit}`);
+  const immediate = B.newLabel("slv.i");
+  const heap = B.newLabel("slv.h");
+  B.condBr(isDouble, immediate, heap);
+  B.startBlock(immediate);
+  if (jsval) {
+    // The slot's doubles are canonical, so the word is the result as is.
+    incoming.push(`[ ${word}, %${B.currentLabel()} ]`);
+  } else {
+    const d = B.tmp();
+    const cell = B.tmp();
+    B.line(`${d} = bitcast i64 ${bits} to double`);
+    B.line(`${cell} = call ptr @scr_dyn_new_num(double ${d})`);
+    incoming.push(`[ ${cell}, %${B.currentLabel()} ]`);
+  }
+  B.br(done);
+  B.startBlock(heap);
+  const tag = B.tmp();
+  const isCell = B.tmp();
+  B.line(`${tag} = lshr i64 ${bits}, 48`);
+  B.line(`${isCell} = icmp eq i64 ${tag}, ${JS_TAGS.cell}`);
+  const cellBlock = B.newLabel("slv.c");
+  const otherBlock = B.newLabel("slv.o");
+  B.condBr(isCell, cellBlock, otherBlock);
+  B.startBlock(cellBlock);
+  {
+    const held = host.retainFrame(cellOf(host, word), DYN);
+    incoming.push(`[ ${jsval ? cellWord(host, held) : held}, %${B.currentLabel()} ]`);
+  }
+  B.br(done);
+  B.startBlock(otherBlock);
+  {
+    // undefined, null, false and true own nothing; a string or bigint word
+    // needs a box, which the rising entry retains.
+    const special = B.tmp();
+    B.line(`${special} = icmp ult i64 ${tag}, ${JS_TAGS.cell}`);
+    const keep = B.newLabel("slv.k");
+    const box = B.newLabel("slv.b");
+    B.condBr(special, keep, box);
+    B.startBlock(keep);
+    if (jsval) {
+      incoming.push(`[ ${word}, %${B.currentLabel()} ]`);
+    } else {
+      const cell = B.tmp();
+      B.line(`${cell} = call ptr @scr_dyn_slot_take(ptr ${word})`);
+      incoming.push(`[ ${cell}, %${B.currentLabel()} ]`);
+    }
+    B.br(done);
+    B.startBlock(box);
+    const boxed = B.tmp();
+    B.line(`${boxed} = call ptr @scr_dyn_slot_take(ptr ${word})`);
+    incoming.push(`[ ${jsval ? cellWord(host, boxed) : boxed}, %${B.currentLabel()} ]`);
+    B.br(done);
+  }
+  B.startBlock(done);
+  const out = B.tmp();
+  B.line(`${out} = phi ptr ${incoming.join(", ")}`);
+  return out;
+}
+
+/** Stores the jsval `word` (borrowed; the slot takes its own reference)
+ * into the layout slot at `address`, releasing the word it replaced. A
+ * double or primitive immediate is written directly — the common store
+ * allocates and calls nothing — and the rare heap word goes through
+ * scr_js_slot_put, which retains a cell or boxes a string or bigint. */
+export function slotStore(host: Host, address: string, word: string): void {
+  const B = host.B;
+  if (!jsImmediates(host)) {
+    // The word is a cell pointer: the runtime takes the reference.
+    host.declare(`declare void @scr_js_slot_put(ptr, ptr)`);
+    B.line(`call void @scr_js_slot_put(ptr ${address}, ptr ${word})`);
+    return;
+  }
+  const done = B.newLabel("sst.j");
+  const bits = B.tmp();
+  B.line(`${bits} = ptrtoint ptr ${word} to i64`);
+  const immediate = B.tmp();
+  B.line(`${immediate} = icmp ult i64 ${bits}, ${JS_BITS.cellTag}`);
+  const write = B.newLabel("sst.w");
+  const heap = B.newLabel("sst.h");
+  B.condBr(immediate, write, heap);
+  B.startBlock(heap);
+  {
+    // A cell word (a string or object the program read) is the common heap
+    // store: retain it and store the word, as the runtime would, without the
+    // call. Only a string or bigint *word* still needs the runtime's boxing.
+    const heapTag = B.tmp();
+    const heapCell = B.tmp();
+    B.line(`${heapTag} = lshr i64 ${bits}, 48`);
+    B.line(`${heapCell} = icmp eq i64 ${heapTag}, ${JS_TAGS.cell}`);
+    const cellStore = B.newLabel("sst.c");
+    const boxed = B.newLabel("sst.b");
+    B.condBr(heapCell, cellStore, boxed);
+    B.startBlock(cellStore);
+    host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+    B.line(`call ptr @scr_dyn_retain_v(ptr ${cellOf(host, word)})`);
+    const held = B.tmp();
+    B.line(`${held} = load ptr, ptr ${address}`);
+    B.line(`store ptr ${word}, ptr ${address}`);
+    const heldBits = B.tmp();
+    const heldTag = B.tmp();
+    const heldCell = B.tmp();
+    B.line(`${heldBits} = ptrtoint ptr ${held} to i64`);
+    B.line(`${heldTag} = lshr i64 ${heldBits}, 48`);
+    B.line(`${heldCell} = icmp eq i64 ${heldTag}, ${JS_TAGS.cell}`);
+    const heldRelease = B.newLabel("sst.cr");
+    B.condBr(heldCell, heldRelease, done);
+    B.startBlock(heldRelease);
+    B.line(`call void @scr_dyn_release_v(ptr ${cellOf(host, held)})`);
+    B.br(done);
+    B.startBlock(boxed);
+    host.declare(`declare void @scr_js_slot_put(ptr, ptr)`);
+    B.line(`call void @scr_js_slot_put(ptr ${address}, ptr ${word})`);
+    B.br(done);
+  }
+  B.startBlock(write);
+  // Write first and release after: a release can run a cycle collection,
+  // and a slot that still referenced the value being released would be a
+  // dangling edge during that pass. An immediate owns nothing, so only a
+  // cell takes the release.
+  const old = B.tmp();
+  B.line(`${old} = load ptr, ptr ${address}`);
+  B.line(`store ptr ${word}, ptr ${address}`);
+  host.declare(`declare void @scr_dyn_release_v(ptr)`);
+  const oldBits = B.tmp();
+  const oldTag = B.tmp();
+  const oldCell = B.tmp();
+  B.line(`${oldBits} = ptrtoint ptr ${old} to i64`);
+  B.line(`${oldTag} = lshr i64 ${oldBits}, 48`);
+  B.line(`${oldCell} = icmp eq i64 ${oldTag}, ${JS_TAGS.cell}`);
+  const release = B.newLabel("sst.r");
+  B.condBr(oldCell, release, done);
+  B.startBlock(release);
+  B.line(`call void @scr_dyn_release_v(ptr ${cellOf(host, old)})`);
+  B.br(done);
+  B.startBlock(done);
+}
+
+/** Stores the dynamic value `cell` (borrowed) into the layout slot at
+ * `address`, releasing the word it replaced. */
+export function slotStoreCell(host: Host, address: string, cell: string): void {
+  const B = host.B;
+  host.declare(`declare void @scr_js_slot_put_dyn(ptr, ptr)`);
+  B.line(`call void @scr_js_slot_put_dyn(ptr ${address}, ptr ${cell})`);
+}
+
 /** The inline part of a load site, entered for an ordinary object `d`:
- * tests the first `ways` cache entries (own properties, and prototype hits
- * when `proto`); each hit converts the (borrowed) value with `result` and
- * branches to `join`, recording its phi input. Anything else branches to
- * `miss`. */
+ * tests the first `ways` cache entries (own properties, prototype hits when
+ * `proto`, and absent keys when `absent` is given); each hit converts the
+ * (borrowed) value with `result`, or makes undefined with `absent`, and
+ * branches to `join`, recording its phi input. An entry whose layout matches
+ * but whose prototype test fails falls through to the next entry, since
+ * receivers of one layout with different prototypes each keep an entry
+ * (scr_js_load_fill). Anything else branches to `miss`.
+ *
+ * An absent entry (target @scr_js_absent_layout) is tested as
+ * scr_js_absent_hit tests it: the layout proves the receiver lacks the key
+ * as an own property, and the entry holds only while the receiver's
+ * prototype is the one the probe walked past (slot; null for none), that
+ * prototype still has the layout it had then (so still lacks the key: an
+ * added property, a delete, or dictionary mode changes or clears it) and
+ * its own prototype is still null. Only get sites cache absent keys. */
 function inlineLoad(
   host: Host,
   d: string,
   ic: string,
   ways: number,
   proto: boolean,
-  result: (cell: string) => string,
+  absent: (() => string) | null,
+  result: (word: string) => string,
   incoming: string[],
   join: string,
   miss: string,
@@ -187,17 +389,59 @@ function inlineLoad(
     const own = B.tmp();
     B.line(`${own} = icmp eq ptr ${target}, null`);
     const ownLabel = B.newLabel("ic.own");
-    const protoLabel = proto ? B.newLabel("ic.proto") : miss;
-    B.condBr(own, ownLabel, protoLabel);
+    const protoLabel = proto ? B.newLabel("ic.proto") : next;
+    const absentTest = absent !== null ? B.newLabel("ic.at") : protoLabel;
+    B.condBr(own, ownLabel, absentTest);
     const hit = (holder: string): void => {
       const slot = load(host, "i64", ic, base + 32);
-      const value = load(host, "ptr", slotAt(host, holder, slot), 0);
-      const out = result(value);
+      const word = load(host, "ptr", slotAt(host, holder, slot), 0);
+      const out = result(word);
       incoming.push(`[ ${out}, %${B.currentLabel()} ]`);
       B.br(join);
     };
     B.startBlock(ownLabel);
     hit(d);
+    if (absent !== null) {
+      B.startBlock(absentTest);
+      host.declare(`@scr_js_absent_layout = external constant i8`);
+      const isAbsent = B.tmp();
+      B.line(`${isAbsent} = icmp eq ptr ${target}, @scr_js_absent_layout`);
+      const absentLabel = B.newLabel("ic.abs");
+      B.condBr(isAbsent, absentLabel, protoLabel);
+      B.startBlock(absentLabel);
+      // The prototype the probe walked past (null for none) is the slot.
+      const walked = load(host, "ptr", ic, base + 32);
+      const parent = load(host, "ptr", d, 96);
+      const walkedLinked = B.tmp();
+      B.line(`${walkedLinked} = icmp eq ptr ${parent}, ${walked}`);
+      const absentLinked = B.newLabel("ic.al");
+      B.condBr(walkedLinked, absentLinked, next);
+      B.startBlock(absentLinked);
+      const none = B.tmp();
+      B.line(`${none} = icmp eq ptr ${walked}, null`);
+      const absentHit = B.newLabel("ic.ah");
+      const absentWalk = B.newLabel("ic.aw");
+      B.condBr(none, absentHit, absentWalk);
+      B.startBlock(absentWalk);
+      const walkedObject = B.newLabel("ic.ao");
+      kindIs(host, walked, DYN_KIND.OBJ, walkedObject, next);
+      B.startBlock(walkedObject);
+      const walkedShape = load(host, "ptr", walked, 80);
+      const recorded = load(host, "ptr", ic, base + 24);
+      const unchanged = B.tmp();
+      B.line(`${unchanged} = icmp eq ptr ${walkedShape}, ${recorded}`);
+      const walkedSame = B.newLabel("ic.as");
+      B.condBr(unchanged, walkedSame, next);
+      B.startBlock(walkedSame);
+      const beyond = load(host, "ptr", walked, 96);
+      const ends = B.tmp();
+      B.line(`${ends} = icmp eq ptr ${beyond}, null`);
+      B.condBr(ends, absentHit, next);
+      B.startBlock(absentHit);
+      const out = absent();
+      incoming.push(`[ ${out}, %${B.currentLabel()} ]`);
+      B.br(join);
+    }
     if (!proto) continue;
     B.startBlock(protoLabel);
     const holder = load(host, "ptr", ic, base + 16);
@@ -205,19 +449,29 @@ function inlineLoad(
     const linked = B.tmp();
     B.line(`${linked} = icmp eq ptr ${prototype}, ${holder}`);
     const isLinked = B.newLabel("ic.pl");
-    B.condBr(linked, isLinked, miss);
+    B.condBr(linked, isLinked, next);
     B.startBlock(isLinked);
     const holderObject = B.newLabel("ic.po");
-    kindIs(host, holder, DYN_KIND.OBJ, holderObject, miss);
+    kindIs(host, holder, DYN_KIND.OBJ, holderObject, next);
     B.startBlock(holderObject);
     const holderShape = load(host, "ptr", holder, 80);
     const current = B.tmp();
     B.line(`${current} = icmp eq ptr ${holderShape}, ${target}`);
     const holderHit = B.newLabel("ic.ph");
-    B.condBr(current, holderHit, miss);
+    B.condBr(current, holderHit, next);
     B.startBlock(holderHit);
     hit(holder);
   }
+}
+
+/** undefined as an OWNED value of `type`, as slotValue gives it: its word
+ * for a jsval, else the immortal undefined node, which owns nothing. */
+function undefinedResult(host: Host, type: IrType): string {
+  if (type.kind === "jsval") return `inttoptr (i64 ${JS_BITS.undefined} to ptr)`;
+  host.declare(`declare ptr @scr_dyn_undefined()`);
+  const cell = host.B.tmp();
+  host.B.line(`${cell} = call ptr @scr_dyn_undefined()`);
+  return cell;
 }
 
 /** The inline part of a store site that replaces an own data property,
@@ -541,12 +795,13 @@ function normalizationTargets(host: Host): Map<string, string[]> | null {
 }
 
 /** A declared field of a compiled class that holds a plain dyn cell
- * pointer: not compact, compressed, int32 or an inline union. */
+ * pointer or a jsval word (ir/jsval-fields.ts): not compact, compressed,
+ * int32 or an inline union. */
 function plainField(host: Host, className: string, field: string): boolean {
   const meta = host.classMeta.get(className);
   if (meta === undefined || meta.compact) return false;
   const decl = meta.def.fields.find((f) => f.name === field);
-  if (decl === undefined || decl.type.kind !== "dyn") return false;
+  if (decl === undefined || (decl.type.kind !== "dyn" && decl.type.kind !== "jsval")) return false;
   if (classFieldIndex(meta, field, "compressed").compressed) return false;
   return (
     !host.int32Slots.isField(className, field) && !host.inlineUnions.classField(className, field)
@@ -576,11 +831,14 @@ function extendsLayout(host: Host, sub: string, base: string, field: string): bo
 /** The inline part of a read site for a capsule `d`: a capsule whose key
  * is one of `reads`' keys answers with the (borrowed) field cell, branching
  * to `join` and recording its phi input; anything else, including a field
- * not yet set, branches to `miss`. */
+ * not yet set, branches to `miss`. A jsval field's word, which is never
+ * unset, answers through `word` as a layout slot's does. */
 function inlineCapsuleLoad(
   host: Host,
   d: string,
   reads: readonly CapsuleRead[],
+  result: (cell: string) => string,
+  word: (word: string) => string,
   incoming: string[],
   join: string,
   miss: string,
@@ -605,12 +863,20 @@ function inlineCapsuleLoad(
     const { ptr } = host.classFieldPtr(instance, read.className, read.field);
     const cell = B.tmp();
     B.line(`${cell} = load ptr, ptr ${ptr}`);
+    if (
+      host.classMeta.get(read.className)?.def.fields.find((f) => f.name === read.field)?.type
+        .kind === "jsval"
+    ) {
+      incoming.push(`[ ${word(cell)}, %${B.currentLabel()} ]`);
+      B.br(join);
+      return;
+    }
     const set = B.tmp();
     B.line(`${set} = icmp ne ptr ${cell}, null`);
     const hit = B.newLabel("icc.hit");
     B.condBr(set, hit, miss);
     B.startBlock(hit);
-    incoming.push(`[ ${cell}, %${B.currentLabel()} ]`);
+    incoming.push(`[ ${result(cell)}, %${B.currentLabel()} ]`);
     B.br(join);
   });
 }
@@ -958,7 +1224,7 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   const B = host.B;
   const receiver = emitBorrowedInput(host, e.args[0]!);
   const name = keyString(host, key, e);
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const object = B.newLabel("icg.obj");
   const probe = B.newLabel("icg.probe");
   const slow = B.newLabel("icg.slow");
@@ -986,6 +1252,20 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
     incoming.push(`[ ${numberResult(host, nativeCount, e)}, %${B.currentLabel()} ]`);
     B.br(join);
     B.startBlock(rest);
+    // A string's length is its UTF-16 unit count, which sc_str_utf16_len
+    // (string-reads.ts) answers inline for proven-ASCII strings; the helper
+    // would reach the same count through the property lookup.
+    const text = B.newLabel("icg.str");
+    const notText = B.newLabel("icg.nstr");
+    kindIs(host, receiver.name, DYN_KIND.STR, text, notText);
+    B.startBlock(text);
+    const str = load(host, "ptr", receiver.name, 16);
+    host.declare(STRING_UTF16_LEN_DECL);
+    const units = B.tmp();
+    B.line(`${units} = call double @sc_str_utf16_len(ptr ${str})`);
+    incoming.push(`[ ${numberResult(host, units, e)}, %${B.currentLabel()} ]`);
+    B.br(join);
+    B.startBlock(notText);
   }
   // Inline hits (borrowed values) and probe hits (owned ones) share one
   // conversion to the result type.
@@ -995,10 +1275,30 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   const other = reads.length > 0 ? B.newLabel("icg.other") : probe;
   kindIs(host, receiver.name, DYN_KIND.OBJ, object, other);
   B.startBlock(object);
-  inlineLoad(host, receiver.name, ic, INLINE_WAYS, INLINE_PROTO, (cell) => cell, hits, hit, probe);
+  inlineLoad(
+    host,
+    receiver.name,
+    ic,
+    INLINE_WAYS,
+    INLINE_PROTO,
+    () => undefinedResult(host, e.type),
+    (word) => slotValue(host, word, e.type),
+    hits,
+    hit,
+    probe,
+  );
   if (reads.length > 0) {
     B.startBlock(other);
-    inlineCapsuleLoad(host, receiver.name, reads, hits, hit, probe);
+    inlineCapsuleLoad(
+      host,
+      receiver.name,
+      reads,
+      (cell) => asResult(host, cell, e, false),
+      (word) => slotValue(host, word, e.type),
+      hits,
+      hit,
+      probe,
+    );
   }
   B.startBlock(probe);
   // The read's probe also answers keys the receiver's plain chain lacks.
@@ -1011,18 +1311,21 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   B.line(`${probed} = call ptr @${probeFn}(ptr ${receiver.name}, ptr ${name}, ptr ${ic})`);
   const found = B.tmp();
   B.line(`${found} = icmp ne ptr ${probed}, null`);
-  const probeEnd = B.currentLabel();
-  B.condBr(found, hit, slow);
+  // Every inline hit and the probe's answer is converted to an owned value
+  // of the site's type here, so the hit's phi needs no ownership bit. The
+  // conversion reads the probe's cell, so it runs only once `found` holds.
+  const probeHit = B.newLabel("icg.h");
+  B.condBr(found, probeHit, slow);
+  B.startBlock(probeHit);
+  {
+    const out = asResult(host, probed, e, true);
+    hits.push(`[ ${out}, %${B.currentLabel()} ]`);
+  }
+  B.br(hit);
   B.startBlock(hit);
   const cell = B.tmp();
-  const owned = B.tmp();
-  const ownedIn = hits.map((h) => h.replace(/^\[ [^,]+,/, "[ false,"));
-  B.line(`${cell} = phi ptr ${[...hits, `[ ${probed}, %${probeEnd} ]`].join(", ")}`);
-  B.line(`${owned} = phi i1 ${[...ownedIn, `[ true, %${probeEnd} ]`].join(", ")}`);
-  {
-    const out = asResult(host, cell, e, owned);
-    incoming.push(`[ ${out}, %${B.currentLabel()} ]`);
-  }
+  B.line(`${cell} = phi ptr ${hits.join(", ")}`);
+  incoming.push(`[ ${cell}, %${B.currentLabel()} ]`);
   B.br(join);
   B.startBlock(slow);
   const result = helperCall(host, e, callee, [receiver]);
@@ -1056,18 +1359,45 @@ function numberResult(host: Host, d: string, e: IrExpr): string {
  * operand of `js.toDyn`. The word of a double is its bits with NaN
  * canonicalized, the same word the pass carries for it. */
 function storeWord(host: Host, value: IrExpr): string | null {
+  const B = host.B;
   if (value.kind === "libCall" && value.fn === "js.toDyn")
     return host.emitExpr(value.args[0]!).name;
+  // A static number or boolean boxed for the store (ir/jsval.ts's
+  // STATIC_SOURCES): its jsval word is built here, so the slot takes the
+  // immediate and nothing is boxed on the fast path.
+  if (value.kind !== "dynFrom" || value.liveRef !== undefined || value.fnName !== undefined)
+    return null;
+  const source = value.value;
+  if (source.type.kind === "f64") {
+    const d = host.emitExpr(source).name;
+    const bits = B.tmp();
+    const nan = B.tmp();
+    const canonical = B.tmp();
+    const word = B.tmp();
+    B.line(`${bits} = bitcast double ${d} to i64`);
+    B.line(`${nan} = fcmp uno double ${d}, ${d}`);
+    B.line(`${canonical} = select i1 ${nan}, i64 ${JS_BITS.canonicalNan}, i64 ${bits}`);
+    B.line(`${word} = inttoptr i64 ${canonical} to ptr`);
+    return word;
+  }
+  if (source.type.kind === "bool") {
+    const b = host.emitExpr(source).name;
+    const bits = B.tmp();
+    const word = B.tmp();
+    B.line(`${bits} = select i1 ${b}, i64 ${JS_BITS.true}, i64 ${JS_BITS.false}`);
+    B.line(`${word} = inttoptr i64 ${bits} to ptr`);
+    return word;
+  }
   return null;
 }
 
 function emitSet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string): LlValue {
   const B = host.B;
   const receiver = emitBorrowedInput(host, e.args[0]!);
-  // A value the jsval pass left as `js.toDyn(x)` is stored from the jsval
-  // itself: a number replaces the value of an unshared number cell in place
-  // instead of boxing a new one, and the generic path boxes it only where it
-  // must store a cell.
+  // A value the jsval pass left as `js.toDyn(x)`, or a static number or
+  // boolean, is stored from its jsval word (storeWord): the slot takes the
+  // immediate instead of a box, and the sites that need a cell (the probe,
+  // the helper) box it there.
   const stored = e.args[1]!;
   const word = storeWord(host, stored);
   const value = word === null ? emitBorrowedInput(host, stored) : null;
@@ -1078,7 +1408,7 @@ function emitSet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   const grouped = emitGroupedSet(host, e, callee, receiver, word, value);
   if (grouped !== null) return grouped;
   const name = keyString(host, key, e);
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const object = B.newLabel("ics.obj");
   const probe = B.newLabel("ics.probe");
   const slow = B.newLabel("ics.slow");
@@ -1106,49 +1436,15 @@ function emitSet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
     B.condBr(outside, unshared, probe);
   }
   B.startBlock(unshared);
-  host.declare(`declare ptr @scr_js_to_dyn_borrow(ptr)`);
+  host.declare(`declare ptr @scr_dyn_slot_take(ptr)`);
   inlineReplace(
     host,
     receiver.name,
     ic,
     INLINE_WAYS,
     (slot) => {
-      const old = B.tmp();
-      B.line(`${old} = load ptr, ptr ${slot}`);
-      if (word === null) {
-        B.line(`store ptr ${host.retainHeap(value!.name, DYN)}, ptr ${slot}`);
-        host.releaseHeap(old, DYN);
-        B.br(join);
-        return;
-      }
-      const bits = B.tmp();
-      const isDouble = B.tmp();
-      B.line(`${bits} = ptrtoint ptr ${word} to i64`);
-      B.line(`${isDouble} = icmp ult i64 ${bits}, ${JS_BITS.limit}`);
-      const number = B.newLabel("ics.dbl");
-      const box = B.newLabel("ics.box");
-      B.condBr(isDouble, number, box);
-      B.startBlock(number);
-      const oldKind = load(host, "i32", old, 8);
-      const oldRc = load(host, "i64", old, 0);
-      const isNumber = B.tmp();
-      const unshared = B.tmp();
-      const inPlace = B.tmp();
-      B.line(`${isNumber} = icmp eq i32 ${oldKind}, ${DYN_KIND.NUM}`);
-      B.line(`${unshared} = icmp eq i64 ${oldRc}, 1`);
-      B.line(`${inPlace} = and i1 ${isNumber}, ${unshared}`);
-      const update = B.newLabel("ics.inplace");
-      B.condBr(inPlace, update, box);
-      B.startBlock(update);
-      const d = B.tmp();
-      B.line(`${d} = bitcast i64 ${bits} to double`);
-      B.line(`store double ${d}, ptr ${gep(host, old, 16)}`);
-      B.br(join);
-      B.startBlock(box);
-      const cell = B.tmp();
-      B.line(`${cell} = call ptr @scr_js_to_dyn_borrow(ptr ${word})`);
-      B.line(`store ptr ${cell}, ptr ${slot}`);
-      host.releaseHeap(old, DYN);
+      if (word === null) slotStoreCell(host, slot, value!.name);
+      else slotStore(host, slot, word);
       B.br(join);
     },
     probe,
@@ -1157,7 +1453,8 @@ function emitSet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   let cell: string;
   if (word !== null) {
     cell = B.tmp();
-    B.line(`${cell} = call ptr @scr_js_to_dyn_borrow(ptr ${word})`);
+    host.declare(`declare ptr @scr_dyn_slot_take(ptr)`);
+    B.line(`${cell} = call ptr @scr_dyn_slot_take(ptr ${word})`);
     B.line(`store ptr ${cell}, ptr ${boxedSlot}`);
   } else {
     cell = value!.name;
@@ -1382,7 +1679,7 @@ function emitKeyed(host: Host, e: ExprOf<"call">, callee: IrFunction): LlValue {
   const keyExpr = e.args[1]!;
   const numeric = numberKey(host, keyExpr);
   const key = numeric === null ? emitBorrowedInput(host, keyExpr) : null;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const array = B.newLabel("ick.arr");
   const number = B.newLabel("ick.num");
   const probe = B.newLabel("ick.probe");
@@ -1653,7 +1950,7 @@ function emitNamedSet(
  * scr_dyn_key_set. The key and value are borrowed. */
 export function emitJsIcLiteralMember(host: Host, obj: string, key: string, value: string): void {
   const B = host.B;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   host.declare(`declare zeroext i1 @${LITERAL_PROBE}(ptr, ptr, ptr, ptr)`);
   const done = B.tmp();
   B.line(
@@ -1675,7 +1972,7 @@ export function emitJsIcLiteralMember(host: Host, obj: string, key: string, valu
 export function emitJsIcMethod(host: Host, e: ExprOf<"dynInvoke">, receiver: string): string {
   const B = host.B;
   const method = e.method;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const name = keyString(host, method, e);
   host.declare(`declare ptr @scr_js_load_probe(ptr, ptr, ptr)`);
   const prepare =
@@ -1694,7 +1991,8 @@ export function emitJsIcMethod(host: Host, e: ExprOf<"dynInvoke">, receiver: str
     ic,
     INLINE_WAYS,
     INLINE_PROTO,
-    (cell) => host.retainFrame(cell, DYN),
+    null,
+    (word) => slotValue(host, word, DYN),
     incoming,
     join,
     probe,

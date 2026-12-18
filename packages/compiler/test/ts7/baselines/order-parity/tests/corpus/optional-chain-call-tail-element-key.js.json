@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/optional-chain-call-tail-element-key.js"
+ ],
+ "diags": []
+}

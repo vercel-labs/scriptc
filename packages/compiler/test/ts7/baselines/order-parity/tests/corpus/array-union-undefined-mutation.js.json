@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/array-union-undefined-mutation.js"
+ ],
+ "diags": []
+}

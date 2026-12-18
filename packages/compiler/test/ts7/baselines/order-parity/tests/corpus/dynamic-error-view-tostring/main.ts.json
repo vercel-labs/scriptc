@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dynamic-error-view-tostring/main.ts"
+ ],
+ "diags": []
+}

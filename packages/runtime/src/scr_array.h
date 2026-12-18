@@ -104,6 +104,27 @@ static inline bool scr_arr_ops_compact(const ScrArrOps *ops) {
  * its storage. */
 #define SCR_ARR_OPS_RELEASE_NOTHING 2u
 
+/* The element type is a single-unit nullable union whose NULL slot is the
+ * present `undefined` (`C | undefined`, `T[] | undefined`, `(A | B |
+ * undefined)` — never `C`, `C | null` or `C | null | undefined`): storing
+ * `undefined` writes the value slot 0 in place of a state byte, so the
+ * array keeps `filled == len` and its 4 bytes per slot. Without the flag a
+ * present `undefined` keeps SCR_ARR_UNDEFINED in the states, so a `C[]`
+ * element can never be a NULL `C` and `(C | null)[]` keeps null and
+ * undefined apart. */
+#define SCR_ARR_OPS_NULL_IS_UNDEF 4u
+
+/* Whether `ops` has SCR_ARR_OPS_NULL_IS_UNDEF. 32-bit descriptors end
+ * before the flags word, so they never have it. */
+static inline bool scr_arr_ops_null_is_undef_flag(const ScrArrOps *ops) {
+#if UINTPTR_MAX > 0xffffffffu
+  return (ops->flags & SCR_ARR_OPS_NULL_IS_UNDEF) != 0;
+#else
+  (void)ops;
+  return false;
+#endif
+}
+
 /* Whether `ops` has SCR_ARR_OPS_RELEASE_NOTHING. 32-bit descriptors end
  * before the flags word, so they never have it. */
 static inline bool scr_arr_ops_release_nothing_flag(const ScrArrOps *ops) {
@@ -163,6 +184,17 @@ typedef struct ScrArrExt {
   struct ScrArrSparseSlot *sparse;
   size_t sparse_len;
   size_t sparse_cap;
+  /* Out-of-line payloads of a narrow array's SCR_ARR_FOREIGN elements: the
+   * dense slot holds a 1-based token into this vector, freed slots NULL. */
+  ScrDyn **foreign_values;
+  size_t foreign_len;
+  size_t foreign_cap;
+  /* Freed tokens of foreign_values, so the vector stays bounded by the most
+   * foreign elements the array has held at once rather than by how many
+   * times they were written. */
+  uint32_t *foreign_free;
+  size_t foreign_free_len;
+  size_t foreign_free_cap;
   struct ScrArrProp *props; /* noncanonical numeric properties */
   size_t prop_len;
   size_t prop_cap;
@@ -171,7 +203,14 @@ typedef struct ScrArrExt {
    * results of one exec or matchAll call share (SCR_DYNH_MATCH_SOURCE,
    * scr_regex.c), and match_index is the result's UTF-16 start index. */
   struct ScrDyn *metadata;
+  /* Object.setPrototypeOf's prototype this array owns (NULL: none; a
+   * null-kind value: the null prototype). The collector visits it with the
+   * array's other children, and the teardown releases it. */
+  struct ScrDyn *prototype;
   double match_index;
+  /* match_index is the result's UTF-16 start index even when the result
+   * carries no match source (a result whose captures are all unread). */
+  bool match_index_valid;
   /* The element ops of an array whose ops have no registry id
    * (SCR_ARR_OPS_OVERFLOW). */
   const ScrArrOps *ops;
@@ -181,6 +220,11 @@ typedef struct ScrArrExt {
   /* Some slot may hold SCR_ARR_FOREIGN; release and copies walk the states
    * for their payloads only then. */
   bool foreign;
+  /* A traced Array subclass whose element type is an array the program
+   * never made cycle-capable: its rows carry no collector header, so the
+   * instance's trace leaves them to the teardown instead of handing them to
+   * the collector as objects. */
+  bool untraced_rows;
 } ScrArrExt;
 
 /* A program class that extends Array. Its instances are emitted structs
@@ -199,9 +243,12 @@ typedef struct ScrArrClass {
   struct ScrDyn *(*fields)(ScrArr *a);
   /* `new C(length)` (`new C()` without `with_length`): the instance
    * ArraySpeciesCreate makes for map, filter, slice, splice, concat, flat
-   * and flatMap, and Array.of / Array.from called on the class. NULL when
-   * the class's constructor cannot take that argument. */
-  ScrArr *(*species)(double length, bool with_length);
+   * and flatMap, and Array.of / Array.from called on the class. `self` is
+   * the receiver the species is built from (NULL for a class-only
+   * construction), which a function-local class's constructor reads its
+   * class value from. NULL when the class's constructor cannot take that
+   * argument. */
+  ScrArr *(*species)(ScrArr *self, double length, bool with_length);
   /* The names of the methods and accessors the class declares (immortal
    * strings), which `in` answers on an instance as its prototype's. */
   size_t member_count;
@@ -244,6 +291,10 @@ _Static_assert(sizeof(ScrArr) == sizeof(size_t) + 16 + sizeof(void *),
  * before the writes of array types a program may freeze; the runtime's own
  * writes assume it is clear. */
 #define SCR_ARR_FROZEN 32u
+/* A view whose dense slots are another owner's (an inline array field,
+ * scr_arr_view_cref): destroying it frees this header only and releases no
+ * element, because it never owned them. */
+#define SCR_ARR_BORROWED 64u
 
 /* An array starts without state bytes. Without them, every index below
  * `len` is a present value in dense storage: len <= cap, there are no
@@ -311,15 +362,34 @@ static inline struct ScrArrExt *scr_arr_ext_of(const ScrArr *a) {
  * Id 0 is no ops; ids are assigned on each descriptor's first array, in
  * any thread. A program with more element types than the field holds keeps
  * the ops of the rest in the array's ext (SCR_ARR_OPS_OVERFLOW). */
-#define SCR_ARR_OPS_SHIFT 6
+#define SCR_ARR_OPS_SHIFT 7
 #define SCR_ARR_OPS_OVERFLOW (UINT16_MAX >> SCR_ARR_OPS_SHIFT)
 extern const ScrArrOps *scr_arr_ops_table[SCR_ARR_OPS_OVERFLOW];
 /* By registry id: 1 when the descriptor has SCR_ARR_OPS_RELEASE_NOTHING.
  * Written before the id is published; the overflow id stays 0. */
 extern uint8_t scr_arr_ops_release_nothing[SCR_ARR_OPS_OVERFLOW + 1];
+/* By registry id: 1 when the descriptor has SCR_ARR_OPS_NULL_IS_UNDEF,
+ * written the same way. */
+extern uint8_t scr_arr_ops_null_is_undef[SCR_ARR_OPS_OVERFLOW + 1];
 /* Assigns the id on a descriptor's first array; out of line, so the id
  * load in scr_arr_ops_id stays the only cost on later arrays. */
 __attribute__((cold, noinline)) uint32_t scr_arr_ops_register(ScrArrOps *ops);
+
+/* Gives an existing array the element ops `ops` (an identity array
+ * conversion, llvm/expr-calls.ts emitArrayRetype): the compiler proved its
+ * elements are one arm of the union `ops` dispatches over, so the array may
+ * later hold another arm through that view. Called only where the element
+ * kind and cycle capability already match, outside any loop that releases
+ * elements; an array's kind still never changes, and its ops change only
+ * here. */
+void scr_arr_retype_ops(ScrArr *a, ScrArrOps *ops);
+
+/* Releases the element in `p` through the array's own element ops. A shared
+ * array conversion (scr_arr_retype_ops) may have replaced the narrow view's
+ * static descriptor with the union's dispatch, and the slot can then hold
+ * another arm; a release with the static type would free it with the wrong
+ * layout. */
+void scr_arr_release_element(ScrArr *a, void *p);
 
 /* The registry id an array of element ops `ops` stores (0 for NULL). */
 static inline uint32_t scr_arr_ops_id(const ScrArrOps *ops) {
@@ -337,6 +407,43 @@ static inline const ScrArrOps *scr_arr_ops(const ScrArr *a) {
   uint32_t id = (uint32_t)a->spare >> SCR_ARR_OPS_SHIFT;
   if (__builtin_expect(id == SCR_ARR_OPS_OVERFLOW, 0)) return scr_arr_ops_overflow(a);
   return scr_arr_ops_table[id];
+}
+
+/* Whether the array's element type runs reference counting: every 8-byte
+ * reference kind, and a compact reference array (SCR_ELEM_CREF) whose
+ * element type counts. Program-lifetime compact arrays keep
+ * SCR_ARR_OPS_RELEASE_NOTHING and so need none, exactly as before. */
+static inline bool scr_arr_needs_rc(const ScrArr *a) {
+  if (a->spare & SCR_ARR_BORROWED) return false;
+  switch (a->elem) {
+  case SCR_ELEM_STR:
+  case SCR_ELEM_ARR:
+  case SCR_ELEM_BYTES:
+  case SCR_ELEM_REF:
+    return true;
+  case SCR_ELEM_CREF: {
+    const ScrArrOps *ops = scr_arr_ops(a);
+    if (ops == NULL) return false;
+    uint32_t id = (uint32_t)a->spare >> SCR_ARR_OPS_SHIFT;
+    bool nothing = id == SCR_ARR_OPS_OVERFLOW ? scr_arr_ops_release_nothing_flag(ops)
+                                              : scr_arr_ops_release_nothing[id] != 0;
+    return !nothing;
+  }
+  default:
+    return false;
+  }
+}
+
+/* Whether the array stores a present `undefined` as the NULL slot
+ * (SCR_ARR_OPS_NULL_IS_UNDEF), keeping it state-free. */
+static inline bool scr_arr_null_is_undef(const ScrArr *a) {
+  if (a->elem != SCR_ELEM_CREF && a->elem != SCR_ELEM_REF) return false;
+  uint32_t id = (uint32_t)a->spare >> SCR_ARR_OPS_SHIFT;
+  if (id == SCR_ARR_OPS_OVERFLOW) {
+    const ScrArrOps *ops = scr_arr_ops(a);
+    return ops != NULL && scr_arr_ops_null_is_undef_flag(ops);
+  }
+  return scr_arr_ops_null_is_undef[id] != 0;
 }
 
 /* Bytes per dense value slot of element kind `elem`. */
@@ -432,11 +539,26 @@ static inline int32_t scr_arr_i32_of(uint64_t slot) {
   return (int32_t)d;
 }
 
-/* The dense value at `index` (< cap) as an 8-byte slot, and its store. */
+/* The dynamic value a narrow array's dense foreign slot token points at,
+ * or NULL (an unknown or freed token). */
+static inline uint64_t scr_arr_foreign_token_value(const ScrArr *a, uint32_t token) {
+  const ScrArrExt *x = scr_arr_ext_of(a);
+  if (x == NULL || token == 0 || token > x->foreign_len) return 0;
+  return (uint64_t)(uintptr_t)x->foreign_values[token - 1];
+}
+
+/* The dense value at `index` (< cap) as an 8-byte slot, and its store. A
+ * narrow array's foreign element resolves to its token's pointer. */
 static inline uint64_t scr_arr_dense_get(const ScrArr *a, size_t index) {
   if (a->elem == SCR_ELEM_BOOL) return ((const uint8_t *)a->data)[index];
-  if (__builtin_expect(a->elem == SCR_ELEM_CREF, 0))
-    return scr_cref_decode(((const uint32_t *)a->data)[index]);
+  if (__builtin_expect(a->elem == SCR_ELEM_CREF, 0)) {
+    uint32_t ref = ((const uint32_t *)a->data)[index];
+    if (__builtin_expect(scr_arr_has_states(a) && index < a->cap &&
+                             *scr_arr_state_ptr(a, index) == SCR_ARR_FOREIGN,
+                         0))
+      return scr_arr_foreign_token_value(a, ref);
+    return scr_cref_decode(ref);
+  }
   if (__builtin_expect(a->elem == SCR_ELEM_I32, 0))
     return scr_arr_f64_slot((double)((const int32_t *)a->data)[index]);
   return a->data[index];
@@ -586,6 +708,13 @@ ScrArr *scr_arr_class_construct_adopt(const ScrArrClass *cls, ScrArr *result, do
 /* `value instanceof C` for a dyn value and a class that extends Array: a
  * live view of an instance of C, or a snapshot of one. */
 bool scr_dyn_is_array_class(const struct ScrDyn *d, const ScrArrClass *cls);
+/* Whether a checked-dynamic value is a live instance of C and carries the
+ * class value `class_value` in its `%classEnvironment` field, at
+ * `class_offset` bytes from the instance: the per-evaluation test
+ * `instanceof` runs for a function-local class that extends Array
+ * (scr_array.c). */
+bool scr_dyn_array_is_class_value(const struct ScrDyn *d, const ScrArrClass *cls,
+                                  size_t class_offset, const void *class_value);
 /* The class of an Array subclass instance, or NULL for a plain array. */
 const ScrArrClass *scr_arr_class_of(const ScrArr *a);
 /* Releases the elements of an Array subclass instance and frees its
@@ -881,5 +1010,20 @@ ScrStr *scr_arr_join_str(ScrArr *a, ScrStr *sep);
  * (both SCR_ELEM_STR): the spec's interleave — extra substitutions drop,
  * missing ones skip. Borrows both; +1 result; never throws. */
 ScrStr *scr_str_raw(ScrArr *raw, ScrArr *subs);
+
+/* Marks an element kind whose arrays the program can give a prototype: such
+ * arrays carry the collector header, so a prototype whose closure captures
+ * the array is a cycle the collector can reclaim. Called from the compiled
+ * entry at startup, once per kind the program prototypes. */
+void scr_arr_force_cyclic_kind(double kind);
+
+/* The prototype Object.setPrototypeOf installed on this array (+1), or NULL
+ * when none was: *present tells an absent override from a null-prototype
+ * one. It lives in the array's own out-of-line storage, so the reference is
+ * the array's — traced with it and released with it, never an external table
+ * and never a JavaScript property. */
+ScrDyn *scr_arr_prototype_override(ScrArr *a, bool *present);
+/* Installs the override (borrowed; NULL installs the null prototype). */
+void scr_arr_set_prototype_override(ScrArr *a, ScrDyn *prototype);
 
 #endif /* SCR_ARRAY_H */

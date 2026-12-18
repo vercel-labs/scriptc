@@ -50,6 +50,7 @@ export const streamSignatures = defineLibFnSignatures({
    * stream with pipe() and on(), a { readable, writable } pair, or a
    * source function's result) instead of piping it as a stream. */
   "stream.dynIterableSource": { argTypes: [DYN], result: BOOL },
+  "stream.dynHandsValue": { argTypes: [DYN], result: BOOL },
   /** The value pipeline() pumps for a checked-dynamic first stage: a
    * source function's result (the flag set), which must be iterable, else
    * a { readable, writable } pair's readable side or the value itself. */
@@ -58,6 +59,7 @@ export const streamSignatures = defineLibFnSignatures({
    * which must be async iterable: ERR_INVALID_RETURN_VALUE naming the
    * stage ("transform[i]") otherwise. Answers the value (+1). */
   "stream.dynTransformResult": { argTypes: [DYN, STRING], result: DYN },
+  "stream.duplexBodyValue": { argTypes: [DYN], result: DYN },
   /** A checked-dynamic pipeline() stage taken as a stream: a native stream
    * (+1), or Duplex.from of a value that is not stream-like or a function
    * (an iterable), which the pipeline uses without piping into it. Other
@@ -171,7 +173,16 @@ export const streamSignatures = defineLibFnSignatures({
   "stream.optionValues": { argTypes: [null, DYN, DYN], result: VOID },
   "stream.checkEncodingOption": { argTypes: [DYN], result: VOID },
   "stream.duplexFromGen": { argTypes: [null, null, null, null, null, null], result: VOID },
+  "stream.duplexFromGenNoSource": { argTypes: [null, null, null, null, null, null], result: VOID },
   "stream.duplexFromDyn": { argTypes: [DYN], result: VOID },
+  /** A compose stage before the last whose value arrives untyped: a web
+   * stream answers a Duplex whose chunks stay web values (the pipeline's
+   * adaptation), where Duplex.from's body adaptation encodes them. */
+  "stream.composeStageDyn": { argTypes: [DYN], result: VOID },
+  /** A compose last stage whose value arrives untyped: a web stream pair
+   * keeps duplexify's byte-for-byte sides, and a lone web WritableStream
+   * keeps the chunks written to it. */
+  "stream.composeTailDyn": { argTypes: [DYN], result: VOID },
   /** Duplex.from over a lone Readable or Writable, or a { readable,
    * writable } pair of streams (duplexify.js's _duplexify). */
   "stream.duplexifyReadable": { argTypes: [null], result: VOID },
@@ -183,6 +194,7 @@ export const streamSignatures = defineLibFnSignatures({
   /** Duplex.from(asyncFunction): the stage, its source helper and the
    * promise's box helper. */
   "stream.duplexFromAsyncFn": { argTypes: [null, null, null], result: VOID },
+  "stream.duplexFromAsyncFnNoSource": { argTypes: [null, null, null], result: VOID },
   /** The same for a body that declares the options argument: then the
    * AbortController's abort() and its signal. */
   "stream.duplexFromGenSignal": {
@@ -200,6 +212,19 @@ export const streamSignatures = defineLibFnSignatures({
    * consumer prevents an unhandled-error crash. */
   "stream.iteratorClose": { argTypes: [null], result: VOID },
   "stream.prop": { argTypes: [null, STRING], result: VOID },
+  /** Compiler-emitted instance-hook access: the own hook value Node's
+   * machinery would read (`t._flush`; the class's prototype value is the
+   * eager fallback), and `delete t._flush`. */
+  "stream.hookGetOr": { argTypes: [null, STRING, DYN], result: DYN },
+  "stream.hookHas": { argTypes: [null, STRING], result: BOOL },
+  "stream.hookEnumerable": { argTypes: [null, STRING], result: BOOL },
+  "stream.hookDelete": { argTypes: [null, STRING], result: BOOL },
+  /** Store a statically lowered constructor option's callable hook as the
+   * instance's own property (the value stays with the caller). */
+  "stream.setHookValue": { argTypes: [null, STRING, DYN], result: VOID },
+  /** Store a method-shorthand option's function value as the instance's own
+   * callable property; dispatch keeps the typed callback. */
+  "stream.setHookShadow": { argTypes: [null, STRING, DYN], result: VOID },
   "stream.errored": { argTypes: [null], result: VOID },
   /** stream.isDestroyed, isErrored, isDisturbed, isReadable, isWritable
    * (the selector, 0 to 4): a boolean, or null where Node answers null.

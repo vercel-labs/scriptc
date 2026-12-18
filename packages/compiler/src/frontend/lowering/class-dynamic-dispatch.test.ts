@@ -12,6 +12,7 @@ import {
 import {
   ClassDynamicDispatch,
   caseBranchRuns,
+  checkViewAccessorTable,
   classPropertiesHelper,
   groupStaticFieldBranches,
   type StaticFieldBranch,
@@ -52,10 +53,14 @@ function context() {
     shareHelper: () => {},
     subclassLinks: 0,
     constructedClassCount: () => -1,
+    hasNodeIslands: () => false,
     diags: [],
     prototypeMethodAccesses: new Map(),
     protocolDispatches: new Map(),
     classMethodValueSelections: new Map(),
+    ownFieldBagFamilies: new Set(),
+    prototypeDataInFlight: new Set<string>(),
+    reflectsDynamicPrototypes: () => false,
     isSubclassOf: () => false,
     nodeAtLoc: () => null,
   } as unknown as Lowerer;
@@ -1074,6 +1079,19 @@ test("regroups static-field branches by the class value they test", () => {
     ["Base.A", "Base.B", "Base.C"],
   ]);
   expect(messages(groups[1]!)).toEqual([["Other.C", "Other.D"]]);
+  // Identity loads the class object. A location that spanned a source
+  // reference would be a binding read, and the initialization walker would
+  // throw on a class that has not been initialized yet.
+  const identityLoc = (stmt: IrStmt): { start: number; end: number } | undefined => {
+    if (stmt.kind !== "if") return undefined;
+    const held = stmt.then[1];
+    if (held?.kind !== "if") return undefined;
+    const compared = held.cond.kind === "logical" ? held.cond.left : held.cond;
+    return compared.kind === "bin" && compared.right.kind === "classRef"
+      ? compared.right.loc
+      : undefined;
+  };
+  expect(identityLoc(groups[0]!)).toEqual({ file: loc.file, start: loc.start, end: loc.start });
   // A run shorter than the threshold stays flat.
   const short = [fence("Base", "Sub", "A"), fence("Base", "Base", "A")];
   expect(
@@ -1187,4 +1205,42 @@ test("ends a run before a repeated key whose earlier branch can complete", () =>
   expect(
     lines?.kind === "strLit" ? lines.value.split("\n").map((line) => line.split(" ")[1]) : null,
   ).toEqual(keys.slice(2).map((key) => key));
+});
+
+test("the checked-view accessor check accepts a well-formed table", () => {
+  expect(() =>
+    checkViewAccessorTable(
+      "StyleView",
+      true,
+      [
+        { member: "get:color", helper: "%class.view:StyleView:get:color" },
+        { member: "get:width", helper: "%class.view:StyleView:get:width" },
+      ],
+      () => true,
+    ),
+  ).not.toThrow();
+});
+
+test("the checked-view accessor check rejects malformed tables", () => {
+  const entries = [{ member: "get:color", helper: "%class.view:StyleView:get:color" }];
+  expect(() => checkViewAccessorTable("StyleView", false, entries, () => true)).toThrow(
+    /unboxed class/,
+  );
+  expect(() => checkViewAccessorTable("StyleView", true, entries, () => false)).toThrow(
+    /not a lifted function/,
+  );
+  expect(() =>
+    checkViewAccessorTable(
+      "StyleView",
+      true,
+      [
+        { member: "get:color", helper: "a" },
+        { member: "get:color", helper: "b" },
+      ],
+      () => true,
+    ),
+  ).toThrow(/duplicate/);
+  expect(() =>
+    checkViewAccessorTable("StyleView", true, [{ member: "set:color", helper: "a" }], () => true),
+  ).toThrow(/not a getter/);
 });

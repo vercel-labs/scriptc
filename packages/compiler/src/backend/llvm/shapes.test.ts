@@ -38,6 +38,7 @@ function declarationHost(
     cycleBufOffset: 4,
     tracedShapes: new Set(),
     tracedUnions: new Set(),
+    traceStubs: new Set(),
     nullableUnions: new NullableUnions({
       irVersion: 17,
       sourceFile: "test.ts",

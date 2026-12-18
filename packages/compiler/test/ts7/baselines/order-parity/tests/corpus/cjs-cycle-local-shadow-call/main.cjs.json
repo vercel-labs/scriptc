@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-cycle-local-shadow-call/dep.cjs",
+  "<repo>/tests/corpus/cjs-cycle-local-shadow-call/main.cjs"
+ ],
+ "diags": []
+}

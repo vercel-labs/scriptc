@@ -1,0 +1,4 @@
+{
+  "order": ["<repo>/tests/corpus/node-island-class-instance-require/main.ts"],
+  "diags": []
+}

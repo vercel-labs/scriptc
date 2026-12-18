@@ -7,6 +7,15 @@ builtin-constructor-members.ts:5:22 - error SC2020: 'Map.prototype' is part of t
 
   hint: prototype objects are not values here (method lookup is static) — call the method on an instance instead
 
+builtin-constructor-members.ts:6:23 - error SC2020: 'Date.prototype bound as a value' is part of the standard library types but has no scriptc lowering yet
+
+  5 | const mapPrototype = Map.prototype;
+  6 | const datePrototype = Date.prototype;
+    |                       ^~~~~~~~~~~~~~
+  7 | const regExpPrototype = RegExp.prototype;
+
+  hint: read a member through the prototype (`Date.prototype.getTime`); the prototype object is not a Date
+
 builtin-constructor-members.ts:7:25 - error SC2020: 'RegExp.prototype' is part of the standard library types but has no scriptc lowering yet
 
   6 | const datePrototype = Date.prototype;

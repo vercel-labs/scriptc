@@ -26,6 +26,7 @@
 #include "mbedtls/base64.h"
 #include "mbedtls/cipher.h"
 #include "mbedtls/bignum.h"
+#include "mbedtls/dhm.h"
 #include "mbedtls/ecdh.h"
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/ecp.h"
@@ -37,6 +38,8 @@
 #include "mbedtls/rsa.h"
 #include "mbedtls/x509_crt.h"
 
+#include "scr_dh_groups.h"
+#include "scr_ec_explicit.h"
 #include "scr_pki.h"
 #include "scr_cipher_names.h"
 
@@ -234,10 +237,24 @@ typedef struct SpKey {
   uint8_t mlkem_seed[64];
   uint8_t mlkem_pk[1568];
   uint8_t mlkem_sk[3168];
+  /* A DH key: the parameters p and g, the private x (private keys) and the
+   * public y, all big-endian; dh_priv_len is the parameter set's private
+   * key length in bytes. */
+  bool dh;
+  unsigned char *dh_p, *dh_g, *dh_x, *dh_y;
+  size_t dh_p_len, dh_g_len, dh_x_len, dh_y_len, dh_priv_len;
+  /* A DSA key (FIPS 186-4): the parameters p, q and g, the private x and
+   * the public y = g^x mod p, all big-endian. */
+  bool dsa;
+  unsigned char *dsa_p, *dsa_q, *dsa_g, *dsa_x, *dsa_y;
+  size_t dsa_p_len, dsa_q_len, dsa_g_len, dsa_x_len, dsa_y_len;
   /* An RSA-PSS key (id-RSASSA-PSS): signatures only, with PSS padding.
    * With RSASSA-PSS-params it signs only with pss_md and MGF1 over
    * pss_mgf1, and salts of at least pss_salt bytes. */
   bool rsa_pss;
+  /* An EC key whose encodings carry explicit ECParameters (paramEncoding
+   * "explicit") instead of the named-curve OID. */
+  bool ec_explicit;
   bool pss_params;
   mbedtls_md_type_t pss_md, pss_mgf1;
   int pss_salt;
@@ -252,6 +269,25 @@ static void *sp_key_retain(void *h) {
 static void sp_key_release(void *h) {
   SpKey *k = h;
   if (!k || k->rc == SIZE_MAX || --k->rc != 0) return;
+  if (k->dh) {
+    if (k->dh_p) free(k->dh_p);
+    if (k->dh_g) free(k->dh_g);
+    if (k->dh_x) {
+      mbedtls_platform_zeroize(k->dh_x, k->dh_x_len);
+      free(k->dh_x);
+    }
+    if (k->dh_y) free(k->dh_y);
+  }
+  if (k->dsa) {
+    if (k->dsa_p) free(k->dsa_p);
+    if (k->dsa_q) free(k->dsa_q);
+    if (k->dsa_g) free(k->dsa_g);
+    if (k->dsa_x) {
+      mbedtls_platform_zeroize(k->dsa_x, k->dsa_x_len);
+      free(k->dsa_x);
+    }
+    if (k->dsa_y) free(k->dsa_y);
+  }
   mbedtls_pk_free(&k->pk);
   mbedtls_platform_zeroize(k, sizeof *k);
   free(k);
@@ -300,6 +336,37 @@ static bool sp_is_ed(const SpKey *k) { return k->ed25519; }
 static bool sp_is_x(const SpKey *k) { return k->x25519; }
 static bool sp_is_x448(const SpKey *k) { return k->x448; }
 static bool sp_is_mlkem(const SpKey *k) { return k->mlkem; }
+static bool sp_is_dh(const SpKey *k) { return k->dh; }
+static bool sp_is_dsa(const SpKey *k) { return k->dsa; }
+
+/* Node's getDiffieHellman groups, which generateKeyPair('dh') also takes as
+ * `group`: the RFC 2409 and RFC 3526 primes, all with the generator 2, and
+ * the private key length OpenSSL uses for each (modp1 and modp2 set none).
+ * Every group is fetched by its exact name. */
+typedef struct {
+  const char *name;
+  const unsigned char *p;
+  size_t p_len;
+  int keylength;
+} SpDhGroup;
+static const SpDhGroup sp_dh_groups[] = {
+    {"modp1", scr_dh_modp1_p, sizeof scr_dh_modp1_p, 0},
+    {"modp2", scr_dh_modp2_p, sizeof scr_dh_modp2_p, 0},
+    {"modp5", scr_dh_modp5_p, sizeof scr_dh_modp5_p, 200},
+    {"modp14", scr_dh_modp14_p, sizeof scr_dh_modp14_p, 225},
+    {"modp15", scr_dh_modp15_p, sizeof scr_dh_modp15_p, 275},
+    {"modp16", scr_dh_modp16_p, sizeof scr_dh_modp16_p, 325},
+    {"modp17", scr_dh_modp17_p, sizeof scr_dh_modp17_p, 375},
+    {"modp18", scr_dh_modp18_p, sizeof scr_dh_modp18_p, 400},
+};
+
+static const SpDhGroup *sp_dh_group(const ScrStr *name) {
+  for (size_t i = 0; i < sizeof sp_dh_groups / sizeof sp_dh_groups[0]; i++) {
+    size_t n = strlen(sp_dh_groups[i].name);
+    if (name->len == n && memcmp(name->data, sp_dh_groups[i].name, n) == 0) return &sp_dh_groups[i];
+  }
+  return NULL;
+}
 /* The OKP key material and its size: X25519 32 bytes, X448 56. */
 static const uint8_t *sp_okp_seed(const SpKey *k) { return k->x448 ? k->x448_seed : k->ed_seed; }
 static uint8_t *sp_okp_pub_mut(SpKey *k) { return k->x448 ? k->x448_pub : k->ed_pub; }
@@ -362,6 +429,8 @@ static void sp_unreadable_key(void) {
   scr_throw_error_msg(SCR_ERR_ERROR, message, sizeof message - 1);
 }
 
+static void sp_dsa_ffc_error(void);
+
 static void sp_evp_decode_error(void) {
   static const char message[] = "error:03000072:digital envelope routines::decode error";
   static const char code[] = "ERR_OSSL_EVP_DECODE_ERROR";
@@ -373,6 +442,174 @@ static void sp_evp_decode_error(void) {
   scr_error_set_code(e, code);
   scr_error_set_prop(e, "code", 4, sp_dyn_str(scr_str_new(code, sizeof code - 1)));
   scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+
+/* The ASN.1 errors libcrypto's PKCS#8 decoder reports for malformed DER
+ * private key material, with Node's code, library, reason and message. */
+typedef struct {
+  const char *hex;
+  const char *reason;
+  const char *code;
+} SpAsn1Error;
+
+static const SpAsn1Error SP_ASN1_NOT_ENOUGH_DATA = {"0680008E", "not enough data",
+                                                    "ERR_OSSL_ASN1_NOT_ENOUGH_DATA"};
+static const SpAsn1Error SP_ASN1_WRONG_TAG = {"068000A8", "wrong tag", "ERR_OSSL_ASN1_WRONG_TAG"};
+static const SpAsn1Error SP_ASN1_FIELD_MISSING = {"06800079", "field missing",
+                                                  "ERR_OSSL_ASN1_FIELD_MISSING"};
+static const SpAsn1Error SP_ASN1_ILLEGAL_ZERO_CONTENT = {"068000DE", "illegal zero content",
+                                                         "ERR_OSSL_ASN1_ILLEGAL_ZERO_CONTENT"};
+static const SpAsn1Error SP_ASN1_ILLEGAL_PADDING = {"068000DD", "illegal padding",
+                                                    "ERR_OSSL_ASN1_ILLEGAL_PADDING"};
+static const SpAsn1Error SP_ASN1_AUX_ERROR = {"06800064", "aux error", "ERR_OSSL_ASN1_AUX_ERROR"};
+static const SpAsn1Error SP_ASN1_TOO_LONG = {"0680009B", "too long", "ERR_OSSL_ASN1_TOO_LONG"};
+static const SpAsn1Error SP_ASN1_HEADER_TOO_LONG = {"0680007B", "header too long",
+                                                    "ERR_OSSL_ASN1_HEADER_TOO_LONG"};
+
+static void sp_asn1_throw(const SpAsn1Error *err) {
+  char message[128];
+  int n = snprintf(message, sizeof message, "error:%s:asn1 encoding routines::%s", err->hex,
+                   err->reason);
+  ScrStr *text = scr_str_new(message, n > 0 ? (size_t)n : 0);
+  ScrError *e = scr_error_new(SCR_ERR_ERROR, text);
+  scr_str_release(text);
+  static const char library[] = "asn1 encoding routines";
+  scr_error_set_prop(e, "library", 7, sp_dyn_str(scr_str_new(library, sizeof library - 1)));
+  scr_error_set_prop(e, "reason", 6, sp_dyn_str(scr_str_new(err->reason, strlen(err->reason))));
+  scr_error_set_code(e, err->code);
+  scr_error_set_prop(e, "code", 4, sp_dyn_str(scr_str_new(err->code, strlen(err->code))));
+  scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+
+/** One DER length octet run. */
+static bool sp_der_read_len(const unsigned char **p, const unsigned char *end, size_t *out) {
+  if (*p >= end) return false;
+  unsigned char b = *(*p)++;
+  if (b < 0x80) {
+    *out = b;
+    return true;
+  }
+  size_t count = b & 0x7f;
+  if (count == 0 || count > 4 || (size_t)(end - *p) < count) return false;
+  size_t value = 0;
+  for (size_t i = 0; i < count; i++) value = (value << 8) | *(*p)++;
+  *out = value;
+  return true;
+}
+
+/** One DER element: its tag and body bounds, advanced past it.
+ * `header_bad` reports a malformed length header (a reserved long form or
+ * missing length bytes), which OpenSSL answers as a header error rather
+ * than a value one. */
+static bool sp_der_element(const unsigned char **p, const unsigned char *end, unsigned char *tag,
+                           const unsigned char **body, size_t *body_len, bool *header_bad) {
+  if (header_bad) *header_bad = false;
+  if (*p >= end) return false;
+  *tag = *(*p)++;
+  if (!sp_der_read_len(p, end, body_len)) {
+    if (header_bad) *header_bad = true;
+    return false;
+  }
+  if ((size_t)(end - *p) < *body_len) return false;
+  *body = *p;
+  *p += *body_len;
+  return true;
+}
+
+/** The ASN.1 error OpenSSL's PKCS#8 decoder reports for malformed DER private
+ * key material, thrown when the shape is classified. False leaves the
+ * caller's own error in place (a well-formed key this runtime cannot read). */
+static bool sp_pkcs8_asn1_error(const unsigned char *der, size_t len) {
+  if (len == 0) {
+    static const char message[] = "Failed to read private key";
+    scr_throw_error_msg(SCR_ERR_ERROR, message, sizeof message - 1);
+    return true;
+  }
+  const unsigned char *p = der, *end = der + len;
+  if (*p != 0x30) {
+    sp_asn1_throw(&SP_ASN1_WRONG_TAG);
+    return true;
+  }
+  p++;
+  size_t seq_len;
+  if (!sp_der_read_len(&p, end, &seq_len) || (size_t)(end - p) < seq_len) {
+    sp_asn1_throw(&SP_ASN1_NOT_ENOUGH_DATA);
+    return true;
+  }
+  const unsigned char *seq_end = p + seq_len;
+  unsigned char tag;
+  const unsigned char *body;
+  size_t body_len;
+  if (p == seq_end) {
+    sp_asn1_throw(&SP_ASN1_FIELD_MISSING);
+    return true;
+  }
+  /* The version INTEGER: a missing or malformed length header is a header
+   * error, an over-claiming body a value one. */
+  {
+    bool header_bad = false;
+    if (!sp_der_element(&p, seq_end, &tag, &body, &body_len, &header_bad)) {
+      sp_asn1_throw(header_bad ? &SP_ASN1_HEADER_TOO_LONG : &SP_ASN1_TOO_LONG);
+      return true;
+    }
+  }
+  if (tag != 0x02) {
+    sp_asn1_throw(&SP_ASN1_WRONG_TAG);
+    return true;
+  }
+  if (body_len == 0) {
+    sp_asn1_throw(&SP_ASN1_ILLEGAL_ZERO_CONTENT);
+    return true;
+  }
+  if (body[0] & 0x80) {
+    sp_asn1_throw(&SP_ASN1_AUX_ERROR);
+    return true;
+  }
+  if (body_len >= 2 && body[0] == 0 && (body[1] & 0x80) == 0) {
+    sp_asn1_throw(&SP_ASN1_ILLEGAL_PADDING);
+    return true;
+  }
+  /* The AlgorithmIdentifier SEQUENCE. */
+  if (p == seq_end) {
+    sp_asn1_throw(&SP_ASN1_FIELD_MISSING);
+    return true;
+  }
+  {
+    bool header_bad = false;
+    if (!sp_der_element(&p, seq_end, &tag, &body, &body_len, &header_bad)) {
+      sp_asn1_throw(header_bad ? &SP_ASN1_HEADER_TOO_LONG : &SP_ASN1_TOO_LONG);
+      return true;
+    }
+  }
+  if (tag != 0x30) {
+    /* A PKCS#1 RSAPrivateKey (an INTEGER next) and a SEC1 ECPrivateKey (an
+     * OCTET STRING next) are not PKCS#8 structures; their decoders read
+     * them and keep their own errors. */
+    if (tag == 0x02 || tag == 0x04) return false;
+    sp_asn1_throw(&SP_ASN1_WRONG_TAG);
+    return true;
+  }
+  /* The private key OCTET STRING. */
+  if (p == seq_end) {
+    sp_asn1_throw(&SP_ASN1_FIELD_MISSING);
+    return true;
+  }
+  {
+    bool header_bad = false;
+    if (!sp_der_element(&p, seq_end, &tag, &body, &body_len, &header_bad)) {
+      sp_asn1_throw(header_bad ? &SP_ASN1_HEADER_TOO_LONG : &SP_ASN1_TOO_LONG);
+      return true;
+    }
+  }
+  if (tag != 0x04) {
+    sp_asn1_throw(&SP_ASN1_WRONG_TAG);
+    return true;
+  }
+  if (p != seq_end) {
+    sp_asn1_throw(&SP_ASN1_HEADER_TOO_LONG);
+    return true;
+  }
+  return false;
 }
 
 /* FIPS 203's public-key modulus check: each 12-bit packed coefficient of
@@ -467,18 +704,25 @@ typedef struct {
   const char *nist;  /* EC_curve_nist2nid alias, or NULL */
   const char *jwk;   /* JWK crv */
   mbedtls_ecp_group_id id;
+  const unsigned char *explicit_params; /* the explicit ECParameters DER */
+  size_t explicit_params_len;
 } SpCurve;
 
 static const SpCurve sp_curves[] = {
     /* The curves with no JWK name report Node's unsupported-curve error
      * when a JWK exports them, and import from a JWK by name or NIST
      * alias like the others. */
-    {"prime192v1", "P-192", NULL, MBEDTLS_ECP_DP_SECP192R1},
-    {"secp224r1", "P-224", NULL, MBEDTLS_ECP_DP_SECP224R1},
-    {"prime256v1", "P-256", "P-256", MBEDTLS_ECP_DP_SECP256R1},
-    {"secp384r1", "P-384", "P-384", MBEDTLS_ECP_DP_SECP384R1},
-    {"secp521r1", "P-521", "P-521", MBEDTLS_ECP_DP_SECP521R1},
-    {"secp256k1", NULL, "secp256k1", MBEDTLS_ECP_DP_SECP256K1},
+    {"prime192v1", "P-192", NULL, MBEDTLS_ECP_DP_SECP192R1, scr_ec_explicit_prime192v1, sizeof scr_ec_explicit_prime192v1},
+    {"secp224r1", "P-224", NULL, MBEDTLS_ECP_DP_SECP224R1, scr_ec_explicit_secp224r1, sizeof scr_ec_explicit_secp224r1},
+    {"prime256v1", "P-256", "P-256", MBEDTLS_ECP_DP_SECP256R1, scr_ec_explicit_prime256v1, sizeof scr_ec_explicit_prime256v1},
+    {"secp384r1", "P-384", "P-384", MBEDTLS_ECP_DP_SECP384R1, scr_ec_explicit_secp384r1, sizeof scr_ec_explicit_secp384r1},
+    {"secp521r1", "P-521", "P-521", MBEDTLS_ECP_DP_SECP521R1, scr_ec_explicit_secp521r1, sizeof scr_ec_explicit_secp521r1},
+    {"secp192k1", NULL, NULL, MBEDTLS_ECP_DP_SECP192K1, scr_ec_explicit_secp192k1, sizeof scr_ec_explicit_secp192k1},
+    {"secp224k1", NULL, NULL, MBEDTLS_ECP_DP_SECP224K1, scr_ec_explicit_secp224k1, sizeof scr_ec_explicit_secp224k1},
+    {"secp256k1", NULL, "secp256k1", MBEDTLS_ECP_DP_SECP256K1, scr_ec_explicit_secp256k1, sizeof scr_ec_explicit_secp256k1},
+    {"brainpoolP256r1", NULL, NULL, MBEDTLS_ECP_DP_BP256R1, scr_ec_explicit_brainpoolP256r1, sizeof scr_ec_explicit_brainpoolP256r1},
+    {"brainpoolP384r1", NULL, NULL, MBEDTLS_ECP_DP_BP384R1, scr_ec_explicit_brainpoolP384r1, sizeof scr_ec_explicit_brainpoolP384r1},
+    {"brainpoolP512r1", NULL, NULL, MBEDTLS_ECP_DP_BP512R1, scr_ec_explicit_brainpoolP512r1, sizeof scr_ec_explicit_brainpoolP512r1},
 };
 
 static const SpCurve *sp_curve_by_id(mbedtls_ecp_group_id id) {
@@ -494,7 +738,7 @@ static const SpCurve *sp_curve_of(const SpKey *k) {
 /* A parsed key is usable when it is RSA or EC on a curve above. */
 static bool sp_key_supported(const SpKey *k) {
   return sp_is_okp(k) || sp_is_mlkem(k) || sp_is_rsa(k) ||
-         (sp_is_ec(k) && sp_curve_of(k) != NULL);
+         (sp_is_ec(k) && sp_curve_of(k) != NULL) || sp_is_dsa(k);
 }
 
 /* ── DER writing ──────────────────────────────────────────────────────── */
@@ -503,8 +747,102 @@ static bool sp_key_supported(const SpKey *k) {
  * answer the written length or a negative error. */
 #define SP_DER_MAX 8192
 
+static int sp_write_ec_spki_explicit(SpKey *k, unsigned char *buf, size_t size);
+static int sp_write_ec_sec1_explicit(SpKey *k, unsigned char *buf, size_t size);
+
 static int sp_write_private_der(SpKey *k, unsigned char *buf, size_t size) {
+  if (sp_is_ec(k) && k->ec_explicit) return sp_write_ec_sec1_explicit(k, buf, size);
   return mbedtls_pk_write_key_der(&k->pk, buf, size);
+}
+
+/* The EC public point, uncompressed, at the curve's size. */
+static int sp_ec_write_point(SpKey *k, unsigned char point[160], size_t *point_len) {
+  const mbedtls_ecp_keypair *ec = mbedtls_pk_ec(k->pk);
+  return mbedtls_ecp_point_write_binary(&ec->MBEDTLS_PRIVATE(grp), &ec->MBEDTLS_PRIVATE(Q),
+                                        MBEDTLS_ECP_PF_UNCOMPRESSED, point_len, point, 160);
+}
+
+/* An AlgorithmIdentifier whose parameters are the curve's explicit
+ * ECParameters instead of the curve OID, written backwards. */
+static int sp_write_ec_alg(unsigned char **c, unsigned char *start, const SpKey *k, int *len) {
+  const SpCurve *curve = sp_curve_of(k);
+  if (!curve || curve->explicit_params == NULL) return MBEDTLS_ERR_ASN1_INVALID_DATA;
+  int r;
+  if ((r = mbedtls_asn1_write_raw_buffer(c, start, curve->explicit_params, curve->explicit_params_len)) < 0)
+    return r;
+  *len = r;
+  if ((r = mbedtls_asn1_write_oid(c, start, MBEDTLS_OID_EC_ALG_UNRESTRICTED,
+                                  MBEDTLS_OID_SIZE(MBEDTLS_OID_EC_ALG_UNRESTRICTED))) < 0)
+    return r;
+  *len += r;
+  if ((r = mbedtls_asn1_write_len(c, start, (size_t)*len)) < 0) return r;
+  *len += r;
+  if ((r = mbedtls_asn1_write_tag(c, start, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  *len += r;
+  return 0;
+}
+
+/* SubjectPublicKeyInfo for an explicitly parameterized EC key. */
+static int sp_write_ec_spki_explicit(SpKey *k, unsigned char *buf, size_t size) {
+  unsigned char point[160];
+  size_t point_len;
+  int r = sp_ec_write_point(k, point, &point_len);
+  if (r != 0) return r;
+  unsigned char *c = buf + size;
+  int len = 0;
+  if ((r = mbedtls_asn1_write_bitstring(&c, buf, point, point_len * 8)) < 0) return r;
+  len += r;
+  int alg = 0;
+  if ((r = sp_write_ec_alg(&c, buf, k, &alg)) < 0) return r;
+  len += alg;
+  if ((r = mbedtls_asn1_write_len(&c, buf, (size_t)len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_tag(&c, buf, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  return len + r;
+}
+
+/* SEC1 ECPrivateKey for an explicitly parameterized key: version 1, the
+ * private scalar, the [0] explicit parameters and the [1] public point. */
+static int sp_write_ec_sec1_explicit(SpKey *k, unsigned char *buf, size_t size) {
+  const mbedtls_ecp_keypair *ec = mbedtls_pk_ec(k->pk);
+  unsigned char point[160];
+  size_t point_len;
+  int r = sp_ec_write_point(k, point, &point_len);
+  if (r != 0) return r;
+  unsigned char *c = buf + size;
+  int len = 0;
+  if ((r = mbedtls_asn1_write_bitstring(&c, buf, point, point_len * 8)) < 0) return r;
+  int pub = r;
+  if ((r = mbedtls_asn1_write_len(&c, buf, (size_t)pub)) < 0) return r;
+  pub += r;
+  if ((r = mbedtls_asn1_write_tag(&c, buf, MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_ASN1_CONSTRUCTED | 1)) < 0)
+    return r;
+  len += pub + r;
+  const SpCurve *curve = sp_curve_of(k);
+  if (!curve || curve->explicit_params == NULL) return MBEDTLS_ERR_ASN1_INVALID_DATA;
+  if ((r = mbedtls_asn1_write_raw_buffer(&c, buf, curve->explicit_params, curve->explicit_params_len)) < 0)
+    return r;
+  int par = r;
+  if ((r = mbedtls_asn1_write_len(&c, buf, (size_t)par)) < 0) return r;
+  par += r;
+  if ((r = mbedtls_asn1_write_tag(&c, buf, MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_ASN1_CONSTRUCTED | 0)) < 0)
+    return r;
+  len += par + r;
+  size_t d_len = (ec->MBEDTLS_PRIVATE(grp).nbits + 7) / 8;
+  unsigned char d[72];
+  if ((r = mbedtls_mpi_write_binary(&ec->MBEDTLS_PRIVATE(d), d, d_len)) != 0) return r;
+  if ((r = mbedtls_asn1_write_octet_string(&c, buf, d, d_len)) < 0) return r;
+  len += r;
+  mbedtls_platform_zeroize(d, sizeof d);
+  if ((r = mbedtls_asn1_write_int(&c, buf, 1)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_len(&c, buf, (size_t)len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_tag(&c, buf, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  return len + r;
 }
 
 /* Ed25519's PKCS#8 and SubjectPublicKeyInfo prefixes (RFC 8410): the
@@ -602,6 +940,545 @@ static int sp_write_mlkem_pkcs8(SpKey *k, unsigned char *buf, size_t size) {
   return len + r;
 }
 
+/* ── DH key encodings ───────────────────────────────────────────────────
+ * OpenSSL's DH shapes: DHParameters ::= SEQUENCE { INTEGER p, INTEGER g },
+ * the dhKeyAgreement AlgorithmIdentifier (1.2.840.113549.1.3.1) over those
+ * parameters, PKCS#8 with the private INTEGER x in its OCTET STRING and
+ * SubjectPublicKeyInfo with the public INTEGER y in its BIT STRING. */
+
+/* The OID content of dhKeyAgreement. */
+static const unsigned char sp_dh_oid[9] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x03, 0x01};
+
+static int sp_write_dh_mpi(unsigned char **c, unsigned char *start, const unsigned char *bytes,
+                           size_t len) {
+  mbedtls_mpi x;
+  mbedtls_mpi_init(&x);
+  int r = mbedtls_mpi_read_binary(&x, bytes, len);
+  if (r == 0) r = mbedtls_asn1_write_mpi(c, start, &x);
+  mbedtls_mpi_free(&x);
+  return r;
+}
+
+/* The AlgorithmIdentifier with its parameters, written backwards; the
+ * written length or a negative error. */
+static int sp_write_dh_alg(unsigned char **c, unsigned char *start, const SpKey *k) {
+  int r, len = 0;
+  int params = 0;
+  if ((r = sp_write_dh_mpi(c, start, k->dh_g, k->dh_g_len)) < 0) return r;
+  params += r;
+  if ((r = sp_write_dh_mpi(c, start, k->dh_p, k->dh_p_len)) < 0) return r;
+  params += r;
+  if ((r = mbedtls_asn1_write_len(c, start, (size_t)params)) < 0) return r;
+  params += r;
+  if ((r = mbedtls_asn1_write_tag(c, start, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  len += params + r;
+  if ((r = mbedtls_asn1_write_oid(c, start, (const char *)sp_dh_oid, sizeof sp_dh_oid)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_len(c, start, (size_t)len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_tag(c, start, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  return len + r;
+}
+
+static int sp_write_dh_spki(SpKey *k, unsigned char *buf, size_t size) {
+  unsigned char inner[SP_DER_MAX];
+  unsigned char *ic = inner + sizeof inner;
+  int n = sp_write_dh_mpi(&ic, inner, k->dh_y, k->dh_y_len);
+  if (n < 0) return n;
+  unsigned char *c = buf + size;
+  int r, len = 0;
+  if ((r = mbedtls_asn1_write_bitstring(&c, buf, inner + sizeof inner - n, (size_t)n * 8)) < 0)
+    return r;
+  len += r;
+  if ((r = sp_write_dh_alg(&c, buf, k)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_len(&c, buf, (size_t)len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_tag(&c, buf, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  return len + r;
+}
+
+static int sp_write_dh_pkcs8(SpKey *k, unsigned char *buf, size_t size) {
+  unsigned char inner[SP_DER_MAX];
+  unsigned char *ic = inner + sizeof inner;
+  int n = sp_write_dh_mpi(&ic, inner, k->dh_x, k->dh_x_len);
+  if (n < 0) return n;
+  size_t inner_len = (size_t)n;
+  memmove(inner, inner + sizeof inner - inner_len, inner_len);
+  unsigned char *c = buf + size;
+  int r, len = 0;
+  if ((r = mbedtls_asn1_write_raw_buffer(&c, buf, inner, inner_len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_len(&c, buf, inner_len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_tag(&c, buf, MBEDTLS_ASN1_OCTET_STRING)) < 0) return r;
+  len += r;
+  if ((r = sp_write_dh_alg(&c, buf, k)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_int(&c, buf, 0)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_len(&c, buf, (size_t)len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_tag(&c, buf, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  return len + r;
+}
+
+
+/* ── DSA key encodings ──────────────────────────────────────────────────
+ * OpenSSL's DSA shapes: Dss-Parms ::= SEQUENCE { INTEGER p, INTEGER q,
+ * INTEGER g }, the id-dsa AlgorithmIdentifier (1.2.840.10040.4.1) over
+ * those parameters, PKCS#8 with the private INTEGER x in its OCTET STRING
+ * and SubjectPublicKeyInfo with the public INTEGER y in its BIT STRING. */
+
+static unsigned char *sp_mpi_bytes(const mbedtls_mpi *x, size_t *len);
+
+/* The OID content of id-dsa (1.2.840.10040.4.1). */
+static const unsigned char sp_dsa_oid[7] = {0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x01};
+
+/* The id-dsa AlgorithmIdentifier with its Dss-Parms, written backwards;
+ * the written length or a negative error. */
+static int sp_write_dsa_alg(unsigned char **c, unsigned char *start, const SpKey *k) {
+  int r, len = 0, params = 0;
+  if ((r = sp_write_dh_mpi(c, start, k->dsa_g, k->dsa_g_len)) < 0) return r;
+  params += r;
+  if ((r = sp_write_dh_mpi(c, start, k->dsa_q, k->dsa_q_len)) < 0) return r;
+  params += r;
+  if ((r = sp_write_dh_mpi(c, start, k->dsa_p, k->dsa_p_len)) < 0) return r;
+  params += r;
+  if ((r = mbedtls_asn1_write_len(c, start, (size_t)params)) < 0) return r;
+  params += r;
+  if ((r = mbedtls_asn1_write_tag(c, start, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  len += params + r;
+  if ((r = mbedtls_asn1_write_oid(c, start, (const char *)sp_dsa_oid, sizeof sp_dsa_oid)) < 0)
+    return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_len(c, start, (size_t)len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_tag(c, start, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  return len + r;
+}
+
+static int sp_write_dsa_spki(SpKey *k, unsigned char *buf, size_t size) {
+  unsigned char inner[SP_DER_MAX];
+  unsigned char *ic = inner + sizeof inner;
+  int n = sp_write_dh_mpi(&ic, inner, k->dsa_y, k->dsa_y_len);
+  if (n < 0) return n;
+  unsigned char *c = buf + size;
+  int r, len = 0;
+  if ((r = mbedtls_asn1_write_bitstring(&c, buf, inner + sizeof inner - n, (size_t)n * 8)) < 0)
+    return r;
+  len += r;
+  if ((r = sp_write_dsa_alg(&c, buf, k)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_len(&c, buf, (size_t)len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_tag(&c, buf, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  return len + r;
+}
+
+static int sp_write_dsa_pkcs8(SpKey *k, unsigned char *buf, size_t size) {
+  unsigned char inner[SP_DER_MAX];
+  unsigned char *ic = inner + sizeof inner;
+  int n = sp_write_dh_mpi(&ic, inner, k->dsa_x, k->dsa_x_len);
+  if (n < 0) return n;
+  size_t inner_len = (size_t)n;
+  memmove(inner, inner + sizeof inner - inner_len, inner_len);
+  unsigned char *c = buf + size;
+  int r, len = 0;
+  if ((r = mbedtls_asn1_write_raw_buffer(&c, buf, inner, inner_len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_len(&c, buf, inner_len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_tag(&c, buf, MBEDTLS_ASN1_OCTET_STRING)) < 0) return r;
+  len += r;
+  if ((r = sp_write_dsa_alg(&c, buf, k)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_int(&c, buf, 0)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_len(&c, buf, (size_t)len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_tag(&c, buf, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  return len + r;
+}
+
+/* The longest p, q or g encoding a DSA import reads: a 3072-bit modulus
+ * needs 385 bytes with its sign byte, so a longer padding run is abuse. */
+#define SP_DSA_MAX_PARAM_INT 4096
+
+/* A DSA parameter INTEGER (p, q or g). OpenSSL's decoder accepts leading
+ * zero padding, so it is trimmed — keeping the sign byte a positive value
+ * needs — before the MPI is sized: neither the allocation nor the
+ * validation and arithmetic that follow carry the padding's width, which
+ * is what made a padded private key cost the padding's width in the
+ * y = g^x mod p derivation. An encoding longer than SP_DSA_MAX_PARAM_INT
+ * is refused (absurd, when the caller reports it). */
+static int sp_dsa_read_param(unsigned char **p, const unsigned char *end, mbedtls_mpi *X,
+                             bool *absurd) {
+  size_t len;
+  if (mbedtls_asn1_get_tag(p, end, &len, MBEDTLS_ASN1_INTEGER) != 0) return -1;
+  const unsigned char *body = *p;
+  if ((size_t)(end - body) < len) return -1;
+  *p = body + len;
+  if (len == 0) return -1;
+  if (len > SP_DSA_MAX_PARAM_INT) {
+    if (absurd) *absurd = true;
+    return -1;
+  }
+  size_t k = 0;
+  while (k < len && body[k] == 0) k++;
+  if (k == len) return mbedtls_mpi_read_binary(X, body + len - 1, 1); /* zero */
+  if (k == 0 && (body[0] & 0x80)) return -1; /* a negative value */
+  size_t start = (body[k] & 0x80) ? k - 1 : k;
+  return mbedtls_mpi_read_binary(X, body + start, len - start);
+}
+
+/* A DER INTEGER read strictly, as the private scalar, the public value and
+ * the signature components: only the minimal encoding OpenSSL's decoder
+ * accepts — one optional zero byte before a value whose top bit is set — is
+ * read, so a padded value is refused where Node refuses it. */
+static int sp_dsa_read_strict(unsigned char **p, const unsigned char *end, mbedtls_mpi *X) {
+  size_t len;
+  if (mbedtls_asn1_get_tag(p, end, &len, MBEDTLS_ASN1_INTEGER) != 0) return -1;
+  const unsigned char *body = *p;
+  if ((size_t)(end - body) < len) return -1;
+  *p = body + len;
+  if (len == 0) return -1;
+  if (len >= 2 && body[0] == 0x00 && !(body[1] & 0x80)) return -1;
+  return mbedtls_mpi_read_binary(X, body, len);
+}
+
+/* The FFC parameter set DSA signing and verification are bounded by
+ * (FIPS 186-4): p of 1024 to 3072 bits, q of 160, 224 or 256 bits, q
+ * dividing p - 1, and the key's values inside the group (1 < g, y < p - 1
+ * and 0 < x < q). Checked on import, so no arithmetic below ever sees a
+ * parameter set that would make it unbounded work. */
+static bool sp_dsa_params_ok(const mbedtls_mpi *P, const mbedtls_mpi *Q, const mbedtls_mpi *G,
+                             const mbedtls_mpi *X, const mbedtls_mpi *Y) {
+  size_t pbits = mbedtls_mpi_bitlen(P), qbits = mbedtls_mpi_bitlen(Q);
+  if (pbits < 1024 || pbits > 3072) return false;
+  if (qbits != 160 && qbits != 224 && qbits != 256) return false;
+  mbedtls_mpi R, E;
+  mbedtls_mpi_init(&R);
+  mbedtls_mpi_init(&E);
+  bool ok = mbedtls_mpi_sub_int(&E, P, 1) == 0 && mbedtls_mpi_mod_mpi(&R, &E, Q) == 0 &&
+            mbedtls_mpi_cmp_int(&R, 0) == 0;
+  if (ok && (mbedtls_mpi_cmp_int(G, 1) <= 0 || mbedtls_mpi_cmp_mpi(G, &E) >= 0)) ok = false;
+  if (ok && Y && (mbedtls_mpi_cmp_int(Y, 1) <= 0 || mbedtls_mpi_cmp_mpi(Y, &E) >= 0)) ok = false;
+  if (ok && X && (mbedtls_mpi_cmp_int(X, 0) <= 0 || mbedtls_mpi_cmp_mpi(X, Q) >= 0)) ok = false;
+  mbedtls_mpi_free(&R);
+  mbedtls_mpi_free(&E);
+  return ok;
+}
+
+/* The DSA key encodings this unit writes, read back: PKCS#8 (version 0,
+ * the id-dsa AlgorithmIdentifier over Dss-Parms and the private INTEGER x
+ * in its OCTET STRING) and SubjectPublicKeyInfo (the public INTEGER y in
+ * its BIT STRING). NULL for anything else (the callers fall through to
+ * mbedTLS's decoders and report Node's decoder error). */
+static SpKey *sp_dsa_from_der(const uint8_t *der, size_t len, bool private_key, bool *bad_params) {
+  unsigned char *p = (unsigned char *)der;
+  const unsigned char *end = der + len;
+  size_t seq_len;
+  if (mbedtls_asn1_get_tag(&p, end, &seq_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0 ||
+      (size_t)(end - p) != seq_len)
+    return NULL;
+  mbedtls_mpi P, Q, G, X, Y;
+  mbedtls_mpi_init(&P);
+  mbedtls_mpi_init(&Q);
+  mbedtls_mpi_init(&G);
+  mbedtls_mpi_init(&X);
+  mbedtls_mpi_init(&Y);
+  SpKey *key = NULL;
+  if (private_key) {
+    int version;
+    if (mbedtls_asn1_get_int(&p, end, &version) != 0 || version != 0) goto done;
+  }
+  {
+    size_t alg_len, oid_len, params_len;
+    if (mbedtls_asn1_get_tag(&p, end, &alg_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+      goto done;
+    const unsigned char *alg_end = p + alg_len;
+    if (mbedtls_asn1_get_tag(&p, alg_end, &oid_len, MBEDTLS_ASN1_OID) != 0 ||
+        oid_len != sizeof sp_dsa_oid || memcmp(p, sp_dsa_oid, oid_len) != 0)
+      goto done;
+    p += oid_len;
+    if (mbedtls_asn1_get_tag(&p, alg_end, &params_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+      goto done;
+    const unsigned char *params_end = p + params_len;
+    if (sp_dsa_read_param(&p, params_end, &P, bad_params) != 0 ||
+        sp_dsa_read_param(&p, params_end, &Q, bad_params) != 0 ||
+        sp_dsa_read_param(&p, params_end, &G, bad_params) != 0 || p != params_end)
+      goto done;
+    p = alg_end;
+  }
+  if (!private_key) {
+    size_t bits_len;
+    if (mbedtls_asn1_get_tag(&p, end, &bits_len, MBEDTLS_ASN1_BIT_STRING) != 0 || bits_len == 0) goto done;
+    if (*p != 0) goto done; /* the unused-bits byte */
+    p++;
+    if (sp_dsa_read_strict(&p, end, &Y) != 0) goto done;
+  } else {
+    size_t oct_len;
+    if (mbedtls_asn1_get_tag(&p, end, &oct_len, MBEDTLS_ASN1_OCTET_STRING) != 0) goto done;
+    const unsigned char *oct_end = p + oct_len;
+    if (sp_dsa_read_strict(&p, oct_end, &X) != 0 || p != oct_end) goto done;
+  }
+  /* The positive values OpenSSL's decoder requires. */
+  if (mbedtls_mpi_cmp_int(&P, 0) <= 0 || mbedtls_mpi_cmp_int(&Q, 0) <= 0 ||
+      mbedtls_mpi_cmp_int(&G, 0) <= 0 || mbedtls_mpi_cmp_mpi(&G, &P) >= 0)
+    goto done;
+  if (private_key ? mbedtls_mpi_cmp_int(&X, 0) <= 0 : mbedtls_mpi_cmp_int(&Y, 0) <= 0) goto done;
+  /* The parameter set every later operation is bounded by. */
+  if (!sp_dsa_params_ok(&P, &Q, &G, private_key ? &X : NULL, private_key ? NULL : &Y)) {
+    if (bad_params) *bad_params = true;
+    goto done;
+  }
+  key = sp_key_alloc(private_key);
+  key->dsa = true;
+  key->dsa_p = sp_mpi_bytes(&P, &key->dsa_p_len);
+  key->dsa_q = sp_mpi_bytes(&Q, &key->dsa_q_len);
+  key->dsa_g = sp_mpi_bytes(&G, &key->dsa_g_len);
+  if (private_key) {
+    key->dsa_x = sp_mpi_bytes(&X, &key->dsa_x_len);
+    /* OpenSSL's decoder fills in the public half of a private key; every
+     * signature check with an imported private KeyObject reads it. */
+    mbedtls_mpi Yderived;
+    mbedtls_mpi_init(&Yderived);
+    if (key->dsa_x && mbedtls_mpi_exp_mod(&Yderived, &G, &X, &P, NULL) == 0)
+      key->dsa_y = sp_mpi_bytes(&Yderived, &key->dsa_y_len);
+    mbedtls_mpi_free(&Yderived);
+    if (!key->dsa_x || !key->dsa_y) {
+      sp_key_release(key);
+      key = NULL;
+    }
+  } else {
+    key->dsa_y = sp_mpi_bytes(&Y, &key->dsa_y_len);
+    if (!key->dsa_y) {
+      sp_key_release(key);
+      key = NULL;
+    }
+  }
+  if (key && (!key->dsa_p || !key->dsa_q || !key->dsa_g)) {
+    sp_key_release(key);
+    key = NULL;
+  }
+done:
+  if (X.MBEDTLS_PRIVATE(p))
+    mbedtls_platform_zeroize(X.MBEDTLS_PRIVATE(p), X.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+  mbedtls_mpi_free(&P);
+  mbedtls_mpi_free(&Q);
+  mbedtls_mpi_free(&G);
+  mbedtls_mpi_free(&X);
+  mbedtls_mpi_free(&Y);
+  return key;
+}
+
+static unsigned char *sp_mpi_bytes(const mbedtls_mpi *x, size_t *len);
+
+/* ── DH key parsing ─────────────────────────────────────────────────────
+ * The DH key encodings this unit writes: the dhKeyAgreement PKCS#8 private
+ * key and its SubjectPublicKeyInfo public key. Anything else (a public key
+ * given as a private one, DH PARAMETERS, junk) answers NULL, which the
+ * create*Key callers report as Node's decoder error. */
+
+/* Skips one DER element (tag, length, body) of any tag, advancing the
+ * mutable cursor the DH parser shares with mbedTLS's readers. */
+static int sp_asn1_skip_element(unsigned char **p, const unsigned char *end) {
+  unsigned char *q = *p;
+  if (q >= end) return -1;
+  q++;
+  if (q >= end) return -1;
+  unsigned char b = *q++;
+  size_t len;
+  if (b & 0x80) {
+    size_t n = b & 0x7f;
+    if (n == 0 || n > sizeof(size_t) || q + n > end) return -1;
+    len = 0;
+    for (size_t i = 0; i < n; i++) len = (len << 8) | *q++;
+  } else {
+    len = b;
+  }
+  if ((size_t)(end - q) < len) return -1;
+  *p = q + len;
+  return 0;
+}
+
+/* A DER INTEGER read for the DH parameters: leading zero padding is
+ * trimmed before the MPI is sized, so a padded encoding cannot inflate the
+ * allocation or the arithmetic that follows. */
+static int sp_dh_read_param(unsigned char **p, const unsigned char *end, mbedtls_mpi *X) {
+  size_t len;
+  if (mbedtls_asn1_get_tag(p, end, &len, MBEDTLS_ASN1_INTEGER) != 0) return -1;
+  const unsigned char *body = *p;
+  if (len == 0 || (body[0] & 0x80)) return -1;
+  size_t skip = 0;
+  while (skip + 1 < len && body[skip] == 0) skip++;
+  *p += len;
+  return mbedtls_mpi_read_binary(X, body + skip, len - skip);
+}
+
+/* A DER INTEGER read strictly, as the private exponent and public value:
+ * only the canonical encoding — one optional zero byte before a value whose
+ * top bit is set — is accepted, as OpenSSL's decoder accepts it. */
+static int sp_dh_read_strict(unsigned char **p, const unsigned char *end, mbedtls_mpi *X) {
+  size_t len;
+  if (mbedtls_asn1_get_tag(p, end, &len, MBEDTLS_ASN1_INTEGER) != 0) return -1;
+  const unsigned char *body = *p;
+  if (len == 0 || (body[0] & 0x80)) return -1;
+  if (len > 1 && body[0] == 0 && !(body[1] & 0x80)) return -1;
+  size_t skip = len > 1 && body[0] == 0 ? 1 : 0;
+  *p += len;
+  return mbedtls_mpi_read_binary(X, body + skip, len - skip);
+}
+
+/* The public value of a private DH key: y = g^x mod p, as bytes (+1). */
+static bool sp_dh_public_from_private(const SpKey *k, unsigned char **y, size_t *y_len) {
+  mbedtls_mpi P, G, X, Y;
+  mbedtls_mpi_init(&P);
+  mbedtls_mpi_init(&G);
+  mbedtls_mpi_init(&X);
+  mbedtls_mpi_init(&Y);
+  bool ok = mbedtls_mpi_read_binary(&P, k->dh_p, k->dh_p_len) == 0 &&
+            mbedtls_mpi_read_binary(&G, k->dh_g, k->dh_g_len) == 0 &&
+            mbedtls_mpi_read_binary(&X, k->dh_x, k->dh_x_len) == 0;
+  /* An explicit prime may carry the degenerate generators 0 and 1, which
+   * Node accepts (g^x mod p is 0 or 1 there), so only the modulus must be
+   * positive. */
+  ok = ok && mbedtls_mpi_cmp_int(&P, 0) > 0 &&
+       mbedtls_mpi_exp_mod(&Y, &G, &X, &P, NULL) == 0;
+  *y = ok ? sp_mpi_bytes(&Y, y_len) : NULL;
+  ok = ok && *y != NULL;
+  if (X.MBEDTLS_PRIVATE(p)) mbedtls_platform_zeroize(X.MBEDTLS_PRIVATE(p), X.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+  mbedtls_mpi_free(&P);
+  mbedtls_mpi_free(&G);
+  mbedtls_mpi_free(&X);
+  mbedtls_mpi_free(&Y);
+  return ok;
+}
+
+/* The parameters' optional tail: PKCS#3's privateValueLength, which
+ * OpenSSL's decoder validates (the third INTEGER must fit an int, so the q of
+ * X9.42 parameters — larger than INT_MAX — makes the key unreadable, as Node
+ * reports), then any fields after it, which are skipped. */
+static bool sp_dh_read_params_tail(unsigned char **p, const unsigned char *params_end) {
+  if (*p < params_end) {
+    mbedtls_mpi length;
+    mbedtls_mpi_init(&length);
+    int r = sp_dh_read_param(p, params_end, &length);
+    bool fits = r == 0 && mbedtls_mpi_bitlen(&length) <= 31;
+    mbedtls_mpi_free(&length);
+    if (!fits) return false;
+  }
+  while (*p < params_end)
+    if (sp_asn1_skip_element(p, params_end) != 0) return false;
+  return true;
+}
+
+static SpKey *sp_dh_from_der(const uint8_t *der, size_t len, bool private_key) {
+  const unsigned char *const end = der + len;
+  /* mbedTLS's parsers advance the cursor through unsigned char **; the
+   * input itself is only read. */
+  unsigned char *p = (unsigned char *)der;
+  size_t seq_len;
+  if (mbedtls_asn1_get_tag(&p, end, &seq_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0 ||
+      p + seq_len != end)
+    return NULL;
+  mbedtls_mpi P, G, X, Y;
+  mbedtls_mpi_init(&P);
+  mbedtls_mpi_init(&G);
+  mbedtls_mpi_init(&X);
+  mbedtls_mpi_init(&Y);
+  SpKey *k = NULL;
+  bool ok = false;
+  size_t alg_len, params_len;
+  const unsigned char *alg_end, *params_end;
+  unsigned char *oid;
+  size_t oid_len;
+  if (private_key) {
+    int version;
+    if (mbedtls_asn1_get_int(&p, end, &version) != 0 || version != 0) goto done;
+    if (mbedtls_asn1_get_tag(&p, end, &alg_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+      goto done;
+    alg_end = p + alg_len;
+    if (mbedtls_asn1_get_tag(&p, alg_end, &oid_len, MBEDTLS_ASN1_OID) != 0) goto done;
+    oid = (unsigned char *)p;
+    if (oid_len != sizeof sp_dh_oid || memcmp(oid, sp_dh_oid, oid_len) != 0) goto done;
+    p += oid_len;
+    if (mbedtls_asn1_get_tag(&p, alg_end, &params_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+      goto done;
+    params_end = p + params_len;
+    if (sp_dh_read_param(&p, params_end, &P) != 0) goto done;
+    if (sp_dh_read_param(&p, params_end, &G) != 0) goto done;
+    if (!sp_dh_read_params_tail(&p, params_end)) goto done;
+    if (p != alg_end) goto done;
+    {
+      size_t oct_len;
+      const unsigned char *oct_end;
+      if (mbedtls_asn1_get_tag(&p, end, &oct_len, MBEDTLS_ASN1_OCTET_STRING) != 0) goto done;
+      oct_end = p + oct_len;
+      if (sp_dh_read_strict(&p, oct_end, &X) != 0) goto done;
+      if (p != oct_end) goto done;
+    }
+    /* The public value is derived lazily, when createPublicKey or an
+     * export needs it: importing a private key does no exponentiation. */
+    if (mbedtls_mpi_cmp_int(&P, 0) <= 0 || mbedtls_mpi_cmp_int(&G, 0) <= 0) goto done;
+  } else {
+    if (mbedtls_asn1_get_tag(&p, end, &alg_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+      goto done;
+    alg_end = p + alg_len;
+    if (mbedtls_asn1_get_tag(&p, alg_end, &oid_len, MBEDTLS_ASN1_OID) != 0) goto done;
+    oid = (unsigned char *)p;
+    if (oid_len != sizeof sp_dh_oid || memcmp(oid, sp_dh_oid, oid_len) != 0) goto done;
+    p += oid_len;
+    if (mbedtls_asn1_get_tag(&p, alg_end, &params_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+      goto done;
+    params_end = p + params_len;
+    if (sp_dh_read_param(&p, params_end, &P) != 0) goto done;
+    if (sp_dh_read_param(&p, params_end, &G) != 0) goto done;
+    if (!sp_dh_read_params_tail(&p, params_end)) goto done;
+    if (p != alg_end) goto done;
+    {
+      mbedtls_asn1_bitstring bits;
+      if (mbedtls_asn1_get_bitstring(&p, end, &bits) != 0) goto done;
+      unsigned char *bp = bits.p;
+      const unsigned char *bend = bits.p + bits.len;
+      if (sp_dh_read_strict(&bp, bend, &Y) != 0) goto done;
+      if (bp != bend) goto done;
+    }
+  }
+  if (p != end) goto done;
+  k = sp_key_alloc(private_key);
+  k->dh = true;
+  k->dh_p = sp_mpi_bytes(&P, &k->dh_p_len);
+  k->dh_g = sp_mpi_bytes(&G, &k->dh_g_len);
+  if (private_key)
+    k->dh_x = sp_mpi_bytes(&X, &k->dh_x_len);
+  else
+    k->dh_y = sp_mpi_bytes(&Y, &k->dh_y_len);
+  k->dh_priv_len = mbedtls_mpi_size(&X) ? mbedtls_mpi_size(&X) : mbedtls_mpi_size(&P);
+  if (!k->dh_p || !k->dh_g || (private_key ? !k->dh_x : !k->dh_y)) {
+    sp_key_release(k);
+    k = NULL;
+  } else {
+    ok = true;
+  }
+done:
+  if (X.MBEDTLS_PRIVATE(p)) mbedtls_platform_zeroize(X.MBEDTLS_PRIVATE(p), X.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+  mbedtls_mpi_free(&P);
+  mbedtls_mpi_free(&G);
+  mbedtls_mpi_free(&X);
+  mbedtls_mpi_free(&Y);
+  return ok ? k : NULL;
+}
+
 /* A digest AlgorithmIdentifier with NULL parameters, written backwards
  * at *c; the written length or a negative error. */
 static int sp_write_md_alg(unsigned char **c, unsigned char *start, mbedtls_md_type_t md) {
@@ -680,11 +1557,14 @@ static int sp_write_pss_alg(unsigned char **c, unsigned char *start, const SpKey
 static int sp_write_pkcs1_public_der(SpKey *k, unsigned char *buf, size_t size);
 
 static int sp_write_spki_der(SpKey *k, unsigned char *buf, size_t size) {
+  if (sp_is_dsa(k)) return sp_write_dsa_spki(k, buf, size);
+  if (sp_is_dh(k)) return sp_write_dh_spki(k, buf, size);
   if (sp_is_mlkem(k)) return sp_write_mlkem_spki(k, buf, size);
   if (sp_is_okp(k)) {
     if (k->x448) return sp_write_okp_der(sp_x448_spki_prefix, 12, k->x448_pub, 56, buf, size);
     return sp_write_ed_der(sp_is_x(k) ? sp_x_spki_prefix : sp_ed_spki_prefix, 12, k->ed_pub, buf, size);
   }
+  if (sp_is_ec(k) && k->ec_explicit) return sp_write_ec_spki_explicit(k, buf, size);
   if (!k->rsa_pss) return mbedtls_pk_write_pubkey_der(&k->pk, buf, size);
   /* SubjectPublicKeyInfo ::= SEQUENCE { AlgorithmIdentifier, BIT STRING
    * RSAPublicKey } */
@@ -714,6 +1594,8 @@ static int sp_write_pkcs1_public_der(SpKey *k, unsigned char *buf, size_t size) 
  * parameters, or id-ecPublicKey with the curve OID), and the inner key,
  * which for EC omits the parameters field. */
 static int sp_write_pkcs8_der(SpKey *k, unsigned char *buf, size_t size) {
+  if (sp_is_dsa(k)) return sp_write_dsa_pkcs8(k, buf, size);
+  if (sp_is_dh(k)) return sp_write_dh_pkcs8(k, buf, size);
   if (sp_is_mlkem(k)) return sp_write_mlkem_pkcs8(k, buf, size);
   if (sp_is_okp(k)) {
     if (k->x448) return sp_write_okp_der(sp_x448_pkcs8_prefix, 16, k->x448_seed, 56, buf, size);
@@ -784,6 +1666,12 @@ static int sp_write_pkcs8_der(SpKey *k, unsigned char *buf, size_t size) {
       alg_len += (size_t)r;
       oid = MBEDTLS_OID_PKCS1_RSA;
       oid_len = MBEDTLS_OID_SIZE(MBEDTLS_OID_PKCS1_RSA);
+    } else if (k->ec_explicit) {
+      /* sp_write_ec_alg writes the whole AlgorithmIdentifier. */
+      int ec_alg = 0;
+      if ((r = sp_write_ec_alg(&c, buf, k, &ec_alg)) < 0) goto done;
+      len += (size_t)ec_alg;
+      goto version;
     } else {
       const char *curve_oid;
       size_t curve_oid_len;
@@ -1323,9 +2211,19 @@ static void sp_throw_bad_decrypt(int form) {
                        form == 0 ? 4 : 2);
 }
 
+/* One hexadecimal digit, or -1. */
+static int sp_hex_value(unsigned char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
 /* The cipher name of an encrypted traditional PEM key's DEK-Info header
- * into `name` (NUL-terminated), or false for other input. */
-static bool sp_pem_dek_info(const unsigned char *data, size_t len, char *name, size_t cap) {
+ * into `name` (NUL-terminated), and when `iv` is not NULL the IV its hex
+ * carries, or false for other input. */
+static bool sp_pem_dek_info(const unsigned char *data, size_t len, char *name, size_t cap,
+                            unsigned char *iv, size_t *iv_len) {
   const char *text = (const char *)data;
   const char *begin = NULL;
   for (size_t i = 0; i + 11 <= len && !begin; i++)
@@ -1347,6 +2245,18 @@ static bool sp_pem_dek_info(const unsigned char *data, size_t len, char *name, s
       size_t o = 0;
       while (i < n && line[i] != ',' && o + 1 < cap) name[o++] = line[i++];
       name[o] = 0;
+      if (iv == NULL) return true;
+      if (i >= n || line[i] != ',') return false;
+      i++;
+      size_t got = 0;
+      while (i + 1 < n && got < 16) {
+        int hi = sp_hex_value(line[i]), lo = sp_hex_value(line[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        iv[got++] = (unsigned char)((hi << 4) | lo);
+        i += 2;
+      }
+      if (got == 0 || i != n) return false;
+      *iv_len = got;
       return true;
     } else if (n == 0 || memchr(line, ':', n) == NULL) {
       return false;
@@ -1362,7 +2272,7 @@ static bool sp_pem_dek_info(const unsigned char *data, size_t len, char *name, s
  * for a cipher mbedTLS does not decrypt; true for other input. */
 static bool sp_pem_dek_check(const unsigned char *data, size_t len, const ScrBytes *pass) {
   char name[64];
-  if (!sp_pem_dek_info(data, len, name, sizeof name)) return true;
+  if (!sp_pem_dek_info(data, len, name, sizeof name, NULL, NULL)) return true;
   size_t n = strlen(name);
   static const char *const known[] = {SCR_CIPHER_KNOWN_NAMES};
   static const struct {
@@ -1420,9 +2330,11 @@ static const SpKeyCipher sp_pbes1_2des = {"pbeWithSHAAnd2-KeyTripleDES-CBC", "DE
  * builds it: the whole string is decoded as UTF-8 (overlongs and
  * surrogates are not UTF-8), and the first sequence that does not decode
  * switches the *whole* passphrase to the byte-wise form OpenSSL's
- * OPENSSL_asc2uni uses, where each byte is one UTF-16 code unit. The
- * string ends with the KDF's zero unit. +1 malloc'd. */
-static unsigned char *sp_utf8_to_bmp(const unsigned char *s, size_t len, size_t *out_len) {
+ * OPENSSL_asc2uni uses, where each byte is one UTF-16 code unit. OpenSSL's
+ * conversion ends the string with the KDF's zero unit; `terminate` off is
+ * the NULL-password form, which has no password block at all. +1 malloc'd. */
+static unsigned char *sp_utf8_to_bmp(const unsigned char *s, size_t len, bool terminate,
+                                     size_t *out_len) {
   /* The passphrase can be a live view of shared memory: decode from a
    * snapshot so a concurrent writer cannot change a byte between the
    * validation pass and the conversion pass (which reads each sequence's
@@ -1510,27 +2422,58 @@ static unsigned char *sp_utf8_to_bmp(const unsigned char *s, size_t len, size_t 
       }
     }
   }
-  b[o++] = 0;
-  b[o++] = 0;
+  /* OpenSSL's UTF-8 to BMPString conversion carries a trailing zero unit;
+   * a NULL password is passed through with no password block at all (see
+   * sp_p12_verify_mac's retry), which the flag selects. */
+  if (terminate) {
+    b[o++] = 0;
+    b[o++] = 0;
+  }
   *out_len = o;
   mbedtls_platform_zeroize(snapshot, len);
   free(snapshot);
   return b;
 }
 
-/* RFC 7292 Appendix B.2 with SHA-1 (u = 20, v = 64). The passphrase is its
- * UTF-8 form as a BMPString, and the string carries the KDF's trailing
- * zero unit. */
-static bool sp_pkcs12_kdf(const unsigned char *pass, size_t pass_len, const unsigned char *salt,
-                          size_t salt_len, unsigned id, unsigned iterations, unsigned char *out,
-                          size_t out_len) {
-  enum { U = 20, V = 64 };
-  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
-  if (info == NULL) return false;
+/* The digest's block size, the PKCS#12 KDF's v. mbedTLS exposes only the
+ * digest size, so the widths follow the type: the SHA-512 family hashes in
+ * 128-byte blocks and SHA-3 in its rate. */
+static size_t sp_md_block_size(mbedtls_md_type_t type) {
+  switch (type) {
+    case MBEDTLS_MD_SHA384:
+    case MBEDTLS_MD_SHA512:
+      return 128;
+    case MBEDTLS_MD_SHA3_224:
+      return 144;
+    case MBEDTLS_MD_SHA3_256:
+      return 136;
+    case MBEDTLS_MD_SHA3_384:
+      return 104;
+    case MBEDTLS_MD_SHA3_512:
+      return 72;
+    default:
+      return 64;
+  }
+}
+
+/* RFC 7292 Appendix B.2 with `info`'s digest (u = its size, v = `block`). The
+ * passphrase is its UTF-8 form as a BMPString, and the string carries the
+ * KDF's trailing zero unit. The PKCS#12 password schemes use SHA-1; a
+ * bundle's MAC key uses the MacData digest. */
+static bool sp_pkcs12_kdf_digest(const mbedtls_md_info_t *info, size_t block,
+                                 const unsigned char *pass, size_t pass_len,
+                                 const unsigned char *salt, size_t salt_len, unsigned id,
+                                 unsigned iterations, bool terminate, unsigned char *out,
+                                 size_t out_len) {
+  enum { V_MAX = 144 };
+  size_t v = block;
+  if (info == NULL || v == 0 || v > V_MAX) return false;
+  size_t u = (size_t)mbedtls_md_get_size(info);
+  if (u == 0 || u > 64) return false;
   size_t pass16_len = 0;
-  unsigned char *pass16 = sp_utf8_to_bmp(pass, pass_len, &pass16_len);
-  size_t p_pad = (pass16_len + V - 1) / V * V;
-  size_t s_pad = salt_len == 0 ? 0 : (salt_len + V - 1) / V * V;
+  unsigned char *pass16 = sp_utf8_to_bmp(pass, pass_len, terminate, &pass16_len);
+  size_t p_pad = (pass16_len + v - 1) / v * v;
+  size_t s_pad = salt_len == 0 ? 0 : (salt_len + v - 1) / v * v;
   size_t i_len = p_pad + s_pad;
   unsigned char *I = malloc(i_len ? i_len : 1);
   if (!I) scr_trap("scriptc: out of memory\n");
@@ -1540,8 +2483,8 @@ static bool sp_pkcs12_kdf(const unsigned char *pass, size_t pass_len, const unsi
   for (size_t i = 0; i < p_pad; i++) I[s_pad + i] = pass16[i % pass16_len];
   mbedtls_platform_zeroize(pass16, pass16_len);
   free(pass16);
-  unsigned char D[V], A[U], B[V];
-  memset(D, (int)id, sizeof D);
+  unsigned char D[V_MAX], A[64], B[V_MAX];
+  memset(D, (int)id, v);
   size_t produced = 0;
   bool ok = true;
   while (ok && produced < out_len) {
@@ -1549,7 +2492,7 @@ static bool sp_pkcs12_kdf(const unsigned char *pass, size_t pass_len, const unsi
     mbedtls_md_init(&ctx);
     int r = mbedtls_md_setup(&ctx, info, 0);
     if (r == 0) r = mbedtls_md_starts(&ctx);
-    if (r == 0) r = mbedtls_md_update(&ctx, D, sizeof D);
+    if (r == 0) r = mbedtls_md_update(&ctx, D, v);
     if (r == 0) r = mbedtls_md_update(&ctx, I, i_len);
     if (r == 0) r = mbedtls_md_finish(&ctx, A);
     mbedtls_md_free(&ctx);
@@ -1557,7 +2500,7 @@ static bool sp_pkcs12_kdf(const unsigned char *pass, size_t pass_len, const unsi
       mbedtls_md_init(&ctx);
       r = mbedtls_md_setup(&ctx, info, 0);
       if (r == 0) r = mbedtls_md_starts(&ctx);
-      if (r == 0) r = mbedtls_md_update(&ctx, A, sizeof A);
+      if (r == 0) r = mbedtls_md_update(&ctx, A, u);
       if (r == 0) r = mbedtls_md_finish(&ctx, A);
       mbedtls_md_free(&ctx);
     }
@@ -1565,15 +2508,16 @@ static bool sp_pkcs12_kdf(const unsigned char *pass, size_t pass_len, const unsi
       ok = false;
       break;
     }
-    size_t n = out_len - produced < U ? out_len - produced : U;
+    size_t n = out_len - produced < u ? out_len - produced : u;
     memcpy(out + produced, A, n);
     produced += n;
-    for (size_t j = 0; j < V; j++) B[j] = A[j % U];
-    for (size_t block = 0; block < i_len; block += V) {
+    for (size_t j = 0; j < v; j++) B[j] = A[j % u];
+    for (size_t at = 0; at < i_len; at += v) {
       unsigned carry = 1;
-      for (int j = V - 1; j >= 0; j--) {
-        unsigned sum = (unsigned)I[block + j] + B[j] + carry;
-        I[block + j] = (unsigned char)sum;
+      for (size_t j = v; j > 0;) {
+        j--;
+        unsigned sum = (unsigned)I[at + j] + B[j] + carry;
+        I[at + j] = (unsigned char)sum;
         carry = sum >> 8;
       }
     }
@@ -1585,11 +2529,28 @@ static bool sp_pkcs12_kdf(const unsigned char *pass, size_t pass_len, const unsi
   return ok;
 }
 
+/* The PKCS#12 password schemes' KDF run: SHA-1, id 1 for a key and id 2
+ * for an IV. */
+static bool sp_pkcs12_kdf(const unsigned char *pass, size_t pass_len, const unsigned char *salt,
+                          size_t salt_len, unsigned id, unsigned iterations, bool terminate,
+                          unsigned char *out, size_t out_len) {
+  return sp_pkcs12_kdf_digest(mbedtls_md_info_from_type(MBEDTLS_MD_SHA1), 64, pass, pass_len,
+                              salt, salt_len, id, iterations, terminate, out, out_len);
+}
+
+/* The most key-derivation iterations a bundle may ask for. The count is
+ * file-controlled and the derivation runs before the bundle can be told
+ * apart from a forgery, so a small unauthenticated bundle could otherwise
+ * ask for billions of hashes. 2048 (OpenSSL's default) through 10,000
+ * (java keytool) are the counts real tools write. */
+#define SP_P12_MAX_ITERATIONS 1000000
+
 /* A PBES1 EncryptedPrivateKeyInfo's plaintext: 1 decrypted, 0 an unusable
  * structure, -1 a passphrase that does not decrypt it. */
 static int sp_decrypt_pbes1(const SpKeyCipher *ci, const mbedtls_asn1_buf *params,
                             const unsigned char *ct, size_t ct_len, const unsigned char *pass,
-                            size_t pass_len, unsigned char **out, size_t *out_len) {
+                            size_t pass_len, bool terminate, unsigned char **out,
+                            size_t *out_len) {
   unsigned char *q = params->p;
   const unsigned char *q_end = params->p + params->len;
   size_t salt_len;
@@ -1600,11 +2561,14 @@ static int sp_decrypt_pbes1(const SpKeyCipher *ci, const mbedtls_asn1_buf *param
   const unsigned char *salt = q;
   q += salt_len;
   if (mbedtls_asn1_get_int(&q, q_end, &iterations) != 0 || iterations < 1) return 0;
+  if (iterations > SP_P12_MAX_ITERATIONS) return -3;
   /* The key comes from the id-1 run and the IV from the id-2 run
    * (PKCS12_pbe_keyivgen's two PKCS12_key_gen calls). */
   unsigned char key[24], iv[8];
-  bool ok = sp_pkcs12_kdf(pass, pass_len, salt, salt_len, 1, (unsigned)iterations, key, ci->key_len) &&
-            sp_pkcs12_kdf(pass, pass_len, salt, salt_len, 2, (unsigned)iterations, iv, ci->iv_len);
+  bool ok = sp_pkcs12_kdf(pass, pass_len, salt, salt_len, 1, (unsigned)iterations, terminate,
+                          key, ci->key_len) &&
+            sp_pkcs12_kdf(pass, pass_len, salt, salt_len, 2, (unsigned)iterations, terminate,
+                          iv, ci->iv_len);
   if (!ok) {
     mbedtls_platform_zeroize(key, sizeof key);
     return 0;
@@ -1615,37 +2579,32 @@ static int sp_decrypt_pbes1(const SpKeyCipher *ci, const mbedtls_asn1_buf *param
   return *out ? 1 : -1;
 }
 
-/* The PKCS#8 inside an encrypted EncryptedPrivateKeyInfo `der` (+1
- * malloc'd, *out_len): PBES2 (PBKDF2 with any HMAC-SHA PRF and one of the
- * AES ciphers) and PBES1 (the PKCS#12 3DES schemes) decrypt; 1 decrypted,
- * 0 an unsupported scheme or cipher, -1 a passphrase that does not
- * decrypt it. */
-static int sp_decrypt_pkcs8(const unsigned char *der, size_t len, const unsigned char *pass, size_t pass_len,
-                            unsigned char **out, size_t *out_len) {
-  unsigned char *p = (unsigned char *)der;
-  const unsigned char *end = der + len;
-  size_t n;
-  mbedtls_asn1_buf alg, params;
-  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0) return 0;
-  end = p + n;
-  if (mbedtls_asn1_get_alg(&p, end, &alg, &params) != 0) return 0;
-  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_OCTET_STRING) != 0) return 0;
-  const unsigned char *ct = p;
-  size_t ct_len = n;
-  if (alg.len == sizeof sp_pbes1_3des_oid && memcmp(alg.p, sp_pbes1_3des_oid, alg.len) == 0)
-    return sp_decrypt_pbes1(&sp_pbes1_3des, &params, ct, ct_len, pass, pass_len, out, out_len);
-  if (alg.len == sizeof sp_pbes1_2des_oid && memcmp(alg.p, sp_pbes1_2des_oid, alg.len) == 0)
-    return sp_decrypt_pbes1(&sp_pbes1_2des, &params, ct, ct_len, pass, pass_len, out, out_len);
-  if (alg.len != MBEDTLS_OID_SIZE(MBEDTLS_OID_PKCS5_PBES2) ||
-      memcmp(alg.p, MBEDTLS_OID_PKCS5_PBES2, alg.len) != 0) {
+/* The plaintext of a content encrypted with `alg`/`params` (+1 malloc'd in
+ * *out, *out_len): PBES2 (PBKDF2 with any HMAC-SHA PRF and one of the AES
+ * ciphers) and PBES1 (the PKCS#12 3DES schemes) decrypt; 1 decrypted,
+ * 0 an unusable structure, -1 a passphrase that does not decrypt it, -2 an
+ * algorithm this build does not decrypt. Shared by the PKCS#8 decoder and
+ * crypto.parsePKCS12's encrypted SafeContents. */
+static int sp_decrypt_alg(const mbedtls_asn1_buf *alg, const mbedtls_asn1_buf *params,
+                          const unsigned char *ct, size_t ct_len, const unsigned char *pass,
+                          size_t pass_len, bool terminate, unsigned char **out,
+                          size_t *out_len) {
+  if (alg->len == sizeof sp_pbes1_3des_oid && memcmp(alg->p, sp_pbes1_3des_oid, alg->len) == 0)
+    return sp_decrypt_pbes1(&sp_pbes1_3des, params, ct, ct_len, pass, pass_len, terminate, out,
+                            out_len);
+  if (alg->len == sizeof sp_pbes1_2des_oid && memcmp(alg->p, sp_pbes1_2des_oid, alg->len) == 0)
+    return sp_decrypt_pbes1(&sp_pbes1_2des, params, ct, ct_len, pass, pass_len, terminate, out,
+                            out_len);
+  if (alg->len != MBEDTLS_OID_SIZE(MBEDTLS_OID_PKCS5_PBES2) ||
+      memcmp(alg->p, MBEDTLS_OID_PKCS5_PBES2, alg->len) != 0) {
     /* A well-formed EncryptedPrivateKeyInfo naming an algorithm this build
      * does not decrypt: Node answers the EVP unsupported error, not the
      * decoder one. */
     return -2;
   }
-  if (params.tag != (MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) return 0;
-  unsigned char *q = params.p;
-  const unsigned char *params_end = params.p + params.len;
+  if (params->tag != (MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) return 0;
+  unsigned char *q = params->p;
+  const unsigned char *params_end = params->p + params->len;
   mbedtls_asn1_buf kdf, kdf_params, scheme, scheme_params;
   if (mbedtls_asn1_get_alg(&q, params_end, &kdf, &kdf_params) != 0 ||
       kdf.len != MBEDTLS_OID_SIZE(MBEDTLS_OID_PKCS5_PBKDF2) || memcmp(kdf.p, MBEDTLS_OID_PKCS5_PBKDF2, kdf.len) != 0 ||
@@ -1670,6 +2629,7 @@ static int sp_decrypt_pkcs8(const unsigned char *der, size_t len, const unsigned
   const unsigned char *salt = k;
   k += salt_len;
   if (mbedtls_asn1_get_int(&k, k_end, &iterations) != 0 || iterations < 1) return 0;
+  if (iterations > SP_P12_MAX_ITERATIONS) return -3;
   if (k < k_end && *k == MBEDTLS_ASN1_INTEGER && (mbedtls_asn1_get_int(&k, k_end, &key_len) != 0 ||
                                                   key_len != (int)ci->key_len))
     return 0;
@@ -1686,6 +2646,23 @@ static int sp_decrypt_pkcs8(const unsigned char *der, size_t len, const unsigned
   *out = sp_key_cipher_run(ci, false, key, scheme_params.p, ct, ct_len, out_len);
   mbedtls_platform_zeroize(key, sizeof key);
   return *out ? 1 : -1;
+}
+
+/* The PKCS#8 inside an encrypted EncryptedPrivateKeyInfo `der` (+1
+ * malloc'd, *out_len): the codes of sp_decrypt_alg, with 0 also for a
+ * wrapper that is not an EncryptedPrivateKeyInfo. */
+static int sp_decrypt_pkcs8(const unsigned char *der, size_t len, const unsigned char *pass,
+                            size_t pass_len, bool terminate, unsigned char **out,
+                            size_t *out_len) {
+  unsigned char *p = (unsigned char *)der;
+  const unsigned char *end = der + len;
+  size_t n;
+  mbedtls_asn1_buf alg, params;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0) return 0;
+  end = p + n;
+  if (mbedtls_asn1_get_alg(&p, end, &alg, &params) != 0) return 0;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_OCTET_STRING) != 0) return 0;
+  return sp_decrypt_alg(&alg, &params, p, n, pass, pass_len, terminate, out, out_len);
 }
 
 
@@ -1765,6 +2742,58 @@ static ScrDyn *sp_jwk_int(const mbedtls_mpi *x, size_t len) {
 
 static void sp_set(ScrDyn *obj, const char *key, ScrDyn *value) {
   scr_dyn_obj_set(obj, key, strlen(key), value);
+}
+
+/* A copy of one options value: strings and byte buffers are copied, since
+ * a caller can change them in place afterwards; every other value is
+ * shared on its own reference. */
+static ScrDyn *sp_copy_option(const ScrDyn *v) {
+  if (v->kind == SCR_DYN_STR) return sp_dyn_str(scr_str_new(v->v.str->data, v->v.str->len));
+  if (v->kind == SCR_DYN_BYTES || scr_buffer_storage_is(v)) {
+    ScrBytes *view = scr_bytes_buffer_source((ScrDyn *)v);
+    if (view) {
+      ScrDyn *copy = sp_dyn_buffer(view->data, (size_t)scr_bytes_byte_len(view));
+      scr_bytes_release(view);
+      return copy;
+    }
+  }
+  return scr_dyn_retain((ScrDyn *)v);
+}
+
+/* The options a deferred key generation exports with: the two encoding
+ * objects are copied when the call is made, and hold copies of the fields
+ * the export reads, so a later change to the caller's object (a passphrase
+ * another request writes, say) cannot reach the key. Node reads the
+ * encodings when generateKeyPair is called. */
+static ScrDyn *sp_snapshot_keygen_options(const ScrDyn *options) {
+  ScrDyn *copy = scr_dyn_new_obj();
+  static const char *const keys[] = {"publicKeyEncoding", "privateKeyEncoding"};
+  static const char *const fields[] = {"type", "format", "cipher", "passphrase"};
+  for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+    const ScrDyn *enc = sp_opt(options, keys[i]);
+    if (enc->kind == SCR_DYN_UNDEF) continue;
+    /* A statically typed reference carries its fields elsewhere: read the
+     * materialized object, the same one the export would see. */
+    ScrDyn *plain = sp_plain(enc);
+    if (!plain) {
+      scr_dyn_release(copy);
+      return NULL;
+    }
+    /* null asks for the KeyObject itself, as an absent option does;
+     * anything that is not a plain object is kept as it stands. */
+    if (plain->kind == SCR_DYN_NULL || plain->kind == SCR_DYN_ARR || !scr_dyn_is_object(plain)) {
+      sp_set(copy, keys[i], plain);
+      continue;
+    }
+    ScrDyn *snapshot = scr_dyn_new_obj();
+    for (size_t f = 0; f < sizeof fields / sizeof fields[0]; f++) {
+      const ScrDyn *value = sp_opt(plain, fields[f]);
+      if (value->kind != SCR_DYN_UNDEF) sp_set(snapshot, fields[f], sp_copy_option(value));
+    }
+    scr_dyn_release(plain);
+    sp_set(copy, keys[i], snapshot);
+  }
+  return copy;
 }
 
 /* base64url without padding of raw bytes. */
@@ -2084,6 +3113,76 @@ static SpKey *sp_key_from_jwk_plain(const ScrDyn *jwk, bool want_private) {
 
 /* The private key of a public SpKey derived from `k`. */
 static SpKey *sp_public_of(SpKey *k) {
+  if (sp_is_dsa(k)) {
+    SpKey *pub = sp_key_alloc(false);
+    pub->dsa = true;
+    pub->dsa_p = malloc(k->dsa_p_len);
+    pub->dsa_q = malloc(k->dsa_q_len);
+    pub->dsa_g = malloc(k->dsa_g_len);
+    if (!pub->dsa_p || !pub->dsa_q || !pub->dsa_g) scr_trap("scriptc: out of memory\n");
+    memcpy(pub->dsa_p, k->dsa_p, k->dsa_p_len);
+    memcpy(pub->dsa_q, k->dsa_q, k->dsa_q_len);
+    memcpy(pub->dsa_g, k->dsa_g, k->dsa_g_len);
+    pub->dsa_p_len = k->dsa_p_len;
+    pub->dsa_q_len = k->dsa_q_len;
+    pub->dsa_g_len = k->dsa_g_len;
+    if (k->private_key && k->dsa_x) {
+      mbedtls_mpi P, G, X, Y;
+      mbedtls_mpi_init(&P);
+      mbedtls_mpi_init(&G);
+      mbedtls_mpi_init(&X);
+      mbedtls_mpi_init(&Y);
+      bool ok = mbedtls_mpi_read_binary(&P, k->dsa_p, k->dsa_p_len) == 0 &&
+                mbedtls_mpi_read_binary(&G, k->dsa_g, k->dsa_g_len) == 0 &&
+                mbedtls_mpi_read_binary(&X, k->dsa_x, k->dsa_x_len) == 0 &&
+                mbedtls_mpi_exp_mod(&Y, &G, &X, &P, NULL) == 0;
+      if (ok) pub->dsa_y = sp_mpi_bytes(&Y, &pub->dsa_y_len);
+      if (X.MBEDTLS_PRIVATE(p))
+        mbedtls_platform_zeroize(X.MBEDTLS_PRIVATE(p), X.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+      mbedtls_mpi_free(&P);
+      mbedtls_mpi_free(&G);
+      mbedtls_mpi_free(&X);
+      mbedtls_mpi_free(&Y);
+      if (!pub->dsa_y) {
+        sp_key_release(pub);
+        return NULL;
+      }
+    } else {
+      pub->dsa_y = malloc(k->dsa_y_len);
+      if (!pub->dsa_y) scr_trap("scriptc: out of memory\n");
+      memcpy(pub->dsa_y, k->dsa_y, k->dsa_y_len);
+      pub->dsa_y_len = k->dsa_y_len;
+    }
+    return pub;
+  }
+  if (sp_is_dh(k)) {
+    SpKey *pub = sp_key_alloc(false);
+    pub->dh = true;
+    pub->dh_p = malloc(k->dh_p_len);
+    pub->dh_g = malloc(k->dh_g_len);
+    if (!pub->dh_p || !pub->dh_g) scr_trap("scriptc: out of memory\n");
+    memcpy(pub->dh_p, k->dh_p, k->dh_p_len);
+    memcpy(pub->dh_g, k->dh_g, k->dh_g_len);
+    if (k->private_key && k->dh_x) {
+      unsigned char *y = NULL;
+      size_t y_len = 0;
+      if (!sp_dh_public_from_private(k, &y, &y_len)) {
+        sp_key_release(pub);
+        return NULL;
+      }
+      pub->dh_y = y;
+      pub->dh_y_len = y_len;
+    } else {
+      pub->dh_y = malloc(k->dh_y_len);
+      if (!pub->dh_y) scr_trap("scriptc: out of memory\n");
+      memcpy(pub->dh_y, k->dh_y, k->dh_y_len);
+      pub->dh_y_len = k->dh_y_len;
+    }
+    pub->dh_p_len = k->dh_p_len;
+    pub->dh_g_len = k->dh_g_len;
+    pub->dh_priv_len = k->dh_priv_len;
+    return pub;
+  }
   if (sp_is_mlkem(k)) {
     SpKey *pub = sp_key_alloc(false);
     pub->mlkem = true;
@@ -2104,13 +3203,19 @@ static SpKey *sp_public_of(SpKey *k) {
     return pub;
   }
   unsigned char der[SP_DER_MAX];
+  /* mbedTLS reads named curves only: the public half is parsed from the
+   * named encoding even when the key's own encodings are explicit. */
+  bool ec_explicit = k->ec_explicit;
+  k->ec_explicit = false;
   int n = k->rsa_pss ? mbedtls_pk_write_pubkey_der(&k->pk, der, sizeof der) : sp_write_spki_der(k, der, sizeof der);
+  k->ec_explicit = ec_explicit;
   SpKey *pub = sp_key_alloc(false);
   if (n < 0 || mbedtls_pk_parse_public_key(&pub->pk, der + sizeof der - n, (size_t)n) != 0) {
     sp_key_release(pub);
     return NULL;
   }
   sp_pss_copy(pub, k);
+  pub->ec_explicit = ec_explicit;
   return pub;
 }
 
@@ -2303,6 +3408,17 @@ static SpKey *sp_ed_from_der(const unsigned char *der, size_t len, bool private_
   *failed = false;
   SpKey *mlkem = sp_mlkem_from_der(der, len, private_key);
   if (mlkem) return mlkem;
+  SpKey *dh = sp_dh_from_der(der, len, private_key);
+  if (dh) return dh;
+  if (!private_key) {
+    /* createPublicKey also reads a private key's encodings. */
+    SpKey *priv = sp_dh_from_der(der, len, true);
+    if (priv) {
+      SpKey *pub = sp_public_of(priv);
+      sp_key_release(priv);
+      return pub;
+    }
+  }
   /* X25519 keys, which need no other unit. */
   if (len == 48 && memcmp(der, sp_x_pkcs8_prefix, 16) == 0) {
     SpKey *k = sp_key_alloc(private_key);
@@ -2516,6 +3632,176 @@ static bool sp_is_encrypted_pkcs8(const unsigned char *der, size_t len) {
   return password && mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_OCTET_STRING) == 0 && p + n == end;
 }
 
+/* ── explicit EC parameters, read back ─────────────────────────────────
+ * A key whose ECParameters are the curve's explicit encoding
+ * (paramEncoding "explicit") rather than the curve OID. mbedTLS reads
+ * named curves only, so the parameter set is matched against the table of
+ * OpenSSL's encodings and the point or scalar is imported onto the named
+ * curve, with the explicit form remembered for the key's own encodings. */
+
+/* The curve whose explicit ECParameters DER is the element at elem. */
+static const SpCurve *sp_ec_curve_of_explicit(const unsigned char *elem, size_t elem_len) {
+  for (size_t i = 0; i < sizeof sp_curves / sizeof sp_curves[0]; i++)
+    if (sp_curves[i].explicit_params_len == elem_len &&
+        memcmp(sp_curves[i].explicit_params, elem, elem_len) == 0)
+      return &sp_curves[i];
+  return NULL;
+}
+
+/* The explicit ECParameters SEQUENCE at *p, matched against the curve
+ * table and skipped; NULL for anything else (a named curve, an explicit
+ * set this build has no named form for, a malformed element). */
+static const SpCurve *sp_ec_read_explicit_params(unsigned char **p, const unsigned char *end) {
+  const unsigned char *start = *p;
+  size_t len;
+  if (mbedtls_asn1_get_tag(p, end, &len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+    return NULL;
+  const unsigned char *content = *p;
+  if ((size_t)(end - content) < len) return NULL;
+  *p = content + len;
+  return sp_ec_curve_of_explicit(start, (size_t)(content - start) + len);
+}
+
+/* An EC key over `curve` from a public point, or a private scalar with the
+ * public point when the encoding carries one. NULL with nothing pending;
+ * the callers fall through to mbedTLS. */
+static SpKey *sp_ec_explicit_key(const SpCurve *curve, bool private_key, const unsigned char *point,
+                                 size_t point_len, const unsigned char *scalar,
+                                 size_t scalar_len) {
+  SpKey *k = sp_key_alloc(private_key);
+  bool ok = mbedtls_pk_setup(&k->pk, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) == 0;
+  if (ok) {
+    mbedtls_ecp_keypair *kp = mbedtls_pk_ec(k->pk);
+    mbedtls_ecp_group *grp = &kp->MBEDTLS_PRIVATE(grp);
+    ok = mbedtls_ecp_group_load(grp, curve->id) == 0;
+    if (ok && private_key) {
+      ok = scalar_len == (grp->nbits + 7) / 8 &&
+           mbedtls_mpi_read_binary(&kp->MBEDTLS_PRIVATE(d), scalar, scalar_len) == 0 &&
+           mbedtls_ecp_check_privkey(grp, &kp->MBEDTLS_PRIVATE(d)) == 0;
+      if (ok && point) {
+        ok = mbedtls_ecp_point_read_binary(grp, &kp->MBEDTLS_PRIVATE(Q), point, point_len) == 0 &&
+             mbedtls_ecp_check_pubkey(grp, &kp->MBEDTLS_PRIVATE(Q)) == 0;
+      } else if (ok) {
+        ok = mbedtls_ecp_mul(grp, &kp->MBEDTLS_PRIVATE(Q), &kp->MBEDTLS_PRIVATE(d), &grp->G,
+                             sp_random, NULL) == 0;
+      }
+    } else if (ok) {
+      ok = mbedtls_ecp_point_read_binary(grp, &kp->MBEDTLS_PRIVATE(Q), point, point_len) == 0 &&
+           mbedtls_ecp_check_pubkey(grp, &kp->MBEDTLS_PRIVATE(Q)) == 0;
+    }
+  }
+  if (!ok) {
+    sp_key_release(k);
+    return NULL;
+  }
+  k->ec_explicit = true;
+  return k;
+}
+
+/* An id-ecPublicKey AlgorithmIdentifier at *p whose parameters must be an
+ * explicit set: the matched curve, with *p advanced past the whole
+ * AlgorithmIdentifier content. NULL for any other algorithm. */
+static const SpCurve *sp_ec_alg_explicit(unsigned char **p, const unsigned char *end) {
+  static const unsigned char ec_oid[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
+  size_t oid_len;
+  if (mbedtls_asn1_get_tag(p, end, &oid_len, MBEDTLS_ASN1_OID) != 0 || oid_len != sizeof ec_oid ||
+      memcmp(*p, ec_oid, oid_len) != 0)
+    return NULL;
+  *p += oid_len;
+  const SpCurve *curve = sp_ec_read_explicit_params(p, end);
+  if (!curve || *p != end) return NULL;
+  return curve;
+}
+
+/* An ECPrivateKey body (version 1, the scalar, the optional [0] explicit
+ * parameters and [1] public point) at [p, end). `outer` is the curve the
+ * enclosing AlgorithmIdentifier named, NULL for a SEC1 key. */
+static SpKey *sp_ec_private_explicit(unsigned char *p, const unsigned char *end, const SpCurve *outer) {
+  int version;
+  if (mbedtls_asn1_get_int(&p, end, &version) != 0 || version != 1) return NULL;
+  const unsigned char *scalar;
+  size_t scalar_len;
+  if (mbedtls_asn1_get_tag(&p, end, &scalar_len, MBEDTLS_ASN1_OCTET_STRING) != 0) return NULL;
+  scalar = p;
+  p += scalar_len;
+  const unsigned char *point = NULL;
+  size_t point_len = 0;
+  const SpCurve *curve = outer;
+  while (p < end) {
+    /* [0] and [1] are both constructed context-specific tags; the tag byte
+     * selects which field follows. */
+    if (p >= end) return NULL;
+    unsigned char field_tag = *p++;
+    if ((field_tag & 0xc0) != MBEDTLS_ASN1_CONTEXT_SPECIFIC || !(field_tag & 0x20)) return NULL;
+    size_t field_len;
+    if (mbedtls_asn1_get_len(&p, end, &field_len) != 0 || (size_t)(end - p) < field_len) return NULL;
+    const unsigned char *field_end = p + field_len;
+    if ((field_tag & 0x1f) == 0) {
+      /* Inside PKCS#8 the outer parameters name the curve; a SEC1 key has
+       * them here. A second set must match the first. */
+      const SpCurve *inner = sp_ec_read_explicit_params(&p, field_end);
+      if (!inner || p != field_end || (curve && curve != inner)) return NULL;
+      curve = inner;
+    } else if ((field_tag & 0x1f) == 1) {
+      mbedtls_asn1_bitstring bits;
+      unsigned char *q = p;
+      if (mbedtls_asn1_get_bitstring(&q, field_end, &bits) != 0 || q != field_end) return NULL;
+      point = bits.p;
+      point_len = bits.len;
+    } else {
+      return NULL;
+    }
+    p = field_end;
+  }
+  if (!curve) return NULL;
+  return sp_ec_explicit_key(curve, true, point, point_len, scalar, scalar_len);
+}
+
+/* A SubjectPublicKeyInfo, a PKCS#8 private key or a SEC1 ECPrivateKey whose
+ * ECParameters are explicit: the key over the matched named curve, with the
+ * explicit form remembered. NULL for any other encoding, which the callers
+ * leave to mbedTLS and report with Node's decoder error. */
+static SpKey *sp_ec_explicit_from_der(const uint8_t *der, size_t len, bool private_key) {
+  unsigned char *p = (unsigned char *)der;
+  const unsigned char *end = der + len;
+  size_t seq_len;
+  if (mbedtls_asn1_get_tag(&p, end, &seq_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0 ||
+      (size_t)(end - p) != seq_len)
+    return NULL;
+  if (!private_key) {
+    size_t alg_len;
+    if (mbedtls_asn1_get_tag(&p, end, &alg_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+      return NULL;
+    const SpCurve *curve = sp_ec_alg_explicit(&p, p + alg_len);
+    if (!curve) return NULL;
+    mbedtls_asn1_bitstring bits;
+    if (mbedtls_asn1_get_bitstring(&p, end, &bits) != 0 || p != end) return NULL;
+    return sp_ec_explicit_key(curve, false, bits.p, bits.len, NULL, 0);
+  }
+  unsigned char *body = p;
+  int version;
+  if (mbedtls_asn1_get_int(&p, end, &version) != 0) return NULL;
+  /* A SEC1 key is the ECPrivateKey itself: its reader takes the version. */
+  if (version == 1) return sp_ec_private_explicit(body, end, NULL);
+  if (version != 0) return NULL;
+  size_t alg_len;
+  if (mbedtls_asn1_get_tag(&p, end, &alg_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+    return NULL;
+  const SpCurve *curve = sp_ec_alg_explicit(&p, p + alg_len);
+  if (!curve) return NULL;
+  size_t oct_len;
+  if (mbedtls_asn1_get_tag(&p, end, &oct_len, MBEDTLS_ASN1_OCTET_STRING) != 0 ||
+      (size_t)(end - p) != oct_len)
+    return NULL;
+  /* The OCTET STRING holds the DER-encoded ECPrivateKey. */
+  const unsigned char *oct_end = p + oct_len;
+  size_t inner_len;
+  if (mbedtls_asn1_get_tag(&p, oct_end, &inner_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0 ||
+      (size_t)(oct_end - p) != inner_len)
+    return NULL;
+  return sp_ec_private_explicit(p, oct_end, curve);
+}
+
 static SpKey *sp_parse_with(const unsigned char *data, size_t len, bool private_key, const ScrBytes *pass);
 
 static SpKey *sp_parse(const unsigned char *data, size_t len, bool private_key) {
@@ -2613,6 +3899,115 @@ static void sp_unsupported_key_input(const unsigned char *data, size_t len) {
   sp_throw_key_decrypt(unsupported, "DECODER routines", "unsupported", "ERR_OSSL_UNSUPPORTED", stack, n);
 }
 
+/* Whether `der` is a DSA SubjectPublicKeyInfo, whatever its key material:
+ * the shape Node's decoder recognizes before it rejects the value, which
+ * answers "Failed to read asymmetric key" rather than the decoder stack a
+ * private key's failure reports. */
+static bool sp_dsa_spki_shape(const unsigned char *der, size_t len) {
+  const unsigned char *end = der + len;
+  unsigned char *p = (unsigned char *)der;
+  size_t seq, alg, oid_len;
+  if (mbedtls_asn1_get_tag(&p, end, &seq, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0 ||
+      p + seq != end)
+    return false;
+  if (mbedtls_asn1_get_tag(&p, end, &alg, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+    return false;
+  const unsigned char *alg_end = p + alg;
+  if (mbedtls_asn1_get_tag(&p, alg_end, &oid_len, MBEDTLS_ASN1_OID) != 0) return false;
+  return oid_len == sizeof sp_dsa_oid && memcmp(p, sp_dsa_oid, oid_len) == 0;
+}
+
+/* Whether `der` is a DH SubjectPublicKeyInfo, whatever its key material:
+ * the shape Node's decoder recognizes before it rejects the value. */
+static bool sp_dh_spki_shape(const unsigned char *der, size_t len) {
+  const unsigned char *end = der + len;
+  unsigned char *p = (unsigned char *)der;
+  size_t seq, alg, oid_len;
+  const unsigned char *alg_end;
+  if (mbedtls_asn1_get_tag(&p, end, &seq, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0 ||
+      p + seq != end)
+    return false;
+  if (mbedtls_asn1_get_tag(&p, end, &alg, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+    return false;
+  alg_end = p + alg;
+  if (mbedtls_asn1_get_tag(&p, alg_end, &oid_len, MBEDTLS_ASN1_OID) != 0) return false;
+  return oid_len == sizeof sp_dh_oid && memcmp(p, sp_dh_oid, oid_len) == 0;
+}
+
+/* The DER payload of a traditional encrypted PEM (the base64 body after
+ * its Proc-Type/DEK-Info headers and their blank line), +1 malloc'd. */
+static unsigned char *sp_pem_encrypted_der(const unsigned char *data, size_t len, size_t *out_len) {
+  const char *text = (const char *)data;
+  const char *begin = NULL;
+  for (size_t i = 0; i + 11 <= len && !begin; i++)
+    if (memcmp(text + i, "-----BEGIN ", 11) == 0) begin = text + i;
+  if (!begin) return NULL;
+  const char *end = text + len, *line = memchr(begin, '\n', (size_t)(end - begin));
+  if (!line) return NULL;
+  line++;
+  for (;;) {
+    const char *eol = memchr(line, '\n', (size_t)(end - line));
+    size_t n = (size_t)((eol ? eol : end) - line);
+    if (n && line[n - 1] == '\r') n--;
+    if (n == 0) {
+      line = eol ? eol + 1 : end;
+      break;
+    }
+    if (!eol) return NULL;
+    line = eol + 1;
+  }
+  size_t room = (size_t)(end - line) + 1;
+  unsigned char *b64 = malloc(room), *raw = malloc(room);
+  if (!b64 || !raw) scr_trap("scriptc: out of memory\n");
+  size_t m = 0;
+  for (const char *p = line; p < end && *p != '-'; p++)
+    if (*p != '\n' && *p != '\r' && *p != ' ' && *p != '\t') b64[m++] = (unsigned char)*p;
+  size_t raw_len = 0;
+  bool ok = mbedtls_base64_decode(raw, room, &raw_len, b64, m) == 0;
+  free(b64);
+  if (!ok) {
+    free(raw);
+    return NULL;
+  }
+  *out_len = raw_len;
+  return raw;
+}
+
+/* A traditional encrypted PEM key mbedTLS decrypted but could not parse,
+ * which is how an explicit-parameter EC key arrives: decrypt it here and
+ * run the whole parse again, so the explicit reader sees the DER. NULL
+ * with the error pending (a passphrase that does not decrypt) or with
+ * nothing pending (the plaintext is not a key this unit reads). */
+static SpKey *sp_parse_encrypted_pem(const unsigned char *data, size_t len, const ScrBytes *pass,
+                                     bool private_key) {
+  char name[64];
+  unsigned char iv[16];
+  size_t iv_len = 0;
+  if (!sp_pem_dek_info(data, len, name, sizeof name, iv, &iv_len)) return NULL;
+  ScrStr *cipher_name = scr_str_new(name, strlen(name));
+  const SpKeyCipher *ci = NULL;
+  bool known = sp_key_cipher(cipher_name, &ci);
+  scr_str_release(cipher_name);
+  if (!known || ci == NULL || ci->type == MBEDTLS_CIPHER_NONE || ci->ecb || iv_len != ci->iv_len) return NULL;
+  size_t ct_len = 0;
+  unsigned char *ct = sp_pem_encrypted_der(data, len, &ct_len);
+  if (!ct) return NULL;
+  unsigned char key[32];
+  sp_bytes_to_key(pass->data, (size_t)scr_bytes_byte_len(pass), iv, key, ci->key_len);
+  size_t plain_len = 0;
+  unsigned char *plain = sp_key_cipher_run(ci, false, key, iv, ct, ct_len, &plain_len);
+  mbedtls_platform_zeroize(key, sizeof key);
+  free(ct);
+  if (!plain) {
+    sp_throw_bad_decrypt(2);
+    return NULL;
+  }
+  SpKey *k = sp_parse_with(plain, plain_len, private_key, NULL);
+  mbedtls_platform_zeroize(plain, plain_len);
+  free(plain);
+  return k;
+}
+
 /* sp_parse with a passphrase for an encrypted private key (NULL: none). */
 static SpKey *sp_parse_with(const unsigned char *data, size_t len, bool private_key, const ScrBytes *pass) {
   {
@@ -2629,8 +4024,9 @@ static SpKey *sp_parse_with(const unsigned char *data, size_t len, bool private_
         if (from_pem) sp_throw_passphrase_missing(true);
         else sp_throw(SCR_ERR_TYPE, "ERR_MISSING_PASSPHRASE", "Passphrase required for encrypted key");
       } else {
-        r = sp_decrypt_pkcs8(der, der_len, pass->data, (size_t)scr_bytes_byte_len(pass), &plain, &plain_len);
-        if (r == -2) sp_evp_unsupported();
+        r = sp_decrypt_pkcs8(der, der_len, pass->data, (size_t)scr_bytes_byte_len(pass), true,
+                             &plain, &plain_len);
+        if (r == -2 || r == -3) sp_evp_unsupported();
         else if (r < 0) sp_throw_bad_decrypt(from_pem ? 0 : 1);
       }
       if (r > 0) {
@@ -2655,19 +4051,47 @@ static SpKey *sp_parse_with(const unsigned char *data, size_t len, bool private_
     size_t der_len;
     if (sp_der_of(data, len, &decoded, &der, &der_len)) {
       bool failed;
+      bool bad_dsa = false;
       SpKey *ed = sp_ed_from_der(der, der_len, private_key, &failed);
       if (!ed && !failed) ed = sp_pss_from_der(der, der_len, private_key, &failed);
+      if (!ed && !failed) ed = sp_ec_explicit_from_der(der, der_len, private_key);
+      if (!ed && !failed) ed = sp_dsa_from_der(der, der_len, private_key, &bad_dsa);
+      /* createPublicKey also reads a private key's encodings. */
+      if (!ed && !failed && !private_key) {
+        SpKey *priv = sp_ec_explicit_from_der(der, der_len, true);
+        if (!priv) priv = sp_dsa_from_der(der, der_len, true, &bad_dsa);
+        if (priv) {
+          ed = sp_public_of(priv);
+          sp_key_release(priv);
+        }
+      }
       /* A recognized ML-KEM SPKI whose key material the parse rejected (a
        * coefficient outside the field, say) answers Node's errors for the
        * input form. */
       bool mlkem_unreadable = !ed && !failed && !private_key && sp_mlkem_spki_shape(der, der_len);
+      bool dh_unreadable = !ed && !failed && !private_key && sp_dh_spki_shape(der, der_len);
+      bool dsa_unreadable = !ed && !failed && !private_key && sp_dsa_spki_shape(der, der_len);
       bool from_pem = decoded != NULL;
+      /* Malformed DER private key material answers OpenSSL's ASN.1 errors
+       * before a decoder that is more lenient than OpenSSL reads it. */
+      if (!ed && !failed && private_key && !from_pem && pass == NULL) {
+        bool asn1 = sp_pkcs8_asn1_error(der, der_len);
+        if (asn1 && decoded) {
+          mbedtls_platform_zeroize(decoded, der_len);
+          free(decoded);
+        }
+        if (asn1) return NULL;
+      }
       if (decoded) {
         mbedtls_platform_zeroize(decoded, der_len);
         free(decoded);
       }
       if (ed || failed) return ed;
-      if (mlkem_unreadable) {
+      if (bad_dsa) {
+        sp_dsa_ffc_error();
+        return NULL;
+      }
+      if (mlkem_unreadable || dh_unreadable || dsa_unreadable) {
         if (from_pem) sp_evp_decode_error();
         else sp_unreadable_key();
         return NULL;
@@ -2728,7 +4152,20 @@ static SpKey *sp_parse_with(const unsigned char *data, size_t len, bool private_
     /* An encrypted traditional PEM key mbedTLS read. */
     if (private_rc == MBEDTLS_ERR_PK_PASSWORD_REQUIRED) sp_throw_passphrase_missing(false);
     else if (private_rc == MBEDTLS_ERR_PK_PASSWORD_MISMATCH) sp_throw_bad_decrypt(2);
-    else sp_unsupported_key_input(data, len);
+    else {
+      /* An encrypted traditional PEM key whose plaintext only this unit's
+       * explicit-parameter reader can read: mbedTLS decrypted it and its
+       * own parser (named curves only) failed. */
+      if (pem && pass) {
+        SpKey *again = sp_parse_encrypted_pem(data, len, pass, private_key);
+        if (again) return again;
+        if (scr_exc_pending()) return NULL;
+      }
+      /* Malformed DER private key material answers OpenSSL's ASN.1 errors;
+       * PEM, passphrase and public inputs keep their own errors. */
+      if (!pem && private_key && pass == NULL && sp_pkcs8_asn1_error(data, len)) return NULL;
+      sp_unsupported_key_input(data, len);
+    }
     return NULL;
   }
   if (!sp_key_supported(k)) {
@@ -2971,6 +4408,16 @@ static void sp_invalid_key_data(void) { sp_throw(SCR_ERR_TYPE, "ERR_INVALID_ARG_
  * every encoding of an RSA key, throw ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS.
  * NULL with the error pending. */
 static ScrDyn *sp_export_raw(SpKey *k, bool private_part, bool seed, bool compressed) {
+  /* No raw encoding exists for a DSA key: Node answers the incompatible
+   * key encoding error. */
+  if (sp_is_dsa(k)) {
+    sp_incompatible_key_type();
+    return NULL;
+  }
+  if (sp_is_dh(k)) {
+    sp_incompatible_key_type();
+    return NULL;
+  }
   /* ML-KEM keys hold no mbedTLS key context: their raw forms are the
    * encoded public key and the seed (raw-private has no encoding). */
   if (sp_is_mlkem(k)) {
@@ -3229,7 +4676,7 @@ static ScrDyn *sp_export_plain(SpKey *k, const ScrDyn *options) {
     return NULL;
   }
   if (sp_is_str(format, "jwk")) {
-    if (k->rsa_pss) {
+    if (k->rsa_pss || sp_is_dh(k) || sp_is_dsa(k)) {
       sp_throw(SCR_ERR_ERROR, "ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE", "Unsupported JWK Key Type.");
       return NULL;
     }
@@ -3334,7 +4781,12 @@ static ScrDyn *sp_export_plain(SpKey *k, const ScrDyn *options) {
 
 static ScrDyn *sp_key_details(SpKey *k) {
   ScrDyn *details = scr_dyn_new_obj();
-  if (sp_is_okp(k) || sp_is_mlkem(k)) return details;
+  if (sp_is_dsa(k)) {
+    sp_set(details, "modulusLength", scr_dyn_new_num((double)(k->dsa_p_len * 8)));
+    sp_set(details, "divisorLength", scr_dyn_new_num((double)(k->dsa_q_len * 8)));
+    return details;
+  }
+  if (sp_is_okp(k) || sp_is_mlkem(k) || sp_is_dh(k)) return details;
   if (sp_is_rsa(k)) {
     mbedtls_rsa_context *rsa = mbedtls_pk_rsa(k->pk);
     mbedtls_mpi e;
@@ -3366,9 +4818,17 @@ static ScrDyn *sp_key_details(SpKey *k) {
 /* The DER that identifies a key for equals(): its private encoding for a
  * private key, its SubjectPublicKeyInfo otherwise. */
 static int sp_identity_der(SpKey *k, unsigned char *buf, size_t size) {
-  if (sp_is_okp(k) || sp_is_mlkem(k))
+  if (sp_is_okp(k) || sp_is_mlkem(k) || sp_is_dh(k) || sp_is_dsa(k))
     return k->private_key ? sp_write_pkcs8_der(k, buf, size) : sp_write_spki_der(k, buf, size);
-  return k->private_key ? sp_write_private_der(k, buf, size) : sp_write_spki_der(k, buf, size);
+  /* equals() compares the key, not its parameter encoding: an explicit and
+   * a named key of the same curve and point are equal, as Node's
+   * EVP_PKEY_eq compares them, so the named encoding is the canonical one
+   * here. */
+  bool explicit_params = sp_is_ec(k) && k->ec_explicit;
+  if (explicit_params) k->ec_explicit = false;
+  int n = k->private_key ? sp_write_private_der(k, buf, size) : sp_write_spki_der(k, buf, size);
+  if (explicit_params) k->ec_explicit = true;
+  return n;
 }
 
 static ScrDyn *sp_key_invoke(void *h, ScrDyn *self, const char *method, ScrDyn *const *args,
@@ -3415,13 +4875,15 @@ static ScrDyn *sp_key_get(void *h, const char *name, size_t len) {
   if (len == 4 && memcmp(name, "type", 4) == 0)
     return k->private_key ? sp_dyn_str(scr_str_new("private", 7)) : sp_dyn_str(scr_str_new("public", 6));
   if (len == 17 && memcmp(name, "asymmetricKeyType", 17) == 0)
-    return sp_is_mlkem(k) ? sp_dyn_str(scr_str_new(sp_mlkem_name(k->mlkem_level),
-                                                   strlen(sp_mlkem_name(k->mlkem_level))))
+    return sp_is_dh(k)      ? sp_dyn_str(scr_str_new("dh", 2))
+           : sp_is_mlkem(k) ? sp_dyn_str(scr_str_new(sp_mlkem_name(k->mlkem_level),
+                                                     strlen(sp_mlkem_name(k->mlkem_level))))
            : sp_is_ed(k)    ? sp_dyn_str(scr_str_new("ed25519", 7))
            : sp_is_x448(k) ? sp_dyn_str(scr_str_new("x448", 4))
            : sp_is_x(k)   ? sp_dyn_str(scr_str_new("x25519", 6))
            : k->rsa_pss   ? sp_dyn_str(scr_str_new("rsa-pss", 7))
            : sp_is_rsa(k) ? sp_dyn_str(scr_str_new("rsa", 3))
+           : sp_is_dsa(k) ? sp_dyn_str(scr_str_new("dsa", 3))
                           : sp_dyn_str(scr_str_new("ec", 2));
   if (len == 20 && memcmp(name, "asymmetricKeyDetails", 20) == 0) return sp_key_details(k);
   return NULL;
@@ -3520,6 +4982,26 @@ static bool sp_check_uint32(const ScrDyn *v, const char *name, double *out) {
     scr_pki_throw_fmt(SCR_ERR_RANGE, "ERR_OUT_OF_RANGE",
                       "The value of \"%s\" is out of range. It must be %s. Received %.*s", name,
                       integer ? ">= 0 && <= 4294967295" : "an integer", (int)received->len, received->data);
+    scr_str_release(received);
+    return false;
+  }
+  *out = x + 0.0;
+  return true;
+}
+
+/* Node's int32 range check (divisorLength): an integer in [0, 2147483647]. */
+static bool sp_check_int32(const ScrDyn *v, const char *name, double *out) {
+  if (v->kind != SCR_DYN_NUM) {
+    scr_dyn_prop_type_fail(name, "of type number", v);
+    return false;
+  }
+  double x = v->v.num;
+  bool integer = isfinite(x) && trunc(x) == x;
+  if (!integer || x < 0 || x > 2147483647.0) {
+    ScrStr *received = sp_received(v, true);
+    scr_pki_throw_fmt(SCR_ERR_RANGE, "ERR_OUT_OF_RANGE",
+                      "The value of \"%s\" is out of range. It must be %s. Received %.*s", name,
+                      integer ? ">= 0 && <= 2147483647" : "an integer", (int)received->len, received->data);
     scr_str_release(received);
     return false;
   }
@@ -3640,7 +5122,9 @@ typedef struct {
     SP_GEN_ED25519,
     SP_GEN_X25519,
     SP_GEN_X448,
-    SP_GEN_MLKEM
+    SP_GEN_MLKEM,
+    SP_GEN_DH,
+    SP_GEN_DSA
   } kind;
   int mlkem_level;
   double bits, exponent; /* RSA */
@@ -3649,6 +5133,16 @@ typedef struct {
   mbedtls_md_type_t md, mgf1;
   int salt;
   const SpCurve *curve;  /* EC */
+  bool ec_explicit;      /* EC: paramEncoding "explicit" */
+  /* DH: a named group, explicit prime material (borrowed from the options
+   * for the duration of the synchronous job; the asynchronous form copies
+   * it), or a generated prime of primeLength bits; the generator defaults
+   * to 2. */
+  const SpDhGroup *dh_group;
+  const ScrDyn *dh_prime;
+  double dh_prime_len;
+  double dh_generator;
+  double dsa_divisor; /* DSA: divisorLength, 224 by default */
 } SpKeyGen;
 
 
@@ -3760,6 +5254,98 @@ static bool sp_pss_keygen_options(const ScrDyn *options, SpKeyGen *gen) {
   return true;
 }
 
+
+/* Node's OpenSSL-shaped Error for a DH parameter failure: the packed error
+ * in the message only, without a code or library/reason properties. */
+static void sp_dh_keygen_error(const char *packed, const char *reason) {
+  char message[96];
+  snprintf(message, sizeof message, "error:%s:Diffie-Hellman routines::%s", packed, reason);
+  sp_throw(SCR_ERR_ERROR, NULL, message);
+}
+
+/* Number options generator and primeLength, which Node reads with its
+ * 0..2147483647 integer check. */
+static bool sp_check_dh_int(const ScrDyn *v, const char *name, double *out) {
+  if (v->kind != SCR_DYN_NUM) {
+    scr_dyn_prop_type_fail(name, "of type number", v);
+    return false;
+  }
+  double x = v->v.num;
+  bool integer = isfinite(x) && trunc(x) == x;
+  if (!integer || x < 0 || x > 2147483647.0) {
+    ScrStr *received = sp_received(v, true);
+    scr_pki_throw_fmt(SCR_ERR_RANGE, "ERR_OUT_OF_RANGE",
+                      "The value of \"%s\" is out of range. It must be %s. Received %.*s", name,
+                      integer ? ">= 0 && <= 2147483647" : "an integer", (int)received->len,
+                      received->data);
+    scr_str_release(received);
+    return false;
+  }
+  *out = x + 0.0;
+  return true;
+}
+
+/* Node's ERR_INCOMPATIBLE_OPTION_PAIR for two DH options it takes alone. */
+static void sp_dh_option_pair(const char *first, const char *second) {
+  char message[96];
+  snprintf(message, sizeof message,
+           "Option \"%s\" cannot be used in combination with option \"%s\"", first, second);
+  scr_pki_throw_fmt(SCR_ERR_TYPE, "ERR_INCOMPATIBLE_OPTION_PAIR", "%s", message);
+}
+
+/* generateKeyPair('dh') options: exactly one of group, prime or
+ * primeLength; a generator may accompany prime or primeLength but not a
+ * group. False with Node's error pending. */
+static bool sp_dh_keygen_options(const ScrDyn *options, SpKeyGen *gen) {
+  const ScrDyn *group = sp_opt(options, "group");
+  const ScrDyn *prime = sp_opt(options, "prime");
+  const ScrDyn *prime_len = sp_opt(options, "primeLength");
+  const ScrDyn *generator = sp_opt(options, "generator");
+  bool has_group = group->kind != SCR_DYN_UNDEF && group->kind != SCR_DYN_NULL;
+  bool has_prime = prime->kind != SCR_DYN_UNDEF && prime->kind != SCR_DYN_NULL;
+  bool has_len = prime_len->kind != SCR_DYN_UNDEF && prime_len->kind != SCR_DYN_NULL;
+  bool has_generator = generator->kind != SCR_DYN_UNDEF && generator->kind != SCR_DYN_NULL;
+  if (!has_group && !has_prime && !has_len) {
+    scr_pki_throw_fmt(SCR_ERR_TYPE, "ERR_MISSING_OPTION", "%s",
+                      "At least one of the group, prime, or primeLength options is required");
+    return false;
+  }
+  if (has_group && (has_prime || has_len || has_generator)) {
+    sp_dh_option_pair("group", has_prime ? "prime" : has_len ? "primeLength" : "generator");
+    return false;
+  }
+  if (has_prime && has_len) {
+    sp_dh_option_pair("prime", "primeLength");
+    return false;
+  }
+  gen->dh_generator = 2;
+  if (has_group) {
+    if (group->kind != SCR_DYN_STR) {
+      scr_dyn_prop_type_fail("options.group", "of type string", group);
+      return false;
+    }
+    gen->dh_group = sp_dh_group(group->v.str);
+    if (!gen->dh_group) {
+      scr_pki_throw_fmt(SCR_ERR_ERROR, "ERR_CRYPTO_UNKNOWN_DH_GROUP", "%s", "Unknown DH group");
+      return false;
+    }
+    return true;
+  }
+  if (has_generator && !sp_check_dh_int(generator, "options.generator", &gen->dh_generator)) return false;
+  if (has_prime) {
+    if (!(prime->kind == SCR_DYN_BYTES || scr_buffer_storage_is(prime))) {
+      scr_dyn_prop_type_fail("options.prime", "an instance of Buffer, TypedArray, or DataView", prime);
+      return false;
+    }
+    ScrBytes *view = scr_bytes_buffer_source(prime);
+    if (!view) return false;
+    scr_bytes_release(view);
+    gen->dh_prime = prime;
+    return true;
+  }
+  return sp_check_dh_int(prime_len, "options.primeLength", &gen->dh_prime_len);
+}
+
 /* createJob's checks for generateKeyPair(Sync)(type, options) in Node's
  * order: the type, the options object, the public and private key
  * encodings, then the options of the type. False with the error pending.
@@ -3787,9 +5373,26 @@ static bool sp_keygen_check(const ScrDyn *type, const ScrDyn *options, SpKeyGen 
       return false;
     gen->pss = pss;
     if (pss && !sp_pss_keygen_options(options, gen)) return false;
-  } else if (sp_is_str(type, "dsa") || sp_is_str(type, "dh")) {
+  } else if (sp_is_str(type, "dsa")) {
     if (!sp_check_object(options, "options")) return false;
-    if (!refusal) refusal = "generateKeyPairSync for this key type";
+    gen->kind = SP_GEN_DSA;
+    if (!sp_check_uint32(sp_opt(options, "modulusLength"), "options.modulusLength", &gen->bits)) return false;
+    gen->dsa_divisor = 224;
+    const ScrDyn *divisor = sp_opt(options, "divisorLength");
+    if (!sp_absent(divisor) && divisor->kind != SCR_DYN_NULL &&
+        !sp_check_int32(divisor, "options.divisorLength", &gen->dsa_divisor))
+      return false;
+    /* Node passes publicExponent through to OpenSSL, which ignores it for
+     * DSA; the value is still type-checked. */
+    double ignored = 0;
+    const ScrDyn *exponent = sp_opt(options, "publicExponent");
+    if (!sp_absent(exponent) && exponent->kind != SCR_DYN_NULL &&
+        !sp_check_uint32(exponent, "options.publicExponent", &ignored))
+      return false;
+  } else if (sp_is_str(type, "dh")) {
+    if (!sp_check_object(options, "options")) return false;
+    gen->kind = SP_GEN_DH;
+    if (!sp_dh_keygen_options(options, gen)) return false;
   } else if (sp_is_str(type, "ec")) {
     if (!sp_check_object(options, "options")) return false;
     gen->kind = SP_GEN_EC;
@@ -3799,9 +5402,9 @@ static bool sp_keygen_check(const ScrDyn *type, const ScrDyn *options, SpKeyGen 
       return false;
     }
     const ScrDyn *param = sp_opt(options, "paramEncoding");
-    if (sp_is_str(param, "explicit")) {
-      if (!refusal) refusal = "generateKeyPair with paramEncoding 'explicit'";
-    } else if (!sp_absent(param) && param->kind != SCR_DYN_NULL && !sp_is_str(param, "named")) {
+    gen->ec_explicit = sp_is_str(param, "explicit");
+    if (!sp_absent(param) && param->kind != SCR_DYN_NULL && !gen->ec_explicit &&
+        !sp_is_str(param, "named")) {
       sp_property_invalid("options.paramEncoding", param);
       return false;
     }
@@ -3923,8 +5526,335 @@ static const char *sp_rsa_keygen_failure(double bits, double exponent) {
 
 /* Generates the key `gen` describes: NULL with the error pending, and
  * *job_error set for the errors generateKeyPair passes to its callback. */
+/* The big-endian bytes of an mpi, minimally encoded (+1, never NULL). */
+static unsigned char *sp_mpi_bytes(const mbedtls_mpi *x, size_t *len) {
+  size_t n = mbedtls_mpi_size(x);
+  if (n == 0) n = 1;
+  unsigned char *bytes = malloc(n);
+  if (!bytes) scr_trap("scriptc: out of memory\n");
+  if (mbedtls_mpi_write_binary(x, bytes, n) != 0) {
+    free(bytes);
+    *len = 0;
+    return NULL;
+  }
+  *len = n;
+  return bytes;
+}
+
+/* The DH key material one computation makes: the parameters, the private
+ * exponent and the public value as minimal big-endian bytes (+1, never
+ * NULL), and the private key's length in bytes. */
+typedef struct {
+  unsigned char *p, *g, *x, *y;
+  size_t p_len, g_len, x_len, y_len;
+  size_t priv_len;
+} SpDhMaterial;
+
+/* What a DH key generation runs on: fixed parameter bytes (a group's prime
+ * or an explicit prime), or the length of a safe prime to generate, with
+ * the generator, and the private key length a group fixes. */
+typedef struct {
+  const unsigned char *params;
+  size_t params_len;
+  double bits;
+  double generator;
+  size_t priv_len;
+} SpDhInput;
+
+enum { SP_DH_MADE, SP_DH_TOO_SMALL, SP_DH_BAD_GENERATOR, SP_DH_UNAVAILABLE };
+
+static void sp_dh_material_free(SpDhMaterial *m) {
+  if (m->x) {
+    mbedtls_platform_zeroize(m->x, m->x_len);
+    free(m->x);
+  }
+  free(m->p);
+  free(m->g);
+  free(m->y);
+  memset(m, 0, sizeof *m);
+}
+
+/* The DH key `in` describes, computed without runtime state so the worker
+ * pool can make it: P and G from the parameters, or generated (a safe prime
+ * of `bits` bits with the generator, as OpenSSL generates them); X in
+ * [2, P-2] (or the group's private length); and Y = G^X mod P — the
+ * degenerate 0 or 1 for an explicit prime with a generator of 0 or 1, as
+ * Node makes it. */
+static int sp_dh_make(const SpDhInput *in, SpDhMaterial *out) {
+  memset(out, 0, sizeof *out);
+  bool generated = in->bits > 0;
+  if (generated && in->bits < 512) return SP_DH_TOO_SMALL;
+  if (generated && in->generator < 2) return SP_DH_BAD_GENERATOR;
+  mbedtls_dhm_context ctx;
+  mbedtls_dhm_init(&ctx);
+  int result = SP_DH_UNAVAILABLE;
+  bool ok;
+  if (generated) {
+    ok = mbedtls_mpi_gen_prime(&ctx.MBEDTLS_PRIVATE(P), (size_t)in->bits,
+                               MBEDTLS_MPI_GEN_PRIME_FLAG_DH, sp_random, NULL) == 0;
+  } else {
+    ok = mbedtls_mpi_read_binary(&ctx.MBEDTLS_PRIVATE(P), in->params, in->params_len) == 0;
+    if (ok && mbedtls_mpi_bitlen(&ctx.MBEDTLS_PRIVATE(P)) < 512) {
+      result = SP_DH_TOO_SMALL;
+      ok = false;
+    }
+  }
+  size_t x_size = in->priv_len ? in->priv_len : mbedtls_mpi_size(&ctx.MBEDTLS_PRIVATE(P));
+  if (ok) ok = mbedtls_mpi_lset(&ctx.MBEDTLS_PRIVATE(G), (mbedtls_mpi_sint)in->generator) == 0;
+  if (ok && mbedtls_mpi_cmp_int(&ctx.MBEDTLS_PRIVATE(G), 2) < 0) {
+    /* mbedTLS's make_public rejects the degenerate public value (0 or 1)
+     * its range check wants gone. */
+    mbedtls_mpi T;
+    mbedtls_mpi_init(&T);
+    if (mbedtls_mpi_copy(&T, &ctx.MBEDTLS_PRIVATE(P)) != 0 ||
+        mbedtls_mpi_sub_int(&T, &T, 1) != 0 ||
+        mbedtls_mpi_random(&ctx.MBEDTLS_PRIVATE(X), 2, &T, sp_random, NULL) != 0 ||
+        mbedtls_mpi_exp_mod(&ctx.MBEDTLS_PRIVATE(GX), &ctx.MBEDTLS_PRIVATE(G),
+                            &ctx.MBEDTLS_PRIVATE(X), &ctx.MBEDTLS_PRIVATE(P), NULL) != 0)
+      ok = false;
+    mbedtls_mpi_free(&T);
+  } else if (ok) {
+    /* mbedtls_dhm_make_public writes exactly the modulus width. */
+    size_t public_len = mbedtls_mpi_size(&ctx.MBEDTLS_PRIVATE(P));
+    unsigned char *public_bytes = malloc(public_len ? public_len : 1);
+    if (!public_bytes) scr_trap("scriptc: out of memory\n");
+    if (mbedtls_dhm_make_public(&ctx, (int)x_size, public_bytes, public_len, sp_random, NULL) != 0)
+      ok = false;
+    free(public_bytes);
+  }
+  if (ok) {
+    out->p = sp_mpi_bytes(&ctx.MBEDTLS_PRIVATE(P), &out->p_len);
+    out->g = sp_mpi_bytes(&ctx.MBEDTLS_PRIVATE(G), &out->g_len);
+    out->x = sp_mpi_bytes(&ctx.MBEDTLS_PRIVATE(X), &out->x_len);
+    out->y = sp_mpi_bytes(&ctx.MBEDTLS_PRIVATE(GX), &out->y_len);
+    out->priv_len = x_size;
+    if (out->p && out->g && out->x && out->y)
+      result = SP_DH_MADE;
+    else
+      sp_dh_material_free(out);
+  }
+  mbedtls_dhm_free(&ctx);
+  return result;
+}
+
+/* The key the material makes, which it hands over. */
+static SpKey *sp_key_from_dh(SpDhMaterial *m) {
+  SpKey *k = sp_key_alloc(true);
+  k->dh = true;
+  k->dh_p = m->p;
+  k->dh_p_len = m->p_len;
+  k->dh_g = m->g;
+  k->dh_g_len = m->g_len;
+  k->dh_x = m->x;
+  k->dh_x_len = m->x_len;
+  k->dh_y = m->y;
+  k->dh_y_len = m->y_len;
+  k->dh_priv_len = m->priv_len;
+  memset(m, 0, sizeof *m);
+  return k;
+}
+
+/* The DH key `gen` describes, for the synchronous form: the named group's
+ * parameters, the explicit prime and generator, or parameters generated at
+ * primeLength. */
+static SpKey *sp_dh_keygen(const SpKeyGen *gen) {
+  SpDhInput in = {0};
+  ScrBytes *view = NULL;
+  if (gen->dh_group) {
+    in.params = gen->dh_group->p;
+    in.params_len = gen->dh_group->p_len;
+    in.generator = 2;
+    in.priv_len = gen->dh_group->keylength > 0 ? (size_t)((gen->dh_group->keylength + 7) / 8) : 0;
+  } else if (gen->dh_prime) {
+    view = scr_bytes_buffer_source((ScrDyn *)gen->dh_prime);
+    if (!view) return NULL;
+    in.params = view->data;
+    in.params_len = (size_t)scr_bytes_byte_len(view);
+    in.generator = gen->dh_generator;
+  } else {
+    in.bits = gen->dh_prime_len;
+    in.generator = gen->dh_generator;
+  }
+  SpDhMaterial material;
+  int made = sp_dh_make(&in, &material);
+  if (view) scr_bytes_release(view);
+  if (made == SP_DH_TOO_SMALL) {
+    sp_dh_keygen_error("0280007E", "modulus too small");
+    return NULL;
+  }
+  if (made == SP_DH_BAD_GENERATOR) {
+    sp_dh_keygen_error("02800065", "bad generator");
+    return NULL;
+  }
+  if (made != SP_DH_MADE) {
+    sp_unsupported_input();
+    return NULL;
+  }
+  return sp_key_from_dh(&material);
+}
+
+/* ── DSA key generation ───────────────────────────────────────────────── */
+
+/* OpenSSL's errors for the parameter sets its DSA key manager refuses: the
+ * divisor length must be one of the FIPS 186-4 sizes (160, 224, 256), and
+ * the FFC parameter generator needs a modulus of at least 1024 bits. */
+static void sp_dsa_provider_error(void) {
+  sp_throw_openssl("030000E9", "digital envelope routines", "provider keymgmt failure", NULL, false);
+}
+
+static void sp_dsa_ffc_error(void) {
+  sp_throw_openssl("05000072", "dsa routines", "bad ffc parameters", NULL, false);
+}
+
+/* Trial division by every prime below 1000: the candidates that reach the
+ * Miller-Rabin rounds are then almost all prime, which keeps the search at
+ * a handful of steps per generated prime instead of hundreds. */
+static bool sp_dsa_no_small_factor(const mbedtls_mpi *P) {
+  static const mbedtls_mpi_uint small_primes[] = {3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409, 419, 421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509, 521, 523, 541, 547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607, 613, 617, 619, 631, 641, 643, 647, 653, 659, 661, 673, 677, 683, 691, 701, 709, 719, 727, 733, 739, 743, 751, 757, 761, 769, 773, 787, 797, 809, 811, 821, 823, 827, 829, 839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929, 937, 941, 947, 953, 967, 971, 977, 983, 991, 997};
+  for (size_t i = 0; i < sizeof small_primes / sizeof small_primes[0]; i++) {
+    mbedtls_mpi_uint r = 0;
+    if (mbedtls_mpi_mod_int(&r, P, small_primes[i]) != 0) return false;
+    if (r == 0) return false;
+  }
+  return true;
+}
+
+/* A DSA key over generated parameters (FIPS 186-4): q a prime of `divisor`
+ * bits, p = k q + 1 a prime of `bits` bits, g = h^((p-1)/q) mod p for the
+ * smallest h whose power is not 1, x random in [2, q - 2] and
+ * y = g^x mod p. NULL with Node's error pending. */
+static SpKey *sp_dsa_keygen(unsigned bits, unsigned divisor) {
+  if (divisor != 160 && divisor != 224 && divisor != 256) {
+    sp_dsa_provider_error();
+    return NULL;
+  }
+  if (bits < 1024) {
+    sp_dsa_ffc_error();
+    return NULL;
+  }
+  if (bits > 8192) {
+    sp_dsa_provider_error();
+    return NULL;
+  }
+  mbedtls_mpi P, Q, G, X, Y, K, E, bound;
+  mbedtls_mpi_init(&P);
+  mbedtls_mpi_init(&Q);
+  mbedtls_mpi_init(&G);
+  mbedtls_mpi_init(&X);
+  mbedtls_mpi_init(&Y);
+  mbedtls_mpi_init(&K);
+  mbedtls_mpi_init(&E);
+  mbedtls_mpi_init(&bound);
+  SpKey *key = NULL;
+  unsigned char *kbuf = NULL;
+  int ret = mbedtls_mpi_gen_prime(&Q, (size_t)divisor, 0, sp_random, NULL);
+  if (ret != 0) goto done;
+  /* p = k q + 1, with k of exactly (bits - divisor) bits so p has `bits`. */
+  {
+    size_t kbits = (size_t)bits - divisor;
+    size_t kbytes = (kbits + 7) / 8;
+    unsigned char *buf = malloc(kbytes);
+    if (!buf) scr_trap("scriptc: out of memory\n");
+    kbuf = buf;
+    bool found = false;
+    for (unsigned attempt = 0; attempt < 1000000 && !found; attempt++) {
+      sp_random(NULL, kbuf, kbytes);
+      unsigned extra = (unsigned)(kbytes * 8 - kbits);
+      kbuf[0] &= (unsigned char)(0xff >> extra);
+      kbuf[0] |= (unsigned char)(0x80 >> extra);
+      /* p = k q + 1 is odd when k is even. */
+      kbuf[kbytes - 1] &= 0xfe;
+      ret = mbedtls_mpi_read_binary(&K, kbuf, kbytes);
+      if (ret != 0) break;
+      ret = mbedtls_mpi_mul_mpi(&P, &K, &Q);
+      if (ret != 0) break;
+      ret = mbedtls_mpi_add_int(&P, &P, 1);
+      if (ret != 0) break;
+      if (mbedtls_mpi_bitlen(&P) != bits) continue;
+      /* A product can keep a zero top limb, and the primality test reads
+       * that limb as part of the number's width and rejects primes then:
+       * shrink P to the width `bits` needs. */
+      mbedtls_mpi_shrink(&P, (bits + (unsigned)(8 * sizeof(mbedtls_mpi_uint)) - 1) /
+                               (unsigned)(8 * sizeof(mbedtls_mpi_uint)));
+      if (!sp_dsa_no_small_factor(&P)) continue;
+      /* A few rounds screen the survivors; the winner takes the full set. */
+      ret = mbedtls_mpi_is_prime_ext(&P, 8, sp_random, NULL);
+      if (ret == MBEDTLS_ERR_MPI_NOT_ACCEPTABLE) continue;
+      if (ret != 0) break;
+      ret = mbedtls_mpi_is_prime_ext(&P, 40, sp_random, NULL);
+      if (ret == 0) {
+        found = true;
+        break;
+      }
+      if (ret != MBEDTLS_ERR_MPI_NOT_ACCEPTABLE) break;
+    }
+    if (!found) goto done;
+  }
+  /* g = h^((p - 1) / q) mod p, skipping the h whose power is 1. */
+  ret = mbedtls_mpi_sub_int(&bound, &P, 1);
+  if (ret != 0) goto done;
+  ret = mbedtls_mpi_div_mpi(&E, NULL, &bound, &Q);
+  if (ret != 0) goto done;
+  {
+    bool found = false;
+    for (unsigned h = 2; h < 1000 && !found; h++) {
+      ret = mbedtls_mpi_lset(&G, (mbedtls_mpi_sint)h);
+      if (ret != 0) break;
+      ret = mbedtls_mpi_exp_mod(&G, &G, &E, &P, NULL);
+      if (ret != 0) break;
+      if (mbedtls_mpi_cmp_int(&G, 1) != 0) found = true;
+    }
+    if (!found) goto done;
+  }
+  /* x in [2, q - 2], y = g^x mod p. */
+  ret = mbedtls_mpi_sub_int(&bound, &Q, 1);
+  if (ret != 0) goto done;
+  ret = mbedtls_mpi_random(&X, 2, &bound, sp_random, NULL);
+  if (ret != 0) goto done;
+  ret = mbedtls_mpi_exp_mod(&Y, &G, &X, &P, NULL);
+  if (ret != 0) goto done;
+  key = sp_key_alloc(true);
+  key->dsa = true;
+  key->dsa_p = sp_mpi_bytes(&P, &key->dsa_p_len);
+  key->dsa_q = sp_mpi_bytes(&Q, &key->dsa_q_len);
+  key->dsa_g = sp_mpi_bytes(&G, &key->dsa_g_len);
+  key->dsa_x = sp_mpi_bytes(&X, &key->dsa_x_len);
+  key->dsa_y = sp_mpi_bytes(&Y, &key->dsa_y_len);
+  if (!key->dsa_p || !key->dsa_q || !key->dsa_g || !key->dsa_x || !key->dsa_y) {
+    sp_key_release(key);
+    key = NULL;
+  }
+done:
+  if (X.MBEDTLS_PRIVATE(p))
+    mbedtls_platform_zeroize(X.MBEDTLS_PRIVATE(p), X.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+  free(kbuf);
+  mbedtls_mpi_free(&P);
+  mbedtls_mpi_free(&Q);
+  mbedtls_mpi_free(&G);
+  mbedtls_mpi_free(&X);
+  mbedtls_mpi_free(&Y);
+  mbedtls_mpi_free(&K);
+  mbedtls_mpi_free(&E);
+  mbedtls_mpi_free(&bound);
+  if (!key && !scr_exc_pending()) sp_unsupported_input();
+  return key;
+}
+
 static SpKey *sp_keygen_run(const SpKeyGen *gen, bool *job_error) {
   *job_error = false;
+  if (gen->kind == SP_GEN_DSA) {
+    SpKey *k = sp_dsa_keygen((unsigned)gen->bits, (unsigned)gen->dsa_divisor);
+    if (!k && scr_exc_pending()) *job_error = true;
+    return k;
+  }
+  if (gen->kind == SP_GEN_DH) {
+    SpKey *k = sp_dh_keygen(gen);
+    /* A DH generation failure (modulus too small, bad generator) reaches
+     * the callback of generateKeyPair, as Node's threadpool job reports
+     * it; the synchronous form throws the same error. */
+    if (!k && scr_exc_pending()) *job_error = true;
+    return k;
+  }
   SpKey *k = sp_key_alloc(true);
   if (gen->kind == SP_GEN_ED25519) {
     k->ed25519 = true;
@@ -4003,21 +5933,24 @@ static SpKey *sp_keygen_run(const SpKeyGen *gen, bool *job_error) {
     sp_unsupported_input();
     return NULL;
   }
+  k->ec_explicit = gen->ec_explicit;
   return k;
 }
 
 /* The { publicKey, privateKey } pair for (type, options), each a
  * KeyObject or the encoding the options ask for; NULL with the error
  * pending, and *job_error as sp_keygen_run sets it. */
-static ScrDyn *sp_key_pair(const ScrDyn *type, const ScrDyn *options, bool *job_error) {
+/* The pair a checked key request makes. */
+/* The { publicKey, privateKey } pair for the key `k` and options, each a
+ * KeyObject or the encoding the options ask for. Consumes `k`; NULL with
+ * the error pending, and *job_error set for the errors generateKeyPair
+ * passes to its callback. */
+static ScrDyn *sp_key_finish(SpKey *k, const ScrDyn *options, bool *job_error) {
   *job_error = false;
-  SpKeyGen gen = {0};
-  if (!sp_keygen_check(type, options, &gen)) return NULL;
-  SpKey *k = sp_keygen_run(&gen, job_error);
-  if (!k) return NULL;
   SpKey *pub = sp_public_of(k);
   if (!pub) {
     sp_key_release(k);
+    *job_error = true;
     sp_unsupported_input();
     return NULL;
   }
@@ -4039,6 +5972,21 @@ static ScrDyn *sp_key_pair(const ScrDyn *type, const ScrDyn *options, bool *job_
   sp_set(pair, "publicKey", public_value);
   sp_set(pair, "privateKey", private_value);
   return pair;
+}
+
+/* The pair a checked key request makes. */
+static ScrDyn *sp_key_pair_finish(const SpKeyGen *gen, const ScrDyn *options, bool *job_error) {
+  *job_error = false;
+  SpKey *k = sp_keygen_run(gen, job_error);
+  if (!k) return NULL;
+  return sp_key_finish(k, options, job_error);
+}
+
+static ScrDyn *sp_key_pair(const ScrDyn *type, const ScrDyn *options, bool *job_error) {
+  *job_error = false;
+  SpKeyGen gen = {0};
+  if (!sp_keygen_check(type, options, &gen)) return NULL;
+  return sp_key_pair_finish(&gen, options, job_error);
 }
 
 /* generateKeyPairSync(type, options). */
@@ -4264,8 +6212,59 @@ static bool sp_sig_key(const ScrDyn *value, const SpSigContext *ctx, SpSigKey *o
   return ok;
 }
 
+/* A DER length read strictly: short form below 0x80, otherwise the minimal
+ * long form (no leading zero byte, and a value that needed the long form). */
+static bool sp_der_len_canonical(const unsigned char **p, const unsigned char *end, size_t *out) {
+  if (*p >= end) return false;
+  unsigned char b = *(*p)++;
+  if (b < 0x80) {
+    *out = b;
+    return true;
+  }
+  size_t count = b & 0x7f;
+  if (count == 0 || count > 4 || (size_t)(end - *p) < count) return false;
+  if (**p == 0) return false;
+  size_t value = 0;
+  for (size_t i = 0; i < count; i++) value = (value << 8) | *(*p)++;
+  if (value < 0x80) return false;
+  *out = value;
+  return true;
+}
+
+/* One canonical DER INTEGER: minimal length, minimal non-negative content
+ * (one zero byte only before a value whose top bit is set). */
+static bool sp_der_int_canonical(const unsigned char **p, const unsigned char *end) {
+  if (*p >= end || **p != 0x02) return false;
+  (*p)++;
+  size_t len;
+  if (!sp_der_len_canonical(p, end, &len)) return false;
+  if ((size_t)(end - *p) < len || len == 0) return false;
+  const unsigned char *body = *p;
+  if (len >= 2 && body[0] == 0x00 && !(body[1] & 0x80)) return false;
+  if (body[0] & 0x80) return false;
+  *p = body + len;
+  return true;
+}
+
+/* A signature whose DER encoding is canonical, as OpenSSL decodes it for DSA
+ * and ECDSA: one SEQUENCE of exactly two INTEGERs, minimal and with no bytes
+ * after it. */
+static bool sp_der_sig_canonical(const unsigned char *sig, size_t len) {
+  const unsigned char *p = sig, *end = sig + len;
+  if (len < 2 || p[0] != 0x30) return false;
+  p++;
+  size_t seq;
+  if (!sp_der_len_canonical(&p, end, &seq)) return false;
+  if ((size_t)(end - p) != seq) return false;
+  const unsigned char *seq_end = p + seq;
+  if (!sp_der_int_canonical(&p, seq_end)) return false;
+  if (!sp_der_int_canonical(&p, seq_end)) return false;
+  return p == seq_end;
+}
+
 /* DER ECDSA-Sig-Value ⇄ IEEE P1363 r || s. */
 static bool sp_der_to_p1363(const unsigned char *der, size_t len, size_t size, unsigned char *out) {
+  if (!sp_der_sig_canonical(der, len)) return false;
   unsigned char *p = (unsigned char *)der;
   const unsigned char *end = der + len;
   size_t seq;
@@ -4656,6 +6655,225 @@ static bool sp_pss_verify_mgf1(mbedtls_rsa_context *rsa, mbedtls_md_type_t md, m
 }
 
 /* Signs a digest: +1 Buffer or NULL with the error pending. */
+/* ── DSA signatures (FIPS 186-4) ──────────────────────────────────────── */
+
+static bool sp_dsa_read(const SpKey *k, mbedtls_mpi *P, mbedtls_mpi *Q, mbedtls_mpi *G, mbedtls_mpi *X,
+                        mbedtls_mpi *Y) {
+  bool ok = mbedtls_mpi_read_binary(P, k->dsa_p, k->dsa_p_len) == 0 &&
+            mbedtls_mpi_read_binary(Q, k->dsa_q, k->dsa_q_len) == 0 &&
+            mbedtls_mpi_read_binary(G, k->dsa_g, k->dsa_g_len) == 0;
+  if (ok && X) ok = mbedtls_mpi_read_binary(X, k->dsa_x, k->dsa_x_len) == 0;
+  if (ok && Y) ok = mbedtls_mpi_read_binary(Y, k->dsa_y, k->dsa_y_len) == 0;
+  return ok;
+}
+
+/* The leftmost min(N, digest bits) of the digest as an integer. */
+static bool sp_dsa_e(const SpKey *k, const unsigned char *hash, size_t hash_len, const mbedtls_mpi *Q,
+                     mbedtls_mpi *E) {
+  size_t qbits = mbedtls_mpi_bitlen(Q);
+  size_t hash_bits = hash_len * 8;
+  size_t take = hash_bits > qbits ? qbits : hash_bits;
+  size_t drop = hash_bits - take;
+  if (mbedtls_mpi_read_binary(E, hash, hash_len) != 0) return false;
+  (void)k;
+  return drop == 0 || mbedtls_mpi_shift_r(E, drop) == 0;
+}
+
+/* The Dss-Sig-Value { INTEGER r, INTEGER s } in buf, at its end like the
+ * other writers; the length or a negative error. */
+static int sp_dsa_write_sig(const mbedtls_mpi *R, const mbedtls_mpi *S, unsigned char *buf, size_t size) {
+  unsigned char *c = buf + size;
+  int r, len = 0;
+  if ((r = mbedtls_asn1_write_mpi(&c, buf, S)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_mpi(&c, buf, R)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_len(&c, buf, (size_t)len)) < 0) return r;
+  len += r;
+  if ((r = mbedtls_asn1_write_tag(&c, buf, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) < 0)
+    return r;
+  return len + r;
+}
+
+/* The sizes sp_dsa_params_ok accepts, checked from the stored encodings
+ * before any arithmetic: q of 160, 224 or 256 bits and p of at most the
+ * 8192 bits a generated key can have. */
+static bool sp_dsa_bounded(const SpKey *k) {
+  return k->dsa_p_len >= 128 && k->dsa_p_len <= 1024 && k->dsa_g_len >= 1 && k->dsa_g_len <= 1024 &&
+         (k->dsa_q_len == 20 || k->dsa_q_len == 28 || k->dsa_q_len == 32) &&
+         (k->dsa_x == NULL || k->dsa_x_len <= 32) && (k->dsa_y == NULL || k->dsa_y_len <= 1024);
+}
+
+static ScrDyn *sp_dsa_sign(SpSigKey *key, mbedtls_md_type_t md, const unsigned char *hash, size_t hash_len) {
+  (void)md;
+  SpKey *k = key->key;
+  /* No arithmetic before the parameter sizes are known to be bounded. */
+  if (!sp_dsa_bounded(k)) {
+    sp_dsa_ffc_error();
+    return NULL;
+  }
+  mbedtls_mpi P, Q, G, X, KIND, R, S, E, T, W, bound, Blind, BlindMax, Xb;
+  mbedtls_mpi_init(&P);
+  mbedtls_mpi_init(&Q);
+  mbedtls_mpi_init(&G);
+  mbedtls_mpi_init(&X);
+  mbedtls_mpi_init(&KIND);
+  mbedtls_mpi_init(&R);
+  mbedtls_mpi_init(&S);
+  mbedtls_mpi_init(&E);
+  mbedtls_mpi_init(&T);
+  mbedtls_mpi_init(&W);
+  mbedtls_mpi_init(&bound);
+  mbedtls_mpi_init(&Blind);
+  mbedtls_mpi_init(&BlindMax);
+  mbedtls_mpi_init(&Xb);
+  ScrDyn *out = NULL;
+  bool ok = sp_dsa_read(k, &P, &Q, &G, &X, NULL) && sp_dsa_e(k, hash, hash_len, &Q, &E) &&
+            mbedtls_mpi_sub_int(&bound, &Q, 1) == 0;
+  /* x joins a random multiple of q, so the product and the reduction below
+   * run on bits unrelated to x. The multiple carries a set top bit, so the
+   * blinded width does not depend on x either. */
+  if (ok) {
+    size_t qbits = mbedtls_mpi_bitlen(&Q);
+    ok = mbedtls_mpi_lset(&BlindMax, 1) == 0 &&
+         mbedtls_mpi_shift_l(&BlindMax, qbits + 63) == 0 &&
+         mbedtls_mpi_random(&Blind, 0, &BlindMax, sp_random, NULL) == 0 &&
+         mbedtls_mpi_set_bit(&Blind, qbits + 63, 1) == 0 &&
+         mbedtls_mpi_mul_mpi(&Xb, &Blind, &Q) == 0 &&
+         mbedtls_mpi_add_mpi(&Xb, &Xb, &X) == 0;
+  }
+  for (unsigned attempt = 0; ok && attempt < 64; attempt++) {
+    /* k in [2, q - 2]; r = (g^k mod p) mod q must not be 0. */
+    if (mbedtls_mpi_random(&KIND, 2, &bound, sp_random, NULL) != 0) {
+      ok = false;
+      break;
+    }
+    if (mbedtls_mpi_exp_mod(&T, &G, &KIND, &P, NULL) != 0 || mbedtls_mpi_mod_mpi(&R, &T, &Q) != 0) {
+      ok = false;
+      break;
+    }
+    if (mbedtls_mpi_cmp_int(&R, 0) == 0) continue;
+    /* s = k^-1 (e + x r) mod q must not be 0. */
+    if (mbedtls_mpi_inv_mod(&W, &KIND, &Q) != 0 || mbedtls_mpi_mul_mpi(&S, &Xb, &R) != 0 ||
+        mbedtls_mpi_add_mpi(&S, &S, &E) != 0 || mbedtls_mpi_mod_mpi(&S, &S, &Q) != 0 ||
+        mbedtls_mpi_mul_mpi(&S, &W, &S) != 0 || mbedtls_mpi_mod_mpi(&S, &S, &Q) != 0) {
+      ok = false;
+      break;
+    }
+    if (mbedtls_mpi_cmp_int(&S, 0) == 0) continue;
+    if (key->p1363) {
+      size_t q_len = (mbedtls_mpi_bitlen(&Q) + 7) / 8;
+      unsigned char raw[2 * 66];
+      if (q_len > 66 || mbedtls_mpi_write_binary(&R, raw, q_len) != 0 ||
+          mbedtls_mpi_write_binary(&S, raw + q_len, q_len) != 0) {
+        ok = false;
+        break;
+      }
+      out = sp_dyn_buffer(raw, 2 * q_len);
+    } else {
+      unsigned char sig[SP_DER_MAX];
+      int n = sp_dsa_write_sig(&R, &S, sig, sizeof sig);
+      if (n < 0) {
+        ok = false;
+        break;
+      }
+      out = sp_dyn_buffer(sig + sizeof sig - n, (size_t)n);
+    }
+    break;
+  }
+  if (!out && ok) ok = false;
+  if (X.MBEDTLS_PRIVATE(p))
+    mbedtls_platform_zeroize(X.MBEDTLS_PRIVATE(p), X.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+  if (KIND.MBEDTLS_PRIVATE(p))
+    mbedtls_platform_zeroize(KIND.MBEDTLS_PRIVATE(p), KIND.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+  if (Blind.MBEDTLS_PRIVATE(p))
+    mbedtls_platform_zeroize(Blind.MBEDTLS_PRIVATE(p), Blind.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+  if (Xb.MBEDTLS_PRIVATE(p))
+    mbedtls_platform_zeroize(Xb.MBEDTLS_PRIVATE(p), Xb.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+  mbedtls_mpi_free(&P);
+  mbedtls_mpi_free(&Q);
+  mbedtls_mpi_free(&G);
+  mbedtls_mpi_free(&X);
+  mbedtls_mpi_free(&KIND);
+  mbedtls_mpi_free(&R);
+  mbedtls_mpi_free(&S);
+  mbedtls_mpi_free(&E);
+  mbedtls_mpi_free(&T);
+  mbedtls_mpi_free(&W);
+  mbedtls_mpi_free(&bound);
+  mbedtls_mpi_free(&Blind);
+  mbedtls_mpi_free(&BlindMax);
+  mbedtls_mpi_free(&Xb);
+  if (!out) sp_unsupported_input();
+  return out;
+}
+
+static bool sp_dsa_verify(SpSigKey *key, mbedtls_md_type_t md, const unsigned char *hash, size_t hash_len,
+                          const unsigned char *sig, size_t sig_len) {
+  (void)md;
+  SpKey *k = key->key;
+  /* No arithmetic before the parameter sizes are known to be bounded. */
+  if (!sp_dsa_bounded(k)) return false;
+  mbedtls_mpi P, Q, G, Y, R, S, E, W, U1, U2, V, T;
+  mbedtls_mpi_init(&P);
+  mbedtls_mpi_init(&Q);
+  mbedtls_mpi_init(&G);
+  mbedtls_mpi_init(&Y);
+  mbedtls_mpi_init(&R);
+  mbedtls_mpi_init(&S);
+  mbedtls_mpi_init(&E);
+  mbedtls_mpi_init(&W);
+  mbedtls_mpi_init(&U1);
+  mbedtls_mpi_init(&U2);
+  mbedtls_mpi_init(&V);
+  mbedtls_mpi_init(&T);
+  bool result = false;
+  if (!sp_dsa_read(k, &P, &Q, &G, NULL, &Y) || !sp_dsa_e(k, hash, hash_len, &Q, &E)) goto done;
+  size_t q_len = (mbedtls_mpi_bitlen(&Q) + 7) / 8;
+  if (key->p1363) {
+    if (sig_len != 2 * q_len) goto done;
+    if (mbedtls_mpi_read_binary(&R, sig, q_len) != 0 ||
+        mbedtls_mpi_read_binary(&S, sig + q_len, q_len) != 0)
+      goto done;
+  } else {
+    if (!sp_der_sig_canonical(sig, sig_len)) goto done;
+    unsigned char *p = (unsigned char *)sig;
+    const unsigned char *end = sig + sig_len;
+    size_t seq_len;
+    if (mbedtls_asn1_get_tag(&p, end, &seq_len, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0 ||
+        (size_t)(end - p) != seq_len || sp_dsa_read_strict(&p, end, &R) != 0 ||
+        sp_dsa_read_strict(&p, end, &S) != 0 || p != end)
+      goto done;
+  }
+  /* 0 < r, s < q, then v = ((g^u1 y^u2 mod p) mod q) == r. */
+  if (mbedtls_mpi_cmp_int(&R, 0) <= 0 || mbedtls_mpi_cmp_mpi(&R, &Q) >= 0 ||
+      mbedtls_mpi_cmp_int(&S, 0) <= 0 || mbedtls_mpi_cmp_mpi(&S, &Q) >= 0)
+    goto done;
+  if (mbedtls_mpi_inv_mod(&W, &S, &Q) != 0 || mbedtls_mpi_mul_mpi(&U1, &E, &W) != 0 ||
+      mbedtls_mpi_mod_mpi(&U1, &U1, &Q) != 0 || mbedtls_mpi_mul_mpi(&U2, &R, &W) != 0 ||
+      mbedtls_mpi_mod_mpi(&U2, &U2, &Q) != 0)
+    goto done;
+  if (mbedtls_mpi_exp_mod(&V, &G, &U1, &P, NULL) != 0 || mbedtls_mpi_exp_mod(&T, &Y, &U2, &P, NULL) != 0 ||
+      mbedtls_mpi_mul_mpi(&V, &V, &T) != 0 || mbedtls_mpi_mod_mpi(&V, &V, &P) != 0 ||
+      mbedtls_mpi_mod_mpi(&V, &V, &Q) != 0)
+    goto done;
+  result = mbedtls_mpi_cmp_mpi(&V, &R) == 0;
+done:
+  mbedtls_mpi_free(&P);
+  mbedtls_mpi_free(&Q);
+  mbedtls_mpi_free(&G);
+  mbedtls_mpi_free(&Y);
+  mbedtls_mpi_free(&R);
+  mbedtls_mpi_free(&S);
+  mbedtls_mpi_free(&E);
+  mbedtls_mpi_free(&W);
+  mbedtls_mpi_free(&U1);
+  mbedtls_mpi_free(&U2);
+  mbedtls_mpi_free(&V);
+  mbedtls_mpi_free(&T);
+  return result;
+}
+
 static ScrDyn *sp_sign_hash(SpSigKey *key, mbedtls_md_type_t md, const unsigned char *hash, size_t hash_len) {
   unsigned char sig[MBEDTLS_PK_SIGNATURE_MAX_SIZE];
   size_t sig_len = 0;
@@ -4673,6 +6891,7 @@ static ScrDyn *sp_sign_hash(SpSigKey *key, mbedtls_md_type_t md, const unsigned 
     sp_unsupported_input();
     return NULL;
   }
+  if (sp_is_dsa(key->key)) return sp_dsa_sign(key, md, hash, hash_len);
   if (sp_is_rsa(key->key) && key->padding == 6) {
     mbedtls_rsa_context *rsa = mbedtls_pk_rsa(key->key->pk);
     size_t bytes = mbedtls_rsa_get_len(rsa);
@@ -4741,6 +6960,7 @@ static bool sp_verify_hash(SpSigKey *key, mbedtls_md_type_t md, const unsigned c
   if (!sp_pss_key_digest(key, md)) return false;
   if (!sp_sig_padding(key)) return false;
   if (!sp_rsa_padding(key, md)) return false;
+  if (sp_is_dsa(key->key)) return sp_dsa_verify(key, md, hash, hash_len, sig, sig_len);
   if (sp_is_rsa(key->key) && key->padding == 6) {
     mbedtls_rsa_context *rsa = mbedtls_pk_rsa(key->key->pk);
     size_t bytes = mbedtls_rsa_get_len(rsa);
@@ -4780,6 +7000,9 @@ static bool sp_verify_hash(SpSigKey *key, mbedtls_md_type_t md, const unsigned c
     if (n < 0) return false;
     return mbedtls_pk_verify(&key->key->pk, md, hash, hash_len, der + sizeof der - n, (size_t)n) == 0;
   }
+  /* mbedTLS's own DER decoder accepts non-minimal encodings; OpenSSL's
+   * refuses them, so an EC signature must be canonical first. */
+  if (sp_is_ec(key->key) && !sp_der_sig_canonical(sig, sig_len)) return false;
   return mbedtls_pk_verify(&key->key->pk, md, hash, hash_len, sig, sig_len) == 0;
 }
 
@@ -6684,6 +8907,69 @@ static void sp_key_pair_fail(ScrClosure *self) {
   scr_dyn_release(callback);
 }
 
+/* The asynchronous generateKeyPair('dh') job: the whole DH computation —
+ * the safe-prime search when primeLength asks for one, and the public
+ * value's exponentiation — runs on the shared worker pool, so timers and
+ * other requests keep running while it works; the key is assembled and
+ * encoded on the main thread when the work completes, as Node's
+ * threadpool job completes. */
+typedef struct {
+  SpDhInput in;          /* in.params, when set, is `params` below */
+  unsigned char *params;
+  ScrDyn *options;
+  ScrDyn *callback;
+  SpDhMaterial material;
+  int made;
+} SpDhJob;
+
+static void sp_dh_work(void *payload) {
+  SpDhJob *job = payload;
+  job->made = sp_dh_make(&job->in, &job->material);
+}
+
+/* Schedules the callback with the pair, or with the pending error. */
+static void sp_key_pair_schedule(ScrDyn *callback, ScrDyn *value, bool failed) {
+  ScrClosure *c =
+      scr_closure_new(failed ? (void *)sp_key_pair_fail : (void *)sp_key_pair_deliver, 2);
+  c->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
+  scr_box_set_ref(c->caps[0], scr_dyn_retain(callback));
+  c->caps[1] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
+  scr_box_set_ref(c->caps[1], value);
+  scr_loop_defer(c);
+}
+
+static void sp_dh_after(void *payload) {
+  SpDhJob *job = payload;
+  bool job_error = false;
+  ScrDyn *pair = NULL;
+  if (job->made == SP_DH_MADE) {
+    SpKey *k = sp_key_from_dh(&job->material);
+    pair = sp_key_finish(k, job->options, &job_error);
+  }
+  if (!pair) {
+    if (!scr_exc_pending()) {
+      if (job->made == SP_DH_TOO_SMALL) sp_dh_keygen_error("0280007E", "modulus too small");
+      else if (job->made == SP_DH_BAD_GENERATOR) sp_dh_keygen_error("02800065", "bad generator");
+      else sp_unsupported_input();
+    }
+    ScrCaught *caught = scr_exc_take();
+    pair = scr_caught_to_dyn(caught);
+    scr_caught_release(caught);
+    sp_key_pair_schedule(job->callback, pair, true);
+  } else {
+    sp_key_pair_schedule(job->callback, pair, false);
+  }
+}
+
+static void sp_dh_destroy(void *payload) {
+  SpDhJob *job = payload;
+  free(job->params);
+  sp_dh_material_free(&job->material);
+  scr_dyn_release(job->options);
+  scr_dyn_release(job->callback);
+  free(job);
+}
+
 /* generateKeyPair(type, options, callback): a function in the options
  * position is the callback. Argument errors throw; the callback receives
  * (null, publicKey, privateKey), or the error of a key generation that
@@ -6699,6 +8985,55 @@ void scr_crypto_generate_key_pair_async(ScrDyn *type, ScrDyn *options, ScrDyn *c
   }
   ScrDyn *plain = sp_plain(options);
   if (!plain) return;
+  /* A DH request computes on the worker pool — the safe-prime search, the
+   * public value's exponentiation — so timers, sockets and other requests
+   * keep running while it works; its option errors still throw on this
+   * stack, as Node's. */
+  if (type->kind == SCR_DYN_STR && sp_is_str(type, "dh") && sp_is_object(plain)) {
+    SpKeyGen gen = {0};
+    if (!sp_keygen_check(type, plain, &gen)) {
+      scr_dyn_release(plain);
+      return;
+    }
+    SpDhJob *work = calloc(1, sizeof *work);
+    if (!work) scr_trap("scriptc: out of memory\n");
+    work->in.generator = gen.dh_generator;
+    if (gen.dh_group) {
+      work->in.params_len = gen.dh_group->p_len;
+      work->in.generator = 2;
+      work->in.priv_len =
+          gen.dh_group->keylength > 0 ? (size_t)((gen.dh_group->keylength + 7) / 8) : 0;
+      work->params = malloc(work->in.params_len ? work->in.params_len : 1);
+      if (!work->params) scr_trap("scriptc: out of memory\n");
+      memcpy(work->params, gen.dh_group->p, work->in.params_len);
+    } else if (gen.dh_prime) {
+      ScrBytes *view = scr_bytes_buffer_source((ScrDyn *)gen.dh_prime);
+      if (!view) {
+        scr_dyn_release(plain);
+        free(work);
+        return;
+      }
+      work->in.params_len = (size_t)scr_bytes_byte_len(view);
+      work->params = malloc(work->in.params_len ? work->in.params_len : 1);
+      if (!work->params) scr_trap("scriptc: out of memory\n");
+      memcpy(work->params, view->data, work->in.params_len);
+      scr_bytes_release(view);
+    } else {
+      work->in.bits = gen.dh_prime_len;
+    }
+    work->in.params = work->params;
+    work->options = sp_snapshot_keygen_options(plain);
+    if (!work->options) {
+      free(work->params);
+      scr_dyn_release(plain);
+      free(work);
+      return;
+    }
+    work->callback = scr_dyn_retain(callback);
+    scr_dyn_release(plain);
+    scr_work_submit(work, sp_dh_work, sp_dh_after, sp_dh_destroy);
+    return;
+  }
   bool job_error;
   ScrDyn *pair = sp_key_pair(type, plain, &job_error);
   scr_dyn_release(plain);
@@ -6728,12 +9063,15 @@ static const char sp_dh_public_types[] =
 
 /* Node's message names: a KeyObject's asymmetricKeyType. */
 static const char *sp_type_name(const SpKey *k) {
-  return sp_is_mlkem(k) ? sp_mlkem_name(k->mlkem_level)
+  return sp_is_dh(k)      ? "dh"
+         : sp_is_mlkem(k) ? sp_mlkem_name(k->mlkem_level)
          : sp_is_ed(k)   ? "ed25519"
          : sp_is_x448(k) ? "x448"
          : sp_is_x(k)   ? "x25519"
          : k->rsa_pss   ? "rsa-pss"
          : sp_is_rsa(k) ? "rsa"
+         : sp_is_dh(k)  ? "dh"
+         : sp_is_dsa(k) ? "dsa"
                         : "ec";
 }
 
@@ -6766,7 +9104,181 @@ static void sp_dh_failed(bool props) {
                    props);
 }
 
+/* Whether two DH keys carry the same domain parameters: OpenSSL's
+ * derivation refuses a pair whose groups differ. */
+static bool sp_dh_params_equal(const SpKey *a, const SpKey *b) {
+  return a->dh_p_len == b->dh_p_len && memcmp(a->dh_p, b->dh_p, a->dh_p_len) == 0 &&
+         a->dh_g_len == b->dh_g_len && memcmp(a->dh_g, b->dh_g, a->dh_g_len) == 0;
+}
+
+/* Two DH KeyObjects over those parameters: y^x mod p, padded to the
+ * modulus size, the secret Node derives. A peer value outside [2, p - 2],
+ * or a secret of 0, 1 or p - 1, fails as OpenSSL's derivation does. NULL
+ * with the error pending. */
+/* The DH parameter sets OpenSSL recognizes by their p and g. The
+ * safe-prime groups it recognizes at 1536 bits and above (modp5, modp14
+ * through modp18 and the ffdhe sets) derive with the generator 2: a peer
+ * outside [2, p - 2] (the only elements of their small counter-subgroup)
+ * fails with Node's uncoded derivation error, and every value inside the
+ * range derives. The RFC 5114 sets carry a q because their primes are not
+ * safe, and their peers face OpenSSL's coded range and subgroup
+ * check-pubkey errors. Parameters matching neither (modp1 and modp2,
+ * which OpenSSL keeps as explicit parameters, and an explicit prime) get
+ * the coded range errors and no subgroup test, as OpenSSL without a q
+ * does. */
+typedef struct {
+  const unsigned char *p;
+  size_t p_len;
+  const unsigned char *g;
+  size_t g_len;
+  const unsigned char *q; /* NULL for the safe-prime groups */
+  size_t q_len;
+} SpDhKnownGroup;
+
+static const unsigned char sp_dh_two[] = {2};
+
+static const SpDhKnownGroup sp_dh_known_groups[] = {
+  {scr_dh_modp5_p, sizeof scr_dh_modp5_p, sp_dh_two, sizeof sp_dh_two, NULL, 0},
+  {scr_dh_modp14_p, sizeof scr_dh_modp14_p, sp_dh_two, sizeof sp_dh_two, NULL, 0},
+  {scr_dh_modp15_p, sizeof scr_dh_modp15_p, sp_dh_two, sizeof sp_dh_two, NULL, 0},
+  {scr_dh_modp16_p, sizeof scr_dh_modp16_p, sp_dh_two, sizeof sp_dh_two, NULL, 0},
+  {scr_dh_modp17_p, sizeof scr_dh_modp17_p, sp_dh_two, sizeof sp_dh_two, NULL, 0},
+  {scr_dh_modp18_p, sizeof scr_dh_modp18_p, sp_dh_two, sizeof sp_dh_two, NULL, 0},
+  {scr_dh_ffdhe2048_p, sizeof scr_dh_ffdhe2048_p, sp_dh_two, sizeof sp_dh_two, NULL, 0},
+  {scr_dh_ffdhe3072_p, sizeof scr_dh_ffdhe3072_p, sp_dh_two, sizeof sp_dh_two, NULL, 0},
+  {scr_dh_ffdhe4096_p, sizeof scr_dh_ffdhe4096_p, sp_dh_two, sizeof sp_dh_two, NULL, 0},
+  {scr_dh_ffdhe6144_p, sizeof scr_dh_ffdhe6144_p, sp_dh_two, sizeof sp_dh_two, NULL, 0},
+  {scr_dh_ffdhe8192_p, sizeof scr_dh_ffdhe8192_p, sp_dh_two, sizeof sp_dh_two, NULL, 0},
+  {scr_dh_dh_1024_160_p, sizeof scr_dh_dh_1024_160_p, scr_dh_dh_1024_160_g,
+   sizeof scr_dh_dh_1024_160_g, scr_dh_dh_1024_160_q, sizeof scr_dh_dh_1024_160_q},
+  {scr_dh_dh_2048_224_p, sizeof scr_dh_dh_2048_224_p, scr_dh_dh_2048_224_g,
+   sizeof scr_dh_dh_2048_224_g, scr_dh_dh_2048_224_q, sizeof scr_dh_dh_2048_224_q},
+  {scr_dh_dh_2048_256_p, sizeof scr_dh_dh_2048_256_p, scr_dh_dh_2048_256_g,
+   sizeof scr_dh_dh_2048_256_g, scr_dh_dh_2048_256_q, sizeof scr_dh_dh_2048_256_q},
+};
+
+static const SpDhKnownGroup *sp_dh_known_group(const SpKey *k) {
+  for (size_t i = 0; i < sizeof sp_dh_known_groups / sizeof sp_dh_known_groups[0]; i++) {
+    const SpDhKnownGroup *g = &sp_dh_known_groups[i];
+    if (g->p_len == k->dh_p_len && memcmp(g->p, k->dh_p, k->dh_p_len) == 0 &&
+        g->g_len == k->dh_g_len && memcmp(g->g, k->dh_g, k->dh_g_len) == 0)
+      return g;
+  }
+  return NULL;
+}
+
+/* DH_check_pub_key's subgroup test for the RFC 5114 sets: y^q = 1 (mod p).
+ * A group without a q passes; its range and secret checks stand. */
+static bool sp_dh_peer_in_subgroup(const SpKey *k, const mbedtls_mpi *Y, const mbedtls_mpi *P) {
+  const SpDhKnownGroup *known = sp_dh_known_group(k);
+  if (!known || known->q_len == 0) return true;
+  mbedtls_mpi Q, R;
+  mbedtls_mpi_init(&Q);
+  mbedtls_mpi_init(&R);
+  bool ok = mbedtls_mpi_read_binary(&Q, known->q, known->q_len) == 0 &&
+            mbedtls_mpi_exp_mod(&R, (mbedtls_mpi *)Y, &Q, (mbedtls_mpi *)P, NULL) == 0 &&
+            mbedtls_mpi_cmp_int(&R, 1) == 0;
+  mbedtls_mpi_free(&Q);
+  mbedtls_mpi_free(&R);
+  return ok;
+}
+
+static ScrDyn *sp_dh_agree(SpKey *priv, SpKey *pub, bool props) {
+  if (!sp_dh_params_equal(priv, pub)) {
+    sp_throw_openssl("1C8000CB", "Provider routines", "mismatching domain parameters",
+                     "ERR_OSSL_MISMATCHING_DOMAIN_PARAMETERS", props);
+    return NULL;
+  }
+  unsigned char *peer = pub->dh_y;
+  size_t peer_len = pub->dh_y_len;
+  bool owned = false;
+  if (!peer) {
+    if (!sp_dh_public_from_private(pub, &peer, &peer_len)) {
+      sp_dh_failed(props);
+      return NULL;
+    }
+    owned = true;
+  }
+  mbedtls_mpi P, X, Y, S, bound;
+  mbedtls_mpi_init(&P);
+  mbedtls_mpi_init(&X);
+  mbedtls_mpi_init(&Y);
+  mbedtls_mpi_init(&S);
+  mbedtls_mpi_init(&bound);
+  bool ok = mbedtls_mpi_read_binary(&P, priv->dh_p, priv->dh_p_len) == 0 &&
+            mbedtls_mpi_read_binary(&X, priv->dh_x, priv->dh_x_len) == 0 &&
+            mbedtls_mpi_read_binary(&Y, peer, peer_len) == 0 &&
+            mbedtls_mpi_sub_int(&bound, &P, 1) == 0;
+  /* DH_check_pub_key as OpenSSL reports it for each parameter set: a
+   * named safe-prime group answers a peer outside [2, p - 2] with the
+   * uncoded derivation error, the RFC 5114 sets answer the coded
+   * too-small, too-large and (inside the range) outside-the-subgroup
+   * errors, and an explicit prime answers the coded range errors; then
+   * the shared secret itself must not be 0, 1 or p - 1. */
+  const SpDhKnownGroup *known = sp_dh_known_group(priv);
+  const char *check_code = NULL, *check_reason = NULL, *check_node = NULL;
+  bool uncoded_failure = false;
+  /* OpenSSL rejects a zero private value before it derives. */
+  bool private_invalid = ok && mbedtls_mpi_cmp_int(&X, 0) == 0;
+  if (private_invalid) ok = false;
+  if (ok && (mbedtls_mpi_cmp_int(&Y, 1) <= 0 || mbedtls_mpi_cmp_mpi(&Y, &bound) >= 0)) {
+    ok = false;
+    if (known && known->q_len == 0) {
+      uncoded_failure = true;
+    } else if (mbedtls_mpi_cmp_int(&Y, 1) <= 0) {
+      check_code = "0280007C";
+      check_reason = "check pubkey too small";
+      check_node = "ERR_OSSL_DH_CHECK_PUBKEY_TOO_SMALL";
+    } else {
+      check_code = "0280007B";
+      check_reason = "check pubkey too large";
+      check_node = "ERR_OSSL_DH_CHECK_PUBKEY_TOO_LARGE";
+    }
+  } else if (ok && !sp_dh_peer_in_subgroup(priv, &Y, &P)) {
+    check_code = "0280007A";
+    check_reason = "check pubkey invalid";
+    check_node = "ERR_OSSL_DH_CHECK_PUBKEY_INVALID";
+    ok = false;
+  }
+  if (ok && !(mbedtls_mpi_exp_mod(&S, &Y, &X, &P, NULL) == 0 &&
+              mbedtls_mpi_cmp_int(&S, 1) > 0 && mbedtls_mpi_cmp_mpi(&S, &bound) < 0))
+    ok = false;
+  ScrDyn *secret = NULL;
+  if (ok) {
+    size_t n = mbedtls_mpi_size(&P);
+    unsigned char *out = malloc(n ? n : 1);
+    if (!out) scr_trap("scriptc: out of memory\n");
+    if (mbedtls_mpi_write_binary(&S, out, n) == 0) secret = sp_dyn_buffer(out, n);
+    mbedtls_platform_zeroize(out, n);
+    free(out);
+  }
+  if (X.MBEDTLS_PRIVATE(p))
+    mbedtls_platform_zeroize(X.MBEDTLS_PRIVATE(p), X.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+  mbedtls_mpi_free(&P);
+  mbedtls_mpi_free(&X);
+  mbedtls_mpi_free(&Y);
+  mbedtls_mpi_free(&S);
+  mbedtls_mpi_free(&bound);
+  if (owned) {
+    mbedtls_platform_zeroize(peer, peer_len);
+    free(peer);
+  }
+  if (!secret) {
+    if (private_invalid)
+      sp_throw_openssl("02800080", "Diffie-Hellman routines", "invalid secret",
+                       "ERR_OSSL_DH_INVALID_SECRET", props);
+    else if (uncoded_failure)
+      scr_throw_error_msg(SCR_ERR_ERROR, "Deriving bits failed", 20);
+    else if (check_node)
+      sp_throw_openssl(check_code, "Diffie-Hellman routines", check_reason, check_node, props);
+    else
+      sp_dh_failed(props);
+  }
+  return secret;
+}
+
 static ScrDyn *sp_dh_compute(SpKey *priv, SpKey *pub, bool props) {
+  if (sp_is_dh(priv) && sp_is_dh(pub)) return sp_dh_agree(priv, pub, props);
   if (sp_is_x448(priv) && sp_is_x448(pub)) {
     uint8_t out[56];
     if (!sp_x448(priv->x448_seed, pub->x448_pub, out)) {
@@ -6852,7 +9364,7 @@ ScrDyn *scr_crypto_diffie_hellman(ScrDyn *options, ScrDyn *callback) {
   SpKey *a = sp_key_of(private_value), *b = sp_key_of(public_value);
   if (a && b && a->private_key) {
     const char *ta = sp_type_name(a), *tb = sp_type_name(b);
-    if (strcmp(ta, tb) != 0 || (!sp_is_ec(a) && !sp_is_x(a) && !sp_is_x448(a))) {
+    if (strcmp(ta, tb) != 0 || (!sp_is_ec(a) && !sp_is_x(a) && !sp_is_x448(a) && !sp_is_dh(a))) {
       scr_pki_throw_fmt(SCR_ERR_ERROR, "ERR_CRYPTO_INCOMPATIBLE_KEY",
                         "Incompatible key types for Diffie-Hellman: %s and %s", ta, tb);
       goto done;
@@ -6931,6 +9443,17 @@ ScrBytes *scr_pki_key_exponent(const ScrPkiKey *key) {
 ScrPkiKey *scr_pki_key_parse_der(const uint8_t *der, size_t len, bool private_key) {
   SpKey *mlkem = sp_mlkem_from_der(der, len, private_key);
   if (mlkem) return mlkem;
+  SpKey *dh = sp_dh_from_der(der, len, private_key);
+  if (dh) return dh;
+  if (!private_key) {
+    /* createPublicKey also reads a private key's encodings. */
+    SpKey *priv = sp_dh_from_der(der, len, true);
+    if (priv) {
+      SpKey *pub = sp_public_of(priv);
+      sp_key_release(priv);
+      return pub;
+    }
+  }
   if ((private_key && len == 48 &&
        (memcmp(der, sp_ed_pkcs8_prefix, 16) == 0 || memcmp(der, sp_x_pkcs8_prefix, 16) == 0)) ||
       (private_key && len == 72 && memcmp(der, sp_x448_pkcs8_prefix, 16) == 0) ||
@@ -7665,6 +10188,76 @@ void scr_pki_mlkem_expected_private(void) {
                     "Invalid key object type public, expected private.");
 }
 
+static bool sp_mlkem_known_level(int level) {
+  return level == 512 || level == 768 || level == 1024;
+}
+
+/* WebCrypto's ML-KEM key material (scr_webcrypto_pki.c): a fresh pair, a key
+ * from the raw public key or the 64-byte seed, and those encodings back. */
+int scr_pki_mlkem_level(const ScrPkiKey *key) {
+  return key && key->mlkem ? key->mlkem_level : 0;
+}
+
+size_t scr_pki_mlkem_public_len(int level) {
+  return sp_mlkem_known_level(level) ? sp_mlkem_pk_bytes(level) : 0;
+}
+
+ScrPkiKey *scr_pki_mlkem_generate(int level) {
+  if (!sp_mlkem_known_level(level) || !scr_pki_mlkem_core) return NULL;
+  SpKey *k = sp_key_alloc(true);
+  k->mlkem = true;
+  k->mlkem_level = level;
+  sp_random(NULL, k->mlkem_seed, 64);
+  if (!scr_pki_mlkem_core->keypair_derand(level, k->mlkem_pk, k->mlkem_sk, k->mlkem_seed)) {
+    sp_key_release(k);
+    return NULL;
+  }
+  return k;
+}
+
+ScrPkiKey *scr_pki_mlkem_from_raw(int level, bool public_key, const uint8_t *bytes, size_t len) {
+  if (!sp_mlkem_known_level(level) || !scr_pki_mlkem_core || !bytes) return NULL;
+  SpKey *k = sp_key_alloc(!public_key);
+  k->mlkem = true;
+  k->mlkem_level = level;
+  bool ok = false;
+  if (public_key) {
+    size_t n = sp_mlkem_pk_bytes(level);
+    ok = len == n;
+    if (ok) {
+      memcpy(k->mlkem_pk, bytes, n);
+      ok = sp_mlkem_pk_canonical(level, k->mlkem_pk);
+    }
+  } else {
+    /* The private encoding is the 64-byte FIPS 203 seed. */
+    ok = len == 64;
+    if (ok) {
+      memcpy(k->mlkem_seed, bytes, 64);
+      ok = scr_pki_mlkem_core->keypair_derand(level, k->mlkem_pk, k->mlkem_sk, k->mlkem_seed);
+    }
+  }
+  if (!ok) {
+    sp_key_release(k);
+    return NULL;
+  }
+  return k;
+}
+
+ScrBytes *scr_pki_mlkem_raw_public(const ScrPkiKey *key) {
+  if (!key || !key->mlkem) return NULL;
+  size_t n = sp_mlkem_pk_bytes(key->mlkem_level);
+  ScrBytes *out = scr_bytes_new(SCR_BYTES_U8, (double)n);
+  memcpy(out->data, key->mlkem_pk, n);
+  return out;
+}
+
+ScrBytes *scr_pki_mlkem_raw_seed(const ScrPkiKey *key) {
+  if (!key || !key->mlkem || !key->private_key) return NULL;
+  ScrBytes *out = scr_bytes_new(SCR_BYTES_U8, 64);
+  memcpy(out->data, key->mlkem_seed, 64);
+  return out;
+}
+
 ScrDyn *scr_pki_mlkem_encapsulate(const ScrPkiKey *key) {
   size_t ct_len = sp_mlkem_ct_bytes(key->mlkem_level);
   unsigned char seed[32], shared[32];
@@ -8341,5 +10934,568 @@ ScrBytes *scr_crypto_spkac_public_key(ScrDyn *spkac, ScrDyn *encoding) {
   }
   free(der);
   scr_bytes_release(input);
+  return out;
+}
+
+/* ── PKCS#12 (crypto.parsePKCS12) ─────────────────────────────────────── */
+
+/* The content types and bag ids a PKCS#12 bundle names: PKCS#7 data and
+ * encryptedData, and the keyBag, pkcs8ShroudedKeyBag, certBag and
+ * safeContentsBag of PKCS#12, with the x509Certificate certificate type. */
+static const unsigned char sp_p12_oid_data[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01};
+static const unsigned char sp_p12_oid_encrypted_data[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x06};
+static const unsigned char sp_p12_oid_key_bag[] = {0x2a, 0x86, 0x48, 0x86, 0xf7,
+                                                   0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x01};
+static const unsigned char sp_p12_oid_shrouded[] = {0x2a, 0x86, 0x48, 0x86, 0xf7,
+                                                   0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x02};
+static const unsigned char sp_p12_oid_cert_bag[] = {0x2a, 0x86, 0x48, 0x86, 0xf7,
+                                                   0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x03};
+static const unsigned char sp_p12_oid_safe_contents_bag[] = {0x2a, 0x86, 0x48, 0x86, 0xf7,
+                                                             0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x06};
+static const unsigned char sp_p12_oid_x509_cert[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01};
+
+/* A parsed bundle: the first private key's PKCS#8 encoding and every
+ * certificate's DER, both owned. The MAC was verified before these were
+ * collected, as OpenSSL's PKCS12_parse does. */
+typedef struct {
+  unsigned char *key;
+  size_t key_len;
+  unsigned char **certs;
+  size_t *cert_lens;
+  size_t cert_count;
+  size_t cert_cap;
+} SpP12Contents;
+
+/* The parse's verdicts: 0 parsed; 1 not a PKCS#12 structure; 2 the MAC did
+ * not verify; 3 an algorithm this build does not decrypt; 4 the passphrase
+ * did not decrypt the content. */
+enum {
+  SP_P12_OK,
+  SP_P12_NOT_RECOGNIZED,
+  SP_P12_MAC_FAILURE,
+  SP_P12_UNSUPPORTED,
+  SP_P12_BAD_DECRYPT,
+  SP_P12_TOO_MANY_ITERATIONS
+};
+
+/* A bundle can nest a safeContentsBag (or an encrypted SafeContents) inside
+ * another; a real tool nests a level or two, and parsing an attacker's
+ * arbitrarily deep chain recursively would spend the stack on its bytes. */
+enum { SP_P12_MAX_DEPTH = 16 };
+
+
+
+static void sp_p12_free(SpP12Contents *c) {
+  if (c->key) {
+    mbedtls_platform_zeroize(c->key, c->key_len);
+    free(c->key);
+  }
+  for (size_t i = 0; i < c->cert_count; i++) free(c->certs[i]);
+  free(c->certs);
+  free(c->cert_lens);
+  memset(c, 0, sizeof *c);
+}
+
+static bool sp_p12_copy(unsigned char **out, const unsigned char *der, size_t len) {
+  unsigned char *copy = malloc(len ? len : 1);
+  if (!copy) scr_trap("scriptc: out of memory\n");
+  if (len) memcpy(copy, der, len);
+  *out = copy;
+  return true;
+}
+
+static bool sp_p12_set_key(SpP12Contents *c, const unsigned char *der, size_t len) {
+  /* OpenSSL keeps the first private key it meets; later bags are ignored. */
+  if (c->key) return true;
+  c->key_len = len;
+  return sp_p12_copy(&c->key, der, len);
+}
+
+static bool sp_p12_add_cert(SpP12Contents *c, const unsigned char *der, size_t len) {
+  if (c->cert_count == c->cert_cap) {
+    size_t cap = c->cert_cap ? c->cert_cap * 2 : 4;
+    unsigned char **certs = realloc(c->certs, cap * sizeof *certs);
+    size_t *lens = realloc(c->cert_lens, cap * sizeof *lens);
+    if (!certs || !lens) scr_trap("scriptc: out of memory\n");
+    c->certs = certs;
+    c->cert_lens = lens;
+    c->cert_cap = cap;
+  }
+  c->cert_lens[c->cert_count] = len;
+  sp_p12_copy(&c->certs[c->cert_count], der, len);
+  c->cert_count++;
+  return true;
+}
+
+/* One CertBag's DER (the SEQUENCE inside its bagValue): an x509Certificate's
+ * OCTET STRING joins the bundle's certificates; other certificate types are
+ * ignored, as OpenSSL ignores every bag it does not know. */
+static int sp_p12_cert_bag(SpP12Contents *c, const unsigned char *der, size_t len) {
+  unsigned char *p = (unsigned char *)der;
+  const unsigned char *end = der + len;
+  size_t n;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0) return SP_P12_NOT_RECOGNIZED;
+  end = p + n;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_OID) != 0) return SP_P12_NOT_RECOGNIZED;
+  bool x509 = n == sizeof sp_p12_oid_x509_cert && memcmp(p, sp_p12_oid_x509_cert, n) == 0;
+  p += n;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_ASN1_CONSTRUCTED) != 0)
+    return SP_P12_NOT_RECOGNIZED;
+  if (!x509) return SP_P12_OK;
+  unsigned char *q = p;
+  const unsigned char *value_end = p + n;
+  size_t cert_len;
+  if (mbedtls_asn1_get_tag(&q, value_end, &cert_len, MBEDTLS_ASN1_OCTET_STRING) != 0)
+    return SP_P12_NOT_RECOGNIZED;
+  sp_p12_add_cert(c, q, cert_len);
+  return SP_P12_OK;
+}
+
+/* A plaintext SafeContents: its SafeBags' keys and certificates. */
+static int sp_p12_safe_contents(SpP12Contents *c, const unsigned char *der, size_t len,
+                                const unsigned char *pass, size_t pass_len, bool terminate,
+                                int depth) {
+  if (depth > SP_P12_MAX_DEPTH) return SP_P12_NOT_RECOGNIZED;
+  unsigned char *p = (unsigned char *)der;
+  const unsigned char *end = der + len;
+  size_t n;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0) return SP_P12_NOT_RECOGNIZED;
+  end = p + n;
+  while (p < end) {
+    if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0) return SP_P12_NOT_RECOGNIZED;
+    unsigned char *bag_end = p + n;
+    size_t oid_len;
+    if (mbedtls_asn1_get_tag(&p, bag_end, &oid_len, MBEDTLS_ASN1_OID) != 0) return SP_P12_NOT_RECOGNIZED;
+    const unsigned char *oid = p;
+    p += oid_len;
+    size_t value_len;
+    if (mbedtls_asn1_get_tag(&p, bag_end, &value_len,
+                             MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_ASN1_CONSTRUCTED) != 0)
+      return SP_P12_NOT_RECOGNIZED;
+    const unsigned char *value = p;
+    int verdict = SP_P12_OK;
+    if (oid_len == sizeof sp_p12_oid_key_bag && memcmp(oid, sp_p12_oid_key_bag, oid_len) == 0) {
+      sp_p12_set_key(c, value, value_len);
+    } else if (oid_len == sizeof sp_p12_oid_shrouded && memcmp(oid, sp_p12_oid_shrouded, oid_len) == 0) {
+      unsigned char *plain = NULL;
+      size_t plain_len = 0;
+      int r = sp_decrypt_pkcs8(value, value_len, pass, pass_len, terminate, &plain, &plain_len);
+      if (r == -2) verdict = SP_P12_UNSUPPORTED;
+      else if (r == -3) verdict = SP_P12_TOO_MANY_ITERATIONS;
+      else if (r < 0) verdict = SP_P12_BAD_DECRYPT;
+      else if (r == 0) verdict = SP_P12_NOT_RECOGNIZED;
+      else sp_p12_set_key(c, plain, plain_len);
+      if (plain) {
+        mbedtls_platform_zeroize(plain, plain_len);
+        free(plain);
+      }
+    } else if (oid_len == sizeof sp_p12_oid_cert_bag && memcmp(oid, sp_p12_oid_cert_bag, oid_len) == 0) {
+      verdict = sp_p12_cert_bag(c, value, value_len);
+    } else if (oid_len == sizeof sp_p12_oid_safe_contents_bag &&
+               memcmp(oid, sp_p12_oid_safe_contents_bag, oid_len) == 0) {
+      /* A safeContentsBag holds another plaintext SafeContents: OpenSSL
+       * collects every key and certificate in it. */
+      verdict = sp_p12_safe_contents(c, value, value_len, pass, pass_len, terminate, depth + 1);
+    }
+    if (verdict != SP_P12_OK) return verdict;
+    p = bag_end;
+  }
+  return SP_P12_OK;
+}
+
+/* An encryptedData ContentInfo's value: EncryptedData, whose decrypted
+ * encryptedContent is a SafeContents. */
+static int sp_p12_encrypted_data(SpP12Contents *c, const unsigned char *der, size_t len,
+                                 const unsigned char *pass, size_t pass_len, bool terminate,
+                                 int depth) {
+  if (depth > SP_P12_MAX_DEPTH) return SP_P12_NOT_RECOGNIZED;
+  unsigned char *p = (unsigned char *)der;
+  const unsigned char *end = der + len;
+  size_t n;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0) return SP_P12_NOT_RECOGNIZED;
+  end = p + n;
+  int version;
+  if (mbedtls_asn1_get_int(&p, end, &version) != 0 || version != 0) return SP_P12_NOT_RECOGNIZED;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0) return SP_P12_NOT_RECOGNIZED;
+  const unsigned char *info_end = p + n;
+  size_t oid_len;
+  if (mbedtls_asn1_get_tag(&p, info_end, &oid_len, MBEDTLS_ASN1_OID) != 0) return SP_P12_NOT_RECOGNIZED;
+  if (oid_len != sizeof sp_p12_oid_data || memcmp(p, sp_p12_oid_data, oid_len) != 0)
+    return SP_P12_NOT_RECOGNIZED;
+  p += oid_len;
+  mbedtls_asn1_buf alg, params;
+  if (mbedtls_asn1_get_alg(&p, info_end, &alg, &params) != 0) return SP_P12_NOT_RECOGNIZED;
+  if (p >= info_end) return SP_P12_NOT_RECOGNIZED;
+  size_t ct_len;
+  if (mbedtls_asn1_get_tag(&p, info_end, &ct_len, MBEDTLS_ASN1_CONTEXT_SPECIFIC) != 0)
+    return SP_P12_NOT_RECOGNIZED;
+  unsigned char *plain = NULL;
+  size_t plain_len = 0;
+  int r = sp_decrypt_alg(&alg, &params, p, ct_len, pass, pass_len, terminate, &plain, &plain_len);
+  if (r == -2) return SP_P12_UNSUPPORTED;
+  if (r == -3) return SP_P12_TOO_MANY_ITERATIONS;
+  if (r < 0) return SP_P12_BAD_DECRYPT;
+  if (r == 0) return SP_P12_NOT_RECOGNIZED;
+  int verdict = sp_p12_safe_contents(c, plain, plain_len, pass, pass_len, terminate, depth + 1);
+  mbedtls_platform_zeroize(plain, plain_len);
+  free(plain);
+  return verdict;
+}
+
+/* The AuthenticatedSafe inside authSafe: each ContentInfo is a plaintext
+ * SafeContents or an encrypted one. */
+static int sp_p12_auth_safe(SpP12Contents *c, const unsigned char *der, size_t len,
+                            const unsigned char *pass, size_t pass_len, bool terminate,
+                            int depth) {
+  if (depth > SP_P12_MAX_DEPTH) return SP_P12_NOT_RECOGNIZED;
+  unsigned char *p = (unsigned char *)der;
+  const unsigned char *end = der + len;
+  size_t n;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0) return SP_P12_NOT_RECOGNIZED;
+  end = p + n;
+  while (p < end) {
+    if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0) return SP_P12_NOT_RECOGNIZED;
+    unsigned char *ci_end = p + n;
+    size_t oid_len;
+    if (mbedtls_asn1_get_tag(&p, ci_end, &oid_len, MBEDTLS_ASN1_OID) != 0) return SP_P12_NOT_RECOGNIZED;
+    const unsigned char *oid = p;
+    p += oid_len;
+    size_t value_len;
+    if (mbedtls_asn1_get_tag(&p, ci_end, &value_len,
+                             MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_ASN1_CONSTRUCTED) != 0)
+      return SP_P12_NOT_RECOGNIZED;
+    int verdict = SP_P12_OK;
+    if (oid_len == sizeof sp_p12_oid_data && memcmp(oid, sp_p12_oid_data, oid_len) == 0) {
+      unsigned char *q = p;
+      const unsigned char *value_end = p + value_len;
+      size_t contents_len;
+      if (mbedtls_asn1_get_tag(&q, value_end, &contents_len, MBEDTLS_ASN1_OCTET_STRING) != 0)
+        return SP_P12_NOT_RECOGNIZED;
+      verdict = sp_p12_safe_contents(c, q, contents_len, pass, pass_len, terminate, depth + 1);
+    } else if (oid_len == sizeof sp_p12_oid_encrypted_data &&
+               memcmp(oid, sp_p12_oid_encrypted_data, oid_len) == 0) {
+      verdict = sp_p12_encrypted_data(c, p, value_len, pass, pass_len, terminate, depth + 1);
+    } else {
+      verdict = SP_P12_UNSUPPORTED;
+    }
+    if (verdict != SP_P12_OK) return verdict;
+    p = ci_end;
+  }
+  return SP_P12_OK;
+}
+
+/* Verify a PFX's MacData over the authSafe octets, as PKCS12_verify_mac
+ * does: the key is the PKCS#12 KDF's id-3 run with the MacData digest. */
+static int sp_p12_verify_mac(const unsigned char *authsafe, size_t authsafe_len,
+                             const unsigned char *mac_data, size_t mac_len, const unsigned char *pass,
+                             size_t pass_len, bool terminate) {
+  unsigned char *p = (unsigned char *)mac_data;
+  const unsigned char *end = mac_data + mac_len;
+  size_t n;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+    return SP_P12_NOT_RECOGNIZED;
+  end = p + n;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0)
+    return SP_P12_NOT_RECOGNIZED;
+  unsigned char *digest_info_end = p + n;
+  mbedtls_asn1_buf md_oid, md_params;
+  if (mbedtls_asn1_get_alg(&p, digest_info_end, &md_oid, &md_params) != 0) return SP_P12_NOT_RECOGNIZED;
+  size_t digest_len;
+  if (mbedtls_asn1_get_tag(&p, digest_info_end, &digest_len, MBEDTLS_ASN1_OCTET_STRING) != 0)
+    return SP_P12_NOT_RECOGNIZED;
+  const unsigned char *digest = p;
+  p = digest_info_end;
+  size_t salt_len;
+  if (mbedtls_asn1_get_tag(&p, end, &salt_len, MBEDTLS_ASN1_OCTET_STRING) != 0) return SP_P12_NOT_RECOGNIZED;
+  const unsigned char *salt = p;
+  p += salt_len;
+  int iterations = 1;
+  if (p < end && mbedtls_asn1_get_int(&p, end, &iterations) != 0) return SP_P12_NOT_RECOGNIZED;
+  if (iterations < 1) return SP_P12_NOT_RECOGNIZED;
+  if (iterations > SP_P12_MAX_ITERATIONS) return SP_P12_TOO_MANY_ITERATIONS;
+  mbedtls_md_type_t md_type;
+  if (mbedtls_oid_get_md_alg(&md_oid, &md_type) != 0) return SP_P12_UNSUPPORTED;
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(md_type);
+  if (!info) return SP_P12_UNSUPPORTED;
+  size_t md_len = (size_t)mbedtls_md_get_size(info);
+  if (digest_len != md_len) return SP_P12_MAC_FAILURE;
+  unsigned char key[64], mac[64];
+  if (!sp_pkcs12_kdf_digest(info, sp_md_block_size(md_type), pass, pass_len, salt, salt_len, 3,
+                            (unsigned)iterations, terminate, key, md_len))
+    return SP_P12_NOT_RECOGNIZED;
+  int r = mbedtls_md_hmac(info, key, md_len, authsafe, authsafe_len, mac);
+  mbedtls_platform_zeroize(key, sizeof key);
+  if (r != 0) return SP_P12_NOT_RECOGNIZED;
+  unsigned diff = 0;
+  for (size_t i = 0; i < md_len; i++) diff |= (unsigned)(mac[i] ^ digest[i]);
+  mbedtls_platform_zeroize(mac, sizeof mac);
+  return diff == 0 ? SP_P12_OK : SP_P12_MAC_FAILURE;
+}
+
+/* Parse a DER PKCS#12 PFX: the MAC first, then every ContentInfo's
+ * SafeContents. */
+static int sp_p12_parse(SpP12Contents *c, const unsigned char *der, size_t len,
+                        const unsigned char *pass, size_t pass_len) {
+  unsigned char *p = (unsigned char *)der;
+  const unsigned char *end = der + len;
+  size_t n;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0) return SP_P12_NOT_RECOGNIZED;
+  end = p + n;
+  /* OpenSSL's d2i_PKCS12 accepts any version; PKCS12_parse never checks it. */
+  int version;
+  if (mbedtls_asn1_get_int(&p, end, &version) != 0) return SP_P12_NOT_RECOGNIZED;
+  (void)version;
+  if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) != 0) return SP_P12_NOT_RECOGNIZED;
+  unsigned char *ci_end = p + n;
+  size_t oid_len, value_len;
+  if (mbedtls_asn1_get_tag(&p, ci_end, &oid_len, MBEDTLS_ASN1_OID) != 0) return SP_P12_NOT_RECOGNIZED;
+  if (oid_len != sizeof sp_p12_oid_data || memcmp(p, sp_p12_oid_data, oid_len) != 0)
+    return SP_P12_NOT_RECOGNIZED;
+  p += oid_len;
+  if (mbedtls_asn1_get_tag(&p, ci_end, &value_len,
+                           MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_ASN1_CONSTRUCTED) != 0)
+    return SP_P12_NOT_RECOGNIZED;
+  unsigned char *q = p;
+  const unsigned char *value_end = p + value_len;
+  size_t authsafe_len;
+  if (mbedtls_asn1_get_tag(&q, value_end, &authsafe_len, MBEDTLS_ASN1_OCTET_STRING) != 0)
+    return SP_P12_NOT_RECOGNIZED;
+  const unsigned char *authsafe = q;
+  p = ci_end;
+  /* OpenSSL's conversions carry a trailing zero BMP unit; some tools write
+   * the NULL-password form instead, with no password block at all. Accept
+   * both when the bundle has no passphrase: the MAC decides which one the
+   * bundle used, and the same form decrypts its contents. A bundle without a
+   * MAC is tried with the standard form first. */
+  bool terminate = true;
+  if (p < end) {
+    const unsigned char *mac_data = p;
+    size_t mac_len = (size_t)(end - p);
+    int verdict = sp_p12_verify_mac(authsafe, authsafe_len, mac_data, mac_len, pass, pass_len, true);
+    if (verdict == SP_P12_MAC_FAILURE && pass_len == 0) {
+      terminate = false;
+      verdict = sp_p12_verify_mac(authsafe, authsafe_len, mac_data, mac_len, pass, pass_len, false);
+    }
+    if (verdict != SP_P12_OK) return verdict;
+  }
+  int verdict = sp_p12_auth_safe(c, authsafe, authsafe_len, pass, pass_len, terminate, 0);
+  if (verdict == SP_P12_BAD_DECRYPT && pass_len == 0 && terminate) {
+    sp_p12_free(c);
+    verdict = sp_p12_auth_safe(c, authsafe, authsafe_len, pass, pass_len, false, 0);
+  }
+  return verdict;
+}
+
+/* Whether `cert_der` carries the public half of `key`, as OpenSSL's
+ * X509_check_private_key decides a bundle's matching certificate: the
+ * parsed public keys compare, so a compressed EC point in the certificate
+ * matches the same point written uncompressed by the key. NULL keeps
+ * Node's answer for a certificate whose key this build cannot parse: it
+ * is not the matching one. */
+static bool sp_p12_cert_matches(SpKey *key, const unsigned char *cert_der, size_t cert_len) {
+  const unsigned char *spki;
+  size_t spki_len;
+  if (!sp_cert_spki(cert_der, cert_len, &spki, &spki_len)) return false;
+  SpKey *cert = sp_parse(spki, spki_len, false);
+  if (!cert) {
+    if (scr_exc_pending()) scr_caught_release(scr_exc_take());
+    return false;
+  }
+  bool same = false;
+  if (sp_is_ed(key) || sp_is_ed(cert)) {
+    same = sp_is_ed(key) && sp_is_ed(cert) && memcmp(key->ed_pub, cert->ed_pub, 32) == 0;
+  } else if (mbedtls_pk_get_type(&key->pk) == mbedtls_pk_get_type(&cert->pk)) {
+    SpKey *pub = key->private_key ? sp_public_of(key) : key;
+    if (pub) {
+      unsigned char *a = malloc(SP_DER_MAX), *b = malloc(SP_DER_MAX);
+      if (!a || !b) scr_trap("scriptc: out of memory\n");
+      int na = sp_write_spki_der(pub, a, SP_DER_MAX);
+      int nb = sp_write_spki_der(cert, b, SP_DER_MAX);
+      same = na > 0 && na == nb && memcmp(a + SP_DER_MAX - na, b + SP_DER_MAX - nb, (size_t)na) == 0;
+      free(a);
+      free(b);
+      if (pub != key) sp_key_release(pub);
+    }
+  }
+  sp_key_release(cert);
+  return same;
+}
+
+/* The passphrase of a parsePKCS12 options bag: NULL when absent, with the
+ * Node error pending on a value that is not a string or buffer source or
+ * that holds a NUL byte. */
+static bool sp_p12_passphrase(const ScrDyn *options, ScrBytes **out) {
+  *out = NULL;
+  /* The member may be a statically typed value (a record or Buffer
+   * capsule); sp_plain materializes it. */
+  ScrDyn *passphrase = sp_plain(sp_opt(options, "passphrase"));
+  if (passphrase->kind == SCR_DYN_UNDEF) {
+    scr_dyn_release(passphrase);
+    return true;
+  }
+  ScrBytes *pass = sp_source_bytes(passphrase, NULL);
+  if (!pass) {
+    scr_dyn_prop_type_fail("options.passphrase",
+                           "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView",
+                           passphrase);
+    scr_dyn_release(passphrase);
+    return false;
+  }
+  size_t len = (size_t)scr_bytes_byte_len(pass);
+  for (size_t i = 0; i < len; i++) {
+    if (pass->data[i] == 0) {
+      /* OpenSSL reads the passphrase as a C string, so an embedded NUL would
+       * truncate it; Node rejects it instead of opening the bundle with a
+       * shorter password. */
+      ScrStr *received = sp_received(passphrase, false);
+      scr_pki_throw_fmt(SCR_ERR_TYPE, "ERR_INVALID_ARG_VALUE",
+                        "The property 'options.passphrase' must not contain null bytes. Received %.*s",
+                        (int)received->len, received->data);
+      scr_str_release(received);
+      scr_bytes_release(pass);
+      scr_dyn_release(passphrase);
+      return false;
+    }
+  }
+  scr_dyn_release(passphrase);
+  *out = pass;
+  return true;
+}
+
+/* crypto.parsePKCS12(bundle, options): Node's checks, then the parsed
+ * bundle as the lowering's three-part handle — [key object or null, the
+ * matching certificate's DER or null, every other certificate's DER]. The
+ * parts are read by scr_crypto_pkcs12_key, scr_crypto_pkcs12_der and
+ * scr_crypto_pkcs12_count, which the frontend composes into Node's result
+ * record. */
+ScrDyn *scr_crypto_parse_pkcs12(ScrDyn *bundle, ScrDyn *options) {
+  if (!(bundle->kind == SCR_DYN_BYTES || bundle->kind == SCR_DYN_TYPED_REF ||
+        scr_buffer_storage_is(bundle))) {
+    scr_dyn_arg_type_fail("bundle", "an instance of ArrayBuffer, TypedArray, DataView, or Buffer", bundle);
+    return NULL;
+  }
+  /* A statically typed options object arrives as a record capsule; its
+   * members are read from the materialized plain object. */
+  ScrDyn *opts = options->kind == SCR_DYN_UNDEF ? NULL : sp_plain(options);
+  if (options->kind != SCR_DYN_UNDEF && opts == NULL) return NULL;
+  if (opts != NULL && !sp_check_object(opts, "options")) {
+    scr_dyn_release(opts);
+    return NULL;
+  }
+  ScrBytes *pass = NULL;
+  bool pass_ok = opts == NULL || sp_p12_passphrase(opts, &pass);
+  if (opts) scr_dyn_release(opts);
+  if (!pass_ok) return NULL;
+  ScrBytes *view = scr_bytes_buffer_source(bundle);
+  if (!view) {
+    if (pass) scr_bytes_release(pass);
+    return NULL;
+  }
+  size_t der_len = (size_t)scr_bytes_byte_len(view);
+  unsigned char *der = malloc(der_len ? der_len : 1);
+  if (!der) scr_trap("scriptc: out of memory\n");
+  if (der_len) memcpy(der, view->data, der_len);
+  scr_bytes_release(view);
+  SpP12Contents contents;
+  memset(&contents, 0, sizeof contents);
+  int verdict = sp_p12_parse(&contents, der, der_len, pass ? pass->data : NULL,
+                             pass ? (size_t)scr_bytes_byte_len(pass) : 0);
+  if (pass) scr_bytes_release(pass);
+  free(der);
+  if (verdict != SP_P12_OK) {
+    sp_p12_free(&contents);
+    switch (verdict) {
+      case SP_P12_MAC_FAILURE:
+        sp_throw_openssl("11800071", "PKCS12 routines", "mac verify failure",
+                         "ERR_OSSL_PKCS12_MAC_VERIFY_FAILURE", true);
+        break;
+      case SP_P12_UNSUPPORTED:
+        sp_throw(SCR_ERR_ERROR, "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+                 "PKCS#12 bundle uses an unsupported algorithm; it may require the OpenSSL legacy provider");
+        break;
+      case SP_P12_TOO_MANY_ITERATIONS:
+        sp_throw(SCR_ERR_ERROR, "ERR_CRYPTO_OPERATION_FAILED",
+                 "PKCS#12 bundle asks for more key-derivation iterations than this build performs");
+        break;
+      case SP_P12_BAD_DECRYPT:
+        sp_throw_openssl("1C800064", "Provider routines", "bad decrypt", "ERR_OSSL_BAD_DECRYPT", true);
+        break;
+      default:
+        sp_throw(SCR_ERR_ERROR, "ERR_CRYPTO_OPERATION_FAILED",
+                 "Input is not a valid PKCS#12 structure");
+        break;
+    }
+    return NULL;
+  }
+  ScrDyn *key = scr_dyn_new_null();
+  if (contents.key) {
+    SpKey *parsed = sp_parse_with(contents.key, contents.key_len, true, NULL);
+    if (!parsed) {
+      sp_p12_free(&contents);
+      return NULL;
+    }
+    key = sp_key_box(parsed);
+  }
+  /* The certificate matching the private key is `certificate`; every other
+   * certificate, in bundle order, is an additional one. */
+  size_t leaf = SIZE_MAX;
+  SpKey *key_of = sp_key_of(key);
+  if (key_of) {
+    for (size_t i = 0; i < contents.cert_count; i++) {
+      if (sp_p12_cert_matches(key_of, contents.certs[i], contents.cert_lens[i])) {
+        leaf = i;
+        break;
+      }
+    }
+  }
+  ScrDyn *parts = scr_dyn_new_arr();
+  scr_dyn_arr_push(parts, key);
+  if (leaf != SIZE_MAX) scr_dyn_arr_push(parts, sp_dyn_buffer(contents.certs[leaf], contents.cert_lens[leaf]));
+  else scr_dyn_arr_push(parts, scr_dyn_new_null());
+  ScrDyn *extras = scr_dyn_new_arr();
+  for (size_t i = 0; i < contents.cert_count; i++)
+    if (i != leaf) scr_dyn_arr_push(extras, sp_dyn_buffer(contents.certs[i], contents.cert_lens[i]));
+  scr_dyn_arr_push(parts, extras);
+  sp_p12_free(&contents);
+  return parts;
+}
+
+/** The private key handle of a parsed bundle, or null. */
+ScrDyn *scr_crypto_pkcs12_key(ScrDyn *parts) { return scr_dyn_arr_at(parts, 0); }
+
+/** How many additional certificates a parsed bundle holds. */
+double scr_crypto_pkcs12_count(ScrDyn *parts) {
+  ScrDyn *extras = scr_dyn_arr_at(parts, 2);
+  double count = scr_dyn_arr_len(extras);
+  scr_dyn_release(extras);
+  return count;
+}
+
+/** The DER of `which`'s certificate (-1 the matching one, 0.. the additional
+ * ones), or empty bytes when the bundle has none. */
+ScrBytes *scr_crypto_pkcs12_der(ScrDyn *parts, double which) {
+  ScrDyn *item;
+  if (which < 0) {
+    item = scr_dyn_arr_at(parts, 1);
+  } else {
+    ScrDyn *extras = scr_dyn_arr_at(parts, 2);
+    item = scr_dyn_arr_at(extras, which);
+    scr_dyn_release(extras);
+  }
+  ScrBytes *out;
+  if (item == NULL || item->kind == SCR_DYN_NULL) {
+    out = scr_bytes_new(SCR_BYTES_U8, 0);
+  } else {
+    ScrBytes *view = scr_bytes_buffer_source(item);
+    if (!view) {
+      scr_dyn_release(item);
+      return NULL;
+    }
+    size_t len = (size_t)scr_bytes_byte_len(view);
+    out = scr_bytes_new(SCR_BYTES_U8, (double)len);
+    if (len) memcpy(out->data, view->data, len);
+    scr_bytes_release(view);
+  }
+  scr_dyn_release(item);
   return out;
 }

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/string-bigint-spread-and-lastindexof.mjs"
+ ],
+ "diags": []
+}

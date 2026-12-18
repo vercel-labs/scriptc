@@ -38,6 +38,7 @@
  * faults. SCRIPTC_REGION_STATS=1 reports every release attempt on stderr. */
 
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -202,6 +203,10 @@ struct ScrRgnWalk {
   ScrRgnEntry *ents;
   size_t nents, cap_ents;
   size_t singles; /* owned objects walked without an entry */
+  /* Set for the walk of a region that pins (its contents are never freed):
+   * name every dynamic value the walk reaches for LeakSanitizer, whose
+   * reachability scan cannot see the cell word a layout slot holds. */
+  bool keep_immortal;
   size_t *hash; /* open addressing: entry index + 1 */
   size_t cap_hash;
   void **owned; /* the entries' objects, as a set (scr_rgn_owned_set) */
@@ -768,7 +773,8 @@ static ScrRgnSlotKind scr_rgn_slot_kind(void (*release)(void *)) {
   if (release == scr_map_release_v) return (ScrRgnSlotKind){SCR_RGN_W_MAP, NULL};
   if (release == scr_union_release_v) return (ScrRgnSlotKind){SCR_RGN_W_UNION, NULL};
   if (release == scr_closure_release_v) return (ScrRgnSlotKind){SCR_RGN_W_CLOSURE, NULL};
-  if (release == scr_dyn_release_v) return (ScrRgnSlotKind){SCR_RGN_W_DYN, NULL};
+  if (scr_dyn_consumer_ops_acquire() != NULL && release == scr_dyn_consumer_ops_acquire()->release_v)
+    return (ScrRgnSlotKind){SCR_RGN_W_DYN, NULL};
   const ScrRgnType *ty = scr_rgn_type_of(release);
   if (!ty) return (ScrRgnSlotKind){SCR_RGN_S_NONE, NULL};
   if (!ty->walk) return (ScrRgnSlotKind){SCR_RGN_S_REF, NULL};
@@ -811,13 +817,17 @@ static void scr_rgn_walk_arr(ScrRgnWalk *w, ScrArr *a) {
    * for every element type: visit it before the element-type guard, or the
    * reference reads as an outside one and the region is retained. */
   if (scr_arr_ext_of(a)) scr_rgn_enter(w, scr_arr_ext_of(a)->metadata, SCR_RGN_W_DYN, NULL);
-  if (a->elem != SCR_ELEM_REF && a->elem != SCR_ELEM_ARR) return;
+  if (a->elem != SCR_ELEM_REF && a->elem != SCR_ELEM_ARR && a->elem != SCR_ELEM_CREF) return;
   ScrRgnSlotKind k = a->elem == SCR_ELEM_ARR ? (ScrRgnSlotKind){SCR_RGN_W_ARR, NULL}
                                              : scr_rgn_slot_kind(scr_arr_ops(a) ? scr_arr_ops(a)->release : NULL);
   size_t dense = a->len < a->cap ? a->len : a->cap;
   const uint8_t *states = scr_arr_scan_states(a);
+  /* A compact reference slot is 4 bytes and decodes (and resolves a foreign
+   * payload) through scr_arr_dense_get. */
+  bool narrow = a->elem == SCR_ELEM_CREF;
   for (size_t i = 0; i < dense; i++)
-    if (!states || *scr_arr_state_in(states, i) == SCR_ARR_VALUE) scr_rgn_slot_as(w, scr_rgn_slot_ptr(a->data[i]), k);
+    if (!states || *scr_arr_state_in(states, i) == SCR_ARR_VALUE)
+      scr_rgn_slot_as(w, scr_rgn_slot_ptr(narrow ? scr_arr_dense_get(a, i) : a->data[i]), k);
   if (!scr_arr_ext_of(a)) return;
   for (size_t i = 0; i < scr_arr_ext_of(a)->sparse_len; i++)
     if (scr_arr_ext_of(a)->sparse[i].state == SCR_ARR_VALUE) scr_rgn_slot_as(w, scr_rgn_slot_ptr(scr_arr_ext_of(a)->sparse[i].slot), k);
@@ -866,6 +876,7 @@ static void scr_rgn_walk_closure(ScrRgnWalk *w, ScrClosure *c) {
 }
 
 static void scr_rgn_walk_dyn(ScrRgnWalk *w, ScrDyn *d) {
+  if (w->keep_immortal) scr_lsan_immortal(d);
   switch (d->kind) {
   case SCR_DYN_ARR:
     for (size_t i = 0; i < d->v.arr.len; i++)
@@ -1127,14 +1138,32 @@ static bool scr_rgn_try_free(ScrRgnThread *t, ScrRegion *r, bool tentative) {
   if (w->hash) memset(w->hash, 0, w->cap_hash * sizeof *w->hash);
   for (ScrRgnChunk *c = r->chunks; c; c = c->next) c->found = 0;
   size_t objects = 0;
+  bool pinned = false;
   SCR_RGN_EACH(r, s, o) {
     if (SCR_RC_COUNT(o) == SCR_RC_IMMORTAL) {
-      /* Published: other threads may hold it, uncounted. */
+      /* Published: other threads may hold it, uncounted. The region is
+       * pinned once, however many published objects it holds. */
       r->state = SCR_RGN_PINNED;
-      t->stats.pinned++;
-      if (stats) fprintf(stderr, "scriptc region %llu: pinned: it holds a published object\n", (unsigned long long)r->id);
+      if (!pinned) {
+        t->stats.pinned++;
+        if (stats) fprintf(stderr, "scriptc region %llu: pinned: it holds a published object\n", (unsigned long long)r->id);
+        pinned = true;
+      }
+#ifndef SCR_LSAN_IMMORTAL
       return false;
+#else
+      /* The region is never freed: its contents are kept for the process's
+       * life, so the pass below names every dynamic value the walk reaches
+       * for LeakSanitizer. Its scan follows plain pointers only and would
+       * report what a published object keeps through a layout slot, whose
+       * word is the cell tag over the box. No counts are settled: the pin
+       * is final. */
+      continue;
+#endif
     }
+#ifdef SCR_LSAN_IMMORTAL
+    if (pinned) continue;
+#endif
 #ifdef SCR_RGN_DEBUG
     if (debug) {
       w->vcls = s->cls;
@@ -1144,6 +1173,27 @@ static bool scr_rgn_try_free(ScrRgnThread *t, ScrRegion *r, bool tentative) {
     s->cls->visit(o, w);
     objects++;
   }
+#ifdef SCR_LSAN_IMMORTAL
+  if (pinned) {
+    /* The first pass queued its walk; settle it, then walk the whole region
+     * again with the leak scan watching. The second traversal starts from
+     * a clean walk: objects visited before the published one are entered
+     * again, and entering an owned single-reference object a second time is
+     * the RC audit's "reached twice" abort (and would double every count
+     * besides). No count is settled here; the pin is final. */
+    scr_rgn_drain(w);
+    w->internal = 0;
+    w->src = 0;
+    w->nents = w->nedges = w->nwork = w->singles = 0;
+    if (w->hash) memset(w->hash, 0, w->cap_hash * sizeof *w->hash);
+    for (ScrRgnChunk *c2 = r->chunks; c2; c2 = c2->next) c2->found = 0;
+    w->keep_immortal = true;
+    SCR_RGN_EACH(r, s2, o2) s2->cls->visit(o2, w);
+    scr_rgn_drain(w);
+    w->keep_immortal = false;
+    return false;
+  }
+#endif
 #ifdef SCR_RGN_DEBUG
   w->vcls = NULL;
 #endif

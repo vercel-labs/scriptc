@@ -7,7 +7,7 @@ In this guide you install scriptc, compile a small TypeScript program into an ex
 ## Prerequisites
 
 - A supported computer: macOS 15 or later (arm64 or x64), Linux (arm64 or x64), or Windows (x64). See [Platform Support](/docs/platforms) for details.
-- Node.js 24 or later and npm, to install scriptc. The compiler itself and the executables it builds run without Node.js. Standalone compiler archives are also available from [GitHub Releases](https://github.com/vercel-labs/scriptc/releases).
+- Node.js 24 or later and npm, to install scriptc and run the command the first time (it sets up the native compiler then). The compiler itself and the executables it builds run without Node.js. Standalone compiler archives are also available from [GitHub Releases](https://github.com/vercel-labs/scriptc/releases).
 - A linker, to build executables. On macOS, install the Xcode Command Line Tools with `xcode-select --install`. On glibc-based Linux, install clang. On Windows and musl-based Linux, install [zig](https://ziglang.org).
 
 ## Install
@@ -18,7 +18,7 @@ Install the CLI globally with npm:
 $ npm install -g scriptc
 ```
 
-npm installs the native compiler for your platform as an optional dependency. An install script then copies that executable into the `scriptc` package and records where the compiler finds its helper files. The platform package alone does not install a working `scriptc` command, so keep optional dependencies and install scripts enabled. If npm blocks the install script, `scriptc` prints `scriptc: native installation is incomplete; enable install scripts and reinstall scriptc`; reinstall with install scripts enabled to fix it.
+npm installs the native compiler for your platform as an optional dependency. The `scriptc` command sets up that compiler on its first run: it copies the executable into the `scriptc` package, records where the compiler finds its helper files, and later runs use the native command directly. Installation therefore needs no install scripts. Keep optional dependencies enabled; if the platform package is missing (for example with `--omit=optional`), `scriptc` prints the package to install.
 
 Check that it works:
 

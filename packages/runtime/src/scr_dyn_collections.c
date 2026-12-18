@@ -174,7 +174,11 @@ static void scr_set_put_receiver(ScrJsonBuf *message, const ScrDyn *receiver) {
     scr_jb_puts(message, ">");
     return;
   }
-  ScrStr *shown = scr_dyn_string_coerce_js(receiver);
+  /* String() of a Symbol throws; V8 names it by its descriptive string
+   * (`Symbol(x)`). */
+  ScrStr *shown = receiver->kind == SCR_DYN_SYMBOL
+                      ? receiver->v.symbol.render(receiver->v.symbol.value)
+                      : scr_dyn_string_coerce_js(receiver);
   if (shown) {
     scr_jb_put_str(message, shown);
     scr_str_release(shown);
@@ -267,6 +271,29 @@ static ScrDyn *scr_set_builtin_method(const char *klass, const char *name) {
   return value;
 }
 
+/* The class prototype `value`'s class has, or NULL while the program has
+ * never materialized it. A prototype the program never materialized cannot
+ * have been replaced, so its members are still the builtins. */
+static ScrDyn *scr_collection_materialized_prototype(const ScrDyn *value) {
+  const ScrCollectionClass *cls = scr_collection_class_of(value);
+  return cls ? scr_collection_prototypes[cls - scr_collection_classes] : NULL;
+}
+
+/* GetSetRecord's Get(object, key) on a collection handle, which keeps its
+ * members in internal slots: the read goes through the class prototype with
+ * the collection as the receiver — the read `set.has` performs — so a
+ * program's own `has`, `keys` or `size` answers, and the builtin's accessor
+ * or method sees this collection as `this`. Every other value takes the
+ * ordinary read. +1, or NULL with an exception pending. */
+static ScrDyn *scr_set_record_prop(const ScrDyn *object, const char *key) {
+  if (scr_dyn_native_set_is(object) || scr_dyn_native_map_is(object)) {
+    ScrDyn *prototype = scr_collection_materialized_prototype(object);
+    if (prototype)
+      return scr_dyn_obj_read_with_receiver(prototype, key, strlen(key), object);
+  }
+  return scr_set_prop(object, key);
+}
+
 /* GetSetRecord(other) with Node's error texts; false with an exception
  * pending. */
 static bool scr_set_record(const char *name, ScrDyn *other, ScrSetRecord *record) {
@@ -283,11 +310,16 @@ static bool scr_set_record(const char *name, ScrDyn *other, ScrSetRecord *record
   record->object = scr_dyn_retain(other);
   /* A native Set or Map keeps its members in internal slots: the handle's
    * plain property read answers size but refuses the method VALUES
-   * ("Native Set method values have no lowering"), so the record takes the
-   * interned per-name functions — the same values `set.has` reads — and
-   * the collection's size. (A handle cannot carry own overrides, so the
-   * property reads the spec spells would answer these anyway.) */
-  if (scr_dyn_native_set_is(other) || scr_dyn_native_map_is(other)) {
+   * ("Native Set method values have no lowering"). While the program has
+   * never materialized the class prototype it cannot have replaced any of
+   * them, so the collection's own size and the interned per-name functions
+   * — the same values `set.has` reads — answer directly. Once the program
+   * has materialized the prototype the record takes every read through it
+   * with the collection as the receiver (scr_set_record_prop), so an
+   * override of Set.prototype's or Map.prototype's has, keys or size is
+   * what the composition sees. */
+  if ((scr_dyn_native_set_is(other) || scr_dyn_native_map_is(other)) &&
+      !scr_collection_materialized_prototype(other)) {
     const char *klass = scr_dyn_native_set_is(other) ? "Set" : "Map";
     record->size = scr_map_size((ScrMap *)other->v.handle.ptr);
     record->has = scr_set_builtin_method(klass, "has");
@@ -298,7 +330,7 @@ static bool scr_set_record(const char *name, ScrDyn *other, ScrSetRecord *record
     }
     return true;
   }
-  ScrDyn *raw_size = scr_set_prop(other, "size");
+  ScrDyn *raw_size = scr_set_record_prop(other, "size");
   if (!raw_size) {
     scr_set_record_release(record);
     return false;
@@ -331,7 +363,7 @@ static bool scr_set_record(const char *name, ScrDyn *other, ScrSetRecord *record
   }
   scr_dyn_release(raw_size);
   record->size = int_size;
-  record->has = scr_set_prop(other, "has");
+  record->has = scr_set_record_prop(other, "has");
   if (!record->has) {
     scr_set_record_release(record);
     return false;
@@ -345,7 +377,7 @@ static bool scr_set_record(const char *name, ScrDyn *other, ScrSetRecord *record
     scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
     return false;
   }
-  record->keys = scr_set_prop(other, "keys");
+  record->keys = scr_set_record_prop(other, "keys");
   if (!record->keys) {
     scr_set_record_release(record);
     return false;
@@ -1383,4 +1415,20 @@ ScrDyn *scr_dyn_collection_get_prototype(ScrDyn *value) {
     return prototype;
   }
   return scr_dyn_get_prototype(value);
+}
+
+/* scr_dyn_get_prototype's collection arm (scr_json.c): the class prototype
+ * of a Map, Set, WeakMap or WeakSet value, or NULL for any other value —
+ * never the getPrototypeOf fallback, which would re-enter the caller. */
+static ScrDyn *scr_dyn_collection_proto_for(ScrDyn *value) {
+  const ScrCollectionClass *cls = scr_collection_class_of(value);
+  if (!cls) return NULL;
+  ScrStr *name = scr_str_new(cls->klass, strlen(cls->klass));
+  ScrDyn *prototype = scr_dyn_collection_prototype(name);
+  scr_str_release(name);
+  return prototype;
+}
+
+__attribute__((constructor)) static void scr_dyn_collection_install_proto_hook(void) {
+  scr_dyn_collection_proto_hook = scr_dyn_collection_proto_for;
 }

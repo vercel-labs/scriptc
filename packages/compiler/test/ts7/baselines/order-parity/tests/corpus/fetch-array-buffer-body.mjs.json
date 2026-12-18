@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/fetch-array-buffer-body.mjs"
+ ],
+ "diags": []
+}

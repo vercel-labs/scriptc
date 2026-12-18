@@ -24,7 +24,7 @@ struct ProgramPartitions {
 };
 
 // Divides the LLVM assembly scriptc emits into Count modules without parsing
-// it, so the partitions can be parsed concurrently. In modules of 32 or
+// it, so the partitions can be parsed concurrently. In modules of 16 or
 // more partitions, functions under a "; scriptc-group <key>" line are placed
 // with the other functions of that source-module group, which is divided
 // into chunks when it is larger than the mean partition or 1 MiB; other
@@ -49,5 +49,14 @@ std::optional<ProgramPartitions> partitionProgramText(llvm::StringRef Text,
 // Whether the largest partition would hold more than two thirds of the
 // program's function bytes.
 bool dominatedPartitions(llvm::ArrayRef<uint64_t> FunctionBytes);
+
+// `partition --input <file> --output <file>... [--symbols <file>] [--jobs
+// <n>]`: divides the LLVM module in --input into one independently compilable
+// textual module per --output, so a caller that needs another compiler (a
+// sanitizer driver, for one) can compile the partitions concurrently and link
+// them. With --symbols, writes the definitions that were externally visible
+// before partitioning, one per line and sorted. Writes the helper's JSON
+// response to standard output.
+int partitionOnly(int Argc, char **Argv);
 
 } // namespace scriptc

@@ -15,10 +15,13 @@ import {
   DYN,
   F64,
   type IrExpr,
+  type IrLocal,
   type IrStmt,
   type IrType,
   STRING,
   type SrcLoc,
+  typeEquals,
+  typeKey,
 } from "../../../ir/ir.js";
 import { lowerBuiltinValuePreservingUndefined, checkedOptionalBuiltinArm } from "./arguments.js";
 import { type BuiltinModuleFn } from "../surfaces.js";
@@ -53,12 +56,30 @@ function lowerDecodeInput(lowerer: Lowerer, node: ts.Expression, loc: SrcLoc): I
   return value;
 }
 
-/** The input of `encoder.encode(input)`: a statically undefined argument
- * (after its effects) encodes "", the parameter's default in Node. */
-function lowerEncodeInput(lowerer: Lowerer, node: ts.Expression, loc: SrcLoc): IrExpr {
+/** The input expression of `encoder.encode(input)`: a statically undefined
+ * argument (after its effects) is the parameter's default — the empty
+ * string. The ToString conversion is a separate step so it can run after
+ * the surplus argument expressions, where Node converts it. */
+function lowerEncodeInputRaw(lowerer: Lowerer, node: ts.Expression, loc: SrcLoc): IrExpr {
   const undefinedArg = lowerStaticallyUndefinedArgument(lowerer, node);
   if (undefinedArg) return defaultAfterUndefined(undefinedArg, strLit("", loc));
-  return lowerer.lowerExprExpecting(node, STRING);
+  return lowerer.lowerExpr(node);
+}
+
+/** The USVString conversion of encode's input: a string passes through (the
+ * static-undefined default is one), and every other value converts through
+ * the runtime's ToString, where a runtime undefined is the default "" — the
+ * UTF-8 encoder turns a lone surrogate into U+FFFD and a Symbol throws the
+ * conversion's TypeError. */
+function encodeInputString(
+  lowerer: Lowerer,
+  node: ts.Expression | undefined,
+  raw: IrExpr,
+  loc: SrcLoc,
+): IrExpr {
+  if (raw.type.kind === "string") return raw;
+  const boxed = node !== undefined ? lowerer.coerceInto(node, raw, DYN) : raw;
+  return { kind: "libCall", fn: "text.encodeInput", args: [boxed], type: STRING, loc };
 }
 
 /** StringDecoder writes preserve pending bytes; end(input) performs the
@@ -536,7 +557,17 @@ export function lowerTextCodecNew(
       )
         lowerer.noLowering("unknown TextDecoder option", property);
       const value = ts.isPropertyAssignment(property) ? property.initializer : property.name;
-      flags.set(property.name.text, lowerer.lowerExprExpecting(value, BOOL));
+      // A WebIDL boolean member takes any value through ToBoolean (a
+      // string, a number, null), so the value crosses into dyn and the
+      // runtime converts it where Node reads the member. The typed call is
+      // a static-tier boundary, so the constructor's function stays static.
+      flags.set(property.name.text, {
+        kind: "libCall",
+        fn: "text.decoderFlagValue",
+        args: [lowerer.lowerExprExpecting(value, DYN)],
+        type: BOOL,
+        loc,
+      });
     }
   }
   const type = lowerer.mapTypeOf(lowerer.typeOf(ctor));
@@ -548,7 +579,19 @@ export function lowerTextCodecNew(
       ...(cls === "TextDecoder"
         ? [
             ...[...flags].map(([name, value]) => ({ name: `%${name}`, value })),
-            { name: "%state", value: { kind: "dynObjLit", fields: [], type: DYN, loc } as IrExpr },
+            {
+              name: "%state",
+              // Created by a typed call: the empty streaming state is a
+              // boundary value, so a factory that only constructs decoders
+              // compiles to the static tier.
+              value: {
+                kind: "libCall",
+                fn: "text.decoderState",
+                args: [],
+                type: DYN,
+                loc,
+              } as IrExpr,
+            },
           ]
         : []),
     ],
@@ -585,11 +628,17 @@ function lowerStoredTextCodecCall(
   const cls = storedTextCodecClassOf(lowerer, access.expression);
   if (cls === null || !lowerer.isStdlibMember(access)) return null;
   if (access.name.text !== (cls === "TextEncoder" ? "encode" : "decode")) return null;
-  if (call.arguments.nodes.length > (cls === "TextDecoder" ? 2 : 1)) {
-    lowerer.noLowering(`${cls}.${access.name.text} with extra arguments`, call);
+  if (call.arguments.nodes.some(ts.isSpreadElement)) {
+    lowerer.noLowering(`${cls}.${access.name.text} with spread arguments`, call);
   }
+  const usedArgs = cls === "TextDecoder" ? 2 : 1;
+  const extraArgs = call.arguments.nodes.slice(usedArgs);
   const loc = locOf(call);
-  let stream: IrExpr = { kind: "boolLit", value: false, type: BOOL, loc };
+  // The options object literal's `stream` member is an argument expression:
+  // it evaluates with the other arguments (below), and only its ToBoolean
+  // conversion waits for the call.
+  let literalStreamRaw: IrExpr | null = null;
+  let literalStreamNode: ts.Expression | null = null;
   let optionsNode: ts.Expression | null = null;
   if (cls === "TextDecoder" && call.arguments.nodes[1]) {
     const options = withoutParenthesesTypeWrappers(call.arguments.nodes[1]);
@@ -603,36 +652,57 @@ function lowerStoredTextCodecCall(
         property.name.text !== "stream"
       )
         lowerer.noLowering("unknown TextDecoder.decode option", property);
-      stream = lowerer.lowerExprExpecting(
-        ts.isPropertyAssignment(property) ? property.initializer : property.name,
-        BOOL,
-      );
+      literalStreamNode = ts.isPropertyAssignment(property) ? property.initializer : property.name;
+      literalStreamRaw = lowerer.lowerExpr(literalStreamNode);
     }
   }
+  // A receiver whose declared type is not one stored codec record (a union
+  // that a present-arm or dynamic dispatch owns, a checked-dynamic value) is
+  // that path's call.
+  const declared = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
+  if (declared !== null && declared.kind !== "record") return null;
   const receiver = lowerer.lowerExpr(access.expression);
-  if (receiver.type.kind !== "record")
-    lowerer.badType(access.expression, lowerer.typeOf(access.expression));
-  let arg: IrExpr =
+  if (receiver.type.kind !== "record") return null;
+  const rawArg: IrExpr =
     call.arguments.nodes.length === 0
       ? cls === "TextEncoder"
         ? strLit("", loc)
         : { kind: "bytesNew", source: null, type: BYTES_U8, loc }
       : cls === "TextEncoder"
-        ? lowerEncodeInput(lowerer, call.arguments.nodes[0]!, loc)
+        ? lowerEncodeInputRaw(lowerer, call.arguments.nodes[0]!, loc)
         : lowerDecodeInput(lowerer, call.arguments.nodes[0]!, loc);
-  // Any input other than a Uint8Array passes as a dynamic value: the helper
-  // converts it after the options are checked, as Node does, and throws
-  // Node's TypeError for a value that is not a buffer source.
-  const dynInput = cls === "TextDecoder" && !(arg.type.kind === "bytes" && arg.type.elem === "u8");
-  if (dynInput) arg = lowerer.coerceInto(call.arguments.nodes[0]!, arg, DYN);
-  if (optionsNode !== null)
-    stream = {
-      kind: "libCall",
-      fn: "text.decodeStreamOption",
-      args: [lowerer.lowerExprExpecting(optionsNode, DYN)],
-      type: BOOL,
-      loc,
-    };
+  // The helper's input value: the decoder's non-byte input crosses into
+  // dyn (the helper converts it to bytes after the options are read), and
+  // the encoder's input converts through ToString once the call's arguments
+  // have all evaluated — after the surplus ones, as Node converts it.
+  const dynInput =
+    cls === "TextDecoder" && !(rawArg.type.kind === "bytes" && rawArg.type.elem === "u8");
+  const convertInput = (raw: IrExpr): IrExpr =>
+    cls === "TextEncoder"
+      ? encodeInputString(lowerer, call.arguments.nodes[0], raw, loc)
+      : dynInput
+        ? lowerer.coerceInto(call.arguments.nodes[0]!, raw, DYN)
+        : raw;
+  const arg = convertInput(rawArg);
+  // A dictionary outside an object literal is read where Node's WebIDL
+  // conversion reads it: after every argument expression has evaluated.
+  const optionsRaw = optionsNode !== null ? lowerer.lowerExprExpecting(optionsNode, DYN) : null;
+  // The `stream` value evaluates where Node evaluates it — with the options
+  // argument, before the surplus arguments — and converts at the call: an
+  // outside literal is read there (Node's dictionary conversion), a literal
+  // member only takes its unobservable ToBoolean.
+  const streamValue: IrExpr | null = optionsRaw ?? literalStreamRaw;
+  const streamArg = (value: IrExpr | null): IrExpr => {
+    if (value === null) return { kind: "boolLit", value: false, type: BOOL, loc };
+    // A dictionary outside an object literal is read at run time; a literal
+    // member's ToBoolean is static (only its unobservable conversion waits).
+    if (optionsRaw !== null)
+      return { kind: "libCall", fn: "text.decodeStreamOption", args: [value], type: BOOL, loc };
+    return lowerer.ensureBool(
+      value,
+      literalStreamNode ?? (call.arguments.nodes[1] as ts.Expression),
+    );
+  };
   const key = `textCodec.${cls}.${receiver.type.shapeId}${dynInput ? ".dyn" : ""}`;
   let name = lowerer.valueHelpers.get(key);
   if (!name) {
@@ -701,11 +771,55 @@ function lowerStoredTextCodecCall(
       loc,
     });
   }
-  return {
+  const type: IrType = cls === "TextEncoder" ? BYTES_U8 : STRING;
+  const invoke = (recv: IrExpr, input: IrExpr, streaming: IrExpr): IrExpr => ({
     kind: "call",
     callee: name,
-    args: [receiver, arg, stream],
-    type: cls === "TextEncoder" ? BYTES_U8 : STRING,
+    args: [recv, input, streaming],
+    type,
+    loc,
+  });
+  if (extraArgs.length === 0) return invoke(receiver, arg, streamArg(streamValue));
+  /* The receiver, the input and the options expressions evaluate, then the
+   * arguments the call ignores (Node evaluates them and drops them), then
+   * the conversions and the call. */
+  // A literal member's ToBoolean is unobservable, so the boolean answer is
+  // bound where Node evaluates the argument; that also keeps a void-typed
+  // literal (a call that only throws) out of the local, which has no storage.
+  // A dictionary outside an object literal is read at the call, so its raw
+  // value is what the local holds.
+  const literalStreamArg =
+    optionsRaw === null && streamValue !== null ? streamArg(streamValue) : null;
+  const recvLocal = lowerer.declareHiddenLocal("%codecReceiver", receiver.type);
+  const argLocal = lowerer.declareHiddenLocal("%codecInput", rawArg.type);
+  const streamLocal =
+    streamValue !== null
+      ? lowerer.declareHiddenLocal("%codecStream", literalStreamArg?.type ?? streamValue.type)
+      : null;
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: recvLocal.id, init: receiver, loc },
+    { kind: "varDecl", localId: argLocal.id, init: rawArg, loc },
+  ];
+  if (streamLocal !== null && streamValue !== null)
+    stmts.push({
+      kind: "varDecl",
+      localId: streamLocal.id,
+      init: literalStreamArg ?? streamValue,
+      loc,
+    });
+  for (const extra of extraArgs) {
+    const value = lowerer.lowerExpr(extra);
+    if (value.kind !== "unitLit") stmts.push({ kind: "exprStmt", expr: value, loc: value.loc });
+  }
+  return {
+    kind: "seqExpr",
+    stmts,
+    result: invoke(
+      varRef(recvLocal.id, recvLocal.type, loc),
+      convertInput(varRef(argLocal.id, argLocal.type, loc)),
+      streamArg(streamLocal !== null ? varRef(streamLocal.id, streamLocal.type, loc) : null),
+    ),
+    type,
     loc,
   };
 }
@@ -743,6 +857,145 @@ function encodeIntoResultShape(
   );
 }
 
+/** `encoder.encodeInto.bind(encoder[, src[, dst]])`: a lifted closure whose
+ * body runs the same typed encodeInto entry a direct call takes, with the
+ * values the bind call already evaluated. The bind's this value must be a
+ * TextEncoder: the bound function would throw Node's brand-check TypeError
+ * on any other receiver at call time, and a value the checker types as
+ * TextEncoder is one at run time. Bound arguments keep their static types
+ * (the entry takes a string and a Uint8Array), so no conversion moves from
+ * call time to bind time. */
+function lowerTextCodecMethodBind(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  bind: ts.PropertyAccessExpression,
+): IrExpr | null {
+  const methodAccess = bind.expression;
+  if (!ts.isPropertyAccessExpression(methodAccess) || methodAccess.questionDotToken) return null;
+  if (methodAccess.name.text !== "encodeInto") return null;
+  if (storedTextCodecClassOf(lowerer, methodAccess.expression) !== "TextEncoder") return null;
+  if (!lowerer.isStdlibMember(methodAccess)) return null;
+  const args = call.arguments.nodes;
+  if (args.length === 0 || args.some(ts.isSpreadElement) || args.length > 3) {
+    lowerer.noLowering(
+      "this TextEncoder.encodeInto.bind form",
+      call,
+      "bind the encoder, then at most the string and the destination array",
+    );
+  }
+  const thisArg = args[0]!;
+  if (storedTextCodecClassOf(lowerer, thisArg) !== "TextEncoder") {
+    lowerer.noLowering(
+      "TextEncoder.encodeInto.bind whose this value is not a TextEncoder",
+      call,
+      "bind a TextEncoder: encoder.encodeInto.bind(encoder)",
+    );
+  }
+  const boundType = lowerer.mapTypeOf(lowerer.typeOf(call));
+  const fullParams: readonly IrType[] = [STRING, BYTES_U8];
+  const boundArgs = args.slice(1);
+  const exactShape =
+    boundType !== null &&
+    boundType.kind === "func" &&
+    encodeIntoResultShape(lowerer, boundType.ret) &&
+    boundType.params.length === fullParams.length - boundArgs.length &&
+    boundType.params.every((type, i) => typeEquals(type, fullParams[boundArgs.length + i]!));
+  if (!exactShape) {
+    lowerer.noLowering(
+      "this TextEncoder.encodeInto.bind form",
+      call,
+      "bind the encoder with a string source and a Uint8Array destination",
+    );
+  }
+  const funcType = boundType as IrType & { kind: "func" };
+  const loc = locOf(call);
+  const stmts: IrStmt[] = [];
+  // Node reads the method off its receiver, then the bind arguments, left to
+  // right. The receiver read and the this value are pure for a TextEncoder
+  // binding, but the expressions' own evaluation still happens.
+  for (const expr of [methodAccess.expression, thisArg]) {
+    const value = lowerer.lowerExpr(expr);
+    if (value.kind !== "unitLit") stmts.push({ kind: "exprStmt", expr: value, loc: value.loc });
+  }
+  const captured: IrLocal[] = [];
+  for (let i = 0; i < boundArgs.length; i++) {
+    const boundTypeIr = lowerer.mapTypeOf(lowerer.typeOf(boundArgs[i]!));
+    if (boundTypeIr === null || !typeEquals(boundTypeIr, fullParams[i]!))
+      lowerer.noLowering(
+        "this TextEncoder.encodeInto.bind form",
+        call,
+        "bind the encoder with a string source and a Uint8Array destination",
+      );
+    const value = lowerer.lowerExpr(boundArgs[i]!);
+    const local = lowerer.declareHiddenLocal(`%encodeIntoBound${i}`, fullParams[i]!);
+    local.boxed = true;
+    stmts.push({ kind: "varDecl", localId: local.id, init: value, loc: value.loc });
+    captured.push(local);
+  }
+  const name = keyedHelperName(
+    lowerer,
+    "%text.encodeInto.bind",
+    `${boundArgs.length}:${typeKey(funcType)}`,
+  );
+  if (lowerer.liftedFnNamed(name) === undefined) {
+    const captures = captured.map((local, i) => ({
+      localId: `c.${i}`,
+      name: `c${i}`,
+      type: local.type,
+    }));
+    const params = funcType.params.map((type, i) => ({ localId: `p.${i}`, name: `p${i}`, type }));
+    const argumentRefs: IrExpr[] = [
+      ...captures.map((capture) => varRef(capture.localId, capture.type, loc)),
+      ...params.map((param) => varRef(param.localId, param.type, loc)),
+    ];
+    lowerer.liftedFns.push({
+      name,
+      params,
+      returnType: funcType.ret,
+      captures,
+      locals: [
+        ...captures.map((capture) => ({
+          id: capture.localId,
+          name: capture.name,
+          type: capture.type,
+          mutable: false,
+          boxed: true,
+        })),
+        ...params.map((param) => ({
+          id: param.localId,
+          name: param.name,
+          type: param.type,
+          mutable: false,
+        })),
+      ],
+      body: [
+        {
+          kind: "return",
+          value: {
+            kind: "libCall",
+            fn: "text.encodeIntoStr",
+            args: argumentRefs,
+            type: funcType.ret,
+            loc,
+          },
+          loc,
+        },
+      ],
+      loc,
+    });
+  }
+  const bound: IrExpr = {
+    kind: "closure",
+    fnName: name,
+    captures: captured.map((local) => local.id),
+    type: funcType,
+    loc,
+  };
+  return stmts.length === 0
+    ? bound
+    : { kind: "seqExpr", stmts, result: bound, type: funcType, loc };
+}
+
 /** Inline codec calls avoid allocating a receiver; stored receivers use
  * the owned record path above. decode is the runtime's WHATWG
  * decode for every recognized static label (with BOM handling for the
@@ -757,6 +1010,10 @@ export function lowerTextCodecCall(
 ): IrExpr | null {
   if (call.questionDotToken || access.questionDotToken) return null;
   const member = access.name.text;
+  if (member === "bind") {
+    const bound = lowerTextCodecMethodBind(lowerer, call, access);
+    if (bound !== null) return bound;
+  }
   if (
     member === "encodeInto" &&
     storedTextCodecClassOf(lowerer, access.expression) === "TextEncoder" &&
@@ -913,24 +1170,50 @@ export function lowerTextCodecCall(
     return afterLabel(decoded);
   }
   const ctorEffects = textEncoderArgumentEffects(lowerer, recv);
-  if (call.arguments.nodes.length > 1) {
-    lowerer.noLowering(`TextEncoder.encode with ${call.arguments.nodes.length} arguments`, call);
+  if (call.arguments.nodes.some(ts.isSpreadElement)) {
+    lowerer.noLowering("TextEncoder.encode with spread arguments", call);
   }
-  const s =
+  const rawInput =
     call.arguments.nodes.length === 0
       ? strLit("", loc)
-      : lowerEncodeInput(lowerer, call.arguments.nodes[0]!, loc);
+      : lowerEncodeInputRaw(lowerer, call.arguments.nodes[0]!, loc);
+  /* The USVString conversion runs when the call's arguments have all
+   * evaluated — after the surplus ones, as Node converts it. */
+  const convert = (raw: IrExpr): IrExpr =>
+    encodeInputString(lowerer, call.arguments.nodes[0], raw, loc);
   const enc: IrExpr = { kind: "strLit", value: "utf8", type: STRING, loc };
-  const encoded: IrExpr = {
+  const invoke = (input: IrExpr): IrExpr => ({
     kind: "libCall",
     fn: "buffer.fromStr",
-    args: [s, enc],
+    args: [input, enc],
+    type: BYTES_U8,
+    loc,
+  });
+  const extraArgs = call.arguments.nodes.slice(1);
+  if (extraArgs.length === 0) {
+    const encoded = invoke(convert(rawInput));
+    return ctorEffects.length === 0
+      ? encoded
+      : { kind: "seqExpr", stmts: ctorEffects, result: encoded, type: BYTES_U8, loc };
+  }
+  /* The input expression evaluates, then the arguments Node ignores, then
+   * the conversion and the call. */
+  const inputLocal = lowerer.declareHiddenLocal("%encodeInput", rawInput.type);
+  const stmts: IrStmt[] = [
+    ...ctorEffects,
+    { kind: "varDecl", localId: inputLocal.id, init: rawInput, loc },
+  ];
+  for (const extra of extraArgs) {
+    const value = lowerer.lowerExpr(extra);
+    if (value.kind !== "unitLit") stmts.push({ kind: "exprStmt", expr: value, loc: value.loc });
+  }
+  return {
+    kind: "seqExpr",
+    stmts,
+    result: invoke(convert(varRef(inputLocal.id, inputLocal.type, loc))),
     type: BYTES_U8,
     loc,
   };
-  return ctorEffects.length === 0
-    ? encoded
-    : { kind: "seqExpr", stmts: ctorEffects, result: encoded, type: BYTES_U8, loc };
 }
 
 export function lowerBufferEncodingCall(

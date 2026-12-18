@@ -379,7 +379,10 @@ test("heap inputs may escape while projection-only facts remain restrictive", ()
   fn.returnType = optional;
   fn.body = [ret(ref("value"))];
   const facts = analyze(fn);
-  expect(facts.borrowed.get(fn.name)).toEqual(new Set([0]));
+  // The result hands the reference back, so the parameter takes the owned
+  // convention: a caller's last-use temporary moves instead of a
+  // retain/release pair. It is still not a projection-only parameter.
+  expect(facts.borrowed.has(fn.name)).toBe(false);
   expect(facts.parameters.has(fn.name)).toBe(false);
 });
 
@@ -788,6 +791,108 @@ test("a parameter stored as its last use takes the owned convention", () => {
   // A last use that only passes the parameter on is not a store.
   const passed = ctor([{ kind: "exprStmt", expr: call("use", [ref("item", cell)]), loc }]);
   expect(analyze(passed).borrowed.get("%Box.constructor")).toEqual(new Set([0, 1]));
+});
+
+test("a parameter stored through a union wrap takes the owned convention", () => {
+  const cell: IrType = { kind: "object", className: "Cell" };
+  const self: IrType = { kind: "object", className: "Box" };
+  const store = (value: IrExpr): IrStmt => ({
+    kind: "fieldSet",
+    obj: ref("this", self),
+    className: "Box",
+    field: "item",
+    value,
+    loc,
+  });
+  const fn: IrFunction = {
+    name: "%Box.constructor",
+    loc,
+    returnType: { kind: "void" },
+    params: [
+      { localId: "this", name: "this", type: self },
+      { localId: "item", name: "item", type: cell },
+    ],
+    locals: [local("this", self), local("item", cell)],
+    body: [
+      store({
+        kind: "unionWrap",
+        unionId: "optional",
+        tag: 0,
+        value: ref("item", cell),
+        type: optional,
+        loc,
+      }),
+    ],
+  };
+  // The wrap moves the payload into the nullable field, so the last-use
+  // store can take the caller's reference: only `this` stays borrowed.
+  expect(analyze(fn).borrowed.get(fn.name)).toEqual(new Set([0]));
+});
+
+test("a parameter returned through a union retype takes the owned convention", () => {
+  const fn = helper("identity");
+  fn.returnType = optional;
+  fn.body = [
+    ret({
+      kind: "unionRetype",
+      fromId: "optional",
+      unionId: "other",
+      tags: [0, 1],
+      value: ref("value"),
+      type: optional,
+      loc,
+    }),
+  ];
+  // The callee hands the reference back as its result, so the caller can
+  // hand its own over instead of retaining a copy and releasing it.
+  expect(analyze(fn).borrowed.get(fn.name)?.has(0) ?? false).toBe(false);
+});
+
+test("a parameter returned inside a try keeps the borrowed convention", () => {
+  const fn = helper("deferred");
+  fn.returnType = optional;
+  fn.body = [
+    {
+      kind: "tryCatch",
+      tryBody: [ret(ref("value"))],
+      catchBody: null,
+      catchLocalId: null,
+      finallyBody: [{ kind: "exprStmt", expr: tag("value"), loc }],
+      loc,
+    },
+  ];
+  expect(analyze(fn).borrowed.get(fn.name)).toEqual(new Set([0]));
+});
+
+test("a stored parameter tested by a later field stays borrowed", () => {
+  const pair: IrType = { kind: "record", shapeId: "pair" };
+  const fn = helper("build");
+  fn.returnType = pair;
+  fn.body = [
+    ret({
+      kind: "recordLit",
+      fields: [
+        {
+          name: "first",
+          value: {
+            kind: "unionWrap",
+            unionId: "optional",
+            tag: 0,
+            value: ref("value", record),
+            type: optional,
+            loc,
+          },
+        },
+        { name: "same", value: tag("value") },
+      ],
+      type: pair,
+      loc,
+    }),
+  ];
+  // The first field would move the reference; the second field's tag test
+  // then reloads the cleared slot. Both reads count, so the parameter keeps
+  // the borrowed convention.
+  expect(analyze(fn).borrowed.get(fn.name)).toEqual(new Set([0]));
 });
 
 test("a wrap into a pointer union forwards the wrapped binding to the callee's parameter", () => {

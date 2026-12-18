@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-cycle-local-lexical-call/dep.cjs",
+  "<repo>/tests/corpus/cjs-cycle-local-lexical-call/main.cjs"
+ ],
+ "diags": []
+}

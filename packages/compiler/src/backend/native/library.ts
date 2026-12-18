@@ -18,6 +18,8 @@ import {
 import { type LibArchiveOptions } from "./contracts.js";
 import { clearCcCaches, ensureRuntimeObjects, stageRuntimeObjects } from "./runtime-objects.js";
 import { runtimeSrcDir, LIB_RUNTIME_SOURCES, runtimeFingerprint } from "./runtime-inputs.js";
+import { SANITIZER_FLAG } from "../sanitizer-checks.js";
+import { clangOptimizationFlag } from "../optimization.js";
 import {
   resolveCc,
   targetPlatform,
@@ -108,28 +110,57 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.assert || regex || opts.symbol ? ["scr_assert.c"] : []),
     // The inspect unit reads inspect.colors from the style unit's table
     // (scr_util_style.h), so the archive carries it with inspect.
-    ...(opts.inspect ? ["scr_inspect.c", "scr_console_native.c", "scr_util_style.c"] : []),
+    ...(opts.inspect || opts.assertIfErrorDyn
+      ? ["scr_inspect.c", "scr_console_native.c", "scr_util_style.c"]
+      : []),
     ...(opts.symbol ? ["scr_symbol.c"] : []),
     ...(opts.assert && opts.bigint ? ["scr_bigint_assert.c"] : []),
     ...(opts.emitter ? ["scr_events_emitter.c", "scr_dyn_handle.c"] : []),
     ...(opts.dynInvoke ? ["scr_dyn_invoke.c"] : []),
     ...(opts.dynInvoke && opts.dynBuffer ? ["scr_bytes_dyn.c"] : []),
     ...(opts.dynTier === true ? ["scr_js_value.c", "scr_js_object.c"] : []),
+    // A computed global-object read: the host-absent answer and the
+    // SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit.
+    ...(opts.hostAbsentGlobals === true ? ["scr_global_host_absent.c"] : []),
     // The buffer views registry: only a program that resizes, grows or
     // detaches a buffer installs its ops table.
     ...(opts.mutableBuffers === true ? ["scr_js_buffers.c"] : []),
     ...(opts.zlib ? ["scr_zlib.c"] : []),
     ...(opts.x509 ? ["scr_x509.c"] : []),
     ...(opts.copying ? ["scr_copying.c"] : []),
+    ...(opts.ints === true ? ["scr_ints.c"] : []),
+    // Native util parsing and comparison: the program names the parser's and
+    // the deep comparison's entry points, and the comparison object also
+    // needs the symbol unit the program selected. An archive that leaves
+    // them out links undefined from the embedder.
+    ...(opts.parseArgs ? ["scr_util.c"] : []),
+    ...(opts.parseArgs && opts.symbol ? ["scr_util_compare.c"] : []),
+    // Object(primitive) in a JavaScript source builds the wrapper through
+    // scr_js_wrapper.c, which the archive must carry for the embedder's link.
+    // The library initializer installs the proxy descriptor and set entry
+    // points (scr_dyn_proxy_ops.h) for a program that can create a proxy, as
+    // the executable entry does; leaving the unit out fails the embedder's
+    // link on scr_dyn_proxy_install.
+    ...(opts.proxy === true ? ["scr_dyn_proxy_ops.c"] : []),
+    ...(opts.primitiveWrapper === true ? ["scr_js_wrapper.c"] : []),
     ...(opts.recordSourceGet === true ? ["scr_record_source_get.c"] : []),
+    ...(opts.tracebacks === true ? ["scr_traceback.c"] : []),
+    ...(opts.floatDigits === true ? ["scr_float_digits.c"] : []),
+    ...(opts.processFeatures === true ? ["scr_process_features.c"] : []),
     ...(opts.arrJoinStr === true ? ["scr_arr_join_str.c"] : []),
+    // A checked cast of a dynamic value adopts the object through
+    // scr_decl_adopt.c, and an instanceof on one reads its prototype through
+    // scr_dyn_class_test.c. The program object names both, so an archive
+    // that leaves them out links undefined from the embedder.
+    ...(opts.declAdopt === true ? ["scr_decl_adopt.c"] : []),
+    ...(opts.classTestPrototype === true ? ["scr_dyn_class_test.c"] : []),
   ];
   const cflags = [
     "-std=c11",
     ...driver.targetArgs,
     ...(sanitize
-      ? ["-O1", "-fsanitize=address", "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionEliminationFlags(targetPlatform(driver)).compile,
     "-fno-math-errno",
     "-fno-strict-aliasing", // the emitted object model type-puns — see compileC's buildArgs
@@ -146,6 +177,10 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     // A function's own call/apply/bind and the other inherited members a
     // data property shadows: the same build the executable lane compiles.
     ...(opts.fnMemberProps === true ? ["-DSCR_FN_MEMBER_PROPS"] : []),
+    // assert.ifError's inspection table lives only in this build of
+    // scr_inspect.c, which the initializer installs.
+    ...(opts.assertIfErrorDyn === true ? ["-DSCR_ASSERT_INSPECT_OPS"] : []),
+    ...(opts.hostAbsentGlobals === true ? ["-DSCR_GLOBAL_HOST_ABSENT"] : []),
     "-I",
     rtDir,
     ...(regex ? ["-I", vendorEngineDir()] : []),

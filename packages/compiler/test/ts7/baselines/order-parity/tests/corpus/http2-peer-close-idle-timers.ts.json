@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/http2-peer-close-idle-timers.ts"
+ ],
+ "diags": []
+}

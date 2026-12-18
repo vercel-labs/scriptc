@@ -160,8 +160,11 @@ export function moduleWasiUnavailableSurface(
     ["dgram.", "network sockets (WASI Preview 1 has no socket API)"],
     ["dns.", "network sockets (WASI Preview 1 has no socket API)"],
     ["tls.", "network sockets (WASI Preview 1 has no socket API)"],
+    ["websocket.", "network sockets (WASI Preview 1 has no socket API)"],
     ["fetch.", "network-backed fetch (WASI Preview 1 has no socket API)"],
     ["fs.watch", "filesystem watching (WASI Preview 1 has no notification API)"],
+    ["fsp.watch", "filesystem watching (WASI Preview 1 has no notification API)"],
+    ["watchEvents.", "filesystem watching (WASI Preview 1 has no notification API)"],
     ["watcher.", "filesystem watching (WASI Preview 1 has no notification API)"],
   ];
   const kinds: ReadonlyMap<string, string> = new Map([
@@ -222,11 +225,15 @@ export function moduleWasiUnavailableSurface(
         node.fn === "webcrypto.encrypt" ||
         node.fn === "webcrypto.decrypt" ||
         node.fn === "webcrypto.wrapKey" ||
-        node.fn === "webcrypto.unwrapKey"
+        node.fn === "webcrypto.unwrapKey" ||
+        node.fn === "webcrypto.encapsulateBits" ||
+        node.fn === "webcrypto.encapsulateKey" ||
+        node.fn === "webcrypto.decapsulateBits" ||
+        node.fn === "webcrypto.decapsulateKey"
       ) {
         found = {
           surface:
-            "WebCrypto encrypt, decrypt, wrapKey and unwrapKey (the wasm32-wasi runtime does not include the mbedTLS library)",
+            "WebCrypto encrypt, decrypt, wrapKey, unwrapKey and ML-KEM encapsulate/decapsulate (the wasm32-wasi runtime does not include the mbedTLS library)",
           loc,
         };
         return false;

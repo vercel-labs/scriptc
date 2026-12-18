@@ -31,6 +31,7 @@ import { isJsSourceFile, isNodeTypesPath, requireSpecOf } from "../program.js";
 import { ZLIB_CONSTANTS } from "./zlib-constants.js";
 import { NODE_BUILTIN_MODULES_V24, V8_MEMBER_REASON } from "../builtin-modules.js";
 import { globalObjectMember } from "./global-object-names.js";
+import { bindingNeverReassigned } from "../binding-writes.js";
 
 /** zlib stream instances: runtime Transform streams (scr_zlib_stream.c). */
 const ZLIB_STREAM: IrType = { kind: "object", className: "%Transform" };
@@ -862,9 +863,17 @@ export interface BuiltinModuleFn {
   /** The runtime entry point an untyped caller's adapter calls with every
    * argument as given, when it validates them itself (resolve's last-first
    * walk) or the value has no typed form (`only`: parse's record result,
-   * format's untyped pathObject). `args` are constants passed after the
-   * arguments (the win32 flag of an entry both path families share). */
-  checked?: { fn: IrLibFn; args: readonly boolean[]; result?: IrType; only?: true };
+   * format's untyped pathObject). `leadingArgs` are constants passed before
+   * the arguments (a shared entry point's mode flag); `args` are constants
+   * passed after them (the win32 flag of an entry both path families
+   * share). */
+  checked?: {
+    fn: IrLibFn;
+    leadingArgs?: readonly boolean[];
+    args: readonly boolean[];
+    result?: IrType;
+    only?: true;
+  };
   /** The function value's `name` when it is not the member's
    * (`process.cwd` is Node's `wrappedCwd`). */
   valueName?: string;
@@ -1722,22 +1731,162 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "crypto.randomBytes",
         params: [F64],
         result: BYTES_U8,
-        valueParams: exactValueParams(F64),
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.randomBytesAnyCb",
+          args: [],
+          result: DYN,
+          only: true,
+        },
+        valueLength: 2,
       },
       // The crypto utility surface is special-cased for overloads and
       // string/Buffer splits in lowerCryptoModuleCall. These rows carry the
       // canonical signatures for manifest projection and fallback dispatch.
-      createHash: { fn: "crypto.hashNew", params: [STRING], result: CRYPTOHASH_T },
-      createHmac: { fn: "crypto.hmacNewStr", params: [STRING, STRING], result: CRYPTOHMAC_T },
+      createHash: {
+        fn: "crypto.hashNew",
+        params: [STRING],
+        result: CRYPTOHASH_T,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.hashNewAny",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      createHmac: {
+        fn: "crypto.hmacNewStr",
+        params: [STRING, STRING],
+        result: CRYPTOHMAC_T,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.hmacNewAny",
+          args: [],
+          only: true,
+        },
+        valueLength: 3,
+      },
       // createMac is special-cased in lowerCryptoModuleCall (any-value
       // key and options); this row carries its canonical signature.
-      createMac: { fn: "crypto.macNewDyn", params: [DYN, DYN, DYN], result: DYN },
-      secureHeapUsed: { fn: "crypto.secureHeapUsed", params: [], result: DYN },
-      hash: { fn: "crypto.hashDigestStr", params: [STRING, STRING, STRING], result: STRING },
-      timingSafeEqual: { fn: "crypto.timingSafeEqual", params: [BYTES_U8, BYTES_U8], result: BOOL },
-      randomFillSync: { fn: "crypto.randomFill", params: [BYTES_U8, F64, F64], result: BYTES_U8 },
-      getRandomValues: { fn: "crypto.getRandomValues", params: [BYTES_U8], result: BYTES_U8 },
-      randomInt: { fn: "crypto.randomInt", params: [F64, F64], result: F64 },
+      createMac: {
+        fn: "crypto.macNewDyn",
+        params: [DYN, DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.macNewDyn",
+          args: [],
+          only: true,
+        },
+        valueLength: 3,
+      },
+      secureHeapUsed: {
+        fn: "crypto.secureHeapUsed",
+        params: [],
+        result: DYN,
+        valueParams: [],
+        checked: {
+          fn: "crypto.secureHeapUsed",
+          args: [],
+          only: true,
+        },
+        valueLength: 0,
+      },
+      hash: {
+        fn: "crypto.hashDigestStr",
+        params: [STRING, STRING, STRING],
+        result: STRING,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.hashOneshotAny",
+          args: [],
+          result: DYN,
+          only: true,
+        },
+        valueLength: 3,
+      },
+      timingSafeEqual: {
+        fn: "crypto.timingSafeEqual",
+        params: [BYTES_U8, BYTES_U8],
+        result: BOOL,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.timingSafeEqualDyn",
+          args: [],
+          only: true,
+        },
+        valueName: "",
+        valueLength: 0,
+      },
+      randomFillSync: {
+        fn: "crypto.randomFill",
+        params: [BYTES_U8, F64, F64],
+        result: BYTES_U8,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.randomFillSyncDyn",
+          args: [],
+          result: DYN,
+          only: true,
+        },
+        valueLength: 1,
+      },
+      getRandomValues: {
+        fn: "crypto.getRandomValues",
+        params: [BYTES_U8],
+        result: BYTES_U8,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.getRandomValuesDyn",
+          args: [],
+          result: DYN,
+          only: true,
+        },
+        valueLength: 1,
+      },
+      randomInt: {
+        fn: "crypto.randomInt",
+        params: [F64, F64],
+        result: F64,
+        valueParams: [
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.randomIntAnyCb",
+          args: [],
+          result: DYN,
+          only: true,
+        },
+        valueLength: 3,
+      },
       randomFill: { fn: "crypto.randomFillCb", params: [], result: VOID },
       randomUUIDv7: {
         fn: "crypto.randomUUIDv7",
@@ -1745,63 +1894,548 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         result: STRING,
         valueParams: [{ mode: "optional", type: DYN, defaultValue: undefined }],
       },
-      createSecretKey: { fn: "crypto.createSecretKey", params: [DYN, DYN], result: DYN },
-      generateKeySync: { fn: "crypto.generateKeySync", params: [DYN, DYN], result: DYN },
+      createSecretKey: {
+        fn: "crypto.createSecretKey",
+        params: [DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.createSecretKey",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      generateKeySync: {
+        fn: "crypto.generateKeySync",
+        params: [DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.generateKeySync",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
       generateKey: { fn: "crypto.generateKeyCb", params: [], result: VOID },
       // Asymmetric keys and signatures (lowerPkiCall): checked-dynamic
       // arguments, results converted to the call site's type.
-      createPrivateKey: { fn: "crypto.createPrivateKey", params: [DYN], result: DYN },
-      createPublicKey: { fn: "crypto.createPublicKey", params: [DYN], result: DYN },
-      createSign: { fn: "crypto.createSign", params: [DYN, DYN], result: DYN },
-      createVerify: { fn: "crypto.createVerify", params: [DYN, DYN], result: DYN },
-      generateKeyPairSync: { fn: "crypto.generateKeyPairSync", params: [], result: DYN },
-      generateKeyPair: { fn: "crypto.generateKeyPairCb", params: [], result: VOID },
-      sign: { fn: "crypto.signOneshot", params: [], result: DYN },
-      verify: { fn: "crypto.verifyOneshot", params: [], result: DYN },
-      publicEncrypt: { fn: "crypto.publicEncrypt", params: [], result: DYN },
-      privateDecrypt: { fn: "crypto.privateDecrypt", params: [], result: DYN },
-      privateEncrypt: { fn: "crypto.privateEncrypt", params: [], result: DYN },
-      publicDecrypt: { fn: "crypto.publicDecrypt", params: [], result: DYN },
-      diffieHellman: { fn: "crypto.diffieHellman", params: [], result: DYN },
-      encapsulate: { fn: "crypto.encapsulate", params: [], result: DYN },
-      decapsulate: { fn: "crypto.decapsulate", params: [], result: DYN },
+      createPrivateKey: {
+        fn: "crypto.createPrivateKey",
+        params: [DYN],
+        result: DYN,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.createPrivateKey",
+          args: [],
+          only: true,
+        },
+        valueLength: 1,
+      },
+      createPublicKey: {
+        fn: "crypto.createPublicKey",
+        params: [DYN],
+        result: DYN,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.createPublicKey",
+          args: [],
+          only: true,
+        },
+        valueLength: 1,
+      },
+      // Special-cased (lowerParsePKCS12): the parsed bundle's parts compose
+      // the result record, whose X509Certificate members are records built
+      // from the certificates' DER.
+      parsePKCS12: { fn: "crypto.parsePKCS12", params: [], result: VOID },
+      createSign: {
+        fn: "crypto.createSign",
+        params: [DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.createSign",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      createVerify: {
+        fn: "crypto.createVerify",
+        params: [DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.createVerify",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      generateKeyPairSync: {
+        fn: "crypto.generateKeyPairSync",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.generateKeyPairSync",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      generateKeyPair: {
+        fn: "crypto.generateKeyPairCb",
+        params: [],
+        result: VOID,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.generateKeyPairCb",
+          args: [],
+          only: true,
+        },
+        valueLength: 3,
+      },
+      sign: {
+        fn: "crypto.signOneshot",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.signOneshotMaybe",
+          args: [],
+          only: true,
+        },
+        valueName: "signOneShot",
+        valueLength: 4,
+      },
+      verify: {
+        fn: "crypto.verifyOneshot",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.verifyOneshotMaybe",
+          args: [],
+          only: true,
+        },
+        valueName: "verifyOneShot",
+        valueLength: 5,
+      },
+      publicEncrypt: {
+        fn: "crypto.publicEncrypt",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.publicEncrypt",
+          args: [],
+          only: true,
+        },
+        valueName: "",
+        valueLength: 2,
+      },
+      privateDecrypt: {
+        fn: "crypto.privateDecrypt",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.privateDecrypt",
+          args: [],
+          only: true,
+        },
+        valueName: "",
+        valueLength: 2,
+      },
+      privateEncrypt: {
+        fn: "crypto.privateEncrypt",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.privateEncrypt",
+          args: [],
+          only: true,
+        },
+        valueName: "",
+        valueLength: 2,
+      },
+      publicDecrypt: {
+        fn: "crypto.publicDecrypt",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.publicDecrypt",
+          args: [],
+          only: true,
+        },
+        valueName: "",
+        valueLength: 2,
+      },
+      diffieHellman: {
+        fn: "crypto.diffieHellman",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.diffieHellman",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      encapsulate: {
+        fn: "crypto.encapsulate",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.encapsulate",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      decapsulate: {
+        fn: "crypto.decapsulate",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.decapsulate",
+          args: [],
+          only: true,
+        },
+        valueLength: 3,
+      },
       pbkdf2Sync: {
         fn: "crypto.pbkdf2",
         params: [BYTES_U8, BYTES_U8, F64, F64, STRING],
         result: BYTES_U8,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.pbkdf2Any",
+          args: [],
+          only: true,
+        },
+        valueLength: 5,
       },
-      pbkdf2: { fn: "crypto.pbkdf2Cb", params: [], result: VOID },
+      pbkdf2: {
+        fn: "crypto.pbkdf2Cb",
+        params: [],
+        result: VOID,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.pbkdf2AnyCb",
+          args: [],
+          only: true,
+        },
+        valueLength: 6,
+      },
       hkdfSync: {
         fn: "crypto.hkdf",
         params: [STRING, BYTES_U8, BYTES_U8, BYTES_U8, F64],
         result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.hkdfAny",
+          args: [],
+          only: true,
+        },
+        valueLength: 5,
       },
-      hkdf: { fn: "crypto.hkdfCb", params: [], result: VOID },
-      scryptSync: { fn: "crypto.scrypt", params: [BYTES_U8, BYTES_U8, F64, DYN], result: BYTES_U8 },
-      scrypt: { fn: "crypto.scryptCb", params: [], result: VOID },
+      hkdf: {
+        fn: "crypto.hkdfCb",
+        params: [],
+        result: VOID,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.hkdfAnyCb",
+          args: [],
+          only: true,
+        },
+        valueLength: 6,
+      },
+      scryptSync: {
+        fn: "crypto.scrypt",
+        params: [BYTES_U8, BYTES_U8, F64, DYN],
+        result: BYTES_U8,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.scryptAny",
+          args: [],
+          only: true,
+        },
+        valueLength: 3,
+      },
+      scrypt: {
+        fn: "crypto.scryptCb",
+        params: [],
+        result: VOID,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.scryptAnyCb",
+          args: [],
+          only: true,
+        },
+        valueLength: 4,
+      },
       // Checked-dynamic arguments; the result is a native Cipheriv or
       // Decipheriv handle (lowerCryptoModuleCall).
-      createCipheriv: { fn: "crypto.cipherNew", params: [BOOL, DYN, DYN, DYN, DYN], result: DYN },
-      createDecipheriv: { fn: "crypto.cipherNew", params: [BOOL, DYN, DYN, DYN, DYN], result: DYN },
+      createCipheriv: {
+        fn: "crypto.cipherNew",
+        params: [BOOL, DYN, DYN, DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.cipherNew",
+          leadingArgs: [false],
+          args: [],
+          only: true,
+        },
+        valueLength: 4,
+      },
+      createDecipheriv: {
+        fn: "crypto.cipherNew",
+        params: [BOOL, DYN, DYN, DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.cipherNew",
+          leadingArgs: [true],
+          args: [],
+          only: true,
+        },
+        valueLength: 4,
+      },
       // A checked-dynamic curve name; the result is a native ECDH handle
       // (lowerCreateEcdh).
-      createECDH: { fn: "crypto.ecdhNew", params: [DYN], result: DYN },
+      createECDH: {
+        fn: "crypto.ecdhNew",
+        params: [DYN],
+        result: DYN,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.ecdhNew",
+          args: [],
+          only: true,
+        },
+        valueLength: 1,
+      },
       // Checked-dynamic arguments; the result is a native DiffieHellman or
       // DiffieHellmanGroup handle (lowerCreateDiffieHellman and
       // lowerGetDiffieHellman).
-      createDiffieHellman: { fn: "crypto.dhNew", params: [DYN, DYN, DYN, DYN], result: DYN },
-      getDiffieHellman: { fn: "crypto.dhGroupNew", params: [DYN], result: DYN },
-      createDiffieHellmanGroup: { fn: "crypto.dhGroupNew", params: [DYN], result: DYN },
+      createDiffieHellman: {
+        fn: "crypto.dhNew",
+        params: [DYN, DYN, DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.dhNew",
+          args: [],
+          only: true,
+        },
+        valueLength: 4,
+      },
+      getDiffieHellman: {
+        fn: "crypto.dhGroupNew",
+        params: [DYN],
+        result: DYN,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.dhGroupNew",
+          args: [],
+          only: true,
+        },
+        valueName: "createDiffieHellmanGroup",
+        valueLength: 1,
+      },
+      createDiffieHellmanGroup: {
+        fn: "crypto.dhGroupNew",
+        params: [DYN],
+        result: DYN,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.dhGroupNew",
+          args: [],
+          only: true,
+        },
+        valueName: "createDiffieHellmanGroup",
+        valueLength: 1,
+      },
       // Prime checks and generation (lowerPrimeCall): checked-dynamic
       // arguments, results converted to the call site's type.
-      checkPrimeSync: { fn: "crypto.checkPrimeSync", params: [], result: DYN },
+      checkPrimeSync: {
+        fn: "crypto.checkPrimeSync",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.checkPrimeSync",
+          args: [],
+          only: true,
+        },
+        valueLength: 1,
+      },
       // Checked-dynamic arguments, the result converted to the call site's
       // type (lowerPrimeCall).
-      getCipherInfo: { fn: "crypto.getCipherInfo", params: [], result: DYN },
+      getCipherInfo: {
+        fn: "crypto.getCipherInfo",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.getCipherInfo",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
       // Node's message and error for every engine but "dynamic".
-      setEngine: { fn: "crypto.setEngine", params: [], result: VOID },
+      setEngine: {
+        fn: "crypto.setEngine",
+        params: [],
+        result: VOID,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.setEngine",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
       checkPrime: { fn: "crypto.checkPrimeCb", params: [], result: VOID },
-      generatePrimeSync: { fn: "crypto.generatePrimeSync", params: [], result: DYN },
+      generatePrimeSync: {
+        fn: "crypto.generatePrimeSync",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.generatePrimeSync",
+          args: [],
+          only: true,
+        },
+        valueLength: 1,
+      },
       generatePrime: { fn: "crypto.generatePrimeCb", params: [], result: VOID },
     },
     zlib: {
@@ -2373,10 +3007,53 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         valueParams: [{ mode: "optional", type: DYN, defaultValue: undefined }],
         valueLength: 0,
       },
+      // node:module's source-map support (lowerSourceMapsCall in
+      // builtins/module-resolution.ts completes a call; these rows carry the
+      // function values). A compiled program registers no source map: the
+      // record answers the flags the program set, exactly as Node's frozen
+      // { enabled, nodeModules, generatedCode } answers them, and
+      // findSourceMap answers undefined.
+      getSourceMapsSupport: {
+        fn: "module.sourceMapsSupport",
+        params: [],
+        result: DYN,
+        valueParams: [],
+      },
+      setSourceMapsSupport: {
+        fn: "module.setSourceMapsSupport",
+        params: [DYN, DYN],
+        result: VOID,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        // Node's options parameter is defaulted, so the function's length is
+        // one even though the adapter takes two.
+        valueLength: 1,
+      },
+      findSourceMap: {
+        fn: "module.findSourceMap",
+        params: [DYN],
+        result: DYN,
+        valueParams: [{ mode: "required", type: DYN }],
+      },
     },
     // node:stream/web re-exports the web stream globals (the same objects);
-    // its members lower through the globals' own paths.
-    "stream/web": {},
+    // its members lower through the globals' own paths. ReadableStreamTee is
+    // the one function beside them (webstream.tee), the default tee with an
+    // optional structuredClone of the second branch's chunks.
+    "stream/web": {
+      ReadableStreamTee: {
+        fn: "webstream.tee",
+        params: [DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        valueLength: 1,
+      },
+    },
     // node:assert lowers ENTIRELY through the assert spoke (lower-assert.ts
     // — every call shape is special-cased: optional messages complete, the
     // comparisons pick per-type libCalls, deep equality synthesizes
@@ -2424,11 +3101,11 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
     // carry canonical shapes and route the dispatch). The Channel method
     // surface lowers through lowerDiagnosticsChannelMethodCall/lowerDiagnosticsChannelProperty.
     // node:async_hooks — the hook registry and the execution-id reads. The
-    // callbacks object crosses as a dyn value and AsyncHook values are f64
-    // handles (type-mapper.ts), so the members lower in
+    // callbacks object crosses as a dyn value and AsyncHook values are
+    // checked-dynamic handles (type-mapper.ts), so the members lower in
     // lowerAsyncHooksMethodCall/lowerAsyncHooksCall.
     async_hooks: {
-      createHook: { fn: "ah.createHook", params: [DYN], result: F64 },
+      createHook: { fn: "ah.createHook", params: [DYN], result: DYN },
       executionAsyncId: { fn: "ah.executionId", params: [], result: F64 },
       triggerAsyncId: { fn: "ah.triggerId", params: [], result: F64 },
       executionAsyncResource: { fn: "ah.executionResource", params: [], result: DYN },
@@ -2574,6 +3251,7 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
     pathToFileURL: ["url.pathToFileURL", "url.pathToFileURLPlatform", "url.pathToFileURLWin32"],
   },
   fs: {
+    openAsBlob: ["fs.openAsBlob"],
     // Every flag and mode spelling the lowering selects: inline numeric O_*
     // flags (the target-neutral mask), raw open(2) bits, the octal-string
     // creation mode, and the forms whose flags or mode only the runtime
@@ -2920,13 +3598,17 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "webcrypto.decrypt",
         "webcrypto.wrapKey",
         "webcrypto.unwrapKey",
+        "webcrypto.encapsulateBits",
+        "webcrypto.encapsulateKey",
+        "webcrypto.decapsulateBits",
+        "webcrypto.decapsulateKey",
         "webcrypto.deriveBits",
         "webcrypto.deriveKey",
         "webcrypto.sign",
         "webcrypto.verify",
         "webcrypto.digest",
       ],
-      note: "importKey, generateKey and exportKey (raw and jwk) for HMAC and AES keys, importKey for PBKDF2 and HKDF keys, AES-GCM, AES-CBC and AES-CTR encrypt and decrypt, wrapKey and unwrapKey of secret keys with AES-KW or those ciphers, PBKDF2 and HKDF deriveBits and deriveKey, HMAC sign and verify, generateKey, importKey, exportKey, sign and verify for ECDSA, Ed25519, RSASSA-PKCS1-v1_5 and RSA-PSS, and SHA-1/SHA-2 digest; other methods, algorithms and key formats are refused",
+      note: "importKey, generateKey and exportKey (raw and jwk) for HMAC and AES keys, importKey for PBKDF2 and HKDF keys, AES-GCM, AES-CBC and AES-CTR encrypt and decrypt, wrapKey and unwrapKey of secret keys with AES-KW or those ciphers, PBKDF2 and HKDF deriveBits and deriveKey, HMAC sign and verify, generateKey, importKey, exportKey, sign and verify for ECDSA, Ed25519, RSASSA-PKCS1-v1_5 and RSA-PSS, ML-KEM encapsulateBits and decapsulateBits with their *Key forms, and SHA-1/SHA-2 digest; other methods, algorithms and key formats are refused",
     },
     {
       id: "stdlib.webcrypto.CryptoKey",
@@ -2939,15 +3621,31 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "stdlib.atomics",
       kind: "stdlib",
       name: "Atomics",
-      fns: ["atomics.op", "atomics.wait", "atomics.notify"],
-      note: "8-, 16- and 32-bit integer operations, plus Int32Array wait and notify",
+      fns: ["atomics.op", "atomics.wait", "atomics.waitAsync", "atomics.notify"],
+      note: "8-, 16- and 32-bit integer operations, plus Int32Array wait, waitAsync and notify",
     },
     {
       id: "node-builtin.fs.callbacks",
       kind: "node-builtin",
-      name: "fs error-first callbacks",
+      name: "fs callbacks and function values",
       fns: ["fs.callbackValue", "fs.callbackCall", "fs.callbackGlob"],
-      note: "native filesystem callbacks, including stored platform adapter functions",
+      note: "native filesystem callbacks and stored function values (statSync, lstatSync, readFileSync, writeFileSync, readdirSync, openSync, existsSync, rmSync, mkdirSync and mkdtempSync), including stored platform adapter functions",
+    },
+    {
+      id: "node-builtin.fs.streamTest",
+      kind: "node-builtin",
+      name: "fs stream class tests",
+      fns: ["fs.streamIs", "fs.streamIsDyn"],
+      note: "instanceof and class tests over the runtime's stdio and file stream handles",
+    },
+    // fs.Utf8Stream lowers in lowerUtf8StreamNew, ahead of the module
+    // table (the ambient declaration's constructor value).
+    {
+      id: "node-builtin.fs.utf8Stream",
+      kind: "node-builtin",
+      name: "fs.Utf8Stream",
+      fns: ["fs.utf8StreamNew"],
+      note: "Node's buffered file writer: write/end/flush/flushSync/destroy/reopen, the ready/write/drop/drain/finish/close events, and its option and property surface",
     },
     // fs.watchFile/fs.unwatchFile lower in lowerFsWatchFileCall, ahead of
     // the module table.
@@ -2957,6 +3655,13 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       name: "fs.watchFile",
       fns: ["fs.watchFile", "statWatcher.ref", "statWatcher.unref"],
       note: "stat polling of a resolved path with Stats listeners, answering the StatWatcher whose ref()/unref() move that registration's loop liveness; bigint: true is refused",
+    },
+    {
+      id: "node-builtin.fs.openAsBlob",
+      kind: "node-builtin",
+      name: "fs.openAsBlob",
+      fns: ["fs.openAsBlob"],
+      note: "a Blob over a file's bytes, read on demand: the open and fstat happen at the call, and every read re-checks the file's size and modification time",
     },
     {
       id: "node-builtin.fs.unwatchFile",
@@ -3400,7 +4105,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "node-builtin.process.hrtime",
       kind: "node-builtin",
       name: "process.hrtime",
-      fns: ["process.hrtimeValue"],
+      fns: ["process.hrtimeValue", "process.hrtimeBigInt"],
       note: "native monotonic tuple clock and bigint member; direct calls and stored JavaScript callable values",
     },
     {
@@ -3434,7 +4139,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       kind: "node-builtin",
       name: "process.features",
       fns: ["process.features"],
-      note: "Node's feature flags as booleans that describe the compiled binary: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
+      note: "Node's feature flags as the mutable object Node exposes: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
     },
     {
       id: "node-builtin.process.chdir",
@@ -3623,21 +4328,21 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "node-builtin.process.isTTY",
       kind: "node-builtin",
       name: "process.isTTY",
-      fns: ["process.isTTY", "process.isTTYValue"],
+      fns: ["process.isTTY", "process.isTTYValue", "process.isTTYOf"],
       note: "the isTTY read on process.stdin/stdout/stderr — one surface across the three streams",
     },
     {
       id: "node-builtin.process.columns",
       kind: "node-builtin",
       name: "process.columns",
-      fns: ["process.columns"],
+      fns: ["process.columns", "process.columnsOf"],
       note: "the columns read on the process stdio streams (terminal geometry)",
     },
     {
       id: "node-builtin.process.rows",
       kind: "node-builtin",
       name: "process.rows",
-      fns: ["process.rows"],
+      fns: ["process.rows", "process.rowsOf"],
       note: "the rows read on process.stdout/stderr (terminal geometry)",
     },
     {
@@ -3943,6 +4648,39 @@ export const FS_CALLBACK_VALUE_LENGTHS: Readonly<Record<string, number | undefin
   readdir: 3,
 };
 
+/** The `length` Node's synchronous filesystem functions carry
+ * (`fs.writeFileSync.length` is 3). The value adapters report it through
+ * Function.length and their name through Function.name. */
+export const FS_SYNC_VALUE_LENGTHS: Readonly<Record<string, number | undefined>> = {
+  statSync: 1,
+  lstatSync: 1,
+  readFileSync: 2,
+  writeFileSync: 3,
+  readdirSync: 2,
+  openSync: 3,
+  existsSync: 1,
+  rmSync: 2,
+  mkdirSync: 2,
+  mkdtempSync: 2,
+  createReadStream: 2,
+  createWriteStream: 2,
+};
+
+/** The synchronous members whose value is the checked-dynamic function the
+ * fs.callbackValue entry dispatches (the stream factories and existsSync
+ * keep lifted adapters of their own). */
+export const FS_SYNC_VALUE_MEMBERS: ReadonlySet<string> = new Set([
+  "statSync",
+  "lstatSync",
+  "readFileSync",
+  "writeFileSync",
+  "readdirSync",
+  "openSync",
+  "rmSync",
+  "mkdirSync",
+  "mkdtempSync",
+]);
+
 /** One member's fence hint, own-property-safe (a collision would print an
  * inherited function into the diagnostic text). */
 export function builtinFenceHintOf(module: string, member: string): string | undefined {
@@ -4057,23 +4795,10 @@ export const BUILTIN_MODULE_FENCE_HINTS: Record<
       "Node's setFips(true) succeeds, getFips() answers 1, and later crypto fetches fail with " +
       "ERR_OSSL_EVP_UNSUPPORTED, so this runtime cannot match it — getFips() answers 0 here",
   },
-  http2: {
-    connect:
-      "HTTP/2 client sessions have no lowering — the lowered http2 surface is the SERVER side: " +
-      "createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 only " +
-      "(ALPN never offers h2 — h2-capable clients negotiate down); an HTTP/1.1 client is https.request",
-    createServer:
-      "cleartext (h2c) servers have no lowering — the lowered http2 surface is " +
-      "createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 over TLS " +
-      "(plain HTTP/1.1 is http.createServer)",
-  },
   tls: {
     createSecureContext:
       "the lowered form is createSecureContext({ cert, key }) — an opaque SecureContext handle " +
       "for SNI callbacks (http2.createSecureServer accepts SNICallback); other options fence by name",
-    connect:
-      "the lowered TLS client is https.request({ hostname, port, path, method, ca?, rejectUnauthorized? }); " +
-      "raw tls.connect sockets have no lowering yet",
   },
 };
 
@@ -4272,12 +4997,14 @@ export function stdlibMemberFence(lowerer: Lowerer, access: ts.PropertyAccessExp
     member === "toLocaleUpperCase"
   ) {
     hint =
-      "collation and locale negotiation stay outside the static runtime (the localeCompare " +
-      "stance: code-unit order, no collation) — what lowers: Intl.NumberFormat and " +
-      "Intl.DateTimeFormat objects with format(), the toLocaleString(), toLocaleDateString() " +
-      'and toLocaleTimeString() forms with a locale and options (the default locale, "en-US" ' +
-      'or "en"), and Intl.Segmenter with grapheme or word granularity; sentence segmentation, ' +
-      "resolvedOptions, and the remaining Intl constructors remain unsupported";
+      "collation and the remaining Intl surfaces stay outside the static runtime (the " +
+      "localeCompare stance: code-unit order, no collation) — what lowers: Intl.NumberFormat " +
+      "and Intl.DateTimeFormat objects with format(), the toLocaleString(), " +
+      "toLocaleDateString() and toLocaleTimeString() forms with a locale and options (the " +
+      "default locale, or one string tag validated and negotiated as Node does), " +
+      "Intl.NumberFormat's resolvedOptions(), and Intl.Segmenter with grapheme or word " +
+      "granularity; sentence segmentation, DateTimeFormat/ListFormat resolvedOptions, " +
+      "locale lists, and the remaining Intl constructors remain unsupported";
   } else if (container === "Object" && member === "assign") {
     hint =
       "spread instead: { ...a, ...b } builds the merged record; what lowers: the empty-target " +
@@ -4411,8 +5138,10 @@ export function isStdlibSymbol(lowerer: Lowerer, symbol: ts.Symbol | undefined):
  *   - the `global` identifier — Node's alias of globalThis — and
  *     `globalThis` itself both canonicalize to "globalThis";
  *   - a property read off globalThis (`globalThis.process`,
- *     `global.process`) — `declare var` globals ARE properties of
- *     `typeof globalThis`, same symbol either way;
+ *     `global.process`), optional or not (`globalThis?.process`): the
+ *     global object is never nullish, so the guard cannot short-circuit
+ *     and the read is the plain one — `declare var` globals ARE
+ *     properties of `typeof globalThis`, same symbol either way;
  *   - a local alias binding (`const process = globalThis.process`, the
  *     tamper-guard prologue) registered in stdlibGlobalAliases;
  *   - a const binding of the Map or Set constructor (`const M = Map`,
@@ -4426,6 +5155,46 @@ export function identifierReadSymbol(lowerer: Lowerer, expr: ts.Identifier): ts.
       lowerer.checker.getSymbolAtLocation(expr)
     );
   return lowerer.checker.getSymbolAtLocation(expr);
+}
+
+const HTTP_WEB_PLATFORM_GLOBALS: ReadonlySet<string> = new Set([
+  "WebSocket",
+  "CloseEvent",
+  "MessageEvent",
+]);
+
+/** The static member name a dot or a literal-keyed bracket read names
+ * (`mod.member`, `mod["member"]`), or null for every other key. */
+function httpMemberNameOf(expr: ts.Expression): string | null {
+  if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
+  if (!ts.isElementAccessExpression(expr) || expr.questionDotToken !== undefined) return null;
+  const key = expr.argumentExpression;
+  return ts.isStringLiteralLike(key) ? key.text : null;
+}
+
+/** Whether `module`'s member `member` is one of the web-platform globals
+ * `node:http` re-exports in Node 24 (HTTP_WEB_PLATFORM_GLOBALS). */
+export function isHttpWebPlatformMember(module: string | null, member: string): boolean {
+  return module === "http" && HTTP_WEB_PLATFORM_GLOBALS.has(member);
+}
+
+/** The web-platform global a `node:http` member read names, or null. The
+ * member is one of HTTP_WEB_PLATFORM_GLOBALS read through a binding of the
+ * module (a namespace or default import, an import-equals, a require result),
+ * by dot or by a literal bracket key, so every spelling the module offers
+ * answers the global's lowering and the same value at each. */
+export function httpWebPlatformGlobalOf(lowerer: Lowerer, expr: ts.Expression): string | null {
+  const access = withoutParenthesesTypeWrappers(expr);
+  const name = httpMemberNameOf(access);
+  if (name === null || !HTTP_WEB_PLATFORM_GLOBALS.has(name)) return null;
+  let module: string | null = null;
+  if (ts.isPropertyAccessExpression(access)) {
+    module = lowerer.builtinMemberOf(access)?.module ?? null;
+  } else if (ts.isElementAccessExpression(access)) {
+    const receiver: ts.Expression = access.expression;
+    module = lowerer.builtinNamespaceModuleOf(receiver);
+  }
+  return isHttpWebPlatformMember(module, name) ? name : null;
 }
 
 export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): string | null {
@@ -4486,10 +5255,12 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
     }
     return ts.symbolName(resolved) === "global" ? "globalThis" : ts.symbolName(resolved);
   }
-  if (ts.isPropertyAccessExpression(expr) && !expr.questionDotToken) {
+  if (ts.isPropertyAccessExpression(expr)) {
     // The buffer module's Buffer (`require("buffer").Buffer`, `buffer_1.Buffer`)
     // is the global constructor.
     if (bufferNamespaceMember(lowerer, expr)) return "Buffer";
+    const httpGlobal = httpWebPlatformGlobalOf(lowerer, expr);
+    if (httpGlobal !== null) return httpGlobal;
     // A cast of the global object (`(globalThis as { Buffer?: B }).Buffer`,
     // `(globalThis as any).Buffer`) changes only its static type: the
     // member is the global object's own.
@@ -4517,6 +5288,7 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
     if (!symbol || !lowerer.isStdlibSymbol(symbol)) return null;
     return ts.symbolName(symbol) === "global" ? "globalThis" : ts.symbolName(symbol);
   }
+  if (ts.isElementAccessExpression(expr)) return httpWebPlatformGlobalOf(lowerer, expr);
   return null;
 }
 
@@ -4526,14 +5298,16 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
  * is the global's own, so everything that recognizes the bare name by text
  * and provenance recognizes this node as well. `globalThis.fetch(…)` is
  * then the call `fetch(…)` is, and `new globalThis.URL(…)` already takes
- * its class this way. Null for an optional read, for a member that is no
+ * its class this way. An optional step off the global object
+ * (`globalThis?.fetch`) is the same read once the chain lowering admitted
+ * the guard. Null for an un-admitted optional read, for a member that is no
  * standard-library global (a script's own `var`), and for the global
  * object's names for itself. */
 export function globalObjectMemberName(
   lowerer: Lowerer,
   expr: ts.Expression,
 ): ts.Identifier | null {
-  if (!ts.isPropertyAccessExpression(expr) || expr.questionDotToken) return null;
+  if (!ts.isPropertyAccessExpression(expr) || lowerer.chainBlocked(expr)) return null;
   if (!ts.isIdentifier(expr.name)) return null;
   // Most member reads have another receiver: decide those by spelling
   // before asking the checker.
@@ -4586,11 +5360,360 @@ export function stdlibGlobalMember(
  * nothing. Only the globals with lowered member surfaces alias this
  * way; aliasing, say, `Math` would change nothing (its members lower
  * by receiver too). Returns true when recognized. */
+
+/** The function or source file a node runs in. */
+function runtimeScopeOf(node: ts.Node): ts.Node | undefined {
+  for (let n: ts.Node | undefined = node; n !== undefined; n = n.parent) {
+    if (ts.isSourceFile(n) || ts.isFunctionLike(n)) return n;
+  }
+  return undefined;
+}
+
+/** Whether a node sits directly in a function body or the source file. */
+function unconditionalOwner(owner: ts.Node | undefined): boolean {
+  return (
+    owner !== undefined &&
+    (ts.isSourceFile(owner) ||
+      (ts.isBlock(owner) && owner.parent !== undefined && ts.isFunctionLike(owner.parent)))
+  );
+}
+
+/** The statement holding `node`. */
+function enclosingStatementOf(node: ts.Node): ts.Node | undefined {
+  let n: ts.Node | undefined = node;
+  while (n !== undefined && n.parent !== undefined && !ts.isStatement(n)) n = n.parent;
+  return n === node ? undefined : n;
+}
+
+/** Whether every direct call of `fn` runs in `scope` after `after`, and the
+ * function is never used as a value: a reference could run before the
+ * initializer. */
+function functionCalledOnlyAfter(
+  lowerer: Lowerer,
+  fn: ts.FunctionDeclaration,
+  scope: ts.Node,
+  after: number,
+): boolean {
+  if (fn.name === undefined) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(fn.name);
+  if (symbol === undefined) return false;
+  const name = fn.name.text;
+  let calls = 0;
+  let ok = true;
+  const visit = (n: ts.Node): void => {
+    if (!ok) return;
+    if (ts.isIdentifier(n) && n.text === name && n !== fn.name) {
+      const sym = lowerer.checker.getSymbolAtLocation(n);
+      if (sym === symbol) {
+        const parent = n.parent;
+        if (parent === undefined || !ts.isCallExpression(parent) || parent.expression !== n) {
+          ok = false;
+        } else if (n.getStart() <= after || runtimeScopeOf(parent) !== scope) {
+          ok = false;
+        } else {
+          calls++;
+        }
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  ts.forEachChild(ts.getSourceFileOfNode(fn), visit);
+  return ok && calls > 0;
+}
+
+/** Whether a non-const binding's initializer provably ran before `use`
+ * reads it. The declaration must sit directly in a function body or the
+ * source file. A use in the same scope must follow it. A use in a nested
+ * function is safe when the function is an expression or arrow created after
+ * the initializer, or a declaration every direct call of which runs in the
+ * same scope after it. Anything else keeps the checked lane. */
+function bindingInitializerDominates(
+  lowerer: Lowerer,
+  symbol: ts.Symbol,
+  decl: ts.Node,
+  use: ts.Node | undefined,
+): boolean {
+  if (use === undefined || !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
+    return false;
+  let statement: ts.Node | undefined = decl;
+  while (statement !== undefined && !ts.isVariableStatement(statement))
+    statement = statement.parent;
+  if (statement === undefined || !unconditionalOwner(statement.parent)) return false;
+  const initEnd = statement.getEnd();
+  const scope = runtimeScopeOf(decl);
+  if (scope === undefined) return false;
+  if (runtimeScopeOf(use) === scope) return use.getStart() > initEnd;
+  const fn = runtimeScopeOf(use);
+  if (fn === undefined || fn === scope) return false;
+  if (ts.isFunctionDeclaration(fn)) return functionCalledOnlyAfter(lowerer, fn, scope, initEnd);
+  if (!ts.isFunctionLike(fn)) return false;
+  const created = enclosingStatementOf(fn);
+  return (
+    created !== undefined &&
+    unconditionalOwner(created.parent) &&
+    runtimeScopeOf(created) === scope &&
+    created.getStart() > initEnd
+  );
+}
+
+/** The initializer of a never-reassigned `let` binding declared directly
+ * with a value. Null for any other binding. */
+function letBindingInitializer(lowerer: Lowerer, id: ts.Identifier): ts.Expression | null {
+  const symbol = lowerer.checker.getSymbolAtLocation(id);
+  const decl = symbol?.declarations[0];
+  if (
+    symbol === undefined ||
+    decl === undefined ||
+    !ts.isVariableDeclaration(decl) ||
+    decl.initializer === undefined
+  )
+    return null;
+  const list = decl.parent;
+  if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.Let) === 0) return null;
+  if (!bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)) return null;
+  return decl.initializer;
+}
+
+/** Whether a never-reassigned let binding's initializer provably names the
+ * module's own object or its webcrypto member. Such a binding can hold only
+ * the module, or be in its temporal dead zone, so a use may take the fast
+ * path after reading the binding: the read throws where Node throws. */
+export function letBindingNamesCrypto(lowerer: Lowerer, id: ts.Identifier): boolean {
+  const init = letBindingInitializer(lowerer, id);
+  return (
+    init !== null &&
+    (isCryptoModuleReceiver(lowerer, init, new Set(), undefined, true) ||
+      isWebcryptoObject(lowerer, init, new Set(), undefined, true))
+  );
+}
+
+/** Whether a never-reassigned let binding's initializer provably names the
+ * module object itself, not its webcrypto member. */
+export function letBindingNamesModule(lowerer: Lowerer, id: ts.Identifier): boolean {
+  const init = letBindingInitializer(lowerer, id);
+  return init !== null && isCryptoModuleReceiver(lowerer, init, new Set(), undefined, true);
+}
+
+/** Whether `expr` is the node:crypto module object with provable provenance:
+ * the crypto global, a namespace import of the module, a require binding of
+ * it, or an import-equals of it. An expression merely TYPED as the module
+ * (a call result, a parameter) is not one: a WebCrypto alias declaration
+ * emits no code, so its receiver must be the module's own object for the
+ * evaluation to be droppable. */
+export function isCryptoModuleReceiver(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen = new Set<ts.Symbol>(),
+  use?: ts.Node,
+  trusted = false,
+): boolean {
+  const e = withoutParenthesesTypeWrappers(expr);
+  const cryptoSpecifier = (spec: string | null | undefined): boolean =>
+    spec === "crypto" || spec === "node:crypto";
+  if (ts.isCallExpression(e)) return cryptoSpecifier(requireSpecOf(e));
+  if (!ts.isIdentifier(e)) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(e);
+  const decl = symbol?.declarations[0];
+  if (decl === undefined) return false;
+  if (ts.isNamespaceImport(decl)) {
+    const parent = decl.parent?.parent;
+    const spec =
+      parent !== undefined && ts.isImportDeclaration(parent) ? parent.moduleSpecifier : undefined;
+    return cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null);
+  }
+  if (ts.isImportClause(decl)) {
+    // A default import of the module object (`import crypto from "node:crypto"`).
+    const importDecl = decl.parent;
+    const spec =
+      importDecl !== undefined && ts.isImportDeclaration(importDecl)
+        ? importDecl.moduleSpecifier
+        : undefined;
+    return cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null);
+  }
+  if (ts.isImportSpecifier(decl)) {
+    // `import { default as crypto } from "node:crypto"` binds the module
+    // object through a named import whose imported name is "default".
+    const imported = decl.propertyName ?? decl.name;
+    const parent = decl.parent?.parent?.parent;
+    const spec =
+      parent !== undefined && ts.isImportDeclaration(parent) ? parent.moduleSpecifier : undefined;
+    return (
+      ts.isIdentifier(imported) &&
+      imported.text === "default" &&
+      cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null)
+    );
+  }
+  if (ts.isImportEqualsDeclaration(decl)) {
+    const ref = decl.moduleReference;
+    const spec =
+      ts.isExternalModuleReference(ref) && ts.isStringLiteral(ref.expression)
+        ? ref.expression.text
+        : null;
+    return cryptoSpecifier(spec);
+  }
+  if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
+    // Follow a const binding, or a let/var the program never reassigns: a
+    // reassigned binding can hold anything later.
+    const list = decl.parent;
+    const constBinding =
+      ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+    if (symbol === undefined) return false;
+    if (
+      !constBinding &&
+      !(trusted
+        ? bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)
+        : bindingInitializerDominates(lowerer, symbol, decl, use))
+    )
+      return false;
+    if (cryptoSpecifier(requireSpecOf(decl.initializer))) return true;
+    if (seen.has(symbol)) return false;
+    seen.add(symbol);
+    return isCryptoModuleReceiver(lowerer, decl.initializer, seen, use, trusted);
+  }
+  return false;
+}
+
+/** The crypto module export a binding names after following import aliases
+ * and re-exports: "webcrypto" or "subtle" for the module's own exports. A
+ * user module's own binding of that name resolves to a user declaration and
+ * answers null. */
+export function cryptoModuleMemberOfBinding(
+  lowerer: Lowerer,
+  id: ts.Identifier,
+): "webcrypto" | "subtle" | null {
+  const symbol = lowerer.checker.getSymbolAtLocation(id);
+  if (symbol === undefined) return null;
+  const resolved =
+    (symbol.flags & ts.SymbolFlags.Alias) !== 0 ? lowerer.checker.getAliasedSymbol(symbol) : symbol;
+  if (!lowerer.isStdlibSymbol(resolved)) return null;
+  const name = ts.symbolName(resolved);
+  return name === "webcrypto" || name === "subtle" ? name : null;
+}
+
+/** Whether `expr` is the module's `webcrypto` object with provable
+ * provenance: `<module>.webcrypto` over a provable receiver, a named import
+ * of it, or a destructured require binding of it. */
+export function isWebcryptoObject(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen = new Set<ts.Symbol>(),
+  use?: ts.Node,
+  trusted = false,
+): boolean {
+  const e = withoutParenthesesTypeWrappers(expr);
+  const cryptoSpecifier = (spec: string | null | undefined): boolean =>
+    spec === "crypto" || spec === "node:crypto";
+  if (ts.isPropertyAccessExpression(e) && !e.questionDotToken && e.name.text === "webcrypto")
+    return isCryptoModuleReceiver(lowerer, e.expression, new Set(), use, trusted);
+  if (ts.isElementAccessExpression(e) && !e.questionDotToken) {
+    const key = withoutParentheses(e.argumentExpression);
+    if (ts.isStringLiteralLike(key) && key.text === "webcrypto")
+      return isCryptoModuleReceiver(lowerer, e.expression, new Set(), use, trusted);
+  }
+  if (!ts.isIdentifier(e)) return false;
+  if (cryptoModuleMemberOfBinding(lowerer, e) === "webcrypto") return true;
+  const symbol = lowerer.checker.getSymbolAtLocation(e);
+  const decl = symbol?.declarations[0];
+  if (decl === undefined) return false;
+  if (ts.isImportSpecifier(decl)) {
+    const imported = decl.propertyName ?? decl.name;
+    const parent = decl.parent?.parent?.parent;
+    const spec =
+      parent !== undefined && ts.isImportDeclaration(parent) ? parent.moduleSpecifier : undefined;
+    return (
+      ts.isIdentifier(imported) &&
+      imported.text === "webcrypto" &&
+      cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null)
+    );
+  }
+  if (ts.isBindingElement(decl)) {
+    // A destructuring keeps the module's own object while the binding is
+    // const or never reassigned.
+    const name = decl.propertyName ?? decl.name;
+    const declarator = decl.parent?.parent;
+    if (declarator === undefined || !ts.isVariableDeclaration(declarator)) return false;
+    const list = declarator.parent;
+    const constBinding =
+      ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+    if (
+      symbol === undefined ||
+      (!constBinding && !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
+    )
+      return false;
+    const init = declarator.initializer;
+    return (
+      ts.isIdentifier(name) &&
+      name.text === "webcrypto" &&
+      cryptoSpecifier(init ? requireSpecOf(init) : null)
+    );
+  }
+  if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
+    // A binding of the module's webcrypto object (`const w = crypto.webcrypto`)
+    // is followed while it is const or never reassigned.
+    const list = decl.parent;
+    const constBinding =
+      ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+    if (symbol === undefined || seen.has(symbol)) return false;
+    if (
+      !constBinding &&
+      !(trusted
+        ? bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)
+        : bindingInitializerDominates(lowerer, symbol, decl, use))
+    )
+      return false;
+    seen.add(symbol);
+    return isWebcryptoObject(lowerer, decl.initializer, seen, use, trusted);
+  }
+  return false;
+}
+
+/** The WebCrypto object a `const` initializer names: the `subtle` member of
+ * a Crypto receiver ("crypto.subtle"), or node:crypto's `webcrypto` member
+ * ("crypto", the Crypto object). The receiver must have provable module
+ * provenance (isCryptoModuleReceiver); anything else keeps its ordinary
+ * lane, so its own evaluation happens. Null for every other initializer. */
+function webcryptoAliasNameOf(lowerer: Lowerer, expr: ts.Expression): string | null {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isPropertyAccessExpression(e) || e.questionDotToken) return null;
+  if (e.name.text === "subtle") {
+    // The crypto global, the module namespace (its `subtle` is the same
+    // object) and a Crypto object all answer the module's subtle.
+    if (stdlibGlobalNameOf(lowerer, e.expression) === "crypto") return "crypto.subtle";
+    if (isCryptoModuleReceiver(lowerer, e.expression, new Set(), expr)) return "crypto.subtle";
+    if (isWebcryptoObject(lowerer, e.expression, new Set(), expr)) return "crypto.subtle";
+    return null;
+  }
+  // Only the module's `webcrypto` member names the Crypto object; another
+  // member of the same chain is not this alias.
+  if (e.name.text !== "webcrypto") return null;
+  if (isWebcryptoObject(lowerer, e, new Set(), expr)) return "crypto";
+  return null;
+}
+
+/** Whether an expression contains an await. An alias declaration emits no
+ * code, so an awaited initializer (a literal import's microtask hop) would
+ * be dropped; such declarations keep their ordinary lane. */
+function containsAwait(node: ts.Node): boolean {
+  let found = false;
+  // Iterative walking keeps absurd nesting (the binderBinaryExpressionStress
+  // program) from overflowing the stack before the lowering's nesting fence.
+  ts.walkPreorder(node, (child) => {
+    if (ts.isAwaitExpression(child)) {
+      found = true;
+      return "stop";
+    }
+    return undefined;
+  });
+  return found;
+}
+
 export function stdlibGlobalAliasNameOf(
   lowerer: Lowerer,
   init: ts.Expression | undefined,
 ): string | null {
   if (!init) return null;
+  if (containsAwait(init)) return null;
   // CommonJS packages commonly guard Node's always-present globals for
   // browser bundlers (`let p = process || {}`). In the Node execution
   // model the left object is unconditionally truthy, so the fallback is
@@ -4613,6 +5736,8 @@ export function stdlibGlobalAliasNameOf(
   // globalThis.process`. Preflight admits exactly this shape
   // (processModuleAliasRequire7); commander's lib/command.js opens with
   // it.
+  const webcrypto = webcryptoAliasNameOf(lowerer, aliasExpr);
+  if (webcrypto !== null) return webcrypto;
   const requireSpec = requireSpecOf(aliasExpr);
   const name =
     requireSpec === "process" || requireSpec === "node:process"
@@ -4663,6 +5788,14 @@ export function stdlibGlobalAliasDecl(
   if (!ts.isIdentifier(nameNode)) return false;
   const name = stdlibGlobalAliasNameOf(lowerer, init);
   if (name === null) return false;
+  // The WebCrypto snapshots name an immutable object; a mutable binding can
+  // be reassigned, so it keeps its ordinary storage.
+  if (
+    (name === "crypto.subtle" || name === "crypto") &&
+    ts.isVariableDeclaration(nameNode.parent) &&
+    (ts.getCombinedNodeFlags(nameNode.parent) & ts.NodeFlags.Const) === 0
+  )
+    return false;
   // Mutable global-object bindings keep real storage, even when never
   // reassigned: var can be observed before initialization and let has TDZ.
   if (

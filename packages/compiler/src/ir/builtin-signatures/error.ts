@@ -109,6 +109,8 @@ export const errorSignatures = defineLibFnSignatures({
    * off-table). Result is an owned (+1) %DOMException. Never throws (dyn
    * ToString is total). */
   "error.newDom": { argTypes: [DYN, DYN], result: VOID },
+  /** A thrown builtin error carrying Node's `code` (scr_throw_node_coded). */
+  "error.throwCoded": { argTypes: [F64, STRING, STRING], result: VOID },
   /** DOMException's own read surface (scr_error.c; %DOMException receivers
    * only — borrowed). domCode: the legacy numeric code. domHasCause: the
    * options form's own-property record (`'cause' in e`). domCause: the

@@ -13,6 +13,9 @@ export const promiseSignatures = defineLibFnSignatures({
    * way once the combinator fulfills, each entry widened to Promise<void>
    * and read at the type it was built with (program-dependent). */
   "promise.fulfilledValue": { argTypes: [null], result: VOID },
+  /** A dynamic Promise.race entry: the promise a settled entry fulfills (the
+   * call's own type), or the named refusal for a thenable. */
+  "promise.raceDynEntry": { argTypes: [DYN], result: { kind: "promise", inner: DYN } },
   /** Promise.all's tuple form as a value: the entries (each widened to
    * Promise<void>) join the runtime combinator, and when it fulfills the
    * function reads the fulfilled entries into the tuple inside that
@@ -38,4 +41,13 @@ export const promiseSignatures = defineLibFnSignatures({
    * closure the executor received; `promise` has the new promise's type.
    * Borrows both. Never throws. */
   "promise.adopt": { argTypes: [null, null], result: VOID },
+  /** `promise.shareIdentity(dst, src)`: the two promises answer the same
+   * collection key and `===` (scr_promise_share_identity). Borrows both.
+   * Used where a promise is viewed at another inner type and must keep the
+   * source's identity. Never throws. */
+  "promise.shareIdentity": { argTypes: [null, null], result: VOID },
+  /** `promise.identityEqual(a, b)`: whether the two promises are the same
+   * collection key (scr_promise_identity_equal; b may be null, the
+   * never-converted state). Borrows both. Never throws. */
+  "promise.identityEqual": { argTypes: [null, null], result: BOOL },
 });

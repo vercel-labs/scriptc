@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/to-primitive-string-conversion/main.ts"
+ ],
+ "diags": []
+}

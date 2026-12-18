@@ -9,6 +9,7 @@ import type { Lowerer } from "./lowerer.js";
 import type { ClassInfo } from "./lower-classes.js";
 import {
   cycleEarlyBindings,
+  isJsSourceFile,
   locOf,
   moduleEarlyBindings,
   type CycleEarlyBinding,
@@ -16,6 +17,7 @@ import {
 import { unsupportedDiag } from "../../diagnostics/diagnostic.js";
 import {
   BOOL,
+  DYN,
   STRING,
   VOID,
   type IrExpr,
@@ -27,6 +29,7 @@ import {
   type SrcLoc,
 } from "../../ir/ir.js";
 import { everyStmt, mapExprChildren, mapStmtChildren } from "../../ir/traverse.js";
+import { jsTypeTagIn } from "../tsc-codes.js";
 
 /** One flagged binding: its storage, its flag, and the module bodies whose
  * top-level code only runs after the declaration (no check needed). */
@@ -75,6 +78,25 @@ const NO_STATIC_GLOBALS: ReadonlySet<string> = new Set();
 
 /** The flags of a callee that names no flagged static owner. */
 const NO_STATIC_FLAGS: readonly CycleInitFlag[] = [];
+
+/** A JavaScript object binding a closure can read before its declaration
+ * runs holds whatever its call initializer answered, which the lowering may
+ * keep checked-dynamic: lowerVarDecl widens such a slot to DYN after it
+ * lowers the call. A read lowered before the declaration would carry the
+ * checker's object type and then disagree with the widened slot, so the
+ * widening decision is taken here, before any read lowers. */
+function widenEarlyCallStorage(global: IrGlobal, declaration: ts.Node | undefined): void {
+  if (global.type.kind !== "object" && global.type.kind !== "record") return;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return;
+  if (declaration.type !== undefined || !declaration.initializer) return;
+  if (!ts.isCallExpression(declaration.initializer)) return;
+  const sf = ts.getSourceFileOfNode(declaration);
+  if (!isJsSourceFile(sf)) return;
+  const list = declaration.parent;
+  const statement = list?.parent;
+  if (jsTypeTagIn(declaration, statement?.pos ?? declaration.pos)) return;
+  global.type = DYN;
+}
 
 /** Registers the initialization flags after global collection. Bindings
  * whose early access has no exact representation are refused: a `var`
@@ -164,6 +186,7 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
     }
     const global = lowerer.globalsBySymbol.get(binding.symbol);
     if (global !== undefined && binding.folded === undefined) {
+      widenEarlyCallStorage(global, binding.symbol.valueDeclaration);
       registerInitFlag(lowerer, binding, global, false);
     }
   }
@@ -352,7 +375,9 @@ function earlyHeritageReferences(
  * name, unwrapped from parentheses, assertions and non-null marks, or the
  * member of a namespace access (`ns.Base`). Null when the expression does
  * any work of its own first. */
-function bareHeritageReference(expression: ts.Expression): ts.Identifier | null {
+function bareHeritageReference(
+  expression: ts.Expression,
+): ts.Identifier | ts.StringLiteralLike | null {
   let e: ts.Expression = expression;
   for (;;) {
     if (
@@ -368,6 +393,10 @@ function bareHeritageReference(expression: ts.Expression): ts.Identifier | null 
   }
   if (ts.isIdentifier(e)) return e;
   if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.name)) return e.name;
+  // `dep["Base"]`: the member name is a string literal, and the value read
+  // is the same namespace member the dotted form names.
+  if (ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression))
+    return e.argumentExpression;
   return null;
 }
 
@@ -413,11 +442,28 @@ function within(node: ts.Node, ancestor: ts.Node | undefined): boolean {
 /** Whether `node` names `symbol`, through import aliases when `aliases`. */
 function resolvesTo(
   lowerer: Lowerer,
-  node: ts.Identifier,
+  node: ts.Identifier | ts.StringLiteralLike,
   symbol: ts.Symbol,
   aliases: boolean,
 ): boolean {
   let referenced = lowerer.checker.getSymbolAtLocation(node);
+  // A bracketed member's literal names the property of the receiver: ask the
+  // element access and, failing that, the receiver's export table.
+  const access = ts.isStringLiteralLike(node) ? node.parent : undefined;
+  if (
+    referenced === undefined &&
+    access !== undefined &&
+    ts.isElementAccessExpression(access) &&
+    access.argumentExpression === node
+  ) {
+    referenced = lowerer.checker.getSymbolAtLocation(access);
+    if (referenced === undefined) {
+      let receiver = lowerer.checker.getSymbolAtLocation(access.expression);
+      if (receiver !== undefined && receiver.flags & ts.SymbolFlags.Alias)
+        receiver = lowerer.checker.getAliasedSymbol(receiver);
+      referenced = receiver?.getExports().get(ts.escapedSymbolName(node.text));
+    }
+  }
   if (aliases && referenced !== undefined && referenced.flags & ts.SymbolFlags.Alias)
     referenced = lowerer.checker.getAliasedSymbol(referenced);
   return referenced === symbol;
@@ -507,6 +553,7 @@ export function withClassInitFlag(lowerer: Lowerer, info: ClassInfo, stmts: IrSt
   // not before it.
   const decorationsFirst =
     info.classDecorators !== undefined &&
+    info.classDecorators.legacy !== true &&
     !info.classDecorators.poisoned &&
     info.classDecorators.shapes !== undefined;
   // A generic class's instantiations share the declaration; the family is
@@ -602,6 +649,19 @@ function setFlag(flag: CycleInitFlag, loc: SrcLoc): IrStmt {
     value: { kind: "boolLit", value: true, type: BOOL, loc },
     loc,
   };
+}
+
+/** The store of a class's initialization flag, for a statement that must
+ * expose the initialized binding before its trailing decoration calls
+ * (legacy decorators run after the class definition): a decorator body that
+ * reads a cycle module sees the class object, so the flag is already set. */
+export function classInitFlagStore(
+  lowerer: Lowerer,
+  className: string,
+  loc: SrcLoc,
+): IrStmt | null {
+  const flag = lowerer.classInitFlags.get(className);
+  return flag === undefined ? null : setFlag(flag, loc);
 }
 
 /** The declaring statement's IR with each flagged binding's flag set right
@@ -1194,7 +1254,7 @@ export function refuseUncheckedCycleReads(
   lowerer: Lowerer,
   classes: readonly {
     baseValueGlobal?: string;
-    symbolFields?: readonly ({ globalId: string } | { wellKnown: string })[];
+    symbolFields?: readonly ({ globalId: string } | { wellKnown: string } | { registry: string })[];
   }[],
 ): void {
   if (lowerer.cycleInitFlags.size === 0) return;

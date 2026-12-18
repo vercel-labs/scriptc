@@ -152,6 +152,10 @@ export async function localizeLibraryObjects(
     } else {
       await writeFile(keepFile, keepSymbols.map((s) => `${s}\n`).join(""));
       await run(["objcopy", `--keep-global-symbols=${keepFile}`, combined]);
+      // objcopy's keep-global rule does not demote a WEAK definition, and a
+      // weak runtime stub left global could bind to another instance's copy
+      // in a multi-archive embedder. Demote what objcopy left in process.
+      await localizeInProcess(combined, keepSymbols);
     }
   } else if (platform === "linux") {
     // Cross ELF: the cross driver's own lld performs the relocatable merge

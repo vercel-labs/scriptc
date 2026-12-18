@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/module-isbuiltin-declared-string-parameter.ts"
+ ],
+ "diags": []
+}

@@ -8,13 +8,14 @@ name: Release build
 # Two workflows call it, so the release and its rehearsal build exactly the
 # same way:
 # - release.yml, before it publishes;
-# - release-dry-run.yml, nightly on main and on pull requests that prepare a
-#   release or change how it builds, so a package that no longer builds shows
-#   up before a release run instead of in it.
+# - release-dry-run.yml, on the newest green main commit (postmerge.yml) and
+#   on pull requests that prepare a release or change how it builds, so a
+#   package that no longer builds shows up before a release run instead of in
+#   it.
 #
 # Only the native CLIs use the compiler profile. The helpers and runtime packs
 # (packs), the mobile packs, and the caller's libnode packs build while
-# cli-profile collects it, and each platform's CLI job (cli) starts from its
+# cli-layout and cli-profile collect it, and each platform's CLI job (cli) starts from its
 # packs once the profile is ready, so the profile's hour and a half is no
 # longer added to every platform's build.
 
@@ -23,11 +24,15 @@ on:
     inputs:
       collect-profile:
         description: >-
-          Collect the native compiler profile and layout on this commit (cli-profile, about 90 minutes) and build the
+          Collect the native compiler profile and layout on this commit (two jobs, about 45 and 100 minutes) and build the
           native CLIs with them. Without it they build with the committed profile and layout, which is also what a
           release build falls back to when the collection fails.
         type: boolean
         default: false
+      ref:
+        description: The commit to build. Empty builds the caller's commit; every checkout reads it.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -41,39 +46,53 @@ jobs:
     timeout-minutes: 5
     outputs:
       platforms: ${{ steps.platforms.outputs.platforms }}
+      windows: ${{ steps.platforms.outputs.windows }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
       - id: platforms
-        run: echo "platforms=$(jq -c . .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "platforms=$(jq -c . .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
+          echo "windows=$(jq -r 'any(.[]; .platform == "windows-x64")' .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
 
-  # Collects the native compiler's function layout and profile on this commit
-  # (scripts/refresh-cli-layout.mjs, scripts/refresh-cli-profile.mjs), so every
-  # platform's CLI build optimizes and lays out the code it compiles. The
-  # committed ones fall behind main within a day or two. If this job fails,
-  # the CLI builds use the committed profile and layout.
-  cli-profile:
-    name: Collect the native compiler profile
+  # Collects the native compiler's function layout on this commit
+  # (scripts/refresh-cli-layout.mjs), then its profile with that layout
+  # (scripts/refresh-cli-profile.mjs), so every platform's CLI build optimizes
+  # and lays out the code it compiles. The committed ones fall behind main
+  # within a day or two. Three instrumented compiler builds and their training
+  # do not fit one job's 120-minute limit, so the layout is collected here and
+  # the profile in the job below, which takes the layout through an artifact.
+  # If either job fails, the CLI builds use the committed profile and layout.
+  cli-layout:
+    name: Collect the native compiler layout
     if: inputs.collect-profile
     runs-on: ubuntu-24.04
-    # The layout and the profile's two phases each build an instrumented compiler.
-    timeout-minutes: 120
+    # One instrumented build and its training: about 45 minutes.
+    timeout-minutes: 60
     continue-on-error: true
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 11.1.3
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-          cache: pnpm
       - uses: ./.github/actions/llvm-linux
+        with:
+          cache: false
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
+        with:
+          cache: false
       - uses: ./.github/actions/native-packages
         with:
+          cache: false
           target: linux-x64-gnu
       - run: pnpm --filter @scriptc/compiler --filter scriptc build
       - name: Check out tsc-ts
@@ -81,14 +100,70 @@ jobs:
           git clone --quiet --depth 1 https://github.com/vercel-labs/tsc-ts "$RUNNER_TEMP/tsc-ts"
           echo "tsc-ts $(git -C "$RUNNER_TEMP/tsc-ts" rev-parse HEAD)"
           npm ci --prefix "$RUNNER_TEMP/tsc-ts"
-      # The layout comes first: the profile matches the functions of builds
-      # with the layout its instrumented compiler was built with, so the
-      # profile is collected with a second instrumented compiler built with
-      # this layout.
       - name: Collect the function layout
         run: >-
           node scripts/refresh-cli-layout.mjs --jobs 4
-          --output "$RUNNER_TEMP/cli-profile/cli.layout.gz" --work "$RUNNER_TEMP/cli-layout-work"
+          --output "$RUNNER_TEMP/cli-layout/cli.layout.gz" --work "$RUNNER_TEMP/cli-layout-work"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cli-layout
+          path: ${{ runner.temp }}/cli-layout/cli.layout.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  # The profile matches the functions of builds with the layout its
+  # instrumented compiler was built with, so it is collected with a second
+  # instrumented compiler built with the layout the job above collects.
+  cli-profile:
+    name: Collect the native compiler profile
+    needs: cli-layout
+    if: ${{ inputs.collect-profile && !cancelled() }}
+    runs-on: ubuntu-24.04
+    # The instrumented build, the first phase's training, the context-sensitive
+    # instrumented build and its training: about 100 minutes.
+    timeout-minutes: 150
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          # Full history: the helper restored from cache is dated against the
+          # last commit that touched native/llvm-codegen (helper-check.mjs),
+          # and a shallow checkout would report the tip commit as that change.
+          fetch-depth: 0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - uses: ./.github/actions/llvm-linux
+        with:
+          cache: false
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/zig
+        with:
+          cache: false
+      - uses: ./.github/actions/native-packages
+        with:
+          cache: false
+          target: linux-x64-gnu
+      - run: pnpm --filter @scriptc/compiler --filter scriptc build
+      - name: Check out tsc-ts
+        run: |
+          git clone --quiet --depth 1 https://github.com/vercel-labs/tsc-ts "$RUNNER_TEMP/tsc-ts"
+          echo "tsc-ts $(git -C "$RUNNER_TEMP/tsc-ts" rev-parse HEAD)"
+          npm ci --prefix "$RUNNER_TEMP/tsc-ts"
+      # A layout that could not be collected leaves this step empty and the
+      # profile step fails, which the job's continue-on-error tolerates.
+      - name: Take the function layout
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cli-layout
+          path: ${{ runner.temp }}/cli-profile
       - name: Collect the profile
         env:
           SCRIPTC_NATIVE_LAYOUT: ${{ runner.temp }}/cli-profile/cli.layout.gz
@@ -104,33 +179,71 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # The Windows LLVM package exports LLVMWindowsManifest with a libxml2
+  # dependency it does not ship, and lld's COFF driver links it. This job
+  # builds that static libxml2 on its own, so a slow configure spends its own
+  # minutes and not the Windows pack's; the pack job takes the install tree
+  # from the libxml2-windows-x64 artifact.
+  libxml2:
+    name: Build static libxml2 (Windows)
+    needs: plan
+    if: needs.plan.outputs.windows == 'true'
+    runs-on: windows-2022
+    # The action bounds each phase; this bounds the job as a whole.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/libxml2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: libxml2-windows-x64
+          path: ${{ runner.temp }}/libxml2
+          retention-days: 7
+          if-no-files-found: error
+
   # Each platform's LLVM helper and runtime pack, which do not use the
   # compiler profile. They upload as packs-<platform> (a tarball, which keeps
   # the executables' modes) for that platform's cli job.
   packs:
     name: Build helper and runtime pack (${{ matrix.platform }})
-    needs: plan
+    needs: [plan, libxml2]
+    # Runs after the libxml2 job completes, including when it failed or was
+    # skipped: only the Windows leg then fails, on the artifact it needs.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.platforms) }}
     runs-on: ${{ matrix.runner }}
-    # The Intel macOS helper and pack take the longest.
-    timeout-minutes: 90
+    # The Intel macOS helper and pack take the longest: the static LLVM and
+    # lld build alone reaches two and a half hours there, and the runtime
+    # pack adds about twenty minutes. A run that reaches this limit is
+    # cancelled mid-build, and its native package job then finds no
+    # packs-darwin-x64 artifact.
+    timeout-minutes: ${{ matrix.platform == 'darwin-x64' && 240 || 90 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 11.1.3
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-          cache: pnpm
       - uses: ./.github/actions/release-toolchain
         with:
           platform: ${{ matrix.platform }}
           llvm-asset: ${{ matrix.llvm_asset }}
-          use-zig: ${{ matrix.use_zig }}
+      # Platforms whose runtime pack builds with Zig install it from the
+      # pinned archive (see the action); the darwin packs keep Apple clang for
+      # the C units and use Zig's C++ driver only for their ICU archive.
+      - uses: ./.github/actions/zig
+        with:
+          cache: false
+        if: matrix.use_zig || startsWith(matrix.platform, 'darwin')
       # The Linux helpers link LLVM built with ThinLTO and a profile of the
       # helper's code generation (native/llvm-codegen/llvm-dist.mjs), from a
       # release of this repository. Without that archive they link LLVM's
@@ -153,6 +266,13 @@ jobs:
           else
             echo "::warning::$asset is not available from release $tag; the helper links LLVM's release archive"
           fi
+      # The macOS helpers link lld in process. Homebrew's lld keg is shared and
+      # a Homebrew-linked helper would need LLVM's dylib at run time, so the
+      # static LLVM and lld come from the pinned source build (cached).
+      - uses: ./.github/actions/macos-lld
+        with:
+          cache: false
+        if: matrix.lld_dist != ''
       # A musl CLI ships tsc-ts's musl executable, and these jobs run on glibc
       # runners, where pnpm installs only the glibc platform packages.
       - name: Let pnpm install musl platform packages
@@ -160,9 +280,25 @@ jobs:
         run: |
           printf 'supportedArchitectures:\n  libc: [current, musl]\n' >> pnpm-workspace.yaml
       - run: pnpm install --frozen-lockfile
+      # The Windows helper links lld's COFF driver, which pulls in
+      # LLVMWindowsManifest and the static libxml2 the job above builds.
+      - name: Download static libxml2 (Windows)
+        if: matrix.platform == 'windows-x64'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: libxml2-windows-x64
+          path: ${{ runner.temp }}/libxml2
+      - name: Point the Windows helper at the static libxml2
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          "CMAKE_PREFIX_PATH=$($env:RUNNER_TEMP -replace '\\', '/')/libxml2" >> $env:GITHUB_ENV
       - name: Build native packages (POSIX)
         if: matrix.platform != 'windows-x64'
         run: |
+          if [ -n "${SCRIPTC_HELPER_LLD_DIR:-}" ]; then
+            export LLD_DIR="$SCRIPTC_HELPER_LLD_DIR"
+          fi
           if [ -n "${SCRIPTC_HELPER_LLVM_DIR:-}" ]; then
             LLVM_DIR="$SCRIPTC_HELPER_LLVM_DIR" SCRIPTC_LLVM_THINLTO=1 pnpm --filter @scriptc/${{ matrix.helper }} build:native || {
               echo "::warning::the helper did not build against the profiled LLVM; it links LLVM's release archive"
@@ -177,11 +313,26 @@ jobs:
           else
             CC=clang AR=llvm-ar pnpm --filter @scriptc/${{ matrix.runtime }} build:native
           fi
+      # PowerShell returns only its last command's exit code, so a helper that
+      # failed to link let the runtime pack step report success and shipped a
+      # pack with no helper in it. Each command's code is checked, as in the
+      # other Windows steps here.
       - name: Build native packages (Windows)
         if: matrix.platform == 'windows-x64'
+        shell: pwsh
         run: |
           pnpm --filter @scriptc/${{ matrix.helper }} build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm --filter @scriptc/${{ matrix.runtime }} build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the macOS helper keeps no Homebrew runtime dependency
+        if: startsWith(matrix.platform, 'darwin')
+        run: |
+          helper="packages/${{ matrix.helper }}/bin/scriptc-llvm-codegen"
+          otool -L "$helper"
+          if otool -L "$helper" | grep -E '/(opt/homebrew|usr/local/opt)/'; then
+            echo "::error::$helper depends on a Homebrew library"; exit 1
+          fi
       - name: Build host helper for cross-libc bootstrap
         if: matrix.seed_helper != ''
         run: pnpm --filter @scriptc/${{ matrix.seed_helper }} build:native
@@ -218,29 +369,49 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.platforms) }}
     runs-on: ${{ matrix.runner }}
-    # The optimized native CLI takes most of a platform's build.
-    timeout-minutes: 90
+    # The optimized native CLI takes most of a platform's build: 62-86
+    # minutes on darwin-x64, and from 68 to over 90 on darwin-arm64, whose
+    # runner has 7 GB of memory and swaps for most of it. One darwin-x64 build
+    # on a slower host spent 25-39% longer in lowering and LLVM emit, so its
+    # object-file compile, 35 minutes on the previous commit, did not finish
+    # before the 120 minutes ran out. A darwin-arm64 build has since taken 135
+    # minutes, and a darwin-x64 build was still compiling at 120: both darwin
+    # platforms get 210, every other platform keeps 120.
+    timeout-minutes: ${{ startsWith(matrix.platform, 'darwin') && 210 || 120 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 11.1.3
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-          cache: pnpm
       - uses: ./.github/actions/release-toolchain
         with:
           platform: ${{ matrix.platform }}
           llvm-asset: ${{ matrix.llvm_asset }}
-          use-zig: ${{ matrix.use_zig }}
+      # Platforms whose runtime pack builds with Zig install it from the
+      # pinned archive (see the action); the darwin packs keep Apple clang for
+      # the C units and use Zig's C++ driver only for their ICU archive.
+      - uses: ./.github/actions/zig
+        with:
+          cache: false
+        if: matrix.use_zig || startsWith(matrix.platform, 'darwin')
       # A musl CLI ships tsc-ts's musl executable, and these jobs run on glibc
       # runners, where pnpm installs only the glibc platform packages.
       - name: Let pnpm install musl platform packages
         if: endsWith(matrix.cli_target, '-musl')
         run: |
           printf 'supportedArchitectures:\n  libc: [current, musl]\n' >> pnpm-workspace.yaml
-      - run: pnpm install --frozen-lockfile
+      # tsc-ts resolves each file it loads through its real path. A Windows
+      # runner can report a package file's real path inside pnpm's store (the
+      # failing build loaded files from .pnpm-store/v11/files), where the
+      # package's sibling files are absent, and the compiler build then cannot
+      # resolve the packages it imports. Copying the store's files into
+      # node_modules keeps every real path inside the checkout.
+      - run: pnpm install --frozen-lockfile ${{ matrix.platform == 'windows-x64' && '--package-import-method=copy' || '' }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: packs-${{ matrix.platform }}
@@ -270,11 +441,11 @@ jobs:
         run: |
           if [ -n "$COLLECTED" ]; then
             echo "SCRIPTC_NATIVE_PROFILE_USE=$COLLECTED" >> "$GITHUB_ENV"
-            echo "The native CLI builds with the profile collected on $GITHUB_SHA"
+            echo "The native CLI builds with the profile collected on $(git rev-parse HEAD)"
             layout="$(dirname "$COLLECTED")/cli.layout.gz"
             if [ -f "$layout" ]; then
               echo "SCRIPTC_NATIVE_LAYOUT=$layout" >> "$GITHUB_ENV"
-              echo "The native CLI builds with the function layout collected on $GITHUB_SHA"
+              echo "The native CLI builds with the function layout collected on $(git rev-parse HEAD)"
             fi
           elif [ "$COLLECTED_PROFILE" = true ]; then
             echo "::warning::No profile was collected on this commit; the native CLI builds with the committed profile"
@@ -285,6 +456,10 @@ jobs:
         if: matrix.cli != ''
         env:
           SCRIPTC_TARGET: ${{ matrix.cli_target }}
+          # The self-build prints its phases with each one's resident set
+          # (`scriptc timing`), so a build whose memory does not fit the host
+          # says so in the log and not only in its wall time.
+          SCRIPTC_TIMING: "1"
         run: |
           pnpm --filter @scriptc/compiler --filter scriptc build
           pnpm --filter @scriptc/${{ matrix.cli }} build:native
@@ -332,8 +507,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
       - uses: ./.github/actions/mobile-runtime-pack
         with:
+          cache: false
           runtime: ${{ matrix.runtime }}
       - name: Stage mobile runtime pack
         run: |

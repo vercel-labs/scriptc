@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/namespace-ambient-enum-member/runtime.d.mts",
+  "<repo>/tests/corpus/namespace-ambient-enum-member/main.ts"
+ ],
+ "diags": []
+}

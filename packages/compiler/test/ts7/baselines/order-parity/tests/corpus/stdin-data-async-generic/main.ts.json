@@ -1,0 +1,4 @@
+{
+ "order": ["<repo>/tests/corpus/stdin-data-async-generic/main.ts"],
+ "diags": []
+}

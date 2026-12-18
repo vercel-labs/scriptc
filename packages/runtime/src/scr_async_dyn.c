@@ -3069,6 +3069,13 @@ bool scr_process_emit_named(ScrDyn *event, ScrDyn *args) {
   size_t argc = args != NULL && args->kind == SCR_DYN_ARR ? args->v.arr.len : 0;
   ScrDyn **items = args != NULL && args->kind == SCR_DYN_ARR ? args->v.arr.items : NULL;
   const ScrStr *name = event->v.str;
+  /* A signal event through this generic entry: the captured `process.emit` a
+   * program saved and restored, which Node routes through the same property
+   * the direct call uses. The lowering dispatches a signal emit separately, so
+   * only that captured value reaches these lines; without this branch it
+   * answered false and ran no listener. */
+  if (name->len >= 3 && memcmp(name->data, "SIG", 3) == 0)
+    return scr_process_emit_signal((ScrStr *)name);
   if (SCR_EMIT_IS(name, "uncaughtException") || SCR_EMIT_IS(name, "uncaughtExceptionMonitor")) {
     size_t k = SCR_EMIT_IS(name, "uncaughtExceptionMonitor") ? 1 : 0;
     if (scr_uncaught_n[k] == 0) return false;

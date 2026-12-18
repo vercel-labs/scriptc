@@ -4,9 +4,9 @@
  * A property site in a dynamic-tier function owns one zeroed thread-local
  * ScrJsIc record (`@sc_js_ic_N`). The code at the site is fixed:
  *
- *   load   ordinary object whose layout is entry 0's own-property layout:
- *          read slot `slot` inline; otherwise scr_js_get_probe
- *          (polymorphic, prototype hits, absent keys, misses)
+ *   load   ordinary object whose layout matches entry 0 or 1: read an own
+ *          or prototype slot, or answer undefined for a cached absent key,
+ *          inline; otherwise scr_js_get_probe (more layouts, misses)
  *   store  ordinary object whose layout is entry 0's replace layout,
  *          outside an intact parse region (or storing an inert value,
  *          which leaves a region intact): replace inline; otherwise
@@ -338,16 +338,28 @@ export function slotStoreCell(host: Host, address: string, cell: string): void {
 }
 
 /** The inline part of a load site, entered for an ordinary object `d`:
- * tests the first `ways` cache entries (own properties, and prototype hits
- * when `proto`); each hit converts the (borrowed) value with `result` and
- * branches to `join`, recording its phi input. Anything else branches to
- * `miss`. */
+ * tests the first `ways` cache entries (own properties, prototype hits when
+ * `proto`, and absent keys when `absent` is given); each hit converts the
+ * (borrowed) value with `result`, or makes undefined with `absent`, and
+ * branches to `join`, recording its phi input. An entry whose layout matches
+ * but whose prototype test fails falls through to the next entry, since
+ * receivers of one layout with different prototypes each keep an entry
+ * (scr_js_load_fill). Anything else branches to `miss`.
+ *
+ * An absent entry (target @scr_js_absent_layout) is tested as
+ * scr_js_absent_hit tests it: the layout proves the receiver lacks the key
+ * as an own property, and the entry holds only while the receiver's
+ * prototype is the one the probe walked past (slot; null for none), that
+ * prototype still has the layout it had then (so still lacks the key: an
+ * added property, a delete, or dictionary mode changes or clears it) and
+ * its own prototype is still null. Only get sites cache absent keys. */
 function inlineLoad(
   host: Host,
   d: string,
   ic: string,
   ways: number,
   proto: boolean,
+  absent: (() => string) | null,
   result: (word: string) => string,
   incoming: string[],
   join: string,
@@ -377,8 +389,9 @@ function inlineLoad(
     const own = B.tmp();
     B.line(`${own} = icmp eq ptr ${target}, null`);
     const ownLabel = B.newLabel("ic.own");
-    const protoLabel = proto ? B.newLabel("ic.proto") : miss;
-    B.condBr(own, ownLabel, protoLabel);
+    const protoLabel = proto ? B.newLabel("ic.proto") : next;
+    const absentTest = absent !== null ? B.newLabel("ic.at") : protoLabel;
+    B.condBr(own, ownLabel, absentTest);
     const hit = (holder: string): void => {
       const slot = load(host, "i64", ic, base + 32);
       const word = load(host, "ptr", slotAt(host, holder, slot), 0);
@@ -388,6 +401,47 @@ function inlineLoad(
     };
     B.startBlock(ownLabel);
     hit(d);
+    if (absent !== null) {
+      B.startBlock(absentTest);
+      host.declare(`@scr_js_absent_layout = external constant i8`);
+      const isAbsent = B.tmp();
+      B.line(`${isAbsent} = icmp eq ptr ${target}, @scr_js_absent_layout`);
+      const absentLabel = B.newLabel("ic.abs");
+      B.condBr(isAbsent, absentLabel, protoLabel);
+      B.startBlock(absentLabel);
+      // The prototype the probe walked past (null for none) is the slot.
+      const walked = load(host, "ptr", ic, base + 32);
+      const parent = load(host, "ptr", d, 96);
+      const walkedLinked = B.tmp();
+      B.line(`${walkedLinked} = icmp eq ptr ${parent}, ${walked}`);
+      const absentLinked = B.newLabel("ic.al");
+      B.condBr(walkedLinked, absentLinked, next);
+      B.startBlock(absentLinked);
+      const none = B.tmp();
+      B.line(`${none} = icmp eq ptr ${walked}, null`);
+      const absentHit = B.newLabel("ic.ah");
+      const absentWalk = B.newLabel("ic.aw");
+      B.condBr(none, absentHit, absentWalk);
+      B.startBlock(absentWalk);
+      const walkedObject = B.newLabel("ic.ao");
+      kindIs(host, walked, DYN_KIND.OBJ, walkedObject, next);
+      B.startBlock(walkedObject);
+      const walkedShape = load(host, "ptr", walked, 80);
+      const recorded = load(host, "ptr", ic, base + 24);
+      const unchanged = B.tmp();
+      B.line(`${unchanged} = icmp eq ptr ${walkedShape}, ${recorded}`);
+      const walkedSame = B.newLabel("ic.as");
+      B.condBr(unchanged, walkedSame, next);
+      B.startBlock(walkedSame);
+      const beyond = load(host, "ptr", walked, 96);
+      const ends = B.tmp();
+      B.line(`${ends} = icmp eq ptr ${beyond}, null`);
+      B.condBr(ends, absentHit, next);
+      B.startBlock(absentHit);
+      const out = absent();
+      incoming.push(`[ ${out}, %${B.currentLabel()} ]`);
+      B.br(join);
+    }
     if (!proto) continue;
     B.startBlock(protoLabel);
     const holder = load(host, "ptr", ic, base + 16);
@@ -395,19 +449,29 @@ function inlineLoad(
     const linked = B.tmp();
     B.line(`${linked} = icmp eq ptr ${prototype}, ${holder}`);
     const isLinked = B.newLabel("ic.pl");
-    B.condBr(linked, isLinked, miss);
+    B.condBr(linked, isLinked, next);
     B.startBlock(isLinked);
     const holderObject = B.newLabel("ic.po");
-    kindIs(host, holder, DYN_KIND.OBJ, holderObject, miss);
+    kindIs(host, holder, DYN_KIND.OBJ, holderObject, next);
     B.startBlock(holderObject);
     const holderShape = load(host, "ptr", holder, 80);
     const current = B.tmp();
     B.line(`${current} = icmp eq ptr ${holderShape}, ${target}`);
     const holderHit = B.newLabel("ic.ph");
-    B.condBr(current, holderHit, miss);
+    B.condBr(current, holderHit, next);
     B.startBlock(holderHit);
     hit(holder);
   }
+}
+
+/** undefined as an OWNED value of `type`, as slotValue gives it: its word
+ * for a jsval, else the immortal undefined node, which owns nothing. */
+function undefinedResult(host: Host, type: IrType): string {
+  if (type.kind === "jsval") return `inttoptr (i64 ${JS_BITS.undefined} to ptr)`;
+  host.declare(`declare ptr @scr_dyn_undefined()`);
+  const cell = host.B.tmp();
+  host.B.line(`${cell} = call ptr @scr_dyn_undefined()`);
+  return cell;
 }
 
 /** The inline part of a store site that replaces an own data property,
@@ -1217,6 +1281,7 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
     ic,
     INLINE_WAYS,
     INLINE_PROTO,
+    () => undefinedResult(host, e.type),
     (word) => slotValue(host, word, e.type),
     hits,
     hit,
@@ -1926,6 +1991,7 @@ export function emitJsIcMethod(host: Host, e: ExprOf<"dynInvoke">, receiver: str
     ic,
     INLINE_WAYS,
     INLINE_PROTO,
+    null,
     (word) => slotValue(host, word, DYN),
     incoming,
     join,

@@ -38,6 +38,7 @@ export const perfNeverThrow: readonly IrLibFn[] = [
   // strings; no program code runs.
   "perf.entryResourceNum",
   "perf.entryResourceStr",
+  "perf.onHandlerSet",
   // scr_perf_loop_exit and scr_perf_loop_count read the loop's clock and its
   // counter; neither runs program code.
   "perf.loopExit",

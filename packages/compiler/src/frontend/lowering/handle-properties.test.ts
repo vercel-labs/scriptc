@@ -33,6 +33,7 @@ test("renames a libCall the IR reaches from several statements once", () => {
     {
       writesOntoChildren: true,
       handleAdditions: { grants: new Map(), any: false },
+      handleDeletes: false,
       childAdditions: { written: new Set(), everyName: false, any: true },
     } as unknown as Lowerer,
     functions,
@@ -51,6 +52,7 @@ test("a child write in a module without the child fact installs no wrapper", () 
     {
       writesOntoChildren: true,
       handleAdditions: { grants: new Map(), any: false },
+      handleDeletes: false,
       childAdditions: { written: new Set(), everyName: false, any: true },
     } as unknown as Lowerer,
     functions,
@@ -134,6 +136,138 @@ re.lastIndex = 0;
 console.log(re.test("a"));
 `,
     "js",
+  );
+  expect(installOf(mod)).not.toMatchObject({
+    expr: { fn: "handle.propsInstall" },
+  });
+});
+
+test("a JavaScript program that only deletes a handle's key installs the handle property table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const d = new Date(0);
+console.log(delete d.absent);
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a parenthesized delete of a handle's key installs the handle property table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const re = /a/g;
+delete (re.lastIndex);
+console.log("deleted");
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a delete through globalThis's Reflect installs the handle property table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const d = new Date(0);
+console.log(globalThis.Reflect.deleteProperty(d, "absent"));
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a delete through a const alias of Reflect installs the handle property table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const R = Reflect;
+const d = new Date(0);
+console.log(R.deleteProperty(d, "absent"));
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a reassigned let alias of Reflect links no table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+let R = Reflect;
+R = { deleteProperty: (target, key) => "local" };
+console.log(R.deleteProperty(new Date(0), "getTime"));
+`,
+    "js",
+  );
+  expect(installOf(mod)).not.toMatchObject({
+    expr: { fn: "handle.propsInstall" },
+  });
+});
+
+test("a delete through a deep const alias chain of Reflect installs the handle property table", async () => {
+  const aliases = ["const R1 = Reflect;"]
+    .concat(Array.from({ length: 11 }, (_, i) => `const R${i + 2} = R${i + 1};`))
+    .join("\n");
+  const mod = await compileIr(
+    `"use strict";
+${aliases}
+const d = new Date(0);
+console.log(R12.deleteProperty(d, "absent"));
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a delete through a string-literal element of Reflect installs the handle property table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const d = new Date(0);
+console.log(Reflect["deleteProperty"](d, "absent"));
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a delete through a local object named Reflect links no table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+function local() {
+  const Reflect = { deleteProperty: () => "local" };
+  return Reflect.deleteProperty();
+}
+console.log(local());
+`,
+    "js",
+  );
+  expect(installOf(mod)).not.toMatchObject({
+    expr: { fn: "handle.propsInstall" },
+  });
+});
+
+test("a program that deletes no handle's key links no table", async () => {
+  const mod = await compileIr(
+    `const record: Record<string, number> = { key: 1 };
+console.log(delete record.key);
+`,
+    "ts",
   );
   expect(installOf(mod)).not.toMatchObject({
     expr: { fn: "handle.propsInstall" },

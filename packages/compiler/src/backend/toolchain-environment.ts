@@ -40,6 +40,7 @@ const TOOLCHAIN_ENV_KEYS: readonly string[] = [
   "CMAKE_TOOLCHAIN_FILE",
   "ZIG_LIB_DIR",
   "ZIG_LIBC",
+  "SCRIPTC_LLD",
   "SOURCE_DATE_EPOCH",
   "ZERO_AR_DATE",
   "LANG",
@@ -76,6 +77,8 @@ const MUTABLE_COMPILE_ENV_KEYS: readonly string[] = [
   // mutable compiler inputs whose contents can change behind a stable path.
   "ZIG_LIB_DIR",
   "ZIG_LIBC",
+  // Names the ld.lld a link runs; its contents can change behind the path.
+  "SCRIPTC_LLD",
 ];
 
 /** These variables only redirect link-time inputs. Runtime objects remain

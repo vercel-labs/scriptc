@@ -40,6 +40,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.reflectGetPrototypeTarget": { argTypes: [DYN], result: VOID },
   "dyn.hasKeyComputed": { argTypes: [DYN, DYN], result: BOOL },
   "dyn.hasOwnComputed": { argTypes: [DYN, DYN], result: BOOL },
+  "dyn.requireOwnMethod": { argTypes: [DYN, STRING, STRING], result: VOID },
   "dyn.propertyIsEnumerableComputed": { argTypes: [DYN, DYN], result: BOOL },
   /** Native own properties on globalThis keyed by symbol identity. */
   "dyn.globalSymbolGet": { argTypes: [SYMBOL_T], result: DYN },
@@ -114,6 +115,15 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.iteratorCanStep": { argTypes: [DYN, DYN], result: BOOL },
   "dyn.iteratorStep": { argTypes: [DYN], result: DYN },
   "dyn.iteratorStepDone": { argTypes: [DYN], result: BOOL },
+  /** for-of over a checked-dynamic array whose Symbol.iterator is still the
+   * builtin values() (scr_dyn_array_iter.c): whether the value is one,
+   * decided without reading the method; the element at an index, or
+   * completion past the live length (a hole reads through the prototype,
+   * which can throw); and that step's completion. */
+  "dyn.arrayIterFast": { argTypes: [DYN], result: BOOL },
+  "dyn.arrayIterResume": { argTypes: [DYN, F64], result: DYN },
+  "dyn.arrayIterAt": { argTypes: [DYN, F64], result: DYN },
+  "dyn.arrayIterDone": { argTypes: [], result: BOOL },
   "dyn.setGeneratorMembers": { argTypes: [DYN, DYN, DYN], result: VOID },
   "dyn.iteratorHelperMethod": { argTypes: [STRING], result: DYN },
   "dyn.collectionIteratorIndex": { argTypes: [DYN], result: F64 },
@@ -218,6 +228,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.typeof": { argTypes: [DYN], result: STRING },
   /** Object.prototype.toString.call on a checked-dynamic value. */
   "dyn.objectTag": { argTypes: [DYN], result: STRING },
+  "dyn.tagValue": { argTypes: [DYN], result: STRING },
   // Builtin functions read as values: validateString under Node's argument
   // name, and node:path's value adapters (scr_builtin_values.c).
   "dyn.validateString": { argTypes: [DYN, STRING], result: STRING },

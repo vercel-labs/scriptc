@@ -138,6 +138,7 @@ static void scr_child_warn_shell_args(void) {
 }
 
 typedef struct ScrIpc ScrIpc;
+static void scr_ipc_listener_hooks_install(void);
 static ScrIpc *scr_ipc_new(ScrChildStream *reader, ScrChildWriter *writer);
 static ScrIpc *scr_ipc_retain(ScrIpc *ipc);
 static void scr_ipc_release(ScrIpc *ipc);
@@ -9575,6 +9576,19 @@ static bool scr_child_arg_has_nul(const ScrStr *s) {
   return memchr(s->data, '\0', s->len) != NULL;
 }
 
+void scr_child_stdio_invalid(ScrStr *value) {
+  ScrStr *shown = scr_str_inspect_string(value);
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b,
+              "Asynchronous forks do not support Buffer, TypedArray, DataView or string input: ");
+  scr_jb_put_str(&b, shown);
+  ScrStr *msg = scr_jb_finish(&b);
+  scr_str_release(shown);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_SYNC_FORK_INPUT");
+  scr_str_release(msg);
+}
+
 static const char SCR_CHILD_NO_NUL[] = "must be a string without null bytes";
 
 /* The file or command, then each argument. `form` says where Node's
@@ -10271,6 +10285,18 @@ static void scr_ipc_disconnect(ScrIpc *ipc) {
   scr_child_writer_end(ipc->writer);
 }
 
+/* Node's ERR_IPC_DISCONNECTED: setupChannel's disconnect emits it on the
+ * target whose channel is already disconnected, so a second disconnect()
+ * hears it (or, with no 'error' listener, throws it). */
+static ScrError *scr_ipc_disconnected_error(void) {
+  ScrStr *message = scr_str_new("IPC channel is already disconnected",
+                                sizeof("IPC channel is already disconnected") - 1);
+  ScrError *error = scr_error_new(0, message);
+  scr_str_release(message);
+  scr_error_set_code(error, "ERR_IPC_DISCONNECTED");
+  return error;
+}
+
 static void scr_ipc_listener_balance(ScrIpc *ipc);
 
 static void scr_ipc_add_message(ScrIpc *ipc, ScrClosure *cb,
@@ -10689,6 +10715,11 @@ double scr_process_fork_target(double target_count) {
   ScrChildWriter *writer = scr_child_writer_new((int)write_handle);
 #endif
   scr_process_ipc = scr_ipc_new(reader, writer);
+  /* The channel's listener introspection hooks are published here, not from a
+   * unit constructor: a constructor is a link root, and it would keep the
+   * hooks and the dyn/array release paths they call in every program that
+   * links the runtime pack (the tree-shaking contract). */
+  scr_ipc_listener_hooks_install();
   scr_process_fork_id = target;
   return target;
 }
@@ -10744,6 +10775,13 @@ bool scr_child_ipc_send_cb(ScrChild *c, ScrStr *json, ScrClosure *cb,
 }
 void scr_child_ipc_disconnect(ScrChild *c) {
   SCR_IF_ISLAND(c, scr_child_island_ops->call(c->island, "disconnect"); return);
+  if (c->ipc == NULL) return;
+  if (!c->ipc->connected) {
+    ScrError *error = scr_ipc_disconnected_error();
+    scr_child_emit_error_obj(c, error);
+    scr_error_release(error);
+    return;
+  }
   scr_ipc_disconnect(c->ipc);
 }
 void scr_child_ipc_on_message(ScrChild *c, ScrClosure *cb,
@@ -10786,8 +10824,17 @@ void scr_process_ipc_disconnect(void) {
     scr_process_ipc_absent("disconnect");
     return;
   }
+  if (!scr_process_ipc->connected) {
+    ScrError *error = scr_ipc_disconnected_error();
+    scr_throw_obj(scr_error_retain(error), &scr_error_retain_v, &scr_error_release_v,
+                  scr_error_trace_arg());
+    scr_error_release(error);
+    return;
+  }
   scr_ipc_disconnect(scr_process_ipc);
 }
+
+void scr_process_ipc_close(void) { scr_ipc_disconnect(scr_process_ipc); }
 void scr_process_ipc_on_message(ScrClosure *cb, ScrIpcMessageFn fn,
                                 bool once) {
   scr_ipc_add_message(scr_process_ipc, cb, fn, once);
@@ -10914,6 +10961,9 @@ static void scr_ipc_process_remove_everything(void) {
   scr_ipc_listener_balance(scr_process_ipc);
 }
 
+/* Published by scr_process_fork_target when it creates the process channel;
+ * until then the program has no channel, so the introspection entry points
+ * answer as an absent one (scr_async_dyn.c reads these). */
 static ScrProcessIpcListenerHooks scr_ipc_listener_hooks = {
     .listener_count = scr_ipc_process_listener_count,
     .listeners = scr_ipc_process_listeners,
@@ -10921,7 +10971,7 @@ static ScrProcessIpcListenerHooks scr_ipc_listener_hooks = {
     .remove_everything = scr_ipc_process_remove_everything,
 };
 
-__attribute__((constructor)) static void scr_ipc_listener_hooks_install(void) {
+static void scr_ipc_listener_hooks_install(void) {
   scr_process_ipc_listener_hooks = &scr_ipc_listener_hooks;
 }
 

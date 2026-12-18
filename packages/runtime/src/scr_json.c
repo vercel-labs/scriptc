@@ -3691,6 +3691,8 @@ ScrDyn *scr_dyn_arr_named_get(const ScrDyn *d, const ScrStr *key) {
   return value;
 }
 
+static ScrDynEntry *scr_dyn_dict_append(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value);
+
 /* Borrows key and takes ownership of value. Duplicate keys retain their
  * original spelling/storage and insertion position; the later value wins.
  * A recycled entry can reuse equal key bytes without a malloc/free pair. */
@@ -3739,6 +3741,13 @@ static void scr_dyn_obj_put(ScrDyn *obj, const char *key, size_t key_len, ScrDyn
     scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&buffer));
     return;
   }
+  scr_dyn_dict_append(obj, key, key_len, value);
+}
+
+/* Appends own property `key`, which `obj` (an extensible dictionary-mode
+ * object) does not hold, as a writable, enumerable, configurable data
+ * property owning `value`, and answers its entry. */
+static ScrDynEntry *scr_dyn_dict_append(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value) {
   if (obj->v.obj.len == obj->v.obj.cap) {
     size_t cap = obj->v.obj.cap ? obj->v.obj.cap * 2 : 4;
     ScrDynEntry *entries = scr_mem_realloc(scr_dyn_obj_dict_entries(obj), cap * sizeof *entries);
@@ -3763,6 +3772,7 @@ static void scr_dyn_obj_put(ScrDyn *obj, const char *key, size_t key_len, ScrDyn
   e->enumerable = true;
   e->configurable = true;
   if (obj->v.obj.len >= SCR_DYN_OBJECT_INDEX_MIN) scr_dyn_index_append(obj);
+  return e;
 }
 
 /* ── dyn construction (compiler-emitted converters & overflow reads) ───── */
@@ -16467,8 +16477,11 @@ ScrDyn *scr_dyn_define_property_impl(ScrDyn *target, ScrDyn *key, ScrDyn *descri
     prior->enumerable = enumerable;
     prior->configurable = configurable;
   } else {
-    scr_dyn_obj_set(target, name->data, name->len, scr_dyn_retain(value ? value : scr_dyn_undefined()));
-    ScrDynEntry *entry = scr_dyn_entry(target, name);
+    /* The lookup above left `target` in dictionary mode without `name`, and
+     * it is extensible, so the property is appended without searching for
+     * it again. The region barrier at the top already covered the store. */
+    ScrDynEntry *entry = scr_dyn_dict_append(target, name->data, name->len,
+                                             scr_dyn_retain(value ? value : scr_dyn_undefined()));
     entry->accessor = accessor;
     if (get && get->kind != SCR_DYN_UNDEF) entry->getter = scr_dyn_retain(get);
     if (set && set->kind != SCR_DYN_UNDEF) entry->setter = scr_dyn_retain(set);

@@ -97,7 +97,7 @@ import {
   noteDynamicIdentityComparison,
   notePinnedIdentityComparison,
 } from "../generic-functions.js";
-import { isPerfEntryType, perfEntryTag } from "../builtins/performance.js";
+import { isPerfEntryType, lowerPerfHandlerWrite, perfEntryTag } from "../builtins/performance.js";
 import { isX509Type, x509ToString } from "../builtins/x509.js";
 import { guardNullProto, nullProtoRecordShape } from "../null-prototype.js";
 import { boolLit, dynUndefinedExpr, numLit, strLit, varRef } from "../../../ir/build.js";
@@ -2005,6 +2005,106 @@ function strictUndeclaredWrite(
     : strictUndeclaredWriteValue(lowerer, name, rhs, loc);
 }
 
+/** `u < s` where `u` is a `string | undefined` union (a RegExp capture or an
+ * unchecked index read): ToPrimitive/ToNumber of an absent value is NaN, so
+ * every relational comparison with it is false; a present value compares as
+ * its string. The operands are evaluated once. Null when neither side has
+ * that shape, or when the other side is not a string (its numeric
+ * conversion would change the result). */
+function lowerOptionalStringCompare(
+  lowerer: Lowerer,
+  left: IrExpr,
+  right: IrExpr,
+  op: "<" | "<=" | ">" | ">=",
+  loc: SrcLoc,
+): IrExpr | null {
+  const optionalString = (
+    type: IrType,
+  ): { unionId: string; stringTag: number; undefinedTag: number } | null => {
+    if (type.kind !== "union") return null;
+    const def = lowerer.unions.get(type.unionId);
+    if (!def || def.arms.length !== 2) return null;
+    const undefinedTag = lowerer.armTag(type.unionId, UNDEFINED_T);
+    const stringTag = lowerer.armTag(type.unionId, STRING);
+    if (undefinedTag < 0 || stringTag < 0) return null;
+    return { unionId: type.unionId, stringTag, undefinedTag };
+  };
+  const leftOptional = optionalString(left.type);
+  const rightOptional = optionalString(right.type);
+  if (leftOptional === null && rightOptional === null) return null;
+  if (leftOptional === null && left.type.kind !== "string") return null;
+  if (rightOptional === null && right.type.kind !== "string") return null;
+  const stmts: IrStmt[] = [];
+  const stable = (value: IrExpr): IrExpr => {
+    /* A literal cannot change and runs no code; every other operand is
+     * evaluated into a hidden local here, in source order, because the other
+     * operand may write a variable this one reads. */
+    if (
+      value.kind === "strLit" ||
+      value.kind === "numLit" ||
+      value.kind === "boolLit" ||
+      value.kind === "unitLit"
+    )
+      return value;
+    const local = lowerer.declareHiddenLocal("%compareOperand", value.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: value, loc });
+    return varRef(local.id, value.type, loc);
+  };
+  const l = stable(left);
+  const r = stable(right);
+  // The absent arm makes the whole comparison false, whichever operand holds
+  // it; a present operand extracts the string arm.
+  let absent: IrExpr | null = null;
+  const addAbsent = (value: IrExpr, shape: { unionId: string; undefinedTag: number }): void => {
+    const test: IrExpr = {
+      kind: "unionIsTag",
+      unionId: shape.unionId,
+      tag: shape.undefinedTag,
+      negated: false,
+      value,
+      type: BOOL,
+      loc,
+    };
+    absent =
+      absent === null
+        ? test
+        : { kind: "logical", op: "||", left: absent, right: test, type: BOOL, loc };
+  };
+  if (leftOptional) addAbsent(l, leftOptional);
+  if (rightOptional) addAbsent(r, rightOptional);
+  const present = (value: IrExpr, shape: { unionId: string; stringTag: number } | null): IrExpr =>
+    shape === null
+      ? value
+      : {
+          kind: "unionNarrow",
+          unionId: shape.unionId,
+          tag: shape.stringTag,
+          value,
+          type: STRING,
+          loc,
+        };
+  const compare: IrExpr = {
+    kind: "strCmp",
+    op,
+    left: present(l, leftOptional),
+    right: present(r, rightOptional),
+    type: BOOL,
+    loc,
+  };
+  const result: IrExpr =
+    absent === null
+      ? compare
+      : {
+          kind: "ternary",
+          cond: absent,
+          then: { kind: "boolLit", value: false, type: BOOL, loc },
+          else_: compare,
+          type: BOOL,
+          loc,
+        };
+  return stmts.length === 0 ? result : { kind: "seqExpr", stmts, result, type: BOOL, loc };
+}
+
 export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr {
   fenceConsoleMutation(lowerer, expr);
   const loc = locOf(expr);
@@ -2050,6 +2150,8 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     if (op === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(expr.left)) {
       const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
       if (abortWrite) return abortWrite;
+      const perfWrite = lowerPerfHandlerWrite(lowerer, expr.left, expr.right);
+      if (perfWrite) return perfWrite;
       const eventWrite = lowerEventObjectPropertyWrite(lowerer, expr.left, expr.right);
       if (eventWrite) return eventWrite;
     }
@@ -3016,6 +3118,11 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
         }
       }
       if (cmp && lowerer.dynConvertible(left.type) && lowerer.dynConvertible(right.type)) {
+        // A `string | undefined` operand compares statically: an absent
+        // value makes the comparison false, a present one compares as its
+        // string.
+        const optionalStrings = lowerOptionalStringCompare(lowerer, left, right, cmp, loc);
+        if (optionalStrings !== null) return optionalStrings;
         return {
           kind: "libCall",
           fn: "dyn.compare",
@@ -3617,6 +3724,9 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
         };
       }
       if (lowerer.dynConvertible(left.type) && lowerer.dynConvertible(right.type)) {
+        // `string | undefined` against a string compares statically.
+        const optionalStrings = lowerOptionalStringCompare(lowerer, left, right, cmpOp, loc);
+        if (optionalStrings !== null) return optionalStrings;
         return {
           kind: "libCall",
           fn: "dyn.compare",

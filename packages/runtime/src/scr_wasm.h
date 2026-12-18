@@ -22,7 +22,9 @@ ScrDyn *scr_wasm_global_view(void);
 ScrDyn *scr_wasm_memory_construct(ScrDyn *descriptor);
 ScrDyn *scr_wasm_table_construct(ScrDyn *descriptor, ScrDyn *value);
 ScrDyn *scr_wasm_global_construct(ScrDyn *descriptor, ScrDyn *value);
-ScrDyn *scr_wasm_construct_without_new(double kind, ScrDyn *arg0, ScrDyn *arg1);
+ScrDyn *scr_wasm_tag_construct(ScrDyn *descriptor);
+ScrDyn *scr_wasm_exception_construct(ScrDyn *tag, ScrDyn *values, ScrDyn *options);
+ScrDyn *scr_wasm_new_refusal(double kind);
 ScrDyn *scr_wasm_module_imports(ScrDyn *module);
 ScrDyn *scr_wasm_module_exports(ScrDyn *module);
 ScrDyn *scr_wasm_module_custom_sections(ScrDyn *module, ScrDyn *name);
@@ -30,8 +32,9 @@ ScrDyn *scr_wasm_value_of(ScrDyn *value);
 ScrDyn *scr_wasm_prototype_method(double kind, double method);
 #ifdef SCR_WASM_JSPI
 /* new WebAssembly.Suspending(fn) and WebAssembly.promising(export), in the
- * stack-switching build of the unit. */
-ScrDyn *scr_wasm_suspending_new(ScrDyn *fn);
+ * stack-switching build of the unit. `reader` is the program's class-thenable
+ * reader (or undefined when no program class defines `then`). */
+ScrDyn *scr_wasm_suspending_new(ScrDyn *fn, ScrDyn *reader);
 ScrDyn *scr_wasm_promising(ScrDyn *fn);
 /* new WebAssembly.promising(fn): Node's "not a constructor" TypeError. */
 ScrDyn *scr_wasm_not_constructor(ScrDyn *arg);

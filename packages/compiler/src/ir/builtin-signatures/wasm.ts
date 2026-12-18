@@ -9,8 +9,8 @@ export const wasmSignatures = defineLibFnSignatures({
    * instantiate over a Module settles now, as in Node. `wasm.is` answers
    * instanceof for Module, Instance, Memory, Table and Global (kinds 0-4),
    * CompileError, LinkError, RuntimeError and SuspendError (5-8), and
-   * Suspending (9); `wasm.errorNew` constructs one of the error classes
-   * (kind 5-8, message, options). */
+   * Suspending (9), and Tag and Exception (10-11); `wasm.errorNew`
+   * constructs one of the error classes (kind 5-8, message, options). */
   "wasm.compile": { argTypes: [DYN], result: { kind: "promise", inner: DYN } },
   "wasm.validate": { argTypes: [DYN], result: BOOL },
   "wasm.instantiate": { argTypes: [DYN, DYN], result: { kind: "promise", inner: DYN } },
@@ -18,15 +18,19 @@ export const wasmSignatures = defineLibFnSignatures({
   "wasm.instanceNew": { argTypes: [DYN, DYN], result: DYN },
   "wasm.is": { argTypes: [DYN, F64], result: BOOL },
   "wasm.errorNew": { argTypes: [F64, DYN, DYN], result: DYN },
-  /** new WebAssembly.Memory(descriptor), Table(descriptor, value) and
-   * Global(descriptor, value) (an undefined value is the type's default);
-   * `wasm.withoutNew` throws the TypeError for Module, Instance, Memory,
-   * Table, Global or Suspending (kinds 0-5) called without new, after its
-   * arguments evaluate. */
+  /** new WebAssembly.Memory(descriptor), Table(descriptor, value),
+   * Global(descriptor, value) (an undefined value is the type's default),
+   * Tag(descriptor) and Exception(tag, values, options); `wasm.newRefusal`
+   * answers the function value a call to Module, Instance, Memory, Table,
+   * Global, Tag, Exception or Suspending (kinds 0-7) without new reaches,
+   * which throws Node's TypeError once the call has evaluated its
+   * arguments. */
   "wasm.memoryNew": { argTypes: [DYN], result: DYN },
   "wasm.tableNew": { argTypes: [DYN, DYN], result: DYN },
   "wasm.globalNew": { argTypes: [DYN, DYN], result: DYN },
-  "wasm.withoutNew": { argTypes: [F64, DYN, DYN], result: DYN },
+  "wasm.tagNew": { argTypes: [DYN], result: DYN },
+  "wasm.exceptionNew": { argTypes: [DYN, DYN, DYN], result: DYN },
+  "wasm.newRefusal": { argTypes: [F64], result: DYN },
   /** WebAssembly.Module.imports(module), exports(module) and
    * customSections(module, name): checked-dynamic arrays of descriptor
    * objects and ArrayBuffers. */
@@ -38,9 +42,9 @@ export const wasmSignatures = defineLibFnSignatures({
   "wasm.valueOf": { argTypes: [DYN], result: DYN },
   "wasm.prototypeMethod": { argTypes: [F64, F64], result: DYN },
   /** new WebAssembly.Suspending(fn): a value that marks an import as
-   * suspending; WebAssembly.promising(export): an async function over a
-   * WebAssembly export. */
-  "wasm.suspendingNew": { argTypes: [DYN], result: DYN },
+   * suspending, carrying the program's class-thenable reader; WebAssembly.promising(export):
+   * an async function over a WebAssembly export. */
+  "wasm.suspendingNew": { argTypes: [DYN, DYN], result: DYN },
   "wasm.promising": { argTypes: [DYN], result: DYN },
   /** `new WebAssembly.promising(fn)`: its argument evaluates, then the call
    * throws Node's "not a constructor" TypeError. */

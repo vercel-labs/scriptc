@@ -1,3 +1,9 @@
+
+// The parts of the WebAssembly API scriptc does not implement yet refuse at
+// each reached use, in each spelling. compile, instantiate, validate, the
+// Module, Instance, Memory, Table, Global, Tag and Exception constructors,
+// Module.imports, exports and customSections, and the error classes compile
+// (tests/corpus/webassembly-*).
 async function load(bytes: Uint8Array): Promise<void> {
   const module = await WebAssembly.compile(bytes);
   console.log(WebAssembly.Module.imports(module).length);

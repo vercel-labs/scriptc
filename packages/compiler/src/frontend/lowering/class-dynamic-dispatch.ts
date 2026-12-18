@@ -278,9 +278,20 @@ export function checkViewAccessorTable(
 function stringTagHelper(lowerer: Lowerer, info: ClassInfo, loc: SrcLoc): IrFunction | null {
   if (info.fields.has(TO_STRING_TAG_FIELD)) return null;
   const getter = findMethodOn(lowerer, info, "get:sym:toStringTag");
-  if (getter?.sig.ret.kind !== "string") return null;
+  if (!getter) return null;
   const type: IrType = { kind: "object", className: info.def.name };
   const owner = getter.declarer.def.name;
+  const typed = getter.sig.ret.kind === "string";
+  if (!typed && !lowerer.dynConvertible(getter.sig.ret)) return null;
+  const call = accessorCall(
+    lowerer,
+    owner,
+    "get:sym:toStringTag",
+    lowerer.upcastTo(varRef("this", type, loc), owner),
+    [],
+    getter.sig.ret,
+    loc,
+  );
   return {
     name: `%class.stringTag:${info.def.name}`,
     params: [{ localId: "this", name: "this", type }],
@@ -289,15 +300,15 @@ function stringTagHelper(lowerer: Lowerer, info: ClassInfo, loc: SrcLoc): IrFunc
     body: [
       {
         kind: "return",
-        value: accessorCall(
-          lowerer,
-          owner,
-          "get:sym:toStringTag",
-          lowerer.upcastTo(varRef("this", type, loc), owner),
-          [],
-          STRING,
-          loc,
-        ),
+        value: typed
+          ? call
+          : {
+              kind: "libCall",
+              fn: "dyn.tagValue",
+              args: [lowerer.coerceToExpected(call, DYN)],
+              type: STRING,
+              loc,
+            },
         loc,
       },
     ],
@@ -5383,7 +5394,12 @@ export class ClassDynamicDispatch {
           return {
             kind: "call",
             callee: dispatch.fn.name,
-            args: read ? [read.value] : [write!.args[0]!, write!.args[2]!],
+            // The helper's parameters are DYN: a process stream's fd scalar
+            // boxes to the stream object the dynamic operation reads, as the
+            // computed path's receiver does.
+            args: read
+              ? [dynamicReceiver(read.value, expr.loc)]
+              : [dynamicReceiver(write!.args[0]!, expr.loc), write!.args[2]!],
             type: dispatch.fn.returnType,
             loc: expr.loc,
           };

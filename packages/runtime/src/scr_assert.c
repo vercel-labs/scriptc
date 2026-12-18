@@ -3673,8 +3673,9 @@ static void scr_av_expects_err_fail(ScrDyn *actual, ScrDyn *expected, const ScrA
     return;
   }
   bool array_matcher = expected->kind == SCR_DYN_ARR;
-  bool is_error = !array_matcher && expected->kind != SCR_DYN_PROXY &&
-                  scr_dyn_obj_get(expected, "%error", 6) != NULL;
+  const ScrDyn *error_probe =
+      expected->kind == SCR_DYN_PROXY ? expected->v.proxy.target : expected;
+  bool is_error = !array_matcher && scr_dyn_obj_get(error_probe, "%error", 6) != NULL;
   ScrDyn *key_values = scr_dyn_obj_keys(expected);
   if (key_values == NULL) return;
   size_t total = key_values->v.arr.len;
@@ -4822,10 +4823,11 @@ static ScrStr *scr_av_regex_message(const ScrDyn *regexp, const ScrStr *input) {
  * truthiness rather than from the text it converts to. Throws on failure,
  * returns on success. */
 void scr_assert_expects_error_dyn(ScrDyn *actual, bool has_expected, ScrDyn *expected,
-                                  bool message_present, ScrDyn *message_value, bool rejection) {
+                                  bool message_present, ScrDyn *message_value, bool one_message_arg,
+                                  bool rejection) {
   const char *op = rejection ? "rejects" : "throws";
   if (has_expected && expected->kind == SCR_DYN_STR) {
-    if (message_present) {
+    if (one_message_arg) {
       scr_dyn_arg_type_fail("error", "of type function or an instance of Error, RegExp, or Object",
                             expected);
       return;
@@ -4904,7 +4906,7 @@ static ScrDyn *scr_av_throws(ScrClosure *c, ScrDyn *const *args, size_t argc) {
     if (actual == NULL) return NULL;
   }
   scr_assert_expects_error_dyn(actual, argc > 1, (ScrDyn *)scr_av_arg(args, argc, 1), argc > 2,
-                               argc > 2 ? (ScrDyn *)args[2] : NULL, false);
+                               argc > 2 ? (ScrDyn *)args[2] : NULL, argc == 3, false);
   scr_dyn_release(actual);
   return scr_av_done(NULL);
 }

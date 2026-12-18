@@ -44,7 +44,8 @@ void scr_assert_throws_validate(struct ScrDyn *actual, struct ScrDyn *validate, 
  * tests String(actual), a function is a class or a validation callback, an
  * object is a validation object. Throws on failure, returns on success. */
 void scr_assert_expects_error_dyn(ScrDyn *actual, bool has_expected, ScrDyn *expected,
-                                  bool message_present, ScrDyn *message_value, bool rejection);
+                                  bool message_present, ScrDyn *message_value, bool one_message_arg,
+                                  bool rejection);
 /* A property read over an object-like checked-dynamic value, the value as
  * receiver (+1), or NULL with a throwing getter's exception pending. */
 ScrDyn *scr_assert_dyn_get(const ScrDyn *value, const char *key);

@@ -270,7 +270,15 @@ function addsNoRepresentation(info: ClassInfo): boolean {
 function layoutCompatibleReturn(lowerer: Lowerer, info: ClassInfo, mapped: IrType | null): boolean {
   if (mapped?.kind !== "object" || mapped.className === info.def.name) return false;
   if (info.base === null || !addsNoRepresentation(info)) return false;
-  for (let c = lowerer.classes.get(mapped.className) ?? null; c !== null; c = c.base) {
+  const mappedInfo = lowerer.classes.get(mapped.className) ?? null;
+  if (mappedInfo === null) return false;
+  // A sibling that declares members of its own overrides dispatch the
+  // wrapper's static type resolves statically: devirtualization only walks
+  // the static class's descendants, so the sibling's own method (its
+  // authorization check, say) would be skipped entirely. Refuse the return
+  // instead of answering it through the wrapper's type.
+  if (mappedInfo.methods.size > 0 || (mappedInfo.genericMethods?.size ?? 0) > 0) return false;
+  for (let c: ClassInfo | null = mappedInfo; c !== null; c = c.base) {
     if (c.def.name === info.base.def.name) return true;
   }
   return false;

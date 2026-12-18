@@ -2362,14 +2362,17 @@ function lowerNetServerMethodCall(
         cb = peelDynCallListener(lowerer, nodes[count - 1]!, "listen callbacks");
         if (cb !== null) count--;
       }
-      for (let i = 0; i < count; i++) positional.push(lowerer.lowerExprExpecting(nodes[i]!, DYN));
+      for (let i = 0; i < Math.min(count, 3); i++)
+        positional.push(lowerer.lowerExprExpecting(nodes[i]!, DYN));
       while (positional.length < 3) positional.push(dynUndefinedExpr(loc));
-      const fence = ladderFenceExpr(
+      let fence = ladderFenceExpr(
         lowerer,
         "listen with a runtime options object or pipe path",
         call,
         "pass the port as a number, the path as a string, or the options as an object literal — port, host, ipv6Only, and reusePort are the supported options",
       );
+      for (let i = count - 1; i >= 3; i--)
+        fence = afterIgnoredListenArg(lowerer, lowerer.lowerExprExpecting(nodes[i]!, DYN), fence);
       return listenResult(
         cb === null ? "net.listenDyn" : "net.listenDynCb",
         cb === null ? [receiver, ...positional, fence] : [receiver, ...positional, cb, fence],

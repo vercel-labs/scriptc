@@ -117,6 +117,8 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     "http2.sessionRequest": "scr_http2_session_request",
     "http2.sessionDestroy": "scr_http2_session_destroy",
     "http2.sessionSetLocalWindowSize": "scr_http2_session_set_local_window_size",
+    "http2.serverUpdateSettings": "scr_http2_server_update_settings",
+    "http2.serverUpdateSettings0": "scr_http2_server_update_settings0",
     "http2.sessionSettingsDynCb": "scr_http2_session_settings_dyncb",
     "http2.sessionOnSettingsDyn": "scr_http2_session_on_settings_dyn",
     "http2.streamRespondWait": "scr_http2_stream_respond_wait",

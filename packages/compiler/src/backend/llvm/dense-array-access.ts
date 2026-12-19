@@ -419,6 +419,7 @@ export function emitDenseArrayRead(
   if (acc === "ref" && retain && !isRefCounted(element)) {
     const t = B.tmp();
     B.line(`${t} = call ${ty} @${getter}(ptr ${array}, double ${index.name})`);
+    host.guardRetargetedElem(t, element);
     return { value: t, int32: null };
   }
   const slow = B.newLabel("arr.get.slow"),
@@ -451,7 +452,7 @@ export function emitDenseArrayRead(
   const ptr = valuePointer(host, guard, kind);
   let fast: string;
   let fastInt: string | null = null;
-  const fastLabel = valueLabel;
+  let fastLabel = valueLabel;
   if (acc === "f64") {
     fast = B.tmp();
     B.line(`${fast} = load double, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
@@ -478,7 +479,11 @@ export function emitDenseArrayRead(
     } else {
       B.line(`${raw} = load ptr, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
     }
+    // A slot of an array a union view shares (arrayRetype) may hold another
+    // arm or NULL: checked before the element type's retain runs on it.
+    host.guardRetargetedElem(raw, element);
     fast = retain ? host.retainFrame(raw, element) : raw;
+    fastLabel = B.currentLabel();
   }
   B.br(join);
   B.startBlock(slow);
@@ -489,8 +494,11 @@ export function emitDenseArrayRead(
       ? " cold"
       : READ_FALLBACK;
   B.line(`${slowValue} = call ${ty} @${getter}(ptr ${array}, double ${index.name})${attrs}`);
+  // The getter retains through the array's own element ops, which serve
+  // every arm; the value is checked before it becomes the narrow type.
+  if (acc === "ref") host.guardRetargetedElem(slowValue, element);
   let slowInt: string | null = null;
-  let slowLabel = slow;
+  let slowLabel = B.currentLabel();
   if (fastInt !== null && inexact !== undefined) {
     // An int32 that is not -0, or the inexact branch.
     host.declare("declare i32 @llvm.fptosi.sat.i32.f64(double)");

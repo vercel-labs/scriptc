@@ -450,6 +450,9 @@ static void scr_worker_thread_run(ScrWorkerThread *worker) {
   }
   scr_stdio_capture = NULL;
   scr_worker_current = NULL;
+  /* The lengths point into the thread record (or the copy scr_lib_cleanup
+   * freed), which scr_worker_thread_release frees below. */
+  scr_context_argv_lengths = NULL;
   scr_exc_alert_thread_exit();
 #ifdef SCR_EXC_FLAG
   pthread_mutex_lock(&worker->flag_lock);

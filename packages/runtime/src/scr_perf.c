@@ -756,28 +756,21 @@ static void scr_perf_resource_full_event(void) {
  * each pass while the timeline grows and stopping on the first non-growing pass. */
 static void scr_perf_resource_full_tick(ScrClosure *cb) {
   (void)cb;
-  /* One pass copies each held entry once: the handler may resize the buffer,
-   * so the loop repeats while entries remain and a pass found room, and
-   * `copied` marks where the next pass continues. */
-  size_t copied = 0;
-  for (;;) {
+  size_t previous = SIZE_MAX;
+  bool more = scr_perf_pending_resources.len > 0;
+  while (more) {
+    size_t held = scr_perf_pending_resources.len;
     scr_perf_resource_full_event();
-    size_t room = scr_perf_resources.len < scr_perf_resource_limit
-                      ? scr_perf_resource_limit - scr_perf_resources.len
-                      : 0;
-    size_t remaining = scr_perf_pending_resources.len > copied
-                          ? scr_perf_pending_resources.len - copied
-                          : 0;
-    size_t take = remaining < room ? remaining : room;
-    for (size_t i = 0; i < take; i++)
-      scr_perf_buffer_append(
-          &scr_perf_resources,
-          scr_perf_entry_copy(&scr_perf_pending_resources.items[copied + i]));
-    copied += take;
-    /* No room, or nothing left: the drain is done. */
-    if (take == 0 || copied >= scr_perf_pending_resources.len) break;
+    size_t room =
+        scr_perf_resources.len < scr_perf_resource_limit ? scr_perf_resource_limit - scr_perf_resources.len : 0;
+    size_t preserve = scr_perf_pending_resources.len < room ? scr_perf_pending_resources.len : room;
+    size_t added = scr_perf_pending_resources.len - held;
+    for (size_t i = 0; i < preserve; i++)
+      scr_perf_buffer_append(&scr_perf_resources, scr_perf_entry_copy(&scr_perf_pending_resources.items[i]));
+    more = preserve > added && (previous == SIZE_MAX || scr_perf_resources.len > previous);
+    previous = scr_perf_resources.len;
+    if (!more) scr_perf_buffer_clear(&scr_perf_pending_resources);
   }
-  scr_perf_buffer_clear(&scr_perf_pending_resources);
   scr_perf_resource_full_pending = false;
   if (scr_perf_last == &scr_perf_pending_resources) {
     scr_perf_last = NULL;

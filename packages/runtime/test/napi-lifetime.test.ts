@@ -148,3 +148,19 @@ test.skipIf(process.platform === "win32")(
     ]);
   },
 );
+
+// A hook's callback may register another hook, which moves the list head past
+// the invoking handle: teardown then detaches an inner node, and the list has
+// to stay walkable after the addon completes the original handle.
+test.skipIf(process.platform === "win32")(
+  "a cleanup hook that registers another keeps the list walkable",
+  async () => {
+    const { stdout } = await runAddon("cleanup-chain");
+    expect(stdout.trimEnd().split("\n")).toEqual([
+      "exports chain-registered",
+      "p14 a ran",
+      "p14 b ran",
+      "p14 a completed",
+    ]);
+  },
+);

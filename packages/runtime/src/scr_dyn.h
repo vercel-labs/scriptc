@@ -3280,6 +3280,15 @@ ScrDyn *scr_dyn_handle_class_method(ScrDynHandleTag tag, const char *name);
  * function per (tag, method), so every instance answers the same value. */
 ScrDyn *scr_dyn_handle_class_brand_method(
   ScrDynHandleTag tag, const char *owner, const char *name, size_t name_len, double length);
+/* Frees this thread's brand-method functions and the descriptor tables they
+ * run on. The thread-exit hook calls it; a test that checks the tables are
+ * released calls it directly. */
+void scr_dyn_handle_brand_methods_thread_exit(void);
+#ifdef SCR_RC_AUDIT
+/* The bytes this thread's brand-method descriptor tables hold (0 once the
+ * thread-exit hook has run). */
+long scr_dyn_handle_brand_methods_table_bytes(void);
+#endif
 /* The tag's prototype (+1), created on first use. */
 ScrDyn *scr_dyn_handle_class_prototype(ScrDynHandleTag tag);
 /* Handles of `tag` (another unit's native representation of the same

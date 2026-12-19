@@ -4227,6 +4227,7 @@ static const ScrH2Sensitive scr_h2_no_sensitive_names = {NULL, NULL, 0, 0};
 
 static ScrArr *scr_h2_dom_sensitive(const ScrDyn *headers, bool *present) {
   if (present != NULL) *present = false;
+  while (headers != NULL && headers->kind == SCR_DYN_PROXY) headers = headers->v.proxy.target;
   if (headers == NULL || headers->kind != SCR_DYN_OBJ) return NULL;
   ScrSym *sym = scr_http2_sensitive_symbol();
   ScrDyn *key = scr_dyn_new_symbol(sym);
@@ -4252,10 +4253,11 @@ static ScrArr *scr_h2_dom_sensitive(const ScrDyn *headers, bool *present) {
   scr_arr_set_len(out, len);
   double holes = 0;
   for (double i = 0; i < len && !scr_exc_pending(); i++) {
-    ScrDyn *item = capsule ? scr_dyn_typed_ref_element(value, (size_t)i)
-                           : scr_dyn_arr_has_index(value, (size_t)i)
-                                 ? scr_dyn_retain(value->v.arr.items[(size_t)i])
-                                 : NULL;
+    bool now_capsule = value->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(value) != NULL;
+    ScrDyn *item = now_capsule ? scr_dyn_typed_ref_element(value, (size_t)i)
+                                : value->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(value, (size_t)i)
+                                      ? scr_dyn_retain(value->v.arr.items[(size_t)i])
+                                      : NULL;
     if (item == NULL) {
       if (!scr_h2_sensitive_holes_ok(++holes)) break;
       continue;
@@ -10134,6 +10136,11 @@ static ScrDyn *scr_h2_dynh_session_invoke(void *h, ScrDyn *self, const char *met
     }
     double end = (double)end_flag;
     ScrArr *sensitive = argc > 0 ? scr_h2_dom_sensitive(args[0], NULL) : NULL;
+    if (scr_exc_pending()) {
+      if (sensitive) scr_arr_release(sensitive);
+      if (pairs) scr_arr_release(pairs);
+      return NULL;
+    }
     ScrH2Stream *st = scr_http2_session_request(s, pairs, sensitive, sensitive != NULL, end, wait);
     if (sensitive) scr_arr_release(sensitive);
     if (pairs) scr_arr_release(pairs);

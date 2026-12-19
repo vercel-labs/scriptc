@@ -5,6 +5,7 @@ import {
   type IrFunction,
   type IrModule,
   type IrRecordShape,
+  type IrStmt,
   type IrType,
   type IrUnionDef,
 } from "./ir.js";
@@ -839,6 +840,8 @@ interface TypeTables {
   textDecoderCarriers?: TypeCarriers;
   /** mentionsU8Bytes's carriers. */
   u8BytesCarriers?: TypeCarriers;
+  /** mentionsRegex's carriers. */
+  regexCarriers?: TypeCarriers;
 }
 
 /** Whether `t`, the record of a `Promise.withResolvers()`, holds a promise
@@ -1377,6 +1380,83 @@ function mentionsU8Bytes(t: IrType, tables: TypeTables): boolean {
   return carriesLeaf(t, tables.u8BytesCarriers, u8BytesLeaf, tables);
 }
 
+/** Whether the expression is the WebAssembly namespace object: the global
+ * itself, a local that holds it, or a member read of the global object. */
+function isWasmNamespace(expr: IrExpr, locals: ReadonlySet<string>): boolean {
+  if (expr.kind === "libCall") return expr.fn === "wasm.namespace" || expr.fn === "wasm.globalView";
+  if (expr.kind === "varRef") return locals.has(expr.localId);
+  return (
+    expr.kind === "dynKeyGet" && expr.key.kind === "strLit" && expr.key.value === "WebAssembly"
+  );
+}
+
+/** Collects every local initialized with a string literal or with the
+ * WebAssembly namespace (including a dynamic member read of a cast global
+ * object) using the typed IR statement traversal. A local records every
+ * literal it is ever assigned: the scan is module-wide, so a later write of
+ * another string must not take away a member read an earlier value made. */
+function collectWasmJspiLocals(mod: IrModule): {
+  literals: Map<string, Set<string>>;
+  namespaces: Set<string>;
+  runtimeKeys: Set<string>;
+} {
+  const literals = new Map<string, Set<string>>();
+  const namespaces = new Set<string>();
+  /* Locals that are ever assigned something the scan cannot name (a call's
+   * result, a parameter, a member read): a later read of one is a key
+   * computed at run time, whatever literals the local also held. */
+  const runtimeKeys = new Set<string>();
+  const rememberLiteral = (localId: string, value: string): void => {
+    const values = literals.get(localId);
+    if (values === undefined) literals.set(localId, new Set([value]));
+    else values.add(value);
+  };
+  const remember = (localId: string, value: IrExpr): void => {
+    if (value.kind === "strLit") rememberLiteral(localId, value.value);
+    else if (isWasmNamespace(value, namespaces)) namespaces.add(localId);
+    else runtimeKeys.add(localId);
+  };
+  const visitor = {
+    expr: () => true,
+    stmt: (node: IrStmt): boolean => {
+      if (node.kind === "varDecl" && node.init !== null) remember(node.localId, node.init);
+      else if (node.kind === "assign") remember(node.localId, node.value);
+      return true;
+    },
+  };
+  for (const fn of mod.functions) everyStmtList(fn.body, visitor);
+  return { literals, namespaces, runtimeKeys };
+}
+
+function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
+  const { literals, namespaces, runtimeKeys } = collectWasmJspiLocals(mod);
+  let found = false;
+  return {
+    expr: (node) => {
+      if (found || node.kind !== "dynKeyGet") return;
+      const key = node.key;
+      if (key.kind === "varRef") {
+        const values = literals.get(key.localId);
+        if (values !== undefined) {
+          for (const value of values) {
+            if (WASM_JSPI_MEMBER_NAMES.has(value)) found = true;
+          }
+          /* A local that also takes a value the scan cannot name may hold a
+           * member name at run time, so its reads are computed keys. */
+          if (!runtimeKeys.has(key.localId)) return;
+        }
+      } else if (key.kind === "strLit") {
+        return;
+      }
+      /* A key the program computes at run time may name one of the members:
+       * a computed read of the namespace object needs the whole namespace,
+       * whether the source reads the global or a local that holds it. */
+      if (isWasmNamespace(node.value, namespaces)) found = true;
+    },
+    result: () => found,
+  };
+}
+
 /** A checked-dynamic read with a key computed at run time, or one naming a
  * Buffer.prototype method, in a module that makes Buffer values and boxes a
  * value that can hold one: `buf[name]` and `buf.indexOf` read as values
@@ -1407,6 +1487,78 @@ function computedBufferMemberScan(mod: IrModule): RuleScan {
         boxed = true;
     },
     result: () => computed && buffer && boxed,
+  };
+}
+
+/** A native RegExp value in the checked-dynamic tier, and a checked-dynamic
+ * member read there whose key can name one of its methods. The value reaches
+ * the tier boxed (`/^word$/` passed to an untyped parameter, or held in an
+ * untyped table) or is born there by calling the RegExp constructor value
+ * (`const R = RegExp; R("^word$")`, `new C(...)` on a stored constructor),
+ * or is stored there by an assert failure's AssertionError (`expected`:
+ * match, doesNotMatch, and throws or rejects with a regex). The read reaches scr_regex.c's handle, which answers the interned
+ * RegExp.prototype value only when scr_dyn_builtin_methods.c is linked
+ * (builtinMethodValue). The key is the read's own when the source spells
+ * it, or Reflect.get's; a key computed at run time may name any method, so
+ * it counts. A typed RegExp method call never goes through that read, and a
+ * program that keeps its regexes out of the dynamic tier never answers one
+ * there, so neither selects the unit. */
+const REGEXP_METHOD_VALUE_NAMES: ReadonlySet<string> = new Set(["exec", "test", "toString"]);
+
+/** The assert calls that store their regex argument in the AssertionError's
+ * `expected` inside the runtime (scr_regex.c): match, and doesNotMatch
+ * through the same call's negated flag, and throws or rejects with a regex
+ * (throwsRegex, which carries the rejection flag). */
+const ASSERT_REGEXP_EXPECTED_FNS: ReadonlySet<IrLibFn> = new Set([
+  "assert.match",
+  "assert.throwsRegex",
+]);
+
+/** Whether converting a value of type `t` to dyn can box a native RegExp: a
+ * RegExp, or a function, collection, promise, record, union or class instance
+ * that carries one (`carriesLeaf`). */
+const regexLeaf: CarrierLeaf = (t) => t.kind === "regex";
+function mentionsRegex(t: IrType, tables: TypeTables): boolean {
+  tables.regexCarriers ??= leafCarriers(tables, regexLeaf);
+  return carriesLeaf(t, tables.regexCarriers, regexLeaf, tables);
+}
+
+function regexpMethodValueScan(mod: IrModule): RuleScan {
+  let tables: TypeTables | undefined;
+  const typeTables = (): TypeTables =>
+    (tables ??= {
+      records: new Map((mod.records ?? []).map((r) => [r.id, r])),
+      unions: new Map((mod.unions ?? []).map((u) => [u.id, u])),
+      classes: new Map((mod.classes ?? []).map((c) => [c.name, c])),
+    });
+  let boxed = false;
+  let read = false;
+  return {
+    expr: (node) => {
+      // A regex can reach the dynamic tier three ways: a native value boxed
+      // into it (`dynFrom`), one the tier builds itself by calling the RegExp
+      // constructor value, which the module reads as a global constructor,
+      // or one an assert failure stores in the AssertionError's `expected`
+      // inside the runtime. A value built or stored that way lives in the
+      // tier from the start, so no `dynFrom` of a regex type ever appears for
+      // it.
+      if (!boxed) {
+        if (node.kind === "dynFrom" && mentionsRegex(node.value.type, typeTables())) boxed = true;
+        else if (node.kind === "libCall" && readsGlobalConstructor(node, "RegExp")) boxed = true;
+        else if (node.kind === "libCall" && ASSERT_REGEXP_EXPECTED_FNS.has(node.fn)) boxed = true;
+      }
+      if (read) return;
+      const key =
+        node.kind === "dynKeyGet"
+          ? node.key
+          : node.kind === "libCall" && node.fn === "dyn.reflectGet"
+            ? node.args[1]
+            : undefined;
+      if (key === undefined) return;
+      const name = spelledReadKey(key);
+      read = name === undefined || REGEXP_METHOD_VALUE_NAMES.has(name);
+    },
+    result: () => boxed && read,
   };
 }
 
@@ -1653,6 +1805,15 @@ const PROTO_KEY_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.bagGet",
   "dyn.bagSet",
   "dyn.keySet",
+]);
+
+/** The WebAssembly namespace's stack-switching members, which the default
+ * scr_wasm.c build does not carry. A read of one of these names on a dynamic
+ * value reaches the same namespace object the WebAssembly global does. */
+const WASM_JSPI_MEMBER_NAMES: ReadonlySet<string> = new Set([
+  "promising",
+  "Suspending",
+  "SuspendError",
 ]);
 
 /** The JavaScript object model build's program facts (t262-da §J): every
@@ -2221,8 +2382,10 @@ const RUNTIME_FEATURE_RULES = {
     fns: ["dyn.arrayLikeProtoCall", "dyn.concatSpreadable", "dyn.concatSpreadItems"],
   }),
   /** A builtin prototype method as a function value (String's trim family,
-   * RegExp's exec/test/toString; scr_dyn_builtin_methods.c). */
-  builtinMethodValue: rule({ fns: ["dyn.builtinMethodValue"] }),
+   * RegExp's exec/test/toString; scr_dyn_builtin_methods.c). A native RegExp
+   * whose methods are read through the checked-dynamic tier needs the unit
+   * too, so the handle read answers the interned value (regexpMethodValueScan). */
+  builtinMethodValue: rule({ fns: ["dyn.builtinMethodValue"], scan: regexpMethodValueScan }),
   dynInvoke: rule({
     initial: (mod) => mod.workers === true,
     scan: computedBufferMemberScan,
@@ -3153,24 +3316,45 @@ const RUNTIME_FEATURE_RULES = {
   }),
   /** The WebAssembly API (scr_wasm.c). */
   wasm: rule({ prefixes: ["wasm."] }),
+  /** WebAssembly.compileStreaming and instantiateStreaming
+   * (scr_wasm_streaming.c), which also link the fetch unit whose Response
+   * they read: the matrix and the link plan gate the unit on both facts. */
+  wasmStreaming: rule({ fns: ["wasm.compileStreaming", "wasm.instantiateStreaming"] }),
   /** WebAssembly's stack switching (scr_wasm.c's SCR_WASM_JSPI build):
    * WebAssembly.Suspending and WebAssembly.promising, plus the SuspendError
    * class (the lowering carries its index in `wasm.errorNew` and
    * `wasm.is`). Every other WebAssembly program keeps the default build. */
   wasmJspi: rule({
-    fns: ["wasm.promising", "wasm.suspendingNew", "wasm.notConstructor"],
+    // wasm.setSuspendingReader is the startup registration of the reader for
+    // Suspending wrappers built from the constructor value; its symbol exists
+    // only in this build, so emitting it selects the build.
+    fns: [
+      "wasm.promising",
+      "wasm.suspendingNew",
+      "wasm.notConstructor",
+      "wasm.namespace",
+      "wasm.setSuspendingReader",
+    ],
     libCall: (node) =>
       ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
         node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||
-      // WebAssembly.promising read as a value (wasm.function's kind 3), and
-      // WebAssembly.Suspending called without new (wasm.newRefusal's kind 7):
-      // both name members the default build does not carry.
-      (node.fn === "wasm.function" &&
-        node.args[0]?.kind === "numLit" &&
-        node.args[0].value === 3) ||
+      // WebAssembly.promising (3), Suspending (4), and SuspendError (5) read as
+      // values, and WebAssembly.Suspending called without new (wasm.newRefusal's
+      // kind 7): all name members the default build does not carry.
+      (node.fn === "wasm.function" && node.args[0]?.kind === "numLit" && node.args[0].value >= 3) ||
       (node.fn === "wasm.newRefusal" &&
         node.args[0]?.kind === "numLit" &&
         node.args[0].value === 7),
+    // The same members read from a dynamic value by their literal name: a
+    // cast global object reaches the runtime's namespace object, whose
+    // default build does not carry them, and a call spells the name as the
+    // method.
+    expr: (node) =>
+      (node.kind === "dynKeyGet" &&
+        node.key.kind === "strLit" &&
+        WASM_JSPI_MEMBER_NAMES.has(node.key.value)) ||
+      (node.kind === "dynInvoke" && WASM_JSPI_MEMBER_NAMES.has(node.method)),
+    scan: wasmJspiComputedKeyScan,
   }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value
@@ -3480,6 +3664,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     bigintBytes: false,
     sparseArrays: false,
     wasm: false,
+    wasmStreaming: false,
     wasmJspi: false,
     webcrypto: false,
     zlib: false,
@@ -3574,6 +3759,10 @@ function scanRuntimeFeatures(
     for (const t of nodes.types) type(t);
   } else if (keepGoing()) everyModuleNode(mod, { expr, stmt: keepGoing, type });
   for (const { name, scan } of scans) if (scan.result()) features[name] = true;
+  // The interned method values are dispatched through scr_dyn_invoke.c (the
+  // unit's pack predicate requires both features), so a program that asks for
+  // a method value asks for the invoke unit with it.
+  if (features.builtinMethodValue) features.dynInvoke = true;
   // Inline-cache sites of dynamic-tier functions use the tier's caches
   // (scr_js_object.c).
   if (!features.dynTier && mod.functions.some((fn) => fn.tier === "dynamic")) {

@@ -367,20 +367,14 @@
  },
  {
   "file": "scr_dgram_dyn.c",
-  "function": "scr_dgram_dynh_unsupported",
-  "message": "'dgram.Socket.prototype.%s' on a dynamic value is not supported yet%s%s",
+  "function": "scr_dgram_dyn_refuse_typed",
+  "message": "%s() through an untyped value of a dgram Socket with a typed listener is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_dgram_dyn.c",
-  "function": "scr_dgram_dyn_bind_args",
-  "message": "the options-object form is not modeled",
-  "code": "SC2020"
- },
- {
-  "file": "scr_dgram_dyn.c",
-  "function": "scr_dgram_dynh_invoke",
-  "message": "' on a dynamic dgram Socket is not supported yet",
+  "function": "scr_dgram_dyn_emit",
+  "message": "emit('message') on a dynamic dgram Socket with a typed 'message' listener is not supported yet",
   "code": "SC2020"
  },
  {
@@ -1201,19 +1195,19 @@
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_define_property_impl",
+  "function": "scr_dyn_define_property_key",
   "message": "Object.defineProperty on a numeric property of a native array is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_define_property_impl",
+  "function": "scr_dyn_define_property_key",
   "message": "Object.defineProperty on an array index or length is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_get_own_property_descriptor",
+  "function": "scr_dyn_own_property_descriptor_key",
   "message": "Object.getOwnPropertyDescriptor on this value is not supported yet",
   "code": "SC2020"
  },

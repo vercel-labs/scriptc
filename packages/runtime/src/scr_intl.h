@@ -42,10 +42,12 @@ extern double (*scr_intl_i18n_support_fn)(void);
 ScrStr *scr_intl_date_locale_string(double ms);
 ScrStr *scr_intl_date_locale_time_string(double ms);
 
-/* Intl.Segmenter({ granularity: "word" }), ICU's UAX #29 word break
- * iterator at `locale` (NULL: the default locale). Records carry
- * `isWordLike`, as Node's word segments do. +1 handle. */
-ScrDyn *scr_intl_segmenter_word_new(ScrStr *locale);
+/* new Intl.Segmenter(locales, options) over ICU: ECMA-402's locale list
+ * and option reads, LookupMatcher over ICU's available locales, and the UAX
+ * #29 iterator of the requested granularity (grapheme, word or sentence).
+ * Both arguments are the program's values as checked-dynamic values
+ * (undefined when absent). +1 handle; NULL with the exception pending. */
+ScrDyn *scr_intl_segmenter_locales_new(ScrDyn *locales, ScrDyn *options);
 
 /* A locales argument the program computed (a checked-dynamic value): the
  * tag the formatter builds at. Undefined and a value without a locale-list

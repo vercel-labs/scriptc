@@ -30,12 +30,13 @@ const { values } = parseArgs({
     work: { type: "string" },
     jobs: { type: "string", default: String(cpus().length) },
     instrumented: { type: "boolean", default: false },
+    "with-lld": { type: "boolean", default: false },
     help: { type: "boolean", default: false },
   },
 });
 if (values.help || values.source === undefined || values.prefix === undefined) {
   console.log(
-    "Usage: node scripts/build-llvm-dist.mjs --source <llvm-project source> --prefix <install dir> [--archive <file.tar.xz>] [--work <dir>] [--jobs N] [--instrumented]",
+    "Usage: node scripts/build-llvm-dist.mjs --source <llvm-project source> --prefix <install dir> [--archive <file.tar.xz>] [--work <dir>] [--jobs N] [--instrumented] [--with-lld]",
   );
   process.exit(values.help ? 0 : 2);
 }
@@ -60,7 +61,17 @@ function run(command, args, log, env = process.env) {
 }
 
 const profile = values.instrumented ? undefined : writeLlvmProfile(work);
-run("cmake", llvmCmakeArgs({ source, build, prefix, profile, instrumented: values.instrumented }));
+run(
+  "cmake",
+  llvmCmakeArgs({
+    source,
+    build,
+    prefix,
+    profile,
+    instrumented: values.instrumented,
+    withLld: values["with-lld"],
+  }),
+);
 const log = join(work, "build.log");
 const output = run("ninja", ["-C", build, "-j", values.jobs, "install"], log);
 
@@ -81,6 +92,17 @@ if (profile !== undefined) {
       ? "profile: no file reports functions with mismatched profile data"
       : `profile: ${mismatched} of ${functions} functions in ${files} files have mismatched profile data (build log ${log})`,
   );
+}
+
+if (values["with-lld"]) {
+  // lld was built in the same tree, with the distribution's ThinLTO and
+  // profile and with LIBXML2 off: its static libraries and headers let the
+  // LLVM helper call lld::elf::link in process.
+  for (const name of ["liblldELF.a", "liblldCommon.a"])
+    if (!existsSync(join(prefix, "lib", name)))
+      throw new Error(`--with-lld: the distribution has no lib/${name}`);
+  if (!existsSync(join(prefix, "include", "lld", "Common", "Driver.h")))
+    throw new Error("--with-lld: the distribution has no lld headers");
 }
 
 if (values.archive !== undefined) {

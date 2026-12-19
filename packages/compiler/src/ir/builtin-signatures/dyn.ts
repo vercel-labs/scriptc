@@ -404,6 +404,7 @@ export const dynSignatures = defineLibFnSignatures({
    * in a JavaScript source), named by its constructor: the unit in
    * scr_dyn_stdlib_prototype.c. */
   "dyn.stdlibPrototype": { argTypes: [STRING], result: DYN },
+  "dyn.typedArrayPrototype": { argTypes: [STRING], result: DYN },
   /** DataView.prototype as a value (`DataView.prototype` read in a
    * JavaScript source): the getter/setter family's prototype object, the
    * unit in scr_data_view_proto.c. */

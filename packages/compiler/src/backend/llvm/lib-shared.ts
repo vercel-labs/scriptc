@@ -2494,6 +2494,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.collectionForEach": "scr_dyn_collection_for_each",
   "dyn.builtinMethodValue": "scr_dyn_builtin_method_value",
   "dyn.stdlibPrototype": "scr_dyn_stdlib_prototype",
+  "dyn.typedArrayPrototype": "scr_dyn_typed_array_prototype",
   "dyn.dataViewPrototype": "scr_data_view_prototype",
   "dyn.classPrototype": "scr_dyn_class_prototype",
   "dyn.classPrototypeData": "scr_dyn_class_prototype_data",

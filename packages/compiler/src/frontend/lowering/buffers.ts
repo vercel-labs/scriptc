@@ -108,15 +108,14 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
      * only MessagePorts, an empty list or no list leaves the unit out; a
      * form this scan cannot prove empty is armed, which costs only this
      * program's invariant metadata. */
-    const mayTransfer = (call: ts.CallExpression): boolean => {
-      if (call.arguments.nodes.length < 2) return false;
-      const list = call.arguments.nodes[1];
+    const mayTransfer = (call: ts.CallExpression, listIndex: number): boolean => {
+      const list = call.arguments.nodes[listIndex];
       if (list === undefined) return false;
       if (list.kind === ts.SyntaxKind.NullKeyword) return false;
       if (ts.isIdentifier(list) && list.text === "undefined") return false;
       return !(ts.isArrayLiteralExpression(list) && list.elements.nodes.length === 0);
     };
-    const callsPostMessage = (callee: ts.Expression): boolean => {
+    const transferListIndex = (callee: ts.Expression): number => {
       const skip = (node: ts.Expression): ts.Expression => {
         let current = node;
         while (
@@ -128,23 +127,26 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
         return current;
       };
       const target = skip(callee);
-      if (ts.isPropertyAccessExpression(target)) return target.name.text === "postMessage";
-      return (
-        ts.isElementAccessExpression(target) &&
-        ts.isStringLiteralLike(target.argumentExpression) &&
-        target.argumentExpression.text === "postMessage"
-      );
+      const name = ts.isPropertyAccessExpression(target)
+        ? target.name.text
+        : ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)
+          ? target.argumentExpression.text
+          : "";
+      if (name === "postMessage") return 1;
+      if (name === "postMessageToThread") return 2;
+      return -1;
     };
     const visit = (node: ts.Node): void => {
       if (found) return;
       /* A bound postMessage carries its transfer list to the later call, so
        * any `x.postMessage.bind(...)` also links the buffer unit. */
       if (ts.isCallExpression(node)) {
-        if (callsPostMessage(node.expression) && mayTransfer(node)) found = true;
+        const listIndex = transferListIndex(node.expression);
+        if (listIndex >= 0 && mayTransfer(node, listIndex)) found = true;
         else if (
           ts.isPropertyAccessExpression(node.expression) &&
           node.expression.name.text === "bind" &&
-          callsPostMessage(node.expression.expression)
+          transferListIndex(node.expression.expression) >= 0
         )
           found = true;
       }

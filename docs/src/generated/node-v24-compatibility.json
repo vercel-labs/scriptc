@@ -9801,9 +9801,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "partial",
+        "detail": "Reports each successful TCP, HTTP or UDP bind from a worker to the primary, which emits Worker 'listening' with Node's address, port and addressType before cluster's own; a Unix-socket listen, or one requested with reusePort or exclusive, stays local, and cluster-namespace listeners are not bound to a this value.",
+        "verification": "test-backed"
       }
     },
     {
@@ -10192,9 +10192,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "partial",
+        "detail": "Reports each successful TCP, HTTP or UDP bind from a worker to the primary, which emits Worker 'listening' with Node's address, port and addressType before cluster's own; a Unix-socket listen, or one requested with reusePort or exclusive, stays local, and cluster-namespace listeners are not bound to a this value.",
+        "verification": "test-backed"
       }
     },
     {
@@ -19150,9 +19150,9 @@
       "anchor": "err_dns_set_servers_failed",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "detail": "Not implemented in scriptc's static module-loader subset yet.",
-        "verification": "declared-gap"
+        "status": "supported",
+        "detail": "Implemented for the documented scriptc module-loader subset.",
+        "verification": "test-backed"
       }
     },
     {
@@ -21328,9 +21328,9 @@
       "anchor": "err_invalid_url_pattern",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "detail": "Not implemented: a test pins the refusal a program using this API gets.",
-        "verification": "verified-absence"
+        "status": "partial",
+        "detail": "Implemented for the documented scriptc module-loader subset.",
+        "verification": "test-backed"
       }
     },
     {

@@ -12158,7 +12158,8 @@ static ScrDyn *scr_dyn_hold_managed(const ScrDyn *d) {
  * validators also describe numbers with a zero-initialised stack ScrDyn, and
  * scr_dyn_hold_managed leaves such a header alone. NULL has nothing to hold. */
 static ScrDyn *scr_dyn_render_hold(ScrDyn *d) {
-  if (d == NULL || (d->kind != SCR_DYN_OBJ && d->kind != SCR_DYN_TYPED_REF)) return NULL;
+  if (d == NULL || (d->kind != SCR_DYN_OBJ && d->kind != SCR_DYN_ARR && d->kind != SCR_DYN_TYPED_REF))
+    return NULL;
   return scr_dyn_hold_managed(d);
 }
 
@@ -12891,6 +12892,7 @@ static void scr_brief_into(ScrJsonBuf *b, const ScrDyn *v, int depth) {
  * errors.js (a dotted name is a property path). `reason` defaults to
  * "is invalid" when NULL. TypeError, like Node's default. */
 void scr_dyn_arg_value_fail(const char *name, const char *reason, const ScrDyn *got) {
+  ScrDyn *held = scr_dyn_render_hold((ScrDyn *)got);
   ScrJsonBuf tail;
   scr_jb_init(&tail);
   scr_brief_into(&tail, got, 0);
@@ -12909,6 +12911,7 @@ void scr_dyn_arg_value_fail(const char *name, const char *reason, const ScrDyn *
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
                            "ERR_INVALID_ARG_VALUE");
   scr_str_release(msg);
+  scr_dyn_release(held);
 }
 
 /* The deferred JS lowering fence, thrown from a ladder's post-validation

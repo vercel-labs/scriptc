@@ -3056,6 +3056,7 @@ static bool scr_execve_take_vectors(const ScrDyn *args, const ScrDyn *env, char 
 
 void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *env) {
   scr_execve_warn();
+  if (scr_exc_pending()) return;
 #ifdef SCR_WORKERS
   if (!scr_context_is_main()) {
     static const char message[] = "Calling process.execve is not supported in workers";

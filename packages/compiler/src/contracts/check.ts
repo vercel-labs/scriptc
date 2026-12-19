@@ -825,6 +825,10 @@ class Int32Contracts {
   private readonly params = new Map<string, ContractNote>(); // fn\0localId
   private readonly returns = new Map<string, ContractNote>(); // fn
   private readonly locals = new Map<string, ContractNote>(); // fn\0localId or \0globalId
+  private moduleLiterals: {
+    literals: Map<string, IntegerRange>;
+    arrays: Map<string, readonly number[]>;
+  } | null = null;
 
   constructor(
     private readonly c: ContractChecker,
@@ -1042,7 +1046,94 @@ class Int32Contracts {
           ? INT32_RANGE
           : null,
       elements: (arr) => this.elements.readsInt32(fnName, arr),
+      globalLiteral: (localId) => this.literalFacts().literals.get(localId) ?? null,
+      globalArray: (localId) => this.literalFacts().arrays.get(localId) ?? null,
     };
+  }
+
+  /** Module bindings whose only write stores a literal: a number, or an
+   * array of integer literals (a spread `Math.max(...xs)`). An imported
+   * `export const SPACE = 0x20` is such a binding. */
+  private literalFacts(): {
+    literals: Map<string, IntegerRange>;
+    arrays: Map<string, readonly number[]>;
+  } {
+    if (this.moduleLiterals !== null) return this.moduleLiterals;
+    const globals = new Map((this.c.mod.globals ?? []).map((g) => [g.id, g]));
+    const writes = new Map<string, number>();
+    // Every reference, and the references a spread `Math.max(...xs)` reads:
+    // an array whose only references are spreads cannot have been mutated
+    // through an element or a method.
+    const references = new Map<string, number>();
+    const spreadReferences = new Map<string, number>();
+    const initializers = new Map<string, IrExpr>();
+    const count = (id: string): void => {
+      if (globals.has(id)) writes.set(id, (writes.get(id) ?? 0) + 1);
+    };
+    const onExpr = (e: IrExpr): boolean => {
+      if (e.kind === "varRef" && globals.has(e.localId))
+        references.set(e.localId, (references.get(e.localId) ?? 0) + 1);
+      if (e.kind === "libCall" && (e.fn === "math.maxArr" || e.fn === "math.minArr")) {
+        const arg = e.args[0];
+        if (arg?.kind === "varRef" && globals.has(arg.localId))
+          spreadReferences.set(arg.localId, (spreadReferences.get(arg.localId) ?? 0) + 1);
+      }
+      if (e.kind === "assignExpr" || e.kind === "incDec") count(e.localId);
+      return true;
+    };
+    const onStmt = (s: IrStmt): boolean => {
+      if (s.kind === "assign") {
+        count(s.localId);
+        // The declaration's store: its `initializes` marker is added later,
+        // and a const global has exactly one write, so this one is it.
+        if (globals.has(s.localId)) initializers.set(s.localId, s.value);
+      } else if (s.kind === "varDecl" || s.kind === "forOf") count(s.localId);
+      else if (s.kind === "tryCatch" && s.catchLocalId) count(s.catchLocalId);
+      return true;
+    };
+    const walkExpr = (e: IrExpr): boolean => onExpr(e) && everyExprChild(e, walkExpr, walkStmt);
+    const walkStmt = (s: IrStmt): boolean => onStmt(s) && everyStmtChild(s, walkExpr, walkStmt);
+    for (const fn of this.c.mod.functions) for (const statement of fn.body) walkStmt(statement);
+    const literals = new Map<string, IntegerRange>();
+    const arrays = new Map<string, readonly number[]>();
+    for (const [id, value] of initializers) {
+      const global = globals.get(id)!;
+      if (writes.get(id) !== 1 || global.mutable) continue;
+      if (
+        global.type.kind === "f64" &&
+        value.kind === "numLit" &&
+        Number.isSafeInteger(value.value) &&
+        !Object.is(value.value, -0)
+      )
+        literals.set(id, { min: value.value, max: value.value });
+      else if (
+        global.type.kind === "array" &&
+        global.type.elem.kind === "f64" &&
+        value.kind === "arrayLit" &&
+        (value.spreads?.length ?? 0) === 0 &&
+        (references.get(id) ?? 0) === (spreadReferences.get(id) ?? 0)
+      ) {
+        const items: number[] = [];
+        let ok = true;
+        for (const element of value.elems) {
+          // A negative zero is a distinct value Node keeps through
+          // Math.min/Math.max; Int32 cannot represent it, so the array is
+          // not an int32 source (the store needs an explicit '| 0').
+          if (
+            element.kind !== "numLit" ||
+            !Number.isSafeInteger(element.value) ||
+            Object.is(element.value, -0)
+          ) {
+            ok = false;
+            break;
+          }
+          items.push(element.value);
+        }
+        if (ok) arrays.set(id, items);
+      }
+    }
+    this.moduleLiterals = { literals, arrays };
+    return this.moduleLiterals;
   }
 
   private writes(): void {
@@ -1119,7 +1210,16 @@ class Int32Contracts {
           const arg = args[i - offset];
           if (i < offset) return;
           if (arg === undefined) fail(note, null, at, "a call passes no argument for");
-          else if (!int32(arg)) fail(note, arg, arg.loc, "the argument for");
+          // A public Int32 parameter accepts a plain number: the call edge
+          // converts it with ToInt32. Only a value that is not a number
+          // needs changing.
+          else if (arg.type.kind !== "f64")
+            c.report(
+              "SC7002",
+              arg.loc,
+              `the argument for '${note.name}' (Int32) is not a number: '${c.text(arg.loc)}'`,
+              "pass a number (Int32 converts it with ToInt32 at the boundary), or remove Int32 from the parameter",
+            );
         });
       };
       const incDecStored = (e: IrExpr, prefix: boolean, op: "+" | "-"): boolean => {

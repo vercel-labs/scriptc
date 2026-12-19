@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/10014-int32-imported-const/consts.d.ts",
+  "<repo>/tests/corpus/10014-int32-imported-const/main.ts"
+ ],
+ "diags": []
+}

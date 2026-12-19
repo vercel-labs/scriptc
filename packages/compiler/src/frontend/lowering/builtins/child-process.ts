@@ -1038,11 +1038,17 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
         }
         return call("cp.spawnSyncExt", []);
       }
-      lowerer.noLowering(
-        "spawnSync with a non-literal options argument",
-        optsNode,
-        "pass the options inline so each member can be checked, or give them the SpawnSyncOptionsWithStringEncoding type (killSignal stays literal)",
-      );
+      return {
+        kind: "libCall",
+        fn: "cp.spawnSyncDynamic",
+        args: [
+          cmd,
+          lowerChildArgsArg(lowerer, expr.arguments.nodes[1], loc),
+          lowerer.lowerExprExpecting(optsNode, DYN),
+        ],
+        type: SPAWNRES_T,
+        loc,
+      };
     }
     const applyStdio = (node: ts.Expression): void => {
       const modeOf = (v: string, fd: 0 | 1 | 2): void => {

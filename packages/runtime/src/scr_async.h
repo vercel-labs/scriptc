@@ -481,6 +481,7 @@ typedef struct ScrAsyncHookOps {
    * checkpoint, never inside the release or collector pass that ended it. */
   void (*destroy)(double id);
   void (*promise_resolve)(double id); /* a tracked promise settled */
+  ScrDyn *(*box_promise)(ScrPromise *p);
 } ScrAsyncHookOps;
 extern SCR_TL const ScrAsyncHookOps *scr_async_hook_ops; /* NULL: not tracking */
 double scr_async_execution_id(void);
@@ -492,7 +493,14 @@ double scr_async_execution_trigger(void);
 typedef struct {
   double id;
   double trigger;
+  ScrDyn *resource;
+  ScrPromise *promise;
 } ScrAsyncExecState;
+/* The resource of the execution that is running (borrowed; NULL when none):
+ * a tracked timer, immediate or tick answers its own object (scr_async.c),
+ * and a promise's reactions and await continuations answer that promise. */
+ScrDyn *scr_async_execution_resource(void);
+ScrPromise *scr_async_execution_promise(void);
 ScrAsyncExecState scr_async_exec_enter(double id, double trigger);
 void scr_async_exec_leave(ScrAsyncExecState prev);
 double scr_async_next_id(void);

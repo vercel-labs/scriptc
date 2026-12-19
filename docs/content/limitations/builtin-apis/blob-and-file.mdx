@@ -1,4 +1,4 @@
 - **Blob and File:** `new Blob()` and `new File()` accept arrays, typed arrays, `Set`, and `Map` as sources.
   Other iterables throw `SC2020`.
-  `blob.stream()`, `blob.textStream()`, and `URL.createObjectURL()` are unsupported.
-  Blobs cannot be sent to workers.
+  `blob.stream()` and `blob.textStream()` are unsupported.
+  `URL.createObjectURL(blob)` answers a `blob:nodedata:` URL that `fetch` reads and `URL.revokeObjectURL` retires, `structuredClone`, `workerData` and `postMessage` copy a Blob or File, and `WebSocket.send` sends one as a binary frame.

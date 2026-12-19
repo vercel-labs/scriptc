@@ -2756,13 +2756,6 @@ typedef struct napi_threadsafe_function__ {
 
   bool reffed;
   bool closing;
-  /* Producers whose call after closing was answered with napi_closing: the
-   * contract says they stop using the function and never release their thread
-   * reference, so an aborted function is finished without waiting for them.
-   * An abort is what makes that safe: the abort is the addon's own final word
-   * on the function, and a producer that called release after it would be
-   * using a function it was told to abandon. */
-  size_t acknowledged;
   bool aborted;
   /* Counted in the loop's finalizable_tsfns: set once, under this lock. */
   bool counted;
@@ -2951,9 +2944,9 @@ static void scr_napi_tsfn_destroy_js(ScrNapiLoopState *st, ScrNapiTsfn *t) {
     if (opened) napi_close_handle_scope(t->env, scope);
   }
   if (t->js_func != NULL) scr_dyn_release(t->js_func);
-  /* A final release on another thread publishes its wake before it unlocks,
-   * so taking the lock once proves every such call has finished with the
-   * function. Nothing of the addon's touches it after that. */
+  /* Nothing of the addon's reaches the function now: teardown waited for its
+   * producers, and every other caller frees only a function whose thread
+   * count, calls and queue are empty under this lock. */
 #if defined(_WIN32)
   EnterCriticalSection(&t->mu);
   LeaveCriticalSection(&t->mu);
@@ -3155,12 +3148,31 @@ static void scr_napi_loop_stop_state(ScrNapiLoopState *st) {
  * sees zero leaks. This runs after the exit listeners and the environments'
  * cleanup hooks: an addon releases its function from one of those hooks, and
  * a function freed at loop stop would already be gone when it does. */
+/** Waits until nothing outside the loop can still reach the function: no call
+ * inside it and no thread reference left. A blocked producer was woken by the
+ * closing mark, and a producer's release is what drops the last reference;
+ * Node's teardown waits the same way, so an addon that never releases holds
+ * the exit rather than being freed under its own thread. */
+static void scr_napi_tsfn_wait_producers(ScrNapiTsfn *t) {
+#if defined(_WIN32)
+  EnterCriticalSection(&t->mu);
+  while (t->in_flight > 0 || t->thread_count > 0)
+    SleepConditionVariableCS(&t->cv, &t->mu, INFINITE);
+  LeaveCriticalSection(&t->mu);
+#else
+  (void)pthread_mutex_lock(&t->mu);
+  while (t->in_flight > 0 || t->thread_count > 0) (void)pthread_cond_wait(&t->cv, &t->mu);
+  (void)pthread_mutex_unlock(&t->mu);
+#endif
+}
+
 static void scr_napi_loop_free_tsfns(ScrNapiLoopState *st) {
   for (;;) {
     scr_napi_loop_lock(st);
     ScrNapiTsfn *t = st->tsfns;
     scr_napi_loop_unlock(st);
     if (t == NULL) break;
+    scr_napi_tsfn_wait_producers(t);
     scr_napi_tsfn_destroy_js(st, t);
   }
 }
@@ -3454,15 +3466,18 @@ napi_get_threadsafe_function_context(napi_threadsafe_function func, void **resul
  * it unlocks. */
 /** Whether the dispatcher has to free this function now. The caller holds the
  * function's lock. */
+/** A function is finished when nothing of the addon's can still reach it: no
+ * queued item, no call inside it, and no thread reference. The references are
+ * what a producer holds between acquire and release, so a call answered
+ * napi_closing does not drop one: the release that follows is what frees the
+ * function, as in Node. */
 static bool scr_napi_tsfn_finished_locked(const ScrNapiTsfn *func) {
-  return func->closing && func->queue_len == 0 && func->in_flight == 0 &&
-         ((func->aborted && func->thread_count <= func->acknowledged) || func->thread_count == 0);
+  return func->closing && func->queue_len == 0 && func->in_flight == 0 && func->thread_count == 0;
 }
 
 static bool scr_napi_tsfn_call_done(ScrNapiTsfn *func) {
   if (func->in_flight > 0) func->in_flight--;
-  return func->closing && func->in_flight == 0 &&
-         ((func->aborted && func->thread_count <= func->acknowledged) || func->thread_count == 0);
+  return func->closing && func->in_flight == 0 && func->thread_count == 0;
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
@@ -3487,12 +3502,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
     (void)pthread_cond_wait(&func->cv, &func->mu);
 #endif
   }
-  bool refused = false;
-  if (status == napi_ok && (func->closing || func->aborted)) {
-    status = napi_closing;
-    refused = true;
-  }
-  if (refused) func->acknowledged++;
+  if (status == napi_ok && (func->closing || func->aborted)) status = napi_closing;
   ScrNapiTsfnItem *it = NULL;
   if (status == napi_ok) {
     it = (ScrNapiTsfnItem *)malloc(sizeof *it);
@@ -3516,6 +3526,15 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
   bool finished = scr_napi_tsfn_call_done(func);
   bool count_finished = finished && !func->counted;
   if (count_finished) func->counted = true;
+  /* Teardown waits for the producers under this lock: a call that ends is the
+   * event its wait needs. */
+  if (func->closing) {
+#if defined(_WIN32)
+    WakeAllConditionVariable(&func->cv);
+#else
+    (void)pthread_cond_broadcast(&func->cv);
+#endif
+  }
   ScrNapiLoopState *st =
       (queued || finished) && scr_napi_loop_retain(func->loop) ? func->loop : NULL;
   if (st != NULL) {

@@ -111,7 +111,12 @@ static void tsfn_finalize(napi_env env, void *data, void *hint) {
 
 static void tsfn_producer_execute(napi_env env, void *data) {
   (void)env;
-  tsfn_producer_status = napi_call_threadsafe_function((napi_threadsafe_function)data, NULL, 1);
+  napi_threadsafe_function tsfn = (napi_threadsafe_function)data;
+  tsfn_producer_status = napi_call_threadsafe_function(tsfn, NULL, 1);
+  /* A refused call ends this thread's use of the function, and its reference
+   * is released the way the contract requires: that release is what lets
+   * teardown free the function. */
+  if (tsfn_producer_status == napi_closing) napi_release_threadsafe_function(tsfn, napi_tsfn_release);
 }
 
 static void job_execute(napi_env env, void *data) {
@@ -230,10 +235,13 @@ static void abort_holder_execute(napi_env env, void *data) {
   napi_status called = napi_call_threadsafe_function(abort_tsfn, NULL, napi_tsfn_nonblocking);
   printf("p10 call %s seen_finalize=%d\n", called == napi_ok ? "ok" : "closing", seen);
   fflush(stdout);
-  /* napi_closing: the thread stops using the function and never releases its
-   * thread reference. The function still finalizes once the queue drains,
-   * which is what this holder waits for next. */
-  if (called == napi_closing) abort_wait_for_finalize(1500);
+  /* napi_closing: the thread stops using the function and releases the
+   * reference it acquired. That release is the last one, so the function
+   * finalizes, which is what this holder waits for next. */
+  if (called == napi_closing) {
+    napi_release_threadsafe_function(abort_tsfn, napi_tsfn_release);
+    abort_wait_for_finalize(1500);
+  }
   pthread_mutex_lock(&abort_mu);
   int finalized_after = abort_finalized;
   pthread_mutex_unlock(&abort_mu);
@@ -467,6 +475,66 @@ static void hook_release_case(napi_env env, napi_value name) {
 }
 #endif
 
+#ifndef _WIN32
+/* A producer of the addon's own that outlives the loop: the function is
+ * unref'd, so the loop returns at once, and the thread calls and releases it
+ * well after teardown started. The instance data's finalizer keeps the
+ * process in teardown long enough for that to happen, so a run that frees the
+ * function without waiting out its producers touches freed memory here. */
+static void outside_instance_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  NAPI_TEST_SLEEP_MS(300);
+  printf("p14 instance finalize\n");
+  fflush(stdout);
+}
+
+static void *outside_producer(void *arg) {
+  napi_threadsafe_function tsfn = (napi_threadsafe_function)arg;
+  NAPI_TEST_SLEEP_MS(200);
+  napi_status called = napi_call_threadsafe_function(tsfn, NULL, napi_tsfn_nonblocking);
+  printf("p14 producer call %s\n", called == napi_closing ? "closing" : "other");
+  fflush(stdout);
+  napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+  printf("p14 producer released\n");
+  fflush(stdout);
+  return NULL;
+}
+
+static void outside_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  printf("p14 tsfn finalize\n");
+  fflush(stdout);
+}
+
+static void outside_case(napi_env env, napi_value name) {
+  napi_threadsafe_function tsfn = NULL;
+  if (napi_create_threadsafe_function(env, NULL, NULL, name, 4, 1, NULL, outside_finalize, NULL,
+                                      tsfn_call_js, &tsfn) != napi_ok) {
+    printf("p14 create failed\n");
+    fflush(stdout);
+    return;
+  }
+  if (napi_set_instance_data(env, NULL, outside_instance_finalize, NULL) != napi_ok) {
+    printf("p14 instance data failed\n");
+    fflush(stdout);
+    return;
+  }
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, outside_producer, tsfn) != 0) {
+    printf("p14 spawn failed\n");
+    fflush(stdout);
+    return;
+  }
+  (void)pthread_detach(thread);
+  printf("p14 producer started\n");
+  fflush(stdout);
+}
+#endif
+
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
 int32_t node_api_module_get_api_version_v1(void) { return 9; }
@@ -492,6 +560,13 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
       strcmp(getenv("NAPI_FIXTURE_MODE"), "tsfn-hook-release") == 0) {
 #ifndef _WIN32
     hook_release_case(env, name);
+#endif
+    return exports;
+  }
+  if (getenv("NAPI_FIXTURE_MODE") != NULL &&
+      strcmp(getenv("NAPI_FIXTURE_MODE"), "tsfn-outside") == 0) {
+#ifndef _WIN32
+    outside_case(env, name);
 #endif
     return exports;
   }

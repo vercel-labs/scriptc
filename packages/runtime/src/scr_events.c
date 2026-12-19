@@ -10,6 +10,7 @@
  * zero bytes and keep their exact historical link line. */
 #define _XOPEN_SOURCE 700
 #include "scr_runtime.h"
+#include "scr_stdin_console_input_private.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1045,6 +1046,120 @@ static void scr_stdin_arrived(ScrBytes *chunk) {
   scr_bytes_release(chunk);
 }
 
+#ifdef _WIN32
+/* scr_stdin_console_input_private.h carries the virtual-key codes and
+ * control-key bits so the translation can be checked on any host; the
+ * SDK's names must agree. */
+#define SCR_STDIN_VK_SAME(name) \
+  _Static_assert(SCR_STDIN_VK_##name == VK_##name, "SCR_STDIN_VK_" #name " value")
+SCR_STDIN_VK_SAME(CLEAR);
+SCR_STDIN_VK_SAME(MENU);
+SCR_STDIN_VK_SAME(PRIOR);
+SCR_STDIN_VK_SAME(NEXT);
+SCR_STDIN_VK_SAME(END);
+SCR_STDIN_VK_SAME(HOME);
+SCR_STDIN_VK_SAME(LEFT);
+SCR_STDIN_VK_SAME(UP);
+SCR_STDIN_VK_SAME(RIGHT);
+SCR_STDIN_VK_SAME(DOWN);
+SCR_STDIN_VK_SAME(INSERT);
+SCR_STDIN_VK_SAME(DELETE);
+SCR_STDIN_VK_SAME(NUMPAD0);
+SCR_STDIN_VK_SAME(NUMPAD1);
+SCR_STDIN_VK_SAME(NUMPAD2);
+SCR_STDIN_VK_SAME(NUMPAD3);
+SCR_STDIN_VK_SAME(NUMPAD4);
+SCR_STDIN_VK_SAME(NUMPAD5);
+SCR_STDIN_VK_SAME(NUMPAD6);
+SCR_STDIN_VK_SAME(NUMPAD7);
+SCR_STDIN_VK_SAME(NUMPAD8);
+SCR_STDIN_VK_SAME(NUMPAD9);
+SCR_STDIN_VK_SAME(DECIMAL);
+SCR_STDIN_VK_SAME(F1);
+SCR_STDIN_VK_SAME(F2);
+SCR_STDIN_VK_SAME(F3);
+SCR_STDIN_VK_SAME(F4);
+SCR_STDIN_VK_SAME(F5);
+SCR_STDIN_VK_SAME(F6);
+SCR_STDIN_VK_SAME(F7);
+SCR_STDIN_VK_SAME(F8);
+SCR_STDIN_VK_SAME(F9);
+SCR_STDIN_VK_SAME(F10);
+SCR_STDIN_VK_SAME(F11);
+SCR_STDIN_VK_SAME(F12);
+#undef SCR_STDIN_VK_SAME
+#define SCR_STDIN_STATE_SAME(name) \
+  _Static_assert(SCR_STDIN_##name == name, "SCR_STDIN_" #name " value")
+SCR_STDIN_STATE_SAME(RIGHT_ALT_PRESSED);
+SCR_STDIN_STATE_SAME(LEFT_ALT_PRESSED);
+SCR_STDIN_STATE_SAME(RIGHT_CTRL_PRESSED);
+SCR_STDIN_STATE_SAME(LEFT_CTRL_PRESSED);
+SCR_STDIN_STATE_SAME(SHIFT_PRESSED);
+SCR_STDIN_STATE_SAME(ENHANCED_KEY);
+#undef SCR_STDIN_STATE_SAME
+#define SCR_STDIN_EVENT_SAME(name) \
+  _Static_assert(SCR_STDIN_##name == name, "SCR_STDIN_" #name " value")
+SCR_STDIN_EVENT_SAME(KEY_EVENT);
+SCR_STDIN_EVENT_SAME(MOUSE_EVENT);
+SCR_STDIN_EVENT_SAME(WINDOW_BUFFER_SIZE_EVENT);
+SCR_STDIN_EVENT_SAME(MENU_EVENT);
+SCR_STDIN_EVENT_SAME(FOCUS_EVENT);
+#undef SCR_STDIN_EVENT_SAME
+
+static ScrStdinConsoleInput scr_stdin_console_input;
+
+typedef struct {
+  char *data;
+  size_t len;
+  size_t cap;
+} ScrStdinConsoleBytes;
+
+static void scr_stdin_console_emit(void *ctx, const char *bytes, size_t len) {
+  ScrStdinConsoleBytes *out = ctx;
+  if (len == 0) return;
+  if (out->len + len > out->cap) {
+    size_t cap = out->cap == 0 ? 256 : out->cap;
+    while (cap < out->len + len) cap *= 2;
+    char *grown = realloc(out->data, cap);
+    if (grown == NULL) scr_events_oom();
+    out->data = grown;
+    out->cap = cap;
+  }
+  memcpy(out->data + out->len, bytes, len);
+  out->len += len;
+}
+
+/* One capped pass over a console's pending INPUT_RECORDs: the records that
+ * carry no character are dropped here, so the console's readiness signal
+ * cannot lead a read(2) into blocking until the next keypress. Answers
+ * false when the handle is not a console. */
+static bool scr_stdin_console_service(HANDLE h) {
+  DWORD avail = 0;
+  if (!GetNumberOfConsoleInputEvents(h, &avail)) return false;
+  if (avail == 0) return true;
+  DWORD want = avail < 64 ? avail : 64;
+  INPUT_RECORD records[64];
+  DWORD got = 0;
+  if (!ReadConsoleInputW(h, records, want, &got)) return false;
+  if (got == 0) return true;
+  ScrStdinConsoleBytes out = {NULL, 0, 0};
+  for (DWORD i = 0; i < got; i++) {
+    if (!scr_stdin_console_is_key_event(records[i].EventType)) continue;
+    const KEY_EVENT_RECORD *key = &records[i].Event.KeyEvent;
+    ScrStdinConsoleKey k = {key->bKeyDown != 0, key->wVirtualKeyCode, key->uChar.UnicodeChar,
+                            key->dwControlKeyState, key->wRepeatCount};
+    scr_stdin_console_key(&scr_stdin_console_input, &k, scr_stdin_console_emit, &out);
+  }
+  if (out.len > 0) {
+    ScrBytes *chunk = scr_bytes_new(SCR_BYTES_U8, (double)out.len);
+    memcpy(chunk->data, out.data, out.len);
+    scr_stdin_arrived(chunk);
+  }
+  free(out.data);
+  return true;
+}
+#endif
+
 static void scr_stdin_service(void) {
   if (!scr_stdin_watching()) return;
   /* Buffered input goes to a consumer: 'data' listeners, a resumed
@@ -1074,8 +1189,9 @@ static void scr_stdin_service(void) {
   /* The poll(2)-probe's win32 spelling, by handle type: a PIPE (the
    * harness/ssh shape) answers PeekNamedPipe — bytes available, or a
    * FALSE return once the writer closed (broken pipe), where read(2)
-   * below delivers the EOF; a CONSOLE answers a zero-timeout wait on the
-   * input handle (cooked mode — a read may still block until Enter, the
+   * below delivers the EOF; a CONSOLE in raw mode is served from its
+   * INPUT_RECORDs above; a cooked console answers a zero-timeout wait on
+   * the input handle (a read there may still block until Enter, the
    * interactive line-buffering Node's cooked stdin shows too); disk
    * files are always readable. A missing handle falls through to read,
    * whose 0/-1 ends the stream. */
@@ -1086,6 +1202,12 @@ static void scr_stdin_service(void) {
       DWORD avail = 0;
       if (PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL) && avail == 0) return;
     } else if (type == FILE_TYPE_CHAR) {
+      /* Raw console input arrives as INPUT_RECORDs: key-up, focus, mouse
+       * and window-size records signal the handle without producing bytes,
+       * so they are dropped there instead of waking a read(2) that then
+       * blocks until the next keypress. Cooked console input keeps the
+       * line-buffered read below. */
+      if (scr_process_stdin_raw() && scr_stdin_console_service(h)) return;
       if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0) return;
     }
   }
@@ -1854,7 +1976,7 @@ static ScrDyn *scr_stdio_method(ScrClosure *cb, ScrDyn *const *args, size_t argc
   } else if (stream->fd == 0 && method == STDIO_READ) {
     result = scr_stdio_read(arg);
   } else if (stream->fd == 0 && method == STDIO_RAW) {
-    scr_process_stdin_set_raw_mode(scr_dyn_truthy(arg));
+    scr_process_stdin_set_raw_mode_value(arg);
     if (!scr_exc_pending()) result = scr_dyn_retain(self);
   } else if (stream->fd == 0 && method == STDIO_SET_ENCODING) {
     ScrStr *enc = scr_strdec_encoding(arg);
@@ -1888,6 +2010,15 @@ static ScrDyn *scr_stdio_get(void *ptr, const char *key, size_t length) {
     return scr_dyn_new_num(scr_stdin_readable_length());
   if (stream->fd == 0 && length == 5 && memcmp(key, "isRaw", 5) == 0)
     return scr_process_is_tty(0) ? scr_dyn_new_bool(scr_process_stdin_raw()) : scr_dyn_retain(scr_dyn_undefined());
+  if (stream->fd == 0 && length == 7 && memcmp(key, "rawMode", 7) == 0) {
+    double mode = scr_process_stdin_raw_mode();
+    if (mode < 0) return scr_dyn_retain(scr_dyn_undefined());
+    if (mode == SCR_STDIN_MODE_COOKED) return scr_dyn_new_bool(false);
+    ScrStr *name = scr_process_stdin_raw_mode_name();
+    ScrDyn *boxed = scr_dyn_new_str(name);
+    scr_str_release(name);
+    return boxed;
+  }
   /* Node's special stdout/stderr streams answer destroyed=false even after
    * destroy() (the stdin socket flips its own flag). */
   if (length == 9 && memcmp(key, "destroyed", 9) == 0)
@@ -2443,11 +2574,10 @@ static void scr_fin_warn(const char *feature, bool *shown) {
   scr_jb_init(&b);
   scr_jb_puts(&b, feature);
   scr_jb_puts(&b, " is an experimental feature and might change at any time");
-  ScrStr *message = scr_jb_finish(&b);
-  ScrDyn *warning = scr_warning_new(message, "ExperimentalWarning", NULL);
-  scr_str_release(message);
-  scr_warning_emit_deferred(warning);
-  scr_dyn_release(warning);
+  /* Node queues the report on the next tick. The events unit links without
+   * scr_async_dyn.c, so this goes through the base runtime's string form
+   * rather than a dyn Warning object. */
+  scr_warning_emit_string_next_tick("ExperimentalWarning", scr_jb_finish(&b));
 }
 
 /* Node's validateObject(obj, 'obj', kValidateObjectAllowFunction): any

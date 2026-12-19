@@ -22408,9 +22408,9 @@
       "anchor": "err_stream_iter_missing_flag",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "detail": "Not implemented in scriptc's static module-loader subset yet.",
-        "verification": "declared-gap"
+        "status": "partial",
+        "detail": "Implemented for the documented scriptc module-loader subset.",
+        "verification": "test-backed"
       }
     },
     {
@@ -50522,9 +50522,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "supported",
+        "detail": "The event-loop histogram is disposable: [Symbol.dispose] disables it and answers nothing, so a `using` declaration disables it when the scope ends.",
+        "verification": "test-backed"
       }
     },
     {
@@ -58307,9 +58307,9 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "partial",
+        "detail": "The member exists on every readable and its call throws Node's ERR_STREAM_ITER_MISSING_FLAG, exactly as Node does in a process without --experimental-stream-iter, which a compiled binary cannot pass; the flagged stream/iter async iteration itself remains unsupported.",
+        "verification": "test-backed"
       }
     },
     {
@@ -64724,9 +64724,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "partial",
+        "detail": "The stdin terminal's mode: setRawMode applies libuv's raw ('raw') and binary-safe I/O ('io') termios states, and rawMode reports the mode the last call left, undefined on a pipe.",
+        "verification": "test-backed"
       }
     },
     {
@@ -64793,9 +64793,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "partial",
+        "detail": "The stdin terminal's mode: setRawMode applies libuv's raw ('raw') and binary-safe I/O ('io') termios states, and rawMode reports the mode the last call left, undefined on a pipe.",
+        "verification": "test-backed"
       }
     },
     {

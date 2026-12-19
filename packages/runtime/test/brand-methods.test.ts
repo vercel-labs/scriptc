@@ -10,7 +10,8 @@ const bin = join(testDir, "build", "test_brand_methods");
 
 // Six method names for one handle tag: a table that stops growing at four is
 // written past its end. Built with ASan so that write is a failure rather
-// than quiet corruption.
+// than quiet corruption. The audit build also counts the table's bytes, so
+// the test can check that the thread-exit hook releases it.
 beforeAll(async () => {
   await mkdir(join(testDir, "build"), { recursive: true });
   await execFileAsync("clang", [
@@ -58,7 +59,7 @@ beforeAll(async () => {
   ]);
 });
 
-test("a brand-method table grows past four entries", async () => {
+test("a brand-method table grows past four entries and the thread exit frees it", async () => {
   const { stdout, stderr } = await execFileAsync(bin, []);
   expect(stderr).toBe("");
   expect(stdout.trimEnd()).toBe("brand methods ok");

@@ -12652,6 +12652,13 @@ typedef struct ScrBrandMethod {
 
 static SCR_TL ScrBrandMethod *hc_brand_methods;
 static SCR_TL bool hc_brand_methods_registered;
+/* The descriptors the thread's brand-method functions run on. They are per
+ * thread like the list above, and the thread's exit frees them with it: a
+ * short-lived worker that read a class's methods would otherwise lose the
+ * arrays it grew. */
+static SCR_TL ScrDynHandleMethod *hc_brand_tables[SCR_DYNH_CAPACITY];
+static SCR_TL size_t hc_brand_table_caps[SCR_DYNH_CAPACITY];
+static SCR_TL size_t hc_brand_table_lens[SCR_DYNH_CAPACITY];
 
 static void hc_brand_methods_cleanup(void) {
   while (hc_brand_methods) {
@@ -12661,7 +12668,26 @@ static void hc_brand_methods_cleanup(void) {
     free(hc_brand_methods);
     hc_brand_methods = next;
   }
+  /* A function's closure points into the descriptor table, so the values go
+   * first and the arrays follow. */
+  for (size_t tag = 0; tag < SCR_DYNH_CAPACITY; tag++) {
+    free(hc_brand_tables[tag]);
+    hc_brand_tables[tag] = NULL;
+    hc_brand_table_caps[tag] = 0;
+    hc_brand_table_lens[tag] = 0;
+  }
 }
+
+void scr_dyn_handle_brand_methods_thread_exit(void) { hc_brand_methods_cleanup(); }
+
+#ifdef SCR_RC_AUDIT
+long scr_dyn_handle_brand_methods_table_bytes(void) {
+  long bytes = 0;
+  for (size_t tag = 0; tag < SCR_DYNH_CAPACITY; tag++)
+    bytes += (long)(hc_brand_table_caps[tag] * sizeof(ScrDynHandleMethod));
+  return bytes;
+}
+#endif
 
 static ScrDyn *hc_brand_method_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   const ScrDynHandleMethod *method = closure->fn;
@@ -12699,27 +12725,25 @@ ScrDyn *scr_dyn_handle_class_brand_method(ScrDynHandleTag tag, const char *owner
     if (strcmp(entry->name, name) == 0) return scr_dyn_retain(entry->value);
   /* The table grows with the methods a program reads: a fixed size overran
    * on the next method a worker registered. It is per thread like the lookup
-   * list above, so two workers cannot race its growth. */
-  static SCR_TL ScrDynHandleMethod *tables[SCR_DYNH_CAPACITY];
-  static SCR_TL size_t table_caps[SCR_DYNH_CAPACITY];
-  static SCR_TL size_t table_lens[SCR_DYNH_CAPACITY];
-  if (table_lens[tag] == table_caps[tag]) {
-    size_t cap = table_caps[tag] != 0 ? table_caps[tag] * 2 : 4;
-    ScrDynHandleMethod *grown = realloc(tables[tag], cap * sizeof *grown);
+   * list above, so two workers cannot race its growth, and the thread's exit
+   * frees it (scr_dyn_handle_brand_methods_thread_exit). */
+  if (hc_brand_table_lens[tag] == hc_brand_table_caps[tag]) {
+    size_t cap = hc_brand_table_caps[tag] != 0 ? hc_brand_table_caps[tag] * 2 : 4;
+    ScrDynHandleMethod *grown = realloc(hc_brand_tables[tag], cap * sizeof *grown);
     if (!grown) scr_trap("scriptc: out of memory\n");
-    tables[tag] = grown;
-    table_caps[tag] = cap;
+    hc_brand_tables[tag] = grown;
+    hc_brand_table_caps[tag] = cap;
   }
-  size_t slot = table_lens[tag]++;
+  size_t slot = hc_brand_table_lens[tag]++;
   /* The caller's name is property-key text that does not outlive the lookup:
    * the descriptor and the method value both keep their own copy. */
   char *name_copy = (char *)malloc(name_len + 1);
   if (!name_copy) scr_trap("scriptc: out of memory\n");
   memcpy(name_copy, name, name_len);
   name_copy[name_len] = '\0';
-  tables[tag][slot].name = name_copy;
-  tables[tag][slot].owner = owner;
-  ScrClosure *closure = scr_closure_new((void *)&tables[tag][slot], 1);
+  hc_brand_tables[tag][slot].name = name_copy;
+  hc_brand_tables[tag][slot].owner = owner;
+  ScrClosure *closure = scr_closure_new((void *)&hc_brand_tables[tag][slot], 1);
   closure->caps[0] = scr_box_new(SCR_BOX_F64);
   scr_box_set_f64(closure->caps[0], (double)tag);
   ScrDyn *value = scr_dyn_new_func(closure, hc_brand_method_thunk, length, "(input)", name_copy);
@@ -12732,7 +12756,7 @@ ScrDyn *scr_dyn_handle_class_brand_method(ScrDynHandleTag tag, const char *owner
   hc_brand_methods = entry;
   if (!hc_brand_methods_registered) {
     hc_brand_methods_registered = true;
-    scr_atexit(hc_brand_methods_cleanup);
+    scr_atexit(scr_dyn_handle_brand_methods_thread_exit);
   }
   return value;
 }

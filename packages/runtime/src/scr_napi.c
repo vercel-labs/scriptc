@@ -197,7 +197,11 @@ typedef struct napi_async_cleanup_hook_handle__ {
    * the hook holds another, so a helper thread completing the cleanup can
    * remove the handle without freeing what teardown is still reading. */
   size_t refs;
+  /* Set once the handle is out of the environment's list: by its own remove
+   * call, or by teardown, which leaves the addon's completion holding the
+   * last reference (`detached`). */
   bool removed;
+  bool detached;
   struct napi_async_cleanup_hook_handle__ *next;
   struct napi_async_cleanup_hook_handle__ *prev;
 } ScrNapiAsyncCleanupHook;
@@ -2997,6 +3001,14 @@ napi_remove_async_cleanup_hook(napi_async_cleanup_hook_handle remove_handle) {
   ScrNapiAsyncCleanupHook *node = (ScrNapiAsyncCleanupHook *)remove_handle;
   SCR_NAPI_ASYNC_HOOK_LOCK();
   if (node->removed) {
+    /* Teardown ran the hook and detached the handle, leaving the addon's
+     * reference in place: this call completes the cleanup, so it releases
+     * that last reference. An earlier remove of the same handle already
+     * freed it, which is the addon's contract to keep. */
+    if (node->detached) {
+      node->detached = false;
+      scr_napi_async_hook_release_locked(node);
+    }
     SCR_NAPI_ASYNC_HOOK_UNLOCK();
     return napi_ok;
   }
@@ -3567,16 +3579,21 @@ static void scr_napi_teardown(void) {
       ah->hook(ah, ah->arg);
       SCR_NAPI_ASYNC_HOOK_LOCK();
       if (env->async_cleanup_hooks == ah) {
-        /* The addon kept the handle. It stays valid until the addon removes
-         * it, so teardown neither keeps it in the list nor leaves it pointing
-         * at the env this loop releases. */
+        /* The addon kept the handle: it asked for asynchronous cleanup and
+         * completes it with its own napi_remove_async_cleanup_hook call, so
+         * teardown detaches the handle from the environment it is about to
+         * release and leaves that call's reference in place. Freeing here
+         * would leave the addon's completion writing to released memory. */
         env->async_cleanup_hooks = ah->next;
         if (ah->next) ah->next->prev = NULL;
         ah->prev = ah->next = NULL;
         ah->env = NULL;
         ah->removed = true;
-        scr_napi_async_hook_release_locked(ah);
+        ah->detached = true;
       }
+      /* The teardown's temporary reference goes; the addon's stays until its
+       * remove call, and nothing is left when the hook removed the handle
+       * itself. */
       scr_napi_async_hook_release_locked(ah);
       SCR_NAPI_ASYNC_HOOK_UNLOCK();
     }

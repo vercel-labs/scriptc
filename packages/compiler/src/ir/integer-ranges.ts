@@ -1,4 +1,4 @@
-import type { IrExpr, IrFunction, IrStmt } from "./ir.js";
+import type { IrBytesElem, IrExpr, IrFunction, IrLocal, IrStmt } from "./ir.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "./traverse.js";
 import { byteNumberAccess, byteNumberRange } from "./byte-numbers.js";
 import {
@@ -82,6 +82,19 @@ export function integerArithmeticRange(
     return { min: 0, max: Math.min(left.max, right.max - 1) };
   } else return null;
   return Number.isSafeInteger(min) && Number.isSafeInteger(max) ? { min, max } : null;
+}
+
+/** The integer range every element of a typed array of this element type
+ * holds. Float and half-precision elements carry values that are not
+ * integers, so they have none. */
+export function bytesElementIntegerRange(elem: IrBytesElem): IntegerRange | null {
+  if (elem === "u8" || elem === "u8c") return { min: 0, max: 255 };
+  if (elem === "i8") return { min: -128, max: 127 };
+  if (elem === "u16") return { min: 0, max: 65535 };
+  if (elem === "i16") return { min: -32768, max: 32767 };
+  if (elem === "u32") return UNSIGNED;
+  if (elem === "i32") return SIGNED;
+  return null;
 }
 
 export const INT32_RANGE: IntegerRange = SIGNED;
@@ -846,13 +859,7 @@ export function analyzeIntegerRangeFacts(
           (e.invalidNaN !== true || inBounds?.has(e)) &&
           e.receiver.type.kind === "bytes"
         ) {
-          const elem = e.receiver.type.elem;
-          if (elem === "u8" || elem === "u8c") range = { min: 0, max: 255 };
-          else if (elem === "i8") range = { min: -128, max: 127 };
-          else if (elem === "u16") range = { min: 0, max: 65535 };
-          else if (elem === "i16") range = { min: -32768, max: 32767 };
-          else if (elem === "u32") range = UNSIGNED;
-          else if (elem === "i32") range = SIGNED;
+          range = bytesElementIntegerRange(e.receiver.type.elem);
         }
         break;
       }
@@ -1203,4 +1210,124 @@ export function analyzeIntegerRangeFacts(
   if (slots.params) for (const [id, range] of slots.params) set(entry, id, range);
   body(fn.body, entry);
   return { ranges, loopRanges };
+}
+/** Ranges of the integer expressions inside one loop, on the assumption that
+ * the accesses named by `inBounds` cannot answer NaN (their element range is
+ * the value's). Locals the loop declares and writes once with an initializer
+ * are substituted by that initializer; `entry` carries the loop-entry range
+ * of every other binding, the counter above all.
+ *
+ * Loop versioning uses it to re-prove a loop whose accesses its first guard
+ * already bounded: an index such as `at = (v % 100) * 4 + i` gets its range
+ * from the in-bounds read that produced `v`, and a second pass can then
+ * bound the `at` accesses with one check before the loop.
+ *
+ * The pass is compositional and bounded: it visits at most `budget`
+ * expressions, and every node it cannot model carries no range. Ranges it
+ * returns are only valid while every access in `inBounds` is in bounds. */
+export function analyzeLoopSubtreeRanges(
+  loop: IrStmt,
+  entry: ReadonlyMap<string, IntegerRange>,
+  inBounds: ReadonlySet<IrExpr | IrStmt>,
+  locals: ReadonlyMap<string, IrLocal>,
+  budget = 400,
+): IntegerRanges {
+  // Locals with exactly one write, a varDecl initializer inside the loop.
+  const single = new Map<string, IrExpr>();
+  const excluded = new Set<string>();
+  const drop = (id: string): void => {
+    single.delete(id);
+    excluded.add(id);
+  };
+  const noteStmt = (s: IrStmt): void => {
+    if (s.kind === "varDecl") {
+      const local = locals.get(s.localId);
+      // A boxed or TDZ binding has no value the initializer alone describes.
+      if (
+        s.init &&
+        local &&
+        !local.boxed &&
+        !local.tdz &&
+        !excluded.has(s.localId) &&
+        !single.has(s.localId)
+      )
+        single.set(s.localId, s.init);
+      else drop(s.localId);
+    } else if (s.kind === "assign" || s.kind === "forOf") drop(s.localId);
+    else if (s.kind === "tryCatch" && s.catchLocalId) drop(s.catchLocalId);
+  };
+  const noteExpr = (e: IrExpr): void => {
+    if (e.kind === "assignExpr" || e.kind === "incDec") drop(e.localId);
+  };
+  const collectExpr = (e: IrExpr): boolean => (noteExpr(e), true);
+  const collectStmt = (s: IrStmt): boolean => (noteStmt(s), true);
+  everyStmtChild(loop, collectExpr, collectStmt);
+
+  const memo = new Map<IrExpr, IntegerRange | null>();
+  const resolving = new Set<string>();
+  let left = budget;
+  const rangeOf = (e: IrExpr): IntegerRange | null => {
+    if (memo.has(e)) return memo.get(e)!;
+    if (left <= 0) return null;
+    left--;
+    let result: IntegerRange | null = null;
+    switch (e.kind) {
+      case "numLit":
+        result =
+          Number.isSafeInteger(e.value) && !Object.is(e.value, -0)
+            ? { min: e.value, max: e.value }
+            : null;
+        break;
+      case "varRef": {
+        const init = single.get(e.localId);
+        if (init && !resolving.has(e.localId)) {
+          resolving.add(e.localId);
+          result = rangeOf(init);
+          resolving.delete(e.localId);
+        } else if (!init) result = entry.get(e.localId) ?? null;
+        break;
+      }
+      case "bin": {
+        const leftRange = rangeOf(e.left),
+          rightRange = rangeOf(e.right);
+        if (leftRange && rightRange)
+          result = isBitwiseOp(e.op)
+            ? bitwiseRange(e.op, operandView(e.left, leftRange), operandView(e.right, rightRange))
+            : integerArithmeticRange(e.op, leftRange, rightRange);
+        break;
+      }
+      case "bytesIntrinsic":
+        if (e.method === "get" && e.receiver.type.kind === "bytes" && inBounds.has(e))
+          result = bytesElementIntegerRange(e.receiver.type.elem);
+        break;
+      default:
+        break;
+    }
+    memo.set(e, result);
+    return result;
+  };
+  const ranges = new Map<IrExpr, IntegerRange | null>();
+  const descend = (e: IrExpr): void => {
+    rangeOf(e);
+    // The index of every typed-array access is the node loop versioning
+    // looks up, so it is always evaluated.
+    if (e.kind === "bytesIntrinsic" && e.method === "get") for (const arg of e.args) rangeOf(arg);
+    everyExprChild(
+      e,
+      (child) => (descend(child), true),
+      () => true,
+    );
+  };
+  const visit = (e: IrExpr | IrStmt): void => {
+    if ("type" in e) descend(e);
+    else
+      everyStmtChild(
+        e,
+        (child) => (descend(child), true),
+        (child) => (visit(child), true),
+      );
+  };
+  visit(loop);
+  for (const [node, range] of memo) if (range !== null) ranges.set(node, range);
+  return ranges;
 }

@@ -536,6 +536,65 @@ test("index temps of a version's counter are integers in the fast copy", () => {
   expect(fast).not.toContain("bytes.index");
 });
 
+test("an in-bounds read's element range proves the access it indexes", () => {
+  // for (let i = 0; i < n; i++) {
+  //   const v = src[i];      // round 1 bounds this read
+  //   const y = v % 10;      // and its element range reaches y
+  //   table[y * 4 + i] = v;  // so round 2 bounds this access too
+  // }
+  const u8s: IrType = { kind: "bytes", elem: "u8" };
+  const read = get(ref("src", u8s), ref("i"));
+  const index = bin("+", bin("*", ref("y"), num(4)), ref("i"));
+  const loop = counted(
+    [
+      { kind: "varDecl", localId: "v", init: read, loc },
+      { kind: "varDecl", localId: "y", init: bin("%", ref("v"), num(10)), loc },
+      set(ref("table", i32s), index, ref("v")),
+    ],
+    num(65536),
+  );
+  const f: IrFunction = {
+    name: "kernel",
+    params: [
+      { localId: "src", name: "src", type: u8s },
+      { localId: "table", name: "table", type: i32s },
+      { localId: "n", name: "n", type: F64 },
+    ],
+    returnType: VOID,
+    locals: [
+      local("src", u8s),
+      local("table", i32s),
+      local("n", F64),
+      local("i", F64, true),
+      local("v", F64),
+      local("y", F64),
+    ],
+    body: [loop],
+    loc,
+  };
+  const store = loop.body[2]!;
+  const version = match(f, loop);
+  expect(version).not.toBeNull();
+  // Both accesses are in the guard: the read (round 1) and the store the
+  // read's element range proves (round 2), which keeps the first guard's
+  // proof as its prerequisite.
+  expect(version!.bounds.size).toBe(2);
+  expect(version!.bounds.has(store)).toBe(true);
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "__main",
+    functions: [{ name: "__main", params: [], returnType: VOID, locals: [], body: [], loc }, f],
+  };
+  const body = /^define internal [^\n]*@sc_bf_kernel[^]*?^}/m.exec(emitLlvmModule(mod))![0];
+  const fast = /^bytes\.version\.fast\d+:$[^]*?^bytes\.version\.done\d+:$/m.exec(body)![0];
+  // The store takes the guard's proof: no per-access bounds branch, and no
+  // double round trip on its index.
+  expect(fast).not.toContain("bytes.index");
+  expect(fast).not.toContain("freeze");
+  expect(fast).not.toContain("bytes.read.invalid");
+});
+
 test("while loop counters below a bound version their accesses", () => {
   // while (i < n) { out[i] = src[i + 1]; i = i + 1 }
   const step: IrStmt = { kind: "assign", localId: "i", value: bin("+", ref("i"), num(1)), loc };

@@ -6,7 +6,11 @@ import {
   type IrStmt,
   type IrType,
 } from "../../ir/ir.js";
-import type { IntegerRange, IntegerRanges } from "../../ir/integer-ranges.js";
+import {
+  analyzeLoopSubtreeRanges,
+  type IntegerRange,
+  type IntegerRanges,
+} from "../../ir/integer-ranges.js";
 import type { IntegerCountedForLoop, IntegerPairedForLoop } from "../../ir/integer-loops.js";
 import type { LlvmEmitterContext } from "./expr-context.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
@@ -29,6 +33,7 @@ import {
   stringScanType,
 } from "./string-reads.js";
 import { unitSafeLoop, type UnitSafeFunctions } from "./string-unit-versions.js";
+import { hasInvalidNaNGet } from "./bytes-bounds.js";
 
 type Node = IrExpr | IrStmt;
 type VarRef = IrExpr & { kind: "varRef" };
@@ -237,7 +242,8 @@ export function matchBytesLoopVersion(
     loop.cond !== null &&
     counted === null &&
     paired === null;
-  const version = matchVersion(loop, counted, facts, paired, stepped);
+  let version = matchVersion(loop, counted, facts, paired, stepped);
+  let plain = false;
   // Read as a while loop, it tests its counter's accesses before it runs.
   // Over a string without a units copy those tests fail for every string
   // that is not ASCII, which then pays for a guard at each entry and gains
@@ -248,9 +254,12 @@ export function matchBytesLoopVersion(
     version.bounded.length > 0 &&
     version.unitsReceiver === null &&
     version.receivers.some((receiver) => receiver.string)
-  )
-    return matchVersion(loop, counted, facts, paired, false);
-  return version;
+  ) {
+    version = matchVersion(loop, counted, facts, paired, false);
+    plain = true;
+  }
+  if (version === null) return null;
+  return widenReadRanges(loop, counted, facts, paired, plain ? false : stepped, version) ?? version;
 }
 
 function matchVersion(
@@ -655,7 +664,9 @@ function matchVersion(
       }
     }
     const range = facts.ranges.get(index);
-    if (!range) return;
+    if (!range) {
+      return;
+    }
     const end = range.max + width - 1;
     // Only an end below 2^31: an outer loop must not pay for a guard that
     // bounds an inner loop's unbounded counter, and the counter of a loop to
@@ -1305,6 +1316,73 @@ function findWhileCounterAccesses(
  * stays valid while the loop runs (string-unit-versions.ts), and for a
  * version with a units receiver, the receiver's UTF-16 length on each fast
  * path (an i64): `length` for `fast`, `unitsLength` for `unitsFast`. */
+/** A second version whose guard also covers the accesses that become
+ * provable once the first guard's in-bounds reads have element ranges.
+ *
+ * The first guard bounds `src[...]`; those reads then carry their element's
+ * range, and an index built from them (`at = (v % 100) * 4 + i`) gets a
+ * static range the second pass can bound with one check before the loop.
+ * Round 1's accesses stay prerequisites: the second guard must cover every
+ * one of them, since the seeded ranges hold only while they are in bounds.
+ * The emitter's MAX_CHECKS cap drops groups silently, so that subset test is
+ * also what rejects a second round that does not fit. */
+function widenReadRanges(
+  loop: IrStmt & { kind: "for" | "while" },
+  counted: IntegerCountedForLoop | null,
+  facts: BytesLoopFacts,
+  paired: IntegerPairedForLoop | null,
+  stepped: boolean,
+  first: BytesLoopVersion,
+): BytesLoopVersion | null {
+  if (!hasInvalidNaNGet(first.bounds)) return null;
+  const entry = new Map<string, IntegerRange>();
+  if (counted) entry.set(counted.localId, counted.range);
+  // The function's facts carry the counter's range too (a loop whose bound
+  // the range analysis proved, versioned without a counted loop).
+  for (const [node, range] of facts.ranges) {
+    if (range === null || node.kind !== "varRef") continue;
+    const known = entry.get(node.localId);
+    entry.set(
+      node.localId,
+      known ? { min: Math.max(known.min, range.min), max: Math.min(known.max, range.max) } : range,
+    );
+  }
+  const seed = analyzeLoopSubtreeRanges(loop, entry, first.bounds, facts.locals);
+  if (seed.size === 0) return null;
+  const merged = new Map(facts.ranges);
+  for (const [node, range] of seed) {
+    if (range === null) continue;
+    const known = merged.get(node);
+    if (!known) merged.set(node, range);
+    else {
+      const narrowed = {
+        min: Math.max(known.min, range.min),
+        max: Math.min(known.max, range.max),
+      };
+      if (narrowed.min <= narrowed.max) merged.set(node, narrowed);
+    }
+  }
+  const second = matchVersion(loop, counted, { ...facts, ranges: merged }, paired, stepped);
+  if (second === null) return null;
+  for (const node of first.bounds) if (!second.bounds.has(node)) return null;
+  // The guard now also covers the reads the first one proved, so their
+  // element ranges (and everything built from them) hold in the fast copy.
+  const seeded = analyzeLoopSubtreeRanges(loop, entry, second.bounds, facts.locals);
+  const ranges = new Map(second.ranges);
+  for (const source of [seed, seeded])
+    for (const [node, range] of source) {
+      if (range === null) continue;
+      const known = ranges.get(node);
+      ranges.set(
+        node,
+        known
+          ? { min: Math.max(known.min, range.min), max: Math.min(known.max, range.max) }
+          : range,
+      );
+    }
+  return { ...second, ranges };
+}
+
 export function emitBytesLoopVersionGuard(
   host: LlvmEmitterContext,
   version: BytesLoopVersion,

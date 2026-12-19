@@ -278,6 +278,76 @@ function patternTupleContext(lowerer: Lowerer, expr: ts.ArrayLiteralExpression):
   );
 }
 
+/** The expression whose positions a destructuring pattern reads: the value
+ * itself, or the conditional it is an arm of (the outermost one, which is the
+ * join Node evaluates). */
+function positionalSourceOf(expr: ts.Expression): ts.Expression {
+  let node: ts.Expression = expr;
+  let joined: ts.Expression | null = null;
+  for (;;) {
+    let parent = node.parent;
+    while (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent)) {
+      node = parent;
+      parent = node.parent;
+    }
+    if (
+      ts.isConditionalExpression(parent) &&
+      (parent.whenTrue === node || parent.whenFalse === node)
+    ) {
+      joined = parent;
+      node = parent;
+      continue;
+    }
+    return joined ?? node;
+  }
+}
+
+/** Whether `expr`, or an arm of the conditional it is an arm of, spreads a
+ * value whose length its type does not fix. */
+function spreadsVariableLength(lowerer: Lowerer, expr: ts.Expression): boolean {
+  if (ts.isConditionalExpression(expr))
+    return (
+      spreadsVariableLength(lowerer, expr.whenTrue) ||
+      spreadsVariableLength(lowerer, expr.whenFalse)
+    );
+  return (
+    ts.isArrayLiteralExpression(expr) &&
+    expr.elements.nodes.some(
+      (el) => ts.isSpreadElement(el) && !lowerer.checker.isTupleType(lowerer.typeOf(el.expression)),
+    )
+  );
+}
+
+/** The literal reaches a destructuring DECLARATION through only the wrappers
+ * Node erases: parentheses, `!`, the arms of a conditional, and a type
+ * assertion that names a fixed tuple (`const [x, y] = (ok ? [...bytes] :
+ * [9, 10]) as Words`). The checker types the operand by the asserted tuple,
+ * but Node erases the assertion: the pattern reads the positions it needs and
+ * binds the missing ones to undefined, so the value is the array the literal
+ * is, never a fixed shape. The value-position form (`const copy = [...] as
+ * Words`) and the assignment form (`[x, y] = [...] as Words`) keep their
+ * fences: neither reads the value by position, and the assignment's targets
+ * hold the checker's fixed position types. */
+function assertedPatternSource(lowerer: Lowerer, expr: ts.ArrayLiteralExpression): boolean {
+  let node: ts.Node = positionalSourceOf(expr);
+  while (ts.isParenthesizedExpression(node.parent) || ts.isNonNullExpression(node.parent))
+    node = node.parent;
+  const assertion = node.parent;
+  if (!ts.isAssertionExpression(assertion) || assertion.expression !== node) return false;
+  const target = lowerer.mapTypeOf(lowerer.checker.getTypeFromTypeNode(assertion.type));
+  if (target?.kind !== "record") return false;
+  if (lowerer.shapes.get(target.shapeId)?.tuple !== true) return false;
+  node = assertion;
+  while (ts.isParenthesizedExpression(node.parent) || ts.isNonNullExpression(node.parent))
+    node = node.parent;
+  const decl = node.parent;
+  return (
+    ts.isVariableDeclaration(decl) &&
+    decl.initializer === node &&
+    ts.isArrayBindingPattern(decl.name)
+  );
+}
+
 export function lowerArrayLiteral(
   lowerer: Lowerer,
   expr: ts.ArrayLiteralExpression,
@@ -595,67 +665,22 @@ export function lowerArrayLiteral(
     const shape = lowerer.shapes.get(mapped.shapeId);
     if (shape?.tuple) {
       const spread = expr.elements.nodes.find(ts.isSpreadElement);
-      if (spread) {
-        // A destructuring pattern supplies this positional context, and one
-        // of the positions can spread a VARIABLE-length array (`[...m, 0,
-        // 0, 1]` into nine targets): the value's length is the spread's, so
-        // no fixed shape holds it. The literal builds the array it is, and
-        // the pattern reads it by index — absent positions answer undefined
-        // and extra ones drop, exactly as Node's destructuring of it does.
-        if (
-          patternTupleContext(lowerer, expr) &&
-          expr.elements.nodes.some(
-            (el) =>
-              ts.isSpreadElement(el) && !lowerer.checker.isTupleType(lowerer.typeOf(el.expression)),
-          )
-        ) {
-          // The element type comes from the positions themselves, not from
-          // the pattern's contextual tuple (whose `any` positions map to the
-          // checked-dynamic tree): a dynamic element would turn a missing
-          // position into the checked read's TypeError instead of the
-          // undefined Node binds. A spread contributes its array's element
-          // type (a fixed tuple spread its positions); mixed positions keep
-          // a union, and an unreadable set stays dynamic.
-          const candidates: IrType[] = [];
-          const note = (t: IrType | null, arm = false): void => {
-            if (t === null) return;
-            if (t.kind === "union") {
-              for (const inner of lowerer.unions.get(t.unionId)?.arms ?? []) note(inner, true);
-              return;
-            }
-            // A position that is itself the unit value adds no element type;
-            // a unit ARM of the source's element type is a real value.
-            if (isUnitType(t) && !arm) return;
-            if (!candidates.some((c) => typeEquals(c, t))) candidates.push(t);
-          };
-          for (const el of expr.elements.nodes) {
-            if (ts.isOmittedExpression(el)) continue;
-            const mappedEl = lowerer.mapTypeOf(
-              lowerer.typeOf(ts.isSpreadElement(el) ? el.expression : el),
-            );
-            if (mappedEl === null) continue;
-            if (!ts.isSpreadElement(el)) {
-              note(mappedEl);
-              continue;
-            }
-            if (mappedEl.kind === "array") {
-              note(mappedEl.elem);
-              continue;
-            }
-            const spreadShape =
-              mappedEl.kind === "record" ? lowerer.shapes.get(mappedEl.shapeId) : undefined;
-            if (spreadShape?.tuple) for (const field of spreadShape.fields) note(field.type);
-          }
-          const elem: IrType =
-            candidates.length === 0
-              ? DYN
-              : candidates.length === 1
-                ? candidates[0]!
-                : { kind: "union", unionId: lowerer.unions.intern(candidates) };
-          return lowerArrayLiteral(lowerer, expr, arrayOf(elem) as IrType & { kind: "array" });
-        }
-        return lowerTupleSpreadLiteral(lowerer, expr, mapped, shape);
-      }
+      // A destructuring pattern supplies this positional context, and one of
+      // the positions can spread a VARIABLE-length value (`[...m, 0, 0, 1]`
+      // into nine targets, `[...bytes]` asserted to a tuple): the value's
+      // length is the spread's, so no fixed shape holds it. The literal
+      // builds the array it is, and the pattern reads it by index — absent
+      // positions answer undefined and extra ones drop, exactly as Node's
+      // destructuring of it does. The context reaches the literal through
+      // the pattern, or through an erased assertion over the value it is an
+      // arm of (`const [x, y] = (ok ? [...bytes] : [9, 10]) as Words`); every
+      // arm builds an array then, so the join has one type.
+      if (
+        (patternTupleContext(lowerer, expr) || assertedPatternSource(lowerer, expr)) &&
+        spreadsVariableLength(lowerer, positionalSourceOf(expr))
+      )
+        return lowerPatternSpreadArray(lowerer, expr);
+      if (spread) return lowerTupleSpreadLiteral(lowerer, expr, mapped, shape);
       if (expr.elements.nodes.length !== shape.fields.length) {
         // tsc padded an UNDER-LENGTH literal against an optional-element
         // tuple context (`options || []` with `options?: [string?,
@@ -1108,6 +1133,90 @@ export function lowerArrayLiteral(
     type,
     loc,
   };
+}
+
+/** The element types a spread source contributes to a positional literal a
+ * pattern reads by index. The classification is lowerArrayLiteral's spread
+ * rules, which build the array the spread drains into: a union of
+ * number-indexed containers drains as numbers, a typed array as its numbers,
+ * a string as its code points, and a fixed tuple as its positions. */
+export function noteSpreadElementTypes(
+  lowerer: Lowerer,
+  source: IrType,
+  note: (t: IrType) => void,
+): void {
+  if (indexedUnionArms(lowerer, source) !== null) {
+    note(F64);
+    return;
+  }
+  if (source.kind === "array") {
+    note(source.elem);
+    return;
+  }
+  if (source.kind === "bytes") {
+    note(F64);
+    return;
+  }
+  if (source.kind === "string") {
+    note(STRING);
+    return;
+  }
+  const shape = source.kind === "record" ? lowerer.shapes.get(source.shapeId) : undefined;
+  if (shape?.tuple) for (const field of shape.fields) note(field.type);
+}
+
+/** A positional literal whose VALUE is a destructuring pattern's source and
+ * spreads a variable-length iterable (`[...bytes]` into `const [x, y] = ...`):
+ * the literal builds the array it is — the pattern reads the positions it
+ * needs by index, absent positions answer undefined, and extra ones drop —
+ * never a fixed tuple shape, which the spread's runtime length cannot fill. */
+function lowerPatternSpreadArray(lowerer: Lowerer, expr: ts.ArrayLiteralExpression): IrExpr {
+  // The element type comes from the positions themselves, not from the
+  // pattern's contextual tuple (whose `any` positions map to the
+  // checked-dynamic tree): a dynamic element would turn a missing
+  // position into the checked read's TypeError instead of the
+  // undefined Node binds. A spread contributes the element type its drain
+  // builds (noteSpreadElementTypes); mixed positions keep a union, and an
+  // unreadable set stays dynamic.
+  const candidates: IrType[] = [];
+  const note = (t: IrType | null, arm = false): void => {
+    if (t === null) return;
+    if (t.kind === "union") {
+      for (const inner of lowerer.unions.get(t.unionId)?.arms ?? []) note(inner, true);
+      return;
+    }
+    // A position that is itself the unit value adds no element type;
+    // a unit ARM of the source's element type is a real value.
+    if (isUnitType(t) && !arm) return;
+    if (!candidates.some((c) => typeEquals(c, t))) candidates.push(t);
+  };
+  for (const el of expr.elements.nodes) {
+    if (ts.isOmittedExpression(el)) continue;
+    const mappedEl = lowerer.mapTypeOf(lowerer.typeOf(ts.isSpreadElement(el) ? el.expression : el));
+    if (mappedEl === null) continue;
+    if (!ts.isSpreadElement(el)) {
+      // An explicit `undefined` (or a void call's result) is a PRESENT element
+      // Node stores, not a hole the literal skips: the array admits it, so a
+      // defaulted pattern position reads the undefined and fires its default
+      // (`const [u, v = 5] = [...bytes, undefined] as [number, number?]`).
+      // A hole (OmittedExpression) stays absent and contributes nothing. null
+      // keeps its own spelling rather than becoming undefined.
+      if (mappedEl.kind === "undefinedT" || mappedEl.kind === "void") {
+        note(UNDEFINED_T, true);
+        continue;
+      }
+      note(mappedEl);
+      continue;
+    }
+    noteSpreadElementTypes(lowerer, mappedEl, (t) => note(t));
+  }
+  const elem: IrType =
+    candidates.length === 0
+      ? DYN
+      : candidates.length === 1
+        ? candidates[0]!
+        : { kind: "union", unionId: lowerer.unions.intern(candidates) };
+  return lowerArrayLiteral(lowerer, expr, arrayOf(elem) as IrType & { kind: "array" });
 }
 
 /** Build a fixed tuple from positional elements and fixed tuple spreads.

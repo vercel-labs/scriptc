@@ -13164,6 +13164,17 @@ static ScrDyn *scr_native_handle_iterator_next_call(ScrClosure *closure, ScrDyn 
   return scr_native_iterator_next_checked(4);
 }
 
+/* Whether an Array.from iterator draws from an array-like source (one
+ * without a Symbol.iterator method): the TypedArray.from mapper's pass
+ * structure turns on it — iterable sources finish collecting before the
+ * mapper first runs, while array-like indexed reads interleave with the
+ * mapper calls, so a mapper that writes the source changes what the later
+ * indices read. */
+bool scr_dyn_array_from_array_like(const ScrDyn *iterator) {
+  if (iterator->kind != SCR_DYN_HANDLE || iterator->v.handle.tag != SCR_DYNH_ITERATOR) return false;
+  return ((const ScrNativeIterator *)iterator->v.handle.ptr)->array_like;
+}
+
 bool scr_dyn_iterator_can_step(const ScrDyn *iterator, const ScrDyn *next) {
   if (iterator->kind != SCR_DYN_HANDLE || iterator->v.handle.tag != SCR_DYNH_ITERATOR) return false;
   unsigned kind = ((ScrNativeIterator *)iterator->v.handle.ptr)->kind;

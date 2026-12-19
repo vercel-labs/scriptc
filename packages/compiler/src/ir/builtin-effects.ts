@@ -1379,6 +1379,8 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.mathFoldMany",
   "dyn.destructureRest",
   "dyn.arrayFromIterator",
+  // reads the cached array-like flag of the iterator iterPack built
+  "dyn.arrayFromArrayLike",
   "dyn.iterator",
   "dyn.asyncIteratorOpen",
   "dyn.iteratorResult",

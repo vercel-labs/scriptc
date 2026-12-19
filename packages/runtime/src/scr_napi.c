@@ -34,10 +34,13 @@
 #include <string.h>
 
 #if defined(_WIN32)
+#include <process.h>
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 /* ── The Node-API ABI (js_native_api_types.h / node_api_types.h) ─────── */
@@ -135,7 +138,28 @@ typedef struct {
   void *data;
 } napi_property_descriptor;
 
-typedef struct napi_deferred__ *napi_deferred;
+typedef struct napi_async_work__ *napi_async_work;
+typedef struct napi_async_context__ *napi_async_context;
+typedef struct napi_callback_scope__ *napi_callback_scope;
+typedef struct napi_threadsafe_function__ *napi_threadsafe_function;
+struct uv_loop_s;
+
+typedef enum {
+  napi_tsfn_release = 0,
+  napi_tsfn_abort = 1,
+} napi_threadsafe_function_release_mode;
+
+typedef enum {
+  napi_tsfn_nonblocking = 0,
+  napi_tsfn_blocking = 1,
+} napi_threadsafe_function_call_mode;
+
+typedef void(SCR_NAPI_CDECL *napi_async_execute_callback)(napi_env env, void *data);
+typedef void(SCR_NAPI_CDECL *napi_async_complete_callback)(napi_env env, napi_status status,
+                                                           void *data);
+typedef void(SCR_NAPI_CDECL *napi_threadsafe_function_call_js)(napi_env env, napi_value js_callback,
+                                                               void *context, void *data);
+
 typedef struct napi_async_cleanup_hook_handle__ *napi_async_cleanup_hook_handle;
 typedef void(SCR_NAPI_CDECL *napi_cleanup_hook)(void *arg);
 typedef void(SCR_NAPI_CDECL *napi_async_cleanup_hook)(napi_async_cleanup_hook_handle handle,
@@ -183,6 +207,11 @@ typedef struct ScrNapiHandleScope {
   bool escaped;
 } ScrNapiHandleScope;
 
+typedef struct napi_callback_scope__ {
+  struct napi_env__ *env;
+  struct napi_callback_scope__ *prev;
+} ScrNapiCallbackScope;
+
 typedef struct ScrNapiCleanupHook {
   napi_cleanup_hook fun;
   void *arg;
@@ -215,6 +244,7 @@ typedef struct napi_env__ {
   char *module_filename;        /* file:// URL of module.filename, or "" */
   uint32_t module_api_version;
   ScrNapiHandleScope *scope_top;
+  ScrNapiCallbackScope *callback_scope_top;
   napi_extended_error_info last_error;
   void *instance_data;
   napi_finalize instance_data_finalize;
@@ -2646,6 +2676,983 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_run_script(napi_env env, napi_va
   return scr_napi_set_last_error(env, napi_generic_failure);
 }
 
+/* ── Async contexts, callback scopes, async work and TSFNs (PR 8) ─────── */
+
+typedef struct napi_async_context__ {
+  napi_env env;
+  ScrDyn *resource;
+  ScrDyn *resource_name;
+} ScrNapiAsyncContext;
+
+typedef struct ScrNapiTsfnItem {
+  void *data;
+  struct ScrNapiTsfnItem *next;
+} ScrNapiTsfnItem;
+
+struct napi_async_work__;
+struct napi_threadsafe_function__;
+
+typedef struct ScrNapiLoopState {
+#if defined(_WIN32)
+  CRITICAL_SECTION mu;
+  CONDITION_VARIABLE jobs_cv;
+#else
+  pthread_mutex_t mu;
+  pthread_cond_t jobs_cv;
+  int wake_fd[2];
+#endif
+  /* Job lifetime is separate from loop liveness. `jobs` counts the threads
+   * inside a queued job, and teardown waits for it to reach zero before the
+   * state is freed, so a detached job cannot lock or write what teardown
+   * released. */
+  size_t jobs;
+  bool stopped;
+  /* One reference for the thread that owns the state, plus one for every
+   * call using it right now (a threadsafe-function wake). The registry is
+   * searched under scr_napi_loops_mu, so a call that arrives after teardown
+   * began gets no reference and touches nothing. */
+  size_t refs;
+  bool retired;
+  struct ScrNapiLoopState *next_loop;
+  size_t active_work;
+  size_t reffed_tsfns;
+  size_t pending_tsfn_items;
+  /* Functions a producer left ready to finalize and the dispatcher has not
+   * freed yet. The dispatcher must not clear its wake while one is waiting:
+   * finalizing it is work it owes, and no producer will wake it again. */
+  size_t finalizable_tsfns;
+  struct napi_async_work__ *ready_work_head;
+  struct napi_async_work__ *ready_work_tail;
+  struct napi_threadsafe_function__ *tsfns;
+} ScrNapiLoopState;
+
+typedef struct napi_async_work__ {
+  napi_env env;
+  ScrNapiLoopState *loop;
+  napi_async_execute_callback execute;
+  napi_async_complete_callback complete;
+  void *data;
+  int state; /* 0 = idle, 1 = queued, 2 = running, 3 = done, 4 = cancelled */
+  struct napi_async_work__ *next_ready;
+} ScrNapiAsyncWork;
+
+typedef struct napi_threadsafe_function__ {
+  napi_env env;
+  ScrNapiLoopState *loop;
+  ScrDyn *js_func; /* retained on JS thread, NULL if omitted */
+  void *context;
+  void *finalize_data;
+  napi_finalize finalize_cb;
+  napi_threadsafe_function_call_js call_js_cb;
+  size_t max_queue_size;
+  size_t queue_len;
+  size_t thread_count;
+  /* Calls inside napi_call_threadsafe_function right now. The function is
+   * freed only when this is zero and every acquired producer has released. */
+  size_t in_flight;
+  /* Producers that a call answered with napi_closing: each one stops calling,
+   * so it counts as released for finalization even if it never calls
+   * napi_release_threadsafe_function. */
+
+  bool reffed;
+  bool closing;
+  /* Producers whose call after closing was answered with napi_closing: the
+   * contract says they stop using the function and never release their thread
+   * reference, so an aborted function is finished without waiting for them.
+   * An abort is what makes that safe: the abort is the addon's own final word
+   * on the function, and a producer that called release after it would be
+   * using a function it was told to abandon. */
+  size_t acknowledged;
+  bool aborted;
+  /* Counted in the loop's finalizable_tsfns: set once, under this lock. */
+  bool counted;
+  ScrNapiTsfnItem *q_head;
+  ScrNapiTsfnItem *q_tail;
+#if defined(_WIN32)
+  CRITICAL_SECTION mu;
+  CONDITION_VARIABLE cv;
+#else
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+#endif
+  struct napi_threadsafe_function__ *next;
+  struct napi_threadsafe_function__ *prev;
+} ScrNapiTsfn;
+
+static SCR_TL ScrNapiLoopState *scr_napi_loop;
+
+/* Every live loop state, so a call from another thread can take a reference
+ * without first dereferencing a pointer its owner may be freeing. */
+#if defined(_WIN32)
+static SRWLOCK scr_napi_loops_mu = SRWLOCK_INIT;
+#else
+static pthread_mutex_t scr_napi_loops_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+static ScrNapiLoopState *scr_napi_loops_head = NULL;
+
+static void scr_napi_loop_lock(ScrNapiLoopState *st) {
+#if defined(_WIN32)
+  EnterCriticalSection(&st->mu);
+#else
+  (void)pthread_mutex_lock(&st->mu);
+#endif
+}
+
+static void scr_napi_loop_unlock(ScrNapiLoopState *st) {
+#if defined(_WIN32)
+  LeaveCriticalSection(&st->mu);
+#else
+  (void)pthread_mutex_unlock(&st->mu);
+#endif
+}
+
+static void scr_napi_loops_lock(void) {
+#if defined(_WIN32)
+  AcquireSRWLockExclusive(&scr_napi_loops_mu);
+#else
+  (void)pthread_mutex_lock(&scr_napi_loops_mu);
+#endif
+}
+
+static void scr_napi_loops_unlock(void) {
+#if defined(_WIN32)
+  ReleaseSRWLockExclusive(&scr_napi_loops_mu);
+#else
+  (void)pthread_mutex_unlock(&scr_napi_loops_mu);
+#endif
+}
+
+/** Takes a reference on `st` for a call that is about to use it. False when
+ * teardown already retired the state: the call then touches nothing. */
+static bool scr_napi_loop_retain(ScrNapiLoopState *st) {
+  if (st == NULL) return false;
+  scr_napi_loops_lock();
+  bool live = false;
+  for (ScrNapiLoopState *it = scr_napi_loops_head; it != NULL; it = it->next_loop) {
+    if (it != st) continue;
+    if (!st->retired) {
+      st->refs++;
+      live = true;
+    }
+    break;
+  }
+  scr_napi_loops_unlock();
+  return live;
+}
+
+/** Drops one reference. The owner's final reference frees the state; one that
+ * arrives later frees it instead, so the object outlives every call. */
+static void scr_napi_loop_unref(ScrNapiLoopState *st) {
+  if (st == NULL) return;
+  bool last = false;
+  scr_napi_loops_lock();
+  if (st->refs > 0 && --st->refs == 0) {
+    ScrNapiLoopState **link = &scr_napi_loops_head;
+    while (*link != NULL && *link != st) link = &(*link)->next_loop;
+    if (*link == st) *link = st->next_loop;
+    last = true;
+  }
+  scr_napi_loops_unlock();
+  if (!last) return;
+#if defined(_WIN32)
+  DeleteCriticalSection(&st->mu);
+#else
+  (void)pthread_cond_destroy(&st->jobs_cv);
+  if (st->wake_fd[0] >= 0) close(st->wake_fd[0]);
+  if (st->wake_fd[1] >= 0) close(st->wake_fd[1]);
+  (void)pthread_mutex_destroy(&st->mu);
+#endif
+  free(st);
+}
+
+static void scr_napi_loop_wake(ScrNapiLoopState *st) {
+#if !defined(_WIN32)
+  if (st->wake_fd[1] >= 0) {
+    char b = 1;
+    (void)write(st->wake_fd[1], &b, 1);
+  }
+#else
+  (void)st;
+#endif
+}
+
+static void scr_napi_loop_drain_wake(ScrNapiLoopState *st) {
+#if !defined(_WIN32)
+  if (st->wake_fd[0] >= 0) {
+    char buf[64];
+    while (read(st->wake_fd[0], buf, sizeof buf) > 0) {}
+  }
+#else
+  (void)st;
+#endif
+}
+
+static bool scr_napi_loop_pending(void) {
+  ScrNapiLoopState *st = scr_napi_loop;
+  if (st == NULL) return false;
+  scr_napi_loop_lock(st);
+  bool alive = st->active_work > 0 || st->reffed_tsfns > 0 || st->ready_work_head != NULL ||
+               st->pending_tsfn_items > 0;
+  scr_napi_loop_unlock(st);
+  return alive;
+}
+
+static int scr_napi_loop_pollfd(void) {
+  ScrNapiLoopState *st = scr_napi_loop;
+#if !defined(_WIN32)
+  if (st != NULL) return st->wake_fd[0];
+#else
+  (void)st;
+#endif
+  return -1;
+}
+
+/** Whether the dispatcher has to free this function now. The caller holds the
+ * function's lock. Declared here because the dispatcher above asks it. */
+static bool scr_napi_tsfn_finished_locked(const ScrNapiTsfn *func);
+
+static void scr_napi_tsfn_unlink(ScrNapiLoopState *st, ScrNapiTsfn *t) {
+  if (t->prev) t->prev->next = t->next;
+  else if (st->tsfns == t) st->tsfns = t->next;
+  if (t->next) t->next->prev = t->prev;
+  t->prev = t->next = NULL;
+}
+
+/** Hands every queued item that will never be delivered to the addon's
+ * call_js_cb with a NULL env, Node's shutdown contract: that is how an addon
+ * frees the per-call data. The items are detached first, so a callback that
+ * makes progress on other state cannot race the queue. */
+static void scr_napi_tsfn_finish_items(ScrNapiTsfn *t) {
+  ScrNapiTsfnItem *it = t->q_head;
+  t->q_head = NULL;
+  t->q_tail = NULL;
+  t->queue_len = 0;
+  while (it != NULL) {
+    ScrNapiTsfnItem *next = it->next;
+    void *data = it->data;
+    napi_threadsafe_function_call_js call_js = t->call_js_cb;
+    free(it);
+    if (call_js != NULL) call_js(NULL, NULL, t->context, data);
+    it = next;
+  }
+}
+
+static void scr_napi_tsfn_destroy_js(ScrNapiLoopState *st, ScrNapiTsfn *t) {
+  scr_napi_loop_lock(st);
+  scr_napi_tsfn_unlink(st, t);
+  if (t->reffed && st->reffed_tsfns > 0) st->reffed_tsfns--;
+  if (t->counted && st->finalizable_tsfns > 0) st->finalizable_tsfns--;
+  scr_napi_loop_unlock(st);
+  scr_napi_tsfn_finish_items(t);
+  if (t->finalize_cb != NULL) {
+    napi_handle_scope scope = NULL;
+    bool opened = t->env != NULL && napi_open_handle_scope(t->env, &scope) == napi_ok;
+    t->finalize_cb(t->env, t->finalize_data, t->context);
+    if (opened) napi_close_handle_scope(t->env, scope);
+  }
+  if (t->js_func != NULL) scr_dyn_release(t->js_func);
+  /* A final release on another thread publishes its wake before it unlocks,
+   * so taking the lock once proves every such call has finished with the
+   * function. Nothing of the addon's touches it after that. */
+#if defined(_WIN32)
+  EnterCriticalSection(&t->mu);
+  LeaveCriticalSection(&t->mu);
+  DeleteCriticalSection(&t->mu);
+#else
+  (void)pthread_mutex_lock(&t->mu);
+  (void)pthread_mutex_unlock(&t->mu);
+  (void)pthread_cond_destroy(&t->cv);
+  (void)pthread_mutex_destroy(&t->mu);
+#endif
+  free(t);
+}
+
+/* Delivers one queued notification. The wake pipe is drained only when there
+ * is nothing left to deliver: one byte stands for everything a producer
+ * queued, so clearing it before the batch is empty would leave the rest
+ * waiting for a wakeup nothing sends — a producer that would write again is
+ * blocked on the full queue. While items remain the byte stays, the next poll
+ * is readable, and the loop comes straight back here. */
+static bool scr_napi_loop_dispatch(void) {
+  ScrNapiLoopState *st = scr_napi_loop;
+  if (st == NULL) return false;
+  /* 1. Deliver one completed async work item. */
+  scr_napi_loop_lock(st);
+  ScrNapiAsyncWork *work = st->ready_work_head;
+  if (work != NULL) {
+    st->ready_work_head = work->next_ready;
+    if (st->ready_work_head == NULL) st->ready_work_tail = NULL;
+    work->next_ready = NULL;
+    if (st->active_work > 0) st->active_work--;
+    int wstate = work->state;
+    work->state = 0;
+    scr_napi_loop_unlock(st);
+    napi_status wst = wstate == 4 ? napi_cancelled : napi_ok;
+    napi_env wenv = work->env;
+    napi_async_complete_callback wcomp = work->complete;
+    void *wdata = work->data;
+    if (wcomp != NULL) {
+      napi_handle_scope scope = NULL;
+      bool opened = wenv != NULL && napi_open_handle_scope(wenv, &scope) == napi_ok;
+      wcomp(wenv, wst, wdata);
+      if (opened) napi_close_handle_scope(wenv, scope);
+      (void)scr_loop_drain_checkpoint();
+    }
+    return true;
+  }
+  /* 2. Deliver one queued threadsafe-function item or finalize a closed TSFN. */
+  ScrNapiTsfn *t = st->tsfns;
+  while (t != NULL) {
+    ScrNapiTsfn *next = t->next;
+    scr_napi_loop_unlock(st);
+#if defined(_WIN32)
+    EnterCriticalSection(&t->mu);
+#else
+    (void)pthread_mutex_lock(&t->mu);
+#endif
+    if (!t->aborted && t->q_head != NULL) {
+      ScrNapiTsfnItem *it = t->q_head;
+      t->q_head = it->next;
+      if (t->q_head == NULL) t->q_tail = NULL;
+      t->queue_len--;
+      void *item_data = it->data;
+      free(it);
+#if defined(_WIN32)
+      WakeConditionVariable(&t->cv);
+      LeaveCriticalSection(&t->mu);
+#else
+      (void)pthread_cond_signal(&t->cv);
+      (void)pthread_mutex_unlock(&t->mu);
+#endif
+      scr_napi_loop_lock(st);
+      if (st->pending_tsfn_items > 0) st->pending_tsfn_items--;
+      scr_napi_loop_unlock(st);
+      napi_env tenv = t->env;
+      napi_handle_scope scope = NULL;
+      bool opened = tenv != NULL && napi_open_handle_scope(tenv, &scope) == napi_ok;
+      napi_value fn_val =
+          t->js_func != NULL ? scr_napi_take(tenv, scr_dyn_retain(t->js_func)) : NULL;
+      if (t->call_js_cb != NULL) {
+        t->call_js_cb(tenv, fn_val, t->context, item_data);
+      } else if (fn_val != NULL) {
+        napi_value global = NULL;
+        if (napi_get_global(tenv, &global) == napi_ok) {
+          (void)napi_call_function(tenv, global, fn_val, 0, NULL, NULL);
+        }
+      }
+      if (opened) napi_close_handle_scope(tenv, scope);
+      (void)scr_loop_drain_checkpoint();
+      return true;
+    }
+    /* An aborted function delivers nothing more to JS, but every item it
+     * still holds goes to call_js_cb with a NULL env, which is how the addon
+     * frees the per-call data. The abort drains the queue here, so the closed
+     * test below must read the queue after it: a function that was closed and
+     * aborted with items still queued is finished once they are dropped, and
+     * nothing would schedule another wakeup to notice it later. */
+    ScrNapiTsfnItem *dropped = NULL;
+    if (t->aborted) {
+      dropped = t->q_head;
+      t->q_head = NULL;
+      t->q_tail = NULL;
+      t->queue_len = 0;
+    }
+    bool done = scr_napi_tsfn_finished_locked(t);
+    size_t dropped_count = 0;
+    for (ScrNapiTsfnItem *it = dropped; it != NULL; it = it->next) dropped_count++;
+    napi_threadsafe_function_call_js dropped_cb = t->call_js_cb;
+    void *dropped_context = t->context;
+#if defined(_WIN32)
+    LeaveCriticalSection(&t->mu);
+#else
+    (void)pthread_mutex_unlock(&t->mu);
+#endif
+    if (dropped_count > 0) {
+      scr_napi_loop_lock(st);
+      st->pending_tsfn_items =
+          st->pending_tsfn_items > dropped_count ? st->pending_tsfn_items - dropped_count : 0;
+      scr_napi_loop_unlock(st);
+      /* Each undelivered item reaches the addon with a NULL env, so it can
+       * free the per-call data. */
+      while (dropped != NULL) {
+        ScrNapiTsfnItem *it = dropped;
+        dropped = it->next;
+        void *data = it->data;
+        free(it);
+        if (dropped_cb != NULL) dropped_cb(NULL, NULL, dropped_context, data);
+      }
+    }
+    if (done) {
+      scr_napi_tsfn_destroy_js(st, t);
+      return true;
+    }
+    scr_napi_loop_lock(st);
+    t = next;
+  }
+  /* Clear the wake only while holding the loop lock, and only when nothing is
+   * left for this dispatcher: ready work, queued items, or a function a
+   * producer left ready to finalize. Producers raise those under this same
+   * lock before writing their wake byte, so a post that lands before this
+   * check is seen here and one that lands after leaves its byte in the pipe.
+   * Draining outside the lock lost the byte of a producer that posted between
+   * the scan and the drain. The loop lock is held here, either from the scan's
+   * last iteration or from the ready-work check at the top. */
+  bool more = st->ready_work_head != NULL || st->pending_tsfn_items > 0 ||
+              st->finalizable_tsfns > 0;
+  if (!more) scr_napi_loop_drain_wake(st);
+  scr_napi_loop_unlock(st);
+  return false;
+}
+
+/** Closes every threadsafe function of the loop, so a producer blocked on a
+ * full queue wakes with napi_closing instead of waiting for a dispatcher that
+ * is no longer running. Without this the job wait below never ends: the
+ * blocked producer is one of the jobs it waits for. The list is read once
+ * because only this thread destroys functions during a stop. */
+static void scr_napi_loop_close_tsfns(ScrNapiLoopState *st) {
+  scr_napi_loop_lock(st);
+  ScrNapiTsfn *list = st->tsfns;
+  scr_napi_loop_unlock(st);
+  for (ScrNapiTsfn *t = list; t != NULL; t = t->next) {
+#if defined(_WIN32)
+    EnterCriticalSection(&t->mu);
+#else
+    (void)pthread_mutex_lock(&t->mu);
+#endif
+    t->closing = true;
+    t->aborted = true;
+#if defined(_WIN32)
+    WakeAllConditionVariable(&t->cv);
+    LeaveCriticalSection(&t->mu);
+#else
+    (void)pthread_cond_broadcast(&t->cv);
+    (void)pthread_mutex_unlock(&t->mu);
+#endif
+  }
+}
+
+static void scr_napi_loop_stop_state(ScrNapiLoopState *st) {
+  if (st == NULL) return;
+  scr_napi_loop_lock(st);
+  st->stopped = true;
+  scr_napi_loop_unlock(st);
+  scr_napi_loop_close_tsfns(st);
+  scr_napi_loop_lock(st);
+  /* No new job starts after this point, and the jobs already running finish
+   * before the state goes away: their threads lock it and publish a
+   * completion. */
+  while (st->jobs > 0) {
+#if defined(_WIN32)
+    SleepConditionVariableCS(&st->jobs_cv, &st->mu, INFINITE);
+#else
+    (void)pthread_cond_wait(&st->jobs_cv, &st->mu);
+#endif
+  }
+  scr_napi_loop_unlock(st);
+}
+
+/** Frees the threadsafe functions a stopped loop still holds so the RC audit
+ * sees zero leaks. This runs after the exit listeners and the environments'
+ * cleanup hooks: an addon releases its function from one of those hooks, and
+ * a function freed at loop stop would already be gone when it does. */
+static void scr_napi_loop_free_tsfns(ScrNapiLoopState *st) {
+  for (;;) {
+    scr_napi_loop_lock(st);
+    ScrNapiTsfn *t = st->tsfns;
+    scr_napi_loop_unlock(st);
+    if (t == NULL) break;
+    scr_napi_tsfn_destroy_js(st, t);
+  }
+}
+
+static void scr_napi_loop_stop(void) { scr_napi_loop_stop_state(scr_napi_loop); }
+
+static ScrNapiLoopState *scr_napi_loop_ensure(void) {
+  if (scr_napi_loop != NULL) return scr_napi_loop;
+  ScrNapiLoopState *st = (ScrNapiLoopState *)calloc(1, sizeof *st);
+  if (st == NULL) return NULL;
+#if defined(_WIN32)
+  InitializeCriticalSection(&st->mu);
+  InitializeConditionVariable(&st->jobs_cv);
+#else
+  (void)pthread_mutex_init(&st->mu, NULL);
+  (void)pthread_cond_init(&st->jobs_cv, NULL);
+  st->wake_fd[0] = st->wake_fd[1] = -1;
+  if (pipe(st->wake_fd) == 0) {
+    (void)fcntl(st->wake_fd[0], F_SETFL, O_NONBLOCK);
+    (void)fcntl(st->wake_fd[1], F_SETFL, O_NONBLOCK);
+    (void)fcntl(st->wake_fd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(st->wake_fd[1], F_SETFD, FD_CLOEXEC);
+  }
+#endif
+  st->refs = 1;
+  scr_napi_loops_lock();
+  st->next_loop = scr_napi_loops_head;
+  scr_napi_loops_head = st;
+  scr_napi_loops_unlock();
+  scr_napi_loop = st;
+  scr_loop_set_napi(scr_napi_loop_pending, scr_napi_loop_dispatch, scr_napi_loop_pollfd,
+                    scr_napi_loop_stop);
+  return st;
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_async_init(napi_env env, napi_value async_resource,
+                                                           napi_value async_resource_name,
+                                                           napi_async_context *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (async_resource_name == NULL || result == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiAsyncContext *ctx = (ScrNapiAsyncContext *)calloc(1, sizeof *ctx);
+  if (ctx == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ctx->env = env;
+  ctx->resource =
+      async_resource != NULL ? scr_dyn_retain((ScrDyn *)async_resource) : scr_dyn_new_obj();
+  ctx->resource_name = scr_dyn_retain((ScrDyn *)async_resource_name);
+  *result = ctx;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_async_destroy(napi_env env,
+                                                              napi_async_context async_context) {
+  if (env == NULL) return napi_invalid_arg;
+  if (async_context == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiAsyncContext *ctx = (ScrNapiAsyncContext *)async_context;
+  scr_dyn_release(ctx->resource);
+  scr_dyn_release(ctx->resource_name);
+  free(ctx);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_open_callback_scope(napi_env env,
+                                                                    napi_value resource_object,
+                                                                    napi_async_context context,
+                                                                    napi_callback_scope *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (resource_object == NULL || context == NULL || result == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiCallbackScope *scope = (ScrNapiCallbackScope *)calloc(1, sizeof *scope);
+  if (scope == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  scope->env = env;
+  scope->prev = env->callback_scope_top;
+  env->callback_scope_top = scope;
+  *result = scope;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_close_callback_scope(napi_env env,
+                                                                     napi_callback_scope scope) {
+  if (env == NULL) return napi_invalid_arg;
+  if (scope == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (env->callback_scope_top != scope)
+    return scr_napi_set_last_error(env, napi_callback_scope_mismatch);
+  env->callback_scope_top = scope->prev;
+  free(scope);
+  if (env->callback_scope_top == NULL && !scr_exc_pending()) (void)scr_loop_drain_checkpoint();
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_make_callback(
+    napi_env env, napi_async_context async_context, napi_value recv, napi_value func, size_t argc,
+    const napi_value *argv, napi_value *result) {
+  (void)async_context;
+  if (env == NULL) return napi_invalid_arg;
+  napi_status st = napi_call_function(env, recv, func, argc, argv, result);
+  if (st == napi_ok && env->callback_scope_top == NULL && !scr_exc_pending()) {
+    (void)scr_loop_drain_checkpoint();
+  }
+  return st;
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_async_work(
+    napi_env env, napi_value async_resource, napi_value async_resource_name,
+    napi_async_execute_callback execute, napi_async_complete_callback complete, void *data,
+    napi_async_work *result) {
+  (void)async_resource;
+  if (env == NULL) return napi_invalid_arg;
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (async_resource_name == NULL || execute == NULL || result == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiLoopState *st = scr_napi_loop_ensure();
+  if (st == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ScrNapiAsyncWork *work = (ScrNapiAsyncWork *)calloc(1, sizeof *work);
+  if (work == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  work->env = env;
+  work->loop = st;
+  work->execute = execute;
+  work->complete = complete;
+  work->data = data;
+  *result = work;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_delete_async_work(napi_env env,
+                                                                  napi_async_work work) {
+  if (env == NULL) return napi_invalid_arg;
+  if (work == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  free(work);
+  return scr_napi_clear_last_error(env);
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall scr_napi_async_work_thread(void *arg) {
+#else
+static void *scr_napi_async_work_thread(void *arg) {
+#endif
+  ScrNapiAsyncWork *work = (ScrNapiAsyncWork *)arg;
+  ScrNapiLoopState *st = work->loop;
+  scr_napi_loop_lock(st);
+  bool run = work->state == 1;
+  if (run) work->state = 2;
+  scr_napi_loop_unlock(st);
+  if (run && work->execute != NULL) work->execute(work->env, work->data);
+  scr_napi_loop_lock(st);
+  if (work->state == 2) work->state = 3;
+  /* A stopped loop has already handed its ready queue to nobody: the
+   * completion is dropped rather than published into a state the owner is
+   * about to release. */
+  if (!st->stopped) {
+    work->next_ready = NULL;
+    if (st->ready_work_tail != NULL) st->ready_work_tail->next_ready = work;
+    else st->ready_work_head = work;
+    st->ready_work_tail = work;
+    scr_napi_loop_wake(st);
+  }
+  if (st->jobs > 0) st->jobs--;
+  if (st->jobs == 0) {
+#if defined(_WIN32)
+    WakeAllConditionVariable(&st->jobs_cv);
+#else
+    (void)pthread_cond_broadcast(&st->jobs_cv);
+#endif
+  }
+  scr_napi_loop_unlock(st);
+#if defined(_WIN32)
+  return 0;
+#else
+  return NULL;
+#endif
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_queue_async_work(napi_env env,
+                                                                 napi_async_work work) {
+  if (env == NULL) return napi_invalid_arg;
+  if (work == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiLoopState *st = work->loop;
+  scr_napi_loop_lock(st);
+  if (st->stopped) {
+    scr_napi_loop_unlock(st);
+    return scr_napi_set_last_error(env, napi_closing);
+  }
+  work->state = 1;
+  st->active_work++;
+  st->jobs++;
+  scr_napi_loop_unlock(st);
+#if defined(_WIN32)
+  uintptr_t h = _beginthreadex(NULL, 0, scr_napi_async_work_thread, work, 0, NULL);
+  if (h == 0) {
+    scr_napi_loop_lock(st);
+    work->state = 0;
+    if (st->active_work > 0) st->active_work--;
+    if (st->jobs > 0) st->jobs--;
+    if (st->jobs == 0) WakeAllConditionVariable(&st->jobs_cv);
+    scr_napi_loop_unlock(st);
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  CloseHandle((HANDLE)h);
+#else
+  pthread_t tid;
+  pthread_attr_t attr;
+  (void)pthread_attr_init(&attr);
+  (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  int rc = pthread_create(&tid, &attr, scr_napi_async_work_thread, work);
+  (void)pthread_attr_destroy(&attr);
+  if (rc != 0) {
+    scr_napi_loop_lock(st);
+    work->state = 0;
+    if (st->active_work > 0) st->active_work--;
+    if (st->jobs > 0) st->jobs--;
+    if (st->jobs == 0) (void)pthread_cond_broadcast(&st->jobs_cv);
+    scr_napi_loop_unlock(st);
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+#endif
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_cancel_async_work(napi_env env,
+                                                                  napi_async_work work) {
+  if (env == NULL) return napi_invalid_arg;
+  if (work == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiLoopState *st = work->loop;
+  scr_napi_loop_lock(st);
+  bool cancelled = false;
+  if (work->state == 1) {
+    work->state = 4;
+    cancelled = true;
+  }
+  scr_napi_loop_unlock(st);
+  if (!cancelled) return scr_napi_set_last_error(env, napi_generic_failure);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_threadsafe_function(
+    napi_env env, napi_value func, napi_value async_resource, napi_value async_resource_name,
+    size_t max_queue_size, size_t initial_thread_count, void *thread_finalize_data,
+    napi_finalize thread_finalize_cb, void *context, napi_threadsafe_function_call_js call_js_cb,
+    napi_threadsafe_function *result) {
+  (void)async_resource;
+  if (env == NULL) return napi_invalid_arg;
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (async_resource_name == NULL || initial_thread_count == 0 || result == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (func == NULL && call_js_cb == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (func != NULL && ((const ScrDyn *)func)->kind != SCR_DYN_FUNC)
+    return scr_napi_set_last_error(env, napi_function_expected);
+  ScrNapiLoopState *st = scr_napi_loop_ensure();
+  if (st == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ScrNapiTsfn *t = (ScrNapiTsfn *)calloc(1, sizeof *t);
+  if (t == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  t->env = env;
+  t->loop = st;
+  t->js_func = func != NULL ? scr_dyn_retain((ScrDyn *)func) : NULL;
+  t->context = context;
+  t->finalize_data = thread_finalize_data;
+  t->finalize_cb = thread_finalize_cb;
+  t->call_js_cb = call_js_cb;
+  t->max_queue_size = max_queue_size;
+  t->thread_count = initial_thread_count;
+  t->reffed = true;
+#if defined(_WIN32)
+  InitializeCriticalSection(&t->mu);
+  InitializeConditionVariable(&t->cv);
+#else
+  (void)pthread_mutex_init(&t->mu, NULL);
+  (void)pthread_cond_init(&t->cv, NULL);
+#endif
+  scr_napi_loop_lock(st);
+  t->next = st->tsfns;
+  if (st->tsfns != NULL) st->tsfns->prev = t;
+  st->tsfns = t;
+  st->reffed_tsfns++;
+  scr_napi_loop_unlock(st);
+  *result = t;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL
+napi_get_threadsafe_function_context(napi_threadsafe_function func, void **result) {
+  if (func == NULL || result == NULL) return napi_invalid_arg;
+  *result = func->context;
+  return napi_ok;
+}
+
+/* Drops one in-flight call and answers whether the loop must look at the
+ * function now: nothing holds it any more, so the dispatcher may free it.
+ * The caller holds the function's lock and takes the loop reference before
+ * it unlocks. */
+/** Whether the dispatcher has to free this function now. The caller holds the
+ * function's lock. */
+static bool scr_napi_tsfn_finished_locked(const ScrNapiTsfn *func) {
+  return func->closing && func->queue_len == 0 && func->in_flight == 0 &&
+         ((func->aborted && func->thread_count <= func->acknowledged) || func->thread_count == 0);
+}
+
+static bool scr_napi_tsfn_call_done(ScrNapiTsfn *func) {
+  if (func->in_flight > 0) func->in_flight--;
+  return func->closing && func->in_flight == 0 &&
+         ((func->aborted && func->thread_count <= func->acknowledged) || func->thread_count == 0);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
+    napi_threadsafe_function func, void *data, napi_threadsafe_function_call_mode is_blocking) {
+  if (func == NULL) return napi_invalid_arg;
+#if defined(_WIN32)
+  EnterCriticalSection(&func->mu);
+#else
+  (void)pthread_mutex_lock(&func->mu);
+#endif
+  func->in_flight++;
+  napi_status status = napi_ok;
+  while (!func->closing && !func->aborted && func->max_queue_size > 0 &&
+         func->queue_len >= func->max_queue_size) {
+    if (is_blocking == napi_tsfn_nonblocking) {
+      status = napi_queue_full;
+      break;
+    }
+#if defined(_WIN32)
+    SleepConditionVariableCS(&func->cv, &func->mu, INFINITE);
+#else
+    (void)pthread_cond_wait(&func->cv, &func->mu);
+#endif
+  }
+  bool refused = false;
+  if (status == napi_ok && (func->closing || func->aborted)) {
+    status = napi_closing;
+    refused = true;
+  }
+  if (refused) func->acknowledged++;
+  ScrNapiTsfnItem *it = NULL;
+  if (status == napi_ok) {
+    it = (ScrNapiTsfnItem *)malloc(sizeof *it);
+    if (it == NULL) status = napi_generic_failure;
+  }
+  bool queued = false;
+  if (it != NULL) {
+    it->data = data;
+    it->next = NULL;
+    if (func->q_tail != NULL) func->q_tail->next = it;
+    else func->q_head = it;
+    func->q_tail = it;
+    func->queue_len++;
+    queued = true;
+  }
+  /* Both the wake and the loop reference happen while the function is still
+   * locked: the dispatcher frees it the moment it sees nothing holding it.
+   * The pending count is raised before the unlock too, so a dispatcher that
+   * consumes the item first can never leave the count permanently positive
+   * (the loop would then never reach idle). */
+  bool finished = scr_napi_tsfn_call_done(func);
+  bool count_finished = finished && !func->counted;
+  if (count_finished) func->counted = true;
+  ScrNapiLoopState *st =
+      (queued || finished) && scr_napi_loop_retain(func->loop) ? func->loop : NULL;
+  if (st != NULL) {
+    scr_napi_loop_lock(st);
+    if (queued) st->pending_tsfn_items++;
+    if (count_finished) st->finalizable_tsfns++;
+    scr_napi_loop_wake(st);
+    scr_napi_loop_unlock(st);
+  }
+#if defined(_WIN32)
+  LeaveCriticalSection(&func->mu);
+#else
+  (void)pthread_mutex_unlock(&func->mu);
+#endif
+  if (st != NULL) scr_napi_loop_unref(st);
+  return status;
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL
+napi_acquire_threadsafe_function(napi_threadsafe_function func) {
+  if (func == NULL) return napi_invalid_arg;
+#if defined(_WIN32)
+  EnterCriticalSection(&func->mu);
+#else
+  (void)pthread_mutex_lock(&func->mu);
+#endif
+  napi_status st = napi_ok;
+  if (func->closing || func->aborted || func->thread_count == 0) {
+    st = napi_closing;
+  } else {
+    func->thread_count++;
+  }
+#if defined(_WIN32)
+  LeaveCriticalSection(&func->mu);
+#else
+  (void)pthread_mutex_unlock(&func->mu);
+#endif
+  return st;
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_release_threadsafe_function(
+    napi_threadsafe_function func, napi_threadsafe_function_release_mode mode) {
+  if (func == NULL) return napi_invalid_arg;
+#if defined(_WIN32)
+  EnterCriticalSection(&func->mu);
+#else
+  (void)pthread_mutex_lock(&func->mu);
+#endif
+  if (func->thread_count == 0) {
+#if defined(_WIN32)
+    LeaveCriticalSection(&func->mu);
+#else
+    (void)pthread_mutex_unlock(&func->mu);
+#endif
+    return napi_closing;
+  }
+  func->thread_count--;
+  if (mode == napi_tsfn_abort) {
+    func->aborted = true;
+    func->closing = true;
+  }
+  /* A function an abort closed stays allocated until every producer that
+   * acquired it releases: only then does the dispatcher free it. */
+  if (func->thread_count == 0) func->closing = true;
+  /* Publish it as the dispatcher's work while the function is still locked,
+   * before the wake that tells the dispatcher to look: a dispatcher that sees
+   * this wake byte sees the count, so it cannot clear the wake and leave the
+   * finalize for an unrelated event. */
+  bool finished = scr_napi_tsfn_finished_locked(func);
+  bool count_finished = finished && !func->counted;
+  if (count_finished) func->counted = true;
+  bool wake = func->closing;
+  ScrNapiLoopState *st = NULL;
+  /* Taken while the function is still locked: the dispatcher frees it the
+   * moment it sees the function closing. */
+  if (wake && scr_napi_loop_retain(func->loop)) st = func->loop;
+  if (st != NULL && count_finished) {
+    scr_napi_loop_lock(st);
+    st->finalizable_tsfns++;
+    scr_napi_loop_unlock(st);
+  }
+#if defined(_WIN32)
+  if (wake) WakeAllConditionVariable(&func->cv);
+  LeaveCriticalSection(&func->mu);
+#else
+  if (wake) (void)pthread_cond_broadcast(&func->cv);
+  (void)pthread_mutex_unlock(&func->mu);
+#endif
+  /* Nothing reads `func` after the unlock: the JS dispatcher may free it as
+   * soon as it sees the function closing, and the wake belongs to the loop
+   * state, which the reference above keeps alive until the wake is done. */
+  if (st != NULL) {
+    scr_napi_loop_lock(st);
+    scr_napi_loop_wake(st);
+    scr_napi_loop_unlock(st);
+    scr_napi_loop_unref(st);
+  }
+  return napi_ok;
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL
+napi_ref_threadsafe_function(napi_env env, napi_threadsafe_function func) {
+  if (env == NULL) return napi_invalid_arg;
+  if (func == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiLoopState *st = func->loop;
+  scr_napi_loop_lock(st);
+  if (!func->reffed) {
+    func->reffed = true;
+    st->reffed_tsfns++;
+  }
+  scr_napi_loop_unlock(st);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL
+napi_unref_threadsafe_function(napi_env env, napi_threadsafe_function func) {
+  if (env == NULL) return napi_invalid_arg;
+  if (func == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiLoopState *st = func->loop;
+  scr_napi_loop_lock(st);
+  if (func->reffed) {
+    func->reffed = false;
+    if (st->reffed_tsfns > 0) st->reffed_tsfns--;
+  }
+  scr_napi_loop_unlock(st);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_uv_event_loop(napi_env env,
+                                                                  struct uv_loop_s **loop) {
+  if (env == NULL) return napi_invalid_arg;
+  if (loop == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  /* scriptc uses its own event loop rather than libuv. */
+  *loop = NULL;
+  return scr_napi_set_last_error(env, napi_generic_failure);
+}
+
 /* ── Classes, constructors, prototypes, promises and env lifecycle (PR 7) ── */
 
 typedef struct napi_deferred__ {
@@ -3583,6 +4590,26 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
  * RC audit runs: an addon that left a scope open shows up in the audit, and
  * one that closed everything leaves nothing behind. */
 static void scr_napi_teardown(void) {
+  /* The loop's reference stays here until the environments below ran their
+   * cleanup hooks: an addon releases a threadsafe function from one of them,
+   * and that function is freed only after every hook had its chance. */
+  ScrNapiLoopState *stopped_loop = NULL;
+  if (scr_napi_loop != NULL) {
+    ScrNapiLoopState *st = scr_napi_loop;
+    scr_napi_loop = NULL;
+    /* Retire before stopping: a call arriving from another thread now gets
+     * no reference and touches nothing. stop() waits for the jobs that are
+     * already running, so when it returns no thread holds a job pointer into
+     * the state. */
+    scr_napi_loops_lock();
+    st->retired = true;
+    scr_napi_loops_unlock();
+    scr_napi_loop_stop_state(st);
+    scr_loop_set_napi(NULL, NULL, NULL, NULL);
+    stopped_loop = st;
+  }
+  /* Release the promises behind unresolved deferreds before the environments
+   * go: a wrap finalizer their last reference queues is drained below. */
   while (scr_napi_deferreds != NULL) {
     ScrNapiDeferred *d = scr_napi_deferreds;
     scr_napi_unlink_deferred(d);
@@ -3596,9 +4623,17 @@ static void scr_napi_teardown(void) {
     free(scope);
   }
   scr_napi_scope_pool_len = 0;
-  ScrNapiEnv *env = scr_napi_envs;
-  while (env != NULL) {
-    ScrNapiEnv *next = env->next;
+  /* The environments stay allocated until the threadsafe functions below are
+   * freed, because their finalize callbacks run with their env. Only the
+   * records survive: every scope, hook and payload is released in this loop. */
+  /* Hooks first: an addon releases its threadsafe functions from its cleanup
+   * hooks, so every hook runs while those functions are still allocated. */
+  for (ScrNapiEnv *env = scr_napi_envs; env != NULL; env = env->next) {
+    while (env->callback_scope_top != NULL) {
+      ScrNapiCallbackScope *cs = env->callback_scope_top;
+      env->callback_scope_top = cs->prev;
+      free(cs);
+    }
     /* The head is read under the lock: an async cleanup's completion runs on
      * the addon's own thread, unlinks its handle and may free it, so a head
      * read outside the lock can name a node that thread freed. */
@@ -3657,6 +4692,17 @@ static void scr_napi_teardown(void) {
     SCR_NAPI_ASYNC_HOOK_LOCK();
     while (env->async_hooks_pending > 0) SCR_NAPI_ASYNC_HOOK_WAIT();
     SCR_NAPI_ASYNC_HOOK_UNLOCK();
+  }
+  /* Then the functions that are still here. A function's finalize callback
+   * runs the addon's state for that function, which the instance data's
+   * finalizer frees below, so this comes before it and after every hook. */
+  if (stopped_loop != NULL) {
+    scr_napi_loop_free_tsfns(stopped_loop);
+    scr_napi_loop_unref(stopped_loop);
+  }
+  ScrNapiEnv *dead = NULL;
+  for (ScrNapiEnv *env = scr_napi_envs; env != NULL;) {
+    ScrNapiEnv *next = env->next;
     if (env->instance_data_finalize != NULL) {
       napi_finalize cb = env->instance_data_finalize;
       void *data = env->instance_data;
@@ -3671,9 +4717,16 @@ static void scr_napi_teardown(void) {
     }
     while (env->scope_top != NULL) scr_napi_close_scope(env, env->scope_top);
     free(env->module_filename);
-    free(env);
+    env->module_filename = NULL;
+    env->next = dead;
+    dead = env;
     env = next;
   }
   scr_napi_envs = NULL;
+  while (dead != NULL) {
+    ScrNapiEnv *next = dead->next;
+    free(dead);
+    dead = next;
+  }
   scr_napi_teardown_registered = false;
 }

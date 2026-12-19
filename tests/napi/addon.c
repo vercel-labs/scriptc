@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -963,6 +964,86 @@ static void run_property_walk_checks(napi_env env, napi_value exports) {
   }
 }
 
+typedef struct napi_async_work__ *p8_async_work;
+typedef struct napi_async_context__ *p8_async_ctx;
+typedef struct napi_callback_scope__ *p8_cb_scope;
+typedef struct napi_threadsafe_function__ *p8_tsfn;
+typedef void (*p8_exec_cb)(napi_env env, void *data);
+typedef void (*p8_comp_cb)(napi_env env, napi_status status, void *data);
+typedef void (*p8_call_js_cb)(napi_env env, napi_value js_cb, void *ctx, void *data);
+typedef void (*p8_finalize_cb)(napi_env env, void *data, void *hint);
+
+extern napi_status napi_async_init(napi_env env, napi_value res, napi_value name,
+                                   p8_async_ctx *result);
+extern napi_status napi_async_destroy(napi_env env, p8_async_ctx ctx);
+extern napi_status napi_open_callback_scope(napi_env env, napi_value res, p8_async_ctx ctx,
+                                            p8_cb_scope *result);
+extern napi_status napi_close_callback_scope(napi_env env, p8_cb_scope scope);
+extern napi_status napi_make_callback(napi_env env, p8_async_ctx ctx, napi_value recv,
+                                      napi_value func, size_t argc, const napi_value *argv,
+                                      napi_value *result);
+extern napi_status napi_create_async_work(napi_env env, napi_value res, napi_value name,
+                                          p8_exec_cb execute, p8_comp_cb complete, void *data,
+                                          p8_async_work *result);
+extern napi_status napi_delete_async_work(napi_env env, p8_async_work work);
+extern napi_status napi_queue_async_work(napi_env env, p8_async_work work);
+extern napi_status napi_create_threadsafe_function(
+    napi_env env, napi_value func, napi_value res, napi_value name, size_t max_q, size_t threads,
+    void *fin_data, p8_finalize_cb fin_cb, void *ctx, p8_call_js_cb call_js, p8_tsfn *result);
+extern napi_status napi_get_threadsafe_function_context(p8_tsfn func, void **result);
+extern napi_status napi_call_threadsafe_function(p8_tsfn func, void *data, int mode);
+extern napi_status napi_acquire_threadsafe_function(p8_tsfn func);
+extern napi_status napi_release_threadsafe_function(p8_tsfn func, int mode);
+extern napi_status napi_ref_threadsafe_function(napi_env env, p8_tsfn func);
+extern napi_status napi_unref_threadsafe_function(napi_env env, p8_tsfn func);
+
+typedef struct {
+  p8_async_work work;
+  p8_tsfn tsfn;
+  int input;
+  int output;
+} P8Job;
+
+static void p8_tsfn_call_js(napi_env env, napi_value js_cb, void *ctx, void *data) {
+  (void)env;
+  (void)js_cb;
+  int *ctx_val = (int *)ctx;
+  int val = (int)(intptr_t)data;
+  printf("p8 tsfn_js ctx=%d val=%d\n", *ctx_val, val);
+  fflush(stdout);
+}
+
+static void p8_tsfn_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  printf("p8 tsfn_fin\n");
+  fflush(stdout);
+}
+
+static void p8_work_execute(napi_env env, void *data) {
+  (void)env;
+  P8Job *job = (P8Job *)data;
+  job->output = job->input * 3;
+}
+
+static void p8_work_complete(napi_env env, napi_status status, void *data) {
+  P8Job *job = (P8Job *)data;
+  printf("p8 work status=%d out=%d\n", (int)status, job->output);
+  fflush(stdout);
+  napi_call_threadsafe_function(job->tsfn, (void *)(intptr_t)77, 1);
+  napi_release_threadsafe_function(job->tsfn, 0);
+  napi_delete_async_work(env, job->work);
+  free(job);
+}
+
+static napi_value p8_echo(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg = NULL;
+  napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+  return arg;
+}
+
 static napi_value p7_ctor(napi_env env, napi_callback_info info) {
   extern napi_status napi_get_new_target(napi_env env, napi_callback_info cbinfo,
                                          napi_value *result);
@@ -1160,6 +1241,41 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
 
   run_exception_checks(env);
   install_callbacks(env, exports);
+
+  /* ── PR 8: async contexts, callback scopes, async work and TSFNs ───── */
+  {
+    napi_value res = NULL, name = NULL, echo_fn = NULL, v11 = NULL, mc_out = NULL;
+    napi_create_object(env, &res);
+    napi_create_string_utf8(env, "p8", 2, &name);
+    napi_create_function(env, "echo", 4, p8_echo, NULL, &echo_fn);
+    napi_create_int32(env, 11, &v11);
+    p8_async_ctx ctx = NULL;
+    p8_cb_scope cbs = NULL;
+    int32_t mc_num = 0;
+    napi_async_init(env, res, name, &ctx);
+    napi_open_callback_scope(env, res, ctx, &cbs);
+    napi_make_callback(env, ctx, res, echo_fn, 1, &v11, &mc_out);
+    napi_get_value_int32(env, mc_out, &mc_num);
+    napi_close_callback_scope(env, cbs);
+    napi_async_destroy(env, ctx);
+    printf("p8 make_cb val=%d\n", mc_num);
+
+    /* Background async work + threadsafe function delivered on the event loop. */
+    static int tsfn_ctx = 9;
+    P8Job *job = (P8Job *)calloc(1, sizeof *job);
+    job->input = 14;
+    napi_create_threadsafe_function(env, NULL, NULL, name, 4, 1, NULL, p8_tsfn_finalize, &tsfn_ctx,
+                                    p8_tsfn_call_js, &job->tsfn);
+    void *got_ctx = NULL;
+    napi_get_threadsafe_function_context(job->tsfn, &got_ctx);
+    napi_unref_threadsafe_function(env, job->tsfn);
+    napi_ref_threadsafe_function(env, job->tsfn);
+    napi_acquire_threadsafe_function(job->tsfn);
+    napi_release_threadsafe_function(job->tsfn, 0);
+    printf("p8 tsfn_ctx match=%d\n", got_ctx == &tsfn_ctx ? 1 : 0);
+    napi_create_async_work(env, NULL, name, p8_work_execute, p8_work_complete, job, &job->work);
+    napi_queue_async_work(env, job->work);
+  }
 
   /* ── PR 7: classes, constructors, prototypes, promises, env lifecycle, v9/v10 ── */
   {

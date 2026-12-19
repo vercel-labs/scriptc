@@ -65,16 +65,10 @@ const available =
 const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
   "scr_builtin_values.c -> scr_symbol.c": ["scr_dyn_new_symbol", "scr_sym_new", "scr_sym_release"],
   "scr_dyn_builtin_stream.c -> scr_stream_dyn.c": ["scr_stream_dyn_native"],
-  "scr_dyn_handle_props.c -> scr_async_dyn.c": ["scr_dyn_promise_resolve"],
   // sqlite.backup is the only function of the unit that mints a promise
   // (scr_dyn_new_promise). Its section is dropped from every program that
   // does not call backup, and a program that does selects dynAsync with it.
   "scr_sqlite.c -> scr_async_dyn.c": ["scr_dyn_new_promise"],
-  "scr_dyn_handle_props.c -> scr_dyn_invoke.c": [
-    "scr_dyn_define_props",
-    "scr_dyn_define_props_pending",
-    "scr_dyn_inherited_read",
-  ],
   // DEP0182 is queued from setAuthTag; crypto.cipherNew and
   // crypto.cipherSetAuthTag select dynAsync with it, and no other cipher
   // call reaches the deferred tick's section.
@@ -86,6 +80,20 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
   // symbol keys are scr_symbol.c's, which every feature selecting the unit
   // requires (LINK_FEATURE_REQUIREMENTS).
   "scr_event_target.c -> scr_dyn_invoke.c": ["scr_dyn_invoke"],
+  // The unit's process listener introspection (scr_process_listeners,
+  // scr_process_listener_count, scr_process_remove_all_listeners and
+  // scr_process_remove_all_listener_events) asks scr_events.c's registries.
+  // The only libCalls that reach those functions are process.listeners,
+  // process.listenerCount, process.removeAllListeners and
+  // process.removeAllListenersAll, which also select scr_events.c (the
+  // dynAsync entry and PROCESS_EVENT_LIB_FNS name both), so the section
+  // that references this unit's names is dropped from every other program.
+  "scr_async_dyn.c -> scr_events.c": [
+    "scr_process_events_listener_count",
+    "scr_process_events_listeners",
+    "scr_process_events_remove_all",
+    "scr_process_events_remove_everything",
+  ],
   "scr_perf.c -> scr_event_target.c": [
     "scr_et_add_listener",
     "scr_et_core_init",
@@ -93,11 +101,6 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
     "scr_et_handler_set",
     "scr_event_new_trusted",
   ],
-  // process.finalization's one-per-feature ExperimentalWarning asks the
-  // deferred warning queue, and every call that reaches the finalization
-  // registration selects dynAsync (runtime-features.ts). An events program
-  // without the registration (a held procStream type) links neither.
-  "scr_events.c -> scr_async_dyn.c": ["scr_warning_emit_deferred", "scr_warning_new"],
   // createSecureServer and connect's TLS path: every http2.* call selects
   // the tls units, and a held session or stream type reaches neither.
   // The checked-data writes with a mode, a flag or an options record
@@ -118,13 +121,23 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
     "scr_fs_write_file_options",
     "scr_fs_write_file_options_dyn_mode",
   ],
+  // The untyped-descriptor write (scr_value_fs_write_fd, reached only from
+  // the fs.writeFdDyn call) hands its payload to the byte writer. That call
+  // is on the fsPathValue list and the fsBytesWrites list both, so a program
+  // that selects this unit alone drops the section that names it.
+  "scr_fs_path_value.c -> scr_fs_bytes_write.c": ["scr_fs_write_file_fd_data"],
   "scr_http2.c -> scr_tls.c": [
     "scr_tls_h2_client_wrap",
     "scr_tls_server_wrap_h2",
     "scr_tls_srv_opts_walk",
   ],
+  // checkServerIdentity maps the hostname through scr_idna.c, and only a
+  // tls.-prefixed call (or a secureCtx type) reaches that function: the tls
+  // feature requires the regex unit, which links scr_idna.c with it. A fetch
+  // program links scr_tls.c and neither, so section collection drops the
+  // function that names the mapping.
+  "scr_tls.c -> scr_idna.c": ["scr_idna_to_ascii"],
   "scr_js_wrapper.c -> scr_dyn_invoke.c": ["scr_dyn_object_tag_of"],
-  "scr_json.c -> scr_dyn_invoke.c": ["scr_dyn_inherited_read"],
   // crypto.fipsGet reports DEP0093 through scr_emit_warning; every call
   // that reaches it (the deprecated crypto.fips read) selects the
   // dyn-async unit as well.
@@ -133,19 +146,6 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
     "scr_warning_emit_deferred",
     "scr_warning_new",
   ],
-  // readline reading from a stream: creating the interface (rl.create)
-  // selects the events units.
-  "scr_stream.c -> scr_readline.c": [
-    "scr_rl_input_bytes",
-    "scr_rl_input_end",
-    "scr_rl_input_error",
-    "scr_rl_input_str",
-    "scr_rl_open",
-    "scr_rl_ui_open",
-  ],
-  // emitKeypressEvents over a stream: rl.keypressStream selects the events
-  // and regex units.
-  "scr_stream.c -> scr_readline_tty.c": ["scr_rl_keypress_events"],
   "scr_stream.c -> scr_stream_ops.c": ["scr_stream_from_dyn_iter"],
   // A failing test's message: every test.* call selects the inspect unit,
   // and a held TestContext type reaches neither. The custom-inspector retry
@@ -329,11 +329,11 @@ const zigAvailable = (() => {
   }
 })();
 
-/* A Mach-O object needs an nm that reads more than the host's own format:
- * GNU nm answers "file format not recognized", so the check below reads the
- * object with an LLVM nm (`llvm-nm`, or the `nm` that is one) and skips when
- * neither is installed. */
-const machONm = (() => {
+/* A Mach-O or COFF object needs an nm that reads more than the host's own
+ * format: GNU nm answers "file format not recognized", so the checks below
+ * read those objects with an LLVM nm (`llvm-nm`, or the `nm` that is one) and
+ * skip when neither is installed. */
+const objectNm = (() => {
   for (const candidate of ["llvm-nm", "nm"]) {
     try {
       const version = execFileSync(candidate, ["--version"], { encoding: "utf8" });
@@ -358,7 +358,7 @@ function symbolsWith(nm: string, path: string): Symbols {
   return symbols;
 }
 
-test.runIf(zigAvailable && machONm !== null)(
+test.runIf(zigAvailable && objectNm !== null)(
   "a unit a web-streams-only program links defines its stream references for Mach-O",
   () => {
     const object = join(mkdtempSync(join(tmpdir(), "scr-macho-")), "scr_webstreams.o");
@@ -378,7 +378,7 @@ test.runIf(zigAvailable && machONm !== null)(
       { stdio: "ignore" },
     );
     /* Mach-O names carry a leading underscore. */
-    const symbols = symbolsWith(machONm!, object);
+    const symbols = symbolsWith(objectNm!, object);
     for (const name of ["scr_stream_web_pair_hook", "scr_stream_duplex_from_web"]) {
       expect(
         symbols.undefined.has(`_${name}`),
@@ -386,5 +386,59 @@ test.runIf(zigAvailable && machONm !== null)(
       ).toBe(false);
       expect(symbols.defined.has(`_${name}`), `${name} must be defined there`).toBe(true);
     }
+  },
+);
+
+/* A pure-native program that writes to the console links the events unit and
+ * nothing of the dynamic tier. The 0.6.0 Windows pack's events object took its
+ * one-per-feature ExperimentalWarning through the dynamic tier
+ * (scr_warning_new and scr_warning_emit_deferred, scr_async_dyn.c), which such
+ * a program does not link, and the x86_64-pc-windows-msvc link failed with
+ * "undefined symbol: scr_warning_new". COFF keeps a selected object's
+ * functions, so a reference ELF's section collection drops still has to
+ * resolve there. The unit answers the warning through the base runtime's
+ * string form instead, which scr_async.c defines in every program's link;
+ * compiling both units for Windows shows the symbols the link reads. */
+test.runIf(zigAvailable && objectNm !== null)(
+  "the events unit a pure-native Windows program links leaves no dynamic warning reference",
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "scr-coff-"));
+    const object = (source: string): string => {
+      const path = join(dir, source.replace(/\.c$/, ".o"));
+      execFileSync(
+        "zig",
+        [
+          "cc",
+          "-target",
+          "x86_64-windows-gnu",
+          "-c",
+          "-O2",
+          "-ffunction-sections",
+          "-fdata-sections",
+          "-I",
+          join(root, "packages/runtime/src"),
+          "-o",
+          path,
+          join(root, "packages/runtime/src", source),
+        ],
+        { stdio: "ignore" },
+      );
+      return path;
+    };
+    const events = symbolsWith(objectNm!, object("scr_events.c"));
+    for (const name of ["scr_warning_new", "scr_warning_emit_deferred"]) {
+      expect(
+        events.undefined.has(name),
+        `${name} is a dynamic-tier reference the Windows events object must not carry`,
+      ).toBe(false);
+    }
+    const warning = "scr_warning_emit_string_next_tick";
+    expect(events.undefined.has(warning), `${warning} must be the events object's warning`).toBe(
+      true,
+    );
+    expect(
+      symbolsWith(objectNm!, object("scr_async.c")).defined.has(warning),
+      `${warning} must be defined in the base unit every program links`,
+    ).toBe(true);
   },
 );

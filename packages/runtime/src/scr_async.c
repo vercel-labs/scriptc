@@ -7737,9 +7737,13 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
 #else
   (void)evw;
 #ifdef SCR_NODE_ISLANDS
-  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers || islands)
+  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers || napi || islands)
 #else
-  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers)
+  /* The win32 and WASI hosted arms have no waitable fd for a Node-API
+   * notification: the capped sleep is what notices it, and without `napi`
+   * here a queued threadsafe-function callback waits for Node's own next
+   * deadline. */
+  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers || napi)
 #endif
     scr_hosted_io_cap(st, SCR_CHILD_POLL_MS);
 #endif

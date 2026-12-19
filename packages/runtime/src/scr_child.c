@@ -10923,6 +10923,7 @@ static void scr_ipc_fire_messages(ScrIpc *ipc) {
  * from every other program (see scr_child.h). */
 static SCR_TL ScrClusterIsInternalFn scr_cluster_is_internal_hook = NULL;
 static SCR_TL ScrClusterDispatchFn scr_cluster_dispatch_hook = NULL;
+SCR_TL ScrClusterListeningFn scr_cluster_listening_hook = NULL;
 
 void scr_child_set_cluster_hooks(ScrClusterIsInternalFn is_internal,
                                  ScrClusterDispatchFn dispatch) {

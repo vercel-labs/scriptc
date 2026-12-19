@@ -164,6 +164,18 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["namesWebStreamClass"],
   },
   {
+    name: "names-urlpattern",
+    file: `${SRC}/frontend/lowering/global-values.ts`,
+    symbol: "programNamesUrlPattern",
+    source: "symbols",
+    scope: "program",
+    setBy: "a reference to the global URLPattern class in a JavaScript source",
+    gates: "computed reads of the global object answer URLPattern, which links scr_urlpattern.c",
+    narrower: "the name read",
+    tracked: null,
+    lowererFields: ["namesUrlPattern"],
+  },
+  {
     name: "uses-compression-streams",
     file: `${SRC}/frontend/lowering/builtins/web-streams-dyn.ts`,
     symbol: "programUsesCompressionStreams",
@@ -964,6 +976,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     1,
     "names-web-stream-class",
   ),
+  decides("frontend/lowering/global-values.ts#programNamesUrlPattern", 1, "names-urlpattern"),
   decides(
     "frontend/lowering/builtins/web-streams-dyn.ts#programUsesTypedWebStreams",
     1,

@@ -3162,7 +3162,11 @@ function lowerBufferStaticValue(
   call: ts.CallExpression,
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
-  if (call.questionDotToken || access.questionDotToken) return null;
+  // chainBlocked, not a raw token test: an optional step over a global Node
+  // always defines (`globalThis.Buffer?.isBuffer`) has its guard folded away
+  // by the chain lowering, which then re-dispatches this call with the step
+  // marked handled. A guard that is still blocked stays out.
+  if (lowerer.chainBlocked(call, access)) return null;
   if (!lowerer.isStdlibGlobal(access.expression, "Buffer")) return null;
   const member = access.name.text;
   const loc = locOf(call);

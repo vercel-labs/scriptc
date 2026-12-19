@@ -412,6 +412,7 @@ import * as ts from "../ts7/adapter.js";
 import type { IndexInfo } from "../ts7/semantic-types.js";
 import {
   withoutParenthesesAssertionsNonNull,
+  withoutParenthesesNonNullAwait,
   withoutParenthesesTypeWrappers,
 } from "../outer-expressions.js";
 import { isBundledShimForwarder } from "../package-shims.js";
@@ -1040,7 +1041,7 @@ import {
 } from "./expressions/narrowing.js";
 import { guardPartialReads, partialAssertionFields } from "./partial-assertions.js";
 import { deletedPropertyNames, fixedFieldFamily } from "./js-class-fields.js";
-import { emptyArrayLiteralArm } from "./expressions/array-literals.js";
+import { emptyArrayLiteralArm, noteSpreadElementTypes } from "./expressions/array-literals.js";
 import {
   type EmptyArrayOrigin,
   untypedArrayBindingType,
@@ -3656,9 +3657,9 @@ export function jsFuncNameOf(
 }
 
 /** Answers `fallback` when a checker query panics inside the type checker. */
-/** The storage a module global's declared type takes: a binding with a TDZ
- * guard keeps a pointer slot, so any other type (a union, a date, an array)
- * lives in the checked-dynamic slot that can hold its absence. */
+/** The storage of a global whose binding type widened. A lexical binding's
+ * TDZ guard needs pointer, record or checked-value storage, so a guarded
+ * function binding that may now hold undefined is a checked value. */
 export function tdzStorage(global: IrGlobal, type: IrType): IrType {
   return global.tdz && type.kind !== "record" && type.kind !== "func" && type.kind !== "dyn"
     ? DYN
@@ -6781,6 +6782,9 @@ export class Lowerer {
   /** web-streams-dyn.ts's answer: whether a JavaScript source names a web
    * stream class; undefined until asked. */
   namesWebStreamClass: boolean | undefined = undefined;
+  /** global-values.ts's answer: whether a JavaScript source references the
+   * global URLPattern class; undefined until asked. */
+  namesUrlPattern: boolean | undefined = undefined;
   /** web-streams-dyn.ts's answer: whether a TypeScript source uses a web
    * stream operation the native streams lack; undefined until asked. */
   typedWebStreams: boolean | undefined = undefined;
@@ -7811,6 +7815,7 @@ export class Lowerer {
     "globalLookupNames",
     "nodeObjectValueReads",
     "namesWebStreamClass",
+    "namesUrlPattern",
     "typedWebStreams",
     "compressionStreams",
     "timeValueDateDecisions",
@@ -14463,6 +14468,25 @@ export class Lowerer {
       }
       return out;
     };
+    /** `init` asserts its operand to a fixed tuple (`[...bytes] as Words`).
+     * The checker contextualizes the operand's literal by that tuple, while
+     * Node erases the assertion: a variable-length spread in it is the array
+     * the literal builds (array-literals.ts), so the positions may sit past
+     * its end exactly as an unasserted source's may. */
+    const assertedTupleOperand = (e: ts.AssertionExpression): boolean => {
+      const target = this.mapTypeOf(this.checker.getTypeFromTypeNode(e.type));
+      return target?.kind === "record" && this.shapes.get(target.shapeId)?.tuple === true;
+    };
+    /** The operand the assertion is erased from: a tuple assertion hands
+     * over what it wraps, and every other expression stands for itself.
+     * `!` and `await` are erased around the value too (`([...bytes] as
+     * Words)!`). */
+    const throughTupleAssertion = (e: ts.Expression): ts.Expression => {
+      const direct = withoutParenthesesNonNullAwait(e);
+      return ts.isAssertionExpression(direct) && assertedTupleOperand(direct)
+        ? withoutParenthesesNonNullAwait(direct.expression)
+        : direct;
+    };
     /** The array a pattern-position literal builds when one of its
      * positions spreads a VARIABLE-length array: its length is a run-time
      * fact, so the pattern's contextual tuple cannot hold it and the literal
@@ -14474,8 +14498,7 @@ export class Lowerer {
       const leaves: ts.ArrayLiteralExpression[] = [];
       let variableSpread = false;
       const walk = (e: ts.Expression): boolean => {
-        let x = e;
-        while (ts.isParenthesizedExpression(x)) x = x.expression;
+        const x = throughTupleAssertion(e);
         if (ts.isConditionalExpression(x)) return walk(x.whenTrue) && walk(x.whenFalse);
         if (!ts.isArrayLiteralExpression(x)) return false;
         leaves.push(x);
@@ -14503,22 +14526,20 @@ export class Lowerer {
         for (const el of lit.elements.nodes) {
           if (ts.isOmittedExpression(el)) continue;
           if (!ts.isSpreadElement(el)) {
-            note(this.mapTypeOf(this.typeOf(el)));
+            const mapped = this.mapTypeOf(this.typeOf(el));
+            // An explicit `undefined` (or a void call's result) is a PRESENT
+            // element Node stores, so the array admits it and a defaulted
+            // pattern position fires on it. A hole stays absent and a null
+            // keeps its own spelling.
+            note(
+              mapped?.kind === "undefinedT" || mapped?.kind === "void" ? UNDEFINED_T : mapped,
+              true,
+            );
             continue;
           }
           const spread = this.mapTypeOf(this.typeOf(el.expression));
           if (spread === null) continue;
-          if (spread.kind === "array") {
-            note(spread.elem);
-            continue;
-          }
-          if (spread.kind === "string") {
-            note(STRING);
-            continue;
-          }
-          const spreadShape =
-            spread.kind === "record" ? this.shapes.get(spread.shapeId) : undefined;
-          if (spreadShape?.tuple) for (const field of spreadShape.fields) note(field.type);
+          noteSpreadElementTypes(this, spread, (t) => note(t));
         }
       }
       if (arms.every(isUnitType)) return null;
@@ -19152,6 +19173,7 @@ export class Lowerer {
       ["creates-wrappers", JSON.stringify(describeFactValue(this.createsWrappers))],
       ["typed-web-streams", JSON.stringify(describeFactValue(this.typedWebStreams))],
       ["names-web-stream-class", JSON.stringify(describeFactValue(this.namesWebStreamClass))],
+      ["names-urlpattern", JSON.stringify(describeFactValue(this.namesUrlPattern))],
       ["reads-node-object-value", JSON.stringify(describeFactValue(this.nodeObjectValueReads))],
       [
         "socket-encoding-reachable",

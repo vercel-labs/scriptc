@@ -245,10 +245,11 @@ static void scr_dgram_dyn_detach(ScrDgramDyn *e, int ev) {
   ScrDgramLs *l = scr_dgram_native_list(s, ev);
   for (size_t i = 0; i < l->n; i++) {
     if (l->ls[i].cb->fn != scr_dgram_dyn_fires[ev]) continue;
-    scr_closure_release(l->ls[i].cb);
+    ScrClosure *cb = l->ls[i].cb;
     memmove(&l->ls[i], &l->ls[i + 1], (l->n - i - 1) * sizeof *l->ls);
     l->n--;
     if (ev == SCR_DGRAM_EV_MESSAGE) scr_dgram_rearm(s);
+    scr_closure_release(cb);
     return;
   }
 }

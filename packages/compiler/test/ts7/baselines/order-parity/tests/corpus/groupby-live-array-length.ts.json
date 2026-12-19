@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/groupby-live-array-length.ts"
+ ],
+ "diags": []
+}

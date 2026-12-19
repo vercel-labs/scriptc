@@ -4949,6 +4949,11 @@ export function lowerBindingPattern(
         });
       }
     }
+    // A rest element excludes every sibling key, including one a computed
+    // key evaluated at its own element position: `const { [key]: a, ...r }`.
+    // The saved ToPropertyKey result is reused, so the expression and its
+    // conversion run once and a symbol key still compares by identity.
+    const computedKeys = new Map<ts.BindingElement, IrExpr>();
     for (const el of pattern.elements.nodes) {
       if (el.name === undefined) continue;
       const loc = locOf(el);
@@ -4956,6 +4961,11 @@ export function lowerBindingPattern(
         const keys: IrExpr[] = [];
         for (const sibling of pattern.elements.nodes) {
           if (sibling === el || sibling.dotDotDotToken) continue;
+          const evaluatedKey = computedKeys.get(sibling);
+          if (evaluatedKey !== undefined) {
+            keys.push(evaluatedKey);
+            continue;
+          }
           const key = sibling.propertyName ?? sibling.name;
           const name =
             ts.isIdentifier(key) ||
@@ -4997,18 +5007,19 @@ export function lowerBindingPattern(
           ? patternKeyNameOf(lowerer, prop as ts.PropertyName)
           : null;
       // A runtime computed key (`{ [name]: v }`) reads the live property.
-      const runtimeRead =
+      const runtime =
         propName === null && ts.isComputedPropertyName(prop)
           ? runtimeKeyPatternRead(lowerer, prop.expression, srcRef(), out, loc)
           : null;
-      if (propName === null && runtimeRead === null) {
+      if (propName === null && runtime === null) {
         lowerer.unsupported(
           "SC1031",
           el,
           "destructuring with computed keys that do not fold to one property name",
         );
       }
-      let value: IrExpr = runtimeRead ?? {
+      if (runtime !== null) computedKeys.set(el, runtime.key);
+      let value: IrExpr = runtime?.value ?? {
         kind: "dynKeyGet",
         key: { kind: "strLit", value: propName!, type: STRING, loc },
         value: srcRef(),
@@ -5350,7 +5361,9 @@ export function lowerBindingPattern(
           "destructuring with computed keys that do not fold to one property name",
         );
       }
-      const value = el.initializer ? applyBindingDefault(lowerer, el, runtimeRead) : runtimeRead;
+      const value = el.initializer
+        ? applyBindingDefault(lowerer, el, runtimeRead.value)
+        : runtimeRead.value;
       lowerer.bindPatternTarget(el.name, value, isLet, out);
       continue;
     }

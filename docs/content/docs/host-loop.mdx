@@ -17,8 +17,7 @@ Default libraries, executables, and the runtime packs they use are unchanged. On
   "abi": {
     "prefix": "game_",
     "init_symbol": "game_init",
-    "sink_register_symbol": "game_set_panic_sink",
-    "callback_register_symbol": "game_set_callback"
+    "sink_register_symbol": "game_set_panic_sink"
   },
   "host_loop": {
     "init_symbol": "game_loop_init",
@@ -34,7 +33,7 @@ Default libraries, executables, and the runtime packs they use are unchanged. On
 }
 ```
 
-`init_symbol`, `step_symbol`, `next_deadline_symbol`, `poll_fds_symbol`, and `shutdown_symbol` are required. `wait_handles_symbol` is optional and used on Windows. Every symbol must start with `abi.prefix`.
+`init_symbol`, `step_symbol`, `next_deadline_symbol`, `poll_fds_symbol`, and `shutdown_symbol` are required. `wait_handles_symbol` is optional and used on Windows. Every symbol must start with `abi.prefix`. `abi.callback_register_symbol` is declared only by a profile that declares `callbacks` or `host_operations`, and the profile is malformed when the symbol registers nothing.
 
 An exported `async function` that returns `Promise<void>` may be mapped to a `void` export. The wrapper starts the function, runs its synchronous prefix, and drains the microtask checkpoint before returning. A top-level `await` is refused: `init` returns only after the module body has finished.
 
@@ -81,6 +80,9 @@ A profile may declare operations that the embedder performs:
 
 ```json
 {
+  "abi": {
+    "callback_register_symbol": "game_set_callback"
+  },
   "host_operations": [{ "name": "clipboard.read" }, { "name": "http.request" }],
   "host_loop": {
     "...": "...",
@@ -90,6 +92,8 @@ A profile may declare operations that the embedder performs:
   }
 }
 ```
+
+`host_operations` requires `abi.callback_register_symbol`: that is the symbol the embedder registers each operation's dispatch through, so a profile declares it together with the operations or with `callbacks`, never alone.
 
 ```ts
 import { hostOperation } from "@scriptc/experimental";

@@ -1,14 +1,5 @@
 import { expect, test } from "vitest";
-import {
-  BOOL,
-  DYN,
-  NULL_T,
-  STRING,
-  UNDEFINED_T,
-  type IrExpr,
-  type IrModule,
-  type IrType,
-} from "../../ir/ir.js";
+import { BOOL, DYN, STRING, type IrExpr, type IrModule, type IrType } from "../../ir/ir.js";
 import { validateModule } from "../../ir/validate.js";
 import { emitLlvmModule } from "./emitter.js";
 
@@ -77,46 +68,4 @@ test("an untyped value compared to a string variable keeps the shared string com
   const body = compare(ref("v", DYN), ref("s", STRING));
   expect(body).toContain("@sc_str_eq");
   expect(body).not.toContain("@sc_streq_");
-});
-
-test("an untyped binding starts as the immortal undefined or null without a retain", () => {
-  const unit = (u: "undefined" | "null"): IrExpr => ({
-    kind: "dynFrom",
-    value: { kind: "unitLit", unit: u, type: u === "undefined" ? UNDEFINED_T : NULL_T, loc },
-    type: DYN,
-    loc,
-  });
-  const ids = ["a", "b", "c"];
-  const module: IrModule = {
-    irVersion: 17,
-    sourceFile: loc.file,
-    entry: "main",
-    functions: [
-      { name: "main", loc, params: [], locals: [], returnType: { kind: "void" }, body: [] },
-      {
-        name: "hoisted",
-        tier: "dynamic",
-        loc,
-        params: [],
-        locals: ids.map((id) => ({ id, name: id, type: DYN, mutable: true })),
-        returnType: DYN,
-        body: [
-          { kind: "varDecl", localId: "a", init: unit("undefined"), loc },
-          { kind: "varDecl", localId: "b", init: unit("undefined"), loc },
-          { kind: "varDecl", localId: "c", init: unit("null"), loc },
-          { kind: "return", value: ref("a", DYN), loc },
-        ],
-      },
-    ],
-  };
-  expect(validateModule(module)).toEqual([]);
-  const ir = emitLlvmModule(module, { pointerBits: 64 });
-  const match = /^define [^\n]*@sc_b?f_hoisted\([^]*?^}/m.exec(ir);
-  expect(match).not.toBeNull();
-  const body = match![0];
-  // Both unit nodes are immortal: no retain, and the undefined call is
-  // memory(none) so LLVM can merge one function's calls.
-  expect(body).not.toContain("@scr_dyn_retain_v");
-  expect(body).toContain("call ptr @scr_dyn_undefined() nounwind willreturn memory(none)");
-  expect(body).toContain("call ptr @scr_dyn_new_null()");
 });

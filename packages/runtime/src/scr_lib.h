@@ -442,9 +442,6 @@ double scr_perf_list_entries(ScrDyn *list, ScrDyn *args, double which);
 bool scr_dyn_perf_handle_is(const ScrDyn *value, double which);
 bool scr_dyn_perf_entry_is(const ScrDyn *value, double which);
 void scr_dyn_perf_entry_finish(ScrDyn *object);
-void scr_dyn_perf_entry_meta(ScrDyn *object, const ScrStr *name, const ScrStr *entry_type,
-                             double start, double duration, ScrDyn *detail);
-bool scr_dyn_perf_entry_is_instance(const ScrDyn *value);
 uint64_t scr_hrtime_ns(void);
 ScrDyn *scr_process_hrtime_value(void);
 double scr_cpu_user(void);
@@ -780,30 +777,9 @@ void scr_atomics_waitasync_teardown(void);
 bool scr_process_is_tty(double fd);
 bool scr_process_is_tty_value(const ScrDyn *fd);
 void scr_process_stdin_destroy(void);
-
-/* The three terminal states Node's setRawMode names, in libuv's
- * UV_TTY_MODE_* order. */
-typedef enum {
-  SCR_STDIN_MODE_COOKED = 0,
-  SCR_STDIN_MODE_RAW = 1,
-  SCR_STDIN_MODE_IO = 2,
-} ScrStdinMode;
-
-/* Enter one of the three states on stdin's terminal, throwing Node's
- * catchable TypeError on a non-TTY stdin. */
-bool scr_process_stdin_set_raw_mode(bool raw);
-/* The same call for each argument shape the compiler keeps apart: a boolean,
- * a string value ('raw'/'io', else Node's ERR_INVALID_ARG_VALUE), and an
- * untyped value (a string as above, anything else by truthiness). */
-void scr_process_stdin_set_raw_mode_bool(bool raw);
-void scr_process_stdin_set_raw_mode_named(const ScrStr *mode);
-void scr_process_stdin_set_raw_mode_value(const ScrDyn *mode);
+void scr_process_stdin_set_raw_mode(bool raw);
 /* The mode the last TTY setRawMode call set (process.stdin.isRaw). */
 bool scr_process_stdin_raw(void);
-/* The same mode as readStream.rawMode names it, or -1 on a non-TTY stdin. */
-double scr_process_stdin_raw_mode(void);
-/* That mode's name ('raw' or 'io') as a fresh string, +1. */
-ScrStr *scr_process_stdin_raw_mode_name(void);
 /* Put the terminal back in the mode it had before the first raw entry
  * (libuv's uv_tty_reset_mode): at process exit and on process.exit(). */
 void scr_process_stdin_restore_mode(void);

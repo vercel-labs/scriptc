@@ -228,7 +228,6 @@ static void scr_histo_install(void);
 /* the checked-dynamic reads of both histogram classes (defined below) */
 static ScrDyn *scr_histo_get(void *ptr, const char *key, size_t length);
 static ScrDyn *scr_eld_get(void *ptr, const char *key, size_t length);
-static ScrDyn *scr_eld_symbol_get(void *ptr, const ScrDyn *key);
 /* the EWMA readings both histogram kinds share (defined below) */
 double scr_histo_ewma(ScrDyn *handle, double which);
 
@@ -278,7 +277,6 @@ static const ScrDynHandleOps scr_eld_ops = {
     .retain = scr_eld_retain_v,
     .release = scr_eld_release_v,
     .get = scr_eld_get,
-    .symbol_get = scr_eld_symbol_get,
 };
 
 static void scr_eld_tick(ScrClosure *self) {
@@ -389,71 +387,6 @@ bool scr_eld_disable(ScrDyn *handle) {
 void scr_eld_reset(ScrDyn *handle) {
   ScrEld *h = scr_eld_of(handle);
   if (h != NULL) scr_eld_clear(h);
-}
-
-static SCR_TL ScrDyn *scr_eld_dispose_value;
-
-/* ELDHistogram.prototype[Symbol.dispose]: Node's body is `this.disable();`,
- * so a receiver's own disable runs with its answer dropped, and the
- * histogram's own disable is what it reaches when the receiver has none. */
-static ScrDyn *scr_eld_dispose_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
-  (void)clo;
-  (void)args;
-  (void)argc;
-  ScrDyn *self = scr_dyn_this_get();
-  ScrDyn *out = NULL;
-  if (self->kind == SCR_DYN_NULL || self->kind == SCR_DYN_UNDEF) {
-    const char *message = self->kind == SCR_DYN_NULL
-                              ? "Cannot read properties of null (reading 'disable')"
-                              : "Cannot read properties of undefined (reading 'disable')";
-    scr_throw_error_msg(SCR_ERR_TYPE, message, strlen(message));
-  } else {
-    ScrDyn *view = self->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(self) : NULL;
-    ScrDyn *method =
-        scr_exc_pending() ? NULL : scr_dyn_obj_read(view != NULL ? view : self, "disable", 7);
-    scr_dyn_release(view);
-    if (method != NULL && method->kind == SCR_DYN_UNDEF) {
-      scr_dyn_release(method);
-      method = NULL;
-    }
-    if (method != NULL) {
-      scr_dyn_this_push_dyn(self);
-      ScrDyn *answer = scr_dyn_call(method, NULL, 0, "this.disable");
-      scr_dyn_this_pop();
-      scr_dyn_release(method);
-      if (answer != NULL) {
-        scr_dyn_release(answer);
-        out = scr_dyn_retain(scr_dyn_undefined());
-      }
-    } else if (!scr_exc_pending()) {
-      if (scr_eld_of(self) != NULL) {
-        scr_eld_disable(self);
-        out = scr_dyn_retain(scr_dyn_undefined());
-      } else {
-        static const char message[] = "this.disable is not a function";
-        scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
-      }
-    }
-  }
-  scr_dyn_release(self);
-  return out;
-}
-
-static void scr_eld_dispose_teardown(void) {
-  scr_dyn_release(scr_eld_dispose_value);
-  scr_eld_dispose_value = NULL;
-}
-
-static ScrDyn *scr_eld_symbol_get(void *ptr, const ScrDyn *key) {
-  (void)ptr;
-  if (!scr_dyn_is_dispose_symbol(key)) return NULL;
-  if (scr_eld_dispose_value == NULL) {
-    ScrClosure *clo = scr_closure_new(NULL, 0);
-    scr_eld_dispose_value =
-        scr_dyn_new_func(clo, scr_eld_dispose_call, 0, "", "[Symbol.dispose]");
-    scr_atexit(scr_eld_dispose_teardown);
-  }
-  return scr_dyn_retain(scr_eld_dispose_value);
 }
 
 /* Node's event-loop-delay histogram has a lowest discernible value of 1000 ns

@@ -1,4 +1,0 @@
-{
-  "order": ["<repo>/tests/corpus/stream-to-async-streamable-unreflected.ts"],
-  "diags": []
-}

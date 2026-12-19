@@ -63,6 +63,10 @@ export function builtinClassRefOf(lowerer: Lowerer, expr: ts.Expression): Builti
  * (through parentheses and type assertions) or a named `Stats` import. */
 export function fsStatsClassRefOf(lowerer: Lowerer, expr: ts.Expression): boolean {
   const e = withoutParenthesesTypeWrappers(expr);
+  const named = ts.isIdentifier(e)
+    ? e.text === "Stats"
+    : ts.isPropertyAccessExpression(e) && !e.questionDotToken && e.name.text === "Stats";
+  if (!named) return false;
   const bi = ts.isIdentifier(e)
     ? lowerer.builtinImportOf(e)
     : ts.isPropertyAccessExpression(e) && !e.questionDotToken

@@ -7513,6 +7513,8 @@ static const ScrDyn *scr_h2_settings_view(const ScrDyn *record, ScrDyn **owned);
 static bool scr_h2_settings_validate(const ScrDyn *settings);
 static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after, uint8_t *payload);
 static void scr_h2_received_text(char *out, size_t cap, const ScrDyn *value);
+static void scr_h2_settings_type_error(const ScrDyn *value);
+static bool scr_h2_settings_names_a_setting(const ScrDyn *source);
 
 /* Sends this side's SETTINGS frame from a validated record (NULL leaves the
  * frame empty), recording the local record its ACK brings. */
@@ -8540,7 +8542,14 @@ static ScrArr *scr_h2_settings_key_snapshot(const ScrDyn *source) {
   ScrArr *names = scr_dyn_own_key_strs_all(source);
   if (names != NULL || scr_exc_pending()) return names;
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, 0);
-  if (source->kind != SCR_DYN_BYTES) return out;
+  if (source->kind != SCR_DYN_BYTES) {
+    if (scr_h2_settings_names_a_setting(source)) {
+      scr_arr_release(out);
+      scr_h2_settings_type_error(source);
+      return NULL;
+    }
+    return out;
+  }
   ScrDyn *keys = scr_dyn_get_own_property_names(source); /* +1 */
   if (keys == NULL) return out;
   for (size_t i = 0; i < keys->v.arr.len; i++) {
@@ -8557,6 +8566,24 @@ static ScrDyn *scr_h2_settings_member_read(const ScrDyn *settings, const char *k
   ScrDyn *value = scr_dyn_bytes_key_get(settings, name);
   scr_str_release(name);
   return value;
+}
+
+static bool scr_h2_settings_names_a_setting(const ScrDyn *source) {
+  static const char *const extra[] = {"maxHeaderSize", "customSettings"};
+  for (size_t i = 0; i < SCR_H2_NSETTINGS; i++) {
+    ScrDyn *value = scr_h2_settings_member_read(source, SCR_H2_SETTING_KEYS[i].key,
+                                                strlen(SCR_H2_SETTING_KEYS[i].key));
+    bool named = value != NULL && value->kind != SCR_DYN_UNDEF;
+    scr_dyn_release(value);
+    if (named) return true;
+  }
+  for (size_t i = 0; i < sizeof extra / sizeof *extra; i++) {
+    ScrDyn *value = scr_h2_settings_member_read(source, extra[i], strlen(extra[i]));
+    bool named = value != NULL && value->kind != SCR_DYN_UNDEF;
+    scr_dyn_release(value);
+    if (named) return true;
+  }
+  return false;
 }
 
 /* A settings record as a plain dynamic object, the way Node's object spread

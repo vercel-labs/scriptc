@@ -653,7 +653,7 @@ function writeRefusals(snapshot) {
   writeFileSync(publishedRefusalsPath, rendered);
 }
 
-function publicDetail(tier, signature) {
+function publicDetail(tier) {
   const source = tier.evidence ?? "";
   if (source === "derived:descendants") return "Derived from the exact API rows in this chapter.";
   if (tier.status === "island-served")
@@ -1056,9 +1056,6 @@ function publicDetail(tier, signature) {
     ) {
       return "Runs the operator over a readable's chunks with Node's concurrency, highWaterMark, signal and AbortSignal options, written inline or passed as a value, settling, rejecting and cleaning up as Node does.";
     }
-    if (signature === "`readable[Symbol.for('Stream.toAsyncStreamable')]()`") {
-      return "The member exists on every readable and its call throws Node's ERR_STREAM_ITER_MISSING_FLAG, exactly as Node does in a process without --experimental-stream-iter, which a compiled binary cannot pass; the flagged stream/iter async iteration itself remains unsupported.";
-    }
     if (
       source.startsWith("compiler-feature:stream.") ||
       source.startsWith("compiler-feature:webstreams.")
@@ -1192,9 +1189,6 @@ function publicDetail(tier, signature) {
       return tier.status === "supported"
         ? "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http2 subset.";
-    }
-    if (source.startsWith("compiler-feature:tty.")) {
-      return "The stdin terminal's mode: setRawMode applies libuv's raw ('raw') and binary-safe I/O ('io') termios states, and rawMode reports the mode the last call left, undefined on a pipe.";
     }
     return "Implemented for the documented scriptc module-loader subset.";
   }
@@ -1479,7 +1473,7 @@ function publicSnapshot(snapshot) {
       nodeStability: row.nodeStability,
       static: {
         status: row.static.status,
-        detail: publicDetail(row.static, row.signature),
+        detail: publicDetail(row.static),
         verification: verificationBasis(row.static),
       },
     })),

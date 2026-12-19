@@ -915,55 +915,6 @@ static bool scr_ws_on_sock_err(void *ctx, ScrStr *msg) {
   return true;
 }
 
-/** Node reports a WebSocket send's unreadable Blob body asynchronously: send
- * returns first, and the DOMException surfaces as an uncaught error on the
- * turn's own tick (undici reads the body off the send's stack). A send
- * queues its captured exception here, in send order, and one raw tick per
- * entry re-raises it as the loop settles uncaught exceptions. */
-typedef struct ScrWsLateError {
-  struct ScrWsLateError *next;
-  ScrCaught *caught;
-} ScrWsLateError;
-
-static SCR_TL ScrWsLateError *scr_ws_late_head = NULL;
-static SCR_TL ScrWsLateError *scr_ws_late_tail = NULL;
-static SCR_TL bool scr_ws_late_scheduled = false;
-
-static void scr_ws_late_raise(void);
-
-static void scr_ws_late_push(ScrCaught *caught) {
-  ScrWsLateError *node = malloc(sizeof *node);
-  if (node == NULL) {
-    scr_rethrow(caught);
-    scr_caught_release(caught);
-    return;
-  }
-  node->next = NULL;
-  node->caught = caught;
-  if (scr_ws_late_tail != NULL) scr_ws_late_tail->next = node;
-  else scr_ws_late_head = node;
-  scr_ws_late_tail = node;
-  if (scr_ws_late_scheduled) return;
-  scr_ws_late_scheduled = true;
-  scr_next_tick_raw(scr_ws_late_raise);
-}
-
-static void scr_ws_late_raise(void) {
-  ScrWsLateError *node = scr_ws_late_head;
-  scr_ws_late_head = node->next;
-  if (scr_ws_late_head == NULL) scr_ws_late_tail = NULL;
-  scr_ws_late_scheduled = false;
-  ScrCaught *caught = node->caught;
-  free(node);
-  if (scr_ws_late_head != NULL) {
-    scr_ws_late_scheduled = true;
-    scr_next_tick_raw(scr_ws_late_raise);
-  }
-  scr_rethrow(caught);
-  scr_caught_release(caught);
-  scr_promise_release(scr_promise_rejected_pending());
-}
-
 /* ── the member surface ────────────────────────────────────────────── */
 
 static bool scr_ws_method_is(const char *method, const char *want) {
@@ -1003,19 +954,10 @@ static ScrDyn *scr_ws_invoke(void *ptr, ScrDyn *self, const char *method, ScrDyn
       scr_dyn_release(materialized);
       return out;
     }
-    if (value->kind == SCR_DYN_HANDLE &&
-        (value->v.handle.tag == SCR_DYNH_BLOB || value->v.handle.tag == SCR_DYNH_FILE)) {
-      ScrBytes *bytes = NULL;
-      ScrStr *type = NULL;
-      if (!scr_blob_body_info(value, &bytes, &type)) {
-        if (!scr_exc_pending()) return NULL;
-        scr_ws_late_push(scr_exc_take());
-        return scr_dyn_retain(scr_dyn_undefined());
-      }
-      scr_str_release(type);
-      scr_ws_send_frame(ws, SCR_WS_OP_BINARY, (const unsigned char *)bytes->data, (size_t)bytes->len);
-      scr_bytes_release(bytes);
-      return scr_dyn_retain(scr_dyn_undefined());
+    if (value->kind == SCR_DYN_HANDLE && value->v.handle.tag == SCR_DYNH_BLOB) {
+      static const char message[] = "Sending a Blob has no lowering yet";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+      return NULL;
     }
     if (value->kind == SCR_DYN_BYTES || scr_buffer_storage_is(value)) {
       ScrBytes *view = scr_bytes_buffer_source(value);

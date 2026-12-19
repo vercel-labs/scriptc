@@ -868,6 +868,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.fstatSync": "scr_fs_fstat",
   // The checked-dynamic Stats object's fields, copied back into a snapshot
   // (the typed slot a run-time option ladder's answer flows into).
+  "stats.isDyn": "scr_stats_is_dyn",
   "fs.statsFromDyn": "scr_stats_from_dyn",
   "fs.statsFromDynOpt": "scr_stats_from_dyn_opt",
   "fs.fchmodSync": "scr_fs_fchmod",
@@ -1914,10 +1915,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "worker.broadcastChannel": "scr_worker_broadcast_channel",
   "event.broadcastInstall": "scr_et_broadcast_install",
   "process.stdinDestroy": "scr_process_stdin_destroy",
-  "process.stdinSetRawMode": "scr_process_stdin_set_raw_mode_bool",
-  "process.stdinSetRawModeNamed": "scr_process_stdin_set_raw_mode_named",
-  "process.stdinSetRawModeValue": "scr_process_stdin_set_raw_mode_value",
-  "process.stdinRawMode": "scr_process_stdin_raw_mode",
+  "process.stdinSetRawMode": "scr_process_stdin_set_raw_mode",
   "stdin.pause": "scr_stdin_pause",
   "stdin.resume": "scr_stdin_resume",
   "stdin.ref": "scr_stdin_ref",

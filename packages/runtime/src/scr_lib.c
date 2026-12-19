@@ -8033,45 +8033,16 @@ static double scr_process_dimension(double fd, bool rows) {
 double scr_process_columns(double fd) { return scr_process_dimension(fd, false); }
 double scr_process_rows(double fd) { return scr_process_dimension(fd, true); }
 
-/* process.stdin.setRawMode(mode). TTY stdin: libuv's termios mode —
- * setRawMode(true)/'raw' is UV_TTY_MODE_RAW, 'io' is UV_TTY_MODE_IO, and
+/* process.stdin.setRawMode(mode). TTY stdin: libuv's UV_TTY_MODE_RAW
+ * termios flag set — exactly what Node's setRawMode(true) applies — and
  * setRawMode(false) restores the termios saved at the first raw entry
  * (libuv's orig_termios), a no-op when raw mode was never entered.
  * NON-TTY stdin: Node's process.stdin is a Socket with no setRawMode
  * member at all, so the call throws Node's exact catchable TypeError.
- * A TTY call records the mode for process.stdin.isRaw and rawMode. */
+ * A TTY call records the mode for process.stdin.isRaw. */
+static SCR_TL bool scr_stdin_raw;
 
-/* Which of the three states the last TTY call entered: Node's rawMode, and
- * the one record the name comes from. A call that threw leaves it alone, so
- * isRaw and rawMode always agree. */
-static SCR_TL ScrStdinMode scr_stdin_mode;
-
-bool scr_process_stdin_raw(void) { return scr_stdin_mode != SCR_STDIN_MODE_COOKED; }
-
-double scr_process_stdin_raw_mode(void) {
-  return scr_process_is_tty(0) ? (double)scr_stdin_mode : -1.0;
-}
-
-/* The name rawMode carries for the mode recorded above (+1). */
-ScrStr *scr_process_stdin_raw_mode_name(void) {
-  const bool io = scr_stdin_mode == SCR_STDIN_MODE_IO;
-  return scr_str_new(io ? "io" : "raw", io ? 2 : 3);
-}
-
-#if defined(_WIN32)
-/* Node's failed setRawMode: the ErrnoException uv_tty_set_mode returns. */
-static void scr_stdin_set_raw_fail(const char *code, int error_number) {
-  char text[48];
-  int n = snprintf(text, sizeof text, "setRawMode %s", code);
-  ScrStr *message = scr_str_new(text, n > 0 ? (size_t)n : 0);
-  ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
-  scr_str_release(message);
-  scr_error_set_code(error, code);
-  error->system_errno = error_number;
-  error->system_call = scr_str_new("setRawMode", 10);
-  scr_throw_obj(error, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
-}
-#endif
+bool scr_process_stdin_raw(void) { return scr_stdin_raw; }
 
 #ifdef _WIN32
 static SCR_TL DWORD scr_stdin_cooked;
@@ -8113,15 +8084,16 @@ void scr_process_stdin_restore_mode(void) {
   (void)SetConsoleMode(h, scr_stdin_cooked);
 }
 
-bool scr_process_stdin_set_raw_mode(bool raw) {
+void scr_process_stdin_set_raw_mode(bool raw) {
   if (!isatty(0)) {
     const char msg[] = "process.stdin.setRawMode is not a function";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-    return false;
+    return;
   }
+  scr_stdin_raw = raw;
   HANDLE h = (HANDLE)_get_osfhandle(0);
   DWORD mode;
-  if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return false;
+  if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return;
   /* libuv's uv_tty_set_mode: raw mode assigns ENABLE_WINDOW_INPUT and
    * ENABLE_VIRTUAL_TERMINAL_INPUT (retried without the VT flag on consoles
    * that reject it), and setRawMode(false) assigns the cooked trio. The
@@ -8131,18 +8103,23 @@ bool scr_process_stdin_set_raw_mode(bool raw) {
       scr_stdin_cooked = mode;
       scr_stdin_cooked_saved = true;
     }
-    return scr_stdin_console_apply(scr_stdin_console_set, h, true);
+    (void)scr_stdin_console_apply(scr_stdin_console_set, h, true);
+  } else if (scr_stdin_cooked_saved) {
+    (void)scr_stdin_console_apply(scr_stdin_console_set, h, false);
   }
-  if (!scr_stdin_cooked_saved) return true;
-  return scr_stdin_console_apply(scr_stdin_console_set, h, false);
 }
 #elif defined(__wasi__)
 void scr_process_stdin_restore_mode(void) {}
+
+void scr_process_stdin_set_raw_mode(bool raw) {
+  (void)raw;
+  const char msg[] = "process.stdin.setRawMode is not a function";
+  scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+}
 #else
 static SCR_TL struct termios scr_stdin_cooked;
 static SCR_TL struct stat scr_stdin_cooked_stat;
 static SCR_TL bool scr_stdin_cooked_saved = false;
-static SCR_TL struct termios scr_stdin_entry;
 
 /* libuv's uv_tty_reset_mode, which Node runs from its teardown: the mode
  * the terminal was in when raw mode was first entered comes back when the
@@ -8172,140 +8149,40 @@ void scr_process_stdin_restore_mode(void) {
   (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
-/* libuv's uv_tty_set_mode: the terminal is snapshotted when the session
- * leaves cooked mode and every raw recipe starts from that snapshot, a mode
- * the terminal is already in is skipped, and a refused tcgetattr or
- * tcsetattr (EINTR retried) leaves the recorded mode alone. UV_TTY_MODE_RAW
- * keeps output processing; UV_TTY_MODE_IO is cfmakeraw, which turns it off. */
-static bool scr_stdin_platform_enter(ScrStdinMode mode) {
-  if (!scr_process_is_tty(0)) {
+void scr_process_stdin_set_raw_mode(bool raw) {
+  if (!isatty(0)) {
     const char msg[] = "process.stdin.setRawMode is not a function";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-    return false;
+    return;
   }
-  if (scr_stdin_mode == mode) return true;
-  if (scr_stdin_mode == SCR_STDIN_MODE_COOKED) {
-    int entered;
-    do {
-      entered = tcgetattr(0, &scr_stdin_entry);
-    } while (entered == -1 && errno == EINTR);
-    if (entered != 0) return false;
+  scr_stdin_raw = raw;
+  if (raw) {
+    struct termios t;
+    if (tcgetattr(0, &t) != 0) return;
     if (!scr_stdin_cooked_saved) {
+      /* The descriptor's identity goes with the mode: the restore must not
+       * write it onto a different file that took fd 0 later. A descriptor
+       * that cannot be identified is still made raw, just not restored. */
       struct stat st;
       if (fstat(0, &st) == 0) {
-        scr_stdin_cooked = scr_stdin_entry;
+        scr_stdin_cooked = t;
         scr_stdin_cooked_stat = st;
         scr_stdin_cooked_saved = true;
       }
     }
-  }
-  struct termios t = scr_stdin_entry;
-  if (mode == SCR_STDIN_MODE_RAW) {
+    /* libuv uv__tty_make_raw (UV_TTY_MODE_RAW) */
     t.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
     t.c_oflag |= (tcflag_t)ONLCR;
     t.c_cflag |= (tcflag_t)CS8;
     t.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
     t.c_cc[VMIN] = 1;
     t.c_cc[VTIME] = 0;
-  } else if (mode == SCR_STDIN_MODE_IO) {
-    t.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
-    t.c_oflag &= (tcflag_t)~OPOST;
-    t.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
-    t.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
-    t.c_cflag |= (tcflag_t)CS8;
-    t.c_cc[VMIN] = 1;
-    t.c_cc[VTIME] = 0;
+    (void)tcsetattr(0, TCSADRAIN, &t);
+  } else if (scr_stdin_cooked_saved) {
+    (void)tcsetattr(0, TCSADRAIN, &scr_stdin_cooked);
   }
-  int rc;
-  do {
-    rc = tcsetattr(0, TCSADRAIN, &t);
-  } while (rc == -1 && errno == EINTR);
-  return rc == 0;
 }
 #endif /* _WIN32 */
-
-#if defined(_WIN32)
-/* libuv has no binary-safe console mode: uv_tty_set_mode answers UV_ENOTSUP
- * for UV_TTY_MODE_IO, which the call throws without touching isRaw or
- * rawMode. */
-static bool scr_stdin_platform_enter(ScrStdinMode mode) {
-  if (mode == SCR_STDIN_MODE_IO) {
-    if (!scr_process_is_tty(0)) {
-      const char msg[] = "process.stdin.setRawMode is not a function";
-      scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-      return false;
-    }
-    scr_stdin_set_raw_fail("ENOTSUP", -4049);
-    return false;
-  }
-  return scr_process_stdin_set_raw_mode(mode == SCR_STDIN_MODE_RAW);
-}
-#elif defined(__wasi__)
-static bool scr_stdin_platform_enter(ScrStdinMode mode) {
-  (void)mode;
-  const char msg[] = "process.stdin.setRawMode is not a function";
-  scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-  return false;
-}
-#endif
-
-/* The one place a setRawMode call lands: the platform arm applies the state,
- * and the mode is recorded for isRaw and rawMode only when it took. */
-static void scr_stdin_enter(ScrStdinMode mode) {
-  if (!scr_stdin_platform_enter(mode)) return;
-  scr_stdin_mode = mode;
-}
-
-/* The mode a string argument names, or false when it names none. */
-static bool scr_stdin_mode_named(const ScrStr *mode, ScrStdinMode *out) {
-  if (mode->len == 3 && memcmp(mode->data, "raw", 3) == 0) *out = SCR_STDIN_MODE_RAW;
-  else if (mode->len == 2 && memcmp(mode->data, "io", 2) == 0) *out = SCR_STDIN_MODE_IO;
-  else return false;
-  return true;
-}
-
-/* errors.js's ERR_INVALID_ARG_VALUE for a mode string that names no mode. */
-static void scr_stdin_mode_argument_fail(const ScrStr *mode) {
-  ScrStr *shown = scr_str_inspect_value((ScrStr *)mode);
-  ScrJsonBuf b;
-  scr_jb_init(&b);
-  scr_jb_puts(&b, "The argument 'mode' must be true, false, 'raw', or 'io'. Received ");
-  scr_jb_put_str(&b, shown);
-  ScrStr *msg = scr_jb_finish(&b);
-  scr_str_release(shown);
-  scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_ARG_VALUE");
-  scr_str_release(msg);
-}
-
-void scr_process_stdin_set_raw_mode_bool(bool raw) {
-  scr_stdin_enter(raw ? SCR_STDIN_MODE_RAW : SCR_STDIN_MODE_COOKED);
-}
-
-/* A string argument checks the member first, as Node does: on a pipe the
- * call is the is-not-a-function TypeError whatever the string says. */
-void scr_process_stdin_set_raw_mode_named(const ScrStr *mode) {
-  if (!scr_process_is_tty(0)) {
-    const char msg[] = "process.stdin.setRawMode is not a function";
-    scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-    return;
-  }
-  ScrStdinMode selected;
-  if (!scr_stdin_mode_named(mode, &selected)) {
-    scr_stdin_mode_argument_fail(mode);
-    return;
-  }
-  scr_stdin_enter(selected);
-}
-
-/* The dynamic call: a string argument names a mode (or is Node's
- * ERR_INVALID_ARG_VALUE), and every other value is Node's truthiness. */
-void scr_process_stdin_set_raw_mode_value(const ScrDyn *mode) {
-  if (mode->kind == SCR_DYN_STR) {
-    scr_process_stdin_set_raw_mode_named(mode->v.str);
-    return;
-  }
-  scr_process_stdin_set_raw_mode_bool(scr_dyn_truthy(mode));
-}
 
 /* Node's destroy() tears down the stream: the events unit (scr_events.c)
  * drops every stdin listener, stops watching fd 0, and ends a running
@@ -8350,12 +8227,19 @@ void scr_stats_release_v(void *p) { scr_stats_release(p); }
 #define SCR_STATS_IFLNK 0xA000u
 #define SCR_STATS_IFSOCK 0xC000u
 
+/* The mode bits the value carries: a checked-dynamic value keeps the number
+ * Node stores, and its bit test goes through ToUint32 like Node's. */
+static uint32_t scr_stats_mode_bits(const ScrStats *s) {
+  if (s->numbers) return scr_to_uint32(s->nums[SCR_STATS_MODE]);
+  return (uint32_t)s->fields[SCR_STATS_MODE];
+}
+
 static bool scr_stats_type_is(const ScrStats *s, unsigned type) {
 #ifdef _WIN32
   /* Node answers false for the types Windows does not have. */
   if (type == SCR_STATS_IFIFO || type == SCR_STATS_IFBLK || type == SCR_STATS_IFSOCK) return false;
 #endif
-  return (s->fields[SCR_STATS_MODE] & SCR_STATS_IFMT) == type;
+  return (scr_stats_mode_bits(s) & SCR_STATS_IFMT) == type;
 }
 
 bool scr_stats_is_file(ScrStats *s) { return s->is_file; }
@@ -8365,19 +8249,27 @@ bool scr_stats_is_block_device(ScrStats *s) { return scr_stats_type_is(s, SCR_ST
 bool scr_stats_is_character_device(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFCHR); }
 bool scr_stats_is_fifo(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFIFO); }
 bool scr_stats_is_socket(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFSOCK); }
-double scr_stats_dev(ScrStats *s) { return (double)s->fields[SCR_STATS_DEV]; }
-double scr_stats_mode(ScrStats *s) { return (double)s->fields[SCR_STATS_MODE]; }
-double scr_stats_nlink(ScrStats *s) { return (double)s->fields[SCR_STATS_NLINK]; }
-double scr_stats_uid(ScrStats *s) { return (double)s->fields[SCR_STATS_UID]; }
-double scr_stats_gid(ScrStats *s) { return (double)s->fields[SCR_STATS_GID]; }
-double scr_stats_rdev(ScrStats *s) { return (double)s->fields[SCR_STATS_RDEV]; }
-double scr_stats_blksize(ScrStats *s) { return (double)s->fields[SCR_STATS_BLKSIZE]; }
-double scr_stats_ino(ScrStats *s) { return (double)s->fields[SCR_STATS_INO]; }
-double scr_stats_size(ScrStats *s) { return (double)s->fields[SCR_STATS_SIZE]; }
-double scr_stats_blocks(ScrStats *s) { return (double)s->fields[SCR_STATS_BLOCKS]; }
+/* The integers as the value carried them: Node stores the numbers it was
+ * given, so a fractional or non-finite one reads back unchanged. */
+static double scr_stats_int(const ScrStats *s, size_t index) {
+  if (s->numbers) return s->nums[index];
+  return (double)s->fields[index];
+}
+
+double scr_stats_dev(ScrStats *s) { return scr_stats_int(s, SCR_STATS_DEV); }
+double scr_stats_mode(ScrStats *s) { return scr_stats_int(s, SCR_STATS_MODE); }
+double scr_stats_nlink(ScrStats *s) { return scr_stats_int(s, SCR_STATS_NLINK); }
+double scr_stats_uid(ScrStats *s) { return scr_stats_int(s, SCR_STATS_UID); }
+double scr_stats_gid(ScrStats *s) { return scr_stats_int(s, SCR_STATS_GID); }
+double scr_stats_rdev(ScrStats *s) { return scr_stats_int(s, SCR_STATS_RDEV); }
+double scr_stats_blksize(ScrStats *s) { return scr_stats_int(s, SCR_STATS_BLKSIZE); }
+double scr_stats_ino(ScrStats *s) { return scr_stats_int(s, SCR_STATS_INO); }
+double scr_stats_size(ScrStats *s) { return scr_stats_int(s, SCR_STATS_SIZE); }
+double scr_stats_blocks(ScrStats *s) { return scr_stats_int(s, SCR_STATS_BLOCKS); }
 
 /* Node's msFromTimeSpec: seconds * 1000 + nanoseconds / 1e6. */
 static double scr_stats_ms(const ScrStats *s, int which) {
+  if (s->numbers) return s->nums[SCR_STATS_FIELDS + which];
   return (double)s->sec[which] * 1000.0 + (double)s->nsec[which] / 1e6;
 }
 
@@ -9595,72 +9487,107 @@ ScrDyn *scr_dirent_dyn(ScrStr *name, ScrStr *parent, double kind) {
 
 /* ── checked-dynamic Stats values back to the snapshot ─────────────── */
 
-/* One integer member of a dynamic Stats object: a number member (Stats) and
- * a bigint member (BigIntStats) name the same snapshot field. */
-static bool scr_stats_dyn_field(const ScrDyn *object, const char *name, uint64_t *out) {
-  ScrDyn *value = scr_dyn_obj_get(object, name, strlen(name));
+/* Whether `object`'s prototype chain holds the Stats prototype the stat calls'
+ * ladder answers (and, for a typed slot, the BigIntStats one beside it) —
+ * Node's brand, Proxy [[GetPrototypeOf]] traps included. */
+static bool scr_stats_branded(const ScrDyn *object, bool bigint_too) {
+  switch (object->kind) {
+  case SCR_DYN_OBJ:
+  case SCR_DYN_ARR:
+  case SCR_DYN_FUNC:
+  case SCR_DYN_PROXY:
+    break;
+  default:
+    return false;
+  }
+  ScrDyn *current = scr_dyn_get_prototype((ScrDyn *)object);
+  bool branded = false;
+  while (current != NULL && current->kind != SCR_DYN_NULL) {
+    if (current == scr_stats_protos[0] || (bigint_too && current == scr_stats_protos[1])) {
+      branded = true;
+      break;
+    }
+    ScrDyn *next = scr_dyn_get_prototype(current);
+    scr_dyn_release(current);
+    current = next;
+  }
+  scr_dyn_release(current);
+  return branded;
+}
+
+/* One integer member of a dynamic Stats object: a number member (Stats) is
+ * kept as the double Node stores, a bigint member (BigIntStats) as the exact
+ * integer its BigInt64Array holds. */
+static bool scr_stats_dyn_field(const ScrDyn *object, const char *name, ScrStats *s, size_t index) {
+  ScrDyn *value = scr_dyn_obj_read(object, name, strlen(name));
   if (!value) return false;
+  bool ok = true;
   if (value->kind == SCR_DYN_NUM) {
-    *out = (uint64_t)value->v.num;
-    return true;
+    s->numbers = true;
+    s->nums[index] = value->v.num;
+  } else if (value->kind == SCR_DYN_BIGINT) {
+    s->fields[index] = (uint64_t)scr_bigint_to_i64(value->v.bigint);
+    s->nums[index] = (double)s->fields[index];
+  } else {
+    ok = false;
   }
-  if (value->kind == SCR_DYN_BIGINT) {
-    *out = (uint64_t)scr_bigint_to_i64(value->v.bigint);
-    return true;
-  }
-  return false;
+  scr_dyn_release(value);
+  return ok;
 }
 
 /* One timestamp: a BigIntStats object carries the exact nanoseconds, a
- * number Stats object the millisecond value Node computes from them
- * (msFromTimeSpec: sec * 1000 + nsec / 1e6), which this inverts. */
-static bool scr_stats_dyn_time(const ScrDyn *object, int which, int64_t *sec, int64_t *nsec) {
+ * number Stats object the millisecond member Node computes from them
+ * (msFromTimeSpec: sec * 1000 + nsec / 1e6), kept as the double it is. */
+static bool scr_stats_dyn_time(const ScrDyn *object, int which, ScrStats *s) {
   char name[16];
   int len = snprintf(name, sizeof name, "%sNs", scr_stats_date_names[which]);
-  ScrDyn *value = scr_dyn_obj_get(object, name, (size_t)len);
+  ScrDyn *value = scr_dyn_obj_read(object, name, (size_t)len);
   if (value && value->kind == SCR_DYN_BIGINT) {
     /* nsFromTimeSpecBigInt: the BigInt quotient and remainder. */
     int64_t ns = scr_bigint_to_i64(value->v.bigint);
     int64_t q = ns / INT64_C(1000000000);
-    *sec = q;
-    *nsec = ns - q * INT64_C(1000000000);
+    s->sec[which] = q;
+    s->nsec[which] = ns - q * INT64_C(1000000000);
+    scr_dyn_release(value);
     return true;
   }
+  scr_dyn_release(value);
   len = snprintf(name, sizeof name, "%sMs", scr_stats_date_names[which]);
-  value = scr_dyn_obj_get(object, name, (size_t)len);
+  value = scr_dyn_obj_read(object, name, (size_t)len);
+  bool ok = true;
   if (value && value->kind == SCR_DYN_NUM) {
-    double ms = value->v.num;
-    double whole = floor(ms / 1000.0);
-    *sec = (int64_t)whole;
-    *nsec = (int64_t)llround((ms - whole * 1000.0) * 1e6);
-    return true;
+    s->numbers = true;
+    s->nums[SCR_STATS_FIELDS + which] = value->v.num;
+  } else if (value && value->kind == SCR_DYN_BIGINT) {
+    int64_t ms = scr_bigint_to_i64(value->v.bigint);
+    s->sec[which] = ms / 1000;
+    s->nsec[which] = (ms % 1000) * INT64_C(1000000);
+  } else {
+    ok = false;
   }
-  return false;
+  scr_dyn_release(value);
+  return ok;
 }
 
 /* A typed Stats slot taking a value the compiler held as a checked-dynamic
  * value: the stat calls' run-time options ladder answers Node's Stats or
  * BigIntStats object (the member table its `bigint` option chose), and this
- * copies the object's fields into the snapshot handle the typed members
- * read. The object's prototype is the brand: anything else is a value the
- * slot's type cannot hold, the same TypeError the other checked
- * conversions throw. */
+ * copies the object's members into the snapshot handle the typed members
+ * read. Anything outside the brand is a value the slot's type cannot hold,
+ * the same TypeError the other checked conversions throw. */
 ScrStats *scr_stats_from_dyn(const ScrDyn *object) {
   static const char *const names[SCR_STATS_FIELDS] = {
     "dev", "mode", "nlink", "uid", "gid", "rdev", "blksize", "ino", "size", "blocks",
   };
-  bool branded =
-    object->kind == SCR_DYN_OBJ &&
-    (object->prototype == scr_stats_protos[0] || object->prototype == scr_stats_protos[1]);
-  if (branded) {
+  if (scr_stats_branded(object, true)) {
     ScrStats *s = scr_stats_new();
     for (size_t i = 0; i < SCR_STATS_FIELDS; i++) {
-      if (!scr_stats_dyn_field(object, names[i], &s->fields[i])) goto fail;
+      if (!scr_stats_dyn_field(object, names[i], s, i)) goto fail;
     }
     for (int i = 0; i < 4; i++) {
-      if (!scr_stats_dyn_time(object, i, &s->sec[i], &s->nsec[i])) goto fail;
+      if (!scr_stats_dyn_time(object, i, s)) goto fail;
     }
-    unsigned type = (unsigned)(s->fields[SCR_STATS_MODE] & SCR_STATS_IFMT);
+    unsigned type = (unsigned)(scr_stats_mode_bits(s) & SCR_STATS_IFMT);
     s->is_file = type == SCR_STATS_IFREG;
     s->is_dir = type == SCR_STATS_IFDIR;
     s->is_symlink = type == SCR_STATS_IFLNK;
@@ -9668,9 +9595,14 @@ ScrStats *scr_stats_from_dyn(const ScrDyn *object) {
   fail:
     scr_stats_release(s);
   }
+  if (scr_exc_pending()) return NULL;
   scr_dyn_check_fail(NULL, "Stats", object);
   return NULL;
 }
+
+/* `x instanceof fs.Stats` over a value only the runtime knows: true for the
+ * stat calls' answer, a descendant of it, and a Proxy over either. */
+bool scr_stats_is_dyn(const ScrDyn *value) { return scr_stats_branded(value, false); }
 
 /* The same extraction for a `Stats | undefined` slot: the ladder answers the
  * dynamic undefined for a missing entry whose stat was suppressed. */

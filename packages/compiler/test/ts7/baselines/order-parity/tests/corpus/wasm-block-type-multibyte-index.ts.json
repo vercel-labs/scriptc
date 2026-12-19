@@ -1,6 +1,0 @@
-{
- "order": [
-  "<repo>/tests/corpus/wasm-block-type-multibyte-index.ts"
- ],
- "diags": []
-}

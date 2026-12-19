@@ -2754,7 +2754,14 @@ static size_t scr_napi_bytes_bucket(const ScrBytes *b) {
  * clones and workers keep the store, so its deleter belongs to the store's
  * reference count. The last release may run on any thread, so this list and
  * its lock are process-wide. */
-static ScrNapiBytesFinalizer *scr_napi_shared_finalizers;
+/* Bucketed by store address, for the same reason the wrapper registry is: a
+ * store's disposal must not walk every shared buffer's finalizers. */
+#define SCR_NAPI_SHARED_BUCKETS 256u
+static ScrNapiBytesFinalizer *scr_napi_shared_buckets[SCR_NAPI_SHARED_BUCKETS];
+
+static size_t scr_napi_shared_bucket(const ScrSharedBytes *storage) {
+  return ((uintptr_t)storage >> 4) % SCR_NAPI_SHARED_BUCKETS;
+}
 #if defined(_WIN32)
 static SRWLOCK scr_napi_shared_lock = SRWLOCK_INIT;
 #define SCR_NAPI_SHARED_LOCK() AcquireSRWLockExclusive(&scr_napi_shared_lock)
@@ -2779,11 +2786,12 @@ static void scr_napi_unlink_bytes_finalizer(ScrNapiBytesFinalizer *f) {
 static ScrNapiBytesFinalizer *scr_napi_take_shared_finalizers(ScrSharedBytes *storage) {
   ScrNapiBytesFinalizer *due = NULL;
   SCR_NAPI_SHARED_LOCK();
-  for (ScrNapiBytesFinalizer *f = scr_napi_shared_finalizers; f != NULL;) {
+  ScrNapiBytesFinalizer **head = &scr_napi_shared_buckets[scr_napi_shared_bucket(storage)];
+  for (ScrNapiBytesFinalizer *f = *head; f != NULL;) {
     ScrNapiBytesFinalizer *next = f->next;
     if (f->shared == storage) {
       if (f->prev) f->prev->next = f->next;
-      else scr_napi_shared_finalizers = f->next;
+      else *head = f->next;
       if (f->next) f->next->prev = f->prev;
       f->next = due;
       f->prev = NULL;
@@ -2917,9 +2925,10 @@ static bool scr_napi_register_shared_finalizer(ScrSharedBytes *storage, node_api
    * the store's last reference must find the deleter listed. */
   scr_napi_shared_dispose_hook = scr_napi_on_shared_dispose;
   SCR_NAPI_SHARED_LOCK();
-  f->next = scr_napi_shared_finalizers;
-  if (scr_napi_shared_finalizers != NULL) scr_napi_shared_finalizers->prev = f;
-  scr_napi_shared_finalizers = f;
+  ScrNapiBytesFinalizer **head = &scr_napi_shared_buckets[scr_napi_shared_bucket(storage)];
+  f->next = *head;
+  if (*head != NULL) (*head)->prev = f;
+  *head = f;
   SCR_NAPI_SHARED_UNLOCK();
   return true;
 }

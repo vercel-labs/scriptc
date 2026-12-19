@@ -86,6 +86,16 @@ extern napi_status napi_create_external_arraybuffer(napi_env env, void *external
                                                     void (*finalize_cb)(napi_env env, void *data,
                                                                         void *hint),
                                                     void *finalize_hint, napi_value *result);
+typedef struct napi_handle_scope__ *napi_handle_scope;
+extern napi_status node_api_create_external_sharedarraybuffer(napi_env env, void *external_data,
+                                                               size_t byte_length,
+                                                               void (*finalize_cb)(napi_env env,
+                                                                                   void *data,
+                                                                                   void *hint),
+                                                               void *finalize_hint,
+                                                               napi_value *result);
+extern napi_status napi_open_handle_scope(napi_env env, napi_handle_scope *result);
+extern napi_status napi_close_handle_scope(napi_env env, napi_handle_scope scope);
 extern napi_status napi_set_named_property(napi_env env, napi_value object, const char *utf8name,
                                            napi_value value);
 extern napi_status napi_add_env_cleanup_hook(napi_env env, void (*fun)(void *arg), void *arg);
@@ -536,6 +546,70 @@ static void outside_case(napi_env env, napi_value name) {
 }
 #endif
 
+/* A large batch of external shared buffers, all alive at once, then dropped:
+ * each store's deleter must find its own finalizers without walking every
+ * store's, so the batch is linear in its size. */
+static int shared_batch_disposed;
+
+static void wrapper_batch_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  free(data);
+}
+
+static void shared_batch_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  shared_batch_disposed++;
+  free(data);
+}
+
+static void shared_batch_case(napi_env env, napi_value name) {
+  (void)name;
+  enum { COUNT = 20000 };
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return;
+  for (int i = 0; i < COUNT; i++) {
+    void *storage = malloc(4);
+    napi_value sab = NULL;
+    if (storage == NULL ||
+        node_api_create_external_sharedarraybuffer(env, storage, 4, shared_batch_finalize, NULL,
+                                                   &sab) != napi_ok) {
+      free(storage);
+      break;
+    }
+  }
+  struct timespec start, end;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  napi_close_handle_scope(env, scope);
+  clock_gettime(CLOCK_MONOTONIC, &end);
+  double elapsed = (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+                   (double)(end.tv_nsec - start.tv_nsec) / 1000000.0;
+  printf("p16 shared disposed=%d elapsed_ms=%.0f\n", shared_batch_disposed, elapsed);
+  fflush(stdout);
+
+  /* The same batch of plain external buffers, whose registry is already keyed
+   * by the wrapper's address. */
+  napi_handle_scope wrappers = NULL;
+  if (napi_open_handle_scope(env, &wrappers) != napi_ok) return;
+  for (int i = 0; i < COUNT; i++) {
+    void *storage = malloc(4);
+    napi_value ab = NULL;
+    if (storage == NULL ||
+        napi_create_external_arraybuffer(env, storage, 4, wrapper_batch_finalize, NULL, &ab) != napi_ok) {
+      free(storage);
+      break;
+    }
+  }
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  napi_close_handle_scope(env, wrappers);
+  clock_gettime(CLOCK_MONOTONIC, &end);
+  elapsed = (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+            (double)(end.tv_nsec - start.tv_nsec) / 1000000.0;
+  printf("p16 wrapper disposed=20000 elapsed_ms=%.0f\n", elapsed);
+  fflush(stdout);
+}
+
 /* An external buffer whose storage an environment cleanup hook reads: the
  * hook runs before the finalizer that frees the storage, as in Node, where the
  * cleanup hooks run before the remaining handles are collected. */
@@ -599,6 +673,11 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
 #ifndef _WIN32
     hook_release_case(env, name);
 #endif
+    return exports;
+  }
+  if (getenv("NAPI_FIXTURE_MODE") != NULL &&
+      strcmp(getenv("NAPI_FIXTURE_MODE"), "shared-batch") == 0) {
+    shared_batch_case(env, name);
     return exports;
   }
   if (getenv("NAPI_FIXTURE_MODE") != NULL &&

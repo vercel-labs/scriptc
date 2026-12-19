@@ -117,6 +117,31 @@ beforeAll(async () => {
  * host starts, so it asserts our output and not Node's: Node aborts the
  * process when a producer releases a function its abort already finalized. */
 test.skipIf(process.platform === "win32")(
+  "releasing a large batch of external buffers stays linear",
+  async () => {
+    // 20,000 shared stores and 20,000 plain wrappers alive at once, then
+    // dropped: a registry scanned per store makes the shared batch quadratic
+    // (about 1.3 s in the sanitized build before the change), so each store's
+    // finalizers have to be found by its address. The plain wrappers are the
+    // same batch against the registry that was already keyed that way, and
+    // the bound is generous enough for the sanitized lane's slower runs.
+    const native = await execFileAsync(bin, [addon], {
+      timeout: 120_000,
+      env: { ...process.env, NAPI_FIXTURE_MODE: "shared-batch", ASAN_OPTIONS: "detect_leaks=0" },
+    });
+    expect(native.stderr).toBe("");
+    const lines = native.stdout.trimEnd().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^p16 shared disposed=20000 elapsed_ms=\d+$/);
+    expect(lines[1]).toMatch(/^p16 wrapper disposed=20000 elapsed_ms=\d+$/);
+    const elapsed = (line: string): number => Number(/elapsed_ms=(\d+)$/.exec(line)![1]);
+    expect(elapsed(lines[0]!)).toBeLessThan(600);
+    expect(elapsed(lines[1]!)).toBeLessThan(600);
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
   "an external buffer's finalizer runs after the environment cleanup hooks",
   async () => {
     // The addon's cleanup hook reads the storage its external buffer presents,

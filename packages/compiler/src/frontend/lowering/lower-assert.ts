@@ -364,11 +364,7 @@ function strictDeepCheck(
   const bValue = holdOperand(lowerer, stmts, b, "%assertDeepB", loc);
   const message =
     valueMessage === null ? stableValue(lowerer, stmts, msg, "%assertDeepMessage", loc) : msg;
-  return sequenced(
-    stmts,
-    verdictAfterMessage(lowerer, stmts, check(aValue, bValue, message)),
-    loc,
-  );
+  return sequenced(stmts, verdictAfterMessage(lowerer, stmts, check(aValue, bValue, message)), loc);
 }
 
 /** VOID/never results are usable as statements and concise arrow bodies

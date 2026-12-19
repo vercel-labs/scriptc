@@ -98,6 +98,19 @@ declare module "node:sqlite" {
     ): Record<string, SQLOutputValue>[];
     all(...anonymousParameters: SQLInputValue[]): Record<string, SQLOutputValue>[];
     columns(): StatementColumnMetadata[];
+    stat(
+      counter:
+        | "fullscanStep"
+        | "sort"
+        | "autoindex"
+        | "vmStep"
+        | "reprepare"
+        | "run"
+        | "filterMiss"
+        | "filterHit"
+        | "memused",
+    ): number;
+    resetStats(): void;
     readonly expandedSQL: string;
     get(
       namedParameters: Record<string, SQLInputValue>,

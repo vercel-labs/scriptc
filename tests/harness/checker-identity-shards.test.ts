@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { load } from "js-yaml";
 import { expect, test } from "vitest";
 import { shardEntries } from "../../scripts/checker-identity.mjs";
 
@@ -23,4 +25,23 @@ test("an unsharded run keeps the whole set, and a malformed shard is rejected", 
   expect(() => shardEntries(["a.ts"], "1")).toThrow("i/n");
   expect(() => shardEntries(["a.ts"], "0/2")).toThrow("outside");
   expect(() => shardEntries(["a.ts"], "3/2")).toThrow("outside");
+});
+
+test("the checker identity job runs each mode in four shards", () => {
+  const { jobs } = load(
+    readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"),
+  ) as {
+    jobs: Record<
+      string,
+      {
+        name: string;
+        strategy: { matrix: { optimization: string[]; shard: number[] } };
+        steps: { run?: string }[];
+      }
+    >;
+  };
+  const job = jobs["checker_identity"]!;
+  expect(job.strategy.matrix).toEqual({ optimization: ["release", "dev"], shard: [1, 2, 3, 4] });
+  expect(job.steps.some((step) => step.run?.includes("--shard ${{ matrix.shard }}/4"))).toBe(true);
+  expect(job.name).toContain("${{ matrix.shard }}/4");
 });

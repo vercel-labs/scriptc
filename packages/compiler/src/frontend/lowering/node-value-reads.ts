@@ -32,7 +32,12 @@ import {
   processFunctionMemberValue,
   processHasIpc,
 } from "./builtins/process.js";
-import { perfNodeTimingValue, performanceTimeOrigin } from "./builtins/performance.js";
+import {
+  perfNodeTimingValue,
+  performanceFunctionMemberValue,
+  performanceNowMethodValue,
+  performanceTimeOrigin,
+} from "./builtins/performance.js";
 import { NODE_GLOBALS_WITHOUT_NATIVE } from "./host-globals.js";
 import { hostGlobalValue } from "./host-global-values.js";
 import {
@@ -301,9 +306,23 @@ function defineNodeObject(lowerer: Lowerer, name: string, helper: string, node: 
     if (kind.kind === "function") {
       // The function the spelled member reads (`held.nextTick ===
       // process.nextTick`, and a call through the stored object runs it);
-      // the refusing function the spelled read answers otherwise.
+      // `performance.now` answers the program's one unbound method, the same
+      // function a `performance.now` value read answers, so a chosen clock
+      // (`cond ? performance : Date`) keeps `clock.now()` working and the
+      // two spellings are identical; the refusing function the spelled read
+      // answers otherwise.
       const real =
-        name === "process" ? processFunctionMemberValue(lowerer, member, loc, true) : null;
+        name === "process"
+          ? processFunctionMemberValue(lowerer, member, loc, true)
+          : name === "performance"
+            ? performanceFunctionMemberValue(lowerer, member, loc, () => ({
+                kind: "call",
+                callee: helper,
+                args: [],
+                type: DYN,
+                loc,
+              }))
+            : null;
       descriptor = [
         field("value", dyn(real ?? memberFunctionFence(lowerer, display, member, kind, node, loc))),
         field("writable", dyn(boolLit(true, loc))),
@@ -632,6 +651,14 @@ export function unloweredGlobalObjectMember(
   }
   if (object === "performance" && member === "timeOrigin")
     return performanceTimeOrigin(lowerer, loc);
+  // `performance.now` read as a value is the program's one unbound method:
+  // the same function the held performance object's member holds, so
+  // identity holds across the two spellings. Node's method checks its
+  // receiver, which the method itself does.
+  if (object === "performance" && member === "now")
+    return performanceNowMethodValue(lowerer, loc, () =>
+      nodeObjectValue(lowerer, "performance", node, loc),
+    );
   if (kind === null) {
     // A member the census does not list is absent at run time only for an
     // object whose compiled read answers from the census. `crypto`,

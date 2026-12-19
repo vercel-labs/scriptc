@@ -1125,6 +1125,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "insp.buffer": "scr_insp_buffer",
   "insp.typedArray": "scr_insp_typed_array",
   "insp.bytes": "scr_insp_bytes",
+  "insp.bytesPlain": "scr_insp_bytes_plain",
   // util.inspect (scr_inspect.c): all args borrowed; string results +1;
   // the begin/entry/key/moreItems/end accumulator drives the emitted
   // container walks. None of these throw.

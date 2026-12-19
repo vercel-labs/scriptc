@@ -65,7 +65,10 @@ export function fsStatsClassRefOf(lowerer: Lowerer, expr: ts.Expression): boolea
   const e = withoutParenthesesTypeWrappers(expr);
   const named = ts.isIdentifier(e)
     ? e.text === "Stats"
-    : ts.isPropertyAccessExpression(e) && !e.questionDotToken && e.name.text === "Stats";
+    : ts.isPropertyAccessExpression(e) &&
+      !e.questionDotToken &&
+      e.name.text === "Stats" &&
+      ts.isIdentifier(withoutParenthesesTypeWrappers(e.expression));
   if (!named) return false;
   const bi = ts.isIdentifier(e)
     ? lowerer.builtinImportOf(e)

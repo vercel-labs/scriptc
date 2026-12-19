@@ -572,6 +572,48 @@ describe("runtime feature snapshots", () => {
     expect(moduleRuntimeFeatures(ordinary).wasmJspi).toBe(false);
   });
 
+  test("keeps the stack-switching build when a key local later takes a computed value", () => {
+    // A local that holds a name and is then assigned a value the scan cannot
+    // name is a key computed at run time: the assignment may hold a JSPI
+    // member's name, so the read of the namespace needs the build.
+    // The namespace as a dynamic member read of the global object: no
+    // wasm.* call and no JSPI member literal, so only the computed-key scan
+    // can select the build.
+    const ns = (): IrExpr => ({
+      kind: "dynKeyGet",
+      value: { kind: "varRef", localId: "globalThis", type: DYN, loc },
+      key: { kind: "strLit", value: "WebAssembly", type: STRING, loc },
+      type: DYN,
+      loc,
+    });
+    const read = (localId: string): IrStmt => ({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "dynKeyGet",
+        value: ns(),
+        key: { kind: "varRef", localId, type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+    });
+    const literal = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+    const computed = (): IrExpr => ({
+      kind: "libCall",
+      fn: "str.concat",
+      args: [literal("Suspend"), literal("ing")],
+      type: STRING,
+      loc,
+    });
+    const assigned = module();
+    assigned.functions[0]!.body.push(
+      { kind: "varDecl", localId: "%key", init: literal("then"), loc } as IrStmt,
+      { kind: "assign", localId: "%key", value: computed(), loc } as IrStmt,
+      read("%key"),
+    );
+    expect(moduleRuntimeFeatures(assigned).wasmJspi).toBe(true);
+  });
+
   test("selects the stack-switching build for a JSPI member read under a computed key", () => {
     // Element access evaluates its key into a local first, so the read names
     // the member through that local rather than as a literal.

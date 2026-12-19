@@ -1390,33 +1390,38 @@ function isWasmNamespace(expr: IrExpr, locals: ReadonlySet<string>): boolean {
 function collectWasmJspiLocals(mod: IrModule): {
   literals: Map<string, Set<string>>;
   namespaces: Set<string>;
+  runtimeKeys: Set<string>;
 } {
   const literals = new Map<string, Set<string>>();
   const namespaces = new Set<string>();
+  /* Locals that are ever assigned something the scan cannot name (a call's
+   * result, a parameter, a member read): a later read of one is a key
+   * computed at run time, whatever literals the local also held. */
+  const runtimeKeys = new Set<string>();
   const rememberLiteral = (localId: string, value: string): void => {
     const values = literals.get(localId);
     if (values === undefined) literals.set(localId, new Set([value]));
     else values.add(value);
   };
+  const remember = (localId: string, value: IrExpr): void => {
+    if (value.kind === "strLit") rememberLiteral(localId, value.value);
+    else if (isWasmNamespace(value, namespaces)) namespaces.add(localId);
+    else runtimeKeys.add(localId);
+  };
   const visitor = {
     expr: () => true,
     stmt: (node: IrStmt): boolean => {
-      if (node.kind === "varDecl" && node.init !== null) {
-        if (node.init.kind === "strLit") rememberLiteral(node.localId, node.init.value);
-        else if (isWasmNamespace(node.init, namespaces)) namespaces.add(node.localId);
-      } else if (node.kind === "assign") {
-        if (node.value.kind === "strLit") rememberLiteral(node.localId, node.value.value);
-        else if (isWasmNamespace(node.value, namespaces)) namespaces.add(node.localId);
-      }
+      if (node.kind === "varDecl" && node.init !== null) remember(node.localId, node.init);
+      else if (node.kind === "assign") remember(node.localId, node.value);
       return true;
     },
   };
   for (const fn of mod.functions) everyStmtList(fn.body, visitor);
-  return { literals, namespaces };
+  return { literals, namespaces, runtimeKeys };
 }
 
 function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
-  const { literals, namespaces } = collectWasmJspiLocals(mod);
+  const { literals, namespaces, runtimeKeys } = collectWasmJspiLocals(mod);
   let found = false;
   return {
     expr: (node) => {
@@ -1428,7 +1433,9 @@ function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
           for (const value of values) {
             if (WASM_JSPI_MEMBER_NAMES.has(value)) found = true;
           }
-          return;
+          /* A local that also takes a value the scan cannot name may hold a
+           * member name at run time, so its reads are computed keys. */
+          if (!runtimeKeys.has(key.localId)) return;
         }
       } else if (key.kind === "strLit") {
         return;

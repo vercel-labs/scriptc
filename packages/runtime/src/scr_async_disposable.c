@@ -1,5 +1,3 @@
-/* AsyncDisposableStack (scr_runtime.h has the API contract): the async twin of
- * scr_symbol.c's DisposableStack, whose disposeAsync awaits each entry. */
 #include "scr_runtime.h"
 #include "scr_dyn_ops.h"
 
@@ -41,7 +39,6 @@ static void scr_ads_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
   if (s->parked_result_traced) visit(s->parked_result, ctx);
 }
 
-/* The collector frees traced members itself; the rest are released here. */
 static void scr_ads_gcfree(void *ptr) {
   ScrAdsStack *s = ptr;
   for (size_t i = 0; i < s->len; i++) {
@@ -101,9 +98,6 @@ static ScrAdsStack *scr_ads_of(const ScrDyn *value) {
 
 bool scr_async_disposable_stack_is(const ScrDyn *value) { return scr_ads_of(value) != NULL; }
 
-/* The receiver of AsyncDisposableStack.prototype.<name>, or NULL with Node's
- * TypeError (an incompatible receiver) or ReferenceError (a disposed stack,
- * when `live` is required) pending. */
 static ScrAdsStack *scr_ads_receiver(const ScrDyn *self, const char *name) {
   ScrAdsStack *s = scr_ads_of(self);
   ScrJsonBuf message;
@@ -234,7 +228,6 @@ static void scr_ads_step(ScrAdsJob *job) {
   while (s != NULL && job->index > 0) {
     ScrAdsResource *slot = &s->items[--job->index];
     ScrAdsResource r = *slot;
-    *slot = (ScrAdsResource){NULL, NULL, r.kind, false, false};
     ScrDyn *out;
     bool fallback = r.kind == SCR_ADS_FALLBACK;
     if (r.kind == SCR_ADS_USE) {
@@ -276,7 +269,6 @@ static void scr_ads_step(ScrAdsJob *job) {
   }
 }
 
-/* A rejected promise carrying the pending exception, answered as a value. */
 static ScrDyn *scr_ads_rejected_promise(void) {
   ScrPromise *p = scr_promise_new();
   scr_promise_reject_pending(p);
@@ -361,7 +353,6 @@ static ScrDyn *scr_ads_method_call(ScrClosure *clo, ScrDyn *const *args, size_t 
   return out;
 }
 
-/* The function value of member `index` (+1), cached per thread. */
 static ScrDyn *scr_ads_method_value(unsigned index) {
   if (!scr_ads_method_values[index]) {
     ScrClosure *clo = scr_closure_new(NULL, 1);

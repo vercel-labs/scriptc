@@ -16,7 +16,6 @@ function isStdlibStack(lowerer: Lowerer, node: ts.Expression, name: string): boo
   return false;
 }
 
-/** The stack class `node`'s static type is, or null. */
 function stdlibStackOf(
   lowerer: Lowerer,
   node: ts.Expression,

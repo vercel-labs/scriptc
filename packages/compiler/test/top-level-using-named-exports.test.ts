@@ -25,8 +25,6 @@ const RESOURCE = `class Res {
 }
 `;
 
-/** `bindings` top-level `using` declarations, the first `specifiers` of them
- * exported by value under other names in one clause. */
 function program(bindings: number, specifiers: number): string {
   const lines = [RESOURCE];
   for (let index = 0; index < bindings; index++)
@@ -37,7 +35,6 @@ function program(bindings: number, specifiers: number): string {
   return lines.join("\n");
 }
 
-/** The export specifiers lowering read for a program of this size. */
 function specifiersRead(bindings: number, specifiers: number): number {
   const dir = join(directory, `bindings-${bindings}-specifiers-${specifiers}`);
   mkdirSync(dir, { recursive: true });

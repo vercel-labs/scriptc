@@ -563,8 +563,6 @@ ScrDyn *scr_dyn_using_method(const ScrDyn *value, bool async) {
   return record;
 }
 
-/* Whether `method` is the record of a value's [Symbol.dispose], taken because
- * the value has no [Symbol.asyncDispose]. */
 bool scr_dyn_using_sync_fallback(const ScrDyn *method) {
   return method->kind == SCR_DYN_ARR && method->v.arr.items[1]->v.b;
 }

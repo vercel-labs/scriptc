@@ -665,11 +665,6 @@ export function classInitFlagStore(
   return flag === undefined ? null : setFlag(flag, loc);
 }
 
-/** The declaring statement's IR with each flagged binding's flag set right
- * after the binding's first store (or after the whole statement when the
- * declaration stores nothing, as `let x;` can); it moves the caller's using
- * markers past the stores it adds, so each cleanup's try still excludes its own
- * acquisition and covers every later one. */
 export function withCycleInitFlags(
   lowerer: Lowerer,
   stmt: ts.Statement,

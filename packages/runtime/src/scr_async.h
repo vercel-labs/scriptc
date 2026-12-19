@@ -311,8 +311,6 @@ typedef struct ScrPromiseReaction {
 /* Subscribes a native reaction to `p` (the descriptor outlives it) and
  * marks `p` handled, as a `then` does. */
 void scr_promise_react(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx);
-/* The same reaction with a context `traced` the collector walks: the promise
- * takes over the caller's reference, so a cycle through it is reclaimed. */
 void scr_promise_react_dyn(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx,
                            ScrDyn *traced);
 /* The same without the mark: `p` counts as handled once the reaction's own

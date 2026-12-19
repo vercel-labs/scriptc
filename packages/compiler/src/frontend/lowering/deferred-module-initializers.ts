@@ -33,9 +33,6 @@ export class DeferredModuleInitializers {
     return [this.pending.size, initializers, this.registryGlobals.size, this.deferredKeys.size];
   }
 
-  /** The IR that replaces `statement`, or null to lower it in place. A `using`
-   * declaration keeps its place: its acquisition and its scope-exit disposal
-   * are one statement. */
   defer(lowerer: Lowerer, statement: ts.Statement): IrStmt | null {
     if (
       ts.isVariableStatement(statement) &&

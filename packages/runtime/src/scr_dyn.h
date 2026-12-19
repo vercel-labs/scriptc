@@ -1410,9 +1410,6 @@ ScrDyn *scr_dyn_symbol_key_get(const ScrDyn *value, const ScrDyn *key, bool opti
  * and return NULL with the exception pending. */
 ScrDyn *scr_dyn_using_method(const ScrDyn *value, bool async);
 ScrDyn *scr_dyn_using_dispose(const ScrDyn *method, const ScrDyn *value);
-/* Whether that answer is the value's [Symbol.dispose], taken because it has no
- * [Symbol.asyncDispose]: a sync fallback's failure still takes the await turn
- * an async stack gives every entry. */
 bool scr_dyn_using_sync_fallback(const ScrDyn *method);
 /* DisposableStack (scr_symbol.c). scr_disposable_stack_new answers a new
  * stack (+1). The use, adopt and defer calls borrow their operands, throw
@@ -1428,23 +1425,11 @@ bool scr_disposable_stack_use(const ScrDyn *stack, const ScrDyn *value);
 bool scr_disposable_callable(const ScrDyn *value);
 bool scr_disposable_stack_use_callback(const ScrDyn *stack, const ScrDyn *value, const ScrDyn *dispose);
 bool scr_disposable_stack_adopt(const ScrDyn *stack, const ScrDyn *value, const ScrDyn *on_dispose);
-/* AsyncDisposableStack (scr_async_disposable.c). scr_async_disposable_stack_new
- * answers a new stack (+1), and the use, adopt and defer calls borrow their
- * operands, throw Node's ReferenceError on a disposed stack and Node's
- * TypeError on an invalid resource or callback, and return false with the
- * exception pending. scr_async_disposable_stack_use_callback registers
- * `asyncDispose(value)` with the error texts of use(); the compiler passes it
- * the disposal of a class instance, whose dyn view has no methods. The
- * stack's other members are function values and getters of its dyn handle,
- * and disposeAsync answers a promise that disposes the entries in reverse
- * order, awaiting each. */
 ScrDyn *scr_async_disposable_stack_new(void);
 bool scr_async_disposable_stack_is(const ScrDyn *value);
 bool scr_async_disposable_stack_use(const ScrDyn *stack, const ScrDyn *value);
 bool scr_async_disposable_stack_use_callback(const ScrDyn *stack, const ScrDyn *value,
                                              const ScrDyn *dispose);
-/* The same for a class whose only disposal method is [Symbol.dispose]: the
- * callback's own failure still takes the await turn every entry gets. */
 bool scr_async_disposable_stack_use_fallback(const ScrDyn *stack, const ScrDyn *value,
                                              const ScrDyn *dispose);
 bool scr_async_disposable_stack_adopt(const ScrDyn *stack, const ScrDyn *value,

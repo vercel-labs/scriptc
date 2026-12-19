@@ -501,18 +501,12 @@ interface UsingRegistration {
   loc: SrcLoc;
 }
 
-/** A `using` registration whose cleanup wraps the rest of a statement list:
- * `start` is that list's index the acquisition ends at. A caller lowering the
- * list in pieces (a module body) rebases `start` into its own list and folds
- * with foldUsingMarkers. */
 export interface UsingMarker {
   start: number;
   cleanup: IrStmt[];
   loc: SrcLoc;
 }
 
-/** Wraps the statements at and after each marker's start in its try/finally,
- * folding from the last registration outward: the spec's LIFO nesting. */
 export function foldUsingMarkers(out: IrStmt[], usingMarkers: UsingMarker[]): void {
   for (let i = usingMarkers.length - 1; i >= 0; i--) {
     const marker = usingMarkers[i]!;
@@ -918,17 +912,12 @@ const valueExportBindingsByFile = new WeakMap<
 
 let valueExportSpecifierReads = 0;
 
-/** The export specifiers read since the last read. */
 export function takeValueExportSpecifierReads(): number {
   const reads = valueExportSpecifierReads;
   valueExportSpecifierReads = 0;
   return reads;
 }
 
-/** `sf`'s value-exported local bindings, from one pass over its statements:
- * an aliased specifier resolves to the declaration it renames, a type-only
- * clause or specifier exports no value, and a clause with a `from` names
- * another module's binding. */
 function valueExportBindings(sf: ts.SourceFile, checker: ts.TypeChecker): ReadonlySet<ts.Symbol> {
   const cached = valueExportBindingsByFile.get(sf);
   if (cached !== undefined && cached.checker === checker) return cached.symbols;
@@ -954,10 +943,6 @@ function valueExportBindings(sf: ts.SourceFile, checker: ts.TypeChecker): Readon
   return symbols;
 }
 
-/** Whether the module's own `export { … }` clause (one with no `from`) lists
- * `symbol` under any name: Node leaves a top-level `using` binding that such a
- * clause exports out of the module's disposal, so it lowers as a plain
- * declaration (an `export default first` still disposes it). */
 function namedExportsBinding(
   sf: ts.SourceFile,
   checker: ts.TypeChecker,

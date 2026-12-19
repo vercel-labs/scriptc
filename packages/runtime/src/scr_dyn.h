@@ -1733,6 +1733,7 @@ ScrDyn *scr_bytes_constructor(const ScrStr *name);
 bool scr_bytes_instanceof(const ScrDyn *value, const ScrDyn *callee);
 bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const ScrStr *refusal);
 bool scr_dyn_data_view_is(const ScrDyn *value);
+extern SCR_TL ScrDyn *scr_dyn_active_new_target;
 ScrDyn *scr_dyn_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what);
 ScrDyn *scr_bytes_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what);
 /* A Node module class value (`http.IncomingMessage`, `http2.Http2ServerRequest`,
@@ -3286,6 +3287,15 @@ ScrDyn *scr_dyn_handle_class_method(ScrDynHandleTag tag, const char *name);
  * function per (tag, method), so every instance answers the same value. */
 ScrDyn *scr_dyn_handle_class_brand_method(
   ScrDynHandleTag tag, const char *owner, const char *name, size_t name_len, double length);
+/* Frees this thread's brand-method functions and the descriptor tables they
+ * run on. The thread-exit hook calls it; a test that checks the tables are
+ * released calls it directly. */
+void scr_dyn_handle_brand_methods_thread_exit(void);
+#ifdef SCR_RC_AUDIT
+/* The bytes this thread's brand-method descriptor tables hold (0 once the
+ * thread-exit hook has run). */
+long scr_dyn_handle_brand_methods_table_bytes(void);
+#endif
 /* The tag's prototype (+1), created on first use. */
 ScrDyn *scr_dyn_handle_class_prototype(ScrDynHandleTag tag);
 /* Handles of `tag` (another unit's native representation of the same

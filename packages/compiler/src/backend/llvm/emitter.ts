@@ -327,6 +327,7 @@ import {
   ipcMessageThunkFor,
   ipcSendThunkFor,
   emitterFixedAdapter,
+  emitterCaptureAdapter,
   emitterOnceAdapter,
   wrapEmitterListener,
   unwrapNullableClosure,
@@ -10714,6 +10715,16 @@ export class LlEmitter {
     shim: string;
   } {
     return emitterFixedAdapter(this, cbT);
+  }
+
+  emitterCaptureAdapter(
+    cbT: IrType & { kind: "func" },
+    tuple: readonly IrType[],
+  ): {
+    fn: string;
+    shim: string;
+  } {
+    return emitterCaptureAdapter(this, cbT, tuple);
   }
 
   emitterOnceAdapter(

@@ -2160,6 +2160,9 @@ const RUNTIME_FEATURE_RULES = {
       "promise.entryReason",
     ],
     prefixes: [...READABLE_DYN_ASYNC_PREFIXES, "wasm."],
+    libCall: (node) =>
+      (node.fn === "emitter.on" || node.fn === "emitter.onNamed") &&
+      node.args.some((a) => a.type.kind === "func" && a.type.ret.kind === "promise"),
     expr: (node, tables) =>
       (node.kind === "awaitExpr" && node.type.kind === "dyn") ||
       // Rejection reasons cross as dyn values (allSettled's records, any's

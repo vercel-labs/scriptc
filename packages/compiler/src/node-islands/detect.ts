@@ -146,6 +146,9 @@ const ALLOWED_BUILTIN_WRITES = new Set([
   "events.defaultMaxListeners",
   "events.EventEmitter.defaultMaxListeners",
   "EventEmitter.defaultMaxListeners",
+  "events.captureRejections",
+  "events.EventEmitter.captureRejections",
+  "EventEmitter.captureRejections",
 ]);
 
 const ADDON_LOADERS = new Set([

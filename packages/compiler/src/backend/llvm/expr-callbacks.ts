@@ -1,6 +1,7 @@
 /* Focused LLVM expression emission extracted from emitter.ts. */
 import { InternalCompilerError } from "../../errors.js";
 import { llvmCommentText } from "./common.js";
+import { BlockBuilder } from "./blocks.js";
 import {
   type IrType,
   UNDEFINED_T,
@@ -890,6 +891,180 @@ export function childDataDynThunkFor(host: LlvmEmitterContext, chunk: "bytes" | 
   return sym;
 }
 
+/** The listener's arguments as the invoke shim provides them, and the call's
+ * argument list; the callee owns the retained references. */
+function emitterAdapterArgs(
+  host: LlvmEmitterContext,
+  cbT: IrType & { kind: "func" },
+  cursor: boolean,
+): { lines: string[]; passed: string[] } {
+  const lines: string[] = [];
+  const passed: string[] = [];
+  cbT.params.forEach((p, i) => {
+    if (cursor) lines.push(`%a${i} = call ptr @scr_ee_arg_next(ptr %args)`);
+    const ty = host.llType(p);
+    if (ty === "double") {
+      lines.push(`%d${i} = load double, ptr %a${i}`);
+      passed.push(`double %d${i}`);
+    } else if (ty === "i1") {
+      lines.push(`%b${i} = load i1, ptr %a${i}`);
+      passed.push(`i1 %b${i}`);
+    } else if (isRefCounted(p)) {
+      lines.push(`%r${i} = call ptr ${retainSym(host.shapeHost, p)}(ptr %a${i})`);
+      passed.push(`ptr %r${i}`);
+    } else {
+      passed.push(`ptr %a${i}`);
+    }
+  });
+  return { lines, passed };
+}
+
+/** The typed listener adapter for an emitter that captures rejections: the
+ * listener's result and every emitted argument box into checked-dynamic
+ * values for scr_emitter_capture. The wrapper closure holds the listener,
+ * the emitter and the event name. */
+export function emitterCaptureAdapter(
+  host: LlvmEmitterContext,
+  cbT: IrType & { kind: "func" },
+  tuple: readonly IrType[],
+): { fn: string; shim: string } {
+  const slots = Math.max(cbT.params.length, tuple.length);
+  const cursor = slots > 4;
+  const shim = cursor ? "scr_ee_inv_args" : `scr_ee_inv_fixed${slots}`;
+  if (cursor) host.declare("declare ptr @scr_ee_arg_next(ptr)");
+  host.declare(`declare void @${shim}(ptr, ptr)`);
+  const key = `eeCap:${typeKey(cbT)}:${tuple.map(typeKey).join(",")}`;
+  let sym = host.resolveThunks.get(key);
+  if (sym) return { fn: sym, shim };
+  sym = host.contentSymbol("sc_ee_cap_", key);
+  host.resolveThunks.set(key, sym);
+  host.journal?.allocated(sym, "emitterCaptureAdapter", [cbT]);
+  host.declare(`declare ptr @scr_box_get_ref(ptr)`);
+  host.declare(`declare void @scr_closure_release(ptr)`);
+  host.declare(`declare void @scr_dyn_release(ptr)`);
+  host.declare(`declare void @scr_emitter_release(ptr)`);
+  host.declare(`declare zeroext i1 @scr_emitter_capture_armed(ptr)`);
+  host.declare(`declare ptr @scr_dyn_new_arr()`);
+  host.declare(`declare void @scr_dyn_arr_push(ptr, ptr)`);
+  host.declare(`declare void @scr_emitter_capture(ptr, ptr, ptr)`);
+  host.declare(`declare void @scr_emitter_capture_promise(ptr, ptr, ptr)`);
+  const params = cursor
+    ? "ptr %args"
+    : Array.from({ length: slots }, (_, i) => `ptr %a${i}`).join(", ");
+  const B = new BlockBuilder();
+  const capsp = B.tmp();
+  B.line(`${capsp} = getelementptr inbounds %ScrClosure, ptr %cb, i64 1`);
+  const capAt = (index: number): string => {
+    const slot = index === 0 ? capsp : B.tmp();
+    if (index !== 0) B.line(`${slot} = getelementptr inbounds ptr, ptr ${capsp}, i64 ${index}`);
+    const box = B.tmp();
+    B.line(`${box} = load ptr, ptr ${slot}`);
+    const value = B.tmp();
+    B.line(`${value} = call ptr @scr_box_get_ref(ptr ${box})`);
+    return value;
+  };
+  const orig = capAt(0);
+  const em = capAt(1);
+  const nm = capAt(2);
+  const lifted = emitterAdapterArgs(host, cbT, cursor);
+  for (const line of lifted.lines) B.line(line);
+  const passed = [`ptr ${orig}`, ...lifted.passed];
+  const loaded = new Map<number, string>();
+  const slotOf = (index: number, type: IrType): string => {
+    const ty = host.llType(type);
+    if (ty !== "double" && ty !== "i1") return `%a${index}`;
+    const done = loaded.get(index);
+    if (done !== undefined) return done;
+    const value = B.tmp();
+    B.line(`${value} = load ${ty}, ptr %a${index}`);
+    loaded.set(index, value);
+    return value;
+  };
+  if (cursor && tuple.length > cbT.params.length) {
+    for (let i = cbT.params.length; i < tuple.length; i++)
+      B.line(`%a${i} = call ptr @scr_ee_arg_next(ptr %args)`);
+  }
+  if (cursor) {
+    for (let i = 0; i < cbT.params.length; i++) {
+      const ty = host.llType(cbT.params[i]!);
+      if (ty === "double" || ty === "i1") {
+        const value = B.tmp();
+        B.line(`${value} = load ${ty}, ptr %a${i}`);
+        loaded.set(i, value);
+      }
+    }
+  }
+  const fnp = B.tmp();
+  B.line(`${fnp} = getelementptr inbounds %ScrClosure, ptr ${orig}, i64 0, i32 1`);
+  const fn = B.tmp();
+  B.line(`${fn} = load ptr, ptr ${fnp}`);
+  const armed = B.tmp();
+  B.line(`${armed} = call i1 @scr_emitter_capture_armed(ptr ${em})`);
+  const lCap = B.newLabel("eecap.cap");
+  const lPlain = B.newLabel("eecap.plain");
+  const lDone = B.newLabel("eecap.done");
+  B.condBr(armed, lCap, lPlain);
+  const retTy = host.llType(cbT.ret);
+  B.startBlock(lPlain);
+  if (retTy === "void") {
+    B.line(`call void ${fn}(${passed.join(", ")})`);
+  } else {
+    const discarded = B.tmp();
+    B.line(`${discarded} = call ${retTy} ${fn}(${passed.join(", ")})`);
+    if (isRefCounted(cbT.ret))
+      B.line(`call void ${releaseSym(host.shapeHost, cbT.ret)}(ptr ${discarded})`);
+  }
+  B.line(`call void @scr_dyn_release(ptr ${nm})`);
+  B.br(lDone);
+  B.startBlock(lCap);
+  const ret = B.tmp();
+  B.line(`${ret} = call ${retTy} ${fn}(${passed.join(", ")})`);
+  if (retTy !== "void") {
+    host.declare(`declare zeroext i1 @scr_exc_pending()`);
+    const thrown = B.tmp();
+    B.line(`${thrown} = call zeroext i1 @scr_exc_pending()`);
+    const lThrew = B.newLabel("eecap.threw");
+    const lCapture = B.newLabel("eecap.capture");
+    B.condBr(thrown, lThrew, lCapture);
+    B.startBlock(lThrew);
+    B.line(`call void @scr_dyn_release(ptr ${nm})`);
+    B.br(lDone);
+    B.startBlock(lCapture);
+  }
+  const isPromise = cbT.ret.kind === "promise";
+  let boxed = "";
+  if (!isPromise) {
+    boxed = host.dyn.liveReadToDyn(B, cbT.ret, ret);
+    if (isRefCounted(cbT.ret))
+      B.line(`call void ${releaseSym(host.shapeHost, cbT.ret)}(ptr ${ret})`);
+  }
+  const argv = B.tmp();
+  B.line(`${argv} = call ptr @scr_dyn_new_arr()`);
+  B.line(`call void @scr_dyn_arr_push(ptr ${argv}, ptr ${nm})`);
+  tuple.forEach((t, i) => {
+    const boxedArg = host.dyn.liveReadToDyn(B, t, slotOf(i, t));
+    B.line(`call void @scr_dyn_arr_push(ptr ${argv}, ptr ${boxedArg})`);
+  });
+  if (isPromise) {
+    B.line(`call void @scr_emitter_capture_promise(ptr ${em}, ptr ${argv}, ptr ${ret})`);
+  } else {
+    B.line(`call void @scr_emitter_capture(ptr ${em}, ptr ${argv}, ptr ${boxed})`);
+  }
+  B.br(lDone);
+  B.startBlock(lDone);
+  B.line(`call void @scr_emitter_release(ptr ${em})`);
+  B.line(`call void @scr_closure_release(ptr ${orig})`);
+  B.terminate(`ret void`);
+  host.resolveThunkDefs.push(
+    `define internal void @${sym}(ptr %cb${params ? ", " + params : ""}) ${FN_ATTRS} {`,
+    B.render(),
+    `}`,
+    ``,
+  );
+  host.journal?.built();
+  return { fn: sym, shim };
+}
+
 export function emitterFixedAdapter(
   host: LlvmEmitterContext,
   cbT: IrType & { kind: "func" },
@@ -918,23 +1093,9 @@ export function emitterFixedAdapter(
     `  %bx = load ptr, ptr %capsp`,
     `  %orig = call ptr @scr_box_get_ref(ptr %bx) ; the listener, +1`,
   ];
-  const passed: string[] = ["ptr %orig"];
-  cbT.params.forEach((p, i) => {
-    if (cursor) d.push(`  %a${i} = call ptr @scr_ee_arg_next(ptr %args)`);
-    const ty = host.llType(p);
-    if (ty === "double") {
-      d.push(`  %d${i} = load double, ptr %a${i}`);
-      passed.push(`double %d${i}`);
-    } else if (ty === "i1") {
-      d.push(`  %b${i} = load i1, ptr %a${i}`);
-      passed.push(`i1 %b${i}`);
-    } else if (isRefCounted(p)) {
-      d.push(`  %r${i} = call ptr ${retainSym(host.shapeHost, p)}(ptr %a${i})`);
-      passed.push(`ptr %r${i}`);
-    } else {
-      passed.push(`ptr %a${i}`);
-    }
-  });
+  const lifted = emitterAdapterArgs(host, cbT, cursor);
+  const passed: string[] = ["ptr %orig", ...lifted.passed];
+  for (const line of lifted.lines) d.push(`  ${line}`);
   d.push(
     `  %fnp = getelementptr inbounds %ScrClosure, ptr %orig, i64 0, i32 1`,
     `  %fn = load ptr, ptr %fnp`,

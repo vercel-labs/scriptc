@@ -45431,6 +45431,7 @@
           "tests/corpus/events-add-abort-listener.ts",
           "tests/corpus/events-capture-rejection-symbol.cjs",
           "tests/corpus/events-capture-rejection-symbol.ts",
+          "tests/corpus/events-capture-rejections.ts",
           "tests/corpus/events-erased-emit-args.ts",
           "tests/corpus/events-listener-scan-aliases.ts",
           "tests/corpus/events-listener-scan-any-name.ts",
@@ -47778,8 +47779,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:events"
+        "status": "partial",
+        "evidence": "compiler-feature:events.captureRejections",
+        "tests": [
+          "tests/corpus/events-capture-rejections.ts"
+        ]
       },
       "anchorSource": "chapter"
     },

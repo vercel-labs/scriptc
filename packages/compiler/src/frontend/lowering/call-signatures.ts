@@ -1880,6 +1880,7 @@ export function lambdaSignature(
         ? DYN
         : (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
             !returnedValue &&
+            !lowerer.emitterListenerValues.has(node) &&
             voidContextualSlot(lowerer, node, contextualSigs)
           ? VOID
           : lowerer.declaredReturnType(node, node);
@@ -2036,6 +2037,7 @@ export function lambdaSignature(
       !isAsyncLike &&
       !returnedValue &&
       !node.type &&
+      !lowerer.emitterListenerValues.has(node) &&
       !inferredLiteral &&
       ret.kind !== "void" &&
       ctxSigs.length === 1 &&

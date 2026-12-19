@@ -5,6 +5,7 @@ import {
   BOOL,
   F64,
   isDynTypedRefType,
+  isRefCounted,
   type IrType,
   RUNTIME_ERROR_CLASSES,
   STRING,
@@ -1109,6 +1110,31 @@ function listenerThisRecipe(host: LlvmEmitterContext, e: LibCallExpr): string | 
 
 export function emitErrorsEventsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   const B = host.B;
+  if (
+    e.fn === "emitter.new" ||
+    e.fn === "emitter.newOpts" ||
+    e.fn === "emitter.ctor" ||
+    e.fn === "emitter.ctorOpts"
+  ) {
+    const args = e.args.map((a) => host.emitExpr(a));
+    const ctor = e.fn === "emitter.ctor" || e.fn === "emitter.ctorOpts";
+    const recipe = typedRefRecipe(host, ctor ? e.args[0]!.type : e.type);
+    const options = e.fn.endsWith("Opts") ? args[args.length - 1]!.name : "null";
+    if (e.fn === "emitter.ctor" || e.fn === "emitter.ctorOpts") {
+      host.declare(`declare void @scr_emitter_init_opts(ptr, ptr, ptr)`);
+      B.line(
+        `call void @scr_emitter_init_opts(ptr ${args[0]!.name}, ptr ${recipe}, ptr ${options})`,
+      );
+      host.emitPendingCheck();
+      return { name: "", type: e.type };
+    }
+    host.declare(`declare ptr @scr_emitter_new_opts(ptr, ptr)`);
+    const t = B.tmp();
+    B.line(`${t} = call ptr @scr_emitter_new_opts(ptr ${recipe}, ptr ${options})`);
+    const out = host.own({ name: t, type: e.type });
+    host.emitPendingCheck();
+    return out;
+  }
   if (e.fn === "error.captureStackTrace") {
     // The second argument names the function constructorOpt skips through;
     // its frame text is the constant its own frame pushes (emit-function.ts),
@@ -1311,7 +1337,11 @@ export function emitErrorsEventsLibCall(host: LlvmEmitterContext, e: LibCallExpr
     // delivers before the process exits.
     host.usesTimers = true;
     const args = e.args.map((a) => host.emitExpr(a));
-    const { fn: adapterFn, shim } = host.emitterFixedAdapter(cbT);
+    const tuple = e.captureTuple;
+    const captures = isRefCounted(cbT.ret) && tuple !== undefined;
+    const { fn: adapterFn, shim } = captures
+      ? host.emitterCaptureAdapter(cbT, tuple)
+      : host.emitterFixedAdapter(cbT);
     // An untyped emit that carries no tuple for the event reaches the
     // listener through its checked-dynamic call thunk (the same conversion
     // a boxed function value applies), so a typed listener runs there too.
@@ -1321,7 +1351,16 @@ export function emitErrorsEventsLibCall(host: LlvmEmitterContext, e: LibCallExpr
     host.declare(`declare ptr @scr_closure_retain_v(ptr)`);
     const cbr = B.tmp();
     B.line(`${cbr} = call ptr @scr_closure_retain_v(ptr ${args[cbIndex]!.name})`);
-    const wrapped = host.wrapEmitterListener(cbr, adapterFn);
+    let wrapped = host.wrapEmitterListener(cbr, adapterFn);
+    if (captures) {
+      host.declare(`declare ptr @scr_emitter_capture_wrap(ptr, ptr, ptr)`);
+      const t = B.tmp();
+      B.line(
+        `${t} = call ptr @scr_emitter_capture_wrap(ptr ${args[0]!.name}, ptr ${args[1]!.name}, ` +
+          `ptr ${wrapped})`,
+      );
+      wrapped = t;
+    }
     host.toHeap(args[cbIndex]!);
     // A listener that reads `this` registers with the receiver's recipe.
     const recv = listenerThisRecipe(host, e);

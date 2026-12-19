@@ -10813,7 +10813,7 @@ function jsObjectBindingExpands(
         else edges.set(sourceSymbol, [alias]);
       }
     }
-    ts.forEachChild(node, collect);
+    ts.forEachChild(node, (child) => (ts.isFunctionLike(child) ? undefined : collect(child)));
   };
   collect(scope);
   const aliases = new Set([symbol]);
@@ -13877,6 +13877,40 @@ export function lowerExprStatement(
               },
               loc,
             };
+          }
+        }
+        if (!expr.left.questionDotToken && expr.left.name.text === "captureRejections") {
+          const bi = lowerer.builtinMemberOf(expr.left);
+          if (bi && bi.module === "events" && bi.member === "captureRejections") {
+            const loc = locOf(expr);
+            const rhs = lowerer.lowerExpr(expr.right);
+            if (
+              rhs.type.kind === "dyn" ||
+              rhs.kind === "unitLit" ||
+              lowerer.dynConvertible(rhs.type)
+            ) {
+              const dynVal: IrExpr =
+                rhs.type.kind === "dyn" ? rhs : { kind: "dynFrom", value: rhs, type: DYN, loc };
+              return {
+                kind: "exprStmt",
+                expr: {
+                  kind: "libCall",
+                  fn: "emitter.setCaptureChk",
+                  args: [
+                    dynVal,
+                    {
+                      kind: "strLit",
+                      value: "EventEmitter.captureRejections",
+                      type: STRING,
+                      loc,
+                    },
+                  ],
+                  type: VOID,
+                  loc,
+                },
+                loc,
+              };
+            }
           }
         }
         // `events.defaultMaxListeners = v` in STATEMENT position — the

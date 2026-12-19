@@ -1933,6 +1933,10 @@ export const LIB_FN_SYMS: Record<string, string> = {
   // family have non-generic shapes (adapter/variadic) — special-cased in
   // emitLibCall.
   "emitter.new": "scr_emitter_new",
+  "emitter.newOpts": "scr_emitter_new_opts",
+  "emitter.ctorOpts": "scr_emitter_init_opts",
+  "emitter.captureGet": "scr_emitter_capture_get",
+  "emitter.setCaptureChk": "scr_emitter_capture_set_chk",
   "emitter.className": "scr_emitter_class_name",
   "emitter.ctor": "scr_emitter_init",
   "emitter.off": "scr_emitter_off",

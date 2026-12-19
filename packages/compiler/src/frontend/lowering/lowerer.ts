@@ -4385,6 +4385,9 @@ export class Lowerer {
   /** Some site registers a listener under an unrestricted computed name
    * (lower-event-emitter.ts emitterEvents). */
   emitterAnyNameListener = false;
+  /** A listener whose own value may reject: its result is kept rather than
+   * dropped at the `(...args) => void` slot (lower-event-emitter.ts). */
+  readonly emitterListenerValues = new Set<ts.Node>();
   /** The EventTarget engine's handleEvent reader was lifted
    * (lower-event-target.ts noteEventListeners). */
   handleEventReader = false;
@@ -28638,6 +28641,7 @@ export class Lowerer {
     // defaultMaxListeners and captureRejectionSymbol are module properties.
     if (
       access.name.text === "defaultMaxListeners" ||
+      access.name.text === "captureRejections" ||
       access.name.text === "captureRejectionSymbol"
     ) {
       const owner = access.expression;
@@ -28888,6 +28892,9 @@ export class Lowerer {
     // one symbol the class static and every module spelling answer.
     if (bi.module === "events" && bi.member === "captureRejectionSymbol") {
       return captureRejectionSymbolValue(loc);
+    }
+    if (bi.module === "events" && bi.member === "captureRejections") {
+      return { kind: "libCall", fn: "emitter.captureGet", args: [], type: BOOL, loc };
     }
     if (bi.module === "worker_threads") {
       const value = lowerWorkerMetadata(this, bi.member, loc);

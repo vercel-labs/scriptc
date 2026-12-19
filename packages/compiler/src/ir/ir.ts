@@ -4714,6 +4714,9 @@ export type IrExpr =
        * (`emitter.onDyn`, `emitter.onDataDyn`, `emitter.onFlex`,
        * `emitter.onAny`) always bind it. */
       bindsThis?: true;
+      /** An emitter registration's event tuple: the capture adapter boxes
+       * every emitted argument, not only the listener's declared prefix. */
+      captureTuple?: readonly IrType[];
       /** A `dyn.keySet` whose key names a string without being typed
        * `string` (lower-exprs.ts stringPropertyKey's missing-element form).
        * The class dispatch gives such a write a named helper, and a write

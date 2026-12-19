@@ -6921,6 +6921,28 @@ function validateFunction(
         }
         return true;
       }
+      if (e.fn === "emitter.newOpts") {
+        if (e.type.kind !== "object" || e.type.className !== RUNTIME_EMITTER_CLASS) {
+          err(`libCall emitter.newOpts must return '%EventEmitter', got ${e.type.kind}`, e.loc);
+        }
+        return true;
+      }
+      if (e.fn === "emitter.ctorOpts") {
+        if (!isEmitterObject(e.args[0]?.type)) {
+          err(`libCall emitter.ctorOpts receiver must be an emitter-hierarchy object`, e.loc);
+        }
+        return true;
+      }
+      if (e.fn === "emitter.captureGet") {
+        if (e.type.kind !== "bool") err(`libCall emitter.captureGet is a bool read`, e.loc);
+        return true;
+      }
+      if (e.fn === "emitter.setCaptureChk") {
+        if (e.args[0]?.type.kind !== "dyn" || e.args[1]?.type.kind !== "string") {
+          err(`libCall emitter.setCaptureChk takes (value dyn, name string)`, e.loc);
+        }
+        return true;
+      }
       if (!isEmitterObject(e.args[0]?.type)) {
         err(`libCall ${e.fn} receiver must be an emitter-hierarchy object`, e.loc);
         return true;

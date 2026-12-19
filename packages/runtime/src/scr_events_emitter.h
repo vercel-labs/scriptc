@@ -12,6 +12,8 @@
  * through scr_stream.h before its body defines them. */
 typedef struct ScrDyn ScrDyn;
 typedef ScrDyn *(*ScrDynThunk)(ScrClosure *clo, ScrDyn *const *args, size_t argc);
+typedef struct ScrDynTypedRefRecipe ScrDynTypedRefRecipe; /* scr_dyn.h */
+typedef struct ScrPromise ScrPromise;
 
 /* ── node:events EventEmitter (scr_events_emitter.c, link-gated) ──────
  * The runtime-provided emitter base class — the ScrError precedent:
@@ -54,6 +56,20 @@ void scr_emitter_mark_plain(ScrEmitter *em);
 void scr_emitter_observe(ScrEmitter *em,
                         void (*observe)(void *, const ScrStr *, bool), void *context);
 void scr_emitter_init(void *obj);  /* super() into the prefix (no-op today) */
+/* captureRejections (Node's kCapture): the EventEmitter.captureRejections
+ * default, construction with an options bag (read like Node's
+ * EventEmitter.init: opts?.captureRejections, its validateBoolean, then
+ * Boolean(...)), the class view recipe the emitter's rejection dispatch
+ * boxes it with, and the capture of a listener result. */
+extern SCR_TL bool scr_emitter_capture_default;
+bool scr_emitter_capture_get(void);
+void scr_emitter_capture_set_chk(const ScrDyn *value, const ScrStr *name);
+ScrEmitter *scr_emitter_new_opts(const ScrDynTypedRefRecipe *recipe, const ScrDyn *options);
+void scr_emitter_init_opts(void *obj, const ScrDynTypedRefRecipe *recipe, const ScrDyn *options);
+bool scr_emitter_capture_armed(const ScrEmitter *em);
+void scr_emitter_capture(ScrEmitter *em, ScrDyn *argv, ScrDyn *result);
+void scr_emitter_capture_promise(ScrEmitter *em, ScrDyn *argv, ScrPromise *promise);
+ScrClosure *scr_emitter_capture_wrap(ScrEmitter *em, ScrStr *name, ScrClosure *adapter);
 ScrEmitter *scr_emitter_retain(ScrEmitter *em);
 void scr_emitter_release(ScrEmitter *em); /* dispatches through em->vt */
 void *scr_emitter_retain_v(void *em);
@@ -167,7 +183,6 @@ ScrEmitter *scr_emitter_on_via(ScrEmitter *em, ScrStr *name, ScrClosure *orig /*
  * with `recv`, the typed-ref recipe of the registration's receiver type), as
  * Node calls listeners with `this` set to the emitter. recv is a static
  * constant. */
-typedef struct ScrDynTypedRefRecipe ScrDynTypedRefRecipe; /* scr_dyn.h */
 ScrEmitter *scr_emitter_on_via_this(ScrEmitter *em, ScrStr *name, ScrClosure *orig /*moves*/,
                                     ScrClosure *adapter /*moves*/, ScrEeInvoke inv,
                                     ScrDynThunk fallback /*may be NULL*/, bool once, bool prepend,

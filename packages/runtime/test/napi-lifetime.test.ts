@@ -132,3 +132,19 @@ test.skipIf(process.platform === "win32")(
     ]);
   },
 );
+
+// The addon's helper still reads the instance data's state when teardown
+// starts, and only its remove call says the cleanup finished: the instance
+// data's finalizer has to wait for that, not free the state under the helper.
+test.skipIf(process.platform === "win32")(
+  "instance data outlives an async cleanup the addon has not finished",
+  async () => {
+    const { stdout } = await runAddon("cleanup-order");
+    expect(stdout.trimEnd().split("\n")).toEqual([
+      "exports order-registered",
+      "helper read id=7",
+      "helper removed the handle",
+      "instance data finalized id=7 after cleanup=1",
+    ]);
+  },
+);

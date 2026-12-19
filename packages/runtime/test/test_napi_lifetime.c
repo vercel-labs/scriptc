@@ -8,6 +8,9 @@
  * Expected stdout, by addon case:
  *   deferred: "resolved scope-owned"
  *   cleanup:  "exports cleanup-registered" and "cleanup removed one handle"
+ *   cleanup-order: "exports order-registered", "helper read id=7", "helper
+ *                  removed the handle" and "instance data finalized id=7
+ *                  after cleanup=1"
  */
 #include "../src/scr_runtime.h"
 #include "../src/scr_napi.h"

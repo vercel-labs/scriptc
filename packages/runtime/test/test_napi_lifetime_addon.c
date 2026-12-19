@@ -12,7 +12,14 @@
  *              hook starts a helper thread that removes the handle, and a
  *              synchronous cleanup hook runs after the async hooks, starts
  *              that thread and waits for it. The addon's reference is the
- *              last one that may free the handle. */
+ *              last one that may free the handle.
+ *   cleanup-order — the async hook starts a helper that uses the instance
+ *              data's state after a delay and then reports completion by
+ *              removing the handle. The instance data's finalizer must run
+ *              only after that completion. */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L /* nanosleep */
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -22,6 +29,7 @@
 
 #ifndef _WIN32
 #include <pthread.h>
+#include <time.h>
 #endif
 
 #ifdef _WIN32
@@ -52,6 +60,10 @@ extern napi_status napi_add_async_cleanup_hook(napi_env env,
                                                napi_async_cleanup_hook_handle *remove_handle);
 extern napi_status napi_remove_async_cleanup_hook(napi_async_cleanup_hook_handle remove_handle);
 extern napi_status napi_add_env_cleanup_hook(napi_env env, void (*fun)(void *arg), void *arg);
+extern napi_status napi_set_instance_data(napi_env env, void *data,
+                                          void (*finalize_cb)(napi_env env, void *data,
+                                                              void *hint),
+                                          void *finalize_hint);
 
 static napi_value make_string(napi_env env, const char *text) {
   napi_value value = NULL;
@@ -129,6 +141,56 @@ static napi_value cleanup_case(napi_env env) {
 #endif
 }
 
+#ifndef _WIN32
+static napi_async_cleanup_hook_handle order_handle = NULL;
+static int *order_state = NULL;
+static int order_state_used = 0;
+
+/* Runs on the addon's own thread after teardown invoked the hook: it is the
+ * addon's state, and only the completion below says teardown may free it. */
+static void *order_helper(void *arg) {
+  (void)arg;
+  /* Long enough that a teardown which does not wait reaches the instance
+   * data's finalizer first. */
+  struct timespec pause = {0, 100 * 1000 * 1000};
+  nanosleep(&pause, NULL);
+  printf("helper read id=%d\n", *order_state);
+  fflush(stdout);
+  order_state_used = 1;
+  napi_remove_async_cleanup_hook(order_handle);
+  printf("helper removed the handle\n");
+  fflush(stdout);
+  return NULL;
+}
+
+static void order_async_hook(napi_async_cleanup_hook_handle handle, void *arg) {
+  (void)arg;
+  order_handle = handle;
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, order_helper, NULL) != 0)
+    fprintf(stderr, "the order helper did not start\n");
+  else
+    pthread_detach(thread);
+}
+
+static void order_state_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  printf("instance data finalized id=%d after cleanup=%d\n", *(int *)data, order_state_used);
+  fflush(stdout);
+  free(data);
+}
+
+static napi_value cleanup_order_case(napi_env env) {
+  order_state = malloc(sizeof *order_state);
+  if (order_state == NULL) return NULL;
+  *order_state = 7;
+  if (napi_set_instance_data(env, order_state, order_state_finalize, NULL) != napi_ok) return NULL;
+  if (napi_add_async_cleanup_hook(env, order_async_hook, NULL, NULL) != napi_ok) return NULL;
+  return make_string(env, "order-registered");
+}
+#endif
+
 NAPI_FIXTURE_EXPORT int32_t node_api_module_get_api_version_v1(void);
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
@@ -138,6 +200,12 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   (void)exports;
   const char *mode = getenv("NAPI_LIFETIME_MODE");
   if (mode == NULL) mode = "deferred";
-  napi_value result = strcmp(mode, "cleanup") == 0 ? cleanup_case(env) : deferred_case(env);
+  napi_value result = deferred_case(env);
+  if (strcmp(mode, "cleanup") == 0) result = cleanup_case(env);
+#ifdef _WIN32
+  else if (strcmp(mode, "cleanup-order") == 0) result = make_string(env, "order-registered");
+#else
+  else if (strcmp(mode, "cleanup-order") == 0) result = cleanup_order_case(env);
+#endif
   return result != NULL ? result : exports;
 }

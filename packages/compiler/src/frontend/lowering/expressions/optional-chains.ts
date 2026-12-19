@@ -238,6 +238,11 @@ function alwaysDefinedGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
     const symbol = lowerer.resolveValueSymbol(inner);
     if (symbol === null) return false;
     const bareName = stdlibGlobalNameOf(lowerer, inner);
+    // The global object itself is never nullish, so `globalThis?.X` is the
+    // plain member read — whatever the member, the guard can never
+    // short-circuit (stdlibGlobalNameOf has already ruled out a shadowing
+    // local binding).
+    if (bareName === "globalThis") return true;
     if (bareName !== "process" && !lowerer.stdlibGlobalAliases.has(symbol)) return false;
   } else if (!ts.isPropertyAccessExpression(inner)) {
     return false;

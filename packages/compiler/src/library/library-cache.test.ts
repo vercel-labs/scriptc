@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, test } from "vitest";
+import { noLinkFeatures } from "../backend/native-link-info-core.js";
 import type { IrModule } from "../ir/ir.js";
 import {
   FrontendInputTracker,
@@ -93,8 +94,18 @@ test("early library cache restores generated artifacts and metadata", async () =
     dynInvoke: false,
     fnMemberProps: false,
   };
+  const warnings = [
+    {
+      code: "SC6012" as const,
+      message: "throws when it runs",
+      loc: { file: f.source, start: 0, end: 6 },
+    },
+  ];
+  const warningTexts = new Map([[f.source, await readFile(f.source, "utf8")]]);
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
+    warnings,
+    warningTexts,
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
     native,
@@ -107,10 +118,98 @@ test("early library cache restores generated artifacts and metadata", async () =
   const hit = await readEarlyLibraryCache(f.root, f.options, null);
   expect(hit).not.toBeNull();
   expect(hit?.native).toEqual(native);
+  expect(hit?.warnings).toEqual(warnings);
+  expect(hit?.warningTexts).toEqual(warningTexts);
   expect(await readFile(f.llvmPath, "utf8")).toBe("; generated llvm\n");
   expect(await readFile(f.irPath, "utf8")).toContain("irVersion");
   expect(await readFile(f.sidecarPath, "utf8")).toContain("contract");
   expect(await readFile(alternateCPath, "utf8")).toBe("/* saved c backend */\n");
+});
+
+test("semantic library cache builds again when a performance warning names lines", async () => {
+  const f = await fixture();
+  const source = await readFile(f.source, "utf8");
+  const loc = { file: f.source, start: 0, end: 6 };
+  const tracker = new FrontendInputTracker();
+  tracker.run(() => trackedReadSource(f.source));
+  await publishEarlyLibraryCache(f.root, f.options, {
+    llvmPath: f.llvmPath,
+    // SC6101's text names each function's file:line, which moving its
+    // locations would not update.
+    warnings: [
+      {
+        code: "SC6101",
+        message: "1 function that likely runs often uses untyped values:\n  run (lib.ts:1): ...",
+        loc,
+        dynamicTier: {
+          entries: [{ name: "run", where: "lib.ts:1", loc, cause: null, hot: null }],
+          packages: [],
+        },
+      },
+    ],
+    warningTexts: new Map([[f.source, source]]),
+    irPath: f.irPath,
+    sidecarPath: f.sidecarPath,
+    native: {
+      backend: "llvm" as const,
+      ...noLinkFeatures(),
+      mutableBuffers: false,
+      fnMemberProps: false,
+    },
+    frontend: tracker.snapshot(),
+    semantic: {
+      mod: { irVersion: 17, sourceFile: f.source, functions: [], entry: "__main" } as IrModule,
+      sources: new Map([[f.source, source]]),
+    },
+  });
+  await writeFile(f.source, `// inserted comment\n${source}`);
+  expect(await readSemanticLibraryCache(f.root, f.options, null)).toBeNull();
+});
+
+test("early library cache keeps only warning texts that differ from disk", async () => {
+  const f = await fixture();
+  const tracker = new FrontendInputTracker();
+  tracker.run(() => trackedReadSource(f.source));
+  // A file the frontend rewrote (its JSX): the warning points into the
+  // rewritten text, which a hit cannot read back from disk.
+  const rewritten = join(dirname(f.source), "view.tsx");
+  await writeFile(rewritten, "export const view = <b />;\n");
+  const rewrittenText = "export const view = h('b');\n";
+  const warnings = [
+    { code: "SC6012" as const, message: "throws", loc: { file: f.source, start: 0, end: 6 } },
+    { code: "SC6001" as const, message: "copies", loc: { file: rewritten, start: 20, end: 26 } },
+  ];
+  await publishEarlyLibraryCache(f.root, f.options, {
+    llvmPath: f.llvmPath,
+    warnings,
+    warningTexts: new Map([
+      [f.source, await readFile(f.source, "utf8")],
+      [rewritten, rewrittenText],
+    ]),
+    irPath: f.irPath,
+    sidecarPath: f.sidecarPath,
+    native: {
+      backend: "llvm" as const,
+      ...noLinkFeatures(),
+      mutableBuffers: false,
+      fnMemberProps: false,
+    },
+    frontend: tracker.snapshot(),
+  });
+  const [key] = await readdir(join(f.root, "early-lib"));
+  const stamp = JSON.parse(
+    await readFile(join(f.root, "early-lib", key!, "stamp.json"), "utf8"),
+  ) as { warningSources: Record<string, string> };
+  expect(stamp.warningSources).toEqual({ [rewritten]: rewrittenText });
+  const hit = await readEarlyLibraryCache(f.root, f.options, null);
+  expect(hit).not.toBeNull();
+  expect(hit!.warnings).toEqual(warnings);
+  expect(hit!.warningTexts).toEqual(
+    new Map([
+      [f.source, await readFile(f.source, "utf8")],
+      [rewritten, rewrittenText],
+    ]),
+  );
 });
 
 test("early library cache publishes after creating a fresh output directory", async () => {
@@ -132,6 +231,8 @@ test("early library cache publishes after creating a fresh output directory", as
   await writeFile(llvmPath, "; generated llvm in fresh output\n");
   await publishEarlyLibraryCache(cacheRoot, options, {
     llvmPath,
+    warnings: [],
+    warningTexts: new Map(),
     native: {
       backend: "llvm",
       regex: false,
@@ -164,6 +265,8 @@ test("early library cache hits refresh every payload's LRU time", async () => {
   tracker.run(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
+    warnings: [],
+    warningTexts: new Map(),
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
     native: {
@@ -213,6 +316,8 @@ test("early library cache misses on source edits and newly-resolved candidates",
   });
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
+    warnings: [],
+    warningTexts: new Map(),
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
     native: {
@@ -246,6 +351,8 @@ test("early library cache misses on source edits and newly-resolved candidates",
   });
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
+    warnings: [],
+    warningTexts: new Map(),
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
     native: {
@@ -299,6 +406,14 @@ test("semantic library cache restores and rebases IR after a comment-only edit",
   tracker.run(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
+    warnings: [
+      {
+        code: "SC6012",
+        message: "throws when it runs",
+        loc: { file: f.source, start: returnStart, end: returnStart + 6 },
+      },
+    ],
+    warningTexts: new Map([[f.source, sourceBefore]]),
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
     native: {
@@ -328,6 +443,9 @@ test("semantic library cache restores and rebases IR after a comment-only edit",
   expect(await readEarlyLibraryCache(f.root, f.options, null)).toBeNull();
   const hit = await readSemanticLibraryCache(f.root, f.options, null);
   expect(hit).not.toBeNull();
+  // The warnings move with the IR, and point into the edited text.
+  expect(hit!.warnings[0]!.loc.start).toBe(sourceAfter.indexOf("return"));
+  expect(hit!.warningTexts.get(f.source)).toBe(sourceAfter);
   expect(hit?.changedSources).toEqual([f.source]);
   expect(hit?.translationUnit).toBe("; generated llvm\n");
   expect(hit?.mod.functions[0]!.loc.start).toBe(sourceAfter.indexOf("return"));
@@ -366,6 +484,8 @@ test("semantic library cache refuses token and directive edits", async () => {
   tracker.run(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
+    warnings: [],
+    warningTexts: new Map(),
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
     native: {
@@ -418,6 +538,8 @@ test("semantic LLVM cache accepts comment edits that shift source lines", async 
   tracker.run(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
+    warnings: [],
+    warningTexts: new Map(),
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
     native: {
@@ -460,6 +582,8 @@ test("semantic LLVM cache accepts line separator normalization", async () => {
     tracker.run(() => trackedReadSource(f.source));
     await publishEarlyLibraryCache(f.root, f.options, {
       llvmPath: f.llvmPath,
+      warnings: [],
+      warningTexts: new Map(),
       irPath: f.irPath,
       sidecarPath: f.sidecarPath,
       native: {
@@ -525,6 +649,8 @@ test("semantic LLVM cache rebases comment edits in multi-source graphs", async (
   });
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
+    warnings: [],
+    warningTexts: new Map(),
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
     native: {
@@ -568,6 +694,8 @@ test("early library cache is separated by the host Node version", async () => {
   tracker.run(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
+    warnings: [],
+    warningTexts: new Map(),
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
     native: {
@@ -603,6 +731,8 @@ test("early library cache rejects corrupted artifacts and metadata", async () =>
   tracker.run(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
+    warnings: [],
+    warningTexts: new Map(),
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
     native: {
@@ -641,6 +771,8 @@ test("disabled early library cache performs no reads or writes", async () => {
   tracker.run(() => trackedReadSource(f.source));
   const publish = {
     llvmPath: f.llvmPath,
+    warnings: [],
+    warningTexts: new Map(),
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
     native: {
@@ -694,6 +826,8 @@ test("a dev library reuses cached LLVM only when an edit keeps source positions"
     llvmPath: f.llvmPath,
     irPath: f.irPath,
     sidecarPath: f.sidecarPath,
+    warnings: [],
+    warningTexts: new Map(),
     native: {
       backend: "llvm",
       regex: false,
@@ -767,6 +901,8 @@ test("a --no-wasm-simd library build does not reuse the SIMD-enabled cache entry
       sidecarPath: f.sidecarPath,
       native,
       frontend: tracker.snapshot(),
+      warnings: [],
+      warningTexts: new Map(),
     });
   };
 

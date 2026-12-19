@@ -111,6 +111,8 @@ test("a successful library build reports the archive and its contract sidecar", 
         archivePath: "/work/library/.scriptc/lib.lib.a",
         llvmPath: "/work/library/.scriptc/lib.lib.ll",
         backend: "llvm",
+        warnings: [],
+        warningTexts: new Map(),
         sidecarPath: "/work/library/.scriptc/contract.json",
       }),
     );
@@ -144,6 +146,8 @@ test("a profile without a sidecar leaves the sidecar field out", async () => {
         archivePath: "/work/library/.scriptc/lib.wasm",
         llvmPath: "/work/library/.scriptc/lib.lib.ll",
         backend: "llvm",
+        warnings: [],
+        warningTexts: new Map(),
       }),
     );
     expect(code).toBe(0);
@@ -184,6 +188,8 @@ test("--print=native-link-info stays refused for a library build", async () => {
         archivePath: "/work/library/.scriptc/lib.lib.a",
         llvmPath: "/work/library/.scriptc/lib.lib.ll",
         backend: "llvm",
+        warnings: [],
+        warningTexts: new Map(),
       }),
     );
     expect(code).toBe(1);

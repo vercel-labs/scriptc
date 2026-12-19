@@ -390,3 +390,66 @@ test("no command or fast path lists options by hand", () => {
       "CLI_FAST_PATHS (cli/usage.ts), and ask firstUnacceptedOption or firstCliOptionOutside",
   ).toEqual(allowed);
 });
+
+test("build --lib --print=diagnostics writes the library's warnings as the JSON envelope", async () => {
+  let stdout = "";
+  vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+    stdout += String(chunk);
+    return true;
+  });
+  const helper = join(scratch, "helper.js");
+  const text = "export function run() {\n  return eval('5');\n}\n";
+  const host = {
+    version: () => "0.0.0-test",
+    compileLibrary: async () => ({
+      ok: true,
+      archivePath: join(scratch, "lib.a"),
+      llvmPath: join(scratch, "lib.ll"),
+      backend: "llvm",
+      sidecarPath: join(scratch, "lib.a.contract.json"),
+      warnings: [
+        {
+          code: "SC6012",
+          message: "eval throws when it runs",
+          loc: { file: helper, start: text.indexOf("eval"), end: text.indexOf(";") },
+        },
+        {
+          code: "SC6001",
+          message: "the conversion copies",
+          loc: { file: helper, start: 0, end: 6 },
+        },
+      ],
+      warningTexts: new Map([[helper, text]]),
+    }),
+  } as unknown as CliHost;
+  const profile = `--profile=${join(scratch, "profile.json")}`;
+  const envelope = async (...options: string[]) => {
+    stdout = "";
+    expect(await runCli(["build", "--lib", profile, "--print=diagnostics", ...options], host)).toBe(
+      0,
+    );
+    return JSON.parse(stdout) as {
+      success: boolean;
+      artifact: string;
+      sidecar: string;
+      diagnostics: { code: string }[];
+    };
+  };
+  const full = await envelope();
+  expect(full.success).toBe(true);
+  expect(full.artifact).toBe(join(scratch, "lib.a"));
+  expect(full.sidecar).toBe(join(scratch, "lib.a.contract.json"));
+  expect(full.diagnostics).toEqual([
+    expect.objectContaining({
+      code: "SC6012",
+      severity: "warning",
+      file: helper,
+      line: 2,
+      column: 10,
+    }),
+    expect.objectContaining({ code: "SC6001", severity: "warning" }),
+  ]);
+  // The options that silence a warning do so for a library as for an executable.
+  const quiet = await envelope("--no-copy-warning");
+  expect(quiet.diagnostics.map((d) => d.code)).toEqual(["SC6012"]);
+});

@@ -12,6 +12,20 @@
 ScrPromise *scr_wasm_compile(ScrDyn *bytes);
 bool scr_wasm_validate(ScrDyn *bytes);
 ScrPromise *scr_wasm_instantiate(ScrDyn *source, ScrDyn *imports);
+/* WebAssembly.compileStreaming and instantiateStreaming (scr_wasm_streaming.c):
+ * the Response checks and body read of Node's wasm_web_api, then the module
+ * translated for the bytes the body holds. */
+ScrPromise *scr_wasm_compile_streaming(ScrDyn *source);
+ScrPromise *scr_wasm_instantiate_streaming(ScrDyn *source, ScrDyn *imports);
+/* The module translated for `bytes`, found by the SHA-256 of the bytes
+ * (scr_wasm_module_from); `what` names the API in the CompileError. */
+ScrDyn *scr_wasm_module_from_bytes(ScrDyn *bytes, const char *what);
+/* The { module, instance } record WebAssembly.instantiate and
+ * instantiateStreaming resolve with: `module` (+1) moves into the record, or
+ * is released with NULL answered and the TypeError/LinkError pending. */
+ScrDyn *scr_wasm_instantiate_record(ScrDyn *module, ScrDyn *imports, const char *what);
+/* Whether `v` is the object `instantiate`'s second argument may be. */
+bool scr_wasm_is_object(const ScrDyn *v);
 ScrDyn *scr_wasm_module_new(ScrDyn *bytes);
 ScrDyn *scr_wasm_instance_new(ScrDyn *module, ScrDyn *imports);
 bool scr_wasm_is(const ScrDyn *value, double kind);

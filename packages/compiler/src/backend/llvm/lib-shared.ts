@@ -1541,6 +1541,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "event.set": "scr_event_obj_set",
   "blob.new": "scr_blob_new",
   "wasm.compile": "scr_wasm_compile",
+  "wasm.compileStreaming": "scr_wasm_compile_streaming",
+  "wasm.instantiateStreaming": "scr_wasm_instantiate_streaming",
   "wasm.validate": "scr_wasm_validate",
   "wasm.instantiate": "scr_wasm_instantiate",
   "wasm.moduleNew": "scr_wasm_module_new",

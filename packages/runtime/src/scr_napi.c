@@ -1462,10 +1462,16 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
     return scr_dyn_arr_named_get(target, name);
   }
   /* A typed array the compiler holds as a checked capsule keeps its
-   * prototype in the native array's storage, so the read goes through the
-   * view the capsule builds. */
-  if (target->kind == SCR_DYN_TYPED_REF)
+   * prototype in the native array's storage, so a named read goes through the
+   * view the capsule builds; its length, which is a live fact of the array,
+   * answers without rebuilding that view. */
+  if (target->kind == SCR_DYN_TYPED_REF) {
+    if (name->len == 6 && memcmp(name->data, "length", 6) == 0) {
+      size_t length = scr_dyn_typed_ref_length(target);
+      if (length != SIZE_MAX) return scr_dyn_new_num((double)length);
+    }
     return scr_dyn_option_read(target, name->data, name->len);
+  }
   return scr_dyn_obj_read(target, name->data, name->len);
 }
 
@@ -1670,8 +1676,15 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_array_length(napi_env env, n
   if (env == NULL) return napi_invalid_arg;
   if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrDyn *array = (ScrDyn *)value;
-  if (array->kind != SCR_DYN_ARR) return scr_napi_set_last_error(env, napi_array_expected);
-  *result = (uint32_t)scr_dyn_arr_length(array);
+  /* A compiled program's array reaches the addon as a checked capsule: its
+   * length comes from the array it holds, not from a rebuilt snapshot. */
+  size_t capsule_length = scr_dyn_typed_ref_length(array);
+  if (array->kind == SCR_DYN_ARR)
+    *result = (uint32_t)scr_dyn_arr_length(array);
+  else if (capsule_length != SIZE_MAX)
+    *result = (uint32_t)capsule_length;
+  else
+    return scr_napi_set_last_error(env, napi_array_expected);
   return scr_napi_clear_last_error(env);
 }
 
@@ -2164,6 +2177,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
    * prototype chain like any other property. */
   if (target->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(target, index)) {
     value = scr_dyn_arr_at(target, (double)index);
+  } else if (target->kind == SCR_DYN_TYPED_REF &&
+             (value = scr_dyn_typed_ref_element(target, (size_t)index)) != NULL) {
+    /* A live array capsule answers one element from the array it holds,
+     * without rebuilding its snapshot; a hole (or an index the capsule does
+     * not hold) takes the prototype-aware read below. */
   } else if (target->kind != SCR_DYN_ARR &&
              (value = scr_dyn_index_get(target, (double)index)) != NULL) {
     /* A live array capsule answers one element from the array it holds,

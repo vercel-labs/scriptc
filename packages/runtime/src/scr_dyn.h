@@ -2009,6 +2009,10 @@ ScrDyn *scr_dyn_typed_ref_key_get(const ScrDyn *d, const ScrStr *key);
 /* +1 view of an own element of a bound live array capsule; NULL for a hole
  * or an index at or past its length. */
 ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index);
+/* The live length of a checked array capsule (SIZE_MAX for anything else,
+ * including record and class views): reading a capsule's length one element at
+ * a time must not rebuild its snapshot. */
+size_t scr_dyn_typed_ref_length(const ScrDyn *d);
 /* d[index] for a numeric index (+1) when the receiver answers it without
  * the property-key string: an in-range element of a dyn array, or a present
  * or explicitly undefined element of a live array capsule. NULL otherwise

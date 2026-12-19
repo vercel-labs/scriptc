@@ -281,8 +281,8 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
     const elapsed = performance.now() - started;
     const oracle = nodeRun("elements", addon);
     expect(compiled.stderr).toBe("");
-    expect(compiled.stdout).toContain("p10 sum=23997 read=8000 of 8000");
-    expect(oracle.stdout).toContain("p10 sum=23997 read=8000 of 8000");
+    expect(compiled.stdout).toContain("p10 sum=119995 read=40000 of 40000");
+    expect(oracle.stdout).toContain("p10 sum=119995 read=40000 of 40000");
     // One read per element: 8000 reads of an 8000-element array is a few
     // milliseconds of work. A read that rebuilds the array per element makes
     // it 64 million element conversions, which cannot finish in this budget.

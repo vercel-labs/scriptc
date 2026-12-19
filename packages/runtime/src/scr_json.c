@@ -8985,6 +8985,13 @@ static bool scr_typed_ref_is_length(const ScrStr *key) {
   return key->len == 6 && memcmp(key->data, "length", 6) == 0;
 }
 
+size_t scr_dyn_typed_ref_length(const ScrDyn *d) {
+  if (d == NULL || d->kind != SCR_DYN_TYPED_REF) return SIZE_MAX;
+  if (scr_dyn_typed_ref_array_ops(d) == NULL) return SIZE_MAX;
+  const ScrArr *arr = d->v.typed_ref.ptr;
+  return arr->len;
+}
+
 ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index) {
   ScrArr *arr = d->v.typed_ref.ptr;
   if (index >= arr->len) return NULL;

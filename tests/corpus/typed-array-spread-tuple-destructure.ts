@@ -41,6 +41,14 @@ console.log("ternary", r, s);
 const [t, u] = ([...new Uint32Array([41])] as Words)!;
 console.log("nonnull", t, u);
 
+// The wrapper sits on the ARM too: parentheses and `!` are erased there
+// exactly as on the value, so the arm still builds the array the spread
+// makes, and the pattern reads it by position.
+const [g, h] = (useSpread ? ([...new Uint32Array([51, 52])]) : [53, 54]) as Words;
+console.log("paren arm", g, h);
+const [i, j] = (useSpread ? [...new Uint32Array([61])]! : [62, 63]) as Words;
+console.log("nonnull arm", i, j);
+
 // An explicit undefined is a stored element, so the default fires on it.
 const [v, w = 5] = [...new Uint32Array([15]), undefined] as [number, number | undefined];
 console.log("undefined", v, w);

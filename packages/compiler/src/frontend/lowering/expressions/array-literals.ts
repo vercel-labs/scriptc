@@ -47,7 +47,7 @@ import {
 } from "../array-values.js";
 import { classGeneratorIterable } from "../class-iterables.js";
 import { iteratorCanStep } from "../iterator-consumption.js";
-import { withoutParentheses } from "../../outer-expressions.js";
+import { withoutParentheses, withoutParenthesesNonNull } from "../../outer-expressions.js";
 
 /** The arm an EMPTY `[]` literal builds as: `arms`' first array arm, or
  * null when the literal is not empty (an element selects the arm) or no
@@ -303,16 +303,19 @@ function positionalSourceOf(expr: ts.Expression): ts.Expression {
 }
 
 /** Whether `expr`, or an arm of the conditional it is an arm of, spreads a
- * value whose length its type does not fix. */
+ * value whose length its type does not fix. Parentheses and `!` are erased
+ * at run time (`ok ? ([...bytes]) : [9, 10]`, `[...bytes]!`), so both are
+ * looked through: the arm builds the array the spread makes either way. */
 function spreadsVariableLength(lowerer: Lowerer, expr: ts.Expression): boolean {
-  if (ts.isConditionalExpression(expr))
+  const node = withoutParenthesesNonNull(expr);
+  if (ts.isConditionalExpression(node))
     return (
-      spreadsVariableLength(lowerer, expr.whenTrue) ||
-      spreadsVariableLength(lowerer, expr.whenFalse)
+      spreadsVariableLength(lowerer, node.whenTrue) ||
+      spreadsVariableLength(lowerer, node.whenFalse)
     );
   return (
-    ts.isArrayLiteralExpression(expr) &&
-    expr.elements.nodes.some(
+    ts.isArrayLiteralExpression(node) &&
+    node.elements.nodes.some(
       (el) => ts.isSpreadElement(el) && !lowerer.checker.isTupleType(lowerer.typeOf(el.expression)),
     )
   );

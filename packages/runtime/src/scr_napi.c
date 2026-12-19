@@ -3081,6 +3081,16 @@ static bool scr_napi_loop_dispatch(void) {
   }
   scr_napi_loop_unlock(st);
   scr_napi_loop_drain_wake(st);
+  /* A producer that queued after the scan above but before this drain wrote
+   * its wake into a pipe that is now empty, and nothing would make the loop
+   * look at its item until an unrelated event. If something is still waiting
+   * to be delivered, put the wake back. Only the delivery queues count: a
+   * running job or a reffed function re-arms the wake itself when it has
+   * something, so counting them here would spin the loop. */
+  scr_napi_loop_lock(st);
+  bool queued = st->ready_work_head != NULL || st->pending_tsfn_items > 0;
+  if (queued) scr_napi_loop_wake(st);
+  scr_napi_loop_unlock(st);
   return false;
 }
 
@@ -3129,7 +3139,13 @@ static void scr_napi_loop_stop_state(ScrNapiLoopState *st) {
 #endif
   }
   scr_napi_loop_unlock(st);
-  /* Finalize any remaining unref'd TSFNs at loop exit so RC audit sees zero leaks. */
+}
+
+/** Frees the threadsafe functions a stopped loop still holds so the RC audit
+ * sees zero leaks. This runs after the exit listeners and the environments'
+ * cleanup hooks: an addon releases its function from one of those hooks, and
+ * a function freed at loop stop would already be gone when it does. */
+static void scr_napi_loop_free_tsfns(ScrNapiLoopState *st) {
   for (;;) {
     scr_napi_loop_lock(st);
     ScrNapiTsfn *t = st->tsfns;
@@ -4542,6 +4558,10 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
  * RC audit runs: an addon that left a scope open shows up in the audit, and
  * one that closed everything leaves nothing behind. */
 static void scr_napi_teardown(void) {
+  /* The loop's reference stays here until the environments below ran their
+   * cleanup hooks: an addon releases a threadsafe function from one of them,
+   * and that function is freed only after every hook had its chance. */
+  ScrNapiLoopState *stopped_loop = NULL;
   if (scr_napi_loop != NULL) {
     ScrNapiLoopState *st = scr_napi_loop;
     scr_napi_loop = NULL;
@@ -4554,7 +4574,7 @@ static void scr_napi_teardown(void) {
     scr_napi_loops_unlock();
     scr_napi_loop_stop_state(st);
     scr_loop_set_napi(NULL, NULL, NULL, NULL);
-    scr_napi_loop_unref(st);
+    stopped_loop = st;
   }
   /* Release the promises behind unresolved deferreds before the environments
    * go: a wrap finalizer their last reference queues is drained below. */
@@ -4571,6 +4591,10 @@ static void scr_napi_teardown(void) {
     free(scope);
   }
   scr_napi_scope_pool_len = 0;
+  /* The environments stay allocated until the threadsafe functions below are
+   * freed, because their finalize callbacks run with their env. Only the
+   * records survive: every scope, hook and payload is released in this loop. */
+  ScrNapiEnv *dead = NULL;
   ScrNapiEnv *env = scr_napi_envs;
   while (env != NULL) {
     ScrNapiEnv *next = env->next;
@@ -4646,9 +4670,22 @@ static void scr_napi_teardown(void) {
     }
     while (env->scope_top != NULL) scr_napi_close_scope(env, env->scope_top);
     free(env->module_filename);
-    free(env);
+    env->module_filename = NULL;
+    env->next = dead;
+    dead = env;
     env = next;
   }
   scr_napi_envs = NULL;
+  /* Every cleanup hook has run: now the functions that are still here are
+   * freed, with the env records their finalize callbacks name. */
+  if (stopped_loop != NULL) {
+    scr_napi_loop_free_tsfns(stopped_loop);
+    scr_napi_loop_unref(stopped_loop);
+  }
+  while (dead != NULL) {
+    ScrNapiEnv *next = dead->next;
+    free(dead);
+    dead = next;
+  }
   scr_napi_teardown_registered = false;
 }

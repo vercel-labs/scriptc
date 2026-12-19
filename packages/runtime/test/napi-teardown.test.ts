@@ -176,6 +176,32 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+  "an unref'd threadsafe function survives until its cleanup hook releases it",
+  async () => {
+    // The addon keeps an unref'd threadsafe function and releases it from
+    // napi_add_env_cleanup_hook, which runs after the loop stopped: a loop
+    // stop that freed the function first would leave the hook releasing
+    // memory that is already gone.
+    const native = await execFileAsync(bin, [addon], {
+      timeout: 120_000,
+      env: {
+        ...process.env,
+        NAPI_FIXTURE_MODE: "tsfn-hook-release",
+        ASAN_OPTIONS: "detect_leaks=0",
+      },
+    });
+    expect(native.stderr).toBe("");
+    expect(native.stdout.trimEnd().split("\n")).toEqual([
+      "p12 tsfn ready",
+      "p12 loop done",
+      "p12 released from cleanup hook",
+      "p12 finalize",
+    ]);
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
   "teardown meets a running job and in-flight threadsafe-function releases",
   async () => {
     // Leak detection off: the fixture deliberately exits with the addon's

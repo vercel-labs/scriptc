@@ -362,6 +362,28 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
     expect(compiled.stdout).toContain("workers loaded 4");
   });
 
+  test("a worker's cleanup hook releases its unref'd threadsafe function", async () => {
+    const addon = buildShared("hook-release.c", "hook-release");
+    const outDir = join(cacheRoot, "hook-release");
+    mkdirSync(outDir, { recursive: true });
+    const binary = join(outDir, "hook-release");
+    const result = await compile(join(fixtureDir, "hook-release-main.ts"), {
+      outPath: binary,
+      outDir,
+      sanitize,
+      backend: "llvm",
+    });
+    expect(result.ok, JSON.stringify(result.diagnostics ?? [])).toBe(true);
+    if (!result.ok) return;
+    // The worker exits at once: its env teardown runs the addon's cleanup
+    // hook, which releases a threadsafe function the loop stop must not have
+    // freed. Under the sanitizer that reuse is a process-killing report.
+    const compiled = run(binary, [], { NAPI_ADDON: addon });
+    expect(compiled.exitCode).toBe(0);
+    expect(compiled.stderr).toBe("");
+    expect(compiled.stdout).toBe("worker exited 0\n");
+  });
+
   test("the addon unit is linked and exported only for addon programs", async () => {
     const { binary } = await compiledDriver();
     // The literal lives in scr_napi.c: a program that never loads an addon

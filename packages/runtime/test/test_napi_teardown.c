@@ -46,6 +46,15 @@ int main(int argc, char **argv) {
     fflush(stdout);
     return 0;
   }
+  if (mode != NULL && strcmp(mode, "tsfn-hook-release") == 0) {
+    /* An unref'd threadsafe function keeps nothing alive: the loop returns
+     * at once, and the addon's cleanup hook releases the function during the
+     * exit teardown after main returned. */
+    (void)scr_loop_run(NULL);
+    printf("p12 loop done\n");
+    fflush(stdout);
+    return 0;
+  }
   if (mode != NULL && strcmp(mode, "tsfn-abort") == 0) {
     /* Runs the loop the way the program's own entry does, until no reffed
      * work is left: the two async works and the threadsafe function above

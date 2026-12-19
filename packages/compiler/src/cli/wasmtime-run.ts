@@ -20,20 +20,29 @@ export function wasmtimeMissingMessage(command: string): string {
   );
 }
 
-export function wasmtimeComponentRunArgs(
+/** The guest namespace and the command that starts it: the arguments, and the
+ * environment the child process carries. Wasmtime reads `--env NAME` as "pass
+ * the host's value of NAME through", so the values live in the child's
+ * environment and never appear in argv, where any other local user on a shared
+ * host can read them from the process list. */
+export interface WasmtimeComponentRun {
+  args: string[];
+  env: NodeJS.ProcessEnv;
+}
+
+export function wasmtimeComponentRun(
   binary: string,
   env: NodeJS.ProcessEnv = process.env,
   cwd: string = process.cwd(),
   hostTmp: string = tmpdir(),
-): string[] {
+): WasmtimeComponentRun {
+  const guest = wasiEnvironment(env, cwd, hostTmp);
   const args = ["run", "--argv0", wasiGuestPath(binary, cwd, hostTmp) ?? binary];
-  // wasmtime inherits the host environment by default. Passing the guest's
-  // environment explicitly keeps PWD/HOME/TMPDIR at the guest namespace the
-  // Node.js WASI runner exposes, instead of the host's absolute paths.
-  for (const [name, value] of Object.entries(wasiEnvironment(env, cwd, hostTmp)))
-    args.push("--env", `${name}=${value}`);
-  for (const [guest, host] of Object.entries(wasiPreopens(cwd, hostTmp)))
-    args.push("--dir", `${host}::${guest}`);
+  // The guest's PWD/HOME/TMPDIR stay at the namespace the Node.js WASI runner
+  // exposes, and every name in it is forwarded from the child's environment.
+  for (const name of Object.keys(guest)) args.push("--env", name);
+  for (const [guestPath, host] of Object.entries(wasiPreopens(cwd, hostTmp)))
+    args.push("--dir", `${host}::${guestPath}`);
   args.push(binary);
-  return args;
+  return { args, env: guest };
 }

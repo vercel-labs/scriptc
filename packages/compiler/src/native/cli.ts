@@ -6,7 +6,7 @@ import { runCli } from "../cli/command.js";
 import type { NativeCacheWarmProfile } from "../cli/host.js";
 import {
   wasmtimeCommand,
-  wasmtimeComponentRunArgs,
+  wasmtimeComponentRun,
   wasmtimeMissingMessage,
 } from "../cli/wasmtime-run.js";
 import {
@@ -217,11 +217,14 @@ async function main(): Promise<number> {
       let executable = binary;
       let args: string[] = [];
       let wasmtime: string | null = null;
+      let guestEnv: NodeJS.ProcessEnv | undefined;
       if (toolchain.target.platform === "wasi") {
         if (toolchain.target.wasmComponent === true) {
           wasmtime = wasmtimeCommand();
           executable = wasmtime;
-          args = wasmtimeComponentRunArgs(binary);
+          const component = wasmtimeComponentRun(binary);
+          args = component.args;
+          guestEnv = component.env;
         } else {
           if (toolchain.wasiNodeRunner === undefined)
             throw new Error("the WASI runner is missing from this installation");
@@ -229,7 +232,7 @@ async function main(): Promise<number> {
           args.push("--no-warnings", toolchain.wasiNodeRunner, binary);
         }
       }
-      const result = spawnSync(executable, args, { stdio: "inherit" });
+      const result = spawnSync(executable, args, { stdio: "inherit", env: guestEnv });
       if (result.error) {
         if (wasmtime !== null) {
           throw new Error(`${wasmtimeMissingMessage(wasmtime)} (${result.error.message})`);

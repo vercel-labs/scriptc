@@ -9,7 +9,7 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { compile, compileLibrary } from "@scriptc/compiler";
-import { wasmtimeComponentRunArgs } from "../../packages/compiler/src/cli/wasmtime-run.js";
+import { wasmtimeComponentRun } from "../../packages/compiler/src/cli/wasmtime-run.js";
 
 const repoRoot = join(import.meta.dirname, "../..");
 
@@ -32,9 +32,10 @@ async function run(
   command: string,
   args: string[],
   input = "",
+  env?: NodeJS.ProcessEnv,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return await new Promise((resolve, reject) => {
-    const child = execFile(command, args, { encoding: "utf8" }, (error, stdout, stderr) => {
+    const child = execFile(command, args, { encoding: "utf8", env }, (error, stdout, stderr) => {
       if (error === null) resolve({ stdout, stderr, exitCode: 0 });
       else if (typeof error.code === "number") resolve({ stdout, stderr, exitCode: error.code });
       else reject(error);
@@ -111,7 +112,8 @@ describe.skipIf(
     ]);
 
     const node = await run(process.execPath, ["--no-warnings", entry]);
-    const wasm = await run("wasmtime", wasmtimeComponentRunArgs(outPath));
+    const component = wasmtimeComponentRun(outPath);
+    const wasm = await run("wasmtime", component.args, "", component.env);
     expect(wasm.stdout).toBe(node.stdout);
     expect(wasm.exitCode).toBe(expectedExitCode(entry));
     expect(node.exitCode).toBe(expectedExitCode(entry));

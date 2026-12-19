@@ -15,7 +15,7 @@ import {
 } from "@scriptc/compiler";
 import {
   wasmtimeCommand,
-  wasmtimeComponentRunArgs,
+  wasmtimeComponentRun,
   wasmtimeMissingMessage,
 } from "@scriptc/compiler/cli/wasmtime-run";
 import { runCli } from "./command.js";
@@ -57,7 +57,8 @@ process.exitCode = await runCli(process.argv.slice(2), {
         const wasmtime =
           process.env["SCRIPTC_TARGET"] === "wasm32-wasip2" ? wasmtimeCommand() : null;
         if (wasmtime !== null) {
-          child = spawn(wasmtime, wasmtimeComponentRunArgs(binary), { stdio: "inherit" });
+          const component = wasmtimeComponentRun(binary);
+          child = spawn(wasmtime, component.args, { stdio: "inherit", env: component.env });
           child.on("error", (error) => {
             process.stderr.write(
               `scriptc: ${wasmtimeMissingMessage(wasmtime)}\n${error.message}\n`,

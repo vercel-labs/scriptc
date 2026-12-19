@@ -63,18 +63,31 @@ const available =
  * `(the program)` is a symbol the compiler emits into the program's own
  * object. */
 const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
+  // The assert.rejects pipeline in this unit (its reaction and judge) is the
+  // only caller of the assert unit's value helpers and message clear, and
+  // only the assert.rejectsValue lib fn reaches it: that assert.* call links
+  // scr_assert.c with this unit.
+  "scr_async_dyn.c -> scr_assert.c": [
+    "scr_assert_dyn_get",
+    "scr_assert_expects_error_dyn",
+    "scr_assert_message_clear",
+  ],
+  // process.listeners/listenerCount/removeAllListeners for the process
+  // event registries only run through the PROCESS_EVENT lib fns, which
+  // select the events unit with them (scr_async_dyn.c's other callers stay
+  // in the checked-dynamic async unit).
+  "scr_async_dyn.c -> scr_events.c": [
+    "scr_process_events_listener_count",
+    "scr_process_events_listeners",
+    "scr_process_events_remove_all",
+    "scr_process_events_remove_everything",
+  ],
   "scr_builtin_values.c -> scr_symbol.c": ["scr_dyn_new_symbol", "scr_sym_new", "scr_sym_release"],
   "scr_dyn_builtin_stream.c -> scr_stream_dyn.c": ["scr_stream_dyn_native"],
-  "scr_dyn_handle_props.c -> scr_async_dyn.c": ["scr_dyn_promise_resolve"],
   // sqlite.backup is the only function of the unit that mints a promise
   // (scr_dyn_new_promise). Its section is dropped from every program that
   // does not call backup, and a program that does selects dynAsync with it.
   "scr_sqlite.c -> scr_async_dyn.c": ["scr_dyn_new_promise"],
-  "scr_dyn_handle_props.c -> scr_dyn_invoke.c": [
-    "scr_dyn_define_props",
-    "scr_dyn_define_props_pending",
-    "scr_dyn_inherited_read",
-  ],
   // DEP0182 is queued from setAuthTag; crypto.cipherNew and
   // crypto.cipherSetAuthTag select dynAsync with it, and no other cipher
   // call reaches the deferred tick's section.
@@ -118,13 +131,17 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
     "scr_fs_write_file_options",
     "scr_fs_write_file_options_dyn_mode",
   ],
+  // writeFileSync and appendFileSync given an untyped descriptor write the
+  // caller's data through the shared fd writer, which only the fs.writeFdDyn
+  // lib fn of this unit's calls reaches; that call selects fsBytesWrites
+  // with fsPathValue.
+  "scr_fs_path_value.c -> scr_fs_bytes_write.c": ["scr_fs_write_file_fd_data"],
   "scr_http2.c -> scr_tls.c": [
     "scr_tls_h2_client_wrap",
     "scr_tls_server_wrap_h2",
     "scr_tls_srv_opts_walk",
   ],
   "scr_js_wrapper.c -> scr_dyn_invoke.c": ["scr_dyn_object_tag_of"],
-  "scr_json.c -> scr_dyn_invoke.c": ["scr_dyn_inherited_read"],
   // crypto.fipsGet reports DEP0093 through scr_emit_warning; every call
   // that reaches it (the deprecated crypto.fips read) selects the
   // dyn-async unit as well.
@@ -133,19 +150,6 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
     "scr_warning_emit_deferred",
     "scr_warning_new",
   ],
-  // readline reading from a stream: creating the interface (rl.create)
-  // selects the events units.
-  "scr_stream.c -> scr_readline.c": [
-    "scr_rl_input_bytes",
-    "scr_rl_input_end",
-    "scr_rl_input_error",
-    "scr_rl_input_str",
-    "scr_rl_open",
-    "scr_rl_ui_open",
-  ],
-  // emitKeypressEvents over a stream: rl.keypressStream selects the events
-  // and regex units.
-  "scr_stream.c -> scr_readline_tty.c": ["scr_rl_keypress_events"],
   "scr_stream.c -> scr_stream_ops.c": ["scr_stream_from_dyn_iter"],
   // A failing test's message: every test.* call selects the inspect unit,
   // and a held TestContext type reaches neither. The custom-inspector retry
@@ -156,6 +160,11 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
     "scr_insp_layout",
     "scr_insp_str",
   ],
+  // tls.checkServerIdentity normalizes its hostname with scr_idna.c's
+  // ToASCII, and every tls.* call requires the regex unit that selects it.
+  // A fetch program links scr_tls.c through nativeFetch without regex, and
+  // never calls the function whose section carries the reference.
+  "scr_tls.c -> scr_idna.c": ["scr_idna_to_ascii"],
   // The module tables the compiler emits into a program that uses
   // WebAssembly (backend/llvm/wasm-modules.ts).
   "scr_wasm.c -> (the program)": ["scr_wasm_registry", "scr_wasm_untranslated"],

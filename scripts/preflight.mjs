@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 export const preflightChecks = [
   { run: "pnpm format:check" },
   { run: "pnpm lint" },
+  { run: "sh scripts/check-workflows.sh" },
   { run: "node scripts/check-relocated-runtime-headers.mjs" },
   { run: "pnpm test:ts7 --baselines-only" },
   { run: "node scripts/registry-claims.mjs --check" },

@@ -402,6 +402,30 @@ function emitScopedBytesGet(
   return { name: out, type: F64, uint32: u32, ordered: valid, nanInteger: integer };
 }
 
+/** The element of a view at `index`, a loop counter in the target's size
+ * type that the bounds proof keeps below the view's length: the load
+ * emitBytesLoad emits for an in-bounds exact index, without the index's
+ * double. */
+function emitCounterBytesGet(
+  host: LlvmEmitterContext,
+  elem: IrBytesElem,
+  receiver: string,
+  index: string,
+  expr: IrExpr | undefined,
+  owned: boolean,
+  scope = "",
+): LlValue {
+  const outer = host.bytesAccessScope;
+  host.bytesAccessScope = scope;
+  try {
+    if (host.mod.workers && !owned && !plainSharedElement(host, elem, expr))
+      return emitSharedOrLocalLoad(host, elem, receiver, index);
+    return emitBytesLoadAt(host, elem, host.emitBytesData(receiver), index);
+  } finally {
+    host.bytesAccessScope = outer;
+  }
+}
+
 function emitBytesLoad(
   host: LlvmEmitterContext,
   elem: IrBytesElem,
@@ -933,6 +957,22 @@ export function emitBytesIntrinsic(
     ? host.emitStableReceiver(e.receiver, e.args)
     : emitBorrowedInput(host, e.receiver);
   if (directElementAccess) noteBytesReceiver(host, e.receiver, r.name);
+  if (method === "get" && e.receiver.type.kind === "bytes" && host.bytesBounds.has(e)) {
+    // A proven in-bounds read at a loop's integer counter indexes with the
+    // counter itself: the double and ToUint32 forms of the index that a
+    // read of the local would compute have no use on this path.
+    const counter = host.emitIntegerLoopIndex(e.args[0]!);
+    if (counter !== null)
+      return emitCounterBytesGet(
+        host,
+        e.receiver.type.elem,
+        r.name,
+        counter,
+        e.args[0],
+        host.bytesOwned.has(e),
+        host.bytesAliasScopes.get(e),
+      );
+  }
   // Byte operations borrow every input; views and identity results return
   // independent owners, while writes retain no operand beyond the call.
   const args = e.args.map((a) => emitBorrowedInput(host, a));

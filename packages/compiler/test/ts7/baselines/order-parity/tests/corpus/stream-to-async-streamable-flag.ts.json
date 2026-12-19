@@ -1,0 +1,4 @@
+{
+  "order": ["<repo>/tests/corpus/stream-to-async-streamable-flag.ts"],
+  "diags": []
+}

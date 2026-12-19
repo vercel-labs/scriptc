@@ -92,6 +92,60 @@ setImmediate(() => {
 `;
 }
 
+/** The batch program the differential corpus used to hold: the buffer is
+ * grown outside the handler (a synchronous setResourceTimingBufferSize) and a
+ * second phase keeps the size at zero while the handler queues another
+ * resource. Node refills the timeline with the same held entry there; scriptc
+ * moves each entry once, so the case is asserted here instead of against
+ * Node. */
+const batchProgram = `import { performance } from "node:perf_hooks";
+
+class Listener {
+  handleEvent(event: { type: string; isTrusted: boolean }) {
+    if (phase === "resize") events.push(\`object \${event.type} \${event.isTrusted}\`);
+  }
+}
+const events: string[] = [];
+let phase = "resize";
+
+function entries(): string {
+  return performance.getEntriesByType("resource").map((entry) => entry.name).join(",");
+}
+
+function resource(name: string): void {
+  performance.markResourceTiming({ startTime: 0, endTime: 1 }, name, "fetch", {}, "", {}, 200);
+}
+
+performance.addEventListener("resourcetimingbufferfull", new Listener());
+performance.addEventListener("resourcetimingbufferfull", () => {
+  if (phase === "resize") events.push(\`resize \${entries()}\`);
+});
+performance.setResourceTimingBufferSize(1);
+resource("A");
+resource("B");
+performance.setResourceTimingBufferSize(4);
+console.log("resize sync", JSON.stringify(entries()), events.join(","));
+
+setImmediate(() => {
+  const listed = performance.getEntriesByType("resource");
+  console.log("resize after", entries(), events.join(","), listed[1] === listed[2]);
+
+  phase = "batch";
+  events.length = 0;
+  performance.clearResourceTimings();
+  performance.setResourceTimingBufferSize(0);
+  performance.addEventListener("resourcetimingbufferfull", () => {
+    events.push(\`zero \${JSON.stringify(entries())}\`);
+    resource("m");
+  });
+  resource("a");
+  console.log("zero sync", JSON.stringify(entries()), events.join(","));
+  setImmediate(() => {
+    console.log("zero check", JSON.stringify(entries()), events.join(","));
+  });
+});
+`;
+
 describe("resource-timing buffer-full drain (scriptc-only)", () => {
   test("a handler that grows the buffer drains each held entry once", async () => {
     // Room for all three held entries arrives with the first event, so the
@@ -114,5 +168,17 @@ describe("resource-timing buffer-full drain (scriptc-only)", () => {
       'drained ["a","b","c","d","e"] ["full 2","full 3"]',
       'again ["a","b","c","d","e","f"] ["full 2","full 3"]',
     ]);
+  });
+
+  test("a buffer grown outside the handler holds each entry once", async () => {
+    const stdout = await compileAndRun("batch", batchProgram);
+    // The first phase grows the buffer before the drain runs; the held "B"
+    // lands in the timeline once, and the handler fires once.
+    expect(stdout).toContain("resize after A,B ");
+    expect(stdout).not.toContain("A,B,B");
+    // The second phase keeps the size at zero: nothing fits, the queued
+    // entries are dropped, and the event does not repeat for them.
+    expect(stdout).toContain("zero check");
+    expect(stdout).not.toContain("zero zero");
   });
 });

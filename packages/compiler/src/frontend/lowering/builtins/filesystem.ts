@@ -430,6 +430,41 @@ export function lowerFsLadderCall(
   }
 }
 
+/** `x instanceof fs.ReadStream` / `fs.WriteStream`: the runtime marks its
+ * own streams, so the test is the native state's side, whichever type the
+ * operand has. */
+export function lowerFsStreamInstanceOf(
+  lowerer: Lowerer,
+  expr: ts.BinaryExpression,
+  readable: boolean,
+  loc: SrcLoc,
+): IrExpr {
+  const value = lowerer.lowerExpr(expr.left);
+  const side = numLit(readable ? 1 : 0, loc);
+  const type = value.type;
+  const streamTyped =
+    type.kind === "object" && (type.className === "%Readable" || type.className === "%Writable");
+  if (streamTyped) {
+    return { kind: "libCall", fn: "fs.streamIs", args: [value, side], type: BOOL, loc };
+  }
+  if (type.kind === "dyn" || type.kind === "union") {
+    return {
+      kind: "libCall",
+      fn: "fs.streamIsDyn",
+      args: [lowerer.coerceToExpected(value, DYN), side],
+      type: BOOL,
+      loc,
+    };
+  }
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "exprStmt", expr: value, loc }],
+    result: boolLit(false, loc),
+    type: BOOL,
+    loc,
+  };
+}
+
 /** A valid string/byte overload must select its runtime entry from the live
  * union tag. Coercing the whole argument to the string overload loses bytes. */
 export function lowerStringOrBytesWrite(

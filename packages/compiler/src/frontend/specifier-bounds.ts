@@ -20,6 +20,10 @@
  *   - the RETURN VALUES of a module-local function every call of which is
  *     direct (`defaultWorkerUrl()`), under the same escape and recursion
  *     rules as a parameter;
+ *   - the RETURN VALUES of a TypeScript-private, zero-parameter class method
+ *     (`this.#entry()`), whose references a scan of its declaring class must
+ *     all find as direct calls; a `private` modifier's method is a partial
+ *     bound, since a bracket access can replace it;
  *   - a PARTIAL bound `{ values, top }`: `a ?? b` with a Top `a` keeps b's
  *     values and marks the residual a Worker entry can still be. `import()`
  *     has no residual arm, so it reads a partial bound as Top.
@@ -105,19 +109,77 @@ export function specifierBoundContextOf(program: ts.Program): SpecifierBoundCont
  * bounding it: the full domain, with URL values and the residual part of a
  * partial bound. A module load (a Worker entry) reads this answer. */
 export function boundLoadValues(ctx: SpecifierBoundContext, expr: ts.Expression): SpecifierBound {
-  const inProgress: InProgress = new Set();
-  return bound(ctx, expr, inProgress);
+  const walk: Walk = {
+    inProgress: new Set(),
+    cuts: 0,
+    steps: 0,
+    initializers: new Map(),
+    argumentBounds: new Map(),
+    returns: new Map(),
+    scans: new Map(),
+    methodEscapes: new Map(),
+  };
+  const answer = bound(ctx, expr, walk);
+  // A walk that ran out of steps answers Top as a whole, never a set or a
+  // partial bound some of whose parts were cut short.
+  if (walk.steps > MAX_STEPS) return top(expr, OVER_BUDGET);
+  return answer;
 }
 
-/** What the walk is in the middle of bounding, so a value that depends on
- * itself is Top instead of an endless descent: a variable's symbol while its
- * initializer is bounded, a function's symbol while the arguments its calls
- * pass (its PARAMETERS) are, and a function's declaration while the values
- * it RETURNS are. The last two are separate entries because a return value
- * that reads the function's own parameter (`entryUrl(specifier)` returning
- * `new URL(specifier, import.meta.url)`) is not a recursion: the parameter
- * is bounded from the call sites while the returns are in progress. */
-type InProgress = Set<ts.Symbol | ts.SignatureDeclaration>;
+/** At most this many expressions bounded for one load site. The memo tables
+ * keep an acyclic program linear in its bindings, so only a cyclic tangle,
+ * whose answers cannot be cached, comes near it: past it the site is Top. */
+const MAX_STEPS = 20_000;
+
+const OVER_BUDGET = "an expression with too many sources to bound";
+
+/** One walk's state: what it is in the middle of bounding, and the answers it
+ * already has.
+ *
+ * `inProgress` holds what the walk is in the middle of bounding, so a value
+ * that depends on itself is Top instead of an endless descent: a variable's
+ * symbol while its initializer is bounded, a function's symbol while the
+ * arguments its calls pass (its PARAMETERS) are, and a function's (or
+ * method's) declaration while the values it RETURNS are. The last two are
+ * separate entries because a return value that reads the function's own
+ * parameter (`entryUrl(specifier)` returning `new URL(specifier,
+ * import.meta.url)`) is not a recursion: the parameter is bounded from the
+ * call sites while the returns are in progress.
+ *
+ * `cuts` counts the times an `inProgress` entry answered Top. An answer
+ * computed without a cut depends on nothing the walk was in the middle of, so
+ * it is the same wherever the walk meets it again: the memo tables keep only
+ * those answers, and a chain that reads its predecessor twice per level is
+ * bounded once per level instead of once per path. `steps` counts bound()
+ * calls against MAX_STEPS. */
+interface Walk {
+  readonly inProgress: Set<ts.Symbol | ts.SignatureDeclaration>;
+  cuts: number;
+  steps: number;
+  /** A never-reassigned binding's initializer bound, by the binding's symbol. */
+  readonly initializers: Map<ts.Symbol, SpecifierBound>;
+  /** The bounds of the arguments a parameter takes at each call, by the
+   * parameter's declaration. */
+  readonly argumentBounds: Map<ts.ParameterDeclaration, SpecifierBound[]>;
+  /** The union of a function's or method's returned values, by declaration. */
+  readonly returns: Map<ts.SignatureDeclaration, SpecifierBound>;
+  /** A module-local function's call scan, by its symbol. */
+  readonly scans: Map<ts.Symbol, CallScan>;
+  /** A private method's first escaping reference, by its declaration. */
+  readonly methodEscapes: Map<ts.MethodDeclaration, ts.Node | null>;
+}
+
+interface CallScan {
+  readonly calls: ts.CallExpression[];
+  readonly escaped: ts.Node | null;
+}
+
+/** `walk.inProgress` answering Top: a recursion cut, counted so no answer
+ * that depends on it is cached. */
+function cut(walk: Walk, at: ts.Node, why: string): SpecifierBound {
+  walk.cuts++;
+  return top(at, why);
+}
 
 /** The values an `import()` specifier may evaluate to: `boundLoadValues`,
  * read as text values only. A URL value or a partial bound is Top — an
@@ -233,19 +295,16 @@ function concat(left: SpecifierBound, right: SpecifierBound, at: ts.Node): Speci
   return finiteText([...values], at);
 }
 
-function bound(
-  ctx: SpecifierBoundContext,
-  expression: ts.Expression,
-  inProgress: InProgress,
-): SpecifierBound {
+function bound(ctx: SpecifierBoundContext, expression: ts.Expression, walk: Walk): SpecifierBound {
   const expr = withoutParenthesesTypeWrappers(expression);
+  if (++walk.steps > MAX_STEPS) return top(expr, OVER_BUDGET);
   if (ts.isStringLiteralLike(expr)) return textOf(expr.text);
   if (ts.isTemplateExpression(expr)) {
     // The head, then one cartesian step per span (its expression) with the
     // literal that follows it appended to every value.
     let values: SpecifierBound = textOf(expr.head.text);
     for (const span of expr.templateSpans.nodes) {
-      const part = bound(ctx, span.expression, inProgress);
+      const part = bound(ctx, span.expression, walk);
       values = concat(values, part, expr);
       const tail: SpecifierBound = textOf(span.literal.text);
       values = concat(values, tail, expr);
@@ -255,30 +314,29 @@ function bound(
   }
   if (ts.isConditionalExpression(expr)) {
     // The condition is not evaluated: the bound covers both branches.
-    return union(
-      [bound(ctx, expr.whenTrue, inProgress), bound(ctx, expr.whenFalse, inProgress)],
-      expr,
-    );
+    return union([bound(ctx, expr.whenTrue, walk), bound(ctx, expr.whenFalse, walk)], expr);
   }
   if (ts.isBinaryExpression(expr)) {
     const op = expr.operatorToken.kind;
     if (op === ts.SyntaxKind.PlusToken)
-      return concat(bound(ctx, expr.left, inProgress), bound(ctx, expr.right, inProgress), expr);
+      return concat(bound(ctx, expr.left, walk), bound(ctx, expr.right, walk), expr);
     if (op === ts.SyntaxKind.QuestionQuestionToken || op === ts.SyntaxKind.BarBarToken)
-      return union([bound(ctx, expr.left, inProgress), bound(ctx, expr.right, inProgress)], expr);
+      return union([bound(ctx, expr.left, walk), bound(ctx, expr.right, walk)], expr);
     return top(expr, `the result of the '${ts.getTextOfNode(expr.operatorToken)}' operator`);
   }
-  if (ts.isIdentifier(expr)) return boundIdentifier(ctx, expr, inProgress);
+  if (ts.isIdentifier(expr)) return boundIdentifier(ctx, expr, walk);
   if (ts.isPropertyAccessExpression(expr) && importMetaUrl(expr)) return moduleUrlOf(expr);
   if (ts.isNewExpression(expr)) {
-    const url = boundUrl(ctx, expr, inProgress);
+    const url = boundUrl(ctx, expr, walk);
     if (url !== null) return url;
   }
   if (ts.isCallExpression(expr)) {
-    const folded = boundStringCall(ctx, expr, inProgress);
+    const folded = boundStringCall(ctx, expr, walk);
     if (folded !== null) return folded;
-    const returned = boundReturns(ctx, expr, inProgress);
+    const returned = boundReturns(ctx, expr, walk);
     if (returned !== null) return returned;
+    const method = boundPrivateMethodReturns(ctx, expr, walk);
+    if (method !== null) return method;
   }
   return top(expr, describeUnbounded(expr));
 }
@@ -303,13 +361,13 @@ function moduleUrlOf(node: ts.Node): SpecifierBound {
 function boundUrl(
   ctx: SpecifierBoundContext,
   expr: ts.NewExpression,
-  inProgress: InProgress,
+  walk: Walk,
 ): SpecifierBound | null {
   if (!isUrlConstructor(ctx.program, expr.expression)) return null;
   const args = expr.arguments?.nodes ?? [];
   if (args.length < 1 || args.length > 2 || args.some(ts.isSpreadElement))
     return top(expr, describeUnbounded(expr));
-  const input = bound(ctx, args[0]!, inProgress);
+  const input = bound(ctx, args[0]!, walk);
   const stopped = stops(input);
   if (stopped !== null) return stopped;
   let base: string | null = null;
@@ -356,14 +414,14 @@ const FOLDED_STRING_METHODS: ReadonlySet<string> = new Set([
 function boundStringCall(
   ctx: SpecifierBoundContext,
   call: ts.CallExpression,
-  inProgress: InProgress,
+  walk: Walk,
 ): SpecifierBound | null {
   const callee = call.expression;
   if (!ts.isPropertyAccessExpression(callee)) return null;
   const method = callee.name.text;
   if (!FOLDED_STRING_METHODS.has(method)) return null;
   if (callee.questionDotToken !== undefined || call.questionDotToken !== undefined) return null;
-  const receiver = textOrStop(bound(ctx, callee.expression, inProgress));
+  const receiver = textOrStop(bound(ctx, callee.expression, walk));
   if (!Array.isArray(receiver)) return receiver;
   const args = call.arguments.nodes;
   // The argument shapes: none for the case methods and trim; number literals
@@ -398,7 +456,7 @@ function boundStringCall(
   if (method === "concat") {
     const parts: string[][] = [];
     for (const arg of args) {
-      const part = textOrStop(bound(ctx, arg, inProgress));
+      const part = textOrStop(bound(ctx, arg, walk));
       if (!Array.isArray(part)) return part;
       parts.push(part);
     }
@@ -422,10 +480,10 @@ function boundStringCall(
   // replace / replaceAll: a regex literal or a bounded string pattern, with
   // a bounded string replacement (a callback has no build-time value).
   if (args.length !== 2) return null;
-  const replacement = textOrStop(bound(ctx, args[1]!, inProgress));
+  const replacement = textOrStop(bound(ctx, args[1]!, walk));
   if (!Array.isArray(replacement)) return replacement;
   const regex = regexLiteralOf(args[0]!);
-  const patterns = regex === null ? boundPatterns(ctx, args[0]!, inProgress) : null;
+  const patterns = regex === null ? boundPatterns(ctx, args[0]!, walk) : null;
   if (regex === null && patterns === null) return null;
   if (patterns !== null && (patterns.length === 0 || replacement.length === 0)) return null;
   return foldValues(
@@ -508,9 +566,9 @@ function regexLiteralOf(node: ts.Expression): RegExp | null {
 function boundPatterns(
   ctx: SpecifierBoundContext,
   node: ts.Expression,
-  inProgress: InProgress,
+  walk: Walk,
 ): string[] | null {
-  return textValues(bound(ctx, node, inProgress));
+  return textValues(bound(ctx, node, walk));
 }
 
 /** The number a `slice` argument literal denotes (an optionally negated
@@ -550,15 +608,15 @@ function describeUnbounded(expr: ts.Expression): string {
 function boundIdentifier(
   ctx: SpecifierBoundContext,
   expr: ts.Identifier,
-  inProgress: InProgress,
+  walk: Walk,
 ): SpecifierBound {
   const sym = ctx.resolveValueSymbol(expr) ?? ctx.checker.getSymbolAtLocation(expr);
   if (sym === undefined) return top(expr, `'${expr.text}', which has no declaration`);
   const decl = sym.valueDeclaration ?? sym.declarations?.[0];
   if (decl === undefined) return top(expr, `'${expr.text}', which has no declaration`);
-  if (inProgress.has(sym)) return top(expr, `'${expr.text}', which refers to itself`);
-  if (ts.isVariableDeclaration(decl)) return boundVariable(ctx, expr, sym, decl, inProgress);
-  if (ts.isParameterDeclaration(decl)) return boundParameter(ctx, expr, sym, decl, inProgress);
+  if (walk.inProgress.has(sym)) return cut(walk, expr, `'${expr.text}', which refers to itself`);
+  if (ts.isVariableDeclaration(decl)) return boundVariable(ctx, expr, sym, decl, walk);
+  if (ts.isParameterDeclaration(decl)) return boundParameter(ctx, expr, sym, decl, walk);
   return top(expr, `'${expr.text}', which is not a string literal or a const binding`);
 }
 
@@ -567,19 +625,25 @@ function boundVariable(
   expr: ts.Identifier,
   sym: ts.Symbol,
   decl: ts.VariableDeclaration,
-  inProgress: InProgress,
+  walk: Walk,
 ): SpecifierBound {
   const isConst = (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) !== 0;
   if (!isConst && !bindingNeverReassigned(ctx, sym, decl))
     return top(expr, `'${expr.text}', which is written after its declaration`);
   const init = decl.initializer;
   if (init === undefined) return top(expr, `'${expr.text}', which has no initializer`);
-  inProgress.add(sym);
+  const known = walk.initializers.get(sym);
+  if (known !== undefined) return known;
+  const cuts = walk.cuts;
+  walk.inProgress.add(sym);
+  let answer: SpecifierBound;
   try {
-    return bound(ctx, init, inProgress);
+    answer = bound(ctx, init, walk);
   } finally {
-    inProgress.delete(sym);
+    walk.inProgress.delete(sym);
   }
+  if (walk.cuts === cuts) walk.initializers.set(sym, answer);
+  return answer;
 }
 
 /** A parameter of a module-local function: bounded when the function never
@@ -591,7 +655,7 @@ function boundParameter(
   expr: ts.Identifier,
   sym: ts.Symbol,
   decl: ts.ParameterDeclaration,
-  inProgress: InProgress,
+  walk: Walk,
 ): SpecifierBound {
   const fn = decl.parent;
   if (fn === undefined || !ts.isFunctionLike(fn))
@@ -609,15 +673,15 @@ function boundParameter(
   const fnSym = ctx.checker.getSymbolAtLocation(binding);
   if (fnSym === undefined)
     return top(binding, `a parameter of the function '${binding.text}', which has no symbol`);
-  if (inProgress.has(fnSym))
-    return top(binding, `a parameter of the recursive function '${binding.text}'`);
+  if (walk.inProgress.has(fnSym))
+    return cut(walk, binding, `a parameter of the recursive function '${binding.text}'`);
   // A named function expression is also called through its own name, inside
   // its body.
   const ownName = ownNameOf(fn);
   const ownSym = ownName === null ? undefined : ctx.checker.getSymbolAtLocation(ownName);
   if (ownName !== null && ownSym === undefined)
     return top(ownName, `a parameter of the function '${ownName.text}', which has no symbol`);
-  const { calls, escaped } = scanCalls(ctx, binding, fnSym, ownName, ownSym);
+  const { calls, escaped } = scanCallsOnce(ctx, walk, binding, fnSym, ownName, ownSym);
   if (escaped !== null)
     return top(
       escaped,
@@ -625,8 +689,31 @@ function boundParameter(
     );
   const index = fn.parameters.nodes.indexOf(decl);
   if (index < 0) return top(expr, `'${expr.text}', whose position the compiler cannot resolve`);
+  let bounds = walk.argumentBounds.get(decl);
+  if (bounds === undefined) {
+    const cuts = walk.cuts;
+    bounds = argumentBounds(ctx, walk, expr.text, decl, fnSym, binding, calls, index);
+    if (walk.cuts === cuts) walk.argumentBounds.set(decl, bounds);
+  }
+  if (bounds.length === 0) return top(expr, `'${expr.text}', whose function is never called`);
+  return union(bounds, expr);
+}
+
+/** The bound of the argument each call in `calls` passes a parameter at
+ * `index` (its default where the call omits it), with the function's symbol
+ * in progress. */
+function argumentBounds(
+  ctx: SpecifierBoundContext,
+  walk: Walk,
+  name: string,
+  decl: ts.ParameterDeclaration,
+  fnSym: ts.Symbol,
+  binding: ts.Identifier,
+  calls: readonly ts.CallExpression[],
+  index: number,
+): SpecifierBound[] {
   const bounds: SpecifierBound[] = [];
-  inProgress.add(fnSym);
+  walk.inProgress.add(fnSym);
   try {
     for (const call of calls) {
       // A spread element supplies any number of values, so no argument from
@@ -639,24 +726,41 @@ function boundParameter(
       }
       const arg = call.arguments.nodes[index];
       if (arg !== undefined) {
-        bounds.push(bound(ctx, arg, inProgress));
+        bounds.push(bound(ctx, arg, walk));
       } else if (decl.initializer !== undefined) {
-        bounds.push(bound(ctx, decl.initializer, inProgress));
+        bounds.push(bound(ctx, decl.initializer, walk));
       } else {
-        bounds.push(top(call, `a call of '${binding.text}' that omits '${expr.text}'`));
+        bounds.push(top(call, `a call of '${binding.text}' that omits '${name}'`));
       }
     }
   } finally {
-    inProgress.delete(fnSym);
+    walk.inProgress.delete(fnSym);
   }
-  if (bounds.length === 0) return top(expr, `'${expr.text}', whose function is never called`);
-  return union(bounds, expr);
+  return bounds;
 }
 
 /** The name a function expression gives itself (`function loadInner() {}`
  * as a value), or null: its body calls it through that name too. */
 function ownNameOf(fn: ts.SignatureDeclaration): ts.Identifier | null {
   return ts.isFunctionExpression(fn) && fn.name !== undefined ? fn.name : null;
+}
+
+/** scanCalls, once per function per walk: a parameter and the returns of
+ * one function, read from many places, scan its file once. */
+function scanCallsOnce(
+  ctx: SpecifierBoundContext,
+  walk: Walk,
+  binding: ts.Identifier,
+  fnSym: ts.Symbol,
+  ownName: ts.Identifier | null,
+  ownSym: ts.Symbol | undefined,
+): CallScan {
+  let scan = walk.scans.get(fnSym);
+  if (scan === undefined) {
+    scan = scanCalls(ctx, binding, fnSym, ownName, ownSym);
+    walk.scans.set(fnSym, scan);
+  }
+  return scan;
 }
 
 /** Every reference to a module-local function in its own file — through
@@ -670,7 +774,7 @@ function scanCalls(
   fnSym: ts.Symbol,
   ownName: ts.Identifier | null,
   ownSym: ts.Symbol | undefined,
-): { calls: ts.CallExpression[]; escaped: ts.Node | null } {
+): CallScan {
   const calls: ts.CallExpression[] = [];
   let escaped: ts.Node | null = null;
   ts.walkPreorder(ts.getSourceFileOfNode(binding), (node) => {
@@ -697,7 +801,7 @@ function scanCalls(
 function boundReturns(
   ctx: SpecifierBoundContext,
   call: ts.CallExpression,
-  inProgress: InProgress,
+  walk: Walk,
 ): SpecifierBound | null {
   if (call.questionDotToken !== undefined || call.arguments.nodes.some(ts.isSpreadElement))
     return null;
@@ -717,18 +821,143 @@ function boundReturns(
   if (isExported(ctx, binding)) return null;
   const fnSym = ctx.checker.getSymbolAtLocation(binding);
   if (fnSym === undefined) return top(binding, `'${binding.text}', whose function has no symbol`);
-  if (inProgress.has(fn)) return top(callee, `'${binding.text}', which is recursive`);
+  if (walk.inProgress.has(fn)) return cut(walk, callee, `'${binding.text}', which is recursive`);
   const ownName = ownNameOf(fn);
   const ownSym = ownName === null ? undefined : ctx.checker.getSymbolAtLocation(ownName);
   if (ownName !== null && ownSym === undefined)
     return top(ownName, `'${ownName.text}', whose function has no symbol`);
-  const { escaped } = scanCalls(ctx, binding, fnSym, ownName, ownSym);
+  const { escaped } = scanCallsOnce(ctx, walk, binding, fnSym, ownName, ownSym);
   if (escaped !== null)
     return top(
       escaped,
       `the function value '${binding.text}', which is used other than as a direct call`,
     );
-  return returnedValues(ctx, fn, inProgress);
+  return returnedValues(ctx, fn, walk);
+}
+
+/** The values a call of a TypeScript-private, zero-parameter class method
+ * returns (`this.#entry()`, `this.entry()`): a private member's references are
+ * confined to its declaring class, so one scan of that class proves every
+ * reference is a direct call, and every path through the method must return a
+ * bounded value. A public or protected method, a method with parameters, a
+ * method value that escapes, and an unbounded return all stay Top, for a later
+ * increment. A `private` modifier's method answers its returns as a partial
+ * bound (see the end of the function). */
+function boundPrivateMethodReturns(
+  ctx: SpecifierBoundContext,
+  call: ts.CallExpression,
+  walk: Walk,
+): SpecifierBound | null {
+  if (call.questionDotToken !== undefined || call.arguments.nodes.some(ts.isSpreadElement))
+    return null;
+  let callee: ts.Expression = call.expression;
+  while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+  if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken !== undefined) return null;
+  // The receiver names the instance the call reads (`this.#entry()`,
+  // `pool.entry()`); a method reached through a longer chain of property
+  // accesses is refused here.
+  if (!ts.isThisExpression(callee.expression) && !ts.isIdentifier(callee.expression)) return null;
+  const sym = ctx.checker.getSymbolAtLocation(callee);
+  if (sym === undefined) return null;
+  const method = privateMethodOf(sym);
+  if (method === null) return null;
+  const name = ts.getTextOfNode(method.name);
+  if (walk.inProgress.has(method)) return cut(walk, callee, `'${name}', which is recursive`);
+  let escaped = walk.methodEscapes.get(method);
+  if (escaped === undefined) {
+    escaped = escapedMethodReference(ctx, method, sym);
+    walk.methodEscapes.set(method, escaped);
+  }
+  if (escaped !== null)
+    return top(escaped, `the method value '${name}', which is used other than as a direct call`);
+  const returned = returnedValues(ctx, method, walk);
+  // A `#name` method cannot be replaced: the engine refuses the write. A
+  // `private` modifier is only a check, so a bracket access or an `any` value
+  // (`pool["entry"] = ...`), in any file, can replace the method with a body
+  // this scan never reads. Its declared returns are then only part of what a
+  // call can answer: a partial bound, whose residual a Worker entry keeps as
+  // its named-error arm and an `import()` reads as Top.
+  if (ts.isPrivateIdentifier(method.name) || returned.kind !== "set") return returned;
+  return {
+    kind: "partial",
+    values: returned.values,
+    at: callee,
+    why: `the method '${name}', which a bracket access can replace`,
+  };
+}
+
+/** The declaration of a TypeScript-private, zero-parameter method `sym` names,
+ * or null. One declaration only: an overload set, or a property merged across
+ * a union of classes, has more than one body to follow. */
+function privateMethodOf(sym: ts.Symbol): ts.MethodDeclaration | null {
+  const declarations = sym.declarations ?? [];
+  if (declarations.length !== 1) return null;
+  const decl = declarations[0]!;
+  if (!ts.isMethodDeclaration(decl)) return null;
+  if (decl.parameters.nodes.length !== 0) return null;
+  if (!isPrivateMethod(decl)) return null;
+  const flags = ts.getCombinedModifierFlags(decl);
+  // A generator's call answers an iterator and an async method's a promise:
+  // neither is the value the method's `return` expressions produce.
+  if (decl.asteriskToken !== undefined || (flags & ts.ModifierFlags.Async) !== 0) return null;
+  // A decorator may replace the method, and so the values its calls answer.
+  if (decl.modifiers?.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.Decorator) === true)
+    return null;
+  return decl;
+}
+
+/** Whether a method is TypeScript-private — a `#name`, or a `private`
+ * modifier. Only a private member's references are confined to its class, so
+ * only its returns can be bounded from that class alone. */
+function isPrivateMethod(method: ts.MethodDeclaration): boolean {
+  if (ts.isPrivateIdentifier(method.name)) return true;
+  return (ts.getCombinedModifierFlags(method) & ts.ModifierFlags.Private) !== 0;
+}
+
+/** The first reference to a private method inside its declaring class that is
+ * not a direct call (`this.#entry()`), or null when every reference is one. A
+ * method handed out as a value could be called from a place this scan cannot
+ * see. The class is the whole scope a private member's references can appear
+ * in, so the scan answers for the method without reading the rest of the
+ * file. */
+function escapedMethodReference(
+  ctx: SpecifierBoundContext,
+  method: ts.MethodDeclaration,
+  sym: ts.Symbol,
+): ts.Node | null {
+  const owner = method.parent;
+  if (owner === undefined) return method;
+  // A reference spells the member's name, so the spelling narrows the nodes
+  // the checker is asked about; the symbol decides.
+  const name = method.name.text;
+  let escaped: ts.Node | null = null;
+  ts.walkPreorder(owner, (node) => {
+    if (escaped !== null) return "stop";
+    if (node === method.name || ts.isTypeNode(node)) return;
+    if (!ts.isIdentifier(node) && !ts.isPrivateIdentifier(node)) return;
+    if (node.text !== name) return;
+    if (ctx.checker.getSymbolAtLocation(node) !== sym) return;
+    if (methodCallOf(node) === null) escaped = node;
+  });
+  return escaped;
+}
+
+/** The call a method reference is the callee of (`this.#entry(...)`),
+ * parentheses included, or null when the reference is used as a value. */
+function methodCallOf(node: ts.Node): ts.CallExpression | null {
+  let callee: ts.Node = node;
+  let parent = callee.parent;
+  // The reference is the name of a property access (`this.#entry`).
+  if (parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === callee) {
+    callee = parent;
+    parent = callee.parent;
+  }
+  while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+    callee = parent;
+    parent = callee.parent;
+  }
+  if (parent === undefined || !ts.isCallExpression(parent)) return null;
+  return parent.expression === callee ? parent : null;
 }
 
 /** The function a `const` binding's symbol declares, or null for anything
@@ -750,7 +979,21 @@ function localFunctionOf(sym: ts.Symbol): ts.SignatureDeclaration | null {
 function returnedValues(
   ctx: SpecifierBoundContext,
   fn: ts.SignatureDeclaration,
-  inProgress: InProgress,
+  walk: Walk,
+): SpecifierBound {
+  const known = walk.returns.get(fn);
+  if (known !== undefined) return known;
+  const cuts = walk.cuts;
+  const answer = boundReturnedValues(ctx, fn, walk);
+  if (walk.cuts === cuts) walk.returns.set(fn, answer);
+  return answer;
+}
+
+/** returnedValues, uncached. */
+function boundReturnedValues(
+  ctx: SpecifierBoundContext,
+  fn: ts.SignatureDeclaration,
+  walk: Walk,
 ): SpecifierBound {
   const body = fn.body;
   if (body === undefined) return top(fn, "a function with no body");
@@ -773,11 +1016,11 @@ function returnedValues(
   }
   if (expressions.length === 0) return top(fn, "a function that returns no value");
   const bounds: SpecifierBound[] = [];
-  inProgress.add(fn);
+  walk.inProgress.add(fn);
   try {
-    for (const expression of expressions) bounds.push(bound(ctx, expression, inProgress));
+    for (const expression of expressions) bounds.push(bound(ctx, expression, walk));
   } finally {
-    inProgress.delete(fn);
+    walk.inProgress.delete(fn);
   }
   return union(bounds, fn);
 }

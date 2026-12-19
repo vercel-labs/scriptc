@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/for-of-native-array-checked-value.ts"
+ ],
+ "diags": []
+}

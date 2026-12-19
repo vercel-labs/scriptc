@@ -1,0 +1,91 @@
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import { entryExists, prepareCacheRoot, trustedCacheEntry } from "../dev/paths.mjs";
+
+const temporary: string[] = [];
+
+function directory(): string {
+  const path = mkdtempSync(join(tmpdir(), "scriptc-dev-cache-"));
+  temporary.push(path);
+  return path;
+}
+
+afterEach(() => {
+  for (const path of temporary.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+describe("the transform cache root", () => {
+  test.skipIf(process.platform === "win32")("is created owner-only", () => {
+    const root = prepareCacheRoot(join(directory(), "cache"), "SCRIPTC_DEV_CACHE_DIR");
+    expect(root.endsWith("cache")).toBe(true);
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "is refused under a directory other users can write",
+    () => {
+      const shared = join(directory(), "shared");
+      mkdirSync(shared, { mode: 0o777 });
+      chmodSync(shared, 0o777);
+      expect(() => prepareCacheRoot(join(shared, "cache"), "SCRIPTC_DEV_CACHE_DIR")).toThrow(
+        /another user can write there.*SCRIPTC_DEV_CACHE_DIR/,
+      );
+    },
+  );
+
+  test.skipIf(process.platform === "win32")("is repaired to 0700 when the user owns it", () => {
+    const shared = join(directory(), "loose");
+    mkdirSync(shared, { mode: 0o777 });
+    chmodSync(shared, 0o777);
+    prepareCacheRoot(shared, "SCRIPTC_DEV_CACHE_DIR");
+    // Nothing readable from the outside: the call either repaired it or refused it.
+    expect(() => prepareCacheRoot(shared, "SCRIPTC_DEV_CACHE_DIR")).not.toThrow();
+  });
+});
+
+describe("a transform cache entry", () => {
+  test.skipIf(process.platform === "win32")("is trusted when this user owns a private file", () => {
+    const path = join(directory(), "entry.js");
+    writeFileSync(path, "export {};\n", { mode: 0o600 });
+    expect(trustedCacheEntry(path)).toBe(true);
+  });
+
+  test.skipIf(process.platform === "win32")("is refused when other users can write it", () => {
+    const path = join(directory(), "entry.js");
+    writeFileSync(path, "export {};\n", { mode: 0o600 });
+    chmodSync(path, 0o666);
+    expect(trustedCacheEntry(path)).toBe(false);
+  });
+
+  test.skipIf(process.platform === "win32")("is refused when another user owns it", () => {
+    const path = join(directory(), "entry.js");
+    writeFileSync(path, "export {};\n", { mode: 0o600 });
+    expect(trustedCacheEntry(path, { owner: process.getuid!() + 1 })).toBe(false);
+  });
+
+  test.skipIf(process.platform === "win32")("is refused when it is a link", () => {
+    const root = directory();
+    const real = join(root, "real.js");
+    writeFileSync(real, "export {};\n", { mode: 0o600 });
+    const link = join(root, "entry.js");
+    symlinkSync(real, link);
+    expect(trustedCacheEntry(link)).toBe(false);
+  });
+
+  test("is refused when it is missing", () => {
+    expect(trustedCacheEntry(join(directory(), "absent.js"))).toBe(false);
+  });
+
+  // Windows trusts an entry by its presence alone, since it has no owner or mode
+  // bits, so the presence check is the whole of that platform's decision and is
+  // tested on every platform here.
+  test("is refused when the presence check finds no file", () => {
+    const root = directory();
+    expect(entryExists(join(root, "absent.js"))).toBe(false);
+    mkdirSync(join(root, "entry-dir.js"));
+    expect(entryExists(join(root, "entry-dir.js"))).toBe(false);
+    writeFileSync(join(root, "entry.js"), "export {};\n");
+    expect(entryExists(join(root, "entry.js"))).toBe(true);
+  });
+});

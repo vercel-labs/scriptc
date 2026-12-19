@@ -74,6 +74,7 @@ extern napi_status napi_create_threadsafe_function(
     size_t max_queue_size, size_t initial_thread_count, void *thread_finalize_data,
     void (*thread_finalize_cb)(napi_env env, void *data, void *hint), void *context,
     napi_threadsafe_function_call_js call_js_cb, napi_threadsafe_function *result);
+extern napi_status napi_unref_threadsafe_function(napi_env env, napi_threadsafe_function func);
 extern napi_status napi_release_threadsafe_function(napi_threadsafe_function func,
                                                     napi_threadsafe_function_release_mode mode);
 extern napi_status napi_acquire_threadsafe_function(napi_threadsafe_function func);
@@ -240,6 +241,92 @@ static void abort_producer_execute(napi_env env, void *data) {
   fflush(stdout);
 }
 
+/* The queued-abort case: one item is queued and the producer's own release
+ * aborts the function before the loop runs. The abort drops the item to
+ * call_js with a NULL env and finishes the function in the same turn; a drain
+ * that read the queue before the abort emptied it would leave the function
+ * allocated, with nothing reffed and no wakeup left to finalize it. */
+static napi_threadsafe_function queued_abort_tsfn;
+
+static void queued_abort_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  printf("p11 finalize\n");
+  fflush(stdout);
+}
+
+static void queued_abort_call_js(napi_env env, napi_value js_cb, void *context, void *data) {
+  (void)js_cb;
+  (void)context;
+  (void)data;
+  if (env == NULL) {
+    printf("p11 dropped\n");
+    fflush(stdout);
+  }
+}
+
+/* The turn after the drain: a slow job keeps the loop alive long enough for
+ * the finalize's placement to show. It runs after the queued item is dropped,
+ * so a finalize that waits for the loop's stop prints behind it. */
+static void queued_abort_job_execute(napi_env env, void *data) {
+  (void)env;
+  (void)data;
+  NAPI_TEST_SLEEP_MS(200);
+}
+
+static void queued_abort_job_complete(napi_env env, napi_status status, void *data) {
+  (void)status;
+  printf("p11 tick\n");
+  fflush(stdout);
+  napi_delete_async_work(env, (napi_async_work)data);
+}
+
+static void queued_abort_case(napi_env env, napi_value name) {
+  if (napi_create_threadsafe_function(env, NULL, NULL, name, 4, 1, NULL, queued_abort_finalize,
+                                      NULL, queued_abort_call_js,
+                                      &queued_abort_tsfn) != napi_ok) {
+    printf("p11 create failed\n");
+    fflush(stdout);
+    return;
+  }
+  if (napi_acquire_threadsafe_function(queued_abort_tsfn) != napi_ok) {
+    printf("p11 acquire failed\n");
+    fflush(stdout);
+    return;
+  }
+  if (napi_call_threadsafe_function(queued_abort_tsfn, NULL, napi_tsfn_nonblocking) != napi_ok) {
+    printf("p11 call failed\n");
+    fflush(stdout);
+  }
+  printf("p11 queued\n");
+  fflush(stdout);
+  /* Unref'd, the function keeps the loop from turning again on its own: the
+   * turn that drops the item is the last work the process has. */
+  if (napi_unref_threadsafe_function(env, queued_abort_tsfn) != napi_ok) {
+    printf("p11 unref failed\n");
+    fflush(stdout);
+  }
+  napi_status aborted = napi_release_threadsafe_function(queued_abort_tsfn, napi_tsfn_abort);
+  printf("p11 abort %s\n", aborted == napi_ok ? "ok" : "closing");
+  fflush(stdout);
+  napi_async_work job = NULL;
+  if (napi_create_async_work(env, NULL, name, queued_abort_job_execute,
+                             queued_abort_job_complete, NULL, &job) == napi_ok) {
+    if (napi_queue_async_work(env, job) != napi_ok) {
+      printf("p11 job failed\n");
+      fflush(stdout);
+    }
+  }
+  /* The create's own thread reference: with it released, the only work the
+   * function has left is the item the abort drains. */
+  if (aborted == napi_ok) {
+    napi_status released = napi_release_threadsafe_function(queued_abort_tsfn, napi_tsfn_release);
+    printf("p11 release %s\n", released == napi_ok ? "ok" : "closing");
+    fflush(stdout);
+  }
+}
+
 static void abort_case(napi_env env, napi_value name) {
   if (napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, NULL, abort_finalize, NULL,
                                       abort_call_js, &abort_tsfn) != napi_ok) {
@@ -284,6 +371,13 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
       strcmp(getenv("NAPI_FIXTURE_MODE"), "tsfn-abort") == 0) {
 #ifndef _WIN32
     abort_case(env, name);
+#endif
+    return exports;
+  }
+  if (getenv("NAPI_FIXTURE_MODE") != NULL &&
+      strcmp(getenv("NAPI_FIXTURE_MODE"), "tsfn-abort-queued") == 0) {
+#ifndef _WIN32
+    queued_abort_case(env, name);
 #endif
     return exports;
   }

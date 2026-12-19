@@ -8357,16 +8357,17 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * With island units linked the loop's own poll takes the sleep
      * instead, and it watches the island wake fd too. */
     bool island_wake = scr_ni_remote_pollfd() >= 0;
-    if (workers && scr_workers_wait_fn && !islands && !island_wake && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto && wait_async_fd < 0) {
+    if (workers && scr_workers_wait_fn && !napi && !islands && !island_wake && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto && wait_async_fd < 0) {
 #else
-    if (workers && scr_workers_wait_fn && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto && wait_async_fd < 0) {
+    if (workers && scr_workers_wait_fn && !napi && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto && wait_async_fd < 0) {
 #endif
       scr_workers_wait_fn(due > now ? due - now : 0);
       now = scr_now_ms();
     } else
 #endif
 #ifdef SCR_NODE_ISLANDS
-    if (evw || net_io || dgram || watch_io || ffi || workers || islands || renames_fd >= 0 || wait_async_fd >= 0) {
+    if (evw || net_io || dgram || watch_io || ffi || workers || napi || islands || renames_fd >= 0 ||
+        wait_async_fd >= 0) {
 #else
     /* A Node-API program's async work and threadsafe functions post from
      * other threads, and the wake pipe below is the only thing that ends the
@@ -8391,6 +8392,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       if ((net_io || dgram || watch_io) && due > now + SCR_CHILD_POLL_MS)
         due = now + SCR_CHILD_POLL_MS;
       if ((ffi || workers) && due > now + SCR_CHILD_POLL_MS) due = now + SCR_CHILD_POLL_MS;
+      // A Node-API notification has no waitable arm here, so the capped sleep
+      // is what notices it: keep it at the child-reap granularity.
+      if (napi && due > now + SCR_CHILD_POLL_MS) due = now + SCR_CHILD_POLL_MS;
       if (scr_atomics_waitasync_pending() && due > now + SCR_CHILD_POLL_MS)
         due = now + SCR_CHILD_POLL_MS;
       if (kids && due > now + SCR_CHILD_POLL_MS) due = now + SCR_CHILD_POLL_MS;

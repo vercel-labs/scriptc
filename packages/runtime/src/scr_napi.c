@@ -2696,7 +2696,7 @@ typedef struct napi_threadsafe_function__ {
   /* Producers that a call answered with napi_closing: each one stops calling,
    * so it counts as released for finalization even if it never calls
    * napi_release_threadsafe_function. */
-  size_t acknowledged;
+
   bool reffed;
   bool closing;
   bool aborted;
@@ -2896,10 +2896,15 @@ static void scr_napi_tsfn_destroy_js(ScrNapiLoopState *st, ScrNapiTsfn *t) {
   free(t);
 }
 
+/* Delivers one queued notification. The wake pipe is drained only when there
+ * is nothing left to deliver: one byte stands for everything a producer
+ * queued, so clearing it before the batch is empty would leave the rest
+ * waiting for a wakeup nothing sends — a producer that would write again is
+ * blocked on the full queue. While items remain the byte stays, the next poll
+ * is readable, and the loop comes straight back here. */
 static bool scr_napi_loop_dispatch(void) {
   ScrNapiLoopState *st = scr_napi_loop;
   if (st == NULL) return false;
-  scr_napi_loop_drain_wake(st);
   /* 1. Deliver one completed async work item. */
   scr_napi_loop_lock(st);
   ScrNapiAsyncWork *work = st->ready_work_head;
@@ -2970,9 +2975,10 @@ static bool scr_napi_loop_dispatch(void) {
     }
     /* An aborted function delivers nothing more to JS, but every item it
      * still holds goes to call_js_cb with a NULL env, which is how the addon
-     * frees the per-call data. */
-    bool done = t->closing && t->queue_len == 0 && t->thread_count <= t->acknowledged &&
-                t->in_flight == 0;
+     * frees the per-call data. The abort drains the queue here, so the closed
+     * test below must read the queue after it: a function that was closed and
+     * aborted with items still queued is finished once they are dropped, and
+     * nothing would schedule another wakeup to notice it later. */
     ScrNapiTsfnItem *dropped = NULL;
     if (t->aborted) {
       dropped = t->q_head;
@@ -2980,6 +2986,7 @@ static bool scr_napi_loop_dispatch(void) {
       t->q_tail = NULL;
       t->queue_len = 0;
     }
+    bool done = t->closing && t->queue_len == 0 && t->thread_count == 0 && t->in_flight == 0;
     size_t dropped_count = 0;
     for (ScrNapiTsfnItem *it = dropped; it != NULL; it = it->next) dropped_count++;
     napi_threadsafe_function_call_js dropped_cb = t->call_js_cb;
@@ -3012,6 +3019,7 @@ static bool scr_napi_loop_dispatch(void) {
     t = next;
   }
   scr_napi_loop_unlock(st);
+  scr_napi_loop_drain_wake(st);
   return false;
 }
 
@@ -3359,7 +3367,7 @@ napi_get_threadsafe_function_context(napi_threadsafe_function func, void **resul
  * it unlocks. */
 static bool scr_napi_tsfn_call_done(ScrNapiTsfn *func) {
   if (func->in_flight > 0) func->in_flight--;
-  return func->closing && func->thread_count <= func->acknowledged && func->in_flight == 0;
+  return func->closing && func->thread_count == 0 && func->in_flight == 0;
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
@@ -3384,12 +3392,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
     (void)pthread_cond_wait(&func->cv, &func->mu);
 #endif
   }
-  bool refused = false;
-  if (status == napi_ok && (func->closing || func->aborted)) {
-    status = napi_closing;
-    refused = true;
-  }
-  if (refused) func->acknowledged++;
+  if (status == napi_ok && (func->closing || func->aborted)) status = napi_closing;
   ScrNapiTsfnItem *it = NULL;
   if (status == napi_ok) {
     it = (ScrNapiTsfnItem *)malloc(sizeof *it);

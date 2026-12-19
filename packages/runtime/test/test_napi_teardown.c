@@ -37,6 +37,15 @@ int main(int argc, char **argv) {
   scr_dyn_release(module);
   fflush(stdout);
   const char *mode = getenv("NAPI_FIXTURE_MODE");
+  if (mode != NULL && strcmp(mode, "tsfn-abort-queued") == 0) {
+    /* One item is queued and the function was aborted before the loop ran:
+     * the turn that drops the item is the one that must finish the function,
+     * because nothing is reffed and no wakeup is left after it. */
+    (void)scr_loop_run(NULL);
+    printf("p11 loop done\n");
+    fflush(stdout);
+    return 0;
+  }
   if (mode != NULL && strcmp(mode, "tsfn-abort") == 0) {
     /* Runs the loop the way the program's own entry does, until no reffed
      * work is left: the two async works and the threadsafe function above

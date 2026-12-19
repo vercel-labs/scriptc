@@ -147,6 +147,35 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+  "an aborted threadsafe function with a queued item still finalizes",
+  async () => {
+    // The item is queued and the abort arrives before the loop runs, so the
+    // turn that drops the item is the last work the function has: a drain
+    // that decided the function was finished before emptying the queue would
+    // leave it allocated with no wakeup left to finalize it.
+    const native = await execFileAsync(bin, [addon], {
+      timeout: 120_000,
+      env: {
+        ...process.env,
+        NAPI_FIXTURE_MODE: "tsfn-abort-queued",
+        ASAN_OPTIONS: "detect_leaks=0",
+      },
+    });
+    expect(native.stderr).toBe("");
+    expect(native.stdout.trimEnd().split("\n")).toEqual([
+      "p11 queued",
+      "p11 abort ok",
+      "p11 release ok",
+      "p11 dropped",
+      "p11 finalize",
+      "p11 tick",
+      "p11 loop done",
+    ]);
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
   "teardown meets a running job and in-flight threadsafe-function releases",
   async () => {
     // Leak detection off: the fixture deliberately exits with the addon's

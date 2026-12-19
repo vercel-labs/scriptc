@@ -55,6 +55,7 @@ import {
   jsOpenObjectType,
 } from "../../type-mapper.js";
 import { isSafeToRepeat } from "./evaluation-safety.js";
+import { flowTypeOnlyNarrows } from "./binary.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
 import {
   classSymbolKeyOf,
@@ -494,7 +495,7 @@ export function lowerDynObjectLiteral(
               locOf(prop),
             )
           : !boxValue &&
-              conditionalArms &&
+              (conditionalArms || narrowedFalsyAndSpread(lowerer, prop.expression)) &&
               (conditionalSpreadOf(prop.expression) !== null ||
                 andSpreadOf(lowerer, prop.expression) !== null ||
                 conditionalTreeSpread(prop.expression))
@@ -4211,6 +4212,18 @@ export function andSpreadOf(
   if (spreadType === null || spreadType.kind === "dyn") {
     return syntacticAndSpread(right, e.left);
   }
+  // The checker types the pair as the CONDITION alone when that condition has
+  // only falsy values by its type, so a mapped non-union primitive here is the
+  // guard and not the members. A literal-only condition type can be a flow
+  // narrowing of a binding a closure assigns: `let cancelled = false` with a
+  // nested `set()` reads as `false` at the spread, which types
+  // `cancelled && { cancelled: true }` as the flag alone and left the pair
+  // with no representation (SC1042). The value is the flag's at run time, so
+  // the spread keeps the JS reading of its syntax: the members arrive exactly
+  // when the flag is truthy, and a falsy flag neither adds a key nor evaluates
+  // them. Every falsy value is a primitive with no own keys, which is why the
+  // desugar is the same one the checked-dynamic condition takes above.
+  if (narrowedFalsyAndSpread(lowerer, expr)) return syntacticAndSpread(right, e.left);
   if (spreadType?.kind !== "union") return null;
   const arms = lowerer.unions.get(spreadType.unionId)?.arms ?? [];
   // The falsy primitive the condition itself contributes (`c && { k: v }`
@@ -4284,6 +4297,30 @@ function syntacticAndSpread(
     }
   }
   return { cond, props, whenTrue: true };
+}
+
+/** An `&&` spread the checker typed from a guard that has only falsy values
+ * by its type, where that type is a flow narrowing rather than a literal the
+ * source fixes: `let cancelled = false` that a nested function assigns reads
+ * as `false` here, so `cancelled && { cancelled: true }` maps to the flag
+ * alone and the members never enter the enclosing literal's shape. The
+ * members are the run time flag's to select, so the literal cannot keep a
+ * fixed record shape. */
+function narrowedFalsyAndSpread(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken)
+    return false;
+  let right = e.right;
+  while (ts.isParenthesizedExpression(right)) right = right.expression;
+  if (!ts.isObjectLiteralExpression(right)) return false;
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(e));
+  if (
+    mapped === null ||
+    (mapped.kind !== "bool" && mapped.kind !== "f64" && mapped.kind !== "string")
+  )
+    return false;
+  return flowTypeOnlyNarrows(lowerer, e.left);
 }
 
 /** `...(c ? source : {})` (either arm order; the empty arm may also be

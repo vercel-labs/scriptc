@@ -114,6 +114,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "dyn.promiseAllSettled",
   "dyn.promiseAny",
   "dyn.promiseResolve",
+  "assert.rejectsValue",
   // A promise boxed as a weak collection's key (scr_dyn_new_promise).
   "weakMap.promiseKey",
   // Formatting a checked-dynamic value from a retained snapshot boxes any
@@ -125,6 +126,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // with dyn values (scr_dyn_new_promise, scr_dyn_promise_resolve).
   "promise.genericStatic",
   "fs.callbackCall",
+  "fsp.cp",
+  "fs.cpSync",
   "fs.callbackGlob",
   "fs.callbackValue",
   "process.deprecationFlag",
@@ -146,6 +149,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.onUncaughtException",
   "process.prependUncaughtException",
   "process.onUnhandledRejection",
+  "process.onWorker",
+  "process.offWorker",
   // The process listener introspection entry points live in this unit (they
   // dispatch to scr_events.c's signal/exit registries and these families);
   // naming one links both units so the calls need no weak references.
@@ -161,6 +166,9 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.hasUncaughtCapture",
   "process.setUncaughtCapture",
   "punycode.warn",
+  // The require() form of the same report, which scr_async_dyn.c queues on
+  // the next tick.
+  "punycode.warnDeferred",
   // DEP0005 for the deprecated Buffer constructor.
   "buffer.deprecation",
   // DEP0094 for assert.fail's deprecated multi-argument form.
@@ -193,6 +201,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "perf.resourceMark",
   "perf.resourceClear",
   "perf.resourceBufferSize",
+  "perf.addListener",
+  "perf.onHandlerSet",
   "perf.entryResourceNum",
   "perf.entryResourceStr",
   // new PerformanceMark and the PerformanceObserver family: their
@@ -253,6 +263,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // buffer.resolveObjectURL rebuilds a Blob handle from a registration.
   "buffer.resolveObjectURL",
   "dc.chanBindStore",
+  "dc.chanBindStoreDyn",
   "dc.chanRunStores",
   "dc.chanUnbindStore",
   "util.callbackify",
@@ -283,6 +294,7 @@ const ASYNC_CONTEXT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "ar.bindStatic",
   "ar.runInScope",
   "dc.chanBindStore",
+  "dc.chanBindStoreDyn",
   "dc.chanRunStores",
   // getTestContext() reads the test runner's entry in the same snapshot.
   "test.context",
@@ -446,6 +458,8 @@ const STREAM_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "fileHandle.createReadStreamSignal",
   "fileHandle.createWriteStream",
   "fileHandle.createWriteStreamSignal",
+  "fs.streamIs",
+  "fs.streamIsDyn",
   "fs.createReadStream",
   "fs.createReadStreamSignal",
   "fs.createWriteStream",
@@ -733,6 +747,8 @@ const SYMBOL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
 const QS_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "qs.parse",
   "qs.parseCustom",
+  "qs.parseDyn",
+  "qs.parseDynCustom",
   "qs.stringify",
   "qs.stringifyCustom",
   "qs.separator",
@@ -1960,10 +1976,9 @@ const RUNTIME_FEATURE_RULES = {
       "child.signalCode",
     ],
   }),
-  /** process.features read as a value (an alias, `in`, Object.keys): the
-   * stable flags object of scr_process_features.c, a unit of its own so
-   * every other program keeps scr_lib.c's object. A member read
-   * (`process.features.tls`) is a constant and links nothing. */
+  /** process.features (a flag read, an alias, `in`, Object.keys): the stable
+   * flags object of scr_process_features.c, a unit of its own so every other
+   * program keeps scr_lib.c's object. */
   processFeatures: rule({ fns: ["process.features"] }),
   /** spawnSync's and the exec/execFile callback form's `cwd`/`input`/
    * `shell` entries (SCR_CHILD_CP_OPTIONS): a build of scr_child.c of its
@@ -1973,6 +1988,7 @@ const RUNTIME_FEATURE_RULES = {
     fns: [
       "cp.spawnSyncExt",
       "cp.spawnSyncExtEnv",
+      "cp.spawnSyncDynamic",
       "cp.execFileCwd",
       "cp.execFileOpts",
       "cp.spawnArmed",
@@ -2130,6 +2146,8 @@ const RUNTIME_FEATURE_RULES = {
       "crypto.ecdhSetPublicKey",
       // crypto.fips reports DEP0093 once per process on its first read.
       "crypto.fipsGet",
+      "webcrypto.keyObjectFrom",
+      "webcrypto.keyObjectToCryptoKey",
       "crypto.generateKeyPairCb",
       "crypto.generateKeyPairSync",
       "crypto.signOneshotCb",
@@ -2346,6 +2364,11 @@ const RUNTIME_FEATURE_RULES = {
    * A program without the read records none: its generators take no
    * dynamic value. */
   genReceiver: rule({ fns: ["dyn.generatorThis"] }),
+  /** Native 64-bit integers and their int.* conversions (scr_ints.c): a
+   * module that uses the `i64`/`u64` kinds or an int.* libCall. TypeScript
+   * never emits either, so no TypeScript program turns this on and no
+   * default runtime object changes. */
+  ints: rule({ prefixes: ["int."], types: ["i64", "u64"] }),
   /** Captured stack frames for producer entry wrappers (scr_traceback.c):
    * the traceback.capture call. Absent for every TypeScript program, whose
    * stacks arrive through Error.stack and util.getCallSites. */
@@ -2384,11 +2407,27 @@ const RUNTIME_FEATURE_RULES = {
   inspectFunctionValue: rule({ fns: ["insp.inspectFunction"] }),
   /** createRequire's require and require.resolve with specifiers computed
    * at run time (scr_require.c). */
-  computedRequire: rule({ fns: ["module.requireComputed", "module.resolveComputed"] }),
+  computedRequire: rule({
+    fns: [
+      "module.requireComputed",
+      "module.resolveComputed",
+      "module.findPackageJSON",
+      "module.findPackageJSONMissing",
+    ],
+  }),
   /** An untyped path of a synchronous fs function in a JavaScript source
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
-  fsPathValue: rule({ fns: ["dyn.validateFsPath", "dyn.validateFsPathValue"] }),
+  fsPathValue: rule({
+    fns: [
+      "dyn.validateFsPath",
+      "dyn.validateFsPathValue",
+      "fs.readFdDyn",
+      "fs.readFdBytesDyn",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
+    ],
+  }),
   /** Builtin functions read as values (scr_builtin_values.c). */
   builtinValues: rule({
     fns: [
@@ -2482,6 +2521,9 @@ const RUNTIME_FEATURE_RULES = {
       "util.debounce",
       "util.throttle",
       ...ABORT_SIGNAL_LIB_FNS,
+      "perf.resourceMark",
+      "perf.addListener",
+      "perf.onHandlerSet",
     ],
     prefixes: ["event."],
     libCall: (node) =>
@@ -2515,6 +2557,12 @@ const RUNTIME_FEATURE_RULES = {
    * vendored SQLite archive). A program that imports the module without
    * reaching a lowered member links neither. */
   sqlite: rule({ prefixes: ["sqlite."] }),
+  /** A program that calls process.dlopen loads a Node-API addon: links
+   * scr_napi.c, the runtime's napi_* C ABI and addon loader. The unit is
+   * the only code an addon resolves against, and the executable link
+   * exports its symbols for that reason alone. Every other program links
+   * neither the unit nor a single exported symbol. */
+  napi: rule({ fns: ["process.dlopen"] }),
   /** Web streams in checked-dynamic code (scr_webstreams.c). */
   webStreams: rule({ prefixes: ["webstream."] }),
   /** A program that builds a Blob or File can hand one to fetch: selects
@@ -2623,6 +2671,17 @@ const RUNTIME_FEATURE_RULES = {
    * program does not resolve to a typed tuple (scr_events_once_signal.c). */
   eventsOnceSignal: rule({ fns: ["events.onceSignal", "events.onceAny"] }),
   fetch: rule({ prefixes: ["fetch."] }),
+  /** The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.c):
+   * every `new Proxy(...)` lowers to dyn.proxyNew, a read of the constructor
+   * as a value builds one through it, and a computed read of the global
+   * object (global.hostAbsent, dyn.globalHas) could reach the constructor by
+   * a name the compiler cannot see. A program that can reach a proxy keeps
+   * the unit, so `Proxy` is never undefined where Node has it, and every
+   * entry point the object model calls stays installed. */
+  proxy: rule({
+    fns: ["dyn.proxyNew", "global.hostAbsent", "dyn.globalHas"],
+    libCall: (node) => readsGlobalConstructor(node, "Proxy"),
+  }),
   /** The URLPattern global: scr_urlpattern.c. A program that only reads the
    * constructor as a value still builds patterns through it, so the read
    * counts like a construction. */
@@ -2839,7 +2898,11 @@ const RUNTIME_FEATURE_RULES = {
     // A program that reads the interned RegExp constructor as a value may
     // build or call one: the checked-dynamic construction runs the regex
     // engine, so link it as a regex literal does.
-    libCall: (node) => readsGlobalConstructor(node, "RegExp"),
+    libCall: (node) =>
+      readsGlobalConstructor(node, "RegExp") ||
+      (node.fn === "fs.callbackValue" &&
+        node.args[0]?.kind === "strLit" &&
+        node.args[0].value === "glob"),
     prefixes: URL_PREFIXES,
     expr: (node, _tables) =>
       node.kind === "regexLit" ||
@@ -2940,7 +3003,9 @@ const RUNTIME_FEATURE_RULES = {
    * Symbol.toPrimitive and Symbol.toStringTag through its get trap, which
    * the unit makes (scr_sym_well_known_make_hook). */
   symbol: rule({
-    initial: (mod) => (mod.records ?? []).some(isDirentShape),
+    initial: (mod) =>
+      (mod.records ?? []).some(isDirentShape) ||
+      (mod.classes ?? []).some((c) => (c.symbolFields?.length ?? 0) > 0),
     fns: [...SYMBOL_LIB_FNS, "dir.readCb", "dyn.proxyNew", "readable.iterator"],
     // %Iterator.prototype% (scr_js_iterator.c) defines its Symbol.iterator,
     // Symbol.toStringTag and Symbol.dispose members with the well-known
@@ -3089,14 +3154,14 @@ const RUNTIME_FEATURE_RULES = {
       ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
         node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||
       // WebAssembly.promising read as a value (wasm.function's kind 3), and
-      // WebAssembly.Suspending called without new (wasm.withoutNew's kind 5):
+      // WebAssembly.Suspending called without new (wasm.newRefusal's kind 7):
       // both name members the default build does not carry.
       (node.fn === "wasm.function" &&
         node.args[0]?.kind === "numLit" &&
         node.args[0].value === 3) ||
-      (node.fn === "wasm.withoutNew" &&
+      (node.fn === "wasm.newRefusal" &&
         node.args[0]?.kind === "numLit" &&
-        node.args[0].value === 5),
+        node.args[0].value === 7),
   }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value
@@ -3207,6 +3272,7 @@ const RUNTIME_FEATURE_RULES = {
       "fs.writeFileDataOptionsDynModeSync",
       "fs.appendFileDataOptionsDynModeSync",
       "fs.writeFileSyncFdData",
+      "fs.writeFdDyn",
     ],
   }),
   /** string_decoder's checked-dynamic chunk forms (a stream "data" payload):
@@ -3257,6 +3323,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
   return {
     assert: false,
     asyncContext: false,
+    proxy: false,
     urlPattern: false,
     webSocket: false,
     asyncHooks: false,
@@ -3322,6 +3389,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     legacyTextDecoder: false,
     mime: false,
     sqlite: false,
+    napi: false,
     webBodies: false,
     webStreams: false,
     abortSignal: false,
@@ -3385,6 +3453,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,
+    ints: false,
     tracebacks: false,
     floatDigits: false,
     bufferPrototypeObject: false,

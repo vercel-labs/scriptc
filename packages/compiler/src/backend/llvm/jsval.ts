@@ -78,11 +78,12 @@ function boxDouble(host: Host, d: string): string {
   return wordOf(host, bits);
 }
 
-/** An arithmetic result as a jsval word. `canonical` says the operation read
- * only doubles that are already valid jsval words — a word below the limit,
- * which carries every NaN in its canonical form, or a NUM cell's value, which
- * is canonical too — so no NaN it can make of them reaches the tagged range
- * and the select that canonicalizes one is skipped. */
+/** An arithmetic result as a jsval word. `canonical` says the result cannot
+ * be a NaN outside its canonical form — the operation read only doubles that
+ * are already valid jsval words (a word below the limit, which carries every
+ * NaN in its canonical form, or a NUM cell's value, which is canonical too),
+ * or it widened an integer to a double — so the select that canonicalizes a
+ * NaN is skipped. */
 function boxArithDouble(host: Host, d: string, canonical: boolean): string {
   if (!canonical) return boxDouble(host, d);
   const raw = host.B.tmp();
@@ -740,6 +741,44 @@ export function emitJsLibCall(host: Host, e: LibCallExpr): LlValue {
     }
     case "js.bitwise": {
       const op = literalOp(e.args[2]!);
+      if (op === "~") {
+        // `~x` is unary: the frontend passes an undefined dummy as the right
+        // operand, which only the runtime call reads. A number of magnitude
+        // below 2^63 has ToInt32 = truncation and wrapping, so the complement
+        // runs on i32; anything else (NaN, the infinities, larger magnitudes,
+        // strings, BigInts, objects) takes the runtime.
+        const a = operand(host, e.args[0]!);
+        const out = withSlowPath(
+          host,
+          "ptr",
+          (slow) => {
+            const x = int32Operand(host, a.number(slow), slow);
+            const r = B.tmp();
+            const d = B.tmp();
+            B.line(`${r} = xor i32 ${x}, -1`);
+            B.line(`${d} = sitofp i32 ${r} to double`);
+            // An i32 widened to a double is never NaN, so no select
+            // canonicalizes one.
+            return boxArithDouble(host, d, true);
+          },
+          () => {
+            const right = host.emitExpr(e.args[1]!);
+            const r = call(host, "ptr", "scr_js_bitwise", [
+              ["ptr", a.word()],
+              ["ptr", right.name],
+              ["ptr", host.emitExpr(e.args[2]!).name],
+            ]);
+            // The dummy is built on the slow path, so its reference ends
+            // there too: the statement frames' release runs where the fast
+            // path joins, which the dummy does not reach.
+            host.toFrame(right);
+            host.releaseFrame(right.name, right.type);
+            return r;
+          },
+          true,
+        );
+        return jsval(out);
+      }
       const inst = op !== null ? BITWISE_OPS[op] : undefined;
       if (inst === undefined) {
         const a = host.emitExpr(e.args[0]!).name;
@@ -776,7 +815,9 @@ export function emitJsLibCall(host: Host, e: LibCallExpr): LlValue {
             B.line(`${r} = ${inst} i32 ${x}, ${y}`);
           }
           B.line(`${d} = ${op === ">>>" ? "uitofp" : "sitofp"} i32 ${r} to double`);
-          return boxDouble(host, d);
+          // An i32 widened to a double is never NaN, so no select
+          // canonicalizes one.
+          return boxArithDouble(host, d, true);
         },
         () =>
           call(host, "ptr", "scr_js_bitwise", [
@@ -830,6 +871,25 @@ export function emitJsMovedSelfAdd(host: Host, slot: string, suffix: IrExpr): vo
   host.emitPendingCheck();
   B.br(done);
   B.startBlock(done);
+}
+
+/** `binding = js.toDyn(js.add(binding, suffix))` on a boxed (captured) dyn
+ * binding whose suffix runs no code (emitBoxedJsSelfAdd's test), so
+ * evaluating it first reads the binding's value unchanged. scr_js_box_add
+ * stores the sum in the box and returns it +1: a string only the box holds
+ * takes the suffix in its own block, so `result += chunk` inside a closure
+ * is linear instead of copying the whole text on every append. */
+export function emitJsBoxedSelfAdd(host: Host, box: string, suffix: IrExpr): LlValue {
+  const right = host.emitExpr(suffix).name;
+  const out = host.own({
+    name: call(host, "ptr", "scr_js_box_add", [
+      ["ptr", box],
+      ["ptr", right],
+    ]),
+    type: DYN,
+  });
+  host.emitPendingCheck();
+  return out;
 }
 
 /** 32-bit targets: a jsval is a ScrDyn cell, so the conversions to and from

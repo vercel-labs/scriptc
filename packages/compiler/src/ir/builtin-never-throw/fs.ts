@@ -6,4 +6,6 @@ export const fsNeverThrow: readonly IrLibFn[] = [
   // path that is not there is the answer false, and the probe reports no
   // error.
   "fs.existsSyncBytes",
+  "fs.streamIs",
+  "fs.streamIsDyn",
 ];

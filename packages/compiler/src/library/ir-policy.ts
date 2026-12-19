@@ -174,17 +174,108 @@ const LIB_MODE_REFUSED_KINDS: ReadonlyMap<string, string> = new Map([
  * coarse moduleUses* predicates are the safety net behind the fine-grained
  * table (a surface reached only through a spelling the table misses still
  * refuses, anchored at the entry). */
-export function moduleLibAsyncSurface(mod: IrModule): { surface: string; loc: SrcLoc } | null {
+/** Surfaces a host-loop library (P1) admits that the async_free gate
+ * refuses: the promise/generator/fiber kinds and the scheduling families
+ * the pump owns. Everything else stays refused until a later packet widens
+ * the allowlist (P2: fs/promises and async fs/crypto callbacks). */
+const HOST_LOOP_ADMITTED_KINDS = new Set([
+  "promise",
+  "generator",
+  "awaitExpr",
+  "awaitUnionExpr",
+  "yieldExpr",
+]);
+const HOST_LOOP_ADMITTED_PREFIXES = ["timers.", "tp.", "process.nextTick"];
+/** P2's off-thread fs/promises v1: the ten logical operations whose raw
+ * syscalls the job layer implements. Deferred spellings (stateful handles,
+ * iteration, copy trees, globs, watchers, rare metadata/link ops) stay
+ * SC4005; so do the sync-deferred callback forms. */
+const HOST_LOOP_P2_FSP_ADMITTED = [
+  "fsp.readFile",
+  "fsp.readFileBytes",
+  "fsp.readFileEncoded",
+  "fsp.writeFile",
+  "fsp.writeFileMode",
+  "fsp.writeFileFlags",
+  "fsp.writeFileBytes",
+  "fsp.writeFileBytesFlags",
+  "fsp.appendFile",
+  "fsp.appendFileBytes",
+  "fsp.stat",
+  "fsp.lstat",
+  "fsp.readdir",
+  "fsp.readdirBytes",
+  "fsp.readdirEncoded",
+  "fsp.mkdir",
+  "fsp.mkdirMode",
+  "fsp.mkdirRecursive",
+  "fsp.mkdirRecursiveMode",
+  "fsp.unlink",
+  "fsp.rmdir",
+  "fsp.rm",
+  "fsp.rmOpts",
+  "fsp.rmRetry",
+  "fsp.rename",
+  "fsp.copyFile",
+  "fsp.copyFileFlags",
+  "fsp.access",
+  "fsp.realpath",
+];
+const HOST_LOOP_P2_FSP_DEFERRED = [
+  "fsp.open",
+  "fsp.opendir",
+  "fsp.cp",
+  "fsp.glob",
+  "fsp.watch",
+  "fsp.chmod",
+  "fsp.chown",
+  "fsp.lchown",
+  "fsp.lchmod",
+  "fsp.truncate",
+  "fsp.utimes",
+  "fsp.lutimes",
+  "fsp.link",
+  "fsp.symlink",
+  "fsp.readlink",
+  "fsp.statfs",
+  "fsp.mkdtemp",
+  "fsp.readdirRecursive",
+];
+function hostLoopFspSurface(fn: string): { admitted: boolean; surface: string } | null {
+  if (!fn.startsWith("fsp.") && !fn.startsWith("fs.promises")) return null;
+  if (HOST_LOOP_P2_FSP_DEFERRED.some((prefix) => fn.startsWith(prefix))) {
+    return { admitted: false, surface: `the deferred fs/promises surface (${fn})` };
+  }
+  if (HOST_LOOP_P2_FSP_ADMITTED.includes(fn)) {
+    return { admitted: true, surface: fn };
+  }
+  return { admitted: false, surface: `the deferred fs/promises surface (${fn})` };
+}
+
+export function moduleLibAsyncSurface(
+  mod: IrModule,
+  opts: { hostLoop?: boolean } = {},
+): { surface: string; loc: SrcLoc } | null {
+  const hostLoop = opts.hostLoop === true;
+  const admittedKind = (kind: string): boolean => hostLoop && HOST_LOOP_ADMITTED_KINDS.has(kind);
   for (const fn of mod.functions) {
-    if (fn.async === true)
+    if (!hostLoop && fn.async === true)
       return { surface: `an async function ('${fn.name.replace(/^%/, "")}')`, loc: fn.loc };
-    if (fn.generator !== undefined) {
+    if (!hostLoop && fn.generator !== undefined) {
       return { surface: `a generator function ('${fn.name.replace(/^%/, "")}')`, loc: fn.loc };
     }
   }
   const entryLoc: SrcLoc = { file: mod.sourceFile, start: 0, end: 0 };
   let found: { surface: string; loc: SrcLoc } | null = null;
   const checkKind = (kind: string, loc: SrcLoc): boolean => {
+    if (admittedKind(kind)) return true;
+    if (hostLoop && kind === "fileHandle") {
+      found = {
+        surface: "the fs FileHandle surface (stateful handles are not host-loop v1 operations)",
+        loc,
+      };
+      return false;
+    }
     const surface = LIB_MODE_REFUSED_KINDS.get(kind);
     if (surface === undefined) return true;
     found = { surface, loc };
@@ -196,6 +287,18 @@ export function moduleLibAsyncSurface(mod: IrModule): { surface: string; loc: Sr
     expr: (node) => {
       if (!checkKind(node.kind, node.loc)) return false;
       if (node.kind === "libCall") {
+        if (hostLoop) {
+          const fsp = hostLoopFspSurface(node.fn);
+          if (fsp !== null) {
+            if (fsp.admitted) return true;
+            found = { surface: fsp.surface, loc: node.loc };
+            return false;
+          }
+          // fs.rename(path, path, cb) is the one callback form P2 admits: it
+          // already runs on the worker pool and delivers on the loop.
+          if (node.fn.startsWith("fs.renameCb")) return true;
+          if (HOST_LOOP_ADMITTED_PREFIXES.some((prefix) => node.fn.startsWith(prefix))) return true;
+        }
         for (const [prefix, surface] of LIB_MODE_REFUSED_PREFIXES) {
           if (node.fn.startsWith(prefix)) {
             found = { surface, loc: node.loc };
@@ -225,6 +328,11 @@ export function moduleLibAsyncSurface(mod: IrModule): { surface: string; loc: Sr
     [features.fetch, "fetch"],
     [features.eventTarget, "the EventTarget surface"],
     [features.nodeTest, "the node:test surface"],
+    // Checked-dynamic promise reactions build native reaction contexts that
+    // the cycle collector does not trace. A pending promise whose handler
+    // captures that promise therefore survives every application reference
+    // drop, shutdown and re-init. Keep the surface refused until reaction
+    // contexts take part in collection (follow-up: reaction-context tracing).
     [features.dynAsync, "the checked-dynamic async surface"],
     [features.dc, "the diagnostics_channel surface"],
     [features.perfLoop, "the perf_hooks event-loop metrics"],
@@ -261,6 +369,16 @@ export function moduleLibAsyncSurface(mod: IrModule): { surface: string; loc: Sr
  * stated. */
 export const LIB_NONDETERMINISTIC_PREFIXES: readonly [string, string][] = [
   ["math.random", "Math.random"],
+  // The host-loop pump admits scheduling the async_free gate refused before:
+  // timers observe the live clock and their firing order is host-scheduled,
+  // an immediate/microtask resumption observes scheduling, and a host
+  // operation's answer belongs to the embedder. None may attest
+  // `deterministic: true`. (In formats 1/2 these prefixes are unreachable
+  // — SC4005 refused the surface first — so the attestation is unchanged.)
+  ["timers.", "timers (host-clock scheduling)"],
+  ["tp.", "timers/promises (host-clock scheduling)"],
+  ["process.nextTick", "process.nextTick (scheduling)"],
+  ["hostOperation", "host operations (embedder-provided answers)"],
   ["crypto.random", "crypto randomness"],
   ["date.", "the live clock (Date)"],
   ["perf.", "the live clock (performance)"],
@@ -297,6 +415,7 @@ export const LIB_NONDETERMINISTIC_PREFIXES: readonly [string, string][] = [
   ["process.exit", "process authority (exit)"],
   ["process.setExitCode", "process authority (exit status)"],
   ["fs.", "the filesystem"],
+  ["fsp.", "the filesystem (fs/promises)"],
   ["os.", "machine/OS identity"],
   // The CA-store surface reads the host's certificate bundle (and the
   // NODE_EXTRA_CA_CERTS environment) — machine identity by another name.

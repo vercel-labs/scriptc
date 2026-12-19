@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/10018-regex-capture-return.ts"
+ ],
+ "diags": []
+}

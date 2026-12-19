@@ -56,6 +56,7 @@ import { hasRuntimeStatics } from "./class-runtime-statics.js";
 import { dateRootOf } from "./builtins/date-classes.js";
 import { eventTargetRootOf } from "./lower-event-target.js";
 import {
+  defineClassValueConstruct,
   exactClassOfReceiver,
   findGenericStaticOn,
   findStaticAccessorOn,
@@ -204,6 +205,9 @@ function isAbstract(info: ClassInfo): boolean {
 /** Whether some instance can have exactly this class: a generic family and
  * an abstract class have none, and neither has a class nothing constructs. */
 function instantiable(lowerer: Lowerer, info: ClassInfo): boolean {
+  // A runtime error class with a class value is constructed by its own
+  // runtime and by a returned ancestor instance.
+  if (info.def.runtime && info.builtinError && info.valueCtorParams !== undefined) return true;
   return !info.generic && !isAbstract(info) && lowerer.classCanBeConstructed(info);
 }
 
@@ -414,7 +418,7 @@ function staticCallPlan(
 }
 
 /** The class object of `info` as a checked-dynamic value. */
-function classValueOf(lowerer: Lowerer, info: ClassInfo, refuse: Refuse): IrExpr {
+function classValueOf(lowerer: Lowerer, info: ClassInfo, refuse: Refuse, loc: SrcLoc): IrExpr {
   if (info.genericInstance)
     refuse(
       `the constructor of an instance of the generic class '${displayName(info)}' as a value (its instantiations are one class in JavaScript; reading its '.name' compiles)`,
@@ -423,7 +427,33 @@ function classValueOf(lowerer: Lowerer, info: ClassInfo, refuse: Refuse): IrExpr
     refuse(
       `the constructor of an instance of the function-local class '${displayName(info)}' as a value (reading its '.name' compiles)`,
     );
+  if (info.def.runtime) {
+    if (!info.builtinError || info.valueCtorParams === undefined)
+      refuse(`the constructor of a '${displayName(info)}' instance as a value`);
+    defineClassValueConstruct(lowerer, info);
+    // The same value a read of the global class name answers: a class
+    // reference boxed as a checked-dynamic value.
+    return {
+      kind: "dynFrom",
+      value: {
+        kind: "classRef",
+        className: info.def.name,
+        type: { kind: "classval", className: info.def.name },
+        loc,
+      },
+      type: DYN,
+      loc,
+    };
+  }
   return lowerer.coerceToExpected(lowerer.classValueRef(info, info.decl!), DYN);
+}
+
+/** The top class of `info`'s hierarchy: the class whose subtree holds every
+ * class a non-exact value may actually be. */
+function hierarchyRoot(info: ClassInfo): ClassInfo {
+  let root = info;
+  while (root.base !== null) root = root.base;
+  return root;
 }
 
 /** The body of the helper `fn` for `spec`, from the class graph as it
@@ -433,6 +463,11 @@ function helperBody(lowerer: Lowerer, fn: IrFunction, spec: HelperSpec, refuse: 
   const info = spec.info;
   const self = varRef(fn.params[0]!.localId, fn.params[0]!.type, loc);
   const type = fn.returnType;
+  // A non-exact type may hold another class's instance (a constructor in
+  // the hierarchy answers a structural return): the read selects over the
+  // whole hierarchy, so the object's real class answers.
+  const nonExact = info.def.nonExact === true;
+  const selectionRoot = nonExact ? hierarchyRoot(info) : info;
   const done = (value: IrExpr | null): IrStmt[] =>
     value === null
       ? // No class of the subtree is ever constructed: nothing calls this.
@@ -465,9 +500,12 @@ function helperBody(lowerer: Lowerer, fn: IrFunction, spec: HelperSpec, refuse: 
   // property bag of a program class (absent until the instance takes a
   // dynamic property), or among an error's own properties.
   const key = strLit("constructor", loc);
+  // A non-exact value may be another class's instance, which carries none of
+  // this class's property-bag slot: its own `constructor` is read through the
+  // dynamic view instead of the bag field.
   const own: { has: IrExpr; read: () => IrExpr } | null = !replaced.own
     ? null
-    : info.fields.has(DYN_CLASS_PROPERTIES)
+    : info.fields.has(DYN_CLASS_PROPERTIES) && !nonExact
       ? (() => {
           const bag = (): IrExpr => ({
             kind: "fieldGet",
@@ -526,9 +564,9 @@ function helperBody(lowerer: Lowerer, fn: IrFunction, spec: HelperSpec, refuse: 
     if (value === null) return done(value);
     let replacedNow: IrExpr | null = own === null ? null : own.has;
     if (replaced.prototype) {
-      const expected = selectByClass(lowerer, info, self, DYN, loc, (c) => ({
+      const expected = selectByClass(lowerer, selectionRoot, self, DYN, loc, (c) => ({
         key: c.def.name,
-        make: () => classValueOf(lowerer, c, refuse),
+        make: () => classValueOf(lowerer, c, refuse, loc),
       }));
       if (expected !== null)
         replacedNow = {
@@ -572,7 +610,7 @@ function helperBody(lowerer: Lowerer, fn: IrFunction, spec: HelperSpec, refuse: 
             { kind: "dynKeyGet", value: ctor, key: strLit("name", loc), type: DYN, loc },
             STRING,
           ),
-        selectByClass(lowerer, info, self, type, loc, (c) => {
+        selectByClass(lowerer, selectionRoot, self, type, loc, (c) => {
           const name = classJsName(c.def);
           return { key: name, make: () => strLit(name, loc) };
         }),
@@ -584,11 +622,11 @@ function helperBody(lowerer: Lowerer, fn: IrFunction, spec: HelperSpec, refuse: 
         (ctor) => ({
           kind: "libCall",
           fn: "dyn.sameValue",
-          args: [ctor, classValueOf(lowerer, target, refuse)],
+          args: [ctor, classValueOf(lowerer, target, refuse, loc)],
           type: BOOL,
           loc,
         }),
-        selectByClass(lowerer, info, self, type, loc, (c) => ({
+        selectByClass(lowerer, selectionRoot, self, type, loc, (c) => ({
           key: c === target ? "1" : "0",
           make: () => boolLit(c === target, loc),
         })),
@@ -597,9 +635,9 @@ function helperBody(lowerer: Lowerer, fn: IrFunction, spec: HelperSpec, refuse: 
     case "value":
       return answer(
         (ctor) => ctor,
-        selectByClass(lowerer, info, self, type, loc, (c) => ({
+        selectByClass(lowerer, selectionRoot, self, type, loc, (c) => ({
           key: c.def.name,
-          make: () => classValueOf(lowerer, c, refuse),
+          make: () => classValueOf(lowerer, c, refuse, loc),
         })),
       );
     case "cast": {

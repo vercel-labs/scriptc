@@ -236,8 +236,14 @@ export function layoutIdenticalAncestor(
  * constructor return made compile time quadratic in the number of
  * subclasses. `generation` is the number of registered classes: a class
  * registered during lowering (a class expression) can add a subclass and
- * its methods below an ancestor, so the facts are recomputed then. */
-interface AncestorMemo {
+ * its methods below an ancestor, so the facts are recomputed then.
+ *
+ * The pass holds it on the Lowerer itself (Lowerer.ancestorReturnMemo)
+ * rather than in a WeakMap keyed by the Lowerer: a WeakMap hands the
+ * Lowerer over where an interface with methods is declared, and one such
+ * hand-over makes the Lowerer a dynamic value in the compiler's own build
+ * (scripts/self-compile-budget.json, neverDynamicClasses). */
+export interface AncestorMemo {
   generation: number;
   /** The method and accessor names declared strictly below a class. */
   below: Map<ClassInfo, Set<string>>;
@@ -245,18 +251,15 @@ interface AncestorMemo {
   holds: Map<ClassInfo, boolean>;
 }
 
-const ancestorMemos = new WeakMap<Lowerer, AncestorMemo>();
-
 function freshAncestorMemo(lowerer: Lowerer): AncestorMemo {
   return { generation: lowerer.classes.size, below: new Map(), holds: new Map() };
 }
 
 function ancestorMemo(lowerer: Lowerer): AncestorMemo {
-  let memo = ancestorMemos.get(lowerer);
-  if (memo === undefined || memo.generation !== lowerer.classes.size) {
-    memo = freshAncestorMemo(lowerer);
-    ancestorMemos.set(lowerer, memo);
-  }
+  const known = lowerer.ancestorReturnMemo;
+  if (known !== null && known.generation === lowerer.classes.size) return known;
+  const memo = freshAncestorMemo(lowerer);
+  lowerer.ancestorReturnMemo = memo;
   return memo;
 }
 

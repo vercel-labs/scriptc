@@ -104,7 +104,7 @@ import {
   lowerLifetimeRegionCall,
   lowerLifetimeRegionNew,
 } from "./lifetime-regions.js";
-import type { ConstructorReturnPlan } from "./constructor-returns.js";
+import type { AncestorMemo, ConstructorReturnPlan } from "./constructor-returns.js";
 import { refuseUnfilledAncestorReturns } from "./constructor-returns.js";
 import { internTableType, lowerInternTableCall, lowerInternTableNew } from "./intern-tables.js";
 import { lowerThreadSlotsCall, lowerThreadSlotsNew, threadSlotsType } from "./thread-slots.js";
@@ -6908,6 +6908,15 @@ export class Lowerer {
   /** Each class's constructor return plan by class name
    * (constructor-returns.ts); null when no return can yield an object. */
   readonly constructorReturnPlans = new Map<string, ConstructorReturnPlan | null>();
+  /** The layout-identical Error ancestor facts constructor-returns.ts
+   * derives, for the classes registered so far in this pass
+   * (AncestorMemo). Its `generation` is the number registered, so a class
+   * expression registered during lowering recomputes them. Held on the
+   * Lowerer rather than in a WeakMap keyed by it: a WeakMap would hand the
+   * Lowerer to an interface with methods and make it a dynamic value in the
+   * compiler's own build (neverDynamicClasses in
+   * scripts/self-compile-budget.json). */
+  ancestorReturnMemo: AncestorMemo | null = null;
   /** Pointer-guarded (`tdz`) module bindings declared without an
    * initializer (`let f: T;`): an initialization flag tracks their
    * declaration (markCycleEarlyBindings). */
@@ -7982,6 +7991,10 @@ export class Lowerer {
     "positions.paths",
     "activeStmtLists",
     "constructorReturnPlans",
+    // The layout-identical Error ancestor facts constructor-returns.ts
+    // memoizes: a pure answer about the class graph, computed again when a
+    // replay asks.
+    "ancestorReturnMemo",
     "mixinFnShapes",
     // SC8005's hint names the first reach into Node (file and API). It is
     // guidance for a build that cannot record a pack, not lowering state: a

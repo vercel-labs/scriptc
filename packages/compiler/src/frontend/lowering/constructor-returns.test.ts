@@ -46,7 +46,12 @@ function errorHierarchy(views: number): {
     classes.set(view.def.name, view);
     list.push(view);
   }
-  return { lowerer: { classes } as unknown as Lowerer, root, views: list, reads };
+  return {
+    lowerer: { classes, ancestorReturnMemo: null } as unknown as Lowerer,
+    root,
+    views: list,
+    reads,
+  };
 }
 
 test("an Error subclass that adds nothing answers its runtime ancestor", () => {

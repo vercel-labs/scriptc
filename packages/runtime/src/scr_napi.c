@@ -2799,6 +2799,20 @@ static void scr_napi_on_shared_dispose(ScrSharedBytes *storage) {
   }
 }
 
+/* Runs every external buffer's finalizer that is still registered. Teardown
+ * calls it after the cleanup hooks: an addon's hook may still read the storage
+ * an external buffer's finalizer frees, so the finalizers come last, as they
+ * do in Node, where the hooks run before the remaining handles are collected. */
+static void scr_napi_flush_bytes_finalizers(void) {
+  for (size_t bucket = 0; bucket < SCR_NAPI_BYTES_BUCKETS; bucket++) {
+    while (scr_napi_bytes_buckets[bucket] != NULL) {
+      ScrNapiBytesFinalizer *f = scr_napi_bytes_buckets[bucket];
+      scr_napi_unlink_bytes_finalizer(f);
+      scr_napi_run_finalizer(f);
+    }
+  }
+}
+
 static bool scr_napi_is_ab_detached_local(const ScrBytes *b) {
   for (ScrNapiDetachedAb *n = scr_napi_detached_abs; n != NULL; n = n->next) {
     if (n->bytes == b) return true;
@@ -5314,19 +5328,11 @@ static void scr_napi_teardown(void) {
     free(d);
   }
   scr_napi_external_memory = 0;
-  for (size_t bucket = 0; bucket < SCR_NAPI_BYTES_BUCKETS; bucket++) {
-    while (scr_napi_bytes_buckets[bucket] != NULL) {
-      ScrNapiBytesFinalizer *f = scr_napi_bytes_buckets[bucket];
-      scr_napi_unlink_bytes_finalizer(f);
-      scr_napi_run_finalizer(f);
-    }
-  }
   while (scr_napi_detached_abs != NULL) {
     ScrNapiDetachedAb *dead = scr_napi_detached_abs;
     scr_napi_detached_abs = dead->next;
     free(dead);
   }
-  scr_napi_bytes_dispose_hook = NULL;
   for (size_t i = 0; i < scr_napi_scope_pool_len; i++) {
     ScrNapiHandleScope *scope = scr_napi_scope_pool[i];
     free(scope->slots);
@@ -5403,6 +5409,10 @@ static void scr_napi_teardown(void) {
     while (env->async_hooks_pending > 0) SCR_NAPI_ASYNC_HOOK_WAIT();
     SCR_NAPI_ASYNC_HOOK_UNLOCK();
   }
+  /* Every hook has run: the external buffers' finalizers come now, so a hook
+   * that used an external buffer's storage saw it alive. */
+  scr_napi_flush_bytes_finalizers();
+  scr_napi_bytes_dispose_hook = NULL;
   /* Then the functions that are still here. A function's finalize callback
    * runs the addon's state for that function, which the instance data's
    * finalizer frees below, so this comes before it and after every hook. */

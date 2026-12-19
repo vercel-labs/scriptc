@@ -81,6 +81,13 @@ extern napi_status napi_acquire_threadsafe_function(napi_threadsafe_function fun
 extern napi_status napi_call_threadsafe_function(napi_threadsafe_function func, void *data,
                                                  napi_threadsafe_function_call_mode mode);
 extern napi_status napi_delete_async_work(napi_env env, napi_async_work work);
+extern napi_status napi_create_external_arraybuffer(napi_env env, void *external_data,
+                                                    size_t byte_length,
+                                                    void (*finalize_cb)(napi_env env, void *data,
+                                                                        void *hint),
+                                                    void *finalize_hint, napi_value *result);
+extern napi_status napi_set_named_property(napi_env env, napi_value object, const char *utf8name,
+                                           napi_value value);
 extern napi_status napi_add_env_cleanup_hook(napi_env env, void (*fun)(void *arg), void *arg);
 extern napi_status napi_set_instance_data(napi_env env, void *data,
                                           void (*finalize_cb)(napi_env env, void *data,
@@ -529,6 +536,43 @@ static void outside_case(napi_env env, napi_value name) {
 }
 #endif
 
+/* An external buffer whose storage an environment cleanup hook reads: the
+ * hook runs before the finalizer that frees the storage, as in Node, where the
+ * cleanup hooks run before the remaining handles are collected. */
+static void ext_order_hook(void *arg) {
+  int *value = (int *)arg;
+  printf("p15 hook value=%d\n", *value);
+  fflush(stdout);
+}
+
+static void ext_order_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  int *value = (int *)data;
+  printf("p15 finalize value=%d\n", *value);
+  fflush(stdout);
+  free(value);
+}
+
+static void ext_order_case(napi_env env, napi_value name, napi_value exports) {
+  (void)name;
+  int *storage = (int *)malloc(sizeof *storage);
+  if (storage == NULL) return;
+  *storage = 7;
+  napi_value ext = NULL;
+  if (napi_create_external_arraybuffer(env, storage, sizeof *storage, ext_order_finalize, NULL,
+                                       &ext) != napi_ok ||
+      napi_set_named_property(env, exports, "extbuf", ext) != napi_ok ||
+      napi_add_env_cleanup_hook(env, ext_order_hook, storage) != napi_ok) {
+    free(storage);
+    printf("p15 setup failed\n");
+    fflush(stdout);
+    return;
+  }
+  printf("p15 registered\n");
+  fflush(stdout);
+}
+
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
 int32_t node_api_module_get_api_version_v1(void) { return 9; }
@@ -555,6 +599,11 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
 #ifndef _WIN32
     hook_release_case(env, name);
 #endif
+    return exports;
+  }
+  if (getenv("NAPI_FIXTURE_MODE") != NULL &&
+      strcmp(getenv("NAPI_FIXTURE_MODE"), "ext-order") == 0) {
+    ext_order_case(env, name, exports);
     return exports;
   }
   if (getenv("NAPI_FIXTURE_MODE") != NULL &&

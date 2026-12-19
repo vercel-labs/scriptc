@@ -385,6 +385,19 @@ static ScrWasmSuspending *scr_wasm_suspending_of(const ScrDyn *v) {
   return scr_wasm_is_suspending(v) ? v->v.handle.ptr : NULL;
 }
 
+/* The program's class-thenable reader, registered once at startup by the
+ * code that reads WebAssembly.Suspending as a value: a wrapper built from
+ * that value has no call site to carry the reader, and a class instance
+ * returned by its import keeps `then` on the prototype, which only the
+ * compiled reader finds. */
+static SCR_TL ScrDyn *scr_wasm_suspending_program_reader;
+
+void scr_wasm_set_suspending_reader(ScrDyn *reader) {
+  ScrDyn *kept = reader && scr_dyn_is_callable(reader) ? scr_dyn_retain(reader) : NULL;
+  scr_dyn_release(scr_wasm_suspending_program_reader);
+  scr_wasm_suspending_program_reader = kept;
+}
+
 ScrDyn *scr_wasm_suspending_new(ScrDyn *fn, ScrDyn *reader) {
   static SCR_TL bool installed;
   if (!installed) {
@@ -406,7 +419,8 @@ ScrDyn *scr_wasm_suspending_new(ScrDyn *fn, ScrDyn *reader) {
   if (!s) scr_trap("scriptc: out of memory\n");
   s->rc = 1;
   s->fn = scr_dyn_retain(fn);
-  s->reader = reader && scr_dyn_is_callable(reader) ? scr_dyn_retain(reader) : NULL;
+  const ScrDyn *carried = reader != NULL ? reader : scr_wasm_suspending_program_reader;
+  s->reader = carried && scr_dyn_is_callable(carried) ? scr_dyn_retain((ScrDyn *)carried) : NULL;
   ScrDyn *d = scr_dyn_new_handle(s, SCR_DYNH_WASM_SUSPENDING);
   scr_wasm_suspending_release(s); /* the box holds its own reference */
   return d;
@@ -3799,8 +3813,11 @@ static ScrDyn *scr_wasm_suspending_ctor_call(ScrClosure *clo, ScrDyn *const *arg
         "WebAssembly.Suspending(): WebAssembly.Suspending must be invoked with 'new'");
     return NULL;
   }
-  /* The constructor takes no promise reader: only the compiler's pairing of
-   * an imported function with a class-instance thenable supplies one. */
+  /* Built from the constructor value there is no call site to carry a
+   * reader, so the wrapper takes the program's registered one
+   * (scr_wasm_set_suspending_reader): a class instance its import returns
+   * keeps `then` on the prototype, and without the reader the promise
+   * adoption would resolve it as a plain value. */
   return scr_wasm_suspending_new(argc > 0 ? args[0] : scr_dyn_undefined(), NULL);
 }
 

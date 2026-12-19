@@ -1558,6 +1558,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "wasm.moduleCustomSections": "scr_wasm_module_custom_sections",
   "wasm.valueOf": "scr_wasm_value_of",
   "wasm.suspendingNew": "scr_wasm_suspending_new",
+  "wasm.setSuspendingReader": "scr_wasm_set_suspending_reader",
   "wasm.promising": "scr_wasm_promising",
   "wasm.notConstructor": "scr_wasm_not_constructor",
   "wasm.function": "scr_wasm_function",

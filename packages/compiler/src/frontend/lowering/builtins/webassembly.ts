@@ -3,7 +3,16 @@ import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { type Lowerer, PoisonError } from "../lowerer.js";
 import { locOf } from "../../program.js";
 import { webAssemblyDiag } from "../../../diagnostics/diagnostic.js";
-import { BOOL, DYN, F64, STRING, type IrExpr } from "../../../ir/ir.js";
+import {
+  BOOL,
+  DYN,
+  F64,
+  STRING,
+  VOID,
+  type IrExpr,
+  type IrStmt,
+  type SrcLoc,
+} from "../../../ir/ir.js";
 import { dynUndefinedExpr } from "../../../ir/build.js";
 import { lowerDynObjectLiteral } from "../expressions/object-literals.js";
 import { lowerSpreadArgsCall } from "../call-arguments.js";
@@ -470,7 +479,33 @@ export function lowerWebAssemblyValue(lowerer: Lowerer, expr: ts.Expression): Ir
     "WebAssembly.SuspendError",
   ].indexOf(surface);
   if (index < 0 || !ts.isPropertyAccessExpression(node)) return null;
+  // A Suspending constructor read as a value is constructed without a call
+  // site to carry the class-thenable reader, so the program registers one at
+  // startup (wasmSuspendingReaderPrelude).
+  if (index === 4) lowerer.usesWasmSuspendingValue = true;
   return fn("wasm.function", [{ kind: "numLit", value: index, type: F64, loc }]);
+}
+
+/** The startup registration of the program's class-thenable reader for
+ * WebAssembly.Suspending wrappers built from the constructor value: such a
+ * wrapper carries no reader of its own, and the promise an import returns
+ * must still adopt a class instance's inherited `then`. Nothing is emitted
+ * for a program whose classes define no `then`. */
+export function wasmSuspendingReaderPrelude(lowerer: Lowerer, loc: SrcLoc): IrStmt[] {
+  if (!lowerer.usesWasmSuspendingValue || !programMayDefineThenables(lowerer)) return [];
+  return [
+    {
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "wasm.setSuspendingReader",
+        args: [thenReader(lowerer, loc)],
+        type: VOID,
+        loc,
+      },
+      loc,
+    },
+  ];
 }
 
 /** `global.valueOf()` on a receiver typed as a WebAssembly value: a

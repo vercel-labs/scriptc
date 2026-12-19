@@ -212,6 +212,7 @@ import { workerTargetPaths } from "../worker-target.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
 import { handleEventReaderPrelude } from "./lower-event-target.js";
 import { dateClassOperationPrelude } from "./builtins/date-classes.js";
+import { wasmSuspendingReaderPrelude } from "./builtins/webassembly.js";
 import {
   cjsAccessorSnapshotStores,
   jsHoldsDynObject,
@@ -5794,6 +5795,7 @@ export function buildMain(lowerer: Lowerer): IrFunction {
     ...cjsModuleRegistryPrelude(lowerer, loc),
     ...handleEventReaderPrelude(lowerer, loc),
     ...dateClassOperationPrelude(lowerer, loc),
+    ...wasmSuspendingReaderPrelude(lowerer, loc),
   ];
   const roots = [lowerer.entry, ...lowerer.forkTargets, ...lowerer.workerTargets];
   const isAsync = roots.some((root) => lowerer.asyncInitFiles.has(root));

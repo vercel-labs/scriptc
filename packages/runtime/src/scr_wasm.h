@@ -34,6 +34,11 @@ ScrDyn *scr_wasm_value_of(ScrDyn *value);
  * stack-switching build of the unit. `reader` is the program's class-thenable
  * reader (or undefined when no program class defines `then`). */
 ScrDyn *scr_wasm_suspending_new(ScrDyn *fn, ScrDyn *reader);
+/* The program's class-thenable reader (the compiled `value.then` read), owned
+ * here: a Suspending built from the constructor value carries no reader of its
+ * own, and its import adopts a class instance's inherited `then` through this
+ * one. The program registers it once at startup. */
+void scr_wasm_set_suspending_reader(ScrDyn *reader);
 ScrDyn *scr_wasm_promising(ScrDyn *fn);
 /* new WebAssembly.promising(fn): Node's "not a constructor" TypeError. */
 ScrDyn *scr_wasm_not_constructor(ScrDyn *arg);

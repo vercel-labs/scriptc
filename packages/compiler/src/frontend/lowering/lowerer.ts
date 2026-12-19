@@ -6345,6 +6345,10 @@ export class Lowerer {
   /** The program uses the WebAssembly API (builtins/webassembly.ts): the
    * build translates the modules it discovers. */
   usesWebAssembly = false;
+  /** The program reads WebAssembly.Suspending as a value: a wrapper built
+   * from it carries no class-thenable reader, so startup registers the
+   * program's (wasmSuspendingReaderPrelude). */
+  usesWasmSuspendingValue = false;
   /** The program calls WebAssembly.Module.customSections: translated
    * modules keep their custom sections. */
   usesWasmCustomSections = false;

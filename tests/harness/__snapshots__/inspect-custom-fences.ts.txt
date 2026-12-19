@@ -1,12 +1,3 @@
-inspect-custom-fences.ts:15:21 - error SC2020: 'util.inspect of 'Plain[]' values' is part of the standard library types but has no scriptc lowering yet
-
-  14 | const items: Plain[] = [new Fancy()];
-  15 | console.log(inspect(items));
-     |                     ^~~~~
-  16 | 
-
-  hint: classes whose subclasses declare [util.inspect.custom] have no inspect lowering yet (declare the method on the class itself)
-
 inspect-custom-fences.ts:22:21 - error SC2020: 'util.inspect of 'Wide' values' is part of the standard library types but has no scriptc lowering yet
 
   21 | }

@@ -16,6 +16,7 @@ import { compactRefLoadLines, type LlInlineTail } from "./classes.js";
 import { f64Lit } from "./common.js";
 import type { LlvmTargetOptions } from "./emitter.js";
 import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
+import { emitRetargetedTransferCheck } from "./expr-containers.js";
 import { arrOps } from "./shapes.js";
 
 /** Whether `mod` emitted with `options` can keep inline array fields inline:
@@ -102,6 +103,11 @@ export function emitInlineArrayInit(
   tail: LlInlineTail,
   value: string,
 ): void {
+  // The instance stores the array's compact references under the element
+  // class: a slot of an array a union view shares (arrayRetype) holding
+  // another arm is checked before the copy.
+  const elem: IrType = { kind: "object", className: tail.elemClass };
+  emitRetargetedTransferCheck(host, value, { kind: "array", elem }, elem);
   const count = emitInlineCount(host, obj, className, tail);
   const at = emitInlineElements(host, obj, tail);
   host.declare(`declare void @scr_arr_copy_cref_tail(ptr, ptr, i32)`);
@@ -211,6 +217,7 @@ export function emitInlineArrayGet(
   B.line(`${ref} = load i32, ptr ${p}`);
   for (const line of compactRefLoadLines(host.compactRefBase, ref, raw, `${raw}.r`))
     B.line(line.trimStart());
+  host.guardRetargetedElem(raw, element);
   const value = retain && isRefCounted(element) ? host.retainFrame(raw, element) : raw;
   const hitEnd = B.currentLabel();
   B.br(join);
@@ -226,6 +233,7 @@ export function emitInlineArrayGet(
   const slow = B.tmp();
   B.line(`${view} = call ptr @scr_arr_view_cref(ptr ${ops}, ptr ${at}, i32 ${count})`);
   B.line(`${slow} = call ptr @${getter}(ptr ${view}, double ${indexDouble(host, index)}) cold`);
+  host.guardRetargetedElem(slow, element);
   B.line(`call void @scr_arr_release(ptr ${view})`);
   const missEnd = B.currentLabel();
   B.br(join);

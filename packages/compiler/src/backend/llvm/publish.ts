@@ -25,6 +25,7 @@ import { llvmCommentText } from "./common.js";
 import type { IrClassDef, IrRecordShape, IrType, IrUnionDef, SrcLoc } from "../../ir/ir.js";
 import { mapOf, STRING, typeKey } from "../../ir/ir.js";
 import { mangleClassStruct, mangleRecordStruct } from "../mangle.js";
+import { BlockBuilder } from "./blocks.js";
 import { FN_ATTRS } from "./shapes.js";
 import { COMPACT_ID_MASK, compactRefLoadLines } from "./classes.js";
 import type { InlineUnionFields } from "./inline-unions.js";
@@ -71,6 +72,10 @@ export interface PublishHost {
   classInfo(className: string): PublishClassInfo;
   /** Every class whose preorder number lies in [pre, post]. */
   classesInInterval(pre: number, post: number): string[];
+  /** ShapeHost.checkArrayElem: checks, in `B`, an element a narrow view of
+   * an array holds (a shared array conversion can leave another union arm
+   * in the slot); answers whether it emitted a check. */
+  checkArrayElem?: ((B: BlockBuilder, value: string, elem: IrType) => boolean) | undefined;
 }
 
 export interface PublishClassInfo {
@@ -192,6 +197,67 @@ export class PublishWalkers {
     return sym;
   }
 
+  /** The body of the publish walker of an array of `elem` whose slots a
+   * shared array conversion (arrayRetype) can leave holding another union
+   * arm, or null when no conversion retypes `elem`. Every present slot is
+   * checked (LlEmitter.checkRetargetedElem) before scr_pub_arr walks them:
+   * the runtime skips NULL, the null sentinel and values already published
+   * without calling the element walker, so a check there would miss them. */
+  private checkedArrayBody(elem: IrType, walker: string | null): string | null {
+    const check = this.host.checkArrayElem;
+    if (check === undefined || !check(new BlockBuilder(), "%o", elem)) return null;
+    for (const decl of [
+      "declare double @scr_arr_len(ptr)",
+      "declare double @scr_arr_next_present(ptr, double)",
+      "declare double @scr_arr_state(ptr, double)",
+      "declare ptr @scr_arr_peek_ref(ptr, double) memory(read)",
+      "declare void @scr_pub_arr(ptr, ptr, ptr)",
+    ])
+      this.host.declare(decl);
+    const G = new BlockBuilder();
+    const slot = G.slot();
+    G.entryAllocas.push(`${slot} = alloca double`);
+    const first = G.tmp();
+    G.line(`${first} = call double @scr_arr_next_present(ptr %o, double 0.0)`);
+    G.line(`store double ${first}, ptr ${slot}`);
+    const head = G.newLabel("pub.check.head"),
+      body = G.newLabel("pub.check.body"),
+      value = G.newLabel("pub.check.value"),
+      next = G.newLabel("pub.check.next"),
+      done = G.newLabel("pub.check.done");
+    G.br(head);
+    G.startBlock(head);
+    const index = G.tmp(),
+      len = G.tmp(),
+      more = G.tmp();
+    G.line(`${index} = load double, ptr ${slot}`);
+    G.line(`${len} = call double @scr_arr_len(ptr %o)`);
+    G.line(`${more} = fcmp olt double ${index}, ${len}`);
+    G.condBr(more, body, done);
+    G.startBlock(body);
+    const state = G.tmp(),
+      present = G.tmp(),
+      element = G.tmp();
+    G.line(`${state} = call double @scr_arr_state(ptr %o, double ${index})`);
+    G.line(`${present} = fcmp oeq double ${state}, 1.0`);
+    G.condBr(present, value, next);
+    G.startBlock(value);
+    G.line(`${element} = call ptr @scr_arr_peek_ref(ptr %o, double ${index})`);
+    check(G, element, elem);
+    G.br(next);
+    G.startBlock(next);
+    const after = G.tmp(),
+      following = G.tmp();
+    G.line(`${after} = fadd double ${index}, 1.0`);
+    G.line(`${following} = call double @scr_arr_next_present(ptr %o, double ${after})`);
+    G.line(`store double ${following}, ptr ${slot}`);
+    G.br(head);
+    G.startBlock(done);
+    G.line(`call void @scr_pub_arr(ptr %o, ptr %ctx, ptr ${walker ?? "null"})`);
+    G.terminate("ret void");
+    return G.render();
+  }
+
   private readonly refusals = new Map<string, string>();
 
   /** A walker that refuses the publish when a value is actually present:
@@ -228,13 +294,15 @@ export class PublishWalkers {
     const head = `define internal void ${sym}(ptr %o, ptr %ctx) ${FN_ATTRS} { ; publish ${llvmComment(typeKey(t))}`;
     switch (t.kind) {
       case "array": {
-        const elem = this.walker(t.elem, `${path}[element]`, loc);
+        const walker = this.walker(t.elem, `${path}[element]`, loc);
         if (scalarRefusal(t.elem)) throw new LlvmUnsupportedError(`publish of ${typeKey(t)}`, loc);
+        const checked = this.checkedArrayBody(t.elem, walker);
+        if (checked !== null) return [head, checked, `}`];
         this.host.declare(`declare void @scr_pub_arr(ptr, ptr, ptr)`);
         return [
           head,
           `entry:`,
-          `  call void @scr_pub_arr(ptr %o, ptr %ctx, ptr ${elem ?? "null"})`,
+          `  call void @scr_pub_arr(ptr %o, ptr %ctx, ptr ${walker ?? "null"})`,
           `  ret void`,
           `}`,
         ];

@@ -2702,7 +2702,7 @@ export function lowerExecFileCall(
         // is an empty environment, not the inherited one, and an optional
         // env parameter's undefined arm inherits (the has-env slot stays
         // false).
-        const envOption = lowerOptionalEnvOption(lowerer, member.value, loc);
+        const envOption = lowerOptionalEnvOption(lowerer, member.value, loc, true);
         if (envOption === null) {
           lowerer.noLowering(
             `${what} with this env option`,
@@ -2715,6 +2715,9 @@ export function lowerExecFileCall(
         // The presence flag and the pairs are two reads of the same
         // optional value. Snapshot both here, at the env member's source
         // position: a later option expression may clear or set the holder.
+        // A non-pure optional source (a call, a getter) first evaluates
+        // once into its hidden local, as this member's own step.
+        if (envOption.snapshot) optionSteps.push({ effect: envOption.snapshot });
         optionSteps.push(5, 6);
       } else if (member.name === "timeout") {
         // Node's validateTimeout (the runtime): an unsigned integer, or a

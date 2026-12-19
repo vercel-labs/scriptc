@@ -483,16 +483,23 @@ describe.skipIf(!hasZig || !hasWasmPack)("Wasm host-loop teardown", () => {
 
   test("a queued rename callback and fs/promises job do not run in the next session", () => {
     const wasi = new WASI({ version: "preview1" });
-    const instance = new WebAssembly.Instance(module, wasi.getImportObject());
+    // The host's report survives the module's own reset, so a completion the
+    // shut-down session left on the queue shows up here even though the new
+    // session's state starts empty.
+    const reports: number[] = [];
+    const instance = new WebAssembly.Instance(module, {
+      ...wasi.getImportObject(),
+      scriptc: { report: (code: number) => reports.push(code) },
+    });
     const api = instance.exports as Record<string, (...args: number[]) => number>;
     wasi.initialize(instance);
     expect(api["d_loop_init"]!()).toBeGreaterThanOrEqual(0);
     api["d_queue"]!();
     expect(api["d_loop_shutdown"]!()).toBe(0);
     // The next session starts on the same instance: whatever the first one
-    // queued must be gone, so a drained pump leaves both callbacks unrun.
+    // queued must be gone, so a drained pump reports no completion.
     expect(api["d_loop_init"]!()).toBeGreaterThanOrEqual(0);
     api["d_loop_step"]!(-1);
-    expect(api["d_ran"]!()).toBe(0);
+    expect(reports).toEqual([]);
   });
 });

@@ -6306,6 +6306,32 @@ static bool scr_fs_renames_dispatch(void) {
   free(op);
   return true;
 }
+
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
+/** Releases every queued operation without running it. The WASI arm queues
+ * operations straight onto the done queue and performs them on a later loop
+ * turn, so a shut-down host-loop session releases them here: their syscalls
+ * and callbacks never run, and the paths, callbacks and generic payloads they
+ * hold are released with them. */
+static void scr_fs_rename_drop_queues(void) {
+  ScrFsRenameOp *op = scr_fs_rename_done;
+  scr_fs_rename_done = NULL;
+  scr_fs_rename_done_tail = &scr_fs_rename_done;
+  scr_fs_rename_pending_count = 0;
+  while (op != NULL) {
+    ScrFsRenameOp *next = op->next;
+    if (op->generic) {
+      op->destroy(op->payload);
+    } else {
+      scr_str_release(op->oldpath);
+      scr_str_release(op->newpath);
+      scr_closure_release(op->cb);
+    }
+    free(op);
+    op = next;
+  }
+}
+#endif
 #else
 static bool scr_fs_renames_pending(void) { return false; }
 static bool scr_fs_renames_dispatch(void) { return false; }

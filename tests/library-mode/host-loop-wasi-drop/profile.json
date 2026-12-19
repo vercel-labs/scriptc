@@ -24,12 +24,15 @@
       "symbol": "d_queue",
       "params": [],
       "returns": "void"
-    },
+    }
+  ],
+  "callbacks": [
     {
-      "export": "ranCount",
-      "symbol": "d_ran",
-      "params": [],
-      "returns": "f64"
+      "name": "report",
+      "params": [
+        "f64"
+      ],
+      "returns": "void"
     }
   ]
 }

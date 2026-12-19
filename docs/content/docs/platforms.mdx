@@ -20,7 +20,7 @@ It can build:
 - WebAssembly modules for WASI Preview 1.
 - Static libraries for iOS and Android apps, in [library mode](#ios-and-android-arm64-library-mode).
 
-Building an executable needs a linker and the platform's SDK or system libraries: clang from the Xcode Command Line Tools on macOS, clang on glibc-based Linux, and [zig](https://ziglang.org) on Windows, on musl-based Linux, and for WASI, Android, and cross-compiled targets. Set `SCRIPTC_LINKER` to use a different linker driver. Assembly and object output (`--emit=asm` or `--emit=obj`) need no external tools.
+Building an executable needs a linker and the platform's SDK or system libraries: clang from the Xcode Command Line Tools on macOS, clang on glibc-based Linux, and [zig](https://ziglang.org) on Windows, on musl-based Linux, and for WASI, Android, and cross-compiled targets. A glibc Linux host without clang links its own target with the host C compiler named by `CC`, `cc`, or `gcc`. Set `SCRIPTC_LINKER` to use a different linker driver. Assembly and object output (`--emit=asm` or `--emit=obj`) need no external tools.
 
 <span id="cross-compilation-via-zig" />
 

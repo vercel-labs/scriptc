@@ -80,6 +80,7 @@ struct ScrWorkerThread {
   double limits[4];
   int argc;
   char **argv;
+  size_t *argv_len;
   bool joined;
   uint64_t spawned_ns; /* SCRIPTC_WORKER_STATS only */
 #ifdef _WIN32
@@ -137,6 +138,7 @@ void scr_worker_thread_release(ScrWorkerThread *worker) {
   free(worker->name);
   for (int i = 0; i < worker->argc; i++) free(worker->argv[i]);
   free(worker->argv);
+  free(worker->argv_len);
 #ifdef SCR_EXC_FLAG
   pthread_mutex_destroy(&worker->flag_lock);
 #endif
@@ -408,7 +410,9 @@ static void scr_worker_thread_run(ScrWorkerThread *worker) {
   scr_context_stop_flag(&worker->cancel);
   scr_context_env_enter(worker->environment);
   worker->environment = NULL;
+  scr_env_no_warnings_init();
   scr_worker_current = worker;
+  scr_context_argv_lengths = worker->argv_len;
   /* worker.performance reads this thread's loop metrics from its creator. */
   scr_context_publish_loop_metrics = scr_worker_publish_loop_metrics;
   /* The inbox is watched from the first loop pass: worker.cpuUsage() is
@@ -446,6 +450,9 @@ static void scr_worker_thread_run(ScrWorkerThread *worker) {
   }
   scr_stdio_capture = NULL;
   scr_worker_current = NULL;
+  /* The lengths point into the thread record (or the copy scr_lib_cleanup
+   * freed), which scr_worker_thread_release frees below. */
+  scr_context_argv_lengths = NULL;
   scr_exc_alert_thread_exit();
 #ifdef SCR_EXC_FLAG
   pthread_mutex_lock(&worker->flag_lock);
@@ -520,11 +527,15 @@ ScrWorkerThread *scr_worker_thread_start(ScrWorkerEntry entry, uint32_t root,
     worker->argc = (int)arguments->len;
     worker->argv = calloc(arguments->len + 1, sizeof(*worker->argv));
     if (!worker->argv) scr_trap("scriptc: out of memory\n");
+    worker->argv_len = calloc(arguments->len, sizeof(*worker->argv_len));
+    if (!worker->argv_len) scr_trap("scriptc: out of memory\n");
     for (size_t i = 0; i < arguments->len; i++) {
       ScrStr *text = scr_arr_get_ref(arguments, (double)i);
       worker->argv[i] = malloc(text->len + 1);
       if (!worker->argv[i]) scr_trap("scriptc: out of memory\n");
-      memcpy(worker->argv[i], text->data, text->len + 1);
+      memcpy(worker->argv[i], text->data, text->len);
+      worker->argv[i][text->len] = '\0';
+      worker->argv_len[i] = text->len;
       scr_str_release(text);
     }
   }
@@ -558,6 +569,7 @@ ScrWorkerThread *scr_worker_thread_start(ScrWorkerEntry entry, uint32_t root,
 failed:
   for (int i = 0; i < worker->argc; i++) free(worker->argv[i]);
   free(worker->argv);
+  free(worker->argv_len);
   free(worker->name);
   scr_context_env_release(worker->environment);
   scr_mailbox_release(worker->inbox);

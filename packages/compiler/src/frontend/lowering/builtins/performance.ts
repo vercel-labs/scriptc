@@ -2,7 +2,7 @@ import { keyedHelperName } from "../stable-names.js";
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer } from "../lowerer.js";
 import { locOf } from "../../program.js";
-import { boolLit, dynUndefinedExpr, numLit, varRef } from "../../../ir/build.js";
+import { boolLit, dynUndefinedExpr, numLit, strLit, varRef } from "../../../ir/build.js";
 import {
   BIGINT_T,
   BOOL,
@@ -40,6 +40,7 @@ import { nullishBranches } from "../lower-exprs.js";
 import { nullishReadTypeError } from "../primitive-throws.js";
 import { lowerOptionalArgument } from "../optional-arguments.js";
 import { checkedIterableSpread } from "../checked-iterable-spread.js";
+import { noteEventListeners } from "../lower-event-target.js";
 
 /** True for any spelling of node:perf_hooks' `performance` object — the
  * named import binding, a namespace/default-import member, the require
@@ -380,14 +381,65 @@ export function lowerPerfHooksCall(
       loc,
     };
   }
+  if (
+    access.name.text === "addEventListener" &&
+    isPerfHooksPerformanceExpr(lowerer, access.expression)
+  ) {
+    noteEventListeners(lowerer, loc);
+    return {
+      kind: "libCall",
+      fn: "perf.addListener",
+      args: [lowerPerfArguments(lowerer, expr, loc)],
+      type: VOID,
+      loc,
+    };
+  }
   if (isPerfHooksPerformanceExpr(lowerer, access.expression)) {
     lowerer.noLowering(
       `perf_hooks performance.${access.name.text}`,
       expr,
-      "performance.now() (and its .bind(performance) function value), nodeTiming, timeOrigin, toJSON, mark, measure, the getEntries family, clearMarks, clearMeasures, eventLoopUtilization and markResourceTiming are the lowered surface",
+      "performance.now() (and its .bind(performance) function value), nodeTiming, timeOrigin, toJSON, mark, measure, the getEntries family, clearMarks, clearMeasures, eventLoopUtilization, markResourceTiming and addEventListener are the lowered surface",
     );
   }
   return null;
+}
+
+/** `performance.onresourcetimingbufferfull = value`: the runtime keeps the
+ * value as Node's event handler attribute, and the assignment yields it. */
+export function lowerPerfHandlerWrite(
+  lowerer: Lowerer,
+  target: ts.PropertyAccessExpression,
+  value: ts.Expression,
+): IrExpr | null {
+  if (target.questionDotToken) return null;
+  if (target.name.text !== "onresourcetimingbufferfull") return null;
+  if (!isPerfHooksPerformanceExpr(lowerer, target.expression)) return null;
+  const loc = locOf(target);
+  const assigned = lowerer.lowerExpr(value);
+  const unit = isUnitType(assigned.type) || assigned.type.kind === "void";
+  const assignedValue = unit ? lowerer.coerceToExpected(assigned, DYN) : assigned;
+  const local = lowerer.declareHiddenLocal("%perfHandler", assignedValue.type);
+  const ref = (): IrExpr => varRef(local.id, assignedValue.type, loc);
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: local.id, init: assignedValue, loc },
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "perf.onHandlerSet",
+          args: [lowerer.coerceToExpected(ref(), DYN)],
+          type: VOID,
+          loc,
+        },
+        loc,
+      },
+    ],
+    result: ref(),
+    type: assignedValue.type,
+    loc,
+  };
 }
 
 /** The memoized () => number lifted wrapper behind
@@ -413,6 +465,149 @@ function perfNowFnValueOf(lowerer: Lowerer): string {
     });
   }
   return name;
+}
+
+/** The program's `performance.now` method: one function object per program,
+ * the function `performance.now` reads as a value and the member a held
+ * performance object carries. Node's method checks its receiver, so a
+ * detached call (`const f = clock.now; f()`) or a call on another value
+ * throws the ERR_INVALID_THIS TypeError, while `f.call(clock)` runs. It is
+ * not the bound wrapper `perfNowFnValueOf` builds for
+ * `performance.now.bind(performance)`: bind captures the receiver, so its
+ * result runs detached and is a different function.
+ *
+ * `performanceObject` answers the program's performance object when the
+ * method body is built, for the receiver check. The getter is defined
+ * before the method, so a performance object built while the method body
+ * asks for it finds the getter and does not lift it again. */
+export function performanceNowMethodValue(
+  lowerer: Lowerer,
+  loc: SrcLoc,
+  performanceObject: () => IrExpr,
+): IrExpr {
+  const getter = "%perf.now.methodValue";
+  if (lowerer.liftedFnNamed(getter) === undefined) {
+    const method = "%perf.now.method";
+    const storage = `%g.${getter}`;
+    const ready = `${storage}%ready`;
+    lowerer.globalsList.push(
+      { id: storage, name: "performance.now method", type: DYN, mutable: true },
+      { id: ready, name: "%ready", type: BOOL, mutable: true },
+    );
+    lowerer.liftedFns.push({
+      name: getter,
+      params: [],
+      locals: [],
+      returnType: DYN,
+      body: [
+        {
+          kind: "if",
+          cond: varRef(ready, BOOL, loc),
+          then: [{ kind: "return", value: varRef(storage, DYN, loc), loc }],
+          else_: null,
+          loc,
+        },
+        {
+          kind: "assign",
+          localId: storage,
+          value: {
+            kind: "dynFrom",
+            value: {
+              kind: "closure",
+              fnName: method,
+              captures: [],
+              type: funcOf([], DYN),
+              loc,
+            },
+            fnName: "now",
+            fnLength: 0,
+            type: DYN,
+            loc,
+          },
+          loc,
+        },
+        { kind: "assign", localId: ready, value: boolLit(true, loc), loc },
+        { kind: "return", value: varRef(storage, DYN, loc), loc },
+      ],
+      loc,
+    });
+    const refused: IrStmt = {
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "error.nodeThrow",
+        args: [
+          numLit(1, loc),
+          strLit("ERR_INVALID_THIS", loc),
+          strLit('Value of "this" must be of type Performance', loc),
+        ],
+        type: DYN,
+        loc,
+      },
+      loc,
+    };
+    const self = "%perf.now.methodThis";
+    lowerer.liftedFns.push({
+      name: method,
+      params: [],
+      locals: [{ id: self, name: "this", type: DYN, mutable: false }],
+      returnType: DYN,
+      body: [
+        {
+          kind: "varDecl",
+          localId: self,
+          init: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc },
+          loc,
+        },
+        {
+          kind: "if",
+          cond: {
+            kind: "libCall",
+            fn: "dyn.sameValue",
+            args: [varRef(self, DYN, loc), performanceObject()],
+            type: BOOL,
+            loc,
+          },
+          then: [
+            {
+              kind: "return",
+              value: {
+                kind: "dynFrom",
+                value: { kind: "libCall", fn: "perf.now", args: [], type: F64, loc },
+                type: DYN,
+                loc,
+              },
+              loc,
+            },
+          ],
+          else_: [refused, { kind: "return", value: dynUndefinedExpr(loc), loc }],
+          loc,
+        },
+      ],
+      loc,
+    });
+    lowerer.shareHelper(getter);
+    lowerer.shareHelper(method);
+  }
+  lowerer.noteEdge(getter);
+  return { kind: "call", callee: getter, args: [], type: DYN, loc };
+}
+
+/** The function value of a member the held `performance` object carries. The
+ * clock is the member native code answers exactly: `now` answers the
+ * program's performance.now method (performanceNowMethodValue), the same
+ * function a `performance.now` value read answers, so
+ * `clock.now === performance.now` holds and a call through the object runs
+ * the clock. The other function members have no function-value lowering and
+ * keep the refusal that names them. Null for those and for a data member. */
+export function performanceFunctionMemberValue(
+  lowerer: Lowerer,
+  member: string,
+  loc: SrcLoc,
+  performanceObject: () => IrExpr,
+): IrExpr | null {
+  if (member !== "now") return null;
+  return performanceNowMethodValue(lowerer, loc, performanceObject);
 }
 
 /** performance.measure.bind(performance, ...bound): the partial application

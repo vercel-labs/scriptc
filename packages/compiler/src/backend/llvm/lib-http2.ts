@@ -117,12 +117,15 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     "http2.sessionRequest": "scr_http2_session_request",
     "http2.sessionDestroy": "scr_http2_session_destroy",
     "http2.sessionSetLocalWindowSize": "scr_http2_session_set_local_window_size",
+    "http2.serverUpdateSettings": "scr_http2_server_update_settings",
+    "http2.serverUpdateSettings0": "scr_http2_server_update_settings0",
     "http2.sessionSettingsDynCb": "scr_http2_session_settings_dyncb",
     "http2.sessionOnSettingsDyn": "scr_http2_session_on_settings_dyn",
     "http2.streamRespondWait": "scr_http2_stream_respond_wait",
     "http2.streamSendTrailers": "scr_http2_stream_send_trailers",
     "http2.streamAdditionalHeaders": "scr_http2_stream_additional_headers",
     "http2.responseWriteInformation": "scr_http_h2_res_write_information",
+    "http2.responseWriteEarlyHints": "scr_http_res_write_early_hints_h2",
     "http2.sessionPingPayload": "scr_http2_session_ping",
     "http2.sessionConnecting": "scr_http2_session_connecting",
     "http2.sessionSetTimeout": "scr_http2_session_set_timeout",
@@ -132,6 +135,8 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     "http2.getUnpackedSettings": "scr_http2_get_unpacked_settings",
     "http2.sessionSettingsGet": "scr_http2_session_settings_get",
     "http2.sessionPendingSettingsAck": "scr_http2_session_pending_settings_ack",
+    "http2.sessionState": "scr_http2_session_state",
+    "http2.sessionOriginSet": "scr_http2_session_origin_set",
     "http2.getDefaultSettings": "scr_http2_get_default_settings",
     "http2.sessionClosed": "scr_http2_session_closed",
     "http2.sessionDestroyed": "scr_http2_session_destroyed",
@@ -272,7 +277,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
         e.fn === "http2.streamRespondWithFile"
           ? "scr_http2_stream_respond_with_file"
           : "scr_http2_stream_respond_with_fd",
-        [...a.slice(0, 8)],
+        [...a.slice(0, 10)],
       );
     }
     case "http2.sessionClose":

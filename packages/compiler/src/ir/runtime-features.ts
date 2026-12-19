@@ -5,6 +5,7 @@ import {
   type IrFunction,
   type IrModule,
   type IrRecordShape,
+  type IrStmt,
   type IrType,
   type IrUnionDef,
 } from "./ir.js";
@@ -114,6 +115,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "dyn.promiseAllSettled",
   "dyn.promiseAny",
   "dyn.promiseResolve",
+  "assert.rejectsValue",
   // A promise boxed as a weak collection's key (scr_dyn_new_promise).
   "weakMap.promiseKey",
   // Formatting a checked-dynamic value from a retained snapshot boxes any
@@ -125,6 +127,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // with dyn values (scr_dyn_new_promise, scr_dyn_promise_resolve).
   "promise.genericStatic",
   "fs.callbackCall",
+  "fsp.cp",
+  "fs.cpSync",
   "fs.callbackGlob",
   "fs.callbackValue",
   "process.deprecationFlag",
@@ -146,6 +150,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.onUncaughtException",
   "process.prependUncaughtException",
   "process.onUnhandledRejection",
+  "process.onWorker",
+  "process.offWorker",
   // The process listener introspection entry points live in this unit (they
   // dispatch to scr_events.c's signal/exit registries and these families);
   // naming one links both units so the calls need no weak references.
@@ -161,6 +167,9 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.hasUncaughtCapture",
   "process.setUncaughtCapture",
   "punycode.warn",
+  // The require() form of the same report, which scr_async_dyn.c queues on
+  // the next tick.
+  "punycode.warnDeferred",
   // DEP0005 for the deprecated Buffer constructor.
   "buffer.deprecation",
   // DEP0094 for assert.fail's deprecated multi-argument form.
@@ -193,6 +202,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "perf.resourceMark",
   "perf.resourceClear",
   "perf.resourceBufferSize",
+  "perf.addListener",
+  "perf.onHandlerSet",
   "perf.entryResourceNum",
   "perf.entryResourceStr",
   // new PerformanceMark and the PerformanceObserver family: their
@@ -253,6 +264,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // buffer.resolveObjectURL rebuilds a Blob handle from a registration.
   "buffer.resolveObjectURL",
   "dc.chanBindStore",
+  "dc.chanBindStoreDyn",
   "dc.chanRunStores",
   "dc.chanUnbindStore",
   "util.callbackify",
@@ -283,6 +295,7 @@ const ASYNC_CONTEXT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "ar.bindStatic",
   "ar.runInScope",
   "dc.chanBindStore",
+  "dc.chanBindStoreDyn",
   "dc.chanRunStores",
   // getTestContext() reads the test runner's entry in the same snapshot.
   "test.context",
@@ -446,6 +459,8 @@ const STREAM_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "fileHandle.createReadStreamSignal",
   "fileHandle.createWriteStream",
   "fileHandle.createWriteStreamSignal",
+  "fs.streamIs",
+  "fs.streamIsDyn",
   "fs.createReadStream",
   "fs.createReadStreamSignal",
   "fs.createWriteStream",
@@ -733,6 +748,8 @@ const SYMBOL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
 const QS_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "qs.parse",
   "qs.parseCustom",
+  "qs.parseDyn",
+  "qs.parseDynCustom",
   "qs.stringify",
   "qs.stringifyCustom",
   "qs.separator",
@@ -817,6 +834,8 @@ interface TypeTables {
   textDecoderCarriers?: TypeCarriers;
   /** mentionsU8Bytes's carriers. */
   u8BytesCarriers?: TypeCarriers;
+  /** mentionsRegex's carriers. */
+  regexCarriers?: TypeCarriers;
 }
 
 /** Whether `t`, the record of a `Promise.withResolvers()`, holds a promise
@@ -1355,6 +1374,83 @@ function mentionsU8Bytes(t: IrType, tables: TypeTables): boolean {
   return carriesLeaf(t, tables.u8BytesCarriers, u8BytesLeaf, tables);
 }
 
+/** Whether the expression is the WebAssembly namespace object: the global
+ * itself, a local that holds it, or a member read of the global object. */
+function isWasmNamespace(expr: IrExpr, locals: ReadonlySet<string>): boolean {
+  if (expr.kind === "libCall") return expr.fn === "wasm.namespace" || expr.fn === "wasm.globalView";
+  if (expr.kind === "varRef") return locals.has(expr.localId);
+  return (
+    expr.kind === "dynKeyGet" && expr.key.kind === "strLit" && expr.key.value === "WebAssembly"
+  );
+}
+
+/** Collects every local initialized with a string literal or with the
+ * WebAssembly namespace (including a dynamic member read of a cast global
+ * object) using the typed IR statement traversal. A local records every
+ * literal it is ever assigned: the scan is module-wide, so a later write of
+ * another string must not take away a member read an earlier value made. */
+function collectWasmJspiLocals(mod: IrModule): {
+  literals: Map<string, Set<string>>;
+  namespaces: Set<string>;
+  runtimeKeys: Set<string>;
+} {
+  const literals = new Map<string, Set<string>>();
+  const namespaces = new Set<string>();
+  /* Locals that are ever assigned something the scan cannot name (a call's
+   * result, a parameter, a member read): a later read of one is a key
+   * computed at run time, whatever literals the local also held. */
+  const runtimeKeys = new Set<string>();
+  const rememberLiteral = (localId: string, value: string): void => {
+    const values = literals.get(localId);
+    if (values === undefined) literals.set(localId, new Set([value]));
+    else values.add(value);
+  };
+  const remember = (localId: string, value: IrExpr): void => {
+    if (value.kind === "strLit") rememberLiteral(localId, value.value);
+    else if (isWasmNamespace(value, namespaces)) namespaces.add(localId);
+    else runtimeKeys.add(localId);
+  };
+  const visitor = {
+    expr: () => true,
+    stmt: (node: IrStmt): boolean => {
+      if (node.kind === "varDecl" && node.init !== null) remember(node.localId, node.init);
+      else if (node.kind === "assign") remember(node.localId, node.value);
+      return true;
+    },
+  };
+  for (const fn of mod.functions) everyStmtList(fn.body, visitor);
+  return { literals, namespaces, runtimeKeys };
+}
+
+function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
+  const { literals, namespaces, runtimeKeys } = collectWasmJspiLocals(mod);
+  let found = false;
+  return {
+    expr: (node) => {
+      if (found || node.kind !== "dynKeyGet") return;
+      const key = node.key;
+      if (key.kind === "varRef") {
+        const values = literals.get(key.localId);
+        if (values !== undefined) {
+          for (const value of values) {
+            if (WASM_JSPI_MEMBER_NAMES.has(value)) found = true;
+          }
+          /* A local that also takes a value the scan cannot name may hold a
+           * member name at run time, so its reads are computed keys. */
+          if (!runtimeKeys.has(key.localId)) return;
+        }
+      } else if (key.kind === "strLit") {
+        return;
+      }
+      /* A key the program computes at run time may name one of the members:
+       * a computed read of the namespace object needs the whole namespace,
+       * whether the source reads the global or a local that holds it. */
+      if (isWasmNamespace(node.value, namespaces)) found = true;
+    },
+    result: () => found,
+  };
+}
+
 /** A checked-dynamic read with a key computed at run time, or one naming a
  * Buffer.prototype method, in a module that makes Buffer values and boxes a
  * value that can hold one: `buf[name]` and `buf.indexOf` read as values
@@ -1385,6 +1481,78 @@ function computedBufferMemberScan(mod: IrModule): RuleScan {
         boxed = true;
     },
     result: () => computed && buffer && boxed,
+  };
+}
+
+/** A native RegExp value in the checked-dynamic tier, and a checked-dynamic
+ * member read there whose key can name one of its methods. The value reaches
+ * the tier boxed (`/^word$/` passed to an untyped parameter, or held in an
+ * untyped table) or is born there by calling the RegExp constructor value
+ * (`const R = RegExp; R("^word$")`, `new C(...)` on a stored constructor),
+ * or is stored there by an assert failure's AssertionError (`expected`:
+ * match, doesNotMatch, and throws or rejects with a regex). The read reaches scr_regex.c's handle, which answers the interned
+ * RegExp.prototype value only when scr_dyn_builtin_methods.c is linked
+ * (builtinMethodValue). The key is the read's own when the source spells
+ * it, or Reflect.get's; a key computed at run time may name any method, so
+ * it counts. A typed RegExp method call never goes through that read, and a
+ * program that keeps its regexes out of the dynamic tier never answers one
+ * there, so neither selects the unit. */
+const REGEXP_METHOD_VALUE_NAMES: ReadonlySet<string> = new Set(["exec", "test", "toString"]);
+
+/** The assert calls that store their regex argument in the AssertionError's
+ * `expected` inside the runtime (scr_regex.c): match, and doesNotMatch
+ * through the same call's negated flag, and throws or rejects with a regex
+ * (throwsRegex, which carries the rejection flag). */
+const ASSERT_REGEXP_EXPECTED_FNS: ReadonlySet<IrLibFn> = new Set([
+  "assert.match",
+  "assert.throwsRegex",
+]);
+
+/** Whether converting a value of type `t` to dyn can box a native RegExp: a
+ * RegExp, or a function, collection, promise, record, union or class instance
+ * that carries one (`carriesLeaf`). */
+const regexLeaf: CarrierLeaf = (t) => t.kind === "regex";
+function mentionsRegex(t: IrType, tables: TypeTables): boolean {
+  tables.regexCarriers ??= leafCarriers(tables, regexLeaf);
+  return carriesLeaf(t, tables.regexCarriers, regexLeaf, tables);
+}
+
+function regexpMethodValueScan(mod: IrModule): RuleScan {
+  let tables: TypeTables | undefined;
+  const typeTables = (): TypeTables =>
+    (tables ??= {
+      records: new Map((mod.records ?? []).map((r) => [r.id, r])),
+      unions: new Map((mod.unions ?? []).map((u) => [u.id, u])),
+      classes: new Map((mod.classes ?? []).map((c) => [c.name, c])),
+    });
+  let boxed = false;
+  let read = false;
+  return {
+    expr: (node) => {
+      // A regex can reach the dynamic tier three ways: a native value boxed
+      // into it (`dynFrom`), one the tier builds itself by calling the RegExp
+      // constructor value, which the module reads as a global constructor,
+      // or one an assert failure stores in the AssertionError's `expected`
+      // inside the runtime. A value built or stored that way lives in the
+      // tier from the start, so no `dynFrom` of a regex type ever appears for
+      // it.
+      if (!boxed) {
+        if (node.kind === "dynFrom" && mentionsRegex(node.value.type, typeTables())) boxed = true;
+        else if (node.kind === "libCall" && readsGlobalConstructor(node, "RegExp")) boxed = true;
+        else if (node.kind === "libCall" && ASSERT_REGEXP_EXPECTED_FNS.has(node.fn)) boxed = true;
+      }
+      if (read) return;
+      const key =
+        node.kind === "dynKeyGet"
+          ? node.key
+          : node.kind === "libCall" && node.fn === "dyn.reflectGet"
+            ? node.args[1]
+            : undefined;
+      if (key === undefined) return;
+      const name = spelledReadKey(key);
+      read = name === undefined || REGEXP_METHOD_VALUE_NAMES.has(name);
+    },
+    result: () => boxed && read,
   };
 }
 
@@ -1631,6 +1799,15 @@ const PROTO_KEY_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.bagGet",
   "dyn.bagSet",
   "dyn.keySet",
+]);
+
+/** The WebAssembly namespace's stack-switching members, which the default
+ * scr_wasm.c build does not carry. A read of one of these names on a dynamic
+ * value reaches the same namespace object the WebAssembly global does. */
+const WASM_JSPI_MEMBER_NAMES: ReadonlySet<string> = new Set([
+  "promising",
+  "Suspending",
+  "SuspendError",
 ]);
 
 /** The JavaScript object model build's program facts (t262-da §J): every
@@ -1960,10 +2137,9 @@ const RUNTIME_FEATURE_RULES = {
       "child.signalCode",
     ],
   }),
-  /** process.features read as a value (an alias, `in`, Object.keys): the
-   * stable flags object of scr_process_features.c, a unit of its own so
-   * every other program keeps scr_lib.c's object. A member read
-   * (`process.features.tls`) is a constant and links nothing. */
+  /** process.features (a flag read, an alias, `in`, Object.keys): the stable
+   * flags object of scr_process_features.c, a unit of its own so every other
+   * program keeps scr_lib.c's object. */
   processFeatures: rule({ fns: ["process.features"] }),
   /** spawnSync's and the exec/execFile callback form's `cwd`/`input`/
    * `shell` entries (SCR_CHILD_CP_OPTIONS): a build of scr_child.c of its
@@ -1973,6 +2149,7 @@ const RUNTIME_FEATURE_RULES = {
     fns: [
       "cp.spawnSyncExt",
       "cp.spawnSyncExtEnv",
+      "cp.spawnSyncDynamic",
       "cp.execFileCwd",
       "cp.execFileOpts",
       "cp.spawnArmed",
@@ -2130,6 +2307,8 @@ const RUNTIME_FEATURE_RULES = {
       "crypto.ecdhSetPublicKey",
       // crypto.fips reports DEP0093 once per process on its first read.
       "crypto.fipsGet",
+      "webcrypto.keyObjectFrom",
+      "webcrypto.keyObjectToCryptoKey",
       "crypto.generateKeyPairCb",
       "crypto.generateKeyPairSync",
       "crypto.signOneshotCb",
@@ -2194,8 +2373,10 @@ const RUNTIME_FEATURE_RULES = {
    * dyn-invoke unit's array dispatch. */
   arrayLikeDispatch: rule({ fns: ["dyn.arrayLikeProtoCall"] }),
   /** A builtin prototype method as a function value (String's trim family,
-   * RegExp's exec/test/toString; scr_dyn_builtin_methods.c). */
-  builtinMethodValue: rule({ fns: ["dyn.builtinMethodValue"] }),
+   * RegExp's exec/test/toString; scr_dyn_builtin_methods.c). A native RegExp
+   * whose methods are read through the checked-dynamic tier needs the unit
+   * too, so the handle read answers the interned value (regexpMethodValueScan). */
+  builtinMethodValue: rule({ fns: ["dyn.builtinMethodValue"], scan: regexpMethodValueScan }),
   dynInvoke: rule({
     initial: (mod) => mod.workers === true,
     scan: computedBufferMemberScan,
@@ -2290,6 +2471,9 @@ const RUNTIME_FEATURE_RULES = {
   typeOrigins: rule({ initial: (mod) => (mod.declOrigins?.length ?? 0) > 0 }),
   /** for await over checked-dynamic values (scr_dyn_for_await.c). */
   dynForAwait: rule({ fns: ["dyn.asyncIteratorOpen", "dyn.asyncIteratorWasSync"] }),
+  /** for-of over a checked-dynamic array stepped by index
+   * (scr_dyn_array_iter.c). */
+  dynArrayIter: rule({ fns: ["dyn.arrayIterFast", "dyn.arrayIterAt", "dyn.arrayIterDone"] }),
   /** A keyed collection's prototype as a value, Map.prototype's members,
    * the constructors' adder lookup and the ES2025 Set compositions over a
    * set-like (scr_dyn_collections.c). The unit calls into the dyn-invoke
@@ -2343,6 +2527,21 @@ const RUNTIME_FEATURE_RULES = {
    * A program without the read records none: its generators take no
    * dynamic value. */
   genReceiver: rule({ fns: ["dyn.generatorThis"] }),
+  /** Native 64-bit integers and their int.* conversions (scr_ints.c): a
+   * module that uses the `i64`/`u64` kinds or an int.* libCall. TypeScript
+   * never emits either, so no TypeScript program turns this on and no
+   * default runtime object changes. */
+  ints: rule({ prefixes: ["int."], types: ["i64", "u64"] }),
+  /** Captured stack frames for producer entry wrappers (scr_traceback.c):
+   * the traceback.capture call. Absent for every TypeScript program, whose
+   * stacks arrive through Error.stack and util.getCallSites. */
+  tracebacks: rule({ prefixes: ["traceback."] }),
+  /** Decimal digit forms for Go/Python float formatting
+   * (scr_float_digits.c): the four num.* digit calls. Absent for every
+   * TypeScript program, which formats through num.toFixed/toExponential. */
+  floatDigits: rule({
+    fns: ["num.f64ShortestDigits", "num.f32ShortestDigits", "num.f64FixedEven", "num.f64ExpEven"],
+  }),
   /** Buffer.prototype methods called on checked-dynamic values
    * (scr_bytes_dyn.c). */
   dynBuffer: rule({
@@ -2371,11 +2570,27 @@ const RUNTIME_FEATURE_RULES = {
   inspectFunctionValue: rule({ fns: ["insp.inspectFunction"] }),
   /** createRequire's require and require.resolve with specifiers computed
    * at run time (scr_require.c). */
-  computedRequire: rule({ fns: ["module.requireComputed", "module.resolveComputed"] }),
+  computedRequire: rule({
+    fns: [
+      "module.requireComputed",
+      "module.resolveComputed",
+      "module.findPackageJSON",
+      "module.findPackageJSONMissing",
+    ],
+  }),
   /** An untyped path of a synchronous fs function in a JavaScript source
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
-  fsPathValue: rule({ fns: ["dyn.validateFsPath", "dyn.validateFsPathValue"] }),
+  fsPathValue: rule({
+    fns: [
+      "dyn.validateFsPath",
+      "dyn.validateFsPathValue",
+      "fs.readFdDyn",
+      "fs.readFdBytesDyn",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
+    ],
+  }),
   /** Builtin functions read as values (scr_builtin_values.c). */
   builtinValues: rule({
     fns: [
@@ -2469,6 +2684,9 @@ const RUNTIME_FEATURE_RULES = {
       "util.debounce",
       "util.throttle",
       ...ABORT_SIGNAL_LIB_FNS,
+      "perf.resourceMark",
+      "perf.addListener",
+      "perf.onHandlerSet",
     ],
     prefixes: ["event."],
     libCall: (node) =>
@@ -2502,6 +2720,12 @@ const RUNTIME_FEATURE_RULES = {
    * vendored SQLite archive). A program that imports the module without
    * reaching a lowered member links neither. */
   sqlite: rule({ prefixes: ["sqlite."] }),
+  /** A program that calls process.dlopen loads a Node-API addon: links
+   * scr_napi.c, the runtime's napi_* C ABI and addon loader. The unit is
+   * the only code an addon resolves against, and the executable link
+   * exports its symbols for that reason alone. Every other program links
+   * neither the unit nor a single exported symbol. */
+  napi: rule({ fns: ["process.dlopen"] }),
   /** Web streams in checked-dynamic code (scr_webstreams.c). */
   webStreams: rule({ prefixes: ["webstream."] }),
   /** A program that builds a Blob or File can hand one to fetch: selects
@@ -2610,8 +2834,24 @@ const RUNTIME_FEATURE_RULES = {
    * program does not resolve to a typed tuple (scr_events_once_signal.c). */
   eventsOnceSignal: rule({ fns: ["events.onceSignal", "events.onceAny"] }),
   fetch: rule({ prefixes: ["fetch."] }),
-  /** The URLPattern global: scr_urlpattern.c. */
-  urlPattern: rule({ fns: ["urlpattern.new", "urlpattern.is"] }),
+  /** The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.c):
+   * every `new Proxy(...)` lowers to dyn.proxyNew, a read of the constructor
+   * as a value builds one through it, and a computed read of the global
+   * object (global.hostAbsent, dyn.globalHas) could reach the constructor by
+   * a name the compiler cannot see. A program that can reach a proxy keeps
+   * the unit, so `Proxy` is never undefined where Node has it, and every
+   * entry point the object model calls stays installed. */
+  proxy: rule({
+    fns: ["dyn.proxyNew", "global.hostAbsent", "dyn.globalHas"],
+    libCall: (node) => readsGlobalConstructor(node, "Proxy"),
+  }),
+  /** The URLPattern global: scr_urlpattern.c. A program that only reads the
+   * constructor as a value still builds patterns through it, so the read
+   * counts like a construction. */
+  urlPattern: rule({
+    fns: ["urlpattern.new", "urlpattern.is"],
+    libCall: (node) => readsGlobalConstructor(node, "URLPattern"),
+  }),
   /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
   webSocket: rule({ fns: ["websocket.new", "websocket.is"] }),
   fileHandle: rule({ types: ["fileHandle"] }),
@@ -2821,7 +3061,11 @@ const RUNTIME_FEATURE_RULES = {
     // A program that reads the interned RegExp constructor as a value may
     // build or call one: the checked-dynamic construction runs the regex
     // engine, so link it as a regex literal does.
-    libCall: (node) => readsGlobalConstructor(node, "RegExp"),
+    libCall: (node) =>
+      readsGlobalConstructor(node, "RegExp") ||
+      (node.fn === "fs.callbackValue" &&
+        node.args[0]?.kind === "strLit" &&
+        node.args[0].value === "glob"),
     prefixes: URL_PREFIXES,
     expr: (node, _tables) =>
       node.kind === "regexLit" ||
@@ -2922,7 +3166,9 @@ const RUNTIME_FEATURE_RULES = {
    * Symbol.toPrimitive and Symbol.toStringTag through its get trap, which
    * the unit makes (scr_sym_well_known_make_hook). */
   symbol: rule({
-    initial: (mod) => (mod.records ?? []).some(isDirentShape),
+    initial: (mod) =>
+      (mod.records ?? []).some(isDirentShape) ||
+      (mod.classes ?? []).some((c) => (c.symbolFields?.length ?? 0) > 0),
     fns: [...SYMBOL_LIB_FNS, "dir.readCb", "dyn.proxyNew", "readable.iterator"],
     // %Iterator.prototype% (scr_js_iterator.c) defines its Symbol.iterator,
     // Symbol.toStringTag and Symbol.dispose members with the well-known
@@ -3061,6 +3307,46 @@ const RUNTIME_FEATURE_RULES = {
   }),
   /** The WebAssembly API (scr_wasm.c). */
   wasm: rule({ prefixes: ["wasm."] }),
+  /** WebAssembly.compileStreaming and instantiateStreaming
+   * (scr_wasm_streaming.c), which also link the fetch unit whose Response
+   * they read: the matrix and the link plan gate the unit on both facts. */
+  wasmStreaming: rule({ fns: ["wasm.compileStreaming", "wasm.instantiateStreaming"] }),
+  /** WebAssembly's stack switching (scr_wasm.c's SCR_WASM_JSPI build):
+   * WebAssembly.Suspending and WebAssembly.promising, plus the SuspendError
+   * class (the lowering carries its index in `wasm.errorNew` and
+   * `wasm.is`). Every other WebAssembly program keeps the default build. */
+  wasmJspi: rule({
+    // wasm.setSuspendingReader is the startup registration of the reader for
+    // Suspending wrappers built from the constructor value; its symbol exists
+    // only in this build, so emitting it selects the build.
+    fns: [
+      "wasm.promising",
+      "wasm.suspendingNew",
+      "wasm.notConstructor",
+      "wasm.namespace",
+      "wasm.setSuspendingReader",
+    ],
+    libCall: (node) =>
+      ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
+        node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||
+      // WebAssembly.promising (3), Suspending (4), and SuspendError (5) read as
+      // values, and WebAssembly.Suspending called without new (wasm.newRefusal's
+      // kind 7): all name members the default build does not carry.
+      (node.fn === "wasm.function" && node.args[0]?.kind === "numLit" && node.args[0].value >= 3) ||
+      (node.fn === "wasm.newRefusal" &&
+        node.args[0]?.kind === "numLit" &&
+        node.args[0].value === 7),
+    // The same members read from a dynamic value by their literal name: a
+    // cast global object reaches the runtime's namespace object, whose
+    // default build does not carry them, and a call spells the name as the
+    // method.
+    expr: (node) =>
+      (node.kind === "dynKeyGet" &&
+        node.key.kind === "strLit" &&
+        WASM_JSPI_MEMBER_NAMES.has(node.key.value)) ||
+      (node.kind === "dynInvoke" && WASM_JSPI_MEMBER_NAMES.has(node.method)),
+    scan: wasmJspiComputedKeyScan,
+  }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value
    * dispatches through the KeyObject handle, whose conversion hook that
@@ -3170,6 +3456,7 @@ const RUNTIME_FEATURE_RULES = {
       "fs.writeFileDataOptionsDynModeSync",
       "fs.appendFileDataOptionsDynModeSync",
       "fs.writeFileSyncFdData",
+      "fs.writeFdDyn",
     ],
   }),
   /** string_decoder's checked-dynamic chunk forms (a stream "data" payload):
@@ -3220,6 +3507,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
   return {
     assert: false,
     asyncContext: false,
+    proxy: false,
     urlPattern: false,
     webSocket: false,
     asyncHooks: false,
@@ -3285,6 +3573,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     legacyTextDecoder: false,
     mime: false,
     sqlite: false,
+    napi: false,
     webBodies: false,
     webStreams: false,
     abortSignal: false,
@@ -3337,6 +3626,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     declAdopt: false,
     typeOrigins: false,
     dynForAwait: false,
+    dynArrayIter: false,
     dynCollections: false,
     dynIntegrityQueries: false,
     reflectProtoTarget: false,
@@ -3347,6 +3637,9 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,
+    ints: false,
+    tracebacks: false,
+    floatDigits: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
     fsPathValue: false,
@@ -3362,6 +3655,8 @@ function noRuntimeFeatures(): RuntimeFeatures {
     bigintBytes: false,
     sparseArrays: false,
     wasm: false,
+    wasmStreaming: false,
+    wasmJspi: false,
     webcrypto: false,
     zlib: false,
     brotli: false,
@@ -3455,6 +3750,10 @@ function scanRuntimeFeatures(
     for (const t of nodes.types) type(t);
   } else if (keepGoing()) everyModuleNode(mod, { expr, stmt: keepGoing, type });
   for (const { name, scan } of scans) if (scan.result()) features[name] = true;
+  // The interned method values are dispatched through scr_dyn_invoke.c (the
+  // unit's pack predicate requires both features), so a program that asks for
+  // a method value asks for the invoke unit with it.
+  if (features.builtinMethodValue) features.dynInvoke = true;
   // Inline-cache sites of dynamic-tier functions use the tier's caches
   // (scr_js_object.c).
   if (!features.dynTier && mod.functions.some((fn) => fn.tier === "dynamic")) {

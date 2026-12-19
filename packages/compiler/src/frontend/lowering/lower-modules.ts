@@ -2,6 +2,7 @@ import { isIslandPromisifyCall, noteIslandSubclass } from "./lower-node-island.j
 import { declInitializerIsReceiverFree, recordBindingIsRewritten } from "./receiver-reads.js";
 import { isIslandSubclassDecl } from "../../node-islands/boundary.js";
 import { globalValuesInstall, installsGlobalValues } from "./global-values.js";
+import { programCreatesWrappers, wrapperConstructorInstalls } from "./primitive-wrappers.js";
 import type { TypeFailureSlot } from "../../diagnostics/diagnostic.js";
 import { THREADS_MODULE } from "../threads-import.js";
 import { collectIslandImport, collectIslandRequires } from "./lower-node-island.js";
@@ -211,6 +212,7 @@ import { workerTargetPaths } from "../worker-target.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
 import { handleEventReaderPrelude } from "./lower-event-target.js";
 import { dateClassOperationPrelude } from "./builtins/date-classes.js";
+import { wasmSuspendingReaderPrelude } from "./builtins/webassembly.js";
 import {
   cjsAccessorSnapshotStores,
   jsHoldsDynObject,
@@ -1178,6 +1180,17 @@ function jsonBindingName(name: ts.Identifier | ts.StringLiteral): string {
 }
 
 export function collectJsonImports(lowerer: Lowerer, parts: FileParts[]): void {
+  // Each import or export statement's specifier is asked for its symbol
+  // below; one batch answers them before the walk.
+  const specifiers: ts.Node[] = [];
+  for (const fp of parts) {
+    for (const stmt of fp.sf.statements.nodes) {
+      if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue;
+      const specifier = stmt.moduleSpecifier;
+      if (specifier !== undefined && ts.isStringLiteral(specifier)) specifiers.push(specifier);
+    }
+  }
+  lowerer.checker.prefetchSymbolsAtExact(specifiers);
   for (const fp of parts) {
     for (const stmt of fp.sf.statements.nodes) {
       let defaultName: ts.Identifier | undefined;
@@ -1384,6 +1397,9 @@ export function moduleArtifacts(
           break;
         case "yieldExpr":
           if (node.captureCompletion !== undefined) visitType(node.captureCompletion.returnType);
+          break;
+        case "genResume":
+          if (node.rawResult !== undefined) visitType(node.rawResult.record);
           break;
         case "instanceOfValue":
           for (const type of [node.value.type, node.classValue.type]) {
@@ -5049,6 +5065,13 @@ export function lowerFileInit(
     // stores the global object as a value, installs the program's lookup
     // before its body runs.
     if (installsGlobalValues(lowerer, sf)) header.push(...globalValuesInstall(lowerer, loc0, sf));
+    if (
+      (sf === lowerer.entry ||
+        lowerer.workerTargets.includes(sf) ||
+        lowerer.forkTargets.includes(sf)) &&
+      (lowerer.createsWrappers ??= programCreatesWrappers(lowerer))
+    )
+      header.push(...wrapperConstructorInstalls(lowerer, loc0));
     // Top-level `this` of a CommonJS module: its object exists before the
     // module's first statement (lowerCjsTopLevelThis).
     const exportsThis = lowerer.cjsExportsThis.get(sf);
@@ -5772,6 +5795,7 @@ export function buildMain(lowerer: Lowerer): IrFunction {
     ...cjsModuleRegistryPrelude(lowerer, loc),
     ...handleEventReaderPrelude(lowerer, loc),
     ...dateClassOperationPrelude(lowerer, loc),
+    ...wasmSuspendingReaderPrelude(lowerer, loc),
   ];
   const roots = [lowerer.entry, ...lowerer.forkTargets, ...lowerer.workerTargets];
   const isAsync = roots.some((root) => lowerer.asyncInitFiles.has(root));

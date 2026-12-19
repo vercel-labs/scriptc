@@ -4,9 +4,18 @@ import { everyStmtList } from "../../ir/traverse.js";
 import type { IrNodeIndex } from "../../ir/node-index.js";
 import { isLazyGroupRun } from "../lazy-initializers.js";
 
-/** The per-function node budget emitFunction has always used for a lifted
- * closure body. */
-export const ALWAYS_INLINE_NODE_BUDGET = 120;
+/** The per-function node budget for the inline hint on a lifted closure
+ * body. */
+export const INLINE_HINT_NODE_BUDGET = 120;
+
+/** How many nodes of closure copies any one caller may be offered. A small
+ * closure's budget is per body, so a large function can still gather dozens
+ * of them (setThumb calls `min()` 15 times, `max()` 9): the inliner weighs
+ * every hinted site, and the address-taken original has to stay, so the
+ * copies a caller takes grow it by their sum. A caller past this budget
+ * keeps no hints; its calls stay direct calls the cost model decides on,
+ * and small functions keep the hint. */
+export const INLINE_HINT_PER_CALLER_BUDGET = INLINE_HINT_NODE_BUDGET;
 
 /** No transitive inlined size ever needs to exceed this: every value at or
  * above it is rejected by the budget, and the cap keeps the multiplications
@@ -42,7 +51,7 @@ function versionedNames(mod: IrModule): Set<string> {
   return names;
 }
 
-/** Whether a lifted closure body may receive the alwaysinline hint at all,
+/** Whether a lifted closure body may receive the inline hint at all,
  * ignoring size: the same shape and name tests emitFunction applies before
  * the size budget. */
 function eligible(fn: IrFunction, versioned: ReadonlySet<string>): boolean {
@@ -66,13 +75,14 @@ function callTarget(
   return undefined;
 }
 
-/** The alwaysinline hint a lifted closure body may carry: its own node count
+/** The inline hint a lifted closure body may carry: its own node count
  * stays small AND its TRANSITIVE inlined expansion stays within the same
  * budget.
  *
- * A closure that calls another alwaysinline closure twice is copied twice
- * into its caller; a chain of such closures turns linear source into 2^depth
- * emitted code. The per-function cap cannot see that: every layer is small.
+ * A closure that calls another hinted closure twice is copied twice into its
+ * caller once the inliner takes both; a chain of such closures can turn
+ * linear source into 2^depth emitted code. The per-function cap cannot see
+ * that: every layer is small.
  * This pass budgets the size LLVM will actually inline — the body's own
  * nodes plus, at every devirtualized call site, the transitive inlined size
  * of the callee — so a chain stops receiving the hint once the expansion
@@ -83,14 +93,14 @@ function callTarget(
  * its direct entry (constant-callbacks.ts): a global or local binding that
  * every write leaves holding one closure is devirtualized in the emitted IR,
  * and only such a site inherits the callee's expansion. */
-export function findAlwaysInlineClosures(
+export function findInlineHintClosures(
   mod: IrModule,
   nodes: IrNodeIndex,
   callbacks: ReadonlyMap<string, ReadonlyMap<string, string>>,
 ): ReadonlySet<string> {
   const byName = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const versioned = versionedNames(mod);
-  // Per function, each devirtualized call site naming an alwaysinline-eligible
+  // Per function, each devirtualized call site naming an inline-hint-eligible
   // closure, and how many times it names it. Everything else cannot be
   // copied into the caller by the hint.
   const calls = new Map<string, Map<string, number>>();
@@ -154,15 +164,33 @@ export function findAlwaysInlineClosures(
   const marked = new Set<string>();
   for (const fn of mod.functions) {
     if (!eligible(fn, versioned)) continue;
-    if (sizeOf(fn.name) <= ALWAYS_INLINE_NODE_BUDGET) marked.add(fn.name);
+    if (sizeOf(fn.name) <= INLINE_HINT_NODE_BUDGET) marked.add(fn.name);
   }
+  // What every caller may copy into itself: each direct call site can copy
+  // its callee's transitive expansion. A caller at or under the budget keeps
+  // all its hints; one past it keeps none, because the hint is per
+  // definition and the copies it invites cannot be limited per call site.
+  const demoted = new Set<string>();
+  for (const fn of mod.functions) {
+    const callees = calls.get(fn.name);
+    if (callees === undefined) continue;
+    let copied = 0;
+    for (const [callee, count] of callees) {
+      if (!marked.has(callee)) continue;
+      const inner = sizeOf(callee);
+      if (Number.isFinite(inner)) copied += inner * count;
+    }
+    if (copied <= INLINE_HINT_PER_CALLER_BUDGET) continue;
+    for (const callee of callees.keys()) if (marked.has(callee)) demoted.add(callee);
+  }
+  for (const name of demoted) marked.delete(name);
   return marked;
 }
 
-/* A bounded transitive cost for always-inlined call chains.
+/* A bounded transitive cost for inlined call chains.
  *
- * An `alwaysinline` call copies its callee's body into the caller, and
- * every `alwaysinline` call inside that body is copied with it. A compact
+ * An inlined call copies its callee's body into the caller, and
+ * every inlined call inside that body is copied with it. A compact
  * chain of small functions can therefore expand at each call site to the
  * size of the whole chain, and a chain that calls its predecessor more than
  * once multiplies at every layer. The inlining heuristics

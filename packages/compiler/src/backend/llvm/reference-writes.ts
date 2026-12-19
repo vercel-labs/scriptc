@@ -82,7 +82,6 @@ const INERT_LIB_PREFIXES = [
   "buffer.",
   "arrayBuffer.",
   "sharedArrayBuffer.",
-  "atomics.",
   "perf.",
   "date.",
   "text.",
@@ -92,6 +91,18 @@ const INERT_LIB_PREFIXES = [
   "spawnRes.",
 ];
 const INERT_LIB_CALLS = new Set<IrLibFn>([
+  // Atomic integer operations and the blocking wait/notify pair run no user
+  // code. Atomics.waitAsync does: creating its result promise runs the
+  // async_hooks PROMISE init callbacks, which can free or mutate a value a
+  // borrowing caller still holds. It is deliberately absent here, so an
+  // enclosing call keeps an owned snapshot of its earlier arguments.
+  "atomics.op",
+  "atomics.opDyn",
+  "atomics.wait",
+  "atomics.waitDyn",
+  "atomics.notify",
+  "atomics.notifyDyn",
+  "atomics.waitAsyncPromise",
   "dyn.compare",
   // Reads the ambient receiver (a fresh reference to the bound value).
   "dyn.this",

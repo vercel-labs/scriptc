@@ -440,8 +440,10 @@ static void sdfw_destroy_aborted(ScrStream *d, ScrDyn *signal) {
   if (scr_exc_pending()) scr_exc_clear();
 }
 
-/* The fallback when the events unit is not linked: the signal's own
- * addEventListener destroys the duplex when it fires. */
+/* The 'abort' listener of a signal that is not the runtime's own: it
+ * destroys the Duplex with Node's AbortError. caps[0] boxes the Duplex (it is
+ * filled before the listener is registered, so a signal that calls it from
+ * inside addEventListener destroys the stream), caps[1] the signal. */
 static ScrDyn *sdfw_on_abort(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
   (void)args;
   (void)argc;
@@ -453,38 +455,183 @@ static ScrDyn *sdfw_on_abort(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
   return scr_dyn_undefined();
 }
 
-/* The option's signal: the runtime's addAbortSignal when the events unit is
- * linked, the signal's own listener otherwise. */
-static void sdfw_attach_signal(ScrStream *d, ScrDyn *signal) {
-  if (scr_events_add_abort_listener != NULL) {
+/* How the option's signal is attached once the Duplex exists. */
+typedef enum {
+  SDFW_SIGNAL_NONE,      /* no signal, or a falsy one */
+  SDFW_SIGNAL_NATIVE,    /* a runtime AbortSignal: the runtime's addAbortSignal */
+  SDFW_SIGNAL_ABORT_NOW, /* signal.aborted was truthy: destroy at once */
+  SDFW_SIGNAL_QUEUED,    /* the second read saw it aborted: onAbort in a microtask */
+  SDFW_SIGNAL_LISTENING, /* the 'abort' listener is registered on the signal */
+} SdfwSignalMode;
+
+typedef struct {
+  SdfwSignalMode mode;
+} SdfwSignalPlan;
+
+/* Node's Duplex constructor: `if (options.signal) addAbortSignal(signal,
+ * this)`. A falsy signal (false, 0, "", null) is ignored. */
+static bool sdfw_signal_given(ScrDyn *signal) {
+  return signal != NULL && scr_dyn_truthy(signal);
+}
+
+static bool sdfw_signal_native(ScrDyn *signal) {
+  return scr_events_add_abort_listener != NULL && signal->kind == SCR_DYN_HANDLE &&
+         signal->v.handle.tag == SCR_DYNH_ABORT_SIGNAL;
+}
+
+/* validateAbortSignal: an object that has an `aborted` member, tested with
+ * `in` so a getter does not run. false with ERR_INVALID_ARG_TYPE (or a trap's
+ * exception) pending otherwise. */
+static bool sdfw_signal_validate(ScrDyn *signal) {
+  if (signal->kind == SCR_DYN_HANDLE && signal->v.handle.tag == SCR_DYNH_ABORT_SIGNAL) return true;
+  bool ok = false;
+  if (scr_dyn_is_object(signal)) {
+    ScrStr *key = scr_str_new("aborted", 7);
+    ok = scr_dyn_in(signal, key);
+    scr_str_release(key);
+    if (scr_exc_pending()) return false;
+  }
+  if (!ok) scr_dyn_arg_type_fail("signal", "an instance of AbortSignal", signal);
+  return ok;
+}
+
+/* The reads addAbortSignalNoValidate makes on a signal that is not the
+ * runtime's own run before the Duplex is built, because one that throws must
+ * leave both web streams locked and no Duplex, as Node's throwing
+ * constructor does: `signal.aborted` (destroy now when truthy), then
+ * addAbortListener's own `signal.aborted` (onAbort in a microtask when
+ * truthy). Each read may run user code; one that throws leaves its exception
+ * pending and answers false, and the caller drops its references without
+ * unlocking the streams. Registration waits for the Duplex
+ * (sdfw_signal_finish), so a signal that calls the listener from inside its
+ * own addEventListener still destroys the stream, as Node's listener does on
+ * the Duplex it was registered on. */
+static bool sdfw_signal_prepare(ScrDyn *signal, SdfwSignalPlan *plan) {
+  plan->mode = SDFW_SIGNAL_NONE;
+  if (!sdfw_signal_given(signal)) return true;
+  if (sdfw_signal_native(signal)) {
+    plan->mode = SDFW_SIGNAL_NATIVE;
+    return true;
+  }
+  ScrDyn *aborted = scr_dyn_obj_read(signal, "aborted", 7);
+  if (scr_exc_pending()) {
+    scr_dyn_release(aborted);
+    return false;
+  }
+  bool is_aborted = scr_dyn_truthy(aborted);
+  scr_dyn_release(aborted);
+  if (is_aborted) {
+    plan->mode = SDFW_SIGNAL_ABORT_NOW;
+    return true;
+  }
+  ScrDyn *again = scr_dyn_obj_read(signal, "aborted", 7);
+  if (scr_exc_pending()) {
+    scr_dyn_release(again);
+    return false;
+  }
+  bool now_aborted = scr_dyn_truthy(again);
+  scr_dyn_release(again);
+  plan->mode = now_aborted ? SDFW_SIGNAL_QUEUED : SDFW_SIGNAL_LISTENING;
+  return true;
+}
+
+/* eos(duplex, disposable[SymbolDispose]): the 'abort' listener comes off the
+ * signal when the Duplex finishes, so a completed pair is not retained by
+ * its signal, and the eos callback is the internal 'error' handler an abort
+ * after registration lands in. Node's eos consumes that AbortError, so an
+ * abort nobody listens for is not an uncaught "Unhandled 'error' event".
+ * caps[0] the signal, caps[1] the listener; both stay empty for the queued
+ * abort, which registered nothing. */
+static void sdfw_abort_dispose_inv(ScrClosure *cb, ScrStream *s, ScrError *err) {
+  (void)s;
+  (void)err;
+  ScrDyn *signal = scr_box_get_ref(cb->caps[0]);   /* +1 */
+  ScrDyn *listener = scr_box_get_ref(cb->caps[1]); /* +1 */
+  if (signal && listener) {
+    ScrStr *abort_name = scr_str_new("abort", 5);
+    ScrDyn *name = scr_dyn_new_str(abort_name);
+    ScrDyn *args[2] = {name, listener};
+    ScrDyn *result =
+        scr_dyn_invoke(signal, "removeEventListener", args, 2, "signal.removeEventListener");
+    if (result) scr_dyn_release(result);
+    scr_dyn_release(name);
+    scr_str_release(abort_name);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+  if (listener) scr_dyn_release(listener);
+  if (signal) scr_dyn_release(signal);
+}
+
+/* Completes the plan on the new Duplex. Answers false with an exception
+ * pending when the signal's own addEventListener throws: the Duplex then
+ * never reaches the caller, as Node leaves none when addAbortListener throws
+ * out of the constructor, and both web streams keep the locks this call
+ * took. */
+static bool sdfw_signal_finish(ScrStream *d, ScrDyn *signal, SdfwSignalPlan *plan) {
+  switch (plan->mode) {
+  case SDFW_SIGNAL_NONE:
+    break;
+  case SDFW_SIGNAL_NATIVE: {
+    /* A runtime AbortSignal runs no user code here: its `aborted` is its
+     * own state, and the listener goes on its own event target. */
     ScrStream *attached =
         scr_stream_add_abort_signal(d, signal, true, scr_events_add_abort_listener);
     if (attached) scr_stream_release(attached);
     else if (scr_exc_pending()) scr_exc_clear();
-    return;
+    break;
   }
-  ScrDyn *aborted = scr_dyn_obj_read(signal, "aborted", 7);
-  bool is_aborted = scr_dyn_truthy(aborted);
-  if (aborted) scr_dyn_release(aborted);
-  if (is_aborted) {
+  case SDFW_SIGNAL_ABORT_NOW:
+    /* An already-aborted signal destroys the Duplex and registers nothing,
+     * so addAbortSignalNoValidate never reaches its eos either. */
     sdfw_destroy_aborted(d, signal);
-    return;
+    break;
+  case SDFW_SIGNAL_QUEUED:
+  case SDFW_SIGNAL_LISTENING: {
+    ScrClosure *clo = scr_closure_new((void *)&sdfw_on_abort, 2);
+    clo->caps[0] = scr_box_new_obj(&scr_stream_retain_v, &scr_stream_release_v, NULL);
+    scr_box_set_ref(clo->caps[0], scr_stream_retain(d));
+    clo->caps[1] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
+    scr_box_set_ref(clo->caps[1], scr_dyn_retain(signal));
+    ScrDyn *listener = scr_dyn_new_func(clo, &sdfw_on_abort, 1, "(event)", "onAbort");
+    bool listening = plan->mode == SDFW_SIGNAL_LISTENING;
+    if (listening) {
+      /* addAbortListener registers with `{ once: true }`, so a signal that
+       * honours the option drops its own listener at the first dispatch. */
+      ScrDyn *once_options = scr_dyn_new_obj_null_proto();
+      ScrDyn *once = scr_dyn_new_bool(true);
+      scr_dyn_obj_set(once_options, "once", 4, once);
+      scr_dyn_release(once);
+      ScrStr *abort_name = scr_str_new("abort", 5);
+      ScrDyn *name = scr_dyn_new_str(abort_name);
+      ScrDyn *args[3] = {name, listener, once_options};
+      ScrDyn *result =
+          scr_dyn_invoke(signal, "addEventListener", args, 3, "signal.addEventListener");
+      scr_dyn_release(name);
+      scr_str_release(abort_name);
+      scr_dyn_release(once_options);
+      if (result) scr_dyn_release(result);
+      if (scr_exc_pending()) {
+        /* A signal that stored the listener and then threw keeps its Duplex
+         * reachable, as Node's does; this call's reference to it is dropped. */
+        scr_dyn_release(listener);
+        return false;
+      }
+    }
+    ScrClosure *w = scr_closure_new((void *)&sdfw_abort_dispose_inv, 2);
+    w->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
+    w->caps[1] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
+    if (listening) {
+      scr_box_set_ref(w->caps[0], scr_dyn_retain(signal));
+      scr_box_set_ref(w->caps[1], scr_dyn_retain(listener));
+    }
+    scr_closure_release(
+        scr_stream_finished_opts(d, w, &sdfw_abort_dispose_inv, -1, -1, true, NULL, NULL));
+    if (!listening) scr_queue_microtask_dyn(listener);
+    scr_dyn_release(listener);
+    break;
   }
-  ScrClosure *clo = scr_closure_new((void *)&sdfw_on_abort, 2);
-  clo->caps[0] = scr_box_new_obj(&scr_stream_retain_v, &scr_stream_release_v, NULL);
-  scr_box_set_ref(clo->caps[0], scr_stream_retain(d));
-  clo->caps[1] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
-  scr_box_set_ref(clo->caps[1], scr_dyn_retain(signal));
-  ScrDyn *listener = scr_dyn_new_func(clo, &sdfw_on_abort, 1, "(event)", "onAbort");
-  ScrStr *abort_name = scr_str_new("abort", 5);
-  ScrDyn *name = scr_dyn_new_str(abort_name);
-  ScrDyn *args[2] = {name, listener};
-  ScrDyn *result = scr_dyn_invoke(signal, "addEventListener", args, 2, "addEventListener");
-  if (result) scr_dyn_release(result);
-  scr_dyn_release(name);
-  scr_str_release(abort_name);
-  scr_dyn_release(listener);
-  if (scr_exc_pending()) scr_exc_clear();
+  }
+  return true;
 }
 
 /* Duplex.fromWeb({ readable, writable }[, options]): the Duplex (+1), or NULL
@@ -494,32 +641,39 @@ static void sdfw_attach_signal(ScrStream *d, ScrDyn *signal) {
  * absent; signal may be NULL. */
 static ScrStream *sdfw_build(ScrDyn *pair, double flags, double hwm, ScrDyn *signal,
                              ScrStr *encoding) {
-  /* Node's validateObject(pair, 'pair'), then validateReadableStream and
-   * validateWritableStream over the pair's members. */
-  if (!pair || !scr_dyn_is_object(pair)) {
+  /* Node's validateObject(pair, 'pair') rejects null and arrays. typeof
+   * answers "object" for null, so the null kind is named explicitly. */
+  if (!pair || pair->kind == SCR_DYN_NULL || !scr_dyn_is_object(pair) ||
+      pair->kind == SCR_DYN_ARR || scr_dyn_ref_is_array(pair)) {
     scr_dyn_arg_type_fail("pair", "of type object", pair ? pair : scr_dyn_undefined());
     return NULL;
   }
-  if (signal && signal->kind != SCR_DYN_UNDEF && signal->kind != SCR_DYN_NULL) {
-    ScrDyn *aborted = scr_dyn_obj_read(signal, "aborted", 7);
-    if (aborted == NULL || aborted->kind == SCR_DYN_UNDEF) {
-      if (aborted) scr_dyn_release(aborted);
-      scr_dyn_arg_type_fail("signal", "an instance of AbortSignal", signal);
-      return NULL;
-    }
-    scr_dyn_release(aborted);
-  }
+  /* Node destructures both members before it validates either, so a throwing
+   * writable getter throws even after a readable the pair would reject, and
+   * a throwing readable getter throws before the writable getter runs. A
+   * getter that throws leaves its own exception pending: propagating it keeps
+   * Node's error instead of replacing it with the argument-type one. */
   ScrDyn *readable = scr_dyn_obj_read(pair, "readable", 8);
+  if (scr_exc_pending()) {
+    scr_dyn_release(readable);
+    return NULL;
+  }
+  ScrDyn *writable = scr_dyn_obj_read(pair, "writable", 8);
+  if (scr_exc_pending()) {
+    scr_dyn_release(readable);
+    scr_dyn_release(writable);
+    return NULL;
+  }
   bool readable_ok = readable && readable->kind == SCR_DYN_HANDLE &&
                      (readable->v.handle.tag == SCR_DYNH_WS_READABLE ||
                       readable->v.handle.tag == SCR_DYNH_WEB_STREAM);
   if (!readable_ok) {
     scr_dyn_arg_type_fail("pair.readable", "an instance of ReadableStream",
                           readable ? readable : scr_dyn_undefined());
-    if (readable) scr_dyn_release(readable);
+    scr_dyn_release(readable);
+    scr_dyn_release(writable);
     return NULL;
   }
-  ScrDyn *writable = scr_dyn_obj_read(pair, "writable", 8);
   bool writable_ok = writable && writable->kind == SCR_DYN_HANDLE &&
                      (writable->v.handle.tag == SCR_DYNH_WS_WRITABLE ||
                       writable->v.handle.tag == SCR_DYNH_WEB_WRITABLE);
@@ -527,16 +681,34 @@ static ScrStream *sdfw_build(ScrDyn *pair, double flags, double hwm, ScrDyn *sig
     scr_dyn_arg_type_fail("pair.writable", "an instance of WritableStream",
                           writable ? writable : scr_dyn_undefined());
     scr_dyn_release(readable);
-    if (writable) scr_dyn_release(writable);
+    scr_dyn_release(writable);
+    return NULL;
+  }
+  /* Node takes the writer before the reader; a locked writable therefore
+   * fails without locking the readable, and a locked readable fails with the
+   * writable already locked. */
+  ScrDyn *writer = scr_dyn_invoke(writable, "getWriter", NULL, 0, "pair.writable.getWriter");
+  scr_dyn_release(writable);
+  if (!writer) {
+    scr_dyn_release(readable);
     return NULL;
   }
   ScrDyn *reader = scr_dyn_invoke(readable, "getReader", NULL, 0, "pair.readable.getReader");
-  ScrDyn *writer = scr_dyn_invoke(writable, "getWriter", NULL, 0, "pair.writable.getWriter");
   scr_dyn_release(readable);
-  scr_dyn_release(writable);
-  if (!reader || !writer) {
-    if (reader) scr_dyn_release(reader);
-    if (writer) scr_dyn_release(writer);
+  if (!reader) {
+    scr_dyn_release(writer);
+    return NULL;
+  }
+  /* Node takes both locks before the Duplex constructor looks at
+   * options.signal, so a locked writable reports its own state ahead of an
+   * invalid signal, and a rejected or throwing signal leaves both streams
+   * locked: dropping the reader and writer here drops this call's references
+   * only, and each stream keeps the lock it handed out, as Node's does. */
+  SdfwSignalPlan plan;
+  if ((sdfw_signal_given(signal) && !sdfw_signal_validate(signal)) ||
+      !sdfw_signal_prepare(signal, &plan)) {
+    scr_dyn_release(reader);
+    scr_dyn_release(writer);
     return NULL;
   }
   SdfwCtx *c = calloc(1, sizeof *c);
@@ -581,8 +753,15 @@ static ScrStream *sdfw_build(ScrDyn *pair, double flags, double hwm, ScrDyn *sig
   sdfw_live = c;
   sdfw_watch_closed(writer, c, SDFW_WATCH_WRITER_CLOSED);
   sdfw_watch_closed(reader, c, SDFW_WATCH_READER_CLOSED);
-  if (signal && signal->kind != SCR_DYN_UNDEF && signal->kind != SCR_DYN_NULL)
-    sdfw_attach_signal(d, signal);
+  if (!sdfw_signal_finish(d, signal, &plan)) {
+    /* The signal's addEventListener threw: fromWeb answers no Duplex, and
+     * both streams keep the locks this call took, as Node's throwing
+     * constructor leaves them. */
+    sdfw_teardown(c);
+    scr_stream_release(d);
+    sdfw_unref(c);
+    return NULL;
+  }
   sdfw_unref(c);
   return d;
 }

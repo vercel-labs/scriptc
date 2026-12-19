@@ -22,6 +22,9 @@ static bool copying_elem_is_ref(ScrElemKind kind) {
 }
 
 static ScrArr *copying_arr_new_like(const ScrArr *a, size_t cap) {
+  /* A copying method's result escapes as an ordinary array: an int32
+   * array's copy is a double array (backed by 8-byte slots). */
+  if (a->elem == SCR_ELEM_I32) return scr_arr_new(SCR_ELEM_F64, cap ? cap : 1);
   ScrArr *out = a->elem == SCR_ELEM_REF || a->elem == SCR_ELEM_CREF
                     ? scr_arr_new_ops(scr_arr_ops(a), cap ? cap : 1)
                     : scr_arr_new(a->elem, cap ? cap : 1);
@@ -39,6 +42,13 @@ static void copying_arr_append_range(ScrArr *out, const ScrArr *src, size_t from
 }
 
 static uint64_t copying_arr_retain_slot(const ScrArr *a, uint64_t slot) {
+  /* A compact reference slot holds the same (4-byte encoded) pointer, and
+   * counts unless its element type is program-lifetime. */
+  if (a->elem == SCR_ELEM_CREF) {
+    const ScrArrOps *ops = scr_arr_ops(a);
+    if (ops == NULL || scr_arr_ops_release_nothing_flag(ops) || slot == 0) return slot;
+    return copying_slot_from_ptr(ops->retain(copying_slot_to_ptr(slot)));
+  }
   if (!copying_elem_is_ref(a->elem)) return slot;
   void *p = copying_slot_to_ptr(slot);
   if (a->elem == SCR_ELEM_STR) p = scr_str_retain((ScrStr *)p);

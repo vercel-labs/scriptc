@@ -142,7 +142,7 @@ jobs:
           // (libnode-packs job, named libnode-<platform>).
           const expected = [
             'darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64',
-            'linux-x64-musl', 'linux-arm64-musl', 'windows-x64', 'wasm32-wasi',
+            'linux-x64-musl', 'linux-arm64-musl', 'windows-x64', 'windows-arm64', 'wasm32-wasi',
             'runtime-ios-arm64', 'runtime-ios-simulator-arm64', 'runtime-android-arm64',
             'runtime-win32-arm64-msvc',
           ].map((platform) => `native-${platform}`).concat([
@@ -202,6 +202,8 @@ jobs:
     needs: check-release
     if: needs.check-release.outputs.should_release == 'true' && needs.check-release.outputs.reuse_artifacts != 'true'
     uses: ./.github/workflows/libnode-packs.yml
+    with:
+      cache: false
 
   # Releases require a green CI run on their commit. This waits for the CI
   # run on this commit beside the builds, and fails with its link when it did
@@ -583,6 +585,8 @@ jobs:
       - name: Install Zig
         if: runner.os == 'Windows'
         uses: ./.github/actions/zig
+        with:
+          cache: false
       - name: Install, build and run hello world from npm
         run: node scripts/release-registry-smoke.mjs ${{ needs.check-release.outputs.version }}
 

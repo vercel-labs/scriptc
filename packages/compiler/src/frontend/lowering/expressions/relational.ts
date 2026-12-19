@@ -3761,6 +3761,22 @@ export function lowerInExpression(
         answers.push({ tag, has: verdict, arm });
         continue;
       }
+      // A typed array arm answers a member name from Node's prototype chain
+      // for its kind, as a typed array receiver alone does below
+      // (`"BYTES_PER_ELEMENT" in a` over `Uint8Array | undefined`). Element
+      // indexes and Buffer-only names depend on the value and keep the fence.
+      if (arm.kind === "bytes") {
+        const has =
+          key !== "-0" && String(Number(key)) !== key
+            ? typedArrayHasMember(key, arm.elem === "u8")
+            : null;
+        if (has === null) {
+          staticAnswers = false;
+          break;
+        }
+        answers.push({ tag, has, arm });
+        continue;
+      }
       const shape = arm.kind === "record" ? lowerer.shapes.get(arm.shapeId) : undefined;
       // A typed array arm (`Uint8Array | undefined`, `Uint8Array |
       // Float64Array`): a literal member name answers Node's prototype

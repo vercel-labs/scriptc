@@ -160,8 +160,13 @@ test.skipIf(process.platform === "win32")(
     expect(native.stderr).toBe("");
     expect(native.stdout.trimEnd().split("\n")).toEqual([
       "p9 job queued",
+      "p9 tsfn queued",
       "p9 release spawned",
       "p9 job execute done",
+      // The stalled producer was told the function closed (closing=1) rather
+      // than blocking the shutdown, and the item it left queued came back
+      // through call_js_cb with a NULL env before the function finalized.
+      "p9 tsfn finalize undelivered=1 closing=1",
     ]);
   },
 );

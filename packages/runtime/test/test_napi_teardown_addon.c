@@ -43,7 +43,7 @@ typedef struct napi_value__ *napi_value;
 typedef struct napi_async_work__ *napi_async_work;
 typedef struct napi_threadsafe_function__ *napi_threadsafe_function;
 
-typedef enum { napi_ok = 0 } napi_status;
+typedef enum { napi_ok = 0, napi_closing = 16 } napi_status;
 
 typedef enum {
   napi_tsfn_release = 0,
@@ -80,6 +80,33 @@ extern napi_status napi_acquire_threadsafe_function(napi_threadsafe_function fun
 extern napi_status napi_call_threadsafe_function(napi_threadsafe_function func, void *data,
                                                  napi_threadsafe_function_call_mode mode);
 extern napi_status napi_delete_async_work(napi_env env, napi_async_work work);
+
+/* A threadsafe-function producer that the shutdown meets blocked on a full
+ * queue: it can only return once the function closes. */
+static volatile int tsfn_producer_status = -1;
+static volatile int tsfn_undelivered = 0;
+
+static void tsfn_call_js(napi_env env, napi_value js_callback, void *context, void *data) {
+  (void)js_callback;
+  (void)context;
+  (void)data;
+  /* Undelivered items arrive with a NULL env at shutdown. */
+  if (env == NULL) tsfn_undelivered++;
+}
+
+static void tsfn_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  printf("p9 tsfn finalize undelivered=%d closing=%d\n", tsfn_undelivered,
+         tsfn_producer_status == napi_closing ? 1 : 0);
+  fflush(stdout);
+}
+
+static void tsfn_producer_execute(napi_env env, void *data) {
+  (void)env;
+  tsfn_producer_status = napi_call_threadsafe_function((napi_threadsafe_function)data, NULL, 1);
+}
 
 static void job_execute(napi_env env, void *data) {
   (void)env;
@@ -265,6 +292,21 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
     if (napi_queue_async_work(env, work) == napi_ok) {
       printf("p9 job queued\n");
       fflush(stdout);
+    }
+  }
+  /* One item fills the queue, and the producer blocks on the next one. */
+  napi_threadsafe_function tsfn = NULL;
+  if (napi_create_threadsafe_function(env, NULL, NULL, name, 1, 1, NULL, tsfn_finalize, NULL,
+                                      tsfn_call_js, &tsfn) == napi_ok) {
+    if (napi_call_threadsafe_function(tsfn, NULL, 0) == napi_ok) {
+      napi_async_work producer = NULL;
+      if (napi_create_async_work(env, NULL, name, tsfn_producer_execute, NULL, tsfn, &producer) ==
+          napi_ok) {
+        if (napi_queue_async_work(env, producer) == napi_ok) {
+          printf("p9 tsfn queued\n");
+          fflush(stdout);
+        }
+      }
     }
   }
   release_case(env, name);

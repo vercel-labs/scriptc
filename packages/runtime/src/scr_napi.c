@@ -2693,6 +2693,10 @@ typedef struct napi_threadsafe_function__ {
   /* Calls inside napi_call_threadsafe_function right now. The function is
    * freed only when this is zero and every acquired producer has released. */
   size_t in_flight;
+  /* Producers that a call answered with napi_closing: each one stops calling,
+   * so it counts as released for finalization even if it never calls
+   * napi_release_threadsafe_function. */
+  size_t acknowledged;
   bool reffed;
   bool closing;
   bool aborted;
@@ -2844,18 +2848,31 @@ static void scr_napi_tsfn_unlink(ScrNapiLoopState *st, ScrNapiTsfn *t) {
   t->prev = t->next = NULL;
 }
 
+/** Hands every queued item that will never be delivered to the addon's
+ * call_js_cb with a NULL env, Node's shutdown contract: that is how an addon
+ * frees the per-call data. The items are detached first, so a callback that
+ * makes progress on other state cannot race the queue. */
+static void scr_napi_tsfn_finish_items(ScrNapiTsfn *t) {
+  ScrNapiTsfnItem *it = t->q_head;
+  t->q_head = NULL;
+  t->q_tail = NULL;
+  t->queue_len = 0;
+  while (it != NULL) {
+    ScrNapiTsfnItem *next = it->next;
+    void *data = it->data;
+    napi_threadsafe_function_call_js call_js = t->call_js_cb;
+    free(it);
+    if (call_js != NULL) call_js(NULL, NULL, t->context, data);
+    it = next;
+  }
+}
+
 static void scr_napi_tsfn_destroy_js(ScrNapiLoopState *st, ScrNapiTsfn *t) {
   scr_napi_loop_lock(st);
   scr_napi_tsfn_unlink(st, t);
   if (t->reffed && st->reffed_tsfns > 0) st->reffed_tsfns--;
   scr_napi_loop_unlock(st);
-  while (t->q_head != NULL) {
-    ScrNapiTsfnItem *it = t->q_head;
-    t->q_head = it->next;
-    free(it);
-  }
-  t->q_tail = NULL;
-  t->queue_len = 0;
+  scr_napi_tsfn_finish_items(t);
   if (t->finalize_cb != NULL) {
     napi_handle_scope scope = NULL;
     bool opened = t->env != NULL && napi_open_handle_scope(t->env, &scope) == napi_ok;
@@ -2951,30 +2968,41 @@ static bool scr_napi_loop_dispatch(void) {
       (void)scr_loop_drain_checkpoint();
       return true;
     }
-    /* An aborted function discards what it queued at once: no callback runs
-     * after the abort, and the producers that still hold it only release. */
-    bool done = t->closing && t->queue_len == 0 && t->thread_count == 0 && t->in_flight == 0;
-    size_t dropped = 0;
+    /* An aborted function delivers nothing more to JS, but every item it
+     * still holds goes to call_js_cb with a NULL env, which is how the addon
+     * frees the per-call data. */
+    bool done = t->closing && t->queue_len == 0 && t->thread_count <= t->acknowledged &&
+                t->in_flight == 0;
+    ScrNapiTsfnItem *dropped = NULL;
     if (t->aborted) {
-      while (t->q_head != NULL) {
-        ScrNapiTsfnItem *it = t->q_head;
-        t->q_head = it->next;
-        free(it);
-        dropped++;
-      }
+      dropped = t->q_head;
+      t->q_head = NULL;
       t->q_tail = NULL;
       t->queue_len = 0;
     }
+    size_t dropped_count = 0;
+    for (ScrNapiTsfnItem *it = dropped; it != NULL; it = it->next) dropped_count++;
+    napi_threadsafe_function_call_js dropped_cb = t->call_js_cb;
+    void *dropped_context = t->context;
 #if defined(_WIN32)
     LeaveCriticalSection(&t->mu);
 #else
     (void)pthread_mutex_unlock(&t->mu);
 #endif
-    if (dropped > 0) {
+    if (dropped_count > 0) {
       scr_napi_loop_lock(st);
       st->pending_tsfn_items =
-          st->pending_tsfn_items > dropped ? st->pending_tsfn_items - dropped : 0;
+          st->pending_tsfn_items > dropped_count ? st->pending_tsfn_items - dropped_count : 0;
       scr_napi_loop_unlock(st);
+      /* Each undelivered item reaches the addon with a NULL env, so it can
+       * free the per-call data. */
+      while (dropped != NULL) {
+        ScrNapiTsfnItem *it = dropped;
+        dropped = it->next;
+        void *data = it->data;
+        free(it);
+        if (dropped_cb != NULL) dropped_cb(NULL, NULL, dropped_context, data);
+      }
     }
     if (done) {
       scr_napi_tsfn_destroy_js(st, t);
@@ -2987,10 +3015,40 @@ static bool scr_napi_loop_dispatch(void) {
   return false;
 }
 
+/** Closes every threadsafe function of the loop, so a producer blocked on a
+ * full queue wakes with napi_closing instead of waiting for a dispatcher that
+ * is no longer running. Without this the job wait below never ends: the
+ * blocked producer is one of the jobs it waits for. The list is read once
+ * because only this thread destroys functions during a stop. */
+static void scr_napi_loop_close_tsfns(ScrNapiLoopState *st) {
+  scr_napi_loop_lock(st);
+  ScrNapiTsfn *list = st->tsfns;
+  scr_napi_loop_unlock(st);
+  for (ScrNapiTsfn *t = list; t != NULL; t = t->next) {
+#if defined(_WIN32)
+    EnterCriticalSection(&t->mu);
+#else
+    (void)pthread_mutex_lock(&t->mu);
+#endif
+    t->closing = true;
+    t->aborted = true;
+#if defined(_WIN32)
+    WakeAllConditionVariable(&t->cv);
+    LeaveCriticalSection(&t->mu);
+#else
+    (void)pthread_cond_broadcast(&t->cv);
+    (void)pthread_mutex_unlock(&t->mu);
+#endif
+  }
+}
+
 static void scr_napi_loop_stop_state(ScrNapiLoopState *st) {
   if (st == NULL) return;
   scr_napi_loop_lock(st);
   st->stopped = true;
+  scr_napi_loop_unlock(st);
+  scr_napi_loop_close_tsfns(st);
+  scr_napi_loop_lock(st);
   /* No new job starts after this point, and the jobs already running finish
    * before the state goes away: their threads lock it and publish a
    * completion. */
@@ -3301,7 +3359,7 @@ napi_get_threadsafe_function_context(napi_threadsafe_function func, void **resul
  * it unlocks. */
 static bool scr_napi_tsfn_call_done(ScrNapiTsfn *func) {
   if (func->in_flight > 0) func->in_flight--;
-  return func->closing && func->thread_count == 0 && func->in_flight == 0;
+  return func->closing && func->thread_count <= func->acknowledged && func->in_flight == 0;
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
@@ -3326,7 +3384,12 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
     (void)pthread_cond_wait(&func->cv, &func->mu);
 #endif
   }
-  if (status == napi_ok && (func->closing || func->aborted)) status = napi_closing;
+  bool refused = false;
+  if (status == napi_ok && (func->closing || func->aborted)) {
+    status = napi_closing;
+    refused = true;
+  }
+  if (refused) func->acknowledged++;
   ScrNapiTsfnItem *it = NULL;
   if (status == napi_ok) {
     it = (ScrNapiTsfnItem *)malloc(sizeof *it);
@@ -3343,22 +3406,25 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
     queued = true;
   }
   /* Both the wake and the loop reference happen while the function is still
-   * locked: the dispatcher frees it the moment it sees nothing holding it. */
+   * locked: the dispatcher frees it the moment it sees nothing holding it.
+   * The pending count is raised before the unlock too, so a dispatcher that
+   * consumes the item first can never leave the count permanently positive
+   * (the loop would then never reach idle). */
   bool finished = scr_napi_tsfn_call_done(func);
   ScrNapiLoopState *st =
       (queued || finished) && scr_napi_loop_retain(func->loop) ? func->loop : NULL;
-#if defined(_WIN32)
-  LeaveCriticalSection(&func->mu);
-#else
-  (void)pthread_mutex_unlock(&func->mu);
-#endif
   if (st != NULL) {
     scr_napi_loop_lock(st);
     if (queued) st->pending_tsfn_items++;
     scr_napi_loop_wake(st);
     scr_napi_loop_unlock(st);
-    scr_napi_loop_unref(st);
   }
+#if defined(_WIN32)
+  LeaveCriticalSection(&func->mu);
+#else
+  (void)pthread_mutex_unlock(&func->mu);
+#endif
+  if (st != NULL) scr_napi_loop_unref(st);
   return status;
 }
 

@@ -1,9 +1,33 @@
 import { afterAll, expect, test } from "vitest";
 import * as ts from "../ts7/adapter.js";
 import { closeSourceParser, parseSourceFile } from "../ts7/source-parser-node.js";
-import { presentAtUse } from "./runtime-optional-guards.js";
+import { presentAtUse, reassignedBindings } from "./runtime-optional-guards.js";
 
 afterAll(closeSourceParser);
+
+/** The bindings `reassignedBindings` reports for `source`, sorted. Each
+ * binding name appears once in a test body, so a symbol is its name. */
+function writtenNames(source: string): string[] {
+  const file = parseSourceFile("reassigned.ts", source, "ts");
+  const symbols = new Map<string, ts.Symbol>();
+  const symbolFor = (name: string): ts.Symbol => {
+    let symbol = symbols.get(name);
+    if (!symbol) {
+      symbol = { escapedName: name, declarations: [] } as unknown as ts.Symbol;
+      symbols.set(name, symbol);
+    }
+    return symbol;
+  };
+  const reassigned = reassignedBindings(
+    [file],
+    (node) => (ts.isIdentifier(node) ? symbolFor(node.text) : null),
+    () => false,
+  );
+  return [...symbols.entries()]
+    .filter(([, symbol]) => reassigned.has(symbol))
+    .map(([name]) => name)
+    .sort();
+}
 
 /** Every `use(x)` argument in `body`, in source order, with whether a
  * presence proof holds for it. Bindings are matched by name. */
@@ -173,4 +197,72 @@ test("a call in an optional chain does not exit, whatever its type", () => {
       use(x);
     }`;
   expect(proofs(body, neverReturns)).toEqual([false, false, false, true]);
+});
+
+test("a for-of or for-in head writes the binding it declares or assigns", () => {
+  // `var` in a for-in/for-of head is one function-scoped binding the loop
+  // writes on every iteration. The expression targets and the destructuring
+  // pattern write their bindings the same way.
+  expect(
+    writtenNames(`declare function use(...values: unknown[]): void;
+    function f(
+      items: (string | undefined)[],
+      table: Record<string, number>,
+      pairs: [string, number][],
+    ) {
+      for (var ofValue of items) use(ofValue);
+      for (var inKey in table) use(inKey);
+      for (var [firstName, firstCount] of pairs) use(firstName, firstCount);
+      for (var inFirstName in table) use(inFirstName);
+      for (ofTarget of items) use(ofTarget);
+      for (inTarget in table) use(inTarget);
+      for ([targetFirst, targetSecond] of pairs) use(targetFirst, targetSecond);
+    }`),
+  ).toEqual([
+    "firstCount",
+    "firstName",
+    "inFirstName",
+    "inKey",
+    "inTarget",
+    "ofTarget",
+    "ofValue",
+    "targetFirst",
+    "targetSecond",
+  ]);
+});
+
+test("a per-iteration let or const head keeps its binding", () => {
+  // A `let`/`const` head binds a fresh binding per iteration: the closure a
+  // guard proved a value for keeps that value, so no proof is withdrawn.
+  expect(
+    writtenNames(`declare function use(...values: unknown[]): void;
+    function f(items: string[], table: Record<string, number>) {
+      for (const constant of items) use(constant);
+      for (let mutable of items) use(mutable);
+      for (const constantKey in table) use(constantKey);
+      for (let mutableKey in table) use(mutableKey);
+    }`),
+  ).toEqual([]);
+});
+
+test("the other write forms still count as reassignment", () => {
+  expect(
+    writtenNames(`declare function use(...values: unknown[]): void;
+    function f(items: string[]) {
+      var assigned = items[0];
+      assigned = items[1];
+      var compounded = 0;
+      compounded += 1;
+      var incremented = 0;
+      incremented++;
+      var destructured = items[0];
+      [destructured] = items;
+      var [first, second] = items;
+      var redeclared = items[0];
+      var redeclared = items[1];
+      var untouched = items[0];
+      const fixed = items[0];
+      use(assigned, compounded, incremented, destructured, first, second, redeclared, untouched, fixed);
+    }`),
+  ).toEqual(["assigned", "compounded", "destructured", "incremented", "redeclared"]);
 });

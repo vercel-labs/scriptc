@@ -57,7 +57,7 @@ import {
   typeKey,
 } from "../../ir/ir.js";
 import { boolLit, countedFor, dynUndefinedExpr, numLit, strLit, varRef } from "../../ir/build.js";
-import { everyExpr } from "../../ir/traverse.js";
+import { everyExpr, everyStmt } from "../../ir/traverse.js";
 import { checkedClassInstanceOf } from "./class-construction.js";
 import { isJsSourceFile } from "../program.js";
 
@@ -93,6 +93,13 @@ const ASSERT_FUNCTION_VALUES: ReadonlySet<string> = new Set([
   "ifError",
 ]);
 
+const ASSERT_VALUE_MEMBERS: ReadonlySet<string> = new Set([
+  ...ASSERT_FUNCTION_VALUES,
+  "throws",
+  "rejects",
+  "match",
+]);
+
 /** The assert method a `const` binding holds (`const ok = assert.ok`,
  * `const eq = strictEqual`), or null. */
 export function assertFunctionAliasOf(
@@ -122,15 +129,18 @@ export function assertFunctionAliasOf(
 
 /** An assert method read as a value (`emitter.on("x", assert.fail)`,
  * `const eq = assert.strictEqual`): an untyped function that asserts as
- * the method does, the same value for every read. Null for other
- * members. */
+ * the method does, the same value for every read. rejects answers through
+ * its own entry point, whose unit is the checked-dynamic async one. Null for
+ * other members. */
 export function assertFunctionValue(
   bi: { module: string; member: string },
   loc: SrcLoc,
 ): IrExpr | null {
   if (bi.module !== "assert" && bi.module !== "assert/strict") return null;
   const member = canonicalAssertMember(bi.module, bi.member);
-  if (!ASSERT_FUNCTION_VALUES.has(member)) return null;
+  if (!ASSERT_VALUE_MEMBERS.has(member)) return null;
+  if (member === "rejects")
+    return { kind: "libCall", fn: "assert.rejectsValue", args: [], type: DYN, loc };
   return { kind: "libCall", fn: "assert.methodValue", args: [strLit(member, loc)], type: DYN, loc };
 }
 
@@ -325,14 +335,12 @@ function withValueMessage(
     const stmts: IrStmt[] = [...before];
     // An argument computed from the message (assert.fail's generated flag)
     // reads it after the declarations below; the others are evaluated first.
-    const readsMessage = (arg: IrExpr): boolean =>
-      !everyExpr(arg, {
-        stmt: () => true,
-        expr: (e) =>
-          !(e.kind === "varRef" && (e.localId === message.has || e.localId === message.text)),
-      });
+    const messageRef = (e: IrExpr): boolean =>
+      e.kind === "varRef" && (e.localId === message.has || e.localId === message.text);
+    const mentions = (e: IrExpr): boolean =>
+      !everyExpr(e, { stmt: () => true, expr: (each) => !messageRef(each) });
     const args = call.args.map((arg, index) =>
-      readsMessage(arg) ? arg : stableValue(lowerer, stmts, arg, `assert.arg${index}`, loc),
+      mentions(arg) ? arg : stableValue(lowerer, stmts, arg, `assert.arg${index}`, loc),
     );
     const local = lowerer.declareHiddenLocal("assert.message", DYN);
     const value = varRef(local.id, DYN, loc);
@@ -343,7 +351,7 @@ function withValueMessage(
       message.fail || message.present
         ? varRef(message.has, BOOL, loc)
         : { kind: "dynTest", test: "truthy", value, type: BOOL, loc };
-    stmts.push(
+    const setup: IrStmt[] = [
       { kind: "varDecl", localId: local.id, init: message.value, loc },
       {
         kind: "varDecl",
@@ -383,8 +391,13 @@ function withValueMessage(
         else_: null,
         loc,
       },
-      { kind: "exprStmt", expr: { ...call, args }, loc },
+    ];
+    const setupAt = stmts.findIndex(
+      (stmt) => !everyStmt(stmt, { stmt: () => true, expr: (each) => !messageRef(each) }),
     );
+    if (setupAt < 0) stmts.push(...setup);
+    else stmts.splice(setupAt, 0, ...setup);
+    stmts.push({ kind: "exprStmt", expr: { ...call, args }, loc });
     return {
       kind: "seqExpr",
       stmts,
@@ -473,6 +486,219 @@ function looseAssertTypeSupported(lowerer: Lowerer, type: IrType): boolean {
   if (type.kind !== "union") return false;
   const def = lowerer.unions.get(type.unionId);
   return def !== undefined && def.arms.every((arm) => looseAssertTypeSupported(lowerer, arm));
+}
+
+/** assert.strictEqual / notStrictEqual over a union of one composite and
+ * units: the tags decide which arms hold and the composite compares by
+ * Object.is, so the operands are boxed only to render a failure message.
+ * Null for every other shape, which lowerAssertEqual's own rules handle. */
+function lowerStrictNullable(
+  lowerer: Lowerer,
+  a: IrExpr,
+  b: IrExpr,
+  aNode: ts.Expression,
+  bNode: ts.Expression,
+  negated: boolean,
+  msg: IrExpr,
+  hasMsg: IrExpr,
+  loc: SrcLoc,
+): IrExpr | null {
+  const unionSide = a.type.kind === "union" ? a : b.type.kind === "union" ? b : null;
+  if (unionSide === null || unionSide.type.kind !== "union") return null;
+  const unionId = unionSide.type.unionId;
+  const arms = lowerer.unions.get(unionId)?.arms;
+  if (arms === undefined) return null;
+  const scalarArm = (arm: IrType): boolean =>
+    arm.kind === "f64" || arm.kind === "string" || arm.kind === "bool" || isUnitType(arm);
+  const boxable = (arm: IrType): boolean =>
+    isUnitType(arm) ||
+    (isDynTypedRefType(arm) && !lowerer.isSubclassOf(arm.className, "%Error")) ||
+    DYN_HANDLE_KINDS.has(arm.kind) ||
+    (arm.kind !== "bytes" && lowerer.dynConvertible(arm));
+  if (!arms.every(boxable)) return null;
+  if (!arms.some((arm) => !scalarArm(arm))) return null;
+  if (arms.some((arm) => typeReachesCycle(lowerer, arm))) return null;
+  if (arms.some((arm) => arm.kind !== "func" && typeReachesFunction(lowerer, arm))) return null;
+  const otherSide = unionSide === a ? b : a;
+  const bothUnions = a.type.kind === "union" && b.type.kind === "union";
+  if (bothUnions && !typeEquals(a.type, b.type)) return null;
+  const sameArm = (arm: IrType, left: IrExpr, right: IrExpr): IrExpr | null => {
+    if (arm.kind === "f64")
+      return { kind: "libCall", fn: "assert.sameValue", args: [left, right], type: BOOL, loc };
+    if (arm.kind === "string")
+      return { kind: "strEq", negated: false, left, right, type: BOOL, loc };
+    if (
+      arm.kind === "bool" ||
+      isDynTypedRefType(arm) ||
+      DYN_HANDLE_KINDS.has(arm.kind) ||
+      arm.kind === "func" ||
+      arm.kind === "record" ||
+      arm.kind === "array" ||
+      arm.kind === "map" ||
+      arm.kind === "set"
+    )
+      return { kind: "bin", op: "===", left, right, type: BOOL, loc };
+    return null;
+  };
+  const holds = (value: IrExpr, tag: number): IrExpr => ({
+    kind: "unionIsTag",
+    unionId,
+    tag,
+    negated: false,
+    value,
+    type: BOOL,
+    loc,
+  });
+  const narrow = (value: IrExpr, tag: number, type: IrType): IrExpr => ({
+    kind: "unionNarrow",
+    unionId,
+    tag,
+    value,
+    type,
+    loc,
+  });
+  const stmts: IrStmt[] = [];
+  const stabilize = (e: IrExpr, name: string): IrExpr => {
+    if (isUnitType(e.type)) return e;
+    const local = lowerer.declareHiddenLocal(name, e.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: e, loc });
+    return varRef(local.id, e.type, loc);
+  };
+  const aValue = stabilize(a, "%assertStrictLeft");
+  const bValue = stabilize(b, "%assertStrictRight");
+  let equal: IrExpr | null = null;
+  if (!bothUnions) {
+    if (isUnitType(otherSide.type)) {
+      const tag = lowerer.armTag(unionId, otherSide.type);
+      equal = tag < 0 ? boolLit(false, loc) : holds(unionSide === a ? aValue : bValue, tag);
+    } else {
+      const matches = arms.filter((arm) => typeEquals(arm, otherSide.type));
+      const nonUnits = arms.filter((arm) => !isUnitType(arm));
+      if (matches.length === 1 && nonUnits.length === 1 && !scalarArm(matches[0]!)) {
+        const tag = lowerer.armTag(unionId, matches[0]!);
+        const unionValue = unionSide === a ? aValue : bValue;
+        const plainValue = unionSide === a ? bValue : aValue;
+        const same =
+          tag < 0 ? null : sameArm(matches[0]!, narrow(unionValue, tag, matches[0]!), plainValue);
+        if (same !== null)
+          equal = {
+            kind: "ternary",
+            cond: holds(unionValue, tag),
+            then: same,
+            else_: boolLit(false, loc),
+            type: BOOL,
+            loc,
+          };
+      }
+    }
+  } else {
+    equal = boolLit(false, loc);
+    for (const arm of arms) {
+      const tag = lowerer.armTag(unionId, arm);
+      if (tag < 0) return null;
+      const held: IrExpr = {
+        kind: "logical",
+        op: "&&",
+        left: holds(aValue, tag),
+        right: holds(bValue, tag),
+        type: BOOL,
+        loc,
+      };
+      let armEqual: IrExpr = held;
+      if (!isUnitType(arm)) {
+        const same = sameArm(arm, narrow(aValue, tag, arm), narrow(bValue, tag, arm));
+        if (same === null) return null;
+        armEqual = { kind: "logical", op: "&&", left: held, right: same, type: BOOL, loc };
+      }
+      equal = { kind: "logical", op: "||", left: equal, right: armEqual, type: BOOL, loc };
+    }
+    for (const left of arms) {
+      for (const right of arms) {
+        if (typeEquals(left, right) || left.kind !== "object" || right.kind !== "object") continue;
+        const common = lowerer.isSubclassOf(left.className, right.className)
+          ? right
+          : lowerer.isSubclassOf(right.className, left.className)
+            ? left
+            : null;
+        if (common === null) continue;
+        const leftTag = lowerer.armTag(unionId, left);
+        const rightTag = lowerer.armTag(unionId, right);
+        if (leftTag < 0 || rightTag < 0) return null;
+        const view = (value: IrExpr, type: IrType): IrExpr =>
+          typeEquals(value.type, type) ? value : { kind: "upcast", value, type, loc };
+        const pair: IrExpr = {
+          kind: "logical",
+          op: "&&",
+          left: {
+            kind: "logical",
+            op: "&&",
+            left: holds(aValue, leftTag),
+            right: holds(bValue, rightTag),
+            type: BOOL,
+            loc,
+          },
+          right: {
+            kind: "bin",
+            op: "===",
+            left: view(narrow(aValue, leftTag, left), common),
+            right: view(narrow(bValue, rightTag, right), common),
+            type: BOOL,
+            loc,
+          },
+          type: BOOL,
+          loc,
+        };
+        equal = { kind: "logical", op: "||", left: equal, right: pair, type: BOOL, loc };
+      }
+    }
+  }
+  if (equal === null) return null;
+  const box = (e: IrExpr, node: ts.Expression): IrExpr => {
+    if (e.kind === "unitLit") return { kind: "dynFrom", value: e, type: DYN, loc: e.loc };
+    const fnName = e.type.kind === "func" ? jsFuncNameOf(node, lowerer) : null;
+    return {
+      kind: "dynFrom",
+      value: e,
+      ...(fnName !== null ? { fnName } : {}),
+      type: DYN,
+      loc: e.loc,
+    };
+  };
+  const message = stableValue(lowerer, stmts, msg, "%assertStrictMessage", loc);
+  const hasMessage = stableValue(lowerer, stmts, hasMsg, "%assertStrictHasMessage", loc);
+  const verdict = stableValue(lowerer, stmts, equal, "%assertStrictVerdict", loc);
+  stmts.push({
+    kind: "if",
+    cond: negated ? verdict : notExpr(verdict, loc),
+    then: [
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "assert.refResult",
+          args: [
+            box(aValue, aNode),
+            box(bValue, bNode),
+            boolLit(negated, loc),
+            message,
+            hasMessage,
+          ],
+          type: VOID,
+          loc,
+        },
+        loc,
+      },
+    ],
+    else_: null,
+    loc,
+  });
+  return {
+    kind: "seqExpr",
+    stmts,
+    result: { kind: "libCall", fn: "assert.messageClear", args: [], type: VOID, loc },
+    type: VOID,
+    loc,
+  };
 }
 
 /** assert.equal / assert.notEqual over statically represented primitives.
@@ -1433,6 +1659,20 @@ function lowerAssertEqual(
     lowerer.dynConvertible(e.type);
   const nullable = (e: IrExpr): boolean => e.type.kind === "union" || isUnitType(e.type);
   const strictNullable = (nullable(a) || nullable(b)) && strictOperand(a) && strictOperand(b);
+  if (!deep) {
+    const nullableStrict = lowerStrictNullable(
+      lowerer,
+      a,
+      b,
+      aNode,
+      bNode,
+      negated,
+      msg,
+      hasMsg,
+      loc,
+    );
+    if (nullableStrict !== null) return nullableStrict;
+  }
   if (
     a.type.kind === "dyn" ||
     b.type.kind === "dyn" ||
@@ -2729,6 +2969,7 @@ function assertThrowsHelper(
         boolLit(mode === "rejects", loc),
         ename.e,
         boolLit(ename.has, loc),
+        dynUndefinedExpr(loc),
         m(),
         hm(),
       ]),

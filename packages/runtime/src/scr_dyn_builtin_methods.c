@@ -173,7 +173,11 @@ static bool bm_native_regex_is(const ScrDyn *value) {
 
 /** RegExp.prototype.test's RegExpExec step (22.2.5.2): a native RegExp
  * runs its own exec; any other object runs a callable own `exec`, whose
- * result must be null or an object (undefined is neither). Answers the
+ * result must be null or an object (undefined is neither). IsCallable is
+ * the test, as in bm_function_call: a Proxy whose target is callable is
+ * callable (22.2.5.2 step 2 asks IsCallable, not the kind), so
+ * `test.call({ exec: new Proxy(function () {}, {}) }, s)` runs the target
+ * as Node does instead of reporting the brand TypeError. Answers the
  * match row (+1), which may be null, or NULL with the exception pending —
  * and NULL without an exception when the receiver has no callable `exec`,
  * the caller's signal to report the brand TypeError. */
@@ -182,7 +186,7 @@ static ScrDyn *bm_regexp_exec_step(ScrDyn *receiver, ScrDyn *const *args, size_t
     return scr_dyn_invoke(receiver, "exec", args, argc, "exec");
   ScrDyn *exec = scr_dyn_obj_read(receiver, "exec", 4);
   if (!exec) return NULL;
-  if (scr_exc_pending() || exec->kind != SCR_DYN_FUNC) {
+  if (scr_exc_pending() || !scr_dyn_is_callable(exec)) {
     scr_dyn_release(exec);
     return NULL;
   }

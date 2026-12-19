@@ -12,10 +12,15 @@ export class Ts7Api {
   /** The checker server process's ID, when the transport knows it. */
   readonly serverPid: number | undefined;
 
-  constructor(rpc: Ts7RpcClient, fs: Ts7FileSystem, collectTiming = false) {
+  constructor(
+    rpc: Ts7RpcClient,
+    fs: Ts7FileSystem,
+    collectTiming = false,
+    objectReferences = false,
+  ) {
     this.serverPid = rpc.pid;
     try {
-      const session = new Ts7Session(rpc, collectTiming);
+      const session = new Ts7Session(rpc, collectTiming, objectReferences);
       // Callbacks run inside requests, after initialize chose the protocol.
       registerTs7FileSystem(rpc, fs, () => session.speaksTs71());
       this.session = session;

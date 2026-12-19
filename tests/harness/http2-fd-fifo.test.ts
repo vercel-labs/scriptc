@@ -25,6 +25,7 @@ const expected = [
   'budget body "abcd"',
   "budget fd open true",
   "cancelled fd open true",
+  "drained loop stall under 250 true",
   "wait child saw fifo false",
   "",
 ].join("\n");

@@ -10,6 +10,9 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 
 export const LLVM_VERSION = "22.1.8";
+/** The LLVM projects the distribution builds: lld runs in process as the
+ * helper's linker. */
+export const LLVM_PROJECTS = "lld";
 /** The release of this repository that holds the distribution archives. A
  * new profile or LLVM version gets a new tag. */
 export const LLVM_DIST_TAG = "llvm-22.1.8-pgo.1";
@@ -18,6 +21,13 @@ export const llvmProfile = fileURLToPath(new URL("./llvm.profdata.gz", import.me
 /** The archive name for a Linux architecture (`x64` or `arm64`). */
 export function llvmDistAsset(arch) {
   return `scriptc-llvm-${LLVM_VERSION}-linux-${arch}.tar.xz`;
+}
+
+/** The archive of static lld libraries for macOS, which Homebrew's lld keg
+ * does not provide (its bottle links lld as dylibs). The llvm-dist workflow
+ * builds it against the pinned Homebrew llvm@22. */
+export function lldDistAsset(arch) {
+  return `scriptc-lld-${LLVM_VERSION}-darwin-${arch}.tar.xz`;
 }
 
 /** Writes the uncompressed profile into `dir` and returns its path. */
@@ -50,7 +60,9 @@ export function llvmCmakeArgs({ source, build, prefix, profile, instrumented }) 
     "-DCMAKE_CXX_COMPILER=clang++",
     "-DLLVM_USE_LINKER=lld",
     "-DLLVM_TARGETS_TO_BUILD=X86;AArch64;WebAssembly",
-    "-DLLVM_ENABLE_PROJECTS=",
+    // The helper links lld's drivers in process (src/link.cpp), so the
+    // distribution carries lld's static libraries and headers beside LLVM's.
+    `-DLLVM_ENABLE_PROJECTS=${LLVM_PROJECTS}`,
     "-DLLVM_ENABLE_ASSERTIONS=OFF",
     "-DLLVM_ENABLE_ZLIB=FORCE_ON",
     "-DLLVM_ENABLE_ZSTD=FORCE_ON",

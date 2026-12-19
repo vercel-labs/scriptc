@@ -18,6 +18,7 @@
 #include "scr_runtime.h"
 #include "scr_system_errors.h"
 #include "scr_dir_private.h"
+#include "scr_stdin_mode_private.h"
 
 #include <ctype.h>
 #ifdef SCR_WORKERS
@@ -57,8 +58,7 @@ static void scr_process_mask_init(void);
  * throughout.
  * What has NO arm yet is stubbed honestly at its seam: process.kill and
  * getuid/getgid (needs-design: OpenProcess/TerminateProcess vs Node's
- * uv_kill; no uids exist on Windows — Node omits the members there),
- * setRawMode's raw arm (mechanical: SetConsoleMode).
+ * uv_kill; no uids exist on Windows — Node omits the members there).
  * os.networkInterfaces HAS its arm: GetAdaptersAddresses below, libuv's
  * exact row selection. */
 #include <direct.h>  /* _mkdir */
@@ -190,11 +190,24 @@ extern char **environ; /* env snapshot (scr_env_pairs) */
 #define O_BINARY 0
 #endif
 
+#if defined(_WIN32) && defined(_O_NOINHERIT)
+#define SCR_FS_OPEN_NOINHERIT _O_NOINHERIT
+#elif defined(O_CLOEXEC)
+#define SCR_FS_OPEN_NOINHERIT O_CLOEXEC
+#else
+#define SCR_FS_OPEN_NOINHERIT 0
+#endif
+
 /* ── process ─────────────────────────────────────────────────────────── */
 
 static SCR_TL int scr_lib_argc = 0;
 static SCR_TL char **scr_lib_argv = NULL;
 static SCR_TL char **scr_lib_argv_owned = NULL;
+/* The byte lengths of a shifted argv's entries, owned by this thread once an
+ * entry is taken out of argv while scr_context_argv_lengths is set (a
+ * Worker's arguments, which may hold NUL bytes). scr_context_argv_lengths
+ * then points here, so the lengths stay aligned with scr_lib_argv. */
+static SCR_TL size_t *scr_lib_argv_lengths_owned = NULL;
 #if defined(_WIN32) && !defined(SCR_LIB)
 static SCR_TL char *scr_lib_argv_utf8 = NULL;
 #endif
@@ -339,6 +352,13 @@ static void scr_lib_cleanup(void) {
    * in every program, whatever it holds. */
   free(scr_lib_argv_owned);
   scr_lib_argv_owned = NULL;
+  free(scr_lib_argv_lengths_owned);
+  scr_lib_argv_lengths_owned = NULL;
+  scr_context_argv_lengths = NULL;
+  /* process.execArgv copies each flag into its own string, and the value
+   * scr_lib_take_flag_value hands out is read only during scr_test_init. */
+  for (int f = 0; f < scr_lib_exec_flag_count; f++) free((char *)scr_lib_exec_flags[f]);
+  scr_lib_exec_flag_count = 0;
 #if defined(_WIN32) && !defined(SCR_LIB)
   free(scr_lib_argv_utf8);
   scr_lib_argv_utf8 = NULL;
@@ -472,6 +492,34 @@ bool scr_lib_should_collapse_reexec_arg(ScrStr *cmd, ScrArr *args) {
   return collapse;
 }
 
+/* Takes argv[1] out of this thread's argv (scr_lib_argc >= 2). Every
+ * compaction of scr_lib_argv goes through here: when the thread's argument
+ * lengths are known (scr_context_argv_lengths, a Worker's arguments), they
+ * are shifted the same way into an owned copy, so process.argv decodes each
+ * remaining entry with its own length. Both new arrays are built before the
+ * old owned ones are freed, since either may be the source. */
+static void scr_lib_drop_first_arg(void) {
+  int argc = scr_lib_argc;
+  char **args = malloc((size_t)argc * sizeof(char *));
+  if (!args) scr_trap("out of memory");
+  args[0] = scr_lib_argv[0];
+  for (int i = 2; i < argc; i++) args[i - 1] = scr_lib_argv[i];
+  args[argc - 1] = NULL;
+  if (scr_context_argv_lengths != NULL) {
+    size_t *lengths = malloc((size_t)(argc - 1) * sizeof(size_t));
+    if (!lengths) scr_trap("out of memory");
+    lengths[0] = scr_context_argv_lengths[0];
+    for (int i = 2; i < argc; i++) lengths[i - 1] = scr_context_argv_lengths[i];
+    free(scr_lib_argv_lengths_owned);
+    scr_lib_argv_lengths_owned = lengths;
+    scr_context_argv_lengths = lengths;
+  }
+  free(scr_lib_argv_owned);
+  scr_lib_argv_owned = args;
+  scr_lib_argv = args;
+  scr_lib_argc = argc - 1;
+}
+
 #ifndef SCR_LIB
 /* Executable lane only: a library artifact has no argv and registers no
  * atexit handlers (the emitted library init never calls this; keeping it out
@@ -495,13 +543,7 @@ void scr_lib_init(int argc, char **argv) {
       scr_lib_fork_target_id = (double)target;
       scr_lib_fork_read_handle = (uintptr_t)read_handle;
       scr_lib_fork_write_handle = (uintptr_t)write_handle;
-      scr_lib_argv_owned = malloc((size_t)argc * sizeof(char *));
-      if (!scr_lib_argv_owned) scr_trap("out of memory");
-      scr_lib_argv_owned[0] = argv[0];
-      for (int i = 2; i < argc; i++) scr_lib_argv_owned[i - 1] = argv[i];
-      scr_lib_argv_owned[argc - 1] = NULL;
-      scr_lib_argc = argc - 1;
-      scr_lib_argv = scr_lib_argv_owned;
+      scr_lib_drop_first_arg();
     }
   }
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -1028,8 +1070,7 @@ void scr_module_strip_types_warning(void) {
   static SCR_TL bool emitted = false;
   if (emitted) return;
   /* NODE_NO_WARNINGS=1 silences warnings, as it does in Node (exactly the
-   * value "1", read through the environment accessor like every other read:
-   * a worker sees its own environment and the process read takes the lock). */
+   * value "1"). */
   if (scr_env_no_warnings()) {
     emitted = true;
     return;
@@ -1060,15 +1101,7 @@ const char *scr_lib_arg(int i) {
  * flags process.execArgv reports. Returns the recorded copy, or NULL when
  * the flag cap is reached. */
 static const char *scr_lib_take_first_arg(const char *exec_flag) {
-  char **args = malloc((size_t)scr_lib_argc * sizeof(char *));
-  if (!args) scr_trap("out of memory");
-  args[0] = scr_lib_argv[0];
-  for (int i = 2; i < scr_lib_argc; i++) args[i - 1] = scr_lib_argv[i];
-  args[scr_lib_argc - 1] = NULL;
-  free(scr_lib_argv_owned);
-  scr_lib_argv_owned = args;
-  scr_lib_argv = args;
-  scr_lib_argc--;
+  scr_lib_drop_first_arg();
 #if defined(_WIN32) && !defined(SCR_LIB)
   if (scr_lib_exec_flag_count < SCR_LIB_MAX_EXEC_FLAGS)
     scr_lib_exec_flag_indexes[scr_lib_exec_flag_count] =
@@ -1458,6 +1491,8 @@ bool scr_lib_fork_info(double *target, uintptr_t *read_handle,
   return true;
 }
 
+SCR_TL const size_t *scr_context_argv_lengths = NULL;
+
 ScrArr *scr_process_argv(void) {
   if (!scr_argv_arr) {
     /* ["scriptc", argv[0], argv[1], ...]: positions and length line up
@@ -1470,7 +1505,8 @@ ScrArr *scr_process_argv(void) {
      * U+FFFD. */
     for (int i = 0; i < argc; i++) {
       const char *a = scr_lib_arg(i);
-      scr_arr_push_ref(scr_argv_arr, scr_str_from_utf8_lossy((const uint8_t *)a, strlen(a)));
+      size_t length = scr_context_argv_lengths ? scr_context_argv_lengths[i] : strlen(a);
+      scr_arr_push_ref(scr_argv_arr, scr_str_from_utf8_lossy((const uint8_t *)a, length));
     }
     scr_atexit(scr_argv_cleanup);
   }
@@ -3379,6 +3415,11 @@ SCR_TL void (*scr_process_exit_hook)(double code) = NULL;
 SCR_TL void (*scr_warning_emit_hook)(const char *name, const char *code, ScrStr *message) = NULL;
 SCR_TL void (*scr_warning_leak_hook)(ScrDyn *type, double count, ScrDyn *emitter, ScrStr *message) = NULL;
 SCR_TL bool scr_warning_trace_hint_shown = false;
+/* True while a queued warning is delivered (scr_async.c's string tick):
+ * Node's doEmitWarning emits the 'warning' event for a warning queued before
+ * a process.emitWarning replacement was installed, so the replacement skips
+ * that delivery. */
+SCR_TL bool scr_warning_queued_delivery = false;
 SCR_TL void (*scr_stdin_destroy_hook)(void) = NULL;
 
 /* The promise inspect reader (scr_async_dyn.c installs it when it boxes a
@@ -5271,6 +5312,12 @@ static const char *scr_fs_err_path(const ScrStr *path, char buf[PATH_MAX]) {
 }
 #endif
 
+/* Lossy UTF-8 text of a path for OS error messages, matching String(buffer).
+ * Borrows `path`; returns +1. */
+static ScrStr *scr_fs_err_utf8(const ScrStr *path) {
+  return scr_str_adopt_utf8_lossy(scr_str_retain((ScrStr *)path), 0);
+}
+
 /* Exported (scr_runtime.h): scr_bytes.c's fs Buffer forms share it. */
 /* Keep metadata on the error itself until it crosses a checked-value
  * boundary. Failed operations do not populate the process identity cache. */
@@ -5286,8 +5333,8 @@ static ScrError *scr_fs_error_details(int e, const char *name, const char *messa
   scr_error_set_code(error, name);
   error->system_errno = number;
   error->system_call = scr_str_new(op, strlen(op));
-  error->system_path = path ? scr_str_retain((ScrStr *)path) : NULL;
-  error->system_dest = dest ? scr_str_retain((ScrStr *)dest) : NULL;
+  error->system_path = path ? scr_fs_err_utf8(path) : NULL;
+  error->system_dest = dest ? scr_fs_err_utf8(dest) : NULL;
   return error;
 }
 
@@ -5310,7 +5357,14 @@ ScrError *scr_fs_error(int e, const char *op, const ScrStr *path) {
   const char *name = scr_errno_name(e, namebuf, sizeof namebuf);
   const char *text = scr_errno_text(e);
   char pathbuf[PATH_MAX];
-  const char *shown = path ? scr_fs_err_path(path, pathbuf) : "";
+  ScrStr *lossy = NULL;
+  const char *shown = "";
+  if (path) {
+    ScrStr *text = scr_fs_err_utf8(path);
+    if (text == path) scr_str_release(text);
+    else lossy = text;
+    shown = lossy ? lossy->data : scr_fs_err_path(path, pathbuf);
+  }
   size_t cap = strlen(name) + strlen(text) + strlen(op) + strlen(shown) + 8;
   char *msg = malloc(cap);
   if (!msg) {
@@ -5319,6 +5373,7 @@ ScrError *scr_fs_error(int e, const char *op, const ScrStr *path) {
   int len = path
     ? snprintf(msg, cap, "%s: %s, %s '%s'", name, text, op, shown)
     : snprintf(msg, cap, "%s: %s, %s", name, text, op);
+  if (lossy) scr_str_release(lossy);
   ScrError *error = scr_fs_error_details(e, name, msg, (size_t)len, op, path, NULL);
   free(msg);
   return error;
@@ -6077,6 +6132,7 @@ bool scr_fs_flags_number_valid(double flags, double *out) {
 /* The open(2) the three flag forms share (BINARY: zero on POSIX, CRLF
  * translation off on Windows). */
 double scr_fs_open_flags(ScrStr *path, int of, double mode) {
+  of |= SCR_FS_OPEN_NOINHERIT;
   int fd = open(path->data, of | O_BINARY, (mode_t)mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
@@ -6135,6 +6191,7 @@ double scr_fs_open_mask(ScrStr *path, double flags, double mode) {
   if (bits & 16) native |= O_NOFOLLOW;
   if (bits & 32) native |= O_NONBLOCK;
 #endif
+  native |= SCR_FS_OPEN_NOINHERIT;
   int fd = open(path->data, native | O_BINARY, (mode_t)mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
@@ -6168,10 +6225,10 @@ double scr_fs_open_native(ScrStr *path, double flags, double mode) {
 #ifdef _WIN32
   WCHAR *wide = scr_fs_win_wide(path);
   if (!wide) { scr_fs_throw(scr_fs_win_errno(GetLastError()), "open", path); return 0; }
-  int fd = _wopen(wide, (int)flags | O_BINARY, (int)mode);
+  int fd = _wopen(wide, (int)flags | O_BINARY | SCR_FS_OPEN_NOINHERIT, (int)mode);
   free(wide);
 #else
-  int fd = open(path->data, (int)flags | O_BINARY, (mode_t)mode);
+  int fd = open(path->data, (int)flags | O_BINARY | SCR_FS_OPEN_NOINHERIT, (mode_t)mode);
 #endif
   if (fd < 0) { scr_fs_throw(errno, "open", path); return 0; }
   return (double)fd;
@@ -6499,6 +6556,31 @@ bool scr_fs_fd_valid(double fd) {
     return false;
   }
   return true;
+}
+
+/* Node's read ladder stats the descriptor before it reads, so a descriptor
+ * that is not open reports the failed fstat, not a failed read. */
+bool scr_fs_fd_readable(double fd) {
+  struct stat info;
+  if (fstat((int)fd, &info) == 0) return true;
+  scr_fs_throw(errno, "fstat", NULL);
+  return false;
+}
+
+/* isFd's test over an untyped fs path, `value === (value | 0)`: the
+ * descriptor, or false with Node's getValidatedPath error pending for a
+ * number that is not a 32-bit integer (Node reads that one as a path).
+ * Borrows both. */
+bool scr_fs_dyn_descriptor(const ScrDyn *value, const ScrStr *name, double *fd) {
+  if (value->kind == SCR_DYN_NUM) {
+    double number = value->v.num;
+    if (number >= -2147483648.0 && number <= 2147483647.0 && trunc(number) == number) {
+      *fd = number;
+      return true;
+    }
+  }
+  scr_dyn_arg_type_fail(name->data, "of type string or an instance of Buffer or URL", value);
+  return false;
 }
 
 /* write(2) raises SIGPIPE before returning EPIPE when a pipe/socket peer has
@@ -6980,7 +7062,7 @@ void scr_fs_close(double fd) {
  * state, no exceptions. Each answers its result, or -errno. A negative
  * position reads or writes at the current file offset. */
 int scr_fs_raw_open(const char *path, int flags, int mode) {
-  int fd = open(path, flags | O_BINARY, (mode_t)mode);
+  int fd = open(path, flags | O_BINARY | SCR_FS_OPEN_NOINHERIT, (mode_t)mode);
   return fd < 0 ? -errno : fd;
 }
 
@@ -7014,14 +7096,18 @@ void scr_fs_throw2(int e, const char *op, const ScrStr *src, const ScrStr *dest)
   const char *name = scr_errno_name(e, namebuf, sizeof namebuf);
   const char *text = scr_errno_text(e);
   char srcbuf[PATH_MAX], destbuf[PATH_MAX];
-  const char *shown_src = scr_fs_err_path(src, srcbuf);
-  const char *shown_dest = scr_fs_err_path(dest, destbuf);
+  ScrStr *shown_src_str = scr_fs_err_utf8(src);
+  ScrStr *shown_dest_str = scr_fs_err_utf8(dest);
+  const char *shown_src = scr_fs_err_path(shown_src_str, srcbuf);
+  const char *shown_dest = scr_fs_err_path(shown_dest_str, destbuf);
   size_t cap = strlen(name) + strlen(text) + strlen(op) + strlen(shown_src) + strlen(shown_dest) + 16;
   char *msg = malloc(cap);
   if (!msg) {
     scr_trap("scriptc: out of memory\n");
   }
   int len = snprintf(msg, cap, "%s: %s, %s '%s' -> '%s'", name, text, op, shown_src, shown_dest);
+  scr_str_release(shown_src_str);
+  scr_str_release(shown_dest_str);
   scr_fs_throw_details(e, name, msg, (size_t)len, op, src, dest);
   free(msg);
 }
@@ -7947,20 +8033,70 @@ static double scr_process_dimension(double fd, bool rows) {
 double scr_process_columns(double fd) { return scr_process_dimension(fd, false); }
 double scr_process_rows(double fd) { return scr_process_dimension(fd, true); }
 
-/* process.stdin.setRawMode(mode). TTY stdin: libuv's UV_TTY_MODE_RAW
- * termios flag set — exactly what Node's setRawMode(true) applies — and
+/* process.stdin.setRawMode(mode). TTY stdin: libuv's termios mode —
+ * setRawMode(true)/'raw' is UV_TTY_MODE_RAW, 'io' is UV_TTY_MODE_IO, and
  * setRawMode(false) restores the termios saved at the first raw entry
  * (libuv's orig_termios), a no-op when raw mode was never entered.
  * NON-TTY stdin: Node's process.stdin is a Socket with no setRawMode
  * member at all, so the call throws Node's exact catchable TypeError.
- * A TTY call records the mode for process.stdin.isRaw. */
-static SCR_TL bool scr_stdin_raw;
+ * A TTY call records the mode for process.stdin.isRaw and rawMode. */
 
-bool scr_process_stdin_raw(void) { return scr_stdin_raw; }
+/* Which of the three states the last TTY call entered: Node's rawMode, and
+ * the one record the name comes from. A call that threw leaves it alone, so
+ * isRaw and rawMode always agree. */
+static SCR_TL ScrStdinMode scr_stdin_mode;
+
+bool scr_process_stdin_raw(void) { return scr_stdin_mode != SCR_STDIN_MODE_COOKED; }
+
+double scr_process_stdin_raw_mode(void) {
+  return scr_process_is_tty(0) ? (double)scr_stdin_mode : -1.0;
+}
+
+/* The name rawMode carries for the mode recorded above (+1). */
+ScrStr *scr_process_stdin_raw_mode_name(void) {
+  const bool io = scr_stdin_mode == SCR_STDIN_MODE_IO;
+  return scr_str_new(io ? "io" : "raw", io ? 2 : 3);
+}
+
+#if defined(_WIN32)
+/* Node's failed setRawMode: the ErrnoException uv_tty_set_mode returns. */
+static void scr_stdin_set_raw_fail(const char *code, int error_number) {
+  char text[48];
+  int n = snprintf(text, sizeof text, "setRawMode %s", code);
+  ScrStr *message = scr_str_new(text, n > 0 ? (size_t)n : 0);
+  ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
+  scr_str_release(message);
+  scr_error_set_code(error, code);
+  error->system_errno = error_number;
+  error->system_call = scr_str_new("setRawMode", 10);
+  scr_throw_obj(error, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+#endif
 
 #ifdef _WIN32
 static SCR_TL DWORD scr_stdin_cooked;
 static SCR_TL bool scr_stdin_cooked_saved = false;
+
+/* libuv defines these for SDKs that predate Windows 10; the mingw-w64
+ * headers this runtime builds against may or may not. */
+#ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
+#define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
+#endif
+
+/* scr_stdin_mode_private.h carries wincon.h's flag values so the mode
+ * decision can be checked on any host; the SDK's names must agree. */
+_Static_assert(SCR_STDIN_CONSOLE_PROCESSED_INPUT == ENABLE_PROCESSED_INPUT,
+               "ENABLE_PROCESSED_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_LINE_INPUT == ENABLE_LINE_INPUT, "ENABLE_LINE_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_ECHO_INPUT == ENABLE_ECHO_INPUT, "ENABLE_ECHO_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_WINDOW_INPUT == ENABLE_WINDOW_INPUT, "ENABLE_WINDOW_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_VIRTUAL_TERMINAL_INPUT == ENABLE_VIRTUAL_TERMINAL_INPUT,
+               "ENABLE_VIRTUAL_TERMINAL_INPUT value");
+
+/* SetConsoleMode with scr_stdin_console_apply's shape. */
+static bool scr_stdin_console_set(void *handle, unsigned mode) {
+  return SetConsoleMode((HANDLE)handle, (DWORD)mode) != 0;
+}
 
 /* The entry mode comes back when the process ends, not only when raw mode
  * is left explicitly: libuv's uv_tty_reset_mode, which Node runs from its
@@ -7977,42 +8113,36 @@ void scr_process_stdin_restore_mode(void) {
   (void)SetConsoleMode(h, scr_stdin_cooked);
 }
 
-void scr_process_stdin_set_raw_mode(bool raw) {
+bool scr_process_stdin_set_raw_mode(bool raw) {
   if (!isatty(0)) {
     const char msg[] = "process.stdin.setRawMode is not a function";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-    return;
+    return false;
   }
-  scr_stdin_raw = raw;
-  /* libuv's uv_tty_set_mode(UV_TTY_MODE_RAW) console half: drop line
-   * buffering, echo, and Ctrl-C cooking; restore the entry mode on the
-   * way back — the termios save/restore shape, translated. */
   HANDLE h = (HANDLE)_get_osfhandle(0);
   DWORD mode;
-  if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return;
+  if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return false;
+  /* libuv's uv_tty_set_mode: raw mode assigns ENABLE_WINDOW_INPUT and
+   * ENABLE_VIRTUAL_TERMINAL_INPUT (retried without the VT flag on consoles
+   * that reject it), and setRawMode(false) assigns the cooked trio. The
+   * mode read here only becomes the entry mode restored at exit. */
   if (raw) {
     if (!scr_stdin_cooked_saved) {
       scr_stdin_cooked = mode;
       scr_stdin_cooked_saved = true;
     }
-    mode &= ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
-    (void)SetConsoleMode(h, mode);
-  } else if (scr_stdin_cooked_saved) {
-    (void)SetConsoleMode(h, scr_stdin_cooked);
+    return scr_stdin_console_apply(scr_stdin_console_set, h, true);
   }
+  if (!scr_stdin_cooked_saved) return true;
+  return scr_stdin_console_apply(scr_stdin_console_set, h, false);
 }
 #elif defined(__wasi__)
 void scr_process_stdin_restore_mode(void) {}
-
-void scr_process_stdin_set_raw_mode(bool raw) {
-  (void)raw;
-  const char msg[] = "process.stdin.setRawMode is not a function";
-  scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-}
 #else
 static SCR_TL struct termios scr_stdin_cooked;
 static SCR_TL struct stat scr_stdin_cooked_stat;
 static SCR_TL bool scr_stdin_cooked_saved = false;
+static SCR_TL struct termios scr_stdin_entry;
 
 /* libuv's uv_tty_reset_mode, which Node runs from its teardown: the mode
  * the terminal was in when raw mode was first entered comes back when the
@@ -8042,40 +8172,140 @@ void scr_process_stdin_restore_mode(void) {
   (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
-void scr_process_stdin_set_raw_mode(bool raw) {
-  if (!isatty(0)) {
+/* libuv's uv_tty_set_mode: the terminal is snapshotted when the session
+ * leaves cooked mode and every raw recipe starts from that snapshot, a mode
+ * the terminal is already in is skipped, and a refused tcgetattr or
+ * tcsetattr (EINTR retried) leaves the recorded mode alone. UV_TTY_MODE_RAW
+ * keeps output processing; UV_TTY_MODE_IO is cfmakeraw, which turns it off. */
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  if (!scr_process_is_tty(0)) {
     const char msg[] = "process.stdin.setRawMode is not a function";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-    return;
+    return false;
   }
-  scr_stdin_raw = raw;
-  if (raw) {
-    struct termios t;
-    if (tcgetattr(0, &t) != 0) return;
+  if (scr_stdin_mode == mode) return true;
+  if (scr_stdin_mode == SCR_STDIN_MODE_COOKED) {
+    int entered;
+    do {
+      entered = tcgetattr(0, &scr_stdin_entry);
+    } while (entered == -1 && errno == EINTR);
+    if (entered != 0) return false;
     if (!scr_stdin_cooked_saved) {
-      /* The descriptor's identity goes with the mode: the restore must not
-       * write it onto a different file that took fd 0 later. A descriptor
-       * that cannot be identified is still made raw, just not restored. */
       struct stat st;
       if (fstat(0, &st) == 0) {
-        scr_stdin_cooked = t;
+        scr_stdin_cooked = scr_stdin_entry;
         scr_stdin_cooked_stat = st;
         scr_stdin_cooked_saved = true;
       }
     }
-    /* libuv uv__tty_make_raw (UV_TTY_MODE_RAW) */
+  }
+  struct termios t = scr_stdin_entry;
+  if (mode == SCR_STDIN_MODE_RAW) {
     t.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
     t.c_oflag |= (tcflag_t)ONLCR;
     t.c_cflag |= (tcflag_t)CS8;
     t.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
     t.c_cc[VMIN] = 1;
     t.c_cc[VTIME] = 0;
-    (void)tcsetattr(0, TCSADRAIN, &t);
-  } else if (scr_stdin_cooked_saved) {
-    (void)tcsetattr(0, TCSADRAIN, &scr_stdin_cooked);
+  } else if (mode == SCR_STDIN_MODE_IO) {
+    t.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    t.c_oflag &= (tcflag_t)~OPOST;
+    t.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    t.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
+    t.c_cflag |= (tcflag_t)CS8;
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
   }
+  int rc;
+  do {
+    rc = tcsetattr(0, TCSADRAIN, &t);
+  } while (rc == -1 && errno == EINTR);
+  return rc == 0;
 }
 #endif /* _WIN32 */
+
+#if defined(_WIN32)
+/* libuv has no binary-safe console mode: uv_tty_set_mode answers UV_ENOTSUP
+ * for UV_TTY_MODE_IO, which the call throws without touching isRaw or
+ * rawMode. */
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  if (mode == SCR_STDIN_MODE_IO) {
+    if (!scr_process_is_tty(0)) {
+      const char msg[] = "process.stdin.setRawMode is not a function";
+      scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+      return false;
+    }
+    scr_stdin_set_raw_fail("ENOTSUP", -4049);
+    return false;
+  }
+  return scr_process_stdin_set_raw_mode(mode == SCR_STDIN_MODE_RAW);
+}
+#elif defined(__wasi__)
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  (void)mode;
+  const char msg[] = "process.stdin.setRawMode is not a function";
+  scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+  return false;
+}
+#endif
+
+/* The one place a setRawMode call lands: the platform arm applies the state,
+ * and the mode is recorded for isRaw and rawMode only when it took. */
+static void scr_stdin_enter(ScrStdinMode mode) {
+  if (!scr_stdin_platform_enter(mode)) return;
+  scr_stdin_mode = mode;
+}
+
+/* The mode a string argument names, or false when it names none. */
+static bool scr_stdin_mode_named(const ScrStr *mode, ScrStdinMode *out) {
+  if (mode->len == 3 && memcmp(mode->data, "raw", 3) == 0) *out = SCR_STDIN_MODE_RAW;
+  else if (mode->len == 2 && memcmp(mode->data, "io", 2) == 0) *out = SCR_STDIN_MODE_IO;
+  else return false;
+  return true;
+}
+
+/* errors.js's ERR_INVALID_ARG_VALUE for a mode string that names no mode. */
+static void scr_stdin_mode_argument_fail(const ScrStr *mode) {
+  ScrStr *shown = scr_str_inspect_value((ScrStr *)mode);
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "The argument 'mode' must be true, false, 'raw', or 'io'. Received ");
+  scr_jb_put_str(&b, shown);
+  ScrStr *msg = scr_jb_finish(&b);
+  scr_str_release(shown);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_ARG_VALUE");
+  scr_str_release(msg);
+}
+
+void scr_process_stdin_set_raw_mode_bool(bool raw) {
+  scr_stdin_enter(raw ? SCR_STDIN_MODE_RAW : SCR_STDIN_MODE_COOKED);
+}
+
+/* A string argument checks the member first, as Node does: on a pipe the
+ * call is the is-not-a-function TypeError whatever the string says. */
+void scr_process_stdin_set_raw_mode_named(const ScrStr *mode) {
+  if (!scr_process_is_tty(0)) {
+    const char msg[] = "process.stdin.setRawMode is not a function";
+    scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+    return;
+  }
+  ScrStdinMode selected;
+  if (!scr_stdin_mode_named(mode, &selected)) {
+    scr_stdin_mode_argument_fail(mode);
+    return;
+  }
+  scr_stdin_enter(selected);
+}
+
+/* The dynamic call: a string argument names a mode (or is Node's
+ * ERR_INVALID_ARG_VALUE), and every other value is Node's truthiness. */
+void scr_process_stdin_set_raw_mode_value(const ScrDyn *mode) {
+  if (mode->kind == SCR_DYN_STR) {
+    scr_process_stdin_set_raw_mode_named(mode->v.str);
+    return;
+  }
+  scr_process_stdin_set_raw_mode_bool(scr_dyn_truthy(mode));
+}
 
 /* Node's destroy() tears down the stream: the events unit (scr_events.c)
  * drops every stdin listener, stops watching fd 0, and ends a running
@@ -13048,13 +13278,22 @@ static bool scr_crypto_is_object(const ScrDyn *value) {
   }
 }
 
-/* An own option, or NULL when absent or undefined. Options other than
- * plain objects carry none of the digest options; the entry points
- * materialize typed objects first. */
-static const ScrDyn *scr_crypto_option(const ScrDyn *options, const char *key) {
+/* An option read the way JavaScript reads it, for an options bag that is a
+ * plain checked-dynamic object: an own data property answers directly, an own
+ * accessor runs its getter with the bag as receiver, and an inherited member is
+ * found on the prototype chain. Bags of other kinds carry none of the digest
+ * options. Absent and `undefined` answer NULL, as does a read whose getter
+ * threw: that read leaves its exception pending, so the reader answers with it
+ * instead of throwing an error of its own. The result is owned (+1) and every
+ * reader releases it. */
+static ScrDyn *scr_crypto_option(const ScrDyn *options, const char *key) {
   if (options->kind != SCR_DYN_OBJ) return NULL;
-  const ScrDyn *value = scr_dyn_obj_get(options, key, strlen(key));
-  return value && value->kind != SCR_DYN_UNDEF ? value : NULL;
+  ScrDyn *value = scr_dyn_option_read(options, key, strlen(key));
+  if (value == NULL || value->kind == SCR_DYN_UNDEF) {
+    scr_dyn_release(value);
+    return NULL;
+  }
+  return value;
 }
 
 /* Node's normalizeCShakeParameter(): a string or ArrayBuffer/view without
@@ -13121,9 +13360,14 @@ static bool scr_crypto_cshake_options(const ScrDyn *options, bool *present) {
   static const char *const keys[2][2] = {{"functionName", "options.functionName"},
                                          {"customization", "options.customization"}};
   for (int i = 0; i < 2; i++) {
-    const ScrDyn *value = scr_crypto_option(options, keys[i][0]);
-    if (!value) continue;
-    if (!scr_crypto_cshake_param(value, keys[i][1])) return false;
+    ScrDyn *value = scr_crypto_option(options, keys[i][0]);
+    if (!value) {
+      if (scr_exc_pending()) return false;
+      continue;
+    }
+    bool ok = scr_crypto_cshake_param(value, keys[i][1]);
+    scr_dyn_release(value);
+    if (!ok) return false;
     *present = true;
   }
   return true;
@@ -13149,9 +13393,11 @@ static bool scr_crypto_output_length(const ScrDyn *options, const char *name, bo
                                      double *length) {
   *present = false;
   if (!scr_crypto_is_object(options)) return true;
-  const ScrDyn *value = scr_crypto_option(options, "outputLength");
-  if (!value) return true;
-  if (!scr_crypto_uint32(value, name, length)) return false;
+  ScrDyn *value = scr_crypto_option(options, "outputLength");
+  if (!value) return !scr_exc_pending();
+  bool ok = scr_crypto_uint32(value, name, length);
+  scr_dyn_release(value);
+  if (!ok) return false;
   *present = true;
   return true;
 }
@@ -13183,6 +13429,10 @@ ScrCryptoHash *scr_crypto_hash_new_opts(ScrStr *alg, ScrDyn *options) {
   return hash;
 }
 
+/* createHmac after the options.encoding read, whose name `encoding` borrows. */
+static ScrCryptoHash *scr_crypto_hmac_new_key(ScrStr *alg, ScrDyn *key, ScrDyn *options,
+                                              const ScrStr *encoding);
+
 /* createHmac(algorithm, key, options): Node's options.encoding and
  * prepareSecretKey checks (a KeyObject's bytes are the key), then the
  * digest lookup. */
@@ -13194,15 +13444,24 @@ ScrCryptoHash *scr_crypto_hmac_new_dyn(ScrStr *alg, ScrDyn *key, ScrDyn *options
     scr_dyn_release(value);
     return result;
   }
-  const ScrStr *encoding = NULL;
-  const ScrDyn *option = scr_crypto_option(options, "encoding");
-  if (option && option->kind != SCR_DYN_NULL) {
-    if (option->kind != SCR_DYN_STR) {
-      scr_dyn_prop_type_fail("options.encoding", "of type string", option);
-      return NULL;
-    }
-    encoding = option->v.str;
+  /* Node reads options.encoding first, so a getter runs, and may throw,
+   * before the key is looked at. */
+  ScrDyn *option = scr_crypto_option(options, "encoding");
+  if (!option && scr_exc_pending()) return NULL;
+  if (option && option->kind != SCR_DYN_NULL && option->kind != SCR_DYN_STR) {
+    scr_dyn_prop_type_fail("options.encoding", "of type string", option);
+    scr_dyn_release(option);
+    return NULL;
   }
+  const ScrStr *encoding = option && option->kind == SCR_DYN_STR ? option->v.str : NULL;
+  ScrCryptoHash *result = scr_crypto_hmac_new_key(alg, key, options, encoding);
+  scr_dyn_release(option);
+  return result;
+}
+
+/* createHmac after the options.encoding read, whose name `encoding` borrows. */
+static ScrCryptoHash *scr_crypto_hmac_new_key(ScrStr *alg, ScrDyn *key, ScrDyn *options,
+                                              const ScrStr *encoding) {
   if (key->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *value = scr_dyn_typed_ref_materialize(key);
     if (!value) return NULL;
@@ -13635,7 +13894,98 @@ static void scr_crypto_mac_digest_required(void) {
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg, sizeof msg - 1, "ERR_INVALID_ARG_VALUE");
 }
 
-/* createMac(algorithm, key[, options]). */
+/* createMac's extended options, read as Node's provider_mac createMac() reads
+ * them: digest first, then cipher, then iv, customization and salt, then
+ * outputLength. Each is an ordinary property get, so an accessor runs with the
+ * options bag as receiver, an inherited member answers from the prototype
+ * chain, and a throwing getter's exception is the one the caller reports. */
+typedef struct ScrCryptoMacOptions {
+  ScrDyn *digest; /* options.digest (+1); NULL when absent */
+  bool has_cipher;
+  bool has_iv;
+  bool has_customization;
+  bool has_salt;
+  bool has_output_length;
+  double output_length;
+} ScrCryptoMacOptions;
+
+static void scr_crypto_mac_options_drop(ScrCryptoMacOptions *read) {
+  scr_dyn_release(read->digest);
+  memset(read, 0, sizeof *read);
+}
+
+/* Reads every extended option, dropping the reads it made when one of them
+ * throws or fails its check. False with that error pending. */
+static bool scr_crypto_mac_options(const ScrDyn *options, ScrCryptoMacOptions *read) {
+  memset(read, 0, sizeof *read);
+  ScrDyn *option = scr_crypto_option(options, "digest");
+  if (!option && scr_exc_pending()) return false;
+  if (option) {
+    bool ok = scr_crypto_mac_name_ok(option, "options.digest");
+    if (ok) {
+      read->digest = option; /* the read's reference moves into `read` */
+    } else {
+      scr_dyn_release(option);
+      return false;
+    }
+  }
+  option = scr_crypto_option(options, "cipher");
+  if (!option && scr_exc_pending()) {
+    scr_crypto_mac_options_drop(read);
+    return false;
+  }
+  if (option) {
+    bool ok = scr_crypto_mac_name_ok(option, "options.cipher");
+    scr_dyn_release(option);
+    if (!ok) {
+      scr_crypto_mac_options_drop(read);
+      return false;
+    }
+    read->has_cipher = true;
+  }
+  static const char *const bytes_options[3] = {"iv", "customization", "salt"};
+  bool *const bytes_flags[3] = {&read->has_iv, &read->has_customization, &read->has_salt};
+  for (int i = 0; i < 3; i++) {
+    option = scr_crypto_option(options, bytes_options[i]);
+    if (!option) {
+      if (!scr_exc_pending()) continue;
+      scr_crypto_mac_options_drop(read);
+      return false;
+    }
+    bool ok = option->kind == SCR_DYN_BYTES || scr_buffer_storage_is(option);
+    if (!ok) {
+      char argname[32];
+      snprintf(argname, sizeof argname, "options.%s", bytes_options[i]);
+      scr_dyn_prop_type_fail(argname,
+                             "an instance of ArrayBuffer, Buffer, TypedArray, or DataView", option);
+    } else {
+      *bytes_flags[i] = true;
+    }
+    scr_dyn_release(option);
+    if (!ok) {
+      scr_crypto_mac_options_drop(read);
+      return false;
+    }
+  }
+  option = scr_crypto_option(options, "outputLength");
+  if (!option && scr_exc_pending()) {
+    scr_crypto_mac_options_drop(read);
+    return false;
+  }
+  if (option) {
+    bool ok = scr_crypto_uint32(option, "options.outputLength", &read->output_length);
+    scr_dyn_release(option);
+    if (!ok) {
+      scr_crypto_mac_options_drop(read);
+      return false;
+    }
+    read->has_output_length = true;
+  }
+  return true;
+}
+
+/* createMac(algorithm, key[, options]). The options' reads are dropped on
+ * every answer, and the key's bytes are released once the MAC holds them. */
 ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) {
   if (algorithm->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *value = scr_dyn_typed_ref_materialize(algorithm);
@@ -13646,10 +13996,6 @@ ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) 
   }
   if (!scr_crypto_mac_name_ok(algorithm, "algorithm")) return NULL;
   const ScrStr *name = algorithm->v.str;
-  const ScrDyn *digest = NULL;
-  bool has_cipher = false, has_iv = false, has_customization = false, has_salt = false;
-  bool has_output_length = false;
-  double output_length = 0;
   if (options->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *value = scr_dyn_typed_ref_materialize(options);
     if (!value) return NULL;
@@ -13657,6 +14003,7 @@ ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) 
     scr_dyn_release(value);
     return result;
   }
+  ScrCryptoMacOptions read = {0};
   if (options->kind != SCR_DYN_UNDEF) {
     /* Node's validateObject refuses arrays (allowArray defaults to false)
      * but accepts any other object, including a Buffer or a Date. */
@@ -13664,44 +14011,14 @@ ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) 
       scr_dyn_arg_type_fail("options", "of type object", options);
       return NULL;
     }
-    const ScrDyn *option = scr_crypto_option(options, "digest");
-    if (option) {
-      if (!scr_crypto_mac_name_ok(option, "options.digest")) return NULL;
-      digest = option;
-    }
-    option = scr_crypto_option(options, "cipher");
-    if (option) {
-      if (!scr_crypto_mac_name_ok(option, "options.cipher")) return NULL;
-      has_cipher = true;
-    }
-    static const char *const bytes_options[3] = {"iv", "customization", "salt"};
-    bool *const bytes_flags[3] = {&has_iv, &has_customization, &has_salt};
-    for (int i = 0; i < 3; i++) {
-      option = scr_crypto_option(options, bytes_options[i]);
-      if (!option) continue;
-      if (option->kind != SCR_DYN_BYTES && !scr_buffer_storage_is(option)) {
-        char argname[32];
-        snprintf(argname, sizeof argname, "options.%s", bytes_options[i]);
-        scr_dyn_prop_type_fail(
-            argname, "an instance of ArrayBuffer, Buffer, TypedArray, or DataView", option);
-        return NULL;
-      }
-      *bytes_flags[i] = true;
-    }
-    option = scr_crypto_option(options, "outputLength");
-    if (option) {
-      double length;
-      if (!scr_crypto_uint32(option, "options.outputLength", &length)) return NULL;
-      output_length = length;
-      has_output_length = true;
-    }
+    if (!scr_crypto_mac_options(options, &read)) return NULL;
   }
+  ScrDyn *box = NULL;
   ScrBytes *bytes = scr_crypto_mac_key(key);
-  if (!bytes) return NULL;
+  if (!bytes) goto done;
   if (!scr_crypto_mac_known(name)) {
     scr_crypto_invalid_mac(name);
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
   bool kmac256 = false;
   bool kmac = scr_digest_name_is(name->data, name->len, "kmac128") ||
@@ -13717,43 +14034,38 @@ ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) 
      * with the algorithm name as the caller wrote it. */
     static const char *const unsupported[4] = {"options.digest", "options.cipher", "options.iv",
                                                "options.salt"};
-    bool const present[4] = {digest != NULL, has_cipher, has_iv, has_salt};
+    bool const present[4] = {read.digest != NULL, read.has_cipher, read.has_iv, read.has_salt};
     for (int i = 0; i < 4; i++) {
       if (!present[i]) continue;
       scr_crypto_mac_option_unsupported(unsupported[i], name);
-      scr_bytes_release(bytes);
-      return NULL;
+      goto done;
     }
-    double out = has_output_length ? output_length : kmac256 ? 64 : 32;
+    double out = read.has_output_length ? read.output_length : kmac256 ? 64 : 32;
     /* OpenSSL's KMAC refuses output lengths above 2^21 - 1 bytes. */
     if (out > 2097151) {
       scr_crypto_mac_output_length();
-      scr_bytes_release(bytes);
-      return NULL;
+      goto done;
     }
     ScrBytes *custom = NULL;
-    if (has_customization) {
-      const ScrDyn *option = scr_crypto_option(options, "customization");
+    if (read.has_customization) {
+      ScrDyn *option = scr_crypto_option(options, "customization");
+      if (!option && scr_exc_pending()) goto done;
       custom = option ? scr_bytes_buffer_source(option) : NULL;
-      if (!custom) {
-        scr_bytes_release(bytes);
-        return NULL;
-      }
+      scr_dyn_release(option);
+      if (!custom) goto done;
       /* The provider sets the customization before the key, so a too-long
        * customization reports first. */
       if (scr_bytes_byte_len(custom) > 512) {
         scr_bytes_release(custom);
-        scr_bytes_release(bytes);
         scr_crypto_mac_custom_length();
-        return NULL;
+        goto done;
       }
     }
     size_t keylen = (size_t)scr_bytes_byte_len(bytes);
     if (keylen < 4 || keylen > 512) {
       scr_bytes_release(custom);
       scr_crypto_mac_key_length();
-      scr_bytes_release(bytes);
-      return NULL;
+      goto done;
     }
     ScrCryptoHash *mac = calloc(1, sizeof *mac);
     if (!mac) scr_trap("scriptc: out of memory\n");
@@ -13766,52 +14078,49 @@ ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) 
                   custom ? custom->data : NULL,
                   custom ? (size_t)scr_bytes_byte_len(custom) : 0);
     scr_bytes_release(custom);
-    scr_bytes_release(bytes);
     scr_crypto_mac_dyn_install();
-    ScrDyn *box = scr_dyn_new_handle(mac, SCR_DYNH_MAC);
+    box = scr_dyn_new_handle(mac, SCR_DYNH_MAC);
     scr_crypto_hash_release(mac);
-    return box;
+    goto done;
   }
   if (!scr_digest_name_is(name->data, name->len, "hmac")) {
     static const char msg[] =
         "createMac algorithms other than \"hmac\" have no native lowering; use createHmac()";
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
-  if (!digest) {
+  if (!read.digest) {
     scr_crypto_mac_digest_required();
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
   static const char *const extended[5] = {
       "options.cipher", "options.iv", "options.customization", "options.salt", "options.outputLength"};
-  bool const present[5] = {has_cipher, has_iv, has_customization, has_salt, has_output_length};
+  bool const present[5] = {read.has_cipher, read.has_iv, read.has_customization, read.has_salt,
+                           read.has_output_length};
   for (int i = 0; i < 5; i++) {
     if (!present[i]) continue;
     scr_crypto_mac_option_unsupported(extended[i], name);
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
   ScrDigestAlg kind;
-  if (!scr_digest_mac_alg(digest->v.str->data, digest->v.str->len, &kind)) {
+  if (!scr_digest_mac_alg(read.digest->v.str->data, read.digest->v.str->len, &kind)) {
     scr_crypto_mac_digest_unsupported();
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
   if (scr_digest_info[kind].xof) {
     static const char msg[] = "Failed to initialize MAC";
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_CRYPTO_OPERATION_FAILED");
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
   ScrCryptoHash *mac =
       scr_crypto_hash_alloc(kind, true, bytes->data, (size_t)scr_bytes_byte_len(bytes));
-  scr_bytes_release(bytes);
   mac->mac = true;
   scr_crypto_mac_dyn_install();
-  ScrDyn *box = scr_dyn_new_handle(mac, SCR_DYNH_MAC);
+  box = scr_dyn_new_handle(mac, SCR_DYNH_MAC);
   scr_crypto_hash_release(mac);
+done:
+  scr_bytes_release(bytes);
+  scr_crypto_mac_options_drop(&read);
   return box;
 }
 
@@ -13937,38 +14246,14 @@ static ScrDyn *scr_hash_oneshot_raw(const ScrStr *alg, const unsigned char *data
   return result;
 }
 
-/* crypto.hash(algorithm, input, options) over any input and options, in
- * Node's validation order. */
-ScrDyn *scr_crypto_hash_oneshot(ScrStr *alg, ScrDyn *input, ScrDyn *options) {
-  if (input->kind == SCR_DYN_TYPED_REF || options->kind == SCR_DYN_TYPED_REF) {
-    bool data = input->kind == SCR_DYN_TYPED_REF;
-    ScrDyn *value = scr_dyn_typed_ref_materialize(data ? input : options);
-    if (!value) return NULL;
-    ScrDyn *result = data ? scr_crypto_hash_oneshot(alg, value, options)
-                          : scr_crypto_hash_oneshot(alg, input, value);
-    scr_dyn_release(value);
-    return result;
-  }
-  if (input->kind != SCR_DYN_STR && input->kind != SCR_DYN_BYTES) {
-    scr_dyn_arg_type_fail("input", "of type string or an instance of Buffer, TypedArray, or DataView",
-                          input);
-    return NULL;
-  }
-  const ScrDyn *encoding = NULL;
-  bool has_length = false, cshake = false;
+/* crypto.hash after its options bag is read. `encoding` is the outputEncoding
+ * value (or the options string itself), `length_value` the outputLength value,
+ * both borrowed from the caller's reads; Node validates them in that order,
+ * after the cSHAKE options. */
+static ScrDyn *scr_crypto_hash_oneshot_values(ScrStr *alg, ScrDyn *input, const ScrDyn *encoding,
+                                              const ScrDyn *length_value, bool cshake) {
+  bool has_length = false;
   double length = 0;
-  const ScrDyn *length_value = NULL;
-  if (options->kind == SCR_DYN_STR) {
-    encoding = options;
-  } else if (options->kind != SCR_DYN_UNDEF) {
-    if (options->kind == SCR_DYN_ARR || !scr_crypto_is_object(options)) {
-      scr_dyn_arg_type_fail("options", "of type object", options);
-      return NULL;
-    }
-    length_value = scr_crypto_option(options, "outputLength");
-    encoding = scr_crypto_option(options, "outputEncoding");
-    if (!scr_crypto_cshake_options(options, &cshake)) return NULL;
-  }
   int name = SCR_CRYPTO_HEX;
   if (encoding && encoding->kind != SCR_DYN_NULL &&
       !(encoding->kind == SCR_DYN_STR && encoding->v.str->len == 3 &&
@@ -14001,6 +14286,54 @@ ScrDyn *scr_crypto_hash_oneshot(ScrStr *alg, ScrDyn *input, ScrDyn *options) {
   SCR_BYTES_SNAPSHOT(data);
   return scr_hash_oneshot_raw(alg, data->data, (size_t)scr_bytes_byte_len(data), name, cshake,
                               has_length, length);
+}
+
+/* crypto.hash(algorithm, input, options) over any input and options, in
+ * Node's validation order. */
+ScrDyn *scr_crypto_hash_oneshot(ScrStr *alg, ScrDyn *input, ScrDyn *options) {
+  if (input->kind == SCR_DYN_TYPED_REF || options->kind == SCR_DYN_TYPED_REF) {
+    bool data = input->kind == SCR_DYN_TYPED_REF;
+    ScrDyn *value = scr_dyn_typed_ref_materialize(data ? input : options);
+    if (!value) return NULL;
+    ScrDyn *result = data ? scr_crypto_hash_oneshot(alg, value, options)
+                          : scr_crypto_hash_oneshot(alg, input, value);
+    scr_dyn_release(value);
+    return result;
+  }
+  if (input->kind != SCR_DYN_STR && input->kind != SCR_DYN_BYTES) {
+    scr_dyn_arg_type_fail("input", "of type string or an instance of Buffer, TypedArray, or DataView",
+                          input);
+    return NULL;
+  }
+  /* A string options is the output encoding itself. */
+  if (options->kind == SCR_DYN_STR)
+    return scr_crypto_hash_oneshot_values(alg, input, options, NULL, false);
+  if (options->kind == SCR_DYN_UNDEF)
+    return scr_crypto_hash_oneshot_values(alg, input, NULL, NULL, false);
+  if (options->kind == SCR_DYN_ARR || !scr_crypto_is_object(options)) {
+    scr_dyn_arg_type_fail("options", "of type object", options);
+    return NULL;
+  }
+  /* Node reads outputLength, then outputEncoding, then the cSHAKE options,
+   * each an ordinary property get: a getter runs here, and its throw is the
+   * error the caller sees. */
+  ScrDyn *length_value = scr_crypto_option(options, "outputLength");
+  if (!length_value && scr_exc_pending()) return NULL;
+  ScrDyn *encoding = scr_crypto_option(options, "outputEncoding");
+  if (!encoding && scr_exc_pending()) {
+    scr_dyn_release(length_value);
+    return NULL;
+  }
+  bool cshake = false;
+  if (!scr_crypto_cshake_options(options, &cshake)) {
+    scr_dyn_release(encoding);
+    scr_dyn_release(length_value);
+    return NULL;
+  }
+  ScrDyn *result = scr_crypto_hash_oneshot_values(alg, input, encoding, length_value, cshake);
+  scr_dyn_release(encoding);
+  scr_dyn_release(length_value);
+  return result;
 }
 
 /* Each argument with a typed-ref box materialized (+1); plain values are
@@ -14701,6 +15034,7 @@ int (*scr_crypto_crypto_key_info)(const ScrDyn *value, const unsigned char **byt
  * is deprecated. scr_async_dyn.c, which owns the process-warning channel
  * and which every program holding a CryptoKey links, installs it. */
 void (*scr_crypto_deprecate_crypto_key)(void) = NULL;
+void (*scr_crypto_deprecate_non_extractable_from)(void) = NULL;
 
 void scr_crypto_invalid_key_object_type(bool private_key) {
   scr_throw_error_msg_code(SCR_ERR_TYPE,

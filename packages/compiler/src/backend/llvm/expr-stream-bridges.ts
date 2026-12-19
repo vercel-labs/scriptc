@@ -2,10 +2,12 @@ import { typedRefConstructor } from "./shapes.js";
 /* Focused LLVM expression emission extracted from emitter.ts. */
 import { InternalCompilerError } from "../../errors.js";
 import { streamRooted, streamTypedRefEligible, undefinedArmTag } from "../../ir/analysis.js";
+import { wtf8Bytes } from "../literals.js";
 import {
   type IrRecordShape,
   type IrType,
   CLASS_ATTRIBUTES,
+  CLASS_FIELD_ATTRIBUTES_PREFIX,
   DYN_CLASS_PROPERTIES,
   RUNTIME_STREAM_CLASSES,
   SYMBOL_T,
@@ -461,9 +463,6 @@ export function streamTypedRefCommitAdapter(
       host.declare(`declare ptr @scr_dyn_new_obj()`);
       host.declare(`declare ptr @scr_dyn_copy_property_descriptors(ptr, ptr)`);
       host.declare(`declare void @scr_dyn_release_v(ptr)`);
-      host.declare(`declare ptr @scr_str_new(ptr, ${host.sizeType})`);
-      host.declare(`declare void @scr_str_release(ptr)`);
-      host.declare(`declare void @scr_dyn_key_delete(ptr, ptr, i1 zeroext)`);
       // The view of a sealed or frozen instance holds its fields as
       // non-configurable entries, which the bag copies.
       const withAttributes = meta.def.fields.some((field) => field.name === CLASS_ATTRIBUTES);
@@ -471,10 +470,31 @@ export function streamTypedRefCommitAdapter(
       if (meta.def.tracksOwnFields) {
         host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
         host.declare(`declare void @${placeholderSet}(ptr, ptr, ${host.sizeType}, ptr)`);
-      } else if (withAttributes) host.declare(`declare void @scr_dyn_obj_delete_field(ptr, ptr)`);
+      }
+      // A bag without own-field tracking drops the native fields while it
+      // copies the view, so the copy never adds an entry only to delete it
+      // again. With the integrity word, a non-configurable field goes too.
+      const excluded = meta.def.tracksOwnFields
+        ? []
+        : fields.filter((field) => !symbols.has(field.name));
+      const exceptNames = `@${commit}_except`;
+      const copyExcept = withAttributes
+        ? "scr_dyn_copy_property_descriptors_except_fields"
+        : "scr_dyn_copy_property_descriptors_except";
+      if (excluded.length > 0) {
+        host.declare(`declare ptr @${copyExcept}(ptr, ptr, ptr, ${host.sizeType})`);
+        host.resolveThunkDefs.push(
+          `${exceptNames} = internal constant [${excluded.length} x ptr] [${excluded
+            .map((field) => `ptr ${host.internLiteral(field.name)}`)
+            .join(", ")}]`,
+          ``,
+        );
+      }
       lines.push(
         `  %bag = call ptr @scr_dyn_new_obj()`,
-        `  %bag_copy = call ptr @scr_dyn_copy_property_descriptors(ptr %bag, ptr %d)`,
+        excluded.length > 0
+          ? `  %bag_copy = call ptr @${copyExcept}(ptr %bag, ptr %d, ptr ${exceptNames}, ${host.sizeType} ${excluded.length})`
+          : `  %bag_copy = call ptr @scr_dyn_copy_property_descriptors(ptr %bag, ptr %d)`,
         `  call void @scr_dyn_release_v(ptr %bag_copy)`,
         ...host.pendingTestLines("%bag_pending"),
         `  br i1 %bag_pending, label %bag_fail, label %bag_keys`,
@@ -497,10 +517,10 @@ export function streamTypedRefCommitAdapter(
           `  call void @scr_dyn_release_v(ptr %with_prototype)`,
         );
       }
-      fields
-        .filter((field) => !symbols.has(field.name))
-        .forEach((field, index) => {
-          if (meta.def.tracksOwnFields)
+      if (meta.def.tracksOwnFields)
+        fields
+          .filter((field) => !symbols.has(field.name))
+          .forEach((field, index) => {
             lines.push(
               `  %bag_field${index} = call ptr @scr_dyn_obj_get(ptr %bag, ptr ${host.cstr(field.name)}, ${host.sizeType} ${Buffer.byteLength(field.name, "utf8")})`,
               `  %bag_present${index} = icmp ne ptr %bag_field${index}, null`,
@@ -512,15 +532,7 @@ export function streamTypedRefCommitAdapter(
               `  br label %bag_field${index}_after`,
               `bag_field${index}_after:`,
             );
-          else
-            lines.push(
-              `  %bag_key${index} = call ptr @scr_str_new(ptr ${host.cstr(field.name)}, ${host.sizeType} ${Buffer.byteLength(field.name, "utf8")})`,
-              withAttributes
-                ? `  call void @scr_dyn_obj_delete_field(ptr %bag, ptr %bag_key${index})`
-                : `  call void @scr_dyn_key_delete(ptr %bag, ptr %bag_key${index}, i1 zeroext false)`,
-              `  call void @scr_str_release(ptr %bag_key${index})`,
-            );
-        });
+          });
       if (symbols.size > 0)
         host.declare(
           meta.def.tracksOwnFields
@@ -929,7 +941,7 @@ export function streamTypedRefMaterializeAdapter(
         `llvm emitter bug: typed-ref materialize of unknown class ${t.className}`,
       );
     }
-    if (adapter.classOps !== undefined) liveClassOps(host, snapshot, meta);
+    if (adapter.classOps !== undefined) liveClassOps(host, snapshot, meta, streamView !== null);
     if (adapter.bagClassOps !== undefined) liveBagClassOps(host, snapshot, meta, t);
     // Every class below a stream class whose view is the runtime's alone
     // has that same view.
@@ -1862,7 +1874,12 @@ function liveClassOpsEligible(meta: LlClassMeta): boolean {
  * plus `constructor`. A hierarchy's table resolves the instance's exact
  * class first, like the materializer, since an instance seen through a base
  * type still has its own class's prototype. */
-function liveClassOps(host: LlvmEmitterContext, snapshot: string, meta: LlClassMeta): void {
+function liveClassOps(
+  host: LlvmEmitterContext,
+  snapshot: string,
+  meta: LlClassMeta,
+  streamView: boolean,
+): void {
   const ops = `${snapshot}_cops`;
   const names = `${snapshot}_cnames`;
   const members = ["constructor"];
@@ -1875,6 +1892,58 @@ function liveClassOps(host: LlvmEmitterContext, snapshot: string, meta: LlClassM
   const descendants = (current: LlClassMeta): LlClassMeta[] =>
     current.children.flatMap((child) => [child, ...descendants(child)]);
   const subclasses = meta.hierarchy ? descendants(meta).filter(liveClassOpsEligible) : [];
+  // The scalar extras fast path answers a key that no declared member, method
+  // or accessor claims, and that no view prototype answers, from the
+  // instance's property bag alone (scr_class_extra_state). It stays off for
+  // any class whose view another materializer builds.
+  const bagField = meta.def.fields.some((field) => field.name === DYN_CLASS_PROPERTIES);
+  const descendantsAll = meta.hierarchy ? descendants(meta) : [];
+  const exactCovers = descendantsAll.every(
+    (child) =>
+      liveClassOpsEligible(child) &&
+      host.liveDynRefAdapter({ kind: "object", className: child.def.name }).classOps !== undefined,
+  );
+  const extrasFast =
+    bagField &&
+    !streamView &&
+    !streamRooted(meta) &&
+    meta.root.def.name !== "%Error" &&
+    !meta.def.tracksOwnFields &&
+    !meta.def.fields.some(
+      (field) =>
+        field.name === CLASS_ATTRIBUTES || field.name.startsWith(CLASS_FIELD_ATTRIBUTES_PREFIX),
+    ) &&
+    exactCovers;
+  let extrasCount = 0;
+  let extrasNames = "null";
+  let extrasBag = "null";
+  if (extrasFast) {
+    // The runtime looks a name up by the bytes of the string it holds, so the
+    // order is the WTF-8 bytes' (a lone surrogate keeps its own three bytes).
+    const viewFields = classViewFields(meta)
+      .map((field) => field.name)
+      .sort((a, b) => {
+        const left = wtf8Bytes(a);
+        const right = wtf8Bytes(b);
+        return left.length - right.length || Buffer.compare(left, right);
+      });
+    extrasCount = viewFields.length;
+    extrasNames = `@${snapshot}_ffields`;
+    extrasBag = `@${snapshot}_cbag`;
+    host.resolveThunkDefs.push(
+      viewFields.length === 0
+        ? `${extrasNames} = internal constant [0 x ptr] zeroinitializer`
+        : `${extrasNames} = internal constant [${viewFields.length} x ptr] [${viewFields
+            .map((name) => `ptr ${host.internLiteral(name)}`)
+            .join(", ")}]`,
+      `define internal ptr ${extrasBag}(ptr %p) ${FN_ATTRS} { ; property bag slot of ${llvmCommentText(meta.def.name)}`,
+      `entry:`,
+      `  %slot = getelementptr inbounds %${classStructSym(meta.def.name)}, ptr %p, i64 0, i32 ${classFieldIndex(meta, DYN_CLASS_PROPERTIES).index}`,
+      `  ret ptr %slot`,
+      `}`,
+      ``,
+    );
+  }
   let exact = "null";
   if (subclasses.length > 0) {
     exact = `@${snapshot}_cexact`;
@@ -1967,7 +2036,7 @@ function liveClassOps(host: LlvmEmitterContext, snapshot: string, meta: LlClassM
   }
   host.resolveThunkDefs.push(
     `@${names} = internal constant [${members.length} x ptr] [${literals.join(", ")}]`,
-    `@${ops} = internal constant { ptr, ${host.sizeType}, ptr, ptr, ptr, ${host.sizeType}, ptr, ptr } { ptr ${exact}, ${host.sizeType} ${members.length}, ptr @${names}, ptr ${className}, ptr ${stringTag}, ${host.sizeType} ${accessors.length}, ptr ${accessorNames}, ptr ${accessorGet} }`,
+    `@${ops} = internal constant { ptr, ${host.sizeType}, ptr, ptr, ptr, ${host.sizeType}, ptr, ptr, ${host.sizeType}, ptr, ptr } { ptr ${exact}, ${host.sizeType} ${members.length}, ptr @${names}, ptr ${className}, ptr ${stringTag}, ${host.sizeType} ${accessors.length}, ptr ${accessorNames}, ptr ${accessorGet}, ${host.sizeType} ${extrasCount}, ptr ${extrasNames}, ptr ${extrasBag} }`,
     ``,
   );
 }

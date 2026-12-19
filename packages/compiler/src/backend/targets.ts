@@ -128,6 +128,33 @@ export function executableStripLinkerArgs(platform: string, strip: boolean): str
   }
 }
 
+/** Export exactly the Node-API ABI from the executable's dynamic symbol
+ * table: a `.node` addon leaves napi_* undefined and the loader resolves
+ * them against the host process, so they must be visible to the dynamic
+ * linker even though no program object references them. `--gc-sections`
+ * alone would otherwise drop every one. The patterns cover the napi_* and
+ * node_api_* families only: an unrelated scr_* symbol stays private, unlike
+ * `-rdynamic`, which would export the whole runtime and widen every
+ * program's symbol table.
+ *
+ * ELF (lld and GNU ld) and Mach-O (ld64) accept glob patterns on their
+ * export flags. Windows needs no flag: the unit marks every definition
+ * `__declspec(dllexport)`, which the MinGW driver-as-linker honors for an
+ * executable's export directory. */
+export function executableNapiLinkerArgs(platform: string, napi: boolean): string[] {
+  if (!napi) return [];
+  switch (platform) {
+    case "linux":
+      return ["-Wl,--export-dynamic-symbol=napi_*", "-Wl,--export-dynamic-symbol=node_api_*"];
+    case "darwin":
+      return ["-Wl,-exported_symbol,_napi_*", "-Wl,-exported_symbol,_node_api_*"];
+    case "win32":
+      return [];
+    default:
+      throw new Error(`Node-API addon loading is not supported for the ${platform} platform`);
+  }
+}
+
 /** Why a `--static` request cannot be linked, or null when it can. A glibc
  * executable links statically only through the host's clang driver: zig,
  * which links cross-compiled glibc targets, links glibc dynamically. */
@@ -289,6 +316,20 @@ const X64_COFF_LAYOUT =
 const ARM64_COFF_LAYOUT =
   "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32";
 const WASI_LAYOUT = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
+
+/** The data layout of an LLVM target triple's target, for a build naming a
+ * triple this host has no NativeTargetSpec for: the module header must name
+ * the alignments its emission used. */
+export function dataLayoutForTriple(triple: string): string | undefined {
+  const value = triple.toLowerCase();
+  const arm = value.startsWith("aarch64") || value.startsWith("arm64");
+  if (value.includes("apple")) return arm ? ARM64_DARWIN_LAYOUT : X64_DARWIN_LAYOUT;
+  if (value.includes("windows")) return X64_COFF_LAYOUT;
+  if (value.includes("wasi")) return WASI_LAYOUT;
+  if (value.includes("linux"))
+    return arm ? ARM64_ELF_LAYOUT : value.includes("musl") ? X64_ELF_LAYOUT : X64_ELF_LAYOUT;
+  return undefined;
+}
 
 const DARWIN_ARM64_HELPER: NativeHelperSpec = {
   packageName: "@scriptc/llvm-darwin-arm64",

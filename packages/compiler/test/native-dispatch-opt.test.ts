@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -89,6 +89,49 @@ ${calls.join("\n")}
 `;
 }
 
+/** A program whose one generated dispatch helper is past `--dispatch-opt
+ * light`'s 512-instruction threshold and ends in a switch over 64 scattered
+ * keys, the shape of a helper that dispatches on a class or property hash.
+ * Main exits 42 when the switch picks the right case; the key comes from
+ * `argc`, so no build can fold the switch away. */
+function switchProgram(): string {
+  const steps = 600;
+  const cases = 64;
+  const key = (index: number): number => (Math.imul(index + 1, 0x9e3779b1) >>> 0) % 1000003;
+  const value = (index: number): number => ((index * index) % 97) + 7;
+  return [
+    "define internal i64 @sc_f__x25_dyn_class_switch(i64 %key) {",
+    "entry:",
+    "  %v0 = add i64 %key, 0",
+    ...Array.from({ length: steps }, (_, step) => `  %v${step + 1} = add i64 %v${step}, 1`),
+    `  %hash = sub i64 %v${steps}, ${steps}`,
+    "  switch i64 %hash, label %miss [",
+    ...Array.from({ length: cases }, (_, index) => `    i64 ${key(index)}, label %case${index}`),
+    "  ]",
+    ...Array.from({ length: cases }, (_, index) => [`case${index}:`, "  br label %done"]).flat(),
+    "miss:",
+    "  br label %done",
+    "done:",
+    `  %result = phi i64 ${[
+      ...Array.from({ length: cases }, (_, index) => `[ ${value(index)}, %case${index} ]`),
+      "[ -1, %miss ]",
+    ].join(", ")}`,
+    "  ret i64 %result",
+    "}",
+    "",
+    "define i32 @main(i32 %argc, ptr %argv) {",
+    "entry:",
+    "  %count = zext i32 %argc to i64",
+    `  %key = add i64 %count, ${key(23) - 1}`,
+    "  %picked = call i64 @sc_f__x25_dyn_class_switch(i64 %key)",
+    `  %ok = icmp eq i64 %picked, ${value(23)}`,
+    "  %exit = select i1 %ok, i32 42, i32 1",
+    "  ret i32 %exit",
+    "}",
+    "",
+  ].join("\n");
+}
+
 /** A divided program with no generated dispatch helper: four balanced
  * partitions that go through the helper's partition cache, so a test can see
  * whether a second build reused the first one's summary bitcode. */
@@ -137,12 +180,13 @@ async function emit(
     cache?: string;
     bigCount?: number;
     source?: string;
+    filetype?: "obj" | "asm";
   },
 ): Promise<string[]> {
   const input = join(dir, `${options.name}.ll`);
   await writeFile(input, options.source ?? program(options.bigCount));
   const outputs = Array.from({ length: options.outputs }, (_, index) =>
-    join(dir, `${options.name}.${index}.o`),
+    join(dir, `${options.name}.${index}.${options.filetype === "asm" ? "s" : "o"}`),
   );
   await execFileAsync(helper!, [
     "emit",
@@ -150,7 +194,7 @@ async function emit(
     input,
     ...outputs.flatMap((output) => ["--output", output]),
     "--filetype",
-    "obj",
+    options.filetype ?? "obj",
     "--target",
     target!.llvmTriple,
     "--opt-level",
@@ -233,6 +277,36 @@ describe.runIf(helper !== null)("generated dispatch helpers", () => {
     expect(await exitCode(dir, light, "light-binary")).toBe(
       await exitCode(dir, plain, "plain-binary"),
     );
+  });
+
+  test("--dispatch-opt light generates code for the large helpers at the program's level", async () => {
+    // The light level keeps the O2 pipeline off a large helper with
+    // `optnone`, which code generation reads as -O0 unless the helper takes
+    // it off again. At -O0 instruction selection tests a scattered switch's
+    // keys one after another, with equality branches only; at the program's
+    // level it searches them as a balanced tree, which branches on order
+    // (x86-64 `ja`/`jg`…, AArch64 `b.hi`/`b.gt`…).
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-dispatch-switch-"));
+    dirs.push(dir);
+    const [assembly] = await emit(dir, {
+      outputs: 1,
+      name: "switch-light-asm",
+      dispatchOpt: "light",
+      source: switchProgram(),
+      filetype: "asm",
+    });
+    expect(await readFile(assembly!, "utf8")).toMatch(
+      /\s(?:j(?:a|ae|b|be|g|ge|l|le)|b\.(?:hi|hs|lo|ls|gt|ge|lt|le))\s/,
+    );
+    for (const dispatchOpt of ["off", "light"] as const) {
+      const objects = await emit(dir, {
+        outputs: 1,
+        name: `switch-${dispatchOpt}`,
+        dispatchOpt,
+        source: switchProgram(),
+      });
+      expect(await exitCode(dir, objects, `switch-${dispatchOpt}`)).toBe(42);
+    }
   });
 
   test("an unknown --dispatch-opt value is an invalid invocation", async () => {

@@ -52,7 +52,17 @@ export class GeneratorDynamicDispatch {
     { fn: IrFunction; source: Invoke; types: Set<string> }
   >();
   private readonly generated = new Set<IrFunction>();
-  private readonly properties = new Map<string, { fn: IrFunction; types: Set<string> }>();
+  /** One getter per method and read form: a plain read of a nullish receiver
+   * throws and an optional one answers undefined, so a getter built from one
+   * site's read cannot answer for the other. Keyed by `optional:<method>` or
+   * `<method>`. */
+  private readonly properties = new Map<
+    string,
+    { method: string; fn: IrFunction; types: Set<string> }
+  >();
+  /** The methods whose `%dyn.generator.method.` helper is already lifted, so
+   * the optional and plain getters of one method share it. */
+  private readonly methodHelpers = new Set<string>();
   /** Whether %main registers the next/return getters with the runtime. */
   private membersRegistered = false;
   /** The bodies still to rewrite; see FixpointWorklist. */
@@ -61,25 +71,31 @@ export class GeneratorDynamicDispatch {
   /** The getter for a generator capsule's `method` (next, return, throw or
    * an iterator helper): a checked function over the capsule's type keys
    * that answers the method as a function value. `read` is the dyn read
-   * whose fallback it keeps for other receivers. */
+   * whose fallback it keeps for other receivers, and it decides which getter
+   * this is: a plain read keeps throwing on a nullish receiver, and an
+   * optional one keeps answering undefined there. */
   private ensureProperty(lowerer: Lowerer, method: string, read: KeyGet): IrFunction {
-    const existing = this.properties.get(method);
+    const optional = read.optional === true;
+    const key = `${optional ? "optional:" : ""}${method}`;
+    const existing = this.properties.get(key);
     if (existing) return existing.fn;
     const loc = read.loc;
     const fn: IrFunction = {
-      name: `%dyn.generator.get.${method}`,
+      name: `%dyn.generator.get.${optional ? "optional." : ""}${method}`,
       params: [{ localId: "value", name: "value", type: DYN }],
       returnType: DYN,
       locals: [{ id: "value", name: "value", type: DYN, mutable: false }],
       body: [{ kind: "return", value: { ...read, value: varRef("value", DYN, loc) }, loc }],
       loc,
     };
-    this.properties.set(method, { fn, types: new Set() });
+    this.properties.set(key, { method, fn, types: new Set() });
     this.generated.add(fn);
     lowerer.liftedFns.push(fn);
     lowerer.shareHelper(fn);
     // The runtime's own helper functions answer the helper methods.
     if (HELPER_METHODS.has(method)) return fn;
+    if (this.methodHelpers.has(method)) return fn;
+    this.methodHelpers.add(method);
     lowerer.shareHelper(`%dyn.generator.method.${method}`);
     lowerer.liftedFns.push({
       name: `%dyn.generator.method.${method}`,
@@ -176,7 +192,8 @@ export class GeneratorDynamicDispatch {
               (HELPER_METHODS.has(expr.key.value) && this.generators.size > 0))
           ) {
             const method = expr.key.value;
-            if (!this.properties.has(method)) changed = true;
+            const key = `${expr.optional === true ? "optional:" : ""}${method}`;
+            if (!this.properties.has(key)) changed = true;
             const getter = this.ensureProperty(lowerer, method, expr);
             touched = true;
             return {
@@ -299,11 +316,12 @@ export class GeneratorDynamicDispatch {
       this.membersRegistered = true;
       changed = true;
     }
-    for (const [method, property] of this.properties)
+    for (const property of this.properties.values())
       for (const [key] of this.generators) {
         if (property.types.has(key)) continue;
         property.types.add(key);
         const loc = property.fn.loc;
+        const method = property.method;
         property.fn.body.unshift({
           kind: "if",
           cond: {
@@ -397,19 +415,33 @@ export class GeneratorDynamicDispatch {
           });
         const resume = (sent: IrExpr | null): IrStmt => ({
           kind: "return",
-          value: {
-            kind: "dynFrom",
-            value: {
-              kind: "genResume",
-              mode,
-              gen: { kind: "dynCheck", value: receiver, type, loc },
-              arg: sent,
-              type: resultType,
-              loc,
-            },
-            type: DYN,
-            loc,
-          },
+          value: type.async
+            ? {
+                kind: "dynFrom",
+                value: {
+                  kind: "genResume",
+                  mode,
+                  gen: { kind: "dynCheck", value: receiver, type, loc },
+                  arg: sent,
+                  type: resultType,
+                  loc,
+                },
+                type: DYN,
+                loc,
+              }
+            : // A sync generator answers the DELEGATE's own IteratorResult
+              // object when its body suspended through a `yield*` (15.5.5),
+              // and the record as a dyn otherwise — which is what an
+              // untyped consumer observes, extra properties and all.
+              {
+                kind: "genResume",
+                mode,
+                gen: { kind: "dynCheck", value: receiver, type, loc },
+                arg: sent,
+                rawResult: { record: result },
+                type: DYN,
+                loc,
+              },
           loc,
         });
         const valid =
@@ -492,7 +524,7 @@ export class GeneratorDynamicDispatch {
   private stepUntypedLoops(lowerer: Lowerer, functions: readonly IrFunction[]): boolean {
     if (this.generators.size === 0 || lowerer.untypedLoops.size === 0) return false;
     // The loop reads next through the getter only once it exists.
-    if (!this.properties.has("next")) return false;
+    if (!this.methodHelpers.has("next")) return false;
     let changed = false;
     for (const fn of functions) {
       if (this.generated.has(fn)) continue;

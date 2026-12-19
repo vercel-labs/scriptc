@@ -13,6 +13,7 @@
  * SQLite archive), so a program that never imports the module links neither.
  */
 #include "scr_runtime.h"
+#include "scr_optional.h"
 
 #include <limits.h>
 #include <math.h>
@@ -135,6 +136,8 @@ struct ScrSqliteStmt {
   /* Node's reset_generation: run/get/all/iterate invalidate outstanding
    * iterators. */
   unsigned generation;
+  bool stepping;
+  int resetting;
   /* Properties JavaScript added to the statement object: Node's
    * StatementSync is an ordinary object, so a write that names no member
    * lands here. NULL until the first one. */
@@ -174,6 +177,8 @@ struct ScrSqliteDb {
   ScrSqliteSessionSlot **sessions;
   size_t session_n, session_cap;
   bool ignore_next_error;
+  bool tracing;
+  int trace_depth;
   /* The limits object Node hands out for this database, owned: every read
    * of `database.limits` answers it, so properties JavaScript added to it
    * survive while the database lives. Its release clears the object's
@@ -251,6 +256,67 @@ static bool scr_sqlite_binary_bytes(const ScrDyn *value, const void **data, size
 static void scr_sqlite_db_track(ScrSqliteDb *db, ScrSqliteStmt *s);
 static ScrDyn *scr_sqlite_db_box(ScrSqliteDb *db);
 
+static double scr_sqlite_dc_handle(void) {
+  static SCR_TL int resolved = 0;
+  static SCR_TL double handle = NAN;
+  if (scr_optional_dc == NULL) return NAN;
+  if (!resolved) {
+    resolved = 1;
+    static const char name[] = "sqlite.db.query";
+    ScrStr *text = scr_str_new(name, sizeof name - 1);
+    ScrDyn *key = scr_dyn_new_str(text);
+    scr_str_release(text);
+    handle = scr_optional_dc->channel(key);
+    scr_dyn_release(key);
+  }
+  return handle;
+}
+
+static bool scr_sqlite_dc_active(void) {
+  double handle = scr_sqlite_dc_handle();
+  return handle == handle && scr_optional_dc != NULL &&
+         scr_optional_dc->chan_has_subscribers(handle);
+}
+
+static SCR_TL int scr_sqlite_finalizing = 0;
+
+static int scr_sqlite_dc_trace(unsigned int type, void *user, void *stmt, void *elapsed) {
+  if (type != SQLITE_TRACE_PROFILE || scr_sqlite_finalizing > 0 || scr_exc_pending()) return 0;
+  ScrSqliteDb *db = user;
+  double handle = scr_sqlite_dc_handle();
+  if (handle != handle || scr_optional_dc == NULL) return 0;
+  sqlite3_stmt *s = stmt;
+  char *expanded = sqlite3_expanded_sql(s);
+  const char *text = expanded != NULL ? expanded : sqlite3_sql(s);
+  if (text == NULL) {
+    sqlite3_free(expanded);
+    return 0;
+  }
+  ScrDyn *message = scr_dyn_new_obj();
+  ScrStr *sql = scr_str_new(text, strlen(text));
+  scr_dyn_obj_set(message, "sql", 3, scr_dyn_new_str(sql));
+  scr_str_release(sql);
+  scr_dyn_obj_set(message, "database", 8, scr_sqlite_db_box(db));
+  scr_dyn_obj_set(message, "duration", 8, scr_dyn_new_num((double)*(sqlite3_int64 *)elapsed));
+  sqlite3_free(expanded);
+  db->trace_depth++;
+  scr_optional_dc->publish(handle, message);
+  db->trace_depth--;
+  scr_dyn_release(message);
+  return 0;
+}
+
+/* Installs the profile trace while the channel has subscribers, and removes it
+ * once none is left (Node's EnableTracing/DisableTracing on subscription). */
+static void scr_sqlite_trace_sync(ScrSqliteDb *db) {
+  if (db->conn == NULL) return;
+  bool active = scr_sqlite_dc_active();
+  if (active == db->tracing) return;
+  db->tracing = active;
+  sqlite3_trace_v2(db->conn, active ? SQLITE_TRACE_PROFILE : 0,
+                   active ? scr_sqlite_dc_trace : NULL, active ? db : NULL);
+}
+
 /* Each class's own properties, in Node's order (the accessor names, then
  * the properties JavaScript added), and the hooks reflection reads them
  * through. Implemented once the getters above exist, below their class. */
@@ -326,7 +392,10 @@ static bool scr_sqlite_is_undefined(const ScrDyn *v) { return v->kind == SCR_DYN
 /* JavaScript's `value[key]` over a checked-dynamic value (+1, or NULL with
  * the exception pending). A compiled program hands the runtime a typed
  * record or a class instance as a checked-dynamic capsule, so the read
- * materializes that view first; handles answer through their member get. */
+ * materializes that view first; handles answer through their member get. A
+ * getter or a proxy trap that throws answers NULL, like every other throwing
+ * read: substituting undefined would let the caller keep going with the
+ * exception already pending. */
 static ScrDyn *scr_sqlite_get(const ScrDyn *value, const char *key) {
   size_t len = strlen(key);
   ScrDyn *result = NULL;
@@ -350,7 +419,7 @@ static ScrDyn *scr_sqlite_get(const ScrDyn *value, const char *key) {
   } else {
     return scr_dyn_retain(scr_dyn_undefined());
   }
-  return result != NULL ? result : scr_dyn_retain(scr_dyn_undefined());
+  return result;
 }
 
 /* Node's `IsObject()`: every value except the primitives, with a typed
@@ -389,13 +458,14 @@ static bool scr_sqlite_is_binary(const ScrDyn *value) {
 
 /* Reads a boolean option of an options object. An absent (or undefined)
  * member keeps *out; a present non-boolean answers false so the caller
- * raises Node's ERR_INVALID_ARG_TYPE. */
+ * raises Node's ERR_INVALID_ARG_TYPE, and so does a member whose getter or
+ * proxy trap threw, where the caller keeps that exception instead. */
 static bool scr_sqlite_option_bool(const ScrDyn *options, const char *key, size_t key_len,
                                    bool *out) {
   if (options == NULL || options->kind == SCR_DYN_UNDEF) return true;
   (void)key_len;
   ScrDyn *value = scr_sqlite_get(options, key);
-  if (value == NULL) return true; /* an exception is pending */
+  if (value == NULL) return false; /* the read threw */
   bool ok = true;
   if (value->kind == SCR_DYN_BOOL) *out = value->v.b;
   else if (value->kind != SCR_DYN_UNDEF) ok = false;
@@ -742,7 +812,11 @@ static void scr_sqlite_stmt_clear_bare(ScrSqliteStmt *s) {
 
 /* Finalizes the statement's SQLite handle (Node's Finalize). */
 static void scr_sqlite_stmt_finalize(ScrSqliteStmt *s) {
-  if (s->stmt != NULL) sqlite3_finalize(s->stmt);
+  if (s->stmt != NULL) {
+    scr_sqlite_finalizing++;
+    sqlite3_finalize(s->stmt);
+    scr_sqlite_finalizing--;
+  }
   s->stmt = NULL;
   scr_sqlite_stmt_clear_bare(s);
 }
@@ -815,12 +889,10 @@ static void scr_sqlite_db_slots_free(ScrSqliteDb *db) {
  * so the database is only detached from its list by the database itself. */
 static void scr_sqlite_stmt_gcfree(void *p) {
   ScrSqliteStmt *s = p;
-  if (s->stmt != NULL) sqlite3_finalize(s->stmt);
-  s->stmt = NULL;
+  scr_sqlite_stmt_finalize(s);
   /* The entry answers NULL from now on; the database's list may already
    * be gone, so only the entry is touched. */
   scr_sqlite_stmt_untrack_slot(s);
-  scr_sqlite_stmt_clear_bare(s);
   scr_cyc_free(s);
 }
 
@@ -996,7 +1068,10 @@ static bool scr_sqlite_stmt_bind_params(ScrSqliteStmt *s, ScrDyn *const *args, s
 /* Node's ResetStatement: invalidates outstanding iterators. */
 static int scr_sqlite_stmt_reset(ScrSqliteStmt *s) {
   s->generation++;
-  return sqlite3_reset(s->stmt);
+  s->resetting++;
+  int r = sqlite3_reset(s->stmt);
+  s->resetting--;
+  return r;
 }
 
 /* One row as an object of column name -> value, or an array with
@@ -1075,16 +1150,25 @@ static ScrDyn *scr_sqlite_iter_next(ScrSqliteIter *it) {
     scr_sqlite_invalid_state("iterator was invalidated");
     return NULL;
   }
+  if (s->stepping || s->resetting > 0) {
+    scr_sqlite_invalid_state("statement is already being executed");
+    return NULL;
+  }
+  scr_sqlite_trace_sync(s->db);
+  s->stepping = true;
   int r = sqlite3_step(s->stmt);
   if (r != SQLITE_ROW) {
     if (r != SQLITE_DONE) {
+      s->stepping = false;
       scr_sqlite_throw_db_error(s->db);
       return NULL;
     }
     sqlite3_reset(s->stmt);
+    s->stepping = false;
     scr_sqlite_iter_finish(it);
     return scr_sqlite_iter_result(true, NULL);
   }
+  s->stepping = false;
   ScrDyn *row = scr_sqlite_row(s, s->return_arrays);
   if (row == NULL) return NULL;
   return scr_sqlite_iter_result(false, row);
@@ -1102,7 +1186,15 @@ static ScrDyn *scr_sqlite_iter_invoke(void *h, ScrDyn *self, const char *method,
       scr_sqlite_invalid_state("statement has been finalized");
       return NULL;
     }
-    if (!it->done && it->stmt != NULL) sqlite3_reset(it->stmt->stmt);
+    if (it->stmt != NULL && (it->stmt->stepping || it->stmt->resetting > 0)) {
+      scr_sqlite_invalid_state("statement is already being executed");
+      return NULL;
+    }
+    if (!it->done && it->stmt != NULL) {
+      it->stmt->resetting++;
+      sqlite3_reset(it->stmt->stmt);
+      it->stmt->resetting--;
+    }
     scr_sqlite_iter_finish(it);
     return scr_sqlite_iter_result(true, NULL);
   }
@@ -1223,8 +1315,12 @@ static ScrDyn *scr_sqlite_stmt_dispose_call(ScrClosure *clo, ScrDyn *const *args
           : NULL;
   if (s != NULL) {
     if (s->stmt != NULL) {
-      scr_sqlite_db_untrack(s->db, s);
-      scr_sqlite_stmt_finalize(s);
+      if (s->stepping || s->resetting > 0) {
+        scr_sqlite_invalid_state("statement is already being executed");
+      } else {
+        scr_sqlite_db_untrack(s->db, s);
+        scr_sqlite_stmt_finalize(s);
+      }
     }
     out = scr_dyn_retain(scr_dyn_undefined());
   } else {
@@ -1241,12 +1337,34 @@ static ScrDyn *scr_sqlite_stmt_symbol_get(void *h, const ScrDyn *key) {
   return scr_dyn_new_func(clo, scr_sqlite_stmt_dispose_call, 0, "", "[Symbol.dispose]");
 }
 
+static ScrDyn *scr_sqlite_stmt_get_result(ScrSqliteStmt *s) {
+  s->stepping = true;
+  int r = sqlite3_step(s->stmt);
+  ScrDyn *out;
+  if (r == SQLITE_DONE || (r == SQLITE_ROW && sqlite3_column_count(s->stmt) == 0)) {
+    out = scr_dyn_retain(scr_dyn_undefined());
+  } else if (r != SQLITE_ROW) {
+    sqlite3_reset(s->stmt);
+    s->stepping = false;
+    scr_sqlite_throw_db_error(s->db);
+    return NULL;
+  } else {
+    out = scr_sqlite_row(s, s->return_arrays);
+  }
+  sqlite3_reset(s->stmt);
+  s->stepping = false;
+  return out;
+}
+
 /* StatementSync.run's body: step once, reset, answer {changes,
  * lastInsertRowid} (bigint counters with readBigInts). Borrows the
  * statement, +1, or NULL with the exception pending. */
 static ScrDyn *scr_sqlite_stmt_run_result(ScrSqliteStmt *s) {
+  s->stepping = true;
   sqlite3_step(s->stmt);
-  if (sqlite3_reset(s->stmt) != SQLITE_OK) {
+  int reset = sqlite3_reset(s->stmt);
+  s->stepping = false;
+  if (reset != SQLITE_OK) {
     scr_sqlite_throw_db_error(s->db);
     return NULL;
   }
@@ -1274,16 +1392,19 @@ static ScrDyn *scr_sqlite_stmt_run_result(ScrSqliteStmt *s) {
 static ScrDyn *scr_sqlite_stmt_all_result(ScrSqliteStmt *s) {
   ScrDyn *rows = scr_dyn_new_arr();
   int r;
+  s->stepping = true;
   while ((r = sqlite3_step(s->stmt)) == SQLITE_ROW) {
     ScrDyn *row = scr_sqlite_row(s, s->return_arrays);
     if (row == NULL) {
       sqlite3_reset(s->stmt);
+      s->stepping = false;
       scr_dyn_release(rows);
       return NULL;
     }
     scr_dyn_arr_push(rows, row);
   }
   sqlite3_reset(s->stmt);
+  s->stepping = false;
   if (r != SQLITE_DONE) {
     scr_dyn_release(rows);
     scr_sqlite_throw_db_error(s->db);
@@ -1310,6 +1431,11 @@ static ScrDyn *scr_sqlite_stmt_invoke(void *h, ScrDyn *self, const char *method,
       scr_sqlite_invalid_state("database cannot be accessed from an authorizer callback");
       return NULL;
     }
+    if (s->stepping || s->resetting > 0) {
+      scr_sqlite_invalid_state("statement is already being executed");
+      return NULL;
+    }
+    scr_sqlite_trace_sync(s->db);
     if (scr_sqlite_stmt_reset(s) != SQLITE_OK) {
       scr_sqlite_throw_db_error(s->db);
       return NULL;
@@ -1319,21 +1445,7 @@ static ScrDyn *scr_sqlite_stmt_invoke(void *h, ScrDyn *self, const char *method,
 
   if (strcmp(method, "run") == 0) return scr_sqlite_stmt_run_result(s);
 
-  if (strcmp(method, "get") == 0) {
-    int r = sqlite3_step(s->stmt);
-    ScrDyn *out;
-    if (r == SQLITE_DONE || (r == SQLITE_ROW && sqlite3_column_count(s->stmt) == 0)) {
-      out = scr_dyn_retain(scr_dyn_undefined());
-    } else if (r != SQLITE_ROW) {
-      sqlite3_reset(s->stmt);
-      scr_sqlite_throw_db_error(s->db);
-      return NULL;
-    } else {
-      out = scr_sqlite_row(s, s->return_arrays);
-    }
-    sqlite3_reset(s->stmt);
-    return out;
-  }
+  if (strcmp(method, "get") == 0) return scr_sqlite_stmt_get_result(s);
 
   if (strcmp(method, "all") == 0) return scr_sqlite_stmt_all_result(s);
 
@@ -1349,6 +1461,10 @@ static ScrDyn *scr_sqlite_stmt_invoke(void *h, ScrDyn *self, const char *method,
   if (strcmp(method, "close") == 0) {
     if (scr_sqlite_stmt_is_finalized(s)) {
       scr_sqlite_invalid_state("statement has been finalized");
+      return NULL;
+    }
+    if (s->stepping || s->resetting > 0) {
+      scr_sqlite_invalid_state("statement is already being executed");
       return NULL;
     }
     scr_sqlite_db_untrack(s->db, s);
@@ -1557,6 +1673,13 @@ static void scr_sqlite_tag_trace(void *p, ScrTraceVisit visit, void *ctx) {
 /* Drops the cache's references without touching SQLite (Node's Clear). */
 static void scr_sqlite_tag_clear_entries(ScrSqliteTagStore *store) {
   for (size_t i = 0; i < store->count; i++) {
+    ScrSqliteStmt *cached = store->entries[i].stmt;
+    if (cached->resetting > 0) {
+      scr_sqlite_invalid_state("statement is already being executed");
+      return;
+    }
+  }
+  for (size_t i = 0; i < store->count; i++) {
     scr_sqlite_db_untrack(store->db, store->entries[i].stmt);
     scr_sqlite_stmt_release(store->entries[i].stmt);
     scr_str_release(store->entries[i].sql);
@@ -1589,7 +1712,6 @@ static ScrSqliteStmt *scr_sqlite_tag_statement(ScrSqliteTagStore *store, const S
   int r = sqlite3_prepare_v2(store->db->conn, sql->data, -1, &raw, NULL);
   if (r != SQLITE_OK) {
     scr_sqlite_throw_db_error(store->db);
-    if (raw != NULL) sqlite3_finalize(raw);
     return NULL;
   }
   if (raw == NULL) {
@@ -1684,6 +1806,7 @@ static ScrDyn *scr_sqlite_tag_invoke(void *h, ScrDyn *self, const char *method,
     return own;
   if (strcmp(method, "clear") == 0) {
     scr_sqlite_tag_clear_entries(store);
+    if (scr_exc_pending()) return NULL;
     return scr_dyn_retain(scr_dyn_undefined());
   }
   if (store->db->conn == NULL) {
@@ -1705,25 +1828,18 @@ static ScrDyn *scr_sqlite_tag_invoke(void *h, ScrDyn *self, const char *method,
    * statement runs can clear() the store, and the statement being executed
    * must stay alive until it finishes. */
   scr_sqlite_stmt_retain(stmt);
+  scr_sqlite_trace_sync(stmt->db);
   ScrDyn *out = NULL;
-  if (!scr_sqlite_tag_bind(stmt, args, argc)) {
+  if (stmt->stepping || stmt->resetting > 0) {
+    scr_sqlite_invalid_state("statement is already being executed");
+  } else if (!scr_sqlite_tag_bind(stmt, args, argc)) {
     /* The bind's own exception is pending. */
   } else if (strcmp(method, "run") == 0) {
     out = scr_sqlite_stmt_run_result(stmt);
   } else if (strcmp(method, "all") == 0) {
     out = scr_sqlite_stmt_all_result(stmt);
   } else if (strcmp(method, "get") == 0) {
-    int r = sqlite3_step(stmt->stmt);
-    if (r == SQLITE_DONE || (r == SQLITE_ROW && sqlite3_column_count(stmt->stmt) == 0)) {
-      out = scr_dyn_retain(scr_dyn_undefined());
-      sqlite3_reset(stmt->stmt);
-    } else if (r != SQLITE_ROW) {
-      sqlite3_reset(stmt->stmt);
-      scr_sqlite_throw_db_error(stmt->db);
-    } else {
-      out = scr_sqlite_row(stmt, stmt->return_arrays);
-      sqlite3_reset(stmt->stmt);
-    }
+    out = scr_sqlite_stmt_get_result(stmt);
   } else if (strcmp(method, "iterate") == 0) {
     ScrSqliteIter *it = calloc(1, sizeof *it);
     if (it == NULL) scr_sqlite_oom();
@@ -2321,14 +2437,15 @@ ScrDyn *scr_sqlite_backup(ScrDyn *source, ScrDyn *path, ScrDyn *options) {
       scr_sqlite_invalid_arg_type("The \"options\" argument must be an object.");
       return NULL;
     }
-    ScrDyn *rate_value = scr_sqlite_get(options, "rate");
-    ScrDyn *source_value = scr_sqlite_get(options, "source");
-    ScrDyn *target_value = scr_sqlite_get(options, "target");
-    ScrDyn *progress_value = scr_sqlite_get(options, "progress");
+    ScrDyn *rate_value = NULL;
+    ScrDyn *source_value = NULL;
+    ScrDyn *target_value = NULL;
+    ScrDyn *progress_value = NULL;
     bool ok = false;
-    if (rate_value == NULL || source_value == NULL || target_value == NULL ||
-        progress_value == NULL)
-      goto done;
+    /* Node reads and validates each option before the next, so the first
+     * throwing getter ends the read. */
+    rate_value = scr_sqlite_get(options, "rate");
+    if (rate_value == NULL) goto done;
     if (rate_value->kind != SCR_DYN_UNDEF) {
       if (rate_value->kind != SCR_DYN_NUM || rate_value->v.num != floor(rate_value->v.num) ||
           rate_value->v.num < (double)INT_MIN || rate_value->v.num > (double)INT_MAX) {
@@ -2341,6 +2458,8 @@ ScrDyn *scr_sqlite_backup(ScrDyn *source, ScrDyn *path, ScrDyn *options) {
         goto done;
       }
     }
+    source_value = scr_sqlite_get(options, "source");
+    if (source_value == NULL) goto done;
     if (source_value->kind != SCR_DYN_UNDEF) {
       if (source_value->kind != SCR_DYN_STR) {
         scr_sqlite_invalid_arg_type("The \"options.source\" argument must be a string.");
@@ -2349,6 +2468,8 @@ ScrDyn *scr_sqlite_backup(ScrDyn *source, ScrDyn *path, ScrDyn *options) {
       held_source = scr_str_retain(source_value->v.str);
       source_db = held_source->data;
     }
+    target_value = scr_sqlite_get(options, "target");
+    if (target_value == NULL) goto done;
     if (target_value->kind != SCR_DYN_UNDEF) {
       if (target_value->kind != SCR_DYN_STR) {
         scr_sqlite_invalid_arg_type("The \"options.target\" argument must be a string.");
@@ -2357,6 +2478,8 @@ ScrDyn *scr_sqlite_backup(ScrDyn *source, ScrDyn *path, ScrDyn *options) {
       held_target = scr_str_retain(target_value->v.str);
       dest_db = held_target->data;
     }
+    progress_value = scr_sqlite_get(options, "progress");
+    if (progress_value == NULL) goto done;
     if (progress_value->kind != SCR_DYN_UNDEF) {
       if (progress_value->kind != SCR_DYN_FUNC) {
         scr_sqlite_invalid_arg_type("The \"options.progress\" argument must be a function.");
@@ -2601,6 +2724,7 @@ static bool scr_sqlite_db_close_all(ScrSqliteDb *db) {
       return false;
     }
     db->conn = NULL;
+    db->tracing = false;
     if (db->conn_ref != NULL) {
       /* Sessions still held by the program keep the cell alive; the
        * connection itself is closed above. */
@@ -2710,6 +2834,7 @@ static bool scr_sqlite_db_open_connection(ScrSqliteDb *db) {
     }
     db->extension_enabled = true;
   }
+  scr_sqlite_trace_sync(db);
   return true;
 }
 
@@ -2752,22 +2877,31 @@ static ScrDyn *scr_sqlite_db_prepare(ScrSqliteDb *db, const ScrDyn *sql, const S
   ScrDyn *bare = NULL;
   ScrDyn *unknown = NULL;
   if (options != NULL && !scr_sqlite_is_undefined(options)) {
-    return_arrays = scr_sqlite_get(options, "returnArrays");
-    big_ints = scr_sqlite_get(options, "readBigInts");
-    bare = scr_sqlite_get(options, "allowBareNamedParameters");
-    unknown = scr_sqlite_get(options, "allowUnknownNamedParameters");
+    /* Node reads and validates each option before touching the next, so a
+     * getter that throws ends the read where it lands instead of letting the
+     * remaining getters run under an exception that is already pending. */
     const struct {
-      const ScrDyn *value;
+      const char *key;
       const char *label;
+      ScrDyn **slot;
     } checks[] = {
-        {return_arrays, "returnArrays"},
-        {big_ints, "readBigInts"},
-        {bare, "allowBareNamedParameters"},
-        {unknown, "allowUnknownNamedParameters"},
+        {"returnArrays", "returnArrays", &return_arrays},
+        {"readBigInts", "readBigInts", &big_ints},
+        {"allowBareNamedParameters", "allowBareNamedParameters", &bare},
+        {"allowUnknownNamedParameters", "allowUnknownNamedParameters", &unknown},
     };
     for (size_t i = 0; i < sizeof checks / sizeof checks[0]; i++) {
-      if (checks[i].value != NULL && checks[i].value->kind != SCR_DYN_UNDEF &&
-          checks[i].value->kind != SCR_DYN_BOOL) {
+      *checks[i].slot = scr_sqlite_get(options, checks[i].key);
+      if (*checks[i].slot == NULL) {
+        /* The read threw; keep that exception and read nothing further. */
+        scr_dyn_release(return_arrays);
+        scr_dyn_release(big_ints);
+        scr_dyn_release(bare);
+        scr_dyn_release(unknown);
+        return NULL;
+      }
+      if ((*checks[i].slot)->kind != SCR_DYN_UNDEF &&
+          (*checks[i].slot)->kind != SCR_DYN_BOOL) {
         char msg[128];
         snprintf(msg, sizeof msg, "The \"options.%s\" argument must be a boolean.",
                  checks[i].label);
@@ -3015,7 +3149,8 @@ static void scr_sqlite_agg_value(sqlite3_context *ctx) {
 }
 
 /* Node's integer option (`useBigIntArguments`, `varargs`, ...). An absent
- * member keeps *out; a present non-boolean answers false. */
+ * member keeps *out; a present non-boolean answers false, and so does a read
+ * whose getter threw (the caller keeps that pending exception). */
 static bool scr_sqlite_option_boolean_at(const ScrDyn *options, const char *key, bool *out) {
   ScrDyn *value = scr_sqlite_get(options, key);
   if (value == NULL) return false;
@@ -3069,11 +3204,14 @@ static bool scr_sqlite_db_register_function(ScrSqliteDb *db, ScrDyn *const *args
     for (size_t i = 0; i < sizeof checks / sizeof checks[0]; i++) {
       bool *out = checks[i].out;
       if (!scr_sqlite_option_boolean_at(options, checks[i].key, out)) {
-        char msg[128];
-        snprintf(msg, sizeof msg, "The \"options.%s\" argument must be a boolean.",
-                 checks[i].label);
         scr_dyn_release(name);
-        scr_sqlite_invalid_arg_type(msg);
+        /* A throwing getter answers through the pending exception. */
+        if (!scr_exc_pending()) {
+          char msg[128];
+          snprintf(msg, sizeof msg, "The \"options.%s\" argument must be a boolean.",
+                   checks[i].label);
+          scr_sqlite_invalid_arg_type(msg);
+        }
         return false;
       }
     }
@@ -3127,37 +3265,52 @@ static bool scr_sqlite_db_register_aggregate(ScrSqliteDb *db, ScrDyn *const *arg
     scr_sqlite_invalid_arg_type("The \"options\" argument must be an object.");
     return false;
   }
-  ScrDyn *start = scr_sqlite_get(options, "start");
-  ScrDyn *step = scr_sqlite_get(options, "step");
-  ScrDyn *inverse = scr_sqlite_get(options, "inverse");
-  ScrDyn *result_fn = scr_sqlite_get(options, "result");
+  ScrDyn *start = NULL;
+  ScrDyn *step = NULL;
+  ScrDyn *inverse = NULL;
+  ScrDyn *result_fn = NULL;
   bool ok = false;
   bool big_args = false, varargs = false, direct_only = false;
-  if (start == NULL || step == NULL || inverse == NULL || result_fn == NULL) goto done;
+  /* Node reads and validates each member before touching the next, in the
+   * order start, step, result, the boolean options, then inverse, so a
+   * throwing getter ends the read where it lands. */
+  start = scr_sqlite_get(options, "start");
+  if (start == NULL) goto done;
   if (start->kind == SCR_DYN_UNDEF) {
     scr_sqlite_invalid_arg_type(
         "The \"options.start\" argument must be a function or a primitive value.");
     goto done;
   }
+  step = scr_sqlite_get(options, "step");
+  if (step == NULL) goto done;
   if (step->kind != SCR_DYN_FUNC) {
     scr_sqlite_invalid_arg_type("The \"options.step\" argument must be a function.");
     goto done;
   }
-  if (inverse->kind != SCR_DYN_UNDEF && inverse->kind != SCR_DYN_FUNC) {
-    scr_sqlite_invalid_arg_type("The \"options.inverse\" argument must be a function.");
-    goto done;
-  }
+  /* result has no type constraint: Node uses it when it is a function and
+   * ignores any other value. */
+  result_fn = scr_sqlite_get(options, "result");
+  if (result_fn == NULL) goto done;
   if (!scr_sqlite_option_boolean_at(options, "useBigIntArguments", &big_args)) {
-    scr_sqlite_invalid_arg_type(
-        "The \"options.useBigIntArguments\" argument must be a boolean.");
+    if (!scr_exc_pending())
+      scr_sqlite_invalid_arg_type(
+          "The \"options.useBigIntArguments\" argument must be a boolean.");
     goto done;
   }
   if (!scr_sqlite_option_boolean_at(options, "varargs", &varargs)) {
-    scr_sqlite_invalid_arg_type("The \"options.varargs\" argument must be a boolean.");
+    if (!scr_exc_pending())
+      scr_sqlite_invalid_arg_type("The \"options.varargs\" argument must be a boolean.");
     goto done;
   }
   if (!scr_sqlite_option_boolean_at(options, "directOnly", &direct_only)) {
-    scr_sqlite_invalid_arg_type("The \"options.directOnly\" argument must be a boolean.");
+    if (!scr_exc_pending())
+      scr_sqlite_invalid_arg_type("The \"options.directOnly\" argument must be a boolean.");
+    goto done;
+  }
+  inverse = scr_sqlite_get(options, "inverse");
+  if (inverse == NULL) goto done;
+  if (inverse->kind != SCR_DYN_UNDEF && inverse->kind != SCR_DYN_FUNC) {
+    scr_sqlite_invalid_arg_type("The \"options.inverse\" argument must be a function.");
     goto done;
   }
   {
@@ -3278,10 +3431,8 @@ static ScrDyn *scr_sqlite_db_apply_changeset(ScrSqliteDb *db, ScrDyn *const *arg
       return NULL;
     }
     ScrDyn *conflict = scr_sqlite_get(options, "onConflict");
-    ScrDyn *filter = scr_sqlite_get(options, "filter");
-    if (conflict == NULL || filter == NULL) {
-      scr_dyn_release(conflict);
-      scr_dyn_release(filter);
+    if (conflict == NULL) {
+      /* The read threw; keep that exception and read nothing further. */
       scr_dyn_release(options);
       scr_dyn_release(input);
       return NULL;
@@ -3289,7 +3440,6 @@ static ScrDyn *scr_sqlite_db_apply_changeset(ScrSqliteDb *db, ScrDyn *const *arg
     if (conflict->kind != SCR_DYN_UNDEF) {
       if (conflict->kind != SCR_DYN_FUNC) {
         scr_dyn_release(conflict);
-        scr_dyn_release(filter);
         scr_dyn_release(options);
         scr_dyn_release(input);
         scr_sqlite_invalid_arg_type("The \"options.onConflict\" argument must be a function.");
@@ -3297,11 +3447,18 @@ static ScrDyn *scr_sqlite_db_apply_changeset(ScrSqliteDb *db, ScrDyn *const *arg
       }
       context.conflict = scr_dyn_retain(conflict);
     }
+    scr_dyn_release(conflict);
+    ScrDyn *filter = scr_sqlite_get(options, "filter");
+    if (filter == NULL) {
+      scr_dyn_release(context.conflict);
+      scr_dyn_release(options);
+      scr_dyn_release(input);
+      return NULL;
+    }
     if (filter->kind != SCR_DYN_UNDEF) {
       if (filter->kind != SCR_DYN_FUNC) {
         scr_dyn_release(filter);
         scr_dyn_release(context.conflict);
-        scr_dyn_release(conflict);
         scr_dyn_release(options);
         scr_dyn_release(input);
         scr_sqlite_invalid_arg_type("The \"options.filter\" argument must be a function.");
@@ -3309,7 +3466,6 @@ static ScrDyn *scr_sqlite_db_apply_changeset(ScrSqliteDb *db, ScrDyn *const *arg
       }
       context.filter = scr_dyn_retain(filter);
     }
-    scr_dyn_release(conflict);
     scr_dyn_release(filter);
   }
   scr_dyn_release(options);
@@ -3615,17 +3771,14 @@ static ScrDyn *scr_sqlite_db_create_session(ScrSqliteDb *db, ScrDyn *const *args
       return NULL;
     }
     ScrDyn *table_value = scr_sqlite_get(options, "table");
-    ScrDyn *db_value = scr_sqlite_get(options, "db");
-    if (table_value == NULL || db_value == NULL) {
-      scr_dyn_release(table_value);
-      scr_dyn_release(db_value);
+    if (table_value == NULL) {
+      /* The read threw; keep that exception and read nothing further. */
       scr_dyn_release(options);
       return NULL;
     }
     if (table_value->kind != SCR_DYN_UNDEF) {
       if (table_value->kind != SCR_DYN_STR) {
         scr_dyn_release(table_value);
-        scr_dyn_release(db_value);
         scr_dyn_release(options);
         scr_sqlite_invalid_arg_type("The \"options.table\" argument must be a string.");
         return NULL;
@@ -3633,10 +3786,16 @@ static ScrDyn *scr_sqlite_db_create_session(ScrSqliteDb *db, ScrDyn *const *args
       held_table = scr_str_retain(table_value->v.str);
       table = held_table->data;
     }
+    scr_dyn_release(table_value);
+    ScrDyn *db_value = scr_sqlite_get(options, "db");
+    if (db_value == NULL) {
+      scr_str_release(held_table);
+      scr_dyn_release(options);
+      return NULL;
+    }
     if (db_value->kind != SCR_DYN_UNDEF) {
       if (db_value->kind != SCR_DYN_STR) {
         scr_str_release(held_table);
-        scr_dyn_release(table_value);
         scr_dyn_release(db_value);
         scr_dyn_release(options);
         scr_sqlite_invalid_arg_type("The \"options.db\" argument must be a string.");
@@ -3645,7 +3804,6 @@ static ScrDyn *scr_sqlite_db_create_session(ScrSqliteDb *db, ScrDyn *const *args
       held_db = scr_str_retain(db_value->v.str);
       db_name = held_db->data;
     }
-    scr_dyn_release(table_value);
     scr_dyn_release(db_value);
   }
   scr_dyn_release(options);
@@ -3892,6 +4050,10 @@ static ScrDyn *scr_sqlite_db_serialize(ScrSqliteDb *db, ScrDyn *const *args, siz
 
 /* DatabaseSync::Deserialize. False with the exception pending. */
 static bool scr_sqlite_db_deserialize(ScrSqliteDb *db, ScrDyn *const *args, size_t argc) {
+  if (db->trace_depth > 0) {
+    scr_sqlite_invalid_state("database cannot be deserialized while in a callback");
+    return false;
+  }
   ScrDyn *input = scr_dyn_retain((ScrDyn *)scr_sqlite_arg(args, argc, 0));
   if (input->kind != SCR_DYN_BYTES || input->v.bytes->elem != SCR_BYTES_U8 ||
       input->v.bytes->is_data_view) {
@@ -3978,7 +4140,7 @@ static ScrDyn *scr_sqlite_db_invoke(void *h, ScrDyn *self, const char *method,
       scr_sqlite_invalid_state("database is not open");
       return NULL;
     }
-    if (db->callback_depth > 0) {
+    if (db->callback_depth > 0 || db->trace_depth > 0) {
       scr_sqlite_invalid_state("database cannot be closed while in a callback");
       return NULL;
     }
@@ -4006,6 +4168,7 @@ static ScrDyn *scr_sqlite_db_invoke(void *h, ScrDyn *self, const char *method,
       scr_sqlite_invalid_arg_type("The \"sql\" argument must be a string.");
       return NULL;
     }
+    scr_sqlite_trace_sync(db);
     int r = sqlite3_exec(db->conn, sql->v.str->data, NULL, NULL, NULL);
     if (r != SQLITE_OK) {
       scr_sqlite_throw_db_error(db);
@@ -4899,10 +5062,15 @@ static ScrDyn *scr_sqlite_db_dispose_call(ScrClosure *clo, ScrDyn *const *args, 
   ScrDyn *out = NULL;
   if (db != NULL) {
     /* Node's Dispose swallows the errors of an already closed database. */
-    if (db->conn != NULL && db->callback_depth == 0) scr_sqlite_db_close_all(db);
-    else if (db->conn != NULL) {
+    bool refused = false;
+    if (db->conn != NULL && db->callback_depth == 0 && db->trace_depth == 0) {
+      scr_sqlite_db_close_all(db);
+      refused = scr_exc_pending();
+    } else if (db->conn != NULL) {
       scr_sqlite_invalid_state("database cannot be closed while in a callback");
+      refused = true;
     }
+    if (refused) scr_exc_clear();
     if (!scr_exc_pending()) out = scr_dyn_retain(scr_dyn_undefined());
   } else {
     scr_sqlite_not_a_function("[Symbol.dispose]");
@@ -5055,7 +5223,10 @@ ScrDyn *scr_sqlite_db_new(ScrDyn *path, ScrDyn *options) {
   do {                                                                                       \
     bool value_ = field;                                                                     \
     if (!scr_sqlite_option_bool(options, key, sizeof(key) - 1, &value_)) {                    \
-      scr_sqlite_invalid_arg_type("The \"options." label "\" argument must be a boolean.");   \
+      /* A throwing getter is the whole answer: no later option is read. */                  \
+      if (!scr_exc_pending()) {                                                              \
+        scr_sqlite_invalid_arg_type("The \"options." label "\" argument must be a boolean."); \
+      }                                                                                      \
       SCR_SQLITE_DB_FAIL();                                                                  \
     }                                                                                        \
     field = value_;                                                                          \
@@ -5066,13 +5237,8 @@ ScrDyn *scr_sqlite_db_new(ScrDyn *path, ScrDyn *options) {
     SCR_SQLITE_OPTION(db->dqs, "enableDoubleQuotedStringLiterals",
                       "enableDoubleQuotedStringLiterals");
     SCR_SQLITE_OPTION(db->allow_extension, "allowExtension", "allowExtension");
-    SCR_SQLITE_OPTION(db->big_ints, "readBigInts", "readBigInts");
-    SCR_SQLITE_OPTION(db->return_arrays, "returnArrays", "returnArrays");
-    SCR_SQLITE_OPTION(db->allow_bare, "allowBareNamedParameters", "allowBareNamedParameters");
-    SCR_SQLITE_OPTION(db->allow_unknown, "allowUnknownNamedParameters",
-                      "allowUnknownNamedParameters");
-    SCR_SQLITE_OPTION(db->defensive, "defensive", "defensive");
-#undef SCR_SQLITE_OPTION
+    /* Node reads timeout immediately after allowExtension, before the
+     * remaining boolean options. */
     ScrDyn *timeout = scr_sqlite_get(options, "timeout");
     if (timeout == NULL) SCR_SQLITE_DB_FAIL();
     if (timeout->kind != SCR_DYN_UNDEF) {
@@ -5085,6 +5251,13 @@ ScrDyn *scr_sqlite_db_new(ScrDyn *path, ScrDyn *options) {
       db->timeout_ms = (int)timeout->v.num;
     }
     scr_dyn_release(timeout);
+    SCR_SQLITE_OPTION(db->big_ints, "readBigInts", "readBigInts");
+    SCR_SQLITE_OPTION(db->return_arrays, "returnArrays", "returnArrays");
+    SCR_SQLITE_OPTION(db->allow_bare, "allowBareNamedParameters", "allowBareNamedParameters");
+    SCR_SQLITE_OPTION(db->allow_unknown, "allowUnknownNamedParameters",
+                      "allowUnknownNamedParameters");
+    SCR_SQLITE_OPTION(db->defensive, "defensive", "defensive");
+#undef SCR_SQLITE_OPTION
     ScrDyn *limits = scr_sqlite_get(options, "limits");
     if (limits == NULL) SCR_SQLITE_DB_FAIL();
     if (limits->kind != SCR_DYN_UNDEF) {

@@ -66,6 +66,95 @@ endif()
 
 find_package(LLVM 22.1.8 EXACT REQUIRED CONFIG)
 
+# The Windows LLVM package builds LLVMWindowsManifest against libxml2 and
+# exports that dependency, but ships neither libxml2 nor its CMake target.
+# lld's COFF driver links the manifest merger, so the target must exist before
+# the link graph is generated.
+if(WIN32 AND TARGET LLVMWindowsManifest AND NOT TARGET LibXml2::LibXml2)
+  find_package(LibXml2 CONFIG QUIET)
+  if(NOT TARGET LibXml2::LibXml2)
+    find_package(LibXml2 QUIET)
+  endif()
+  if(NOT TARGET LibXml2::LibXml2)
+    message(FATAL_ERROR
+      "lld's COFF driver links LLVMWindowsManifest, which needs libxml2; "
+      "install libxml2 or set CMAKE_PREFIX_PATH to its install prefix")
+  endif()
+endif()
+
+# lld's drivers run in process, so the helper needs lld's static libraries and
+# headers from the same LLVM build. The release distribution is built with
+# LLVM_ENABLE_PROJECTS=lld; a Homebrew llvm@22 plus lld@22 keg exports them
+# from a sibling prefix, which LLD_DIR names.
+# The lld used must come from the same LLVM install as LLVM_DIR: a driver
+# compiler on PATH can pull a different prefix into CMake's search path.
+if(LLD_DIR)
+  find_package(LLD CONFIG QUIET PATHS "${LLD_DIR}" NO_DEFAULT_PATH)
+endif()
+if(NOT TARGET lldCommon AND LLVM_DIR)
+  get_filename_component(SCRIPTC_LLVM_PREFIX "${LLVM_DIR}/../../.." ABSOLUTE)
+  find_package(LLD CONFIG QUIET PATHS "${SCRIPTC_LLVM_PREFIX}/lib/cmake/lld" NO_DEFAULT_PATH)
+endif()
+if(NOT TARGET lldCommon)
+  find_package(LLD CONFIG QUIET)
+endif()
+if(APPLE AND TARGET lldCommon)
+  # A Homebrew lld bottle links lld as dylibs; the packaged helper must not
+  # depend on Homebrew at run time. Its static archives come from the
+  # llvm-dist release (lldDistAsset).
+  get_target_property(SCRIPTC_LLD_COMMON_LOCATION lldCommon IMPORTED_LOCATION_RELEASE)
+  if(NOT SCRIPTC_LLD_COMMON_LOCATION)
+    get_target_property(SCRIPTC_LLD_COMMON_LOCATION lldCommon IMPORTED_LOCATION)
+  endif()
+  if(SCRIPTC_LLD_COMMON_LOCATION MATCHES "\\.dylib$")
+    message(FATAL_ERROR
+      "the lld found at ${SCRIPTC_LLD_COMMON_LOCATION} is a shared library; set "
+      "LLD_DIR to the static lld libraries built by the llvm-dist workflow")
+  endif()
+endif()
+
+# Only the drivers this host can link for scriptc. lld's ELF driver covers
+# Linux glibc and musl; Mach-O covers macOS; the COFF and MinGW drivers cover
+# Windows; every host can emit WebAssembly.
+if(WIN32)
+  set(SCRIPTC_LLD_DRIVERS COFF MinGW Wasm)
+elseif(APPLE)
+  set(SCRIPTC_LLD_DRIVERS MachO Wasm)
+else()
+  set(SCRIPTC_LLD_DRIVERS ELF Wasm)
+endif()
+set(SCRIPTC_LLD_LIBS)
+set(SCRIPTC_LLD_DEFINES)
+foreach(SCRIPTC_LLD_DRIVER IN LISTS SCRIPTC_LLD_DRIVERS)
+  string(TOUPPER "${SCRIPTC_LLD_DRIVER}" SCRIPTC_LLD_DRIVER_UPPER)
+  set(SCRIPTC_LLD_TARGET "lld${SCRIPTC_LLD_DRIVER}")
+  if(TARGET "${SCRIPTC_LLD_TARGET}")
+    list(APPEND SCRIPTC_LLD_LIBS "${SCRIPTC_LLD_TARGET}")
+  else()
+    find_library(SCRIPTC_LLD_${SCRIPTC_LLD_DRIVER_UPPER}_LIB
+      NAMES "${SCRIPTC_LLD_TARGET}"
+      HINTS ${LLVM_LIBRARY_DIRS})
+    if(NOT SCRIPTC_LLD_${SCRIPTC_LLD_DRIVER_UPPER}_LIB)
+      message(FATAL_ERROR
+        "the helper needs lld's ${SCRIPTC_LLD_TARGET} static library from the same "
+        "LLVM ${LLVM_VERSION} build; install lld's development files or set LLD_DIR")
+    endif()
+    list(APPEND SCRIPTC_LLD_LIBS "${SCRIPTC_LLD_${SCRIPTC_LLD_DRIVER_UPPER}_LIB}")
+  endif()
+  list(APPEND SCRIPTC_LLD_DEFINES "SCRIPTC_LLD_${SCRIPTC_LLD_DRIVER_UPPER}=1")
+endforeach()
+if(TARGET lldCommon)
+  list(APPEND SCRIPTC_LLD_LIBS lldCommon)
+else()
+  find_library(SCRIPTC_LLD_COMMON_LIB NAMES lldCommon HINTS ${LLVM_LIBRARY_DIRS})
+  if(NOT SCRIPTC_LLD_COMMON_LIB)
+    message(FATAL_ERROR
+      "the helper needs lld's lldCommon static library from the same LLVM "
+      "${LLVM_VERSION} build; install lld's development files or set LLD_DIR")
+  endif()
+  list(APPEND SCRIPTC_LLD_LIBS "${SCRIPTC_LLD_COMMON_LIB}")
+endif()
+
 # LLVM's exported Support target names zstd's shared target even when the
 # selected LLVM components are static. The npm sidecar must not retain a
 # Homebrew zstd dylib dependency.
@@ -87,6 +176,7 @@ add_executable(scriptc-llvm-codegen
   src/cpu-copies.cpp
   src/diagnostics.cpp
   src/emit.cpp
+  src/link.cpp
   # LLVM 22.1.8's MemoryDependenceAnalysis with llvm/llvm-project#223456,
   # linked in place of LLVMAnalysis's copy (see the file's header).
   src/llvm/MemoryDependenceAnalysis.cpp
@@ -101,9 +191,10 @@ add_executable(scriptc-llvm-codegen
 )
 
 target_compile_features(scriptc-llvm-codegen PRIVATE cxx_std_17)
-target_include_directories(scriptc-llvm-codegen PRIVATE ${LLVM_INCLUDE_DIRS})
+target_include_directories(scriptc-llvm-codegen PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 target_compile_definitions(scriptc-llvm-codegen PRIVATE
   ${LLVM_DEFINITIONS}
+  ${SCRIPTC_LLD_DEFINES}
   SCRIPTC_PACKAGE_VERSION="${SCRIPTC_PACKAGE_VERSION}"
 )
 # The official Linux and Windows LLVM archives are commonly built with RTTI
@@ -196,6 +287,9 @@ if(SCRIPTC_STATIC_LINUX_BUILD)
   endfunction()
 
   set(SCRIPTC_LLVM_LINK_ROOTS ${SCRIPTC_LLVM_TARGET_LIBS} BitReader BitWriter IRReader LTO Linker Passes ProfileData TransformUtils)
+  # lld's archives join the same flattened graph: they are built from this
+  # LLVM's sources and satisfy the helper's lldMain entry points.
+  list(APPEND SCRIPTC_LLVM_LINK_ROOTS ${SCRIPTC_LLD_LIBS})
   foreach(component IN LISTS SCRIPTC_LLVM_LINK_ROOTS)
     if(TARGET "LLVM${component}")
       scriptc_collect_llvm_target("LLVM${component}")
@@ -208,9 +302,17 @@ if(SCRIPTC_STATIC_LINUX_BUILD)
   list(REMOVE_DUPLICATES SCRIPTC_LLVM_LIBS)
   list(REVERSE SCRIPTC_LLVM_LIBS)
   list(REMOVE_DUPLICATES SCRIPTC_LLVM_SYSTEM_LIBS)
-  # Some distribution builds attach Z3 to LLVMSupport. The helper never uses
-  # the solver, and its shared library cannot be part of a static executable.
-  list(FILTER SCRIPTC_LLVM_SYSTEM_LIBS EXCLUDE REGEX "(^|/)(lib)?([zZ]3|z|zstd)([.].*)?$")
+  # lld's archives are already in the flattened list. Passing its imported
+  # targets to the link would re-add the whole interface graph after the
+  # flatten, shared-library edges included, and a -static link cannot take
+  # those.
+  set(SCRIPTC_LLD_LIBS)
+  # Paths and shared-library names the imported graph named are host inputs a
+  # static executable cannot carry; the portable names below cover the two
+  # archives LLVMSupport actually reads. Z3 is attached by some distributions
+  # and never used here.
+  list(FILTER SCRIPTC_LLVM_SYSTEM_LIBS EXCLUDE REGEX
+    "[/\\]|\\.(so(\\.[0-9.]+)?|dylib|dll)$|^(lib)?([zZ]3|z|zstd)([.].*)?$")
   list(APPEND SCRIPTC_LLVM_SYSTEM_LIBS z zstd)
 else()
   llvm_map_components_to_libnames(SCRIPTC_LLVM_LIBS
@@ -231,7 +333,8 @@ else()
   )
   list(REMOVE_DUPLICATES SCRIPTC_LLVM_LIBS)
 endif()
-target_link_libraries(scriptc-llvm-codegen PRIVATE ${SCRIPTC_LLVM_LIBS} ${SCRIPTC_LLVM_SYSTEM_LIBS})
+target_link_libraries(scriptc-llvm-codegen PRIVATE
+  ${SCRIPTC_LLD_LIBS} ${SCRIPTC_LLVM_LIBS} ${SCRIPTC_LLVM_SYSTEM_LIBS})
 
 if(SCRIPTC_LLVM_THINLTO)
   target_compile_options(scriptc-llvm-codegen PRIVATE -flto=thin)

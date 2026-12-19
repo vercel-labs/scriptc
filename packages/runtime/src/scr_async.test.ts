@@ -27,6 +27,10 @@ beforeAll(async () => {
     join(import.meta.dirname, "scr_async.test.c"),
     // The gated async unit: the AsyncResource handle and its payload.
     join(import.meta.dirname, "scr_async_dyn.c"),
+    // The dyn unit's assert.rejects and assert.match entries answer through
+    // the assert unit, which a program links when it uses node:assert. This
+    // link keeps no function sections to drop the references.
+    join(import.meta.dirname, "scr_assert.c"),
     // Its process introspection entry points answer through the events
     // unit's registries. A compiled program links that unit when it uses
     // process events; this link has no --gc-sections to drop the references.
@@ -75,6 +79,12 @@ test("fiber stacks commit on demand and preserve large frames across suspension"
 // With every deadline already passed, the order is the timer heap's and the
 // loop's, not the clock's: tests/corpus/timers-cross-kind-clears.ts once
 // showed the first of these only when its own script ran fast enough.
+test("a traced promise reaction context is collected with its promise", async () => {
+  const result = await execFileAsync(bin, ["reactiontrace"]);
+  expect(result.stdout).toBe("reaction trace checks pass\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
 test("the promise resource table survives tombstone churn", async () => {
   const result = await execFileAsync(bin, ["promises"]);
   expect(result.stdout).toBe("promise table survives tombstone churn\n");

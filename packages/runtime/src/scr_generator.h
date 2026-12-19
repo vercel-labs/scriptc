@@ -115,6 +115,20 @@ void scr_gen_bind(ScrGen *g);
 void scr_gen_close(ScrGen *g);
 void scr_gen_resume_throw(ScrGen *g);
 bool scr_gen_done(ScrGen *g);
+/* yield* hands the delegate's own IteratorResult object to the consumer that
+ * resumes the delegating generator (15.5.5: the object the delegate's step
+ * answered passes through unchanged). The body parks it just before the
+ * suspension it answers with; the caller's reference to the step stays with
+ * the caller, so parking retains in. A resume with nothing parked answers a
+ * fresh record, which is what a suspension at an ordinary yield needs. */
+void scr_gen_park_delegate_result(ScrDyn *v);
+/* The object parked for the resume that just returned (+1, NULL when the
+ * body suspended at an ordinary yield). Moves the slot out. */
+ScrDyn *scr_gen_take_delegate_result(ScrGen *g);
+/* A checked-value resume's answer: the parked object when the delegation
+ * answered, else `fallback` (the record as a dyn). Takes ownership of both
+ * and releases the one it does not answer. +1. */
+ScrDyn *scr_gen_delegate_result_or(ScrDyn *parked, ScrDyn *fallback);
 
 /* Async-generator resume methods. Reference arguments move into the
  * queued request; every function returns a +1 Promise<IteratorResult>. */
@@ -219,6 +233,13 @@ ScrStr *scr_fetch_response_url(ScrDyn *response); /* +1 */
 bool scr_fetch_response_redirected(ScrDyn *response);
 ScrStr *scr_fetch_response_type(ScrDyn *response); /* +1 */
 bool scr_fetch_response_body_used(ScrDyn *response);
+/* A response member as the program's own property lookup reads it: an own
+ * override or accessor first (a getter may throw), then the response's state.
+ * +1, or NULL with the exception pending. */
+ScrDyn *scr_fetch_response_member(ScrDyn *response, const char *key, size_t len);
+/* Whether a reader holds the response's body, which streaming a Response
+ * reads (a locked ReadableStream). */
+bool scr_fetch_response_body_locked(ScrDyn *response);
 ScrDyn *scr_fetch_response_headers(ScrDyn *response); /* +1 Headers handle */
 ScrDyn *scr_fetch_response_body(ScrDyn *response); /* +1 web-stream handle or null */
 ScrDyn *scr_fetch_response_clone(ScrDyn *response); /* +1 Response handle or NULL pending */
@@ -252,6 +273,11 @@ ScrPromise *scr_fetch_response_text(ScrDyn *response); /* +1 promise<dyn> */
 ScrPromise *scr_fetch_response_array_buffer(ScrDyn *response); /* +1 promise<dyn> */
 ScrPromise *scr_fetch_response_bytes(ScrDyn *response); /* +1 promise<dyn> */
 ScrPromise *scr_fetch_response_blob(ScrDyn *response); /* +1 promise<Blob> */
+/* The streaming WebAssembly reader's body read: any BufferSource chunk, at
+ * most `limit` bytes, with the reader released when it settles (+1). An
+ * answer of null means the body passed `limit`, so no module the build
+ * translated can match it. */
+ScrPromise *scr_fetch_response_stream_bytes(ScrDyn *response, size_t limit);
 ScrDyn *scr_fetch_abort_controller_new(void); /* +1 AbortController handle */
 bool scr_dyn_abort_signal_is(const ScrDyn *value); /* `value instanceof AbortSignal` */
 /* The typed AbortSignal/AbortController member entries the compiler lowers
@@ -309,6 +335,8 @@ typedef struct ScrWebStreamBridge {
   /* Whether a ReadableStream is disturbed: a read, a cancel or a pipe
    * has started on it. */
   bool (*disturbed)(const ScrDyn *stream);
+  /* Whether a reader holds a ReadableStream. */
+  bool (*locked)(const ScrDyn *stream);
 } ScrWebStreamBridge;
 extern SCR_TL const ScrWebStreamBridge *scr_web_stream_bridge;
 /* The read side of a stream another unit implements, which

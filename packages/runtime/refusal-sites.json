@@ -643,6 +643,12 @@
  },
  {
   "file": "scr_events_emitter.c",
+  "function": "scr_emitter_on_dyn_this",
+  "message": "captureRejections with a listener through an untyped value has no lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_events_emitter.c",
   "function": "scr_ee_listener_mismatch",
   "message": "' with typed arguments to a listener registered through an untyped value is not supported yet",
   "code": "SC2020"
@@ -735,18 +741,6 @@
   "file": "scr_fs_utf8_stream.c",
   "function": "scr_u8_invoke",
   "message": "fs.Utf8Stream member is not supported yet [SC2020]",
-  "code": "SC2020"
- },
- {
-  "file": "scr_grapheme.c",
-  "function": "scr_graphemes_invoke",
-  "message": "Intl.Segmenter locale negotiation is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_grapheme.c",
-  "function": "scr_graphemes_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
   "code": "SC2020"
  },
  {
@@ -945,24 +939,6 @@
   "file": "scr_inspect.c",
   "function": "scr_insp_inspect",
   "message": "with a depth argument that is not a number or null has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_word_segmenter_invoke",
-  "message": "Intl.Segmenter locale negotiation is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_segmenter_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_segments_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
   "code": "SC2020"
  },
  {
@@ -2106,12 +2082,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_util_timing.c",
-  "function": "ut_signal_option",
-  "message": "util.%s options.signal values that are not AbortSignal instances have no lowering",
-  "code": "SC2020"
- },
- {
   "file": "scr_wasm.c",
   "function": "scr_wasm_absent",
   "message": "WebAssembly.Memory(): shared memories are not supported yet (scriptc does not translate WebAssembly threads; see https://scriptc.dev/limitations)",
@@ -2121,12 +2091,6 @@
   "file": "scr_webcrypto.c",
   "function": "scr_wc_unsupported",
   "message": "crypto.subtle.%s with %s is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_websocket.c",
-  "function": "scr_ws_invoke",
-  "message": "Sending a Blob has no lowering yet",
   "code": "SC2020"
  },
  {
@@ -2343,12 +2307,6 @@
   "file": "scr_glob.c",
   "function": "scr_fs_glob",
   "message": "fs.glob withFileTypes must be a literal true or false that matches the result type",
-  "code": "SC2020"
- },
- {
-  "file": "scr_grapheme.c",
-  "function": "scr_refusing_segmenter_invoke",
-  "message": "segment",
   "code": "SC2020"
  },
  {

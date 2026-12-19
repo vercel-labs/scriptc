@@ -10,6 +10,7 @@
     "dependencies",
     "platforms",
     "wasm",
+    "host-loop",
     "ffi",
     "threads",
     "contracts",

@@ -392,7 +392,20 @@ static ScrWasmSuspending *scr_wasm_suspending_of(const ScrDyn *v) {
  * compiled reader finds. */
 static SCR_TL ScrDyn *scr_wasm_suspending_program_reader;
 
+/* A script thread's reader dies with the thread: a short-lived worker that
+ * built a Suspending from the constructor value would otherwise lose the
+ * reference the registration took. */
+static void scr_wasm_suspending_reader_cleanup(void) {
+  scr_dyn_release(scr_wasm_suspending_program_reader);
+  scr_wasm_suspending_program_reader = NULL;
+}
+
 void scr_wasm_set_suspending_reader(ScrDyn *reader) {
+  static SCR_TL bool registered;
+  if (!registered) {
+    registered = true;
+    scr_atexit(scr_wasm_suspending_reader_cleanup);
+  }
   ScrDyn *kept = reader && scr_dyn_is_callable(reader) ? scr_dyn_retain(reader) : NULL;
   scr_dyn_release(scr_wasm_suspending_program_reader);
   scr_wasm_suspending_program_reader = kept;

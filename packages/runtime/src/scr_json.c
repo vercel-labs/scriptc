@@ -6971,6 +6971,7 @@ static void scr_dyn_target_descriptor_drop(ScrDynTargetDescriptor *copy) {
   scr_dyn_release(copy->value);
   scr_dyn_release(copy->getter);
   scr_dyn_release(copy->setter);
+  memset(copy, 0, sizeof *copy);
 }
 
 /* The same, from an own symbol-table entry: the entry's descriptor object is
@@ -7036,7 +7037,6 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
     scr_dyn_descriptor_invariant_throw(violation, key);
     return NULL;
   }
-  scr_dyn_target_descriptor_drop(&target_copy);
   return out;
 }
 
@@ -7231,7 +7231,6 @@ static ScrDyn *scr_dyn_proxy_symbol_own_descriptor_key_held(const ScrDyn *value,
     scr_str_release(rendered);
     return NULL;
   }
-  scr_dyn_target_descriptor_drop(&target_copy);
   return out;
 }
 
@@ -16215,7 +16214,6 @@ static ScrDyn *scr_dyn_symbol_proxy_own_descriptor_held(const ScrDyn *proxy, con
     scr_str_release(rendered);
     return NULL;
   }
-  scr_dyn_target_descriptor_drop(&target_copy);
   return out;
 }
 

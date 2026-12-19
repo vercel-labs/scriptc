@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/wildcard-fresh-slot-alias/main.ts"
+ ],
+ "diags": []
+}

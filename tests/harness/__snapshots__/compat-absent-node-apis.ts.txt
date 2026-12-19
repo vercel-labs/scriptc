@@ -19,13 +19,4 @@ compat-absent-node-apis.ts:20:12 - error SC0001: No overload matches this call.
   19 | 
   20 | process.on("workerMessage", () => {});
      |            ^~~~~~~~~~~~~~~
-  21 | process.execve("/bin/true", []);
-
-compat-absent-node-apis.ts:21:9 - error SC0001: Property 'execve' does not exist on type '{ getBuiltinModule(id: string): unknown; hrtime: { (time?: [number, number] | undefined): [number, number]; bigint(): bigint; }; argv: string[]; platform: string; readonly arch: string; readonly versions: ProcessVersions; ... 73 more ...; disconnect(): void; }'.
-
-  20 | process.on("workerMessage", () => {});
-  21 | process.execve("/bin/true", []);
-     |         ^~~~~~
-  22 | 
-
-  hint: the project has no @types/node, so scriptc types Node with its bundled declarations, which list only the members that compile natively — 'execve' does not compile natively yet (https://scriptc.dev/limitations); installing @types/node turns this into a located refusal with a hint
+  21 | 

@@ -12163,7 +12163,8 @@ static ScrDyn *scr_dyn_hold_managed(const ScrDyn *d) {
  * validators also describe numbers with a zero-initialised stack ScrDyn, and
  * scr_dyn_hold_managed leaves such a header alone. NULL has nothing to hold. */
 static ScrDyn *scr_dyn_render_hold(ScrDyn *d) {
-  if (d == NULL || (d->kind != SCR_DYN_OBJ && d->kind != SCR_DYN_TYPED_REF)) return NULL;
+  if (d == NULL || (d->kind != SCR_DYN_OBJ && d->kind != SCR_DYN_ARR && d->kind != SCR_DYN_TYPED_REF))
+    return NULL;
   return scr_dyn_hold_managed(d);
 }
 
@@ -12444,16 +12445,14 @@ const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
     return buf;
   }
   case SCR_DYN_STR: {
-    const ScrStr *s = v->v.str;
-    size_t n = 0;
-    buf[n++] = '\'';
-    for (size_t i = 0; i < s->len && n + 5 < cap; i++) buf[n++] = s->data[i];
-    if (s->len + 2 + 5 > cap) {
-      memcpy(buf + n, "...", 3);
-      n += 3;
+    ScrStr *shown = scr_str_inspect_value((ScrStr *)v->v.str);
+    size_t n = shown->len < cap ? shown->len : (cap > 0 ? cap - 1 : 0);
+    while (n > 0 && ((unsigned char)shown->data[n] & 0xC0) == 0x80) n--;
+    if (cap > 0) {
+      memcpy(buf, shown->data, n);
+      buf[n] = 0;
     }
-    buf[n++] = '\'';
-    buf[n] = 0;
+    scr_str_release(shown);
     return buf;
   }
   case SCR_DYN_ARR:
@@ -12473,12 +12472,9 @@ static const char *const scr_inspect_c0[32] = {
   "\\x18", "\\x19", "\\x1A", "\\x1B", "\\x1C", "\\x1D", "\\x1E", "\\x1F",
 };
 
-/* util.inspect's string rendering (inspect.js strEscape) for one run of a
- * string value: single quotes unless the run contains one, then double
- * quotes or backticks when the run has none of those; C0 controls, the
- * active quote, backslashes, U+007F-U+009F, and unpaired surrogates are
- * escaped. */
-static void scr_inspect_quote_into(ScrJsonBuf *out, const char *data, size_t n) {
+/* strEscape's quote for `data`: single quotes unless it holds one, then
+ * double quotes or backticks when it holds none of those. */
+static char scr_inspect_quote_for(const char *data, size_t n) {
   const unsigned char *p = (const unsigned char *)data;
   char quote = '\'';
   if (memchr(p, '\'', n) != NULL) {
@@ -12487,6 +12483,16 @@ static void scr_inspect_quote_into(ScrJsonBuf *out, const char *data, size_t n) 
     if (memchr(p, '"', n) == NULL) quote = '"';
     else if (memchr(p, '`', n) == NULL && !brace) quote = '`';
   }
+  return quote;
+}
+
+/* util.inspect's string rendering (inspect.js strEscape) for one run of a
+ * string value: single quotes unless the run contains one, then double
+ * quotes or backticks when the run has none of those; C0 controls, the
+ * active quote, backslashes, U+007F-U+009F, and unpaired surrogates are
+ * escaped. */
+static void scr_inspect_quote_with(ScrJsonBuf *out, const char *data, size_t n, char quote) {
+  const unsigned char *p = (const unsigned char *)data;
   scr_jb_putc(out, quote);
   for (size_t i = 0; i < n;) {
     unsigned char c = p[i];
@@ -12520,6 +12526,10 @@ static void scr_inspect_quote_into(ScrJsonBuf *out, const char *data, size_t n) 
     }
   }
   scr_jb_putc(out, quote);
+}
+
+static void scr_inspect_quote_into(ScrJsonBuf *out, const char *data, size_t n) {
+  scr_inspect_quote_with(out, data, n, scr_inspect_quote_for(data, n));
 }
 
 /* The rendered text cut to errors.js's cap: past 128 UTF-16 units it keeps
@@ -12604,13 +12614,294 @@ ScrStr *scr_str_inspect_value(ScrStr *s) {
   return scr_inspect_cut128(scr_str_inspect_string(s));
 }
 
+#define SCR_BRIEF_DEPTH 2
+#define SCR_BRIEF_MAX 128
+#define SCR_BRIEF_MEMBERS 256
+
+static bool scr_brief_full(const ScrJsonBuf *b) {
+  return b->len > SCR_BRIEF_MAX && scr_jb_utf16_units(b->data, b->len) > SCR_BRIEF_MAX;
+}
+
+/* Bytes of the longest prefix of `text` that fits SCR_BRIEF_MAX UTF-16 units:
+ * the only part of a huge key or function name the tail can show. */
+static size_t scr_brief_prefix(const char *text, size_t len) {
+  if (len <= SCR_BRIEF_MAX) return len;
+  size_t units = 0, i = 0;
+  while (i < len && units < SCR_BRIEF_MAX) {
+    unsigned char c = (unsigned char)text[i];
+    size_t width = c < 0xC0 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    if (width > len - i) width = len - i;
+    size_t step = width == 4 ? 2 : 1;
+    if (units + step > SCR_BRIEF_MAX) break;
+    units += step;
+    i += width;
+  }
+  return i;
+}
+
+static void scr_brief_put(ScrJsonBuf *b, const char *text, size_t len) {
+  scr_jb_write(b, text, scr_brief_prefix(text, len));
+}
+
+/* Whether `key` spells an identifier, which inspect prints bare. */
+static bool scr_brief_bare_key(const char *key, size_t len) {
+  if (len == 0 || (key[0] >= '0' && key[0] <= '9')) return false;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)key[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+        c == '$')
+      continue;
+    return false;
+  }
+  return true;
+}
+
+/* One enumerable member of the object a report describes, taken before any
+ * of the report's key quoting can run program code that rearranges it. */
+typedef struct {
+  ScrStr *key;
+  ScrDyn *value;
+  const char *accessor;
+  char quote;
+  bool bare;
+} ScrBriefMember;
+
+typedef struct {
+  ScrBriefMember *items;
+  size_t count;
+} ScrBriefMembers;
+
+/* The enumerable members of `v` in order, with their values retained, or NULL
+ * for an object without any. More than SCR_BRIEF_MEMBERS cannot reach the
+ * tail's budget. */
+static ScrBriefMembers *scr_brief_members(const ScrDyn *v) {
+  size_t count = 0;
+  for (size_t i = 0; i < scr_dyn_obj_count(v) && count < SCR_BRIEF_MEMBERS; i++)
+    if (scr_dyn_obj_prop_at(v, i).enumerable) count++;
+  if (count == 0) return NULL;
+  ScrBriefMembers *members = malloc(sizeof *members);
+  if (members == NULL) scr_json_oom();
+  members->items = malloc(count * sizeof *members->items);
+  if (members->items == NULL) scr_json_oom();
+  members->count = 0;
+  for (size_t i = 0; i < scr_dyn_obj_count(v) && members->count < count; i++) {
+    ScrDynProp prop = scr_dyn_obj_prop_at(v, i);
+    if (!prop.enumerable) continue;
+    ScrBriefMember *member = &members->items[members->count++];
+    member->bare = scr_brief_bare_key(prop.key, prop.key_len);
+    member->quote = scr_inspect_quote_for(prop.key, prop.key_len);
+    member->key = scr_str_new(prop.key, scr_brief_prefix(prop.key, prop.key_len));
+    member->value = prop.value != NULL ? scr_dyn_retain(prop.value) : NULL;
+    member->accessor = prop.accessor ? (prop.getter != NULL && prop.setter != NULL
+                                            ? "[Getter/Setter]"
+                                            : prop.getter != NULL ? "[Getter]" : "[Setter]")
+                                     : NULL;
+  }
+  return members;
+}
+
+static void scr_brief_members_free(ScrBriefMembers *members) {
+  if (members == NULL) return;
+  for (size_t i = 0; i < members->count; i++) {
+    scr_str_release(members->items[i].key);
+    scr_dyn_release(members->items[i].value);
+  }
+  free(members->items);
+  free(members);
+}
+
+/* How many bytes one element of a typed array occupies. */
+static size_t scr_brief_elem_width(ScrBytesElem elem) {
+  if (elem == SCR_BYTES_U8 || elem == SCR_BYTES_I8 || elem == SCR_BYTES_U8C) return 1;
+  if (elem == SCR_BYTES_U16 || elem == SCR_BYTES_I16 || elem == SCR_BYTES_F16) return 2;
+  if (elem == SCR_BYTES_U32 || elem == SCR_BYTES_I32 || elem == SCR_BYTES_F32) return 4;
+  return 8;
+}
+
+/* One typed array element the way inspect prints it: plain integers, the
+ * float views with -0 kept (scr_f64_to_str would drop its sign), and the
+ * BigInt views' `n` suffix. */
+static void scr_brief_elem(ScrJsonBuf *b, const ScrBytes *bytes, size_t index) {
+  const unsigned char *p = bytes->data + index * scr_brief_elem_width(bytes->elem);
+  char text[40];
+  switch (bytes->elem) {
+#define SCR_BRIEF_INT(tag, type, cast, fmt) \
+  case tag: {                               \
+    type v;                                 \
+    memcpy(&v, p, sizeof v);                \
+    snprintf(text, sizeof text, fmt, cast v); \
+    break;                                  \
+  }
+    SCR_BRIEF_INT(SCR_BYTES_I8, int8_t, (int), "%d")
+    SCR_BRIEF_INT(SCR_BYTES_U8, uint8_t, (unsigned), "%u")
+    SCR_BRIEF_INT(SCR_BYTES_U8C, uint8_t, (unsigned), "%u")
+    SCR_BRIEF_INT(SCR_BYTES_I16, int16_t, (int), "%d")
+    SCR_BRIEF_INT(SCR_BYTES_U16, uint16_t, (unsigned), "%u")
+    SCR_BRIEF_INT(SCR_BYTES_I32, int32_t, (int), "%d")
+    SCR_BRIEF_INT(SCR_BYTES_U32, uint32_t, (unsigned), "%u")
+#ifdef SCR_JS_OBJECT_MODEL
+    SCR_BRIEF_INT(SCR_BYTES_I64, int64_t, (long long), "%lldn")
+    SCR_BRIEF_INT(SCR_BYTES_U64, uint64_t, (unsigned long long), "%llun")
+#endif
+#undef SCR_BRIEF_INT
+  case SCR_BYTES_F16:
+  case SCR_BYTES_F32:
+  case SCR_BYTES_F64: {
+    double value;
+    if (bytes->elem == SCR_BYTES_F16) {
+      uint16_t bits;
+      memcpy(&bits, p, sizeof bits);
+      value = scr_f16_to_f64(bits);
+    } else if (bytes->elem == SCR_BYTES_F32) {
+      float single;
+      memcpy(&single, p, sizeof single);
+      value = (double)single;
+    } else {
+      memcpy(&value, p, sizeof value);
+    }
+    if (value == 0 && signbit(value)) snprintf(text, sizeof text, "-0");
+    else (void)scr_f64_to_str(value, text);
+    break;
+  }
+  default: text[0] = 0;
+  }
+  scr_jb_puts(b, text);
+}
+
+/* The "Received" tail's rendering of one value, flat, as util.inspect lays it
+ * out at its default depth. Strings go through the string layout above, so
+ * quoting, escaping and the 10000-unit cap are the ones errors.js applies. */
+static void scr_brief_into(ScrJsonBuf *b, const ScrDyn *v, int depth) {
+  if (scr_brief_full(b)) return;
+  switch (v->kind) {
+  case SCR_DYN_NULL: scr_jb_puts(b, "null"); return;
+  case SCR_DYN_UNDEF: scr_jb_puts(b, "undefined"); return;
+  case SCR_DYN_BOOL: scr_jb_puts(b, v->v.b ? "true" : "false"); return;
+  case SCR_DYN_NUM: {
+    char text[32];
+    (void)scr_f64_to_str(v->v.num, text);
+    scr_jb_puts(b, v->v.num == 0 && signbit(v->v.num) ? "-0" : text);
+    return;
+  }
+  case SCR_DYN_STR:
+  case SCR_DYN_BIGINT:
+  case SCR_DYN_SYMBOL: {
+    ScrStr *text = v->kind == SCR_DYN_STR      ? scr_str_inspect_value(v->v.str)
+                   : v->kind == SCR_DYN_BIGINT ? scr_bigint_inspect(v->v.bigint)
+                                               : v->v.symbol.render(v->v.symbol.value);
+    scr_jb_put_str(b, text);
+    scr_str_release(text);
+    return;
+  }
+  case SCR_DYN_FUNC:
+    if (v->v.fn.name == NULL) return scr_jb_puts(b, "[Function (anonymous)]");
+    scr_jb_puts(b, "[Function: ");
+    scr_brief_put(b, v->v.fn.name, strlen(v->v.fn.name));
+    scr_jb_putc(b, ']');
+    return;
+  case SCR_DYN_TYPED_REF: {
+    ScrDyn *snapshot = scr_dyn_typed_ref_materialize(v);
+    if (snapshot == NULL) scr_jb_puts(b, "[object]");
+    else {
+      scr_brief_into(b, snapshot, depth);
+      scr_dyn_release(snapshot);
+    }
+    return;
+  }
+  case SCR_DYN_BYTES: {
+    const ScrBytes *bytes = v->v.bytes;
+    if (bytes->is_data_view) {
+      scr_jb_puts(b, "DataView [ ... ]");
+      return;
+    }
+    SCR_BYTES_SNAPSHOT(bytes);
+    if (v->buffer) {
+      scr_jb_puts(b, "<Buffer ");
+      for (size_t i = 0; i < bytes->len && !scr_brief_full(b); i++) {
+        char hex[8];
+        snprintf(hex, sizeof hex, i == 0 ? "%02x" : " %02x", bytes->data[i]);
+        scr_jb_puts(b, hex);
+      }
+      scr_jb_putc(b, '>');
+      return;
+    }
+    char head[48];
+    snprintf(head, sizeof head, "%s(%zu)", scr_bytes_elem_name(bytes->elem), bytes->len);
+    scr_jb_puts(b, head);
+    if (bytes->len == 0) return scr_jb_puts(b, " []");
+    scr_jb_puts(b, " [ ");
+    for (size_t i = 0; i < bytes->len && !scr_brief_full(b); i++) {
+      if (i > 0) scr_jb_puts(b, ", ");
+      scr_brief_elem(b, bytes, i);
+    }
+    scr_jb_puts(b, " ]");
+    return;
+  }
+  case SCR_DYN_ARR:
+  case SCR_DYN_OBJ: {
+    bool is_array = v->kind == SCR_DYN_ARR;
+    if (depth > SCR_BRIEF_DEPTH) return scr_jb_puts(b, is_array ? "[Array]" : "[Object]");
+    size_t shown = 0;
+    if (is_array) {
+      double length = scr_dyn_arr_len(v);
+      scr_jb_putc(b, '[');
+      for (double i = 0; i < length && !scr_brief_full(b);) {
+        scr_jb_puts(b, shown++ == 0 ? " " : ", ");
+        if (!scr_dyn_arr_has_index(v, (size_t)i)) {
+          double run = 1;
+          while (i + run < length && !scr_dyn_arr_has_index(v, (size_t)(i + run))) run++;
+          char holes[40];
+          snprintf(holes, sizeof holes, "<%.0f empty item%s>", run, run == 1 ? "" : "s");
+          scr_jb_puts(b, holes);
+          i += run;
+          continue;
+        }
+        ScrDyn *item = scr_dyn_arr_at(v, i++);
+        if (item == NULL) scr_jb_puts(b, "undefined");
+        else {
+          scr_brief_into(b, item, depth + 1);
+          scr_dyn_release(item);
+        }
+      }
+      scr_jb_puts(b, shown == 0 ? "]" : " ]");
+      return;
+    }
+    ScrBriefMembers *members = scr_brief_members(v);
+    scr_jb_putc(b, '{');
+    for (size_t i = 0; members != NULL && i < members->count && !scr_brief_full(b); i++) {
+      ScrStr *key = members->items[i].key;
+      scr_jb_puts(b, shown++ == 0 ? " " : ", ");
+      if (members->items[i].bare) scr_brief_put(b, key->data, key->len);
+      else if (scr_inspect_quote_for(key->data, key->len) != members->items[i].quote)
+        scr_inspect_quote_with(b, key->data, key->len, members->items[i].quote);
+      else {
+        ScrStr *quoted = scr_str_inspect_value(key);
+        scr_jb_put_str(b, quoted);
+        scr_str_release(quoted);
+      }
+      scr_jb_puts(b, ": ");
+      if (members->items[i].accessor != NULL) scr_jb_puts(b, members->items[i].accessor);
+      else if (members->items[i].value == NULL) scr_jb_puts(b, "undefined");
+      else scr_brief_into(b, members->items[i].value, depth + 1);
+    }
+    scr_jb_puts(b, shown == 0 ? "}" : " }");
+    scr_brief_members_free(members);
+    return;
+  }
+  default: scr_jb_puts(b, "[object]"); return;
+  }
+}
+
 /* Node's ERR_INVALID_ARG_VALUE thrower: "The <argument|property> '<name>'
  * <reason>. Received <inspected>" — the argument/property choice follows
  * errors.js (a dotted name is a property path). `reason` defaults to
  * "is invalid" when NULL. TypeError, like Node's default. */
 void scr_dyn_arg_value_fail(const char *name, const char *reason, const ScrDyn *got) {
-  char insp[64];
-  const char *d = scr_dyn_inspect_lite(got, insp, sizeof insp);
+  ScrDyn *held = scr_dyn_render_hold((ScrDyn *)got);
+  ScrJsonBuf tail;
+  scr_jb_init(&tail);
+  scr_brief_into(&tail, got, 0);
+  ScrStr *shown = scr_inspect_cut128(scr_jb_finish(&tail));
   ScrJsonBuf b;
   scr_jb_init(&b);
   scr_jb_puts(&b, "The ");
@@ -12619,11 +12910,13 @@ void scr_dyn_arg_value_fail(const char *name, const char *reason, const ScrDyn *
   scr_jb_puts(&b, "' ");
   scr_jb_puts(&b, reason != NULL ? reason : "is invalid");
   scr_jb_puts(&b, ". Received ");
-  scr_jb_puts(&b, d);
+  scr_jb_put_str(&b, shown);
+  scr_str_release(shown);
   ScrStr *msg = scr_jb_finish(&b);
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
                            "ERR_INVALID_ARG_VALUE");
   scr_str_release(msg);
+  scr_dyn_release(held);
 }
 
 /* The deferred JS lowering fence, thrown from a ladder's post-validation

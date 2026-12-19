@@ -86679,6 +86679,8 @@
           "tests/corpus/process-deprecation-flags.cjs",
           "tests/corpus/process-env-computed-keys.js",
           "tests/corpus/process-env-dynamic-access.cjs",
+          "tests/corpus/process-execve-arguments.cjs",
+          "tests/corpus/process-execve-image-swap.ts",
           "tests/corpus/process-exit-argument.cjs",
           "tests/corpus/process-exit-event.mjs",
           "tests/corpus/process-exit-value-forms.cjs",
@@ -87425,10 +87427,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:process.process.execve",
         "tests": [
-          "tests/diagnostics/compat-absent-node-apis.ts"
+          "tests/corpus/process-execve-image-swap.ts",
+          "tests/corpus/process-execve-arguments.cjs"
         ]
       },
       "anchorSource": "exact"

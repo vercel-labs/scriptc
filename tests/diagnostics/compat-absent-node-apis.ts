@@ -18,4 +18,3 @@ const emitter = new EventEmitterAsyncResource({ name: "Probe" });
 emitter.emit("x");
 
 process.on("workerMessage", () => {});
-process.execve("/bin/true", []);

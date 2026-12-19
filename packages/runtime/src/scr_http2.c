@@ -7057,6 +7057,7 @@ static void scr_h2_srv_ctx_settle(void *p) {
    * its server would otherwise close a refcount cycle the collector cannot
    * trace */
   scr_net_ls_drop(&ctx->timeout_ls);
+  scr_net_ls_drop(&ctx->unknown_protocol_ls);
   scr_net_ls_drop(&ctx->stream_ls);
   scr_net_ls_drop(&ctx->session_ls);
   scr_net_ls_drop(&ctx->request_ls);
@@ -7438,6 +7439,7 @@ static bool scr_h2_unknown_timeout_opt(const ScrDyn *opts, double *out) {
     scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
     return false;
   }
+  *out = n;
   return true;
 }
 

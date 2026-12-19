@@ -18,6 +18,7 @@
 #include "scr_runtime.h"
 #include "scr_system_errors.h"
 #include "scr_dir_private.h"
+#include "scr_stdin_mode_private.h"
 
 #include <ctype.h>
 #ifdef SCR_WORKERS
@@ -57,8 +58,7 @@ static void scr_process_mask_init(void);
  * throughout.
  * What has NO arm yet is stubbed honestly at its seam: process.kill and
  * getuid/getgid (needs-design: OpenProcess/TerminateProcess vs Node's
- * uv_kill; no uids exist on Windows — Node omits the members there),
- * setRawMode's raw arm (mechanical: SetConsoleMode).
+ * uv_kill; no uids exist on Windows — Node omits the members there).
  * os.networkInterfaces HAS its arm: GetAdaptersAddresses below, libuv's
  * exact row selection. */
 #include <direct.h>  /* _mkdir */
@@ -203,6 +203,11 @@ extern char **environ; /* env snapshot (scr_env_pairs) */
 static SCR_TL int scr_lib_argc = 0;
 static SCR_TL char **scr_lib_argv = NULL;
 static SCR_TL char **scr_lib_argv_owned = NULL;
+/* The byte lengths of a shifted argv's entries, owned by this thread once an
+ * entry is taken out of argv while scr_context_argv_lengths is set (a
+ * Worker's arguments, which may hold NUL bytes). scr_context_argv_lengths
+ * then points here, so the lengths stay aligned with scr_lib_argv. */
+static SCR_TL size_t *scr_lib_argv_lengths_owned = NULL;
 #if defined(_WIN32) && !defined(SCR_LIB)
 static SCR_TL char *scr_lib_argv_utf8 = NULL;
 #endif
@@ -347,6 +352,13 @@ static void scr_lib_cleanup(void) {
    * in every program, whatever it holds. */
   free(scr_lib_argv_owned);
   scr_lib_argv_owned = NULL;
+  free(scr_lib_argv_lengths_owned);
+  scr_lib_argv_lengths_owned = NULL;
+  scr_context_argv_lengths = NULL;
+  /* process.execArgv copies each flag into its own string, and the value
+   * scr_lib_take_flag_value hands out is read only during scr_test_init. */
+  for (int f = 0; f < scr_lib_exec_flag_count; f++) free((char *)scr_lib_exec_flags[f]);
+  scr_lib_exec_flag_count = 0;
 #if defined(_WIN32) && !defined(SCR_LIB)
   free(scr_lib_argv_utf8);
   scr_lib_argv_utf8 = NULL;
@@ -480,6 +492,34 @@ bool scr_lib_should_collapse_reexec_arg(ScrStr *cmd, ScrArr *args) {
   return collapse;
 }
 
+/* Takes argv[1] out of this thread's argv (scr_lib_argc >= 2). Every
+ * compaction of scr_lib_argv goes through here: when the thread's argument
+ * lengths are known (scr_context_argv_lengths, a Worker's arguments), they
+ * are shifted the same way into an owned copy, so process.argv decodes each
+ * remaining entry with its own length. Both new arrays are built before the
+ * old owned ones are freed, since either may be the source. */
+static void scr_lib_drop_first_arg(void) {
+  int argc = scr_lib_argc;
+  char **args = malloc((size_t)argc * sizeof(char *));
+  if (!args) scr_trap("out of memory");
+  args[0] = scr_lib_argv[0];
+  for (int i = 2; i < argc; i++) args[i - 1] = scr_lib_argv[i];
+  args[argc - 1] = NULL;
+  if (scr_context_argv_lengths != NULL) {
+    size_t *lengths = malloc((size_t)(argc - 1) * sizeof(size_t));
+    if (!lengths) scr_trap("out of memory");
+    lengths[0] = scr_context_argv_lengths[0];
+    for (int i = 2; i < argc; i++) lengths[i - 1] = scr_context_argv_lengths[i];
+    free(scr_lib_argv_lengths_owned);
+    scr_lib_argv_lengths_owned = lengths;
+    scr_context_argv_lengths = lengths;
+  }
+  free(scr_lib_argv_owned);
+  scr_lib_argv_owned = args;
+  scr_lib_argv = args;
+  scr_lib_argc = argc - 1;
+}
+
 #ifndef SCR_LIB
 /* Executable lane only: a library artifact has no argv and registers no
  * atexit handlers (the emitted library init never calls this; keeping it out
@@ -503,13 +543,7 @@ void scr_lib_init(int argc, char **argv) {
       scr_lib_fork_target_id = (double)target;
       scr_lib_fork_read_handle = (uintptr_t)read_handle;
       scr_lib_fork_write_handle = (uintptr_t)write_handle;
-      scr_lib_argv_owned = malloc((size_t)argc * sizeof(char *));
-      if (!scr_lib_argv_owned) scr_trap("out of memory");
-      scr_lib_argv_owned[0] = argv[0];
-      for (int i = 2; i < argc; i++) scr_lib_argv_owned[i - 1] = argv[i];
-      scr_lib_argv_owned[argc - 1] = NULL;
-      scr_lib_argc = argc - 1;
-      scr_lib_argv = scr_lib_argv_owned;
+      scr_lib_drop_first_arg();
     }
   }
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -1067,15 +1101,7 @@ const char *scr_lib_arg(int i) {
  * flags process.execArgv reports. Returns the recorded copy, or NULL when
  * the flag cap is reached. */
 static const char *scr_lib_take_first_arg(const char *exec_flag) {
-  char **args = malloc((size_t)scr_lib_argc * sizeof(char *));
-  if (!args) scr_trap("out of memory");
-  args[0] = scr_lib_argv[0];
-  for (int i = 2; i < scr_lib_argc; i++) args[i - 1] = scr_lib_argv[i];
-  args[scr_lib_argc - 1] = NULL;
-  free(scr_lib_argv_owned);
-  scr_lib_argv_owned = args;
-  scr_lib_argv = args;
-  scr_lib_argc--;
+  scr_lib_drop_first_arg();
 #if defined(_WIN32) && !defined(SCR_LIB)
   if (scr_lib_exec_flag_count < SCR_LIB_MAX_EXEC_FLAGS)
     scr_lib_exec_flag_indexes[scr_lib_exec_flag_count] =
@@ -1465,6 +1491,8 @@ bool scr_lib_fork_info(double *target, uintptr_t *read_handle,
   return true;
 }
 
+SCR_TL const size_t *scr_context_argv_lengths = NULL;
+
 ScrArr *scr_process_argv(void) {
   if (!scr_argv_arr) {
     /* ["scriptc", argv[0], argv[1], ...]: positions and length line up
@@ -1477,7 +1505,8 @@ ScrArr *scr_process_argv(void) {
      * U+FFFD. */
     for (int i = 0; i < argc; i++) {
       const char *a = scr_lib_arg(i);
-      scr_arr_push_ref(scr_argv_arr, scr_str_from_utf8_lossy((const uint8_t *)a, strlen(a)));
+      size_t length = scr_context_argv_lengths ? scr_context_argv_lengths[i] : strlen(a);
+      scr_arr_push_ref(scr_argv_arr, scr_str_from_utf8_lossy((const uint8_t *)a, length));
     }
     scr_atexit(scr_argv_cleanup);
   }
@@ -5283,6 +5312,12 @@ static const char *scr_fs_err_path(const ScrStr *path, char buf[PATH_MAX]) {
 }
 #endif
 
+/* Lossy UTF-8 text of a path for OS error messages, matching String(buffer).
+ * Borrows `path`; returns +1. */
+static ScrStr *scr_fs_err_utf8(const ScrStr *path) {
+  return scr_str_adopt_utf8_lossy(scr_str_retain((ScrStr *)path), 0);
+}
+
 /* Exported (scr_runtime.h): scr_bytes.c's fs Buffer forms share it. */
 /* Keep metadata on the error itself until it crosses a checked-value
  * boundary. Failed operations do not populate the process identity cache. */
@@ -5298,8 +5333,8 @@ static ScrError *scr_fs_error_details(int e, const char *name, const char *messa
   scr_error_set_code(error, name);
   error->system_errno = number;
   error->system_call = scr_str_new(op, strlen(op));
-  error->system_path = path ? scr_str_retain((ScrStr *)path) : NULL;
-  error->system_dest = dest ? scr_str_retain((ScrStr *)dest) : NULL;
+  error->system_path = path ? scr_fs_err_utf8(path) : NULL;
+  error->system_dest = dest ? scr_fs_err_utf8(dest) : NULL;
   return error;
 }
 
@@ -5322,7 +5357,14 @@ ScrError *scr_fs_error(int e, const char *op, const ScrStr *path) {
   const char *name = scr_errno_name(e, namebuf, sizeof namebuf);
   const char *text = scr_errno_text(e);
   char pathbuf[PATH_MAX];
-  const char *shown = path ? scr_fs_err_path(path, pathbuf) : "";
+  ScrStr *lossy = NULL;
+  const char *shown = "";
+  if (path) {
+    ScrStr *text = scr_fs_err_utf8(path);
+    if (text == path) scr_str_release(text);
+    else lossy = text;
+    shown = lossy ? lossy->data : scr_fs_err_path(path, pathbuf);
+  }
   size_t cap = strlen(name) + strlen(text) + strlen(op) + strlen(shown) + 8;
   char *msg = malloc(cap);
   if (!msg) {
@@ -5331,6 +5373,7 @@ ScrError *scr_fs_error(int e, const char *op, const ScrStr *path) {
   int len = path
     ? snprintf(msg, cap, "%s: %s, %s '%s'", name, text, op, shown)
     : snprintf(msg, cap, "%s: %s, %s", name, text, op);
+  if (lossy) scr_str_release(lossy);
   ScrError *error = scr_fs_error_details(e, name, msg, (size_t)len, op, path, NULL);
   free(msg);
   return error;
@@ -6515,6 +6558,31 @@ bool scr_fs_fd_valid(double fd) {
   return true;
 }
 
+/* Node's read ladder stats the descriptor before it reads, so a descriptor
+ * that is not open reports the failed fstat, not a failed read. */
+bool scr_fs_fd_readable(double fd) {
+  struct stat info;
+  if (fstat((int)fd, &info) == 0) return true;
+  scr_fs_throw(errno, "fstat", NULL);
+  return false;
+}
+
+/* isFd's test over an untyped fs path, `value === (value | 0)`: the
+ * descriptor, or false with Node's getValidatedPath error pending for a
+ * number that is not a 32-bit integer (Node reads that one as a path).
+ * Borrows both. */
+bool scr_fs_dyn_descriptor(const ScrDyn *value, const ScrStr *name, double *fd) {
+  if (value->kind == SCR_DYN_NUM) {
+    double number = value->v.num;
+    if (number >= -2147483648.0 && number <= 2147483647.0 && trunc(number) == number) {
+      *fd = number;
+      return true;
+    }
+  }
+  scr_dyn_arg_type_fail(name->data, "of type string or an instance of Buffer or URL", value);
+  return false;
+}
+
 /* write(2) raises SIGPIPE before returning EPIPE when a pipe/socket peer has
  * closed; write(2)/pwrite(2) likewise raise SIGXFSZ before returning EFBIG at
  * RLIMIT_FSIZE. Node ignores both signals, so they arrive as catchable fs
@@ -6994,7 +7062,7 @@ void scr_fs_close(double fd) {
  * state, no exceptions. Each answers its result, or -errno. A negative
  * position reads or writes at the current file offset. */
 int scr_fs_raw_open(const char *path, int flags, int mode) {
-  int fd = open(path, flags | O_BINARY, (mode_t)mode);
+  int fd = open(path, flags | O_BINARY | SCR_FS_OPEN_NOINHERIT, (mode_t)mode);
   return fd < 0 ? -errno : fd;
 }
 
@@ -7028,14 +7096,18 @@ void scr_fs_throw2(int e, const char *op, const ScrStr *src, const ScrStr *dest)
   const char *name = scr_errno_name(e, namebuf, sizeof namebuf);
   const char *text = scr_errno_text(e);
   char srcbuf[PATH_MAX], destbuf[PATH_MAX];
-  const char *shown_src = scr_fs_err_path(src, srcbuf);
-  const char *shown_dest = scr_fs_err_path(dest, destbuf);
+  ScrStr *shown_src_str = scr_fs_err_utf8(src);
+  ScrStr *shown_dest_str = scr_fs_err_utf8(dest);
+  const char *shown_src = scr_fs_err_path(shown_src_str, srcbuf);
+  const char *shown_dest = scr_fs_err_path(shown_dest_str, destbuf);
   size_t cap = strlen(name) + strlen(text) + strlen(op) + strlen(shown_src) + strlen(shown_dest) + 16;
   char *msg = malloc(cap);
   if (!msg) {
     scr_trap("scriptc: out of memory\n");
   }
   int len = snprintf(msg, cap, "%s: %s, %s '%s' -> '%s'", name, text, op, shown_src, shown_dest);
+  scr_str_release(shown_src_str);
+  scr_str_release(shown_dest_str);
   scr_fs_throw_details(e, name, msg, (size_t)len, op, src, dest);
   free(msg);
 }
@@ -7961,20 +8033,70 @@ static double scr_process_dimension(double fd, bool rows) {
 double scr_process_columns(double fd) { return scr_process_dimension(fd, false); }
 double scr_process_rows(double fd) { return scr_process_dimension(fd, true); }
 
-/* process.stdin.setRawMode(mode). TTY stdin: libuv's UV_TTY_MODE_RAW
- * termios flag set — exactly what Node's setRawMode(true) applies — and
+/* process.stdin.setRawMode(mode). TTY stdin: libuv's termios mode —
+ * setRawMode(true)/'raw' is UV_TTY_MODE_RAW, 'io' is UV_TTY_MODE_IO, and
  * setRawMode(false) restores the termios saved at the first raw entry
  * (libuv's orig_termios), a no-op when raw mode was never entered.
  * NON-TTY stdin: Node's process.stdin is a Socket with no setRawMode
  * member at all, so the call throws Node's exact catchable TypeError.
- * A TTY call records the mode for process.stdin.isRaw. */
-static SCR_TL bool scr_stdin_raw;
+ * A TTY call records the mode for process.stdin.isRaw and rawMode. */
 
-bool scr_process_stdin_raw(void) { return scr_stdin_raw; }
+/* Which of the three states the last TTY call entered: Node's rawMode, and
+ * the one record the name comes from. A call that threw leaves it alone, so
+ * isRaw and rawMode always agree. */
+static SCR_TL ScrStdinMode scr_stdin_mode;
+
+bool scr_process_stdin_raw(void) { return scr_stdin_mode != SCR_STDIN_MODE_COOKED; }
+
+double scr_process_stdin_raw_mode(void) {
+  return scr_process_is_tty(0) ? (double)scr_stdin_mode : -1.0;
+}
+
+/* The name rawMode carries for the mode recorded above (+1). */
+ScrStr *scr_process_stdin_raw_mode_name(void) {
+  const bool io = scr_stdin_mode == SCR_STDIN_MODE_IO;
+  return scr_str_new(io ? "io" : "raw", io ? 2 : 3);
+}
+
+#if defined(_WIN32)
+/* Node's failed setRawMode: the ErrnoException uv_tty_set_mode returns. */
+static void scr_stdin_set_raw_fail(const char *code, int error_number) {
+  char text[48];
+  int n = snprintf(text, sizeof text, "setRawMode %s", code);
+  ScrStr *message = scr_str_new(text, n > 0 ? (size_t)n : 0);
+  ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
+  scr_str_release(message);
+  scr_error_set_code(error, code);
+  error->system_errno = error_number;
+  error->system_call = scr_str_new("setRawMode", 10);
+  scr_throw_obj(error, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+#endif
 
 #ifdef _WIN32
 static SCR_TL DWORD scr_stdin_cooked;
 static SCR_TL bool scr_stdin_cooked_saved = false;
+
+/* libuv defines these for SDKs that predate Windows 10; the mingw-w64
+ * headers this runtime builds against may or may not. */
+#ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
+#define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
+#endif
+
+/* scr_stdin_mode_private.h carries wincon.h's flag values so the mode
+ * decision can be checked on any host; the SDK's names must agree. */
+_Static_assert(SCR_STDIN_CONSOLE_PROCESSED_INPUT == ENABLE_PROCESSED_INPUT,
+               "ENABLE_PROCESSED_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_LINE_INPUT == ENABLE_LINE_INPUT, "ENABLE_LINE_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_ECHO_INPUT == ENABLE_ECHO_INPUT, "ENABLE_ECHO_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_WINDOW_INPUT == ENABLE_WINDOW_INPUT, "ENABLE_WINDOW_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_VIRTUAL_TERMINAL_INPUT == ENABLE_VIRTUAL_TERMINAL_INPUT,
+               "ENABLE_VIRTUAL_TERMINAL_INPUT value");
+
+/* SetConsoleMode with scr_stdin_console_apply's shape. */
+static bool scr_stdin_console_set(void *handle, unsigned mode) {
+  return SetConsoleMode((HANDLE)handle, (DWORD)mode) != 0;
+}
 
 /* The entry mode comes back when the process ends, not only when raw mode
  * is left explicitly: libuv's uv_tty_reset_mode, which Node runs from its
@@ -7991,42 +8113,36 @@ void scr_process_stdin_restore_mode(void) {
   (void)SetConsoleMode(h, scr_stdin_cooked);
 }
 
-void scr_process_stdin_set_raw_mode(bool raw) {
+bool scr_process_stdin_set_raw_mode(bool raw) {
   if (!isatty(0)) {
     const char msg[] = "process.stdin.setRawMode is not a function";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-    return;
+    return false;
   }
-  scr_stdin_raw = raw;
-  /* libuv's uv_tty_set_mode(UV_TTY_MODE_RAW) console half: drop line
-   * buffering, echo, and Ctrl-C cooking; restore the entry mode on the
-   * way back — the termios save/restore shape, translated. */
   HANDLE h = (HANDLE)_get_osfhandle(0);
   DWORD mode;
-  if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return;
+  if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return false;
+  /* libuv's uv_tty_set_mode: raw mode assigns ENABLE_WINDOW_INPUT and
+   * ENABLE_VIRTUAL_TERMINAL_INPUT (retried without the VT flag on consoles
+   * that reject it), and setRawMode(false) assigns the cooked trio. The
+   * mode read here only becomes the entry mode restored at exit. */
   if (raw) {
     if (!scr_stdin_cooked_saved) {
       scr_stdin_cooked = mode;
       scr_stdin_cooked_saved = true;
     }
-    mode &= ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
-    (void)SetConsoleMode(h, mode);
-  } else if (scr_stdin_cooked_saved) {
-    (void)SetConsoleMode(h, scr_stdin_cooked);
+    return scr_stdin_console_apply(scr_stdin_console_set, h, true);
   }
+  if (!scr_stdin_cooked_saved) return true;
+  return scr_stdin_console_apply(scr_stdin_console_set, h, false);
 }
 #elif defined(__wasi__)
 void scr_process_stdin_restore_mode(void) {}
-
-void scr_process_stdin_set_raw_mode(bool raw) {
-  (void)raw;
-  const char msg[] = "process.stdin.setRawMode is not a function";
-  scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-}
 #else
 static SCR_TL struct termios scr_stdin_cooked;
 static SCR_TL struct stat scr_stdin_cooked_stat;
 static SCR_TL bool scr_stdin_cooked_saved = false;
+static SCR_TL struct termios scr_stdin_entry;
 
 /* libuv's uv_tty_reset_mode, which Node runs from its teardown: the mode
  * the terminal was in when raw mode was first entered comes back when the
@@ -8056,40 +8172,140 @@ void scr_process_stdin_restore_mode(void) {
   (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
-void scr_process_stdin_set_raw_mode(bool raw) {
-  if (!isatty(0)) {
+/* libuv's uv_tty_set_mode: the terminal is snapshotted when the session
+ * leaves cooked mode and every raw recipe starts from that snapshot, a mode
+ * the terminal is already in is skipped, and a refused tcgetattr or
+ * tcsetattr (EINTR retried) leaves the recorded mode alone. UV_TTY_MODE_RAW
+ * keeps output processing; UV_TTY_MODE_IO is cfmakeraw, which turns it off. */
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  if (!scr_process_is_tty(0)) {
     const char msg[] = "process.stdin.setRawMode is not a function";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-    return;
+    return false;
   }
-  scr_stdin_raw = raw;
-  if (raw) {
-    struct termios t;
-    if (tcgetattr(0, &t) != 0) return;
+  if (scr_stdin_mode == mode) return true;
+  if (scr_stdin_mode == SCR_STDIN_MODE_COOKED) {
+    int entered;
+    do {
+      entered = tcgetattr(0, &scr_stdin_entry);
+    } while (entered == -1 && errno == EINTR);
+    if (entered != 0) return false;
     if (!scr_stdin_cooked_saved) {
-      /* The descriptor's identity goes with the mode: the restore must not
-       * write it onto a different file that took fd 0 later. A descriptor
-       * that cannot be identified is still made raw, just not restored. */
       struct stat st;
       if (fstat(0, &st) == 0) {
-        scr_stdin_cooked = t;
+        scr_stdin_cooked = scr_stdin_entry;
         scr_stdin_cooked_stat = st;
         scr_stdin_cooked_saved = true;
       }
     }
-    /* libuv uv__tty_make_raw (UV_TTY_MODE_RAW) */
+  }
+  struct termios t = scr_stdin_entry;
+  if (mode == SCR_STDIN_MODE_RAW) {
     t.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
     t.c_oflag |= (tcflag_t)ONLCR;
     t.c_cflag |= (tcflag_t)CS8;
     t.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
     t.c_cc[VMIN] = 1;
     t.c_cc[VTIME] = 0;
-    (void)tcsetattr(0, TCSADRAIN, &t);
-  } else if (scr_stdin_cooked_saved) {
-    (void)tcsetattr(0, TCSADRAIN, &scr_stdin_cooked);
+  } else if (mode == SCR_STDIN_MODE_IO) {
+    t.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    t.c_oflag &= (tcflag_t)~OPOST;
+    t.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    t.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
+    t.c_cflag |= (tcflag_t)CS8;
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
   }
+  int rc;
+  do {
+    rc = tcsetattr(0, TCSADRAIN, &t);
+  } while (rc == -1 && errno == EINTR);
+  return rc == 0;
 }
 #endif /* _WIN32 */
+
+#if defined(_WIN32)
+/* libuv has no binary-safe console mode: uv_tty_set_mode answers UV_ENOTSUP
+ * for UV_TTY_MODE_IO, which the call throws without touching isRaw or
+ * rawMode. */
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  if (mode == SCR_STDIN_MODE_IO) {
+    if (!scr_process_is_tty(0)) {
+      const char msg[] = "process.stdin.setRawMode is not a function";
+      scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+      return false;
+    }
+    scr_stdin_set_raw_fail("ENOTSUP", -4049);
+    return false;
+  }
+  return scr_process_stdin_set_raw_mode(mode == SCR_STDIN_MODE_RAW);
+}
+#elif defined(__wasi__)
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  (void)mode;
+  const char msg[] = "process.stdin.setRawMode is not a function";
+  scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+  return false;
+}
+#endif
+
+/* The one place a setRawMode call lands: the platform arm applies the state,
+ * and the mode is recorded for isRaw and rawMode only when it took. */
+static void scr_stdin_enter(ScrStdinMode mode) {
+  if (!scr_stdin_platform_enter(mode)) return;
+  scr_stdin_mode = mode;
+}
+
+/* The mode a string argument names, or false when it names none. */
+static bool scr_stdin_mode_named(const ScrStr *mode, ScrStdinMode *out) {
+  if (mode->len == 3 && memcmp(mode->data, "raw", 3) == 0) *out = SCR_STDIN_MODE_RAW;
+  else if (mode->len == 2 && memcmp(mode->data, "io", 2) == 0) *out = SCR_STDIN_MODE_IO;
+  else return false;
+  return true;
+}
+
+/* errors.js's ERR_INVALID_ARG_VALUE for a mode string that names no mode. */
+static void scr_stdin_mode_argument_fail(const ScrStr *mode) {
+  ScrStr *shown = scr_str_inspect_value((ScrStr *)mode);
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "The argument 'mode' must be true, false, 'raw', or 'io'. Received ");
+  scr_jb_put_str(&b, shown);
+  ScrStr *msg = scr_jb_finish(&b);
+  scr_str_release(shown);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_ARG_VALUE");
+  scr_str_release(msg);
+}
+
+void scr_process_stdin_set_raw_mode_bool(bool raw) {
+  scr_stdin_enter(raw ? SCR_STDIN_MODE_RAW : SCR_STDIN_MODE_COOKED);
+}
+
+/* A string argument checks the member first, as Node does: on a pipe the
+ * call is the is-not-a-function TypeError whatever the string says. */
+void scr_process_stdin_set_raw_mode_named(const ScrStr *mode) {
+  if (!scr_process_is_tty(0)) {
+    const char msg[] = "process.stdin.setRawMode is not a function";
+    scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+    return;
+  }
+  ScrStdinMode selected;
+  if (!scr_stdin_mode_named(mode, &selected)) {
+    scr_stdin_mode_argument_fail(mode);
+    return;
+  }
+  scr_stdin_enter(selected);
+}
+
+/* The dynamic call: a string argument names a mode (or is Node's
+ * ERR_INVALID_ARG_VALUE), and every other value is Node's truthiness. */
+void scr_process_stdin_set_raw_mode_value(const ScrDyn *mode) {
+  if (mode->kind == SCR_DYN_STR) {
+    scr_process_stdin_set_raw_mode_named(mode->v.str);
+    return;
+  }
+  scr_process_stdin_set_raw_mode_bool(scr_dyn_truthy(mode));
+}
 
 /* Node's destroy() tears down the stream: the events unit (scr_events.c)
  * drops every stdin listener, stops watching fd 0, and ends a running
@@ -14818,6 +15034,7 @@ int (*scr_crypto_crypto_key_info)(const ScrDyn *value, const unsigned char **byt
  * is deprecated. scr_async_dyn.c, which owns the process-warning channel
  * and which every program holding a CryptoKey links, installs it. */
 void (*scr_crypto_deprecate_crypto_key)(void) = NULL;
+void (*scr_crypto_deprecate_non_extractable_from)(void) = NULL;
 
 void scr_crypto_invalid_key_object_type(bool private_key) {
   scr_throw_error_msg_code(SCR_ERR_TYPE,

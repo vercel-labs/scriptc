@@ -49,6 +49,7 @@ import { lowerDgramSocketInstanceOf } from "../lower-dgram.js";
 import { lowerDnsResolverInstanceOf } from "../lower-dgram.js";
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { lowerZlibInstanceOf } from "../builtins/compression.js";
+import { lowerFsStreamInstanceOf } from "../builtins/filesystem.js";
 import { builtinModuleHasMember } from "../builtin-module-members.js";
 import {
   builtinNamespaceMemberTest,
@@ -665,6 +666,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   if (tlsServerTest !== null) return tlsServerTest;
   const rightClass = builtinClassRefOf(lowerer, expr.right);
   if (rightClass?.kind === "zlib") return lowerZlibInstanceOf(lowerer, expr, rightClass.mode, loc);
+  if (rightClass?.kind === "fsStream")
+    return lowerFsStreamInstanceOf(lowerer, expr, rightClass.readable, loc);
 
   if (rightClass?.kind === "collection") {
     const collection = rightClass.which === "Map" ? "map" : "set";
@@ -3094,10 +3097,7 @@ export function lowerInExpression(
         result: {
           kind: "libCall",
           fn: "dyn.in",
-          args: [
-            lowerer.coerceToExpected(lowerer.lowerExpr(receiver), DYN),
-            varRef(key.id, STRING, loc),
-          ],
+          args: [lowerer.coerceToExpected(receiver.value, DYN), varRef(key.id, STRING, loc)],
           type: BOOL,
           loc,
         },

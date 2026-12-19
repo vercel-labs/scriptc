@@ -4686,6 +4686,15 @@ function voidCallResultReadDiags7(
   files: readonly ts.SourceFile[],
 ): ScrDiagnostic[] {
   const checker = program.getTypeChecker();
+  // The pass reads the type of every call expression. Ask for those types
+  // in batches first: the checker's memo answers the walk's per-node reads
+  // without a round trip each, which is what this pass otherwise pays on a
+  // large program.
+  const prefetchTypeQueries = (
+    checker as unknown as {
+      prefetchTypeQueries?: (nodes: readonly ts.Node[]) => void;
+    }
+  ).prefetchTypeQueries;
   const diags: ScrDiagnostic[] = [];
   // A read coerced to a boolean (an argument to `Boolean(...)`) reads the
   // answer where a void-typed member value is unproven (voidCalleeDropsItsAnswer).
@@ -4863,8 +4872,35 @@ function voidCallResultReadDiags7(
       return voidType(checker.getTypeAtLocation(parent.left));
     return truthinessPosition(node);
   };
+  // The scan asks the type of every call expression, and the callee checks
+  // ask the symbol and type of each callee — the same nodes the speculative
+  // whole-program analyses that follow ask about again. One batch answers
+  // them all.
+  const callNodes: ts.Node[] = [];
+  const calleeNodes: ts.Node[] = [];
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
+    ts.walkPreorder(sf, (node) => {
+      if (!ts.isCallExpression(node)) return undefined;
+      callNodes.push(node);
+      const callee = node.expression;
+      calleeNodes.push(callee);
+      if (ts.isPropertyAccessExpression(callee)) calleeNodes.push(callee.name);
+      return undefined;
+    });
+  }
+  checker.prefetchTypeQueries(callNodes.concat(calleeNodes));
+  checker.prefetchSymbolsAtExact(calleeNodes);
+  for (const sf of files) {
+    if (sf.isDeclarationFile) continue;
+    if (prefetchTypeQueries !== undefined) {
+      const calls: ts.Node[] = [];
+      ts.walkPreorder(sf, (node) => {
+        if (ts.isCallExpression(node)) calls.push(node);
+        return undefined;
+      });
+      prefetchTypeQueries.call(checker, calls);
+    }
     const stack: ts.Node[] = [sf];
     while (stack.length > 0) {
       const node = stack.pop()!;

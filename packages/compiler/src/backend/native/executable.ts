@@ -203,6 +203,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.genBind === true, "scr_gen_bind.c"),
   // A generator function that reads `this` (scr_gen_receiver.c).
   unit((u) => u.opts.genReceiver === true, "scr_gen_receiver.c"),
+  // Native i64/u64 accessors and formatting (scr_ints.c), linked only by an
+  // external-IR module that declares the `ints` capability.
+  unit((u) => u.opts.ints === true, "scr_ints.c"),
   // The kept-source read a record width copy emits (scr_record_source_get.c).
   unit((u) => u.opts.recordSourceGet === true, "scr_record_source_get.c"),
   // Captured stack frames (scr_traceback.c).
@@ -310,6 +313,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
     "scr_event_target.c",
   ),
   unit((u) => u.opts.wasm, "scr_wasm.c"),
+  unit((u) => u.opts.wasmStreaming === true, "scr_wasm_streaming.c"),
   // Node-API addon loading: the napi_* host ABI an addon resolves against.
   unit((u) => u.opts.napi === true, "scr_napi.c"),
   // Module namespace objects as checked-dynamic values.
@@ -620,6 +624,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unitArgs((u) => (u.tlsCa && targetPlatform(u.driver) === "win32" ? ["-lcrypt32"] : [])),
   // Fetch uses the native network, TLS, and HTTP runtime.
   unit((u) => u.nativeFetch, "scr_fetch.c"),
+  // The Proxy global's descriptor and set paths, linked only for a program
+  // that can create a proxy (runtime-features.ts proxy).
+  unit((u) => u.opts.proxy === true, "scr_dyn_proxy_ops.c"),
   unit((u) => u.opts.urlPattern === true, "scr_urlpattern.c"),
   unit((u) => u.opts.webSocket === true, "scr_websocket.c"),
   unit(

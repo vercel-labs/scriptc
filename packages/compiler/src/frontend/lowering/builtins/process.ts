@@ -72,6 +72,7 @@ import { refuseCallbackThis } from "../callback-arg.js";
 const DISPATCHED_PROCESS_EVENTS: ReadonlySet<string> = new Set([
   "uncaughtException",
   "uncaughtExceptionMonitor",
+  "worker",
 ]);
 
 /** The process events whose emit a checked-dynamic dispatch cannot reproduce
@@ -739,6 +740,99 @@ function eventArgumentEffect(lowerer: Lowerer, node: ts.Expression): IrExpr | nu
   return isSafeToDiscard(value) ? null : value;
 }
 
+/** `process.stdin.rawMode`: Node's 'raw' | 'io' | false, and undefined on a
+ * pipe-backed stdin (the runtime answers -1 there). */
+function stdinRawModeRead(lowerer: Lowerer, loc: SrcLoc): IrExpr {
+  const arms: IrType[] = [STRING, BOOL, UNDEFINED_T];
+  arms.sort((a, b) => (typeKey(a) < typeKey(b) ? -1 : 1));
+  return {
+    kind: "libCall",
+    fn: "process.stdinRawMode",
+    args: [],
+    type: { kind: "union", unionId: lowerer.unions.intern(arms) },
+    loc,
+  };
+}
+
+/** The member path Node names in a missing-method TypeError, printed from
+ * the syntax so source trivia never reaches the message. */
+function stdinMemberPath(node: ts.Expression): string | null {
+  const inner = withoutParenthesesTypeWrappers(node);
+  if (ts.isIdentifier(inner)) return inner.text;
+  if (!ts.isPropertyAccessExpression(inner)) return null;
+  const base = stdinMemberPath(inner.expression);
+  return base === null ? null : `${base}.${inner.name.text}`;
+}
+
+/** process.stdin.setRawMode(mode) as the lib call its argument selects: a
+ * boolean enters or leaves raw mode, and every string is the runtime's name
+ * check on the value, which throws ERR_INVALID_ARG_VALUE for a string that
+ * names no mode. Node's stdin is a Socket without setRawMode on a pipe, so
+ * the call throws a TypeError naming the callee, while a terminal runs the
+ * mode switch. A plain call evaluates the callee and then its arguments
+ * before the callable test fails, so the argument is held first: its effects
+ * run on a pipe too, and its own exception replaces the TypeError. */
+function lowerStdinSetRawMode(
+  lowerer: Lowerer,
+  arg: ts.Expression | undefined,
+  callee: string,
+  loc: SrcLoc,
+): IrExpr {
+  const pre: IrStmt[] = [];
+  const call = (fn: IrLibFn, args: IrExpr[]): IrExpr => ({
+    kind: "libCall",
+    fn,
+    args,
+    type: VOID,
+    loc,
+  });
+  const hold = (value: IrExpr, name: string): IrExpr => {
+    const held = lowerer.declareHiddenLocal(name, value.type);
+    pre.push({ kind: "varDecl", localId: held.id, init: value, loc: value.loc });
+    return varRef(held.id, value.type, value.loc);
+  };
+  let native: IrExpr;
+  if (arg === undefined) {
+    native = call("process.stdinSetRawMode", [boolLit(false, loc)]);
+  } else {
+    const type = lowerer.typeOf(arg);
+    const boolean = (type.flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral)) !== 0;
+    if (boolean) {
+      native = call("process.stdinSetRawMode", [
+        hold(lowerer.lowerExprExpecting(arg, BOOL), "%rawMode"),
+      ]);
+    } else if ((type.flags & ts.TypeFlags.StringLike) !== 0) {
+      native = call("process.stdinSetRawModeNamed", [
+        hold(lowerer.lowerExprExpecting(arg, STRING), "%rawMode"),
+      ]);
+    } else {
+      native = call("process.stdinSetRawModeValue", [
+        hold(lowerer.coerceToExpected(lowerer.lowerExpr(arg), DYN), "%rawMode"),
+      ]);
+    }
+  }
+  return {
+    kind: "seqExpr",
+    stmts: pre,
+    result: {
+      kind: "ternary",
+      cond: { kind: "libCall", fn: "process.isTTY", args: [numLit(0, loc)], type: BOOL, loc },
+      then: {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: native, loc }],
+        result: boolLit(true, loc),
+        type: BOOL,
+        loc,
+      },
+      else_: nodeThrowExpr(1, "", `${callee} is not a function`, BOOL, loc),
+      type: BOOL,
+      loc,
+    },
+    type: BOOL,
+    loc,
+  };
+}
+
 /** Run an event-name argument's side effects before a registration whose
  * event was folded from the argument's type. */
 function withEventEffect(effect: IrExpr | null, call: IrExpr, loc: SrcLoc): IrExpr {
@@ -976,49 +1070,9 @@ function lowerStdinValueCallBody(
     );
   }
   if (name === "setRawMode") {
-    if (args.length !== 1 || args.some(ts.isSpreadElement)) return null;
+    if (args.length > 1 || args.some(ts.isSpreadElement)) return null;
     if (!statementPosition()) return null;
-    const mode = lowerer.lowerExprExpecting(args[0]!, BOOL);
-    const modeLoc = locOf(args[0]!);
-    const held = lowerer.declareHiddenLocal("%rawMode", BOOL);
-    // Node's stdin is a Socket without setRawMode on a pipe, so the call
-    // throws a TypeError naming the CALLEE the program wrote (an alias's
-    // text differs from process.stdin's); a terminal runs the mode switch.
-    // A plain call evaluates the callee and then its arguments before the
-    // callable test fails, so the mode is held first: its effects run on a
-    // pipe too, and its own exception replaces the TypeError.
-    return {
-      kind: "seqExpr",
-      stmts: [{ kind: "varDecl", localId: held.id, init: mode, loc: modeLoc }],
-      result: {
-        kind: "ternary",
-        cond: { kind: "libCall", fn: "process.isTTY", args: [numLit(0, loc)], type: BOOL, loc },
-        then: {
-          kind: "seqExpr",
-          stmts: [
-            {
-              kind: "exprStmt",
-              expr: {
-                kind: "libCall",
-                fn: "process.stdinSetRawMode",
-                args: [varRef(held.id, BOOL, modeLoc)],
-                type: VOID,
-                loc,
-              },
-              loc,
-            },
-          ],
-          result: boolLit(true, loc),
-          type: BOOL,
-          loc,
-        },
-        else_: nodeThrowExpr(1, "", `${ts.getTextOfNode(access)} is not a function`, BOOL, loc),
-        type: BOOL,
-        loc,
-      },
-      type: BOOL,
-      loc,
-    };
+    return lowerStdinSetRawMode(lowerer, args[0], stdinMemberPath(access) ?? "setRawMode", loc);
   }
   if (name === "pause" || name === "resume" || name === "ref" || name === "unref") {
     if (args.length !== 0) return null;
@@ -1728,6 +1782,7 @@ export const PROCESS_STREAM_VALUE_MEMBERS: readonly string[] = [
   "rows",
   "fd",
   "isRaw",
+  "rawMode",
   "readableLength",
   "writableLength",
   "writableHighWaterMark",
@@ -1823,6 +1878,7 @@ export function processStreamValueMember(
       loc,
     });
   }
+  if (stdin && member === "rawMode") return withEffect(stdinRawModeRead(lowerer, loc));
   if (stdin && member === "readableLength") {
     return withEffect({ kind: "libCall", fn: "stdin.readableLength", args: [], type: F64, loc });
   }
@@ -1909,13 +1965,32 @@ export function lowerProcessStreamProperty(
   // `if (process.stdin.setRawMode)`: Node's stdin has the method only
   // when it is a TTY. The runtime's stream object answers the same
   // presence (the method or undefined); calls keep their direct lowering.
-  if (direct === "stdin" && member === "setRawMode") {
-    return {
+  if (
+    member === "setRawMode" &&
+    (direct === "stdin" || isStdinStreamValue(lowerer, expr.expression))
+  ) {
+    const rawModeLoc = locOf(expr);
+    const receiver = lowerer.lowerExpr(expr.expression);
+    const read: IrExpr = {
       kind: "dynKeyGet",
-      value: lowerer.lowerExpr(expr.expression),
+      value: {
+        kind: "libCall",
+        fn: "process.stdioOf",
+        args: [{ kind: "numLit", value: 0, type: PROCSTREAM_T, loc: rawModeLoc }],
+        type: DYN,
+        loc: rawModeLoc,
+      },
       key: strLit(member, locOf(expr.name)),
       type: DYN,
-      loc: locOf(expr),
+      loc: rawModeLoc,
+    };
+    if (isSafeToDiscard(receiver)) return read;
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: receiver, loc: receiver.loc }],
+      result: read,
+      type: DYN,
+      loc: rawModeLoc,
     };
   }
   // process.stdin.readableLength: the bytes waiting in the read buffer
@@ -1924,6 +1999,7 @@ export function lowerProcessStreamProperty(
   if (direct === "stdin" && member === "readableLength") {
     return { kind: "libCall", fn: "stdin.readableLength", args: [], type: F64, loc: locOf(expr) };
   }
+  if (direct === "stdin" && member === "rawMode") return stdinRawModeRead(lowerer, locOf(expr));
   if (
     member !== "isTTY" &&
     member !== "columns" &&
@@ -1932,6 +2008,7 @@ export function lowerProcessStreamProperty(
     member !== "readableLength" &&
     member !== "fd" &&
     member !== "isRaw" &&
+    member !== "rawMode" &&
     member !== "writableHighWaterMark" &&
     member !== "writableNeedDrain" &&
     member !== "destroyed"
@@ -2046,6 +2123,7 @@ export function lowerProcessStreamProperty(
   if (member === "destroyed" && stream !== "stdin")
     return { kind: "boolLit", value: false, type: BOOL, loc };
   if (stream === "stdin") {
+    if (member === "rawMode") return stdinRawModeRead(lowerer, loc);
     if (member !== "isRaw") return null;
     // Node answers the raw-mode flag of a TTY stdin and undefined on
     // anything else (a pipe-backed stdin); the runtime sentinel carries
@@ -2188,45 +2266,6 @@ export function processFunctionMemberValue(
   }
   return null;
 }
-
-/** process.features: Node's own keys in Node's order (lib/internal/
- * bootstrap/node.js), each with the value that is true of a compiled
- * binary. Where a flag describes a capability the program can use, the
- * value is whether scriptc implements it; where it describes Node's own
- * build, it says what is linked here. The runtime's process.features
- * object (scr_process_features) holds the same table.
- *
- * - inspector: no V8 inspector is linked (Node reports false too when it is
- *   built without one).
- * - debug: not a debug build of Node.
- * - uv: no libuv is linked; process.versions.uv is absent for the same
- *   reason.
- * - ipv6: the net unit binds and connects over IPv6.
- * - tls, tls_alpn, tls_sni: the tls module, ALPNProtocols and servername
- *   are implemented.
- * - tls_ocsp: requestOCSP has no implementation (a runtime fence), so a
- *   program must not be told to wait for an 'OCSPResponse'.
- * - openssl_is_boringssl: the TLS library is not BoringSSL.
- * - cached_builtins: there are no JavaScript builtins to code-cache.
- * - require_module: require() of an ES module compiles and runs.
- * - quic: no QUIC implementation.
- * - typescript: the binary cannot load TypeScript source at run time;
- *   Node's "strip" would tell a loader that import() of a .ts path works. */
-export const PROCESS_FEATURES: readonly (readonly [name: string, value: boolean])[] = [
-  ["inspector", false],
-  ["debug", false],
-  ["uv", false],
-  ["ipv6", true],
-  ["tls_alpn", true],
-  ["tls_sni", true],
-  ["tls_ocsp", false],
-  ["tls", true],
-  ["openssl_is_boringssl", false],
-  ["cached_builtins", false],
-  ["require_module", true],
-  ["quic", false],
-  ["typescript", false],
-];
 
 /** The three streams Node exposes both as properties of the process global
  * and as members of the node:process module object (module.exports IS the
@@ -2455,11 +2494,6 @@ export function lowerProcessProperty(
       loc,
     };
   }
-  // process.features.<flag>: Node's own keys answer the compiled binary's
-  // value (PROCESS_FEATURES); any other name reads undefined, as it does
-  // on Node's object. The fold is sound because the runtime's object
-  // (scr_process_features) accepts no write and no new key: a program that
-  // holds the object can never make it disagree with these constants.
   // The capability-probe members that honestly DON'T EXIST in a
   // compiled binary — each reads undefined (their declared types carry
   // the undefined arm), so feature probes take their documented
@@ -2468,12 +2502,6 @@ export function lowerProcessProperty(
   // exception below, answered from the binary's linked ICU).
   if (!expr.questionDotToken && ts.isPropertyAccessExpression(expr.expression)) {
     const container = lowerer.stdlibGlobalMember(expr.expression, "process");
-    if (container === "features") {
-      const loc = locOf(expr);
-      const flag = PROCESS_FEATURES.find(([name]) => name === expr.name.text);
-      if (flag === undefined) return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
-      return boolLit(flag[1], loc);
-    }
     if (
       container === "config" &&
       (expr.name.text === "variables" || expr.name.text === "target_defaults")
@@ -2974,8 +3002,8 @@ export function lowerProcessMethodCall(
       locOf(call),
     );
   }
-  // process.stdin.setRawMode(mode): termios raw mode when stdin IS a
-  // TTY (libuv's UV_TTY_MODE_RAW — the flag set Node applies; false
+  // process.stdin.setRawMode(mode): the libuv termios mode when stdin IS a
+  // TTY (UV_TTY_MODE_RAW for true/'raw', UV_TTY_MODE_IO for 'io'; false
   // restores the entry state). When stdin is NOT a TTY, Node's
   // process.stdin is a Socket with no setRawMode member at all, so the
   // call throws Node's exact catchable TypeError — the portless
@@ -2995,22 +3023,19 @@ export function lowerProcessMethodCall(
         "using the result of stdin.setRawMode(...) (the ReadStream chain — call it as its own statement)",
       );
     }
-    if (call.arguments.nodes.length !== 1) {
+    if (call.arguments.nodes.length > 1 || call.arguments.nodes.some(ts.isSpreadElement)) {
       lowerer.noLowering(
         `stdin.setRawMode with ${call.arguments.nodes.length} arguments`,
         call,
-        "the supported form is setRawMode(mode) with one boolean",
+        "the supported form is setRawMode(mode) with one boolean or 'raw'/'io'",
       );
     }
-    const mode = lowerer.lowerExpr(call.arguments.nodes[0]!);
-    if (mode.type.kind !== "bool") {
-      lowerer.noLowering(
-        `stdin.setRawMode of '${lowerer.fmt(mode.type)}' modes`,
-        call.arguments.nodes[0]!,
-        "the mode is a boolean here — narrow unions first",
-      );
-    }
-    return { kind: "libCall", fn: "process.stdinSetRawMode", args: [mode], type: VOID, loc };
+    return lowerStdinSetRawMode(
+      lowerer,
+      call.arguments.nodes[0],
+      stdinMemberPath(access) ?? "setRawMode",
+      loc,
+    );
   }
   // process.stdin.pause() / resume() / isPaused() / read([size]): the
   // readable side of the stream, Node's paused-mode surface. pause() and
@@ -3791,6 +3816,30 @@ export function lowerProcessMethodCall(
         kind: "libCall",
         fn: event === "message" ? "process.onMessage" : "process.onDisconnect",
         args: [callback, boolLit(member === "once", loc)],
+        type: VOID,
+        loc,
+      };
+    }
+    if (event === "worker") {
+      if (isPrepend) {
+        lowerer.noLowering(
+          'process.prependListener("worker", ...)',
+          call,
+          "prependListener is supported for signals, 'exit', and 'uncaughtException' (register 'worker' with on/once)",
+        );
+      }
+      if (!resultIsDiscarded(call)) {
+        lowerer.unsupported(
+          "SC1090",
+          call,
+          "chaining process worker listener registration (the result is void here — register each listener as its own statement)",
+        );
+      }
+      const cb = lowerDiagnosticsSubscriber(lowerer, call.arguments.nodes[1]!);
+      return {
+        kind: "libCall",
+        fn: isOff ? "process.offWorker" : "process.onWorker",
+        args: isOff ? [cb] : [cb, boolLit(member === "once", loc)],
         type: VOID,
         loc,
       };

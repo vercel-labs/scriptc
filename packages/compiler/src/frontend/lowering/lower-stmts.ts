@@ -82,6 +82,7 @@ import { lowerForAwaitDynStream, nodeStreamInterfaceSide } from "./dyn-streams.j
 import { lowerForAwaitValueStream } from "./builtins/hash-stream.js";
 import {
   TYPED_HANDLE_KINDS,
+  boxedHandleDeleteReceiver,
   boxedHandleReceiver,
   handleMemberGranted,
   lowerChildPropertyWrite,
@@ -119,7 +120,11 @@ import {
 import { lowerCollectionSpread } from "./containers/collection-methods.js";
 import { lowerEventObjectPropertyWrite } from "./lower-event-target.js";
 import { lowerAbortHandlePropertyWrite } from "./builtins/abort-signal.js";
-import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
+import {
+  literalWrittenKeys,
+  lowerDynObjectLiteral,
+  writtenKeysArm,
+} from "./expressions/object-literals.js";
 import { lowerDeclaredMemberLiteral, viewTargetOf } from "./view-literals.js";
 import { importMetaBindingSource } from "./import-meta.js";
 import { lowerTupleOrEmptyPattern, nullishEmptyPatternSource } from "./nullish-empty-pattern.js";
@@ -264,6 +269,7 @@ import {
   dynFallbackType,
   neverTaintedJsType,
   staticImportNamespaceType,
+  tdzStorage,
 } from "./lowerer.js";
 import { enforceLibBoundary, lowerSurplusCalls } from "./lib-boundary.js";
 import { isPrimitiveValueType, lowerPrimitiveBaseDelete } from "./primitive-throws.js";
@@ -337,6 +343,7 @@ import {
   genericAliasPresenceStore,
   genericBindingPresenceStore,
   genericBindingStoredValue,
+  functionScopedBindingStore,
   implicitLocalFnInfoOf,
   implicitLocalFnNodeOf,
   implicitMethodCallInfersReturn,
@@ -486,7 +493,7 @@ import { constructorStaticValue } from "./builtin-statics.js";
 import { packageBuiltWithoutMember } from "./package-built-values.js";
 import { fenceNodeModuleMutation, isNodeModuleHandle } from "./lower-node-module.js";
 import { builtinConstantsModuleOf } from "./builtins/constants.js";
-import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
+import { fencePerfEntryKeyWalk, lowerPerfHandlerWrite } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
@@ -5042,6 +5049,11 @@ export function lowerBindingPattern(
         });
       }
     }
+    // A rest element excludes every sibling key, including one a computed
+    // key evaluated at its own element position: `const { [key]: a, ...r }`.
+    // The saved ToPropertyKey result is reused, so the expression and its
+    // conversion run once and a symbol key still compares by identity.
+    const computedKeys = new Map<ts.BindingElement, IrExpr>();
     for (const el of pattern.elements.nodes) {
       if (el.name === undefined) continue;
       const loc = locOf(el);
@@ -5049,6 +5061,11 @@ export function lowerBindingPattern(
         const keys: IrExpr[] = [];
         for (const sibling of pattern.elements.nodes) {
           if (sibling === el || sibling.dotDotDotToken) continue;
+          const evaluatedKey = computedKeys.get(sibling);
+          if (evaluatedKey !== undefined) {
+            keys.push(evaluatedKey);
+            continue;
+          }
           const key = sibling.propertyName ?? sibling.name;
           const name =
             ts.isIdentifier(key) ||
@@ -5091,18 +5108,19 @@ export function lowerBindingPattern(
           ? patternKeyNameOf(lowerer, prop as ts.PropertyName)
           : null;
       // A runtime computed key (`{ [name]: v }`) reads the live property.
-      const runtimeRead =
+      const runtime =
         propName === null && ts.isComputedPropertyName(prop)
           ? runtimeKeyPatternRead(lowerer, prop.expression, srcRef(), out, loc)
           : null;
-      if (propName === null && runtimeRead === null) {
+      if (propName === null && runtime === null) {
         lowerer.unsupported(
           "SC1031",
           el,
           "destructuring with computed keys that do not fold to one property name",
         );
       }
-      let value: IrExpr = runtimeRead ?? {
+      if (runtime !== null) computedKeys.set(el, runtime.key);
+      let value: IrExpr = runtime?.value ?? {
         kind: "dynKeyGet",
         key: { kind: "strLit", value: propName!, type: STRING, loc },
         value: srcRef(),
@@ -5451,7 +5469,9 @@ export function lowerBindingPattern(
           "destructuring with computed keys that do not fold to one property name",
         );
       }
-      const value = el.initializer ? applyBindingDefault(lowerer, el, runtimeRead) : runtimeRead;
+      const value = el.initializer
+        ? applyBindingDefault(lowerer, el, runtimeRead.value)
+        : runtimeRead.value;
       lowerer.bindPatternTarget(el.name, value, isLet, out);
       continue;
     }
@@ -6883,6 +6903,14 @@ function stdlibGlobalMemberDestructure(
           (absentByDefault
             ? dynUndefinedExpr(locOf(el))
             : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
+    } else if (globalName === "Error" && propName === "stackTraceLimit") {
+      // `const { stackTraceLimit } = Error`: the limit is program state the
+      // runtime stores, not a method keyed on its receiver, so a detached
+      // binding reads the value the property spelling reads (fieldTarget's
+      // errorStackLimit container). The binding takes that value once, which
+      // is what a save, disable and restore in `finally` needs. Other
+      // members of the constructor keep their own lowerings and fences.
+      value = { kind: "libCall", fn: "error.stackLimitGet", args: [], type: F64, loc: locOf(el) };
     } else if (globalName === "crypto" && propName === "subtle") {
       // `const { subtle } = crypto`: the SubtleCrypto object. The binding
       // names it for the member lowerings (`subtle.digest(...)` is
@@ -8953,16 +8981,34 @@ export function lowerVarDecl(
         lowerer.ctx.tdzPredeclared.delete(symbol!);
         return { kind: "assign", localId: pre.id, value, initializes: true, loc: locOf(decl) };
       }
+      // A binding declared inside a function that the program reads as a
+      // VALUE stores one fresh closure here, so every read in one call of
+      // the enclosing function answers the same function object.
+      const stored = functionScopedBindingStore(lowerer, decl, info);
+      if (stored !== null) return stored;
       return genericBindingPresenceStore(info, decl);
     }
   }
 
   // `const h = id` — an ALIAS of a generic function: the alias's symbol
   // registers the target's info (calls and pinned values resolve like
-  // the target's own name) and the binding has no runtime value, so the
-  // statement emits nothing but the flag of a module-scope alias whose
-  // reads can run before it (genericAliasPresenceStore).
-  if (bindingGenericFnAliasInfoOf(lowerer, decl)) return genericAliasPresenceStore(lowerer, decl);
+  // the target's own name) and the binding has no runtime value of its own,
+  // so the statement emits nothing but the flag of a module-scope alias
+  // whose reads can run before it (genericAliasPresenceStore). A closure
+  // over the frame that read the alias before this declaration did resolve
+  // to an ordinary TDZ box, and JavaScript has the alias hold the target's
+  // one function object: the box takes that value here.
+  const aliasInfo = bindingGenericFnAliasInfoOf(lowerer, decl);
+  if (aliasInfo) {
+    const aliasSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+    const preAlias = aliasSymbol ? lowerer.ctx.tdzPredeclared.get(aliasSymbol) : undefined;
+    if (preAlias && decl.initializer !== undefined) {
+      const value = lowerer.lowerGenericFnValue(decl.initializer, aliasInfo);
+      lowerer.ctx.tdzPredeclared.delete(aliasSymbol!);
+      return { kind: "assign", localId: preAlias.id, value, initializes: true, loc: locOf(decl) };
+    }
+    return genericAliasPresenceStore(lowerer, decl);
+  }
 
   // `const stored = overloadedDeclaration`: no runtime slot is needed;
   // calls project onto the declaration's implementation ABI and value
@@ -9287,7 +9333,10 @@ export function lowerVarDecl(
       lowerer.armTag(raw.type.unionId, UNDEFINED_T) >= 0 &&
       typeEquals(lowerer.stripUndefinedArm(raw.type), g.type)
     ) {
-      g.type = raw.type;
+      // The absence the checker does not admit needs storage that can hold it.
+      // A lexical binding's slot is its TDZ guard, a pointer, so it takes the
+      // checked-dynamic value there (tdzStorage); a `var` keeps the union.
+      g.type = tdzStorage(g, raw.type);
       lowerer.runtimeOptionalGlobals.add(g);
     }
     const init = lowerer.coerceInto(decl.initializer, raw, g.type);
@@ -10741,6 +10790,50 @@ function isJsPromiseStaticCall(value: IrExpr): boolean {
   return result.kind === "libCall" && result.fn === "promise.genericStatic";
 }
 
+/** The destination a fresh literal should build at when the declaration's
+ * slot supplies one and the checker's contextual type names a wider layout
+ * (an assertion or a satisfies target): the union slot whose arm the
+ * literal's written keys name, or the declared array layout. Undefined when
+ * the literal is not that shape or the contextual type already is the slot,
+ * so every other initializer keeps its current path. */
+function freshLiteralSlotTarget(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  slot: IrType | undefined,
+): IrType | undefined {
+  if (slot === undefined) return undefined;
+  let literal: ts.Expression = node;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(literal) ||
+      ts.isNonNullExpression(literal) ||
+      ts.isSatisfiesExpression(literal) ||
+      ts.isAsExpression(literal) ||
+      ts.isTypeAssertion(literal)
+    )
+      literal = literal.expression;
+    else break;
+  }
+  if (ts.isObjectLiteralExpression(literal) && slot.kind === "union") {
+    const def = lowerer.unions.get(slot.unionId);
+    const arm = def ? writtenKeysArm(lowerer, def, literalWrittenKeys(lowerer, literal)) : null;
+    return arm ? slot : undefined;
+  }
+  if (ts.isArrayLiteralExpression(literal) && slot.kind === "array") {
+    // Only a target the source names (an annotation, an assertion or a
+    // satisfies clause) can be wider than the literal's own layout. A binding
+    // the checker inferred from this literal has no contextual type, and its
+    // slot is the checker's reading of the same values: it can be narrower
+    // than they lower to (a missing array element reads undefined while it is
+    // typed as the element), so the literal keeps building its own layout.
+    const contextual = lowerer.checker.getContextualType(literal);
+    if (contextual === undefined) return undefined;
+    const mapped = lowerer.mapTypeOf(contextual);
+    return mapped && typeEquals(mapped, slot) ? undefined : slot;
+  }
+  return undefined;
+}
+
 function lowerVariableInitializer(
   lowerer: Lowerer,
   node: ts.Expression,
@@ -10768,7 +10861,7 @@ function lowerVariableInitializer(
     // (`slot`: the binding's type where that is known before the
     // initializer lowers), so the binding holds it without an adapter.
     return ts.isArrayLiteralExpression(value) || ts.isConditionalExpression(value)
-      ? lowerer.lowerExprExpecting(node, expected)
+      ? lowerer.lowerExprExpecting(node, expected ?? freshLiteralSlotTarget(lowerer, node, slot))
       : lowerer.lowerAtSlot(node, slot);
   }
 
@@ -10802,7 +10895,10 @@ function lowerVariableInitializer(
     lowerer.chainRecvByNode.set(keyNode, lowerer.ensureString(optional, keyNode));
   }
   try {
-    return lowerer.lowerExprExpecting(node, expected);
+    return lowerer.lowerExprExpecting(
+      node,
+      expected ?? freshLiteralSlotTarget(lowerer, node, slot),
+    );
   } finally {
     for (const [keyNode, prior] of previous) {
       if (prior) lowerer.chainRecvByNode.set(keyNode, prior);
@@ -11550,6 +11646,19 @@ function lowerDynSwitch(
         "switch case values that cannot compare strictly with 'unknown'",
       );
     }
+    // A string, number or boolean test compares with the discriminant's
+    // payload in place, as `value === "literal"` does: boxing the test
+    // allocated a dyn for every case the switch passed through.
+    const scalar = test.type.kind;
+    if (scalar === "string" || scalar === "f64" || scalar === "bool") {
+      return {
+        kind: "dynScalarEq",
+        left: stableDisc,
+        right: test,
+        type: BOOL,
+        loc: locOf(expression),
+      };
+    }
     return {
       kind: "dynScalarEq",
       left: stableDisc,
@@ -12002,7 +12111,7 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
   // A typed handle in a program that adds properties to handles: the
   // delete removes an entry of its property table (scr_dyn_handle_props.c).
   {
-    const boxed = boxedHandleReceiver(lowerer, obj);
+    const boxed = boxedHandleDeleteReceiver(lowerer, obj);
     if (boxed) {
       const strict = { kind: "boolLit", value: isStrictCode(expr), type: BOOL, loc } as const;
       if (ts.isElementAccessExpression(target)) {
@@ -13622,6 +13731,10 @@ export function lowerExprStatement(
         {
           const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
           if (abortWrite) return { kind: "exprStmt", expr: abortWrite, loc: locOf(expr) };
+        }
+        {
+          const perfWrite = lowerPerfHandlerWrite(lowerer, expr.left, expr.right);
+          if (perfWrite) return { kind: "exprStmt", expr: perfWrite, loc: locOf(expr) };
         }
         // The writable Event accessors on Event subclass instances.
         {

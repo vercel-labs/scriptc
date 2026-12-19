@@ -98,6 +98,32 @@ test("semantic object replies resolve held ids without decoding them and decode 
   ]);
 });
 
+test("a reply repeats an object as its id when the server was asked for object references", () => {
+  const held = new Map([
+    [3, { from: "held", id: 3 }],
+    [4, { from: "held", id: 4 }],
+  ]);
+  const build = (data: { id: number }) => ({ from: "built", id: data.id });
+  expect(
+    decodeSemanticObjects(replyBytes('[{"id":3},4,null,{"id":5},3]'), (id) => held.get(id), build),
+  ).toEqual([
+    { from: "held", id: 3 },
+    { from: "held", id: 4 },
+    null,
+    { from: "built", id: 5 },
+    { from: "held", id: 3 },
+  ]);
+  expect(decodeSemanticObject(replyBytes("4"), (id) => held.get(id), build)).toEqual({
+    from: "held",
+    id: 4,
+  });
+  // The server repeats only what it sent: an id the caller does not hold
+  // names an object this client never received.
+  expect(() => decodeSemanticObject(replyBytes("7"), (id) => held.get(id), build)).toThrow(
+    /malformed/,
+  );
+});
+
 test("semantic object replies accept null, empty and single replies", () => {
   const build = (data: { id: number }) => data.id;
   const none = (): number | undefined => undefined;

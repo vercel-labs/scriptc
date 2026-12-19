@@ -407,11 +407,12 @@ export { newFnCtx, type FnCtx } from "./function-context.js";
  */
 import { dirname, resolve } from "node:path";
 import { bindingSource } from "../binding-source.js";
-import { compilerOwnedFileName, tsgoPath } from "../dts-paths.js";
+import { compilerOwnedFileName, isFallbackDtsPath, tsgoPath } from "../dts-paths.js";
 import * as ts from "../ts7/adapter.js";
 import type { IndexInfo } from "../ts7/semantic-types.js";
 import {
   withoutParenthesesAssertionsNonNull,
+  withoutParenthesesNonNullAwait,
   withoutParenthesesTypeWrappers,
 } from "../outer-expressions.js";
 import { isBundledShimForwarder } from "../package-shims.js";
@@ -539,6 +540,7 @@ import {
   FETCH_AMBIENT_TYPES,
   isOsConstantsSymbol,
   isOverloadedCallableMemberType,
+  isConstAssertionTypeNode,
   isUnitOnlyTsType,
   isWorkerHandleType,
   isFetchHandleType,
@@ -1016,11 +1018,15 @@ import {
   type OptionalChainTail,
 } from "./expressions/optional-chains.js";
 import {
+  armKeepsContextFieldTypes,
   foldedStringKeyOf,
+  literalWrittenKeys,
   lowerDynObjectLiteral,
   lowerObjectLiteral,
   lowerShorthandValue,
   rejectThisInObjectMethod,
+  writtenKeysArm,
+  writtenValuesFitContext,
 } from "./expressions/object-literals.js";
 import type { ExpandoMembers } from "./lower-expando.js";
 import { funduleMemberOf, type FunduleMember } from "./lower-fundule.js";
@@ -1035,7 +1041,7 @@ import {
 } from "./expressions/narrowing.js";
 import { guardPartialReads, partialAssertionFields } from "./partial-assertions.js";
 import { deletedPropertyNames, fixedFieldFamily } from "./js-class-fields.js";
-import { emptyArrayLiteralArm } from "./expressions/array-literals.js";
+import { emptyArrayLiteralArm, noteSpreadElementTypes } from "./expressions/array-literals.js";
 import {
   type EmptyArrayOrigin,
   untypedArrayBindingType,
@@ -3654,7 +3660,7 @@ export function jsFuncNameOf(
 /** The storage of a global whose binding type widened. A lexical binding's
  * TDZ guard needs pointer, record or checked-value storage, so a guarded
  * function binding that may now hold undefined is a checked value. */
-function tdzStorage(global: IrGlobal, type: IrType): IrType {
+export function tdzStorage(global: IrGlobal, type: IrType): IrType {
   return global.tdz && type.kind !== "record" && type.kind !== "func" && type.kind !== "dyn"
     ? DYN
     : type;
@@ -4597,6 +4603,9 @@ export class Lowerer {
    * that can add own properties to a handle, so a typed handle operation of
    * a program without one keeps its own lowering (handle-properties.ts). */
   handleJsSources: boolean | undefined = undefined;
+  /** Whether the program deletes a key of a handle, or Reflect.deleteProperty
+   * reaches a value that may be one (handle-properties.ts). */
+  handleDeletes: boolean | undefined = undefined;
   /** The member names the program's own writes and definitions add, and
    * whether one of them is computed (handle-properties.ts). */
   fetchAdditions:
@@ -6798,6 +6807,9 @@ export class Lowerer {
   /** web-streams-dyn.ts's answer: whether a JavaScript source names a web
    * stream class; undefined until asked. */
   namesWebStreamClass: boolean | undefined = undefined;
+  /** global-values.ts's answer: whether a JavaScript source references the
+   * global URLPattern class; undefined until asked. */
+  namesUrlPattern: boolean | undefined = undefined;
   /** web-streams-dyn.ts's answer: whether a TypeScript source uses a web
    * stream operation the native streams lack; undefined until asked. */
   typedWebStreams: boolean | undefined = undefined;
@@ -7766,6 +7778,7 @@ export class Lowerer {
     // its modules, so the answer is a memo computed on first use and the
     // census in handle-properties.ts reads it again when a unit replays.
     "handleJsSources",
+    "handleDeletes",
     "collectionPrototypePatches",
     // The inline `comptime` callbacks of a source file are its text, read
     // again when a unit replays (comptimeCallbacksOf in lower-comptime.ts).
@@ -7841,6 +7854,7 @@ export class Lowerer {
     "globalLookupNames",
     "nodeObjectValueReads",
     "namesWebStreamClass",
+    "namesUrlPattern",
     "typedWebStreams",
     "compressionStreams",
     "timeValueDateDecisions",
@@ -8146,6 +8160,8 @@ export class Lowerer {
       fixed("errorPropertyDispatchRevision", () => this.errorPropertyDispatchRevision),
       fixed("childAdditions", () => this.childAdditions),
       fixed("handleAdditions", () => this.handleAdditions),
+      fixed("handleDeletes", () => this.handleDeletes),
+      fixed("fetchAdditions", () => this.fetchAdditions),
       fixed("emitterEventTable", () => this.emitterEventTable),
       fixed("emitterAnyNameListener", () => this.emitterAnyNameListener),
       fixed("globalObjectWrites", () => this.globalObjectWrites),
@@ -9112,6 +9128,7 @@ export class Lowerer {
       isStdlibFile: (sf) => this.isStdlibFile(sf),
       primitiveWrappers: () => (this.createsWrappers ??= programCreatesWrappers(this)),
       isNpmFile: (sf) => this.isNpmFile(sf),
+      isFallbackDeclarationFile: (sf) => isFallbackDtsPath(sf.fileName),
       // The declaration-typed boundary's generated types (decl-projection.ts)
       // describe data, like an explicitly mapped external type surface.
       isExternalTypeFile: this.isExternalTypeFile,
@@ -9975,6 +9992,7 @@ export class Lowerer {
    * rejection propagates unchanged. */
   moduleNamespacePromiseDynValue(
     value: IrExpr & { type: IrType & { kind: "promise" } },
+    locals?: IrLocal[],
   ): IrExpr | null {
     const inner = value.type.inner;
     if (inner.kind !== "moduleNs") return null;
@@ -10038,10 +10056,18 @@ export class Lowerer {
     }
     // The mapped promise views the import promise: share its identity so a
     // Set or Map keyed by either one hashes and compares alike, and the
-    // per-site key cache can reuse one view.
+    // per-site key cache can reuse one view. `locals` is the list of the
+    // function the value becomes the body of (an adapter built by
+    // namespacePromiseFnAdapter): the slots then belong to that function, and
+    // the caller's own locals stay untouched.
     const promiseDyn: IrType & { kind: "promise" } = { kind: "promise", inner: DYN };
-    const sourceSlot = this.declareHiddenLocal("%nsPromiseSource", value.type);
-    const mappedSlot = this.declareHiddenLocal("%nsPromiseMapped", promiseDyn);
+    const sourceSlot: IrLocal = locals
+      ? { id: "%nsPromiseSource.0", name: "%nsPromiseSource", type: value.type, mutable: false }
+      : this.declareHiddenLocal("%nsPromiseSource", value.type);
+    const mappedSlot: IrLocal = locals
+      ? { id: "%nsPromiseMapped.0", name: "%nsPromiseMapped", type: promiseDyn, mutable: false }
+      : this.declareHiddenLocal("%nsPromiseMapped", promiseDyn);
+    if (locals) locals.push(sourceSlot, mappedSlot);
     return {
       kind: "seqExpr",
       stmts: [
@@ -14481,6 +14507,25 @@ export class Lowerer {
       }
       return out;
     };
+    /** `init` asserts its operand to a fixed tuple (`[...bytes] as Words`).
+     * The checker contextualizes the operand's literal by that tuple, while
+     * Node erases the assertion: a variable-length spread in it is the array
+     * the literal builds (array-literals.ts), so the positions may sit past
+     * its end exactly as an unasserted source's may. */
+    const assertedTupleOperand = (e: ts.AssertionExpression): boolean => {
+      const target = this.mapTypeOf(this.checker.getTypeFromTypeNode(e.type));
+      return target?.kind === "record" && this.shapes.get(target.shapeId)?.tuple === true;
+    };
+    /** The operand the assertion is erased from: a tuple assertion hands
+     * over what it wraps, and every other expression stands for itself.
+     * `!` and `await` are erased around the value too (`([...bytes] as
+     * Words)!`). */
+    const throughTupleAssertion = (e: ts.Expression): ts.Expression => {
+      const direct = withoutParenthesesNonNullAwait(e);
+      return ts.isAssertionExpression(direct) && assertedTupleOperand(direct)
+        ? withoutParenthesesNonNullAwait(direct.expression)
+        : direct;
+    };
     /** The array a pattern-position literal builds when one of its
      * positions spreads a VARIABLE-length array: its length is a run-time
      * fact, so the pattern's contextual tuple cannot hold it and the literal
@@ -14492,8 +14537,7 @@ export class Lowerer {
       const leaves: ts.ArrayLiteralExpression[] = [];
       let variableSpread = false;
       const walk = (e: ts.Expression): boolean => {
-        let x = e;
-        while (ts.isParenthesizedExpression(x)) x = x.expression;
+        const x = throughTupleAssertion(e);
         if (ts.isConditionalExpression(x)) return walk(x.whenTrue) && walk(x.whenFalse);
         if (!ts.isArrayLiteralExpression(x)) return false;
         leaves.push(x);
@@ -14521,22 +14565,20 @@ export class Lowerer {
         for (const el of lit.elements.nodes) {
           if (ts.isOmittedExpression(el)) continue;
           if (!ts.isSpreadElement(el)) {
-            note(this.mapTypeOf(this.typeOf(el)));
+            const mapped = this.mapTypeOf(this.typeOf(el));
+            // An explicit `undefined` (or a void call's result) is a PRESENT
+            // element Node stores, so the array admits it and a defaulted
+            // pattern position fires on it. A hole stays absent and a null
+            // keeps its own spelling.
+            note(
+              mapped?.kind === "undefinedT" || mapped?.kind === "void" ? UNDEFINED_T : mapped,
+              true,
+            );
             continue;
           }
           const spread = this.mapTypeOf(this.typeOf(el.expression));
           if (spread === null) continue;
-          if (spread.kind === "array") {
-            note(spread.elem);
-            continue;
-          }
-          if (spread.kind === "string") {
-            note(STRING);
-            continue;
-          }
-          const spreadShape =
-            spread.kind === "record" ? this.shapes.get(spread.shapeId) : undefined;
-          if (spreadShape?.tuple) for (const field of spreadShape.fields) note(field.type);
+          noteSpreadElementTypes(this, spread, (t) => note(t));
         }
       }
       if (arms.every(isUnitType)) return null;
@@ -18045,7 +18087,12 @@ export class Lowerer {
     // add properties to a handle. It visits every body, reached or not, so
     // batch the receiver types it reads before collection; the census then
     // makes no per-node checker request inside a deferred body.
-    this.checker.prefetchCollectionTypes(handlePropertyScanRoots(parts.map((fp) => fp.sf)));
+    this.checker.prefetchCollectionTypes(
+      handlePropertyScanRoots(
+        this,
+        parts.map((fp) => fp.sf),
+      ),
+    );
     // Signature collection may read the initializer type of a default whose
     // body type still admits undefined (for example `value =
     // process.env.VALUE`). The expression executes only when reached, but
@@ -19137,6 +19184,7 @@ export class Lowerer {
       ["creates-wrappers", JSON.stringify(describeFactValue(this.createsWrappers))],
       ["typed-web-streams", JSON.stringify(describeFactValue(this.typedWebStreams))],
       ["names-web-stream-class", JSON.stringify(describeFactValue(this.namesWebStreamClass))],
+      ["names-urlpattern", JSON.stringify(describeFactValue(this.namesUrlPattern))],
       ["reads-node-object-value", JSON.stringify(describeFactValue(this.nodeObjectValueReads))],
       [
         "socket-encoding-reachable",
@@ -20508,10 +20556,11 @@ export class Lowerer {
       const intlHint =
         "values of this Intl type have no representation — what compiles: Intl.NumberFormat " +
         "and Intl.DateTimeFormat objects with format(), the toLocaleString(), " +
-        "toLocaleDateString() and toLocaleTimeString() forms with a locale and options, and " +
-        "Intl.Segmenter with grapheme or word granularity, and Intl.NumberFormat's " +
-        "resolvedOptions(); locale negotiation, DateTimeFormat/ListFormat resolvedOptions " +
-        "and the other Intl constructors remain unsupported";
+        "toLocaleDateString() and toLocaleTimeString() forms with a locale and options, " +
+        "Intl.Segmenter over a locale list or options (grapheme, word and sentence " +
+        "granularity, with resolvedOptions()), and Intl.NumberFormat's resolvedOptions(); " +
+        "supportedLocalesOf, DateTimeFormat/ListFormat resolvedOptions and the other Intl " +
+        "constructors remain unsupported";
       const typeHints: Record<string, string | undefined> = {
         ArrayBuffer:
           "fixed ArrayBuffer storage and typed-array views are supported; resizable and detached storage are not modeled",
@@ -24068,6 +24117,16 @@ export class Lowerer {
     expected: IrType | undefined,
     coerceSlot: boolean,
   ): IrExpr {
+    // An enclosing construct already evaluated this expression and holds its
+    // value (an optional chain's receiver, a guarded write's receiver or
+    // value): lowering the node again would run its side effects twice. The
+    // parentheses below are erased before the node reaches lowerExpr, and a
+    // conditional takes the destination-directed path, so the substitution
+    // has to answer here too.
+    const substituted = this.chainRecvByNode.get(node);
+    if (substituted) {
+      return coerceSlot && expected ? this.coerceInto(node, substituted, expected) : substituted;
+    }
     // These wrappers do not change the value or its inferred type. Keep a
     // fresh literal visible to destination-directed construction. Assertions
     // retain their own checked conversion and must not be erased here.
@@ -24113,6 +24172,37 @@ export class Lowerer {
           const values = literalValues(this.checker.getTypeOfSymbol(property));
           const arm = values && this.literalUnionArm(def.id, values);
           if (arm) return this.coerceInto(node, this.lowerObjectLiteral(node, arm), expected);
+        }
+      }
+    }
+    // A fresh literal reaching a union whose checker context names a WIDER
+    // layout (an assertion, or a declaration that admits every optional
+    // key): the record it would build fits several arms by width, so the
+    // destination has no shared discriminant to choose one. The arm whose
+    // field names are exactly the keys the literal writes is the object
+    // Node builds; build at that layout so keys the wider context added
+    // and the literal never wrote are not carried into the value.
+    if (expected?.kind === "union") {
+      let literal: ts.Expression = node;
+      while (
+        ts.isParenthesizedExpression(literal) ||
+        ts.isSatisfiesExpression(literal) ||
+        ts.isAsExpression(literal) ||
+        ts.isTypeAssertion(literal)
+      )
+        literal = literal.expression;
+      if (ts.isObjectLiteralExpression(literal)) {
+        const def = this.unions.get(expected.unionId);
+        const contextual = this.checker.getContextualType(literal);
+        const contextualMapped = contextual === undefined ? null : this.mapTypeOf(contextual);
+        if (def && !(contextualMapped && typeEquals(contextualMapped, expected))) {
+          const arm = writtenKeysArm(this, def, literalWrittenKeys(this, literal));
+          if (
+            arm &&
+            armKeepsContextFieldTypes(this, arm, contextualMapped) &&
+            writtenValuesFitContext(this, literal, contextual)
+          )
+            return this.coerceInto(node, lowerObjectLiteral(this, literal, arm, true), expected);
         }
       }
     }
@@ -26233,6 +26323,10 @@ export class Lowerer {
     if (!(ts.isAsExpression(node) || ts.isTypeAssertion(node))) return null;
     if (expected.kind === "f64" || expected.kind === "dyn" || expected.kind === "union")
       return null;
+    // `as const` is not an assertion to `never`, and the checker panics
+    // answering for the const type node itself (the TupleType upstream bug,
+    // empty-array-places.ts asks its own questions through a guard).
+    if (isConstAssertionTypeNode(node.type)) return null;
     if (!(this.checker.getTypeFromTypeNode(node.type).flags & ts.TypeFlags.Never)) return null;
     const innerTs = this.typeOf(node.expression);
     if (!(innerTs.flags & ts.TypeFlags.Any) && this.mapTypeOf(innerTs)?.kind !== "dyn") return null;

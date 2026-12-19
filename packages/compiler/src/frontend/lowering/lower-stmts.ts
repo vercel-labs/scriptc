@@ -343,6 +343,7 @@ import {
   genericAliasPresenceStore,
   genericBindingPresenceStore,
   genericBindingStoredValue,
+  functionScopedBindingStore,
   implicitLocalFnInfoOf,
   implicitLocalFnNodeOf,
   implicitMethodCallInfersReturn,
@@ -6781,6 +6782,14 @@ function stdlibGlobalMemberDestructure(
           (absentByDefault
             ? dynUndefinedExpr(locOf(el))
             : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
+    } else if (globalName === "Error" && propName === "stackTraceLimit") {
+      // `const { stackTraceLimit } = Error`: the limit is program state the
+      // runtime stores, not a method keyed on its receiver, so a detached
+      // binding reads the value the property spelling reads (fieldTarget's
+      // errorStackLimit container). The binding takes that value once, which
+      // is what a save, disable and restore in `finally` needs. Other
+      // members of the constructor keep their own lowerings and fences.
+      value = { kind: "libCall", fn: "error.stackLimitGet", args: [], type: F64, loc: locOf(el) };
     } else if (globalName === "crypto" && propName === "subtle") {
       // `const { subtle } = crypto`: the SubtleCrypto object. The binding
       // names it for the member lowerings (`subtle.digest(...)` is
@@ -8822,16 +8831,34 @@ export function lowerVarDecl(
         lowerer.ctx.tdzPredeclared.delete(symbol!);
         return { kind: "assign", localId: pre.id, value, initializes: true, loc: locOf(decl) };
       }
+      // A binding declared inside a function that the program reads as a
+      // VALUE stores one fresh closure here, so every read in one call of
+      // the enclosing function answers the same function object.
+      const stored = functionScopedBindingStore(lowerer, decl, info);
+      if (stored !== null) return stored;
       return genericBindingPresenceStore(info, decl);
     }
   }
 
   // `const h = id` — an ALIAS of a generic function: the alias's symbol
   // registers the target's info (calls and pinned values resolve like
-  // the target's own name) and the binding has no runtime value, so the
-  // statement emits nothing but the flag of a module-scope alias whose
-  // reads can run before it (genericAliasPresenceStore).
-  if (bindingGenericFnAliasInfoOf(lowerer, decl)) return genericAliasPresenceStore(lowerer, decl);
+  // the target's own name) and the binding has no runtime value of its own,
+  // so the statement emits nothing but the flag of a module-scope alias
+  // whose reads can run before it (genericAliasPresenceStore). A closure
+  // over the frame that read the alias before this declaration did resolve
+  // to an ordinary TDZ box, and JavaScript has the alias hold the target's
+  // one function object: the box takes that value here.
+  const aliasInfo = bindingGenericFnAliasInfoOf(lowerer, decl);
+  if (aliasInfo) {
+    const aliasSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+    const preAlias = aliasSymbol ? lowerer.ctx.tdzPredeclared.get(aliasSymbol) : undefined;
+    if (preAlias && decl.initializer !== undefined) {
+      const value = lowerer.lowerGenericFnValue(decl.initializer, aliasInfo);
+      lowerer.ctx.tdzPredeclared.delete(aliasSymbol!);
+      return { kind: "assign", localId: preAlias.id, value, initializes: true, loc: locOf(decl) };
+    }
+    return genericAliasPresenceStore(lowerer, decl);
+  }
 
   // `const stored = overloadedDeclaration`: no runtime slot is needed;
   // calls project onto the declaration's implementation ABI and value

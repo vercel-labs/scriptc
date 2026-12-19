@@ -111,12 +111,7 @@ static void tsfn_finalize(napi_env env, void *data, void *hint) {
 
 static void tsfn_producer_execute(napi_env env, void *data) {
   (void)env;
-  napi_threadsafe_function tsfn = (napi_threadsafe_function)data;
-  tsfn_producer_status = napi_call_threadsafe_function(tsfn, NULL, 1);
-  /* A refused call ends this thread's use of the function, and its reference
-   * is released the way the contract requires: that release is what lets
-   * teardown free the function. */
-  if (tsfn_producer_status == napi_closing) napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+  tsfn_producer_status = napi_call_threadsafe_function((napi_threadsafe_function)data, NULL, 1);
 }
 
 static void job_execute(napi_env env, void *data) {
@@ -235,13 +230,10 @@ static void abort_holder_execute(napi_env env, void *data) {
   napi_status called = napi_call_threadsafe_function(abort_tsfn, NULL, napi_tsfn_nonblocking);
   printf("p10 call %s seen_finalize=%d\n", called == napi_ok ? "ok" : "closing", seen);
   fflush(stdout);
-  /* napi_closing: the thread stops using the function and releases the
-   * reference it acquired. That release is the last one, so the function
-   * finalizes, which is what this holder waits for next. */
-  if (called == napi_closing) {
-    napi_release_threadsafe_function(abort_tsfn, napi_tsfn_release);
-    abort_wait_for_finalize(1500);
-  }
+  /* napi_closing: the thread stops using the function and never releases its
+   * thread reference. The function still finalizes once the queue drains,
+   * which is what this holder waits for next. */
+  if (called == napi_closing) abort_wait_for_finalize(1500);
   pthread_mutex_lock(&abort_mu);
   int finalized_after = abort_finalized;
   pthread_mutex_unlock(&abort_mu);
@@ -481,12 +473,14 @@ static void hook_release_case(napi_env env, napi_value name) {
  * well after teardown started. The instance data's finalizer keeps the
  * process in teardown long enough for that to happen, so a run that frees the
  * function without waiting out its producers touches freed memory here. */
+static int outside_call_closing;
+
 static void outside_instance_finalize(napi_env env, void *data, void *hint) {
   (void)env;
   (void)data;
   (void)hint;
   NAPI_TEST_SLEEP_MS(300);
-  printf("p14 instance finalize\n");
+  printf("p14 instance finalize closing_call=%d\n", outside_call_closing);
   fflush(stdout);
 }
 
@@ -494,11 +488,11 @@ static void *outside_producer(void *arg) {
   napi_threadsafe_function tsfn = (napi_threadsafe_function)arg;
   NAPI_TEST_SLEEP_MS(200);
   napi_status called = napi_call_threadsafe_function(tsfn, NULL, napi_tsfn_nonblocking);
-  printf("p14 producer call %s\n", called == napi_closing ? "closing" : "other");
-  fflush(stdout);
-  napi_release_threadsafe_function(tsfn, napi_tsfn_release);
-  printf("p14 producer released\n");
-  fflush(stdout);
+  /* A refused call spends this thread's reference: the producer neither calls
+   * again nor releases, the way a conforming addon behaves after napi_closing.
+   * Teardown must still finish, and must not free the function while this
+   * call is inside it. */
+  if (called == napi_closing) outside_call_closing = 1;
   return NULL;
 }
 

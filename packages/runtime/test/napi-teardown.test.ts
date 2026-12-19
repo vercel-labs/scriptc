@@ -134,10 +134,10 @@ test.skipIf(process.platform === "win32")(
     // seen_finalize=0 means it was still allocated when the call ran.
     expect(lines.slice(0, 2)).toEqual(["p10 started", "p10 abort ok"]);
     // The producer that was told napi_closing stops using the function and
-    // releases the reference it acquired; that release is the last one, so
-    // the function finalizes after the refused call. seen_finalize reports
-    // when the free happened, and finalized_after 1 is the guarantee: by the
-    // time the holder has waited, the finalize has run.
+    // never releases its thread reference; the function still finalizes,
+    // whether that lands before or after the refused call. seen_finalize
+    // reports which, and finalized_after 1 is the guarantee: by the time the
+    // holder has waited, the finalize has run.
     expect(lines.some((line) => line.startsWith("p10 call closing"))).toBe(true);
     expect(lines).toContain("p10 finalize");
     expect(lines).toContain("p10 finalized_after 1");
@@ -150,10 +150,10 @@ test.skipIf(process.platform === "win32")(
   "a producer the addon keeps outlives the loop until it releases",
   async () => {
     // The function is unref'd, so the loop returns while the addon's own
-    // thread is still inside the addon's code holding it. Teardown must wait
-    // for that thread's call and release instead of freeing the function
-    // under it; the instance data's finalizer keeps the process in teardown
-    // long enough for a run that frees early to touch freed memory.
+    // thread still holds it. Teardown must wait for that thread's call and
+    // free only after the refused call spends its reference; a run that waits
+    // for an explicit release never finishes, because a conforming addon does
+    // not release after napi_closing.
     const native = await execFileAsync(bin, [addon], {
       timeout: 120_000,
       env: { ...process.env, NAPI_FIXTURE_MODE: "tsfn-outside", ASAN_OPTIONS: "detect_leaks=0" },
@@ -161,10 +161,8 @@ test.skipIf(process.platform === "win32")(
     expect(native.stderr).toBe("");
     expect(native.stdout.trimEnd().split("\n")).toEqual([
       "p14 producer started",
-      "p14 producer call closing",
-      "p14 producer released",
       "p14 tsfn finalize",
-      "p14 instance finalize",
+      "p14 instance finalize closing_call=1",
     ]);
   },
   120_000,

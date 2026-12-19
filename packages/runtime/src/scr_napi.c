@@ -3502,7 +3502,16 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
     (void)pthread_cond_wait(&func->cv, &func->mu);
 #endif
   }
-  if (status == napi_ok && (func->closing || func->aborted)) status = napi_closing;
+  if (status == napi_ok && (func->closing || func->aborted)) {
+    status = napi_closing;
+    /* The contract tells a producer answered napi_closing to stop using the
+     * function, and a conforming addon does not call release afterwards: its
+     * reference is spent with that answer. Counting it here is what keeps
+     * teardown from waiting for a release that never comes, while a producer
+     * that is still holding its reference (and has not been told) keeps the
+     * wait alive. */
+    if (func->thread_count > 0) func->thread_count--;
+  }
   ScrNapiTsfnItem *it = NULL;
   if (status == napi_ok) {
     it = (ScrNapiTsfnItem *)malloc(sizeof *it);

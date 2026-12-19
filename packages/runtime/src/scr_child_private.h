@@ -43,6 +43,11 @@ struct ScrChild {
   DWORD pid;
   ScrChildState state;
   bool settled;
+  /* The settle is running its terminal callbacks (see scr_child.c's field of
+   * the same name): the private view lists every field in the order the
+   * implementation declares it, so a member added there must appear here too
+   * or the accessors below address the wrong bytes. */
+  bool in_terminal;
   bool close_done;
   bool spawn_done;
   ScrClosure **spawn_cbs;
@@ -134,6 +139,7 @@ struct ScrChild {
   pid_t pid;
   ScrChildState state;
   bool settled;   /* terminal event delivered; listeners released */
+  bool in_terminal; /* the settle's terminal callbacks are running (see on_error) */
   bool close_done;
   bool spawn_done;
   ScrClosure **spawn_cbs;

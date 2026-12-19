@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/child-spawn-ipc-send-only-fds/main.ts"
+ ],
+ "diags": []
+}

@@ -2094,6 +2094,15 @@ extern ScrDyn *(*scr_dyn_function_proto_hook)(void);
  * first Function.prototype value read still answers the one interned object
  * the later read answers. */
 extern void (*scr_dyn_function_members_hook)(void);
+/* RegExp.prototype's interned method value for the member `key` (+1), or NULL
+ * when this unit holds no value for the name. Installed by
+ * scr_dyn_builtin_methods.c, which owns those values, so a program that links
+ * no such unit leaves it NULL and keeps scr_regex.c's refusal. A native
+ * RegExp read through a checked-dynamic member (`e.test` on an untyped
+ * parameter) asks here before it refuses: the value it answers is the one a
+ * direct `re.test` read and `RegExp.prototype.test` intern, so the three
+ * spellings share an identity as they do in Node. */
+extern ScrDyn *(*scr_dyn_regexp_method_hook)(const char *key, size_t len);
 /* Date.prototype as a value (+1), installed by scr_dyn_stdlib_prototype.c,
  * which owns it; NULL when the program links no standard-library prototype
  * unit (it cannot name Date.prototype then). */

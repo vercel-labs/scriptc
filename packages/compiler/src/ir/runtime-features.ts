@@ -833,6 +833,8 @@ interface TypeTables {
   textDecoderCarriers?: TypeCarriers;
   /** mentionsU8Bytes's carriers. */
   u8BytesCarriers?: TypeCarriers;
+  /** mentionsRegex's carriers. */
+  regexCarriers?: TypeCarriers;
 }
 
 /** Whether `t`, the record of a `Promise.withResolvers()`, holds a promise
@@ -1401,6 +1403,78 @@ function computedBufferMemberScan(mod: IrModule): RuleScan {
         boxed = true;
     },
     result: () => computed && buffer && boxed,
+  };
+}
+
+/** A native RegExp value in the checked-dynamic tier, and a checked-dynamic
+ * member read there whose key can name one of its methods. The value reaches
+ * the tier boxed (`/^word$/` passed to an untyped parameter, or held in an
+ * untyped table) or is born there by calling the RegExp constructor value
+ * (`const R = RegExp; R("^word$")`, `new C(...)` on a stored constructor),
+ * or is stored there by an assert failure's AssertionError (`expected`:
+ * match, doesNotMatch, and throws or rejects with a regex). The read reaches scr_regex.c's handle, which answers the interned
+ * RegExp.prototype value only when scr_dyn_builtin_methods.c is linked
+ * (builtinMethodValue). The key is the read's own when the source spells
+ * it, or Reflect.get's; a key computed at run time may name any method, so
+ * it counts. A typed RegExp method call never goes through that read, and a
+ * program that keeps its regexes out of the dynamic tier never answers one
+ * there, so neither selects the unit. */
+const REGEXP_METHOD_VALUE_NAMES: ReadonlySet<string> = new Set(["exec", "test", "toString"]);
+
+/** The assert calls that store their regex argument in the AssertionError's
+ * `expected` inside the runtime (scr_regex.c): match, and doesNotMatch
+ * through the same call's negated flag, and throws or rejects with a regex
+ * (throwsRegex, which carries the rejection flag). */
+const ASSERT_REGEXP_EXPECTED_FNS: ReadonlySet<IrLibFn> = new Set([
+  "assert.match",
+  "assert.throwsRegex",
+]);
+
+/** Whether converting a value of type `t` to dyn can box a native RegExp: a
+ * RegExp, or a function, collection, promise, record, union or class instance
+ * that carries one (`carriesLeaf`). */
+const regexLeaf: CarrierLeaf = (t) => t.kind === "regex";
+function mentionsRegex(t: IrType, tables: TypeTables): boolean {
+  tables.regexCarriers ??= leafCarriers(tables, regexLeaf);
+  return carriesLeaf(t, tables.regexCarriers, regexLeaf, tables);
+}
+
+function regexpMethodValueScan(mod: IrModule): RuleScan {
+  let tables: TypeTables | undefined;
+  const typeTables = (): TypeTables =>
+    (tables ??= {
+      records: new Map((mod.records ?? []).map((r) => [r.id, r])),
+      unions: new Map((mod.unions ?? []).map((u) => [u.id, u])),
+      classes: new Map((mod.classes ?? []).map((c) => [c.name, c])),
+    });
+  let boxed = false;
+  let read = false;
+  return {
+    expr: (node) => {
+      // A regex can reach the dynamic tier three ways: a native value boxed
+      // into it (`dynFrom`), one the tier builds itself by calling the RegExp
+      // constructor value, which the module reads as a global constructor,
+      // or one an assert failure stores in the AssertionError's `expected`
+      // inside the runtime. A value built or stored that way lives in the
+      // tier from the start, so no `dynFrom` of a regex type ever appears for
+      // it.
+      if (!boxed) {
+        if (node.kind === "dynFrom" && mentionsRegex(node.value.type, typeTables())) boxed = true;
+        else if (node.kind === "libCall" && readsGlobalConstructor(node, "RegExp")) boxed = true;
+        else if (node.kind === "libCall" && ASSERT_REGEXP_EXPECTED_FNS.has(node.fn)) boxed = true;
+      }
+      if (read) return;
+      const key =
+        node.kind === "dynKeyGet"
+          ? node.key
+          : node.kind === "libCall" && node.fn === "dyn.reflectGet"
+            ? node.args[1]
+            : undefined;
+      if (key === undefined) return;
+      const name = spelledReadKey(key);
+      read = name === undefined || REGEXP_METHOD_VALUE_NAMES.has(name);
+    },
+    result: () => boxed && read,
   };
 }
 
@@ -2212,8 +2286,10 @@ const RUNTIME_FEATURE_RULES = {
    * dyn-invoke unit's array dispatch. */
   arrayLikeDispatch: rule({ fns: ["dyn.arrayLikeProtoCall"] }),
   /** A builtin prototype method as a function value (String's trim family,
-   * RegExp's exec/test/toString; scr_dyn_builtin_methods.c). */
-  builtinMethodValue: rule({ fns: ["dyn.builtinMethodValue"] }),
+   * RegExp's exec/test/toString; scr_dyn_builtin_methods.c). A native RegExp
+   * whose methods are read through the checked-dynamic tier needs the unit
+   * too, so the handle read answers the interned value (regexpMethodValueScan). */
+  builtinMethodValue: rule({ fns: ["dyn.builtinMethodValue"], scan: regexpMethodValueScan }),
   dynInvoke: rule({
     initial: (mod) => mod.workers === true,
     scan: computedBufferMemberScan,
@@ -3570,6 +3646,10 @@ function scanRuntimeFeatures(
     for (const t of nodes.types) type(t);
   } else if (keepGoing()) everyModuleNode(mod, { expr, stmt: keepGoing, type });
   for (const { name, scan } of scans) if (scan.result()) features[name] = true;
+  // The interned method values are dispatched through scr_dyn_invoke.c (the
+  // unit's pack predicate requires both features), so a program that asks for
+  // a method value asks for the invoke unit with it.
+  if (features.builtinMethodValue) features.dynInvoke = true;
   // Inline-cache sites of dynamic-tier functions use the tier's caches
   // (scr_js_object.c).
   if (!features.dynTier && mod.functions.some((fn) => fn.tier === "dynamic")) {

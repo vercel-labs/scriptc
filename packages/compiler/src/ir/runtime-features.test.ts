@@ -48,6 +48,121 @@ describe("runtime feature snapshots", () => {
     },
   });
 
+  test("a RegExp method read through a dynamic value links the interned method values", () => {
+    // `e.test` on an untyped parameter reaches scr_regex.c's handle read,
+    // which answers the interned RegExp.prototype function only when the
+    // unit that owns the values is linked (builtinMethodValue, and the
+    // invoke unit its pack predicate requires with it).
+    const boxedRegex = (): IrExpr => ({
+      kind: "regexLit",
+      pattern: "a",
+      flags: "",
+      type: { kind: "regex" },
+      loc,
+    });
+    const dynRead = (member: string): IrExpr => ({
+      kind: "dynKeyGet",
+      value: { kind: "varRef", localId: "value.0", type: DYN, loc },
+      key: { kind: "strLit", value: member, type: STRING, loc },
+      type: DYN,
+      loc,
+    });
+    const withDynamicRead = (expr: IrExpr, boxed = true): IrModule => {
+      const mod = module();
+      if (boxed)
+        mod.functions[0]!.body.push({
+          kind: "exprStmt",
+          loc,
+          expr: { kind: "dynFrom", value: boxedRegex(), type: DYN, loc },
+        });
+      mod.functions[0]!.body.push({ kind: "exprStmt", loc, expr });
+      return mod;
+    };
+
+    expect(moduleRuntimeFeatures(withDynamicRead(dynRead("test")))).toMatchObject({
+      builtinMethodValue: true,
+      dynInvoke: true,
+    });
+    expect(moduleRuntimeFeatures(withDynamicRead(dynRead("toString")))).toMatchObject({
+      builtinMethodValue: true,
+    });
+    // A key computed at run time may name any method.
+    expect(
+      moduleRuntimeFeatures(
+        withDynamicRead({
+          kind: "dynKeyGet",
+          value: { kind: "varRef", localId: "value.0", type: DYN, loc },
+          key: { kind: "varRef", localId: "key.0", type: DYN, loc },
+          type: DYN,
+          loc,
+        }),
+      ),
+    ).toMatchObject({ builtinMethodValue: true });
+    // A regex the tier builds itself, by calling the constructor value, is
+    // born dynamic: no dynFrom of a regex type ever appears for it.
+    const bornInTier = withDynamicRead(dynRead("test"), false);
+    bornInTier.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "libCall",
+        fn: "dyn.globalConstructor",
+        args: [{ kind: "strLit", value: "RegExp", type: STRING, loc }],
+        type: DYN,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(bornInTier)).toMatchObject({
+      builtinMethodValue: true,
+      dynInvoke: true,
+    });
+    // assert.match stores the typed regex in the AssertionError's `expected`
+    // inside the runtime, so the read through that value needs the unit too.
+    const assertExpected = withDynamicRead(dynRead("test"), false);
+    assertExpected.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "libCall",
+        fn: "assert.match",
+        args: [],
+        type: VOID,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(assertExpected)).toMatchObject({
+      builtinMethodValue: true,
+      dynInvoke: true,
+    });
+    // assert.throws and assert.rejects with a regex store it in the same
+    // AssertionError slot through assert.throwsRegex.
+    const assertThrowsExpected = withDynamicRead(dynRead("test"), false);
+    assertThrowsExpected.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "libCall",
+        fn: "assert.throwsRegex",
+        args: [],
+        type: VOID,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(assertThrowsExpected)).toMatchObject({
+      builtinMethodValue: true,
+      dynInvoke: true,
+    });
+    // A member that is not a method, and a program that never boxes a regex,
+    // keep the unit out.
+    expect(moduleRuntimeFeatures(withDynamicRead(dynRead("lastIndex")))).toMatchObject({
+      builtinMethodValue: false,
+    });
+    expect(moduleRuntimeFeatures(withDynamicRead(dynRead("test"), false))).toMatchObject({
+      builtinMethodValue: false,
+      dynInvoke: false,
+    });
+  });
+
   test("links the regex engine when the RegExp constructor is read as a value", () => {
     const other = module();
     other.functions[0]!.body.push(readConstructor("Map"));

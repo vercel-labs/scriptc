@@ -2062,9 +2062,15 @@ export function lowerGenericInstance(
         "function declarations whose block body the frontend cannot locate",
       );
     }
+    const jsName = jsFuncNameOf(info.decl);
     const fn: IrFunction = {
       name: inst.name,
       sourceName: info.baseName,
+      // A NAMED function expression keeps its own JavaScript name: `.name` is
+      // 'inner' for `const f = function inner<T>() {}`, where the frame keeps
+      // the binding's. A closure over the instance (the environment form's
+      // value, an erased or pinned read) answers displayName for it.
+      ...(jsName !== null && jsName !== info.baseName ? { displayName: jsName } : {}),
       ...(!isAsync &&
       !decl.asteriskToken &&
       (ts.isFunctionDeclaration(decl) || ts.isFunctionExpression(decl))
@@ -4692,7 +4698,9 @@ export function bindingContextualGenericFnNodeOf(
  * value and is skipped, and so is the initializer of an ALIAS declaration
  * (`const alias = id`): that declaration registers the target, so the
  * reference is only a value use when the alias itself is read as a value
- * (which the scan follows). The read inside the generic function's own body
+ * (which the scan follows). The name a declaration introduces is not a read
+ * of it, so an alias that is only CALLED stays call-only. The read inside
+ * the generic function's own body
  * is not one the compiled body can serve (the shared instance has no frame
  * to read the binding from), so it does not count and keeps its fence. */
 function bindingReadAsValue(
@@ -4709,7 +4717,7 @@ function bindingReadAsValue(
     let found = false;
     const visit = (node: ts.Node): void => {
       if (found) return;
-      if (ts.isIdentifier(node) && node !== decl.name && node.text === name) {
+      if (ts.isIdentifier(node) && !isDeclaredName(node) && node.text === name) {
         if (
           !isTypePosition(node) &&
           !isCalleeOfCall(node) &&
@@ -4733,6 +4741,19 @@ function bindingReadAsValue(
     return found;
   };
   return readSymbolAsValue(symbol, scope, new Set());
+}
+
+/** Whether `id` is the name a declaration introduces (`const id = …`,
+ * `const { id } = …`, `function id() {}`): a declaration name reads no value,
+ * so it is not a use of the binding it names. An ALIAS's own name is the
+ * usual one here. Without it, `const alias = id` counts as a value read of
+ * `alias`, which makes a call-only alias look like an escape. */
+function isDeclaredName(id: ts.Identifier): boolean {
+  const parent = id.parent;
+  if (parent === undefined) return false;
+  if (ts.isVariableDeclaration(parent) || ts.isFunctionDeclaration(parent))
+    return parent.name === id;
+  return ts.isBindingElement(parent) && parent.name === id;
 }
 
 /** Whether `id` is the callee of a call (`id(1)`, `id<number>(1)`): the

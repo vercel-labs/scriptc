@@ -112,6 +112,20 @@ console.log(
   metadata().id.length,
 );
 
+// A named function expression whose body WRITES a captured binding travels
+// through the frame's boxes (the environment form), and its `.name` is still
+// its own, never the binding it initializes.
+function metadataWritten() {
+  let n = 0;
+  const counted = function tally<T>(x: T): T {
+    n = n + 1;
+    return x;
+  };
+  return { counted, calls: () => n };
+}
+const written = metadataWritten();
+console.log(written.counted.name, written.counted(1), written.calls());
+
 // Records and arrays keep their identity through the erased call.
 function makeIdentity() {
   const id = <T>(x: T): T => x;

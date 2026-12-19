@@ -1,0 +1,143 @@
+/* A Node-API addon fixture for napi-lifetime.test.ts, loaded by
+ * test_napi_lifetime.c. It declares the ABI pieces it uses instead of
+ * including Node's headers: every napi_* reference stays undefined in the
+ * shared object and resolves from the host executable, which is what a real
+ * addon does.
+ *
+ * NAPI_LIFETIME_MODE picks the case:
+ *   deferred — resolve a deferred with a string that belongs to a handle
+ *              scope this init closes, and hand the promise back as
+ *              module.exports.
+ *   cleanup  — register an async cleanup hook and hand back a string. The
+ *              hook starts a helper thread that removes the handle, and a
+ *              synchronous cleanup hook runs after the async hooks, starts
+ *              that thread and waits for it. The addon's reference is the
+ *              last one that may free the handle. */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
+#ifdef _WIN32
+#define NAPI_FIXTURE_EXPORT __declspec(dllexport)
+#else
+#define NAPI_FIXTURE_EXPORT __attribute__((visibility("default")))
+#endif
+
+typedef struct napi_env__ *napi_env;
+typedef struct napi_value__ *napi_value;
+typedef struct napi_deferred__ *napi_deferred;
+typedef struct napi_handle_scope__ *napi_handle_scope;
+typedef struct napi_async_cleanup_hook_handle__ *napi_async_cleanup_hook_handle;
+
+typedef enum { napi_ok = 0 } napi_status;
+
+extern napi_status napi_create_promise(napi_env env, napi_deferred *deferred, napi_value *promise);
+extern napi_status napi_resolve_deferred(napi_env env, napi_deferred deferred,
+                                         napi_value resolution);
+extern napi_status napi_open_handle_scope(napi_env env, napi_handle_scope *result);
+extern napi_status napi_close_handle_scope(napi_env env, napi_handle_scope scope);
+extern napi_status napi_create_string_utf8(napi_env env, const char *str, size_t length,
+                                           napi_value *result);
+extern napi_status napi_add_async_cleanup_hook(napi_env env,
+                                               void (*hook)(napi_async_cleanup_hook_handle handle,
+                                                            void *data),
+                                               void *arg,
+                                               napi_async_cleanup_hook_handle *remove_handle);
+extern napi_status napi_remove_async_cleanup_hook(napi_async_cleanup_hook_handle remove_handle);
+extern napi_status napi_add_env_cleanup_hook(napi_env env, void (*fun)(void *arg), void *arg);
+
+static napi_value make_string(napi_env env, const char *text) {
+  napi_value value = NULL;
+  if (napi_create_string_utf8(env, text, strlen(text), &value) != napi_ok) return NULL;
+  return value;
+}
+
+/** Resolves the deferred inside a scope the init closes before it returns. */
+static napi_value deferred_case(napi_env env) {
+  napi_value promise = NULL;
+  napi_deferred deferred = NULL;
+  if (napi_create_promise(env, &deferred, &promise) != napi_ok) return NULL;
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return NULL;
+  napi_value resolution = make_string(env, "scope-owned");
+  if (resolution == NULL) return NULL;
+  if (napi_resolve_deferred(env, deferred, resolution) != napi_ok) return NULL;
+  napi_close_handle_scope(env, scope);
+  return promise;
+}
+
+#ifndef _WIN32
+static pthread_mutex_t cleanup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cleanup_wake = PTHREAD_COND_INITIALIZER;
+static pthread_t cleanup_thread;
+static bool cleanup_start = false;
+static bool cleanup_done = false;
+static napi_async_cleanup_hook_handle cleanup_handle = NULL;
+
+/* Removes the handle the teardown invoked, from the helper thread: the
+ * addon's reference is the one that runs the cleanup to completion. */
+static void *cleanup_helper(void *arg) {
+  (void)arg;
+  pthread_mutex_lock(&cleanup_lock);
+  while (!cleanup_start) pthread_cond_wait(&cleanup_wake, &cleanup_lock);
+  pthread_mutex_unlock(&cleanup_lock);
+  napi_remove_async_cleanup_hook(cleanup_handle);
+  printf("cleanup removed one handle\n");
+  fflush(stdout);
+  pthread_mutex_lock(&cleanup_lock);
+  cleanup_done = true;
+  pthread_cond_broadcast(&cleanup_wake);
+  pthread_mutex_unlock(&cleanup_lock);
+  return NULL;
+}
+
+static void cleanup_async_hook(napi_async_cleanup_hook_handle handle, void *arg) {
+  (void)arg;
+  cleanup_handle = handle;
+  if (pthread_create(&cleanup_thread, NULL, cleanup_helper, NULL) != 0)
+    fprintf(stderr, "the cleanup helper did not start\n");
+}
+
+/* Runs after the async hooks were invoked: lets the helper remove the
+ * handle, and waits for it. */
+static void cleanup_plain_hook(void *arg) {
+  (void)arg;
+  pthread_mutex_lock(&cleanup_lock);
+  cleanup_start = true;
+  pthread_cond_broadcast(&cleanup_wake);
+  while (!cleanup_done) pthread_cond_wait(&cleanup_wake, &cleanup_lock);
+  pthread_mutex_unlock(&cleanup_lock);
+  pthread_join(cleanup_thread, NULL);
+}
+#endif
+
+static napi_value cleanup_case(napi_env env) {
+#ifdef _WIN32
+  (void)env;
+  return NULL;
+#else
+  if (napi_add_async_cleanup_hook(env, cleanup_async_hook, NULL, NULL) != napi_ok) return NULL;
+  if (napi_add_env_cleanup_hook(env, cleanup_plain_hook, NULL) != napi_ok) return NULL;
+  return make_string(env, "cleanup-registered");
+#endif
+}
+
+NAPI_FIXTURE_EXPORT int32_t node_api_module_get_api_version_v1(void);
+NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
+
+int32_t node_api_module_get_api_version_v1(void) { return 8; }
+
+napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+  (void)exports;
+  const char *mode = getenv("NAPI_LIFETIME_MODE");
+  if (mode == NULL) mode = "deferred";
+  napi_value result = strcmp(mode, "cleanup") == 0 ? cleanup_case(env) : deferred_case(env);
+  return result != NULL ? result : exports;
+}

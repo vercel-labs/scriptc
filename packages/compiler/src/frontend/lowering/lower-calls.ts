@@ -371,6 +371,7 @@ import {
   lowerConsoleMethodCall,
   lowerConsoleOutput,
 } from "./lower-console.js";
+import { consoleMemberCall, programPatchesConsole } from "./console-overrides.js";
 import {
   STREAM_API_MEMBERS,
   STREAM_OPERATORS,
@@ -1535,7 +1536,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       created?.spec !== "console"
         ? lowerer.lowerExpr(access.expression)
         : null;
-    const result =
+    let result =
       consoleMember !== null
         ? lowerConsoleOutput(
             lowerer,
@@ -1547,6 +1548,17 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
             lowerer.usesDiagnosticsChannel() ? consoleMember : undefined,
           )
         : lowerConsoleMethodCall(lowerer, expr, consoleMethod!, loc);
+    // A program that replaces console members reaches the replacement while
+    // it is installed and this native lowering after it is restored
+    // (console-overrides.ts).
+    if (programPatchesConsole(lowerer))
+      result = consoleMemberCall(
+        lowerer,
+        (consoleMember ?? consoleMethod)!,
+        expr,
+        () => result,
+        loc,
+      );
     return receiver === null
       ? result
       : {
@@ -17245,7 +17257,6 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
   if (ts.isPropertyAccessExpression(access) && ts.isPrivateIdentifier(access.name)) return null;
   const loc = locOf(expr);
   const receiver = lowerer.declareHiddenLocal("%reboundReceiver", DYN);
-  const callee = lowerer.declareHiddenLocal("%reboundCallee", DYN);
   const stmts: IrStmt[] = [
     {
       kind: "varDecl",
@@ -17254,30 +17265,44 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
       loc,
     },
   ];
-  const key = ts.isPropertyAccessExpression(access)
-    ? lowerer.coerceInto(
-        access,
-        { kind: "strLit", value: access.name.text, type: STRING, loc },
-        DYN,
-      )
-    : lowerer.lowerExprExpecting(access.argumentExpression, DYN);
+  const args: IrExpr[] = [];
+  for (const argument of expr.arguments.nodes) {
+    if (ts.isSpreadElement(argument)) return null;
+    args.push(lowerer.lowerExprExpecting(argument, DYN));
+  }
+  // A dotted method call dispatches by NAME (dynInvoke): a prototype
+  // method of the stored value answers even though the value's own
+  // property table holds no entry for it (an array's forEach, a string's
+  // includes). An element-access call keeps the keyed read.
+  if (ts.isPropertyAccessExpression(access))
+    return {
+      kind: "seqExpr",
+      stmts,
+      result: {
+        kind: "dynInvoke",
+        recv: varRef(receiver.id, DYN, loc),
+        method: access.name.text,
+        calleeName: ts.getTextOfNode(access),
+        args,
+        type: DYN,
+        loc,
+      },
+      type: DYN,
+      loc,
+    };
+  const callee = lowerer.declareHiddenLocal("%reboundCallee", DYN);
   stmts.push({
     kind: "varDecl",
     localId: callee.id,
     init: {
       kind: "dynKeyGet",
       value: varRef(receiver.id, DYN, loc),
-      key,
+      key: lowerer.lowerExprExpecting(access.argumentExpression, DYN),
       type: DYN,
       loc,
     },
     loc,
   });
-  const args: IrExpr[] = [];
-  for (const argument of expr.arguments.nodes) {
-    if (ts.isSpreadElement(argument)) return null;
-    args.push(lowerer.lowerExprExpecting(argument, DYN));
-  }
   return {
     kind: "seqExpr",
     stmts,

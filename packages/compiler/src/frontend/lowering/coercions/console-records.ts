@@ -257,27 +257,6 @@ export function fenceConsoleMemberValue(
   );
 }
 
-/** A TypeScript source assigning a member of console (`console.log =
- * capture`): direct calls compile to the native writers and never read
- * the member, so the replacement could not take effect. Refused here, by
- * name, where the write is visible; a write through an untyped value
- * keeps the run-time refusal (scr_console_native.c). */
-export function fenceConsoleMutation(lowerer: Lowerer, expr: ts.Expression): void {
-  if (!ts.isBinaryExpression(expr)) return;
-  const op = expr.operatorToken.kind;
-  if (op < ts.SyntaxKind.FirstAssignment || op > ts.SyntaxKind.LastAssignment) return;
-  let target: ts.Expression = expr.left;
-  while (ts.isParenthesizedExpression(target)) target = target.expression;
-  if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return;
-  if (!lowerer.isStdlibGlobal(target.expression, "console")) return;
-  if (isJsSourceFile(ts.getSourceFileOfNode(expr))) return;
-  lowerer.noLowering(
-    `assigning to '${ts.getTextOfNode(target)}'`,
-    target,
-    "console's members cannot be replaced: direct console calls compile to the native writers; route the output through a function or object the program owns instead",
-  );
-}
-
 /** A plain object holding console's own enumerable keys, in Node's order:
  * what an object spread of console copies (`{ ...console, log: quiet }`).
  * `console` is the read of the console object, which has no effects. */

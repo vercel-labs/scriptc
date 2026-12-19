@@ -84,6 +84,7 @@ export function emitExpr(host: LlvmEmitterContext, e: IrExpr): LlValue {
       return host.emitRecordExpr(e);
     case "dynFrom":
     case "dynCall":
+    case "dynApply":
     case "dynInvoke":
     case "dynArrLit":
     case "dynObjLit":

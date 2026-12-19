@@ -12,6 +12,7 @@ import {
 import { InternalCompilerError } from "../../../errors.js";
 import * as ts from "../../ts7/adapter.js";
 import type { Lowerer } from "../lowerer.js";
+import type { ClassInfo } from "../lower-classes.js";
 import {
   BOOL,
   DYN,
@@ -66,6 +67,8 @@ import { isMimeParamsIterable } from "../builtins/mime.js";
 import { isSearchParamsIterable } from "../builtins/url.js";
 import { classGeneratorIterable } from "../class-iterables.js";
 import { generatorDrain, lowerCollectionIteratorValue } from "../iterator-adapters.js";
+import { MAP_STORE_FIELD, mapInheritedMember, mapRootOf } from "../builtins/map-classes.js";
+import { resultIsDiscarded } from "../call-position.js";
 import { collectionMemberGranted, shadowedCollectionMember } from "../handle-properties.js";
 
 /** `<collection>.forEach(...)` in a JavaScript source whose call form the
@@ -399,6 +402,24 @@ function lowerCollectionLookup(
  * function over the iteration primitives (lowerMapForEachCall). Null when
  * this isn't an ambient Map method call. tsc has already checked arity
  * and argument types against ambient/scriptc.d.ts. */
+/** Whether any class in the program that descends from `info` declares
+ * `name`. The program's class map is the census (a ClassInfo's own
+ * subclasses fill in as classes collect, so the map is what a call site
+ * asked before every class collected can rely on). */
+function descendantDeclares(lowerer: Lowerer, info: ClassInfo, name: string): boolean {
+  const declares = (cls: ClassInfo): boolean =>
+    cls.methods.has(name) || cls.genericMethods?.has(name) === true || cls.fields.has(name);
+  for (const other of lowerer.classes.values()) {
+    if (other === info) continue;
+    for (let c: ClassInfo | null = other; c; c = c.base) {
+      if (c !== info) continue;
+      if (declares(other)) return true;
+      break;
+    }
+  }
+  return false;
+}
+
 export function lowerMapMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -409,6 +430,38 @@ export function lowerMapMethodCall(
   if (!MAP_METHODS.has(name)) return null;
   let receiverIr = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
   let probedUntyped = false;
+  // A class declared `extends Map` that does not declare `name` inherits
+  // Map.prototype's method: it runs over the instance's hidden map, with
+  // the same lowering as a Map value. A method the class DOES declare is
+  // its own and reaches the class path below.
+  let inheritedRoot: ReturnType<typeof mapRootOf> = null;
+  if (receiverIr?.kind !== "map") {
+    const recvMapped = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
+    if (recvMapped?.kind === "object") {
+      const info = lowerer.classes.get(recvMapped.className);
+      const root = info ? mapRootOf(info) : null;
+      if (info && root !== null && mapInheritedMember(info, name)) {
+        // A subclass in the program may declare the member: the runtime
+        // class then decides which method runs, and the hidden map this
+        // lowering reads is not the answer. Refuse by name rather than
+        // answer from the storage (call it on a value typed as the class
+        // that declares it).
+        if (descendantDeclares(lowerer, info, name)) {
+          lowerer.unsupported(
+            "SC1090",
+            access,
+            `an inherited Map.${name} call through '${info.def.jsName || info.def.name}' while a subclass declares '${name}' (the runtime class decides which method runs, so the receiver's class must decide here; call it on a value typed as the class that declares '${name}')`,
+          );
+        }
+        inheritedRoot = root;
+        receiverIr = {
+          kind: "map",
+          key: root.extendsMap!.key,
+          value: root.extendsMap!.value,
+        };
+      }
+    }
+  }
   if (receiverIr?.kind !== "map" && isJsSourceFile(ts.getSourceFileOfNode(access))) {
     const probed = tryLowerExpression(lowerer, access.expression);
     if (probed?.type.kind === "map") {
@@ -425,7 +478,28 @@ export function lowerMapMethodCall(
   // dispatches through the handle's box.
   if (shadowedCollectionMember(lowerer, access)) return null;
   const loc = locOf(call);
-  const value = lowerer.lowerExpr(access.expression);
+  let value = lowerer.lowerExpr(access.expression);
+  if (inheritedRoot !== null) {
+    if (value.type.kind !== "object" || value.type.className === undefined) return null;
+    value = {
+      kind: "fieldGet",
+      obj: lowerer.upcastTo(value, inheritedRoot.def.name),
+      className: inheritedRoot.def.name,
+      field: MAP_STORE_FIELD,
+      type: receiverIr,
+      loc,
+    };
+    // An inherited set() returns `this`, the MAP SUBCLASS instance Node
+    // hands back, not the hidden map value this lowering carries. Keep
+    // the honest refusal when the result is observed; a discarded call
+    // (the common `lru.set(k, v);` statement) has no result to get wrong.
+    if (name === "set" && !resultIsDiscarded(call))
+      lowerer.unsupported(
+        "SC1090",
+        call,
+        "using the result of an inherited Map.set() through a class that extends Map (the call returns the instance; declare set() on the class to return `this`)",
+      );
+  }
   // A receiver the checker types `Map<any, any>` (inference residue of an
   // untyped `new Map()`) whose value has a concrete layout: its keys and
   // values convert into that layout.
@@ -2498,4 +2572,74 @@ function buildCollectionForEachFn(
     ],
     loc,
   };
+}
+
+/** super(...) in a class declared `extends Map`: build the hidden map from
+ * the supported constructor seeds. Arguments after the first are evaluated
+ * and ignored, as the Map constructor ignores them. */
+export function mapSuperCall(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  thisRef: IrExpr,
+  args: readonly ts.Expression[],
+  superNode: ts.Node,
+  loc: SrcLoc,
+): IrStmt[] {
+  const storage = info.extendsMap!;
+  const mapT: IrType & { kind: "map" } = { kind: "map", key: storage.key, value: storage.value };
+  if (args.some(ts.isSpreadElement))
+    lowerer.unsupported("SC1090", superNode, "spreading super arguments into the Map constructor");
+  const first = args[0];
+  // The Map constructor adds a seed's entries with `this.set`, the
+  // receiver's method (Map ( [ iterable ] ) step 8): a class that overrides
+  // set, or has a subclass that does, runs that override during super()
+  // before its own field initializers exist. The hidden-slot seed cannot
+  // reproduce that dispatch, so keep the honest refusal.
+  if (first !== undefined && mapSeedDispatchesToOverride(lowerer, info))
+    lowerer.unsupported(
+      "SC1090",
+      superNode,
+      "a seeded super(...) in a class (or a subclass of it) that declares set() (Node's Map constructor calls the receiver's set for every entry; call super() and then this.set for each entry yourself)",
+    );
+  const seed =
+    first === undefined
+      ? { kind: "mapNew" as const, type: mapT, loc }
+      : lowerMapSeedNew(lowerer, first, mapT);
+  if (seed === null)
+    lowerer.unsupported(
+      "SC1090",
+      superNode,
+      "super(arguments) of a class that extends Map (supported seeds: an array of [key, value] pairs, a [K, V][] value, a matching collection or its iterator, or null/undefined)",
+    );
+  const stmts: IrStmt[] = [];
+  // Node evaluates every constructor argument, even the ones Map ignores.
+  for (const extra of args.slice(1)) {
+    stmts.push({ kind: "exprStmt", expr: lowerer.lowerExpr(extra), loc });
+  }
+  stmts.push({
+    kind: "fieldSet",
+    obj: thisRef,
+    className: info.def.name,
+    field: MAP_STORE_FIELD,
+    value: seed,
+    loc,
+  });
+  return stmts;
+}
+
+/** Whether a Map subclass's seeded super() would dispatch to an overridden
+ * `set`: the class chain or any known subclass declares one. */
+function mapSeedDispatchesToOverride(lowerer: Lowerer, info: ClassInfo): boolean {
+  const declaresSet = (cls: ClassInfo): boolean =>
+    cls.methods.has("set") || cls.genericMethods?.has("set") === true;
+  for (let c: ClassInfo | null = info; c; c = c.base) if (declaresSet(c)) return true;
+  for (const other of lowerer.classes.values()) {
+    if (other === info) continue;
+    for (let c: ClassInfo | null = other; c; c = c.base) {
+      if (c !== info) continue;
+      if (declaresSet(other)) return true;
+      break;
+    }
+  }
+  return false;
 }

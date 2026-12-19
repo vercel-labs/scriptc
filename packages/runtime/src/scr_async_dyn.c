@@ -3094,9 +3094,21 @@ static bool scr_emit_name_is(const ScrStr *name, const char *lit, size_t len) {
  * families and 'worker' — answering whether any listener existed (Node's
  * EventEmitter return). A name none of them matches answers false. */
 bool scr_process_emit_named(ScrDyn *event, ScrDyn *args) {
+  /* A signal event is the compiler's registry in every program, an island one
+   * included (the lowering's own signal emit is dispatched there too), so it
+   * is answered BEFORE the island refusal below: a captured `process.emit` a
+   * program saved and restored comes through this entry, and the refusal used
+   * to swallow its signal events. The direct CallSignal path never reaches
+   * here. Answers whether a listener existed, Node's return value. */
+  if (event != NULL && event->kind == SCR_DYN_STR) {
+    const ScrStr *signal = event->v.str;
+    if (signal->len >= 3 && memcmp(signal->data, "SIG", 3) == 0)
+      return scr_process_emit_signal((ScrStr *)signal);
+  }
 #ifdef SCR_NODE_ISLANDS
-  /* Node's own `process` owns the listeners in an island program; the
-   * compiler refuses the call there rather than dispatch the wrong list. */
+  /* Node's own `process` owns the other families' listeners in an island
+   * program; the compiler refuses those calls there rather than dispatch the
+   * wrong list. */
   if (scr_pe_node) return false;
 #endif
   if (event == NULL || event->kind != SCR_DYN_STR) return false;

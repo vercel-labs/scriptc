@@ -9467,6 +9467,7 @@ export class LlEmitter {
     e: ExprOf<
       | "dynFrom"
       | "dynCall"
+      | "dynApply"
       | "dynInvoke"
       | "dynArrLit"
       | "dynObjLit"

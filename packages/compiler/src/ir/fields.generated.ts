@@ -166,6 +166,11 @@ export function eachStringField(
       visit(node.kind, "kind");
       return;
     }
+    case "dynApply": {
+      visit(node.kind, "kind");
+      visit(node.calleeName, "calleeName");
+      return;
+    }
     case "dynArrLit": {
       visit(node.kind, "kind");
       return;
@@ -879,6 +884,22 @@ export function walkExprFields(node: IrExpr, walker: IrFieldWalker, skipType: bo
     case "downcast": {
       walker.string(node.kind);
       walkExprFields(node.value, walker, skipType);
+      if (!skipType) {
+        walkTypeFields(node.type, walker, skipType);
+      }
+      return;
+    }
+    case "dynApply": {
+      walker.string(node.kind);
+      walkExprFields(node.callee, walker, skipType);
+      if (node.receiver !== undefined && node.receiver !== null) {
+        walkExprFields(node.receiver, walker, skipType);
+      }
+      walker.string(node.calleeName);
+      if (node.calleeNameValue !== undefined && node.calleeNameValue !== null) {
+        walkExprFields(node.calleeNameValue, walker, skipType);
+      }
+      walkExprFields(node.args, walker, skipType);
       if (!skipType) {
         walkTypeFields(node.type, walker, skipType);
       }
@@ -2464,6 +2485,29 @@ export function replaceChildExpr(node: IrExpr | IrStmt, from: IrExpr, to: IrExpr
       }
       return false;
     }
+    case "dynApply": {
+      if (node.callee === from) {
+        node.callee = to;
+        return true;
+      }
+      if (node.receiver !== undefined && node.receiver !== null) {
+        if (node.receiver === from) {
+          node.receiver = to;
+          return true;
+        }
+      }
+      if (node.calleeNameValue !== undefined && node.calleeNameValue !== null) {
+        if (node.calleeNameValue === from) {
+          node.calleeNameValue = to;
+          return true;
+        }
+      }
+      if (node.args === from) {
+        node.args = to;
+        return true;
+      }
+      return false;
+    }
     case "dynArrLit": {
       for (let index92 = 0; index92 < node.elems.length; index92++) {
         const item91 = node.elems[index92]!;
@@ -3280,6 +3324,7 @@ export type IrFieldsCurrent = [
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "closure" }>["length"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "constCell" }>, "kind" | "numbers" | "strings" | "index" | "type" | "loc">>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "downcast" }>, "kind" | "value" | "type" | "loc">>,
+  Unread<FieldsNotRead<Extract<IrExpr, { kind: "dynApply" }>, "kind" | "callee" | "receiver" | "calleeName" | "calleeNameValue" | "args" | "type" | "loc">>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "dynArrLit" }>, "kind" | "elems" | "type" | "loc">>,
   Unread<FieldsNotRead<Extract<NonNullable<Extract<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>, readonly unknown[]>[number]>, object>, "arg" | "what">>,
   Unread<ValuesNotRead<Extract<NonNullable<Extract<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>, readonly unknown[]>[number]>, object>["arg"]>>,

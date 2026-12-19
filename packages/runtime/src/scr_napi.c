@@ -3626,9 +3626,14 @@ static void scr_napi_teardown(void) {
          * teardown detaches the handle from the environment's list and leaves
          * that call's reference in place. Freeing here would leave the addon's
          * completion writing to released memory. The environment stays on the
-         * handle: the completion is what ends this environment's wait. */
-        if (env->async_cleanup_hooks == ah) env->async_cleanup_hooks = ah->next;
-        if (ah->next) ah->next->prev = NULL;
+         * handle: the completion is what ends this environment's wait.
+         * Unlink it wherever it is, not only at the head: a callback may have
+         * registered another hook, which makes this handle an inner node, and
+         * a predecessor still pointing at it would walk freed memory once the
+         * addon's completion frees it. */
+        if (ah->prev != NULL) ah->prev->next = ah->next;
+        else if (env->async_cleanup_hooks == ah) env->async_cleanup_hooks = ah->next;
+        if (ah->next != NULL) ah->next->prev = ah->prev;
         ah->prev = ah->next = NULL;
         ah->removed = true;
         ah->detached = true;

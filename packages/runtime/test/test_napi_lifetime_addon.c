@@ -191,6 +191,63 @@ static napi_value cleanup_order_case(napi_env env) {
 }
 #endif
 
+#ifndef _WIN32
+/* A cleanup hook that registers another hook from its callback: the head moves
+ * to the new hook, so the invoking handle is an inner node when teardown
+ * detaches it. The addon completes the first handle from a helper once the
+ * second ran, and a plain hook joins the helper. */
+static napi_env chain_env = NULL;
+static pthread_mutex_t chain_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t chain_wake = PTHREAD_COND_INITIALIZER;
+static bool chain_b_ran = false;
+static pthread_t chain_thread;
+
+static void *chain_helper(void *arg) {
+  napi_async_cleanup_hook_handle handle = (napi_async_cleanup_hook_handle)arg;
+  pthread_mutex_lock(&chain_lock);
+  while (!chain_b_ran) pthread_cond_wait(&chain_wake, &chain_lock);
+  pthread_mutex_unlock(&chain_lock);
+  napi_remove_async_cleanup_hook(handle);
+  printf("p14 a completed\n");
+  fflush(stdout);
+  return NULL;
+}
+
+static void chain_b_hook(napi_async_cleanup_hook_handle handle, void *arg) {
+  (void)arg;
+  printf("p14 b ran\n");
+  fflush(stdout);
+  /* Completes at once: a hook the addon keeps would hold teardown's wait. */
+  napi_remove_async_cleanup_hook(handle);
+  pthread_mutex_lock(&chain_lock);
+  chain_b_ran = true;
+  pthread_cond_broadcast(&chain_wake);
+  pthread_mutex_unlock(&chain_lock);
+}
+
+static void chain_a_hook(napi_async_cleanup_hook_handle handle, void *arg) {
+  (void)arg;
+  printf("p14 a ran\n");
+  fflush(stdout);
+  if (napi_add_async_cleanup_hook(chain_env, chain_b_hook, NULL, NULL) != napi_ok)
+    fprintf(stderr, "the chained hook did not register\n");
+  if (pthread_create(&chain_thread, NULL, chain_helper, handle) != 0)
+    fprintf(stderr, "the chain helper did not start\n");
+}
+
+static void chain_join(void *arg) {
+  (void)arg;
+  pthread_join(chain_thread, NULL);
+}
+
+static napi_value chain_case(napi_env env) {
+  chain_env = env;
+  if (napi_add_async_cleanup_hook(env, chain_a_hook, NULL, NULL) != napi_ok) return NULL;
+  if (napi_add_env_cleanup_hook(env, chain_join, NULL) != napi_ok) return NULL;
+  return make_string(env, "chain-registered");
+}
+#endif
+
 NAPI_FIXTURE_EXPORT int32_t node_api_module_get_api_version_v1(void);
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
@@ -206,6 +263,11 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   else if (strcmp(mode, "cleanup-order") == 0) result = make_string(env, "order-registered");
 #else
   else if (strcmp(mode, "cleanup-order") == 0) result = cleanup_order_case(env);
+#ifdef _WIN32
+  else if (strcmp(mode, "cleanup-chain") == 0) result = make_string(env, "chain-registered");
+#else
+  else if (strcmp(mode, "cleanup-chain") == 0) result = chain_case(env);
+#endif
 #endif
   return result != NULL ? result : exports;
 }

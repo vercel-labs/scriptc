@@ -1425,7 +1425,7 @@ const REGEXP_METHOD_VALUE_NAMES: ReadonlySet<string> = new Set(["exec", "test", 
  * `expected` inside the runtime (scr_regex.c): match, and doesNotMatch
  * through the same call's negated flag, and throws or rejects with a regex
  * (throwsRegex, which carries the rejection flag). */
-const ASSERT_REGEXP_EXPECTED_FNS: ReadonlySet<string> = new Set([
+const ASSERT_REGEXP_EXPECTED_FNS: ReadonlySet<IrLibFn> = new Set([
   "assert.match",
   "assert.throwsRegex",
 ]);

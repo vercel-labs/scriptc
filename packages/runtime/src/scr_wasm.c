@@ -2596,6 +2596,10 @@ static ScrDyn *scr_wasm_module_from(ScrDyn *bytes, const char *what, const char 
   return scr_wasm_box(o);
 }
 
+ScrDyn *scr_wasm_module_from_bytes(ScrDyn *bytes, const char *what) {
+  return scr_wasm_module_from(bytes, what, "a buffer source");
+}
+
 ScrDyn *scr_wasm_module_new(ScrDyn *bytes) {
   return scr_wasm_module_from(bytes, "WebAssembly.Module()", "a buffer source");
 }
@@ -2650,10 +2654,20 @@ static ScrDyn *scr_wasm_member(const ScrDyn *obj, const char *key, size_t len) {
 }
 
 /* V8's IsJSReceiver: every object, a typed array and a promise included. */
-static bool scr_wasm_is_object(const ScrDyn *v) {
-  return v && (v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_TYPED_REF || v->kind == SCR_DYN_HANDLE ||
-               v->kind == SCR_DYN_PROXY || v->kind == SCR_DYN_FUNC || v->kind == SCR_DYN_ARR ||
-               v->kind == SCR_DYN_BYTES || v->kind == SCR_DYN_PROMISE);
+bool scr_wasm_is_object(const ScrDyn *v) {
+  if (!v) return false;
+  switch (v->kind) {
+    case SCR_DYN_NULL:
+    case SCR_DYN_UNDEF:
+    case SCR_DYN_BOOL:
+    case SCR_DYN_NUM:
+    case SCR_DYN_STR:
+    case SCR_DYN_BIGINT:
+    case SCR_DYN_SYMBOL:
+      return false;
+    default:
+      return true;
+  }
 }
 
 static void scr_wasm_link_error(const char *what, uint64_t i, const ScrWasmImportDesc *im, const char *reason) {
@@ -3013,6 +3027,19 @@ ScrDyn *scr_wasm_instance_new(ScrDyn *module, ScrDyn *imports) {
     return NULL;
   }
   return scr_wasm_instance_from(m->desc, imports, "WebAssembly.Instance()");
+}
+
+ScrDyn *scr_wasm_instantiate_record(ScrDyn *module, ScrDyn *imports, const char *what) {
+  ScrWasmObj *m = scr_wasm_unbox(module, SCR_WASM_K_MODULE);
+  ScrDyn *instance = m ? scr_wasm_instance_from(m->desc, imports, what) : NULL;
+  if (!instance) {
+    scr_dyn_release(module);
+    return NULL;
+  }
+  ScrDyn *record = scr_dyn_new_obj();
+  scr_dyn_obj_set(record, "module", 6, module);
+  scr_dyn_obj_set(record, "instance", 8, instance);
+  return record;
 }
 
 /* ── constructors and Module's static functions ────────────────────── */
@@ -3588,18 +3615,9 @@ static void scr_wasm_job_fire(ScrClosure *clo) {
   int job = (int)scr_box_get_f64(clo->caps[3]);
   const char *what = job == SCR_WASM_JOB_COMPILE ? "WebAssembly.compile()" : "WebAssembly.instantiate()";
   ScrDyn *module = scr_wasm_module_from(source, what, "a buffer source");
-  ScrDyn *result = module;
-  if (module && job == SCR_WASM_JOB_INSTANTIATE) {
-    ScrDyn *instance = scr_wasm_instance_from(scr_wasm_unbox(module, SCR_WASM_K_MODULE)->desc, imports, what);
-    if (instance) {
-      result = scr_dyn_new_obj();
-      scr_dyn_obj_set(result, "module", 6, module);
-      scr_dyn_obj_set(result, "instance", 8, instance);
-    } else {
-      scr_dyn_release(module);
-      result = NULL;
-    }
-  }
+  ScrDyn *result = module && job == SCR_WASM_JOB_INSTANTIATE
+                       ? scr_wasm_instantiate_record(module, imports, what)
+                       : module;
   if (result) {
     scr_promise_resolve_dyn(p, result); /* moves result in */
   } else {

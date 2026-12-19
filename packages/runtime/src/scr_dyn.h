@@ -1443,6 +1443,10 @@ ScrStr *scr_dyn_string_constructor(const ScrDyn *value);
  * checked-dynamic value to a unit that classifies it by comparing its
  * retain/release function against the table. */
 void scr_dyn_publish_consumers(void);
+/* JS ToPropertyKey: a symbol or string answers itself; any other value runs
+ * ToPrimitive with the string hint, keeping a symbol answer as the key and
+ * converting a non-symbol primitive with ToString. The answer is a retained
+ * string or symbol (+1), or NULL with the exception pending. */
 ScrDyn *scr_dyn_property_key_value(const ScrDyn *value);
 ScrDyn *scr_dyn_to_numeric(const ScrDyn *value);
 ScrDyn *scr_dyn_increment(const ScrDyn *value, bool increment);

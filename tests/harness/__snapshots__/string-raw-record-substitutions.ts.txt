@@ -1,0 +1,13 @@
+string-raw-record-substitutions.ts:6:45 - error SC2001: values of type '[string, number]' cannot be compiled yet (supported: number, string, boolean, arrays, Maps, Sets, RegExp, Dates, functions, classes, records, unions of those, and 'unknown')
+
+  5 | const pair: [string, number] = ["a", 1];
+  6 | console.log(String.raw({ raw: ["<", ">"] }, pair));
+    |                                             ^~~~
+  7 | 
+
+string-raw-record-substitutions.ts:9:45 - error SC2001: values of type '{ id: number; toString(): string; }' cannot be compiled yet (supported: number, string, boolean, arrays, Maps, Sets, RegExp, Dates, functions, classes, records, unions of those, and 'unknown')
+
+   8 | const tagged = { id: 1, toString(): string { return "tagged"; } };
+   9 | console.log(String.raw({ raw: ["[", "]"] }, tagged));
+     |                                             ^~~~~~
+  10 | 

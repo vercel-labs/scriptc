@@ -125,6 +125,10 @@ if (mode === "load") {
     );
     console.log("p4 nest", api.nest(18, api.nest));
   }
+  if (api.p7Ok && api.p7Err) {
+    api.p7Ok.then((v: number) => console.log("p7 resolved", v));
+    api.p7Err.catch((e: string) => console.log("p7 rejected", e));
+  }
 } else if (mode === "fatal") {
   process.dlopen(module, addon);
   try {

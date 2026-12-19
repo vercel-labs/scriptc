@@ -1656,9 +1656,10 @@ function emitTypedRegexReplace(host: LlvmEmitterContext, e: LibCallExpr): LlValu
 export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   if (USES_TIMERS_LIB_FNS.has(e.fn)) host.usesTimers = true;
   /* A stream constructed in the main body completes its open on the loop
-   * and emits from there, a Node-API addon can queue async work or
-   * threadsafe functions, and a typed assert.rejects waits on the loop, so
-   * the loop must run even with no other async work in the JS caller. */
+   * and emits from there, a Node-API addon can create promises, queue async
+   * work or call threadsafe functions, and a typed assert.rejects waits on
+   * the loop, so the loop must run even with no other async work in the JS
+   * caller. WebCrypto KeyObject conversions await the loop too. */
   if (
     e.fn === "fs.utf8StreamNew" ||
     e.fn === "process.dlopen" ||

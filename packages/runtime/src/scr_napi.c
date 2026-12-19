@@ -1379,10 +1379,18 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
      * then reads each prototype with the array as the receiver. */
     return scr_dyn_arr_named_get(target, name);
   }
-  /* A typed capsule answers from its view, which carries the array's own
-   * prototype override, so an inherited index reaches the key. */
-  if (target->kind == SCR_DYN_TYPED_REF)
+  /* A typed capsule's own member answers without its snapshot: a live array
+   * capsule reads `length` from the array's header and a present element from
+   * the array itself, so an addon that reads the length and then every index
+   * stays linear in the array instead of rebuilding the view per read. A hole,
+   * an out-of-range index and an inherited key fall to the semantic read,
+   * which materializes the view and follows the prototype chain with the
+   * array as the receiver. */
+  if (target->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *own = scr_dyn_typed_ref_key_get(target, name);
+    if (own != NULL || scr_exc_pending()) return own;
     return scr_dyn_option_read(target, name->data, name->len);
+  }
   return scr_dyn_obj_read(target, name->data, name->len);
 }
 

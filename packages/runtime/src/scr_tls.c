@@ -422,9 +422,10 @@ static ScrSecureCtx *scr_tls_secure_context_new(const char *cert, size_t cert_le
   int r = 0;
   if (cert_len > 0) {
     r = scr_tls_parse_crt(&c->cert, cert, cert_len);
-    if (r != 0) scr_tls_bad_material("certificate", r);
+    if (r != 0) scr_tls_cert_undecodable();
   }
-  if (key_len > 0 && !scr_tls_key_option(&c->pk, key, key_len, passphrase)) {
+  if ((cert_len > 0 && r != 0) ||
+      (key_len > 0 && !scr_tls_key_option(&c->pk, key, key_len, passphrase))) {
     mbedtls_x509_crt_free(&c->cert);
     mbedtls_x509_crt_free(&c->ca);
     mbedtls_pk_free(&c->pk);

@@ -16187,27 +16187,50 @@ static ScrDyn *scr_dyn_symbol_descriptor_object(ScrDyn *const *fields) {
  * trap receives the symbol itself, not its storage name, and its answer is
  * bound by the target's own symbol property. */
 static ScrDyn *scr_dyn_symbol_proxy_own_descriptor_held(const ScrDyn *proxy, const ScrDyn *key) {
+  /* The target is held across the nested trap: the trap can revoke the proxy,
+   * which releases it, and the extensibility and invariant checks below still
+   * read it. */
+  ScrDyn *target = proxy->v.proxy.target != NULL ? scr_dyn_retain(proxy->v.proxy.target) : NULL;
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "getOwnPropertyDescriptor");
-  if (scr_exc_pending()) return NULL;
-  ScrDyn *target = proxy->v.proxy.target;
-  if (!trap) return scr_dyn_symbol_own_descriptor(target, key);
+  if (scr_exc_pending()) {
+    scr_dyn_release(target);
+    return NULL;
+  }
+  if (!trap) {
+    ScrDyn *out = target != NULL ? scr_dyn_symbol_own_descriptor(target, key) : NULL;
+    scr_dyn_release(target);
+    return out;
+  }
+  if (target == NULL || proxy->v.proxy.target == NULL) {
+    /* A handler getter revoked the proxy before the trap ran. */
+    scr_dyn_release(target);
+    scr_dyn_release(trap);
+    scr_dyn_proxy_revoked("getOwnPropertyDescriptor");
+    return NULL;
+  }
   ScrDyn *args[] = { target, (ScrDyn *)key };
 #ifdef SCR_NATIVE_PROXY
   ScrDyn *desc = scr_dyn_proxy_call(proxy, trap, args, 2, "getOwnPropertyDescriptor");
 #else
   ScrDyn *desc = scr_dyn_proxy_call(proxy, trap, args, 2);
 #endif
-  if (!desc) return NULL;
+  if (!desc) {
+    /* A nested exception wins over every later check. */
+    scr_dyn_release(target);
+    return NULL;
+  }
   ScrDynTargetDescriptor target_copy;
   const ScrDynEntry *entry = scr_dyn_symbol_entry(target, key, true);
   if (!scr_dyn_target_descriptor_capture_symbol(&target_copy, target, entry,
                                                 entry != NULL || desc->kind != SCR_DYN_UNDEF)) {
     scr_dyn_release(desc);
+    scr_dyn_release(target);
     return NULL;
   }
   ScrDynDescriptorInvariant violation = SCR_DYN_DESCRIPTOR_VALID;
   ScrDyn *out = scr_dyn_proxy_descriptor_result(desc, &target_copy, &violation);
   scr_dyn_target_descriptor_drop(&target_copy);
+  scr_dyn_release(target);
   if (violation != SCR_DYN_DESCRIPTOR_VALID) {
     ScrStr *rendered = key->kind == SCR_DYN_SYMBOL ? key->v.symbol.render(key->v.symbol.value) : NULL;
     scr_dyn_descriptor_invariant_throw(violation, rendered ? rendered : key->v.str);

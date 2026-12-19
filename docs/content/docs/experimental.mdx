@@ -339,6 +339,8 @@ A family holds a reference to each of the thread's values. A value is released w
 
 `InlineArray<T>` marks an array field of a [`ProgramLifetime`](/docs/contracts#programlifetime) class whose elements scriptc keeps in the instance itself, after its other fields, instead of in an array object of their own. It suits a program with millions of short arrays that never change once built, such as the children of each node of a syntax tree: an ordinary array costs a separate allocation with a header, and a reference to it in the instance.
 
+An array field of a `ProgramLifetime` class keeps its elements in the instance without the annotation too, when the whole program shows that the field keeps the rules below. Write `InlineArray<T>` to require the layout: scriptc then reports a field that does not keep the rules (SC7009), where a field without the annotation keeps an ordinary array and builds without a diagnostic. A field that only a dynamic view of its instances would read stays an ordinary array either way, with a warning (SC6105).
+
 ```ts:lists.ts
 import type { ProgramLifetime } from "@scriptc/types";
 import type { InlineArray } from "@scriptc/experimental";

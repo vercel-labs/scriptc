@@ -368,7 +368,7 @@ A long-running program, such as a compiler in watch mode, can free program-lifet
 
 ### Inline array fields
 
-An array field of a program-lifetime class whose elements are program-lifetime instances can keep its elements in the instance itself, after the other fields, with `InlineArray` from [`@scriptc/experimental`](/docs/experimental). The constructor writes the field once from one of its parameters; reads that index the field, read its `length` or iterate it load the elements from the instance, and other reads get an array of them. The array passed to the constructor is one that nothing else keeps, and the arrays fields hold are never written. scriptc reports a field that does not keep these rules (SC7009).
+An array field of a program-lifetime class whose elements are program-lifetime instances can keep its elements in the instance itself, after the other fields. scriptc gives the field this layout when the whole program shows that the constructor writes it once from one of its parameters, that reads which index the field, read its `length` or iterate it load the elements from the instance, that other reads get an array of them, that the array passed to the constructor is one nothing else keeps, and that the arrays fields hold are never written. Writing the field as `InlineArray` from [`@scriptc/experimental`](/docs/experimental) requires the layout and reports a field that does not keep these rules (SC7009); a field without the annotation keeps an ordinary array.
 
 ## Diagnostics
 

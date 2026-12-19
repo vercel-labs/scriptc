@@ -74,7 +74,7 @@ import {
   type ContractAnnotations,
   type ContractNote,
 } from "../frontend/contract-types.js";
-import { planInlineArrays } from "../ir/inline-arrays.js";
+import { isSelf, planInlineArrays } from "../ir/inline-arrays.js";
 import { checkInlineArraySources } from "../ir/inline-array-sources.js";
 
 /** The largest array index: 2^32 - 2 (ECMA-262 array index). */
@@ -113,6 +113,31 @@ function samePlace(a: IrExpr, b: IrExpr): boolean {
   if (a.kind === "recordGet" && b.kind === "recordGet")
     return a.field === b.field && samePlace(a.obj, b.obj);
   return false;
+}
+
+/** The cheap half of ir/inline-arrays.ts's `writtenParam`: the class's
+ * constructor writes `field` once, as one of its own body statements, from a
+ * parameter it uses nowhere else. The whole-program plan decides the rest. */
+function storesParameter(ctor: IrFunction, className: string, field: string): boolean {
+  const self = ctor.params[0]?.localId;
+  const writes = ctor.body.filter(
+    (s): s is IrStmt & { kind: "fieldSet" } =>
+      s.kind === "fieldSet" && s.field === field && s.className === className,
+  );
+  if (writes.length !== 1) return false;
+  const write = writes[0]!;
+  if (!isSelf(write.obj, self)) return false;
+  if (write.value.kind !== "varRef") return false;
+  const valueId = write.value.localId;
+  const param = ctor.params.findIndex((p, i) => i > 0 && p.localId === valueId);
+  if (param < 0) return false;
+  let uses = 0;
+  walk(ctor.body, {
+    expr: (e) => {
+      if (e.kind === "varRef" && e.localId === valueId) uses++;
+    },
+  });
+  return uses === 1;
 }
 
 /** The element type of an array value, or undefined for anything else. */
@@ -432,16 +457,20 @@ class ContractChecker {
    * (two reads need not give the same array), and no instance of the
    * hierarchy is constructed through a class value. A field whose instances
    * become dynamic values that generic code may read it through keeps an
-   * ordinary array, with a warning (SC6105). */
+   * ordinary array, with a warning (SC6105).
+   *
+   * Every other array field of a ProgramLifetime class is offered the same
+   * layout without an annotation: when the whole-program checks above prove
+   * the same rules for it, the field's elements move into the instance too.
+   * A field they do not prove stays an ordinary array, silently. */
   private checkInlineArrays(): void {
-    if (this.notes.inlineArrays.size === 0) return;
     const roots = new Set(this.contracts.programLifetime ?? []);
     const lifetime = (className: string): boolean => {
       let cls = this.classes.get(className);
       while (cls?.base !== undefined) cls = this.classes.get(cls.base);
       return cls !== undefined && roots.has(cls.name);
     };
-    const entries: string[] = [];
+    const explicit: string[] = [];
     const notes = new Map<string, ContractNote>();
     for (const [key, note] of this.notes.inlineArrays) {
       const at = key.lastIndexOf("\0");
@@ -457,17 +486,96 @@ class ContractChecker {
           continue;
         }
         const entry = `${cls.name}\0${field}`;
-        entries.push(entry);
+        explicit.push(entry);
         notes.set(entry, note);
       }
     }
-    if (entries.length === 0) return;
-    const plan = planInlineArrays(
-      { ...this.mod, contracts: { ...this.mod.contracts, inlineArrays: entries } },
+    const explicitSet = new Set(explicit);
+    const rootOf = (className: string): string => {
+      let cls = this.classes.get(className);
+      while (cls?.base !== undefined) cls = this.classes.get(cls.base);
+      return cls?.name ?? className;
+    };
+    // The layout holds one inline array field per class hierarchy: a second
+    // field's count slot would never be written. An inferred field therefore
+    // keeps out of a hierarchy an annotation already plans, and at most one
+    // inferred field per hierarchy is offered to the plan.
+    const explicitRoots = new Set(
+      explicit.map((entry) => rootOf(entry.slice(0, entry.indexOf("\0")))),
+    );
+    const byRoot = new Map<string, string[]>();
+    // Array fields of ProgramLifetime classes that no annotation names. The
+    // plan below decides each one: a field it keeps gets the layout, one it
+    // rejects keeps an ordinary array without a diagnostic.
+    const inferred = new Set<string>();
+    if (this.mod.lib === undefined) {
+      for (const cls of this.classes.values()) {
+        if (cls.runtime === true || !lifetime(cls.name)) continue;
+        const base = cls.base === undefined ? undefined : this.classes.get(cls.base);
+        const ctor = this.functions.get(`%${cls.name}.constructor`);
+        if (ctor === undefined) continue;
+        const root = rootOf(cls.name);
+        if (explicitRoots.has(root)) continue;
+        for (const f of cls.fields) {
+          if (f.type.kind !== "array" || f.type.elem.kind !== "object") continue;
+          if (!lifetime(f.type.elem.className)) continue;
+          // Inherited fields are listed again in a subclass; the declaring
+          // class is the one whose layout the plan changes.
+          if (base?.fields.some((inherited) => inherited.name === f.name) === true) continue;
+          if (!storesParameter(ctor, cls.name, f.name)) continue;
+          const entry = `${cls.name}\0${f.name}`;
+          if (explicitSet.has(entry)) continue;
+          const list = byRoot.get(root);
+          if (list === undefined) byRoot.set(root, [entry]);
+          else list.push(entry);
+        }
+      }
+      for (const entries of byRoot.values()) {
+        entries.sort();
+        inferred.add(entries[0]!);
+      }
+    }
+    if (explicit.length === 0 && inferred.size === 0) return;
+    // A field the source check rejects is dropped and the plan rebuilt: one
+    // inline field may take its constructor array from another's.
+    let plan = planInlineArrays(
+      {
+        ...this.mod,
+        contracts: { ...this.mod.contracts, inlineArrays: [...explicit, ...inferred] },
+      },
       lifetime,
     );
+    let issues = checkInlineArraySources(this.mod, plan, inferred);
+    while (inferred.size > 0) {
+      const drop = new Set<string>();
+      for (const r of plan.rejected) {
+        const entry = `${r.declaringClass}\0${r.field}`;
+        if (inferred.has(entry)) drop.add(entry);
+      }
+      // A source issue that names no field cannot be attributed to one: be
+      // conservative and leave every inferred field an ordinary array.
+      if (issues.some((issue) => issue.ownerKnown !== true))
+        for (const entry of inferred) drop.add(entry);
+      for (const issue of issues) {
+        if (issue.ownerKnown !== true) continue;
+        const entry = `${issue.declaringClass}\0${issue.field}`;
+        if (inferred.has(entry)) drop.add(entry);
+      }
+      if (drop.size === 0) break;
+      for (const entry of drop) inferred.delete(entry);
+      plan = planInlineArrays(
+        {
+          ...this.mod,
+          contracts: { ...this.mod.contracts, inlineArrays: [...explicit, ...inferred] },
+        },
+        lifetime,
+      );
+      issues = checkInlineArraySources(this.mod, plan, inferred);
+    }
     for (const r of plan.rejected) {
-      const note = notes.get(`${r.declaringClass}\0${r.field}`)!;
+      const entry = `${r.declaringClass}\0${r.field}`;
+      if (!explicitSet.has(entry)) continue;
+      const note = notes.get(entry)!;
       const at = r.loc === undefined ? "" : ` (at ${this.where(r.loc)})`;
       // A dynamic view reads the field as Node.js does when the elements
       // stay in an ordinary array.
@@ -488,8 +596,10 @@ class ContractChecker {
       );
     }
     // Where the arrays come from and who writes them (ir/inline-array-sources.ts).
-    for (const issue of checkInlineArraySources(this.mod, plan)) {
-      const note = notes.get(`${issue.declaringClass}\0${issue.field}`)!;
+    for (const issue of issues) {
+      const entry = `${issue.declaringClass}\0${issue.field}`;
+      if (!explicitSet.has(entry)) continue;
+      const note = notes.get(entry)!;
       const from = issue.origin === undefined ? "" : ` (from ${this.where(issue.origin)})`;
       this.report(
         "SC7009",

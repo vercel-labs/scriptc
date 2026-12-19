@@ -190,7 +190,6 @@ const unprobed: Record<string, string> = {
   "cli-layout": "not run by the rehearsal",
   "cli-profile": "not run by the rehearsal",
   mobile: "composite action",
-  "windows-arm64-runtime": "cross build with zig, no platform matrix",
   assemble: "needs every platform's artifacts",
 };
 

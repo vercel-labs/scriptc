@@ -54,6 +54,18 @@ Object.defineProperty(module.exports, "sealed", {
   enumerable: false,
   configurable: true,
 });
+// A wide fixture for the all-names walk: many own enumerable keys, one
+// non-enumerable own key, and a prototype that repeats a name and adds one of
+// its own, so shadowing and dedup are exercised at size as well as at depth.
+const widePrototype = { k0: "shadowed", inherited: 1 };
+const wide: any = Object.create(widePrototype);
+for (let i = 0; i < 20000; i++) wide[`k${i}`] = i;
+Object.defineProperty(wide, "hidden", { value: 1, enumerable: false, configurable: true });
+Object.defineProperty(module.exports, "wide", {
+  value: wide,
+  enumerable: false,
+  configurable: true,
+});
 Object.defineProperty(module.exports, "probe", {
   value: Object.create(Object.freeze({ ro: 1 })),
   enumerable: false,
@@ -82,6 +94,49 @@ if (mode === "load") {
   console.log("driver loaded");
   console.log("driver accessor", accessorSets);
   console.log("driver node", process.version);
+  const api: any = module.exports;
+  if (typeof api.add === "function") {
+    console.log("p4 add", api.add(2, 3));
+    console.log("p4 mul", api.mul(6, 7));
+    const receiver = { tag: "r" };
+    console.log("p4 this", api.self.call(receiver) === receiver);
+    try {
+      api.boom();
+    } catch (error: any) {
+      console.log("p4 throw", error.code, error.message, error instanceof Error, error.name);
+    }
+    console.log(
+      "p4 catch",
+      String(
+        api.catchIt(() => {
+          throw new Error("kaboom");
+        }),
+      ),
+    );
+  }
+  if (typeof api.pad === "function") {
+    api.pad(1, 2);
+    console.log(
+      "p4 thiskind",
+      api.thisKind.call(5),
+      api.thisKind.call(null),
+      api.thisKind.call(undefined),
+      api.thisKind.call("s"),
+    );
+    console.log("p4 nest", api.nest(18, api.nest));
+  }
+  if (api.p7Ok && api.p7Err) {
+    api.p7Ok.then((v: number) => console.log("p7 resolved", v));
+    api.p7Err.catch((e: string) => console.log("p7 rejected", e));
+  }
+} else if (mode === "fatal") {
+  process.dlopen(module, addon);
+  try {
+    (module.exports as any).fatal();
+    console.log("driver caught");
+  } catch {
+    console.log("driver caught");
+  }
 } else if (mode === "twice") {
   process.dlopen(module, addon);
   const again = { exports: {} };

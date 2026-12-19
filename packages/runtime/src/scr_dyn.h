@@ -235,7 +235,6 @@ typedef enum {
   X(RUN_SCOPE, 120) /* async_hooks RunScope — AsyncLocalStorage.withScope (scr_async_dyn.c) */ \
   X(SEARCH_PARAMS, 33) /* live WHATWG URLSearchParams */ \
   X(SEGMENTER, 19) /* default Unicode grapheme segmentation */ \
-  X(SEGMENTER_REFUSING, 80) /* word or sentence Segmenter whose segment() throws (scr_grapheme.c) */ \
   X(SEGMENTER_WORD, 97) /* ICU word-granularity Segmenter (scr_intl.c) */ \
   X(SEGMENTS, 20) /* iterable immutable segmentation result */ \
   X(SEGMENTS_WORD, 98) /* its word segmentation result (scr_intl.c) */ \
@@ -300,11 +299,14 @@ typedef enum {
  * moved every tag added since the one before it into the pinned list at the
  * values it had, so this one starts at 137. */
 #define SCR_DYNH_NEW_TAGS(Y) \
-  Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */
+  Y(WASM_EXCEPTION) \
+  Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */ \
+  Y(WASM_TAG)
 
 /* Values below the largest pinned one that no tag holds, each with the
  * reason. Never reuse one without removing it here. */
 #define SCR_DYNH_UNASSIGNED(Z) \
+  Z(80) /* the retired segmenter that carried a sentence refusal (scr_grapheme.c) */ \
 
 /* One member per pinned tag, sized value + 1, so its size is the largest
  * pinned value + 1: the new tags are numbered from there. Never instantiated. */
@@ -583,7 +585,18 @@ typedef struct ScrDynTypedClassOps {
   size_t accessor_count;
   ScrStr *const *accessor_names; /* immortal member-name strings */
   ScrDyn *(*accessor_get)(void *instance, size_t index);
+  /* Extras fast path (all three zero/NULL disables it):
+   * field_names: the string keys the view takes from native slots
+   *   (classViewFields), immortal, sorted by (byte length, bytes);
+   * bag_slot: address of the instance's %dynProperties slot (an owned
+   *   ScrDyn*, NULL or the undefined value when no bag exists yet). */
+  size_t field_count;
+  ScrStr *const *field_names;
+  ScrDyn **(*bag_slot)(void *instance);
 } ScrDynTypedClassOps;
+_Static_assert(offsetof(ScrDynTypedClassOps, field_count) == 8 * sizeof(void *), "class ops field_count");
+_Static_assert(offsetof(ScrDynTypedClassOps, bag_slot) == 10 * sizeof(void *), "class ops bag_slot");
+_Static_assert(sizeof(ScrDynTypedClassOps) == 11 * sizeof(void *), "class ops size matches the emitted literal");
 
 /* A compiled JavaScript class whose instances record their own properties
  * in a property bag and whose views inherit from the class's prototype
@@ -1237,6 +1250,17 @@ ScrDyn *scr_dyn_assign(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_copy_data_properties(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_object_rest(const ScrDyn *source, const ScrDyn *excluded);
 ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src);
+/* scr_dyn_copy_property_descriptors, then a sloppy delete of each of the
+ * `count` names from a fresh plain `target`, without copying the
+ * configurable properties those deletes would remove. */
+ScrDyn *scr_dyn_copy_property_descriptors_except(ScrDyn *target, const ScrDyn *src,
+                                                 ScrStr *const *names, size_t count);
+/* The same, with scr_dyn_obj_delete_field in place of the sloppy delete:
+ * none of the `count` names is copied, configurable or not. Both need a
+ * plain object `target` and a plain object or nullish `src`, and throw a
+ * TypeError (NULL) for any other. */
+ScrDyn *scr_dyn_copy_property_descriptors_except_fields(ScrDyn *target, const ScrDyn *src,
+                                                        ScrStr *const *names, size_t count);
 /* Variadic Object.assign (the spread-source form): the compiler packs
  * every source into one fresh dyn array — pack_push retains a plain
  * source in (BORROWED), pack_push_spread flattens a spread source through
@@ -1590,6 +1614,9 @@ void scr_dyn_install_to_string_tag_symbol(ScrDyn *key);
 /* Symbol.toStringTag (borrowed), or NULL before the program first
  * evaluates it. */
 const ScrDyn *scr_dyn_to_string_tag_symbol(void);
+/* The string a value answers as a class's Symbol.toStringTag, or NULL when
+ * it is not a string (+1). */
+ScrStr *scr_dyn_tag_value(const ScrDyn *value);
 /* Symbol.toPrimitive (borrowed), or NULL before the program first
  * evaluates it. */
 const ScrDyn *scr_dyn_to_primitive_symbol(void);
@@ -1705,6 +1732,7 @@ ScrDyn *scr_bytes_constructor(const ScrStr *name);
 bool scr_bytes_instanceof(const ScrDyn *value, const ScrDyn *callee);
 bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const ScrStr *refusal);
 bool scr_dyn_data_view_is(const ScrDyn *value);
+extern SCR_TL ScrDyn *scr_dyn_active_new_target;
 ScrDyn *scr_dyn_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what);
 ScrDyn *scr_bytes_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what);
 /* A Node module class value (`http.IncomingMessage`, `http2.Http2ServerRequest`,
@@ -1730,7 +1758,10 @@ extern SCR_TL ScrDyn *(*scr_dyn_builtin_static_fn)(const ScrDyn *fn, const char 
 /* Installs the program's static-member lookup, a dyn function of the
  * constructor value and the key answering the member's value or null, and
  * for the key "" the name of a constructor the runtime does not intern
- * (borrowed); the first installation stands. */
+ * (borrowed); the first installation stands. The answer for the key "" must
+ * depend only on the function's closure identity root and stay the same
+ * until the statics state is reset at exit: scr_builtin_values.c keeps it
+ * per immortal root (scr_bv_owner_cache). */
 void scr_builtin_statics_install(ScrDyn *lookup);
 /* Installed with scr_dyn_builtin_static_fn: called with a function value
  * and its property table (borrowed) whenever the table is read for a
@@ -2937,6 +2968,7 @@ typedef struct ScrDynHandleMethod {
   bool rejects;
   const char *invalid_this; /* NULL = the class's (ScrDynHandleOps) */
   const char *same_as;      /* NULL = this entry's own function */
+  const char *owner;
 } ScrDynHandleMethod;
 
 /* A member name with the length it has, so a lookup compares by length and
@@ -3241,6 +3273,22 @@ ScrDyn *scr_dyn_handle_class_value(ScrDynHandleTag tag);
 /* The method `name` of the tag's class as the function value a member
  * read answers (+1), or NULL when the class has no such method. */
 ScrDyn *scr_dyn_handle_class_method(ScrDynHandleTag tag, const char *name);
+/* The method `name` of a handle class that this unit defines itself, as the
+ * function value a member read answers (+1): it runs the method on a
+ * receiver of the tag and otherwise throws Node's
+ * "Method <owner>.<name> called on incompatible receiver <value>". One
+ * function per (tag, method), so every instance answers the same value. */
+ScrDyn *scr_dyn_handle_class_brand_method(
+  ScrDynHandleTag tag, const char *owner, const char *name, size_t name_len, double length);
+/* Frees this thread's brand-method functions and the descriptor tables they
+ * run on. The thread-exit hook calls it; a test that checks the tables are
+ * released calls it directly. */
+void scr_dyn_handle_brand_methods_thread_exit(void);
+#ifdef SCR_RC_AUDIT
+/* The bytes this thread's brand-method descriptor tables hold (0 once the
+ * thread-exit hook has run). */
+long scr_dyn_handle_brand_methods_table_bytes(void);
+#endif
 /* The tag's prototype (+1), created on first use. */
 ScrDyn *scr_dyn_handle_class_prototype(ScrDynHandleTag tag);
 /* Handles of `tag` (another unit's native representation of the same
@@ -3523,6 +3571,18 @@ ScrArr *scr_value_strings(const ScrDyn *args, ScrStr *name);
  * to a number as that test does (a symbol throws), and a number keeps a
  * named refusal. Borrows both. */
 ScrStr *scr_value_fs_path(const ScrDyn *value, ScrStr *name, bool descriptor);
+/* readFileSync over an untyped file descriptor with no options: Node's range
+ * check, the stat and the read of the caller's Buffer (+1), or NULL with the
+ * exception pending. Borrows both. */
+ScrBytes *scr_value_fs_read_fd_bytes(const ScrDyn *value, ScrStr *name);
+/* writeFileSync and appendFileSync over an untyped file descriptor: Node
+ * checks the data, then writes it at the descriptor's current offset and
+ * leaves the descriptor open. Empty data writes nothing. Borrows all. */
+void scr_value_fs_write_fd(const ScrDyn *value, const ScrDyn *data, ScrStr *name);
+/* writeFileSync and appendFileSync over an untyped descriptor with an options
+ * argument the descriptor lowering does not model yet. Always throws. */
+void scr_value_fs_write_fd_options(const ScrDyn *value, const ScrDyn *data,
+                                   const ScrDyn *options, ScrStr *member);
 /* getValidatedPath as a value for the fs.promises functions: the path
  * string, or the error the conversion would throw. Borrows both. */
 ScrDyn *scr_value_fs_path_value(const ScrDyn *value, ScrStr *name);
@@ -3547,6 +3607,10 @@ ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate);
  * "N more characters" trailer, then the 128-unit cap) — the whole of
  * ERR_INVALID_ARG_VALUE's "Received" tail for a string. */
 ScrStr *scr_str_inspect_value(ScrStr *s);
+/* util.inspect(s) itself, past that 128-unit cap: the same layout without
+ * it, which is what a Node error message embeds when it prints
+ * inspect(value) (ERR_INVALID_SYNC_FORK_INPUT's stdio entry). */
+ScrStr *scr_str_inspect_string(ScrStr *s);
 /* util.inspect(s) over the program's util.inspect.defaultOptions, which
  * scr_str_inspect_value uses in place of the built-in layout. The inspect
  * unit stores it when the program first reads defaultOptions, the only way

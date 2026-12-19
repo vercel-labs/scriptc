@@ -40,24 +40,47 @@ _Noreturn void scr_trap_fmt(const char *fmt, ...) {
 }
 #endif /* !SCR_LIB */
 
-static SCR_TL ScrExcCell scr_main_exc; /* fiber zero (the main stack) */
+#if (defined(SCR_LIB) && defined(SCR_THREAD_INSTANCES)) || defined(SCR_WORKERS)
+/* Thread-instanced libraries and worker executables keep the thread's
+ * exception state in one thread-local block: the active-cell pointer, the
+ * main stack's cell, and (in worker executables that test the process-wide
+ * alert) the thread's alert share. A thread-local pointer cannot be
+ * initialized with the main cell's address (the address of a thread-local
+ * is not a constant expression), so NULL stands for the main cell and every
+ * read resolves it. Resolving it from two separate thread-locals took two
+ * thread-local address lookups per read, and the compiler computes both
+ * addresses for the select; on Darwin each lookup is a _tlv_get_addr call,
+ * paid by every scr_stack_enter, scr_stack_leave and scr_exc_pending. One
+ * block takes one lookup. Worker executables also switch the pointer as
+ * fibers enter and leave their own exception cells, and scr_init points it
+ * at the context's main cell before program code runs. No emitted code
+ * reads this block: these lanes poll through scr_exc_pending, the alert
+ * word or the ELF pending word. */
+typedef struct ScrExcThread {
+  ScrExcCell *active;
+  ScrExcCell main; /* fiber zero (the main stack) */
+#if defined(SCR_WORKERS) && !defined(SCR_LIB) && !defined(SCR_EXC_FLAG)
+  bool alerted; /* this thread's share of scr_exc_alert is held */
+#endif
+} ScrExcThread;
+static SCR_TL ScrExcThread scr_exc_thread;
+
+static inline ScrExcCell *scr_exc_cur(void) {
+  ScrExcThread *thread = &scr_exc_thread;
+  return thread->active ? thread->active : &thread->main;
+}
+#define SCR_EXC_CUR() (scr_exc_cur())
+#define SCR_EXC_SET_ACTIVE(cell) (scr_exc_thread.active = (cell) ? (cell) : &scr_exc_thread.main)
+#else
+static ScrExcCell scr_main_exc; /* fiber zero (the main stack) */
 /* The active cell is exported so executables can test its kind inline at
  * every exception poll and call scr_exc_pending only on the slow path; the
  * kind is the cell's first field. */
-#if (defined(SCR_LIB) && defined(SCR_THREAD_INSTANCES)) || defined(SCR_WORKERS)
-/* A thread-local pointer cannot be initialized with &scr_main_exc — the
- * address of a thread-local is not a constant expression — so NULL stands
- * for the main cell and every read resolves it. Worker executables also
- * switch this pointer as fibers enter and leave their own exception cells,
- * and scr_init points it at the context's main cell before program code
- * runs, so generated inline polls never read NULL. */
-SCR_TL ScrExcCell *scr_exc_active;
-#define SCR_EXC_CUR() (scr_exc_active ? scr_exc_active : &scr_main_exc)
-#else
 ScrExcCell *scr_exc_active = &scr_main_exc;
 /* What scr_exc_swap_cell(NULL) selects; the inline swap reads it. */
 ScrExcCell *const scr_exc_main_cell = &scr_main_exc;
 #define SCR_EXC_CUR() (scr_exc_active)
+#define SCR_EXC_SET_ACTIVE(cell) (scr_exc_active = (cell) ? (cell) : &scr_main_exc)
 #endif
 
 /* The running stack's overflow guard (scr_runtime.h). It lives beside the
@@ -129,7 +152,7 @@ void scr_exc_alert_thread_exit(void) {}
  * owner changes a thread's share, so a thread's own raise is visible to all
  * of its later checks. */
 _Alignas(64) _Atomic uint32_t scr_exc_alert = 0;
-static SCR_TL bool scr_exc_alerted;
+#define scr_exc_alerted (scr_exc_thread.alerted)
 
 void scr_exc_alert_add(int delta) {
   atomic_fetch_add_explicit(&scr_exc_alert, (uint32_t)delta, memory_order_release);
@@ -165,7 +188,7 @@ void scr_exc_cell_changed(void) {}
  * incoming fiber's cell; returns the previous cell. */
 ScrExcCell *(scr_exc_swap_cell)(ScrExcCell *cell) {
   ScrExcCell *prev = SCR_EXC_CUR();
-  scr_exc_active = cell ? cell : &scr_main_exc;
+  SCR_EXC_SET_ACTIVE(cell);
   scr_exc_cell_changed();
   return prev;
 }
@@ -174,24 +197,27 @@ ScrExcCell *(scr_exc_swap_cell)(ScrExcCell *cell) {
  * (a new-Promise executor throw rejecting the promise). */
 ScrExcCell *scr_exc_current_cell(void) { return SCR_EXC_CUR(); }
 
+/* Each entry resolves the active cell once and reuses it for the push. */
 void scr_stack_enter(ScrStackFrame *frame, const char *text) {
-  frame->previous = SCR_EXC_CUR()->stack;
+  ScrExcCell *cell = SCR_EXC_CUR();
+  frame->previous = cell->stack;
   frame->text = text;
   frame->fn = NULL;
   frame->script = NULL;
   frame->line = 0;
   frame->column = 0;
-  SCR_EXC_CUR()->stack = frame;
+  cell->stack = frame;
 }
 
 void scr_stack_enter_named(ScrStackFrame *frame, const char *name, const char *file) {
-  frame->previous = SCR_EXC_CUR()->stack;
+  ScrExcCell *cell = SCR_EXC_CUR();
+  frame->previous = cell->stack;
   frame->text = NULL;
   frame->fn = name;
   frame->script = file;
   frame->line = 0;
   frame->column = 0;
-  SCR_EXC_CUR()->stack = frame;
+  cell->stack = frame;
 }
 
 void scr_stack_leave(ScrStackFrame *frame) {
@@ -311,29 +337,93 @@ void scr_error_prepare_stack_trace_refuse(void) {
   scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
 }
 
+/* Decimal digits of an unsigned position, and the writer for them. */
+static size_t scr_stack_digits(unsigned value) {
+  size_t n = 1;
+  while (value >= 10) {
+    value /= 10;
+    n++;
+  }
+  return n;
+}
+static char *scr_stack_put_unsigned(char *dst, unsigned value, size_t digits) {
+  char *end = dst + digits;
+  char *p = end;
+  do {
+    *--p = (char)('0' + value % 10);
+    value /= 10;
+  } while (value != 0);
+  return end;
+}
+/* a + b for a stack's lengths, trapping once the sum would pass the longest
+ * string the runtime can hold. Every length is held under that bound, so
+ * the sums never wrap. */
+static size_t scr_stack_add(size_t a, size_t b) {
+  if (a > SCR_STR_MAX_CAP || b > SCR_STR_MAX_CAP - a) scr_trap("scriptc: out of memory\n");
+  return a + b;
+}
+static char *scr_stack_put(char *dst, const char *src, size_t len) {
+  memcpy(dst, src, len);
+  return dst + len;
+}
+
 /* One frame's line: its positioned call/throw site when it holds one, and
  * its constant line otherwise. A frame entered without a line holds either
  * that line or, in a build without debug sources, only its name and file,
  * and reports its position once one is stored over them. dst may be NULL
- * when only the length is wanted (cap 0). */
+ * when only the length is wanted; the line is written only when cap holds
+ * all of it. The line is assembled with memcpy rather than snprintf: a
+ * program that makes many Errors (React's development JSX runtime makes one
+ * per element) formats every frame of every stack here, and parsing the
+ * format string was most of that cost. */
 static size_t scr_stack_line(const ScrStackFrame *frame, char *dst, size_t cap) {
+  static const char at[] = "    at ";
+  const size_t at_len = sizeof at - 1;
   if (frame->line != 0) {
-    int n = frame->fn != NULL
-                ? snprintf(dst, cap, "    at %s (%s:%u:%u)", frame->fn, frame->script,
-                           (unsigned)frame->line, (unsigned)frame->column)
-                : snprintf(dst, cap, "    at %s:%u:%u", frame->script, (unsigned)frame->line,
-                           (unsigned)frame->column);
-    return n < 0 ? 0 : (size_t)n;
+    /* `    at fn (script:line:column)`, or `    at script:line:column` for a
+     * module's top-level code. A NULL script prints "(null)", as glibc's %s
+     * did. */
+    const char *script = frame->script != NULL ? frame->script : "(null)";
+    const size_t fn_len = frame->fn != NULL ? strlen(frame->fn) : 0;
+    const size_t script_len = strlen(script);
+    const size_t line_digits = scr_stack_digits(frame->line);
+    const size_t column_digits = scr_stack_digits(frame->column);
+    size_t size = scr_stack_add(at_len + 1 + line_digits + 1 + column_digits, script_len);
+    if (frame->fn != NULL) size = scr_stack_add(size, scr_stack_add(fn_len, 3));
+    if (dst == NULL || cap < size) return size;
+    char *p = scr_stack_put(dst, at, at_len);
+    if (frame->fn != NULL) {
+      p = scr_stack_put(p, frame->fn, fn_len);
+      p = scr_stack_put(p, " (", 2);
+    }
+    p = scr_stack_put(p, script, script_len);
+    *p++ = ':';
+    p = scr_stack_put_unsigned(p, frame->line, line_digits);
+    *p++ = ':';
+    p = scr_stack_put_unsigned(p, frame->column, column_digits);
+    if (frame->fn != NULL) *p = ')';
+    return size;
   }
   if (frame->text == NULL) {
     /* A frame without positions names itself (scr_stack_enter_named): its
-     * function name and source file build the line its `text` would hold. */
+     * function name and source file build the line its `text` would hold,
+     * `    at fn (file)` or `    at file`. */
     const char *file = frame->script != NULL ? frame->script : "";
-    int n = frame->fn != NULL ? snprintf(dst, cap, "    at %s (%s)", frame->fn, file)
-                              : snprintf(dst, cap, "    at %s", file);
-    return n < 0 ? 0 : (size_t)n;
+    const size_t fn_len = frame->fn != NULL ? strlen(frame->fn) : 0;
+    const size_t file_len = strlen(file);
+    size_t size = scr_stack_add(at_len, file_len);
+    if (frame->fn != NULL) size = scr_stack_add(size, scr_stack_add(fn_len, 3));
+    if (dst == NULL || cap < size) return size;
+    char *p = scr_stack_put(dst, at, at_len);
+    if (frame->fn != NULL) {
+      p = scr_stack_put(p, frame->fn, fn_len);
+      p = scr_stack_put(p, " (", 2);
+    }
+    p = scr_stack_put(p, file, file_len);
+    if (frame->fn != NULL) *p = ')';
+    return size;
   }
-  size_t size = strlen(frame->text);
+  size_t size = scr_stack_add(0, strlen(frame->text));
   if (dst != NULL && cap >= size) memcpy(dst, frame->text, size);
   return size;
 }
@@ -347,16 +437,14 @@ static ScrStr *scr_stack_capture_from(ScrStackFrame *first) {
   size_t length = 0;
   size_t count = 0;
   for (ScrStackFrame *frame = first; frame && (double)count++ < limit; frame = frame->previous)
-    length += 1 + scr_stack_line(frame, NULL, 0);
-  /* One spare byte lets a positioned line's snprintf write its terminator
-   * in the last frame's exact-size room. */
+    length = scr_stack_add(length, scr_stack_add(1, scr_stack_line(frame, NULL, 0)));
   char *text = malloc(length + 1);
   if (!text) scr_trap("scriptc: out of memory\n");
   size_t offset = 0;
   count = 0;
   for (ScrStackFrame *frame = first; frame && (double)count++ < limit; frame = frame->previous) {
     text[offset++] = '\n';
-    offset += scr_stack_line(frame, text + offset, length - offset + 1);
+    offset += scr_stack_line(frame, text + offset, length - offset);
   }
   text[length] = '\0';
   ScrStr *out = scr_str_new(text, length);

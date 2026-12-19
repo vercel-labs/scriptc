@@ -1243,6 +1243,8 @@ bool scr_dyn_property_is_enumerable(const ScrDyn *value, const ScrStr *key);
  * and scalar/function/handle sources copy nothing. */
 ScrDyn *scr_dyn_assign(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_copy_data_properties(ScrDyn *target, const ScrDyn *src);
+/* Copies the own enumerable entries of `source` onto `target`, string keys then symbol keys. */
+bool scr_dyn_copy_own_enumerable(ScrDyn *target, const ScrDyn *source);
 ScrDyn *scr_dyn_object_rest(const ScrDyn *source, const ScrDyn *excluded);
 ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src);
 /* scr_dyn_copy_property_descriptors, then a sloppy delete of each of the

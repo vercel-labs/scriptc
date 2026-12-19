@@ -7398,8 +7398,11 @@ ScrNetServer *scr_http2_create_secure_server(const char *cert, size_t cert_len,
   scr_net_server_set_proto_close(s, &scr_h2_srv_close_sessions);
   /* the TLS wrap owns the ctx reference (+1 moved in) and dispatches
    * established h2 connections back into scr_h2_on_connection */
-  scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, &scr_h2_on_connection, ctx,
-                          &scr_h2_srv_ctx_free_v, NULL, NULL);
+  if (!scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, &scr_h2_on_connection, ctx,
+                              &scr_h2_srv_ctx_free_v, NULL, NULL)) {
+    scr_net_server_release(s);
+    return NULL;
+  }
   return s;
 }
 
@@ -7422,8 +7425,11 @@ ScrNetServer *scr_http2_create_secure_server_allow_http1(
   scr_net_server_set_proto_settle(s, &scr_h2_srv_ctx_settle);
   scr_net_server_set_proto_close(s, &scr_h2_srv_close_sessions);
   if (handler != NULL) scr_h2_request_hook(ctx, handler, (void *)fn, false);
-  scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, &scr_h2_on_connection, ctx,
-                          &scr_h2_srv_ctx_free_v, sni_cb, sni_answer_fn);
+  if (!scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, &scr_h2_on_connection, ctx,
+                              &scr_h2_srv_ctx_free_v, sni_cb, sni_answer_fn)) {
+    scr_net_server_release(s);
+    return NULL;
+  }
   return s;
 }
 
@@ -7445,6 +7451,10 @@ ScrNetServer *scr_http2_create_secure_server_req(const char *cert, size_t cert_l
                                                    bool enable_connect_protocol) {
   ScrNetServer *s = scr_http2_create_secure_server(cert, cert_len, key, key_len,
                                                     enable_connect_protocol);
+  if (s == NULL) {
+    scr_closure_release(handler);
+    return NULL;
+  }
   if (handler != NULL) {
     ScrH2SrvCtx *ctx = scr_h2_server_ctx(s);
     if (ctx != NULL) {
@@ -7476,7 +7486,7 @@ ScrNetServer *scr_http2_create_secure_server_dyn(const ScrDyn *opts /*borrowed*/
     }
   }
   ScrBytes *cert, *key;
-  if (!scr_tls_srv_opts_walk(opts, "http2.createSecureServer", &cert, &key)) {
+  if (!scr_tls_srv_opts_walk(opts, "http2.createSecureServer", &cert, &key, NULL)) {
     scr_closure_release(handler);
     return NULL;
   }

@@ -97,7 +97,7 @@ import {
   noteDynamicIdentityComparison,
   notePinnedIdentityComparison,
 } from "../generic-functions.js";
-import { isPerfEntryType, perfEntryTag } from "../builtins/performance.js";
+import { isPerfEntryType, lowerPerfHandlerWrite, perfEntryTag } from "../builtins/performance.js";
 import { isX509Type, x509ToString } from "../builtins/x509.js";
 import { guardNullProto, nullProtoRecordShape } from "../null-prototype.js";
 import { boolLit, dynUndefinedExpr, numLit, strLit, varRef } from "../../../ir/build.js";
@@ -2150,6 +2150,8 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     if (op === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(expr.left)) {
       const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
       if (abortWrite) return abortWrite;
+      const perfWrite = lowerPerfHandlerWrite(lowerer, expr.left, expr.right);
+      if (perfWrite) return perfWrite;
       const eventWrite = lowerEventObjectPropertyWrite(lowerer, expr.left, expr.right);
       if (eventWrite) return eventWrite;
     }

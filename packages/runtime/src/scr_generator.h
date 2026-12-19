@@ -115,6 +115,20 @@ void scr_gen_bind(ScrGen *g);
 void scr_gen_close(ScrGen *g);
 void scr_gen_resume_throw(ScrGen *g);
 bool scr_gen_done(ScrGen *g);
+/* yield* hands the delegate's own IteratorResult object to the consumer that
+ * resumes the delegating generator (15.5.5: the object the delegate's step
+ * answered passes through unchanged). The body parks it just before the
+ * suspension it answers with; the caller's reference to the step stays with
+ * the caller, so parking retains in. A resume with nothing parked answers a
+ * fresh record, which is what a suspension at an ordinary yield needs. */
+void scr_gen_park_delegate_result(ScrDyn *v);
+/* The object parked for the resume that just returned (+1, NULL when the
+ * body suspended at an ordinary yield). Moves the slot out. */
+ScrDyn *scr_gen_take_delegate_result(ScrGen *g);
+/* A checked-value resume's answer: the parked object when the delegation
+ * answered, else `fallback` (the record as a dyn). Takes ownership of both
+ * and releases the one it does not answer. +1. */
+ScrDyn *scr_gen_delegate_result_or(ScrDyn *parked, ScrDyn *fallback);
 
 /* Async-generator resume methods. Reference arguments move into the
  * queued request; every function returns a +1 Promise<IteratorResult>. */

@@ -306,6 +306,7 @@ void scr_dyn_then_spawn(void *ctx, ScrPromise *src);
 typedef struct ScrPromiseReaction {
   void (*react)(void *ctx, ScrPromise *settled);
   void (*drop)(void *ctx);
+  bool traced;
 } ScrPromiseReaction;
 /* Subscribes a native reaction to `p` (the descriptor outlives it) and
  * marks `p` handled, as a `then` does. */
@@ -480,6 +481,7 @@ typedef struct ScrAsyncHookOps {
    * checkpoint, never inside the release or collector pass that ended it. */
   void (*destroy)(double id);
   void (*promise_resolve)(double id); /* a tracked promise settled */
+  ScrDyn *(*box_promise)(ScrPromise *p);
 } ScrAsyncHookOps;
 extern SCR_TL const ScrAsyncHookOps *scr_async_hook_ops; /* NULL: not tracking */
 double scr_async_execution_id(void);
@@ -491,7 +493,14 @@ double scr_async_execution_trigger(void);
 typedef struct {
   double id;
   double trigger;
+  ScrDyn *resource;
+  ScrPromise *promise;
 } ScrAsyncExecState;
+/* The resource of the execution that is running (borrowed; NULL when none):
+ * a tracked timer, immediate or tick answers its own object (scr_async.c),
+ * and a promise's reactions and await continuations answer that promise. */
+ScrDyn *scr_async_execution_resource(void);
+ScrPromise *scr_async_execution_promise(void);
 ScrAsyncExecState scr_async_exec_enter(double id, double trigger);
 void scr_async_exec_leave(ScrAsyncExecState prev);
 double scr_async_next_id(void);
@@ -596,11 +605,15 @@ void scr_process_on_warning(ScrDyn *fn);
 void scr_process_off_warning(ScrDyn *fn);
 void scr_process_emit_warning(ScrDyn *args);
 /* process.emit(event, ...args): dispatch to the listeners of the process
- * events registered as checked-dynamic callbacks — the exception families,
- * 'warning' and the rejection families — answering whether any listener
- * existed (Node's EventEmitter return). The compiler refuses the typed
- * listener families, and a name none of these matches answers false. */
+ * events this unit registers as checked-dynamic callbacks — the exception
+ * families and 'worker' — answering whether any listener existed (Node's
+ * EventEmitter return). A name none of them matches answers false. */
 bool scr_process_emit_named(ScrDyn *event, ScrDyn *args);
+/* process.on/once/off('worker', fn) and the emit scr_worker_events.c queues
+ * for each created Worker: the listener receives that Worker handle. */
+void scr_process_on_worker(ScrDyn *fn, bool once);
+void scr_process_off_worker(ScrDyn *fn);
+void scr_process_emit_worker(ScrDyn *worker);
 /* process.emit('error', ...): no 'error' listener can be registered, so
  * Node's EventEmitter contract throws — an Error payload throws itself, any
  * other payload throws ERR_UNHANDLED_ERROR. */
@@ -943,8 +956,9 @@ void scr_nticks_teardown(void);
 /* process.listeners/listenerCount/removeAllListeners over the IPC channel's
  * 'message'/'disconnect' registries (scr_child.c). The introspection entry
  * points live in the dyn-async unit, which a program may link without
- * child_process; the child unit installs these hooks at startup, and NULL
- * means the program has no channel, so there are no IPC listeners. */
+ * child_process; the child unit publishes these hooks when it creates the
+ * process channel, and NULL means the program has no channel, so there are no
+ * IPC listeners. */
 typedef struct {
   double (*listener_count)(ScrStr *name);
   ScrDyn *(*listeners)(ScrStr *name);

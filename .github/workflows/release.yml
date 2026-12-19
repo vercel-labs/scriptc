@@ -142,7 +142,7 @@ jobs:
           // (libnode-packs job, named libnode-<platform>).
           const expected = [
             'darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64',
-            'linux-x64-musl', 'linux-arm64-musl', 'windows-x64', 'wasm32-wasi',
+            'linux-x64-musl', 'linux-arm64-musl', 'windows-x64', 'windows-arm64', 'wasm32-wasi',
             'runtime-ios-arm64', 'runtime-ios-simulator-arm64', 'runtime-android-arm64',
           ].map((platform) => `native-${platform}`).concat([
             'libnode-linux-x64-gnu', 'libnode-linux-arm64-gnu',

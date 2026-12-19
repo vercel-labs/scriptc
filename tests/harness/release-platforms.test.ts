@@ -54,3 +54,25 @@ test("every platform carries the fields its jobs read", () => {
     }
   }
 });
+
+// A release retry reuses an earlier run's artifacts only when it lists every
+// payload the release publishes: a platform missing from that list lets the
+// retry skip its build and then fail publishing the package whose artifact
+// never existed.
+test("the reuse list names every platform's native artifact", () => {
+  const workflow = read(".github/workflows/release.yml");
+  const start = workflow.indexOf("const expected = [");
+  const end = workflow.indexOf("].map((platform) => `native-${platform}`)", start);
+  expect(
+    start,
+    "release.yml: the reuse list is written out as `const expected = [`",
+  ).toBeGreaterThan(-1);
+  expect(
+    end,
+    "release.yml: the reuse list maps to native-<platform> names",
+  ).toBeGreaterThan(start);
+  const listed = [...workflow.slice(start, end).matchAll(/'([^']+)'/g)].map((match) => match[1]);
+  for (const entry of platforms) {
+    expect(listed, `release.yml: native-${entry.platform}`).toContain(entry.platform);
+  }
+});

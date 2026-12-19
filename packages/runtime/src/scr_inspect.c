@@ -736,6 +736,10 @@ typedef struct {
   size_t len;
   size_t cap;
   bool all_num; /* every entry so far flagged numeric (grouping order) */
+  /* A child render failed (its sorted comparator threw) after this frame
+   * opened: the frame holds no usable entries and the failure must reach the
+   * render's caller instead of being laid out around a missing entry. */
+  bool failed;
   const void *seen; /* the value this frame pushed on the seen stack, or NULL */
   size_t indent; /* the indentation this frame added (2, or 3 as an object property under compact true) */
 } InspFrame;
@@ -830,6 +834,7 @@ void scr_insp_begin(double recurse) {
   f->len = 0;
   f->cap = 0;
   f->all_num = true;
+  f->failed = false;
   f->seen = NULL;
   g_cur_depth = recurse;
   f->indent = 2;
@@ -856,6 +861,13 @@ static void insp_frame_pop(void) {
  * padStart/padEnd order. */
 void scr_insp_entry(ScrStr *s, bool is_num) {
   InspFrame *f = insp_top();
+  /* A child render answers NULL with the exception pending. The entry is not
+   * stored: the frame is marked failed so its own end drops it and answers
+   * NULL, and the failure walks up the frame stack the same way. */
+  if (s == NULL) {
+    f->failed = true;
+    return;
+  }
   if (f->len == f->cap) {
     f->cap = f->cap ? f->cap * 2 : 8;
     f->items = realloc(f->items, f->cap * sizeof(ScrStr *));
@@ -1201,6 +1213,10 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
                              bool trailing_more, size_t sort_tail) {
   size_t frame_idx = g_nframes - 1;
   InspFrame *f = &g_frames[frame_idx];
+  if (f->failed) {
+    insp_frame_drop();
+    return NULL;
+  }
   g_indent -= f->indent;
   if (g_sorted && f->len > 1) {
     size_t from = 0;

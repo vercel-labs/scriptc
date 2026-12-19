@@ -257,6 +257,13 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p6 dv is=1 ta=0 len=6 off=2 b0=3");
       expect(text).toContain("p6 bufview is=1 ta=1 len=5 b0=4");
       expect(text).toContain("p6 buf_sab copy=10,40 sab=1,1 ab_sab=0 det=0/1 len=0");
+      // PR 7: classes, prototypes, promises, instance data, cleanup hooks, v9/v10 helpers.
+      expect(text).toContain("p7 class inst=1 not=0 nt=1/0 v=42 tag=77");
+      expect(text).toContain("p7 proto a=9 null_proto=1");
+      expect(text).toContain("p7 promise is=1 non=0");
+      expect(text).toContain("p7 env idata=1 mem_delta=1024 fn=0(0) ext=hey,ok");
+      expect(text).toContain("p7 resolved 42");
+      expect(text).toContain("p7 rejected a");
     }
   });
 

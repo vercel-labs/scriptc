@@ -221,3 +221,45 @@ export function initializeRuntimeStatics(
   }
   return { kind: "seqExpr", stmts: statements, result: receiver, type: receiver.type, loc };
 }
+
+/** Whether reflection can replace or add the static `name` on the class
+ * object `info` reads through: some class from `info` up to the collected
+ * declarer (inclusive) keeps a live table because reflection mutates it
+ * (`reflectiveStatics`, lower-classes definedThroughReflection). A call or
+ * read must then ask the class value's table, which resolves the name
+ * through the same chain Node does. */
+export function reflectiveStaticPath(info: ClassInfo, declarer: ClassInfo | null): boolean {
+  for (let current: ClassInfo | null = info; current; current = current.base) {
+    if (current.reflectiveStatics) return true;
+    if (current === declarer) break;
+  }
+  return false;
+}
+
+/** The classes whose statics live in a table that reflection mutates, by
+ * name. Built once per lowering pass: a read or call asks this instead of
+ * scanning every class, and the answer is empty in a program that reflects
+ * on no class's statics. */
+function reflectiveStaticClassNames(lowerer: Lowerer): ReadonlySet<string> {
+  if (lowerer.reflectiveStaticClassNames !== null) return lowerer.reflectiveStaticClassNames;
+  const names = new Set<string>();
+  for (const [name, info] of lowerer.classes) if (info.reflectiveStatics) names.add(name);
+  lowerer.reflectiveStaticClassNames = names;
+  return names;
+}
+
+/** Whether a read (or call) of a static on a class value the checker types
+ * `info` answers from a table rather than the field's storage: the class, a
+ * class between it and the field's declarer, or a subclass of `info` keeps a
+ * table because reflection mutates it. The slot holds any subclass, so the
+ * subclass's table, which Node's prototype chain reads first, decides. */
+export function classValueStaticReadsLiveTable(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  declarer: ClassInfo | null,
+): boolean {
+  if (reflectiveStaticPath(info, declarer)) return true;
+  for (const name of reflectiveStaticClassNames(lowerer))
+    if (name !== info.def.name && lowerer.isSubclassOf(name, info.def.name)) return true;
+  return false;
+}

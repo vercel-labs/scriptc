@@ -1138,9 +1138,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lower-classes.ts#definedThroughReflection",
-    1,
+    3,
     "closed-world",
-    "whether one class's members are defined by reflection in its own file",
+    "whether one class's members are defined by reflection in its own file: the text tests for defineProperty, deleteProperty and Object.assign only skip the walk of a file that names none of them, and each reflection call the walk finds is decided from the receiver's symbol",
   ),
   scan(
     "frontend/lowering/lower-event-emitter.ts#emitterEvents",

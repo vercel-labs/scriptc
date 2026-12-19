@@ -4353,6 +4353,9 @@ export class Lowerer {
    * needed). Only then are the inline option callbacks lowered a second
    * time as their readable shadows. */
   streamHookShadowsNeeded: boolean | null = null;
+  /** The names of the classes whose statics live in a table reflection
+   * mutates (class-runtime-statics.ts reflectiveStaticClassNames). */
+  reflectiveStaticClassNames: Set<string> | null = null;
   /** Whether some source reads process.exitCode (processReadsExitCode). */
   readsExitCode: boolean | null = null;
   /** Whether some source replaces a process output stream's write method
@@ -7577,6 +7580,10 @@ export class Lowerer {
     // What the class-identity helpers were last built as: rebuilt from the
     // class graph whenever an entry is missing.
     "classIdentityBuilt",
+    // The names of the classes whose statics a table reflection mutates
+    // (class-runtime-statics.ts reflectiveStaticClassNames): a memo of the
+    // class graph, recomputed when asked and never part of a unit's emission.
+    "reflectiveStaticClassNames",
     // A memo of each island module graph's top-level-await member
     // (node-islands/tla-graph.ts): a pure answer about files that ship
     // beside the program, recomputed when asked and never part of a unit's

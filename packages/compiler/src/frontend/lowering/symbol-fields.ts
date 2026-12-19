@@ -93,6 +93,7 @@ export function fenceSymbolFieldCopy(
   type: IrType,
   spread = false,
 ): void {
+  void node;
   if (type.kind === "union") {
     for (const arm of lowerer.unions.get(type.unionId)?.arms ?? [])
       fenceSymbolFieldCopy(lowerer, node, arm, spread);
@@ -103,13 +104,10 @@ export function fenceSymbolFieldCopy(
       if (shape?.tuple)
         for (const field of shape.fields) fenceSymbolFieldCopy(lowerer, node, field.type);
     }
-  } else if (type.kind === "object" && lowerer.classes.get(type.className)?.symbolFields?.size) {
-    lowerer.unsupported(
-      "SC1031",
-      node,
-      "copying class instances with symbol-keyed fields (the copied symbols have no record form)",
-    );
   }
+  // A class instance's checked-dynamic form materializes its symbol fields,
+  // so a copy into a checked-dynamic object carries them like Node's
+  // CopyDataProperties does.
 }
 
 /** The registry name util.inspect.custom denotes. */

@@ -12657,6 +12657,7 @@ static void hc_brand_methods_cleanup(void) {
   while (hc_brand_methods) {
     ScrBrandMethod *next = hc_brand_methods->next;
     scr_dyn_release(hc_brand_methods->value);
+    free((char *)hc_brand_methods->name); /* the copy the entry owns */
     free(hc_brand_methods);
     hc_brand_methods = next;
   }
@@ -12696,23 +12697,36 @@ ScrDyn *scr_dyn_handle_class_brand_method(ScrDynHandleTag tag, const char *owner
                                           size_t name_len, double length) {
   for (ScrBrandMethod *entry = hc_brand_methods; entry; entry = entry->next)
     if (strcmp(entry->name, name) == 0) return scr_dyn_retain(entry->value);
-  static ScrDynHandleMethod *tables[SCR_DYNH_CAPACITY];
-  if (!tables[tag]) {
-    tables[tag] = calloc(4, sizeof(ScrDynHandleMethod));
-    if (!tables[tag]) scr_trap("scriptc: out of memory\n");
+  /* The table grows with the methods a program reads: a fixed size overran
+   * on the next method a worker registered. It is per thread like the lookup
+   * list above, so two workers cannot race its growth. */
+  static SCR_TL ScrDynHandleMethod *tables[SCR_DYNH_CAPACITY];
+  static SCR_TL size_t table_caps[SCR_DYNH_CAPACITY];
+  static SCR_TL size_t table_lens[SCR_DYNH_CAPACITY];
+  if (table_lens[tag] == table_caps[tag]) {
+    size_t cap = table_caps[tag] != 0 ? table_caps[tag] * 2 : 4;
+    ScrDynHandleMethod *grown = realloc(tables[tag], cap * sizeof *grown);
+    if (!grown) scr_trap("scriptc: out of memory\n");
+    tables[tag] = grown;
+    table_caps[tag] = cap;
   }
-  size_t slot = 0;
-  while (tables[tag][slot].name) slot++;
-  tables[tag][slot].name = name;
+  size_t slot = table_lens[tag]++;
+  /* The caller's name is property-key text that does not outlive the lookup:
+   * the descriptor and the method value both keep their own copy. */
+  char *name_copy = (char *)malloc(name_len + 1);
+  if (!name_copy) scr_trap("scriptc: out of memory\n");
+  memcpy(name_copy, name, name_len);
+  name_copy[name_len] = '\0';
+  tables[tag][slot].name = name_copy;
   tables[tag][slot].owner = owner;
   ScrClosure *closure = scr_closure_new((void *)&tables[tag][slot], 1);
   closure->caps[0] = scr_box_new(SCR_BOX_F64);
   scr_box_set_f64(closure->caps[0], (double)tag);
-  ScrDyn *value = scr_dyn_new_func(closure, hc_brand_method_thunk, length, "(input)", name);
+  ScrDyn *value = scr_dyn_new_func(closure, hc_brand_method_thunk, length, "(input)", name_copy);
   ScrBrandMethod *entry = calloc(1, sizeof *entry);
   if (!entry) scr_trap("scriptc: out of memory\n");
   entry->tag = tag;
-  entry->name = name;
+  entry->name = name_copy;
   entry->value = scr_dyn_retain(value);
   entry->next = hc_brand_methods;
   hc_brand_methods = entry;

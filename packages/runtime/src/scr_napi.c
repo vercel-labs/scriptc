@@ -2640,7 +2640,15 @@ typedef struct ScrNapiDetachedAb {
   struct ScrNapiDetachedAb *next;
 } ScrNapiDetachedAb;
 
-static SCR_TL ScrNapiBytesFinalizer *scr_napi_bytes_finalizers;
+/* Bucketed by buffer address: a disposal finds its own finalizers without
+ * walking every external buffer the addon ever created, which made releasing
+ * many of them quadratic. */
+#define SCR_NAPI_BYTES_BUCKETS 256u
+static SCR_TL ScrNapiBytesFinalizer *scr_napi_bytes_buckets[SCR_NAPI_BYTES_BUCKETS];
+
+static size_t scr_napi_bytes_bucket(const ScrBytes *b) {
+  return ((uintptr_t)b >> 4) % SCR_NAPI_BYTES_BUCKETS;
+}
 /* External shared buffers outlive the wrapper they came from: structured
  * clones and workers keep the store, so its deleter belongs to the store's
  * reference count. The last release may run on any thread, so this list and
@@ -2658,8 +2666,9 @@ static pthread_mutex_t scr_napi_shared_lock = PTHREAD_MUTEX_INITIALIZER;
 static SCR_TL ScrNapiDetachedAb *scr_napi_detached_abs;
 
 static void scr_napi_unlink_bytes_finalizer(ScrNapiBytesFinalizer *f) {
+  ScrNapiBytesFinalizer **head = &scr_napi_bytes_buckets[scr_napi_bytes_bucket(f->bytes)];
   if (f->prev) f->prev->next = f->next;
-  else if (scr_napi_bytes_finalizers == f) scr_napi_bytes_finalizers = f->next;
+  else if (*head == f) *head = f->next;
   if (f->next) f->next->prev = f->prev;
   f->prev = f->next = NULL;
 }
@@ -2741,7 +2750,7 @@ static bool scr_napi_view_detached(const ScrBytes *view) {
 static void scr_napi_on_bytes_dispose(ScrBytes *b) {
   scr_napi_clear_detached_ab(b);
   ScrNapiBytesFinalizer *due = NULL;
-  for (ScrNapiBytesFinalizer *f = scr_napi_bytes_finalizers; f != NULL;) {
+  for (ScrNapiBytesFinalizer *f = scr_napi_bytes_buckets[scr_napi_bytes_bucket(b)]; f != NULL;) {
     ScrNapiBytesFinalizer *next = f->next;
     if (f->bytes == b) {
       scr_napi_unlink_bytes_finalizer(f);
@@ -2769,9 +2778,10 @@ static bool scr_napi_register_bytes_finalizer(ScrBytes *b, napi_env env, void *d
   f->finalize_cb = cb;
   f->noenv_cb = noenv_cb;
   f->finalize_hint = hint;
-  f->next = scr_napi_bytes_finalizers;
-  if (scr_napi_bytes_finalizers != NULL) scr_napi_bytes_finalizers->prev = f;
-  scr_napi_bytes_finalizers = f;
+  ScrNapiBytesFinalizer **head = &scr_napi_bytes_buckets[scr_napi_bytes_bucket(b)];
+  f->next = *head;
+  if (*head != NULL) (*head)->prev = f;
+  *head = f;
   scr_napi_bytes_dispose_hook = scr_napi_on_bytes_dispose;
   return true;
 }
@@ -3713,10 +3723,12 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
  * RC audit runs: an addon that left a scope open shows up in the audit, and
  * one that closed everything leaves nothing behind. */
 static void scr_napi_teardown(void) {
-  while (scr_napi_bytes_finalizers != NULL) {
-    ScrNapiBytesFinalizer *f = scr_napi_bytes_finalizers;
-    scr_napi_unlink_bytes_finalizer(f);
-    scr_napi_run_finalizer(f);
+  for (size_t bucket = 0; bucket < SCR_NAPI_BYTES_BUCKETS; bucket++) {
+    while (scr_napi_bytes_buckets[bucket] != NULL) {
+      ScrNapiBytesFinalizer *f = scr_napi_bytes_buckets[bucket];
+      scr_napi_unlink_bytes_finalizer(f);
+      scr_napi_run_finalizer(f);
+    }
   }
   while (scr_napi_detached_abs != NULL) {
     ScrNapiDetachedAb *dead = scr_napi_detached_abs;

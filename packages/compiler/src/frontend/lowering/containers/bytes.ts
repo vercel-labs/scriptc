@@ -51,6 +51,7 @@ import {
   lowerStaticallyUndefinedArgument,
 } from "../optional-arguments.js";
 import { lowerArraySpreadItems, lowerCheckedArrayFrom } from "./array-construction.js";
+import { lowerBuiltinOptionalDefault } from "../builtins/arguments.js";
 import { lowerOptionalNumber, lowerToNumberArgument } from "../lower-exprs.js";
 import { lowerBytesIteratorValue } from "../iterator-adapters.js";
 import { lowerArrayCallback } from "./callback-arguments.js";
@@ -1902,6 +1903,67 @@ export function bufEncoding(lowerer: Lowerer, what: string, encNode: ts.Expressi
     );
   }
   return v;
+}
+
+/** The encoding argument of a stream's setEncoding: a canonical literal
+ * name, or the run-time value normalized as Node's StringDecoder does
+ * (nullish and "" are utf8; an unknown name throws ERR_UNKNOWN_ENCODING).
+ * The runtime-valued form keeps the call's shape: the normalizer's result
+ * is the canonical name the runtime entry stores. */
+export function streamEncodingArg(
+  lowerer: Lowerer,
+  what: string,
+  encNode: ts.Expression,
+  loc: SrcLoc,
+): IrExpr {
+  const literal = literalBufEncoding(lowerer, encNode);
+  if (literal !== undefined) return { kind: "strLit", value: literal, type: STRING, loc };
+  const undefinedArg = lowerStaticallyUndefinedArgument(lowerer, encNode);
+  if (undefinedArg) {
+    return defaultAfterUndefined(undefinedArg, {
+      kind: "strLit",
+      value: "utf8",
+      type: STRING,
+      loc,
+    });
+  }
+  // A value the checker calls `any` (or gives no static type) is the
+  // checked-dynamic encoding: the runtime's StringDecoder normalization
+  // reads nullish and "" as utf8 and throws ERR_UNKNOWN_ENCODING for an
+  // unknown name, exactly Node's ladder.
+  const checkerIr = lowerer.mapTypeOf(lowerer.typeOf(encNode));
+  if (checkerIr === null || checkerIr.kind === "dyn") {
+    return {
+      kind: "libCall",
+      fn: "strdec.encoding",
+      args: [lowerer.lowerExprExpecting(encNode, DYN)],
+      type: STRING,
+      loc,
+    };
+  }
+  if (!stringOrUnitEncodingType(lowerer, encNode)) {
+    lowerer.noLowering(
+      `${what} with this encoding`,
+      encNode,
+      'a literal "utf8", "hex", "base64", "base64url", "latin1", "binary", "ascii", "utf16le", or "ucs2" spelling, or a string value, is the lowered encoding surface',
+    );
+  }
+  const raw = lowerBuiltinOptionalDefault(
+    lowerer,
+    encNode,
+    STRING,
+    { kind: "strLit", value: "utf8", type: STRING, loc },
+    // Node's StringDecoder reads a nullish encoding as the utf8 default
+    // rather than converting it (ToString(null) would be "null").
+    true,
+  );
+  return {
+    kind: "libCall",
+    fn: "buffer.normalizeEncodingEmptyUtf8",
+    args: [raw],
+    type: STRING,
+    loc,
+  };
 }
 
 /** A literal encoding argument's canonical name: a string literal node — a

@@ -802,6 +802,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http2.sessionSettingsDynCb",
   "http2.sessionOnSettingsDyn",
   "http2.sessionSetLocalWindowSize",
+  "http2.serverUpdateSettings",
   "http2.sessionPing",
   "http2.sessionPingPayload",
   "http2.getPackedSettings",

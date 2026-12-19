@@ -6781,6 +6781,14 @@ function stdlibGlobalMemberDestructure(
           (absentByDefault
             ? dynUndefinedExpr(locOf(el))
             : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
+    } else if (globalName === "Error" && propName === "stackTraceLimit") {
+      // `const { stackTraceLimit } = Error`: the limit is program state the
+      // runtime stores, not a method keyed on its receiver, so a detached
+      // binding reads the value the property spelling reads (fieldTarget's
+      // errorStackLimit container). The binding takes that value once, which
+      // is what a save, disable and restore in `finally` needs. Other
+      // members of the constructor keep their own lowerings and fences.
+      value = { kind: "libCall", fn: "error.stackLimitGet", args: [], type: F64, loc: locOf(el) };
     } else if (globalName === "crypto" && propName === "subtle") {
       // `const { subtle } = crypto`: the SubtleCrypto object. The binding
       // names it for the member lowerings (`subtle.digest(...)` is

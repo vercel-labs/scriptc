@@ -74,9 +74,6 @@ ScrStr *scr_blob_type_as_given(ScrStr *raw);
 ScrStr *scr_blob_handle_type(const ScrDyn *value);
 
 ScrDyn *scr_intl_segmenter_new(void);
-/* A word or sentence Intl.Segmenter whose segment() throws `refusal`
- * (borrowed), the compiler's SC2020 message. */
-ScrDyn *scr_intl_segmenter_refusing(ScrStr *refusal);
 ScrStr *scr_process_builtin_id(ScrDyn *id, ScrArr *known);
 ScrDyn *scr_process_builtin_module(ScrStr *id, ScrDyn *getter);
 ScrDyn *scr_process_builtin_object(ScrStr *id, ScrDyn *getter, ScrArr *keys);

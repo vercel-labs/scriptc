@@ -893,6 +893,27 @@ describe("runtime feature snapshots", () => {
     expect(keyed("dyn.keyDelete", "extra")).toBe(false);
   });
 
+  test("links the proxy unit for a construction, a constructor read, or a computed global read", () => {
+    // scr_dyn_proxy_ops.c installs the descriptor and set entry points the
+    // object model calls. Every `new Proxy(...)` lowers to dyn.proxyNew, a
+    // computed read of the global object could reach the constructor by a
+    // name the compiler cannot see, and a static read of it as a value builds
+    // one through the read.
+    for (const fn of ["dyn.proxyNew", "global.hostAbsent", "dyn.globalHas"] as const) {
+      const mod = module();
+      mod.functions[0]!.body.push(call(fn));
+      expect(moduleRuntimeFeatures(mod).proxy, fn).toBe(true);
+    }
+    const read = module();
+    read.functions[0]!.body.push(readConstructor("Proxy"));
+    expect(moduleRuntimeFeatures(read).proxy).toBe(true);
+    // A program that reads no global by name and constructs no proxy cannot
+    // hold one, so it links neither the unit nor the invariants behind it.
+    const plain = module();
+    plain.functions[0]!.body.push(readConstructor("RegExp"));
+    expect(moduleRuntimeFeatures(plain).proxy).toBe(false);
+  });
+
   test("arms the host-global check for a computed global read and `in`", () => {
     // A computed read of the global object, or `… in globalThis`, links the
     // derived name table's runtime check (scr_global_host_absent.c) and the

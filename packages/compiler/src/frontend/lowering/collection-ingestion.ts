@@ -23,7 +23,7 @@ import {
   builtinMemberMayBeWritten,
   builtinUnknownKeyPrototypeWrites,
 } from "./builtin-member-writes.js";
-import { handleMemberGranted } from "./handle-properties.js";
+import { handleMemberGranted, shadowedCollectionMember } from "./handle-properties.js";
 import { iteratorCanStep, iteratorValue } from "./iterator-consumption.js";
 import { newFnCtx, type Lowerer } from "./lowerer.js";
 
@@ -52,7 +52,11 @@ function entryType(lowerer: Lowerer, key: IrType, value: IrType): IrType {
 }
 
 /** Only builtin collection views can bypass iterator dispatch. Stored
- * cursors keep the protocol path, including overridden next/return methods. */
+ * cursors keep the protocol path, including overridden next/return methods.
+ * A member the program's JavaScript added to the collection (a grant) is not
+ * the builtin view: the read keeps the ordinary lowering, which dispatches
+ * the member through the handle's box, so the fold never runs the native
+ * iterator in its place. */
 export function collectionInput(
   lowerer: Lowerer,
   expression: ts.Expression,
@@ -69,7 +73,8 @@ export function collectionInput(
     const selection = access.name.text;
     if (
       (selection === "keys" || selection === "values" || selection === "entries") &&
-      lowerer.isStdlibMember(access)
+      lowerer.isStdlibMember(access) &&
+      !shadowedCollectionMember(lowerer, access)
     ) {
       const collection = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
       if (collection?.kind === "map" || collection?.kind === "set") {
@@ -717,11 +722,14 @@ function cursorConsumption(
  * needs the map boxed as a dynamic value (SC1101 when the map's value type has
  * no dynamic representation, an opaque native handle), while the native
  * iteration primitives walk it typed. Only the exact chain folds: a stored
- * iterator, `.next()` anywhere else, or `entries()` keeps its own refusal; a
- * member the program shadows on the map instance keeps the ordinary call, and
- * so does a member it replaces on Map.prototype — through the prototype
- * object, or under a computed key, where a chain that may run after the write
- * is refused. Null for any other read. */
+ * iterator, `.next()` anywhere else, or `entries()` keeps its own refusal.
+ * The fold applies only while the member is the builtin view: a Map the
+ * program's JavaScript gave an own `keys` or `values` member (a grant) is
+ * declined by collectionInput, and the chain lowers as the ordinary member
+ * read and call, which dispatch through the handle's box. A member the
+ * program replaces on Map.prototype keeps the ordinary call too — through the
+ * prototype object, or under a computed key, where a chain that may run after
+ * the write is refused. Null for any other read. */
 export function lowerCollectionIteratorFirstValue(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,

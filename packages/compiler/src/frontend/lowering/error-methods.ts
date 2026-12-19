@@ -561,7 +561,14 @@ export function refreshErrorMethodDispatch(
         then: [
           {
             kind: "return",
-            value: { kind: "dynKeyGet", value: prototype, key, type: DYN, loc },
+            // An accessor on the shared prototype runs with the error as `this`.
+            value: {
+              kind: "libCall",
+              fn: "dyn.bagGet",
+              args: [prototype, key, lowerer.coerceToExpected(receiver, DYN)],
+              type: DYN,
+              loc,
+            },
             loc,
           },
         ],

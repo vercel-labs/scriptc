@@ -557,6 +557,17 @@ void scr_process_set_uncaught_capture(ScrDyn *fn);
  * ERR_INVALID_ARG_TYPE for a non-function listener. */
 void scr_process_on_multiple_resolves(ScrDyn *fn, bool once);
 void scr_process_off_multiple_resolves(ScrDyn *fn);
+/* process.on/once/off('workerMessage', fn): the listeners
+ * worker_threads.postMessageToThread reaches in this thread, (value,
+ * source). `once` auto-removes after one delivery and off removes by
+ * closure identity. Throws Node's ERR_INVALID_ARG_TYPE on a non-function. */
+void scr_process_on_worker_message(ScrDyn *fn, bool once);
+void scr_process_off_worker_message(ScrDyn *fn);
+/* Runs this thread's 'workerMessage' listeners for a message from thread
+ * `source`: 1 when one was registered, 0 when none was, -1 when a listener
+ * threw (the exception is cleared, as Node's receive path answers the
+ * sender ERR_WORKER_MESSAGING_ERRORED and swallows it). */
+int scr_process_worker_message_deliver(ScrDyn *value, double source);
 /* The settle-time hook the registration above installs (NULL while no
  * listener is registered): `type` 0 = resolve / 1 = reject names the settle
  * that lost, `value` is what it passed, +1 and owned by the hook.

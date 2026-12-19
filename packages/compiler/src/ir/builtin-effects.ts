@@ -536,6 +536,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "process.onRejectionHandled",
   "process.onMultipleResolves",
   "process.offMultipleResolves",
+  "process.onWorkerMessage",
+  "process.offWorkerMessage",
   "async.awaitDyn",
   "als.run",
   "als.exitRun",

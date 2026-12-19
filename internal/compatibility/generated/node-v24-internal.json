@@ -35306,6 +35306,7 @@
           "tests/corpus/web-stream-readable-untyped.mjs",
           "tests/corpus/worker-cpu-usage.ts",
           "tests/corpus/worker-port-closed-and-net-transfer-guard.ts",
+          "tests/corpus/worker-post-message-to-thread/main.ts",
           "tests/corpus/zlib-codec-invalid-params.cjs",
           "tests/corpus/zstd-compress.cjs",
           "tests/diagnostics/compat-absent-node-apis.ts",
@@ -43163,8 +43164,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_ERRORED"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_ERRORED",
+        "tests": [
+          "tests/corpus/worker-post-message-to-thread/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -43186,8 +43190,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_FAILED"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_FAILED",
+        "tests": [
+          "tests/corpus/worker-post-message-to-thread/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -43209,8 +43216,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_SAME_THREAD"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_SAME_THREAD",
+        "tests": [
+          "tests/corpus/worker-post-message-to-thread/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -43232,8 +43242,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_TIMEOUT"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_TIMEOUT",
+        "tests": [
+          "tests/corpus/worker-post-message-to-thread/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -86715,6 +86728,7 @@
           "tests/corpus/stdio-write-errors.mjs",
           "tests/corpus/stdio-write-overrides.mjs",
           "tests/corpus/stdout-write-patch.ts",
+          "tests/corpus/worker-post-message-to-thread/main.ts",
           "tests/diagnostics/compat-absent-node-apis.ts",
           "tests/diagnostics/compat-absent-node-values.ts",
           "tests/fixtures/node-types/env-files.ts",
@@ -86919,10 +86933,10 @@
       "anchor": "event-workermessage",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:process.'workerMessage'",
         "tests": [
-          "tests/diagnostics/compat-absent-node-apis.ts"
+          "tests/corpus/worker-post-message-to-thread/main.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126562,6 +126576,7 @@
           "tests/corpus/worker-messageerror-events.ts",
           "tests/corpus/worker-messageerror-surface.ts",
           "tests/corpus/worker-performance.ts",
+          "tests/corpus/worker-post-message-to-thread/main.ts",
           "tests/corpus/worker-receive-closed-parent-port.mjs",
           "tests/corpus/worker-resource-limits-echo.ts",
           "tests/corpus/worker-share-env.ts"
@@ -128050,8 +128065,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:worker_threads"
+        "status": "partial",
+        "evidence": "compiler-feature:worker_threads.worker_threads.postMessageToThread",
+        "tests": [
+          "tests/corpus/worker-post-message-to-thread/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },

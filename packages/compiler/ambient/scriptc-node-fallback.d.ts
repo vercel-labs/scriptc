@@ -664,6 +664,11 @@ declare var process: {
   once(event: "worker", listener: (worker: any) => void): void;
   off(event: "worker", listener: (worker: any) => void): void;
   removeListener(event: "worker", listener: (worker: any) => void): void;
+  /* 'workerMessage' — worker_threads.postMessageToThread delivers (value,
+   * source) here in the receiving thread; source is the sending thread's
+   * id. A listener that throws is reported to the sender as
+   * ERR_WORKER_MESSAGING_ERRORED and does not disturb this thread. */
+  on(event: "workerMessage", listener: (value: any, source: number) => void): void;
   /* 'uncaughtException' and 'uncaughtExceptionMonitor' — Node's process
    * error channel: the monitor listener observes a thrown error before the
    * default report, the handler listener replaces it, and origin names the
@@ -688,6 +693,7 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  once(event: "workerMessage", listener: (value: any, source: number) => void): void;
   once(
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
@@ -709,6 +715,7 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  off(event: "workerMessage", listener: (value: any, source: number) => void): void;
   off(
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
@@ -734,6 +741,7 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  removeListener(event: "workerMessage", listener: (value: any, source: number) => void): void;
   removeListener(
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,

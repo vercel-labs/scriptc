@@ -13348,7 +13348,7 @@ export function lowerDerivedCtorBody(
             : base.builtinError
               ? lowerer.errorConstructorArgs(superCall.arguments.nodes, loc, superCall)
               : base.builtinEmitter
-                ? emitterSuperOptions(lowerer, superCall, statements)
+                ? emitterSuperOptions(lowerer, superCall)
                 : lowerer.completeArgs(
                     surplus
                       ? superCall.arguments.nodes.slice(0, base.ctorParams.length)
@@ -13465,18 +13465,22 @@ export function emitterOptionsValue(lowerer: Lowerer, node: ts.Expression, loc: 
 }
 
 /** `super(...)` into the runtime EventEmitter: the options bag. */
-function emitterSuperOptions(
-  lowerer: Lowerer,
-  superCall: ts.CallExpression,
-  statements: IrStmt[],
-): IrExpr[] {
+function emitterSuperOptions(lowerer: Lowerer, superCall: ts.CallExpression): IrExpr[] {
   const nodes = superCall.arguments.nodes;
   if (nodes.some(ts.isSpreadElement))
     lowerer.noLowering("spreading super arguments into the EventEmitter constructor", superCall);
-  const options = nodes[0] ? [lowerer.lowerExprExpecting(nodes[0], DYN)] : [];
-  for (const extra of nodes.slice(1))
-    statements.push({ kind: "exprStmt", expr: lowerer.lowerExpr(extra), loc: locOf(extra) });
-  return options;
+  if (nodes.length > 1)
+    lowerer.noLowering("extra arguments to the EventEmitter constructor", superCall);
+  for (let owner: ts.Node | undefined = superCall.parent; owner; owner = owner.parent) {
+    if (!ts.isClassDeclaration(owner) && !ts.isClassExpression(owner)) continue;
+    if (owner.members.nodes.some((m) => ts.isMethodDeclaration(m) && m.name.text === "emit"))
+      lowerer.noLowering(
+        "EventEmitter constructor options in a class that overrides emit",
+        superCall,
+      );
+    break;
+  }
+  return nodes[0] ? [lowerer.lowerExprExpecting(nodes[0], DYN)] : [];
 }
 
 /** `super(args)` → direct call of the base constructor with the SAME

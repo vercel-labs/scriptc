@@ -1188,6 +1188,13 @@ void scr_events_once_fire(ScrClosure *cb, ScrArr *args) {
 ScrEmitter *scr_emitter_on_dyn_this(ScrEmitter *em, ScrStr *name, const ScrDyn *cb,
                                     ScrClosure *adapter /*moves*/, ScrEeInvoke inv, bool once,
                                     bool prepend, const ScrDynTypedRefRecipe *recv) {
+  if (scr_emitter_capture_armed(em)) {
+    static const char message[] =
+        "captureRejections with a listener through an untyped value has no lowering";
+    scr_closure_release(adapter);
+    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+    return scr_emitter_retain(em);
+  }
   return scr_ee_add(em, name, adapter, scr_closure_retain(cb->v.fn.clo), inv, cb, cb, NULL, once,
                     prepend, recv, NULL);
 }
@@ -2180,14 +2187,19 @@ static ScrDyn *scr_ee_rejection_symbol_value(void) {
   return scr_ee_rejection_symbol;
 }
 
+static void *scr_ee_als_retain(void *ctx) { return scr_als_ctx_retain((ScrAlsCtx *)ctx); }
+static void scr_ee_als_release(void *ctx) { scr_als_ctx_release((ScrAlsCtx *)ctx); }
+
 static ScrClosure *scr_ee_capture_new(ScrEmitter *em, ScrDyn *argv, ScrDyn *reason, void *fn) {
-  ScrClosure *c = scr_closure_new(fn, 3);
+  ScrClosure *c = scr_closure_new(fn, 4);
   c->caps[0] = scr_box_new_obj(&scr_emitter_retain_v, &scr_emitter_release_v, &scr_emitter_trace);
   scr_box_set_ref(c->caps[0], scr_emitter_retain(em));
   c->caps[1] = scr_box_new_obj(&scr_dyn_retain_v, &scr_dyn_release_v, &scr_dyn_trace_v);
   scr_box_set_ref(c->caps[1], argv);
   c->caps[2] = scr_box_new_obj(&scr_dyn_retain_v, &scr_dyn_release_v, &scr_dyn_trace_v);
   scr_box_set_ref(c->caps[2], reason ? reason : scr_dyn_retain(scr_dyn_undefined()));
+  c->caps[3] = scr_box_new_obj(&scr_ee_als_retain, &scr_ee_als_release, NULL);
+  scr_box_set_ref(c->caps[3], scr_als_capture());
   return c;
 }
 
@@ -2243,7 +2255,9 @@ static void scr_ee_capture_job(ScrClosure *cb) {
   ScrEmitter *em = scr_box_get_ref(cb->caps[0]);
   ScrDyn *argv = scr_box_get_ref(cb->caps[1]);
   ScrDyn *reason = scr_box_get_ref(cb->caps[2]);
+  ScrAlsCtx *als = scr_als_dispatch_enter(scr_box_get_ref(cb->caps[3]));
   if (em && argv && reason) scr_ee_capture_dispatch(em, reason, argv);
+  scr_als_dispatch_leave(als);
   scr_emitter_release(em);
   scr_dyn_release(argv);
   scr_dyn_release(reason);
@@ -2254,7 +2268,10 @@ static ScrDyn *scr_ee_capture_reject(ScrClosure *cb, ScrDyn *const *args, size_t
   ScrDyn *argv = scr_box_get_ref(cb->caps[1]);
   if (em && argv) {
     ScrDyn *reason = argc ? scr_dyn_retain(args[0]) : scr_dyn_retain(scr_dyn_undefined());
-    scr_next_tick(scr_ee_capture_new(em, argv, reason, (void *)&scr_ee_capture_job));
+    ScrClosure *next = scr_ee_capture_new(em, argv, reason, (void *)&scr_ee_capture_job);
+    scr_box_release(next->caps[3]);
+    next->caps[3] = scr_box_retain(cb->caps[3]);
+    scr_next_tick(next);
   } else {
     scr_dyn_release(argv);
   }
@@ -2310,7 +2327,10 @@ static void scr_ee_capture_react(void *ctx, ScrPromise *settled) {
   ScrEmitter *em = scr_box_get_ref(held->caps[0]);
   ScrDyn *argv = scr_box_get_ref(held->caps[1]);
   if (em && argv) {
-    scr_next_tick(scr_ee_capture_new(em, argv, reason, (void *)&scr_ee_capture_job));
+    ScrClosure *next = scr_ee_capture_new(em, argv, reason, (void *)&scr_ee_capture_job);
+    scr_box_release(next->caps[3]);
+    next->caps[3] = scr_box_retain(held->caps[3]);
+    scr_next_tick(next);
   } else {
     scr_dyn_release(argv);
     scr_dyn_release(reason);

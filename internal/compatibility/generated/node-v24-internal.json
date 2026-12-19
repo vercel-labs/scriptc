@@ -35303,6 +35303,7 @@
           "tests/corpus/stream-to-async-streamable-unreflected.mjs",
           "tests/corpus/stream-to-async-streamable-unreflected.ts",
           "tests/corpus/tls-check-server-identity.ts",
+          "tests/corpus/wasm-streaming-response.ts",
           "tests/corpus/web-stream-readable-untyped.mjs",
           "tests/corpus/worker-cpu-usage.ts",
           "tests/corpus/worker-port-closed-and-net-transfer-guard.ts",
@@ -43083,8 +43084,11 @@
       "anchor": "err_webassembly_response",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WEBASSEMBLY_RESPONSE"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_WEBASSEMBLY_RESPONSE",
+        "tests": [
+          "tests/corpus/wasm-streaming-response.ts"
+        ]
       },
       "anchorSource": "exact"
     },

@@ -3144,6 +3144,10 @@ const RUNTIME_FEATURE_RULES = {
   }),
   /** The WebAssembly API (scr_wasm.c). */
   wasm: rule({ prefixes: ["wasm."] }),
+  /** WebAssembly.compileStreaming and instantiateStreaming
+   * (scr_wasm_streaming.c), which also link the fetch unit whose Response
+   * they read: the matrix and the link plan gate the unit on both facts. */
+  wasmStreaming: rule({ fns: ["wasm.compileStreaming", "wasm.instantiateStreaming"] }),
   /** WebAssembly's stack switching (scr_wasm.c's SCR_WASM_JSPI build):
    * WebAssembly.Suspending and WebAssembly.promising, plus the SuspendError
    * class (the lowering carries its index in `wasm.errorNew` and
@@ -3471,6 +3475,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     bigintBytes: false,
     sparseArrays: false,
     wasm: false,
+    wasmStreaming: false,
     wasmJspi: false,
     webcrypto: false,
     zlib: false,

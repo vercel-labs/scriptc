@@ -44,6 +44,10 @@ export interface NativeLinkFeatures {
   /** The WebAssembly API (scr_wasm.c). Absent when unused, so programs
    * without it keep their link identity. */
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming
+   * (scr_wasm_streaming.c): they read a Response, so the unit links with the
+   * fetch unit. Absent for every other program. */
+  wasmStreaming?: boolean;
   /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI): a program that
    * uses WebAssembly.Suspending, promising or SuspendError. Absent for every
    * other Wasm program, so their objects stay identical. */
@@ -564,6 +568,7 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // fetch's HTTP/1 client and its body streams ride the same IncomingMessage
   // bridge as http's, so fetch links http (and, through it, stream).
   { feature: "fetch", requires: ["emitter", "symbol", "http"] },
+  { feature: "wasmStreaming", requires: ["fetch"] },
   // scr_urlpattern.c compiles each component pattern through the regex
   // engine (scr_regex.c) at construction, as the standard requires.
   //

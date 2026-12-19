@@ -396,6 +396,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.compile",
   "wasm.validate",
   "wasm.instantiate",
+  "wasm.compileStreaming",
+  "wasm.instantiateStreaming",
   "wasm.moduleNew",
   "wasm.instanceNew",
   "wasm.errorNew",

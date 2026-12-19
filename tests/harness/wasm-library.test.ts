@@ -451,3 +451,48 @@ describe.skipIf(!hasZig || !hasWasmPack).each(["node", "native"] as const)(
     );
   },
 );
+
+// The WASI host-loop teardown: callback-style operations queued on the loop
+// thread belong to the session that queued them. Shutting that session down
+// releases them, and the next session's pump must run neither their syscalls
+// nor their callbacks.
+const dropFixture = join(import.meta.dirname, "../library-mode/host-loop-wasi-drop");
+
+describe.skipIf(!hasZig || !hasWasmPack)("Wasm host-loop teardown", () => {
+  let module: WebAssembly.Module;
+  let oldTarget: string | undefined;
+  let directory = "";
+
+  beforeAll(async () => {
+    oldTarget = process.env["SCRIPTC_TARGET"];
+    process.env["SCRIPTC_TARGET"] = "wasm32-wasi";
+    directory = await mkdtemp("/tmp/scriptc-wasm-drop-test-");
+    const result = await compileNodeLibrary({
+      profilePath: join(dropFixture, "profile.json"),
+      outDir: directory,
+    });
+    if (!result.ok) throw new Error(JSON.stringify(result.diagnostics));
+    module = new WebAssembly.Module(await readFile(result.archivePath));
+  });
+
+  afterAll(async () => {
+    if (oldTarget === undefined) delete process.env["SCRIPTC_TARGET"];
+    else process.env["SCRIPTC_TARGET"] = oldTarget;
+    if (directory) await rm(directory, { recursive: true, force: true });
+  });
+
+  test("a queued rename callback and fs/promises job do not run in the next session", () => {
+    const wasi = new WASI({ version: "preview1" });
+    const instance = new WebAssembly.Instance(module, wasi.getImportObject());
+    const api = instance.exports as Record<string, (...args: number[]) => number>;
+    wasi.initialize(instance);
+    expect(api["d_loop_init"]!()).toBeGreaterThanOrEqual(0);
+    api["d_queue"]!();
+    expect(api["d_loop_shutdown"]!()).toBe(0);
+    // The next session starts on the same instance: whatever the first one
+    // queued must be gone, so a drained pump leaves both callbacks unrun.
+    expect(api["d_loop_init"]!()).toBeGreaterThanOrEqual(0);
+    api["d_loop_step"]!(-1);
+    expect(api["d_ran"]!()).toBe(0);
+  });
+});

@@ -11064,10 +11064,19 @@ void scr_loop_host_runtime_shutdown(void) {
 #else
   scr_fs_renames_shutdown();
 #endif
+#else
+  /* WASI runs callback-style operations on the loop thread and queues them
+   * in the same work queue the pool drains on other targets. Nothing joins a
+   * pool there, so the queue is still full: release it here, before the
+   * loop's completions and the fibers are reset. The operations drop without
+   * running their syscalls or callbacks, and the paths, closures and generic
+   * payloads they hold are released with them. A queue left over runs in the
+   * next session against state it never queued. */
+#ifndef SCR_ISOLATED_TLS
+  scr_fs_rename_drop_queues();
 #endif
-  /* WASI runs callback-style operations on the loop thread, so it keeps no
-   * work queue to drop: scr_loop_context_shutdown drops the completions the
-   * session queued. */
+#endif
+  /* scr_loop_context_shutdown drops the completions the session queued. */
   scr_loop_context_shutdown();
   /* Reopen a fresh instance on the same thread: the termination sentinel a
    * shutdown installs would otherwise make the next session's first await

@@ -35246,6 +35246,7 @@
           "tests/corpus/crypto-kdf-arguments.cjs",
           "tests/corpus/crypto-sign-callback-types.ts",
           "tests/corpus/dgram-bind-fd.ts",
+          "tests/corpus/error-codes-dns-set-servers-urlpattern.mjs",
           "tests/corpus/error-stack-frames.ts",
           "tests/corpus/error-stack-limit.ts",
           "tests/corpus/fs-dir-dispose.ts",
@@ -35300,7 +35301,6 @@
           "tests/corpus/zlib-codec-invalid-params.cjs",
           "tests/corpus/zstd-compress.cjs",
           "tests/diagnostics/compat-absent-node-apis.ts",
-          "tests/diagnostics/compat-absent-web-globals.ts",
           "tests/fixtures/node-test/cases/ctx-plan-options.ts",
           "tests/fixtures/node-types/terminal-error-fields.ts",
           "tests/harness/project-config.test.ts",
@@ -37490,8 +37490,11 @@
       "anchor": "err_dns_set_servers_failed",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_DNS_SET_SERVERS_FAILED"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_DNS_SET_SERVERS_FAILED",
+        "tests": [
+          "tests/corpus/error-codes-dns-set-servers-urlpattern.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -40062,10 +40065,10 @@
       "anchor": "err_invalid_url_pattern",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:errors.ERR_INVALID_URL_PATTERN",
         "tests": [
-          "tests/diagnostics/compat-absent-web-globals.ts"
+          "tests/corpus/error-codes-dns-set-servers-urlpattern.mjs"
         ]
       },
       "anchorSource": "exact"

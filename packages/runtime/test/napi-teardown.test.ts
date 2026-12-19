@@ -196,6 +196,7 @@ test.skipIf(process.platform === "win32")(
       "p12 loop done",
       "p12 released from cleanup hook",
       "p12 finalize",
+      "p12 instance data finalized",
     ]);
   },
   120_000,

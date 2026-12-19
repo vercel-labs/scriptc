@@ -2965,6 +2965,10 @@ static void scr_napi_tsfn_destroy_js(ScrNapiLoopState *st, ScrNapiTsfn *t) {
 static bool scr_napi_loop_dispatch(void) {
   ScrNapiLoopState *st = scr_napi_loop;
   if (st == NULL) return false;
+  /* Clear the wake byte before scanning, never after: a producer that posts
+   * after this drain writes a new byte, and the poll that follows reports it,
+   * so an item queued between a scan and a drain cannot be left behind. */
+  scr_napi_loop_drain_wake(st);
   /* 1. Deliver one completed async work item. */
   scr_napi_loop_lock(st);
   ScrNapiAsyncWork *work = st->ready_work_head;
@@ -3079,17 +3083,6 @@ static bool scr_napi_loop_dispatch(void) {
     scr_napi_loop_lock(st);
     t = next;
   }
-  scr_napi_loop_unlock(st);
-  scr_napi_loop_drain_wake(st);
-  /* A producer that queued after the scan above but before this drain wrote
-   * its wake into a pipe that is now empty, and nothing would make the loop
-   * look at its item until an unrelated event. If something is still waiting
-   * to be delivered, put the wake back. Only the delivery queues count: a
-   * running job or a reffed function re-arms the wake itself when it has
-   * something, so counting them here would spin the loop. */
-  scr_napi_loop_lock(st);
-  bool queued = st->ready_work_head != NULL || st->pending_tsfn_items > 0;
-  if (queued) scr_napi_loop_wake(st);
   scr_napi_loop_unlock(st);
   return false;
 }
@@ -4594,10 +4587,9 @@ static void scr_napi_teardown(void) {
   /* The environments stay allocated until the threadsafe functions below are
    * freed, because their finalize callbacks run with their env. Only the
    * records survive: every scope, hook and payload is released in this loop. */
-  ScrNapiEnv *dead = NULL;
-  ScrNapiEnv *env = scr_napi_envs;
-  while (env != NULL) {
-    ScrNapiEnv *next = env->next;
+  /* Hooks first: an addon releases its threadsafe functions from its cleanup
+   * hooks, so every hook runs while those functions are still allocated. */
+  for (ScrNapiEnv *env = scr_napi_envs; env != NULL; env = env->next) {
     while (env->callback_scope_top != NULL) {
       ScrNapiCallbackScope *cs = env->callback_scope_top;
       env->callback_scope_top = cs->prev;
@@ -4656,6 +4648,17 @@ static void scr_napi_teardown(void) {
     SCR_NAPI_ASYNC_HOOK_LOCK();
     while (env->async_hooks_pending > 0) SCR_NAPI_ASYNC_HOOK_WAIT();
     SCR_NAPI_ASYNC_HOOK_UNLOCK();
+  }
+  /* Then the functions that are still here. A function's finalize callback
+   * runs the addon's state for that function, which the instance data's
+   * finalizer frees below, so this comes before it and after every hook. */
+  if (stopped_loop != NULL) {
+    scr_napi_loop_free_tsfns(stopped_loop);
+    scr_napi_loop_unref(stopped_loop);
+  }
+  ScrNapiEnv *dead = NULL;
+  for (ScrNapiEnv *env = scr_napi_envs; env != NULL;) {
+    ScrNapiEnv *next = env->next;
     if (env->instance_data_finalize != NULL) {
       napi_finalize cb = env->instance_data_finalize;
       void *data = env->instance_data;
@@ -4676,12 +4679,6 @@ static void scr_napi_teardown(void) {
     env = next;
   }
   scr_napi_envs = NULL;
-  /* Every cleanup hook has run: now the functions that are still here are
-   * freed, with the env records their finalize callbacks name. */
-  if (stopped_loop != NULL) {
-    scr_napi_loop_free_tsfns(stopped_loop);
-    scr_napi_loop_unref(stopped_loop);
-  }
   while (dead != NULL) {
     ScrNapiEnv *next = dead->next;
     free(dead);

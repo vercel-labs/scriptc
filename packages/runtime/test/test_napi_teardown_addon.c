@@ -82,6 +82,10 @@ extern napi_status napi_call_threadsafe_function(napi_threadsafe_function func, 
                                                  napi_threadsafe_function_call_mode mode);
 extern napi_status napi_delete_async_work(napi_env env, napi_async_work work);
 extern napi_status napi_add_env_cleanup_hook(napi_env env, void (*fun)(void *arg), void *arg);
+extern napi_status napi_set_instance_data(napi_env env, void *data,
+                                          void (*finalize_cb)(napi_env env, void *data,
+                                                              void *hint),
+                                          void *finalize_hint);
 
 /* A threadsafe-function producer that the shutdown meets blocked on a full
  * queue: it can only return once the function closes. */
@@ -383,11 +387,26 @@ static void hook_release_cleanup(void *arg) {
   napi_release_threadsafe_function(tsfn, 0);
 }
 
+/* The addon's state, freed by its instance data finalizer: the threadsafe
+ * function's finalize callback runs before it, so that state is still there. */
+static void hook_instance_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  printf("p12 instance data finalized\n");
+  fflush(stdout);
+}
+
 static void hook_release_case(napi_env env, napi_value name) {
   napi_threadsafe_function tsfn = NULL;
   if (napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, NULL, hook_release_finalize,
                                       NULL, tsfn_call_js, &tsfn) != napi_ok) {
     printf("p12 create failed\n");
+    fflush(stdout);
+    return;
+  }
+  if (napi_set_instance_data(env, NULL, hook_instance_finalize, NULL) != napi_ok) {
+    printf("p12 instance data failed\n");
     fflush(stdout);
     return;
   }

@@ -35289,6 +35289,10 @@
           "tests/corpus/sqlite-errors.ts",
           "tests/corpus/sqlite-value-types.ts",
           "tests/corpus/stream-end-already-finished.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-unreflected.mjs",
+          "tests/corpus/stream-to-async-streamable-unreflected.ts",
           "tests/corpus/tls-check-server-identity.ts",
           "tests/corpus/web-stream-readable-untyped.mjs",
           "tests/corpus/worker-cpu-usage.ts",
@@ -41787,8 +41791,14 @@
       "anchor": "err_stream_iter_missing_flag",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_STREAM_ITER_MISSING_FLAG"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_STREAM_ITER_MISSING_FLAG",
+        "tests": [
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-unreflected.mjs",
+          "tests/corpus/stream-to-async-streamable-unreflected.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -77749,6 +77759,7 @@
           "tests/corpus/net-create-server-options.ts",
           "tests/corpus/net-is-ip-inputs.ts",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-paused-socket-exit.cjs",
@@ -78504,6 +78515,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78559,6 +78571,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78584,6 +78597,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78609,6 +78623,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -82130,6 +82145,8 @@
           "tests/corpus/perf-entry-globals.cjs",
           "tests/corpus/perf-entry-object-tag.ts",
           "tests/corpus/perf-event-loop-utilization.ts",
+          "tests/corpus/perf-histogram-dispose.mjs",
+          "tests/corpus/perf-histogram-dispose.ts",
           "tests/corpus/perf-histogram-ewma.ts",
           "tests/corpus/perf-histogram-inference.ts",
           "tests/corpus/perf-hooks-event-loop-histogram.ts",
@@ -85290,8 +85307,12 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:perf_hooks"
+        "status": "supported",
+        "evidence": "compiler-feature:perf_hooks.histogram",
+        "tests": [
+          "tests/corpus/perf-histogram-dispose.ts",
+          "tests/corpus/perf-histogram-dispose.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -94901,6 +94922,8 @@
           "tests/corpus/stream-reader-iterator.mjs",
           "tests/corpus/stream-set-default-hwm.ts",
           "tests/corpus/stream-set-encoding-hwm.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
           "tests/corpus/stream-web-predicates-js.cjs",
           "tests/corpus/stream-web-predicates.ts",
           "tests/corpus/stream-wrap.ts",
@@ -97352,8 +97375,12 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:stream"
+        "status": "partial",
+        "evidence": "compiler-feature:stream.readable",
+        "tests": [
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -107840,10 +107867,13 @@
         "tests": [
           "tests/corpus/1448-stream-columns.ts",
           "tests/corpus/2992-stream-rows.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts",
           "tests/corpus/terminal-stream-properties.ts",
           "tests/corpus/tty-write-stream-color-methods.ts",
           "tests/corpus/tty-write-stream-cursor-methods.ts",
           "tests/fixtures/node-types/terminal-error-fields.ts",
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
           "tests/harness/terminal-geometry.test.ts",
           "tests/harness/tty-color-methods.test.ts",
           "tests/harness/tty-cursor-methods.test.ts"
@@ -107892,8 +107922,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:tty"
+        "status": "partial",
+        "evidence": "compiler-feature:tty.readStream.setRawMode",
+        "tests": [
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -107968,8 +108003,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:tty"
+        "status": "partial",
+        "evidence": "compiler-feature:tty.rawMode",
+        "tests": [
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },

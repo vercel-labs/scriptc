@@ -15652,8 +15652,11 @@ static ScrDyn *scr_dyn_symbol_key_get_receiver(const ScrDyn *value, const ScrDyn
    * itself). The class answers NULL for the symbols it does not model, and
    * the builtin answer below then applies as before. */
   if (value->kind == SCR_DYN_HANDLE) {
+    ScrDynEntry *own = scr_dyn_symbol_entry(value, key, true);
     const ScrDynHandleOps *ops = scr_dyn_handle_ops(value->v.handle.tag);
-    ScrDyn *member = ops->symbol_get ? ops->symbol_get(value->v.handle.ptr, key) : NULL;
+    ScrDyn *member = own != NULL || ops->symbol_get == NULL
+                         ? NULL
+                         : ops->symbol_get(value->v.handle.ptr, key);
     if (member || scr_exc_pending()) {
       /* A class's own Symbol.iterator answers when it is a native function
        * (the statement iterator answering itself). A foreign function a
@@ -16369,6 +16372,12 @@ static bool scr_dyn_key_probe_computed(const ScrDyn *value, const ScrDyn *raw_ke
         found = entry != NULL && (mode != 2 || entry->enumerable);
         scr_dyn_release(symbols);
       }
+    }
+    if (!found && mode == 0) {
+      const ScrDynHandleOps *ops = scr_dyn_handle_ops(value->v.handle.tag);
+      ScrDyn *member = ops->symbol_get != NULL ? ops->symbol_get(value->v.handle.ptr, key) : NULL;
+      found = member != NULL;
+      scr_dyn_release(member);
     }
     scr_dyn_release(key);
     return found;

@@ -3657,9 +3657,9 @@ export function jsFuncNameOf(
 }
 
 /** Answers `fallback` when a checker query panics inside the type checker. */
-/** The storage a module global's declared type takes: a binding with a TDZ
- * guard keeps a pointer slot, so any other type (a union, a date, an array)
- * lives in the checked-dynamic slot that can hold its absence. */
+/** The storage of a global whose binding type widened. A lexical binding's
+ * TDZ guard needs pointer, record or checked-value storage, so a guarded
+ * function binding that may now hold undefined is a checked value. */
 export function tdzStorage(global: IrGlobal, type: IrType): IrType {
   return global.tdz && type.kind !== "record" && type.kind !== "func" && type.kind !== "dyn"
     ? DYN
@@ -6782,6 +6782,9 @@ export class Lowerer {
   /** web-streams-dyn.ts's answer: whether a JavaScript source names a web
    * stream class; undefined until asked. */
   namesWebStreamClass: boolean | undefined = undefined;
+  /** global-values.ts's answer: whether a JavaScript source references the
+   * global URLPattern class; undefined until asked. */
+  namesUrlPattern: boolean | undefined = undefined;
   /** web-streams-dyn.ts's answer: whether a TypeScript source uses a web
    * stream operation the native streams lack; undefined until asked. */
   typedWebStreams: boolean | undefined = undefined;
@@ -7812,6 +7815,7 @@ export class Lowerer {
     "globalLookupNames",
     "nodeObjectValueReads",
     "namesWebStreamClass",
+    "namesUrlPattern",
     "typedWebStreams",
     "compressionStreams",
     "timeValueDateDecisions",
@@ -19127,6 +19131,7 @@ export class Lowerer {
       ["creates-wrappers", JSON.stringify(describeFactValue(this.createsWrappers))],
       ["typed-web-streams", JSON.stringify(describeFactValue(this.typedWebStreams))],
       ["names-web-stream-class", JSON.stringify(describeFactValue(this.namesWebStreamClass))],
+      ["names-urlpattern", JSON.stringify(describeFactValue(this.namesUrlPattern))],
       ["reads-node-object-value", JSON.stringify(describeFactValue(this.nodeObjectValueReads))],
       [
         "socket-encoding-reachable",

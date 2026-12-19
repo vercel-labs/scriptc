@@ -11494,6 +11494,19 @@ function lowerDynSwitch(
         "switch case values that cannot compare strictly with 'unknown'",
       );
     }
+    // A string, number or boolean test compares with the discriminant's
+    // payload in place, as `value === "literal"` does: boxing the test
+    // allocated a dyn for every case the switch passed through.
+    const scalar = test.type.kind;
+    if (scalar === "string" || scalar === "f64" || scalar === "bool") {
+      return {
+        kind: "dynScalarEq",
+        left: stableDisc,
+        right: test,
+        type: BOOL,
+        loc: locOf(expression),
+      };
+    }
     return {
       kind: "dynScalarEq",
       left: stableDisc,

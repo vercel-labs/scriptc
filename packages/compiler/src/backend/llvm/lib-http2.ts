@@ -212,6 +212,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
         ...rawBytes(host, args[0]!),
         ...rawBytes(host, args[1]!),
         a[2]!,
+        a[3]!,
       ]);
     case "http2.createSecureServerH2Req":
       return finishRuntimeCall(host, e, "scr_http2_create_secure_server_req", [
@@ -219,6 +220,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
         ...rawBytes(host, args[1]!),
         ...requestHandler(host, args[2]!),
         a[3]!,
+        a[4]!,
       ]);
     case "http2.createSecureServer":
     case "http2.createSecureServerReq":
@@ -233,6 +235,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
         ...handler,
         ...sni,
         a[e.fn === "http2.createSecureServer" ? 2 : 3]!,
+        a[e.fn === "http2.createSecureServer" ? 3 : 4]!,
       ]);
     }
     case "http2.performServerHandshake":
@@ -457,6 +460,10 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
       break;
     case "http2.streamOnAborted":
       runtime = "scr_http2_stream_on_aborted";
+      break;
+    case "http2.serverOnUnknownProtocol":
+      runtime = "scr_http2_server_on_unknown_protocol";
+      thunk = arity === 0 ? "scr_net_conn_thunk0" : "scr_net_conn_thunk_sock";
       break;
     default:
       throw new InternalCompilerError(`unhandled HTTP/2 listener ${e.fn}`);

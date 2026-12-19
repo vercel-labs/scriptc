@@ -832,6 +832,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["computedEnvironmentWrite"],
   },
   {
+    name: "replaces-punycode-ucs2-method",
+    file: `${SRC}/frontend/lowering/punycode-ucs2.ts`,
+    symbol: "programReplacesPunycodeUcs2Method",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "an assignment to or a `delete` of `decode` or `encode` on node:punycode's ucs2 object, reached as the module member, the named import, or a variable initialized with either, by the symbols of the receiver and the write",
+    gates:
+      "every direct `ucs2.decode(...)` and `ucs2.encode(...)` call reads the member off the singleton at the call, as Node does, so a replacement the program made earlier runs; a program that leaves the pair alone keeps the native call",
+    narrower:
+      "the call site itself: a program whose write is followed by a call could keep the native call where the call cannot observe the write, which needs the write and the call ordered by control flow rather than by presence in the program",
+    tracked: null,
+    lowererFields: ["replacesPunycodeUcs2Method"],
+  },
+  {
     name: "stream-hook-shadows",
     file: `${SRC}/frontend/lowering/lower-stream.ts`,
     symbol: "programReadsStreamHooksDynamically",
@@ -1215,6 +1230,11 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   decides("frontend/lowering/inspect-tables.ts#census", 1, "inspect-tables-read"),
   decides("frontend/lowering/member-call-receivers.ts#takeCensus", 1, "member-call-receivers"),
   decides("frontend/lowering/primitive-wrappers.ts#programCreatesWrappers", 1, "creates-wrappers"),
+  decides(
+    "frontend/lowering/punycode-ucs2.ts#programReplacesPunycodeUcs2Method",
+    1,
+    "replaces-punycode-ucs2-method",
+  ),
   scan(
     "frontend/lowering/symbol-fields.ts#tablePropertyWritten",
     2,

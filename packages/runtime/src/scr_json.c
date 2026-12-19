@@ -26824,7 +26824,7 @@ ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
     }
     for (size_t i = 0; !extensible && i < keys->v.arr.len; i++) {
       const ScrDyn *listed = keys->v.arr.items[i];
-      bool own = false;
+      bool own = listed->kind == SCR_DYN_SYMBOL && scr_dyn_symbol_entry(target, listed, true) != NULL;
       for (size_t j = 0; listed->kind == SCR_DYN_STR && j < names->v.arr.len && !own; j++)
         own = scr_str_eq(listed->v.str, names->v.arr.items[j]->v.str);
       if (!own) { scr_dyn_release(names); scr_dyn_release(table); scr_dyn_release(keys); scr_dyn_proxy_invariant(); return NULL; }

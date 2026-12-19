@@ -4385,6 +4385,22 @@ static void scr_await_park(ScrPromise *p) {
 
 static void scr_coro_hop_push(ScrFiber *self);
 
+/* The await hop of a stackless async body: one microtask turn on the READY
+ * queue. A pending promise owns its continuation through the waiter list, so
+ * only a settled promise (or a non-promise operand) hops. Both lowerings use
+ * it, the WASI coroutine (scr_wasi_await_prepare) and the native one
+ * (scr_coro_hop_needed), so it lives outside the target guard even though
+ * the native fast path below it does not. */
+static void scr_coro_hop_push(ScrFiber *self) {
+  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
+    ScrPromise *hop = scr_promise_new();
+    scr_promise_fulfill_void(hop);
+    scr_promise_release(self->wake_promise);
+    self->wake_promise = hop;
+  }
+  scr_ready_push(self);
+}
+
 #ifdef __wasi__
 /* The emitted coroutine suspends immediately after these preparation
  * calls. Settled promises still queue one ready turn; pending promises own
@@ -4427,21 +4443,9 @@ void scr_gen_coro_finish(ScrFiber *self) {
   scr_fiber_finish(self);
 }
 
-/* A stackless async body's await. A pending promise owns the continuation
- * through its waiter list. A settled one (or a non-promise operand) takes
- * one microtask turn on the READY queue, except where scr_await_yield
- * continues a fiber in place: resumed by the loop's drain with nothing
- * else queued, this body is the very next job either way. */
-static void scr_coro_hop_push(ScrFiber *self) {
-  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
-    ScrPromise *hop = scr_promise_new();
-    scr_promise_fulfill_void(hop);
-    scr_promise_release(self->wake_promise);
-    self->wake_promise = hop;
-  }
-  scr_ready_push(self);
-}
-
+/* A native stackless body's await, whose settled arm may continue in place:
+ * resumed by the loop's drain with nothing else queued, this body is the very
+ * next job either way. */
 static bool scr_coro_hop_needed(ScrFiber *self) {
   if (self->return_to == &scr_loop_ctx && SCR_READY_IDLE() &&
       !__builtin_expect(scr_async_hook_ops != NULL, 0))

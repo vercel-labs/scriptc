@@ -218,6 +218,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["nodeObjectValueReads"],
   },
   {
+    name: "indexes-node-object",
+    file: `${SRC}/frontend/lowering/node-value-reads.ts`,
+    symbol: "programIndexesNodeObject",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "a JavaScript source that reads a member of a value holding `process` or `performance` by a key that can name the builtin loader (`held.getBuiltinModule`, `held[key]`), or that lets such a value escape to code the compiler does not follow",
+    gates:
+      "whether the builtin module loader's module table keeps every member a target cannot host as a build-time diagnostic, instead of serving it as a runtime refusal",
+    narrower:
+      "the member the read names, and which value holds the object: only the loader reaches an unhostable module, so reads by literal keys that are not the loader answer nothing the target cannot host",
+    tracked: null,
+    lowererFields: ["nodeObjectIndexes"],
+  },
+  {
     name: "web-stream-only-members",
     file: `${SRC}/frontend/lowering/builtins/web-streams-dyn.ts`,
     symbol: "programUsesWebStreamOnlyMembers",

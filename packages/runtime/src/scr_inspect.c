@@ -3367,12 +3367,38 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
   scr_insp_begin(recurse + 1);
   for (size_t e = 0; e < taken; e++) {
     ScrStr *k = insp_dyn_walk(keys[e], recurse + 1, depth);
+    if (k == NULL) {
+      /* A child render failed (its sorted comparator threw): the exception is
+       * pending, so the frame and every held entry go and the failure reaches
+       * the caller instead of being dereferenced here. */
+      for (size_t r = e; r < taken; r++) {
+        scr_dyn_release(keys[r]);
+        if (is_map) scr_dyn_release(values[r]);
+      }
+      free(keys);
+      free(values);
+      scr_str_release(base);
+      insp_frame_pop();
+      return NULL;
+    }
     if (!is_map) {
       scr_insp_entry(k, false);
       scr_str_release(k);
       continue;
     }
     ScrStr *v = insp_dyn_walk(values[e], recurse + 1, depth);
+    if (v == NULL) {
+      scr_str_release(k);
+      for (size_t r = e; r < taken; r++) {
+        scr_dyn_release(keys[r]);
+        if (is_map) scr_dyn_release(values[r]);
+      }
+      free(keys);
+      free(values);
+      scr_str_release(base);
+      insp_frame_pop();
+      return NULL;
+    }
     InspBuf eb = {0};
     ib_bytes(&eb, k->data, k->len);
     ib_cstr(&eb, " => ");

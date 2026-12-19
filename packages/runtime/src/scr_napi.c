@@ -2633,6 +2633,7 @@ typedef struct ScrNapiFinalizer {
   bool is_wrap;
   struct ScrNapiFinalizer *next;
   struct ScrNapiFinalizer *prev;
+  struct ScrNapiFinalizer *wrap_next; /* wrap bucket chain, NULL when not a wrap */
 } ScrNapiFinalizer;
 
 typedef struct ScrNapiTypeTagEntry {
@@ -2694,11 +2695,32 @@ static void scr_napi_unlink_ref(ScrNapiRef *r) {
   r->prev = r->next = NULL;
 }
 
+/* Wraps are found by object address: napi_wrap, napi_unwrap and
+ * napi_remove_wrap would otherwise search every finalizer the thread holds,
+ * which made wrapping many objects quadratic. */
+#define SCR_NAPI_WRAP_BUCKETS 256u
+static SCR_TL ScrNapiFinalizer *scr_napi_wrap_buckets[SCR_NAPI_WRAP_BUCKETS];
+
+static size_t scr_napi_wrap_bucket(const ScrDyn *obj) {
+  return ((uintptr_t)obj >> 4) % SCR_NAPI_WRAP_BUCKETS;
+}
+
 static void scr_napi_unlink_finalizer(ScrNapiFinalizer *f) {
   if (f->prev) f->prev->next = f->next;
   else if (scr_napi_finalizers == f) scr_napi_finalizers = f->next;
   if (f->next) f->next->prev = f->prev;
   f->prev = f->next = NULL;
+  if (f->wrap_next != NULL || f->is_wrap) {
+    ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(f->obj)];
+    while (*bucket != NULL) {
+      if (*bucket == f) {
+        *bucket = f->wrap_next;
+        break;
+      }
+      bucket = &(*bucket)->wrap_next;
+    }
+    f->wrap_next = NULL;
+  }
 }
 
 static void scr_napi_unlink_type_tag(ScrNapiTypeTagEntry *t) {
@@ -2742,6 +2764,14 @@ static void scr_napi_on_dispose(void *obj) {
     ScrNapiFinalizer *next = f->next;
     if (f->obj == obj) {
       scr_napi_unlink_finalizer(f);
+      /* The detached batch outlives the live list, so the reference it owns
+       * stops being a wrap-owned reference now: a callback below that deletes
+       * a peer's reference must not leave this finalizer pointing at freed
+       * storage. */
+      if (f->ref != NULL) {
+        f->ref->owned_by_wrap = false;
+        f->ref = NULL;
+      }
       f->next = due;
       due = f;
     }
@@ -2750,7 +2780,6 @@ static void scr_napi_on_dispose(void *obj) {
   while (due != NULL) {
     ScrNapiFinalizer *f = due;
     due = f->next;
-    if (f->ref != NULL) f->ref->owned_by_wrap = false;
     scr_napi_run_finalize(f->env, f->finalize_cb, f->data, f->finalize_hint);
     free(f);
   }
@@ -2831,7 +2860,16 @@ static napi_status scr_napi_ref_create_internal(napi_env env, ScrDyn *value,
   r->value = value;
   r->refcount = initial_refcount;
   r->owned_by_wrap = owned_by_wrap;
-  if (initial_refcount > 0) {
+  /* A primitive has no identity to observe: Node answers it for the life of
+   * the reference, so the box is held even when the reference is created
+   * weak. Its release fast paths recycle the box without reporting a
+   * disposal, and a weak reference to recycled storage would be a dangling
+   * value. */
+  bool primitive = value->kind == SCR_DYN_NUM || value->kind == SCR_DYN_STR ||
+                   value->kind == SCR_DYN_BOOL || value->kind == SCR_DYN_UNDEF ||
+                   value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_BIGINT ||
+                   value->kind == SCR_DYN_SYMBOL;
+  if (initial_refcount > 0 || primitive) {
     scr_dyn_retain(value);
     r->strong = true;
   }
@@ -2919,7 +2957,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_reference_value(napi_env env
 }
 
 static ScrNapiFinalizer *scr_napi_find_wrap(const ScrDyn *obj) {
-  for (ScrNapiFinalizer *f = scr_napi_finalizers; f != NULL; f = f->next) {
+  for (ScrNapiFinalizer *f = scr_napi_wrap_buckets[scr_napi_wrap_bucket(obj)]; f != NULL;
+       f = f->wrap_next) {
     if (f->is_wrap && f->obj == obj) return f;
   }
   return NULL;
@@ -2960,6 +2999,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_wrap(napi_env env, napi_value js
   f->next = scr_napi_finalizers;
   if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
   scr_napi_finalizers = f;
+  ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(obj)];
+  f->wrap_next = *bucket;
+  *bucket = f;
   return scr_napi_clear_last_error(env);
 }
 

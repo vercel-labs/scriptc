@@ -25,3 +25,17 @@ try {
 } catch (error) {
   console.log("map caught", (error as Error).message);
 }
+
+// The same failing render 200 times: every entry the render took is released
+// when the comparator throws, so the sanitized lane sees no growth. A render
+// that released only the entries after the failing one would lose the two
+// entries it had already taken each time.
+let thrown = 0;
+for (let i = 0; i < 200; i++) {
+  try {
+    inspect(new Map([["b", 1], ["a", 2]]), { sorted: thrower });
+  } catch {
+    thrown++;
+  }
+}
+console.log("map repeated", thrown);

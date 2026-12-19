@@ -52,6 +52,11 @@ ScrSpawnRes *scr_spawn_sync_ext_env(ScrStr *cmd, ScrArr *args, double timeout_ms
                                      double err_mode, ScrStr *cwd, ScrStr *input,
                                      bool has_input, bool shell, ScrArr *env_pairs,
                                      ScrStr *encoding);
+/* spawnSync's options through the checked-dynamic boundary
+ * (cp.spawnSyncDynamic): Node's steps over a value the compiler cannot read
+ * member by member, in Node's order and with Node's errors. +1, or NULL with
+ * the exception pending. */
+ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *options);
 /* The runtime-string stdio entry: the compiler proved the value is
  * "pipe" | "ignore" | "inherit" by type; the mode mapping happens here. */
 ScrSpawnRes *scr_spawn_sync_stdio_str(ScrStr *cmd, ScrArr *args, double timeout_ms,

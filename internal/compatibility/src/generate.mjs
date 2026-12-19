@@ -924,6 +924,9 @@ function publicDetail(tier) {
     if (source === "compiler-feature:process.'unhandledRejection'") {
       return "An unhandled promise rejection reaches the listeners with the rejection value and the promise once the microtask queue drains, before the program's remaining work continues.";
     }
+    if (source === "compiler-feature:process.'worker'") {
+      return "Delivers each Worker the compiled program creates on the next tick, with the creation-time AsyncLocalStorage store, to process.on/once/off, listeners, listenerCount, removeAllListeners and process.emit. In a program with a Node island delivery and introspection answer the compiled registry only and process.emit('worker', ...) is refused there; the listener receives no process receiver, and prependListener, prependOnceListener and using the registration's return value are refused.";
+    }
     if (source === "compiler-feature:process.SIGINT, SIGHUP, etc.") {
       return "Signal listeners keep the event loop alive and receive the signal's name and number; process.kill sends by name or number, and an unknown name throws ERR_UNKNOWN_SIGNAL.";
     }
@@ -1169,6 +1172,9 @@ function publicDetail(tier) {
     if (source === "compiler-feature:cluster.'listening'") {
       return "Reports each successful TCP, HTTP or UDP bind from a worker to the primary, which emits Worker 'listening' with Node's address, port and addressType before cluster's own; a Unix-socket listen, or one requested with reusePort or exclusive, stays local, and cluster-namespace listeners are not bound to a this value.";
     }
+    if (source === "compiler-feature:perf_hooks.histogram") {
+      return "The event-loop histogram is disposable: [Symbol.dispose] disables it and answers nothing, so a `using` declaration disables it when the scope ends.";
+    }
     if (source === "compiler-feature:perf_hooks.'resourcetimingbufferfull'")
       return "Fires from the check phase once a resource entry overflows the buffer, to the addEventListener listeners and the onresourcetimingbufferfull attribute, and copies held entries in until the timeline fills; listeners run without `this` or an event target, removeEventListener and dispatchEvent are not lowered, and the drain stops on the first non-growing pass (avoiding Node v24.22.1's infinite spin while also truncating finite mid-drain clears).";
     if (source.startsWith("compiler-feature:http.")) {
@@ -1183,6 +1189,9 @@ function publicDetail(tier) {
       return tier.status === "supported"
         ? "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http2 subset.";
+    }
+    if (source.startsWith("compiler-feature:tty.")) {
+      return "The stdin terminal's mode: setRawMode applies libuv's raw ('raw') and binary-safe I/O ('io') termios states, and rawMode reports the mode the last call left, undefined on a pipe.";
     }
     return "Implemented for the documented scriptc module-loader subset.";
   }

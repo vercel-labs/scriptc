@@ -3236,7 +3236,16 @@ const RUNTIME_FEATURE_RULES = {
    * class (the lowering carries its index in `wasm.errorNew` and
    * `wasm.is`). Every other WebAssembly program keeps the default build. */
   wasmJspi: rule({
-    fns: ["wasm.promising", "wasm.suspendingNew", "wasm.notConstructor", "wasm.namespace"],
+    // wasm.setSuspendingReader is the startup registration of the reader for
+    // Suspending wrappers built from the constructor value; its symbol exists
+    // only in this build, so emitting it selects the build.
+    fns: [
+      "wasm.promising",
+      "wasm.suspendingNew",
+      "wasm.notConstructor",
+      "wasm.namespace",
+      "wasm.setSuspendingReader",
+    ],
     libCall: (node) =>
       ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
         node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||

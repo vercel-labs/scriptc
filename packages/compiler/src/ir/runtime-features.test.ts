@@ -572,6 +572,25 @@ describe("runtime feature snapshots", () => {
     expect(moduleRuntimeFeatures(ordinary).wasmJspi).toBe(false);
   });
 
+  test("links the stack-switching build for the Suspending reader registration", () => {
+    // The startup prelude registers the reader a Suspending wrapper built from
+    // the constructor value adopts. That symbol exists only in the
+    // stack-switching build, so emitting the call has to select it.
+    const registered = module();
+    registered.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "libCall",
+        fn: "wasm.setSuspendingReader",
+        args: [{ kind: "varRef", localId: "reader", type: DYN, loc }],
+        type: VOID,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(registered).wasmJspi).toBe(true);
+  });
+
   test("keeps the stack-switching build when a key local later takes a computed value", () => {
     // A local that holds a name and is then assigned a value the scan cannot
     // name is a key computed at run time: the assignment may hold a JSPI

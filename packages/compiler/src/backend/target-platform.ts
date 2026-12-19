@@ -57,9 +57,9 @@ export function configuredTargetPlatform(
 ): string {
   const target = env["SCRIPTC_TARGET"] ?? "";
   if (target === "") return hostPlatform;
-  if (target === "wasm32-wasi") return "wasi";
+  if (target === "wasm32-wasi" || target === "wasm32-wasip2") return "wasi";
   if (target.includes("wasi")) {
-    throw new Error(`unsupported WASI target '${target}' (supported: wasm32-wasi)`);
+    throw new Error(`unsupported WASI target '${target}' (supported: wasm32-wasi, wasm32-wasip2)`);
   }
   // iOS is a darwin-family target: Mach-O objects, ld64 localization,
   // POSIX path/EOL semantics. Android falls to the linux arm below —

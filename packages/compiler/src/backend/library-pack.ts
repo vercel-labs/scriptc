@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { installBytes } from "../library/cache-primitives.js";
 import { emitNativeArtifact } from "./native-codegen.js";
 import { linkNativeExecutable } from "./linker.js";
+import { wrapWasiComponent } from "./wasi-component.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { isZigDriver, type CcDriver } from "./native/driver.js";
 import { localizeLibraryObjects } from "./native/object-merge.js";
@@ -144,6 +145,7 @@ export async function compilePackedLibrary(
         programObjectDependencies: [],
         runtimePack: selection,
       });
+      if (target.name === "wasm32-wasip2") await wrapWasiComponent(options.outPath, "reactor");
     } finally {
       await rm(buildDir, { recursive: true, force: true });
     }

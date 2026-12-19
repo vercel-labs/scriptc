@@ -549,8 +549,12 @@ export function validateRuntimePackIdentity(
       "invalid",
     );
   }
+  // wasm32-wasip2 links the wasm32-wasi pack bit for bit: the target shares
+  // the preview1 emission and differs only in the post-link component wrap,
+  // so its runtime identity is the preview1 pack's.
+  const runtimeIdentityName = target.name === "wasm32-wasip2" ? "wasm32-wasi" : target.name;
   if (
-    manifest.target.name !== target.name ||
+    manifest.target.name !== runtimeIdentityName ||
     manifest.target.llvm_triple !== target.llvmTriple ||
     manifest.target.architecture !== target.architecture ||
     manifest.target.object_format !== target.objectFormat ||

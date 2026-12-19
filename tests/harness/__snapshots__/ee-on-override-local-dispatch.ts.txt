@@ -1,0 +1,17 @@
+ee-on-override-local-dispatch.ts:18:1 - error SC1090: registering 'on' through a receiver typed 'EventEmitter' while the function-local class 'Local' below it overrides 'on' (the class's own body has not lowered yet, so this registration would register past the override) is not supported yet
+
+  17 | const emitter = make();
+  18 | emitter.on("x", () => console.log("x"));
+     | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  19 | emitter.emit("x");
+
+  hint: declare the class at module scope, or register the listener on the local class's own value
+
+ee-on-override-local-dispatch.ts:34:1 - error SC1090: registering 'on' through a receiver typed 'EventEmitter' while the function-local class 'Local' below it overrides 'on' (the class's own body has not lowered yet, so this registration would register past the override) is not supported yet
+
+  33 | const namespaced = attach();
+  34 | namespaced.on("y", () => console.log("y"));
+     | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  35 | namespaced.emit("y");
+
+  hint: declare the class at module scope, or register the listener on the local class's own value

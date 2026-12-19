@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/ee-on-override-member-names.ts"
+ ],
+ "diags": []
+}

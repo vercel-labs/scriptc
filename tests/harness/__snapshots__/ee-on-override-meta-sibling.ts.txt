@@ -1,0 +1,17 @@
+ee-on-override-meta-sibling.ts:30:3 - error SC2020: ''on' of 'newListener' while 'EmitForwarder' overrides emit' is part of the standard library types but has no scriptc lowering yet
+
+  29 | function registerMeta(target: Base): void {
+  30 |   target.on("newListener", () => {});
+     |   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  31 | }
+
+  hint: the runtime fires meta events internally, which cannot route through an emit override
+
+ee-on-override-meta-sibling.ts:34:3 - error SC2020: ''on' with a runtime event name while 'EmitForwarder' overrides emit' is part of the standard library types but has no scriptc lowering yet
+
+  33 | function registerDynamic(target: Base, name: string): void {
+  34 |   target.on(name, () => {});
+     |   ^~~~~~~~~~~~~~~~~~~~~~~~~
+  35 | }
+
+  hint: the runtime fires meta events internally, which cannot route through an emit override

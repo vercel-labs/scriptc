@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/ee-on-override-replacement-result/base.js",
+  "<repo>/tests/diagnostics/ee-on-override-replacement-result/main.ts"
+ ],
+ "diags": []
+}

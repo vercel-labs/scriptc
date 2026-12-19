@@ -1,0 +1,13 @@
+ee-on-override-shape.ts:6:3 - error SC1090: overriding EventEmitter's 'on' outside the forwarding shape (the event parameter must be typed 'string' (symbol event names have no lowering); the compiled form is `on(event: string, listener: () => void): this`) is not supported yet
+
+  5 | class Widened extends EventEmitter {
+  6 |   on(event: string | symbol, listener: () => void): this {
+    |   ^~
+  7 |     console.log(event);
+
+ee-on-override-shape.ts:12:13 - error SC1090: constructing through a class value whose class has no lowering (the class declaration itself was rejected — see its own diagnostic) is not supported yet
+
+  11 | 
+  12 | console.log(new Widened());
+     |             ^~~~~~~~~~~~~
+  13 | 

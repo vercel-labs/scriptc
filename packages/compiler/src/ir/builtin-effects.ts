@@ -1284,13 +1284,18 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "qs.escape",
   "qs.escapeValue",
   "qs.parseCustom",
+  "qs.parseLive",
+  "qs.parseLiveCustom",
+  "qs.parseDynLive",
   // qs.parseDynCustom calls the program's decodeURIComponent for every key and
   // value (scr_dyn_call), and raises SC2020 when it answers a value that is
   // not a string. A decoder that throws is Node's fallback, not a throw of
   // this call.
   "qs.parseDynCustom",
+  "qs.parseDynLiveCustom",
   "qs.stringifyCustom",
-  "qs.separator",
+  "qs.stringifyLive",
+  "qs.stringifyLiveCustom",
   "qs.stringify",
   // node:punycode's RangeErrors (encode/toASCII only past 32-bit deltas)
   // and String.fromCodePoint's for ucs2.encode.

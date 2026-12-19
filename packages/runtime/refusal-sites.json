@@ -1674,12 +1674,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_qs.c",
-  "function": "scr_qs_separator",
-  "message": "querystring.stringify with a separator that is an object or a symbol has no lowering; pass a string",
-  "code": "SC2020"
- },
- {
   "file": "scr_readline.c",
   "function": "scr_rl_get_prompt",
   "message": "rl.getPrompt() of a prompt that is not a string has no lowering",
@@ -2103,12 +2097,6 @@
   "file": "scr_util_timing.c",
   "function": "ut_function_arg",
   "message": "util.%s over Proxy functions has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_util_timing.c",
-  "function": "ut_signal_option",
-  "message": "util.%s options.signal values that are not AbortSignal instances have no lowering",
   "code": "SC2020"
  },
  {

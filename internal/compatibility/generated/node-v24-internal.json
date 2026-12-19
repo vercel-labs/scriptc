@@ -89960,7 +89960,9 @@
         "evidence": "derived:descendants",
         "tests": [
           "tests/corpus/querystring-codec-matrix.ts",
+          "tests/corpus/querystring-codec-option-values.ts",
           "tests/corpus/querystring-runtime-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
           "tests/corpus/querystring-stringify-live-records.ts",
           "tests/corpus/querystring-stringify-live-values.js"
         ]
@@ -89991,7 +89993,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"
@@ -90020,7 +90024,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"
@@ -90049,7 +90055,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"
@@ -90078,7 +90086,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"
@@ -90107,7 +90117,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"
@@ -90136,7 +90148,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"

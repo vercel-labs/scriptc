@@ -1252,12 +1252,15 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "qs.unescape": "scr_qs_unescape",
   "qs.stringify": "scr_qs_stringify",
   "qs.stringifyCustom": "scr_qs_stringify_custom",
-  "qs.separator": "scr_qs_separator",
+  "qs.stringifyLive": "scr_qs_stringify_live",
+  "qs.stringifyLiveCustom": "scr_qs_stringify_live_custom",
   "qs.unescapeBuffer": "scr_qs_unescape_buffer",
   // The query dictionary the mapping keeps as a checked-dynamic object: the
   // runtime builds it directly (generic calls; the result is +1).
   "qs.parseDyn": "scr_qs_parse_dyn",
   "qs.parseDynCustom": "scr_qs_parse_dyn_custom",
+  "qs.parseDynLive": "scr_qs_parse_dyn_live",
+  "qs.parseDynLiveCustom": "scr_qs_parse_dyn_live_custom",
   // Timer handle bookkeeping (never throws; the comma-shaped chaining
   // forms are special-cased in emitLibCall).
   "timers.hasRef": "scr_timer_has_ref",

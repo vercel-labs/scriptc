@@ -747,11 +747,16 @@ const SYMBOL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
 const QS_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "qs.parse",
   "qs.parseCustom",
+  "qs.parseLive",
+  "qs.parseLiveCustom",
   "qs.parseDyn",
   "qs.parseDynCustom",
+  "qs.parseDynLive",
+  "qs.parseDynLiveCustom",
   "qs.stringify",
   "qs.stringifyCustom",
-  "qs.separator",
+  "qs.stringifyLive",
+  "qs.stringifyLiveCustom",
   "qs.unescape",
   "qs.unescapeBuffer",
 ]);

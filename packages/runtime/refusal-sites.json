@@ -199,7 +199,7 @@
  },
  {
   "file": "scr_child.c",
-  "function": "scr_spawn_refuse",
+  "function": "scr_spawn_refuse_form",
   "message": " has no native lowering",
   "code": "SC2020"
  },
@@ -709,14 +709,8 @@
  },
  {
   "file": "scr_fs_path_value.c",
-  "function": "scr_value_fs_path",
-  "message": "A path given as bytes that are not UTF-8 text is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_fs_path_value.c",
-  "function": "scr_value_fs_path",
-  "message": "A file descriptor passed through an untyped value is not supported yet",
+  "function": "scr_value_fs_write_fd_options",
+  "message": "%.*s over a file descriptor passed through an untyped value with an options argument is not supported yet",
   "code": "SC2020"
  },
  {
@@ -744,18 +738,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_glob.c",
-  "function": "scr_fs_glob",
-  "message": "fs.glob exclude functions with withFileTypes have no native lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_glob.c",
-  "function": "scr_fs_glob_callback",
-  "message": "fs.glob callback Dirent results have no native lowering; use fs.globSync or fs/promises glob",
-  "code": "SC2020"
- },
- {
   "file": "scr_grapheme.c",
   "function": "scr_graphemes_invoke",
   "message": "Intl.Segmenter locale negotiation is not supported yet",
@@ -769,12 +751,6 @@
  },
  {
   "file": "scr_http.c",
-  "function": "scr_http_req_set_encoding",
-  "message": "setEncoding('%s') is not supported yet (only 'utf8' here)",
-  "code": "SC2020"
- },
- {
-  "file": "scr_http.c",
   "function": "scr_http_req_signal",
   "message": "IncomingMessage.signal is not supported by this runtime build",
   "code": "SC2020"
@@ -783,12 +759,6 @@
   "file": "scr_http.c",
   "function": "scr_http_res_informational_h1",
   "message": "Http2ServerResponse.%s is not supported by the static runtime yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_http.c",
-  "function": "scr_http_res_on_prefinish",
-  "message": "Http2ServerResponse.on('prefinish') is not supported by the static runtime yet",
   "code": "SC2020"
  },
  {
@@ -901,7 +871,7 @@
  },
  {
   "file": "scr_inspect.c",
-  "function": "insp_custom",
+  "function": "insp_user_custom",
   "message": "util.inspect of this class instance's [util.inspect.custom] method has no lowering",
   "code": "SC2020"
  },
@@ -2085,12 +2055,6 @@
   "file": "scr_url_legacy.c",
   "function": "lu_proto_fenced",
   "message": " has no lowering; use url.parse, url.format or url.resolve",
-  "code": "SC2020"
- },
- {
-  "file": "scr_urlpattern.c",
-  "function": "ws_invoke",
-  "message": "This URLPattern method is not implemented",
   "code": "SC2020"
  },
  {

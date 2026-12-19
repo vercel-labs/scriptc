@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/worker-port-closed-and-net-transfer-guard.ts"
+ ],
+ "diags": []
+}

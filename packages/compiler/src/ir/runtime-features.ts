@@ -115,6 +115,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "dyn.promiseAllSettled",
   "dyn.promiseAny",
   "dyn.promiseResolve",
+  "assert.rejectsValue",
   // A promise boxed as a weak collection's key (scr_dyn_new_promise).
   "weakMap.promiseKey",
   // Formatting a checked-dynamic value from a retained snapshot boxes any
@@ -149,6 +150,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.onUncaughtException",
   "process.prependUncaughtException",
   "process.onUnhandledRejection",
+  "process.onWorker",
+  "process.offWorker",
   // The process listener introspection entry points live in this unit (they
   // dispatch to scr_events.c's signal/exit registries and these families);
   // naming one links both units so the calls need no weak references.
@@ -199,6 +202,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "perf.resourceMark",
   "perf.resourceClear",
   "perf.resourceBufferSize",
+  "perf.addListener",
+  "perf.onHandlerSet",
   "perf.entryResourceNum",
   "perf.entryResourceStr",
   // new PerformanceMark and the PerformanceObserver family: their
@@ -1379,21 +1384,28 @@ function isWasmNamespace(expr: IrExpr, locals: ReadonlySet<string>): boolean {
 
 /** Collects every local initialized with a string literal or with the
  * WebAssembly namespace (including a dynamic member read of a cast global
- * object) using the typed IR statement traversal. */
+ * object) using the typed IR statement traversal. A local records every
+ * literal it is ever assigned: the scan is module-wide, so a later write of
+ * another string must not take away a member read an earlier value made. */
 function collectWasmJspiLocals(mod: IrModule): {
-  literals: Map<string, string>;
+  literals: Map<string, Set<string>>;
   namespaces: Set<string>;
 } {
-  const literals = new Map<string, string>();
+  const literals = new Map<string, Set<string>>();
   const namespaces = new Set<string>();
+  const rememberLiteral = (localId: string, value: string): void => {
+    const values = literals.get(localId);
+    if (values === undefined) literals.set(localId, new Set([value]));
+    else values.add(value);
+  };
   const visitor = {
     expr: () => true,
     stmt: (node: IrStmt): boolean => {
       if (node.kind === "varDecl" && node.init !== null) {
-        if (node.init.kind === "strLit") literals.set(node.localId, node.init.value);
+        if (node.init.kind === "strLit") rememberLiteral(node.localId, node.init.value);
         else if (isWasmNamespace(node.init, namespaces)) namespaces.add(node.localId);
       } else if (node.kind === "assign") {
-        if (node.value.kind === "strLit") literals.set(node.localId, node.value.value);
+        if (node.value.kind === "strLit") rememberLiteral(node.localId, node.value.value);
         else if (isWasmNamespace(node.value, namespaces)) namespaces.add(node.localId);
       }
       return true;
@@ -1411,9 +1423,11 @@ function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
       if (found || node.kind !== "dynKeyGet") return;
       const key = node.key;
       if (key.kind === "varRef") {
-        const literal = literals.get(key.localId);
-        if (literal !== undefined) {
-          if (WASM_JSPI_MEMBER_NAMES.has(literal)) found = true;
+        const values = literals.get(key.localId);
+        if (values !== undefined) {
+          for (const value of values) {
+            if (WASM_JSPI_MEMBER_NAMES.has(value)) found = true;
+          }
           return;
         }
       } else if (key.kind === "strLit") {
@@ -2042,10 +2056,9 @@ const RUNTIME_FEATURE_RULES = {
       "child.signalCode",
     ],
   }),
-  /** process.features read as a value (an alias, `in`, Object.keys): the
-   * stable flags object of scr_process_features.c, a unit of its own so
-   * every other program keeps scr_lib.c's object. A member read
-   * (`process.features.tls`) is a constant and links nothing. */
+  /** process.features (a flag read, an alias, `in`, Object.keys): the stable
+   * flags object of scr_process_features.c, a unit of its own so every other
+   * program keeps scr_lib.c's object. */
   processFeatures: rule({ fns: ["process.features"] }),
   /** spawnSync's and the exec/execFile callback form's `cwd`/`input`/
    * `shell` entries (SCR_CHILD_CP_OPTIONS): a build of scr_child.c of its
@@ -2055,6 +2068,7 @@ const RUNTIME_FEATURE_RULES = {
     fns: [
       "cp.spawnSyncExt",
       "cp.spawnSyncExtEnv",
+      "cp.spawnSyncDynamic",
       "cp.execFileCwd",
       "cp.execFileOpts",
       "cp.spawnArmed",
@@ -2484,7 +2498,16 @@ const RUNTIME_FEATURE_RULES = {
   /** An untyped path of a synchronous fs function in a JavaScript source
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
-  fsPathValue: rule({ fns: ["dyn.validateFsPath", "dyn.validateFsPathValue"] }),
+  fsPathValue: rule({
+    fns: [
+      "dyn.validateFsPath",
+      "dyn.validateFsPathValue",
+      "fs.readFdDyn",
+      "fs.readFdBytesDyn",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
+    ],
+  }),
   /** Builtin functions read as values (scr_builtin_values.c). */
   builtinValues: rule({
     fns: [
@@ -2578,6 +2601,9 @@ const RUNTIME_FEATURE_RULES = {
       "util.debounce",
       "util.throttle",
       ...ABORT_SIGNAL_LIB_FNS,
+      "perf.resourceMark",
+      "perf.addListener",
+      "perf.onHandlerSet",
     ],
     prefixes: ["event."],
     libCall: (node) =>
@@ -2952,7 +2978,11 @@ const RUNTIME_FEATURE_RULES = {
     // A program that reads the interned RegExp constructor as a value may
     // build or call one: the checked-dynamic construction runs the regex
     // engine, so link it as a regex literal does.
-    libCall: (node) => readsGlobalConstructor(node, "RegExp"),
+    libCall: (node) =>
+      readsGlobalConstructor(node, "RegExp") ||
+      (node.fn === "fs.callbackValue" &&
+        node.args[0]?.kind === "strLit" &&
+        node.args[0].value === "glob"),
     prefixes: URL_PREFIXES,
     expr: (node, _tables) =>
       node.kind === "regexLit" ||
@@ -3053,7 +3083,9 @@ const RUNTIME_FEATURE_RULES = {
    * Symbol.toPrimitive and Symbol.toStringTag through its get trap, which
    * the unit makes (scr_sym_well_known_make_hook). */
   symbol: rule({
-    initial: (mod) => (mod.records ?? []).some(isDirentShape),
+    initial: (mod) =>
+      (mod.records ?? []).some(isDirentShape) ||
+      (mod.classes ?? []).some((c) => (c.symbolFields?.length ?? 0) > 0),
     fns: [...SYMBOL_LIB_FNS, "dir.readCb", "dyn.proxyNew", "readable.iterator"],
     // %Iterator.prototype% (scr_js_iterator.c) defines its Symbol.iterator,
     // Symbol.toStringTag and Symbol.dispose members with the well-known
@@ -3202,12 +3234,12 @@ const RUNTIME_FEATURE_RULES = {
       ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
         node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||
       // WebAssembly.promising (3), Suspending (4), and SuspendError (5) read as
-      // values, and WebAssembly.Suspending called without new (wasm.withoutNew's
-      // kind 5): all name members the default build does not carry.
+      // values, and WebAssembly.Suspending called without new (wasm.newRefusal's
+      // kind 7): all name members the default build does not carry.
       (node.fn === "wasm.function" && node.args[0]?.kind === "numLit" && node.args[0].value >= 3) ||
-      (node.fn === "wasm.withoutNew" &&
+      (node.fn === "wasm.newRefusal" &&
         node.args[0]?.kind === "numLit" &&
-        node.args[0].value === 5),
+        node.args[0].value === 7),
     // The same members read from a dynamic value by their literal name: a
     // cast global object reaches the runtime's namespace object, whose
     // default build does not carry them, and a call spells the name as the
@@ -3328,6 +3360,7 @@ const RUNTIME_FEATURE_RULES = {
       "fs.writeFileDataOptionsDynModeSync",
       "fs.appendFileDataOptionsDynModeSync",
       "fs.writeFileSyncFdData",
+      "fs.writeFdDyn",
     ],
   }),
   /** string_decoder's checked-dynamic chunk forms (a stream "data" payload):

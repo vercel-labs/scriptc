@@ -486,7 +486,7 @@ import { constructorStaticValue } from "./builtin-statics.js";
 import { packageBuiltWithoutMember } from "./package-built-values.js";
 import { fenceNodeModuleMutation, isNodeModuleHandle } from "./lower-node-module.js";
 import { builtinConstantsModuleOf } from "./builtins/constants.js";
-import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
+import { fencePerfEntryKeyWalk, lowerPerfHandlerWrite } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
@@ -11426,6 +11426,19 @@ function lowerDynSwitch(
         "switch case values that cannot compare strictly with 'unknown'",
       );
     }
+    // A string, number or boolean test compares with the discriminant's
+    // payload in place, as `value === "literal"` does: boxing the test
+    // allocated a dyn for every case the switch passed through.
+    const scalar = test.type.kind;
+    if (scalar === "string" || scalar === "f64" || scalar === "bool") {
+      return {
+        kind: "dynScalarEq",
+        left: stableDisc,
+        right: test,
+        type: BOOL,
+        loc: locOf(expression),
+      };
+    }
     return {
       kind: "dynScalarEq",
       left: stableDisc,
@@ -13498,6 +13511,10 @@ export function lowerExprStatement(
         {
           const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
           if (abortWrite) return { kind: "exprStmt", expr: abortWrite, loc: locOf(expr) };
+        }
+        {
+          const perfWrite = lowerPerfHandlerWrite(lowerer, expr.left, expr.right);
+          if (perfWrite) return { kind: "exprStmt", expr: perfWrite, loc: locOf(expr) };
         }
         // The writable Event accessors on Event subclass instances.
         {

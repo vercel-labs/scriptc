@@ -671,6 +671,41 @@ describe("runtime feature snapshots", () => {
     expect(moduleRuntimeFeatures(storedCastGlobal).wasmJspi).toBe(true);
   });
 
+  test("keeps the stack-switching build when a key local is reassigned after a JSPI read", () => {
+    // The scan is module-wide, so a local records every literal it is ever
+    // assigned. Writing a non-JSPI name after a member read cannot take that
+    // read back: the read may have seen the member, and the build needs it.
+    const ns = (): IrExpr => ({ kind: "varRef", localId: "ns", type: DYN, loc });
+    const read = (localId: string): IrStmt => ({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "dynKeyGet",
+        value: ns(),
+        key: { kind: "varRef", localId, type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+    });
+    const literal = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+    const overwritten = module();
+    overwritten.functions[0]!.body.push(
+      { kind: "varDecl", localId: "%key", init: literal("Suspending"), loc } as IrStmt,
+      read("%key"),
+      { kind: "assign", localId: "%key", value: literal("then"), loc } as IrStmt,
+      read("%key"),
+    );
+    expect(moduleRuntimeFeatures(overwritten).wasmJspi).toBe(true);
+    // A local that only ever holds non-JSPI names still selects nothing.
+    const ordinary = module();
+    ordinary.functions[0]!.body.push(
+      { kind: "varDecl", localId: "%key", init: literal("then"), loc } as IrStmt,
+      { kind: "assign", localId: "%key", value: literal("Memory"), loc } as IrStmt,
+      read("%key"),
+    );
+    expect(moduleRuntimeFeatures(ordinary).wasmJspi).toBe(false);
+  });
+
   test("selects the JavaScript object model build for writes that spell a sparse index", () => {
     // t262 W7: only a write the source spells an index past the dense
     // prefix's materialization limit (1000000 elements, scr_json.c) selects

@@ -146,6 +146,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.recordSourceGet === true ? ["scr_record_source_get.c"] : []),
     ...(opts.tracebacks === true ? ["scr_traceback.c"] : []),
     ...(opts.floatDigits === true ? ["scr_float_digits.c"] : []),
+    ...(opts.processFeatures === true ? ["scr_process_features.c"] : []),
     ...(opts.arrJoinStr === true ? ["scr_arr_join_str.c"] : []),
     // A checked cast of a dynamic value adopts the object through
     // scr_decl_adopt.c, and an instanceof on one reads its prototype through

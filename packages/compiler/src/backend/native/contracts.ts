@@ -634,6 +634,10 @@ export interface LibArchiveOptions {
   tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c). */
   floatDigits?: boolean;
+  /** See CcOptions.processFeatures: the program reads process.features as a
+   * value or reads a flag, and the archive carries the flags object
+   * (scr_process_features.c). */
+  processFeatures?: boolean;
   /** See CcOptions.arrJoinStr: the join of an array of strings
    * (scr_arr_join_str.c). */
   arrJoinStr?: boolean;

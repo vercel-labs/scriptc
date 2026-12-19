@@ -14678,8 +14678,8 @@
       },
       "static": {
         "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "detail": "Never publishes: the channel reports an OpenSSL 3.4 FIPS-provider indicator callback, and a compiled binary links no OpenSSL FIPS provider to raise one, so a subscriber sees the silence a stock Node build without that provider reports.",
+        "verification": "declared-gap"
       }
     },
     {
@@ -15551,9 +15551,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "supported",
+        "detail": "Published by the runtime's own implementation of the Node unit named by the channel, when the channel has subscribers, with the message fields Node documents.",
+        "verification": "test-backed"
       }
     },
     {
@@ -15574,9 +15574,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "supported",
+        "detail": "Published by the runtime's own implementation of the Node unit named by the channel, when the channel has subscribers, with the message fields Node documents.",
+        "verification": "test-backed"
       }
     },
     {

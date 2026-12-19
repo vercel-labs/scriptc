@@ -1,0 +1,8 @@
+error-subclass-constructor-returns-error-read-reflectively.ts:8:5 - error SC1090: returning an existing 'Error' from the constructor of 'ErrorView', whose instances keep storage of their own (Node's 'new ErrorView()' answers the returned object, which has no representation as a 'ErrorView' instance) is not supported yet
+
+  7 |     super();
+  8 |     return error;
+    |     ^~~~~~~~~~~~~
+  9 |   }
+
+  hint: 'ErrorView' instances reach untyped code, which gives them a property table the returned object does not have: keep them typed, or construct the ancestor class directly

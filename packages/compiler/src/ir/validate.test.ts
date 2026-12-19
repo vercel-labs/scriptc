@@ -2246,3 +2246,71 @@ test("workerThreads is a boolean that requires worker execution mode", () => {
     validateModule({ ...mod, workers: true, workerThreads: "yes" as never }).map((e) => e.message),
   ).toContain("workerThreads must be a boolean");
 });
+
+/** A module whose `main` reads one `Base` value through an unchecked
+ * downcast to each of `views` classes that extend it (the constructor
+ * return of an Error subclass that answers an existing ancestor instance),
+ * each cast `repeat` times. */
+function uncheckedDowncastModule(views: number, repeat: number): IrModule {
+  const baseType: IrType = { kind: "object", className: "Base" };
+  const source: IrExpr = { kind: "varRef", localId: "base", type: baseType, loc };
+  const casts: IrExpr[] = [];
+  for (let r = 0; r < repeat; r++)
+    for (let i = 0; i < views; i++)
+      casts.push({
+        kind: "downcast",
+        value: source,
+        type: { kind: "object", className: `View${i}` },
+        loc,
+        unchecked: true,
+      });
+  const mod = expressionModule(casts[0]!, []);
+  mod.functions[0]!.body = casts.map((expr) => ({ kind: "exprStmt", expr, loc }));
+  mod.functions[0]!.params = [{ localId: "base", name: "base", type: baseType }];
+  mod.functions[0]!.locals = [{ id: "base", name: "base", type: baseType, mutable: false }];
+  mod.classes = [{ name: "Base", fields: [{ name: "code", type: F64 }], loc }];
+  for (let i = 0; i < views; i++)
+    mod.classes.push({
+      name: `View${i}`,
+      base: "Base",
+      fields: [{ name: "code", type: F64 }],
+      loc,
+    });
+  return mod;
+}
+
+test("unchecked downcasts validate in time linear in the program's classes and casts", () => {
+  const mod = uncheckedDowncastModule(4, 1);
+  expect(validateModule(deserializeModule(serializeModule(mod)))).toEqual([]);
+  // A target another class extends, or one that adds a field, is refused.
+  mod.classes!.push({ name: "Below", base: "View1", fields: [{ name: "code", type: F64 }], loc });
+  mod.classes![3]!.fields.push({ name: "extra", type: F64 });
+  expect(validateModule(mod).map((error) => error.message)).toEqual([
+    'in main: unchecked downcast: "View1" is not layout-identical to "Base"',
+    'in main: unchecked downcast: "View2" is not layout-identical to "Base"',
+  ]);
+  // Each class's base is read a bounded number of times however many
+  // classes and casts the module has: the check once scanned every class
+  // for each cast, quadratic in a program with many such subclasses.
+  const count = (views: number, repeat: number): number => {
+    const many = uncheckedDowncastModule(views, repeat);
+    let reads = 0;
+    for (const cls of many.classes!) {
+      const base = cls.base;
+      if (base === undefined) continue;
+      delete cls.base;
+      Object.defineProperty(cls, "base", {
+        enumerable: true,
+        get: () => {
+          reads++;
+          return base;
+        },
+      });
+    }
+    expect(validateModule(many)).toEqual([]);
+    return reads;
+  };
+  const small = count(500, 2);
+  const large = count(2000, 2);
+  expect(large).toBeLessThan(small * 6);
+});

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/error-subclass-constructor-returns-existing-error.ts"
+ ],
+ "diags": []
+}

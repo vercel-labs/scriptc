@@ -225,8 +225,14 @@ static void abort_holder_execute(napi_env env, void *data) {
   napi_status called = napi_call_threadsafe_function(abort_tsfn, NULL, napi_tsfn_nonblocking);
   printf("p10 call %s seen_finalize=%d\n", called == napi_ok ? "ok" : "closing", seen);
   fflush(stdout);
-  napi_status released = napi_release_threadsafe_function(abort_tsfn, napi_tsfn_release);
-  printf("p10 release %s\n", released == napi_ok ? "ok" : "closing");
+  /* napi_closing: the thread stops using the function and never releases its
+   * thread reference. The function still finalizes once the queue drains,
+   * which is what this holder waits for next. */
+  if (called == napi_closing) abort_wait_for_finalize(1500);
+  pthread_mutex_lock(&abort_mu);
+  int finalized_after = abort_finalized;
+  pthread_mutex_unlock(&abort_mu);
+  printf("p10 finalized_after %d\n", finalized_after);
   fflush(stdout);
 }
 

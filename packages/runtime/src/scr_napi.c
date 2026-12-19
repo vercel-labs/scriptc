@@ -2699,6 +2699,13 @@ typedef struct napi_threadsafe_function__ {
 
   bool reffed;
   bool closing;
+  /* Producers whose call after closing was answered with napi_closing: the
+   * contract says they stop using the function and never release their thread
+   * reference, so an aborted function is finished without waiting for them.
+   * An abort is what makes that safe: the abort is the addon's own final word
+   * on the function, and a producer that called release after it would be
+   * using a function it was told to abandon. */
+  size_t acknowledged;
   bool aborted;
   ScrNapiTsfnItem *q_head;
   ScrNapiTsfnItem *q_tail;
@@ -2986,7 +2993,8 @@ static bool scr_napi_loop_dispatch(void) {
       t->q_tail = NULL;
       t->queue_len = 0;
     }
-    bool done = t->closing && t->queue_len == 0 && t->thread_count == 0 && t->in_flight == 0;
+    bool done = t->closing && t->queue_len == 0 && t->in_flight == 0 &&
+                ((t->aborted && t->thread_count <= t->acknowledged) || t->thread_count == 0);
     size_t dropped_count = 0;
     for (ScrNapiTsfnItem *it = dropped; it != NULL; it = it->next) dropped_count++;
     napi_threadsafe_function_call_js dropped_cb = t->call_js_cb;
@@ -3367,7 +3375,8 @@ napi_get_threadsafe_function_context(napi_threadsafe_function func, void **resul
  * it unlocks. */
 static bool scr_napi_tsfn_call_done(ScrNapiTsfn *func) {
   if (func->in_flight > 0) func->in_flight--;
-  return func->closing && func->thread_count == 0 && func->in_flight == 0;
+  return func->closing && func->in_flight == 0 &&
+         ((func->aborted && func->thread_count <= func->acknowledged) || func->thread_count == 0);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
@@ -3392,7 +3401,12 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
     (void)pthread_cond_wait(&func->cv, &func->mu);
 #endif
   }
-  if (status == napi_ok && (func->closing || func->aborted)) status = napi_closing;
+  bool refused = false;
+  if (status == napi_ok && (func->closing || func->aborted)) {
+    status = napi_closing;
+    refused = true;
+  }
+  if (refused) func->acknowledged++;
   ScrNapiTsfnItem *it = NULL;
   if (status == napi_ok) {
     it = (ScrNapiTsfnItem *)malloc(sizeof *it);

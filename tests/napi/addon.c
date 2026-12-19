@@ -312,6 +312,39 @@ static napi_value cb_fatal(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
+/* ── p10: a length-and-index loop over a compiled array ─────────────────
+ *
+ * The program hands an addon a compiled array, which reaches it as a live
+ * capsule. Each read is one element of that array, so the loop costs one
+ * element per index. A read that rebuilds the whole array for every index
+ * makes the loop quadratic, and the case times out at its size. */
+static napi_value cb_sum_elements(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg = NULL;
+  napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+  napi_value length_value = NULL;
+  int32_t length = 0;
+  if (napi_get_named_property(env, arg, "length", &length_value) != napi_ok ||
+      napi_get_value_int32(env, length_value, &length) != napi_ok) {
+    printf("p10 length failed\n");
+    fflush(stdout);
+    return NULL;
+  }
+  double sum = 0;
+  int32_t read = 0;
+  for (int32_t i = 0; i < length; i++) {
+    napi_value element = NULL;
+    if (napi_get_element(env, arg, (uint32_t)i, &element) != napi_ok) break;
+    double value = 0;
+    if (napi_get_value_double(env, element, &value) != napi_ok) break;
+    sum += value;
+    read++;
+  }
+  printf("p10 sum=%.0f read=%d of %d\n", sum, (int)read, (int)length);
+  fflush(stdout);
+  return NULL;
+}
+
 static void install_callbacks(napi_env env, napi_value exports) {
   napi_value function = NULL;
   napi_create_function(env, "add", 3, cb_add, NULL, &function);
@@ -328,6 +361,8 @@ static void install_callbacks(napi_env env, napi_value exports) {
   napi_set_named_property(env, exports, "thisKind", function);
   napi_create_function(env, "nest", 4, cb_nest, NULL, &function);
   napi_set_named_property(env, exports, "nest", function);
+  napi_create_function(env, "sumElements", 11, cb_sum_elements, NULL, &function);
+  napi_set_named_property(env, exports, "sumElements", function);
   napi_create_function(env, "fatal", 5, cb_fatal, NULL, &function);
   napi_set_named_property(env, exports, "fatal", function);
   napi_property_descriptor descriptor = {"mul", NULL, cb_mul, NULL, NULL, NULL, 6, NULL};
@@ -1241,6 +1276,149 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
 
   run_exception_checks(env);
   install_callbacks(env, exports);
+
+  /* ── PR 6: ArrayBuffer, SharedArrayBuffer, TypedArray, DataView, Buffer ── */
+  {
+    typedef enum {
+      p6_int8_array,
+      p6_uint8_array,
+      p6_uint8_clamped_array,
+      p6_int16_array,
+      p6_uint16_array,
+      p6_int32_array,
+      p6_uint32_array,
+      p6_float32_array,
+      p6_float64_array,
+      p6_bigint64_array,
+      p6_biguint64_array,
+      p6_float16_array,
+    } p6_ta_type;
+    typedef void (*p6_finalize)(napi_env env, void *data, void *hint);
+    typedef void (*p6_noenv_finalize)(void *data, void *hint);
+    extern napi_status napi_is_arraybuffer(napi_env env, napi_value value, bool *result);
+    extern napi_status napi_create_arraybuffer(napi_env env, size_t byte_length, void **data,
+                                               napi_value *result);
+    extern napi_status napi_create_external_arraybuffer(napi_env env, void *external_data,
+                                                        size_t byte_length, p6_finalize finalize_cb,
+                                                        void *finalize_hint, napi_value *result);
+    extern napi_status napi_get_arraybuffer_info(napi_env env, napi_value arraybuffer, void **data,
+                                                 size_t *byte_length);
+    extern napi_status napi_detach_arraybuffer(napi_env env, napi_value arraybuffer);
+    extern napi_status napi_is_detached_arraybuffer(napi_env env, napi_value value, bool *result);
+    extern napi_status napi_is_typedarray(napi_env env, napi_value value, bool *result);
+    extern napi_status napi_create_typedarray(napi_env env, p6_ta_type type, size_t length,
+                                              napi_value arraybuffer, size_t byte_offset,
+                                              napi_value *result);
+    extern napi_status napi_get_typedarray_info(napi_env env, napi_value typedarray,
+                                                p6_ta_type *type, size_t *length, void **data,
+                                                napi_value *arraybuffer, size_t *byte_offset);
+    extern napi_status napi_is_dataview(napi_env env, napi_value value, bool *result);
+    extern napi_status napi_create_dataview(napi_env env, size_t length, napi_value arraybuffer,
+                                            size_t byte_offset, napi_value *result);
+    extern napi_status napi_get_dataview_info(napi_env env, napi_value dataview, size_t *bytelength,
+                                              void **data, napi_value *arraybuffer,
+                                              size_t *byte_offset);
+    extern napi_status napi_is_buffer(napi_env env, napi_value value, bool *result);
+    extern napi_status napi_create_buffer(napi_env env, size_t length, void **data,
+                                          napi_value *result);
+    extern napi_status napi_create_external_buffer(napi_env env, size_t length, void *data,
+                                                   p6_finalize finalize_cb, void *finalize_hint,
+                                                   napi_value *result);
+    extern napi_status napi_create_buffer_copy(napi_env env, size_t length, const void *data,
+                                               void **result_data, napi_value *result);
+    extern napi_status napi_get_buffer_info(napi_env env, napi_value value, void **data,
+                                            size_t *length);
+    extern napi_status node_api_create_buffer_from_arraybuffer(napi_env env, napi_value arraybuffer,
+                                                               size_t byte_offset,
+                                                               size_t byte_length,
+                                                               napi_value *result);
+    extern napi_status node_api_is_sharedarraybuffer(napi_env env, napi_value value, bool *result);
+    extern napi_status node_api_create_sharedarraybuffer(napi_env env, size_t byte_length,
+                                                         void **data, napi_value *result);
+    extern napi_status node_api_create_external_sharedarraybuffer(
+        napi_env env, void *external_data, size_t byte_length, p6_noenv_finalize finalize_cb,
+        void *finalize_hint, napi_value *result);
+
+    /* ArrayBuffer, TypedArray, DataView, Buffer over the same backing store. */
+    void *ab_data = NULL;
+    napi_value ab = NULL;
+    napi_create_arraybuffer(env, 16, &ab_data, &ab);
+    unsigned char *bytes = (unsigned char *)ab_data;
+    for (int i = 0; i < 16; i++) bytes[i] = (unsigned char)(i + 1);
+    bool is_ab = false, is_sab = true, det0 = true, det1 = false;
+    void *info_data = NULL;
+    size_t info_len = 0;
+    napi_is_arraybuffer(env, ab, &is_ab);
+    node_api_is_sharedarraybuffer(env, ab, &is_sab);
+    napi_get_arraybuffer_info(env, ab, &info_data, &info_len);
+    napi_is_detached_arraybuffer(env, ab, &det0);
+
+    napi_value ta = NULL;
+    napi_create_typedarray(env, p6_int32_array, 3, ab, 4, &ta);
+    bool is_ta = false, is_dv_ta = true, is_buf_ta = true;
+    p6_ta_type ta_type = p6_int8_array;
+    size_t ta_len = 0, ta_off = 0;
+    void *ta_data = NULL;
+    napi_value ta_ab = NULL;
+    napi_is_typedarray(env, ta, &is_ta);
+    napi_is_dataview(env, ta, &is_dv_ta);
+    napi_is_buffer(env, ta, &is_buf_ta);
+    napi_get_typedarray_info(env, ta, &ta_type, &ta_len, &ta_data, &ta_ab, &ta_off);
+
+    napi_value dv = NULL;
+    napi_create_dataview(env, 6, ab, 2, &dv);
+    bool is_dv = false, is_ta_dv = true;
+    size_t dv_len = 0, dv_off = 0;
+    void *dv_data = NULL;
+    napi_value dv_ab = NULL;
+    napi_is_dataview(env, dv, &is_dv);
+    napi_is_typedarray(env, dv, &is_ta_dv);
+    napi_get_dataview_info(env, dv, &dv_len, &dv_data, &dv_ab, &dv_off);
+
+    napi_value buf_view = NULL;
+    node_api_create_buffer_from_arraybuffer(env, ab, 3, 5, &buf_view);
+    bool is_buf = false, is_ta_buf = false;
+    void *bv_data = NULL;
+    size_t bv_len = 0;
+    napi_is_buffer(env, buf_view, &is_buf);
+    napi_is_typedarray(env, buf_view, &is_ta_buf);
+    napi_get_buffer_info(env, buf_view, &bv_data, &bv_len);
+
+    printf("p6 ab is=%d sab=%d len=%zu same=%d det0=%d\n", is_ab ? 1 : 0, is_sab ? 1 : 0, info_len,
+           info_data == ab_data ? 1 : 0, det0 ? 1 : 0);
+    printf("p6 ta is=%d dv=%d buf=%d type=%d len=%zu off=%zu b0=%u\n", is_ta ? 1 : 0,
+           is_dv_ta ? 1 : 0, is_buf_ta ? 1 : 0, (int)ta_type, ta_len, ta_off,
+           (unsigned)((unsigned char *)ta_data)[0]);
+    printf("p6 dv is=%d ta=%d len=%zu off=%zu b0=%u\n", is_dv ? 1 : 0, is_ta_dv ? 1 : 0, dv_len,
+           dv_off, (unsigned)((unsigned char *)dv_data)[0]);
+    printf("p6 bufview is=%d ta=%d len=%zu b0=%u\n", is_buf ? 1 : 0, is_ta_buf ? 1 : 0, bv_len,
+           (unsigned)((unsigned char *)bv_data)[0]);
+
+    /* Buffer create / copy / external + detach + SharedArrayBuffer. */
+    void *b1_data = NULL, *b2_data = NULL;
+    napi_value b1 = NULL, b2 = NULL;
+    const unsigned char seed[4] = {10, 20, 30, 40};
+    napi_create_buffer(env, 4, &b1_data, &b1);
+    napi_create_buffer_copy(env, 4, seed, &b2_data, &b2);
+    static unsigned char ext_mem[4] = {7, 8, 9, 10};
+    napi_value ext_ab = NULL, ext_buf = NULL, sab = NULL, ext_sab = NULL;
+    void *sab_data = NULL;
+    napi_create_external_arraybuffer(env, ext_mem, 4, NULL, NULL, &ext_ab);
+    napi_create_external_buffer(env, 4, ext_mem, NULL, NULL, &ext_buf);
+    node_api_create_sharedarraybuffer(env, 8, &sab_data, &sab);
+    node_api_create_external_sharedarraybuffer(env, ext_mem, 4, NULL, NULL, &ext_sab);
+    bool sab_ok = false, ext_sab_ok = false, ab_sab = true;
+    node_api_is_sharedarraybuffer(env, sab, &sab_ok);
+    node_api_is_sharedarraybuffer(env, ext_sab, &ext_sab_ok);
+    napi_is_arraybuffer(env, sab, &ab_sab);
+    napi_status s_det = napi_detach_arraybuffer(env, ab);
+    napi_is_detached_arraybuffer(env, ab, &det1);
+    size_t det_len = 99;
+    napi_get_arraybuffer_info(env, ab, NULL, &det_len);
+    printf("p6 buf_sab copy=%u,%u sab=%d,%d ab_sab=%d det=%d/%d len=%zu\n",
+           (unsigned)((unsigned char *)b2_data)[0], (unsigned)((unsigned char *)b2_data)[3],
+           sab_ok ? 1 : 0, ext_sab_ok ? 1 : 0, ab_sab ? 1 : 0, (int)s_det, det1 ? 1 : 0, det_len);
+  }
 
   /* ── PR 8: async contexts, callback scopes, async work and TSFNs ───── */
   {

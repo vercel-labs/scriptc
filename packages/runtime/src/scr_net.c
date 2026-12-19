@@ -1198,8 +1198,7 @@ static int scr_net_bind_listen(int fd, const struct sockaddr *sa, socklen_t sale
   if (reuse_port && scr_net_listen_reuseport(fd) != 0) return -1;
   scr_net_nonblock(fd);
   int rc = bind(fd, sa, salen);
-  /* Node's listenOnServerFD: `backlog ||= 511` (511 is the kernel's 512) */
-  if (rc == 0) rc = listen(fd, backlog > 0 ? backlog : 511);
+  if (rc == 0) rc = listen(fd, backlog);
   return rc;
 }
 
@@ -2708,7 +2707,7 @@ static void scr_net_listen_any(ScrNetServer *s, double port, bool reuse_port, bo
 }
 
 void scr_net_listen(ScrNetServer *s, double port, ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_any(s, port, false, false, 0, cb);
+  scr_net_listen_any(s, port, false, false, 511, cb);
 }
 
 /* listen({ port, host, ipv6Only, reusePort }) — the explicit-interface bind
@@ -2807,13 +2806,13 @@ static void scr_net_listen_opts_impl(ScrNetServer *s, double port, ScrStr *host 
 
 void scr_net_listen_opts(ScrNetServer *s, double port, ScrStr *host /*borrowed*/,
                           bool ipv6_only, ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_opts_impl(s, port, host, ipv6_only, false, 0, cb);
+  scr_net_listen_opts_impl(s, port, host, ipv6_only, false, 511, cb);
 }
 
 void scr_net_listen_opts_reuse_port(ScrNetServer *s, double port, ScrStr *host /*borrowed*/,
                                     bool ipv6_only, bool reuse_port,
                                     ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_opts_impl(s, port, host, ipv6_only, reuse_port, 0, cb);
+  scr_net_listen_opts_impl(s, port, host, ipv6_only, reuse_port, 511, cb);
 }
 
 double scr_net_server_port(ScrNetServer *s) { return (double)s->port; }
@@ -5308,18 +5307,19 @@ static double scr_net_dyn_to_number(const ScrDyn *v, bool present) {
   return n >= 0 ? n : 0;
 }
 
+static int scr_net_to_int32(double n) {
+  if (!isfinite(n)) return 0;
+  double t = fmod(trunc(n), 4294967296.0);
+  if (t < 0) t += 4294967296.0;
+  return (int)(t >= 2147483648.0 ? t - 4294967296.0 : t);
+}
+
 /* The resolved backlog: Node's `options.backlog || backlogFromArgs`, then
  * listenOnServerFD's `backlog ||= 511`. */
 static int scr_net_dyn_backlog(const ScrDyn *opt, double from_args) {
-  double n = 0;
-  if (opt != NULL && scr_net_dyn_truthy(opt)) {
-    n = scr_dyn_number_coerce(opt);
-    if (!(n > 0) || n != n) n = 0;
-  } else if (from_args > 0) {
-    n = from_args;
-  }
-  if (n <= 0) return 0; /* 0 = the callers' default (511) */
-  return n > 0x7fffffff ? 0x7fffffff : (int)n;
+  if (opt != NULL && scr_net_dyn_truthy(opt))
+    return scr_net_to_int32(scr_dyn_number_coerce(opt));
+  return from_args != 0 ? scr_net_to_int32(from_args) : 511;
 }
 
 /* The option values a dynamic listen bag answers. Coercing the backlog,
@@ -5530,7 +5530,7 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
       return;
     }
     int fd = (int)fdv;
-    if (listen(fd, backlog > 0 ? backlog : 511) != 0) {
+    if (listen(fd, backlog) != 0) {
       int err = scr_net_fd_uv_errno(errno);
       char msg[96];
       int len = snprintf(msg, sizeof msg, "listen %s: %s", scr_net_errname(err),
@@ -6166,7 +6166,7 @@ static int scr_net_unix_listen_mode(const ScrStr *path, int backlog, mode_t mode
     goto fail;
   }
   bound = true;
-  if (listen(fd, backlog > 0 ? backlog : 511) != 0) {
+  if (listen(fd, backlog) != 0) {
     err = errno;
     goto fail;
   }
@@ -6413,7 +6413,7 @@ static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, 
         err = errno;
         close(fd);
         fd = -1;
-      } else if (listen(fd, backlog > 0 ? backlog : 511) != 0) {
+      } else if (listen(fd, backlog) != 0) {
         err = errno;
         close(fd);
         (void)unlink(path->data);
@@ -6453,7 +6453,7 @@ static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, 
 void scr_net_listen_path(ScrNetServer *s, ScrStr *path /*borrowed*/,
                          ScrClosure *cb /*moves, nullable*/) {
   /* Neither option is set here, so the chmod cannot fail. */
-  (void)scr_net_listen_path_impl(s, path, 0, cb, false, false);
+  (void)scr_net_listen_path_impl(s, path, 511, cb, false, false);
 }
 
 /* ── the caller-lookup dial (net.connect with a lookup option) ─────────
@@ -9331,6 +9331,51 @@ void scr_net_sock_on_close_dyn(ScrNetSocket *s, const ScrDyn *listener /*borrowe
   if (s->close_emitted) return;
   scr_net_ls_add(&s->close_ls, scr_dyn_listener_closure_fn(listener, (void *)&scr_net_dyn_fire_arg),
                  (void *)&scr_net_dyn_fire_arg, once);
+}
+
+/* Whether a socket still owns a live TCP descriptor that has read nothing,
+ * written nothing, buffered nothing and carries no encoding — Node's
+ * assertTransferableSocket in lib/net.js, which also refuses a TLS socket
+ * because its handle is a TLSWrap rather than a TCP. */
+static bool scr_net_sock_transferable(ScrNetSocket *s) {
+  if (s->tops != NULL) return false;
+  if (s->fd < 0 && s->adopted_by == NULL) return false;
+  if (s->connecting || scr_net_sock_destroyed(s)) return false;
+  if (s->unix_path != NULL) return false;
+  if (s->server != NULL && s->server->unix_path != NULL) return false;
+  return s->bytes_read == 0 && s->bytes_written == 0 && s->rlen == s->rhead &&
+         scr_net_sock_writable_length(s) == 0 && s->encoding == NULL;
+}
+
+/* The class name of a listed node:net handle as Node's duplicate-entry
+ * message spells it ("TLSSocket" for a TLS-wrapped socket), or NULL for
+ * every other value; *refused reports a state Node's transfer guard
+ * refuses, whose message names *state_cls. */
+const char *scr_net_transfer_name(const ScrDyn *value, bool *refused, const char **state_cls) {
+  *refused = false;
+  if (value == NULL || value->kind != SCR_DYN_HANDLE) return NULL;
+  switch (value->v.handle.tag) {
+  case SCR_DYNH_NET_SOCKET: {
+    ScrNetSocket *s = value->v.handle.ptr;
+    *state_cls = "Socket";
+    *refused = !scr_net_sock_transferable(s);
+    return s->tops != NULL ? "TLSSocket" : "Socket";
+  }
+  case SCR_DYNH_NET_SERVER: {
+    const ScrNetServer *s = value->v.handle.ptr;
+    *state_cls = "Server";
+    *refused = !(s->fd >= 0 && s->listening && s->unix_path == NULL);
+    return "Server";
+  }
+  case SCR_DYNH_NET_BOUND_SOCKET: {
+    const ScrNetBoundSocket *b = value->v.handle.ptr;
+    *state_cls = "BoundSocket";
+    *refused = !(b->fd >= 0 && !b->is_pipe);
+    return "BoundSocket";
+  }
+  default:
+    return NULL;
+  }
 }
 
 /* ── 'lookup' ─────────────────────────────────────────────────────────── */

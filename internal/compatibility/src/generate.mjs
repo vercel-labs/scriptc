@@ -653,7 +653,7 @@ function writeRefusals(snapshot) {
   writeFileSync(publishedRefusalsPath, rendered);
 }
 
-function publicDetail(tier) {
+function publicDetail(tier, signature) {
   const source = tier.evidence ?? "";
   if (source === "derived:descendants") return "Derived from the exact API rows in this chapter.";
   if (tier.status === "island-served")
@@ -924,6 +924,9 @@ function publicDetail(tier) {
     if (source === "compiler-feature:process.'unhandledRejection'") {
       return "An unhandled promise rejection reaches the listeners with the rejection value and the promise once the microtask queue drains, before the program's remaining work continues.";
     }
+    if (source === "compiler-feature:process.'worker'") {
+      return "Delivers each Worker the compiled program creates on the next tick, with the creation-time AsyncLocalStorage store, to process.on/once/off, listeners, listenerCount, removeAllListeners and process.emit. In a program with a Node island delivery and introspection answer the compiled registry only and process.emit('worker', ...) is refused there; the listener receives no process receiver, and prependListener, prependOnceListener and using the registration's return value are refused.";
+    }
     if (source === "compiler-feature:process.SIGINT, SIGHUP, etc.") {
       return "Signal listeners keep the event loop alive and receive the signal's name and number; process.kill sends by name or number, and an unknown name throws ERR_UNKNOWN_SIGNAL.";
     }
@@ -1060,6 +1063,9 @@ function publicDetail(tier) {
     ) {
       return "Runs the operator over a readable's chunks with Node's concurrency, highWaterMark, signal and AbortSignal options, written inline or passed as a value, settling, rejecting and cleaning up as Node does.";
     }
+    if (signature === "`readable[Symbol.for('Stream.toAsyncStreamable')]()`") {
+      return "The member exists on every readable and its call throws Node's ERR_STREAM_ITER_MISSING_FLAG, exactly as Node does in a process without --experimental-stream-iter, which a compiled binary cannot pass; the flagged stream/iter async iteration itself remains unsupported.";
+    }
     if (
       source.startsWith("compiler-feature:stream.") ||
       source.startsWith("compiler-feature:webstreams.")
@@ -1173,6 +1179,9 @@ function publicDetail(tier) {
     ) {
       return "Answers what the compiled binary itself provides: inspector, uv, cached_builtins and tls_ocsp are false because it links no V8 inspector, libuv, builtin code cache or OCSP request, typescript is false because it cannot load TypeScript at run time, and ipv6, tls, tls_alpn, tls_sni, require_module and debug keep their Node values.";
     }
+    if (source === "compiler-feature:perf_hooks.histogram") {
+      return "The event-loop histogram is disposable: [Symbol.dispose] disables it and answers nothing, so a `using` declaration disables it when the scope ends.";
+    }
     if (source === "compiler-feature:perf_hooks.'resourcetimingbufferfull'")
       return "Fires from the check phase once a resource entry overflows the buffer, to the addEventListener listeners and the onresourcetimingbufferfull attribute, and copies held entries in until the timeline fills; listeners run without `this` or an event target, removeEventListener and dispatchEvent are not lowered, and the drain stops on the first non-growing pass (avoiding Node v24.22.1's infinite spin while also truncating finite mid-drain clears).";
     if (source.startsWith("compiler-feature:http.")) {
@@ -1187,6 +1196,9 @@ function publicDetail(tier) {
       return tier.status === "supported"
         ? "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http2 subset.";
+    }
+    if (source.startsWith("compiler-feature:tty.")) {
+      return "The stdin terminal's mode: setRawMode applies libuv's raw ('raw') and binary-safe I/O ('io') termios states, and rawMode reports the mode the last call left, undefined on a pipe.";
     }
     return "Implemented for the documented scriptc module-loader subset.";
   }
@@ -1471,7 +1483,7 @@ function publicSnapshot(snapshot) {
       nodeStability: row.nodeStability,
       static: {
         status: row.static.status,
-        detail: publicDetail(row.static),
+        detail: publicDetail(row.static, row.signature),
         verification: verificationBasis(row.static),
       },
     })),

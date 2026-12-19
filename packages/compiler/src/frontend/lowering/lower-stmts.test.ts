@@ -423,3 +423,49 @@ run();
   expect(usesLatch(tail)).toBe(true);
   expect(tail?.kind === "ternary" && tail.then.kind !== "arrayLit").toBe(true);
 });
+
+/** Every strict equality of an untyped value with another value in the
+ * module, as the kind of its compared side's type. */
+function dynScalarEqRights(mod: IrModule): string[] {
+  const kinds: string[] = [];
+  const pending: unknown[] = [mod.functions ?? []];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (node === null || node === undefined || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      pending.push(...node);
+      continue;
+    }
+    const record = node as Record<string, unknown>;
+    if (record["kind"] === "dynScalarEq") {
+      const right = record["right"] as IrExpr;
+      kinds.push(right.kind === "dynFrom" ? "dynFrom" : right.type.kind);
+    }
+    for (const value of Object.values(record)) if (typeof value === "object") pending.push(value);
+  }
+  return kinds.sort();
+}
+
+test("an untyped switch compares string, number and boolean tests without boxing them", async () => {
+  const mod = await lowerProgram(`
+const prefix = "data-";
+function classify(value: unknown): string {
+  switch (value) {
+    case "className":
+      return "class";
+    case prefix + "id":
+      return "data";
+    case 60:
+      return "lt";
+    case true:
+      return "yes";
+    case null:
+      return "null";
+    default:
+      return "other";
+  }
+}
+console.log(classify("className"), classify("data-id"), classify(60), classify(true), classify(null));
+`);
+  expect(dynScalarEqRights(mod)).toEqual(["bool", "f64", "string", "string"]);
+});

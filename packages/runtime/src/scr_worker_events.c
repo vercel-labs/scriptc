@@ -597,11 +597,52 @@ static void scr_post_warning(ScrStr *message /* moves in */) {
  * message forms' TypeError). */
 enum { SCR_TRANSFER_POST, SCR_TRANSFER_OPTIONS, SCR_TRANSFER_OPTIONS_VALUE, SCR_TRANSFER_WORKER };
 
-static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
+/* ERR_WORKER_HANDLE_NOT_TRANSFERABLE for a listed node:net handle, with
+ * Node's text naming net.<class> in front of its shared tail. */
+static void scr_worker_throw_net_untransferable(const char *cls) {
+  static const char tail[] = " cannot be transferred in its current state; it must be a freshly created or "
+                             "accepted handle that has not started reading and has no pending writes";
+  char message[192];
+  int n = snprintf(message, sizeof message, "net.%s%s", cls, tail);
+  if (n < 0) n = 0;
+  if ((size_t)n >= sizeof message) n = (int)sizeof message - 1;
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, (size_t)n, "ERR_WORKER_HANDLE_NOT_TRANSFERABLE");
+}
+
+/* Node's duplicate-entry refusal for a node:net handle. */
+static void scr_worker_throw_net_duplicate(const char *cls) {
+  char message[64];
+  snprintf(message, sizeof message, "Transfer list contains duplicate %s", cls);
+  scr_throw_domex("DataCloneError", message);
+}
+
+/* The net unit's transfer guard through a weak reference, so a worker build
+ * without node:net links. Mach-O refuses an undefined weak reference in an
+ * executable, so Apple gets a weak definition that answers NULL. */
+#if defined(__APPLE__)
+__attribute__((weak)) const char *scr_net_transfer_name(const ScrDyn *value, bool *refused,
+                                                        const char **state_cls) {
+  (void)value;
+  (void)state_cls;
+  *refused = false;
+  return NULL;
+}
+static bool scr_net_transfer_available(void) {
+  return true;
+}
+#else
+extern const char *scr_net_transfer_name(const ScrDyn *value, bool *refused,
+                                         const char **state_cls) __attribute__((weak));
+static bool scr_net_transfer_available(void) {
+  return scr_net_transfer_name != NULL;
+}
+#endif
+
+static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form, const ScrWorkerView *source) {
   if (scr_dyn_iterates_by_protocol(arg)) {
     ScrDyn *items = scr_dyn_destructure_rest(arg, NULL);
     if (!items) return NULL;
-    ScrDyn *result = scr_worker_transfer_list_form(items, form);
+    ScrDyn *result = scr_worker_transfer_list_form(items, form, source);
     scr_dyn_release(items);
     return result;
   }
@@ -630,7 +671,7 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
       return NULL;
     }
     ScrDyn *result = list->kind == SCR_DYN_UNDEF
-                       ? NULL : scr_worker_transfer_list_form(list, SCR_TRANSFER_OPTIONS_VALUE);
+                       ? NULL : scr_worker_transfer_list_form(list, SCR_TRANSFER_OPTIONS_VALUE, source);
     scr_dyn_release(list);
     scr_dyn_release(own);
     return result;
@@ -659,6 +700,7 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
       scr_dyn_release(own);
       return NULL;
     }
+    const char *net_refusal = NULL;
     for (size_t i = 0; i < value->v.arr.len; i++) {
       ScrDyn *item = value->v.arr.items[i];
       if (item && scr_worker_is_marked_untransferable(item)) {
@@ -671,6 +713,11 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
        * ArrayBuffer or SharedArrayBuffer keeps the documented refusal. */
       if (item && item->kind == SCR_DYN_HANDLE && item->v.handle.tag == SCR_DYNH_MESSAGE_PORT) {
         const ScrWorkerView *port_view = item->v.handle.ptr;
+        if (source != NULL && port_view == source) {
+          scr_dyn_release(own);
+          scr_throw_domex("DataCloneError", "Transfer list contains source port");
+          return NULL;
+        }
         if (port_view->detached || port_view->closed) {
           scr_dyn_release(own);
           scr_throw_domex("DataCloneError", "MessagePort in transfer list is already detached");
@@ -687,6 +734,24 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
           }
         }
         continue;
+      }
+      if (item != NULL && item->kind == SCR_DYN_HANDLE && scr_net_transfer_available()) {
+        bool refused = false;
+        const char *state_cls = NULL;
+        const char *name = scr_net_transfer_name(item, &refused, &state_cls);
+        if (name != NULL) {
+          for (size_t j = 0; j < i; j++) {
+            const ScrDyn *earlier = value->v.arr.items[j];
+            if (earlier && earlier->kind == SCR_DYN_HANDLE && earlier->v.handle.tag == item->v.handle.tag &&
+                earlier->v.handle.ptr == item->v.handle.ptr) {
+              scr_dyn_release(own);
+              scr_worker_throw_net_duplicate(name);
+              return NULL;
+            }
+          }
+          if (refused && net_refusal == NULL) net_refusal = state_cls;
+          continue;
+        }
       }
 #ifdef SCR_JS_OBJECT_MODEL
       /* A listed buffer: Node refuses a shared one as invalid and a
@@ -724,6 +789,11 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
       scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
       return NULL;
     }
+    if (net_refusal != NULL) {
+      scr_dyn_release(own);
+      scr_worker_throw_net_untransferable(net_refusal);
+      return NULL;
+    }
     ScrDyn *result = scr_dyn_retain(value);
     scr_dyn_release(own);
     return result;
@@ -740,16 +810,9 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
   return NULL;
 }
 
-static ScrDyn *scr_worker_transfer_list(ScrDyn *arg) {
-  return scr_worker_transfer_list_form(arg, SCR_TRANSFER_POST);
-}
-
-static bool scr_worker_transfer_has(const ScrDyn *transfer, const ScrWorkerView *view) {
-  for (size_t i = 0; i < transfer->v.arr.len; i++) {
-    const ScrDyn *item = transfer->v.arr.items[i];
-    if (item && item->kind == SCR_DYN_HANDLE && item->v.handle.ptr == view) return true;
-  }
-  return false;
+/* postMessage's transfer list: the posting port may not list itself. */
+static ScrDyn *scr_worker_transfer_list(ScrDyn *arg, const ScrWorkerView *source) {
+  return scr_worker_transfer_list_form(arg, SCR_TRANSFER_POST, source);
 }
 
 /* Whether a method name is `name`: first characters compare inline, so
@@ -1123,13 +1186,8 @@ static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *metho
       }
       return NULL;
     }
-    ScrDyn *transfer = argc > 1 ? scr_worker_transfer_list(args[1]) : NULL;
+    ScrDyn *transfer = argc > 1 ? scr_worker_transfer_list(args[1], view) : NULL;
     if (scr_exc_pending()) return NULL;
-    if (transfer && scr_worker_transfer_has(transfer, view)) {
-      scr_dyn_release(transfer);
-      scr_throw_domex("DataCloneError", "Transfer list contains source port");
-      return NULL;
-    }
     /* Node's self-post case: the transfer list names this port's entangled
      * other end, so a transfer loses the channel. The warning follows a
      * transfer that actually happened (a clone that fails leaves the
@@ -2845,6 +2903,22 @@ static void scr_worker_publish_thread(ScrDyn *worker) {
   scr_dyn_release(message);
 }
 
+/* The 'worker' process event: Node queues process.emit('worker', this) on
+ * the nextTick queue at the end of the constructor, so the delivery runs in
+ * the AsyncLocalStorage store active at construction. */
+static void scr_worker_notify_tick(ScrClosure *self) {
+  ScrDyn *handle = scr_box_get_ref(self->caps[0]);
+  scr_process_emit_worker(handle);
+  scr_dyn_release(handle);
+}
+
+static void scr_worker_notify_created(ScrDyn *handle) {
+  ScrClosure *tick = scr_closure_new((void *)&scr_worker_notify_tick, 1);
+  tick->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
+  scr_box_set_ref(tick->caps[0], scr_dyn_retain(handle));
+  scr_next_tick(tick);
+}
+
 static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *options) {
   if (!scr_worker_events_install()) return NULL;
   /* Node's constructor converts options.argv with String() first and then
@@ -2915,7 +2989,7 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   /* Both streams are captured: one the options did not ask for is piped to
    * the process's own output by the dispatcher, as Node pipes it. */
   capture |= 3;
-  ScrDyn *transfer = scr_worker_transfer_list_form(transfer_list, SCR_TRANSFER_WORKER);
+  ScrDyn *transfer = scr_worker_transfer_list_form(transfer_list, SCR_TRANSFER_WORKER, NULL);
   if (scr_exc_pending()) goto done;
   bool environment_data;
   ScrMessage *wire = scr_worker_start_message(data, transfer, &environment_data);
@@ -2943,6 +3017,7 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   scr_worker_views = view;
   handle = scr_dyn_new_handle(view, SCR_DYNH_WORKER);
   scr_worker_publish_thread(handle);
+  scr_worker_notify_created(handle);
 done:
   scr_context_env_release(environment);
   scr_str_release(thread_name);

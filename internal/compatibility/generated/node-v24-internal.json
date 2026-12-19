@@ -2097,6 +2097,7 @@
           "tests/corpus/7391-als-response-end-and-finished.mjs",
           "tests/corpus/async-hooks-execution-ids.cjs",
           "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs",
           "tests/corpus/async-local-storage-audit.cjs",
           "tests/corpus/async-resource-destroy-scope.cjs",
           "tests/corpus/async-resource-worker-exit.cjs",
@@ -2320,7 +2321,8 @@
         "evidence": "compiler-feature:async_hooks.init",
         "tests": [
           "tests/corpus/async-hooks-execution-ids.cjs",
-          "tests/corpus/async-hooks-execution-resource.cjs"
+          "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -2347,7 +2349,8 @@
         "evidence": "compiler-feature:async_hooks.type",
         "tests": [
           "tests/corpus/async-hooks-execution-ids.cjs",
-          "tests/corpus/async-hooks-execution-resource.cjs"
+          "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -2374,7 +2377,8 @@
         "evidence": "compiler-feature:async_hooks.triggerAsyncId",
         "tests": [
           "tests/corpus/async-hooks-execution-ids.cjs",
-          "tests/corpus/async-hooks-execution-resource.cjs"
+          "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -2401,7 +2405,8 @@
         "evidence": "compiler-feature:async_hooks.resource",
         "tests": [
           "tests/corpus/async-hooks-execution-ids.cjs",
-          "tests/corpus/async-hooks-execution-resource.cjs"
+          "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -2451,7 +2456,8 @@
         "evidence": "compiler-feature:async_hooks.before",
         "tests": [
           "tests/corpus/async-hooks-execution-ids.cjs",
-          "tests/corpus/async-hooks-execution-resource.cjs"
+          "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -2478,7 +2484,8 @@
         "evidence": "compiler-feature:async_hooks.after",
         "tests": [
           "tests/corpus/async-hooks-execution-ids.cjs",
-          "tests/corpus/async-hooks-execution-resource.cjs"
+          "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -2505,7 +2512,8 @@
         "evidence": "compiler-feature:async_hooks.destroy",
         "tests": [
           "tests/corpus/async-hooks-execution-ids.cjs",
-          "tests/corpus/async-hooks-execution-resource.cjs"
+          "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -2532,7 +2540,8 @@
         "evidence": "compiler-feature:async_hooks.promiseResolve",
         "tests": [
           "tests/corpus/async-hooks-execution-ids.cjs",
-          "tests/corpus/async-hooks-execution-resource.cjs"
+          "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -2610,7 +2619,8 @@
         "status": "partial",
         "evidence": "compiler-feature:async_hooks.async_hooks.executionAsyncResource",
         "tests": [
-          "tests/corpus/async-hooks-execution-resource.cjs"
+          "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -2637,7 +2647,8 @@
         "evidence": "compiler-feature:async_hooks.async_hooks.executionAsyncId",
         "tests": [
           "tests/corpus/async-hooks-execution-ids.cjs",
-          "tests/corpus/async-hooks-execution-resource.cjs"
+          "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -2664,7 +2675,8 @@
         "evidence": "compiler-feature:async_hooks.async_hooks.triggerAsyncId",
         "tests": [
           "tests/corpus/async-hooks-execution-ids.cjs",
-          "tests/corpus/async-hooks-execution-resource.cjs"
+          "tests/corpus/async-hooks-execution-resource.cjs",
+          "tests/corpus/async-hooks-resource-kinds.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -12105,6 +12117,7 @@
           "tests/corpus/child-shell-separate-args.ts",
           "tests/corpus/child-spawn-options-dynamic.cjs",
           "tests/corpus/child-spawn-signal.ts",
+          "tests/corpus/child-spawn-sync-dynamic-options.ts",
           "tests/corpus/child-spawn-sync-encodings.ts",
           "tests/corpus/child-spawn-timeout-overflow.ts",
           "tests/corpus/child-spawn-timeout.ts",
@@ -12292,6 +12305,7 @@
           "tests/corpus/child-exec-sync-buffer.ts",
           "tests/corpus/child-exec-sync-encodings.ts",
           "tests/corpus/child-spawn-sync-encodings.ts",
+          "tests/corpus/child-spawn-sync-dynamic-options.ts",
           "tests/corpus/child-spawn-timeout.ts",
           "tests/corpus/child-spawn-signal.ts",
           "tests/corpus/child-spawn-timeout-overflow.ts",
@@ -12415,6 +12429,7 @@
           "tests/corpus/child-exec-sync-buffer.ts",
           "tests/corpus/child-exec-sync-encodings.ts",
           "tests/corpus/child-spawn-sync-encodings.ts",
+          "tests/corpus/child-spawn-sync-dynamic-options.ts",
           "tests/corpus/child-spawn-timeout.ts",
           "tests/corpus/child-spawn-signal.ts",
           "tests/corpus/child-spawn-timeout-overflow.ts",
@@ -12462,6 +12477,7 @@
           "tests/corpus/child-exec-sync-buffer.ts",
           "tests/corpus/child-exec-sync-encodings.ts",
           "tests/corpus/child-spawn-sync-encodings.ts",
+          "tests/corpus/child-spawn-sync-dynamic-options.ts",
           "tests/corpus/child-spawn-timeout.ts",
           "tests/corpus/child-spawn-signal.ts",
           "tests/corpus/child-spawn-timeout-overflow.ts",
@@ -12509,6 +12525,7 @@
           "tests/corpus/child-exec-sync-buffer.ts",
           "tests/corpus/child-exec-sync-encodings.ts",
           "tests/corpus/child-spawn-sync-encodings.ts",
+          "tests/corpus/child-spawn-sync-dynamic-options.ts",
           "tests/corpus/child-spawn-timeout.ts",
           "tests/corpus/child-spawn-signal.ts",
           "tests/corpus/child-spawn-timeout-overflow.ts",
@@ -35279,9 +35296,14 @@
           "tests/corpus/sqlite-errors.ts",
           "tests/corpus/sqlite-value-types.ts",
           "tests/corpus/stream-end-already-finished.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-unreflected.mjs",
+          "tests/corpus/stream-to-async-streamable-unreflected.ts",
           "tests/corpus/tls-check-server-identity.ts",
           "tests/corpus/web-stream-readable-untyped.mjs",
           "tests/corpus/worker-cpu-usage.ts",
+          "tests/corpus/worker-port-closed-and-net-transfer-guard.ts",
           "tests/corpus/zlib-codec-invalid-params.cjs",
           "tests/corpus/zstd-compress.cjs",
           "tests/diagnostics/compat-absent-node-apis.ts",
@@ -41776,8 +41798,14 @@
       "anchor": "err_stream_iter_missing_flag",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_STREAM_ITER_MISSING_FLAG"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_STREAM_ITER_MISSING_FLAG",
+        "tests": [
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-unreflected.mjs",
+          "tests/corpus/stream-to-async-streamable-unreflected.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -43069,8 +43097,11 @@
       "anchor": "err_worker_handle_not_transferable",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_HANDLE_NOT_TRANSFERABLE"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_WORKER_HANDLE_NOT_TRANSFERABLE",
+        "tests": [
+          "tests/corpus/worker-port-closed-and-net-transfer-guard.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -56582,6 +56613,7 @@
           "tests/corpus/9993-resource-timing-buffered.ts",
           "tests/corpus/9996-resource-timing.ts",
           "tests/corpus/abort-signal-static-handles.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/buffer-atob-btoa.js",
           "tests/corpus/cjs-exports-binding/main.cjs",
           "tests/corpus/compat-cjs-module-globals/main.cjs",
@@ -56592,6 +56624,10 @@
           "tests/corpus/compat-web-stream-members.ts",
           "tests/corpus/fetch-headers-copy-cache.ts",
           "tests/corpus/fetch-headers-set-cookie-iteration.ts",
+          "tests/corpus/globals-navigator-language-lowercase-tag.mjs",
+          "tests/corpus/globals-navigator-language-script.ts",
+          "tests/corpus/globals-navigator-language-variant-modifier.mjs",
+          "tests/corpus/globals-navigator-language-variant.ts",
           "tests/corpus/globals-navigator.ts",
           "tests/corpus/headers-static-accessors.ts",
           "tests/corpus/js-abort-portable.js",
@@ -56626,6 +56662,8 @@
           "tests/corpus/webassembly-spec-int/main.mjs",
           "tests/corpus/webassembly-spec-memory/main.mjs",
           "tests/corpus/webassembly-spec-table/main.mjs",
+          "tests/corpus/webassembly-tag-exception-cycle.ts",
+          "tests/corpus/webassembly-tag-exception.ts",
           "tests/corpus/webassembly-typed.ts",
           "tests/corpus/webassembly-worker.ts",
           "tests/corpus/webassembly-wpt-jsapi.mjs",
@@ -58252,7 +58290,9 @@
           "tests/corpus/webassembly-spec-imports/main.mjs",
           "tests/corpus/webassembly-jsapi.mjs",
           "tests/corpus/webassembly-wpt-jsapi.mjs",
-          "tests/corpus/webassembly-dylink/main.mjs"
+          "tests/corpus/webassembly-dylink/main.mjs",
+          "tests/corpus/webassembly-tag-exception.ts",
+          "tests/corpus/webassembly-tag-exception-cycle.ts"
         ]
       },
       "anchorSource": "exact"
@@ -58278,6 +58318,7 @@
         "status": "partial",
         "evidence": "compiler-feature:globals.WebSocket",
         "tests": [
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/websocket-echo.ts",
           "tests/corpus/websocket-validation.mjs"
         ]
@@ -58701,9 +58742,10 @@
         "evidence": "compiler-feature:globals.structuredClone",
         "tests": [
           "tests/corpus/2283-structured-clone.cjs",
-          "tests/corpus/structured-clone-regexp.ts",
           "tests/corpus/5324-structured-clone-documents.ts",
-          "tests/corpus/9917-structured-clone-errors.ts"
+          "tests/corpus/9917-structured-clone-errors.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/structured-clone-regexp.ts"
         ]
       },
       "anchorSource": "exact"
@@ -59066,6 +59108,10 @@
         "tests": [
           "tests/corpus/8162-navigator-global.cjs",
           "tests/corpus/globals-navigator.ts",
+          "tests/corpus/globals-navigator-language-script.ts",
+          "tests/corpus/globals-navigator-language-lowercase-tag.mjs",
+          "tests/corpus/globals-navigator-language-variant.ts",
+          "tests/corpus/globals-navigator-language-variant-modifier.mjs",
           "tests/fixtures/node-types/navigator.ts"
         ]
       },
@@ -59094,6 +59140,10 @@
         "tests": [
           "tests/corpus/8162-navigator-global.cjs",
           "tests/corpus/globals-navigator.ts",
+          "tests/corpus/globals-navigator-language-script.ts",
+          "tests/corpus/globals-navigator-language-lowercase-tag.mjs",
+          "tests/corpus/globals-navigator-language-variant.ts",
+          "tests/corpus/globals-navigator-language-variant-modifier.mjs",
           "tests/fixtures/node-types/navigator.ts"
         ]
       },
@@ -64382,6 +64432,8 @@
           "tests/corpus/compat-http2-event-order.mjs",
           "tests/corpus/compat-http2-headers.mjs",
           "tests/corpus/compat-http2-ping-settings.mjs",
+          "tests/corpus/compat-http2-respond-source.mjs",
+          "tests/corpus/compat-http2-respond-source.ts",
           "tests/corpus/compat-http2-settings.mjs",
           "tests/corpus/compat-http2-state.mjs",
           "tests/corpus/http2-allow-http1-check-continue.ts",
@@ -65922,7 +65974,9 @@
           "tests/corpus/http2-stream-controls.ts",
           "tests/corpus/http2-stream-timeout-file.ts",
           "tests/corpus/http2-stream-timeout-idle.ts",
-          "tests/corpus/http2-stream-timeout-stalled.ts"
+          "tests/corpus/http2-stream-timeout-stalled.ts",
+          "tests/corpus/compat-http2-respond-source.ts",
+          "tests/corpus/compat-http2-respond-source.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -65951,7 +66005,9 @@
           "tests/corpus/http2-stream-controls.ts",
           "tests/corpus/http2-stream-timeout-file.ts",
           "tests/corpus/http2-stream-timeout-idle.ts",
-          "tests/corpus/http2-stream-timeout-stalled.ts"
+          "tests/corpus/http2-stream-timeout-stalled.ts",
+          "tests/corpus/compat-http2-respond-source.ts",
+          "tests/corpus/compat-http2-respond-source.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -66453,7 +66509,9 @@
           "tests/corpus/http2-stream-controls.ts",
           "tests/corpus/http2-stream-timeout-file.ts",
           "tests/corpus/http2-stream-timeout-idle.ts",
-          "tests/corpus/http2-stream-timeout-stalled.ts"
+          "tests/corpus/http2-stream-timeout-stalled.ts",
+          "tests/corpus/compat-http2-respond-source.ts",
+          "tests/corpus/compat-http2-respond-source.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -66785,7 +66843,9 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.http2stream.respondWithFD",
         "tests": [
-          "tests/corpus/http2-respond-with-file/main.ts"
+          "tests/corpus/http2-respond-with-file/main.ts",
+          "tests/corpus/compat-http2-respond-source.ts",
+          "tests/corpus/compat-http2-respond-source.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -66811,7 +66871,9 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.http2stream.respondWithFile",
         "tests": [
-          "tests/corpus/http2-respond-with-file/main.ts"
+          "tests/corpus/http2-respond-with-file/main.ts",
+          "tests/corpus/compat-http2-respond-source.ts",
+          "tests/corpus/compat-http2-respond-source.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -72989,6 +73051,7 @@
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-require-esm/main.cjs",
           "tests/corpus/module-require-extensions/main.cjs"
         ]
@@ -73176,7 +73239,8 @@
         "evidence": "compiler-feature:modules.module",
         "tests": [
           "tests/corpus/cjs-module-object-metadata/main.cjs",
-          "tests/corpus/module-class-instance/main.cjs"
+          "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -73296,6 +73360,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73385,7 +73450,8 @@
         "evidence": "compiler-feature:modules.module",
         "tests": [
           "tests/corpus/cjs-module-object-metadata/main.cjs",
-          "tests/corpus/module-class-instance/main.cjs"
+          "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -73449,6 +73515,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73583,6 +73650,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73615,6 +73683,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73647,6 +73716,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73679,6 +73749,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73711,6 +73782,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73743,6 +73815,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -73775,6 +73848,7 @@
           "tests/corpus/cjs-module-object-metadata/main.cjs",
           "tests/corpus/module-children-dynamic-fields/main.cjs",
           "tests/corpus/module-class-instance/main.cjs",
+          "tests/corpus/module-prototype-members/main.cjs",
           "tests/corpus/module-class-statics/main.cjs",
           "tests/corpus/module-class-dynamic-statics/main.cjs",
           "tests/corpus/module-class-awaited-receiver/main.mjs"
@@ -77692,6 +77766,7 @@
           "tests/corpus/net-create-server-options.ts",
           "tests/corpus/net-is-ip-inputs.ts",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-paused-socket-exit.cjs",
@@ -78447,6 +78522,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78502,6 +78578,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78527,6 +78604,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78552,6 +78630,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -82073,6 +82152,8 @@
           "tests/corpus/perf-entry-globals.cjs",
           "tests/corpus/perf-entry-object-tag.ts",
           "tests/corpus/perf-event-loop-utilization.ts",
+          "tests/corpus/perf-histogram-dispose.mjs",
+          "tests/corpus/perf-histogram-dispose.ts",
           "tests/corpus/perf-histogram-ewma.ts",
           "tests/corpus/perf-histogram-inference.ts",
           "tests/corpus/perf-hooks-event-loop-histogram.ts",
@@ -82083,6 +82164,7 @@
           "tests/corpus/perf-loop-metrics-sync.ts",
           "tests/corpus/perf-loop-metrics-timer.ts",
           "tests/corpus/perf-loop-metrics-turns.ts",
+          "tests/corpus/perf-node-entry-flags-kind.ts",
           "tests/corpus/perf-node-timing-dyn.cjs",
           "tests/corpus/perf-node-timing-receiver.ts",
           "tests/corpus/perf-node-timing.ts",
@@ -82709,7 +82791,8 @@
         "status": "partial",
         "evidence": "compiler-feature:perf_hooks.PerformanceNodeEntry",
         "tests": [
-          "tests/corpus/9976-timerify.js"
+          "tests/corpus/9976-timerify.js",
+          "tests/corpus/perf-node-entry-flags-kind.ts"
         ]
       },
       "anchorSource": "exact"
@@ -85231,8 +85314,12 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:perf_hooks"
+        "status": "supported",
+        "evidence": "compiler-feature:perf_hooks.histogram",
+        "tests": [
+          "tests/corpus/perf-histogram-dispose.ts",
+          "tests/corpus/perf-histogram-dispose.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -86616,6 +86703,9 @@
           "tests/corpus/process-versions-storage.ts",
           "tests/corpus/process-warning-events.cjs",
           "tests/corpus/process-warning-trace-flags.ts",
+          "tests/corpus/process-worker-event-nested.ts",
+          "tests/corpus/process-worker-event-untyped.mjs",
+          "tests/corpus/process-worker-event.ts",
           "tests/corpus/process-write-dynamic-chunks.ts",
           "tests/corpus/stdio-values.mjs",
           "tests/corpus/stdio-write-errors.mjs",
@@ -87001,10 +87091,12 @@
       "anchor": "event-worker",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:process.'worker'",
         "tests": [
-          "tests/diagnostics/compat-absent-node-apis.ts"
+          "tests/corpus/process-worker-event.ts",
+          "tests/corpus/process-worker-event-untyped.mjs",
+          "tests/corpus/process-worker-event-nested.ts"
         ]
       },
       "anchorSource": "exact"
@@ -94837,6 +94929,8 @@
           "tests/corpus/stream-reader-iterator.mjs",
           "tests/corpus/stream-set-default-hwm.ts",
           "tests/corpus/stream-set-encoding-hwm.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
           "tests/corpus/stream-web-predicates-js.cjs",
           "tests/corpus/stream-web-predicates.ts",
           "tests/corpus/stream-wrap.ts",
@@ -97288,8 +97382,12 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:stream"
+        "status": "partial",
+        "evidence": "compiler-feature:stream.readable",
+        "tests": [
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -104730,6 +104828,7 @@
           "tests/corpus/tls-get-tls-ticket-dyn.mjs",
           "tests/corpus/tls-get-tls-ticket.ts",
           "tests/corpus/tls-handshake-events.ts",
+          "tests/corpus/tls-identity-keying-cipher-ephemeral.mjs",
           "tests/corpus/tls-keylog.ts",
           "tests/corpus/tls-server-class.ts",
           "tests/corpus/tls-server-keylog-capture.ts",
@@ -105778,12 +105877,13 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:tls.tlsSocket.exportKeyingMaterial",
         "tests": [
           "tests/corpus/tls-export-keying-material.ts",
           "tests/corpus/tls-export-keying-material-context.ts",
-          "tests/corpus/tls-export-keying-material-context-types.ts"
+          "tests/corpus/tls-export-keying-material-context-types.ts",
+          "tests/corpus/tls-identity-keying-cipher-ephemeral.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -105896,10 +105996,11 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:tls.tlsSocket.getEphemeralKeyInfo",
         "tests": [
-          "tests/corpus/tls-ephemeral-key-and-fragment.ts"
+          "tests/corpus/tls-ephemeral-key-and-fragment.ts",
+          "tests/corpus/tls-identity-keying-cipher-ephemeral.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -106350,7 +106451,8 @@
         "status": "partial",
         "evidence": "compiler-feature:tls.tlsSocket.setMaxSendFragment",
         "tests": [
-          "tests/corpus/tls-ephemeral-key-and-fragment.ts"
+          "tests/corpus/tls-ephemeral-key-and-fragment.ts",
+          "tests/corpus/tls-identity-keying-cipher-ephemeral.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -106977,11 +107079,12 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:tls.tls.checkServerIdentity",
         "tests": [
           "tests/corpus/tls-check-server-identity.ts",
-          "tests/corpus/tls-check-server-identity-malformed.ts"
+          "tests/corpus/tls-check-server-identity-malformed.ts",
+          "tests/corpus/tls-identity-keying-cipher-ephemeral.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -107771,10 +107874,13 @@
         "tests": [
           "tests/corpus/1448-stream-columns.ts",
           "tests/corpus/2992-stream-rows.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts",
           "tests/corpus/terminal-stream-properties.ts",
           "tests/corpus/tty-write-stream-color-methods.ts",
           "tests/corpus/tty-write-stream-cursor-methods.ts",
           "tests/fixtures/node-types/terminal-error-fields.ts",
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
           "tests/harness/terminal-geometry.test.ts",
           "tests/harness/tty-color-methods.test.ts",
           "tests/harness/tty-cursor-methods.test.ts"
@@ -107823,8 +107929,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:tty"
+        "status": "partial",
+        "evidence": "compiler-feature:tty.readStream.setRawMode",
+        "tests": [
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -107899,8 +108010,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:tty"
+        "status": "partial",
+        "evidence": "compiler-feature:tty.rawMode",
+        "tests": [
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -109832,6 +109948,7 @@
           "tests/corpus/5834-url-search-params-iterators-dynamic.mjs",
           "tests/corpus/9202-url-search-params-foreach-thisarg.ts",
           "tests/corpus/9206-url-revoke-object-url.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/compat-url-search-params.ts",
           "tests/corpus/node24-file-url-buffer.ts",
           "tests/corpus/node24-file-url-errors.js",
@@ -109859,6 +109976,7 @@
           "tests/corpus/urlpattern-constructor-value.mjs",
           "tests/corpus/urlpattern-constructor-value.ts",
           "tests/corpus/urlpattern-core.mjs",
+          "tests/corpus/urlpattern-member-surface.ts",
           "tests/corpus/urlpattern-syntax.mjs",
           "tests/fixtures/node-types/file-url-conversion.ts",
           "tests/fixtures/node-types/url-factories.ts",
@@ -110051,8 +110169,9 @@
         "status": "supported",
         "evidence": "compiler-feature:url.URL.createObjectURL",
         "tests": [
-          "tests/corpus/url-create-object-url.ts",
-          "tests/corpus/url-create-object-url-args.cjs"
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/url-create-object-url-args.cjs",
+          "tests/corpus/url-create-object-url.ts"
         ]
       },
       "anchorSource": "exact"
@@ -110078,9 +110197,10 @@
         "status": "supported",
         "evidence": "compiler-feature:url.URL.revokeObjectURL",
         "tests": [
-          "tests/corpus/url-factories.ts",
-          "tests/corpus/url-factories-js.js",
           "tests/corpus/9206-url-revoke-object-url.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/url-factories-js.js",
+          "tests/corpus/url-factories.ts",
           "tests/corpus/url-revoke-object-url-key.ts"
         ]
       },
@@ -110539,7 +110659,8 @@
           "tests/corpus/urlpattern-core.mjs",
           "tests/corpus/urlpattern-syntax.mjs",
           "tests/corpus/urlpattern-constructor-value.ts",
-          "tests/corpus/urlpattern-constructor-value.mjs"
+          "tests/corpus/urlpattern-constructor-value.mjs",
+          "tests/corpus/urlpattern-member-surface.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126392,6 +126513,7 @@
           "tests/corpus/5879-worker-stdin.ts",
           "tests/corpus/5990-worker-uncloneable.mjs",
           "tests/corpus/5991-worker-async-dispose.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/broadcast-channel-messageerror.ts",
           "tests/corpus/broadcast-channel-receive-message.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
@@ -126850,6 +126972,7 @@
           "tests/corpus/port-post-closed-queue-bound.mjs",
           "tests/corpus/port-post-closed-cross-thread-bound.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
@@ -127236,6 +127359,7 @@
           "tests/corpus/port-post-closed-queue-bound.mjs",
           "tests/corpus/port-post-closed-cross-thread-bound.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },

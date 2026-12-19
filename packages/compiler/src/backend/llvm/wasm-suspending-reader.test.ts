@@ -40,6 +40,25 @@ console.log(wrapped);
   expect(ir).toContain("@scr_wasm_set_suspending_reader");
 });
 
+test("a Suspending read through a stored namespace still registers the reader", async () => {
+  // The namespace in a local makes the member read a dynamic one, so the
+  // lowering cannot recognize the constructor at the site: the registration
+  // belongs to the program's two facts (it uses WebAssembly, and its classes
+  // can define `then`), not to a spelling.
+  const ir = await llvmFor(`
+class Rejecting {
+  then(_resolve: (value: number) => void, reject: (reason: Error) => void): void {
+    reject(new Error("rejected then"));
+  }
+}
+const namespace = WebAssembly;
+const Suspending = namespace.Suspending;
+const wrapped: unknown = new Suspending((): Rejecting => new Rejecting());
+console.log(wrapped);
+`);
+  expect(ir).toContain("@scr_wasm_set_suspending_reader");
+});
+
 test("a direct new WebAssembly.Suspending call carries its own reader", async () => {
   // The call site passes the reader itself, so nothing is registered at
   // startup and programs that never read the constructor as a value keep

@@ -36,6 +36,7 @@ import {
   typeReachesItself,
 } from "./lower-inspect.js";
 import { abstractEqualityExpr, abstractEqualitySupported } from "./abstract-equality.js";
+import { unitEffectStatements } from "./lower-exprs.js";
 import {
   BOOL,
   CAUGHT,
@@ -50,6 +51,7 @@ import {
   RUNTIME_ERROR_CLASSES,
   STRING,
   type SrcLoc,
+  UNDEFINED_T,
   VOID,
   isDynTypedRefType,
   isUnitType,
@@ -176,6 +178,15 @@ function recordedValue(lowerer: Lowerer, value: IrExpr | null, loc: SrcLoc): IrE
   };
 }
 
+/** The failure record a lowering emitted. */
+function isFailureRecord(stmt: IrStmt): boolean {
+  if (stmt.kind !== "if" || stmt.else_ !== null || stmt.then.length !== 1) return false;
+  const only = stmt.then[0]!;
+  return (
+    only.kind === "exprStmt" && only.expr.kind === "libCall" && only.expr.fn === "assert.record"
+  );
+}
+
 /** `if (failing) assert.record(actual, expected, operator)`. */
 function recordOnFailure(
   lowerer: Lowerer,
@@ -235,6 +246,131 @@ function notExpr(value: IrExpr, loc: SrcLoc): IrExpr {
   return { kind: "unary", op: "!", operand: value, type: BOOL, loc };
 }
 
+/** A unit-typed operand has no runtime value for the comparison to read,
+ * but Node still evaluates the argument: a call whose result is void, a
+ * `void` operator, or a comma expression can all carry effects. The
+ * expression's effects run here, as their own statements, so they happen
+ * once, in argument order, on the passing path too. */
+function evaluateUnitOperand(stmts: IrStmt[], value: IrExpr): void {
+  stmts.push(...unitEffectStatements(value));
+}
+
+/** The fresh unit value a comparison reads in place of a unit- or
+ * void-typed operand once evaluateUnitOperand ran its expression. */
+function unitOperandValue(type: IrType, loc: SrcLoc): IrExpr {
+  return {
+    kind: "unitLit",
+    unit: type.kind === "nullT" ? "null" : "undefined",
+    type: type.kind === "nullT" ? type : UNDEFINED_T,
+    loc,
+  };
+}
+
+/** A null, undefined or void value: an operand a comparison reaches no
+ * runtime value through, though Node still evaluates its expression. */
+function isUnitOperandType(t: IrType): boolean {
+  return isUnitType(t) || t.kind === "void";
+}
+
+/** The checked-dynamic null or undefined a unit type crosses as. */
+function unitDynOf(type: IrType, loc: SrcLoc): IrExpr {
+  return { kind: "dynFrom", value: unitOperandValue(type, loc), type: DYN, loc };
+}
+
+/** A unit operand as the checked-dynamic value a runtime comparison reads:
+ * its expression runs at the argument's own position, and the boxed value
+ * is a fresh null or undefined. */
+function boxUnitOperand(value: IrExpr): IrExpr {
+  const boxed = unitDynOf(value.type, value.loc);
+  const stmts = unitEffectStatements(value);
+  return stmts.length === 0
+    ? boxed
+    : { kind: "seqExpr", stmts, result: boxed, type: DYN, loc: value.loc };
+}
+
+/** `stmts` ahead of `result`, or `result` alone when nothing was
+ * stabilized. */
+function sequenced(stmts: IrStmt[], result: IrExpr, loc: SrcLoc): IrExpr {
+  return stmts.length === 0 ? result : { kind: "seqExpr", stmts, result, type: result.type, loc };
+}
+
+/** An operand held for a checked-dynamic copy made later: its expression
+ * runs here, in argument order, and a reference-valued operand stays a
+ * reference, so an argument that mutates it is visible afterwards, as it is
+ * in Node. */
+function holdOperand(
+  lowerer: Lowerer,
+  stmts: IrStmt[],
+  value: IrExpr,
+  name: string,
+  loc: SrcLoc,
+): IrExpr {
+  if (isUnitOperandType(value.type)) {
+    evaluateUnitOperand(stmts, value);
+    return unitOperandValue(value.type, loc);
+  }
+  const local = lowerer.declareHiddenLocal(name, value.type);
+  stmts.push({ kind: "varDecl", localId: local.id, init: value, loc });
+  return varRef(local.id, value.type, loc);
+}
+
+/** The statements a lowering performs after the message: Node evaluates
+ * every argument, the message included, before it builds the error, so the
+ * checked-dynamic copies of the operands are made there. Without a value
+ * message they are the lowering's own statements. */
+function afterMessage(stmts: IrStmt[], stmt: IrStmt): void {
+  (valueMessage?.after ?? stmts).push(stmt);
+}
+
+/** Whether a message argument can run code when it is evaluated: anything
+ * but an absent message, `undefined`, or a string or template literal
+ * without substitutions. */
+function messageMayRunCode(node: ts.Expression | undefined): boolean {
+  if (node === undefined) return false;
+  if (ts.isIdentifier(node) && node.text === "undefined") return false;
+  return !ts.isStringLiteral(node) && !ts.isNoSubstitutionTemplateLiteral(node);
+}
+
+/** A typed deep comparison's verdict, computed after a registered
+ * (non-string) message ran: Node evaluates every argument before it
+ * compares, so a message that mutates an operand changes the verdict. The
+ * operands are held locals by then, so only the comparison moves. Without a
+ * registered message the message already ran ahead of the call. */
+function verdictAfterMessage(lowerer: Lowerer, stmts: IrStmt[], check: IrExpr): IrExpr {
+  if (valueMessage === null || check.kind !== "libCall") return check;
+  const [verdict, ...rest] = check.args;
+  const local = lowerer.declareHiddenLocal("%assertDeepVerdict", BOOL);
+  afterMessage(stmts, { kind: "varDecl", localId: local.id, init: verdict!, loc: check.loc });
+  return { ...check, args: [varRef(local.id, BOOL, check.loc), ...rest] };
+}
+
+/** A typed strict deep comparison whose message can run code: Node
+ * evaluates both operands, then the message, then compares, so a message
+ * that mutates an operand changes the verdict. The operands are held in
+ * locals, the message runs after them, and the comparison after it. A
+ * message that cannot run code keeps the direct call. */
+function strictDeepCheck(
+  lowerer: Lowerer,
+  messageNode: ts.Expression | undefined,
+  a: IrExpr,
+  b: IrExpr,
+  msg: IrExpr,
+  check: (a: IrExpr, b: IrExpr, msg: IrExpr) => IrExpr,
+  loc: SrcLoc,
+): IrExpr {
+  if (!messageMayRunCode(messageNode)) return check(a, b, msg);
+  const stmts: IrStmt[] = [];
+  const aValue = holdOperand(lowerer, stmts, a, "%assertDeepA", loc);
+  const bValue = holdOperand(lowerer, stmts, b, "%assertDeepB", loc);
+  const message =
+    valueMessage === null ? stableValue(lowerer, stmts, msg, "%assertDeepMessage", loc) : msg;
+  return sequenced(
+    stmts,
+    verdictAfterMessage(lowerer, stmts, check(aValue, bValue, message)),
+    loc,
+  );
+}
+
 /** VOID/never results are usable as statements and concise arrow bodies
  * only (the lower-dgram stance): nothing downstream can consume them. */
 function requireStatementPosition(lowerer: Lowerer, call: ts.CallExpression, what: string): void {
@@ -259,6 +395,7 @@ let valueMessage: {
   text: string;
   fail: boolean;
   present: boolean;
+  after: IrStmt[];
 } | null = null;
 
 /** The optional trailing message argument: Node accepts a string or an
@@ -294,7 +431,7 @@ function lowerMessageArg(
   }
   const has = lowerer.declareHiddenLocal("assert.hasMessage", BOOL);
   const text = lowerer.declareHiddenLocal("assert.messageText", STRING);
-  valueMessage = { value, has: has.id, text: text.id, fail, present };
+  valueMessage = { value, has: has.id, text: text.id, fail, present, after: [] };
   return { msg: varRef(text.id, STRING, loc), hasMsg: varRef(has.id, BOOL, loc) };
 }
 
@@ -320,6 +457,7 @@ function withValueMessage(
       text: string;
       fail: boolean;
       present: boolean;
+      after: IrStmt[];
     } | null;
     if (lowered === null || message === null) return lowered;
     // assert.ok's statements evaluate the value first; its call is last.
@@ -342,6 +480,13 @@ function withValueMessage(
     const args = call.args.map((arg, index) =>
       mentions(arg) ? arg : stableValue(lowerer, stmts, arg, `assert.arg${index}`, loc),
     );
+    // Node records the failure's actual, expected and operator after every
+    // argument has run, the message included: a message that runs an
+    // assertion of its own must not leave the outer failure's record stale
+    // or cleared. The lowering emits the record among its statements, so it
+    // moves behind the message setup here.
+    const records = stmts.filter(isFailureRecord);
+    for (const record of records) stmts.splice(stmts.lastIndexOf(record), 1);
     const local = lowerer.declareHiddenLocal("assert.message", DYN);
     const value = varRef(local.id, DYN, loc);
     // The runtime reports a registered value: a truthy one for the other
@@ -372,31 +517,44 @@ function withValueMessage(
         },
         loc,
       },
-      {
-        kind: "if",
-        cond: registered,
-        then: [
-          {
-            kind: "exprStmt",
-            expr: {
-              kind: "libCall",
-              fn: "assert.messageValue",
-              args: [value, { kind: "dynTest", test: "error", value, type: BOOL, loc }],
-              type: VOID,
-              loc,
-            },
+    ];
+    // The runtime holds a registered message in one thread-local slot, and
+    // an assertion with its own registered message, run by a getter or a
+    // predicate the verdict reaches, overwrites and clears that slot. The
+    // message is evaluated and held above, in argument order, but registered
+    // only after the verdict, right before the statement or call that reads
+    // it.
+    const register: IrStmt = {
+      kind: "if",
+      cond: registered,
+      then: [
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "assert.messageValue",
+            args: [value, { kind: "dynTest", test: "error", value, type: BOOL, loc }],
+            type: VOID,
             loc,
           },
-        ],
-        else_: null,
-        loc,
-      },
-    ];
+          loc,
+        },
+      ],
+      else_: null,
+      loc,
+    };
     const setupAt = stmts.findIndex(
       (stmt) => !everyStmt(stmt, { stmt: () => true, expr: (each) => !messageRef(each) }),
     );
-    if (setupAt < 0) stmts.push(...setup);
-    else stmts.splice(setupAt, 0, ...setup);
+    if (setupAt < 0) {
+      stmts.push(...setup);
+      stmts.push(...records, ...message.after, register);
+    } else {
+      // A lowering whose failing branch is one of its own statements reads
+      // the message there: the registration goes right before it.
+      stmts.splice(setupAt, 0, ...setup, register);
+      stmts.push(...records, ...message.after);
+    }
     stmts.push({ kind: "exprStmt", expr: { ...call, args }, loc });
     return {
       kind: "seqExpr",
@@ -558,8 +716,14 @@ function lowerStrictNullable(
     loc,
   });
   const stmts: IrStmt[] = [];
+  /** Both operands are evaluated once, left to right, whatever the
+   * verdict: a unit- or void-typed side keeps its effects and the
+   * comparison reads a fresh unit. */
   const stabilize = (e: IrExpr, name: string): IrExpr => {
-    if (isUnitType(e.type)) return e;
+    if (isUnitOperandType(e.type)) {
+      evaluateUnitOperand(stmts, e);
+      return unitOperandValue(e.type, loc);
+    }
     const local = lowerer.declareHiddenLocal(name, e.type);
     stmts.push({ kind: "varDecl", localId: local.id, init: e, loc });
     return varRef(local.id, e.type, loc);
@@ -568,8 +732,13 @@ function lowerStrictNullable(
   const bValue = stabilize(b, "%assertStrictRight");
   let equal: IrExpr | null = null;
   if (!bothUnions) {
-    if (isUnitType(otherSide.type)) {
-      const tag = lowerer.armTag(unionId, otherSide.type);
+    if (isUnitOperandType(otherSide.type)) {
+      // A void-typed expression is undefined at run time, so it matches the
+      // union's undefined arm.
+      const tag = lowerer.armTag(
+        unionId,
+        otherSide.type.kind === "void" ? UNDEFINED_T : otherSide.type,
+      );
       equal = tag < 0 ? boolLit(false, loc) : holds(unionSide === a ? aValue : bValue, tag);
     } else {
       const matches = arms.filter((arm) => typeEquals(arm, otherSide.type));
@@ -738,13 +907,8 @@ function lowerAssertLooseEqual(
   const stmts: IrStmt[] = [];
   const stable = (value: IrExpr, name: string): IrExpr => {
     if (isUnitType(value.type)) {
-      if (value.kind !== "unitLit") stmts.push({ kind: "exprStmt", expr: value, loc });
-      return {
-        kind: "unitLit",
-        unit: value.type.kind === "nullT" ? "null" : "undefined",
-        type: value.type,
-        loc,
-      };
+      evaluateUnitOperand(stmts, value);
+      return unitOperandValue(value.type, loc);
     }
     const local = lowerer.declareHiddenLocal(name, value.type);
     stmts.push({ kind: "varDecl", localId: local.id, init: value, loc });
@@ -760,6 +924,12 @@ function lowerAssertLooseEqual(
     loc,
   );
   const failing = negated ? equal : notExpr(equal, loc);
+  const { msg, hasMsg } = lowerMessageArg(lowerer, expr.arguments.nodes[2], loc);
+  // The message is an argument like any other, so it runs before the record
+  // (a non-string one is registered by withValueMessage, whose setup the
+  // record follows).
+  const message =
+    valueMessage === null ? stableValue(lowerer, stmts, msg, "%assertLooseMessage", loc) : msg;
   stmts.push(recordOnFailure(lowerer, failing, a, b, negated ? "!=" : "==", loc));
   // The operands are inspected only for the failure message.
   const inspectOnFailure = (value: IrExpr): IrExpr => ({
@@ -772,11 +942,10 @@ function lowerAssertLooseEqual(
   });
   const actual = inspectOnFailure(a);
   const expected = inspectOnFailure(b);
-  const { msg, hasMsg } = lowerMessageArg(lowerer, expr.arguments.nodes[2], loc);
   const result: IrExpr = {
     kind: "libCall",
     fn: "assert.looseResult",
-    args: [equal, boolLit(negated, loc), actual, expected, msg, hasMsg],
+    args: [equal, boolLit(negated, loc), actual, expected, message, hasMsg],
     type: VOID,
     loc,
   };
@@ -857,13 +1026,21 @@ function lowerAssertLooseDeep(
   const aNode = expr.arguments.nodes[0]!;
   const bNode = expr.arguments.nodes[1]!;
   const { a, b } = lowerComparedOperands(lowerer, aNode, bNode, loc);
+  // Both operands run once, in order, and the message follows them. The
+  // checked-dynamic copies are made after that, as Node inspects the values
+  // when it builds the error, so a later argument's mutation is rendered.
+  const stmts: IrStmt[] = [];
+  const aValue = holdOperand(lowerer, stmts, a, "%assertLooseDeepA", loc);
+  const bValue = holdOperand(lowerer, stmts, b, "%assertLooseDeepB", loc);
   const { msg, hasMsg } = lowerMessageArg(lowerer, expr.arguments.nodes[2], loc);
+  const message =
+    valueMessage === null ? stableValue(lowerer, stmts, msg, "%assertLooseDeepMessage", loc) : msg;
   refuseUnrenderedDeepOperands(
     lowerer,
     surface,
     [
-      [a, aNode],
-      [b, bNode],
+      [aValue, aNode],
+      [bValue, bNode],
     ],
     "loose",
   );
@@ -872,7 +1049,7 @@ function lowerAssertLooseDeep(
     a.type.kind !== "dyn" &&
     // Functions box with their source names for the message.
     a.type.kind !== "func" &&
-    !isUnitType(a.type) &&
+    !isUnitOperandType(a.type) &&
     deepUnsupportedReason(lowerer, a.type, new Set()) === null &&
     !typeHasUnion(lowerer, a.type, new Set())
   ) {
@@ -892,21 +1069,64 @@ function lowerAssertLooseDeep(
             type: BOOL,
             loc,
           });
-    return deepCheckCall(lowerer, a, b, "loose", verdictOf, negated, msg, hasMsg, loc, "loose");
+    return sequenced(
+      stmts,
+      verdictAfterMessage(
+        lowerer,
+        stmts,
+        deepCheckCall(
+          lowerer,
+          aValue,
+          bValue,
+          "loose",
+          verdictOf,
+          negated,
+          message,
+          hasMsg,
+          loc,
+          "loose",
+        ),
+      ),
+      loc,
+    );
   }
-  return {
-    kind: "libCall",
-    fn: "assert.looseDeepDyn",
-    args: [
-      boxDeepOperand(lowerer, surface, a, aNode, a, b),
-      boxDeepOperand(lowerer, surface, b, bNode, a, b),
-      boolLit(negated, loc),
-      msg,
-      hasMsg,
-    ],
-    type: VOID,
+  return sequenced(
+    stmts,
+    {
+      kind: "libCall",
+      fn: "assert.looseDeepDyn",
+      args: [
+        boxAfterMessage(
+          lowerer,
+          surface,
+          stmts,
+          aValue,
+          aNode,
+          aValue,
+          bValue,
+          "%assertLooseDeepBoxA",
+          loc,
+        ),
+        boxAfterMessage(
+          lowerer,
+          surface,
+          stmts,
+          bValue,
+          bNode,
+          aValue,
+          bValue,
+          "%assertLooseDeepBoxB",
+          loc,
+        ),
+        boolLit(negated, loc),
+        message,
+        hasMsg,
+      ],
+      type: VOID,
+      loc,
+    },
     loc,
-  };
+  );
 }
 
 /** The operand types the checked-dynamic deep comparisons refuse: types
@@ -937,6 +1157,28 @@ function refuseUnrenderedDeepOperands(
   }
 }
 
+/** The checked-dynamic copy of a held operand, made where Node makes it:
+ * after every argument ran, so an argument that mutates the operand is
+ * rendered in the failure message. */
+function boxAfterMessage(
+  lowerer: Lowerer,
+  surface: string,
+  stmts: IrStmt[],
+  value: IrExpr,
+  node: ts.Expression,
+  a: IrExpr,
+  b: IrExpr,
+  name: string,
+  loc: SrcLoc,
+): IrExpr {
+  const boxed = boxDeepOperand(lowerer, surface, value, node, a, b);
+  // A checked-dynamic operand already is the reference the runtime reads.
+  if (boxed.kind !== "dynFrom") return boxed;
+  const local = lowerer.declareHiddenLocal(name, DYN);
+  afterMessage(stmts, { kind: "varDecl", localId: local.id, init: boxed, loc });
+  return varRef(local.id, DYN, loc);
+}
+
 /** An operand as the checked-dynamic value the runtime comparisons take;
  * a function boxes with its source name for the message. */
 function boxDeepOperand(
@@ -948,10 +1190,9 @@ function boxDeepOperand(
   b: IrExpr,
 ): IrExpr {
   if (e.type.kind === "dyn") return e;
+  if (isUnitOperandType(e.type)) return boxUnitOperand(e);
   const convertible =
-    e.kind === "unitLit" ||
-    (e.type.kind === "object" && e.type.className === "%Error") ||
-    lowerer.dynConvertible(e.type);
+    (e.type.kind === "object" && e.type.className === "%Error") || lowerer.dynConvertible(e.type);
   if (!convertible) {
     lowerer.noLowering(
       `${surface} of '${lowerer.fmt(a.type)}' and '${lowerer.fmt(b.type)}' values`,
@@ -981,48 +1222,95 @@ function lowerAssertPartialDeep(lowerer: Lowerer, expr: ts.CallExpression, loc: 
   const aNode = expr.arguments.nodes[0]!;
   const bNode = expr.arguments.nodes[1]!;
   const { a, b } = lowerComparedOperands(lowerer, aNode, bNode, loc);
+  // Both operands run once, in order, and the message follows them. The
+  // checked-dynamic copies are made after that, as Node inspects the values
+  // when it builds the error, so a later argument's mutation is rendered.
+  const stmts: IrStmt[] = [];
+  const aValue = holdOperand(lowerer, stmts, a, "%assertPartialA", loc);
+  const bValue = holdOperand(lowerer, stmts, b, "%assertPartialB", loc);
   const { msg, hasMsg } = lowerMessageArg(lowerer, expr.arguments.nodes[2], loc);
+  const message =
+    valueMessage === null ? stableValue(lowerer, stmts, msg, "%assertPartialMessage", loc) : msg;
   refuseUnrenderedDeepOperands(
     lowerer,
     surface,
     [
-      [a, aNode],
-      [b, bNode],
+      [aValue, aNode],
+      [bValue, bNode],
     ],
     "partial",
   );
-  const boxedA = boxDeepOperand(lowerer, surface, a, aNode, a, b);
-  const boxedB = boxDeepOperand(lowerer, surface, b, bNode, a, b);
   // Functions box with their source names for the message.
   if (
     a.type.kind !== "dyn" &&
     b.type.kind !== "dyn" &&
     a.type.kind !== "func" &&
-    b.type.kind !== "func"
+    b.type.kind !== "func" &&
+    !isUnitOperandType(a.type) &&
+    !isUnitOperandType(b.type)
   ) {
+    // The typed verdict never reads the checked-dynamic copies, but both
+    // operands must still convert into that tree: boxing them refuses the
+    // ones that cannot, and the copies themselves are not emitted.
+    boxDeepOperand(lowerer, surface, aValue, aNode, aValue, bValue);
+    boxDeepOperand(lowerer, surface, bValue, bNode, aValue, bValue);
     // Statically typed operands compare through the typed partial
     // comparison; only subtrees it does not cover cross into the
     // checked-dynamic tree.
-    return deepCheckCall(
-      lowerer,
-      a,
-      b,
-      "partial",
-      (x, y) => partialEqExpr(lowerer, x, y, loc),
-      false,
-      msg,
-      hasMsg,
+    return sequenced(
+      stmts,
+      verdictAfterMessage(
+        lowerer,
+        stmts,
+        deepCheckCall(
+          lowerer,
+          aValue,
+          bValue,
+          "partial",
+          (x, y) => partialEqExpr(lowerer, x, y, loc),
+          false,
+          message,
+          hasMsg,
+          loc,
+          "partial",
+        ),
+      ),
       loc,
-      "partial",
     );
   }
-  return {
-    kind: "libCall",
-    fn: "assert.partialDeepDyn",
-    args: [boxedA, boxedB, msg, hasMsg],
-    type: VOID,
+  const boxedA = boxAfterMessage(
+    lowerer,
+    surface,
+    stmts,
+    aValue,
+    aNode,
+    aValue,
+    bValue,
+    "%assertPartialBoxA",
     loc,
-  };
+  );
+  const boxedB = boxAfterMessage(
+    lowerer,
+    surface,
+    stmts,
+    bValue,
+    bNode,
+    aValue,
+    bValue,
+    "%assertPartialBoxB",
+    loc,
+  );
+  return sequenced(
+    stmts,
+    {
+      kind: "libCall",
+      fn: "assert.partialDeepDyn",
+      args: [boxedA, boxedB, message, hasMsg],
+      type: VOID,
+      loc,
+    },
+    loc,
+  );
 }
 
 const SCALAR_KINDS: ReadonlySet<string> = new Set(["f64", "string", "bool", "bigint", "symbol"]);
@@ -1357,7 +1645,24 @@ function lowerAssertOk(lowerer: Lowerer, expr: ts.CallExpression, loc: SrcLoc): 
   }
   const valueNode = expr.arguments.nodes[0]!;
   const stmts: IrStmt[] = [];
-  const value = stableValue(lowerer, stmts, lowerer.lowerExpr(valueNode), "%assertOkValue", loc);
+  const lowered = lowerer.lowerExpr(valueNode);
+  let value: IrExpr;
+  if (isUnitOperandType(lowered.type)) {
+    // A unit-typed operand has no standalone value to hold and is falsy by
+    // type: it runs for its effects, and the condition is a constant false.
+    evaluateUnitOperand(stmts, lowered);
+    value = unitOperandValue(lowered.type, loc);
+  } else if (lowered.kind === "varRef" && messageMayRunCode(expr.arguments.nodes[1])) {
+    // Node reads the value before it evaluates the message, so a message
+    // that reassigns the variable (`assert.ok(actual, (actual = true, "m"))`)
+    // must not change the verdict or the recorded actual: the value is held
+    // in a local of its own rather than read through the variable again.
+    const local = lowerer.declareHiddenLocal("%assertOkValue", lowered.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: lowered, loc });
+    value = varRef(local.id, lowered.type, loc);
+  } else {
+    value = stableValue(lowerer, stmts, lowered, "%assertOkValue", loc);
+  }
   const pass = stableValue(
     lowerer,
     stmts,
@@ -1393,7 +1698,12 @@ function lowerAssertOk(lowerer: Lowerer, expr: ts.CallExpression, loc: SrcLoc): 
     };
     generated = notExpr(lowered.hasMsg, loc);
   }
-  // Node's actual is the value, expected true, operator "==".
+  // Node evaluates every argument, the message included, before it records
+  // the failure's actual, expected and operator: a message that runs an
+  // assertion of its own must not leave this one's record stale. A
+  // registered (non-string) message is evaluated by withValueMessage, which
+  // puts its setup ahead of the record.
+  if (valueMessage === null) msg = stableValue(lowerer, stmts, msg, "%assertOkMessage", loc);
   stmts.push(recordOnFailure(lowerer, notExpr(pass, loc), value, boolLit(true, loc), "==", loc));
   const result: IrExpr = {
     kind: "libCall",
@@ -1685,6 +1995,7 @@ function lowerAssertEqual(
   ) {
     const box = (e: IrExpr, node: ts.Expression): IrExpr => {
       if (e.type.kind === "dyn") return e;
+      if (isUnitOperandType(e.type)) return boxUnitOperand(e);
       // A builtin module namespace crosses as its module object, whose
       // identity is the module's (`assert.strictEqual(path, path.posix)`).
       if (e.type.kind === "moduleNs") {
@@ -1818,21 +2129,30 @@ function lowerAssertEqual(
     }
     // The brand is the prototype; skipPrototype ignores it.
     const sameBrand = skipPrototype || brandA === brandB;
-    return deepCheckCall(
+    return strictDeepCheck(
       lowerer,
+      expr.arguments.nodes[2],
       a,
       b,
-      `bytes:${sameBrand}`,
-      (x, y) => ({
-        kind: "libCall",
-        fn: "assert.bytesDeepEq",
-        args: [x, y, boolLit(sameBrand, loc)],
-        type: BOOL,
-        loc,
-      }),
-      negated,
       msg,
-      hasMsg,
+      (x, y, message) =>
+        deepCheckCall(
+          lowerer,
+          x,
+          y,
+          `bytes:${sameBrand}`,
+          (p, q) => ({
+            kind: "libCall",
+            fn: "assert.bytesDeepEq",
+            args: [p, q, boolLit(sameBrand, loc)],
+            type: BOOL,
+            loc,
+          }),
+          negated,
+          message,
+          hasMsg,
+          loc,
+        ),
       loc,
     );
   }
@@ -1951,30 +2271,65 @@ function lowerAssertEqual(
       "deep equality lowers when both sides have the SAME static type — annotate or narrow one side",
     );
   }
-  if (isUnitType(a.type)) {
-    // undefined vs undefined / null vs null: trivially deep-equal.
-    return {
-      kind: "libCall",
-      fn: "assert.deepResult",
-      args: [boolLit(true, loc), boolLit(negated, loc), msg, hasMsg],
-      type: VOID,
-      loc,
-    };
+  if (isUnitOperandType(a.type)) {
+    // undefined vs undefined / null vs null: trivially deep-equal. Both
+    // arguments still run first, left to right: a void-typed call, a
+    // `void` operator or a comma expression has effects Node performs
+    // before the verdict.
+    const stmts: IrStmt[] = [];
+    evaluateUnitOperand(stmts, a);
+    evaluateUnitOperand(stmts, b);
+    // The negated form always fails. Crossing the operands as checked-dynamic
+    // undefineds makes the runtime record actual, expected and operator and
+    // render Node's "not to be strictly deep-equal to:\n\n<unit>" message;
+    // the passing form needs neither, so it keeps the bare verdict.
+    const verdict: IrExpr = negated
+      ? {
+          kind: "libCall",
+          fn: "assert.eqDyn",
+          args: [
+            unitDynOf(a.type, loc),
+            unitDynOf(b.type, loc),
+            boolLit(true, loc),
+            boolLit(true, loc),
+            msg,
+            hasMsg,
+          ],
+          type: VOID,
+          loc,
+        }
+      : {
+          kind: "libCall",
+          fn: "assert.deepResult",
+          args: [boolLit(true, loc), boolLit(false, loc), msg, hasMsg],
+          type: VOID,
+          loc,
+        };
+    return sequenced(stmts, verdict, loc);
   }
   const unsupported = deepUnsupportedReason(lowerer, a.type, new Set());
   if (unsupported !== null) {
     lowerer.noLowering(`${surface} of '${lowerer.fmt(a.type)}' values`, expr, unsupported);
   }
   const helper = deepEqHelper(lowerer, a.type, loc);
-  return deepCheckCall(
+  return strictDeepCheck(
     lowerer,
+    expr.arguments.nodes[2],
     a,
     b,
-    "deep",
-    (x, y) => ({ kind: "call", callee: helper, args: [x, y], type: BOOL, loc }),
-    negated,
     msg,
-    hasMsg,
+    (x, y, message) =>
+      deepCheckCall(
+        lowerer,
+        x,
+        y,
+        "deep",
+        (p, q) => ({ kind: "call", callee: helper, args: [p, q], type: BOOL, loc }),
+        negated,
+        message,
+        hasMsg,
+        loc,
+      ),
     loc,
   );
 }
@@ -3008,6 +3363,7 @@ function ifErrorLibFn(
   switch (t.kind) {
     case "undefinedT":
     case "nullT":
+    case "void":
       return "unit";
     case "f64":
       return "assert.ifErrorF64";
@@ -3040,22 +3396,33 @@ function lowerAssertIfError(lowerer: Lowerer, expr: ts.CallExpression, loc: SrcL
   }
   const argNode = expr.arguments.nodes[0]!;
   const argT = lowerer.mapTypeOf(lowerer.typeOf(argNode));
-  if (argT && isUnitType(argT)) {
-    // null/undefined can never throw, and a unit-typed expression has no
-    // standalone runtime value to evaluate — a passing assert.ok is the
-    // void-typed no-op.
-    return {
-      kind: "libCall",
-      fn: "assert.ok",
-      args: [
-        { kind: "boolLit", value: true, type: BOOL, loc },
-        { kind: "strLit", value: "", type: STRING, loc },
-        { kind: "boolLit", value: true, type: BOOL, loc },
-        { kind: "boolLit", value: false, type: BOOL, loc },
-      ],
-      type: VOID,
+  // A null or undefined argument can never throw, so the assertion passes
+  // quietly, but Node still evaluates the argument, and a unit-typed
+  // `check()`, `void` operator or comma expression can carry effects.
+  const passQuietly = (value: IrExpr | null): IrExpr => {
+    const stmts: IrStmt[] = [];
+    if (value !== null) evaluateUnitOperand(stmts, value);
+    return sequenced(
+      stmts,
+      {
+        kind: "libCall",
+        fn: "assert.ok",
+        args: [
+          { kind: "boolLit", value: true, type: BOOL, loc },
+          { kind: "strLit", value: "", type: STRING, loc },
+          { kind: "boolLit", value: true, type: BOOL, loc },
+          { kind: "boolLit", value: false, type: BOOL, loc },
+        ],
+        type: VOID,
+        loc,
+      },
       loc,
-    };
+    );
+  };
+  if (argT && isUnitType(argT)) {
+    // The unit operand runs once, in argument order, before the passing
+    // assertion.
+    return passQuietly(lowerer.lowerExpr(argNode));
   }
   const v = lowerer.lowerExpr(argNode);
   const fence = (t: IrType): never =>
@@ -3067,20 +3434,9 @@ function lowerAssertIfError(lowerer: Lowerer, expr: ts.CallExpression, loc: SrcL
   const direct = ifErrorLibFn(lowerer, v.type);
   if (direct === "unit") {
     // A unit-typed value that mapped through some other checker spelling:
-    // the same no-op (unreachable in practice — the mapTypeOf branch
-    // above catches unit checker types).
-    return {
-      kind: "libCall",
-      fn: "assert.ok",
-      args: [
-        { kind: "boolLit", value: true, type: BOOL, loc },
-        { kind: "strLit", value: "", type: STRING, loc },
-        { kind: "boolLit", value: true, type: BOOL, loc },
-        { kind: "boolLit", value: false, type: BOOL, loc },
-      ],
-      type: VOID,
-      loc,
-    };
+    // the same passing assertion, after the operand ran (unreachable in
+    // practice: the mapTypeOf branch above catches unit checker types).
+    return passQuietly(v);
   }
   if (direct !== null) return { kind: "libCall", fn: direct, args: [v], type: VOID, loc };
   // A checked-dynamic argument (test/common's mustSucceed wrapper — the

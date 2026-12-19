@@ -135,6 +135,72 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("handle_scope open=0 close=0");
       expect(text).toContain("escapable open=0 escape=0 twice=12 close=0");
       expect(text).toContain("last_error status=1/0 code=1 message=Invalid argument");
+      // PR 2: primitives, strings, symbols, BigInt and Dates round-trip.
+      expect(text).toContain("p2 types undef=0 null=1 bool=2/1 global=6/1");
+      expect(text).toContain("p2 numbers d=42.5 i32=-5 u32=4294967295 i64=-9007199254740991");
+      expect(text).toContain("p2 wrong_kinds num=6 bool=7");
+      expect(text).toContain("p2 utf8 bytes=6 text=héllo units=5 latin1bytes=5 trunc=3/hé");
+      expect(text).toContain("p2 utf16_pair bytes=4 value=😀");
+      expect(text).toContain("p2 latin1 bytes=5 value=café");
+      expect(text).toContain("p2 symbol type=5 distinct=0 interned=1");
+      expect(text).toContain(
+        "p2 bigint_i64 value=-42 lossless=1 u64=18446744073709551615 lossless=1 i64ofmax=-1 lossless=0",
+      );
+      expect(text).toContain(
+        "p2 bigint_words count=2 sign=0 w0=0123456789abcdef w1=fedcba9876543210",
+      );
+      expect(text).toContain("p2 bigint_negative sign=1 w0=0123456789abcdef w1=fedcba9876543210");
+      expect(text).toContain("p2 date is=1 ms=1700000000123 invalid_nan=1");
+      expect(text).toContain("p2 coerce zero_bool=0 str_num=42 num_str=42 num_obj=6");
+      // Conversion edges, asserted against Node's own answers: infinities
+      // convert to 0, Latin-1 takes the low byte of each UTF-16 unit, a
+      // buffer that ends mid-pair takes the high surrogate, and invalid
+      // UTF-8 is replaced per maximal subpart.
+      expect(text).toContain("p2b int64 0 0 0 9223372036854775807 -9223372036854775808");
+      expect(text).toContain("p2b latin1 copied=2 bytes=0034");
+      expect(text).toContain("p2b utf16 copied=2 u0=0061 u1=d83d");
+      // Malformed UTF-8, one line per case, labeled by the case's bytes so a
+      // new case never renumbers the others: a stray continuation, an
+      // overlong form, a truncated run, a truncated run that ends in a valid
+      // character, a bad continuation, a surrogate, a code point above
+      // U+10FFFF, a valid sequence followed by a surplus byte, an illegal
+      // lead byte, a lead cut by the explicit length, and NAPI_AUTO_LENGTH.
+      // Node's answers are the same lines (compared above);
+      // node_api_symbol_for registers the key its own decode names, so
+      // symbol_same is 1 throughout.
+      const utf8Cases = [
+        "p2b utf8[80] units=1 fffd",
+        "p2b utf8[c080] units=2 fffd fffd",
+        "p2b utf8[e08080] units=3 fffd fffd fffd",
+        "p2b utf8[e0a0] units=1 fffd",
+        "p2b utf8[f09080] units=1 fffd",
+        "p2b utf8[f09041] units=2 fffd 0041",
+        "p2b utf8[e0a041] units=2 fffd 0041",
+        "p2b utf8[e041] units=2 fffd 0041",
+        "p2b utf8[eda080] units=3 fffd fffd fffd",
+        "p2b utf8[f4908080] units=4 fffd fffd fffd fffd",
+        "p2b utf8[e18041] units=2 fffd 0041",
+        "p2b utf8[f09f4141] units=3 fffd 0041 0041",
+        "p2b utf8[8080] units=2 fffd fffd",
+        "p2b utf8[feff] units=2 fffd fffd",
+        "p2b utf8[f0808080] units=4 fffd fffd fffd fffd",
+        "p2b utf8[e0a08080] units=2 0800 fffd",
+        "p2b utf8[e180c2a9] units=2 fffd 00a9",
+        "p2b utf8[f09f92a98041] units=4 d83d dca9 fffd 0041",
+        "p2b utf8[e09f80] units=3 fffd fffd fffd",
+        "p2b utf8[f08fbfbf] units=4 fffd fffd fffd fffd",
+        "p2b utf8[c1bf41] units=3 fffd fffd 0041",
+        "p2b utf8[616263e0a0] units=4 0061 0062 0063 fffd",
+        "p2b utf8[c2] units=1 fffd",
+        "p2b utf8[f58284] units=3 fffd fffd fffd",
+        "p2b utf8[f58241] units=3 fffd fffd 0041",
+        "p2b utf8[f5] units=1 fffd",
+        "p2b utf8[f78284] units=3 fffd fffd fffd",
+      ];
+      for (const line of utf8Cases) expect(text).toContain(`${line} symbol_same=1`);
+      // Every case the fixture prints has an expectation above, so a case
+      // added to addon.c without one fails here.
+      expect(text.match(/p2b utf8\[[0-9a-f]+\] units=/g) ?? []).toHaveLength(utf8Cases.length);
     }
   });
 

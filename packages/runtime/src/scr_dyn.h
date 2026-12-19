@@ -1197,6 +1197,11 @@ ScrDyn *scr_dyn_obj_own_keys(const ScrDyn *v);
 ScrDyn *scr_dyn_own_keys(const ScrDyn *value);
 ScrDyn *scr_dyn_get_own_property_names(const ScrDyn *value);
 ScrDyn *scr_dyn_get_own_property_symbols(const ScrDyn *value);
+/* The object that holds `value`'s symbol-keyed properties (+1), or NULL when
+ * the value keeps none: an object, array and handle hold them on themselves, a
+ * function on its property object, and a byte view on its named-property
+ * table. Never throws. */
+ScrDyn *scr_dyn_symbol_table_of(const ScrDyn *value);
 /* The own property stored under a symbol key on an object (borrowed), or
  * NULL when it has none. */
 ScrDynEntry *scr_dyn_own_symbol_entry(const ScrDyn *object, const ScrDyn *key);
@@ -2327,6 +2332,8 @@ bool scr_dyn_array_prototype_element_fence(const ScrDyn *recv);
 bool scr_dyn_is_array_prototype(const ScrDyn *d);
 /* The builtin Object.prototype and Error.prototype singletons. */
 bool scr_dyn_is_object_prototype(const ScrDyn *d);
+bool scr_dyn_is_array_prototype(const ScrDyn *d);
+bool scr_dyn_is_error_prototype(const ScrDyn *d);
 bool scr_dyn_is_error_prototype(const ScrDyn *d);
 /* The checked-dynamic keyed WRITE (`h.k = v` on a dyn receiver): OBJ sets
  * the member (JS: later writes win, insertion order); undefined/null and

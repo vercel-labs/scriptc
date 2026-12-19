@@ -834,6 +834,7 @@ void scr_insp_begin(double recurse) {
   f->len = 0;
   f->cap = 0;
   f->all_num = true;
+  f->failed = false;
   f->seen = NULL;
   g_cur_depth = recurse;
   f->indent = 2;

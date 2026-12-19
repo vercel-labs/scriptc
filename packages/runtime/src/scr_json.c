@@ -2340,10 +2340,14 @@ static bool scr_dyn_primitive_kind(const ScrDyn *v);
 static ScrStr *scr_dyn_no_side_effects_to_string(const ScrDyn *d);
 static bool scr_dyn_in_on_primitive(const ScrDyn *v, const ScrStr *key);
 
-/* Pooled dyn nodes report their disposal to weak collections only: they
- * are never the native records the kept-source table is keyed by. */
+/* Pooled dyn nodes report their disposal to weak collections and to the
+ * Node-API observer: they are never the native records the kept-source
+ * table is keyed by. */
 static SCR_TL bool scr_weak_observing;
+SCR_TL void (*scr_napi_dispose_hook)(void *obj) = NULL;
+SCR_TL void (*scr_napi_weak_clear_hook)(void *obj) = NULL;
 static void scr_weak_disposed(void *key);
+static void scr_dispose_observers(void *object);
 /* One bit per observed address, shared by every client of the dispose hook
  * (weak keys, kept record sources, record links): a client sets the bit when
  * an address enters its table, and the bits are cleared once every table is
@@ -2409,13 +2413,31 @@ static inline void scr_dispose_note(const void *obj) {
 static inline void scr_dispose_filter_emptied(void) {
   if (scr_dispose_filter.noted < SCR_DISPOSE_FILTER_STALE) return;
   if (scr_weak_keys_used || scr_record_source_count || scr_record_link_count ||
-      scr_instance_proto_count || scr_deleted_key_count)
+      scr_instance_proto_count || scr_deleted_key_count || scr_napi_dispose_hook != NULL)
     return;
   memset(scr_dispose_filter.bits, 0, sizeof scr_dispose_filter.bits);
   scr_dispose_filter.noted = 0;
 }
+void scr_napi_observe_disposal(const void *obj) {
+  scr_weak_observing = true;
+  scr_dispose_note(obj);
+  /* Node-API weak references are state on an arbitrary object, with no
+   * table of its own that the collector could consult: arm the one
+   * weak-dispose hook so every freed object reaches this unit's observer
+   * dispatcher. Without it a ring the collector frees reports no disposal,
+   * and a reference to it would answer freed memory. */
+  scr_weak_dispose_hook = &scr_dispose_observers;
+}
 static inline void scr_dyn_weak_dispose(ScrDyn *d) {
-  if (scr_weak_maybe_key(d)) scr_weak_disposed(d);
+  if (!scr_weak_maybe_key(d)) return;
+  /* A pooled node is not a native record, so the kept-source, record-link
+   * and instance-prototype tables cannot hold it: the Node-API observers and
+   * the weak-key table are what the pooled free reports. A Node-API weak
+   * reference to the node answers NULL before the weak-key cleanup runs,
+   * since that cleanup can run a collection's value finalizer. */
+  if (scr_napi_weak_clear_hook) scr_napi_weak_clear_hook(d);
+  if (scr_napi_dispose_hook) scr_napi_dispose_hook(d);
+  scr_weak_disposed(d);
 }
 
 /* Prototypes that Object.setPrototypeOf gave program class instances, by
@@ -2441,7 +2463,6 @@ typedef struct {
 } ScrInstanceProto;
 static SCR_TL ScrInstanceProto *scr_instance_protos; /* open addressing, linear probes */
 static SCR_TL size_t scr_instance_proto_capacity;      /* a power of two, or 0 */
-static void scr_dispose_observers(void *object);
 
 static inline size_t scr_instance_proto_bucket(const void *instance) {
   uintptr_t h = (uintptr_t)instance >> 4;
@@ -7243,6 +7264,11 @@ static void scr_deleted_key_fill(ScrDyn *capsule, ScrDyn *view) {
  * scr_record_link_find, scr_js_buffer_disposed's own). A call for an
  * address no table holds changes nothing in any state. */
 static __attribute__((noinline)) void scr_dispose_observed(void *object) {
+  /* Weak references to the dying object answer NULL before any observer that
+   * can release a value or run a finalizer: a weak collection's value
+   * finalizer is the first of those, and it must not read a reference to an
+   * object the collection is about to free. */
+  if (scr_napi_weak_clear_hook) scr_napi_weak_clear_hook(object);
 #ifdef SCR_JS_OBJECT_MODEL
   /* The mutable-buffers registry forgets a freed view or owner (t262-dc);
    * a program without the fact has no table to consult. */
@@ -7253,6 +7279,10 @@ static __attribute__((noinline)) void scr_dispose_observed(void *object) {
   if (scr_deleted_key_count) scr_deleted_key_disposed(object);
   if (scr_record_link_count) scr_record_link_disposed(object);
   if (scr_instance_proto_count) scr_instance_proto_disposed(object);
+  /* Last, so this unit's tables are consistent before a finalizer runs:
+   * Node-API weak references, wraps and type tags on the freed object are
+   * dropped here, and a wrap's callback may free more objects. */
+  if (scr_napi_dispose_hook) scr_napi_dispose_hook(object);
 }
 
 #ifdef SCR_JS_OBJECT_MODEL
@@ -12657,6 +12687,7 @@ static void hc_brand_methods_cleanup(void) {
   while (hc_brand_methods) {
     ScrBrandMethod *next = hc_brand_methods->next;
     scr_dyn_release(hc_brand_methods->value);
+    free((char *)hc_brand_methods->name); /* the copy the entry owns */
     free(hc_brand_methods);
     hc_brand_methods = next;
   }
@@ -12696,23 +12727,36 @@ ScrDyn *scr_dyn_handle_class_brand_method(ScrDynHandleTag tag, const char *owner
                                           size_t name_len, double length) {
   for (ScrBrandMethod *entry = hc_brand_methods; entry; entry = entry->next)
     if (strcmp(entry->name, name) == 0) return scr_dyn_retain(entry->value);
-  static ScrDynHandleMethod *tables[SCR_DYNH_CAPACITY];
-  if (!tables[tag]) {
-    tables[tag] = calloc(4, sizeof(ScrDynHandleMethod));
-    if (!tables[tag]) scr_trap("scriptc: out of memory\n");
+  /* The table grows with the methods a program reads: a fixed size overran
+   * on the next method a worker registered. It is per thread like the lookup
+   * list above, so two workers cannot race its growth. */
+  static SCR_TL ScrDynHandleMethod *tables[SCR_DYNH_CAPACITY];
+  static SCR_TL size_t table_caps[SCR_DYNH_CAPACITY];
+  static SCR_TL size_t table_lens[SCR_DYNH_CAPACITY];
+  if (table_lens[tag] == table_caps[tag]) {
+    size_t cap = table_caps[tag] != 0 ? table_caps[tag] * 2 : 4;
+    ScrDynHandleMethod *grown = realloc(tables[tag], cap * sizeof *grown);
+    if (!grown) scr_trap("scriptc: out of memory\n");
+    tables[tag] = grown;
+    table_caps[tag] = cap;
   }
-  size_t slot = 0;
-  while (tables[tag][slot].name) slot++;
-  tables[tag][slot].name = name;
+  size_t slot = table_lens[tag]++;
+  /* The caller's name is property-key text that does not outlive the lookup:
+   * the descriptor and the method value both keep their own copy. */
+  char *name_copy = (char *)malloc(name_len + 1);
+  if (!name_copy) scr_trap("scriptc: out of memory\n");
+  memcpy(name_copy, name, name_len);
+  name_copy[name_len] = '\0';
+  tables[tag][slot].name = name_copy;
   tables[tag][slot].owner = owner;
   ScrClosure *closure = scr_closure_new((void *)&tables[tag][slot], 1);
   closure->caps[0] = scr_box_new(SCR_BOX_F64);
   scr_box_set_f64(closure->caps[0], (double)tag);
-  ScrDyn *value = scr_dyn_new_func(closure, hc_brand_method_thunk, length, "(input)", name);
+  ScrDyn *value = scr_dyn_new_func(closure, hc_brand_method_thunk, length, "(input)", name_copy);
   ScrBrandMethod *entry = calloc(1, sizeof *entry);
   if (!entry) scr_trap("scriptc: out of memory\n");
   entry->tag = tag;
-  entry->name = name;
+  entry->name = name_copy;
   entry->value = scr_dyn_retain(value);
   entry->next = hc_brand_methods;
   hc_brand_methods = entry;

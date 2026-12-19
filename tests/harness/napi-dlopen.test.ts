@@ -251,8 +251,29 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p2c utf8[3] units=3 fffd fffd 0041");
       expect(text).toContain("p2c utf8[4] units=3 fffd fffd 0041");
       expect(text).toContain("p2c utf8[5] units=3 fffd fffd 0041");
+      // PR 5: externals, references, wrap/unwrap/remove_wrap, finalizers, and type tags.
+      expect(text).toContain("p5 external create=0 type=8 get=0 match=1 bad=1");
+      expect(text).toContain("p5 ref create=0 ref=0(2) u1=0(1) same=1 u2=0(0) u0=9 del=0 prim=1");
+      expect(text).toContain("p5 wrap empty=1 nullcb=1 w1=0 w2=1 unw=0(1) rem=0(1) after=1 fin=0");
+      expect(text).toContain("p5 tag t1=0 t2=1 ma=1 mb=0 mun=0 te=0 mext=1");
     }
   });
+
+  test("an addon's length-and-index loop over a compiled array stays linear", async () => {
+    const addon = buildShared("addon.c", "addon");
+    const { binary } = await compiledDriver();
+    const started = performance.now();
+    const compiled = run(binary, [], { NAPI_MODE: "elements", NAPI_ADDON: addon });
+    const elapsed = performance.now() - started;
+    const oracle = nodeRun("elements", addon);
+    expect(compiled.stderr).toBe("");
+    expect(compiled.stdout).toContain("p10 sum=23997 read=8000 of 8000");
+    expect(oracle.stdout).toContain("p10 sum=23997 read=8000 of 8000");
+    // One read per element: 8000 reads of an 8000-element array is a few
+    // milliseconds of work. A read that rebuilds the array per element makes
+    // it 64 million element conversions, which cannot finish in this budget.
+    expect(elapsed).toBeLessThan(20_000);
+  }, 120_000);
 
   test("a constructor-registered addon loads", async () => {
     const addon = buildShared("legacy.c", "legacy");

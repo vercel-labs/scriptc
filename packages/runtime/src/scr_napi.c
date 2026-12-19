@@ -135,6 +135,11 @@ typedef struct {
   void *data;
 } napi_property_descriptor;
 
+typedef struct {
+  uint64_t lower;
+  uint64_t upper;
+} napi_type_tag;
+
 typedef napi_value(SCR_NAPI_CDECL *napi_addon_register_func)(napi_env env, napi_value exports);
 
 /* The deprecated constructor-registration struct. An addon compiled with a
@@ -950,6 +955,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_typeof(napi_env env, napi_value 
   case SCR_DYN_BIGINT:
     *result = napi_bigint;
     break;
+  case SCR_DYN_HANDLE:
+    *result = ((ScrDyn *)value)->v.handle.tag == SCR_DYNH_NAPI_EXTERNAL ? napi_external : napi_object;
+    break;
   default:
     *result = napi_object;
     break;
@@ -1371,6 +1379,8 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
      * then reads each prototype with the array as the receiver. */
     return scr_dyn_arr_named_get(target, name);
   }
+  /* A typed capsule answers from its view, which carries the array's own
+   * prototype override, so an inherited index reaches the key. */
   if (target->kind == SCR_DYN_TYPED_REF)
     return scr_dyn_option_read(target, name->data, name->len);
   return scr_dyn_obj_read(target, name->data, name->len);
@@ -2071,6 +2081,13 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
    * prototype chain like any other property. */
   if (target->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(target, index)) {
     value = scr_dyn_arr_at(target, (double)index);
+  } else if (target->kind != SCR_DYN_ARR &&
+             (value = scr_dyn_index_get(target, (double)index)) != NULL) {
+    /* A live array capsule answers one element from the array it holds,
+     * without rebuilding its snapshot, so an addon's length-and-index loop
+     * over a compiled array stays linear. A hole, an index past the end and
+     * a name the capsule does not hold answer nothing here and take the
+     * keyed read below, which follows the prototype chain. */
   } else {
     char key_text[16];
     int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);
@@ -2079,6 +2096,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
       value = scr_dyn_arr_named_get(target, key);
       scr_str_release(key);
     } else if (target->kind == SCR_DYN_TYPED_REF) {
+      /* A typed capsule answers from its view, so the index the array's own
+       * prototype holds is read like any other inherited element. */
       value = scr_dyn_option_read(target, key_text, (size_t)length);
     } else {
       value = scr_dyn_obj_read(target, key_text, (size_t)length);
@@ -2592,6 +2611,542 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_run_script(napi_env env, napi_va
   return scr_napi_set_last_error(env, napi_generic_failure);
 }
 
+/* ── References, externals, wraps, finalizers and type tags (PR 5) ──── */
+
+typedef struct napi_ref__ {
+  napi_env env;
+  ScrDyn *value; /* retained while strong == true, borrowed/observed while weak, NULL once disposed */
+  uint32_t refcount;
+  bool strong;
+  bool owned_by_wrap;
+  struct napi_ref__ *next;
+  struct napi_ref__ *prev;
+} ScrNapiRef;
+
+typedef struct ScrNapiFinalizer {
+  napi_env env;
+  ScrDyn *obj; /* borrowed/observed */
+  void *data;
+  napi_finalize finalize_cb;
+  void *finalize_hint;
+  ScrNapiRef *ref; /* optional weak ref created alongside wrap/add_finalizer */
+  bool is_wrap;
+  struct ScrNapiFinalizer *next;
+  struct ScrNapiFinalizer *prev;
+  struct ScrNapiFinalizer *wrap_next; /* wrap bucket chain, NULL when not a wrap */
+} ScrNapiFinalizer;
+
+typedef struct ScrNapiTypeTagEntry {
+  ScrDyn *obj; /* borrowed/observed */
+  napi_type_tag tag;
+  struct ScrNapiTypeTagEntry *next;
+  struct ScrNapiTypeTagEntry *prev;
+} ScrNapiTypeTagEntry;
+
+typedef struct ScrNapiExternal {
+  size_t rc;
+  napi_env env;
+  void *data;
+  napi_finalize finalize_cb;
+  void *finalize_hint;
+  bool finalized;
+  struct ScrNapiExternal *next;
+  struct ScrNapiExternal *prev;
+} ScrNapiExternal;
+
+typedef struct ScrNapiPostedFinalizer {
+  napi_env env;
+  napi_finalize finalize_cb;
+  void *finalize_data;
+  void *finalize_hint;
+} ScrNapiPostedFinalizer;
+
+static SCR_TL ScrNapiRef *scr_napi_refs;
+static SCR_TL ScrNapiFinalizer *scr_napi_finalizers;
+static SCR_TL ScrNapiTypeTagEntry *scr_napi_type_tags;
+static SCR_TL ScrNapiExternal *scr_napi_externals;
+static SCR_TL bool scr_napi_external_installed;
+
+static bool scr_napi_is_external(const ScrDyn *v) {
+  return v != NULL && v->kind == SCR_DYN_HANDLE && v->v.handle.tag == SCR_DYNH_NAPI_EXTERNAL;
+}
+
+static bool scr_napi_can_reference(napi_env env, const ScrDyn *v) {
+  if (env->module_api_version >= 10) return true;
+  return scr_napi_object_like(v) || v->kind == SCR_DYN_SYMBOL || scr_napi_is_external(v);
+}
+
+static bool scr_napi_can_tag_or_wrap(const ScrDyn *v) {
+  return scr_napi_object_like(v) || scr_napi_is_external(v);
+}
+
+static void scr_napi_run_finalize(napi_env env, napi_finalize cb, void *data, void *hint) {
+  if (cb == NULL) return;
+  napi_handle_scope scope = NULL;
+  bool opened = env != NULL && napi_open_handle_scope(env, &scope) == napi_ok;
+  cb(env, data, hint);
+  if (opened) napi_close_handle_scope(env, scope);
+}
+
+static void scr_napi_unlink_ref(ScrNapiRef *r) {
+  if (r->prev) r->prev->next = r->next;
+  else if (scr_napi_refs == r) scr_napi_refs = r->next;
+  if (r->next) r->next->prev = r->prev;
+  r->prev = r->next = NULL;
+}
+
+/* Wraps are found by object address: napi_wrap, napi_unwrap and
+ * napi_remove_wrap would otherwise search every finalizer the thread holds,
+ * which made wrapping many objects quadratic. */
+#define SCR_NAPI_WRAP_BUCKETS 256u
+static SCR_TL ScrNapiFinalizer *scr_napi_wrap_buckets[SCR_NAPI_WRAP_BUCKETS];
+
+static size_t scr_napi_wrap_bucket(const ScrDyn *obj) {
+  return ((uintptr_t)obj >> 4) % SCR_NAPI_WRAP_BUCKETS;
+}
+
+static void scr_napi_unlink_finalizer(ScrNapiFinalizer *f) {
+  if (f->prev) f->prev->next = f->next;
+  else if (scr_napi_finalizers == f) scr_napi_finalizers = f->next;
+  if (f->next) f->next->prev = f->prev;
+  f->prev = f->next = NULL;
+  if (f->wrap_next != NULL || f->is_wrap) {
+    ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(f->obj)];
+    while (*bucket != NULL) {
+      if (*bucket == f) {
+        *bucket = f->wrap_next;
+        break;
+      }
+      bucket = &(*bucket)->wrap_next;
+    }
+    f->wrap_next = NULL;
+  }
+}
+
+static void scr_napi_unlink_type_tag(ScrNapiTypeTagEntry *t) {
+  if (t->prev) t->prev->next = t->next;
+  else if (scr_napi_type_tags == t) scr_napi_type_tags = t->next;
+  if (t->next) t->next->prev = t->prev;
+  t->prev = t->next = NULL;
+}
+
+static void scr_napi_unlink_external(ScrNapiExternal *ext) {
+  if (ext->prev) ext->prev->next = ext->next;
+  else if (scr_napi_externals == ext) scr_napi_externals = ext->next;
+  if (ext->next) ext->next->prev = ext->prev;
+  ext->prev = ext->next = NULL;
+}
+
+/* Weak references to an object the collector is freeing answer NULL from the
+ * moment the collection starts its cleanup: they run before the observer
+ * below, and one of them can read a reference to this object. */
+static void scr_napi_on_weak_clear(void *obj) {
+  for (ScrNapiRef *r = scr_napi_refs; r != NULL; r = r->next) {
+    if (r->value == obj && !r->strong) r->value = NULL;
+  }
+}
+
+static void scr_napi_on_dispose(void *obj) {
+  /* The weak references were cleared before the collection's own cleanup ran
+   * (scr_napi_on_weak_clear). */
+  /* Remove any type tag on `obj`. */
+  for (ScrNapiTypeTagEntry *t = scr_napi_type_tags; t != NULL;) {
+    ScrNapiTypeTagEntry *next = t->next;
+    if (t->obj == obj) {
+      scr_napi_unlink_type_tag(t);
+      free(t);
+    }
+    t = next;
+  }
+  /* Detach matching finalizers first so a callback can safely mutate lists. */
+  ScrNapiFinalizer *due = NULL;
+  for (ScrNapiFinalizer *f = scr_napi_finalizers; f != NULL;) {
+    ScrNapiFinalizer *next = f->next;
+    if (f->obj == obj) {
+      scr_napi_unlink_finalizer(f);
+      /* The detached batch outlives the live list, so the reference it owns
+       * stops being a wrap-owned reference now: a callback below that deletes
+       * a peer's reference must not leave this finalizer pointing at freed
+       * storage. */
+      if (f->ref != NULL) {
+        f->ref->owned_by_wrap = false;
+        f->ref = NULL;
+      }
+      f->next = due;
+      due = f;
+    }
+    f = next;
+  }
+  while (due != NULL) {
+    ScrNapiFinalizer *f = due;
+    due = f->next;
+    scr_napi_run_finalize(f->env, f->finalize_cb, f->data, f->finalize_hint);
+    free(f);
+  }
+}
+
+static void scr_napi_watch_object(const ScrDyn *obj) {
+  scr_napi_dispose_hook = scr_napi_on_dispose;
+  scr_napi_weak_clear_hook = scr_napi_on_weak_clear;
+  scr_napi_observe_disposal(obj);
+}
+
+static void *scr_napi_external_retain(void *ptr) {
+  ((ScrNapiExternal *)ptr)->rc++;
+  return ptr;
+}
+
+static void scr_napi_external_release(void *ptr) {
+  ScrNapiExternal *ext = (ScrNapiExternal *)ptr;
+  if (--ext->rc) return;
+  scr_napi_unlink_external(ext);
+  if (!ext->finalized) {
+    ext->finalized = true;
+    scr_napi_run_finalize(ext->env, ext->finalize_cb, ext->data, ext->finalize_hint);
+  }
+  free(ext);
+}
+
+static const ScrDynHandleOps scr_napi_external_ops = {
+    .cls = "External",
+    .retain = scr_napi_external_retain,
+    .release = scr_napi_external_release,
+};
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external(napi_env env, void *data,
+                                                                napi_finalize finalize_cb,
+                                                                void *finalize_hint,
+                                                                napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (!scr_napi_external_installed) {
+    scr_napi_external_installed = true;
+    scr_dyn_handle_install(SCR_DYNH_NAPI_EXTERNAL, &scr_napi_external_ops);
+  }
+  ScrNapiExternal *ext = (ScrNapiExternal *)calloc(1, sizeof *ext);
+  if (ext == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ext->rc = 1;
+  ext->env = env;
+  ext->data = data;
+  ext->finalize_cb = finalize_cb;
+  ext->finalize_hint = finalize_hint;
+  ext->next = scr_napi_externals;
+  if (scr_napi_externals != NULL) scr_napi_externals->prev = ext;
+  scr_napi_externals = ext;
+  ScrDyn *handle = scr_dyn_new_handle(ext, SCR_DYNH_NAPI_EXTERNAL);
+  scr_napi_external_release(ext); /* the handle holds its own reference */
+  *result = scr_napi_take(env, handle);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_external(napi_env env, napi_value value,
+                                                                   void **result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  const ScrDyn *d = (const ScrDyn *)value;
+  if (!scr_napi_is_external(d)) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiExternal *ext = (ScrNapiExternal *)d->v.handle.ptr;
+  *result = ext->data;
+  return scr_napi_clear_last_error(env);
+}
+
+static napi_status scr_napi_ref_create_internal(napi_env env, ScrDyn *value,
+                                                uint32_t initial_refcount, bool owned_by_wrap,
+                                                napi_ref *result) {
+  ScrNapiRef *r = (ScrNapiRef *)calloc(1, sizeof *r);
+  if (r == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  r->env = env;
+  r->value = value;
+  r->refcount = initial_refcount;
+  r->owned_by_wrap = owned_by_wrap;
+  /* A primitive has no identity to observe: Node answers it for the life of
+   * the reference, so the box is held even when the reference is created
+   * weak. Its release fast paths recycle the box without reporting a
+   * disposal, and a weak reference to recycled storage would be a dangling
+   * value. */
+  bool primitive = value->kind == SCR_DYN_NUM || value->kind == SCR_DYN_STR ||
+                   value->kind == SCR_DYN_BOOL || value->kind == SCR_DYN_UNDEF ||
+                   value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_BIGINT ||
+                   value->kind == SCR_DYN_SYMBOL;
+  if (initial_refcount > 0 || primitive) {
+    scr_dyn_retain(value);
+    r->strong = true;
+  }
+  scr_napi_watch_object(value);
+  r->next = scr_napi_refs;
+  if (scr_napi_refs != NULL) scr_napi_refs->prev = r;
+  scr_napi_refs = r;
+  *result = r;
+  return napi_ok;
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_reference(napi_env env, napi_value value,
+                                                                 uint32_t initial_refcount,
+                                                                 napi_ref *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *d = (ScrDyn *)value;
+  if (!scr_napi_can_reference(env, d)) return scr_napi_set_last_error(env, napi_invalid_arg);
+  napi_status st = scr_napi_ref_create_internal(env, d, initial_refcount, false, result);
+  if (st != napi_ok) return st;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_delete_reference(napi_env env, napi_ref ref) {
+  if (env == NULL) return napi_invalid_arg;
+  if (ref == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiRef *r = (ScrNapiRef *)ref;
+  if (r->owned_by_wrap) {
+    for (ScrNapiFinalizer *f = scr_napi_finalizers; f != NULL; f = f->next) {
+      if (f->ref == r) f->ref = NULL;
+    }
+  }
+  scr_napi_unlink_ref(r);
+  ScrDyn *held = r->strong ? r->value : NULL;
+  r->strong = false;
+  r->value = NULL;
+  free(r);
+  if (held != NULL) scr_dyn_release(held);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_reference_ref(napi_env env, napi_ref ref,
+                                                              uint32_t *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (ref == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiRef *r = (ScrNapiRef *)ref;
+  r->refcount++;
+  if (r->refcount == 1 && !r->strong && r->value != NULL) {
+    scr_dyn_retain(r->value);
+    r->strong = true;
+  }
+  if (result != NULL) *result = r->refcount;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_reference_unref(napi_env env, napi_ref ref,
+                                                                uint32_t *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (ref == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiRef *r = (ScrNapiRef *)ref;
+  if (r->refcount == 0) return scr_napi_set_last_error(env, napi_generic_failure);
+  r->refcount--;
+  uint32_t count = r->refcount;
+  if (count == 0 && r->strong && r->value != NULL) {
+    ScrDyn *held = r->value;
+    r->strong = false;
+    scr_dyn_release(held);
+  }
+  if (result != NULL) *result = count;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_reference_value(napi_env env, napi_ref ref,
+                                                                    napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (ref == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiRef *r = (ScrNapiRef *)ref;
+  if (r->value == NULL) {
+    *result = NULL;
+  } else {
+    *result = scr_napi_take(env, scr_dyn_retain(r->value));
+  }
+  return scr_napi_clear_last_error(env);
+}
+
+static ScrNapiFinalizer *scr_napi_find_wrap(const ScrDyn *obj) {
+  for (ScrNapiFinalizer *f = scr_napi_wrap_buckets[scr_napi_wrap_bucket(obj)]; f != NULL;
+       f = f->wrap_next) {
+    if (f->is_wrap && f->obj == obj) return f;
+  }
+  return NULL;
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_wrap(napi_env env, napi_value js_object,
+                                                     void *native_object, napi_finalize finalize_cb,
+                                                     void *finalize_hint, napi_ref *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (js_object == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  /* Node 24 requires a finalizer whenever the addon asks for a returned ref,
+   * so ownership of the reference is unambiguous. */
+  if (result != NULL && finalize_cb == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *obj = (ScrDyn *)js_object;
+  if (!scr_napi_object_like(obj)) return scr_napi_set_last_error(env, napi_object_expected);
+  if (scr_napi_find_wrap(obj) != NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiFinalizer *f = (ScrNapiFinalizer *)calloc(1, sizeof *f);
+  if (f == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  f->env = env;
+  f->obj = obj;
+  f->data = native_object;
+  f->finalize_cb = finalize_cb;
+  f->finalize_hint = finalize_hint;
+  f->is_wrap = true;
+  if (result != NULL) {
+    napi_ref ref = NULL;
+    napi_status st = scr_napi_ref_create_internal(env, obj, 0, true, &ref);
+    if (st != napi_ok) {
+      free(f);
+      return st;
+    }
+    f->ref = (ScrNapiRef *)ref;
+    *result = ref;
+  } else {
+    scr_napi_watch_object(obj);
+  }
+  f->next = scr_napi_finalizers;
+  if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
+  scr_napi_finalizers = f;
+  ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(obj)];
+  f->wrap_next = *bucket;
+  *bucket = f;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_unwrap(napi_env env, napi_value js_object,
+                                                       void **result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (js_object == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  const ScrDyn *obj = (const ScrDyn *)js_object;
+  if (!scr_napi_object_like(obj)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrNapiFinalizer *f = scr_napi_find_wrap(obj);
+  if (f == NULL) {
+    *result = NULL;
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  }
+  *result = f->data;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_remove_wrap(napi_env env, napi_value js_object,
+                                                            void **result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (js_object == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  const ScrDyn *obj = (const ScrDyn *)js_object;
+  if (!scr_napi_object_like(obj)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrNapiFinalizer *f = scr_napi_find_wrap(obj);
+  if (f == NULL) {
+    if (result != NULL) *result = NULL;
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  }
+  if (result != NULL) *result = f->data;
+  if (f->ref != NULL) f->ref->owned_by_wrap = false;
+  scr_napi_unlink_finalizer(f);
+  free(f);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_add_finalizer(napi_env env, napi_value js_object,
+                                                              void *finalize_data,
+                                                              napi_finalize finalize_cb,
+                                                              void *finalize_hint,
+                                                              napi_ref *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (js_object == NULL || finalize_cb == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *obj = (ScrDyn *)js_object;
+  if (!scr_napi_object_like(obj)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrNapiFinalizer *f = (ScrNapiFinalizer *)calloc(1, sizeof *f);
+  if (f == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  f->env = env;
+  f->obj = obj;
+  f->data = finalize_data;
+  f->finalize_cb = finalize_cb;
+  f->finalize_hint = finalize_hint;
+  f->is_wrap = false;
+  if (result != NULL) {
+    napi_ref ref = NULL;
+    napi_status st = scr_napi_ref_create_internal(env, obj, 0, true, &ref);
+    if (st != napi_ok) {
+      free(f);
+      return st;
+    }
+    f->ref = (ScrNapiRef *)ref;
+    *result = ref;
+  } else {
+    scr_napi_watch_object(obj);
+  }
+  f->next = scr_napi_finalizers;
+  if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
+  scr_napi_finalizers = f;
+  return scr_napi_clear_last_error(env);
+}
+
+static void scr_napi_posted_finalizer_job(ScrClosure *job) {
+  ScrNapiPostedFinalizer *pf = (ScrNapiPostedFinalizer *)scr_box_get_ref(job->caps[0]);
+  if (pf != NULL) {
+    scr_napi_run_finalize(pf->env, pf->finalize_cb, pf->finalize_data, pf->finalize_hint);
+  }
+}
+
+static void *scr_napi_posted_noop_retain(void *p) { return p; }
+static void scr_napi_posted_free_release(void *p) { free(p); }
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_post_finalizer(napi_env env,
+                                                                   napi_finalize finalize_cb,
+                                                                   void *finalize_data,
+                                                                   void *finalize_hint) {
+  if (env == NULL) return napi_invalid_arg;
+  if (finalize_cb == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiPostedFinalizer *pf = (ScrNapiPostedFinalizer *)malloc(sizeof *pf);
+  if (pf == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  pf->env = env;
+  pf->finalize_cb = finalize_cb;
+  pf->finalize_data = finalize_data;
+  pf->finalize_hint = finalize_hint;
+  ScrClosure *job = scr_closure_new((void *)&scr_napi_posted_finalizer_job, 1);
+  job->caps[0] = scr_box_new_obj(scr_napi_posted_noop_retain, scr_napi_posted_free_release, NULL);
+  scr_box_set_ref(job->caps[0], pf);
+  scr_queue_microtask(job);
+  return scr_napi_clear_last_error(env);
+}
+
+static ScrNapiTypeTagEntry *scr_napi_find_type_tag(const ScrDyn *obj) {
+  for (ScrNapiTypeTagEntry *t = scr_napi_type_tags; t != NULL; t = t->next) {
+    if (t->obj == obj) return t;
+  }
+  return NULL;
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_type_tag_object(napi_env env, napi_value value,
+                                                                const napi_type_tag *type_tag) {
+  if (env == NULL) return napi_invalid_arg;
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (value == NULL || type_tag == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *obj = (ScrDyn *)value;
+  if (!scr_napi_can_tag_or_wrap(obj)) return scr_napi_set_last_error(env, napi_object_expected);
+  if (scr_napi_find_type_tag(obj) != NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrNapiTypeTagEntry *entry = (ScrNapiTypeTagEntry *)calloc(1, sizeof *entry);
+  if (entry == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  entry->obj = obj;
+  entry->tag = *type_tag;
+  scr_napi_watch_object(obj);
+  entry->next = scr_napi_type_tags;
+  if (scr_napi_type_tags != NULL) scr_napi_type_tags->prev = entry;
+  scr_napi_type_tags = entry;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_check_object_type_tag(napi_env env,
+                                                                      napi_value value,
+                                                                      const napi_type_tag *type_tag,
+                                                                      bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  if (value == NULL || type_tag == NULL || result == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  const ScrDyn *obj = (const ScrDyn *)value;
+  if (!scr_napi_can_tag_or_wrap(obj)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrNapiTypeTagEntry *entry = scr_napi_find_type_tag(obj);
+  *result = entry != NULL && entry->tag.lower == type_tag->lower &&
+            entry->tag.upper == type_tag->upper;
+  return scr_napi_clear_last_error(env);
+}
+
 
 SCR_NAPI_EXPORT void SCR_NAPI_CDECL napi_fatal_error(const char *location, size_t location_len,
                                                       const char *message, size_t message_len) {
@@ -3055,6 +3610,39 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
  * RC audit runs: an addon that left a scope open shows up in the audit, and
  * one that closed everything leaves nothing behind. */
 static void scr_napi_teardown(void) {
+  /* Run remaining wrap/add_finalizer callbacks and release strong refs before
+   * tearing down envs and scopes so the RC audit sees zero leaked references. */
+  while (scr_napi_finalizers != NULL) {
+    ScrNapiFinalizer *f = scr_napi_finalizers;
+    scr_napi_unlink_finalizer(f);
+    if (f->ref != NULL) f->ref->owned_by_wrap = false;
+    scr_napi_run_finalize(f->env, f->finalize_cb, f->data, f->finalize_hint);
+    free(f);
+  }
+  while (scr_napi_externals != NULL) {
+    ScrNapiExternal *ext = scr_napi_externals;
+    scr_napi_unlink_external(ext);
+    if (!ext->finalized) {
+      ext->finalized = true;
+      scr_napi_run_finalize(ext->env, ext->finalize_cb, ext->data, ext->finalize_hint);
+    }
+  }
+  while (scr_napi_refs != NULL) {
+    ScrNapiRef *r = scr_napi_refs;
+    scr_napi_unlink_ref(r);
+    ScrDyn *held = r->strong ? r->value : NULL;
+    r->strong = false;
+    r->value = NULL;
+    free(r);
+    if (held != NULL) scr_dyn_release(held);
+  }
+  while (scr_napi_type_tags != NULL) {
+    ScrNapiTypeTagEntry *t = scr_napi_type_tags;
+    scr_napi_unlink_type_tag(t);
+    free(t);
+  }
+  scr_napi_dispose_hook = NULL;
+  scr_napi_weak_clear_hook = NULL;
   for (size_t i = 0; i < scr_napi_scope_pool_len; i++) {
     ScrNapiHandleScope *scope = scr_napi_scope_pool[i];
     free(scope->slots);

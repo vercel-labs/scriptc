@@ -311,6 +311,39 @@ static napi_value cb_fatal(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
+/* ── p10: a length-and-index loop over a compiled array ─────────────────
+ *
+ * The program hands the addon a compiled array, which reaches it as a live
+ * capsule. Each read is one element of that array, so the loop costs one
+ * element per index. A read that rebuilds the whole array for every index
+ * makes the loop quadratic, and the case times out at its size. */
+static napi_value cb_sum_elements(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg = NULL;
+  napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+  napi_value length_value = NULL;
+  int32_t length = 0;
+  if (napi_get_named_property(env, arg, "length", &length_value) != napi_ok ||
+      napi_get_value_int32(env, length_value, &length) != napi_ok) {
+    printf("p10 length failed\n");
+    fflush(stdout);
+    return NULL;
+  }
+  double sum = 0;
+  int32_t read = 0;
+  for (int32_t i = 0; i < length; i++) {
+    napi_value element = NULL;
+    if (napi_get_element(env, arg, (uint32_t)i, &element) != napi_ok) break;
+    double value = 0;
+    if (napi_get_value_double(env, element, &value) != napi_ok) break;
+    sum += value;
+    read++;
+  }
+  printf("p10 sum=%.0f read=%d of %d\n", sum, (int)read, (int)length);
+  fflush(stdout);
+  return NULL;
+}
+
 static void install_callbacks(napi_env env, napi_value exports) {
   napi_value function = NULL;
   napi_create_function(env, "add", 3, cb_add, NULL, &function);
@@ -327,6 +360,8 @@ static void install_callbacks(napi_env env, napi_value exports) {
   napi_set_named_property(env, exports, "thisKind", function);
   napi_create_function(env, "nest", 4, cb_nest, NULL, &function);
   napi_set_named_property(env, exports, "nest", function);
+  napi_create_function(env, "sumElements", 11, cb_sum_elements, NULL, &function);
+  napi_set_named_property(env, exports, "sumElements", function);
   napi_create_function(env, "fatal", 5, cb_fatal, NULL, &function);
   napi_set_named_property(env, exports, "fatal", function);
   napi_property_descriptor descriptor = {"mul", NULL, cb_mul, NULL, NULL, NULL, 6, NULL};
@@ -963,6 +998,12 @@ static void run_property_walk_checks(napi_env env, napi_value exports) {
   }
 }
 
+static void p5_noop_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+}
+
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
 int32_t node_api_module_get_api_version_v1(void) { return 8; }
@@ -1132,6 +1173,113 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
 
   run_exception_checks(env);
   install_callbacks(env, exports);
+
+  /* ── PR 5: references, externals, wraps, finalizers and type tags ─── */
+  {
+    typedef struct napi_ref__ *napi_ref;
+    typedef void (*napi_finalize)(napi_env env, void *finalize_data, void *finalize_hint);
+    typedef struct {
+      uint64_t lower;
+      uint64_t upper;
+    } napi_type_tag;
+    extern napi_status napi_create_reference(napi_env env, napi_value value,
+                                             uint32_t initial_refcount, napi_ref *result);
+    extern napi_status napi_delete_reference(napi_env env, napi_ref ref);
+    extern napi_status napi_reference_ref(napi_env env, napi_ref ref, uint32_t *result);
+    extern napi_status napi_reference_unref(napi_env env, napi_ref ref, uint32_t *result);
+    extern napi_status napi_get_reference_value(napi_env env, napi_ref ref, napi_value *result);
+    extern napi_status napi_create_external(napi_env env, void *data, napi_finalize finalize_cb,
+                                            void *finalize_hint, napi_value *result);
+    extern napi_status napi_get_value_external(napi_env env, napi_value value, void **result);
+    extern napi_status napi_wrap(napi_env env, napi_value js_object, void *native_object,
+                                 napi_finalize finalize_cb, void *finalize_hint, napi_ref *result);
+    extern napi_status napi_unwrap(napi_env env, napi_value js_object, void **result);
+    extern napi_status napi_remove_wrap(napi_env env, napi_value js_object, void **result);
+    extern napi_status napi_add_finalizer(napi_env env, napi_value js_object, void *finalize_data,
+                                          napi_finalize finalize_cb, void *finalize_hint,
+                                          napi_ref *result);
+    extern napi_status napi_type_tag_object(napi_env env, napi_value value,
+                                            const napi_type_tag *type_tag);
+    extern napi_status napi_check_object_type_tag(napi_env env, napi_value value,
+                                                  const napi_type_tag *type_tag, bool *result);
+
+    /* External value: typeof == napi_external, round-trip payload pointer. */
+    int ext_payload = 99;
+    napi_value ext = NULL;
+    napi_valuetype ext_type = napi_undefined;
+    void *ext_out = NULL;
+    napi_status s_ext = napi_create_external(env, &ext_payload, NULL, NULL, &ext);
+    napi_typeof(env, ext, &ext_type);
+    napi_status s_ext_get = napi_get_value_external(env, ext, &ext_out);
+    napi_value num = NULL;
+    napi_create_int32(env, 7, &num);
+    void *bad_ext = NULL;
+    napi_status s_ext_bad = napi_get_value_external(env, num, &bad_ext);
+    printf("p5 external create=%d type=%d get=%d match=%d bad=%d\n", (int)s_ext, (int)ext_type,
+           (int)s_ext_get, ext_out == &ext_payload ? 1 : 0, (int)s_ext_bad);
+
+    /* References: strong refcount transitions, get_reference_value, unref at 0. */
+    napi_value obj = NULL;
+    napi_create_object(env, &obj);
+    napi_ref ref = NULL;
+    uint32_t rc1 = 99, rc2 = 99, rc3 = 99;
+    napi_status s_rc = napi_create_reference(env, obj, 1, &ref);
+    napi_status s_ref = napi_reference_ref(env, ref, &rc1);
+    napi_status s_unref1 = napi_reference_unref(env, ref, &rc2);
+    napi_value got = NULL;
+    bool same = false;
+    napi_get_reference_value(env, ref, &got);
+    napi_strict_equals(env, obj, got, &same);
+    napi_status s_unref2 = napi_reference_unref(env, ref, &rc3);
+    napi_status s_unref0 = napi_reference_unref(env, ref, NULL);
+    napi_status s_del = napi_delete_reference(env, ref);
+    napi_ref prim_ref = NULL;
+    napi_status s_prim = napi_create_reference(env, num, 1, &prim_ref);
+    printf("p5 ref create=%d ref=%d(%u) u1=%d(%u) same=%d u2=%d(%u) u0=%d del=%d prim=%d\n",
+           (int)s_rc, (int)s_ref, rc1, (int)s_unref1, rc2, same ? 1 : 0, (int)s_unref2, rc3,
+           (int)s_unref0, (int)s_del, (int)s_prim);
+
+    /* Wrap / unwrap / double-wrap / remove_wrap / add_finalizer. */
+    int native_a = 123, native_b = 456;
+    napi_value wrapped = NULL;
+    napi_create_object(env, &wrapped);
+    void *unwrapped = NULL;
+    napi_status s_unw_empty = napi_unwrap(env, wrapped, &unwrapped);
+    napi_ref wrap_ref = NULL;
+    napi_status s_w_nullcb = napi_wrap(env, wrapped, &native_a, NULL, NULL, &wrap_ref);
+    napi_status s_w1 = napi_wrap(env, wrapped, &native_a, p5_noop_finalize, NULL, &wrap_ref);
+    napi_status s_w2 = napi_wrap(env, wrapped, &native_b, p5_noop_finalize, NULL, NULL);
+    napi_status s_unw = napi_unwrap(env, wrapped, &unwrapped);
+    void *removed = NULL;
+    napi_status s_rem = napi_remove_wrap(env, wrapped, &removed);
+    void *after_rem = NULL;
+    napi_status s_unw_after = napi_unwrap(env, wrapped, &after_rem);
+    napi_delete_reference(env, wrap_ref);
+    napi_ref fin_ref = NULL;
+    napi_status s_fin = napi_add_finalizer(env, wrapped, &native_b, p5_noop_finalize, NULL, &fin_ref);
+    napi_delete_reference(env, fin_ref);
+    printf("p5 wrap empty=%d nullcb=%d w1=%d w2=%d unw=%d(%d) rem=%d(%d) after=%d fin=%d\n",
+           (int)s_unw_empty, (int)s_w_nullcb, (int)s_w1, (int)s_w2, (int)s_unw,
+           unwrapped == &native_a ? 1 : 0, (int)s_rem, removed == &native_a ? 1 : 0,
+           (int)s_unw_after, (int)s_fin);
+
+    /* Type tags: tag, match, mismatch, double-tag error, untagged object, external. */
+    napi_type_tag tag_a = {0x1111222233334444ULL, 0x5555666677778888ULL};
+    napi_type_tag tag_b = {0x9999aaaabbbbccccULL, 0xddddeeeeffff0000ULL};
+    napi_value tagged = NULL, untagged = NULL;
+    napi_create_object(env, &tagged);
+    napi_create_object(env, &untagged);
+    bool m_a = false, m_b = true, m_un = true, m_ext = false;
+    napi_status s_t1 = napi_type_tag_object(env, tagged, &tag_a);
+    napi_status s_t2 = napi_type_tag_object(env, tagged, &tag_b);
+    napi_check_object_type_tag(env, tagged, &tag_a, &m_a);
+    napi_check_object_type_tag(env, tagged, &tag_b, &m_b);
+    napi_check_object_type_tag(env, untagged, &tag_a, &m_un);
+    napi_status s_te = napi_type_tag_object(env, ext, &tag_b);
+    napi_check_object_type_tag(env, ext, &tag_b, &m_ext);
+    printf("p5 tag t1=%d t2=%d ma=%d mb=%d mun=%d te=%d mext=%d\n", (int)s_t1, (int)s_t2,
+           m_a ? 1 : 0, m_b ? 1 : 0, m_un ? 1 : 0, (int)s_te, m_ext ? 1 : 0);
+  }
 
   fflush(stdout);
   return exports;

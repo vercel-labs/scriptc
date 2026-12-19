@@ -869,7 +869,7 @@ static ScrDyn **ni_args_in(const ScrNodeValue *args, size_t argc, ScrDyn **small
   if (out == NULL) ni_export_oom();
   for (size_t i = 0; i < argc; i++) {
     ScrDyn *repeated = ni_repeated_arg(args, out, i);
-    out[i] = repeated != NULL ? repeated : scr_ni_arg_in(&args[i]);
+    out[i] = repeated != NULL ? repeated : scr_ni_value_in(&args[i]);
   }
   return out;
 }
@@ -2422,7 +2422,6 @@ bool scr_node_island_instanceof_global(ScrDyn *value, ScrStr *name) {
   scr_dyn_release(n);
   bool yes = r != NULL && r->kind == SCR_DYN_BOOL && r->v.b;
   scr_dyn_release(r);
-  if (scr_exc_pending()) scr_exc_clear();
   return yes;
 }
 

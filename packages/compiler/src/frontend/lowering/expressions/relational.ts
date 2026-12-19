@@ -1,4 +1,5 @@
 /* instanceof and in, including private-name and runtime-key in. */
+import { lowerIslandErrorInstanceOf } from "../lower-node-island.js";
 import { withoutParentheses } from "../../outer-expressions.js";
 import { processStreamHasMethod, processStreamMemberOf } from "../builtins/process.js";
 import { classSymbolKeyOf } from "../symbol-fields.js";
@@ -599,6 +600,8 @@ function lowerX509InstanceOf(
  * Folding is limited to side-effect-free operands — dropping a computed
  * operand would skip its effects, so those are rejected instead. */
 export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc: SrcLoc): IrExpr {
+  const islandError = lowerIslandErrorInstanceOf(lowerer, expr, loc);
+  if (islandError !== null) return islandError;
   const iteratorTest = lowerIteratorInstanceOf(lowerer, expr, loc);
   if (iteratorTest !== null) return iteratorTest;
   // `value instanceof AbortSignal`: the runtime's signal handles are the
@@ -1628,7 +1631,13 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
       result: {
         kind: "logical",
         op: "||",
-        left: { kind: "dynTest", test: "error", value, type: BOOL, loc },
+        left: {
+          kind: "libCall",
+          fn: "dyn.errInstanceof",
+          args: [value, { kind: "numLit", value: 0, type: F64, loc }],
+          type: BOOL,
+          loc,
+        },
         right: {
           kind: "libCall",
           fn: "dyn.inheritsErrorPrototype",
@@ -3456,22 +3465,18 @@ export function lowerInExpression(
       if (key === "cause") {
         return { kind: "libCall", fn: "error.hasCause", args: [recv], type: BOOL, loc };
       }
-      // The receiver evaluates for its effects when the answer is static.
-      const always = (): IrExpr =>
-        recv.kind === "varRef" || recv.kind === "caughtNarrow"
-          ? { kind: "boolLit", value: true, type: BOOL, loc }
-          : {
-              kind: "seqExpr",
-              stmts: [{ kind: "exprStmt", expr: recv, loc }],
-              result: { kind: "boolLit", value: true, type: BOOL, loc },
-              type: BOOL,
-              loc,
-            };
-      if (key === "message" || key === "name") return always();
+      const builtinPresence = (): IrExpr => ({
+        kind: "libCall",
+        fn: "error.hasBuiltinKey",
+        args: [recv, { kind: "strLit", value: key, type: STRING, loc }],
+        type: BOOL,
+        loc,
+      });
+      if (key === "message" || key === "name") return builtinPresence();
       // Every Error has its own `stack`, and Error.prototype's `toString`
       // and `constructor` are among Object.prototype's keys.
-      if (key === "stack" || OBJECT_PROTOTYPE_KEYS.has(key)) return always();
-      // A member the static class declares is always present.
+      if (key === "stack" || OBJECT_PROTOTYPE_KEYS.has(key)) return builtinPresence();
+      // A member the static class declares is builtinPresence present.
       const declares = (c: ClassInfo): boolean =>
         c.fields.has(key) ||
         lowerer.findMethodOn(c, key) !== null ||
@@ -3479,7 +3484,7 @@ export function lowerInExpression(
         lowerer.findMethodOn(c, `set:${key}`) !== null ||
         findGenericMethodOn(lowerer, c, key) !== null;
       const staticInfo = lowerer.classes.get(recv.type.className);
-      if (staticInfo && declares(staticInfo)) return always();
+      if (staticInfo && declares(staticInfo)) return builtinPresence();
       // Any other key: a descendant class that declares it (instanceof), or
       // an own property set at runtime (a throw site's extra fields,
       // Object.assign, writes through a dynamic view). `code` is such a key

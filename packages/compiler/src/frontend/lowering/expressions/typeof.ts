@@ -11,7 +11,6 @@ import {
   type IrStmt,
   STRING,
   type SrcLoc,
-  UNDEFINED_T,
 } from "../../../ir/ir.js";
 import { lowerWebAssemblyTypeof } from "../builtins/webassembly.js";
 import { isNavigatorGlobal } from "../builtins/navigator.js";
@@ -51,7 +50,6 @@ import { isJsSourceFile, isNodeEsmFile } from "../../program.js";
 import { isSafeToDiscard, isSafeToRepeat } from "./evaluation-safety.js";
 import { varRef } from "../../../ir/build.js";
 import { isExecExceptionType, refuseExecExceptionCode } from "../builtins/errors.js";
-import { InternalCompilerError } from "../../../errors.js";
 import {
   ambientErasedValueSymbolOf,
   ambientTypesOnlyGlobalSymbolOf,
@@ -899,29 +897,21 @@ export function lowerErrorCodeTypeofTest(
     }
     if (!ts.isStringLiteral(b)) continue;
     if (b.text !== "string" && b.text !== "undefined") continue;
-    const codeType = lowerer.envValueType();
-    if (codeType.kind !== "union")
-      throw new InternalCompilerError("lowerer bug: error code type is not a union");
-    const undefTag = lowerer.armTag(codeType.unionId, UNDEFINED_T);
     const read: IrExpr = {
       kind: "libCall",
-      fn: "error.code",
+      fn: "error.codeValue",
       args: [receiver],
-      type: codeType,
+      type: DYN,
       loc,
     };
-    // typeof === "string" ⇔ the code slot is present (NOT the undefined
-    // arm); === "undefined" ⇔ absent. `!==` flips either.
-    const isNotUndef = b.text === "string" ? !negated : negated;
-    return {
-      kind: "unionIsTag",
-      unionId: codeType.unionId,
-      tag: undefTag,
-      ...(isNotUndef ? { negated: true as const } : {}),
+    const test: IrExpr = {
+      kind: "dynTest",
+      test: b.text === "string" ? "string" : "undefined",
       value: read,
       type: BOOL,
       loc,
     };
+    return negated ? { kind: "unary", op: "!", operand: test, type: BOOL, loc } : test;
   }
   return null;
 }

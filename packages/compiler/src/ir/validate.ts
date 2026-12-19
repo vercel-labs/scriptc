@@ -4581,6 +4581,10 @@ function validateFunction(
       e.fn === "error.assign" ||
       e.fn === "error.hasKey" ||
       e.fn === "error.hasCode" ||
+      e.fn === "error.hasBuiltinKey" ||
+      e.fn === "error.isIsland" ||
+      e.fn === "error.codeValue" ||
+      e.fn === "error.stackValue" ||
       e.fn === "error.ownAccessor" ||
       e.fn === "error.accessorGet" ||
       e.fn === "error.accessorSet" ||

@@ -16,6 +16,12 @@ All notable changes to scriptc will be documented in this file.
   - A JavaScript object literal that sets `__proto__` defines the data properties it names after it, as PropertyDefinitionEvaluation specifies, instead of assigning them. A setter, a getter, or a non-writable data property on the new prototype no longer intercepts a later field of that literal, and each field lands as an own property that is writable, enumerable, and configurable.
   - A computed module load — a `new Worker(...)` entry or an `import()` specifier — is bounded through the value a private, zero-parameter method returns (`new Worker(this.#entry())`, `import(pool.#entry())`) when every reference to the method in its declaring class is a direct call and every path through the method returns a bounded value. A method marked with the `private` modifier can still be replaced through a bracket access, so its returns bound a `new Worker(...)` entry with the named-error arm kept for any other value, and an `import()` of it keeps the refusal. A public or protected method, a method with parameters, a method value that escapes its class, and an unbounded return keep the refusal. Bounding a computed load reuses the answer for each binding, function and method it reads, so a chain of bindings that each read the one before more than once no longer takes exponential compile time, and a site that needs too many steps to bound keeps the refusal.
 
+- **Node.js parity:**
+  - `Error.isError` recognizes Errors returned by a Node island, including Errors with a detached prototype. Checked casts, callbacks and promise rejections preserve the original object. Brand checks and callbacks taking `unknown` leave its property getters untouched.
+  - An unhandled `error` event carrying a typed Node island Error follows the object's prototype after the `errorMonitor` callbacks run. When a monitor detaches the prototype, the emitter throws `ERR_UNHANDLED_ERROR` with the original object as its context.
+  - Property reads, assignments, presence checks and extracted `toString` methods on a checked Node island Error use the original object. Earlier `Object.assign` writes remain visible when a later getter or setter throws.
+  - `instanceof Error` and unhandled `error` events preserve exceptions thrown while inspecting an island object's prototype.
+
 <!-- release:start -->
 
 ## 0.5.2

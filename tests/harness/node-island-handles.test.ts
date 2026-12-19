@@ -88,6 +88,40 @@ describe.skipIf(skip)("Node island handles", () => {
     expect(await runFixture("builtins", "builtins.ts")).toBe("a/b string\n");
   }, 300_000);
 
+  test("typed island Error properties stay live across assignment and throwing accessors", async () => {
+    expect(await runFixture("error-properties", "error-properties.mts")).toBe(
+      "true Assigned|message|stack|E_ASSIGN|cause\n" +
+        "typed TypedName|TypedMessage|TypedStack|E_TYPED|TypedCause TypedName: TypedMessage\n" +
+        "saved TypedName: TypedMessage replacement\nextract 1\ngetter method TypedMessage 1\n" +
+        "NodeName NodeMessage NodeStack E_NODE NodeCause\n" +
+        "getter true partial 0\nsetter true setter partial E_READ NodeName\n" +
+        "unrelated setter partial 0\nname getter 1\n" +
+        "absent true true true\nin false false false true\ntypeof true false\n",
+    );
+  }, 300_000);
+
+  test("island prototype exceptions propagate through instanceof and unhandled error events", async () => {
+    expect(await runFixture("error-prototype-throws", "error-prototype-throws.mts")).toBe(
+      "direct true\nalias true\nemit true\ndynamic true\nstream true\nprocess true\n",
+    );
+  }, 300_000);
+
+  test("an unhandled typed island Error uses its prototype after errorMonitor", async () => {
+    expect(await runFixture("error-emitter-policy", "error-emitter-policy.mts")).toBe(
+      "ERR_UNHANDLED_ERROR true false\n",
+    );
+  }, 300_000);
+
+  test("checked, caught and callback island Errors keep the original value", async () => {
+    expect(await runFixture("error-identity", "error-identity.mts")).toBe(
+      "cast true true true\ncatch true true\ncallback true 0\nreject true\ndetached true false false\ntag true [object Object]\n",
+    );
+  }, 300_000);
+
+  test("Error.isError reads the brand of returned island handles", async () => {
+    expect(await runFixture("error-brand", "error-brand.ts")).toBe("true true false false 0\n");
+  }, 300_000);
+
   test("a program buffer that can move or is detached does not cross into an island", async () => {
     // An island view aliases the program's memory, so a buffer the program
     // can resize or has detached is refused by name where it would cross,

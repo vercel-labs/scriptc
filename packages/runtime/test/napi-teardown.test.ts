@@ -203,6 +203,30 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+  "a burst of queued threadsafe-function calls is delivered in one loop turn",
+  async () => {
+    // A dispatch pass delivers one callback, so the loop has to come straight
+    // back while items remain. A pass that clears the wake and leaves the rest
+    // for an unrelated wakeup stalls the burst for a second an item.
+    const native = await execFileAsync(bin, [addon], {
+      timeout: 120_000,
+      env: {
+        ...process.env,
+        NAPI_FIXTURE_MODE: "tsfn-burst",
+        ASAN_OPTIONS: "detect_leaks=0",
+      },
+    });
+    expect(native.stderr).toBe("");
+    const lines = native.stdout.trimEnd().split("\n");
+    expect(lines[0]).toBe("p13 queued");
+    expect(lines).toContain("p13 delivered 1000");
+    const elapsed = Number(/elapsed_ms=(\d+)/.exec(native.stdout)?.[1]);
+    expect(elapsed).toBeLessThan(1000);
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
   "teardown meets a running job and in-flight threadsafe-function releases",
   async () => {
     // Leak detection off: the fixture deliberately exits with the addon's

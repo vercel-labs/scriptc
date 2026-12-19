@@ -369,6 +369,52 @@ static void abort_case(napi_env env, napi_value name) {
   printf("p10 started\n");
   fflush(stdout);
 }
+/* A burst: 1,000 calls queued before the loop starts. Every delivery has to
+ * be followed by another turn, not by a wait for an unrelated wake, so the
+ * host measures the loop run below. */
+static int burst_delivered = 0;
+static napi_threadsafe_function burst_tsfn = NULL;
+
+static void burst_call_js(napi_env env, napi_value js_callback, void *context, void *data) {
+  (void)env;
+  (void)js_callback;
+  (void)context;
+  (void)data;
+  burst_delivered++;
+  if (burst_delivered == 1000) {
+    printf("p13 delivered 1000\n");
+    fflush(stdout);
+    /* The addon's last reference goes once the last item arrived: the loop
+     * has nothing left and returns. */
+    napi_release_threadsafe_function(burst_tsfn, 0);
+  }
+}
+
+static void burst_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+}
+
+static void burst_case(napi_env env, napi_value name) {
+  burst_delivered = 0;
+  if (napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, NULL, burst_finalize, NULL,
+                                      burst_call_js, &burst_tsfn) != napi_ok) {
+    printf("p13 create failed\n");
+    fflush(stdout);
+    return;
+  }
+  for (int i = 0; i < 1000; i++) {
+    if (napi_call_threadsafe_function(burst_tsfn, NULL, 0) != napi_ok) {
+      printf("p13 queue failed at %d\n", i);
+      fflush(stdout);
+      return;
+    }
+  }
+  printf("p13 queued\n");
+  fflush(stdout);
+}
+
 /* The addon keeps an unref'd threadsafe function and releases it from its
  * environment cleanup hook, which runs after the loop stopped. The function
  * must still be allocated when the hook runs, and freed only after it. */
@@ -432,6 +478,13 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
       strcmp(getenv("NAPI_FIXTURE_MODE"), "tsfn-abort") == 0) {
 #ifndef _WIN32
     abort_case(env, name);
+#endif
+    return exports;
+  }
+  if (getenv("NAPI_FIXTURE_MODE") != NULL &&
+      strcmp(getenv("NAPI_FIXTURE_MODE"), "tsfn-burst") == 0) {
+#ifndef _WIN32
+    burst_case(env, name);
 #endif
     return exports;
   }

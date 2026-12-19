@@ -2717,6 +2717,10 @@ typedef struct ScrNapiLoopState {
   size_t active_work;
   size_t reffed_tsfns;
   size_t pending_tsfn_items;
+  /* Functions a producer left ready to finalize and the dispatcher has not
+   * freed yet. The dispatcher must not clear its wake while one is waiting:
+   * finalizing it is work it owes, and no producer will wake it again. */
+  size_t finalizable_tsfns;
   struct napi_async_work__ *ready_work_head;
   struct napi_async_work__ *ready_work_tail;
   struct napi_threadsafe_function__ *tsfns;
@@ -2760,6 +2764,8 @@ typedef struct napi_threadsafe_function__ {
    * using a function it was told to abandon. */
   size_t acknowledged;
   bool aborted;
+  /* Counted in the loop's finalizable_tsfns: set once, under this lock. */
+  bool counted;
   ScrNapiTsfnItem *q_head;
   ScrNapiTsfnItem *q_tail;
 #if defined(_WIN32)
@@ -2901,6 +2907,10 @@ static int scr_napi_loop_pollfd(void) {
   return -1;
 }
 
+/** Whether the dispatcher has to free this function now. The caller holds the
+ * function's lock. Declared here because the dispatcher above asks it. */
+static bool scr_napi_tsfn_finished_locked(const ScrNapiTsfn *func);
+
 static void scr_napi_tsfn_unlink(ScrNapiLoopState *st, ScrNapiTsfn *t) {
   if (t->prev) t->prev->next = t->next;
   else if (st->tsfns == t) st->tsfns = t->next;
@@ -2931,6 +2941,7 @@ static void scr_napi_tsfn_destroy_js(ScrNapiLoopState *st, ScrNapiTsfn *t) {
   scr_napi_loop_lock(st);
   scr_napi_tsfn_unlink(st, t);
   if (t->reffed && st->reffed_tsfns > 0) st->reffed_tsfns--;
+  if (t->counted && st->finalizable_tsfns > 0) st->finalizable_tsfns--;
   scr_napi_loop_unlock(st);
   scr_napi_tsfn_finish_items(t);
   if (t->finalize_cb != NULL) {
@@ -2965,10 +2976,6 @@ static void scr_napi_tsfn_destroy_js(ScrNapiLoopState *st, ScrNapiTsfn *t) {
 static bool scr_napi_loop_dispatch(void) {
   ScrNapiLoopState *st = scr_napi_loop;
   if (st == NULL) return false;
-  /* Clear the wake byte before scanning, never after: a producer that posts
-   * after this drain writes a new byte, and the poll that follows reports it,
-   * so an item queued between a scan and a drain cannot be left behind. */
-  scr_napi_loop_drain_wake(st);
   /* 1. Deliver one completed async work item. */
   scr_napi_loop_lock(st);
   ScrNapiAsyncWork *work = st->ready_work_head;
@@ -3050,8 +3057,7 @@ static bool scr_napi_loop_dispatch(void) {
       t->q_tail = NULL;
       t->queue_len = 0;
     }
-    bool done = t->closing && t->queue_len == 0 && t->in_flight == 0 &&
-                ((t->aborted && t->thread_count <= t->acknowledged) || t->thread_count == 0);
+    bool done = scr_napi_tsfn_finished_locked(t);
     size_t dropped_count = 0;
     for (ScrNapiTsfnItem *it = dropped; it != NULL; it = it->next) dropped_count++;
     napi_threadsafe_function_call_js dropped_cb = t->call_js_cb;
@@ -3083,6 +3089,17 @@ static bool scr_napi_loop_dispatch(void) {
     scr_napi_loop_lock(st);
     t = next;
   }
+  /* Clear the wake only while holding the loop lock, and only when nothing is
+   * left for this dispatcher: ready work, queued items, or a function a
+   * producer left ready to finalize. Producers raise those under this same
+   * lock before writing their wake byte, so a post that lands before this
+   * check is seen here and one that lands after leaves its byte in the pipe.
+   * Draining outside the lock lost the byte of a producer that posted between
+   * the scan and the drain. The loop lock is held here, either from the scan's
+   * last iteration or from the ready-work check at the top. */
+  bool more = st->ready_work_head != NULL || st->pending_tsfn_items > 0 ||
+              st->finalizable_tsfns > 0;
+  if (!more) scr_napi_loop_drain_wake(st);
   scr_napi_loop_unlock(st);
   return false;
 }
@@ -3435,6 +3452,13 @@ napi_get_threadsafe_function_context(napi_threadsafe_function func, void **resul
  * function now: nothing holds it any more, so the dispatcher may free it.
  * The caller holds the function's lock and takes the loop reference before
  * it unlocks. */
+/** Whether the dispatcher has to free this function now. The caller holds the
+ * function's lock. */
+static bool scr_napi_tsfn_finished_locked(const ScrNapiTsfn *func) {
+  return func->closing && func->queue_len == 0 && func->in_flight == 0 &&
+         ((func->aborted && func->thread_count <= func->acknowledged) || func->thread_count == 0);
+}
+
 static bool scr_napi_tsfn_call_done(ScrNapiTsfn *func) {
   if (func->in_flight > 0) func->in_flight--;
   return func->closing && func->in_flight == 0 &&
@@ -3490,11 +3514,14 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_threadsafe_function(
    * consumes the item first can never leave the count permanently positive
    * (the loop would then never reach idle). */
   bool finished = scr_napi_tsfn_call_done(func);
+  bool count_finished = finished && !func->counted;
+  if (count_finished) func->counted = true;
   ScrNapiLoopState *st =
       (queued || finished) && scr_napi_loop_retain(func->loop) ? func->loop : NULL;
   if (st != NULL) {
     scr_napi_loop_lock(st);
     if (queued) st->pending_tsfn_items++;
+    if (count_finished) st->finalizable_tsfns++;
     scr_napi_loop_wake(st);
     scr_napi_loop_unlock(st);
   }
@@ -3553,11 +3580,23 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_release_threadsafe_function(
   /* A function an abort closed stays allocated until every producer that
    * acquired it releases: only then does the dispatcher free it. */
   if (func->thread_count == 0) func->closing = true;
+  /* Publish it as the dispatcher's work while the function is still locked,
+   * before the wake that tells the dispatcher to look: a dispatcher that sees
+   * this wake byte sees the count, so it cannot clear the wake and leave the
+   * finalize for an unrelated event. */
+  bool finished = scr_napi_tsfn_finished_locked(func);
+  bool count_finished = finished && !func->counted;
+  if (count_finished) func->counted = true;
   bool wake = func->closing;
   ScrNapiLoopState *st = NULL;
   /* Taken while the function is still locked: the dispatcher frees it the
    * moment it sees the function closing. */
   if (wake && scr_napi_loop_retain(func->loop)) st = func->loop;
+  if (st != NULL && count_finished) {
+    scr_napi_loop_lock(st);
+    st->finalizable_tsfns++;
+    scr_napi_loop_unlock(st);
+  }
 #if defined(_WIN32)
   if (wake) WakeAllConditionVariable(&func->cv);
   LeaveCriticalSection(&func->mu);

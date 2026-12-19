@@ -46,6 +46,15 @@ int main(int argc, char **argv) {
     fflush(stdout);
     return 0;
   }
+  if (mode != NULL && strcmp(mode, "tsfn-burst") == 0) {
+    /* 1,000 items are queued: one dispatch per turn still has to finish them
+     * in a single loop run, without waiting for an unrelated wakeup. */
+    double start = scr_now_ms();
+    (void)scr_loop_run(NULL);
+    printf("p13 elapsed_ms=%.0f\n", scr_now_ms() - start);
+    fflush(stdout);
+    return 0;
+  }
   if (mode != NULL && strcmp(mode, "tsfn-hook-release") == 0) {
     /* An unref'd threadsafe function keeps nothing alive: the loop returns
      * at once, and the addon's cleanup hook releases the function during the

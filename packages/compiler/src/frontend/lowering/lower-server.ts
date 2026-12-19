@@ -8,6 +8,7 @@ import {
   withoutParentheses,
   withoutParenthesesAsSatisfiesNonNull,
   withoutParenthesesAssertions,
+  withoutParenthesesAssertionsNonNull,
 } from "../outer-expressions.js";
 import type { Lowerer } from "./lowerer.js";
 import { ladderFenceExpr } from "./lowerer.js";
@@ -1002,8 +1003,65 @@ function h2HeadersCallbackAdapter(
 /** Builds the flat [name, value, ...] pairs array from an OutgoingHttp
  * Headers argument (an object literal with literal/pseudo keys, or a
  * header Record). Reuses lowerClientHeadersOption's shape. */
-function lowerH2HeadersArg(lowerer: Lowerer, node: ts.Expression): IrExpr {
-  return lowerClientHeadersOption(lowerer, node);
+function lowerH2HeadersArg(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): { pairs: IrExpr; sensitive: IrExpr; given: boolean } {
+  const loc = locOf(node);
+  const sensitive: { value: IrExpr | null } = { value: null };
+  const pairs = lowerClientHeadersOption(lowerer, node, false, sensitive);
+  return {
+    pairs,
+    sensitive: sensitive.value ?? h2EmptySensitiveArg(loc),
+    given: sensitive.value !== null,
+  };
+}
+
+function h2NoHeaders(loc: SrcLoc): { pairs: IrExpr; sensitive: IrExpr; given: boolean } {
+  return { pairs: h2EmptySensitiveArg(loc), sensitive: h2EmptySensitiveArg(loc), given: false };
+}
+
+function h2EmptySensitiveArg(loc: SrcLoc): IrExpr {
+  return { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
+}
+
+function isH2SensitiveRead(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let value = expr;
+  for (let hop = 0; hop < 8; hop++) {
+    value = withoutParenthesesAssertionsNonNull(value);
+    if (ts.isPropertyAccessExpression(value) && !value.questionDotToken) {
+      if (value.name.text !== "sensitiveHeaders") return false;
+      const bi = lowerer.builtinMemberOf(value);
+      return bi !== null && bi.module === "http2" && bi.member === "sensitiveHeaders";
+    }
+    if (!ts.isIdentifier(value)) return false;
+    const imported = lowerer.builtinImportOf(value);
+    if (imported !== null) {
+      return imported.module === "http2" && imported.member === "sensitiveHeaders";
+    }
+    const symbol = lowerer.checker.getSymbolAtLocation(value);
+    const decl = symbol?.declarations?.[0];
+    if (
+      decl === undefined ||
+      !ts.isVariableDeclaration(decl) ||
+      decl.initializer === undefined ||
+      (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) === 0
+    )
+      return false;
+    value = decl.initializer;
+  }
+  return false;
+}
+
+function h2SensitiveEntry(
+  lowerer: Lowerer,
+  prop: ts.ObjectLiteralElementLike,
+): { key: ts.Expression; value: ts.Expression } | null {
+  if (!ts.isPropertyAssignment(prop) || !ts.isComputedPropertyName(prop.name)) return null;
+  if (!isH2SensitiveRead(lowerer, prop.name.expression)) return null;
+  let value = prop.initializer;
+  while (ts.isAsExpression(value) || ts.isSatisfiesExpression(value)) value = value.expression;
+  return { key: prop.name.expression, value };
 }
 
 /** The STATICALLY-KNOWN key text of a header-object property: literal
@@ -5181,10 +5239,7 @@ function lowerH2SessionMethodCall(
         : null;
     void pairs;
     // arg0: headers (optional), arg1: options (optional).
-    const headersArg =
-      args.length >= 1
-        ? lowerH2HeadersArg(lowerer, args[0]!)
-        : ({ kind: "arrayLit", elems: [], type: arrayOf(STRING), loc } as IrExpr);
+    const headers = args.length >= 1 ? lowerH2HeadersArg(lowerer, args[0]!) : h2NoHeaders(loc);
     const end = h2EndStreamOption(lowerer, args[1]);
     const endF64: IrExpr = {
       kind: "numLit",
@@ -5198,7 +5253,14 @@ function lowerH2SessionMethodCall(
     return {
       kind: "libCall",
       fn: "http2.sessionRequest",
-      args: [receiver(), headersArg, endF64, boolLit(wait ?? false, loc)],
+      args: [
+        receiver(),
+        headers.pairs,
+        headers.sensitive,
+        boolLit(headers.given, loc),
+        endF64,
+        boolLit(wait ?? false, loc),
+      ],
       type: HTTP2STREAM_T,
       loc,
     };
@@ -5727,10 +5789,7 @@ function lowerH2StreamMethodCall(
     receiverOverride ?? coerceToHandle(lowerer, access.expression, HTTP2STREAM_T);
   if (name === "respond") {
     requireStatementPosition(lowerer, call, "stream.respond(...)");
-    const headersArg =
-      args.length >= 1
-        ? lowerH2HeadersArg(lowerer, args[0]!)
-        : ({ kind: "arrayLit", elems: [], type: arrayOf(STRING), loc } as IrExpr);
+    const headers = args.length >= 1 ? lowerH2HeadersArg(lowerer, args[0]!) : h2NoHeaders(loc);
     const end = h2EndStreamOption(lowerer, args[1]);
     // { waitForTrailers: true }: the HEADERS carries no END_STREAM and the
     // trailer block ends the stream after 'wantTrailers'.
@@ -5739,7 +5798,14 @@ function lowerH2StreamMethodCall(
       return {
         kind: "libCall",
         fn: "http2.streamRespondWait",
-        args: [receiver(), headersArg, boolLit(end ?? false, loc), boolLit(wait, loc)],
+        args: [
+          receiver(),
+          headers.pairs,
+          headers.sensitive,
+          boolLit(headers.given, loc),
+          boolLit(end ?? false, loc),
+          boolLit(wait, loc),
+        ],
         type: VOID,
         loc,
       };
@@ -5747,7 +5813,13 @@ function lowerH2StreamMethodCall(
     return {
       kind: "libCall",
       fn: "http2.streamRespond",
-      args: [receiver(), headersArg, boolLit(end ?? false, loc)],
+      args: [
+        receiver(),
+        headers.pairs,
+        headers.sensitive,
+        boolLit(headers.given, loc),
+        boolLit(end ?? false, loc),
+      ],
       type: VOID,
       loc,
     };
@@ -5761,10 +5833,11 @@ function lowerH2StreamMethodCall(
         "use sendTrailers(headers)",
       );
     }
+    const headers = lowerH2HeadersArg(lowerer, args[0]!);
     return {
       kind: "libCall",
       fn: "http2.streamSendTrailers",
-      args: [receiver(), lowerH2HeadersArg(lowerer, args[0]!)],
+      args: [receiver(), headers.pairs, headers.sensitive, boolLit(headers.given, loc)],
       type: VOID,
       loc,
     };
@@ -5778,10 +5851,11 @@ function lowerH2StreamMethodCall(
         "use additionalHeaders(headers)",
       );
     }
+    const headers = lowerH2HeadersArg(lowerer, args[0]!);
     return {
       kind: "libCall",
       fn: "http2.streamAdditionalHeaders",
-      args: [receiver(), lowerH2HeadersArg(lowerer, args[0]!)],
+      args: [receiver(), headers.pairs, headers.sensitive, boolLit(headers.given, loc)],
       type: VOID,
       loc,
     };
@@ -5832,10 +5906,10 @@ function lowerH2StreamMethodCall(
         `use ${name}(${name === "respondWithFile" ? "path" : "fd"}[, headers[, options]])`,
       );
     }
-    const headersArg: IrExpr =
+    const headers =
       args.length >= 2 && args[1] !== undefined
         ? lowerH2HeadersArg(lowerer, args[1]!)
-        : ({ kind: "arrayLit", elems: [], type: arrayOf(STRING), loc } as IrExpr);
+        : h2NoHeaders(loc);
     // Node tests offset/length for presence (`!== undefined`), so a
     // non-regular source refuses { offset: -1 } as it does { offset: 0 }:
     // the presence bits cross alongside the values.
@@ -5954,7 +6028,9 @@ function lowerH2StreamMethodCall(
         args: [
           receiver(),
           path,
-          headersArg,
+          headers.pairs,
+          headers.sensitive,
+          boolLit(headers.given, loc),
           num(offset),
           num(length),
           boolLit(hasOffset, loc),
@@ -5974,7 +6050,9 @@ function lowerH2StreamMethodCall(
       args: [
         receiver(),
         fd,
-        headersArg,
+        headers.pairs,
+        headers.sensitive,
+        boolLit(headers.given, loc),
         num(offset),
         num(length),
         boolLit(hasOffset, loc),
@@ -11143,11 +11221,41 @@ function lowerClientHeadersOption(
   lowerer: Lowerer,
   node: ts.Expression,
   markArrays = false,
+  sensitiveOut: { value: IrExpr | null } | null = null,
 ): IrExpr {
   const loc = locOf(node);
   if (ts.isObjectLiteralExpression(node)) {
     const entries: { key: string; value: IrExpr; blame: ts.Expression }[] = [];
+    const sensitiveAt: { index: number; init: IrExpr }[] = [];
     for (const prop of node.properties.nodes) {
+      if (sensitiveOut !== null) {
+        const sensitiveEntry = h2SensitiveEntry(lowerer, prop);
+        if (sensitiveEntry !== null) {
+          const empty =
+            ts.isArrayLiteralExpression(sensitiveEntry.value) &&
+            sensitiveEntry.value.elements.nodes.length === 0;
+          const list = empty ? h2EmptySensitiveArg(loc) : lowerer.lowerExpr(sensitiveEntry.value);
+          if (list.type.kind !== "array" || list.type.elem.kind !== "string") {
+            lowerer.noLowering(
+              `a [http2.sensitiveHeaders] value of '${lowerer.fmt(list.type)}'`,
+              sensitiveEntry.value,
+              "pass an array of header names (string[])",
+            );
+          }
+          const key = lowerer.lowerExpr(sensitiveEntry.key);
+          sensitiveAt.push({
+            index: entries.length,
+            init: {
+              kind: "seqExpr",
+              stmts: [{ kind: "exprStmt", expr: key, loc }],
+              result: list,
+              type: list.type,
+              loc,
+            },
+          });
+          continue;
+        }
+      }
       const key = ts.isPropertyAssignment(prop) ? staticHeaderKeyOf(lowerer, prop) : null;
       if (!ts.isPropertyAssignment(prop) || key === null) {
         lowerer.noLowering(
@@ -11200,6 +11308,7 @@ function lowerClientHeadersOption(
     const hasNameSentinel = markArrays && entries.some((e) => needsNameSentinel(e.key));
     /* Every value known at compile time packs into the literal pairs array. */
     if (
+      sensitiveAt.length === 0 &&
       !hasNameSentinel &&
       entries.every((e) => e.value.type.kind !== "array" || e.value.kind === "arrayLit")
     ) {
@@ -11262,7 +11371,23 @@ function lowerClientHeadersOption(
         loc,
       },
     ];
+    const names =
+      sensitiveAt.length !== 0
+        ? lowerer.declareHiddenLocal("%httpSensitiveNames", arrayOf(STRING), true)
+        : null;
+    if (names !== null)
+      stmts.push({
+        kind: "varDecl",
+        localId: names.id,
+        init: h2EmptySensitiveArg(loc),
+        loc,
+      });
+    let position = 0;
     for (const entry of entries) {
+      for (const at of sensitiveAt)
+        if (names !== null && at.index === position)
+          stmts.push({ kind: "assign", localId: names.id, value: at.init, loc });
+      position++;
       const raw = entry.value;
       if (markArrays && needsNameSentinel(entry.key)) {
         /* The runtime raises Node's ERR_INVALID_HTTP_TOKEN when it checks
@@ -11375,6 +11500,11 @@ function lowerClientHeadersOption(
         },
       );
     }
+    for (const at of sensitiveAt)
+      if (names !== null && at.index === entries.length)
+        stmts.push({ kind: "assign", localId: names.id, value: at.init, loc });
+    if (sensitiveOut !== null && names !== null)
+      sensitiveOut.value = { kind: "varRef", localId: names.id, type: arrayOf(STRING), loc };
     return { kind: "seqExpr", stmts, result: outRef(), type: pairsT, loc };
   }
   return lowerClientHeadersValue(lowerer, lowerer.lowerExpr(node), node, markArrays);

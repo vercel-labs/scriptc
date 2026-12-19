@@ -485,9 +485,11 @@ declare module "http2" {
    * (the HEADER-FAMILY canonicalization — string[] arm included). */
   export interface IncomingHttpHeaders {
     [name: string]: number | string | string[] | undefined;
+    [sensitiveHeaders]?: string[];
   }
   export interface OutgoingHttpHeaders {
     [name: string]: number | string | string[] | undefined;
+    [sensitiveHeaders]?: string[];
   }
 
   /* The session option records. Nothing reads them at runtime here — no

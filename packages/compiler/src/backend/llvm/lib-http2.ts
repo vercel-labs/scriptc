@@ -115,6 +115,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     "http2.createServer": "scr_http2_create_server",
     "http2.createServerOpts": "scr_http2_create_server_opts",
     "http2.sessionRequest": "scr_http2_session_request",
+    "http2.sensitiveSymbol": "scr_http2_sensitive_symbol",
     "http2.sessionDestroy": "scr_http2_session_destroy",
     "http2.sessionSetLocalWindowSize": "scr_http2_session_set_local_window_size",
     "http2.sessionSettingsDynCb": "scr_http2_session_settings_dyncb",
@@ -275,7 +276,7 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
         e.fn === "http2.streamRespondWithFile"
           ? "scr_http2_stream_respond_with_file"
           : "scr_http2_stream_respond_with_fd",
-        [...a.slice(0, 10)],
+        [...a.slice(0, 12)],
       );
     }
     case "http2.sessionClose":

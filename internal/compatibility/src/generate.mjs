@@ -1185,6 +1185,9 @@ function publicDetail(tier, signature) {
         ? "Implemented by the node:http server lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http server subset.";
     }
+    if (source === "compiler-feature:http2.sensitiveHeaders") {
+      return "Implemented for the outgoing direction: the listed fields, and `authorization` with a short `cookie`, take HPACK's never-indexed form, and the sent-header readback keeps the caller's list; the received-side readback is not exposed.";
+    }
     if (source === "compiler-feature:http2.http2session.state" && tier.status === "partial") {
       return "Implemented for the documented node:http2 subset; its window fields do not reflect local resizing yet.";
     }

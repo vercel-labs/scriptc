@@ -18,6 +18,8 @@ The stack-switching API (JSPI) is supported: `new WebAssembly.Suspending(fn)` ma
 Each stack keeps its own trap entry and stack limit, and a kept externref stays alive until the thread's last WebAssembly call returns.
 A suspending import reached outside a promising call, or with a JavaScript frame between it and the promising entry, throws `WebAssembly.SuspendError`.
 Instances expose exported functions, memories (`buffer`, `grow`), tables (`get`, `set`, `grow`, `length`) and globals (`value`, `valueOf`).
+Their prototype methods are function values with Node.js's names and lengths: `WebAssembly.Memory.prototype.grow`, `WebAssembly.Table.prototype.get`, `set` and `grow`, and `WebAssembly.Global.prototype.valueOf`.
+An instance's member read answers the same function (`memory.grow === WebAssembly.Memory.prototype.grow`), a call through the value runs the member operation on its receiver with the argument checks a direct call makes, and any other receiver throws Node.js's `TypeError`.
 A tag declares its parameter types, and an exception carries one value for each of them; `exception.getArg(tag, index)` reads a value back with the tag it was created with, `exception.is(tag)` compares tags by identity, and `exception.stack` holds a trace when the constructor was given `{ traceStack: true }`.
 Values convert as in Node.js: an i32 truncates to 32 bits, an i64 converts with ToBigInt (a BigInt, a numeric string or a boolean), an f32 rounds to single precision, and an externref keeps its object identity; `new WebAssembly.Exception(tag, values)` takes an array or a typed array of values.
 Imports can be functions, numbers or BigInts for immutable globals, and memories, tables and globals that the program constructs or other instances export; their limits, types and mutability are checked with Node.js's `LinkError` messages.
@@ -25,7 +27,7 @@ Function references from a table or global reach JavaScript as callable function
 Traps throw `WebAssembly.RuntimeError` with Node.js's messages, unbounded recursion throws `RangeError`, and an exception thrown by an imported function propagates through the WebAssembly frames unchanged.
 A `WebAssembly.Module` can be sent to a worker through `workerData` or `postMessage`.
 
-Not supported yet: shared memories (`new WebAssembly.Memory({ shared: true, ... })` throws a `TypeError`), `compileStreaming` and `instantiateStreaming`, the classes used as values other than with `new` and `instanceof` (the `promising` function is available as a value), and reading a method off a WebAssembly class's prototype (`WebAssembly.Global.prototype.valueOf`; call `global.valueOf()` on the value instead).
+Not supported yet: shared memories (`new WebAssembly.Memory({ shared: true, ... })` throws a `TypeError`), `compileStreaming` and `instantiateStreaming`, the classes used as values other than with `new` and `instanceof` (the `promising` function is available as a value), and a prototype's other members: reading one of its accessors (`WebAssembly.Memory.prototype.buffer`, `WebAssembly.Table.prototype.length`, `WebAssembly.Global.prototype.value`, which Node.js throws for) or the prototype object itself.
 TypeScript sources fail to build with SC2020 at each such use, and JavaScript sources throw that diagnostic when the statement runs.
 Programs built for `wasm32-wasi` can't use the WebAssembly API.
 

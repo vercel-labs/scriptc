@@ -40,6 +40,7 @@ export const wasmSignatures = defineLibFnSignatures({
   /** `v.valueOf()` on a WebAssembly-typed receiver: a Global's value,
    * dyn.valueOf's answer for anything else. */
   "wasm.valueOf": { argTypes: [DYN], result: DYN },
+  "wasm.prototypeMethod": { argTypes: [F64, F64], result: DYN },
   /** new WebAssembly.Suspending(fn): a value that marks an import as
    * suspending, carrying the program's class-thenable reader; WebAssembly.promising(export):
    * an async function over a WebAssembly export. */

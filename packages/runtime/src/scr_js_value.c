@@ -10,6 +10,7 @@
  * order, the object protocol, error messages) is therefore the dyn
  * operator's own. */
 #include "scr_js.h"
+#include "scr_closure.h"
 
 /* ── reference counting ──────────────────────────────────────────────── */
 
@@ -101,11 +102,12 @@ ScrDyn *scr_js_to_dyn(ScrJsVal v) {
 
 ScrDyn *scr_js_to_dyn_borrow(ScrJsVal v) { return scr_js_to_dyn(scr_js_retain(v)); }
 
-/* An owned operator result as a jsval: a number, boolean or unit cell
- * without own properties becomes its immediate (number results stay
- * allocation-free downstream); every other cell keeps its identity. NULL
- * (a pending throw) becomes undefined, which the caller's pending check
- * discards. */
+/* An owned operator result as a jsval: a number, boolean, string, BigInt or
+ * unit cell without own properties becomes its immediate (number results
+ * stay allocation-free downstream, and a string one is the primitive the
+ * next `+=` appends to in its own block); every other cell keeps its
+ * identity. NULL (a pending throw) becomes undefined, which the caller's
+ * pending check discards. */
 static ScrJsVal scr_js_adopt(ScrDyn *d) {
   if (!d) return scr_js_undefined();
 #if SCR_JS_IMMEDIATES
@@ -116,6 +118,22 @@ static ScrJsVal scr_js_adopt(ScrDyn *d) {
     case SCR_DYN_BOOL: out = scr_js_bool(d->v.b); break;
     case SCR_DYN_NULL: out = scr_js_null(); break;
     case SCR_DYN_UNDEF: out = scr_js_undefined(); break;
+    /* The primitive moves out of the cell (a string or BigInt is one value
+     * however it is held, so its identity is the payload's). A dyn operator
+     * that built text then answers a string the append below it can take in
+     * its own block, instead of a cell the next append re-copies. */
+    case SCR_DYN_STR: {
+      ScrStr *str = d->v.str;
+      scr_str_retain(str);
+      out = scr_js_of_str(str);
+      break;
+    }
+    case SCR_DYN_BIGINT: {
+      ScrBigInt *bigint = d->v.bigint;
+      scr_bigint_retain(bigint);
+      out = scr_js_of_bigint(bigint);
+      break;
+    }
     default: return scr_js_of_cell(d);
     }
     scr_dyn_release(d);
@@ -200,11 +218,23 @@ ScrJsVal scr_js_add(ScrJsVal left, ScrJsVal right) {
   return scr_js_adopt(out);
 }
 
+/* ToPrimitive with the default hint, then ToString, of the right operand:
+ * the two conversions `+` runs on a suffix a string left operand takes
+ * (scr_dyn_add_string_suffix). NULL with the exception pending. */
+static ScrStr *scr_js_suffix_string(ScrJsVal v) {
+  ScrDyn *d = scr_js_to_dyn_borrow(v);
+  ScrStr *s = scr_dyn_add_string_suffix(d);
+  scr_dyn_release(d);
+  return s;
+}
+
 ScrJsVal scr_js_add_move(ScrJsVal left, ScrJsVal right) {
 #if SCR_JS_IMMEDIATES
-  /* A string head with a primitive suffix: ToPrimitive runs no user code,
-   * and the moved reference lets a head nobody else holds take the suffix
-   * in its own block (scr_str_concat_move), so an append loop is linear. */
+  /* A string head with a suffix: the moved reference lets a head nobody else
+   * holds take the suffix in its own block (scr_str_concat_move), so an
+   * append loop is linear. A number or a primitive's text runs no user code;
+   * an object, a BigInt or a symbol takes ToPrimitive (default hint) and
+   * ToString in the spec's order, which is observable. */
   if (scr_js_is_str(left)) {
     ScrStr *head = scr_js_str(left);
     double n;
@@ -213,6 +243,13 @@ ScrJsVal scr_js_add_move(ScrJsVal left, ScrJsVal right) {
       return scr_js_of_str(scr_str_concat_mixed_move(head, &none, &n, 1));
     }
     ScrStr *rs = scr_js_primitive_string(right);
+    if (!rs && scr_js_is_heap(right)) {
+      /* An object, a BigInt or a symbol suffix: the conversion runs user
+       * code and can throw, and a throw answers the head itself, whose
+       * reference never moved. */
+      rs = scr_js_suffix_string(right);
+      if (!rs) return left;
+    }
     if (rs) {
       ScrStr *joined = scr_str_concat_move(head, rs);
       scr_str_release(rs);
@@ -225,6 +262,36 @@ ScrJsVal scr_js_add_move(ScrJsVal left, ScrJsVal right) {
   if (scr_exc_pending()) return left;
   scr_js_release(left);
   return out;
+}
+
+ScrDyn *scr_js_box_add(struct ScrBox *box, ScrJsVal right) {
+  ScrDyn *head;
+  memcpy(&head, &box->slot, sizeof head);
+#if SCR_JS_IMMEDIATES
+  /* A string the box alone holds, in a cell the box alone holds, with a
+   * suffix whose ToString runs no user code: nothing else can observe the
+   * text, so it takes the suffix in its own block (scr_str_concat_move) and
+   * an append loop through a captured binding is linear. */
+  if (head && head->kind == SCR_DYN_STR && head->rc == 1 && head->v.str->rc == 1) {
+    ScrStr *rs = scr_js_primitive_string(right);
+    if (rs) {
+      head->v.str = scr_str_concat_move(head->v.str, rs);
+      scr_str_release(rs);
+      return scr_dyn_retain(head);
+    }
+  }
+#endif
+  /* The general case is the snapshot, add and store the compiler emits
+   * otherwise: the left value is read before a conversion can run user
+   * code that rebinds the box. */
+  ScrDyn *cell = head ? head : scr_dyn_undefined();
+  ScrJsVal left = scr_js_of_cell(scr_dyn_retain(cell));
+  ScrJsVal out = scr_js_add(left, right);
+  scr_js_release(left);
+  if (scr_exc_pending()) return scr_dyn_undefined();
+  ScrDyn *value = scr_js_to_dyn(out);
+  scr_box_set_ref(box, scr_dyn_retain(value));
+  return value;
 }
 
 /* The number case of scr_dyn_arithmetic: the compiler inlines - * / %, so

@@ -381,6 +381,14 @@ function constructAt(
 /** Generated functions (see scanDynamicTier), after any module prefix. */
 const GENERATED = /^%*(?:m\d+\.)?%*(?:dyn|caught|init)\./;
 
+/** Generated signature adapters (`%fn.adapt.*`, `%fn.variadic.*`, `%fn.exact.*`): they call a
+ * function value through a slot whose signature differs, which is the cost of a coercion, not a
+ * function an author can type. Strict mode does not name them (0.5.1's adapters were static). */
+const ADAPTER_HELPER = /^%+(?:m\d+\.)?%*fn\.(?:adapt|variadic|exact)\./;
+
+/** A generated method-value adapter: it forwards the call receiver a method value reads. */
+const METHOD_VALUE_HELPER = /^%+(?:m\d+\.)?%*method\.(?:value|receiver):/;
+
 /** A module's top level (`%init.*`). Strict mode names it when it operates
  * on dynamic values; the hot ranking never does. */
 const TOP_LEVEL = /^%*(?:m\d+\.)?%*init\./;
@@ -707,6 +715,16 @@ function boundName(lowerer: Lowerer, loc: SrcLoc): string | null {
  * named) takes its own name, else the name it is bound to, else
  * `anonymous function`. */
 function displayName(lowerer: Lowerer, f: { name: string; loc: SrcLoc }): string {
+  // A generated signature adapter (`%fn.adapt.*`): name it after the function expression the user
+  // passed at the call site, which is the adapter's location, so strict points at the source.
+  if (ADAPTER_HELPER.test(f.name) || METHOD_VALUE_HELPER.test(f.name)) {
+    // Name a generated adapter after the member or function expression the user passed at the call
+    // site (its location), so strict points at the source rather than at the helper.
+    const sf = lowerer.program.getSourceFile(f.loc.file);
+    const text = sf === undefined ? "" : sf.text.slice(f.loc.start, f.loc.end).trim();
+    if (text !== "" && text.length <= 40 && !text.includes("\n"))
+      return ADAPTER_HELPER.test(f.name) || text.includes(".") ? text : "method value";
+  }
   const plain = f.name
     .replace(/^%+/, "")
     .replace(/^m\d+\./, "")
@@ -758,7 +776,12 @@ export function dynamicTierWarnings(
       top === undefined && report.packages.length === 0
         ? null
         : strictDynamicTierDiag(
-            report.all.map((f) => entry(f)),
+            report.all
+              .map((f) => entry(f))
+              .filter(
+                (e, i, all) =>
+                  all.findIndex((other) => other.name === e.name && other.where === e.where) === i,
+              ),
             report.packages,
             top?.loc ?? {
               file: lowerer.moduleOrder[0]?.fileName ?? module.sourceFile,

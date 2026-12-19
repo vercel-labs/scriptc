@@ -49,3 +49,11 @@ function fail(): number[] { events.push("throw"); throw new Error("stop"); }
 events.length = 0;
 try { receiver().collect(...fail(), ...values("unreachable", 8)); }
 catch (error) { console.log(error instanceof Error, events.join(",")); }
+
+// Two spread calls of one layout share a dispatch helper whatever their
+// variables are called: the spelling reaches the helper as a parameter, so the
+// helper's key carries the position only.
+const firstValues: number[] = [1, 2];
+const secondValues: number[] = [3];
+console.log(collector.collect(...firstValues), collector.collect(...secondValues));
+console.log(derived.collect(...firstValues), derived.collect(...secondValues));

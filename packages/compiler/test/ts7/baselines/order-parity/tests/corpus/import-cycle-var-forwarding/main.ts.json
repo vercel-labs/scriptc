@@ -1,0 +1,9 @@
+{
+ "order": [
+  "<repo>/tests/corpus/import-cycle-var-forwarding/b.ts",
+  "<repo>/tests/corpus/import-cycle-var-forwarding/c.ts",
+  "<repo>/tests/corpus/import-cycle-var-forwarding/a.ts",
+  "<repo>/tests/corpus/import-cycle-var-forwarding/main.ts"
+ ],
+ "diags": []
+}

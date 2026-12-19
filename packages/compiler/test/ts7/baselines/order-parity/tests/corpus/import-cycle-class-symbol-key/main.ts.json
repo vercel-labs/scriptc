@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/import-cycle-class-symbol-key/b.ts",
+  "<repo>/tests/corpus/import-cycle-class-symbol-key/a.ts",
+  "<repo>/tests/corpus/import-cycle-class-symbol-key/main.ts"
+ ],
+ "diags": []
+}

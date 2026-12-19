@@ -1,0 +1,13 @@
+cycle-inherited-table-key/a.ts:4:3 - error SC1090: computed class fields without an initializer and a stable string, number, or module-level literal Symbol()/Symbol.for() key is not supported yet
+
+  3 | class Holder {
+  4 |   [Sub.Symbol.Key] = "value";
+    |   ^~~~~~~~~~~~~~~~~~~~~~~~~~~
+  5 | }
+
+cycle-inherited-table-key/a.ts:8:10 - error SC1090: constructing through a class value whose class has no lowering (the class declaration itself was rejected — see its own diagnostic) is not supported yet
+
+  7 | export function build(): string {
+  8 |   return new Holder()[Sub.Symbol.Key] as string;
+    |          ^~~~~~~~~~~~
+  9 | }

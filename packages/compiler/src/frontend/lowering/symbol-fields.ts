@@ -5,6 +5,7 @@ import {
   isCjsExportTableLiteral,
   isModuleExportsAccess,
 } from "../program.js";
+import { cycleEarlyBindings } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
 import { positionTag } from "./structural-positions.js";
 import { STRING, SYMBOL_T, type IrExpr, type IrType, type SrcLoc } from "../../ir/ir.js";
@@ -165,6 +166,478 @@ function registeredSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymbo
   };
 }
 
+/** Whether `expr` is a pure, side-effect-free reference to a class binding
+ * (a direct class identifier, a `const` alias of one, or a namespace-qualified
+ * class identifier). Calls, getters, comma expressions, and mutable bindings
+ * return false so folding never drops receiver side effects. */
+function isPureClassReceiver(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen = new Set<ts.Symbol>(),
+): boolean {
+  while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+  if (ts.isIdentifier(expr)) {
+    const sym = lowerer.resolveValueSymbol(expr);
+    if (sym === null || seen.has(sym)) return false;
+    seen.add(sym);
+    const decl = sym.valueDeclaration;
+    if (decl === undefined) return false;
+    if (ts.isClassDeclaration(decl)) return true;
+    if (
+      ts.isVariableDeclaration(decl) &&
+      decl.initializer !== undefined &&
+      ts.isVariableDeclarationList(decl.parent) &&
+      (decl.parent.flags & ts.NodeFlags.Const) !== 0
+    ) {
+      let init: ts.Expression = decl.initializer;
+      while (ts.isParenthesizedExpression(init)) init = init.expression;
+      if (ts.isClassExpression(init)) return true;
+      return isPureClassReceiver(lowerer, init, seen);
+    }
+    return false;
+  }
+  if (ts.isPropertyAccessExpression(expr) && !expr.questionDotToken && ts.isIdentifier(expr.name)) {
+    let base: ts.Expression = expr.expression;
+    while (ts.isParenthesizedExpression(base)) base = base.expression;
+    if (!ts.isIdentifier(base)) return false;
+    const baseSym = lowerer.resolveValueSymbol(base);
+    if (
+      baseSym === null ||
+      !(baseSym.flags & (ts.SymbolFlags.NamespaceModule | ts.SymbolFlags.ValueModule))
+    )
+      return false;
+    const memberSym = lowerer.resolveValueSymbol(expr.name);
+    return (
+      memberSym?.valueDeclaration !== undefined && ts.isClassDeclaration(memberSym.valueDeclaration)
+    );
+  }
+  return false;
+}
+
+/** Whether `key.expression` is a pure static-table access (`Table.Symbol`,
+ * `Sub.Symbol`, `ns.Table.Symbol`) targeting `tableMemberSym` with no
+ * effectful receiver (`getTable().Symbol.Name`, `(bump(), Table).Symbol.Name`). */
+function isPureStaticTableReceiver(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  tableMemberSym: ts.Symbol,
+): boolean {
+  while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+  if (!ts.isPropertyAccessExpression(expr) || expr.questionDotToken || !ts.isIdentifier(expr.name))
+    return false;
+  if (lowerer.checker.getSymbolAtLocation(expr.name) !== tableMemberSym) return false;
+  return isPureClassReceiver(lowerer, expr.expression);
+}
+
+/** Immutable static symbol tables (`class Table { static readonly Symbol =
+ * { Name: Symbol.for("drizzle:Name") } }`), the Drizzle idiom: the spelling
+ * `Table.Symbol.Name` (and a subclass's inherited `PgTable.Symbol.Name`)
+ * names the registry entry the table holds. The checker resolves the member
+ * to the table literal's property, so the identity is the same registered
+ * symbol a direct `Symbol.for(...)` key names. Soundness rests on a
+ * whole-program census: the table must be readonly, its literal must be
+ * plain properties, the key's receiver must be pure (so folding never drops
+ * side effects), and no assignment, delete, bracket read, reuse or escape of
+ * the table may exist anywhere (a mutated or observed table stays dynamic). */
+function staticTableSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymbolKey | null {
+  if (!ts.isPropertyAccessExpression(key) || key.questionDotToken) return null;
+  if (!ts.isIdentifier(key.name)) return null;
+  const propSym = lowerer.checker.getSymbolAtLocation(key.name);
+  if (propSym === undefined) return null;
+  const property = propSym.valueDeclaration;
+  if (
+    property === undefined ||
+    !ts.isPropertyAssignment(property) ||
+    !ts.isIdentifier(property.name) ||
+    property.initializer === undefined
+  )
+    return null;
+  const table = property.parent;
+  if (!ts.isObjectLiteralExpression(table)) return null;
+  const member = table.parent;
+  if (!ts.isPropertyDeclaration(member) || member.initializer !== table) return null;
+  if (!ts.isIdentifier(member.name) && !ts.isStringLiteral(member.name)) return null;
+  const modifiers = ts.getModifiers(member) ?? [];
+  if (!modifiers.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) return null;
+  if (!modifiers.some((m) => m.kind === ts.SyntaxKind.ReadonlyKeyword)) return null;
+  const decl = member.parent;
+  if (!ts.isClassLikeDeclaration(decl)) return null;
+  // The queried member must be a plain literal Symbol registry call, and the
+  // whole table must be literal properties (a spread could override it).
+  for (const entry of table.properties.nodes) {
+    if (!ts.isPropertyAssignment(entry) || ts.isComputedPropertyName(entry.name)) return null;
+  }
+  const call = literalSymbolCallOf(lowerer, property.initializer);
+  if (call === null || !call.registered) return null;
+  const tableMemberSym = ts.isIdentifier(member.name)
+    ? (lowerer.checker.getSymbolAtLocation(member.name) ?? null)
+    : null;
+  if (tableMemberSym === null) return null;
+  if (!isPureStaticTableReceiver(lowerer, key.expression, tableMemberSym)) return null;
+  const immutable = tableImmutability(
+    lowerer,
+    tableMemberSym,
+    decl.name !== undefined ? (lowerer.checker.getSymbolAtLocation(decl.name) ?? null) : null,
+  );
+  if (!immutable) return null;
+  // The fold replaces a READ of the class binding (`Table.Symbol.Name`): a
+  // cyclic program's TDZ check for that class still has to run at the class
+  // statement, so the class symbol is recorded for the cycle census, which
+  // cannot see it through a registry string.
+  const classSym =
+    decl.name !== undefined ? (lowerer.checker.getSymbolAtLocation(decl.name) ?? null) : null;
+  if (classSym !== null) {
+    if (classBindingReadEarly(lowerer, classSym)) return null;
+    // The receiver may be a SUBCLASS: `Sub.Symbol.Name` reads an inherited
+    // static table but evaluates the subclass binding, and a cyclic program
+    // can read Sub before its declaration runs. The folded key replaces that
+    // read, so the receiver's own class must be checkable too.
+    const receiverExpr = (key as ts.PropertyAccessExpression).expression;
+    const receiverClassExpr = ts.isPropertyAccessExpression(receiverExpr)
+      ? receiverExpr.expression
+      : receiverExpr;
+    const receiverSym = ts.isIdentifier(receiverExpr)
+      ? lowerer.resolveValueSymbol(receiverExpr)
+      : ts.isPropertyAccessExpression(receiverExpr) && ts.isIdentifier(receiverClassExpr)
+        ? lowerer.resolveValueSymbol(receiverClassExpr)
+        : null;
+    if (
+      receiverSym !== null &&
+      receiverSym !== classSym &&
+      classBindingReadEarly(lowerer, receiverSym)
+    )
+      return null;
+    if (!lowerer.registeredClassSymbols.has(call.description))
+      lowerer.registeredClassSymbols.set(call.description, classSym);
+  }
+  return {
+    identity: `registered:${call.description}`,
+    fieldName: `${FIELD_PREFIX}Symbol(${call.description})`,
+  };
+}
+
+/** One pass over the implementation files, shared by every static-table
+ * immutability proof. The per-table version walked every AST and ran checker
+ * queries per node, so a program with t tables paid t full passes; the index
+ * records only what a proof asks about, keyed by the symbol it concerns, so a
+ * table answers from lists the size of its own uses. */
+interface StaticTableFacts {
+  /** Dot member reads, by the symbol the access names; `through` says the
+   * read continues into a member (`T.Symbol.x`), which is a use, not an
+   * escape. */
+  readonly propUses: Map<ts.Symbol, { node: ts.PropertyAccessExpression; through: boolean }[]>;
+  /** Symbols written through a dot member: `T.x = …`, `delete T.x`, `T.x++`. */
+  readonly propWrites: Set<ts.Symbol>;
+  /** Bracket accesses, with the symbols they involve. */
+  readonly elementAccesses: {
+    node: ts.ElementAccessExpression;
+    targetSym: ts.Symbol | undefined;
+    objectSym: ts.Symbol | undefined;
+  }[];
+  /** `Object.assign/defineProperty/defineProperties`, `Reflect.set/defineProperty`. */
+  readonly mutators: { node: ts.CallExpression; root: "Object" | "Reflect"; name: string }[];
+  /** Class-value identifiers whose use hands the constructor to other code. */
+  readonly escapedClasses: Set<ts.Symbol>;
+  /** The table-property lookup, memoised per expression and member name. */
+  readonly tablePropByName: WeakMap<ts.Expression, Map<string, ts.Symbol | null>>;
+}
+
+const staticTableFacts = new WeakMap<Lowerer, StaticTableFacts>();
+
+function unwrapTarget(expr: ts.Expression): ts.Expression {
+  while (
+    ts.isParenthesizedExpression(expr) ||
+    ts.isAsExpression(expr) ||
+    ts.isAssertionExpression(expr) ||
+    ts.isNonNullExpression(expr) ||
+    ts.isSatisfiesExpression(expr)
+  )
+    expr = expr.expression;
+  return expr;
+}
+
+function isWriteTargetNode(node: ts.Node): boolean {
+  const parent = node.parent;
+  return (
+    parent !== undefined &&
+    ((ts.isBinaryExpression(parent) &&
+      parent.left === node &&
+      parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+      (ts.isPrefixUnaryExpression(parent) &&
+        (parent.operator === ts.SyntaxKind.PlusPlusToken ||
+          parent.operator === ts.SyntaxKind.MinusMinusToken)) ||
+      (ts.isPostfixUnaryExpression(parent) &&
+        (parent.operator === ts.SyntaxKind.PlusPlusToken ||
+          parent.operator === ts.SyntaxKind.MinusMinusToken)) ||
+      (ts.isDeleteExpression(parent) && parent.expression === node))
+  );
+}
+
+/** Whether `node`'s use of a class value hands the constructor to code the
+ * program does not control (`register(Table)`, an argument, an alias): the
+ * contexts that cannot do that keep the proof sound (heritage, `new`,
+ * `instanceof`, a static member read, a type position). */
+function classValueEscapes(node: ts.Expression): boolean {
+  const parent = node.parent;
+  if (parent === undefined) return true;
+  if (ts.isImportSpecifier(parent) || ts.isImportClause(parent) || ts.isExportSpecifier(parent))
+    return false;
+  if (ts.isClassLikeDeclaration(parent) && parent.name === node) return false;
+  if (ts.isPropertyAccessExpression(parent)) {
+    if (parent.expression === node) return false;
+    if (parent.name === node) return classValueEscapes(parent);
+    return false;
+  }
+  if (ts.isNewExpression(parent)) return parent.expression !== node;
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword
+  )
+    return parent.right !== node;
+  if (ts.isExpressionWithTypeArguments(parent) || ts.isTypeReferenceNode(parent)) return false;
+  if (ts.isTypeQueryNode(parent) || ts.isQualifiedName(parent)) return false;
+  return true;
+}
+
+function tableFacts(lowerer: Lowerer): StaticTableFacts {
+  const cached = staticTableFacts.get(lowerer);
+  if (cached !== undefined) return cached;
+  const facts: StaticTableFacts = {
+    propUses: new Map(),
+    propWrites: new Set(),
+    elementAccesses: [],
+    mutators: [],
+    escapedClasses: new Set(),
+    tablePropByName: new WeakMap(),
+  };
+  const symbolOf = (node: ts.Node): ts.Symbol | undefined =>
+    lowerer.checker.getSymbolAtLocation(node);
+  const mutatorCallMember = (
+    callee: ts.Expression,
+  ): { root: "Object" | "Reflect"; name: string } | null => {
+    let name: string | null = null;
+    let base: ts.Expression | null = null;
+    if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) {
+      name = callee.name.text;
+      base = callee.expression;
+    } else if (
+      ts.isElementAccessExpression(callee) &&
+      !callee.questionDotToken &&
+      ts.isStringLiteralLike(callee.argumentExpression)
+    ) {
+      name = callee.argumentExpression.text;
+      base = callee.expression;
+    }
+    if (name === null || base === null) return null;
+    base = unwrapTarget(base);
+    if (!ts.isIdentifier(base)) return null;
+    if (
+      (name === "assign" || name === "defineProperty" || name === "defineProperties") &&
+      lowerer.isStdlibGlobal(base, "Object")
+    )
+      return { root: "Object", name };
+    if ((name === "defineProperty" || name === "set") && lowerer.isStdlibGlobal(base, "Reflect"))
+      return { root: "Reflect", name };
+    return null;
+  };
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    ts.walkPreorder(sf, (node) => {
+      if (ts.isCallExpression(node)) {
+        const mutator = mutatorCallMember(node.expression);
+        if (mutator !== null) facts.mutators.push({ node, root: mutator.root, name: mutator.name });
+      }
+      if (ts.isPropertyAccessExpression(node)) {
+        const named = symbolOf(node);
+        if (named !== undefined) {
+          const parent = node.parent;
+          const through =
+            parent !== undefined &&
+            ts.isPropertyAccessExpression(parent) &&
+            !parent.questionDotToken &&
+            parent.expression === node;
+          const list = facts.propUses.get(named);
+          if (list === undefined) facts.propUses.set(named, [{ node, through }]);
+          else list.push({ node, through });
+          if (isWriteTargetNode(node)) facts.propWrites.add(named);
+        }
+      } else if (ts.isElementAccessExpression(node)) {
+        facts.elementAccesses.push({
+          node,
+          targetSym: symbolOf(node),
+          objectSym: symbolOf(node.expression),
+        });
+      } else if (ts.isIdentifier(node)) {
+        const symbol = lowerer.resolveValueSymbol(node);
+        if (symbol !== null && symbol.valueDeclaration !== node && classValueEscapes(node))
+          facts.escapedClasses.add(symbol);
+      }
+      return undefined;
+    });
+  }
+  staticTableFacts.set(lowerer, facts);
+  return facts;
+}
+
+/** Whether the class binding can be read before its declaration runs. A fold
+ * replaces that read, so the TDZ check the lowering places on it -- a module
+ * global, or a class init flag where there is no global -- would never run.
+ * The fold is refused instead, and the computed key keeps its own refusal:
+ * a build-time diagnostic is the honest answer, a silently dropped check is
+ * not. */
+function classBindingReadEarly(lowerer: Lowerer, symbol: ts.Symbol): boolean {
+  const bindings = cycleEarlyBindings(
+    lowerer.program,
+    lowerer.entry,
+    lowerer.moduleOrder,
+    lowerer.forkTargets.length === 0 && lowerer.workerTargets.length === 0,
+  );
+  return bindings.some((binding) => binding.symbol === symbol && binding.kind === "class");
+}
+
+/** Whole-program census results by static-table property symbol: the table
+ * graph does not change while lowering, and a computed key asks once per
+ * use, so one proof per table serves the program. */
+const staticTableImmutability = new WeakMap<ts.Symbol, boolean>();
+
+/** The whole-program immutability census for a static symbol table: no write,
+ * no dynamic read and no escape of the table or its owning class anywhere in
+ * the program. Answered from the shared index (tableFacts), so the cost is
+ * the size of this table's own uses rather than a pass over every AST. */
+function tableImmutability(
+  lowerer: Lowerer,
+  tablePropSym: ts.Symbol,
+  classSym: ts.Symbol | null,
+): boolean {
+  const cached = staticTableImmutability.get(tablePropSym);
+  if (cached !== undefined) return cached;
+  const answer = computeTableImmutability(lowerer, tablePropSym, classSym);
+  staticTableImmutability.set(tablePropSym, answer);
+  return answer;
+}
+
+function computeTableImmutability(
+  lowerer: Lowerer,
+  tablePropSym: ts.Symbol,
+  classSym: ts.Symbol | null,
+): boolean {
+  const tableDecls = tablePropSym.valueDeclaration;
+  if (tableDecls === undefined || !ts.isPropertyDeclaration(tableDecls)) return false;
+  const table = tableDecls.initializer;
+  if (table === undefined || !ts.isObjectLiteralExpression(table)) return false;
+  const tableKeys = new Set<ts.Symbol>();
+  for (const entry of table.properties.nodes) {
+    if (!ts.isPropertyAssignment(entry)) return false;
+    const sym = lowerer.checker.getSymbolAtLocation(entry.name);
+    if (sym !== undefined) tableKeys.add(sym);
+  }
+  const tableName =
+    ts.isIdentifier(tableDecls.name) || ts.isStringLiteral(tableDecls.name)
+      ? tableDecls.name.text
+      : null;
+  if (tableName === null) return false;
+  // A constructor passed to other code can mutate its static symbol table
+  // there (`register(Table)` then `Table.Symbol.Tag = …`), which no
+  // in-program write shows. The declaring class and every program subclass
+  // are watched.
+  const classSymbols = new Set<ts.Symbol>();
+  if (classSym !== null) classSymbols.add(classSym);
+  const classInfo = classSym !== null ? lowerer.classBySymbol.get(classSym) : undefined;
+  if (classInfo !== undefined)
+    for (const other of lowerer.classes.values()) {
+      if (other.def.name === classInfo.def.name || other.decl?.name === undefined) continue;
+      if (!lowerer.isSubclassOf(other.def.name, classInfo.def.name)) continue;
+      const subclass = lowerer.checker.getSymbolAtLocation(other.decl.name);
+      if (subclass !== undefined) classSymbols.add(subclass);
+    }
+  const facts = tableFacts(lowerer);
+  const exprHasTableProp = (expr: ts.Expression): boolean => {
+    let byName = facts.tablePropByName.get(expr);
+    if (byName === undefined) {
+      byName = new Map();
+      facts.tablePropByName.set(expr, byName);
+    }
+    const known = byName.get(tableName);
+    if (known !== undefined) return known === tablePropSym;
+    let answer: ts.Symbol | null = null;
+    try {
+      answer = lowerer.checker.getPropertyOfType(lowerer.typeOf(expr), tableName) ?? null;
+    } catch {
+      answer = null;
+    }
+    byName.set(tableName, answer);
+    return answer === tablePropSym;
+  };
+  const touchesTableObject = (raw: ts.Expression): boolean => {
+    const expr = unwrapTarget(raw);
+    const own = lowerer.checker.getSymbolAtLocation(expr);
+    if (own === tablePropSym) return true;
+    if (ts.isPropertyAccessExpression(expr)) {
+      if (lowerer.checker.getSymbolAtLocation(expr.name) === tablePropSym) return true;
+      if (expr.name.text === tableName && exprHasTableProp(unwrapTarget(expr.expression)))
+        return true;
+    }
+    if (ts.isElementAccessExpression(expr)) {
+      const recv = unwrapTarget(expr.expression);
+      const recvClass = ts.isIdentifier(recv) ? lowerer.resolveValueSymbol(recv) : null;
+      if (
+        lowerer.checker.getSymbolAtLocation(recv) === tablePropSym ||
+        exprHasTableProp(recv) ||
+        (recvClass !== null && classSymbols.has(recvClass))
+      )
+        return true;
+      if (
+        ts.isStringLiteralLike(expr.argumentExpression) &&
+        expr.argumentExpression.text === tableName
+      )
+        return true;
+    }
+    return false;
+  };
+  const touchesOwningClass = (raw: ts.Expression): boolean => {
+    const expr = unwrapTarget(raw);
+    const cv = ts.isIdentifier(expr) ? lowerer.resolveValueSymbol(expr) : null;
+    return (cv !== null && classSymbols.has(cv)) || exprHasTableProp(expr);
+  };
+  // A use of the table VALUE that is not a member read of it observes the
+  // table dynamically: an alias, an argument, a callee, a bracket read.
+  for (const use of facts.propUses.get(tablePropSym) ?? []) if (!use.through) return false;
+  // A write to the table member or to any of its keys.
+  if (facts.propWrites.has(tablePropSym)) return false;
+  for (const key of tableKeys) if (facts.propWrites.has(key)) return false;
+  // A bracket read or write naming the table or one of its keys, or reading
+  // the table (or the owning class) through an index.
+  for (const access of facts.elementAccesses) {
+    if (
+      access.targetSym !== undefined &&
+      (access.targetSym === tablePropSym || tableKeys.has(access.targetSym))
+    )
+      return false;
+    if (access.objectSym === tablePropSym || exprHasTableProp(unwrapTarget(access.node.expression)))
+      return false;
+  }
+  for (const mutator of facts.mutators) {
+    const node = mutator.node;
+    const first = node.arguments.nodes[0];
+    if (first === undefined || ts.isSpreadElement(first)) continue;
+    if (touchesTableObject(first)) return false;
+    if (touchesOwningClass(first)) {
+      const keyArg = node.arguments.nodes[1];
+      const mayWriteTable =
+        mutator.name === "assign" ||
+        mutator.name === "defineProperties" ||
+        keyArg === undefined ||
+        !ts.isStringLiteralLike(keyArg) ||
+        keyArg.text === tableName;
+      if (mayWriteTable) return false;
+    }
+  }
+  // A class value handed to code the program does not control.
+  for (const symbol of classSymbols) if (facts.escapedClasses.has(symbol)) return false;
+  return true;
+}
+
 /** The registry name a `registered:<name>` identity carries, or null. */
 export function registeredSymbolDescriptionOf(identity: ClassSymbolIdentity): string | null {
   return typeof identity === "string" && identity.startsWith("registered:")
@@ -212,6 +685,8 @@ export function classSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSym
   if (wellKnown !== undefined) return wellKnown;
   const registered = registeredSymbolKeyOf(lowerer, key);
   if (registered !== null) return registered;
+  const staticTable = staticTableSymbolKeyOf(lowerer, key);
+  if (staticTable !== null) return staticTable;
   if (
     !ts.isIdentifier(key) &&
     (!ts.isPropertyAccessExpression(key) || key.questionDotToken || !ts.isIdentifier(key.name))

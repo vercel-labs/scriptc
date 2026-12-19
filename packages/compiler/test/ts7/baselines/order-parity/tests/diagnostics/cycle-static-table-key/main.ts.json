@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/cycle-static-table-key/a.ts",
+  "<repo>/tests/diagnostics/cycle-static-table-key/b.ts",
+  "<repo>/tests/diagnostics/cycle-static-table-key/main.ts"
+ ],
+ "diags": []
+}

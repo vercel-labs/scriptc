@@ -947,6 +947,15 @@ ScrDyn *scr_dyn_invoke_prepared(ScrDyn *recv, ScrDyn *callee, const char *method
   return result;
 }
 
+ScrDyn *scr_dyn_invoke_prepared_spread(ScrDyn *recv, ScrDyn *callee, const char *method,
+                                       const ScrDyn *args, const char *what) {
+  if (!callee) return scr_dyn_invoke(recv, method, args->v.arr.items, args->v.arr.len, what);
+  scr_dyn_this_push_dyn(recv);
+  ScrDyn *result = scr_dyn_apply(callee, args, what);
+  scr_dyn_this_pop();
+  return result;
+}
+
 __attribute__((constructor)) static void scr_dyn_install_invoke_fn(void) {
   scr_dyn_invoke_fn = scr_dyn_invoke;
 }

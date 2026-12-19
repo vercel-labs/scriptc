@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/cycle-inherited-table-key/a.ts",
+  "<repo>/tests/diagnostics/cycle-inherited-table-key/b.ts",
+  "<repo>/tests/diagnostics/cycle-inherited-table-key/main.ts"
+ ],
+ "diags": []
+}

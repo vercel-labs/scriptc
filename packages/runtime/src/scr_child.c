@@ -8080,11 +8080,22 @@ static ScrChild *scr_fork_impl(double target, ScrArr *args, double in_mode,
   int parent_to_child[2] = {-1, -1};
   int child_to_parent[2] = {-1, -1};
   if (pipe(parent_to_child) != 0 || pipe(child_to_parent) != 0) {
+    int err = errno;
     if (parent_to_child[0] >= 0) close(parent_to_child[0]);
     if (parent_to_child[1] >= 0) close(parent_to_child[1]);
     if (child_to_parent[0] >= 0) close(child_to_parent[0]);
     if (child_to_parent[1] >= 0) close(child_to_parent[1]);
-    scr_trap("could not create fork IPC channel");
+    if (err != EMFILE && err != ENFILE) scr_trap("could not create fork IPC channel");
+    ScrStr *command = scr_process_exec_path();
+    ScrChild *failed = calloc(1, sizeof(ScrChild));
+    if (!failed) scr_child_oom();
+    failed->rc = 1;
+    failed->als = scr_als_capture();
+    scr_child_record_spawn(failed, command, args, false);
+    scr_str_release(command);
+    scr_child_fail(failed, failed->spawnfile, err);
+    failed->ipc_slot = true;
+    return scr_child_publish_launch(failed);
   }
   fcntl(parent_to_child[1], F_SETFD, FD_CLOEXEC);
   fcntl(child_to_parent[0], F_SETFD, FD_CLOEXEC);

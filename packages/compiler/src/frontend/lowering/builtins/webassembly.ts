@@ -3,7 +3,16 @@ import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { type Lowerer, PoisonError } from "../lowerer.js";
 import { locOf } from "../../program.js";
 import { webAssemblyDiag } from "../../../diagnostics/diagnostic.js";
-import { BOOL, DYN, F64, STRING, type IrExpr } from "../../../ir/ir.js";
+import {
+  BOOL,
+  DYN,
+  F64,
+  STRING,
+  VOID,
+  type IrExpr,
+  type IrStmt,
+  type SrcLoc,
+} from "../../../ir/ir.js";
 import { dynUndefinedExpr } from "../../../ir/build.js";
 import { lowerDynObjectLiteral } from "../expressions/object-literals.js";
 import { lowerSpreadArgsCall } from "../call-arguments.js";
@@ -486,9 +495,37 @@ export function lowerWebAssemblyValue(lowerer: Lowerer, expr: ts.Expression): Ir
     "WebAssembly.instantiate",
     "WebAssembly.validate",
     "WebAssembly.promising",
+    "WebAssembly.Suspending",
+    "WebAssembly.SuspendError",
   ].indexOf(surface);
   if (index < 0 || !ts.isPropertyAccessExpression(node)) return null;
   return fn("wasm.function", [{ kind: "numLit", value: index, type: F64, loc }]);
+}
+
+/** The startup registration of the program's class-thenable reader for
+ * WebAssembly.Suspending wrappers built from the constructor value: such a
+ * wrapper carries no reader of its own, and the promise an import returns
+ * must still adopt a class instance's inherited `then`. A program that uses
+ * the WebAssembly API and whose classes can define `then` registers it, so
+ * every spelling of the constructor value — a namespace member read, a local
+ * that holds the namespace, an element access — is covered without the
+ * lowering having to recognize the site. Programs without one of the two
+ * facts emit nothing. */
+export function wasmSuspendingReaderPrelude(lowerer: Lowerer, loc: SrcLoc): IrStmt[] {
+  if (!lowerer.usesWebAssembly || !programMayDefineThenables(lowerer)) return [];
+  return [
+    {
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "wasm.setSuspendingReader",
+        args: [thenReader(lowerer, loc)],
+        type: VOID,
+        loc,
+      },
+      loc,
+    },
+  ];
 }
 
 /** `global.valueOf()` on a receiver typed as a WebAssembly value: a

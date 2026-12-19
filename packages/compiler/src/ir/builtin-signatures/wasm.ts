@@ -1,4 +1,4 @@
-import { BOOL, DYN, F64 } from "../ir.js";
+import { BOOL, DYN, F64, VOID } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The wasm builtin call slots. */
@@ -49,6 +49,10 @@ export const wasmSignatures = defineLibFnSignatures({
    * suspending, carrying the program's class-thenable reader; WebAssembly.promising(export):
    * an async function over a WebAssembly export. */
   "wasm.suspendingNew": { argTypes: [DYN, DYN], result: DYN },
+  /** Registers the program's class-thenable reader for the Suspending
+   * wrappers built from the constructor value, which carry no reader of
+   * their own. Emitted once at startup. */
+  "wasm.setSuspendingReader": { argTypes: [DYN], result: VOID },
   "wasm.promising": { argTypes: [DYN], result: DYN },
   /** `new WebAssembly.promising(fn)`: its argument evaluates, then the call
    * throws Node's "not a constructor" TypeError. */

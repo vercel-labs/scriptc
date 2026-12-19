@@ -5,6 +5,7 @@ import {
   type IrFunction,
   type IrModule,
   type IrRecordShape,
+  type IrStmt,
   type IrType,
   type IrUnionDef,
 } from "./ir.js";
@@ -1373,6 +1374,83 @@ function mentionsU8Bytes(t: IrType, tables: TypeTables): boolean {
   return carriesLeaf(t, tables.u8BytesCarriers, u8BytesLeaf, tables);
 }
 
+/** Whether the expression is the WebAssembly namespace object: the global
+ * itself, a local that holds it, or a member read of the global object. */
+function isWasmNamespace(expr: IrExpr, locals: ReadonlySet<string>): boolean {
+  if (expr.kind === "libCall") return expr.fn === "wasm.namespace" || expr.fn === "wasm.globalView";
+  if (expr.kind === "varRef") return locals.has(expr.localId);
+  return (
+    expr.kind === "dynKeyGet" && expr.key.kind === "strLit" && expr.key.value === "WebAssembly"
+  );
+}
+
+/** Collects every local initialized with a string literal or with the
+ * WebAssembly namespace (including a dynamic member read of a cast global
+ * object) using the typed IR statement traversal. A local records every
+ * literal it is ever assigned: the scan is module-wide, so a later write of
+ * another string must not take away a member read an earlier value made. */
+function collectWasmJspiLocals(mod: IrModule): {
+  literals: Map<string, Set<string>>;
+  namespaces: Set<string>;
+  runtimeKeys: Set<string>;
+} {
+  const literals = new Map<string, Set<string>>();
+  const namespaces = new Set<string>();
+  /* Locals that are ever assigned something the scan cannot name (a call's
+   * result, a parameter, a member read): a later read of one is a key
+   * computed at run time, whatever literals the local also held. */
+  const runtimeKeys = new Set<string>();
+  const rememberLiteral = (localId: string, value: string): void => {
+    const values = literals.get(localId);
+    if (values === undefined) literals.set(localId, new Set([value]));
+    else values.add(value);
+  };
+  const remember = (localId: string, value: IrExpr): void => {
+    if (value.kind === "strLit") rememberLiteral(localId, value.value);
+    else if (isWasmNamespace(value, namespaces)) namespaces.add(localId);
+    else runtimeKeys.add(localId);
+  };
+  const visitor = {
+    expr: () => true,
+    stmt: (node: IrStmt): boolean => {
+      if (node.kind === "varDecl" && node.init !== null) remember(node.localId, node.init);
+      else if (node.kind === "assign") remember(node.localId, node.value);
+      return true;
+    },
+  };
+  for (const fn of mod.functions) everyStmtList(fn.body, visitor);
+  return { literals, namespaces, runtimeKeys };
+}
+
+function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
+  const { literals, namespaces, runtimeKeys } = collectWasmJspiLocals(mod);
+  let found = false;
+  return {
+    expr: (node) => {
+      if (found || node.kind !== "dynKeyGet") return;
+      const key = node.key;
+      if (key.kind === "varRef") {
+        const values = literals.get(key.localId);
+        if (values !== undefined) {
+          for (const value of values) {
+            if (WASM_JSPI_MEMBER_NAMES.has(value)) found = true;
+          }
+          /* A local that also takes a value the scan cannot name may hold a
+           * member name at run time, so its reads are computed keys. */
+          if (!runtimeKeys.has(key.localId)) return;
+        }
+      } else if (key.kind === "strLit") {
+        return;
+      }
+      /* A key the program computes at run time may name one of the members:
+       * a computed read of the namespace object needs the whole namespace,
+       * whether the source reads the global or a local that holds it. */
+      if (isWasmNamespace(node.value, namespaces)) found = true;
+    },
+    result: () => found,
+  };
+}
+
 /** A checked-dynamic read with a key computed at run time, or one naming a
  * Buffer.prototype method, in a module that makes Buffer values and boxes a
  * value that can hold one: `buf[name]` and `buf.indexOf` read as values
@@ -1721,6 +1799,15 @@ const PROTO_KEY_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.bagGet",
   "dyn.bagSet",
   "dyn.keySet",
+]);
+
+/** The WebAssembly namespace's stack-switching members, which the default
+ * scr_wasm.c build does not carry. A read of one of these names on a dynamic
+ * value reaches the same namespace object the WebAssembly global does. */
+const WASM_JSPI_MEMBER_NAMES: ReadonlySet<string> = new Set([
+  "promising",
+  "Suspending",
+  "SuspendError",
 ]);
 
 /** The JavaScript object model build's program facts (t262-da §J): every
@@ -3229,19 +3316,36 @@ const RUNTIME_FEATURE_RULES = {
    * class (the lowering carries its index in `wasm.errorNew` and
    * `wasm.is`). Every other WebAssembly program keeps the default build. */
   wasmJspi: rule({
-    fns: ["wasm.promising", "wasm.suspendingNew", "wasm.notConstructor"],
+    // wasm.setSuspendingReader is the startup registration of the reader for
+    // Suspending wrappers built from the constructor value; its symbol exists
+    // only in this build, so emitting it selects the build.
+    fns: [
+      "wasm.promising",
+      "wasm.suspendingNew",
+      "wasm.notConstructor",
+      "wasm.namespace",
+      "wasm.setSuspendingReader",
+    ],
     libCall: (node) =>
       ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
         node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||
-      // WebAssembly.promising read as a value (wasm.function's kind 3), and
-      // WebAssembly.Suspending called without new (wasm.newRefusal's kind 7):
-      // both name members the default build does not carry.
-      (node.fn === "wasm.function" &&
-        node.args[0]?.kind === "numLit" &&
-        node.args[0].value === 3) ||
+      // WebAssembly.promising (3), Suspending (4), and SuspendError (5) read as
+      // values, and WebAssembly.Suspending called without new (wasm.newRefusal's
+      // kind 7): all name members the default build does not carry.
+      (node.fn === "wasm.function" && node.args[0]?.kind === "numLit" && node.args[0].value >= 3) ||
       (node.fn === "wasm.newRefusal" &&
         node.args[0]?.kind === "numLit" &&
         node.args[0].value === 7),
+    // The same members read from a dynamic value by their literal name: a
+    // cast global object reaches the runtime's namespace object, whose
+    // default build does not carry them, and a call spells the name as the
+    // method.
+    expr: (node) =>
+      (node.kind === "dynKeyGet" &&
+        node.key.kind === "strLit" &&
+        WASM_JSPI_MEMBER_NAMES.has(node.key.value)) ||
+      (node.kind === "dynInvoke" && WASM_JSPI_MEMBER_NAMES.has(node.method)),
+    scan: wasmJspiComputedKeyScan,
   }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value

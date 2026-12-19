@@ -311,6 +311,8 @@ typedef struct ScrPromiseReaction {
 /* Subscribes a native reaction to `p` (the descriptor outlives it) and
  * marks `p` handled, as a `then` does. */
 void scr_promise_react(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx);
+void scr_promise_react_dyn(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx,
+                           ScrDyn *traced);
 /* The same without the mark: `p` counts as handled once the reaction's own
  * steps observe it (scr_promise_settled_now), as it did when a fiber that
  * awaited it resumed. A rejection already reported as unhandled therefore

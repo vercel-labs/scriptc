@@ -502,10 +502,26 @@ interface UsingRegistration {
   loc: SrcLoc;
 }
 
-interface UsingMarker {
+export interface UsingMarker {
   start: number;
   cleanup: IrStmt[];
   loc: SrcLoc;
+}
+
+export function foldUsingMarkers(out: IrStmt[], usingMarkers: UsingMarker[]): void {
+  for (let i = usingMarkers.length - 1; i >= 0; i--) {
+    const marker = usingMarkers[i]!;
+    const body = out.splice(marker.start);
+    out.push({
+      kind: "tryCatch",
+      tryBody: body,
+      catchBody: null,
+      catchLocalId: null,
+      finallyBody: marker.cleanup,
+      suppressFinallyErrors: true,
+      loc: marker.loc,
+    });
+  }
 }
 
 /** An opted package's directly-returned empty array may take the function's
@@ -890,14 +906,53 @@ function cleanupForValue(
   return out;
 }
 
-function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): UsingRegistration[] {
-  if (ts.isSourceFile(stmt.parent)) {
-    lowerer.unsupported(
-      "SC1090",
-      stmt,
-      "top-level 'using' declarations (wrap the resource lifetime in a block or function)",
-    );
+const valueExportBindingsByFile = new WeakMap<
+  ts.SourceFile,
+  { readonly checker: ts.TypeChecker; readonly symbols: ReadonlySet<ts.Symbol> }
+>();
+
+let valueExportSpecifierReads = 0;
+
+export function takeValueExportSpecifierReads(): number {
+  const reads = valueExportSpecifierReads;
+  valueExportSpecifierReads = 0;
+  return reads;
+}
+
+function valueExportBindings(sf: ts.SourceFile, checker: ts.TypeChecker): ReadonlySet<ts.Symbol> {
+  const cached = valueExportBindingsByFile.get(sf);
+  if (cached !== undefined && cached.checker === checker) return cached.symbols;
+  const symbols = new Set<ts.Symbol>();
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly || stmt.moduleSpecifier !== undefined)
+      continue;
+    const clause = stmt.exportClause;
+    if (clause === undefined || !ts.isNamedExports(clause)) continue;
+    for (const element of clause.elements.nodes) {
+      if (element.isTypeOnly) continue;
+      valueExportSpecifierReads++;
+      const exported = checker.getSymbolAtLocation(element.propertyName ?? element.name);
+      if (exported === undefined) continue;
+      const target =
+        (exported.flags & ts.SymbolFlags.Alias) !== 0
+          ? checker.getAliasedSymbol(exported)
+          : exported;
+      symbols.add(target);
+    }
   }
+  valueExportBindingsByFile.set(sf, { checker, symbols });
+  return symbols;
+}
+
+function namedExportsBinding(
+  sf: ts.SourceFile,
+  checker: ts.TypeChecker,
+  symbol: ts.Symbol,
+): boolean {
+  return valueExportBindings(sf, checker).has(symbol);
+}
+
+function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): UsingRegistration[] {
   if (ts.isCaseClause(stmt.parent) || ts.isDefaultClause(stmt.parent)) {
     lowerer.unsupported(
       "SC1090",
@@ -923,6 +978,10 @@ function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): Usin
       throw new InternalCompilerError("lowerer bug: using declaration emitted no acquisition");
     const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
     if (!symbol) throw new InternalCompilerError("lowerer bug: using declaration has no symbol");
+    if (ts.isSourceFile(stmt.parent) && namedExportsBinding(stmt.parent, lowerer.checker, symbol)) {
+      registrations.push({ acquire: [acquire], cleanup: [], loc: locOf(decl) });
+      continue;
+    }
     const binding =
       lowerer.bindingIn(lowerer.ctx, symbol) ?? lowerer.globalsBySymbol.get(symbol) ?? null;
     if (!binding)
@@ -941,7 +1000,8 @@ function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): Usin
  * elide when the whole statement fences (see the catch path below). */
 function pureAnnotatedDeadConst(stmt: ts.Statement, sf: ts.SourceFile): boolean {
   if (!ts.isVariableStatement(stmt) || !ts.isSourceFile(stmt.parent)) return false;
-  if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) return false;
+  const flags = stmt.declarationList.flags;
+  if ((flags & ts.NodeFlags.Const) === 0 || (flags & ts.NodeFlags.Using) !== 0) return false;
   const decls = stmt.declarationList.declarations.nodes;
   if (decls.length === 0) return false;
   return decls.every((d) => {
@@ -1008,7 +1068,11 @@ export function provenanceElidedConstDecl(lowerer: Lowerer, decl: ts.VariableDec
  * construct doesn't hide the rest of the file's diagnostics. A single
  * source statement may expand to several IR statements (multi-declaration
  * `let a = 1, b = a + 1;`) but is counted once. */
-export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): IrStmt[] {
+export function lowerStmts(
+  lowerer: Lowerer,
+  stmts: readonly ts.Statement[],
+  usingMarkersOut?: UsingMarker[],
+): IrStmt[] {
   const out: IrStmt[] = [];
   const usingMarkers: UsingMarker[] = [];
   // JAVASCRIPT sources defer their compile fences to runtime (the
@@ -1245,19 +1309,8 @@ export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): Ir
     // list. Folding from the last registration outward produces the
     // spec's LIFO nesting and ensures a later initializer failure only
     // disposes resources acquired before it.
-    for (let i = usingMarkers.length - 1; i >= 0; i--) {
-      const marker = usingMarkers[i]!;
-      const body = out.splice(marker.start);
-      out.push({
-        kind: "tryCatch",
-        tryBody: body,
-        catchBody: null,
-        catchLocalId: null,
-        finallyBody: marker.cleanup,
-        suppressFinallyErrors: true,
-        loc: marker.loc,
-      });
-    }
+    if (usingMarkersOut === undefined) foldUsingMarkers(out, usingMarkers);
+    else usingMarkersOut.push(...usingMarkers);
   } finally {
     lowerer.activeStmtLists.pop();
   }

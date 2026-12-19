@@ -162,6 +162,7 @@ import {
 } from "./binding-analysis.js";
 import { funcTypeFromParamShapes, registerOverloadedCallableAlias } from "./call-signatures.js";
 import {
+  foldUsingMarkers,
   jsBindingHasOpenWrites,
   hasJsTypeAnnotation,
   hasShapeOverlayType,
@@ -171,6 +172,7 @@ import {
   provenanceElidedConstDecl,
   rawCallAnswer,
   stdlibBufferVarAlias,
+  type UsingMarker,
 } from "./lower-stmts.js";
 import { lenientDynCastBinding } from "./dyn-cast-bindings.js";
 import { objectFactoryGlobalType } from "./object-factory-new.js";
@@ -3377,7 +3379,6 @@ export function collectGlobals(
     )
       continue;
     const list = stmt.declarationList;
-    if ((list.flags & ts.NodeFlags.Using) !== 0) continue; // fenced at the statement lowering
     // An EXPORTED member of a function+namespace merge has no module global:
     // its storage is the merged function's own-property table, written at
     // the statement's position (lower-fundule.ts).
@@ -5470,6 +5471,7 @@ export function lowerFileInit(
     const body = [...header, ...islandUnplaced, ...prelude];
     let at = 0;
     let funduleAt = 0;
+    const usingMarkers: UsingMarker[] = [];
     // Mixin instantiations the statics list above already carries. One the
     // program discovers LATER — a class expression's heritage lowers with
     // its statement, after the list was built — is placed by the statement
@@ -5507,10 +5509,12 @@ export function lowerFileInit(
       const deferred = lowerer.cycleInitDeclarations.has(stmt)
         ? null
         : lowerer.deferredModuleInitializers?.defer(lowerer, stmt);
+      const stmtUsingMarkers: UsingMarker[] = [];
       const stmtIr = withCycleInitFlags(
         lowerer,
         stmt,
-        deferred ? [deferred] : lowerer.lowerStmts([stmt]),
+        deferred ? [deferred] : lowerer.lowerStmts([stmt], stmtUsingMarkers),
+        stmtUsingMarkers,
       );
       // Mixin instantiations created while THIS statement lowered (a class
       // expression's heritage is such a call) evaluate at this statement,
@@ -5528,6 +5532,9 @@ export function lowerFileInit(
       // Class EXPRESSIONS inside this statement queued their static
       // inits while it lowered: they land immediately before it — JS's
       // order for the supported whole-initializer positions.
+      const stmtStart = body.length + lateStatics.length + lowerer.pendingClassExprInits.length;
+      for (const marker of stmtUsingMarkers)
+        usingMarkers.push({ ...marker, start: stmtStart + marker.start });
       body.push(...lateStatics, ...lowerer.pendingClassExprInits.splice(0), ...stmtIr);
     }
     while (at < statics.length) {
@@ -5538,6 +5545,7 @@ export function lowerFileInit(
       body.push(...funduleFnStoreAt(funduleFns[funduleAt]!));
       funduleAt++;
     }
+    foldUsingMarkers(body, usingMarkers);
     // The value an ESM default import of this module binds: module.exports
     // after every statement of the module ran (a top-level return records it
     // at its own position, lower-stmts.ts).

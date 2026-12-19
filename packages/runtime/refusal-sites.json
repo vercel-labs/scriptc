@@ -2040,12 +2040,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_url.c",
-  "function": "scr_url_to_http_options_dyn",
-  "message": "url.urlToHttpOptions of an object that is not a URL is not supported yet",
-  "code": "SC2020"
- },
- {
   "file": "scr_url_legacy.c",
   "function": "lu_proto_format",
   "message": "Url.prototype.format on this receiver has no lowering",

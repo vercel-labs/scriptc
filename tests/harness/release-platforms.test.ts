@@ -67,10 +67,7 @@ test("the reuse list names every platform's native artifact", () => {
     start,
     "release.yml: the reuse list is written out as `const expected = [`",
   ).toBeGreaterThan(-1);
-  expect(
-    end,
-    "release.yml: the reuse list maps to native-<platform> names",
-  ).toBeGreaterThan(start);
+  expect(end, "release.yml: the reuse list maps to native-<platform> names").toBeGreaterThan(start);
   const listed = [...workflow.slice(start, end).matchAll(/'([^']+)'/g)].map((match) => match[1]);
   for (const entry of platforms) {
     expect(listed, `release.yml: native-${entry.platform}`).toContain(entry.platform);

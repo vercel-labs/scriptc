@@ -140,18 +140,21 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
           if (!ts.isImportDeclaration(statement)) continue;
           const specifier = statement.moduleSpecifier;
           if (specifier === undefined || !ts.isStringLiteral(specifier)) continue;
-          if (specifier.text !== "node:worker_threads" && specifier.text !== "worker_threads") continue;
+          if (specifier.text !== "node:worker_threads" && specifier.text !== "worker_threads")
+            continue;
           const bindings = statement.importClause?.namedBindings;
           if (bindings === undefined) continue;
           if (ts.isNamespaceImport(bindings) && bindings.name.text === node.text) return "*";
           if (!ts.isNamedImports(bindings)) continue;
           for (const element of bindings.elements.nodes) {
-            if (element.name.text === node.text) return element.propertyName?.text ?? element.name.text;
+            if (element.name.text === node.text)
+              return element.propertyName?.text ?? element.name.text;
           }
         }
         return "";
       };
-      if (ts.isIdentifier(target)) return workerThreadsBinding(target) === "postMessageToThread" ? 2 : -1;
+      if (ts.isIdentifier(target))
+        return workerThreadsBinding(target) === "postMessageToThread" ? 2 : -1;
       const name = ts.isPropertyAccessExpression(target)
         ? target.name.text
         : ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)

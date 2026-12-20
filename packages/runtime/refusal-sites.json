@@ -55,6 +55,12 @@
  },
  {
   "file": "scr_async_dyn.c",
+  "function": "scr_eaer_new",
+  "message": "EventEmitterAsyncResource with captureRejections: true is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_async_dyn.c",
   "function": "scr_process_emit_error",
   "message": "emit('error') through an untyped value with this non-Error payload and no 'error' listener is not supported yet",
   "code": "SC2020"

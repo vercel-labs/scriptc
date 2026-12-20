@@ -79,6 +79,9 @@ export interface EarlyExecutableNativeFeatures {
   webSocket?: boolean;
   eventTarget?: boolean;
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming:
+   * scr_wasm_streaming.c with the fetch unit. */
+  wasmStreaming?: boolean;
   /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI). */
   wasmJspi?: boolean;
   /** The Node-API addon host (scr_napi.c) and the executable's exported

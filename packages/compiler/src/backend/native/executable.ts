@@ -314,6 +314,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
     "scr_event_target.c",
   ),
   unit((u) => u.opts.wasm, "scr_wasm.c"),
+  unit((u) => u.opts.wasmStreaming === true, "scr_wasm_streaming.c"),
   // Node-API addon loading: the napi_* host ABI an addon resolves against.
   unit((u) => u.opts.napi === true, "scr_napi.c"),
   // Module namespace objects as checked-dynamic values.

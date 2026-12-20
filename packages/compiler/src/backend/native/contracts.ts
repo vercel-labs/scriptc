@@ -287,6 +287,9 @@ export interface CcOptions {
   eventTarget?: boolean;
   /** The WebAssembly API: compiles scr_wasm.c. */
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming: compiles
+   * scr_wasm_streaming.c alongside the fetch unit. */
+  wasmStreaming?: boolean;
   /** SCR_WASM_JSPI: the build of scr_wasm.c with WebAssembly.Suspending,
    * WebAssembly.promising and SuspendError. */
   wasmJspi?: boolean;

@@ -20,6 +20,7 @@ export type NativeTargetName =
   | "linux-x64-musl"
   | "linux-arm64-musl"
   | "wasm32-wasi"
+  | "wasm32-wasip2"
   | "ios-arm64"
   | "ios-simulator-arm64"
   | "android-arm64";
@@ -287,6 +288,12 @@ export interface NativeTargetSpec {
    * (@scriptc/node). Its island units include an assembly context switch, so
    * a pack for a target without one carries no island runtime. */
   nodeIslands: boolean;
+  /** The manifest target a shared runtime pack names, when it differs from the
+   * scriptc target name (a component target links the core target's pack). */
+  runtimePackTargetName?: NativeTargetName;
+  /** The linked core module is wrapped into a WASI 0.2 component
+   * (wasi-component.ts). */
+  wasmComponent?: boolean;
 }
 
 export type NativeHelperHost =
@@ -646,6 +653,20 @@ export const WASM32_WASI_TARGET: NativeTargetSpec = {
   nodeIslands: true,
 };
 
+/** WASI 0.2 (the component model) is the same preview1 core module as
+ * wasm32-wasi, wrapped after linking into a component with the pinned
+ * preview1 adapter (wasi-component.ts). Emission, linking, and the runtime
+ * pack are identical; only the post-link wrap differs. */
+export const WASM32_WASIP2_TARGET: NativeTargetSpec = {
+  ...WASM32_WASI_TARGET,
+  name: "wasm32-wasip2",
+  // The packed runtime objects are the preview1 core's, so the pack identity
+  // (minimumOs included) stays the core target's; only the post-link wrap
+  // makes the output a WASI 0.2 component.
+  runtimePackTargetName: "wasm32-wasi",
+  wasmComponent: true,
+};
+
 export const IOS_ARM64_TARGET: NativeTargetSpec = {
   ...MACOS_ARM64_TARGET,
   name: "ios-arm64",
@@ -686,6 +707,7 @@ export const NATIVE_TARGETS = [
   LINUX_X64_MUSL_TARGET,
   LINUX_ARM64_MUSL_TARGET,
   WASM32_WASI_TARGET,
+  WASM32_WASIP2_TARGET,
   IOS_ARM64_TARGET,
   IOS_SIMULATOR_ARM64_TARGET,
   ANDROID_ARM64_TARGET,
@@ -800,6 +822,8 @@ function requestedTarget(
     case "wasm32-wasi":
     case "wasm32-unknown-wasi":
       return WASM32_WASI_TARGET;
+    case "wasm32-wasip2":
+      return WASM32_WASIP2_TARGET;
     case "x86_64-windows-gnu":
     case "x86_64-pc-windows-msvc":
       return WINDOWS_X64_MSVC_TARGET;
@@ -886,7 +910,7 @@ export function nativeCodegenTargetRefusal(
     return null;
   const requested = env["SCRIPTC_TARGET"] ?? "";
   if (requested !== "") {
-    return `native assembly/object emission does not support SCRIPTC_TARGET=${requested} on this ${hostPlatform} ${hostArch} host; supported hosts are macOS arm64/x64, Linux x64/arm64, and Windows x64 (with wasm32-wasi on each)`;
+    return `native assembly/object emission does not support SCRIPTC_TARGET=${requested} on this ${hostPlatform} ${hostArch} host; supported hosts are macOS arm64/x64, Linux x64/arm64, and Windows x64 (with wasm32-wasi and wasm32-wasip2 on each)`;
   }
   if (hostPlatform === "darwin" && (hostArch === "arm64" || hostArch === "x64")) {
     const major = Number.parseInt(hostRelease.split(".", 1)[0] ?? "", 10);

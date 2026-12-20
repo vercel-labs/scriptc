@@ -66,3 +66,9 @@ test("a collection clears the Node-API state the freed objects held", async () =
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe("");
 });
+
+test("a compiled array still answers its elements after an event hook is installed", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["events"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});

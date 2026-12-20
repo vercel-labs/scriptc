@@ -39,9 +39,12 @@ static void close_env(ScrNapiEnv *env) {
 
 /* The view a compiled `number[]` value builds from its native array:
  * element hooks answer reads and writes, and the whole array is rebuilt only
- * when the view is wanted. */
+ * when the view is wanted. The count says how often a read rebuilt it. */
+static int materialize_calls;
+
 static ScrDyn *array_view_materialize(void *value) {
   ScrArr *arr = value;
+  materialize_calls++;
   ScrDyn *view = scr_dyn_new_arr();
   for (size_t i = 0; i < arr->len; i++) {
     if (scr_arr_has_states(arr) && scr_arr_state(arr, (double)i) != (double)SCR_ARR_VALUE)
@@ -174,11 +177,107 @@ static void check_collection_clears_state(void) {
   check(scr_napi_type_tags == NULL, "a collected object drops its type tag");
 }
 
+/* A live array capsule of `count` elements 0, 1, 2... whose materialize
+ * callback counts how many times a read rebuilt the whole array. */
+static ScrDyn *live_array(size_t count) {
+  ScrArr *arr = scr_arr_new(SCR_ELEM_F64, count);
+  for (size_t i = 0; i < count; i++) scr_arr_push_f64(arr, (double)i);
+  ScrDyn *capsule = scr_dyn_new_typed_ref(arr, scr_arr_retain_v, scr_arr_release_v, "array<f64>",
+                                          10, array_view_materialize, NULL);
+  scr_dyn_typed_ref_bind_array(capsule, &array_view_ops);
+  return capsule;
+}
+
+/* The event-reference hooks answer a member of an Event or EventTarget value.
+ * A program that creates either installs them for the whole thread. They
+ * answer nothing for an array, so an addon's element reads stay live. */
+static ScrDyn *event_hook_get(const ScrDyn *d, const ScrStr *key) {
+  (void)d;
+  (void)key;
+  return NULL;
+}
+
+static bool event_hook_set(ScrDyn *d, const ScrStr *key, const ScrDyn *value) {
+  (void)d;
+  (void)key;
+  (void)value;
+  return false;
+}
+
+static bool event_hook_invoke(ScrDyn *d, const char *method, ScrDyn *const *args, size_t argc,
+                              const char *what, ScrDyn **out) {
+  (void)d;
+  (void)method;
+  (void)args;
+  (void)argc;
+  (void)what;
+  (void)out;
+  return false;
+}
+
+static ScrDyn *event_hook_inspect_view(const ScrDyn *d, const char **cls) {
+  (void)d;
+  (void)cls;
+  return NULL;
+}
+
+static const char *event_hook_string_tag(const ScrDyn *d) {
+  (void)d;
+  return NULL;
+}
+
+static const ScrEventRefHooks event_hooks = {
+    .get = event_hook_get,
+    .set = event_hook_set,
+    .invoke = event_hook_invoke,
+    .inspect_view = event_hook_inspect_view,
+    .string_tag = event_hook_string_tag,
+};
+
+/* With the event hooks installed, every element of a compiled array answers
+ * its own value and no read rebuilds the array. */
+static void check_element_reads_with_event_hooks(void) {
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens with the event hooks installed");
+  if (env == NULL) return;
+  ScrDyn *capsule = live_array(64);
+  const ScrEventRefHooks *saved = scr_event_ref_hooks;
+  scr_event_ref_hooks = &event_hooks;
+  materialize_calls = 0;
+  /* The runtime's own indexed reads answer the capsule too: the element
+   * hooks are the capsule's, and the event hooks answer members of an Event
+   * or EventTarget, never of an array. */
+  ScrDyn *by_index = scr_dyn_index_get(capsule, 5);
+  check(by_index != NULL && by_index->kind == SCR_DYN_NUM && by_index->v.num == 5,
+        "scr_dyn_index_get answers a capsule element with the event hooks installed");
+  if (by_index) scr_dyn_release(by_index);
+  ScrDyn *by_at = scr_dyn_arr_at(capsule, 5);
+  check(by_at != NULL && by_at->kind == SCR_DYN_NUM && by_at->v.num == 5,
+        "scr_dyn_arr_at answers a capsule element with the event hooks installed");
+  if (by_at) scr_dyn_release(by_at);
+  check(materialize_calls == 0, "an indexed read rebuilds no array with the event hooks installed");
+  size_t read = 0;
+  for (uint32_t i = 0; i < 64; i++) {
+    napi_value element = NULL;
+    double value = -1;
+    if (napi_get_element((napi_env)env, (napi_value)capsule, i, &element) != napi_ok) break;
+    if (napi_get_value_double((napi_env)env, element, &value) != napi_ok) break;
+    if (value != (double)i) break;
+    read++;
+  }
+  scr_event_ref_hooks = saved;
+  check(read == 64, "a 64-element loop reads every element with the event hooks installed");
+  check(materialize_calls == 0, "an element read rebuilds no array with the event hooks installed");
+  close_env(env);
+  scr_dyn_release(capsule);
+}
+
 int main(int argc, char **argv) {
   /* A single check group, so a test names the behavior it covers. */
   const char *only = argc > 1 ? argv[1] : NULL;
   if (only == NULL || strcmp(only, "reads") == 0) check_prototype_index_reads();
   if (only == NULL || strcmp(only, "disposal") == 0) check_collection_clears_state();
+  if (only == NULL || strcmp(only, "events") == 0) check_element_reads_with_event_hooks();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

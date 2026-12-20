@@ -3627,10 +3627,11 @@ ScrDyn *scr_dyn_map_seed_entry(const ScrDyn *entry) {
 
 /* Whether `d` is a live array capsule whose elements the two accessors below
  * answer: the receiver scr_dyn_index_get answers. A class, record or bag
- * capsule has no array hooks, and a program with event-reference hooks
- * asks them for a member before the array's own. */
+ * capsule has no array hooks, and the event-reference hooks answer members of
+ * an Event or EventTarget value, which is one of those, so a program that
+ * created an EventTarget still reads an array capsule's element here. */
 static inline bool scr_dyn_arr_is_capsule(const ScrDyn *d) {
-  return d->kind == SCR_DYN_TYPED_REF && !scr_event_ref_hooks && scr_dyn_typed_ref_array_ops(d);
+  return d->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(d);
 }
 
 /* scr_dyn_arr_at for a value that is no checked array, kept out of line so
@@ -9039,8 +9040,12 @@ ScrDyn *scr_dyn_index_get(const ScrDyn *d, double index) {
   size_t i = (size_t)index;
   if ((double)i != index) return NULL;
   if (d->kind == SCR_DYN_ARR) return i < d->v.arr.len ? scr_dyn_retain(d->v.arr.items[i]) : NULL;
-  if (d->kind != SCR_DYN_TYPED_REF || scr_event_ref_hooks || !scr_dyn_typed_ref_array_ops(d))
-    return NULL;
+  /* The element hooks exist only on an array capsule: a record, class or bag
+   * capsule keeps other state in the same slot. The event-reference hooks
+   * answer members of an Event or EventTarget value, which is a class or
+   * record capsule, so they cannot answer an element of an array capsule and
+   * a program that created one does not turn this read into a snapshot. */
+  if (d->kind != SCR_DYN_TYPED_REF || !scr_dyn_typed_ref_array_ops(d)) return NULL;
   return scr_dyn_typed_ref_element(d, i);
 }
 

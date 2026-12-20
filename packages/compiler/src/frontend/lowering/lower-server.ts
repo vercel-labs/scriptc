@@ -2352,6 +2352,40 @@ function lowerNetServerMethodCall(
       return { kind: "libCall", fn, args: callArgs, type: VOID, loc };
     return receiverReturningCall(lowerer, fn, callArgs, NETSERVER_T, loc);
   }
+  if (name === "updateSettings") {
+    const serverType = ts.symbolNameOf(lowerer.typeOf(access.expression).getSymbol());
+    if (serverType !== "Http2Server" && serverType !== "Http2SecureServer") return null;
+    requireStatementPosition(lowerer, call, "server.updateSettings(...)");
+    if (args.length > 1) {
+      lowerer.noLowering(
+        `server.updateSettings with ${args.length} arguments`,
+        call,
+        "use updateSettings([settings])",
+      );
+    }
+    const receiver = coerceToHandle(lowerer, access.expression, NETSERVER_T);
+    if (args.length === 0) {
+      return {
+        kind: "libCall",
+        fn: "http2.serverUpdateSettings0",
+        args: [receiver],
+        type: VOID,
+        loc,
+      };
+    }
+    const settingsV = lowerer.lowerExpr(args[0]!);
+    const dynSettings: IrExpr =
+      settingsV.type.kind === "dyn"
+        ? settingsV
+        : { kind: "dynFrom", value: settingsV, type: DYN, loc };
+    return {
+      kind: "libCall",
+      fn: "http2.serverUpdateSettings",
+      args: [receiver, dynSettings],
+      type: VOID,
+      loc,
+    };
+  }
   if (name === "closeAllConnections" || name === "closeIdleConnections") {
     requireStatementPosition(lowerer, call, `server.${name}()`);
     if (args.length !== 0)

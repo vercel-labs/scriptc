@@ -131,6 +131,7 @@ declare module "http2" {
     /* The server-level idle timeout, as on Http2Server. */
     timeout: number;
     setTimeout(msecs?: number, callback?: (session: Http2Session) => void): void;
+    updateSettings(settings?: any): void;
     emit(event: "connection", socket: Socket): void;
     on(event: "connection", listener: (socket: Socket) => void): void;
     on(
@@ -891,6 +892,7 @@ declare module "http2" {
      * from it, and the optional callback is a 'timeout' listener. */
     timeout: number;
     setTimeout(msecs?: number, callback?: (session: Http2Session) => void): void;
+    updateSettings(settings?: any): void;
     ref(): void;
     unref(): void;
     on(

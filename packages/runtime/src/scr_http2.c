@@ -843,35 +843,6 @@ struct ScrH2Stream {
   bool head_request;       /* the request block's :method was HEAD */
 };
 
-/* The server-side ctx (the ScrHttpSrvCtx shape; `proto` FIRST — the
- * http_ctx alias slot is shared with scr_http.c's parser family). */
-typedef struct ScrH2SrvCtx {
-  int proto; /* SCR_NET_PROTO_H2 */
-  size_t rc;
-  ScrNetLs stream_ls;
-  ScrNetLs session_ls;
-  ScrNetLs request_ls; /* the compat (req, res) listeners — createServer's
-                         * eager handler and server.on("request", ...) */
-  ScrNetLs connect_ls; /* traditional/RFC 8441 CONNECT (req, res) listeners */
-  ScrNetLs session_error_ls; /* server 'sessionError' (err, session) */
-  ScrNetLs timeout_ls;       /* server 'timeout' (session): the server-level
-                              * idle timeout Node's Http2Server applies to each
-                              * accepted session */
-  ScrNetLs check_continue_ls; /* server 'checkContinue' (req, res) */
-  void *http1_ctx;     /* borrowed: owned by the TLS wrapper's inner hook */
-  bool enable_connect_protocol;
-  /* Node's compat dispatch is itself a 'stream' listener, added when the
-   * first 'request' listener is: `compat_pos` 'stream' listeners were
-   * registered before it and run before the (req, res) pair is built. */
-  bool compat_placed;
-  size_t compat_pos;
-  /* The server's live sessions, each +1: server.close() closes them all
-   * (Node's closeAllSessions), and each leaves the list when its socket
-   * closes. */
-  ScrH2Session **sessions;
-  size_t nsessions, sessions_cap;
-} ScrH2SrvCtx;
-
 /* The SETTINGS the API observes (session.localSettings/remoteSettings —
  * Node's record shape; maxHeaderSize aliases maxHeaderListSize). */
 typedef struct {
@@ -927,6 +898,46 @@ static const ScrH2SettingKey *scr_h2_setting_by_id(uint16_t id) {
   }
   return NULL;
 }
+
+/* One recognized setting of the server's record: the value its frame carries
+ * (present) and that value, 0/1 for the flags. The maxHeaderSize alias takes
+ * the slot after the packed ids. */
+typedef struct {
+  bool present;
+  uint32_t value;
+} ScrH2SettingValue;
+
+/* The server-side ctx (the ScrHttpSrvCtx shape; `proto` FIRST — the
+ * http_ctx alias slot is shared with scr_http.c's parser family). */
+typedef struct ScrH2SrvCtx {
+  int proto; /* SCR_NET_PROTO_H2 */
+  size_t rc;
+  ScrNetLs stream_ls;
+  ScrNetLs session_ls;
+  ScrNetLs request_ls; /* the compat (req, res) listeners — createServer's
+                         * eager handler and server.on("request", ...) */
+  ScrNetLs connect_ls; /* traditional/RFC 8441 CONNECT (req, res) listeners */
+  ScrNetLs session_error_ls; /* server 'sessionError' (err, session) */
+  ScrNetLs timeout_ls;       /* server 'timeout' (session): the server-level
+                              * idle timeout Node's Http2Server applies to each
+                              * accepted session */
+  ScrNetLs check_continue_ls; /* server 'checkContinue' (req, res) */
+  void *http1_ctx;     /* borrowed: owned by the TLS wrapper's inner hook */
+  ScrH2SettingValue settings[SCR_H2_NSETTINGS + 1];
+  ScrH2Settings settings_after;
+  uint8_t settings_payload[SCR_H2_NSETTINGS * 6];
+  size_t settings_len;
+  /* Node's compat dispatch is itself a 'stream' listener, added when the
+   * first 'request' listener is: `compat_pos` 'stream' listeners were
+   * registered before it and run before the (req, res) pair is built. */
+  bool compat_placed;
+  size_t compat_pos;
+  /* The server's live sessions, each +1: server.close() closes them all
+   * (Node's closeAllSessions), and each leaves the list when its socket
+   * closes. */
+  ScrH2Session **sessions;
+  size_t nsessions, sessions_cap;
+} ScrH2SrvCtx;
 
 /* A SETTINGS frame this side sent and the peer has not acknowledged: the
  * local record as it reads once it is (frames are acknowledged in order),
@@ -1782,6 +1793,13 @@ static void scr_h2_settings_pending_push(ScrH2Session *s, const ScrH2Settings *a
   s->npending++;
 }
 
+/* The local settings this side has submitted, as a receive-side gate reads
+ * them: nghttp2 applies a submitted frame at once, while localSettings keeps
+ * answering the ACKED record until the peer acknowledges the frame. */
+static const ScrH2Settings *scr_h2_session_submitted_settings(const ScrH2Session *s) {
+  return s->npending > 0 ? &s->pending[s->npending - 1].after : &s->local_settings;
+}
+
 /* Send this side's SETTINGS frame. `max_concurrent_streams` is an advertised
  * limit from the handshake options (0xffffffff = none). The frame's record
  * is the pending entry's `after`: localSettings keeps answering the ACKED
@@ -1915,10 +1933,8 @@ static ScrH2Stream *scr_h2_stream_new(ScrH2Session *sess, int32_t id) {
   st->file_fd = -1;
   st->sess = scr_http2_session_retain(sess);
   if (sess->client) st->als = scr_als_capture();
-  st->send_window = sess->peer_init_window ? (int64_t)sess->peer_init_window : SCR_H2_DEFAULT_WINDOW;
-  st->recv_window = sess->local_settings.initial_window_size
-                        ? (int64_t)sess->local_settings.initial_window_size
-                        : SCR_H2_DEFAULT_WINDOW;
+  st->send_window = (int64_t)sess->peer_init_window;
+  st->recv_window = (int64_t)sess->local_settings.initial_window_size;
 #ifdef SCR_RC_AUDIT
   scr_h2_streams_live++;
 #endif
@@ -3433,7 +3449,7 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
                    ((uint32_t)p[off + 4] << 8) | p[off + 5];
       if (id == 0x4) {
         /* INITIAL_WINDOW_SIZE: adjust every open stream by the delta */
-        int64_t delta = (int64_t)v - (int64_t)(s->peer_init_window ? s->peer_init_window : SCR_H2_DEFAULT_WINDOW);
+        int64_t delta = (int64_t)v - (int64_t)s->peer_init_window;
         s->peer_init_window = v;
         s->remote_settings.initial_window_size = v;
         for (size_t i = 0; i < s->nstreams; i++) {
@@ -6571,7 +6587,7 @@ static bool scr_h2_request_block_valid(const ScrH2Session *s, const ScrH2Headers
       /* RFC 8441: the client may use :protocol only when the SERVER
        * advertised enableConnectProtocol (our local setting) — the
        * client's own SETTINGS says nothing about what it may send. */
-      if (!s->local_settings.enable_connect_protocol) return false;
+      if (!scr_h2_session_submitted_settings(s)->enable_connect_protocol) return false;
       if (protocol->len == 0) return false;
       if (scheme == NULL || scheme->len == 0) return false;
       if (path == NULL || path->len == 0) return false;
@@ -7489,6 +7505,66 @@ static void scr_h2_socket_set_timeout(ScrNetSocket *sock, double ms) {
 
 static void scr_h2_on_server_established(void *ctx) { scr_h2_fire_server_session(ctx); }
 
+static size_t scr_h2_settings_entry_write(const ScrH2SettingKey *entry, uint32_t value, ScrH2Settings *after,
+                                          uint8_t *payload) {
+  if (after != NULL) {
+    switch (entry->id) {
+    case 0x1: after->header_table_size = value; break;
+    case 0x2: after->enable_push = value != 0; break;
+    case 0x3: after->max_concurrent_streams = value; break;
+    case 0x4: after->initial_window_size = value; break;
+    case 0x5: after->max_frame_size = value; break;
+    case 0x6: after->max_header_list_size = value; break;
+    case 0x8: after->enable_connect_protocol = value != 0; break;
+    }
+  }
+  payload[0] = (uint8_t)(entry->id >> 8);
+  payload[1] = (uint8_t)entry->id;
+  payload[2] = (uint8_t)(value >> 24);
+  payload[3] = (uint8_t)(value >> 16);
+  payload[4] = (uint8_t)(value >> 8);
+  payload[5] = (uint8_t)value;
+  return 6;
+}
+
+
+/* The frame the server's record names, in Node's id order, with maxHeaderSize
+ * overriding maxHeaderListSize as a number. Answers the payload byte count. */
+static size_t scr_h2_srv_settings_build(const ScrH2SrvCtx *srv, ScrH2Settings *after,
+                                        uint8_t *payload) {
+  size_t n = 0;
+  for (size_t k = 0; k < SCR_H2_NSETTINGS; k++) {
+    const ScrH2SettingKey *entry = &SCR_H2_SETTING_KEYS[k];
+    const ScrH2SettingValue *slot = &srv->settings[k];
+    if (entry->id == 0x6 && srv->settings[SCR_H2_NSETTINGS].present)
+      slot = &srv->settings[SCR_H2_NSETTINGS];
+    if (!slot->present) continue;
+    n += scr_h2_settings_entry_write(entry, slot->value, after, payload + n);
+  }
+  return n;
+}
+
+/* Re-derive the cached frame and ACKed record from the server's settings. A
+ * session that never exchanged a header list limit reports 4294967295 for it,
+ * so the record starts where a fresh session's local settings do. */
+static void scr_h2_srv_settings_refresh(ScrH2SrvCtx *srv) {
+  scr_h2_settings_defaults(&srv->settings_after);
+  srv->settings_after.max_header_list_size = 0xffffffffu;
+  srv->settings_len = scr_h2_srv_settings_build(srv, &srv->settings_after, srv->settings_payload);
+}
+
+/* The one createServer knob this unit carries (settings.enableConnectProtocol)
+ * seeds the record the server hands each session it accepts. */
+static void scr_h2_srv_set_connect_protocol(ScrH2SrvCtx *srv, bool enabled) {
+  for (size_t k = 0; k < SCR_H2_NSETTINGS; k++) {
+    if (SCR_H2_SETTING_KEYS[k].id != 0x8) continue;
+    srv->settings[k].present = enabled;
+    srv->settings[k].value = enabled ? 1 : 0;
+    scr_h2_srv_settings_refresh(srv);
+    return;
+  }
+}
+
 static void scr_h2_on_connection(void *ctx, ScrNetSocket *sock) {
   ScrH2SrvCtx *srv = (ScrH2SrvCtx *)ctx;
   ScrH2Session *sess = scr_h2_session_new(false); /* in the listen() context */
@@ -7496,7 +7572,6 @@ static void scr_h2_on_connection(void *ctx, ScrNetSocket *sock) {
   scr_h2_srv_track_session(srv, sess);
   sess->sock = scr_net_sock_retain(sock);
   sess->next_stream_id = 2; /* server-initiated ids are even (push, unused) */
-  sess->local_settings.enable_connect_protocol = srv->enable_connect_protocol;
   scr_net_sock_set_native_reader(sock, &scr_h2_on_data, &scr_h2_on_eof, &scr_h2_on_closed,
                                   sess, &scr_h2_session_ctx_free);
   scr_net_sock_set_native_events(sock, &scr_h2_on_timeout, &scr_h2_on_err);
@@ -7511,7 +7586,9 @@ static void scr_h2_on_connection(void *ctx, ScrNetSocket *sock) {
   if (server_idle_ms > 0) scr_h2_socket_set_timeout(sock, server_idle_ms);
   if (server_idle_ms > 0) scr_h2_srv_timeout_arm(sess, server_idle_ms);
   scr_net_sock_set_h2_bound(sock);
-  scr_h2_send_settings(sess, 0xffffffffu);
+  scr_h2_settings_pending_push(sess, &srv->settings_after, NULL, NULL);
+  scr_h2_send_frame(sess, SCR_H2_F_SETTINGS, 0, 0,
+                    srv->settings_len > 0 ? srv->settings_payload : NULL, srv->settings_len);
   /* 'session' fires in the connection callback, before the connection's
    * first frame. Node's server listens to its own 'connection' (cleartext)
    * or 'secureConnection' (TLS) from its construction and creates the
@@ -7545,6 +7622,7 @@ ScrNetServer *scr_http2_create_server(void) {
    * (the session, not the socket). */
   scr_net_server_enable_http_timeout_surface(s);
   ctx->rc = 1;
+  scr_h2_srv_settings_refresh(ctx);
   scr_net_server_set_native_conn(s, &scr_h2_on_plain_connection, ctx, &scr_h2_srv_ctx_free_v);
   scr_net_server_set_http_ctx(s, ctx);
   scr_net_server_set_proto_settle(s, &scr_h2_srv_ctx_settle);
@@ -7560,7 +7638,7 @@ ScrNetServer *scr_http2_create_server_opts(bool enable_connect_protocol) {
   ScrNetServer *s = scr_http2_create_server();
   ScrH2SrvCtx *ctx = (ScrH2SrvCtx *)scr_net_server_get_http_ctx(s);
   if (ctx != NULL && ctx->proto == SCR_NET_PROTO_H2) {
-    ctx->enable_connect_protocol = enable_connect_protocol;
+    scr_h2_srv_set_connect_protocol(ctx, enable_connect_protocol);
   }
   return s;
 }
@@ -7614,7 +7692,7 @@ ScrNetServer *scr_http2_create_secure_server(const char *cert, size_t cert_len,
   if (!ctx) scr_h2_oom();
   ctx->proto = SCR_NET_PROTO_H2;
   ctx->rc = 1;
-  ctx->enable_connect_protocol = enable_connect_protocol;
+  scr_h2_srv_set_connect_protocol(ctx, enable_connect_protocol);
   scr_net_server_enable_http_timeout_surface(s);
   scr_net_server_set_http_ctx(s, ctx); /* borrowed alias: 'stream'/'session' registration */
   scr_net_server_set_proto_settle(s, &scr_h2_srv_ctx_settle);
@@ -7639,7 +7717,7 @@ ScrNetServer *scr_http2_create_secure_server_allow_http1(
   ctx->proto = SCR_NET_PROTO_H2;
   ctx->rc = 1;
   ctx->http1_ctx = http1_ctx;
-  ctx->enable_connect_protocol = enable_connect_protocol;
+  scr_h2_srv_set_connect_protocol(ctx, enable_connect_protocol);
   scr_net_server_enable_http_timeout_surface(s);
   scr_net_server_set_http_ctx(s, ctx);
   scr_net_server_set_proto_settle(s, &scr_h2_srv_ctx_settle);
@@ -7774,6 +7852,8 @@ static const ScrDyn *scr_h2_settings_view(const ScrDyn *record, ScrDyn **owned);
 static bool scr_h2_settings_validate(const ScrDyn *settings);
 static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after, uint8_t *payload);
 static void scr_h2_received_text(char *out, size_t cap, const ScrDyn *value);
+static void scr_h2_settings_type_error(const ScrDyn *value);
+static bool scr_h2_settings_names_a_setting(const ScrDyn *source);
 
 /* Sends this side's SETTINGS frame from a validated record (NULL leaves the
  * frame empty), recording the local record its ACK brings. */
@@ -8794,6 +8874,82 @@ void scr_http2_session_on_goaway(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrH
 
 /* ── the settings surface ────────────────────────────────────────────── */
 
+/* Node's argument assertion on a settings record: a non-null object that is
+ * not an array. A typed reference is scriptc's record object; null, a
+ * primitive, a function, and an array are not. */
+static bool scr_h2_settings_is_record(const ScrDyn *value) {
+  if (value == NULL) return false;
+  while (value->kind == SCR_DYN_PROXY) value = value->v.proxy.target;
+  return scr_dyn_is_object(value) && value->kind != SCR_DYN_NULL && value->kind != SCR_DYN_ARR;
+}
+
+/* Whether a key the snapshot named is still an own enumerable property: the
+ * copy reads it only then, the spec's [[GetOwnProperty]] step, so a getter
+ * that deletes a later key keeps it out of the copy rather than copying
+ * undefined. */
+static bool scr_h2_settings_key_copyable(const ScrDyn *source, const ScrStr *key) {
+  if (source->kind == SCR_DYN_OBJ) return scr_dyn_obj_enumerable(source, key->data, key->len);
+  ScrDyn *descriptor = scr_dyn_own_descriptor(source, key);
+  if (descriptor == NULL) return false;
+  const ScrDyn *enumerable = descriptor->kind == SCR_DYN_UNDEF
+                                  ? NULL
+                                  : scr_dyn_obj_get(descriptor, "enumerable", 10);
+  bool copyable = enumerable != NULL && scr_dyn_truthy(enumerable);
+  scr_dyn_release(descriptor);
+  return copyable;
+}
+
+/* The record's own string keys for the copy: a plain object's, a typed
+ * record's or a proxy's from own_key_strs_all, and a typed array's indices
+ * and named members from the shared own-property-name walk. */
+static ScrArr *scr_h2_settings_key_snapshot(const ScrDyn *source) {
+  ScrArr *names = scr_dyn_own_key_strs_all(source);
+  if (names != NULL || scr_exc_pending()) return names;
+  ScrArr *out = scr_arr_new(SCR_ELEM_STR, 0);
+  if (source->kind != SCR_DYN_BYTES) {
+    if (scr_h2_settings_names_a_setting(source)) {
+      scr_arr_release(out);
+      scr_h2_settings_type_error(source);
+      return NULL;
+    }
+    return out;
+  }
+  ScrDyn *keys = scr_dyn_get_own_property_names(source); /* +1 */
+  if (keys == NULL) return out;
+  for (size_t i = 0; i < keys->v.arr.len; i++) {
+    const ScrDyn *key = keys->v.arr.items[i];
+    if (key->kind == SCR_DYN_STR) scr_arr_push_ref(out, scr_str_retain(key->v.str));
+  }
+  scr_dyn_release(keys);
+  return out;
+}
+
+static ScrDyn *scr_h2_settings_member_read(const ScrDyn *settings, const char *key, size_t key_len) {
+  if (settings->kind != SCR_DYN_BYTES) return scr_dyn_option_read(settings, key, key_len);
+  ScrStr *name = scr_str_new(key, key_len);
+  ScrDyn *value = scr_dyn_bytes_key_get(settings, name);
+  scr_str_release(name);
+  return value;
+}
+
+static bool scr_h2_settings_names_a_setting(const ScrDyn *source) {
+  static const char *const extra[] = {"maxHeaderSize", "customSettings"};
+  for (size_t i = 0; i < SCR_H2_NSETTINGS; i++) {
+    ScrDyn *value = scr_h2_settings_member_read(source, SCR_H2_SETTING_KEYS[i].key,
+                                                strlen(SCR_H2_SETTING_KEYS[i].key));
+    bool named = value != NULL && value->kind != SCR_DYN_UNDEF;
+    scr_dyn_release(value);
+    if (named) return true;
+  }
+  for (size_t i = 0; i < sizeof extra / sizeof *extra; i++) {
+    ScrDyn *value = scr_h2_settings_member_read(source, extra[i], strlen(extra[i]));
+    bool named = value != NULL && value->kind != SCR_DYN_UNDEF;
+    scr_dyn_release(value);
+    if (named) return true;
+  }
+  return false;
+}
+
 /* A settings record as a plain dynamic object, the way Node's object spread
  * makes one: the record's own enumerable string keys are copied in its own
  * key order and each value is read through a property access (an accessor
@@ -8812,12 +8968,12 @@ static ScrDyn *scr_h2_settings_spread(const ScrDyn *settings) {
     if (view == NULL) return NULL;
     source = view;
   }
-  if (source->kind != SCR_DYN_OBJ) {
+  if (!scr_h2_settings_is_record(source)) {
     ScrDyn *out = scr_dyn_retain((ScrDyn *)source);
     scr_dyn_release(view);
     return out;
   }
-  ScrArr *names = scr_dyn_own_key_strs_all(source); /* +1 */
+  ScrArr *names = scr_h2_settings_key_snapshot(source); /* +1 */
   if (names == NULL) {
     scr_dyn_release(view);
     return NULL;
@@ -8826,8 +8982,8 @@ static ScrDyn *scr_h2_settings_spread(const ScrDyn *settings) {
   size_t count = (size_t)scr_arr_len(names);
   for (size_t i = 0; i < count; i++) {
     ScrStr *key = scr_arr_get_ref(names, (double)i); /* +1 */
-    if (scr_dyn_obj_enumerable(source, key->data, key->len)) {
-      ScrDyn *value = scr_dyn_obj_read(source, key->data, key->len); /* +1 */
+    if (scr_h2_settings_key_copyable(source, key)) {
+      ScrDyn *value = scr_h2_settings_member_read(source, key->data, key->len); /* +1 */
       if (value == NULL || scr_exc_pending()) {
         if (value != NULL) scr_dyn_release(value);
         scr_str_release(key);
@@ -8838,6 +8994,19 @@ static ScrDyn *scr_h2_settings_spread(const ScrDyn *settings) {
     scr_str_release(key);
     if (scr_exc_pending()) break;
   }
+  ScrDyn *symbols = source->kind != SCR_DYN_OBJ || scr_exc_pending()
+                        ? NULL
+                        : scr_dyn_get_own_property_symbols(source); /* +1 */
+  for (size_t i = 0; symbols != NULL && symbols->kind == SCR_DYN_ARR && i < symbols->v.arr.len; i++) {
+    const ScrDyn *symbol = symbols->v.arr.items[i];
+    ScrDynProp prop;
+    if (symbol == NULL || !scr_dyn_own_symbol_prop(source, symbol, &prop) || !prop.enumerable)
+      continue;
+    ScrDyn *value = scr_dyn_symbol_key_get(source, symbol, false); /* +1 */
+    if (value == NULL) break;
+    scr_dyn_release(value);
+  }
+  scr_dyn_release(symbols);
   scr_arr_release(names);
   scr_dyn_release(view);
   if (scr_exc_pending()) {
@@ -8924,7 +9093,7 @@ static void scr_h2_setting_invalid(int kind, const char *key, const ScrDyn *valu
 static bool scr_h2_settings_custom_settings(const ScrDyn *settings) {
   bool defined = false;
   for (int read = 0; read < 2; read++) {
-    ScrDyn *custom = scr_dyn_option_read(settings, "customSettings", 14); /* +1 */
+    ScrDyn *custom = scr_h2_settings_member_read(settings, "customSettings", 14); /* +1 */
     if (custom == NULL) return false; /* a getter threw */
     if (custom->kind != SCR_DYN_UNDEF) defined = true;
     scr_dyn_release(custom);
@@ -8946,22 +9115,22 @@ static bool scr_h2_settings_custom_settings(const ScrDyn *settings) {
  * range is a RangeError, a flag that is not a boolean a TypeError, both
  * ERR_HTTP2_INVALID_SETTING_VALUE. False with the exception pending. */
 static bool scr_h2_settings_validate(const ScrDyn *settings) {
-  if (settings == NULL || settings->kind != SCR_DYN_OBJ) return true;
+  if (settings == NULL || !scr_h2_settings_is_record(settings)) return true;
   if (!scr_h2_settings_custom_settings(settings)) return false;
   size_t order = sizeof SCR_H2_SETTING_VALIDATE_ORDER / sizeof *SCR_H2_SETTING_VALIDATE_ORDER;
   for (size_t i = 0; i < order; i++) {
     const ScrH2SettingKey *entry = scr_h2_setting_by_id(SCR_H2_SETTING_VALIDATE_ORDER[i]);
     size_t key_len = strlen(entry->key);
-    ScrDyn *v = scr_dyn_option_read(settings, entry->key, key_len); /* +1 */
+    ScrDyn *v = scr_h2_settings_member_read(settings, entry->key, key_len); /* +1 */
     if (v == NULL) return false; /* a getter threw */
     if (v->kind == SCR_DYN_UNDEF) {
       scr_dyn_release(v);
     } else if (entry->boolean) {
-      ScrDyn *second = scr_dyn_option_read(settings, entry->key, key_len); /* +1 */
+      ScrDyn *second = scr_h2_settings_member_read(settings, entry->key, key_len); /* +1 */
       scr_dyn_release(v);
       if (second == NULL) return false;
       if (second->kind != SCR_DYN_BOOL) {
-        ScrDyn *shown = scr_dyn_option_read(settings, entry->key, key_len); /* +1 */
+        ScrDyn *shown = scr_h2_settings_member_read(settings, entry->key, key_len); /* +1 */
         if (shown == NULL) {
           scr_dyn_release(second);
           return false;
@@ -8974,7 +9143,7 @@ static bool scr_h2_settings_validate(const ScrDyn *settings) {
       scr_dyn_release(second);
     } else {
       double min = entry->id == 0x5 ? 16384 : 0;
-      bool ok = v->kind == SCR_DYN_NUM && v->v.num >= min && v->v.num <= entry->max;
+      bool ok = v->kind == SCR_DYN_NUM && !(v->v.num < min) && !(v->v.num > entry->max);
       if (!ok) scr_h2_setting_invalid(SCR_ERR_RANGE, entry->key, v);
       scr_dyn_release(v);
       if (!ok) return false;
@@ -8982,10 +9151,10 @@ static bool scr_h2_settings_validate(const ScrDyn *settings) {
     if (entry->id == 0x6) {
       /* maxHeaderSize names the same setting and Node checks it right after
        * maxHeaderListSize, before the flags. */
-      ScrDyn *alias = scr_dyn_option_read(settings, "maxHeaderSize", 13); /* +1 */
+      ScrDyn *alias = scr_h2_settings_member_read(settings, "maxHeaderSize", 13); /* +1 */
       if (alias == NULL) return false;
       if (alias->kind != SCR_DYN_UNDEF &&
-          (alias->kind != SCR_DYN_NUM || !(alias->v.num >= 0) || alias->v.num > 4294967295.0)) {
+          (alias->kind != SCR_DYN_NUM || alias->v.num < 0 || alias->v.num > 4294967295.0)) {
         scr_h2_setting_invalid(SCR_ERR_RANGE, "maxHeaderSize", alias);
         scr_dyn_release(alias);
         return false;
@@ -9025,24 +9194,7 @@ static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after,
       if (v->kind != SCR_DYN_NUM) continue;
       value = scr_to_uint32(v->v.num);
     }
-    if (after != NULL) {
-      switch (entry->id) {
-      case 0x1: after->header_table_size = value; break;
-      case 0x2: after->enable_push = value != 0; break;
-      case 0x3: after->max_concurrent_streams = value; break;
-      case 0x4: after->initial_window_size = value; break;
-      case 0x5: after->max_frame_size = value; break;
-      case 0x6: after->max_header_list_size = value; break;
-      case 0x8: after->enable_connect_protocol = value != 0; break;
-      }
-    }
-    payload[n] = (uint8_t)(entry->id >> 8);
-    payload[n + 1] = (uint8_t)entry->id;
-    payload[n + 2] = (uint8_t)(value >> 24);
-    payload[n + 3] = (uint8_t)(value >> 16);
-    payload[n + 4] = (uint8_t)(value >> 8);
-    payload[n + 5] = (uint8_t)value;
-    n += 6;
+    n += scr_h2_settings_entry_write(entry, value, after, payload + n);
   }
   return n;
 }
@@ -9062,14 +9214,6 @@ static bool scr_h2_settings_guard_snapshot(const ScrDyn *spread) {
   static const char text[] = "HTTP/2 customSettings are not supported yet";
   scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "SC2020");
   return false;
-}
-
-/* Node's argument assertion on a settings record: a non-null object that is
- * not an array. A typed reference is scriptc's record object; null, a
- * primitive, a function, and an array are not. */
-static bool scr_h2_settings_is_record(const ScrDyn *value) {
-  if (value == NULL) return false;
-  return value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_TYPED_REF;
 }
 
 /* Node's ERR_INVALID_ARG_TYPE for a settings argument that is not an object. */
@@ -9140,6 +9284,67 @@ void scr_http2_session_settings(ScrH2Session *s, const ScrDyn *record /*borrowed
   scr_dyn_release(owned);
   scr_h2_settings_pending_push(s, &after, cb, cbfn);
   scr_h2_send_frame(s, SCR_H2_F_SETTINGS, 0, 0, payload, n);
+}
+
+/* Lay one spread copy's recognized members over the server's settings: a
+ * member the copy names takes its packed value (a flag as 0/1, a number
+ * through ToUint32), or drops out of the frame when the value cannot be
+ * packed (undefined, the only kind validation lets through); a member the
+ * copy does not name keeps the value the server already had. */
+static void scr_h2_srv_merge_settings(ScrH2SettingValue *slots, const ScrDyn *spread) {
+  for (size_t k = 0; k <= SCR_H2_NSETTINGS; k++) {
+    const char *key = k < SCR_H2_NSETTINGS ? SCR_H2_SETTING_KEYS[k].key : "maxHeaderSize";
+    bool boolean = k < SCR_H2_NSETTINGS && SCR_H2_SETTING_KEYS[k].boolean;
+    const ScrDyn *value = scr_dyn_obj_get(spread, key, strlen(key));
+    if (value == NULL) continue;
+    ScrH2SettingValue *slot = &slots[k];
+    if (boolean && value->kind == SCR_DYN_BOOL) {
+      slot->present = true;
+      slot->value = value->v.b ? 1 : 0;
+    } else if (!boolean && value->kind == SCR_DYN_NUM) {
+      slot->present = true;
+      slot->value = scr_to_uint32(value->v.num);
+    } else {
+      slot->present = false;
+    }
+  }
+}
+
+/* server.updateSettings([settings]): validate the record, then lay it over the
+ * one the server's options installed for the next accepted session. The merged
+ * settings replace the installed ones only after the copy is complete. */
+void scr_http2_server_update_settings(ScrNetServer *srv, const ScrDyn *record) {
+  ScrH2SrvCtx *ctx = scr_h2_server_ctx(srv);
+  if (ctx == NULL) return;
+  ScrDyn *owned = NULL;
+  const ScrDyn *settings = scr_h2_settings_view(record, &owned);
+  if (settings == NULL && record != NULL) return;
+  if (record != NULL && record->kind != SCR_DYN_UNDEF && !scr_h2_settings_is_record(settings)) {
+    scr_h2_settings_type_error(settings);
+    scr_dyn_release(owned);
+    return;
+  }
+  if (!scr_h2_settings_validate(settings)) {
+    scr_dyn_release(owned);
+    return;
+  }
+  ScrH2SettingValue merged[SCR_H2_NSETTINGS + 1];
+  memcpy(merged, ctx->settings, sizeof merged);
+  ScrDyn *spread = scr_h2_settings_spread(settings);
+  scr_dyn_release(owned);
+  if (spread == NULL && settings != NULL) return;
+  if (!scr_h2_settings_guard_snapshot(spread)) {
+    scr_dyn_release(spread);
+    return;
+  }
+  if (spread != NULL && spread->kind == SCR_DYN_OBJ) scr_h2_srv_merge_settings(merged, spread);
+  scr_dyn_release(spread);
+  memcpy(ctx->settings, merged, sizeof merged);
+  scr_h2_srv_settings_refresh(ctx);
+}
+
+void scr_http2_server_update_settings0(ScrNetServer *srv) {
+  scr_http2_server_update_settings(srv, NULL);
 }
 
 /* http2.getPackedSettings([settings]): the SETTINGS payload of a record, a

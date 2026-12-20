@@ -99,6 +99,73 @@ describe("translateWasmModule", () => {
     }
   });
 
+  test("leaves functions only direct calls reach out of the descriptor's function tables", () => {
+    // (module (type (func (param i32) (result i32))) with `count` functions,
+    //   `local.get 0` plus a distinct `i32.const i; i32.add` in each body,
+    //   and function `exported` exported as "f"): none of the others is
+    //   called, exported or referenced.
+    const sleb = (n: number): number[] => {
+      const out: number[] = [];
+      for (;;) {
+        const byte = n & 0x7f;
+        n >>= 7;
+        if ((n === 0 && (byte & 0x40) === 0) || (n === -1 && (byte & 0x40) !== 0)) {
+          out.push(byte);
+          return out;
+        }
+        out.push(byte | 0x80);
+      }
+    };
+    const unreachable = (count: number, exported: number): Uint8Array => {
+      const funcs: number[][] = [];
+      const bodies: number[][] = [];
+      for (let i = 0; i < count; i++) {
+        funcs.push([0]);
+        const body = [0, 0x20, 0, 0x41, ...sleb(i), 0x6a, 0x0b];
+        bodies.push([...leb(body.length), ...body]);
+      }
+      return new Uint8Array([
+        0,
+        97,
+        115,
+        109,
+        1,
+        0,
+        0,
+        0,
+        ...section(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
+        ...section(3, vec(funcs)),
+        ...section(7, vec([[1, 102, 0, ...leb(exported)]])),
+        ...section(10, vec(bodies)),
+      ]);
+    };
+    const prefix = wasmSymbolPrefix(SHA);
+    const first = unreachable(1000, 0);
+    expect(analyzeWasm(first).status).toBe("valid");
+    const text = translateWasmModule(first, SHA, { boundsChecks: false }).text.join("\n");
+    expect(text).toContain(`@${prefix}_codes = private constant [1 x ptr] [ptr @${prefix}_f0]`);
+    expect(text).toContain(`@${prefix}_calls = private constant [1 x ptr] [ptr null]`);
+    expect(text).toMatch(new RegExp(`@${prefix}_types = private constant \\[1 x i64\\] \\[i64 `));
+    expect(text).toMatch(new RegExp(`@${prefix}_sigs = private constant \\[1 x ptr\\] \\[ptr @`));
+    expect(text).toContain(`i64 1, i64 0, ptr @${prefix}_codes`);
+    // A function the runtime can name keeps its index, so the functions
+    // before it keep empty rows: no code, signature identity or text.
+    const last = unreachable(4, 3);
+    const tail = translateWasmModule(last, SHA, { boundsChecks: false }).text.join("\n");
+    expect(tail).toContain(
+      `@${prefix}_codes = private constant [4 x ptr] [ptr null, ptr null, ptr null, ptr @${prefix}_f3]`,
+    );
+    expect(tail).toMatch(
+      new RegExp(`@${prefix}_types = private constant \\[4 x i64\\] \\[i64 0, i64 0, i64 0, i64 `),
+    );
+    expect(tail).toMatch(
+      new RegExp(
+        `@${prefix}_sigs = private constant \\[4 x ptr\\] \\[ptr null, ptr null, ptr null, ptr @`,
+      ),
+    );
+    expect(tail).toContain(`i64 4, i64 0, ptr @${prefix}_codes`);
+  });
+
   test("checks memory accesses explicitly only when asked", () => {
     const guarded = translateWasmModule(ADD, SHA, { boundsChecks: false }).text.join("\n");
     const checked = translateWasmModule(ADD, SHA, { boundsChecks: true }).text.join("\n");
@@ -330,11 +397,12 @@ describe("SIMD translation", () => {
   test("passes v128 parameters and results between functions", () => {
     // (func $add (param v128 v128) (result v128) local.get 0 local.get 1 i8x16.add)
     // (func (export "get") (result i32) v128.const ... v128.const ... call $add
-    //   i8x16.extract_lane_u 0)
+    //   i8x16.extract_lane_u 0), with $add also exported as "add" so the
+    //   descriptor carries its signature.
     const bytes = simdModule(
       simdTypes(simdType([SIMD_V128, SIMD_V128], [SIMD_V128]), simdType([], [SIMD_I32])),
       simdFuncs(0, 1),
-      simdExports([...simdName("get"), 0x00, ...leb(1)]),
+      simdExports([...simdName("get"), 0x00, ...leb(1)], [...simdName("add"), 0x00, 0x00]),
       simdCode(
         simdBody([0x20, 0x00, 0x20, 0x01, 0xfd, 0x6e]),
         simdBody([

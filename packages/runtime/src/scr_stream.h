@@ -138,6 +138,13 @@ void scr_stream_install_to_async_streamable(struct ScrDyn *prototype);
 /* Sets [Symbol.asyncDispose] on `prototype` the same way, running on the
  * stream the receiver holds. */
 void scr_stream_install_async_dispose(struct ScrDyn *prototype);
+/* Node's TypeError for a stream prototype method whose receiver holds no
+ * stream: a nullish receiver names the member it could not read, and any
+ * other value names the prototype the method belongs to. Both stream
+ * dispatchers throw this one error, so a program sees the same answer whether
+ * its streams come from the class registry or from the shared prototype. */
+void scr_stream_incompatible_receiver(const struct ScrDyn *self, const char *method,
+                                      const char *owner);
 void scr_stream_worker_stdio(void);
 ScrStream *scr_stream_new_writable_dyn(struct ScrDyn *opts);
 /* The general stream representation's conversions (+1): a child's bridged
@@ -396,7 +403,7 @@ bool scr_stream_unshift_str(ScrStream *s, ScrStr *str);
 bool scr_stream_unshift_dyn(ScrStream *s, const ScrDyn *d);
 ScrBytes *scr_stream_read(ScrStream *s, double size);
 ScrStream *scr_stream_on_dyn(ScrStream *s, ScrStr *name, ScrDyn *cb, bool once, bool prepend);
-ScrDyn *scr_stream_read_dyn(ScrStream *s, ScrDyn *size); /* +1 or NULL; a NaN size = all/first; throws once encoded (the static type is Buffer|null) */
+ScrDyn *scr_stream_read_dyn(ScrStream *s, ScrDyn *size); /* +1, or NULL with the exception pending; a NaN size = all/first; throws once encoded (the static type is Buffer|null) */
 /* setEncoding(enc): string-chunk mode — pushes decode through the
  * StringDecoder, 'data' delivers strings (the emit ABI carries both
  * payload slots; see scr_stream_emit_data), lengths count JS string

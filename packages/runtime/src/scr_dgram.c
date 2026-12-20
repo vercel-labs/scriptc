@@ -558,7 +558,7 @@ ScrStr *scr_dgram_type_str(ScrDgramSocket *s) {
   return scr_str_new(s->v6 ? "udp6" : "udp4", 4);
 }
 
-static void scr_dgram_throw(const char *msg) {
+void scr_dgram_throw(const char *msg) {
   /* Node's state errors carry their ERR_SOCKET_* codes; the message IS
    * the discriminant (each arm throws exactly one text). */
   const char *code =
@@ -1730,13 +1730,29 @@ static const ScrDyn *scr_dgram_options_view(const ScrDyn *v, ScrDyn **owned) {
   return v;
 }
 
+/* Whether a bind argument is Node's options form: any non-null object,
+ * including a proxy or an array, which read their members like any other
+ * object. */
+static bool scr_dgram_options_object(const ScrDyn *v) {
+  return v->kind != SCR_DYN_NULL && scr_dyn_is_object(v);
+}
+
 /* An options member read the way Node reads a property: a getter runs.
  * True with the value (+1 in *out) when the member is present and not
  * undefined; false when it is absent or its getter threw (exception
  * pending). */
 static bool scr_dgram_opt_read(const ScrDyn *obj, const char *name, size_t len, ScrDyn **out) {
-  if (obj == NULL || obj->kind != SCR_DYN_OBJ) return false;
-  ScrDyn *v = scr_dyn_obj_read(obj, name, len);
+  if (obj == NULL || !scr_dgram_options_object(obj)) return false;
+  ScrDyn *v;
+  if (obj->kind == SCR_DYN_OBJ) {
+    v = scr_dyn_obj_read(obj, name, len);
+  } else {
+    ScrStr *key = scr_str_new(name, len);
+    ScrDyn *key_value = scr_dyn_new_str(key);
+    scr_str_release(key);
+    v = scr_dyn_reflect_get((ScrDyn *)obj, key_value, (ScrDyn *)obj);
+    scr_dyn_release(key_value);
+  }
   if (v == NULL) return false;
   if (v->kind == SCR_DYN_UNDEF) {
     scr_dyn_release(v);
@@ -2054,7 +2070,7 @@ void scr_dgram_bind_opts(ScrDgramSocket *s, const ScrDyn *options, ScrClosure *c
     scr_dyn_release(owned);
     return;
   }
-  if (!empty && v->kind != SCR_DYN_OBJ) {
+  if (!empty && !scr_dgram_options_object(v)) {
     scr_dyn_arg_type_fail("options", "of type object", v);
     scr_dyn_release(owned);
     scr_closure_release(cb);
@@ -3617,6 +3633,12 @@ static bool scr_dgram_wake_due(void) {
 }
 
 
+SCR_TL void (*scr_dgram_settle_hook)(ScrDgramSocket *s, ScrDgramSettlement how) = NULL;
+
+static void scr_dgram_settle(ScrDgramSocket *s, ScrDgramSettlement how) {
+  if (scr_dgram_settle_hook != NULL) scr_dgram_settle_hook(s, how);
+}
+
 /* One pass over the registered sockets, firing the emits each holds. */
 static void scr_dgram_emit_sockets(void) {
   ScrDgramSocket *s = scr_dgram_socks;
@@ -3631,6 +3653,7 @@ static void scr_dgram_emit_sockets(void) {
       bool implicit = s->implicit_listen;
       s->implicit_listen = false;
       if (!s->closing) {
+        scr_dgram_settle(s, SCR_DGRAM_SETTLED_LISTENING);
         scr_dgram_fire0(&s->listening_ls);
         if (scr_cluster_listening_hook != NULL && !implicit && !scr_exc_pending() && s->bound &&
             s->fd >= 0 && !s->reuse_port && !s->bind_exclusive) {
@@ -3651,6 +3674,7 @@ static void scr_dgram_emit_sockets(void) {
     if (s->pending_err) {
       ScrStr *msg = s->pending_err;
       s->pending_err = NULL;
+      scr_dgram_settle(s, SCR_DGRAM_SETTLED_ERROR);
       scr_dgram_fire_err(&s->err_ls, msg, s->pending_code, s->pending_err_obj);
       scr_error_release(s->pending_err_obj);
       s->pending_err_obj = NULL;
@@ -3700,6 +3724,7 @@ static void scr_dgram_emit_sockets(void) {
       s->connecting = false;
       s->emit_connect = false;
       scr_dgram_wait_clear(s);
+      scr_dgram_settle(s, SCR_DGRAM_SETTLED_CLOSE);
       scr_dgram_fire0(&s->close_ls);
       scr_dgram_clear_abort(s);
       scr_dgram_drop_lookup(s);

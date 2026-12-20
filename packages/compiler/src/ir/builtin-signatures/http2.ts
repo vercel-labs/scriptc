@@ -96,6 +96,10 @@ export const http2Signatures = defineLibFnSignatures({
    * setTimeout(ms, cb) adds one (Node's Http2Server). */
   "http2.serverOnTimeout": { argTypes: [NETSERVER_T, null, BOOL], result: VOID },
   "http2.serverSetTimeoutCb": { argTypes: [NETSERVER_T, F64, null], result: VOID },
+  /** server.updateSettings([settings]) — the record crosses as a dynamic
+   * value: Node validates an arbitrary object at the call, not a static shape. */
+  "http2.serverUpdateSettings": { argTypes: [NETSERVER_T, DYN], result: VOID },
+  "http2.serverUpdateSettings0": { argTypes: [NETSERVER_T], result: VOID },
   // connect(authority, reject, ca[, cb]): the TLS client knobs an https
   // authority reads (inert on http ones, exactly Node); ca is a PEM
   // string/Buffer ("" = the system anchors).

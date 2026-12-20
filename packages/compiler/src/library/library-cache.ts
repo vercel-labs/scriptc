@@ -3,6 +3,9 @@ import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { deserialize as deserializeV8, serialize as serializeV8 } from "node:v8";
 import { gzip, gunzip } from "node:zlib";
+import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
+import { warningSourceTexts } from "../diagnostics/build-warnings.js";
+import { changedWarningTexts } from "../executable/executable-cache.js";
 import type { IrModule } from "../ir/ir.js";
 import { IR_VERSION } from "../ir/serialize.js";
 import {
@@ -36,7 +39,7 @@ interface CachedLibraryFile {
 }
 
 interface EarlyLibraryCacheStamp {
-  version: 2;
+  version: 3;
   key: string;
   frontend: FrontendInputSnapshot;
   files: {
@@ -61,6 +64,10 @@ interface EarlyLibraryCacheStamp {
     textDecoderLegacy: boolean;
     bigintBytes: boolean;
   };
+  warnings: ScrDiagnostic[];
+  /** The texts of warned files that differ from the file on disk
+   * (changedWarningTexts); a hit reads the others back. */
+  warningSources: Record<string, string>;
   integrity: string;
 }
 
@@ -158,6 +165,9 @@ export interface EarlyLibraryCacheHit {
   irPath?: string;
   sidecarPath?: string;
   native: EarlyLibraryNativeFeatures;
+  /** The build's warnings, and the texts of the files they point into. */
+  warnings: ScrDiagnostic[];
+  warningTexts: Map<string, string>;
 }
 
 export interface EarlyLibraryCachePublish extends EarlyLibraryCacheHit {
@@ -176,6 +186,8 @@ export interface SemanticLibraryCacheHit {
   frontend: FrontendInputSnapshot;
   sidecarJson: string | null;
   native: EarlyLibraryNativeFeatures;
+  warnings: ScrDiagnostic[];
+  warningTexts: Map<string, string>;
   changedSources: string[];
 }
 
@@ -286,10 +298,13 @@ export async function readEarlyLibraryCache(
     const stamp = JSON.parse(await readFile(path, "utf8")) as EarlyLibraryCacheStamp;
     const { integrity, ...unsigned } = stamp;
     if (
-      stamp.version !== 2 ||
+      stamp.version !== 3 ||
       stamp.key !== cacheKey(options) ||
       !validFrontendInputSnapshot(stamp.frontend) ||
       !validNativeFeatures(stamp.native) ||
+      !Array.isArray(stamp.warnings) ||
+      typeof stamp.warningSources !== "object" ||
+      stamp.warningSources === null ||
       stamp.files?.translationUnit?.name !== "program.tu" ||
       !/^[0-9a-f]{64}$/.test(stamp.files.translationUnit.digest) ||
       (stamp.files.ir !== null &&
@@ -361,6 +376,8 @@ export async function readEarlyLibraryCache(
     return {
       llvmPath: paths.llvmPath,
       native: stamp.native,
+      warnings: stamp.warnings,
+      warningTexts: warningSourceTexts(stamp.warnings, stamp.warningSources),
       ...(ir !== null ? { irPath: paths.irPath } : {}),
       ...(sidecarPath !== undefined ? { sidecarPath } : {}),
     };
@@ -401,10 +418,13 @@ export async function readSemanticLibraryCache(
     const stamp = JSON.parse(await readFile(path, "utf8")) as EarlyLibraryCacheStamp;
     const { integrity, ...unsigned } = stamp;
     if (
-      stamp.version !== 2 ||
+      stamp.version !== 3 ||
       stamp.key !== cacheKey(options) ||
       !validFrontendInputSnapshot(stamp.frontend) ||
       !validNativeFeatures(stamp.native) ||
+      !Array.isArray(stamp.warnings) ||
+      typeof stamp.warningSources !== "object" ||
+      stamp.warningSources === null ||
       stamp.files?.translationUnit?.name !== "program.tu" ||
       stamp.files?.semanticIr?.name !== "semantic.ir.json.gz" ||
       stamp.files?.sources?.name !== "sources.json.gz" ||
@@ -415,6 +435,9 @@ export async function readSemanticLibraryCache(
       stampIntegrity(unsigned) !== integrity
     )
       return null;
+    // The performance warning's text names file:line positions, which moving
+    // its locations would not update: built again, as coverage does.
+    if (stamp.warnings.some((warning) => warning.dynamicTier !== undefined)) return null;
     const directory = dirname(path);
     const [translationUnit, irCompressed, sourcesCompressed, sidecar] = await Promise.all([
       readCachedFile(
@@ -461,7 +484,13 @@ export async function readSemanticLibraryCache(
     if (semantic.changed.some((change) => change.appended === true)) return null;
     const mod = deserializeV8(irJson) as IrModule;
     if (mod.irVersion !== IR_VERSION) return null;
-    rebaseSourceLocations(mod, previousSources, semantic.currentSources);
+    // The IR's and the warnings' locations move in one pass, which tokenizes
+    // each source once.
+    const { warnings } = rebaseSourceLocations(
+      { mod, warnings: stamp.warnings },
+      previousSources,
+      semantic.currentSources,
+    );
     const now = new Date();
     await Promise.all(
       [
@@ -480,6 +509,8 @@ export async function readSemanticLibraryCache(
       frontend: semantic.snapshot,
       sidecarJson: sidecar === null ? null : sidecar.toString("utf8"),
       native: stamp.native,
+      warnings,
+      warningTexts: warningSourceTexts(warnings, Object.fromEntries(semantic.currentSources)),
       changedSources: semantic.changed.map((change) => change.path),
     };
   } catch {
@@ -539,12 +570,15 @@ export async function publishEarlyLibraryCache(
       )
     )
       return;
+    const warningSources = await changedWarningTexts(result.warningTexts);
     const unsigned: Omit<EarlyLibraryCacheStamp, "integrity"> = {
-      version: 2,
+      version: 3,
       key: cacheKey(options),
       frontend: result.frontend,
       files: { translationUnit, ir, sidecar, semanticIr, sources },
       native: result.native,
+      warnings: result.warnings,
+      warningSources,
     };
     const stamp: EarlyLibraryCacheStamp = { ...unsigned, integrity: stampIntegrity(unsigned) };
     await writeFile(join(stage, "stamp.json"), `${JSON.stringify(stamp)}\n`, { mode: 0o600 });

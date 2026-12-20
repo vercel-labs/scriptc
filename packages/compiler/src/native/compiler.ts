@@ -56,6 +56,7 @@ import {
 } from "../backend/native-codegen-core.js";
 import { llvmRefusalDiags } from "../backend/target-diagnostics.js";
 import { nativeCodegenDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
+import { warningSourceTexts } from "../diagnostics/build-warnings.js";
 import { loadFfiProfile, type FfiProfile } from "../ffi/ffi-manifest.js";
 import { analyzeWithFrontend } from "../frontend/analysis.js";
 import { analyzeWithVerdictCache } from "../coverage/verdict-cache.js";
@@ -1326,6 +1327,11 @@ export class NativeCompiler {
         backend: "llvm",
         ...(irPath === undefined ? {} : { irPath }),
         ...(sidecarPath === undefined ? {} : { sidecarPath }),
+        warnings: prepared.warnings ?? [],
+        warningTexts: warningSourceTexts(
+          prepared.warnings ?? [],
+          Object.fromEntries(prepared.sources),
+        ),
       };
     } catch (error) {
       // Keep subclass reads at the catch boundary, where the thrown object

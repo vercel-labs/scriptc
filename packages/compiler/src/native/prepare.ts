@@ -949,6 +949,7 @@ export function prepareNativeLibrary(
       toolchain.target.objectFormat === "coff",
     ),
     sources: [...prepared.sourceTexts],
+    ...(prepared.warnings.length > 0 ? { warnings: prepared.warnings } : {}),
   };
   timing("link-features");
   const probes = tracker.snapshot();

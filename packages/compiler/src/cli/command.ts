@@ -396,6 +396,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       sanitize: values.sanitize,
       wasmSimd: values["wasm-simd"],
     });
+    const color = process.stderr.isTTY ?? false;
     if (!result.ok) {
       if (printDiagnostics) {
         // Keep stdout pure JSON for tooling, as executable builds do. The
@@ -411,7 +412,6 @@ async function main(args: string[], host: CliHost): Promise<number> {
         process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
         return 1;
       }
-      const color = process.stderr.isTTY ?? false;
       process.stderr.write(
         renderDiagnostics(result.diagnostics, result.sourceTexts, { color }) + "\n",
       );
@@ -420,6 +420,11 @@ async function main(args: string[], host: CliHost): Promise<number> {
       return 1;
     }
     if (!values["keep-llvm"]) rmSync(result.llvmPath, { force: true });
+    const warnings = buildWarnings(result.warnings, {
+      dynamicTier: values["dynamic-tier-warning"] !== false,
+      copy: values["copy-warning"] !== false,
+      keyOrder: values["key-order-warning"] !== false,
+    });
     if (printDiagnostics) {
       const envelope = buildEnvelope({
         compilerVersion: host.version(),
@@ -428,10 +433,14 @@ async function main(args: string[], host: CliHost): Promise<number> {
         artifact: result.archivePath,
         ...(result.sidecarPath === undefined ? {} : { sidecar: result.sidecarPath }),
         diagnostics: [],
+        warnings,
+        sourceTexts: result.warningTexts,
       });
       process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
       return 0;
     }
+    if (warnings.length > 0)
+      process.stderr.write(renderBuildWarnings(warnings, result.warningTexts, { color }) + "\n");
     process.stdout.write(`${result.archivePath}\n`);
     // The contract sidecar rides the same invocation when the profile
     // declares one — name it so the embedder's tooling knows where to look.

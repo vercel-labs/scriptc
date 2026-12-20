@@ -1,4 +1,5 @@
 #include "scr_worker.h"
+#include "scr_optional.h"
 #include "scr_symbol.h"
 
 #ifdef SCR_WORKERS
@@ -2880,6 +2881,28 @@ static bool scr_worker_option_unsupported(ScrDyn *options, const char *key, size
   return false;
 }
 
+/* Publishes 'worker_threads' with the Worker the constructor returns, once the
+ * thread has started and before the creating code resumes. */
+static void scr_worker_publish_thread(ScrDyn *worker) {
+  static SCR_TL int resolved = 0;
+  static SCR_TL double handle = NAN;
+  if (scr_optional_dc == NULL) return;
+  if (!resolved) {
+    resolved = 1;
+    static const char name[] = "worker_threads";
+    ScrStr *text = scr_str_new(name, sizeof name - 1);
+    ScrDyn *key = scr_dyn_new_str(text);
+    scr_str_release(text);
+    handle = scr_optional_dc->channel(key);
+    scr_dyn_release(key);
+  }
+  if (handle != handle || !scr_optional_dc->chan_has_subscribers(handle)) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "worker", 6, scr_dyn_retain(worker));
+  scr_optional_dc->publish(handle, message);
+  scr_dyn_release(message);
+}
+
 /* The 'worker' process event: Node queues process.emit('worker', this) on
  * the nextTick queue at the end of the constructor, so the delivery runs in
  * the AsyncLocalStorage store active at construction. */
@@ -2993,6 +3016,7 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   view->next = scr_worker_views;
   scr_worker_views = view;
   handle = scr_dyn_new_handle(view, SCR_DYNH_WORKER);
+  scr_worker_publish_thread(handle);
   scr_worker_notify_created(handle);
 done:
   scr_context_env_release(environment);

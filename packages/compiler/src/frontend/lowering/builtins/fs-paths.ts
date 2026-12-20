@@ -536,7 +536,10 @@ export function lowerFsDescriptorDispatch(
   const kind = lowerer.mapTypeOf(lowerer.typeOf(node))?.kind;
   if (kind === "string" || kind === "url") return null;
   const loc = locOf(node);
-  const lowered = lowerer.lowerExpr(node);
+  // Kept for the form that takes the call when this one declines: the arm
+  // this probe builds is discarded, and lowering the argument again for the
+  // fallback would repeat a nested read's whole subtree (lowerKeptOperand).
+  const lowered = lowerer.lowerKeptOperand(node);
   const boxable =
     lowered.type.kind === "dyn" ||
     lowered.kind === "unitLit" ||

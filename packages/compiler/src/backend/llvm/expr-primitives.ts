@@ -53,7 +53,7 @@ import {
   withinUint32,
   type IntegerRange,
 } from "../../ir/integer-ranges.js";
-import { charAtUnitRead, emitArrayValues } from "./expr-containers.js";
+import { charAtUnitRead, emitArrayValues, emitRetargetedTransferCheck } from "./expr-containers.js";
 import {
   constantDivisor,
   emitCheckedRemainder,
@@ -1598,6 +1598,7 @@ export function emitContainerExpr(
             `call void @scr_arr_reserve_spread(ptr ${arr}, ptr ${v.name}, ${host.sizeType} ${plain})`,
           );
           // A literal with spreads is never an int32 allocation.
+          emitRetargetedTransferCheck(host, v.name, v.type, elem);
           host.emitArrayCopyLoop(arr, v.name, runtimeAccess(acc));
           continue;
         }

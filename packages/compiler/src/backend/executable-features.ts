@@ -88,6 +88,7 @@ export function executableLinkFeatures(
     ...(jsObjectModel ? { jsObjectModel: true } : {}),
     mutableBuffers: features.mutableBuffers,
     ...(features.fsFlags ? { fsFlags: true } : {}),
+    ...(features.inspPromise ? { inspPromise: true } : {}),
     ...(features.fsExistsValue ? { fsExistsValue: true } : {}),
     ...(features.moduleCompileCache ? { moduleCompileCache: true } : {}),
     ...(features.sourceMap ? { sourceMap: true } : {}),
@@ -232,7 +233,10 @@ export function executableLinkFeatures(
     x509: features.x509 || features.tls,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
-    ...(features.proxy ? { proxy: true } : {}),
+    // The Proxy runtime's descriptor and set unit (scr_dyn_proxy_ops.c) is canary's indirection:
+    // a program that reaches the Proxy global but compiles natively carries that implementation
+    // in its own scr_json.c build and installs no table, so the unit is not linked for it.
+    ...(features.proxy && !features.nativeProxy ? { proxy: true } : {}),
     ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(features.icu ? { intl: true } : {}),

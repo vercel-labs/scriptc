@@ -509,7 +509,10 @@ export function lowerWebAssemblyValue(lowerer: Lowerer, expr: ts.Expression): Ir
  * the WebAssembly API and whose classes can define `then` registers it, so
  * every spelling of the constructor value — a namespace member read, a local
  * that holds the namespace, an element access — is covered without the
- * lowering having to recognize the site. Programs without one of the two
+ * lowering having to recognize the site. The runtime keeps the reader in the
+ * thread's own slot and frees it when that thread exits, so the registration
+ * runs once per script thread: the main thread's program prologue and, for a
+ * worker, its startup branch (buildMain). Programs without one of the two
  * facts emit nothing. */
 export function wasmSuspendingReaderPrelude(lowerer: Lowerer, loc: SrcLoc): IrStmt[] {
   if (!lowerer.usesWebAssembly || !programMayDefineThenables(lowerer)) return [];

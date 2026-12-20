@@ -20,6 +20,7 @@ import {
   moduleUsesHttp2,
   moduleUsesRegex,
   moduleUsesTlsCa,
+  takeWasmJspiScanChecks,
 } from "./runtime-features.js";
 
 describe("runtime feature snapshots", () => {
@@ -881,6 +882,52 @@ describe("runtime feature snapshots", () => {
     );
     expect(moduleRuntimeFeatures(ordinary).wasmJspi).toBe(false);
   });
+
+  test("a computed-key read costs no more when its local held many literals", () => {
+    // The scan answers once per local whether the literals it is ever
+    // assigned name a JSPI member. It used to retain every literal and test
+    // the whole set at every read of the local, so assignments times reads
+    // made its work quadratic in a program that never names WebAssembly. This
+    // counts the membership tests, not seconds, so it does not depend on the
+    // machine: for a program whose reads and assignments grow together, the
+    // tests added by the third hundred of each may not exceed those added by
+    // the second hundred by more than a quarter. That holds for a linear cost
+    // and fails for a quadratic one, whose third hundred adds 50,100 tests
+    // where the second added 30,100, 1.66 times as many.
+    const pairs = (count: number): number => {
+      const mod = module();
+      const body = mod.functions[0]!.body;
+      const literal = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+      const read = (): IrStmt => ({
+        kind: "exprStmt",
+        loc,
+        expr: {
+          kind: "dynKeyGet",
+          value: { kind: "varRef", localId: "value", type: DYN, loc },
+          key: { kind: "varRef", localId: "%key", type: STRING, loc },
+          type: DYN,
+          loc,
+        },
+      });
+      body.push({ kind: "varDecl", localId: "%key", init: literal("member0"), loc } as IrStmt);
+      for (let i = 0; i < count; i++) {
+        body.push(
+          { kind: "assign", localId: "%key", value: literal(`member${i}`), loc } as IrStmt,
+          read(),
+        );
+      }
+      takeWasmJspiScanChecks();
+      // No WebAssembly anywhere: the scan still walks every read.
+      expect(moduleRuntimeFeatures(mod).wasmJspi).toBe(false);
+      return takeWasmJspiScanChecks();
+    };
+    const short = pairs(100);
+    const middle = pairs(200);
+    const long = pairs(300);
+    expect(short).toBeGreaterThan(0);
+    expect(middle).toBeGreaterThan(short);
+    expect(long - middle).toBeLessThanOrEqual((middle - short) * 1.25);
+  }, 120_000);
 
   test("selects the JavaScript object model build for writes that spell a sparse index", () => {
     // t262 W7: only a write the source spells an index past the dense

@@ -72,3 +72,9 @@ test("a compiled array still answers its elements after an event hook is install
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe("");
 });
+
+test("a type tag is found by the address of the object it tagged", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["tags"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});

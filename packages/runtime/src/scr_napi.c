@@ -2753,8 +2753,9 @@ typedef struct ScrNapiFinalizer {
 typedef struct ScrNapiTypeTagEntry {
   ScrDyn *obj; /* borrowed/observed */
   napi_type_tag tag;
-  struct ScrNapiTypeTagEntry *next;
+  struct ScrNapiTypeTagEntry *next;        /* the thread's list, for teardown */
   struct ScrNapiTypeTagEntry *prev;
+  struct ScrNapiTypeTagEntry *bucket_next; /* the identity index */
 } ScrNapiTypeTagEntry;
 
 typedef struct ScrNapiExternal {
@@ -2778,6 +2779,16 @@ typedef struct ScrNapiPostedFinalizer {
 static SCR_TL ScrNapiRef *scr_napi_refs;
 static SCR_TL ScrNapiFinalizer *scr_napi_finalizers;
 static SCR_TL ScrNapiTypeTagEntry *scr_napi_type_tags;
+/* Tag entries are found by object address: napi_type_tag_object's duplicate
+ * test and napi_check_object_type_tag would otherwise search every tag the
+ * thread holds, which made tagging many objects quadratic. The list above
+ * stays the teardown order. */
+#define SCR_NAPI_TYPE_TAG_BUCKETS 256u
+static SCR_TL ScrNapiTypeTagEntry *scr_napi_type_tag_buckets[SCR_NAPI_TYPE_TAG_BUCKETS];
+
+static size_t scr_napi_type_tag_bucket(const ScrDyn *obj) {
+  return ((uintptr_t)obj >> 4) % SCR_NAPI_TYPE_TAG_BUCKETS;
+}
 static SCR_TL ScrNapiExternal *scr_napi_externals;
 static SCR_TL bool scr_napi_external_installed;
 
@@ -2842,6 +2853,15 @@ static void scr_napi_unlink_type_tag(ScrNapiTypeTagEntry *t) {
   else if (scr_napi_type_tags == t) scr_napi_type_tags = t->next;
   if (t->next) t->next->prev = t->prev;
   t->prev = t->next = NULL;
+  ScrNapiTypeTagEntry **bucket = &scr_napi_type_tag_buckets[scr_napi_type_tag_bucket(t->obj)];
+  while (*bucket != NULL) {
+    if (*bucket == t) {
+      *bucket = t->bucket_next;
+      break;
+    }
+    bucket = &(*bucket)->bucket_next;
+  }
+  t->bucket_next = NULL;
 }
 
 static void scr_napi_unlink_external(ScrNapiExternal *ext) {
@@ -3220,7 +3240,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_post_finalizer(napi_env env,
 }
 
 static ScrNapiTypeTagEntry *scr_napi_find_type_tag(const ScrDyn *obj) {
-  for (ScrNapiTypeTagEntry *t = scr_napi_type_tags; t != NULL; t = t->next) {
+  for (ScrNapiTypeTagEntry *t = scr_napi_type_tag_buckets[scr_napi_type_tag_bucket(obj)]; t != NULL;
+       t = t->bucket_next) {
     if (t->obj == obj) return t;
   }
   return NULL;
@@ -3242,6 +3263,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_type_tag_object(napi_env env, na
   entry->next = scr_napi_type_tags;
   if (scr_napi_type_tags != NULL) scr_napi_type_tags->prev = entry;
   scr_napi_type_tags = entry;
+  ScrNapiTypeTagEntry **bucket = &scr_napi_type_tag_buckets[scr_napi_type_tag_bucket(obj)];
+  entry->bucket_next = *bucket;
+  *bucket = entry;
   return scr_napi_clear_last_error(env);
 }
 

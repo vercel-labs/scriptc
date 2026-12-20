@@ -272,12 +272,70 @@ static void check_element_reads_with_event_hooks(void) {
   scr_dyn_release(capsule);
 }
 
+/* Every tag entry the thread holds, counted through the identity index and
+ * the teardown list: the two must name the same entries. */
+static size_t tagged_entries(size_t *longest_chain) {
+  size_t total = 0, longest = 0;
+  for (size_t b = 0; b < SCR_NAPI_TYPE_TAG_BUCKETS; b++) {
+    size_t chain = 0;
+    for (ScrNapiTypeTagEntry *t = scr_napi_type_tag_buckets[b]; t != NULL; t = t->bucket_next) {
+      if (scr_napi_type_tag_bucket(t->obj) != b) return SIZE_MAX;
+      chain++;
+    }
+    total += chain;
+    if (chain > longest) longest = chain;
+  }
+  *longest_chain = longest;
+  return total;
+}
+
+/* Tagging many objects keeps one entry per object, found by identity, and a
+ * freed object takes its tag out of both the index and the teardown list. */
+static void check_type_tag_index(void) {
+  enum { TAGGED = 64 };
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the tagged objects");
+  if (env == NULL) return;
+  napi_type_tag tag = { UINT64_C(0x00c0ffee12345678), UINT64_C(0x0badc0de87654321) };
+  napi_value objects[TAGGED];
+  size_t tagged = 0;
+  for (size_t i = 0; i < TAGGED; i++) {
+    objects[i] = NULL;
+    if (napi_create_object((napi_env)env, &objects[i]) != napi_ok) break;
+    if (napi_type_tag_object((napi_env)env, objects[i], &tag) != napi_ok) break;
+    tagged++;
+  }
+  check(tagged == TAGGED, "64 objects are tagged");
+  check(napi_type_tag_object((napi_env)env, objects[TAGGED - 1], &tag) == napi_invalid_arg,
+        "a second tag on a tagged object is refused");
+  size_t longest = 0;
+  check(tagged_entries(&longest) == TAGGED, "the identity index holds one entry per tagged object");
+  /* 64 entries over 256 buckets keep the longest chain far below the list's
+   * length. A single chain would defeat the index. */
+  check(longest < 16, "the identity index keeps the entries in separate chains");
+  size_t found = 0;
+  for (size_t i = 0; i < tagged; i++) {
+    ScrNapiTypeTagEntry *entry = scr_napi_find_type_tag((ScrDyn *)objects[i]);
+    if (entry != NULL && entry->obj == (ScrDyn *)objects[i]) found++;
+  }
+  check(found == tagged, "every tagged object is found by its own address");
+  bool matches = false;
+  check(napi_check_object_type_tag((napi_env)env, objects[0], &tag, &matches) == napi_ok && matches,
+        "a tagged object answers the tag check");
+  /* Closing the scope frees the objects: each one's tag goes with it. */
+  close_env(env);
+  size_t after_longest = 0;
+  check(tagged_entries(&after_longest) == 0, "a freed object leaves the identity index");
+  check(scr_napi_type_tags == NULL, "a freed object leaves the teardown list");
+}
+
 int main(int argc, char **argv) {
   /* A single check group, so a test names the behavior it covers. */
   const char *only = argc > 1 ? argv[1] : NULL;
   if (only == NULL || strcmp(only, "reads") == 0) check_prototype_index_reads();
   if (only == NULL || strcmp(only, "disposal") == 0) check_collection_clears_state();
   if (only == NULL || strcmp(only, "events") == 0) check_element_reads_with_event_hooks();
+  if (only == NULL || strcmp(only, "tags") == 0) check_type_tag_index();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

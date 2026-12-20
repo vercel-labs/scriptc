@@ -218,22 +218,26 @@ static ScrStream *bcs_receiver(ScrDyn *self) {
   return scr_stream_view_receiver_stream(self);
 }
 
+/* The prototype a constructor-function method is inherited from, as the
+ * incompatible-receiver TypeError names it: the writable-side members belong
+ * to Writable.prototype, every other member to Readable.prototype. */
+static const char *bcs_method_owner(const char *reading) {
+  static const char *const writable[] = {
+    "write", "end", "cork", "uncork", "setDefaultEncoding", "_write", "_writev", "_final",
+    "_finalFlush", "setMaxListeners", "getMaxListeners",
+  };
+  for (size_t i = 0; i < sizeof writable / sizeof *writable; i++)
+    if (strcmp(reading, writable[i]) == 0) return "Writable";
+  return "Readable";
+}
+
 /* The receiver's stream for a prototype method, +1 for the caller to
- * release; throws Node's TypeError (reading the state of a non-stream) and
+ * release; throws Node's TypeError for a receiver that is no stream and
  * answers NULL. */
 static ScrStream *bcs_need(ScrDyn *self, const char *reading) {
   ScrStream *s = bcs_receiver(self);
   if (s) return s;
-  char message[128];
-  if (bcs_nullish(self)) {
-    snprintf(message, sizeof message, "Cannot read properties of %s (reading '%s')",
-             self->kind == SCR_DYN_NULL ? "null" : "undefined", reading);
-    scr_throw_error_msg(SCR_ERR_TYPE, message, strlen(message));
-  } else {
-    snprintf(message, sizeof message,
-             "stream method '%s' on an object without stream state is not supported yet", reading);
-    bcs_unsupported(message);
-  }
+  scr_stream_incompatible_receiver(self, reading, bcs_method_owner(reading));
   return NULL;
 }
 
@@ -1608,17 +1612,24 @@ static ScrDyn *bcs_state_get(ScrClosure *closure, ScrDyn *const *args, size_t ar
   size_t index = (size_t)scr_box_get_f64(closure->caps[1]);
   const char *name = readable ? bcs_rs_names[index] : bcs_ws_names[index];
   ScrDyn *self = scr_dyn_this_get();
+  /* The stream bcs_of answers is BORROWED from the receiver's capsule, which
+   * the receiver holds alive: it is used below and the receiver is released
+   * only after the last read of it. */
   ScrStream *s = bcs_of(self);
+  ScrDyn *answer;
+  if (!s) answer = bcs_undefined();
+  else if (!strcmp(name, "flowing")) answer = bcs_flowing(s);
+  else if (!strcmp(name, "errored")) answer = bcs_errored(s);
+  else {
+    char key[48];
+    snprintf(key, sizeof key, "%s:%s", readable ? "rs" : "ws", name);
+    double value = scr_stream_prop(s, key);
+    bool number = !strcmp(name, "highWaterMark") || !strcmp(name, "length") || !strcmp(name, "corked") ||
+                  !strcmp(name, "bufferedRequestCount");
+    answer = number ? scr_dyn_new_num(value) : scr_dyn_new_bool(value != 0);
+  }
   scr_dyn_release(self);
-  if (!s) return bcs_undefined();
-  if (!strcmp(name, "flowing")) return bcs_flowing(s);
-  if (!strcmp(name, "errored")) return bcs_errored(s);
-  char key[48];
-  snprintf(key, sizeof key, "%s:%s", readable ? "rs" : "ws", name);
-  double value = scr_stream_prop(s, key);
-  bool number = !strcmp(name, "highWaterMark") || !strcmp(name, "length") || !strcmp(name, "corked") ||
-                !strcmp(name, "bufferedRequestCount");
-  return number ? scr_dyn_new_num(value) : scr_dyn_new_bool(value != 0);
+  return answer;
 }
 
 static void bcs_teardown(void) {

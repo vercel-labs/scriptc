@@ -5296,6 +5296,40 @@ void scr_process_remove_all_listener_events(void) {
   scr_process_dyn_remove_everything();
 }
 
+/* assert.rejects as a value judges its rejection with scr_assert.c, which
+ * links only into programs with an assert call. The only way in is
+ * scr_assert_rejects_value, and its one caller (assert.rejectsValue) is
+ * such a call, so every other program that links this unit leaves these
+ * names unresolved. Section GC drops the code that names them, except where
+ * a global keeps it: AddressSanitizer's global registration keeps the
+ * reaction tables below, and links without --gc-sections keep all of it.
+ * The references are weak, as for the optional constructor units in
+ * scr_dyn_invoke.c, so those links resolve them to nothing they ever call.
+ * Mach-O refuses an undefined weak reference in an executable, so there the
+ * names get weak definitions that scr_assert.c's strong ones replace. */
+#if defined(__APPLE__)
+__attribute__((weak)) void scr_assert_expects_error_dyn(ScrDyn *actual, bool has_expected,
+                                                        ScrDyn *expected, bool message_present,
+                                                        ScrDyn *message_value,
+                                                        bool one_message_arg, bool rejection) {
+  (void)actual, (void)has_expected, (void)expected, (void)message_present, (void)message_value,
+      (void)one_message_arg, (void)rejection;
+  scr_trap("scriptc: internal error: assert.rejects without the assert unit\n");
+}
+__attribute__((weak)) void scr_assert_message_clear(void) {}
+__attribute__((weak)) ScrDyn *scr_assert_dyn_get(const ScrDyn *value, const char *key) {
+  (void)value, (void)key;
+  scr_trap("scriptc: internal error: assert.rejects without the assert unit\n");
+}
+#else
+extern void scr_assert_expects_error_dyn(ScrDyn *actual, bool has_expected, ScrDyn *expected,
+                                         bool message_present, ScrDyn *message_value,
+                                         bool one_message_arg, bool rejection)
+    __attribute__((weak));
+extern void scr_assert_message_clear(void) __attribute__((weak));
+extern ScrDyn *scr_assert_dyn_get(const ScrDyn *value, const char *key) __attribute__((weak));
+#endif
+
 /* One assert.rejects call in flight: its own promise, the expectation
  * arguments, and the promise it waits on. */
 typedef struct {

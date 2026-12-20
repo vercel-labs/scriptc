@@ -2793,6 +2793,7 @@ typedef struct ScrNapiFinalizer {
   napi_finalize finalize_cb;
   void *finalize_hint;
   ScrNapiRef *ref; /* optional weak ref created alongside wrap/add_finalizer */
+  ScrBytes *bytes; /* the storage an ArrayBuffer record follows, or NULL */
   bool is_wrap;
   struct ScrNapiFinalizer *next;
   struct ScrNapiFinalizer *prev;
@@ -2879,22 +2880,54 @@ static size_t scr_napi_wrap_bucket(const ScrDyn *obj) {
   return ((uintptr_t)obj >> 4) % SCR_NAPI_WRAP_BUCKETS;
 }
 
+/* The records of a buffer follow its storage, not the box a value happened to
+ * stand for: a view keeps the storage alive after that box is gone. They are
+ * bucketed by the storage address here, and the wrap buckets above hold them
+ * too, keyed by the same address, so unwrap finds them through any box. */
+static SCR_TL ScrNapiFinalizer *scr_napi_bytes_wrap_buckets[SCR_NAPI_WRAP_BUCKETS];
+
+static size_t scr_napi_bytes_wrap_bucket(const ScrBytes *storage) {
+  return ((uintptr_t)storage >> 4) % SCR_NAPI_WRAP_BUCKETS;
+}
+
+/* The storage's disposal runs the records that follow it (PR 6). */
+static void scr_napi_on_bytes_dispose(ScrBytes *b);
+
+/** The native storage an ArrayBuffer value stands for, or NULL. */
+static ScrBytes *scr_napi_buffer_owner(const ScrDyn *obj) {
+  if (!scr_buffer_storage_is(obj)) return NULL;
+  return (ScrBytes *)obj->v.handle.ptr;
+}
+
+static void scr_napi_unlink_wrap_bucket(ScrNapiFinalizer *f) {
+  if (f->wrap_next == NULL && !f->is_wrap) return;
+  ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(f->obj)];
+  while (*bucket != NULL) {
+    if (*bucket == f) {
+      *bucket = f->wrap_next;
+      break;
+    }
+    bucket = &(*bucket)->wrap_next;
+  }
+  f->wrap_next = NULL;
+}
+
 static void scr_napi_unlink_finalizer(ScrNapiFinalizer *f) {
   if (f->prev) f->prev->next = f->next;
   else if (scr_napi_finalizers == f) scr_napi_finalizers = f->next;
   if (f->next) f->next->prev = f->prev;
   f->prev = f->next = NULL;
-  if (f->wrap_next != NULL || f->is_wrap) {
-    ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(f->obj)];
-    while (*bucket != NULL) {
-      if (*bucket == f) {
-        *bucket = f->wrap_next;
-        break;
-      }
-      bucket = &(*bucket)->wrap_next;
-    }
-    f->wrap_next = NULL;
-  }
+  scr_napi_unlink_wrap_bucket(f);
+}
+
+/** Takes a buffer record out of the storage bucket and the wrap bucket. */
+static void scr_napi_unlink_bytes_record(ScrNapiFinalizer *f) {
+  ScrNapiFinalizer **head = &scr_napi_bytes_wrap_buckets[scr_napi_bytes_wrap_bucket(f->bytes)];
+  if (f->prev) f->prev->next = f->next;
+  else if (*head == f) *head = f->next;
+  if (f->next) f->next->prev = f->prev;
+  f->prev = f->next = NULL;
+  scr_napi_unlink_wrap_bucket(f);
 }
 
 static void scr_napi_unlink_type_tag(ScrNapiTypeTagEntry *t) {
@@ -3144,12 +3177,19 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_reference_value(napi_env env
   return scr_napi_return_value(env, scr_dyn_retain(r->value), result);
 }
 
-static ScrNapiFinalizer *scr_napi_find_wrap(const ScrDyn *obj) {
-  for (ScrNapiFinalizer *f = scr_napi_wrap_buckets[scr_napi_wrap_bucket(obj)]; f != NULL;
+static ScrNapiFinalizer *scr_napi_find_wrap_key(const ScrDyn *key) {
+  for (ScrNapiFinalizer *f = scr_napi_wrap_buckets[scr_napi_wrap_bucket(key)]; f != NULL;
        f = f->wrap_next) {
-    if (f->is_wrap && f->obj == obj) return f;
+    if (f->is_wrap && f->obj == key) return f;
   }
   return NULL;
+}
+
+/** A value's wrap: keyed by the value, or by the storage when the value is an
+ * ArrayBuffer, because a new box for the same storage must find it. */
+static ScrNapiFinalizer *scr_napi_find_wrap(const ScrDyn *obj) {
+  ScrBytes *owner = scr_napi_buffer_owner(obj);
+  return scr_napi_find_wrap_key(owner != NULL ? (const ScrDyn *)owner : obj);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_wrap(napi_env env, napi_value js_object,
@@ -3163,11 +3203,14 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_wrap(napi_env env, napi_value js
   if (result != NULL && finalize_cb == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrDyn *obj = (ScrDyn *)js_object;
   if (!scr_napi_object_like(obj)) return scr_napi_set_last_error(env, napi_object_expected);
-  if (scr_napi_find_wrap(obj) != NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrBytes *owner = scr_napi_buffer_owner(obj);
+  const ScrDyn *key = owner != NULL ? (const ScrDyn *)owner : obj;
+  if (scr_napi_find_wrap_key(key) != NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrNapiFinalizer *f = (ScrNapiFinalizer *)calloc(1, sizeof *f);
   if (f == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
   f->env = env;
-  f->obj = obj;
+  f->obj = (ScrDyn *)key;
+  f->bytes = owner;
   f->data = native_object;
   f->finalize_cb = finalize_cb;
   f->finalize_hint = finalize_hint;
@@ -3181,13 +3224,23 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_wrap(napi_env env, napi_value js
     }
     f->ref = (ScrNapiRef *)ref;
     *result = ref;
-  } else {
+  } else if (owner == NULL) {
     scr_napi_watch_object(obj);
   }
-  f->next = scr_napi_finalizers;
-  if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
-  scr_napi_finalizers = f;
-  ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(obj)];
+  if (owner != NULL) {
+    /* The storage outlives the box: the callback runs when the last view and
+     * the box are gone, which is the storage's disposal. */
+    scr_napi_bytes_dispose_hook = scr_napi_on_bytes_dispose;
+    ScrNapiFinalizer **list = &scr_napi_bytes_wrap_buckets[scr_napi_bytes_wrap_bucket(owner)];
+    f->next = *list;
+    if (*list != NULL) (*list)->prev = f;
+    *list = f;
+  } else {
+    f->next = scr_napi_finalizers;
+    if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
+    scr_napi_finalizers = f;
+  }
+  ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(key)];
   f->wrap_next = *bucket;
   *bucket = f;
   return scr_napi_clear_last_error(env);
@@ -3223,7 +3276,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_remove_wrap(napi_env env, napi_v
   }
   if (result != NULL) *result = f->data;
   if (f->ref != NULL) f->ref->owned_by_wrap = false;
-  scr_napi_unlink_finalizer(f);
+  if (f->bytes != NULL) scr_napi_unlink_bytes_record(f);
+  else scr_napi_unlink_finalizer(f);
   free(f);
   return scr_napi_clear_last_error(env);
 }
@@ -3238,10 +3292,12 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_add_finalizer(napi_env env, napi
     return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrDyn *obj = (ScrDyn *)js_object;
   if (!scr_napi_object_like(obj)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrBytes *owner = scr_napi_buffer_owner(obj);
   ScrNapiFinalizer *f = (ScrNapiFinalizer *)calloc(1, sizeof *f);
   if (f == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
   f->env = env;
-  f->obj = obj;
+  f->obj = owner != NULL ? (ScrDyn *)owner : obj;
+  f->bytes = owner;
   f->data = finalize_data;
   f->finalize_cb = finalize_cb;
   f->finalize_hint = finalize_hint;
@@ -3255,12 +3311,20 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_add_finalizer(napi_env env, napi
     }
     f->ref = (ScrNapiRef *)ref;
     *result = ref;
-  } else {
+  } else if (owner == NULL) {
     scr_napi_watch_object(obj);
   }
-  f->next = scr_napi_finalizers;
-  if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
-  scr_napi_finalizers = f;
+  if (owner != NULL) {
+    scr_napi_bytes_dispose_hook = scr_napi_on_bytes_dispose;
+    ScrNapiFinalizer **list = &scr_napi_bytes_wrap_buckets[scr_napi_bytes_wrap_bucket(owner)];
+    f->next = *list;
+    if (*list != NULL) (*list)->prev = f;
+    *list = f;
+  } else {
+    f->next = scr_napi_finalizers;
+    if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
+    scr_napi_finalizers = f;
+  }
   return scr_napi_clear_last_error(env);
 }
 
@@ -3489,6 +3553,29 @@ static bool scr_napi_view_detached(const ScrBytes *view) {
 
 static void scr_napi_on_bytes_dispose(ScrBytes *b) {
   scr_napi_clear_detached_ab(b);
+  /* A wrap or add_finalizer on an ArrayBuffer followed the storage, so its
+   * callback runs now: the last box and the last view are gone. */
+  ScrNapiFinalizer *wraps = NULL;
+  ScrNapiFinalizer **head = &scr_napi_bytes_wrap_buckets[scr_napi_bytes_wrap_bucket(b)];
+  for (ScrNapiFinalizer *f = *head; f != NULL;) {
+    ScrNapiFinalizer *next = f->next;
+    if (f->bytes == b) {
+      scr_napi_unlink_bytes_record(f);
+      if (f->ref != NULL) {
+        f->ref->owned_by_wrap = false;
+        f->ref = NULL;
+      }
+      f->next = wraps;
+      wraps = f;
+    }
+    f = next;
+  }
+  while (wraps != NULL) {
+    ScrNapiFinalizer *f = wraps;
+    wraps = f->next;
+    scr_napi_run_finalize(f->env, f->finalize_cb, f->data, f->finalize_hint);
+    free(f);
+  }
   ScrNapiBytesFinalizer *due = NULL;
   for (ScrNapiBytesFinalizer *f = scr_napi_bytes_buckets[scr_napi_bytes_bucket(b)]; f != NULL;) {
     ScrNapiBytesFinalizer *next = f->next;
@@ -6129,6 +6216,15 @@ static void scr_napi_teardown(void) {
     if (f->ref != NULL) f->ref->owned_by_wrap = false;
     scr_napi_run_finalize(f->env, f->finalize_cb, f->data, f->finalize_hint);
     free(f);
+  }
+  for (size_t bucket = 0; bucket < SCR_NAPI_WRAP_BUCKETS; bucket++) {
+    while (scr_napi_bytes_wrap_buckets[bucket] != NULL) {
+      ScrNapiFinalizer *f = scr_napi_bytes_wrap_buckets[bucket];
+      scr_napi_unlink_bytes_record(f);
+      if (f->ref != NULL) f->ref->owned_by_wrap = false;
+      scr_napi_run_finalize(f->env, f->finalize_cb, f->data, f->finalize_hint);
+      free(f);
+    }
   }
   while (scr_napi_externals != NULL) {
     ScrNapiExternal *ext = scr_napi_externals;

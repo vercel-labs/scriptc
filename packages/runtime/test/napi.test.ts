@@ -96,3 +96,9 @@ test("a weak reference to a primitive answers nothing at version 10", async () =
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe("");
 });
+
+test("a wrap on an array buffer follows the storage, not the box", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["bufferwrap"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});

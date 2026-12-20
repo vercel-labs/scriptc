@@ -308,6 +308,70 @@ static void check_weak_reference_cleared_before_teardown(void) {
   nested_parent_ref = NULL;
 }
 
+/* A wrap on an ArrayBuffer follows the storage, not the box the value came
+ * from: a view keeps the storage alive after the box is gone, so the callback
+ * runs when the last of them is released, not when the box dies. */
+static int buffer_wrap_calls;
+static void *buffer_wrap_data;
+
+static void buffer_wrap_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  buffer_wrap_calls++;
+  buffer_wrap_data = data;
+}
+
+static void check_buffer_wrap_follows_storage(void) {
+  static int native_object;
+  buffer_wrap_calls = 0;
+  buffer_wrap_data = NULL;
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the buffer wrap");
+  if (env == NULL) return;
+  napi_escapable_handle_scope escaped_scope = NULL;
+  check(napi_open_escapable_handle_scope((napi_env)env, &escaped_scope) == napi_ok,
+        "an escapable scope opens for the buffer wrap");
+  napi_value ab = NULL;
+  check(napi_create_arraybuffer((napi_env)env, 16, NULL, &ab) == napi_ok,
+        "the array buffer is created");
+  check(napi_wrap((napi_env)env, ab, &native_object, buffer_wrap_finalize, NULL, NULL) == napi_ok,
+        "the array buffer is wrapped");
+  void *unwrapped = NULL;
+  check(napi_unwrap((napi_env)env, ab, &unwrapped) == napi_ok && unwrapped == &native_object,
+        "the wrap answers its native object");
+  napi_value view = NULL;
+  check(node_api_create_buffer_from_arraybuffer((napi_env)env, ab, 0, 4, &view) == napi_ok,
+        "a view over the storage is created");
+  napi_value kept = NULL;
+  check(napi_escape_handle((napi_env)env, escaped_scope, view, &kept) == napi_ok,
+        "the view is kept in the parent scope");
+  check(napi_close_escapable_handle_scope((napi_env)env, escaped_scope) == napi_ok,
+        "the box's scope closes");
+  check(buffer_wrap_calls == 0, "the wrap does not run while a view holds the storage");
+  close_env(env);
+  check(buffer_wrap_calls == 1 && buffer_wrap_data == &native_object,
+        "the storage's disposal runs the wrap callback once");
+
+  ScrNapiEnv *second = open_env();
+  check(second != NULL, "an env opens for the removed wrap");
+  if (second == NULL) return;
+  buffer_wrap_calls = 0;
+  napi_value other = NULL;
+  napi_create_arraybuffer((napi_env)second, 8, NULL, &other);
+  check(napi_wrap((napi_env)second, other, &native_object, buffer_wrap_finalize, NULL, NULL) ==
+            napi_ok,
+        "a second array buffer is wrapped");
+  void *removed = NULL;
+  check(napi_remove_wrap((napi_env)second, other, &removed) == napi_ok &&
+            removed == &native_object,
+        "remove_wrap answers the native object");
+  void *after = (void *)(uintptr_t)1;
+  check(napi_unwrap((napi_env)second, other, &after) == napi_invalid_arg,
+        "a removed wrap is not found");
+  close_env(second);
+  check(buffer_wrap_calls == 0, "a removed wrap never runs its callback");
+}
+
 /* Fills the open scope to its capacity, so the next handle a call hands out
  * needs a growth. */
 static void fill_scope(napi_env e) {
@@ -433,6 +497,7 @@ int main(int argc, char **argv) {
     check_weak_reference_cleared_before_teardown();
   if (only == NULL || strcmp(only, "growth") == 0) check_scope_growth_failures();
   if (only == NULL || strcmp(only, "weak") == 0) check_weak_primitive_reference();
+  if (only == NULL || strcmp(only, "bufferwrap") == 0) check_buffer_wrap_follows_storage();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

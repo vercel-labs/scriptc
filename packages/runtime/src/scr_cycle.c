@@ -304,6 +304,11 @@ static SCR_TL size_t scr_destroy_count, scr_destroy_capacity;
 
 /* Queues a disposal past the depth budget; the outermost disposal runs it. */
 static void scr_rc_destroy_defer(void *obj, void (*destroy)(void *)) {
+  /* The object is dying now, even though its teardown waits in this queue:
+   * a weak reference to it answers nothing before any other finalizer in this
+   * teardown can run, so none of them can revive it and have it destroyed a
+   * second time when the queue drains. */
+  if (scr_napi_weak_clear_hook) scr_napi_weak_clear_hook(obj);
   if (scr_destroy_count == scr_destroy_capacity) {
     size_t capacity = scr_destroy_capacity ? scr_destroy_capacity * 2 : 64;
     if (capacity < scr_destroy_capacity || capacity > SIZE_MAX / sizeof(ScrDestroyEntry))

@@ -308,6 +308,123 @@ static void check_weak_reference_cleared_before_teardown(void) {
   nested_parent_ref = NULL;
 }
 
+/* A chain of wrapped values deeper than the destruction-depth limit. The
+ * finalizer of one link releases the next and then reads the weak reference
+ * to the value it just released. A value whose teardown is queued at the
+ * limit is dying already, so the read answers nothing and no finalizer can
+ * revive it for the queue to destroy a second time. */
+enum { CHAIN_LINKS = 70 };
+
+typedef struct ChainLink {
+  int index;
+  ScrDyn *next;      /* +1, released by this link's finalizer */
+  napi_ref next_ref; /* weak, NULL for the last link */
+} ChainLink;
+
+static ChainLink chain_links[CHAIN_LINKS];
+static int chain_ran;
+static int chain_revived;
+
+static void chain_finalize(napi_env env, void *data, void *hint) {
+  (void)hint;
+  ChainLink *link = data;
+  chain_ran++;
+  if (link->next == NULL) return;
+  scr_dyn_release(link->next);
+  link->next = NULL;
+  if (link->next_ref == NULL) return;
+  napi_value got = NULL;
+  if (napi_get_reference_value(env, link->next_ref, &got) == napi_ok && got != NULL)
+    chain_revived++;
+}
+
+static void check_queued_value_clears_weak_reference(void) {
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the destruction chain");
+  if (env == NULL) return;
+  chain_ran = 0;
+  chain_revived = 0;
+  static int payloads[CHAIN_LINKS];
+  napi_value boxes[CHAIN_LINKS];
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope((napi_env)env, &scope) == napi_ok, "a scope opens for the chain");
+  bool built = true;
+  for (int i = 0; i < CHAIN_LINKS; i++) {
+    boxes[i] = NULL;
+    if (napi_create_external((napi_env)env, &payloads[i], NULL, NULL, &boxes[i]) != napi_ok) {
+      built = false;
+      break;
+    }
+  }
+  check(built, "the chain's values are created");
+  for (int i = 0; built && i < CHAIN_LINKS; i++) {
+    chain_links[i].index = i;
+    chain_links[i].next = NULL;
+    chain_links[i].next_ref = NULL;
+    if (i + 1 < CHAIN_LINKS) {
+      chain_links[i].next = scr_dyn_retain((ScrDyn *)boxes[i + 1]);
+      napi_ref ref = NULL;
+      if (napi_create_reference((napi_env)env, boxes[i + 1], 0, &ref) == napi_ok)
+        chain_links[i].next_ref = ref;
+    }
+    if (napi_wrap((napi_env)env, boxes[i], &chain_links[i], chain_finalize, NULL, NULL) != napi_ok) {
+      built = false;
+      break;
+    }
+  }
+  check(built, "every link is wrapped");
+  /* The handles go; the chain's own references keep every value alive. */
+  check(napi_close_handle_scope((napi_env)env, scope) == napi_ok, "the chain's scope closes");
+  if (built) {
+    ScrDyn *head = scr_dyn_retain((ScrDyn *)boxes[0]);
+    scr_dyn_release(head);
+  }
+  check(chain_ran == CHAIN_LINKS, "every link's finalizer runs");
+  check(chain_revived == 0, "no finalizer revives a value the queue holds");
+  for (int i = 0; i < CHAIN_LINKS; i++)
+    if (chain_links[i].next_ref != NULL) napi_delete_reference((napi_env)env, chain_links[i].next_ref);
+  close_env(env);
+}
+
+/* A named or keyed read of a compiled array answers its elements from the
+ * array it holds. Only a hole, an index past the end and a named member build
+ * the capsule's view. */
+static void check_property_reads_stay_live(void) {
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the property reads");
+  if (env == NULL) return;
+  ScrDyn *capsule = live_array(8);
+  materialize_calls = 0;
+  size_t read = 0;
+  for (uint32_t i = 0; i < 8; i++) {
+    char key_text[8];
+    int length = snprintf(key_text, sizeof key_text, "%u", i);
+    napi_value key = NULL;
+    napi_value element = NULL;
+    double value = -1;
+    if (napi_create_string_utf8((napi_env)env, key_text, (size_t)length, &key) != napi_ok) break;
+    if (napi_get_property((napi_env)env, (napi_value)capsule, key, &element) != napi_ok) break;
+    if (napi_get_value_double((napi_env)env, element, &value) != napi_ok) break;
+    if (value != (double)i) break;
+    read++;
+  }
+  check(read == 8, "a keyed read answers every element of a compiled array");
+  napi_value length_value = NULL;
+  check(napi_get_named_property((napi_env)env, (napi_value)capsule, "length", &length_value) ==
+            napi_ok,
+        "a named read of the length answers");
+  int32_t length = 0;
+  check(napi_get_value_int32((napi_env)env, length_value, &length) == napi_ok && length == 8,
+        "the named read answers the live length");
+  check(materialize_calls == 0, "a keyed or named element read rebuilds no array");
+  napi_value past = NULL;
+  check(napi_get_element((napi_env)env, (napi_value)capsule, 20, &past) == napi_ok,
+        "an index past the array answers");
+  check(materialize_calls == 1, "an index past the array reads its view");
+  close_env(env);
+  scr_dyn_release(capsule);
+}
+
 /* A wrap on an ArrayBuffer follows the storage, not the box the value came
  * from: a view keeps the storage alive after the box is gone, so the callback
  * runs when the last of them is released, not when the box dies. */
@@ -498,6 +615,8 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "growth") == 0) check_scope_growth_failures();
   if (only == NULL || strcmp(only, "weak") == 0) check_weak_primitive_reference();
   if (only == NULL || strcmp(only, "bufferwrap") == 0) check_buffer_wrap_follows_storage();
+  if (only == NULL || strcmp(only, "properties") == 0) check_property_reads_stay_live();
+  if (only == NULL || strcmp(only, "chain") == 0) check_queued_value_clears_weak_reference();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

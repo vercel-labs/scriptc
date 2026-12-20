@@ -102,3 +102,15 @@ test("a wrap on an array buffer follows the storage, not the box", async () => {
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe("");
 });
+
+test("a value queued at the destruction limit answers no weak reference", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["chain"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});
+
+test("a compiled array answers keyed and named reads without rebuilding", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["properties"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});

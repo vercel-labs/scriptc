@@ -1500,6 +1500,16 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
       size_t length = scr_dyn_typed_ref_length(target);
       if (length != SIZE_MAX) return scr_dyn_new_num((double)length);
     }
+    /* An element the capsule holds densely answers from the array it holds.
+     * A hole, an index past the end and every named member take the view,
+     * where the prototype the program gave the array applies. */
+    if (scr_dyn_typed_ref_array_ops(target) != NULL) {
+      size_t index = 0;
+      if (scr_dyn_arr_index_key(name->data, name->len, &index)) {
+        ScrDyn *element = scr_dyn_typed_ref_element(target, index);
+        if (element != NULL) return element;
+      }
+    }
     return scr_dyn_option_read(target, name->data, name->len);
   }
   return scr_dyn_obj_read(target, name->data, name->len);

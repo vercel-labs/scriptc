@@ -13910,6 +13910,8 @@ static ScrDyn *scr_function_constructor_call(ScrClosure *closure, ScrDyn *const 
 
 /* Ordinary native function constructors retain their live prototype table.
  * A constructor may replace the fresh receiver with another object. */
+SCR_TL ScrDyn *scr_dyn_active_new_target = NULL;
+
 ScrDyn *scr_dyn_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what) {
   if (scr_ni_dyn_handle(callee))
     return scr_ni_dyn_ops->construct((ScrDyn *)callee, args->v.arr.items, args->v.arr.len);
@@ -13944,9 +13946,12 @@ ScrDyn *scr_dyn_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr
   scr_dyn_release(prototype);
   if (!receiver) return NULL;
   scr_dyn_name_prototype_chain(receiver);
+  ScrDyn *prev_new_target = scr_dyn_active_new_target;
+  scr_dyn_active_new_target = (ScrDyn *)callee;
   scr_dyn_this_push_dyn(receiver);
   ScrDyn *result = scr_dyn_call(callee, args->v.arr.items, args->v.arr.len, what->data);
   scr_dyn_this_pop();
+  scr_dyn_active_new_target = prev_new_target;
   if (!result) {
     scr_dyn_release(receiver);
     return NULL;
@@ -14001,7 +14006,7 @@ static ScrStr *scr_dyn_symbol_storage_key(const ScrDyn *key) {
   return name;
 }
 
-static ScrDyn *scr_dyn_symbol_receiver(const ScrDyn *value) {
+ScrDyn *scr_dyn_symbol_table_of(const ScrDyn *value) {
   if (value->kind == SCR_DYN_TYPED_REF) return scr_dyn_typed_ref_materialize(value);
   if (value->kind == SCR_DYN_FUNC) return scr_dyn_fn_properties(value);
   if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR || value->kind == SCR_DYN_HANDLE)
@@ -14010,6 +14015,12 @@ static ScrDyn *scr_dyn_symbol_receiver(const ScrDyn *value) {
    * writes create first (scr_bytes_symbol_write). */
   if (value->kind == SCR_DYN_BYTES)
     return value->v.bytes->properties ? scr_dyn_retain(value->v.bytes->properties) : NULL;
+  return NULL;
+}
+
+static ScrDyn *scr_dyn_symbol_receiver(const ScrDyn *value) {
+  ScrDyn *holder = scr_dyn_symbol_table_of(value);
+  if (holder != NULL) return holder;
   if (value->kind == SCR_DYN_PROXY) {
     static const char message[] = "Symbol properties on this native value have no lowering";
     scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
@@ -27758,7 +27769,21 @@ ScrDyn *scr_dyn_for_in_keys(const ScrDyn *v) {
     ScrDyn *keys = scr_dyn_new_arr();
     ScrDyn *seen = scr_dyn_new_obj_null_proto();
     for (const ScrDyn *current = v; current; current = scr_dyn_proto_next(current)) {
-      ScrDyn *own;
+      /* A builtin prototype owns no enumerable name this runtime may
+       * reflect (reading Object.prototype's entry storage is fenced), so
+       * for-in ends there, exactly as it does over the builtin chain of a
+       * plain object. */
+      if (scr_dyn_is_object_prototype(current) || scr_dyn_is_array_prototype(current) ||
+          scr_dyn_is_error_prototype(current))
+        break;
+      ScrDyn *own = NULL;
+      /* Every name the level owns, whatever its enumerability, for the
+       * seen set: for-in marks a name seen at the level that owns it, so a
+       * non-enumerable own name hides an enumerable one farther up the
+       * chain. Only a container level needs the second list, because its
+       * key walk already filters out the non-enumerable names. */
+      ScrDyn *own_all = NULL;
+      bool enumerable_only = false;
       bool island = current != v && scr_ni_dyn_handle(current);
       if (island) {
         /* An island object on the chain lists the rest of the walk in
@@ -27779,16 +27804,54 @@ ScrDyn *scr_dyn_for_in_keys(const ScrDyn *v) {
         scr_dyn_release(own);
         break;
       }
-      own = scr_dyn_obj_own_keys(current);
+      /* The prototype a program gave a plain object through Object.create can
+       * be any real container: an array's element storage is not an object's
+       * entry table, so each level's own enumerable keys come from its own
+       * kind's walk. A container's own enumerable keys are already filtered,
+       * so the names it owns but does not list are collected separately for
+       * the seen set; an object level filters per entry. */
+      switch (current->kind) {
+      case SCR_DYN_OBJ:
+        own = scr_dyn_obj_own_keys(current);
+        enumerable_only = false;
+        break;
+      case SCR_DYN_ARR:
+      case SCR_DYN_BYTES:
+      case SCR_DYN_FUNC:
+      case SCR_DYN_STR:
+        own = scr_dyn_obj_keys(current);
+        own_all = scr_dyn_get_own_property_names(current);
+        enumerable_only = true;
+        break;
+      default:
+        /* An exotic base (a handle or a typed view) has no own-key walk
+         * here; for-in stops at it. */
+        break;
+      }
+      if (own == NULL) break;
       for (size_t i = 0; i < own->v.arr.len; i++) {
         ScrDyn *key = own->v.arr.items[i];
+        if (key->kind != SCR_DYN_STR) continue;
         ScrStr *name = key->v.str;
         if (scr_dyn_has_own(seen, name)) continue;
         scr_dyn_obj_set(seen, name->data, name->len, scr_dyn_retain(scr_dyn_undefined()));
-        if (scr_dyn_obj_enumerable(current, name->data, name->len))
+        if (enumerable_only || scr_dyn_obj_enumerable(current, name->data, name->len))
           scr_dyn_arr_push(keys, scr_dyn_retain(key));
       }
       scr_dyn_release(own);
+      if (own_all != NULL) {
+        /* The names this level owns and does not list are still seen: a
+         * non-enumerable own property of an array, byte view, function or
+         * string shadows the enumerable property of the same name on a
+         * prototype farther up, as it does in Node. */
+        for (size_t i = 0; i < own_all->v.arr.len; i++) {
+          ScrDyn *key = own_all->v.arr.items[i];
+          if (key->kind != SCR_DYN_STR || scr_dyn_has_own(seen, key->v.str)) continue;
+          scr_dyn_obj_set(seen, key->v.str->data, key->v.str->len,
+                          scr_dyn_retain(scr_dyn_undefined()));
+        }
+        scr_dyn_release(own_all);
+      }
     }
     scr_dyn_release(seen);
     return keys;

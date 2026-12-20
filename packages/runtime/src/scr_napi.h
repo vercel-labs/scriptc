@@ -35,6 +35,13 @@ extern "C" {
  * initializer have run by the time that error reaches the caller. */
 void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double argc);
 
+#ifdef SCR_RC_AUDIT
+/* Runtime-test hook: fail the next handle-scope table growth reallocation on
+ * the calling thread, so tests can verify scope-push allocation failure paths
+ * deterministically under ASan and the reference-count audit. */
+void scr_test_fail_next_napi_scope_grow(void);
+#endif
+
 #if defined(__cplusplus)
 }
 #endif

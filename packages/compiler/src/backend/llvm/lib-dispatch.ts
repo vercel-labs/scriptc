@@ -1657,10 +1657,17 @@ function emitTypedRegexReplace(host: LlvmEmitterContext, e: LibCallExpr): LlValu
 export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   if (USES_TIMERS_LIB_FNS.has(e.fn)) host.usesTimers = true;
   /* A stream constructed in the main body completes its open on the loop
-   * and emits from there: the loop must run even with no other async work. */
-  if (e.fn === "fs.utf8StreamNew") host.needsLoop = true;
-  if (e.fn === "assert.rejectsValue") host.needsLoop = true;
-  if (e.fn === "webcrypto.keyObjectFrom" || e.fn === "webcrypto.keyObjectToCryptoKey")
+   * and emits from there, a Node-API addon can create promises, queue async
+   * work or call threadsafe functions, and a typed assert.rejects waits on
+   * the loop, so the loop must run even with no other async work in the JS
+   * caller. WebCrypto KeyObject conversions await the loop too. */
+  if (
+    e.fn === "fs.utf8StreamNew" ||
+    e.fn === "process.dlopen" ||
+    e.fn === "assert.rejectsValue" ||
+    e.fn === "webcrypto.keyObjectFrom" ||
+    e.fn === "webcrypto.keyObjectToCryptoKey"
+  )
     host.needsLoop = true;
   // A Promise static with a foreign constructor creates promises whose
   // jobs and unhandled-rejection accounting need the event loop.

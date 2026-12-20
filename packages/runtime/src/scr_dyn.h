@@ -1197,6 +1197,11 @@ ScrDyn *scr_dyn_obj_own_keys(const ScrDyn *v);
 ScrDyn *scr_dyn_own_keys(const ScrDyn *value);
 ScrDyn *scr_dyn_get_own_property_names(const ScrDyn *value);
 ScrDyn *scr_dyn_get_own_property_symbols(const ScrDyn *value);
+/* The object that holds `value`'s symbol-keyed properties (+1), or NULL when
+ * the value keeps none: an object, array and handle hold them on themselves, a
+ * function on its property object, and a byte view on its named-property
+ * table. Never throws. */
+ScrDyn *scr_dyn_symbol_table_of(const ScrDyn *value);
 /* The own property stored under a symbol key on an object (borrowed), or
  * NULL when it has none. */
 ScrDynEntry *scr_dyn_own_symbol_entry(const ScrDyn *object, const ScrDyn *key);
@@ -1731,6 +1736,7 @@ ScrDyn *scr_bytes_constructor(const ScrStr *name);
 bool scr_bytes_instanceof(const ScrDyn *value, const ScrDyn *callee);
 bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const ScrStr *refusal);
 bool scr_dyn_data_view_is(const ScrDyn *value);
+extern SCR_TL ScrDyn *scr_dyn_active_new_target;
 ScrDyn *scr_dyn_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what);
 ScrDyn *scr_bytes_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what);
 /* A Node module class value (`http.IncomingMessage`, `http2.Http2ServerRequest`,

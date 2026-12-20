@@ -74,12 +74,19 @@ export interface EarlyExecutableNativeFeatures {
   bigintBytes: boolean;
   fileHandle: boolean;
   fetch: boolean;
+  proxy?: boolean;
   urlPattern?: boolean;
   webSocket?: boolean;
   eventTarget?: boolean;
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming:
+   * scr_wasm_streaming.c with the fetch unit. */
+  wasmStreaming?: boolean;
   /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI). */
   wasmJspi?: boolean;
+  /** The Node-API addon host (scr_napi.c) and the executable's exported
+   * napi_* symbols: a program that loads an addon through process.dlopen. */
+  napi?: boolean;
   warningReplace?: boolean;
   promiseRejectDyn?: boolean;
   jsObjectModel?: boolean;
@@ -157,6 +164,9 @@ export interface EarlyExecutableNativeFeatures {
   recordViewFrozen?: boolean;
   genBind?: boolean;
   genReceiver?: boolean;
+  /** Native i64/u64 accessors and formatting (scr_ints.c). Absent (false)
+   * otherwise. */
+  ints?: boolean;
   /** The kept-source read of a record-to-record conversion:
    * scr_record_source_get.c. Absent (false) otherwise. */
   recordSourceGet?: boolean;

@@ -3067,13 +3067,30 @@ export class ClassProtocols {
     );
   }
 
+  /** Whether a value of `type` keeps its identity: it is a class instance, a
+   * live collection, or a value of a marked type. The walk records every type
+   * it enters, because a declared type that contains itself
+   * (`type Tree = number | Tree[]`) would otherwise repeat its own arms
+   * forever (#5611). A type met again is already being answered from the arms
+   * that entered it, so the cycle answers false there: the arms beside it are
+   * still answered by the walk that entered the type first. */
   private carriesIdentity(type: ts.Type, marked: ReadonlySet<ts.Symbol>): boolean {
+    return this.carriesIdentityIn(type, marked, new Set<ts.Type>());
+  }
+
+  private carriesIdentityIn(
+    type: ts.Type,
+    marked: ReadonlySet<ts.Symbol>,
+    seen: Set<ts.Type>,
+  ): boolean {
+    if (seen.has(type)) return false;
+    seen.add(type);
     if (type.isUnionType() || type.isIntersectionType())
-      return ts.constituentTypes(type).some((part) => this.carriesIdentity(part, marked));
+      return ts.constituentTypes(type).some((part) => this.carriesIdentityIn(part, marked, seen));
     if ((type.flags & ts.TypeFlags.Object) === 0) return false;
     if (this.checker.isArrayType(type)) {
       const [element] = this.checker.getTypeArguments(type as ts.TypeReference);
-      return element !== undefined && this.carriesIdentity(element, marked);
+      return element !== undefined && this.carriesIdentityIn(element, marked, seen);
     }
     if (this.isProgramClassInstance(type)) return true;
     if (this.isRuntimeBacked(type)) return true;

@@ -9576,6 +9576,19 @@ static bool scr_child_arg_has_nul(const ScrStr *s) {
   return memchr(s->data, '\0', s->len) != NULL;
 }
 
+void scr_child_stdio_invalid(ScrStr *value) {
+  ScrStr *shown = scr_str_inspect_string(value);
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b,
+              "Asynchronous forks do not support Buffer, TypedArray, DataView or string input: ");
+  scr_jb_put_str(&b, shown);
+  ScrStr *msg = scr_jb_finish(&b);
+  scr_str_release(shown);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_SYNC_FORK_INPUT");
+  scr_str_release(msg);
+}
+
 static const char SCR_CHILD_NO_NUL[] = "must be a string without null bytes";
 
 /* The file or command, then each argument. `form` says where Node's
@@ -9673,15 +9686,20 @@ static ScrDyn *scr_spawn_option(const ScrDyn *options, const char *name) {
   return scr_dyn_obj_read(options, name, strlen(name));
 }
 
-static void scr_spawn_refuse(const char *feature) {
+/* The SC2020 refusal for a computed option the native tier lacks, named by `form`. */
+static void scr_spawn_refuse_form(const char *form, const char *feature) {
   ScrJsonBuf message;
   scr_jb_init(&message);
-  scr_jb_puts(&message, "spawn with ");
+  scr_jb_puts(&message, form);
   scr_jb_puts(&message, feature);
   scr_jb_puts(&message, " has no native lowering");
   ScrStr *text = scr_jb_finish(&message);
   scr_throw_error_msg_code(SCR_ERR_ERROR, text->data, text->len, "SC2020");
   scr_str_release(text);
+}
+
+static void scr_spawn_refuse(const char *feature) {
+  scr_spawn_refuse_form("spawn with ", feature);
 }
 
 static bool scr_spawn_stdio_mode(const ScrDyn *value, int slot,
@@ -9791,6 +9809,7 @@ ScrChild *scr_spawn_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *options) {
     if (stdio->v.arr.len > 3) { scr_spawn_refuse("additional stdio descriptors"); goto done; }
     for (int i = 0; i < 3; i++) {
       value = scr_dyn_arr_at(stdio, i);
+      if (!value) goto done;
       if (!scr_spawn_stdio_mode(value, i, &modes[i], &fds[i])) goto done;
       scr_dyn_release(value); value = NULL;
     }
@@ -9886,6 +9905,592 @@ done:
   scr_str_release(cwd);
   return child;
 }
+
+#ifdef SCR_CHILD_CP_OPTIONS
+/* The same refusal for the sync form, which names itself. */
+static void scr_spawn_sync_refuse(const char *feature) {
+  scr_spawn_refuse_form("spawnSync with ", feature);
+}
+
+/* One option read from the copied options: a typed reference is materialized,
+ * since Node reads the value itself and never the tier's capsule. */
+static ScrDyn *scr_spawn_sync_option(ScrDyn *bag, const char *name) {
+  ScrDyn *value = scr_spawn_option(bag, name);
+  if (value == NULL || value->kind != SCR_DYN_TYPED_REF) return value;
+  ScrDyn *expanded = scr_dyn_typed_ref_materialize(value);
+  scr_dyn_release(value);
+  return expanded;
+}
+
+/* getValidStdio's ERR_INVALID_ARG_VALUE for a stdio value the sync forms
+ * reject: "The argument 'stdio' is invalid. Received <inspect>". */
+static void scr_spawn_sync_stdio_fail(const ScrDyn *value) {
+  char rendered[64];
+  const char *got = scr_dyn_inspect_lite(value, rendered, sizeof rendered);
+  char msg[160];
+  int len = snprintf(msg, sizeof msg, "The argument 'stdio' is invalid. Received %s", got);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)len, "ERR_INVALID_ARG_VALUE");
+}
+
+/* getValidStdio's ERR_IPC_SYNC_FORK: an 'ipc' stdio entry, which Node
+ * refuses in the sync forms at any slot, before it spawns. */
+static void scr_spawn_sync_stdio_ipc_fail(void) {
+  static const char message[] = "IPC cannot be used with synchronous forks";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "ERR_IPC_SYNC_FORK");
+}
+
+/* How getValidStdio reads one stdio entry. The first three are the modes the
+ * native tier places (0 captures a pipe, 1 ignores, 2 inherits); the rest is
+ * an error Node raises itself or a value the tier cannot place. */
+enum {
+  SCR_SPAWN_STDIO_PIPE = 0,
+  SCR_SPAWN_STDIO_IGNORE = 1,
+  SCR_SPAWN_STDIO_INHERIT = 2,
+  SCR_SPAWN_STDIO_IPC = 3,
+  SCR_SPAWN_STDIO_NUMBER = 4,
+  SCR_SPAWN_STDIO_STREAM = 5,
+  SCR_SPAWN_STDIO_UNPLACEABLE = 6,
+  SCR_SPAWN_STDIO_INVALID = 7,
+};
+
+/* The three stream names both ladders place in a sync child, and the mode each one runs as. */
+static bool scr_spawn_sync_stdio_stream(const ScrStr *s, int *kind) {
+  if (s->len == 4 && !memcmp(s->data, "pipe", 4)) *kind = SCR_SPAWN_STDIO_PIPE;
+  else if (s->len == 6 && !memcmp(s->data, "ignore", 6)) *kind = SCR_SPAWN_STDIO_IGNORE;
+  else if (s->len == 7 && !memcmp(s->data, "inherit", 7)) *kind = SCR_SPAWN_STDIO_INHERIT;
+  else return false;
+  return true;
+}
+
+/* getValidStdio's ladder for one entry the tier reads without running any
+ * code of the value: the three stream names, 'ipc', a descriptor number, and
+ * the shapes that reach Node's final ERR_INVALID_ARG_VALUE. */
+static int scr_spawn_sync_stdio_entry(const ScrDyn *value) {
+  if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) return SCR_SPAWN_STDIO_PIPE;
+  if (value->kind == SCR_DYN_STR) {
+    const ScrStr *s = value->v.str;
+    int kind = SCR_SPAWN_STDIO_PIPE;
+    if (scr_spawn_sync_stdio_stream(s, &kind)) return kind;
+    if (s->len == 3 && !memcmp(s->data, "ipc", 3)) return SCR_SPAWN_STDIO_IPC;
+    return SCR_SPAWN_STDIO_UNPLACEABLE;
+  }
+  if (value->kind == SCR_DYN_NUM) {
+    return value->v.num < 0 ? SCR_SPAWN_STDIO_PIPE : SCR_SPAWN_STDIO_NUMBER;
+  }
+  if (value->kind == SCR_DYN_HANDLE) return SCR_SPAWN_STDIO_STREAM;
+  if (value->kind == SCR_DYN_BYTES) return SCR_SPAWN_STDIO_UNPLACEABLE;
+  return SCR_SPAWN_STDIO_INVALID;
+}
+
+/* The object arms of getValidStdio's ladder: a numeric `fd` shares that
+ * descriptor, which the sync forms cannot place, and Node reads `fd` once more
+ * for the descriptor it passes, so that read runs too; a `handle` or `_handle`
+ * is wrapped, also unplaceable; any other object is the ladder's last else,
+ * Node's ERR_INVALID_ARG_VALUE. false leaves a throwing member read pending. */
+static bool scr_spawn_sync_stdio_object(const ScrDyn *value, int *kind) {
+  *kind = SCR_SPAWN_STDIO_INVALID;
+  ScrDyn *fd = scr_dyn_option_read(value, "fd", 2);
+  if (!fd || scr_exc_pending()) {
+    scr_dyn_release(fd);
+    return false;
+  }
+  bool descriptor = fd->kind == SCR_DYN_NUM;
+  scr_dyn_release(fd);
+  if (descriptor) {
+    ScrDyn *shared = scr_dyn_option_read(value, "fd", 2);
+    if (!shared || scr_exc_pending()) {
+      scr_dyn_release(shared);
+      return false;
+    }
+    scr_dyn_release(shared);
+    *kind = SCR_SPAWN_STDIO_NUMBER;
+    return true;
+  }
+  static const char *const members[] = {"handle", "_handle"};
+  for (size_t i = 0; i < sizeof members / sizeof members[0]; i++) {
+    size_t len = i == 0 ? sizeof "handle" - 1 : sizeof "_handle" - 1;
+    ScrDyn *handle = scr_dyn_option_read(value, members[i], len);
+    if (!handle || scr_exc_pending()) {
+      scr_dyn_release(handle);
+      return false;
+    }
+    bool stream = handle->kind == SCR_DYN_HANDLE;
+    scr_dyn_release(handle);
+    if (stream) {
+      *kind = SCR_SPAWN_STDIO_STREAM;
+      return true;
+    }
+  }
+  return true;
+}
+
+/* One entry of the stdio array: the ladder above, then for an object the fd
+ * and handle reads Node's ladder makes through that object. */
+static bool scr_spawn_sync_stdio_array_entry(const ScrDyn *value, int *kind) {
+  *kind = scr_spawn_sync_stdio_entry(value);
+  if (*kind != SCR_SPAWN_STDIO_INVALID) return true;
+  if (value->kind != SCR_DYN_OBJ && value->kind != SCR_DYN_ARR &&
+      value->kind != SCR_DYN_PROXY && value->kind != SCR_DYN_TYPED_REF) {
+    return true;
+  }
+  return scr_spawn_sync_stdio_object(value, kind);
+}
+
+/* The stdio shortcut's names; 'overlapped' asks for a pipe the sync forms run without overlap. */
+static bool scr_spawn_sync_stdio_name(const ScrStr *s, int *kind) {
+  if (scr_spawn_sync_stdio_stream(s, kind)) return true;
+  if (s->len == 10 && !memcmp(s->data, "overlapped", 10)) {
+    *kind = SCR_SPAWN_STDIO_PIPE;
+    return true;
+  }
+  return false;
+}
+
+/* The stdio option as getValidStdio reads it for the sync forms, which Node
+ * enters as `getValidStdio(options.stdio || 'pipe', true)`: a falsy value is
+ * the 'pipe' shortcut, another non-array value must be one of the four stream
+ * names, and every array entry is read in order, with a missing slot a pipe.
+ * Every entry is read, so a value the tier cannot place only refuses the call
+ * once no entry raises an error Node raises itself; an entry past the three
+ * descriptors, a descriptor number and a stream are refused. */
+static bool scr_spawn_sync_stdio(const ScrDyn *stdio, double modes[3], const char **deferred) {
+  modes[0] = modes[1] = modes[2] = 0;
+  if (stdio == NULL || !scr_dyn_truthy(stdio)) return true;
+  if (stdio->kind != SCR_DYN_ARR) {
+    int kind = SCR_SPAWN_STDIO_PIPE;
+    if (stdio->kind != SCR_DYN_STR || !scr_spawn_sync_stdio_name(stdio->v.str, &kind)) {
+      scr_spawn_sync_stdio_fail(stdio);
+      return false;
+    }
+    modes[0] = modes[1] = modes[2] = (double)kind;
+    return true;
+  }
+  const char *refusal = NULL;
+  size_t count = (size_t)scr_dyn_arr_len(stdio);
+  for (size_t i = 0; i < count; i++) {
+    ScrDyn *entry = scr_dyn_arr_at(stdio, (double)i);
+    if (!entry) return false;
+    int kind = SCR_SPAWN_STDIO_INVALID;
+    bool read = scr_spawn_sync_stdio_array_entry(entry, &kind);
+    bool extra = i >= 3;
+    if (!read) {
+      scr_dyn_release(entry);
+      return false;
+    }
+    if (kind <= SCR_SPAWN_STDIO_INHERIT && !extra) {
+      modes[i] = (double)kind;
+    } else if (kind == SCR_SPAWN_STDIO_IPC) {
+      scr_dyn_release(entry);
+      scr_spawn_sync_stdio_ipc_fail();
+      return false;
+    } else if (kind == SCR_SPAWN_STDIO_INVALID) {
+      scr_spawn_sync_stdio_fail(entry);
+      scr_dyn_release(entry);
+      return false;
+    } else if (refusal == NULL) {
+      refusal = extra ? "an additional stdio descriptor"
+                      : kind == SCR_SPAWN_STDIO_NUMBER ? "a stdio descriptor number"
+                                                      : "a stdio entry the sync forms cannot place";
+    }
+    scr_dyn_release(entry);
+  }
+  if (refusal != NULL && *deferred == NULL) *deferred = refusal;
+  return true;
+}
+
+/* One member of the spread's source. A typed array, Buffer or DataView keeps
+ * its named properties beside its elements, where the ordinary member read of
+ * a checked-dynamic value does not walk, so they are read from the view with
+ * the view as a getter's `this`; a member the view does not have answers
+ * undefined, as an absent own property does. */
+static ScrDyn *scr_spawn_sync_spread_read(const ScrDyn *view, const ScrStr *key) {
+  if (view->kind == SCR_DYN_BYTES) {
+    ScrDyn *field = scr_bytes_named_get(view, key->data, key->len);
+    if (field != NULL || scr_exc_pending()) return field;
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
+  return scr_dyn_obj_read(view, key->data, key->len);
+}
+
+/* Node's CopyDataProperties for the options spread: every own key's
+ * descriptor is read before its value, and only an enumerable key is read,
+ * so a non-enumerable getter never runs and a Proxy interleaves its
+ * getOwnPropertyDescriptor and get traps per key, as `{ ...options }` does. */
+static bool scr_spawn_sync_copy_option(const ScrDyn *view, const ScrStr *key, ScrDyn *bag) {
+  ScrDyn *descriptor = scr_dyn_own_descriptor(view, key);
+  if (descriptor == NULL) return false;
+  ScrDyn *flag = descriptor->kind == SCR_DYN_OBJ
+    ? scr_dyn_obj_get(descriptor, "enumerable", 10) : NULL;
+  bool enumerable = flag != NULL && scr_dyn_truthy(flag);
+  scr_dyn_release(descriptor);
+  if (!enumerable) return true;
+  ScrDyn *field = scr_spawn_sync_spread_read(view, key);
+  if (field == NULL) return false;
+  scr_dyn_obj_set(bag, key->data, key->len, field);
+  return !scr_exc_pending();
+}
+
+/* Whether a promise value is the mirror of an island promise: an island class
+ * that extends Promise adds members of its own, which live in Node, and the
+ * own-key walk is not modelled for them. The member test answers -1 for every
+ * other promise, before it reaches the island. */
+static bool scr_spawn_sync_island_promise(const ScrDyn *view) {
+  return scr_ni_dyn_ops != NULL && scr_ni_dyn_ops->promise_has(view, "", 0) >= 0;
+}
+
+/* The own keys of the options spread for every kind the object check above
+ * accepts. scr_dyn_own_key_strs_all walks a plain object, an array, a function
+ * and a Proxy; the kinds it leaves out still pass that check, so each answers
+ * the walk here. A typed array, Buffer or DataView contributes its named
+ * properties, which are the only own keys that can name an option (its index
+ * keys are numbers, and building a key string for each element of a large
+ * Buffer would cost what the launch does not read). A native promise keeps no
+ * own property at all, so its spread is the empty object Node copies for it; a
+ * promise mirrored from a Node island keeps its members in Node, so its spread
+ * is refused there. A native handle keeps its state in its own unit instead of
+ * an own-property table, so its spread is refused with the catchable SC2020
+ * rather than guessed at. NULL only with the exception pending. */
+static ScrArr *scr_spawn_sync_own_option_keys(const ScrDyn *view) {
+  ScrArr *own = scr_dyn_own_key_strs_all(view);
+  if (own != NULL || scr_exc_pending()) return own;
+  if (view->kind == SCR_DYN_PROMISE) {
+    if (scr_spawn_sync_island_promise(view)) {
+      scr_spawn_sync_refuse("a Node island promise as options");
+      return NULL;
+    }
+    return scr_arr_new(SCR_ELEM_STR, 0);
+  }
+  if (view->kind == SCR_DYN_BYTES) {
+    ScrArr *keys = scr_arr_new(SCR_ELEM_STR, 4);
+    if (view->v.bytes->properties != NULL) {
+      ScrDyn *named = scr_dyn_obj_own_keys(view->v.bytes->properties);
+      if (named == NULL) {
+        scr_arr_release(keys);
+        return NULL;
+      }
+      for (size_t i = 0; i < named->v.arr.len; i++) {
+        const ScrDyn *key = named->v.arr.items[i];
+        if (key->kind == SCR_DYN_STR) scr_arr_push_ref(keys, scr_str_retain(key->v.str));
+      }
+      scr_dyn_release(named);
+    }
+    return keys;
+  }
+  scr_spawn_sync_refuse("a native handle as options");
+  return NULL;
+}
+
+static bool scr_spawn_sync_copy_options(const ScrDyn *view, ScrDyn *bag) {
+  ScrArr *own = scr_spawn_sync_own_option_keys(view);
+  if (!own) return false;
+  bool ok = true;
+  for (size_t i = 0; ok && i < (size_t)scr_arr_len(own); i++) {
+    ScrStr *key = (ScrStr *)scr_arr_get_ref(own, (double)i);
+    ok = scr_spawn_sync_copy_option(view, key, bag);
+    scr_str_release(key);
+  }
+  scr_arr_release(own);
+  return ok;
+}
+
+/* spawnSync's encoding option spelled "buffer": Node keeps the captures as
+ * Buffers instead of decoding them, so the name is a sentinel and never a
+ * Buffer encoding to validate. */
+static bool scr_spawn_sync_encoding_buffer(const ScrDyn *value) {
+  return value->kind == SCR_DYN_STR && value->v.str->len == 6 &&
+         memcmp(value->v.str->data, "buffer", 6) == 0;
+}
+
+/* A boolean member of the copied options, checked as validateBoolean does
+ * before its value is used. */
+static bool scr_spawn_sync_bool(ScrDyn *bag, const char *name, bool *out) {
+  char qualified[40];
+  snprintf(qualified, sizeof qualified, "options.%s", name);
+  ScrDyn *value = scr_spawn_sync_option(bag, name);
+  if (!value || scr_exc_pending()) {
+    scr_dyn_release(value);
+    return false;
+  }
+  bool ok = true;
+  if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
+    if (value->kind != SCR_DYN_BOOL) {
+      scr_dyn_prop_type_fail(qualified, "of type boolean", value);
+      ok = false;
+    } else {
+      *out = value->v.b;
+    }
+  }
+  scr_dyn_release(value);
+  return ok;
+}
+
+/* cp.spawnSyncDynamic: spawnSync's options read from a checked-dynamic value
+ * the compiler cannot check member by member. Node spreads the object once,
+ * so every own key is read in key order and only the copy is validated, then
+ * normalizeSpawnArguments' checks run in its order and spawnSync's follow;
+ * this repeats those steps with Node's errors, and a member the native tier
+ * does not implement throws SC2020. Node copies the arguments before it reads
+ * the options, so a getter that writes to the caller's array cannot change
+ * the argv launched. +1, or NULL with the exception pending. */
+ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *options) {
+  ScrDyn *view = options->kind == SCR_DYN_TYPED_REF
+    ? scr_dyn_typed_ref_materialize(options) : scr_dyn_retain((ScrDyn *)options);
+  ScrDyn *bag = NULL, *value = NULL, *stdio = NULL, *env = NULL, *keys = NULL, *encoding_value = NULL;
+  ScrArr *pairs = NULL, *argv = NULL;
+  ScrStr *cwd = NULL, *input = NULL, *encoding = NULL, *killsignal = NULL;
+  ScrSpawnRes *res = NULL;
+  bool has_env = false, has_input = false, shell = false, encoding_checked = false;
+  bool detached = false, windows_verbatim = false;
+  const char *refusal = NULL;
+  double modes[3] = {0, 0, 0};
+  double timeout_ms = 0;
+  int kill_signo = SIGTERM;
+  if (!view) goto done;
+  if (!scr_child_check_file_args(0, cmd, args)) goto done;
+  argv = scr_arr_slice(args, 0, (double)scr_arr_len(args));
+  if (argv == NULL) goto done;
+  if (view->kind != SCR_DYN_UNDEF &&
+      (view->kind == SCR_DYN_NULL || view->kind == SCR_DYN_ARR || !scr_dyn_is_object(view))) {
+    scr_dyn_arg_type_fail("options", "of type object", view);
+    goto done;
+  }
+  bag = scr_dyn_new_obj();
+  if (view->kind != SCR_DYN_UNDEF && !scr_spawn_sync_copy_options(view, bag)) goto done;
+  cwd = scr_str_new("", 0);
+  value = scr_spawn_sync_option(bag, "cwd");
+  if (!value || scr_exc_pending()) goto done;
+  if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
+    if (value->kind != SCR_DYN_STR) {
+      scr_dyn_prop_type_fail("options.cwd", "of type string or an instance of Buffer or URL", value);
+      goto done;
+    }
+    scr_str_release(cwd);
+    cwd = scr_str_retain(value->v.str);
+    if (!scr_child_check_cwd(cwd)) goto done;
+  }
+  scr_dyn_release(value);
+  value = NULL;
+  if (!scr_spawn_sync_bool(bag, "detached", &detached)) goto done;
+  if (detached && refusal == NULL) refusal = "a detached spawn";
+  static const char *const ids[] = {"uid", "gid"};
+  for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++) {
+    char qualified[32];
+    snprintf(qualified, sizeof qualified, "options.%s", ids[i]);
+    value = scr_spawn_sync_option(bag, ids[i]);
+    if (!value || scr_exc_pending()) goto done;
+    if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
+      bool int32 = value->kind == SCR_DYN_NUM && isfinite(value->v.num) &&
+                   floor(value->v.num) == value->v.num && value->v.num >= -2147483648.0 &&
+                   value->v.num <= 2147483647.0;
+      if (!int32) {
+        scr_dyn_prop_type_fail(qualified, "int32", value);
+        goto done;
+      }
+      if (refusal == NULL) refusal = ids[i][0] == 'u' ? "a uid" : "a gid";
+    }
+    scr_dyn_release(value);
+    value = NULL;
+  }
+  value = scr_spawn_sync_option(bag, "shell");
+  if (!value || scr_exc_pending()) goto done;
+  if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
+    if (value->kind == SCR_DYN_STR) {
+      if (value->v.str->len > 0 && refusal == NULL) refusal = "a custom shell executable";
+    } else if (value->kind != SCR_DYN_BOOL) {
+      scr_dyn_prop_type_fail("options.shell", "one of type boolean or string", value);
+      goto done;
+    } else {
+      shell = value->v.b;
+    }
+  }
+  scr_dyn_release(value);
+  value = NULL;
+  value = scr_spawn_sync_option(bag, "argv0");
+  if (!value || scr_exc_pending()) goto done;
+  if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
+    if (value->kind != SCR_DYN_STR) {
+      scr_dyn_prop_type_fail("options.argv0", "of type string", value);
+      goto done;
+    }
+    if (scr_child_arg_has_nul(value->v.str)) {
+      scr_child_arg_fail("options.argv0", 13, SCR_CHILD_NO_NUL, value->v.str);
+      goto done;
+    }
+    if (refusal == NULL) refusal = "an argv0";
+  }
+  scr_dyn_release(value);
+  value = NULL;
+  bool ignored = false;
+  if (!scr_spawn_sync_bool(bag, "windowsHide", &ignored)) goto done;
+  if (!scr_spawn_sync_bool(bag, "windowsVerbatimArguments", &windows_verbatim)) goto done;
+  if (windows_verbatim && refusal == NULL) refusal = "windowsVerbatimArguments";
+  pairs = scr_arr_new(SCR_ELEM_STR, 8);
+  env = scr_spawn_sync_option(bag, "env");
+  if (!env || scr_exc_pending()) goto done;
+  if (env->kind != SCR_DYN_UNDEF && env->kind != SCR_DYN_NULL && scr_dyn_truthy(env)) {
+    has_env = true;
+    keys = scr_dyn_for_in_keys(env);
+    if (!keys || scr_exc_pending()) goto done;
+    for (size_t i = 0; i < keys->v.arr.len; i++) {
+      ScrStr *key = keys->v.arr.items[i]->v.str;
+      value = scr_dyn_obj_read(env, key->data, key->len);
+      if (!value || scr_exc_pending()) goto done;
+      if (value->kind != SCR_DYN_UNDEF) {
+        ScrStr *text = scr_dyn_string_coerce_js(value);
+        if (!text) goto done;
+        scr_arr_push_ref(pairs, scr_str_retain(key));
+        scr_arr_push_ref(pairs, text);
+        if (!scr_child_check_env_entry(key, text)) goto done;
+      }
+      scr_dyn_release(value);
+      value = NULL;
+    }
+  }
+  scr_dyn_release(env);
+  env = NULL;
+  value = scr_spawn_sync_option(bag, "timeout");
+  if (!value || scr_exc_pending()) goto done;
+  if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
+    if (value->kind != SCR_DYN_NUM || !scr_exec_timeout_ok(value->v.num)) {
+      char rendered[64];
+      const char *got = scr_dyn_inspect_lite(value, rendered, sizeof rendered);
+      char msg[192];
+      int len = snprintf(msg, sizeof msg,
+        "The value of \"timeout\" is out of range. It must be an unsigned integer. Received %s",
+        got);
+      scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
+      goto done;
+    }
+    timeout_ms = value->v.num;
+  }
+  scr_dyn_release(value);
+  value = NULL;
+  value = scr_spawn_sync_option(bag, "maxBuffer");
+  if (!value || scr_exc_pending()) goto done;
+  if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
+    if (value->kind != SCR_DYN_NUM || !(value->v.num >= 0)) {
+      char rendered[64];
+      const char *got = scr_dyn_inspect_lite(value, rendered, sizeof rendered);
+      char msg[192];
+      int len = snprintf(msg, sizeof msg,
+        "The value of \"options.maxBuffer\" is out of range. It must be a positive number. Received %s",
+        got);
+      scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
+      goto done;
+    }
+    if (refusal == NULL) refusal = "a maxBuffer option";
+  }
+  scr_dyn_release(value);
+  value = NULL;
+  value = scr_spawn_sync_option(bag, "killSignal");
+  if (!value || scr_exc_pending()) goto done;
+  if (!scr_spawn_kill_signal(value, &kill_signo)) {
+    scr_dyn_release(value);
+    value = NULL;
+    goto done;
+  }
+  scr_dyn_release(value);
+  value = NULL;
+  const char *kill_name = scr_signal_name(kill_signo);
+  killsignal = scr_str_new(kill_name, strlen(kill_name));
+  stdio = scr_spawn_sync_option(bag, "stdio");
+  if (!stdio || scr_exc_pending()) goto done;
+  if (!scr_spawn_sync_stdio(stdio, modes, &refusal)) goto done;
+  scr_dyn_release(stdio);
+  stdio = NULL;
+  value = scr_spawn_sync_option(bag, "input");
+  if (!value || scr_exc_pending()) goto done;
+  if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL && scr_dyn_truthy(value)) {
+    if (value->kind == SCR_DYN_STR) {
+      input = scr_str_retain(value->v.str);
+    } else if (value->kind == SCR_DYN_BYTES) {
+      if (refusal == NULL) refusal = "a Buffer input";
+    } else {
+      scr_dyn_prop_type_fail("options.stdio[0]",
+                             "of type string or an instance of Buffer, TypedArray, or DataView",
+                             value);
+      goto done;
+    }
+  }
+  scr_dyn_release(value);
+  value = NULL;
+  has_input = input != NULL && modes[0] == 0;
+  encoding = scr_str_new("", 0);
+  value = scr_spawn_sync_option(bag, "encoding");
+  if (!value || scr_exc_pending()) goto done;
+  if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL && scr_dyn_truthy(value)) {
+    encoding_value = value;
+    value = NULL;
+    if (input != NULL && encoding_value->kind == SCR_DYN_STR) {
+      ScrStr *name = scr_bytes_normalize_encoding(encoding_value->v.str);
+      if (name == NULL) goto done;
+      scr_str_release(name);
+      encoding_checked = true;
+    }
+    if (!scr_spawn_sync_encoding_buffer(encoding_value) &&
+        encoding_value->kind == SCR_DYN_STR) {
+      scr_str_release(encoding);
+      encoding = scr_str_retain(encoding_value->v.str);
+    }
+  }
+  scr_dyn_release(value);
+  value = NULL;
+  if (refusal != NULL) {
+    scr_spawn_sync_refuse(refusal);
+    goto done;
+  }
+  ScrStr *empty = scr_str_new("", 0);
+  res = has_env
+    ? scr_spawn_sync_ext_env(cmd, argv, timeout_ms, killsignal, modes[0], modes[1], modes[2],
+                             cwd, has_input ? input : empty, has_input, shell, pairs, encoding)
+    : scr_spawn_sync_ext(cmd, argv, timeout_ms, killsignal, modes[0], modes[1], modes[2],
+                         cwd, has_input ? input : empty, has_input, shell, encoding);
+  scr_str_release(empty);
+  if (!encoding_checked && encoding_value != NULL && res != NULL &&
+      !scr_spawn_sync_encoding_buffer(encoding_value)) {
+    bool decodes = (modes[1] == 0 && res->out != NULL && res->out->len > 0) ||
+                   (modes[2] == 0 && res->err != NULL && res->err->len > 0);
+    if (decodes) {
+      ScrStr *raw = encoding_value->kind == SCR_DYN_STR
+        ? scr_str_retain(encoding_value->v.str) : NULL;
+      if (raw == NULL) {
+        char rendered[64];
+        const char *got = scr_dyn_inspect_lite(encoding_value, rendered, sizeof rendered);
+        raw = scr_str_new(got, strlen(got));
+      }
+      ScrStr *name = scr_bytes_normalize_encoding(raw);
+      scr_str_release(raw);
+      if (name == NULL) {
+        scr_spawn_res_release(res);
+        res = NULL;
+        goto done;
+      }
+      scr_str_release(name);
+    }
+  }
+done:
+  scr_dyn_release(view);
+  scr_dyn_release(bag);
+  scr_dyn_release(value);
+  scr_dyn_release(stdio);
+  scr_dyn_release(env);
+  scr_dyn_release(keys);
+  scr_dyn_release(encoding_value);
+  scr_arr_release(pairs);
+  scr_arr_release(argv);
+  scr_str_release(cwd);
+  scr_str_release(input);
+  scr_str_release(encoding);
+  scr_str_release(killsignal);
+  /* The signature promises NULL only with the exception pending, and every
+   * caller reads the result: a refusal that left no pending exception would
+   * reach that read as a null dereference. Every path above sets one, so this
+   * backstop answers a future one that forgets. */
+  if (res == NULL && !scr_exc_pending())
+    scr_spawn_sync_refuse("an options value the checked-dynamic tree cannot spread");
+  return res;
+}
+#endif
 
 /* ── fork JSON IPC (shared by Windows and POSIX) ────────────────────── */
 
@@ -10272,6 +10877,18 @@ static void scr_ipc_disconnect(ScrIpc *ipc) {
   scr_child_writer_end(ipc->writer);
 }
 
+/* Node's ERR_IPC_DISCONNECTED: setupChannel's disconnect emits it on the
+ * target whose channel is already disconnected, so a second disconnect()
+ * hears it (or, with no 'error' listener, throws it). */
+static ScrError *scr_ipc_disconnected_error(void) {
+  ScrStr *message = scr_str_new("IPC channel is already disconnected",
+                                sizeof("IPC channel is already disconnected") - 1);
+  ScrError *error = scr_error_new(0, message);
+  scr_str_release(message);
+  scr_error_set_code(error, "ERR_IPC_DISCONNECTED");
+  return error;
+}
+
 static void scr_ipc_listener_balance(ScrIpc *ipc);
 
 static void scr_ipc_add_message(ScrIpc *ipc, ScrClosure *cb,
@@ -10376,6 +10993,7 @@ static void scr_ipc_fire_messages(ScrIpc *ipc) {
  * from every other program (see scr_child.h). */
 static SCR_TL ScrClusterIsInternalFn scr_cluster_is_internal_hook = NULL;
 static SCR_TL ScrClusterDispatchFn scr_cluster_dispatch_hook = NULL;
+SCR_TL ScrClusterListeningFn scr_cluster_listening_hook = NULL;
 
 void scr_child_set_cluster_hooks(ScrClusterIsInternalFn is_internal,
                                  ScrClusterDispatchFn dispatch) {
@@ -10750,6 +11368,13 @@ bool scr_child_ipc_send_cb(ScrChild *c, ScrStr *json, ScrClosure *cb,
 }
 void scr_child_ipc_disconnect(ScrChild *c) {
   SCR_IF_ISLAND(c, scr_child_island_ops->call(c->island, "disconnect"); return);
+  if (c->ipc == NULL) return;
+  if (!c->ipc->connected) {
+    ScrError *error = scr_ipc_disconnected_error();
+    scr_child_emit_error_obj(c, error);
+    scr_error_release(error);
+    return;
+  }
   scr_ipc_disconnect(c->ipc);
 }
 void scr_child_ipc_on_message(ScrChild *c, ScrClosure *cb,
@@ -10792,8 +11417,17 @@ void scr_process_ipc_disconnect(void) {
     scr_process_ipc_absent("disconnect");
     return;
   }
+  if (!scr_process_ipc->connected) {
+    ScrError *error = scr_ipc_disconnected_error();
+    scr_throw_obj(scr_error_retain(error), &scr_error_retain_v, &scr_error_release_v,
+                  scr_error_trace_arg());
+    scr_error_release(error);
+    return;
+  }
   scr_ipc_disconnect(scr_process_ipc);
 }
+
+void scr_process_ipc_close(void) { scr_ipc_disconnect(scr_process_ipc); }
 void scr_process_ipc_on_message(ScrClosure *cb, ScrIpcMessageFn fn,
                                 bool once) {
   scr_ipc_add_message(scr_process_ipc, cb, fn, once);

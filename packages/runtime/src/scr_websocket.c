@@ -928,10 +928,51 @@ typedef struct ScrWsLateError {
 static SCR_TL ScrWsLateError *scr_ws_late_head = NULL;
 static SCR_TL ScrWsLateError *scr_ws_late_tail = NULL;
 static SCR_TL bool scr_ws_late_scheduled = false;
+/* Whether this thread's exit cleanup is on its exit stack. The cleanup clears
+ * it, so a send that reaches a thread already past its cleanup (a process
+ * 'exit' listener registered before the first queued send, or a library
+ * session reset) registers it again and is still freed; scr_context_atexit
+ * and atexit both run an entry registered while their stack drains. */
+static SCR_TL bool scr_ws_late_registered = false;
 
 static void scr_ws_late_raise(void);
 
+/* Drops the queue and its exceptions when the thread ends. A script thread
+ * that is terminated mid-send never runs the tick that would have raised
+ * them: worker.terminate() stops the thread with the entry still queued, and
+ * the thread's own exit is the only place left to free the nodes and the
+ * exceptions they hold (as the reference-count audit of a sanitized build
+ * insists). Node drops the error with the thread it belonged to. The tick
+ * marker owns the queue as well (scr_next_tick_raw_owned), so a loop that
+ * discards its pending ticks cancels them through here instead of leaving
+ * them for a later turn of a library session that reset the queue. */
+static void scr_ws_late_cleanup(void) {
+  ScrWsLateError *node = scr_ws_late_head;
+  scr_ws_late_head = NULL;
+  scr_ws_late_tail = NULL;
+  scr_ws_late_scheduled = false;
+  scr_ws_late_registered = false;
+  while (node != NULL) {
+    ScrWsLateError *next = node->next;
+    scr_caught_release(node->caught);
+    free(node);
+    node = next;
+  }
+}
+
 static void scr_ws_late_push(ScrCaught *caught) {
+  if (!scr_ws_late_registered) {
+    /* A queue this thread cannot have freed at its exit is a queue this
+     * thread must not keep: on a failed registration the error is raised
+     * here, as it is when the node cannot be allocated, and no owned state
+     * is stored. */
+    if (scr_atexit(scr_ws_late_cleanup) != 0) {
+      scr_rethrow(caught);
+      scr_caught_release(caught);
+      return;
+    }
+    scr_ws_late_registered = true;
+  }
   ScrWsLateError *node = malloc(sizeof *node);
   if (node == NULL) {
     scr_rethrow(caught);
@@ -945,11 +986,20 @@ static void scr_ws_late_push(ScrCaught *caught) {
   scr_ws_late_tail = node;
   if (scr_ws_late_scheduled) return;
   scr_ws_late_scheduled = true;
-  scr_next_tick_raw(scr_ws_late_raise);
+  /* The marker owns the queue: whichever tears the loop down first, the
+   * queue is released through scr_ws_late_cleanup even if the marker never
+   * runs. */
+  scr_next_tick_raw_owned(scr_ws_late_raise, scr_ws_late_cleanup);
 }
 
 static void scr_ws_late_raise(void) {
   ScrWsLateError *node = scr_ws_late_head;
+  /* A reset that already freed the queue leaves the marker nothing to
+   * raise; the queue it emptied is gone, not empty. */
+  if (node == NULL) {
+    scr_ws_late_scheduled = false;
+    return;
+  }
   scr_ws_late_head = node->next;
   if (scr_ws_late_head == NULL) scr_ws_late_tail = NULL;
   scr_ws_late_scheduled = false;
@@ -957,7 +1007,7 @@ static void scr_ws_late_raise(void) {
   free(node);
   if (scr_ws_late_head != NULL) {
     scr_ws_late_scheduled = true;
-    scr_next_tick_raw(scr_ws_late_raise);
+    scr_next_tick_raw_owned(scr_ws_late_raise, scr_ws_late_cleanup);
   }
   scr_rethrow(caught);
   scr_caught_release(caught);
@@ -1010,6 +1060,13 @@ static ScrDyn *scr_ws_invoke(void *ptr, ScrDyn *self, const char *method, ScrDyn
       if (!scr_blob_body_info(value, &bytes, &type)) {
         if (!scr_exc_pending()) return NULL;
         scr_ws_late_push(scr_exc_take());
+        /* A push that could not queue the error raised it at the send
+         * instead, and a stopping thread answers nothing: either way the
+         * call reports through the pending exception, not a value. */
+        if (scr_exc_pending()) return NULL;
+#ifdef SCR_WORKERS
+        if (scr_context_stopping()) return NULL;
+#endif
         return scr_dyn_retain(scr_dyn_undefined());
       }
       scr_str_release(type);
@@ -1530,6 +1587,10 @@ static void scr_ws_connect(ScrClosure *cb) {
   scr_ws_release_v(ws);
 }
 
+/* The WebSocket tag's ops table for the running thread (defined below, where
+ * the load-time constructor also calls it). */
+static void scr_ws_ops_install(void);
+
 ScrDyn *scr_websocket_new(ScrDyn *url, ScrDyn *protocols) {
   /* The emitted main installs the net unit's loop hooks only for a program
    * whose IR uses node:net; a lone WebSocket client must do it itself (the
@@ -1539,6 +1600,11 @@ ScrDyn *scr_websocket_new(ScrDyn *url, ScrDyn *protocols) {
     net_installed = true;
     scr_net_install();
   }
+  /* The dyn-handle ops table is thread-local under SCR_WORKERS, and the
+   * constructor that fills it runs on the loading thread alone: a WebSocket
+   * built on a worker thread fills its own before the handle exists, as the
+   * blob and net units do. */
+  scr_ws_ops_install();
   if (url == NULL || url->kind == SCR_DYN_UNDEF) {
     static const char message[] = "WebSocket constructor: 1 argument required, but 0 found.";
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
@@ -1688,6 +1754,12 @@ ScrDyn *scr_websocket_new(ScrDyn *url, ScrDyn *protocols) {
   return out;
 }
 
+/* The tag's ops table for the running thread: the attribute fills the loading
+ * thread's at load, and scr_websocket_new calls it for a thread that builds a
+ * WebSocket (a worker), where a constructor never runs. */
 __attribute__((constructor)) static void scr_ws_ops_install(void) {
+  static SCR_TL bool installed;
+  if (installed) return;
+  installed = true;
   scr_dyn_handle_install(SCR_DYNH_WEBSOCKET, &scr_ws_ops);
 }

@@ -421,12 +421,6 @@
  },
  {
   "file": "scr_dyn_builtin_stream.c",
-  "function": "bcs_need",
-  "message": "stream method '%s' on an object without stream state is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_dyn_builtin_stream.c",
   "function": "bcs_event_name",
   "message": "symbol event names on a constructor-function stream are not supported yet",
   "code": "SC2020"
@@ -2031,12 +2025,6 @@
   "file": "scr_url.c",
   "function": "scr_native_url_invoke",
   "message": "Native URL method has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_url.c",
-  "function": "scr_url_to_http_options_dyn",
-  "message": "url.urlToHttpOptions of an object that is not a URL is not supported yet",
   "code": "SC2020"
  },
  {

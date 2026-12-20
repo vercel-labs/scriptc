@@ -5964,7 +5964,15 @@ export function buildMain(lowerer: Lowerer): IrFunction {
       kind: "if",
       cond: { kind: "libCall", fn: "worker.isMainThread", args: [], type: BOOL, loc },
       then: mainBody,
-      else_: [...cjsModuleRegistryPrelude(lowerer, loc), ...(workerBody ?? [])],
+      // A worker thread starts here, and its startup work is its own: the
+      // module registry, and the startup registrations the runtime keeps
+      // per thread rather than per process, which a thread that skipped them
+      // would answer from another thread's (empty) slot.
+      else_: [
+        ...cjsModuleRegistryPrelude(lowerer, loc),
+        ...wasmSuspendingReaderPrelude(lowerer, loc),
+        ...(workerBody ?? []),
+      ],
       loc,
     });
   }

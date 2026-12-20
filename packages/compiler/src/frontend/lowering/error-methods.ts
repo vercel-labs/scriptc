@@ -186,7 +186,50 @@ export function refreshErrorPropertyDispatch(
             loc,
           },
         ];
-    const body: IrStmt[] = [{ kind: "if", cond: own, then: fallback, else_: null, loc }];
+    const body: IrStmt[] = [
+      {
+        kind: "if",
+        cond: { kind: "libCall", fn: "error.isIsland", args: [receiver], type: BOOL, loc },
+        then: write
+          ? [
+              {
+                kind: "exprStmt",
+                expr: {
+                  kind: "libCall",
+                  fn: "error.accessorSet",
+                  args: [
+                    receiver,
+                    key,
+                    lowerer.coerceToExpected(varRef("value", STRING, loc), DYN),
+                  ],
+                  type: VOID,
+                  loc,
+                },
+                loc,
+              },
+              { kind: "return", value: null, loc },
+            ]
+          : [
+              {
+                kind: "return",
+                value: lowerer.coerceToExpected(
+                  {
+                    kind: "libCall",
+                    fn: "error.accessorGet",
+                    args: [receiver, key],
+                    type: DYN,
+                    loc,
+                  },
+                  STRING,
+                ),
+                loc,
+              },
+            ],
+        else_: null,
+        loc,
+      },
+      { kind: "if", cond: own, then: fallback, else_: null, loc },
+    ];
     // An own accessor a reflective definition installed (the slot reads as
     // absent then): the read calls its getter, the write its setter.
     if (accessors)
@@ -542,7 +585,21 @@ export function refreshErrorMethodDispatch(
   const loc = helper.loc;
   const value = varRef("error.0", errorType, loc);
   const key: IrExpr = { kind: "strLit", value: "toString", type: STRING, loc };
-  const body: IrStmt[] = [];
+  const body: IrStmt[] = [
+    {
+      kind: "if",
+      cond: { kind: "libCall", fn: "error.isIsland", args: [value], type: BOOL, loc },
+      then: [
+        {
+          kind: "return",
+          value: { kind: "libCall", fn: "error.accessorGet", args: [value, key], type: DYN, loc },
+          loc,
+        },
+      ],
+      else_: null,
+      loc,
+    },
+  ];
   for (const info of overrides) {
     const receiver: IrExpr = {
       kind: "downcast",

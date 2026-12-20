@@ -1077,6 +1077,18 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // The compiler-resolved Node-parity throw: always throws, catchably.
   "error.nodeThrow",
   // An accessor over an error's own name or message runs user code.
+  "error.setCode",
+  "error.setCodeDyn",
+  "error.defineCause",
+  "dyn.errInstanceof",
+  "nodeIsland.instanceofGlobal",
+  "error.hasCode",
+  "error.hasKey",
+  "error.hasCause",
+  "error.hasBuiltinKey",
+  "error.setStack",
+  "error.codeValue",
+  "error.stackValue",
   "error.accessorGet",
   "error.accessorSet",
   // USVString coercion runs user toString/valueOf — throws propagate.

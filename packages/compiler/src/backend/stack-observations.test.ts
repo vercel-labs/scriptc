@@ -50,6 +50,15 @@ test("a reachable stack read is observed", () => {
   expect(observesStacks(mod([fn("%main", [call("parse")]), fn("parse", [stackRead])]))).toBe(true);
 });
 
+test("a dynamic-result Error stack read keeps captured frames", () => {
+  const read: IrStmt = {
+    loc,
+    kind: "exprStmt",
+    expr: { loc, kind: "libCall", fn: "error.stackValue", args: [err], type: DYN },
+  };
+  expect(observesStacks(mod([fn("%main", [call("parse")]), fn("parse", [read])]))).toBe(true);
+});
+
 test("the Error stack APIs are observations without reading a stack", () => {
   const api = (name: string): IrStmt => ({
     loc,

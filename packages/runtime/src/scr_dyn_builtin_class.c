@@ -845,7 +845,9 @@ static ScrDyn *bc_emit(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   }
   if (error) {
     ScrDyn *payload = restc ? rest[0] : scr_dyn_undefined();
-    if (scr_dyn_err_instanceof(payload, SCR_ERR_ERROR)) {
+    bool is_error = scr_dyn_err_instanceof_ordinary(payload, SCR_ERR_ERROR);
+    if (scr_exc_pending()) goto fail_events;
+    if (is_error) {
       scr_dyn_throw(scr_dyn_retain(payload));
     } else {
       ScrStr *shown = scr_insp_dyn(payload, 0, 2);

@@ -58,7 +58,11 @@ import {
   sideEffectFreeOptionValue,
   TLS_SERVER_DOCUMENTED_OPTIONS,
 } from "./surfaces.js";
-import { conditionalSpreadOf, foldedStringKeyOf, lowerDynObjectLiteral } from "./expressions/object-literals.js";
+import {
+  conditionalSpreadOf,
+  foldedStringKeyOf,
+  lowerDynObjectLiteral,
+} from "./expressions/object-literals.js";
 import { resultIsDiscarded } from "./call-position.js";
 import { lowerCallbackArg as lowerCallbackArgShared } from "./callback-arg.js";
 import { pairsSnapshotHelper } from "./pairs-snapshot.js";
@@ -8771,8 +8775,11 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
       }
       continue;
     }
-    if (ts.isPropertyAssignment(p) && ts.isComputedPropertyName(p.name) &&
-        foldedStringKeyOf(lowerer, p.name.expression) === null)
+    if (
+      ts.isPropertyAssignment(p) &&
+      ts.isComputedPropertyName(p.name) &&
+      foldedStringKeyOf(lowerer, p.name.expression) === null
+    )
       runtimeKey = true;
     if (
       !(ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) ||

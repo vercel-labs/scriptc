@@ -4243,8 +4243,10 @@ static const ScrH2Sensitive scr_h2_no_sensitive_names = {NULL, NULL, 0, 0};
 
 static ScrArr *scr_h2_dom_sensitive(const ScrDyn *headers, bool *present) {
   if (present != NULL) *present = false;
-  while (headers != NULL && headers->kind == SCR_DYN_PROXY) headers = headers->v.proxy.target;
-  if (headers == NULL || headers->kind != SCR_DYN_OBJ) return NULL;
+  if (headers == NULL ||
+      (headers->kind != SCR_DYN_OBJ && headers->kind != SCR_DYN_PROXY &&
+       headers->kind != SCR_DYN_TYPED_REF))
+    return NULL;
   ScrSym *sym = scr_http2_sensitive_symbol();
   ScrDyn *key = scr_dyn_new_symbol(sym);
   scr_sym_release(sym);

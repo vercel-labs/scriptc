@@ -201,6 +201,69 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       // Every case the fixture prints has an expectation above, so a case
       // added to addon.c without one fails here.
       expect(text.match(/p2b utf8\[[0-9a-f]+\] units=/g) ?? []).toHaveLength(utf8Cases.length);
+      // PR 3: objects, arrays, properties, prototypes, freeze and seal.
+      expect(text).toContain("p3 object set=0 get=1 has=1 own=1 delete=1 after=0");
+      expect(text).toContain("p3 array len=3 is=1 first=7 hole=0 had=1 del=1 gone=0");
+      expect(text).toContain("p3 length by_property=3 by_name=3");
+      expect(text).toContain("p3 numeric set=0 get=0 value=7 has=1 del=1");
+      expect(text).toContain("p3 refused_write status=0 kept=1");
+      expect(text).toContain("p3 symbol_delete status=0 deleted=0 present=1");
+      // The driver's exports inherit an array, so the name walks must cross
+      // a non-object prototype without reinterpreting its element storage.
+      expect(text).toContain("p3 exports_names count=3");
+      expect(text).toContain("p3 all_names count=3");
+      expect(text).toContain("p3 frozen_add status=0 present=0");
+      expect(text).toContain("p3 getter_only status=0 got=9");
+      // The symbol entry is on the array's own table: it is gone after the
+      // delete, and the read answers undefined. A non-configurable one stays.
+      expect(text).toContain("p3 symbol_array status=0 deleted=1 present=0 back=0");
+      expect(text).toContain("p3 symbol_array_fixed status=0 deleted=0 present=1");
+      expect(text).toContain("p3 symbol_undefined present=1");
+      expect(text).toContain("p3 exports_accessor status=0");
+      expect(text).toContain("driver accessor 1");
+      expect(text).toContain("p3 names count=2");
+      expect(text).toContain("p3 define status=0 enumerable=1 all=2");
+      expect(text).toContain("p3 prototype array=6 object=6");
+      expect(text).toContain("p3 freeze kept=1 seal_del=0 still=1");
+      expect(text).toContain("p3 boxed bigint=6 symbol=6");
+      // PR 4: functions, callbacks, this binding, errors and pending
+      // exceptions handled inside a callback and across the boundary.
+      expect(text).toContain("p4 add 5");
+      expect(text).toContain("p4 mul 42");
+      expect(text).toContain("p4 this true");
+      expect(text).toContain("p4 throw E_BOOM boom message true Error");
+      expect(text).toContain("p4 catch Error: kaboom");
+      // Requested-but-absent argument slots read undefined; the callback's
+      // this is converted as JavaScript's sloppy call does; eighteen nested
+      // callbacks unwind without recycling a live parent's scope.
+      expect(text).toContain("p4 pad argc=2 types=0/0");
+      expect(text).toContain("p4 thiskind 6 6 6 6");
+      expect(text).toContain("p4 nest 0");
+      // A coercion that throws reports its type status with the user's
+      // exception left pending, as Node does.
+      expect(text).toContain("p4 coerce_null status=2 pending=1");
+      expect(text).toContain("p4 coerce_undefined status=2 pending=1");
+      expect(text).toContain("p4 coerce_number status=6 pending=1");
+      expect(text).toContain("p4 coerce_string status=3 pending=1");
+      // A second byte outside the lead's range invalidates the lead alone.
+      // These come from the fixture's second table, which labels its cases
+      // p2c so they cannot be confused with the table above.
+      expect(text).toContain("p2c utf8[3] units=3 fffd fffd 0041");
+      expect(text).toContain("p2c utf8[4] units=3 fffd fffd 0041");
+      expect(text).toContain("p2c utf8[5] units=3 fffd fffd 0041");
+      // PR 8: async contexts, callback scopes, async work, and threadsafe functions.
+      expect(text).toContain("p8 make_cb val=11");
+      expect(text).toContain("p8 tsfn_ctx match=1");
+      expect(text).toContain("p8 tsfn_js ctx=9 val=77");
+      expect(text).toContain("p8 work status=0 out=42");
+      expect(text).toContain("p8 tsfn_fin");
+      // PR 7: classes, prototypes, promises, instance data, cleanup hooks, v9/v10 helpers.
+      expect(text).toContain("p7 class inst=1 not=0 nt=1/0 v=42 tag=77");
+      expect(text).toContain("p7 proto a=9 null_proto=1");
+      expect(text).toContain("p7 promise is=1 non=0");
+      expect(text).toContain("p7 env idata=1 mem_delta=1024 fn=0(0) ext=hey,ok");
+      expect(text).toContain("p7 resolved 42");
+      expect(text).toContain("p7 rejected a");
     }
   });
 
@@ -239,6 +302,21 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
     expect(compiled.stdout).toBe(
       "driver error ERR_DLOPEN_FAILED Module did not self-register: '<addon>'.\n",
     );
+  });
+
+  test("a fatal exception is not catchable by the JavaScript caller", async () => {
+    const addon = buildShared("addon.c", "addon");
+    const { binary } = await compiledDriver();
+    const compiled = run(binary, [], { NAPI_MODE: "fatal", NAPI_ADDON: addon });
+    const oracle = nodeRun("fatal", addon);
+    // Node's fatal path escapes a surrounding try/catch, reports the error
+    // and exits with its uncaught code; the compiled program does the same.
+    expect(compiled.exitCode).toBe(1);
+    expect(oracle.exitCode).toBe(1);
+    expect(compiled.stdout).not.toContain("driver caught");
+    expect(oracle.stdout).not.toContain("driver caught");
+    expect(compiled.stderr).toContain("fatal boom");
+    expect(oracle.stderr).toContain("fatal boom");
   });
 
   test("flags 0 is the platform loader's error, as in Node", async () => {
@@ -282,6 +360,28 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
     expect(compiled.exitCode).toBe(0);
     expect(compiled.stdout).toBe(oracle.stdout);
     expect(compiled.stdout).toContain("workers loaded 4");
+  });
+
+  test("a worker's cleanup hook releases its unref'd threadsafe function", async () => {
+    const addon = buildShared("hook-release.c", "hook-release");
+    const outDir = join(cacheRoot, "hook-release");
+    mkdirSync(outDir, { recursive: true });
+    const binary = join(outDir, "hook-release");
+    const result = await compile(join(fixtureDir, "hook-release-main.ts"), {
+      outPath: binary,
+      outDir,
+      sanitize,
+      backend: "llvm",
+    });
+    expect(result.ok, JSON.stringify(result.diagnostics ?? [])).toBe(true);
+    if (!result.ok) return;
+    // The worker exits at once: its env teardown runs the addon's cleanup
+    // hook, which releases a threadsafe function the loop stop must not have
+    // freed. Under the sanitizer that reuse is a process-killing report.
+    const compiled = run(binary, [], { NAPI_ADDON: addon });
+    expect(compiled.exitCode).toBe(0);
+    expect(compiled.stderr).toBe("");
+    expect(compiled.stdout).toBe("worker exited 0\n");
   });
 
   test("the addon unit is linked and exported only for addon programs", async () => {

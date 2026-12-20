@@ -873,6 +873,25 @@ export function emitJsMovedSelfAdd(host: Host, slot: string, suffix: IrExpr): vo
   B.startBlock(done);
 }
 
+/** `binding = js.toDyn(js.add(binding, suffix))` on a boxed (captured) dyn
+ * binding whose suffix runs no code (emitBoxedJsSelfAdd's test), so
+ * evaluating it first reads the binding's value unchanged. scr_js_box_add
+ * stores the sum in the box and returns it +1: a string only the box holds
+ * takes the suffix in its own block, so `result += chunk` inside a closure
+ * is linear instead of copying the whole text on every append. */
+export function emitJsBoxedSelfAdd(host: Host, box: string, suffix: IrExpr): LlValue {
+  const right = host.emitExpr(suffix).name;
+  const out = host.own({
+    name: call(host, "ptr", "scr_js_box_add", [
+      ["ptr", box],
+      ["ptr", right],
+    ]),
+    type: DYN,
+  });
+  host.emitPendingCheck();
+  return out;
+}
+
 /** 32-bit targets: a jsval is a ScrDyn cell, so the conversions to and from
  * dyn are moves and every operator is a runtime call. */
 function emitBoxedJsLibCall(host: Host, e: LibCallExpr): LlValue {

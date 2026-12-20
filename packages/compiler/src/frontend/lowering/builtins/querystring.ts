@@ -20,7 +20,26 @@ import { optionMember } from "./arguments.js";
 
 /** One sep/eq argument: its text when it is a string, or the argument
  * itself for the runtime to convert. */
-type QsSepArg = { text: IrExpr } | { live: IrExpr };
+type QsSepArg = { text: IrExpr } | { live: IrExpr; mayCall: boolean };
+
+function mayCallOnConvert(lowerer: Lowerer, t: IrType): boolean {
+  if (t.kind === "union")
+    return (lowerer.unions.get(t.unionId)?.arms ?? []).some((arm) =>
+      mayCallOnConvert(lowerer, arm),
+    );
+  return !(
+    t.kind === "string" ||
+    t.kind === "f64" ||
+    t.kind === "i64" ||
+    t.kind === "u64" ||
+    t.kind === "bigint" ||
+    t.kind === "bool" ||
+    t.kind === "date" ||
+    t.kind === "undefinedT" ||
+    t.kind === "nullT" ||
+    t.kind === "void"
+  );
+}
 
 /** querystring's sep/eq arguments under Node's falsy rule: an omitted
  * argument, the literal null and the literal undefined mean the default
@@ -73,7 +92,7 @@ function qsSepEqArg(
       },
     };
   }
-  return { live: lowerer.coerceInto(node, v, DYN) };
+  return { live: lowerer.coerceInto(node, v, DYN), mayCall: mayCallOnConvert(lowerer, v.type) };
 }
 
 /** A call's sep and eq as one pair: both through the live channel when
@@ -83,13 +102,15 @@ function qsSepEqPair(
   sepNode: ts.Expression | undefined,
   eqNode: ts.Expression | undefined,
   loc: SrcLoc,
-): { live: boolean; sep: IrExpr; eq: IrExpr } {
+): { live: boolean; mayCall: boolean; sep: IrExpr; eq: IrExpr } {
   const sep = qsSepEqArg(lowerer, sepNode, "&", loc);
   const eq = qsSepEqArg(lowerer, eqNode, "=", loc);
-  if ("text" in sep && "text" in eq) return { live: false, sep: sep.text, eq: eq.text };
+  if ("text" in sep && "text" in eq)
+    return { live: false, mayCall: false, sep: sep.text, eq: eq.text };
   const asDyn = (a: QsSepArg): IrExpr =>
     "text" in a ? { kind: "dynFrom", value: a.text, type: DYN, loc } : a.live;
-  return { live: true, sep: asDyn(sep), eq: asDyn(eq) };
+  const mayCall = ("live" in sep && sep.mayCall) || ("live" in eq && eq.mayCall);
+  return { live: true, mayCall, sep: asDyn(sep), eq: asDyn(eq) };
 }
 
 /** querystring.parse / querystring.decode: the scan runs in the runtime
@@ -362,7 +383,7 @@ export function lowerQuerystringStringifyCall(
     t.kind === "record" ||
     t.kind === "array" ||
     (t.kind === "union" && (lowerer.unions.get(t.unionId)?.arms.some(mutable) ?? false));
-  if ((encoder || sepEq.live) && obj.kind === "dynFrom" && mutable(objV.type))
+  if ((encoder || sepEq.mayCall) && obj.kind === "dynFrom" && mutable(objV.type))
     obj = { ...obj, liveRef: true };
   const fn = `qs.stringify${sepEq.live ? "Live" : ""}${encoder ? "Custom" : ""}` as const;
   const args: IrExpr[] = [obj, sepEq.sep, sepEq.eq];

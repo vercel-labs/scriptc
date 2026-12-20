@@ -42,10 +42,12 @@ static void scr_ads_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
 static void scr_ads_gcfree(void *ptr) {
   ScrAdsStack *s = ptr;
   for (size_t i = 0; i < s->len; i++) {
-    if (!s->items[i].value_traced && s->items[i].value)
-      scr_dyn_consumer_ops_acquire()->release(s->items[i].value);
-    if (!s->items[i].method_traced && s->items[i].method)
-      scr_dyn_consumer_ops_acquire()->release(s->items[i].method);
+    ScrDyn *value = s->items[i].value;
+    ScrDyn *method = s->items[i].method;
+    s->items[i].value = NULL;
+    s->items[i].method = NULL;
+    if (!s->items[i].value_traced && value) scr_dyn_consumer_ops_acquire()->release(value);
+    if (!s->items[i].method_traced && method) scr_dyn_consumer_ops_acquire()->release(method);
   }
   if (!s->parked_error_traced) scr_caught_release(s->parked_error);
   if (!s->parked_result_traced) scr_promise_release(s->parked_result);
@@ -57,8 +59,12 @@ static void scr_ads_gcfree(void *ptr) {
 static void scr_ads_destroy(void *ptr) {
   ScrAdsStack *s = ptr;
   for (size_t i = 0; i < s->len; i++) {
-    if (s->items[i].value) scr_dyn_consumer_ops_acquire()->release(s->items[i].value);
-    if (s->items[i].method) scr_dyn_consumer_ops_acquire()->release(s->items[i].method);
+    ScrDyn *value = s->items[i].value;
+    ScrDyn *method = s->items[i].method;
+    s->items[i].value = NULL;
+    s->items[i].method = NULL;
+    if (value) scr_dyn_consumer_ops_acquire()->release(value);
+    if (method) scr_dyn_consumer_ops_acquire()->release(method);
   }
   s->len = 0;
   scr_caught_release(s->parked_error);
@@ -191,7 +197,7 @@ static void scr_ads_job_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
   if (job->als_traced) visit(job->als, ctx);
 }
 
-static void scr_ads_job_destroy(void *ptr) {
+static void scr_ads_job_gcfree(void *ptr) {
   ScrAdsJob *job = ptr;
   if (!job->stack_traced) scr_dyn_release(job->stack);
   if (!job->parked_traced) scr_dyn_release(job->parked);
@@ -201,14 +207,24 @@ static void scr_ads_job_destroy(void *ptr) {
   scr_cyc_free(job);
 }
 
-static ScrCycType scr_ads_job_type = {&scr_ads_job_trace, &scr_ads_job_destroy, SCR_CYC_KIND_NONE};
+static void scr_ads_job_free(void *ptr) {
+  ScrAdsJob *job = ptr;
+  scr_dyn_release(job->stack);
+  scr_dyn_release(job->parked);
+  scr_caught_release(job->error);
+  scr_promise_release(job->result);
+  scr_als_ctx_release(job->als);
+  scr_cyc_free(job);
+}
+
+static ScrCycType scr_ads_job_type = {&scr_ads_job_trace, &scr_ads_job_gcfree, SCR_CYC_KIND_NONE};
 
 static ScrDyn *scr_ads_box(ScrAdsStack *s);
 
 static void scr_ads_job_release(ScrAdsJob *job) {
   if (--job->rc == 0) {
     scr_cyc_dead(job);
-    scr_ads_job_destroy(job);
+    scr_ads_job_free(job);
   } else {
     scr_cyc_released(job);
   }
@@ -288,7 +304,7 @@ static void scr_ads_step(ScrAdsJob *job) {
     job->result = NULL;
     job->parked = job->stack;
     job->stack = NULL;
-    scr_promise_react_dyn(wait, &scr_ads_reaction, job, job->parked);
+    scr_promise_react_dyn(wait, &scr_ads_reaction, job, NULL);
     scr_promise_release(wait);
     return;
   }

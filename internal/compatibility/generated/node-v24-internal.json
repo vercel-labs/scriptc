@@ -35267,6 +35267,7 @@
           "tests/corpus/fs-dir-dispose.ts",
           "tests/corpus/fs-dir-listing.ts",
           "tests/corpus/fs-promises-watch-overflow.cjs",
+          "tests/corpus/fs-read-file-too-large.mjs",
           "tests/corpus/fs-utf8-stream.cjs",
           "tests/corpus/http-global-proxy-connect-refused.ts",
           "tests/corpus/http-global-proxy-invalid-config.ts",
@@ -35298,6 +35299,7 @@
           "tests/corpus/node-dns-resolver-class.ts",
           "tests/corpus/node24-crypto-kdf-errors.ts",
           "tests/corpus/os-error-codes.cjs",
+          "tests/corpus/package-exports-directory-import/main.mjs",
           "tests/corpus/package-exports-error-codes/main.ts",
           "tests/corpus/process-error-codes.cjs",
           "tests/corpus/process-ipc-surface/main.ts",
@@ -35310,6 +35312,7 @@
           "tests/corpus/stream-to-async-streamable-unreflected.mjs",
           "tests/corpus/stream-to-async-streamable-unreflected.ts",
           "tests/corpus/tls-check-server-identity.ts",
+          "tests/corpus/tls-dhparam-size.mjs",
           "tests/corpus/wasm-streaming-response.ts",
           "tests/corpus/web-stream-readable-untyped.mjs",
           "tests/corpus/worker-cpu-usage.ts",
@@ -36819,7 +36822,8 @@
         "status": "supported",
         "evidence": "compiler-feature:errors.ERR_CRYPTO_INVALID_CURVE",
         "tests": [
-          "tests/corpus/6702-ecdh-errors.js"
+          "tests/corpus/6702-ecdh-errors.js",
+          "tests/corpus/tls-dhparam-size.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -36949,7 +36953,8 @@
         "status": "supported",
         "evidence": "compiler-feature:errors.ERR_CRYPTO_INVALID_KEYTYPE",
         "tests": [
-          "tests/corpus/6702-ecdh-errors.js"
+          "tests/corpus/6702-ecdh-errors.js",
+          "tests/corpus/tls-dhparam-size.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -37230,7 +37235,8 @@
         "status": "supported",
         "evidence": "compiler-feature:errors.ERR_CRYPTO_OPERATION_FAILED",
         "tests": [
-          "tests/corpus/6702-ecdh-errors.js"
+          "tests/corpus/6702-ecdh-errors.js",
+          "tests/corpus/tls-dhparam-size.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -37911,8 +37917,11 @@
       "anchor": "err_fs_file_too_large",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:errors"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_FS_FILE_TOO_LARGE",
+        "tests": [
+          "tests/corpus/fs-read-file-too-large.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -42166,7 +42175,7 @@
       "nodeStability": null,
       "static": {
         "status": "not-implemented",
-        "evidence": "compiler-unmatched:errors"
+        "evidence": "compiler-feature:errors.ERR_TLS_DH_PARAM_SIZE"
       },
       "anchorSource": "exact"
     },
@@ -42746,8 +42755,11 @@
       "anchor": "err_unsupported_dir_import",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:errors"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_UNSUPPORTED_DIR_IMPORT",
+        "tests": [
+          "tests/corpus/package-exports-directory-import/main.mjs"
+        ]
       },
       "anchorSource": "exact"
     },

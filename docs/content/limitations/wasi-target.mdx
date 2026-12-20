@@ -10,3 +10,11 @@ Native runtime localization and thread instances are unsupported.
 Each Wasm instance owns independent state.
 Filesystem access is limited to directories opened by the host; `scriptc run` exposes the current working directory and `/tmp`.
 See [Platform Support](/docs/platforms) for build and run details.
+
+The `wasm32-wasip2` target produces the same WASI Preview 1 module, wrapped after linking into a WASI 0.2 component, so the limits above apply to it unchanged.
+Building needs `wasm-tools` 1.264.0 or newer on `PATH` or in `SCRIPTC_WASM_TOOLS`.
+The preview1 adapters are vendored in `@scriptc/runtime-wasm32-wasi` and checked against their pinned SHA-256 before use, so the build downloads no code.
+Executables become command components that export `wasi:cli/run@0.2.12`.
+Library mode is not available for the component target, because a profile's host-callback imports and exports would need a WIT world that scriptc does not emit; build the `wasm32-wasi` reactor instead.
+The target covers WASI 0.2 only: `wasi:http` and WASI 0.3 are not available from this adapter, and component hosts that need those interfaces need direct component emission.
+`scriptc run` runs a component with wasmtime 50.0.0 or newer on `PATH`, or the path in `SCRIPTC_WASMTIME`.

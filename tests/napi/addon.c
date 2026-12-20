@@ -15,8 +15,10 @@
 
 #ifdef _WIN32
 #define NAPI_FIXTURE_EXPORT __declspec(dllexport)
+#define NAPI_FIXTURE_CTOR __declspec(dllexport)
 #else
 #define NAPI_FIXTURE_EXPORT __attribute__((visibility("default")))
+#define NAPI_FIXTURE_CTOR __attribute__((constructor))
 #endif
 
 typedef struct napi_env__ *napi_env;
@@ -62,6 +64,13 @@ NAPI_FIXTURE_EXPORT int32_t node_api_module_get_api_version_v1(void);
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
 int32_t node_api_module_get_api_version_v1(void) { return 8; }
+
+/* A marker the loader tests read: this runs only when the shared object is
+ * opened, so its absence proves a load stopped before the platform loader. */
+NAPI_FIXTURE_CTOR static void addon_fixture_opened(void) {
+  printf("addon opened\n");
+  fflush(stdout);
+}
 
 napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   uint32_t api = 0;

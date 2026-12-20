@@ -3071,8 +3071,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_arraybuffer(napi_env env,
   if (data != NULL) *data = b->data;
   ScrDyn *ab = scr_array_buffer_from_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, ab);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, ab, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_arraybuffer(
@@ -3088,8 +3087,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_arraybuffer(
   }
   ScrDyn *ab = scr_array_buffer_from_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, ab);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, ab, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_arraybuffer_info(napi_env env,
@@ -3182,8 +3180,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_sharedarraybuffer(nap
   if (data != NULL) *data = b->data;
   ScrDyn *sab = scr_array_buffer_from_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, sab);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, sab, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_external_sharedarraybuffer(
@@ -3199,8 +3196,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_external_sharedarrayb
   }
   ScrDyn *sab = scr_array_buffer_from_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, sab);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, sab, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_is_typedarray(napi_env env, napi_value value,
@@ -3239,8 +3235,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_typedarray(napi_env env,
   if (view == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
   ScrDyn *out = scr_dyn_new_bytes(view);
   scr_bytes_release(view);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_typedarray_info(
@@ -3263,7 +3258,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_typedarray_info(
                        : 0;
   if (arraybuffer != NULL) {
     ScrDyn *ab = scr_array_buffer_from_bytes(b);
-    *arraybuffer = scr_napi_take(env, ab);
+    napi_status status = scr_napi_return_value(env, ab, arraybuffer);
+    if (status != napi_ok) return status;
   }
   return scr_napi_clear_last_error(env);
 }
@@ -3298,8 +3294,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_dataview(napi_env env, si
   if (dv == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
   ScrDyn *out = scr_dyn_new_bytes(dv);
   scr_bytes_release(dv);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_dataview_info(
@@ -3321,7 +3316,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_dataview_info(
                        : 0;
   if (arraybuffer != NULL) {
     ScrDyn *ab = scr_array_buffer_from_bytes(b);
-    *arraybuffer = scr_napi_take(env, ab);
+    napi_status status = scr_napi_return_value(env, ab, arraybuffer);
+    if (status != napi_ok) return status;
   }
   return scr_napi_clear_last_error(env);
 }
@@ -3348,8 +3344,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_buffer(napi_env env, size
   if (data != NULL) *data = b->data;
   ScrDyn *out = scr_dyn_new_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_buffer(
@@ -3366,8 +3361,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_buffer(
   }
   ScrDyn *out = scr_dyn_new_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_buffer_copy(napi_env env, size_t length,
@@ -3383,8 +3377,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_buffer_copy(napi_env env,
   if (result_data != NULL) *result_data = b->data;
   ScrDyn *out = scr_dyn_new_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_buffer_info(napi_env env, napi_value value,
@@ -3422,8 +3415,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_buffer_from_arraybuff
   view->is_buffer = true;
   ScrDyn *out = scr_dyn_new_bytes(view);
   scr_bytes_release(view);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 /* ── Async contexts, callback scopes, async work and TSFNs (PR 8) ─────── */

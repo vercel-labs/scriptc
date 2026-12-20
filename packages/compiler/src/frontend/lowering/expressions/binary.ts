@@ -4972,8 +4972,9 @@ function canBeNonUnitFalsy(type: ts.Type): boolean {
 /** Whether the checker's literal-only type for `node` is only a flow
  * narrowing rather than a value the source fixes at compile time. The fold
  * answers one operand statically, so the operand must be a literal here: see
- * literalValueAt. */
-function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
+ * literalValueAt. A spread uses the same proof for its guard: a narrowed
+ * `false` there does not decide at compile time what the run time flag does. */
+export function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
   // The fold is sound only on a value that IS a compile-time literal at this
   // point: a literal expression, or a const (or a binding nothing in its file
   // writes) whose initializer chain reaches one. A literal-only checker type

@@ -5665,6 +5665,8 @@ export class LlDyn {
             host.declare(`declare ptr @scr_arr_get_ref(ptr, double)`);
             const e = B.tmp();
             B.line(`${e} = call ptr @scr_arr_get_ref(ptr %v, double ${i}) ; +1`);
+            // A shared array conversion can leave another arm in the slot.
+            host.checkArrayElem?.(B, e, elem);
             const conv = B.tmp();
             B.line(`${conv} = call ptr @${this.toDynHelper(elem)}(ptr ${e})`);
             B.line(`call void @scr_dyn_arr_push(ptr ${d}, ptr ${conv})`);

@@ -1997,6 +1997,8 @@ ScrDyn *scr_dyn_typed_ref_own_member(const ScrDyn *d, const char *key, size_t ke
  * util.inspect; NULL when the capsule is not a bound class instance, its
  * class is anonymous, or its prototype was replaced. */
 const ScrStr *scr_dyn_typed_ref_class_name(const ScrDyn *d);
+const char *scr_dyn_typed_ref_class_key(const ScrDyn *d);
+void scr_dyn_typed_class_set_key(const ScrDynTypedClassOps *ops, const char *type_key);
 /* Whether a class instance capsule's class prototype chain defines a
  * method or accessor named key; false for other values. */
 bool scr_dyn_typed_ref_class_has(const ScrDyn *d, const ScrStr *key);

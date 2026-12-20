@@ -112237,6 +112237,7 @@
           "tests/corpus/util-inspect-function-hidden.ts",
           "tests/corpus/util-inspect-options-calls.mjs",
           "tests/corpus/util-inspect-options.ts",
+          "tests/corpus/util-inspect-promise-generator-class.ts",
           "tests/corpus/util-inspect-promise-state.ts",
           "tests/corpus/util-inspect-regexp-hidden.ts",
           "tests/corpus/util-inspect-stylize-options.ts",
@@ -113747,7 +113748,8 @@
           "tests/corpus/util-inspect-colors-escaped-cwd.ts",
           "tests/corpus/util-inspect-compact-true.ts",
           "tests/corpus/util-inspect-options-calls.mjs",
-          "tests/corpus/util-inspect-stylize-options.ts"
+          "tests/corpus/util-inspect-stylize-options.ts",
+          "tests/corpus/util-inspect-promise-generator-class.ts"
         ]
       },
       "anchorSource": "exact"
@@ -113788,7 +113790,8 @@
           "tests/corpus/util-inspect-colors-escaped-cwd.ts",
           "tests/corpus/util-inspect-compact-true.ts",
           "tests/corpus/util-inspect-options-calls.mjs",
-          "tests/corpus/util-inspect-stylize-options.ts"
+          "tests/corpus/util-inspect-stylize-options.ts",
+          "tests/corpus/util-inspect-promise-generator-class.ts"
         ]
       },
       "anchorSource": "exact"

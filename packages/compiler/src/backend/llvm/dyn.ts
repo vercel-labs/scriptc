@@ -40,7 +40,7 @@ import { InternalCompilerError } from "../../errors.js";
  *               FUNC=8 HANDLE=9.
  *   ScrBytes { rc +0; len +8; elem +16; data +24 }.
  *   ScrDynPath { parent, key, index } — the %ScrDynPath type. */
-import type { IrRecordShape, IrType, IrUnionDef } from "../../ir/ir.js";
+import type { IrExpr, IrRecordShape, IrType, IrUnionDef } from "../../ir/ir.js";
 import {
   accessorSlotProp,
   adoptsAtTypedSlot,
@@ -1135,6 +1135,19 @@ export class LlDyn {
   }
 
   /* ── dyn node plumbing ─────────────────────────────────────────────── */
+
+  /** A `dynCheck` whose guarding test already proved the kind of its
+   * value (dynCheck.kindProven): the conversion is a read of the payload,
+   * with no check that could fail. Null for any other check. */
+  provenCheck(e: IrExpr): (IrExpr & { kind: "dynCheck" }) | null {
+    return e.kind === "dynCheck" && e.kindProven === true && e.type.kind === "string" ? e : null;
+  }
+
+  /** The string a dyn node `d` of kind string holds, borrowed from `d`
+   * (the payload slot at +16); a proven check's read. */
+  provenStringPayload(B: BlockBuilder, d: string): string {
+    return this.payloadOf(B, d, "ptr");
+  }
 
   /** Loads a dyn node's kind tag (after the size_t rc word). */
   /** i1: the checked-dynamic value `d` is undefined. */
@@ -4004,6 +4017,16 @@ export class LlDyn {
         B.terminate(`ret ptr ${retained}`);
         break;
       }
+      case "jsval": {
+        // A jsval slot (ir/jsval-fields.ts) keeps the cell under the cell
+        // tag: scr_js_from_dyn consumes the retained cell.
+        const retained = this.retainDyn(B, "%d");
+        host.declare(`declare ptr @scr_js_from_dyn(ptr)`);
+        const r = B.tmp();
+        B.line(`${r} = call ptr @scr_js_from_dyn(ptr ${retained})`);
+        B.terminate(`ret ptr ${r}`);
+        break;
+      }
       case "procStream": {
         host.declare(`declare double @scr_dyn_process_stdio_fd(ptr, ptr)`);
         const r = B.tmp();
@@ -5231,6 +5254,14 @@ export class LlDyn {
         B.terminate(`ret ptr ${r}`);
         break;
       }
+      case "jsval": {
+        // A jsval slot's value as a cell: an immediate is boxed.
+        host.declare(`declare ptr @scr_js_to_dyn_borrow(ptr)`);
+        const r = B.tmp();
+        B.line(`${r} = call ptr @scr_js_to_dyn_borrow(ptr %v)`);
+        B.terminate(`ret ptr ${r}`);
+        break;
+      }
       case "classval": {
         host.declare(`declare ptr @scr_dyn_new_class(ptr, ptr)`);
         const r = B.tmp();
@@ -5634,6 +5665,8 @@ export class LlDyn {
             host.declare(`declare ptr @scr_arr_get_ref(ptr, double)`);
             const e = B.tmp();
             B.line(`${e} = call ptr @scr_arr_get_ref(ptr %v, double ${i}) ; +1`);
+            // A shared array conversion can leave another arm in the slot.
+            host.checkArrayElem?.(B, e, elem);
             const conv = B.tmp();
             B.line(`${conv} = call ptr @${this.toDynHelper(elem)}(ptr ${e})`);
             B.line(`call void @scr_dyn_arr_push(ptr ${d}, ptr ${conv})`);

@@ -84,6 +84,11 @@ typedef __int64 scr_h2_file_off;
 #define SCR_H2_LSEEK lseek
 #define SCR_H2_READ read
 typedef off_t scr_h2_file_off;
+/* No effect on a regular file or a directory; on a FIFO it keeps the open
+ * from waiting for a writer. A libc without the flag keeps the plain open. */
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
 #endif
 
 static void scr_h2_oom(void) {
@@ -805,6 +810,8 @@ struct ScrH2Stream {
   ScrDyn *sent_headers_dom;
   ScrDyn *sent_info_dom;
   ScrDyn *sent_trailers_dom;
+  char *origin;
+  size_t origin_len;
   bool got_trailers;    /* the request/response trailer block arrived */
   ScrNetLs data_ls, end_ls, close_ls, err_ls, resp_ls, aborted_ls, ready_ls,
       trailers_ls, wanttrailers_ls, push_ls, frameerr_ls, headers_ls, continue_ls, timeout_ls;
@@ -830,35 +837,6 @@ struct ScrH2Stream {
   bool dc_closed;          /* the close publish happened */
   bool head_request;       /* the request block's :method was HEAD */
 };
-
-/* The server-side ctx (the ScrHttpSrvCtx shape; `proto` FIRST — the
- * http_ctx alias slot is shared with scr_http.c's parser family). */
-typedef struct ScrH2SrvCtx {
-  int proto; /* SCR_NET_PROTO_H2 */
-  size_t rc;
-  ScrNetLs stream_ls;
-  ScrNetLs session_ls;
-  ScrNetLs request_ls; /* the compat (req, res) listeners — createServer's
-                         * eager handler and server.on("request", ...) */
-  ScrNetLs connect_ls; /* traditional/RFC 8441 CONNECT (req, res) listeners */
-  ScrNetLs session_error_ls; /* server 'sessionError' (err, session) */
-  ScrNetLs timeout_ls;       /* server 'timeout' (session): the server-level
-                              * idle timeout Node's Http2Server applies to each
-                              * accepted session */
-  ScrNetLs check_continue_ls; /* server 'checkContinue' (req, res) */
-  void *http1_ctx;     /* borrowed: owned by the TLS wrapper's inner hook */
-  bool enable_connect_protocol;
-  /* Node's compat dispatch is itself a 'stream' listener, added when the
-   * first 'request' listener is: `compat_pos` 'stream' listeners were
-   * registered before it and run before the (req, res) pair is built. */
-  bool compat_placed;
-  size_t compat_pos;
-  /* The server's live sessions, each +1: server.close() closes them all
-   * (Node's closeAllSessions), and each leaves the list when its socket
-   * closes. */
-  ScrH2Session **sessions;
-  size_t nsessions, sessions_cap;
-} ScrH2SrvCtx;
 
 /* The SETTINGS the API observes (session.localSettings/remoteSettings —
  * Node's record shape; maxHeaderSize aliases maxHeaderListSize). */
@@ -915,6 +893,46 @@ static const ScrH2SettingKey *scr_h2_setting_by_id(uint16_t id) {
   }
   return NULL;
 }
+
+/* One recognized setting of the server's record: the value its frame carries
+ * (present) and that value, 0/1 for the flags. The maxHeaderSize alias takes
+ * the slot after the packed ids. */
+typedef struct {
+  bool present;
+  uint32_t value;
+} ScrH2SettingValue;
+
+/* The server-side ctx (the ScrHttpSrvCtx shape; `proto` FIRST — the
+ * http_ctx alias slot is shared with scr_http.c's parser family). */
+typedef struct ScrH2SrvCtx {
+  int proto; /* SCR_NET_PROTO_H2 */
+  size_t rc;
+  ScrNetLs stream_ls;
+  ScrNetLs session_ls;
+  ScrNetLs request_ls; /* the compat (req, res) listeners — createServer's
+                         * eager handler and server.on("request", ...) */
+  ScrNetLs connect_ls; /* traditional/RFC 8441 CONNECT (req, res) listeners */
+  ScrNetLs session_error_ls; /* server 'sessionError' (err, session) */
+  ScrNetLs timeout_ls;       /* server 'timeout' (session): the server-level
+                              * idle timeout Node's Http2Server applies to each
+                              * accepted session */
+  ScrNetLs check_continue_ls; /* server 'checkContinue' (req, res) */
+  void *http1_ctx;     /* borrowed: owned by the TLS wrapper's inner hook */
+  ScrH2SettingValue settings[SCR_H2_NSETTINGS + 1];
+  ScrH2Settings settings_after;
+  uint8_t settings_payload[SCR_H2_NSETTINGS * 6];
+  size_t settings_len;
+  /* Node's compat dispatch is itself a 'stream' listener, added when the
+   * first 'request' listener is: `compat_pos` 'stream' listeners were
+   * registered before it and run before the (req, res) pair is built. */
+  bool compat_placed;
+  size_t compat_pos;
+  /* The server's live sessions, each +1: server.close() closes them all
+   * (Node's closeAllSessions), and each leaves the list when its socket
+   * closes. */
+  ScrH2Session **sessions;
+  size_t nsessions, sessions_cap;
+} ScrH2SrvCtx;
 
 /* A SETTINGS frame this side sent and the peer has not acknowledged: the
  * local record as it reads once it is (frames are acknowledged in order),
@@ -999,6 +1017,7 @@ struct ScrH2Session {
   int32_t max_created_stream_id;
   /* flow control + peer settings */
   int64_t send_window;
+  int64_t recv_credited;
   uint32_t peer_max_frame;
   uint32_t peer_init_window;
   /* client: the requests whose HEADERS wait for a concurrency slot (+1
@@ -1016,6 +1035,11 @@ struct ScrH2Session {
   bool pings_queued; /* a sweep visit for cancelled pings is queued */
   bool connected;    /* client: the transport is established */
   bool error_emitted;
+  ScrError *teardown_error;
+  bool origin_set_ready;
+  char **origin_set;
+  size_t *origin_set_len;
+  size_t norigin_set, origin_set_cap;
   ScrNetLs stream_ls, close_ls, err_ls, connect_ls, goaway_ls,
       remote_settings_ls, local_settings_ls, ping_ls, altsvc_ls, origin_ls, timeout_ls;
   /* The stream the last lookup by id found (borrowed from `streams`):
@@ -1170,6 +1194,7 @@ static void scr_h2_stream_free(ScrH2Stream *st) {
     c = next;
   }
   free(st->wbuf.data);
+  free(st->origin);
   scr_h2_file_close(st);
   scr_http2_session_release(st->sess);
   scr_als_ctx_release(st->als);
@@ -1241,6 +1266,9 @@ static void scr_h2_session_free(ScrH2Session *s) {
   free(s->authority);
   for (size_t i = 0; i < s->ndeferred; i++) scr_http2_stream_release(s->deferred[i]);
   free(s->deferred);
+  for (size_t i = 0; i < s->norigin_set; i++) free(s->origin_set[i]);
+  free(s->origin_set);
+  free(s->origin_set_len);
   scr_h2_dyntab_free(&s->dec_table);
   if (s->srv) {
     scr_h2_srv_untrack_session(s->srv, s);
@@ -1248,6 +1276,7 @@ static void scr_h2_session_free(ScrH2Session *s) {
   }
   if (s->sock) scr_net_sock_release(s->sock);
   scr_als_ctx_release(s->als);
+  scr_error_release(s->teardown_error);
   free(s);
 #ifdef SCR_RC_AUDIT
   scr_h2_sessions_live--;
@@ -1697,6 +1726,13 @@ static void scr_h2_settings_pending_push(ScrH2Session *s, const ScrH2Settings *a
   s->npending++;
 }
 
+/* The local settings this side has submitted, as a receive-side gate reads
+ * them: nghttp2 applies a submitted frame at once, while localSettings keeps
+ * answering the ACKED record until the peer acknowledges the frame. */
+static const ScrH2Settings *scr_h2_session_submitted_settings(const ScrH2Session *s) {
+  return s->npending > 0 ? &s->pending[s->npending - 1].after : &s->local_settings;
+}
+
 /* Send this side's SETTINGS frame. `max_concurrent_streams` is an advertised
  * limit from the handshake options (0xffffffff = none). The frame's record
  * is the pending entry's `after`: localSettings keeps answering the ACKED
@@ -1744,6 +1780,14 @@ static void scr_h2_send_rst(ScrH2Session *s, int32_t stream_id, uint32_t code) {
 static void scr_h2_send_window_update(ScrH2Session *s, int32_t stream_id, uint32_t inc) {
   uint8_t p[4] = { (uint8_t)(inc >> 24) & 0x7f, (uint8_t)(inc >> 16), (uint8_t)(inc >> 8), (uint8_t)inc };
   scr_h2_send_frame(s, SCR_H2_F_WINDOW_UPDATE, 0, stream_id, p, 4);
+}
+
+static void scr_h2_conn_credit(ScrH2Session *s, uint32_t n) {
+  s->recv_credited += (int64_t)n;
+  if (s->recv_credited >= SCR_H2_DEFAULT_WINDOW / 2) {
+    scr_h2_send_window_update(s, 0, (uint32_t)s->recv_credited);
+    s->recv_credited = 0;
+  }
 }
 
 /* The program consumed n bytes of a stream's body: give the peer that much
@@ -1822,10 +1866,8 @@ static ScrH2Stream *scr_h2_stream_new(ScrH2Session *sess, int32_t id) {
   st->file_fd = -1;
   st->sess = scr_http2_session_retain(sess);
   if (sess->client) st->als = scr_als_capture();
-  st->send_window = sess->peer_init_window ? (int64_t)sess->peer_init_window : SCR_H2_DEFAULT_WINDOW;
-  st->recv_window = sess->local_settings.initial_window_size
-                        ? (int64_t)sess->local_settings.initial_window_size
-                        : SCR_H2_DEFAULT_WINDOW;
+  st->send_window = (int64_t)sess->peer_init_window;
+  st->recv_window = (int64_t)sess->local_settings.initial_window_size;
 #ifdef SCR_RC_AUDIT
   scr_h2_streams_live++;
 #endif
@@ -2564,11 +2606,22 @@ static void scr_h2_stream_fire_error(ScrH2Stream *st) {
     return;
   }
   if (code == 0 || code == 8 || scr_exc_pending()) return;
-  const char *name = scr_h2_code_name(code);
-  char msg[80];
-  int n = name != NULL
-      ? snprintf(msg, sizeof msg, "Stream closed with error code %s", name)
-      : snprintf(msg, sizeof msg, "Stream closed with error code %" PRIu32, code);
+  ScrError *teardown = st->sess != NULL ? st->sess->teardown_error : NULL;
+  char msg[256];
+  int n;
+  if (teardown != NULL && teardown->message != NULL &&
+      teardown->message->len < sizeof msg - 1) {
+    memcpy(msg, teardown->message->data, teardown->message->len);
+    n = (int)teardown->message->len;
+    msg[n] = 0;
+  } else {
+    const char *name = scr_h2_code_name(code);
+    n = name != NULL
+        ? snprintf(msg, sizeof msg, "Stream closed with error code %s", name)
+        : snprintf(msg, sizeof msg, "Stream closed with error code %" PRIu32, code);
+  }
+  ScrError *saved_override = scr_h2_err_override;
+  if (teardown != NULL) scr_h2_err_override = teardown;
   /* A raw stream (no compatibility pair) has no internal error listener in
    * Node, so an unlistened stream error throws there — an empty list here
    * takes the fatal path on purpose. A compatibility stream swallows it
@@ -2594,6 +2647,7 @@ static void scr_h2_stream_fire_error(ScrH2Stream *st) {
     scr_h2_iter_error(st, m);
     scr_str_release(m);
   }
+  scr_h2_err_override = saved_override;
 }
 
 /* The stream's own 'close' listeners, after its 'error' and after the
@@ -2982,20 +3036,7 @@ static void scr_h2_destroy_fallback_tick(ScrClosure *cb) {
   scr_http2_session_release(s);
 }
 
-void scr_http2_session_destroy(ScrH2Session *s) {
-  if (s->destroyed) return;
-  bool alive = scr_h2_sock_alive(s);
-  bool sent_goaway_here = false;
-  /* Node's Http2Session::FinishClose sends GOAWAY(NO_ERROR) when the socket
-   * is established and no GOAWAY has been sent yet. */
-  if (alive && s->preface_done && !scr_net_sock_connecting(s->sock) && !s->goaway_sent) {
-    scr_h2_send_goaway(s, 0 /* NGHTTP2_NO_ERROR */);
-    sent_goaway_here = true;
-  }
-  s->destroyed = true;
-  scr_h2_session_clear_idle_timers(s);
-  scr_h2_session_abort_streams(s, s->goaway_recv ? s->goaway_code
-                                                 : 0 /* NGHTTP2_NO_ERROR */);
+static void scr_h2_session_finish_destroy(ScrH2Session *s, bool alive, bool sent_goaway_here) {
   scr_h2_session_queue_close(s);
   if (alive && s->sock != NULL) {
     ScrNetSocket *sock = s->sock;
@@ -3014,6 +3055,23 @@ void scr_http2_session_destroy(ScrH2Session *s) {
       scr_net_sock_destroy(sock);
     }
   }
+}
+
+void scr_http2_session_destroy(ScrH2Session *s) {
+  if (s->destroyed) return;
+  bool alive = scr_h2_sock_alive(s);
+  bool sent_goaway_here = false;
+  /* Node's Http2Session::FinishClose sends GOAWAY(NO_ERROR) when the socket
+   * is established and no GOAWAY has been sent yet. */
+  if (alive && s->preface_done && !scr_net_sock_connecting(s->sock) && !s->goaway_sent) {
+    scr_h2_send_goaway(s, 0 /* NGHTTP2_NO_ERROR */);
+    sent_goaway_here = true;
+  }
+  s->destroyed = true;
+  scr_h2_session_clear_idle_timers(s);
+  scr_h2_session_abort_streams(s, s->goaway_recv ? s->goaway_code
+                                                 : 0 /* NGHTTP2_NO_ERROR */);
+  scr_h2_session_finish_destroy(s, alive, sent_goaway_here);
 }
 
 void scr_http2_session_close(ScrH2Session *s, ScrClosure *cb /*moves, nullable*/) {
@@ -3092,6 +3150,10 @@ static void scr_h2_stream_wbuf_put(ScrH2Stream *st, const void *data, size_t n) 
 }
 static void scr_h2_fire_altsvc(ScrH2Session *s, ScrStr *alt, ScrStr *origin, double stream_id);
 static void scr_h2_fire_origin(ScrH2Session *s, ScrArr *origins);
+#define SCR_H2_MAX_ORIGIN_SET 128
+static void scr_h2_origin_set_init(ScrH2Session *s);
+static bool scr_h2_origin_set_add(ScrH2Session *s, const char *origin, size_t len);
+static void scr_h2_origin_set_delete(ScrH2Session *s, const char *origin, size_t len);
 /* The requests a concurrency slot held back when a goaway arrived. Node
  * reports them the way it reports a stream the peer refuses: a peer that
  * allows at least one concurrent stream never sends a held block past its
@@ -3231,7 +3293,7 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
        * does: the connection window bounds the session, not a reader, so
        * one stream's unread body must not stall the others. The stream's
        * own credit stays with the data until the program consumes it. */
-      scr_h2_send_window_update(s, 0, (uint32_t)n);
+      scr_h2_conn_credit(s, (uint32_t)n);
       if (st && !st->destroyed) st->recv_unacked += (uint32_t)n;
     }
     if (!st || st->destroyed) break; /* late DATA on a gone stream: drop */
@@ -3320,7 +3382,7 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
                    ((uint32_t)p[off + 4] << 8) | p[off + 5];
       if (id == 0x4) {
         /* INITIAL_WINDOW_SIZE: adjust every open stream by the delta */
-        int64_t delta = (int64_t)v - (int64_t)(s->peer_init_window ? s->peer_init_window : SCR_H2_DEFAULT_WINDOW);
+        int64_t delta = (int64_t)v - (int64_t)s->peer_init_window;
         s->peer_init_window = v;
         s->remote_settings.initial_window_size = v;
         for (size_t i = 0; i < s->nstreams; i++) {
@@ -3541,8 +3603,7 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
      * bounds the rest. A frame that names a stream, or whose last entry
      * runs past the payload, is discarded WHOLE (Node emits nothing for it,
      * not the entries it could read). */
-    if (!scr_http2_session_encrypted(s) || s->origin_ls.n == 0 || stream_id != 0) break;
-    ScrArr *origins = scr_arr_new(SCR_ELEM_STR, 4);
+    if (!s->client || !scr_http2_session_encrypted(s) || stream_id != 0) break;
     size_t off = 0;
     bool complete = true;
     while (off < n) {
@@ -3555,11 +3616,46 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
         complete = false;
         break;
       }
-      scr_arr_push_ref(origins, scr_str_new((const char *)p + off + 2, len));
       off += 2 + len;
     }
-    if (complete) scr_h2_fire_origin(s, origins);
-    scr_arr_release(origins);
+    if (complete) {
+      scr_h2_origin_set_init(s);
+      ScrArr *origins = s->origin_ls.n > 0 ? scr_arr_new(SCR_ELEM_STR, 4) : NULL;
+      off = 0;
+      bool room = true;
+      while (off < n && room) {
+        size_t len = ((size_t)p[off] << 8) | p[off + 1];
+        room = scr_h2_origin_set_add(s, (const char *)p + off + 2, len);
+        if (room && origins != NULL)
+          scr_arr_push_ref(origins, scr_str_new((const char *)p + off + 2, len));
+        off += 2 + len;
+      }
+      if (!room) {
+        if (origins != NULL) scr_arr_release(origins);
+        char text[96];
+        snprintf(text, sizeof text,
+                 "The server sent more ORIGIN frames than the allowed number of %d",
+                 SCR_H2_MAX_ORIGIN_SET);
+        ScrStr *message = scr_str_new(text, strlen(text));
+        ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
+        scr_error_set_code(error, "ERR_HTTP2_TOO_MANY_ORIGINS");
+        scr_str_release(message);
+        s->teardown_error = error;
+        bool alive = scr_h2_sock_alive(s);
+        if (alive) scr_h2_send_goaway(s, 2);
+        s->destroyed = true;
+        scr_h2_session_clear_idle_timers(s);
+        scr_h2_session_abort_streams(s, 2);
+        scr_h2_session_finish_destroy(s, alive, false);
+        scr_h2_session_fail_code(s, text, "ERR_HTTP2_TOO_MANY_ORIGINS");
+        return false;
+      }
+      if (origins != NULL) {
+        scr_h2_fire_origin(s, origins);
+        scr_arr_release(origins);
+      }
+    }
+    if (s->destroyed) return false;
     if (scr_exc_pending()) return false;
     break;
   }
@@ -4052,18 +4148,57 @@ static bool scr_h2_pseudo_allowed(const ScrStr *name) {
   return false;
 }
 
+static bool scr_h2_single_value_field(const ScrStr *name);
+
 static bool scr_h2_regular_names_valid(ScrArr *pairs /*borrowed, nullable*/) {
   size_t n = pairs ? (size_t)scr_arr_len(pairs) : 0;
-  for (size_t i = 0; i + 1 < n; i += 2) {
+  ScrStr **singles = n > 0 ? calloc(n / 2 + 1, sizeof *singles) : NULL;
+  size_t nsingle = 0;
+  if (n > 0 && singles == NULL) scr_h2_oom();
+  bool ok = true;
+  for (size_t i = 0; i + 1 < n && ok; i += 2) {
     ScrStr *name = scr_arr_get_ref(pairs, (double)i);
     ScrStr *value = scr_arr_get_ref(pairs, (double)(i + 1));
+    if (name->len > 0 && name->data[0] != ':' && scr_h2_single_value_field(name)) {
+      bool duplicate = false;
+      for (size_t k = 0; k < nsingle && !duplicate; k++) {
+        if (singles[k]->len != name->len) continue;
+        duplicate = true;
+        for (size_t j = 0; j < name->len && duplicate; j++) {
+          char a = singles[k]->data[j];
+          char b = name->data[j];
+          if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+          if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+          duplicate = a == b;
+        }
+      }
+      if (duplicate) {
+        ScrJsonBuf b;
+        scr_jb_init(&b);
+        scr_jb_puts(&b, "Header field \"");
+        for (size_t k = 0; k < name->len; k++) {
+          char c = name->data[k];
+          scr_jb_putc(&b, c >= 'A' && c <= 'Z' ? (char)(c + 32) : c);
+        }
+        scr_jb_puts(&b, "\" must only have a single value");
+        ScrStr *msg = scr_jb_finish(&b);
+        scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
+                                 "ERR_HTTP2_HEADER_SINGLE_VALUE");
+        scr_str_release(msg);
+        ok = false;
+      } else {
+        singles[nsingle++] = scr_str_retain(name);
+      }
+    }
     bool valid = true;
     /* Node lowercases every key before any check, so the messages below
      * carry the lowercased field name. A pseudo-header is validated first
      * (processHeader's ':' branch): only the fields the specification
      * defines may appear. An empty name is dropped at encoding, as Node
      * drops it; any other name must be an HTTP token. */
-    if (name->len > 0 && name->data[0] == ':' && !scr_h2_pseudo_allowed(name)) {
+    if (!ok) {
+      valid = false;
+    } else if (name->len > 0 && name->data[0] == ':' && !scr_h2_pseudo_allowed(name)) {
       ScrJsonBuf b;
       scr_jb_init(&b);
       scr_jb_putc(&b, '"');
@@ -4107,9 +4242,11 @@ static bool scr_h2_regular_names_valid(ScrArr *pairs /*borrowed, nullable*/) {
     }
     scr_str_release(name);
     scr_str_release(value);
-    if (!valid) return false;
+    if (!valid) ok = false;
   }
-  return true;
+  for (size_t k = 0; k < nsingle; k++) scr_str_release(singles[k]);
+  free(singles);
+  return ok;
 }
 
 /* The implicit date header's text, +1 (the statCheck header record carries
@@ -4476,6 +4613,26 @@ static ScrStr *scr_h2_file_error_message(int err, const char *action, const char
   return m;
 }
 
+/* Node's respondWithFile refusal for a source it will not stream (the
+ * code's error on the stream, then the NGHTTP2_INTERNAL_ERROR reset): a
+ * directory is ERR_HTTP2_SEND_FILE, and any other non-regular source with
+ * an offset or length is ERR_HTTP2_SEND_FILE_NOSEEK, each with Node's own
+ * message. Every other type streams; a FIFO's non-blocking open and path
+ * watch keep the loop off the writer. */
+static void scr_h2_stream_fail_send_file(ScrH2Stream *st, const char *message, const char *code) {
+  ScrStr *m = scr_str_new(message, strlen(message));
+  ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
+  scr_error_set_code(e, code);
+  scr_h2_dc_publish_error_value(st, e);
+  scr_h2_err_override = e;
+  scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
+  scr_h2_err_override = NULL;
+  scr_error_release(e);
+  scr_str_release(m);
+  st->suppress_rst_error = true;
+  scr_h2_stream_reset(st, 2 /* NGHTTP2_INTERNAL_ERROR */);
+}
+
 static void scr_h2_stream_fail_file(ScrH2Stream *st, int err, const char *action,
                                     const char *path, size_t pathlen) {
   const char *name = NULL;
@@ -4747,8 +4904,29 @@ static bool scr_h2_fifo_wait_start(ScrH2Stream *st) {
 static void scr_h2_fifo_wait_cancel(ScrH2Stream *st) { (void)st; }
 #endif
 
-static bool scr_h2_file_pump(ScrH2Stream *st) {
-  if (st->file_fd < 0 || st->file_done) return true;
+static int scr_h2_file_nonblock(ScrH2Stream *st) {
+#if defined(_WIN32)
+  (void)st;
+  return -1;
+#else
+  if (!st->file_eof_mode || st->file_owns_fd) return -1;
+  int flags = fcntl(st->file_fd, F_GETFL);
+  if (flags < 0 || (flags & O_NONBLOCK) != 0) return -1;
+  if (fcntl(st->file_fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+  return flags;
+#endif
+}
+
+static void scr_h2_file_restore_flags(int fd, int flags) {
+#if defined(_WIN32)
+  (void)fd;
+  (void)flags;
+#else
+  if (fd >= 0 && flags >= 0) (void)fcntl(fd, F_SETFL, flags);
+#endif
+}
+
+static bool scr_h2_file_pump_pass(ScrH2Stream *st) {
   ScrH2Session *s = st->sess;
   size_t max_frame = s->peer_max_frame ? s->peer_max_frame : SCR_H2_DEFAULT_MAX_FRAME;
   while (st->file_remaining > 0 && !st->destroyed) {
@@ -4891,6 +5069,15 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
   return true;
 }
 
+static bool scr_h2_file_pump(ScrH2Stream *st) {
+  if (st->file_fd < 0 || st->file_done) return true;
+  int fd = st->file_fd;
+  int flags = scr_h2_file_nonblock(st);
+  bool done = scr_h2_file_pump_pass(st);
+  scr_h2_file_restore_flags(fd, flags);
+  return done;
+}
+
 /* respondWithFile/respondWithFD open, stat and read on a turn of their
  * own (Node's fs callbacks), so a stream 'error' listener registered right
  * after the call hears a missing file instead of the process exiting. */
@@ -4901,6 +5088,9 @@ typedef struct ScrH2FileCall {
   ScrArr *pairs;      /* +1 */
   int fd;             /* the descriptor form's fd */
   double offset, length;
+  /* whether the options spelled offset/length at all: Node refuses a
+   * non-regular source on presence, whatever the value (-1 and NaN too) */
+  bool has_offset, has_length;
   bool wait_trailers;
   ScrDyn *check;      /* +1; the statCheck callable, nullable */
   ScrDyn *on_error;   /* +1; the onError callback, nullable */
@@ -4923,6 +5113,13 @@ static void scr_h2_file_call_release(void *p) {
   free(c);
 }
 
+/* The descriptor a runtime-owned response file keeps must not survive an
+ * exec: a child spawned between the open and a later fcntl would inherit
+ * it, so O_CLOEXEC (POSIX) / _O_NOINHERIT (Windows CRT) is part of the open
+ * itself. O_NONBLOCK keeps opening a FIFO from parking the event-loop
+ * thread until a writer appears; the path watch retries the open, and a
+ * regular file read is unaffected by the flag, so no later clearing is
+ * needed. */
 static int scr_h2_open_read(const char *path) {
 #ifdef _WIN32
   /* _O_NOINHERIT: Node's descriptors are not inherited by spawned children */
@@ -4932,7 +5129,18 @@ static int scr_h2_open_read(const char *path) {
    * O_CLOEXEC keeps the descriptor out of spawned children, and O_NONBLOCK
    * makes a FIFO with no writer answer EAGAIN instead of parking the event
    * loop inside open() (regular files ignore it; the caller retries). */
+#ifdef O_CLOEXEC
   return open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+#else
+  int fd = open(path, O_RDONLY | O_NONBLOCK);
+  /* The libc without O_CLOEXEC: set close-on-exec on the returned
+   * descriptor, the window until the fcntl being the best it allows. */
+  if (fd >= 0) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+  }
+  return fd;
+#endif
 #endif
 }
 
@@ -4998,19 +5206,18 @@ static bool scr_h2_pairs_has(ScrArr *pairs, const char *name) {
   return false;
 }
 
-/* Node's onError: the program's callback answers a failed open/stat
- * instead of a stream 'error'. False when none is set. */
-static bool scr_h2_file_on_error(ScrH2FileCall *c, int err, const char *action, const char *path,
-                                  size_t pathlen) {
+/* Node's onError: the program's callback answers a failure the runtime
+ * reports instead of the stream 'error'. `message` and `code` are borrowed
+ * and reach the program as the Error Node hands it there. False when none
+ * is set. */
+static bool scr_h2_file_on_error_value(ScrH2FileCall *c, ScrStr *message /*borrowed*/,
+                                        const char *code /*borrowed*/) {
   if (c->on_error == NULL || c->on_error->kind == SCR_DYN_NULL ||
       c->on_error->kind == SCR_DYN_UNDEF) {
     return false;
   }
-  const char *code = NULL;
-  ScrStr *m = scr_h2_file_error_message(err, action, path, pathlen, &code);
-  ScrError *e = scr_error_from_event_message(m);
+  ScrError *e = scr_error_from_event_message(message);
   scr_error_set_code(e, code);
-  scr_str_release(m);
   ScrDyn *arg = scr_dyn_from_error(e);
   scr_error_release(e);
   ScrDyn *args[1] = { arg };
@@ -5020,6 +5227,21 @@ static bool scr_h2_file_on_error(ScrH2FileCall *c, int err, const char *action, 
   scr_dyn_release(c->on_error);
   c->on_error = NULL;
   return true;
+}
+
+/* The onError for a failed open/stat: Node's ErrnoException message with the
+ * errno name as the code. False when none is set. */
+static bool scr_h2_file_on_error(ScrH2FileCall *c, int err, const char *action, const char *path,
+                                  size_t pathlen) {
+  if (c->on_error == NULL || c->on_error->kind == SCR_DYN_NULL ||
+      c->on_error->kind == SCR_DYN_UNDEF) {
+    return false;
+  }
+  const char *code = NULL;
+  ScrStr *m = scr_h2_file_error_message(err, action, path, pathlen, &code);
+  bool fired = scr_h2_file_on_error_value(c, m, code);
+  scr_str_release(m);
+  return fired;
 }
 
 static void scr_h2_file_call_defer_ms(ScrH2FileCall *c, double ms);
@@ -5100,7 +5322,7 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
   if (!stat_ok) {
     int err = errno;
     if (owns) scr_h2_close_fd(fd);
-    if (!scr_h2_file_on_error(c, err, "fstat", cpath, cpath != NULL ? strlen(cpath) : 0)) {
+    if (!(owns && scr_h2_file_on_error(c, err, "fstat", cpath, cpath != NULL ? strlen(cpath) : 0))) {
       scr_h2_stream_fail_file(st, err, "fstat", cpath, cpath != NULL ? strlen(cpath) : 0);
     }
     scr_str_utf8_end(owned);
@@ -5108,6 +5330,44 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
     return;
   }
   bool is_file = S_ISREG(info.st_mode);
+  /* Node's doSendFileFD refuses a non-regular source before statCheck when
+   * it is a directory (ERR_HTTP2_SEND_FILE) or when the options carry an
+   * offset or length (ERR_HTTP2_SEND_FILE_NOSEEK: a FIFO, socket or device
+   * cannot seek): the descriptor is closed, and when the options carry
+   * onError the callback answers the refusal, leaving the stream to the
+   * program; otherwise the stream is reset with NGHTTP2_INTERNAL_ERROR.
+   * Every other non-regular source streams, a FIFO included: the open above
+   * is non-blocking and the path watch retries it until a writer connects,
+   * so the event-loop thread never waits in open(). The refusal goes by
+   * the options' presence bits, not the values: Node tests `!== undefined`,
+   * so { offset: -1 } or { offset: NaN } refuses too (an absent offset or
+   * length arrives as -1 with its bit clear). The descriptor form's
+   * descriptor belongs to the caller: its type is not checked here, so
+   * statCheck runs as Node's doSendFD lets it. */
+  bool is_dir = S_ISDIR(info.st_mode);
+  if (owns && !is_file && (is_dir || c->has_offset || c->has_length)) {
+    const char *message = is_dir ? "Directories cannot be sent"
+                                 : "Offset or length can only be specified for regular files";
+    const char *code = is_dir ? "ERR_HTTP2_SEND_FILE" : "ERR_HTTP2_SEND_FILE_NOSEEK";
+    scr_h2_close_fd(fd);
+    /* The FIFO's path watch and cached path belong to this refused source:
+     * release them before onError runs, so a retry on the same stream
+     * (onError answering with another respondWithFile) installs a fresh
+     * watch on its own path instead of reusing this one. No wait job is
+     * outstanding before the source streams, so this only closes the
+     * watch descriptor. */
+    scr_h2_fifo_wait_cancel(st);
+    free(st->fifo_path);
+    st->fifo_path = NULL;
+    ScrStr *refusal = scr_str_new(message, strlen(message));
+    if (!scr_h2_file_on_error_value(c, refusal, code)) {
+      scr_h2_stream_fail_send_file(st, message, code);
+    }
+    scr_str_release(refusal);
+    scr_str_utf8_end(owned);
+    scr_h2_file_call_cleanup(c);
+    return;
+  }
   scr_h2_file_off size = (scr_h2_file_off)info.st_size;
   scr_h2_file_off start = c->offset > 0 ? (scr_h2_file_off)c->offset : 0;
   /* An explicit nonnegative length is the byte budget for every source; a
@@ -5169,6 +5429,13 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
       scr_str_release(clen);
     }
     owned_pairs = scr_h2_dom_to_pairs(hdrs);
+    if (scr_exc_pending()) {
+      scr_dyn_release(hdrs);
+      if (owns) scr_h2_close_fd(fd);
+      scr_str_utf8_end(owned);
+      scr_h2_file_call_cleanup(c);
+      return;
+    }
     pairs = owned_pairs;
     scr_dyn_release(hdrs);
   } else if (owns && is_file) {
@@ -5263,12 +5530,43 @@ static void scr_h2_file_call_defer_ms(ScrH2FileCall *c, double ms) {
 
 static void scr_h2_file_call_defer(ScrH2FileCall *c) { scr_h2_file_call_defer_ms(c, 0); }
 
+/* Node's respondWithFD/respondWithFile entry checks: a destroyed or closed
+ * stream, a response already initiated, then the status a response source
+ * may not carry (204, 205, 304 and a HEAD request have no payload). False
+ * with the exception pending. */
+static bool scr_h2_source_guard(ScrH2Stream *st) {
+  if (st->destroyed || st->api_destroyed || scr_http2_stream_closed(st)) {
+    static const char text[] = "The stream has been destroyed";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "ERR_HTTP2_INVALID_STREAM");
+    return false;
+  }
+  if (st->respond_sent) {
+    static const char text[] = "Response has already been initiated.";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "ERR_HTTP2_HEADERS_SENT");
+    return false;
+  }
+  return true;
+}
+
+static bool scr_h2_source_ready(ScrH2Stream *st, const ScrArr *pairs) {
+  if (!scr_h2_source_guard(st)) return false;
+  int raw_status = scr_h2_pairs_status((ScrArr *)pairs);
+  double status = raw_status > 0 ? (double)raw_status : 200;
+  if (status == 204 || status == 205 || status == 304 || st->head_request) {
+    char msg[96];
+    int n = snprintf(msg, sizeof msg, "Responses with %d status must not have a payload", (int)status);
+    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)n, "ERR_HTTP2_PAYLOAD_FORBIDDEN");
+    return false;
+  }
+  return true;
+}
+
 void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed*/,
                                        ScrArr *pairs /*borrowed, nullable*/, double offset,
-                                       double length, bool wait_trailers,
-                                       ScrDyn *check /*borrowed, nullable*/,
+                                       double length, bool has_offset, bool has_length,
+                                       bool wait_trailers, ScrDyn *check /*borrowed, nullable*/,
                                        ScrDyn *on_error /*borrowed, nullable*/) {
-  if (st->destroyed || st->respond_sent) {
+  if (!scr_h2_source_ready(st, pairs)) {
     return;
   }
   /* Node validates the path synchronously, before any fs work. */
@@ -5285,6 +5583,8 @@ void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed
   c->fd = -1;
   c->offset = offset;
   c->length = length;
+  c->has_offset = has_offset;
+  c->has_length = has_length;
   c->wait_trailers = wait_trailers;
   c->check = check != NULL ? scr_dyn_retain(check) : NULL;
   c->on_error = on_error != NULL ? scr_dyn_retain(on_error) : NULL;
@@ -5292,10 +5592,11 @@ void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed
 }
 
 void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs /*borrowed, nullable*/,
-                                      double offset, double length, bool wait_trailers,
+                                      double offset, double length, bool has_offset,
+                                      bool has_length, bool wait_trailers,
                                       ScrDyn *check /*borrowed, nullable*/,
                                       ScrDyn *on_error /*borrowed, nullable*/) {
-  if (st->destroyed || st->respond_sent) {
+  if (!scr_h2_source_ready(st, pairs)) {
     return;
   }
   ScrH2FileCall *c = calloc(1, sizeof *c);
@@ -5307,6 +5608,8 @@ void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs 
   c->fd = (int)fd;
   c->offset = offset;
   c->length = length;
+  c->has_offset = has_offset;
+  c->has_length = has_length;
   c->wait_trailers = wait_trailers;
   c->check = check != NULL ? scr_dyn_retain(check) : NULL;
   c->on_error = on_error != NULL ? scr_dyn_retain(on_error) : NULL;
@@ -5755,7 +6058,7 @@ static bool scr_h2_single_value_field(const ScrStr *name) {
     "retry-after", "tk", "upgrade-insecure-requests", "user-agent", "x-content-type-options",
   };
   for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
-    if (name->len == strlen(fields[i]) && memcmp(name->data, fields[i], name->len) == 0) return true;
+    if (scr_h2_name_is_ci(name, fields[i])) return true;
   }
   return false;
 }
@@ -5985,7 +6288,7 @@ static bool scr_h2_request_block_valid(const ScrH2Session *s, const ScrH2Headers
       /* RFC 8441: the client may use :protocol only when the SERVER
        * advertised enableConnectProtocol (our local setting) — the
        * client's own SETTINGS says nothing about what it may send. */
-      if (!s->local_settings.enable_connect_protocol) return false;
+      if (!scr_h2_session_submitted_settings(s)->enable_connect_protocol) return false;
       if (protocol->len == 0) return false;
       if (scheme == NULL || scheme->len == 0) return false;
       if (path == NULL || path->len == 0) return false;
@@ -6408,6 +6711,10 @@ static void scr_h2_dispatch_headers(ScrH2Session *s, int32_t stream_id, uint8_t 
   }
   double status = 0;
   ScrArr *pairs = scr_h2_headers_pairs(h, true, &status);
+  if (status == 421 && st->origin != NULL) {
+    scr_h2_origin_set_init(s);
+    scr_h2_origin_set_delete(s, st->origin, st->origin_len);
+  }
   /* Node publishes the client's finish when the response head parses, ahead
    * of the 'response' listeners; `flags` is the block's frame flags. */
   if (scr_h2_dc_active(SCR_H2_DC_CLIENT_FINISH)) {
@@ -6549,12 +6856,12 @@ static void scr_h2_compat_consumed(void *p, size_t n) {
   scr_h2_stream_consume((ScrH2Stream *)p, n);
 }
 
-static void scr_h2_compat_write_info(void *p, double status, ScrStr *const *names,
-                                      ScrStr *const *values, size_t nheaders) {
+static bool scr_h2_compat_write_info(void *p, double status, ScrStr *const *names,
+                                     ScrStr *const *values, size_t nheaders) {
   ScrH2Stream *st = (ScrH2Stream *)p;
   if (st->destroyed || st->close_queued || st->respond_sent ||
       scr_h2_stream_local_closed(st)) {
-    return;
+    return false;
   }
   ScrH2Buf block = {0};
   char stbuf[16];
@@ -6569,6 +6876,7 @@ static void scr_h2_compat_write_info(void *p, double status, ScrStr *const *name
   }
   scr_h2_send_headers(st->sess, st->id, &block, false);
   free(block.data);
+  return true;
 }
 
 static const ScrHttpH2Ops scr_h2_compat_ops = {
@@ -6579,6 +6887,7 @@ static const ScrHttpH2Ops scr_h2_compat_ops = {
   &scr_h2_compat_end,
   &scr_h2_compat_destroy,
   &scr_h2_compat_write_info,
+  &scr_h2_regular_names_valid,
   &scr_h2_compat_consumed,
 };
 
@@ -6895,6 +7204,66 @@ static void scr_h2_socket_set_timeout(ScrNetSocket *sock, double ms) {
 
 static void scr_h2_on_server_established(void *ctx) { scr_h2_fire_server_session(ctx); }
 
+static size_t scr_h2_settings_entry_write(const ScrH2SettingKey *entry, uint32_t value, ScrH2Settings *after,
+                                          uint8_t *payload) {
+  if (after != NULL) {
+    switch (entry->id) {
+    case 0x1: after->header_table_size = value; break;
+    case 0x2: after->enable_push = value != 0; break;
+    case 0x3: after->max_concurrent_streams = value; break;
+    case 0x4: after->initial_window_size = value; break;
+    case 0x5: after->max_frame_size = value; break;
+    case 0x6: after->max_header_list_size = value; break;
+    case 0x8: after->enable_connect_protocol = value != 0; break;
+    }
+  }
+  payload[0] = (uint8_t)(entry->id >> 8);
+  payload[1] = (uint8_t)entry->id;
+  payload[2] = (uint8_t)(value >> 24);
+  payload[3] = (uint8_t)(value >> 16);
+  payload[4] = (uint8_t)(value >> 8);
+  payload[5] = (uint8_t)value;
+  return 6;
+}
+
+
+/* The frame the server's record names, in Node's id order, with maxHeaderSize
+ * overriding maxHeaderListSize as a number. Answers the payload byte count. */
+static size_t scr_h2_srv_settings_build(const ScrH2SrvCtx *srv, ScrH2Settings *after,
+                                        uint8_t *payload) {
+  size_t n = 0;
+  for (size_t k = 0; k < SCR_H2_NSETTINGS; k++) {
+    const ScrH2SettingKey *entry = &SCR_H2_SETTING_KEYS[k];
+    const ScrH2SettingValue *slot = &srv->settings[k];
+    if (entry->id == 0x6 && srv->settings[SCR_H2_NSETTINGS].present)
+      slot = &srv->settings[SCR_H2_NSETTINGS];
+    if (!slot->present) continue;
+    n += scr_h2_settings_entry_write(entry, slot->value, after, payload + n);
+  }
+  return n;
+}
+
+/* Re-derive the cached frame and ACKed record from the server's settings. A
+ * session that never exchanged a header list limit reports 4294967295 for it,
+ * so the record starts where a fresh session's local settings do. */
+static void scr_h2_srv_settings_refresh(ScrH2SrvCtx *srv) {
+  scr_h2_settings_defaults(&srv->settings_after);
+  srv->settings_after.max_header_list_size = 0xffffffffu;
+  srv->settings_len = scr_h2_srv_settings_build(srv, &srv->settings_after, srv->settings_payload);
+}
+
+/* The one createServer knob this unit carries (settings.enableConnectProtocol)
+ * seeds the record the server hands each session it accepts. */
+static void scr_h2_srv_set_connect_protocol(ScrH2SrvCtx *srv, bool enabled) {
+  for (size_t k = 0; k < SCR_H2_NSETTINGS; k++) {
+    if (SCR_H2_SETTING_KEYS[k].id != 0x8) continue;
+    srv->settings[k].present = enabled;
+    srv->settings[k].value = enabled ? 1 : 0;
+    scr_h2_srv_settings_refresh(srv);
+    return;
+  }
+}
+
 static void scr_h2_on_connection(void *ctx, ScrNetSocket *sock) {
   ScrH2SrvCtx *srv = (ScrH2SrvCtx *)ctx;
   ScrH2Session *sess = scr_h2_session_new(false); /* in the listen() context */
@@ -6902,7 +7271,6 @@ static void scr_h2_on_connection(void *ctx, ScrNetSocket *sock) {
   scr_h2_srv_track_session(srv, sess);
   sess->sock = scr_net_sock_retain(sock);
   sess->next_stream_id = 2; /* server-initiated ids are even (push, unused) */
-  sess->local_settings.enable_connect_protocol = srv->enable_connect_protocol;
   scr_net_sock_set_native_reader(sock, &scr_h2_on_data, &scr_h2_on_eof, &scr_h2_on_closed,
                                   sess, &scr_h2_session_ctx_free);
   scr_net_sock_set_native_events(sock, &scr_h2_on_timeout, &scr_h2_on_err);
@@ -6917,7 +7285,9 @@ static void scr_h2_on_connection(void *ctx, ScrNetSocket *sock) {
   if (server_idle_ms > 0) scr_h2_socket_set_timeout(sock, server_idle_ms);
   if (server_idle_ms > 0) scr_h2_srv_timeout_arm(sess, server_idle_ms);
   scr_net_sock_set_h2_bound(sock);
-  scr_h2_send_settings(sess, 0xffffffffu);
+  scr_h2_settings_pending_push(sess, &srv->settings_after, NULL, NULL);
+  scr_h2_send_frame(sess, SCR_H2_F_SETTINGS, 0, 0,
+                    srv->settings_len > 0 ? srv->settings_payload : NULL, srv->settings_len);
   /* 'session' fires in the connection callback, before the connection's
    * first frame. Node's server listens to its own 'connection' (cleartext)
    * or 'secureConnection' (TLS) from its construction and creates the
@@ -6951,6 +7321,7 @@ ScrNetServer *scr_http2_create_server(void) {
    * (the session, not the socket). */
   scr_net_server_enable_http_timeout_surface(s);
   ctx->rc = 1;
+  scr_h2_srv_settings_refresh(ctx);
   scr_net_server_set_native_conn(s, &scr_h2_on_plain_connection, ctx, &scr_h2_srv_ctx_free_v);
   scr_net_server_set_http_ctx(s, ctx);
   scr_net_server_set_proto_settle(s, &scr_h2_srv_ctx_settle);
@@ -6966,7 +7337,7 @@ ScrNetServer *scr_http2_create_server_opts(bool enable_connect_protocol) {
   ScrNetServer *s = scr_http2_create_server();
   ScrH2SrvCtx *ctx = (ScrH2SrvCtx *)scr_net_server_get_http_ctx(s);
   if (ctx != NULL && ctx->proto == SCR_NET_PROTO_H2) {
-    ctx->enable_connect_protocol = enable_connect_protocol;
+    scr_h2_srv_set_connect_protocol(ctx, enable_connect_protocol);
   }
   return s;
 }
@@ -7020,7 +7391,7 @@ ScrNetServer *scr_http2_create_secure_server(const char *cert, size_t cert_len,
   if (!ctx) scr_h2_oom();
   ctx->proto = SCR_NET_PROTO_H2;
   ctx->rc = 1;
-  ctx->enable_connect_protocol = enable_connect_protocol;
+  scr_h2_srv_set_connect_protocol(ctx, enable_connect_protocol);
   scr_net_server_enable_http_timeout_surface(s);
   scr_net_server_set_http_ctx(s, ctx); /* borrowed alias: 'stream'/'session' registration */
   scr_net_server_set_proto_settle(s, &scr_h2_srv_ctx_settle);
@@ -7045,7 +7416,7 @@ ScrNetServer *scr_http2_create_secure_server_allow_http1(
   ctx->proto = SCR_NET_PROTO_H2;
   ctx->rc = 1;
   ctx->http1_ctx = http1_ctx;
-  ctx->enable_connect_protocol = enable_connect_protocol;
+  scr_h2_srv_set_connect_protocol(ctx, enable_connect_protocol);
   scr_net_server_enable_http_timeout_surface(s);
   scr_net_server_set_http_ctx(s, ctx);
   scr_net_server_set_proto_settle(s, &scr_h2_srv_ctx_settle);
@@ -7180,6 +7551,8 @@ static const ScrDyn *scr_h2_settings_view(const ScrDyn *record, ScrDyn **owned);
 static bool scr_h2_settings_validate(const ScrDyn *settings);
 static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after, uint8_t *payload);
 static void scr_h2_received_text(char *out, size_t cap, const ScrDyn *value);
+static void scr_h2_settings_type_error(const ScrDyn *value);
+static bool scr_h2_settings_names_a_setting(const ScrDyn *source);
 
 /* Sends this side's SETTINGS frame from a validated record (NULL leaves the
  * frame empty), recording the local record its ACK brings. */
@@ -7315,6 +7688,27 @@ ScrH2Session *scr_http2_perform_server_handshake_opts(ScrNetSocket *sock /*borro
   return sess;
 }
 
+/* ASCII case-insensitive compare of `n` bytes against a lowercase literal:
+ * the URL parser lowercases the scheme before Node compares it, so
+ * "HTTP://h" is an http authority. */
+static bool scr_h2_scheme_is(const char *s, size_t n, const char *lit) {
+  for (size_t i = 0; i < n; i++) {
+    char ch = s[i];
+    if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+    if (ch != lit[i]) return false;
+  }
+  return lit[n] == '\0';
+}
+
+/* The URL parser's refusal for an authority it cannot hold: Node's bare
+ * "Invalid URL" TypeError, thrown before any socket exists. */
+static ScrH2Session *scr_h2_connect_invalid_url(ScrClosure *cb /*moves, nullable*/) {
+  if (cb) scr_closure_release(cb);
+  static const char text[] = "Invalid URL";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
+  return NULL;
+}
+
 /* http2.connect(authority[, listener]): an http authority dials h2c
  * prior knowledge — the preface and SETTINGS go out immediately (the
  * socket buffers until the dial lands). An httpS authority dials the
@@ -7328,64 +7722,148 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
                                  const char *ca /*borrowed, NULL = none*/, size_t ca_len,
                                  ScrClosure *cb /*moves, nullable*/, ScrH2ConnectFn fn) {
   const char *p = url->data;
-  const char *sep = strstr(p, "://");
-  if (sep == NULL || url->len == 0 || sep == p) {
-    /* Node parses the authority with WHATWG URL rules: an unparsable or
-     * empty one is a bare "Invalid URL" TypeError. */
-    if (cb) scr_closure_release(cb);
-    static const char text[] = "Invalid URL";
-    scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
-    return NULL;
-  }
-  size_t scheme_len = (size_t)(sep - p);
-  bool secure = scheme_len == 5 && memcmp(p, "https", 5) == 0;
-  if (!secure && !(scheme_len == 4 && memcmp(p, "http", 4) == 0)) {
-    if (cb) scr_closure_release(cb);
-    /* Node's ERR_HTTP2_UNSUPPORTED_PROTOCOL: `protocol "ftp:" is
-     * unsupported.` */
-    char msg[96];
-    int n = snprintf(msg, sizeof msg, "protocol \"%.*s:\" is unsupported.",
-                     (int)(scheme_len > 40 ? 40 : scheme_len), p);
-    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)n, "ERR_HTTP2_UNSUPPORTED_PROTOCOL");
-    return NULL;
-  }
-  const char *host = sep + 3;
   const char *end = p + url->len;
+  /* Node hands the authority to `new URL()` and dials what it parsed, so
+   * WHATWG URL parsing decides what is a URL at all: leading and trailing C0
+   * control or space are trimmed, the scheme is read and compared
+   * lowercased, slashes and userinfo the authority carries are skipped, and
+   * a port that is not digits below 65536 or a host the grammar cannot hold
+   * is a bare "Invalid URL" TypeError before any socket exists. The dial's
+   * own validation never decides for an unparsable authority. */
+  while (p < end && (unsigned char)*p <= 0x20) p++;
+  while (end > p && (unsigned char)end[-1] <= 0x20) end--;
+  if (p == end) {
+    return scr_h2_connect_invalid_url(cb);
+  }
+  const char *sep = NULL;
+  for (const char *s = p; s + 2 < end; s++) {
+    if (s[0] == ':' && s[1] == '/' && s[2] == '/') {
+      sep = s;
+      break;
+    }
+  }
+  size_t scheme_len;
+  const char *host;
+  if (sep != NULL) {
+    scheme_len = (size_t)(sep - p);
+    host = sep + 3;
+  } else {
+    /* a scheme spelled without "//": "http:host" is the form the parser
+     * completes to an authority, and "name:rest" under any other scheme is
+     * Node's unsupported-protocol answer. */
+    const char *colon = NULL;
+    for (const char *s = p; s < end; s++) {
+      if (*s == ':') {
+        colon = s;
+        break;
+      }
+    }
+    if (colon == NULL) {
+      return scr_h2_connect_invalid_url(cb);
+    }
+    scheme_len = (size_t)(colon - p);
+    host = colon + 1;
+  }
+  /* the scheme grammar: a letter, then letters, digits, "+", "-" and "." */
+  bool scheme_ok = scheme_len > 0;
+  for (size_t i = 0; scheme_ok && i < scheme_len; i++) {
+    char ch = p[i];
+    bool alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+    scheme_ok = alpha || (i > 0 && ((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' ||
+                                    ch == '.'));
+  }
+  if (!scheme_ok) {
+    return scr_h2_connect_invalid_url(cb);
+  }
+  bool secure = scheme_len == 5 && scr_h2_scheme_is(p, scheme_len, "https");
+  if (!secure && !(scheme_len == 4 && scr_h2_scheme_is(p, scheme_len, "http"))) {
+    /* Node's ERR_HTTP2_UNSUPPORTED_PROTOCOL, the scheme as the parser
+     * lowercases it: `protocol "ftp:" is unsupported.` */
+    char lowered[41];
+    size_t n = scheme_len > 40 ? 40 : scheme_len;
+    for (size_t i = 0; i < n; i++) {
+      char ch = p[i];
+      lowered[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+    }
+    if (cb) scr_closure_release(cb);
+    char msg[96];
+    int m = snprintf(msg, sizeof msg, "protocol \"%.*s:\" is unsupported.", (int)n, lowered);
+    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)m, "ERR_HTTP2_UNSUPPORTED_PROTOCOL");
+    return NULL;
+  }
+  /* WHATWG runs over any "/" and "\" between the scheme and the authority:
+   * "http:///h" names h. */
+  while (host < end && (*host == '/' || *host == '\\')) host++;
+  /* the authority ends at the path, query or fragment */
+  const char *auth_end = host;
+  while (auth_end < end && *auth_end != '/' && *auth_end != '\\' && *auth_end != '?' &&
+         *auth_end != '#') {
+    auth_end++;
+  }
+  /* userinfo ends at the authority's last "@" and is not dialed */
+  const char *at = NULL;
+  for (const char *s = host; s < auth_end; s++) {
+    if (*s == '@') at = s;
+  }
+  if (at != NULL) host = at + 1;
   const char *host_end = host;
-  while (host_end < end && *host_end != ':' && *host_end != '/' && *host_end != '?' &&
-         *host_end != '#') {
-    host_end++;
+  while (host_end < auth_end && *host_end != ':') host_end++;
+  size_t hlen = (size_t)(host_end - host);
+  /* an empty host, or one carrying a character the URL host grammar cannot
+   * hold (a space, a control character, or "#/?:<>@\^|"), is Invalid URL */
+  bool host_ok = hlen > 0;
+  for (size_t i = 0; host_ok && i < hlen; i++) {
+    unsigned char ch = (unsigned char)host[i];
+    if (ch <= 0x20 || ch == 0x7f) {
+      host_ok = false;
+    } else if (ch == '#' || ch == '/' || ch == ':' || ch == '<' || ch == '>' || ch == '?' ||
+               ch == '@' || ch == '\\' || ch == '^' || ch == '|') {
+      host_ok = false;
+    }
+  }
+  if (!host_ok) {
+    return scr_h2_connect_invalid_url(cb);
   }
   double default_port = secure ? 443 : 80;
   double port = default_port;
-  if (host_end < end && *host_end == ':') {
+  if (host_end < auth_end && *host_end == ':') {
+    /* a port is present: WHATWG URL rules — digits only, below 65536 */
     const char *q = host_end + 1;
-    if (q < end && *q != '/' && *q != '?' && *q != '#') {
-      /* a port is present: WHATWG URL rules — digits only, below 65536
-       * (Node rejects anything else as an invalid URL before dialing) */
-      if (*q < '0' || *q > '9') {
-        if (cb) scr_closure_release(cb);
-        static const char text[] = "Invalid URL";
-        scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
-        return NULL;
-      }
+    if (q < auth_end && *q >= '0' && *q <= '9') {
       double parsed = 0;
-      while (q < end && *q >= '0' && *q <= '9') {
+      while (q < auth_end && *q >= '0' && *q <= '9') {
         parsed = parsed * 10 + (*q - '0');
         q++;
       }
-      if ((q < end && *q != '/' && *q != '?' && *q != '#') || parsed > 65535) {
-        if (cb) scr_closure_release(cb);
-        static const char text[] = "Invalid URL";
-        scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
-        return NULL;
+      if (parsed > 65535 || q != auth_end) {
+        return scr_h2_connect_invalid_url(cb);
       }
       port = parsed;
+    } else if (q != auth_end) {
+      return scr_h2_connect_invalid_url(cb);
     }
   }
   ScrH2Session *s = scr_h2_session_new(true);
-  /* :authority — host[:port], the port elided when it is the default */
-  size_t hlen = (size_t)(host_end - host);
+  ScrStr *host_str = scr_str_new(host, hlen);
+  /* Resolve for the dial only (the http client's rule): the TLS wrap below
+   * takes host_str, the NAME, because that is what SNI and verification
+   * must see. */
+  ScrStr *dial_addr = scr_net_blocking_lookup(host_str);
+  ScrNetSocket *sock = scr_net_connect(port, dial_addr, NULL);
+  scr_str_release(dial_addr);
+  if (sock == NULL) {
+    /* The dial failed with its own exception pending (a host that does not
+     * resolve, a port the net layer refuses): there is no socket to install
+     * the reader on, so the half-built session is released and the throw
+     * reaches the caller like every other connect argument error. */
+    scr_str_release(host_str);
+    if (cb) scr_closure_release(cb);
+    scr_http2_session_release(s);
+    return NULL;
+  }
+  /* :authority — host[:port], the port elided when it is the default. The
+   * port was range-checked by the parse above, so the cast to int never
+   * sees an out-of-range value. */
   ScrH2Buf auth = {0};
   scr_h2_buf_put(&auth, host, hlen);
   if (port != default_port) {
@@ -7395,27 +7873,11 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
   }
   scr_h2_buf_u8(&auth, 0); /* NUL-terminate; len tracks the text */
   auth.len--;
-  /* stash the authority in the session's hblock buf slot? No — its own
-   * field: reuse rbuf? Neither: a dedicated malloc. */
-  ScrStr *host_str = scr_str_new(host, hlen);
-  /* Resolve for the dial only (the http client's rule): the TLS wrap below
-   * takes host_str, the NAME, because that is what SNI and verification
-   * must see. */
-  ScrStr *dial_addr = scr_net_blocking_lookup(host_str);
-  ScrNetSocket *sock = scr_net_connect(port, dial_addr, NULL);
-  scr_str_release(dial_addr);
-  if (sock == NULL) {
-    /* the net layer refused the dial (its exception is pending): no socket
-     * to install, and the session goes with it */
-    scr_str_release(host_str);
-    free(auth.data);
-    scr_http2_session_release(s);
-    if (cb) scr_closure_release(cb);
-    return NULL;
-  }
   if (secure) scr_tls_h2_client_wrap(sock, host_str, reject_unauthorized, ca, ca_len);
   scr_str_release(host_str);
   s->sock = sock; /* scr_net_connect returned +1 — the session takes it */
+  /* stash the authority in the session's hblock buf slot? No — its own
+   * field: reuse rbuf? Neither: a dedicated malloc. */
   s->authority = auth.data;
   s->authority_len = auth.len;
   if (cb) scr_net_ls_add(&s->connect_ls, cb, (void *)fn, true);
@@ -7521,6 +7983,22 @@ static ScrDyn *scr_h2_request_headers_dom(ScrH2Session *s, ScrArr *pairs /*borro
   if (authority) scr_str_release(authority);
   if (protocol) scr_str_release(protocol);
   return headers;
+}
+
+static void scr_h2_stream_set_origin(ScrH2Stream *st) {
+  const ScrDyn *scheme = scr_dyn_obj_get(st->sent_headers_dom, ":scheme", 7);
+  const ScrDyn *authority = scr_dyn_obj_get(st->sent_headers_dom, ":authority", 10);
+  if (scheme == NULL || authority == NULL || scheme->kind != SCR_DYN_STR ||
+      authority->kind != SCR_DYN_STR) {
+    return;
+  }
+  ScrH2Buf text = {0};
+  scr_h2_buf_put(&text, scheme->v.str->data, scheme->v.str->len);
+  scr_h2_buf_put(&text, "://", 3);
+  scr_h2_buf_put(&text, authority->v.str->data, authority->v.str->len);
+  free(st->origin);
+  st->origin = text.data;
+  st->origin_len = text.len;
 }
 
 /* A request a session that can no longer open streams answers on the
@@ -7676,6 +8154,7 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
   /* sentHeaders reads back the request block Node would have sent. */
   if (st->sent_headers_dom != NULL) scr_dyn_release(st->sent_headers_dom);
   st->sent_headers_dom = scr_h2_request_headers_dom(s, pairs);
+  scr_h2_stream_set_origin(st);
   st->want_trailers = wait_trailers;
   ScrH2Buf block = {0};
   scr_h2_hpack_encode(&block, ":method", 7, method ? method->data : "GET", method ? method->len : 3);
@@ -8069,6 +8548,82 @@ void scr_http2_session_on_goaway(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrH
 
 /* ── the settings surface ────────────────────────────────────────────── */
 
+/* Node's argument assertion on a settings record: a non-null object that is
+ * not an array. A typed reference is scriptc's record object; null, a
+ * primitive, a function, and an array are not. */
+static bool scr_h2_settings_is_record(const ScrDyn *value) {
+  if (value == NULL) return false;
+  while (value->kind == SCR_DYN_PROXY) value = value->v.proxy.target;
+  return scr_dyn_is_object(value) && value->kind != SCR_DYN_NULL && value->kind != SCR_DYN_ARR;
+}
+
+/* Whether a key the snapshot named is still an own enumerable property: the
+ * copy reads it only then, the spec's [[GetOwnProperty]] step, so a getter
+ * that deletes a later key keeps it out of the copy rather than copying
+ * undefined. */
+static bool scr_h2_settings_key_copyable(const ScrDyn *source, const ScrStr *key) {
+  if (source->kind == SCR_DYN_OBJ) return scr_dyn_obj_enumerable(source, key->data, key->len);
+  ScrDyn *descriptor = scr_dyn_own_descriptor(source, key);
+  if (descriptor == NULL) return false;
+  const ScrDyn *enumerable = descriptor->kind == SCR_DYN_UNDEF
+                                  ? NULL
+                                  : scr_dyn_obj_get(descriptor, "enumerable", 10);
+  bool copyable = enumerable != NULL && scr_dyn_truthy(enumerable);
+  scr_dyn_release(descriptor);
+  return copyable;
+}
+
+/* The record's own string keys for the copy: a plain object's, a typed
+ * record's or a proxy's from own_key_strs_all, and a typed array's indices
+ * and named members from the shared own-property-name walk. */
+static ScrArr *scr_h2_settings_key_snapshot(const ScrDyn *source) {
+  ScrArr *names = scr_dyn_own_key_strs_all(source);
+  if (names != NULL || scr_exc_pending()) return names;
+  ScrArr *out = scr_arr_new(SCR_ELEM_STR, 0);
+  if (source->kind != SCR_DYN_BYTES) {
+    if (scr_h2_settings_names_a_setting(source)) {
+      scr_arr_release(out);
+      scr_h2_settings_type_error(source);
+      return NULL;
+    }
+    return out;
+  }
+  ScrDyn *keys = scr_dyn_get_own_property_names(source); /* +1 */
+  if (keys == NULL) return out;
+  for (size_t i = 0; i < keys->v.arr.len; i++) {
+    const ScrDyn *key = keys->v.arr.items[i];
+    if (key->kind == SCR_DYN_STR) scr_arr_push_ref(out, scr_str_retain(key->v.str));
+  }
+  scr_dyn_release(keys);
+  return out;
+}
+
+static ScrDyn *scr_h2_settings_member_read(const ScrDyn *settings, const char *key, size_t key_len) {
+  if (settings->kind != SCR_DYN_BYTES) return scr_dyn_option_read(settings, key, key_len);
+  ScrStr *name = scr_str_new(key, key_len);
+  ScrDyn *value = scr_dyn_bytes_key_get(settings, name);
+  scr_str_release(name);
+  return value;
+}
+
+static bool scr_h2_settings_names_a_setting(const ScrDyn *source) {
+  static const char *const extra[] = {"maxHeaderSize", "customSettings"};
+  for (size_t i = 0; i < SCR_H2_NSETTINGS; i++) {
+    ScrDyn *value = scr_h2_settings_member_read(source, SCR_H2_SETTING_KEYS[i].key,
+                                                strlen(SCR_H2_SETTING_KEYS[i].key));
+    bool named = value != NULL && value->kind != SCR_DYN_UNDEF;
+    scr_dyn_release(value);
+    if (named) return true;
+  }
+  for (size_t i = 0; i < sizeof extra / sizeof *extra; i++) {
+    ScrDyn *value = scr_h2_settings_member_read(source, extra[i], strlen(extra[i]));
+    bool named = value != NULL && value->kind != SCR_DYN_UNDEF;
+    scr_dyn_release(value);
+    if (named) return true;
+  }
+  return false;
+}
+
 /* A settings record as a plain dynamic object, the way Node's object spread
  * makes one: the record's own enumerable string keys are copied in its own
  * key order and each value is read through a property access (an accessor
@@ -8087,12 +8642,12 @@ static ScrDyn *scr_h2_settings_spread(const ScrDyn *settings) {
     if (view == NULL) return NULL;
     source = view;
   }
-  if (source->kind != SCR_DYN_OBJ) {
+  if (!scr_h2_settings_is_record(source)) {
     ScrDyn *out = scr_dyn_retain((ScrDyn *)source);
     scr_dyn_release(view);
     return out;
   }
-  ScrArr *names = scr_dyn_own_key_strs_all(source); /* +1 */
+  ScrArr *names = scr_h2_settings_key_snapshot(source); /* +1 */
   if (names == NULL) {
     scr_dyn_release(view);
     return NULL;
@@ -8101,8 +8656,8 @@ static ScrDyn *scr_h2_settings_spread(const ScrDyn *settings) {
   size_t count = (size_t)scr_arr_len(names);
   for (size_t i = 0; i < count; i++) {
     ScrStr *key = scr_arr_get_ref(names, (double)i); /* +1 */
-    if (scr_dyn_obj_enumerable(source, key->data, key->len)) {
-      ScrDyn *value = scr_dyn_obj_read(source, key->data, key->len); /* +1 */
+    if (scr_h2_settings_key_copyable(source, key)) {
+      ScrDyn *value = scr_h2_settings_member_read(source, key->data, key->len); /* +1 */
       if (value == NULL || scr_exc_pending()) {
         if (value != NULL) scr_dyn_release(value);
         scr_str_release(key);
@@ -8113,6 +8668,19 @@ static ScrDyn *scr_h2_settings_spread(const ScrDyn *settings) {
     scr_str_release(key);
     if (scr_exc_pending()) break;
   }
+  ScrDyn *symbols = source->kind != SCR_DYN_OBJ || scr_exc_pending()
+                        ? NULL
+                        : scr_dyn_get_own_property_symbols(source); /* +1 */
+  for (size_t i = 0; symbols != NULL && symbols->kind == SCR_DYN_ARR && i < symbols->v.arr.len; i++) {
+    const ScrDyn *symbol = symbols->v.arr.items[i];
+    ScrDynProp prop;
+    if (symbol == NULL || !scr_dyn_own_symbol_prop(source, symbol, &prop) || !prop.enumerable)
+      continue;
+    ScrDyn *value = scr_dyn_symbol_key_get(source, symbol, false); /* +1 */
+    if (value == NULL) break;
+    scr_dyn_release(value);
+  }
+  scr_dyn_release(symbols);
   scr_arr_release(names);
   scr_dyn_release(view);
   if (scr_exc_pending()) {
@@ -8199,7 +8767,7 @@ static void scr_h2_setting_invalid(int kind, const char *key, const ScrDyn *valu
 static bool scr_h2_settings_custom_settings(const ScrDyn *settings) {
   bool defined = false;
   for (int read = 0; read < 2; read++) {
-    ScrDyn *custom = scr_dyn_option_read(settings, "customSettings", 14); /* +1 */
+    ScrDyn *custom = scr_h2_settings_member_read(settings, "customSettings", 14); /* +1 */
     if (custom == NULL) return false; /* a getter threw */
     if (custom->kind != SCR_DYN_UNDEF) defined = true;
     scr_dyn_release(custom);
@@ -8221,22 +8789,22 @@ static bool scr_h2_settings_custom_settings(const ScrDyn *settings) {
  * range is a RangeError, a flag that is not a boolean a TypeError, both
  * ERR_HTTP2_INVALID_SETTING_VALUE. False with the exception pending. */
 static bool scr_h2_settings_validate(const ScrDyn *settings) {
-  if (settings == NULL || settings->kind != SCR_DYN_OBJ) return true;
+  if (settings == NULL || !scr_h2_settings_is_record(settings)) return true;
   if (!scr_h2_settings_custom_settings(settings)) return false;
   size_t order = sizeof SCR_H2_SETTING_VALIDATE_ORDER / sizeof *SCR_H2_SETTING_VALIDATE_ORDER;
   for (size_t i = 0; i < order; i++) {
     const ScrH2SettingKey *entry = scr_h2_setting_by_id(SCR_H2_SETTING_VALIDATE_ORDER[i]);
     size_t key_len = strlen(entry->key);
-    ScrDyn *v = scr_dyn_option_read(settings, entry->key, key_len); /* +1 */
+    ScrDyn *v = scr_h2_settings_member_read(settings, entry->key, key_len); /* +1 */
     if (v == NULL) return false; /* a getter threw */
     if (v->kind == SCR_DYN_UNDEF) {
       scr_dyn_release(v);
     } else if (entry->boolean) {
-      ScrDyn *second = scr_dyn_option_read(settings, entry->key, key_len); /* +1 */
+      ScrDyn *second = scr_h2_settings_member_read(settings, entry->key, key_len); /* +1 */
       scr_dyn_release(v);
       if (second == NULL) return false;
       if (second->kind != SCR_DYN_BOOL) {
-        ScrDyn *shown = scr_dyn_option_read(settings, entry->key, key_len); /* +1 */
+        ScrDyn *shown = scr_h2_settings_member_read(settings, entry->key, key_len); /* +1 */
         if (shown == NULL) {
           scr_dyn_release(second);
           return false;
@@ -8249,7 +8817,7 @@ static bool scr_h2_settings_validate(const ScrDyn *settings) {
       scr_dyn_release(second);
     } else {
       double min = entry->id == 0x5 ? 16384 : 0;
-      bool ok = v->kind == SCR_DYN_NUM && v->v.num >= min && v->v.num <= entry->max;
+      bool ok = v->kind == SCR_DYN_NUM && !(v->v.num < min) && !(v->v.num > entry->max);
       if (!ok) scr_h2_setting_invalid(SCR_ERR_RANGE, entry->key, v);
       scr_dyn_release(v);
       if (!ok) return false;
@@ -8257,10 +8825,10 @@ static bool scr_h2_settings_validate(const ScrDyn *settings) {
     if (entry->id == 0x6) {
       /* maxHeaderSize names the same setting and Node checks it right after
        * maxHeaderListSize, before the flags. */
-      ScrDyn *alias = scr_dyn_option_read(settings, "maxHeaderSize", 13); /* +1 */
+      ScrDyn *alias = scr_h2_settings_member_read(settings, "maxHeaderSize", 13); /* +1 */
       if (alias == NULL) return false;
       if (alias->kind != SCR_DYN_UNDEF &&
-          (alias->kind != SCR_DYN_NUM || !(alias->v.num >= 0) || alias->v.num > 4294967295.0)) {
+          (alias->kind != SCR_DYN_NUM || alias->v.num < 0 || alias->v.num > 4294967295.0)) {
         scr_h2_setting_invalid(SCR_ERR_RANGE, "maxHeaderSize", alias);
         scr_dyn_release(alias);
         return false;
@@ -8300,24 +8868,7 @@ static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after,
       if (v->kind != SCR_DYN_NUM) continue;
       value = scr_to_uint32(v->v.num);
     }
-    if (after != NULL) {
-      switch (entry->id) {
-      case 0x1: after->header_table_size = value; break;
-      case 0x2: after->enable_push = value != 0; break;
-      case 0x3: after->max_concurrent_streams = value; break;
-      case 0x4: after->initial_window_size = value; break;
-      case 0x5: after->max_frame_size = value; break;
-      case 0x6: after->max_header_list_size = value; break;
-      case 0x8: after->enable_connect_protocol = value != 0; break;
-      }
-    }
-    payload[n] = (uint8_t)(entry->id >> 8);
-    payload[n + 1] = (uint8_t)entry->id;
-    payload[n + 2] = (uint8_t)(value >> 24);
-    payload[n + 3] = (uint8_t)(value >> 16);
-    payload[n + 4] = (uint8_t)(value >> 8);
-    payload[n + 5] = (uint8_t)value;
-    n += 6;
+    n += scr_h2_settings_entry_write(entry, value, after, payload + n);
   }
   return n;
 }
@@ -8337,14 +8888,6 @@ static bool scr_h2_settings_guard_snapshot(const ScrDyn *spread) {
   static const char text[] = "HTTP/2 customSettings are not supported yet";
   scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "SC2020");
   return false;
-}
-
-/* Node's argument assertion on a settings record: a non-null object that is
- * not an array. A typed reference is scriptc's record object; null, a
- * primitive, a function, and an array are not. */
-static bool scr_h2_settings_is_record(const ScrDyn *value) {
-  if (value == NULL) return false;
-  return value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_TYPED_REF;
 }
 
 /* Node's ERR_INVALID_ARG_TYPE for a settings argument that is not an object. */
@@ -8415,6 +8958,67 @@ void scr_http2_session_settings(ScrH2Session *s, const ScrDyn *record /*borrowed
   scr_dyn_release(owned);
   scr_h2_settings_pending_push(s, &after, cb, cbfn);
   scr_h2_send_frame(s, SCR_H2_F_SETTINGS, 0, 0, payload, n);
+}
+
+/* Lay one spread copy's recognized members over the server's settings: a
+ * member the copy names takes its packed value (a flag as 0/1, a number
+ * through ToUint32), or drops out of the frame when the value cannot be
+ * packed (undefined, the only kind validation lets through); a member the
+ * copy does not name keeps the value the server already had. */
+static void scr_h2_srv_merge_settings(ScrH2SettingValue *slots, const ScrDyn *spread) {
+  for (size_t k = 0; k <= SCR_H2_NSETTINGS; k++) {
+    const char *key = k < SCR_H2_NSETTINGS ? SCR_H2_SETTING_KEYS[k].key : "maxHeaderSize";
+    bool boolean = k < SCR_H2_NSETTINGS && SCR_H2_SETTING_KEYS[k].boolean;
+    const ScrDyn *value = scr_dyn_obj_get(spread, key, strlen(key));
+    if (value == NULL) continue;
+    ScrH2SettingValue *slot = &slots[k];
+    if (boolean && value->kind == SCR_DYN_BOOL) {
+      slot->present = true;
+      slot->value = value->v.b ? 1 : 0;
+    } else if (!boolean && value->kind == SCR_DYN_NUM) {
+      slot->present = true;
+      slot->value = scr_to_uint32(value->v.num);
+    } else {
+      slot->present = false;
+    }
+  }
+}
+
+/* server.updateSettings([settings]): validate the record, then lay it over the
+ * one the server's options installed for the next accepted session. The merged
+ * settings replace the installed ones only after the copy is complete. */
+void scr_http2_server_update_settings(ScrNetServer *srv, const ScrDyn *record) {
+  ScrH2SrvCtx *ctx = scr_h2_server_ctx(srv);
+  if (ctx == NULL) return;
+  ScrDyn *owned = NULL;
+  const ScrDyn *settings = scr_h2_settings_view(record, &owned);
+  if (settings == NULL && record != NULL) return;
+  if (record != NULL && record->kind != SCR_DYN_UNDEF && !scr_h2_settings_is_record(settings)) {
+    scr_h2_settings_type_error(settings);
+    scr_dyn_release(owned);
+    return;
+  }
+  if (!scr_h2_settings_validate(settings)) {
+    scr_dyn_release(owned);
+    return;
+  }
+  ScrH2SettingValue merged[SCR_H2_NSETTINGS + 1];
+  memcpy(merged, ctx->settings, sizeof merged);
+  ScrDyn *spread = scr_h2_settings_spread(settings);
+  scr_dyn_release(owned);
+  if (spread == NULL && settings != NULL) return;
+  if (!scr_h2_settings_guard_snapshot(spread)) {
+    scr_dyn_release(spread);
+    return;
+  }
+  if (spread != NULL && spread->kind == SCR_DYN_OBJ) scr_h2_srv_merge_settings(merged, spread);
+  scr_dyn_release(spread);
+  memcpy(ctx->settings, merged, sizeof merged);
+  scr_h2_srv_settings_refresh(ctx);
+}
+
+void scr_http2_server_update_settings0(ScrNetServer *srv) {
+  scr_http2_server_update_settings(srv, NULL);
 }
 
 /* http2.getPackedSettings([settings]): the SETTINGS payload of a record, a
@@ -8523,6 +9127,36 @@ ScrDyn *scr_http2_session_settings_get(ScrH2Session *s, bool local) {
 }
 
 bool scr_http2_session_pending_settings_ack(ScrH2Session *s) { return s->npending > 0; }
+
+ScrDyn *scr_http2_session_state(ScrH2Session *s) {
+  ScrDyn *obj = scr_dyn_new_obj();
+  if (s->destroyed || scr_http2_session_connecting(s)) return obj;
+  scr_dyn_obj_set(obj, "effectiveLocalWindowSize", 24,
+                  scr_dyn_new_num((double)SCR_H2_DEFAULT_WINDOW));
+  scr_dyn_obj_set(obj, "effectiveRecvDataLength", 23, scr_dyn_new_num((double)s->recv_credited));
+  scr_dyn_obj_set(obj, "nextStreamID", 12, scr_dyn_new_num((double)s->next_stream_id));
+  scr_dyn_obj_set(obj, "localWindowSize", 15,
+                  scr_dyn_new_num((double)(SCR_H2_DEFAULT_WINDOW - s->recv_credited)));
+  scr_dyn_obj_set(obj, "lastProcStreamID", 16, scr_dyn_new_num((double)s->last_proc_stream_id));
+  scr_dyn_obj_set(obj, "remoteWindowSize", 16, scr_dyn_new_num((double)s->send_window));
+  scr_dyn_obj_set(obj, "outboundQueueSize", 17, scr_dyn_new_num(0));
+  scr_dyn_obj_set(obj, "deflateDynamicTableSize", 23, scr_dyn_new_num(0));
+  scr_dyn_obj_set(obj, "inflateDynamicTableSize", 23, scr_dyn_new_num((double)s->dec_table.size));
+  return obj;
+}
+
+ScrDyn *scr_http2_session_origin_set(ScrH2Session *s) {
+  if (scr_http2_session_connecting(s) || s->destroyed) return scr_dyn_undefined();
+  if (!scr_http2_session_encrypted(s)) return scr_dyn_undefined();
+  scr_h2_origin_set_init(s);
+  ScrDyn *list = scr_dyn_new_arr();
+  for (size_t i = 0; i < s->norigin_set; i++) {
+    ScrStr *origin = scr_str_new(s->origin_set[i], s->origin_set_len[i]);
+    scr_dyn_arr_push(list, scr_dyn_new_str(origin));
+    scr_str_release(origin);
+  }
+  return list;
+}
 
 /* http2.getDefaultSettings() — the constant defaults record. +1. */
 ScrDyn *scr_http2_get_default_settings(void) {
@@ -8908,17 +9542,43 @@ static void scr_h2_dyn_fire_goaway(ScrClosure *cb, double code, double last, Scr
   scr_dyn_release(fn);
 }
 
+static bool scr_h2_dom_headers_like(const ScrDyn *v) {
+  return v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_PROXY || v->kind == SCR_DYN_TYPED_REF;
+}
+
 /* Flatten a dyn headers object into the flat pairs array (numbers via
  * String(n); the :status/:method/... pseudo-headers pass through). */
 static ScrArr *scr_h2_dom_to_pairs(const ScrDyn *headers) {
-  ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, scr_dyn_obj_count(headers) * 2);
-  for (size_t i = 0; i < scr_dyn_obj_count(headers); i++) {
-    ScrDynProp e = scr_dyn_obj_prop_at(headers, i);
-    const ScrDyn *v = e.value;
+  ScrDyn *view = NULL;
+  if (headers->kind == SCR_DYN_TYPED_REF) {
+    view = scr_dyn_typed_ref_materialize((ScrDyn *)headers);
+    if (view == NULL) return NULL;
+    headers = view;
+  }
+  ScrDyn *keys = scr_dyn_obj_keys(headers);
+  if (keys == NULL) {
+    scr_dyn_release(view);
+    return NULL;
+  }
+  size_t nkeys = keys->kind == SCR_DYN_ARR ? keys->v.arr.len : 0;
+  ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, nkeys * 2);
+  for (size_t i = 0; i < nkeys; i++) {
+    const ScrDyn *key = keys->v.arr.items[i];
+    if (key->kind != SCR_DYN_STR) continue;
+    ScrDyn *owned = scr_dyn_obj_read(headers, key->v.str->data, key->v.str->len);
+    if (owned == NULL) {
+      scr_dyn_release(keys);
+      scr_arr_release(pairs);
+      scr_dyn_release(view);
+      return NULL;
+    }
+    const ScrDyn *v = owned;
+    const char *e_key = key->v.str->data;
+    const size_t e_key_len = key->v.str->len;
     ScrStr *vs;
     if (v->kind == SCR_DYN_STR || v->kind == SCR_DYN_NUM) {
       vs = v->kind == SCR_DYN_STR ? scr_str_retain(v->v.str) : scr_f64_to_scrstr(v->v.num);
-      scr_arr_push_ref(pairs, scr_str_new(e.key, e.key_len));
+      scr_arr_push_ref(pairs, scr_str_new(e_key, e_key_len));
       scr_arr_push_ref(pairs, vs);
     } else if (v->kind == SCR_DYN_ARR || v->kind == SCR_DYN_TYPED_REF) {
       /* An array-valued header is one field per element (Node's header
@@ -8933,31 +9593,45 @@ static ScrArr *scr_h2_dom_to_pairs(const ScrDyn *headers) {
           if (item->kind == SCR_DYN_STR) vs = scr_str_retain(item->v.str);
           else if (item->kind == SCR_DYN_NUM) vs = scr_f64_to_scrstr(item->v.num);
           else continue;
-          scr_arr_push_ref(pairs, scr_str_new(e.key, e.key_len));
+          scr_arr_push_ref(pairs, scr_str_new(e_key, e_key_len));
           scr_arr_push_ref(pairs, vs);
         }
       }
       if (view != NULL) scr_dyn_release(view);
     } /* undefined/null header: dropped, Node's stance */
+    scr_dyn_release(owned);
   }
+  scr_dyn_release(keys);
+  scr_dyn_release(view);
   return pairs;
 }
 
 /* endStream from a dyn options object ({ endStream: true }); default d. */
 static void scr_h2_dyn_fire_pairs(ScrClosure *cb, ScrArr *pairs, double flags);
 
-static bool scr_h2_dyn_bool_opt(const ScrDyn *opts, const char *key, bool dflt) {
-  if (opts == NULL || opts->kind != SCR_DYN_OBJ) return dflt;
-  const ScrDyn *v = scr_dyn_obj_get(opts, key, strlen(key));
-  if (v == NULL) return dflt;
-  return v->kind == SCR_DYN_BOOL ? v->v.b : dflt;
+static bool scr_h2_dyn_bool_opt(const ScrDyn *opts, const char *key, bool dflt, bool *ok) {
+  ScrDyn *v = scr_dyn_option_read(opts, key, strlen(key));
+  if (v == NULL) {
+    *ok = !scr_exc_pending();
+    return dflt;
+  }
+  bool value = v->kind == SCR_DYN_BOOL ? v->v.b : dflt;
+  scr_dyn_release(v);
+  *ok = true;
+  return value;
 }
 
-static bool scr_h2_dyn_end_opt(const ScrDyn *opts, bool dflt) {
-  if (opts == NULL || opts->kind != SCR_DYN_OBJ) return dflt;
-  const ScrDyn *e = scr_dyn_obj_get(opts, "endStream", 9);
-  if (e == NULL) return dflt;
-  return e->kind == SCR_DYN_BOOL ? e->v.b : dflt;
+static int scr_h2_dyn_end_opt(const ScrDyn *opts, bool *ok) {
+  ScrDyn *v = scr_dyn_option_read(opts, "endStream", 9);
+  if (v == NULL) {
+    *ok = !scr_exc_pending();
+    return -1;
+  }
+  int value = -1;
+  if (v->kind != SCR_DYN_UNDEF) value = scr_dyn_truthy(v) ? 1 : 0;
+  scr_dyn_release(v);
+  *ok = true;
+  return value;
 }
 
 /* A documented data member this unit does not model: refused by name
@@ -8984,29 +9658,178 @@ static void scr_h2_dyn_not_a_fn(const char *what) {
   scr_throw_error_msg(SCR_ERR_TYPE, msg, (size_t)n);
 }
 
+/* Node's assertIsObject(name, types): undefined passes; null, a primitive
+ * or an array raises ERR_INVALID_ARG_TYPE. */
+static bool scr_h2_dyn_object_arg(const ScrDyn *v, const char *name, const char *types,
+                                  bool arrays) {
+  if (v == NULL || v->kind == SCR_DYN_UNDEF) return true;
+  if (v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_TYPED_REF || v->kind == SCR_DYN_PROXY ||
+      v->kind == SCR_DYN_HANDLE || (arrays && v->kind == SCR_DYN_ARR)) {
+    return true;
+  }
+  scr_dyn_arg_type_fail(name, types, v);
+  return false;
+}
+
+/* Node's `typeof <member> !== 'number'` option check (ERR_INVALID_ARG_VALUE
+ * names the dotted member a property). +1 value, or NULL for one the options
+ * do not carry; *ok is false with the exception pending. */
+static ScrDyn *scr_h2_dyn_number_opt(const ScrDyn *opts, const char *key, bool *ok) {
+  ScrDyn *v = scr_dyn_option_read(opts, key, strlen(key));
+  if (v == NULL) {
+    *ok = !scr_exc_pending();
+    return NULL;
+  }
+  if (v->kind != SCR_DYN_UNDEF && v->kind != SCR_DYN_NUM) {
+    char name[32];
+    snprintf(name, sizeof name, "options.%s", key);
+    scr_dyn_arg_value_fail(name, NULL, v);
+    scr_dyn_release(v);
+    *ok = false;
+    return NULL;
+  }
+  *ok = true;
+  return v;
+}
+
+/* respondWithFD(fd[, headers[, options]]) and respondWithFile(path[, ...]):
+ * Node's argument ladder, then the file source every caller shares. */
+static ScrDyn *scr_h2_dyn_stream_respond_source(ScrH2Stream *st, bool fd_form,
+                                                 ScrDyn *const *args, size_t argc) {
+  if (!scr_h2_source_guard(st)) return NULL;
+  const ScrDyn *opts = argc > 2 ? args[2] : NULL;
+  if (!scr_h2_dyn_object_arg(opts, "options", "of type object", false)) return NULL;
+  bool has_opts = opts != NULL && opts->kind != SCR_DYN_UNDEF;
+  bool ok = true;
+  ScrDyn *offset = has_opts ? scr_h2_dyn_number_opt(opts, "offset", &ok) : NULL;
+  ScrDyn *length = ok && has_opts ? scr_h2_dyn_number_opt(opts, "length", &ok) : NULL;
+  ScrDyn *check = NULL;
+  ScrDyn *on_error = NULL;
+  if (ok && has_opts) {
+    check = scr_dyn_option_read(opts, "statCheck", 9);
+    if (check == NULL) ok = !scr_exc_pending();
+  }
+  if (ok && has_opts && check != NULL && check->kind != SCR_DYN_UNDEF &&
+      check->kind != SCR_DYN_FUNC &&
+      !(check->kind == SCR_DYN_TYPED_REF && scr_dyn_ref_typeof_is(check, "function"))) {
+    scr_dyn_arg_value_fail("options.statCheck", NULL, check);
+    ok = false;
+  }
+  if (ok && has_opts) {
+    on_error = scr_dyn_option_read(opts, "onError", 7);
+    if (on_error == NULL) ok = !scr_exc_pending();
+  }
+  bool wait = ok && has_opts ? scr_h2_dyn_bool_opt(opts, "waitForTrailers", false, &ok) : false;
+  double off = offset != NULL && offset->kind == SCR_DYN_NUM ? offset->v.num : -1;
+  double len = length != NULL && length->kind == SCR_DYN_NUM ? length->v.num : -1;
+  bool has_offset = offset != NULL && offset->kind == SCR_DYN_NUM;
+  bool has_length = length != NULL && length->kind == SCR_DYN_NUM;
+  scr_dyn_release(length);
+  scr_dyn_release(offset);
+  if (!ok) {
+    if (check != NULL) scr_dyn_release(check);
+    if (on_error != NULL) scr_dyn_release(on_error);
+    return NULL;
+  }
+  const ScrDyn *source = argc > 0 ? args[0] : NULL;
+  ScrDyn *fd_value = NULL;
+  ScrStr *path = NULL;
+  if (fd_form) {
+    if (source != NULL && source->kind == SCR_DYN_HANDLE &&
+        source->v.handle.tag == SCR_DYNH_FILE_HANDLE) {
+      fd_value = scr_dyn_option_read(source, "fd", 2);
+      if (fd_value == NULL) goto cleanup;
+    } else if (source != NULL && source->kind == SCR_DYN_NUM) {
+      fd_value = scr_dyn_retain((ScrDyn *)source);
+    } else {
+      scr_dyn_arg_type_fail("fd", "of type number or an instance of FileHandle", source);
+      goto cleanup;
+    }
+    if (fd_value->kind != SCR_DYN_NUM) {
+      scr_dyn_arg_type_fail("fd", "of type number or an instance of FileHandle", fd_value);
+      goto cleanup;
+    }
+  } else if (source != NULL && source->kind == SCR_DYN_STR) {
+    path = scr_str_retain(source->v.str);
+  } else if (source != NULL && source->kind == SCR_DYN_BYTES) {
+    path = scr_bytes_string(source->v.bytes, 0, source->v.bytes->len);
+  } else if (source != NULL && scr_dyn_native_url_is(source)) {
+    path = scr_url_to_path(source->v.handle.ptr);
+    if (path == NULL) goto cleanup;
+  } else {
+    scr_dyn_arg_type_fail("path", "of type string or an instance of Buffer or URL", source);
+    goto cleanup;
+  }
+  const ScrDyn *headers = argc > 1 ? args[1] : NULL;
+  if (!scr_h2_dyn_object_arg(headers, "headers", "an instance of Array or Object", true))
+    goto cleanup;
+  {
+    ScrArr *pairs = headers == NULL || headers->kind == SCR_DYN_UNDEF
+                        ? NULL
+                        : scr_h2_dom_to_pairs(headers);
+    if (scr_exc_pending()) goto cleanup;
+    ScrArr *owned = pairs;
+    if (owned == NULL) {
+      owned = scr_arr_new(SCR_ELEM_STR, 2);
+      pairs = owned;
+    }
+    if (!scr_h2_source_ready(st, pairs)) {
+      scr_arr_release(owned);
+      goto cleanup;
+    }
+    if (fd_form && check != NULL && check->kind != SCR_DYN_UNDEF &&
+        !scr_bytes_validate_off("fd", fd_value->v.num, 2147483647.0)) {
+      scr_arr_release(owned);
+      goto cleanup;
+    }
+    if (fd_form) {
+      scr_http2_stream_respond_with_fd(st, fd_value->v.num, owned, off, len, has_offset,
+                                       has_length, wait, check, on_error);
+    } else {
+      scr_http2_stream_respond_with_file(st, path, owned, off, len, has_offset, has_length,
+                                         wait, check, on_error);
+    }
+    scr_arr_release(owned);
+  }
+cleanup:
+  if (path != NULL) scr_str_release(path);
+  if (fd_value != NULL) scr_dyn_release(fd_value);
+  scr_dyn_release(on_error);
+  scr_dyn_release(check);
+  return NULL;
+}
+
 /* ── stream ops ──────────────────────────────────────────────────────── */
 
 static ScrDyn *scr_h2_dynh_stream_invoke(void *h, ScrDyn *self, const char *method,
                                           ScrDyn *const *args, size_t argc, const char *what) {
   ScrH2Stream *st = (ScrH2Stream *)h;
   if (strcmp(method, "respond") == 0) {
-    ScrArr *pairs = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    if (scr_exc_pending()) return NULL;
     const ScrDyn *opts = argc > 1 ? args[1] : NULL;
-    bool end = scr_h2_dyn_end_opt(opts, false);
-    bool wait = scr_h2_dyn_bool_opt(opts, "waitForTrailers", false);
+    bool ok = true;
+    bool end = scr_h2_dyn_end_opt(opts, &ok) == 1;
+    bool wait = ok ? scr_h2_dyn_bool_opt(opts, "waitForTrailers", false, &ok) : false;
+    if (!ok) {
+      if (pairs) scr_arr_release(pairs);
+      return NULL;
+    }
     scr_http2_stream_respond_wait(st, pairs, end, wait);
     if (pairs) scr_arr_release(pairs);
     return scr_dyn_undefined();
   }
   if (strcmp(method, "additionalHeaders") == 0) {
     /* the informational block; the argument checks throw Node's errors */
-    ScrArr *pairs = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    if (scr_exc_pending()) return NULL;
     scr_http2_stream_additional_headers(st, pairs);
     if (pairs) scr_arr_release(pairs);
     return scr_exc_pending() ? NULL : scr_dyn_undefined();
   }
   if (strcmp(method, "sendTrailers") == 0) {
-    ScrArr *pairs = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    if (scr_exc_pending()) return NULL;
     scr_http2_stream_send_trailers(st, pairs);
     if (pairs) scr_arr_release(pairs);
     return scr_exc_pending() ? NULL : scr_dyn_undefined();
@@ -9092,8 +9915,21 @@ static ScrDyn *scr_h2_dynh_stream_invoke(void *h, ScrDyn *self, const char *meth
     }
     return scr_dyn_retain(self);
   }
+  if (strcmp(method, "respondWithFD") == 0 || strcmp(method, "respondWithFile") == 0) {
+    scr_h2_dyn_stream_respond_source(st, method[12] == 'D', args, argc);
+    return scr_exc_pending() ? NULL : scr_dyn_undefined();
+  }
+  if (strcmp(method, "priority") == 0) {
+    scr_http2_stream_priority(st, argc > 0 ? args[0] : NULL);
+    if (st->destroyed) {
+      static const char text[] = "The stream has been destroyed";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "ERR_HTTP2_INVALID_STREAM");
+      return NULL;
+    }
+    return scr_dyn_undefined();
+  }
   static const char *const unmodeled[] = {
-    "pushStream", "respondWithFD", "respondWithFile", "priority", NULL,
+    "pushStream", NULL,
   };
   for (size_t i = 0; unmodeled[i] != NULL; i++) {
     if (strcmp(method, unmodeled[i]) == 0) {
@@ -9153,13 +9989,17 @@ static ScrDyn *scr_h2_dynh_session_invoke(void *h, ScrDyn *self, const char *met
                                            ScrDyn *const *args, size_t argc, const char *what) {
   ScrH2Session *s = (ScrH2Session *)h;
   if (strcmp(method, "request") == 0) {
-    ScrArr *pairs = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? scr_h2_dom_to_pairs(args[0]) : NULL;
-    double end = -1;
-    if (argc > 1 && args[1]->kind == SCR_DYN_OBJ) {
-      const ScrDyn *e = scr_dyn_obj_get(args[1], "endStream", 9);
-      if (e && e->kind == SCR_DYN_BOOL) end = e->v.b ? 1 : 0;
+    ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    if (scr_exc_pending()) return NULL;
+    const ScrDyn *opts = argc > 1 ? args[1] : NULL;
+    bool ok = true;
+    int end_flag = scr_h2_dyn_end_opt(opts, &ok);
+    bool wait = ok ? scr_h2_dyn_bool_opt(opts, "waitForTrailers", false, &ok) : false;
+    if (!ok) {
+      if (pairs) scr_arr_release(pairs);
+      return NULL;
     }
-    bool wait = scr_h2_dyn_bool_opt(argc > 1 ? args[1] : NULL, "waitForTrailers", false);
+    double end = (double)end_flag;
     ScrH2Stream *st = scr_http2_session_request(s, pairs, end, wait);
     if (pairs) scr_arr_release(pairs);
     if (st == NULL) return NULL; /* pending exception */
@@ -9291,8 +10131,8 @@ static ScrDyn *scr_h2_dynh_session_get(void *h, const char *key, size_t key_len)
     return d;
   }
   if (strcmp(key, "connecting") == 0) return scr_dyn_new_bool(scr_http2_session_connecting(s));
-  static const char *const unmodeled[] = { "originSet", "state", NULL };
-  scr_h2_dyn_refuse_read(key, unmodeled, "Http2Session");
+  if (strcmp(key, "state") == 0) return scr_http2_session_state(s);
+  if (strcmp(key, "originSet") == 0) return scr_http2_session_origin_set(s);
   return NULL;
 }
 
@@ -9336,6 +10176,99 @@ static ScrStr *scr_h2_origin_canonical(ScrStr *origin /*borrowed*/) {
 
 static bool scr_h2_origin_is_null(const ScrStr *origin) {
   return origin->len == 4 && memcmp(origin->data, "null", 4) == 0;
+}
+
+static bool scr_h2_origin_set_has(const ScrH2Session *s, const char *origin, size_t len) {
+  for (size_t i = 0; i < s->norigin_set; i++) {
+    if (s->origin_set_len[i] == len && memcmp(s->origin_set[i], origin, len) == 0) return true;
+  }
+  return false;
+}
+
+static void scr_h2_origin_set_push(ScrH2Session *s, const char *origin, size_t len) {
+  if (s->norigin_set == s->origin_set_cap) {
+    size_t cap = s->origin_set_cap ? s->origin_set_cap * 2 : 4;
+    char **grown = realloc(s->origin_set, cap * sizeof *grown);
+    if (grown == NULL) scr_h2_oom();
+    s->origin_set = grown;
+    size_t *lens = realloc(s->origin_set_len, cap * sizeof *lens);
+    if (lens == NULL) scr_h2_oom();
+    s->origin_set_len = lens;
+    s->origin_set_cap = cap;
+  }
+  char *copy = malloc(len + 1);
+  if (copy == NULL) scr_h2_oom();
+  if (len != 0) memcpy(copy, origin, len);
+  copy[len] = 0;
+  s->origin_set[s->norigin_set] = copy;
+  s->origin_set_len[s->norigin_set] = len;
+  s->norigin_set++;
+}
+
+static bool scr_h2_origin_set_add(ScrH2Session *s, const char *origin, size_t len) {
+  if (s->norigin_set >= SCR_H2_MAX_ORIGIN_SET) return false;
+  if (!scr_h2_origin_set_has(s, origin, len)) scr_h2_origin_set_push(s, origin, len);
+  return true;
+}
+
+static void scr_h2_origin_set_delete(ScrH2Session *s, const char *origin, size_t len) {
+  for (size_t i = 0; i < s->norigin_set; i++) {
+    if (s->origin_set_len[i] == len && memcmp(s->origin_set[i], origin, len) == 0) {
+      free(s->origin_set[i]);
+      memmove(s->origin_set + i, s->origin_set + i + 1,
+              (s->norigin_set - i - 1) * sizeof *s->origin_set);
+      memmove(s->origin_set_len + i, s->origin_set_len + i + 1,
+              (s->norigin_set - i - 1) * sizeof *s->origin_set_len);
+      s->norigin_set--;
+      return;
+    }
+  }
+}
+
+static ScrStr *scr_h2_conn_origin(ScrH2Session *s) {
+  if (s->sock == NULL) return NULL;
+  ScrStr *host = scr_net_sock_servername(s->sock);
+  bool v6 = false;
+  if (host == NULL) {
+    host = scr_net_sock_remote_address(s->sock);
+    if (host == NULL) return NULL;
+    ScrStr *family = scr_net_sock_remote_family(s->sock);
+    v6 = family != NULL && family->len == 4 && memcmp(family->data, "IPv6", 4) == 0;
+    scr_str_release(family);
+  }
+  double port = scr_net_sock_remote_port(s->sock);
+  ScrH2Buf text = {0};
+  scr_h2_buf_put(&text, "https://", 8);
+  if (v6) scr_h2_buf_put(&text, "[", 1);
+  scr_h2_buf_put(&text, host->data, host->len);
+  if (v6) scr_h2_buf_put(&text, "]", 1);
+  if (port == port) {
+    char digits[16];
+    int n = snprintf(digits, sizeof digits, ":%d", (int)port);
+    scr_h2_buf_put(&text, digits, (size_t)n);
+  }
+  scr_str_release(host);
+  ScrStr *raw = scr_str_new(text.data, text.len);
+  free(text.data);
+  ScrDyn *parsed = scr_url_parse(raw);
+  scr_str_release(raw);
+  if (parsed->kind == SCR_DYN_NULL) {
+    scr_dyn_release(parsed);
+    return NULL;
+  }
+  ScrStr *canonical = scr_url_origin((ScrUrl *)parsed->v.handle.ptr);
+  scr_dyn_release(parsed);
+  return canonical;
+}
+
+static void scr_h2_origin_set_init(ScrH2Session *s) {
+  if (s->origin_set_ready) return;
+  s->origin_set_ready = true;
+  if (!scr_http2_session_encrypted(s)) return;
+  ScrStr *own = scr_h2_conn_origin(s);
+  if (own == NULL) return;
+  scr_h2_origin_set_push(s, own->data, own->len);
+  scr_str_release(own);
 }
 
 /* The "origin" member of an object argument (a URL answers its origin

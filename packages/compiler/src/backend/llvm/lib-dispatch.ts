@@ -38,6 +38,8 @@ import { emitInlineAtomicsOp } from "./expr-bytes.js";
 import { regexLiteralCaptures } from "./regex-matchers.js";
 import { registerReplay } from "./emit-journal.js";
 import { RECORD_SOURCES_GATE } from "./alloc.js";
+import { emitNativeIntLibCall } from "./native-ints.js";
+import { emitRetargetedTransferCheck } from "./expr-containers.js";
 
 /** ScrDyn.v.typed_ref.type_key_len: the low 27 bits of its bit-field word. */
 const TYPE_KEY_LEN_MASK = (1 << 27) - 1;
@@ -233,6 +235,9 @@ export function emitIoLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue
 
 export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   const B = host.B;
+  // Native integer conversions are register operations, not runtime calls.
+  const nativeInt = emitNativeIntLibCall(host, e);
+  if (nativeInt !== null) return nativeInt;
   // The generic emitter registrations queue the maxListeners leak warning
   // for the next tick like emitter.on (lib-process.ts).
   if (e.fn === "emitter.onFlex" || e.fn === "emitter.onAny") host.usesTimers = true;
@@ -1654,6 +1659,9 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   /* A stream constructed in the main body completes its open on the loop
    * and emits from there: the loop must run even with no other async work. */
   if (e.fn === "fs.utf8StreamNew") host.needsLoop = true;
+  if (e.fn === "assert.rejectsValue") host.needsLoop = true;
+  if (e.fn === "webcrypto.keyObjectFrom" || e.fn === "webcrypto.keyObjectToCryptoKey")
+    host.needsLoop = true;
   // A Promise static with a foreign constructor creates promises whose
   // jobs and unhandled-rejection accounting need the event loop.
   if (e.fn === "promise.genericStatic") host.usesPromises = true;
@@ -1952,6 +1960,10 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       return host.emitGenericLibCall(e);
     case "sea":
       return emitSeaLibCall(host, e);
+    case "int":
+      // Native integer conversions: the register operations emit inline and
+      // the BigInt/text ones through their symbols (emitGenericLibCall).
+      return host.emitGenericLibCall(e);
     case "collection":
     case "record":
     case "closure":
@@ -1974,6 +1986,10 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     // %Iterator% and %Iterator.prototype% (scr_js_iterator.c).
     case "iterator":
       return host.emitGenericLibCall(e);
+    // The generator runtime's own hooks (scr_async.c): plain runtime calls
+    // with no special ABI.
+    case "gen":
+      return host.emitGenericLibCall(e);
     case "webstream":
       // A stream's start, pull and cancel steps run as promise jobs, so
       // a program with the classes runs its event loop.
@@ -1982,6 +1998,9 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     case "sourceMap":
       // node:module's SourceMap construction and instanceof (scr_source_map.c):
       // fixed-arity checked-dynamic entry points with no special emission.
+      return host.emitGenericLibCall(e);
+    case "traceback":
+      // Captured stack frames: a plain runtime call with no special ABI.
       return host.emitGenericLibCall(e);
     case "test":
       return emitTestLibCall(host, e);
@@ -2130,6 +2149,9 @@ function emitPromiseAllTuple(host: LlvmEmitterContext, e: LibCallExpr): LlValue 
   host.declare(`declare double @scr_arr_len(ptr)`);
   if (entriesT.kind !== "array")
     throw new InternalCompilerError("llvm emitter bug: promise.allTuple entries");
+  // The combinator reads every entry as a promise: a shared array
+  // (arrayRetype) may hold another arm of its union view.
+  emitRetargetedTransferCheck(host, entries.name, entriesT, entriesT.elem);
   const len = B.tmp();
   const cap = B.tmp();
   B.line(`${len} = call double @scr_arr_len(ptr ${entries.name})`);

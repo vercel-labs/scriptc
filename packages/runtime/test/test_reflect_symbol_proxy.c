@@ -14,6 +14,7 @@
  * because a compiled program can only observe their effects.
  */
 #include "scr_runtime.h"
+#include "scr_dyn_proxy_ops.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -1611,6 +1612,7 @@ static void to_string_tag_tests(void) {
 
 int main(void) {
   scr_init();
+  scr_dyn_proxy_install();
   receiver_tests();
   nonextensible_receiver_tests();
   set_trap_tests();

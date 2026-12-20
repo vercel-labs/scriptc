@@ -61,8 +61,8 @@ const ALLOWED = new Map<string, string>([
   ],
   ["scr_intl.c:scr_intl_i18n_install", "the ICU capability entry (the unit links only with Intl)"],
   [
-    "scr_js_wrapper.c:scr_js_wrapper_install_proto_hook",
-    "a primitive wrapper's prototype hook, read before any wrapper exists",
+    "scr_js_wrapper.c:scr_js_wrapper_install_hooks",
+    "a primitive wrapper's prototype and message hooks, read before any wrapper exists",
   ],
   ["scr_lib.c:scr_text_huge_pages", "process state only: the text segment's huge-page decision"],
   ["scr_lib.c:scr_uptime_anchor_init", "process state only: the process uptime anchor"],

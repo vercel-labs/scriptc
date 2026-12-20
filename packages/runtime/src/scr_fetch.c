@@ -79,6 +79,7 @@ enum {
   SF_COLLECT_BYTES,
   SF_COLLECT_ARRAY_BUFFER,
   SF_COLLECT_BLOB,
+  SF_COLLECT_WASM,
 };
 
 enum {
@@ -98,6 +99,9 @@ struct SfCollector {
    * none). The type is read from it when the read settles, as the body
    * readers do: a Content-Type set after the call applies. */
   SfHeaders *blob_headers;
+  size_t limit;
+  bool has_limit;
+  bool overflow;
 };
 
 static SfHeaders *sf_headers_retain(SfHeaders *h);
@@ -546,8 +550,16 @@ static SfSignal *sf_signal_retain(SfSignal *s) {
   return s;
 }
 
-static void sf_signal_release(SfSignal *s);
+typedef struct SfSignalDependency SfSignalDependency;
+struct SfSignalDependency {
+  SfSignal *source;    /* kept alive by the dependent's direct inputs */
+  SfSignal *dependent; /* weak; unlinks the edge before releasing inputs */
+  SfSignalDependency *next_source;
+  SfSignalDependency *prev_dependent;
+  SfSignalDependency *next_dependent;
+};
 
+#ifndef SCR_FETCH_SIGNAL_ONLY
 static void sf_watch_free(SfSignalWatch *w) {
   if (!w) return;
   if (w->source) {
@@ -560,14 +572,20 @@ static void sf_watch_free(SfSignalWatch *w) {
   }
   free(w);
 }
+#endif
 
 static void sf_signal_release(SfSignal *s) {
   if (!s || --s->rc > 0) return;
-  for (size_t i = 0; i < s->source_count; i++) {
-    sf_watch_free(s->source_watches[i]);
-    sf_signal_release(s->sources[i]);
+  while (s->dependencies) {
+    SfSignalDependency *d = s->dependencies;
+    s->dependencies = d->next_source;
+    if (d->prev_dependent) d->prev_dependent->next_dependent = d->next_dependent;
+    else d->source->dependents = d->next_dependent;
+    if (d->next_dependent) d->next_dependent->prev_dependent = d->prev_dependent;
+    else d->source->dependents_tail = d->prev_dependent;
+    free(d);
   }
-  free(s->source_watches);
+  for (size_t i = 0; i < s->source_count; i++) sf_signal_release(s->sources[i]);
   free(s->sources);
   scr_et_core_drop(&s->core);
   sf_signal_drop_reason(s);
@@ -581,6 +599,7 @@ static void sf_signal_release_v(void *p) {
   sf_signal_release((SfSignal *)p);
 }
 
+#ifndef SCR_FETCH_SIGNAL_ONLY
 static SfSignalWatch *sf_signal_watch(SfSignal *source, void *owner,
                                      void (*fire)(SfSignalWatch *,
                                                   SfSignal *)) {
@@ -593,6 +612,7 @@ static SfSignalWatch *sf_signal_watch(SfSignal *source, void *owner,
   source->watchers = w;
   return w;
 }
+#endif
 
 /* runAbort: a trusted 'abort' Event through the signal's EventTarget. */
 static void sf_signal_dispatch_abort(SfSignal *s) {
@@ -603,9 +623,8 @@ static void sf_signal_dispatch_abort(SfSignal *s) {
   scr_dyn_release(event);
 }
 
-static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
-                                 ScrError *error_reason) {
-  if (s->aborted) return;
+static void sf_signal_mark_aborted(SfSignal *s, ScrDyn *reason,
+                                   ScrError *error_reason) {
   s->aborted = true;
   if (reason && reason->kind == SCR_DYN_HANDLE &&
       reason->v.handle.ptr == s &&
@@ -618,6 +637,9 @@ static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
     sf_signal_track_reason(s);
   }
   s->error_reason = error_reason ? scr_error_retain(error_reason) : NULL;
+}
+
+static void sf_signal_run_abort(SfSignal *s) {
   while (s->watchers) {
     SfSignalWatch *w = s->watchers;
     s->watchers = w->next;
@@ -625,6 +647,32 @@ static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
     w->fire(w, s); /* the owner may free w */
   }
   sf_signal_dispatch_abort(s);
+}
+
+static void sf_signal_abort_full(SfSignal *s, ScrDyn *reason,
+                                 ScrError *error_reason) {
+  if (s->aborted) return;
+  sf_signal_mark_aborted(s, reason, error_reason);
+  sf_signal_retain(s);
+
+  /* The flattened dependent set is already in registration order. Mark and
+   * retain every pending signal before any abort algorithm or event runs:
+   * callbacks may release a dependent or abort another source reentrantly. */
+  SfSignal **tail = &s->abort_next;
+  for (SfSignalDependency *d = s->dependents; d; d = d->next_dependent) {
+    SfSignal *out = d->dependent;
+    if (out->aborted) continue;
+    sf_signal_mark_aborted(out, reason, error_reason);
+    *tail = sf_signal_retain(out);
+    tail = &out->abort_next;
+  }
+  while (s) {
+    SfSignal *next = s->abort_next;
+    s->abort_next = NULL;
+    sf_signal_run_abort(s);
+    sf_signal_release(s);
+    s = next;
+  }
 }
 
 static void sf_signal_abort_default(SfSignal *s, bool timeout) {
@@ -736,11 +784,20 @@ ScrDyn *scr_fetch_abort_now(ScrDyn *reason) {
   return out;
 }
 
-static void sf_any_source_abort(SfSignalWatch *w, SfSignal *source) {
-  SfSignal *out = (SfSignal *)w->owner;
-  ScrDyn *reason = sf_signal_reason_ref(source);
-  sf_signal_abort_full(out, reason, source->error_reason);
-  scr_dyn_release(reason);
+static void sf_any_add_source(SfSignal *out, SfSignal *source) {
+  SfSignalDependency *tail = source->dependents_tail;
+  /* Construction is synchronous, so a duplicate root is still at the tail. */
+  if (tail && tail->dependent == out) return;
+  SfSignalDependency *d = calloc(1, sizeof *d);
+  if (!d) sf_oom();
+  d->source = source;
+  d->dependent = out;
+  d->next_source = out->dependencies;
+  out->dependencies = d;
+  d->prev_dependent = tail;
+  if (tail) tail->next_dependent = d;
+  else source->dependents = d;
+  source->dependents_tail = d;
 }
 
 /* AbortSignal.any's `signals` sequence: an array (or a materialized
@@ -809,13 +866,13 @@ ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
   ScrDyn *list = sf_any_signal_list(signals);
   if (!list) return NULL;
   SfSignal *out = sf_signal_new();
+  out->is_composite = true;
   out->source_count = list->v.arr.len;
   if (out->source_count) {
     out->sources = calloc(out->source_count, sizeof *out->sources);
-    out->source_watches =
-        calloc(out->source_count, sizeof *out->source_watches);
-    if (!out->sources || !out->source_watches) sf_oom();
+    if (!out->sources) sf_oom();
   }
+  SfSignal *first_aborted = NULL;
   for (size_t i = 0; i < out->source_count; i++) {
     const ScrDyn *item =
         scr_dyn_arr_has_index(list, i) ? list->v.arr.items[i] : scr_dyn_undefined();
@@ -826,13 +883,23 @@ ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
       return NULL;
     }
     out->sources[i] = sf_signal_retain(source);
-    if (source->aborted) {
-      ScrDyn *reason = sf_signal_reason_ref(source);
-      sf_signal_abort_full(out, reason, source->error_reason);
-      scr_dyn_release(reason);
-    } else {
-      out->source_watches[i] =
-          sf_signal_watch(source, out, &sf_any_source_abort);
+    if (source->aborted && !first_aborted) first_aborted = source;
+  }
+  if (first_aborted) {
+    ScrDyn *reason = sf_signal_reason_ref(first_aborted);
+    sf_signal_mark_aborted(out, reason, first_aborted->error_reason);
+    scr_dyn_release(reason);
+  } else {
+    /* Depend directly on the non-composite roots. This registers nested
+     * composites in the same FIFO as their siblings, not in tree order. */
+    for (size_t i = 0; i < out->source_count; i++) {
+      SfSignal *source = out->sources[i];
+      if (!source->is_composite) {
+        sf_any_add_source(out, source);
+      } else {
+        for (SfSignalDependency *d = source->dependencies; d; d = d->next_source)
+          sf_any_add_source(out, d->source);
+      }
     }
   }
   scr_dyn_release(list);
@@ -1388,6 +1455,57 @@ static ScrBytes *sf_chunk_bytes(const ScrDyn *chunk) {
   return NULL;
 }
 
+/* Whether `bytes` more would pass the collection's byte budget. */
+static bool sf_collector_over_limit(const SfCollector *c, size_t bytes) {
+  if (!c->has_limit) return false;
+  return c->len > c->limit || bytes > c->limit - c->len;
+}
+
+/* The BufferSource one streaming WebAssembly chunk holds, borrowed (a typed
+ * reference is materialized into `held`, +1, for the caller to release), or
+ * NULL with V8's chunk TypeError pending. Unlike the body readers, which take
+ * Uint8Array chunks only as Node's body mixin does, the streaming compiler
+ * accepts any view or ArrayBuffer. */
+static const ScrBytes *sf_chunk_buffer_source(const ScrDyn *chunk, ScrDyn **held) {
+  *held = NULL;
+  const ScrDyn *value = chunk;
+  if (value && value->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *materialized = scr_dyn_typed_ref_materialize(chunk);
+    if (!materialized) return NULL;
+    *held = materialized;
+    value = materialized;
+  }
+  if (value && value->kind == SCR_DYN_BYTES) return value->v.bytes;
+  if (value && value->kind == SCR_DYN_HANDLE && scr_array_buffer_is(value))
+    return value->v.handle.ptr;
+  static const char message[] = "chunk must be an ArrayBufferView or an ArrayBuffer";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_ARG_TYPE");
+  return NULL;
+}
+
+/* One streaming WebAssembly chunk's bytes: its BufferSource is resolved and
+ * validated first, so a value that is no BufferSource rejects with V8's
+ * TypeError even when the collection's budget is exhausted, then the bytes are
+ * copied only when they fit the budget (`*overflow` set otherwise). */
+static ScrBytes *sf_wasm_chunk_bytes(SfCollector *c, const ScrDyn *chunk, bool *overflow) {
+  ScrDyn *held = NULL;
+  const ScrBytes *source = sf_chunk_buffer_source(chunk, &held);
+  if (!source) {
+    scr_dyn_release(held);
+    return NULL;
+  }
+  size_t size = scr_bytes_byte_len((ScrBytes *)source);
+  if (!sf_collector_over_limit(c, size)) {
+    ScrBytes *bytes = scr_bytes_new(SCR_BYTES_U8, (double)size);
+    if (size != 0) memcpy(bytes->data, source->data, size);
+    scr_dyn_release(held);
+    return bytes;
+  }
+  scr_dyn_release(held);
+  *overflow = true;
+  return NULL;
+}
+
 static ScrDyn *sf_read_result(bool done, ScrDyn *value, bool done_first) {
   ScrDyn *result = scr_dyn_new_obj();
   if (done_first) scr_dyn_obj_set(result, "done", 4, scr_dyn_new_bool(done));
@@ -1431,6 +1549,10 @@ static void sf_reader_reject_all(SfReader *r, ScrDyn *reason) {
 
 static void sf_collector_append(SfCollector *c, const ScrBytes *bytes) {
   if (bytes->len == 0) return;
+  if (sf_collector_over_limit(c, bytes->len)) {
+    c->overflow = true;
+    return;
+  }
   if (c->len > SIZE_MAX - bytes->len) sf_oom();
   size_t need = c->len + bytes->len;
   if (need > c->cap) {
@@ -1995,6 +2117,11 @@ static void sf_collector_settle_react(void *ctx, ScrPromise *settled) {
   (void)settled;
   SfCollector *c = ctx;
   ScrDyn *value = NULL;
+  if (c->overflow) {
+    scr_promise_fulfill_ref(c->promise, scr_dyn_new_null(), &scr_dyn_retain_v,
+                            &scr_dyn_release_v, NULL);
+    return;
+  }
   ScrBytes *bytes = scr_bytes_new(SCR_BYTES_U8, (double)c->len);
   if (c->len) memcpy(bytes->data, c->data, c->len);
   if (c->mode == SF_COLLECT_JSON) {
@@ -2035,6 +2162,28 @@ static void sf_collector_settle_drop(void *ctx) {
 static const ScrPromiseReaction sf_collector_settle = {
     sf_collector_settle_react, sf_collector_settle_drop};
 
+/* Gives a streaming read's reader back, so its body ends unlocked. */
+static void sf_collector_release_reader(SfStream *s) {
+  s->internal_lock = false;
+#ifdef SCR_HANDLE_CLASSES
+  if (s->web_reader) {
+    ScrDyn *released =
+        scr_dyn_invoke(s->web_reader, "releaseLock", NULL, 0, "ReadableStreamDefaultReader.releaseLock");
+    scr_dyn_release(released);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+#endif
+}
+
+/* A streaming WebAssembly read takes the body's reader and gives it back when
+ * it settles, as the reader loop Node's wasm_web_api runs leaves it; every
+ * other collection keeps its lock, as Node's body mixin does. */
+static void sf_collector_unlock(SfStream *s) {
+  SfCollector *c = s->collector;
+  if (!c || c->mode != SF_COLLECT_WASM) return;
+  sf_collector_release_reader(s);
+}
+
 /* A body reader awaits the body's stream before it builds its value, so a
  * read settles one microtask after the body's last chunk, and a blob()
  * reads the Content-Type at that settle. The completion job runs there;
@@ -2042,6 +2191,7 @@ static const ScrPromiseReaction sf_collector_settle = {
 static void sf_collector_finish(SfStream *s) {
   SfCollector *c = s->collector;
   if (!c) return;
+  sf_collector_unlock(s);
   s->collector = NULL;
   ScrPromise *hop = scr_promise_new();
   scr_promise_fulfill_void(hop);
@@ -2051,6 +2201,7 @@ static void sf_collector_finish(SfStream *s) {
 
 static void sf_collector_reject(SfStream *s, ScrDyn *reason) {
   if (!s->collector) return;
+  sf_collector_unlock(s);
   sf_reject_promise_reason(s->collector->promise, reason);
   sf_collector_drop(s);
 }
@@ -2063,6 +2214,80 @@ static void sf_release(SfTransfer *t);
 static void sf_inflate_resume(SfTransfer *t);
 static void sf_stream_pull(SfStream *s);
 static void sf_stream_schedule_initial_pull(SfStream *s);
+static ScrPromise *sf_stream_cancel(SfStream *s, ScrDyn *reason, bool through_reader);
+
+/* An abandoned body whose cancellation is still running: the read settles
+ * once the cancellation does, as the iterator Node's wasm_web_api runs awaits
+ * it, and keeps the error the read failed with whatever `cancel` answers. */
+typedef struct SfAbandonWait {
+  SfStream *stream;
+  ScrPromise *result;
+  ScrDyn *reason;
+  bool overflow;
+} SfAbandonWait;
+
+static void sf_abandon_settle(void *ctx, ScrPromise *settled) {
+  (void)settled;
+  SfAbandonWait *w = ctx;
+  sf_stream_drop_chunks(w->stream);
+  if (w->overflow) {
+    scr_promise_fulfill_ref(w->result, scr_dyn_new_null(), &scr_dyn_retain_v,
+                            &scr_dyn_release_v, NULL);
+  } else if (w->reason) {
+    sf_reject_promise_reason(w->result, w->reason);
+  } else {
+    scr_promise_reject_pending(w->result);
+  }
+}
+
+static void sf_abandon_release(void *ctx) {
+  SfAbandonWait *w = ctx;
+  sf_stream_release(w->stream);
+  scr_promise_release(w->result);
+  scr_dyn_release(w->reason);
+  free(w);
+}
+
+static const ScrPromiseReaction sf_abandon_settle_reaction = {
+    sf_abandon_settle, sf_abandon_release};
+
+/* Ends a streaming read that gives up on an open body: the source is
+ * cancelled while its reader is still attached, the reader is given back at
+ * once, and the read settles once the cancellation ends, so a producer the
+ * program holds is told nothing more is read and the body ends used and
+ * unlocked, as the iterator Node's wasm_web_api cancels and releases it.
+ * `overflow` fulfills the read with null (a body past the byte budget);
+ * otherwise it rejects with `reason`, NULL taking the pending exception. */
+static void sf_collector_abandon(SfStream *s, bool overflow, ScrDyn *reason) {
+  SfCollector *c = s->collector;
+  if (!c) return;
+  bool wasm = c->mode == SF_COLLECT_WASM;
+  ScrPromise *promise = scr_promise_retain(c->promise);
+  sf_collector_drop(s);
+  if (wasm) {
+    ScrPromise *canceled = sf_stream_cancel(s, NULL, true);
+    SfAbandonWait *w = calloc(1, sizeof *w);
+    if (!w) sf_oom();
+    w->stream = sf_stream_retain(s);
+    w->result = promise;
+    w->reason = reason ? scr_dyn_retain(reason) : NULL;
+    w->overflow = overflow;
+    scr_promise_react(canceled, &sf_abandon_settle_reaction, w);
+    scr_promise_release(canceled);
+    sf_collector_release_reader(s);
+    return;
+  }
+  sf_stream_drop_chunks(s);
+  if (overflow) {
+    scr_promise_fulfill_ref(promise, scr_dyn_new_null(), &scr_dyn_retain_v,
+                            &scr_dyn_release_v, NULL);
+  } else if (reason) {
+    sf_reject_promise_reason(promise, reason);
+  } else {
+    scr_promise_reject_pending(promise);
+  }
+  scr_promise_release(promise);
+}
 
 /*
  * A default ReadableStream has a one-chunk high-water mark. Apply that
@@ -2128,29 +2353,38 @@ static void sf_stream_drain(SfStream *s) {
       if (!s->head) s->tail = NULL;
       s->queued--;
 #ifdef SCR_HANDLE_CLASSES
-      ScrBytes *bytes;
-      /* A body read from a JavaScript ReadableStream, or from a clone or
-       * tee branch of one, takes Uint8Array chunks only, as Node's body
-       * mixin does. */
-      if (s->u8_chunks && !scr_dyn_bytes_is(c->value, SCR_BYTES_U8)) {
+      ScrBytes *bytes = NULL;
+      if (s->collector->mode == SF_COLLECT_WASM) {
+        bytes = sf_wasm_chunk_bytes(s->collector, c->value, &s->collector->overflow);
+      } else if (s->u8_chunks && !scr_dyn_bytes_is(c->value, SCR_BYTES_U8)) {
+        /* A body read from a JavaScript ReadableStream, or from a clone or
+         * tee branch of one, takes Uint8Array chunks only, as Node's body
+         * mixin does. */
         sf_type_error("Received non-Uint8Array chunk");
-        bytes = NULL;
       } else {
         bytes = sf_chunk_bytes(c->value);
       }
 #else
-      ScrBytes *bytes = sf_chunk_bytes(c->value);
+      ScrBytes *bytes = s->collector->mode == SF_COLLECT_WASM
+                            ? sf_wasm_chunk_bytes(s->collector, c->value, &s->collector->overflow)
+                            : sf_chunk_bytes(c->value);
 #endif
-      if (!bytes) {
+      if (!bytes && !s->collector->overflow) {
+        ScrCaught *caught = scr_exc_pending() ? scr_exc_take() : NULL;
+        ScrDyn *reason = caught ? scr_caught_to_dyn(caught) : NULL;
         sf_chunk_release(c);
-        scr_promise_reject_pending(s->collector->promise);
-        sf_collector_drop(s);
-        sf_stream_drop_chunks(s);
+        sf_collector_abandon(s, false, reason);
+        scr_dyn_release(reason);
+        scr_caught_release(caught);
+        return;
+      }
+      sf_chunk_release(c);
+      if (s->collector->overflow) {
+        sf_collector_abandon(s, true, NULL);
         return;
       }
       sf_collector_append(s->collector, bytes);
       scr_bytes_release(bytes);
-      sf_chunk_release(c);
     }
     sf_stream_finish_close(s);
     sf_response_resume_if_ready(s);
@@ -2591,7 +2825,6 @@ static bool sf_is_web_body(const ScrDyn *body) {
 
 static SfReader *sf_stream_get_reader(SfStream *s);
 static bool sf_reader_read_request(SfReader *r, ScrPromise *p, const ScrFetchReadSink *sink, void *sink_ctx);
-static ScrPromise *sf_stream_cancel(SfStream *s, ScrDyn *reason, bool through_reader);
 
 /* The web view's source (scr_webstream_readable_over): it reads the stream
  * through a reader of its own, taken at the first pull. */
@@ -2677,8 +2910,15 @@ static SfStream *sf_stream_body_source(SfStream *s) {
 static bool sf_view_unusable(const SfStream *s) {
   return s->web_view && scr_web_stream_bridge->unusable(s->web_view);
 }
+
+/* Whether a reader holds the body's web view: streaming a Response reads the
+ * body through the view, which reports a taken reader as a locked stream. */
+static bool sf_view_locked(const SfStream *s) {
+  return s->web_view && scr_web_stream_bridge->locked(s->web_view);
+}
 #else
 #define sf_view_unusable(s) false
+#define sf_view_locked(s) false
 #endif
 
 static void sf_stream_pull_from_source(SfStream *s) {
@@ -3061,7 +3301,7 @@ static ScrPromise *sf_stream_cancel(SfStream *s, ScrDyn *reason,
   return p;
 }
 
-static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_headers) {
+static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_headers, size_t limit) {
 #ifdef SCR_HANDLE_CLASSES
   if (s->web_view && !(s->disturbed || s->reader || s->internal_lock || sf_view_unusable(s))) {
     SfStream *source = sf_stream_body_source(s);
@@ -3070,7 +3310,7 @@ static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_head
       scr_promise_reject_pending(p);
       return p;
     }
-    ScrPromise *p = sf_stream_collect(source, mode, blob_headers);
+    ScrPromise *p = sf_stream_collect(source, mode, blob_headers, limit);
     sf_stream_release(source);
     return p;
   }
@@ -3089,6 +3329,8 @@ static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_head
   c->held_stream = sf_stream_retain(s);
   c->mode = mode;
   c->blob_headers = blob_headers ? sf_headers_retain(blob_headers) : NULL;
+  c->limit = limit;
+  c->has_limit = mode == SF_COLLECT_WASM;
   s->collector = c;
   sf_stream_drain(s);
   /* The collector reads to the end: a queue it emptied asks the source
@@ -5749,7 +5991,7 @@ static ScrPromise *sf_response_collect(SfResponse *r, int mode) {
      * travels with the collector. */
     SfHeaders *blob_headers =
         mode == SF_COLLECT_BLOB && r->headers ? sf_headers_retain(r->headers) : NULL;
-    ScrPromise *p = sf_stream_collect(r->body, mode, blob_headers);
+    ScrPromise *p = sf_stream_collect(r->body, mode, blob_headers, 0);
     sf_headers_release(blob_headers);
     return p;
   }
@@ -5948,6 +6190,23 @@ static ScrPromise *sf_response_collect_dyn(ScrDyn *response, int mode) {
   SfResponse *r = response->v.handle.ptr;
   sf_response_materialize(r);
   return sf_response_collect(r, mode);
+}
+
+ScrPromise *scr_fetch_response_stream_bytes(ScrDyn *response, size_t limit) {
+  if (!response || response->kind != SCR_DYN_HANDLE ||
+      response->v.handle.tag != SCR_DYNH_FETCH_RESPONSE) {
+    sf_type_error("Illegal invocation");
+    return scr_promise_settled_ref(NULL, &scr_dyn_retain_v,
+                                   &scr_dyn_release_v, NULL);
+  }
+  SfResponse *r = response->v.handle.ptr;
+  sf_response_materialize(r);
+  if (!r->null_body) return sf_stream_collect(r->body, SF_COLLECT_WASM, NULL, limit);
+  ScrPromise *p = scr_promise_new();
+  ScrBytes *empty = scr_bytes_new(SCR_BYTES_U8, 0);
+  scr_promise_fulfill_ref(p, scr_dyn_new_bytes(empty), &scr_dyn_retain_v, &scr_dyn_release_v, NULL);
+  scr_bytes_release(empty);
+  return p;
 }
 
 ScrPromise *scr_fetch_response_json(ScrDyn *response) {
@@ -8864,6 +9123,25 @@ bool scr_fetch_response_body_used(ScrDyn *response) {
     return true;
 #endif
   return !r->null_body && r->body->disturbed;
+}
+
+ScrDyn *scr_fetch_response_member(ScrDyn *response, const char *key, size_t len) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return NULL;
+  ScrDyn *override = sf_response_override(r, response, key, len);
+  if (override) return override;
+  if (scr_exc_pending()) return NULL;
+  return sf_response_get(r, key, len);
+}
+
+/* Whether a reader holds the response's body (the stream's own, or the web
+ * stream in front of it): streaming a Response reads the body, so a locked one
+ * rejects with the state error Node raises for a locked ReadableStream. */
+bool scr_fetch_response_body_locked(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return false;
+  sf_response_materialize(r);
+  return !r->null_body && (r->body->reader || r->body->internal_lock || sf_view_locked(r->body));
 }
 
 ScrDyn *scr_fetch_response_headers(ScrDyn *response) {

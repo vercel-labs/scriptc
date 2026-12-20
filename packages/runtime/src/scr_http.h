@@ -54,8 +54,12 @@ typedef struct ScrHttpH2Ops {
   /* Send a 1xx informational HEADERS block (res.writeContinue/
    * writeEarlyHints/writeInformation): :status first, then the set
    * headers, no END_STREAM. Throws catchably on an invalid status. */
-  void (*write_info)(void *stream, double status, ScrStr *const *names,
+  bool (*write_info)(void *stream, double status, ScrStr *const *names,
                      ScrStr *const *values, size_t nheaders);
+  /* The h2 unit's per-field rule for an informational block's headers:
+   * pseudo-header, token and connection-specific validation in the given
+   * order. False with the throw pending. */
+  bool (*pairs_valid)(ScrArr *pairs);
   /* Body bytes the compat request handed to the program (or discarded):
    * the h2 receive window's credit for them returns to the peer. Borrows
    * the stream. */
@@ -80,6 +84,8 @@ ScrHttpReq *scr_http_h2_req_new(ScrNetSocket *sock /*borrowed, nullable*/,
                                  void *stream /*borrowed, nullable*/); /* +1 */
 void *scr_http_req_h2_stream(ScrHttpReq *r); /* +1 or NULL */
 void *scr_http_req_h2_stream_or_throw(ScrHttpReq *r, ScrStr *member /*borrowed*/); /* +1 */
+void *scr_http_res_h2_stream(ScrHttpRes *r);
+void *scr_http_res_h2_stream_or_throw(ScrHttpRes *r, ScrStr *member);
 void scr_http_h2_req_line(ScrHttpReq *r, ScrStr *method /*borrowed, nullable*/,
                            ScrStr *url /*borrowed, nullable*/);
 void scr_http_h2_req_header(ScrHttpReq *r, ScrStr *name /*borrowed*/, ScrStr *value /*borrowed*/);
@@ -204,7 +210,10 @@ bool scr_http_req_has_headers_override(ScrHttpReq *r);
 bool scr_http_req_set_header_name(ScrHttpReq *r, ScrStr *name /*borrowed*/,
                                   ScrDyn *value /*borrowed*/);
 ScrDyn *scr_http_req_headers_override(ScrHttpReq *r); /* +1 (immortal undefined when unassigned) */
+ScrDyn *scr_http_req_headers_view(ScrHttpReq *r); /* +1 — cached parsed headers object or the assigned one */
 ScrStr *scr_http_req_header(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1 or NULL (undefined arm) */
+ScrDyn *scr_http_req_header_value(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1 or NULL (undefined arm) */
+ScrDyn *scr_http_req_header_list_value(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1 */
 ScrStr *scr_http_req_trailer(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1 or NULL */
 ScrArr *scr_http_req_header_values(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1 or NULL */
 ScrArr *scr_http_req_header_list(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1, empty when absent */
@@ -237,6 +246,10 @@ void scr_http_res_write_head_n(ScrHttpRes *r, double status, ScrArr *names /*bor
 void scr_http_res_write_continue(ScrHttpRes *r);
 void scr_http_res_write_processing(ScrHttpRes *r);
 void scr_http_res_write_early_hints(ScrHttpRes *r, ScrArr *pairs /*borrowed: [name, value, ...] */);
+/* writeEarlyHints on the HTTP/2 compatibility response: Node validates the
+ * link (a missing one throws there) and sends the whole hints object in the
+ * 103 block; answers whether the block went out. */
+bool scr_http_res_write_early_hints_h2(ScrHttpRes *r, ScrArr *pairs);
 /* writeInformation(status[, headers]): the generic informational response,
  * status 100..199 but never 101; answers write()'s backpressure boolean. */
 bool scr_http_res_write_information(ScrHttpRes *r, double status, ScrArr *pairs /*borrowed, nullable*/);

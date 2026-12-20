@@ -41,7 +41,7 @@
   },
   "dependencies": {
     "@scriptc/runtime": "workspace:*",
-    "tsc-ts": "0.1.3",
+    "tsc-ts": "0.2.0",
     "typescript": "7.1.0-beta",
     "typescript5": "npm:typescript@5.9.3"
   },
@@ -63,6 +63,7 @@
     "@scriptc/runtime-linux-x64-musl": "workspace:*",
     "@scriptc/runtime-linux-arm64-musl": "workspace:*",
     "@scriptc/runtime-win32-x64-msvc": "workspace:*",
+    "@scriptc/runtime-win32-arm64-msvc": "workspace:*",
     "@scriptc/runtime-wasm32-wasi": "workspace:*",
     "@scriptc/runtime-ios-arm64": "workspace:*",
     "@scriptc/runtime-ios-simulator-arm64": "workspace:*",

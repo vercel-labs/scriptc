@@ -1016,6 +1016,26 @@ static SCR_TL ScrDyn *scr_bv_statics_lookup;
  * (scr_bv_own_statics), one entry per identity. */
 static SCR_TL ScrClosure *scr_bv_owned[32];
 static SCR_TL size_t scr_bv_owned_count;
+/* scr_bv_owner_of's answers for function values the runtime does not
+ * intern, by identity root, kept only for roots with rc == SIZE_MAX. Of
+ * those, the interned closures of declared functions live for the whole
+ * program, so their address never names another function. A Node island
+ * function's identity root carries the same sentinel and is freed with its
+ * ref, but it never reaches this cache: scr_dyn_new_func boxes every closure
+ * whose root is an island's as the island's SCR_DYN_HANDLE, never as a
+ * SCR_DYN_FUNC (scr_dyn_island_function_box). The program's lookup is
+ * installed once and answers the key "" from the identity root alone
+ * (scr_dyn.h), so the answer stands until scr_bv_statics_cleanup resets the
+ * cache. Reading a member of a component function (`type.displayName`) then
+ * calls the lookup only the first time. */
+#define SCR_BV_OWNER_CACHE 16
+static SCR_TL struct {
+  struct {
+    const ScrClosure *identity;
+    int owner;
+  } entries[SCR_BV_OWNER_CACHE];
+  size_t next; /* the entry the next answer replaces, oldest first */
+} scr_bv_owner_cache;
 
 
 static void scr_bv_statics_cleanup(void) {
@@ -1026,6 +1046,7 @@ static void scr_bv_statics_cleanup(void) {
   scr_dyn_release(scr_bv_statics_lookup);
   scr_bv_statics_lookup = NULL;
   scr_bv_owned_count = 0;
+  memset(&scr_bv_owner_cache, 0, sizeof scr_bv_owner_cache);
   scr_dyn_builtin_static_fn = NULL;
   scr_dyn_builtin_statics_own_fn = NULL;
   scr_dyn_builtin_owner_fn = NULL;
@@ -1113,24 +1134,40 @@ static ScrDyn *scr_bv_lookup(const ScrDyn *fn, const char *key, size_t key_len) 
 /* The index in scr_bv_static_owners of the constructor `fn` is, or -1. The
  * program's lookup names the constructors the runtime does not intern (the
  * String, Number, Boolean and BigInt closures) when asked for the key "". */
-static int scr_bv_owner_of(const ScrDyn *fn) {
-  const char *name = scr_bv_interned_name(fn);
-  ScrDyn *named = NULL;
-  size_t length = name ? strlen(name) : 0;
-  if (!name) {
-    named = scr_bv_lookup(fn, "", 0);
-    if (!named || named->kind != SCR_DYN_STR) {
-      scr_dyn_release(named);
-      return -1;
-    }
-    name = named->v.str->data;
-    length = named->v.str->len;
-  }
+static int scr_bv_owner_named(const char *name, size_t length) {
   int owner = -1;
   for (size_t i = 0; i < sizeof scr_bv_static_owners / sizeof scr_bv_static_owners[0]; i++)
     if (strlen(scr_bv_static_owners[i]) == length && memcmp(scr_bv_static_owners[i], name, length) == 0)
       owner = (int)i;
+  return owner;
+}
+
+/* The identity root of `fn` when scr_bv_owner_cache may hold its answer,
+ * else NULL. */
+static const ScrClosure *scr_bv_owner_cache_key(const ScrDyn *fn) {
+  if (!scr_bv_statics_lookup) return NULL;
+  const ScrClosure *identity = scr_closure_identity(fn->v.fn.clo);
+  return identity && identity->rc == SIZE_MAX ? identity : NULL;
+}
+
+static int scr_bv_owner_of(const ScrDyn *fn) {
+  if (!fn || fn->kind != SCR_DYN_FUNC) return -1;
+  const char *name = scr_bv_interned_name(fn);
+  if (name) return scr_bv_owner_named(name, strlen(name));
+  const ScrClosure *key = scr_bv_owner_cache_key(fn);
+  if (key)
+    for (size_t i = 0; i < SCR_BV_OWNER_CACHE; i++)
+      if (scr_bv_owner_cache.entries[i].identity == key) return scr_bv_owner_cache.entries[i].owner;
+  ScrDyn *named = scr_bv_lookup(fn, "", 0);
+  int owner = named && named->kind == SCR_DYN_STR ? scr_bv_owner_named(named->v.str->data, named->v.str->len) : -1;
   scr_dyn_release(named);
+  /* An answer given with an exception pending (raised by the lookup, or
+   * already pending when it ran) is not kept. */
+  if (key && !scr_exc_pending()) {
+    scr_bv_owner_cache.entries[scr_bv_owner_cache.next].identity = key;
+    scr_bv_owner_cache.entries[scr_bv_owner_cache.next].owner = owner;
+    scr_bv_owner_cache.next = (scr_bv_owner_cache.next + 1) % SCR_BV_OWNER_CACHE;
+  }
   return owner;
 }
 

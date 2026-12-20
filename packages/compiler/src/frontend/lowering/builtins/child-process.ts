@@ -1,4 +1,4 @@
-import { lowerOptionalEnvOption, recordToEnvPairs } from "./environment.js";
+import { lowerOptionalEnvOption } from "./environment.js";
 import {
   boolLit,
   dynUndefinedExpr,
@@ -269,14 +269,15 @@ export function withChildArgsCheck(
     );
   // The source's own order among the launch's option arguments matters
   // only when two of them can be reordered observably: argument order and
-  // source order differ in nothing a program can see below that (the
-  // callback expression has no evaluation of its own).
+  // source order differ in nothing a program can see below that. Every
+  // argument after the command and its list counts — spawnSync's third is
+  // its timeout — and a callback literal has no evaluation of its own.
   const ordered =
     sourceOrder !== undefined &&
     (effects ||
       (given.maxBuffer !== undefined && given.maxBuffer.value.kind !== "numLit") ||
       sourceOrder.filter(
-        (step) => typeof step === "number" && step > 2 && evaluates(launch.args[step]!),
+        (step) => typeof step === "number" && step > 1 && evaluates(launch.args[step]!),
       ).length > 1);
   if (
     fileAndArgsPass &&
@@ -492,6 +493,123 @@ export function withChildArgsCheck(
   return { kind: "seqExpr", stmts, result, type: launch.type, loc };
 }
 
+/** One entry of a stdio array read at the call: its string value, or null
+ * for the nullish entry Node reads as the default "pipe". */
+interface StdioEntry {
+  value: string | null;
+  node: ts.Expression;
+}
+
+const STDIO_NAMES: ReadonlySet<string> = new Set(["pipe", "ignore", "inherit", "overlapped"]);
+
+/** A literal stdio array's entries, or null when an entry's value is not
+ * known at the call. */
+export function stdioLiteralEntries(
+  lowerer: Lowerer,
+  array: ts.ArrayLiteralExpression,
+): StdioEntry[] | null {
+  const entries: StdioEntry[] = [];
+  for (const node of array.elements.nodes) {
+    const t = lowerer.typeOf(node);
+    if (t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) entries.push({ value: null, node });
+    else if (t.isStringLiteralType()) entries.push({ value: t.value, node });
+    else return null;
+  }
+  return entries;
+}
+
+/** Node's first refusal for a literal stdio array, or null when its shape is
+ * one Node accepts. */
+export type StdioVerdict =
+  | { kind: "syncFork" }
+  | { kind: "missingIpc" }
+  | { kind: "onePipe" }
+  | { kind: "invalidEntry"; index: number };
+
+/** Node's reading of a literal stdio array: a fork's missing channel before
+ * the arguments are checked, then getValidStdio's walk in entry order. */
+export function stdioArrayVerdict(
+  entries: readonly StdioEntry[],
+  launch: { sync: boolean; fork: boolean },
+): StdioVerdict | null {
+  const namesIpc = entries.some((entry) => entry.value === "ipc");
+  if (launch.fork && !namesIpc) return { kind: "missingIpc" };
+  if (launch.sync) return namesIpc ? { kind: "syncFork" } : null;
+  let sawIpc = false;
+  for (const [index, entry] of entries.entries()) {
+    if (entry.value === null) continue;
+    if (entry.value === "ipc") {
+      if (sawIpc) return { kind: "onePipe" };
+      sawIpc = true;
+      continue;
+    }
+    if (!STDIO_NAMES.has(entry.value)) return { kind: "invalidEntry", index };
+  }
+  return null;
+}
+
+/** The stdio array's entries, each evaluated once where the launch reads its
+ * modes, and the mode the refused launch's slot carries. */
+export function stdioEntryEval(
+  lowerer: Lowerer,
+  entries: readonly StdioEntry[],
+  mode: number,
+  loc: SrcLoc,
+): { mode: IrExpr; read: (index: number) => IrExpr; pure: boolean } {
+  const stmts: IrStmt[] = [];
+  const reads: IrExpr[] = [];
+  let pure = true;
+  for (const [index, entry] of entries.entries()) {
+    const value = lowerer.lowerExpr(entry.node);
+    if (!isSafeToDiscard(value)) pure = false;
+    const local = lowerer.declareHiddenLocal(`stdioEntry${index}`, value.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: value, loc: locOf(entry.node) });
+    reads.push(varRef(local.id, value.type, locOf(entry.node)));
+  }
+  return {
+    mode: { kind: "seqExpr", stmts, result: numLit(mode, loc), type: F64, loc },
+    read: (index) => reads[index]!,
+    pure,
+  };
+}
+
+/** Node's error for `verdict`, reading the entry it names. */
+export function stdioRaise(
+  verdict: StdioVerdict,
+  read: (index: number) => IrExpr,
+  loc: SrcLoc,
+  type: IrType = VOID,
+): IrExpr {
+  switch (verdict.kind) {
+    case "syncFork":
+      return nodeThrowExpr(
+        0,
+        "ERR_IPC_SYNC_FORK",
+        "IPC cannot be used with synchronous forks",
+        type,
+        loc,
+      );
+    case "missingIpc":
+      return nodeThrowExpr(
+        0,
+        "ERR_CHILD_PROCESS_IPC_REQUIRED",
+        "Forked processes must have an IPC channel, missing value 'ipc' in options.stdio",
+        type,
+        loc,
+      );
+    case "onePipe":
+      return nodeThrowExpr(
+        0,
+        "ERR_IPC_ONE_PIPE",
+        "Child process can have only one IPC pipe",
+        type,
+        loc,
+      );
+    case "invalidEntry":
+      return { kind: "libCall", fn: "cp.stdioInvalid", args: [read(verdict.index)], type, loc };
+  }
+}
+
 /** A stdio value whose TYPE is a union of supported literals — the
  * portable `stdio: process.platform === "win32" ? "ignore" : "pipe"` slot
  * and its variants — maps to its mode at run time. One interned helper per
@@ -561,7 +679,9 @@ function stdioModeChain(
  * no unquoted form, so there it is refused unless it is literally `false`.
  * `evaluate` takes a value whose evaluation can be observed (a call, a
  * getter) to run where the member sits; a form with no place for it (null)
- * refuses such a value by name instead of dropping it. */
+ * refuses such a value by name instead of dropping it. A conditional whose
+ * arms carry no value runs for its effect only, as the branches it is
+ * (optionMemberEffect). */
 export function windowsOnlyOption(
   lowerer: Lowerer,
   what: string,
@@ -581,8 +701,8 @@ export function windowsOnlyOption(
       "the native launch always quotes arguments: pass false, or leave the option out",
     );
   }
-  const value = lowerer.lowerExpr(valueNode);
-  if (isSafeToDiscard(value)) return;
+  const effect = optionMemberEffect(lowerer, valueNode);
+  if (effect === null) return;
   if (evaluate === null) {
     lowerer.noLowering(
       `${what} option '${name}' with a value that must be evaluated`,
@@ -590,7 +710,67 @@ export function windowsOnlyOption(
       "pass a literal or a plain binding (this form has no place to run the expression)",
     );
   }
-  evaluate(value);
+  evaluate(effect);
+}
+
+/** True when an option member's evaluation carries no value of its own: a
+ * conditional whose arms produce none (`flag ? noteA() : noteB()`, the
+ * nullish option values Node reads as absent). Its value form would be a
+ * void-valued ternary, which the IR cannot hold, so the member runs for its
+ * effect only. */
+export function optionMemberHasNoValue(lowerer: Lowerer, node: ts.Expression): boolean {
+  const bare = withoutParenthesesTypeWrappers(node);
+  return ts.isConditionalExpression(bare) && lowerer.irTypeOf(bare).kind === "void";
+}
+
+/** One option member's evaluation, to run where the member is written: the
+ * value of an expression whose evaluation can be observed (a call, a
+ * getter), or nothing (null) when there is none. Node evaluates every
+ * member of the options literal before the launch reads it, so such an
+ * expression still runs there, exactly once.
+ *
+ * A conditional whose arms carry no value — a nullish option value, as in
+ * `encoding: flag ? noteA() : noteB()` over arms that return `undefined` —
+ * has no value form to hand on: the IR has no void-valued ternary. Its
+ * branches run for their effect only, where the member sits, so each arm
+ * still evaluates exactly once and only the one the condition selects. */
+export function optionMemberEffect(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
+  if (optionMemberHasNoValue(lowerer, node)) {
+    const bare = withoutParenthesesTypeWrappers(node);
+    const loc = locOf(bare);
+    return {
+      kind: "seqExpr",
+      stmts: [lowerer.lowerExprStatement(bare)],
+      result: numLit(0, loc),
+      type: F64,
+      loc,
+    };
+  }
+  const value = lowerer.lowerExpr(node);
+  return isSafeToDiscard(value) ? null : value;
+}
+
+/** The evaluations of an option member whose meaning the lowering takes from
+ * its TYPE alone (a `stdio`, `encoding`, `killSignal` or `serialization`
+ * literal type, a nullish value, fork's `execArgv`). Node evaluates every
+ * member of the options literal where it is written, so an expression whose
+ * evaluation can be observed (a call, a getter) still runs there, exactly
+ * once: the caller schedules each returned value at the member's position.
+ * An array literal's elements are lowered one by one, left to right, so a
+ * tuple of literals stays free. Empty when nothing can be observed. */
+export function optionMemberEffects(lowerer: Lowerer, node: ts.Expression): IrExpr[] {
+  const bare = withoutParenthesesTypeWrappers(node);
+  const members: ts.Expression[] = ts.isArrayLiteralExpression(bare)
+    ? bare.elements.nodes
+        .filter((el) => !ts.isOmittedExpression(el))
+        .map((el) => (ts.isSpreadElement(el) ? el.expression : el))
+    : [node];
+  const effects: IrExpr[] = [];
+  for (const member of members) {
+    const effect = optionMemberEffect(lowerer, member);
+    if (effect !== null) effects.push(effect);
+  }
+  return effects;
 }
 
 /** True when the args slot is statically empty (omitted, `undefined`, or an
@@ -756,22 +936,36 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
   let inputStage: IrStmt[] | null = null;
   let inputCheck: IrStmt[] | null = null;
   // The options whose values reach the call, in source order: the
-  // extended entry point's prelude evaluates them in this order. `stdio`
-  // stands for a tuple whose slots resolve at the call.
+  // extended entry point's prelude evaluates them in this order, and the
+  // other entry points pass it to withChildArgsCheck as the order of their
+  // arguments. `stdio` stands for slots or a string that resolve at the
+  // call; an `effect` is the value of a member decided by its type (a stdio,
+  // encoding or killSignal literal) whose evaluation can be observed.
   const optionOrder: (
     | "timeout"
     | "cwd"
-    | "env"
     | "stdio"
     | "input"
     | "windowsHide"
     | "encoding"
     | "maxBuffer"
+    | { effect: IrExpr }
   )[] = [];
+  let stdioRefusal: IrStmt[] | null = null;
+  const evaluateFor = (node: ts.Expression): void => {
+    for (const value of optionMemberEffects(lowerer, node)) {
+      optionOrder.push({ effect: value });
+      plain = false;
+    }
+  };
   // A `windowsHide` value whose evaluation can be observed (a call, a
   // getter): it runs where the member sits, through the extended entry
   // point's ordered prelude.
   const windowsHideValues: IrExpr[] = [];
+  const launchChecks = (): IrStmt[] | undefined => {
+    const checks = [...(stdioRefusal ?? []), ...(inputCheck ?? [])];
+    return checks.length === 0 ? undefined : checks;
+  };
 
   if (optsNode) {
     if (!ts.isObjectLiteralExpression(optsNode)) {
@@ -844,11 +1038,17 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
         }
         return call("cp.spawnSyncExt", []);
       }
-      lowerer.noLowering(
-        "spawnSync with a non-literal options argument",
-        optsNode,
-        "pass the options inline so each member can be checked, or give them the SpawnSyncOptionsWithStringEncoding type (killSignal stays literal)",
-      );
+      return {
+        kind: "libCall",
+        fn: "cp.spawnSyncDynamic",
+        args: [
+          cmd,
+          lowerChildArgsArg(lowerer, expr.arguments.nodes[1], loc),
+          lowerer.lowerExprExpecting(optsNode, DYN),
+        ],
+        type: SPAWNRES_T,
+        loc,
+      };
     }
     const applyStdio = (node: ts.Expression): void => {
       const modeOf = (v: string, fd: 0 | 1 | 2): void => {
@@ -873,19 +1073,47 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
       };
       const t = lowerer.typeOf(node);
       // A nullish scalar is Node's default: every slot piped.
-      if (t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) return;
+      if (t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) {
+        evaluateFor(node);
+        return;
+      }
+      if (ts.isArrayLiteralExpression(node)) {
+        const entries = stdioLiteralEntries(lowerer, node);
+        const verdict =
+          entries === null ? null : stdioArrayVerdict(entries, { sync: true, fork: false });
+        if (entries !== null && verdict !== null) {
+          const evaluated = stdioEntryEval(lowerer, entries, 0, loc);
+          inMode = evaluated.mode;
+          optionOrder.push("stdio");
+          extOptions = true;
+          stdioRefusal = [
+            { kind: "exprStmt", expr: stdioRaise(verdict, evaluated.read, loc), loc },
+          ];
+          return;
+        }
+      }
       if (t.isStringLiteralType()) {
         modeOf(t.value, 0);
         modeOf(t.value, 1);
         modeOf(t.value, 2);
+        evaluateFor(node);
         return;
       }
       if (ts.isArrayLiteralExpression(node) && node.elements.nodes.length === 3) {
         let slotRuntime = false;
+        // The slots run left to right where the member sits: one decided
+        // by its type is evaluated as a step of its own, and the runtime
+        // slots are read together at the "stdio" step. A literal slot
+        // after a runtime one therefore keeps its place only when it
+        // cannot be observed.
+        const effects: IrExpr[] = [];
         node.elements.nodes.forEach((el, i) => {
           const et = lowerer.typeOf(el);
           // null and undefined mean the default "pipe" entry.
-          if (et.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) return;
+          if (et.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) {
+            effects.push(...optionMemberEffects(lowerer, el));
+            return;
+          }
           if (!et.isStringLiteralType()) {
             // A slot typed as a union of the supported literals maps at
             // the call. stdin's "ignore" and "pipe" both read nothing, but
@@ -894,6 +1122,13 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
             const chain = stdioModeChain(lowerer, el, { pipe: 0, ignore: 1, inherit: 2 });
             if (chain === null)
               lowerer.noLowering("spawnSync stdio tuple entries beyond string literals", el);
+            if (effects.length > 0) {
+              lowerer.noLowering(
+                "spawnSync with a runtime stdio slot after a slot that must be evaluated",
+                el,
+                "write the slots as literals, or bind the earlier slot's value to a constant before the call",
+              );
+            }
             if (i === 0) {
               inMode = chain;
               stdinModeRuntime = true;
@@ -903,10 +1138,13 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
             return;
           }
           modeOf(et.value, i as 0 | 1 | 2);
+          effects.push(...optionMemberEffects(lowerer, el));
         });
         // A slot that resolves at the call is read where the member sits
         // among the other options, before the members written after it run.
         if (slotRuntime) optionOrder.push("stdio");
+        for (const value of effects) optionOrder.push({ effect: value });
+        if (effects.length > 0) plain = false;
         return;
       }
       // A runtime string whose TYPE pins every possible value to the
@@ -921,6 +1159,7 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
         )
       ) {
         stdioStr = lowerer.lowerExprExpecting(node, STRING);
+        optionOrder.push("stdio");
         return;
       }
       lowerer.noLowering(
@@ -944,9 +1183,19 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
           // form; "buffer" is the same; otherwise the value must name a
           // Buffer encoding, which the result's STRING reads decode with.
           const t = lowerer.typeOf(m.value);
-          if (t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) break;
+          if (t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) {
+            // The Buffer form; the value still evaluates where it sits.
+            encoding = strLit("", loc);
+            evaluateFor(m.value);
+            break;
+          }
           if (t.isStringLiteralType()) {
-            if (t.value === "buffer") break; // Node's normalizing of "buffer"
+            if (t.value === "buffer") {
+              // Node's normalizing of "buffer".
+              encoding = strLit("", loc);
+              evaluateFor(m.value);
+              break;
+            }
             const lit = knownBufEncoding(t.value);
             if (lit === undefined) {
               lowerer.noLowering(
@@ -956,6 +1205,7 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
               );
             }
             encoding = strLit(lit, loc);
+            evaluateFor(m.value);
           } else {
             // A value whose TYPE is a Buffer encoding name (BufferEncoding
             // and its spellings): the runtime decodes per read with the
@@ -988,6 +1238,7 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
           }
           killSignal = { kind: "strLit", value: t.value, type: STRING, loc };
           plain = false;
+          evaluateFor(m.value);
           break;
         }
         case "stdio":
@@ -1004,12 +1255,66 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
             plain = false;
           });
           break;
-        case "env":
-          // A REPLACEMENT environment, as for spawn and execFileSync.
-          envPairs = recordToEnvPairs(lowerer, m.value);
-          optionOrder.push("env");
+        case "env": {
+          // A REPLACEMENT environment, as for spawn and execFileSync, whose
+          // value may be absent at run time (an optional environment). This
+          // entry point takes the pairs ALONE — the runtime reads NULL as
+          // the inherited environment, which the frontend cannot spell — so
+          // the absent arm passes this process's own pairs, the environment
+          // Node's inherit hands the child.
+          //
+          // The value is held where the member sits; whether it replaces
+          // or inherits, and the pairs themselves, are read once every
+          // other option has run, as Node enumerates the environment only
+          // after it has the whole options object (a later member that
+          // sets a variable of this process reaches an inherited one).
+          const envOption = lowerOptionalEnvOption(lowerer, m.value, loc, true);
+          if (envOption === null) {
+            lowerer.noLowering(
+              "spawnSync with this env option",
+              m.value,
+              "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
+            );
+          }
+          const pairs = envOption.envPairs;
+          const inherited: IrExpr = {
+            kind: "libCall",
+            fn: "process.envPairs",
+            args: [],
+            type: arrayOf(STRING),
+            loc,
+          };
+          const presence = envOption.hasEnv;
+          if (presence.kind === "boolLit") {
+            envPairs = presence.value ? pairs : inherited;
+          } else if (presence.kind === "seqExpr" && presence.result.kind === "boolLit") {
+            // The presence is known; the statements hold the value or run
+            // an absent value's effects.
+            optionOrder.push({ effect: presence });
+            envPairs = presence.result.value ? pairs : inherited;
+          } else {
+            const present = lowerer.declareHiddenLocal("%spawnSyncHasEnv", BOOL);
+            optionOrder.push({
+              effect: {
+                kind: "seqExpr",
+                stmts: [{ kind: "varDecl", localId: present.id, init: presence, loc }],
+                result: numLit(0, loc),
+                type: F64,
+                loc,
+              },
+            });
+            envPairs = {
+              kind: "ternary",
+              cond: varRef(present.id, BOOL, loc),
+              then: pairs,
+              else_: inherited,
+              type: arrayOf(STRING),
+              loc,
+            };
+          }
           plain = false;
           break;
+        }
         case "cwd":
           cwd = lowerer.lowerExprExpecting(m.value, STRING);
           optionOrder.push("cwd");
@@ -1136,6 +1441,28 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
       loc,
     );
   }
+  // The order of the non-extended entry points' arguments: the command, the
+  // arguments, then each option where it is written (the extended entry
+  // point binds them in its own prelude below), and the environment last,
+  // once every option has run. `at` names the launch arguments an option
+  // becomes.
+  const sourceOrderOf = (
+    at: Partial<Record<"timeout" | "stdio" | "encoding", number[]>>,
+    envAt?: number,
+  ): ChildEvalStep[] => [
+    0,
+    1,
+    ...optionOrder.flatMap((option): ChildEvalStep[] =>
+      typeof option === "object"
+        ? [option]
+        : option === "maxBuffer"
+          ? ["limit"]
+          : option === "timeout" || option === "stdio" || option === "encoding"
+            ? (at[option] ?? [])
+            : [],
+    ),
+    ...(envAt === undefined ? [] : [envAt]),
+  ];
   if (stdioStr !== null && envPairs !== null) {
     lowerer.noLowering(
       "spawnSync with a runtime stdio value and env",
@@ -1170,6 +1497,7 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
       0,
       () => ({ maxBuffer: armedMaxBuffer(maxBuffer, true) }),
       loc,
+      sourceOrderOf({ timeout: [2], stdio: [4], encoding: [5] }),
     );
   }
   if (extOptions) {
@@ -1202,7 +1530,8 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
     let timeoutArg = timeout;
     let cwdArg = cwd;
     let inputArg = input;
-    let envArg = envPairs;
+    // The environment is read after every option (see the env member).
+    const envArg = envPairs;
     let stdinModeArg = inMode;
     let outModeArg = outMode;
     let errModeArg = errMode;
@@ -1211,7 +1540,6 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
     for (const option of optionOrder) {
       if (option === "timeout") timeoutArg = bind("%spawnSyncTimeout", timeout);
       else if (option === "cwd") cwdArg = bind("%spawnSyncCwd", cwd);
-      else if (option === "env" && envPairs !== null) envArg = bind("%spawnSyncEnv", envPairs);
       else if (option === "stdio") {
         // Each slot runs once, left to right as the array literal does.
         stdinModeArg = bind("%spawnSyncStdinMode", inMode);
@@ -1227,6 +1555,8 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
         encodingArg = bind("%spawnSyncEncoding", encoding);
       } else if (option === "maxBuffer" && maxBuffer !== null) {
         maxBufferArg = bind("%spawnSyncMaxBuffer", maxBuffer);
+      } else if (typeof option === "object") {
+        prelude.push({ kind: "exprStmt", expr: option.effect, loc });
       }
     }
     // An `input` option makes the call read the stdin slot's runtime mode
@@ -1288,7 +1618,7 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
       undefined,
       undefined,
       undefined,
-      inputCheck ?? undefined,
+      launchChecks(),
     );
     return prelude.length === 0
       ? call
@@ -1319,6 +1649,13 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
       maxBuffer: armedMaxBuffer(maxBuffer, true),
     }),
     loc,
+    sourceOrderOf(
+      { timeout: [2], stdio: [4, 5, 6], encoding: [envPairs !== null ? 8 : 7] },
+      envPairs !== null ? 7 : undefined,
+    ),
+    undefined,
+    undefined,
+    launchChecks(),
   );
 }
 
@@ -1713,14 +2050,15 @@ function spawnSyncStdioModeHelper(
  * literals (`useStdin ? "pipe" : "ignore"`): the expression evaluates once
  * into a hidden local, and a strEq chain maps the value to its mode (0
  * ignore, 1 inherit, 3 pipe). The type proves the value is one of them; a
- * lying assertion lands on the runtime TypeError Node raises for an
- * invalid stdio value. Null for anything else — the literal and fd paths,
- * and the fences, stay where they are. */
+ * lying assertion lands on `invalid`, the error Node raises for the value it
+ * reads. Null for anything else — the literal and fd paths, and the fences,
+ * stay where they are. */
 function stdioModeExpr(
   lowerer: Lowerer,
   el: ts.Expression,
   t: ts.Type,
   which: 0 | 1 | 2,
+  invalid: (value: IrExpr) => IrExpr,
 ): IrExpr | null {
   const parts = t.isUnionType() ? ts.constituentTypes(t) : [t];
   if (parts.length < 2) return null;
@@ -1755,13 +2093,7 @@ function stdioModeExpr(
     type: F64,
     loc: slotLoc,
   });
-  let mode: IrExpr = nodeThrowExpr(
-    1,
-    "ERR_INVALID_ARG_VALUE",
-    'spawn stdio must be "pipe", "ignore", or "inherit"',
-    F64,
-    slotLoc,
-  );
+  let mode: IrExpr = invalid(read());
   if (hasPipe) mode = withMode("pipe", 3, mode);
   if (hasInherit) mode = withMode("inherit", 1, mode);
   if (hasIgnore) mode = withMode("ignore", 0, mode);
@@ -1867,6 +2199,7 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
   // supported literals carries a runtime mode expression (stdioModeExpr in
   // spawn, stdioModeChain in spawnSync).
   let sawStdio = false;
+  let stdioRefusal: IrStmt[] | null = null;
   // A slot may be a runtime expression (a union of the three literals), so
   // each mode is an IrExpr: a literal here, the mapped expression there.
   let inMode: IrExpr = numLit(0, loc);
@@ -1905,6 +2238,15 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
   // the runtime reads it as Node's absent option.
   const bindDyn = (name: string, value: IrExpr): IrExpr =>
     isDynUndefined(value) ? value : bind(name, value);
+  // A member value whose meaning comes from its type (a stdio literal or a
+  // nullish slot) still runs where it sits when its evaluation can be
+  // observed; the prelude keeps it in source order.
+  const evaluateFor = (node: ts.Expression): void => {
+    for (const value of optionMemberEffects(lowerer, node)) {
+      valuePrelude.push({ kind: "exprStmt", expr: value, loc });
+      plain = false;
+    }
+  };
 
   if (optsNode && ts.isObjectLiteralExpression(optsNode)) {
     for (const p of optsNode.properties.nodes) {
@@ -1965,7 +2307,21 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
           // A slot EXPRESSION whose type is a union of the three literals
           // (`useStdin ? "pipe" : "ignore"`) evaluates once into a hidden
           // local and maps to its mode at the call.
-          if (ts.isArrayLiteralExpression(m.value) && m.value.elements.nodes.length === 3) {
+          const tuple = ts.isArrayLiteralExpression(m.value) ? m.value : null;
+          const entries = tuple === null ? null : stdioLiteralEntries(lowerer, tuple);
+          const verdict =
+            entries === null ? null : stdioArrayVerdict(entries, { sync: false, fork: false });
+          if (entries !== null && verdict !== null) {
+            const evaluated = stdioEntryEval(lowerer, entries, 3, loc);
+            inMode = bind("%spawnStdioEntries", evaluated.mode);
+            stdioRefusal = [
+              { kind: "exprStmt", expr: stdioRaise(verdict, evaluated.read, loc), loc },
+            ];
+            sawStdio = true;
+            plain = false;
+            break;
+          }
+          if (tuple !== null && tuple.elements.nodes.length === 3) {
             const slot = (el: ts.Expression, which: 0 | 1 | 2): void => {
               const t = lowerer.typeOf(el);
               // null and undefined mean Node's default "pipe" entry.
@@ -1974,6 +2330,7 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
                 else if (which === 1) outMode = numLit(3, loc);
                 else errMode = numLit(3, loc);
                 plain = false;
+                evaluateFor(el);
                 return;
               }
               if (t.isStringLiteralType()) {
@@ -1989,9 +2346,16 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
                 else if (which === 1) outMode = mode;
                 else errMode = mode;
                 if (t.value === "pipe") plain = false;
+                evaluateFor(el);
                 return;
               }
-              const runtimeMode = stdioModeExpr(lowerer, el, t, which);
+              const runtimeMode = stdioModeExpr(lowerer, el, t, which, (value) => ({
+                kind: "libCall",
+                fn: "cp.stdioInvalid",
+                args: [value],
+                type: F64,
+                loc: locOf(el),
+              }));
               if (runtimeMode) {
                 const mode = bind(`%spawnStdio${which}Mode`, runtimeMode);
                 if (which === 0) inMode = mode;
@@ -2026,7 +2390,7 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
                 errFd = fd;
               }
             };
-            m.value.elements.nodes.forEach((el, i) => slot(el, i as 0 | 1 | 2));
+            tuple.elements.nodes.forEach((el, i) => slot(el, i as 0 | 1 | 2));
             sawStdio = true;
             plain = false;
             break;
@@ -2037,12 +2401,21 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
             inMode = outMode = errMode = numLit(3, loc);
             sawStdio = true;
             plain = false;
+            evaluateFor(m.value);
             break;
           }
           // A scalar union-typed stdio expression feeds all three modes: it
           // is read once into a hidden local, so a side effect in the
           // expression runs once and the three modes cannot disagree.
-          const scalarMode = stdioModeExpr(lowerer, m.value, t, 0);
+          const scalarMode = stdioModeExpr(lowerer, m.value, t, 0, () =>
+            nodeThrowExpr(
+              1,
+              "ERR_INVALID_ARG_VALUE",
+              'spawn stdio must be "pipe", "ignore", or "inherit"',
+              F64,
+              loc,
+            ),
+          );
           if (scalarMode !== null) {
             inMode = outMode = errMode = bind("%spawnStdioMode", scalarMode);
             sawStdio = true;
@@ -2062,6 +2435,7 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
           inMode = outMode = errMode = mode;
           sawStdio = true;
           if (v !== "ignore") plain = false;
+          evaluateFor(m.value);
           break;
         }
         case "detached": {
@@ -2247,6 +2621,10 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
       0,
       (a) => ({ envPairs: a[10], cwd: a[11] }),
       loc,
+      undefined,
+      undefined,
+      undefined,
+      stdioRefusal ?? undefined,
     );
   if (valuePrelude.length === 0) return callOf(cmd, argv);
   // The bound member values were collected in source order; the command and
@@ -2322,6 +2700,8 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
   let outMode: IrExpr = numLit(1, loc);
   let errMode: IrExpr = numLit(1, loc);
   let sawStdio = false;
+  let stdioRefusal: IrExpr | null = null;
+  let missingIpcRaise: IrExpr | null = null;
   let sawNullishScalar = false;
   let silent = false;
   // A runtime `silent` value (an optional boolean parameter): Node's fork
@@ -2331,6 +2711,29 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
   let hasEnv: IrExpr = boolLit(false, loc);
   let envPairs: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
   let cwd: IrExpr = { kind: "strLit", value: "", type: STRING, loc };
+  // Every option member's evaluation, in source order, exactly once: the
+  // launch arguments cwd and env become, the binding of a runtime `silent`
+  // value (the stdio modes read the binding, never the member again), and
+  // the value of a member decided by its type (stdio, serialization,
+  // execArgv) whose evaluation can be observed. Node evaluates the options
+  // literal as written before fork reads it, so no member moves relative to
+  // another, and a later member that changes what an earlier one reads
+  // leaves the earlier value in place. A member written twice evaluates
+  // both values; the earlier one's step becomes a plain evaluation (null:
+  // nothing left to run).
+  const optionSteps: (ChildEvalStep | null)[] = [];
+  let cwdStep = -1;
+  let envStep = -1;
+  const memberEffects = (node: ts.Expression): void => {
+    for (const value of optionMemberEffects(lowerer, node)) optionSteps.push({ effect: value });
+  };
+  // A superseded member's values still run at its own steps.
+  const supersede = (at: number, values: readonly IrExpr[]): void => {
+    if (at < 0) return;
+    values.forEach((value, i) => {
+      optionSteps[at + i] = isSafeToDiscard(value) ? null : { effect: value };
+    });
+  };
 
   const stdioMode = (node: ts.Expression, label: string): number => {
     const type = lowerer.typeOf(node);
@@ -2362,10 +2765,14 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
       }
       switch (member.name) {
         case "cwd":
+          supersede(cwdStep, [cwd]);
           cwd = lowerBuiltinOptionalDefault(lowerer, member.value, STRING, strLit("", loc));
+          cwdStep = optionSteps.length;
+          optionSteps.push(7);
           break;
         case "env": {
-          const envOption = lowerOptionalEnvOption(lowerer, member.value, loc);
+          supersede(envStep, [hasEnv, envPairs]);
+          const envOption = lowerOptionalEnvOption(lowerer, member.value, loc, true);
           if (envOption === null) {
             lowerer.noLowering(
               "fork with this env option",
@@ -2375,6 +2782,8 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
           }
           hasEnv = envOption.hasEnv;
           envPairs = envOption.envPairs;
+          envStep = optionSteps.length;
+          optionSteps.push(5, 6);
           break;
         }
         case "silent": {
@@ -2389,14 +2798,32 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
             present.every((part) => (part.flags & ts.TypeFlags.BooleanLike) !== 0) &&
             isPureReadShape(member.value)
           ) {
-            silentRuntime = lowerBuiltinOptionalDefault(
+            // Read once, here: the binding is what the stdio modes test, so
+            // a later member that changes the value read cannot reach them.
+            const read = lowerBuiltinOptionalDefault(
               lowerer,
               member.value,
               BOOL,
               boolLit(false, loc),
             );
-          } else if (member.value.kind === ts.SyntaxKind.TrueKeyword) silent = true;
-          else if (member.value.kind !== ts.SyntaxKind.FalseKeyword) {
+            const held = lowerer.declareHiddenLocal("%forkSilent", BOOL);
+            optionSteps.push({
+              effect: {
+                kind: "seqExpr",
+                stmts: [{ kind: "varDecl", localId: held.id, init: read, loc }],
+                result: numLit(0, loc),
+                type: F64,
+                loc,
+              },
+            });
+            silentRuntime = varRef(held.id, BOOL, loc);
+          } else if (member.value.kind === ts.SyntaxKind.TrueKeyword) {
+            silent = true;
+            silentRuntime = null;
+          } else if (member.value.kind === ts.SyntaxKind.FalseKeyword) {
+            silent = false;
+            silentRuntime = null;
+          } else {
             lowerer.noLowering(
               "fork with a non-literal silent option",
               member.value,
@@ -2407,6 +2834,18 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
         }
         case "stdio": {
           if (ts.isArrayLiteralExpression(member.value)) {
+            const entries = stdioLiteralEntries(lowerer, member.value);
+            const verdict =
+              entries === null ? null : stdioArrayVerdict(entries, { sync: false, fork: true });
+            if (entries !== null && verdict !== null) {
+              const evaluated = stdioEntryEval(lowerer, entries, 1, loc);
+              optionSteps.push({ effect: evaluated.mode });
+              const raise = stdioRaise(verdict, evaluated.read, loc, CHILD_T);
+              if (verdict.kind === "missingIpc") missingIpcRaise = raise;
+              else stdioRefusal = raise;
+              sawStdio = true;
+              break;
+            }
             if (member.value.elements.nodes.length !== 4) {
               lowerer.noLowering(
                 "fork with this stdio tuple",
@@ -2435,6 +2874,9 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
             sawNullishScalar = mode === -1;
             if (mode !== -1) inMode = outMode = errMode = numLit(mode, loc);
           }
+          // The modes come from the entries' types; the entries themselves
+          // still evaluate here, left to right.
+          memberEffects(member.value);
           sawStdio = true;
           break;
         }
@@ -2447,11 +2889,14 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
               'the static IPC channel supports Node\'s default serialization or serialization: "json"',
             );
           }
+          memberEffects(member.value);
           break;
         }
         case "execArgv":
           // Loader flags configure the Node executable. The native worker is
-          // already compiled into this artifact, so no loader starts.
+          // already compiled into this artifact, so no loader starts; the
+          // value still evaluates where the member sits.
+          memberEffects(member.value);
           break;
         case "windowsHide":
           // Node reads it on Windows only. This form binds no option
@@ -2468,6 +2913,45 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
       }
     }
   }
+  const argv = lowerChildArgsArg(lowerer, argsNode, loc);
+  const refusal = missingIpcRaise ?? stdioRefusal;
+  if (refusal !== null) {
+    const stmts: IrStmt[] = [];
+    const hold = (name: string, value: IrExpr): IrExpr => {
+      const local = lowerer.declareHiddenLocal(name, value.type);
+      stmts.push({ kind: "varDecl", localId: local.id, init: value, loc });
+      return varRef(local.id, value.type, loc);
+    };
+    const argsRef = hold("%forkArgs", argv);
+    let cwdRef = cwd;
+    const envRef = envPairs;
+    let envHeld = false;
+    for (const step of optionSteps) {
+      if (step === null) continue;
+      if (typeof step !== "object") {
+        if (step === 5 && !envHeld) {
+          hold("%forkEnvHas", hasEnv);
+          envHeld = true;
+        } else if (step === 7) cwdRef = hold("%forkCwd", cwd);
+        continue;
+      }
+      stmts.push({ kind: "exprStmt", expr: step.effect, loc });
+    }
+    if (missingIpcRaise === null) {
+      stmts.push({
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "cp.checkArgs",
+          args: [numLit(3, loc), strLit("", loc), argsRef, envRef, cwdRef],
+          type: VOID,
+          loc,
+        },
+        loc,
+      });
+    }
+    return { kind: "seqExpr", stmts, result: refusal, type: CHILD_T, loc };
+  }
   const silentModes = (): IrExpr =>
     silentRuntime === null
       ? numLit(silent ? 3 : 1, loc)
@@ -2482,39 +2966,20 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
   if (sawNullishScalar) inMode = outMode = errMode = silentModes();
   if (!sawStdio) inMode = outMode = errMode = silentModes();
 
-  const call = withChildArgsCheck(
+  return withChildArgsCheck(
     lowerer,
     {
       kind: "libCall",
       fn: "cp.fork",
-      args: [
-        numLit(targetId, loc),
-        lowerChildArgsArg(lowerer, argsNode, loc),
-        inMode,
-        outMode,
-        errMode,
-        hasEnv,
-        envPairs,
-        cwd,
-      ],
+      args: [numLit(targetId, loc), argv, inMode, outMode, errMode, hasEnv, envPairs, cwd],
       type: CHILD_T,
       loc,
     },
     3,
     (a) => ({ envPairs: a[6], cwd: a[7] }),
     loc,
+    [0, 1, ...optionSteps.filter((step): step is ChildEvalStep => step !== null)],
   );
-  // A runtime silent value is evaluated where Node evaluates the option
-  // member even when explicit stdio modes leave it no work.
-  return silentRuntime !== null && !isSafeToDiscard(silentRuntime)
-    ? {
-        kind: "seqExpr",
-        stmts: [{ kind: "exprStmt", expr: silentRuntime, loc }],
-        result: call,
-        type: CHILD_T,
-        loc,
-      }
-    : call;
 }
 
 /** An exec/execFile callback whose parameters a JavaScript source or an
@@ -2730,6 +3195,8 @@ export function lowerExecFileCall(
       } else if (member.name === "killSignal") {
         // sanitizeKillSignal's name form: a literal from Node's table
         // (the runtime's twin resolves it; SIGTERM without one).
+        // The name comes from the value's type; the value itself still
+        // evaluates where the member sits when that can be observed.
         const t = lowerer.typeOf(member.value);
         if (!(t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined))) {
           if (!t.isStringLiteralType() || !isNodeSignalName(t.value)) {
@@ -2741,6 +3208,9 @@ export function lowerExecFileCall(
           }
           killSignal = { kind: "strLit", value: t.value, type: STRING, loc };
           optionSteps.push(8);
+        }
+        for (const value of optionMemberEffects(lowerer, member.value)) {
+          optionSteps.push({ effect: value });
         }
       } else if (member.name === "signal") {
         // Node validates the value at the launch (an AbortSignal instance)

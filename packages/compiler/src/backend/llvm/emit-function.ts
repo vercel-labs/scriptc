@@ -7,7 +7,15 @@ import {
   boxSlotCount,
   mentionsSuspension,
 } from "./emitter.js";
-import { type IrFunction, type IrModule, type IrType, isRefCounted, typeKey } from "../../ir/ir.js";
+import {
+  type IrExpr,
+  type IrFunction,
+  type IrModule,
+  type IrStmt,
+  type IrType,
+  isRefCounted,
+  typeKey,
+} from "../../ir/ir.js";
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
 import { planJsGroups } from "../../ir/js-groups.js";
 import { jsImmediates } from "./jsval.js";
@@ -39,8 +47,9 @@ import { findLocalStackObjects, findReassignedStackObjects } from "./stack-objec
 import { findLocalUnionStorage } from "./local-union-storage.js";
 import { INT32_RANGE, analyzeIntegerRangeFacts } from "../../ir/integer-ranges.js";
 import { beginLoopEntryVersions } from "./loop-entry-versions.js";
-import { findBytesBounds } from "./bytes-bounds.js";
+import { findBytesBounds, hasInvalidNaNGet } from "./bytes-bounds.js";
 import { findInt32Locals } from "./int32-locals.js";
+import { findFloatLocals } from "./float-locals.js";
 import { findIntegerViews } from "./integer-views.js";
 import {
   mangleArgPack,
@@ -100,14 +109,6 @@ function versionedFunctions(emitter: LlEmitter): Set<string> {
     emitter.int32Versioned = names;
   }
   return names;
-}
-
-/** The hint for a closure body in alwaysInlineClosures. A profile can inline
- * the hot bodies itself, so a profile-guided build leaves the hint to it;
- * a small body keeps the forced inline, where the call is cheap and the
- * profile's absence of indirect-call targets would otherwise lose it. */
-export function closureInlineHint(profileGuided: boolean, ownNodes: number | undefined): boolean {
-  return profileGuided && (ownNodes === undefined || ownNodes >= 64);
 }
 
 export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
@@ -357,16 +358,22 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         })
       : new Map();
   const slotFacts = emitter.int32Slots.facts(fn.name);
-  const rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts);
+  let rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts);
+  const bytesBounds =
+    emitter.mod.bytesHeadersMutable === true
+      ? new Set<IrExpr | IrStmt>()
+      : findBytesBounds(numericFn, rangeFacts.ranges);
+  // A read the static proofs cover cannot answer NaN, so its value has the
+  // element's range. The bounds proof reads only index facts, so one more
+  // round feeds those element ranges back in, and two settle it.
+  if (hasInvalidNaNGet(bytesBounds))
+    rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts, undefined, bytesBounds);
   emitter.integerRanges = rangeFacts.ranges;
   emitter.integerLoopRanges = rangeFacts.loopRanges;
   beginLoopEntryVersions(emitter, numericFn, slotFacts, rangeFacts);
   emitter.int32Elements = slotFacts.elements ?? null;
   emitter.integerOrNaNLocals = findIntegerOrNaNLocals(emitter, numericFn);
-  emitter.bytesBounds =
-    emitter.mod.bytesHeadersMutable === true
-      ? new Set()
-      : findBytesBounds(numericFn, emitter.integerRanges);
+  emitter.bytesBounds = bytesBounds;
   emitter.bytesOwned = new Set();
   // Debug builds keep every number local a double for the debugger's
   // variable view. Lazily boxed captured parameters keep their double,
@@ -388,6 +395,19 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       : null;
   emitter.int32Locals = int32Locals?.locals ?? new Map();
   emitter.int32LocalWrites = int32Locals?.values ?? new Set();
+  const floatLocals =
+    emitter.debug === null
+      ? findFloatLocals(
+          fn,
+          new Set([
+            ...emitter.lazyCaptureBoxes.keys(),
+            ...emitter.doubleCopies(fn),
+            ...emitter.int32Locals.keys(),
+          ]),
+        )
+      : null;
+  emitter.floatLocals = floatLocals?.locals ?? new Set();
+  emitter.floatLocalWrites = floatLocals?.values ?? new Set();
   const localizedGlobals = new Set<string>();
   for (const global of initializerLocals) {
     if (!emitter.int32Locals.has(global.id)) continue;
@@ -482,8 +502,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const paramIds = new Set(fn.params.map((p) => p.localId));
   if (emitter.debug === null) {
     for (const id of findIntegerViews(numericFn, emitter.nodeIndex)) {
-      // An i32 slot is its own view.
-      if (emitter.int32Locals.has(id)) continue;
+      // An i32 slot is its own view; a float slot keeps no integer.
+      if (emitter.int32Locals.has(id) || emitter.floatLocals.has(id)) continue;
       const slot = B.slot();
       B.entryAllocas.push(
         `${slot} = alloca i32 ; integer view ${llvmCommentText(emitter.numericLocals.get(id)!.name)}`,
@@ -544,7 +564,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         ? "ptr"
         : emitter.int32Locals.has(local.id)
           ? "i32"
-          : emitter.llType(local.type);
+          : emitter.floatLocals.has(local.id)
+            ? "float"
+            : emitter.llType(local.type);
     B.entryAllocas.push(
       `%${mangleLocal(local.id)} = alloca ${slotTy} ; ${llvmCommentText(local.name)}`,
     );
@@ -716,14 +738,30 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     !emitter.unframedFunctions.has(fn.name)
   ) {
     B.entryAllocas.push(`%source_frame = alloca { ptr, ptr, ptr, ptr, i32, i32 }`);
-    // Until its first statement runs, a positioned frame names the function
-    // itself (the stack guard's RangeError is raised there).
-    const frame = emitter.cstr(
-      positions?.textAt(fn.loc) ??
-        (fn.sourceName === undefined
-          ? `    at ${emitter.emittedSourceFile(fn.loc.file)}`
-          : frameText(fn.sourceName, emitter.emittedSourceFile(fn.loc.file))),
-    );
+    const sourceFile = emitter.emittedSourceFile(fn.loc.file);
+    // A frame that records no positions names itself with the interned name
+    // and file its line is built from (`    at name (file)`, frame-positions.ts)
+    // instead of holding a string of its own: the file path in that line
+    // repeats what the module keeps once per source file. The runtime builds
+    // the line when it formats a stack (scr_stack_enter_named).
+    const namedFrame = positions === null && emitter.namedFrame(fn);
+    let frame = "";
+    let frameName = "";
+    let frameFile = "";
+    if (namedFrame) {
+      frameName = fn.sourceName === undefined ? "null" : emitter.cstr(fn.sourceName);
+      frameFile = emitter.cstr(sourceFile);
+    } else {
+      // Until its first statement runs, a positioned frame names the function
+      // itself (the stack guard's RangeError is raised there).
+      const text = positions?.textAt(fn.loc);
+      frame = emitter.cstr(
+        text ??
+          (fn.sourceName === undefined
+            ? `    at ${sourceFile}`
+            : frameText(fn.sourceName, sourceFile)),
+      );
+    }
     if (
       B.excCellInvariant &&
       emitter.mod.lib === undefined &&
@@ -743,12 +781,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       B.line(`%source_frame.previous = load ptr, ptr %source_frame.chain`);
       B.line(`store ptr %source_frame.previous, ptr %source_frame`);
       B.line(`%source_frame.text = getelementptr inbounds i8, ptr %source_frame, i64 8`);
-      B.line(`store ptr ${frame}, ptr %source_frame.text`);
+      B.line(`store ptr ${namedFrame ? "null" : frame}, ptr %source_frame.text`);
       // No call/throw site runs yet: the frame holds its constant line.
       B.line(`%source_frame.fn = getelementptr inbounds i8, ptr %source_frame, i64 16`);
-      B.line(`store ptr null, ptr %source_frame.fn`);
+      B.line(`store ptr ${namedFrame ? frameName : "null"}, ptr %source_frame.fn`);
       B.line(`%source_frame.script = getelementptr inbounds i8, ptr %source_frame, i64 24`);
-      B.line(`store ptr null, ptr %source_frame.script`);
+      B.line(`store ptr ${namedFrame ? frameFile : "null"}, ptr %source_frame.script`);
       B.line(`%source_frame.line = getelementptr inbounds i8, ptr %source_frame, i64 32`);
       B.line(`store i32 0, ptr %source_frame.line`);
       B.line(`%source_frame.column = getelementptr inbounds i8, ptr %source_frame, i64 36`);
@@ -756,9 +794,16 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       B.line(`store ptr %source_frame, ptr %source_frame.chain`);
       B.returnEpilogue = `store ptr %source_frame.previous, ptr %source_frame.chain`;
     } else {
-      emitter.declare(`declare void @scr_stack_enter(ptr, ptr)`);
       emitter.declare(`declare void @scr_stack_leave(ptr)`);
-      B.line(`call void @scr_stack_enter(ptr %source_frame, ptr ${frame})`);
+      if (namedFrame) {
+        emitter.declare(`declare void @scr_stack_enter_named(ptr, ptr, ptr)`);
+        B.line(
+          `call void @scr_stack_enter_named(ptr %source_frame, ptr ${frameName}, ptr ${frameFile})`,
+        );
+      } else {
+        emitter.declare(`declare void @scr_stack_enter(ptr, ptr)`);
+        B.line(`call void @scr_stack_enter(ptr %source_frame, ptr ${frame})`);
+      }
       B.returnEpilogue = `call void @scr_stack_leave(ptr %source_frame)`;
     }
     emitter.framePositions = positions;
@@ -923,9 +968,16 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   // the function had before the version existed.
   else if (versionedFunctions(emitter).has(fn.name)) attrs = `noinline ${attrs}`;
   if (fn.name.startsWith(RESULT_ENTRY_PREFIX)) attrs = `inlinehint ${attrs}`;
-  // A small closure body is inlined at every direct sibling call: the
-  // address the factory stores keeps the partitioner from following it
-  // otherwise, and the call is the only dispatch a known callee pays.
+  // A small closure body is a candidate for inlining at its direct sibling
+  // calls, where the call is the only dispatch a known callee pays. It gets
+  // the hint rather than the forced attribute, profile-guided or not: the
+  // factory stores the body's address in the closure object, so the
+  // definition is kept whether or not its callers inline it, and every
+  // forced copy is code a release executable pays for and never reclaims.
+  // The inliner weighs each copy instead: the tui hello example's executable
+  // goes from 1,865,352 to 1,823,664 bytes on linux-x64-gnu, against
+  // 1,822,288 with scriptc 0.5.2, and its __text from 1,182,336 to
+  // 1,115,200 bytes.
   if (
     !unoptimized &&
     emitter.debug === null &&
@@ -933,17 +985,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     fn.captures !== undefined &&
     !fn.async &&
     !fn.generator &&
-    emitter.alwaysInlineClosures.has(fn.name)
-  ) {
-    if (
-      closureInlineHint(
-        emitter.targetOptions.profileGuided === true,
-        emitter.nodeIndex.nodeCount(fn),
-      )
-    )
-      attrs = `inlinehint ${attrs}`;
-    else attrs = `alwaysinline ${attrs}`;
-  }
+    emitter.inlineHintClosures.has(fn.name)
+  )
+    attrs = `inlinehint ${attrs}`;
   if (unoptimized && attrs === FN_ATTRS) attrs = `noinline optnone ${attrs}`;
   const debug = emitter.debugScope === null ? "" : ` !dbg ${emitter.debugScope}`;
   const symbol = borrowed ? mangleBorrowedFunction(fn.name) : mangleFunction(fn.name);

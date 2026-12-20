@@ -7564,6 +7564,14 @@ static void scr_h2_unknown_destroy_tick(ScrClosure *cb) {
   scr_net_sock_release(sock);
 }
 
+static void scr_h2_unknown_error(ScrClosure *cb, ScrStr *msg) {
+  (void)msg;
+  ScrNetSocket *sock = scr_box_get_ref(cb->caps[0]);
+  if (sock == NULL) return;
+  if (!scr_net_sock_destroyed(sock)) scr_net_sock_destroy(sock);
+  scr_net_sock_release(sock);
+}
+
 static void scr_h2_unknown_close(ScrClosure *cb) {
   double handle = scr_box_get_f64(cb->caps[1]);
   if (handle < 1) return;
@@ -7595,6 +7603,10 @@ static void scr_h2_unknown_protocol(void *ctx, ScrNetSocket *sock) {
       "Missing ALPN Protocol, expected `h2` to be available.\n"
       "If this is a HTTP request: The server was not configured with the `allowHTTP1` "
       "option or a listener for the `unknownProtocol` event.\n";
+  ScrClosure *on_error = scr_closure_new((void *)&scr_h2_unknown_error, 1);
+  on_error->caps[0] = scr_box_new_obj(&scr_net_sock_retain_v, &scr_net_sock_release_v, NULL);
+  scr_box_set_ref(on_error->caps[0], scr_net_sock_retain(sock));
+  scr_net_sock_on_error(sock, on_error, (ScrChildErrFn)&scr_h2_unknown_error, true);
   ScrStr *body = scr_str_new(text, sizeof text - 1);
   scr_net_sock_end_str(sock, body);
   scr_str_release(body);

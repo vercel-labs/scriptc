@@ -5,7 +5,6 @@
  * checks annotated listener parameters against it (unannotated non-empty
  * parameter lists have no static types and fence at the registration). */
 declare module "events" {
-  import type { AsyncResource } from "node:async_hooks";
   /* Generic like @types/node's class: the type argument is the listener
    * MAP, a pure typing aid with no runtime layout (Node erases it too), so
    * `class Sink extends EventEmitter<Map>` adopts the same emitter base.
@@ -58,7 +57,7 @@ declare module "events" {
       readonly triggerAsyncId: number;
       readonly asyncResource: EventEmitterReferencingAsyncResource;
     }
-    export interface EventEmitterReferencingAsyncResource extends AsyncResource {
+    export interface EventEmitterReferencingAsyncResource {
       readonly eventEmitter: EventEmitterAsyncResource;
     }
     /* The async iterator events.on answers. Node's AsyncIterator subclass

@@ -12904,23 +12904,48 @@ static ScrDyn *scr_dynh_method_value(ScrDynHandleTag tag, const ScrDynHandleOps 
   }
 }
 
-typedef struct ScrBrandMethod {
-  ScrDynHandleTag tag;
-  const char *name;
-  ScrDyn *value;
-  struct ScrBrandMethod *next;
-} ScrBrandMethod;
+/* The brand-checked methods a handle class answers as function values
+ * (`segmenter.segment`, `segments.containing`). The descriptors are static
+ * literals in one immutable, bounded table shared by every thread: a cached
+ * function's name, owner and function name point at the table rather than at
+ * the property key that asked for it (whose bytes the read releases as soon
+ * as the lookup returns), and no thread appends to storage another thread
+ * reads. Only the boxed function values are per thread, one slot each.
+ *
+ * A spec names the method's brand, the JavaScript class that owns it, not the
+ * handle tag that implements it: a grapheme Segmenter and an ICU one are two
+ * implementations of one class, and Node's programs read one shared prototype
+ * method from both, so both tags answer the same function value. The tag a
+ * value was boxed from only supplies the brand for the receiver check; the
+ * call itself dispatches on the receiver's own ops. */
+typedef struct {
+  const char *brand;
+  ScrDynHandleMethod method;
+  const char *sig;
+} ScrBrandMethodSpec;
 
-static SCR_TL ScrBrandMethod *hc_brand_methods;
-static SCR_TL bool hc_brand_methods_registered;
+#define SCR_BRAND_METHOD(b, n, arity, sig, owner) \
+  { b, { n, arity, false, NULL, NULL, owner }, sig }
 
-static void hc_brand_methods_cleanup(void) {
-  while (hc_brand_methods) {
-    ScrBrandMethod *next = hc_brand_methods->next;
-    scr_dyn_release(hc_brand_methods->value);
-    free(hc_brand_methods);
-    hc_brand_methods = next;
+static const ScrBrandMethodSpec hc_brand_method_specs[] = {
+  SCR_BRAND_METHOD("Segmenter", "segment", 1, "(input)", "Intl.Segmenter.prototype"),
+  SCR_BRAND_METHOD("Segmenter", "resolvedOptions", 0, "()", "Intl.Segmenter.prototype"),
+  SCR_BRAND_METHOD("Segments", "containing", 1, "(index)", "%Segments.prototype%"),
+};
+
+#define HC_BRAND_METHOD_COUNT (sizeof hc_brand_method_specs / sizeof *hc_brand_method_specs)
+
+static SCR_TL ScrDyn *hc_brand_method_values[HC_BRAND_METHOD_COUNT];
+static SCR_TL bool hc_brand_method_values_registered;
+
+static void hc_brand_method_values_cleanup(void) {
+  for (size_t i = 0; i < HC_BRAND_METHOD_COUNT; i++) {
+    scr_dyn_release(hc_brand_method_values[i]);
+    hc_brand_method_values[i] = NULL;
   }
+  /* A process 'exit' handler can read a method again after this ran; the
+   * refilled value registers this cleanup again, so it is released too. */
+  hc_brand_method_values_registered = false;
 }
 
 static ScrDyn *hc_brand_method_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
@@ -12936,6 +12961,16 @@ static ScrDyn *hc_brand_method_thunk(ScrClosure *closure, ScrDyn *const *args, s
     result = receiver->invoke(self->v.handle.ptr, self, method->name, args, argc, method->name);
   } else {
     ScrStr *shown = scr_dyn_side_effect_free_string(self);
+    if (shown == NULL || scr_exc_pending()) {
+      /* The receiver's side-effect-free text is not always obtainable: an
+       * Error whose name is a Symbol, a Proxy whose trap throws, a name or
+       * message getter that throws. That throw is dropped — the brand
+       * check's TypeError is what the program catches — and the receiver is
+       * named as the text-free object it is. */
+      scr_str_release(shown);
+      scr_exc_clear();
+      shown = scr_str_new("#<Object>", 9);
+    }
     ScrJsonBuf message;
     scr_jb_init(&message);
     scr_jb_puts(&message, "Method ");
@@ -12955,33 +12990,38 @@ static ScrDyn *hc_brand_method_thunk(ScrClosure *closure, ScrDyn *const *args, s
 
 ScrDyn *scr_dyn_handle_class_brand_method(ScrDynHandleTag tag, const char *owner, const char *name,
                                           size_t name_len, double length) {
-  for (ScrBrandMethod *entry = hc_brand_methods; entry; entry = entry->next)
-    if (strcmp(entry->name, name) == 0) return scr_dyn_retain(entry->value);
-  static ScrDynHandleMethod *tables[SCR_DYNH_CAPACITY];
-  if (!tables[tag]) {
-    tables[tag] = calloc(4, sizeof(ScrDynHandleMethod));
-    if (!tables[tag]) scr_trap("scriptc: out of memory\n");
+  const ScrDynHandleOps *ops = scr_dyn_handle_ops(tag);
+  /* The table holds every brand-checked method a handle class answers, keyed
+   * by the method's brand and name; the call site names the same static
+   * literals. Two implementations of one class therefore share one function
+   * value, as one prototype method is one value in Node. A name the table
+   * does not hold has no function value, as an absent member has none. */
+  size_t index = 0;
+  for (; index < HC_BRAND_METHOD_COUNT; index++) {
+    const ScrBrandMethodSpec *spec = &hc_brand_method_specs[index];
+    if (ops->cls == NULL || strcmp(ops->cls, spec->brand) != 0) continue;
+    if (strlen(spec->method.name) != name_len || memcmp(spec->method.name, name, name_len) != 0)
+      continue;
+    if (strcmp(spec->method.owner, owner) != 0) continue;
+    if ((double)spec->method.length != length) continue;
+    break;
   }
-  size_t slot = 0;
-  while (tables[tag][slot].name) slot++;
-  tables[tag][slot].name = name;
-  tables[tag][slot].owner = owner;
-  ScrClosure *closure = scr_closure_new((void *)&tables[tag][slot], 1);
-  closure->caps[0] = scr_box_new(SCR_BOX_F64);
-  scr_box_set_f64(closure->caps[0], (double)tag);
-  ScrDyn *value = scr_dyn_new_func(closure, hc_brand_method_thunk, length, "(input)", name);
-  ScrBrandMethod *entry = calloc(1, sizeof *entry);
-  if (!entry) scr_trap("scriptc: out of memory\n");
-  entry->tag = tag;
-  entry->name = name;
-  entry->value = scr_dyn_retain(value);
-  entry->next = hc_brand_methods;
-  hc_brand_methods = entry;
-  if (!hc_brand_methods_registered) {
-    hc_brand_methods_registered = true;
-    scr_atexit(hc_brand_methods_cleanup);
+  if (index == HC_BRAND_METHOD_COUNT) return NULL;
+  if (!hc_brand_method_values[index]) {
+    const ScrBrandMethodSpec *spec = &hc_brand_method_specs[index];
+    ScrClosure *closure = scr_closure_new((void *)&spec->method, 1);
+    closure->caps[0] = scr_box_new(SCR_BOX_F64);
+    scr_box_set_f64(closure->caps[0], (double)tag);
+    hc_brand_method_values[index] = scr_dyn_new_func(closure, hc_brand_method_thunk,
+                                                     spec->method.length, spec->sig,
+                                                     spec->method.name);
+    if (!hc_brand_method_values_registered) {
+      if (scr_atexit(hc_brand_method_values_cleanup) != 0)
+        scr_trap("scriptc: out of memory\n");
+      hc_brand_method_values_registered = true;
+    }
   }
-  return value;
+  return scr_dyn_retain(hc_brand_method_values[index]);
 }
 
 ScrDyn *scr_dyn_handle_key_get(const ScrDyn *d, const ScrStr *k) {
@@ -18752,6 +18792,13 @@ ScrStr *scr_dyn_error_string(const ScrDyn *d) {
   static const char *const keys[2] = { "name", "message" };
   for (int i = 0; i < 2; i++) {
     ScrDyn *member = scr_dyn_obj_read(d, keys[i], strlen(keys[i]));
+    /* A member read that returned NULL with an exception pending ran
+     * program code that threw (a name or message getter): there is no text
+     * to build, and the caller decides what replaces that throw. */
+    if (member == NULL && scr_exc_pending()) {
+      scr_str_release(parts[0]);
+      return NULL;
+    }
     if (!member || member->kind == SCR_DYN_UNDEF) {
       parts[i] = i == 0 ? scr_str_new("Error", 5) : scr_str_new("", 0);
     } else {

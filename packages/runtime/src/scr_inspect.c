@@ -1260,7 +1260,6 @@ ScrStr *scr_insp_promise_blocked(ScrPromise *p, double recurse, double depth) {
 ScrStr *scr_insp_promise_fulfilled(ScrPromise *p, ScrStr *body, double recurse, double depth) {
   (void)depth;
   if (body == NULL || scr_exc_pending()) {
-    if (body) scr_str_release(body);
     insp_promise_abandon(p);
     return NULL;
   }

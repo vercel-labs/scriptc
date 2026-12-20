@@ -132,7 +132,10 @@ static ScrAdsStack *scr_ads_receiver(const ScrDyn *self, const char *name) {
 bool scr_async_disposable_stack_use(const ScrDyn *stack, const ScrDyn *value) {
   ScrAdsStack *s = scr_ads_receiver(stack, "use");
   if (!s) return false;
-  if (value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_UNDEF) return true;
+  if (value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_UNDEF) {
+    scr_ads_push(s, scr_dyn_retain((ScrDyn *)value), NULL, SCR_ADS_USE);
+    return true;
+  }
   ScrDyn *method = scr_dyn_using_method(value, true);
   if (!method) return false;
   scr_ads_push(s, scr_dyn_retain((ScrDyn *)value), method, SCR_ADS_USE);
@@ -275,7 +278,9 @@ static void scr_ads_step(ScrAdsJob *job) {
     ScrAdsResource r = *slot;
     ScrDyn *out;
     bool fallback = r.kind == SCR_ADS_FALLBACK;
-    if (r.kind == SCR_ADS_USE) {
+    if (r.kind == SCR_ADS_USE && r.method == NULL) {
+      out = scr_dyn_retain(scr_dyn_undefined());
+    } else if (r.kind == SCR_ADS_USE) {
       fallback = scr_dyn_using_sync_fallback(r.method);
       out = scr_dyn_using_dispose(r.method, r.value);
     } else {
@@ -287,7 +292,7 @@ static void scr_ads_step(ScrAdsJob *job) {
       scr_dyn_this_pop();
     }
     scr_dyn_consumer_ops_acquire()->release(r.value);
-    scr_dyn_consumer_ops_acquire()->release(r.method);
+    if (r.method) scr_dyn_consumer_ops_acquire()->release(r.method);
     slot->value = NULL;
     slot->method = NULL;
     if (!out) {

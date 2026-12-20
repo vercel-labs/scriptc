@@ -1,5 +1,6 @@
 #include "scr_worker.h"
 #include "scr_lib.h"
+#include "scr_optional.h"
 #include "scr_symbol.h"
 
 #ifdef SCR_WORKERS
@@ -30,9 +31,6 @@ typedef struct ScrCpuWait {
   ScrPromise *promise;
   struct ScrCpuWait *next;
 } ScrCpuWait;
-/* postMessageToThread()'s unanswered request, waiting for the destination's
- * answer: the promise, the sequence number the answer names, and the
- * deadline its timeout rejects it at (0 without one). */
 typedef struct ScrWorkerPortWait {
   size_t refs;
   uint64_t seq;
@@ -1150,8 +1148,6 @@ static void scr_worker_port_wait_unlist(ScrWorkerPortWait *wait) {
   scr_worker_port_wait_release(wait);
 }
 
-/* Rejects `promise` with Node's error for `code`; the throw below is the
- * promise's rejection reason. */
 static void scr_worker_port_reject(ScrPromise *promise, const char *message, size_t length,
                                   const char *code) {
   scr_throw_error_msg_code(SCR_ERR_ERROR, message, length, code);
@@ -1160,9 +1156,6 @@ static void scr_worker_port_reject(ScrPromise *promise, const char *message, siz
 
 static void scr_worker_port_timeout(ScrClosure *closure);
 
-/* Arms the request's timeout after `remaining` milliseconds, in chunks of
- * the scheduler's longest delay: a longer timers-unit delay would fire after
- * its 1 ms overflow coercion. */
 static void scr_worker_port_arm(ScrWorkerPortWait *wait, double remaining) {
   ScrClosure *closure = scr_closure_new((void *)&scr_worker_port_timeout, 1);
   ScrBox *box = scr_box_new_obj(&scr_worker_port_wait_retain, &scr_worker_port_wait_release, NULL);
@@ -1174,8 +1167,6 @@ static void scr_worker_port_arm(ScrWorkerPortWait *wait, double remaining) {
   scr_timer_unref(wait->timer);
 }
 
-/* The request's timeout fired: a wait whose deadline has not passed is
- * armed again, and one that has leaves the list with its promise rejected. */
 static ScrPromise *scr_worker_port_unanswered(ScrPromise *promise, bool timed_out);
 
 static void scr_worker_port_timeout(ScrClosure *closure) {
@@ -1194,8 +1185,6 @@ static void scr_worker_port_timeout(ScrClosure *closure) {
   scr_worker_port_wait_release(wait);
 }
 
-/* The destination answered request `seq`: 1 delivered, 0 no listener, -1 a
- * listener threw. A request its timeout already settled is not listed. */
 static void scr_worker_port_settle(uint64_t seq, int result) {
   ScrWorkerPortWait **slot = &scr_worker_port_waits;
   ScrWorkerPortWait *previous = NULL;
@@ -1230,8 +1219,6 @@ static void scr_worker_port_settle(uint64_t seq, int result) {
   scr_worker_port_wait_release(wait);
 }
 
-/* The requests this thread still waits for when it exits: nothing observes
- * their promises any more. */
 static void scr_worker_port_waits_teardown(void) {
   while (scr_worker_port_waits) {
     ScrWorkerPortWait *wait = scr_worker_port_waits;
@@ -1243,8 +1230,6 @@ static void scr_worker_port_waits_teardown(void) {
   scr_worker_port_waits_tail = NULL;
 }
 
-/* Node's validateNumber(timeout, 'timeout', 0): a non-number is
- * ERR_INVALID_ARG_TYPE, and a negative or NaN one ERR_OUT_OF_RANGE. */
 static bool scr_worker_port_timeout_arg(const ScrDyn *timeout, double *out) {
   if (timeout->kind != SCR_DYN_NUM) {
     scr_dyn_arg_type_fail("timeout", "of type number", timeout);
@@ -1266,9 +1251,6 @@ static bool scr_worker_port_timeout_arg(const ScrDyn *timeout, double *out) {
   return true;
 }
 
-/* Rejects an unanswered request: Node answers ERR_WORKER_MESSAGING_TIMEOUT
- * when its wait had already timed out and ERR_WORKER_MESSAGING_FAILED
- * otherwise, whatever the destination did. */
 static ScrPromise *scr_worker_port_unanswered(ScrPromise *promise, bool timed_out) {
   static const char timeout[] = "Sending a message to another thread timed out";
   static const char failed[] = "Cannot find the destination thread or listener";
@@ -1279,17 +1261,11 @@ static ScrPromise *scr_worker_port_unanswered(ScrPromise *promise, bool timed_ou
   return promise;
 }
 
-/* Rejects `promise` with the exception already pending (an argument's
- * refusal, or a clone's) and answers it. */
 static ScrPromise *scr_worker_port_refused(ScrPromise *promise) {
   scr_promise_reject_pending(promise);
   return promise;
 }
 
-/* postMessageToThread(threadId, value[, transferList][, timeout]): a
- * promise that settles once the destination ran its listeners. Node's
- * function is async, so every refusal is a rejection, and it runs its
- * argument, destination and clone checks in Node's own order. */
 ScrPromise *scr_worker_post_message_to_thread(ScrDyn *thread_id, ScrDyn *value, ScrDyn *transfer,
                                               ScrDyn *timeout) {
   ScrPromise *promise = scr_promise_new();
@@ -3157,6 +3133,28 @@ static bool scr_worker_option_unsupported(ScrDyn *options, const char *key, size
   return false;
 }
 
+/* Publishes 'worker_threads' with the Worker the constructor returns, once the
+ * thread has started and before the creating code resumes. */
+static void scr_worker_publish_thread(ScrDyn *worker) {
+  static SCR_TL int resolved = 0;
+  static SCR_TL double handle = NAN;
+  if (scr_optional_dc == NULL) return;
+  if (!resolved) {
+    resolved = 1;
+    static const char name[] = "worker_threads";
+    ScrStr *text = scr_str_new(name, sizeof name - 1);
+    ScrDyn *key = scr_dyn_new_str(text);
+    scr_str_release(text);
+    handle = scr_optional_dc->channel(key);
+    scr_dyn_release(key);
+  }
+  if (handle != handle || !scr_optional_dc->chan_has_subscribers(handle)) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "worker", 6, scr_dyn_retain(worker));
+  scr_optional_dc->publish(handle, message);
+  scr_dyn_release(message);
+}
+
 /* The 'worker' process event: Node queues process.emit('worker', this) on
  * the nextTick queue at the end of the constructor, so the delivery runs in
  * the AsyncLocalStorage store active at construction. */
@@ -3270,6 +3268,7 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   view->next = scr_worker_views;
   scr_worker_views = view;
   handle = scr_dyn_new_handle(view, SCR_DYNH_WORKER);
+  scr_worker_publish_thread(handle);
   scr_worker_notify_created(handle);
 done:
   scr_context_env_release(environment);

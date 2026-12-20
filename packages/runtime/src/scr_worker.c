@@ -119,12 +119,6 @@ static ScrMailEvent *scr_worker_event(unsigned kind, uint64_t source,
   return event;
 }
 
-/* Every live thread's event mailbox by the id threadId reports, so
- * postMessageToThread reaches the main thread's 0 and each worker's own. An
- * entry is added where Node registers it (the Worker's construction, in the
- * creating thread) and removed when that thread handles the worker's exit.
- * The lock guards the table only: a mailbox is retained inside it and
- * released outside, so no post runs under it. */
 typedef struct ScrWorkerRegistryEntry {
   uint64_t id;
   ScrMailbox *inbox;
@@ -546,6 +540,9 @@ static void scr_worker_thread_run(ScrWorkerThread *worker) {
   }
   scr_stdio_capture = NULL;
   scr_worker_current = NULL;
+  /* The lengths point into the thread record (or the copy scr_lib_cleanup
+   * freed), which scr_worker_thread_release frees below. */
+  scr_context_argv_lengths = NULL;
   scr_exc_alert_thread_exit();
 #ifdef SCR_EXC_FLAG
   pthread_mutex_lock(&worker->flag_lock);

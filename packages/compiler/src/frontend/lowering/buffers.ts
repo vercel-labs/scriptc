@@ -131,7 +131,9 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
         ? target.name.text
         : ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)
           ? target.argumentExpression.text
-          : "";
+          : ts.isIdentifier(target)
+            ? target.text
+            : "";
       if (name === "postMessage") return 1;
       if (name === "postMessageToThread") return 2;
       return -1;
@@ -185,8 +187,6 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
   return false;
 }
 
-/** Whether a transfer-list argument may name an ArrayBuffer (only a literal
- * list of MessagePorts is known not to), which links the buffer unit. */
 export function transferArgMayCarryBuffer(
   lowerer: Lowerer,
   transferArg: ts.Expression | undefined,

@@ -557,16 +557,8 @@ void scr_process_set_uncaught_capture(ScrDyn *fn);
  * ERR_INVALID_ARG_TYPE for a non-function listener. */
 void scr_process_on_multiple_resolves(ScrDyn *fn, bool once);
 void scr_process_off_multiple_resolves(ScrDyn *fn);
-/* process.on/once/off('workerMessage', fn): the listeners
- * worker_threads.postMessageToThread reaches in this thread, (value,
- * source). `once` auto-removes after one delivery and off removes by
- * closure identity. Throws Node's ERR_INVALID_ARG_TYPE on a non-function. */
 void scr_process_on_worker_message(ScrDyn *fn, bool once);
 void scr_process_off_worker_message(ScrDyn *fn);
-/* Runs this thread's 'workerMessage' listeners for a message from thread
- * `source`: 1 when one was registered, 0 when none was, -1 when a listener
- * threw (the exception is cleared, as Node's receive path answers the
- * sender ERR_WORKER_MESSAGING_ERRORED and swallows it). */
 int scr_process_worker_message_deliver(ScrDyn *value, double source);
 /* The settle-time hook the registration above installs (NULL while no
  * listener is registered): `type` 0 = resolve / 1 = reject names the settle
@@ -949,6 +941,11 @@ void scr_process_write_callback(ScrClosure *cb, ScrFsRenameFn fn);
  * nextTicks run in true FIFO order (in Node they are the same queue).
  * Teardown drops markers without running them. */
 void scr_next_tick_raw(void (*fn)(void));
+/* The same marker with an owner: `cancel` releases what the marker holds when
+ * teardown drops it before it runs (NULL: nothing). A unit whose marker
+ * drains a queue of its own passes the drain as `cancel`, so the queue is
+ * freed whether the marker runs or the loop takes it away. */
+void scr_next_tick_raw_owned(void (*fn)(void), void (*cancel)(void));
 /* The owner of raw-tick state that the markers themselves hold (a queue the
  * marker drains) releases it here: teardown drops queued markers without
  * running them, so their owner's state would leak otherwise. Called on the

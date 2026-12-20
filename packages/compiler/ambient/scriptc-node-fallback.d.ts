@@ -664,10 +664,6 @@ declare var process: {
   once(event: "worker", listener: (worker: any) => void): void;
   off(event: "worker", listener: (worker: any) => void): void;
   removeListener(event: "worker", listener: (worker: any) => void): void;
-  /* 'workerMessage' — worker_threads.postMessageToThread delivers (value,
-   * source) here in the receiving thread; source is the sending thread's
-   * id. A listener that throws is reported to the sender as
-   * ERR_WORKER_MESSAGING_ERRORED and does not disturb this thread. */
   on(event: "workerMessage", listener: (value: any, source: number) => void): void;
   /* 'uncaughtException' and 'uncaughtExceptionMonitor' — Node's process
    * error channel: the monitor listener observes a thrown error before the

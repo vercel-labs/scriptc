@@ -2331,9 +2331,6 @@ static void scr_worker_message_teardown(void) {
   scr_nworker_message = scr_worker_message_cap = 0;
 }
 
-/* process.on/once('workerMessage', fn): the listeners
- * worker_threads.postMessageToThread reaches in this thread as (value,
- * source). A non-function is ERR_INVALID_ARG_TYPE, as in Node. */
 void scr_process_on_worker_message(ScrDyn *fn, bool once) {
   if (fn->kind != SCR_DYN_FUNC) {
     scr_dyn_arg_type_fail("listener", "of type function", fn);
@@ -2348,8 +2345,6 @@ void scr_process_on_worker_message(ScrDyn *fn, bool once) {
                once);
 }
 
-/* process.off/removeListener('workerMessage', fn) removes `fn` by identity;
- * a non-function listener is ERR_INVALID_ARG_TYPE, as Node validates it. */
 void scr_process_off_worker_message(ScrDyn *fn) {
   if (fn->kind != SCR_DYN_FUNC) {
     scr_dyn_arg_type_fail("listener", "of type function", fn);
@@ -2358,9 +2353,6 @@ void scr_process_off_worker_message(ScrDyn *fn) {
   scr_rej_remove(scr_worker_message_listeners, &scr_nworker_message, fn);
 }
 
-/* Runs this thread's 'workerMessage' listeners for a message from thread
- * `source`: 1 delivered, 0 none registered, -1 a listener threw, whose
- * exception is swallowed (the sender hears ERR_WORKER_MESSAGING_ERRORED). */
 int scr_process_worker_message_deliver(ScrDyn *value, double source) {
   if (scr_nworker_message == 0) return 0;
   ScrDyn *args[2] = {value, scr_dyn_new_num(source)};
@@ -5008,6 +5000,40 @@ void scr_process_remove_all_listener_events(void) {
   scr_process_events_remove_everything();
   scr_process_dyn_remove_everything();
 }
+
+/* assert.rejects as a value judges its rejection with scr_assert.c, which
+ * links only into programs with an assert call. The only way in is
+ * scr_assert_rejects_value, and its one caller (assert.rejectsValue) is
+ * such a call, so every other program that links this unit leaves these
+ * names unresolved. Section GC drops the code that names them, except where
+ * a global keeps it: AddressSanitizer's global registration keeps the
+ * reaction tables below, and links without --gc-sections keep all of it.
+ * The references are weak, as for the optional constructor units in
+ * scr_dyn_invoke.c, so those links resolve them to nothing they ever call.
+ * Mach-O refuses an undefined weak reference in an executable, so there the
+ * names get weak definitions that scr_assert.c's strong ones replace. */
+#if defined(__APPLE__)
+__attribute__((weak)) void scr_assert_expects_error_dyn(ScrDyn *actual, bool has_expected,
+                                                        ScrDyn *expected, bool message_present,
+                                                        ScrDyn *message_value,
+                                                        bool one_message_arg, bool rejection) {
+  (void)actual, (void)has_expected, (void)expected, (void)message_present, (void)message_value,
+      (void)one_message_arg, (void)rejection;
+  scr_trap("scriptc: internal error: assert.rejects without the assert unit\n");
+}
+__attribute__((weak)) void scr_assert_message_clear(void) {}
+__attribute__((weak)) ScrDyn *scr_assert_dyn_get(const ScrDyn *value, const char *key) {
+  (void)value, (void)key;
+  scr_trap("scriptc: internal error: assert.rejects without the assert unit\n");
+}
+#else
+extern void scr_assert_expects_error_dyn(ScrDyn *actual, bool has_expected, ScrDyn *expected,
+                                         bool message_present, ScrDyn *message_value,
+                                         bool one_message_arg, bool rejection)
+    __attribute__((weak));
+extern void scr_assert_message_clear(void) __attribute__((weak));
+extern ScrDyn *scr_assert_dyn_get(const ScrDyn *value, const char *key) __attribute__((weak));
+#endif
 
 /* One assert.rejects call in flight: its own promise, the expectation
  * arguments, and the promise it waits on. */

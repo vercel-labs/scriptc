@@ -620,8 +620,6 @@ export function lowerEnvironmentData(
   };
 }
 
-/** postMessageToThread(threadId, value[, transferList][, timeout]): the
- * promise the destination thread's 'workerMessage' listeners settle. */
 export function lowerPostMessageToThread(lowerer: Lowerer, call: ts.CallExpression): IrExpr {
   const args = call.arguments.nodes;
   if (args.length > 4 || args.some(ts.isSpreadElement)) {

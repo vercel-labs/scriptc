@@ -242,6 +242,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // with its bound functions.
   "als.withScope",
   "ar.asyncId",
+  "ar.newEmitter",
   "ar.bind",
   "ar.bindStatic",
   "ar.emitDestroy",

@@ -13471,14 +13471,16 @@ function emitterSuperOptions(lowerer: Lowerer, superCall: ts.CallExpression): Ir
     lowerer.noLowering("spreading super arguments into the EventEmitter constructor", superCall);
   if (nodes.length > 1)
     lowerer.noLowering("extra arguments to the EventEmitter constructor", superCall);
-  for (let owner: ts.Node | undefined = superCall.parent; owner; owner = owner.parent) {
-    if (!ts.isClassDeclaration(owner) && !ts.isClassExpression(owner)) continue;
-    if (owner.members.nodes.some((m) => ts.isMethodDeclaration(m) && m.name.text === "emit"))
-      lowerer.noLowering(
-        "EventEmitter constructor options in a class that overrides emit",
-        superCall,
-      );
-    break;
+  if (nodes.length > 0) {
+    for (let owner: ts.Node | undefined = superCall.parent; owner; owner = owner.parent) {
+      if (!ts.isClassDeclaration(owner) && !ts.isClassExpression(owner)) continue;
+      if (owner.members.nodes.some((m) => ts.isMethodDeclaration(m) && m.name.text === "emit"))
+        lowerer.noLowering(
+          "EventEmitter constructor options in a class that overrides emit",
+          superCall,
+        );
+      break;
+    }
   }
   return nodes[0] ? [lowerer.lowerExprExpecting(nodes[0], DYN)] : [];
 }

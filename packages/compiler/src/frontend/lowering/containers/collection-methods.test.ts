@@ -62,8 +62,9 @@ async function moduleFor(source: string, extension: "js" | "ts"): Promise<IrModu
     const result = await compile(entry, { outDir: dir, outPath: output, outputKind: "ir" });
     if (!result.ok)
       throw new Error(result.diagnostics.map((item) => `${item.code}: ${item.message}`).join("\n"));
-    // The differential corpus program (tests/corpus/collection-nullish-lookup-keys.js)
-    // builds this IR through the backend; these cases pin its shape.
+    // The differential corpus programs (tests/corpus/collection-nullish-lookup-keys.js,
+    // tests/corpus/collection-dynamic-lookup-keys.ts) build this IR through the
+    // backend; these cases pin its shape.
     return deserializeModule(await readFile(output, "utf8"));
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -112,6 +113,40 @@ function guards(module: IrModule): OfKind<"ternary">[] {
  * nullish arm — the throw the miss branch replaces. */
 function throwsOnNullishKey(module: IrModule): boolean {
   return JSON.stringify(module).includes("is not representable");
+}
+
+/** Every dynamic-kind guard lowerCollectionLookup emits for a lookup argument
+ * whose type only the runtime knows: a kind test whose `then` branch is the
+ * intrinsic and whose `else_` is the method's miss result. */
+function kindGuards(module: IrModule): OfKind<"ternary">[] {
+  return expressions(module).filter(
+    (e): e is OfKind<"ternary"> =>
+      e.kind === "ternary" &&
+      (e.cond.kind === "dynTest" || (e.cond.kind === "logical" && e.cond.op === "||")) &&
+      (e.then.kind === "setIntrinsic" || e.then.kind === "mapIntrinsic"),
+  );
+}
+
+/** The lookup a kind guard's hit branch calls. */
+function guardLookup(guard: OfKind<"ternary">): OfKind<"setIntrinsic"> | OfKind<"mapIntrinsic"> {
+  const lookup = guard.then;
+  if (lookup.kind !== "setIntrinsic" && lookup.kind !== "mapIntrinsic")
+    throw new Error("a kind guard's hit branch is not a collection lookup");
+  return lookup;
+}
+
+/** The runtime kind tests of a guard's condition, in emission order. */
+function guardTests(guard: OfKind<"ternary">): string[] {
+  const tests: string[] = [];
+  const collect = (e: IrExpr): void => {
+    if (e.kind === "dynTest") tests.push(e.test);
+    else if (e.kind === "logical") {
+      collect(e.left);
+      collect(e.right);
+    }
+  };
+  collect(guard.cond);
+  return tests;
 }
 
 test("a nullish key answers false instead of throwing the key conversion", async () => {
@@ -251,4 +286,90 @@ console.log(verbs.has(verb));`,
   // and no snapshot is taken.
   if (lookup.kind === "setIntrinsic") expect(lookup.receiver.kind).toBe("varRef");
   expect(JSON.stringify(module)).not.toContain("%lookupReceiver");
+});
+
+test("an `any` key tests its runtime kind and answers the miss for another kind", async () => {
+  const module = await moduleFor(
+    `const verbs = new Set<string>(['add']);
+const counts = new Map<string, number>([['add', 1]]);
+const missing: any = undefined;
+console.log(verbs.has(missing), counts.get(missing));`,
+    "ts",
+  );
+  const branch = kindGuards(module);
+  expect(branch).toHaveLength(2);
+  const [set, map] = branch as [OfKind<"ternary">, OfKind<"ternary">];
+  // The key type is a string, so only a string reaches the lookup: the miss
+  // answers undefined, null and every other kind without converting it.
+  expect(guardTests(set!)).toEqual(["string"]);
+  expect(guardTests(map!)).toEqual(["string"]);
+  expect(set!.else_).toMatchObject({ kind: "boolLit", value: false });
+  expect(map!.else_).toMatchObject({ kind: "unionWrap" });
+  expect(map!.else_.type).toEqual(map!.type);
+  for (const guard of branch) {
+    const intrinsic = guardLookup(guard);
+    expect(intrinsic.kind).toBe(guard === set ? "setIntrinsic" : "mapIntrinsic");
+    // Only the branch's proven kind reaches the checked conversion.
+    expect(intrinsic.args[0]!.kind).toBe("dynCheck");
+    expect(intrinsic.args[0]!.type.kind).toBe("string");
+  }
+  // No argument the key type can hold is compared without the test in front
+  // of it.
+  expect(lookups(module)).toHaveLength(2);
+});
+
+test("a union of primitive key types tests every kind it holds", async () => {
+  const module = await moduleFor(
+    `const mixed = new Map<string | number, string>([['a', 'str']]);
+const nullable = new Map<string | null, number>([[null, 1]]);
+const key: any = 2;
+const missing: any = null;
+console.log(mixed.get(key), nullable.get(missing));`,
+    "ts",
+  );
+  const branch = kindGuards(module);
+  expect(branch).toHaveLength(2);
+  const [mixed, nullable] = branch as [OfKind<"ternary">, OfKind<"ternary">];
+  expect(new Set(guardTests(mixed!))).toEqual(new Set(["string", "number"]));
+  // A key type that holds the unit tests it too: the null key still matches.
+  expect(new Set(guardTests(nullable!))).toEqual(new Set(["string", "null"]));
+  for (const guard of branch) expect(guardLookup(guard).args[0]!.type.kind).toBe("union");
+});
+
+test("a reference key type keeps the ordinary dynamic conversion", async () => {
+  const module = await moduleFor(
+    `const m = new Map<{ a: number }, number>([[{ a: 1 }, 2]]);
+const k: any = { a: 1 };
+console.log(m.get(k));`,
+    "ts",
+  );
+  // No runtime kind test recognizes a record, so the checked conversion stays
+  // in front of the lookup and the branch is not emitted.
+  expect(kindGuards(module)).toHaveLength(0);
+  const found = lookups(module);
+  expect(found).toHaveLength(1);
+  expect(found[0]!.args[0]!.kind).toBe("dynCheck");
+  expect(found[0]!.args[0]!.type.kind).toBe("record");
+});
+
+test("a dynamic key is evaluated once, after the receiver", async () => {
+  const module = await moduleFor(
+    `const verbs = new Set<string>(['add']);
+function get() { return verbs; }
+function key(): any { return 'add'; }
+console.log(get().has(key()));`,
+    "ts",
+  );
+  const [branch] = kindGuards(module);
+  expect(branch).toBeDefined();
+  const seq = ofKind(module, "seqExpr").find((e) => e.result === branch);
+  expect(seq).toBeDefined();
+  const stmts = seq!.stmts;
+  // The receiver is read first and the argument second, each into the slot the
+  // tested branch reads.
+  expect(stmts).toHaveLength(2);
+  expect(JSON.stringify(stmts[0])).toContain('"localId":"%lookupReceiver');
+  expect(JSON.stringify(stmts[1])).toContain('"localId":"%lookupKey');
+  expect(JSON.stringify(branch!.cond)).toContain('"localId":"%lookupKey');
+  expect(JSON.stringify(branch!.cond)).not.toContain('"callee":"key"');
 });

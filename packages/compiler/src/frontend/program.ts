@@ -3778,9 +3778,18 @@ export function bindingEarlyUse7(
   }
   if (bindings.size === 0) return null;
   const stmts = sf.statements.nodes;
+  // Only hoisted FUNCTIONS are followed transitively. A class statement's
+  // definition-time expressions (heritage, computed keys, static
+  // initializers) run at its own statement, not when the class is named: a
+  // class declared before this binding is a scan root already, and one
+  // declared after it cannot evaluate anything before the binding
+  // initializes. Following classes here also counted a field's computed key
+  // (`[key] = …`) as a read whenever a prefix arrow named the class
+  // (`u => u instanceof C`), which refused a module-level `const key =
+  // Symbol()` that a class defined later keys a field by.
   const hoisted = new Map<ts.Symbol, ts.Statement>();
   for (const s of stmts) {
-    if ((ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s)) && s.name) {
+    if (ts.isFunctionDeclaration(s) && s.name) {
       const sym = checker.getSymbolAtLocation(s.name);
       if (sym) hoisted.set(sym, s);
     }
@@ -4677,6 +4686,15 @@ function voidCallResultReadDiags7(
   files: readonly ts.SourceFile[],
 ): ScrDiagnostic[] {
   const checker = program.getTypeChecker();
+  // The pass reads the type of every call expression. Ask for those types
+  // in batches first: the checker's memo answers the walk's per-node reads
+  // without a round trip each, which is what this pass otherwise pays on a
+  // large program.
+  const prefetchTypeQueries = (
+    checker as unknown as {
+      prefetchTypeQueries?: (nodes: readonly ts.Node[]) => void;
+    }
+  ).prefetchTypeQueries;
   const diags: ScrDiagnostic[] = [];
   // A read coerced to a boolean (an argument to `Boolean(...)`) reads the
   // answer where a void-typed member value is unproven (voidCalleeDropsItsAnswer).
@@ -4854,8 +4872,35 @@ function voidCallResultReadDiags7(
       return voidType(checker.getTypeAtLocation(parent.left));
     return truthinessPosition(node);
   };
+  // The scan asks the type of every call expression, and the callee checks
+  // ask the symbol and type of each callee — the same nodes the speculative
+  // whole-program analyses that follow ask about again. One batch answers
+  // them all.
+  const callNodes: ts.Node[] = [];
+  const calleeNodes: ts.Node[] = [];
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
+    ts.walkPreorder(sf, (node) => {
+      if (!ts.isCallExpression(node)) return undefined;
+      callNodes.push(node);
+      const callee = node.expression;
+      calleeNodes.push(callee);
+      if (ts.isPropertyAccessExpression(callee)) calleeNodes.push(callee.name);
+      return undefined;
+    });
+  }
+  checker.prefetchTypeQueries(callNodes.concat(calleeNodes));
+  checker.prefetchSymbolsAtExact(calleeNodes);
+  for (const sf of files) {
+    if (sf.isDeclarationFile) continue;
+    if (prefetchTypeQueries !== undefined) {
+      const calls: ts.Node[] = [];
+      ts.walkPreorder(sf, (node) => {
+        if (ts.isCallExpression(node)) calls.push(node);
+        return undefined;
+      });
+      prefetchTypeQueries.call(checker, calls);
+    }
     const stack: ts.Node[] = [sf];
     while (stack.length > 0) {
       const node = stack.pop()!;

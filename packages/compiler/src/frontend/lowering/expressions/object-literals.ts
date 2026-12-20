@@ -24,7 +24,16 @@ import {
   sortArms,
   typeEquals,
 } from "../../../ir/ir.js";
-import type { IrExpr, IrLocal, IrRecordShape, IrStmt, IrType, SrcLoc } from "../../../ir/ir.js";
+import type {
+  IrExpr,
+  IrLocal,
+  IrRecordField,
+  IrRecordShape,
+  IrStmt,
+  IrType,
+  IrUnionDef,
+  SrcLoc,
+} from "../../../ir/ir.js";
 import { isCjsExportTableLiteral, isJsSourceFile, locOf } from "../../program.js";
 import { NARROW_FIRST } from "../surfaces.js";
 import {
@@ -47,6 +56,7 @@ import {
   jsOpenObjectType,
 } from "../../type-mapper.js";
 import { isSafeToRepeat } from "./evaluation-safety.js";
+import { flowTypeOnlyNarrows } from "./binary.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
 import {
   classSymbolKeyOf,
@@ -486,7 +496,7 @@ export function lowerDynObjectLiteral(
               locOf(prop),
             )
           : !boxValue &&
-              conditionalArms &&
+              (conditionalArms || narrowedFalsyAndSpread(lowerer, prop.expression)) &&
               (conditionalSpreadOf(prop.expression) !== null ||
                 andSpreadOf(lowerer, prop.expression) !== null ||
                 conditionalTreeSpread(prop.expression))
@@ -907,6 +917,138 @@ function literalUnionArmOf(
   if (candidates.size !== 1) return null;
   const [only] = [...candidates];
   return recordArms.find((a) => a.shapeId === only) ?? null;
+}
+
+/** Scalar kinds: a value of one of these is a primitive (or a unit), so it
+ * carries no properties and cannot hold a key a literal writes. */
+const SCALAR_ARM_KINDS: ReadonlySet<IrType["kind"]> = new Set([
+  "string",
+  "f64",
+  "bool",
+  "bigint",
+  "symbol",
+  "nullT",
+  "undefinedT",
+  "void",
+]);
+
+/** The keys a fresh object literal writes, or null when the literal is not
+ * a plain property list (a spread, method, accessor or computed name) or a
+ * written value may be undefined, any or unknown: the union reads those as
+ * the key left out (the `7034-optional-field-union-routes` case). */
+export function literalWrittenKeys(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression,
+): Set<string> | null {
+  const keys = new Set<string>();
+  const mayBeAbsent = (value: ts.Expression): boolean => {
+    const t = lowerer.typeOf(value);
+    if ((t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
+    if ((t.flags & ts.TypeFlags.Undefined) !== 0) return true;
+    return (
+      t.isUnionType() &&
+      ts
+        .constituentTypes(t)
+        .some(
+          (part) =>
+            (part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0,
+        )
+    );
+  };
+  for (const prop of literal.properties.nodes) {
+    if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return null;
+    if (ts.isComputedPropertyName(prop.name)) return null;
+    const name = propNameText(lowerer, prop.name);
+    // `__proto__: v` sets the prototype, not an own key.
+    if (name === "__proto__") return null;
+    const value = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+    if (mayBeAbsent(value)) return null;
+    keys.add(name);
+  }
+  return keys.size > 0 ? keys : null;
+}
+
+/** The record arm of `def` whose field names are exactly the keys a fresh
+ * literal writes, when no other arm may hold those keys. Another record arm
+ * that names one of them (or carries an index signature), or an arm of a
+ * kind that could hold them, makes the value ambiguous. Only scalars and
+ * records missing every written key are ruled out. Null when no single arm
+ * is the literal's. */
+export function writtenKeysArm(
+  lowerer: Lowerer,
+  def: IrUnionDef,
+  keys: ReadonlySet<string> | null,
+): (IrType & { kind: "record" }) | null {
+  if (keys === null || keys.size === 0) return null;
+  let chosen: (IrType & { kind: "record" }) | null = null;
+  for (const arm of def.arms) {
+    if (arm.kind === "record") {
+      const shape = lowerer.shapes.get(arm.shapeId);
+      if (!shape || shape.tuple || shapeHasAccessorSlots(shape) || shape.indexValue) return null;
+      const names = shape.fields.map((f) => f.name);
+      const exact = names.length === keys.size && [...keys].every((k) => names.includes(k));
+      if (!exact) {
+        // A record that declares a written key may hold the literal; one
+        // that declares none of them cannot.
+        if ([...keys].some((k) => names.includes(k))) return null;
+        continue;
+      }
+      if (chosen !== null) return null; // several arms name exactly these keys
+      chosen = arm;
+      continue;
+    }
+    if (!SCALAR_ARM_KINDS.has(arm.kind)) return null;
+  }
+  return chosen;
+}
+
+/** The arm keeps the field types the checker context names for the keys it declares. An assertion
+ * can name a different type for a written key (`{ v: { a, b } } as { v?: Other }`): the literal
+ * converts at the arm's layout only when the two agree, and the assertion's own conversion keeps
+ * the rest. */
+export function armKeepsContextFieldTypes(
+  lowerer: Lowerer,
+  arm: IrType & { kind: "record" },
+  contextual: IrType | null,
+): boolean {
+  if (!contextual || contextual.kind !== "record") return true;
+  const armShape = lowerer.shapes.get(arm.shapeId);
+  const contextShape = lowerer.shapes.get(contextual.shapeId);
+  if (!armShape || !contextShape) return true;
+  for (const field of armShape.fields) {
+    const match = contextShape.fields.find((other) => other.name === field.name);
+    if (match && !typeEquals(match.type, field.type)) return false;
+  }
+  return true;
+}
+
+/** Every value the literal writes is already assignable to the field the
+ * checker context names for that key, so building at the arm's layout
+ * converts each value the way the context does. An assertion can be what
+ * makes a value fit (`{ v: unionValue } as { v?: R }`, comparable to `R` but
+ * not assignable to it): the arm's layout then converts the value without
+ * the assertion's checked conversion and refuses it (SC2002/SC2003). */
+export function writtenValuesFitContext(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression,
+  contextual: ts.Type | undefined,
+): boolean {
+  if (contextual === undefined) return true;
+  for (const prop of literal.properties.nodes) {
+    if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return false;
+    if (ts.isComputedPropertyName(prop.name)) return false;
+    const field = lowerer.checker.getPropertyOfType(contextual, propNameText(lowerer, prop.name));
+    if (!field) continue;
+    const value = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+    if (
+      !lowerer.checker.isTypeAssignableTo(
+        lowerer.typeOf(value),
+        lowerer.checker.getTypeOfSymbol(field),
+      )
+    )
+      return false;
+  }
+  return true;
 }
 
 /** `{ ...unknownValue }` into a pure index-signature record (headers
@@ -1443,20 +1585,13 @@ export function lowerObjectLiteral(
   // index-signature contexts keep every key (overflow capture).
   if (mapped?.kind === "record" && expr.properties.nodes.length > 0) {
     const ctxShape = lowerer.shapes.get(mapped.shapeId);
-    if (ctxShape && !ctxShape.indexValue && !ctxShape.tuple) {
-      const names = new Set(ctxShape.fields.map((f) => f.name));
-      const ctxHasProp = (name: string): boolean => {
-        const members = tsType.isUnionType() ? ts.constituentTypes(tsType) : [tsType];
-        return members.some((m) => lowerer.checker.getPropertyOfType(m, name) !== undefined);
-      };
-      const extraOf = (text: string): boolean => !names.has(text) && !ctxHasProp(text);
-      const extra = expr.properties.nodes.some((p) => {
-        if (ts.isSpreadAssignment(p) || !p.name) return false;
-        const text = propertyKeyText(p.name);
-        return text === null ? false : extraOf(text); // computed keys keep their existing paths
-      });
-      if (extra) mapped = lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? mapped;
-    }
+    if (
+      ctxShape &&
+      !ctxShape.indexValue &&
+      !ctxShape.tuple &&
+      literalHasExtraProperty(lowerer, expr, tsType, ctxShape)
+    )
+      mapped = lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? mapped;
   }
   // A union-typed slot (`const r: Res = { kind: "ok", ... }`) contextually
   // types the literal as the WHOLE union; build the literal as its own
@@ -1534,7 +1669,9 @@ export function lowerObjectLiteral(
           !recordArms.some((a) => a.shapeId === ownShapeId) ||
           expr.properties.nodes.some(ts.isSpreadAssignment)
         ) {
-          const arm = literalUnionArmOf(lowerer, expr, tsType, recordArms);
+          const arm =
+            literalUnionArmOf(lowerer, expr, tsType, recordArms) ??
+            (def ? writtenKeysArm(lowerer, def, literalWrittenKeys(lowerer, expr)) : null);
           if (arm) mapped = arm;
         }
       }
@@ -2803,7 +2940,8 @@ export function lowerObjectLiteral(
         // A runtime-optional source field (an unchecked indexed read the
         // checker calls present) keeps its undefined arm in the copy, as a
         // property initialized from that read would.
-        const promotedField = lowerer.isRuntimeOptionalField(srcType.shapeId, f.name)
+        const runtimeOptionalField = lowerer.isRuntimeOptionalField(srcType.shapeId, f.name);
+        const promotedField = runtimeOptionalField
           ? lowerer.runtimeOptionalWidening(f.type, targetType)
           : null;
         if (promotedField) {
@@ -2899,7 +3037,7 @@ export function lowerObjectLiteral(
           (f.type.kind === "union" && lowerer.armTag(f.type.unionId, UNDEFINED_T) >= 0) ||
           (f.optional === true && f.type.kind === "dyn");
         if (canBeAbsent) {
-          const present: IrExpr =
+          let present: IrExpr =
             obj.type.kind === "dyn"
               ? {
                   kind: "dynHasKey",
@@ -2909,6 +3047,48 @@ export function lowerObjectLiteral(
                   loc: locOf(prop),
                 }
               : lowerer.recordFieldPresent(obj, srcType.shapeId, f.name, locOf(prop));
+          // A source field that can hold the undefined arm and a target
+          // slot that cannot hold it: key presence alone would copy that
+          // arm into the slot, and the narrowing past the present-test traps
+          // on it. The copy takes the spread-override completion instead —
+          // present means the source holds the field AND its value arm, so
+          // an explicitly-undefined key keeps the earlier contributor, the
+          // stance the union-source form below takes. A slot that admits
+          // undefined itself (a promoted runtime-optional field, or a
+          // target field already `T | undefined`) copies the arm as is:
+          // there a present undefined replaces the earlier value, as Node
+          // does.
+          const narrowsUndefinedAway =
+            !runtimeOptionalField &&
+            f.type.kind === "union" &&
+            lowerer.armTag(f.type.unionId, UNDEFINED_T) >= 0 &&
+            targetType.kind !== "dyn" &&
+            !(targetType.kind === "union" && lowerer.armTag(targetType.unionId, UNDEFINED_T) >= 0);
+          if (obj.type.kind !== "dyn" && narrowsUndefinedAway && present.kind === "recordHas") {
+            present = {
+              kind: "logical",
+              op: "&&",
+              left: present,
+              right: {
+                kind: "unionIsTag",
+                unionId: (f.type as IrType & { kind: "union" }).unionId,
+                tag: lowerer.armTag((f.type as IrType & { kind: "union" }).unionId, UNDEFINED_T),
+                negated: true,
+                value: {
+                  kind: "recordGet",
+                  obj,
+                  shapeId: srcType.shapeId,
+                  field: f.name,
+                  type: f.type,
+                  loc: locOf(prop),
+                },
+                type: BOOL,
+                loc: locOf(prop),
+              },
+              type: BOOL,
+              loc: locOf(prop),
+            };
+          }
           const otherwise =
             at >= 0
               ? fields[at]!.value
@@ -3148,11 +3328,7 @@ export function lowerObjectLiteral(
     const provided = new Set(fields.filter((f) => !f.overflow).map((f) => f.name));
     for (const f of shape.fields) {
       if (provided.has(f.name)) continue;
-      const absentHandle: IrExpr | null = null;
-      const absent =
-        lowerer.absentFieldValue(f, loc) ??
-        (f.type.kind === "dyn" ? dynUndefinedExpr(loc) : null) ??
-        absentHandle;
+      const absent = omittedFieldValue(lowerer, f, loc);
       if (!absent) shapeMismatch(expr); // only optional and 'unknown' fields may be omitted
       fields.push({ name: f.name, value: absent });
     }
@@ -3986,6 +4162,104 @@ function conditionalTreeSpread(expr: ts.Expression): boolean {
   );
 }
 
+/** Whether a fresh literal holds a property its checker context cannot (only
+ * reachable through type assertions and satisfies: fresh-literal
+ * excess-property checks reject the direct spelling). Such a literal builds
+ * at its OWN type, so the context's required fields never reach it. The
+ * probe is against the CHECKER's contextual type, not the mapped shape: a
+ * property the contextual type carries but the shape dropped belongs to the
+ * drop paths. Computed keys keep their existing paths. Shared with the
+ * conditional-spread carrier probe, which must read the same layout decision
+ * before concluding that the context requires a field of the carrier. */
+function literalHasExtraProperty(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression,
+  contextual: ts.Type,
+  ctxShape: IrRecordShape,
+): boolean {
+  const names = new Set(ctxShape.fields.map((f) => f.name));
+  const members = contextual.isUnionType() ? ts.constituentTypes(contextual) : [contextual];
+  const contextHasProperty = (name: string): boolean =>
+    members.some((m) => lowerer.checker.getPropertyOfType(m, name) !== undefined);
+  return literal.properties.nodes.some((p) => {
+    if (ts.isSpreadAssignment(p) || !p.name) return false;
+    const text = propertyKeyText(p.name);
+    return text !== null && !names.has(text) && !contextHasProperty(text);
+  });
+}
+
+/** The value a record literal's field slot holds when the literal omits
+ * `field`: the ABSENT state for an undefined-armed union, the absent marker
+ * for an optional checked-dynamic slot, the dyn undefined for a required
+ * checked-dynamic slot, and undefined where the slot's type holds it. Null
+ * when the slot cannot be missing, which is the only case lowering refuses
+ * (SC2002). Shared with the conditional-spread carrier probe so both read
+ * omission the same way. */
+function omittedFieldValue(lowerer: Lowerer, field: IrRecordField, loc: SrcLoc): IrExpr | null {
+  return (
+    lowerer.absentFieldValue(field, loc) ??
+    (field.type.kind === "dyn" ? dynUndefinedExpr(loc) : null)
+  );
+}
+
+/** The carrier properties the field desugar expresses, or null when the
+ * literal holds a member kind it cannot (`{ [k]: v }`, a method, an accessor,
+ * a nested spread). Null also for an empty carrier, which spreads nothing. */
+function condSpreadProps(literal: ts.ObjectLiteralExpression): CondSpreadProp[] | null {
+  if (literal.properties.nodes.length === 0) return null;
+  const props: CondSpreadProp[] = [];
+  for (const p of literal.properties.nodes) {
+    if (
+      (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) &&
+      p.name &&
+      (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))
+    ) {
+      props.push(p as CondSpreadProp);
+    } else {
+      return null;
+    }
+  }
+  return props;
+}
+
+/** Whether the checker's contextual type for a carrier literal requires a
+ * field the literal does not write. That context is the enclosing literal's
+ * whole target record, which every contributor completes together: lowering
+ * the carrier against it refuses with SC2002 (`{ tag, ...(items && { items
+ * }) }` would need the carrier to supply `tag`). Everywhere the context's
+ * required fields are the carrier's own, the record-or-unit copy keeps the
+ * spread as it always has.
+ *
+ * `props` are the carrier's keys, already filtered to the member kinds the
+ * desugar expresses (condSpreadProps): a member it cannot model keeps the
+ * copy path, which is where every such spread lowers today. A field the
+ * context requires is missing only when the carrier omits it AND the literal
+ * lowering could not fill the slot either (omittedFieldValue). */
+function carrierMissesContextField(
+  lowerer: Lowerer,
+  carrier: ts.ObjectLiteralExpression,
+  props: readonly CondSpreadProp[],
+  loc: SrcLoc,
+): boolean {
+  const contextualTs = lowerer.checker.getContextualType(carrier) ?? lowerer.typeOf(carrier);
+  const contextual = lowerer.mapTypeOf(contextualTs);
+  if (contextual?.kind !== "record") return false;
+  const shape = lowerer.shapes.get(contextual.shapeId);
+  if (!shape || shape.indexValue || shape.tuple) return false;
+  // A carrier holding a key outside this context builds at its own type, so
+  // the context's required fields never reach it (the same layout decision
+  // literalHasExtraProperty makes for every literal).
+  if (literalHasExtraProperty(lowerer, carrier, contextualTs, shape)) return false;
+  const written = new Set<string>();
+  for (const prop of props) {
+    const name = propNameText(lowerer, prop.name);
+    if (name !== null) written.add(name);
+  }
+  return shape.fields.some(
+    (field) => !written.has(field.name) && omittedFieldValue(lowerer, field, loc) === null,
+  );
+}
+
 /** Whether a conditional tree carries a fresh object literal with properties
  * at any leaf. Such a leaf is contextually typed by the enclosing literal's
  * record and must build at its own shape (the conditional-tree lowering); a
@@ -4026,6 +4300,18 @@ export function andSpreadOf(
   if (spreadType === null || spreadType.kind === "dyn") {
     return syntacticAndSpread(right, e.left);
   }
+  // The checker types the pair as the CONDITION alone when that condition has
+  // only falsy values by its type, so a mapped non-union primitive here is the
+  // guard and not the members. A literal-only condition type can be a flow
+  // narrowing of a binding a closure assigns: `let cancelled = false` with a
+  // nested `set()` reads as `false` at the spread, which types
+  // `cancelled && { cancelled: true }` as the flag alone and left the pair
+  // with no representation (SC1042). The value is the flag's at run time, so
+  // the spread keeps the JS reading of its syntax: the members arrive exactly
+  // when the flag is truthy, and a falsy flag neither adds a key nor evaluates
+  // them. Every falsy value is a primitive with no own keys, which is why the
+  // desugar is the same one the checked-dynamic condition takes above.
+  if (narrowedFalsyAndSpread(lowerer, expr)) return syntacticAndSpread(right, e.left);
   if (spreadType?.kind !== "union") return null;
   const arms = lowerer.unions.get(spreadType.unionId)?.arms ?? [];
   // The falsy primitive the condition itself contributes (`c && { k: v }`
@@ -4035,23 +4321,38 @@ export function andSpreadOf(
   );
   // The checker DROPS a falsy arm the `&&` can never yield (`ttl: "1h" |
   // undefined` types `ttl && { ttl }` as that record | undefined), leaving
-  // record | unit with no primitive arm. Accept that shape only where the
-  // ordinary path had no answer at all: a condition arm that is neither a
-  // reference the falsy path can trap nor an arm the result can absorb made
-  // that `&&` the union-conversion refusal, so no program that lowered
-  // before reaches this branch. A condition that kept a reference arm
-  // (`obj && { k: v }` with `obj: SomeRecord | undefined`) lowered before
-  // and keeps the ordinary source-copy path.
-  const strandedConditionArm = (() => {
+  // record | unit with no primitive arm. Accept that shape where the
+  // condition's falsy path yields exactly the unit arm the spread type
+  // already carries: a condition arm that is neither a reference the falsy
+  // path can trap nor an arm the result can absorb made that `&&` the
+  // union-conversion refusal, so no program that lowered before reaches this
+  // branch, and a reference arm is always truthy, so the falsy path is that
+  // unit (falsyIsOnlyUnit).
+  const conditionArms = (() => {
     const condition = lowerer.mapTypeOf(lowerer.typeOf(e.left));
-    if (condition?.kind !== "union") return false;
-    return (lowerer.unions.get(condition.unionId)?.arms ?? []).some(
-      (arm) =>
-        !isUnitType(arm) &&
-        !REF_TRUTHY_KINDS.has(arm.kind) &&
-        lowerer.armTag(spreadType.unionId, arm) < 0,
-    );
+    return condition?.kind === "union" ? (lowerer.unions.get(condition.unionId)?.arms ?? []) : [];
   })();
+  const strandedConditionArm = conditionArms.some(
+    (arm) =>
+      !isUnitType(arm) &&
+      !REF_TRUTHY_KINDS.has(arm.kind) &&
+      lowerer.armTag(spreadType.unionId, arm) < 0,
+  );
+  // `items && { items }` with `items: number[] | undefined` types as that
+  // record | undefined: every non-unit arm of the condition is a REFERENCE,
+  // which is always truthy, so the `&&` yields the record or else the unit the
+  // spread type already carries, exactly the desugar's `cond ? value :
+  // absent`. Take it only where the record-or-unit COPY has no layout for the
+  // carrier (`carrierMissesContextField`): the copy keeps every spread that
+  // lowers there today, including one whose carrier overrides a required field
+  // or holds an accessor record, while this shape's carrier cannot be built
+  // against the enclosing literal's whole target record at all (SC2002).
+  const falsyIsOnlyUnit =
+    conditionArms.length > 0 &&
+    conditionArms.every((arm) => isUnitType(arm) || REF_TRUTHY_KINDS.has(arm.kind));
+  const carrierProps = falsyIsOnlyUnit ? condSpreadProps(right) : null;
+  const copyCannotLowerCarrier =
+    carrierProps !== null && carrierMissesContextField(lowerer, right, carrierProps, locOf(right));
   if (
     arms.filter((arm) => arm.kind === "record").length !== 1 ||
     !arms.every(
@@ -4062,22 +4363,11 @@ export function andSpreadOf(
         arm.kind === "string" ||
         isUnitType(arm),
     ) ||
-    (!primitiveFalsyArm && !strandedConditionArm)
+    (!primitiveFalsyArm && !strandedConditionArm && !copyCannotLowerCarrier)
   )
     return null;
-  if (right.properties.nodes.length === 0) return "unsupported";
-  const props: CondSpreadProp[] = [];
-  for (const p of right.properties.nodes) {
-    if (
-      (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) &&
-      p.name &&
-      (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))
-    ) {
-      props.push(p as CondSpreadProp);
-    } else {
-      return "unsupported";
-    }
-  }
+  const props = condSpreadProps(right);
+  if (props === null) return "unsupported";
   return { cond: e.left, props, whenTrue: true };
 }
 
@@ -4085,20 +4375,33 @@ function syntacticAndSpread(
   right: ts.ObjectLiteralExpression,
   cond: ts.Expression,
 ): { cond: ts.Expression; props: CondSpreadProp[]; whenTrue: boolean } | "unsupported" {
-  if (right.properties.nodes.length === 0) return "unsupported";
-  const props: CondSpreadProp[] = [];
-  for (const p of right.properties.nodes) {
-    if (
-      (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) &&
-      p.name &&
-      (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))
-    ) {
-      props.push(p as CondSpreadProp);
-    } else {
-      return "unsupported";
-    }
-  }
+  const props = condSpreadProps(right);
+  if (props === null) return "unsupported";
   return { cond, props, whenTrue: true };
+}
+
+/** An `&&` spread the checker typed from a guard that has only falsy values
+ * by its type, where that type is a flow narrowing rather than a literal the
+ * source fixes: `let cancelled = false` that a nested function assigns reads
+ * as `false` here, so `cancelled && { cancelled: true }` maps to the flag
+ * alone and the members never enter the enclosing literal's shape. The
+ * members are the run time flag's to select, so the literal cannot keep a
+ * fixed record shape. */
+function narrowedFalsyAndSpread(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken)
+    return false;
+  let right = e.right;
+  while (ts.isParenthesizedExpression(right)) right = right.expression;
+  if (!ts.isObjectLiteralExpression(right)) return false;
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(e));
+  if (
+    mapped === null ||
+    (mapped.kind !== "bool" && mapped.kind !== "f64" && mapped.kind !== "string")
+  )
+    return false;
+  return flowTypeOnlyNarrows(lowerer, e.left);
 }
 
 /** `...(c ? source : {})` (either arm order; the empty arm may also be

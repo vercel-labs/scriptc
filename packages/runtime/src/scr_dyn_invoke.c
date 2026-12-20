@@ -1274,10 +1274,26 @@ static ScrDyn *dyn_arr_callback_method(ScrDyn *recv, int mid, ScrDyn *const *arg
      * array argument then commit directly to the original static array. */
     size_t n = len;
     ScrDyn *visible_recv = callback_recv ? callback_recv : recv;
+    /* find and findIndex read the element of every index the snapshot
+     * holds, a deleted or truncated one as undefined: the spec Gets it
+     * instead of asking whether the index is present. The HasProperty
+     * family visits only the indexes still there when their turn comes, so
+     * a `delete` mid-iteration skips its index, and map leaves that index a
+     * hole rather than an element the program never produced. */
+    bool reads_missing = (mid == DYN_M_find) || (mid == DYN_M_findIndex);
     for (size_t step = 0; step < n; step++) {
       size_t i = step;
-      if (i >= recv->v.arr.len) continue;
-      ScrDyn *item = scr_dyn_retain(recv->v.arr.items[i]);
+      /* Re-read the array's shape each step: a callback that deletes an
+       * index (creating the presence map) or shortens the array must take
+       * effect on the rest of this pass. */
+      bool present = i < recv->v.arr.len &&
+        (!recv->v.arr.presence || recv->v.arr.presence[i]);
+      if (!present && !reads_missing) {
+        if (mid == DYN_M_map) scr_dyn_arr_push_hole(out);
+        continue;
+      }
+      ScrDyn *item = present ? scr_dyn_retain(recv->v.arr.items[i])
+                             : scr_dyn_retain(scr_dyn_undefined());
       ScrDyn *r = dyn_call_cb(cb, item, i, visible_recv);
       if (!r) { scr_dyn_release(item); scr_dyn_release(out); return NULL; }
       if ((mid == DYN_M_map)) {
@@ -1749,9 +1765,12 @@ static ScrDyn *scr_dyn_invoke_impl(
           scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
           return NULL;
         }
+        /* Store before releasing: the release can run a collector pass
+         * that traces this array. */
         for (size_t i = 1; i < len; i++) {
-          scr_dyn_release(recv->v.arr.items[i - 1]);
+          ScrDyn *old = recv->v.arr.items[i - 1];
           recv->v.arr.items[i - 1] = scr_dyn_retain(recv->v.arr.items[i]);
+          scr_dyn_release(old);
         }
         scr_array_undeletable_error((double)(len - 1));
         return NULL;
@@ -1767,7 +1786,7 @@ static ScrDyn *scr_dyn_invoke_impl(
        * appended placeholders are immortal, so overwriting them does not
        * abandon retained argument references. */
       for (size_t i = 0; i < argc; i++) scr_dyn_arr_push(recv, scr_dyn_retain(scr_dyn_undefined()));
-      memmove(recv->v.arr.items + argc, recv->v.arr.items, len * sizeof(ScrDyn *));
+      if (len) memmove(recv->v.arr.items + argc, recv->v.arr.items, len * sizeof(ScrDyn *));
       for (size_t i = 0; i < argc; i++) {
         scr_dyn_region_store(recv, args[i]);
         recv->v.arr.items[i] = scr_dyn_retain(args[i]);
@@ -1794,9 +1813,9 @@ static ScrDyn *scr_dyn_invoke_impl(
         recv->v.arr.cap = capacity;
       }
       for (size_t i = start; i < start + removed; i++) scr_dyn_release(recv->v.arr.items[i]);
-      memmove(recv->v.arr.items + start + inserted,
-              recv->v.arr.items + start + removed,
-              (len - start - removed) * sizeof(ScrDyn *));
+      size_t tail = len - start - removed;
+      if (tail)
+        memmove(recv->v.arr.items + start + inserted, recv->v.arr.items + start + removed, tail * sizeof(ScrDyn *));
       for (size_t i = 0; i < inserted; i++) {
         scr_dyn_region_store(recv, args[i + 2]);
         recv->v.arr.items[start + i] = scr_dyn_retain(args[i + 2]);
@@ -2061,7 +2080,10 @@ static ScrDyn *scr_dyn_invoke_impl(
       ScrDyn *visible_recv = callback_recv ? callback_recv : recv;
       for (size_t step = 0; step < len; step++) {
         size_t i = backward ? len - 1 - step : step;
-        if (i >= recv->v.arr.len) continue;
+        /* reduce visits the indexes that are still present when their turn
+         * comes: a callback that deletes one, or shortens the array past
+         * it, takes it out of this pass. */
+        if (i >= recv->v.arr.len || (recv->v.arr.presence && !recv->v.arr.presence[i])) continue;
         ScrDyn *item = scr_dyn_retain(recv->v.arr.items[i]);
         if (!acc) { acc = item; continue; }
         ScrDyn *index = scr_dyn_new_num((double)i);

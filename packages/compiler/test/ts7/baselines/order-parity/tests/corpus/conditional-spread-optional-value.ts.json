@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/conditional-spread-optional-value.ts"
+ ],
+ "diags": []
+}

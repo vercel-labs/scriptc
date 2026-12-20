@@ -61,10 +61,22 @@ export function builtinClassRefOf(lowerer: Lowerer, expr: ts.Expression): Builti
 
 /** Whether `expr` names node:fs's Stats class: the `fs.Stats` member read
  * (through parentheses and type assertions) or a named `Stats` import. */
+function aliasedStatsImport(lowerer: Lowerer, id: ts.Identifier): boolean {
+  for (const declaration of lowerer.checker.getSymbolAtLocation(id)?.declarations ?? [])
+    if (
+      ts.isImportSpecifier(declaration) &&
+      declaration.propertyName !== undefined &&
+      ts.isIdentifier(declaration.propertyName) &&
+      declaration.propertyName.text === "Stats"
+    )
+      return true;
+  return false;
+}
+
 export function fsStatsClassRefOf(lowerer: Lowerer, expr: ts.Expression): boolean {
   const e = withoutParenthesesTypeWrappers(expr);
   const named = ts.isIdentifier(e)
-    ? e.text === "Stats"
+    ? e.text === "Stats" || aliasedStatsImport(lowerer, e)
     : ts.isPropertyAccessExpression(e) &&
       !e.questionDotToken &&
       e.name.text === "Stats" &&

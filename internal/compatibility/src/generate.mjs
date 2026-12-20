@@ -987,6 +987,13 @@ function publicDetail(tier) {
     if (source === "compiler-feature:console.Console") {
       return "Instances over process.stdout, process.stderr, or stream writables support log, info, debug, error, and warn with Node's ignoreErrors handling; other options and methods remain refused.";
     }
+    if (source.startsWith("compiler-feature:diagnostics_channel.")) {
+      const member = source.slice("compiler-feature:diagnostics_channel.".length);
+      if (member === "'worker_threads'" || member === "'sqlite.db.query'")
+        return "Published by the runtime's own implementation of the Node unit named by the channel, when the channel has subscribers, with the message fields Node documents.";
+      if (member === "'crypto.fips.indicator'")
+        return "Never publishes: the channel reports an OpenSSL 3.4 FIPS-provider indicator callback, and a compiled binary links no OpenSSL FIPS provider to raise one, so a subscriber sees the silence a stock Node build without that provider reports.";
+    }
     if (/^compiler-feature:process\.process\.(?:exit)$/.test(source))
       return "Ends the program with the exit status setter's conversions: integer strings parse, null and undefined clear the status, and an out-of-range or wrong-typed value throws Node's error catchably while the program keeps running.";
     if (source === "compiler-feature:process.exitCode")

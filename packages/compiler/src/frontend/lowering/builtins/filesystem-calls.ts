@@ -2243,7 +2243,10 @@ export function lowerFsDescriptorCall(
   const stage = (node: ts.Expression | undefined): IrExpr | null => {
     if (node === undefined) return null;
     const at = locOf(node);
-    const lowered = lowerer.lowerExpr(node);
+    // Kept, like the descriptor: the call takes this argument when the
+    // pre-dispatch declines, so the fallback stages the lowering this probe
+    // already made instead of lowering the argument's subtree again.
+    const lowered = lowerer.lowerKeptOperand(node);
     const unitType = lowered.type;
     const unit =
       lowered.kind === "unitLit" ||

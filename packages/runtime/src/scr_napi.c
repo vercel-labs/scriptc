@@ -2182,18 +2182,16 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
    * prototype chain like any other property. */
   if (target->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(target, index)) {
     value = scr_dyn_arr_at(target, (double)index);
-  } else if (target->kind == SCR_DYN_TYPED_REF &&
+  } else if (target->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(target) != NULL &&
              (value = scr_dyn_typed_ref_element(target, (size_t)index)) != NULL) {
     /* A live array capsule answers one element from the array it holds,
-     * without rebuilding its snapshot; a hole (or an index the capsule does
-     * not hold) takes the prototype-aware read below. */
-  } else if (target->kind != SCR_DYN_ARR &&
-             (value = scr_dyn_index_get(target, (double)index)) != NULL) {
-    /* A live array capsule answers one element from the array it holds,
      * without rebuilding its snapshot, so an addon's length-and-index loop
-     * over a compiled array stays linear. A hole, an index past the end and
-     * a name the capsule does not hold answer nothing here and take the
-     * keyed read below, which follows the prototype chain. */
+     * over a compiled array stays linear. A hole, or an index past the end,
+     * takes the prototype-aware read below. A record, class or bag capsule
+     * keeps its own state in the slot the array hooks sit in and has none,
+     * so an index into one is a property and the keyed read below answers
+     * it from its view.
+     */
   } else {
     char key_text[16];
     int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);

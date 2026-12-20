@@ -3308,17 +3308,16 @@ export function lowerFsStatsInstanceOf(
 ): IrExpr | null {
   if (!isFsStatsRef(lowerer, expr.right)) return null;
   const leftT = lowerer.mapTypeOf(lowerer.typeOf(expr.left));
-  if (leftT?.kind === "stats") {
-    const value = lowerer.lowerExpr(expr.left);
+  const left = lowerer.lowerExpr(expr.left);
+  if (leftT?.kind === "stats" && left.type.kind === "stats") {
     return {
       kind: "seqExpr",
-      stmts: [{ kind: "exprStmt", expr: value, loc }],
+      stmts: [{ kind: "exprStmt", expr: left, loc }],
       result: { kind: "boolLit", value: true, type: BOOL, loc },
       type: BOOL,
       loc,
     };
   }
-  const left = lowerer.lowerExpr(expr.left);
   if (leftT?.kind === "union") {
     const def = lowerer.unions.get(leftT.unionId);
     const tag = def ? def.arms.findIndex((arm) => arm.kind === "stats") : -1;

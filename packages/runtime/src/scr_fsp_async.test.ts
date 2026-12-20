@@ -52,3 +52,36 @@ test.skipIf(process.platform !== "linux")(
     }
   },
 );
+
+test.skipIf(process.platform === "win32")(
+  "readFile buffer growth caps at 2 GiB without wrapping and rejects with ERR_FS_FILE_TOO_LARGE",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-fsp-growth-"));
+    try {
+      const bin = join(dir, "fsp-growth");
+      await execFileAsync("clang", [
+        "-std=c11",
+        "-O0",
+        "-g",
+        "-Wall",
+        "-Wextra",
+        "-Wno-deprecated-declarations",
+        "-pthread",
+        ...(process.platform === "linux" ? ["-D_GNU_SOURCE"] : []),
+        ...elimination.compile,
+        "-fsanitize=address,undefined",
+        join(import.meta.dirname, "scr_fsp_read_growth.test.c"),
+        ...EXECUTABLE_RUNTIME_SOURCES.map((name) => join(import.meta.dirname, name)),
+        ...elimination.link,
+        "-lm",
+        "-o",
+        bin,
+      ]);
+      const result = await execFileAsync(bin, [], { timeout: 60000 });
+      expect(result.stdout).toBe("fs read growth bounds ok\n");
+      expect(result.stderr).toBe("");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);

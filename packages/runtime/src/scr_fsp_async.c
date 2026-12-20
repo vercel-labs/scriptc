@@ -73,7 +73,12 @@ typedef enum {
 } ScrFspJobKind;
 
 enum { SCR_FSP_READ_UTF8 = 0, SCR_FSP_READ_BYTES = 1, SCR_FSP_READ_ENCODED = 2 };
-enum { SCR_FSP_ERRNO = 0, SCR_FSP_ERR_EISDIR = 2, SCR_FSP_ERR_SUPPRESSED = 3 };
+enum {
+  SCR_FSP_ERRNO = 0,
+  SCR_FSP_ERR_EISDIR = 2,
+  SCR_FSP_ERR_SUPPRESSED = 3,
+  SCR_FSP_ERR_FILE_TOO_LARGE = 4,
+};
 
 typedef struct ScrFspJob {
   ScrFspJobKind kind;
@@ -100,6 +105,7 @@ typedef struct ScrFspJob {
   const char *err_syscall;
   uint8_t err_kind;
   char *err_path;
+  uint64_t too_large_size;
   uint8_t *out_bytes;
   size_t out_len;
   ScrRawStats out_stat;
@@ -301,30 +307,106 @@ static int scr_fsp_raw_open(const char *path, int flags, int mode) {
 #define scr_fsp_close close
 #endif
 
-static int scr_fsp_read_all(const char *path, uint8_t **out, size_t *out_len) {
+#ifndef EFBIG
+#define EFBIG 27
+#endif
+
+/* Node's fs.readFile / fs.promises.readFile ceiling (kIoMaxLength = 2 GiB - 1,
+ * which also stays strictly below wasm32's 32-bit size_t wrap boundary). */
+#define SCR_FSP_MAX_READ_BYTES ((size_t)0x7fffffffu)
+
+/* Next buffer capacity for a growing read buffer, capped at `max_cap` without
+ * wrapping `size_t`. Returns 0 when `cap` is already at or above `max_cap` (or
+ * `max_cap` is 0), so callers never pass 0 to realloc. */
+static size_t scr_fsp_next_read_cap(size_t cap, size_t max_cap) {
+  if (max_cap == 0 || cap >= max_cap) return 0;
+  if (cap == 0) return max_cap < 65536 ? max_cap : 65536;
+  if (cap > max_cap / 2) return max_cap;
+  return cap * 2;
+}
+
+static int scr_fsp_read_all_bounded(const char *path, size_t max_bytes, uint8_t **out,
+                                    size_t *out_len, bool *out_too_large, uint64_t *out_size) {
+  if (out_too_large != NULL) *out_too_large = false;
+  if (out_size != NULL) *out_size = 0;
   int fd = scr_fsp_raw_open(path, O_RDONLY, 0);
   if (fd < 0) return errno == 0 ? EIO : errno;
-  size_t cap = 65536, len = 0;
+  /* Regular files whose reported size already exceeds the ceiling reject
+   * immediately without allocating the buffer. */
+#if defined(_WIN32)
+  struct __stat64 st;
+  if (_fstat64(fd, &st) == 0 && (st.st_mode & _S_IFREG) != 0 && st.st_size > 0 &&
+      (uint64_t)st.st_size > (uint64_t)max_bytes) {
+    scr_fsp_close(fd);
+    if (out_too_large != NULL) *out_too_large = true;
+    if (out_size != NULL) *out_size = (uint64_t)st.st_size;
+    return EFBIG;
+  }
+#else
+  struct stat st;
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+      (uint64_t)st.st_size > (uint64_t)max_bytes) {
+    scr_fsp_close(fd);
+    if (out_too_large != NULL) *out_too_large = true;
+    if (out_size != NULL) *out_size = (uint64_t)st.st_size;
+    return EFBIG;
+  }
+#endif
+  size_t cap = max_bytes == 0 ? 1 : (max_bytes < 65536 ? max_bytes : 65536);
+  size_t len = 0;
   uint8_t *buf = malloc(cap);
   if (buf == NULL) {
     scr_fsp_close(fd);
     return ENOMEM;
   }
   for (;;) {
+    if (len == max_bytes) {
+      /* At the ceiling: probe one byte to distinguish an exact-limit EOF from
+       * a file that exceeds the limit (without calling realloc). */
+      uint8_t extra;
+#if defined(_WIN32)
+      int probe = _read(fd, &extra, 1);
+#else
+      ssize_t probe = read(fd, &extra, 1);
+#endif
+      if (probe < 0) {
+        int e = errno;
+        if (e == EINTR) continue;
+        free(buf);
+        scr_fsp_close(fd);
+        return e;
+      }
+      if (probe == 0) break;
+      free(buf);
+      scr_fsp_close(fd);
+      if (out_too_large != NULL) *out_too_large = true;
+      if (out_size != NULL) *out_size = (uint64_t)len + 1;
+      return EFBIG;
+    }
     if (len == cap) {
-      uint8_t *grown = realloc(buf, cap * 2);
+      size_t next_cap = scr_fsp_next_read_cap(cap, max_bytes);
+      if (next_cap == 0) {
+        free(buf);
+        scr_fsp_close(fd);
+        if (out_too_large != NULL) *out_too_large = true;
+        if (out_size != NULL) *out_size = (uint64_t)len + 1;
+        return EFBIG;
+      }
+      uint8_t *grown = realloc(buf, next_cap);
       if (grown == NULL) {
         free(buf);
         scr_fsp_close(fd);
         return ENOMEM;
       }
       buf = grown;
-      cap *= 2;
+      cap = next_cap;
     }
+    size_t chunk = cap - len;
+    if (chunk > 512 * 1024) chunk = 512 * 1024;
 #if defined(_WIN32)
-    int n = _read(fd, buf + len, (unsigned)(cap - len));
+    int n = _read(fd, buf + len, (unsigned)chunk);
 #else
-    ssize_t n = read(fd, buf + len, cap - len);
+    ssize_t n = read(fd, buf + len, chunk);
 #endif
     if (n < 0) {
       int e = errno;
@@ -340,6 +422,12 @@ static int scr_fsp_read_all(const char *path, uint8_t **out, size_t *out_len) {
   *out = buf;
   *out_len = len;
   return 0;
+}
+
+static int scr_fsp_read_all(const char *path, uint8_t **out, size_t *out_len, bool *out_too_large,
+                            uint64_t *out_size) {
+  return scr_fsp_read_all_bounded(path, SCR_FSP_MAX_READ_BYTES, out, out_len, out_too_large,
+                                  out_size);
 }
 
 static int scr_fsp_write_all(const char *path, const uint8_t *data, size_t len, int flags,
@@ -937,7 +1025,14 @@ static void scr_fsp_job_work(void *payload) {
   ScrFspJob *job = payload;
   switch (job->kind) {
     case SCR_FSP_READ_FILE: {
-      job->err = scr_fsp_read_all(job->path1, &job->out_bytes, &job->out_len);
+      bool too_large = false;
+      uint64_t too_large_size = 0;
+      job->err =
+          scr_fsp_read_all(job->path1, &job->out_bytes, &job->out_len, &too_large, &too_large_size);
+      if (too_large) {
+        job->err_kind = SCR_FSP_ERR_FILE_TOO_LARGE;
+        job->too_large_size = too_large_size;
+      }
       job->err_syscall = "open";
       break;
     }
@@ -992,13 +1087,18 @@ static void scr_fsp_job_work(void *payload) {
       do {
         if (wcscmp(data.name, L".") == 0 || wcscmp(data.name, L"..") == 0) continue;
         if (job->out_count == cap) {
-          cap *= 2;
-          ScrRawDirEntry *grown = realloc(job->out_entries, cap * sizeof *grown);
+          if (cap > SIZE_MAX / 2 / sizeof *job->out_entries) {
+            job->err = ENOMEM;
+            break;
+          }
+          size_t next_cap = cap * 2;
+          ScrRawDirEntry *grown = realloc(job->out_entries, next_cap * sizeof *grown);
           if (grown == NULL) {
             job->err = ENOMEM;
             break;
           }
           job->out_entries = grown;
+          cap = next_cap;
         }
         size_t n = 0;
         char *copy = scr_fsp_win_utf8(data.name, (int)wcslen(data.name), &n);
@@ -1030,13 +1130,18 @@ static void scr_fsp_job_work(void *payload) {
       while ((entry = readdir(dir)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
         if (job->out_count == cap) {
-          cap *= 2;
-          ScrRawDirEntry *grown = realloc(job->out_entries, cap * sizeof *grown);
+          if (cap > SIZE_MAX / 2 / sizeof *job->out_entries) {
+            job->err = ENOMEM;
+            break;
+          }
+          size_t next_cap = cap * 2;
+          ScrRawDirEntry *grown = realloc(job->out_entries, next_cap * sizeof *grown);
           if (grown == NULL) {
             job->err = ENOMEM;
             break;
           }
           job->out_entries = grown;
+          cap = next_cap;
         }
         size_t n = strlen(entry->d_name);
         char *copy = malloc(n + 1);
@@ -1247,7 +1352,12 @@ static void scr_fsp_job_materialize(ScrFspJob *job) {
       return;
     }
     if (job->err == ENOMEM) scr_trap("scriptc: out of memory\n");
-    if (job->err_kind == SCR_FSP_ERR_EISDIR) {
+    if (job->err_kind == SCR_FSP_ERR_FILE_TOO_LARGE) {
+      char msg[96];
+      int n = snprintf(msg, sizeof msg, "File size (%llu) is greater than 2 GiB",
+                       (unsigned long long)job->too_large_size);
+      scr_throw_error_msg_code(SCR_ERR_RANGE, msg, n > 0 ? (size_t)n : 0, "ERR_FS_FILE_TOO_LARGE");
+    } else if (job->err_kind == SCR_FSP_ERR_EISDIR) {
       /* Node's rm rejects a directory used without `recursive` with a
        * SystemError (ERR_FS_EISDIR), not the plain libuv error shape. */
       ScrStr *reason = scr_str_new("is a directory", 14);

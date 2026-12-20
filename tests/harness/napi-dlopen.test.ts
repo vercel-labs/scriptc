@@ -256,6 +256,25 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p5 ref create=0 ref=0(2) u1=0(1) same=1 u2=0(0) u0=9 del=0 prim=1");
       expect(text).toContain("p5 wrap empty=1 nullcb=1 w1=0 w2=1 unw=0(1) rem=0(1) after=1 fin=0");
       expect(text).toContain("p5 tag t1=0 t2=1 ma=1 mb=0 mun=0 te=0 mext=1");
+      // PR 6: ArrayBuffer, SharedArrayBuffer, TypedArray, DataView, and Buffer.
+      expect(text).toContain("p6 ab is=1 sab=0 len=16 same=1 det0=0");
+      expect(text).toContain("p6 ta is=1 dv=0 buf=1 type=5 len=3 off=4 b0=5");
+      expect(text).toContain("p6 dv is=1 ta=0 len=6 off=2 b0=3");
+      expect(text).toContain("p6 bufview is=1 ta=1 len=5 b0=4");
+      expect(text).toContain("p6 buf_sab copy=10,40 sab=1,1 ab_sab=0 det=0/1 len=0");
+      // PR 8: async contexts, callback scopes, async work, and threadsafe functions.
+      expect(text).toContain("p8 make_cb val=11");
+      expect(text).toContain("p8 tsfn_ctx match=1");
+      expect(text).toContain("p8 tsfn_js ctx=9 val=77");
+      expect(text).toContain("p8 work status=0 out=42");
+      expect(text).toContain("p8 tsfn_fin");
+      // PR 7: classes, prototypes, promises, instance data, cleanup hooks, v9/v10 helpers.
+      expect(text).toContain("p7 class inst=1 not=0 nt=1/0 v=42 tag=77");
+      expect(text).toContain("p7 proto a=9 null_proto=1");
+      expect(text).toContain("p7 promise is=1 non=0");
+      expect(text).toContain("p7 env idata=1 mem_delta=1024 fn=0(0) ext=hey,ok");
+      expect(text).toContain("p7 resolved 42");
+      expect(text).toContain("p7 rejected a");
     }
   });
 
@@ -267,8 +286,8 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
     const elapsed = performance.now() - started;
     const oracle = nodeRun("elements", addon);
     expect(compiled.stderr).toBe("");
-    expect(compiled.stdout).toContain("p10 sum=23997 read=8000 of 8000");
-    expect(oracle.stdout).toContain("p10 sum=23997 read=8000 of 8000");
+    expect(compiled.stdout).toContain("p10 sum=119995 read=40000 of 40000");
+    expect(oracle.stdout).toContain("p10 sum=119995 read=40000 of 40000");
     // One read per element: 8000 reads of an 8000-element array is a few
     // milliseconds of work. A read that rebuilds the array per element makes
     // it 64 million element conversions, which cannot finish in this budget.
@@ -368,6 +387,28 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
     expect(compiled.exitCode).toBe(0);
     expect(compiled.stdout).toBe(oracle.stdout);
     expect(compiled.stdout).toContain("workers loaded 4");
+  });
+
+  test("a worker's cleanup hook releases its unref'd threadsafe function", async () => {
+    const addon = buildShared("hook-release.c", "hook-release");
+    const outDir = join(cacheRoot, "hook-release");
+    mkdirSync(outDir, { recursive: true });
+    const binary = join(outDir, "hook-release");
+    const result = await compile(join(fixtureDir, "hook-release-main.ts"), {
+      outPath: binary,
+      outDir,
+      sanitize,
+      backend: "llvm",
+    });
+    expect(result.ok, JSON.stringify(result.diagnostics ?? [])).toBe(true);
+    if (!result.ok) return;
+    // The worker exits at once: its env teardown runs the addon's cleanup
+    // hook, which releases a threadsafe function the loop stop must not have
+    // freed. Under the sanitizer that reuse is a process-killing report.
+    const compiled = run(binary, [], { NAPI_ADDON: addon });
+    expect(compiled.exitCode).toBe(0);
+    expect(compiled.stderr).toBe("");
+    expect(compiled.stdout).toBe("worker exited 0\n");
   });
 
   test("the addon unit is linked and exported only for addon programs", async () => {

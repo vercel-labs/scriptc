@@ -3582,6 +3582,11 @@ function scanRuntimeFeatures(
     features.dynTier = mod.functions.some(
       (fn) => fn.returnType.kind === "jsval" || fn.params.some((p) => p.type.kind === "jsval"),
     );
+  /* A loaded addon can detach any buffer the program holds a view over. The
+   * buffer views registry is what keeps those views correct, and it is the
+   * unit the mutableBuffers fact links, so an addon program selects it
+   * whatever the source spelling of the call that loaded the addon. */
+  if (features.napi) features.mutableBuffers = true;
   return features;
 }
 

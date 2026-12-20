@@ -66,7 +66,8 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
         jsSource &&
         (text.includes("transfer") || text.includes("resize") || text.includes("grow"))
       ) &&
-      !text.includes("postMessage")
+      !text.includes("postMessage") &&
+      !text.includes("dlopen")
     )
       continue;
     let found = false;
@@ -147,6 +148,22 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
           callsPostMessage(node.expression.expression)
         )
           found = true;
+      }
+      /* process.dlopen loads an addon that can detach any buffer the
+       * program holds a view over, so the call arms the registry the same
+       * way a mutation does. The call's own lowering sets the fact, but a
+       * typed array read lowered before it keeps the non-mutable form
+       * unless this scan settles the fact first. */
+      if (!found && ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+        const access = node.expression;
+        if (access.name.text === "dlopen") {
+          try {
+            if (lowerer.stdlibGlobalMember(access, "process") === "dlopen") found = true;
+          } catch {
+            /* A stand-in program that cannot resolve the global decides
+             * nothing here. */
+          }
+        }
       }
       if (jsSource) {
         if (ts.isPropertyAccessExpression(node)) {

@@ -143,7 +143,10 @@ if (mode === "load") {
   // that rebuilds the array for every index makes it quadratic.
   process.dlopen(module, addon);
   const api: any = module.exports;
-  const size = 8000;
+  // Large enough that a read rebuilding the capsule per index cannot finish in
+  // the suite's timeout: the loop is only usable if each read answers from the
+  // live capsule.
+  const size = 40000;
   const values: number[] = [];
   for (let i = 0; i < size; i++) values.push(i % 7);
   api.sumElements(values);

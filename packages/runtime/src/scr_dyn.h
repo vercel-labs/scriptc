@@ -2010,6 +2010,10 @@ ScrDyn *scr_dyn_typed_ref_key_get(const ScrDyn *d, const ScrStr *key);
 /* +1 view of an own element of a bound live array capsule; NULL for a hole
  * or an index at or past its length. */
 ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index);
+/* The live length of a checked array capsule (SIZE_MAX for anything else,
+ * including record and class views): reading a capsule's length one element at
+ * a time must not rebuild its snapshot. */
+size_t scr_dyn_typed_ref_length(const ScrDyn *d);
 /* d[index] for a numeric index (+1) when the receiver answers it without
  * the property-key string: an in-range element of a dyn array, or a present
  * or explicitly undefined element of a live array capsule. NULL otherwise
@@ -2602,14 +2606,14 @@ void scr_sc_validate_options(const ScrDyn *options);
 void scr_mark_uncloneable(ScrDyn *value);
 bool scr_uncloneable_marked(const ScrDyn *value);
 extern SCR_TL size_t scr_uncloneable_count;
-/* An %Error as the boundary's dyn shape ({name, message[, code]}).
- * Borrows; +1. */
 extern SCR_TL void (*scr_napi_dispose_hook)(void *obj);
 /* Clears the Node-API weak references that point at an object about to be
  * freed. Runs before any collector observer that can release a value or run
  * a finalizer, so a reference read during that work answers NULL. */
 extern SCR_TL void (*scr_napi_weak_clear_hook)(void *obj);
 void scr_napi_observe_disposal(const void *obj);
+/* An %Error as the boundary's dyn shape ({name, message[, code]}).
+ * Borrows; +1. */
 ScrDyn *scr_dyn_from_error(const ScrError *e);
 /* The Error a dynamic error box was built from (+1), or NULL. */
 ScrError *scr_dyn_error_value(const ScrDyn *d);

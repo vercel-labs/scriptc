@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -313,7 +314,7 @@ static napi_value cb_fatal(napi_env env, napi_callback_info info) {
 
 /* ── p10: a length-and-index loop over a compiled array ─────────────────
  *
- * The program hands the addon a compiled array, which reaches it as a live
+ * The program hands an addon a compiled array, which reaches it as a live
  * capsule. Each read is one element of that array, so the loop costs one
  * element per index. A read that rebuilds the whole array for every index
  * makes the loop quadratic, and the case times out at its size. */
@@ -998,6 +999,114 @@ static void run_property_walk_checks(napi_env env, napi_value exports) {
   }
 }
 
+typedef struct napi_async_work__ *p8_async_work;
+typedef struct napi_async_context__ *p8_async_ctx;
+typedef struct napi_callback_scope__ *p8_cb_scope;
+typedef struct napi_threadsafe_function__ *p8_tsfn;
+typedef void (*p8_exec_cb)(napi_env env, void *data);
+typedef void (*p8_comp_cb)(napi_env env, napi_status status, void *data);
+typedef void (*p8_call_js_cb)(napi_env env, napi_value js_cb, void *ctx, void *data);
+typedef void (*p8_finalize_cb)(napi_env env, void *data, void *hint);
+
+extern napi_status napi_async_init(napi_env env, napi_value res, napi_value name,
+                                   p8_async_ctx *result);
+extern napi_status napi_async_destroy(napi_env env, p8_async_ctx ctx);
+extern napi_status napi_open_callback_scope(napi_env env, napi_value res, p8_async_ctx ctx,
+                                            p8_cb_scope *result);
+extern napi_status napi_close_callback_scope(napi_env env, p8_cb_scope scope);
+extern napi_status napi_make_callback(napi_env env, p8_async_ctx ctx, napi_value recv,
+                                      napi_value func, size_t argc, const napi_value *argv,
+                                      napi_value *result);
+extern napi_status napi_create_async_work(napi_env env, napi_value res, napi_value name,
+                                          p8_exec_cb execute, p8_comp_cb complete, void *data,
+                                          p8_async_work *result);
+extern napi_status napi_delete_async_work(napi_env env, p8_async_work work);
+extern napi_status napi_queue_async_work(napi_env env, p8_async_work work);
+extern napi_status napi_create_threadsafe_function(
+    napi_env env, napi_value func, napi_value res, napi_value name, size_t max_q, size_t threads,
+    void *fin_data, p8_finalize_cb fin_cb, void *ctx, p8_call_js_cb call_js, p8_tsfn *result);
+extern napi_status napi_get_threadsafe_function_context(p8_tsfn func, void **result);
+extern napi_status napi_call_threadsafe_function(p8_tsfn func, void *data, int mode);
+extern napi_status napi_acquire_threadsafe_function(p8_tsfn func);
+extern napi_status napi_release_threadsafe_function(p8_tsfn func, int mode);
+extern napi_status napi_ref_threadsafe_function(napi_env env, p8_tsfn func);
+extern napi_status napi_unref_threadsafe_function(napi_env env, p8_tsfn func);
+
+typedef struct {
+  p8_async_work work;
+  p8_tsfn tsfn;
+  int input;
+  int output;
+} P8Job;
+
+static void p8_tsfn_call_js(napi_env env, napi_value js_cb, void *ctx, void *data) {
+  (void)env;
+  (void)js_cb;
+  int *ctx_val = (int *)ctx;
+  int val = (int)(intptr_t)data;
+  printf("p8 tsfn_js ctx=%d val=%d\n", *ctx_val, val);
+  fflush(stdout);
+}
+
+static void p8_tsfn_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  printf("p8 tsfn_fin\n");
+  fflush(stdout);
+}
+
+static void p8_work_execute(napi_env env, void *data) {
+  (void)env;
+  P8Job *job = (P8Job *)data;
+  job->output = job->input * 3;
+}
+
+static void p8_work_complete(napi_env env, napi_status status, void *data) {
+  P8Job *job = (P8Job *)data;
+  printf("p8 work status=%d out=%d\n", (int)status, job->output);
+  fflush(stdout);
+  napi_call_threadsafe_function(job->tsfn, (void *)(intptr_t)77, 1);
+  napi_release_threadsafe_function(job->tsfn, 0);
+  napi_delete_async_work(env, job->work);
+  free(job);
+}
+
+static napi_value p8_echo(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg = NULL;
+  napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+  return arg;
+}
+
+static napi_value p7_ctor(napi_env env, napi_callback_info info) {
+  extern napi_status napi_get_new_target(napi_env env, napi_callback_info cbinfo,
+                                         napi_value *result);
+  napi_value nt = NULL, self = NULL, arg = NULL;
+  size_t argc = 1;
+  napi_get_cb_info(env, info, &argc, &arg, &self, NULL);
+  napi_get_new_target(env, info, &nt);
+  napi_value flag = NULL;
+  napi_get_boolean(env, nt != NULL, &flag);
+  napi_set_named_property(env, self, "hasNewTarget", flag);
+  if (argc >= 1) napi_set_named_property(env, self, "v", arg);
+  return self;
+}
+
+static napi_value p7_get_v(napi_env env, napi_callback_info info) {
+  napi_value self = NULL, v = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &self, NULL);
+  napi_get_named_property(env, self, "v", &v);
+  return v;
+}
+
+static void p7_cleanup_noop(void *arg) { (void)arg; }
+static void p7_ext_str_fin(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  if (hint != NULL) (*(int *)hint)++;
+}
+
 static void p5_noop_finalize(napi_env env, void *data, void *hint) {
   (void)env;
   (void)data;
@@ -1279,6 +1388,336 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
     napi_check_object_type_tag(env, ext, &tag_b, &m_ext);
     printf("p5 tag t1=%d t2=%d ma=%d mb=%d mun=%d te=%d mext=%d\n", (int)s_t1, (int)s_t2,
            m_a ? 1 : 0, m_b ? 1 : 0, m_un ? 1 : 0, (int)s_te, m_ext ? 1 : 0);
+  }
+
+  /* ── PR 6: ArrayBuffer, SharedArrayBuffer, TypedArray, DataView, Buffer ── */
+  {
+    typedef enum {
+      p6_int8_array,
+      p6_uint8_array,
+      p6_uint8_clamped_array,
+      p6_int16_array,
+      p6_uint16_array,
+      p6_int32_array,
+      p6_uint32_array,
+      p6_float32_array,
+      p6_float64_array,
+      p6_bigint64_array,
+      p6_biguint64_array,
+      p6_float16_array,
+    } p6_ta_type;
+    typedef void (*p6_finalize)(napi_env env, void *data, void *hint);
+    typedef void (*p6_noenv_finalize)(void *data, void *hint);
+    extern napi_status napi_is_arraybuffer(napi_env env, napi_value value, bool *result);
+    extern napi_status napi_create_arraybuffer(napi_env env, size_t byte_length, void **data,
+                                               napi_value *result);
+    extern napi_status napi_create_external_arraybuffer(napi_env env, void *external_data,
+                                                        size_t byte_length, p6_finalize finalize_cb,
+                                                        void *finalize_hint, napi_value *result);
+    extern napi_status napi_get_arraybuffer_info(napi_env env, napi_value arraybuffer, void **data,
+                                                 size_t *byte_length);
+    extern napi_status napi_detach_arraybuffer(napi_env env, napi_value arraybuffer);
+    extern napi_status napi_is_detached_arraybuffer(napi_env env, napi_value value, bool *result);
+    extern napi_status napi_is_typedarray(napi_env env, napi_value value, bool *result);
+    extern napi_status napi_create_typedarray(napi_env env, p6_ta_type type, size_t length,
+                                              napi_value arraybuffer, size_t byte_offset,
+                                              napi_value *result);
+    extern napi_status napi_get_typedarray_info(napi_env env, napi_value typedarray,
+                                                p6_ta_type *type, size_t *length, void **data,
+                                                napi_value *arraybuffer, size_t *byte_offset);
+    extern napi_status napi_is_dataview(napi_env env, napi_value value, bool *result);
+    extern napi_status napi_create_dataview(napi_env env, size_t length, napi_value arraybuffer,
+                                            size_t byte_offset, napi_value *result);
+    extern napi_status napi_get_dataview_info(napi_env env, napi_value dataview, size_t *bytelength,
+                                              void **data, napi_value *arraybuffer,
+                                              size_t *byte_offset);
+    extern napi_status napi_is_buffer(napi_env env, napi_value value, bool *result);
+    extern napi_status napi_create_buffer(napi_env env, size_t length, void **data,
+                                          napi_value *result);
+    extern napi_status napi_create_external_buffer(napi_env env, size_t length, void *data,
+                                                   p6_finalize finalize_cb, void *finalize_hint,
+                                                   napi_value *result);
+    extern napi_status napi_create_buffer_copy(napi_env env, size_t length, const void *data,
+                                               void **result_data, napi_value *result);
+    extern napi_status napi_get_buffer_info(napi_env env, napi_value value, void **data,
+                                            size_t *length);
+    extern napi_status node_api_create_buffer_from_arraybuffer(napi_env env, napi_value arraybuffer,
+                                                               size_t byte_offset,
+                                                               size_t byte_length,
+                                                               napi_value *result);
+    extern napi_status node_api_is_sharedarraybuffer(napi_env env, napi_value value, bool *result);
+    extern napi_status node_api_create_sharedarraybuffer(napi_env env, size_t byte_length,
+                                                         void **data, napi_value *result);
+    extern napi_status node_api_create_external_sharedarraybuffer(
+        napi_env env, void *external_data, size_t byte_length, p6_noenv_finalize finalize_cb,
+        void *finalize_hint, napi_value *result);
+
+    /* ArrayBuffer, TypedArray, DataView, Buffer over the same backing store. */
+    void *ab_data = NULL;
+    napi_value ab = NULL;
+    napi_create_arraybuffer(env, 16, &ab_data, &ab);
+    unsigned char *bytes = (unsigned char *)ab_data;
+    for (int i = 0; i < 16; i++) bytes[i] = (unsigned char)(i + 1);
+    bool is_ab = false, is_sab = true, det0 = true, det1 = false;
+    void *info_data = NULL;
+    size_t info_len = 0;
+    napi_is_arraybuffer(env, ab, &is_ab);
+    node_api_is_sharedarraybuffer(env, ab, &is_sab);
+    napi_get_arraybuffer_info(env, ab, &info_data, &info_len);
+    napi_is_detached_arraybuffer(env, ab, &det0);
+
+    napi_value ta = NULL;
+    napi_create_typedarray(env, p6_int32_array, 3, ab, 4, &ta);
+    bool is_ta = false, is_dv_ta = true, is_buf_ta = true;
+    p6_ta_type ta_type = p6_int8_array;
+    size_t ta_len = 0, ta_off = 0;
+    void *ta_data = NULL;
+    napi_value ta_ab = NULL;
+    napi_is_typedarray(env, ta, &is_ta);
+    napi_is_dataview(env, ta, &is_dv_ta);
+    napi_is_buffer(env, ta, &is_buf_ta);
+    napi_get_typedarray_info(env, ta, &ta_type, &ta_len, &ta_data, &ta_ab, &ta_off);
+
+    napi_value dv = NULL;
+    napi_create_dataview(env, 6, ab, 2, &dv);
+    bool is_dv = false, is_ta_dv = true;
+    size_t dv_len = 0, dv_off = 0;
+    void *dv_data = NULL;
+    napi_value dv_ab = NULL;
+    napi_is_dataview(env, dv, &is_dv);
+    napi_is_typedarray(env, dv, &is_ta_dv);
+    napi_get_dataview_info(env, dv, &dv_len, &dv_data, &dv_ab, &dv_off);
+
+    napi_value buf_view = NULL;
+    node_api_create_buffer_from_arraybuffer(env, ab, 3, 5, &buf_view);
+    bool is_buf = false, is_ta_buf = false;
+    void *bv_data = NULL;
+    size_t bv_len = 0;
+    napi_is_buffer(env, buf_view, &is_buf);
+    napi_is_typedarray(env, buf_view, &is_ta_buf);
+    napi_get_buffer_info(env, buf_view, &bv_data, &bv_len);
+
+    printf("p6 ab is=%d sab=%d len=%zu same=%d det0=%d\n", is_ab ? 1 : 0, is_sab ? 1 : 0, info_len,
+           info_data == ab_data ? 1 : 0, det0 ? 1 : 0);
+    printf("p6 ta is=%d dv=%d buf=%d type=%d len=%zu off=%zu b0=%u\n", is_ta ? 1 : 0,
+           is_dv_ta ? 1 : 0, is_buf_ta ? 1 : 0, (int)ta_type, ta_len, ta_off,
+           (unsigned)((unsigned char *)ta_data)[0]);
+    printf("p6 dv is=%d ta=%d len=%zu off=%zu b0=%u\n", is_dv ? 1 : 0, is_ta_dv ? 1 : 0, dv_len,
+           dv_off, (unsigned)((unsigned char *)dv_data)[0]);
+    printf("p6 bufview is=%d ta=%d len=%zu b0=%u\n", is_buf ? 1 : 0, is_ta_buf ? 1 : 0, bv_len,
+           (unsigned)((unsigned char *)bv_data)[0]);
+
+    /* Buffer create / copy / external + detach + SharedArrayBuffer. */
+    void *b1_data = NULL, *b2_data = NULL;
+    napi_value b1 = NULL, b2 = NULL;
+    const unsigned char seed[4] = {10, 20, 30, 40};
+    napi_create_buffer(env, 4, &b1_data, &b1);
+    napi_create_buffer_copy(env, 4, seed, &b2_data, &b2);
+    static unsigned char ext_mem[4] = {7, 8, 9, 10};
+    napi_value ext_ab = NULL, ext_buf = NULL, sab = NULL, ext_sab = NULL;
+    void *sab_data = NULL;
+    napi_create_external_arraybuffer(env, ext_mem, 4, NULL, NULL, &ext_ab);
+    napi_create_external_buffer(env, 4, ext_mem, NULL, NULL, &ext_buf);
+    node_api_create_sharedarraybuffer(env, 8, &sab_data, &sab);
+    node_api_create_external_sharedarraybuffer(env, ext_mem, 4, NULL, NULL, &ext_sab);
+    bool sab_ok = false, ext_sab_ok = false, ab_sab = true;
+    node_api_is_sharedarraybuffer(env, sab, &sab_ok);
+    node_api_is_sharedarraybuffer(env, ext_sab, &ext_sab_ok);
+    napi_is_arraybuffer(env, sab, &ab_sab);
+    napi_status s_det = napi_detach_arraybuffer(env, ab);
+    napi_is_detached_arraybuffer(env, ab, &det1);
+    size_t det_len = 99;
+    napi_get_arraybuffer_info(env, ab, NULL, &det_len);
+    printf("p6 buf_sab copy=%u,%u sab=%d,%d ab_sab=%d det=%d/%d len=%zu\n",
+           (unsigned)((unsigned char *)b2_data)[0], (unsigned)((unsigned char *)b2_data)[3],
+           sab_ok ? 1 : 0, ext_sab_ok ? 1 : 0, ab_sab ? 1 : 0, (int)s_det, det1 ? 1 : 0, det_len);
+  }
+
+  /* ── PR 8: async contexts, callback scopes, async work and TSFNs ───── */
+  {
+    napi_value res = NULL, name = NULL, echo_fn = NULL, v11 = NULL, mc_out = NULL;
+    napi_create_object(env, &res);
+    napi_create_string_utf8(env, "p8", 2, &name);
+    napi_create_function(env, "echo", 4, p8_echo, NULL, &echo_fn);
+    napi_create_int32(env, 11, &v11);
+    p8_async_ctx ctx = NULL;
+    p8_cb_scope cbs = NULL;
+    int32_t mc_num = 0;
+    napi_async_init(env, res, name, &ctx);
+    napi_open_callback_scope(env, res, ctx, &cbs);
+    napi_make_callback(env, ctx, res, echo_fn, 1, &v11, &mc_out);
+    napi_get_value_int32(env, mc_out, &mc_num);
+    napi_close_callback_scope(env, cbs);
+    napi_async_destroy(env, ctx);
+    printf("p8 make_cb val=%d\n", mc_num);
+
+    /* Background async work + threadsafe function delivered on the event loop. */
+    static int tsfn_ctx = 9;
+    P8Job *job = (P8Job *)calloc(1, sizeof *job);
+    job->input = 14;
+    napi_create_threadsafe_function(env, NULL, NULL, name, 4, 1, NULL, p8_tsfn_finalize, &tsfn_ctx,
+                                    p8_tsfn_call_js, &job->tsfn);
+    void *got_ctx = NULL;
+    napi_get_threadsafe_function_context(job->tsfn, &got_ctx);
+    napi_unref_threadsafe_function(env, job->tsfn);
+    napi_ref_threadsafe_function(env, job->tsfn);
+    napi_acquire_threadsafe_function(job->tsfn);
+    napi_release_threadsafe_function(job->tsfn, 0);
+    printf("p8 tsfn_ctx match=%d\n", got_ctx == &tsfn_ctx ? 1 : 0);
+    napi_create_async_work(env, NULL, name, p8_work_execute, p8_work_complete, job, &job->work);
+    napi_queue_async_work(env, job->work);
+  }
+
+  /* ── PR 7: classes, constructors, prototypes, promises, env lifecycle, v9/v10 ── */
+  {
+    typedef struct napi_deferred__ *napi_deferred;
+    typedef struct napi_async_cleanup_hook_handle__ *napi_async_cleanup_hook_handle;
+    typedef void (*p7_finalize)(napi_env env, void *data, void *hint);
+    typedef void (*p7_cleanup)(void *arg);
+    typedef void (*p7_async_cleanup)(napi_async_cleanup_hook_handle handle, void *arg);
+    extern napi_status napi_define_class(napi_env env, const char *utf8name, size_t length,
+                                         napi_callback constructor, void *data,
+                                         size_t property_count,
+                                         const napi_property_descriptor *properties,
+                                         napi_value *result);
+    extern napi_status napi_new_instance(napi_env env, napi_value constructor, size_t argc,
+                                         const napi_value *argv, napi_value *result);
+    extern napi_status napi_instanceof(napi_env env, napi_value object, napi_value constructor,
+                                       bool *result);
+    extern napi_status node_api_set_prototype(napi_env env, napi_value object, napi_value value);
+    extern napi_status node_api_create_object_with_properties(
+        napi_env env, napi_value prototype_or_null, const napi_value *property_names,
+        const napi_value *property_values, size_t property_count, napi_value *result);
+    extern napi_status napi_create_promise(napi_env env, napi_deferred *deferred,
+                                           napi_value *promise);
+    extern napi_status napi_resolve_deferred(napi_env env, napi_deferred deferred,
+                                             napi_value resolution);
+    extern napi_status napi_reject_deferred(napi_env env, napi_deferred deferred,
+                                            napi_value rejection);
+    extern napi_status napi_is_promise(napi_env env, napi_value value, bool *is_promise);
+    extern napi_status napi_set_instance_data(napi_env env, void *data, p7_finalize finalize_cb,
+                                              void *finalize_hint);
+    extern napi_status napi_get_instance_data(napi_env env, void **data);
+    extern napi_status napi_add_env_cleanup_hook(napi_env env, p7_cleanup fun, void *arg);
+    extern napi_status napi_remove_env_cleanup_hook(napi_env env, p7_cleanup fun, void *arg);
+    extern napi_status napi_add_async_cleanup_hook(napi_env env, p7_async_cleanup hook, void *arg,
+                                                   napi_async_cleanup_hook_handle *remove_handle);
+    extern napi_status napi_remove_async_cleanup_hook(napi_async_cleanup_hook_handle remove_handle);
+    extern napi_status napi_adjust_external_memory(napi_env env, int64_t change_in_bytes,
+                                                   int64_t *adjusted_value);
+    extern napi_status node_api_get_module_file_name(napi_env env, const char **result);
+    extern napi_status node_api_create_property_key_utf8(napi_env env, const char *str,
+                                                         size_t length, napi_value *result);
+    extern napi_status node_api_create_property_key_latin1(napi_env env, const char *str,
+                                                           size_t length, napi_value *result);
+    extern napi_status node_api_create_property_key_utf16(napi_env env, const char16_t *str,
+                                                          size_t length, napi_value *result);
+    extern napi_status node_api_create_external_string_latin1(
+        napi_env env, char *str, size_t length, p7_finalize finalize_callback, void *finalize_hint,
+        napi_value *result, bool *copied);
+    extern napi_status node_api_create_external_string_utf16(
+        napi_env env, char16_t *str, size_t length, p7_finalize finalize_callback,
+        void *finalize_hint, napi_value *result, bool *copied);
+
+    /* Class, new_instance, instanceof, new.target (constructed vs called). */
+    napi_value static_tag = NULL;
+    napi_create_int32(env, 77, &static_tag);
+    napi_property_descriptor descs[2] = {
+        {"getV", NULL, p7_get_v, NULL, NULL, NULL, 1 | 4, NULL},
+        {"TAG", NULL, NULL, NULL, NULL, static_tag, (1 << 10) | 2, NULL},
+    };
+    napi_value cls = NULL;
+    napi_define_class(env, "Box", 3, p7_ctor, NULL, 2, descs, &cls);
+    napi_value arg42 = NULL, inst = NULL;
+    napi_create_int32(env, 42, &arg42);
+    napi_new_instance(env, cls, 1, &arg42, &inst);
+    bool is_inst = false, not_inst = true;
+    napi_value plain = NULL;
+    napi_create_object(env, &plain);
+    napi_instanceof(env, inst, cls, &is_inst);
+    napi_instanceof(env, plain, cls, &not_inst);
+    napi_value has_nt = NULL, get_v_fn = NULL, got_v = NULL, got_tag = NULL;
+    bool nt_new = false;
+    int32_t v_num = 0, tag_num = 0;
+    napi_get_named_property(env, inst, "hasNewTarget", &has_nt);
+    napi_get_value_bool(env, has_nt, &nt_new);
+    napi_get_named_property(env, inst, "getV", &get_v_fn);
+    napi_call_function(env, inst, get_v_fn, 0, NULL, &got_v);
+    napi_get_value_int32(env, got_v, &v_num);
+    napi_get_named_property(env, cls, "TAG", &got_tag);
+    napi_get_value_int32(env, got_tag, &tag_num);
+    napi_value call_recv = NULL, call_nt_val = NULL;
+    bool nt_call = true;
+    napi_create_object(env, &call_recv);
+    napi_call_function(env, call_recv, cls, 0, NULL, NULL);
+    napi_get_named_property(env, call_recv, "hasNewTarget", &call_nt_val);
+    napi_get_value_bool(env, call_nt_val, &nt_call);
+    printf("p7 class inst=%d not=%d nt=%d/%d v=%d tag=%d\n", is_inst ? 1 : 0, not_inst ? 1 : 0,
+           nt_new ? 1 : 0, nt_call ? 1 : 0, v_num, tag_num);
+
+    /* node_api_set_prototype & node_api_create_object_with_properties. */
+    napi_value proto = NULL, k_a = NULL, v_a = NULL, built = NULL, target = NULL, read_a = NULL;
+    int32_t a_val = 0;
+    node_api_create_property_key_utf8(env, "a", 1, &k_a);
+    napi_create_int32(env, 9, &v_a);
+    node_api_create_object_with_properties(env, NULL, &k_a, &v_a, 1, &proto);
+    napi_create_object(env, &target);
+    node_api_set_prototype(env, target, proto);
+    napi_get_named_property(env, target, "a", &read_a);
+    napi_get_value_int32(env, read_a, &a_val);
+    napi_value null_val = NULL;
+    napi_get_null(env, &null_val);
+    node_api_create_object_with_properties(env, null_val, &k_a, &v_a, 1, &built);
+    napi_value built_proto = NULL;
+    napi_valuetype bp_type = napi_undefined;
+    napi_get_prototype(env, built, &built_proto);
+    napi_typeof(env, built_proto, &bp_type);
+    printf("p7 proto a=%d null_proto=%d\n", a_val, (int)bp_type);
+
+    /* Promises & deferreds. */
+    napi_deferred def_ok = NULL, def_err = NULL;
+    napi_value prom_ok = NULL, prom_err = NULL;
+    bool is_p1 = false, is_p2 = true;
+    napi_create_promise(env, &def_ok, &prom_ok);
+    napi_create_promise(env, &def_err, &prom_err);
+    napi_is_promise(env, prom_ok, &is_p1);
+    napi_is_promise(env, plain, &is_p2);
+    napi_resolve_deferred(env, def_ok, arg42);
+    napi_reject_deferred(env, def_err, k_a);
+    napi_set_named_property(env, exports, "p7Ok", prom_ok);
+    napi_set_named_property(env, exports, "p7Err", prom_err);
+    printf("p7 promise is=%d non=%d\n", is_p1 ? 1 : 0, is_p2 ? 1 : 0);
+
+    /* Instance data, cleanup hooks, external memory, filename, keys & ext strings. */
+    int idata = 55;
+    void *got_idata = NULL;
+    napi_set_instance_data(env, &idata, NULL, NULL);
+    napi_get_instance_data(env, &got_idata);
+    napi_add_env_cleanup_hook(env, p7_cleanup_noop, &idata);
+    napi_remove_env_cleanup_hook(env, p7_cleanup_noop, &idata);
+    napi_async_cleanup_hook_handle ah = NULL;
+    napi_add_async_cleanup_hook(env, NULL, NULL, &ah); /* invalid_arg check */
+    int64_t mem1 = 0, mem2 = 0;
+    napi_adjust_external_memory(env, 1024, &mem1);
+    napi_adjust_external_memory(env, -1024, &mem2);
+    const char *mod_file = NULL;
+    napi_status s_fn = node_api_get_module_file_name(env, &mod_file);
+    napi_value kl = NULL, ku16 = NULL, es1 = NULL, es16 = NULL;
+    char lbuf[4] = "hey";
+    char16_t ubuf[3] = {'o', 'k', 0};
+    int fin_count = 0;
+    bool c1 = false, c2 = false;
+    node_api_create_property_key_latin1(env, "lat", 3, &kl);
+    node_api_create_property_key_utf16(env, ubuf, 2, &ku16);
+    node_api_create_external_string_latin1(env, lbuf, 3, p7_ext_str_fin, &fin_count, &es1, &c1);
+    node_api_create_external_string_utf16(env, ubuf, 2, p7_ext_str_fin, &fin_count, &es16, &c2);
+    char out1[8] = {0}, out2[8] = {0};
+    size_t len1 = 0, len2 = 0;
+    napi_get_value_string_utf8(env, es1, out1, sizeof out1, &len1);
+    napi_get_value_string_utf8(env, es16, out2, sizeof out2, &len2);
+    printf("p7 env idata=%d mem_delta=%lld fn=%d(%d) ext=%s,%s\n", got_idata == &idata ? 1 : 0,
+           (long long)(mem1 - mem2), (int)s_fn, (mod_file != NULL && mod_file[0] != '\0') ? 1 : 0,
+           out1, out2);
   }
 
   fflush(stdout);

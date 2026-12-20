@@ -36,6 +36,18 @@ describe("runtime feature snapshots", () => {
     expr: { kind: "libCall" as const, fn, args: [], type: VOID, loc },
   });
 
+  test("an addon program selects the buffer views registry", () => {
+    // A loaded addon can detach any buffer the program holds a view over,
+    // so the program links the registry that keeps those views correct even
+    // when nothing else in it mentions a buffer mutation.
+    const mod = module();
+    mod.functions[0]!.body.push(call("process.dlopen"));
+    expect(moduleRuntimeFeatures(mod)).toMatchObject({ napi: true, mutableBuffers: true });
+    const plain = module();
+    plain.functions[0]!.body.push(call("console.log"));
+    expect(moduleRuntimeFeatures(plain).mutableBuffers).toBe(false);
+  });
+
   const readConstructor = (name: string): IrStmt => ({
     kind: "exprStmt",
     loc,

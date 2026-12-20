@@ -16202,10 +16202,13 @@ static ScrDyn *scr_dyn_symbol_proxy_own_descriptor_held(const ScrDyn *proxy, con
     return out;
   }
   if (target == NULL || proxy->v.proxy.target == NULL) {
-    /* A handler getter revoked the proxy before the trap ran. */
+    /* A handler getter revoked the proxy before the trap ran. Only the native
+     * proxy can be revoked, and only that build defines the reported error. */
     scr_dyn_release(target);
     scr_dyn_release(trap);
+#ifdef SCR_NATIVE_PROXY
     scr_dyn_proxy_revoked("getOwnPropertyDescriptor");
+#endif
     return NULL;
   }
   ScrDyn *args[] = { target, (ScrDyn *)key };

@@ -6268,6 +6268,15 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // their own `ScriptcBufferView`, so the Node signatures a program never
   // wrote do not change shape with it.
   if (isLibInterface("ArrayBufferView")) return DYN;
+  // The ambient view shape (scriptc-web-streams.d.ts) is that same supertype
+  // under another name: the containment a typed array or DataView has, a
+  // program can spell, and `node:sqlite`'s `SQLInputValue` does
+  // (`null | number | bigint | string | ScriptcBufferView`). It gets the
+  // same answer for the same reason: the checked-dynamic value, whose
+  // `buffer`/`byteLength`/`byteOffset` reads reach the native view it
+  // holds. Builtin signatures lower their view argument at the call, but a
+  // program's own type can carry the name.
+  if (isStdlibInterface("ScriptcBufferView")) return DYN;
   if (isStdlibInterface("Uint8Array")) return bytesOf("u8");
   if (isStdlibInterface("Uint32Array")) return bytesOf("u32");
   if (isStdlibInterface("Uint8ClampedArray")) return bytesOf("u8c");

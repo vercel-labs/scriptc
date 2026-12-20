@@ -13405,6 +13405,7 @@
         "tests": [
           "tests/corpus/cluster-disconnect-primary.cjs",
           "tests/corpus/cluster-fork-lifecycle.cjs",
+          "tests/corpus/cluster-listening.cjs",
           "tests/corpus/cluster-settings-policy.cjs",
           "tests/corpus/cluster-worker-marker/main.ts"
         ]
@@ -13432,6 +13433,7 @@
         "status": "partial",
         "evidence": "compiler-feature:cluster.Worker",
         "tests": [
+          "tests/corpus/cluster-listening.cjs",
           "tests/corpus/cluster-fork-lifecycle.cjs",
           "tests/corpus/cluster-settings-policy.cjs",
           "tests/corpus/cluster-worker-marker/main.ts",
@@ -13771,8 +13773,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:cluster"
+        "status": "partial",
+        "evidence": "compiler-feature:cluster.'listening'",
+        "tests": [
+          "tests/corpus/cluster-listening.cjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -14258,8 +14263,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:cluster"
+        "status": "partial",
+        "evidence": "compiler-feature:cluster.'listening'",
+        "tests": [
+          "tests/corpus/cluster-listening.cjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -35246,6 +35254,7 @@
           "tests/corpus/crypto-kdf-arguments.cjs",
           "tests/corpus/crypto-sign-callback-types.ts",
           "tests/corpus/dgram-bind-fd.ts",
+          "tests/corpus/error-codes-dns-set-servers-urlpattern.mjs",
           "tests/corpus/error-stack-frames.ts",
           "tests/corpus/error-stack-limit.ts",
           "tests/corpus/fs-dir-dispose.ts",
@@ -35289,6 +35298,10 @@
           "tests/corpus/sqlite-errors.ts",
           "tests/corpus/sqlite-value-types.ts",
           "tests/corpus/stream-end-already-finished.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-unreflected.mjs",
+          "tests/corpus/stream-to-async-streamable-unreflected.ts",
           "tests/corpus/tls-check-server-identity.ts",
           "tests/corpus/web-stream-readable-untyped.mjs",
           "tests/corpus/worker-cpu-usage.ts",
@@ -35296,7 +35309,6 @@
           "tests/corpus/zlib-codec-invalid-params.cjs",
           "tests/corpus/zstd-compress.cjs",
           "tests/diagnostics/compat-absent-node-apis.ts",
-          "tests/diagnostics/compat-absent-web-globals.ts",
           "tests/fixtures/node-test/cases/ctx-plan-options.ts",
           "tests/fixtures/node-types/terminal-error-fields.ts",
           "tests/harness/project-config.test.ts",
@@ -37486,8 +37498,11 @@
       "anchor": "err_dns_set_servers_failed",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_DNS_SET_SERVERS_FAILED"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_DNS_SET_SERVERS_FAILED",
+        "tests": [
+          "tests/corpus/error-codes-dns-set-servers-urlpattern.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -40058,10 +40073,10 @@
       "anchor": "err_invalid_url_pattern",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:errors.ERR_INVALID_URL_PATTERN",
         "tests": [
-          "tests/diagnostics/compat-absent-web-globals.ts"
+          "tests/corpus/error-codes-dns-set-servers-urlpattern.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -41787,8 +41802,14 @@
       "anchor": "err_stream_iter_missing_flag",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_STREAM_ITER_MISSING_FLAG"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_STREAM_ITER_MISSING_FLAG",
+        "tests": [
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-unreflected.mjs",
+          "tests/corpus/stream-to-async-streamable-unreflected.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -94924,6 +94945,8 @@
           "tests/corpus/stream-reader-iterator.mjs",
           "tests/corpus/stream-set-default-hwm.ts",
           "tests/corpus/stream-set-encoding-hwm.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
           "tests/corpus/stream-web-predicates-js.cjs",
           "tests/corpus/stream-web-predicates.ts",
           "tests/corpus/stream-wrap.ts",
@@ -97375,8 +97398,12 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:stream"
+        "status": "partial",
+        "evidence": "compiler-feature:stream.readable",
+        "tests": [
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs"
+        ]
       },
       "anchorSource": "exact"
     },

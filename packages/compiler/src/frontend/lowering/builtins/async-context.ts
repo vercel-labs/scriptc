@@ -9,6 +9,7 @@ import {
   DYN,
   F64,
   type IrExpr,
+  type IrStmt,
   RUNTIME_EMITTER_CLASS,
   STRING,
   type SrcLoc,
@@ -941,9 +942,13 @@ export function lowerEventEmitterAsyncResourceConstruction(
   const args = expr.arguments?.nodes ?? [];
   if (args.some(ts.isSpreadElement))
     lowerer.noLowering("EventEmitterAsyncResource construction with spread arguments", expr);
+  const receiver =
+    ts.isPropertyAccessExpression(expr.expression) && !ts.isIdentifier(expr.expression.expression)
+      ? lowerer.lowerExpr(expr.expression.expression)
+      : null;
   const options =
     args[0] !== undefined ? lowerDiagnosticsMessage(lowerer, args[0]!) : dynUndefinedExpr(loc);
-  return withIgnoredArguments(lowerer, [options], args.slice(1), ([staged]) => {
+  const built = withIgnoredArguments(lowerer, [options], args.slice(1), ([staged]) => {
     const resource = lowerer.declareHiddenLocal("%asyncResource", DYN);
     return {
       kind: "seqExpr",
@@ -975,6 +980,11 @@ export function lowerEventEmitterAsyncResourceConstruction(
       loc,
     };
   });
+  if (receiver === null || receiver.kind === "unitLit") return built;
+  const position: IrStmt = { kind: "exprStmt", expr: receiver, loc };
+  return built.kind === "seqExpr"
+    ? { ...built, stmts: [position, ...built.stmts] }
+    : { kind: "seqExpr", stmts: [position], result: built, type: built.type, loc };
 }
 
 /** `emitter.asyncId`, `emitter.triggerAsyncId` and `emitter.asyncResource`:

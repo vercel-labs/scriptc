@@ -653,7 +653,7 @@ function writeRefusals(snapshot) {
   writeFileSync(publishedRefusalsPath, rendered);
 }
 
-function publicDetail(tier) {
+function publicDetail(tier, signature) {
   const source = tier.evidence ?? "";
   if (source === "derived:descendants") return "Derived from the exact API rows in this chapter.";
   if (tier.status === "island-served")
@@ -1056,6 +1056,9 @@ function publicDetail(tier) {
     ) {
       return "Runs the operator over a readable's chunks with Node's concurrency, highWaterMark, signal and AbortSignal options, written inline or passed as a value, settling, rejecting and cleaning up as Node does.";
     }
+    if (signature === "`readable[Symbol.for('Stream.toAsyncStreamable')]()`") {
+      return "The member exists on every readable and its call throws Node's ERR_STREAM_ITER_MISSING_FLAG, exactly as Node does in a process without --experimental-stream-iter, which a compiled binary cannot pass; the flagged stream/iter async iteration itself remains unsupported.";
+    }
     if (
       source.startsWith("compiler-feature:stream.") ||
       source.startsWith("compiler-feature:webstreams.")
@@ -1177,6 +1180,9 @@ function publicDetail(tier) {
       return tier.status === "supported"
         ? "The AsyncResource the emitter carries: its asyncId, triggerAsyncId and handle, the manual emitDestroy, and the emit that runs inside its scope."
         : "Construction (the name string, the options object and Node's shorthand) and the emit that runs inside the carried AsyncResource's scope are implemented; the instance is the runtime emitter, so its own class test and subclassing remain refused.";
+    }
+    if (source === "compiler-feature:cluster.'listening'") {
+      return "Reports each successful TCP, HTTP or UDP bind from a worker to the primary, which emits Worker 'listening' with Node's address, port and addressType before cluster's own; a Unix-socket listen, or one requested with reusePort or exclusive, stays local, and cluster-namespace listeners are not bound to a this value.";
     }
     if (source === "compiler-feature:perf_hooks.histogram") {
       return "The event-loop histogram is disposable: [Symbol.dispose] disables it and answers nothing, so a `using` declaration disables it when the scope ends.";
@@ -1482,7 +1488,7 @@ function publicSnapshot(snapshot) {
       nodeStability: row.nodeStability,
       static: {
         status: row.static.status,
-        detail: publicDetail(row.static),
+        detail: publicDetail(row.static, row.signature),
         verification: verificationBasis(row.static),
       },
     })),

@@ -421,12 +421,6 @@
  },
  {
   "file": "scr_dyn_builtin_stream.c",
-  "function": "bcs_need",
-  "message": "stream method '%s' on an object without stream state is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_dyn_builtin_stream.c",
   "function": "bcs_event_name",
   "message": "symbol event names on a constructor-function stream are not supported yet",
   "code": "SC2020"

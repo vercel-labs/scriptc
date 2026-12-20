@@ -456,6 +456,7 @@ double scr_file_handle_write_str(ScrFileHandle *h, ScrStr *data,
 
 ScrStr *scr_file_handle_read_file(ScrFileHandle *h) {
   if (!scr_file_handle_require_open(h)) return NULL;
+  if (!scr_fs_read_size_ok(h->fd, false)) return NULL;
   return scr_fs_read_fd((double)h->fd);
 }
 
@@ -605,7 +606,7 @@ ScrPromise *scr_file_handle_read_file_promise(ScrFileHandle *h,
   /* Node checks the handle before it validates the options, then decodes
    * the bytes with the encoding the record named (utf8 by default). */
   if (!scr_file_handle_require_open(h)) return scr_promise_settled_str(NULL);
-  return scr_promise_settled_str(scr_fs_read_fd_encoded((double)h->fd, encoding));
+  return scr_promise_settled_str(scr_fs_read_fd_encoded_checked((double)h->fd, encoding));
 }
 
 ScrPromise *scr_file_handle_read_file_bytes_promise(ScrFileHandle *h,

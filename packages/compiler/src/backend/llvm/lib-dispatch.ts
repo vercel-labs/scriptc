@@ -17,6 +17,7 @@ import { nodeThrowExpr } from "../../ir/build.js";
 import { MAY_THROW_LIB_FNS } from "../../ir/builtin-effects.js";
 import { BYTES_ELEMENT_SIZE, F64, type IrExpr, type IrType } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
+import { libFnSignature } from "../../ir/builtin-signatures.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import { emitJsLibCall } from "./jsval.js";
 import { classCaseEntries } from "../../ir/class-case.js";
@@ -1414,7 +1415,7 @@ export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
   if (e.fn === "assert.sameValue")
     return { name: emitSameValueF64(host, args[0]!.name, args[1]!.name), type: e.type };
   const callArgs = args;
-  if (e.type.kind === "date") {
+  if (e.type.kind === "date" && libFnSignature(e.fn)?.result.kind === "date") {
     const ms = emitSymbolLibCall(host, { ...e, type: F64 }, sym, callArgs);
     host.declare(`declare ptr @scr_date_new(double)`);
     const date = B.tmp();
@@ -1657,10 +1658,17 @@ function emitTypedRegexReplace(host: LlvmEmitterContext, e: LibCallExpr): LlValu
 export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   if (USES_TIMERS_LIB_FNS.has(e.fn)) host.usesTimers = true;
   /* A stream constructed in the main body completes its open on the loop
-   * and emits from there: the loop must run even with no other async work. */
-  if (e.fn === "fs.utf8StreamNew") host.needsLoop = true;
-  if (e.fn === "assert.rejectsValue") host.needsLoop = true;
-  if (e.fn === "webcrypto.keyObjectFrom" || e.fn === "webcrypto.keyObjectToCryptoKey")
+   * and emits from there, a Node-API addon can create promises, queue async
+   * work or call threadsafe functions, and a typed assert.rejects waits on
+   * the loop, so the loop must run even with no other async work in the JS
+   * caller. WebCrypto KeyObject conversions await the loop too. */
+  if (
+    e.fn === "fs.utf8StreamNew" ||
+    e.fn === "process.dlopen" ||
+    e.fn === "assert.rejectsValue" ||
+    e.fn === "webcrypto.keyObjectFrom" ||
+    e.fn === "webcrypto.keyObjectToCryptoKey"
+  )
     host.needsLoop = true;
   // A Promise static with a foreign constructor creates promises whose
   // jobs and unhandled-rejection accounting need the event loop.

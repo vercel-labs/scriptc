@@ -736,6 +736,10 @@ typedef struct {
   size_t len;
   size_t cap;
   bool all_num; /* every entry so far flagged numeric (grouping order) */
+  /* A child render failed (its sorted comparator threw) after this frame
+   * opened: the frame holds no usable entries and the failure must reach the
+   * render's caller instead of being laid out around a missing entry. */
+  bool failed;
   const void *seen; /* the value this frame pushed on the seen stack, or NULL */
   size_t indent; /* the indentation this frame added (2, or 3 as an object property under compact true) */
 } InspFrame;
@@ -830,6 +834,7 @@ void scr_insp_begin(double recurse) {
   f->len = 0;
   f->cap = 0;
   f->all_num = true;
+  f->failed = false;
   f->seen = NULL;
   g_cur_depth = recurse;
   f->indent = 2;
@@ -856,6 +861,13 @@ static void insp_frame_pop(void) {
  * padStart/padEnd order. */
 void scr_insp_entry(ScrStr *s, bool is_num) {
   InspFrame *f = insp_top();
+  /* A child render answers NULL with the exception pending. The entry is not
+   * stored: the frame is marked failed so its own end drops it and answers
+   * NULL, and the failure walks up the frame stack the same way. */
+  if (s == NULL) {
+    f->failed = true;
+    return;
+  }
   if (f->len == f->cap) {
     f->cap = f->cap ? f->cap * 2 : 8;
     f->items = realloc(f->items, f->cap * sizeof(ScrStr *));
@@ -1197,10 +1209,107 @@ static bool insp_below_break_length(InspFrame *f, size_t start, const ScrStr *ba
  * (grid grouping applies); trailing_more marks a "... N more items" tail
  * entry (excluded from the grid); sort_tail is the number of trailing
  * entries sorted, or INSP_SORT_ALL for the whole frame. */
+static ScrStr *insp_promise_rejected_entry(ScrStr *text) {
+  ScrStr *tag = insp_styled_lit("<rejected>", 10, INSP_SPECIAL);
+  InspBuf eb = {0};
+  ib_str(&eb, tag);
+  scr_str_release(tag);
+  ib_char(&eb, ' ');
+  ib_bytes(&eb, text->data, text->len);
+  scr_str_release(text);
+  return ib_take(&eb);
+}
+
+static ScrStr *insp_promise_braced(ScrStr *entry, double recurse) {
+  scr_insp_entry(entry, false);
+  ScrStr *base = scr_str_new("", 0);
+  ScrStr *b0 = scr_str_new("Promise {", 9);
+  ScrStr *b1 = scr_str_new("}", 1);
+  ScrStr *out = scr_insp_end(base, b0, b1, recurse + 1, false, false);
+  scr_str_release(base);
+  scr_str_release(b0);
+  scr_str_release(b1);
+  return out;
+}
+
+static ScrStr *insp_promise_finish(ScrPromise *p, ScrStr *entry, double recurse) {
+  ScrStr *out = insp_promise_braced(entry, recurse);
+  if (p == NULL) return out;
+  ScrStr *wrapped = scr_insp_ref_wrap(p, out);
+  scr_str_release(out);
+  return wrapped;
+}
+
+static void insp_promise_abandon(ScrPromise *p) {
+  insp_frame_pop();
+  if (p != NULL && g_nseen > 0 && g_seen[g_nseen - 1].ptr == p) g_nseen--;
+}
+
+static ScrStr *insp_promise_pending_body(double recurse) {
+  scr_insp_begin(recurse + 1);
+  ScrStr *entry = insp_styled_lit("<pending>", 9, INSP_SPECIAL);
+  ScrStr *out = insp_promise_finish(NULL, entry, recurse);
+  scr_str_release(entry);
+  return out;
+}
+
+bool scr_insp_promise_blocks(ScrPromise *p, double recurse, double depth) {
+  if (recurse == 0 && g_insp_hold_seen == 0) insp_circ_reset();
+  if (scr_insp_circ_check(p) > 0) return true;
+  if (recurse > depth) return true;
+  scr_insp_begin(recurse + 1);
+  scr_insp_seen_push(p);
+  return false;
+}
+
+ScrStr *scr_insp_promise_blocked(ScrPromise *p, double recurse, double depth) {
+  double circular = scr_insp_circ_check(p);
+  if (circular > 0) return scr_insp_circular(circular);
+  (void)depth;
+  return insp_styled_lit("[Promise]", 9, INSP_SPECIAL);
+}
+
+ScrStr *scr_insp_promise_fulfilled(ScrPromise *p, ScrStr *body, double recurse, double depth) {
+  (void)depth;
+  if (body == NULL || scr_exc_pending()) {
+    insp_promise_abandon(p);
+    return NULL;
+  }
+  return insp_promise_finish(p, body, recurse);
+}
+
+ScrStr *scr_insp_promise_rejected(ScrPromise *p, double recurse, double depth) {
+  if (scr_insp_promise_blocks(p, recurse, depth))
+    return scr_insp_promise_blocked(p, recurse, depth);
+  ScrDyn *reason = scr_promise_reason_dyn(p);
+  ScrStr *text = scr_insp_dyn(reason, recurse + 1, depth);
+  scr_dyn_release(reason);
+  if (!text || scr_exc_pending()) {
+    if (text) scr_str_release(text);
+    insp_promise_abandon(p);
+    return NULL;
+  }
+  ScrStr *entry = insp_promise_rejected_entry(text);
+  ScrStr *out = insp_promise_finish(p, entry, recurse);
+  scr_str_release(entry);
+  return out;
+}
+
+ScrStr *scr_insp_promise_pending(ScrPromise *p, double recurse, double depth) {
+  if (recurse == 0 && g_insp_hold_seen == 0) insp_circ_reset();
+  if (scr_insp_circ_check(p) > 0 || recurse > depth)
+    return scr_insp_promise_blocked(p, recurse, depth);
+  return insp_promise_pending_body(recurse);
+}
+
 static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurse, bool array_extras,
                              bool trailing_more, size_t sort_tail) {
   size_t frame_idx = g_nframes - 1;
   InspFrame *f = &g_frames[frame_idx];
+  if (f->failed) {
+    insp_frame_drop();
+    return NULL;
+  }
   g_indent -= f->indent;
   if (g_sorted && f->len > 1) {
     size_t from = 0;
@@ -4724,9 +4833,12 @@ void scr_insp_register_custom(ScrStr *type_key, ScrDyn *fn) {
 }
 
 static ScrDyn *insp_custom_class_fn(const ScrDyn *d) {
-  for (size_t i = 0; i < g_ncustom_classes; i++)
-    if (strcmp(g_custom_classes[i].type_key, d->v.typed_ref.type_key) == 0)
-      return g_custom_classes[i].fn;
+  const char *keys[2] = {scr_dyn_typed_ref_class_key(d), d->v.typed_ref.type_key};
+  for (size_t k = 0; k < 2; k++) {
+    if (!keys[k]) continue;
+    for (size_t i = 0; i < g_ncustom_classes; i++)
+      if (strcmp(g_custom_classes[i].type_key, keys[k]) == 0) return g_custom_classes[i].fn;
+  }
   return NULL;
 }
 
@@ -5849,14 +5961,13 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         scr_str_release(text);
         return scr_str_new("", 0);
       }
+      if (pending) return insp_promise_pending_body(recurse);
       size_t seen_before = g_nseen;
       g_pending_seen = p;
       scr_insp_begin(recurse + 1);
       g_pending_seen = NULL;
       ScrStr *entry;
-      if (pending) {
-        entry = insp_styled_lit("<pending>", 9, INSP_SPECIAL);
-      } else {
+      {
         ScrStr *text = insp_dyn_walk(value, recurse + 1, depth);
         scr_dyn_release(value);
         if (!text) {
@@ -5864,28 +5975,10 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
           if (g_nseen > seen_before) g_nseen = seen_before;
           return NULL;
         }
-        if (rejected) {
-          ScrStr *tag = insp_styled_lit("<rejected>", 10, INSP_SPECIAL);
-          InspBuf eb = {0};
-          ib_str(&eb, tag);
-          scr_str_release(tag);
-          ib_char(&eb, ' ');
-          ib_bytes(&eb, text->data, text->len);
-          scr_str_release(text);
-          entry = ib_take(&eb);
-        } else {
-          entry = text;
-        }
+        entry = rejected ? insp_promise_rejected_entry(text) : text;
       }
-      scr_insp_entry(entry, false);
+      ScrStr *out = insp_promise_braced(entry, recurse);
       scr_str_release(entry);
-      ScrStr *base = scr_str_new("Promise", 7);
-      ScrStr *b0 = scr_str_new("{", 1);
-      ScrStr *b1 = scr_str_new("}", 1);
-      ScrStr *out = scr_insp_end(base, b0, b1, recurse + 1, false, false);
-      scr_str_release(base);
-      scr_str_release(b0);
-      scr_str_release(b1);
       if (g_nseen > seen_before) g_nseen = seen_before;
       return out;
     }

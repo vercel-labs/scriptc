@@ -4642,6 +4642,7 @@ function validateFunction(
     // whose element signature the event (a literal at the call site)
     // selects; their own check below requires a func array.
     const variableResult =
+      e.fn === "promise.payloadRef" ||
       e.fn === "net.serverListeners" ||
       e.fn === "http.serverListeners" ||
       // The typed encodeInto answers the call site's own { read, written }

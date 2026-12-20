@@ -6,6 +6,8 @@ A WebAssembly module lets a web page or another application call functions writt
 
 You build a module in library mode, with `SCRIPTC_TARGET=wasm32-wasi` and `scriptc build --lib --profile`. The result is a WASI Preview 1 reactor: a `.wasm` file with callable exports, named imports for host callbacks, and its own memory. Your application loads the module, supplies its imports, calls its exports, and handles events, scheduling, and rendering.
 
+Module builds with `SCRIPTC_TARGET=wasm32-wasip2` are refused: a library's host-callback imports and named exports would need a WIT world for the profile, and the preview1 adapter only describes the CLI world. Build the `wasm32-wasi` reactor and load it with a WASI Preview 1 host. See [Platform Support](/docs/platforms#webassembly-wasi-0-2-components) for the component target's executable output.
+
 Module builds need [zig](https://ziglang.org) and the `@scriptc/runtime-wasm32-wasi` runtime pack in your project, at the same version as `scriptc --version`. See [Cross-compile](/docs/platforms#cross-compilation-via-zig).
 
 ```console

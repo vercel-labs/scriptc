@@ -14,68 +14,27 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile, rename, rm } from "node:fs/promises";
-import { basename, dirname, join, normalize, sep } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
-import { NativeCodegenError } from "./native-codegen-core.js";
 import { subprocessFailureDetail } from "./native/process.js";
 import { RuntimePackError, type RuntimePackSelection } from "./runtime-pack.js";
+import {
+  WASI_ADAPTER_MANIFEST,
+  WASM_TOOLS_TESTED_VERSION,
+  missingWasmToolsError,
+  parseWasiAdapterEntry,
+  temporaryComponentPath,
+  wasmToolsCommand,
+  wasmToolsComponentArgs,
+  wasmToolsFailedError,
+  type WasiComponentAdapter,
+  type WasiComponentKind,
+} from "./wasi-component-core.js";
 
 const execFileAsync = promisify(execFile);
 
-export type WasiComponentKind = "command" | "reactor";
-
-/** Directory and manifest, relative to the runtime pack's package root. */
-const ADAPTER_DIRECTORY = "wasi-adapters";
-const ADAPTER_MANIFEST = `${ADAPTER_DIRECTORY}/adapters.json`;
-
-/** The wasm-tools release this target is tested with. Older releases may
- * understand an earlier `wasi:*` world; the diagnostic names this one. */
-export const WASM_TOOLS_TESTED_VERSION = "1.264.0";
-
-interface AdapterManifestEntry {
-  path: string;
-  size: number;
-  sha256: string;
-}
-
-interface AdapterManifest {
-  schema: string;
-  wasmtime: string;
-  adapters: Record<string, AdapterManifestEntry>;
-}
-
-export interface WasiComponentAdapter {
-  kind: WasiComponentKind;
-  path: string;
-  sha256: string;
-  /** The wasmtime release the adapter was built for, from the manifest. */
-  wasmtime: string;
-}
-
-function adapterEntry(manifest: AdapterManifest, kind: WasiComponentKind): AdapterManifestEntry {
-  const entry = manifest.adapters?.[kind];
-  if (
-    typeof manifest.wasmtime !== "string" ||
-    typeof entry?.path !== "string" ||
-    normalize(entry.path).split(sep).join("/") !== `${ADAPTER_DIRECTORY}/${basename(entry.path)}`
-  ) {
-    throw new RuntimePackError(
-      `WASI component adapter manifest has no valid ${kind} entry: ${ADAPTER_MANIFEST}`,
-      "invalid",
-    );
-  }
-  if (
-    !Number.isSafeInteger(entry.size) ||
-    entry.size <= 0 ||
-    !/^[0-9a-f]{64}$/.test(entry.sha256)
-  ) {
-    throw new RuntimePackError(
-      `WASI component adapter manifest has no valid ${kind} entry: ${ADAPTER_MANIFEST}`,
-      "invalid",
-    );
-  }
-  return entry;
-}
+export { WASM_TOOLS_TESTED_VERSION, wasmToolsCommand };
+export type { WasiComponentAdapter, WasiComponentKind };
 
 /** The verified adapter file for a component kind. The bytes are read and
  * hashed on every call, so a cache, package manager, or user edit that
@@ -85,18 +44,16 @@ export async function selectWasiComponentAdapter(
   kind: WasiComponentKind,
 ): Promise<WasiComponentAdapter> {
   const packageName = pack.manifest.package;
-  let manifest: AdapterManifest;
+  let manifestText: string;
   try {
-    manifest = JSON.parse(
-      await readFile(join(pack.root, ADAPTER_MANIFEST), "utf8"),
-    ) as AdapterManifest;
+    manifestText = await readFile(join(pack.root, WASI_ADAPTER_MANIFEST), "utf8");
   } catch {
     throw new RuntimePackError(
-      `could not read ${packageName}/${ADAPTER_MANIFEST}: reinstall @scriptc/runtime-wasm32-wasi at the same version as scriptc`,
+      `could not read ${packageName}/${WASI_ADAPTER_MANIFEST}: reinstall @scriptc/runtime-wasm32-wasi at the same version as scriptc`,
       "invalid",
     );
   }
-  const entry = adapterEntry(manifest, kind);
+  const { entry, wasmtime } = parseWasiAdapterEntry(manifestText, packageName, kind);
   const path = join(pack.root, entry.path);
   let bytes: Buffer;
   try {
@@ -116,14 +73,7 @@ export async function selectWasiComponentAdapter(
       "invalid",
     );
   }
-  return { kind, path, sha256: entry.sha256, wasmtime: manifest.wasmtime };
-}
-
-/** The wasm-tools invocation scriptc runs: SCRIPTC_WASM_TOOLS, or the
- * wasm-tools on PATH. */
-export function wasmToolsCommand(env: NodeJS.ProcessEnv = process.env): string {
-  const explicit = env["SCRIPTC_WASM_TOOLS"];
-  return explicit === undefined || explicit === "" ? "wasm-tools" : explicit;
+  return { kind, path, sha256: entry.sha256, wasmtime };
 }
 
 /** Wrap the linked preview1 module at modulePath into a WASI 0.2 component,
@@ -138,37 +88,19 @@ export async function wrapWasiComponent(options: {
   const env = options.env ?? process.env;
   const adapter = await selectWasiComponentAdapter(options.pack, options.kind);
   const command = wasmToolsCommand(env);
-  const temporary = join(
-    dirname(options.modulePath),
-    `.${basename(options.modulePath)}.${process.pid}.component.wasm`,
-  );
+  const temporary = temporaryComponentPath(options.modulePath);
   try {
     await execFileAsync(
       command,
-      [
-        "component",
-        "new",
-        options.modulePath,
-        "--adapt",
-        `wasi_snapshot_preview1=${adapter.path}`,
-        "-o",
-        temporary,
-      ],
+      wasmToolsComponentArgs(options.modulePath, adapter.path, temporary),
       { env, maxBuffer: 16 * 1024 * 1024 },
     );
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => undefined);
     if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
-      throw new NativeCodegenError(
-        "SC3004",
-        `wasm32-wasip2 builds wrap the linked WASI Preview 1 module into a component with wasm-tools, and no wasm-tools executable was found.\n` +
-          `Install wasm-tools ${WASM_TOOLS_TESTED_VERSION} or newer from https://github.com/bytecodealliance/wasm-tools and put it on PATH, or set SCRIPTC_WASM_TOOLS to its path.`,
-      );
+      throw missingWasmToolsError();
     }
-    throw new NativeCodegenError(
-      "SC3004",
-      `wasm-tools component new failed for ${basename(options.modulePath)}:\n${subprocessFailureDetail(error)}`,
-    );
+    throw wasmToolsFailedError(options.modulePath, subprocessFailureDetail(error));
   }
   try {
     await rename(temporary, options.modulePath);

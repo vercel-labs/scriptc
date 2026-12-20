@@ -1,9 +1,5 @@
 import { expect, test } from "vitest";
-import {
-  wasmtimeCommand,
-  wasmtimeComponentRun,
-  wasmtimeMissingMessage,
-} from "./wasmtime-run.js";
+import { wasmtimeCommand, wasmtimeComponentRun, wasmtimeMissingMessage } from "./wasmtime-run.js";
 
 test("maps the guest filesystem and environment like the preview1 runner", () => {
   const component = wasmtimeComponentRun(

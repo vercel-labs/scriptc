@@ -8,6 +8,10 @@ import {
   wrapWasiComponent,
   wasmToolsCommand,
 } from "./wasi-component.js";
+import {
+  selectNativeWasiComponentAdapter,
+  wrapNativeWasiComponent,
+} from "./wasi-component-native.js";
 import { NativeCodegenError } from "./native-codegen-core.js";
 import type { RuntimePackSelection } from "./runtime-pack.js";
 
@@ -93,5 +97,38 @@ describe("the WASI 0.2 component adapter", () => {
     expect((failure as NativeCodegenError).message).toContain("wasm-tools 1.264.0");
     // The linked module is untouched when the wrap cannot run.
     expect(await readFile(modulePath)).toEqual(Buffer.from("\0asm"));
+  });
+
+  test("the synchronous native adapter helper verifies bytes and reports missing wasm-tools", async () => {
+    const { pack, root, path } = await fixture();
+    expect(selectNativeWasiComponentAdapter(root, pack.manifest.package, "command")).toMatchObject({
+      kind: "command",
+      path: join(root, path),
+      wasmtime: "50.0.0",
+    });
+
+    const modulePath = join(root, "program.wasm");
+    await writeFile(modulePath, Buffer.from("\0asm"));
+    let failure: unknown;
+    try {
+      wrapNativeWasiComponent({
+        packRoot: root,
+        packageName: pack.manifest.package,
+        kind: "command",
+        modulePath,
+        env: { SCRIPTC_WASM_TOOLS: join(root, "missing-wasm-tools") },
+      });
+    } catch (error: unknown) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(NativeCodegenError);
+    expect((failure as NativeCodegenError).diagnosticCode).toBe("SC3004");
+    expect((failure as NativeCodegenError).message).toContain("wasm-tools 1.264.0");
+    expect(await readFile(modulePath)).toEqual(Buffer.from("\0asm"));
+
+    await writeFile(join(root, path), Buffer.from("tampered adapter"));
+    expect(() => selectNativeWasiComponentAdapter(root, pack.manifest.package, "command")).toThrow(
+      /pinned SHA-256/,
+    );
   });
 });

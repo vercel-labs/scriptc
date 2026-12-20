@@ -1045,6 +1045,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_typeof(napi_env env, napi_value 
   case SCR_DYN_BIGINT:
     *result = napi_bigint;
     break;
+  case SCR_DYN_HANDLE:
+    /* A value napi_create_external made is napi_external; every other handle
+     * is an object, as it is in Node. */
+    *result = ((ScrDyn *)value)->v.handle.tag == SCR_DYNH_NAPI_EXTERNAL ? napi_external : napi_object;
+    break;
   default:
     *result = napi_object;
     break;

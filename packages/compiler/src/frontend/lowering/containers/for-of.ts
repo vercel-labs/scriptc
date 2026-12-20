@@ -4,7 +4,6 @@ import * as ts from "../../ts7/adapter.js";
 import type { Lowerer } from "../lowerer.js";
 import {
   BOOL,
-  CAUGHT,
   F64,
   type IrExpr,
   type IrMapIntrinsicMethod,
@@ -793,7 +792,7 @@ function lowerForOfMapOrSet(
     // entries skips its deleted prefix once (the walk would skip those
     // entries anyway), so a body that breaks after the first live entry
     // does not walk it again on every loop.
-    const passBody = needsClose ? body : exitBeforeReturns(body, exitStmt);
+    const passBody = body;
     const liveEntry = (): IrStmt => ({
       kind: "if",
       cond: iter("iterLive", [varRef(i.id, F64, loc)], BOOL),
@@ -855,7 +854,6 @@ function lowerForOfMapOrSet(
       ...(labels && { labels }),
       loc,
     };
-    const caught = needsClose ? null : lowerer.declareHiddenLocal("%iterexc", CAUGHT);
     return {
       kind: "block",
       body: [
@@ -892,12 +890,11 @@ function lowerForOfMapOrSet(
           : {
               kind: "tryCatch",
               tryBody: [loop],
-              catchBody: [exitStmt(), { kind: "rethrow", localId: caught!.id, loc }],
-              catchLocalId: caught!.id,
-              finallyBody: null,
+              catchBody: null,
+              catchLocalId: null,
+              finallyBody: [exitStmt()],
               loc,
             },
-        ...(needsClose ? [] : [exitStmt()]),
       ],
       loc,
     };

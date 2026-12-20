@@ -3,9 +3,19 @@ import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { type Lowerer, PoisonError } from "../lowerer.js";
 import { locOf } from "../../program.js";
 import { webAssemblyDiag } from "../../../diagnostics/diagnostic.js";
-import { BOOL, DYN, F64, STRING, type IrExpr } from "../../../ir/ir.js";
+import {
+  BOOL,
+  DYN,
+  F64,
+  STRING,
+  VOID,
+  type IrExpr,
+  type IrStmt,
+  type SrcLoc,
+} from "../../../ir/ir.js";
 import { dynUndefinedExpr } from "../../../ir/build.js";
 import { lowerDynObjectLiteral } from "../expressions/object-literals.js";
+import { lowerSpreadArgsCall } from "../call-arguments.js";
 import { stdlibGlobalNameOf } from "../surfaces.js";
 import { isWebAssemblyType } from "../../type-mapper.js";
 import { thenReader } from "../checked-promise-all.js";
@@ -17,19 +27,23 @@ import { programMayDefineThenables } from "../thenables.js";
  * native code (wasm/translate.ts) and found at run time by the SHA-256 of
  * their bytes (scr_wasm.c):
  *   - WebAssembly.compile, instantiate and validate calls, new
- *     WebAssembly.Module, Instance, Memory, Table and Global, and
- *     WebAssembly.Module.imports, exports and customSections lower to
- *     wasm.* libCalls; members of the values they produce (exports, memory
- *     buffers, globals, tables) dispatch through the native handles;
- *   - the classes called without `new` throw Node's TypeError
- *     (wasm.withoutNew);
+ *     WebAssembly.Module, Instance, Memory, Table, Global, Tag and
+ *     Exception, and WebAssembly.Module.imports, exports and
+ *     customSections lower to wasm.* libCalls; members of the values they
+ *     produce (exports, memory buffers, globals, tables, an exception's
+ *     values and stack) dispatch through the native handles;
+ *   - the classes called without `new` throw Node's TypeError once their
+ *     arguments evaluated (a call to wasm.newRefusal's function);
  *   - `v instanceof WebAssembly.<Class>` lowers to wasm.is;
- *   - the error classes construct with or without `new` (wasm.errorNew).
+ *   - the error classes construct with or without `new` (wasm.errorNew);
+ *   - compileStreaming and instantiateStreaming lower to the fetch unit's
+ *     response checks and body read (scr_wasm_streaming.c), over the same
+ *     SHA-256 lookup.
  * Every other reached use of the API value (the classes as values, the
- * streaming functions, Tag and Exception) still fences at its expression
- * with webAssemblyDiag: a build error in TypeScript sources, a located
- * runtime fence in JavaScript ones. typeof needs no value and folds to Node's
- * answer. A lowering marks the lowerer, so the build translates the
+ * streaming functions read as values, Tag and Exception) still fences at its
+ * expression with webAssemblyDiag: a build error in TypeScript sources, a
+ * located runtime fence in JavaScript ones. typeof needs no value and folds to
+ * Node's answer. A lowering marks the lowerer, so the build translates the
  * modules it discovers (lowerToIr). */
 
 /** The classes `wasm.is` answers, by kind. */
@@ -46,6 +60,8 @@ const WASM_CLASSES = [
   // Last, so the kinds of the classes before it do not move for existing
   // programs (`wasm.is` and `wasm.errorNew` carry the index).
   "Suspending",
+  "Tag",
+  "Exception",
 ] as const;
 
 /** The global object itself, as `globalThis` or `global` spells it. */
@@ -225,8 +241,18 @@ function errorNew(member: string, args: IrExpr[], loc: IrExpr["loc"]): IrExpr {
   };
 }
 
-/** The classes that require `new`, in wasm.withoutNew's numbering. */
-const NEW_ONLY = ["Module", "Instance", "Memory", "Table", "Global", "Suspending"];
+/** The classes that require `new`, in wasm.newRefusal's numbering.
+ * Suspending is last because the default build does not carry its name. */
+const NEW_ONLY = [
+  "Module",
+  "Instance",
+  "Memory",
+  "Table",
+  "Global",
+  "Tag",
+  "Exception",
+  "Suspending",
+];
 
 /** `WebAssembly.Module.imports(module)`, `exports(module)` and
  * `customSections(module, name)`. Their results are arrays of descriptors
@@ -265,14 +291,25 @@ export function lowerWebAssemblyCall(lowerer: Lowerer, call: ts.CallExpression):
   const loc = locOf(call);
   const newOnly = NEW_ONLY.indexOf(member);
   if (newOnly >= 0) {
-    // The arguments evaluate, then the call throws.
-    const args = lowerArgs(lowerer, call.arguments.nodes, 2, loc);
-    if (args === null) return null;
     lowerer.usesWebAssembly = true;
-    return {
+    const callee: IrExpr = {
       kind: "libCall",
-      fn: "wasm.withoutNew",
-      args: [{ kind: "numLit", value: newOnly, type: F64, loc }, args[0]!, args[1]!],
+      fn: "wasm.newRefusal",
+      args: [{ kind: "numLit", value: newOnly, type: F64, loc }],
+      type: DYN,
+      loc,
+    };
+    const calleeName = ts.getTextOfNode(call.expression);
+    if (call.arguments.nodes.some((arg) => ts.isSpreadElement(arg))) {
+      const spread = lowerSpreadArgsCall(lowerer, call, callee, loc);
+      if (spread === null || spread.kind !== "dynCall") return null;
+      return { ...spread, calleeName };
+    }
+    return {
+      kind: "dynCall",
+      callee,
+      calleeName,
+      args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
       type: DYN,
       loc,
     };
@@ -282,6 +319,23 @@ export function lowerWebAssemblyCall(lowerer: Lowerer, call: ts.CallExpression):
     if (args === null) return null;
     lowerer.usesWebAssembly = true;
     return { kind: "libCall", fn: "wasm.promising", args: [args[0]!], type: DYN, loc };
+  }
+  if (member === "compileStreaming" || member === "instantiateStreaming") {
+    const args = lowerArgs(
+      lowerer,
+      call.arguments.nodes,
+      member === "compileStreaming" ? 1 : 2,
+      loc,
+    );
+    if (args === null) return null;
+    lowerer.usesWebAssembly = true;
+    return {
+      kind: "libCall",
+      fn: member === "compileStreaming" ? "wasm.compileStreaming" : "wasm.instantiateStreaming",
+      args,
+      type: { kind: "promise", inner: DYN },
+      loc,
+    };
   }
   const isError =
     member === "CompileError" ||
@@ -320,7 +374,8 @@ export function lowerWebAssemblyCall(lowerer: Lowerer, call: ts.CallExpression):
 /** `new WebAssembly.Module(bytes)`, `new WebAssembly.Instance(module,
  * imports?)`, `new WebAssembly.Memory(descriptor)`, `new
  * WebAssembly.Table(descriptor, value?)`, `new
- * WebAssembly.Global(descriptor, value?)`, `new
+ * WebAssembly.Global(descriptor, value?)`, `new WebAssembly.Tag(type)`,
+ * `new WebAssembly.Exception(tag, values, options?)`, `new
  * WebAssembly.Suspending(fn)` and the error classes. Null for anything
  * else. */
 export function lowerWebAssemblyNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr | null {
@@ -341,7 +396,12 @@ export function lowerWebAssemblyNew(lowerer: Lowerer, expr: ts.NewExpression): I
     lowerer.usesWebAssembly = true;
     return { kind: "libCall", fn: "wasm.notConstructor", args: [args[0]!], type: DYN, loc };
   }
-  const used = member === "Module" || member === "Memory" || member === "Suspending" ? 1 : 2;
+  const used =
+    member === "Module" || member === "Memory" || member === "Tag" || member === "Suspending"
+      ? 1
+      : member === "Exception"
+        ? 3
+        : 2;
   const args = lowerArgs(lowerer, expr.arguments?.nodes ?? [], used, loc);
   if (args === null) return null;
   lowerer.usesWebAssembly = true;
@@ -366,6 +426,16 @@ export function lowerWebAssemblyNew(lowerer: Lowerer, expr: ts.NewExpression): I
     result = { kind: "libCall", fn: "wasm.tableNew", args: [args[0]!, args[1]!], type: DYN, loc };
   else if (member === "Global")
     result = { kind: "libCall", fn: "wasm.globalNew", args: [args[0]!, args[1]!], type: DYN, loc };
+  else if (member === "Tag")
+    result = { kind: "libCall", fn: "wasm.tagNew", args: [args[0]!], type: DYN, loc };
+  else if (member === "Exception")
+    result = {
+      kind: "libCall",
+      fn: "wasm.exceptionNew",
+      args: [args[0]!, args[1]!, args[2]!],
+      type: DYN,
+      loc,
+    };
   else
     result = {
       kind: "libCall",
@@ -425,9 +495,40 @@ export function lowerWebAssemblyValue(lowerer: Lowerer, expr: ts.Expression): Ir
     "WebAssembly.instantiate",
     "WebAssembly.validate",
     "WebAssembly.promising",
+    "WebAssembly.Suspending",
+    "WebAssembly.SuspendError",
   ].indexOf(surface);
   if (index < 0 || !ts.isPropertyAccessExpression(node)) return null;
   return fn("wasm.function", [{ kind: "numLit", value: index, type: F64, loc }]);
+}
+
+/** The startup registration of the program's class-thenable reader for
+ * WebAssembly.Suspending wrappers built from the constructor value: such a
+ * wrapper carries no reader of its own, and the promise an import returns
+ * must still adopt a class instance's inherited `then`. A program that uses
+ * the WebAssembly API and whose classes can define `then` registers it, so
+ * every spelling of the constructor value — a namespace member read, a local
+ * that holds the namespace, an element access — is covered without the
+ * lowering having to recognize the site. The runtime keeps the reader in the
+ * thread's own slot and frees it when that thread exits, so the registration
+ * runs once per script thread: the main thread's program prologue and, for a
+ * worker, its startup branch (buildMain). Programs without one of the two
+ * facts emit nothing. */
+export function wasmSuspendingReaderPrelude(lowerer: Lowerer, loc: SrcLoc): IrStmt[] {
+  if (!lowerer.usesWebAssembly || !programMayDefineThenables(lowerer)) return [];
+  return [
+    {
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "wasm.setSuspendingReader",
+        args: [thenReader(lowerer, loc)],
+        type: VOID,
+        loc,
+      },
+      loc,
+    },
+  ];
 }
 
 /** `global.valueOf()` on a receiver typed as a WebAssembly value: a

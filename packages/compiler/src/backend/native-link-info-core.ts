@@ -44,6 +44,10 @@ export interface NativeLinkFeatures {
   /** The WebAssembly API (scr_wasm.c). Absent when unused, so programs
    * without it keep their link identity. */
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming
+   * (scr_wasm_streaming.c): they read a Response, so the unit links with the
+   * fetch unit. Absent for every other program. */
+  wasmStreaming?: boolean;
   /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI): a program that
    * uses WebAssembly.Suspending, promising or SuspendError. Absent for every
    * other Wasm program, so their objects stay identical. */
@@ -543,14 +547,15 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // matcher (createSocket's checks and the send/connect filters), so the
   // block-list unit comes with the dgram unit.
   { feature: "dgram", requires: ["net"] },
+  { feature: "dgramDyn", requires: ["emitter"] },
   // scr_tls.c builds its peer-certificate object for tls.connect's
   // checkServerIdentity through scr_tls_x509.c, which builds the legacy
   // object with scr_x509.c: the certificate units come with the TLS unit.
-  { feature: "tls", requires: ["x509"] },
+  { feature: "tls", requires: ["x509", "regex"] },
   // scr_dns_resolve.c encodes query names with scr_idna.c's ToASCII (the
   // unit that rides the regex engine), and its queries ride the dgram
   // unit's poller.
-  { feature: "dnsResolve", requires: ["dgram", "regex"] },
+  { feature: "dnsResolve", requires: ["dgram", "regex", "inspect"] },
   // scr_event_target.c holds the events-module helpers over an EventTarget
   // or a NodeEventTarget and the `events.on`/`events.once` target paths;
   // they answer NodeEventTarget receivers through the emitter unit's
@@ -564,6 +569,7 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // fetch's HTTP/1 client and its body streams ride the same IncomingMessage
   // bridge as http's, so fetch links http (and, through it, stream).
   { feature: "fetch", requires: ["emitter", "symbol", "http"] },
+  { feature: "wasmStreaming", requires: ["fetch"] },
   // scr_urlpattern.c compiles each component pattern through the regex
   // engine (scr_regex.c) at construction, as the standard requires.
   //

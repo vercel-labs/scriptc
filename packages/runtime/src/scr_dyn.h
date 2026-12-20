@@ -235,7 +235,6 @@ typedef enum {
   X(RUN_SCOPE, 120) /* async_hooks RunScope — AsyncLocalStorage.withScope (scr_async_dyn.c) */ \
   X(SEARCH_PARAMS, 33) /* live WHATWG URLSearchParams */ \
   X(SEGMENTER, 19) /* default Unicode grapheme segmentation */ \
-  X(SEGMENTER_REFUSING, 80) /* word or sentence Segmenter whose segment() throws (scr_grapheme.c) */ \
   X(SEGMENTER_WORD, 97) /* ICU word-granularity Segmenter (scr_intl.c) */ \
   X(SEGMENTS, 20) /* iterable immutable segmentation result */ \
   X(SEGMENTS_WORD, 98) /* its word segmentation result (scr_intl.c) */ \
@@ -300,11 +299,14 @@ typedef enum {
  * moved every tag added since the one before it into the pinned list at the
  * values it had, so this one starts at 137. */
 #define SCR_DYNH_NEW_TAGS(Y) \
-  Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */
+  Y(WASM_EXCEPTION) \
+  Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */ \
+  Y(WASM_TAG)
 
 /* Values below the largest pinned one that no tag holds, each with the
  * reason. Never reuse one without removing it here. */
 #define SCR_DYNH_UNASSIGNED(Z) \
+  Z(80) /* the retired segmenter that carried a sentence refusal (scr_grapheme.c) */ \
 
 /* One member per pinned tag, sized value + 1, so its size is the largest
  * pinned value + 1: the new tags are numbered from there. Never instantiated. */
@@ -1443,6 +1445,10 @@ ScrStr *scr_dyn_string_constructor(const ScrDyn *value);
  * checked-dynamic value to a unit that classifies it by comparing its
  * retain/release function against the table. */
 void scr_dyn_publish_consumers(void);
+/* JS ToPropertyKey: a symbol or string answers itself; any other value runs
+ * ToPrimitive with the string hint, keeping a symbol answer as the key and
+ * converting a non-symbol primitive with ToString. The answer is a retained
+ * string or symbol (+1), or NULL with the exception pending. */
 ScrDyn *scr_dyn_property_key_value(const ScrDyn *value);
 ScrDyn *scr_dyn_to_numeric(const ScrDyn *value);
 ScrDyn *scr_dyn_increment(const ScrDyn *value, bool increment);
@@ -2090,6 +2096,15 @@ extern ScrDyn *(*scr_dyn_function_proto_hook)(void);
  * first Function.prototype value read still answers the one interned object
  * the later read answers. */
 extern void (*scr_dyn_function_members_hook)(void);
+/* RegExp.prototype's interned method value for the member `key` (+1), or NULL
+ * when this unit holds no value for the name. Installed by
+ * scr_dyn_builtin_methods.c, which owns those values, so a program that links
+ * no such unit leaves it NULL and keeps scr_regex.c's refusal. A native
+ * RegExp read through a checked-dynamic member (`e.test` on an untyped
+ * parameter) asks here before it refuses: the value it answers is the one a
+ * direct `re.test` read and `RegExp.prototype.test` intern, so the three
+ * spellings share an identity as they do in Node. */
+extern ScrDyn *(*scr_dyn_regexp_method_hook)(const char *key, size_t len);
 /* Date.prototype as a value (+1), installed by scr_dyn_stdlib_prototype.c,
  * which owns it; NULL when the program links no standard-library prototype
  * unit (it cannot name Date.prototype then). */
@@ -2595,6 +2610,7 @@ bool scr_uncloneable_marked(const ScrDyn *value);
 extern SCR_TL size_t scr_uncloneable_count;
 /* An %Error as the boundary's dyn shape ({name, message[, code]}).
  * Borrows; +1. */
+extern SCR_TL ScrDyn *(*scr_error_custom_prototype_hook)(const ScrStr *name);
 ScrDyn *scr_dyn_from_error(const ScrError *e);
 /* The Error a dynamic error box was built from (+1), or NULL. */
 ScrError *scr_dyn_error_value(const ScrDyn *d);
@@ -2960,6 +2976,7 @@ typedef struct ScrDynHandleMethod {
   bool rejects;
   const char *invalid_this; /* NULL = the class's (ScrDynHandleOps) */
   const char *same_as;      /* NULL = this entry's own function */
+  const char *owner;
 } ScrDynHandleMethod;
 
 /* A member name with the length it has, so a lookup compares by length and
@@ -3153,7 +3170,11 @@ typedef struct ScrDynHandleOps {
    * names after the class's declared ones. NULL hook = the unit keeps no
    * such object; `tag` is the handle's installed class tag, so a unit whose
    * states have several shapes can tell which ones keep an expando. */
-  ScrDyn *(*own_props)(void *h, ScrDynHandleTag tag);} ScrDynHandleOps;
+  ScrDyn *(*own_props)(void *h, ScrDynHandleTag tag);
+  /* Prototype object for `instanceof` on a handle class whose constructor
+   * lives outside scr_dyn_handle_class.c (+1, or NULL). */
+  ScrDyn *(*prototype)(void);
+} ScrDynHandleOps;
 
 /* The own-property tables of runtime handles (scr_dyn_handle_props.c),
  * consulted by scr_json.c's JavaScript object model build (SCR_JS_OBJECT_MODEL).
@@ -3264,6 +3285,13 @@ ScrDyn *scr_dyn_handle_class_value(ScrDynHandleTag tag);
 /* The method `name` of the tag's class as the function value a member
  * read answers (+1), or NULL when the class has no such method. */
 ScrDyn *scr_dyn_handle_class_method(ScrDynHandleTag tag, const char *name);
+/* The method `name` of a handle class that this unit defines itself, as the
+ * function value a member read answers (+1): it runs the method on a
+ * receiver of the tag and otherwise throws Node's
+ * "Method <owner>.<name> called on incompatible receiver <value>". One
+ * function per (tag, method), so every instance answers the same value. */
+ScrDyn *scr_dyn_handle_class_brand_method(
+  ScrDynHandleTag tag, const char *owner, const char *name, size_t name_len, double length);
 /* The tag's prototype (+1), created on first use. */
 ScrDyn *scr_dyn_handle_class_prototype(ScrDynHandleTag tag);
 /* Handles of `tag` (another unit's native representation of the same
@@ -3546,6 +3574,18 @@ ScrArr *scr_value_strings(const ScrDyn *args, ScrStr *name);
  * to a number as that test does (a symbol throws), and a number keeps a
  * named refusal. Borrows both. */
 ScrStr *scr_value_fs_path(const ScrDyn *value, ScrStr *name, bool descriptor);
+/* readFileSync over an untyped file descriptor with no options: Node's range
+ * check, the stat and the read of the caller's Buffer (+1), or NULL with the
+ * exception pending. Borrows both. */
+ScrBytes *scr_value_fs_read_fd_bytes(const ScrDyn *value, ScrStr *name);
+/* writeFileSync and appendFileSync over an untyped file descriptor: Node
+ * checks the data, then writes it at the descriptor's current offset and
+ * leaves the descriptor open. Empty data writes nothing. Borrows all. */
+void scr_value_fs_write_fd(const ScrDyn *value, const ScrDyn *data, ScrStr *name);
+/* writeFileSync and appendFileSync over an untyped descriptor with an options
+ * argument the descriptor lowering does not model yet. Always throws. */
+void scr_value_fs_write_fd_options(const ScrDyn *value, const ScrDyn *data,
+                                   const ScrDyn *options, ScrStr *member);
 /* getValidatedPath as a value for the fs.promises functions: the path
  * string, or the error the conversion would throw. Borrows both. */
 ScrDyn *scr_value_fs_path_value(const ScrDyn *value, ScrStr *name);

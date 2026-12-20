@@ -257,20 +257,15 @@ function alwaysDefinedGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
   let inner = node;
   while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
   // The bare global's own spelling keeps its existing path, except the
-  // globals Node always defines: `process?.env.NODE_ENV` is the plain read
-  // (an alias or `globalThis.process` was already admitted below, through
-  // stdlibGlobalAliases), and so is `globalThis?.crypto`, because the global
-  // object itself is never nullish whatever member it names.
+  // globals Node always defines: `process?.env.NODE_ENV` is the plain read,
+  // `Buffer?.isBuffer` is the plain brand check, and so is
+  // `globalThis?.crypto`, because the global object itself is never nullish
+  // whatever member it names. A name whose provenance is not the standard
+  // library's (a shadowing binding) is not one of them.
   if (ts.isIdentifier(inner)) {
     const symbol = lowerer.resolveValueSymbol(inner);
     if (symbol === null) return false;
-    const bareName = stdlibGlobalNameOf(lowerer, inner);
-    if (
-      bareName !== "process" &&
-      bareName !== "globalThis" &&
-      !lowerer.stdlibGlobalAliases.has(symbol)
-    )
-      return false;
+    if (stdlibGlobalNameOf(lowerer, inner) === null) return false;
   } else if (!ts.isPropertyAccessExpression(inner)) {
     return false;
   }

@@ -969,7 +969,19 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
 
   if (optsNode) {
     if (!ts.isObjectLiteralExpression(optsNode)) {
-      const runtime = lowerSpawnSyncRuntimeOptions(lowerer, optsNode, expr.arguments.nodes[1], loc);
+      // The options value is lowered once here, for both the record probe and
+      // the checked-dynamic fallback below. Lowering it a second time through
+      // lowerExprExpecting repeated every call and hidden local it holds, so
+      // nested launches (a list built by calling spawnSync again, a computed
+      // options value) multiplied their work at every link.
+      const opts = lowerer.lowerExprBeforeSlotCoercion(optsNode, DYN);
+      const runtime = lowerSpawnSyncRuntimeOptions(
+        lowerer,
+        opts,
+        optsNode,
+        expr.arguments.nodes[1],
+        loc,
+      );
       if (runtime) {
         const call = (
           fn: "cp.spawnSyncExt" | "cp.spawnSyncExtEnv",
@@ -1038,11 +1050,16 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
         }
         return call("cp.spawnSyncExt", []);
       }
-      lowerer.noLowering(
-        "spawnSync with a non-literal options argument",
-        optsNode,
-        "pass the options inline so each member can be checked, or give them the SpawnSyncOptionsWithStringEncoding type (killSignal stays literal)",
-      );
+      return {
+        kind: "libCall",
+        fn: "cp.spawnSyncDynamic",
+        // The arguments and the options are the values lowered above: Node
+        // evaluates both before it reads the options, and lowering either a
+        // second time here duplicated the work of whatever they contain.
+        args: [cmd, argv, lowerer.coerceExistingInto(optsNode, opts, DYN)],
+        type: SPAWNRES_T,
+        loc,
+      };
     }
     const applyStdio = (node: ts.Expression): void => {
       const modeOf = (v: string, fd: 0 | 1 | 2): void => {
@@ -1661,10 +1678,15 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
  * record, and a runtime mode outside "pipe"/"ignore"/"inherit" throws
  * the catchable TypeError the literal path fences at compile time. The
  * options expression re-reads per member, so only side-effect-free reads
- * qualify (the exec-options reader's discipline). Null when the shape
- * isn't the spawnSync options record (the caller keeps its fence). */
+ * qualify (the exec-options reader's discipline). `opts` is the caller's
+ * single lowering of `optsNode`, which the checked-dynamic fallback uses
+ * too: this probe answers null for every other shape, and lowering the
+ * expression here as well would repeat it at every nested call. Null when
+ * the shape isn't the spawnSync options record (the caller keeps its
+ * fence). */
 function lowerSpawnSyncRuntimeOptions(
   lowerer: Lowerer,
+  opts: IrExpr,
   optsNode: ts.Expression,
   argsNode: ts.Expression | undefined,
   loc: SrcLoc,
@@ -1685,7 +1707,6 @@ function lowerSpawnSyncRuntimeOptions(
   hasEnv: IrExpr | null;
   envPairs: IrExpr | null;
 } | null {
-  const opts = lowerer.lowerExpr(optsNode);
   if (opts.type.kind !== "record") return null;
   const shapeId = opts.type.shapeId;
   const shape = lowerer.shapes.get(shapeId);

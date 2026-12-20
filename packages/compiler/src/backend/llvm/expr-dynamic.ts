@@ -73,20 +73,22 @@ export function emitDynamicExpr(
       // Static value → fresh dyn tree (+1) through the interned per-type
       // converter; the operand stays borrowed (frame-released as usual).
       // Bare unit literals (an `undefined`/`null` stored under an
-      // `unknown` index signature) are the dyn unit values directly.
+      // `unknown` index signature, a hoisted `var`'s initial value) are the
+      // dyn unit values directly. Both are immortal runtime nodes (rc ==
+      // SIZE_MAX), so the value needs no retain and its temp no release.
+      // scr_dyn_undefined() only returns the address of its static node, so
+      // the call is `memory(none)`: LLVM merges the calls of one function
+      // (a function with many hoisted `var`s makes one per binding).
       if (e.value.kind === "unitLit") {
         const t = B.tmp();
         if (e.value.unit === "undefined") {
           host.declare(`declare ptr @scr_dyn_undefined()`);
-          host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
-          const u = B.tmp();
-          B.line(`${u} = call ptr @scr_dyn_undefined()`);
-          B.line(`${t} = call ptr @scr_dyn_retain_v(ptr ${u})`);
+          B.line(`${t} = call ptr @scr_dyn_undefined() nounwind willreturn memory(none)`);
         } else {
           host.declare(`declare ptr @scr_dyn_new_null()`);
           B.line(`${t} = call ptr @scr_dyn_new_null()`);
         }
-        return host.own({ name: t, type: e.type });
+        return host.markImmortal({ name: t, type: e.type });
       }
       const v = emitBorrowedInput(host, e.value);
       const identityRef =
@@ -652,6 +654,9 @@ export function emitDynamicExpr(
           );
           const v = B.tmp();
           B.line(`${v} = call ${accTy} @scr_arr_get_${acc}(ptr ${payload}, double ${k.name})`);
+          // The array arm may be shared with a union array view
+          // (arrayRetype): the element is checked before it is the arm's.
+          if (acc === "ref") host.guardRetargetedElem(v, arm.elem);
           if (typeEquals(arm.elem, e.type)) {
             B.line(`store ${ty} ${v}, ptr ${slot}`);
             B.br(join);

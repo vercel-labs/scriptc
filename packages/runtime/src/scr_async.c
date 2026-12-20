@@ -2744,7 +2744,7 @@ void scr_process_write_callback(ScrClosure *cb /*moves*/, ScrFsRenameFn fn) {
 
 /* A raw marker's hook, plus what to release instead when teardown drops the
  * marker before it runs (NULL: the marker owns nothing). */
-static void scr_next_tick_raw_owned(void (*fn)(void), void (*cancel)(void)) {
+void scr_next_tick_raw_owned(void (*fn)(void), void (*cancel)(void)) {
   ScrNtick *t = scr_mem_calloc(sizeof *t);
   if (!t) scr_oom();
   t->raw = fn;

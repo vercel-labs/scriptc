@@ -214,6 +214,7 @@ import { workerTargetPaths } from "../worker-target.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
 import { handleEventReaderPrelude } from "./lower-event-target.js";
 import { dateClassOperationPrelude } from "./builtins/date-classes.js";
+import { wasmSuspendingReaderPrelude } from "./builtins/webassembly.js";
 import {
   cjsAccessorSnapshotStores,
   jsHoldsDynObject,
@@ -5802,6 +5803,7 @@ export function buildMain(lowerer: Lowerer): IrFunction {
     ...cjsModuleRegistryPrelude(lowerer, loc),
     ...handleEventReaderPrelude(lowerer, loc),
     ...dateClassOperationPrelude(lowerer, loc),
+    ...wasmSuspendingReaderPrelude(lowerer, loc),
   ];
   const roots = [lowerer.entry, ...lowerer.forkTargets, ...lowerer.workerTargets];
   const isAsync = roots.some((root) => lowerer.asyncInitFiles.has(root));
@@ -5959,7 +5961,15 @@ export function buildMain(lowerer: Lowerer): IrFunction {
       kind: "if",
       cond: { kind: "libCall", fn: "worker.isMainThread", args: [], type: BOOL, loc },
       then: mainBody,
-      else_: [...cjsModuleRegistryPrelude(lowerer, loc), ...(workerBody ?? [])],
+      // A worker thread starts here, and its startup work is its own: the
+      // module registry, and the startup registrations the runtime keeps
+      // per thread rather than per process, which a thread that skipped them
+      // would answer from another thread's (empty) slot.
+      else_: [
+        ...cjsModuleRegistryPrelude(lowerer, loc),
+        ...wasmSuspendingReaderPrelude(lowerer, loc),
+        ...(workerBody ?? []),
+      ],
       loc,
     });
   }

@@ -5169,6 +5169,10 @@ ScrDyn *(*scr_dyn_function_proto_hook)(void) = NULL;
  * dynamic function-member read calls this first, so `fn.apply` read before
  * the first static Function.prototype value still answers the interned one. */
 void (*scr_dyn_function_members_hook)(void) = NULL;
+/* scr_dyn_builtin_methods.c answers a native RegExp's method members with the
+ * interned values it owns; NULL when the program links no such unit, and
+ * scr_regex.c keeps its SC2020 refusal then. */
+ScrDyn *(*scr_dyn_regexp_method_hook)(const char *key, size_t len) = NULL;
 ScrDyn *(*scr_dyn_date_proto_hook)(void) = NULL;
 ScrDyn *(*scr_dyn_array_buffer_proto_hook)(void) = NULL;
 /* The per-kind prototype of a primitive the program has no wrapper unit
@@ -10620,6 +10624,10 @@ bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const Sc
                                      : NULL;
       if (handle_prototype == NULL && value->kind == SCR_DYN_HANDLE)
         handle_prototype = scr_builtin_class_prototype_of_tag(value->v.handle.tag);
+      if (handle_prototype == NULL && value->kind == SCR_DYN_HANDLE) {
+        const ScrDynHandleOps *ops = scr_dyn_handle_ops_of(value);
+        if (ops && ops->prototype) handle_prototype = ops->prototype();
+      }
 
       if (handle_prototype || value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR || value->kind == SCR_DYN_FUNC) {
         ScrDyn *current = handle_prototype ? handle_prototype : scr_dyn_get_prototype((ScrDyn *)value);
@@ -18133,6 +18141,8 @@ ScrDyn *scr_error_take_seed(void) {
   return value;
 }
 
+SCR_TL ScrDyn *(*scr_error_custom_prototype_hook)(const ScrStr *name) = NULL;
+
 ScrDyn *scr_error_dyn_fields(const ScrError *e) {
   ScrDyn *d = scr_dyn_new_obj();
   scr_dyn_obj_set(d, "%error", 6, scr_dyn_new_bool(true)); /* the checked-dynamic tree's error marker */
@@ -18141,6 +18151,10 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
   scr_error_dyn_add_stack(d);
   bool domex = e->vt == &scr_error_vts[SCR_ERR_DOMEX];
   int kind = scr_error_kind_of_vt(e->vt);
+  ScrDyn *custom_proto =
+      !e->name_present && e->name != NULL && scr_error_custom_prototype_hook != NULL
+          ? scr_error_custom_prototype_hook(e->name)
+          : NULL;
   /* A SystemError is Node's internal NodeError class, not a plain Error:
    * its view keeps the shape the constructor read below expects, so
    * `error.constructor` still answers NodeError rather than the Error
@@ -18154,8 +18168,12 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
       !e->name_present && e->name != NULL && default_name != NULL &&
       (e->name->len != strlen(default_name) || memcmp(e->name->data, default_name, e->name->len) != 0);
   bool standard =
-      !domex && e->system_message == NULL && !custom_inherited_name && default_name != NULL;
-  if (e->system_message != NULL) {
+      !domex && e->system_message == NULL && !custom_inherited_name && custom_proto == NULL &&
+      default_name != NULL;
+  if (custom_proto != NULL) {
+    scr_dyn_release(scr_dyn_set_prototype(d, custom_proto));
+    scr_dyn_release(custom_proto);
+  } else if (e->system_message != NULL) {
     /* A SystemError is Node's internal NodeError: its view chains to
      * NodeError.prototype, so reflection and the inherited constructor
      * agree, while the constructor read below answers NodeError. */

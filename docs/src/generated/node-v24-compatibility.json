@@ -14678,8 +14678,8 @@
       },
       "static": {
         "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "detail": "Never publishes: the channel reports an OpenSSL 3.4 FIPS-provider indicator callback, and a compiled binary links no OpenSSL FIPS provider to raise one, so a subscriber sees the silence a stock Node build without that provider reports.",
+        "verification": "declared-gap"
       }
     },
     {
@@ -15551,9 +15551,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "supported",
+        "detail": "Published by the runtime's own implementation of the Node unit named by the channel, when the channel has subscribers, with the message fields Node documents.",
+        "verification": "test-backed"
       }
     },
     {
@@ -15574,9 +15574,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "supported",
+        "detail": "Published by the runtime's own implementation of the Node unit named by the channel, when the channel has subscribers, with the message fields Node documents.",
+        "verification": "test-backed"
       }
     },
     {
@@ -23470,9 +23470,9 @@
       "anchor": "err_webassembly_response",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "detail": "Not implemented in scriptc's static module-loader subset yet.",
-        "verification": "declared-gap"
+        "status": "supported",
+        "detail": "Implemented for the documented scriptc module-loader subset.",
+        "verification": "test-backed"
       }
     },
     {
@@ -40400,9 +40400,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "supported",
+        "detail": "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node.",
+        "verification": "test-backed"
       }
     },
     {
@@ -40676,9 +40676,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "supported",
+        "detail": "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node.",
+        "verification": "test-backed"
       }
     },
     {

@@ -315,7 +315,7 @@ import {
 } from "./class-method-values.js";
 import { identifierReadSymbol } from "./surfaces.js";
 import { classStaticsSubtreeReadable } from "./class-static-tables.js";
-import { staticFieldReadValue } from "./static-own-properties.js";
+import { staticFieldReadValue, staticOwnUpdatesBelow } from "./static-own-properties.js";
 
 export function returnsOnlyThis(member: ts.MethodDeclaration): boolean {
   const body = member.body;
@@ -10900,6 +10900,13 @@ export function lowerClassValueProperty(
     );
   }
   if (found.field !== undefined) {
+    if (staticOwnUpdatesBelow(lowerer, info, member)) {
+      lowerer.unsupported(
+        "SC1090",
+        expr,
+        `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
+      );
+    }
     const value: IrExpr = {
       kind: "varRef",
       localId: found.field.globalId,

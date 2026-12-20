@@ -82,6 +82,12 @@ export function staticOwnMayExist(lowerer: Lowerer, info: ClassInfo, name: strin
   return lowerer.facts.staticOwnUpdates().get(key)?.has(name) === true;
 }
 
+export function staticOwnUpdatesBelow(lowerer: Lowerer, info: ClassInfo, name: string): boolean {
+  return info.subclasses.some(
+    (s) => staticOwnMayExist(lowerer, s, name) || staticOwnUpdatesBelow(lowerer, s, name),
+  );
+}
+
 /** The storage of the own property an update creates on `info`'s class
  * object for the static field `name`: the flag that says the property
  * exists, and the value it holds. */

@@ -110062,6 +110062,7 @@
           "tests/corpus/url-runtime-base.ts",
           "tests/corpus/url-search-params-class.ts",
           "tests/corpus/url-search-params-js.js",
+          "tests/corpus/url-to-http-options-objects.ts",
           "tests/corpus/url-whatwg-properties.ts",
           "tests/corpus/urlpattern-constructor-value.mjs",
           "tests/corpus/urlpattern-constructor-value.ts",
@@ -111462,7 +111463,7 @@
         "evidence": "compiler-feature:url.url.urlToHttpOptions",
         "tests": [
           "tests/corpus/url-namespace-functions.ts",
-          "tests/corpus/5228-url-domain-conversion.ts"
+          "tests/corpus/url-to-http-options-objects.ts"
         ]
       },
       "anchorSource": "exact"

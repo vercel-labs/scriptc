@@ -13,6 +13,7 @@
  */
 #include "scr_cluster.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -197,9 +198,10 @@ static void scr_cl_taken_release(ScrClListener *items, size_t count) {
 /* Fires the listeners registered for `event` with `args` (borrowed): a
  * `once` listener is removed before it runs, as Node's emitter does, and
  * the snapshot keeps registration order. Stops when a listener throws. */
-static void scr_cl_ls_emit(ScrClListeners *ls, const char *event, ScrDyn *const *args,
-                           size_t argc) {
+static void scr_cl_ls_emit(ScrClListeners *ls, ScrClusterWorker *owner, const char *event,
+                           ScrDyn *const *args, size_t argc) {
   if (ls->n == 0) return;
+  ScrDyn *receiver = owner != NULL ? scr_cl_worker_handle(owner) : NULL;
   ScrStr *name = scr_str_new(event, strlen(event));
   ScrClListener *snapshot = malloc(ls->n * sizeof *snapshot);
   if (!snapshot) scr_trap("out of memory");
@@ -225,12 +227,15 @@ static void scr_cl_ls_emit(ScrClListeners *ls, const char *event, ScrDyn *const 
   scr_str_release(name);
   for (size_t i = 0; i < count; i++) {
     if (!scr_exc_pending()) {
+      if (receiver != NULL) scr_dyn_this_push_dyn(receiver);
       ScrDyn *result = scr_dyn_call(snapshot[i].fn, args, argc, event);
+      if (receiver != NULL) scr_dyn_this_pop();
       scr_dyn_release(result);
     }
     scr_str_release(snapshot[i].name);
     scr_dyn_release(snapshot[i].fn);
   }
+  scr_dyn_release(receiver);
   free(snapshot);
 }
 
@@ -483,7 +488,7 @@ static void scr_cl_fire_setup(void) {
   memmove(scr_cl_setups, scr_cl_setups + 1, (scr_cl_setups_n - 1) * sizeof *scr_cl_setups);
   scr_cl_setups_n--;
   ScrDyn *args[] = {settings};
-  scr_cl_ls_emit(&scr_cl_events, "setup", args, 1);
+  scr_cl_ls_emit(&scr_cl_events, NULL, "setup", args, 1);
   scr_dyn_release(settings);
 }
 
@@ -601,6 +606,36 @@ static void scr_cl_disconnect_advance(ScrClusterWorker *w) {
 
 /* ── internal protocol messages ────────────────────────────────────── */
 
+static void scr_cl_set_text(ScrDyn *target, const char *key, size_t key_len, const char *text,
+                            size_t text_len) {
+  ScrStr *value = scr_str_new(text, text_len);
+  scr_dyn_obj_set(target, key, key_len, scr_dyn_new_str(value));
+  scr_str_release(value);
+}
+
+static void scr_cl_worker_listening(const char *address, double port, bool udp, bool v6, double fd) {
+  if (scr_cl_self == NULL) return;
+  scr_cl_self->state = "listening";
+  if (!scr_process_ipc_connected()) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_cl_set_text(message, "cmd", 3, "NODE_CLUSTER", 12);
+  scr_cl_set_text(message, "act", 3, "listening", 9);
+  if (udp)
+    scr_cl_set_text(message, "addressType", 11, v6 ? "udp6" : "udp4", 4);
+  else
+    scr_dyn_obj_set(message, "addressType", 11, scr_dyn_new_num(v6 ? 6 : 4));
+  if (address != NULL)
+    scr_cl_set_text(message, "address", 7, address, strlen(address));
+  else
+    scr_dyn_obj_set(message, "address", 7, scr_dyn_new_null());
+  scr_dyn_obj_set(message, "port", 4, scr_dyn_new_num(port));
+  if (isfinite(fd)) scr_dyn_obj_set(message, "fd", 2, scr_dyn_new_num(fd));
+  ScrDyn *text = scr_json_stringify_value(message, scr_dyn_undefined(), scr_dyn_undefined());
+  scr_dyn_release(message);
+  if (text != NULL && text->kind == SCR_DYN_STR) scr_process_ipc_send(text->v.str);
+  scr_dyn_release(text);
+}
+
 static bool scr_cl_send_act(ScrChild *child, const char *act) {
   char json[128];
   int n = snprintf(json, sizeof json, "{\"cmd\":\"NODE_CLUSTER\",\"act\":\"%s\"}", act);
@@ -646,9 +681,31 @@ void scr_cluster_message_dispatch(ScrChild *child, ScrDyn *message) {
     w->state = "online";
     ScrDyn *self = scr_cl_worker_handle(w);
     ScrDyn *args[] = {self};
-    scr_cl_ls_emit(&w->ls, "online", args, 1);
-    scr_cl_ls_emit(&scr_cl_events, "online", args, 1);
+    scr_cl_ls_emit(&w->ls, NULL, "online", args, 1);
+    scr_cl_ls_emit(&scr_cl_events, NULL, "online", args, 1);
     scr_dyn_release(self);
+  }
+  if (act != NULL && act->kind == SCR_DYN_STR && scr_cl_str_is(act->v.str, "listening")) {
+    ScrDyn *info = scr_dyn_new_obj();
+    static const struct {
+      const char *key;
+      size_t len;
+    } keys[] = {{"addressType", 11}, {"address", 7}, {"port", 4}, {"fd", 2}};
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+      ScrDyn *value = scr_dyn_obj_get(message, keys[i].key, keys[i].len);
+      scr_dyn_obj_set(info, keys[i].key, keys[i].len,
+                      value != NULL ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined()));
+    }
+    w->state = "listening";
+    ScrDyn *self = scr_cl_worker_handle(w);
+    ScrDyn *worker_args[] = {info};
+    scr_cl_ls_emit(&w->ls, w, "listening", worker_args, 1);
+    if (!scr_exc_pending()) {
+      ScrDyn *cluster_args[] = {self, info};
+      scr_cl_ls_emit(&scr_cl_events, NULL, "listening", cluster_args, 2);
+    }
+    scr_dyn_release(self);
+    scr_dyn_release(info);
   }
 }
 
@@ -862,7 +919,7 @@ static ScrDyn *scr_cl_worker_invoke(void *h, ScrDyn *self, const char *method,
     return scr_dyn_retain(self);
   }
   if (!strcmp(method, "emit") && a0->kind == SCR_DYN_STR) {
-    scr_cl_ls_emit(&w->ls, a0->v.str->data, argc > 1 ? args + 1 : NULL, argc - 1);
+    scr_cl_ls_emit(&w->ls, NULL, a0->v.str->data, argc > 1 ? args + 1 : NULL, argc - 1);
     return scr_dyn_new_bool(true);
   }
   char msg[160];
@@ -922,10 +979,10 @@ static void scr_cl_worker_message(ScrClusterWorker *w, ScrDyn *message) {
   ScrDyn *self = scr_cl_worker_handle(w);
   ScrDyn *handle = scr_cl_undefined();
   ScrDyn *cluster_args[] = {self, message, handle};
-  scr_cl_ls_emit(&scr_cl_events, "message", cluster_args, 3);
+  scr_cl_ls_emit(&scr_cl_events, NULL, "message", cluster_args, 3);
   scr_dyn_release(self);
   ScrDyn *worker_args[] = {message, handle};
-  scr_cl_ls_emit(&w->ls, "message", worker_args, 2);
+  scr_cl_ls_emit(&w->ls, NULL, "message", worker_args, 2);
   scr_dyn_release(handle);
 }
 
@@ -954,10 +1011,10 @@ static void scr_cl_child_exit_thunk(ScrClosure *cb, bool has_code, double code,
     scr_str_release(text);
   }
   ScrDyn *worker_args[] = {code_arg, signal_arg};
-  scr_cl_ls_emit(&w->ls, "exit", worker_args, 2);
+  scr_cl_ls_emit(&w->ls, NULL, "exit", worker_args, 2);
   ScrDyn *self = scr_cl_worker_handle(w);
   ScrDyn *cluster_args[] = {self, code_arg, signal_arg};
-  scr_cl_ls_emit(&scr_cl_events, "exit", cluster_args, 3);
+  scr_cl_ls_emit(&scr_cl_events, NULL, "exit", cluster_args, 3);
   scr_dyn_release(self);
   scr_dyn_release(code_arg);
   scr_dyn_release(signal_arg);
@@ -975,10 +1032,10 @@ static void scr_cl_child_disconnect_thunk(ScrClosure *cb) {
   ScrClusterWorker *w = scr_cl_box_of(cb);
   if (w == NULL) return;
   w->state = "disconnected";
-  scr_cl_ls_emit(&w->ls, "disconnect", NULL, 0);
+  scr_cl_ls_emit(&w->ls, NULL, "disconnect", NULL, 0);
   ScrDyn *self = scr_cl_worker_handle(w);
   ScrDyn *args[] = {self};
-  scr_cl_ls_emit(&scr_cl_events, "disconnect", args, 1);
+  scr_cl_ls_emit(&scr_cl_events, NULL, "disconnect", args, 1);
   scr_dyn_release(self);
   scr_cl_disconnect_advance(w);
   scr_cl_defer_release(w);
@@ -995,7 +1052,7 @@ static void scr_cl_child_error_thunk(ScrClosure *cb, ScrStr *msg) {
   /* Node answers a launch that could not start on the worker alone: the
    * cluster-level listener does not see it. */
   ScrDyn *worker_args[] = {error};
-  scr_cl_ls_emit(&w->ls, "error", worker_args, 1);
+  scr_cl_ls_emit(&w->ls, NULL, "error", worker_args, 1);
   scr_dyn_release(error);
   scr_clw_release(w);
 }
@@ -1027,7 +1084,7 @@ static void scr_cl_fire_forks(void) {
     scr_cl_fork_pending_n--;
     ScrDyn *self = scr_cl_worker_handle(w);
     ScrDyn *args[] = {self};
-    scr_cl_ls_emit(&scr_cl_events, "fork", args, 1);
+    scr_cl_ls_emit(&scr_cl_events, NULL, "fork", args, 1);
     scr_dyn_release(self);
     scr_clw_release(w);
   }
@@ -1248,14 +1305,14 @@ static void scr_cl_self_message(ScrClosure *cb, ScrDyn *message) {
   if (scr_cl_self == NULL) return;
   ScrDyn *handle = scr_cl_undefined();
   ScrDyn *args[] = {message, handle};
-  scr_cl_ls_emit(&scr_cl_self->ls, "message", args, 2);
+  scr_cl_ls_emit(&scr_cl_self->ls, NULL, "message", args, 2);
   scr_dyn_release(handle);
 }
 
 static void scr_cl_self_disconnect(ScrClosure *cb) {
   (void)cb;
   if (scr_cl_self == NULL) return;
-  scr_cl_ls_emit(&scr_cl_self->ls, "disconnect", NULL, 0);
+  scr_cl_ls_emit(&scr_cl_self->ls, NULL, "disconnect", NULL, 0);
   if (!scr_cl_self->exited_after_disconnect) scr_process_exit(0);
 }
 
@@ -1288,6 +1345,7 @@ void scr_cluster_init(void) {
     scr_process_ipc_on_message(msg, scr_cl_self_message, false);
     ScrClosure *dc = scr_closure_new((void *)&scr_cl_self_disconnect, 1);
     scr_process_ipc_on_disconnect(dc, false);
+    scr_cluster_listening_hook = &scr_cl_worker_listening;
     /* The primary waits for the 'online' act before it marks the worker
      * online; Node's worker sends it from _setupWorker. */
     if (scr_process_ipc_connected()) {

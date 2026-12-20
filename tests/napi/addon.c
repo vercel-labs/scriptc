@@ -18,8 +18,10 @@
 
 #ifdef _WIN32
 #define NAPI_FIXTURE_EXPORT __declspec(dllexport)
+#define NAPI_FIXTURE_CTOR __declspec(dllexport)
 #else
 #define NAPI_FIXTURE_EXPORT __attribute__((visibility("default")))
+#define NAPI_FIXTURE_CTOR __attribute__((constructor))
 #endif
 
 typedef struct napi_env__ *napi_env;
@@ -1111,6 +1113,13 @@ NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value 
 
 int32_t node_api_module_get_api_version_v1(void) { return 8; }
 
+/* A marker the loader tests read: this runs only when the shared object is
+ * opened, so its absence proves a load stopped before the platform loader. */
+NAPI_FIXTURE_CTOR static void addon_fixture_opened(void) {
+  printf("addon opened\n");
+  fflush(stdout);
+}
+
 napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   uint32_t api = 0;
   napi_status api_status = napi_get_version(env, &api);
@@ -1140,6 +1149,17 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   printf("last_error status=%d/%d code=%d message=%s\n", (int)bad, (int)info_status,
          info ? (int)info->error_code : -1,
          info && info->error_message ? info->error_message : "(null)");
+
+  /* Node invokes napi_register_module_v1 with the throwing module.filename
+   * getter's V8 exception still pending on the isolate; any NAPI_PREAMBLE call
+   * in the checks below would catch and clear it before process.dlopen can
+   * rethrow it. In filename mode, return here so the oracle propagates that
+   * error (the compiled runtime never opens the shared object at all). */
+  const char *mode = getenv("NAPI_MODE");
+  if (mode != NULL && strcmp(mode, "filename") == 0) {
+    fflush(stdout);
+    return exports;
+  }
 
   run_primitive_checks(env);
   run_edge_checks(env);

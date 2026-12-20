@@ -392,6 +392,15 @@ export function saveKeyedFieldKey(
   if (target.container === "recordKeyed" && target.key) target.key = save(target.key, "%keyedKey");
 }
 
+/** What a runtime computed key published: the value the element binds, and
+ * the already evaluated property key. A companion rest element excludes
+ * that same key, so a key expression or ToPropertyKey conversion with side
+ * effects runs once, and a symbol key compares by identity. */
+export interface RuntimeKeyPatternRead {
+  value: IrExpr;
+  key: IrExpr;
+}
+
 /** The value a destructuring element with a runtime computed key binds
  * (`const { [name]: v } = source`), or null when the source's
  * representation has no keyed read for that key. The key evaluates here,
@@ -407,7 +416,7 @@ export function runtimeKeyPatternRead(
   source: IrExpr,
   out: IrStmt[],
   loc: SrcLoc,
-): IrExpr | null {
+): RuntimeKeyPatternRead | null {
   const save = (value: IrExpr, name: string): IrExpr => {
     const local = lowerer.declareHiddenLocal(name, value.type);
     out.push({ kind: "varDecl", localId: local.id, init: value, loc });
@@ -430,7 +439,16 @@ export function runtimeKeyPatternRead(
       },
       "%patternKey",
     );
-    return { kind: "dynKeyGet", value: lowerer.coerceToExpected(source, DYN), key, type: DYN, loc };
+    return {
+      value: {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(source, DYN),
+        key,
+        type: DYN,
+        loc,
+      },
+      key,
+    };
   }
   if (source.type.kind !== "record") return null;
   const shapeId = source.type.shapeId;
@@ -445,7 +463,7 @@ export function runtimeKeyPatternRead(
         : lowerer.withUndefinedArmOf(shape.indexValue);
     if (!type) return null;
     const key = save(raw, "%patternKey");
-    return { kind: "recordKeyGet", obj: source, shapeId, key, type, loc };
+    return { value: { kind: "recordKeyGet", obj: source, shapeId, key, type, loc }, key };
   }
   const keys = literalFieldKeys(lowerer, keyNode);
   const fields = keys?.map((k) => shape.fields.find((f) => f.name === k));
@@ -462,5 +480,6 @@ export function runtimeKeyPatternRead(
     key: save(raw, "%patternKey"),
     fieldType: first.type,
   };
-  return keyedFieldRead(lowerer, target, loc, true);
+  const value = keyedFieldRead(lowerer, target, loc, true);
+  return { value, key: target.key! };
 }

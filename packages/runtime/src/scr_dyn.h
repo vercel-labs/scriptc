@@ -1448,6 +1448,10 @@ ScrStr *scr_dyn_string_constructor(const ScrDyn *value);
  * checked-dynamic value to a unit that classifies it by comparing its
  * retain/release function against the table. */
 void scr_dyn_publish_consumers(void);
+/* JS ToPropertyKey: a symbol or string answers itself; any other value runs
+ * ToPrimitive with the string hint, keeping a symbol answer as the key and
+ * converting a non-symbol primitive with ToString. The answer is a retained
+ * string or symbol (+1), or NULL with the exception pending. */
 ScrDyn *scr_dyn_property_key_value(const ScrDyn *value);
 ScrDyn *scr_dyn_to_numeric(const ScrDyn *value);
 ScrDyn *scr_dyn_increment(const ScrDyn *value, bool increment);
@@ -2100,6 +2104,15 @@ extern ScrDyn *(*scr_dyn_function_proto_hook)(void);
  * first Function.prototype value read still answers the one interned object
  * the later read answers. */
 extern void (*scr_dyn_function_members_hook)(void);
+/* RegExp.prototype's interned method value for the member `key` (+1), or NULL
+ * when this unit holds no value for the name. Installed by
+ * scr_dyn_builtin_methods.c, which owns those values, so a program that links
+ * no such unit leaves it NULL and keeps scr_regex.c's refusal. A native
+ * RegExp read through a checked-dynamic member (`e.test` on an untyped
+ * parameter) asks here before it refuses: the value it answers is the one a
+ * direct `re.test` read and `RegExp.prototype.test` intern, so the three
+ * spellings share an identity as they do in Node. */
+extern ScrDyn *(*scr_dyn_regexp_method_hook)(const char *key, size_t len);
 /* Date.prototype as a value (+1), installed by scr_dyn_stdlib_prototype.c,
  * which owns it; NULL when the program links no standard-library prototype
  * unit (it cannot name Date.prototype then). */
@@ -2324,8 +2337,6 @@ bool scr_dyn_array_prototype_element_fence(const ScrDyn *recv);
 bool scr_dyn_is_array_prototype(const ScrDyn *d);
 /* The builtin Object.prototype and Error.prototype singletons. */
 bool scr_dyn_is_object_prototype(const ScrDyn *d);
-bool scr_dyn_is_array_prototype(const ScrDyn *d);
-bool scr_dyn_is_error_prototype(const ScrDyn *d);
 bool scr_dyn_is_error_prototype(const ScrDyn *d);
 /* The checked-dynamic keyed WRITE (`h.k = v` on a dyn receiver): OBJ sets
  * the member (JS: later writes win, insertion order); undefined/null and
@@ -2607,6 +2618,7 @@ bool scr_uncloneable_marked(const ScrDyn *value);
 extern SCR_TL size_t scr_uncloneable_count;
 /* An %Error as the boundary's dyn shape ({name, message[, code]}).
  * Borrows; +1. */
+extern SCR_TL ScrDyn *(*scr_error_custom_prototype_hook)(const ScrStr *name);
 ScrDyn *scr_dyn_from_error(const ScrError *e);
 /* The Error a dynamic error box was built from (+1), or NULL. */
 ScrError *scr_dyn_error_value(const ScrDyn *d);
@@ -3166,7 +3178,11 @@ typedef struct ScrDynHandleOps {
    * names after the class's declared ones. NULL hook = the unit keeps no
    * such object; `tag` is the handle's installed class tag, so a unit whose
    * states have several shapes can tell which ones keep an expando. */
-  ScrDyn *(*own_props)(void *h, ScrDynHandleTag tag);} ScrDynHandleOps;
+  ScrDyn *(*own_props)(void *h, ScrDynHandleTag tag);
+  /* Prototype object for `instanceof` on a handle class whose constructor
+   * lives outside scr_dyn_handle_class.c (+1, or NULL). */
+  ScrDyn *(*prototype)(void);
+} ScrDynHandleOps;
 
 /* The own-property tables of runtime handles (scr_dyn_handle_props.c),
  * consulted by scr_json.c's JavaScript object model build (SCR_JS_OBJECT_MODEL).

@@ -762,15 +762,20 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
             record(cls, name, false);
         } else if (
           ts.isCallExpression(node) &&
-          ts.isPropertyAccessExpression(node.expression) &&
-          integrity.has(node.expression.name.text) &&
+          (ts.isPropertyAccessExpression(node.expression) ||
+            ts.isElementAccessExpression(node.expression)) &&
+          integrity.has(literalKeyOf(node.expression) ?? "") &&
           staticObjectOf(lowerer, node.expression.expression) !== null
         ) {
-          const method = node.expression.name.text;
+          const method = literalKeyOf(node.expression);
           const [target, second] = node.arguments.nodes;
           if (!target) return true;
           const cls = handleClassOf(lowerer, target);
           if (!cls) return true;
+          if (method !== "defineProperty" && method !== "defineProperties") {
+            any = true;
+            return true;
+          }
           if (!second) return true;
           any = true;
           if (method === "defineProperty") definedKey(cls, target, second);

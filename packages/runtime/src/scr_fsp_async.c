@@ -1501,9 +1501,15 @@ ScrPromise *scr_fsp_async_readdir_encoded(ScrStr *path, ScrStr *encoding) {
 
 static ScrPromise *scr_fsp_mkdir_common(ScrStr *path, double mode, bool recursive) {
   if (!scr_fs_path_ok(path, "path")) return scr_fsp_validation_failure();
+  /* Node validates options.mode as a 32-bit unsigned integer before it
+   * touches the filesystem, the same ladder the sync lane runs, so a
+   * negative, fractional or NaN mode rejects instead of creating a
+   * directory. */
+  double parsed;
+  if (!scr_fs_mode_number_valid(mode, "options.mode", &parsed))
+    return scr_fsp_validation_failure();
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_MKDIR, path, "mkdir");
-  /* Omitted calls pass 0777; an explicit mode of 0 is a real mode. */
-  job->mode = mode == mode ? (uint32_t)mode : 0777u;
+  job->mode = (uint32_t)parsed;
   job->sub_mode = recursive ? 1 : 0;
   ScrPromise *p = scr_promise_retain(job->promise);
   scr_fsp_submit(job);

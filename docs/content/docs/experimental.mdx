@@ -495,3 +495,24 @@ $ NODE_OPTIONS=--disallow-code-generation-from-strings node --require @scriptc/e
 
 The hook prints a warning to stderr when the flag is missing, or when the running Node.js version differs from the release the refusal data describes.
 
+
+
+## hostOperation
+
+`hostOperation` starts a task the embedding host performs. In a host-loop library the profile declares the operation name, the host settles or rejects the handle through the profile's settlement symbols, and `await hostOperation(name, payload?)` resumes when it settles. Under Node.js, `setHostOperationHandler` registers the handler for tests and development.
+
+```ts:clipboard.ts
+import { hostOperation } from "@scriptc/experimental";
+
+export async function paste(): Promise<void> {
+  const bytes = await hostOperation("clipboard.read");
+  console.log(new TextDecoder().decode(bytes));
+}
+```
+
+```js:clipboard-node.js
+import { setHostOperationHandler } from "@scriptc/experimental";
+setHostOperationHandler("clipboard.read", async () => new Uint8Array([104, 105]));
+```
+
+The name must be a string literal declared in the profile. Payloads are `Uint8Array`; hosts layer text or JSON on top. `setHostOperationHandler` cannot be called from compiled code. See [Host-Driven Libraries](/docs/host-loop).

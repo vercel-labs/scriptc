@@ -11260,7 +11260,7 @@ function lowerClientHeadersOption(
   const loc = locOf(node);
   if (ts.isObjectLiteralExpression(node)) {
     const entries: { key: string; value: IrExpr; blame: ts.Expression }[] = [];
-    const sensitiveAt: { index: number; init: IrExpr }[] = [];
+    const sensitiveAt = new Map<number, IrExpr>();
     for (const prop of node.properties.nodes) {
       if (sensitiveOut !== null) {
         const sensitiveEntry = h2SensitiveEntry(lowerer, prop);
@@ -11277,15 +11277,12 @@ function lowerClientHeadersOption(
             );
           }
           const key = lowerer.lowerExpr(sensitiveEntry.key);
-          sensitiveAt.push({
-            index: entries.length,
-            init: {
-              kind: "seqExpr",
-              stmts: [{ kind: "exprStmt", expr: key, loc }],
-              result: list,
-              type: list.type,
-              loc,
-            },
+          sensitiveAt.set(entries.length, {
+            kind: "seqExpr",
+            stmts: [{ kind: "exprStmt", expr: key, loc }],
+            result: list,
+            type: list.type,
+            loc,
           });
           continue;
         }
@@ -11342,7 +11339,7 @@ function lowerClientHeadersOption(
     const hasNameSentinel = markArrays && entries.some((e) => needsNameSentinel(e.key));
     /* Every value known at compile time packs into the literal pairs array. */
     if (
-      sensitiveAt.length === 0 &&
+      sensitiveAt.size === 0 &&
       !hasNameSentinel &&
       entries.every((e) => e.value.type.kind !== "array" || e.value.kind === "arrayLit")
     ) {
@@ -11406,7 +11403,7 @@ function lowerClientHeadersOption(
       },
     ];
     const names =
-      sensitiveAt.length !== 0
+      sensitiveAt.size !== 0
         ? lowerer.declareHiddenLocal("%httpSensitiveNames", arrayOf(STRING), true)
         : null;
     if (names !== null)
@@ -11418,9 +11415,11 @@ function lowerClientHeadersOption(
       });
     let position = 0;
     for (const entry of entries) {
-      for (const at of sensitiveAt)
-        if (names !== null && at.index === position)
-          stmts.push({ kind: "assign", localId: names.id, value: at.init, loc });
+      if (names !== null) {
+        const at = sensitiveAt.get(position);
+        if (at !== undefined)
+          stmts.push({ kind: "assign", localId: names.id, value: at, loc });
+      }
       position++;
       const raw = entry.value;
       if (markArrays && needsNameSentinel(entry.key)) {
@@ -11534,9 +11533,10 @@ function lowerClientHeadersOption(
         },
       );
     }
-    for (const at of sensitiveAt)
-      if (names !== null && at.index === entries.length)
-        stmts.push({ kind: "assign", localId: names.id, value: at.init, loc });
+    if (names !== null) {
+      const last = sensitiveAt.get(entries.length);
+      if (last !== undefined) stmts.push({ kind: "assign", localId: names.id, value: last, loc });
+    }
     if (sensitiveOut !== null && names !== null)
       sensitiveOut.value = { kind: "varRef", localId: names.id, type: arrayOf(STRING), loc };
     return { kind: "seqExpr", stmts, result: outRef(), type: pairsT, loc };

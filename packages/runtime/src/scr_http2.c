@@ -1094,8 +1094,12 @@ static ScrDyn *scr_h2_pairs_to_dom(ScrArr *pairs /*borrowed, nullable*/, double 
 static ScrArr *scr_h2_dom_to_pairs(const ScrDyn *headers);
 
 typedef struct {
-  char **names;
-  size_t *lens;
+  char *name;
+  size_t len;
+} ScrH2SensitiveName;
+
+typedef struct {
+  ScrH2SensitiveName *items;
   size_t n, cap;
 } ScrH2Sensitive;
 
@@ -4145,6 +4149,14 @@ static void scr_h2_stream_send(ScrH2Stream *st, const char *data, size_t n) {
 
 static bool scr_h2_name_is_ci(const ScrStr *name, const char *text);
 
+static int scr_h2_sensitive_cmp(const void *a, const void *b) {
+  const ScrH2SensitiveName *x = a, *y = b;
+  size_t common = x->len < y->len ? x->len : y->len;
+  int order = memcmp(x->name, y->name, common);
+  if (order != 0) return order;
+  return x->len < y->len ? -1 : x->len > y->len;
+}
+
 static void scr_h2_sensitive_add(ScrH2Sensitive *set, const ScrStr *name) {
   char *low = malloc(name->len > 0 ? name->len : 1);
   if (!low) scr_h2_oom();
@@ -4152,21 +4164,14 @@ static void scr_h2_sensitive_add(ScrH2Sensitive *set, const ScrStr *name) {
     char c = name->data[k];
     low[k] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
   }
-  for (size_t k = 0; k < set->n; k++) {
-    if (set->lens[k] == name->len && memcmp(set->names[k], low, name->len) == 0) {
-      free(low);
-      return;
-    }
-  }
   if (set->n == set->cap) {
     size_t cap = set->cap != 0 ? set->cap * 2 : 8;
-    set->names = realloc(set->names, cap * sizeof *set->names);
-    set->lens = realloc(set->lens, cap * sizeof *set->lens);
-    if (!set->names || !set->lens) scr_h2_oom();
+    set->items = realloc(set->items, cap * sizeof *set->items);
+    if (!set->items) scr_h2_oom();
     set->cap = cap;
   }
-  set->names[set->n] = low;
-  set->lens[set->n] = name->len;
+  set->items[set->n].name = low;
+  set->items[set->n].len = name->len;
   set->n++;
 }
 
@@ -4179,19 +4184,27 @@ static void scr_h2_sensitive_init(ScrH2Sensitive *set, ScrArr *sensitive) {
     const ScrStr *entry = scr_arr_peek_ref(sensitive, at);
     if (entry != NULL) scr_h2_sensitive_add(set, entry);
   }
+  if (set->n > 1) qsort(set->items, set->n, sizeof *set->items, scr_h2_sensitive_cmp);
 }
 
 static void scr_h2_sensitive_free(ScrH2Sensitive *set) {
-  for (size_t i = 0; i < set->n; i++) free(set->names[i]);
-  free(set->names);
-  free(set->lens);
+  for (size_t i = 0; i < set->n; i++) free(set->items[i].name);
+  free(set->items);
   memset(set, 0, sizeof *set);
 }
 
 static bool scr_h2_sensitive_has(const ScrH2Sensitive *set, const char *lower, size_t len) {
   if (set == NULL) return false;
-  for (size_t i = 0; i < set->n; i++) {
-    if (set->lens[i] == len && memcmp(set->names[i], lower, len) == 0) return true;
+  size_t lo = 0, hi = set->n;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    const ScrH2SensitiveName *entry = &set->items[mid];
+    size_t common = entry->len < len ? entry->len : len;
+    int order = memcmp(entry->name, lower, common);
+    if (order == 0) order = entry->len < len ? -1 : entry->len > len;
+    if (order == 0) return true;
+    if (order < 0) lo = mid + 1;
+    else hi = mid;
   }
   return false;
 }
@@ -4239,7 +4252,7 @@ static void scr_h2_encode_field(ScrH2Buf *b, const ScrH2Sensitive *set, const ch
   scr_h2_hpack_encode_ex(b, low, name_len, value, value_len, never);
 }
 
-static const ScrH2Sensitive scr_h2_no_sensitive_names = {NULL, NULL, 0, 0};
+static const ScrH2Sensitive scr_h2_no_sensitive_names = {NULL, 0, 0};
 
 static ScrArr *scr_h2_dom_sensitive(const ScrDyn *headers, bool *present) {
   if (present != NULL) *present = false;
@@ -10142,17 +10155,14 @@ static ScrDyn *scr_h2_dynh_stream_invoke(void *h, ScrDyn *self, const char *meth
   if (strcmp(method, "respond") == 0) {
     ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
     ScrArr *sensitive = argc > 0 ? scr_h2_dom_sensitive(args[0], NULL) : NULL;
-    if (scr_exc_pending()) return NULL;
     const ScrDyn *opts = argc > 1 ? args[1] : NULL;
     bool ok = true;
-    bool end = scr_h2_dyn_end_opt(opts, &ok) == 1;
-    bool wait = ok ? scr_h2_dyn_bool_opt(opts, "waitForTrailers", false, &ok) : false;
-    if (!ok) {
-      if (pairs) scr_arr_release(pairs);
-      if (sensitive) scr_arr_release(sensitive);
-      return NULL;
-    }
-    scr_http2_stream_respond_wait(st, pairs, sensitive, sensitive != NULL, end, wait);
+    bool end = false, wait = false;
+    if (scr_exc_pending()) goto respond_done;
+    end = scr_h2_dyn_end_opt(opts, &ok) == 1;
+    wait = ok ? scr_h2_dyn_bool_opt(opts, "waitForTrailers", false, &ok) : false;
+    if (ok) scr_http2_stream_respond_wait(st, pairs, sensitive, sensitive != NULL, end, wait);
+  respond_done:
     if (sensitive) scr_arr_release(sensitive);
     if (pairs) scr_arr_release(pairs);
     return scr_exc_pending() ? NULL : scr_dyn_undefined();
@@ -10161,8 +10171,9 @@ static ScrDyn *scr_h2_dynh_stream_invoke(void *h, ScrDyn *self, const char *meth
     /* the informational block; the argument checks throw Node's errors */
     ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
     ScrArr *sensitive = argc > 0 ? scr_h2_dom_sensitive(args[0], NULL) : NULL;
-    if (scr_exc_pending()) return NULL;
+    if (scr_exc_pending()) goto headers_done;
     scr_http2_stream_additional_headers(st, pairs, sensitive, sensitive != NULL);
+  headers_done:
     if (sensitive) scr_arr_release(sensitive);
     if (pairs) scr_arr_release(pairs);
     return scr_exc_pending() ? NULL : scr_dyn_undefined();
@@ -10170,8 +10181,9 @@ static ScrDyn *scr_h2_dynh_stream_invoke(void *h, ScrDyn *self, const char *meth
   if (strcmp(method, "sendTrailers") == 0) {
     ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
     ScrArr *sensitive = argc > 0 ? scr_h2_dom_sensitive(args[0], NULL) : NULL;
-    if (scr_exc_pending()) return NULL;
+    if (scr_exc_pending()) goto trailers_done;
     scr_http2_stream_send_trailers(st, pairs, sensitive, sensitive != NULL);
+  trailers_done:
     if (sensitive) scr_arr_release(sensitive);
     if (pairs) scr_arr_release(pairs);
     return scr_exc_pending() ? NULL : scr_dyn_undefined();

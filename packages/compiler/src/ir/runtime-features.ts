@@ -1384,26 +1384,45 @@ function isWasmNamespace(expr: IrExpr, locals: ReadonlySet<string>): boolean {
   );
 }
 
+/** The literal membership tests the JSPI scan has run since the last read:
+ * one for each string literal a local is ever assigned, and none for a read
+ * of a local, whose answer is decided once as the module is walked. A
+ * regression test reads this count for programs of different sizes instead of
+ * timing them. */
+let wasmJspiScanChecks = 0;
+
+/** The JSPI scan's literal membership tests since the last read. */
+export function takeWasmJspiScanChecks(): number {
+  const count = wasmJspiScanChecks;
+  wasmJspiScanChecks = 0;
+  return count;
+}
+
 /** Collects every local initialized with a string literal or with the
  * WebAssembly namespace (including a dynamic member read of a cast global
  * object) using the typed IR statement traversal. A local records every
  * literal it is ever assigned: the scan is module-wide, so a later write of
- * another string must not take away a member read an earlier value made. */
+ * another string must not take away a member read an earlier value made. It
+ * also answers once per local whether any of those literals names a JSPI
+ * member, so a read of the local costs one lookup however many literals it
+ * held, and no literal is retained. */
 function collectWasmJspiLocals(mod: IrModule): {
-  literals: Map<string, Set<string>>;
+  literalLocals: Map<string, boolean>;
   namespaces: Set<string>;
   runtimeKeys: Set<string>;
 } {
-  const literals = new Map<string, Set<string>>();
+  /* Every local ever assigned a string literal, and whether one of those
+   * literals names a JSPI member. */
+  const literalLocals = new Map<string, boolean>();
   const namespaces = new Set<string>();
   /* Locals that are ever assigned something the scan cannot name (a call's
    * result, a parameter, a member read): a later read of one is a key
    * computed at run time, whatever literals the local also held. */
   const runtimeKeys = new Set<string>();
   const rememberLiteral = (localId: string, value: string): void => {
-    const values = literals.get(localId);
-    if (values === undefined) literals.set(localId, new Set([value]));
-    else values.add(value);
+    wasmJspiScanChecks++;
+    if (WASM_JSPI_MEMBER_NAMES.has(value)) literalLocals.set(localId, true);
+    else if (!literalLocals.has(localId)) literalLocals.set(localId, false);
   };
   const remember = (localId: string, value: IrExpr): void => {
     if (value.kind === "strLit") rememberLiteral(localId, value.value);
@@ -1419,22 +1438,23 @@ function collectWasmJspiLocals(mod: IrModule): {
     },
   };
   for (const fn of mod.functions) everyStmtList(fn.body, visitor);
-  return { literals, namespaces, runtimeKeys };
+  return { literalLocals, namespaces, runtimeKeys };
 }
 
 function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
-  const { literals, namespaces, runtimeKeys } = collectWasmJspiLocals(mod);
+  const { literalLocals, namespaces, runtimeKeys } = collectWasmJspiLocals(mod);
   let found = false;
   return {
     expr: (node) => {
       if (found || node.kind !== "dynKeyGet") return;
       const key = node.key;
       if (key.kind === "varRef") {
-        const values = literals.get(key.localId);
-        if (values !== undefined) {
-          for (const value of values) {
-            if (WASM_JSPI_MEMBER_NAMES.has(value)) found = true;
-          }
+        /* The local's literals were tested for member names once, as the
+         * module was walked, so this read costs one lookup however many
+         * literals the local ever held. */
+        const named = literalLocals.get(key.localId);
+        if (named !== undefined) {
+          if (named) found = true;
           /* A local that also takes a value the scan cannot name may hold a
            * member name at run time, so its reads are computed keys. */
           if (!runtimeKeys.has(key.localId)) return;

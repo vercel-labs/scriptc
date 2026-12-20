@@ -29,7 +29,10 @@ extern "C" {
  * ToString'd, flags are ToInt32'd, a failed dlopen throws ERR_DLOPEN_FAILED
  * carrying the platform loader's message, an addon with no Node-API entry
  * throws ERR_DLOPEN_FAILED "Module did not self-register", and an init that
- * returns a different exports value replaces module.exports. */
+ * returns a different exports value replaces module.exports. A read of
+ * `module.filename` that throws answers the load before anything is opened;
+ * Node 24 reads the member only after the open, so its constructor and
+ * initializer have run by the time that error reaches the caller. */
 void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double argc);
 
 #if defined(__cplusplus)

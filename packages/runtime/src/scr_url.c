@@ -220,8 +220,10 @@ static void ub_push_encoded(UrlBuf *b, unsigned char c, bool (*needs)(unsigned c
 
 /* ── parsing ─────────────────────────────────────────────────────────── */
 
-static void scr_url_throw_invalid(void) {
-  scr_throw_error_msg_code(SCR_ERR_TYPE, "Invalid URL", 11, "ERR_INVALID_URL");
+/* Node's ERR_INVALID_URL; a NULL input (pathToFileURL's own refusal) keeps it
+ * code-only, as it reads without one. */
+static void scr_url_throw_invalid(const ScrStr *input) {
+  scr_throw_error_msg_code_input_base(SCR_ERR_TYPE, "Invalid URL", 11, "ERR_INVALID_URL", input, NULL);
 }
 
 static bool is_special_scheme(const char *s, size_t len) {
@@ -936,7 +938,7 @@ static ScrUrl *url_parse_fresh(ScrStr *input) {
   }
   if (sl == 0 || sl >= len || buf[sl] != ':') {
     free(owned);
-    scr_url_throw_invalid();
+    scr_url_throw_invalid(input);
     return NULL;
   }
   /* Only an uppercase scheme byte is rewritten, so a read-only span stays
@@ -1013,7 +1015,7 @@ static ScrUrl *url_parse_fresh(ScrStr *input) {
         scr_str_release(host);
         scr_str_release(port);
         free(owned);
-        scr_url_throw_invalid();
+        scr_url_throw_invalid(input);
         return NULL;
       }
       has_authority = true;
@@ -1058,7 +1060,7 @@ static ScrUrl *url_parse_fresh(ScrStr *input) {
       scr_str_release(host);
       scr_str_release(port);
       free(owned);
-      scr_url_throw_invalid();
+      scr_url_throw_invalid(input);
       return NULL;
     }
     has_authority = true;
@@ -1132,6 +1134,16 @@ ScrUrl *scr_url_new(ScrStr *input) {
  * Reuse the absolute parser for encoding, dot segments, authority validation,
  * and canonicalization. The base is parsed even for an absolute input: an
  * invalid supplied base is a constructor error in Node. */
+/* The two-argument constructor's refusal: Node reports the input it was given
+ * and the base it resolved against, whichever of the two failed. Borrows
+ * both; the base is converted as the constructor converts it. */
+static void scr_url_throw_invalid_base(const ScrStr *input, const ScrStr *base) {
+  ScrStr *usv = url_usv((ScrStr *)base);
+  scr_throw_error_msg_code_input_base(SCR_ERR_TYPE, "Invalid URL", 11, "ERR_INVALID_URL", input,
+                                      usv ? usv : base);
+  if (usv) scr_str_release(usv);
+}
+
 ScrUrl *scr_url_new_base(ScrStr *input, ScrStr *base_input) {
   ScrStr *usv = url_usv(input);
   if (usv) {
@@ -1140,7 +1152,11 @@ ScrUrl *scr_url_new_base(ScrStr *input, ScrStr *base_input) {
     return u;
   }
   ScrUrl *base = scr_url_new(base_input);
-  if (!base) return NULL;
+  if (!base) {
+    scr_exc_clear();
+    scr_url_throw_invalid_base(input, base_input);
+    return NULL;
+  }
   size_t begin = 0, end = input->len;
   while (begin < end && (unsigned char)input->data[begin] <= 0x20) begin++;
   while (end > begin && (unsigned char)input->data[end - 1] <= 0x20) end--;
@@ -1171,6 +1187,10 @@ ScrUrl *scr_url_new_base(ScrStr *input, ScrStr *base_input) {
   ScrUrl *result = NULL;
   if (scheme_len && (!same_scheme || !special)) {
     result = scr_url_new(input);
+    if (!result) {
+      scr_exc_clear();
+      scr_url_throw_invalid_base(input, base_input);
+    }
     goto done;
   }
   if (scheme_len) {
@@ -1181,7 +1201,7 @@ ScrUrl *scr_url_new_base(ScrStr *input, ScrStr *base_input) {
   bool authority = slash && len > 1 && (raw[1] == '/' || (special && raw[1] == '\\'));
   bool opaque = !base->has_authority && (!base->path->len || base->path->data[0] != '/');
   if (opaque && (!len || raw[0] != '#')) {
-    scr_url_throw_invalid();
+    scr_url_throw_invalid_base(input, base_input);
     goto done;
   }
   UrlBuf absolute;
@@ -1238,6 +1258,10 @@ ScrUrl *scr_url_new_base(ScrStr *input, ScrStr *base_input) {
   ScrStr *resolved = ub_take(&absolute);
   result = scr_url_new(resolved);
   scr_str_release(resolved);
+  if (!result) {
+    scr_exc_clear();
+    scr_url_throw_invalid_base(input, base_input);
+  }
 done:
   ub_free(&cleaned);
   scr_url_release(base);
@@ -1937,7 +1961,7 @@ static ScrUrl *scr_url_from_path_impl(ScrStr *path, bool win32) {
       ub_free(&name);
       if (!valid) {
         scr_str_release(resolved);
-        scr_url_throw_invalid();
+        scr_url_throw_invalid(NULL);
         return NULL;
       }
       ScrStr *encoded = scr_url_encode_file_path(resolved->data + host_end,
@@ -2305,16 +2329,130 @@ ScrDyn *scr_url_to_http_options(ScrUrl *u) {
   return options;
 }
 
+static ScrDyn *url_property_read(const ScrDyn *object, const char *name);
+
+static ScrDyn *scr_url_to_http_options_object(const ScrDyn *value) {
+  static const char *const names[] = {"hostname", "pathname", "port", "username", "password", "search"};
+  ScrDyn *options = scr_dyn_new_obj_null_proto();
+  ScrDyn *reads[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+  ScrDyn *protocol = NULL, *hostname = NULL, *hash = NULL, *href = NULL;
+  ScrStr *path = NULL;
+  for (size_t i = 0; i < 6; i++) {
+    reads[i] = url_property_read(value, names[i]);
+    if (!reads[i]) goto fail;
+  }
+  ScrDyn *spread = scr_dyn_copy_data_properties(options, value);
+  if (!spread) goto fail;
+  scr_dyn_release(spread);
+  protocol = url_property_read(value, "protocol");
+  if (!protocol) goto fail;
+  if (reads[0]->kind == SCR_DYN_STR) {
+    const ScrStr *text = reads[0]->v.str;
+    if (text->len && text->data[0] == '[') {
+      ScrStr *inner = scr_str_slice((ScrStr *)text, 1, -1);
+      hostname = scr_dyn_new_str(inner);
+      scr_str_release(inner);
+    } else {
+      hostname = scr_dyn_retain(reads[0]);
+    }
+  } else {
+    bool bracket = false;
+    if (scr_dyn_truthy(reads[0])) {
+      ScrDyn *first = scr_dyn_obj_read(reads[0], "0", 1);
+      if (!first) goto fail;
+      bracket = first->kind == SCR_DYN_STR && first->v.str->len == 1 && first->v.str->data[0] == '[';
+      scr_dyn_release(first);
+    }
+    if (!bracket) {
+      hostname = scr_dyn_retain(reads[0]);
+    } else {
+      ScrStr *text = scr_dyn_string_coerce_js(reads[0]);
+      if (!text) goto fail;
+      ScrStr *inner = scr_str_slice(text, 1, -1);
+      hostname = scr_dyn_new_str(inner);
+      scr_str_release(inner);
+      scr_str_release(text);
+    }
+  }
+  hash = url_property_read(value, "hash");
+  if (!hash) goto fail;
+  scr_dyn_obj_set(options, "protocol", 8, protocol);
+  protocol = NULL;
+  scr_dyn_obj_set(options, "hostname", 8, hostname);
+  hostname = NULL;
+  scr_dyn_obj_set(options, "hash", 4, hash);
+  hash = NULL;
+  scr_dyn_obj_set(options, "search", 6, scr_dyn_retain(reads[5]));
+  scr_dyn_obj_set(options, "pathname", 8, scr_dyn_retain(reads[1]));
+  ScrStr *left = scr_dyn_truthy(reads[1]) ? scr_dyn_string_coerce_js(reads[1]) : scr_str_new("", 0);
+  if (!left) goto fail;
+  ScrStr *right = scr_dyn_truthy(reads[5]) ? scr_dyn_string_coerce_js(reads[5]) : scr_str_new("", 0);
+  if (!right) {
+    scr_str_release(left);
+    goto fail;
+  }
+  path = scr_str_concat_move(left, right);
+  scr_str_release(right);
+  scr_dyn_obj_set(options, "path", 4, scr_dyn_new_str(path));
+  href = url_property_read(value, "href");
+  if (!href) goto fail;
+  scr_dyn_obj_set(options, "href", 4, href);
+  href = NULL;
+  if (!(reads[2]->kind == SCR_DYN_STR && reads[2]->v.str->len == 0)) {
+    double number = scr_dyn_number_constructor(reads[2]);
+    if (scr_exc_pending()) goto fail;
+    scr_dyn_obj_set(options, "port", 4, scr_dyn_new_num(number));
+  }
+  if (scr_dyn_truthy(reads[3]) || scr_dyn_truthy(reads[4])) {
+    ScrStr *user_text = reads[3]->kind == SCR_DYN_STR ? scr_str_retain(reads[3]->v.str)
+                                                     : scr_dyn_string_coerce_js(reads[3]);
+    ScrStr *user = user_text ? scr_str_decode_uri_component(user_text) : NULL;
+    scr_str_release(user_text);
+    if (!user) goto fail;
+    ScrStr *pass_text = reads[4]->kind == SCR_DYN_STR ? scr_str_retain(reads[4]->v.str)
+                                                     : scr_dyn_string_coerce_js(reads[4]);
+    ScrStr *pass = pass_text ? scr_str_decode_uri_component(pass_text) : NULL;
+    scr_str_release(pass_text);
+    if (!pass) {
+      scr_str_release(user);
+      goto fail;
+    }
+    UrlBuf auth;
+    ub_init(&auth);
+    ub_append(&auth, user->data, user->len);
+    ub_push(&auth, ':');
+    ub_append(&auth, pass->data, pass->len);
+    ScrStr *text = ub_take(&auth);
+    scr_dyn_obj_set(options, "auth", 4, scr_dyn_new_str(text));
+    scr_str_release(text);
+    scr_str_release(user);
+    scr_str_release(pass);
+  }
+  for (size_t i = 0; i < 6; i++) scr_dyn_release(reads[i]);
+  scr_str_release(path);
+  return options;
+fail:
+  for (size_t i = 0; i < 6; i++) scr_dyn_release(reads[i]);
+  scr_dyn_release(protocol);
+  scr_dyn_release(hostname);
+  scr_dyn_release(hash);
+  scr_dyn_release(href);
+  scr_str_release(path);
+  scr_dyn_release(options);
+  return NULL;
+}
+
 ScrDyn *scr_url_to_http_options_dyn(const ScrDyn *value) {
   if (scr_dyn_native_url_is(value)) return scr_url_to_http_options(value->v.handle.ptr);
-  if (!value || value->kind <= SCR_DYN_STR || value->kind == SCR_DYN_UNDEF ||
-      value->kind == SCR_DYN_BIGINT || value->kind == SCR_DYN_SYMBOL) {
+  bool object = value && (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR ||
+                          value->kind == SCR_DYN_FUNC || value->kind == SCR_DYN_HANDLE ||
+                          value->kind == SCR_DYN_TYPED_REF || value->kind == SCR_DYN_BYTES ||
+                          value->kind == SCR_DYN_PROMISE || value->kind == SCR_DYN_PROXY);
+  if (!object) {
     scr_dyn_arg_type_fail("url", "of type object", value);
     return NULL;
   }
-  static const char message[] = "url.urlToHttpOptions of an object that is not a URL is not supported yet";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-  return NULL;
+  return scr_url_to_http_options_object(value);
 }
 
 /* URL's interface getters: a Reflect.get with an explicit receiver reads

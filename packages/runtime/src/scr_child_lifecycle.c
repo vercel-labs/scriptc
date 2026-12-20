@@ -89,7 +89,6 @@ void scr_child_off_close(ScrChild *c, ScrClosure *cb) {
 
 void scr_child_off_error(ScrChild *c, ScrClosure *cb) {
   SCR_IF_ISLAND(c, scr_child_island_ops->off(c->island, SCR_CHILD_EV_ERROR, cb); return);
-  if (c->settled) return; /* the 'error' emit is in flight (or done) */
   for (size_t i = c->n_err; i > 0; i--) {
     if (!scr_closure_identity_equal(c->err_cbs[i - 1].cb, cb)) continue;
     scr_closure_release(c->err_cbs[i - 1].cb);

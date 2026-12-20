@@ -251,7 +251,7 @@ static void scr_ads_react(void *ctx, ScrPromise *settled) {
   ScrAdsJob *job = ctx;
   ScrAlsCtx *prev_als = scr_als_dispatch_enter(job->als);
   ScrAdsStack *s = scr_ads_of(job->parked);
-  job->stack = scr_dyn_retain(job->parked);
+  job->stack = job->parked;
   if (s != NULL) {
     job->error = s->parked_error;
     s->parked_error = NULL;
@@ -291,10 +291,10 @@ static void scr_ads_step(ScrAdsJob *job) {
                 : scr_dyn_call(r.method, NULL, 0, "onDisposeAsync");
       scr_dyn_this_pop();
     }
-    scr_dyn_consumer_ops_acquire()->release(r.value);
-    if (r.method) scr_dyn_consumer_ops_acquire()->release(r.method);
     slot->value = NULL;
     slot->method = NULL;
+    scr_dyn_consumer_ops_acquire()->release(r.value);
+    if (r.method) scr_dyn_consumer_ops_acquire()->release(r.method);
     if (!out) {
       scr_ads_record(job, scr_exc_take());
       if (!fallback) continue;

@@ -202,8 +202,15 @@ export class PublishWalkers {
    * arm, or null when no conversion retypes `elem`. Every present slot is
    * checked (LlEmitter.checkRetargetedElem) before scr_pub_arr walks them:
    * the runtime skips NULL, the null sentinel and values already published
-   * without calling the element walker, so a check there would miss them. */
-  private checkedArrayBody(elem: IrType, walker: string | null): string | null {
+   * without calling the element walker, so a check there would miss them.
+   * The scan runs behind this walk's memo of validated (array, validator)
+   * pairs, though: a graph that reaches one shared array through many
+   * references (a Map with many keys on it) would otherwise rescan every slot
+   * for each reference. The array's published bit is not that memo: a union
+   * view of the same array can mark it first without checking it against
+   * `elem`, so `sym`, this walker, is the validator a later narrow reference
+   * keys its own scan by. */
+  private checkedArrayBody(elem: IrType, walker: string | null, sym: string): string | null {
     const check = this.host.checkArrayElem;
     if (check === undefined || !check(new BlockBuilder(), "%o", elem)) return null;
     for (const decl of [
@@ -212,19 +219,25 @@ export class PublishWalkers {
       "declare double @scr_arr_state(ptr, double)",
       "declare ptr @scr_arr_peek_ref(ptr, double) memory(read)",
       "declare void @scr_pub_arr(ptr, ptr, ptr)",
+      "declare zeroext i1 @scr_pub_arr_validated(ptr, ptr, ptr)",
     ])
       this.host.declare(decl);
     const G = new BlockBuilder();
     const slot = G.slot();
     G.entryAllocas.push(`${slot} = alloca double`);
-    const first = G.tmp();
-    G.line(`${first} = call double @scr_arr_next_present(ptr %o, double 0.0)`);
-    G.line(`store double ${first}, ptr ${slot}`);
-    const head = G.newLabel("pub.check.head"),
+    const first = G.newLabel("pub.check.first"),
+      head = G.newLabel("pub.check.head"),
       body = G.newLabel("pub.check.body"),
       value = G.newLabel("pub.check.value"),
       next = G.newLabel("pub.check.next"),
       done = G.newLabel("pub.check.done");
+    const seen = G.tmp();
+    G.line(`${seen} = call zeroext i1 @scr_pub_arr_validated(ptr %ctx, ptr %o, ptr ${sym})`);
+    G.condBr(seen, done, first);
+    G.startBlock(first);
+    const start = G.tmp();
+    G.line(`${start} = call double @scr_arr_next_present(ptr %o, double 0.0)`);
+    G.line(`store double ${start}, ptr ${slot}`);
     G.br(head);
     G.startBlock(head);
     const index = G.tmp(),
@@ -296,7 +309,7 @@ export class PublishWalkers {
       case "array": {
         const walker = this.walker(t.elem, `${path}[element]`, loc);
         if (scalarRefusal(t.elem)) throw new LlvmUnsupportedError(`publish of ${typeKey(t)}`, loc);
-        const checked = this.checkedArrayBody(t.elem, walker);
+        const checked = this.checkedArrayBody(t.elem, walker, sym);
         if (checked !== null) return [head, checked, `}`];
         this.host.declare(`declare void @scr_pub_arr(ptr, ptr, ptr)`);
         return [

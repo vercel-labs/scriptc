@@ -152,6 +152,7 @@ import {
 } from "../../ir/int32-slots.js";
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
+import { dropUnreadObjectKeys } from "../../ir/unread-object-keys.js";
 import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
 import { dropUnusedClassFields } from "../../ir/unused-fields.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
@@ -985,7 +986,10 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                           freezeInitOnlyGlobals(
                                             holdCharLocalsAsUnits(
                                               dropUnwrittenPropertyBags(
-                                                runPairedWhileLoopsAsFor(mod, nodes),
+                                                dropUnreadObjectKeys(
+                                                  runPairedWhileLoopsAsFor(mod, nodes),
+                                                  nodes,
+                                                ),
                                                 nodes,
                                               ),
                                               nodes,

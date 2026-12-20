@@ -396,6 +396,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.compile",
   "wasm.validate",
   "wasm.instantiate",
+  "wasm.compileStreaming",
+  "wasm.instantiateStreaming",
   "wasm.moduleNew",
   "wasm.instanceNew",
   "wasm.errorNew",
@@ -801,6 +803,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http2.sessionSettingsDynCb",
   "http2.sessionOnSettingsDyn",
   "http2.sessionSetLocalWindowSize",
+  "http2.serverUpdateSettings",
   "http2.sessionPing",
   "http2.sessionPingPayload",
   "http2.getPackedSettings",
@@ -1055,6 +1058,8 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // Non-TTY stdin: Node's stdin has no setRawMode member, so the call is
   // the exact catchable TypeError.
   "process.stdinSetRawMode",
+  "process.stdinSetRawModeNamed",
+  "process.stdinSetRawModeValue",
   // read(size) above the 1 GiB high-water mark: Node's ERR_OUT_OF_RANGE.
   "stdin.read",
   // The unguarded h2-only stream call: always throws Node's TypeError.

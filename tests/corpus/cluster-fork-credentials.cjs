@@ -4,6 +4,9 @@
 // neither keeps the worker's inherited supplementary groups.
 const cluster = require("cluster");
 
+const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+const gid = typeof process.getgid === "function" ? process.getgid() : 0;
+
 const describe = (error) =>
   error.constructor.name + " " + error.code + " " + error.errno + " " + error.syscall + " " + JSON.stringify(error.message);
 
@@ -30,9 +33,9 @@ const kernelGroups = () => {
 };
 
 const runs = [
-  ["both", { uid: process.getuid(), gid: process.getgid() }],
-  ["uid-only", { uid: process.getuid(), gid: undefined }],
-  ["gid-only", { uid: undefined, gid: process.getgid() }],
+  ["both", { uid: uid, gid: gid }],
+  ["uid-only", { uid: uid, gid: undefined }],
+  ["gid-only", { uid: undefined, gid: gid }],
   ["nullish", { uid: null, gid: null }],
   ["absent", { uid: undefined, gid: undefined }],
 ];
@@ -46,7 +49,7 @@ if (cluster.isPrimary) {
     enumerable: true,
     configurable: true,
   });
-  cluster.setupPrimary({ uid: String(process.getuid()) });
+  cluster.setupPrimary({ uid: String(uid) });
   try {
     cluster.fork(envWithGetter);
     console.log("env-getter no throw");
@@ -60,7 +63,7 @@ if (cluster.isPrimary) {
       throw new Error("env value");
     },
   });
-  cluster.setupPrimary({ uid: String(process.getuid()) });
+  cluster.setupPrimary({ uid: String(uid) });
   try {
     cluster.fork(envWithValue);
     console.log("env-value no throw");
@@ -68,13 +71,13 @@ if (cluster.isPrimary) {
     console.log("env-value", error.constructor.name, error.code, JSON.stringify(error.message));
   }
 
-  refuse("uid-string", { uid: String(process.getuid()) });
+  refuse("uid-string", { uid: String(uid) });
   refuse("uid-fraction", { uid: 0.5 });
   refuse("uid-boolean", { uid: true });
   refuse("uid-negative", { uid: -1 });
-  refuse("gid-string", { gid: String(process.getgid()) });
-  cluster.setupPrimary({ uid: process.getuid(), gid: process.getgid() });
-  console.log("settings", cluster.settings.uid === process.getuid(), cluster.settings.gid === process.getgid());
+  refuse("gid-string", { gid: String(gid) });
+  cluster.setupPrimary({ uid: uid, gid: gid });
+  console.log("settings", cluster.settings.uid === uid, cluster.settings.gid === gid);
 
   let next = 0;
   const runCase = () => {
@@ -105,8 +108,8 @@ if (cluster.isPrimary) {
   runCase();
 } else {
   process.send({
-    uid: process.getuid(),
-    gid: process.getgid(),
+    uid: uid,
+    gid: gid,
     euid: process.geteuid(),
     egid: process.getegid(),
     groups: kernelGroups(),

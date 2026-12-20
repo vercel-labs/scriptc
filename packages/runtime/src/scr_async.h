@@ -947,6 +947,12 @@ void scr_next_tick_raw(void (*fn)(void));
 /* A raw check-phase marker: runs when the check phase opens, before that
  * turn's immediates (async_hooks destroy notifications), once. */
 void scr_set_check_raw(void (*fn)(void));
+
+/* The same marker with an owner: `cancel` releases what the marker holds when
+ * teardown drops it before it runs (NULL: nothing). A unit whose marker
+ * drains a queue of its own passes the drain as `cancel`, so the queue is
+ * freed whether the marker runs or the loop takes it away. */
+void scr_next_tick_raw_owned(void (*fn)(void), void (*cancel)(void));
 /* The owner of raw-tick state that the markers themselves hold (a queue the
  * marker drains) releases it here: teardown drops queued markers without
  * running them, so their owner's state would leak otherwise. Called on the

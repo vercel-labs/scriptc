@@ -59,6 +59,26 @@ console.log(wrapped);
   expect(ir).toContain("@scr_wasm_set_suspending_reader");
 });
 
+test("a Suspending read as a value registers once per thread, the worker's startup included", async () => {
+  // The reader lives in the running thread's slot, so a Worker that builds a
+  // wrapper from the constructor value needs the registration its own startup
+  // runs: one call for the main thread's program prologue and one for the
+  // worker branch, which is all a thread that skipped it gets.
+  const ir = await llvmFor(`
+import { Worker } from "node:worker_threads";
+class Rejecting {
+  then(_resolve: (value: number) => void, reject: (reason: Error) => void): void {
+    reject(new Error("rejected then"));
+  }
+}
+const Suspending = WebAssembly.Suspending;
+const wrapped: unknown = new Suspending((): Rejecting => new Rejecting());
+console.log(wrapped);
+new Worker(new URL(import.meta.url));
+`);
+  expect(ir.match(/call void @scr_wasm_set_suspending_reader/g)?.length).toBe(2);
+});
+
 test("a direct new WebAssembly.Suspending call carries its own reader", async () => {
   // The call site passes the reader itself, so nothing is registered at
   // startup and programs that never read the constructor as a value keep

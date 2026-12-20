@@ -13405,6 +13405,7 @@
         "tests": [
           "tests/corpus/cluster-disconnect-primary.cjs",
           "tests/corpus/cluster-fork-lifecycle.cjs",
+          "tests/corpus/cluster-listening.cjs",
           "tests/corpus/cluster-settings-policy.cjs",
           "tests/corpus/cluster-worker-marker/main.ts"
         ]
@@ -13432,6 +13433,7 @@
         "status": "partial",
         "evidence": "compiler-feature:cluster.Worker",
         "tests": [
+          "tests/corpus/cluster-listening.cjs",
           "tests/corpus/cluster-fork-lifecycle.cjs",
           "tests/corpus/cluster-settings-policy.cjs",
           "tests/corpus/cluster-worker-marker/main.ts",
@@ -13771,8 +13773,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:cluster"
+        "status": "partial",
+        "evidence": "compiler-feature:cluster.'listening'",
+        "tests": [
+          "tests/corpus/cluster-listening.cjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -14258,8 +14263,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:cluster"
+        "status": "partial",
+        "evidence": "compiler-feature:cluster.'listening'",
+        "tests": [
+          "tests/corpus/cluster-listening.cjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -30680,6 +30688,7 @@
           "tests/corpus/2214-dc-bind-store.cjs",
           "tests/corpus/child-process-diagnostics-channel.cjs",
           "tests/corpus/dc-non-als-bind-store.ts",
+          "tests/corpus/dc-worker-crypto-sqlite-module.ts",
           "tests/corpus/diagnostics-channel-audit.cjs",
           "tests/corpus/diagnostics-channel-console-instance.cjs",
           "tests/corpus/diagnostics-channel-console.cjs",
@@ -31266,7 +31275,7 @@
       },
       "static": {
         "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "evidence": "compiler-feature:diagnostics_channel.'crypto.fips.indicator'"
       },
       "anchorSource": "exact"
     },
@@ -32407,8 +32416,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'worker_threads'",
+        "tests": [
+          "tests/corpus/dc-worker-crypto-sqlite-module.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32453,8 +32465,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'sqlite.db.query'",
+        "tests": [
+          "tests/corpus/dc-worker-crypto-sqlite-module.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -35246,6 +35261,7 @@
           "tests/corpus/crypto-kdf-arguments.cjs",
           "tests/corpus/crypto-sign-callback-types.ts",
           "tests/corpus/dgram-bind-fd.ts",
+          "tests/corpus/error-codes-dns-set-servers-urlpattern.mjs",
           "tests/corpus/error-stack-frames.ts",
           "tests/corpus/error-stack-limit.ts",
           "tests/corpus/fs-dir-dispose.ts",
@@ -35289,14 +35305,18 @@
           "tests/corpus/sqlite-errors.ts",
           "tests/corpus/sqlite-value-types.ts",
           "tests/corpus/stream-end-already-finished.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-unreflected.mjs",
+          "tests/corpus/stream-to-async-streamable-unreflected.ts",
           "tests/corpus/tls-check-server-identity.ts",
+          "tests/corpus/wasm-streaming-response.ts",
           "tests/corpus/web-stream-readable-untyped.mjs",
           "tests/corpus/worker-cpu-usage.ts",
           "tests/corpus/worker-port-closed-and-net-transfer-guard.ts",
           "tests/corpus/zlib-codec-invalid-params.cjs",
           "tests/corpus/zstd-compress.cjs",
           "tests/diagnostics/compat-absent-node-apis.ts",
-          "tests/diagnostics/compat-absent-web-globals.ts",
           "tests/fixtures/node-test/cases/ctx-plan-options.ts",
           "tests/fixtures/node-types/terminal-error-fields.ts",
           "tests/harness/project-config.test.ts",
@@ -37486,8 +37506,11 @@
       "anchor": "err_dns_set_servers_failed",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_DNS_SET_SERVERS_FAILED"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_DNS_SET_SERVERS_FAILED",
+        "tests": [
+          "tests/corpus/error-codes-dns-set-servers-urlpattern.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -40058,10 +40081,10 @@
       "anchor": "err_invalid_url_pattern",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:errors.ERR_INVALID_URL_PATTERN",
         "tests": [
-          "tests/diagnostics/compat-absent-web-globals.ts"
+          "tests/corpus/error-codes-dns-set-servers-urlpattern.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -41787,8 +41810,14 @@
       "anchor": "err_stream_iter_missing_flag",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_STREAM_ITER_MISSING_FLAG"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_STREAM_ITER_MISSING_FLAG",
+        "tests": [
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-unreflected.mjs",
+          "tests/corpus/stream-to-async-streamable-unreflected.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -43062,8 +43091,11 @@
       "anchor": "err_webassembly_response",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WEBASSEMBLY_RESPONSE"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_WEBASSEMBLY_RESPONSE",
+        "tests": [
+          "tests/corpus/wasm-streaming-response.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -56596,6 +56628,7 @@
           "tests/corpus/9993-resource-timing-buffered.ts",
           "tests/corpus/9996-resource-timing.ts",
           "tests/corpus/abort-signal-static-handles.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/buffer-atob-btoa.js",
           "tests/corpus/cjs-exports-binding/main.cjs",
           "tests/corpus/compat-cjs-module-globals/main.cjs",
@@ -58300,6 +58333,7 @@
         "status": "partial",
         "evidence": "compiler-feature:globals.WebSocket",
         "tests": [
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/websocket-echo.ts",
           "tests/corpus/websocket-validation.mjs"
         ]
@@ -58723,9 +58757,10 @@
         "evidence": "compiler-feature:globals.structuredClone",
         "tests": [
           "tests/corpus/2283-structured-clone.cjs",
-          "tests/corpus/structured-clone-regexp.ts",
           "tests/corpus/5324-structured-clone-documents.ts",
-          "tests/corpus/9917-structured-clone-errors.ts"
+          "tests/corpus/9917-structured-clone-errors.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/structured-clone-regexp.ts"
         ]
       },
       "anchorSource": "exact"
@@ -64442,6 +64477,7 @@
           "tests/corpus/http2-server-timeout-capture.ts",
           "tests/corpus/http2-server-timeout-once.ts",
           "tests/corpus/http2-server-timeout-settle.ts",
+          "tests/corpus/http2-server-update-settings.ts",
           "tests/corpus/http2-session-controls.ts",
           "tests/corpus/http2-session-error.ts",
           "tests/corpus/http2-session-local-window.ts",
@@ -67029,8 +67065,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "supported",
+        "evidence": "compiler-feature:http2.server.updateSettings",
+        "tests": [
+          "tests/corpus/http2-server-update-settings.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -67342,8 +67381,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "supported",
+        "evidence": "compiler-feature:http2.server.updateSettings",
+        "tests": [
+          "tests/corpus/http2-server-update-settings.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -77746,6 +77788,7 @@
           "tests/corpus/net-create-server-options.ts",
           "tests/corpus/net-is-ip-inputs.ts",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-paused-socket-exit.cjs",
@@ -78501,6 +78544,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78556,6 +78600,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78581,6 +78626,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78606,6 +78652,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -82127,6 +82174,8 @@
           "tests/corpus/perf-entry-globals.cjs",
           "tests/corpus/perf-entry-object-tag.ts",
           "tests/corpus/perf-event-loop-utilization.ts",
+          "tests/corpus/perf-histogram-dispose.mjs",
+          "tests/corpus/perf-histogram-dispose.ts",
           "tests/corpus/perf-histogram-ewma.ts",
           "tests/corpus/perf-histogram-inference.ts",
           "tests/corpus/perf-hooks-event-loop-histogram.ts",
@@ -82137,6 +82186,7 @@
           "tests/corpus/perf-loop-metrics-sync.ts",
           "tests/corpus/perf-loop-metrics-timer.ts",
           "tests/corpus/perf-loop-metrics-turns.ts",
+          "tests/corpus/perf-node-entry-flags-kind.ts",
           "tests/corpus/perf-node-timing-dyn.cjs",
           "tests/corpus/perf-node-timing-receiver.ts",
           "tests/corpus/perf-node-timing.ts",
@@ -82763,7 +82813,8 @@
         "status": "partial",
         "evidence": "compiler-feature:perf_hooks.PerformanceNodeEntry",
         "tests": [
-          "tests/corpus/9976-timerify.js"
+          "tests/corpus/9976-timerify.js",
+          "tests/corpus/perf-node-entry-flags-kind.ts"
         ]
       },
       "anchorSource": "exact"
@@ -85285,8 +85336,12 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:perf_hooks"
+        "status": "supported",
+        "evidence": "compiler-feature:perf_hooks.histogram",
+        "tests": [
+          "tests/corpus/perf-histogram-dispose.ts",
+          "tests/corpus/perf-histogram-dispose.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -94896,6 +94951,8 @@
           "tests/corpus/stream-reader-iterator.mjs",
           "tests/corpus/stream-set-default-hwm.ts",
           "tests/corpus/stream-set-encoding-hwm.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
           "tests/corpus/stream-web-predicates-js.cjs",
           "tests/corpus/stream-web-predicates.ts",
           "tests/corpus/stream-wrap.ts",
@@ -97347,8 +97404,12 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:stream"
+        "status": "partial",
+        "evidence": "compiler-feature:stream.readable",
+        "tests": [
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -107835,10 +107896,13 @@
         "tests": [
           "tests/corpus/1448-stream-columns.ts",
           "tests/corpus/2992-stream-rows.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts",
           "tests/corpus/terminal-stream-properties.ts",
           "tests/corpus/tty-write-stream-color-methods.ts",
           "tests/corpus/tty-write-stream-cursor-methods.ts",
           "tests/fixtures/node-types/terminal-error-fields.ts",
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
           "tests/harness/terminal-geometry.test.ts",
           "tests/harness/tty-color-methods.test.ts",
           "tests/harness/tty-cursor-methods.test.ts"
@@ -107887,8 +107951,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:tty"
+        "status": "partial",
+        "evidence": "compiler-feature:tty.readStream.setRawMode",
+        "tests": [
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -107963,8 +108032,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:tty"
+        "status": "partial",
+        "evidence": "compiler-feature:tty.rawMode",
+        "tests": [
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -108361,6 +108435,7 @@
           "tests/corpus/dgram-block-list-receive.ts",
           "tests/corpus/dgram-block-list-send.ts",
           "tests/corpus/dgram-custom-lookup.ts",
+          "tests/corpus/dgram-dynamic-socket-members.cjs",
           "tests/corpus/dgram-implicit-bind-failure.ts",
           "tests/corpus/dgram-lookup-capture.ts",
           "tests/corpus/dgram-lookup-error-identity.cjs",
@@ -108440,7 +108515,8 @@
           "tests/corpus/dgram-lookup-error-identity.cjs",
           "tests/corpus/dgram-implicit-bind-failure.ts",
           "tests/corpus/dgram-lookup-capture.ts",
-          "tests/corpus/dgram-options-audit.ts"
+          "tests/corpus/dgram-options-audit.ts",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108479,7 +108555,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108518,7 +108595,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108557,7 +108635,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108596,7 +108675,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108635,7 +108715,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108674,7 +108755,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108717,7 +108799,8 @@
           "tests/corpus/dgram-lookup-error-identity.cjs",
           "tests/corpus/dgram-implicit-bind-failure.ts",
           "tests/corpus/dgram-lookup-capture.ts",
-          "tests/corpus/dgram-options-audit.ts"
+          "tests/corpus/dgram-options-audit.ts",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108756,7 +108839,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108795,7 +108879,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108834,7 +108919,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108873,7 +108959,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108912,7 +108999,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108951,7 +109039,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -108990,7 +109079,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109029,7 +109119,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109068,7 +109159,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109107,7 +109199,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109146,7 +109239,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109185,7 +109279,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109224,7 +109319,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109263,7 +109359,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109302,7 +109399,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109364,7 +109462,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109403,7 +109502,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109465,7 +109565,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109504,7 +109605,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109543,7 +109645,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109582,7 +109685,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109621,7 +109725,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109660,7 +109765,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109699,7 +109805,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109738,7 +109845,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109777,7 +109885,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109816,7 +109925,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109855,7 +109965,8 @@
           "tests/corpus/2597-dgram-send-ladders.cjs",
           "tests/corpus/5655-dgram-socket-options.ts",
           "tests/corpus/5656-dgram-option-states.ts",
-          "tests/corpus/compat-errors-net.mjs"
+          "tests/corpus/compat-errors-net.mjs",
+          "tests/corpus/dgram-dynamic-socket-members.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -109896,6 +110007,7 @@
           "tests/corpus/5834-url-search-params-iterators-dynamic.mjs",
           "tests/corpus/9202-url-search-params-foreach-thisarg.ts",
           "tests/corpus/9206-url-revoke-object-url.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/compat-url-search-params.ts",
           "tests/corpus/node24-file-url-buffer.ts",
           "tests/corpus/node24-file-url-errors.js",
@@ -109919,6 +110031,7 @@
           "tests/corpus/url-runtime-base.ts",
           "tests/corpus/url-search-params-class.ts",
           "tests/corpus/url-search-params-js.js",
+          "tests/corpus/url-to-http-options-objects.ts",
           "tests/corpus/url-whatwg-properties.ts",
           "tests/corpus/urlpattern-constructor-value.mjs",
           "tests/corpus/urlpattern-constructor-value.ts",
@@ -110116,8 +110229,9 @@
         "status": "supported",
         "evidence": "compiler-feature:url.URL.createObjectURL",
         "tests": [
-          "tests/corpus/url-create-object-url.ts",
-          "tests/corpus/url-create-object-url-args.cjs"
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/url-create-object-url-args.cjs",
+          "tests/corpus/url-create-object-url.ts"
         ]
       },
       "anchorSource": "exact"
@@ -110143,9 +110257,10 @@
         "status": "supported",
         "evidence": "compiler-feature:url.URL.revokeObjectURL",
         "tests": [
-          "tests/corpus/url-factories.ts",
-          "tests/corpus/url-factories-js.js",
           "tests/corpus/9206-url-revoke-object-url.ts",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
+          "tests/corpus/url-factories-js.js",
+          "tests/corpus/url-factories.ts",
           "tests/corpus/url-revoke-object-url-key.ts"
         ]
       },
@@ -111317,7 +111432,7 @@
         "evidence": "compiler-feature:url.url.urlToHttpOptions",
         "tests": [
           "tests/corpus/url-namespace-functions.ts",
-          "tests/corpus/5228-url-domain-conversion.ts"
+          "tests/corpus/url-to-http-options-objects.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126458,6 +126573,7 @@
           "tests/corpus/5879-worker-stdin.ts",
           "tests/corpus/5990-worker-uncloneable.mjs",
           "tests/corpus/5991-worker-async-dispose.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/broadcast-channel-messageerror.ts",
           "tests/corpus/broadcast-channel-receive-message.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
@@ -126916,6 +127032,7 @@
           "tests/corpus/port-post-closed-queue-bound.mjs",
           "tests/corpus/port-post-closed-cross-thread-bound.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },
@@ -127302,6 +127419,7 @@
           "tests/corpus/port-post-closed-queue-bound.mjs",
           "tests/corpus/port-post-closed-cross-thread-bound.mjs",
           "tests/corpus/message-transfer-arraybuffer.mjs",
+          "tests/corpus/blob-object-url-worker-websocket.ts",
           "tests/corpus/worker-channel-options-transfer/main.ts"
         ]
       },

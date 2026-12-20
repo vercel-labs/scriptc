@@ -5118,6 +5118,20 @@ function validateFunction(
       }
       return true;
     }
+    if (e.fn === "process.stdinRawMode") {
+      const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+      const kinds = def?.arms
+        .map((a) => a.kind)
+        .sort()
+        .join(",");
+      if (kinds !== "bool,string,undefinedT") {
+        err(
+          `libCall process.stdinRawMode must return the 'raw | io | false | undefined' union`,
+          e.loc,
+        );
+      }
+      return true;
+    }
     return false;
   }
 

@@ -109,6 +109,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   youngNursery: boolean;
   eventTarget: boolean;
   wasm: boolean;
+  wasmStreaming: boolean;
   /** The WebAssembly stack-switching build of scr_wasm.c: a program that
    * uses WebAssembly.Suspending, WebAssembly.promising or SuspendError. */
   wasmJspi: boolean;
@@ -440,6 +441,7 @@ export function effectiveRuntimeFeatures(
     youngNursery: features.youngNursery === true,
     eventTarget: features.eventTarget === true,
     wasm: features.wasm === true,
+    wasmStreaming: features.wasmStreaming === true,
     wasmJspi: features.wasmJspi === true,
     // The JavaScript object model build's code is the dynamic tier's, so a
     // program with it links the dynamic-tier units too.

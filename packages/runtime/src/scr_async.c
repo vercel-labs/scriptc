@@ -2795,7 +2795,7 @@ void scr_process_write_callback(ScrClosure *cb /*moves*/, ScrFsRenameFn fn) {
 
 /* A raw marker's hook, plus what to release instead when teardown drops the
  * marker before it runs (NULL: the marker owns nothing). */
-static void scr_next_tick_raw_owned(void (*fn)(void), void (*cancel)(void)) {
+void scr_next_tick_raw_owned(void (*fn)(void), void (*cancel)(void)) {
   ScrNtick *t = scr_mem_calloc(sizeof *t);
   if (!t) scr_oom();
   t->raw = fn;
@@ -4442,7 +4442,21 @@ static void scr_await_park(ScrPromise *p) {
   /* Resumed by the loop: return_to must now point at the loop's context. */
 }
 
-static void scr_coro_hop_push(ScrFiber *self);
+/* A stackless async body's await. A pending promise owns the continuation
+ * through its waiter list. A settled one (or a non-promise operand) takes
+ * one microtask turn on the READY queue, except where scr_await_yield
+ * continues a fiber in place: resumed by the loop's drain with nothing
+ * else queued, this body is the very next job either way. The WASI
+ * preparation calls it for a settled promise, so both targets need it. */
+static void scr_coro_hop_push(ScrFiber *self) {
+  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
+    ScrPromise *hop = scr_promise_new();
+    scr_promise_fulfill_void(hop);
+    scr_promise_release(self->wake_promise);
+    self->wake_promise = hop;
+  }
+  scr_ready_push(self);
+}
 
 #ifdef __wasi__
 /* The emitted coroutine suspends immediately after these preparation
@@ -4484,21 +4498,6 @@ void scr_gen_coro_finish(ScrFiber *self) {
     scr_gen_ret_to_out(self->gen);
   }
   scr_fiber_finish(self);
-}
-
-/* A stackless async body's await. A pending promise owns the continuation
- * through its waiter list. A settled one (or a non-promise operand) takes
- * one microtask turn on the READY queue, except where scr_await_yield
- * continues a fiber in place: resumed by the loop's drain with nothing
- * else queued, this body is the very next job either way. */
-static void scr_coro_hop_push(ScrFiber *self) {
-  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
-    ScrPromise *hop = scr_promise_new();
-    scr_promise_fulfill_void(hop);
-    scr_promise_release(self->wake_promise);
-    self->wake_promise = hop;
-  }
-  scr_ready_push(self);
 }
 
 static bool scr_coro_hop_needed(ScrFiber *self) {

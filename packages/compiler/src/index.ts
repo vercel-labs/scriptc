@@ -977,6 +977,7 @@ async function compileExecutableNative(
     fetch: features.fetch,
     ...(features.eventTarget ? { eventTarget: true } : {}),
     ...(features.wasm ? { wasm: true } : {}),
+    ...(features.wasmStreaming ? { wasmStreaming: true } : {}),
     ...(features.wasmJspi ? { wasmJspi: true } : {}),
     // The Node-API addon host (scr_napi.c), and the executable's exported
     // napi_* symbol table: the C-source path (sanitized builds) selects the

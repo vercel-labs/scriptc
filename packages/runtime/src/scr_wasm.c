@@ -274,9 +274,17 @@ static const char *const scr_wasm_error_names[] = {"CompileError", "LinkError", 
 static const char *const scr_wasm_error_names[] = {"CompileError", "LinkError", "RuntimeError"};
 #endif
 
+#ifdef SCR_WASM_JSPI
+static ScrDyn *scr_wasm_error_proto_for_name(const ScrStr *name);
+#endif
+
 /* A WebAssembly error: an Error whose inherited (not own) name is the
  * class's. Borrows message. +1. */
 static ScrError *scr_wasm_error_make(int which, ScrStr *message) {
+#ifdef SCR_WASM_JSPI
+  if (which == SCR_WASM_SUSPEND_ERROR)
+    scr_error_custom_prototype_hook = scr_wasm_error_proto_for_name;
+#endif
   ScrError *e = scr_error_new(SCR_ERR_ERROR, message);
   scr_str_release(e->name);
   const char *name = scr_wasm_error_names[which];
@@ -359,11 +367,14 @@ static void scr_wasm_suspending_release(void *p) {
   free(s);
 }
 
+static ScrDyn *scr_wasm_suspending_prototype(void);
+
 static const ScrDynHandleOps scr_wasm_suspending_ops = {
     .cls = "Suspending",
     .retain = scr_wasm_suspending_retain,
     .release = scr_wasm_suspending_release,
     .to_string_tag = "WebAssembly.Suspending",
+    .prototype = scr_wasm_suspending_prototype,
 };
 
 /* Whether `v` is a WebAssembly.Suspending object. */
@@ -373,6 +384,42 @@ static bool scr_wasm_is_suspending(const ScrDyn *v) {
 
 static ScrWasmSuspending *scr_wasm_suspending_of(const ScrDyn *v) {
   return scr_wasm_is_suspending(v) ? v->v.handle.ptr : NULL;
+}
+
+/* The program's class-thenable reader, registered once per script thread at
+ * startup by the code that reads WebAssembly.Suspending as a value: a wrapper
+ * built from that value has no call site to carry the reader, and a class
+ * instance returned by its import keeps `then` on the prototype, which only
+ * the compiled reader finds. The registration is thread-local because the
+ * reader belongs to the thread that made it: a worker registers its own at
+ * its startup, from its own heap. */
+static SCR_TL ScrDyn *scr_wasm_suspending_program_reader;
+/* Whether this thread's reader cleanup is on its exit stack. The cleanup
+ * clears it, matching scr_wasm_stack_accessor_cleanup, so a thread that is
+ * past its cleanup and registers again still frees what it stores. */
+static SCR_TL bool scr_wasm_suspending_reader_registered = false;
+
+/* A script thread's reader dies with the thread: a short-lived worker that
+ * built a Suspending from the constructor value would otherwise lose the
+ * reference the registration took. */
+static void scr_wasm_suspending_reader_cleanup(void) {
+  scr_dyn_release(scr_wasm_suspending_program_reader);
+  scr_wasm_suspending_program_reader = NULL;
+  scr_wasm_suspending_reader_registered = false;
+}
+
+void scr_wasm_set_suspending_reader(ScrDyn *reader) {
+  if (!scr_wasm_suspending_reader_registered) {
+    /* Without the exit cleanup a reader this thread stored would never be
+     * released, so a thread that cannot register one keeps its slot empty
+     * (the wrapper then adopts nothing, as it did before any registration)
+     * and the next call retries. */
+    if (scr_atexit(scr_wasm_suspending_reader_cleanup) != 0) return;
+    scr_wasm_suspending_reader_registered = true;
+  }
+  ScrDyn *kept = reader && scr_dyn_is_callable(reader) ? scr_dyn_retain(reader) : NULL;
+  scr_dyn_release(scr_wasm_suspending_program_reader);
+  scr_wasm_suspending_program_reader = kept;
 }
 
 ScrDyn *scr_wasm_suspending_new(ScrDyn *fn, ScrDyn *reader) {
@@ -396,7 +443,8 @@ ScrDyn *scr_wasm_suspending_new(ScrDyn *fn, ScrDyn *reader) {
   if (!s) scr_trap("scriptc: out of memory\n");
   s->rc = 1;
   s->fn = scr_dyn_retain(fn);
-  s->reader = reader && scr_dyn_is_callable(reader) ? scr_dyn_retain(reader) : NULL;
+  const ScrDyn *carried = reader != NULL ? reader : scr_wasm_suspending_program_reader;
+  s->reader = carried && scr_dyn_is_callable(carried) ? scr_dyn_retain((ScrDyn *)carried) : NULL;
   ScrDyn *d = scr_dyn_new_handle(s, SCR_DYNH_WASM_SUSPENDING);
   scr_wasm_suspending_release(s); /* the box holds its own reference */
   return d;
@@ -2598,6 +2646,10 @@ static ScrDyn *scr_wasm_module_from(ScrDyn *bytes, const char *what, const char 
   return scr_wasm_box(o);
 }
 
+ScrDyn *scr_wasm_module_from_bytes(ScrDyn *bytes, const char *what) {
+  return scr_wasm_module_from(bytes, what, "a buffer source");
+}
+
 ScrDyn *scr_wasm_module_new(ScrDyn *bytes) {
   return scr_wasm_module_from(bytes, "WebAssembly.Module()", "a buffer source");
 }
@@ -2652,10 +2704,20 @@ static ScrDyn *scr_wasm_member(const ScrDyn *obj, const char *key, size_t len) {
 }
 
 /* V8's IsJSReceiver: every object, a typed array and a promise included. */
-static bool scr_wasm_is_object(const ScrDyn *v) {
-  return v && (v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_TYPED_REF || v->kind == SCR_DYN_HANDLE ||
-               v->kind == SCR_DYN_PROXY || v->kind == SCR_DYN_FUNC || v->kind == SCR_DYN_ARR ||
-               v->kind == SCR_DYN_BYTES || v->kind == SCR_DYN_PROMISE);
+bool scr_wasm_is_object(const ScrDyn *v) {
+  if (!v) return false;
+  switch (v->kind) {
+    case SCR_DYN_NULL:
+    case SCR_DYN_UNDEF:
+    case SCR_DYN_BOOL:
+    case SCR_DYN_NUM:
+    case SCR_DYN_STR:
+    case SCR_DYN_BIGINT:
+    case SCR_DYN_SYMBOL:
+      return false;
+    default:
+      return true;
+  }
 }
 
 static void scr_wasm_link_error(const char *what, uint64_t i, const ScrWasmImportDesc *im, const char *reason) {
@@ -3015,6 +3077,19 @@ ScrDyn *scr_wasm_instance_new(ScrDyn *module, ScrDyn *imports) {
     return NULL;
   }
   return scr_wasm_instance_from(m->desc, imports, "WebAssembly.Instance()");
+}
+
+ScrDyn *scr_wasm_instantiate_record(ScrDyn *module, ScrDyn *imports, const char *what) {
+  ScrWasmObj *m = scr_wasm_unbox(module, SCR_WASM_K_MODULE);
+  ScrDyn *instance = m ? scr_wasm_instance_from(m->desc, imports, what) : NULL;
+  if (!instance) {
+    scr_dyn_release(module);
+    return NULL;
+  }
+  ScrDyn *record = scr_dyn_new_obj();
+  scr_dyn_obj_set(record, "module", 6, module);
+  scr_dyn_obj_set(record, "instance", 8, instance);
+  return record;
 }
 
 /* ── constructors and Module's static functions ────────────────────── */
@@ -3590,18 +3665,9 @@ static void scr_wasm_job_fire(ScrClosure *clo) {
   int job = (int)scr_box_get_f64(clo->caps[3]);
   const char *what = job == SCR_WASM_JOB_COMPILE ? "WebAssembly.compile()" : "WebAssembly.instantiate()";
   ScrDyn *module = scr_wasm_module_from(source, what, "a buffer source");
-  ScrDyn *result = module;
-  if (module && job == SCR_WASM_JOB_INSTANTIATE) {
-    ScrDyn *instance = scr_wasm_instance_from(scr_wasm_unbox(module, SCR_WASM_K_MODULE)->desc, imports, what);
-    if (instance) {
-      result = scr_dyn_new_obj();
-      scr_dyn_obj_set(result, "module", 6, module);
-      scr_dyn_obj_set(result, "instance", 8, instance);
-    } else {
-      scr_dyn_release(module);
-      result = NULL;
-    }
-  }
+  ScrDyn *result = module && job == SCR_WASM_JOB_INSTANTIATE
+                       ? scr_wasm_instantiate_record(module, imports, what)
+                       : module;
   if (result) {
     scr_promise_resolve_dyn(p, result); /* moves result in */
   } else {
@@ -3700,11 +3766,14 @@ enum {
   SCR_WASM_FN_VALIDATE,
 #ifdef SCR_WASM_JSPI
   SCR_WASM_FN_PROMISING,
+  SCR_WASM_FN_SUSPENDING,
+  SCR_WASM_FN_SUSPEND_ERROR,
 #endif
   SCR_WASM_FN_KINDS
 };
 #ifdef SCR_WASM_JSPI
-static const char *const scr_wasm_fn_names[] = {"compile", "instantiate", "validate", "promising"};
+static const char *const scr_wasm_fn_names[] = {
+    "compile", "instantiate", "validate", "promising", "Suspending", "SuspendError"};
 #else
 static const char *const scr_wasm_fn_names[] = {"compile", "instantiate", "validate"};
 #endif
@@ -3728,19 +3797,132 @@ static ScrDyn *scr_wasm_fn_call(ScrClosure *clo, ScrDyn *const *args, size_t arg
 }
 
 /* WebAssembly.compile, instantiate, validate and (in the stack-switching
- * build) promising as function values (+1), one per thread and function, as
- * in Node. */
+ * build) promising, Suspending and SuspendError as function values (+1),
+ * one per thread and function, as in Node. */
 static SCR_TL ScrDyn *scr_wasm_fns[SCR_WASM_FN_KINDS];
 static SCR_TL ScrDyn *scr_wasm_ns;
+#ifdef SCR_WASM_JSPI
+static SCR_TL ScrDyn *scr_wasm_suspending_proto;
+static SCR_TL ScrDyn *scr_wasm_suspend_error_proto;
+
+static void scr_wasm_define_prop(ScrDyn *target, const char *name, ScrDyn *value, bool writable,
+                                 bool enumerable, bool configurable) {
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "value", 5, value);
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(writable));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(enumerable));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(configurable));
+  ScrStr *text = scr_str_new(name, strlen(name));
+  ScrDyn *key = scr_dyn_new_str(text);
+  scr_str_release(text);
+  ScrDyn *defined = scr_dyn_define_property(target, key, descriptor);
+  scr_dyn_release(key);
+  scr_dyn_release(descriptor);
+  if (defined) scr_dyn_release(defined);
+}
+
+static ScrDyn *scr_wasm_suspending_prototype(void) {
+  if (!scr_wasm_suspending_proto) {
+    ScrDyn *ctor = scr_wasm_function((double)SCR_WASM_FN_SUSPENDING);
+    scr_dyn_release(ctor);
+  }
+  return scr_wasm_suspending_proto ? scr_dyn_retain(scr_wasm_suspending_proto) : NULL;
+}
+
+static ScrDyn *scr_wasm_error_proto_for_name(const ScrStr *name) {
+  if (name && name->len == 12 && memcmp(name->data, "SuspendError", 12) == 0) {
+    if (!scr_wasm_suspend_error_proto) {
+      ScrDyn *ctor = scr_wasm_function((double)SCR_WASM_FN_SUSPEND_ERROR);
+      scr_dyn_release(ctor);
+    }
+    return scr_wasm_suspend_error_proto ? scr_dyn_retain(scr_wasm_suspend_error_proto) : NULL;
+  }
+  return NULL;
+}
+
+static ScrDyn *scr_wasm_suspending_ctor_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  ScrDyn *self = scr_dyn_this_get();
+  bool constructing = false;
+  if (self && self->kind == SCR_DYN_OBJ && scr_wasm_suspending_proto) {
+    ScrDyn *proto = scr_dyn_get_prototype(self);
+    constructing = proto && proto == scr_wasm_suspending_proto;
+    if (proto) scr_dyn_release(proto);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+  scr_dyn_release(self);
+  if (!constructing) {
+    scr_wasm_type_error(
+        "WebAssembly.Suspending(): WebAssembly.Suspending must be invoked with 'new'");
+    return NULL;
+  }
+  /* Built from the constructor value there is no call site to carry a
+   * reader, so the wrapper takes the program's registered one
+   * (scr_wasm_set_suspending_reader): a class instance its import returns
+   * keeps `then` on the prototype, and without the reader the promise
+   * adoption would resolve it as a plain value. */
+  return scr_wasm_suspending_new(argc > 0 ? args[0] : scr_dyn_undefined(), NULL);
+}
+
+static ScrDyn *scr_wasm_suspend_error_ctor_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  ScrDyn *a0 = argc > 0 ? args[0] : scr_dyn_undefined();
+  ScrDyn *a1 = argc > 1 ? args[1] : scr_dyn_undefined();
+  return scr_wasm_error_new((double)(SCR_WASM_K_ERROR_BASE + SCR_WASM_SUSPEND_ERROR), a0, a1);
+}
+#endif
 
 ScrDyn *scr_wasm_function(double kind) {
   ScrDyn **fns = scr_wasm_fns;
   int k = (int)kind;
   if (!fns[k]) {
-    ScrClosure *closure = scr_closure_new(NULL, 1);
-    closure->caps[0] = scr_box_new(SCR_BOX_F64);
-    scr_box_set_f64(closure->caps[0], (double)k);
-    fns[k] = scr_dyn_new_func(closure, scr_wasm_fn_call, 1, "", scr_wasm_fn_names[k]);
+#ifdef SCR_WASM_JSPI
+    if (k == SCR_WASM_FN_SUSPENDING) {
+      ScrClosure *closure = scr_closure_new(NULL, 0);
+      closure->function_kind = SCR_CLOSURE_KIND_OWN_PROTOTYPE;
+      ScrDyn *ctor =
+          scr_dyn_new_func(closure, scr_wasm_suspending_ctor_call, 1, "native:constructor",
+                           "Suspending");
+      ScrDyn *proto = scr_dyn_new_obj();
+      fns[k] = ctor;
+      scr_wasm_suspending_proto = proto;
+      scr_wasm_define_prop(proto, "constructor", scr_dyn_retain(ctor), true, false, true);
+      scr_wasm_define_prop(ctor, "prototype", scr_dyn_retain(proto), false, false, false);
+    } else if (k == SCR_WASM_FN_SUSPEND_ERROR) {
+      ScrClosure *closure = scr_closure_new(NULL, 0);
+      closure->function_kind = SCR_CLOSURE_KIND_OWN_PROTOTYPE;
+      ScrDyn *ctor =
+          scr_dyn_new_func(closure, scr_wasm_suspend_error_ctor_call, 1, "native:constructor",
+                           "SuspendError");
+      ScrDyn *proto = scr_dyn_new_obj();
+      ScrError *base_err = scr_error_new(SCR_ERR_ERROR, NULL);
+      ScrDyn *base_dyn = scr_dyn_from_error(base_err);
+      scr_error_release(base_err);
+      ScrDyn *err_proto = scr_dyn_get_prototype(base_dyn);
+      scr_dyn_release(base_dyn);
+      if (err_proto) {
+        scr_dyn_release(scr_dyn_set_prototype(proto, err_proto));
+        scr_dyn_release(err_proto);
+      }
+      ScrStr *nm = scr_str_new("SuspendError", 12);
+      ScrStr *empty = scr_str_new("", 0);
+      scr_wasm_define_prop(proto, "name", scr_dyn_new_str(nm), true, false, true);
+      scr_wasm_define_prop(proto, "message", scr_dyn_new_str(empty), true, false, true);
+      scr_str_release(nm);
+      scr_str_release(empty);
+      fns[k] = ctor;
+      scr_wasm_suspend_error_proto = proto;
+      scr_wasm_define_prop(proto, "constructor", scr_dyn_retain(ctor), true, false, true);
+      scr_wasm_define_prop(ctor, "prototype", scr_dyn_retain(proto), false, false, false);
+      scr_error_custom_prototype_hook = scr_wasm_error_proto_for_name;
+    } else
+#endif
+    {
+      ScrClosure *closure = scr_closure_new(NULL, 1);
+      closure->caps[0] = scr_box_new(SCR_BOX_F64);
+      scr_box_set_f64(closure->caps[0], (double)k);
+      fns[k] = scr_dyn_new_func(closure, scr_wasm_fn_call, 1, "", scr_wasm_fn_names[k]);
+    }
   }
   return scr_dyn_retain(fns[k]);
 }
@@ -3806,6 +3988,25 @@ static void scr_wasm_teardown(void) {
   free(scr_wasm_hosts);
   scr_wasm_hosts = NULL;
   scr_wasm_host_count = scr_wasm_host_cap = 0;
+#ifdef SCR_WASM_JSPI
+  scr_error_custom_prototype_hook = NULL;
+  if (scr_wasm_suspending_proto) {
+    ScrStr *key = scr_str_new("constructor", 11);
+    scr_dyn_key_set(scr_wasm_suspending_proto, key, scr_dyn_undefined());
+    scr_str_release(key);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+  if (scr_wasm_suspend_error_proto) {
+    ScrStr *key = scr_str_new("constructor", 11);
+    scr_dyn_key_set(scr_wasm_suspend_error_proto, key, scr_dyn_undefined());
+    scr_str_release(key);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+  scr_dyn_release(scr_wasm_suspending_proto);
+  scr_wasm_suspending_proto = NULL;
+  scr_dyn_release(scr_wasm_suspend_error_proto);
+  scr_wasm_suspend_error_proto = NULL;
+#endif
   for (int k = 0; k < SCR_WASM_FN_KINDS; k++) {
     scr_dyn_release(scr_wasm_fns[k]);
     scr_wasm_fns[k] = NULL;

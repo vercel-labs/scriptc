@@ -1535,6 +1535,8 @@ export const RUNTIME_ERROR_PREFIX_FIELDS: readonly { name: string; type: IrType 
   // layout must mirror the header exactly: a subclass's first field lands
   // on this byte, so a bool field would otherwise set it.
   { name: "%errnoUndefined", type: BOOL },
+  { name: "%urlInput", type: STRING },
+  { name: "%urlBase", type: STRING },
 ];
 
 /** The builtin Error hierarchy

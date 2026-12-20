@@ -1239,6 +1239,66 @@ function isCheckedDictionaryReadNode(lowerer: Lowerer, node: ts.Node): boolean {
   );
 }
 
+/** Whether a copied source field may be absent, so a later contributor of the
+ * same name cannot make the copy dead. */
+function canLackField(lowerer: Lowerer, type: IrType): boolean {
+  return type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0;
+}
+
+/** For every name a contributor of `expr` defines unconditionally, the LAST
+ * property index that defines it: `{ ...config, stateDir }` defines `stateDir`
+ * after the spread, so the spread's copy of a source field of that name is
+ * dead. A source field the later source may lack defines nothing, and a
+ * conditional spread defines nothing (its empty arm writes no key).
+ *
+ * One pass answers every spread of the literal, where a scan of each spread's
+ * own suffix answered one spread and re-probed every conditional descriptor
+ * after it: quadratic in the literal's properties for one pass, and that times
+ * the spreads a union source expands into. It reads the contributors forward
+ * from the first spread, the order the suffix scans first read them, because
+ * reading a descriptor maps its type and that interning is part of the module
+ * a later pass emits. */
+function laterDefiningProps(
+  lowerer: Lowerer,
+  expr: ts.ObjectLiteralExpression,
+  layout: SpreadLayoutScope | undefined,
+  /** The index of the first spread that asked: the contributors after it are
+   * the ones that spread's suffix scan read, and every later spread reads a
+   * shorter suffix of the same answers. */
+  from: number,
+): Map<string, number> {
+  const nodes = expr.properties.nodes;
+  const definers = new Map<string, number>();
+  for (let index = from + 1; index < nodes.length; index++) {
+    const later = nodes[index]!;
+    spreadLayoutWork.contributorVisits++;
+    if (ts.isSpreadAssignment(later)) {
+      if (conditionalSpreadOf(later.expression) || andSpreadOf(lowerer, later.expression, layout))
+        continue;
+      const type = laterSpreadType(lowerer, later.expression);
+      if (type?.kind === "record") {
+        // A field the later source may lack defines nothing.
+        for (const field of lowerer.shapes.get(type.shapeId)?.fields ?? []) {
+          spreadLayoutWork.fieldInspections++;
+          if (!canLackField(lowerer, field.type)) definers.set(field.name, index);
+        }
+      }
+      continue;
+    }
+    if (
+      later.name &&
+      (ts.isIdentifier(later.name) ||
+        ts.isStringLiteral(later.name) ||
+        ts.isNumericLiteral(later.name) ||
+        ts.isBigIntLiteral(later.name) ||
+        (ts.isComputedPropertyName(later.name) && literalComputedKey(lowerer, later.name) !== null))
+    ) {
+      definers.set(propNameText(lowerer, later.name), index);
+    }
+  }
+  return definers;
+}
+
 export function lowerObjectLiteral(
   lowerer: Lowerer,
   expr: ts.ObjectLiteralExpression,
@@ -1255,6 +1315,21 @@ export function lowerObjectLiteral(
   // function directly.
   const spreadOnce = lowerer.spreadOnceBindings.get(expr);
   if (spreadOnce !== undefined) return spreadOnce;
+  // The context field sets this literal's conditional-spread probes read.
+  // One literal lowers under one set of generic bindings and one registry
+  // revision, which is what makes a context (a checker type and the shape it
+  // maps to) mean one layout for the whole literal; a generic instance that
+  // maps the same checker type elsewhere gets a scope of its own.
+  const spreadLayout: SpreadLayoutScope = { contexts: new Map() };
+  // Names a later contributor of THIS literal unconditionally defines, each
+  // with the last index that defines it (laterDefiningProps). Computed once,
+  // when the first spread that needs it asks, and reused by every spread and
+  // every arm; the first asking spread has the lowest index (the properties
+  // lower in order), so starting there reads the contributors in the order the
+  // per-spread suffix scans first read them.
+  let laterDefiners: Map<string, number> | null = null;
+  const definesAfter = (propIndex: number): Map<string, number> =>
+    (laterDefiners ??= laterDefiningProps(lowerer, expr, spreadLayout, propIndex));
   // A bigint literal key (`{ 0n: v }`) is legal JavaScript that TypeScript
   // names `0n`; Node stores the decimal text (`"0"`, `"16"`). The checker's
   // record shape would carry the source spelling, so a JavaScript literal
@@ -1441,7 +1516,8 @@ export function lowerObjectLiteral(
       // name, collision-fenced below). Everything else stays fenced.
       // A conditional the distributed lowering is building one arm of
       // (lowerDistributedUnionSpread) spreads that arm's record.
-      const cs = conditionalSpreadOf(prop.expression) ?? andSpreadOf(lowerer, prop.expression);
+      const cs =
+        conditionalSpreadOf(prop.expression) ?? andSpreadOf(lowerer, prop.expression, spreadLayout);
       if (
         (cs === "unsupported" || conditionalTreeSpread(prop.expression)) &&
         conditionalRecordSpreadOf(lowerer, prop.expression) === null &&
@@ -1589,7 +1665,11 @@ export function lowerObjectLiteral(
       ctxShape &&
       !ctxShape.indexValue &&
       !ctxShape.tuple &&
-      literalHasExtraProperty(lowerer, expr, tsType, ctxShape)
+      literalHasExtraProperty(
+        lowerer,
+        expr,
+        contextFieldSet(lowerer, tsType, mapped.shapeId, ctxShape, locOf(expr), spreadLayout),
+      )
     )
       mapped = lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? mapped;
   }
@@ -2001,7 +2081,7 @@ export function lowerObjectLiteral(
     expr.properties.nodes.length >= 2 &&
     ts.isSpreadAssignment(expr.properties.nodes[0]!) &&
     !conditionalSpreadOf(expr.properties.nodes[0]!.expression) &&
-    !andSpreadOf(lowerer, expr.properties.nodes[0]!.expression) &&
+    !andSpreadOf(lowerer, expr.properties.nodes[0]!.expression, spreadLayout) &&
     expr.properties.nodes
       .slice(1)
       .every(
@@ -2100,7 +2180,7 @@ export function lowerObjectLiteral(
         (p) =>
           ts.isSpreadAssignment(p) &&
           (conditionalSpreadOf(p.expression) !== null ||
-            andSpreadOf(lowerer, p.expression) !== null),
+            andSpreadOf(lowerer, p.expression, spreadLayout) !== null),
       )
     ) {
       const conditionalDyn = conditionalFallback();
@@ -2110,7 +2190,9 @@ export function lowerObjectLiteral(
     let mergeable = true;
     for (const prop of expr.properties.nodes) {
       if (ts.isSpreadAssignment(prop)) {
-        const cs = conditionalSpreadOf(prop.expression) ?? andSpreadOf(lowerer, prop.expression);
+        const cs =
+          conditionalSpreadOf(prop.expression) ??
+          andSpreadOf(lowerer, prop.expression, spreadLayout);
         if (cs === "unsupported" || (cs && cs.props.length !== 1)) {
           const conditionalDyn = conditionalFallback();
           if (conditionalDyn) return conditionalDyn;
@@ -2268,7 +2350,7 @@ export function lowerObjectLiteral(
       (p) =>
         ts.isSpreadAssignment(p) &&
         !conditionalSpreadOf(p.expression) &&
-        !andSpreadOf(lowerer, p.expression),
+        !andSpreadOf(lowerer, p.expression, spreadLayout),
     ) &&
     expr.properties.nodes.some((p) => {
       const t = lowerer.mapTypeOf(lowerer.typeOf((p as ts.SpreadAssignment).expression));
@@ -2312,8 +2394,6 @@ export function lowerObjectLiteral(
   // captured ordinary value and a pure presence test over captured
   // conditions, then rebuilds `present ? value : absent` (arms stay lazy:
   // the captured value keeps the original ternary structure).
-  const canLackField = (t: IrType): boolean =>
-    t.kind === "union" && lowerer.armTag(t.unionId, UNDEFINED_T) >= 0;
   const containsAbsent = (value: IrExpr): boolean =>
     value.kind === "fieldAbsent" ||
     (value.kind === "ternary" && (containsAbsent(value.then) || containsAbsent(value.else_)));
@@ -2396,7 +2476,7 @@ export function lowerObjectLiteral(
   // declares no slot for (conditionalWidthSpread).
   const widthLiteral = expr.properties.nodes.some((p) => {
     if (!ts.isSpreadAssignment(p)) return false;
-    const c = conditionalSpreadOf(p.expression) ?? andSpreadOf(lowerer, p.expression);
+    const c = conditionalSpreadOf(p.expression) ?? andSpreadOf(lowerer, p.expression, spreadLayout);
     return (
       c !== null && c !== "unsupported" && conditionalWidthSpread(lowerer, c, shape, type) !== null
     );
@@ -2405,7 +2485,8 @@ export function lowerObjectLiteral(
   // when the checker's shape fits the target, the copied object can hold
   // more (slice 3).
   let widthDynSource = false;
-  for (const prop of expr.properties.nodes) {
+  for (let propIndex = 0; propIndex < expr.properties.nodes.length; propIndex++) {
+    const prop = expr.properties.nodes[propIndex]!;
     // A later contributor can mutate an earlier source or overwrite a
     // value with effects. Snapshot pending fields at their source position,
     // before evaluating the next contributor, even if they are overwritten.
@@ -2416,7 +2497,8 @@ export function lowerObjectLiteral(
       }
     }
     if (ts.isSpreadAssignment(prop)) {
-      const cs = conditionalSpreadOf(prop.expression) ?? andSpreadOf(lowerer, prop.expression);
+      const cs =
+        conditionalSpreadOf(prop.expression) ?? andSpreadOf(lowerer, prop.expression, spreadLayout);
       // A conditional spread carrying a key the target declares no slot for
       // (`{ format, ...(m && { errorMessage: m }) }` into `{ format: string }`):
       // Node's object holds that key whenever the spread runs. The per-field
@@ -2595,33 +2677,9 @@ export function lowerObjectLiteral(
               "object spread involving index-signature shapes (overflow keys are runtime state — copy the fields you need explicitly)",
             );
           }
-          const laterNames = new Set<string>();
-          for (const later of expr.properties.nodes.slice(
-            expr.properties.nodes.indexOf(prop) + 1,
-          )) {
-            if (ts.isSpreadAssignment(later)) {
-              if (conditionalSpreadOf(later.expression) || andSpreadOf(lowerer, later.expression))
-                continue;
-              const lt = laterSpreadType(lowerer, later.expression);
-              if (lt?.kind === "record") {
-                // A field the later source may lack defines nothing.
-                for (const lf of lowerer.shapes.get(lt.shapeId)?.fields ?? [])
-                  if (!canLackField(lf.type)) laterNames.add(lf.name);
-              }
-              continue;
-            }
-            if (
-              later.name &&
-              (ts.isIdentifier(later.name) ||
-                ts.isStringLiteral(later.name) ||
-                ts.isNumericLiteral(later.name) ||
-                ts.isBigIntLiteral(later.name) ||
-                (ts.isComputedPropertyName(later.name) &&
-                  literalComputedKey(lowerer, later.name) !== null))
-            ) {
-              laterNames.add(propNameText(lowerer, later.name));
-            }
-          }
+          // Names a LATER contributor unconditionally defines (definesAfter,
+          // one pass over the literal's contributors).
+          const definedLater = definesAfter(propIndex);
           const srcRef = (): IrExpr => srcLowered ?? lowerer.lowerExpr(srcNode);
           const srcNarrowed = (): IrExpr => ({
             kind: "unionNarrow",
@@ -2647,7 +2705,8 @@ export function lowerObjectLiteral(
           };
           orderSegments.push({ kind: "spread", shapeId: recArm.shapeId, maybeAbsent: true });
           for (const f of srcShape.fields) {
-            if (laterNames.has(f.name)) continue;
+            spreadLayoutWork.fieldInspections++;
+            if ((definedLater.get(f.name) ?? -1) > propIndex) continue;
             const targetType = fieldTypes.get(f.name);
             // No slot on the target shape: the static copy skips the field,
             // and the literal keeps it through a kept source view when the
@@ -2890,31 +2949,7 @@ export function lowerObjectLiteral(
       // narrows an optional source field into a required target slot
       // exactly like Node does. Conditional spreads don't count (their
       // empty arm defines nothing) — their own collision fences hold.
-      const laterNames = new Set<string>();
-      for (const later of expr.properties.nodes.slice(expr.properties.nodes.indexOf(prop) + 1)) {
-        if (ts.isSpreadAssignment(later)) {
-          if (conditionalSpreadOf(later.expression) || andSpreadOf(lowerer, later.expression))
-            continue;
-          const lt = laterSpreadType(lowerer, later.expression);
-          if (lt?.kind === "record") {
-            // A field the later source may lack defines nothing.
-            for (const lf of lowerer.shapes.get(lt.shapeId)?.fields ?? [])
-              if (!canLackField(lf.type)) laterNames.add(lf.name);
-          }
-          continue;
-        }
-        if (
-          later.name &&
-          (ts.isIdentifier(later.name) ||
-            ts.isStringLiteral(later.name) ||
-            ts.isNumericLiteral(later.name) ||
-            ts.isBigIntLiteral(later.name) ||
-            (ts.isComputedPropertyName(later.name) &&
-              literalComputedKey(lowerer, later.name) !== null))
-        ) {
-          laterNames.add(propNameText(lowerer, later.name));
-        }
-      }
+      const definedLater = definesAfter(propIndex);
       // A checked-dynamic source's keys are a run-time fact.
       orderSegments.push(
         srcLowered.type.kind === "dyn"
@@ -2927,7 +2962,8 @@ export function lowerObjectLiteral(
             },
       );
       for (const f of srcShape.fields) {
-        if (laterNames.has(f.name)) continue;
+        spreadLayoutWork.fieldInspections++;
+        if ((definedLater.get(f.name) ?? -1) > propIndex) continue;
         let targetType = fieldTypes.get(f.name);
         // A source field with NO slot on the target shape: the static
         // copy skips it (the read is pure, so skipping evaluates nothing),
@@ -4162,6 +4198,152 @@ function conditionalTreeSpread(expr: ts.Expression): boolean {
   );
 }
 
+/** Test hook: the work the conditional-spread layout probes did since the last
+ * call, in the units that make it grow: field inspections (one per field a
+ * field set is built from, and one per field a spread copies), contributor
+ * visits (one per property a lookahead reads, and one per spread descriptor a
+ * lookahead probes), and property questions asked of the checker. */
+interface SpreadLayoutWork {
+  fieldInspections: number;
+  contributorVisits: number;
+  propertyQuestions: number;
+}
+
+let spreadLayoutWork: SpreadLayoutWork = emptySpreadLayoutWork();
+
+function emptySpreadLayoutWork(): SpreadLayoutWork {
+  return { fieldInspections: 0, contributorVisits: 0, propertyQuestions: 0 };
+}
+
+export function takeSpreadLayoutWork(): SpreadLayoutWork {
+  const work = spreadLayoutWork;
+  spreadLayoutWork = emptySpreadLayoutWork();
+  return work;
+}
+
+/** The field sets one literal's layout probes read, keyed by the context they
+ * describe. A context is a checker type under the generic bindings the literal
+ * lowers under, together with the shape that type maps to there; one scope per
+ * literal's lowering fixes the bindings, so a type another instantiation maps
+ * differently cannot read this literal's set, and each entry checks the layout
+ * it was read from before it answers (SpreadLayoutEntry). */
+interface SpreadLayoutScope {
+  readonly contexts: Map<ts.Type, SpreadLayoutEntry>;
+}
+
+/** One context's field set: the declared names, the fields the context cannot
+ * omit, and the checker's answer for a name the shape does not carry. The
+ * layout the set was read from comes with it. A mapped shape is not a layout
+ * version of its own: its fields are REPLACED when a recursive placeholder
+ * closes or an assertion extends it, and the same shape object then holds
+ * another layout. The entry keeps the field list it read, so an unchanged list
+ * answers in one comparison and a replaced one is checked against the names
+ * and omission answers it was built from before it is reused. */
+interface SpreadLayoutEntry {
+  readonly shape: IrRecordShape;
+  readonly shapeId: string;
+  /** The field list the sets below were read from. */
+  fields: readonly IrRecordField[];
+  readonly layout: SpreadLayoutSnapshot;
+  readonly names: ReadonlySet<string>;
+  readonly required: ReadonlySet<string>;
+  readonly members: readonly ts.Type[];
+  readonly found: Map<string, boolean>;
+}
+
+/** The field layout an entry was built from, field by field: the names and
+ * whether the slot can be left unset. */
+interface SpreadLayoutSnapshot {
+  readonly names: readonly string[];
+  readonly omittable: readonly boolean[];
+}
+
+/** Whether the field slot can be left unset: exactly when omittedFieldValue
+ * has a value for it (an undefined-armed union, a checked-dynamic slot), read
+ * without building that value so a layout can be checked against its
+ * snapshot. */
+function fieldOmittable(lowerer: Lowerer, field: IrRecordField): boolean {
+  if (field.type.kind === "dyn") return true;
+  return field.type.kind === "union" && lowerer.armTag(field.type.unionId, UNDEFINED_T) >= 0;
+}
+
+/** Whether `shape` still holds the layout `snapshot` was taken from. */
+function layoutMatches(
+  lowerer: Lowerer,
+  shape: IrRecordShape,
+  snapshot: SpreadLayoutSnapshot,
+): boolean {
+  const fields = shape.fields;
+  spreadLayoutWork.fieldInspections += fields.length;
+  if (fields.length !== snapshot.names.length) return false;
+  for (let at = 0; at < fields.length; at++) {
+    const field = fields[at]!;
+    if (field.name !== snapshot.names[at]) return false;
+    if (fieldOmittable(lowerer, field) !== snapshot.omittable[at]) return false;
+  }
+  return true;
+}
+
+function contextFieldSet(
+  lowerer: Lowerer,
+  contextual: ts.Type,
+  shapeId: string,
+  shape: IrRecordShape,
+  loc: SrcLoc,
+  scope: SpreadLayoutScope | undefined,
+): SpreadLayoutEntry {
+  const cached = scope?.contexts.get(contextual);
+  if (cached !== undefined && cached.shape === shape && cached.shapeId === shapeId) {
+    // The same field list is the same layout: the registry replaces the list
+    // when it changes one, and this is the whole check a probe pays for.
+    if (cached.fields === shape.fields) return cached;
+    if (layoutMatches(lowerer, shape, cached.layout)) {
+      cached.fields = shape.fields;
+      return cached;
+    }
+  }
+  const names = new Set<string>();
+  const required = new Set<string>();
+  const snapshotNames: string[] = [];
+  const omittable: boolean[] = [];
+  for (const field of shape.fields) {
+    spreadLayoutWork.fieldInspections++;
+    names.add(field.name);
+    snapshotNames.push(field.name);
+    const canOmit = fieldOmittable(lowerer, field);
+    omittable.push(canOmit);
+    // A field the literal cannot fill in for: the same omission the field
+    // desugar refuses (omittedFieldValue), read once per context.
+    if (!canOmit) required.add(field.name);
+  }
+  const entry: SpreadLayoutEntry = {
+    shape,
+    shapeId,
+    fields: shape.fields,
+    layout: { names: snapshotNames, omittable },
+    names,
+    required,
+    members: contextual.isUnionType() ? ts.constituentTypes(contextual) : [contextual],
+    found: new Map(),
+  };
+  scope?.contexts.set(contextual, entry);
+  return entry;
+}
+
+/** Whether the context carries `name` as a property of one of its members.
+ * Asked once per context and name, not once per probe: the spread lookaheads
+ * ask about the same carriers repeatedly. */
+function contextCarries(lowerer: Lowerer, context: SpreadLayoutEntry, name: string): boolean {
+  const known = context.found.get(name);
+  if (known !== undefined) return known;
+  const answer = context.members.some((m) => {
+    spreadLayoutWork.propertyQuestions++;
+    return lowerer.checker.getPropertyOfType(m, name) !== undefined;
+  });
+  context.found.set(name, answer);
+  return answer;
+}
+
 /** Whether a fresh literal holds a property its checker context cannot (only
  * reachable through type assertions and satisfies: fresh-literal
  * excess-property checks reject the direct spelling). Such a literal builds
@@ -4174,17 +4356,12 @@ function conditionalTreeSpread(expr: ts.Expression): boolean {
 function literalHasExtraProperty(
   lowerer: Lowerer,
   literal: ts.ObjectLiteralExpression,
-  contextual: ts.Type,
-  ctxShape: IrRecordShape,
+  context: SpreadLayoutEntry,
 ): boolean {
-  const names = new Set(ctxShape.fields.map((f) => f.name));
-  const members = contextual.isUnionType() ? ts.constituentTypes(contextual) : [contextual];
-  const contextHasProperty = (name: string): boolean =>
-    members.some((m) => lowerer.checker.getPropertyOfType(m, name) !== undefined);
   return literal.properties.nodes.some((p) => {
     if (ts.isSpreadAssignment(p) || !p.name) return false;
     const text = propertyKeyText(p.name);
-    return text !== null && !names.has(text) && !contextHasProperty(text);
+    return text !== null && !context.names.has(text) && !contextCarries(lowerer, context, text);
   });
 }
 
@@ -4234,30 +4411,36 @@ function condSpreadProps(literal: ts.ObjectLiteralExpression): CondSpreadProp[] 
  * desugar expresses (condSpreadProps): a member it cannot model keeps the
  * copy path, which is where every such spread lowers today. A field the
  * context requires is missing only when the carrier omits it AND the literal
- * lowering could not fill the slot either (omittedFieldValue). */
+ * lowering could not fill the slot either (omittedFieldValue), which is what
+ * the context's `required` set holds. */
 function carrierMissesContextField(
   lowerer: Lowerer,
   carrier: ts.ObjectLiteralExpression,
   props: readonly CondSpreadProp[],
   loc: SrcLoc,
+  scope: SpreadLayoutScope | undefined,
 ): boolean {
   const contextualTs = lowerer.checker.getContextualType(carrier) ?? lowerer.typeOf(carrier);
   const contextual = lowerer.mapTypeOf(contextualTs);
   if (contextual?.kind !== "record") return false;
   const shape = lowerer.shapes.get(contextual.shapeId);
   if (!shape || shape.indexValue || shape.tuple) return false;
+  const context = contextFieldSet(lowerer, contextualTs, contextual.shapeId, shape, loc, scope);
   // A carrier holding a key outside this context builds at its own type, so
   // the context's required fields never reach it (the same layout decision
   // literalHasExtraProperty makes for every literal).
-  if (literalHasExtraProperty(lowerer, carrier, contextualTs, shape)) return false;
+  if (literalHasExtraProperty(lowerer, carrier, context)) return false;
   const written = new Set<string>();
   for (const prop of props) {
     const name = propNameText(lowerer, prop.name);
     if (name !== null) written.add(name);
   }
-  return shape.fields.some(
-    (field) => !written.has(field.name) && omittedFieldValue(lowerer, field, loc) === null,
-  );
+  // The carrier misses a field exactly when it writes fewer of the context's
+  // required names than the context requires: read the carrier's own keys,
+  // never the context's fields.
+  let remaining = context.required.size;
+  for (const name of written) if (context.required.has(name)) remaining--;
+  return remaining > 0;
 }
 
 /** Whether a conditional tree carries a fresh object literal with properties
@@ -4283,6 +4466,10 @@ function conditionalTreeCarriesLiteral(expr: ts.Expression): boolean {
 export function andSpreadOf(
   lowerer: Lowerer,
   expr: ts.Expression,
+  /** The field sets the enclosing literal's probes read, when the caller
+   * lowers inside one (SpreadLayoutScope). Probes outside a literal's
+   * lowering read their context afresh. */
+  layout?: SpreadLayoutScope,
 ): { cond: ts.Expression; props: CondSpreadProp[]; whenTrue: boolean } | "unsupported" | null {
   let e: ts.Expression = expr;
   while (ts.isParenthesizedExpression(e)) e = e.expression;
@@ -4352,7 +4539,8 @@ export function andSpreadOf(
     conditionArms.every((arm) => isUnitType(arm) || REF_TRUTHY_KINDS.has(arm.kind));
   const carrierProps = falsyIsOnlyUnit ? condSpreadProps(right) : null;
   const copyCannotLowerCarrier =
-    carrierProps !== null && carrierMissesContextField(lowerer, right, carrierProps, locOf(right));
+    carrierProps !== null &&
+    carrierMissesContextField(lowerer, right, carrierProps, locOf(right), layout);
   if (
     arms.filter((arm) => arm.kind === "record").length !== 1 ||
     !arms.every(

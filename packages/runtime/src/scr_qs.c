@@ -978,6 +978,10 @@ static ScrStr *qs_stringify_run(const ScrDyn *obj, const QsSepPair *args) {
     return scr_str_new("", 0);
   }
 
+  const bool live_sep =
+      (args->sep.live && scr_dyn_truthy(args->sep.live) && args->sep.live->kind != SCR_DYN_STR) ||
+      (args->eq.live && scr_dyn_truthy(args->eq.live) && args->eq.live->kind != SCR_DYN_STR);
+  const ScrDyn *read_from = live_sep ? obj : keys_from;
   QsBuf fields;
   qb_init(&fields);
   /* JS own-key order (array-index keys ascending first) — ObjectKeys. An
@@ -995,7 +999,7 @@ static ScrStr *qs_stringify_run(const ScrDyn *obj, const QsSepPair *args) {
     size_t eq_len = 0;
     bool array = false;
     size_t vlen = 0;
-    ScrDyn *v = qs_read(obj, k);
+    ScrDyn *v = qs_read(read_from, k);
     ScrDyn *member_view = NULL;
     ScrStr *ks = NULL, *eq_owned = NULL;
     if (!v) {

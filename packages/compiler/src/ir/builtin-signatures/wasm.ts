@@ -1,4 +1,4 @@
-import { BOOL, DYN, F64 } from "../ir.js";
+import { BOOL, DYN, F64, VOID } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The wasm builtin call slots. */
@@ -12,6 +12,11 @@ export const wasmSignatures = defineLibFnSignatures({
    * Suspending (9), and Tag and Exception (10-11); `wasm.errorNew`
    * constructs one of the error classes (kind 5-8, message, options). */
   "wasm.compile": { argTypes: [DYN], result: { kind: "promise", inner: DYN } },
+  /** WebAssembly.compileStreaming(source) and instantiateStreaming(source,
+   * imports) (scr_wasm_streaming.c): the response checks and body read of
+   * Node's wasm_web_api, over the bytes hashed like compile's. */
+  "wasm.compileStreaming": { argTypes: [DYN], result: { kind: "promise", inner: DYN } },
+  "wasm.instantiateStreaming": { argTypes: [DYN, DYN], result: { kind: "promise", inner: DYN } },
   "wasm.validate": { argTypes: [DYN], result: BOOL },
   "wasm.instantiate": { argTypes: [DYN, DYN], result: { kind: "promise", inner: DYN } },
   "wasm.moduleNew": { argTypes: [DYN], result: DYN },
@@ -44,6 +49,10 @@ export const wasmSignatures = defineLibFnSignatures({
    * suspending, carrying the program's class-thenable reader; WebAssembly.promising(export):
    * an async function over a WebAssembly export. */
   "wasm.suspendingNew": { argTypes: [DYN, DYN], result: DYN },
+  /** Registers the program's class-thenable reader for the Suspending
+   * wrappers built from the constructor value, which carry no reader of
+   * their own. Emitted once at startup. */
+  "wasm.setSuspendingReader": { argTypes: [DYN], result: VOID },
   "wasm.promising": { argTypes: [DYN], result: DYN },
   /** `new WebAssembly.promising(fn)`: its argument evaluates, then the call
    * throws Node's "not a constructor" TypeError. */

@@ -44,5 +44,9 @@ static napi_value legacy_init(napi_env env, napi_value exports) {
 static napi_module legacy_module = {1, 0, "legacy.c", legacy_init, "legacy", 0, {0}};
 
 NAPI_FIXTURE_CTOR static void napi_fixture_register(void) {
+  /* A marker the loader tests read: the constructor runs only when the shared
+   * object is opened, before the registration is picked up. */
+  printf("legacy constructor\n");
+  fflush(stdout);
   napi_module_register(&legacy_module);
 }

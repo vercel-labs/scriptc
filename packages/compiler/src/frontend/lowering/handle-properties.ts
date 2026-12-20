@@ -369,12 +369,6 @@ const OWN_NAME_WALKS: ReadonlySet<string> = new Set([
   "ownKeys",
 ]);
 
-/** Classes whose instances hold own properties from construction: a
- * DiffieHellman answers verifyError as a non-configurable own entry, so a
- * delete of it removes or refuses that entry instead of keeping the
- * ordinary answer a declared method name gets. */
-const SEEDED_HANDLE_CLASSES: ReadonlySet<string> = new Set(["DiffieHellman", "DiffieHellmanGroup"]);
-
 /** The handle classes a crypto factory answers (a cipher, a DiffieHellman,
  * an ECDH). Only a program that builds one has a handle an untyped
  * receiver can carry an own property onto: a program that imports

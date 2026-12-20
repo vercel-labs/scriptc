@@ -272,6 +272,42 @@ static void check_element_reads_with_event_hooks(void) {
   scr_dyn_release(capsule);
 }
 
+/* A weak reference to an object whose payload teardown runs a finalizer: the
+ * finalizer reads the reference while the object is being freed. The read
+ * answers NULL, so no callback can revive a value the free is taking apart. */
+static napi_ref nested_parent_ref;
+static bool nested_parent_read_null;
+
+static void nested_parent_finalize(napi_env env, void *data, void *hint) {
+  (void)data;
+  (void)hint;
+  napi_value got = (napi_value)(uintptr_t)1;
+  if (napi_get_reference_value(env, nested_parent_ref, &got) != napi_ok) return;
+  nested_parent_read_null = got == NULL;
+}
+
+static void check_weak_reference_cleared_before_teardown(void) {
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the nested cleanup");
+  if (env == NULL) return;
+  static int payload;
+  napi_value parent = NULL;
+  check(napi_create_external((napi_env)env, &payload, nested_parent_finalize, NULL, &parent) ==
+            napi_ok,
+        "an external value with a finalizer is created");
+  nested_parent_ref = NULL;
+  check(napi_create_reference((napi_env)env, parent, 0, &nested_parent_ref) == napi_ok,
+        "a weak reference to the external value is created");
+  nested_parent_read_null = false;
+  /* Closing the scope drops the last handle: the external's finalizer runs
+   * from the payload teardown of the value being freed. */
+  close_env(env);
+  check(nested_parent_read_null,
+        "a weak reference answers NULL from the finalizer of the object it names");
+  napi_delete_reference((napi_env)env, nested_parent_ref);
+  nested_parent_ref = NULL;
+}
+
 /* Every tag entry the thread holds, counted through the identity index and
  * the teardown list: the two must name the same entries. */
 static size_t tagged_entries(size_t *longest_chain) {
@@ -336,6 +372,8 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "disposal") == 0) check_collection_clears_state();
   if (only == NULL || strcmp(only, "events") == 0) check_element_reads_with_event_hooks();
   if (only == NULL || strcmp(only, "tags") == 0) check_type_tag_index();
+  if (only == NULL || strcmp(only, "nested") == 0)
+    check_weak_reference_cleared_before_teardown();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

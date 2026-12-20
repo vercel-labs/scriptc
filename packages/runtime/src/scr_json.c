@@ -2427,6 +2427,14 @@ void scr_napi_observe_disposal(const void *obj) {
    * and a reference to it would answer freed memory. */
   scr_weak_dispose_hook = &scr_dispose_observers;
 }
+/* The Node-API weak references to `d` answer NULL from the moment its free
+ * starts, before the payload teardown that can run addon code. */
+static inline void scr_dyn_weak_clear(ScrDyn *d) {
+  if (scr_napi_weak_clear_hook == NULL) return;
+  if (!scr_weak_maybe_key(d)) return;
+  scr_napi_weak_clear_hook(d);
+}
+
 static inline void scr_dyn_weak_dispose(ScrDyn *d) {
   if (!scr_weak_maybe_key(d)) return;
   /* A pooled node is not a native record, so the kept-source, record-link
@@ -2605,6 +2613,13 @@ static void scr_dyn_dispose(ScrDyn *d, bool collected) {
     scr_typed_ref_park(d);
     return;
   }
+#endif
+  /* Every path below destroys `d`. A weak reference to it answers NULL from
+   * here on: a handle's release or an external buffer's finalizer is addon
+   * code, and one that read a reference to `d` would revive a value this
+   * free is taking apart. */
+  scr_dyn_weak_clear(d);
+#ifndef SCR_RC_AUDIT
   if (collected && d->kind == SCR_DYN_TYPED_REF) scr_typed_ref_unpark(d);
   if (d->kind == SCR_DYN_TYPED_REF && !collected && scr_typed_ref_bare(d) &&
       scr_dyn_free_count < SCR_DYN_FREE_MAX) {

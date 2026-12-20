@@ -78,3 +78,9 @@ test("a type tag is found by the address of the object it tagged", async () => {
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe("");
 });
+
+test("a weak reference answers NULL while its object's finalizer runs", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["nested"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});

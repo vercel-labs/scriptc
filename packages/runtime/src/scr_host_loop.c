@@ -344,24 +344,44 @@ static void scr_hl_lock_enter(void) { (void)pthread_mutex_lock(&scr_hl_lock); }
 static void scr_hl_lock_leave(void) { (void)pthread_mutex_unlock(&scr_hl_lock); }
 #endif
 
+#ifdef SCR_RC_AUDIT
+/* Runtime-test hook: make the next owner wake primitive setup fail on the
+ * calling thread so tests can verify hostOperation rejects without dispatching
+ * or inserting a wake-less owner entry. */
+static SCR_TL _Atomic int scr_test_host_wake_fail = 0;
+
+void scr_test_fail_next_host_wake_init(void) {
+  atomic_store_explicit(&scr_test_host_wake_fail, 1, memory_order_release);
+}
+#endif
+
 /* The caller holds the lock. */
 static ScrHlOwner *scr_hl_owner_locked(uintptr_t token, bool create) {
   for (ScrHlOwner *o = scr_hl_owners; o != NULL; o = o->next)
     if (o->token == token) return o;
   if (!create) return NULL;
+#ifdef SCR_RC_AUDIT
+  if (atomic_exchange_explicit(&scr_test_host_wake_fail, 0, memory_order_acq_rel)) return NULL;
+#endif
   ScrHlOwner *o = calloc(1, sizeof *o);
   if (o == NULL) return NULL;
   o->token = token;
 #ifdef _WIN32
   o->event = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (o->event == NULL) {
+    free(o);
+    return NULL;
+  }
 #elif !defined(__wasi__)
   o->fds[0] = -1;
   o->fds[1] = -1;
-  if (pipe(o->fds) == 0) {
-    for (int i = 0; i < 2; i++) {
-      (void)fcntl(o->fds[i], F_SETFD, FD_CLOEXEC);
-      (void)fcntl(o->fds[i], F_SETFL, fcntl(o->fds[i], F_GETFL) | O_NONBLOCK);
-    }
+  if (pipe(o->fds) != 0) {
+    free(o);
+    return NULL;
+  }
+  for (int i = 0; i < 2; i++) {
+    (void)fcntl(o->fds[i], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(o->fds[i], F_SETFL, fcntl(o->fds[i], F_GETFL) | O_NONBLOCK);
   }
 #endif
   o->next = scr_hl_owners;
@@ -431,6 +451,7 @@ ScrPromise *scr_host_operation_begin(int32_t slot, uint64_t *out_handle) {
   uintptr_t me = scr_host_loop_thread_token();
   uint64_t handle = 0;
   ScrPromise *promise = NULL;
+  bool wake_failed = false;
   scr_hl_lock_enter();
   int mine = 0;
   for (int i = 0; i < SCR_HL_MAX_OPS; i++)
@@ -438,30 +459,36 @@ ScrPromise *scr_host_operation_begin(int32_t slot, uint64_t *out_handle) {
         atomic_load_explicit(&scr_hl_ops[i].state, memory_order_acquire) != SCR_HL_OP_FREE)
       mine++;
   if (mine < SCR_HL_MAX_OPS_PER_OWNER) {
-    for (int i = 0; i < SCR_HL_MAX_OPS; i++) {
-      if (atomic_load_explicit(&scr_hl_ops[i].state, memory_order_acquire) != SCR_HL_OP_FREE)
-        continue;
-      ScrHlOp *op = &scr_hl_ops[i];
-      uint32_t gen = atomic_fetch_add_explicit(&scr_hl_next_generation, 1, memory_order_acq_rel);
-      if (gen == 0)
-        gen = atomic_fetch_add_explicit(&scr_hl_next_generation, 1, memory_order_acq_rel);
-      op->generation = gen;
-      op->handle = ((uint64_t)gen << 32) | (uint64_t)i;
-      op->owner = me;
-      op->promise = candidate;
-      atomic_store_explicit(&op->state, SCR_HL_OP_PENDING, memory_order_release);
-      (void)scr_hl_owner_locked(me, true);
-      handle = op->handle;
-      promise = op->promise;
-      break;
+    if (scr_hl_owner_locked(me, true) == NULL) {
+      wake_failed = true;
+    } else {
+      for (int i = 0; i < SCR_HL_MAX_OPS; i++) {
+        if (atomic_load_explicit(&scr_hl_ops[i].state, memory_order_acquire) != SCR_HL_OP_FREE)
+          continue;
+        ScrHlOp *op = &scr_hl_ops[i];
+        uint32_t gen = atomic_fetch_add_explicit(&scr_hl_next_generation, 1, memory_order_acq_rel);
+        if (gen == 0)
+          gen = atomic_fetch_add_explicit(&scr_hl_next_generation, 1, memory_order_acq_rel);
+        op->generation = gen;
+        op->handle = ((uint64_t)gen << 32) | (uint64_t)i;
+        op->owner = me;
+        op->promise = candidate;
+        atomic_store_explicit(&op->state, SCR_HL_OP_PENDING, memory_order_release);
+        handle = op->handle;
+        promise = op->promise;
+        break;
+      }
     }
   }
   scr_hl_lock_leave();
   if (promise == NULL) {
     scr_promise_release(candidate);
-    static const char text[] = "host operation table exhausted";
+    static const char table_text[] = "host operation table exhausted";
+    static const char wake_text[] = "host operation wake setup failed";
+    const char *text = wake_failed ? wake_text : table_text;
+    size_t len = wake_failed ? sizeof wake_text - 1 : sizeof table_text - 1;
     ScrPromise *failed = scr_promise_new();
-    scr_throw_error_msg(SCR_ERR_ERROR, text, sizeof text - 1);
+    scr_throw_error_msg(SCR_ERR_ERROR, text, len);
     scr_promise_reject_pending(failed);
     return failed;
   }

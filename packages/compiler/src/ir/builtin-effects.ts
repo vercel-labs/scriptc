@@ -162,6 +162,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "buffer.transcode",
   "buffer.slowBuffer",
   "cp.spawnDynamic",
+  "cp.spawnSyncDynamic",
   "cp.checkArgs",
   "cp.stdioInvalid",
   "child.disconnect",
@@ -401,7 +402,9 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.memoryNew",
   "wasm.tableNew",
   "wasm.globalNew",
-  "wasm.withoutNew",
+  "wasm.tagNew",
+  "wasm.exceptionNew",
+  "wasm.newRefusal",
   "wasm.moduleImports",
   "wasm.moduleExports",
   "wasm.moduleCustomSections",
@@ -425,6 +428,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   // proxy trap may run) and raise ECMA-402's RangeError and TypeError;
   // format raises RangeError for a time value out of range.
   "icu.numberFormatNew",
+  "icu.segmenterNew",
   "icu.listFormatNew",
   "icu.listFormatFormat",
   "icu.numberFormatFormat",
@@ -516,6 +520,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "process.onUncaughtException",
   "process.offUncaughtException",
   "process.prependUncaughtException",
+  "process.onWorker",
+  "process.offWorker",
   "process.onSignal",
   "process.offSignal",
   "process.prependSignal",
@@ -1048,12 +1054,16 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // Non-TTY stdin: Node's stdin has no setRawMode member, so the call is
   // the exact catchable TypeError.
   "process.stdinSetRawMode",
+  "process.stdinSetRawModeNamed",
+  "process.stdinSetRawModeValue",
   // read(size) above the 1 GiB high-water mark: Node's ERR_OUT_OF_RANGE.
   "stdin.read",
   // The unguarded h2-only stream call: always throws Node's TypeError.
   "http2.streamUndefCall",
   "http.reqH2StreamOrThrow",
   "http.resH2StreamOrThrow",
+  "navigator.language",
+  "navigator.languages",
   // A read of a declare-d const nothing defines: always throws Node's
   // catchable ReferenceError.
   "global.undefRead",
@@ -1526,6 +1536,10 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "fs.readFileSync",
   "fs.writeFileSync",
   "fs.appendFileSync",
+  "fs.readFdDyn",
+  "fs.readFdBytesDyn",
+  "fs.writeFdDyn",
+  "fs.writeFdOptionsDyn",
   "fs.mkdirSync",
   "fs.rmSync",
   "fs.rmdirSync",
@@ -1910,6 +1924,7 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   "assert.eqBool",
   "assert.eqSym",
   "assert.eqDyn",
+  "assert.refResult",
   "assert.looseResult",
   "assert.deepResult",
   "assert.looseDeepResult",

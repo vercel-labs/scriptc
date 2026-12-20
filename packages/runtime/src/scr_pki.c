@@ -2545,12 +2545,69 @@ static bool sp_pkcs12_kdf(const unsigned char *pass, size_t pass_len, const unsi
  * (java keytool) are the counts real tools write. */
 #define SP_P12_MAX_ITERATIONS 1000000
 
+/* The most key-derivation work one parse performs in total, counted in
+ * single-digest-block hashes over every derivation it runs: the MAC, each
+ * encrypted SafeContents, each encrypted private key, the bags nested inside
+ * those, and the second pass over the other password form. Each derivation is
+ * bounded on its own above, but a bundle may carry any number of them, so
+ * without a shared total the count of bags would choose the work. A tool
+ * writes one to three bags of 2,048 to 100,000 iterations, which costs a small
+ * part of this; seven bags at the per-derivation bound fit too, as do about
+ * seventy at 100,000 iterations. OpenSSL, which Node uses, has no total. */
+#define SP_P12_MAX_TOTAL_ITERATIONS (64 * SP_P12_MAX_ITERATIONS)
+
+/* The key-derivation work a parse has spent so far. NULL outside a PKCS#12
+ * parse (an encrypted PKCS#8 key on its own), which keeps only the
+ * per-derivation bound. */
+typedef struct {
+  size_t work;
+} SpKdfBudget;
+
+/* Whether `budget` can pay `units` more hashes; charges them when it can. */
+static bool sp_kdf_charge(SpKdfBudget *budget, size_t units) {
+  if (!budget) return true;
+  if (units > SP_P12_MAX_TOTAL_ITERATIONS - budget->work) {
+    budget->work = SP_P12_MAX_TOTAL_ITERATIONS;
+    return false;
+  }
+  budget->work += units;
+  return true;
+}
+
+/* What one derivation costs, in hashes of one digest block. Each pass hashes
+ * the password and salt it mixes on every iteration, so their padded lengths
+ * over the digest's block size (v) multiply the count, and a derivation
+ * producing more than one digest block of output (u) runs its passes once per
+ * block. `pass_len` is the password material the KDF hashes: the UTF-8 form
+ * for PBKDF2, its BMPString for the RFC 7292 schemes. A cost that cannot be
+ * represented saturates, which no budget pays for. */
+static size_t sp_kdf_cost(size_t iterations, size_t u, size_t v, size_t out_len,
+                          size_t pass_len, size_t salt_len) {
+  if (u == 0 || v == 0) return SIZE_MAX;
+  size_t blocks = out_len / u + (out_len % u != 0);
+  size_t inputs = 1 + pass_len / v + (pass_len % v != 0) + salt_len / v + (salt_len % v != 0);
+  if (blocks == 0 || inputs == 0) return 0;
+  if (blocks > SIZE_MAX / inputs) return SIZE_MAX;
+  size_t per_pass = blocks * inputs;
+  if (iterations > SIZE_MAX / per_pass) return SIZE_MAX;
+  return iterations * per_pass;
+}
+
+/* The password material the RFC 7292 schemes hash: its BMPString form, two
+ * bytes per unit, with the KDF's trailing zero unit when `terminate` adds
+ * it. */
+static size_t sp_pkcs12_pass_bytes(size_t pass_len, bool terminate) {
+  size_t bytes = pass_len > (SIZE_MAX - 2) / 2 ? SIZE_MAX : 2 * pass_len;
+  if (terminate && bytes != SIZE_MAX) bytes += 2;
+  return bytes;
+}
+
 /* A PBES1 EncryptedPrivateKeyInfo's plaintext: 1 decrypted, 0 an unusable
  * structure, -1 a passphrase that does not decrypt it. */
 static int sp_decrypt_pbes1(const SpKeyCipher *ci, const mbedtls_asn1_buf *params,
                             const unsigned char *ct, size_t ct_len, const unsigned char *pass,
-                            size_t pass_len, bool terminate, unsigned char **out,
-                            size_t *out_len) {
+                            size_t pass_len, bool terminate, SpKdfBudget *budget,
+                            unsigned char **out, size_t *out_len) {
   unsigned char *q = params->p;
   const unsigned char *q_end = params->p + params->len;
   size_t salt_len;
@@ -2562,6 +2619,13 @@ static int sp_decrypt_pbes1(const SpKeyCipher *ci, const mbedtls_asn1_buf *param
   q += salt_len;
   if (mbedtls_asn1_get_int(&q, q_end, &iterations) != 0 || iterations < 1) return 0;
   if (iterations > SP_P12_MAX_ITERATIONS) return -3;
+  /* The key run and the IV run both count against the parse's budget before
+   * either starts, each by its output blocks and the material it mixes. SHA-1
+   * is the RFC 7292 schemes' digest (u = 20, v = 64). */
+  size_t pass_bytes = sp_pkcs12_pass_bytes(pass_len, terminate);
+  size_t key_cost = sp_kdf_cost((size_t)iterations, 20, 64, ci->key_len, pass_bytes, salt_len);
+  size_t iv_cost = sp_kdf_cost((size_t)iterations, 20, 64, ci->iv_len, pass_bytes, salt_len);
+  if (key_cost > SIZE_MAX - iv_cost || !sp_kdf_charge(budget, key_cost + iv_cost)) return -3;
   /* The key comes from the id-1 run and the IV from the id-2 run
    * (PKCS12_pbe_keyivgen's two PKCS12_key_gen calls). */
   unsigned char key[24], iv[8];
@@ -2587,14 +2651,14 @@ static int sp_decrypt_pbes1(const SpKeyCipher *ci, const mbedtls_asn1_buf *param
  * crypto.parsePKCS12's encrypted SafeContents. */
 static int sp_decrypt_alg(const mbedtls_asn1_buf *alg, const mbedtls_asn1_buf *params,
                           const unsigned char *ct, size_t ct_len, const unsigned char *pass,
-                          size_t pass_len, bool terminate, unsigned char **out,
-                          size_t *out_len) {
+                          size_t pass_len, bool terminate, SpKdfBudget *budget,
+                          unsigned char **out, size_t *out_len) {
   if (alg->len == sizeof sp_pbes1_3des_oid && memcmp(alg->p, sp_pbes1_3des_oid, alg->len) == 0)
-    return sp_decrypt_pbes1(&sp_pbes1_3des, params, ct, ct_len, pass, pass_len, terminate, out,
-                            out_len);
+    return sp_decrypt_pbes1(&sp_pbes1_3des, params, ct, ct_len, pass, pass_len, terminate, budget,
+                            out, out_len);
   if (alg->len == sizeof sp_pbes1_2des_oid && memcmp(alg->p, sp_pbes1_2des_oid, alg->len) == 0)
-    return sp_decrypt_pbes1(&sp_pbes1_2des, params, ct, ct_len, pass, pass_len, terminate, out,
-                            out_len);
+    return sp_decrypt_pbes1(&sp_pbes1_2des, params, ct, ct_len, pass, pass_len, terminate, budget,
+                            out, out_len);
   if (alg->len != MBEDTLS_OID_SIZE(MBEDTLS_OID_PKCS5_PBES2) ||
       memcmp(alg->p, MBEDTLS_OID_PKCS5_PBES2, alg->len) != 0) {
     /* A well-formed EncryptedPrivateKeyInfo naming an algorithm this build
@@ -2639,6 +2703,15 @@ static int sp_decrypt_alg(const mbedtls_asn1_buf *alg, const mbedtls_asn1_buf *p
     if (mbedtls_asn1_get_alg(&k, k_end, &prf_oid, &prf_params) != 0 || mbedtls_oid_get_md_hmac(&prf_oid, &prf) != 0)
       return 0;
   }
+  /* PBKDF2 runs one pass per digest block of key over the password and salt
+   * it mixes, so both the PRF's digest size and the two lengths count. */
+  const mbedtls_md_info_t *prf_info = mbedtls_md_info_from_type(prf);
+  if (!prf_info) return 0;
+  size_t u = (size_t)mbedtls_md_get_size(prf_info);
+  if (!sp_kdf_charge(budget,
+                     sp_kdf_cost((size_t)iterations, u, sp_md_block_size(prf),
+                                 (size_t)ci->key_len, pass_len, salt_len)))
+    return -3;
   unsigned char key[32];
   if (mbedtls_pkcs5_pbkdf2_hmac_ext(prf, pass, pass_len, salt, salt_len, (unsigned)iterations,
                                     (uint32_t)ci->key_len, key) != 0)
@@ -2652,8 +2725,8 @@ static int sp_decrypt_alg(const mbedtls_asn1_buf *alg, const mbedtls_asn1_buf *p
  * malloc'd, *out_len): the codes of sp_decrypt_alg, with 0 also for a
  * wrapper that is not an EncryptedPrivateKeyInfo. */
 static int sp_decrypt_pkcs8(const unsigned char *der, size_t len, const unsigned char *pass,
-                            size_t pass_len, bool terminate, unsigned char **out,
-                            size_t *out_len) {
+                            size_t pass_len, bool terminate, SpKdfBudget *budget,
+                            unsigned char **out, size_t *out_len) {
   unsigned char *p = (unsigned char *)der;
   const unsigned char *end = der + len;
   size_t n;
@@ -2662,7 +2735,7 @@ static int sp_decrypt_pkcs8(const unsigned char *der, size_t len, const unsigned
   end = p + n;
   if (mbedtls_asn1_get_alg(&p, end, &alg, &params) != 0) return 0;
   if (mbedtls_asn1_get_tag(&p, end, &n, MBEDTLS_ASN1_OCTET_STRING) != 0) return 0;
-  return sp_decrypt_alg(&alg, &params, p, n, pass, pass_len, terminate, out, out_len);
+  return sp_decrypt_alg(&alg, &params, p, n, pass, pass_len, terminate, budget, out, out_len);
 }
 
 
@@ -4025,7 +4098,7 @@ static SpKey *sp_parse_with(const unsigned char *data, size_t len, bool private_
         else sp_throw(SCR_ERR_TYPE, "ERR_MISSING_PASSPHRASE", "Passphrase required for encrypted key");
       } else {
         r = sp_decrypt_pkcs8(der, der_len, pass->data, (size_t)scr_bytes_byte_len(pass), true,
-                             &plain, &plain_len);
+                             NULL, &plain, &plain_len);
         if (r == -2 || r == -3) sp_evp_unsupported();
         else if (r < 0) sp_throw_bad_decrypt(from_pem ? 0 : 1);
       }
@@ -10954,6 +11027,12 @@ static const unsigned char sp_p12_oid_safe_contents_bag[] = {0x2a, 0x86, 0x48, 0
                                                              0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x06};
 static const unsigned char sp_p12_oid_x509_cert[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01};
 
+/* How many decrypted shrouded bags a parse remembers, and the digest it
+ * remembers each by. A bundle that repeats one bag is the case worth
+ * remembering; a parse of more distinct bags than this still charges every
+ * derivation to its budget. */
+enum { SP_P12_SEEN_BAGS = 8, SP_P12_BAG_DIGEST = 32 };
+
 /* A parsed bundle: the first private key's PKCS#8 encoding and every
  * certificate's DER, both owned. The MAC was verified before these were
  * collected, as OpenSSL's PKCS12_parse does. */
@@ -10964,6 +11043,16 @@ typedef struct {
   size_t *cert_lens;
   size_t cert_count;
   size_t cert_cap;
+  /* The key-derivation work every bag of this parse has spent, shared by the
+   * MAC, the encrypted SafeContents and the encrypted keys (SP_P12_MAX_TOTAL_
+   * ITERATIONS bounds it). */
+  SpKdfBudget budget;
+  /* The SHA-256 of each shrouded bag this parse has already decrypted: an
+   * identical bag decrypts identically, so a repeat costs one hash instead of
+   * another derivation. The first private key wins, as OpenSSL keeps it, so a
+   * repeat of a bag whose plaintext was kept cannot change the result. */
+  unsigned char bag_digests[SP_P12_SEEN_BAGS][SP_P12_BAG_DIGEST];
+  size_t bag_digest_count;
 } SpP12Contents;
 
 /* The parse's verdicts: 0 parsed; 1 not a PKCS#12 structure; 2 the MAC did
@@ -11051,6 +11140,32 @@ static int sp_p12_cert_bag(SpP12Contents *c, const unsigned char *der, size_t le
   return SP_P12_OK;
 }
 
+/* The digest a parse remembers a decrypted shrouded bag by. */
+static bool sp_p12_bag_sha256(const unsigned char *der, size_t len,
+                              unsigned char out[SP_P12_BAG_DIGEST]) {
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (!info || mbedtls_md_get_size(info) != SP_P12_BAG_DIGEST) return false;
+  return mbedtls_md(info, der, len, out) == 0;
+}
+
+/* Whether this parse already decrypted a bag with `digest`. */
+static bool sp_p12_bag_seen(const SpP12Contents *c,
+                            const unsigned char digest[SP_P12_BAG_DIGEST]) {
+  for (size_t i = 0; i < c->bag_digest_count; i++)
+    if (memcmp(c->bag_digests[i], digest, SP_P12_BAG_DIGEST) == 0) return true;
+  return false;
+}
+
+/* Remembers a bag this parse decrypted. Once the list is full, further bags
+ * go unremembered: repeats of the ones already in it are still recognized,
+ * and every derivation is charged to the parse's budget either way. */
+static void sp_p12_bag_remember(SpP12Contents *c,
+                                const unsigned char digest[SP_P12_BAG_DIGEST]) {
+  if (c->bag_digest_count == SP_P12_SEEN_BAGS) return;
+  memcpy(c->bag_digests[c->bag_digest_count], digest, SP_P12_BAG_DIGEST);
+  c->bag_digest_count++;
+}
+
 /* A plaintext SafeContents: its SafeBags' keys and certificates. */
 static int sp_p12_safe_contents(SpP12Contents *c, const unsigned char *der, size_t len,
                                 const unsigned char *pass, size_t pass_len, bool terminate,
@@ -11077,17 +11192,27 @@ static int sp_p12_safe_contents(SpP12Contents *c, const unsigned char *der, size
     if (oid_len == sizeof sp_p12_oid_key_bag && memcmp(oid, sp_p12_oid_key_bag, oid_len) == 0) {
       sp_p12_set_key(c, value, value_len);
     } else if (oid_len == sizeof sp_p12_oid_shrouded && memcmp(oid, sp_p12_oid_shrouded, oid_len) == 0) {
-      unsigned char *plain = NULL;
-      size_t plain_len = 0;
-      int r = sp_decrypt_pkcs8(value, value_len, pass, pass_len, terminate, &plain, &plain_len);
-      if (r == -2) verdict = SP_P12_UNSUPPORTED;
-      else if (r == -3) verdict = SP_P12_TOO_MANY_ITERATIONS;
-      else if (r < 0) verdict = SP_P12_BAD_DECRYPT;
-      else if (r == 0) verdict = SP_P12_NOT_RECOGNIZED;
-      else sp_p12_set_key(c, plain, plain_len);
-      if (plain) {
-        mbedtls_platform_zeroize(plain, plain_len);
-        free(plain);
+      /* A bag this parse already decrypted, byte for byte, answers the same
+       * plaintext it answered then, and that plaintext was kept only when no
+       * earlier bag supplied the key, the first one OpenSSL keeps: decrypting
+       * it again spends another derivation on a result the parse discards. */
+      unsigned char digest[SP_P12_BAG_DIGEST];
+      bool have_digest = sp_p12_bag_sha256(value, value_len, digest);
+      if (!(c->key && have_digest && sp_p12_bag_seen(c, digest))) {
+        unsigned char *plain = NULL;
+        size_t plain_len = 0;
+        int r = sp_decrypt_pkcs8(value, value_len, pass, pass_len, terminate, &c->budget, &plain,
+                                 &plain_len);
+        if (r == -2) verdict = SP_P12_UNSUPPORTED;
+        else if (r == -3) verdict = SP_P12_TOO_MANY_ITERATIONS;
+        else if (r < 0) verdict = SP_P12_BAD_DECRYPT;
+        else if (r == 0) verdict = SP_P12_NOT_RECOGNIZED;
+        else sp_p12_set_key(c, plain, plain_len);
+        if (r == 1 && have_digest) sp_p12_bag_remember(c, digest);
+        if (plain) {
+          mbedtls_platform_zeroize(plain, plain_len);
+          free(plain);
+        }
       }
     } else if (oid_len == sizeof sp_p12_oid_cert_bag && memcmp(oid, sp_p12_oid_cert_bag, oid_len) == 0) {
       verdict = sp_p12_cert_bag(c, value, value_len);
@@ -11131,7 +11256,8 @@ static int sp_p12_encrypted_data(SpP12Contents *c, const unsigned char *der, siz
     return SP_P12_NOT_RECOGNIZED;
   unsigned char *plain = NULL;
   size_t plain_len = 0;
-  int r = sp_decrypt_alg(&alg, &params, p, ct_len, pass, pass_len, terminate, &plain, &plain_len);
+  int r = sp_decrypt_alg(&alg, &params, p, ct_len, pass, pass_len, terminate, &c->budget, &plain,
+                         &plain_len);
   if (r == -2) return SP_P12_UNSUPPORTED;
   if (r == -3) return SP_P12_TOO_MANY_ITERATIONS;
   if (r < 0) return SP_P12_BAD_DECRYPT;
@@ -11188,7 +11314,7 @@ static int sp_p12_auth_safe(SpP12Contents *c, const unsigned char *der, size_t l
  * does: the key is the PKCS#12 KDF's id-3 run with the MacData digest. */
 static int sp_p12_verify_mac(const unsigned char *authsafe, size_t authsafe_len,
                              const unsigned char *mac_data, size_t mac_len, const unsigned char *pass,
-                             size_t pass_len, bool terminate) {
+                             size_t pass_len, bool terminate, SpKdfBudget *budget) {
   unsigned char *p = (unsigned char *)mac_data;
   const unsigned char *end = mac_data + mac_len;
   size_t n;
@@ -11219,6 +11345,12 @@ static int sp_p12_verify_mac(const unsigned char *authsafe, size_t authsafe_len,
   if (!info) return SP_P12_UNSUPPORTED;
   size_t md_len = (size_t)mbedtls_md_get_size(info);
   if (digest_len != md_len) return SP_P12_MAC_FAILURE;
+  /* One digest block of key: the run hashes the MAC salt and the passphrase's
+   * BMPString form once per iteration. */
+  if (!sp_kdf_charge(budget, sp_kdf_cost((size_t)iterations, md_len, sp_md_block_size(md_type),
+                                         md_len, sp_pkcs12_pass_bytes(pass_len, terminate),
+                                         salt_len)))
+    return SP_P12_TOO_MANY_ITERATIONS;
   unsigned char key[64], mac[64];
   if (!sp_pkcs12_kdf_digest(info, sp_md_block_size(md_type), pass, pass_len, salt, salt_len, 3,
                             (unsigned)iterations, terminate, key, md_len))
@@ -11271,16 +11403,22 @@ static int sp_p12_parse(SpP12Contents *c, const unsigned char *der, size_t len,
   if (p < end) {
     const unsigned char *mac_data = p;
     size_t mac_len = (size_t)(end - p);
-    int verdict = sp_p12_verify_mac(authsafe, authsafe_len, mac_data, mac_len, pass, pass_len, true);
+    int verdict = sp_p12_verify_mac(authsafe, authsafe_len, mac_data, mac_len, pass, pass_len, true,
+                                    &c->budget);
     if (verdict == SP_P12_MAC_FAILURE && pass_len == 0) {
       terminate = false;
-      verdict = sp_p12_verify_mac(authsafe, authsafe_len, mac_data, mac_len, pass, pass_len, false);
+      verdict = sp_p12_verify_mac(authsafe, authsafe_len, mac_data, mac_len, pass, pass_len, false,
+                                  &c->budget);
     }
     if (verdict != SP_P12_OK) return verdict;
   }
   int verdict = sp_p12_auth_safe(c, authsafe, authsafe_len, pass, pass_len, terminate, 0);
   if (verdict == SP_P12_BAD_DECRYPT && pass_len == 0 && terminate) {
+    /* The second pass starts a new collection but not a new budget: what the
+     * first pass derived has been spent, so both passes share one total. */
+    SpKdfBudget spent = c->budget;
     sp_p12_free(c);
+    c->budget = spent;
     verdict = sp_p12_auth_safe(c, authsafe, authsafe_len, pass, pass_len, false, 0);
   }
   return verdict;
@@ -11415,7 +11553,7 @@ ScrDyn *scr_crypto_parse_pkcs12(ScrDyn *bundle, ScrDyn *options) {
         break;
       case SP_P12_TOO_MANY_ITERATIONS:
         sp_throw(SCR_ERR_ERROR, "ERR_CRYPTO_OPERATION_FAILED",
-                 "PKCS#12 bundle asks for more key-derivation iterations than this build performs");
+                 "PKCS#12 bundle asks for more key-derivation work than this build performs");
         break;
       case SP_P12_BAD_DECRYPT:
         sp_throw_openssl("1C800064", "Provider routines", "bad decrypt", "ERR_OSSL_BAD_DECRYPT", true);

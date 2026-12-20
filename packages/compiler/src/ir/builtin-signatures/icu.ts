@@ -68,11 +68,11 @@ export const icuSignatures = defineLibFnSignatures({
    * by the formatter; null is Node's TypeError; a non-empty list is locale
    * negotiation and is refused by name. Result +1. */
   "icu.localeValue": { argTypes: [DYN], result: STRING },
-  /** `new Intl.Segmenter(locale?, { granularity: "word" })`: ICU's UAX
-   * #29 word iterator (scr_intl.c over ICU), which the
-   * table-driven grapheme segmenter above cannot express. The argument is
-   * the negotiated language tag; the empty string selects the default
-   * locale (ICU's, resolved from the host environment like V8's). +1
-   * handle. */
-  "icu.segmenterWord": { argTypes: [STRING], result: DYN },
+  /** `new Intl.Segmenter(locales, options)` (scr_intl.c over ICU): both
+   * arguments are the program's values as checked-dynamic values
+   * (undefined when absent), read by ECMA-402's steps — the locale list,
+   * the granularity and the locale matcher — and negotiated over ICU's
+   * available locales, as Node answers. The segmenter iterates grapheme,
+   * word or sentence segments. +1 handle. */
+  "icu.segmenterNew": { argTypes: [DYN, DYN], result: DYN },
 });

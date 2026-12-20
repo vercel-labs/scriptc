@@ -10088,6 +10088,20 @@ static bool scr_spawn_sync_stdio(const ScrDyn *stdio, double modes[3], const cha
   return true;
 }
 
+/* One member of the spread's source. A typed array, Buffer or DataView keeps
+ * its named properties beside its elements, where the ordinary member read of
+ * a checked-dynamic value does not walk, so they are read from the view with
+ * the view as a getter's `this`; a member the view does not have answers
+ * undefined, as an absent own property does. */
+static ScrDyn *scr_spawn_sync_spread_read(const ScrDyn *view, const ScrStr *key) {
+  if (view->kind == SCR_DYN_BYTES) {
+    ScrDyn *field = scr_bytes_named_get(view, key->data, key->len);
+    if (field != NULL || scr_exc_pending()) return field;
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
+  return scr_dyn_obj_read(view, key->data, key->len);
+}
+
 /* Node's CopyDataProperties for the options spread: every own key's
  * descriptor is read before its value, and only an enumerable key is read,
  * so a non-enumerable getter never runs and a Proxy interleaves its
@@ -10100,14 +10114,64 @@ static bool scr_spawn_sync_copy_option(const ScrDyn *view, const ScrStr *key, Sc
   bool enumerable = flag != NULL && scr_dyn_truthy(flag);
   scr_dyn_release(descriptor);
   if (!enumerable) return true;
-  ScrDyn *field = scr_dyn_obj_read(view, key->data, key->len);
+  ScrDyn *field = scr_spawn_sync_spread_read(view, key);
   if (field == NULL) return false;
   scr_dyn_obj_set(bag, key->data, key->len, field);
   return !scr_exc_pending();
 }
 
-static bool scr_spawn_sync_copy_options(const ScrDyn *view, ScrDyn *bag) {
+/* Whether a promise value is the mirror of an island promise: an island class
+ * that extends Promise adds members of its own, which live in Node, and the
+ * own-key walk is not modelled for them. The member test answers -1 for every
+ * other promise, before it reaches the island. */
+static bool scr_spawn_sync_island_promise(const ScrDyn *view) {
+  return scr_ni_dyn_ops != NULL && scr_ni_dyn_ops->promise_has(view, "", 0) >= 0;
+}
+
+/* The own keys of the options spread for every kind the object check above
+ * accepts. scr_dyn_own_key_strs_all walks a plain object, an array, a function
+ * and a Proxy; the kinds it leaves out still pass that check, so each answers
+ * the walk here. A typed array, Buffer or DataView contributes its named
+ * properties, which are the only own keys that can name an option (its index
+ * keys are numbers, and building a key string for each element of a large
+ * Buffer would cost what the launch does not read). A native promise keeps no
+ * own property at all, so its spread is the empty object Node copies for it; a
+ * promise mirrored from a Node island keeps its members in Node, so its spread
+ * is refused there. A native handle keeps its state in its own unit instead of
+ * an own-property table, so its spread is refused with the catchable SC2020
+ * rather than guessed at. NULL only with the exception pending. */
+static ScrArr *scr_spawn_sync_own_option_keys(const ScrDyn *view) {
   ScrArr *own = scr_dyn_own_key_strs_all(view);
+  if (own != NULL || scr_exc_pending()) return own;
+  if (view->kind == SCR_DYN_PROMISE) {
+    if (scr_spawn_sync_island_promise(view)) {
+      scr_spawn_sync_refuse("a Node island promise as options");
+      return NULL;
+    }
+    return scr_arr_new(SCR_ELEM_STR, 0);
+  }
+  if (view->kind == SCR_DYN_BYTES) {
+    ScrArr *keys = scr_arr_new(SCR_ELEM_STR, 4);
+    if (view->v.bytes->properties != NULL) {
+      ScrDyn *named = scr_dyn_obj_own_keys(view->v.bytes->properties);
+      if (named == NULL) {
+        scr_arr_release(keys);
+        return NULL;
+      }
+      for (size_t i = 0; i < named->v.arr.len; i++) {
+        const ScrDyn *key = named->v.arr.items[i];
+        if (key->kind == SCR_DYN_STR) scr_arr_push_ref(keys, scr_str_retain(key->v.str));
+      }
+      scr_dyn_release(named);
+    }
+    return keys;
+  }
+  scr_spawn_sync_refuse("a native handle as options");
+  return NULL;
+}
+
+static bool scr_spawn_sync_copy_options(const ScrDyn *view, ScrDyn *bag) {
+  ScrArr *own = scr_spawn_sync_own_option_keys(view);
   if (!own) return false;
   bool ok = true;
   for (size_t i = 0; ok && i < (size_t)scr_arr_len(own); i++) {
@@ -10408,6 +10472,12 @@ done:
   scr_str_release(input);
   scr_str_release(encoding);
   scr_str_release(killsignal);
+  /* The signature promises NULL only with the exception pending, and every
+   * caller reads the result: a refusal that left no pending exception would
+   * reach that read as a null dereference. Every path above sets one, so this
+   * backstop answers a future one that forgets. */
+  if (res == NULL && !scr_exc_pending())
+    scr_spawn_sync_refuse("an options value the checked-dynamic tree cannot spread");
   return res;
 }
 #endif
@@ -10913,6 +10983,7 @@ static void scr_ipc_fire_messages(ScrIpc *ipc) {
  * from every other program (see scr_child.h). */
 static SCR_TL ScrClusterIsInternalFn scr_cluster_is_internal_hook = NULL;
 static SCR_TL ScrClusterDispatchFn scr_cluster_dispatch_hook = NULL;
+SCR_TL ScrClusterListeningFn scr_cluster_listening_hook = NULL;
 
 void scr_child_set_cluster_hooks(ScrClusterIsInternalFn is_internal,
                                  ScrClusterDispatchFn dispatch) {

@@ -203,6 +203,11 @@ extern char **environ; /* env snapshot (scr_env_pairs) */
 static SCR_TL int scr_lib_argc = 0;
 static SCR_TL char **scr_lib_argv = NULL;
 static SCR_TL char **scr_lib_argv_owned = NULL;
+/* The byte lengths of a shifted argv's entries, owned by this thread once an
+ * entry is taken out of argv while scr_context_argv_lengths is set (a
+ * Worker's arguments, which may hold NUL bytes). scr_context_argv_lengths
+ * then points here, so the lengths stay aligned with scr_lib_argv. */
+static SCR_TL size_t *scr_lib_argv_lengths_owned = NULL;
 #if defined(_WIN32) && !defined(SCR_LIB)
 static SCR_TL char *scr_lib_argv_utf8 = NULL;
 #endif
@@ -347,6 +352,13 @@ static void scr_lib_cleanup(void) {
    * in every program, whatever it holds. */
   free(scr_lib_argv_owned);
   scr_lib_argv_owned = NULL;
+  free(scr_lib_argv_lengths_owned);
+  scr_lib_argv_lengths_owned = NULL;
+  scr_context_argv_lengths = NULL;
+  /* process.execArgv copies each flag into its own string, and the value
+   * scr_lib_take_flag_value hands out is read only during scr_test_init. */
+  for (int f = 0; f < scr_lib_exec_flag_count; f++) free((char *)scr_lib_exec_flags[f]);
+  scr_lib_exec_flag_count = 0;
 #if defined(_WIN32) && !defined(SCR_LIB)
   free(scr_lib_argv_utf8);
   scr_lib_argv_utf8 = NULL;
@@ -480,6 +492,34 @@ bool scr_lib_should_collapse_reexec_arg(ScrStr *cmd, ScrArr *args) {
   return collapse;
 }
 
+/* Takes argv[1] out of this thread's argv (scr_lib_argc >= 2). Every
+ * compaction of scr_lib_argv goes through here: when the thread's argument
+ * lengths are known (scr_context_argv_lengths, a Worker's arguments), they
+ * are shifted the same way into an owned copy, so process.argv decodes each
+ * remaining entry with its own length. Both new arrays are built before the
+ * old owned ones are freed, since either may be the source. */
+static void scr_lib_drop_first_arg(void) {
+  int argc = scr_lib_argc;
+  char **args = malloc((size_t)argc * sizeof(char *));
+  if (!args) scr_trap("out of memory");
+  args[0] = scr_lib_argv[0];
+  for (int i = 2; i < argc; i++) args[i - 1] = scr_lib_argv[i];
+  args[argc - 1] = NULL;
+  if (scr_context_argv_lengths != NULL) {
+    size_t *lengths = malloc((size_t)(argc - 1) * sizeof(size_t));
+    if (!lengths) scr_trap("out of memory");
+    lengths[0] = scr_context_argv_lengths[0];
+    for (int i = 2; i < argc; i++) lengths[i - 1] = scr_context_argv_lengths[i];
+    free(scr_lib_argv_lengths_owned);
+    scr_lib_argv_lengths_owned = lengths;
+    scr_context_argv_lengths = lengths;
+  }
+  free(scr_lib_argv_owned);
+  scr_lib_argv_owned = args;
+  scr_lib_argv = args;
+  scr_lib_argc = argc - 1;
+}
+
 #ifndef SCR_LIB
 /* Executable lane only: a library artifact has no argv and registers no
  * atexit handlers (the emitted library init never calls this; keeping it out
@@ -503,13 +543,7 @@ void scr_lib_init(int argc, char **argv) {
       scr_lib_fork_target_id = (double)target;
       scr_lib_fork_read_handle = (uintptr_t)read_handle;
       scr_lib_fork_write_handle = (uintptr_t)write_handle;
-      scr_lib_argv_owned = malloc((size_t)argc * sizeof(char *));
-      if (!scr_lib_argv_owned) scr_trap("out of memory");
-      scr_lib_argv_owned[0] = argv[0];
-      for (int i = 2; i < argc; i++) scr_lib_argv_owned[i - 1] = argv[i];
-      scr_lib_argv_owned[argc - 1] = NULL;
-      scr_lib_argc = argc - 1;
-      scr_lib_argv = scr_lib_argv_owned;
+      scr_lib_drop_first_arg();
     }
   }
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -1067,15 +1101,7 @@ const char *scr_lib_arg(int i) {
  * flags process.execArgv reports. Returns the recorded copy, or NULL when
  * the flag cap is reached. */
 static const char *scr_lib_take_first_arg(const char *exec_flag) {
-  char **args = malloc((size_t)scr_lib_argc * sizeof(char *));
-  if (!args) scr_trap("out of memory");
-  args[0] = scr_lib_argv[0];
-  for (int i = 2; i < scr_lib_argc; i++) args[i - 1] = scr_lib_argv[i];
-  args[scr_lib_argc - 1] = NULL;
-  free(scr_lib_argv_owned);
-  scr_lib_argv_owned = args;
-  scr_lib_argv = args;
-  scr_lib_argc--;
+  scr_lib_drop_first_arg();
 #if defined(_WIN32) && !defined(SCR_LIB)
   if (scr_lib_exec_flag_count < SCR_LIB_MAX_EXEC_FLAGS)
     scr_lib_exec_flag_indexes[scr_lib_exec_flag_count] =

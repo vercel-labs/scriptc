@@ -178,3 +178,39 @@ ${definedThenThrows(message)}
   expect(stderr).toBe("");
   expect(code).toBe(0);
 }, 120_000);
+
+test("server.updateSettings refuses a customSettings snapshot that turned defined during the spread", async () => {
+  const { stdout, stderr, code } = await run(`import http2 from "node:http2";
+await new Promise((resolve) => {
+  const server = http2.createServer();
+  server.on("session", (session) => session.on("error", () => {}));
+  server.updateSettings({ maxFrameSize: 20000 });
+  ${changing([undefined, undefined, "{ 65000: 5 }"])}
+  try {
+    server.updateSettings(record);
+    console.log("server flip caught none");
+  } catch (error) {
+    console.log("server flip caught", error.name, error.code, error.message);
+  }
+  server.on("session", (session) => {
+    session.once("localSettings", () => {
+      console.log("server kept frame", session.localSettings.maxFrameSize);
+      session.close();
+      server.close(() => resolve(undefined));
+    });
+  });
+  server.listen(0, "127.0.0.1", () => {
+    const client = http2.connect(\`http://127.0.0.1:\${server.address().port}\`);
+    client.on("error", () => {});
+    client.on("connect", () => {});
+  });
+});
+`);
+  expect(stdout.split("\n")).toEqual([
+    `server flip caught Error SC2020 ${REFUSAL}`,
+    "server kept frame 20000",
+    "",
+  ]);
+  expect(stderr).toBe("");
+  expect(code).toBe(0);
+}, 120_000);

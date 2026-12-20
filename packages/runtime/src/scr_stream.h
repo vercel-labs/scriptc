@@ -132,6 +132,19 @@ void scr_stream_init_passthrough(ScrStream *s, double rhwm, double whwm, bool au
  * (a subclass's overridden underscore-method wrappers, shadowed by
  * options callbacks per Node's instance-property rule) MOVE. */
 ScrStream *scr_stream_new_readable_dyn(struct ScrDyn *opts);
+/* Sets the readable-only stream/iter protocol method on `prototype`
+ * (Readable.prototype, or a stream view's prototype). */
+void scr_stream_install_to_async_streamable(struct ScrDyn *prototype);
+/* Sets [Symbol.asyncDispose] on `prototype` the same way, running on the
+ * stream the receiver holds. */
+void scr_stream_install_async_dispose(struct ScrDyn *prototype);
+/* Node's TypeError for a stream prototype method whose receiver holds no
+ * stream: a nullish receiver names the member it could not read, and any
+ * other value names the prototype the method belongs to. Both stream
+ * dispatchers throw this one error, so a program sees the same answer whether
+ * its streams come from the class registry or from the shared prototype. */
+void scr_stream_incompatible_receiver(const struct ScrDyn *self, const char *method,
+                                      const char *owner);
 void scr_stream_worker_stdio(void);
 ScrStream *scr_stream_new_writable_dyn(struct ScrDyn *opts);
 /* The general stream representation's conversions (+1): a child's bridged
@@ -390,7 +403,7 @@ bool scr_stream_unshift_str(ScrStream *s, ScrStr *str);
 bool scr_stream_unshift_dyn(ScrStream *s, const ScrDyn *d);
 ScrBytes *scr_stream_read(ScrStream *s, double size);
 ScrStream *scr_stream_on_dyn(ScrStream *s, ScrStr *name, ScrDyn *cb, bool once, bool prepend);
-ScrDyn *scr_stream_read_dyn(ScrStream *s, ScrDyn *size); /* +1 or NULL; a NaN size = all/first; throws once encoded (the static type is Buffer|null) */
+ScrDyn *scr_stream_read_dyn(ScrStream *s, ScrDyn *size); /* +1, or NULL with the exception pending; a NaN size = all/first; throws once encoded (the static type is Buffer|null) */
 /* setEncoding(enc): string-chunk mode — pushes decode through the
  * StringDecoder, 'data' delivers strings (the emit ABI carries both
  * payload slots; see scr_stream_emit_data), lengths count JS string
@@ -441,12 +454,26 @@ struct ScrDyn *scr_stream_iterator(ScrStream *s, bool destroy_on_return);
 void scr_stream_next_error_consumed(ScrStream *s);
 extern struct ScrDyn *(*scr_stream_iterator_hook)(ScrStream *s, struct ScrDyn *const *args,
                                                  size_t argc);
+extern struct ScrDyn *(*scr_stream_class_prototype_hook)(const char *cls);
+extern void (*scr_stream_view_attach_hook)(struct ScrDyn *view, ScrStream *s);
+extern struct ScrStream *(*scr_stream_view_stream_hook)(struct ScrDyn *view);
 struct ScrDyn *scr_stream_dyn_iterator(ScrStream *s, struct ScrDyn *const *args, size_t argc);
 /* The native readable stream behind a checked-dynamic value (+1), or NULL. */
 ScrStream *scr_stream_native_readable_of_dyn(const struct ScrDyn *value);
+/* The stream a view holds for a prototype method that runs on its receiver
+ * (+1), or NULL. */
+ScrStream *scr_stream_view_receiver_stream(const struct ScrDyn *view);
 /* The native stream behind a checked-dynamic value (+1), either side, or
  * NULL for a value that holds none. */
 ScrStream *scr_stream_native_of_dyn(const struct ScrDyn *value);
+/* unshift(chunk[, encoding]) from a checked-dynamic call: object-mode
+ * chunks, string encodings and Node's boolean answer. */
+struct ScrDyn *scr_stream_dyn_unshift(struct ScrStream *stream, struct ScrDyn *const *args,
+                                      size_t argc);
+/* destroy(err, cb) from a checked-dynamic call: cb runs as the destroy step
+ * completes, synchronously for the default destroy, with the error that step
+ * reports (a _destroy hook's own, or null). */
+void scr_stream_destroy_dyn(struct ScrStream *s, ScrError *err, struct ScrDyn *cb);
 /* for await over a checked-dynamic value in a program with streams
  * (scr_stream_ops.c): a native readable stream iterates as a typed loop
  * does; any other value takes scr_dyn_async_iterator_open. */

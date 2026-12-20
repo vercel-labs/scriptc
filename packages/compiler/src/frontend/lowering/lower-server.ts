@@ -58,7 +58,7 @@ import {
   sideEffectFreeOptionValue,
   TLS_SERVER_DOCUMENTED_OPTIONS,
 } from "./surfaces.js";
-import { conditionalSpreadOf, lowerDynObjectLiteral } from "./expressions/object-literals.js";
+import { conditionalSpreadOf, foldedStringKeyOf, lowerDynObjectLiteral } from "./expressions/object-literals.js";
 import { resultIsDiscarded } from "./call-position.js";
 import { lowerCallbackArg as lowerCallbackArgShared } from "./callback-arg.js";
 import { pairsSnapshotHelper } from "./pairs-snapshot.js";
@@ -8759,6 +8759,7 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
   const ctxValueNodes = new Set<ts.Node>();
   let ctxStanding: "context" | "record" = "record";
   let ctxMember = false;
+  let runtimeKey = false;
   for (const p of literalObject?.properties.nodes ?? []) {
     if (ts.isSpreadAssignment(p)) {
       if (ctxStanding === "context" && tlsSpreadMayHoldSecureContext(lowerer, p.expression)) {
@@ -8770,6 +8771,9 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
       }
       continue;
     }
+    if (ts.isPropertyAssignment(p) && ts.isComputedPropertyName(p.name) &&
+        foldedStringKeyOf(lowerer, p.name.expression) === null)
+      runtimeKey = true;
     if (
       !(ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) ||
       !ts.isIdentifier(p.name) ||
@@ -8787,7 +8791,7 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
       ctxStanding = "record";
     }
   }
-  if (ctxMember) {
+  if (ctxMember && !runtimeKey) {
     const slots: IrLocal[] = [];
     opts = lowerDynObjectLiteral(lowerer, literalObject!, (node, value) => {
       if (!ctxValueNodes.has(node)) return lowerer.coerceToExpected(value, DYN);

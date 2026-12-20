@@ -32,6 +32,7 @@
 import { withoutUnreachedFunctions } from "./function-references.js";
 import type { IrExpr, IrFunction, IrGlobal, IrModule, IrStmt } from "./ir.js";
 import { JsIcSites } from "./js-ic.js";
+import { namedOutsideFunctions } from "./named-outside-functions.js";
 import {
   eachNodeOfKinds,
   type IrNodeIndex,
@@ -134,20 +135,36 @@ export function dropUnreadObjectKeys(mod: IrModule, nodes?: IrNodeIndex): IrModu
       }
     });
 
-  // The stores to rewrite, each with the keys its literal keeps.
-  const kept = new Map<IrStmt, ReadonlySet<string>>();
-  const owners = new Set<string>();
+  // The rewrites the candidate's own literal and reads allow, before the
+  // module's class metadata decides whether anything outside the bodies names
+  // it. Collecting them first lets one scan of that metadata answer for all
+  // of them; asking per candidate made the walk quadratic in module constants.
+  const rewrites: {
+    id: string;
+    store: IrStmt & { kind: "assign" | "varDecl" };
+    storeFn: string;
+    keys: ReadonlySet<string>;
+  }[] = [];
   for (const [id, candidate] of candidates) {
     const { store } = candidate;
     if (store === null || candidate.spoiled || candidate.reads !== candidate.keyed) continue;
-    if (namedOutsideFunctions(mod, id)) continue;
     const literal = storedValue(store) as ObjectLiteral;
     const own = new Set(literal.fields!.map((field) => (field.key as { value: string }).value));
     if (candidate.keys.has("__proto__")) continue;
     if (![...candidate.keys].every((key) => own.has(key))) continue;
     if (own.size === candidate.keys.size) continue;
-    kept.set(store, candidate.keys);
-    owners.add(candidate.storeFn);
+    rewrites.push({ id, store, storeFn: candidate.storeFn, keys: candidate.keys });
+  }
+  if (rewrites.length === 0) return mod;
+
+  // The stores to rewrite, each with the keys its literal keeps.
+  const kept = new Map<IrStmt, ReadonlySet<string>>();
+  const owners = new Set<string>();
+  const named = namedOutsideFunctions(mod, new Set(rewrites.map((rewrite) => rewrite.id)));
+  for (const { id, store, storeFn, keys } of rewrites) {
+    if (named.has(id)) continue;
+    kept.set(store, keys);
+    owners.add(storeFn);
   }
   if (kept.size === 0) return mod;
 
@@ -244,20 +261,4 @@ function inertValue(value: IrExpr): boolean {
     default:
       return false;
   }
-}
-
-/** Whether `id` is named by class metadata or a verified contract, which
- * the function walk does not visit. */
-function namedOutsideFunctions(mod: IrModule, id: string): boolean {
-  for (const cls of mod.classes ?? []) {
-    if (cls.baseValueGlobal === id) return true;
-    for (const field of cls.symbolFields ?? [])
-      if ("globalId" in field && field.globalId === id) return true;
-  }
-  const contracts = mod.contracts;
-  if (contracts?.immortalGlobals?.includes(id)) return true;
-  const needle = `\0${id}`;
-  if (contracts?.int32Locals?.some((entry) => entry.includes(needle))) return true;
-  if (contracts?.int32Elements?.some((entry) => entry.includes(needle))) return true;
-  return false;
 }

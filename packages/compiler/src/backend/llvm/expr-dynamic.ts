@@ -654,6 +654,9 @@ export function emitDynamicExpr(
           );
           const v = B.tmp();
           B.line(`${v} = call ${accTy} @scr_arr_get_${acc}(ptr ${payload}, double ${k.name})`);
+          // The array arm may be shared with a union array view
+          // (arrayRetype): the element is checked before it is the arm's.
+          if (acc === "ref") host.guardRetargetedElem(v, arm.elem);
           if (typeEquals(arm.elem, e.type)) {
             B.line(`store ${ty} ${v}, ptr ${slot}`);
             B.br(join);

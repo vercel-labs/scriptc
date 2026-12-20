@@ -16,6 +16,7 @@
  * A module that left lowering with an island record and no island call
  * loses the record. */
 import { basename, dirname } from "node:path";
+import { NATIVE_TARGETS } from "../backend/targets.js";
 import type { CompileOutputKind } from "../compile-types.js";
 import {
   nodeIslandModuleDiag,
@@ -72,8 +73,29 @@ export function finishNodeIslands(
     delete mod.nodeIsland;
     return { ok: true };
   }
+  const target = request.target();
+  // A target whose pack carries no island runtime cannot load Node at all:
+  // say so at the source surface that reached into @scriptc/node, before any
+  // link could miss the unit, and whatever output kind was asked for (an
+  // object with an island record still cannot link).
+  const spec = NATIVE_TARGETS.find((candidate) => candidate.name === target);
+  if (spec !== undefined && !spec.nodeIslands) {
+    const use = request.nodeIslandUse;
+    const reached =
+      use === undefined
+        ? "this program runs code in Node.js (@scriptc/node)"
+        : `${use.file} uses ${use.api}, which runs in Node.js`;
+    return {
+      ok: false,
+      diagnostic: {
+        code: "SC3002",
+        message: `${target} target does not support Node islands (@scriptc/node): its runtime pack carries no island runtime (the context switch is x64 assembly)`,
+        hint: `${reached}. Build for another target, such as x86_64-windows-gnu, or remove the @scriptc/node use; scriptc coverage lists the imports that reach it.`,
+        loc: { file: entryPath, start: 0, end: 0 },
+      },
+    };
+  }
   if (outputKind === "exe") {
-    const target = request.target();
     const recorded = libnodeRecordFor(target, libnode, outPath, process.env, projectDir);
     if (typeof recorded === "string")
       return {

@@ -26,13 +26,16 @@ import { programMayDefineThenables } from "../thenables.js";
  *   - the classes called without `new` throw Node's TypeError once their
  *     arguments evaluated (a call to wasm.newRefusal's function);
  *   - `v instanceof WebAssembly.<Class>` lowers to wasm.is;
- *   - the error classes construct with or without `new` (wasm.errorNew).
- * Every other reached use of the API value (the classes as values and the
- * streaming functions) still fences at its expression with webAssemblyDiag:
- * a build error in TypeScript sources, a located runtime fence in
- * JavaScript ones. typeof needs no value and folds to Node's answer. A
- * lowering marks the lowerer, so the build translates the modules it
- * discovers (lowerToIr). */
+ *   - the error classes construct with or without `new` (wasm.errorNew);
+ *   - compileStreaming and instantiateStreaming lower to the fetch unit's
+ *     response checks and body read (scr_wasm_streaming.c), over the same
+ *     SHA-256 lookup.
+ * Every other reached use of the API value (the classes as values, the
+ * streaming functions read as values, Tag and Exception) still fences at its
+ * expression with webAssemblyDiag: a build error in TypeScript sources, a
+ * located runtime fence in JavaScript ones. typeof needs no value and folds to
+ * Node's answer. A lowering marks the lowerer, so the build translates the
+ * modules it discovers (lowerToIr). */
 
 /** The classes `wasm.is` answers, by kind. */
 const WASM_CLASSES = [
@@ -307,6 +310,23 @@ export function lowerWebAssemblyCall(lowerer: Lowerer, call: ts.CallExpression):
     if (args === null) return null;
     lowerer.usesWebAssembly = true;
     return { kind: "libCall", fn: "wasm.promising", args: [args[0]!], type: DYN, loc };
+  }
+  if (member === "compileStreaming" || member === "instantiateStreaming") {
+    const args = lowerArgs(
+      lowerer,
+      call.arguments.nodes,
+      member === "compileStreaming" ? 1 : 2,
+      loc,
+    );
+    if (args === null) return null;
+    lowerer.usesWebAssembly = true;
+    return {
+      kind: "libCall",
+      fn: member === "compileStreaming" ? "wasm.compileStreaming" : "wasm.instantiateStreaming",
+      args,
+      type: { kind: "promise", inner: DYN },
+      loc,
+    };
   }
   const isError =
     member === "CompileError" ||

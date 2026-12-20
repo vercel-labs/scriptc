@@ -12,6 +12,11 @@ export const wasmSignatures = defineLibFnSignatures({
    * Suspending (9), and Tag and Exception (10-11); `wasm.errorNew`
    * constructs one of the error classes (kind 5-8, message, options). */
   "wasm.compile": { argTypes: [DYN], result: { kind: "promise", inner: DYN } },
+  /** WebAssembly.compileStreaming(source) and instantiateStreaming(source,
+   * imports) (scr_wasm_streaming.c): the response checks and body read of
+   * Node's wasm_web_api, over the bytes hashed like compile's. */
+  "wasm.compileStreaming": { argTypes: [DYN], result: { kind: "promise", inner: DYN } },
+  "wasm.instantiateStreaming": { argTypes: [DYN, DYN], result: { kind: "promise", inner: DYN } },
   "wasm.validate": { argTypes: [DYN], result: BOOL },
   "wasm.instantiate": { argTypes: [DYN, DYN], result: { kind: "promise", inner: DYN } },
   "wasm.moduleNew": { argTypes: [DYN], result: DYN },

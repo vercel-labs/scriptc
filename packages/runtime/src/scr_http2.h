@@ -80,6 +80,10 @@ void scr_http2_server_on_timeout(ScrNetServer *srv, ScrClosure *cb /*moves*/, Sc
                                  bool once);
 void scr_http2_server_set_timeout_cb(ScrNetServer *srv, double ms, ScrClosure *cb /*moves*/,
                                      ScrH2SessionFn fn);
+/* server.updateSettings([settings]): the merged record each session accepted
+ * after the call sends; may throw. */
+void scr_http2_server_update_settings(ScrNetServer *srv, const struct ScrDyn *record);
+void scr_http2_server_update_settings0(ScrNetServer *srv);
 
 /* http2.performServerHandshake(socket): a server session over an existing
  * connected socket (the peer's prior-knowledge preface is expected), +1. */

@@ -653,7 +653,7 @@ function writeRefusals(snapshot) {
   writeFileSync(publishedRefusalsPath, rendered);
 }
 
-function publicDetail(tier) {
+function publicDetail(tier, signature) {
   const source = tier.evidence ?? "";
   if (source === "derived:descendants") return "Derived from the exact API rows in this chapter.";
   if (tier.status === "island-served")
@@ -987,6 +987,13 @@ function publicDetail(tier) {
     if (source === "compiler-feature:console.Console") {
       return "Instances over process.stdout, process.stderr, or stream writables support log, info, debug, error, and warn with Node's ignoreErrors handling; other options and methods remain refused.";
     }
+    if (source.startsWith("compiler-feature:diagnostics_channel.")) {
+      const member = source.slice("compiler-feature:diagnostics_channel.".length);
+      if (member === "'worker_threads'" || member === "'sqlite.db.query'")
+        return "Published by the runtime's own implementation of the Node unit named by the channel, when the channel has subscribers, with the message fields Node documents.";
+      if (member === "'crypto.fips.indicator'")
+        return "Never publishes: the channel reports an OpenSSL 3.4 FIPS-provider indicator callback, and a compiled binary links no OpenSSL FIPS provider to raise one, so a subscriber sees the silence a stock Node build without that provider reports.";
+    }
     if (/^compiler-feature:process\.process\.(?:exit)$/.test(source))
       return "Ends the program with the exit status setter's conversions: integer strings parse, null and undefined clear the status, and an out-of-range or wrong-typed value throws Node's error catchably while the program keeps running.";
     if (source === "compiler-feature:process.exitCode")
@@ -1055,6 +1062,9 @@ function publicDetail(tier) {
       )
     ) {
       return "Runs the operator over a readable's chunks with Node's concurrency, highWaterMark, signal and AbortSignal options, written inline or passed as a value, settling, rejecting and cleaning up as Node does.";
+    }
+    if (signature === "`readable[Symbol.for('Stream.toAsyncStreamable')]()`") {
+      return "The member exists on every readable and its call throws Node's ERR_STREAM_ITER_MISSING_FLAG, exactly as Node does in a process without --experimental-stream-iter, which a compiled binary cannot pass; the flagged stream/iter async iteration itself remains unsupported.";
     }
     if (
       source.startsWith("compiler-feature:stream.") ||
@@ -1169,6 +1179,12 @@ function publicDetail(tier) {
     ) {
       return "Answers what the compiled binary itself provides: inspector, uv, cached_builtins and tls_ocsp are false because it links no V8 inspector, libuv, builtin code cache or OCSP request, typescript is false because it cannot load TypeScript at run time, and ipv6, tls, tls_alpn, tls_sni, require_module and debug keep their Node values.";
     }
+    if (source === "compiler-feature:cluster.'listening'") {
+      return "Reports each successful TCP, HTTP or UDP bind from a worker to the primary, which emits Worker 'listening' with Node's address, port and addressType before cluster's own; a Unix-socket listen, or one requested with reusePort or exclusive, stays local, and cluster-namespace listeners are not bound to a this value.";
+    }
+    if (source === "compiler-feature:perf_hooks.histogram") {
+      return "The event-loop histogram is disposable: [Symbol.dispose] disables it and answers nothing, so a `using` declaration disables it when the scope ends.";
+    }
     if (source === "compiler-feature:perf_hooks.'resourcetimingbufferfull'")
       return "Fires from the check phase once a resource entry overflows the buffer, to the addEventListener listeners and the onresourcetimingbufferfull attribute, and copies held entries in until the timeline fills; listeners run without `this` or an event target, removeEventListener and dispatchEvent are not lowered, and the drain stops on the first non-growing pass (avoiding Node v24.22.1's infinite spin while also truncating finite mid-drain clears).";
     if (source.startsWith("compiler-feature:http.")) {
@@ -1186,6 +1202,9 @@ function publicDetail(tier) {
       return tier.status === "supported"
         ? "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http2 subset.";
+    }
+    if (source.startsWith("compiler-feature:tty.")) {
+      return "The stdin terminal's mode: setRawMode applies libuv's raw ('raw') and binary-safe I/O ('io') termios states, and rawMode reports the mode the last call left, undefined on a pipe.";
     }
     return "Implemented for the documented scriptc module-loader subset.";
   }
@@ -1470,7 +1489,7 @@ function publicSnapshot(snapshot) {
       nodeStability: row.nodeStability,
       static: {
         status: row.static.status,
-        detail: publicDetail(row.static),
+        detail: publicDetail(row.static, row.signature),
         verification: verificationBasis(row.static),
       },
     })),

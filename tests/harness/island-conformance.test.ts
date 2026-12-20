@@ -7,8 +7,10 @@
  * - as its default build (`default`): what `scriptc build` produces with no
  *   flags, the packages compiled natively unless the automatic policy already
  *   runs one in a Node island;
- * - once per imported package with that package forced into a Node island
- *   (`island:<package>`, the build's `--node-island=<package>`).
+ * - once per imported package the lane can force into a Node island
+ *   (`island:<package>`, the build's `--node-island=<package>`). A package
+ *   scriptc compiles from its own implementation has no island form, so it
+ *   gets no island way and its default build (the native one) is its test.
  *
  * stdout, the exit status and (for a program that compares it) stderr of
  * each way are compared with Node's for every argv list. The lane measures
@@ -357,7 +359,10 @@ function check(program: string, way: string, failure: Failure | null): void {
 
 test("every known failure names a program and a way the lane runs", () => {
   const ways = new Map(
-    allCases.map((c) => [c.name, new Set(["default", ...c.packages.map((p) => `island:${p}`)])]),
+    allCases.map((c) => [
+      c.name,
+      new Set(["default", ...c.islandPackages.map((p) => `island:${p}`)]),
+    ]),
   );
   const stale: string[] = [];
   for (const [program, entries] of Object.entries(known))
@@ -390,7 +395,7 @@ describe.skipIf(!enabled || !pinned || libnodePack() === null)(
           }
           check(c.name, "default", failure);
         }, 900_000);
-        for (const name of c.packages) {
+        for (const name of c.islandPackages) {
           test(`island:${name}`, async (context) => {
             const { failure, skipped } = await islandFailure(c, name);
             // The automatic policy islands it: the default way covers it.

@@ -210,6 +210,7 @@ typedef struct ScrNapiHandleScope {
 typedef struct napi_callback_scope__ {
   struct napi_env__ *env;
   struct napi_callback_scope__ *prev;
+  ScrAlsCtx *prev_als;
 } ScrNapiCallbackScope;
 
 typedef struct ScrNapiCleanupHook {
@@ -2725,6 +2726,7 @@ typedef struct napi_async_context__ {
   napi_env env;
   ScrDyn *resource;
   ScrDyn *resource_name;
+  ScrAlsCtx *als;
 } ScrNapiAsyncContext;
 
 typedef struct ScrNapiTsfnItem {
@@ -3265,6 +3267,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_async_init(napi_env env, napi_va
   ctx->resource =
       async_resource != NULL ? scr_dyn_retain((ScrDyn *)async_resource) : scr_dyn_new_obj();
   ctx->resource_name = scr_dyn_retain((ScrDyn *)async_resource_name);
+  ctx->als = scr_als_capture();
   *result = ctx;
   return scr_napi_clear_last_error(env);
 }
@@ -3274,6 +3277,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_async_destroy(napi_env env,
   if (env == NULL) return napi_invalid_arg;
   if (async_context == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrNapiAsyncContext *ctx = (ScrNapiAsyncContext *)async_context;
+  scr_als_ctx_release(ctx->als);
   scr_dyn_release(ctx->resource);
   scr_dyn_release(ctx->resource_name);
   free(ctx);
@@ -3292,6 +3296,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_open_callback_scope(napi_env env
   if (scope == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
   scope->env = env;
   scope->prev = env->callback_scope_top;
+  scope->prev_als = scr_als_dispatch_enter(((ScrNapiAsyncContext *)context)->als);
   env->callback_scope_top = scope;
   *result = scope;
   return scr_napi_clear_last_error(env);
@@ -3304,20 +3309,25 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_close_callback_scope(napi_env en
   if (env->callback_scope_top != scope)
     return scr_napi_set_last_error(env, napi_callback_scope_mismatch);
   env->callback_scope_top = scope->prev;
+  ScrAlsCtx *prev_als = scope->prev_als;
   free(scope);
   if (env->callback_scope_top == NULL && !scr_exc_pending()) (void)scr_loop_drain_checkpoint();
+  scr_als_dispatch_leave(prev_als);
   return scr_napi_clear_last_error(env);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_make_callback(
     napi_env env, napi_async_context async_context, napi_value recv, napi_value func, size_t argc,
     const napi_value *argv, napi_value *result) {
-  (void)async_context;
   if (env == NULL) return napi_invalid_arg;
+  ScrAlsCtx *prev_als = NULL;
+  bool has_ctx = async_context != NULL;
+  if (has_ctx) prev_als = scr_als_dispatch_enter(((ScrNapiAsyncContext *)async_context)->als);
   napi_status st = napi_call_function(env, recv, func, argc, argv, result);
   if (st == napi_ok && env->callback_scope_top == NULL && !scr_exc_pending()) {
     (void)scr_loop_drain_checkpoint();
   }
+  if (has_ctx) scr_als_dispatch_leave(prev_als);
   return st;
 }
 
@@ -4762,6 +4772,7 @@ static void scr_napi_teardown(void) {
     while (env->callback_scope_top != NULL) {
       ScrNapiCallbackScope *cs = env->callback_scope_top;
       env->callback_scope_top = cs->prev;
+      scr_als_dispatch_leave(cs->prev_als);
       free(cs);
     }
     /* The head is read under the lock: an async cleanup's completion runs on

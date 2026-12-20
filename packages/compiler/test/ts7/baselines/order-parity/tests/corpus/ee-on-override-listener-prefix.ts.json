@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/ee-on-override-listener-prefix.ts"
+ ],
+ "diags": []
+}

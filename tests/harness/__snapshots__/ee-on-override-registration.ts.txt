@@ -1,0 +1,35 @@
+ee-on-override-registration.ts:18:1 - error SC2020: ''once' while 'Forwarder' overrides on' is part of the standard library types but has no scriptc lowering yet
+
+  17 | const f = new Forwarder();
+  18 | f.once("once", () => console.log("once"));
+     | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  19 | f.on.call(new EventEmitter(), "call", () => console.log("call"));
+
+  hint: Node's once registers through this.on, so the override would have to receive the runtime's one-shot wrapper; register with on() in the override or from a class that does not override on
+
+ee-on-override-registration.ts:19:1 - error SC2020: 'an EventEmitter instance's 'on' method value where its class overrides on' is part of the standard library types but has no scriptc lowering yet
+
+  18 | f.once("once", () => console.log("once"));
+  19 | f.on.call(new EventEmitter(), "call", () => console.log("call"));
+     | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  20 | void once(f, "awaited");
+
+  hint: call the method on the instance (recv.on(...)), or read it from a class that does not override on
+
+ee-on-override-registration.ts:20:11 - error SC2020: 'events.once over an emitter whose class overrides on' is part of the standard library types but has no scriptc lowering yet
+
+  19 | f.on.call(new EventEmitter(), "call", () => console.log("call"));
+  20 | void once(f, "awaited");
+     |           ^
+  21 | void on(f, "listened");
+
+  hint: Node's events.once registers through the emitter's on()/once(), which 'Forwarder' overrides; await the event from a class that does not override on
+
+ee-on-override-registration.ts:21:9 - error SC2020: 'events.on over an emitter whose class overrides on' is part of the standard library types but has no scriptc lowering yet
+
+  20 | void once(f, "awaited");
+  21 | void on(f, "listened");
+     |         ^
+  22 | 
+
+  hint: Node's events.on registers through the emitter's on(), which 'Forwarder' overrides; register from a class that does not override on

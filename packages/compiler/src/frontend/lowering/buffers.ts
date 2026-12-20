@@ -127,15 +127,48 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
         return current;
       };
       const target = skip(callee);
+      const sourceOf = (node: ts.Node): ts.SourceFile | undefined => {
+        let current: ts.Node | undefined = node;
+        while (current !== undefined && !ts.isSourceFile(current)) current = current.parent;
+        return current as ts.SourceFile | undefined;
+      };
+      const workerThreadsBinding = (node: ts.Expression): string => {
+        if (!ts.isIdentifier(node)) return "";
+        const file = sourceOf(node);
+        if (file === undefined) return "";
+        for (const statement of file.statements.nodes) {
+          if (!ts.isImportDeclaration(statement)) continue;
+          const specifier = statement.moduleSpecifier;
+          if (specifier === undefined || !ts.isStringLiteral(specifier)) continue;
+          if (specifier.text !== "node:worker_threads" && specifier.text !== "worker_threads") continue;
+          const bindings = statement.importClause?.namedBindings;
+          if (bindings === undefined) continue;
+          if (ts.isNamespaceImport(bindings) && bindings.name.text === node.text) return "*";
+          if (!ts.isNamedImports(bindings)) continue;
+          for (const element of bindings.elements.nodes) {
+            if (element.name.text === node.text) return element.propertyName?.text ?? element.name.text;
+          }
+        }
+        return "";
+      };
+      if (ts.isIdentifier(target)) return workerThreadsBinding(target) === "postMessageToThread" ? 2 : -1;
       const name = ts.isPropertyAccessExpression(target)
         ? target.name.text
         : ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)
           ? target.argumentExpression.text
-          : ts.isIdentifier(target)
-            ? target.text
-            : "";
+          : "";
+      const propertyReceiver = ts.isPropertyAccessExpression(target)
+        ? target.expression
+        : ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)
+          ? target.expression
+          : undefined;
       if (name === "postMessage") return 1;
-      if (name === "postMessageToThread") return 2;
+      if (
+        name === "postMessageToThread" &&
+        propertyReceiver !== undefined &&
+        workerThreadsBinding(propertyReceiver) === "*"
+      )
+        return 2;
       return -1;
     };
     const visit = (node: ts.Node): void => {

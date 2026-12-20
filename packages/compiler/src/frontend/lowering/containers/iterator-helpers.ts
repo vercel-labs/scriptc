@@ -1727,7 +1727,6 @@ function walkCollection(
         : keyRead();
   const vId = frame.local("v", seedT, false);
   const exit = (): IrStmt => ({ kind: "exprStmt", expr: iter("iterExit", [], VOID), loc });
-  const caughtId = frame.local("exc", CAUGHT, false);
   const loop: IrStmt = {
     kind: "for",
     init: { kind: "varDecl", localId: iId, init: iter("iterStart", [], F64), loc },
@@ -1767,12 +1766,11 @@ function walkCollection(
     {
       kind: "tryCatch",
       tryBody: [loop],
-      catchBody: [exit(), { kind: "rethrow", localId: caughtId, loc }],
-      catchLocalId: caughtId,
-      finallyBody: null,
+      catchBody: null,
+      catchLocalId: null,
+      finallyBody: [exit()],
       loc,
     },
-    exit(),
   ];
 }
 

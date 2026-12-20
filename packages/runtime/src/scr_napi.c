@@ -598,10 +598,17 @@ static void scr_napi_throw_dlopen(const char *message, size_t len) {
 }
 
 /** The module's `filename` member as Node's napi_module_register_by_symbol
- * reads it: a file URL when the member is a string. Free with free(). */
-static char *scr_napi_module_filename(ScrDyn *module) {
+ * reads it: a file URL when the member is a string, and NULL when it holds
+ * anything else. Free with free(). `failed_out` tells a read that threw from
+ * a member that carries no path: both answer NULL, but a failed read leaves
+ * the getter's exception pending and stops the load. */
+static char *scr_napi_module_filename(ScrDyn *module, bool *failed_out) {
+  *failed_out = false;
   ScrDyn *filename = scr_dyn_option_read(module, "filename", 8);
-  if (filename == NULL) return NULL; /* a throwing getter: exception pending */
+  if (filename == NULL) {
+    *failed_out = scr_exc_pending(); /* a throwing getter: exception pending */
+    return NULL;
+  }
   char *out = NULL;
   if (filename->kind == SCR_DYN_STR) {
     ScrStr *text = (ScrStr *)filename->v.str;
@@ -848,7 +855,16 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
     return;
   }
 
-  char *module_filename = scr_napi_module_filename(module);
+  bool filename_failed = false;
+  char *module_filename = scr_napi_module_filename(module, &filename_failed);
+  if (filename_failed) {
+    /* Reading module.filename threw: its exception is the answer, so the load
+     * stops before the platform loader and every addon entry point. */
+    free(module_filename); /* the failed read answered NULL */
+    free(path);
+    scr_dyn_release(exports);
+    return;
+  }
   /* Node reads the addon's requested API version before the addon's init
    * runs, and every env starts at least at the default (8). */
   uint32_t module_api_version = SCR_NAPI_DEFAULT_MODULE_API_VERSION;

@@ -23,5 +23,5 @@
     { "chapter": "util", "parent": "Class: `util.MIMEType`", "signatures": ["`type` Type: {string}", "`subtype` Type: {string}", "`essence` Type: {string}", "`params` Type: {MIMEParams}"], "status": "supported", "evidence": ["tests/corpus/compat-core-members.mjs", "tests/corpus/compat-core-members.ts", "tests/corpus/util-mime-object-view.ts"] },
     { "chapter": "util", "parent": "WHATWG supported encodings", "signatures": ["Encodings supported when Node.js is built with the `small-icu` option"], "status": "not-applicable" },
     { "chapter": "util", "symbols": ["util.callbackify"], "status": "supported", "evidence": ["tests/corpus/util-format-equality-promisify.ts", "tests/corpus/5190-util-callbackify.cjs", "tests/corpus/5191-util-callbackify.ts"] },
-    { "chapter": "util", "symbols": ["util.inherits"], "status": "supported", "evidence": ["tests/corpus/5185-util-inherits.cjs", "tests/corpus/5186-util-inherits.ts"] }
+    { "chapter": "util", "symbols": ["util.inherits"], "status": "supported", "evidence": ["tests/corpus/5185-util-inherits.cjs", "tests/corpus/5186-util-inherits.ts", "tests/corpus/util-deprecate-debounce-throttle.ts"] }
 ]

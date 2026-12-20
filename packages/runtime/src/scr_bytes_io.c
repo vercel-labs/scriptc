@@ -114,7 +114,7 @@ ScrStr *scr_fs_read_fd_encoded(double fd, ScrStr *encoding) {
  * read's size check, so a bad name rejects with the encoding's error. */
 ScrStr *scr_fs_read_fd_encoded_checked(double fd, ScrStr *encoding) {
   if (!scr_fs_read_encoding_valid(encoding)) return NULL;
-  if (!scr_fs_read_size_ok((int)fd)) return NULL;
+  if (!scr_fs_read_size_ok((int)fd, false)) return NULL;
   return scr_fs_decode_read(scr_fs_read_fd_bytes_unchecked(fd), encoding);
 }
 
@@ -466,7 +466,7 @@ ScrStr *scr_fs_read_file_str_opts(ScrStr *path, const ScrDyn *options) {
       scr_bytes_release(bytes);
     }
   } else {
-    if (!scr_fs_read_fast_utf8_opt(read.encoding) && !scr_fs_read_size_ok(fd)) {
+    if (!scr_fs_read_fast_utf8_opt(read.encoding) && !scr_fs_read_size_ok(fd, false)) {
       scr_fs_raw_close(fd);
       scr_fs_read_options_release(&read);
       return NULL;
@@ -505,6 +505,11 @@ static ScrDyn *scr_fs_read_fd_answer(int fd, bool close_fd, const ScrFsReadOptio
   if (!read->buffer && read->encoding && scr_bytes_encoding_is_utf8(read->encoding->v.str)) {
     /* Node's utf8 binding reads straight into string storage; a user buffer
      * cannot be in the way here. */
+    if (!scr_fs_str_is(read->encoding->v.str, "utf8") && !scr_fs_str_is(read->encoding->v.str, "utf-8") &&
+        !scr_fs_read_size_ok(fd, false)) {
+      if (close_fd) scr_fs_raw_close(fd);
+      return NULL;
+    }
     ScrStr *text = scr_fs_read_fd((double)fd);
     if (close_fd) scr_fs_raw_close(fd);
     if (text) {
@@ -541,7 +546,7 @@ ScrDyn *scr_fs_read_file_sync_dyn(ScrStr *path, const ScrDyn *options) {
     scr_fs_read_options_release(&read);
     return NULL;
   }
-  if (read.buffer == NULL && !scr_fs_read_size_ok(fd)) {
+  if (read.buffer == NULL && !scr_fs_read_size_ok(fd, false)) {
     scr_fs_raw_close(fd);
     scr_fs_read_options_release(&read);
     return NULL;
@@ -586,7 +591,7 @@ ScrDyn *scr_fs_read_file_async_dyn(ScrStr *path, const ScrDyn *options) {
     scr_fs_read_options_release(&read);
     return NULL;
   }
-  if (!scr_fs_read_size_ok(fd)) {
+  if (!scr_fs_read_size_ok(fd, false)) {
     scr_fs_raw_close(fd);
     scr_fs_read_options_release(&read);
     return NULL;

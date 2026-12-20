@@ -5593,7 +5593,7 @@ static int scr_file_read_all(FILE *stream, int fd, bool text, ScrFileRead *out) 
 /* Node's kIoMaxLength (2 ** 31 - 1): a whole-file read of a larger regular
  * file raises ERR_FS_FILE_TOO_LARGE from the descriptor's fstat before any
  * byte is read, so the file's size is never reserved. */
-bool scr_fs_read_size_ok(int fd) {
+bool scr_fs_read_size_ok(int fd, bool remaining) {
 #ifdef _WIN32
   struct _stat64 st;
   if (_fstat64(fd, &st) != 0 || !S_ISREG(st.st_mode)) return true;
@@ -5602,6 +5602,14 @@ bool scr_fs_read_size_ok(int fd) {
   if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return true;
 #endif
   double size = (double)st.st_size;
+  if (remaining) {
+#ifdef _WIN32
+    __int64 pos = _lseeki64(fd, 0, SEEK_CUR);
+#else
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+#endif
+    if (pos > 0) size -= (double)pos;
+  }
   if (size <= 2147483647.0) return true;
   char message[96];
   int len = snprintf(message, sizeof message, "File size (%.0f) is greater than 2 GiB", size);
@@ -5615,7 +5623,7 @@ static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii,
     scr_fs_throw(errno, "open", path);
     return NULL;
   }
-  if (check_size && !scr_fs_read_size_ok(fileno(f))) {
+  if (check_size && !scr_fs_read_size_ok(fileno(f), false)) {
     fclose(f);
     return NULL;
   }
@@ -5643,7 +5651,7 @@ ScrBytes *scr_fs_read_file_bytes(ScrStr *path) {
   if (!scr_fs_path_ok(path, "path")) return NULL;
   FILE *f = scr_fs_fopen(path, "rb");
   if (!f) { scr_fs_throw(errno, "open", path); return NULL; }
-  if (!scr_fs_read_size_ok(fileno(f))) { fclose(f); return NULL; }
+  if (!scr_fs_read_size_ok(fileno(f), false)) { fclose(f); return NULL; }
   ScrFileRead out;
   int error = scr_file_read_all(f, -1, false, &out);
   fclose(f);
@@ -8011,7 +8019,7 @@ static void scr_fs_throw_nopath(int e, const char *op) {
 }
 
 ScrStr *scr_fs_read_fd(double fd) {
-  if (!scr_fs_read_size_ok((int)fd)) return NULL;
+  if (!scr_fs_read_size_ok((int)fd, true)) return NULL;
   ScrFileRead out;
   int error = scr_file_read_all(NULL, (int)fd, true, &out);
   if (error) { scr_fs_throw_nopath(error, "read"); return NULL; }
@@ -8019,7 +8027,7 @@ ScrStr *scr_fs_read_fd(double fd) {
 }
 
 ScrBytes *scr_fs_read_fd_bytes(double fd) {
-  if (!scr_fs_read_size_ok((int)fd)) return NULL;
+  if (!scr_fs_read_size_ok((int)fd, false)) return NULL;
   return scr_fs_read_fd_bytes_unchecked(fd);
 }
 

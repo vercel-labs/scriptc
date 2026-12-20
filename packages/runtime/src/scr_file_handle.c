@@ -456,7 +456,7 @@ double scr_file_handle_write_str(ScrFileHandle *h, ScrStr *data,
 
 ScrStr *scr_file_handle_read_file(ScrFileHandle *h) {
   if (!scr_file_handle_require_open(h)) return NULL;
-  if (!scr_fs_read_size_ok(h->fd)) return NULL;
+  if (!scr_fs_read_size_ok(h->fd, false)) return NULL;
   return scr_fs_read_fd((double)h->fd);
 }
 

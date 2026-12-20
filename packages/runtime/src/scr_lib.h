@@ -569,7 +569,7 @@ ScrStr *scr_fs_read_file_checked(ScrStr *path);
 /* Node's kIoMaxLength guard for a whole-file read: false with
  * ERR_FS_FILE_TOO_LARGE pending when the descriptor's regular file is
  * larger. */
-bool scr_fs_read_size_ok(int fd);
+bool scr_fs_read_size_ok(int fd, bool remaining);
 /* realpath(3) (+1 fresh); failures throw with Node's realpathSync
  * spelling (syscall "lstat"). */
 ScrStr *scr_fs_realpath(ScrStr *path);

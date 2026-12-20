@@ -39,6 +39,7 @@ import { regexLiteralCaptures } from "./regex-matchers.js";
 import { registerReplay } from "./emit-journal.js";
 import { RECORD_SOURCES_GATE } from "./alloc.js";
 import { emitNativeIntLibCall } from "./native-ints.js";
+import { emitRetargetedTransferCheck } from "./expr-containers.js";
 
 /** ScrDyn.v.typed_ref.type_key_len: the low 27 bits of its bit-field word. */
 const TYPE_KEY_LEN_MASK = (1 << 27) - 1;
@@ -2155,6 +2156,9 @@ function emitPromiseAllTuple(host: LlvmEmitterContext, e: LibCallExpr): LlValue 
   host.declare(`declare double @scr_arr_len(ptr)`);
   if (entriesT.kind !== "array")
     throw new InternalCompilerError("llvm emitter bug: promise.allTuple entries");
+  // The combinator reads every entry as a promise: a shared array
+  // (arrayRetype) may hold another arm of its union view.
+  emitRetargetedTransferCheck(host, entries.name, entriesT, entriesT.elem);
   const len = B.tmp();
   const cap = B.tmp();
   B.line(`${len} = call double @scr_arr_len(ptr ${entries.name})`);

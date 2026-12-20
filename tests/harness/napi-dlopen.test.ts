@@ -14,6 +14,12 @@
  * addon's reported Node version is checked against the driver's own
  * process.version.
  *
+ * A module whose filename getter throws is asserted per side for the same
+ * reason: Node opens the shared object before reading the member, so the
+ * addon's constructor and initializer have already run by the time the getter's
+ * error reaches the caller. The runtime reads the member first, so that error
+ * answers the load and nothing runs.
+ *
  * Windows is skipped: a real Windows .node links against node.lib's import
  * library (or the win_delay_load_hook), which this header-free fixture does
  * not reproduce; the real-addon conformance lane covers that platform. */
@@ -365,6 +371,42 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
     expect(compiled.stdout).toBe(
       "driver error TypeError Cannot convert undefined or null to object\n",
     );
+  });
+
+  test("a throwing filename getter stops the load before any addon entry point", async () => {
+    const addon = buildShared("addon.c", "addon");
+    const { binary } = await compiledDriver();
+    const compiled = run(binary, [], { NAPI_MODE: "filename", NAPI_ADDON: addon });
+    const oracle = nodeRun("filename", addon);
+    expect(compiled.exitCode).toBe(0);
+    // The getter's own error is what the caller catches, and the shared object
+    // was never opened: neither its constructor's marker nor any of its
+    // initializer's output is there.
+    expect(compiled.stdout).toBe("driver error Error filename getter threw\ndriver after\n");
+    expect(compiled.stdout).not.toContain("addon opened");
+    expect(compiled.stdout).not.toContain("versions ");
+    // The oracle opens the object and runs the initializer first, then answers
+    // the same error (see the difference this lane keeps).
+    expect(oracle.stdout).toContain("addon opened");
+    expect(oracle.stdout).toContain("versions ");
+    expect(oracle.stdout.endsWith("driver error Error filename getter threw\ndriver after\n")).toBe(
+      true,
+    );
+  });
+
+  test("a throwing filename getter also keeps a constructor registration from running", async () => {
+    const addon = buildShared("legacy.c", "legacy");
+    const { binary } = await compiledDriver();
+    const compiled = run(binary, [], { NAPI_MODE: "filename", NAPI_ADDON: addon });
+    const oracle = nodeRun("filename", addon);
+    expect(compiled.exitCode).toBe(0);
+    expect(compiled.stdout).toBe("driver error Error filename getter threw\ndriver after\n");
+    // The registration's own constructor never ran, so neither the marker it
+    // prints nor the init it registers can be there.
+    expect(compiled.stdout).not.toContain("legacy constructor");
+    expect(compiled.stdout).not.toContain("legacy init");
+    expect(oracle.stdout).toContain("legacy constructor");
+    expect(oracle.stdout).toContain("legacy init");
   });
 
   test("concurrent first loads from several workers register once", async () => {

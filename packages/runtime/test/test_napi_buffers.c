@@ -220,6 +220,50 @@ static void test_external_shared(void) {
   check(shared_finalized == 1, "the deleter runs when the last store reference is released");
 }
 
+/* ── a handle-scope growth failure ───────────────────────────────────── */
+
+/* Fills the open scope to its capacity, so the next handle a call hands out
+ * needs a growth. */
+static void fill_scope(napi_env e) {
+  ScrNapiHandleScope *scope = ((ScrNapiEnv *)e)->scope_top;
+  /* The inline slots are used without growing, so the capacity is their count
+   * until the scope has grown into a malloc'd table. */
+  while (scope != NULL && scope->count < (scope->slots != NULL ? scope->cap : 8)) {
+    ScrDyn *value = scr_dyn_new_obj();
+    if (value == NULL) return;
+    if (scr_napi_take(e, value) == NULL) return;
+  }
+}
+
+/* A creator that cannot grow the scope reports napi_generic_failure and
+ * leaves the caller's handle NULL, as every other creator does. */
+static void test_scope_growth_failure(void) {
+  ScrNapiEnv *env = test_env();
+  if (env == NULL) return;
+  napi_env e = (napi_env)env;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope(e, &scope) == napi_ok, "open scope for growth");
+  fill_scope(e);
+  napi_value ab = (napi_value)(uintptr_t)1;
+  scr_test_fail_next_napi_scope_grow();
+  check(napi_create_arraybuffer(e, 8, NULL, &ab) == napi_generic_failure && ab == NULL,
+        "an array buffer reports a handle-scope growth failure");
+  napi_value sab = (napi_value)(uintptr_t)1;
+  scr_test_fail_next_napi_scope_grow();
+  check(node_api_create_sharedarraybuffer(e, 8, NULL, &sab) == napi_generic_failure && sab == NULL,
+        "a shared array buffer reports a handle-scope growth failure");
+  napi_value buf = (napi_value)(uintptr_t)1;
+  scr_test_fail_next_napi_scope_grow();
+  check(napi_create_buffer(e, 8, NULL, &buf) == napi_generic_failure && buf == NULL,
+        "a buffer reports a handle-scope growth failure");
+  const unsigned char seed[2] = { 1, 2 };
+  napi_value copy = (napi_value)(uintptr_t)1;
+  scr_test_fail_next_napi_scope_grow();
+  check(napi_create_buffer_copy(e, 2, seed, NULL, &copy) == napi_generic_failure && copy == NULL,
+        "a buffer copy reports a handle-scope growth failure");
+  check(napi_close_handle_scope(e, scope) == napi_ok, "close scope for growth");
+}
+
 int main(int argc, char **argv) {
   /* An argument runs one case, for a before/after check of one fix. */
   const char *only = argc > 1 ? argv[1] : NULL;
@@ -229,6 +273,7 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "external") == 0) test_detach_external();
   if (only == NULL || strcmp(only, "views") == 0) test_detach_views();
   if (only == NULL || strcmp(only, "shared") == 0) test_external_shared();
+  if (only == NULL || strcmp(only, "growth") == 0) test_scope_growth_failure();
   fprintf(stderr, "%ld/%ld cases passed\n", total - failed, total);
   return failed == 0 ? 0 : 1;
 }

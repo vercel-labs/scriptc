@@ -308,6 +308,63 @@ static void check_weak_reference_cleared_before_teardown(void) {
   nested_parent_ref = NULL;
 }
 
+/* Fills the open scope to its capacity, so the next handle a call hands out
+ * needs a growth. */
+static void fill_scope(napi_env e) {
+  ScrNapiHandleScope *scope = ((ScrNapiEnv *)e)->scope_top;
+  /* The inline slots are used without growing, so the capacity is their count
+   * until the scope has grown into a malloc'd table. */
+  while (scope != NULL && scope->count < (scope->slots != NULL ? scope->cap : 8)) {
+    ScrDyn *value = scr_dyn_new_obj();
+    if (value == NULL) return;
+    if (scr_napi_take(e, value) == NULL) return;
+  }
+}
+
+/* A call that cannot grow the scope reports napi_generic_failure and leaves
+ * the caller's handle NULL, as every other host entry point does. */
+static void check_scope_growth_failures(void) {
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the growth failures");
+  if (env == NULL) return;
+  napi_env e = (napi_env)env;
+  fill_scope(e);
+  static int payload;
+  size_t held = ((ScrNapiEnv *)e)->scope_top->count;
+  napi_value ext = (napi_value)(uintptr_t)1;
+  scr_test_fail_next_napi_scope_grow();
+  check(napi_create_external(e, &payload, NULL, NULL, &ext) == napi_generic_failure && ext == NULL,
+        "an external value reports a handle-scope growth failure");
+  check(((ScrNapiEnv *)e)->scope_top->count == held,
+        "a failed growth leaves the scope's count unchanged");
+  close_env(env);
+}
+
+/* At Node-API 10 a reference to a primitive exists, and while its count is
+ * zero it answers nothing: a primitive cannot be weakly held. A counted
+ * reference answers the value again. */
+static void check_weak_primitive_reference(void) {
+  ScrNapiEnv *env = scr_napi_env_new(NULL, 10);
+  check(env != NULL, "a version 10 env opens");
+  if (env == NULL) return;
+  scr_napi_open_outer_scope((napi_env)env);
+  napi_value num = NULL;
+  napi_create_double((napi_env)env, 4, &num);
+  napi_ref ref = NULL;
+  check(napi_create_reference((napi_env)env, num, 0, &ref) == napi_ok,
+        "a weak reference to a number is created at version 10");
+  napi_value got = (napi_value)(uintptr_t)1;
+  check(napi_get_reference_value((napi_env)env, ref, &got) == napi_ok && got == NULL,
+        "a weak reference to a number answers nothing");
+  uint32_t count = 0;
+  napi_reference_ref((napi_env)env, ref, &count);
+  got = NULL;
+  check(count == 1 && napi_get_reference_value((napi_env)env, ref, &got) == napi_ok && got != NULL,
+        "a counted reference to a number answers it");
+  napi_delete_reference((napi_env)env, ref);
+  close_env(env);
+}
+
 /* Every tag entry the thread holds, counted through the identity index and
  * the teardown list: the two must name the same entries. */
 static size_t tagged_entries(size_t *longest_chain) {
@@ -374,6 +431,8 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "tags") == 0) check_type_tag_index();
   if (only == NULL || strcmp(only, "nested") == 0)
     check_weak_reference_cleared_before_teardown();
+  if (only == NULL || strcmp(only, "growth") == 0) check_scope_growth_failures();
+  if (only == NULL || strcmp(only, "weak") == 0) check_weak_primitive_reference();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

@@ -84,3 +84,15 @@ test("a weak reference answers NULL while its object's finalizer runs", async ()
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe("");
 });
+
+test("a call that cannot grow the handle scope reports a failure", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["growth"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});
+
+test("a weak reference to a primitive answers nothing at version 10", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["weak"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});

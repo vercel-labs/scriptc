@@ -3019,8 +3019,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external(napi_env env, vo
   scr_napi_externals = ext;
   ScrDyn *handle = scr_dyn_new_handle(ext, SCR_DYNH_NAPI_EXTERNAL);
   scr_napi_external_release(ext); /* the handle holds its own reference */
-  *result = scr_napi_take(env, handle);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, handle, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_external(napi_env env, napi_value value,
@@ -3034,6 +3033,14 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_external(napi_env env,
   return scr_napi_clear_last_error(env);
 }
 
+/** A value with no identity the collector can watch. Node holds one in a
+ * reference by count alone, and a weak reference to one answers nothing. A
+ * symbol has identity and keeps the weak-collection behavior. */
+static bool scr_napi_ref_primitive(const ScrDyn *v) {
+  return v->kind == SCR_DYN_NUM || v->kind == SCR_DYN_STR || v->kind == SCR_DYN_BOOL ||
+         v->kind == SCR_DYN_UNDEF || v->kind == SCR_DYN_NULL || v->kind == SCR_DYN_BIGINT;
+}
+
 static napi_status scr_napi_ref_create_internal(napi_env env, ScrDyn *value,
                                                 uint32_t initial_refcount, bool owned_by_wrap,
                                                 napi_ref *result) {
@@ -3043,16 +3050,15 @@ static napi_status scr_napi_ref_create_internal(napi_env env, ScrDyn *value,
   r->value = value;
   r->refcount = initial_refcount;
   r->owned_by_wrap = owned_by_wrap;
-  /* A primitive has no identity to observe: Node answers it for the life of
-   * the reference, so the box is held even when the reference is created
-   * weak. Its release fast paths recycle the box without reporting a
-   * disposal, and a weak reference to recycled storage would be a dangling
-   * value. */
-  bool primitive = value->kind == SCR_DYN_NUM || value->kind == SCR_DYN_STR ||
-                   value->kind == SCR_DYN_BOOL || value->kind == SCR_DYN_UNDEF ||
-                   value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_BIGINT ||
-                   value->kind == SCR_DYN_SYMBOL;
-  if (initial_refcount > 0 || primitive) {
+  /* A primitive has no identity the collector can watch, and a release of
+   * one recycles its box without reporting a disposal. Below Node-API 10 a
+   * primitive cannot be referenced at all, so the box is held with the
+   * reference. At version 10 the reference exists and holds the box only
+   * while its count is above zero: a weak reference to a primitive answers
+   * nothing (scr_napi_ref_primitive).
+   */
+  bool primitive = scr_napi_ref_primitive(value);
+  if (initial_refcount > 0 || (primitive && env->module_api_version < 10)) {
     scr_dyn_retain(value);
     r->strong = true;
   }
@@ -3131,12 +3137,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_reference_value(napi_env env
   if (env == NULL) return napi_invalid_arg;
   if (ref == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrNapiRef *r = (ScrNapiRef *)ref;
-  if (r->value == NULL) {
+  if (r->value == NULL || (!r->strong && scr_napi_ref_primitive(r->value))) {
     *result = NULL;
-  } else {
-    *result = scr_napi_take(env, scr_dyn_retain(r->value));
+    return scr_napi_clear_last_error(env);
   }
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, scr_dyn_retain(r->value), result);
 }
 
 static ScrNapiFinalizer *scr_napi_find_wrap(const ScrDyn *obj) {
@@ -3641,8 +3646,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_arraybuffer(napi_env env,
   if (data != NULL) *data = b->data;
   ScrDyn *ab = scr_array_buffer_from_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, ab);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, ab, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_arraybuffer(
@@ -3658,8 +3662,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_arraybuffer(
   }
   ScrDyn *ab = scr_array_buffer_from_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, ab);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, ab, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_arraybuffer_info(napi_env env,
@@ -3752,8 +3755,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_sharedarraybuffer(nap
   if (data != NULL) *data = b->data;
   ScrDyn *sab = scr_array_buffer_from_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, sab);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, sab, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_external_sharedarraybuffer(
@@ -3769,8 +3771,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_external_sharedarrayb
   }
   ScrDyn *sab = scr_array_buffer_from_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, sab);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, sab, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_is_typedarray(napi_env env, napi_value value,
@@ -3809,8 +3810,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_typedarray(napi_env env,
   if (view == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
   ScrDyn *out = scr_dyn_new_bytes(view);
   scr_bytes_release(view);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_typedarray_info(
@@ -3833,7 +3833,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_typedarray_info(
                        : 0;
   if (arraybuffer != NULL) {
     ScrDyn *ab = scr_array_buffer_from_bytes(b);
-    *arraybuffer = scr_napi_take(env, ab);
+    napi_status status = scr_napi_return_value(env, ab, arraybuffer);
+    if (status != napi_ok) return status;
   }
   return scr_napi_clear_last_error(env);
 }
@@ -3868,8 +3869,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_dataview(napi_env env, si
   if (dv == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
   ScrDyn *out = scr_dyn_new_bytes(dv);
   scr_bytes_release(dv);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_dataview_info(
@@ -3891,7 +3891,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_dataview_info(
                        : 0;
   if (arraybuffer != NULL) {
     ScrDyn *ab = scr_array_buffer_from_bytes(b);
-    *arraybuffer = scr_napi_take(env, ab);
+    napi_status status = scr_napi_return_value(env, ab, arraybuffer);
+    if (status != napi_ok) return status;
   }
   return scr_napi_clear_last_error(env);
 }
@@ -3918,8 +3919,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_buffer(napi_env env, size
   if (data != NULL) *data = b->data;
   ScrDyn *out = scr_dyn_new_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_buffer(
@@ -3936,8 +3936,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_buffer(
   }
   ScrDyn *out = scr_dyn_new_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_buffer_copy(napi_env env, size_t length,
@@ -3953,8 +3952,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_buffer_copy(napi_env env,
   if (result_data != NULL) *result_data = b->data;
   ScrDyn *out = scr_dyn_new_bytes(b);
   scr_bytes_release(b);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_buffer_info(napi_env env, napi_value value,
@@ -3992,8 +3990,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_buffer_from_arraybuff
   view->is_buffer = true;
   ScrDyn *out = scr_dyn_new_bytes(view);
   scr_bytes_release(view);
-  *result = scr_napi_take(env, out);
-  return scr_napi_clear_last_error(env);
+  return scr_napi_return_value(env, out, result);
 }
 
 /* ── Async contexts, callback scopes, async work and TSFNs (PR 8) ─────── */

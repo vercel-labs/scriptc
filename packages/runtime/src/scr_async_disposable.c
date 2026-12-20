@@ -42,8 +42,10 @@ static void scr_ads_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
 static void scr_ads_gcfree(void *ptr) {
   ScrAdsStack *s = ptr;
   for (size_t i = 0; i < s->len; i++) {
-    if (!s->items[i].value_traced) scr_dyn_consumer_ops_acquire()->release(s->items[i].value);
-    if (!s->items[i].method_traced) scr_dyn_consumer_ops_acquire()->release(s->items[i].method);
+    if (!s->items[i].value_traced && s->items[i].value)
+      scr_dyn_consumer_ops_acquire()->release(s->items[i].value);
+    if (!s->items[i].method_traced && s->items[i].method)
+      scr_dyn_consumer_ops_acquire()->release(s->items[i].method);
   }
   if (!s->parked_error_traced) scr_caught_release(s->parked_error);
   if (!s->parked_result_traced) scr_promise_release(s->parked_result);
@@ -55,8 +57,8 @@ static void scr_ads_gcfree(void *ptr) {
 static void scr_ads_destroy(void *ptr) {
   ScrAdsStack *s = ptr;
   for (size_t i = 0; i < s->len; i++) {
-    scr_dyn_consumer_ops_acquire()->release(s->items[i].value);
-    scr_dyn_consumer_ops_acquire()->release(s->items[i].method);
+    if (s->items[i].value) scr_dyn_consumer_ops_acquire()->release(s->items[i].value);
+    if (s->items[i].method) scr_dyn_consumer_ops_acquire()->release(s->items[i].method);
   }
   s->len = 0;
   scr_caught_release(s->parked_error);
@@ -172,17 +174,44 @@ typedef struct {
   ScrCaught *error;
   ScrPromise *result;
   ScrAlsCtx *als;
+  bool stack_traced, parked_traced, error_traced, result_traced, als_traced;
 } ScrAdsJob;
+
+static void scr_ads_job_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
+  ScrAdsJob *job = ptr;
+  job->stack_traced = job->stack != NULL;
+  if (job->stack_traced) visit(job->stack, ctx);
+  job->parked_traced = job->parked != NULL;
+  if (job->parked_traced) visit(job->parked, ctx);
+  job->error_traced = job->error != NULL;
+  if (job->error_traced) visit(job->error, ctx);
+  job->result_traced = job->result != NULL;
+  if (job->result_traced) visit(job->result, ctx);
+  job->als_traced = job->als != NULL;
+  if (job->als_traced) visit(job->als, ctx);
+}
+
+static void scr_ads_job_destroy(void *ptr) {
+  ScrAdsJob *job = ptr;
+  if (!job->stack_traced) scr_dyn_release(job->stack);
+  if (!job->parked_traced) scr_dyn_release(job->parked);
+  if (!job->error_traced) scr_caught_release(job->error);
+  if (!job->result_traced) scr_promise_release(job->result);
+  if (!job->als_traced) scr_als_ctx_release(job->als);
+  scr_cyc_free(job);
+}
+
+static ScrCycType scr_ads_job_type = {&scr_ads_job_trace, &scr_ads_job_destroy, SCR_CYC_KIND_NONE};
 
 static ScrDyn *scr_ads_box(ScrAdsStack *s);
 
 static void scr_ads_job_release(ScrAdsJob *job) {
-  if (--job->rc > 0) return;
-  scr_dyn_release(job->stack);
-  scr_caught_release(job->error);
-  scr_promise_release(job->result);
-  scr_als_ctx_release(job->als);
-  free(job);
+  if (--job->rc == 0) {
+    scr_cyc_dead(job);
+    scr_ads_job_destroy(job);
+  } else {
+    scr_cyc_released(job);
+  }
 }
 
 static void scr_ads_record(ScrAdsJob *job, ScrCaught *caught) {
@@ -221,7 +250,7 @@ static void scr_ads_react(void *ctx, ScrPromise *settled) {
 
 static void scr_ads_drop(void *ctx) { scr_ads_job_release(ctx); }
 
-static const ScrPromiseReaction scr_ads_reaction = {&scr_ads_react, &scr_ads_drop};
+static const ScrPromiseReaction scr_ads_reaction = {&scr_ads_react, &scr_ads_drop, true};
 
 static void scr_ads_step(ScrAdsJob *job) {
   ScrAdsStack *s = scr_ads_of(job->stack);
@@ -243,6 +272,8 @@ static void scr_ads_step(ScrAdsJob *job) {
     }
     scr_dyn_consumer_ops_acquire()->release(r.value);
     scr_dyn_consumer_ops_acquire()->release(r.method);
+    slot->value = NULL;
+    slot->method = NULL;
     if (!out) {
       scr_ads_record(job, scr_exc_take());
       if (!fallback) continue;
@@ -292,8 +323,7 @@ static ScrDyn *scr_ads_dispose_async(const ScrDyn *self) {
     return out;
   }
   s->disposed = true;
-  ScrAdsJob *job = malloc(sizeof *job);
-  if (!job) scr_trap("scriptc: out of memory\n");
+  ScrAdsJob *job = scr_cyc_alloc(sizeof *job, &scr_ads_job_type);
   job->rc = 1;
   job->stack = scr_ads_box(s);
   job->index = s->len;

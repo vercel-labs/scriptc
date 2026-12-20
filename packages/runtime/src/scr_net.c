@@ -2837,7 +2837,7 @@ static void scr_net_listen_any_impl(ScrNetServer *s, double port, bool reuse_por
 }
 
 void scr_net_listen(ScrNetServer *s, double port, ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_any(s, port, false, false, 0, cb, true);
+  scr_net_listen_any(s, port, false, false, 511, cb, true);
 }
 
 /* listen({ port, host, ipv6Only, reusePort }) — the explicit-interface bind
@@ -2944,13 +2944,13 @@ static void scr_net_listen_opts_impl(ScrNetServer *s, double port, ScrStr *host 
 
 void scr_net_listen_opts(ScrNetServer *s, double port, ScrStr *host /*borrowed*/,
                           bool ipv6_only, ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_opts_impl(s, port, host, ipv6_only, false, 0, cb, true);
+  scr_net_listen_opts_impl(s, port, host, ipv6_only, false, 511, cb, true);
 }
 
 void scr_net_listen_opts_reuse_port(ScrNetServer *s, double port, ScrStr *host /*borrowed*/,
                                     bool ipv6_only, bool reuse_port,
                                     ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_opts_impl(s, port, host, ipv6_only, reuse_port, 0, cb, true);
+  scr_net_listen_opts_impl(s, port, host, ipv6_only, reuse_port, 511, cb, true);
 }
 
 double scr_net_server_port(ScrNetServer *s) { return (double)s->port; }
@@ -6601,7 +6601,7 @@ static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, 
 void scr_net_listen_path(ScrNetServer *s, ScrStr *path /*borrowed*/,
                          ScrClosure *cb /*moves, nullable*/) {
   /* Neither option is set here, so the chmod cannot fail. */
-  (void)scr_net_listen_path_impl(s, path, 0, cb, false, false, true);
+  (void)scr_net_listen_path_impl(s, path, 511, cb, false, false, true);
 }
 
 /* ── the caller-lookup dial (net.connect with a lookup option) ─────────

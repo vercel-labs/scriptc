@@ -2353,11 +2353,40 @@ void scr_dns_promises_set_servers(const ScrDyn *servers) {
   scr_dnsq_server_list_free(&list);
 }
 
+static bool scr_dnsq_resolver_pending(const ScrDnsResolver *r) {
+  for (ScrDnsqQuery *q = scr_dnsq_live; q != NULL; q = q->next)
+    if (q->r == r) return true;
+  return false;
+}
+
+static void scr_dnsq_set_servers_pending(const ScrDyn *servers) {
+  ScrStr *rendered = scr_insp_dyn_s((ScrDyn *)servers, 0);
+  if (rendered == NULL || scr_exc_pending()) {
+    scr_str_release(rendered);
+    return;
+  }
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "c-ares failed to set servers: \"There are pending queries.\" [");
+  scr_jb_put_str(&b, rendered);
+  scr_str_release(rendered);
+  scr_jb_puts(&b, "]");
+  ScrStr *message = scr_jb_finish(&b);
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message->data, message->len, "ERR_DNS_SET_SERVERS_FAILED");
+  scr_str_release(message);
+}
+
 /* setServers on one resolver: the list parses completely before it
- * replaces anything. */
+ * replaces anything, and the swap itself fails while a query of this
+ * resolver is in flight. */
 static void scr_dnsq_set_servers_on(ScrDnsResolver *r, const ScrDyn *servers) {
   ScrDnsServerList list;
   if (!scr_dnsq_servers_parse(servers, &list)) return;
+  if (scr_dnsq_resolver_pending(r)) {
+    scr_dnsq_server_list_free(&list);
+    scr_dnsq_set_servers_pending(servers);
+    return;
+  }
   scr_dnsq_resolver_servers_set(r, &list);
   scr_dnsq_server_list_free(&list);
 }

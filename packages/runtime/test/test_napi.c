@@ -373,12 +373,12 @@ static void check_queued_value_clears_weak_reference(void) {
     }
   }
   check(built, "every link is wrapped");
-  /* The handles go; the chain's own references keep every value alive. */
+  /* The chain keeps the first value alive across the scope's close, and its
+   * release starts the cascade. */
+  ScrDyn *head = built ? scr_dyn_retain((ScrDyn *)boxes[0]) : NULL;
   check(napi_close_handle_scope((napi_env)env, scope) == napi_ok, "the chain's scope closes");
-  if (built) {
-    ScrDyn *head = scr_dyn_retain((ScrDyn *)boxes[0]);
-    scr_dyn_release(head);
-  }
+  check(chain_ran == 0, "the chain does not unwind while its values are held");
+  if (head != NULL) scr_dyn_release(head);
   check(chain_ran == CHAIN_LINKS, "every link's finalizer runs");
   check(chain_revived == 0, "no finalizer revives a value the queue holds");
   for (int i = 0; i < CHAIN_LINKS; i++)

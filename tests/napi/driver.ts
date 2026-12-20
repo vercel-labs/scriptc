@@ -8,6 +8,8 @@
  *   fail   — the same load, with the thrown error's code and message.
  *   flags  — the RTLD flags given as 0, which the platform loader refuses.
  *   module — a module object with no exports member (Node's TypeError).
+ *   filename: a module whose filename getter throws, so nothing is loaded and
+ *            the getter's error is what propagates.
  */
 const addon = process.env["NAPI_ADDON"]!;
 const mode = process.env["NAPI_MODE"] ?? "load";
@@ -163,6 +165,21 @@ if (mode === "load") {
     const err = error as TypeError;
     console.log("driver error", err.name, err.message);
   }
+} else if (mode === "filename") {
+  const throwing: any = { exports: {} };
+  Object.defineProperty(throwing, "filename", {
+    get(): string {
+      throw new Error("filename getter threw");
+    },
+  });
+  try {
+    process.dlopen(throwing, addon);
+    console.log("driver loaded");
+  } catch (error) {
+    const err = error as Error;
+    console.log("driver error", err.name, err.message);
+  }
+  console.log("driver after");
 } else {
   throw new Error(`unknown NAPI_MODE ${mode}`);
 }

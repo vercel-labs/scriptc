@@ -159,10 +159,20 @@ void scr_assert_record(ScrDyn *actual, ScrDyn *expected, const char *op) {
  * that is about to render therefore takes the record's references for
  * itself: a nested assertion moves its own record in and out without
  * freeing them, and this frame throws with the operands it took. */
+/* The registered message value (see scr_assert_message_value below). */
+static SCR_TL ScrDyn *g_message_value;
+static SCR_TL bool g_message_error;
+
+/* The frame also takes the registered message value: rendering runs
+ * getters, and an assertion one runs with its own registered message would
+ * overwrite and then clear the thread-local slot, so the outer failure
+ * would lose the message its caller passed. */
 typedef struct {
   ScrDyn *actual;   /* +1, NULL when the failure recorded none */
   ScrDyn *expected; /* +1, NULL when the failure recorded none */
   const char *op;   /* static operator text, NULL for undefined */
+  ScrDyn *message;  /* +1, the registered message value, NULL when none */
+  bool message_error;
 } ScrAssertFrame;
 
 static void scr_assert_frame_take(ScrAssertFrame *f) {
@@ -171,12 +181,17 @@ static void scr_assert_frame_take(ScrAssertFrame *f) {
   f->op = g_record_operator;
   g_record_actual = g_record_expected = NULL;
   g_record_operator = NULL;
+  f->message = g_message_value;
+  f->message_error = g_message_error;
+  g_message_value = NULL;
+  g_message_error = false;
 }
 
 static void scr_assert_frame_drop(ScrAssertFrame *f) {
   scr_dyn_release(f->actual);
   scr_dyn_release(f->expected);
-  f->actual = f->expected = NULL;
+  scr_dyn_release(f->message);
+  f->actual = f->expected = f->message = NULL;
   f->op = NULL;
 }
 
@@ -261,8 +276,8 @@ bool scr_assert_skip_prototype(void) {
  * String(value) in its place with generatedMessage `!value`, as Node's
  * AssertionError does. Matching the sentinel keeps a registration that no
  * failure consumed from reaching another assertion. */
-static SCR_TL ScrDyn *g_message_value;
-static SCR_TL bool g_message_error;
+/* g_message_value and g_message_error, the registered message, are
+ * declared above the failure frame, which detaches them. */
 
 void scr_assert_message_value(ScrDyn *value, bool error) {
   if (g_message_value) scr_dyn_release(g_message_value);
@@ -336,6 +351,61 @@ static bool scr_assert_diff_message_operator(const char *op) {
                         strcmp(op, "partialDeepStrictEqual") == 0);
 }
 
+/* Node's innerFail throws an Error message before it builds, or renders,
+ * anything: a failure whose registered message is an Error throws it from
+ * its frame without inspecting the operands, so their getters do not run
+ * again. Returns whether it threw. */
+static bool scr_assert_frame_throw_error_message(ScrAssertFrame *frame, const ScrStr *msg,
+                                                 bool has_msg) {
+  if (frame->message == NULL || !frame->message_error || !has_msg ||
+      !scr_assert_message_sentinel(msg)) {
+    return false;
+  }
+  ScrDyn *value = frame->message;
+  frame->message = NULL;
+  scr_assert_frame_drop(frame);
+  g_instance_options = 0;
+  scr_dyn_throw(value);
+  return true;
+}
+
+/* The registered message, held in a call's own locals while its
+ * comparison runs: the comparison can run getters, and an assertion one runs
+ * with its own registered message would overwrite and then clear the
+ * thread-local slot. */
+typedef struct {
+  ScrDyn *value; /* +1, NULL when none was registered */
+  bool error;
+  bool own; /* the call's message is the registered-value sentinel */
+} ScrAssertHeldMsg;
+
+static ScrAssertHeldMsg scr_assert_message_hold(const ScrStr *msg, bool has_msg) {
+  ScrAssertHeldMsg held = {g_message_value, g_message_error,
+                           has_msg && msg != NULL && scr_assert_message_sentinel(msg)};
+  g_message_value = NULL;
+  g_message_error = false;
+  return held;
+}
+
+/* Puts a held message back once the comparison finished, dropping whatever
+ * a nested assertion left in the slot. When the comparison passed or threw,
+ * the call's own registration is released instead: no failure will consume
+ * it, and an exception skips the compiled code's assert.messageClear. A
+ * registration that belongs to an enclosing assertion goes back for it. */
+static void scr_assert_message_restore(ScrAssertHeldMsg *held, bool failing) {
+  if (g_message_value) scr_dyn_release(g_message_value);
+  g_message_value = NULL;
+  g_message_error = false;
+  if (held->value == NULL) return;
+  if (held->own && !failing) {
+    scr_dyn_release(held->value);
+  } else {
+    g_message_value = held->value;
+    g_message_error = held->error;
+  }
+  held->value = NULL;
+}
+
 /* Throws an AssertionError with `message` (ownership MOVES in) and the
  * frame's actual, expected and operator (which move with it). `generated`
  * says whether the message is Node's generated one. The exception is
@@ -345,10 +415,22 @@ static void scr_assert_fail_frame(ScrStr *message, bool generated, bool generate
                                   ScrAssertFrame *frame) {
   static const char sentinel[] = SCR_ASSERT_VALUE_MESSAGE;
   const size_t n = sizeof sentinel - 1;
-  if (g_message_value && message->len >= n && memcmp(message->data, sentinel, n) == 0) {
-    ScrDyn *value = g_message_value;
-    g_message_value = NULL;
-    if (g_message_error) {
+  ScrDyn *value = frame->message;
+  const bool error = frame->message_error;
+  frame->message = NULL;
+  if (value && !(message->len >= n && memcmp(message->data, sentinel, n) == 0)) {
+    /* Not this failure's message: a registration an enclosing assertion
+     * made stays for it, as it would have without the frame. */
+    if (g_message_value == NULL) {
+      g_message_value = value;
+      g_message_error = error;
+    } else {
+      scr_dyn_release(value);
+    }
+    value = NULL;
+  }
+  if (value) {
+    if (error) {
       scr_str_release(message);
       scr_assert_frame_drop(frame);
       g_instance_options = 0;
@@ -686,6 +768,7 @@ void scr_assert_deep_result(bool equal, bool negated, ScrStr *msg, bool has_msg)
    * another assertion. */
   ScrAssertFrame frame;
   scr_assert_frame_take(&frame);
+  if (scr_assert_frame_throw_error_message(&frame, msg, has_msg)) return;
   ScrDyn *actual = frame.actual, *expected = frame.expected;
   if (actual && expected && actual->kind != SCR_DYN_UNDEF && expected->kind != SCR_DYN_UNDEF) {
     if (!negated) {
@@ -3388,6 +3471,7 @@ void scr_assert_partial_deep_result(bool equal, bool negated, ScrStr *msg, bool 
   if (equal) return;
   ScrAssertFrame frame;
   scr_assert_frame_take(&frame);
+  if (scr_assert_frame_throw_error_message(&frame, msg, has_msg)) return;
   ScrDyn *undef = scr_dyn_undefined();
   scr_assert_fail_frame(scr_assert_dyn_diff_message(frame.actual ? frame.actual : undef,
                                                     frame.expected ? frame.expected : undef, true,
@@ -3399,12 +3483,16 @@ void scr_assert_partial_deep_result(bool equal, bool negated, ScrStr *msg, bool 
  * The message is the strict diff under the partial header. Borrows
  * everything. */
 void scr_assert_partial_deep_dyn(ScrDyn *a, ScrDyn *b, ScrStr *msg, bool has_msg) {
+  ScrAssertHeldMsg held = scr_assert_message_hold(msg, has_msg);
   bool same = scr_assert_partial_eq(a, b);
-  if (scr_exc_pending() || same) return;
+  const bool pending = scr_exc_pending();
+  scr_assert_message_restore(&held, !pending && !same);
+  if (pending || same) return;
   scr_assert_record(scr_dyn_retain(a), scr_dyn_retain(b), "partialDeepStrictEqual");
   /* The frame owns the operands the message renders. */
   ScrAssertFrame frame;
   scr_assert_frame_take(&frame);
+  if (scr_assert_frame_throw_error_message(&frame, msg, has_msg)) return;
   scr_assert_fail_frame(scr_assert_dyn_diff_message(a, b, true, scr_assert_partial_header, msg, has_msg,
                                                     scr_assert_diff_full()),
                         !(has_msg && msg->len > 0), true, &frame);
@@ -3463,15 +3551,18 @@ static void scr_assert_dyn_neq_fail(ScrDyn *a, bool deep, ScrStr *msg, bool has_
  * values — the frontend boxes a static side). Borrows everything. */
 void scr_assert_eq_dyn(ScrDyn *a, ScrDyn *b, bool negated, bool deep,
                        ScrStr *msg, bool has_msg) {
+  ScrAssertHeldMsg held = scr_assert_message_hold(msg, has_msg);
   bool same = deep ? scr_assert_dyn_deep_eq(a, b) : scr_assert_dyn_same_value(a, b);
-
-  if (scr_exc_pending()) return;
-  if ((negated && !same) || (!negated && same)) return;
+  const bool pending = scr_exc_pending();
+  const bool passing = negated ? !same : same;
+  scr_assert_message_restore(&held, !pending && !passing);
+  if (pending || passing) return;
   scr_assert_record(scr_dyn_retain(a), scr_dyn_retain(b), scr_assert_eq_operator(negated, deep));
   /* The message renders the recorded operands, and rendering runs getters:
    * the frame owns those references for the whole render. */
   ScrAssertFrame frame;
   scr_assert_frame_take(&frame);
+  if (scr_assert_frame_throw_error_message(&frame, msg, has_msg)) return;
   if (negated) {
     scr_assert_dyn_neq_fail(a, deep, msg, has_msg, &frame);
   } else {
@@ -3490,6 +3581,7 @@ void scr_assert_ref_result(ScrDyn *a, ScrDyn *b, bool negated, ScrStr *msg, bool
   scr_assert_record(scr_dyn_retain(a), scr_dyn_retain(b), scr_assert_eq_operator(negated, false));
   ScrAssertFrame frame;
   scr_assert_frame_take(&frame);
+  if (scr_assert_frame_throw_error_message(&frame, msg, has_msg)) return;
   if (negated) scr_assert_dyn_neq_fail(a, false, msg, has_msg, &frame);
   else scr_assert_dyn_eq_fail(a, b, false, msg, has_msg, &frame);
 }
@@ -3512,14 +3604,18 @@ static void scr_assert_loose_fail(ScrDyn *a, ScrDyn *b, bool negated, ScrStr *ms
 /* deepEqual / notDeepEqual where an operand is a checked-dynamic value
  * (both arrive as dyn values). Borrows everything. */
 void scr_assert_loose_deep_dyn(ScrDyn *a, ScrDyn *b, bool negated, ScrStr *msg, bool has_msg) {
+  ScrAssertHeldMsg held = scr_assert_message_hold(msg, has_msg);
   bool same = scr_assert_loose_eq(a, b);
-  if (scr_exc_pending()) return;
-  if (negated ? !same : same) return;
+  const bool pending = scr_exc_pending();
+  const bool passing = negated ? !same : same;
+  scr_assert_message_restore(&held, !pending && !passing);
+  if (pending || passing) return;
   scr_assert_record(scr_dyn_retain(a), scr_dyn_retain(b), negated ? "notDeepEqual" : "deepEqual");
   /* The message renders the recorded operands, and rendering runs getters:
    * the frame owns those references for the whole render. */
   ScrAssertFrame frame;
   scr_assert_frame_take(&frame);
+  if (scr_assert_frame_throw_error_message(&frame, msg, has_msg)) return;
   scr_assert_loose_fail(a, b, negated, msg, has_msg, &frame);
 }
 
@@ -3532,6 +3628,7 @@ void scr_assert_loose_deep_result(bool equal, bool negated, ScrStr *msg, bool ha
    * before the message renders them. */
   ScrAssertFrame frame;
   scr_assert_frame_take(&frame);
+  if (scr_assert_frame_throw_error_message(&frame, msg, has_msg)) return;
   ScrDyn *undef = scr_dyn_undefined();
   scr_assert_loose_fail(frame.actual ? frame.actual : undef, frame.expected ? frame.expected : undef,
                         negated, msg, has_msg, &frame);

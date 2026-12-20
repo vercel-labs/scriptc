@@ -127,7 +127,7 @@ test("library flavors keep the primitive wrapper unit", () => {
       const unit = matrix.flavors[`${mode}-${optimization}`].runtime_units.find(
         (entry) => entry.source === "scr_js_wrapper.c",
       );
-      expect(unit?.predicate).toBe("primitiveWrapper");
+      expect(unit?.predicate).toEqual({ any: ["primitiveWrapper", "napi"] });
     }
   }
 });

@@ -815,6 +815,8 @@ void scr_set_timeout(ScrClosure *cb, double ms); /* cb ownership moves in */
  * checkpoint (the fs error-first callbacks). cb moves in and is called as
  * a zero-argument closure. */
 void scr_loop_defer(ScrClosure *cb);
+void scr_loop_set_napi(bool (*pending)(void), bool (*dispatch)(void),
+                       int (*pollfd)(void), void (*stop)(void));
 /* setInterval/clearInterval: the handle is the number the fallback
  * declarations promise (ids start at 1, so `if (handle)` narrows like
  * Node's Timeout truthiness). A live interval keeps the loop alive;

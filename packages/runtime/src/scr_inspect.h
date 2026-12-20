@@ -320,6 +320,8 @@ ScrBytes *scr_fs_read_file_bytes(ScrStr *path); /* +1 */
 ScrStr *scr_fs_read_file_str_opts(ScrStr *path, const ScrDyn *options);   /* +1 string */
 ScrBytes *scr_fs_read_file_bytes_opts(ScrStr *path, const ScrDyn *options); /* +1 Buffer */
 ScrDyn *scr_fs_read_file_sync_dyn(ScrStr *path, const ScrDyn *options);   /* +1 dyn */
+/* fs.readFile's record: the same read with Node's async size check first. */
+ScrDyn *scr_fs_read_file_async_dyn(ScrStr *path, const ScrDyn *options);  /* +1 dyn */
 /* The same answer over a descriptor held at run time, which stays open: Node
  * validates the options, then the descriptor. Borrows all three. */
 ScrDyn *scr_fs_read_fd_dyn(const ScrDyn *value, const ScrDyn *options, const ScrStr *name);
@@ -331,10 +333,14 @@ ScrDyn *scr_fs_stat_sync_dyn(ScrStr *path, const ScrDyn *options);        /* +1 
 ScrDyn *scr_fs_lstat_sync_dyn(ScrStr *path, const ScrDyn *options);       /* +1 dyn */
 ScrDyn *scr_fs_fstat_sync_dyn(const ScrDyn *fd, const ScrDyn *options); /* +1 dyn */
 ScrStr *scr_fs_read_file_encoded(ScrStr *path, ScrStr *encoding);
+/* fs.promises.readFile's path read: the same with Node's async size check. */
+ScrStr *scr_fs_read_file_encoded_checked(ScrStr *path, ScrStr *encoding);
 /* readFileSync's encoding check (ERR_INVALID_ARG_VALUE), on its own: the
  * check Node runs before it converts a URL path. */
 void scr_fs_check_read_encoding(ScrStr *encoding);
 ScrStr *scr_fs_read_fd_encoded(double fd, ScrStr *encoding);
+/* fs.promises.readFile(fd)'s read: the same with Node's async size check. */
+ScrStr *scr_fs_read_fd_encoded_checked(double fd, ScrStr *encoding);
 ScrDyn *scr_fs_callback_value(ScrStr *member, double length);
 ScrDyn *scr_fs_callback_call(ScrStr *member, const ScrDyn *args);
 /* The error-first callback queue (scr_bytes_io.c): a pending exception
@@ -348,6 +354,7 @@ ScrStr *scr_fs_validated_path(const ScrDyn *value, const char *name);
  * nullish), or NULL with an exception pending. */
 ScrDyn *scr_fs_option_get(const ScrDyn *options, const char *name);
 ScrBytes *scr_fs_read_fd_bytes(double fd);      /* +1; the fd form (scr_lib.c) */
+ScrBytes *scr_fs_read_fd_bytes_unchecked(double fd);
 void scr_fs_write_file_bytes(ScrStr *path, const ScrBytes *data);
 void scr_fs_write_file_flags_bytes(ScrStr *path, const ScrBytes *data, double mode,
                                    double exclusive);

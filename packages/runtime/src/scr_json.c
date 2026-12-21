@@ -8341,10 +8341,26 @@ static void scr_typed_ref_view_merge_symbols(ScrDyn *fresh, const ScrDyn *cached
     ScrDyn *key = cached->symbol_keys->v.arr.items[i];
     if (key == NULL) continue;
     ScrDyn *table = scr_dyn_symbol_receiver(fresh);
-    bool exists = table != NULL && scr_dyn_symbol_entry(table, key, true) != NULL;
+    ScrDynEntry *entry = table != NULL ? scr_dyn_symbol_entry(table, key, true) : NULL;
+    /* The record carries the value; the cached property carries the attributes
+     * the field was defined with (`writable: false` for a locked field, a
+     * hidden one for a non-enumerable one). A refresh that kept only the
+     * record's own attributes would hand a locked field back as writable, and
+     * a write Node refuses would land. */
+    if (entry != NULL) {
+      ScrDyn *cached_table = scr_dyn_symbol_receiver((ScrDyn *)cached);
+      ScrDynEntry *before =
+          cached_table != NULL ? scr_dyn_symbol_entry(cached_table, key, true) : NULL;
+      if (before != NULL) {
+        entry->writable = before->writable;
+        entry->enumerable = before->enumerable;
+        entry->configurable = before->configurable;
+      }
+      scr_dyn_release(cached_table);
+    }
     scr_dyn_release(table);
     if (scr_exc_pending()) return;
-    if (exists) continue;
+    if (entry != NULL) continue;
     // Copy the cached property, not just its value: plain assignment would
     // rebuild a locked (non-writable/non-configurable) or hidden symbol as
     // an ordinary writable, enumerable, configurable one, and a later write

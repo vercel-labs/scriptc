@@ -2956,6 +2956,18 @@ static pthread_mutex_t scr_napi_shared_lock = PTHREAD_MUTEX_INITIALIZER;
 static SCR_TL ScrNapiDetachedAb *scr_napi_detached_abs;
 
 static void scr_napi_unlink_bytes_finalizer(ScrNapiBytesFinalizer *f) {
+  /* A shared store's record is filed in the process-wide registry, not the
+   * thread's buffer buckets: unlinking it from the buffer buckets would leave
+   * its head in the shared registry for the next registration to write
+   * through. The caller holds the shared lock for that case. */
+  if (f->shared != NULL) {
+    ScrNapiBytesFinalizer **shared = &scr_napi_shared_buckets[scr_napi_shared_bucket(f->shared)];
+    if (f->prev) f->prev->next = f->next;
+    else if (*shared == f) *shared = f->next;
+    if (f->next) f->next->prev = f->prev;
+    f->prev = f->next = NULL;
+    return;
+  }
   ScrNapiBytesFinalizer **head = &scr_napi_bytes_buckets[scr_napi_bytes_bucket(f->bytes)];
   if (f->prev) f->prev->next = f->next;
   else if (*head == f) *head = f->next;

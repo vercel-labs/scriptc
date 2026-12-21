@@ -208,6 +208,10 @@ static void test_external_shared(void) {
         "create an external SharedArrayBuffer");
   ScrDyn *clone = scr_structured_clone((ScrDyn *)sab, NULL);
   check(clone != NULL, "clone shares the store");
+  ScrSharedBytes *store = ((ScrDyn *)sab)->v.handle.ptr != NULL
+                              ? ((ScrBytes *)((ScrDyn *)sab)->v.handle.ptr)->shared
+                              : NULL;
+  check(store != NULL, "the store the wrapper presents is reachable");
 
   /* Releasing the wrapper that presented the store must not run its
    * deleter while the clone still holds the memory. */
@@ -218,6 +222,11 @@ static void test_external_shared(void) {
 
   scr_dyn_release(clone);
   check(shared_finalized == 1, "the deleter runs when the last store reference is released");
+  /* The record went with the store: its bucket in the process-wide registry
+   * holds nothing, so the next external shared buffer to land there links into
+   * a live head instead of this one. */
+  check(scr_napi_shared_buckets[scr_napi_shared_bucket(store)] == NULL,
+        "the record is unlinked from the shared registry when it runs");
 }
 
 /* ── a handle-scope growth failure ───────────────────────────────────── */

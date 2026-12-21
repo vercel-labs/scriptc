@@ -453,6 +453,7 @@ double scr_ar_execution_trigger(void);
 /* executionAsyncResource(): the AsyncResource whose runInAsyncScope or
  * bound call is executing (+1), and a shared plain object elsewhere (+1). */
 ScrDyn *scr_ar_execution_resource(void);
+ScrDyn *scr_eaer_new(ScrDyn *options, ScrStr *default_name);
 
 /* ── node:async_hooks execution ids and hooks ─────────────────────────
  * The always-linked core keeps one execution-id pair and ONE NULL hook
@@ -945,6 +946,9 @@ void scr_process_write_callback(ScrClosure *cb, ScrFsRenameFn fn);
  * nextTicks run in true FIFO order (in Node they are the same queue).
  * Teardown drops markers without running them. */
 void scr_next_tick_raw(void (*fn)(void));
+
+void scr_set_check_raw(void (*fn)(void));
+
 /* The same marker with an owner: `cancel` releases what the marker holds when
  * teardown drops it before it runs (NULL: nothing). A unit whose marker
  * drains a queue of its own passes the drain as `cancel`, so the queue is

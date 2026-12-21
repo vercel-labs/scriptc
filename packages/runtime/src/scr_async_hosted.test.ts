@@ -68,7 +68,8 @@ function withoutContextWarning(stderr: string): string {
 test("a hosted promise destroy waits for a dispatch and drains without timers", async () => {
   const result = await execFileAsync(bin);
   expect(result.stdout).toBe(
-    "a hosted promise destroy waits for a dispatch\n" +
+    "destroy notifications survive the switch to Node's loop\n" +
+      "a hosted promise destroy waits for a dispatch\n" +
       "hosted promise destroys share one drain\n" +
       "an idle handle's destroy drains without timers\n" +
       "hosted ticks report their hooks and release their ids\n",

@@ -628,6 +628,10 @@ export interface LibArchiveOptions {
   hostLoop?: boolean;
   /** Checked-dynamic promise work (scr_async_dyn.c). */
   dynAsync?: boolean;
+  /** A promise inspection (util.inspect's promise arm): the archive's
+   * scr_inspect.c build reads a rejected promise's reason through
+   * scr_async_dyn.c. */
+  inspPromise?: boolean;
   /** Off-thread fs/promises (scr_fsp_async.c and the SCR_FSP_ASYNC builds). */
   fspAsync?: boolean;
   /** IR-detected link gates (the compileC precedent, refusal-narrowed). */

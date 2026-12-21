@@ -450,6 +450,43 @@ describe("host-loop sanitized archive dependencies", () => {
     expect(run.status).toBe(0);
     expect(run.stdout).toBe("done\n");
   });
+
+  test("a promise inspection links the checked-dynamic promise unit", async () => {
+    const dir = join(fixtureRoot, "host-loop-inspect-promise");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hip-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    // The inspection's scr_inspect.c arm reads a rejected promise's reason
+    // through scr_async_dyn.c, which this archive shape used to omit.
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const members = execFileSync("ar", ["t", result.archivePath], { encoding: "utf8" });
+    expect(members).toMatch(/scr_async_dyn/);
+    expect(members).toMatch(/scr_inspect/);
+    const bin = join(outDir, "probe");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      join(dir, "probe.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(
+      ["Promise { 7 }", "Promise { <rejected> 'boom' }", "done", ""].join("\n"),
+    );
+  });
 });
 
 describe("host-loop triple parity (P1)", () => {

@@ -4368,7 +4368,11 @@ export class Lowerer {
   /** These caches belong to this lowering pass. The program already owns
    * their symbol/node keys; no module-level cache should retain a pass. */
   readonly classSymbolKeys = new Map<ts.Symbol, ClassSymbolKey | null>();
-  readonly registeredClassSymbols = new Map<string, ts.Symbol>();
+  /** Every binding that named a registry entry (`Symbol.for` description),
+   * not one representative: each name's initialization check runs at the
+   * class statement that folded it, and two bindings that name one entry can
+   * differ in when they are initialized. */
+  readonly registeredClassSymbols = new Map<string, Set<ts.Symbol>>();
   /** Symbol-key identities by description, in resolution order (the slot
    * ordinals of key-table keys — symbolKeyOf). */
   readonly symbolFieldIdentities = new Map<string, (ts.Symbol | string)[]>();
@@ -7324,7 +7328,9 @@ export class Lowerer {
       checkedTable("dynParamLambdas", () => this.dynParamLambdas.size),
       checkedTable("aliasNarrowTypes", () => this.aliasNarrowTypes.size),
       checkedTable("classSymbolKeys", () => this.classSymbolKeys.size),
-      checkedTable("registeredClassSymbols", () => this.registeredClassSymbols.size),
+      checkedTable("registeredClassSymbols", () =>
+        [...this.registeredClassSymbols.values()].reduce((n, set) => n + set.size, 0),
+      ),
       checkedTable("symbolFieldIdentities", () => this.symbolFieldIdentities.size),
       checkedTable("httpClientFnBindings", () => this.httpClientFnBindings.size),
       checkedTable("emitterComputedPatterns", () => this.emitterComputedPatterns.length),

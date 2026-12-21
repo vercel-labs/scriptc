@@ -296,10 +296,16 @@ function staticTableSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymb
     const receiverClassExpr = ts.isPropertyAccessExpression(receiverExpr)
       ? receiverExpr.expression
       : receiverExpr;
-    const receiverSym = ts.isIdentifier(receiverExpr)
-      ? lowerer.resolveValueSymbol(receiverExpr)
-      : ts.isPropertyAccessExpression(receiverExpr) && ts.isIdentifier(receiverClassExpr)
-        ? lowerer.resolveValueSymbol(receiverClassExpr)
+    // `Sub` names the class binding directly; a namespace-qualified spelling
+    // (`ns.Sub`, at any depth) reads the same binding through the module
+    // namespace, and its member's symbol is that class's, so both resolve to
+    // the receiver the fold replaces.
+    const receiverSym = ts.isIdentifier(receiverClassExpr)
+      ? lowerer.resolveValueSymbol(receiverClassExpr)
+      : ts.isPropertyAccessExpression(receiverClassExpr) &&
+          !receiverClassExpr.questionDotToken &&
+          ts.isIdentifier(receiverClassExpr.name)
+        ? lowerer.resolveValueSymbol(receiverClassExpr.name)
         : null;
     if (
       receiverSym !== null &&
@@ -307,8 +313,7 @@ function staticTableSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymb
       classBindingReadEarly(lowerer, receiverSym)
     )
       return null;
-    if (!lowerer.registeredClassSymbols.has(call.description))
-      lowerer.registeredClassSymbols.set(call.description, classSym);
+    registerRegisteredSymbol(lowerer, call.description, classSym);
   }
   return {
     identity: `registered:${call.description}`,
@@ -850,6 +855,20 @@ export function classSymbolKeyOfSymbol(lowerer: Lowerer, sym: ts.Symbol): ClassS
   return key;
 }
 
+/** Records one binding that names a registry entry. Every name is kept: the
+ * class statement that folded an entry checks each naming binding's
+ * initialization, and two bindings of one entry can differ there. */
+function registerRegisteredSymbol(
+  lowerer: Lowerer,
+  description: string,
+  sym: ts.Symbol | null,
+): void {
+  if (sym === null) return;
+  let names = lowerer.registeredClassSymbols.get(description);
+  if (names === undefined) lowerer.registeredClassSymbols.set(description, (names = new Set()));
+  names.add(sym);
+}
+
 function symbolKeyOf(
   lowerer: Lowerer,
   sym: ts.Symbol,
@@ -863,8 +882,7 @@ function symbolKeyOf(
   // A registry name denotes one symbol for the whole process, whichever
   // binding (or inline spelling) names it.
   const identity: ClassSymbolIdentity = registered ? `registered:${description}` : sym;
-  if (registered && !lowerer.registeredClassSymbols.has(description))
-    lowerer.registeredClassSymbols.set(description, sym);
+  if (registered) registerRegisteredSymbol(lowerer, description, sym);
   // Distinct identities can share a description (undici's core and mock
   // key tables both hold a `Symbol('close')`, and MockClient inherits one
   // and declares the other). A key-table key whose description an earlier

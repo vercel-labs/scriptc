@@ -235,27 +235,30 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
       // A registry identity is a string, but the field still READ the binding
       // that named the registry entry: an imported `Symbol.for` binding, or a
       // class whose static table holds it. That binding's TDZ check runs at
-      // the class statement, as a symbol identity's does.
-      const declared =
+      // the class statement, as a symbol identity's does. Several bindings
+      // can name one entry, so every one of them is checked: the read this
+      // fold replaces is the one whose binding is uninitialized.
+      const declared: readonly ts.Symbol[] =
         typeof identity === "string"
           ? identity.startsWith("registered:")
-            ? lowerer.registeredClassSymbols.get(identity.slice("registered:".length))
-            : undefined
-          : identity;
-      if (declared === undefined) continue;
-      const global = lowerer.globalsBySymbol.get(declared);
-      if (global === undefined) continue;
-      const flag = lowerer.cycleInitFlags.get(global.id);
-      if (flag === undefined || !flag.cycle) continue;
-      // One check per (class, flag): the string key is the flag's identity
-      // here, so the dedupe is a Set lookup instead of a linear scan of the
-      // class's checks on every computed key it declares.
-      const key = `${info.def.name}\0${global.id}`;
-      if (lowerer.cycleSymbolKeyChecks.has(key)) continue;
-      const checks = lowerer.heritageClassChecks.get(decl) ?? [];
-      checks.push(flag);
-      lowerer.heritageClassChecks.set(decl, checks);
-      lowerer.cycleSymbolKeyChecks.add(key);
+            ? (lowerer.registeredClassSymbols.get(identity.slice("registered:".length)) ?? [])
+            : []
+          : [identity];
+      for (const symbol of declared) {
+        const global = lowerer.globalsBySymbol.get(symbol);
+        if (global === undefined) continue;
+        const flag = lowerer.cycleInitFlags.get(global.id);
+        if (flag === undefined || !flag.cycle) continue;
+        // One check per (class, flag): the string key is the flag's identity
+        // here, so the dedupe is a Set lookup instead of a linear scan of the
+        // class's checks on every computed key it declares.
+        const key = `${info.def.name}\0${global.id}`;
+        if (lowerer.cycleSymbolKeyChecks.has(key)) continue;
+        const checks = lowerer.heritageClassChecks.get(decl) ?? [];
+        checks.push(flag);
+        lowerer.heritageClassChecks.set(decl, checks);
+        lowerer.cycleSymbolKeyChecks.add(key);
+      }
     }
   }
   // A module's own function declarations are callable before its later

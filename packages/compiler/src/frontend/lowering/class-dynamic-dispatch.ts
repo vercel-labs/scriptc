@@ -2274,6 +2274,11 @@ export class ClassDynamicDispatch {
   /** Reverse subclass links for the view-read closure, built once. */
   private viewReadChildren: Map<string, string[]> | null = null;
   private readonly viewReadDescendants = new Map<string, string[]>();
+  /** The class count the demand walks last ran with. Lowering adds classes
+   * between waves (a generic specialization first instantiated in a getter
+   * body it lowered), and a walk that ran before one existed recorded the
+   * base's demand only: the new class would keep no demand its base has. */
+  private demandClasses = -1;
   /** The element types (typeKey) of the arrays the program makes dynamic
    * values. An instance of a class declared `extends Array` is such an
    * array, so the classes over these elements answer dynamic member access
@@ -3520,6 +3525,7 @@ export class ClassDynamicDispatch {
     changed =
       this.generatorDispatch.process(lowerer, functions, this.generated, this.sites) || changed;
     changed = this.constructionDispatch.process(lowerer, functions, this.sites) || changed;
+    this.revalidateDemand(lowerer);
     const seenTypes = new Set<string>();
     const rewrite = new Set<IrFunction>();
     const toPrimitiveSites = new Set<IrFunction>();
@@ -9032,6 +9038,21 @@ export class ClassDynamicDispatch {
 
   /** The classes a no-replacer JSON.stringify can carry, through the same
    * containers as the view-read walk: only `toJSON` is observed. */
+  /** Drops what the demand walks cached once lowering has added a class.
+   * The visited-type sets would skip a base type whose new specialization
+   * exists now, and the reverse subclass links were built from a smaller set:
+   * both are rebuilt so the new class inherits the demand its base has. */
+  private revalidateDemand(lowerer: Lowerer): void {
+    const classes = lowerer.classes.size;
+    if (classes === this.demandClasses) return;
+    this.demandClasses = classes;
+    this.viewReadTypesSeen.clear();
+    this.reflectTypesSeen.clear();
+    this.toJsonTypesSeen.clear();
+    this.viewReadChildren = null;
+    this.viewReadDescendants.clear();
+  }
+
   private noteToJsonDemand(lowerer: Lowerer, type: IrType): void {
     if (this.toJsonAll) return;
     const key = typeKey(type);

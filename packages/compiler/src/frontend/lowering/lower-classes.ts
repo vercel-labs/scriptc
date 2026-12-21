@@ -17180,6 +17180,7 @@ function definedThroughReflection(lowerer: Lowerer, decl: ts.ClassLikeDeclaratio
   const name = decl.name;
   if (name === undefined) return false;
   const targets = reflectedClassTargets(lowerer);
+  if (targets.unjudged) return true;
   if (targets.types.size === 0) return false;
   const symbol = lowerer.checker.getSymbolAtLocation(name);
   if (symbol === undefined) return false;
@@ -17203,11 +17204,15 @@ function definedThroughReflection(lowerer: Lowerer, decl: ts.ClassLikeDeclaratio
 export function reflectedClassTargets(lowerer: Lowerer): {
   types: Set<ts.Type>;
   symbols: Set<ts.Symbol>;
+  /** A target the checker types as `any` or `unknown`: the program reflects
+   * on a value the compiler cannot name, so every class keeps a live table. */
+  unjudged: boolean;
 } {
   const cached = lowerer.reflectedClassTargets;
   if (cached !== null) return cached;
   const types = new Set<ts.Type>();
   const symbols = new Set<ts.Symbol>();
+  let unjudged = false;
   const record = (target: ts.Expression | undefined): void => {
     if (target === undefined) return;
     let t = target;
@@ -17219,6 +17224,26 @@ export function reflectedClassTargets(lowerer: Lowerer): {
       ts.isTypeAssertion(t)
     )
       t = t.expression;
+    /* A call that answers a constructor is the same class value as the class
+     * itself: `Object.assign(makeService(), { check })` wraps the class the
+     * call returns, and an ordinary static call on any expression of that type
+     * has to read the table. The call's type is the constructor it answers. */
+    if (ts.isCallExpression(t)) {
+      const type = lowerer.checker.getTypeAtLocation(t);
+      types.add(type);
+      if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) unjudged = true;
+      // The type a call answers is not always the object a class's own
+      // binding answers, so match by the class symbol too: a constructor type
+      // carries its class's symbol, and the call site is the same class value.
+      if (
+        (type.flags & ts.TypeFlags.Object) !== 0 &&
+        lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Construct).length > 0
+      ) {
+        const symbol = type.getSymbol();
+        if (symbol !== undefined) symbols.add(symbol);
+      }
+      return;
+    }
     /* A class value reached through a namespace or a static chain
      * (`ns.Cls`, `ns.Sub.Cls`) is the same class object: the checker answers
      * the class's own symbol for the property access, so it joins the set the
@@ -17276,7 +17301,7 @@ export function reflectedClassTargets(lowerer: Lowerer): {
       return undefined;
     });
   }
-  const targets = { types, symbols };
+  const targets = { types, symbols, unjudged };
   lowerer.reflectedClassTargets = targets;
   return targets;
 }

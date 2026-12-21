@@ -4358,7 +4358,11 @@ export class Lowerer {
   /** The class values some statement in the program passes to `Object.assign`,
    * `Object.defineProperty(ies)` or `Reflect.deleteProperty`, by resolved type
    * and symbol (lower-classes.ts reflectedClassTargets). */
-  reflectedClassTargets: { types: Set<ts.Type>; symbols: Set<ts.Symbol> } | null = null;
+  reflectedClassTargets: {
+    types: Set<ts.Type>;
+    symbols: Set<ts.Symbol>;
+    unjudged: boolean;
+  } | null = null;
   /** Whether some source reads process.exitCode (processReadsExitCode). */
   readsExitCode: boolean | null = null;
   /** Whether some source replaces a process output stream's write method

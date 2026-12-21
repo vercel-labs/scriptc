@@ -2909,6 +2909,14 @@ static ScrBytes *scr_napi_buffer_owner(const ScrDyn *obj) {
   return (ScrBytes *)obj->v.handle.ptr;
 }
 
+/** Files a record by its object's address, so the object's disposal and its
+ * unwrap reach it without searching the registry. */
+static void scr_napi_link_wrap_bucket(ScrNapiFinalizer *f) {
+  ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(f->obj)];
+  f->wrap_next = *bucket;
+  *bucket = f;
+}
+
 static void scr_napi_unlink_wrap_bucket(ScrNapiFinalizer *f) {
   if (f->wrap_next == NULL && !f->is_wrap) return;
   ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(f->obj)];
@@ -2975,8 +2983,10 @@ static void scr_napi_on_weak_clear(void *obj) {
 static void scr_napi_on_dispose(void *obj) {
   /* The weak references were cleared before the collection's own cleanup ran
    * (scr_napi_on_weak_clear). */
-  /* Remove any type tag on `obj`. */
-  for (ScrNapiTypeTagEntry *t = scr_napi_type_tags; t != NULL;) {
+  /* Remove any type tag on `obj`. Tags are filed by object address, so the
+   * disposal reads that one bucket instead of every tag the thread holds. */
+  ScrNapiTypeTagEntry **tags = &scr_napi_type_tag_buckets[scr_napi_type_tag_bucket(obj)];
+  for (ScrNapiTypeTagEntry *t = *tags; t != NULL;) {
     ScrNapiTypeTagEntry *next = t->next;
     if (t->obj == obj) {
       scr_napi_unlink_type_tag(t);
@@ -2986,8 +2996,9 @@ static void scr_napi_on_dispose(void *obj) {
   }
   /* Detach matching finalizers first so a callback can safely mutate lists. */
   ScrNapiFinalizer *due = NULL;
-  for (ScrNapiFinalizer *f = scr_napi_finalizers; f != NULL;) {
-    ScrNapiFinalizer *next = f->next;
+  for (ScrNapiFinalizer *f = scr_napi_wrap_buckets[scr_napi_wrap_bucket((const ScrDyn *)obj)];
+       f != NULL;) {
+    ScrNapiFinalizer *next = f->wrap_next;
     if (f->obj == obj) {
       scr_napi_unlink_finalizer(f);
       /* The detached batch outlives the live list, so the reference it owns
@@ -3055,14 +3066,24 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external(napi_env env, vo
   ext->rc = 1;
   ext->env = env;
   ext->data = data;
+  /* The callback is installed once the handle exists. Taking the handle can
+   * fail to grow the scope, which releases this record: a creation that
+   * failed runs no finalizer, so the caller still owns `data` and frees it,
+   * as it does in Node. */
+  ScrDyn *handle = scr_dyn_new_handle(ext, SCR_DYNH_NAPI_EXTERNAL);
+  scr_napi_external_release(ext); /* the handle holds its own reference */
+  napi_value taken = scr_napi_take(env, handle);
+  if (taken == NULL) {
+    *result = NULL;
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
   ext->finalize_cb = finalize_cb;
   ext->finalize_hint = finalize_hint;
   ext->next = scr_napi_externals;
   if (scr_napi_externals != NULL) scr_napi_externals->prev = ext;
   scr_napi_externals = ext;
-  ScrDyn *handle = scr_dyn_new_handle(ext, SCR_DYNH_NAPI_EXTERNAL);
-  scr_napi_external_release(ext); /* the handle holds its own reference */
-  return scr_napi_return_value(env, handle, result);
+  *result = taken;
+  return scr_napi_clear_last_error(env);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_external(napi_env env, napi_value value,
@@ -3258,9 +3279,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_wrap(napi_env env, napi_value js
     if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
     scr_napi_finalizers = f;
   }
-  ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(key)];
-  f->wrap_next = *bucket;
-  *bucket = f;
+  scr_napi_link_wrap_bucket(f);
   return scr_napi_clear_last_error(env);
 }
 
@@ -3343,6 +3362,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_add_finalizer(napi_env env, napi
     if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
     scr_napi_finalizers = f;
   }
+  /* The record is filed by its object as well: the object's disposal finds it
+   * there instead of walking every finalizer the thread holds. */
+  scr_napi_link_wrap_bucket(f);
   return scr_napi_clear_last_error(env);
 }
 

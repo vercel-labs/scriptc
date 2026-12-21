@@ -3,6 +3,7 @@
  * classes, and callback info padding. */
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -79,6 +80,9 @@ extern napi_status napi_create_promise(napi_env env, napi_deferred *deferred, na
 extern napi_status napi_resolve_deferred(napi_env env, napi_deferred deferred,
                                          napi_value resolution);
 extern void scr_test_fail_next_napi_scope_grow(void);
+extern napi_status napi_create_external(napi_env env, void *data,
+                                        void (*finalize_cb)(napi_env env, void *data, void *hint),
+                                        void *finalize_hint, napi_value *result);
 
 #define SENTINEL_VAL ((napi_value)(uintptr_t)0x1234)
 #define SENTINEL_DEF ((napi_deferred)(uintptr_t)0x5678)
@@ -104,6 +108,40 @@ static napi_value test_cb(napi_env env, napi_callback_info info) {
   (void)info;
   g_entered++;
   return NULL;
+}
+
+/* ── external values whose handle-scope allocation fails ──────────────── */
+static int g_external_value_frees = 0;
+
+static void external_value_free(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  free(data);
+  g_external_value_frees++;
+}
+
+/* The same shape as the external buffer: the scope is full when the value's
+ * handle is taken, the take fails, and the creation must not run the
+ * finalizer, so the addon frees its own block exactly once. */
+static napi_value external_value_cb(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return NULL;
+  void *data = fill_slots(env, 8) ? malloc(16) : NULL;
+  napi_value out = SENTINEL_VAL;
+  scr_test_fail_next_napi_scope_grow();
+  napi_status status = napi_generic_failure;
+  if (data != NULL) status = napi_create_external(env, data, external_value_free, NULL, &out);
+  if (status != napi_ok && data != NULL) free(data);
+  napi_close_handle_scope(env, scope);
+  return NULL;
+}
+
+static napi_value external_value_frees_cb(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value out = NULL;
+  if (napi_create_double(env, (double)g_external_value_frees, &out) != napi_ok) return NULL;
+  return out;
 }
 
 static napi_value get_entered_cb(napi_env env, napi_callback_info info) {
@@ -285,7 +323,7 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
     return NULL;
   }
 
-  napi_value cb = NULL, pad = NULL, get_entered = NULL;
+  napi_value cb = NULL, pad = NULL, get_entered = NULL, external = NULL, frees = NULL;
   if (napi_create_function(env, "cb", 2, test_cb, NULL, &cb) != napi_ok) return NULL;
   if (napi_create_function(env, "padCb", 5, pad_cb, NULL, &pad) != napi_ok) return NULL;
   if (napi_create_function(env, "getEntered", 10, get_entered_cb, NULL, &get_entered) != napi_ok)
@@ -293,5 +331,12 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   if (napi_set_named_property(env, exports, "cb", cb) != napi_ok) return NULL;
   if (napi_set_named_property(env, exports, "padCb", pad) != napi_ok) return NULL;
   if (napi_set_named_property(env, exports, "getEntered", get_entered) != napi_ok) return NULL;
+  if (napi_create_function(env, "externalValue", 13, external_value_cb, NULL, &external) != napi_ok)
+    return NULL;
+  if (napi_create_function(env, "externalValueFrees", 18, external_value_frees_cb, NULL, &frees) !=
+      napi_ok)
+    return NULL;
+  if (napi_set_named_property(env, exports, "externalValue", external) != napi_ok) return NULL;
+  if (napi_set_named_property(env, exports, "externalValueFrees", frees) != napi_ok) return NULL;
   return exports;
 }

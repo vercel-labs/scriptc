@@ -2348,6 +2348,15 @@ static SCR_CYC_COMPACT size_t scr_cyc_settle(unsigned gen_limit, bool doomed) {
       scr_cyc_freed(obj, scr_cyc_type(scr_cyc_hdr(obj)), gen_limit);
     }
   }
+  /* Every weak reference to every member answers nothing before any member's
+   * teardown runs. A wrap finalizer that runs during the teardown below can
+   * read or strengthen a weak reference to a peer that has not been torn down
+   * yet, and a strengthened one would hold that peer past the set about to
+   * free it. Clearing the whole set first leaves the finalizers nothing to
+   * revive, in this generation and in the ones it holds. */
+  if (scr_napi_weak_clear_hook != NULL) {
+    for (size_t i = 0; i < scr_white.n; i++) scr_napi_weak_clear_hook(scr_white.v[i]);
+  }
   for (size_t i = 0; i < scr_white.n; i++) {
     void *obj = scr_white.v[i];
     ScrCycHdr *h = scr_cyc_hdr(obj);

@@ -316,7 +316,11 @@ import {
 } from "./class-method-values.js";
 import { identifierReadSymbol } from "./surfaces.js";
 import { classStaticsSubtreeReadable } from "./class-static-tables.js";
-import { staticFieldReadValue, staticOwnUpdatesBelow } from "./static-own-properties.js";
+import {
+  staticFieldReadValue,
+  staticOwnOwners,
+  staticOwnUpdatesBelow,
+} from "./static-own-properties.js";
 
 export function returnsOnlyThis(member: ts.MethodDeclaration): boolean {
   const body = member.body;
@@ -10795,11 +10799,14 @@ export function lowerClassValueProperty(
   // a member the table does not hold.
   const anyTyped =
     (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  const staticClassName = ts.isIdentifier(recvNode) || recvNode.kind === ts.SyntaxKind.ThisKeyword;
   if (
     info &&
     anyTyped &&
     storedMember?.field !== undefined &&
-    staticOwnUpdatesBelow(lowerer, info, member)
+    (staticOwnUpdatesBelow(lowerer, info, member) ||
+      (!staticClassName &&
+        staticOwnOwners(lowerer, info, storedMember.declarer, member).length > 0))
   ) {
     lowerer.unsupported(
       "SC1090",
@@ -10813,7 +10820,7 @@ export function lowerClassValueProperty(
     anyTyped &&
     storedMember?.field !== undefined &&
     !staticShadowBelow(info, member) &&
-    (ts.isIdentifier(recvNode) || recvNode.kind === ts.SyntaxKind.ThisKeyword)
+    staticClassName
   )
     return lowerer.coerceToExpected(
       staticFieldReadValue(

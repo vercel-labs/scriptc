@@ -117,6 +117,18 @@ export function staticOwnGlobals(
   return { flag, value };
 }
 
+export function staticOwnOwners(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  declarer: ClassInfo,
+  name: string,
+): ClassInfo[] {
+  const owners: ClassInfo[] = [];
+  for (let c: ClassInfo | null = info; c !== null && c !== declarer; c = c.base)
+    if (staticOwnMayExist(lowerer, c, name)) owners.push(c);
+  return owners;
+}
+
 /** The value a read of the static field `found` through `info` answers: the
  * declaring class's global, or the own property of the nearest class between
  * `info` and the declarer that an update gave one. */
@@ -128,9 +140,7 @@ export function staticFieldReadValue(
   loc: SrcLoc,
 ): IrExpr {
   let value: IrExpr = varRef(found.field.globalId, found.field.type, loc);
-  const owners: ClassInfo[] = [];
-  for (let c: ClassInfo | null = info; c !== null && c !== found.declarer; c = c.base)
-    if (staticOwnMayExist(lowerer, c, name)) owners.push(c);
+  const owners = staticOwnOwners(lowerer, info, found.declarer, name);
   for (let i = owners.length - 1; i >= 0; i--) {
     const own = staticOwnGlobals(lowerer, owners[i]!, name, found.field.type);
     value = {

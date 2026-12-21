@@ -238,12 +238,12 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
       // the class statement, as a symbol identity's does. Several bindings
       // can name one entry, so every one of them is checked: the read this
       // fold replaces is the one whose binding is uninitialized.
+      const registered =
+        typeof identity === "string" && identity.startsWith("registered:")
+          ? lowerer.registeredClassSymbols.get(identity.slice("registered:".length))
+          : undefined;
       const declared: readonly ts.Symbol[] =
-        typeof identity === "string"
-          ? identity.startsWith("registered:")
-            ? (lowerer.registeredClassSymbols.get(identity.slice("registered:".length)) ?? [])
-            : []
-          : [identity];
+        typeof identity === "string" ? (registered === undefined ? [] : [...registered]) : [identity];
       for (const symbol of declared) {
         const global = lowerer.globalsBySymbol.get(symbol);
         if (global === undefined) continue;

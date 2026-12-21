@@ -557,6 +557,9 @@ void scr_process_set_uncaught_capture(ScrDyn *fn);
  * ERR_INVALID_ARG_TYPE for a non-function listener. */
 void scr_process_on_multiple_resolves(ScrDyn *fn, bool once);
 void scr_process_off_multiple_resolves(ScrDyn *fn);
+void scr_process_on_worker_message(ScrDyn *fn, bool once);
+void scr_process_off_worker_message(ScrDyn *fn);
+int scr_process_worker_message_deliver(ScrDyn *value, double source);
 /* The settle-time hook the registration above installs (NULL while no
  * listener is registered): `type` 0 = resolve / 1 = reject names the settle
  * that lost, `value` is what it passed, +1 and owned by the hook.

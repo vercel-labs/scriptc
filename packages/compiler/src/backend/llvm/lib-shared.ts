@@ -1931,6 +1931,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.markUncloneable": "scr_mark_uncloneable",
   "stream.workerStdio": "scr_stream_worker_stdio",
   "worker.broadcastChannel": "scr_worker_broadcast_channel",
+  "worker.postMessageToThread": "scr_worker_post_message_to_thread",
   "event.broadcastInstall": "scr_et_broadcast_install",
   "process.stdinDestroy": "scr_process_stdin_destroy",
   "process.stdinSetRawMode": "scr_process_stdin_set_raw_mode_bool",
@@ -2495,6 +2496,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   // onUnhandledRejection marks the loop live (the checkpoint report
   // dispatches the listeners).
   "process.onWarning": "scr_process_on_warning",
+  "process.onWorkerMessage": "scr_process_on_worker_message",
+  "process.offWorkerMessage": "scr_process_off_worker_message",
   "process.offWarning": "scr_process_off_warning",
   "process.emit": "scr_process_emit_named",
   "process.emitSignal": "scr_process_emit_signal",
@@ -2771,6 +2774,7 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   "worker.channel",
   "worker.receiveMessageOnPort",
   "worker.broadcastChannel",
+  "worker.postMessageToThread",
   "process.stdio",
   // The same stream object for a procStream value.
   "process.stdioOf",

@@ -264,6 +264,87 @@ function mayHoldUndefined(lowerer: Lowerer, node: ts.Expression): boolean {
   return parts.some((part) => (part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0);
 }
 
+type ArrayPatternLike = ts.ArrayLiteralExpression | ts.ArrayBindingPattern;
+
+/** The pattern a literal source's positions are read by: the name of a
+ * declaration's array pattern, or the left side of an array destructuring
+ * assignment. Parentheses and non-null assertions around the source or the
+ * pattern do not change who reads it. */
+function patternSourcePattern(literal: ts.ArrayLiteralExpression): ArrayPatternLike | null {
+  let source: ts.Expression = literal;
+  for (;;) {
+    const parent = source.parent;
+    if (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent)) {
+      source = parent;
+      continue;
+    }
+    if (ts.isVariableDeclaration(parent) && parent.initializer === source)
+      return ts.isArrayBindingPattern(parent.name) ? parent.name : null;
+    if (
+      ts.isBinaryExpression(parent) &&
+      parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      parent.right === source
+    ) {
+      let target: ts.Expression = parent.left;
+      while (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))
+        target = target.expression;
+      return ts.isArrayLiteralExpression(target) ? target : null;
+    }
+    return null;
+  }
+}
+
+/** The nested array pattern at one position of an array pattern, or null
+ * when that position binds a plain name (`[a] = ...`) rather than
+ * destructuring its value further (`[[a]] = ...`). */
+function nestedPatternAt(pattern: ArrayPatternLike, index: number): ArrayPatternLike | null {
+  if (ts.isArrayBindingPattern(pattern)) {
+    const element = pattern.elements.nodes[index];
+    if (element === undefined || ts.isOmittedExpression(element)) return null;
+    return ts.isArrayBindingPattern(element.name) ? element.name : null;
+  }
+  const element = pattern.elements.nodes[index];
+  if (element === undefined) return null;
+  let value: ts.Expression = element;
+  while (ts.isParenthesizedExpression(value) || ts.isNonNullExpression(value))
+    value = value.expression;
+  return ts.isArrayLiteralExpression(value) ? value : null;
+}
+
+/** Whether a destructuring pattern reads this literal's positions: it is
+ * the source of a declaration's array pattern or of an array destructuring
+ * assignment, or it sits at a position that a nested pattern destructures
+ * further (`[a, [b]] = [93, [xs[1]]]`). Such a literal has no name of its
+ * own, so the pattern is the only reader of its positions. */
+function destructuredPatternSource(expr: ts.ArrayLiteralExpression): boolean {
+  // The literal positions between the source and `expr`, outermost first.
+  const indices: number[] = [];
+  let node: ts.Expression = expr;
+  let source = expr;
+  for (;;) {
+    let parent = node.parent;
+    while (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent)) {
+      node = parent;
+      parent = node.parent;
+    }
+    if (!ts.isArrayLiteralExpression(parent)) break;
+    const index = parent.elements.nodes.indexOf(node);
+    if (index < 0) return false;
+    indices.unshift(index);
+    node = parent;
+    source = parent;
+  }
+  const pattern = patternSourcePattern(source);
+  if (pattern === null) return false;
+  let current: ArrayPatternLike = pattern;
+  for (const index of indices) {
+    const nested = nestedPatternAt(current, index);
+    if (nested === null) return false;
+    current = nested;
+  }
+  return true;
+}
+
 /** The contextual type an inferred destructuring pattern supplies to a
  * literal under it: a positional tuple whose positions are `any` (the
  * checker's placeholder for "the pattern binds this position"). */
@@ -692,9 +773,33 @@ export function lowerArrayLiteral(
         lowerer.badType(expr, tsType);
       }
       const byName = new Map(shape.fields.map((f) => [f.name, f.type]));
+      // A destructuring pattern reads these positions, and one that holds an
+      // unchecked read (an element past the array's end) can be undefined
+      // whatever the checker's tuple spells. That position's field keeps the
+      // union, so the pattern binds undefined where Node does instead of
+      // trapping on the element on its way in. Every other literal keeps the
+      // exact tuple the checker gave it.
+      const patternSource = destructuredPatternSource(expr);
+      let tupleType: IrType = mapped;
+      const positionalFieldType = (el: ts.Expression, i: number): IrType => {
+        const declared = byName.get(String(i));
+        if (!declared) lowerer.badType(el, lowerer.typeOf(el));
+        if (!patternSource || ts.isOmittedExpression(el)) return declared;
+        const probe = tryLowerExpression(lowerer, el);
+        if (probe === null) return declared;
+        // A nested pattern position (`[a, [b]] = [93, [xs[1]]]`) holds the
+        // tuple its own literal built, widened the same way.
+        if (lowerer.isRuntimeOptionalRecordVariant(probe.type, declared)) {
+          tupleType = lowerer.runtimeOptionalRecordField(tupleType, String(i), probe.type);
+          return probe.type;
+        }
+        const widened = lowerer.runtimeOptionalWidening(probe.type, declared);
+        if (widened === null || typeEquals(widened, declared)) return declared;
+        tupleType = lowerer.runtimeOptionalRecordField(tupleType, String(i), widened);
+        return widened;
+      };
       const fields = expr.elements.nodes.map((el, i) => {
-        const fieldType = byName.get(String(i));
-        if (!fieldType) lowerer.badType(el, lowerer.typeOf(el));
+        const fieldType = positionalFieldType(el, i);
         // A HOLE (`[x = 23] = [,]`, `f([,])` through a tuple parameter):
         // the positional field reads as the undefined every read of a hole
         // answers, and the property does not exist, so `in`, Object.keys
@@ -715,7 +820,7 @@ export function lowerArrayLiteral(
         }
         return { name: String(i), value: lowerer.lowerExprExpecting(el, fieldType) };
       });
-      return { kind: "recordLit", fields, type: mapped, loc };
+      return { kind: "recordLit", fields, type: tupleType, loc };
     }
   }
   if (!mapped || mapped.kind !== "array") {

@@ -296,6 +296,7 @@ struct ScrPromise {
       void *ctx;
     };
     size_t job_at;
+    ScrDyn *traced;
   } *cbs;
   size_t ncbs, cbs_cap;
 };
@@ -440,8 +441,14 @@ static void scr_promise_add_waiter(ScrPromise *p, ScrFiber *f) {
 
 /* A native reaction's steps (scr_promise_react): the callback waiter
  * without a destination. */
-static void scr_promise_reaction_drop(struct ScrPromiseCbWaiter *cb) {
+static void scr_promise_reaction_free_ctx(struct ScrPromiseCbWaiter *cb) {
   if (cb->reaction->drop) cb->reaction->drop(cb->ctx);
+}
+
+static void scr_promise_reaction_drop(struct ScrPromiseCbWaiter *cb) {
+  scr_promise_reaction_free_ctx(cb);
+  scr_dyn_release(cb->traced);
+  cb->traced = NULL;
 }
 
 static void scr_promise_reaction_run(struct ScrPromiseCbWaiter *cb, ScrPromise *src) {
@@ -473,6 +480,7 @@ static void scr_promise_trace(void *o, ScrTraceVisit visit, void *ctx) {
     } else {
       visit(p->cbs[i].dst, ctx);
     }
+    if (p->cbs[i].traced) visit(p->cbs[i].traced, ctx);
   }
 }
 
@@ -499,7 +507,7 @@ static void scr_promise_gcfree(void *o) {
    * above; the cb destinations stay untouched (trace visits them). */
   for (size_t i = 0; i < p->ncbs; i++) {
     if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
-      if (!p->cbs[i].reaction->traced) scr_promise_reaction_drop(&p->cbs[i]);
+      if (!p->cbs[i].reaction->traced) scr_promise_reaction_free_ctx(&p->cbs[i]);
     } else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
   }
   scr_promise_free_side(p);
@@ -3409,6 +3417,15 @@ void scr_promise_react(ScrPromise *p, const ScrPromiseReaction *reaction, void *
   struct ScrPromiseCbWaiter cb = {0};
   cb.reaction = reaction;
   cb.ctx = ctx;
+  scr_promise_cb_subscribe(p, cb);
+}
+
+void scr_promise_react_dyn(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx,
+                           ScrDyn *traced) {
+  struct ScrPromiseCbWaiter cb = {0};
+  cb.reaction = reaction;
+  cb.ctx = ctx;
+  cb.traced = traced;
   scr_promise_cb_subscribe(p, cb);
 }
 

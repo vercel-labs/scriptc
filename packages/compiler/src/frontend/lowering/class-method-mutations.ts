@@ -247,6 +247,24 @@ export function collectClassMethodMutations(
   const unknownSlotWrites: SlotBinding[][] = [];
   /** A binding a write reads its value from: an alias of that binding. */
   const aliasedBindings = new Set<SlotBinding>();
+  /** Whether the program hands an escape position a value the census cannot
+   * type, which keeps every class a candidate (see the escape walk below). */
+  let escapeUnjudged = false;
+  /** A checker query the escape analysis needs. An upstream checker panic
+   * (the empty-tuple generic call SC0004 names) leaves the site unjudgeable,
+   * and an unjudgeable escape keeps every class a candidate for package
+   * writes — the conservative answer, never a missing mark. It is declared
+   * before its first use (the slot chains read symbols through the checker),
+   * which is what lets the compiler read its generic signature. */
+  const escapeQuery = <T>(query: () => T): T | undefined => {
+    try {
+      return query();
+    } catch (error) {
+      if (!isCheckerPanic(error)) throw error;
+      escapeUnjudged = true;
+      return undefined;
+    }
+  };
   const enclosingClassOfThis = (value: ts.Expression): ts.Node | null => {
     let member: ts.Node = value;
     while (
@@ -395,10 +413,14 @@ export function collectClassMethodMutations(
     // argument. One fresh assignment in the body says nothing about that
     // initial value, so a parameter is never always fresh.
     const isParameter = (binding: SlotBinding): boolean => {
-      const declarations: readonly ts.Node[] =
-        "declarations" in binding && Array.isArray(binding.declarations)
-          ? binding.declarations
-          : [binding as ts.Node];
+      // A symbol answers the declarations that bind it; a class node is the
+      // binding itself. The symbol arm is read through a cast, since only it
+      // declares `declarations` and the compiler does not narrow a union by a
+      // property one arm alone declares (SC1090).
+      const symbol = binding as ts.Symbol;
+      const declarations: readonly ts.Node[] = Array.isArray(symbol.declarations)
+        ? symbol.declarations
+        : [binding as ts.Node];
       return declarations.some(
         (decl: ts.Node) => ts.isParameter(decl) || ts.isBindingElement(decl.parent),
       );
@@ -449,20 +471,6 @@ export function collectClassMethodMutations(
   // census time, which changes a checked JavaScript program's later lowering
   // (a class-value slot stops completing through its base signature).
   const escapeTypes: ts.Type[] = [];
-  let escapeUnjudged = false;
-  /** A checker query the escape analysis needs. An upstream checker panic
-   * (the empty-tuple generic call SC0004 names) leaves the site unjudgeable,
-   * and an unjudgeable escape keeps every class a candidate for package
-   * writes — the conservative answer, never a missing mark. */
-  const escapeQuery = <T>(query: () => T): T | undefined => {
-    try {
-      return query();
-    } catch (error) {
-      if (!isCheckerPanic(error)) throw error;
-      escapeUnjudged = true;
-      return undefined;
-    }
-  };
   const isAnyOrUnknown = (type: ts.Type | undefined): boolean =>
     type !== undefined &&
     (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0;
@@ -493,12 +501,26 @@ export function collectClassMethodMutations(
   /** The candidates already collected, so a type reached from many fields is
    * listed once. */
   const escapeTypeSet = new Set<ts.Type>();
+  /** How many distinct types the escape walk may collect. A type the checker
+   * answers is a live object that keeps the instantiations the query made, so
+   * the walk holds every type it visits and each class tests assignability to
+   * every candidate. A program that hands more distinct types than this to
+   * untyped code keeps every class a candidate, the answer a site the checker
+   * cannot judge already gives, and the walk stops there instead of growing:
+   * the compiler's own source is one such program, and walking it filled 8 GB
+   * of heap and was killed. */
+  const ESCAPE_TYPE_BUDGET = 1024;
   /** `returns`: the value is a spread element handed to untyped code, which
    * can call a function among the elements and keep what it answers, so a
    * callable type's return types escape too. Ordinary escapes leave it off:
    * a callback reached as a direct argument's return is the expression route
    * noteFunctionReturns covers. */
   const noteEscapeType = (type: ts.Type | undefined, depth = 0, returns = false): void => {
+    // One unjudgeable site already decides the census, so the walk stops
+    // there: every class is a candidate whatever the rest of the program hands
+    // to untyped code, and walking on would hold types for a verdict that
+    // cannot change.
+    if (escapeUnjudged) return;
     if (type === undefined || isAnyOrUnknown(type)) {
       escapeUnjudged = true;
       return;
@@ -513,6 +535,10 @@ export function collectClassMethodMutations(
     // shared by N fields is expanded once, not once per field, and a type at
     // the cap is not walked at all.
     if (!escapeTypeSet.has(type)) {
+      if (escapeTypes.length >= ESCAPE_TYPE_BUDGET) {
+        escapeUnjudged = true;
+        return;
+      }
       escapeTypeSet.add(type);
       escapeTypes.push(type);
     }
@@ -1790,6 +1816,34 @@ export function collectClassMethodMutations(
     escapingNodes = nodes;
     return nodes;
   };
+  /** The method names a class declares that a wildcard write can replace,
+   * filtered to the census' names. Each class is asked once: the loop below
+   * runs over every class per receiver type, and asking the checker for the
+   * same class's properties at every one of them was the census' other large
+   * cost on a big program. */
+  const declaredMethodsByClass = new Map<ts.Node, { names: Set<string>; symbols: Set<string> }>();
+  const declaredReplacementMethods = (
+    cls: ts.Node,
+    instance: ts.Type,
+  ): { names: Set<string>; symbols: Set<string> } => {
+    const cached = declaredMethodsByClass.get(cls);
+    if (cached !== undefined) return cached;
+    const declared = { names: new Set<string>(), symbols: new Set<string>() };
+    for (const property of lowerer.checker.getPropertiesOfType(instance)) {
+      if (!property.declarations.some(ts.isMethodDeclaration)) continue;
+      const name = ts.symbolName(property);
+      if (methods.has(name)) {
+        declared.names.add(name);
+      } else if (name.startsWith("__@")) {
+        // A well-known symbol method (its checker name is `__@iterator`):
+        // only the names the class census registered are replacements.
+        const symbolName = `sym:${name.slice(3)}`;
+        if (symbolMethods.has(symbolName)) declared.symbols.add(symbolName);
+      }
+    }
+    declaredMethodsByClass.set(cls, declared);
+    return declared;
+  };
   const unknownKeyTargetsByPackage = new Map<
     string | null,
     Map<ts.Type | null, { names: Set<string>; symbols: Set<string> } | null>
@@ -1859,18 +1913,9 @@ export function collectClassMethodMutations(
       // package's `class u`); its own type is still the instance type.
       const instance = lowerer.checker.getTypeAtLocation(cls);
       if (type !== null && !lowerer.checker.isTypeAssignableTo(instance, type)) continue;
-      for (const property of lowerer.checker.getPropertiesOfType(instance)) {
-        if (!property.declarations.some(ts.isMethodDeclaration)) continue;
-        const name = ts.symbolName(property);
-        if (methods.has(name)) {
-          names.add(name);
-        } else if (name.startsWith("__@")) {
-          // A well-known symbol method (its checker name is `__@iterator`):
-          // only the names the class census registered are replacements.
-          const symbolName = `sym:${name.slice(3)}`;
-          if (symbolMethods.has(symbolName)) symbols.add(symbolName);
-        }
-      }
+      const declared = declaredReplacementMethods(cls, instance);
+      for (const name of declared.names) names.add(name);
+      for (const symbol of declared.symbols) symbols.add(symbol);
     }
     scoped.set(type, targets);
     return targets;

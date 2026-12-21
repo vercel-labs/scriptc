@@ -9574,6 +9574,7 @@ static bool scr_stats_dyn_field(const ScrDyn *object, const char *name, ScrStats
   if (value->kind == SCR_DYN_NUM) {
     s->numbers = true;
     s->nums[index] = value->v.num;
+    if (value->v.num >= 0) s->fields[index] = (uint64_t)value->v.num;
   } else if (value->kind == SCR_DYN_BIGINT) {
     s->fields[index] = (uint64_t)scr_bigint_to_i64(value->v.bigint);
     s->nums[index] = (double)s->fields[index];

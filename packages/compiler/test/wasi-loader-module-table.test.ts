@@ -71,6 +71,26 @@ if (typeof held === "object" && held !== null) console.log(typeof held.cwd);
   ]);
 });
 
+test("an unrelated name does not count as a held object", async () => {
+  // The alias is spelled `process`, so a property of the same spelling and a
+  // shadowing parameter resolve to other symbols: neither holds the object
+  // or samples the loader, and the table stays speculative.
+  const mod = await lowerProgram(
+    `const process = globalThis.process;
+const metadata = { process: "unrelated" };
+function describe(process) {
+  return process;
+}
+if (typeof process === "object" && process !== null)
+  console.log(typeof process.cwd, metadata.process, describe("shadowed"));
+`,
+  );
+  expect(named(mod, "%builtin.process.getBuiltinModule").speculativeDispatch).toBe(true);
+  expect(moduleWasiUnavailableSurface(mod)?.surface).toContain("system memory statistics");
+  fenceSpeculativeWasiFunctions(mod);
+  expect(moduleWasiUnavailableSurface(mod)).toBeNull();
+});
+
 test.each([
   [
     "a module id taken from a stored object",

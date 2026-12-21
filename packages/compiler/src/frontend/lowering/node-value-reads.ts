@@ -50,7 +50,7 @@ import {
   processMemberNeedsIpc,
   type NodeValueKind,
 } from "./node-values.js";
-import { builtinFenceHintOf, stdlibGlobalNameOf } from "./surfaces.js";
+import { builtinFenceHintOf, identifierReadSymbol, stdlibGlobalNameOf } from "./surfaces.js";
 import { isGlobalMember, jsGlobalValueByName, storedAt } from "./global-values.js";
 
 /** A bare read of the global `name`, or `globalThis.name`. `property` is
@@ -252,7 +252,7 @@ function programIndexesNodeObject(lowerer: Lowerer, name: string): boolean {
     const aliases = nodeObjectAliases(lowerer, sf, name);
     if (aliases.size === 0) continue;
     ts.walkPreorder(sf, (node) => {
-      if (!ts.isIdentifier(node) || !aliases.has(node.text)) return undefined;
+      if (!ts.isIdentifier(node) || !readsAlias(lowerer, aliases, node)) return undefined;
       if (isBindingName(node)) return undefined;
       if (!holdsLoaderOrEscapes(node)) return undefined;
       found = true;
@@ -264,30 +264,58 @@ function programIndexesNodeObject(lowerer: Lowerer, name: string): boolean {
 }
 
 /** The bindings of one JavaScript source that hold the Node global object
- * `name`: a `const`, `let` or `var` initialized with the global object or
- * with one of these bindings (`const root = globalThis; const process =
- * root.process` resolves the second step through stdlibGlobalNameOf). The
- * answer grows to a fixpoint, so an alias of an alias counts. */
-function nodeObjectAliases(lowerer: Lowerer, sf: ts.SourceFile, name: string): Set<string> {
-  const aliases = new Set<string>();
+ * `name`, by the name each is spelled with: a `const`, `let` or `var`
+ * initialized with the global object or with one of these bindings (`const
+ * root = globalThis; const process = root.process` resolves the second step
+ * through stdlibGlobalNameOf). The answer grows to a fixpoint, so an alias
+ * of an alias counts.
+ *
+ * Each entry holds the binding's symbol, not just its name: a property name
+ * (`{ process: 1 }`) or a binding that shadows the alias in another scope is
+ * a different symbol, and reading it neither holds the object nor samples
+ * the loader. */
+function nodeObjectAliases(
+  lowerer: Lowerer,
+  sf: ts.SourceFile,
+  name: string,
+): Map<string, ReadonlySet<ts.Symbol>> {
+  const aliases = new Map<string, Set<ts.Symbol>>();
   for (;;) {
     let grew = false;
     ts.walkPreorder(sf, (node) => {
       if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name)) return undefined;
       const initializer = node.initializer;
-      if (initializer === undefined || aliases.has(node.name.text)) return undefined;
+      if (initializer === undefined) return undefined;
+      const symbol = lowerer.checker.getSymbolAtLocation(node.name);
+      if (symbol === undefined || aliases.get(node.name.text)?.has(symbol) === true)
+        return undefined;
       let read: ts.Expression = initializer;
       while (ts.isParenthesizedExpression(read)) read = read.expression;
       const holds =
         stdlibGlobalNameOf(lowerer, read) === name ||
-        (ts.isIdentifier(read) && aliases.has(read.text));
+        (ts.isIdentifier(read) && readsAlias(lowerer, aliases, read));
       if (!holds) return undefined;
-      aliases.add(node.name.text);
+      const bound = aliases.get(node.name.text) ?? new Set<ts.Symbol>();
+      bound.add(symbol);
+      aliases.set(node.name.text, bound);
       grew = true;
       return undefined;
     });
     if (!grew) return aliases;
   }
+}
+
+/** Whether the identifier `read` reads a binding the aliases hold: the
+ * symbol it resolves to is one the same name's declarations bound. */
+function readsAlias(
+  lowerer: Lowerer,
+  aliases: ReadonlyMap<string, ReadonlySet<ts.Symbol>>,
+  read: ts.Identifier,
+): boolean {
+  const bound = aliases.get(read.text);
+  if (bound === undefined) return false;
+  const symbol = identifierReadSymbol(lowerer, read);
+  return symbol !== undefined && bound.has(symbol);
 }
 
 /** Whether the identifier is a name a declaration binds, not a read of it. */

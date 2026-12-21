@@ -794,7 +794,6 @@ export function collectClassMethodMutations(
       const type = escapeQuery(() => lowerer.checker.getTypeAtLocation(arg));
       if (type !== undefined && couldHoldInstance(type)) couldHold = true;
     }
-    if (!couldHold) return;
     const noteAll = (): void => {
       for (const arg of args) {
         if (ts.isSpreadElement(arg)) noteSpread(arg.expression);
@@ -826,19 +825,29 @@ export function collectClassMethodMutations(
     const calleeDeclaration = calleeSymbol?.declarations[0];
     const calleeFile =
       calleeDeclaration === undefined ? undefined : ts.getSourceFileOfNode(calleeDeclaration);
+    // The receiver reaches the callee whether or not an argument carries an
+    // instance: an inherited package method writes through `this` alone, so a
+    // call with no instance-bearing argument still marks the receiver's class.
+    // The argument scan decides only what the arguments themselves hand over.
+    const noteReceiver = (): void => noteImplicitReceiver(call);
     if (calleeFile !== undefined && npmPackageNameOf(calleeFile.fileName) !== null) {
+      noteReceiver();
+      if (!couldHold) return;
       noteAll();
       noteCallbackReturns();
-      noteImplicitReceiver(call);
       return;
     }
     const calleeType = escapeQuery(() => lowerer.checker.getTypeAtLocation(call.expression));
     if (calleeType === undefined || isAnyOrUnknown(calleeType)) {
+      noteReceiver();
+      if (!couldHold) return;
       noteAll();
       noteCallbackReturns();
-      noteImplicitReceiver(call);
       return;
     }
+    // From here the callee is typed and outside a package: only an argument
+    // can carry an instance into untyped code.
+    if (!couldHold) return;
     // A spread makes the argument positions unreliable: any argument can land
     // in any remaining parameter, and the spread's own elements escape.
     if (spread) {

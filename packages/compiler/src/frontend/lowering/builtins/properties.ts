@@ -25,6 +25,7 @@ import {
   VOID,
 } from "../../../ir/ir.js";
 import { storedTextCodecClassOf } from "./text-codecs.js";
+import { isTruthinessOnlyRead } from "./process.js";
 import { DIR_MEMBERS, DIR_METHODS } from "./filesystem.js";
 
 /** The property-read extensions this spoke owns, tried BEFORE the
@@ -127,6 +128,27 @@ export function lowerBuiltinExtraProperty(
         ? { kind: "libCall", fn: "text.decoderName", args: [value], type: STRING, loc }
         : value;
     }
+  }
+  // `i.encodeInto && ...`: a read of a stdlib prototype method that only
+  // feeds a truthiness test answers whether the member exists, and every
+  // TextEncoder has `encodeInto`. The receiver still evaluates for its
+  // effects; a read whose value is used keeps the ordinary chain. (#5705)
+  if (
+    codec === "TextEncoder" &&
+    expr.name.text === "encodeInto" &&
+    !expr.questionDotToken &&
+    lowerer.isStdlibMember(expr) &&
+    isTruthinessOnlyRead(lowerer, expr)
+  ) {
+    const receiver = lowerer.lowerExpr(expr.expression);
+    const loc = locOf(expr);
+    return {
+      kind: "seqExpr",
+      stmts: receiver.kind === "unitLit" ? [] : [{ kind: "exprStmt", expr: receiver, loc }],
+      result: { kind: "boolLit", value: true, type: BOOL, loc },
+      type: BOOL,
+      loc,
+    };
   }
   // decoder.encoding on a StringDecoder-typed receiver: the record's
   // hidden canonical-name field (construction folded the aliases —

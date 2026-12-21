@@ -16558,6 +16558,15 @@ void scr_dyn_obj_delete_symbol_field(ScrDyn *obj, ScrDyn *symbol) {
 }
 
 void scr_dyn_key_delete_computed(ScrDyn *value, const ScrDyn *raw_key, bool strict) {
+  /* [[Delete]] coerces the receiver before it converts the key: `delete
+   * nullish[k]` throws ToObject's TypeError without running the key's
+   * ToPropertyKey (a key object's toString or valueOf never runs). Both
+   * operands are already evaluated here; only the conversion is ordered. */
+  if (value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_UNDEF) {
+    const char *message = "Cannot convert undefined or null to object";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, strlen(message));
+    return;
+  }
   ScrDyn *key = scr_dyn_property_key_value(raw_key);
   if (!key) return;
   if (key->kind != SCR_DYN_SYMBOL) {
@@ -16571,11 +16580,6 @@ void scr_dyn_key_delete_computed(ScrDyn *value, const ScrDyn *raw_key, bool stri
     return;
   }
   ScrDyn *receiver = scr_dyn_symbol_receiver(value);
-  if (!receiver && !scr_exc_pending() && (value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_UNDEF)) {
-    ScrStr *name = key->v.symbol.render(key->v.symbol.value);
-    scr_dyn_key_delete(value, name, strict);
-    scr_str_release(name);
-  }
   if (receiver && receiver->symbol_properties) {
     ScrStr *name = scr_dyn_symbol_storage_key(key);
     scr_dyn_key_delete(receiver->symbol_properties, name, strict);
@@ -23701,6 +23705,17 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
   if (recv->kind == SCR_DYN_ARR && recv->v.arr.properties &&
       scr_dyn_obj_get(recv->v.arr.properties, key->data, key->len)) {
     scr_dyn_key_delete(recv->v.arr.properties, key, strict);
+    return;
+  }
+  if (recv->kind == SCR_DYN_ARR) {
+    /* An array's `length` is non-configurable, so a delete of it answers
+     * false (sloppy code) or throws (strict code). Every other name this arm
+     * reaches is absent from the array's own index range and property table,
+     * and deleting an absent property succeeds. */
+    if (key->len == 6 && memcmp(key->data, "length", 6) == 0) {
+      if (strict) scr_dyn_throw_property(recv, key->data, key->len, true);
+      return;
+    }
     return;
   }
   if (recv->kind == SCR_DYN_BYTES) {

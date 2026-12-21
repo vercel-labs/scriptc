@@ -1,0 +1,13 @@
+delete-optional-chain-tail.ts:7:10 - error SC1090: delete expressions are not supported yet
+
+  6 | function dropTail(recv: any, key: () => string): boolean {
+  7 |   return delete recv?.child[key()];
+    |          ^~~~~~~~~~~~~~~~~~~~~~~~~
+  8 | }
+
+delete-optional-chain-tail.ts:11:10 - error SC1090: delete expressions are not supported yet
+
+  10 | function dropTailDot(recv: any): boolean {
+  11 |   return delete recv?.child;
+     |          ^~~~~~~~~~~~~~~~~~
+  12 | }

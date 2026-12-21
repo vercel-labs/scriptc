@@ -9835,93 +9835,119 @@ interface PreflightGate {
  * or a module-level `const` holding one. TS1166 rejects the form TypeScript
  * requires (`unique symbol`), but Node evaluates the key at class-definition
  * time and the lowering keys the field by the same value. */
-function jsSymbolKeyedClassName(program: ts.Program, d: ts.Diagnostic): boolean {
+export function jsSymbolKeyedClassName(program: ts.Program, d: ts.Diagnostic): boolean {
   if (d.fileName === undefined || d.pos === undefined) return false;
   const sf = program.getSourceFile(d.fileName);
   if (sf === undefined) return false;
   const checker = program.getTypeChecker();
+  /** Answers already worked out, and the expressions being worked out now:
+   * a chain of consts that each repeat the one before resolves in linear
+   * time, and a cycle answers false instead of recursing. */
+  const folded = new Map<ts.Node, boolean>();
+  const folding = new Set<ts.Node>();
+  /** The work one diagnostic may spend: a key that needs more is not the
+   * constant spelling this admits, so tsc keeps its own opinion. */
+  let work = 2048;
+  /** Wraps a fold: memoized by node, false while the node is in progress,
+   * false once the budget is spent. */
+  const fold = (node: ts.Node, answer: () => boolean): boolean => {
+    const memo = folded.get(node);
+    if (memo !== undefined) return memo;
+    if (folding.has(node) || work <= 0) return false;
+    folding.add(node);
+    work--;
+    const result = answer();
+    folding.delete(node);
+    folded.set(node, result);
+    return result;
+  };
   /** A string argument a Symbol() call can fold: a literal, a template of
    * literals, or a `+` of those. */
-  const constantString = (e: ts.Expression, seen: Set<ts.Symbol>): boolean => {
+  const constantString = (e: ts.Expression): boolean => {
     let node = e;
     while (ts.isParenthesizedExpression(node)) node = node.expression;
-    if (ts.isStringLiteralLike(node)) return true;
-    if (ts.isTemplateExpression(node))
-      return node.templateSpans.nodes.every((span) =>
-        constantString(span.expression, new Set(seen)),
-      );
-    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken)
-      return constantString(node.left, new Set(seen)) && constantString(node.right, new Set(seen));
-    if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
-      const name = ts.isPropertyAccessExpression(node) ? node.name : node;
-      if (!ts.isIdentifier(name)) return false;
-      const symbol = checker.getSymbolAtLocation(name);
-      if (symbol === undefined || seen.has(symbol)) return false;
-      seen.add(symbol);
-      const decl = symbol.valueDeclaration;
-      return (
-        decl !== undefined &&
-        ts.isVariableDeclaration(decl) &&
-        decl.initializer !== undefined &&
-        (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) !== 0 &&
-        ts.isVariableStatement(decl.parent?.parent) &&
-        ts.isSourceFile(decl.parent?.parent?.parent) &&
-        constantString(decl.initializer, seen)
-      );
-    }
-    return false;
+    const expression = node;
+    return fold(expression, () => {
+      if (ts.isStringLiteralLike(expression)) return true;
+      if (ts.isTemplateExpression(expression))
+        return expression.templateSpans.nodes.every((span) => constantString(span.expression));
+      if (
+        ts.isBinaryExpression(expression) &&
+        expression.operatorToken.kind === ts.SyntaxKind.PlusToken
+      )
+        return constantString(expression.left) && constantString(expression.right);
+      if (ts.isIdentifier(expression) || ts.isPropertyAccessExpression(expression)) {
+        const name = ts.isPropertyAccessExpression(expression) ? expression.name : expression;
+        if (!ts.isIdentifier(name)) return false;
+        const symbol = checker.getSymbolAtLocation(name);
+        if (symbol === undefined) return false;
+        const decl = symbol.valueDeclaration;
+        return (
+          decl !== undefined &&
+          ts.isVariableDeclaration(decl) &&
+          decl.initializer !== undefined &&
+          (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) !== 0 &&
+          ts.isVariableStatement(decl.parent?.parent) &&
+          ts.isSourceFile(decl.parent?.parent?.parent) &&
+          constantString(decl.initializer)
+        );
+      }
+      return false;
+    });
   };
   /** An expression whose value is a symbol: a literal Symbol() call, or a
    * module-level const holding one. A string key is NOT a symbol key and
    * keeps tsc's TS1166. */
-  const symbolKey = (e: ts.Expression, seen: Set<ts.Symbol>): boolean => {
+  const symbolKey = (e: ts.Expression): boolean => {
     let node = e;
     while (ts.isParenthesizedExpression(node)) node = node.expression;
-    if (ts.isCallExpression(node)) {
-      const callee = node.expression;
+    const expression = node;
+    return fold(expression, () => {
+      if (ts.isCallExpression(expression)) {
+        const callee = expression.expression;
+        if (
+          ts.isPropertyAccessExpression(callee) &&
+          !callee.questionDotToken &&
+          ts.isIdentifier(callee.expression) &&
+          callee.expression.text === "Symbol" &&
+          callee.name.text === "for"
+        )
+          return (
+            expression.arguments.nodes.length === 1 &&
+            constantString(expression.arguments.nodes[0]!)
+          );
+        if (ts.isIdentifier(callee) && callee.text === "Symbol")
+          return (
+            expression.arguments.nodes.length === 0 ||
+            (expression.arguments.nodes.length === 1 &&
+              constantString(expression.arguments.nodes[0]!))
+          );
+        return false;
+      }
+      const name = ts.isPropertyAccessExpression(expression)
+        ? expression.name
+        : ts.isIdentifier(expression)
+          ? expression
+          : undefined;
+      if (name === undefined || !ts.isIdentifier(name)) return false;
+      const symbol = checker.getSymbolAtLocation(name);
+      if (symbol === undefined) return false;
+      const decl = symbol.valueDeclaration;
       if (
-        ts.isPropertyAccessExpression(callee) &&
-        !callee.questionDotToken &&
-        ts.isIdentifier(callee.expression) &&
-        callee.expression.text === "Symbol" &&
-        callee.name.text === "for"
+        decl === undefined ||
+        !ts.isVariableDeclaration(decl) ||
+        decl.initializer === undefined ||
+        !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const)
       )
-        return (
-          node.arguments.nodes.length === 1 &&
-          constantString(node.arguments.nodes[0]!, new Set(seen))
-        );
-      if (ts.isIdentifier(callee) && callee.text === "Symbol")
-        return (
-          node.arguments.nodes.length === 0 ||
-          (node.arguments.nodes.length === 1 &&
-            constantString(node.arguments.nodes[0]!, new Set(seen)))
-        );
-      return false;
-    }
-    const name = ts.isPropertyAccessExpression(node)
-      ? node.name
-      : ts.isIdentifier(node)
-        ? node
-        : undefined;
-    if (name === undefined || !ts.isIdentifier(name)) return false;
-    const symbol = checker.getSymbolAtLocation(name);
-    if (symbol === undefined || seen.has(symbol)) return false;
-    seen.add(symbol);
-    const decl = symbol.valueDeclaration;
-    if (
-      decl === undefined ||
-      !ts.isVariableDeclaration(decl) ||
-      decl.initializer === undefined ||
-      !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const)
-    )
-      return false;
-    // Module level only: a fresh symbol per call would give the field a
-    // different key each evaluation, which the class layout cannot carry.
-    return (
-      ts.isVariableStatement(decl.parent?.parent) &&
-      ts.isSourceFile(decl.parent?.parent?.parent) &&
-      symbolKey(decl.initializer, seen)
-    );
+        return false;
+      // Module level only: a fresh symbol per call would give the field a
+      // different key each evaluation, which the class layout cannot carry.
+      return (
+        ts.isVariableStatement(decl.parent?.parent) &&
+        ts.isSourceFile(decl.parent?.parent?.parent) &&
+        symbolKey(decl.initializer)
+      );
+    });
   };
   let folds = false;
   ts.walkPreorder(sf, (node) => {
@@ -9929,7 +9955,7 @@ function jsSymbolKeyedClassName(program: ts.Program, d: ts.Diagnostic): boolean 
     if (!ts.isComputedPropertyName(node) || !ts.isPropertyDeclaration(node.parent))
       return undefined;
     if (!(node.pos <= d.pos! && d.pos! <= node.end)) return undefined;
-    folds = symbolKey(node.expression, new Set());
+    folds = symbolKey(node.expression);
     return "stop";
   });
   return folds;

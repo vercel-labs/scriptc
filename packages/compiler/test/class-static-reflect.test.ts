@@ -6,8 +6,9 @@
 
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import * as ad from "../src/frontend/ts7/adapter.js";
+import { jsSymbolKeyedClassName } from "../src/frontend/program.js";
 import { reflectedClassTargets } from "../src/frontend/lowering/lower-classes.js";
+import * as ad from "../src/frontend/ts7/adapter.js";
 import { buildTwoWorlds, type TwoWorlds } from "./ts7/harness.js";
 
 /** A lowerer-shaped reader over a built program: the census reads the checker, the program's
@@ -38,6 +39,17 @@ function classNode(world: TwoWorlds, file: string, name: string): any {
   return found;
 }
 
+/** Every computed property name in a file of the built program. */
+function computedNames(world: TwoWorlds, file: string): any[] {
+  const source = world.p7.getSourceFile(join(world.dir, file))!;
+  const names: any[] = [];
+  ad.walkPreorder(source, (node: any) => {
+    if (ad.isComputedPropertyName(node)) names.push(node);
+    return undefined;
+  });
+  return names;
+}
+
 test("a wrapper installed in another module marks the class it wraps", () => {
   const world = buildTwoWorlds({
     "a.ts": "export class A { static m(): number { return 1; } }\n",
@@ -65,6 +77,58 @@ test("a program that reflects on nothing has an empty census", () => {
     const targets = reflectedClassTargets(readerOver(world));
     expect(targets.types.size).toBe(0);
     expect(targets.symbols.size).toBe(0);
+  } finally {
+    world.dispose();
+  }
+});
+
+test("a symbol key built from a long chain of consts folds once per declaration", () => {
+  // Each const repeats the one before: 24 levels is 2^24 references for a fold that walks every
+  // path, and 24 for one that remembers its answers.
+  const lines: string[] = ['const k0 = "a";'];
+  for (let i = 1; i <= 24; i++) lines.push(`const k${i} = k${i - 1} + k${i - 1};`);
+  lines.push("class K { [Symbol.for(k24)] = 1; }");
+  lines.push("const k = new K();");
+  const world = buildTwoWorlds({ "chain.js": lines.join("\n") + "\n" });
+  try {
+    // The computed property name the diagnostic sits on.
+    const names = computedNames(world, "chain.js");
+    expect(names.length).toBe(1);
+    const name = names[0];
+    const started = Date.now();
+    const folds = jsSymbolKeyedClassName(world.p7 as any, {
+      code: 1166,
+      fileName: join(world.dir, "chain.js"),
+      pos: name!.pos,
+      end: name!.end,
+    } as any);
+    expect(folds).toBe(true);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  } finally {
+    world.dispose();
+  }
+});
+
+test("a string key and a non-constant symbol stay with tsc", () => {
+  const world = buildTwoWorlds({
+    "keys.js": [
+      'const lit = "x";',
+      "class S { [lit] = 1; }",
+      "class N { [Symbol(Math.random())] = 1; }",
+      'const k = new S(); const n = new N();',
+    ].join("\n") + "\n",
+  });
+  try {
+    const names = computedNames(world, "keys.js");
+    const folds = names.map((name: any) =>
+      jsSymbolKeyedClassName(world.p7 as any, {
+        code: 1166,
+        fileName: join(world.dir, "keys.js"),
+        pos: name.pos,
+        end: name.end,
+      } as any),
+    );
+    expect(folds).toEqual([false, false]);
   } finally {
     world.dispose();
   }

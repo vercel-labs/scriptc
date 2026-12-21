@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/regexp-dynamic-constructor-method-values.mjs"
+ ],
+ "diags": []
+}

@@ -6,7 +6,6 @@ import { compile, deserializeModule } from "../../index.js";
 import type { IrModule } from "../../ir/ir.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import { emitLlvmModule } from "./emitter.js";
-import { closureInlineHint } from "./emit-function.js";
 
 async function moduleFor(source: string): Promise<IrModule> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-closure-inlining-"));
@@ -43,11 +42,11 @@ function closureName(mod: IrModule, globalId: string): string {
   return found;
 }
 
-/** Whether the definition of `name` carries the alwaysinline hint. */
+/** Whether the definition of `name` carries the inline hint. */
 function hinted(ir: string, name: string): boolean {
   const definition = ir.split("\n").find((line) => line.includes(`{ ; ${name}`));
   if (definition === undefined) throw new Error(`no definition for ${name}`);
-  return definition.includes("alwaysinline");
+  return definition.includes("inlinehint");
 }
 
 /** A chain of module-level arrow closures, each calling the previous twice. */
@@ -62,7 +61,7 @@ function closureChain(depth: number): string {
   ].join("\n");
 }
 
-test("a small lifted closure body is marked alwaysinline", async () => {
+test("a small lifted closure body gets the inline hint", async () => {
   const ir = await llvmFor(`
 function make() {
   let n = 0
@@ -74,10 +73,10 @@ function make() {
 }
 make()()
 `);
-  expect(ir).toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/);
+  expect(ir).toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*inlinehint #0 \{/);
 });
 
-test("a profile-guided build leaves a small closure's inline to the profile", async () => {
+test("no lifted closure definition is forced inline in any build", async () => {
   const source = `
 function make() {
   let n = 0
@@ -89,22 +88,18 @@ function make() {
 }
 make()()
 `;
+  // The factory stores the body's address in the closure object, so the
+  // definition stays whether or not a caller inlines it: a forced copy is
+  // code the executable pays for and never reclaims. The tui hello example's
+  // __text grew from 1,091,584 to 1,182,336 bytes this way; the hint keeps
+  // the inliner's attention without it, in a plain and a profile-guided
+  // build alike.
   const mod = await moduleFor(source);
-  expect(emitLlvmModule(mod)).toMatch(
-    /define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/,
-  );
-  // A small body keeps the forced inline even under a profile: the call is
-  // cheap, and its indirect call sites would not be profile-attributed.
-  const guided = emitLlvmModule(mod, { profileGuided: true });
-  expect(guided).toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/);
-});
-
-test("the profile-guided hint leaves larger bodies to the profile", () => {
-  expect(closureInlineHint(true, 64)).toBe(true);
-  expect(closureInlineHint(true, 200)).toBe(true);
-  expect(closureInlineHint(true, undefined)).toBe(true);
-  expect(closureInlineHint(true, 63)).toBe(false);
-  expect(closureInlineHint(false, 10_000)).toBe(false);
+  for (const profileGuided of [false, true]) {
+    const ir = emitLlvmModule(mod, { profileGuided });
+    expect(ir).toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*inlinehint #0 \{/);
+    expect(ir).not.toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline/);
+  }
 });
 
 test("a lifted closure body above the inline size keeps the cost model's decision", async () => {
@@ -119,7 +114,7 @@ ${body}
 }
 make()()
 `);
-  expect(ir).not.toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/);
+  expect(ir).not.toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*inlinehint #0 \{/);
 });
 
 test("a small closure calling another closure still gets the hint", async () => {
@@ -141,19 +136,19 @@ test("a closure chain past the transitive budget drops the hint", async () => {
   expect(hinted(ir, closureName(mod, "%g.e.f0"))).toBe(true);
   expect(hinted(ir, closureName(mod, "%g.e.f8"))).toBe(false);
   // Past the budget the hints stop instead of accumulating one per layer.
-  const hints = (ir.match(/ alwaysinline #0 \{/g) ?? []).length;
+  const hints = (ir.match(/ inlinehint #0 \{/g) ?? []).length;
   expect(hints).toBeLessThan(9);
 });
 
 test("the hinted set does not grow with the chain's depth", async () => {
   const counted = async (depth: number): Promise<number> => {
     const ir = await llvmFor(closureChain(depth));
-    return (ir.match(/ alwaysinline #0 \{/g) ?? []).length;
+    return (ir.match(/ inlinehint #0 \{/g) ?? []).length;
   };
   expect(await counted(12)).toBe(await counted(4));
 });
 
-test("a recursive closure is never marked alwaysinline", async () => {
+test("a recursive closure never gets the inline hint", async () => {
   const mod = await moduleFor(`
 const fact = (x: number): number => (x <= 1 ? 1 : x * fact(x - 1));
 console.log(fact(5));
@@ -163,16 +158,16 @@ console.log(fact(5));
 });
 
 /** Whether the definition whose comment names `part` (e.g. `_bump`) carries
- * the alwaysinline hint. */
+ * the inline hint. */
 function hintedByPart(ir: string, part: string): boolean {
   const definition = ir
     .split("\n")
     .find((line) => line.startsWith("define ") && line.includes(part));
   if (definition === undefined) throw new Error(`no definition for ${part}`);
-  return definition.includes("alwaysinline");
+  return definition.includes("inlinehint");
 }
 
-test("a small closure called from a small caller keeps the forced inline", async () => {
+test("a small closure called from a small caller keeps the hint", async () => {
   const ir = await llvmFor(`
 function make() {
   let n = 0
@@ -190,7 +185,7 @@ make()()
   expect(hintedByPart(ir, "_bump")).toBe(true);
 });
 
-test("a caller that would copy a closure dozens of times drops the forced inline", async () => {
+test("a caller that may copy a closure dozens of times drops the hint", async () => {
   // setThumb's shape: one function calls a tiny helper 15 times, so the
   // per-body budget passes while the caller would grow by the sum.
   const calls = Array.from({ length: 40 }, () => "    bump()").join("\n");

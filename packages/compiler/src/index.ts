@@ -977,12 +977,18 @@ async function compileExecutableNative(
     fetch: features.fetch,
     ...(features.eventTarget ? { eventTarget: true } : {}),
     ...(features.wasm ? { wasm: true } : {}),
+    ...(features.wasmStreaming ? { wasmStreaming: true } : {}),
     ...(features.wasmJspi ? { wasmJspi: true } : {}),
+    // The Node-API addon host (scr_napi.c), and the executable's exported
+    // napi_* symbol table: the C-source path (sanitized builds) selects the
+    // same unit and link flags the precompiled pack does.
+    ...(features.napi ? { napi: true } : {}),
     ...(features.warningReplace ? { warningReplace: true } : {}),
     ...(features.promiseRejectDyn ? { promiseRejectDyn: true } : {}),
     ...(jsObjectModelFact(features) ? { jsObjectModel: true } : {}),
     ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
     ...(features.fsFlags ? { fsFlags: true } : {}),
+    ...(features.inspPromise ? { inspPromise: true } : {}),
     ...(features.fsExistsValue ? { fsExistsValue: true } : {}),
     ...(features.moduleCompileCache ? { moduleCompileCache: true } : {}),
     ...(features.sourceMap ? { sourceMap: true } : {}),
@@ -1042,6 +1048,7 @@ async function compileExecutableNative(
     ...(features.recordViewFrozen ? { recordViewFrozen: true } : {}),
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
+    ...(features.ints ? { ints: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
     ...(features.stringCodepoints ? { stringCodepoints: true } : {}),
     ...(features.tracebacks ? { tracebacks: true } : {}),
@@ -1111,6 +1118,7 @@ async function compileExecutableNative(
     x509: features.x509,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    ...(features.proxy ? { proxy: true } : {}),
     ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(onArtifactReady === undefined ? {} : { onArtifactReady }),
@@ -2881,14 +2889,24 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // scr_dyn_inherited_read (scr_dyn_invoke.c), so a program that reaches the
   // object model through a JavaScript-only fact links that unit too.
   out.dynInvoke = features.dynInvoke || jsObjectModelFact(features);
+  if (features.ints) out.ints = true;
+  // Native util parsing and comparison select scr_util.c and
+  // scr_util_compare.c; the archive must carry both or the embedder's link
+  // fails on scr_util_is_deep_strict_equal.
+  out.parseArgs = features.parseArgs;
   // A JavaScript source's Object(primitive) selects scr_js_wrapper.c; the
   // archive must carry the unit or the embedder's link fails on
   // scr_js_wrapper_to_object.
   out.primitiveWrapper = features.primitiveWrapper;
+  // A library that can create a proxy links the proxy unit and its
+  // initializer installs the table (scr_dyn_proxy_ops.h); the executable
+  // lane selects the same unit from the same fact.
+  if (features.proxy) out.proxy = true;
   if (features.recordSourceGet) out.recordSourceGet = true;
   if (features.stringCodepoints) out.stringCodepoints = true;
   if (features.tracebacks) out.tracebacks = true;
   if (features.floatDigits) out.floatDigits = true;
+  if (features.processFeatures) out.processFeatures = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;
   if (features.dynTier) out.dynTier = true;
@@ -3001,6 +3019,7 @@ async function compileLibraryNative(
   archiveOptions.bigintBytes = features.bigintBytes;
   archiveOptions.dynInvoke = features.dynInvoke;
   if (features.recordSourceGet === true) archiveOptions.recordSourceGet = true;
+  if (features.processFeatures === true) archiveOptions.processFeatures = true;
   if (features.arrJoinStr === true) archiveOptions.arrJoinStr = true;
   if (features.dynBuffer === true) archiveOptions.dynBuffer = true;
   if (features.dynTier === true) archiveOptions.dynTier = true;
@@ -3017,7 +3036,15 @@ async function compileLibraryNative(
   if (features.declAdopt === true) archiveOptions.declAdopt = true;
   if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
+  // The library initializer calls scr_dyn_proxy_install when the program can
+  // create a proxy, so the archive must carry scr_dyn_proxy_ops.c or the
+  // embedder's link fails on the symbol.
+  if (features.proxy === true) archiveOptions.proxy = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
+  // A library whose program calls util.isDeepStrictEqual (or another util
+  // entry) names the comparison unit; the archive must carry it or the
+  // embedder's link fails on the symbol.
+  if (features.parseArgs === true) archiveOptions.parseArgs = true;
   // A JavaScript source's Object(primitive) names the wrapper unit; the
   // archive must carry it or the embedder's link fails on the symbol.
   if (features.primitiveWrapper === true) archiveOptions.primitiveWrapper = true;

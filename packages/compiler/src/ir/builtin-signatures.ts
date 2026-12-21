@@ -39,6 +39,7 @@ import { fileHandleSignatures } from "./builtin-signatures/fileHandle.js";
 import { finalizationRegistrySignatures } from "./builtin-signatures/finalizationRegistry.js";
 import { fsSignatures } from "./builtin-signatures/fs.js";
 import { fspSignatures } from "./builtin-signatures/fsp.js";
+import { genSignatures } from "./builtin-signatures/gen.js";
 import { globalSignatures } from "./builtin-signatures/global.js";
 import { handleSignatures } from "./builtin-signatures/handle.js";
 import { httpSignatures } from "./builtin-signatures/http.js";
@@ -46,6 +47,7 @@ import { http2Signatures } from "./builtin-signatures/http2.js";
 import { httpsSignatures } from "./builtin-signatures/https.js";
 import { icuSignatures } from "./builtin-signatures/icu.js";
 import { inspSignatures } from "./builtin-signatures/insp.js";
+import { intSignatures } from "./builtin-signatures/int.js";
 import { intlSignatures } from "./builtin-signatures/intl.js";
 import { iteratorSignatures } from "./builtin-signatures/iterator.js";
 import { jsSignatures } from "./builtin-signatures/js.js";
@@ -166,6 +168,7 @@ function buildLibFnSignatures() {
     ...finalizationRegistrySignatures,
     ...fsSignatures,
     ...fspSignatures,
+    ...genSignatures,
     ...globalSignatures,
     ...handleSignatures,
     ...httpSignatures,
@@ -174,6 +177,7 @@ function buildLibFnSignatures() {
     ...icuSignatures,
     ...inspSignatures,
     ...intlSignatures,
+    ...intSignatures,
     ...iteratorSignatures,
     ...jsSignatures,
     ...jsonSignatures,

@@ -641,6 +641,17 @@ function nameSitesByOwner(
  * threshold keeps its strings and touches no file. */
 const OFF_HEAP_TEXT_CHARS = 16 * 1024 * 1024;
 
+function classTypeKeyRegistrationLines(emitter: LlEmitter): string[] {
+  if (!emitter.runtimeFeatures.inspectCustom) return [];
+  const calls: string[] = [];
+  for (const [key, adapter] of emitter.liveDynRefAdapters)
+    if (adapter.classOps !== undefined)
+      calls.push(
+        `  call void @scr_dyn_typed_class_set_key(ptr ${adapter.classOps}, ptr ${emitter.cstr(key)})`,
+      );
+  return calls;
+}
+
 export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // Function bodies first (the literal/unit/fn-value tables fill as they
   // emit), then the file assembles around them — the runtime ABI’s order.
@@ -848,6 +859,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // The URLPattern global's handle ops: the registry is thread-local, so
   // every execution context (main and each worker) installs them.
   const usesUrlPattern = runtimeFeatures.urlPattern;
+  // The Proxy global's descriptor and set paths: the object model reaches them
+  // through the table this installs (scr_dyn_proxy_ops.h).
+  const usesProxy = runtimeFeatures.proxy === true;
   // Fetch-referencing programs register native fetch before main.
   // Runtime selection compiles scr_fetch.c on the same predicate.
   const usesFetch = runtimeFeatures.fetch;
@@ -980,6 +994,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (usesHttp2) emitter.declare(`declare void @scr_http2_dyn_install()`);
   if (usesHttp) emitter.declare(`declare void @scr_http_dyn_install()`);
   if (usesUrlPattern) emitter.declare(`declare void @scr_urlpattern_install()`);
+  // The proxy descriptor and set entry points, before any program code can
+  // create a proxy (runtime-features.ts proxy).
+  if (usesProxy) emitter.declare(`declare void @scr_dyn_proxy_install()`);
   if (usesFetch) emitter.declare(`declare void @scr_fetch_install()`);
   if (usesAsyncHooks) emitter.declare(`declare void @scr_async_hooks_install()`);
   if (usesUrlIdna) emitter.declare(`declare void @scr_url_idna_install()`);
@@ -1732,7 +1749,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (ffiCallbacks.globals.length > 0) out.push(``);
   for (const g of globals) {
     const ty = emitter.llType(g.type);
-    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
+    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : ty === "i64" ? "0" : "false";
     const debug = emitter.debug?.global(g);
     out.push(
       `@${mangleGlobal(g.id)} = internal ${codeTl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${llvmCommentText(g.name)}`,
@@ -1889,6 +1906,8 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     if (emitter.targetWindows && emitter.icFileSiteCounts.size > 0)
       icTableInit.push(`  %ic.release = call i32 @scr_context_atexit(ptr @sc_ic_release_thread)`);
   }
+  const classKeyCalls = classTypeKeyRegistrationLines(emitter);
+  if (classKeyCalls.length > 0) out.push(`declare void @scr_dyn_typed_class_set_key(ptr, ptr)`, ``);
   const entryStart = out.length;
   // A large module has one release line pair per refcounted global: spreading
   // them (or the other epilogues' releases) into push() overflows the engine's
@@ -1907,6 +1926,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(lanePlansEnabled(emitter) ? [LANE_INIT_CALL] : []),
     ...(emitter.mod.workers ? [`  call void @scr_runtime_workers_v8()`] : []),
     `  call void @scr_init()`,
+    ...classKeyCalls,
     ...(emitter.abortFrames ? [ABORT_FRAMES_INSTALL] : []),
     // Compressed fields hold addresses in the program-lifetime region, which
     // is reserved below 32 GiB before compiled code runs.
@@ -1972,6 +1992,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(usesWebSocket && !usesNet ? [`  call void @scr_net_install()`] : []),
     ...(usesNetLookup ? [`  call void @scr_net_lookup_install()`] : []),
     ...(usesHttp ? [`  call void @scr_http_dyn_install()`] : []),
+    ...(usesProxy ? [`  call void @scr_dyn_proxy_install()`] : []),
     ...(usesUrlPattern ? [`  call void @scr_urlpattern_install()`] : []),
     ...(usesDgram ? [`  call void @scr_dgram_install()`] : []),
     ...(usesDnsResolve ? [`  call void @scr_dns_resolve_install()`] : []),
@@ -3026,9 +3047,12 @@ export function emitLibDefs(
   // the executable main, %main itself, and the escaped-exception check.
   const zeroStores = globals.map((g) => {
     const ty = emitter.llType(g.type);
-    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
+    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : ty === "i64" ? "0" : "false";
     return `  store ${ty} ${zero}, ptr @${mangleGlobal(g.id)} ; ${llvmCommentText(g.name)}`;
   });
+  const libClassKeyCalls = classTypeKeyRegistrationLines(emitter);
+  if (libClassKeyCalls.length > 0)
+    out.push(`declare void @scr_dyn_typed_class_set_key(ptr, ptr)`, ``);
   out.push(
     `define void @${lib.initSymbol}() ${FN_ATTRS} {`,
     `entry:`,
@@ -3045,9 +3069,16 @@ export function emitLibDefs(
     ...(libUsesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(libUsesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(libUsesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
+    // A library constructs a proxy through its exports and, with no @main,
+    // has no other place to install the table the object model reaches the
+    // proxy descriptor and set paths through (scr_dyn_proxy_ops.h), so its
+    // initializer installs it before the program runs, as the executable
+    // entry does.
+    ...(emitter.runtimeFeatures.proxy === true ? [`  call void @scr_dyn_proxy_install()`] : []),
     ...(emitter.runtimeFeatures.assertIfErrorDyn === true
       ? [`  call void @scr_inspect_install()`]
       : []),
+    ...libClassKeyCalls,
     `  call void @${mangleFunction(emitter.mod.entry)}()`,
     `  call void @scr_library_check_exc()`,
     `  ret void`,

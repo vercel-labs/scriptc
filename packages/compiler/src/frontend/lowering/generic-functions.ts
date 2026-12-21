@@ -1,5 +1,9 @@
 import { shapeOverlayAnnotated } from "../shape-inference/index.js";
-import { documentedParameter, generatorParamsBindAtCall } from "./call-signatures.js";
+import {
+  documentedParameter,
+  generatorParamsBindAtCall,
+  isThisParameter,
+} from "./call-signatures.js";
 import { staticNameBindings } from "./static-function-names.js";
 import { positionTag } from "./structural-positions.js";
 import { keyedHelperName } from "./stable-names.js";
@@ -13,6 +17,7 @@ import {
   DYN,
   type IrExpr,
   type IrFunction,
+  type IrLocal,
   type IrParam,
   type IrStmt,
   type IrType,
@@ -30,7 +35,13 @@ import { noteCrashSite } from "../../diagnostics/crash-site.js";
 import { typeKey } from "../type-mapper.js";
 import { literalValues } from "../literal-values.js";
 import { functionCanReturnUndefined } from "../function-completion.js";
-import { PoisonError, dynFallbackType, neverTaintedJsType, newFnCtx } from "./lowerer.js";
+import {
+  PoisonError,
+  dynFallbackType,
+  jsFuncNameOf,
+  neverTaintedJsType,
+  newFnCtx,
+} from "./lowerer.js";
 import { reportRefusedMemberUse, type RefusedClassMember } from "./class-member-refusals.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { findGenericMethodOn, storedClassValueType, type ClassInfo } from "./lower-classes.js";
@@ -125,8 +136,21 @@ export interface GenericFnInfo {
   objectLiteral?: true;
   /** A binding declared inside a function: each evaluation of the
    * declaration makes a new function object in JavaScript, while the
-   * compiled instances are shared module functions, so only calls lower. */
+   * compiled instances are shared module functions. The declaration stores
+   * one fresh closure over a lifted forwarder when the binding is read as a
+   * VALUE anywhere in its enclosing function (`valueRead`); calls still
+   * lower to the shared instances. */
   functionScoped?: true;
+  /** Whether the binding is read as a value (not called) anywhere in its
+   * enclosing function, nested closures included. The declaration decides
+   * from this scan whether it needs runtime storage at all, so a binding
+   * only ever called compiles exactly as before. */
+  valueRead?: true;
+  /** The local the declaration stores its fresh closure in, when the
+   * binding is read as a value: every value read returns it, so two reads
+   * in one call of the enclosing function answer the same function object,
+   * as in JavaScript. Absent when the declaration emitted no storage. */
+  storedValueId?: string;
   /** The enclosing-frame values a function-scoped generic arrow reads.
    * The instances are module functions, so each captured binding travels
    * as a TRAILING parameter: the call sites (which sit in the declaring
@@ -2038,9 +2062,15 @@ export function lowerGenericInstance(
         "function declarations whose block body the frontend cannot locate",
       );
     }
+    const jsName = jsFuncNameOf(info.decl);
     const fn: IrFunction = {
       name: inst.name,
       sourceName: info.baseName,
+      // A NAMED function expression keeps its own JavaScript name: `.name` is
+      // 'inner' for `const f = function inner<T>() {}`, where the frame keeps
+      // the binding's. A closure over the instance (the environment form's
+      // value, an erased or pinned read) answers displayName for it.
+      ...(jsName !== null && jsName !== info.baseName ? { displayName: jsName } : {}),
       ...(!isAsync &&
       !decl.asteriskToken &&
       (ts.isFunctionDeclaration(decl) || ts.isFunctionExpression(decl))
@@ -2149,14 +2179,21 @@ export function lowerGenericFnValue(
       loc,
     });
   }
-  // Each call of the enclosing function makes a new function object for a
-  // binding declared inside it (`make() !== make()` when make returns
-  // it), which one shared compiled instance cannot give.
+  // A binding declared inside a function: JavaScript evaluates the arrow or
+  // function expression at the declaration, so every call of the enclosing
+  // function makes a NEW function object (`make() !== make()` when make
+  // returns it), and two reads in one call answer that one object. The
+  // declaration stored one (`storedValueId`, functionScopedBindingStore)
+  // when the binding is read as a value; the read returns it. A read the
+  // declaration could not serve (inside the generic function's own body, or
+  // before the declaration runs) keeps the fence.
   if (info.functionScoped) {
+    const local = functionScopedBindingRead(lowerer, ref, info);
+    if (local !== null) return { kind: "varRef", localId: local.id, type: local.type, loc };
     lowerer.unsupported(
       "SC1090",
       ref,
-      `generic arrow/function-expression bindings declared inside functions as values (each call of the enclosing function makes a new '${info.baseName}' function object, while its compiled instances are shared module functions — call '${info.baseName}' directly, or declare it at module scope)`,
+      `generic arrow/function-expression bindings declared inside functions as values in this position (each call of the enclosing function makes a new '${info.baseName}' function object, while its compiled instances are shared module functions — call '${info.baseName}' directly, or declare it at module scope)`,
     );
   }
   // The PINNING type: an instantiation expression's own checker type
@@ -2216,6 +2253,143 @@ export function lowerGenericFnValue(
   const pinned = pinnedGenericClosure(lowerer, ref, info, target, null);
   if (pinned === null) return erased();
   return aliasTdzGuard(lowerer, ref, guardEarlyBindingValue(lowerer, info, ref, pinned));
+}
+
+/** The one fresh function object a VALUE read of a generic
+ * arrow/function-expression binding declared inside a function answers: the
+ * declaration stores it (functionScopedBindingStore), and every read
+ * returns that local. `base` is the shared instance's closure; the value is
+ * a closure over a lifted forwarder to it (the backend allocates a lifted
+ * function's closure per evaluation and interns a module function's). The
+ * enclosing-frame values the instance takes as trailing parameters
+ * (`info.captures`, GenericFnInfo) travel through the forwarder's own
+ * closure environment; the environment form (`captureMode: "env"`) already
+ * reads its captures from a closure, so the value is a closure over the
+ * instance itself with the same boxes. The value's `length` is the
+ * declaration's own (params before the first default or rest), which a read
+ * of `.length` answers. */
+function functionScopedGenericValue(
+  lowerer: Lowerer,
+  ref: ts.Expression,
+  info: GenericFnInfo,
+  base: IrExpr,
+): IrExpr {
+  if (base.kind !== "closure" || base.type.kind !== "func")
+    functionScopedValueFence(lowerer, ref, info, "this value form has no closure");
+  const fnName = base.fnName;
+  const fnType = base.type;
+  const loc = base.loc;
+  const length = sourceArity(info.decl);
+  const boxedSources = (why: string): string[] =>
+    (info.captures ?? []).map((capture) => {
+      const local = lowerer.resolveKey(capture.symbol, ref);
+      if (local === null || !typeEquals(local.type, capture.type))
+        return functionScopedValueFence(
+          lowerer,
+          ref,
+          info,
+          `the frame's '${capture.name}' storage differs from its declared type, so ${why}`,
+        );
+      // An origin read from its own frame is not boxed by resolveKey; the
+      // closure needs the box (the call path's captureContextBinding rule).
+      local.boxed = true;
+      return local.id;
+    });
+  if (info.captureMode === "env")
+    // The instances of the environment form read every capture through a
+    // closure environment, so the value IS a closure over the instance
+    // with the same boxes.
+    return {
+      kind: "closure",
+      fnName,
+      captures: boxedSources("the shared boxes cannot stand in for it"),
+      type: fnType,
+      loc,
+      length,
+    };
+  const captures = info.captures ?? [];
+  return {
+    kind: "closure",
+    fnName: genericValueForwarder(lowerer, info, fnName, fnType, loc, captures, true),
+    captures: boxedSources("a copy cannot stand in for it"),
+    type: fnType,
+    loc,
+    length,
+  };
+}
+
+/** A generic arrow or function expression's own `length`, as Node counts
+ * it: the parameters before the first one with a default or a rest. A
+ * `this` parameter is a type, not a parameter. */
+function sourceArity(decl: ts.FunctionLikeDeclaration): number {
+  let count = 0;
+  for (const parameter of decl.parameters.nodes) {
+    if (isThisParameter(parameter)) continue;
+    if (parameter.initializer !== undefined || parameter.dotDotDotToken !== undefined) break;
+    count++;
+  }
+  return count;
+}
+
+function functionScopedValueFence(
+  lowerer: Lowerer,
+  ref: ts.Node,
+  info: GenericFnInfo,
+  why: string,
+): never {
+  return lowerer.unsupported(
+    "SC1090",
+    ref,
+    `generic arrow/function-expression bindings declared inside functions as values (${why}; call '${info.baseName}' directly, or declare it at module scope)`,
+  );
+}
+
+/** The declaration's runtime storage for a generic binding declared inside
+ * a function that the program reads as a VALUE: one fresh closure over a
+ * lifted forwarder (functionScopedGenericValue), stored in a local that
+ * every value read returns (functionScopedBindingRead). Null when the
+ * binding has no value read to serve, or when a closure over the frame
+ * already predeclared a TDZ box for it: that read is an ordinary local read
+ * and its annotation-pinned value is what fills the box. */
+export function functionScopedBindingStore(
+  lowerer: Lowerer,
+  decl: ts.VariableDeclaration,
+  info: GenericFnInfo,
+): IrStmt | null {
+  if (!info.functionScoped || info.valueRead !== true) return null;
+  if (!ts.isIdentifier(decl.name)) return null;
+  const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
+  if (!symbol || lowerer.ctx.tdzPredeclared.has(symbol)) return null;
+  const base = erasedGenericFnValue(lowerer, decl.name, info);
+  // A variadic generic value keeps the packed-rest ABI the call sites pass,
+  // which a forwarder's fixed parameter list cannot stand in for: the read
+  // keeps its fence instead of compiling the wrong signature.
+  if (base.type.kind !== "func" || base.type.rest === true) return null;
+  const value = functionScopedGenericValue(lowerer, decl.name, info, base);
+  const local = lowerer.declareLocal(decl.name, decl.name.text, value.type, false);
+  info.storedValueId = local.id;
+  return { kind: "varDecl", localId: local.id, init: value, loc: locOf(decl) };
+}
+
+/** The local a VALUE read of `info` returns: the one its declaration stored
+ * (functionScopedBindingStore), so every read in one call of the enclosing
+ * function answers the same function object. Null when no storage exists,
+ * when the read is inside the generic function's own body (the shared
+ * instance has no frame to read the binding from), or when it can run
+ * before the declaration. */
+function functionScopedBindingRead(
+  lowerer: Lowerer,
+  ref: ts.Expression,
+  info: GenericFnInfo,
+): IrLocal | null {
+  if (info.storedValueId === undefined || info.bindingDecl === undefined) return null;
+  for (let n: ts.Node | undefined = ref; n !== undefined; n = n.parent) {
+    if (n === info.decl) return null;
+  }
+  if (!runsAfterDeclaration(lowerer, info, ref)) return null;
+  const symbol = lowerer.checker.getSymbolAtLocation(info.bindingDecl.name);
+  if (!symbol) return null;
+  return lowerer.resolveKey(symbol, ref);
 }
 
 /** A read of a generic ALIAS binding (`const h = id`) that can run before
@@ -2351,39 +2525,69 @@ export function genericBindingStoredValue(
 }
 
 /** A lifted function that calls the instance `instance` (of type `type`)
- * with its own arguments. Lifted functions get a new closure object per
- * evaluation; module functions, which instances are, get one interned
- * closure. */
+ * with its own arguments, followed by the frame values `captures` the
+ * instance takes as trailing parameters. Lifted functions get a new closure
+ * object per evaluation; module functions, which instances are, get one
+ * interned closure. `named` sets the value's JavaScript name (a `.name` read
+ * answers the declaration's own name, a named function expression's
+ * included); only the function-scoped value path asks for it, so the shapes
+ * that already compiled keep their emitted code. */
 function genericValueForwarder(
   lowerer: Lowerer,
   info: GenericFnInfo,
   instance: string,
   type: IrType & { kind: "func" },
   at: SrcLoc,
+  captures: FrameCapture[] = [],
+  named = false,
 ): string {
   info.valueForwarders ??= new Map();
-  const existing = info.valueForwarders.get(instance);
+  const suffix =
+    captures.length === 0 ? "" : `%${captures.map((capture) => capture.name).join(",")}`;
+  const key = `${instance}${suffix}${named ? "%named" : ""}`;
+  const existing = info.valueForwarders.get(key);
   if (existing !== undefined) return existing;
-  const name = `${instance}%value`;
+  const name = `${key}%value`;
   const loc = helperLoc(at);
   const params: IrParam[] = type.params.map((paramType, i) => ({
     localId: `%arg${i}.0`,
     name: `%arg${i}`,
     type: paramType,
   }));
+  // The captured bindings arrive through the forwarder's own closure
+  // environment (boxed, in FrameCapture order) and go on to the instance
+  // as its trailing parameters.
+  const captured: IrParam[] = captures.map((capture, i) => ({
+    localId: `%cap${i}.0`,
+    name: `%cap${i}`,
+    type: capture.type,
+  }));
   const call: IrExpr = {
     kind: "call",
     callee: instance,
-    args: params.map((p): IrExpr => ({ kind: "varRef", localId: p.localId, type: p.type, loc })),
+    args: [
+      ...params.map((p): IrExpr => ({ kind: "varRef", localId: p.localId, type: p.type, loc })),
+      ...captured.map((p): IrExpr => ({ kind: "varRef", localId: p.localId, type: p.type, loc })),
+    ],
     type: type.ret,
     loc,
   };
   lowerer.liftedFns.push({
     name,
+    ...(named ? { sourceName: jsFuncNameOf(info.decl) ?? info.baseName } : {}),
     params,
     returnType: type.ret,
-    locals: params.map((p) => ({ id: p.localId, name: p.name, type: p.type, mutable: false })),
-    captures: [],
+    locals: [
+      ...params.map((p) => ({ id: p.localId, name: p.name, type: p.type, mutable: false })),
+      ...captured.map((p) => ({
+        id: p.localId,
+        name: p.name,
+        type: p.type,
+        mutable: false,
+        boxed: true,
+      })),
+    ],
+    captures: captured,
     ...(ts.isFunctionExpression(info.decl) ? { ownsPrototype: true } : {}),
     body:
       type.ret.kind === "void"
@@ -2395,7 +2599,7 @@ function genericValueForwarder(
     loc,
   });
   lowerer.noteEdge(name);
-  info.valueForwarders.set(instance, name);
+  info.valueForwarders.set(key, name);
   return name;
 }
 
@@ -4486,6 +4690,137 @@ export function bindingContextualGenericFnNodeOf(
   return init;
 }
 
+/** Whether the enclosing function `scope` of `decl` reads the generic
+ * binding `sym` as a VALUE anywhere, nested closures included: a reference
+ * that is not the callee of a call (`id(1)`, `id<number>(1)`) is a function
+ * object JavaScript evaluates at the declaration, so the declaration must
+ * store one for those reads to share. A type position (`typeof id`) names no
+ * value and is skipped, and so is the initializer of an ALIAS declaration
+ * (`const alias = id`): that declaration registers the target, so the
+ * reference is only a value use when the alias itself is read as a value
+ * (which the scan follows). The name a declaration introduces is not a read
+ * of it, so an alias that is only CALLED stays call-only. The read inside
+ * the generic function's own body
+ * is not one the compiled body can serve (the shared instance has no frame
+ * to read the binding from), so it does not count and keeps its fence. */
+function bindingReadAsValue(
+  lowerer: Lowerer,
+  fnNode: ts.Node,
+  scope: ts.Node,
+  decl: ts.VariableDeclaration,
+  symbol: ts.Symbol,
+): boolean {
+  const readSymbolAsValue = (sym: ts.Symbol, search: ts.Node, seen: Set<ts.Symbol>): boolean => {
+    if (seen.has(sym)) return false;
+    seen.add(sym);
+    const name = ts.symbolName(sym);
+    let found = false;
+    const visit = (node: ts.Node): void => {
+      if (found) return;
+      if (ts.isIdentifier(node) && !isDeclaredName(node) && node.text === name) {
+        if (
+          !isTypePosition(node) &&
+          !isCalleeOfCall(node) &&
+          !insideGenericBody(node, fnNode) &&
+          lowerer.resolveValueSymbol(node) === sym
+        ) {
+          const alias = aliasDeclarationSymbolOf(lowerer, node);
+          const aliasNode =
+            alias === null ? undefined : (alias.valueDeclaration ?? alias.declarations?.[0]);
+          if (
+            alias === null ||
+            readSymbolAsValue(alias, (aliasNode && enclosingFunctionOf(aliasNode)) || search, seen)
+          )
+            found = true;
+          return;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    ts.forEachChild(search, visit);
+    return found;
+  };
+  return readSymbolAsValue(symbol, scope, new Set());
+}
+
+/** Whether `id` is the name a declaration introduces (`const id = …`,
+ * `const { id } = …`, `function id() {}`): a declaration name reads no value,
+ * so it is not a use of the binding it names. An ALIAS's own name is the
+ * usual one here. Without it, `const alias = id` counts as a value read of
+ * `alias`, which makes a call-only alias look like an escape. */
+function isDeclaredName(id: ts.Identifier): boolean {
+  const parent = id.parent;
+  if (parent === undefined) return false;
+  if (ts.isVariableDeclaration(parent) || ts.isFunctionDeclaration(parent))
+    return parent.name === id;
+  return ts.isBindingElement(parent) && parent.name === id;
+}
+
+/** Whether `id` is the callee of a call (`id(1)`, `id<number>(1)`): the
+ * instantiation expression around the name is the callee in the second
+ * form. */
+function isCalleeOfCall(id: ts.Identifier): boolean {
+  const parent = id.parent;
+  if (parent === undefined) return false;
+  if (ts.isCallExpression(parent) && parent.expression === id) return true;
+  return (
+    ts.isExpressionWithTypeArguments(parent) &&
+    parent.expression === id &&
+    parent.parent !== undefined &&
+    ts.isCallExpression(parent.parent) &&
+    parent.parent.expression === parent
+  );
+}
+
+/** Whether `id` is written in a type position (`typeof id`, a type
+ * argument): a type names no value. An instantiation expression
+ * (`id<number>` as a value) is a value, so the names inside one are not a
+ * type position. */
+function isTypePosition(id: ts.Identifier): boolean {
+  for (let n: ts.Node | undefined = id.parent; n !== undefined; n = n.parent) {
+    if (ts.isExpressionWithTypeArguments(n)) return false;
+    if (ts.isTypeNode(n)) return true;
+  }
+  return false;
+}
+
+/** Whether `node` sits inside the generic function's own body. */
+function insideGenericBody(node: ts.Node, fnNode: ts.Node): boolean {
+  for (let n: ts.Node | undefined = node; n !== undefined; n = n.parent) {
+    if (n === fnNode) return true;
+  }
+  return false;
+}
+
+/** The nearest enclosing function-like node of `node`, or undefined at
+ * module scope. */
+function enclosingFunctionOf(node: ts.Node): ts.Node | undefined {
+  for (let n: ts.Node | undefined = node.parent; n !== undefined; n = n.parent) {
+    if (ts.isFunctionLike(n)) return n;
+  }
+  return undefined;
+}
+
+/** The alias binding `id` initializes (`const alias = id`, through
+ * parentheses), when that declaration takes the alias form
+ * (bindingGenericFnAliasInfoOf: the alias keeps the generic signature, so
+ * its own declaration emits no value and calls resolve to the target). Null
+ * for any other reference shape, including a value the lowering will
+ * materialize at the reference (`const pinned: (x: number) => number = id`).
+ * The pure shape test: the registration itself happens when the
+ * declaration lowers. */
+function aliasDeclarationSymbolOf(lowerer: Lowerer, id: ts.Identifier): ts.Symbol | null {
+  let node: ts.Node = id;
+  while (node.parent !== undefined && ts.isParenthesizedExpression(node.parent)) node = node.parent;
+  const decl = node.parent;
+  if (decl === undefined || !ts.isVariableDeclaration(decl) || decl.initializer !== node)
+    return null;
+  if (!ts.isIdentifier(decl.name)) return null;
+  const sigs = lowerer.checker.getCallSignatures(lowerer.typeOf(decl.name));
+  if (sigs.length === 0 || !sigs.every((sig) => sig.getTypeParameters().length > 0)) return null;
+  return lowerer.checker.getSymbolAtLocation(decl.name) ?? null;
+}
+
 /** The interned GenericFnInfo for one generic arrow/function-expression
  * binding initializer, with the supportability fences applied ONCE per
  * declaration: the binding must sit at module scope (the compiled
@@ -4517,6 +4852,7 @@ export function bindingGenericFnInfoOf(
   // an enclosing generic's type parameters have no value to pass and stay
   // fenced.
   let functionScoped = false;
+  let enclosing: ts.Node | undefined;
   let captures: FrameCapture[] | undefined;
   for (
     let n: ts.Node | undefined = decl.parent;
@@ -4527,12 +4863,17 @@ export function bindingGenericFnInfoOf(
       const found = enclosingFrameCaptures(lowerer, fnNode, decl, fnNode, name);
       if (found.length > 0) captures = found;
       functionScoped = true;
+      enclosing = n;
       break;
     }
   }
   const sym = lowerer.checker.getSymbolAtLocation(decl.name);
   if (!sym) lowerer.unsupported("SC1090", decl.name, "this binding form");
   requireStableGenericBinding(lowerer, decl, sym, name);
+  const valueRead =
+    functionScoped && enclosing !== undefined
+      ? bindingReadAsValue(lowerer, fnNode, enclosing, decl, sym)
+      : false;
   const typeParams: ts.Symbol[] = [];
   if (fnNode.typeParameters !== undefined) {
     typeParams.push(
@@ -4574,6 +4915,7 @@ export function bindingGenericFnInfoOf(
     typeParams,
     instances: new Map(),
     ...(functionScoped ? { functionScoped: true as const } : {}),
+    ...(valueRead ? { valueRead: true as const } : {}),
     ...(captures ? { captures } : {}),
     ...(captures?.some((capture) => capture.reassigned) ? { captureMode: "env" as const } : {}),
     bindingDecl: decl,

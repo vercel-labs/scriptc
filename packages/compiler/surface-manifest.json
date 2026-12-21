@@ -1752,6 +1752,13 @@
       "status": "static"
     },
     {
+      "id": "node-builtin.fs.streamTest",
+      "kind": "node-builtin",
+      "name": "fs stream class tests",
+      "status": "static",
+      "note": "instanceof and class tests over the runtime's stdio and file stream handles"
+    },
+    {
       "id": "node-builtin.fs.symlinkSync",
       "kind": "node-builtin",
       "name": "fs.symlinkSync",
@@ -2504,7 +2511,7 @@
       "kind": "node-builtin",
       "name": "perf_hooks.performance.markResourceTiming",
       "status": "static",
-      "note": "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize; the resource fields and toJSON"
+      "note": "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize, and the resourcetimingbufferfull event with the listeners addEventListener and onresourcetimingbufferfull give it; the resource fields and toJSON"
     },
     {
       "id": "node-builtin.perf_hooks.performance.measure",
@@ -2643,7 +2650,7 @@
       "kind": "node-builtin",
       "name": "process.features",
       "status": "static",
-      "note": "Node's feature flags as booleans that describe the compiled binary: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node"
+      "note": "Node's feature flags as the mutable object Node exposes: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node"
     },
     {
       "id": "node-builtin.process.finalization",
@@ -6588,7 +6595,7 @@
       "kind": "stdlib",
       "name": "globalThis.WebAssembly",
       "status": "static",
-      "note": "compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, instanceof, the error classes, exports, imports and Module transfer to workers, over the modules translated at build time; the rest refuses with SC2020 (the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations))"
+      "note": "compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, instanceof, the error classes, exports, imports and Module transfer to workers, over the modules translated at build time; the rest refuses with SC2020 (the streaming functions read as values, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations))"
     },
     {
       "id": "stdlib.webcrypto.CryptoKey",

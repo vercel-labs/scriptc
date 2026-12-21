@@ -34,11 +34,84 @@ const canStat = (fd: number): boolean => {
   }
 };
 
+const drainFifo = (fifo: string): void => {
+  const fd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  const buf = Buffer.alloc(1);
+  const until = Date.now() + 3200;
+  while (Date.now() < until) {
+    try {
+      fs.readSync(fd, buf, 0, 1, null);
+    } catch {}
+    const next = Date.now() + 1;
+    while (Date.now() < next) {}
+  }
+  fs.closeSync(fd);
+};
+
+if (process.argv[2] === "drain") {
+  drainFifo(process.argv[3]!);
+  process.exit(0);
+}
+
 (async (): Promise<void> => {
   await makeFifo("wait");
   await makeFifo("budget");
   await makeFifo("blocking");
   await makeFifo("cloexec");
+  await makeFifo("drained");
+
+  {
+    const fifo = join(dir, "drained");
+    const holder = spawn("/bin/sh", ["-c", `exec 3>'${fifo}'; sleep 8`], { stdio: "ignore" });
+    holder.on("error", () => {});
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const fd = fs.openSync(fifo, fs.constants.O_RDONLY);
+    const writer = fs.openSync(fifo, "w");
+    const started = Date.now();
+    let last = started;
+    let stall = 0;
+    const clock = setInterval(() => {
+      const now = Date.now();
+      if (now - started > 300 && now - last > stall) stall = now - last;
+      last = now;
+    }, 5);
+    const server = http2.createServer();
+    server.on("stream", (stream) => {
+      stream.respondWithFD(fd, { ":status": 200 });
+      stream.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => {
+        const client = connect(server);
+        const request = client.request({ ":path": "/" });
+        request.on("error", () => {});
+        request.resume();
+        const drainer = spawn(process.execPath, [process.argv[1]!, "drain", fifo], {
+          stdio: "ignore",
+        });
+        drainer.on("error", () => {});
+        const feed = setInterval(() => {
+          try {
+            fs.writeSync(writer, "x");
+          } catch {}
+        }, 1);
+        spawn("/bin/sh", ["-c", `sleep 3.4; dd if=/dev/zero bs=1024 count=1 2>/dev/null > '${fifo}'; sleep 0.3`], {
+          stdio: "ignore",
+        });
+        setTimeout(() => clearInterval(feed), 3000);
+        setTimeout(() => {
+          clearInterval(clock);
+          lines.push(`drained loop stall under 250 ${stall < 250}`);
+          drainer.kill();
+          client.destroy();
+          server.close(() => resolve());
+          fs.closeSync(writer);
+          fs.closeSync(fd);
+          holder.kill();
+        }, 3800);
+      });
+    });
+  }
 
   // A borrowed descriptor's private duplicate is close-on-exec: a child
   // spawned while the wait is outstanding sees no readable copy of the FIFO.

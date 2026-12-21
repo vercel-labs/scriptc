@@ -46,9 +46,9 @@ output/
 /packages/runtime-darwin-arm64/artifacts/
 /packages/runtime-darwin-arm64/runtime-pack.json
 /packages/runtime-darwin-arm64/.runtime-pack-*
-/packages/llvm-*/bin/
+/packages/llvm-*/bin
 /packages/cli/bin/
-/packages/runtime-*/artifacts/
+/packages/runtime-*/artifacts
 /packages/runtime-*/runtime-pack.json
 /packages/runtime-*/.runtime-pack-*
 /packages/runtime-*/runtime-pack.verified.json*

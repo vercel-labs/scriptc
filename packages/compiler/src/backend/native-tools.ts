@@ -303,7 +303,7 @@ function nativeHelperVersion(options: {
 
 /** Whether the helper advertises a protocol feature, such as an option a
  * newer compiler sends and an older helper would reject. */
-function helperHasFeature(
+export function helperHasFeature(
   options: {
     executable: string;
     compilerVersion: string;

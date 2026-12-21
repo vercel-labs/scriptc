@@ -34,6 +34,8 @@ export interface NativeLinkFeatures {
   /** fs.Utf8Stream: scr_fs_utf8_stream.c, the buffered file writer. */
   fsUtf8Stream?: boolean;
   fetch: boolean;
+  /** The Proxy global's descriptor and set paths: scr_dyn_proxy_ops.c. */
+  proxy?: boolean;
   /** The URLPattern global: scr_urlpattern.c. */
   urlPattern?: boolean;
   /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
@@ -42,10 +44,19 @@ export interface NativeLinkFeatures {
   /** The WebAssembly API (scr_wasm.c). Absent when unused, so programs
    * without it keep their link identity. */
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming
+   * (scr_wasm_streaming.c): they read a Response, so the unit links with the
+   * fetch unit. Absent for every other program. */
+  wasmStreaming?: boolean;
   /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI): a program that
    * uses WebAssembly.Suspending, promising or SuspendError. Absent for every
    * other Wasm program, so their objects stay identical. */
   wasmJspi?: boolean;
+  /** The program loads a Node-API addon (process.dlopen): links scr_napi.c
+   * and makes the executable export the napi_* / node_api_* symbols an
+   * addon resolves at dlopen time. Absent for every other program, so their
+   * link identity and dynamic symbol table stay unchanged. */
+  napi?: boolean;
   /** The program assigns process.emitWarning: links the
    * SCR_WARNING_REPLACE variant of the dyn-async unit. */
   warningReplace?: boolean;
@@ -73,6 +84,7 @@ export interface NativeLinkFeatures {
   /** writeFile's `flag` disposition or copyFile's mode argument:
    * scr_fs_flags.c and the SCR_FS_FLAGS build of scr_fs_cp.c. */
   fsFlags?: boolean;
+  inspPromise?: boolean;
   /** existsSync over a path value that is not statically a string:
    * scr_fs_exists_dyn.c. */
   fsExistsValue?: boolean;
@@ -241,6 +253,9 @@ export interface NativeLinkFeatures {
   /** A generator function that reads `this`: scr_gen_receiver.c. Absent
    * (false) for programs without one. */
   genReceiver?: boolean;
+  /** Native i64/u64 payload accessors and formatting: scr_ints.c. Absent
+   * (false) for every TypeScript program, which never emits the kinds. */
+  ints?: boolean;
   /** A record-to-record conversion reads a field the source type does not
    * declare through the kept-source table (frontend/lowering/
    * record-sources.ts): scr_record_source_get.c. Absent (false) for every
@@ -536,14 +551,15 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // matcher (createSocket's checks and the send/connect filters), so the
   // block-list unit comes with the dgram unit.
   { feature: "dgram", requires: ["net"] },
+  { feature: "dgramDyn", requires: ["emitter"] },
   // scr_tls.c builds its peer-certificate object for tls.connect's
   // checkServerIdentity through scr_tls_x509.c, which builds the legacy
   // object with scr_x509.c: the certificate units come with the TLS unit.
-  { feature: "tls", requires: ["x509"] },
+  { feature: "tls", requires: ["x509", "regex"] },
   // scr_dns_resolve.c encodes query names with scr_idna.c's ToASCII (the
   // unit that rides the regex engine), and its queries ride the dgram
   // unit's poller.
-  { feature: "dnsResolve", requires: ["dgram", "regex"] },
+  { feature: "dnsResolve", requires: ["dgram", "regex", "inspect"] },
   // scr_event_target.c holds the events-module helpers over an EventTarget
   // or a NodeEventTarget and the `events.on`/`events.once` target paths;
   // they answer NodeEventTarget receivers through the emitter unit's
@@ -557,8 +573,15 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // fetch's HTTP/1 client and its body streams ride the same IncomingMessage
   // bridge as http's, so fetch links http (and, through it, stream).
   { feature: "fetch", requires: ["emitter", "symbol", "http"] },
+  { feature: "wasmStreaming", requires: ["fetch"] },
   // scr_urlpattern.c compiles each component pattern through the regex
   // engine (scr_regex.c) at construction, as the standard requires.
+  //
+  // `proxy` has no line: scr_dyn_proxy_ops.c installs a table of the object
+  // model's own entry points, and the object model (scr_json.c) is in every
+  // program's link, so the unit links alone. The `dyn.proxyNew` and global-read
+  // calls that select it select the invoke and constructor units through their
+  // own rules.
   { feature: "urlPattern", requires: ["regex"] },
   // scr_websocket.c dials through scr_net.c and sc_http.c's client, wraps
   // wss connections with scr_tls.c, and dispatches its events through
@@ -707,6 +730,7 @@ export function formatNativeLinkInfo(
     runtimeArchives: pack.selected.archives.map((artifact) => join(pack.root, artifact.path)),
     runtimeSystemLibraries: pack.selected.systemLibraries,
     optimization: pack.flavor,
+    ...(pack.selected.features.napi === true ? { napi: true } : {}),
   });
   return {
     schema: "scriptc.native-link-info.v1",

@@ -87,6 +87,16 @@ static void frame_fields(const ScrStackFrame *frame, const char **name, size_t *
     *column = frame->column;
     return;
   }
+  if (frame->text == NULL) {
+    /* A frame entered by its name and file (scr_stack_enter_named) that
+     * recorded no position has none to parse. */
+    call_site_name(frame->fn, name, name_len);
+    *script = frame->script != NULL ? frame->script : "";
+    *script_len = strlen(*script);
+    *line = 0;
+    *column = 0;
+    return;
+  }
   const char *text = frame->text != NULL ? frame->text : "";
   size_t n = strlen(text);
   if (n == 0) {

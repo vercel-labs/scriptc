@@ -33,6 +33,7 @@ export const http2NeverThrow: readonly IrLibFn[] = [
   "http2.reqUrl",
   // The default settings packed: there is no record to validate.
   "http2.getPackedSettings0",
+  "http2.serverUpdateSettings0",
   // Copies the values a name has in a string pairs array.
   "http2.pairsValues",
   "http2.sessionOnAltsvc",
@@ -47,6 +48,7 @@ export const http2NeverThrow: readonly IrLibFn[] = [
   "http2.streamSentInfoHeaders",
   "http2.streamSentTrailers",
   "http2.streamState",
+  "http2.sessionState",
   // The connect-protocol server constructors: they create the server and
   // put the eager handler into internal lists; no listener runs inside the
   // call, and a failed allocation ends the process.

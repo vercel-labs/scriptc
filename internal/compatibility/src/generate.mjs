@@ -987,6 +987,13 @@ function publicDetail(tier, signature) {
     if (source === "compiler-feature:console.Console") {
       return "Instances over process.stdout, process.stderr, or stream writables support log, info, debug, error, and warn with Node's ignoreErrors handling; other options and methods remain refused.";
     }
+    if (source.startsWith("compiler-feature:diagnostics_channel.")) {
+      const member = source.slice("compiler-feature:diagnostics_channel.".length);
+      if (member === "'worker_threads'" || member === "'sqlite.db.query'")
+        return "Published by the runtime's own implementation of the Node unit named by the channel, when the channel has subscribers, with the message fields Node documents.";
+      if (member === "'crypto.fips.indicator'")
+        return "Never publishes: the channel reports an OpenSSL 3.4 FIPS-provider indicator callback, and a compiled binary links no OpenSSL FIPS provider to raise one, so a subscriber sees the silence a stock Node build without that provider reports.";
+    }
     if (/^compiler-feature:process\.process\.(?:exit)$/.test(source))
       return "Ends the program with the exit status setter's conversions: integer strings parse, null and undefined clear the status, and an out-of-range or wrong-typed value throws Node's error catchably while the program keeps running.";
     if (source === "compiler-feature:process.exitCode")
@@ -1171,6 +1178,9 @@ function publicDetail(tier, signature) {
       )
     ) {
       return "Answers what the compiled binary itself provides: inspector, uv, cached_builtins and tls_ocsp are false because it links no V8 inspector, libuv, builtin code cache or OCSP request, typescript is false because it cannot load TypeScript at run time, and ipv6, tls, tls_alpn, tls_sni, require_module and debug keep their Node values.";
+    }
+    if (source === "compiler-feature:cluster.'listening'") {
+      return "Reports each successful TCP, HTTP or UDP bind from a worker to the primary, which emits Worker 'listening' with Node's address, port and addressType before cluster's own; a Unix-socket listen, or one requested with reusePort or exclusive, stays local, and cluster-namespace listeners are not bound to a this value.";
     }
     if (source === "compiler-feature:perf_hooks.histogram") {
       return "The event-loop histogram is disposable: [Symbol.dispose] disables it and answers nothing, so a `using` declaration disables it when the scope ends.";

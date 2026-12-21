@@ -53,6 +53,7 @@ import {
 } from "./lld.js";
 import { hugeTextLinkerArgs, rewriteHugeTextExecutable } from "./huge-text.js";
 import { systemLibraryLinkerArgs } from "./link-plan-core.js";
+import { wrapWasiComponent } from "./wasi-component.js";
 import {
   createDarwinDebugSymbols,
   installDarwinDebugSymbols,
@@ -939,6 +940,16 @@ export async function linkNativeExecutable(
     if (writesLinkMap) {
       const refusal = staticExecutableRefusal(plan.target, true, await readFile(linkMap, "utf8"));
       if (refusal !== null) throw new NativeCodegenError("SC3002", refusal);
+    }
+    // A component target links exactly like its core target, then wraps the
+    // linked module before anything observes or caches the output, so the
+    // executable cache stores the component rather than the core module.
+    if (plan.wasiComponent !== undefined) {
+      await wrapWasiComponent({
+        pack: plan.runtimePack,
+        kind: plan.wasiComponent,
+        modulePath: privateOut,
+      });
     }
     if (plan.darwinDebugSymbols) {
       try {

@@ -396,6 +396,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.compile",
   "wasm.validate",
   "wasm.instantiate",
+  "wasm.compileStreaming",
+  "wasm.instantiateStreaming",
   "wasm.moduleNew",
   "wasm.instanceNew",
   "wasm.errorNew",
@@ -410,6 +412,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.moduleCustomSections",
   "wasm.valueOf",
   "wasm.suspendingNew",
+  "wasm.setSuspendingReader",
   "wasm.promising",
   "wasm.notConstructor",
   "events.addAbortListener",
@@ -480,6 +483,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // URL, a RegExp) throws the 'not supported yet' Error.
   "insp.dyn",
   "insp.dynS",
+  "insp.promiseFulfilled",
+  "insp.promiseRejected",
   // %s converts its argument with String(value) or renders it, and both can
   // throw (a program conversion, an inspect refusal): the NULL answer with
   // the exception pending must not be read as text.
@@ -800,6 +805,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http2.sessionSettingsDynCb",
   "http2.sessionOnSettingsDyn",
   "http2.sessionSetLocalWindowSize",
+  "http2.serverUpdateSettings",
   "http2.sessionPing",
   "http2.sessionPingPayload",
   "http2.getPackedSettings",

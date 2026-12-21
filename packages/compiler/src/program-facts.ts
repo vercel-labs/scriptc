@@ -164,6 +164,18 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["namesWebStreamClass"],
   },
   {
+    name: "names-urlpattern",
+    file: `${SRC}/frontend/lowering/global-values.ts`,
+    symbol: "programNamesUrlPattern",
+    source: "symbols",
+    scope: "program",
+    setBy: "a reference to the global URLPattern class in a JavaScript source",
+    gates: "computed reads of the global object answer URLPattern, which links scr_urlpattern.c",
+    narrower: "the name read",
+    tracked: null,
+    lowererFields: ["namesUrlPattern"],
+  },
+  {
     name: "uses-compression-streams",
     file: `${SRC}/frontend/lowering/builtins/web-streams-dyn.ts`,
     symbol: "programUsesCompressionStreams",
@@ -369,7 +381,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     source: "types",
     scope: "program",
     setBy:
-      "a JavaScript write, delete, definition or integrity call on a typed handle (a stream, a socket, a Map and the like)",
+      "a JavaScript write, delete, definition or integrity call on a typed handle (a stream, a socket, a Map and the like), or a write through a dynamic value, a delete of a seeded own property, or an own-name walk or reflective delete with a receiver the census cannot type, in a program that builds a cipher, DiffieHellman or ECDH handle",
     gates:
       "typed handle receivers of the granted classes are boxed into their checked-dynamic value",
     narrower: "per handle class already; per value needs a table on the handle",
@@ -964,6 +976,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     1,
     "names-web-stream-class",
   ),
+  decides("frontend/lowering/global-values.ts#programNamesUrlPattern", 1, "names-urlpattern"),
   decides(
     "frontend/lowering/builtins/web-streams-dyn.ts#programUsesTypedWebStreams",
     1,

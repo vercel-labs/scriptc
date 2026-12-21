@@ -93,7 +93,7 @@ export function resolveImportMetaRuntime(
   if (refusal !== null) {
     return {
       ok: false,
-      error: { name: "Error", code: refusal.code, message: refusal.message },
+      error: { name: refusal.errorName ?? "Error", code: refusal.code, message: refusal.message },
     };
   }
   return null;

@@ -10,7 +10,7 @@ import {
   type IrStmt,
   type IrType,
 } from "../../ir/ir.js";
-import { analyzeIntegerRanges } from "../../ir/integer-ranges.js";
+import { analyzeIntegerRanges, analyzeLoopSubtreeRanges } from "../../ir/integer-ranges.js";
 import { matchIntegerCountedForLoop, matchIntegerPairedForLoop } from "../../ir/integer-loops.js";
 import { findInitializedByteLoopBindings } from "./byte-windows.js";
 import { matchBytesLoopVersion, type BytesLoopVersion } from "./bytes-loop-versions.js";
@@ -1116,4 +1116,37 @@ test("a two-counter loop versions the typed arrays it indexes at either counter"
   // The fast copy keeps only the `src[i + 1]` check, and no second guard.
   expect(fast.match(/bytes\.index\.invalid\d+:/g)).toHaveLength(1);
   expect(fast).not.toContain("counted.fast");
+});
+
+// The seeded pass substitutes a local's initializer only when nothing else in the loop, at any
+// depth, writes it. A typed-array-derived index reassigned in a conditional is two values, so the
+// access it indexes keeps its bounds check.
+test("a typed-array index reassigned in a conditional keeps its bounds check", () => {
+  const u8s: IrType = { kind: "bytes", elem: "u8" };
+  const read = get(ref("bytes", u8s), ref("i"));
+  const at = ref("at");
+  const loop = counted([
+    { kind: "varDecl", localId: "at", init: read, loc },
+    {
+      kind: "if",
+      cond: bin(">", ref("k"), num(0)),
+      then: [{ kind: "assign", localId: "at", value: ref("k"), loc }],
+      else_: null,
+      loc,
+    },
+    set(ref("out", f64s), at, num(1)),
+  ]);
+  const kernel = fn([loop], [local("at", F64, true), local("bytes", u8s)]);
+  const locals = new Map(kernel.locals.map((l) => [l.id, l]));
+  const seeded = analyzeLoopSubtreeRanges(loop, new Map(), new Set([read]), locals);
+  expect(seeded.has(at)).toBe(false);
+  // Without the write, the read's element range is what the index holds.
+  const plain = counted([
+    { kind: "varDecl", localId: "at", init: read, loc },
+    set(ref("out", f64s), at, num(1)),
+  ]);
+  const plainKernel = fn([plain], [local("at", F64), local("bytes", u8s)]);
+  const plainLocals = new Map(plainKernel.locals.map((l) => [l.id, l]));
+  const seededPlain = analyzeLoopSubtreeRanges(plain, new Map(), new Set([read]), plainLocals);
+  expect(seededPlain.get(at)).toEqual({ min: 0, max: 255 });
 });

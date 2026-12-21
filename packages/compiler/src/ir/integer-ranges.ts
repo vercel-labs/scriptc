@@ -1259,8 +1259,16 @@ export function analyzeLoopSubtreeRanges(
   const noteExpr = (e: IrExpr): void => {
     if (e.kind === "assignExpr" || e.kind === "incDec") drop(e.localId);
   };
-  const collectExpr = (e: IrExpr): boolean => (noteExpr(e), true);
-  const collectStmt = (s: IrStmt): boolean => (noteStmt(s), true);
+  const collectExpr = (e: IrExpr): boolean => {
+    noteExpr(e);
+    // A write can sit at any depth: in a nested block, a conditional, a loop, or an expression.
+    // The collection walks all of them before a local is treated as written once.
+    return everyExprChild(e, collectExpr, collectStmt);
+  };
+  const collectStmt = (s: IrStmt): boolean => {
+    noteStmt(s);
+    return everyStmtChild(s, collectExpr, collectStmt);
+  };
   everyStmtChild(loop, collectExpr, collectStmt);
 
   const memo = new Map<IrExpr, IntegerRange | null>();

@@ -246,6 +246,41 @@ static void revoke_in_trap_getter_test(void) {
   review_pair = NULL;
 }
 
+/* ── (9) isPrototypeOf's walk across a handler accessor that revokes ──── */
+
+/* The walk reads the handler's getPrototypeOf member to decide whether the
+ * trap runs. That read can be an accessor whose getter revokes the Proxy the
+ * walk is comparing, and the walk must notice before it reads the target it
+ * no longer has: Node validates the revoked Proxy and throws. */
+static void is_prototype_of_across_trap_getter_test(void) {
+  ScrDyn *target = make_obj();
+  ScrDyn *handler = make_obj();
+  {
+    ScrDyn *descriptor = make_obj();
+    set_member(descriptor, "get", make_func(getter_revokes, 0, "get"));
+    set_member(descriptor, "configurable", scr_dyn_new_bool(true));
+    ScrStr *key = S("getPrototypeOf");
+    define_member(handler, scr_dyn_new_str(key), descriptor);
+    scr_str_release(key);
+    check(!scr_exc_pending(), "the handler takes the accessor");
+  }
+  review_pair = scr_dyn_proxy_revocable(target, handler);
+  scr_dyn_release(handler);
+  scr_dyn_release(target);
+  ScrDyn *proxy = running_proxy();
+  ScrDyn *receiver = scr_dyn_object_prototype();
+  ScrDyn *answer = scr_dyn_is_prototype_of(receiver, proxy);
+  check(answer == NULL && scr_exc_pending(),
+        "the walk whose handler revoked mid-read reports Node's TypeError");
+  scr_dyn_release(answer);
+  scr_exc_print_uncaught();
+  scr_exc_clear();
+  scr_dyn_release(receiver);
+  scr_dyn_release(proxy);
+  scr_dyn_release(review_pair);
+  review_pair = NULL;
+}
+
 /* ── (6) a numeric definition key ─────────────────────────────────────── */
 
 static int define_key_is_string = -1;
@@ -387,6 +422,7 @@ int main(int argc, char **argv) {
   } cases[] = {
     {"own-keys", own_keys_across_nested_target_test},
     {"get-prototype", get_prototype_across_trap_test},
+    {"prototype-revoke", is_prototype_of_across_trap_getter_test},
     {"trap-getter", revoke_in_trap_getter_test},
     {"numeric-key", numeric_definition_key_test},
     {"symbol-descriptor", nested_symbol_descriptor_test},

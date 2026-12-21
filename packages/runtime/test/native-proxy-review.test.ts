@@ -16,6 +16,8 @@ const bin = join(testDir, "build", "test_native_proxy_review");
 const SOURCES = [
   "scr_dyn_proxy.c",
   "scr_dyn_proxy_ops.c",
+  "scr_dyn_invoke.c",
+  "scr_async_dyn.c",
   "scr_dyn_class_test.c",
   "scr_bigint.c",
   "scr_string.c",
@@ -130,5 +132,16 @@ test("a nested revoked callable Proxy has no call kind and cannot be called", as
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe(
     [`Uncaught TypeError: Cannot perform 'apply' on a proxy that has been revoked`, ``].join("\n"),
+  );
+});
+
+test("isPrototypeOf's walk notices a handler accessor that revokes it", async () => {
+  const { stdout, stderr } = await runCase("prototype-revoke");
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe(
+    [
+      `Uncaught TypeError: Cannot perform 'getPrototypeOf' on a proxy that has been revoked`,
+      ``,
+    ].join("\n"),
   );
 });

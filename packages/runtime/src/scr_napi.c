@@ -1490,6 +1490,17 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
       size_t length = scr_dyn_typed_ref_length(target);
       if (length != SIZE_MAX) return scr_dyn_new_num((double)length);
     }
+    /* An index read of a live array capsule answers the one element the
+     * array holds, the same way napi_get_element does. Reading it through
+     * the view the capsule builds rebuilt the whole array for every index,
+     * which made an addon's read loop over a compiled array quadratic. */
+    if (scr_dyn_typed_ref_array_ops(target) != NULL) {
+      size_t index = 0;
+      if (scr_dyn_arr_index_key(name->data, name->len, &index)) {
+        ScrDyn *element = scr_dyn_typed_ref_element(target, index);
+        if (element != NULL) return element; /* +1, as the caller expects */
+      }
+    }
     return scr_dyn_option_read(target, name->data, name->len);
   }
   return scr_dyn_obj_read(target, name->data, name->len);
@@ -2776,6 +2787,10 @@ typedef struct ScrNapiBytesFinalizer {
   void *finalize_hint;
   struct ScrNapiBytesFinalizer *next;
   struct ScrNapiBytesFinalizer *prev;
+  /* The next finalizer registered on the same buffer or store. The bucket
+   * links above are the registry's own chain for teardown; this one belongs
+   * to the address index, so a disposal walks only its own records. */
+  struct ScrNapiBytesFinalizer *same;
 } ScrNapiBytesFinalizer;
 
 typedef struct ScrNapiDetachedAb {
@@ -2792,6 +2807,126 @@ static SCR_TL ScrNapiBytesFinalizer *scr_napi_bytes_buckets[SCR_NAPI_BYTES_BUCKE
 static size_t scr_napi_bytes_bucket(const ScrBytes *b) {
   return ((uintptr_t)b >> 4) % SCR_NAPI_BYTES_BUCKETS;
 }
+
+/* The registry of external finalizers, keyed by the address they were
+ * registered on. The bucket lists above exist for teardown and for the O(1)
+ * unlink; finding a buffer's own records through them meant walking a chain
+ * that grows with every live external buffer, so releasing n bufs cost n
+ * times the registry. This index answers that lookup in one probe.
+ *
+ * Open addressing with linear probing and backward-shift deletion keeps the
+ * table dense without tombstones. It is a cache of the bucket lists, never
+ * their owner: every record is unlinked from its bucket before the index
+ * entry goes away. */
+typedef struct {
+  const void *key; /* NULL marks an empty slot */
+  ScrNapiBytesFinalizer *head;
+} ScrNapiFinalizerSlot;
+
+typedef struct {
+  ScrNapiFinalizerSlot *slots;
+  size_t cap; /* a power of two, 0 when nothing was registered */
+  size_t count;
+} ScrNapiFinalizerIndex;
+
+static size_t scr_napi_finalizer_home(const void *key, size_t cap) {
+  uintptr_t h = (uintptr_t)key >> 4;
+  h *= (uintptr_t)UINT32_C(2654435761);
+  return (size_t)(h >> 8) & (cap - 1);
+}
+
+static ScrNapiFinalizerSlot *scr_napi_finalizer_find(ScrNapiFinalizerIndex *index,
+                                                     const void *key) {
+  if (index->cap == 0) return NULL;
+  for (size_t i = scr_napi_finalizer_home(key, index->cap);; i = (i + 1) & (index->cap - 1)) {
+    ScrNapiFinalizerSlot *slot = &index->slots[i];
+    if (slot->key == NULL) return NULL;
+    if (slot->key == key) return slot;
+  }
+}
+
+/* Removes slot `i` and shifts the rest of its probe run back, so a lookup
+ * still stops at a NULL. */
+static void scr_napi_finalizer_delete_slot(ScrNapiFinalizerIndex *index, size_t i) {
+  size_t cap = index->cap;
+  for (;;) {
+    index->slots[i].key = NULL;
+    index->slots[i].head = NULL;
+    size_t j = i;
+    for (;;) {
+      j = (j + 1) & (cap - 1);
+      if (index->slots[j].key == NULL) return;
+      size_t home = scr_napi_finalizer_home(index->slots[j].key, cap);
+      /* `j` may take the hole when its home is not between `i` and `j`. */
+      if ((i <= j) ? (home <= i || home > j) : (home <= i && home > j)) {
+        index->slots[i] = index->slots[j];
+        i = j;
+        break;
+      }
+    }
+  }
+}
+
+static bool scr_napi_finalizer_index_grow(ScrNapiFinalizerIndex *index) {
+  size_t cap = index->cap == 0 ? 64 : index->cap * 2;
+  ScrNapiFinalizerSlot *grown = (ScrNapiFinalizerSlot *)calloc(cap, sizeof *grown);
+  if (grown == NULL) return false;
+  for (size_t i = 0; i < index->cap; i++) {
+    const void *key = index->slots[i].key;
+    if (key == NULL) continue;
+    size_t at = scr_napi_finalizer_home(key, cap);
+    while (grown[at].key != NULL) at = (at + 1) & (cap - 1);
+    grown[at] = index->slots[i];
+  }
+  free(index->slots);
+  index->slots = grown;
+  index->cap = cap;
+  return true;
+}
+
+static bool scr_napi_finalizer_index_add(ScrNapiFinalizerIndex *index,
+                                         ScrNapiBytesFinalizer *f) {
+  const void *key = f->bytes != NULL ? (const void *)f->bytes : (const void *)f->shared;
+  ScrNapiFinalizerSlot *slot = scr_napi_finalizer_find(index, key);
+  if (slot != NULL) {
+    f->same = slot->head;
+    slot->head = f;
+    return true;
+  }
+  if (index->cap == 0 || (index->count + 1) * 2 > index->cap) {
+    if (!scr_napi_finalizer_index_grow(index)) return false;
+  }
+  size_t at = scr_napi_finalizer_home(key, index->cap);
+  while (index->slots[at].key != NULL) at = (at + 1) & (index->cap - 1);
+  index->slots[at].key = key;
+  index->slots[at].head = f;
+  f->same = NULL;
+  index->count++;
+  return true;
+}
+
+/* Detaches every finalizer registered on `key`, newest first, and drops the
+ * index entry. NULL when none was registered. */
+static ScrNapiBytesFinalizer *scr_napi_finalizer_index_take(ScrNapiFinalizerIndex *index,
+                                                           const void *key) {
+  ScrNapiFinalizerSlot *slot = scr_napi_finalizer_find(index, key);
+  if (slot == NULL) return NULL;
+  ScrNapiBytesFinalizer *head = slot->head;
+  scr_napi_finalizer_delete_slot(index, (size_t)(slot - index->slots));
+  index->count--;
+  return head;
+}
+
+static void scr_napi_finalizer_index_free(ScrNapiFinalizerIndex *index) {
+  free(index->slots);
+  index->slots = NULL;
+  index->cap = 0;
+  index->count = 0;
+}
+
+/* The buffers' index is per thread (their storages are), the shared stores'
+ * is process-wide under the shared lock. */
+static SCR_TL ScrNapiFinalizerIndex scr_napi_bytes_index;
 /* External shared buffers outlive the wrapper they came from: structured
  * clones and workers keep the store, so its deleter belongs to the store's
  * reference count. The last release may run on any thread, so this list and
@@ -2804,6 +2939,11 @@ static ScrNapiBytesFinalizer *scr_napi_shared_buckets[SCR_NAPI_SHARED_BUCKETS];
 static size_t scr_napi_shared_bucket(const ScrSharedBytes *storage) {
   return ((uintptr_t)storage >> 4) % SCR_NAPI_SHARED_BUCKETS;
 }
+
+/* The shared stores' finalizers, keyed by the store address under the same
+ * lock as their buckets: a store's last release looks up its own records
+ * instead of walking every shared buffer's finalizers. */
+static ScrNapiFinalizerIndex scr_napi_shared_index;
 #if defined(_WIN32)
 static SRWLOCK scr_napi_shared_lock = SRWLOCK_INIT;
 #define SCR_NAPI_SHARED_LOCK() AcquireSRWLockExclusive(&scr_napi_shared_lock)
@@ -2828,17 +2968,13 @@ static void scr_napi_unlink_bytes_finalizer(ScrNapiBytesFinalizer *f) {
 static ScrNapiBytesFinalizer *scr_napi_take_shared_finalizers(ScrSharedBytes *storage) {
   ScrNapiBytesFinalizer *due = NULL;
   SCR_NAPI_SHARED_LOCK();
-  ScrNapiBytesFinalizer **head = &scr_napi_shared_buckets[scr_napi_shared_bucket(storage)];
-  for (ScrNapiBytesFinalizer *f = *head; f != NULL;) {
-    ScrNapiBytesFinalizer *next = f->next;
-    if (f->shared == storage) {
-      if (f->prev) f->prev->next = f->next;
-      else *head = f->next;
-      if (f->next) f->next->prev = f->prev;
-      f->next = due;
-      f->prev = NULL;
-      due = f;
-    }
+  for (ScrNapiBytesFinalizer *f = scr_napi_finalizer_index_take(&scr_napi_shared_index, storage);
+       f != NULL;) {
+    ScrNapiBytesFinalizer *next = f->same;
+    scr_napi_unlink_bytes_finalizer(f);
+    f->next = due;
+    f->prev = NULL;
+    due = f;
     f = next;
   }
   SCR_NAPI_SHARED_UNLOCK();
@@ -2879,6 +3015,8 @@ static void scr_napi_flush_bytes_finalizers(void) {
       scr_napi_run_finalizer(f);
     }
   }
+  /* The records are gone, so the index that named them is empty. */
+  scr_napi_finalizer_index_free(&scr_napi_bytes_index);
 }
 
 static bool scr_napi_is_ab_detached_local(const ScrBytes *b) {
@@ -2914,19 +3052,13 @@ static bool scr_napi_view_detached(const ScrBytes *view) {
 
 static void scr_napi_on_bytes_dispose(ScrBytes *b) {
   scr_napi_clear_detached_ab(b);
-  ScrNapiBytesFinalizer *due = NULL;
-  for (ScrNapiBytesFinalizer *f = scr_napi_bytes_buckets[scr_napi_bytes_bucket(b)]; f != NULL;) {
-    ScrNapiBytesFinalizer *next = f->next;
-    if (f->bytes == b) {
-      scr_napi_unlink_bytes_finalizer(f);
-      f->next = due;
-      due = f;
-    }
-    f = next;
-  }
+  /* The index names this buffer's own records, so the release pays for what
+   * was registered on it and not for every external buffer still live. */
+  ScrNapiBytesFinalizer *due = scr_napi_finalizer_index_take(&scr_napi_bytes_index, b);
   while (due != NULL) {
     ScrNapiBytesFinalizer *f = due;
-    due = f->next;
+    due = f->same;
+    scr_napi_unlink_bytes_finalizer(f);
     scr_napi_run_finalizer(f);
   }
 }
@@ -2947,6 +3079,11 @@ static bool scr_napi_register_bytes_finalizer(ScrBytes *b, napi_env env, void *d
   f->next = *head;
   if (*head != NULL) (*head)->prev = f;
   *head = f;
+  if (!scr_napi_finalizer_index_add(&scr_napi_bytes_index, f)) {
+    scr_napi_unlink_bytes_finalizer(f);
+    free(f);
+    return false;
+  }
   scr_napi_bytes_dispose_hook = scr_napi_on_bytes_dispose;
   return true;
 }
@@ -2971,6 +3108,12 @@ static bool scr_napi_register_shared_finalizer(ScrSharedBytes *storage, node_api
   f->next = *head;
   if (*head != NULL) (*head)->prev = f;
   *head = f;
+  if (!scr_napi_finalizer_index_add(&scr_napi_shared_index, f)) {
+    scr_napi_unlink_bytes_finalizer(f);
+    SCR_NAPI_SHARED_UNLOCK();
+    free(f);
+    return false;
+  }
   SCR_NAPI_SHARED_UNLOCK();
   return true;
 }
@@ -3081,13 +3224,25 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_arraybuffer(
   if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
   if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrBytes *b = scr_bytes_from_external(external_data, byte_length);
-  if (!scr_napi_register_bytes_finalizer(b, env, external_data, finalize_cb, NULL, finalize_hint)) {
-    scr_bytes_release(b);
-    return scr_napi_set_last_error(env, napi_generic_failure);
-  }
   ScrDyn *ab = scr_array_buffer_from_bytes(b);
   scr_bytes_release(b);
-  return scr_napi_return_value(env, ab, result);
+  /* The handle is taken before the finalizer is registered, so a handle-scope
+   * allocation failure never runs it: the creation failed, the caller still
+   * owns `external_data`, and it frees it, as it does in Node. Registering
+   * first would free that memory here and the caller would free it again. */
+  napi_value handle = scr_napi_take(env, ab);
+  if (handle == NULL) {
+    *result = NULL;
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  if (!scr_napi_register_bytes_finalizer(b, env, external_data, finalize_cb, NULL, finalize_hint)) {
+    /* No record could be allocated. The failure leaves the memory its own,
+     * and the empty length keeps the handle the scope holds from reading it. */
+    b->len = 0;
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  *result = handle;
+  return scr_napi_clear_last_error(env);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_arraybuffer_info(napi_env env,
@@ -3190,13 +3345,21 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_external_sharedarrayb
   if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
   if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrBytes *b = scr_bytes_new_external_shared(external_data, byte_length);
-  if (!scr_napi_register_shared_finalizer(b->shared, finalize_cb, external_data, finalize_hint)) {
-    scr_bytes_release(b);
-    return scr_napi_set_last_error(env, napi_generic_failure);
-  }
   ScrDyn *sab = scr_array_buffer_from_bytes(b);
   scr_bytes_release(b);
-  return scr_napi_return_value(env, sab, result);
+  /* The same order as the other external creators: a handle-scope failure
+   * must not have registered the store's deleter yet. */
+  napi_value handle = scr_napi_take(env, sab);
+  if (handle == NULL) {
+    *result = NULL;
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  if (!scr_napi_register_shared_finalizer(b->shared, finalize_cb, external_data, finalize_hint)) {
+    b->len = 0;
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  *result = handle;
+  return scr_napi_clear_last_error(env);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_is_typedarray(napi_env env, napi_value value,
@@ -3355,13 +3518,21 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_buffer(
   if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrBytes *b = scr_bytes_from_external(data, length);
   b->is_buffer = true;
-  if (!scr_napi_register_bytes_finalizer(b, env, data, finalize_cb, NULL, finalize_hint)) {
-    scr_bytes_release(b);
-    return scr_napi_set_last_error(env, napi_generic_failure);
-  }
   ScrDyn *out = scr_dyn_new_bytes(b);
   scr_bytes_release(b);
-  return scr_napi_return_value(env, out, result);
+  /* As in napi_create_external_arraybuffer: the handle comes first, so a
+   * handle-scope allocation failure leaves `data` to its owner. */
+  napi_value handle = scr_napi_take(env, out);
+  if (handle == NULL) {
+    *result = NULL;
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  if (!scr_napi_register_bytes_finalizer(b, env, data, finalize_cb, NULL, finalize_hint)) {
+    b->len = 0;
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  *result = handle;
+  return scr_napi_clear_last_error(env);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_buffer_copy(napi_env env, size_t length,

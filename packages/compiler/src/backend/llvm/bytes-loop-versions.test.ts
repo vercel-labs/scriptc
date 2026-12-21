@@ -10,7 +10,11 @@ import {
   type IrStmt,
   type IrType,
 } from "../../ir/ir.js";
-import { analyzeIntegerRanges, analyzeLoopSubtreeRanges } from "../../ir/integer-ranges.js";
+import {
+  analyzeIntegerRanges,
+  analyzeLoopSubtreeRanges,
+  loopReadRanges,
+} from "../../ir/integer-ranges.js";
 import { matchIntegerCountedForLoop, matchIntegerPairedForLoop } from "../../ir/integer-loops.js";
 import { findInitializedByteLoopBindings } from "./byte-windows.js";
 import { matchBytesLoopVersion, type BytesLoopVersion } from "./bytes-loop-versions.js";
@@ -1116,6 +1120,71 @@ test("a two-counter loop versions the typed arrays it indexes at either counter"
   // The fast copy keeps only the `src[i + 1]` check, and no second guard.
   expect(fast.match(/bytes\.index\.invalid\d+:/g)).toHaveLength(1);
   expect(fast).not.toContain("counted.fast");
+});
+
+// A write between a range fact and the loop makes a later value anything. The seeded pass runs
+// on facts the loop's own reads agree on, so a fact from before the loop never proves a later
+// write.
+test("a range proved before the loop's own write does not seed the fast copy", () => {
+  // let off = 0; const seen = off; off = k; for (let i = 0; i < n; i++) out[off] = src[i]
+  const loop = counted([
+    { kind: "varDecl", localId: "v", init: get(ref("src", f64s), ref("i")), loc },
+    set(ref("out", f64s), ref("off"), ref("v")),
+  ]);
+  const kernel = fn(
+    [
+      { kind: "varDecl", localId: "off", init: num(0), loc },
+      { kind: "varDecl", localId: "seen", init: ref("off"), loc },
+      { kind: "assign", localId: "off", value: ref("k"), loc },
+      loop,
+    ],
+    [local("off", F64, true), local("seen", F64), local("v", F64)],
+  );
+  const facts = analyzeIntegerRanges(kernel);
+  // The fact the old seeding reached for is there, on the read before the write.
+  const stale = [...facts].filter(
+    ([node, range]) => node.kind === "varRef" && node.localId === "off" && range?.max === 0,
+  );
+  expect(stale).toHaveLength(1);
+  // The loop's own reads carry no range for `off`, so nothing seeds it and a range from before
+  // the write can never stand for the value the access reads.
+  expect(loopReadRanges(loop, facts).has("off")).toBe(false);
+  // `i` is proven by the loop itself, so it still seeds.
+  expect(loopReadRanges(loop, facts).get("i")).toEqual({ min: 0, max: 2 ** 53 });
+});
+
+test("a range narrowed only in an unrelated branch does not seed the fast copy", () => {
+  // let off = k; if (off < 4) { seen = off; } for (let i = 0; i < n; i++) out[i + off] = 1
+  const loop = counted([set(ref("out", f64s), bin("+", ref("i"), ref("off")), num(1))]);
+  const kernel = fn(
+    [
+      { kind: "varDecl", localId: "off", init: ref("k"), loc },
+      {
+        kind: "if",
+        cond: { kind: "bin", op: "<", left: ref("off"), right: num(4), type: BOOL, loc },
+        then: [{ kind: "varDecl", localId: "seen", init: ref("off"), loc }],
+        else_: null,
+        loc,
+      },
+      loop,
+    ],
+    [local("off", F64, true), local("seen", F64)],
+  );
+  // The branch holds a narrower `off`, and the loop holds an unproven one: no range seeds it.
+  expect(loopReadRanges(loop, analyzeIntegerRanges(kernel)).has("off")).toBe(false);
+  // A value the loop itself reads with one range does seed it.
+  const fixed = fn(
+    [
+      { kind: "varDecl", localId: "off", init: num(0), loc },
+      counted([set(ref("out", f64s), bin("+", ref("i"), ref("off")), num(1))]),
+    ],
+    [local("off", F64, true)],
+  );
+  const fixedLoop = fixed.body[1] as IrStmt & { kind: "for" };
+  expect(loopReadRanges(fixedLoop, analyzeIntegerRanges(fixed)).get("off")).toEqual({
+    min: 0,
+    max: 0,
+  });
 });
 
 // The seeded pass substitutes a local's initializer only when nothing else in the loop, at any

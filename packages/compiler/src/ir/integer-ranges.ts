@@ -1339,3 +1339,35 @@ export function analyzeLoopSubtreeRanges(
   for (const [node, range] of memo) if (range !== null) ranges.set(node, range);
   return ranges;
 }
+/** The range the loop's own reads agree on for each binding they read, and nothing for a binding
+ *  one of those reads has no range for.
+ *
+ * A fact attached to an expression inside the loop holds on every pass, so the ranges the loop's
+ * reads share bound each of them in the fast copy. A fact from outside does not: a write between
+ * it and the loop, or inside the loop, makes the value anything, and seeding from the older fact
+ * would drop the check that write made necessary. */
+export function loopReadRanges(loop: IrStmt, ranges: IntegerRanges): Map<string, IntegerRange> {
+  const agreed = new Map<string, IntegerRange | null>();
+  const read = (e: IrExpr): boolean => {
+    if (e.kind === "varRef") {
+      const range = ranges.get(e) ?? null;
+      if (!agreed.has(e.localId)) agreed.set(e.localId, range);
+      else {
+        const known = agreed.get(e.localId)!;
+        agreed.set(
+          e.localId,
+          known === null || range === null
+            ? null
+            : { min: Math.max(known.min, range.min), max: Math.min(known.max, range.max) },
+        );
+      }
+    }
+    return everyExprChild(e, read, stmt);
+  };
+  const stmt = (s: IrStmt): boolean => everyStmtChild(s, read, stmt);
+  everyStmtChild(loop, read, stmt);
+  const result = new Map<string, IntegerRange>();
+  for (const [id, range] of agreed)
+    if (range !== null && range.min <= range.max) result.set(id, range);
+  return result;
+}

@@ -956,6 +956,10 @@ static void qs_append_field(QsBuf *fields, const ScrStr *ks, const char *eq_b, s
   qb_append(fields, eq_b, eq_len);
 }
 
+static bool qs_sep_plain_primitive(const ScrDyn *d) {
+  return d->kind == SCR_DYN_NUM || d->kind == SCR_DYN_BOOL || d->kind == SCR_DYN_BIGINT;
+}
+
 /* Node's encodeStringified loop over one object: a capsule's keys come from
  * a view and its values from the capsule as the loop reaches them, with an
  * array's length read after the key's eq conversion and before the first
@@ -979,8 +983,8 @@ static ScrStr *qs_stringify_run(const ScrDyn *obj, const QsSepPair *args) {
   }
 
   const bool live_sep =
-      (args->sep.live && scr_dyn_truthy(args->sep.live) && args->sep.live->kind != SCR_DYN_STR) ||
-      (args->eq.live && scr_dyn_truthy(args->eq.live) && args->eq.live->kind != SCR_DYN_STR);
+      (args->sep.live && scr_dyn_truthy(args->sep.live) && !qs_sep_plain_primitive(args->sep.live)) ||
+      (args->eq.live && scr_dyn_truthy(args->eq.live) && !qs_sep_plain_primitive(args->eq.live));
   const ScrDyn *read_from = live_sep ? obj : keys_from;
   QsBuf fields;
   qb_init(&fields);
@@ -1038,7 +1042,7 @@ static ScrStr *qs_stringify_run(const ScrDyn *obj, const QsSepPair *args) {
             goto key_done;
           }
           qs_append_field(&fields, ks, eq_b, eq_len);
-          ScrDyn *item = member_view ? qs_element(v, j) : scr_dyn_arr_at(v, (double)j);
+          ScrDyn *item = scr_dyn_arr_at(member_view ? member_view : v, (double)j);
           qs_stringify_value(&fields, item);
           scr_dyn_release(item);
           if (scr_exc_pending()) {

@@ -1365,6 +1365,13 @@
       "status": "static"
     },
     {
+      "id": "node-builtin.fs.dirDescriptors",
+      "kind": "node-builtin",
+      "name": "@scriptc/fs-dir descriptor operations",
+      "status": "static",
+      "note": "descriptor-relative open, child open, name listing and entry-kind read"
+    },
+    {
       "id": "node-builtin.fs.existsSync",
       "kind": "node-builtin",
       "name": "fs.existsSync",

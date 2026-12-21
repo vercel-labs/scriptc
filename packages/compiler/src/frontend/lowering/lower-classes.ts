@@ -10797,11 +10797,22 @@ export function lowerClassValueProperty(
     (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
   if (
     info &&
+    anyTyped &&
+    storedMember?.field !== undefined &&
+    staticOwnUpdatesBelow(lowerer, info, member)
+  ) {
+    lowerer.unsupported(
+      "SC1090",
+      expr,
+      `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
+    );
+  }
+  if (
+    info &&
     !privateName &&
     anyTyped &&
     storedMember?.field !== undefined &&
     !staticShadowBelow(info, member) &&
-    !staticOwnUpdatesBelow(lowerer, info, member) &&
     (ts.isIdentifier(recvNode) || recvNode.kind === ts.SyntaxKind.ThisKeyword)
   )
     return lowerer.coerceToExpected(

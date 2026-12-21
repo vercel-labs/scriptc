@@ -1227,7 +1227,10 @@ test("a typed-array index reassigned in a conditional keeps its bounds check", (
 test("a binding read on two paths seeds the join, never the intersection", () => {
   const first = ref("off");
   const second = ref("off");
-  const loop = counted([set(ref("out", f64s), bin("+", ref("i"), first), num(1)), set(ref("out", f64s), bin("+", ref("i"), second), num(1))]);
+  const loop = counted([
+    set(ref("out", f64s), bin("+", ref("i"), first), num(1)),
+    set(ref("out", f64s), bin("+", ref("i"), second), num(1)),
+  ]);
   const ranges = new Map<IrExpr, { min: number; max: number } | null>([
     [first, { min: 0, max: 100 }],
     [second, { min: 200, max: 300 }],

@@ -1349,7 +1349,9 @@ function widenReadRanges(
       known ? { min: Math.max(known.min, range.min), max: Math.min(known.max, range.max) } : range,
     );
   }
-  const seed = analyzeLoopSubtreeRanges(loop, entry, first.bounds, facts.locals);
+  const seed = analyzeLoopSubtreeRanges(loop, entry, first.bounds, facts.locals, {
+    proven: facts.ranges,
+  });
   if (seed.size === 0) return null;
   const merged = new Map(facts.ranges);
   for (const [node, range] of seed) {
@@ -1369,7 +1371,9 @@ function widenReadRanges(
   for (const node of first.bounds) if (!second.bounds.has(node)) return null;
   // The guard now also covers the reads the first one proved, so their
   // element ranges (and everything built from them) hold in the fast copy.
-  const seeded = analyzeLoopSubtreeRanges(loop, entry, second.bounds, facts.locals);
+  const seeded = analyzeLoopSubtreeRanges(loop, entry, second.bounds, facts.locals, {
+    proven: facts.ranges,
+  });
   const ranges = new Map(second.ranges);
   for (const source of [seed, seeded])
     for (const [node, range] of source) {

@@ -315,11 +315,7 @@ import {
 } from "./class-method-values.js";
 import { identifierReadSymbol } from "./surfaces.js";
 import { classStaticsSubtreeReadable } from "./class-static-tables.js";
-import {
-  staticFieldReadValue,
-  staticOwnMayExist,
-  staticOwnUpdatesBelow,
-} from "./static-own-properties.js";
+import { staticFieldReadValue, staticOwnUpdatesBelow } from "./static-own-properties.js";
 
 export function returnsOnlyThis(member: ts.MethodDeclaration): boolean {
   const body = member.body;
@@ -10911,14 +10907,7 @@ export function lowerClassValueProperty(
         `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
       );
     }
-    const value: IrExpr = staticOwnMayExist(lowerer, info, member)
-      ? staticFieldReadValue(lowerer, info, member, found, loc)
-      : {
-          kind: "varRef",
-          localId: found.field.globalId,
-          type: found.field.type,
-          loc,
-        };
+    const value = staticFieldReadValue(lowerer, info, member, found, loc);
     return found.field.runtimeOptional ? value : lowerer.maybeNarrow(value, expr);
   }
   return staticMethodValue(lowerer, found.declarer, member, found.method, expr, loc);

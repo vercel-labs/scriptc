@@ -244,6 +244,7 @@ import {
   INSPECT_CUSTOM_MEMBER,
   classSymbolKeyOf,
   classSymbolKeyOfSymbol,
+  isInspectCustomAccess,
   symbolFieldDisplayName,
   type ClassSymbolIdentity,
 } from "./symbol-fields.js";
@@ -1535,6 +1536,8 @@ export const RUNTIME_ERROR_PREFIX_FIELDS: readonly { name: string; type: IrType 
   // layout must mirror the header exactly: a subclass's first field lands
   // on this byte, so a bool field would otherwise set it.
   { name: "%errnoUndefined", type: BOOL },
+  { name: "%urlInput", type: STRING },
+  { name: "%urlBase", type: STRING },
 ];
 
 /** The builtin Error hierarchy
@@ -11177,7 +11180,7 @@ function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLi
  * `get:x` and `set:x`). A call on `base`'s class then dispatches on the
  * receiver; devirtualization turns it back into a direct call when no such
  * override is reachable. */
-function localOverrideBelow(
+export function localOverrideBelow(
   lowerer: Lowerer,
   base: ts.Node,
   name: string,
@@ -11201,8 +11204,9 @@ function localOverrideBelow(
               : ts.isSetAccessorDeclaration(m)) &&
           m.body !== undefined &&
           m.name !== undefined &&
-          (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) &&
-          m.name.text === member &&
+          (name === INSPECT_CUSTOM_MEMBER
+            ? ts.isComputedPropertyName(m.name) && isInspectCustomAccess(lowerer, m.name.expression)
+            : (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) && m.name.text === member) &&
           !ts.getModifiers(m)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
       ) || localOverrideBelow(lowerer, sub, name, visited),
   );

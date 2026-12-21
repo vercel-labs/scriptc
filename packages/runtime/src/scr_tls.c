@@ -100,6 +100,7 @@
 #endif
 
 #include "mbedtls/ctr_drbg.h"
+#include "mbedtls/dhm.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/error.h"
 #include "mbedtls/md.h"
@@ -5921,6 +5922,54 @@ static bool scr_tls_opt_read(const ScrDyn *opts, const char *key, size_t key_len
   return true;
 }
 
+static bool scr_tls_dhparam_dyn(const ScrDyn *v) {
+  if (v->kind == SCR_DYN_STR) {
+    if (v->v.str->len == 4 && memcmp(v->v.str->data, "auto", 4) == 0) return true;
+  } else if (v->kind != SCR_DYN_BYTES) {
+    scr_dyn_prop_type_fail("options.dhparam",
+                           "of type string or an instance of Buffer, TypedArray, or DataView", v);
+    return false;
+  }
+  bool view = v->kind == SCR_DYN_BYTES;
+  size_t len = view ? (size_t)scr_bytes_byte_len(v->v.bytes) : v->v.str->len;
+  unsigned char *material = malloc(len + 1);
+  if (material == NULL) scr_tls_oom();
+  if (view) scr_bytes_read(v->v.bytes, 0, material, len);
+  else memcpy(material, v->v.str->data, len);
+  material[len] = '\0';
+  static const char armor[] = "-----BEGIN";
+  bool armored = false;
+  for (size_t i = 0; !armored && i + sizeof armor - 1 <= len; i++)
+    armored = memcmp(material + i, armor, sizeof armor - 1) == 0;
+  mbedtls_dhm_context dhm;
+  mbedtls_dhm_init(&dhm);
+  int parsed = armored ? mbedtls_dhm_parse_dhm(&dhm, material, len + 1) : 0;
+  size_t bits = parsed == 0 ? mbedtls_dhm_get_bitlen(&dhm) : 0;
+  mbedtls_dhm_free(&dhm);
+  free(material);
+  if (!armored || parsed != 0) return true;
+  if (bits < 1024) {
+    static const char message[] = "DH parameter is less than 1024 bits";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_ARG_VALUE");
+    return false;
+  }
+  if (bits < 2048) {
+    static const char message[] = "Error setting temp DH parameter";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "ERR_CRYPTO_OPERATION_FAILED");
+    return false;
+  }
+  return true;
+}
+
+static bool scr_tls_dhparam_validate(const ScrDyn *opts) {
+  if (opts == NULL || opts->kind != SCR_DYN_OBJ) return true;
+  ScrDyn *v = NULL;
+  if (!scr_tls_opt_read(opts, "dhparam", 7, &v)) return false;
+  bool ok = v == NULL || v->kind == SCR_DYN_NULL || scr_tls_dhparam_dyn(v);
+  scr_dyn_release(v);
+  return ok;
+}
+
 static bool scr_tls_opts_validate(const ScrDyn *opts) {
   if (opts == NULL || opts->kind != SCR_DYN_OBJ) return true;
   static const char *const STR_OPTS[] = { "ciphers", "passphrase", "ecdhCurve", "sessionIdContext", NULL };
@@ -6152,6 +6201,7 @@ static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrByt
       return false;
     }
   }
+  if (!scr_tls_dhparam_validate(opts)) return false;
   /* Snapshot the member names before any getter runs. A getter may delete an
    * earlier member, and the delete compacts the record: an index taken
    * across the getter calls would then skip the member that slid into place

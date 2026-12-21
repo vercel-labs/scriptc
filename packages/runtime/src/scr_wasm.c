@@ -385,12 +385,18 @@ static ScrWasmSuspending *scr_wasm_suspending_of(const ScrDyn *v) {
   return scr_wasm_is_suspending(v) ? v->v.handle.ptr : NULL;
 }
 
-/* The program's class-thenable reader, registered once at startup by the
- * code that reads WebAssembly.Suspending as a value: a wrapper built from
- * that value has no call site to carry the reader, and a class instance
- * returned by its import keeps `then` on the prototype, which only the
- * compiled reader finds. */
+/* The program's class-thenable reader, registered once per script thread at
+ * startup by the code that reads WebAssembly.Suspending as a value: a wrapper
+ * built from that value has no call site to carry the reader, and a class
+ * instance returned by its import keeps `then` on the prototype, which only
+ * the compiled reader finds. The registration is thread-local because the
+ * reader belongs to the thread that made it: a worker registers its own at
+ * its startup, from its own heap. */
 static SCR_TL ScrDyn *scr_wasm_suspending_program_reader;
+/* Whether this thread's reader cleanup is on its exit stack. The cleanup
+ * clears it, matching scr_wasm_stack_accessor_cleanup, so a thread that is
+ * past its cleanup and registers again still frees what it stores. */
+static SCR_TL bool scr_wasm_suspending_reader_registered = false;
 
 /* A script thread's reader dies with the thread: a short-lived worker that
  * built a Suspending from the constructor value would otherwise lose the
@@ -398,13 +404,17 @@ static SCR_TL ScrDyn *scr_wasm_suspending_program_reader;
 static void scr_wasm_suspending_reader_cleanup(void) {
   scr_dyn_release(scr_wasm_suspending_program_reader);
   scr_wasm_suspending_program_reader = NULL;
+  scr_wasm_suspending_reader_registered = false;
 }
 
 void scr_wasm_set_suspending_reader(ScrDyn *reader) {
-  static SCR_TL bool registered;
-  if (!registered) {
-    registered = true;
-    scr_atexit(scr_wasm_suspending_reader_cleanup);
+  if (!scr_wasm_suspending_reader_registered) {
+    /* Without the exit cleanup a reader this thread stored would never be
+     * released, so a thread that cannot register one keeps its slot empty
+     * (the wrapper then adopts nothing, as it did before any registration)
+     * and the next call retries. */
+    if (scr_atexit(scr_wasm_suspending_reader_cleanup) != 0) return;
+    scr_wasm_suspending_reader_registered = true;
   }
   ScrDyn *kept = reader && scr_dyn_is_callable(reader) ? scr_dyn_retain(reader) : NULL;
   scr_dyn_release(scr_wasm_suspending_program_reader);

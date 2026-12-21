@@ -466,6 +466,20 @@ static bool scr_vt_within(const ScrVt *vt, const ScrVt *cls) {
   return cls->pre <= vt->pre && vt->pre <= cls->post;
 }
 
+/* True for a stream class's vtable: one of the five runtime classes itself,
+ * or a compiler-emitted subclass whose preorder number sits inside a stream
+ * class's stamped interval (the instanceof machinery). A runtime class's
+ * interval is stamped only when its class def rides the module, so the five
+ * are named before the intervals are asked. */
+static bool scr_stream_vt_is_stream(const ScrVt *vt) {
+  if (vt == &scr_readable_vt || vt == &scr_writable_vt || vt == &scr_duplex_vt ||
+      vt == &scr_transform_vt || vt == &scr_passthrough_vt)
+    return true;
+  return scr_vt_within(vt, &scr_readable_vt) || scr_vt_within(vt, &scr_writable_vt) ||
+         scr_vt_within(vt, &scr_duplex_vt) || scr_vt_within(vt, &scr_transform_vt) ||
+         scr_vt_within(vt, &scr_passthrough_vt);
+}
+
 /* True for one of the five runtime classes itself, false for a
  * compiler-emitted subclass (whose callbacks ride the machinery as
  * prototype wrappers rather than Node's own instance properties). */
@@ -481,14 +495,7 @@ static bool scr_stream_vt_is_runtime_class(const ScrStream *s) {
  * instanceof machinery). Duplex/Transform/PassThrough intervals nest
  * inside Readable's, so two tests cover the forest. */
 static bool scr_stream_is(const ScrEmitter *em) {
-  const ScrVt *vt = em->vt;
-  if (vt == &scr_readable_vt || vt == &scr_writable_vt || vt == &scr_duplex_vt ||
-      vt == &scr_transform_vt || vt == &scr_passthrough_vt) {
-    return true;
-  }
-  return scr_vt_within(vt, &scr_readable_vt) || scr_vt_within(vt, &scr_writable_vt) ||
-         scr_vt_within(vt, &scr_duplex_vt) || scr_vt_within(vt, &scr_transform_vt) ||
-         scr_vt_within(vt, &scr_passthrough_vt);
+  return scr_stream_vt_is_stream(em->vt);
 }
 
 /* Readable-buffer entry accessors: bytes chunks, strings once an
@@ -8463,13 +8470,15 @@ ScrDyn *scr_stream_read_dyn(ScrStream *s, ScrDyn *size) {
         static const char msg[] =
             "The value of \"size\" is out of range. It must be <= 1GiB. Received Infinity";
         scr_throw_error_msg_code(SCR_ERR_RANGE, msg, sizeof msg - 1, "ERR_OUT_OF_RANGE");
-        return scr_dyn_undefined();
+        return NULL;
       }
       /* -Infinity: a negative size reads nothing */
       n = -1.0;
     }
   } else n = scr_dyn_number_coerce(size);
-  if (scr_exc_pending()) return scr_dyn_undefined();
+  /* A refused size or a coercion that threw is the answer: NULL with the
+   * exception pending, never a value the caller would read as a chunk. */
+  if (scr_exc_pending()) return NULL;
   ScrEntryKind kind = SCR_ENTRY_BYTES;
   void *chunk = s->st->has_r ? scr_stream_read_n_kind(s, n, &kind) : NULL;
   if (!chunk) return scr_dyn_new_null();
@@ -10187,16 +10196,17 @@ ScrStream *scr_stream_of_handle(const ScrDyn *value) {
   return scr_handle_stream_build(ops, value->v.handle.ptr);
 }
 
-/* A boxed native stream (+1), or NULL for any other value. */
+/* A boxed native stream (+1), or NULL for any other value. A boxed stream of
+ * one of the five runtime classes is a stream even in a program whose class
+ * defs do not ride the module: those vtables carry no stamped interval, so
+ * naming them is what makes the box resolve. */
 static ScrStream *scr_stream_boxed(const ScrDyn *value) {
   if (value->kind != SCR_DYN_TYPED_REF || value->v.typed_ref.type_key_len <= 7 ||
       memcmp(value->v.typed_ref.type_key, "object:", 7) != 0)
     return NULL;
   ScrStream *stream = scr_dyn_typed_ref_unbox(value);
   const ScrVt *vt = scr_stream_vt_of(stream);
-  if (vt && ((vt->pre >= scr_readable_vt.pre && vt->pre <= scr_readable_vt.post) ||
-             (vt->pre >= scr_writable_vt.pre && vt->pre <= scr_writable_vt.post)))
-    return stream;
+  if (vt != NULL && scr_stream_vt_is_stream(vt)) return stream;
   value->v.typed_ref.release(stream);
   return NULL;
 }
@@ -10377,8 +10387,16 @@ static ScrDyn *scr_stream_dyn_call(ScrStream *stream, ScrDyn *self, const char *
       ? NULL : scr_stream_view_receiver(first);
     if (!scr_exc_pending()) {
       bool end = true;
-      if (argc > 1 && args[1]->kind != SCR_DYN_UNDEF) {
+      /* pipe's second argument is its options object; Node's unpipe takes only
+       * the destination, so nothing reads a second argument's members there. */
+      if (!strcmp(method, "pipe") && argc > 1 && args[1]->kind != SCR_DYN_UNDEF) {
+        /* A getter on the options object can throw: the pipe never runs and
+         * the answer is the exception, not a value built from a failed read. */
         ScrDyn *option = scr_dyn_obj_read(args[1], "end", 3);
+        if (option == NULL) {
+          scr_stream_release(destination);
+          return NULL;
+        }
         end = option->kind == SCR_DYN_UNDEF || scr_dyn_truthy(option);
         scr_dyn_release(option);
       }
@@ -10444,7 +10462,13 @@ static ScrDyn *scr_stream_dyn_call(ScrStream *stream, ScrDyn *self, const char *
     }
   } else if (!strcmp(method, "cork")) scr_stream_cork(stream);
   else if (!strcmp(method, "uncork")) scr_stream_uncork(stream);
-  if (!result && !scr_exc_pending()) result = self ? scr_dyn_retain(self) : scr_dyn_this_get();
+  /* One answer shape for every arm: a value with an exception pending is the
+   * exception, never a result the caller would use (bcs_method_call's rule). */
+  if (scr_exc_pending()) {
+    if (result) scr_dyn_release(result);
+    return NULL;
+  }
+  if (!result) result = self ? scr_dyn_retain(self) : scr_dyn_this_get();
   return result;
 }
 
@@ -10652,14 +10676,63 @@ static void scr_stream_view_hold(ScrDyn *view, ScrStream *stream) {
                   capsule);
 }
 
+/* A prototype method whose receiver holds no stream: Node's method reads the
+ * stream state its receiver carries, so a receiver with none throws there. The
+ * same TypeError is raised here, in the wording the runtime's other brand
+ * checks use (bm_incompatible in scr_dyn_builtin_methods.c and
+ * scr_set_incompatible in scr_dyn_collections.c), and a nullish receiver names
+ * the member it could not read, as Node's property read does. Answering a
+ * value with no exception pending is what a caller takes for a result, and the
+ * first use of that answer crashes the program. */
+void scr_stream_incompatible_receiver(const ScrDyn *self, const char *method, const char *owner) {
+  char message[160];
+  int len;
+  if (self->kind == SCR_DYN_UNDEF || self->kind == SCR_DYN_NULL) {
+    len = snprintf(message, sizeof message, "Cannot read properties of %s (reading '%s')",
+                   self->kind == SCR_DYN_NULL ? "null" : "undefined", method);
+  } else {
+    len = snprintf(message, sizeof message, "Method %s.prototype.%s called on incompatible receiver",
+                   owner, method);
+  }
+  /* A member name longer than the buffer keeps the text written, not the
+   * length it would have had. */
+  if (len < 0) len = 0;
+  else if ((size_t)len >= sizeof message) len = (int)sizeof message - 1;
+  scr_throw_error_msg(SCR_ERR_TYPE, message, (size_t)len);
+}
+
 /* A method of the shared readable prototype: it runs on the stream its
- * receiver holds, so one prototype serves every readable. */
+ * receiver holds, so one prototype serves every readable. A value that holds
+ * no stream is Node's incompatible receiver: every method here throws the
+ * TypeError above rather than answer NULL, which a borrowed method (the
+ * prototype's `read`, or Readable.prototype[Symbol.asyncDispose], called on
+ * another value) would otherwise hand the caller as a result. Node's own
+ * async disposal defers its TypeError to the promise it answers, and this
+ * throws at the call, so a program that awaits it reads the same TypeError
+ * from either. */
 static ScrDyn *scr_stream_prototype_call(ScrClosure *cb, ScrDyn *const *args, size_t argc) {
   ScrStr *name = scr_box_get_ref(cb->caps[0]);
   ScrDyn *self = scr_dyn_this_get();
   ScrStream *stream = scr_stream_view_stream(self);
-  ScrDyn *result = stream != NULL ? scr_stream_dyn_call(stream, self, name->data, args, argc) : NULL;
-  if (stream != NULL) scr_stream_release(stream);
+  ScrDyn *result = NULL;
+  if (stream != NULL) {
+    result = scr_stream_dyn_call(stream, self, name->data, args, argc);
+    scr_stream_release(stream);
+  } else if (!strcmp(name->data, "asyncDispose") && scr_stream_promise_box_hook != NULL) {
+    /* Node's async disposal reads the receiver's state inside an async
+     * function, so a receiver without one answers a promise that rejects with
+     * the TypeError instead of throwing at the call: a program that awaits it
+     * reads the same error, and one that does not await it sees the rejection,
+     * as it would in Node. The rejection moves the error out of the exception
+     * cell, exactly as Node's async function does. */
+    ScrPromise *p = scr_promise_new();
+    scr_stream_incompatible_receiver(self, name->data, "Readable");
+    scr_promise_reject_pending(p);
+    result = scr_stream_promise_box_hook(p);
+    scr_promise_release(p);
+  } else {
+    scr_stream_incompatible_receiver(self, name->data, "Readable");
+  }
   scr_dyn_release(self);
   scr_str_release(name);
   return result;

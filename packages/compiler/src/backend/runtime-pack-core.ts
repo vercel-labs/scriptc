@@ -539,6 +539,11 @@ export function effectiveRuntimeFeatures(
       nativeFetch ||
       features.nodeIsland === true ||
       features.nodeTest ||
+      // A promise inspection reads a rejected promise's reason through the
+      // unit, so a program whose only checked-dynamic promise work is the
+      // inspection links it and needs the map build that keys a boxed
+      // promise by its adapter's identity cell.
+      features.inspPromise === true ||
       // The stub resolver settles its promise results through the unit.
       features.dnsResolve,
     // The fetch unit has AbortController and AbortSignal; scr_abort.c is

@@ -73,6 +73,12 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // Promise.all) needs its own unit; a host-loop library admits it, but
     // only a program that actually reaches it links the unit.
     dynAsync: options.dynAsync === true,
+    // A promise inspection's scr_inspect.c build reads a rejected promise's
+    // reason through scr_async_dyn.c, so the archive carries the unit even
+    // when the program has no other checked-dynamic promise work; leaving
+    // the gate off drops it and the embedder's link fails on
+    // scr_promise_reason_dyn.
+    ...(options.inspPromise === true ? { inspPromise: true } : {}),
     // Off-thread fs/promises: the raw-syscall job layer and the
     // SCR_FSP_ASYNC builds of scr_async.c/scr_bytes_io.c.
     ...(options.fspAsync === true ? { fspAsync: true } : {}),

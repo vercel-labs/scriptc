@@ -233,10 +233,12 @@ export function executableLinkFeatures(
     x509: features.x509 || features.tls,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
-    // The Proxy runtime's descriptor and set unit (scr_dyn_proxy_ops.c) is canary's indirection:
-    // a program that reaches the Proxy global but compiles natively carries that implementation
-    // in its own scr_json.c build and installs no table, so the unit is not linked for it.
-    ...(features.proxy && !features.nativeProxy ? { proxy: true } : {}),
+    // The Proxy runtime's descriptor and set unit (scr_dyn_proxy_ops.c): the
+    // emitted start-up installs its table, and the object model's object
+    // spread and own-key enumeration reach a Proxy through it. A program that
+    // compiles Proxy natively links the table too, whose entries are the same
+    // native entry points the object model calls directly.
+    ...(features.proxy ? { proxy: true } : {}),
     ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(features.icu ? { intl: true } : {}),

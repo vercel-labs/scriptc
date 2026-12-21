@@ -2378,6 +2378,12 @@ static ScrDyn *dyn_prototype_link(ScrDyn *value, bool *builtin_tail) {
     *builtin_tail = true;
     return NULL;
   case SCR_DYN_PROXY: {
+    /* A revoked Proxy has no handler: Node throws before any prototype
+     * link is asked for. */
+    if (value->v.proxy.handler == NULL) {
+      scr_dyn_proxy_revoked("getPrototypeOf");
+      return NULL;
+    }
     ScrDyn *trap = scr_dyn_obj_read(value->v.proxy.handler, "getPrototypeOf", 14);
     bool none = !trap || trap->kind == SCR_DYN_UNDEF || trap->kind == SCR_DYN_NULL;
     scr_dyn_release(trap);

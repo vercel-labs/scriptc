@@ -5140,7 +5140,6 @@ static void scr_dyn_array_proto_apply(const ScrDyn *capsule, ScrDyn *view) {
 static ScrDyn *scr_dyn_proxy_trap(const ScrDyn *proxy, const char *name);
 #ifdef SCR_NATIVE_PROXY
 ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v);
-static void scr_dyn_proxy_revoked(const char *operation);
 static ScrStr *scr_dyn_v8_display_str(const ScrDyn *value);
 static ScrDyn *scr_dyn_proxy_get_receiver(const ScrDyn *proxy, const ScrStr *key,
                                           const ScrDyn *receiver);
@@ -5243,15 +5242,34 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
      * null, and a non-extensible target fixes it. */
     ScrDyn *trap = scr_dyn_proxy_trap(object, "getPrototypeOf");
     if (scr_exc_pending()) return NULL;
-    ScrDyn *target = object->v.proxy.target;
-    if (trap == NULL) return scr_dyn_get_prototype(target);
+    /* The target is held across the trap: the trap can revoke the proxy,
+     * which releases it, and the invariant checks below still read it. */
+    ScrDyn *target = object->v.proxy.target != NULL ? scr_dyn_retain(object->v.proxy.target) : NULL;
+    if (trap == NULL) {
+      if (target == NULL) {
+        scr_dyn_proxy_revoked("getPrototypeOf");
+        return NULL;
+      }
+      ScrDyn *prototype = scr_dyn_get_prototype(target);
+      scr_dyn_release(target);
+      return prototype;
+    }
+    if (target == NULL || object->v.proxy.target == NULL) {
+      /* A handler getter revoked the proxy before the trap ran. */
+      scr_dyn_release(trap);
+      scr_dyn_proxy_revoked("getPrototypeOf");
+      return NULL;
+    }
     ScrDyn *args[] = {target};
 #ifdef SCR_NATIVE_PROXY
     ScrDyn *result = scr_dyn_proxy_call(object, trap, args, 1, "getPrototypeOf");
 #else
     ScrDyn *result = scr_dyn_proxy_call(object, trap, args, 1);
 #endif
-    if (result == NULL) return NULL;
+    if (result == NULL) {
+      scr_dyn_release(target);
+      return NULL;
+    }
     /* Any object — an array, a function, a handle, a capsule — and null are
      * the trap's allowed results. */
     if (!scr_dyn_to_primitive_result_is_object(result) && result->kind != SCR_DYN_NULL) {
@@ -5259,6 +5277,7 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
           "'getPrototypeOf' on proxy: trap returned neither object nor null";
       scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
       scr_dyn_release(result);
+      scr_dyn_release(target);
       return NULL;
     }
     /* A non-extensible target fixes the answer, functions included (their
@@ -5283,9 +5302,11 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
             "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype";
         scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
         scr_dyn_release(result);
+        scr_dyn_release(target);
         return NULL;
       }
     }
+    scr_dyn_release(target);
     return result;
   }
   /* A program class instance whose prototype Object.setPrototypeOf
@@ -6255,9 +6276,11 @@ static void scr_dyn_proxy_invariant(void) {
   scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
 }
 
-#ifdef SCR_NATIVE_PROXY
-/* Node's TypeError for an operation on a revoked Proxy. */
-static void scr_dyn_proxy_revoked(const char *operation) {
+/* Node's TypeError for an operation on a revoked Proxy. Defined in every
+ * build: a unit that walks a prototype chain (scr_dyn_invoke.c) reaches a
+ * Proxy kind in code both builds compile, and a program that cannot create
+ * a Proxy never calls this, so section GC drops it. */
+void scr_dyn_proxy_revoked(const char *operation) {
   ScrJsonBuf msg;
   scr_jb_init(&msg);
   scr_jb_puts(&msg, "Cannot perform '");
@@ -6267,6 +6290,8 @@ static void scr_dyn_proxy_revoked(const char *operation) {
   scr_throw_error_msg(SCR_ERR_TYPE, text->data, text->len);
   scr_str_release(text);
 }
+
+#ifdef SCR_NATIVE_PROXY
 
 /* Node's TypeError for a named invariant, with the trap's own operation and
  * answer (`what`) and the target property's condition (`tail`). */
@@ -6486,6 +6511,14 @@ static ScrDyn *scr_dyn_proxy_trap(const ScrDyn *proxy, const char *name) {
   ScrDyn *handler = scr_dyn_retain(proxy->v.proxy.handler);
   ScrDyn *method = scr_dyn_proxy_handler_get(handler, name);
   scr_dyn_release(handler);
+  if (proxy->v.proxy.handler == NULL) {
+    /* The getter revoked the proxy: the target is released too, so no
+     * operation this trap belongs to can run. Node answers every later
+     * operation on a revoked proxy with this TypeError. */
+    scr_dyn_release(method);
+    scr_dyn_proxy_revoked(name);
+    return NULL;
+  }
 #else
   ScrDyn *method = scr_dyn_obj_read(proxy->v.proxy.handler, name, strlen(name));
 #endif
@@ -7252,18 +7285,41 @@ static ScrDynEntry *scr_dyn_symbol_entry(const ScrDyn *receiver, const ScrDyn *k
 #endif
 
 ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key) {
+  /* The target is held across the trap and the descriptor reads below: the
+   * trap can revoke the proxy, which releases it. */
+  ScrDyn *target = value->v.proxy.target != NULL ? scr_dyn_retain(value->v.proxy.target) : NULL;
   ScrDyn *trap = scr_dyn_proxy_trap(value, "getOwnPropertyDescriptor");
-  if (scr_exc_pending()) return NULL;
-  if (!trap) return scr_dyn_own_descriptor(value->v.proxy.target, key);
+  if (scr_exc_pending()) {
+    scr_dyn_release(target);
+    return NULL;
+  }
+  if (!trap) {
+    if (target == NULL) {
+      scr_dyn_proxy_revoked("getOwnPropertyDescriptor");
+      return NULL;
+    }
+    ScrDyn *out = scr_dyn_own_descriptor(target, key);
+    scr_dyn_release(target);
+    return out;
+  }
+  if (target == NULL || value->v.proxy.target == NULL) {
+    /* A handler getter revoked the proxy before the trap ran. */
+    scr_dyn_release(trap);
+    scr_dyn_proxy_revoked("getOwnPropertyDescriptor");
+    return NULL;
+  }
   ScrDyn *property = scr_dyn_new_str((ScrStr *)key);
-  ScrDyn *args[] = { value->v.proxy.target, property };
+  ScrDyn *args[] = { target, property };
 #ifdef SCR_NATIVE_PROXY
   ScrDyn *desc = scr_dyn_proxy_call(value, trap, args, 2, "getOwnPropertyDescriptor");
 #else
   ScrDyn *desc = scr_dyn_proxy_call(value, trap, args, 2);
 #endif
   scr_dyn_release(property);
-  if (!desc) return NULL;
+  if (!desc) {
+    scr_dyn_release(target);
+    return NULL;
+  }
   /* A trap written in typed code answers a typed record (a checked view of
    * an object literal), not a plain dynamic object: read the descriptor
    * from that view, as Node reads any object. */
@@ -7277,22 +7333,25 @@ ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key
     desc = view;
   }
   ScrDynTargetDescriptor target_copy;
-  ScrDyn *own = scr_dyn_own_descriptor(value->v.proxy.target, key);
+  ScrDyn *own = scr_dyn_own_descriptor(target, key);
   if (own == NULL) {
     scr_dyn_release(desc);
+    scr_dyn_release(target);
     return NULL;
   }
   bool captured = scr_dyn_target_descriptor_capture(
-      &target_copy, value->v.proxy.target, own,
+      &target_copy, target, own,
       own->kind != SCR_DYN_UNDEF || desc->kind != SCR_DYN_UNDEF);
   scr_dyn_release(own);
   if (!captured) {
     scr_dyn_release(desc);
+    scr_dyn_release(target);
     return NULL;
   }
   ScrDynDescriptorInvariant violation = SCR_DYN_DESCRIPTOR_VALID;
   ScrDyn *out = scr_dyn_proxy_descriptor_result(desc, &target_copy, &violation);
   scr_dyn_target_descriptor_drop(&target_copy);
+  scr_dyn_release(target);
   if (violation != SCR_DYN_DESCRIPTOR_VALID) {
     scr_dyn_descriptor_invariant_throw(violation, key);
     return NULL;
@@ -7434,35 +7493,57 @@ static ScrDyn *scr_dyn_proxy_descriptor_result(ScrDyn *desc, const ScrDynTargetD
  * keys), its descriptor is normalized with property Gets, and the target's
  * symbol entry answers the invariants. */
 static ScrDyn *scr_dyn_proxy_symbol_own_descriptor_key_held(const ScrDyn *value, ScrDyn *key) {
+  /* The target is held across the trap and the nested lookup: either can
+   * revoke this proxy, which releases the target the invariant checks below
+   * still read. A revoked target is NULL, and the operation reports it. */
+  ScrDyn *target = value->v.proxy.target != NULL ? scr_dyn_retain(value->v.proxy.target) : NULL;
   ScrDyn *trap = scr_dyn_proxy_trap(value, "getOwnPropertyDescriptor");
-  if (scr_exc_pending()) return NULL;
+  if (scr_exc_pending()) {
+    scr_dyn_release(target);
+    return NULL;
+  }
   if (!trap) {
-    if (value->v.proxy.target->kind == SCR_DYN_PROXY)
-      return scr_dyn_proxy_symbol_own_descriptor_key_held(value->v.proxy.target, key);
-    return scr_dyn_get_own_property_descriptor((ScrDyn *)value->v.proxy.target, key);
+    if (target == NULL) {
+      scr_dyn_proxy_revoked("getOwnPropertyDescriptor");
+      return NULL;
+    }
+    ScrDyn *out = target->kind == SCR_DYN_PROXY
+                      ? scr_dyn_proxy_symbol_own_descriptor_key_held(target, key)
+                      : scr_dyn_get_own_property_descriptor(target, key);
+    scr_dyn_release(target);
+    return out;
+  }
+  if (target == NULL || value->v.proxy.target == NULL) {
+    /* A handler getter revoked the proxy before the trap ran. */
+    scr_dyn_release(trap);
+    scr_dyn_proxy_revoked("getOwnPropertyDescriptor");
+    return NULL;
   }
   ScrDyn *property = scr_dyn_retain(key);
-  ScrDyn *args[] = { value->v.proxy.target, property };
+  ScrDyn *args[] = { target, property };
   ScrDyn *desc = scr_dyn_proxy_call(value, trap, args, 2, "getOwnPropertyDescriptor");
   scr_dyn_release(property);
-  if (!desc) return NULL;
+  if (!desc) {
+    scr_dyn_release(target);
+    return NULL;
+  }
   if (desc->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(desc);
     scr_dyn_release(desc);
     if (!view) {
       if (!scr_exc_pending()) scr_dyn_proxy_unsupported("non-plain descriptors");
+      scr_dyn_release(target);
       return NULL;
     }
     desc = view;
   }
-  const ScrDyn *target = value->v.proxy.target;
   /* The target's own answer for the symbol, through the same lookup an
    * ordinary read uses: a symbol a handle class or a typed object holds is
    * not a plain symbol-table entry. */
-  ScrDyn *own = target != NULL ? scr_dyn_get_own_property_descriptor((ScrDyn *)target, key)
-                               : scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *own = scr_dyn_get_own_property_descriptor(target, key);
   if (own == NULL) {
     scr_dyn_release(desc);
+    scr_dyn_release(target);
     return NULL;
   }
   ScrDynTargetDescriptor target_copy;
@@ -7470,16 +7551,18 @@ static ScrDyn *scr_dyn_proxy_symbol_own_descriptor_key_held(const ScrDyn *value,
    * or the trap answered a descriptor: only an undefined answer for a
    * property the target does not own skips the IsExtensible step. */
   bool captured = scr_dyn_target_descriptor_capture(
-      &target_copy, (ScrDyn *)target, own,
+      &target_copy, target, own,
       own->kind != SCR_DYN_UNDEF || desc->kind != SCR_DYN_UNDEF);
   scr_dyn_release(own);
   if (!captured) {
     scr_dyn_release(desc);
+    scr_dyn_release(target);
     return NULL;
   }
   ScrDynDescriptorInvariant violation = SCR_DYN_DESCRIPTOR_VALID;
   ScrDyn *out = scr_dyn_proxy_descriptor_result(desc, &target_copy, &violation);
   scr_dyn_target_descriptor_drop(&target_copy);
+  scr_dyn_release(target);
   if (violation != SCR_DYN_DESCRIPTOR_VALID) {
     ScrStr *rendered = NULL;
     const ScrStr *name = key->v.str;
@@ -16555,8 +16638,10 @@ static ScrDyn *scr_dyn_symbol_key_get_receiver(const ScrDyn *value, const ScrDyn
   /* A handle class's own symbol-keyed member wins over the protocol's
    * generic answer (a statement iterator whose [Symbol.iterator] answers
    * itself). The class answers NULL for the symbols it does not model, and
-   * the builtin answer below then applies as before. */
-  if (value->kind == SCR_DYN_HANDLE) {
+   * the builtin answer below then applies as before. An own symbol property
+   * the program installed on the handle wins over the class's native answer:
+   * it shadows the protocol method exactly as it shadows an inherited one. */
+  if (value->kind == SCR_DYN_HANDLE && scr_dyn_symbol_entry(value, key, true) == NULL) {
     const ScrDynHandleOps *ops = scr_dyn_handle_ops(value->v.handle.tag);
     ScrDyn *member = ops->symbol_get ? ops->symbol_get(value->v.handle.ptr, key) : NULL;
     if (member || scr_exc_pending()) {
@@ -17655,8 +17740,9 @@ static bool scr_dyn_fn_property_fence(const ScrStr *key) {
 /* [[DefineOwnProperty]] on a Proxy: the defineProperty trap with the target
  * invariants (ECMA-262 §10.5.6). Object.defineProperty throws when the trap
  * answers falsish; Reflect.defineProperty's false answer is handled by its
- * own lowering. */
-static ScrDyn *scr_dyn_proxy_define_property(ScrDyn *proxy, ScrDyn *key, ScrDyn *descriptor) {
+ * own lowering. `key` is a property key: a string, or a symbol (a number
+ * key is converted before it reaches this function). */
+static ScrDyn *scr_dyn_proxy_define_property_key(ScrDyn *proxy, ScrDyn *key, ScrDyn *descriptor) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "defineProperty");
   if (scr_exc_pending()) return NULL;
   ScrDyn *target = proxy->v.proxy.target;
@@ -17755,6 +17841,22 @@ static ScrDyn *scr_dyn_proxy_define_property(ScrDyn *proxy, ScrDyn *key, ScrDyn 
     return NULL;
   }
   return scr_dyn_retain(proxy);
+}
+
+/* ToPropertyKey for the operation: a number, boolean, null or undefined key
+ * (a checked-dynamic key the compiler left untyped) becomes its string, as
+ * Node's ToPropertyKey does before [[DefineOwnProperty]] runs. Only a string
+ * or a symbol key reaches the trap as itself. */
+static ScrDyn *scr_dyn_proxy_define_property(ScrDyn *proxy, ScrDyn *key, ScrDyn *descriptor) {
+  if (key->kind == SCR_DYN_STR || key->kind == SCR_DYN_SYMBOL)
+    return scr_dyn_proxy_define_property_key(proxy, key, descriptor);
+  ScrStr *name = scr_dyn_property_key(key);
+  if (name == NULL) return NULL;
+  ScrDyn *property = scr_dyn_new_str(name);
+  scr_str_release(name);
+  ScrDyn *out = scr_dyn_proxy_define_property_key(proxy, property, descriptor);
+  scr_dyn_release(property);
+  return out;
 }
 
 #else
@@ -18392,14 +18494,16 @@ bool scr_dyn_is_callable(const ScrDyn *value) {
 }
 
 int scr_dyn_function_kind(const ScrDyn *value) {
-#ifdef SCR_NATIVE_PROXY
-  if (value->kind == SCR_DYN_PROXY && value->v.proxy.handler == NULL) return 0;
-#else
-#endif
-  while (value->kind == SCR_DYN_PROXY) value = value->v.proxy.target;
-  return value->kind == SCR_DYN_FUNC
-             ? (int)(scr_closure_identity(value->v.fn.clo)->function_kind & SCR_CLOSURE_KIND_MASK)
-             : 0;
+  /* A callable Proxy's kind is its target's. Check every level: a nested
+   * Proxy can be revoked while the outer one is not, and a revoked Proxy has
+   * no target to walk to. Its kind is unknown here; the call that follows
+   * throws Node's "Cannot perform 'apply' …" TypeError. */
+  while (value != NULL && value->kind == SCR_DYN_PROXY) {
+    if (value->v.proxy.handler == NULL) return 0;
+    value = value->v.proxy.target;
+  }
+  if (value == NULL || value->kind != SCR_DYN_FUNC) return 0;
+  return (int)(scr_closure_identity(value->v.fn.clo)->function_kind & SCR_CLOSURE_KIND_MASK);
 }
 
 void scr_dyn_adopt_identity(ScrClosure *adapter, const ScrDyn *value) {
@@ -28483,26 +28587,29 @@ static ScrDyn *scr_dyn_obj_data_walk(const ScrDyn *v, ScrObjWalk mode) {
 /* A Proxy's own string keys ([[OwnPropertyKeys]]): the ownKeys trap result,
  * validated (array-like, string keys, no duplicates, non-configurable target
  * keys present) before any descriptor or get trap runs. +1 ScrDyn array. */
-ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
+static ScrDyn *scr_dyn_proxy_key_list_held(const ScrDyn *v, ScrDyn *target) {
   ScrDyn *trap = scr_dyn_proxy_trap(v, "ownKeys");
   if (scr_exc_pending()) return NULL;
   ScrDyn *raw;
   if (trap) {
-    ScrDyn *args[] = { v->v.proxy.target };
+    ScrDyn *args[] = { target };
 #ifdef SCR_NATIVE_PROXY
     raw = scr_dyn_proxy_call(v, trap, args, 1, "ownKeys");
 #else
     raw = scr_dyn_proxy_call(v, trap, args, 1);
 #endif
-  } else if (v->v.proxy.target->kind != SCR_DYN_OBJ) {
+  } else if (target == NULL) {
+    scr_dyn_proxy_revoked("ownKeys");
+    return NULL;
+  } else if (target->kind != SCR_DYN_OBJ) {
     /* Native record and function targets list their own property names. */
-    raw = scr_dyn_get_own_property_names(v->v.proxy.target);
+    raw = scr_dyn_get_own_property_names(target);
   } else {
     /* [[OwnPropertyKeys]] includes non-enumerable properties too. Use
      * the shared numeric/insertion ordering over a names-only table. */
     ScrDyn *names = scr_dyn_new_obj();
-    for (size_t i = 0; i < v->v.proxy.target->v.obj.len; i++) {
-      const ScrDynProp entry_prop = scr_dyn_obj_prop_at(v->v.proxy.target, i);
+    for (size_t i = 0; i < target->v.obj.len; i++) {
+      const ScrDynProp entry_prop = scr_dyn_obj_prop_at(target, i);
       const ScrDynProp *entry = &entry_prop;
       scr_dyn_obj_set(names, entry->key, entry->key_len, scr_dyn_retain(scr_dyn_undefined()));
     }
@@ -28511,7 +28618,7 @@ ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   }
   if (!raw) return NULL;
   if (!trap && raw->kind == SCR_DYN_ARR) {
-    ScrDyn *target_symbols = scr_dyn_get_own_property_symbols(v->v.proxy.target);
+    ScrDyn *target_symbols = scr_dyn_get_own_property_symbols(target);
     if (!target_symbols) { scr_dyn_release(raw); return NULL; }
     for (size_t i = 0; i < target_symbols->v.arr.len; i++)
       scr_dyn_arr_push(raw, scr_dyn_retain(target_symbols->v.arr.items[i]));
@@ -28566,7 +28673,6 @@ ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
     scr_dyn_arr_push(keys, scr_dyn_retain(key));
   }
   scr_dyn_release(raw);
-  const ScrDyn *target = v->v.proxy.target;
 #ifdef SCR_NATIVE_PROXY
   if (target == NULL) return keys;
   bool extensible = scr_dyn_is_extensible((ScrDyn *)target);
@@ -28633,6 +28739,19 @@ ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   scr_dyn_release(target_names);
 #else
 #endif
+  return keys;
+}
+
+/* The enumerated Proxy and its target are held for the whole routine: the
+ * ownKeys trap, and any nested callback the invariant pass runs (a nested
+ * Proxy target's isExtensible trap), can revoke this proxy, which releases
+ * the target the invariant pass still reads. */
+ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
+  ScrDyn *held = scr_dyn_retain((ScrDyn *)v);
+  ScrDyn *target = v->v.proxy.target != NULL ? scr_dyn_retain(v->v.proxy.target) : NULL;
+  ScrDyn *keys = scr_dyn_proxy_key_list_held(held, target);
+  scr_dyn_release(target);
+  scr_dyn_release(held);
   return keys;
 }
 

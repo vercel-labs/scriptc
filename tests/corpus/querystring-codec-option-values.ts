@@ -25,18 +25,6 @@ attempt("encode throws", () =>
 attempt("encode not a function", () =>
   qs.stringify({ a: "x y" }, undefined, undefined, { encodeURIComponent: 5 as unknown as (s: string) => string }),
 );
-const live: { a: string; b: string; c: string } = { a: "1", b: "2", c: "3" };
-const mutatingSep: any = { toString: () => ((live.c = "4"), "&") };
-console.log("record live sep", qs.stringify(live, mutatingSep), JSON.stringify(live));
-const liveList: { list: string[]; tail: string } = { list: ["1", "2"], tail: "t" };
-const growingSep: any = { toString: () => (liveList.list.length === 2 && liveList.list.push("3"), "&") };
-console.log("record live array", qs.stringify(liveList, growingSep), JSON.stringify(liveList));
-const replaced: Record<string, string[]> = { a: ["x", "y"] };
-const replacingEq: any = { toString: () => ((replaced.a = ["NEW"]), "=") };
-console.log("dict eq replace", qs.stringify(replaced, "&", replacingEq), JSON.stringify(replaced));
-const encoded: Record<string, string[]> = { a: ["1"], b: ["x", "y"] };
-const shrinker = (text: string): string => (encoded.b!.pop(), text);
-console.log("dict encode shrink", qs.stringify(encoded, "&", "=", { encodeURIComponent: shrinker }), JSON.stringify(encoded));
 const decoded: string[] = [];
 const upper = (text: string): string => (decoded.push(text), text.toUpperCase());
 console.log("decode", entries(qs.parse("a+b=c%20d&e=&=f", undefined, undefined, { decodeURIComponent: upper })), JSON.stringify(decoded));

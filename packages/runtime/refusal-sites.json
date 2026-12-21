@@ -726,18 +726,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_grapheme.c",
-  "function": "scr_graphemes_invoke",
-  "message": "Intl.Segmenter locale negotiation is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_grapheme.c",
-  "function": "scr_graphemes_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
-  "code": "SC2020"
- },
- {
   "file": "scr_http.c",
   "function": "scr_http_req_signal",
   "message": "IncomingMessage.signal is not supported by this runtime build",
@@ -933,24 +921,6 @@
   "file": "scr_inspect.c",
   "function": "scr_insp_inspect",
   "message": "with a depth argument that is not a number or null has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_word_segmenter_invoke",
-  "message": "Intl.Segmenter locale negotiation is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_segmenter_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_segments_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
   "code": "SC2020"
  },
  {
@@ -1662,6 +1632,18 @@
   "code": "SC2020"
  },
  {
+  "file": "scr_qs.c",
+  "function": "qs_stringify_run",
+  "message": "querystring.stringify with a separator that can run code over a native value has no lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_qs.c",
+  "function": "qs_stringify_run",
+  "message": "querystring.stringify with a separator that can run code over a native value has no lowering",
+  "code": "SC2020"
+ },
+ {
   "file": "scr_readline.c",
   "function": "scr_rl_get_prompt",
   "message": "rl.getPrompt() of a prompt that is not a string has no lowering",
@@ -2096,12 +2078,6 @@
  {
   "file": "scr_websocket.c",
   "function": "scr_ws_invoke",
-  "message": "Sending a Blob has no lowering yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_websocket.c",
-  "function": "scr_ws_invoke",
   "message": "This WebSocket method is not implemented",
   "code": "SC2020"
  },
@@ -2313,12 +2289,6 @@
   "file": "scr_glob.c",
   "function": "scr_fs_glob",
   "message": "fs.glob withFileTypes must be a literal true or false that matches the result type",
-  "code": "SC2020"
- },
- {
-  "file": "scr_grapheme.c",
-  "function": "scr_refusing_segmenter_invoke",
-  "message": "segment",
   "code": "SC2020"
  },
  {

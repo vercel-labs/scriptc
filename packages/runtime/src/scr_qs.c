@@ -986,6 +986,13 @@ static ScrStr *qs_stringify_run(const ScrDyn *obj, const QsSepPair *args) {
       (args->sep.live && scr_dyn_truthy(args->sep.live) && !qs_sep_plain_primitive(args->sep.live)) ||
       (args->eq.live && scr_dyn_truthy(args->eq.live) && !qs_sep_plain_primitive(args->eq.live));
   const ScrDyn *read_from = live_sep ? obj : keys_from;
+  if (live_sep && view != NULL) {
+    static const char message[] =
+        "querystring.stringify with a separator that can run code over a native value has no lowering";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+    scr_dyn_release(view);
+    return NULL;
+  }
   QsBuf fields;
   qb_init(&fields);
   /* JS own-key order (array-index keys ascending first) — ObjectKeys. An
@@ -1019,6 +1026,13 @@ static ScrStr *qs_stringify_run(const ScrDyn *obj, const QsSepPair *args) {
       goto key_done;
     }
     if (v->kind == SCR_DYN_TYPED_REF) {
+      if (live_sep) {
+        static const char message[] =
+            "querystring.stringify with a separator that can run code over a native value has no lowering";
+        scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+        failed = true;
+        goto key_done;
+      }
       member_view = scr_dyn_typed_ref_materialize(v);
       if (!member_view || scr_exc_pending()) {
         failed = true;

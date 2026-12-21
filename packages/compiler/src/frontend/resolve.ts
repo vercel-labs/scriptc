@@ -576,6 +576,14 @@ function staticRuntimeManifest(pkg: PkgJson): PkgJson {
  * the executable branch rather than the checker-only "types" branch. */
 const RUNTIME_IMPORT_CONDITIONS = new Set(["import", "node", "default", SCRIPTC_CONDITION]);
 
+/** Node's PACKAGE_TARGET_RESOLVE outcome: a resolved target, an invalid
+ * target, an explicit null ("not exported"), or no match at all. */
+export type ExportOutcome =
+  | { kind: "target"; target: string }
+  | { kind: "invalid"; target: string }
+  | { kind: "null" }
+  | { kind: "missing" };
+
 /** package.json "exports" lookup: exact subpath keys, then '*' patterns
  * ranked by Node's PATTERN_KEY_COMPARE (longest literal prefix wins, an equal
  * prefix breaks toward the longer key, and a key holding more than one '*'
@@ -588,16 +596,33 @@ export function resolveExports(
   subpath: string,
   conditions: ReadonlySet<string>,
 ): string | null {
-  const resolveTarget = (target: unknown, wildcard: string | null): string | null => {
+  const outcome = resolveExportsOutcome(exports, subpath, conditions, () => false);
+  return outcome.kind === "target" ? outcome.target : null;
+}
+
+export function resolveExportsOutcome(
+  exports: unknown,
+  subpath: string,
+  conditions: ReadonlySet<string>,
+  invalidTarget: (target: string) => boolean,
+): ExportOutcome {
+  const resolveTarget = (target: unknown, wildcard: string | null): ExportOutcome => {
+    if (target === null) return { kind: "null" };
     if (typeof target === "string") {
-      return wildcard === null ? target : target.split("*").join(wildcard);
+      const resolved = wildcard === null ? target : target.split("*").join(wildcard);
+      return invalidTarget(resolved)
+        ? { kind: "invalid", target: resolved }
+        : { kind: "target", target: resolved };
     }
     if (Array.isArray(target)) {
-      for (const t of target) {
-        const r = resolveTarget(t, wildcard);
-        if (r) return r;
+      if (target.length === 0) return { kind: "null" };
+      let last: ExportOutcome = { kind: "missing" };
+      for (const entry of target) {
+        const r = resolveTarget(entry, wildcard);
+        if (r.kind === "target") return r;
+        if (r.kind === "invalid" || r.kind === "null") last = r;
       }
-      return null;
+      return last;
     }
     if (target && typeof target === "object") {
       const entries = Object.entries(target);
@@ -608,20 +633,21 @@ export function resolveExports(
         if (key.startsWith(".")) continue;
         if (conditions.has(key)) {
           const r = resolveTarget(value, wildcard);
-          if (r) return r;
+          if (r.kind === "missing") continue;
+          return r;
         }
       }
     }
-    return null;
+    return { kind: "missing" };
   };
   if (typeof exports === "string" || Array.isArray(exports)) {
-    return subpath === "." ? resolveTarget(exports, null) : null;
+    return subpath === "." ? resolveTarget(exports, null) : { kind: "missing" };
   }
   if (exports && typeof exports === "object") {
     const map = exports as Record<string, unknown>;
     const keys = Object.keys(map);
     if (!keys.every((k) => k.startsWith("."))) {
-      return subpath === "." ? resolveTarget(exports, null) : null;
+      return subpath === "." ? resolveTarget(exports, null) : { kind: "missing" };
     }
     if (Object.prototype.hasOwnProperty.call(map, subpath)) {
       return resolveTarget(map[subpath], null);
@@ -645,11 +671,11 @@ export function resolveExports(
         best = { key, prefix, suffix };
       }
     }
-    if (!best) return null;
+    if (!best) return { kind: "missing" };
     const wildcard = subpath.slice(best.prefix.length, subpath.length - best.suffix.length);
     return resolveTarget(map[best.key], wildcard);
   }
-  return null;
+  return { kind: "missing" };
 }
 
 /* ── project imports (package.json "imports" / self-name "exports") ─────

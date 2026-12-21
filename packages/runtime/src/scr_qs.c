@@ -1042,7 +1042,8 @@ static ScrStr *qs_stringify_run(const ScrDyn *obj, const QsSepPair *args) {
             goto key_done;
           }
           qs_append_field(&fields, ks, eq_b, eq_len);
-          ScrDyn *item = scr_dyn_arr_at(member_view ? member_view : v, (double)j);
+          ScrDyn *item = live_sep ? qs_element(v, j)
+                                  : scr_dyn_arr_at(member_view ? member_view : v, (double)j);
           qs_stringify_value(&fields, item);
           scr_dyn_release(item);
           if (scr_exc_pending()) {

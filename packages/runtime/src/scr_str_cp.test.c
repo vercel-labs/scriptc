@@ -239,6 +239,24 @@ int main(void) {
   scr_str_release(lead);
   scr_bytes_release(lead_data);
 
+  /* One unit per byte is not proof of ASCII: a raw string of lone lead bytes
+     reports a unit count equal to its byte length, and recording the ASCII
+     fact from that count would hand every later consumer a false fact. The
+     flag is read from the bytes, so a long one is never marked ASCII. */
+  {
+    size_t n = 4096;
+    uint8_t *leads = malloc(n);
+    if (!leads) scr_trap("scriptc: out of memory\n");
+    memset(leads, 0xE2, n);
+    ScrBytes *lead_bytes = scr_bytes_from_data(leads, n);
+    ScrStr *leads_str = scr_str_from_bytes_raw(lead_bytes);
+    check_num("byte of a lone lead", scr_str_char_code_at(leads_str, 4095), 0xE2);
+    check_num("a lone-lead string is not marked ASCII", leads_str->ascii, 0);
+    scr_str_release(leads_str);
+    scr_bytes_release(lead_bytes);
+    free(leads);
+  }
+
   /* A quadratic code-point search would take minutes on this almost-match
    * haystack; the KMP search is linear. wasm32-wasi has no clock(); the
    * timing bound runs on the native lanes. */

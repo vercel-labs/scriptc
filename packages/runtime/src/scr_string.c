@@ -1694,7 +1694,18 @@ static void scr_sidx_rebuild_points(const ScrStr *s, ScrSidx *e) {
 static void scr_sidx_finish(const ScrStr *s, ScrSidx *e) {
   if (e->indexed_cb != s->len) return;
   e->u16len = e->indexed_cu;
-  if (e->u16len == s->len) { /* proven all ASCII: identity needs no index */
+  /* One unit per byte is NOT proof of ASCII: a raw byte string spends one
+   * unit on one byte for a lone lead byte or a stray continuation, which the
+   * unit count cannot tell from 'a'. The flag is a fact about the bytes, so
+   * it is read from them; a string that fails the test keeps its index. */
+  bool all_ascii = e->u16len == s->len;
+  if (all_ascii)
+    for (size_t i = 0; i < s->len; i++)
+      if ((unsigned char)s->data[i] >= 0x80) {
+        all_ascii = false;
+        break;
+      }
+  if (all_ascii) { /* proven all ASCII: identity needs no index */
     if (s->rc != SIZE_MAX) {
       ((ScrStr *)s)->ascii = 1;
       bool sparse = (uintptr_t)e - (uintptr_t)scr_sidx_sparse_tab < sizeof scr_sidx_sparse_tab;

@@ -31902,37 +31902,73 @@ bool scr_weak_ref_is(const ScrDyn *value) {
   return value->kind == SCR_DYN_HANDLE && value->v.handle.tag == SCR_DYNH_WEAK_REF;
 }
 
+static bool scr_from_entries_put(ScrDyn *result, ScrDyn *value) {
+  ScrDyn *entry = scr_dyn_map_seed_entry(value);
+  if (!entry) return false;
+  ScrDyn *key = scr_dyn_entry_read(entry, 0);
+  ScrDyn *read = scr_exc_pending() ? NULL : scr_dyn_entry_read(entry, 1);
+  scr_dyn_release(entry);
+  if (read && key && key->kind == SCR_DYN_SYMBOL) {
+    scr_dyn_symbol_key_set(result, key, read);
+    scr_dyn_release(key);
+    scr_dyn_release(read);
+    return !scr_exc_pending();
+  }
+  ScrStr *name = read ? scr_dyn_property_key(key) : NULL;
+  scr_dyn_release(key);
+  if (name && !scr_exc_pending()) {
+    scr_dyn_obj_set(result, name->data, name->len, read);
+  } else {
+    scr_dyn_release(read);
+  }
+  scr_str_release(name);
+  return !scr_exc_pending();
+}
+
 ScrDyn *scr_dyn_from_entries(ScrDyn *seed) {
   if (seed->kind == SCR_DYN_UNDEF || seed->kind == SCR_DYN_NULL) {
     static const char message[] = "undefined is not iterable";
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
     return NULL;
   }
-  ScrDyn *entries = scr_dyn_map_seed_entries(seed);
-  if (!entries) return NULL;
   ScrDyn *result = scr_dyn_new_obj();
+  if (!scr_dyn_seed_packs_natively(seed)) {
+    ScrDyn *iterator = scr_dyn_iterator(seed, NULL);
+    if (iterator == NULL) {
+      scr_dyn_release(result);
+      return NULL;
+    }
+    ScrDyn *next = scr_iterator_member(iterator, "next", 4);
+    bool done = next == NULL;
+    for (bool ok = next != NULL; ok && !done;) {
+      ScrDyn *value = scr_ih_step(iterator, next, &done);
+      if (!value) {
+        ok = false;
+        break;
+      }
+      if (done) {
+        scr_dyn_release(value);
+        break;
+      }
+      ok = scr_from_entries_put(result, value);
+      scr_dyn_release(value);
+    }
+    if (!done && !scr_ih_close(iterator, false)) scr_exc_clear();
+    if (next) scr_dyn_release(next);
+    scr_dyn_release(iterator);
+    if (scr_exc_pending()) {
+      scr_dyn_release(result);
+      return NULL;
+    }
+    return result;
+  }
+  ScrDyn *entries = scr_dyn_map_seed_entries(seed);
+  if (!entries) {
+    scr_dyn_release(result);
+    return NULL;
+  }
   for (size_t i = 0; i < entries->v.arr.len; i++) {
-    ScrDyn *entry = scr_dyn_map_seed_entry(entries->v.arr.items[i]);
-    if (!entry) break;
-    ScrDyn *key = scr_dyn_entry_read(entry, 0);
-    ScrDyn *value = scr_exc_pending() ? NULL : scr_dyn_entry_read(entry, 1);
-    scr_dyn_release(entry);
-    if (value && key && key->kind == SCR_DYN_SYMBOL) {
-      scr_dyn_symbol_key_set(result, key, value);
-      scr_dyn_release(key);
-      scr_dyn_release(value);
-      if (scr_exc_pending()) break;
-      continue;
-    }
-    ScrStr *name = value ? scr_dyn_property_key(key) : NULL;
-    scr_dyn_release(key);
-    if (name && !scr_exc_pending()) {
-      scr_dyn_obj_set(result, name->data, name->len, value); /* takes value */
-    } else {
-      scr_dyn_release(value);
-    }
-    scr_str_release(name);
-    if (scr_exc_pending()) break;
+    if (!scr_from_entries_put(result, entries->v.arr.items[i])) break;
   }
   scr_dyn_release(entries);
   if (scr_exc_pending()) { scr_dyn_release(result); return NULL; }

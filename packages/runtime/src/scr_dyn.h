@@ -1197,6 +1197,11 @@ ScrDyn *scr_dyn_obj_own_keys(const ScrDyn *v);
 ScrDyn *scr_dyn_own_keys(const ScrDyn *value);
 ScrDyn *scr_dyn_get_own_property_names(const ScrDyn *value);
 ScrDyn *scr_dyn_get_own_property_symbols(const ScrDyn *value);
+/* The object that holds `value`'s symbol-keyed properties (+1), or NULL when
+ * the value keeps none: an object, array and handle hold them on themselves, a
+ * function on its property object, and a byte view on its named-property
+ * table. Never throws. */
+ScrDyn *scr_dyn_symbol_table_of(const ScrDyn *value);
 /* The own property stored under a symbol key on an object (borrowed), or
  * NULL when it has none. */
 ScrDynEntry *scr_dyn_own_symbol_entry(const ScrDyn *object, const ScrDyn *key);
@@ -1731,6 +1736,7 @@ ScrDyn *scr_bytes_constructor(const ScrStr *name);
 bool scr_bytes_instanceof(const ScrDyn *value, const ScrDyn *callee);
 bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const ScrStr *refusal);
 bool scr_dyn_data_view_is(const ScrDyn *value);
+extern SCR_TL ScrDyn *scr_dyn_active_new_target;
 ScrDyn *scr_dyn_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what);
 ScrDyn *scr_bytes_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what);
 /* A Node module class value (`http.IncomingMessage`, `http2.Http2ServerRequest`,
@@ -1991,6 +1997,8 @@ ScrDyn *scr_dyn_typed_ref_own_member(const ScrDyn *d, const char *key, size_t ke
  * util.inspect; NULL when the capsule is not a bound class instance, its
  * class is anonymous, or its prototype was replaced. */
 const ScrStr *scr_dyn_typed_ref_class_name(const ScrDyn *d);
+const char *scr_dyn_typed_ref_class_key(const ScrDyn *d);
+void scr_dyn_typed_class_set_key(const ScrDynTypedClassOps *ops, const char *type_key);
 /* Whether a class instance capsule's class prototype chain defines a
  * method or accessor named key; false for other values. */
 bool scr_dyn_typed_ref_class_has(const ScrDyn *d, const ScrStr *key);
@@ -2987,6 +2995,15 @@ typedef struct ScrDynHandleName {
 } ScrDynHandleName;
 #define SCR_DYN_HANDLE_NAME(s) { s, sizeof s - 1 }
 
+/* How a class reports a member called on a receiver that is not one of its
+ * instances. A WebIDL class brand-checks the receiver and raises a TypeError
+ * carrying Node's ERR_INVALID_THIS code; a class whose methods are Node
+ * wrappers reading a private slot raises a plain TypeError instead. */
+typedef enum ScrDynInvalidThis {
+  SCR_DYN_INVALID_THIS_CODED = 0,
+  SCR_DYN_INVALID_THIS_PLAIN = 1,
+} ScrDynInvalidThis;
+
 typedef struct ScrDynHandleOps {
   const char *cls; /* Node's constructor name — error texts and dynCheck's "got ..." */
   void *(*retain)(void *h);
@@ -3097,8 +3114,8 @@ typedef struct ScrDynHandleOps {
    * cls: undici's constructors are `_Request` and `_Response`, which V8
    * shows as `#<_Request>`. NULL = cls. */
   const char *error_cls;
-  /* The TypeError (code ERR_INVALID_THIS) a method value called on another
-   * receiver raises; NULL = WebIDL's "Illegal invocation". */
+  /* The TypeError a method value called on another receiver raises; NULL =
+   * WebIDL's "Illegal invocation". invalid_this_kind decides its code. */
   const char *invalid_this;
   /* A promise rejected with the pending exception (+1), for the rejects
    * methods; the owning unit supplies it, since promises are a gated unit. */
@@ -3169,6 +3186,10 @@ typedef struct ScrDynHandleOps {
    * such object; `tag` is the handle's installed class tag, so a unit whose
    * states have several shapes can tell which ones keep an expando. */
   ScrDyn *(*own_props)(void *h, ScrDynHandleTag tag);
+  /* How a call on another receiver fails: a coded TypeError by default, and
+   * SCR_DYN_INVALID_THIS_PLAIN for a class whose methods are Node wrappers
+   * reading a private slot (the crypto ciphers and key agreements). */
+  ScrDynInvalidThis invalid_this_kind;
   /* Prototype object for `instanceof` on a handle class whose constructor
    * lives outside scr_dyn_handle_class.c (+1, or NULL). */
   ScrDyn *(*prototype)(void);
@@ -3222,6 +3243,10 @@ typedef struct ScrDynHandlePropsHooks {
   bool (*integrity)(ScrDyn *handle, int op, ScrDyn **out_value, bool *out_bool);
 } ScrDynHandlePropsHooks;
 extern SCR_TL const ScrDynHandlePropsHooks *scr_dyn_handle_props_hooks;
+/* The released hook, a plain call for a unit to reach through a weak
+ * reference: the table's thread-local pointer above resolves to an address
+ * rather than NULL when the unit is linked without the table. */
+void scr_dyn_handle_props_released(const void *handle);
 
 /* ToPrimitive hints (scr_ni_to_primitive, Node island objects). */
 enum { SCR_DYN_HINT_DEFAULT = 0, SCR_DYN_HINT_NUMBER = 1, SCR_DYN_HINT_STRING = 2 };
@@ -3277,6 +3302,10 @@ typedef struct ScrDynHandleClass {
 /* Installs a tag's ops with the class its handles belong to; both outlive
  * the program. */
 void scr_dyn_handle_class_install(ScrDynHandleTag tag, const ScrDynHandleOps *ops, const ScrDynHandleClass *klass);
+/* Raises the TypeError a call of a class member on another receiver throws:
+ * `message` with Node's ERR_INVALID_THIS code, or without a code when the
+ * ops ask for a plain TypeError. */
+void scr_dyn_handle_throw_invalid_this(const ScrDynHandleOps *ops, const char *message);
 /* The tag's constructor value (+1), created on first use; the tag must be
  * installed with a class. */
 ScrDyn *scr_dyn_handle_class_value(ScrDynHandleTag tag);
@@ -3295,6 +3324,14 @@ ScrDyn *scr_dyn_handle_class_prototype(ScrDynHandleTag tag);
 /* Handles of `tag` (another unit's native representation of the same
  * interface) are instances of the class of `klass_tag`. */
 void scr_dyn_handle_class_alias(ScrDynHandleTag tag, ScrDynHandleTag klass_tag);
+/* Node builds two classes from one prototype (Cipheriv and Decipheriv from
+ * CipherBase.prototype, DiffieHellmanGroup from DiffieHellman's): the
+ * methods `owner` declares are the same function values on `tag`'s handles,
+ * and a call of one on either class's handle runs on that handle. Install
+ * `owner`'s ops before a `tag` handle reads a method: the read answers them. */
+void scr_dyn_handle_share_methods(ScrDynHandleTag tag, ScrDynHandleTag owner);
+/* Whether `tag`'s handles answer the methods of `owner`'s class. */
+bool scr_dyn_handle_shares_methods(ScrDynHandleTag tag, ScrDynHandleTag owner);
 /* The instance of the class a handle of an alias tag stands for, which
  * the class's methods and getters run on (+1, or NULL with the exception
  * pending). Without one, they throw their ERR_INVALID_THIS TypeError on

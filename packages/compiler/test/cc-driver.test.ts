@@ -76,6 +76,9 @@ test("pure target classification validates spellings without compiler discovery"
   expect(configuredTargetPlatform({ SCRIPTC_TARGET: "wasm32-wasi", SCRIPTC_CC: "missing" })).toBe(
     "wasi",
   );
+  expect(configuredTargetPlatform({ SCRIPTC_TARGET: "wasm32-wasip2", SCRIPTC_CC: "missing" })).toBe(
+    "wasi",
+  );
   expect(
     configuredTargetPlatform({ SCRIPTC_TARGET: "aarch64-linux-gnu.2.36", SCRIPTC_CC: "missing" }),
   ).toBe("linux");

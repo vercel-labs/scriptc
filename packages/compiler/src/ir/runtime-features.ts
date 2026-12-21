@@ -1946,9 +1946,13 @@ export function jsObjectModelFact(features: {
   mutableBuffers?: boolean;
   protoAccessor?: boolean;
   sparseArrays?: boolean;
+  /** Node-API addon programs: the property and array surface an addon
+   * drives (dense array writes, descriptors) needs the object model build. */
+  napi?: boolean;
 }): boolean {
   return (
     features.jsObjectModel === true ||
+    features.napi === true ||
     features.bigintBytes === true ||
     features.handleProps === true ||
     features.mutableBuffers === true ||
@@ -3548,6 +3552,17 @@ const RUNTIME_FEATURE_RULES = {
       "fsp.writeFileFlags",
     ],
   }),
+  inspPromise: rule({
+    fns: [
+      "insp.promiseIsPending",
+      "insp.promiseIsRejected",
+      "insp.promiseBlocks",
+      "insp.promiseBlocked",
+      "insp.promiseFulfilled",
+      "insp.promiseRejected",
+    ],
+  }),
+  inspectCustom: rule({ fns: ["insp.registerCustom"] }),
   /** existsSync over a path value that is not statically a string:
    * scr_fs_exists_dyn.c, which reports DEP0187 through the warning queue the
    * dynAsync rule brings in. */
@@ -3691,6 +3706,8 @@ function noRuntimeFeatures(): RuntimeFeatures {
     http: false,
     icu: false,
     inspect: false,
+    inspPromise: false,
+    inspectCustom: false,
     consoleOptions: false,
     jsObjectModel: false,
     mutableBuffers: false,

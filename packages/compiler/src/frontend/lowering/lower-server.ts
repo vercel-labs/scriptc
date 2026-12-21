@@ -11260,7 +11260,7 @@ function lowerClientHeadersOption(
   const loc = locOf(node);
   if (ts.isObjectLiteralExpression(node)) {
     const entries: { key: string; value: IrExpr; blame: ts.Expression }[] = [];
-    const sensitiveAt = new Map<number, IrExpr>();
+    const sensitiveAt = new Map<number, IrExpr[]>();
     for (const prop of node.properties.nodes) {
       if (sensitiveOut !== null) {
         const sensitiveEntry = h2SensitiveEntry(lowerer, prop);
@@ -11277,13 +11277,16 @@ function lowerClientHeadersOption(
             );
           }
           const key = lowerer.lowerExpr(sensitiveEntry.key);
-          sensitiveAt.set(entries.length, {
+          const pending = sensitiveAt.get(entries.length);
+          const init: IrExpr = {
             kind: "seqExpr",
             stmts: [{ kind: "exprStmt", expr: key, loc }],
             result: list,
             type: list.type,
             loc,
-          });
+          };
+          if (pending === undefined) sensitiveAt.set(entries.length, [init]);
+          else pending.push(init);
           continue;
         }
       }
@@ -11418,7 +11421,8 @@ function lowerClientHeadersOption(
       if (names !== null) {
         const at = sensitiveAt.get(position);
         if (at !== undefined)
-          stmts.push({ kind: "assign", localId: names.id, value: at, loc });
+          for (const init of at)
+            stmts.push({ kind: "assign", localId: names.id, value: init, loc });
       }
       position++;
       const raw = entry.value;
@@ -11535,7 +11539,9 @@ function lowerClientHeadersOption(
     }
     if (names !== null) {
       const last = sensitiveAt.get(entries.length);
-      if (last !== undefined) stmts.push({ kind: "assign", localId: names.id, value: last, loc });
+      if (last !== undefined)
+        for (const init of last)
+          stmts.push({ kind: "assign", localId: names.id, value: init, loc });
     }
     if (sensitiveOut !== null && names !== null)
       sensitiveOut.value = { kind: "varRef", localId: names.id, type: arrayOf(STRING), loc };

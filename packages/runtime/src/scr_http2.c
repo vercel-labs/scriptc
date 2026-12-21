@@ -4184,7 +4184,18 @@ static void scr_h2_sensitive_init(ScrH2Sensitive *set, ScrArr *sensitive) {
     const ScrStr *entry = scr_arr_peek_ref(sensitive, at);
     if (entry != NULL) scr_h2_sensitive_add(set, entry);
   }
-  if (set->n > 1) qsort(set->items, set->n, sizeof *set->items, scr_h2_sensitive_cmp);
+  if (set->n > 1) {
+    qsort(set->items, set->n, sizeof *set->items, scr_h2_sensitive_cmp);
+    size_t unique = 1;
+    for (size_t i = 1; i < set->n; i++) {
+      if (scr_h2_sensitive_cmp(&set->items[unique - 1], &set->items[i]) == 0) {
+        free(set->items[i].name);
+        continue;
+      }
+      set->items[unique++] = set->items[i];
+    }
+    set->n = unique;
+  }
 }
 
 static void scr_h2_sensitive_free(ScrH2Sensitive *set) {

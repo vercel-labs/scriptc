@@ -8569,6 +8569,9 @@ function registerWorkspaceEdges(load: LoadResult): void {
  * produces. */
 interface PreflightStructure {
   order: ts.SourceFile[];
+  /** Program files reached only through erased type imports (`import type`,
+   * `export type … from`): checker input the build never compiles. */
+  typeOnlyFiles: ReadonlySet<ts.SourceFile>;
   moduleEdges: ReadonlyMap<ts.SourceFile, readonly CycleEdge[]>;
   dynamicImportRejections: ReadonlyMap<ts.SourceFile, StartupCrash>;
   inlineRequireCycleCalls: ReadonlySet<ts.Node>;
@@ -9688,6 +9691,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
 
   return {
     order,
+    typeOnlyFiles,
     moduleEdges: edges,
     dynamicImportRejections,
     inlineRequireCycleCalls,
@@ -9713,7 +9717,7 @@ function preflight7(load: LoadResult): {
   registerWorkspaceEdges(load);
   const gate = preflightGate7(load);
   const structure = preflightStructure(load);
-  const { diags, startupCrash } = preflightDiagnostics7(load, structure, gate.diags);
+  const { diags, startupCrash } = preflightDiagnostics7(load, structure, gate);
   return {
     diags,
     moduleOrder: structure.order,
@@ -9732,12 +9736,28 @@ function preflight7(load: LoadResult): {
 function preflightDiagnostics7(
   load: LoadResult,
   structure: PreflightStructure,
-  gate: ScrDiagnostic[],
+  gate: PreflightGate,
 ): { diags: ScrDiagnostic[]; startupCrash: StartupCrash | null } {
   const { program, entry } = load;
   const order = structure.order;
   const diags: ScrDiagnostic[] = [...load.configDiags];
-  for (const d of gate) diags.push(d);
+  // A JavaScript file reached only through an erased type import contributes
+  // types, never runtime support: Node does not load it, the module graph
+  // walk leaves it out, and the build compiles nothing from it. The construct
+  // its gate refusal names is therefore never built, so the refusal asks for
+  // support nothing uses (#5476). A real module load (`import { type X }`)
+  // puts the file in the graph and keeps the refusal.
+  const typeOnlyNames =
+    structure.typeOnlyFiles.size === 0
+      ? null
+      : new Set([...structure.typeOnlyFiles].map((sf) => sf.fileName));
+  const unbuilt = new Set<ScrDiagnostic>();
+  if (typeOnlyNames !== null) {
+    for (const refusal of gate.jsTriageRefusals) {
+      if (typeOnlyNames.has(refusal.file)) unbuilt.add(refusal.diag);
+    }
+  }
+  for (const d of gate.diags) if (!unbuilt.has(d)) diags.push(d);
   for (const d of structure.diags) diags.push(d);
   // ECMAScript's sloppy-mode WRITE to an undeclared name, which the JS
   // relaxation above admits for READS (plan D-2): refused by name, with the
@@ -9850,11 +9870,19 @@ export function blockCommentSpansOf(sf: ts.SourceFile): readonly (readonly [numb
 interface PreflightGate {
   diags: ScrDiagnostic[];
   admittedOpinions: readonly AdmittedOpinion[];
+  /** The gate's JavaScript construct refusals (the `refuse`/`rewrite` rows of
+   * tsc-codes.ts), each with the file whose construct it refuses. A file
+   * reached only through an erased type import is checker input, never a
+   * program module (preflightStructure's typeOnlyFiles), so its refusal asks
+   * the build for runtime support nothing uses: preflightDiagnostics7 drops
+   * those once the module graph is known (#5476). */
+  jsTriageRefusals: readonly { diag: ScrDiagnostic; file: string }[];
 }
 
 function preflightGate7(load: LoadResult): PreflightGate {
   const { program, entry } = load;
   const diags: ScrDiagnostic[] = [];
+  const jsTriageRefusals: { diag: ScrDiagnostic; file: string }[] = [];
   const unselectedPackageJsFile = unselectedPackageJsFilePredicate(entry.fileName);
   const toPassthrough = (d: ts.Diagnostic): ScrDiagnostic | null => {
     const message = ts.flattenDiagnosticMessageText(d, "\n");
@@ -9880,6 +9908,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
         triaged.feature,
         `${triaged.hint} (TypeScript reports TS${d.code} here.)`,
       );
+      jsTriageRefusals.push({ diag, file });
       return diag;
     }
     const diag = tscPassthroughDiag(message, { file, start, end });
@@ -10366,7 +10395,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
     }
   }
 
-  return { diags, admittedOpinions: [...admittedOpinions.values()] };
+  return { diags, admittedOpinions: [...admittedOpinions.values()], jsTriageRefusals };
 }
 
 /* ── the CJS named-import link check ─────────────────────────────────────

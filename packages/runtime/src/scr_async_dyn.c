@@ -3745,7 +3745,59 @@ static ScrPromise *scr_dyn_promise_combine(const ScrDyn *entries, const ScrDyn *
   return result;
 }
 
+/* Promise.all and its siblings over an iterable the runtime has not drained
+ * yet: Node resolves and subscribes each entry before it advances the
+ * iterator, so a thenable whose getter grows the source still has its new
+ * entries read. The array form above keeps the count it was given. */
+static ScrPromise *scr_dyn_promise_combine_iterable(const ScrDyn *source, const ScrDyn *reader,
+                                                    int mode) {
+  ScrDyn *iterator = scr_dyn_iterator(source, NULL);
+  if (!iterator) return NULL;
+  ScrDyn *next = scr_dyn_iterator_member(iterator, "next");
+  bool failed = false;
+  if (!next || !scr_dyn_is_callable(next)) {
+    static const char message[] = "iterator.next is not a function";
+    if (!scr_exc_pending()) scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    failed = true;
+  }
+  ScrCombine c;
+  ScrArr *values = scr_arr_new_ops(&scr_dyn_arr_ops, 4);
+  ScrAllStore store = mode == SCR_COMBINE_ALL           ? scr_promise_all_store_ref
+                      : mode == SCR_COMBINE_ALL_SETTLED ? scr_dyn_settled_store
+                                                        : scr_promise_any_store;
+  scr_promise_combine_begin(&c, mode, 0, values, store,
+                            mode == SCR_COMBINE_ANY ? scr_promise_any_fail : NULL);
+  bool done = false;
+  while (!failed && !done) {
+    ScrDyn *entry = scr_dyn_iterator_next_value(iterator, next, &done);
+    if (!entry) {
+      failed = true;
+      break;
+    }
+    if (!done) {
+      ScrPromise *entryPromise = scr_dyn_promise_entry(&c, entry, reader);
+      scr_promise_combine_add_growing(&c, entryPromise);
+      scr_promise_release(entryPromise);
+    }
+    scr_dyn_release(entry);
+  }
+  ScrPromise *result = scr_promise_combine_end(&c);
+  scr_arr_release(values);
+  scr_dyn_release(next);
+  scr_dyn_release(iterator);
+  if (failed) {
+    scr_promise_release(result);
+    return NULL;
+  }
+  if (mode == SCR_COMBINE_ANY) return result;
+  ScrPromise *combined = scr_promise_new();
+  scr_promise_race_add(combined, result, scr_dyn_all_result);
+  scr_promise_release(result);
+  return combined;
+}
+
 ScrPromise *scr_dyn_promise_all(const ScrDyn *entries, const ScrDyn *reader) {
+  if (entries->kind != SCR_DYN_ARR) return scr_dyn_promise_combine_iterable(entries, reader, SCR_COMBINE_ALL);
   return scr_dyn_promise_combine(entries, reader, SCR_COMBINE_ALL);
 }
 

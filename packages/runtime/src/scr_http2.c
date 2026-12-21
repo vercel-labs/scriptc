@@ -4175,15 +4175,46 @@ static void scr_h2_sensitive_add(ScrH2Sensitive *set, const ScrStr *name) {
   set->n++;
 }
 
+static int scr_h2_sensitive_ref_cmp(const void *a, const void *b) {
+  const ScrStr *x = *(const ScrStr *const *)a;
+  const ScrStr *y = *(const ScrStr *const *)b;
+  if (x == y) return 0;
+  size_t common = x->len < y->len ? x->len : y->len;
+  for (size_t k = 0; k < common; k++) {
+    unsigned char cx = (unsigned char)x->data[k];
+    unsigned char cy = (unsigned char)y->data[k];
+    if (cx >= 'A' && cx <= 'Z') cx = (unsigned char)(cx + 32);
+    if (cy >= 'A' && cy <= 'Z') cy = (unsigned char)(cy + 32);
+    if (cx != cy) return cx < cy ? -1 : 1;
+  }
+  return x->len < y->len ? -1 : x->len > y->len;
+}
+
 static void scr_h2_sensitive_init(ScrH2Sensitive *set, ScrArr *sensitive) {
   memset(set, 0, sizeof *set);
   if (sensitive == NULL) return;
   double n = scr_arr_len(sensitive);
+  const ScrStr **refs = NULL;
+  size_t nrefs = 0, refs_cap = 0;
   for (double at = scr_arr_next_present(sensitive, 0); at < n;
        at = scr_arr_next_present(sensitive, at + 1)) {
     const ScrStr *entry = scr_arr_peek_ref(sensitive, at);
-    if (entry != NULL) scr_h2_sensitive_add(set, entry);
+    if (entry == NULL) continue;
+    if (nrefs == refs_cap) {
+      size_t cap = refs_cap != 0 ? refs_cap * 2 : 8;
+      const ScrStr **grown = realloc(refs, cap * sizeof *refs);
+      if (!grown) scr_h2_oom();
+      refs = grown;
+      refs_cap = cap;
+    }
+    refs[nrefs++] = entry;
   }
+  if (nrefs > 1) qsort(refs, nrefs, sizeof *refs, scr_h2_sensitive_ref_cmp);
+  for (size_t i = 0; i < nrefs; i++) {
+    if (i > 0 && scr_h2_sensitive_ref_cmp(&refs[i - 1], &refs[i]) == 0) continue;
+    scr_h2_sensitive_add(set, refs[i]);
+  }
+  free(refs);
   if (set->n > 1) {
     qsort(set->items, set->n, sizeof *set->items, scr_h2_sensitive_cmp);
     size_t unique = 1;

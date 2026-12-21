@@ -122,7 +122,15 @@ test("a write nested in a branch rejects the local it writes", () => {
   // a value they cannot bound (a call's answer). The scan has to reach the
   // nested assignment: missing it would keep the local in an i32 slot and the
   // loop would divide by the unchecked truncation.
-  const unknown: IrExpr = { kind: "call", fn: "unknownValue", args: [], type: F64, loc } as IrExpr;
+  // The analysis has no range for a call's answer, which is the shape a
+  // divisor's reassignment takes in a loop the guard does not cover.
+  const unknown: IrExpr = {
+    kind: "libCall",
+    fn: "Math.random",
+    args: [],
+    type: F64,
+    loc,
+  } as IrExpr;
   const loop: IrStmt & { kind: "for" } = {
     kind: "for",
     init: { kind: "varDecl", localId: "i", init: num(0), loc },

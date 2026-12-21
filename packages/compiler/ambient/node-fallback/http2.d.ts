@@ -29,7 +29,7 @@ declare module "http2" {
     readonly rawTrailers: string[];
     readonly statusCode: number | undefined;
     readonly socket: Socket;
-    readonly headers: { [name: string]: string | undefined };
+    readonly headers: { [name: string]: string | string[] | undefined };
     readonly stream: ServerHttp2Stream;
     /* The request's :authority and :scheme pseudo-headers. */
     readonly authority: string;
@@ -111,12 +111,12 @@ declare module "http2" {
     end(data?: string | Uint8Array, callback?: () => void): void;
     end(callback: () => void): void;
     destroy(): void;
-    on(event: "close", listener: () => void): void;
+    on(event: "close" | "prefinish", listener: () => void): void;
     /* addListener IS on (Node aliases them) — and the compat res IS the
      * http.ServerResponse surface (assignability into ServerResponse
      * unions — IncomingMessage.pipe's destination — needs the alias). */
-    addListener(event: "close", listener: () => void): void;
-    once(event: "close", listener: () => void): void;
+    addListener(event: "close" | "prefinish", listener: () => void): void;
+    once(event: "close" | "prefinish", listener: () => void): void;
   }
   export interface Http2SecureServer {
     listen(port?: number, callback?: () => void): void;
@@ -131,6 +131,7 @@ declare module "http2" {
     /* The server-level idle timeout, as on Http2Server. */
     timeout: number;
     setTimeout(msecs?: number, callback?: (session: Http2Session) => void): void;
+    updateSettings(settings?: any): void;
     emit(event: "connection", socket: Socket): void;
     on(event: "connection", listener: (socket: Socket) => void): void;
     on(
@@ -571,6 +572,11 @@ declare module "http2" {
     settings(settings?: any, callback?: any): void;
     readonly localSettings: any;
     readonly remoteSettings: any;
+    /* The session's state numbers, Node's nine fields (empty while the
+     * session is connecting or after a destroy). */
+    readonly state: any;
+    /* The origins this session is authoritative for (TLS sessions only). */
+    readonly originSet: any;
     goaway(code?: number, lastStreamID?: number, opaqueData?: Uint8Array): void;
     /* Node validates the argument and applies no observable change (the
      * local settings record and the peer's view stay as they were). */
@@ -884,6 +890,7 @@ declare module "http2" {
      * from it, and the optional callback is a 'timeout' listener. */
     timeout: number;
     setTimeout(msecs?: number, callback?: (session: Http2Session) => void): void;
+    updateSettings(settings?: any): void;
     ref(): void;
     unref(): void;
     on(

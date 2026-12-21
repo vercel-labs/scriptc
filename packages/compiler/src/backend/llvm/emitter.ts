@@ -7,7 +7,7 @@ import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { analyzeFrameEscapes, type FrameEscapes } from "./frame-escapes.js";
 import { wasmBoundsChecks } from "./wasm-modules.js";
-import { emitJsMovedSelfAdd, jsImmediates, jsTruthy } from "./jsval.js";
+import { emitJsBoxedSelfAdd, emitJsMovedSelfAdd, jsImmediates, jsTruthy } from "./jsval.js";
 import { JsIcSites } from "../../ir/js-ic.js";
 import type { JsGroup, JsGroupPlan } from "../../ir/js-groups.js";
 import { type ArraySearchKind } from "./array-search.js";
@@ -152,6 +152,7 @@ import {
 } from "../../ir/int32-slots.js";
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
+import { dropUnreadObjectKeys } from "../../ir/unread-object-keys.js";
 import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
 import { dropUnusedClassFields } from "../../ir/unused-fields.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
@@ -185,7 +186,7 @@ import {
   findStaticArrayTables,
   type ConstantNumericTable,
 } from "../../ir/constant-tables.js";
-import { findRetargetedElementKeys } from "../../ir/retargeted-arrays.js";
+import { findRetargetedElements, type RetargetedView } from "../../ir/retargeted-arrays.js";
 import {
   allocateFfiCallbackAdapters,
   hasForeignFfiCallback,
@@ -270,7 +271,7 @@ import { LlvmDebugInfo } from "./debug-info.js";
 import { StackCallbacks } from "./stack-callbacks.js";
 import { findAppendedArrayLiterals, reservedArrayLength } from "./appended-array-literals.js";
 import { AmbientReceiverReaders, findConstantCallbacks } from "./constant-callbacks.js";
-import { findAlwaysInlineClosures } from "./inline-budget.js";
+import { findInlineHintClosures } from "./inline-budget.js";
 import {
   findLentRecordFields,
   findLentStringParameters,
@@ -553,7 +554,7 @@ import {
   fieldAliasMetadata,
   isStackUnionSource,
 } from "./receivers.js";
-import { emitClassMembership } from "./narrow-guards.js";
+import { emitClassMembership, emitNarrowGuard } from "./narrow-guards.js";
 import { findLoopCallees, type LoopInlining } from "./loop-callees.js";
 
 export { LlvmUnsupportedError } from "./unsupported.js";
@@ -985,7 +986,10 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                           freezeInitOnlyGlobals(
                                             holdCharLocalsAsUnits(
                                               dropUnwrittenPropertyBags(
-                                                runPairedWhileLoopsAsFor(mod, nodes),
+                                                dropUnreadObjectKeys(
+                                                  runPairedWhileLoopsAsFor(mod, nodes),
+                                                  nodes,
+                                                ),
                                                 nodes,
                                               ),
                                               nodes,
@@ -1346,6 +1350,29 @@ export function boxSlotCount(fn: IrFunction): number {
  * captures). */
 /** Typed-array loop versions nest at most this deep (each doubles a body). */
 export const MAX_BYTES_LOOP_VERSION_DEPTH = 3;
+
+/** Whether evaluating `e` runs no code that could read or write a binding:
+ * a variable read, a literal, or a jsval conversion of one. */
+function inertJsSuffix(e: IrExpr): boolean {
+  switch (e.kind) {
+    case "varRef":
+    case "strLit":
+    case "numLit":
+    case "boolLit":
+      return true;
+    case "libCall":
+      return (
+        (e.fn === "js.fromDyn" ||
+          e.fn === "js.fromStr" ||
+          e.fn === "js.fromF64" ||
+          e.fn === "js.fromBool") &&
+        e.args.length === 1 &&
+        inertJsSuffix(e.args[0]!)
+      );
+    default:
+      return false;
+  }
+}
 
 function mentionsLocal(e: IrExpr, localId: string): boolean {
   const exprNames = (node: IrExpr): boolean => {
@@ -1965,8 +1992,8 @@ export class LlEmitter {
   readonly constantCallbacks: Map<string, Map<string, string>>;
   currentConstantCallbacks: ReadonlyMap<string, string> = new Map();
   /** Lifted closures whose body stays under the transitive inline budget
-   * (inline-budget.ts): only these get the alwaysinline hint. */
-  readonly alwaysInlineClosures: ReadonlySet<string>;
+   * (inline-budget.ts): only these get the inline hint. */
+  readonly inlineHintClosures: ReadonlySet<string>;
   /** The current function's running maximum and minimum updates, whose
    * branches are weighted as rarely taken (running-extrema.ts). */
   runningExtrema: ReadonlySet<IrStmt> = new Set();
@@ -2355,8 +2382,9 @@ export class LlEmitter {
   /** Element keys whose arrays a shared array conversion can retype to a
    * union's element ops (the module's arrayRetype nodes). An element a
    * narrow view releases may then be another union arm, so the release goes
-   * through the array's own element ops. */
-  readonly retargetedElementKeys: ReadonlySet<string>;
+   * through the array's own element ops, and an element a narrow view reads
+   * is checked against its arm (guardRetargetedElem). */
+  readonly retargetedElements: ReadonlyMap<string, readonly RetargetedView[]>;
   /** The program freezes, seals or prevents extensions of untyped values
    * (IrModule.untypedIntegrity): the commits of class views store the
    * view's integrity state in the instance's integrity word. */
@@ -2796,7 +2824,7 @@ export class LlEmitter {
       !dynamicStores.all &&
       dynamicStores.names.size === 0;
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
-    this.retargetedElementKeys = findRetargetedElementKeys(mod);
+    this.retargetedElements = findRetargetedElements(mod);
     this.int32Abis = this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map();
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
@@ -3106,11 +3134,7 @@ export class LlEmitter {
       };
     }
     this.constantCallbacks = findConstantCallbacks(mod, this.callLifetimes, this.nodeIndex);
-    this.alwaysInlineClosures = findAlwaysInlineClosures(
-      mod,
-      this.nodeIndex,
-      this.constantCallbacks,
-    );
+    this.inlineHintClosures = findInlineHintClosures(mod, this.nodeIndex, this.constantCallbacks);
     this.stackCallbacks = new StackCallbacks(this.fnByName);
     this.receiverReaders = new AmbientReceiverReaders(this.fnByName, this.nodeIndex);
     this.stackCaptures = new StackCaptures(this.fnByName, this.callLifetimes, this.stackCallbacks);
@@ -3180,6 +3204,10 @@ export class LlEmitter {
       journalBuilt: !this.journaled ? undefined : () => this.journal?.built(),
       journalOpened: !this.journaled ? undefined : (op) => this.journal?.opened(op),
       contentSymbol: (prefix, text) => this.contentSymbol(prefix, text),
+      checkArrayElem:
+        this.retargetedElements.size === 0
+          ? undefined
+          : (B, value, elem) => this.checkRetargetedElem(B, value, elem),
       journalUsed: !this.journaled
         ? undefined
         : (name, op, args) => this.journal?.used(name, op, args),
@@ -3685,6 +3713,11 @@ export class LlEmitter {
     switch (t.kind) {
       case "f64":
         return "double";
+      // Both signed and unsigned 64-bit scalars are LLVM i64; the signedness
+      // is carried by the operation, never by the register type.
+      case "i64":
+      case "u64":
+        return "i64";
       case "bool":
         return "i1";
       case "procStream":
@@ -4462,6 +4495,15 @@ export class LlEmitter {
       this.declare("declare void @scr_conversion_trace(ptr)");
       this.B.line(`call void @scr_conversion_trace(ptr ${this.cstr(text)})`);
     };
+  }
+
+  /** Whether `fn`'s frame names itself by its interned function name and file
+   * (scr_stack_enter_named) instead of holding a preformatted line: every
+   * frame without positions does, except the functions
+   * `Error.captureStackTrace` names, which the runtime finds by their text
+   * (frameAnchors). */
+  namedFrame(fn: IrFunction): boolean {
+    return this.framePositionsOf(fn) === null && !this.frameAnchors.has(fn.name);
   }
 
   /** The positions `fn`'s frame takes, or null when its frame (if it has
@@ -5539,7 +5581,9 @@ export class LlEmitter {
                 ? `ret double ${f64Lit(0)}`
                 : t === "i1"
                   ? "ret i1 false"
-                  : "ret ptr null";
+                  : t === "i64"
+                    ? "ret i64 0"
+                    : "ret ptr null";
     }
     // Copy the scopes now: later declarations extend these lexical scopes.
     // Their bindings release in releaseScope's order: each scope's bindings
@@ -6279,6 +6323,8 @@ export class LlEmitter {
         let valueName = "false";
         if (arm.kind === "f64" || arm.kind === "procStream") {
           valueName = this.unionGetF64(v.name);
+        } else if (arm.kind === "i64" || arm.kind === "u64") {
+          valueName = this.unionGetI64(v.name);
         } else if (arm.kind === "bool") {
           valueName = this.unionGetBool(v.name);
         } else if (arm.kind === "string") {
@@ -6311,6 +6357,12 @@ export class LlEmitter {
       case "f64": {
         const truthy = B.tmp();
         B.line(`${truthy} = fcmp one double ${valueName}, ${f64Lit(0)}`);
+        return truthy;
+      }
+      case "i64":
+      case "u64": {
+        const truthy = B.tmp();
+        B.line(`${truthy} = icmp ne i64 ${valueName}, 0`);
         return truthy;
       }
       case "string": {
@@ -6489,6 +6541,7 @@ export class LlEmitter {
    * a retained peek. */
   unionExtract(uName: string, unionId: string, arm: IrType): string {
     if (arm.kind === "f64" || arm.kind === "procStream") return this.unionGetF64(uName);
+    if (arm.kind === "i64" || arm.kind === "u64") return this.unionGetI64(uName);
     if (arm.kind === "bool") return this.unionGetBool(uName);
     return this.retainFrame(this.unionPeek(uName, unionId), arm);
   }
@@ -6500,6 +6553,16 @@ export class LlEmitter {
     const t = this.B.tmp();
     this.B.line(`${p} = getelementptr inbounds %ScrUnion, ptr ${uName}, i64 0, i32 5`);
     this.B.line(`${t} = load double, ptr ${p}`);
+    return t;
+  }
+
+  /** A native 64-bit integer arm's payload: the slot's raw bits, loaded as
+   * i64 so a signaling-NaN-shaped value never crosses a double register. */
+  unionGetI64(uName: string): string {
+    const p = this.B.tmp();
+    const t = this.B.tmp();
+    this.B.line(`${p} = getelementptr inbounds %ScrUnion, ptr ${uName}, i64 0, i32 5`);
+    this.B.line(`${t} = load i64, ptr ${p}`);
     return t;
   }
 
@@ -6532,6 +6595,13 @@ export class LlEmitter {
     if (v.type.kind === "f64" || v.type.kind === "procStream") {
       this.declare(`declare ptr @scr_union_new_f64(i32, double)`);
       B.line(`${t} = call ptr @scr_union_new_f64(i32 ${tag}, double ${v.name})`);
+      return t;
+    }
+    if (v.type.kind === "i64" || v.type.kind === "u64") {
+      // The slot is uint64_t: the value must not cross a double register,
+      // where a signaling-NaN bit pattern would be quieted.
+      this.declare(`declare ptr @scr_union_new_i64(i32, i64)`);
+      B.line(`${t} = call ptr @scr_union_new_i64(i32 ${tag}, i64 ${v.name})`);
       return t;
     }
     if (v.type.kind === "bool") {
@@ -7339,6 +7409,10 @@ export class LlEmitter {
         `${raw} = load i64, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
       );
       B.line(`${r} = icmp ne i64 ${raw}, 0`);
+    } else if (acc === "i64") {
+      B.line(
+        `${r} = load i64, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
+      );
     } else {
       this.declare(`declare ptr @scr_box_get_ref(ptr)`);
       B.line(`${r} = call ptr @scr_box_get_ref(ptr ${box})`); // returns +1
@@ -7359,6 +7433,10 @@ export class LlEmitter {
       B.line(`${raw} = zext i1 ${value} to i64`);
       B.line(
         `store i64 ${raw}, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
+      );
+    } else if (acc === "i64") {
+      B.line(
+        `store i64 ${value}, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
       );
     } else {
       this.declare(`declare void @scr_box_set_ref(ptr, ptr)`);
@@ -7496,7 +7574,7 @@ export class LlEmitter {
     const acc = boxAccess(t);
     const cell = B.tmp();
     B.line(`${cell} = ${arrNewCall(this.shapeHost, t, "1")} ; TDZ cell`);
-    this.arrPush(cell, acc === "bool" ? "bool" : "f64", value, null);
+    this.arrPush(cell, acc === "bool" ? "bool" : acc === "i64" ? "i64" : "f64", value, null);
     this.declare(`declare void @scr_box_set_ref(ptr, ptr)`);
     B.line(`call void @scr_box_set_ref(ptr ${box}, ptr ${cell})`);
   }
@@ -7579,7 +7657,7 @@ export class LlEmitter {
     // retain/release pair is needed for the copied-out scalar.
     const cell = B.tmp();
     B.line(`${cell} = inttoptr i64 ${slotv} to ptr`);
-    const accTy = acc === "bool" ? "i1" : "double";
+    const accTy = acc === "bool" ? "i1" : acc === "i64" ? "i64" : "double";
     this.declare(
       `declare ${acc === "bool" ? "zeroext i1" : accTy} @scr_arr_get_${acc}(ptr, double)`,
     );
@@ -7606,7 +7684,7 @@ export class LlEmitter {
         else {
           const cell = this.B.tmp();
           this.B.line(`${cell} = inttoptr i64 ${slotv!} to ptr`);
-          const ty = acc === "bool" ? "i1" : "double";
+          const ty = acc === "bool" ? "i1" : acc === "i64" ? "i64" : "double";
           this.declare(
             `declare void @scr_arr_set_${acc}(ptr, double, ${acc === "bool" ? "i1 zeroext" : ty})`,
           );
@@ -9294,6 +9372,36 @@ export class LlEmitter {
     return true;
   }
 
+  /** `local = js.toDyn(js.add(js.fromDyn(local), suffix))` (an untyped
+   * `local += suffix`) on a boxed dyn binding, such as a `var` a closure
+   * appends to: the add and the store run in scr_js_box_add, which appends
+   * in place to a string only the box holds (emitJsBoxedSelfAdd). The
+   * suffix is evaluated before the box is read, so it must run no code
+   * (inertJsSuffix): another closure could otherwise rebind the box in
+   * between. The result is the sum, +1 and owned by the current frame;
+   * null when the general path is needed. */
+  emitBoxedJsSelfAdd(localId: string, value: IrExpr): LlValue | null {
+    if (value.kind !== "libCall" || value.fn !== "js.toDyn" || !jsImmediates(this)) return null;
+    const sum = value.args[0];
+    if (sum?.kind !== "libCall" || sum.fn !== "js.add") return null;
+    const [left, suffix] = sum.args;
+    const b = this.binding(localId);
+    if (
+      b.kind !== "boxed" ||
+      b.local === undefined ||
+      b.local.tdz ||
+      b.type.kind !== "dyn" ||
+      left?.kind !== "libCall" ||
+      left.fn !== "js.fromDyn" ||
+      left.args[0]?.kind !== "varRef" ||
+      left.args[0].localId !== localId ||
+      suffix === undefined ||
+      !inertJsSuffix(suffix)
+    )
+      return null;
+    return emitJsBoxedSelfAdd(this, this.loadBox(b.slot), suffix);
+  }
+
   emitContainerExpr(
     e: ExprOf<
       | "arrayLit"
@@ -9528,7 +9636,56 @@ export class LlEmitter {
   /** A shared array conversion can retype an array of this element type, so
    * the slot a narrow view reads may hold another union arm. */
   retargetedElem(elem: IrType): boolean {
-    return this.retargetedElementKeys.size > 0 && this.retargetedElementKeys.has(typeKey(elem));
+    return this.retargetedElements.size > 0 && this.retargetedElements.has(typeKey(elem));
+  }
+
+  /** Checks the element pointer `value` that a narrow view of an array read
+   * as `elem` before the read uses it as `elem`. A shared array conversion
+   * (arrayRetype) leaves one array under the narrow name and the union's:
+   * a store the frontend cannot see, such as a write through a dynamic view
+   * of the union array, can put another arm in a slot. The union's own tag
+   * helper names the arm of the value: NULL and the null sentinel are its
+   * unit arms, and a record or class union reads the shape word or class id,
+   * so `elem`'s tag answers exactly the values of `elem` and a shape or class
+   * outside the union answers -1. A `T | undefined` union tells only NULL
+   * from a pointer, so a record or class union's view decides when one
+   * exists. Another arm stops the program through the narrowing guard's trap
+   * instead of reading that arm's bytes with the narrow layout. Element
+   * types no shared conversion retypes emit nothing. */
+  guardRetargetedElem(value: string, elem: IrType): void {
+    this.checkRetargetedElem(this.B, value, elem);
+  }
+
+  /** The shared conversion whose union decides guardRetargetedElem for
+   * `elem`, or undefined when no shared conversion retypes `elem`. Only a
+   * pointer union shares the array (emitArrayRetype); a boxed union's
+   * conversion always copies. */
+  retargetedView(elem: IrType): RetargetedView | undefined {
+    if (this.retargetedElements.size === 0) return undefined;
+    const views = this.retargetedElements.get(typeKey(elem));
+    if (views === undefined) return undefined;
+    let view: RetargetedView | undefined;
+    for (const candidate of views) {
+      const union = this.nullableUnions.get(candidate.unionId);
+      if (union === null) continue;
+      if (view === undefined || union.repr !== "single") view = candidate;
+      if (union.repr !== "single") break;
+    }
+    return view;
+  }
+
+  /** guardRetargetedElem in the block builder `B`: the one element check
+   * every narrow read of an array slot makes, in the function being emitted
+   * or in a helper another builder holds (the JSON walkers, the dynamic
+   * snapshots and live views, ShapeHost.checkArrayElem). */
+  checkRetargetedElem(B: BlockBuilder, value: string, elem: IrType): boolean {
+    const view = this.retargetedView(elem);
+    if (view === undefined) return false;
+    const tag = emitUnionTag(B, this.nullableUnions.get(view.unionId), value);
+    const ok = B.tmp();
+    B.line(`${ok} = icmp eq i32 ${tag}, ${view.tag}`);
+    emitNarrowGuard(this, ok, "element", B);
+    return true;
   }
 
   /** Releases an element that a view read from an array slot. When a shared
@@ -9601,6 +9758,10 @@ export class LlEmitter {
         : (table, key, value) => this.journal?.entry(table, key, value),
       declare: (decl) => this.declare(decl),
       cstr: (text) => this.cstr(text),
+      checkArrayElem:
+        this.retargetedElements.size === 0
+          ? undefined
+          : (B, value, elem) => this.checkRetargetedElem(B, value, elem),
       sizeType: this.sizeType,
       compactRefBase: this.compactRefBase,
       rcAudit: this.shapeHost.objectAudit !== false,
@@ -10709,7 +10870,7 @@ export class LlEmitter {
     return arrPush(this, arr, acc, value, element);
   }
 
-  emitArrayCopyLoop(dst: string, src: string, acc: "f64" | "bool" | "ref"): void {
+  emitArrayCopyLoop(dst: string, src: string, acc: ArrayAccess): void {
     return emitArrayCopyLoop(this, dst, src, acc);
   }
 

@@ -212,6 +212,7 @@ import { workerTargetPaths } from "../worker-target.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
 import { handleEventReaderPrelude } from "./lower-event-target.js";
 import { dateClassOperationPrelude } from "./builtins/date-classes.js";
+import { wasmSuspendingReaderPrelude } from "./builtins/webassembly.js";
 import {
   cjsAccessorSnapshotStores,
   jsHoldsDynObject,
@@ -911,7 +912,7 @@ function dynamicImportRejectionOf(
       ? null
       : {
           message: refusal.message,
-          className: "%Error",
+          className: refusal.errorName === "TypeError" ? "%TypeError" : "%Error",
           code: refusal.code,
           ...(refusal.url === undefined ? {} : { url: refusal.url }),
           loc: locOf(call),
@@ -1179,6 +1180,17 @@ function jsonBindingName(name: ts.Identifier | ts.StringLiteral): string {
 }
 
 export function collectJsonImports(lowerer: Lowerer, parts: FileParts[]): void {
+  // Each import or export statement's specifier is asked for its symbol
+  // below; one batch answers them before the walk.
+  const specifiers: ts.Node[] = [];
+  for (const fp of parts) {
+    for (const stmt of fp.sf.statements.nodes) {
+      if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue;
+      const specifier = stmt.moduleSpecifier;
+      if (specifier !== undefined && ts.isStringLiteral(specifier)) specifiers.push(specifier);
+    }
+  }
+  lowerer.checker.prefetchSymbolsAtExact(specifiers);
   for (const fp of parts) {
     for (const stmt of fp.sf.statements.nodes) {
       let defaultName: ts.Identifier | undefined;
@@ -5783,6 +5795,7 @@ export function buildMain(lowerer: Lowerer): IrFunction {
     ...cjsModuleRegistryPrelude(lowerer, loc),
     ...handleEventReaderPrelude(lowerer, loc),
     ...dateClassOperationPrelude(lowerer, loc),
+    ...wasmSuspendingReaderPrelude(lowerer, loc),
   ];
   const roots = [lowerer.entry, ...lowerer.forkTargets, ...lowerer.workerTargets];
   const isAsync = roots.some((root) => lowerer.asyncInitFiles.has(root));
@@ -5940,7 +5953,15 @@ export function buildMain(lowerer: Lowerer): IrFunction {
       kind: "if",
       cond: { kind: "libCall", fn: "worker.isMainThread", args: [], type: BOOL, loc },
       then: mainBody,
-      else_: [...cjsModuleRegistryPrelude(lowerer, loc), ...(workerBody ?? [])],
+      // A worker thread starts here, and its startup work is its own: the
+      // module registry, and the startup registrations the runtime keeps
+      // per thread rather than per process, which a thread that skipped them
+      // would answer from another thread's (empty) slot.
+      else_: [
+        ...cjsModuleRegistryPrelude(lowerer, loc),
+        ...wasmSuspendingReaderPrelude(lowerer, loc),
+        ...(workerBody ?? []),
+      ],
       loc,
     });
   }

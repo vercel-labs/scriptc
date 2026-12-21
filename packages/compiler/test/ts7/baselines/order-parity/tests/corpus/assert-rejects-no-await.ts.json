@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/assert-rejects-no-await.ts"
+ ],
+ "diags": []
+}

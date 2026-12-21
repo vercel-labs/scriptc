@@ -58,6 +58,11 @@ ScrStr *scr_insp_error_cause(ScrError *e, double recurse, double depth);
  * traversal is here. dyn-boxed bytes render in the checked-dynamic tree's documented
  * Uint8Array identity. */
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth);
+ScrStr *scr_insp_promise_pending(ScrPromise *p, double recurse, double depth);
+bool scr_insp_promise_blocks(ScrPromise *p, double recurse, double depth);
+ScrStr *scr_insp_promise_blocked(ScrPromise *p, double recurse, double depth);
+ScrStr *scr_insp_promise_fulfilled(ScrPromise *p, ScrStr *body, double recurse, double depth);
+ScrStr *scr_insp_promise_rejected(ScrPromise *p, double recurse, double depth);
 /* A numeric typed array that is not a Buffer: `Uint8Array(n) [ ... ]`,
  * `[Uint8Array]` past the depth limit. Borrows b; +1. */
 ScrStr *scr_insp_typed_array(ScrBytes *b, double recurse, double depth);
@@ -88,6 +93,13 @@ typedef struct ScrInspFormatOptions {
   double break_length;
   double compact; /* -1 for false */
   bool sorted;
+  /* ctx.sorted when it is a comparator function (owned): the sort orders the
+   * rendered entries by its answer instead of their text. */
+  ScrDyn *sorted_comparator;
+  /* The options' stylize callback (owned), installed for the renders that
+   * follow: every styled leaf answers its call instead of the palette's
+   * codes. Null when the options do not name one. */
+  ScrDyn *stylize;
   double max_array_length; /* Infinity for null */
   bool numeric_separator;
   double max_string_length; /* Infinity for null */
@@ -103,6 +115,9 @@ void scr_insp_format_defaults(ScrInspFormatOptions *o, const char *surface);
 /* Reads inspect's options from an options object into o; false with the
  * SC2020 refusal pending for values that have no lowering. */
 bool scr_insp_format_read_options(const ScrDyn *options, ScrInspFormatOptions *o);
+/* Releases the function values an options read retained; every caller of
+ * scr_insp_format_read_options calls it once its renders are done. */
+void scr_insp_format_options_release(ScrInspFormatOptions *o);
 ScrStr *scr_insp_format(ScrDyn *const *args, size_t argc, const ScrInspFormatOptions *o);
 /* new StringDecoder(encoding) for an encoding of any type: Node's
  * normalizeEncoding, ERR_UNKNOWN_ENCODING formatted with %s (+1 or NULL). */
@@ -128,6 +143,12 @@ ScrStr *scr_insp_format_with_options(ScrDyn *options, ScrDyn *pack);
  * argument count (+1, or NULL with the exception pending). */
 ScrStr *scr_insp_inspect(ScrDyn *value, ScrDyn *options, ScrDyn *depth, ScrDyn *colors,
                          double argc);
+/* scr_insp_inspect's answer as a checked-dynamic value: a stylize callback
+ * that answers a non-string for a top-level primitive answers that value
+ * itself, as Node's inspect returns it (+1, or NULL with the exception
+ * pending). */
+ScrDyn *scr_insp_inspect_value(ScrDyn *value, ScrDyn *options, ScrDyn *depth, ScrDyn *colors,
+                               double argc);
 /* console.dir(value[, options]) over a checked-dynamic value: inspect with
  * custom inspection off over the program's util.inspect.defaultOptions,
  * then the call's own options; argc is the call's argument count (+1, or
@@ -304,6 +325,11 @@ ScrBytes *scr_fs_read_file_bytes(ScrStr *path); /* +1 */
 ScrStr *scr_fs_read_file_str_opts(ScrStr *path, const ScrDyn *options);   /* +1 string */
 ScrBytes *scr_fs_read_file_bytes_opts(ScrStr *path, const ScrDyn *options); /* +1 Buffer */
 ScrDyn *scr_fs_read_file_sync_dyn(ScrStr *path, const ScrDyn *options);   /* +1 dyn */
+/* fs.readFile's record: the same read with Node's async size check first. */
+ScrDyn *scr_fs_read_file_async_dyn(ScrStr *path, const ScrDyn *options);  /* +1 dyn */
+/* The same answer over a descriptor held at run time, which stays open: Node
+ * validates the options, then the descriptor. Borrows all three. */
+ScrDyn *scr_fs_read_fd_dyn(const ScrDyn *value, const ScrDyn *options, const ScrStr *name);
 /* statSync / lstatSync / fstatSync with the options held at run time: the
  * bigint member picks Stats or BigIntStats, throwIfNoEntry (stat and lstat)
  * the missing-entry answer. A +1 dynamic Stats object, or NULL with the
@@ -312,10 +338,14 @@ ScrDyn *scr_fs_stat_sync_dyn(ScrStr *path, const ScrDyn *options);        /* +1 
 ScrDyn *scr_fs_lstat_sync_dyn(ScrStr *path, const ScrDyn *options);       /* +1 dyn */
 ScrDyn *scr_fs_fstat_sync_dyn(const ScrDyn *fd, const ScrDyn *options); /* +1 dyn */
 ScrStr *scr_fs_read_file_encoded(ScrStr *path, ScrStr *encoding);
+/* fs.promises.readFile's path read: the same with Node's async size check. */
+ScrStr *scr_fs_read_file_encoded_checked(ScrStr *path, ScrStr *encoding);
 /* readFileSync's encoding check (ERR_INVALID_ARG_VALUE), on its own: the
  * check Node runs before it converts a URL path. */
 void scr_fs_check_read_encoding(ScrStr *encoding);
 ScrStr *scr_fs_read_fd_encoded(double fd, ScrStr *encoding);
+/* fs.promises.readFile(fd)'s read: the same with Node's async size check. */
+ScrStr *scr_fs_read_fd_encoded_checked(double fd, ScrStr *encoding);
 ScrDyn *scr_fs_callback_value(ScrStr *member, double length);
 ScrDyn *scr_fs_callback_call(ScrStr *member, const ScrDyn *args);
 /* The error-first callback queue (scr_bytes_io.c): a pending exception
@@ -329,6 +359,7 @@ ScrStr *scr_fs_validated_path(const ScrDyn *value, const char *name);
  * nullish), or NULL with an exception pending. */
 ScrDyn *scr_fs_option_get(const ScrDyn *options, const char *name);
 ScrBytes *scr_fs_read_fd_bytes(double fd);      /* +1; the fd form (scr_lib.c) */
+ScrBytes *scr_fs_read_fd_bytes_unchecked(double fd);
 void scr_fs_write_file_bytes(ScrStr *path, const ScrBytes *data);
 void scr_fs_write_file_flags_bytes(ScrStr *path, const ScrBytes *data, double mode,
                                    double exclusive);

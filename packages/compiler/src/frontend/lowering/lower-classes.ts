@@ -210,7 +210,6 @@ import {
   lowerWorkerNew,
 } from "./builtins/workers.js";
 import {
-  noLoweringDiag,
   unsupportedPackageValueDiag,
   unsupportedDiag,
   type ScrDiagnostic,
@@ -245,6 +244,7 @@ import {
   INSPECT_CUSTOM_MEMBER,
   classSymbolKeyOf,
   classSymbolKeyOfSymbol,
+  isInspectCustomAccess,
   symbolFieldDisplayName,
   type ClassSymbolIdentity,
 } from "./symbol-fields.js";
@@ -1494,6 +1494,19 @@ const ERROR_CLASS_VALUES: ReadonlySet<string> = new Set([
   "%URIError",
 ]);
 
+/** A builtin error class's value-constructor parameters: the (message?,
+ * options?) pair Error takes, or AssertionError's single options record. */
+function errorValueCtorParams(irName: string): { valueCtorParams?: ParamShape[] } {
+  if (irName === "%AssertionError") return { valueCtorParams: [{ type: DYN, mode: "omittable" }] };
+  if (!ERROR_CLASS_VALUES.has(irName)) return {};
+  return {
+    valueCtorParams: [
+      { type: DYN, mode: "omittable" },
+      { type: DYN, mode: "omittable" },
+    ],
+  };
+}
+
 /**
  * `RUNTIME_ERROR_PREFIX_FIELDS` mirrors scr_error.h's `ScrError` field for
  * field (after its `rc` and `vt` header), because a subclass's struct puts
@@ -1523,6 +1536,8 @@ export const RUNTIME_ERROR_PREFIX_FIELDS: readonly { name: string; type: IrType 
   // layout must mirror the header exactly: a subclass's first field lands
   // on this byte, so a bool field would otherwise set it.
   { name: "%errnoUndefined", type: BOOL },
+  { name: "%urlInput", type: STRING },
+  { name: "%urlBase", type: STRING },
 ];
 
 /** The builtin Error hierarchy
@@ -1586,14 +1601,7 @@ export function registerBuiltinErrorClasses(lowerer: Lowerer): void {
       // The ECMAScript error constructors take (message?, options?);
       // DOMException, AggregateError, AssertionError and SuppressedError
       // have their own construction and are not values.
-      ...(ERROR_CLASS_VALUES.has(irName)
-        ? {
-            valueCtorParams: [
-              { type: DYN, mode: "omittable" as const },
-              { type: DYN, mode: "omittable" as const },
-            ],
-          }
-        : {}),
+      ...errorValueCtorParams(irName),
       base,
       subclasses: [],
       throwingSetters: [],
@@ -8790,7 +8798,8 @@ function runtimeClassConstruct(info: ClassInfo): IrFunction {
   const ids = params.map((_, i) => `a${i}.0`);
   const args = ids.map((id) => varRef(id, DYN, loc));
   let fn: IrLibFn = "error.newOptions";
-  if (info.builtinEmitter) fn = "emitter.new";
+  if (info.def.name === "%AssertionError") fn = "assert.errorNew";
+  else if (info.builtinEmitter) fn = "emitter.new";
   else if (info.builtinStream !== undefined) {
     fn = `${streamCtorShape(info.def.name).fn}.newDyn` as IrLibFn;
     args.push(dynUndefinedExpr(loc));
@@ -11171,7 +11180,7 @@ function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLi
  * `get:x` and `set:x`). A call on `base`'s class then dispatches on the
  * receiver; devirtualization turns it back into a direct call when no such
  * override is reachable. */
-function localOverrideBelow(
+export function localOverrideBelow(
   lowerer: Lowerer,
   base: ts.Node,
   name: string,
@@ -11195,8 +11204,9 @@ function localOverrideBelow(
               : ts.isSetAccessorDeclaration(m)) &&
           m.body !== undefined &&
           m.name !== undefined &&
-          (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) &&
-          m.name.text === member &&
+          (name === INSPECT_CUSTOM_MEMBER
+            ? ts.isComputedPropertyName(m.name) && isInspectCustomAccess(lowerer, m.name.expression)
+            : (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) && m.name.text === member) &&
           !ts.getModifiers(m)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
       ) || localOverrideBelow(lowerer, sub, name, visited),
   );
@@ -14939,113 +14949,32 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
     lowerer.isStdlibGlobal(expr.expression.expression, "Intl")
   ) {
     const args = expr.arguments?.nodes ?? [];
-    // An argument whose value IS undefined: exactly undefined, or void. A
-    // union that merely includes undefined may hold a locale or an options
-    // object at run time, and the constructor cannot inspect either — such
-    // an argument is refused below rather than silently read as the default
-    // locale or the default options.
-    const undefinedArg = (arg: ts.Expression): boolean => {
-      const flags = lowerer.typeOf(arg).flags;
-      return flags === ts.TypeFlags.Undefined || flags === ts.TypeFlags.Void;
-    };
-    // A literal language tag: Unicode grapheme clusters have no locale
-    // tailoring. Only tags of the form language[-script][-region] are
-    // accepted; each is well-formed, so Node constructs the segmenter
-    // without the RangeError a malformed tag throws.
-    const literalLocale = (arg: ts.Expression): boolean =>
-      ts.isStringLiteralLike(arg) &&
-      /^[A-Za-z]{2,3}(-[A-Za-z]{4})?(-([A-Za-z]{2}|[0-9]{3}))?$/.test(arg.text);
-    if (args.length > 2 || (args[0] && !undefinedArg(args[0]) && !literalLocale(args[0]))) {
-      lowerer.noLowering(
-        "Intl.Segmenter locale negotiation",
-        expr,
-        "omit the locale, pass undefined, or pass one language tag as a string literal",
-      );
-    }
-    // Word segmentation lowers through ICU (scr_intl.c). Sentence
-    // segmentation does not: JavaScript dependencies may construct sentence
-    // segmenters they use only on some paths, so the construction compiles
-    // and their segment() throws SC2020; TypeScript sources keep the
-    // build-time refusal.
-    const granularities = isJsSourceFile(ts.getSourceFileOfNode(expr))
-      ? ["grapheme", "word", "sentence"]
-      : ["grapheme", "word"];
-    const options = args[1];
-    let granularity = "grapheme";
-    if (options && !undefinedArg(options)) {
-      // An object literal of `granularity` entries (none: the default; a
-      // repeated key: the last one, as in JavaScript).
-      if (!ts.isObjectLiteralExpression(options))
-        lowerer.noLowering(
-          "Intl.Segmenter options",
-          options,
-          'the native segmenter supports default options, { granularity: "grapheme" } and { granularity: "word" }; sentence segmentation remains unsupported',
+    if (args.length > 2) lowerer.noLowering(`Intl.Segmenter with ${args.length} arguments`, expr);
+    const dynArg = (arg: ts.Expression | undefined): IrExpr => {
+      if (arg === undefined)
+        return lowerer.coerceToExpected(
+          { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+          DYN,
         );
-      for (const property of options.properties.nodes) {
-        if (
-          !ts.isPropertyAssignment(property) ||
-          !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) ||
-          property.name.text !== "granularity" ||
-          !ts.isStringLiteral(property.initializer) ||
-          !granularities.includes(property.initializer.text)
-        ) {
-          lowerer.noLowering(
-            "Intl.Segmenter options",
-            options,
-            'the native segmenter supports default options, { granularity: "grapheme" } and { granularity: "word" }; sentence segmentation remains unsupported',
-          );
-        }
-        granularity = property.initializer.text;
-      }
-    }
-    // Explicit undefined expressions can carry effects; retain argument order.
-    const stmts: IrStmt[] = args.map((arg) => {
-      const value = lowerer.lowerExpr(arg);
-      return {
-        kind: "exprStmt",
-        expr: value.type.kind === "void" ? value : lowerer.coerceInto(arg, value, DYN),
-        loc: locOf(arg),
-      };
-    });
+      if (ts.isSpreadElement(arg))
+        lowerer.noLowering("Intl.Segmenter options as a spread argument", arg);
+      const value = lowerer.lowerExprExpecting(arg, DYN);
+      if (value.type.kind === "dyn") return value;
+      if (value.type.kind === "void") lowerer.badType(arg, lowerer.typeOf(arg));
+      return lowerer.coerceInto(arg, value, DYN);
+    };
     // Grapheme segmentation is the engine-free table-driven segmenter
     // (scr_grapheme.c). NOTE: once ICU is established everywhere, this fast
     // path is deleted in favor of ICU's character iterator (design I4).
-    let result: IrExpr = { kind: "libCall", fn: "intl.segmenterNew", args: [], type: DYN, loc };
-    if (granularity === "word") {
-      // ICU's word iterator at the requested locale; a literal language tag
-      // is the locale, and the empty string means the default locale (what
-      // Node negotiates when the argument is absent or undefined).
-      const tag = args[0] !== undefined && ts.isStringLiteralLike(args[0]) ? args[0].text : "";
-      result = {
-        kind: "libCall",
-        fn: "icu.segmenterWord",
-        args: [strLit(tag, loc)],
-        type: DYN,
-        loc,
-      };
-    }
-    // A sentence segmenter carries its segment() refusal, which coverage
-    // lists as deferred to runtime.
-    if (granularity === "sentence") {
-      const surface = `Intl.Segmenter segmentation with granularity '${granularity}'`;
-      lowerer.runtimeFences.push(
-        noLoweringDiag(
-          surface,
-          loc,
-          "only grapheme and word segmenters segment; sentence segmenters construct",
-        ),
-      );
-      const line = ts.getLineAndCharacterOfPosition(ts.getSourceFileOfNode(expr), loc.start).line;
-      const refusal = `${surface} is not supported yet [SC2020 at ${loc.file}:${line + 1}]`;
-      result = {
-        kind: "libCall",
-        fn: "intl.segmenterRefusing",
-        args: [strLit(refusal, loc)],
-        type: DYN,
-        loc,
-      };
-    }
-    return stmts.length ? { kind: "seqExpr", stmts, result, type: DYN, loc } : result;
+    if (args.length === 0)
+      return { kind: "libCall", fn: "intl.segmenterNew", args: [], type: DYN, loc };
+    return {
+      kind: "libCall",
+      fn: "icu.segmenterNew",
+      args: [dynArg(args[0]), dynArg(args[1])],
+      type: DYN,
+      loc,
+    };
   }
   // `new XRWebGLLayer(...)` where the callee names a global only a
   // types-only package declares: Node throws the ReferenceError at the

@@ -367,7 +367,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // query names (the link requirements pair dnsResolve with regex).
   ["scr_dns_resolve.c", all("dgram", "dnsResolve")],
   // Sockets as untyped values run over the dgram unit.
-  ["scr_dgram_dyn.c", all("dgram", "dgramDyn")],
+  ["scr_dgram_dyn.c", { all: ["dgram"], any: ["dgramDyn", "dc"] }],
   // TextEncoder and TextDecoder records boxed as untyped values.
   ["scr_text_codec_dyn.c", "textCodecDyn"],
   ["scr_watch.c", any("watch", "watchEvents")],

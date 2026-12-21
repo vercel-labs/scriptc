@@ -1415,38 +1415,20 @@ static const char *const scr_h2_dc_names[SCR_H2_DC_CHANNELS] = {
   "http2.server.stream.error",
 };
 
-static SCR_TL double scr_h2_dc_handles[SCR_H2_DC_CHANNELS];
-static SCR_TL bool scr_h2_dc_resolved[SCR_H2_DC_CHANNELS];
+static SCR_TL ScrDcHandleCache scr_h2_dc_cache[SCR_H2_DC_CHANNELS];
 
 /* The channel's handle, or NaN when the unit is not linked. */
 static double scr_h2_dc_handle(int index) {
-  if (!scr_h2_dc_resolved[index]) {
-    scr_h2_dc_resolved[index] = true;
-    scr_h2_dc_handles[index] = NAN;
-    if (scr_optional_dc != NULL) {
-      const char *name = scr_h2_dc_names[index];
-      ScrStr *text = scr_str_new(name, strlen(name));
-      ScrDyn *key = scr_dyn_new_str(text);
-      scr_str_release(text);
-      double handle = scr_optional_dc->channel(key);
-      scr_dyn_release(key);
-      if (handle == handle) scr_h2_dc_handles[index] = handle;
-    }
-  }
-  return scr_h2_dc_handles[index];
+  return scr_dc_channel_handle(&scr_h2_dc_cache[index], scr_h2_dc_names[index]);
 }
 
 static bool scr_h2_dc_active(int index) {
-  double handle = scr_h2_dc_handle(index);
-  return handle == handle && scr_optional_dc != NULL &&
-         scr_optional_dc->chan_has_subscribers(handle);
+  return scr_dc_channel_active(&scr_h2_dc_cache[index], scr_h2_dc_names[index]);
 }
 
 /* Publish a message this unit built (+1). */
 static void scr_h2_dc_publish(int index, ScrDyn *message /*+1*/) {
-  double handle = scr_h2_dc_handle(index);
-  if (handle == handle && scr_optional_dc != NULL) scr_optional_dc->publish(handle, message);
-  scr_dyn_release(message);
+  scr_dc_channel_publish(&scr_h2_dc_cache[index], scr_h2_dc_names[index], message);
 }
 
 /* { stream } (+1): every message starts with it, in Node's key order. */

@@ -76,6 +76,7 @@ import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
 import { nodeApiCalleeOf } from "../node-api-import.js";
+import { fsDirCalleeOf, type FsDirMember } from "../fs-dir-import.js";
 import {
   islandArgument,
   lowerIslandSuperCall,
@@ -1201,6 +1202,12 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   {
     const codeGeneration = codeGenerationCalleeOf(lowerer, expr.expression);
     if (codeGeneration !== null) return lowerCodeGenerationCall(lowerer, expr, codeGeneration);
+  }
+  // @scriptc/fs-dir: descriptor-relative filesystem calls the compiler owns
+  // (fs-dir-import.ts). The module is internal; its Node.js body never runs.
+  {
+    const dir = fsDirCalleeOf(lowerer.program, expr.expression);
+    if (dir !== null) return lowerFsDirCall(lowerer, expr, dir, loc);
   }
   // @scriptc/node call/callSync: a call into the Node island helper
   // (lower-node-island.ts).
@@ -17271,4 +17278,42 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
     type: DYN,
     loc,
   };
+}
+
+/** `@scriptc/fs-dir` calls: the descriptor is evaluated first, then the name,
+ *  and the runtime call takes them in that order. `mode` is Node's 0o666
+ *  default when the program leaves it out. */
+function lowerFsDirCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  member: FsDirMember,
+  loc: SrcLoc,
+): IrExpr {
+  const args = call.arguments.nodes;
+  const dirOf = (index: number): IrExpr => lowerer.lowerExprExpecting(args[index]!, F64);
+  const textOf = (index: number): IrExpr => lowerer.lowerExprExpecting(args[index]!, STRING);
+  switch (member) {
+    case "openDirNoFollow":
+      return { kind: "libCall", fn: "fs.dirOpenNoFollow", args: [textOf(0)], type: F64, loc };
+    case "openChild":
+      return {
+        kind: "libCall",
+        fn: "fs.dirOpenChild",
+        args: [dirOf(0), textOf(1), dirOf(2), args.length > 3 ? dirOf(3) : numLit(0o666, loc)],
+        type: F64,
+        loc,
+      };
+    case "names": {
+      const type: IrType = { kind: "array", elem: STRING };
+      return { kind: "libCall", fn: "fs.dirNames", args: [dirOf(0)], type, loc };
+    }
+    case "childKind":
+      return {
+        kind: "libCall",
+        fn: "fs.dirChildKind",
+        args: [dirOf(0), textOf(1)],
+        type: F64,
+        loc,
+      };
+  }
 }

@@ -2045,6 +2045,12 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
 ];
 
 const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
+  // Descriptor-relative operations (@scriptc/fs-dir): an open, a listing or a
+  // kind read can fail on the directory or the entry.
+  "fs.dirOpenNoFollow",
+  "fs.dirOpenChild",
+  "fs.dirNames",
+  "fs.dirChildKind",
   "fs.mkdirDynVoidSync",
   "fs.mkdirModeValueSync",
   "fs.mkdirModeStrValueSync",

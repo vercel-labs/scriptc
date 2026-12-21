@@ -894,6 +894,12 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.openNumericStrSync": "scr_fs_open_numeric_str",
   "fs.openNumericDynSync": "scr_fs_open_numeric_dyn",
   "fs.openStrModeSync": "scr_fs_open_str_mode",
+  // Descriptor-relative directory operations (scr_fs_dir_at.c): every child
+  // is opened inside the descriptor, never through the path again.
+  "fs.dirOpenNoFollow": "scr_fs_dir_open_nofollow",
+  "fs.dirOpenChild": "scr_fs_dir_open_child",
+  "fs.dirNames": "scr_fs_dir_names",
+  "fs.dirChildKind": "scr_fs_dir_child_kind",
   "fs.openNativeSync": "scr_fs_open_native",
   "fs.openDynSync": "scr_fs_open_dyn",
   "fs.openModeDynSync": "scr_fs_open_mode_dyn",

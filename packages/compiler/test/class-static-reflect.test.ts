@@ -96,12 +96,15 @@ test("a symbol key built from a long chain of consts folds once per declaration"
     expect(names.length).toBe(1);
     const name = names[0];
     const started = Date.now();
-    const folds = jsSymbolKeyedClassName(world.p7 as any, {
-      code: 1166,
-      fileName: join(world.dir, "chain.js"),
-      pos: name!.pos,
-      end: name!.end,
-    } as any);
+    const folds = jsSymbolKeyedClassName(
+      world.p7 as any,
+      {
+        code: 1166,
+        fileName: join(world.dir, "chain.js"),
+        pos: name!.pos,
+        end: name!.end,
+      } as any,
+    );
     expect(folds).toBe(true);
     expect(Date.now() - started).toBeLessThan(5_000);
   } finally {
@@ -111,22 +114,26 @@ test("a symbol key built from a long chain of consts folds once per declaration"
 
 test("a string key and a non-constant symbol stay with tsc", () => {
   const world = buildTwoWorlds({
-    "keys.js": [
-      'const lit = "x";',
-      "class S { [lit] = 1; }",
-      "class N { [Symbol(Math.random())] = 1; }",
-      'const k = new S(); const n = new N();',
-    ].join("\n") + "\n",
+    "keys.js":
+      [
+        'const lit = "x";',
+        "class S { [lit] = 1; }",
+        "class N { [Symbol(Math.random())] = 1; }",
+        "const k = new S(); const n = new N();",
+      ].join("\n") + "\n",
   });
   try {
     const names = computedNames(world, "keys.js");
     const folds = names.map((name: any) =>
-      jsSymbolKeyedClassName(world.p7 as any, {
-        code: 1166,
-        fileName: join(world.dir, "keys.js"),
-        pos: name.pos,
-        end: name.end,
-      } as any),
+      jsSymbolKeyedClassName(
+        world.p7 as any,
+        {
+          code: 1166,
+          fileName: join(world.dir, "keys.js"),
+          pos: name.pos,
+          end: name.end,
+        } as any,
+      ),
     );
     expect(folds).toEqual([false, false]);
   } finally {

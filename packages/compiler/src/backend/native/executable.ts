@@ -176,6 +176,7 @@ function linksDynPromiseUnit(opts: CcOptions): boolean {
     // The dns resolve family settles its promise results through the unit
     // (scr_dns_resolve.c).
     opts.dnsResolve === true ||
+    opts.inspPromise === true ||
     // Island promises cross as dyn promise boxes (scr_node_island_handle.c).
     opts.nodeIsland === true ||
     // t.waitFor polls a dyn condition and returns a dyn promise

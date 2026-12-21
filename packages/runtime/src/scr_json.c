@@ -9045,6 +9045,34 @@ static bool scr_class_extra_key_delete(ScrDyn *recv, const ScrDynTypedClassOps *
   return true;
 }
 
+typedef struct {
+  const ScrDynTypedClassOps *ops;
+  const char *type_key;
+} ScrDynTypedClassKey;
+
+static SCR_TL ScrDynTypedClassKey *scr_class_keys;
+static SCR_TL size_t scr_nclass_keys;
+
+static void scr_class_keys_cleanup(void) {
+  free(scr_class_keys);
+  scr_class_keys = NULL;
+  scr_nclass_keys = 0;
+}
+
+void scr_dyn_typed_class_set_key(const ScrDynTypedClassOps *ops, const char *type_key) {
+  if (!ops || !type_key) return;
+  for (size_t i = 0; i < scr_nclass_keys; i++)
+    if (scr_class_keys[i].ops == ops) return;
+  if (scr_nclass_keys == 0) scr_atexit(scr_class_keys_cleanup);
+  ScrDynTypedClassKey *grown =
+      realloc(scr_class_keys, (scr_nclass_keys + 1) * sizeof *grown);
+  if (!grown) scr_json_oom();
+  scr_class_keys = grown;
+  scr_class_keys[scr_nclass_keys].ops = ops;
+  scr_class_keys[scr_nclass_keys].type_key = type_key;
+  scr_nclass_keys++;
+}
+
 const ScrStr *scr_dyn_typed_ref_class_name(const ScrDyn *d) {
   if (!d || d->kind != SCR_DYN_TYPED_REF || d->prototype || scr_typed_ref_instance_proto(d))
     return NULL;
@@ -9052,6 +9080,15 @@ const ScrStr *scr_dyn_typed_ref_class_name(const ScrDyn *d) {
   return ops ? ops->class_name : NULL;
 }
 
+const char *scr_dyn_typed_ref_class_key(const ScrDyn *d) {
+  if (!d || d->kind != SCR_DYN_TYPED_REF || d->prototype || scr_typed_ref_instance_proto(d))
+    return NULL;
+  const ScrDynTypedClassOps *ops = scr_typed_ref_class_ops(d);
+  if (!ops) return NULL;
+  for (size_t i = 0; i < scr_nclass_keys; i++)
+    if (scr_class_keys[i].ops == ops) return scr_class_keys[i].type_key;
+  return NULL;
+}
 
 static bool scr_dyn_name_in_strs(const ScrStr *key, ScrStr *const *names, size_t count) {
   for (size_t i = 0; i < count; i++) {
@@ -12669,7 +12706,9 @@ ScrDyn *scr_dyn_new_handle(void *h, ScrDynHandleTag tag) {
       tag == SCR_DYNH_SQLITE_TAG_STORE || tag == SCR_DYNH_SQLITE_LIMITS ||
       tag == SCR_DYNH_SQLITE_SESSION ||
       tag == SCR_DYNH_CIPHER || tag == SCR_DYNH_DECIPHER || tag == SCR_DYNH_SIGN ||
-      tag == SCR_DYNH_VERIFY || tag == SCR_DYNH_FETCH_REQUEST ||
+      tag == SCR_DYNH_VERIFY || tag == SCR_DYNH_DIFFIE_HELLMAN ||
+      tag == SCR_DYNH_DIFFIE_HELLMAN_GROUP || tag == SCR_DYNH_ECDH ||
+      tag == SCR_DYNH_FETCH_REQUEST ||
       /* The http request and response are collector nodes (scr_http.c): a
        * value a program hangs off one can point back at it. */
       tag == SCR_DYNH_HTTP_REQ || tag == SCR_DYNH_HTTP_RES ||
@@ -12815,11 +12854,23 @@ ScrDyn *scr_dyn_promise_key_get(const ScrDyn *d, const ScrStr *k) {
 /* ── handle methods as values (ScrDynHandleMethod) ──────────────────
  * One function per (tag, method), as Node's prototype methods are shared
  * by every instance. The function calls invoke on its `this` when that is
- * a handle of its tag, and otherwise raises the class's ERR_INVALID_THIS
+ * a handle of its tag, and otherwise raises the class's invalid-this
  * TypeError (or answers a promise rejected with it), as the WebIDL brand
  * checks do. closure->fn holds the method entry, caps[0] the tag. */
 static SCR_TL ScrDyn **scr_dynh_method_values[SCR_DYNH_CAPACITY];
 static SCR_TL bool scr_dynh_method_values_registered;
+/* The class whose method values another class's handles answer, + 1;
+ * 0 = its own (scr_dyn_handle_share_methods). */
+static SCR_TL uint16_t scr_dynh_method_owner[SCR_DYNH_CAPACITY];
+
+void scr_dyn_handle_share_methods(ScrDynHandleTag tag, ScrDynHandleTag owner) {
+  if (tag == owner) return;
+  scr_dynh_method_owner[tag] = (uint16_t)(owner + 1);
+}
+
+bool scr_dyn_handle_shares_methods(ScrDynHandleTag tag, ScrDynHandleTag owner) {
+  return scr_dynh_method_owner[tag] == (uint16_t)(owner + 1);
+}
 
 static void scr_dynh_method_values_cleanup(void) {
   for (size_t tag = 0; tag < SCR_DYNH_CAPACITY; tag++) {
@@ -12831,6 +12882,13 @@ static void scr_dynh_method_values_cleanup(void) {
       if (values[i]) scr_dyn_release(values[i]);
     free(values);
   }
+}
+
+void scr_dyn_handle_throw_invalid_this(const ScrDynHandleOps *ops, const char *message) {
+  if (ops->invalid_this_kind == SCR_DYN_INVALID_THIS_PLAIN)
+    scr_throw_error_msg(SCR_ERR_TYPE, message, strlen(message));
+  else
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, strlen(message), "ERR_INVALID_THIS");
 }
 
 static ScrDyn *scr_dynh_method_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
@@ -12846,7 +12904,8 @@ static ScrDyn *scr_dynh_method_call(ScrClosure *closure, ScrDyn *const *args, si
   if (scr_dyn_handle_class_ops && scr_dyn_handle_class_ops->receiver(tag, self, &receiver)) {
     result = receiver ? scr_dyn_handle_class_ops->method_call(ops, receiver, method->name, args, argc) : NULL;
     scr_dyn_release(receiver);
-  } else if (!scr_dyn_handle_class_ops && self->kind == SCR_DYN_HANDLE && self->v.handle.tag == tag) {
+  } else if (!scr_dyn_handle_class_ops && self->kind == SCR_DYN_HANDLE &&
+             (self->v.handle.tag == tag || scr_dyn_handle_shares_methods(self->v.handle.tag, tag))) {
     void *prev_target = scr_dyn_method_value_target;
     const char *prev_name = scr_dyn_method_value_name;
     scr_dyn_method_value_target = self->v.handle.ptr;
@@ -12858,7 +12917,7 @@ static ScrDyn *scr_dynh_method_call(ScrClosure *closure, ScrDyn *const *args, si
     const char *message = method->invalid_this ? method->invalid_this
                           : ops->invalid_this  ? ops->invalid_this
                                                : "Illegal invocation";
-    scr_throw_error_msg_code(SCR_ERR_TYPE, message, strlen(message), "ERR_INVALID_THIS");
+    scr_dyn_handle_throw_invalid_this(ops, message);
     result = method->rejects && ops->rejected ? ops->rejected() : NULL;
   }
   scr_dyn_release(self);
@@ -12873,6 +12932,16 @@ SCR_TL const ScrWebStreamBridge *scr_web_stream_bridge = NULL;
  * entry answers that entry's function: Node aliases a prototype method by
  * assignment, so the two reads are one value (`mime.toJSON ===
  * mime.toString`, `params[Symbol.iterator] === params.entries`). */
+/* The tag's method entry for `key`, or NULL when its class has no such
+ * method. */
+static const ScrDynHandleMethod *scr_dynh_find_method(const ScrDynHandleOps *ops, const char *key,
+                                                      size_t len) {
+  const ScrDynHandleMethod *methods = ops ? ops->methods : NULL;
+  for (size_t i = 0; methods && methods[i].name; i++)
+    if (strlen(methods[i].name) == len && memcmp(methods[i].name, key, len) == 0) return &methods[i];
+  return NULL;
+}
+
 static ScrDyn *scr_dynh_method_value(ScrDynHandleTag tag, const ScrDynHandleOps *ops, const char *key, size_t len) {
   const ScrDynHandleMethod *methods = ops->methods;
   if (!methods || !ops->invoke) return NULL;
@@ -12880,6 +12949,12 @@ static ScrDyn *scr_dynh_method_value(ScrDynHandleTag tag, const ScrDynHandleOps 
   for (i = 0; methods[i].name; i++)
     if (strlen(methods[i].name) == len && memcmp(methods[i].name, key, len) == 0) break;
   if (!methods[i].name) return NULL;
+  if (scr_dynh_method_owner[tag]) {
+    ScrDynHandleTag owner = (ScrDynHandleTag)(scr_dynh_method_owner[tag] - 1);
+    const ScrDynHandleOps *owner_ops = scr_dyn_handle_ops(owner);
+    const ScrDynHandleMethod *shared = scr_dynh_find_method(owner_ops, key, len);
+    if (shared != NULL) return scr_dynh_method_value(owner, owner_ops, key, len);
+  }
   if (methods[i].same_as) {
     size_t j;
     for (j = 0; methods[j].name; j++)
@@ -25881,12 +25956,9 @@ static void scr_dyn_handle_accessor_brand_throw(const ScrDynHandleOps *ops, cons
   } else if (receiver->kind == SCR_DYN_NULL || receiver->kind == SCR_DYN_UNDEF) {
     static const char message[] = "Cannot convert undefined or null to object";
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
-  } else if (ops->invalid_this != NULL) {
-    scr_throw_error_msg_code(SCR_ERR_TYPE, ops->invalid_this, strlen(ops->invalid_this),
-                             "ERR_INVALID_THIS");
   } else {
     static const char message[] = "Illegal invocation";
-    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    scr_dyn_handle_throw_invalid_this(ops, ops->invalid_this ? ops->invalid_this : message);
   }
 }
 
@@ -26015,12 +26087,9 @@ static ScrDyn *scr_dyn_obj_read_receiver(const ScrDyn *d, const char *key, size_
         if (scr_dyn_handle_accessor_rejects(current, key, key_len) && ops->rejected != NULL) {
           if (ops->accessor_brand_error != NULL) {
             ops->accessor_brand_error(key, key_len, receiver);
-          } else if (ops->invalid_this != NULL) {
-            scr_throw_error_msg_code(SCR_ERR_TYPE, ops->invalid_this, strlen(ops->invalid_this),
-                                     "ERR_INVALID_THIS");
           } else {
             static const char message[] = "Illegal invocation";
-            scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+            scr_dyn_handle_throw_invalid_this(ops, ops->invalid_this ? ops->invalid_this : message);
           }
           return ops->rejected();
         }

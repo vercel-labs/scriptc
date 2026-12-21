@@ -17223,7 +17223,11 @@ export function reflectedClassTargets(lowerer: Lowerer): {
      * (`ns.Cls`, `ns.Sub.Cls`) is the same class object: the checker answers
      * the class's own symbol for the property access, so it joins the set the
      * same way an identifier does. */
-    if (!ts.isIdentifier(t) && !ts.isPropertyAccessExpression(t) && !ts.isElementAccessExpression(t))
+    if (
+      !ts.isIdentifier(t) &&
+      !ts.isPropertyAccessExpression(t) &&
+      !ts.isElementAccessExpression(t)
+    )
       return;
     types.add(lowerer.checker.getTypeAtLocation(t));
     let sym: ts.Symbol | undefined = lowerer.checker.getSymbolAtLocation(t);

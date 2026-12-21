@@ -25,8 +25,7 @@ async function liftedNames(main: string): Promise<string[]> {
     await writeFile(join(dir, "b.ts"), CLASS);
     const outPath = join(dir, "main.ir.json");
     const result = await compile(join(dir, "main.ts"), { outDir: dir, outPath, outputKind: "ir" });
-    if (!result.ok)
-      throw new Error(`refused: ${result.diagnostics.map((d) => d.code).join(", ")}`);
+    if (!result.ok) throw new Error(`refused: ${result.diagnostics.map((d) => d.code).join(", ")}`);
     const text = await readFile(outPath, "utf8");
     const names = new Set<string>();
     for (const match of text.matchAll(/"%([A-Za-z][\w.$:-]*)"/g)) names.add(match[1]!);

@@ -109,6 +109,7 @@ import {
   DYN,
   F64,
   type IrExpr,
+  type IrLibFn,
   type IrLocal,
   type IrRecordShape,
   type IrStmt,
@@ -511,6 +512,21 @@ const TYPED_ITERATOR_MEMBER_VALUES = new Set([
   "find",
   "return",
 ]);
+
+/** The URL component getters, and the libCall each one reads through. */
+const URL_GETTER_FNS: Record<string, IrLibFn> = {
+  protocol: "url.protocol",
+  origin: "url.origin",
+  username: "url.username",
+  password: "url.password",
+  pathname: "url.pathname",
+  href: "url.href",
+  host: "url.host",
+  hostname: "url.hostname",
+  port: "url.port",
+  search: "url.search",
+  hash: "url.hash",
+};
 
 /** The dgram.Socket methods its checked-dynamic handle answers as
  * function values (scr_dgram.c's scr_dgram_dyn_method_names). */
@@ -4172,56 +4188,41 @@ export function lowerIntrinsicProperty(
     // a non-default port is present (scr_url_host — Node-exact,
     // opaque-path URLs answer ""); `hostname` is the stored port-less
     // host field verbatim, including IPv6 brackets.
-    if (
-      name === "protocol" ||
-      name === "origin" ||
-      name === "username" ||
-      name === "password" ||
-      name === "pathname" ||
-      name === "href" ||
-      name === "host" ||
-      name === "hostname" ||
-      name === "port" ||
-      name === "search" ||
-      name === "hash"
-    ) {
+    const getter = own(URL_GETTER_FNS, name) ?? null;
+    if (getter !== null || name === "searchParams") {
       const receiver = lowerer.lowerExpr(expr.expression);
-      const fn =
-        name === "protocol"
-          ? "url.protocol"
-          : name === "origin"
-            ? "url.origin"
-            : name === "username"
-              ? "url.username"
-              : name === "password"
-                ? "url.password"
-                : name === "pathname"
-                  ? "url.pathname"
-                  : name === "host"
-                    ? "url.host"
-                    : name === "hostname"
-                      ? "url.hostname"
-                      : name === "port"
-                        ? "url.port"
-                        : name === "search"
-                          ? "url.search"
-                          : name === "hash"
-                            ? "url.hash"
-                            : "url.href";
-      return { kind: "libCall", fn, args: [receiver], type: STRING, loc: locOf(expr) };
-    }
-    // `u.searchParams`: the LIVE cached view (one identity per URL —
-    // mutations through it re-serialize into the URL's query, so href
-    // reflects immediately; Node's binding exactly).
-    if (name === "searchParams") {
-      const receiver = lowerer.lowerExpr(expr.expression);
-      return {
-        kind: "libCall",
-        fn: "url.searchParams",
-        args: [receiver],
-        type: SEARCH_PARAMS_T,
-        loc: locOf(expr),
-      };
+      // A URL spelling over a checked-dynamic value: a JavaScript
+      // parameter the checker types from its default (`function href(r =
+      // base)`), or a URL a JavaScript file stores and hands on. The claim
+      // is not a run-time fact, so the component reads off the value, the
+      // way Stats answers over a checked-dynamic result: the runtime's URL
+      // handle reports its own member (scr_native_url_get), and any other
+      // value answers the own-property read Node performs.
+      if (getter !== null && receiver.type.kind === "dyn")
+        return lowerer.maybeNarrow(
+          {
+            kind: "dynKeyGet",
+            key: { kind: "strLit", value: name, type: STRING, loc: locOf(expr.name) },
+            ...(hasOptionalChainGuard(expr.expression, lowerer) ? { optional: true as const } : {}),
+            value: receiver,
+            type: DYN,
+            loc: locOf(expr),
+          },
+          expr,
+        );
+      // `u.searchParams`: the LIVE cached view (one identity per URL —
+      // mutations through it re-serialize into the URL's query, so href
+      // reflects immediately; Node's binding exactly).
+      if (getter === null) {
+        return {
+          kind: "libCall",
+          fn: "url.searchParams",
+          args: [receiver],
+          type: SEARCH_PARAMS_T,
+          loc: locOf(expr),
+        };
+      }
+      return { kind: "libCall", fn: getter, args: [receiver], type: STRING, loc: locOf(expr) };
     }
     if (name === "toString" || name === "toJSON") {
       lowerer.unsupported("SC1090", expr, `URL methods as values (call '${name}' directly)`);

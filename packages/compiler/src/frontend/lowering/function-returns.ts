@@ -484,7 +484,50 @@ export function declaredReturnType(
     returnedSlotIsClass(lowerer, ret)
   )
     return ret.kind === "promise" ? { ...ret, inner: DYN } : DYN;
+  // The same result the checker spells as a primitive: it inferred the type
+  // from the member read that returns a value one of the function's own
+  // checked-dynamic parameters handed in, so `read({ href: 42 })` answers 42
+  // and `read({})` answers undefined exactly as Node does, instead of
+  // converting into `string` and throwing. A slot the checker took from a
+  // contextual signature stays the contract a caller is typed against.
+  if (
+    isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+    !lowerer.checkedJsFile(ts.getSourceFileOfNode(decl)) &&
+    returnsCheckedDynamicParameter(lowerer, decl) &&
+    !hasContextualSignature(lowerer, decl) &&
+    returnedSlotIsPrimitive(lowerer, ret)
+  )
+    return ret.kind === "promise" ? { ...ret, inner: DYN } : DYN;
   return ret;
+}
+
+/** Whether a lambda or method's result comes from the signature the checker
+ * gave the position it is written in (`items.map(x => x.id)`), rather than
+ * from its own body: a caller is typed against that result, so it stays. */
+function hasContextualSignature(lowerer: Lowerer, decl: ts.SignatureDeclaration): boolean {
+  if (!ts.isArrowFunction(decl) && !ts.isFunctionExpression(decl) && !ts.isMethodDeclaration(decl))
+    return false;
+  return lowerer.checker.getContextualType(decl as unknown as ts.Expression) !== undefined;
+}
+
+/** Whether a return slot is a primitive, or a union of primitives and unit
+ * arms. Converting into one is a run-time check, and Node performs no check
+ * on a value it only reads and hands back. */
+function returnedSlotIsPrimitive(lowerer: Lowerer, ret: IrType): boolean {
+  const value = ret.kind === "promise" ? ret.inner : ret;
+  const arms = value.kind === "union" ? (lowerer.unions.get(value.unionId)?.arms ?? []) : [value];
+  return (
+    arms.length > 0 &&
+    arms.every(
+      (arm) =>
+        arm.kind === "string" ||
+        arm.kind === "f64" ||
+        arm.kind === "bool" ||
+        arm.kind === "bigint" ||
+        arm.kind === "undefinedT" ||
+        arm.kind === "nullT",
+    )
+  );
 }
 
 function declaredReturnTypeInner(

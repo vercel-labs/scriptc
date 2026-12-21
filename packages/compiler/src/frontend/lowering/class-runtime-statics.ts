@@ -219,7 +219,15 @@ export function initializeRuntimeStatics(
     // an inherited static method then answers for the subclass it was called
     // on, as Node's does. A field initializer, an arrow field's included,
     // runs in the class's own context and keeps lexical `this`.
-    for (const member of definitions) defineMember(member);
+    // A class declared inside a function lowers its methods there, where the
+    // enclosing `this` belongs to the function and not to the method: the
+    // class value is the receiver those methods are defined on, as it was
+    // before this rule. A class at a module or block scope has no enclosing
+    // receiver to capture, so its methods keep reading `this` from the call.
+    for (const member of definitions) {
+      lowerer.ctx.thisLocal = info.localClass ? local : previousThis;
+      defineMember(member);
+    }
     lowerer.ctx.thisLocal = local;
     for (const member of initializers) defineMember(member);
   } finally {

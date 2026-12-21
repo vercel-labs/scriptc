@@ -9830,6 +9830,23 @@ interface PreflightGate {
   admittedOpinions: readonly AdmittedOpinion[];
 }
 
+/** The symbol- or string-keyed computed property names of each source file, in
+ * source order. A TS1166 vote asks about one offset, and a file with many
+ * symbol-keyed fields used to walk the whole file once per diagnostic. */
+const computedClassFieldNames = new WeakMap<ts.SourceFile, readonly ts.ComputedPropertyName[]>();
+
+function computedClassFieldNamesOf(sf: ts.SourceFile): readonly ts.ComputedPropertyName[] {
+  const cached = computedClassFieldNames.get(sf);
+  if (cached !== undefined) return cached;
+  const found: ts.ComputedPropertyName[] = [];
+  ts.walkPreorder(sf, (node) => {
+    if (ts.isComputedPropertyName(node) && ts.isPropertyDeclaration(node.parent)) found.push(node);
+    return undefined;
+  });
+  computedClassFieldNames.set(sf, found);
+  return found;
+}
+
 /** A JavaScript class field's computed name that folds to a symbol the
  * class-field lowering can key: `Symbol.for(<constant>)`, `Symbol(<constant>)`,
  * or a module-level `const` holding one. TS1166 rejects the form TypeScript
@@ -9949,16 +9966,17 @@ export function jsSymbolKeyedClassName(program: ts.Program, d: ts.Diagnostic): b
       );
     });
   };
-  let folds = false;
-  ts.walkPreorder(sf, (node) => {
-    if (folds) return "stop";
-    if (!ts.isComputedPropertyName(node) || !ts.isPropertyDeclaration(node.parent))
-      return undefined;
-    if (!(node.pos <= d.pos! && d.pos! <= node.end)) return undefined;
-    folds = symbolKey(node.expression);
-    return "stop";
-  });
-  return folds;
+  // The innermost computed name that contains the diagnostic's offset: names
+  // are in source order, so the walk starts at the last one that begins before
+  // it and takes the first that contains it.
+  const names = computedClassFieldNamesOf(sf);
+  for (let index = names.length - 1; index >= 0; index--) {
+    const node = names[index]!;
+    if (node.pos > d.pos) continue;
+    if (d.pos > node.end) continue;
+    return symbolKey(node.expression);
+  }
+  return false;
 }
 
 function preflightGate7(load: LoadResult): PreflightGate {

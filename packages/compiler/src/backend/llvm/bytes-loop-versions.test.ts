@@ -1219,3 +1219,25 @@ test("a typed-array index reassigned in a conditional keeps its bounds check", (
   const seededPlain = analyzeLoopSubtreeRanges(plain, new Map(), new Set([read]), plainLocals);
   expect(seededPlain.get(at)).toEqual({ min: 0, max: 255 });
 });
+
+// Two reads of one binding can be fed by different paths: a value set under a condition on one
+// path, another value on the other. The range the loop's reads agree on is their join. An
+// intersection would adopt the narrower path for every read and prove an index in range that the
+// other path puts out of it.
+test("a binding read on two paths seeds the join, never the intersection", () => {
+  const first = ref("off");
+  const second = ref("off");
+  const loop = counted([set(ref("out", f64s), bin("+", ref("i"), first), num(1)), set(ref("out", f64s), bin("+", ref("i"), second), num(1))]);
+  const ranges = new Map<IrExpr, { min: number; max: number } | null>([
+    [first, { min: 0, max: 100 }],
+    [second, { min: 200, max: 300 }],
+  ]);
+  const seeded = loopReadRanges(loop, ranges);
+  expect(seeded.get("off")).toEqual({ min: 0, max: 300 });
+  // One read with no range leaves the binding unproven: a conditional read fails closed.
+  const unknown = new Map<IrExpr, { min: number; max: number } | null>([
+    [first, { min: 0, max: 100 }],
+    [second, null],
+  ]);
+  expect(loopReadRanges(loop, unknown).has("off")).toBe(false);
+});

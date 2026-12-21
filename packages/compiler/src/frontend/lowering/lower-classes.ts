@@ -8442,7 +8442,13 @@ export function lowerStaticSuperRead(
   }
   const found = accessor ? null : findStaticOn(lowerer, context.base, name);
   if (found?.field !== undefined)
-    return staticFieldReadValue(lowerer, context.base, name, found, loc);
+    return staticFieldReadValue(
+      lowerer,
+      context.base,
+      name,
+      { declarer: found.declarer, field: found.field },
+      loc,
+    );
   lowerer.unsupported(
     "SC1090",
     expr,
@@ -9003,7 +9009,13 @@ export function lowerClassStaticRead(
     if (viaGetter) return viaGetter;
   }
   if (found?.field !== undefined) {
-    const value = staticFieldReadValue(lowerer, info, name, found, loc);
+    const value = staticFieldReadValue(
+      lowerer,
+      info,
+      name,
+      { declarer: found.declarer, field: found.field },
+      loc,
+    );
     // A widened field holds the value the program wrote, which the
     // annotation does not describe; narrowing to the annotation would
     // convert it back.
@@ -10787,10 +10799,18 @@ export function lowerClassValueProperty(
     !privateName &&
     anyTyped &&
     storedMember?.field !== undefined &&
+    !staticShadowBelow(info, member) &&
+    !staticOwnUpdatesBelow(lowerer, info, member) &&
     (ts.isIdentifier(recvNode) || recvNode.kind === ts.SyntaxKind.ThisKeyword)
   )
     return lowerer.coerceToExpected(
-      staticFieldReadValue(lowerer, info, member, storedMember, loc),
+      staticFieldReadValue(
+        lowerer,
+        info,
+        member,
+        { declarer: storedMember.declarer, field: storedMember.field },
+        loc,
+      ),
       DYN,
     );
   if (info && !privateName && anyTyped && classStaticsSubtreeReadable(lowerer, info))
@@ -10915,7 +10935,13 @@ export function lowerClassValueProperty(
         `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
       );
     }
-    const value = staticFieldReadValue(lowerer, info, member, found, loc);
+    const value = staticFieldReadValue(
+      lowerer,
+      info,
+      member,
+      { declarer: found.declarer, field: found.field },
+      loc,
+    );
     return found.field.runtimeOptional ? value : lowerer.maybeNarrow(value, expr);
   }
   return staticMethodValue(lowerer, found.declarer, member, found.method, expr, loc);

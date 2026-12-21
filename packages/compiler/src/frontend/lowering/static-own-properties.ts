@@ -170,6 +170,6 @@ export function staticOwnUpdateTarget(
   return {
     info,
     own: staticOwnGlobals(lowerer, info, access.name.text, found.field.type),
-    found,
+    found: { declarer: found.declarer, field: found.field },
   };
 }

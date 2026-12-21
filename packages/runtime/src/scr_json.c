@@ -31953,7 +31953,7 @@ ScrDyn *scr_dyn_from_entries(ScrDyn *seed) {
       ok = scr_from_entries_put(result, value);
       scr_dyn_release(value);
     }
-    if (!done && !scr_ih_close(iterator, false)) scr_exc_clear();
+    if (!done) scr_ih_close(iterator, true);
     if (next) scr_dyn_release(next);
     scr_dyn_release(iterator);
     if (scr_exc_pending()) {

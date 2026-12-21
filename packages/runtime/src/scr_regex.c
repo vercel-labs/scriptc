@@ -139,7 +139,10 @@ static char *scr_pattern_cesu8(const ScrStr *src, size_t *plen) {
   size_t o = 0;
   for (size_t i = 0; i < src->len;) {
     unsigned char c = (unsigned char)src->data[i];
-    if (c < 0xF0) {
+    /* A raw-byte pattern can end inside a sequence: only a lead with its
+     * three following bytes in the buffer is re-encoded, and anything else is
+     * copied as the unit it is. */
+    if (c < 0xF0 || src->len - i < 4) {
       out[o++] = src->data[i++];
       continue;
     }
@@ -147,6 +150,10 @@ static char *scr_pattern_cesu8(const ScrStr *src, size_t *plen) {
                   ((uint32_t)((unsigned char)src->data[i + 1] & 0x3F) << 12) |
                   ((uint32_t)((unsigned char)src->data[i + 2] & 0x3F) << 6) |
                   ((unsigned char)src->data[i + 3] & 0x3F);
+    if (cp < 0x10000 || cp > 0x10FFFFu) {
+      out[o++] = src->data[i++];
+      continue;
+    }
     i += 4;
     uint32_t hi = 0xD800 + ((cp - 0x10000) >> 10);
     uint32_t lo = 0xDC00 + ((cp - 0x10000) & 0x3FF);

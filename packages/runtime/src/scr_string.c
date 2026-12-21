@@ -2024,7 +2024,9 @@ static size_t scr_sidx_walk_from(const ScrStr *s, ScrSidx *e, size_t cu, size_t 
       break;
     }
     cu += w;
-    cb += seq;
+    /* A raw-byte string can end inside a sequence, where the lead's width
+     * reaches past the buffer; no unit has a byte offset past the end. */
+    cb += seq < s->len - cb ? seq : s->len - cb;
   }
   e->cu = cu;
   e->cb = cb;
@@ -2106,7 +2108,7 @@ static __attribute__((noinline)) size_t scr_u16_to_byte_walk(const ScrStr *s, Sc
         break;
       }
       cu += w;
-      cb += seq;
+      cb += seq < s->len - cb ? seq : s->len - cb;
     }
     if (cu == u16 || m) {
       e->cu = cu;
@@ -2669,8 +2671,21 @@ double scr_str_index_of(ScrStr *s, ScrStr *needle, double fromIndex) {
   bool mid;
   size_t start_b = scr_u16_to_byte_c(s, e, start16, &mid);
   /* Only the needles handled above can begin on a low-surrogate half, so
-   * resume at the next char boundary. */
-  if (mid) start_b += 4;
+   * resume at the next character boundary. The step is the width the bytes
+   * there actually have, and the resume never passes the end: a raw-byte
+   * string can hold a sequence the buffer cuts short, and a span computed
+   * from an offset past the end would underflow. */
+  if (mid) {
+    size_t avail = s->len - start_b;
+    size_t adv = avail;
+    if (avail >= 4) {
+      size_t decoded = 0;
+      (void)scr_utf8_decode(s->data + start_b, &decoded);
+      adv = decoded;
+    }
+    start_b += adv;
+  }
+  if (start_b > s->len) start_b = s->len;
   const char *found =
       scr_byte_find(s->data + start_b, s->len - start_b, needle->data,
                      needle->len);
@@ -3100,8 +3115,13 @@ ScrStr *scr_str_char_at(ScrStr *s, double i) {
   if (idx >= (double)s->len) return scr_str_empty(); /* len16 <= len */
   if (s->ascii) return (ScrStr *)&scr_ascii1[(unsigned char)s->data[(size_t)idx]];
   ScrSidx *e = scr_sidx(s);
-  if (s->ascii || e->u16len == s->len) { /* all ASCII */
-    return (ScrStr *)&scr_ascii1[(unsigned char)s->data[(size_t)idx]];
+  if (s->ascii || e->u16len == s->len) { /* one unit per byte */
+    /* One byte per unit is not proof of ASCII: a raw-byte string spends one
+     * byte on one unit for any byte at or past 0x80 (a truncated lead, a
+     * stray continuation). The interned table holds the 128 ASCII characters
+     * only, so every other byte takes the general path. */
+    unsigned char c = (unsigned char)s->data[(size_t)idx];
+    if (c < 0x80) return (ScrStr *)&scr_ascii1[c];
   }
   if (scr_sidx_units(s, e))
     return idx < (double)e->nunits ? scr_str_from_char_code_one(e->units[(size_t)idx]) : scr_str_empty();
@@ -3769,8 +3789,21 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
     prefix_b += seq;
     prefix_units += w;
   }
-  size_t pad_b = reps * fill->len + prefix_b + (prefix_half ? 3 : 0);
-  if (pad_b > SIZE_MAX - sizeof(ScrStr) - 1 - s->len) scr_oom();
+  /* The filler's byte count must be representable before it is allocated.
+   * On a 32-bit target a fill of several bytes and a target near the maximum
+   * wrap this product, and the block would then be sized from the wrapped
+   * value; the same holds for the adds that follow. Node's answer for a
+   * string it cannot build is its RangeError. */
+  size_t prefix_pad = prefix_b + (prefix_half ? 3 : 0);
+  if (fill->len != 0 && reps > (SIZE_MAX - prefix_pad) / fill->len) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
+  size_t pad_b = reps * fill->len + prefix_pad;
+  if (pad_b > SIZE_MAX - sizeof(ScrStr) - 1 - s->len) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
   size_t total = s->len + pad_b;
   ScrStr *r = scr_str_alloc(total, total);
   char *w = r->data + (at_start ? 0 : s->len);
@@ -4318,8 +4351,13 @@ ScrStr *scr_str_cp_at(ScrStr *s, double i) {
   if (idx >= (double)s->len) return scr_str_empty(); /* len16 <= len */
   if (s->ascii) return (ScrStr *)&scr_ascii1[(unsigned char)s->data[(size_t)idx]];
   ScrSidx *e = scr_sidx(s);
-  if (s->ascii || e->u16len == s->len) { /* all ASCII */
-    return (ScrStr *)&scr_ascii1[(unsigned char)s->data[(size_t)idx]];
+  if (s->ascii || e->u16len == s->len) { /* one unit per byte */
+    /* One byte per unit is not proof of ASCII: a raw-byte string spends one
+     * byte on one unit for any byte at or past 0x80 (a truncated lead, a
+     * stray continuation). The interned table holds the 128 ASCII characters
+     * only, so every other byte takes the general path. */
+    unsigned char c = (unsigned char)s->data[(size_t)idx];
+    if (c < 0x80) return (ScrStr *)&scr_ascii1[c];
   }
   bool mid;
   size_t off = scr_u16_to_byte_c(s, e, (size_t)idx, &mid);

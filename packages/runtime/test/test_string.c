@@ -1355,8 +1355,63 @@ static int check_concat_capacity(void) {
   return failed != 0;
 }
 
+/* Raw-byte strings (Go string([]byte), str.byteSlice) can hold sequences
+ * their buffer cuts short. The positioned operations must stay inside the
+ * buffer for those: a resumed search starts at a real character boundary of
+ * the bytes that are there, and the interned character table only ever sees
+ * ASCII bytes. Each failure is a crash under ASan before it is a wrong
+ * answer. */
+static int check_raw_bounds(void) {
+  int failed = 0;
+  /* (a) A search resumed from the low half of an astral character whose
+   * buffer ends one byte short: the resume must not step past the end. */
+  {
+    ScrStr *s = scr_str_new("\xF0\x9F\x98", 3);
+    ScrStr *needle = scr_str_new("x", 1);
+    ScrStr *empty = scr_str_new("", 0);
+    double at = scr_str_index_of(s, needle, 1.0);
+    if (at != -1) {
+      fprintf(stderr, "indexOf resumed past a truncated sequence: %g\n", at);
+      failed++;
+    }
+    double empty_at = scr_str_index_of(s, empty, 2.0);
+    if (!(empty_at == 2)) {
+      fprintf(stderr, "indexOf of the empty needle at 2: %g\n", empty_at);
+      failed++;
+    }
+    scr_str_release(empty);
+    scr_str_release(needle);
+    scr_str_release(s);
+  }
+  /* (c) One byte per UTF-16 unit is not ASCII: a single byte at or past 0x80
+   * indexes nothing from the interned table. */
+  {
+    ScrStr *s = scr_str_new("\xC3", 1);
+    ScrStr *ch = scr_str_char_at(s, 0.0);
+    ScrStr *first = scr_str_cp_at(s, 0.0);
+    ScrStr *empty = scr_str_new("", 0);
+    ScrArr *pieces = scr_str_split(s, empty);
+    scr_str_release(empty);
+    if (ch == NULL || first == NULL || pieces == NULL) {
+      fprintf(stderr, "raw single byte: a positioned read failed\n");
+      failed++;
+    }
+    if (pieces != NULL && scr_arr_len(pieces) != 1) {
+      fprintf(stderr, "raw single byte: split('') gave %g pieces\n", scr_arr_len(pieces));
+      failed++;
+    }
+    scr_str_release(ch);
+    scr_str_release(first);
+    if (pieces != NULL) scr_arr_release(pieces);
+    scr_str_release(s);
+  }
+  if (failed == 0) fprintf(stderr, "0 raw bounds failures\n");
+  return failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "--concat-capacity") == 0) return check_concat_capacity();
+  if (argc > 1 && strcmp(argv[1], "--raw-bounds") == 0) return check_raw_bounds();
   if (argc > 1 && strncmp(argv[1], "--crash-repeat", 14) == 0) {
     ScrStr *s = scr_str_new("ab", 2);
     double count = strcmp(argv[1], "--crash-repeat-inf") == 0

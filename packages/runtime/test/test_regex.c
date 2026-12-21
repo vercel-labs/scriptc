@@ -107,6 +107,23 @@ static void test_source_flags(void) {
   expect_str(scr_regex_flags(&re_empty_gu), "gu", "flags keep source order");
 }
 
+/* A pattern whose source is a raw byte string can end inside a 4-byte
+ * sequence: the CESU-8 re-encoding only re-encodes a lead whose three
+ * following bytes are in the source, and copies the rest as the units they
+ * are. Before the bound, such a pattern wrote the two surrogate encodings of a
+ * code point decoded from the bytes past the buffer. */
+static void test_truncated_astral_pattern(void) {
+  /* A long prefix puts the pattern on the heap with an exact capacity, so the
+   * bytes the old re-encoding read past the end are outside the block. */
+  ScrStr *pattern = scr_str_new("abcdefghijklmnopqrstuvwxyz0123456789\xF0", 37);
+  ScrStr *flags = S("g");
+  ScrRegex *re = scr_regex_new(pattern, flags);
+  check(re != NULL && !scr_exc_pending(), "a pattern cut inside a sequence compiles");
+  scr_regex_release(re);
+  scr_str_release(flags);
+  scr_str_release(pattern);
+}
+
 static void test_replace(void) {
   ScrStr *s;
 
@@ -669,6 +686,7 @@ int main(int argc, char **argv) {
 
   test_test();
   test_source_flags();
+  test_truncated_astral_pattern();
   test_replace();
   test_replace_all();
   test_named_groups();

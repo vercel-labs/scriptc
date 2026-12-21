@@ -89,6 +89,15 @@ test("string methods match Node on committed oracle cases", async () => {
   expect(r.stderr.trim()).toMatch(/^(\d+)\/\1 cases passed$/);
 });
 
+// Raw-byte strings can hold sequences their buffer cuts short. A positioned
+// search resumed from inside one, and a positioned read of a single byte at
+// or past 0x80, must stay inside the buffer: both crashed under ASan before
+// the bounds were checked.
+test("positioned string operations stay inside a raw-byte receiver", async () => {
+  const { stderr } = await execFileAsync(bin, ["--raw-bounds"]);
+  expect(stderr.trim()).toBe("0 raw bounds failures");
+});
+
 // A template literal of strings and numbers allocates exactly its length:
 // numbers format before the result is sized, not into a reserved maximum.
 test("template-literal concatenation allocates its exact length", async () => {

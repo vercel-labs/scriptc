@@ -1610,6 +1610,9 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   // throws the checked conversion's TypeError.
   "fs.statsFromDyn",
   "fs.statsFromDynOpt",
+  // The brand's prototype walk runs Proxy [[GetPrototypeOf]] traps, which a
+  // program can make throw.
+  "stats.isDyn",
   "crypto.randomBytesToString",
   "crypto.randomBytes",
   "crypto.hashDigestStr",

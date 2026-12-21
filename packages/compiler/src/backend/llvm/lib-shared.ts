@@ -868,6 +868,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.fstatSync": "scr_fs_fstat",
   // The checked-dynamic Stats object's fields, copied back into a snapshot
   // (the typed slot a run-time option ladder's answer flows into).
+  "stats.isDyn": "scr_stats_is_dyn",
   "fs.statsFromDyn": "scr_stats_from_dyn",
   "fs.statsFromDynOpt": "scr_stats_from_dyn_opt",
   "fs.fchmodSync": "scr_fs_fchmod",

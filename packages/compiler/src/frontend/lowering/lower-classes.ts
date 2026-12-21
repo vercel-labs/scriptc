@@ -10780,12 +10780,20 @@ export function lowerClassValueProperty(
   // values all carry a complete table qualifies — everywhere else the
   // checks below keep their diagnostics rather than answer `undefined` for
   // a member the table does not hold.
+  const anyTyped =
+    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
   if (
     info &&
     !privateName &&
-    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
-    classStaticsSubtreeReadable(lowerer, info)
+    anyTyped &&
+    storedMember?.field !== undefined &&
+    (ts.isIdentifier(recvNode) || recvNode.kind === ts.SyntaxKind.ThisKeyword)
   )
+    return lowerer.coerceToExpected(
+      staticFieldReadValue(lowerer, info, member, storedMember, loc),
+      DYN,
+    );
+  if (info && !privateName && anyTyped && classStaticsSubtreeReadable(lowerer, info))
     return {
       kind: "dynKeyGet",
       value: lowerer.lowerExprExpecting(expr.expression, DYN),

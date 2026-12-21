@@ -24885,6 +24885,13 @@ static ScrDyn *scr_fn_inherited_value(const char *key, size_t key_len) {
 }
 #endif
 
+/* Whether d is one of the Function constructors (Function,
+ * AsyncFunction, GeneratorFunction, ...): its `prototype` is a function
+ * prototype, which scr_dyn_fn_get refuses to answer (SC2020). */
+bool scr_dyn_is_function_constructor(const ScrDyn *d) {
+  return d->kind == SCR_DYN_FUNC && d->v.fn.thunk == scr_function_constructor_call;
+}
+
 /* Keyed read on a FUNC node (see scr_runtime.h): own props first, then
  * the function-instance built-ins name/length. +1 or NULL. */
 ScrDyn *scr_dyn_fn_get(const ScrDyn *d, const char *key, size_t key_len) {

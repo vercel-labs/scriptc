@@ -492,6 +492,10 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // %o's showHidden walk refuses the kinds whose hidden entries it cannot
   // render.
   "insp.dynHidden",
+  // An error's cause is read through its checked view, whose build can
+  // throw: the answer comes back with that exception pending.
+  "insp.errorHasCause",
+  "insp.errorCause",
   // diagnostics_channel: publish runs subscribers synchronously (a throw
   // propagates — the documented divergence from triggerUncaughtException);
   // the subscribe/unsubscribe forms throw Node's ERR_INVALID_ARG_TYPE for

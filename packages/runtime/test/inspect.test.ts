@@ -20,6 +20,9 @@ beforeAll(async () => {
     "-Wextra",
     "-fsanitize=address",
     "-DSCR_RC_AUDIT",
+    // The deprecate case reaches the symbol unit, whose unreachable
+    // diagnostics would otherwise drag their units in: drop them.
+    "-ffunction-sections",
     "-o",
     bin,
     join(testDir, "test_inspect.c"),
@@ -31,6 +34,9 @@ beforeAll(async () => {
     // the JSON module and its dependencies join the link (scr_closure.c:
     // releasing a dyn tree releases SCR_DYN_FUNC boxes' closures).
     join(testDir, "../src/scr_json.c"),
+    // A Proxy constructor's get trap (the custom inspect hook's prototype
+    // check) runs through the proxy entry points this unit installs.
+    join(testDir, "../src/scr_dyn_proxy_ops.c"),
     join(testDir, "../src/scr_bigint.c"),
     join(testDir, "../src/scr_map.c"),
     join(testDir, "../src/scr_union.c"),
@@ -44,6 +50,10 @@ beforeAll(async () => {
     join(testDir, "../src/scr_lib.c"),
     join(testDir, "../src/scr_hash.c"),
     join(testDir, "../src/scr_console.c"),
+    // console.table's own reads (its typed-view failure case).
+    join(testDir, "../src/scr_console_native.c"),
+    // node:assert's AssertionError class (the real-AssertionError cases).
+    join(testDir, "../src/scr_assert.c"),
     join(testDir, "../src/scr_path.c"),
     join(testDir, "../src/scr_url.c"),
     join(testDir, "../src/scr_url_params.c"),
@@ -58,6 +68,18 @@ beforeAll(async () => {
     // (readFile, writeFile and copyFile promises) pull the units that
     // define them, built in their SCR_FS_FLAGS shape.
     join(testDir, "../src/scr_async.c"),
+    // The promise renderings (#5547) read the settled value and reason
+    // through the checked-dynamic promise entry points.
+    join(testDir, "../src/scr_async_dyn.c"),
+    // Its process-wide listener bookkeeping reaches the events unit.
+    join(testDir, "../src/scr_events.c"),
+    // util.deprecate composes V8's TypeError message for a non-object
+    // argument, and a symbol there takes its own renderer, not the
+    // inspector's (no stylize callback runs for a message).
+    join(testDir, "../src/scr_util_callable.c"),
+    join(testDir, "../src/scr_symbol.c"),
+    // The symbol unit reads the global object through this unit.
+    join(testDir, "../src/scr_node_builtin.c"),
     // scr_bytes_io.c's Buffer.from object walk checks the compiled frames'
     // stack guard, whose overflow report scr_context.c defines.
     join(testDir, "../src/scr_context.c"),
@@ -66,7 +88,9 @@ beforeAll(async () => {
     join(testDir, "../src/scr_fs_flags.c"),
     join(testDir, "../src/scr_fs_cp.c"),
     "-DSCR_FS_FLAGS",
-    ...(process.platform === "linux" ? ["-D_GNU_SOURCE", "-lm"] : []),
+    ...(process.platform === "linux"
+      ? ["-D_GNU_SOURCE", "-Wl,--gc-sections", "-lm"]
+      : ["-Wl,-dead_strip"]),
   ]);
 });
 

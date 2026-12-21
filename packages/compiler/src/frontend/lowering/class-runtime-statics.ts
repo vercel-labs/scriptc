@@ -103,7 +103,6 @@ export function initializeRuntimeStatics(
       });
       computedKeys.set(member, varRef(key.id, DYN, locOf(member.name)));
     }
-    lowerer.ctx.thisLocal = local;
     // Methods and accessors exist before any static initializer executes.
     const definitions = members.filter(
       (member) => ts.isMethodDeclaration(member) || ts.isAccessor(member),
@@ -111,12 +110,12 @@ export function initializeRuntimeStatics(
     const initializers = members.filter(
       (member) => !ts.isMethodDeclaration(member) && !ts.isAccessor(member),
     );
-    for (const member of [...definitions, ...initializers]) {
+    const defineMember = (member: (typeof members)[number]): void => {
       if (ts.isClassStaticBlockDeclaration(member)) {
         statements.push(...lowerer.lowerStmts(member.body.statements.nodes));
-        continue;
+        return;
       }
-      if (!member.name) continue;
+      if (!member.name) return;
       const memberLoc = locOf(member);
       // A private static field: its native global, assigned in order.
       if (ts.isPrivateIdentifier(member.name)) {
@@ -131,7 +130,7 @@ export function initializeRuntimeStatics(
           value: lowerer.lowerExprExpecting(member.initializer!, field.type),
           loc: memberLoc,
         });
-        continue;
+        return;
       }
       const key: IrExpr = ts.isComputedPropertyName(member.name)
         ? computedKeys.get(member)!
@@ -215,7 +214,14 @@ export function initializeRuntimeStatics(
         },
         loc: memberLoc,
       });
-    }
+    };
+    // A method or accessor reads `this` from its call, not from this class:
+    // an inherited static method then answers for the subclass it was called
+    // on, as Node's does. A field initializer, an arrow field's included,
+    // runs in the class's own context and keeps lexical `this`.
+    for (const member of definitions) defineMember(member);
+    lowerer.ctx.thisLocal = local;
+    for (const member of initializers) defineMember(member);
   } finally {
     lowerer.ctx.thisLocal = previousThis;
   }

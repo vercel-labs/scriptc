@@ -483,6 +483,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // URL, a RegExp) throws the 'not supported yet' Error.
   "insp.dyn",
   "insp.dynS",
+  "insp.promiseFulfilled",
+  "insp.promiseRejected",
   // %s converts its argument with String(value) or renders it, and both can
   // throw (a program conversion, an inspect refusal): the NULL answer with
   // the exception pending must not be read as text.

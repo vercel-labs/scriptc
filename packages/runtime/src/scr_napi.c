@@ -3104,6 +3104,11 @@ static napi_status scr_napi_ref_create_internal(napi_env env, ScrDyn *value,
   if (initial_refcount > 0 || (primitive && env->module_api_version < 10)) {
     scr_dyn_retain(value);
     r->strong = true;
+  } else if (primitive) {
+    /* Node clears a primitive's handle the moment the reference holds it
+     * weakly: nothing can weakly hold a primitive, so the reference answers
+     * nothing from here on and a later count cannot bring the value back. */
+    r->value = NULL;
   }
   scr_napi_watch_object(value);
   r->next = scr_napi_refs;
@@ -3169,6 +3174,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_reference_unref(napi_env env, na
   if (count == 0 && r->strong && r->value != NULL) {
     ScrDyn *held = r->value;
     r->strong = false;
+    /* A primitive's handle is cleared for good at zero, as Node clears it:
+     * a later reference_ref must not restore a value Node cannot hold. */
+    if (scr_napi_ref_primitive(held)) r->value = NULL;
     scr_dyn_release(held);
   }
   if (result != NULL) *result = count;

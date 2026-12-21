@@ -539,9 +539,9 @@ static void check_weak_primitive_reference(void) {
         "a weak reference to a number answers nothing");
   uint32_t count = 0;
   napi_reference_ref((napi_env)env, ref, &count);
-  got = NULL;
-  check(count == 1 && napi_get_reference_value((napi_env)env, ref, &got) == napi_ok && got != NULL,
-        "a counted reference to a number answers it");
+  got = (napi_value)(uintptr_t)1;
+  check(count == 1 && napi_get_reference_value((napi_env)env, ref, &got) == napi_ok && got == NULL,
+        "a count cannot bring back a primitive Node cleared");
   napi_delete_reference((napi_env)env, ref);
   close_env(env);
 }

@@ -126,3 +126,15 @@ test("deleting a buffer wrap's reference leaves its storage a safe record", asyn
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe("");
 });
+
+test("a wrap's reference is deleted after its box is gone without touching the storage", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["wraprefgone"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});
+
+test("a finalizer added without a reference leaves the object's bucket on disposal", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["finbucket"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});

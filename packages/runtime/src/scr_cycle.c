@@ -1864,6 +1864,11 @@ static void scr_xg_child_visit(void *child, void *ctx) {
 /* One genuine release, generically: the header carries everything needed. */
 static void scr_xg_destroy(void *obj) {
   ScrCycHdr *h = scr_cyc_hdr(obj);
+  /* The children below are destroyed before this object's own teardown, and a
+   * child's finalizer can look up or strengthen a weak reference to this
+   * object. Clear this object's references first, as the white set does, so
+   * no child can revive an object that is already on its way out. */
+  if (scr_napi_weak_clear_hook != NULL) scr_napi_weak_clear_hook(obj);
   scr_cyc_type(h)->trace(obj, scr_xg_child_visit, NULL);
   scr_cyc_type(h)->free_fn(obj);
   scr_xg_freed++;

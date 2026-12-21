@@ -672,6 +672,71 @@ static void check_deleted_buffer_wrap_reference(void) {
   check(buffer_wrap_calls == 1, "the storage's disposal runs the wrap after its reference is gone");
 }
 
+/* The box a buffer wrap was created on can die while a view keeps the
+ * storage, which clears the wrap's weak reference. Deleting that reference
+ * afterwards must still detach the storage's record: the record is found
+ * through the reference, not through a value that is already gone, and the
+ * storage's later disposal must not write through the freed reference. */
+static void check_wrap_reference_after_box_dies(void) {
+  static int native_object;
+  buffer_wrap_calls = 0;
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the dead box's wrap");
+  if (env == NULL) return;
+  napi_escapable_handle_scope escaped = NULL;
+  check(napi_open_escapable_handle_scope((napi_env)env, &escaped) == napi_ok,
+        "a scope opens for the box");
+  napi_value ab = NULL;
+  check(napi_create_arraybuffer((napi_env)env, 16, NULL, &ab) == napi_ok,
+        "the box's array buffer is created");
+  napi_ref wrap_ref = NULL;
+  check(napi_wrap((napi_env)env, ab, &native_object, buffer_wrap_finalize, NULL, &wrap_ref) ==
+            napi_ok,
+        "the wrap owns a reference to the box");
+  napi_value view = NULL;
+  check(node_api_create_buffer_from_arraybuffer((napi_env)env, ab, 0, 4, &view) == napi_ok,
+        "a view keeps the storage");
+  napi_value kept = NULL;
+  check(napi_escape_handle((napi_env)env, escaped, view, &kept) == napi_ok,
+        "the view outlives the box's scope");
+  check(napi_close_escapable_handle_scope((napi_env)env, escaped) == napi_ok,
+        "the box's scope closes");
+  /* The box is gone, so the wrap's weak reference answers nothing. */
+  napi_value got = (napi_value)(uintptr_t)1;
+  check(napi_get_reference_value((napi_env)env, wrap_ref, &got) == napi_ok && got == NULL,
+        "the wrap's reference answers nothing once the box is gone");
+  check(napi_delete_reference((napi_env)env, wrap_ref) == napi_ok,
+        "the dead box's reference is deleted");
+  close_env(env);
+  scr_dyn_release(kept);
+  scr_collect_cycles();
+  check(buffer_wrap_calls == 1, "the storage's disposal runs the wrap after its reference is gone");
+}
+
+/* A finalizer added without a result reference is filed in the object's
+ * bucket; its disposal must unlink it even though it is not a wrap and has no
+ * successor there, or the bucket keeps a freed record. */
+static void check_added_finalizer_leaves_bucket(void) {
+  static int native_object;
+  buffer_wrap_calls = 0;
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the added finalizer");
+  if (env == NULL) return;
+  napi_value object = NULL;
+  check(napi_create_object((napi_env)env, &object) == napi_ok, "the object is created");
+  const ScrDyn *key = (const ScrDyn *)object;
+  check(napi_add_finalizer((napi_env)env, object, &native_object, buffer_wrap_finalize, NULL,
+                           NULL) == napi_ok,
+        "the finalizer is added without a reference");
+  check(scr_napi_wrap_buckets[scr_napi_wrap_bucket(key)] != NULL,
+        "the finalizer is filed by the object's address");
+  close_env(env);
+  scr_collect_cycles();
+  check(buffer_wrap_calls == 1, "the object's disposal runs the added finalizer");
+  check(scr_napi_wrap_buckets[scr_napi_wrap_bucket(key)] == NULL,
+        "the object's disposal unlinks the recorded finalizer");
+}
+
 int main(int argc, char **argv) {
   /* A single check group, so a test names the behavior it covers. */
   const char *only = argc > 1 ? argv[1] : NULL;
@@ -685,6 +750,8 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "weak") == 0) check_weak_primitive_reference();
   if (only == NULL || strcmp(only, "bufferwrap") == 0) check_buffer_wrap_follows_storage();
   if (only == NULL || strcmp(only, "refwrap") == 0) check_deleted_buffer_wrap_reference();
+  if (only == NULL || strcmp(only, "wraprefgone") == 0) check_wrap_reference_after_box_dies();
+  if (only == NULL || strcmp(only, "finbucket") == 0) check_added_finalizer_leaves_bucket();
   if (only == NULL || strcmp(only, "properties") == 0) check_property_reads_stay_live();
   if (only == NULL || strcmp(only, "chain") == 0) check_queued_value_clears_weak_reference();
   if (only == NULL || strcmp(only, "peerref") == 0) check_finalizer_cannot_revive_peer();

@@ -2786,12 +2786,19 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_run_script(napi_env env, napi_va
 
 /* ── References, externals, wraps, finalizers and type tags (PR 5) ──── */
 
+struct ScrNapiFinalizer;
+
 typedef struct napi_ref__ {
   napi_env env;
   ScrDyn *value; /* retained while strong == true, borrowed/observed while weak, NULL once disposed */
   uint32_t refcount;
   bool strong;
   bool owned_by_wrap;
+  /* The wrap or add_finalizer record that created this reference. Deleting the
+   * reference clears that record through this pointer: the reference's value
+   * can be gone already (a weak reference to a box a view outlived), so the
+   * value is no way to find the record. */
+  struct ScrNapiFinalizer *wrap;
   struct napi_ref__ *next;
   struct napi_ref__ *prev;
 } ScrNapiRef;
@@ -2805,9 +2812,13 @@ typedef struct ScrNapiFinalizer {
   ScrNapiRef *ref; /* optional weak ref created alongside wrap/add_finalizer */
   ScrBytes *bytes; /* the storage an ArrayBuffer record follows, or NULL */
   bool is_wrap;
+  /* Whether the record is filed in the object's wrap bucket. A record with no
+   * successor there has wrap_next NULL, so membership is its own fact: the
+   * unlink must not read a NULL link as "never filed". */
+  bool bucketed;
   struct ScrNapiFinalizer *next;
   struct ScrNapiFinalizer *prev;
-  struct ScrNapiFinalizer *wrap_next; /* wrap bucket chain, NULL when not a wrap */
+  struct ScrNapiFinalizer *wrap_next; /* wrap bucket chain, NULL at the tail */
 } ScrNapiFinalizer;
 
 typedef struct ScrNapiTypeTagEntry {
@@ -2873,6 +2884,17 @@ static void scr_napi_run_finalize(napi_env env, napi_finalize cb, void *data, vo
   if (opened) napi_close_handle_scope(env, scope);
 }
 
+/** Detaches the reference a record owns. The reference outlives the record
+ * (an addon can delete it later), so neither may keep pointing at the other:
+ * the record's callback will not run again, and the delete path must not write
+ * through a record that is gone. */
+static void scr_napi_finalizer_release_ref(ScrNapiFinalizer *f) {
+  if (f->ref == NULL) return;
+  f->ref->owned_by_wrap = false;
+  f->ref->wrap = NULL;
+  f->ref = NULL;
+}
+
 static void scr_napi_unlink_ref(ScrNapiRef *r) {
   if (r->prev) r->prev->next = r->next;
   else if (scr_napi_refs == r) scr_napi_refs = r->next;
@@ -2915,10 +2937,11 @@ static void scr_napi_link_wrap_bucket(ScrNapiFinalizer *f) {
   ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(f->obj)];
   f->wrap_next = *bucket;
   *bucket = f;
+  f->bucketed = true;
 }
 
 static void scr_napi_unlink_wrap_bucket(ScrNapiFinalizer *f) {
-  if (f->wrap_next == NULL && !f->is_wrap) return;
+  if (!f->bucketed) return;
   ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(f->obj)];
   while (*bucket != NULL) {
     if (*bucket == f) {
@@ -2928,6 +2951,7 @@ static void scr_napi_unlink_wrap_bucket(ScrNapiFinalizer *f) {
     bucket = &(*bucket)->wrap_next;
   }
   f->wrap_next = NULL;
+  f->bucketed = false;
 }
 
 static void scr_napi_unlink_finalizer(ScrNapiFinalizer *f) {
@@ -3005,10 +3029,7 @@ static void scr_napi_on_dispose(void *obj) {
        * stops being a wrap-owned reference now: a callback below that deletes
        * a peer's reference must not leave this finalizer pointing at freed
        * storage. */
-      if (f->ref != NULL) {
-        f->ref->owned_by_wrap = false;
-        f->ref = NULL;
-      }
+      scr_napi_finalizer_release_ref(f);
       f->next = due;
       due = f;
     }
@@ -3156,21 +3177,13 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_delete_reference(napi_env env, n
   if (env == NULL) return napi_invalid_arg;
   if (ref == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrNapiRef *r = (ScrNapiRef *)ref;
-  if (r->owned_by_wrap) {
-    for (ScrNapiFinalizer *f = scr_napi_finalizers; f != NULL; f = f->next) {
-      if (f->ref == r) f->ref = NULL;
-    }
-    /* A wrap on an ArrayBuffer is filed by its storage, not in the list
-     * above, and its record names this reference too. Clearing it here is
-     * what keeps the storage's disposal from writing through a freed
-     * reference. */
-    ScrBytes *storage = r->value != NULL ? scr_napi_buffer_owner(r->value) : NULL;
-    if (storage != NULL) {
-      for (ScrNapiFinalizer *f = scr_napi_bytes_wrap_buckets[scr_napi_bytes_wrap_bucket(storage)];
-           f != NULL; f = f->next) {
-        if (f->bytes == storage && f->ref == r) f->ref = NULL;
-      }
-    }
+  /* The record that created this reference lets go of it before the reference
+   * is freed. It is found through the reference, not through r->value: a
+   * buffer wrap follows its storage, and the box the value named can be gone
+   * while a view keeps that storage, and this reference, alive. */
+  if (r->wrap != NULL) {
+    r->wrap->ref = NULL;
+    r->wrap = NULL;
   }
   scr_napi_unlink_ref(r);
   ScrDyn *held = r->strong ? r->value : NULL;
@@ -3273,6 +3286,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_wrap(napi_env env, napi_value js
       return st;
     }
     f->ref = (ScrNapiRef *)ref;
+    ((ScrNapiRef *)ref)->wrap = f;
     *result = ref;
   } else if (owner == NULL) {
     scr_napi_watch_object(obj);
@@ -3323,7 +3337,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_remove_wrap(napi_env env, napi_v
     return scr_napi_set_last_error(env, napi_invalid_arg);
   }
   if (result != NULL) *result = f->data;
-  if (f->ref != NULL) f->ref->owned_by_wrap = false;
+  scr_napi_finalizer_release_ref(f);
   if (f->bytes != NULL) scr_napi_unlink_bytes_record(f);
   else scr_napi_unlink_finalizer(f);
   free(f);
@@ -3358,6 +3372,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_add_finalizer(napi_env env, napi
       return st;
     }
     f->ref = (ScrNapiRef *)ref;
+    ((ScrNapiRef *)ref)->wrap = f;
     *result = ref;
   } else if (owner == NULL) {
     scr_napi_watch_object(obj);
@@ -3612,10 +3627,7 @@ static void scr_napi_on_bytes_dispose(ScrBytes *b) {
     ScrNapiFinalizer *next = f->next;
     if (f->bytes == b) {
       scr_napi_unlink_bytes_record(f);
-      if (f->ref != NULL) {
-        f->ref->owned_by_wrap = false;
-        f->ref = NULL;
-      }
+      scr_napi_finalizer_release_ref(f);
       f->next = wraps;
       wraps = f;
     }
@@ -6264,7 +6276,7 @@ static void scr_napi_teardown(void) {
   while (scr_napi_finalizers != NULL) {
     ScrNapiFinalizer *f = scr_napi_finalizers;
     scr_napi_unlink_finalizer(f);
-    if (f->ref != NULL) f->ref->owned_by_wrap = false;
+    scr_napi_finalizer_release_ref(f);
     scr_napi_run_finalize(f->env, f->finalize_cb, f->data, f->finalize_hint);
     free(f);
   }
@@ -6272,7 +6284,7 @@ static void scr_napi_teardown(void) {
     while (scr_napi_bytes_wrap_buckets[bucket] != NULL) {
       ScrNapiFinalizer *f = scr_napi_bytes_wrap_buckets[bucket];
       scr_napi_unlink_bytes_record(f);
-      if (f->ref != NULL) f->ref->owned_by_wrap = false;
+      scr_napi_finalizer_release_ref(f);
       scr_napi_run_finalize(f->env, f->finalize_cb, f->data, f->finalize_hint);
       free(f);
     }

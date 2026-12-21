@@ -10474,6 +10474,13 @@ export class Lowerer {
       stmt.moduleSpecifier.text,
     );
     if (dep === null || dep.isDeclarationFile) return null;
+    // A declaration-less symbol read from a CommonJS module is that module's
+    // export-table member: the checker synthesizes the property, and Node's
+    // value is the one the member write stored. The member-alias rule owns
+    // that reference (cjsMemberAliasValueOf reads the member's writes, and
+    // refuses one whose binding was reassigned or that a module and its
+    // re-exporter both write), so this routing leaves it alone.
+    if (declarations.length === 0 && isCjsJsFile(dep, this.program)) return null;
     const name = ts.isImportClause(imported)
       ? "default"
       : (imported.propertyName ?? imported.name).text;

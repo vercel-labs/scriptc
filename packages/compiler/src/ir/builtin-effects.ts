@@ -414,6 +414,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.suspendingNew",
   "wasm.setSuspendingReader",
   "wasm.promising",
+  "wasm.prototypeMethod",
   "wasm.notConstructor",
   "events.addAbortListener",
   "fetch.streamNew",

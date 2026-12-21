@@ -56687,6 +56687,7 @@
           "tests/corpus/webassembly-api.mjs",
           "tests/corpus/webassembly-dylink/main.mjs",
           "tests/corpus/webassembly-jsapi.mjs",
+          "tests/corpus/webassembly-prototype-methods.mjs",
           "tests/corpus/webassembly-spec-control/main.mjs",
           "tests/corpus/webassembly-spec-float/main.mjs",
           "tests/corpus/webassembly-spec-imports/main.mjs",
@@ -58322,6 +58323,7 @@
           "tests/corpus/webassembly-jsapi.mjs",
           "tests/corpus/webassembly-wpt-jsapi.mjs",
           "tests/corpus/webassembly-dylink/main.mjs",
+          "tests/corpus/webassembly-prototype-methods.mjs",
           "tests/corpus/webassembly-tag-exception.ts",
           "tests/corpus/webassembly-tag-exception-cycle.ts"
         ]

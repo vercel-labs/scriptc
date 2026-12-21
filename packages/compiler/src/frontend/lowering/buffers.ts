@@ -108,6 +108,63 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
      * only MessagePorts, an empty list or no list leaves the unit out; a
      * form this scan cannot prove empty is armed, which costs only this
      * program's invariant metadata. */
+    const workerThreadsNames = new Map<string, string>();
+    for (const statement of sf.statements.nodes) {
+      if (ts.isImportDeclaration(statement)) {
+        const specifier = statement.moduleSpecifier;
+        if (
+          !ts.isStringLiteral(specifier) ||
+          (specifier.text !== "node:worker_threads" && specifier.text !== "worker_threads")
+        )
+          continue;
+        const clause = statement.importClause;
+        if (clause === undefined) continue;
+        if (clause.name !== undefined) workerThreadsNames.set(clause.name.text, "*");
+        const bindings = clause.namedBindings;
+        if (bindings === undefined) continue;
+        if (ts.isNamespaceImport(bindings)) {
+          workerThreadsNames.set(bindings.name.text, "*");
+          continue;
+        }
+        for (const element of bindings.elements.nodes)
+          workerThreadsNames.set(
+            element.name.text,
+            element.propertyName?.text ?? element.name.text,
+          );
+        continue;
+      }
+      if (!ts.isVariableStatement(statement)) continue;
+      for (const declaration of statement.declarationList.declarations.nodes) {
+        const initializer = declaration.initializer;
+        if (
+          initializer === undefined ||
+          !ts.isCallExpression(initializer) ||
+          !ts.isIdentifier(initializer.expression) ||
+          initializer.expression.text !== "require"
+        )
+          continue;
+        const argument = initializer.arguments.nodes[0];
+        if (
+          initializer.arguments.nodes.length !== 1 ||
+          argument === undefined ||
+          !ts.isStringLiteralLike(argument) ||
+          (argument.text !== "node:worker_threads" && argument.text !== "worker_threads")
+        )
+          continue;
+        if (ts.isIdentifier(declaration.name)) workerThreadsNames.set(declaration.name.text, "*");
+        else if (ts.isObjectBindingPattern(declaration.name))
+          for (const element of declaration.name.elements.nodes) {
+            if (!ts.isBindingElement(element) || !ts.isIdentifier(element.name)) continue;
+            const property = element.propertyName;
+            workerThreadsNames.set(
+              element.name.text,
+              property !== undefined && ts.isIdentifier(property)
+                ? property.text
+                : element.name.text,
+            );
+          }
+      }
+    }
     const mayTransfer = (call: ts.CallExpression, listIndex: number): boolean => {
       const list = call.arguments.nodes[listIndex];
       if (list === undefined) return false;
@@ -127,29 +184,22 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
         return current;
       };
       const target = skip(callee);
-      const sourceOf = (node: ts.Node): ts.SourceFile | undefined => {
-        let current: ts.Node | undefined = node;
-        while (current !== undefined && !ts.isSourceFile(current)) current = current.parent;
-        return current as ts.SourceFile | undefined;
-      };
       const workerThreadsBinding = (node: ts.Expression): string => {
-        if (!ts.isIdentifier(node)) return "";
-        const file = sourceOf(node);
-        if (file === undefined) return "";
-        for (const statement of file.statements.nodes) {
-          if (!ts.isImportDeclaration(statement)) continue;
-          const specifier = statement.moduleSpecifier;
-          if (specifier === undefined || !ts.isStringLiteral(specifier)) continue;
-          if (specifier.text !== "node:worker_threads" && specifier.text !== "worker_threads")
-            continue;
-          const bindings = statement.importClause?.namedBindings;
-          if (bindings === undefined) continue;
-          if (ts.isNamespaceImport(bindings) && bindings.name.text === node.text) return "*";
-          if (!ts.isNamedImports(bindings)) continue;
-          for (const element of bindings.elements.nodes) {
-            if (element.name.text === node.text)
-              return element.propertyName?.text ?? element.name.text;
-          }
+        if (ts.isIdentifier(node)) return workerThreadsNames.get(node.text) ?? "";
+        if (
+          ts.isCallExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === "require"
+        ) {
+          const argument = node.arguments.nodes[0];
+          if (
+            node.arguments.nodes.length === 1 &&
+            argument !== undefined &&
+            ts.isStringLiteralLike(argument)
+          )
+            return argument.text === "node:worker_threads" || argument.text === "worker_threads"
+              ? "*"
+              : "";
         }
         return "";
       };

@@ -18,6 +18,7 @@ import { arrNewCall, traceArg, vAdapters } from "./shapes.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 import { settledStoreFor } from "./expr-callbacks.js";
+import { emitRetargetedTransferCheck } from "./expr-containers.js";
 
 export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic">): LlValue {
   const B = host.B;
@@ -94,6 +95,9 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
           throw new InternalCompilerError("llvm emitter bug: promise.all argument");
         }
         const ps = host.emitExpr(entries);
+        // The combinator reads every entry as a promise: a shared array
+        // (arrayRetype) may hold another arm of its union view.
+        emitRetargetedTransferCheck(host, ps.name, entries.type, entries.type.elem);
         host.declare(`declare ptr @scr_promise_all(ptr, ptr, ptr)`);
         if (e.type.inner.kind === "void") {
           const t = B.tmp();
@@ -135,6 +139,9 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
         )
           throw new InternalCompilerError(`llvm emitter bug: ${e.name} shape`);
         const ps = host.emitExpr(entries);
+        // The combinator reads every entry as a promise: a shared array
+        // (arrayRetype) may hold another arm of its union view.
+        emitRetargetedTransferCheck(host, ps.name, entries.type, entries.type.elem);
         if (e.name === "promise.any") {
           host.declare(`declare ptr @scr_promise_any_typed(ptr)`);
           const t = B.tmp();

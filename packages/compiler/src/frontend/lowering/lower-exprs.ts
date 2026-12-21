@@ -383,6 +383,20 @@ export function takeLowerExprAttemptsPeak(): number {
   return peak;
 }
 
+/** Test hook: while on, how many times each source expression was lowered,
+ * keyed by its text and position. A count per node rather than per
+ * statement: a probe that repeats one operand cannot hide behind another
+ * that got cheaper. */
+let loweringsByNode: Map<string, number> | null = null;
+
+/** Turns the per-node count on (a fresh map) or off, and returns the counts
+ * gathered since it was last turned on. */
+export function countLoweringsByNode(on: boolean): ReadonlyMap<string, number> {
+  const counted = loweringsByNode ?? new Map<string, number>();
+  loweringsByNode = on ? new Map() : null;
+  return counted;
+}
+
 /** Refuses the budget's owner when its lowering returned after the budget
  * was spent: a form that could finish from operands it had already probed
  * is not the form the full search would have picked. */
@@ -476,6 +490,10 @@ export function lowerExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr {
   try {
     if (!outermost && ++lowerExprAttempts > lowerExprAttemptLimit)
       lowerExprAttemptsExceeded(lowerer);
+    if (loweringsByNode !== null && expr.pos >= 0) {
+      const key = `${expr.getText()}@${expr.pos}`;
+      loweringsByNode.set(key, (loweringsByNode.get(key) ?? 0) + 1);
+    }
     // An own-key question about a record held under its type is answered
     // from the type (own-key-lists.ts). Only a `.length` read and a strict
     // equality can be one.

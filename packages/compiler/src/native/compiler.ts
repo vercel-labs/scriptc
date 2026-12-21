@@ -72,6 +72,9 @@ import { clearFenceEvalCaches } from "../library/fence-eval.js";
 import { archiveNativeLibrary, localizeNativeLibrary, linkNativeWasmLibrary } from "./library.js";
 import { compilerInstalledPackage, type NativeToolchain } from "./toolchain.js";
 import { setIslandBuildHost } from "../node-islands/host.js";
+import { scanModuleSyntax, sourceKindOf } from "../node-islands/tla-syntax.js";
+import { Ts7SourceParser } from "../frontend/ts7/source-parser.js";
+import { createNativeTs7Api } from "../frontend/ts7/native-api.js";
 import { createComptimeEvaluator } from "../frontend/comptime.js";
 import { contentDigest, fileDigest, partsDigest, type NativeCache } from "./cache.js";
 import {
@@ -112,6 +115,11 @@ import {
   hugeTextProgram,
   rewriteHugeTextExecutable,
 } from "../backend/huge-text.js";
+import { WASI_ADAPTER_MANIFEST } from "../backend/wasi-component-core.js";
+import {
+  selectNativeWasiComponentAdapter,
+  wrapNativeWasiComponent,
+} from "../backend/wasi-component-native.js";
 import { openNativeExecutableCache } from "./executable-cache.js";
 import { LinkerJobs, runEmbeddedLink, traceLinkerJob } from "./linker-job.js";
 
@@ -248,10 +256,19 @@ export class NativeCompiler {
     );
     // Island builds (executable/islands.ts) find the libnode pack installed
     // with this compiler and build their probe host from its runtime sources.
+    // The island top-level-await scan parses package sources with the same
+    // syntax service the frontend uses, so it answers in this compiler too.
+    let syntaxParser: Ts7SourceParser | undefined;
     setIslandBuildHost({
       compilerPackage: (name) => compilerInstalledPackage(toolchain, name),
       runtimeSources: () =>
         toolchain.runtimeSourceRoot === undefined ? null : join(toolchain.runtimeSourceRoot, "src"),
+      moduleSyntax: (path, text) => {
+        syntaxParser ??= new Ts7SourceParser((options) =>
+          createNativeTs7Api({ ...options, executable: toolchain.ts7Executable }),
+        );
+        return scanModuleSyntax(syntaxParser.parse(path, text, sourceKindOf(path)));
+      },
     });
     const evaluator = toolchain.comptimeExecutable;
     const evaluateComptime =
@@ -872,6 +889,7 @@ export class NativeCompiler {
       // The executable cache leaves out --profile-use builds, so this is set
       // whenever the build has a profile to report.
       let profileMatch: NativeProfileMatch | undefined;
+      let wasiAdapterPath: string | null = null;
       if (!restored) {
         // A missing or invalid runtime pack fails before code generation.
         if (outputKind === "exe") selectPack();
@@ -1063,6 +1081,14 @@ export class NativeCompiler {
           const refusal = staticExecutableRefusal(target, true, readFileSync(linkMap, "utf8"));
           if (refusal !== null) throw new NativeCodegenError("SC3002", refusal);
         }
+        if (target.wasmComponent === true) {
+          wasiAdapterPath = wrapNativeWasiComponent({
+            packRoot: pack.root,
+            packageName: runtimePackManifest(pack).package,
+            kind: "command",
+            modulePath: stagedOutput,
+          }).path;
+        }
         if (target.platform === "darwin" && optimization === "dev" && !options.strip) {
           runNativeTool(toolchain.dsymutil, [stagedOutput, "-o", stagedOutput + ".dSYM"]);
         }
@@ -1122,10 +1148,23 @@ export class NativeCompiler {
           irPath: irPath ?? null,
           beside,
           packInputs: [
-            ...pack.selected.runtime,
-            ...pack.selected.archives,
-            ...(features.intl === true ? (pack.selected.data ?? []) : []),
-          ].map((artifact) => join(pack.root, artifact.path)),
+            ...[
+              ...pack.selected.runtime,
+              ...pack.selected.archives,
+              ...(features.intl === true ? (pack.selected.data ?? []) : []),
+            ].map((artifact) => join(pack.root, artifact.path)),
+            ...(target.wasmComponent === true
+              ? [
+                  join(pack.root, WASI_ADAPTER_MANIFEST),
+                  wasiAdapterPath ??
+                    selectNativeWasiComponentAdapter(
+                      pack.root,
+                      runtimePackManifest(pack).package,
+                      "command",
+                    ).path,
+                ]
+              : []),
+          ],
           ...(profileMatch === undefined ? {} : { profileMatch }),
         });
       }

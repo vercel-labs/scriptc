@@ -164,6 +164,18 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["namesWebStreamClass"],
   },
   {
+    name: "names-urlpattern",
+    file: `${SRC}/frontend/lowering/global-values.ts`,
+    symbol: "programNamesUrlPattern",
+    source: "symbols",
+    scope: "program",
+    setBy: "a reference to the global URLPattern class in a JavaScript source",
+    gates: "computed reads of the global object answer URLPattern, which links scr_urlpattern.c",
+    narrower: "the name read",
+    tracked: null,
+    lowererFields: ["namesUrlPattern"],
+  },
+  {
     name: "uses-compression-streams",
     file: `${SRC}/frontend/lowering/builtins/web-streams-dyn.ts`,
     symbol: "programUsesCompressionStreams",
@@ -369,7 +381,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     source: "types",
     scope: "program",
     setBy:
-      "a JavaScript write, delete, definition or integrity call on a typed handle (a stream, a socket, a Map and the like)",
+      "a JavaScript write, delete, definition or integrity call on a typed handle (a stream, a socket, a Map and the like), or a write through a dynamic value, a delete of a seeded own property, or an own-name walk or reflective delete with a receiver the census cannot type, in a program that builds a cipher, DiffieHellman or ECDH handle",
     gates:
       "typed handle receivers of the granted classes are boxed into their checked-dynamic value",
     narrower: "per handle class already; per value needs a table on the handle",
@@ -834,6 +846,36 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     tracked: null,
     lowererFields: ["streamHookShadowsNeeded"],
   },
+  {
+    name: "static-table-immutability",
+    file: `${SRC}/frontend/lowering/symbol-fields.ts`,
+    symbol: "computeTableImmutability",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "any write, `delete`, `Object.assign`/`defineProperty`/`set` on a value whose symbol is a class's static table property, or any use that hands the class value to code the compiler does not follow (an argument, an alias, a stored reference), anywhere in the program",
+    gates:
+      "whether every read of that one static table property folds to its value; a table with one such use keeps its reads as property reads",
+    narrower:
+      "the table property's symbol and the symbols its readers resolve to, which is what the census indexes; a reachability analysis of the class value would replace the escape list",
+    tracked: null,
+    lowererFields: ["staticTableFacts"],
+  },
+  {
+    name: "cycle-var-return-widening",
+    file: `${SRC}/frontend/lowering/cycle-initialization.ts`,
+    symbol: "markCycleVarReturns",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "a module `var` binding in an import cycle whose early read answers undefined before its declaration runs, and every function whose return value is such a read, directly or through a call to a function already marked",
+    gates:
+      "the declared return type of those functions admits undefined, so a caller checks the value instead of reading it as its declared type",
+    narrower:
+      "the return expression's own type: a return that consumes the read (a template, `String(x)`) keeps the type of what it builds, and only functions that can run before the declaring module's body need marking at all",
+    tracked: null,
+    lowererFields: ["cycleVarReturnWidening"],
+  },
 ];
 
 /** Why a whole-program scan decides no registered fact.
@@ -964,6 +1006,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     1,
     "names-web-stream-class",
   ),
+  decides("frontend/lowering/global-values.ts#programNamesUrlPattern", 1, "names-urlpattern"),
   decides(
     "frontend/lowering/builtins/web-streams-dyn.ts#programUsesTypedWebStreams",
     1,
@@ -1207,6 +1250,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     2,
     "closed-world",
     "whether one property of one export table is written",
+  ),
+  decides("frontend/lowering/symbol-fields.ts#tableFacts", 1, "static-table-immutability"),
+  decides(
+    "frontend/lowering/cycle-initialization.ts#markCycleVarReturns",
+    1,
+    "cycle-var-return-widening",
   ),
   decides(
     "frontend/lowering/thenables.ts#programMayDefineThenables",

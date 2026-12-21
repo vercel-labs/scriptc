@@ -4629,6 +4629,7 @@ function validateFunction(
     // whose element signature the event (a literal at the call site)
     // selects; their own check below requires a func array.
     const variableResult =
+      e.fn === "promise.payloadRef" ||
       e.fn === "net.serverListeners" ||
       e.fn === "http.serverListeners" ||
       // The typed encodeInto answers the call site's own { read, written }
@@ -5102,6 +5103,20 @@ function validateFunction(
         def.arms[1]!.kind === "undefinedT";
       if (!ok) {
         err(`libCall process.stdinIsRaw must return the 'boolean | undefined' union`, e.loc);
+      }
+      return true;
+    }
+    if (e.fn === "process.stdinRawMode") {
+      const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+      const kinds = def?.arms
+        .map((a) => a.kind)
+        .sort()
+        .join(",");
+      if (kinds !== "bool,string,undefinedT") {
+        err(
+          `libCall process.stdinRawMode must return the 'raw | io | false | undefined' union`,
+          e.loc,
+        );
       }
       return true;
     }

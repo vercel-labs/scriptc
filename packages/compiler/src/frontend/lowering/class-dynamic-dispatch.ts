@@ -279,9 +279,20 @@ export function checkViewAccessorTable(
 function stringTagHelper(lowerer: Lowerer, info: ClassInfo, loc: SrcLoc): IrFunction | null {
   if (info.fields.has(TO_STRING_TAG_FIELD)) return null;
   const getter = findMethodOn(lowerer, info, "get:sym:toStringTag");
-  if (getter?.sig.ret.kind !== "string") return null;
+  if (!getter) return null;
   const type: IrType = { kind: "object", className: info.def.name };
   const owner = getter.declarer.def.name;
+  const typed = getter.sig.ret.kind === "string";
+  if (!typed && !lowerer.dynConvertible(getter.sig.ret)) return null;
+  const call = accessorCall(
+    lowerer,
+    owner,
+    "get:sym:toStringTag",
+    lowerer.upcastTo(varRef("this", type, loc), owner),
+    [],
+    getter.sig.ret,
+    loc,
+  );
   return {
     name: `%class.stringTag:${info.def.name}`,
     params: [{ localId: "this", name: "this", type }],
@@ -290,15 +301,15 @@ function stringTagHelper(lowerer: Lowerer, info: ClassInfo, loc: SrcLoc): IrFunc
     body: [
       {
         kind: "return",
-        value: accessorCall(
-          lowerer,
-          owner,
-          "get:sym:toStringTag",
-          lowerer.upcastTo(varRef("this", type, loc), owner),
-          [],
-          STRING,
-          loc,
-        ),
+        value: typed
+          ? call
+          : {
+              kind: "libCall",
+              fn: "dyn.tagValue",
+              args: [lowerer.coerceToExpected(call, DYN)],
+              type: STRING,
+              loc,
+            },
         loc,
       },
     ],

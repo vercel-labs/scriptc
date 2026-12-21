@@ -59,7 +59,7 @@ static void hc_define(ScrDyn *target, const char *name, ScrDyn *value, bool writ
 
 static void hc_invalid_this(const ScrDynHandleOps *ops) {
   const char *message = ops->invalid_this ? ops->invalid_this : "Illegal invocation";
-  scr_throw_error_msg_code(SCR_ERR_TYPE, message, strlen(message), "ERR_INVALID_THIS");
+  scr_dyn_handle_throw_invalid_this(ops, message);
 }
 
 static ScrDynHandleTag hc_tag_of(ScrClosure *closure) {
@@ -272,9 +272,15 @@ bool scr_dyn_handle_class_receiver(ScrDynHandleTag klass_tag, ScrDyn *self, ScrD
     *out = scr_dyn_retain(self);
     return true;
   }
-  if (hc_aliases[tag] != (uint16_t)(klass_tag + 1) || !hc_alias_views[tag]) return false;
-  *out = hc_alias_views[tag](self);
-  return true;
+  if (hc_aliases[tag] == (uint16_t)(klass_tag + 1) && hc_alias_views[tag]) {
+    *out = hc_alias_views[tag](self);
+    return true;
+  }
+  if (scr_dyn_handle_shares_methods(tag, klass_tag)) {
+    *out = scr_dyn_retain(self);
+    return true;
+  }
+  return false;
 }
 
 ScrDynHandleTag scr_dyn_handle_class_tag_of(const ScrDyn *handle) {

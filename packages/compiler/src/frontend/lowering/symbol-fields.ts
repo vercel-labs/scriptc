@@ -321,7 +321,7 @@ function staticTableSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymb
  * queries per node, so a program with t tables paid t full passes; the index
  * records only what a proof asks about, keyed by the symbol it concerns, so a
  * table answers from lists the size of its own uses. */
-interface StaticTableFacts {
+export interface StaticTableFacts {
   /** Dot member reads, by the symbol the access names; `through` says the
    * read continues into a member (`T.Symbol.x`), which is a use, not an
    * escape. */
@@ -341,8 +341,6 @@ interface StaticTableFacts {
   /** The table-property lookup, memoised per expression and member name. */
   readonly tablePropByName: WeakMap<ts.Expression, Map<string, ts.Symbol | null>>;
 }
-
-const staticTableFacts = new WeakMap<Lowerer, StaticTableFacts>();
 
 function unwrapTarget(expr: ts.Expression): ts.Expression {
   while (
@@ -401,7 +399,7 @@ function classValueEscapes(node: ts.Expression): boolean {
 }
 
 function tableFacts(lowerer: Lowerer): StaticTableFacts {
-  const cached = staticTableFacts.get(lowerer);
+  const cached = lowerer.staticTableFacts;
   if (cached !== undefined) return cached;
   const facts: StaticTableFacts = {
     propUses: new Map(),
@@ -476,7 +474,7 @@ function tableFacts(lowerer: Lowerer): StaticTableFacts {
       return undefined;
     });
   }
-  staticTableFacts.set(lowerer, facts);
+  lowerer.staticTableFacts = facts;
   return facts;
 }
 

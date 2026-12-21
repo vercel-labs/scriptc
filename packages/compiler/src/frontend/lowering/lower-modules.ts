@@ -11,6 +11,7 @@ import { staticString } from "./builtins/module-resolution.js";
 import { NODE_API_MODULE } from "../node-api-import.js";
 import { positionTag } from "./structural-positions.js";
 import { EXPERIMENTAL_MODULE } from "../experimental-import.js";
+import { FS_DIR_MODULE } from "../fs-dir-import.js";
 import { dynUndefinedExpr, nodeThrowExpr } from "../../ir/build.js";
 import { everyStmtList, everyTypeChild } from "../../ir/traverse.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -858,6 +859,7 @@ export function collectNpmImports(lowerer: Lowerer, parts: FileParts[]): void {
       if (
         npm?.packageName === THREADS_MODULE ||
         npm?.packageName === EXPERIMENTAL_MODULE ||
+        npm?.packageName === FS_DIR_MODULE ||
         npm?.packageName === NODE_API_MODULE
       )
         continue;

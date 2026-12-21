@@ -3981,6 +3981,26 @@ const WEBASSEMBLY_HOST_OBJECT_TYPES: ReadonlySet<string> = new Set([
   "Table",
 ]);
 
+export function isConsoleObjectType(
+  type: ts.Type,
+  ctx: Pick<TypeMapperCtx, "isStdlibFile">,
+): boolean {
+  for (const symbol of [type.getAliasSymbol(), type.getSymbol()]) {
+    if (symbol === undefined) continue;
+    if (
+      ts.symbolName(symbol) === "Console" &&
+      symbol.declarations.some(
+        (d) =>
+          (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+          ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+      )
+    )
+      return true;
+    if (symbol.declarations.some((d) => isFallbackConsoleType(d, ctx))) return true;
+  }
+  return false;
+}
+
 /** Whether `type` is a live stdlib or ambient native host object whose values lower to checked-dynamic handles rather than plain option dictionaries. */
 export function isDynHostObjectType(
   type: ts.Type,
@@ -6244,6 +6264,15 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // their own `ScriptcBufferView`, so the Node signatures a program never
   // wrote do not change shape with it.
   if (isLibInterface("ArrayBufferView")) return DYN;
+  // The ambient view shape (scriptc-web-streams.d.ts) is that same supertype
+  // under another name: the containment a typed array or DataView has, a
+  // program can spell, and `node:sqlite`'s `SQLInputValue` does
+  // (`null | number | bigint | string | ScriptcBufferView`). It gets the
+  // same answer for the same reason: the checked-dynamic value, whose
+  // `buffer`/`byteLength`/`byteOffset` reads reach the native view it
+  // holds. Builtin signatures lower their view argument at the call, but a
+  // program's own type can carry the name.
+  if (isStdlibInterface("ScriptcBufferView")) return DYN;
   if (isStdlibInterface("Uint8Array")) return bytesOf("u8");
   if (isStdlibInterface("Uint32Array")) return bytesOf("u32");
   if (isStdlibInterface("Uint8ClampedArray")) return bytesOf("u8c");

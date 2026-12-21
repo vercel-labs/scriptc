@@ -170,6 +170,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
       "nodeTest",
       // The stub resolver settles its promise results through the unit.
       "dnsResolve",
+      "inspPromise",
     ),
   ],
   // Promise statics with a foreign constructor (Promise.all.call(C, ...)):
@@ -193,8 +194,9 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_module_namespace.c", "moduleNamespace"],
   // The same namespace as the frozen null-prototype object typed code sees.
   ["scr_module_namespace_dyn.c", "moduleNamespaceDyn"],
-  // Primitive wrapper objects.
-  ["scr_js_wrapper.c", "primitiveWrapper"],
+  // Primitive wrapper objects. A Node-API program links it for
+  // napi_coerce_to_object, whose primitive argument becomes a wrapper.
+  ["scr_js_wrapper.c", any("primitiveWrapper", "napi")],
   // %Iterator% and %Iterator.prototype% as values.
   ["scr_js_iterator.c", "iteratorProto"],
   // Blob and File box their reads as dyn promises through scr_async_dyn.c.
@@ -250,7 +252,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_dyn_handle.c", any("emitter", "netEffective")],
   // Worker programs link the symbol unit even without symbols of their own:
   // the Worker env option compares against worker_threads.SHARE_ENV.
-  ["scr_symbol.c", any("symbol", "workers")],
+  ["scr_symbol.c", any("symbol", "workers", "napi")],
   ["scr_bigint_assert.c", all("assert", "bigint")],
   ["scr_qs.c", "qs"],
   // The legacy url unit lowercases and normalizes through the regex unit
@@ -380,6 +382,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_dh.c", "dh"],
   ["scr_pki.c", "pki"],
   ["scr_wasm.c", "wasm"],
+  ["scr_wasm_streaming.c", "wasmStreaming"],
   ["scr_webcrypto.c", "webcrypto"],
   ["scr_webcrypto_pki.c", all("webcrypto", "pki")],
   ["scr_ed25519.c", all("pki", "ed25519")],

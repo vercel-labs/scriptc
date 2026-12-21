@@ -203,6 +203,11 @@ extern char **environ; /* env snapshot (scr_env_pairs) */
 static SCR_TL int scr_lib_argc = 0;
 static SCR_TL char **scr_lib_argv = NULL;
 static SCR_TL char **scr_lib_argv_owned = NULL;
+/* The byte lengths of a shifted argv's entries, owned by this thread once an
+ * entry is taken out of argv while scr_context_argv_lengths is set (a
+ * Worker's arguments, which may hold NUL bytes). scr_context_argv_lengths
+ * then points here, so the lengths stay aligned with scr_lib_argv. */
+static SCR_TL size_t *scr_lib_argv_lengths_owned = NULL;
 #if defined(_WIN32) && !defined(SCR_LIB)
 static SCR_TL char *scr_lib_argv_utf8 = NULL;
 #endif
@@ -347,6 +352,13 @@ static void scr_lib_cleanup(void) {
    * in every program, whatever it holds. */
   free(scr_lib_argv_owned);
   scr_lib_argv_owned = NULL;
+  free(scr_lib_argv_lengths_owned);
+  scr_lib_argv_lengths_owned = NULL;
+  scr_context_argv_lengths = NULL;
+  /* process.execArgv copies each flag into its own string, and the value
+   * scr_lib_take_flag_value hands out is read only during scr_test_init. */
+  for (int f = 0; f < scr_lib_exec_flag_count; f++) free((char *)scr_lib_exec_flags[f]);
+  scr_lib_exec_flag_count = 0;
 #if defined(_WIN32) && !defined(SCR_LIB)
   free(scr_lib_argv_utf8);
   scr_lib_argv_utf8 = NULL;
@@ -480,6 +492,34 @@ bool scr_lib_should_collapse_reexec_arg(ScrStr *cmd, ScrArr *args) {
   return collapse;
 }
 
+/* Takes argv[1] out of this thread's argv (scr_lib_argc >= 2). Every
+ * compaction of scr_lib_argv goes through here: when the thread's argument
+ * lengths are known (scr_context_argv_lengths, a Worker's arguments), they
+ * are shifted the same way into an owned copy, so process.argv decodes each
+ * remaining entry with its own length. Both new arrays are built before the
+ * old owned ones are freed, since either may be the source. */
+static void scr_lib_drop_first_arg(void) {
+  int argc = scr_lib_argc;
+  char **args = malloc((size_t)argc * sizeof(char *));
+  if (!args) scr_trap("out of memory");
+  args[0] = scr_lib_argv[0];
+  for (int i = 2; i < argc; i++) args[i - 1] = scr_lib_argv[i];
+  args[argc - 1] = NULL;
+  if (scr_context_argv_lengths != NULL) {
+    size_t *lengths = malloc((size_t)(argc - 1) * sizeof(size_t));
+    if (!lengths) scr_trap("out of memory");
+    lengths[0] = scr_context_argv_lengths[0];
+    for (int i = 2; i < argc; i++) lengths[i - 1] = scr_context_argv_lengths[i];
+    free(scr_lib_argv_lengths_owned);
+    scr_lib_argv_lengths_owned = lengths;
+    scr_context_argv_lengths = lengths;
+  }
+  free(scr_lib_argv_owned);
+  scr_lib_argv_owned = args;
+  scr_lib_argv = args;
+  scr_lib_argc = argc - 1;
+}
+
 #ifndef SCR_LIB
 /* Executable lane only: a library artifact has no argv and registers no
  * atexit handlers (the emitted library init never calls this; keeping it out
@@ -503,13 +543,7 @@ void scr_lib_init(int argc, char **argv) {
       scr_lib_fork_target_id = (double)target;
       scr_lib_fork_read_handle = (uintptr_t)read_handle;
       scr_lib_fork_write_handle = (uintptr_t)write_handle;
-      scr_lib_argv_owned = malloc((size_t)argc * sizeof(char *));
-      if (!scr_lib_argv_owned) scr_trap("out of memory");
-      scr_lib_argv_owned[0] = argv[0];
-      for (int i = 2; i < argc; i++) scr_lib_argv_owned[i - 1] = argv[i];
-      scr_lib_argv_owned[argc - 1] = NULL;
-      scr_lib_argc = argc - 1;
-      scr_lib_argv = scr_lib_argv_owned;
+      scr_lib_drop_first_arg();
     }
   }
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -1067,15 +1101,7 @@ const char *scr_lib_arg(int i) {
  * flags process.execArgv reports. Returns the recorded copy, or NULL when
  * the flag cap is reached. */
 static const char *scr_lib_take_first_arg(const char *exec_flag) {
-  char **args = malloc((size_t)scr_lib_argc * sizeof(char *));
-  if (!args) scr_trap("out of memory");
-  args[0] = scr_lib_argv[0];
-  for (int i = 2; i < scr_lib_argc; i++) args[i - 1] = scr_lib_argv[i];
-  args[scr_lib_argc - 1] = NULL;
-  free(scr_lib_argv_owned);
-  scr_lib_argv_owned = args;
-  scr_lib_argv = args;
-  scr_lib_argc--;
+  scr_lib_drop_first_arg();
 #if defined(_WIN32) && !defined(SCR_LIB)
   if (scr_lib_exec_flag_count < SCR_LIB_MAX_EXEC_FLAGS)
     scr_lib_exec_flag_indexes[scr_lib_exec_flag_count] =
@@ -1896,7 +1922,7 @@ void scr_env_unset_dyn(const ScrDyn *key) {
   scr_str_release(name);
 }
 
-static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii);
+static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii, bool check_size);
 
 /* Node's dotenv parser trims ASCII space/tab/newline and removes every CR,
  * including CR inside quoted values. Quoted values can span lines; only
@@ -2109,7 +2135,7 @@ void scr_process_load_env_file(const ScrDyn *value) {
     scr_str_release(path);
     return;
   }
-  ScrStr *content = scr_fs_read_file_core(path, true, NULL);
+  ScrStr *content = scr_fs_read_file_core(path, true, NULL, false);
   scr_str_release(path);
   if (!content) return;
   ScrDyn *entries = scr_env_parse_content(content, false);
@@ -5564,10 +5590,41 @@ static int scr_file_read_all(FILE *stream, int fd, bool text, ScrFileRead *out) 
   return 0;
 }
 
-static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii) {
+/* Node's kIoMaxLength (2 ** 31 - 1): a whole-file read of a larger regular
+ * file raises ERR_FS_FILE_TOO_LARGE from the descriptor's fstat before any
+ * byte is read, so the file's size is never reserved. */
+bool scr_fs_read_size_ok(int fd, bool remaining) {
+#ifdef _WIN32
+  struct _stat64 st;
+  if (_fstat64(fd, &st) != 0 || !S_ISREG(st.st_mode)) return true;
+#else
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return true;
+#endif
+  double size = (double)st.st_size;
+  if (remaining) {
+#ifdef _WIN32
+    __int64 pos = _lseeki64(fd, 0, SEEK_CUR);
+#else
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+#endif
+    if (pos > 0) size -= (double)pos;
+  }
+  if (size <= 2147483647.0) return true;
+  char message[96];
+  int len = snprintf(message, sizeof message, "File size (%.0f) is greater than 2 GiB", size);
+  scr_throw_error_msg_code(SCR_ERR_RANGE, message, (size_t)len, "ERR_FS_FILE_TOO_LARGE");
+  return false;
+}
+
+static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii, bool check_size) {
   FILE *f = scr_fs_fopen(path, "rb");
   if (!f) {
     scr_fs_throw(errno, "open", path);
+    return NULL;
+  }
+  if (check_size && !scr_fs_read_size_ok(fileno(f), false)) {
+    fclose(f);
     return NULL;
   }
   ScrFileRead out;
@@ -5594,6 +5651,7 @@ ScrBytes *scr_fs_read_file_bytes(ScrStr *path) {
   if (!scr_fs_path_ok(path, "path")) return NULL;
   FILE *f = scr_fs_fopen(path, "rb");
   if (!f) { scr_fs_throw(errno, "open", path); return NULL; }
+  if (!scr_fs_read_size_ok(fileno(f), false)) { fclose(f); return NULL; }
   ScrFileRead out;
   int error = scr_file_read_all(f, -1, false, &out);
   fclose(f);
@@ -5605,14 +5663,25 @@ ScrBytes *scr_fs_read_file_bytes(ScrStr *path) {
   return bytes;
 }
 
-/* readFileSync(path, "utf8") and fs.promises.readFile(path, "utf8"): the
- * file is read straight into string storage and decoded in place (Node's
- * Buffer utf8 decode: U+FFFD per malformed subpart, a BOM is kept). */
-ScrStr *scr_fs_read_file(ScrStr *path) {
+static ScrStr *scr_fs_read_file_text(ScrStr *path, bool check_size) {
   if (!scr_fs_path_ok(path, "path")) return NULL;
   size_t ascii = 0;
-  ScrStr *raw = scr_fs_read_file_core(path, false, &ascii);
+  ScrStr *raw = scr_fs_read_file_core(path, false, &ascii, check_size);
   return raw ? scr_str_adopt_utf8_lossy(raw, ascii) : NULL;
+}
+
+/* fs.promises.readFile(path, "utf8"): Node's async read stats the open
+ * descriptor and refuses an oversized regular file before reading, unlike
+ * readFileSync's exact utf8 fast path. */
+ScrStr *scr_fs_read_file_checked(ScrStr *path) {
+  return scr_fs_read_file_text(path, true);
+}
+
+/* readFileSync(path, "utf8"): the file is read straight into string
+ * storage and decoded in place (Node's Buffer utf8 decode: U+FFFD per
+ * malformed subpart, a BOM is kept). */
+ScrStr *scr_fs_read_file(ScrStr *path) {
+  return scr_fs_read_file_text(path, true);
 }
 
 static ScrStr *scr_fs_realpath_common(ScrStr *path, const char *op) {
@@ -7950,6 +8019,7 @@ static void scr_fs_throw_nopath(int e, const char *op) {
 }
 
 ScrStr *scr_fs_read_fd(double fd) {
+  if (!scr_fs_read_size_ok((int)fd, true)) return NULL;
   ScrFileRead out;
   int error = scr_file_read_all(NULL, (int)fd, true, &out);
   if (error) { scr_fs_throw_nopath(error, "read"); return NULL; }
@@ -7957,6 +8027,11 @@ ScrStr *scr_fs_read_fd(double fd) {
 }
 
 ScrBytes *scr_fs_read_fd_bytes(double fd) {
+  if (!scr_fs_read_size_ok((int)fd, false)) return NULL;
+  return scr_fs_read_fd_bytes_unchecked(fd);
+}
+
+ScrBytes *scr_fs_read_fd_bytes_unchecked(double fd) {
   ScrFileRead out;
   int error = scr_file_read_all(NULL, (int)fd, false, &out);
   if (error) { scr_fs_throw_nopath(error, "read"); return NULL; }

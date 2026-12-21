@@ -516,7 +516,6 @@ export function collectClassMethodMutations(
       escapeTypeSet.add(type);
       escapeTypes.push(type);
     }
-    if ((type.flags & ts.TypeFlags.Object) === 0) return;
     if (visitedReturnTypes.has(type)) return;
     if (!returns && visitedPlainTypes.has(type)) return;
     visitedPlainTypes.add(type);
@@ -525,6 +524,11 @@ export function collectClassMethodMutations(
       escapeUnjudged = true;
       return;
     }
+    /* The arms come before the object test: an intersection of an interface
+     * with a record or a callable is not itself an object type, and returning
+     * there would leave the Service arm -- and the class it names -- outside
+     * the census. The guards above still run first, so each arm is walked
+     * once per mode. */
     if (type.isIntersectionType()) {
       // An intersection's arms escape with it. The merged view's properties
       // and indexes are walked below, but the merged type would never match a
@@ -534,6 +538,7 @@ export function collectClassMethodMutations(
       // and the plain and return-aware visits keep their own memo.
       for (const part of ts.constituentTypes(type)) noteEscapeType(part, depth + 1, returns);
     }
+    if ((type.flags & ts.TypeFlags.Object) === 0) return;
     const signatures = escapeQuery(() => [
       ...lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Call),
       ...lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Construct),

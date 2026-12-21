@@ -3727,7 +3727,8 @@ static ScrDyn *scr_dyn_seed_values(const ScrDyn *src) {
  * over a scr_dyn_iter_pack result (ARR by construction — the defensive
  * arms cover nothing reachable from that lowering). Never throw. */
 ScrDyn *scr_dyn_map_seed_entries(const ScrDyn *src) {
-  if (src->kind == SCR_DYN_ARR) return scr_dyn_retain((ScrDyn *)src);
+  if (src->kind == SCR_DYN_ARR && scr_dyn_seed_packs_natively(src))
+    return scr_dyn_retain((ScrDyn *)src);
   if (src->kind == SCR_DYN_NULL || src->kind == SCR_DYN_UNDEF) return scr_dyn_new_arr();
   if (src->kind == SCR_DYN_HANDLE && src->v.handle.tag == SCR_DYNH_MAP)
     return scr_native_map_pack(src->v.handle.ptr);
@@ -32945,7 +32946,8 @@ fail:
 }
 
 ScrDyn *scr_dyn_destructure_rest(const ScrDyn *src, const ScrStr *msg) {
-  bool packs = src->kind == SCR_DYN_ARR || src->kind == SCR_DYN_STR || src->kind == SCR_DYN_BYTES ||
+  bool packs = (src->kind == SCR_DYN_ARR && scr_dyn_seed_packs_natively(src)) ||
+    src->kind == SCR_DYN_STR || src->kind == SCR_DYN_BYTES ||
     (src->kind == SCR_DYN_HANDLE && scr_dyn_handle_ops_of(src)->iter_pack) ||
     (src->kind == SCR_DYN_TYPED_REF && !scr_dyn_iterates_by_protocol(src));
   return packs ? scr_dyn_iter_pack(src, msg) : scr_dyn_iter_steps(src, msg, 0, true);
@@ -33069,12 +33071,14 @@ static bool scr_native_iterator_packs(const ScrDyn *seed) {
  * iterator's source. */
 bool scr_dyn_seed_packs_natively(const ScrDyn *seed) {
   if (seed->kind == SCR_DYN_STR || seed->kind == SCR_DYN_BYTES) return true;
-  if (seed->kind == SCR_DYN_ARR) return !seed->v.arr.presence;
+  if (seed->kind == SCR_DYN_ARR)
+    return !seed->v.arr.presence && scr_dyn_array_iterator_has_builtin_next();
   if (seed->kind == SCR_DYN_TYPED_REF) {
     if (scr_dyn_iterates_by_protocol(seed)) return false;
     /* A live compiled array reads a hole through the materialized view's
      * prototype chain, as an array iterator over it does. */
-    if (scr_dyn_typed_ref_array_ops(seed)) return !scr_arr_has_states(seed->v.typed_ref.ptr);
+    if (scr_dyn_typed_ref_array_ops(seed))
+      return !scr_arr_has_states(seed->v.typed_ref.ptr) && scr_dyn_array_iterator_has_builtin_next();
     return true;
   }
   if (seed->kind != SCR_DYN_HANDLE) return false;

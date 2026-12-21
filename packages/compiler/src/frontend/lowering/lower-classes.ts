@@ -17178,22 +17178,38 @@ function x509RecordHelper(
  * then needs a live own-property table. */
 function definedThroughReflection(lowerer: Lowerer, decl: ts.ClassLikeDeclaration): boolean {
   const name = decl.name;
-  const sf = ts.getSourceFileOfNode(decl);
-  if (
-    name === undefined ||
-    (!ts.sourceTextIncludes(sf, "definePropert") &&
-      !ts.sourceTextIncludes(sf, "deleteProperty") &&
-      !ts.sourceTextIncludes(sf, "Object.assign"))
-  )
-    return false;
+  if (name === undefined) return false;
+  const targets = reflectedClassTargets(lowerer);
+  if (targets.types.size === 0) return false;
   const symbol = lowerer.checker.getSymbolAtLocation(name);
   if (symbol === undefined) return false;
-  // A mutation makes the class's table live whatever name it uses: the
-  // class identifier itself, an alias (`const Alias = C`), or a binding the
-  // checker types as the same constructor (`typeof C`).
-  const classType = lowerer.checker.getTypeAtLocation(name);
-  const targetsClass = (target: ts.Expression | undefined): boolean => {
-    if (target === undefined) return false;
+  // A mutation makes the class's table live whatever name it uses, and from
+  // whatever file it runs: the class identifier, an import of it, an alias
+  // (`const Alias = C`), or a binding the checker types as the same
+  // constructor (`typeof C`).
+  return targets.types.has(lowerer.checker.getTypeAtLocation(name)) || targets.symbols.has(symbol);
+}
+
+/** Every class value the program hands to `Object.assign`,
+ *  `Object.defineProperty`, `Object.defineProperties` or
+ *  `Reflect.deleteProperty`, by the checker's type for it and by every symbol
+ *  an alias chain runs through.
+ *
+ * The question is about a class value, not about a file: a wrapper installed
+ * in another module (`Object.assign(imported, { ... })`) mutates the same
+ * class object, and a direct call that skipped the table would keep reading
+ * the collected method. One pass over the program's own sources answers it,
+ * memoized on the lowering pass. */
+export function reflectedClassTargets(lowerer: Lowerer): {
+  types: Set<ts.Type>;
+  symbols: Set<ts.Symbol>;
+} {
+  const cached = lowerer.reflectedClassTargets;
+  if (cached !== null) return cached;
+  const types = new Set<ts.Type>();
+  const symbols = new Set<ts.Symbol>();
+  const record = (target: ts.Expression | undefined): void => {
+    if (target === undefined) return;
     let t = target;
     while (
       ts.isParenthesizedExpression(t) ||
@@ -17203,19 +17219,20 @@ function definedThroughReflection(lowerer: Lowerer, decl: ts.ClassLikeDeclaratio
       ts.isTypeAssertion(t)
     )
       t = t.expression;
-    if (!ts.isIdentifier(t)) return false;
-    if (lowerer.checker.getTypeAtLocation(t) === classType) return true;
-    let sym = lowerer.checker.getSymbolAtLocation(t);
+    if (!ts.isIdentifier(t)) return;
+    types.add(lowerer.checker.getTypeAtLocation(t));
+    let sym: ts.Symbol | undefined = lowerer.checker.getSymbolAtLocation(t);
     const seen = new Set<ts.Symbol>();
     while (sym !== undefined && !seen.has(sym)) {
       seen.add(sym);
-      if (sym === symbol) return true;
-      const decl = sym.declarations?.find(
-        (d) => ts.isVariableDeclaration(d) && d.initializer !== undefined,
+      if ((sym.flags & ts.SymbolFlags.Alias) !== 0) sym = lowerer.checker.getAliasedSymbol(sym);
+      symbols.add(sym);
+      const alias = sym.declarations?.find(
+        (d): d is ts.VariableDeclaration =>
+          ts.isVariableDeclaration(d) && d.initializer !== undefined,
       );
-      if (decl === undefined || !ts.isVariableDeclaration(decl) || decl.initializer === undefined)
-        return false;
-      let init = decl.initializer;
+      if (alias === undefined || alias.initializer === undefined) return;
+      let init = alias.initializer;
       while (
         ts.isParenthesizedExpression(init) ||
         ts.isAsExpression(init) ||
@@ -17224,39 +17241,35 @@ function definedThroughReflection(lowerer: Lowerer, decl: ts.ClassLikeDeclaratio
         ts.isTypeAssertion(init)
       )
         init = init.expression;
-      if (!ts.isIdentifier(init)) return false;
+      if (!ts.isIdentifier(init)) return;
       sym = lowerer.checker.getSymbolAtLocation(init);
     }
-    return false;
   };
-  let found = false;
-  ts.walkPreorder(sf, (node) => {
-    if (found) return "stop";
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (
-      ts.isCallExpression(node) &&
-      ts.isPropertyAccessExpression(node.expression) &&
-      (((node.expression.name.text === "defineProperty" ||
-        node.expression.name.text === "defineProperties") &&
-        lowerer.stdlibGlobalMember(node.expression, "Object") !== null) ||
-        (node.expression.name.text === "deleteProperty" &&
-          lowerer.stdlibGlobalMember(node.expression, "Reflect") !== null))
-    ) {
-      if (targetsClass(node.arguments.nodes[0])) found = true;
-    }
-    // `Object.assign(C, { ... })` defines the source's own keys on the class
-    // object. The class's statics then live in that property table, so a
-    // read through the class value sees every key the copy defines.
-    if (
-      ts.isCallExpression(node) &&
-      ts.isPropertyAccessExpression(node.expression) &&
-      node.expression.name.text === "assign" &&
-      lowerer.stdlibGlobalMember(node.expression, "Object") !== null
-    ) {
-      if (targetsClass(node.arguments.nodes[0])) found = true;
-    }
-    return undefined;
-  });
-  return found;
+      !ts.sourceTextIncludes(sf, "definePropert") &&
+      !ts.sourceTextIncludes(sf, "deleteProperty") &&
+      !ts.sourceTextIncludes(sf, "Object.assign")
+    )
+      continue;
+    ts.walkPreorder(sf, (node) => {
+      if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression))
+        return undefined;
+      const member = node.expression.name.text;
+      if (
+        ((member === "defineProperty" || member === "defineProperties") &&
+          lowerer.stdlibGlobalMember(node.expression, "Object") !== null) ||
+        (member === "deleteProperty" &&
+          lowerer.stdlibGlobalMember(node.expression, "Reflect") !== null) ||
+        (member === "assign" && lowerer.stdlibGlobalMember(node.expression, "Object") !== null)
+      )
+        record(node.arguments.nodes[0]);
+      return undefined;
+    });
+  }
+  const targets = { types, symbols };
+  lowerer.reflectedClassTargets = targets;
+  return targets;
 }
 
 /** The failure group of a class the program declares but did not collect

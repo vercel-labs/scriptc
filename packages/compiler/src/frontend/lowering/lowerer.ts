@@ -4355,6 +4355,10 @@ export class Lowerer {
   /** The names of the classes whose statics live in a table reflection
    * mutates (class-runtime-statics.ts reflectiveStaticClassNames). */
   reflectiveStaticClassNames: Set<string> | null = null;
+  /** The class values some statement in the program passes to `Object.assign`,
+   * `Object.defineProperty(ies)` or `Reflect.deleteProperty`, by resolved type
+   * and symbol (lower-classes.ts reflectedClassTargets). */
+  reflectedClassTargets: { types: Set<ts.Type>; symbols: Set<ts.Symbol> } | null = null;
   /** Whether some source reads process.exitCode (processReadsExitCode). */
   readsExitCode: boolean | null = null;
   /** Whether some source replaces a process output stream's write method
@@ -7580,6 +7584,10 @@ export class Lowerer {
     // (class-runtime-statics.ts reflectiveStaticClassNames): a memo of the
     // class graph, recomputed when asked and never part of a unit's emission.
     "reflectiveStaticClassNames",
+    // The class values the program reflects on (lower-classes.ts
+    // reflectedClassTargets): a memo of the whole program, recomputed when
+    // asked and never part of a unit's emission.
+    "reflectedClassTargets",
     // A memo of each island module graph's top-level-await member
     // (node-islands/tla-graph.ts): a pure answer about files that ship
     // beside the program, recomputed when asked and never part of a unit's

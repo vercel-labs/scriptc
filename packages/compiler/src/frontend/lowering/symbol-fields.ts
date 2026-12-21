@@ -5,7 +5,7 @@ import {
   isCjsExportTableLiteral,
   isModuleExportsAccess,
 } from "../program.js";
-import { cycleEarlyBindings } from "../program.js";
+import { cycleEarlyClassSymbols } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
 import { positionTag } from "./structural-positions.js";
 import { STRING, SYMBOL_T, type IrExpr, type IrType, type SrcLoc } from "../../ir/ir.js";
@@ -313,7 +313,6 @@ function staticTableSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymb
       classBindingReadEarly(lowerer, receiverSym)
     )
       return null;
-    registerRegisteredSymbol(lowerer, call.description, classSym);
   }
   return {
     identity: `registered:${call.description}`,
@@ -490,13 +489,28 @@ function tableFacts(lowerer: Lowerer): StaticTableFacts {
  * a build-time diagnostic is the honest answer, a silently dropped check is
  * not. */
 function classBindingReadEarly(lowerer: Lowerer, symbol: ts.Symbol): boolean {
-  const bindings = cycleEarlyBindings(
+  const classes = cycleEarlyClassSymbols(
     lowerer.program,
     lowerer.entry,
     lowerer.moduleOrder,
     lowerer.forkTargets.length === 0 && lowerer.workerTargets.length === 0,
   );
-  return bindings.some((binding) => binding.symbol === symbol && binding.kind === "class");
+  cycleGuardQuestions++;
+  return classes.has(symbol);
+}
+
+/** The questions the static symbol-key TDZ guard has asked since the last
+ * read. Each answer is a set lookup, so the guard's work follows the keys it
+ * is asked about and not the number of cycle bindings the program has; it
+ * walked the whole bindings array per question when it scanned it. A scaling
+ * test reads this count instead of timing the compile. */
+let cycleGuardQuestions = 0;
+
+/** The guard's questions since the last read. */
+export function takeCycleGuardQuestions(): number {
+  const count = cycleGuardQuestions;
+  cycleGuardQuestions = 0;
+  return count;
 }
 
 /** Whole-program census results by static-table property symbol: the table
@@ -855,20 +869,6 @@ export function classSymbolKeyOfSymbol(lowerer: Lowerer, sym: ts.Symbol): ClassS
   return key;
 }
 
-/** Records one binding that names a registry entry. Every name is kept: the
- * class statement that folded an entry checks each naming binding's
- * initialization, and two bindings of one entry can differ there. */
-function registerRegisteredSymbol(
-  lowerer: Lowerer,
-  description: string,
-  sym: ts.Symbol | null,
-): void {
-  if (sym === null) return;
-  let names = lowerer.registeredClassSymbols.get(description);
-  if (names === undefined) lowerer.registeredClassSymbols.set(description, (names = new Set()));
-  names.add(sym);
-}
-
 function symbolKeyOf(
   lowerer: Lowerer,
   sym: ts.Symbol,
@@ -882,7 +882,6 @@ function symbolKeyOf(
   // A registry name denotes one symbol for the whole process, whichever
   // binding (or inline spelling) names it.
   const identity: ClassSymbolIdentity = registered ? `registered:${description}` : sym;
-  if (registered) registerRegisteredSymbol(lowerer, description, sym);
   // Distinct identities can share a description (undici's core and mock
   // key tables both hold a `Symbol('close')`, and MockClient inherits one
   // and declares the other). A key-table key whose description an earlier

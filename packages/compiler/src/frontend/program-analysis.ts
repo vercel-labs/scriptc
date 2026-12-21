@@ -6,12 +6,16 @@ import type {
   VariableDeclaration,
 } from "./ts7/ast-types.js";
 import type { ModuleSourceCandidates } from "./module-source-candidates.js";
+import type { Symbol as SemanticSymbol } from "./ts7/semantic-types.js";
 import type { CycleEarlyBinding } from "./program.js";
 
 /** Early bindings computed for one module order of a program. */
 export interface EarlyBindingsMemo {
   key: string;
   bindings: CycleEarlyBinding[];
+  /** The class bindings among `bindings`, for membership without walking the
+   * array (a static symbol-key fold asks once per computed key). */
+  classes?: ReadonlySet<SemanticSymbol>;
 }
 
 /** Facts owned by one program snapshot. Strong collections are bounded by

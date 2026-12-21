@@ -7254,9 +7254,27 @@ export function cycleEarlyBindings(
   const memo = program.analysis.cycleEarlyBindings;
   if (memo !== null && memo.key === key) return memo.bindings;
   const bindings = computeCycleEarlyBindings7(program, entry, order, singleRoot, exact);
-  program.analysis.cycleEarlyBindings = { key, bindings };
+  const classes = new Set<ts.Symbol>();
+  for (const binding of bindings) if (binding.kind === "class") classes.add(binding.symbol);
+  program.analysis.cycleEarlyBindings = { key, bindings, classes };
   return bindings;
 }
+
+/** The symbols of the class bindings among cycleEarlyBindings: a lookup, so a
+ * question about one class costs the same however many cycle bindings the
+ * program has. Reuses the bindings memo, so the set is built once per module
+ * order. */
+export function cycleEarlyClassSymbols(
+  program: ts.Program,
+  entry: ts.SourceFile,
+  order: readonly ts.SourceFile[],
+  singleRoot: boolean,
+): ReadonlySet<ts.Symbol> {
+  cycleEarlyBindings(program, entry, order, singleRoot);
+  return program.analysis.cycleEarlyBindings?.classes ?? EMPTY_SYMBOLS;
+}
+
+const EMPTY_SYMBOLS: ReadonlySet<ts.Symbol> = new Set();
 
 function computeCycleEarlyBindings7(
   program: ts.Program,

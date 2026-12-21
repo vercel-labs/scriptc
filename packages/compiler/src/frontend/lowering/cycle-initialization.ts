@@ -233,17 +233,16 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
       )
         continue;
       // A registry identity is a string, but the field still READ the binding
-      // that named the registry entry: an imported `Symbol.for` binding, or a
-      // class whose static table holds it. That binding's TDZ check runs at
-      // the class statement, as a symbol identity's does. Several bindings
-      // can name one entry, so every one of them is checked: the read this
-      // fold replaces is the one whose binding is uninitialized.
-      const registered =
-        typeof identity === "string" && identity.startsWith("registered:")
-          ? lowerer.registeredClassSymbols.get(identity.slice("registered:".length))
-          : undefined;
+      // this class's key spelled: an imported `Symbol.for` binding, or a class
+      // whose static table holds it. That binding's TDZ check runs at the
+      // class statement, as a symbol identity's does. The class's own binding
+      // is the read this fold replaces: checking every binding of the entry
+      // here instead would put each one on every class that names the entry,
+      // and N cyclic bindings with N classes then hold N² checks.
+      const spelled =
+        typeof identity === "string" ? info.symbolFieldBindings?.get(identity) : undefined;
       const declared: readonly ts.Symbol[] =
-        typeof identity === "string" ? (registered === undefined ? [] : [...registered]) : [identity];
+        typeof identity === "string" ? (spelled === undefined ? [] : [spelled]) : [identity];
       for (const symbol of declared) {
         const global = lowerer.globalsBySymbol.get(symbol);
         if (global === undefined) continue;
@@ -628,6 +627,20 @@ function coversReference(flag: CycleInitFlag, loc: SrcLoc): boolean {
   return coveredReference(flag, loc) !== undefined;
 }
 
+/** The returned expressions the cycle-return widening has walked, in nodes,
+ * since the last read. A nested function body is not walked (it cannot
+ * forward the answer), so the count follows the code that runs at a return
+ * and not the bodies nested inside it; a scaling test reads this count
+ * instead of timing the compile. */
+let cycleReturnWalk = 0;
+
+/** The nodes the cycle-return widening walked since the last read. */
+export function takeCycleReturnWalk(): number {
+  const count = cycleReturnWalk;
+  cycleReturnWalk = 0;
+  return count;
+}
+
 /** Marks every function whose body returns a read of a widened module `var`
  * — directly, or by calling a function already marked here (a forwarding
  * function). Before that var's declaration runs the slot holds Node's
@@ -695,9 +708,34 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
   // of forwarders, where the sweep version was quadratic.
   const returns = new Map<ts.SignatureDeclaration, ts.Expression[]>();
   for (const node of fns) returns.set(node, returnValues(node));
+  // A returned expression is walked for the calls it makes, but a nested
+  // function body is not: it runs when that function is called, not when this
+  // one returns, so it cannot forward this answer. Walking it made the cost of
+  // one function's return the size of every body nested in it, and a program
+  // of N such functions Θ(N·M). A nested function the expression calls at once
+  // does run here, so its body is walked.
+  const calledAtOnce = (fn: ts.Node): boolean => {
+    let node = fn;
+    for (;;) {
+      const parent = node.parent;
+      if (parent === undefined) return false;
+      if (
+        ts.isParenthesizedExpression(parent) ||
+        ts.isAsExpression(parent) ||
+        ts.isSatisfiesExpression(parent) ||
+        ts.isNonNullExpression(parent)
+      ) {
+        node = parent;
+        continue;
+      }
+      return ts.isCallExpression(parent) && parent.expression === node && !parent.questionDotToken;
+    }
+  };
   const calledSymbolsOf = (expr: ts.Expression): ts.Symbol[] => {
     const symbols: ts.Symbol[] = [];
     ts.walkPreorder(expr, (node) => {
+      cycleReturnWalk++;
+      if (node !== expr && ts.isFunctionLike(node)) return calledAtOnce(node) ? undefined : "skip";
       if (ts.isCallExpression(node)) {
         const callee = withoutParenthesesTypeWrappers(node.expression);
         if (ts.isIdentifier(callee)) {

@@ -1254,6 +1254,11 @@ export interface ClassInfo {
    * Symbol(limit) spelling. Inherited entries are seeded from the base.
    * Absent on builtin classes and classes with no symbol-keyed fields. */
   symbolFields?: Map<ClassSymbolIdentity, string>;
+  /** The module binding each symbol-keyed field's key was read from, by
+   * identity: the class statement evaluates that binding, so a cycle check
+   * for it goes at the statement (markCycleEarlyBindings). A key written as
+   * `Symbol.for("...")` in place reads no binding and has no entry. */
+  symbolFieldBindings?: Map<ClassSymbolIdentity, ts.Symbol>;
   /** Stable symbol keys for computed instance methods. */
   symbolMethods?: Map<ClassSymbolIdentity, string>;
   /** GENERIC class FAMILY (`class Box<T>` itself): the synthetic,
@@ -3519,6 +3524,10 @@ export function collectClassShapeInner(
     const symbolFields = new Map<ClassSymbolIdentity, string>();
     if (base?.symbolFields)
       for (const [symbol, name] of base.symbolFields) symbolFields.set(symbol, name);
+    const symbolFieldBindings = new Map<ClassSymbolIdentity, ts.Symbol>();
+    if (base?.symbolFieldBindings)
+      for (const [symbol, binding] of base.symbolFieldBindings)
+        symbolFieldBindings.set(symbol, binding);
     const symbolMethods = new Map<ClassSymbolIdentity, string>();
     if (base?.symbolMethods)
       for (const [symbol, name] of base.symbolMethods) symbolMethods.set(symbol, name);
@@ -4382,7 +4391,11 @@ export function collectClassShapeInner(
               ...(undefinedInitializer ? { undefinedInitializer } : {}),
             });
           }
-          if (symbolKey) symbolFields.set(symbolKey.identity, fieldName);
+          if (symbolKey) {
+            if (!symbolFields.has(symbolKey.identity) && symbolKey.sym !== undefined)
+              symbolFieldBindings.set(symbolKey.identity, symbolKey.sym);
+            symbolFields.set(symbolKey.identity, fieldName);
+          }
           continue;
         }
         // #private fields ride the ordinary field machinery — the '#'
@@ -6150,7 +6163,11 @@ export function collectClassShapeInner(
             type = inheritedJsFieldType(lowerer, decl, fieldName, type);
             if (base && lowerer.dynConvertible(type)) type = DYN;
             fields.set(fieldName, type);
-            if (key) symbolFields.set(key.identity, fieldName);
+            if (key) {
+              if (!symbolFields.has(key.identity) && key.sym !== undefined)
+                symbolFieldBindings.set(key.identity, key.sym);
+              symbolFields.set(key.identity, fieldName);
+            }
             fieldOrder.push({ name: fieldName, type, initializer: undefined });
           }
         }
@@ -6433,6 +6450,7 @@ export function collectClassShapeInner(
       ...(declaredStatics.size > 0 ? { declaredStatics } : {}),
       ...(staticBlocks.length > 0 ? { staticBlocks } : {}),
       ...(symbolFields.size > 0 ? { symbolFields } : {}),
+      ...(symbolFieldBindings.size > 0 ? { symbolFieldBindings } : {}),
       ...(symbolMethods.size > 0 ? { symbolMethods } : {}),
       ...(classDecoratorNodes.length > 0
         ? {

@@ -1,0 +1,185 @@
+/* Import-cycle analysis must cost time in proportion to the program.
+ *
+ * Three passes used to pay for every pair of unrelated things in a program:
+ *
+ * - A registry identity (`Symbol.for("x")`) is one symbol however many
+ *   bindings name it. Every check for a flagged binding of the identity was
+ *   attached to every class that folded the entry, so N cyclic bindings and N
+ *   such classes held N² checks at the class statements. Each class checks the
+ *   binding its own key spelled, which is the read the fold replaced.
+ *
+ * - The static symbol-key TDZ guard scanned the whole cycle-early-binding
+ *   array to answer a question about one class. It answers from a set now, so
+ *   the program's binding count no longer multiplies every folded key.
+ *
+ * - The inverted call graph walked each returned expression whole, nested
+ *   function bodies included. A body nested in a return runs when its own
+ *   function is called, not when the return happens, so it cannot forward the
+ *   answer; walking it made the cost of a nest of depth D Θ(D²) for O(D)
+ *   source. The tests count the work each pass does, not seconds, so they do
+ *   not depend on the machine: doubling the source may not do much more than
+ *   double the work, which holds for a linear cost and fails for a quadratic
+ *   one. */
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, expect, test } from "vitest";
+import { analyze, compile } from "../src/index.js";
+import { takeCycleGuardQuestions } from "../src/frontend/lowering/symbol-fields.js";
+import { takeCycleReturnWalk } from "../src/frontend/lowering/cycle-initialization.js";
+
+const dirs: string[] = [];
+afterAll(async () => {
+  for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+});
+
+async function project(files: Record<string, string>): Promise<string> {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "scriptc-cycle-scaling-")));
+  dirs.push(dir);
+  for (const [name, text] of Object.entries(files)) await writeFile(join(dir, name), text);
+  return dir;
+}
+
+/** The names every `module.tdzCheck` intrinsic in the program's IR reports. */
+function tdzCheckNames(value: unknown, names: string[] = []): string[] {
+  if (Array.isArray(value)) {
+    for (const item of value) tdzCheckNames(item, names);
+    return names;
+  }
+  if (value === null || typeof value !== "object") return names;
+  const node = value as Record<string, unknown>;
+  if (node["kind"] === "intrinsic" && node["name"] === "module.tdzCheck") {
+    const args = node["args"];
+    if (Array.isArray(args)) {
+      const name = (args[1] as Record<string, unknown> | undefined)?.["value"];
+      if (typeof name === "string") names.push(name);
+    }
+  }
+  for (const child of Object.values(node)) tdzCheckNames(child, names);
+  return names;
+}
+
+/** `classes` classes and `bindings` cyclic bindings that all name one registry
+ * entry. a.ts evaluates before b.ts inside the cycle, so the bindings b.ts
+ * declares are in their temporal dead zone at a.ts's class statements. */
+function registryProgram(classes: number, bindings: number): Record<string, string> {
+  const keys = Array.from({ length: bindings }, (_, i) => `K${i}`);
+  const declarations = Array.from(
+    { length: classes },
+    (_, i) => `class C${i} {\n  [${keys[i % bindings]}] = "v";\n}`,
+  ).join("\n\n");
+  return {
+    "main.ts": `import { start } from "./b.ts";\nconsole.log(start());\n`,
+    "a.ts": `import { ${keys.join(", ")} } from "./b.ts";\n\n${declarations}\n\nexport function build(): string {\n  return new C0()[K0] as string;\n}\n`,
+    "b.ts": `import { build } from "./a.ts";\n\n${keys
+      .map((key) => `export const ${key} = Symbol.for("scaling.entry");`)
+      .join("\n")}\n\nexport function start(): string {\n  return build() + K0.description;\n}\n`,
+  };
+}
+
+async function registryChecks(classes: number, bindings: number): Promise<string[]> {
+  const dir = await project(registryProgram(classes, bindings));
+  const outPath = join(dir, "main.ir.json");
+  const result = await compile(join(dir, "main.ts"), { outDir: dir, outPath, outputKind: "ir" });
+  if (!result.ok)
+    throw new Error(
+      `program refused: ${result.diagnostics.map((d) => `${d.code} ${d.message}`).join("; ")}`,
+    );
+  return tdzCheckNames(JSON.parse(await readFile(outPath, "utf8")));
+}
+
+test(
+  "one registry entry: one check per class, however many bindings name it",
+  { timeout: 240_000 },
+  async () => {
+    const short = await registryChecks(8, 8);
+    const long = await registryChecks(16, 16);
+    // Every class checks the binding its own key spelled, so the checks follow
+    // the classes. Attaching every flagged binding of the entry to every class
+    // instead held 64 checks here and 256 there: eight times the checks for
+    // twice the classes and bindings.
+    expect(short.length).toBeGreaterThanOrEqual(8);
+    expect(long.length).toBeGreaterThan(short.length);
+    expect(long.length - short.length).toBeLessThanOrEqual(short.length);
+  },
+);
+
+/** `classes` classes whose symbol keys fold a static table, in a cycle with
+ * `bindings` bindings that name one registry entry. */
+function foldedKeyProgram(classes: number, bindings: number): Record<string, string> {
+  const keys = Array.from({ length: bindings }, (_, i) => `K${i}`);
+  const declarations = Array.from(
+    { length: classes },
+    (_, i) => `class C${i} {\n  [Table.Symbol.Name] = ${i};\n}`,
+  ).join("\n\n");
+  return {
+    "main.ts": `import { start } from "./b.ts";\nconsole.log(start());\n`,
+    "a.ts": `import { ${keys.join(", ")} } from "./b.ts";\n\nclass Table {\n  static readonly Symbol = {\n    Name: Symbol.for("scaling.folded"),\n  };\n}\n\n${declarations}\n\nexport function build(): number {\n  return new C0()[Table.Symbol.Name] as number;\n}\n`,
+    "b.ts": `import { build } from "./a.ts";\n\n${keys
+      .map((key) => `export const ${key} = Symbol.for("scaling.folded");`)
+      .join(
+        "\n",
+      )}\n\nexport function start(): number {\n  return build() + (K0 === K0 ? 0 : 1);\n}\n`,
+  };
+}
+
+/** The static symbol-key TDZ guard's questions while lowering the program. */
+async function guardQuestions(classes: number, bindings: number): Promise<number> {
+  const dir = await project(foldedKeyProgram(classes, bindings));
+  takeCycleGuardQuestions();
+  const { coverage } = analyze(join(dir, "main.ts"), {});
+  expect(coverage.diagnostics.map((d) => `${d.code}: ${d.message}`)).toEqual([]);
+  return takeCycleGuardQuestions();
+}
+
+test(
+  "a folded symbol key answers one question, whatever the cycle holds",
+  { timeout: 240_000 },
+  async () => {
+    const few = await guardQuestions(12, 4);
+    const many = await guardQuestions(12, 48);
+    // The guard asks about the class binding the fold replaces: the same
+    // classes ask the same questions when the cycle names the entry through
+    // twelve times as many bindings. A scan of the bindings array made each
+    // question cost every one of them.
+    expect(few).toBeGreaterThan(0);
+    expect(many).toBe(few);
+  },
+);
+
+/** A cycle whose reader is answered through a nest of `depth` returned
+ * functions, each nested in the one above it. */
+function nestedReturnProgram(depth: number): Record<string, string> {
+  let body = "return readA();";
+  for (let level = 0; level < depth; level++)
+    body = `return { run: function (): unknown { ${body} } };`;
+  return {
+    "b.ts": `import { readA } from "./a.ts";\n\nexport function f0(): unknown {\n  ${body}\n}\n`,
+    "a.ts": `import { f0 } from "./b.ts";\n\nexport var a: number = f0() as number;\n\nexport function readA(): number {\n  return a;\n}\n`,
+    "main.ts": `import { a } from "./a.ts";\nconsole.log(a);\n`,
+  };
+}
+
+/** The nodes the cycle-return widening walks for a nest of `depth` returns. */
+async function returnWalk(depth: number): Promise<number> {
+  const dir = await project(nestedReturnProgram(depth));
+  takeCycleReturnWalk();
+  const { coverage } = analyze(join(dir, "main.ts"), {});
+  expect(coverage.diagnostics.map((d) => `${d.code}: ${d.message}`)).toEqual([]);
+  return takeCycleReturnWalk();
+}
+
+test(
+  "a nested function body is not walked as part of the return above it",
+  { timeout: 240_000 },
+  async () => {
+    const shallow = await returnWalk(40);
+    const deep = await returnWalk(80);
+    // Only the returned expression itself is walked, so twice the nest costs
+    // twice the walk. Walking every nested body made the deep nest cost its
+    // depth again at every level it is nested in.
+    expect(shallow).toBeGreaterThan(0);
+    expect(deep).toBeGreaterThan(shallow);
+    expect(deep).toBeLessThanOrEqual(shallow * 2.6);
+  },
+);

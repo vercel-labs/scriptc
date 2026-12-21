@@ -1,7 +1,16 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { openTransformCache, writeTransform } from "../dev/loader.mjs";
 import { entryExists, prepareCacheRoot, trustedCacheEntry } from "../dev/paths.mjs";
 
 const temporary: string[] = [];
@@ -87,5 +96,35 @@ describe("a transform cache entry", () => {
     expect(entryExists(join(root, "entry-dir.js"))).toBe(false);
     writeFileSync(join(root, "entry.js"), "export {};\n");
     expect(entryExists(join(root, "entry.js"))).toBe(true);
+  });
+});
+
+describe("the transform cache writer", () => {
+  test.skipIf(process.platform === "win32")(
+    "does not write through a link planted at a temporary name",
+    () => {
+      const root = directory();
+      const victim = join(root, "victim.ts");
+      writeFileSync(victim, "the developer's own file\n", { mode: 0o600 });
+      const entry = join(root, "cache", "transform", "v1", "module", "key.js");
+      // The name a writer with a predictable temporary path would use, with a
+      // link in its place: following it truncates the file outside the cache.
+      mkdirSync(join(root, "cache", "transform", "v1", "module"), { recursive: true });
+      symlinkSync(victim, `${entry}.${process.pid}.tmp`);
+      writeTransform(entry, "export {};\n");
+      expect(readFileSync(victim, "utf8")).toBe("the developer's own file\n");
+      expect(readFileSync(entry, "utf8")).toBe("export {};\n");
+    },
+  );
+});
+
+describe("a transform cache that cannot be private", () => {
+  test.skipIf(process.platform === "win32")("is disabled instead of failing the run", () => {
+    const root = directory();
+    const file = join(root, "not-a-directory");
+    writeFileSync(file, "", { mode: 0o600 });
+    expect(openTransformCache(file)).toBe(null);
+    // A cache this process can establish keeps working.
+    expect(openTransformCache(join(root, "cache"))).toBe(join(root, "cache"));
   });
 });

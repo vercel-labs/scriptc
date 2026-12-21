@@ -12,11 +12,11 @@
 // release plugs the compiler-derived cast manifest in there, and nothing else
 // in the loop changes.
 
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { mkdirSync, renameSync, writeFileSync, rmSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, existsSync, constants, openSync, readFileSync, writeSync } from "node:fs";
+import { mkdirSync, renameSync, rmSync } from "node:fs";
 import { registerHooks, stripTypeScriptTypes } from "node:module";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createResolver } from "./resolve.mjs";
 import { prepareCacheRoot, trustedCacheEntry } from "./paths.mjs";
@@ -99,27 +99,72 @@ function transformCachePath(cacheDirectory, key, format) {
 function readTransform(path) {
   // A cached transform is JavaScript this process runs. A directory another
   // user can write is a directory they can plant it in, so only an entry
-  // this user owns, that they cannot write, counts as a hit.
+  // this user owns, that they cannot write, counts as a hit, and the open
+  // below refuses a link planted between that check and the read.
   if (!trustedCacheEntry(path)) return null;
+  let fd;
   try {
-    return readFileSync(path, "utf8");
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   } catch {
     return null;
   }
+  try {
+    return readFileSync(fd, "utf8");
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
 }
 
-function writeTransform(path, code) {
+/** Writes one cache entry. The temporary name is random and the file is
+ * created exclusively with O_NOFOLLOW and 0600: a name another user could
+ * guess is a name they can plant a link at, and following that link would
+ * truncate a file outside the cache. The finished file is renamed into place,
+ * which replaces a planted entry instead of writing through it. */
+export function writeTransform(path, code) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${process.pid}.tmp`;
+  const temporary = join(
+    dirname(path),
+    `.${basename(path)}.${randomBytes(12).toString("hex")}.tmp`,
+  );
+  const flags =
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+  let fd;
   try {
-    writeFileSync(temporary, code, { mode: 0o600 });
+    fd = openSync(temporary, flags, 0o600);
+  } catch {
+    return; // Nothing was created, so nothing is left behind.
+  }
+  try {
+    writeSync(fd, code);
+  } catch {
+    closeSync(fd);
+    rmSync(temporary, { force: true });
+    return;
+  }
+  closeSync(fd);
+  try {
     renameSync(temporary, path);
   } catch {
     try {
       rmSync(temporary, { force: true });
     } catch {
-      // The write never happened.
+      // The rename failed and the entry stays uncached.
     }
+  }
+}
+
+/** The transform cache root, or null when it cannot be established as private
+ * to this user. The cache holds JavaScript this process runs, so a root that
+ * another user owns, can write, or reaches through a link is no cache at all:
+ * the loop keeps working without one instead of failing. */
+export function openTransformCache(cacheDirectory) {
+  if (cacheDirectory === null || cacheDirectory === undefined || cacheDirectory === "") return null;
+  try {
+    return prepareCacheRoot(cacheDirectory, "SCRIPTC_DEV_CACHE_DIR or SCRIPTC_CACHE_DIR");
+  } catch {
+    return null;
   }
 }
 
@@ -136,10 +181,7 @@ export function registerDevHooks({
     throw new Error("scriptc dev needs Node.js 24 or newer, for module.registerHooks");
   // register.mjs takes the directory from the environment too, so the
   // private-directory rule holds however scriptc dev was started.
-  const cache =
-    cacheDirectory === null || cacheDirectory === ""
-      ? null
-      : prepareCacheRoot(cacheDirectory, "SCRIPTC_DEV_CACHE_DIR or SCRIPTC_CACHE_DIR");
+  const cache = openTransformCache(cacheDirectory);
   const refusals = readRefusals(refusalsPath);
   const { resolve } = createResolver({ projectRoot, configFrom, shimsRoots, refusals });
 

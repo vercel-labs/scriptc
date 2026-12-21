@@ -168,6 +168,55 @@ test("flat over tuple elements appends each position in order, at every depth", 
   ).toEqual([{ elem: "dyn", stores: 2 }]);
 });
 
+/** The tuple positions a body's `.flat` walk tests before it appends, by
+ * name: the `recordHas` presence test an elided position needs. */
+async function flatGuardedPositionsOf(body: string): Promise<string[]> {
+  const result = await compileSource(body);
+  if (!result.ok)
+    throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+  const names: string[] = [];
+  const walk = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item);
+      return;
+    }
+    if (value === null || typeof value !== "object") return;
+    const node = value as { kind?: unknown; field?: unknown };
+    if (node.kind === "recordHas" && typeof node.field === "string") names.push(node.field);
+    for (const child of Object.values(value)) walk(child);
+  };
+  for (const fn of result.module.functions) if (fn.name.startsWith("%arr.flatTuple")) walk(fn.body);
+  return names;
+}
+
+test("a tuple position's hole appends nothing, while a present undefined appends", async () => {
+  // A hole and a written undefined share the position's type, so only the
+  // slot tells them apart: the walk keeps the position's values behind its
+  // presence test, which `.flat()` skips for a hole and keeps for a
+  // present undefined, as Node does.
+  expect(
+    await flatGuardedPositionsOf(`
+      const rows: [number, string | undefined, number][] = [[1, , 3], [4, undefined, 6]];
+      console.log(rows.flat().length, rows.flat().join(","));
+    `),
+  ).toEqual(["1"]);
+  // A depth that reaches a position two tuples down tests it there.
+  expect(
+    await flatGuardedPositionsOf(`
+      type Inner = [number, number | undefined, number];
+      const grid: [Inner, Inner][] = [];
+      console.log(grid.flat(2).length);
+    `),
+  ).toEqual(["1", "1"]);
+  // Positions whose type holds no undefined arm are always present: no test.
+  expect(
+    await flatGuardedPositionsOf(`
+      const pairs: [number, number][] = [[1, 2]];
+      console.log(pairs.flat().length);
+    `),
+  ).toEqual([]);
+});
+
 test("a union that two tuple positions name nests at each of their depths", async () => {
   // `Cell` carries an array arm, and the row names it once shallow and once
   // two tuples down, so the deeper position nests once past the shallower

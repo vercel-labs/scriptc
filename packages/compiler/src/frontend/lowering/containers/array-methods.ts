@@ -2280,6 +2280,46 @@ function flatWalkerHold(
   };
 }
 
+/** Whether a tuple position can hold the ABSENT state: an elided position
+ * stores it, and `.flat()` skips it as it skips an array hole, while an
+ * explicitly written undefined stays present and appends as a value. Only a
+ * slot whose type has an undefined arm carries the state (recordHas tells
+ * the two apart at run time). */
+function flatPositionMayBeAbsent(lowerer: Lowerer, type: IrType): boolean {
+  if (type.kind !== "union") return false;
+  return (lowerer.unions.get(type.unionId)?.arms ?? []).some((arm) => arm.kind === "undefinedT");
+}
+
+/** One tuple position's appends, behind the presence test an elided
+ * position needs: the type of a hole and of a present undefined are the
+ * same, so only the slot's own absence tells them apart. */
+function flatPositionAppends(
+  lowerer: Lowerer,
+  tuple: IrType & { kind: "record" },
+  tupleRef: IrExpr,
+  position: { name: string; type: IrType },
+  appends: IrStmt[],
+  loc: SrcLoc,
+): IrStmt[] {
+  if (!flatPositionMayBeAbsent(lowerer, position.type)) return appends;
+  return [
+    {
+      kind: "if",
+      cond: {
+        kind: "recordHas",
+        obj: tupleRef,
+        shapeId: tuple.shapeId,
+        field: position.name,
+        type: BOOL,
+        loc,
+      },
+      then: appends,
+      else_: null,
+      loc,
+    },
+  ];
+}
+
 /** One array read as the slot's declared element: a read carries the hole's
  * undefined arm, which the loop's presence test has already excluded. A
  * union element keeps its arms in the read's union; any other element
@@ -2383,7 +2423,7 @@ function flatAppendStmts(
         loc,
       );
       if (inner === null) return null;
-      stmts.push(...inner);
+      stmts.push(...flatPositionAppends(lowerer, elem, held.ref, position, inner, loc));
     }
     return stmts;
   }

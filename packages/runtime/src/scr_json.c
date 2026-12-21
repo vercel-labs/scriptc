@@ -15673,6 +15673,20 @@ ScrDyn *scr_dyn_array_from_iterator(const ScrDyn *source) {
   return checked;
 }
 
+/* Whether GetMethod(source, @@iterator) finds a method — the single decision
+ * %TypedArray%.from's mapper form makes between its iterable path (collect
+ * every value, then map) and its array-like path (read `length` once, then
+ * Get/map/coerce/store per element). It reads the method the same way the
+ * collection does (scr_iterator_method), and answers false with an exception
+ * pending when that read throws. */
+bool scr_dyn_has_iterator(const ScrDyn *source) {
+  ScrDyn *method = scr_iterator_method(source);
+  if (!method) return false;
+  bool present = method->kind != SCR_DYN_UNDEF && method->kind != SCR_DYN_NULL;
+  scr_dyn_release(method);
+  return present;
+}
+
 static ScrDyn *scr_dyn_symbol_key_get_receiver(const ScrDyn *value, const ScrDyn *key,
                                                bool optional, const ScrDyn *receiver);
 

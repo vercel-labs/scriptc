@@ -1667,6 +1667,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.asyncIteratorOpen": "scr_dyn_async_iterator_open",
   "dyn.asyncIteratorWasSync": "scr_dyn_async_iterator_was_sync",
   "dyn.arrayFromIterator": "scr_dyn_array_from_iterator",
+  "dyn.hasIterator": "scr_dyn_has_iterator",
   "dyn.iteratorResult": "scr_dyn_iterator_result",
   "dyn.iteratorCanStep": "scr_dyn_iterator_can_step",
   "dyn.iteratorStep": "scr_dyn_iterator_step",

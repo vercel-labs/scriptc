@@ -105,6 +105,12 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.mathFoldMany": { argTypes: [DYN, F64], result: F64 },
   "dyn.destructureRest": { argTypes: [DYN, STRING], result: DYN },
   "dyn.arrayFromIterator": { argTypes: [DYN], result: DYN },
+  /** Whether GetMethod(value, @@iterator) finds a method (scr_json.c): the
+   * one decision %TypedArray%.from's mapper form makes between collecting an
+   * iterable and then mapping it, and reading an array-like's `length` once
+   * and its elements one at a time. May throw: the method's read can run a
+   * user getter. */
+  "dyn.hasIterator": { argTypes: [DYN], result: BOOL },
   "dyn.iterator": { argTypes: [DYN, STRING], result: DYN },
   /** for await over a checked-dynamic value: the loop's iterator (a
    * compiled async generator, Symbol.asyncIterator's result, or the sync

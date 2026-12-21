@@ -8,11 +8,27 @@ import {
   exactClassOfReceiver,
   findMethodOn,
   findGenericMethodOn,
+  namesNonConstructorBuiltinBase,
   type ClassInfo,
 } from "./lower-classes.js";
 import { classPrototypeData } from "./class-prototypes.js";
 import { bindingNeverReassigned } from "./binding-analysis.js";
 import { InternalCompilerError } from "../../errors.js";
+
+/** Whether `expression` is a class expression whose base is a standard-library
+ * value Node refuses at the definition (`class C extends Proxy {}`): that
+ * throw happens where the class is written, so its initializer is never
+ * deferred. */
+function classExtendsNonConstructorBase(lowerer: Lowerer, expression: ts.Expression): boolean {
+  if (!ts.isClassExpression(expression)) return false;
+  for (const clause of expression.heritageClauses?.nodes ?? []) {
+    if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+    const element = clause.types.nodes[0];
+    if (element === undefined || element.expression === undefined) continue;
+    if (namesNonConstructorBuiltinBase(lowerer, element.expression as ts.Expression)) return true;
+  }
+  return false;
+}
 
 /** A registry of existing class/function values allocates data, but does
  * not execute those bodies. Keep its initializer at its source position
@@ -41,6 +57,10 @@ export class DeferredModuleInitializers {
     ) {
       const declaration = statement.declarationList.declarations.nodes[0]!;
       if (!ts.isIdentifier(declaration.name) || !declaration.initializer) return null;
+      // A class expression extending a value Node refuses as a base throws
+      // where it is written: deferring its initializer would hide that throw
+      // until the binding is read.
+      if (classExtendsNonConstructorBase(lowerer, declaration.initializer)) return null;
       const symbol = lowerer.checker.getSymbolAtLocation(declaration.name);
       const global = symbol && lowerer.globalsBySymbol.get(symbol);
       if (!global || !registryInitializer(lowerer, declaration.initializer, statement)) {

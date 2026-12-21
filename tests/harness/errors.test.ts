@@ -4478,3 +4478,47 @@ console.log("after");
     );
   });
 });
+
+describe("builtin subclass definitions (JS lane)", () => {
+  test("a class extending a layout-less builtin loads, and constructing it throws", async () => {
+    const r = await compileAndRun(
+      "unused-transform-stream-subclass",
+      `var Encode = class extends TransformStream {
+  constructor() {
+    super({ transform(value, controller) { controller.enqueue(String(value)); } });
+  }
+};
+class Copy extends TransformStream {}
+var Param = class extends TransformStream {
+  constructor(options) {
+    super(options);
+  }
+};
+console.log("ready", typeof Encode, typeof Copy, Encode.name, Copy.name);
+try {
+  new Encode();
+  console.log("constructed");
+} catch (e) {
+  console.log(e.message);
+}
+try {
+  new Copy();
+  console.log("constructed");
+} catch (e) {
+  console.log(e.message);
+}
+try {
+  new Param({});
+  console.log("constructed");
+} catch (e) {
+  console.log(e.message);
+}
+`,
+      "cjs",
+    );
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("ready function function Encode Copy\n");
+    expect(r.stdout).toContain("extending the built-in class 'TransformStream'");
+    expect(r.stdout).not.toContain("constructed\n");
+  });
+});

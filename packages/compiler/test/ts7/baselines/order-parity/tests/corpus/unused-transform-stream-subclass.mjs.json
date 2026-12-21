@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/unused-transform-stream-subclass.mjs"
+ ],
+ "diags": []
+}

@@ -131,32 +131,36 @@ export function findLoopInt32Locals(
   const values = new Set<IrExpr>();
   const declared = new Set<string>();
   const writes = new Map<string, (IntegerRange | null)[]>();
-  const written = (id: string, value: IrExpr | undefined): void => {
+  /** One write of `id`. It qualifies only through a range the analysis
+   * proves for the written value, and only a qualified write may put that
+   * value in the allowed set: the fast copy stores these without a check, so
+   * a value whose range is unknown must never reach the set. */
+  const written = (id: string, value: IrExpr | undefined, proved?: IntegerRange | null): void => {
     const ranges_: (IntegerRange | null)[] = writes.get(id) ?? [];
-    ranges_.push(value ? (ranges.get(value) ?? null) : null);
+    const range = proved !== undefined ? proved : value ? (ranges.get(value) ?? null) : null;
+    ranges_.push(range);
     writes.set(id, ranges_);
-    if (value) values.add(value);
+    if (value !== undefined && range !== null) values.add(value);
   };
+  // The scan recurses through the whole subtree: an assignment nested in a
+  // branch, a nested block or an expression writes the local just as the
+  // statement-level one does, and a write the ranges cannot bound rejects the
+  // local instead of leaving the copy with an unchecked truncation.
   const scanExpr = (e: IrExpr): boolean => {
-    if (e.kind === "assignExpr" || e.kind === "incDec") written(e.localId, undefined);
-    return true;
+    if (e.kind === "assignExpr") written(e.localId, e.value);
+    else if (e.kind === "incDec") written(e.localId, e, ranges.get(e) ?? null);
+    return everyExprChild(e, scanExpr, scanStmt);
   };
   const scanStmt = (s: IrStmt): boolean => {
     if (s.kind === "varDecl") {
       declared.add(s.localId);
-      if (s.init) written(s.localId, s.init);
-      else written(s.localId, undefined);
+      written(s.localId, s.init ?? undefined);
     } else if (s.kind === "assign") written(s.localId, s.value);
     else if (s.kind === "forOf") written(s.localId, undefined);
     else if (s.kind === "tryCatch" && s.catchLocalId) written(s.catchLocalId, undefined);
-    return true;
+    return everyStmtChild(s, scanExpr, scanStmt);
   };
-  const walkExpr = (e: IrExpr): boolean => (scanExpr(e), true);
-  const walkStmt = (s: IrStmt): boolean => (scanStmt(s), true);
-  for (const statement of loop.body) {
-    scanStmt(statement);
-    everyStmtChild(statement, walkExpr, walkStmt);
-  }
+  for (const statement of loop.body) scanStmt(statement);
   // A local the loop header names is not private to the copy.
   const header = new Set<string>();
   const headerExpr = (e: IrExpr): boolean => {

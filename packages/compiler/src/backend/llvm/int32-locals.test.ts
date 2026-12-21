@@ -116,3 +116,51 @@ test("a local whose writes the ranges do not prove does not qualify", () => {
   expect(found.locals.has("y")).toBe(false);
   expect(found.locals.has("v")).toBe(true);
 });
+
+test("a write nested in a branch rejects the local it writes", () => {
+  // A divisor starts from a constant the ranges prove, then a branch assigns
+  // a value they cannot bound (a call's answer). The scan has to reach the
+  // nested assignment: missing it would keep the local in an i32 slot and the
+  // loop would divide by the unchecked truncation.
+  const unknown: IrExpr = { kind: "call", fn: "unknownValue", args: [], type: F64, loc } as IrExpr;
+  const loop: IrStmt & { kind: "for" } = {
+    kind: "for",
+    init: { kind: "varDecl", localId: "i", init: num(0), loc },
+    cond: { kind: "bin", op: "<", left: ref("i"), right: num(64), type: BOOL, loc },
+    update: { kind: "assign", localId: "i", value: bin("+", ref("i"), num(1)), loc },
+    body: [
+      { kind: "varDecl", localId: "d", init: num(7), loc },
+      {
+        kind: "if",
+        cond: { kind: "bin", op: ">", left: ref("i"), right: num(8), type: BOOL, loc },
+        then: [{ kind: "assign", localId: "d", value: unknown, loc }],
+        else_: null,
+        loc,
+      },
+      { kind: "varDecl", localId: "q", init: num(3), loc },
+    ],
+    loc,
+  };
+  const fn: IrFunction = {
+    name: "nested",
+    params: [],
+    returnType: VOID,
+    locals: [local("i", F64, true), local("d", F64, true), local("q", F64)],
+    body: [loop],
+    loc,
+  };
+  const ranges = new Map(analyzeIntegerRangeFacts(fn, {}, undefined, undefined).ranges);
+  ranges.delete(unknown);
+  const found = findLoopInt32Locals(
+    loop,
+    fn.body,
+    new Map(fn.locals.map((l) => [l.id, l])),
+    ranges,
+    new Set(),
+  );
+  expect(found.locals.has("d")).toBe(false);
+  // The untouched local still qualifies, and the set of allowed writes holds
+  // only values a range proves.
+  expect(found.locals.has("q")).toBe(true);
+  expect([...found.values].some((value) => value === unknown)).toBe(false);
+});

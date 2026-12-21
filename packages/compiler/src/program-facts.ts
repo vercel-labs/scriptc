@@ -396,7 +396,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     source: "types",
     scope: "program",
     setBy:
-      "a JavaScript write, delete, definition or integrity call on a typed handle (a stream, a socket, a Map and the like)",
+      "a JavaScript write, delete, definition or integrity call on a typed handle (a stream, a socket, a Map and the like), or a write through a dynamic value, a delete of a seeded own property, or an own-name walk or reflective delete with a receiver the census cannot type, in a program that builds a cipher, DiffieHellman or ECDH handle",
     gates:
       "typed handle receivers of the granted classes are boxed into their checked-dynamic value",
     narrower: "per handle class already; per value needs a table on the handle",

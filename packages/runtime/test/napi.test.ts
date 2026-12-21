@@ -114,3 +114,16 @@ test("a compiled array answers keyed and named reads without rebuilding", async 
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe("");
 });
+
+test("a doomed set clears every weak reference before any finalizer runs", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["peerref"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});
+
+
+test("deleting a buffer wrap's reference leaves its storage a safe record", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["refwrap"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});

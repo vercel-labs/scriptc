@@ -603,6 +603,75 @@ static void check_type_tag_index(void) {
   check(scr_napi_type_tags == NULL, "a freed object leaves the teardown list");
 }
 
+/* A wrap finalizer that strengthens a weak reference to the ring's other
+ * object. Both objects are in the same doomed set, so the reference must
+ * already answer nothing when this runs: one that still held the peer would
+ * keep it alive past the set that is about to free it. */
+static napi_ref peer_ref = NULL;
+static int peer_finalize_calls = 0;
+
+static void strengthen_peer(napi_env env, void *data, void *hint) {
+  (void)data;
+  (void)hint;
+  if (peer_ref != NULL) napi_reference_ref(env, peer_ref, NULL);
+  peer_finalize_calls++;
+}
+
+/* The ring's members lose their weak references together, before any member's
+ * finalizer runs. */
+static void check_finalizer_cannot_revive_peer(void) {
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the peer ring");
+  if (env == NULL) return;
+  peer_finalize_calls = 0;
+  napi_value a = NULL, b = NULL;
+  check(napi_create_object((napi_env)env, &a) == napi_ok &&
+            napi_create_object((napi_env)env, &b) == napi_ok,
+        "the peer ring's two objects are created");
+  ring_next((ScrDyn *)a, (ScrDyn *)b);
+  ring_next((ScrDyn *)b, (ScrDyn *)a);
+  napi_ref weak_a = NULL;
+  check(napi_create_reference((napi_env)env, a, 0, &weak_a) == napi_ok,
+        "a weak reference to the peer is created");
+  peer_ref = weak_a;
+  check(napi_wrap((napi_env)env, b, &peer_finalize_calls, strengthen_peer, NULL, NULL) == napi_ok,
+        "a wrap of the peer's holder strengthens the reference");
+
+  close_env(env);
+  scr_collect_cycles();
+
+  napi_value got = (napi_value)(uintptr_t)1;
+  check(napi_get_reference_value((napi_env)env, weak_a, &got) == napi_ok && got == NULL,
+        "the strengthened reference to a collected peer answers nothing");
+  check(peer_finalize_calls == 1, "the peer's wrap finalizer ran once");
+  peer_ref = NULL;
+}
+
+/* Deleting the reference a buffer wrap owns must not leave the storage's
+ * record pointing at it: the storage's disposal writes through that record,
+ * and the reference it named is already freed. */
+static void check_deleted_buffer_wrap_reference(void) {
+  static int native_object;
+  buffer_wrap_calls = 0;
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the deleted wrap reference");
+  if (env == NULL) return;
+  napi_value ab = NULL;
+  check(napi_create_arraybuffer((napi_env)env, 16, NULL, &ab) == napi_ok,
+        "the buffer for the deleted reference is created");
+  napi_ref wrap_ref = NULL;
+  check(napi_wrap((napi_env)env, ab, &native_object, buffer_wrap_finalize, NULL, &wrap_ref) ==
+            napi_ok,
+        "the buffer wrap owns a reference");
+  check(napi_delete_reference((napi_env)env, wrap_ref) == napi_ok,
+        "the wrap's reference is deleted");
+  /* The value goes away with the scope, and the storage's disposal runs the
+   * record: it must not reach the reference this call freed. */
+  close_env(env);
+  scr_collect_cycles();
+  check(buffer_wrap_calls == 1, "the storage's disposal runs the wrap after its reference is gone");
+}
+
 int main(int argc, char **argv) {
   /* A single check group, so a test names the behavior it covers. */
   const char *only = argc > 1 ? argv[1] : NULL;
@@ -615,8 +684,10 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "growth") == 0) check_scope_growth_failures();
   if (only == NULL || strcmp(only, "weak") == 0) check_weak_primitive_reference();
   if (only == NULL || strcmp(only, "bufferwrap") == 0) check_buffer_wrap_follows_storage();
+  if (only == NULL || strcmp(only, "refwrap") == 0) check_deleted_buffer_wrap_reference();
   if (only == NULL || strcmp(only, "properties") == 0) check_property_reads_stay_live();
   if (only == NULL || strcmp(only, "chain") == 0) check_queued_value_clears_weak_reference();
+  if (only == NULL || strcmp(only, "peerref") == 0) check_finalizer_cannot_revive_peer();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

@@ -3160,6 +3160,17 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_delete_reference(napi_env env, n
     for (ScrNapiFinalizer *f = scr_napi_finalizers; f != NULL; f = f->next) {
       if (f->ref == r) f->ref = NULL;
     }
+    /* A wrap on an ArrayBuffer is filed by its storage, not in the list
+     * above, and its record names this reference too. Clearing it here is
+     * what keeps the storage's disposal from writing through a freed
+     * reference. */
+    ScrBytes *storage = r->value != NULL ? scr_napi_buffer_owner(r->value) : NULL;
+    if (storage != NULL) {
+      for (ScrNapiFinalizer *f = scr_napi_bytes_wrap_buckets[scr_napi_bytes_wrap_bucket(storage)];
+           f != NULL; f = f->next) {
+        if (f->bytes == storage && f->ref == r) f->ref = NULL;
+      }
+    }
   }
   scr_napi_unlink_ref(r);
   ScrDyn *held = r->strong ? r->value : NULL;

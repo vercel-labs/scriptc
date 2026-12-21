@@ -252,12 +252,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_cluster.c",
-  "function": "scr_cluster_fork",
-  "message": "cluster.fork with uid/gid is not supported: a worker's credentials cannot be dropped before exec on this runtime",
-  "code": "SC2020"
- },
- {
   "file": "scr_console_native.c",
   "function": "scr_console_method_call",
   "message": "Calling %s through a stored value has no lowering; call it directly",
@@ -417,12 +411,6 @@
   "file": "scr_dyn_builtin_class.c",
   "function": "bc_construct",
   "message": "'%s' as the base of a constructor function (util.inherits or %s.call(this)) is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_dyn_builtin_stream.c",
-  "function": "bcs_need",
-  "message": "stream method '%s' on an object without stream state is not supported yet",
   "code": "SC2020"
  },
  {
@@ -2031,12 +2019,6 @@
   "file": "scr_url.c",
   "function": "scr_native_url_invoke",
   "message": "Native URL method has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_url.c",
-  "function": "scr_url_to_http_options_dyn",
-  "message": "url.urlToHttpOptions of an object that is not a URL is not supported yet",
   "code": "SC2020"
  },
  {

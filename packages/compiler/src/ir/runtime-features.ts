@@ -13,7 +13,6 @@ import type { IrLibFn } from "./builtin-signatures.js";
 import {
   isDirentShape,
   recordHandleCodecClass,
-  recordTextCodecClass,
   RUNTIME_EMITTER_CLASS,
   RUNTIME_EVENT_CLASS,
   RUNTIME_EVENT_TARGET_CLASS,
@@ -836,6 +835,8 @@ interface TypeTables {
   u8BytesCarriers?: TypeCarriers;
   /** mentionsRegex's carriers. */
   regexCarriers?: TypeCarriers;
+  /** Each record shape's codec class, by shape id (`codecClass`). */
+  codecClasses?: Map<string, "TextEncoder" | "TextDecoder" | "StringDecoder" | null>;
 }
 
 /** Whether `t`, the record of a `Promise.withResolvers()`, holds a promise
@@ -918,6 +919,21 @@ interface TypeCarriers {
 /** The leaf a carrier set tracks: a dgram socket, a codec record. */
 type CarrierLeaf = (t: IrType, tables: TypeTables) => boolean;
 
+/** The work the carrier sets did since the last read: a type visited, a
+ * shape classified by reading its fields, a member taken off the worklist or
+ * a reverse edge walked. A scaling test reads this count for modules of
+ * different sizes instead of timing them: a chain of members must cost one
+ * visit per member, not one sweep per layer, and a shape met many times must
+ * be classified once. */
+let carrierProbeWork = 0;
+
+/** The work the carrier sets did since the last read. */
+export function takeCarrierProbeWork(): number {
+  const work = carrierProbeWork;
+  carrierProbeWork = 0;
+  return work;
+}
+
 /** Whether `t` carries a leaf, given the carrier sets so far: structural
  * through functions (parameters and result), promises and collections;
  * named records, unions and class instances by the sets. */
@@ -955,32 +971,101 @@ function carriesLeaf(
   }
 }
 
-/** The module's carriers of `leaf`: a fixpoint over its records, unions and
- * class fields. */
+/** A carrier set member's key: one record, one union, or the single class
+ * aggregate (a class instance carries when any class's fields do). A record
+ * and a union can share an id, so each key carries its own prefix. */
+const RECORD_CARRIER = "record\u0000";
+const UNION_CARRIER = "union\u0000";
+const CLASS_CARRIER = "class";
+const recordCarrier = (id: string): string => RECORD_CARRIER + id;
+const unionCarrier = (id: string): string => UNION_CARRIER + id;
+
+/** The module's carriers of `leaf`, propagated from the shapes that hold it
+ * directly to the shapes that hold them: each member and each dependency is
+ * visited once. A sweep over every shape until nothing changes would re-walk
+ * the module once per layer, so a chain of records and unions that ends in
+ * the leaf cost a sweep per member, quadratic in the module's types. */
 function leafCarriers(tables: TypeTables, leaf: CarrierLeaf): TypeCarriers {
   const carriers: TypeCarriers = { records: new Set(), unions: new Set(), anyClass: false };
-  const carries = (t: IrType): boolean => carriesLeaf(t, carriers, leaf, tables);
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const [id, shape] of tables.records)
-      if (
-        !carriers.records.has(id) &&
-        (leaf({ kind: "record", shapeId: id }, tables) || shape.fields.some((f) => carries(f.type)))
-      ) {
-        carriers.records.add(id);
-        changed = true;
-      }
-    for (const [id, def] of tables.unions)
-      if (!carriers.unions.has(id) && def.arms.some(carries)) {
-        carriers.unions.add(id);
-        changed = true;
-      }
-    if (
-      !carriers.anyClass &&
-      [...tables.classes.values()].some((c) => c.fields.some((f) => carries(f.type)))
-    ) {
+  /** The members that hold each member, so a member that carries reaches them. */
+  const dependents = new Map<string, Set<string>>();
+  const queue: string[] = [];
+  /** Records that `into` carries whenever `from` does. */
+  const link = (from: string, into: string): void => {
+    let at = dependents.get(from);
+    if (at === undefined) {
+      at = new Set();
+      dependents.set(from, at);
+    }
+    at.add(into);
+  };
+  /** Marks `key` as a carrier and queues it for its dependents, unless it was
+   * already marked. */
+  const mark = (key: string): void => {
+    if (key === CLASS_CARRIER) {
+      if (carriers.anyClass) return;
       carriers.anyClass = true;
-      changed = true;
+    } else if (key.startsWith(RECORD_CARRIER)) {
+      const id = key.slice(RECORD_CARRIER.length);
+      if (carriers.records.has(id)) return;
+      carriers.records.add(id);
+    } else {
+      const id = key.slice(UNION_CARRIER.length);
+      if (carriers.unions.has(id)) return;
+      carriers.unions.add(id);
+    }
+    queue.push(key);
+  };
+  /** Whether `t` holds the leaf, recording the member it holds it through as
+   * a dependency of `into`. Walks the structural types (functions, promises
+   * and collections) between the two; a named shape stops the walk. */
+  const holds = (t: IrType, into: string): boolean => {
+    carrierProbeWork++;
+    if (leaf(t, tables)) return true;
+    switch (t.kind) {
+      case "func":
+        return t.params.some((p) => holds(p, into)) || holds(t.ret, into);
+      case "promise":
+        return holds(t.inner, into);
+      case "array":
+      case "set":
+        return holds(t.elem, into);
+      case "map":
+        return holds(t.key, into) || holds(t.value, into);
+      case "record":
+        link(recordCarrier(t.shapeId), into);
+        return false;
+      case "union":
+        link(unionCarrier(t.unionId), into);
+        return false;
+      case "object":
+        link(CLASS_CARRIER, into);
+        return false;
+      default:
+        return false;
+    }
+  };
+  for (const [id, shape] of tables.records) {
+    const into = recordCarrier(id);
+    let carries = leaf({ kind: "record", shapeId: id }, tables);
+    for (const field of shape.fields) if (holds(field.type, into)) carries = true;
+    if (carries) mark(into);
+  }
+  for (const [id, def] of tables.unions) {
+    const into = unionCarrier(id);
+    let carries = false;
+    for (const arm of def.arms) if (holds(arm, into)) carries = true;
+    if (carries) mark(into);
+  }
+  let anyClass = false;
+  for (const def of tables.classes.values())
+    for (const field of def.fields) if (holds(field.type, CLASS_CARRIER)) anyClass = true;
+  if (anyClass) mark(CLASS_CARRIER);
+  for (let i = 0; i < queue.length; i++) {
+    carrierProbeWork++;
+    for (const dependent of dependents.get(queue[i]!) ?? []) {
+      carrierProbeWork++;
+      mark(dependent);
     }
   }
   return carriers;
@@ -1007,17 +1092,36 @@ function mentionsChild(t: IrType, tables: TypeTables): boolean {
   return carriesLeaf(t, tables.childCarriers, childLeaf, tables);
 }
 
-const textCodecLeaf: CarrierLeaf = (t, tables) => {
-  if (t.kind !== "record") return false;
-  const shape = tables.records.get(t.shapeId);
-  return shape !== undefined && recordHandleCodecClass(shape) !== null;
-};
+/** A record shape's codec class, classified once per shape: the check reads
+ * every field of the shape, and each member that holds the shape asks again,
+ * so a shape met from many members would pay that scan each time. A shape
+ * that is no codec is cached too. */
+function codecClass(
+  shapeId: string,
+  tables: TypeTables,
+): "TextEncoder" | "TextDecoder" | "StringDecoder" | null {
+  let classes = tables.codecClasses;
+  if (classes === undefined) {
+    classes = new Map();
+    tables.codecClasses = classes;
+  }
+  let found = classes.get(shapeId);
+  if (found === undefined) {
+    const shape = tables.records.get(shapeId);
+    // The classification reads the shape's fields, so it costs that many
+    // steps; a probe that reads them at every reference pays it again.
+    carrierProbeWork += (shape?.fields.length ?? 0) + 1;
+    found = shape === undefined ? null : recordHandleCodecClass(shape);
+    classes.set(shapeId, found);
+  }
+  return found;
+}
 
-const textDecoderLeaf: CarrierLeaf = (t, tables) => {
-  if (t.kind !== "record") return false;
-  const shape = tables.records.get(t.shapeId);
-  return shape !== undefined && recordTextCodecClass(shape) === "TextDecoder";
-};
+const textCodecLeaf: CarrierLeaf = (t, tables) =>
+  t.kind === "record" && codecClass(t.shapeId, tables) !== null;
+
+const textDecoderLeaf: CarrierLeaf = (t, tables) =>
+  t.kind === "record" && codecClass(t.shapeId, tables) === "TextDecoder";
 
 /** Whether converting a value of type `t` to or from dyn converts a
  * TextEncoder, TextDecoder or StringDecoder record, which boxes it as a handle of
@@ -1384,26 +1488,45 @@ function isWasmNamespace(expr: IrExpr, locals: ReadonlySet<string>): boolean {
   );
 }
 
+/** The literal membership tests the JSPI scan has run since the last read:
+ * one for each string literal a local is ever assigned, and none for a read
+ * of a local, whose answer is decided once as the module is walked. A
+ * regression test reads this count for programs of different sizes instead of
+ * timing them. */
+let wasmJspiScanChecks = 0;
+
+/** The JSPI scan's literal membership tests since the last read. */
+export function takeWasmJspiScanChecks(): number {
+  const count = wasmJspiScanChecks;
+  wasmJspiScanChecks = 0;
+  return count;
+}
+
 /** Collects every local initialized with a string literal or with the
  * WebAssembly namespace (including a dynamic member read of a cast global
  * object) using the typed IR statement traversal. A local records every
  * literal it is ever assigned: the scan is module-wide, so a later write of
- * another string must not take away a member read an earlier value made. */
+ * another string must not take away a member read an earlier value made. It
+ * also answers once per local whether any of those literals names a JSPI
+ * member, so a read of the local costs one lookup however many literals it
+ * held, and no literal is retained. */
 function collectWasmJspiLocals(mod: IrModule): {
-  literals: Map<string, Set<string>>;
+  literalLocals: Map<string, boolean>;
   namespaces: Set<string>;
   runtimeKeys: Set<string>;
 } {
-  const literals = new Map<string, Set<string>>();
+  /* Every local ever assigned a string literal, and whether one of those
+   * literals names a JSPI member. */
+  const literalLocals = new Map<string, boolean>();
   const namespaces = new Set<string>();
   /* Locals that are ever assigned something the scan cannot name (a call's
    * result, a parameter, a member read): a later read of one is a key
    * computed at run time, whatever literals the local also held. */
   const runtimeKeys = new Set<string>();
   const rememberLiteral = (localId: string, value: string): void => {
-    const values = literals.get(localId);
-    if (values === undefined) literals.set(localId, new Set([value]));
-    else values.add(value);
+    wasmJspiScanChecks++;
+    if (WASM_JSPI_MEMBER_NAMES.has(value)) literalLocals.set(localId, true);
+    else if (!literalLocals.has(localId)) literalLocals.set(localId, false);
   };
   const remember = (localId: string, value: IrExpr): void => {
     if (value.kind === "strLit") rememberLiteral(localId, value.value);
@@ -1419,22 +1542,23 @@ function collectWasmJspiLocals(mod: IrModule): {
     },
   };
   for (const fn of mod.functions) everyStmtList(fn.body, visitor);
-  return { literals, namespaces, runtimeKeys };
+  return { literalLocals, namespaces, runtimeKeys };
 }
 
 function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
-  const { literals, namespaces, runtimeKeys } = collectWasmJspiLocals(mod);
+  const { literalLocals, namespaces, runtimeKeys } = collectWasmJspiLocals(mod);
   let found = false;
   return {
     expr: (node) => {
       if (found || node.kind !== "dynKeyGet") return;
       const key = node.key;
       if (key.kind === "varRef") {
-        const values = literals.get(key.localId);
-        if (values !== undefined) {
-          for (const value of values) {
-            if (WASM_JSPI_MEMBER_NAMES.has(value)) found = true;
-          }
+        /* The local's literals were tested for member names once, as the
+         * module was walked, so this read costs one lookup however many
+         * literals the local ever held. */
+        const named = literalLocals.get(key.localId);
+        if (named !== undefined) {
+          if (named) found = true;
           /* A local that also takes a value the scan cannot name may hold a
            * member name at run time, so its reads are computed keys. */
           if (!runtimeKeys.has(key.localId)) return;
@@ -1822,9 +1946,13 @@ export function jsObjectModelFact(features: {
   mutableBuffers?: boolean;
   protoAccessor?: boolean;
   sparseArrays?: boolean;
+  /** Node-API addon programs: the property and array surface an addon
+   * drives (dense array writes, descriptors) needs the object model build. */
+  napi?: boolean;
 }): boolean {
   return (
     features.jsObjectModel === true ||
+    features.napi === true ||
     features.bigintBytes === true ||
     features.handleProps === true ||
     features.mutableBuffers === true ||
@@ -3424,6 +3552,17 @@ const RUNTIME_FEATURE_RULES = {
       "fsp.writeFileFlags",
     ],
   }),
+  inspPromise: rule({
+    fns: [
+      "insp.promiseIsPending",
+      "insp.promiseIsRejected",
+      "insp.promiseBlocks",
+      "insp.promiseBlocked",
+      "insp.promiseFulfilled",
+      "insp.promiseRejected",
+    ],
+  }),
+  inspectCustom: rule({ fns: ["insp.registerCustom"] }),
   /** existsSync over a path value that is not statically a string:
    * scr_fs_exists_dyn.c, which reports DEP0187 through the warning queue the
    * dynAsync rule brings in. */
@@ -3567,6 +3706,8 @@ function noRuntimeFeatures(): RuntimeFeatures {
     http: false,
     icu: false,
     inspect: false,
+    inspPromise: false,
+    inspectCustom: false,
     consoleOptions: false,
     jsObjectModel: false,
     mutableBuffers: false,

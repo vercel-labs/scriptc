@@ -57,8 +57,11 @@ function updateOperand(node: ts.Node): ts.Expression | null {
  * `typeof` type belongs to. Null for any receiver a class value does not
  * describe. */
 function classValueKey(checker: ts.TypeChecker, receiver: ts.Expression): number | null {
-  const symbol = checker.getSymbolAtLocation(receiver);
-  if (symbol === undefined || symbol === null) return null;
+  const deref = (symbol: ts.Symbol): ts.Symbol =>
+    (symbol.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(symbol) : symbol;
+  const found = checker.getSymbolAtLocation(receiver);
+  if (found === undefined || found === null) return null;
+  const symbol = deref(found);
   const isClass = (s: ts.Symbol): boolean =>
     s.declarations?.some((decl) => ts.isClassDeclaration(decl) || ts.isClassExpression(decl)) ===
     true;
@@ -73,7 +76,9 @@ function classValueKey(checker: ts.TypeChecker, receiver: ts.Expression): number
   const initializer = declaration.initializer;
   if (!ts.isIdentifier(initializer)) return null;
   const target = checker.getSymbolAtLocation(initializer);
-  return target !== undefined && target !== null && isClass(target) ? target.id : null;
+  if (target === undefined || target === null) return null;
+  const resolved = deref(target);
+  return isClass(resolved) ? resolved.id : null;
 }
 
 /** The class value key (classValueKey) of a program class, which is the

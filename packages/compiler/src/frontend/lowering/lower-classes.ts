@@ -17213,6 +17213,41 @@ export function reflectedClassTargets(lowerer: Lowerer): {
   const types = new Set<ts.Type>();
   const symbols = new Set<ts.Symbol>();
   let unjudged = false;
+  /** Every symbol a target's const-alias chain runs through, by the symbol the
+   * walk starts at. Two targets that share a chain tail, and a program whose
+   * blocks repeat one alias, asked the checker for the same links again: the
+   * census walks the whole program, so the chain is remembered per symbol. */
+  const aliasChains = new Map<ts.Symbol, readonly ts.Symbol[]>();
+  const aliasChainOf = (start: ts.Symbol): readonly ts.Symbol[] => {
+    const cached = aliasChains.get(start);
+    if (cached !== undefined) return cached;
+    const chain: ts.Symbol[] = [];
+    const seen = new Set<ts.Symbol>();
+    let sym: ts.Symbol | undefined = start;
+    while (sym !== undefined && !seen.has(sym)) {
+      seen.add(sym);
+      if ((sym.flags & ts.SymbolFlags.Alias) !== 0) sym = lowerer.checker.getAliasedSymbol(sym);
+      chain.push(sym);
+      const alias = sym.declarations?.find(
+        (d): d is ts.VariableDeclaration =>
+          ts.isVariableDeclaration(d) && d.initializer !== undefined,
+      );
+      if (alias === undefined || alias.initializer === undefined) break;
+      let init = alias.initializer;
+      while (
+        ts.isParenthesizedExpression(init) ||
+        ts.isAsExpression(init) ||
+        ts.isNonNullExpression(init) ||
+        ts.isSatisfiesExpression(init) ||
+        ts.isTypeAssertion(init)
+      )
+        init = init.expression;
+      if (!ts.isIdentifier(init)) break;
+      sym = lowerer.checker.getSymbolAtLocation(init);
+    }
+    aliasChains.set(start, chain);
+    return chain;
+  };
   const record = (target: ts.Expression | undefined): void => {
     if (target === undefined) return;
     let t = target;
@@ -17255,29 +17290,8 @@ export function reflectedClassTargets(lowerer: Lowerer): {
     )
       return;
     types.add(lowerer.checker.getTypeAtLocation(t));
-    let sym: ts.Symbol | undefined = lowerer.checker.getSymbolAtLocation(t);
-    const seen = new Set<ts.Symbol>();
-    while (sym !== undefined && !seen.has(sym)) {
-      seen.add(sym);
-      if ((sym.flags & ts.SymbolFlags.Alias) !== 0) sym = lowerer.checker.getAliasedSymbol(sym);
-      symbols.add(sym);
-      const alias = sym.declarations?.find(
-        (d): d is ts.VariableDeclaration =>
-          ts.isVariableDeclaration(d) && d.initializer !== undefined,
-      );
-      if (alias === undefined || alias.initializer === undefined) return;
-      let init = alias.initializer;
-      while (
-        ts.isParenthesizedExpression(init) ||
-        ts.isAsExpression(init) ||
-        ts.isNonNullExpression(init) ||
-        ts.isSatisfiesExpression(init) ||
-        ts.isTypeAssertion(init)
-      )
-        init = init.expression;
-      if (!ts.isIdentifier(init)) return;
-      sym = lowerer.checker.getSymbolAtLocation(init);
-    }
+    const sym = lowerer.checker.getSymbolAtLocation(t);
+    if (sym !== undefined) for (const resolved of aliasChainOf(sym)) symbols.add(resolved);
   };
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (

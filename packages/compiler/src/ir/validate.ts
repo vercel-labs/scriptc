@@ -1201,6 +1201,18 @@ function validateFunction(
     }
     return false;
   };
+  /** The top class of a class's hierarchy: two classes share a vtable when
+   * their roots agree. */
+  const hierarchyRoot = (name: string): string => {
+    const seen = new Set<string>();
+    let root = name;
+    for (let c = classes.get(name)?.base; c !== undefined; c = classes.get(c)?.base) {
+      if (seen.has(c)) break;
+      seen.add(c);
+      root = c;
+    }
+    return root;
+  };
   // Object casts may also recover an erased family. The module-level
   // prefix check validates the fields exposed by that view.
   const isStrictSubclass = (sub: string, sup: string): boolean => {
@@ -1251,6 +1263,18 @@ function validateFunction(
         hasOverride = true;
         implementation ??= functions.get(`%${c.name}.${method}`);
         if (implementation) break;
+      }
+      // A non-exact class (one whose constructor answers an object it did not
+      // allocate) holds any class in its hierarchy, so the implementation the
+      // call reaches may sit beside the static class instead of below it.
+      const hierarchy = classes.get(className)?.nonExact === true ? hierarchyRoot(className) : null;
+      if (!hasOverride && hierarchy !== null) {
+        for (const c of classValidation.implementations.get(method) ?? []) {
+          if (hierarchyRoot(c.name) !== hierarchy) continue;
+          hasOverride = true;
+          implementation ??= functions.get(`%${c.name}.${method}`);
+          if (implementation) break;
+        }
       }
     }
     const result = { declared, hasOverride, implementation };

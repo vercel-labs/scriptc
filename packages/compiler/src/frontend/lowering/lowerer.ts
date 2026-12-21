@@ -19519,6 +19519,26 @@ export class Lowerer {
       }
     };
     below(info);
+    // A non-exact class may hold any class of its hierarchy: an
+    // implementation beside the static class is reachable from this call too
+    // (overrideBelow, constructor-returns.ts).
+    if (info.def.nonExact === true) {
+      let root = info;
+      while (root.base !== null) root = root.base;
+      const ancestry = new Set<ClassInfo>();
+      for (let c: ClassInfo | null = info; c !== null; c = c.base) ancestry.add(c);
+      const beside = (c: ClassInfo): void => {
+        if (
+          !ancestry.has(c) &&
+          c.def.runtime !== true &&
+          this.classCanBeConstructed(c) &&
+          c.methods.has(method)
+        )
+          this.noteEdge(`%${c.def.name}.${method}`);
+        for (const s of c.subclasses) beside(s);
+      };
+      beside(root);
+    }
   }
 
   moduleArtifacts(functions: IrFunction[]): {

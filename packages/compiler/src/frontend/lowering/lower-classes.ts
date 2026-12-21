@@ -11100,6 +11100,26 @@ export function inHierarchy(lowerer: Lowerer, info: ClassInfo): boolean {
   return info.base !== null || info.subclasses.length > 0 || info.builtinEmitter === true;
 }
 
+/** True when a class outside `info`'s ancestry -- a sibling, or anything below
+ * one -- declares `name` with a body. A non-exact hierarchy can answer a
+ * value of `info`'s static type with such a class's instance, so the call
+ * reaches its implementation the way dynamic dispatch does. Classes the
+ * runtime provides keep their static selection: their implementations are
+ * fixed by the runtime pack, not by this program's constructors. */
+function hierarchyOverrideOutsideAncestry(info: ClassInfo, name: string): boolean {
+  let root = info;
+  while (root.base !== null) root = root.base;
+  const ancestry = new Set<string>();
+  for (let c: ClassInfo | null = info; c !== null; c = c.base) ancestry.add(c.def.name);
+  const visit = (c: ClassInfo): boolean => {
+    if (ancestry.has(c.def.name)) return c.subclasses.some(visit);
+    const m = c.methods.get(name);
+    if (m !== undefined && m.abstract !== true && c.def.runtime !== true) return true;
+    return c.subclasses.some(visit);
+  };
+  return root.subclasses.some(visit);
+}
+
 /** True when some STRICT descendant of `info` declares `name` with a BODY
  * — the whole-program devirtualization test: a call through this static
  * class can reach a distinct implementation, so it must dispatch
@@ -11107,10 +11127,16 @@ export function inHierarchy(lowerer: Lowerer, info: ClassInfo): boolean {
  * implementation; the concrete ones below them do, via the recursion). */
 export function overrideBelow(lowerer: Lowerer, info: ClassInfo, name: string): boolean {
   if (info.decl !== null && localOverrideBelow(lowerer, info.decl, name)) return true;
-  return info.subclasses.some((s) => {
+  const below = info.subclasses.some((s) => {
     const m = s.methods.get(name);
     return (m !== undefined && m.abstract !== true) || lowerer.overrideBelow(s, name);
   });
+  if (below) return true;
+  // A non-exact class holds any class in its hierarchy: a constructor there
+  // answers an object it did not allocate (constructor-returns.ts marks the
+  // hierarchy), so a call through this static class reaches an implementation
+  // beside it, not only one below it. A sibling's override must apply.
+  return info.def.nonExact === true && hierarchyOverrideOutsideAncestry(info, name);
 }
 
 /** The class node an `extends` clause names: a class declaration, or the

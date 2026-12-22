@@ -225,11 +225,15 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
     if (info.genericInstance !== undefined) continue;
     for (const identity of info.symbolFields.keys()) {
       // A subclass's map carries the base's entries: the base's declaration
-      // evaluated those keys, and its own scan already checked them here.
+      // evaluated those keys, and its own scan already checked them here. A
+      // class that REDECLARES the identity evaluates its own key, though: that
+      // key reads this class's binding, which can still be uninitialized in a
+      // cycle, so its check belongs to this statement.
       if (
         info.base !== null &&
         info.base.symbolFields !== undefined &&
-        info.base.symbolFields.has(identity)
+        info.base.symbolFields.has(identity) &&
+        info.ownSymbolFields?.has(identity) !== true
       )
         continue;
       // A registry identity is a string, but each field still READ the binding

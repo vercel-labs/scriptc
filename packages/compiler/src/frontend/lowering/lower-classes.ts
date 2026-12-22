@@ -1254,6 +1254,10 @@ export interface ClassInfo {
    * Symbol(limit) spelling. Inherited entries are seeded from the base.
    * Absent on builtin classes and classes with no symbol-keyed fields. */
   symbolFields?: Map<ClassSymbolIdentity, string>;
+  /** The symbol-keyed identities THIS class declares, as opposed to the ones
+   * its map carries from the base: a subclass that redeclares one reads its
+   * own key binding, so its check is not the base's. */
+  ownSymbolFields?: ReadonlySet<ClassSymbolIdentity>;
   /** The module bindings the symbol-keyed fields' keys were read from, by
    * identity: the class statement evaluates those bindings, so a cycle check
    * for each goes at the statement (markCycleEarlyBindings). Two fields can
@@ -3524,6 +3528,7 @@ export function collectClassShapeInner(
       return false;
     })();
     const symbolFields = new Map<ClassSymbolIdentity, string>();
+    const ownSymbolFields = new Set<ClassSymbolIdentity>();
     if (base?.symbolFields)
       for (const [symbol, name] of base.symbolFields) symbolFields.set(symbol, name);
     const symbolFieldBindings = new Map<ClassSymbolIdentity, ts.Symbol[]>();
@@ -4408,6 +4413,7 @@ export function collectClassShapeInner(
           if (symbolKey) {
             noteSymbolFieldBinding(symbolKey.identity, symbolKey.sym);
             symbolFields.set(symbolKey.identity, fieldName);
+            ownSymbolFields.add(symbolKey.identity);
           }
           continue;
         }
@@ -6179,6 +6185,7 @@ export function collectClassShapeInner(
             if (key) {
               noteSymbolFieldBinding(key.identity, key.sym);
               symbolFields.set(key.identity, fieldName);
+              ownSymbolFields.add(key.identity);
             }
             fieldOrder.push({ name: fieldName, type, initializer: undefined });
           }
@@ -6462,6 +6469,7 @@ export function collectClassShapeInner(
       ...(declaredStatics.size > 0 ? { declaredStatics } : {}),
       ...(staticBlocks.length > 0 ? { staticBlocks } : {}),
       ...(symbolFields.size > 0 ? { symbolFields } : {}),
+      ...(ownSymbolFields.size > 0 ? { ownSymbolFields } : {}),
       ...(symbolFieldBindings.size > 0 ? { symbolFieldBindings } : {}),
       ...(symbolMethods.size > 0 ? { symbolMethods } : {}),
       ...(classDecoratorNodes.length > 0

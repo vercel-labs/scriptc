@@ -136,3 +136,39 @@ export function start(): string {
   });
   expect(names).toContain("KEY");
 });
+
+test("a subclass that redeclares a registered-symbol field checks its own key", async () => {
+  // The base and the subclass name one registry entry, but the subclass's
+  // field reads a different binding: `KEY` is still in b's temporal dead zone
+  // when a runs, so the subclass's class statement has to check it. Skipping
+  // every identity the base already folded let the statement evaluate past the
+  // uninitialized binding, where Node throws.
+  const names = await lowered({
+    "main.ts": MAIN,
+    "a.ts": `import { KEY } from "./b.ts";
+
+const BASE = Symbol.for("dup.sub");
+
+class Base {
+  [BASE] = "base";
+}
+
+class Sub extends Base {
+  [KEY] = "sub";
+}
+
+export function build(): string {
+  return new Sub()[KEY] as string;
+}
+`,
+    "b.ts": `import { build } from "./a.ts";
+
+export const KEY = Symbol.for("dup.sub");
+
+export function start(): string {
+  return build();
+}
+`,
+  });
+  expect(names).toContain("KEY");
+});

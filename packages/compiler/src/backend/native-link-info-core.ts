@@ -590,6 +590,19 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // scr_perf.c resolves performance.measure's Node timing milestone names
   // ("loopStart", "loopExit") through scr_perf_loop.c's getters.
   { feature: "dynAsync", requires: ["perfLoop"] },
+  // scr_async_dyn.c's assert.rejects judge calls scr_assert.c's expectsError
+  // and message-clear helpers, so every feature that links the
+  // checked-dynamic promise unit brings the assert unit with it. The workers
+  // unit already links assert for its symbol reasons (the scr_assert.c gate
+  // and the pack matrix both name it), so it needs no line here.
+  { feature: "dynAsync", requires: ["assert"] },
+  { feature: "dynInvoke", requires: ["assert"] },
+  { feature: "dc", requires: ["assert"] },
+  { feature: "fileHandle", requires: ["assert"] },
+  { feature: "fetch", requires: ["assert"] },
+  { feature: "dnsResolve", requires: ["assert"] },
+  { feature: "nodeIsland", requires: ["assert"] },
+  { feature: "nodeTest", requires: ["assert"] },
   // scr_watch_async.c reports its bounded queue's dropped events through
   // scr_emit_warning (scr_async_dyn.c, Node's process warning report and
   // listeners), so the iterator unit brings the checked-dynamic async unit

@@ -54,9 +54,11 @@ describe("the link features of a program", () => {
       // for it. The http unit is linked because scr_http2.c calls into it;
       // #4343 routes its TLS connect options through the connection, which
       // also links the HTTP body async-iterator bridge (dynAsync) and the
-      // event-loop timing source (perfLoop).
+      // event-loop timing source (perfLoop). The checked-dynamic async unit
+      // itself calls scr_assert.c's assert.rejects helpers, so the assert
+      // unit comes with it.
       expect(moduleRuntimeFeatures(mod).http).toBe(false);
-      expect(on(mod)).toEqual(["dynAsync", "net", "http", "http2", "perfLoop"]);
+      expect(on(mod)).toEqual(["assert", "dynAsync", "net", "http", "http2", "perfLoop"]);
     },
   );
 
@@ -65,7 +67,7 @@ describe("the link features of a program", () => {
     expect(on(holding({ kind: "httpReq" }))).toEqual(["net", "http"]);
     // #4343 passes TLS connect options through the connection, which reads
     // X509Certificate's members: the tls unit now links the x509 unit.
-    expect(on(holding({ kind: "secureCtx" }))).toEqual(["net", "http", "tls", "x509"]);
+    expect(on(holding({ kind: "secureCtx" }))).toEqual(["regex", "net", "http", "tls", "x509"]);
   });
 
   test("an object model program links the dyn-invoke unit its json build calls", () => {

@@ -75,14 +75,14 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           fi
       - if: steps.trigger.outputs.applicable == 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_branch }}
           fetch-depth: 0
       # The failed run uploads one report per test job, from scripts/ci-failure-reporter.mjs. A run that failed
       # before any test job, or only in a build or bootstrap job, has none.
       - if: steps.trigger.outputs.applicable == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           pattern: failure-report-*
@@ -201,7 +201,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # The reporter is copied out before any step can move the working tree: the run it reports can predate it.
@@ -236,7 +236,7 @@ jobs:
       outcome: ${{ steps.screen.outputs.outcome }}
     steps:
       # The local action is read from the repository, so check it out before using it.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/bisect-probe
@@ -272,7 +272,7 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.probe_slots) }}
     steps:
       # The local action is read from the repository, so check it out before using it.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - if: matrix.sha != ''
@@ -304,8 +304,8 @@ jobs:
       culprit_sha: ${{ steps.narrow.outputs.culprit_sha }}
       predecessor_sha: ${{ steps.narrow.outputs.predecessor_sha }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           pattern: probe1-*
@@ -390,7 +390,7 @@ jobs:
         include: ${{ fromJSON(needs.narrow_1.outputs.probe_slots || needs.plan.outputs.probe_slots) }}
     steps:
       # The local action is read from the repository, so check it out before using it.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - if: matrix.sha != ''
@@ -417,8 +417,8 @@ jobs:
       culprit_sha: ${{ steps.narrow.outputs.culprit_sha }}
       predecessor_sha: ${{ steps.narrow.outputs.predecessor_sha }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           pattern: probe2-*
@@ -518,7 +518,7 @@ jobs:
             expect: pass
     steps:
       # The local action is read from the repository, so check it out before using it.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/bisect-probe
@@ -545,7 +545,7 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       # The revert checks the culprit's commit out, and that commit can predate this reporter; a copy in

@@ -486,9 +486,13 @@ test.for([
   ["const value = alias; export function read() { return value; }", null],
   ["class Box { static value = first; } export function read() { return 1; }", null],
   ["class Box { [alias] = 1; } export function read() { return 1; }", null],
+  // A namespace import in a cycle is admitted where its uses are bare
+  // statements or member reads: the member read is a top-level read of the
+  // exporting module's binding, which the exact initialization rule checks
+  // (`module.tdzCheck` in the IR), exactly like `const value = alias` above.
   [
     'import * as whole from "./main.ts"; const value = whole.first; export function read() { return value; }',
-    "the namespace import 'whole'",
+    null,
   ],
   ["export default first + 1; export function read() { return 1; }", "default export expression"],
 ])("cycle binding indexes preserve initialization safety: %s", ([body, refused]) => {

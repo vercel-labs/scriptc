@@ -282,3 +282,159 @@ test("a write nested in a branch rejects the local it writes", () => {
   expect(found.locals.has("q")).toBe(true);
   expect([...found.values].some((value) => value === unknown)).toBe(false);
 });
+
+/** Ways the rest of the function reaches a binding a loop body declares, each
+ * an expression outside the loop: the fast copy keeps the value in an i32 slot
+ * of its own, so the double the rest of the function reads would never be
+ * written. `outside` scans the whole function for exactly these reads. */
+function outsideReads(): { name: string; statement: IrStmt; extraLocals: IrLocal[] }[] {
+  const cond: IrExpr = { kind: "boolLit", value: true, type: BOOL, loc };
+  return [
+    {
+      name: "ternary",
+      extraLocals: [],
+      statement: {
+        kind: "exprStmt",
+        expr: { kind: "ternary", cond, then: ref("v"), else_: num(0), type: F64, loc } as IrExpr,
+        loc,
+      },
+    },
+    {
+      name: "comma expression",
+      extraLocals: [],
+      statement: {
+        kind: "exprStmt",
+        expr: { kind: "seqExpr", stmts: [], result: ref("v"), type: F64, loc } as IrExpr,
+        loc,
+      },
+    },
+    {
+      name: "logical operand",
+      extraLocals: [],
+      statement: {
+        kind: "exprStmt",
+        expr: { kind: "logical", op: "||", left: ref("v"), right: num(0), type: F64, loc },
+        loc,
+      },
+    },
+    {
+      name: "switch case",
+      extraLocals: [],
+      statement: {
+        kind: "switch",
+        disc: num(0),
+        cases: [{ test: null, body: [{ kind: "exprStmt", expr: ref("v"), loc }] }],
+        loc,
+      } as IrStmt,
+    },
+    {
+      name: "catch body",
+      extraLocals: [local("caughtValue", F64)],
+      statement: {
+        kind: "tryCatch",
+        tryBody: [],
+        catchLocalId: "caughtValue",
+        catchBody: [{ kind: "exprStmt", expr: ref("v"), loc }],
+        finallyBody: null,
+        loc,
+      } as IrStmt,
+    },
+    {
+      name: "default parameter",
+      extraLocals: [local("param", F64, true)],
+      statement: {
+        kind: "if",
+        cond: { kind: "bin", op: "===", left: ref("param"), right: num(0), type: BOOL, loc },
+        then: [{ kind: "assign", localId: "param", value: ref("v"), loc }],
+        else_: null,
+        loc,
+      },
+    },
+    {
+      name: "do-while condition",
+      extraLocals: [],
+      statement: { kind: "doWhile", body: [], cond: ref("v"), loc },
+    },
+  ];
+}
+
+for (const { name, statement, extraLocals } of outsideReads())
+  test(`a loop binding read in an outside ${name} keeps its double`, () => {
+    const { fn, loop } = kernel();
+    fn.body.push(statement);
+    for (const extra of extraLocals) fn.locals.push(extra);
+    const read = (loop.body[0] as IrStmt & { kind: "varDecl" }).init!;
+    const ranges = analyzeIntegerRangeFacts(fn, {}, undefined, new Set([read])).ranges;
+    const found = findLoopInt32Locals(
+      loop,
+      fn.body,
+      new Map(fn.locals.map((l) => [l.id, l])),
+      ranges,
+      new Set(),
+    );
+    expect(found.locals.has("v")).toBe(false);
+  });
+
+test("a read before the loop, on a path that skips the body, keeps the double", () => {
+  // `let d; if (flag) d = 1; for (…) { d = … }` shape: the statement above the
+  // loop reads the binding, so the fast copy's slot would leave that read
+  // with a double nothing wrote.
+  const { fn, loop } = kernel();
+  const before: IrStmt = {
+    kind: "if",
+    cond: { kind: "boolLit", value: true, type: BOOL, loc },
+    then: [{ kind: "exprStmt", expr: ref("v"), loc }],
+    else_: null,
+    loc,
+  };
+  fn.body.unshift(before);
+  const read = (loop.body[0] as IrStmt & { kind: "varDecl" }).init!;
+  const ranges = analyzeIntegerRangeFacts(fn, {}, undefined, new Set([read])).ranges;
+  const found = findLoopInt32Locals(
+    loop,
+    fn.body,
+    new Map(fn.locals.map((l) => [l.id, l])),
+    ranges,
+    new Set(),
+  );
+  expect(found.locals.has("v")).toBe(false);
+});
+
+test("a closure capture keeps the binding's double", () => {
+  // A capture is boxed, which the promotion already rejects: the box holds the
+  // value the rest of the function reads, not the fast copy's slot.
+  const { fn, loop } = kernel();
+  const v = fn.locals.find((l) => l.id === "v")!;
+  fn.locals[fn.locals.indexOf(v)] = { ...v, boxed: true };
+  const read = (loop.body[0] as IrStmt & { kind: "varDecl" }).init!;
+  const ranges = analyzeIntegerRangeFacts(fn, {}, undefined, new Set([read])).ranges;
+  const found = findLoopInt32Locals(
+    loop,
+    fn.body,
+    new Map(fn.locals.map((l) => [l.id, l])),
+    ranges,
+    new Set(),
+  );
+  expect(found.locals.has("v")).toBe(false);
+});
+
+test("a later loop reusing the name does not touch the first loop's binding", () => {
+  const { fn, loop } = kernel();
+  const later: IrStmt & { kind: "for" } = {
+    kind: "for",
+    init: { kind: "varDecl", localId: "j", init: num(0), loc },
+    cond: { kind: "bin", op: "<", left: ref("j"), right: num(8), type: BOOL, loc },
+    update: { kind: "assign", localId: "j", value: bin("+", ref("j"), num(1)), loc },
+    body: [{ kind: "varDecl", localId: "v2", init: num(3), loc }],
+    loc,
+  };
+  fn.body.push(later);
+  fn.locals.push(local("j", F64, true), { ...local("v2", F64), name: "v" });
+  const read = (loop.body[0] as IrStmt & { kind: "varDecl" }).init!;
+  const ranges = analyzeIntegerRangeFacts(fn, {}, undefined, new Set([read])).ranges;
+  const locals = new Map(fn.locals.map((l) => [l.id, l]));
+  const found = findLoopInt32Locals(loop, fn.body, locals, ranges, new Set());
+  expect(found.locals.has("v")).toBe(true);
+  const second = findLoopInt32Locals(later, fn.body, locals, ranges, new Set());
+  expect(second.locals.has("v2")).toBe(true);
+});

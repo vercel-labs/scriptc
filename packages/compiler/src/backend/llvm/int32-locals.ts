@@ -191,16 +191,21 @@ export function findLoopInt32Locals(
   // A binding the function reaches outside this loop (its value is read or
   // written elsewhere) still needs the double the rest of the function uses.
   const outside = new Set<string>();
+  // The scan recurses: a read sits inside an expression of its own (a ternary,
+  // a call's argument, a comma's result) and a statement can hold another
+  // statement (a block, a branch, a case). Reading only the statements'
+  // outermost expressions would miss the read and keep the value in an i32
+  // slot the rest of the function never fills.
   const outsideExpr = (e: IrExpr): boolean => {
     if (e.kind === "varRef" || e.kind === "assignExpr" || e.kind === "incDec")
       outside.add(e.localId);
-    return true;
+    return everyExprChild(e, outsideExpr, outsideStmt);
   };
   const outsideStmt = (s: IrStmt): boolean => {
     if (s === loop) return false;
     if (s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") outside.add(s.localId);
     if (s.kind === "tryCatch" && s.catchLocalId) outside.add(s.catchLocalId);
-    return true;
+    return everyStmtChild(s, outsideExpr, outsideStmt);
   };
   for (const statement of body)
     if (statement !== loop) everyStmtChild(statement, outsideExpr, outsideStmt);

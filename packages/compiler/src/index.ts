@@ -168,6 +168,7 @@ import {
   platformLinkerSupportsPersistentCache,
   resolvePlatformLinker,
 } from "./backend/linker.js";
+import { wrapWasiComponent } from "./backend/wasi-component.js";
 import {
   splitLlvmLibraryProgram,
   splitLlvmProgram,
@@ -920,6 +921,7 @@ async function compileExecutableNative(
       // cannot name leaves the proof null, and the build publishes nothing.
       ...(cacheableLinker ? { onArtifactReady } : {}),
     });
+    if (plan.target.name === "wasm32-wasip2") await wrapWasiComponent(plan.outputPath, "command");
     return;
   }
   let partitionDirectory: string | null = null;

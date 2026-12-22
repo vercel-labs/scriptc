@@ -119,6 +119,7 @@ import {
   noteBuiltinMemberWrite,
 } from "./builtin-member-writes.js";
 import { lowerCollectionSpread } from "./containers/collection-methods.js";
+import { nonThenable } from "./containers/array-from-async.js";
 import { lowerEventObjectPropertyWrite } from "./lower-event-target.js";
 import { lowerAbortHandlePropertyWrite } from "./builtins/abort-signal.js";
 import {
@@ -503,10 +504,26 @@ interface UsingRegistration {
   loc: SrcLoc;
 }
 
-interface UsingMarker {
+export interface UsingMarker {
   start: number;
   cleanup: IrStmt[];
   loc: SrcLoc;
+}
+
+export function foldUsingMarkers(out: IrStmt[], usingMarkers: UsingMarker[]): void {
+  for (let i = usingMarkers.length - 1; i >= 0; i--) {
+    const marker = usingMarkers[i]!;
+    const body = out.splice(marker.start);
+    out.push({
+      kind: "tryCatch",
+      tryBody: body,
+      catchBody: null,
+      catchLocalId: null,
+      finallyBody: marker.cleanup,
+      suppressFinallyErrors: true,
+      loc: marker.loc,
+    });
+  }
 }
 
 /** An opted package's directly-returned empty array may take the function's
@@ -891,14 +908,53 @@ function cleanupForValue(
   return out;
 }
 
-function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): UsingRegistration[] {
-  if (ts.isSourceFile(stmt.parent)) {
-    lowerer.unsupported(
-      "SC1090",
-      stmt,
-      "top-level 'using' declarations (wrap the resource lifetime in a block or function)",
-    );
+const valueExportBindingsByFile = new WeakMap<
+  ts.SourceFile,
+  { readonly checker: ts.TypeChecker; readonly symbols: ReadonlySet<ts.Symbol> }
+>();
+
+let valueExportSpecifierReads = 0;
+
+export function takeValueExportSpecifierReads(): number {
+  const reads = valueExportSpecifierReads;
+  valueExportSpecifierReads = 0;
+  return reads;
+}
+
+function valueExportBindings(sf: ts.SourceFile, checker: ts.TypeChecker): ReadonlySet<ts.Symbol> {
+  const cached = valueExportBindingsByFile.get(sf);
+  if (cached !== undefined && cached.checker === checker) return cached.symbols;
+  const symbols = new Set<ts.Symbol>();
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly || stmt.moduleSpecifier !== undefined)
+      continue;
+    const clause = stmt.exportClause;
+    if (clause === undefined || !ts.isNamedExports(clause)) continue;
+    for (const element of clause.elements.nodes) {
+      if (element.isTypeOnly) continue;
+      valueExportSpecifierReads++;
+      const exported = checker.getSymbolAtLocation(element.propertyName ?? element.name);
+      if (exported === undefined) continue;
+      const target =
+        (exported.flags & ts.SymbolFlags.Alias) !== 0
+          ? checker.getAliasedSymbol(exported)
+          : exported;
+      symbols.add(target);
+    }
   }
+  valueExportBindingsByFile.set(sf, { checker, symbols });
+  return symbols;
+}
+
+function namedExportsBinding(
+  sf: ts.SourceFile,
+  checker: ts.TypeChecker,
+  symbol: ts.Symbol,
+): boolean {
+  return valueExportBindings(sf, checker).has(symbol);
+}
+
+function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): UsingRegistration[] {
   if (ts.isCaseClause(stmt.parent) || ts.isDefaultClause(stmt.parent)) {
     lowerer.unsupported(
       "SC1090",
@@ -924,6 +980,10 @@ function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): Usin
       throw new InternalCompilerError("lowerer bug: using declaration emitted no acquisition");
     const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
     if (!symbol) throw new InternalCompilerError("lowerer bug: using declaration has no symbol");
+    if (ts.isSourceFile(stmt.parent) && namedExportsBinding(stmt.parent, lowerer.checker, symbol)) {
+      registrations.push({ acquire: [acquire], cleanup: [], loc: locOf(decl) });
+      continue;
+    }
     const binding =
       lowerer.bindingIn(lowerer.ctx, symbol) ?? lowerer.globalsBySymbol.get(symbol) ?? null;
     if (!binding)
@@ -942,7 +1002,8 @@ function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): Usin
  * elide when the whole statement fences (see the catch path below). */
 function pureAnnotatedDeadConst(stmt: ts.Statement, sf: ts.SourceFile): boolean {
   if (!ts.isVariableStatement(stmt) || !ts.isSourceFile(stmt.parent)) return false;
-  if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) return false;
+  const flags = stmt.declarationList.flags;
+  if ((flags & ts.NodeFlags.Const) === 0 || (flags & ts.NodeFlags.Using) !== 0) return false;
   const decls = stmt.declarationList.declarations.nodes;
   if (decls.length === 0) return false;
   return decls.every((d) => {
@@ -1009,7 +1070,11 @@ export function provenanceElidedConstDecl(lowerer: Lowerer, decl: ts.VariableDec
  * construct doesn't hide the rest of the file's diagnostics. A single
  * source statement may expand to several IR statements (multi-declaration
  * `let a = 1, b = a + 1;`) but is counted once. */
-export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): IrStmt[] {
+export function lowerStmts(
+  lowerer: Lowerer,
+  stmts: readonly ts.Statement[],
+  usingMarkersOut?: UsingMarker[],
+): IrStmt[] {
   const out: IrStmt[] = [];
   const usingMarkers: UsingMarker[] = [];
   // JAVASCRIPT sources defer their compile fences to runtime (the
@@ -1246,19 +1311,8 @@ export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): Ir
     // list. Folding from the last registration outward produces the
     // spec's LIFO nesting and ensures a later initializer failure only
     // disposes resources acquired before it.
-    for (let i = usingMarkers.length - 1; i >= 0; i--) {
-      const marker = usingMarkers[i]!;
-      const body = out.splice(marker.start);
-      out.push({
-        kind: "tryCatch",
-        tryBody: body,
-        catchBody: null,
-        catchLocalId: null,
-        finallyBody: marker.cleanup,
-        suppressFinallyErrors: true,
-        loc: marker.loc,
-      });
-    }
+    if (usingMarkersOut === undefined) foldUsingMarkers(out, usingMarkers);
+    else usingMarkersOut.push(...usingMarkers);
   } finally {
     lowerer.activeStmtLists.pop();
   }
@@ -16630,6 +16684,70 @@ function isUntypedIterable(lowerer: Lowerer, node: ts.Expression): boolean {
   return lowerer.mapTypeOf(type)?.kind === "dyn";
 }
 
+function collectionIteratorCall(
+  lowerer: Lowerer,
+  head: ts.Expression,
+): { proj: ForOfIterProjection; receiver: ts.Expression } | null {
+  if (
+    !ts.isCallExpression(head) ||
+    head.arguments.nodes.length !== 0 ||
+    head.questionDotToken ||
+    !ts.isPropertyAccessExpression(head.expression) ||
+    head.expression.questionDotToken
+  )
+    return null;
+  const name = head.expression.name.text;
+  if (name !== "keys" && name !== "values" && name !== "entries") return null;
+  if (
+    !lowerer.isStdlibMember(head.expression) ||
+    shadowedCollectionMember(lowerer, head.expression)
+  )
+    return null;
+  return { proj: name, receiver: head.expression.expression };
+}
+
+function lowerForAwaitCollection(
+  lowerer: Lowerer,
+  stmt: ts.ForOfStatement,
+  labels?: string[],
+): IrStmt | null {
+  if (!lowerer.ctx.isAsync || isJsSourceFile(stmt.getSourceFile())) return null;
+  let head: ts.Expression = stmt.expression;
+  while (ts.isParenthesizedExpression(head)) head = head.expression;
+  const view = collectionIteratorCall(lowerer, head);
+  const source = view === null ? head : view.receiver;
+  const sourceT = lowerer.mapTypeOf(lowerer.typeOf(source));
+  if (sourceT === null) return null;
+  if (sourceT.kind === "string") {
+    if (view !== null) return null;
+    return lowerForOfString(lowerer, stmt, lowerer.lowerExpr(source), labels, true);
+  }
+  if (sourceT.kind !== "set" && sourceT.kind !== "map") return null;
+  const proj = view === null ? undefined : view.proj;
+  const yieldsPair =
+    sourceT.kind === "map" ? proj === undefined || proj === "entries" : proj === "entries";
+  const yielded = yieldsPair
+    ? null
+    : sourceT.kind === "map"
+      ? proj === "keys"
+        ? sourceT.key
+        : sourceT.value
+      : sourceT.elem;
+  if (yielded !== null && !nonThenable(lowerer, yielded)) {
+    lowerer.unsupported(
+      "SC1070",
+      stmt.expression,
+      `for-await over ${sourceT.kind === "map" ? "Map" : "Set"} values that may be promises or thenables`,
+    );
+  }
+  const container = lowerer.lowerExpr(source);
+  if (container.type.kind === "map")
+    return lowerForOfMap(lowerer, stmt, container, container.type, proj, true, labels);
+  if (container.type.kind === "set")
+    return lowerForOfSet(lowerer, stmt, container, container.type, proj, true, labels);
+  return null;
+}
+
 /** `for (const x of map.get(k) ?? [])`: the receiver's checker type is one
  * non-array iterable beside `never[]` — the array literal's type, whose only
  * value is the empty array (`never` is uninhabited), so that arm yields
@@ -16791,6 +16909,8 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
     if (dynStream) return dynStream;
     const builtin = lowerForAwaitBuiltin(lowerer, stmt);
     if (builtin) return builtin;
+    const collection = lowerForAwaitCollection(lowerer, stmt, labels);
+    if (collection) return collection;
     // An untyped value (a JavaScript async generator whose recursive
     // return the checker types `any`): a compiled async generator steps
     // natively; any other value takes the checked-dynamic async protocol.
@@ -16893,22 +17013,12 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
   {
     let src: ts.Expression = stmt.expression;
     while (ts.isParenthesizedExpression(src)) src = src.expression;
-    if (
-      ts.isCallExpression(src) &&
-      src.arguments.nodes.length === 0 &&
-      !src.questionDotToken &&
-      ts.isPropertyAccessExpression(src.expression) &&
-      !src.expression.questionDotToken &&
-      (src.expression.name.text === "keys" ||
-        src.expression.name.text === "values" ||
-        src.expression.name.text === "entries") &&
-      lowerer.isStdlibMember(src.expression) &&
-      !shadowedCollectionMember(lowerer, src.expression)
-    ) {
-      const proj = src.expression.name.text as ForOfIterProjection;
-      const recv = lowerer.mapTypeOf(lowerer.typeOf(src.expression.expression));
+    const view = collectionIteratorCall(lowerer, src);
+    if (view) {
+      const { proj, receiver } = view;
+      const recv = lowerer.mapTypeOf(lowerer.typeOf(receiver));
       if (recv?.kind === "map" || recv?.kind === "set") {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "map") {
           return lowerForOfMap(lowerer, stmt, container, container.type, proj);
         }
@@ -16919,18 +17029,13 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
       // URLSearchParams projections ride the same head-consumed rule:
       // the live index walk with the projection applied.
       if (recv?.kind === "searchParams") {
-        return lowerForOfSearchParams(
-          lowerer,
-          stmt,
-          lowerer.lowerExpr(src.expression.expression),
-          proj,
-        );
+        return lowerForOfSearchParams(lowerer, stmt, lowerer.lowerExpr(receiver), proj);
       }
       // ARRAY keys()/entries() projections: the live index walk yielding
       // the index or the [index, element] pair.
       // `values` falls through to the receiver unwrap below.
       if (recv?.kind === "array" && (proj === "keys" || proj === "entries")) {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "array") {
           return lowerForOfArrayIter(lowerer, stmt, container, proj);
         }
@@ -16943,7 +17048,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
         lowerer.shapes.get(recv.shapeId)?.tuple &&
         (proj === "keys" || proj === "entries")
       ) {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "record" && lowerer.shapes.get(container.type.shapeId)?.tuple) {
           return lowerForOfArrayIter(lowerer, stmt, container, proj);
         }
@@ -16952,7 +17057,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
       // Their fixed length makes the walk simpler, but the yielded keys
       // and [key, numeric value] pairs are identical to Array's.
       if (recv?.kind === "bytes" && (proj === "keys" || proj === "entries")) {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "bytes") {
           return lowerForOfArrayIter(lowerer, stmt, container, proj);
         }
@@ -17301,30 +17406,6 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
         if (arm?.kind === "promise") promiseElem = arm;
       }
     }
-    const nonThenable = (type: IrType): boolean => {
-      if (type.kind === "union") {
-        const arms = lowerer.unions.get(type.unionId)?.arms;
-        return arms !== undefined && arms.every(nonThenable);
-      }
-      if (type.kind === "record") {
-        const shape = lowerer.shapes.get(type.shapeId);
-        return (
-          shape !== undefined &&
-          !shape.indexValue &&
-          !shape.fields.some((field) => field.name === "then")
-        );
-      }
-      return (
-        type.kind === "f64" ||
-        type.kind === "bigint" ||
-        type.kind === "string" ||
-        type.kind === "bool" ||
-        type.kind === "symbol" ||
-        type.kind === "array" ||
-        type.kind === "undefinedT" ||
-        type.kind === "nullT"
-      );
-    };
     if (
       promiseElem &&
       yieldedT.kind === "union" &&
@@ -17332,7 +17413,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
     ) {
       awaitPromiseTag = lowerer.armTag(yieldedT.unionId, promiseElem);
       elemValueT = lowerer.withUndefinedArm(promiseElem.inner);
-    } else if (!nonThenable(elementType)) {
+    } else if (!nonThenable(lowerer, elementType)) {
       lowerer.unsupported(
         "SC1070",
         stmt.expression,
@@ -18870,6 +18951,7 @@ function lowerForOfString(
   stmt: ts.ForOfStatement,
   iterable: IrExpr,
   labels?: string[],
+  awaitsResults = false,
 ): IrStmt {
   let exprWrites: ((value: IrExpr) => IrStmt[]) | null = null;
   let exprTargetNode: ts.Identifier | null = null;
@@ -18916,7 +18998,7 @@ function lowerForOfString(
         : null;
     const varTarget = decl && !declPattern ? forOfVarTarget(lowerer, decl) : null;
     const ch =
-      varTarget || declPattern || exprWrites
+      varTarget || declPattern || exprWrites || awaitsResults
         ? lowerer.declareHiddenLocal("%vof", STRING)
         : lowerer.declareLocal(
             decl!.name as ts.Identifier,
@@ -18925,86 +19007,161 @@ function lowerForOfString(
             isLet,
           );
     const chRef: IrExpr = { kind: "varRef", localId: ch.id, type: STRING, loc };
-    const head: IrStmt[] = [
-      {
-        kind: "varDecl",
-        localId: ch.id,
-        init: {
+    const advance: IrStmt = {
+      kind: "assign",
+      localId: i.id,
+      value: {
+        kind: "bin",
+        op: "+",
+        left: iRef(),
+        right: {
           kind: "strIntrinsic",
-          method: "cpAtByte",
-          receiver: sRef(),
-          args: [iRef()],
-          type: STRING,
-          loc,
-        },
-        loc,
-      },
-      ...(varTarget
-        ? [
-            {
-              kind: "assign",
-              localId: varTarget.id,
-              value: lowerer.coerceInto(decl?.name ?? exprTargetNode!, chRef, varTarget.type),
-              loc,
-            } satisfies IrStmt,
-          ]
-        : exprWrites
-          ? exprWrites(chRef)
-          : []),
-      {
-        kind: "assign",
-        localId: i.id,
-        value: {
-          kind: "bin",
-          op: "+",
-          left: iRef(),
-          right: {
-            kind: "strIntrinsic",
-            method: "byteLength",
-            receiver: chRef,
-            args: [],
-            type: F64,
-            loc,
-          },
+          method: "byteLength",
+          receiver: chRef,
+          args: [],
           type: F64,
           loc,
         },
+        type: F64,
         loc,
       },
-    ];
+      loc,
+    };
+    const writeTarget = (): IrStmt[] => {
+      if (varTarget)
+        return [
+          {
+            kind: "assign",
+            localId: varTarget.id,
+            value: lowerer.coerceInto(decl?.name ?? exprTargetNode!, chRef, varTarget.type),
+            loc,
+          },
+        ];
+      if (exprWrites) return exprWrites(chRef);
+      if (awaitsResults && !declPattern) {
+        const local = lowerer.declareLocal(
+          decl!.name as ts.Identifier,
+          (decl!.name as ts.Identifier).text,
+          STRING,
+          isLet,
+        );
+        return [{ kind: "varDecl", localId: local.id, init: chRef, loc }];
+      }
+      return [];
+    };
+    const readCh: IrStmt = {
+      kind: "varDecl",
+      localId: ch.id,
+      init: {
+        kind: "strIntrinsic",
+        method: "cpAtByte",
+        receiver: sRef(),
+        args: [iRef()],
+        type: STRING,
+        loc,
+      },
+      loc,
+    };
+    const hop = (): IrStmt => ({
+      kind: "exprStmt",
+      expr: { kind: "libCall", fn: "async.hop", args: [], type: VOID, loc },
+      loc,
+    });
+    const needsClose = awaitsResults ? lowerer.declareHiddenLocal("%strofNeedsClose", BOOL) : null;
+    if (needsClose) needsClose.mutable = true;
+    const setClose = (owed: boolean): IrStmt => ({
+      kind: "assign",
+      localId: needsClose!.id,
+      value: { kind: "boolLit", value: owed, type: BOOL, loc },
+      loc,
+    });
+    const head: IrStmt[] = awaitsResults
+      ? [readCh, advance, hop(), hop(), setClose(true), ...writeTarget()]
+      : [readCh, ...writeTarget(), advance];
     if (declPattern) {
       lowerer.lowerBindingPattern(declPattern, () => chRef, STRING, isLet, head);
     }
     const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
+    const end = (): IrStmt => ({
+      kind: "if",
+      cond: {
+        kind: "bin",
+        op: ">=",
+        left: iRef(),
+        right: {
+          kind: "strIntrinsic",
+          method: "byteLength",
+          receiver: sRef(),
+          args: [],
+          type: F64,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      },
+      then: [setClose(false), hop(), hop(), { kind: "break", loc }],
+      else_: null,
+      loc,
+    });
+    const lengthRef = (): IrExpr => ({
+      kind: "strIntrinsic",
+      method: "byteLength",
+      receiver: sRef(),
+      args: [],
+      type: F64,
+      loc,
+    });
+    const walkCond: IrExpr = awaitsResults
+      ? { kind: "boolLit", value: true, type: BOOL, loc }
+      : {
+          kind: "bin",
+          op: "<",
+          left: iRef(),
+          right: lengthRef(),
+          type: BOOL,
+          loc,
+        };
+    const walkBody: IrStmt[] = awaitsResults ? [end(), ...head, ...body] : [...head, ...body];
+    const walk = (): IrStmt => ({
+      kind: "while",
+      cond: walkCond,
+      body: walkBody,
+      ...(labels && { labels }),
+      loc,
+    });
     return {
       kind: "block",
       body: [
         { kind: "varDecl", localId: s.id, init: iterable, loc },
         { kind: "varDecl", localId: i.id, init: { kind: "numLit", value: 0, type: F64, loc }, loc },
-        {
-          kind: "while",
-          cond: {
-            kind: "bin",
-            op: "<",
-            left: iRef(),
-            right: {
-              kind: "strIntrinsic",
-              method: "byteLength",
-              receiver: sRef(),
-              args: [],
-              type: F64,
+        ...(needsClose
+          ? [
+              {
+                kind: "varDecl" as const,
+                localId: needsClose.id,
+                init: { kind: "boolLit" as const, value: false, type: BOOL, loc },
+                loc,
+              },
+            ]
+          : []),
+        needsClose
+          ? {
+              kind: "tryCatch",
+              tryBody: [walk()],
+              catchBody: null,
+              catchLocalId: null,
+              finallyBody: [
+                {
+                  kind: "if",
+                  cond: varRef(needsClose.id, BOOL, loc),
+                  then: [hop()],
+                  else_: null,
+                  loc,
+                },
+              ],
               loc,
-            },
-            type: BOOL,
-            loc,
-          },
-          body: [...head, ...body],
-          // The labels ride the WHILE (continue re-enters at its
-          // condition — the cursor already advanced in head, so a
-          // labeled continue never re-reads a character).
-          ...(labels && { labels }),
-          loc,
-        },
+            }
+          : walk(),
       ],
       loc,
     };

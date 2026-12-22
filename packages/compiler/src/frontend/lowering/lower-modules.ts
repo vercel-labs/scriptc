@@ -25,7 +25,7 @@ import {
   withoutParenthesesAsSatisfiesNonNull,
   withoutParenthesesTypeWrappers,
 } from "../outer-expressions.js";
-import { isVoidLiteralCast } from "../js-void-initializers.js";
+import { isVoidLiteralCast, isVoidOfLiteral } from "../js-void-initializers.js";
 import { collectRebindableFunctions, isRebindableFunction } from "./rebindable-functions.js";
 import { collectRebindableRequireDecls, isRebindableRequireDecl } from "./rebindable-requires.js";
 import { bindingSource } from "../binding-source.js";
@@ -1615,6 +1615,15 @@ function cjsScalarLiteral(e: ts.Expression): boolean {
   );
 }
 
+/** `void <literal>`: the unit spelling a conditional or logical arm uses.
+ * The file-system shadow only casts a DECLARATOR's own `void <literal>`
+ * initializer to the open type (js-void-initializers), so an arm spelled
+ * this way reaches the checked arm test as a void expression; `null` and
+ * `undefined` arms already pass it. */
+function isVoidUnit(expression: ts.Expression): boolean {
+  return isVoidOfLiteral(withoutParenthesesTypeWrappers(expression));
+}
+
 /** True when a JS file-scope declaration's initializer provably LOWERS to
  * a checked-dynamic (or unit) value, so a DYN module global can hold it:
  * no initializer, a unit literal, or a checker-`any` call/member/
@@ -1624,6 +1633,21 @@ function cjsScalarLiteral(e: ts.Expression): boolean {
  * does everything else (object/array literals have their own rules;
  * typed-but-unmappable initializers keep the %init-local adoption). */
 function checkedGlobalReference(lowerer: Lowerer, expression: ts.Expression): boolean {
+  // A JavaScript read of the standard library's Buffer constructor AS A
+  // VALUE — `Buffer`, `globalThis.Buffer`, and the alias spellings
+  // stdlibGlobalNameOf resolves — lowers to the checked-dynamic
+  // `buffer.constructor` (property-access.ts's builtinGlobalValue): the
+  // runtime's "Buffer as a value", whose statics apply Node's argument
+  // handling. A shared module binding holds it like any other checked
+  // value, so an exported alias (`export let BufferRuntime =
+  // globalThis.Buffer ?? portableBuffer`) keeps a DYN module global;
+  // the %init-local adoption it used to get left every importing module
+  // with no binding for the name at all (#5704).
+  if (
+    isJsSourceFile(ts.getSourceFileOfNode(expression)) &&
+    lowerer.isStdlibGlobal(expression, "Buffer")
+  )
+    return true;
   if (ts.isIdentifier(expression)) return lowerer.globalOf(expression)?.type.kind === "dyn";
   if (
     !ts.isPropertyAccessExpression(expression) ||
@@ -1700,14 +1724,16 @@ function bindingSymbolAt(lowerer: Lowerer, node: ts.Identifier): ts.Symbol | und
  * an untyped conditional or logical initializer (`globalThis[KEY] ?? {
  * marks: [] }`): beside a checked arm the literal is built as a checked
  * object, so the binding holds a checked value whichever arm runs. Every
- * property is a non-computed assignment and every value is itself such a
- * literal or has a type the checked-dynamic tree can hold. */
+ * property is a non-computed assignment or a shorthand method (a
+ * function-valued field, which the object lowering spells as a closure),
+ * and every value is itself such a literal or has a type the
+ * checked-dynamic tree can hold. */
 function jsDynDataLiteral(lowerer: Lowerer, init: ts.Expression): boolean {
   let e: ts.Expression = init;
   while (ts.isParenthesizedExpression(e)) e = e.expression;
-  const held = (value: ts.Expression): boolean => {
-    if (jsDynDataLiteral(lowerer, value)) return true;
-    const type = lowerer.mapTypeOf(lowerer.typeOf(value));
+  /** Whether the checked-dynamic tree holds a value of the node's type. */
+  const heldType = (node: ts.Node): boolean => {
+    const type = lowerer.mapTypeOf(lowerer.typeOf(node));
     return (
       type === null ||
       type.kind === "dyn" ||
@@ -1718,10 +1744,23 @@ function jsDynDataLiteral(lowerer: Lowerer, init: ts.Expression): boolean {
       )
     );
   };
+  const held = (value: ts.Expression | ts.MethodDeclaration): boolean => {
+    // `{ from(input) { ... } }` in a JavaScript file is a method, not a
+    // property assignment: the object lowering gives it the closure
+    // `lowerLambda` builds, so it rides the function-valued rule.
+    if (ts.isMethodDeclaration(value))
+      return (
+        !ts.isComputedPropertyName(value.name) &&
+        !value.typeParameters?.nodes.length &&
+        heldType(value)
+      );
+    return jsDynDataLiteral(lowerer, value) || heldType(value);
+  };
   if (ts.isObjectLiteralExpression(e))
     return e.properties.nodes.every(
       (p) =>
-        ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && held(p.initializer),
+        (ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && held(p.initializer)) ||
+        (ts.isMethodDeclaration(p) && held(p)),
     );
   if (ts.isArrayLiteralExpression(e))
     return e.elements.nodes.every(
@@ -1782,9 +1821,13 @@ function jsDynHoldableInitializer(
   if (ts.isIdentifier(e) && e.text === "undefined") return true;
   // The arms of a conditional or logical expression: checked values, or
   // strings, numbers and booleans, which box into the checked-dynamic
-  // result (`const APP_NAME = config.name || "pi"`).
+  // result (`const APP_NAME = config.name || "pi"`), or the unit values a
+  // checked slot holds as unit arms (`const hostBuffer = hasBuffer ?
+  // globalThis.Buffer : void 0` — the portable-fallback spelling #5704
+  // reports).
   const arm = (x: ts.Expression): boolean => {
     if (jsDynHoldableInitializer(lowerer, x, shared)) return true;
+    if (isVoidUnit(x)) return true;
     const kind = lowerer.mapTypeOf(lowerer.typeOf(x))?.kind;
     return kind === "string" || kind === "f64" || kind === "bool";
   };

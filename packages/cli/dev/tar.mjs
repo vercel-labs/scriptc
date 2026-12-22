@@ -8,6 +8,10 @@ import { open } from "node:fs/promises";
 
 const BLOCK = 512;
 
+/** The largest member a release archive may declare, as in zip.mjs: a corrupt
+ * or hostile header cannot make the reader stream gigabytes to the cache. */
+export const MAX_MEMBER_BYTES = 512 * 1024 * 1024;
+
 /** Whether an archive member name stays inside its archive. */
 export function safeArchiveName(name) {
   if (typeof name !== "string" || name === "") return false;
@@ -59,6 +63,10 @@ async function walk(handle, member, destination) {
       if (!checksumMatches(header)) throw new Error("tar header checksum mismatch");
       const type = String.fromCharCode(header[156] || 0x30);
       const size = octal(header, 124, 12);
+      if (size > MAX_MEMBER_BYTES)
+        throw new Error(
+          `tar entry declares ${size} bytes, over the ${MAX_MEMBER_BYTES}-byte member limit`,
+        );
       const prefix = field(header, 345, 155);
       let name =
         longName ?? (prefix === "" ? field(header, 0, 100) : `${prefix}/${field(header, 0, 100)}`);

@@ -312,6 +312,41 @@ describe("installing the pinned Node.js binary", () => {
     ).rejects.toThrow(/unsafe archive member|escapes the archive/);
   });
 
+  test("rejects a zip member that declares more than the member limit", async () => {
+    // The central directory's uncompressed size is the archive's word. A
+    // hostile or corrupt archive can claim gigabytes for a few bytes of
+    // deflate data; the reader refuses the claim before inflating anything.
+    const archive = makeZip([{ name: "node-v24.22.1-win-x64/node.exe", data: fakeNode }]);
+    const central = archive.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(central).toBeGreaterThanOrEqual(0);
+    archive.writeUInt32LE(0xfffffff0, central + 24);
+    const path = join(directory(), "bomb.zip");
+    writeFileSync(path, archive);
+    await expect(
+      extractZipEntry(path, "node-v24.22.1-win-x64/node.exe", join(directory(), "node.exe")),
+    ).rejects.toThrow(/over the \d+-byte member limit/);
+    expect(existsSync(join(directory(), "node.exe"))).toBe(false);
+  });
+
+  test("rejects a tar member that declares more than the member limit", async () => {
+    // The header's size field is the archive's word too: a member that claims
+    // gigabytes would otherwise be streamed to the cache until the archive
+    // runs out.
+    const archive = makeTar([{ name: "node-v24.22.1-linux-x64/bin/node", data: fakeNode }]);
+    archive.write("77777777777", 124, "ascii");
+    // Recompute the header checksum over the patched field.
+    archive.write("        ", 148, "ascii");
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += archive[i]!;
+    archive.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
+    const path = join(directory(), "bomb.tar");
+    writeFileSync(path, archive);
+    await expect(
+      extractTarEntry(path, "node-v24.22.1-linux-x64/bin/node", join(directory(), "node")),
+    ).rejects.toThrow(/over the \d+-byte member limit/);
+    expect(existsSync(join(directory(), "node"))).toBe(false);
+  });
+
   test("aborts a body larger than the pinned size without a Content-Length", async () => {
     const body = Buffer.alloc(4096, 7);
     const server = await mockServer(body, { omitLength: true });

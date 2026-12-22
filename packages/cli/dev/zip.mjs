@@ -7,6 +7,11 @@ import { readFile, writeFile } from "node:fs/promises";
 import { inflateRawSync } from "node:zlib";
 import { safeArchiveName } from "./tar.mjs";
 
+/** The largest member a release archive may declare. A Node binary is tens of
+ * megabytes; the limit bounds the work and memory a corrupt or hostile
+ * archive can ask for before any of its bytes are written. */
+export const MAX_MEMBER_BYTES = 512 * 1024 * 1024;
+
 const END_SIGNATURE = 0x06054b50;
 const CENTRAL_SIGNATURE = 0x02014b50;
 const LOCAL_SIGNATURE = 0x04034b50;
@@ -46,6 +51,14 @@ export async function extractZipEntry(archivePath, member, destination) {
       if ((flags & 0x1) !== 0) throw new Error("zip entry is encrypted");
       if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff)
         throw new Error("zip64 archives are not supported");
+      // The declared size is the archive's word, so it is held to a ceiling
+      // before anything is inflated: a member that claims gigabytes would
+      // otherwise be expanded in full only for the size check below to reject
+      // it, which is the memory a hostile archive asks for.
+      if (uncompressedSize > MAX_MEMBER_BYTES)
+        throw new Error(
+          `zip entry declares ${uncompressedSize} bytes, over the ${MAX_MEMBER_BYTES}-byte member limit`,
+        );
       if (buffer.readUInt32LE(localOffset) !== LOCAL_SIGNATURE)
         throw new Error("zip local header is malformed");
       const localNameLength = buffer.readUInt16LE(localOffset + 26);
@@ -54,7 +67,7 @@ export async function extractZipEntry(archivePath, member, destination) {
       const data = buffer.subarray(dataStart, dataStart + compressedSize);
       let content;
       if (method === 0) content = data;
-      else if (method === 8) content = inflateRawSync(data);
+      else if (method === 8) content = inflateRawSync(data, { maxOutputLength: uncompressedSize });
       else throw new Error(`zip entry uses unsupported compression method ${method}`);
       if (content.length !== uncompressedSize)
         throw new Error("zip entry has the wrong uncompressed size");

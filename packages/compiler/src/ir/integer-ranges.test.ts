@@ -1052,6 +1052,51 @@ test("an array length bounds while and for counters even when the body resizes t
   expect(analyzeIntegerRanges(g).get(cursor)).toEqual({ min: 0, max: 4294967295 });
 });
 
+test("a string length bounds for-loop cursors the loop increments", () => {
+  // for (let i = 0; i < s.length; i++) { observe(count); count++; } observe(count)
+  const text: IrExpr = { loc, kind: "varRef", localId: "s", type: STRING };
+  const length: IrExpr = {
+    loc,
+    kind: "strIntrinsic",
+    method: "length",
+    receiver: text,
+    args: [],
+    type: F64,
+  };
+  const cursor = ref("count");
+  const loop: IrStmt = {
+    loc,
+    kind: "for",
+    init: { loc, kind: "varDecl", localId: "i", init: num(0) },
+    cond: condition("<", ref("i"), length),
+    update: { loc, kind: "assign", localId: "i", value: bin("+", ref("i"), num(1)) },
+    body: [
+      observe(cursor),
+      { loc, kind: "assign", localId: "count", value: bin("+", ref("count"), num(1)) },
+    ],
+  };
+  const g = fn([{ loc, kind: "assign", localId: "count", value: num(0) }, loop]);
+  g.locals.push(
+    { id: "i", name: "i", type: F64, mutable: true },
+    { id: "count", name: "count", type: F64, mutable: true },
+    { id: "s", name: "s", type: STRING, mutable: false },
+  );
+  expect(analyzeIntegerRanges(g).get(cursor)).toEqual({ min: 0, max: 2147483647 });
+  // Rebinding the string in the body changes the length the condition reads,
+  // so the counter stays unbounded.
+  const rebinding: IrStmt = {
+    ...loop,
+    body: [...loop.body, { loc, kind: "assign", localId: "s", value: text } as IrStmt],
+  };
+  const h = fn([{ loc, kind: "assign", localId: "count", value: num(0) }, rebinding]);
+  h.locals.push(
+    { id: "i", name: "i", type: F64, mutable: true },
+    { id: "count", name: "count", type: F64, mutable: true },
+    { id: "s", name: "s", type: STRING, mutable: true },
+  );
+  expect(analyzeIntegerRanges(h).get(cursor)).toBeNull();
+});
+
 test("a counter plus or minus a literal compared with a bound narrows the counter", () => {
   // for (let i = 0; i + 1 < items.length; i++) { pair(items, i, i + 1); }
   const ARR = { kind: "array", elem: F64 } as const;
@@ -1566,4 +1611,28 @@ test("a loop-local is substituted by its initializer only when nothing else writ
   // it carries no range: its initializer's [1,15] is not the value it holds
   // there, and a range that excluded zero would drop the divisor's check.
   expect(ranges.get(divisor)).toBeUndefined();
+});
+
+test("a seeded loop range narrows to a fact the function already proved", () => {
+  // while (x < 8) x = (x + 1) | 0;
+  const increment = bin("+", ref(), num(1));
+  const loop: IrStmt = {
+    loc,
+    kind: "while",
+    cond: condition("<", ref(), num(8)),
+    body: [assign(bin("|", increment, num(0)))],
+  };
+  const entry = new Map([["x", INT32]]);
+  const locals = new Map([["x", { id: "x", name: "x", type: F64, mutable: true }]]);
+  // A counter read at its full int32 range puts the sum past int32.
+  expect(analyzeLoopSubtreeRanges(loop, entry, new Set(), locals).get(increment)).toEqual({
+    min: -2147483647,
+    max: 2147483648,
+  });
+  // The loop body's own fact for the sum holds too, so the seed keeps the
+  // narrower range instead of widening the counter past its 32-bit proof.
+  const proven = new Map([[increment, { min: -2147483647, max: 2147483647 }]]);
+  expect(
+    analyzeLoopSubtreeRanges(loop, entry, new Set(), locals, { proven }).get(increment),
+  ).toEqual({ min: -2147483647, max: 2147483647 });
 });

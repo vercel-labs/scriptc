@@ -46,9 +46,11 @@ import {
 import { lowerWebAssemblyInstanceof, refuseWebAssemblyUse } from "../builtins/webassembly.js";
 import { lowerSocketInstanceOf, lowerTlsServerInstanceOf } from "../lower-server.js";
 import { lowerDgramSocketInstanceOf } from "../lower-dgram.js";
+import { lowerFsStatsInstanceOf } from "../builtins/filesystem.js";
 import { lowerDnsResolverInstanceOf } from "../lower-dgram.js";
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { lowerZlibInstanceOf } from "../builtins/compression.js";
+import { lowerFsStreamInstanceOf } from "../builtins/filesystem.js";
 import { builtinModuleHasMember } from "../builtin-module-members.js";
 import {
   builtinNamespaceMemberTest,
@@ -651,6 +653,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   // h2 compat 'connect' narrowing (lower-server.ts): a union tag test.
   const sockTest = lowerSocketInstanceOf(lowerer, expr, loc);
   if (sockTest !== null) return sockTest;
+  const statsTest = lowerFsStatsInstanceOf(lowerer, expr, loc);
+  if (statsTest !== null) return statsTest;
   // `x instanceof dgram.Socket`: the native socket handle (an always-true
   // answer for a statically-typed socket, the handle tag for an untyped
   // value).
@@ -665,6 +669,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   if (tlsServerTest !== null) return tlsServerTest;
   const rightClass = builtinClassRefOf(lowerer, expr.right);
   if (rightClass?.kind === "zlib") return lowerZlibInstanceOf(lowerer, expr, rightClass.mode, loc);
+  if (rightClass?.kind === "fsStream")
+    return lowerFsStreamInstanceOf(lowerer, expr, rightClass.readable, loc);
 
   if (rightClass?.kind === "collection") {
     const collection = rightClass.which === "Map" ? "map" : "set";
@@ -745,8 +751,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     const value = lowerer.lowerExpr(expr.left);
     // In a program that creates wrappers, a checked-dynamic value may be
     // one: the kind's prototype on its chain decides.
-    const wrapperKind = (["String", "Number", "Boolean"] as const).find((name) =>
-      lowerer.isStdlibGlobal(expr.right, name),
+    const wrapperKind = (["String", "Number", "Boolean", "BigInt", "Symbol"] as const).find(
+      (name) => lowerer.isStdlibGlobal(expr.right, name),
     );
     if (
       wrapperKind &&
@@ -828,7 +834,29 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     if (eventKind >= 0) {
       const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
       const kind: IrExpr = { kind: "numLit", value: eventKind, type: F64, loc };
-      return { kind: "libCall", fn: "event.is", args: [value, kind], type: BOOL, loc };
+      const test: IrExpr = {
+        kind: "libCall",
+        fn: "event.is",
+        args: [value, kind],
+        type: BOOL,
+        loc,
+      };
+      const load = lowerer.httpMemberReceiverLoad(expr.right, loc);
+      if (load === null) return test;
+      const held = lowerer.declareHiddenLocal("%eventTested", DYN);
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }, load],
+        result: {
+          kind: "libCall",
+          fn: "event.is",
+          args: [varRef(held.id, DYN, loc), kind],
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      };
     }
   }
   {
@@ -3058,10 +3086,7 @@ export function lowerInExpression(
         result: {
           kind: "libCall",
           fn: "dyn.in",
-          args: [
-            lowerer.coerceToExpected(lowerer.lowerExpr(receiver), DYN),
-            varRef(key.id, STRING, loc),
-          ],
+          args: [lowerer.coerceToExpected(receiver.value, DYN), varRef(key.id, STRING, loc)],
           type: BOOL,
           loc,
         },

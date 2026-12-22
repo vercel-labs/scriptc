@@ -278,9 +278,20 @@ export function checkViewAccessorTable(
 function stringTagHelper(lowerer: Lowerer, info: ClassInfo, loc: SrcLoc): IrFunction | null {
   if (info.fields.has(TO_STRING_TAG_FIELD)) return null;
   const getter = findMethodOn(lowerer, info, "get:sym:toStringTag");
-  if (getter?.sig.ret.kind !== "string") return null;
+  if (!getter) return null;
   const type: IrType = { kind: "object", className: info.def.name };
   const owner = getter.declarer.def.name;
+  const typed = getter.sig.ret.kind === "string";
+  if (!typed && !lowerer.dynConvertible(getter.sig.ret)) return null;
+  const call = accessorCall(
+    lowerer,
+    owner,
+    "get:sym:toStringTag",
+    lowerer.upcastTo(varRef("this", type, loc), owner),
+    [],
+    getter.sig.ret,
+    loc,
+  );
   return {
     name: `%class.stringTag:${info.def.name}`,
     params: [{ localId: "this", name: "this", type }],
@@ -289,15 +300,15 @@ function stringTagHelper(lowerer: Lowerer, info: ClassInfo, loc: SrcLoc): IrFunc
     body: [
       {
         kind: "return",
-        value: accessorCall(
-          lowerer,
-          owner,
-          "get:sym:toStringTag",
-          lowerer.upcastTo(varRef("this", type, loc), owner),
-          [],
-          STRING,
-          loc,
-        ),
+        value: typed
+          ? call
+          : {
+              kind: "libCall",
+              fn: "dyn.tagValue",
+              args: [lowerer.coerceToExpected(call, DYN)],
+              type: STRING,
+              loc,
+            },
         loc,
       },
     ],
@@ -544,6 +555,13 @@ interface PropertyDispatch {
    * value that is neither a class capsule nor a function, whose bag is the
    * value. */
   plain?: { tail: readonly IrStmt[]; access: IrStmt[] };
+  /** The static receiver types of the sites this helper answers, once per
+   * type key. A class branch is emitted only for a class one of them can
+   * hold. */
+  receiverTypes?: Map<string, IrType>;
+  /** Some site's receiver is typed only at run time, so every class branch
+   * stays. */
+  receiverOpen?: boolean;
 }
 
 export function classInstanceOf(
@@ -2246,6 +2264,32 @@ export class ClassDynamicDispatch {
    * creation tracking decision. */
   private deletedNames: Set<string> | null | undefined;
   private readonly boxed = new Set<string>();
+  /** The classes an open runtime consumer can observe as instances, with
+   * their descendants: only these need checked-view accessor tables. */
+  private readonly viewReadClasses = new Set<string>();
+  /** Some open consumer argument's static type cannot name the class it
+   * holds, so every boxed class keeps its accessor table. */
+  private viewReadAll = false;
+  /** The type keys the view-read demand walk already visited. */
+  private readonly viewReadTypesSeen = new Set<string>();
+  /** The classes a prototype-reflection call can reach, with descendants. */
+  private readonly reflectClasses = new Set<string>();
+  /** A reflection argument's static type cannot name the class it holds. */
+  private reflectAll = false;
+  private readonly reflectTypesSeen = new Set<string>();
+  /** The classes a no-replacer JSON.stringify observes: only their `toJSON`
+   * accessor is demanded (the hook is looked up before any field read). */
+  private readonly toJsonClasses = new Set<string>();
+  private toJsonAll = false;
+  private readonly toJsonTypesSeen = new Set<string>();
+  /** Reverse subclass links for the view-read closure, built once. */
+  private viewReadChildren: Map<string, string[]> | null = null;
+  private readonly viewReadDescendants = new Map<string, string[]>();
+  /** The class count the demand walks last ran with. Lowering adds classes
+   * between waves (a generic specialization first instantiated in a getter
+   * body it lowered), and a walk that ran before one existed recorded the
+   * base's demand only: the new class would keep no demand its base has. */
+  private demandClasses = -1;
   /** The element types (typeKey) of the arrays the program makes dynamic
    * values. An instance of a class declared `extends Array` is such an
    * array, so the classes over these elements answer dynamic member access
@@ -3414,9 +3458,12 @@ export class ClassDynamicDispatch {
     helper: IrFunction;
     initialize: Extract<IrStmt, { kind: "fieldSet" }>;
     orEmpty?: boolean;
+    /** An absent bag answers the prototype it would be created from. */
+    lookup?: boolean;
   }[] = [];
-  /** Read-only bags of exactly one class (exactPropertyBag), by class and
-   * whether an absent bag reads as a fresh empty object. */
+  /** Read-only bags of exactly one class (exactPropertyBag), by class,
+   * whether an absent bag reads as a fresh empty object, and whether it
+   * reads as its prototype (lookup). */
   private readonly exactPropertyBags = new Map<string, IrFunction>();
   private readonly generated = new Set<IrFunction>();
   /** Protocol dispatch helpers and callee reads whose receivers normalize. */
@@ -3489,6 +3536,7 @@ export class ClassDynamicDispatch {
     changed =
       this.generatorDispatch.process(lowerer, functions, this.generated, this.sites) || changed;
     changed = this.constructionDispatch.process(lowerer, functions, this.sites) || changed;
+    this.revalidateDemand(lowerer);
     const seenTypes = new Set<string>();
     const rewrite = new Set<IrFunction>();
     const toPrimitiveSites = new Set<IrFunction>();
@@ -3519,6 +3567,25 @@ export class ClassDynamicDispatch {
     const boxedConstructorsBefore = this.boxedConstructors.size;
     for (const fn of functions) {
       const found = this.sites.of(fn);
+      for (const type of found.viewReadArgs) this.noteViewReadDemand(lowerer, type);
+      if (found.viewReadOpen) this.viewReadAll = true;
+      // Generated helpers' own dynamic fallbacks are not reflection sites:
+      // the dispatch prototype helper walks dyn.getPrototype over every
+      // boxed class, and reading that as demand would emit tables for the
+      // whole program. Exclude this pass's helper functions by identity (no
+      // name heuristic: a user class named dyn, obj or dict names its own
+      // methods the same way); source closures are never in the set.
+      if (!this.generated.has(fn)) {
+        for (const type of found.reflectArgs) this.noteReflectDemand(lowerer, type);
+        if (found.reflectOpen) this.reflectAll = true;
+      }
+      for (const type of found.toJsonArgs) this.noteToJsonDemand(lowerer, type);
+      // A replacer that may be a function can hand the serializer class
+      // instances the root's type never mentions: their `toJSON` hooks are
+      // the hooks Node applies when it reaches them, so every boxed class
+      // keeps one. The indicator is read from the module's current IR
+      // (dispatch-sites), so a reused unit still counts.
+      if (found.toJsonOpen || found.jsonReplacer) this.toJsonAll = true;
       // A class starts tracking its own fields during this pass.
       for (const { type, fieldClass } of found.boxing)
         if (fieldClass === undefined || lowerer.classes.get(fieldClass)?.def.tracksOwnFields)
@@ -3636,11 +3703,28 @@ export class ClassDynamicDispatch {
         changed = true;
       }
       for (const current of tagged(info)) {
-        if (current.def.viewAccessors !== undefined) continue;
-        const entries: NonNullable<IrClassDef["viewAccessors"]> = [];
+        // Emit accessors only when a consumer can materialize this class:
+        // with none that can hold the class no view reads them. A class only
+        // reached by a no-replacer JSON.stringify keeps its `toJSON` hook,
+        // which the runtime looks up on the view before reading fields.
+        const allAccessors = this.viewAccessorsNeeded(current.def.name);
+        const toJsonOnly =
+          !allAccessors && (this.toJsonAll || this.toJsonClasses.has(current.def.name));
+        if (!allAccessors && !toJsonOnly) continue;
+        // A table an earlier pass emitted is extended here rather than
+        // treated as final: a consumer first reached from a `toJSON` getter
+        // body is lowered in a later pass, and the accessors it reads are
+        // added to the class's table then.
+        const entries: NonNullable<IrClassDef["viewAccessors"]> = [
+          ...(current.def.viewAccessors ?? []),
+        ];
+        const listed = new Set(entries.map((entry) => entry.member));
         for (const { member, ret } of viewAccessorsOf(lowerer, current)) {
+          if (toJsonOnly && member !== "get:toJSON") continue;
+          if (listed.has(member)) continue;
           const fn = viewAccessorHelper(lowerer, current, member, ret, functions[0]!.loc);
           entries.push({ member, helper: fn.name });
+          listed.add(member);
           this.generated.add(fn);
           lowerer.liftedFns.push(fn);
           changed = true;
@@ -3654,7 +3738,11 @@ export class ClassDynamicDispatch {
             (name) => lowerer.liftedFnNamed(name) !== undefined,
           );
       }
-      if (this.prototypeHelper && !this.prototypeClasses.has(className)) {
+      if (
+        this.prototypeHelper &&
+        !this.prototypeClasses.has(className) &&
+        this.reflectClassNeeded(className)
+      ) {
         this.prototypeClasses.add(className);
         const loc = this.prototypeHelper.loc;
         const type: IrType = { kind: "object", className };
@@ -5165,6 +5253,16 @@ export class ClassDynamicDispatch {
             lowerer.liftedFns.push(helper);
             changed = true;
           }
+          this.noteDispatchReceiver(
+            dispatch,
+            this.staticReceiverType(
+              reflect
+                ? (reflectRead ?? reflectWrite)!.args[0]!
+                : computedRead
+                  ? computedRead.value
+                  : (computedWrite ?? computedProbe)!.args[0]!,
+            ),
+          );
           return {
             kind: "call",
             callee: dispatch.fn.name,
@@ -5377,10 +5475,19 @@ export class ClassDynamicDispatch {
             lowerer.liftedFns.push(helper);
             changed = true;
           }
+          this.noteDispatchReceiver(
+            dispatch,
+            this.staticReceiverType(read ? read.value : write!.args[0]!),
+          );
           return {
             kind: "call",
             callee: dispatch.fn.name,
-            args: read ? [read.value] : [write!.args[0]!, write!.args[2]!],
+            // The helper's parameters are DYN: a process stream's fd scalar
+            // boxes to the stream object the dynamic operation reads, as the
+            // computed path's receiver does.
+            args: read
+              ? [dynamicReceiver(read.value, expr.loc)]
+              : [dynamicReceiver(write!.args[0]!, expr.loc), write!.args[2]!],
             type: dispatch.fn.returnType,
             loc: expr.loc,
           };
@@ -5761,7 +5868,9 @@ export class ClassDynamicDispatch {
             loc,
             receiver,
           );
-          const bag = this.branchPropertyBag(lowerer, info, receiver, true, loc);
+          // Only looked up by name through the chain: an instance without
+          // own properties reads its prototype, with no object per call.
+          const bag = this.branchPropertyBag(lowerer, info, receiver, true, loc, true);
           const methodKey: IrExpr = {
             kind: "strLit",
             value: dispatch.source.method,
@@ -5783,6 +5892,14 @@ export class ClassDynamicDispatch {
           const prototype = prototypeMethod
             ? classPrototypeData(lowerer, info, loc, receiver)
             : null;
+          // The bag may be the class's shared prototype itself (lookup), and
+          // the prototype data always is: an accessor found under the name
+          // must run with the instance as `this`, as `o[name]` does, never
+          // with the shared object, where a memoizing getter would cache its
+          // value for every instance.
+          const methodTable: IrExpr = prototype
+            ? { kind: "ternary", cond: bagHas, then: bag, else_: prototype, type: DYN, loc }
+            : bag;
           dispatch.callback.body.unshift({
             kind: "if",
             cond: condition,
@@ -5798,18 +5915,9 @@ export class ClassDynamicDispatch {
                       {
                         key: { kind: "strLit", value: "value", type: STRING, loc },
                         value: {
-                          kind: "dynKeyGet",
-                          value: prototype
-                            ? {
-                                kind: "ternary",
-                                cond: bagHas,
-                                then: bag,
-                                else_: prototype,
-                                type: DYN,
-                                loc,
-                              }
-                            : bag,
-                          key: methodKey,
+                          kind: "libCall",
+                          fn: "dyn.bagGet",
+                          args: [methodTable, methodKey, lowerer.coerceToExpected(receiver, DYN)],
                           type: DYN,
                           loc,
                         },
@@ -6093,6 +6201,13 @@ export class ClassDynamicDispatch {
         !isClassOwnEnumerableFieldName(dispatch.name) ||
         dispatch.name === "constructor" ||
         errorSlot;
+      // The member index is keyed by the receiver plans list; ask it about
+      // the unfiltered list (the cached array propertyReceivers returns), so
+      // a program with many dynamic names builds the index once.
+      const named = anyReceiver ? plans : receiversFor(plans, dispatch.name, "members");
+      const receivingPlans = named.filter((plan) =>
+        this.dispatchReceivesClass(lowerer, dispatch, plan.info.def.name),
+      );
       const skips = (plan: PropertyReceiver): boolean =>
         !isClassOwnEnumerableFieldName(dispatch.name) ||
         (!(plan.info.builtinStream !== undefined && streamProperty(dispatch.name)) &&
@@ -6105,14 +6220,7 @@ export class ClassDynamicDispatch {
           !(errorSlot && lowerer.isSubclassOf(plan.info.def.name, "%Error")) &&
           !findMethodOn(lowerer, plan.info, `get:${dispatch.name}`) &&
           !findMethodOn(lowerer, plan.info, `set:${dispatch.name}`));
-      const selected = anyReceiver ? plans : receiversFor(plans, dispatch.name, "members");
-      if (
-        CHECK_CANDIDATES &&
-        plans.some(
-          (plan) => !dispatch.classes.has(plan.key) && !skips(plan) && !selected.includes(plan),
-        )
-      )
-        throw new InternalCompilerError(`indexed receivers for ${dispatch.name} differ`);
+      const selected = receivingPlans;
       for (const plan of selected) {
         const { info } = plan;
         // Classes answered in an earlier pass skip the member lookups.
@@ -6161,7 +6269,9 @@ export class ClassDynamicDispatch {
       if (!dispatch.instances) continue;
       // Array subclasses are in the plans too (an Array subclass instance
       // keeps no property bag of its own; the PR's branch below handles it).
-      const plans = this.propertyReceivers(lowerer, true, true, true);
+      const plans = this.propertyReceivers(lowerer, true, true, true).filter((plan) =>
+        this.dispatchReceivesClass(lowerer, dispatch, plan.info.def.name),
+      );
       // The classes that get a table of their own for this dispatch, which a
       // class may delegate to.
       const tableClasses = new Set(plans.map((plan) => plan.info.def.name));
@@ -8006,15 +8116,20 @@ export class ClassDynamicDispatch {
   /** The read-only bag a class branch reads for its receiver: the
    * receiver's own field when the branch selected the receiver's exact
    * class, otherwise the dispatch over every class (readPropertyBag, or
-   * readPropertyBagOrEmpty with `orEmpty`). */
+   * readPropertyBagOrEmpty with `orEmpty`). With `lookup`, a site that only
+   * looks a string key up through the prototype chain (`dyn.hasKey`, then a
+   * read of the key) reads an absent bag's prototype itself instead of a
+   * fresh object created from it: `Object.create(p)` holds no key of its own,
+   * so both answer the same, without an object allocated per read. */
   private branchPropertyBag(
     lowerer: Lowerer,
     info: ClassInfo,
     receiver: IrExpr,
     orEmpty: boolean,
     loc: SrcLoc,
+    lookup = false,
   ): IrExpr {
-    const helper = this.exactPropertyBag(lowerer, info, receiver, orEmpty, loc);
+    const helper = this.exactPropertyBag(lowerer, info, receiver, orEmpty, loc, lookup);
     if (helper) return { kind: "call", callee: helper.name, args: [receiver], type: DYN, loc };
     return orEmpty
       ? this.readPropertyBagOrEmpty(lowerer, lowerer.coerceToExpected(receiver, DYN), loc)
@@ -8030,13 +8145,15 @@ export class ClassDynamicDispatch {
    * itself. Null
    * when `receiver` is not typed as `info`, when a runtime or builtin class
    * in the family keeps its own property contract, or before the class has
-   * a bag. */
+   * a bag. With `lookup`, the helper (`%class.branchPropertiesLookup[OrEmpty]:<class>`)
+   * answers an absent bag's prototype in place of the bag (branchPropertyBag). */
   private exactPropertyBag(
     lowerer: Lowerer,
     info: ClassInfo,
     receiver: IrExpr,
     orEmpty: boolean,
     loc: SrcLoc,
+    lookup = false,
   ): IrFunction | null {
     const type = receiver.type;
     if (type.kind !== "object" || type.className !== info.def.name) return null;
@@ -8048,7 +8165,7 @@ export class ClassDynamicDispatch {
         current.builtinError
       )
         return null;
-    const key = `${type.className}:${orEmpty}`;
+    const key = `${type.className}:${orEmpty}${lookup ? ":lookup" : ""}`;
     const existing = this.exactPropertyBags.get(key);
     if (existing) return existing;
     const initializers = this.bagInitializers.get(type.className);
@@ -8069,7 +8186,7 @@ export class ClassDynamicDispatch {
       loc,
     };
     const helper: IrFunction = {
-      name: `%class.branchProperties${orEmpty ? "OrEmpty" : ""}:${type.className}`,
+      name: `%class.branchProperties${lookup ? "Lookup" : ""}${orEmpty ? "OrEmpty" : ""}:${type.className}`,
       params: [{ localId: "p.0", name: "value", type }],
       returnType: DYN,
       locals: [{ id: "p.0", name: "value", type, mutable: false }],
@@ -8089,7 +8206,7 @@ export class ClassDynamicDispatch {
     // finalize then turns the lazy store into the read's result.
     initializers.push(initialize);
     this.exactPropertyBags.set(key, helper);
-    this.readPropertyBags.push({ helper, initialize, orEmpty });
+    this.readPropertyBags.push({ helper, initialize, orEmpty, lookup });
     this.generated.add(helper);
     lowerer.liftedFns.push(helper);
     return helper;
@@ -8198,11 +8315,21 @@ export class ClassDynamicDispatch {
     // Each table serves every site that reaches it.
     if (lowerer) for (const fn of this.generated) lowerer.shareHelper(fn);
     if (lowerer) this.recordBagInitializers(lowerer);
-    for (const { helper, initialize, orEmpty } of this.readPropertyBags) {
+    for (const { helper, initialize, orEmpty, lookup } of this.readPropertyBags) {
       const absent = helper.body[0];
-      if (isEmptyBag(initialize.value) && !orEmpty) helper.body.shift();
+      const value = initialize.value;
+      // A lookup reads the prototype a prototype-backed bag would be created
+      // from (`dyn.objCreate(prototype)`), not a fresh object per read.
+      const prototype =
+        lookup &&
+        value.kind === "libCall" &&
+        value.fn === "dyn.objCreate" &&
+        value.args.length === 1
+          ? value.args[0]!
+          : null;
+      if (isEmptyBag(value) && !orEmpty) helper.body.shift();
       else if (absent?.kind === "if")
-        absent.then = [{ kind: "return", value: initialize.value, loc: initialize.loc }];
+        absent.then = [{ kind: "return", value: prototype ?? value, loc: initialize.loc }];
     }
     // The untyped read-only accessor selects the receiver's class as the
     // complete property-bag dispatch does, without its lazy stores.
@@ -8846,6 +8973,306 @@ export class ClassDynamicDispatch {
       }
     };
     return holdsInstance(value.type);
+  }
+
+  /** Records the classes an open consumer's arguments can carry. A class is
+   * needed when an argument's static type can hold an instance of it (or of
+   * one of its subclasses, which share the view), directly or inside a
+   * record, array, union, or own field: an open consumer inspects nested
+   * values too. A dynamic or untyped argument keeps every table. */
+  private noteViewReadDemand(lowerer: Lowerer, type: IrType): void {
+    if (this.viewReadAll) return;
+    const key = typeKey(type);
+    if (this.viewReadTypesSeen.has(key)) return;
+    this.viewReadTypesSeen.add(key);
+    switch (type.kind) {
+      case "dyn":
+      case "jsval":
+        this.viewReadAll = true;
+        return;
+      case "object": {
+        this.addViewReadClass(lowerer, type.className);
+        const info = lowerer.classes.get(type.className);
+        if (info !== undefined) {
+          this.noteViewReadFields(lowerer, info);
+          // An accessor a consumer reads returns another value the same
+          // consumer inspects: follow the getter return types too (a
+          // property-list replacer recurses into what a getter answers).
+          this.noteGetterReturns(info, (ret) => this.noteViewReadDemand(lowerer, ret));
+        }
+        for (const name of this.viewReadDescendantNames(lowerer, type.className)) {
+          const sub = lowerer.classes.get(name);
+          if (sub !== undefined) {
+            this.noteViewReadFields(lowerer, sub);
+            this.noteGetterReturns(sub, (ret) => this.noteViewReadDemand(lowerer, ret));
+          }
+        }
+        return;
+      }
+      case "array":
+        // A dynamic alias can store any value into a native array whose
+        // element type cannot hold it (SCR_ARR_FOREIGN); a consumer that
+        // Gets named keys reads the stored value's getters, and one that
+        // serializes it reads its `toJSON`. The alias reaches the array
+        // with any class instance, so every materialized class keeps its
+        // accessors and its hook.
+        if (lowerer.elementsMayHoldForeign(type.elem)) {
+          this.viewReadAll = true;
+          this.toJsonAll = true;
+          return;
+        }
+        this.noteViewReadDemand(lowerer, type.elem);
+        return;
+      case "record": {
+        const shape = lowerer.shapes.get(type.shapeId);
+        for (const field of shape?.fields ?? []) this.noteViewReadDemand(lowerer, field.type);
+        if (shape?.indexValue) this.noteViewReadDemand(lowerer, shape.indexValue);
+        return;
+      }
+      case "union":
+        for (const arm of lowerer.unions.get(type.unionId)?.arms ?? [])
+          this.noteViewReadDemand(lowerer, arm);
+        return;
+      case "promise":
+        this.noteViewReadDemand(lowerer, type.inner);
+        return;
+      case "func":
+        // A getter (a `toJSON` hook among them) answers a function the
+        // consumer calls; the value it serializes or inspects is its
+        // return type.
+        this.noteViewReadDemand(lowerer, type.ret);
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** The classes a no-replacer JSON.stringify can carry, through the same
+   * containers as the view-read walk: only `toJSON` is observed. */
+  /** Drops what the demand walks cached once lowering has added a class.
+   * The visited-type sets would skip a base type whose new specialization
+   * exists now, and the reverse subclass links were built from a smaller set:
+   * both are rebuilt so the new class inherits the demand its base has. */
+  private revalidateDemand(lowerer: Lowerer): void {
+    const classes = lowerer.classes.size;
+    if (classes === this.demandClasses) return;
+    this.demandClasses = classes;
+    this.viewReadTypesSeen.clear();
+    this.reflectTypesSeen.clear();
+    this.toJsonTypesSeen.clear();
+    this.viewReadChildren = null;
+    this.viewReadDescendants.clear();
+  }
+
+  private noteToJsonDemand(lowerer: Lowerer, type: IrType): void {
+    if (this.toJsonAll) return;
+    const key = typeKey(type);
+    if (this.toJsonTypesSeen.has(key)) return;
+    this.toJsonTypesSeen.add(key);
+    switch (type.kind) {
+      case "dyn":
+      case "jsval":
+        this.toJsonAll = true;
+        return;
+      case "object": {
+        this.toJsonClasses.add(type.className);
+        for (const name of this.viewReadDescendantNames(lowerer, type.className))
+          this.toJsonClasses.add(name);
+        const info = lowerer.classes.get(type.className);
+        if (info !== undefined) {
+          for (const field of info.fields.values()) this.noteToJsonDemand(lowerer, field);
+          // A getter's answer is serialized next: its classes need their
+          // own toJSON hook too.
+          this.noteGetterReturns(info, (ret) => this.noteToJsonDemand(lowerer, ret));
+        }
+        for (const name of this.viewReadDescendantNames(lowerer, type.className)) {
+          const sub = lowerer.classes.get(name);
+          if (sub !== undefined) {
+            for (const field of sub.fields.values()) this.noteToJsonDemand(lowerer, field);
+            this.noteGetterReturns(sub, (ret) => this.noteToJsonDemand(lowerer, ret));
+          }
+        }
+        return;
+      }
+      case "array":
+        // A dynamic alias can store any value into a native array whose
+        // element type cannot hold it (SCR_ARR_FOREIGN); serializing that
+        // array serializes the stored value, whose own `toJSON` the
+        // serializer reads. The alias reaches the array with any class
+        // instance, so every materialized class keeps its hook.
+        if (lowerer.elementsMayHoldForeign(type.elem)) {
+          this.toJsonAll = true;
+          return;
+        }
+        this.noteToJsonDemand(lowerer, type.elem);
+        return;
+      case "record": {
+        const shape = lowerer.shapes.get(type.shapeId);
+        for (const field of shape?.fields ?? []) this.noteToJsonDemand(lowerer, field.type);
+        if (shape?.indexValue) this.noteToJsonDemand(lowerer, shape.indexValue);
+        return;
+      }
+      case "union":
+        for (const arm of lowerer.unions.get(type.unionId)?.arms ?? [])
+          this.noteToJsonDemand(lowerer, arm);
+        return;
+      case "promise":
+        this.noteToJsonDemand(lowerer, type.inner);
+        return;
+      case "func":
+        // A toJSON hook is a function the runtime calls; the value it
+        // serializes is its return type.
+        this.noteToJsonDemand(lowerer, type.ret);
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** The return type of every getter at or above `info`: a consumer that
+   * reads the accessor inspects what it answers next. */
+  private noteGetterReturns(info: ClassInfo, visit: (type: IrType) => void): void {
+    for (let current: ClassInfo | null = info; current !== null; current = current.base) {
+      for (const [name, signature] of current.methods) {
+        if (name.startsWith("get:")) visit(signature.ret);
+      }
+    }
+  }
+
+  /** A class and every subclass share one view: the table is emitted per
+   * class in `tagged(info)`, so a materializer typed with the base needs the
+   * base's and each descendant's table. */
+  private addViewReadClass(lowerer: Lowerer, className: string): void {
+    this.viewReadClasses.add(className);
+    for (const name of this.viewReadDescendantNames(lowerer, className))
+      this.viewReadClasses.add(name);
+  }
+
+  private viewReadDescendantNames(lowerer: Lowerer, className: string): readonly string[] {
+    const cached = this.viewReadDescendants.get(className);
+    if (cached !== undefined) return cached;
+    if (this.viewReadChildren === null) {
+      this.viewReadChildren = new Map();
+      for (const other of lowerer.classes.values()) {
+        for (const parent of superclassNames(other)) {
+          let list = this.viewReadChildren.get(parent);
+          if (list === undefined) this.viewReadChildren.set(parent, (list = []));
+          list.push(other.def.name);
+        }
+      }
+    }
+    const names = descendantClasses(this.viewReadChildren, className);
+    this.viewReadDescendants.set(className, names);
+    return names;
+  }
+
+  /** An instance's own and inherited field values are inside the view an
+   * open consumer inspects, so a class held there needs its table too. */
+  private noteViewReadFields(lowerer: Lowerer, info: ClassInfo): void {
+    for (const type of info.fields.values()) this.noteViewReadDemand(lowerer, type);
+  }
+
+  /** Whether a boxed class needs a checked-view accessor table. */
+  private viewAccessorsNeeded(className: string): boolean {
+    return this.viewReadAll || this.viewReadClasses.has(className);
+  }
+
+  /** Records which classes a prototype-reflection call can ask for. Only a
+   * class the program can reflect on needs `%prototype.data`; an untyped
+   * argument keeps every class's. */
+  private noteReflectDemand(lowerer: Lowerer, type: IrType): void {
+    if (this.reflectAll) return;
+    const key = typeKey(type);
+    if (this.reflectTypesSeen.has(key)) return;
+    this.reflectTypesSeen.add(key);
+    switch (type.kind) {
+      case "dyn":
+      case "jsval":
+        this.reflectAll = true;
+        return;
+      case "object":
+        this.reflectClasses.add(type.className);
+        for (const name of this.viewReadDescendantNames(lowerer, type.className))
+          this.reflectClasses.add(name);
+        return;
+      case "union":
+        for (const arm of lowerer.unions.get(type.unionId)?.arms ?? [])
+          this.noteReflectDemand(lowerer, arm);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private reflectClassNeeded(className: string): boolean {
+    return this.reflectAll || this.reflectClasses.has(className);
+  }
+
+  /** The static type of a dispatch site's receiver, through the `dynFrom`
+   * boundary the helper parameter sits behind. */
+  private staticReceiverType(receiver: IrExpr): IrType {
+    let value = receiver;
+    for (let steps = 0; steps < 8; steps++) {
+      if (value.kind === "dynFrom") value = value.value;
+      else if (value.kind === "seqExpr") value = value.result;
+      else break;
+    }
+    return value.type;
+  }
+
+  /** Records the static type of a property dispatch site's receiver. The
+   * dispatch helper is shared by every site with the same name and write
+   * mode, so one dynamic or untyped receiver keeps every class branch. */
+  private noteDispatchReceiver(
+    dispatch: Pick<PropertyDispatch, "receiverTypes" | "receiverOpen">,
+    type: IrType,
+  ): void {
+    const value: IrType = type;
+    // The receiver a dispatch helper takes is a DYN parameter; the site's
+    // static type is the value the conversion wrapped.
+    if (value.kind === "dyn" || value.kind === "jsval") {
+      dispatch.receiverOpen = true;
+      return;
+    }
+    dispatch.receiverTypes ??= new Map();
+    dispatch.receiverTypes.set(typeKey(value), value);
+  }
+
+  /** Whether a dispatch helper's sites can receive an instance of
+   * `className` (or a subclass of it). An unrecognized receiver keeps the
+   * branch. */
+  private dispatchReceivesClass(
+    lowerer: Lowerer,
+    dispatch: Pick<PropertyDispatch, "receiverTypes" | "receiverOpen">,
+    className: string,
+  ): boolean {
+    if (dispatch.receiverOpen === true) return true;
+    const types = dispatch.receiverTypes;
+    if (types === undefined || types.size === 0) return true;
+    const seen = new Set<string>();
+    const holds = (type: IrType): boolean => {
+      const key = typeKey(type);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      switch (type.kind) {
+        case "object":
+          return type.className === className || lowerer.isSubclassOf(className, type.className);
+        // An Array (or other built-in) subclass instance keeps the built-in's
+        // static type; the class branches answer its getters and methods.
+        case "array":
+        case "map":
+        case "set":
+        case "promise":
+        case "bytes":
+          return true;
+        case "union":
+          return (lowerer.unions.get(type.unionId)?.arms ?? []).some(holds);
+        default:
+          return false;
+      }
+    };
+    for (const type of types.values()) if (holds(type)) return true;
+    return false;
   }
 
   /** propertyReceivers results by mode, with the class graph they were
@@ -9597,8 +10024,18 @@ export class ClassDynamicDispatch {
             const prototypeMethod =
               info.extendsArray === undefined &&
               observedPrototypeMethod(lowerer, info, name, loc, receiver);
-            // Selecting the method must not give the object own storage.
-            const bag = this.branchPropertyBag(lowerer, info, receiver, false, loc);
+            // Selecting the method must not give the object own storage. A
+            // string key is looked up through the chain (dyn.hasKey, then a
+            // read with the instance as receiver), so an instance without
+            // own properties reads its prototype instead of a fresh bag.
+            const bag = this.branchPropertyBag(
+              lowerer,
+              info,
+              receiver,
+              false,
+              loc,
+              info.extendsArray === undefined && !symbol,
+            );
             const key: IrExpr = symbol ?? { kind: "strLit", value: name, type: STRING, loc };
             body.push({
               kind: "if",

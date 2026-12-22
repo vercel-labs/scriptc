@@ -756,6 +756,15 @@ function hasUseStrictPrologue(
  * the arrow's own async-ness), while the arrow's PARAMETERS keep the
  * context's [Await].
  *
+ * [Await] is not the whole rule, because the goal symbol reserves the word
+ * on its own: 12.7.2 lists `await` as a ReservedWord and leaves its
+ * exceptions to 13.1, where 13.1.1 makes `Identifier : IdentifierName but
+ * not ReservedWord` a Syntax Error whenever the goal symbol is Module. So in
+ * module code `await` cannot be an Identifier in ANY position: the scopes
+ * above reset [Await] without unreserving the word, which is why Node
+ * refuses a `var await` inside a plain function, an arrow body or a field
+ * initializer in a `.mjs` file it accepts in a `.cjs` one.
+ *
  * tsc accepts every one of these positions, so nothing in the checker's
  * gate rejects them; Node's parser does (`var await = 1` in an async
  * function is "Unexpected reserved word"), and the position a negative
@@ -766,9 +775,10 @@ function hasUseStrictPrologue(
  * await {}`, `function await() {}`, `import { x as await }` and `export
  * { await }` are errors exactly where that context reserves the word. The
  * IdentifierName positions stay open — `o.await`, `{ await: 1 }`, `class C
- * { await() {} }` are ordinary JavaScript — as do the labels' identifier slots
- * only where [Await] is false (`await: for (;;) break await;` is legal in
- * sloppy script code and a Syntax Error inside an async function). */
+ * { await() {} }`, and the namespace `export * as await from "./m"` — as do
+ * the labels' identifier slots only where [Await] is false and the goal is
+ * Script (`await: for (;;) break await;` is legal in sloppy script code, and
+ * a Syntax Error inside an async function or anywhere in module code). */
 function checkAwaitIdentifier(
   node: ts.Node,
   diags: ScrDiagnostic[],
@@ -781,15 +791,25 @@ function checkAwaitIdentifier(
     diags,
     AWAIT_IS_RESERVED,
     node,
-    "'await' is an operator in this context, not an identifier: an async function body or parameter list, a class static block, and a module's top level parse it as the await keyword",
+    "'await' is an operator in this context, not an identifier: an async function body or parameter list, a class static block, and a module's top level parse it as the await keyword, and module code reserves it everywhere",
   );
 }
 
-/** The [Await] parameter of the context `node` sits in. */
+/** Whether `await` is a ReservedWord at `node`: the Module goal reserves it
+ * in every position an Identifier reaches, and the Script goal only where
+ * [Await] is passed down. */
 function awaitIsReservedAt(node: ts.Node, isModuleCode: (sf: ts.SourceFile) => boolean): boolean {
+  // Under the Module goal symbol `await` is a ReservedWord in every position
+  // an Identifier reaches: 13.1.1 makes the Identifier phrase, and the
+  // `await` spellings of IdentifierReference and BindingIdentifier, a Syntax
+  // Error whenever the goal symbol is Module, so a scope that resets [Await]
+  // does not make it an identifier: Node refuses
+  // `function f() { var await = 1; }` in a module. The [Await] walk below is
+  // therefore the Script goal's answer, and module code answers here.
+  if (isModuleCode(ts.getSourceFileOfNode(node))) return true;
   let child: ts.Node = node;
   for (let n: ts.Node | undefined = node.parent; n !== undefined; child = n, n = n.parent) {
-    if (ts.isSourceFile(n)) return isModuleCode(n);
+    if (ts.isSourceFile(n)) return false;
     if (ts.isClassStaticBlockDeclaration(n)) return true;
     if (ts.isPropertyDeclaration(n)) {
       // A field initializer is its own function-like scope with Await=false;
@@ -853,6 +873,10 @@ function isIdentifierNamePosition(node: ts.Identifier): boolean {
   // `import { x as await }` bind a BindingIdentifier.
   if (ts.isImportSpecifier(parent)) return parent.propertyName === node;
   if (ts.isExportSpecifier(parent)) return exportSpecifierIsIdentifierName(parent, node);
+  // `export * as await from "./m"` spells the re-exported namespace with a
+  // ModuleExportName, an IdentifierName, so the module goal leaves it open
+  // even though the same position accepts no binding.
+  if (ts.isNamespaceExport(parent) && parent.name === node) return true;
   // A destructuring rename's property name is an IdentifierName; its binding
   // name (`{ await: x }` vs `{ await }`) is a BindingIdentifier and is not.
   if (ts.isBindingElement(parent) && parent.propertyName === node) return true;

@@ -24,6 +24,13 @@ export const processSignatures = defineLibFnSignatures({
    * exits while any exist; ticks scheduled from 'exit' listeners never
    * run (Node). The enqueue itself never throws. */
   "process.nextTick": { argTypes: [{ kind: "func", params: [], ret: VOID }], result: VOID },
+  /** process.dlopen(module, filename[, flags]) — load a Node-API addon. The
+   * module and filename are checked-dynamic because Node's own loader
+   * converts any value (ToObject/ToString) before failing; `argc` is the
+   * source argument count, which distinguishes a missing argument
+   * (ERR_MISSING_ARGS) from an explicit undefined one. The runtime
+   * implements Node's validation order and errors exactly (scr_napi.c). */
+  "process.dlopen": { argTypes: [DYN, DYN, DYN, F64], result: VOID },
   /** The process introspection statics. uptime: seconds since the
    * binary's own start (fractional — a load-time monotonic anchor).
    * availableMemory/constrainedMemory: libuv's numbers (free-ish bytes;
@@ -298,8 +305,8 @@ export const processSignatures = defineLibFnSignatures({
    * (name, lts, sourceUrl, headersUrl, and libUrl on Windows). +1. */
   "process.release": { argTypes: [], result: DYN },
   /** process.features: the stable object of Node's feature flags with a
-   * compiled binary's values (the lowering's PROCESS_FEATURES table, in
-   * Node's key order). +1. */
+   * compiled binary's values, in Node's key order (scr_process_features).
+   * +1. */
   "process.features": { argTypes: [], result: DYN },
   /** process.execPath: the compiled binary's own resolved absolute path
    * (one interned string, +1 per read) — the honest answer where Node's
@@ -398,6 +405,10 @@ export const processSignatures = defineLibFnSignatures({
   "process.offUncaughtException": { argTypes: [DYN, BOOL], result: VOID },
   "process.onUnhandledRejection": { argTypes: [DYN, BOOL], result: VOID },
   "process.offUnhandledRejection": { argTypes: [DYN], result: VOID },
+  /** process.on/once/off('worker', fn): the listeners each created Worker
+   * is delivered to, on the nextTick Node's constructor queues. */
+  "process.onWorker": { argTypes: [DYN, BOOL], result: VOID },
+  "process.offWorker": { argTypes: [DYN], result: VOID },
   /** process.on/once/off('rejectionHandled', fn): the sibling registry.
    * A handler attached after unhandledRejection delivery fires the event
    * once. Dispatch is synchronous at the attach, with the promise,
@@ -418,6 +429,8 @@ export const processSignatures = defineLibFnSignatures({
    * then the listeners. */
   "process.onWarning": { argTypes: [DYN], result: VOID },
   "process.offWarning": { argTypes: [DYN], result: VOID },
+  "process.onWorkerMessage": { argTypes: [DYN, BOOL], result: VOID },
+  "process.offWorkerMessage": { argTypes: [DYN], result: VOID },
   /** process.emit(event, ...args): Node's EventEmitter emit on process,
    * for the events whose listeners cross as checked-dynamic callbacks. The
    * event name and its argument vector arrive as checked values; the
@@ -476,6 +489,17 @@ export const processSignatures = defineLibFnSignatures({
    * ("process.stdin.setRawMode is not a function") — the may-throw seed
    * carries it. */
   "process.stdinSetRawMode": { argTypes: [BOOL], result: VOID },
+  /** process.stdin.setRawMode(mode) where mode is a string value: 'raw' and
+   * 'io' name a mode, and every other string is Node's catchable
+   * ERR_INVALID_ARG_VALUE TypeError. */
+  "process.stdinSetRawModeNamed": { argTypes: [STRING], result: VOID },
+  /** The same call through an untyped receiver: a string value as above, and
+   * anything else by Node's truthiness. */
+  "process.stdinSetRawModeValue": { argTypes: [DYN], result: VOID },
+  /** process.stdin.rawMode: Node's false, 'raw' or 'io', and undefined on a
+   * pipe-backed stdin, as the module's interned union of those three. Never
+   * throws. */
+  "process.stdinRawMode": { argTypes: [], result: VOID },
   /** process.config: the frozen build-description object. */
   "process.configValue": { argTypes: [], result: DYN },
 });

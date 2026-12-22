@@ -296,6 +296,7 @@ struct ScrPromise {
       void *ctx;
     };
     size_t job_at;
+    ScrDyn *traced;
   } *cbs;
   size_t ncbs, cbs_cap;
 };
@@ -440,8 +441,14 @@ static void scr_promise_add_waiter(ScrPromise *p, ScrFiber *f) {
 
 /* A native reaction's steps (scr_promise_react): the callback waiter
  * without a destination. */
-static void scr_promise_reaction_drop(struct ScrPromiseCbWaiter *cb) {
+static void scr_promise_reaction_free_ctx(struct ScrPromiseCbWaiter *cb) {
   if (cb->reaction->drop) cb->reaction->drop(cb->ctx);
+}
+
+static void scr_promise_reaction_drop(struct ScrPromiseCbWaiter *cb) {
+  scr_promise_reaction_free_ctx(cb);
+  scr_dyn_release(cb->traced);
+  cb->traced = NULL;
 }
 
 static void scr_promise_reaction_run(struct ScrPromiseCbWaiter *cb, ScrPromise *src) {
@@ -467,7 +474,14 @@ static void scr_promise_trace(void *o, ScrTraceVisit visit, void *ctx) {
       p->trace_fn) {
     visit(p->payload, ctx);
   }
-  for (size_t i = 0; i < p->ncbs; i++) visit(p->cbs[i].dst, ctx);
+  for (size_t i = 0; i < p->ncbs; i++) {
+    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
+      if (p->cbs[i].reaction->traced) visit(p->cbs[i].ctx, ctx);
+    } else {
+      visit(p->cbs[i].dst, ctx);
+    }
+    if (p->cbs[i].traced) visit(p->cbs[i].traced, ctx);
+  }
 }
 
 /* Teardown for the collector: release the payload only when the trace does
@@ -492,8 +506,9 @@ static void scr_promise_gcfree(void *o) {
    * is reachable only through them) — release like the untraced payload
    * above; the cb destinations stay untouched (trace visits them). */
   for (size_t i = 0; i < p->ncbs; i++) {
-    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) scr_promise_reaction_drop(&p->cbs[i]);
-    else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
+    if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
+      if (!p->cbs[i].reaction->traced) scr_promise_reaction_free_ctx(&p->cbs[i]);
+    } else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
   }
   scr_promise_free_side(p);
   if (p->cbs) free(p->cbs);
@@ -1027,6 +1042,12 @@ _Static_assert(offsetof(ScrCtx, fpr) == 104, "scr_ctx_swap's AArch64 register-fi
 extern void scr_ctx_swap(ScrCtx *from, ScrCtx *to);
 #endif
 
+typedef struct {
+  double id;
+  double trigger;
+  bool tracked;
+} ScrAsyncPromCapture;
+
 struct ScrFiber {
 #ifdef SCR_WORKERS
   struct ScrFiber *context_next;
@@ -1101,6 +1122,8 @@ struct ScrFiber {
   struct ScrFiber *awaiter;
   /* This fiber was parked by such a child; set before the switch away. */
   bool await_parked;
+  ScrPromise *wake_promise;
+  ScrAsyncPromCapture wake_capture;
   /* A stackless body spawned for a direct await (scr_async_spawn_direct):
    * its promise lives in the same block (ScrDirectFiber) and nothing else
    * sees it. Once the awaiting coroutine suspends it is direct_awaiter, the
@@ -1112,6 +1135,12 @@ struct ScrFiber {
    * or its end), the AsyncLocalStorage slot of the execution that spawned
    * it; NULL afterwards (scr_als_prefix_end). */
   ScrAlsCtx **prefix_slot;
+#ifdef SCR_WASM_FIBER_STATE
+  /* The WebAssembly unit's record for Wasm this fiber runs (scr_wasm.c):
+   * its trap stack, externref keeps and stack limit. Created on the first
+   * entry into Wasm, released by scr_fiber_destroy. */
+  void *wasm_state;
+#endif
 #ifdef SCR_ASAN_FIBERS
   void *fake_stack;
   /* Live stackless async fibers (scr_async_spawn_stackless) form a list
@@ -1132,10 +1161,17 @@ SCR_TL const ScrAsyncHookOps *scr_async_hook_ops = NULL;
 typedef struct {
   double id;
   double trigger;
+  ScrDyn *resource;
 } ScrAsyncIds;
 static SCR_TL double scr_async_id_counter = 1;
 static SCR_TL double scr_async_exec_id_value = 1;
 static SCR_TL double scr_async_exec_trigger_value = 0;
+static SCR_TL ScrDyn *scr_async_exec_resource_value = NULL;
+static SCR_TL ScrPromise *scr_async_exec_promise_value = NULL;
+
+ScrDyn *scr_async_execution_resource(void) { return scr_async_exec_resource_value; }
+
+ScrPromise *scr_async_execution_promise(void) { return scr_async_exec_promise_value; }
 
 double scr_async_next_id(void) { return ++scr_async_id_counter; }
 
@@ -1147,19 +1183,55 @@ ScrAsyncExecState scr_async_exec_enter(double id, double trigger) {
   ScrAsyncExecState prev;
   prev.id = scr_async_exec_id_value;
   prev.trigger = scr_async_exec_trigger_value;
+  prev.resource = scr_async_exec_resource_value;
+  prev.promise = scr_async_exec_promise_value;
   scr_async_exec_id_value = id;
   scr_async_exec_trigger_value = trigger;
+  scr_async_exec_resource_value = NULL;
+  scr_async_exec_promise_value = NULL;
   return prev;
 }
 
 void scr_async_exec_leave(ScrAsyncExecState prev) {
   scr_async_exec_id_value = prev.id;
   scr_async_exec_trigger_value = prev.trigger;
+  scr_async_exec_resource_value = prev.resource;
+  scr_async_exec_promise_value = prev.promise;
 }
 
-static ScrAsyncIds *scr_async_track(const char *type, size_t type_len) {
+static ScrDyn *scr_async_kind_resource(void) {
+  return scr_async_hook_ops != NULL ? scr_dyn_new_obj() : NULL;
+}
+
+static ScrDyn *scr_async_tick_callback_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  ((void (*)(ScrClosure *))clo->fn)(clo);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static ScrDyn *scr_async_tick_resource(ScrClosure *cb) {
+  if (scr_async_hook_ops == NULL) return NULL;
+  ScrDyn *resource = scr_dyn_new_obj();
+  if (cb == NULL) return resource;
+  ScrDyn *callback =
+      scr_dyn_new_func(scr_closure_retain(cb), scr_async_tick_callback_call, 0, "()", "callback");
+  scr_dyn_obj_set(resource, "callback", 8, callback);
+  scr_dyn_obj_set(resource, "args", 4, scr_dyn_undefined());
+  return resource;
+}
+
+static void scr_async_ids_free(ScrAsyncIds *ids) {
+  scr_dyn_release(ids->resource);
+  free(ids);
+}
+
+static ScrAsyncIds *scr_async_track(const char *type, size_t type_len, ScrDyn *resource) {
   const ScrAsyncHookOps *ops = scr_async_hook_ops;
-  if (ops == NULL) return NULL;
+  if (ops == NULL || resource == NULL) {
+    scr_dyn_release(resource);
+    return NULL;
+  }
   ScrAsyncIds *ids = malloc(sizeof *ids);
   if (ids == NULL) {
     fputs("scriptc: out of memory\n", stderr);
@@ -1167,11 +1239,8 @@ static ScrAsyncIds *scr_async_track(const char *type, size_t type_len) {
   }
   ids->id = scr_async_next_id();
   ids->trigger = scr_async_exec_id_value;
-  if (ops->init != NULL) {
-    ScrDyn *resource = scr_dyn_new_obj(); /* the runtime's kinds carry no object */
-    ops->init(ids->id, type, type_len, ids->trigger, resource);
-    scr_dyn_release(resource);
-  }
+  ids->resource = resource;
+  if (ops->init != NULL) ops->init(ids->id, type, type_len, ids->trigger, resource);
   return ids;
 }
 
@@ -1179,6 +1248,7 @@ static ScrAsyncExecState scr_async_fire_begin(ScrAsyncIds *ids) {
   ScrAsyncExecState prev = {0, 0};
   if (ids == NULL) return prev;
   prev = scr_async_exec_enter(ids->id, ids->trigger);
+  scr_async_exec_resource_value = ids->resource;
   const ScrAsyncHookOps *ops = scr_async_hook_ops;
   if (ops != NULL && ops->before != NULL) ops->before(ids->id);
   return prev;
@@ -1190,7 +1260,7 @@ static void scr_async_fire_end(ScrAsyncIds *ids, ScrAsyncExecState prev, bool de
   if (ops != NULL && ops->after != NULL) ops->after(ids->id);
   scr_async_exec_leave(prev);
   if (destroy && ops != NULL && ops->destroy != NULL) ops->destroy(ids->id);
-  free(ids);
+  scr_async_ids_free(ids);
 }
 
 /* The after hook alone: the timer loop decides destruction after it runs, so
@@ -1207,7 +1277,7 @@ static void scr_async_fire_destroy(ScrAsyncIds *ids) {
   if (ids == NULL) return;
   const ScrAsyncHookOps *ops = scr_async_hook_ops;
   if (ops != NULL && ops->destroy != NULL) ops->destroy(ids->id);
-  free(ids);
+  scr_async_ids_free(ids);
 }
 
 static void scr_async_fire_end_keep(ScrAsyncIds *ids, ScrAsyncExecState prev) {
@@ -1221,7 +1291,7 @@ static void scr_async_fire_cancel(ScrAsyncIds *ids) {
   if (ids == NULL) return;
   const ScrAsyncHookOps *ops = scr_async_hook_ops;
   if (ops != NULL && ops->destroy != NULL) ops->destroy(ids->id);
-  free(ids);
+  scr_async_ids_free(ids);
 }
 
 /* ── PROMISE resources of node:async_hooks ────────────────────────────
@@ -1323,9 +1393,9 @@ static ScrAsyncPromEntry *scr_async_prom_find(const ScrPromise *p) {
   if (scr_async_proms_cap == 0) return NULL;
   size_t at = scr_async_prom_home(p);
   /* Bounded by the capacity: a table of live entries and tombstones can
-   * have no empty bucket left, and an absent key is ordinary (a directly
-   * awaited promise is not registered), so an unbounded probe would wrap
-   * forever on the event-loop thread. */
+   * have no empty bucket left, and an absent key is ordinary (a promise
+   * created while no hook was active is not registered), so an unbounded
+   * probe would wrap forever on the event-loop thread. */
   for (size_t probes = 0; probes < scr_async_proms_cap; probes++) {
     ScrAsyncPromEntry *e = &scr_async_proms[at];
     if (e->key == p) return e;
@@ -1376,7 +1446,7 @@ static void scr_async_prom_init(ScrPromise *p) {
   double trigger = scr_async_exec_id_value;
   scr_async_prom_insert(p, id, trigger);
   if (ops->init != NULL) {
-    ScrDyn *resource = scr_dyn_new_obj();
+    ScrDyn *resource = ops->box_promise != NULL ? ops->box_promise(p) : NULL;
     ops->init(id, "PROMISE", 7, trigger, resource);
     scr_dyn_release(resource);
   }
@@ -1402,7 +1472,7 @@ typedef struct {
 } ScrAsyncPromScope;
 
 static ScrAsyncPromScope scr_async_prom_scope_enter(ScrPromise *p) {
-  ScrAsyncPromScope scope = {{0, 0}, 0, false};
+  ScrAsyncPromScope scope = {{0, 0, NULL, NULL}, 0, false};
   const ScrAsyncHookOps *ops = scr_async_hook_ops;
   if (ops == NULL) return scope;
   ScrAsyncPromEntry *e = scr_async_prom_find(p);
@@ -1410,7 +1480,30 @@ static ScrAsyncPromScope scr_async_prom_scope_enter(ScrPromise *p) {
   scope.prev = scr_async_exec_enter(e->id, e->trigger);
   scope.id = e->id;
   scope.tracked = true;
+  scr_async_exec_promise_value = p;
   if (ops->before != NULL) ops->before(e->id);
+  return scope;
+}
+
+static ScrAsyncPromCapture scr_async_prom_scope_capture(const ScrPromise *p) {
+  ScrAsyncPromCapture captured = {0, 0, false};
+  if (scr_async_hook_ops == NULL) return captured;
+  ScrAsyncPromEntry *e = scr_async_prom_find(p);
+  if (e == NULL) return captured;
+  captured.id = e->id;
+  captured.trigger = e->trigger;
+  captured.tracked = true;
+  return captured;
+}
+
+static ScrAsyncPromScope scr_async_prom_scope_enter_captured(ScrAsyncPromCapture captured) {
+  ScrAsyncPromScope scope = {{0, 0, NULL, NULL}, 0, false};
+  const ScrAsyncHookOps *ops = scr_async_hook_ops;
+  if (ops == NULL || !captured.tracked) return scope;
+  scope.prev = scr_async_exec_enter(captured.id, captured.trigger);
+  scope.id = captured.id;
+  scope.tracked = true;
+  if (ops->before != NULL) ops->before(captured.id);
   return scope;
 }
 
@@ -1640,6 +1733,20 @@ ScrDyn *scr_als_peek(double id) {
 
 static SCR_TL ScrCtx scr_loop_ctx; /* the main stack (scheduler home) */
 static SCR_TL ScrFiber *scr_current = NULL;
+
+/* Makes `f` the current fiber and binds the state that follows it. Every
+ * change of scr_current goes through here, including the manual restores a
+ * spawner makes after a switch back (the switch targeted NULL, the main
+ * stack): the WebAssembly unit keeps each stack's trap entries, externref
+ * keeps and stack limit in a record of its own, created on that stack's
+ * first entry into Wasm. */
+static void scr_current_set(ScrFiber *f) {
+  scr_current = f;
+#ifdef SCR_WASM_FIBER_STATE
+  scr_wasm_fiber_enter(f != NULL ? &f->wasm_state : NULL);
+#endif
+}
+
 /* A finished fiber whose last switch went to the loop (scr_resume_fiber). */
 static SCR_TL ScrFiber *scr_loop_reap = NULL;
 static SCR_TL long scr_fibers_live = 0;
@@ -2040,6 +2147,17 @@ double scr_now_ms(void) {
   return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+static void scr_wait_async_fulfill(ScrPromise *promise, bool notified) {
+  scr_promise_fulfill_str(promise,
+                          scr_str_new(notified ? "ok" : "timed-out", notified ? 2 : 9));
+}
+
+static const ScrWaitAsyncHooks scr_wait_async_hooks_impl = {
+    scr_promise_new, scr_promise_retain, scr_promise_release, scr_wait_async_fulfill, scr_now_ms,
+};
+
+const ScrWaitAsyncHooks *scr_wait_async_hooks = &scr_wait_async_hooks_impl;
+
 /* The loop's sleep to its next timer when nothing else can wake it. macOS
  * gives nanosleep the timer slack of the thread's QoS class: a 5 ms sleep
  * takes about 38 ms at utility QoS and 180 ms at background QoS, which is
@@ -2242,14 +2360,25 @@ static SCR_TL bool scr_timer_warned_negative = false;
 static SCR_TL bool scr_timer_warned_nan = false;
 SCR_TL int scr_timer_mocked_apis = 0;
 
-static void scr_timer_warn_tick(ScrClosure *self) {
+/* process.emitWarning's string form on the next tick: the 'warning'
+ * listeners see it through the process-warning hook when that unit is
+ * linked, and the default report prints it otherwise. Shared with units
+ * that warn but need not link the dyn unit (the events unit's
+ * experimental-feature warnings). */
+static void scr_warning_string_tick(ScrClosure *self) {
   ScrStr *name = (ScrStr *)scr_box_get_ref(self->caps[0]);
   ScrStr *message = (ScrStr *)scr_box_get_ref(self->caps[1]);
+  /* Node's queued doEmitWarning emits the 'warning' event, so a
+   * process.emitWarning replacement installed after the warning was queued
+   * does not see it: the delivery below skips the replacement. */
+  scr_warning_queued_delivery = true;
   if (scr_warning_emit_hook) {
     char type[32];
     snprintf(type, sizeof type, "%.*s", (int)name->len, name->data);
     scr_warning_emit_hook(type, NULL, message);
-  } else {
+  } else if (!scr_env_no_warnings()) {
+    /* NODE_NO_WARNINGS=1 leaves out the default report, while the
+     * 'warning' listeners still run (Node's onWarning rule). */
     scr_stdout_settle();
     fflush(stdout);
     fprintf(stderr, "(node:%ld) %.*s: %.*s\n", (long)scr_process_pid(), (int)name->len, name->data,
@@ -2259,8 +2388,29 @@ static void scr_timer_warn_tick(ScrClosure *self) {
       fputs("(Use `node --trace-warnings ...` to show where the warning was created)\n", stderr);
     }
   }
+  scr_warning_queued_delivery = false;
   scr_str_release(name);
   scr_str_release(message);
+}
+
+/* Queues one process.emitWarning(message, { type }); `message` moves in. */
+/* Set by the warning-replacement unit (scr_async_dyn.c) when the program
+ * replaced process.emitWarning: a runtime warning then calls the program's
+ * own function synchronously, as Node's internals do, so a throw reaches the
+ * caller; the default emission stays on the next tick. */
+bool (*scr_warning_emit_sync_hook)(const char *type, ScrStr *message) = NULL;
+
+void scr_warning_emit_string_next_tick(const char *type, ScrStr *message) {
+  if (scr_warning_emit_sync_hook != NULL && scr_warning_emit_sync_hook(type, message)) {
+    scr_str_release(message);
+    return;
+  }
+  ScrClosure *tick = scr_closure_new((void *)&scr_warning_string_tick, 2);
+  tick->caps[0] = scr_box_new(SCR_BOX_STR);
+  scr_box_set_ref(tick->caps[0], scr_str_new(type, strlen(type)));
+  tick->caps[1] = scr_box_new(SCR_BOX_STR);
+  scr_box_set_ref(tick->caps[1], message);
+  scr_next_tick(tick);
 }
 
 double scr_timer_user_delay(double after, double kind) {
@@ -2291,19 +2441,14 @@ double scr_timer_user_delay(double after, double kind) {
   ScrStr *message = scr_str_concat(number, suffix);
   scr_str_release(number);
   scr_str_release(suffix);
-  ScrClosure *tick = scr_closure_new((void *)&scr_timer_warn_tick, 2);
-  tick->caps[0] = scr_box_new(SCR_BOX_STR);
-  scr_box_set_ref(tick->caps[0], scr_str_new(type, strlen(type)));
-  tick->caps[1] = scr_box_new(SCR_BOX_STR);
-  scr_box_set_ref(tick->caps[1], message);
-  scr_next_tick(tick);
+  scr_warning_emit_string_next_tick(type, message);
   return after;
 }
 
 void scr_set_timeout(ScrClosure *cb, double ms) {
   ms = scr_timer_coerce_ms(ms);
   ScrTimer t = {scr_now_ms() + ms, scr_timer_seq++, cb /* ownership moves in */, 0, 0, true, ms,
-                scr_async_track("Timeout", 7)};
+                scr_async_track("Timeout", 7, scr_async_kind_resource())};
   scr_timer_push(t);
 }
 
@@ -2383,7 +2528,7 @@ double scr_set_interval(ScrClosure *cb, double ms) {
   ms = scr_timer_coerce_ms(ms); /* Node's clamp-and-trunc, like setTimeout */
   unsigned long id = scr_interval_next_id++;
   ScrTimer t = {scr_now_ms() + ms, scr_timer_seq++, cb /* ownership moves in */, ms, id, true, ms,
-                scr_async_track("Timeout", 7)};
+                scr_async_track("Timeout", 7, scr_async_kind_resource())};
   scr_timer_push(t);
   return (double)id;
 }
@@ -2395,7 +2540,7 @@ double scr_set_timeout_handle(ScrClosure *cb, double ms) {
   ms = scr_timer_coerce_ms(ms);
   unsigned long id = scr_interval_next_id++;
   ScrTimer t = {scr_now_ms() + ms, scr_timer_seq++, cb /* ownership moves in */, 0, id, true, ms,
-                scr_async_track("Timeout", 7)};
+                scr_async_track("Timeout", 7, scr_async_kind_resource())};
   scr_timer_push(t);
   return (double)id;
 }
@@ -2558,10 +2703,14 @@ static ScrClosure *scr_als_bind(ScrClosure *cb /*moves*/);
 /* A tick runs with the AsyncLocalStorage context active when it was
  * queued, as Node's process.nextTick does. */
 void scr_next_tick(ScrClosure *cb /*moves*/) {
+  if (scr_process_exiting()) {
+    scr_closure_release(cb);
+    return;
+  }
   ScrNtick *t = scr_mem_calloc(sizeof *t);
   if (!t) scr_oom();
   t->cb = scr_als_bind(cb);
-  t->async_ids = scr_async_track("TickObject", 10);
+  t->async_ids = scr_async_track("TickObject", 10, scr_async_tick_resource(t->cb));
 #ifdef SCR_NODE_ISLANDS
   if (scr_loop_hosted != NULL) {
     scr_hosted_tick(t);
@@ -2595,7 +2744,7 @@ void scr_process_write_callback(ScrClosure *cb /*moves*/, ScrFsRenameFn fn) {
 
 /* A raw marker's hook, plus what to release instead when teardown drops the
  * marker before it runs (NULL: the marker owns nothing). */
-static void scr_next_tick_raw_owned(void (*fn)(void), void (*cancel)(void)) {
+void scr_next_tick_raw_owned(void (*fn)(void), void (*cancel)(void)) {
   ScrNtick *t = scr_mem_calloc(sizeof *t);
   if (!t) scr_oom();
   t->raw = fn;
@@ -2698,7 +2847,29 @@ void scr_nticks_teardown(void) {
   if (scr_raw_tick_teardown_hook != NULL) scr_raw_tick_teardown_hook();
 }
 
+/* One dequeued tick (released here): its callback runs between the tracked
+ * resource's hooks, which also destroy it. The runtime's own queue drain and
+ * the hosted dispatch on Node's loop both run a tick this way. */
+static void scr_ntick_run(ScrNtick *t) {
+  ScrClosure *cb = t->cb;
+  ScrFsRenameFn error_cb = t->error_cb;
+  void (*raw)(void) = t->raw;
+  ScrAsyncIds *async_ids = t->async_ids;
+  scr_mem_free(t);
+  if (cb) {
+    ScrAsyncExecState async_prev = scr_async_fire_begin(async_ids);
+    if (error_cb) error_cb(cb, NULL);
+    else ((void (*)(ScrClosure *))cb->fn)(cb);
+    scr_async_fire_end(async_ids, async_prev, true);
+    scr_closure_release(cb);
+  } else {
+    raw();
+  }
+}
+
 static void scr_immediates_teardown(void);
+static SCR_TL void (**scr_check_raw)(void) = NULL;
+static SCR_TL size_t scr_check_raw_head = 0, scr_check_raw_len = 0, scr_check_raw_cap = 0;
 void scr_timers_teardown(void) {
 #ifdef SCR_NODE_ISLANDS
   scr_hosted_teardown();
@@ -2711,6 +2882,12 @@ void scr_timers_teardown(void) {
   scr_timer_slots_cap = scr_timer_slots_len = 0;
   scr_immediates_teardown();
   scr_nticks_teardown();
+  free(scr_check_raw);
+  scr_check_raw = NULL;
+  scr_check_raw_head = scr_check_raw_len = scr_check_raw_cap = 0;
+  /* Pending Atomics.waitAsync waiters hold no loop reference: Node exits
+   * with their promises unresolved. */
+  scr_atomics_waitasync_teardown();
 }
 
 void scr_clear_interval(double handle) {
@@ -2738,6 +2915,36 @@ void scr_clear_interval(double handle) {
     scr_async_fire_cancel(async_ids);
     scr_closure_release(cb);
   }
+}
+
+void scr_set_check_raw(void (*fn)(void)) {
+#ifdef SCR_NODE_ISLANDS
+  if (scr_loop_hosted != NULL) {
+    scr_next_tick_raw(fn);
+    return;
+  }
+#endif
+  if (scr_check_raw_len == scr_check_raw_cap) {
+    scr_check_raw_cap = scr_check_raw_cap ? scr_check_raw_cap * 2 : 4;
+    scr_check_raw = realloc(scr_check_raw, scr_check_raw_cap * sizeof *scr_check_raw);
+    if (!scr_check_raw) scr_oom();
+  }
+  scr_check_raw[scr_check_raw_len++] = fn;
+}
+
+static void scr_check_raw_flush(void) {
+  const size_t end = scr_check_raw_len;
+  while (scr_check_raw_head < end) {
+    void (*fn)(void) = scr_check_raw[scr_check_raw_head++];
+    fn();
+    if (scr_check_raw_len < end) break;
+  }
+  if (scr_check_raw_head > scr_check_raw_len) scr_check_raw_head = scr_check_raw_len;
+  const size_t remaining = scr_check_raw_len - scr_check_raw_head;
+  if (remaining > 0)
+    memmove(scr_check_raw, scr_check_raw + scr_check_raw_head, remaining * sizeof *scr_check_raw);
+  scr_check_raw_len = remaining;
+  scr_check_raw_head = 0;
 }
 
 /* ── immediates (Node's check phase) ──────────────────────────────────
@@ -2773,7 +2980,7 @@ double scr_set_immediate(ScrClosure *cb) {
    * slots of their own (Node queues them before this one, and they run
    * first). Tracking also may grow the queue, so the capacity check must
    * follow it, not precede it. */
-  ScrAsyncIds *async_ids = scr_async_track("Immediate", 9);
+  ScrAsyncIds *async_ids = scr_async_track("Immediate", 9, scr_async_kind_resource());
   if (scr_nimmediates == scr_immediates_cap) {
     scr_immediates_cap = scr_immediates_cap ? scr_immediates_cap * 2 : 16;
     scr_immediates = realloc(scr_immediates, scr_immediates_cap * sizeof *scr_immediates);
@@ -2943,7 +3150,7 @@ static void scr_switch(ScrCtx *from, ScrCtx *to, ScrFiber *to_fiber) {
     if (scr_node_stack_has(here)) scr_node_stack_low = here;
   }
 #endif
-  scr_current = to_fiber;
+  scr_current_set(to_fiber);
   scr_exc_swap_cell(to_fiber ? &to_fiber->exc : NULL);
   scr_als_active = to_fiber ? &to_fiber->als : &scr_als_main_slot;
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -3032,7 +3239,7 @@ void *scr_loop_nested_enter(void) {
   s->main_fake = scr_main_fake_stack;
   scr_main_fake_stack = NULL;
 #endif
-  scr_current = NULL;
+  scr_current_set(NULL);
   scr_exc_swap_cell(NULL);
   scr_als_active = &scr_als_main_slot;
   return s;
@@ -3044,7 +3251,7 @@ void scr_loop_nested_leave(void *save) {
 #ifdef SCR_ASAN_FIBERS
   scr_main_fake_stack = s->main_fake;
 #endif
-  scr_current = s->current;
+  scr_current_set(s->current);
   scr_exc_swap_cell(s->current ? &s->current->exc : NULL);
   scr_als_active = s->als;
   free(s);
@@ -3140,10 +3347,19 @@ static void scr_promise_all_settle(ScrAllState *st, ScrPromise *result, size_t i
   }
 }
 
-static inline void scr_promise_wake_one(ScrFiber *f) {
+static inline void scr_promise_wake_one(ScrPromise *p, ScrFiber *f) {
 #ifdef SCR_WORKERS
   f->waiting = NULL;
 #endif
+  scr_promise_release(f->wake_promise);
+  f->wake_promise = NULL;
+  f->wake_capture.id = 0;
+  f->wake_capture.trigger = 0;
+  f->wake_capture.tracked = false;
+  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
+    if (p->rc == SIZE_MAX) f->wake_capture = scr_async_prom_scope_capture(p);
+    else f->wake_promise = scr_promise_retain(p);
+  }
   scr_ready_push(f);
 }
 
@@ -3239,6 +3455,15 @@ void scr_promise_react(ScrPromise *p, const ScrPromiseReaction *reaction, void *
   scr_promise_cb_subscribe(p, cb);
 }
 
+void scr_promise_react_dyn(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx,
+                           ScrDyn *traced) {
+  struct ScrPromiseCbWaiter cb = {0};
+  cb.reaction = reaction;
+  cb.ctx = ctx;
+  cb.traced = traced;
+  scr_promise_cb_subscribe(p, cb);
+}
+
 void scr_promise_react_unmarked(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx) {
   struct ScrPromiseCbWaiter cb = {0};
   cb.reaction = reaction;
@@ -3276,26 +3501,10 @@ static void scr_promise_settle_wake_cbs(ScrPromise *p) {
   for (size_t i = 0; i < ncbs; i++) {
     const struct ScrPromiseCbWaiter *cb = &cbs[i];
     if (cb->job_at == SCR_CB_SYNC) continue;
-    if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
-      for (; w < cb->job_at && w < p->nwaiters; w++) {
-        ScrAsyncPromScope async_scope = scr_async_prom_scope_enter(p);
-        scr_promise_wake_one(p->waiters[w]);
-        scr_async_prom_scope_leave(async_scope);
-      }
-    } else {
-      for (; w < cb->job_at && w < p->nwaiters; w++) scr_promise_wake_one(p->waiters[w]);
-    }
+    for (; w < cb->job_at && w < p->nwaiters; w++) scr_promise_wake_one(p, p->waiters[w]);
     scr_promise_cb_queue(cb, p);
   }
-  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
-    for (; w < p->nwaiters; w++) {
-      ScrAsyncPromScope async_scope = scr_async_prom_scope_enter(p);
-      scr_promise_wake_one(p->waiters[w]);
-      scr_async_prom_scope_leave(async_scope);
-    }
-  } else {
-    for (; w < p->nwaiters; w++) scr_promise_wake_one(p->waiters[w]);
-  }
+  for (; w < p->nwaiters; w++) scr_promise_wake_one(p, p->waiters[w]);
   p->nwaiters = 0;
   for (size_t i = 0; i < ncbs; i++) {
     if (cbs[i].job_at == SCR_CB_SYNC) scr_promise_cb_run(&cbs[i], p);
@@ -3315,15 +3524,7 @@ static void scr_promise_settle_wake(ScrPromise *p) {
   if (p->ncbs != 0) {
     scr_promise_settle_wake_cbs(p);
   } else {
-    if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
-      for (size_t i = 0; i < p->nwaiters; i++) {
-        ScrAsyncPromScope async_scope = scr_async_prom_scope_enter(p);
-        scr_promise_wake_one(p->waiters[i]);
-        scr_async_prom_scope_leave(async_scope);
-      }
-    } else {
-      for (size_t i = 0; i < p->nwaiters; i++) scr_promise_wake_one(p->waiters[i]);
-    }
+    for (size_t i = 0; i < p->nwaiters; i++) scr_promise_wake_one(p, p->waiters[i]);
     p->nwaiters = 0;
   }
   if (p->state == SCR_PROM_REJECTED) scr_track_rejection(p);
@@ -3587,6 +3788,15 @@ int scr_promise_payload_kind(const ScrPromise *p) { return (int)p->payload_kind;
 bool scr_promise_is_rejected(const ScrPromise *p) { return p->state == SCR_PROM_REJECTED; }
 bool scr_promise_is_pending(const ScrPromise *p) { return p->state == SCR_PROM_PENDING; }
 bool scr_promise_payload_is_dyn(const ScrPromise *p) { return p->retain_fn == scr_dyn_retain_v; }
+
+/* Weak fallback for the gated dyn-promise unit (scr_async_dyn.c): always-linked
+ * callers such as fs.cp's promise filter resolve with a checked-dynamic value,
+ * and the unit's strong definition takes over whenever a program links it. */
+__attribute__((weak)) void scr_dyn_promise_resolve_with(ScrPromise *target, ScrDyn *value) {
+  scr_promise_fulfill_ref(target, scr_dyn_retain(value), scr_dyn_retain_v, scr_dyn_release_v,
+                          scr_dyn_trace_v);
+}
+
 double scr_promise_payload_num(const ScrPromise *p) { return p->f64; }
 bool scr_promise_payload_flag(const ScrPromise *p) { return p->b; }
 bool scr_promise_await_settled(ScrPromise *p) { return scr_await_settled(p); }
@@ -3756,7 +3966,14 @@ static void scr_fiber_destroy(ScrFiber *f) {
 #endif
 #endif
   scr_als_ctx_release(f->als);
+  scr_promise_release(f->wake_promise);
   if (f->region != NULL) atomic_load_explicit(&scr_region_fiber_hooks, memory_order_relaxed)->drop(f->region);
+#ifdef SCR_WASM_FIBER_STATE
+  /* The fiber can never run again: release the trap entries it kept and the
+   * references they held (an abandoned fiber's record goes with its stack
+   * and is never reached here). */
+  scr_wasm_fiber_state_free(f->wasm_state);
+#endif
 #if !defined(_WIN32) && !defined(__wasi__)
   scr_fiber_stack_free(f->stack, f->stack_size);
 #else
@@ -3806,12 +4023,12 @@ static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void 
   (void)awaiter;
   ScrFiber *spawner = scr_current;
   ScrAlsCtx **spawner_slot = scr_als_active;
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   entry(f, argpack); /* eager prefix; returns at suspend/final suspend */
   scr_als_prefix_end(f);
-  scr_current = spawner;
+  scr_current_set(spawner);
   scr_exc_swap_cell(spawner ? &spawner->exc : NULL);
   scr_als_active = spawner_slot;
   ScrPromise *result = scr_promise_retain(f->promise);
@@ -3849,7 +4066,7 @@ static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void 
    * too, or a fiber that eagerly spawned another keeps throwing/catching
    * against main's cell and completes with its own cell empty (a phantom
    * `undefined` rejection while the real payload leaks). */
-  scr_current = spawner;
+  scr_current_set(spawner);
   scr_exc_swap_cell(spawner ? &spawner->exc : NULL);
   scr_als_active = spawner_slot;
   if (awaited != NULL) {
@@ -3910,11 +4127,11 @@ static void scr_prefix_trampoline(void) {
   ScrFiber *f = scr_prefix_call.body;
   void (*entry)(ScrFiber *, void *) = scr_prefix_call.entry;
   void *argpack = scr_prefix_call.argpack;
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   entry(f, argpack);
-  scr_current = carrier;
+  scr_current_set(carrier);
   carrier->done = true; /* its stack is freed once the spawner is back */
   scr_switch(&carrier->ctx, carrier->return_to, NULL);
   /* unreachable */
@@ -3944,7 +4161,7 @@ typedef struct {
 
 /* Creates a stackless body's fiber and runs its eager prefix, which
  * returns at the first suspension or the end. A direct fiber's promise is
- * embedded and immortal (retains and releases skip it). */
+ * embedded (immortal) or, with a hook active, a tracked heap promise. */
 static ScrFiber *scr_spawn_stackless_fiber(void (*entry)(ScrFiber *, void *), void *argpack,
                                            bool direct) {
   ScrFiber *f;
@@ -3955,6 +4172,7 @@ static ScrFiber *scr_spawn_stackless_fiber(void (*entry)(ScrFiber *, void *), vo
     f->promise = &block->promise;
     f->promise->rc = SIZE_MAX;
     f->direct = true;
+    if (__builtin_expect(scr_async_hook_ops != NULL, 0)) f->promise = scr_promise_new();
   } else {
     f = scr_mem_calloc(sizeof *f);
     if (!f) scr_oom();
@@ -3983,13 +4201,13 @@ static ScrFiber *scr_spawn_stackless_fiber(void (*entry)(ScrFiber *, void *), vo
   } else
 #endif
   {
-    scr_current = f;
+    scr_current_set(f);
     scr_exc_swap_cell(&f->exc);
     scr_als_active = &f->als;
     entry(f, argpack); /* the eager prefix: returns at a suspension or the end */
   }
   scr_als_prefix_end(f);
-  scr_current = spawner;
+  scr_current_set(spawner);
   scr_exc_swap_cell(spawner ? &spawner->exc : NULL);
   scr_als_active = spawner_slot;
   return f;
@@ -4217,6 +4435,22 @@ static void scr_await_park(ScrPromise *p) {
   /* Resumed by the loop: return_to must now point at the loop's context. */
 }
 
+/* A stackless async body's await. A pending promise owns the continuation
+ * through its waiter list. A settled one (or a non-promise operand) takes
+ * one microtask turn on the READY queue, except where scr_await_yield
+ * continues a fiber in place: resumed by the loop's drain with nothing
+ * else queued, this body is the very next job either way. The WASI
+ * preparation calls it for a settled promise, so both targets need it. */
+static void scr_coro_hop_push(ScrFiber *self) {
+  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
+    ScrPromise *hop = scr_promise_new();
+    scr_promise_fulfill_void(hop);
+    scr_promise_release(self->wake_promise);
+    self->wake_promise = hop;
+  }
+  scr_ready_push(self);
+}
+
 #ifdef __wasi__
 /* The emitted coroutine suspends immediately after these preparation
  * calls. Settled promises still queue one ready turn; pending promises own
@@ -4226,11 +4460,11 @@ void scr_wasi_await_prepare(ScrFiber *self, ScrPromise *p) {
     scr_promise_add_waiter(p, self);
     scr_promise_reacted(p);
   } else {
-    scr_ready_push(self);
+    scr_coro_hop_push(self);
   }
 }
 
-void scr_wasi_await_hop_prepare(ScrFiber *self) { scr_ready_push(self); }
+void scr_wasi_await_hop_prepare(ScrFiber *self) { scr_coro_hop_push(self); }
 
 bool scr_wasi_module_await_prepare(ScrFiber *self, ScrPromise *p) {
   if (p->state != SCR_PROM_PENDING) return false;
@@ -4259,14 +4493,11 @@ void scr_gen_coro_finish(ScrFiber *self) {
   scr_fiber_finish(self);
 }
 
-/* A stackless async body's await. A pending promise owns the continuation
- * through its waiter list. A settled one (or a non-promise operand) takes
- * one microtask turn on the READY queue, except where scr_await_yield
- * continues a fiber in place: resumed by the loop's drain with nothing
- * else queued, this body is the very next job either way. */
 static bool scr_coro_hop_needed(ScrFiber *self) {
-  if (self->return_to == &scr_loop_ctx && SCR_READY_IDLE()) return false;
-  scr_ready_push(self);
+  if (self->return_to == &scr_loop_ctx && SCR_READY_IDLE() &&
+      !__builtin_expect(scr_async_hook_ops != NULL, 0))
+    return false;
+  scr_coro_hop_push(self);
   return true;
 }
 
@@ -4326,14 +4557,7 @@ static void scr_direct_finish(ScrFiber *self) {
   if (p->state == SCR_PROM_PENDING)
     scr_trap("scriptc: internal error: directly awaited body finished unsettled\n");
   self->done = true;
-  if (self->direct_awaiter != NULL) {
-    ScrAsyncPromScope async_scope;
-    bool async_tracked =
-        __builtin_expect(scr_async_hook_ops != NULL, 0) && self->promise != NULL;
-    if (async_tracked) async_scope = scr_async_prom_scope_enter(self->promise);
-    scr_promise_wake_one(self->direct_awaiter);
-    if (async_tracked) scr_async_prom_scope_leave(async_scope);
-  }
+  if (self->direct_awaiter != NULL) scr_promise_wake_one(p, self->direct_awaiter);
 }
 
 void scr_coro_async_finish(ScrFiber *self) {
@@ -4407,6 +4631,7 @@ static inline void scr_direct_destroy(ScrFiber *f) {
   /* Only a rejection reason is left: values moved out, and nothing waits
    * on or shares the promise. */
   if (f->promise->payload_kind != SCR_EXC_NONE) scr_promise_release_payload(f->promise);
+  scr_promise_release(f->promise);
   scr_fiber_destroy(f);
   scr_fibers_live--;
 }
@@ -4476,6 +4701,18 @@ static void scr_await_yield(void) {
    * resumed by its spawner (the eager prefix) must still hop: the spawner
    * has code to run first. */
   ScrCtx *to = scr_fiber_park_awaiters(self);
+  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
+    ScrPromise *hop = scr_promise_new();
+    scr_promise_add_waiter(hop, self);
+#ifdef SCR_WORKERS
+    self->waiting = hop;
+#endif
+    scr_promise_reacted(hop);
+    scr_promise_fulfill_void(hop);
+    scr_promise_release(hop);
+    scr_switch(&self->ctx, to, NULL);
+    return;
+  }
   if (to == &scr_loop_ctx && SCR_READY_IDLE()) return;
   scr_ready_push(self);
   scr_switch(&self->ctx, to, NULL);
@@ -4865,7 +5102,7 @@ ScrPromise *scr_promise_race_dyn_entry(ScrDyn *value) {
  * chains CLIs are made of. */
 
 ScrPromise *scr_fsp_read_file(ScrStr *path) {
-  return scr_promise_settled_str(scr_fs_read_file(path));
+  return scr_promise_settled_str(scr_fs_read_file_checked(path));
 }
 
 ScrPromise *scr_fsp_write_file(ScrStr *path, ScrStr *data) {
@@ -4941,7 +5178,7 @@ ScrPromise *scr_fsp_copyfile(ScrStr *src, ScrStr *dest) {
 /* readFile(path, encoding | { encoding }): the encoding is checked first,
  * so an unknown name rejects before the read. */
 ScrPromise *scr_fsp_read_file_encoded(ScrStr *path, ScrStr *encoding) {
-  return scr_promise_settled_str(scr_fs_read_file_encoded(path, encoding));
+  return scr_promise_settled_str(scr_fs_read_file_encoded_checked(path, encoding));
 }
 
 ScrPromise *scr_fsp_mkdtemp(ScrStr *prefix) {
@@ -6505,6 +6742,11 @@ void scr_loop_set_events(bool (*pending)(void), bool (*watching)(void),
 
 /* ── the event loop ───────────────────────────────────────────────────── */
 
+static void scr_fiber_wake_scope_leave(ScrPromise *wake, ScrAsyncPromScope scope) {
+  scr_async_prom_scope_leave(scope);
+  scr_promise_release(wake);
+}
+
 static void scr_resume_fiber(ScrFiber *f) {
   if (f->gen_job != NULL) {
     ScrGen *g = f->gen_job;
@@ -6538,12 +6780,22 @@ static void scr_resume_fiber(ScrFiber *f) {
    * fiber handle (a no-op after the first conversion). */
   (void)scr_win_self();
 #endif
+  ScrPromise *wake = f->wake_promise;
+  f->wake_promise = NULL;
+  ScrAsyncPromCapture capture = f->wake_capture;
+  f->wake_capture.id = 0;
+  f->wake_capture.trigger = 0;
+  f->wake_capture.tracked = false;
+  ScrAsyncPromScope async_scope = {{0, 0, NULL, NULL}, 0, false};
+  bool async_tracked = wake != NULL;
+  if (async_tracked) async_scope = scr_async_prom_scope_enter(wake);
+  else async_scope = scr_async_prom_scope_enter_captured(capture);
   f->return_to = &scr_loop_ctx;
   /* The body continues in the lifetime region it was spawned in. */
   const ScrRgnFiberHooks *regions = atomic_load_explicit(&scr_region_fiber_hooks, memory_order_relaxed);
   void *region_before = regions != NULL ? regions->resume(f->region) : NULL;
 #ifdef __wasi__
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   if (f->coro != NULL) {
@@ -6555,24 +6807,27 @@ static void scr_resume_fiber(ScrFiber *f) {
     f->entry(f, f->argpack);
     scr_fiber_finish(f);
   }
-  scr_current = NULL;
+  scr_current_set(NULL);
   scr_exc_swap_cell(NULL);
   scr_als_active = &scr_als_main_slot;
   if (regions != NULL) regions->suspend(region_before);
+  scr_fiber_wake_scope_leave(wake, async_scope);
 #else
   if (f->stackless) {
     /* A stackless async body continues on the loop's stack. */
-    scr_current = f;
+    scr_current_set(f);
     scr_exc_swap_cell(&f->exc);
     scr_als_active = &f->als;
     scr_coro_resume(f->coro);
-    scr_current = NULL;
+    scr_current_set(NULL);
     scr_exc_swap_cell(NULL);
     scr_als_active = &scr_als_main_slot;
     if (regions != NULL) regions->suspend(region_before);
+    scr_fiber_wake_scope_leave(wake, async_scope);
   } else {
     scr_switch(&scr_loop_ctx, &f->ctx, f);
     if (regions != NULL) regions->suspend(region_before);
+    scr_fiber_wake_scope_leave(wake, async_scope);
     f = scr_loop_reap;
     if (f == NULL) return;
     scr_loop_reap = NULL;
@@ -6683,6 +6938,20 @@ void scr_loop_set_ffi(bool (*pending)(void), bool (*dispatch)(void),
   scr_ffi_dispatch_fn = dispatch;
   scr_ffi_pollfd_fn = pollfd;
   scr_ffi_stop_fn = stop;
+}
+
+/* The Node-API async-work and threadsafe-function loop station (scr_napi.c). */
+static SCR_TL bool (*scr_napi_pending_fn)(void) = NULL;
+static SCR_TL bool (*scr_napi_dispatch_fn)(void) = NULL;
+static SCR_TL int (*scr_napi_pollfd_fn)(void) = NULL;
+static SCR_TL void (*scr_napi_stop_fn)(void) = NULL;
+
+void scr_loop_set_napi(bool (*pending)(void), bool (*dispatch)(void),
+                       int (*pollfd)(void), void (*stop)(void)) {
+  scr_napi_pending_fn = pending;
+  scr_napi_dispatch_fn = dispatch;
+  scr_napi_pollfd_fn = pollfd;
+  scr_napi_stop_fn = stop;
 }
 
 /* The stream hook (scr_stream.c, when linked): `pending` keeps the loop
@@ -6969,6 +7238,7 @@ static void scr_hosted_tick(ScrNtick *t) {
   /* Node drops what process.nextTick is given once the exit sequence began
    * (an 'exit' listener's ticks never run), and so does the hosted queue. */
   if (scr_process_exiting()) {
+    scr_async_fire_cancel(t->async_ids);
     if (t->cb) scr_closure_release(t->cb);
     else if (t->raw_cancel != NULL) t->raw_cancel();
     scr_mem_free(t);
@@ -7128,23 +7398,19 @@ static void scr_hosted_teardown(void) {
 /* ── running jobs ── */
 
 /* After a runtime callback: an escaped throw goes to the runtime's
- * uncaught machinery; unhandled, it ends the process like main's
- * uncaught path (report, exit listeners, the noted code). */
-static void scr_hosted_settle_exception(void) {
-  if (!scr_exc_pending()) return;
-  if (scr_exc_handle_uncaught(false)) return;
-  scr_exc_print_uncaught();
-  scr_process_exit((double)scr_exit_code_hint_get());
-}
+ * uncaught machinery (scr_exception.c's scr_exc_settle_hosted), which an
+ * FFI program reaches without the loop units too. */
+
+
 
 /* The 'rejectionHandled' queue with Node's throw behaviour: a listener
  * throw is an uncaught exception, and the uncaught path decides whether the
  * program continues. A handler that recovers keeps the events the throw
  * had left queued, so delivery resumes with them (Node's own order);
- * without one scr_hosted_settle_exception prints and ends the process. */
+ * without one scr_exc_settle_hosted prints and ends the process. */
 static void scr_drain_rejection_handled_or_uncaught(void) {
   while (!scr_drain_rejection_handled()) {
-    scr_hosted_settle_exception();
+    scr_exc_settle_hosted();
     if (scr_exc_pending()) return; /* the fatal path left it pending */
   }
 }
@@ -7168,17 +7434,7 @@ void scr_loop_hosted_run(uint32_t kind, uint32_t token) {
     ScrNtick *t = (ScrNtick *)j->p;
     scr_hjob_free(token);
     scr_hosted_queued--;
-    ScrClosure *cb = t->cb;
-    ScrFsRenameFn error_cb = t->error_cb;
-    void (*raw)(void) = t->raw;
-    scr_mem_free(t);
-    if (cb) {
-      if (error_cb) error_cb(cb, NULL);
-      else ((void (*)(ScrClosure *))cb->fn)(cb);
-      scr_closure_release(cb);
-    } else {
-      raw();
-    }
+    scr_ntick_run(t);
     break;
   }
   case SCR_HJ_TIMER: {
@@ -7246,7 +7502,7 @@ void scr_loop_hosted_run(uint32_t kind, uint32_t token) {
     }
     return;
   }
-  scr_hosted_settle_exception();
+  scr_exc_settle_hosted();
 }
 
 /* A promise settled from inside one of V8's reaction jobs (the mirror of an
@@ -7270,7 +7526,7 @@ void scr_loop_hosted_settle_run(void) {
   scr_settle_jobs_len = scr_settle_jobs_cap = 0;
   for (size_t i = 0; i < n; i++) {
     scr_resume_fiber(jobs[i]);
-    scr_hosted_settle_exception();
+    scr_exc_settle_hosted();
   }
   if (scr_settle_jobs == NULL) {
     scr_settle_jobs = jobs;
@@ -7323,7 +7579,7 @@ static void scr_hosted_deciding_tick(void) {
       scr_discard_unhandled_rejections();
       scr_process_exit((double)scr_exit_code_hint_get());
     }
-    scr_hosted_settle_exception();
+    scr_exc_settle_hosted();
   }
   scr_hosted_deciding = false;
 }
@@ -7357,7 +7613,7 @@ void scr_loop_hosted_microtasks_done(void) {
       scr_discard_unhandled_rejections();
       scr_process_exit((double)scr_exit_code_hint_get());
     }
-    scr_hosted_settle_exception();
+    scr_exc_settle_hosted();
   }
   if (scr_urj_node_fn != NULL) {
     if (scr_nunhandled == 0) return; /* the main module's rejection was all there was */
@@ -7435,6 +7691,7 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
   bool watch = scr_watch_pending_fn != NULL && scr_watch_pending_fn();
   bool watch_io = watch || (scr_watch_io_fn != NULL && scr_watch_io_fn());
   bool ffi = scr_ffi_pending_fn != NULL && scr_ffi_pending_fn();
+  bool napi = scr_napi_pending_fn != NULL && scr_napi_pending_fn();
   bool stream = scr_stream_pending_fn != NULL && scr_stream_pending_fn();
   bool renames = scr_fs_renames_pending();
   bool crypto = scr_crypto_bytes_pending();
@@ -7453,11 +7710,11 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
   bool promoted = st->phase == SCR_NODE_IO_CHECK && scr_fs_renames_promote();
 #ifdef SCR_NODE_ISLANDS
   st->alive = kids_reffed || kids_failed || kids_deadline >= 0 || events || net || dgram ||
-              watch || ffi || stream || renames || crypto || deferred || workers || islands ||
+              watch || ffi || napi || stream || renames || crypto || deferred || workers || islands ||
               destroy_pending;
 #else
   st->alive = kids_reffed || kids_failed || kids_deadline >= 0 || events || net || dgram ||
-              watch || ffi || stream || renames || crypto || deferred || workers || destroy_pending;
+              watch || ffi || napi || stream || renames || crypto || deferred || workers || destroy_pending;
 #endif
   /* Queued deferred callbacks keep the poll from sleeping (their work is
    * done; only the delivery waits for the next turn). */
@@ -7497,6 +7754,11 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
     if (fd >= 0) scr_hosted_io_fd(st, fd);
     else scr_hosted_io_cap(st, SCR_CHILD_POLL_MS);
   }
+  if (napi) {
+    int fd = scr_napi_pollfd_fn != NULL ? scr_napi_pollfd_fn() : -1;
+    if (fd >= 0) scr_hosted_io_fd(st, fd);
+    else scr_hosted_io_cap(st, SCR_CHILD_POLL_MS);
+  }
   if (kids) {
     int fd = scr_loop_children->wake_fd();
     if (fd >= 0) scr_hosted_io_fd(st, fd);
@@ -7526,9 +7788,13 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
 #else
   (void)evw;
 #ifdef SCR_NODE_ISLANDS
-  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers || islands)
+  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers || napi || islands)
 #else
-  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers)
+  /* The win32 and WASI hosted arms have no waitable fd for a Node-API
+   * notification: the capped sleep is what notices it, and without `napi`
+   * here a queued threadsafe-function callback waits for Node's own next
+   * deadline. */
+  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers || napi)
 #endif
     scr_hosted_io_cap(st, SCR_CHILD_POLL_MS);
 #endif
@@ -7542,7 +7808,7 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
 /* The end of one runtime macrotask inside a dispatch station: the throw
  * it left, then Node's checkpoint (ticks and microtasks of both sides). */
 static void scr_hosted_macrotask_done(void) {
-  scr_hosted_settle_exception();
+  scr_exc_settle_hosted();
   scr_drain_rejection_handled_or_uncaught();
   scr_loop_hosted->checkpoint(0);
 }
@@ -7564,6 +7830,7 @@ void scr_loop_hosted_io(void) {
   while (scr_crypto_bytes_pending() && scr_crypto_bytes_dispatch()) scr_hosted_macrotask_done();
   while (scr_loop_deferred_dispatch()) scr_hosted_macrotask_done();
   if (scr_ffi_dispatch_fn != NULL && scr_ffi_dispatch_fn()) scr_hosted_macrotask_done();
+  if (scr_napi_dispatch_fn != NULL && scr_napi_dispatch_fn()) scr_hosted_macrotask_done();
   if (scr_stream_dispatch_fn != NULL) {
     scr_stream_dispatch_fn();
     scr_hosted_macrotask_done();
@@ -7655,6 +7922,9 @@ void scr_loop_host(const ScrNodeBridge *bridge, double since_ms) {
   scr_reffed_timers = 0;
   scr_nimmediates = scr_immediates_head = 0;
   scr_pending_immediates = scr_reffed_immediates = 0;
+  for (size_t i = scr_check_raw_head; i < scr_check_raw_len; i++)
+    scr_next_tick_raw(scr_check_raw[i]);
+  scr_check_raw_len = scr_check_raw_head;
 }
 
 bool scr_loop_is_hosted(void) { return scr_loop_hosted != NULL; }
@@ -7689,20 +7959,7 @@ static bool scr_loop_run_ticks(void) {
     ScrNtick *t = scr_nt_head;
     scr_nt_head = t->next;
     if (scr_nt_head == NULL) scr_nt_tail = NULL;
-    ScrClosure *cb = t->cb;
-    ScrFsRenameFn error_cb = t->error_cb;
-    void (*raw)(void) = t->raw;
-    ScrAsyncIds *async_ids = t->async_ids;
-    scr_mem_free(t);
-    if (cb) {
-      ScrAsyncExecState async_prev = scr_async_fire_begin(async_ids);
-      if (error_cb) error_cb(cb, NULL);
-      else ((void (*)(ScrClosure *))cb->fn)(cb);
-      scr_async_fire_end(async_ids, async_prev, true);
-      scr_closure_release(cb);
-    } else {
-      raw(); /* one stream tick, FIFO with the user ticks around it */
-    }
+    scr_ntick_run(t);
     if (scr_exc_pending()) return false;
   }
   return true;
@@ -7742,6 +7999,18 @@ bool scr_loop_drain_checkpoint(void) {
  * branch re-tests it after listeners ran). */
 static bool scr_loop_has_reffed_work(void);
 
+/* Resolve the Atomics.waitAsync waiters a callback notified since the turn
+ * began, and report whether the settlement queued reaction work (a promise
+ * job or a nextTick) that must drain before the turn goes on. Node resolves
+ * the waiter's promise as a promise job at the checkpoint that notified it;
+ * the loop's own settle runs only at a turn's top, which a notify from the
+ * last microtask of an exhausted turn never reaches — without this the
+ * promise would stay pending even though notify answered 1. */
+static bool scr_loop_settle_wait_async(void) {
+  scr_atomics_waitasync_settle();
+  return scr_ready_len > 0 || scr_nt_head != NULL;
+}
+
 static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
   /* The FIRST checkpoint after the synchronous main body runs promise
    * jobs BEFORE the first tick drain: Node's main-module evaluation is
@@ -7774,6 +8043,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
   for (;;) {
     if (SCR_PASS_HANDED_OVER()) return rejection_failed;
     if (top_level != NULL && top_level->state == SCR_PROM_REJECTED) break;
+    /* A notify or timeout settled an Atomics.waitAsync waiter: its reaction
+     * jobs must run in this turn's checkpoint, before timers. */
+    scr_atomics_waitasync_settle();
     /* process.nextTick callbacks BEFORE promise jobs (Node's checkpoint
      * order): the tick queue to exhaustion, then the microtask queue to
      * exhaustion, and back while either has work — a microtask's
@@ -7814,6 +8086,10 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       break;
     }
     if (SCR_PASS_HANDED_OVER()) return rejection_failed; /* in a rejection listener */
+    /* This checkpoint's last microtask may have notified a waitAsync waiter:
+     * resolve it here so its reaction is a promise job of this checkpoint
+     * (Node's order), before the turn advances to timers and I/O. */
+    scr_atomics_waitasync_settle();
     if (scr_ready_len > 0 || scr_nt_head != NULL || scr_nunhandled > 0 || scr_rjh_pending())
       continue;
     /* This turn's startup checkpoint is drained: its ticks and microtasks
@@ -7854,6 +8130,12 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
     /* Foreign native callbacks are macrotasks. Deliver one, then restart at
      * the microtask checkpoint before considering the next queued post. */
     if (scr_ffi_dispatch_fn != NULL && scr_ffi_dispatch_fn()) {
+      if (scr_exc_pending()) return false;
+      if (SCR_PASS_HANDED_OVER()) return rejection_failed;
+      if (scr_ready_len > 0 || scr_nt_head != NULL || scr_nunhandled > 0 || scr_rjh_pending())
+        continue;
+    }
+    if (scr_napi_dispatch_fn != NULL && scr_napi_dispatch_fn()) {
       if (scr_exc_pending()) return false;
       if (SCR_PASS_HANDED_OVER()) return rejection_failed;
       if (scr_ready_len > 0 || scr_nt_head != NULL || scr_nunhandled > 0 || scr_rjh_pending())
@@ -7956,6 +8238,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
           (scr_dgram_pending_fn != NULL && scr_dgram_pending_fn()) ||
           (scr_watch_pending_fn != NULL && scr_watch_pending_fn()) ||
           (scr_ffi_pending_fn != NULL && scr_ffi_pending_fn()) ||
+          (scr_napi_pending_fn != NULL && scr_napi_pending_fn()) ||
           scr_fs_renames_pending() || scr_crypto_bytes_pending() || scr_loop_deferred_pending() ||
           scr_workers_pending()
           ;
@@ -7973,6 +8256,10 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
     if (scr_stream_pending_fn != NULL && scr_stream_pending_fn()) continue;
     if (scr_nt_head != NULL) continue;
     if (SCR_PASS_HANDED_OVER()) return rejection_failed; /* never wait once Node's loop does */
+    /* A station callback in this turn may have notified a waitAsync waiter
+     * with no ref'd work left behind: resolve it and drain its reaction
+     * rather than ending the loop with the promise pending. */
+    if (scr_loop_settle_wait_async()) continue;
     bool kids = scr_loop_children != NULL && scr_loop_children->pending();
     bool kids_reffed = scr_loop_children != NULL && scr_loop_children->reffed_pending();
     /* exec/execFile's timeout: the deadline keeps the loop alive and wakes
@@ -7990,6 +8277,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
     bool watch = scr_watch_pending_fn != NULL && scr_watch_pending_fn();
     bool watch_io = watch || (scr_watch_io_fn != NULL && scr_watch_io_fn());
     bool ffi = scr_ffi_pending_fn != NULL && scr_ffi_pending_fn();
+    bool napi = scr_napi_pending_fn != NULL && scr_napi_pending_fn();
     bool renames = scr_fs_renames_pending();
     bool crypto = scr_crypto_bytes_pending() || scr_loop_deferred_pending();
     bool workers = scr_workers_pending();
@@ -8005,9 +8293,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * while the loop runs (kids drives the sweeps and sleeps above) but
      * only reffed ones keep the process alive. */
 #ifdef SCR_NODE_ISLANDS
-    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !renames && !crypto && !workers && !islands) {
+    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && scr_check_raw_len == 0 && !kids_reffed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !napi && !renames && !crypto && !workers && !islands) {
 #else
-    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !renames && !crypto && !workers) {
+    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && scr_check_raw_len == 0 && !kids_reffed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !napi && !renames && !crypto && !workers) {
 #endif
       /* Out of ref'd work: Node emits 'beforeExit' here — the per-thread
        * loop's exhaustion, so a worker's own loop emits it too — with
@@ -8022,6 +8310,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       if (!scr_process_before_exit_hook((double)scr_exit_code_hint_get())) break;
       if (!scr_loop_run_checkpoint()) return false;
       if (SCR_PASS_HANDED_OVER()) return rejection_failed;
+      /* A beforeExit listener (or its microtasks) may have notified a
+       * waitAsync waiter: give the reaction its turn before re-testing. */
+      if (scr_loop_settle_wait_async()) continue;
       if (!scr_loop_has_reffed_work()) break;
       continue;
     }
@@ -8051,6 +8342,13 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * - timers only: plain nanosleep to the deadline. */
     double now = scr_now_ms();
     double due = scr_ntimers > 0 ? scr_timers[0].deadline_ms : now + SCR_IO_POLL_MS;
+    /* A pending Atomics.waitAsync waiter's deadline is a wake time of its
+     * own; a waiter already due keeps the loop from sleeping. */
+    if (scr_atomics_waitasync_pending()) {
+      double wait_deadline = scr_atomics_waitasync_deadline();
+      if (wait_deadline <= now) due = now;
+      else if (wait_deadline < due) due = wait_deadline;
+    }
     /* The earliest exec/execFile timeout wakes the loop exactly there. */
     if (kids_deadline >= 0 && kids_deadline < due) due = kids_deadline;
     /* The worker pool's wake ends the sleep when a job completes: its pipe
@@ -8065,7 +8363,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
     }
     /* Pending immediates are always-ready work: no sleep — run due timers
      * (Node's timers phase precedes check), then the check phase below. */
-    if (scr_pending_immediates > 0) due = now;
+    if (scr_pending_immediates > 0 || scr_check_raw_len > 0) due = now;
     /* Queued native callbacks are ready work: no sleep. The next turn
      * delivers the ones queued so far. */
     if (scr_loop_deferred_pending()) {
@@ -8107,6 +8405,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * nothing else pending. */
     scr_stdout_settle();
     bool evw = scr_events_watching_fn != NULL && scr_events_watching_fn();
+    /* The Atomics.waitAsync wake pipe: a waiter's notify from a worker
+     * thread ends the sleep immediately. */
+    int wait_async_fd = scr_atomics_waitasync_pollfd();
 #ifdef SCR_WORKERS
 #ifdef SCR_NODE_ISLANDS
     /* The worker mailbox wait watches only the mailbox: an island
@@ -8114,18 +8415,24 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * With island units linked the loop's own poll takes the sleep
      * instead, and it watches the island wake fd too. */
     bool island_wake = scr_ni_remote_pollfd() >= 0;
-    if (workers && scr_workers_wait_fn && !islands && !island_wake && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto) {
+    if (workers && scr_workers_wait_fn && !napi && !islands && !island_wake && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto && wait_async_fd < 0) {
 #else
-    if (workers && scr_workers_wait_fn && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto) {
+    if (workers && scr_workers_wait_fn && !napi && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto && wait_async_fd < 0) {
 #endif
       scr_workers_wait_fn(due > now ? due - now : 0);
       now = scr_now_ms();
     } else
 #endif
 #ifdef SCR_NODE_ISLANDS
-    if (evw || net_io || dgram || watch_io || ffi || workers || islands || renames_fd >= 0) {
+    if (evw || net_io || dgram || watch_io || ffi || workers || napi || islands || renames_fd >= 0 ||
+        wait_async_fd >= 0) {
 #else
-    if (evw || net_io || dgram || watch_io || ffi || workers || renames_fd >= 0) {
+    /* A Node-API program's async work and threadsafe functions post from
+     * other threads, and the wake pipe below is the only thing that ends the
+     * sleep for them: without it in this test the loop takes the timer sleep
+     * and a completion waits out SCR_IO_POLL_MS. */
+    if (evw || net_io || dgram || watch_io || ffi || workers || napi || renames_fd >= 0 ||
+        wait_async_fd >= 0) {
 #endif
 #if defined(_WIN32) || defined(__wasi__)
       /* The win32 arm, and WASI hosts whose poll_oneoff adapters do not
@@ -8143,6 +8450,11 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       if ((net_io || dgram || watch_io) && due > now + SCR_CHILD_POLL_MS)
         due = now + SCR_CHILD_POLL_MS;
       if ((ffi || workers) && due > now + SCR_CHILD_POLL_MS) due = now + SCR_CHILD_POLL_MS;
+      // A Node-API notification has no waitable arm here, so the capped sleep
+      // is what notices it: keep it at the child-reap granularity.
+      if (napi && due > now + SCR_CHILD_POLL_MS) due = now + SCR_CHILD_POLL_MS;
+      if (scr_atomics_waitasync_pending() && due > now + SCR_CHILD_POLL_MS)
+        due = now + SCR_CHILD_POLL_MS;
       if (kids && due > now + SCR_CHILD_POLL_MS) due = now + SCR_CHILD_POLL_MS;
       if (due > now) {
         double wait = due - now;
@@ -8167,15 +8479,22 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
        * instead. Dispatch happens at the next turn's top — the poll only
        * decides how long to sleep. */
 #ifdef SCR_NODE_ISLANDS
-      struct pollfd fds[11];
+      struct pollfd fds[13];
 #else
-      struct pollfd fds[10];
+      struct pollfd fds[12];
 #endif
       int nfds = 0;
       int evfds[2];
       int nev = evw && scr_events_pollfds_fn != NULL ? scr_events_pollfds_fn(evfds) : 0;
       for (int i = 0; i < nev; i++) {
         fds[nfds].fd = evfds[i];
+        fds[nfds].events = POLLIN;
+        fds[nfds++].revents = 0;
+      }
+      if (wait_async_fd >= 0) {
+        /* The Atomics.waitAsync wake pipe: a notify from a worker thread
+         * writes a byte; settle drains it at the next turn's top. */
+        fds[nfds].fd = wait_async_fd;
         fds[nfds].events = POLLIN;
         fds[nfds++].revents = 0;
       }
@@ -8219,6 +8538,16 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
         int ffd = scr_ffi_pollfd_fn != NULL ? scr_ffi_pollfd_fn() : -1;
         if (ffd >= 0) {
           fds[nfds].fd = ffd;
+          fds[nfds].events = POLLIN;
+          fds[nfds++].revents = 0;
+        } else if (due > now + SCR_CHILD_POLL_MS) {
+          due = now + SCR_CHILD_POLL_MS;
+        }
+      }
+      if (napi) {
+        int nfd = scr_napi_pollfd_fn != NULL ? scr_napi_pollfd_fn() : -1;
+        if (nfd >= 0) {
+          fds[nfds].fd = nfd;
           fds[nfds].events = POLLIN;
           fds[nfds++].revents = 0;
         } else if (due > now + SCR_CHILD_POLL_MS) {
@@ -8362,6 +8691,14 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * every macrotask; pending ticks or a woken fiber restart the turn
      * first (the timer loop's break above), so the phase only runs on a
      * drained checkpoint. */
+    if (scr_ready_len == 0 && scr_nt_head == NULL && scr_nunhandled == 0 && !scr_rjh_pending() &&
+        scr_check_raw_len > 0) {
+      scr_check_raw_flush();
+      if (scr_exc_pending()) return false;
+      if (SCR_PASS_HANDED_OVER()) return rejection_failed;
+      if (!scr_loop_run_checkpoint()) return false;
+      if (SCR_PASS_HANDED_OVER()) return rejection_failed;
+    }
     bool check_ran = false;
     if (scr_ready_len == 0 && scr_nt_head == NULL && scr_nunhandled == 0 && !scr_rjh_pending() &&
         scr_pending_immediates > 0) {
@@ -8467,6 +8804,7 @@ static bool scr_loop_has_reffed_work(void) {
   bool dgram = scr_dgram_pending_fn != NULL && scr_dgram_pending_fn();
   bool watch = scr_watch_pending_fn != NULL && scr_watch_pending_fn();
   bool ffi = scr_ffi_pending_fn != NULL && scr_ffi_pending_fn();
+  bool napi = scr_napi_pending_fn != NULL && scr_napi_pending_fn();
   bool renames = scr_fs_renames_pending();
   bool crypto = scr_crypto_bytes_pending() || scr_loop_deferred_pending();
   bool workers = scr_workers_pending();
@@ -8474,7 +8812,7 @@ static bool scr_loop_has_reffed_work(void) {
   bool islands = scr_ni_remote_pending();
 #endif
   return !(scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && !events && !net &&
-           !dgram && !watch && !ffi && !renames && !crypto && !workers
+           !dgram && !watch && !ffi && !napi && !renames && !crypto && !workers
 #ifdef SCR_NODE_ISLANDS
            && !islands
 #endif
@@ -8524,7 +8862,7 @@ bool scr_loop_run(ScrPromise *top_level) {
         scr_discard_unhandled_rejections();
         scr_process_exit((double)scr_exit_code_hint_get());
       }
-      scr_hosted_settle_exception();
+      scr_exc_settle_hosted();
       continue;
     }
 #endif
@@ -8565,6 +8903,7 @@ bool scr_loop_run(ScrPromise *top_level) {
    * exhaustion. Disarm posting before exit listeners/global teardown so a
    * post from a straggling native thread is dropped safely. */
   if (scr_ffi_stop_fn != NULL) scr_ffi_stop_fn();
+  if (scr_napi_stop_fn != NULL) scr_napi_stop_fn();
   /* Retained native FFI registrations are deliberately NOT torn down
    * here: process 'exit' listeners run after the loop returns (inline in
    * main, before any atexit handler) and may legitimately release a
@@ -9309,6 +9648,7 @@ void scr_gen_release(ScrGen *g) {
   }
 #endif
   scr_dyn_release(g->receiver);
+  scr_dyn_release(g->delegate_result);
   scr_gen_slot_reset(&g->out);
   scr_gen_slot_reset(&g->in);
   scr_gen_slot_reset(&g->ret);
@@ -9350,6 +9690,46 @@ ScrGen *scr_gen_of_fiber(ScrFiber *f) { return f->gen; }
 ScrDyn *scr_gen_receiver(void) {
   ScrDyn *receiver = scr_current && scr_current->gen ? scr_current->gen->receiver : NULL;
   return scr_dyn_retain(receiver != NULL ? receiver : scr_dyn_undefined());
+}
+
+/* The generator whose body is running on this stack, or NULL outside one. */
+static ScrGen *scr_gen_running(void) { return scr_current != NULL ? scr_current->gen : NULL; }
+
+/* A `yield*` body parks the delegate's own IteratorResult object just before
+ * the suspension that answers with it: the consumer's next(v), return(v) or
+ * throw(e) answers with THAT object (15.5.5), so its identity and any extra
+ * properties survive as they do in Node. The body keeps its own reference to
+ * the step, hence the retain in. */
+void scr_gen_park_delegate_result(ScrDyn *v) {
+  ScrGen *g = scr_gen_running();
+  if (g == NULL || v == NULL) return;
+  scr_dyn_release(g->delegate_result);
+  g->delegate_result = scr_dyn_retain(v);
+}
+
+ScrDyn *scr_gen_take_delegate_result(ScrGen *g) {
+  ScrDyn *v = g->delegate_result;
+  g->delegate_result = NULL;
+  return v;
+}
+
+ScrDyn *scr_gen_delegate_result_or(ScrDyn *parked, ScrDyn *fallback) {
+  if (parked != NULL) {
+    scr_dyn_release(fallback);
+    return parked;
+  }
+  return fallback;
+}
+
+/* A new step starts: the object the previous suspension parked answered the
+ * resume it belonged to (a typed consumer never reads one, so it may still
+ * be parked here). Keeping it would let a later ordinary yield answer with a
+ * stale delegate step. */
+static void scr_gen_clear_delegate_result(ScrGen *g) {
+  ScrDyn *v = g->delegate_result;
+  if (v == NULL) return;
+  g->delegate_result = NULL;
+  scr_dyn_release(v);
 }
 
 /* Slot setters (release the previous occupant; payloads MOVE in). */
@@ -9687,6 +10067,7 @@ static __attribute__((noinline)) void scr_async_gen_step_end(ScrFiber *f) { scr_
 __attribute__((always_inline)) static inline void scr_gen_coro_hop(ScrGen *g, bool retain,
                                                                   bool sync) {
   ScrFiber *f = g->fiber;
+  scr_gen_clear_delegate_result(g);
   if (retain) scr_gen_retain(g);
   /* A synchronous generator has no AsyncLocalStorage context of its own:
    * its step runs in the resumer's slot, as Node runs it in the execution
@@ -9697,7 +10078,7 @@ __attribute__((always_inline)) static inline void scr_gen_coro_hop(ScrGen *g, bo
   g->state = SCR_GEN_RUNNING;
   f->resumer = scr_current;
   ScrAlsCtx **resumer_slot = scr_als_active;
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   if (g->is_async) scr_als_active = &f->als;
   if (f->coro == NULL) f->entry(f, f->argpack);
@@ -9706,7 +10087,7 @@ __attribute__((always_inline)) static inline void scr_gen_coro_hop(ScrGen *g, bo
    * the parked resumer changed while the body ran. */
   f = g->fiber;
   ScrFiber *me = f->resumer;
-  scr_current = me;
+  scr_current_set(me);
   scr_exc_swap_cell(me != NULL ? &me->exc : NULL);
   scr_als_active = resumer_slot;
   if (g->is_async) scr_async_gen_step_end(f);
@@ -9742,6 +10123,7 @@ static void scr_gen_coro_in(ScrGen *g) {
  * releases the consumer's last reference cannot free it mid-run. */
 static void scr_gen_switch_in(ScrGen *g) {
   ScrFiber *f = g->fiber;
+  scr_gen_clear_delegate_result(g);
 #ifndef __wasi__
   if (f->stackless) {
     scr_gen_coro_in(g);
@@ -9764,12 +10146,12 @@ static void scr_gen_switch_in(ScrGen *g) {
   ScrFiber *me = scr_current;
   ScrAlsCtx **resumer_slot = scr_als_active;
 #ifdef __wasi__
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   if (f->coro == NULL) f->entry(f, f->argpack);
   else scr_wasi_coro_resume(f->coro);
-  scr_current = me;
+  scr_current_set(me);
   scr_exc_swap_cell(me != NULL ? &me->exc : NULL);
   scr_als_active = resumer_slot;
 #else
@@ -9777,7 +10159,7 @@ static void scr_gen_switch_in(ScrGen *g) {
   /* Back on the consumer: restore identity, the consumer's cell and its
    * AsyncLocalStorage slot (the yield/finish switch targeted NULL — main's
    * cell and slot). */
-  scr_current = me;
+  scr_current_set(me);
   scr_exc_swap_cell(me != NULL ? &me->exc : NULL);
   scr_als_active = resumer_slot;
 #endif

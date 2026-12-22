@@ -16,6 +16,11 @@ import { isStrictCode } from "../strict-mode.js";
 import { isPrivateWriteReceiver } from "../private-brands.js";
 import { prototypeViewable, receiverPrototypeView } from "../class-prototypes.js";
 import { classPropertiesHelper } from "../class-dynamic-dispatch.js";
+import {
+  dictionaryWriteSite,
+  knownDictionaryWrite,
+  lowerKnownDictionaryWriteValue,
+} from "../dict-writes.js";
 import { runtimeRooted } from "../class-descriptors.js";
 import type { Lowerer } from "../lowerer.js";
 import {
@@ -52,7 +57,8 @@ import { callableBox, isCallableTableValue } from "../callable-properties.js";
 import { refuseShadowedImplicitReader } from "../handle-properties.js";
 import { classToNumberConversion } from "../class-to-primitive.js";
 import { lowerPrimitiveUnionNumber } from "../lower-calls.js";
-import { dynUndefinedExpr, nodeThrowExpr, numLit, varRef } from "../../../ir/build.js";
+import { boolLit, dynUndefinedExpr, nodeThrowExpr, numLit, varRef } from "../../../ir/build.js";
+import { isSloppyAt } from "../frozen-records.js";
 import { classFieldTarget } from "./property-access.js";
 import { fenceNodeModuleMutation } from "../lower-node-module.js";
 import { fenceCopiedKeyedWrite } from "./asserted-receiver.js";
@@ -63,6 +69,7 @@ import {
   staticFieldWriteTarget,
 } from "../lower-classes.js";
 import { checkRefusedMemberUse } from "../class-member-refusals.js";
+import { staticFieldReadValue, staticOwnUpdateTarget } from "../static-own-properties.js";
 import { fenceReadonlyExpandoWrite } from "../lower-expando.js";
 import { nsWritableTarget } from "../lower-namespaces.js";
 import { arrayNumberRead, arrayValueRead, arrayValueStore } from "../array-values.js";
@@ -230,20 +237,29 @@ export function lowerPrefixUnary(lowerer: Lowerer, expr: ts.PrefixUnaryExpressio
       )
         return jsUnaryNegate(lowerer, expr, raw);
       // Match the checked numeric boundary used by JS binary arithmetic.
+      // A union of primitives (`-match[1]` over `string | undefined`)
+      // converts through the shared ToNumber helper, not the dynamic
+      // conversion, when every arm is a scalar.
+      const scalarUnion =
+        raw.type.kind === "union"
+          ? lowerPrimitiveUnionNumber(lowerer, raw, expr.operand, loc)
+          : null;
       const operand =
         raw.type.kind === "bool"
           ? booleanToNumber(raw, loc)
           : raw.type.kind === "date"
             ? dateNumber(raw)
-            : coercedUnion(lowerer, raw.type)
-              ? ({
-                  kind: "libCall",
-                  fn: "dyn.toNumberCoerce",
-                  args: [{ kind: "dynFrom", value: raw, type: DYN, loc }],
-                  type: F64,
-                  loc,
-                } satisfies IrExpr)
-              : lowerOperatorNumber(lowerer, raw, loc, expr.operand);
+            : scalarUnion !== null
+              ? scalarUnion
+              : coercedUnion(lowerer, raw.type)
+                ? ({
+                    kind: "libCall",
+                    fn: "dyn.toNumberCoerce",
+                    args: [{ kind: "dynFrom", value: raw, type: DYN, loc }],
+                    type: F64,
+                    loc,
+                  } satisfies IrExpr)
+                : lowerOperatorNumber(lowerer, raw, loc, expr.operand);
       if (operand.type.kind !== "f64") {
         const js = jsUnaryNumber(lowerer, expr, raw);
         if (js) return { kind: "unary", op: "-", operand: js, type: F64, loc };
@@ -265,8 +281,14 @@ export function lowerPrefixUnary(lowerer: Lowerer, expr: ts.PrefixUnaryExpressio
         const boxed: IrExpr = { kind: "dynFrom", value: raw, type: DYN, loc };
         return { kind: "libCall", fn: "dyn.toNumberCoerce", args: [boxed], type: F64, loc };
       }
-      // A union of primitives (`+match[1]` over `string | undefined`): ToNumber
-      // over the boxed value, as for a checked-dynamic operand.
+      // A union of primitives (`+match[1]` over `string | undefined`) is
+      // ToNumber over the union's own arms: numbers unbox, undefined is
+      // NaN, null is 0 and strings parse, all without boxing the value.
+      if (raw.type.kind === "union") {
+        const scalarUnion = lowerPrimitiveUnionNumber(lowerer, raw, expr.operand, loc);
+        if (scalarUnion !== null) return scalarUnion;
+      }
+      // Any other union keeps the checked-dynamic conversion.
       if (coercedUnion(lowerer, raw.type)) {
         const boxed: IrExpr = { kind: "dynFrom", value: raw, type: DYN, loc };
         return { kind: "libCall", fn: "dyn.toNumberCoerce", args: [boxed], type: F64, loc };
@@ -410,6 +432,8 @@ export function lowerIncDec(
         };
       }
       fenceReadonlyExpandoWrite(lowerer, access);
+      const ownStatic = staticOwnUpdateTarget(lowerer, access);
+      if (ownStatic) return lowerIncDecOwnStatic(lowerer, expr, access, ownStatic, prefix);
       const target = staticFieldWriteTarget(lowerer, access) ?? nsWritableTarget(lowerer, access);
       if (target) {
         return lowerIncDecTarget(lowerer, expr, target, prefix);
@@ -712,8 +736,7 @@ export function lowerIncDec(
 
 /** Numeric updates read the represented slot once and write the computed
  * value back in that same representation. In particular, an unchecked
- * indexed initializer can leave undefined in an otherwise numeric binding. */
-export function lowerIncDecTarget(
+ * indexed initializer can leave undefined in an otherwise numeric binding. */ export function lowerIncDecTarget(
   lowerer: Lowerer,
   expr: ts.PrefixUnaryExpression | ts.PostfixUnaryExpression,
   target: { id: string; type: IrType },
@@ -851,6 +874,51 @@ export function lowerIncDecTarget(
   if (target.type.kind !== "f64")
     operatorUnsupported(lowerer, expr, op === "+" ? "++" : "--", [target.type]);
   return { kind: "incDec", op, prefix, localId: target.id, type: F64, loc };
+}
+
+/** `Sub.count++` on a static field its class inherits: JavaScript creates an
+ * own property on the subclass, so the update reads the value the subclass
+ * answers now, computes on it, stores it in the subclass's own storage, and
+ * claims the property there. A read through a class below the declarer
+ * answers that storage first (staticFieldReadValue). */
+function lowerIncDecOwnStatic(
+  lowerer: Lowerer,
+  expr: ts.PrefixUnaryExpression | ts.PostfixUnaryExpression,
+  access: ts.PropertyAccessExpression,
+  ownStatic: NonNullable<ReturnType<typeof staticOwnUpdateTarget>>,
+  prefix: boolean,
+): IrExpr {
+  const loc = locOf(expr);
+  const { info, own, found } = ownStatic;
+  const type = found.field.type;
+  const name = access.name.text;
+  const slot = lowerer.declareHiddenLocal("%ownStaticValue", type, true);
+  const updated = lowerIncDecTarget(lowerer, expr, { id: slot.id, type }, prefix);
+  const result = lowerer.declareHiddenLocal("%ownStaticResult", updated.type);
+  const stmts: IrStmt[] = [
+    {
+      kind: "varDecl",
+      localId: slot.id,
+      init: staticFieldReadValue(lowerer, info, name, found, loc),
+      loc,
+    },
+    ...(updated.kind === "seqExpr" ? updated.stmts : []),
+    {
+      kind: "varDecl",
+      localId: result.id,
+      init: updated.kind === "seqExpr" ? updated.result : updated,
+      loc,
+    },
+    { kind: "assign", localId: own.value, value: varRef(slot.id, type, loc), loc },
+    { kind: "assign", localId: own.flag, value: boolLit(true, loc), loc },
+  ];
+  return {
+    kind: "seqExpr",
+    stmts,
+    result: varRef(result.id, updated.type, loc),
+    type: updated.type,
+    loc,
+  };
 }
 
 /** `++`/`--` on a bigint value: old ± 1n. */
@@ -1057,6 +1125,20 @@ export function fieldSetStmt(
     (target.container === "class" || target.container === "accessor") &&
     target.obj.type.kind === "dyn"
   ) {
+    const site = dictionaryWriteSite(blame);
+    if (site !== null && knownDictionaryWrite(lowerer, site.receiver, site.rhs))
+      return {
+        kind: "exprStmt",
+        expr: lowerKnownDictionaryWriteValue(
+          lowerer,
+          site.receiver,
+          target.obj,
+          target.field,
+          value,
+          loc,
+        ),
+        loc,
+      };
     return {
       kind: "exprStmt",
       expr: {
@@ -1359,25 +1441,41 @@ export function fieldSetStmt(
           loc,
         );
         if (view && view.start.prototypeReflectionRefusal === undefined) {
-          const store: IrStmt = {
-            kind: "exprStmt",
-            expr: {
-              kind: "libCall",
-              fn: "dyn.reflectSet",
-              args: [
-                view.prototype,
-                lowerer.coerceToExpected(
-                  { kind: "strLit", value: target.field, type: STRING, loc },
-                  DYN,
-                ),
-                lowerer.coerceToExpected(writeValue, DYN),
-                receiver(),
-              ],
-              type: BOOL,
-              loc,
-            },
+          const setCall: IrExpr = {
+            kind: "libCall",
+            fn: "dyn.reflectSet",
+            args: [
+              view.prototype,
+              lowerer.coerceToExpected(
+                { kind: "strLit", value: target.field, type: STRING, loc },
+                DYN,
+              ),
+              lowerer.coerceToExpected(writeValue, DYN),
+              receiver(),
+            ],
+            type: BOOL,
             loc,
           };
+          // The runtime answers Node's [[Set]] across the view with a bool
+          // instead of throwing, so the refusal is the assignment's own: a
+          // property the walk finds getter-only (the derived class's override
+          // shadows the inherited pair) throws here in strict code and is
+          // dropped in sloppy code, exactly as Node's [[Set]] decides.
+          const store: IrStmt = isSloppyAt(lowerer, loc)
+            ? { kind: "exprStmt", expr: setCall, loc }
+            : {
+                kind: "if",
+                cond: { kind: "unary", op: "!", operand: setCall, type: BOOL, loc },
+                then: [
+                  {
+                    kind: "exprStmt",
+                    expr: getterOnlyWriteThrow(target.field, loc),
+                    loc,
+                  },
+                ],
+                else_: null,
+                loc,
+              };
           if (stable === null) return store;
           return {
             kind: "block",
@@ -1976,4 +2074,14 @@ function lowerOptionalStringRead(
     type: STRING,
     loc,
   };
+}
+
+/** Node's TypeError for a write a getter-only accessor refused: "Cannot set
+ * property x which has only a getter", the wording throwingSetterFn
+ * (lower-classes.ts) throws for the same refusal when the write reaches the
+ * class's own dispatch, so one refusal reads the same whichever path the
+ * write took. Node names the receiver's class as well ("of #<Sub>"); the
+ * differential contract is stdout and the exit code. */
+function getterOnlyWriteThrow(field: string, loc: SrcLoc): IrExpr {
+  return nodeThrowExpr(1, "", `Cannot set property ${field} which has only a getter`, VOID, loc);
 }

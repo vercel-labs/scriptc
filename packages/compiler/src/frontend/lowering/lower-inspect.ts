@@ -2,6 +2,7 @@ import { keyedHelperName } from "./stable-names.js";
 import { perKeyOrder } from "./key-order-witness.js";
 import { elementMayBeForeign } from "./array-values.js";
 import { classPrototypeView } from "./class-prototypes.js";
+import { classStaticsRepresentable } from "./class-static-tables.js";
 import { dynUndefinedExpr, boolLit, helperLoc, numLit, strLit, varRef } from "../../ir/build.js";
 import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
 import { builtinClassDynValueOf, builtinClassKindOf } from "./builtins/builtin-class-dyn.js";
@@ -22,6 +23,7 @@ import {
   type IrLocal,
   type IrStmt,
   type IrStrIntrinsicMethod,
+  type IrLibFn,
   type IrType,
   RUNTIME_ERROR_CLASSES,
   STRING,
@@ -47,12 +49,13 @@ import {
   typeKey,
   canBoxFuncIntoDyn,
 } from "../../ir/ir.js";
-import { accessorCall, findMethodOn, type ClassInfo } from "./lower-classes.js";
+import { accessorCall, findMethodOn, localOverrideBelow, type ClassInfo } from "./lower-classes.js";
 import { isSafeToDiscard, isSafeToRepeat } from "./expressions/evaluation-safety.js";
 import {
   INSPECT_CUSTOM_MEMBER,
   symbolFieldDisplayName,
   TO_STRING_TAG_FIELD,
+  wellKnownSymbolFieldName,
 } from "./symbol-fields.js";
 import { eventTargetRootOf } from "./lower-event-target.js";
 import { dateRootOf } from "./builtins/date-classes.js";
@@ -1289,6 +1292,61 @@ function isErrorClass(lowerer: Lowerer, className: string): boolean {
   return lowerer.isSubclassOf(className, "%Error");
 }
 
+/** The conversion a program class BELOW the builtin error hierarchy
+ * declares, if any: `toString` or `Symbol.toPrimitive`. Node's
+ * hasBuiltInToString walks the prototype chain and stops at the owner of
+ * `toString` (or Symbol.toPrimitive): an Error with no override reaches
+ * Error.prototype, a built-in owner, so `%s` inspects it, while an override
+ * a program class declares below it is the program's own conversion and
+ * String(arg) answers. The walk therefore STOPS at the first builtin error
+ * class — that chain hop is Error.prototype — instead of skipping every
+ * error subclass (`isErrorClass`), which dropped the overrides too. */
+function programClassConversion(
+  lowerer: Lowerer,
+  className: string,
+): "toString" | "sym:toPrimitive" | null {
+  for (
+    let info: ClassInfo | null = lowerer.classes.get(className) ?? null;
+    info;
+    info = info.base
+  ) {
+    if (info.builtinError) return null;
+    if (info.methods.has("toString")) return "toString";
+    if (info.methods.has("sym:toPrimitive")) return "sym:toPrimitive";
+  }
+  return null;
+}
+
+const TO_PRIMITIVE_FIELD = wellKnownSymbolFieldName("toPrimitive");
+
+/** The class itself declares a `Symbol.toPrimitive` member: a method, a
+ * getter, or a field holding the hook. */
+function declaresToPrimitive(info: ClassInfo): boolean {
+  return (
+    info.methods.has("sym:toPrimitive") ||
+    info.methods.has("get:sym:toPrimitive") ||
+    info.fields.has("sym:toPrimitive") ||
+    info.fields.has(TO_PRIMITIVE_FIELD)
+  );
+}
+
+/** An error value of static class `className` may reach a program-declared
+ * `Symbol.toPrimitive`. Node's hasBuiltInToString checks that hook FIRST,
+ * before it looks for the owner of `toString`, so an error that has it takes
+ * String(arg) — the hook, called with hint "string" — whatever toString the
+ * chain declares. The hook is detected independently of toString: on the
+ * class or a base below the builtin error classes, and on every subclass an
+ * instance of the static type can be (the value may be one at run time). */
+function errorMayReachToPrimitive(lowerer: Lowerer, className: string): boolean {
+  const start = lowerer.classes.get(className) ?? null;
+  for (let info = start; info && !info.builtinError; info = info.base)
+    if (declaresToPrimitive(info)) return true;
+  if (!start) return false;
+  const below = (info: ClassInfo): boolean =>
+    info.subclasses.some((child) => declaresToPrimitive(child) || below(child));
+  return below(start);
+}
+
 /** The class or a base declares a `toJSON` member (method, getter or
  * field): JSON.stringify calls it before walking the own properties. */
 function errorDeclaresToJson(info: ClassInfo): boolean {
@@ -1473,15 +1531,18 @@ function inspectSupport(
         current,
         ...current.subclasses.flatMap(family),
       ];
-      const withStatics = family(info).find((member) => member.staticFields.length > 0);
+      const withStatics = family(info).find(
+        (member) => member.staticFields.length > 0 && !classStaticsRepresentable(lowerer, member),
+      );
       return withStatics
-        ? `'${lowerer.fmt(t)}' values have no inspect lowering (class '${withStatics.def.name}' has static fields, which Node prints after the class tag)`
+        ? `'${lowerer.fmt(t)}' values have no inspect lowering (class '${withStatics.def.name}' has static fields the class's property table cannot hold)`
         : null;
     }
     // Generator objects print through their checked capsule: Node's
     // `Object [Generator] {}`, or the tag of the iterator they implement.
     // URLs and URLSearchParams print through their handles.
     case "generator":
+    case "promise":
     case "url":
     case "searchParams":
       return null;
@@ -1609,6 +1670,7 @@ function inspectMayRefuse(lowerer: Lowerer, t: IrType): boolean {
   const seen = new Set<string>();
   const walk = (u: IrType): boolean => {
     if (u.kind === "dyn" || u.kind === "generator") return true;
+    if (u.kind === "promise") return true;
     if (u.kind === "record") {
       const shape = lowerer.shapes.get(u.shapeId);
       if (shape && isDirentShape(shape)) return true;
@@ -1661,10 +1723,12 @@ function inspectExprBody(
       return { kind: "libCall", fn: "insp.str", args: [value], type: STRING, loc };
     case "bool":
       return { kind: "toString", operand: value, type: STRING, loc };
+    // The unit kinds print their own name; the operand still evaluates for
+    // its effects (a sequence expression or a call answers undefined).
     case "undefinedT":
-      return strLit("undefined", loc);
+      return discardAs(value, "undefined", loc);
     case "nullT":
-      return strLit("null", loc);
+      return discardAs(value, "null", loc);
     case "regex":
       return { kind: "libCall", fn: "insp.regex", args: [value], type: STRING, loc };
     case "symbol":
@@ -1737,7 +1801,20 @@ function inspectExprBody(
         type: STRING,
         loc,
       };
+    case "promise": {
+      const name = promiseInspectHelper(lowerer, t, loc);
+      return { kind: "call", callee: name, args: [value, recurse, depth], type: STRING, loc };
+    }
     case "object":
+      if (customInspectBelow(lowerer, t.className)) {
+        return {
+          kind: "libCall",
+          fn: "insp.dyn",
+          args: [lowerer.coerceToExpected(value, DYN), recurse, depth],
+          type: STRING,
+          loc,
+        };
+      }
       if (!ownRendering && customInspectMethodOf(lowerer, t.className)) {
         return {
           kind: "call",
@@ -1894,6 +1971,8 @@ function typeConstituents(lowerer: Lowerer, u: IrType): IrType[] {
       return [u.elem];
     case "map":
       return [u.key, u.value];
+    case "promise":
+      return [u.inner];
     case "union":
       return lowerer.unions.get(u.unionId)?.arms.slice() ?? [];
     case "object": {
@@ -1954,9 +2033,99 @@ function classInspectsAddedProperties(lowerer: Lowerer, info: ClassInfo): boolea
 
 /** The `[util.inspect.custom]` method a class's instances have, declared
  * on the class or a base; null when they have none. */
+function promiseInspectHelper(
+  lowerer: Lowerer,
+  t: IrType & { kind: "promise" },
+  loc: SrcLoc,
+): string {
+  const key = `inspPromise:${typeKey(t)}`;
+  const existing = lowerer.inspectHelpers.get(key);
+  if (existing) return existing;
+  const name = keyedHelperName(lowerer, "%util.inspPromise", key);
+  lowerer.inspectHelpers.set(key, name);
+  const v = (): IrExpr => varRef("v.0", t, loc);
+  const r = (): IrExpr => varRef("r.0", F64, loc);
+  const d = (): IrExpr => varRef("d.0", F64, loc);
+  const rPlus1 = (): IrExpr => ({
+    kind: "bin",
+    op: "+",
+    left: r(),
+    right: numLit(1, loc),
+    type: F64,
+    loc,
+  });
+  const call = (fn: IrLibFn, args: IrExpr[], type: IrType): IrExpr => ({
+    kind: "libCall",
+    fn,
+    args,
+    type,
+    loc,
+  });
+  const returns = (fn: IrLibFn, args: IrExpr[]): IrStmt => ({
+    kind: "return",
+    value: call(fn, args, STRING),
+    loc,
+  });
+  const guarded = (test: IrLibFn, testArgs: IrExpr[], fn: IrLibFn, args: IrExpr[]): IrStmt => ({
+    kind: "if",
+    cond: call(test, testArgs, BOOL),
+    then: [returns(fn, args)],
+    else_: null,
+    loc,
+  });
+  const payload = (): IrExpr => {
+    const inner = t.inner;
+    if (inner.kind === "f64" || inner.kind === "procStream")
+      return call("promise.payloadF64", [v()], F64);
+    if (inner.kind === "bool") return call("promise.payloadBool", [v()], BOOL);
+    if (inner.kind === "string") return call("promise.payloadStr", [v()], STRING);
+    return call("promise.payloadRef", [v()], inner);
+  };
+  lowerer.liftedFns.push({
+    name,
+    params: [
+      { localId: "v.0", name: "v", type: t },
+      { localId: "r.0", name: "r", type: F64 },
+      { localId: "d.0", name: "d", type: F64 },
+    ],
+    returnType: STRING,
+    locals: [
+      { id: "v.0", name: "v", type: t, mutable: false },
+      { id: "r.0", name: "r", type: F64, mutable: false },
+      { id: "d.0", name: "d", type: F64, mutable: false },
+    ],
+    body: [
+      guarded("insp.promiseIsPending", [v()], "insp.promisePending", [v(), r(), d()]),
+      guarded("insp.promiseIsRejected", [v()], "insp.promiseRejected", [v(), r(), d()]),
+      guarded("insp.promiseBlocks", [v(), r(), d()], "insp.promiseBlocked", [v(), r(), d()]),
+      returns("insp.promiseFulfilled", [
+        v(),
+        t.inner.kind === "void" || t.inner.kind === "undefinedT"
+          ? strLit("undefined", loc)
+          : t.inner.kind === "nullT"
+            ? strLit("null", loc)
+            : inspectExpr(lowerer, t.inner, payload(), rPlus1(), d(), loc),
+        r(),
+        d(),
+      ]),
+    ],
+    loc,
+  });
+  return name;
+}
+
 function customInspectMethodOf(lowerer: Lowerer, className: string) {
   const info = lowerer.classes.get(className);
   return info ? (lowerer.findMethodOn(info, INSPECT_CUSTOM_MEMBER) ?? null) : null;
+}
+
+function customInspectBelow(lowerer: Lowerer, className: string): boolean {
+  const info = lowerer.classes.get(className);
+  if (!info) return false;
+  const below = (c: ClassInfo): boolean =>
+    c.subclasses.some((s) => s.methods.has(INSPECT_CUSTOM_MEMBER) || below(s)) ||
+    (c.decl !== null && localOverrideBelow(lowerer, c.decl, INSPECT_CUSTOM_MEMBER));
+  return below(info);
 }
 
 /** Why instances of a class with a custom inspect method have no static
@@ -1965,13 +2134,7 @@ function customInspectMethodOf(lowerer: Lowerer, className: string) {
  * checked-dynamic values, and its result renders in the instance's place. */
 function customInspectReason(lowerer: Lowerer, info: ClassInfo): string | null {
   const found = lowerer.findMethodOn(info, INSPECT_CUSTOM_MEMBER);
-  if (!found) {
-    const below = (c: ClassInfo): boolean =>
-      c.subclasses.some((s) => s.methods.has(INSPECT_CUSTOM_MEMBER) || below(s));
-    return below(info)
-      ? "classes whose subclasses declare [util.inspect.custom] have no inspect lowering yet (declare the method on the class itself)"
-      : null;
-  }
+  if (!found) return null;
   if (found.sig.params.length > 3)
     return "[util.inspect.custom] methods with more than three parameters have no inspect lowering";
   for (const param of found.sig.params) {
@@ -2020,7 +2183,11 @@ export function typeReachesCustomInspect(lowerer: Lowerer, t: IrType): boolean {
     const k = typeKey(u);
     if (seen.has(k)) return false;
     seen.add(k);
-    if (u.kind === "object" && customInspectMethodOf(lowerer, u.className)) return true;
+    if (
+      u.kind === "object" &&
+      (customInspectMethodOf(lowerer, u.className) || customInspectBelow(lowerer, u.className))
+    )
+      return true;
     return typeConstituents(lowerer, u).some(walk);
   };
   return walk(t);
@@ -3715,10 +3882,12 @@ function formatValueExpr(
       return { kind: "libCall", fn: "insp.f64", args: [value], type: STRING, loc };
     case "bool":
       return { kind: "toString", operand: value, type: STRING, loc };
+    // The unit kinds print their own name; the operand still evaluates for
+    // its effects.
     case "undefinedT":
-      return strLit("undefined", loc);
+      return discardAs(value, "undefined", loc);
     case "nullT":
-      return strLit("null", loc);
+      return discardAs(value, "null", loc);
     case "symbol":
       return { kind: "libCall", fn: "sym.toString", args: [value], type: STRING, loc };
     case "bigint":
@@ -3956,6 +4125,15 @@ function parseInspectOptions(
         options.runtime = true;
         continue;
       }
+      if (
+        atRunTime &&
+        ts.isMethodDeclaration(prop) &&
+        ts.isIdentifier(prop.name) &&
+        (prop.name.text === "stylize" || prop.name.text === "sorted")
+      ) {
+        options.runtime = true;
+        continue;
+      }
       lowerer.noLowering(
         `${surface} options in this form`,
         prop,
@@ -4041,21 +4219,16 @@ function parseInspectOptions(
     } else if (key === "sorted") {
       const sortedLiteral =
         value.kind === ts.SyntaxKind.TrueKeyword || value.kind === ts.SyntaxKind.FalseKeyword;
-      if (
-        !sortedLiteral &&
-        atRunTime &&
-        !ts.isArrowFunction(value) &&
-        !ts.isFunctionExpression(value)
-      ) {
+      if (!sortedLiteral) {
+        if (!atRunTime) {
+          lowerer.noLowering(
+            `${surface} with this sorted option`,
+            value,
+            "sorted must be true or false here (a comparison function runs at run time)",
+          );
+        }
         options.runtime = true;
         continue;
-      }
-      if (!sortedLiteral) {
-        lowerer.noLowering(
-          `${surface} with this sorted option`,
-          value,
-          "sorted must be true or false (a comparator function has no lowering)",
-        );
       }
       options.sorted = value.kind === ts.SyntaxKind.TrueKeyword;
     } else if (key === "breakLength") {
@@ -4182,6 +4355,15 @@ function parseInspectOptions(
         // walk, so the option takes the runtime reader.
         options.runtime = true;
       }
+    } else if (key === "stylize") {
+      if (!atRunTime) {
+        lowerer.noLowering(
+          `${surface} with the 'stylize' option`,
+          prop,
+          "the callback runs at run time, where the value renders through its checked-dynamic view",
+        );
+      }
+      options.runtime = true;
     } else if (dir && key === "customInspect") {
       // console.dir's own default; only that value is lowered.
       if (value.kind !== ts.SyntaxKind.FalseKeyword) {
@@ -4195,7 +4377,7 @@ function parseInspectOptions(
       lowerer.noLowering(
         `${surface} with the '${key}' option`,
         prop,
-        `the lowered options are depth (numeric literal or null), colors: false, showHidden (true or false), compact (false or a number), breakLength, maxArrayLength and maxStringLength (a non-negative integer or null), getters (true, false, 'get' or 'set'), numericSeparator (true or false), ${dir ? "sorted (true or false), and customInspect: false" : "and sorted (true or false)"}`,
+        `the lowered options are depth (numeric literal or null), colors: false, showHidden (true or false), compact (false or a number), breakLength, maxArrayLength and maxStringLength (a non-negative integer or null), getters (true, false, 'get' or 'set'), numericSeparator (true or false), stylize (a callback), ${dir ? "sorted (true or false), and customInspect: false" : "and sorted (true or false)"}`,
       );
     }
   }
@@ -4362,6 +4544,7 @@ function directCallableInspect(lowerer: Lowerer, node: ts.Expression, loc: SrcLo
       // Node's Error constructors are native functions, not classes.
       return strLit(`[Function: ${cls.def.name.replace(/^%/, "")}]`, loc);
     }
+    if (cls.staticFields.length > 0) return null;
     // The printed name is the class object's JavaScript name, not the
     // internal one: a class declared inside a function has a scoped
     // internal name (`%cx…Point`) that Node never prints.
@@ -4477,8 +4660,8 @@ function lowerRuntimeInspect(
   return {
     kind: "seqExpr",
     stmts,
-    result: { kind: "libCall", fn: "insp.inspect", args: operands, type: STRING, loc },
-    type: STRING,
+    result: { kind: "libCall", fn: "insp.inspectValue", args: operands, type: DYN, loc },
+    type: DYN,
     loc,
   };
 }
@@ -4807,17 +4990,29 @@ function stringForParse(lowerer: Lowerer, value: IrExpr, node: ts.Expression): I
 }
 
 /** A conversion's constant text for an argument Node reads without
- * converting it (a symbol in %d/%i/%f prints NaN): the argument still
- * evaluates for its effects unless the value is a discard-safe read. */
+ * converting it (a symbol in %d/%i/%f prints NaN, an undefined or null value
+ * prints its name): the argument still evaluates for its effects unless the
+ * value is a discard-safe read. */
 function discardAs(value: IrExpr, text: string, loc: SrcLoc): IrExpr {
-  if (isSafeToDiscard(value)) return strLit(text, loc);
+  const stmts = discardEffects(value, loc);
+  if (stmts.length === 0) return strLit(text, loc);
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: value, loc }],
+    stmts,
     result: strLit(text, loc),
     type: STRING,
     loc,
   };
+}
+
+/** The statements that keep `value`'s effects when its answer is dropped. A
+ * sequence expression hands over its own statements and its result's: its
+ * result is not a valid statement on its own (a unit-typed one is a bare
+ * unitLit, which lives only inside a unionWrap). */
+function discardEffects(value: IrExpr, loc: SrcLoc): IrStmt[] {
+  if (isSafeToDiscard(value)) return [];
+  if (value.kind === "seqExpr") return [...value.stmts, ...discardEffects(value.result, loc)];
+  return [{ kind: "exprStmt", expr: value, loc }];
 }
 
 /** formatSArg over the already-lowered value of `node`. */
@@ -4839,8 +5034,10 @@ function formatSValue(
   if (t.kind === "f64")
     return { kind: "libCall", fn: "insp.f64", args: [value], type: STRING, loc };
   if (t.kind === "bool") return { kind: "toString", operand: value, type: STRING, loc };
-  if (t.kind === "undefinedT") return strLit("undefined", loc);
-  if (t.kind === "nullT") return strLit("null", loc);
+  // The unit kinds print their own name; the operand still evaluates for its
+  // effects.
+  if (t.kind === "undefinedT") return discardAs(value, "undefined", loc);
+  if (t.kind === "nullT") return discardAs(value, "null", loc);
   // %s of a symbol prints inspect's text ("Symbol(foo)") — String(sym)'s
   // answer too, one runtime call either way.
   if (t.kind === "symbol")
@@ -4870,13 +5067,20 @@ function formatSValue(
   // VERBATIM (typeof arg === 'string' in Node's formatter — inspect's
   // quoting never applies at the top level), every other arm inspects.
   if (t.kind === "union") {
-    const declaresToString = (arm: IrType): boolean => {
-      if (arm.kind !== "object" || isErrorClass(lowerer, arm.className)) return false;
-      for (let info = lowerer.classes.get(arm.className) ?? null; info; info = info.base)
-        if (info.methods.has("toString") || info.methods.has("sym:toPrimitive")) return true;
-      return false;
-    };
-    if (lowerer.unions.get(t.unionId)?.arms.some(declaresToString)) {
+    const arms = lowerer.unions.get(t.unionId)?.arms ?? [];
+    const errorHook = (arm: IrType): boolean =>
+      arm.kind === "object" &&
+      isErrorClass(lowerer, arm.className) &&
+      errorMayReachToPrimitive(lowerer, arm.className);
+    if (arms.some(errorHook))
+      lowerer.noLowering(
+        `util.format %s of an Error subclass that declares Symbol.toPrimitive`,
+        node,
+        "Node calls that arm's hook with hint 'string' (String(arg)) while the other arms inspect — convert the arm where its class is known",
+      );
+    const declaresToString = (arm: IrType): boolean =>
+      arm.kind === "object" && programClassConversion(lowerer, arm.className) !== null;
+    if (arms.some(declaresToString)) {
       lowerer.noLowering(
         `util.format %s of a union with a class arm that declares toString`,
         node,
@@ -4895,16 +5099,27 @@ function formatSValue(
   // Symbol.toPrimitive takes String(arg) in Node, not inspect, so the
   // program's conversion is the answer. A program class that declares one
   // lowers through the same class-to-primitive path as any other String()
-  // conversion.
-  if (t.kind === "object" && !isErrorClass(lowerer, t.className)) {
-    for (
-      let info: ClassInfo | null = lowerer.classes.get(t.className) ?? null;
-      info;
-      info = info.base
-    ) {
-      if (info.methods.has("toString") || info.methods.has("sym:toPrimitive"))
-        return lowerer.ensureString(value, node);
-    }
+  // conversion. The walk stops at the builtin error classes rather than
+  // skipping their subclasses: `Error.prototype.toString` is that built-in
+  // owner (`class Quiet extends Error {}` inspects), while a `toString` a
+  // subclass declares above it converts, through the error dispatch
+  // String(err) already lowers to. An error that may reach a
+  // Symbol.toPrimitive the program declares is refused by name before that:
+  // Node calls the hook with hint "string" ahead of any toString (and
+  // instead of inspecting a hook-only subclass), but an error instance has
+  // no ToPrimitive dispatch to lower to — String(err) answers
+  // Error.prototype.toString or the override — so either form would print
+  // the wrong text.
+  if (t.kind === "object") {
+    if (isErrorClass(lowerer, t.className) && errorMayReachToPrimitive(lowerer, t.className))
+      lowerer.noLowering(
+        `util.format %s of an Error subclass that declares Symbol.toPrimitive`,
+        node,
+        "Node calls the hook with hint 'string' (String(arg)) ahead of toString; call it where the class is known, e.g. pass value[Symbol.toPrimitive](\"string\")",
+      );
+    // Past that refusal, an error class's conversion here is its toString.
+    if (programClassConversion(lowerer, t.className) !== null)
+      return lowerer.ensureString(value, node);
   }
   // A record with a `toString` member is a custom conversion too: a
   // no-argument member returning a string is the conversion's exact shape
@@ -5361,9 +5576,11 @@ export function lowerFormatCall(
       }
       case 106: {
         // %j — JSON.stringify; undefined-valued args print "undefined"
-        // (Node appends the non-string result of tryStringify).
+        // (Node appends the non-string result of tryStringify), and the
+        // argument still evaluates for its effects, as the cursor advances
+        // either way.
         const value = lowerer.lowerExpr(node);
-        if (value.type.kind === "undefinedT") return strLit("undefined", loc);
+        if (value.type.kind === "undefinedT") return discardAs(value, "undefined", loc);
         // JSON.stringify(sym) is undefined in Node — %j prints the
         // "undefined" text. Folding drops the operand, so only
         // side-effect-free reads compose (the typeof-fold stance).

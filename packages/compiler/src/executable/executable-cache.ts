@@ -24,7 +24,12 @@ import {
 } from "../backend/native/contracts.js";
 import { runtimeSymbolOrderRequired } from "../backend/linker.js";
 import { optimizationKeyParts } from "../backend/optimization.js";
-import { type TargetCpu, cpuDispatchKeyParts, targetCpuKeyParts } from "../backend/target-cpu.js";
+import {
+  type TargetCpu,
+  cpuDispatchKeyParts,
+  targetCpuKeyParts,
+  wasmSimdKeyParts,
+} from "../backend/target-cpu.js";
 import { laneShapesFromEnvironment, laneShapesKeyParts } from "../ir/lane-plans.js";
 import { nativeBuildPartitions } from "../backend/native-codegen-core.js";
 import { privateSiblingPath } from "../backend/build-cache.js";
@@ -69,16 +74,26 @@ export interface EarlyExecutableNativeFeatures {
   bigintBytes: boolean;
   fileHandle: boolean;
   fetch: boolean;
+  proxy?: boolean;
   urlPattern?: boolean;
   webSocket?: boolean;
   eventTarget?: boolean;
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming:
+   * scr_wasm_streaming.c with the fetch unit. */
+  wasmStreaming?: boolean;
+  /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI). */
+  wasmJspi?: boolean;
+  /** The Node-API addon host (scr_napi.c) and the executable's exported
+   * napi_* symbols: a program that loads an addon through process.dlopen. */
+  napi?: boolean;
   warningReplace?: boolean;
   promiseRejectDyn?: boolean;
   jsObjectModel?: boolean;
   /** The buffer views registry: scr_js_buffers.c and mutable bytes headers. */
   mutableBuffers: boolean;
   fsFlags?: boolean;
+  inspPromise?: boolean;
   fsExistsValue?: boolean;
   moduleCompileCache?: boolean;
   sourceMap?: boolean;
@@ -141,6 +156,7 @@ export interface EarlyExecutableNativeFeatures {
   typeOrigins?: boolean;
   conversionTrace?: boolean;
   dynForAwait?: boolean;
+  dynArrayIter?: boolean;
   dynCollections?: boolean;
   dynIntegrityQueries?: boolean;
   reflectProtoTarget?: boolean;
@@ -149,9 +165,16 @@ export interface EarlyExecutableNativeFeatures {
   recordViewFrozen?: boolean;
   genBind?: boolean;
   genReceiver?: boolean;
+  /** Native i64/u64 accessors and formatting (scr_ints.c). Absent (false)
+   * otherwise. */
+  ints?: boolean;
   /** The kept-source read of a record-to-record conversion:
    * scr_record_source_get.c. Absent (false) otherwise. */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c). */
+  tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c). */
+  floatDigits?: boolean;
   /** A join of an array of strings: scr_arr_join_str.c. Absent (false)
    * otherwise. */
   arrJoinStr?: boolean;
@@ -294,6 +317,9 @@ export interface EarlyExecutableCacheOptions {
   /** The dev build's debug info: line tables or locals too. Omitted is the
    * default, line tables. */
   debugInfo?: "full" | "line-tables";
+  /** Omitted unless --strict is set: strict mode's own diagnostics (SC6107)
+   * make its result a different build, so it is its own cache entry. */
+  strict?: true;
   /** Omitted unless --static is set. */
   staticLink?: true;
   /** Omitted for the default Windows console subsystem. */
@@ -318,6 +344,8 @@ export interface EarlyExecutableCacheOptions {
   targetCpu?: TargetCpu;
   /** Omitted for builds without runtime CPU dispatch. */
   cpuDispatch?: true;
+  /** Omitted for a WASI module with its default SIMD128 target feature. */
+  wasmSimd?: false;
   /** Omitted without --profile-generate/--profile-use; otherwise the
    * pattern, or the digest of the profile's bytes. */
   profile?: string;
@@ -526,6 +554,7 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     ...optimizationKeyParts(options.optimization),
     ...(options.debugInfo === undefined ? [] : [`debug-info:${options.debugInfo}`]),
     ...(options.strip ? ["strip"] : []),
+    ...(options.strict ? ["strict"] : []),
     ...(options.staticLink ? ["static-link"] : []),
     ...(options.windowsSubsystem === "gui" ? ["windows-subsystem-gui"] : []),
     ...(options.detachedExit ? ["detached-exit"] : []),
@@ -535,6 +564,7 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     ...(options.exceptions === "rare" ? ["exceptions-rare"] : []),
     ...targetCpuKeyParts(options.targetCpu),
     ...cpuDispatchKeyParts(options.cpuDispatch),
+    ...wasmSimdKeyParts(options.wasmSimd),
     ...laneShapesKeyParts(laneShapesFromEnvironment()),
     ...(options.profile !== undefined ? [options.profile] : []),
     ...(options.functionLayout !== undefined ? [`layout:${options.functionLayout}`] : []),
@@ -588,6 +618,7 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
   for (const part of optimizationKeyParts(options.optimization)) hash.update(`${part}\0`);
   if (options.debugInfo !== undefined) hash.update(`debug-info:${options.debugInfo}\0`);
   if (options.strip) hash.update("strip\0");
+  if (options.strict) hash.update("strict\0");
   if (options.staticLink) hash.update("static-link\0");
   if (options.windowsSubsystem === "gui") hash.update("windows-subsystem-gui\0");
   if (options.detachedExit) hash.update("detached-exit\0");
@@ -597,6 +628,7 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
   if (options.exceptions === "rare") hash.update("exceptions-rare\0");
   for (const part of targetCpuKeyParts(options.targetCpu)) hash.update(`${part}\0`);
   for (const part of cpuDispatchKeyParts(options.cpuDispatch)) hash.update(`${part}\0`);
+  for (const part of wasmSimdKeyParts(options.wasmSimd)) hash.update(`${part}\0`);
   for (const part of laneShapesKeyParts(laneShapesFromEnvironment())) hash.update(`${part}\0`);
   if (options.profile !== undefined) hash.update(`${options.profile}\0`);
   if (options.functionLayout !== undefined) hash.update(`layout:${options.functionLayout}\0`);

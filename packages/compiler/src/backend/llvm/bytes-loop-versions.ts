@@ -8,6 +8,7 @@ import {
 } from "../../ir/ir.js";
 import {
   analyzeLoopSubtreeRanges,
+  loopReadRanges,
   type IntegerRange,
   type IntegerRanges,
 } from "../../ir/integer-ranges.js";
@@ -1337,17 +1338,20 @@ function widenReadRanges(
   if (!hasInvalidNaNGet(first.bounds)) return null;
   const entry = new Map<string, IntegerRange>();
   if (counted) entry.set(counted.localId, counted.range);
-  // The function's facts carry the counter's range too (a loop whose bound
-  // the range analysis proved, versioned without a counted loop).
-  for (const [node, range] of facts.ranges) {
-    if (range === null || node.kind !== "varRef") continue;
-    const known = entry.get(node.localId);
+  // Only the ranges the loop's own reads agree on seed the pass. A fact from elsewhere in the
+  // function describes a value the loop never sees: `off = 0; seen = off; off = k; for (…)
+  // out[i + off]` would otherwise hand `off` the range 0 and drop the check the write before
+  // the loop made necessary.
+  for (const [id, range] of loopReadRanges(loop, facts.ranges)) {
+    const known = entry.get(id);
     entry.set(
-      node.localId,
+      id,
       known ? { min: Math.max(known.min, range.min), max: Math.min(known.max, range.max) } : range,
     );
   }
-  const seed = analyzeLoopSubtreeRanges(loop, entry, first.bounds, facts.locals);
+  const seed = analyzeLoopSubtreeRanges(loop, entry, first.bounds, facts.locals, {
+    proven: facts.ranges,
+  });
   if (seed.size === 0) return null;
   const merged = new Map(facts.ranges);
   for (const [node, range] of seed) {
@@ -1367,7 +1371,9 @@ function widenReadRanges(
   for (const node of first.bounds) if (!second.bounds.has(node)) return null;
   // The guard now also covers the reads the first one proved, so their
   // element ranges (and everything built from them) hold in the fast copy.
-  const seeded = analyzeLoopSubtreeRanges(loop, entry, second.bounds, facts.locals);
+  const seeded = analyzeLoopSubtreeRanges(loop, entry, second.bounds, facts.locals, {
+    proven: facts.ranges,
+  });
   const ranges = new Map(second.ranges);
   for (const source of [seed, seeded])
     for (const [node, range] of source) {

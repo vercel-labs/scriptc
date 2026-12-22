@@ -115,6 +115,11 @@ ScrDyn *scr_fsp_glob_error(void);
  * scr_require_resolve answers the resolved id or real path (+1), or NULL
  * with Node's error pending. */
 ScrDyn *scr_require_computed(ScrDyn *id, ScrStr *importer, ScrStr *site, ScrArr *builtins);
+/* module.findPackageJSON(specifier[, base]): the package.json path Node's
+ * runtime lookup answers, or NULL with the exception pending. */
+ScrDyn *scr_module_find_package_json(const ScrDyn *specifier, const ScrDyn *base);
+/* The same call with no arguments: Node's ERR_MISSING_ARGS('specifier'). */
+ScrDyn *scr_module_find_package_json_missing(void);
 ScrStr *scr_require_resolve(ScrDyn *request, ScrDyn *options, ScrStr *importer, ScrStr *site,
                             ScrArr *builtins);
 

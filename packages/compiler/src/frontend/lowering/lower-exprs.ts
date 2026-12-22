@@ -13,6 +13,7 @@ import {
   arrayRootOf,
 } from "./builtins/array-classes.js";
 import { keyedHelperName } from "./stable-names.js";
+import { knownDictionaryWrite, lowerKnownDictionaryWriteValue } from "./dict-writes.js";
 import {
   isNewTarget,
   lowerNewTarget,
@@ -383,6 +384,20 @@ export function takeLowerExprAttemptsPeak(): number {
   return peak;
 }
 
+/** Test hook: while on, how many times each source expression was lowered,
+ * keyed by its text and position. A count per node rather than per
+ * statement: a probe that repeats one operand cannot hide behind another
+ * that got cheaper. */
+let loweringsByNode: Map<string, number> | null = null;
+
+/** Turns the per-node count on (a fresh map) or off, and returns the counts
+ * gathered since it was last turned on. */
+export function countLoweringsByNode(on: boolean): ReadonlyMap<string, number> {
+  const counted = loweringsByNode ?? new Map<string, number>();
+  loweringsByNode = on ? new Map() : null;
+  return counted;
+}
+
 /** Refuses the budget's owner when its lowering returned after the budget
  * was spent: a form that could finish from operands it had already probed
  * is not the form the full search would have picked. */
@@ -476,6 +491,10 @@ export function lowerExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr {
   try {
     if (!outermost && ++lowerExprAttempts > lowerExprAttemptLimit)
       lowerExprAttemptsExceeded(lowerer);
+    if (loweringsByNode !== null && expr.pos >= 0) {
+      const key = `${expr.getText()}@${expr.pos}`;
+      loweringsByNode.set(key, (loweringsByNode.get(key) ?? 0) + 1);
+    }
     // An own-key question about a record held under its type is answered
     // from the type (own-key-lists.ts). Only a `.length` read and a strict
     // equality can be one.
@@ -849,6 +868,7 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
       }
       return inner;
     }
+    if (inner.type.kind === "dyn") return inner;
     return lowerer.maybeNarrow(inner, expr);
   }
   if (ts.isSatisfiesExpression(expr)) {
@@ -3090,15 +3110,17 @@ export function lowerToNumberArguments(
 /** An argument a ToNumber site lowers: its evaluated value and the
  * conversion that makes it a number (null when the value already is one).
  * `runsCode`: the conversion can call program code. `spread`: the value is
- * a spread's array (lowerToNumberArguments' `lowerOther`). */
-interface NumberOperand {
+ * a spread's array (lowerToNumberArguments' `lowerOther`). A site that must
+ * convert after the other arguments have evaluated stages `value` and
+ * applies `convert` to the staged local's read. */
+export interface NumberOperand {
   value: IrExpr;
   convert: ((value: IrExpr) => IrExpr) | null;
   runsCode: boolean;
   spread?: boolean;
 }
 
-function numberOperand(lowerer: Lowerer, node: ts.Expression): NumberOperand {
+export function numberOperand(lowerer: Lowerer, node: ts.Expression): NumberOperand {
   let inner = node;
   while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
   const loc = locOf(inner);
@@ -3453,8 +3475,26 @@ export function dynMemberReference(
   target: ts.ElementAccessExpression | ts.PropertyAccessExpression,
   recv: IrExpr,
   loc: SrcLoc,
+  /** A constant name whose write takes the static dictionary tier. */
+  dictName: string | null = null,
 ): { stmts: IrStmt[]; store: (stored: IrExpr) => IrStmt } {
   const receiver = lowerer.declareHiddenLocal("%setReceiver", DYN);
+  if (dictName !== null)
+    return {
+      stmts: [{ kind: "varDecl", localId: receiver.id, init: recv, loc }],
+      store: (stored) => ({
+        kind: "exprStmt",
+        expr: lowerKnownDictionaryWriteValue(
+          lowerer,
+          target.expression,
+          varRef(receiver.id, DYN, loc),
+          dictName,
+          stored,
+          loc,
+        ),
+        loc,
+      }),
+    };
   const boxedKey = ts.isElementAccessExpression(target)
     ? lowerer.lowerExprExpecting(target.argumentExpression, DYN)
     : lowerer.coerceToExpected({ kind: "strLit", value: target.name.text, type: STRING, loc }, DYN);
@@ -3530,7 +3570,16 @@ export function lowerDynMemberStore(
   recv: IrExpr,
   lowerRaw: () => IrExpr,
 ): IrExpr {
-  const reference = dynMemberReference(lowerer, target, recv, loc);
+  const constantName = ts.isPropertyAccessExpression(target)
+    ? target.name.text
+    : ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)
+      ? target.argumentExpression.text
+      : null;
+  const dictName =
+    constantName !== null && knownDictionaryWrite(lowerer, target.expression, valueNode)
+      ? constantName
+      : null;
+  const reference = dynMemberReference(lowerer, target, recv, loc, dictName);
   const raw = lowerRaw();
   const value: IrExpr =
     raw.type.kind === "void"

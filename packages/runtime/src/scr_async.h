@@ -23,6 +23,18 @@ ScrPromise *scr_tp_set_immediate(void);
  * tiebreaks) drives everything after %main returns. See scr_async.c.
  */
 ScrPromise *scr_promise_new(void);
+/* The promise a pending Atomics.waitAsync registered (scr_shared.c);
+ * +1 moved into the result record's value field. */
+ScrPromise *scr_atomics_wait_async_promise(void);
+
+typedef struct ScrWaitAsyncHooks {
+  ScrPromise *(*create)(void);
+  ScrPromise *(*retain)(ScrPromise *);
+  void (*release)(ScrPromise *);
+  void (*fulfill)(ScrPromise *, bool notified);
+  double (*now_ms)(void);
+} ScrWaitAsyncHooks;
+extern const ScrWaitAsyncHooks *scr_wait_async_hooks;
 
 /* The rejectionHandled owed-queue hooks (scr_async.c): main(), and the
  * library initializer, call scr_rjh_owed_install() only in a program that
@@ -116,6 +128,13 @@ bool scr_fiber_native_stack(uintptr_t *low, size_t *size);
  * stack, so that record must forget the mapping when it goes away. NULL
  * until the wasm unit installs its handler. */
 extern void (*scr_wasm_stack_unmapped)(uintptr_t low);
+/* The WebAssembly unit's per-stack execution state (scr_wasm.c). The
+ * SCR_WASM_FIBER_STATE build of this unit binds the running stack's record
+ * whenever the current fiber changes: `slot` is the fiber's field for its
+ * record, NULL for the thread's main stack. The record is created on the
+ * fiber's first entry into Wasm and released with the fiber. */
+void scr_wasm_fiber_enter(void **slot);
+void scr_wasm_fiber_state_free(void *state);
 /* Spawn + run eagerly to the first suspension; returns the promise, +1. */
 ScrPromise *scr_async_spawn(void (*entry)(ScrFiber *, void *), void *argpack);
 /* The same for a module evaluation body, with SCR_MODULE_STACK instead of an
@@ -287,10 +306,13 @@ void scr_dyn_then_spawn(void *ctx, ScrPromise *src);
 typedef struct ScrPromiseReaction {
   void (*react)(void *ctx, ScrPromise *settled);
   void (*drop)(void *ctx);
+  bool traced;
 } ScrPromiseReaction;
 /* Subscribes a native reaction to `p` (the descriptor outlives it) and
  * marks `p` handled, as a `then` does. */
 void scr_promise_react(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx);
+void scr_promise_react_dyn(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx,
+                           ScrDyn *traced);
 /* The same without the mark: `p` counts as handled once the reaction's own
  * steps observe it (scr_promise_settled_now), as it did when a fiber that
  * awaited it resumed. A rejection already reported as unhandled therefore
@@ -431,6 +453,7 @@ double scr_ar_execution_trigger(void);
 /* executionAsyncResource(): the AsyncResource whose runInAsyncScope or
  * bound call is executing (+1), and a shared plain object elsewhere (+1). */
 ScrDyn *scr_ar_execution_resource(void);
+ScrDyn *scr_eaer_new(ScrDyn *options, ScrStr *default_name);
 
 /* ── node:async_hooks execution ids and hooks ─────────────────────────
  * The always-linked core keeps one execution-id pair and ONE NULL hook
@@ -461,6 +484,7 @@ typedef struct ScrAsyncHookOps {
    * checkpoint, never inside the release or collector pass that ended it. */
   void (*destroy)(double id);
   void (*promise_resolve)(double id); /* a tracked promise settled */
+  ScrDyn *(*box_promise)(ScrPromise *p);
 } ScrAsyncHookOps;
 extern SCR_TL const ScrAsyncHookOps *scr_async_hook_ops; /* NULL: not tracking */
 double scr_async_execution_id(void);
@@ -472,7 +496,14 @@ double scr_async_execution_trigger(void);
 typedef struct {
   double id;
   double trigger;
+  ScrDyn *resource;
+  ScrPromise *promise;
 } ScrAsyncExecState;
+/* The resource of the execution that is running (borrowed; NULL when none):
+ * a tracked timer, immediate or tick answers its own object (scr_async.c),
+ * and a promise's reactions and await continuations answer that promise. */
+ScrDyn *scr_async_execution_resource(void);
+ScrPromise *scr_async_execution_promise(void);
 ScrAsyncExecState scr_async_exec_enter(double id, double trigger);
 void scr_async_exec_leave(ScrAsyncExecState prev);
 double scr_async_next_id(void);
@@ -529,6 +560,9 @@ void scr_process_set_uncaught_capture(ScrDyn *fn);
  * ERR_INVALID_ARG_TYPE for a non-function listener. */
 void scr_process_on_multiple_resolves(ScrDyn *fn, bool once);
 void scr_process_off_multiple_resolves(ScrDyn *fn);
+void scr_process_on_worker_message(ScrDyn *fn, bool once);
+void scr_process_off_worker_message(ScrDyn *fn);
+int scr_process_worker_message_deliver(ScrDyn *value, double source);
 /* The settle-time hook the registration above installs (NULL while no
  * listener is registered): `type` 0 = resolve / 1 = reject names the settle
  * that lost, `value` is what it passed, +1 and owned by the hook.
@@ -577,11 +611,15 @@ void scr_process_on_warning(ScrDyn *fn);
 void scr_process_off_warning(ScrDyn *fn);
 void scr_process_emit_warning(ScrDyn *args);
 /* process.emit(event, ...args): dispatch to the listeners of the process
- * events registered as checked-dynamic callbacks — the exception families,
- * 'warning' and the rejection families — answering whether any listener
- * existed (Node's EventEmitter return). The compiler refuses the typed
- * listener families, and a name none of these matches answers false. */
+ * events this unit registers as checked-dynamic callbacks — the exception
+ * families and 'worker' — answering whether any listener existed (Node's
+ * EventEmitter return). A name none of them matches answers false. */
 bool scr_process_emit_named(ScrDyn *event, ScrDyn *args);
+/* process.on/once/off('worker', fn) and the emit scr_worker_events.c queues
+ * for each created Worker: the listener receives that Worker handle. */
+void scr_process_on_worker(ScrDyn *fn, bool once);
+void scr_process_off_worker(ScrDyn *fn);
+void scr_process_emit_worker(ScrDyn *worker);
 /* process.emit('error', ...): no 'error' listener can be registered, so
  * Node's EventEmitter contract throws — an Error payload throws itself, any
  * other payload throws ERR_UNHANDLED_ERROR. */
@@ -598,6 +636,10 @@ void scr_process_set_emit_warning(ScrDyn *fn);
  * made from node_modules) — at once for a static ES import, which Node
  * links before any module evaluates, otherwise on the next tick. */
 void scr_punycode_warn(bool immediate, bool report);
+/* The require() form alone: the same first-load latch and report, queued on
+ * the next tick (a program whose only work is synchronous keeps the loop
+ * live for it). */
+void scr_punycode_warn_deferred(bool report);
 /* The deprecated Buffer() and new Buffer() called outside node_modules
  * (scr_async_dyn.c): DEP0005 on the next tick, once, within Node's
  * 10000-call check (scr_buffer_deprecation_count). */
@@ -621,6 +663,11 @@ extern SCR_TL void (*scr_warning_leak_hook)(ScrDyn *type, double count, ScrDyn *
  * hint follows only the first warning report of the process, whichever
  * unit prints it (scr_lib.c). */
 extern SCR_TL bool scr_warning_trace_hint_shown;
+/* True while a queued warning is delivered (scr_async.c's string tick;
+ * scr_lib.c). Node queues a warning's 'warning' event before it runs, so a
+ * process.emitWarning replacement installed after the queue does not see
+ * that warning. */
+extern SCR_TL bool scr_warning_queued_delivery;
 /* process.noDeprecation (0), process.throwDeprecation (1),
  * process.traceDeprecation (2) and process.traceProcessWarnings (3): the
  * stored value (+1; undefined until assigned), the assignment (borrowed),
@@ -639,6 +686,16 @@ void scr_warning_emit_deferred(ScrDyn *warning);
  * constructor) is undefined (DEP0203). */
 void scr_warning_emit_deferred_undefined_ctor(ScrDyn *warning);
 ScrDyn *scr_warning_new(ScrStr *message, const char *type, const ScrStr *code);
+/* The same report for a unit linked without scr_async_dyn.c: queues
+ * process.emitWarning(message, { type }) on the next tick; `message` moves
+ * in. The 'warning' listeners run when the process-warning unit is linked,
+ * otherwise the default report prints it. */
+void scr_warning_emit_string_next_tick(const char *type, ScrStr *message);
+/* Non-NULL while a process.emitWarning replacement is installed: given a
+ * runtime warning's type and message (+1), it calls the program's function
+ * synchronously and answers true (the message is consumed), or answers false
+ * to leave the default next-tick emission. */
+extern bool (*scr_warning_emit_sync_hook)(const char *type, ScrStr *message);
 /* The promise-or-absent await's unit arm: one microtask hop, like JS's
  * await of any non-thenable (and like awaiting a settled promise). */
 void scr_await_hop(void);
@@ -764,6 +821,8 @@ void scr_set_timeout(ScrClosure *cb, double ms); /* cb ownership moves in */
  * checkpoint (the fs error-first callbacks). cb moves in and is called as
  * a zero-argument closure. */
 void scr_loop_defer(ScrClosure *cb);
+void scr_loop_set_napi(bool (*pending)(void), bool (*dispatch)(void),
+                       int (*pollfd)(void), void (*stop)(void));
 /* setInterval/clearInterval: the handle is the number the fallback
  * declarations promise (ids start at 1, so `if (handle)` narrows like
  * Node's Timeout truthiness). A live interval keeps the loop alive;
@@ -887,6 +946,14 @@ void scr_process_write_callback(ScrClosure *cb, ScrFsRenameFn fn);
  * nextTicks run in true FIFO order (in Node they are the same queue).
  * Teardown drops markers without running them. */
 void scr_next_tick_raw(void (*fn)(void));
+
+void scr_set_check_raw(void (*fn)(void));
+
+/* The same marker with an owner: `cancel` releases what the marker holds when
+ * teardown drops it before it runs (NULL: nothing). A unit whose marker
+ * drains a queue of its own passes the drain as `cancel`, so the queue is
+ * freed whether the marker runs or the loop takes it away. */
+void scr_next_tick_raw_owned(void (*fn)(void), void (*cancel)(void));
 /* The owner of raw-tick state that the markers themselves hold (a queue the
  * marker drains) releases it here: teardown drops queued markers without
  * running them, so their owner's state would leak otherwise. Called on the
@@ -905,8 +972,9 @@ void scr_nticks_teardown(void);
 /* process.listeners/listenerCount/removeAllListeners over the IPC channel's
  * 'message'/'disconnect' registries (scr_child.c). The introspection entry
  * points live in the dyn-async unit, which a program may link without
- * child_process; the child unit installs these hooks at startup, and NULL
- * means the program has no channel, so there are no IPC listeners. */
+ * child_process; the child unit publishes these hooks when it creates the
+ * process channel, and NULL means the program has no channel, so there are no
+ * IPC listeners. */
 typedef struct {
   double (*listener_count)(ScrStr *name);
   ScrDyn *(*listeners)(ScrStr *name);

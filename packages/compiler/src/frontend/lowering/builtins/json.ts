@@ -168,9 +168,15 @@ export function lowerJsonMethodCall(
           `JSON.stringify callback input of type '${lowerer.fmt(value.type)}' (the value must cross the checked-dynamic boundary)`,
         );
       }
+      // A property-list replacer whose binding is never assigned (nested
+      // functions included) answers no values of its own; any other replacer
+      // may be a function and is left open for the class-hook demand.
+      const replacerFn = lowerer.isFixedArrayReplacer(replacer!)
+        ? "json.stringifyArrayReplacer"
+        : "json.stringifyReplacer";
       const raw: IrExpr = {
         kind: "libCall",
-        fn: "json.stringifyReplacer",
+        fn: replacerFn,
         args: [
           boxed,
           varRef(callbackSlot.id, DYN, loc),
@@ -685,11 +691,6 @@ function jsonNullishArgument(lowerer: Lowerer, node: ts.Expression): boolean {
   );
 }
 
-/** JSON callbacks cross the same checked native function boundary as other
- * runtime callbacks. Reviver source contexts need parser source tracking;
- * refuse signatures that request one until that protocol is implemented.
- * A replacer may also be an array of property names, which the runtime
- * reads as Node's PropertyList. */
 function lowerJsonCallback(
   lowerer: Lowerer,
   node: ts.Expression,

@@ -460,6 +460,7 @@ struct ScrAsyncResource {
    * point is the last reference, which is where that destroy is emitted. */
   bool manual_destroy;
   bool destroy_registered;
+  ScrDyn *emitter;
   /* The live list, only so the process releases what a program still holds
    * at exit (the resource itself is reclaimed by its last reference). */
   struct ScrAsyncResource *next;
@@ -488,16 +489,15 @@ static void scr_ar_release_payload(ScrAsyncResource *r) {
     scr_als_ctx_release(r->ctx);
     r->ctx = NULL;
   }
+  if (r->emitter != NULL) {
+    scr_dyn_release(r->emitter);
+    r->emitter = NULL;
+  }
 }
 
-/* Destroy events a resource's emitDestroy queued: Node emits them from a
- * later iteration than the call itself, so the drain runs from a next tick
- * and dispatches to whichever destroy hooks are enabled when it runs. */
 static SCR_TL double *scr_ar_destroy_queue = NULL;
 static SCR_TL size_t scr_ar_destroy_len = 0, scr_ar_destroy_cap = 0;
 static SCR_TL bool scr_ar_destroy_scheduled = false;
-/* The exit walk releases every live resource; the automatic destroy must not
- * queue a tick from an atexit handler. */
 static SCR_TL bool scr_ar_tearing_down = false;
 
 static void scr_ar_queue_destroy(double id) {
@@ -512,7 +512,7 @@ static void scr_ar_queue_destroy(double id) {
   scr_ar_destroy_queue[scr_ar_destroy_len++] = id;
   if (!scr_ar_destroy_scheduled) {
     scr_ar_destroy_scheduled = true;
-    scr_next_tick_raw(scr_ar_flush_destroy);
+    scr_set_check_raw(scr_ar_flush_destroy);
   }
 }
 
@@ -530,6 +530,7 @@ static void scr_ar_teardown(void) {
   free(scr_ar_destroy_queue);
   scr_ar_destroy_queue = NULL;
   scr_ar_destroy_len = scr_ar_destroy_cap = 0;
+  scr_ar_destroy_scheduled = false;
   scr_dyn_release(scr_ar_default_resource);
   scr_ar_default_resource = NULL;
   /* Releasing a resource's captured store can release the resource itself — a
@@ -587,6 +588,7 @@ static void scr_ar_trace(void *o, ScrTraceVisit visit, void *ctx) {
   ScrAsyncResource *r = o;
   visit(r->type, ctx);
   visit(r->ctx, ctx);
+  visit(r->emitter, ctx);
 }
 
 static void scr_ar_gcfree(void *o) {
@@ -732,8 +734,17 @@ ScrDyn *scr_ar_new(ScrDyn *type, ScrDyn *options) {
       ScrDyn *key = scr_dyn_new_str(key_name);
       scr_str_release(key_name);
       ScrDyn *value = scr_dyn_reflect_get(options, key, options);
+      if (value == NULL) {
+        scr_dyn_release(key);
+        return NULL;
+      }
+      const bool given = value->kind != SCR_DYN_UNDEF;
+      ScrDyn *stored = given ? scr_dyn_reflect_get(options, key, options) : NULL;
       scr_dyn_release(key);
-      if (value == NULL) return NULL; /* pending: a null receiver's read */
+      if (given && stored == NULL) {
+        scr_dyn_release(value);
+        return NULL;
+      }
       /* Node reads requireManualDestroy before it validates the trigger,
        * so a throwing getter here answers before the trigger's error. */
       ScrStr *manual_name = scr_str_new("requireManualDestroy", 20);
@@ -742,19 +753,24 @@ ScrDyn *scr_ar_new(ScrDyn *type, ScrDyn *options) {
       ScrDyn *manual = scr_dyn_reflect_get(options, manual_key, options);
       scr_dyn_release(manual_key);
       if (manual == NULL) {
+        scr_dyn_release(stored);
         scr_dyn_release(value);
         return NULL;
       }
       manual_destroy = scr_dyn_truthy(manual);
       scr_dyn_release(manual);
-      if (value->kind == SCR_DYN_UNDEF) trigger = scr_async_execution_id();
-      else if (value->kind == SCR_DYN_NUM) trigger = value->v.num;
-      if ((value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NUM) ||
-          !scr_ar_safe_integer(trigger) || trigger < -1) {
-        scr_ar_invalid_trigger(value);
+      if (!given) {
+        trigger = scr_async_execution_id();
+      } else if (stored->kind == SCR_DYN_NUM && scr_ar_safe_integer(stored->v.num) &&
+                 stored->v.num >= -1) {
+        trigger = stored->v.num;
+      } else {
+        scr_ar_invalid_trigger(stored);
+        scr_dyn_release(stored);
         scr_dyn_release(value);
         return NULL;
       }
+      scr_dyn_release(stored);
       scr_dyn_release(value);
     }
   }
@@ -783,6 +799,7 @@ ScrDyn *scr_ar_new(ScrDyn *type, ScrDyn *options) {
   r->destroyed = false;
   r->manual_destroy = manual_destroy;
   r->destroy_registered = false;
+  r->emitter = NULL;
   r->next = scr_ar_live;
   scr_ar_live = r;
   scr_ar_live_count++;
@@ -925,18 +942,150 @@ ScrDyn *scr_ar_bind_static(ScrDyn *fn, ScrDyn *type, ScrDyn *this_arg) {
 
 ScrDyn *scr_ar_emit_destroy(ScrDyn *handle) {
   ScrAsyncResource *r = scr_ar_payload(handle);
-  if (r != NULL && !r->destroyed) {
-    /* Node's emitDestroy marks the resource destroyed and fires the destroy
-     * hook; it keeps the captured store context, so a runInAsyncScope call or
-     * a bound callback made after the destroy still runs inside the resource's
-     * stores. The context is released with the resource itself — when the
-     * value and every binding that holds it are gone, or at exit — so a
-     * per-request resource stops holding its request's stores as soon as the
-     * program drops it. A second destroy is a no-op. */
+  if (r != NULL) {
     r->destroyed = true;
     if (scr_ah_has_enabled_callback(3)) scr_ar_queue_destroy(r->async_id);
   }
   return scr_dyn_retain(handle);
+}
+
+typedef struct ScrEaErScope {
+  ScrAsyncExecState exec;
+  ScrAsyncResource *resource;
+  ScrAsyncResource *prev_resource;
+  ScrAlsCtx *prev_ctx;
+} ScrEaErScope;
+
+static SCR_COLD void scr_eaer_hook_error(void) {
+  scr_exc_print_uncaught();
+  scr_process_exit((double)scr_exit_code_hint_get());
+}
+
+static void *scr_eaer_enter(ScrDyn *resource) {
+  ScrAsyncResource *r = scr_ar_payload(resource);
+  if (r == NULL) return NULL;
+  ScrEaErScope *s = malloc(sizeof *s);
+  if (!s) scr_ad_oom();
+  s->resource = r;
+  s->exec = scr_async_exec_enter(r->async_id, r->trigger_id);
+  s->prev_resource = scr_ar_current_resource;
+  scr_ar_current_resource = r;
+  scr_ah_dispatch_id(r->async_id, 0);
+  if (scr_exc_pending()) scr_eaer_hook_error();
+  s->prev_ctx = scr_als_dispatch_enter(r->ctx);
+  return s;
+}
+
+static void scr_eaer_exit(void *token) {
+  ScrEaErScope *s = token;
+  if (s == NULL) return;
+  ScrCaught *pending = scr_exc_pending() ? scr_exc_take() : NULL;
+  scr_als_dispatch_leave(s->prev_ctx);
+  scr_ah_dispatch_id(s->resource->async_id, 1);
+  scr_ar_current_resource = s->prev_resource;
+  scr_async_exec_leave(s->exec);
+  free(s);
+  if (scr_exc_pending()) {
+    if (pending != NULL) scr_caught_release(pending);
+    scr_eaer_hook_error();
+  }
+  if (pending != NULL) {
+    scr_rethrow(pending);
+    scr_caught_release(pending);
+  }
+}
+
+static void scr_eaer_attach_emitter(ScrDyn *resource, ScrDyn *view) {
+  ScrAsyncResource *r = scr_ar_payload(resource);
+  if (r == NULL) {
+    scr_dyn_release(view);
+    return;
+  }
+  scr_dyn_release(r->emitter);
+  r->emitter = view;
+}
+
+static const ScrEeAsyncScope scr_eaer_scope = {&scr_eaer_enter, &scr_eaer_exit,
+                                               &scr_eaer_attach_emitter};
+
+static ScrDyn *scr_eaer_option(ScrDyn *options, const char *member, size_t member_len) {
+  const ScrDynKind kind = options->kind;
+  if (kind == SCR_DYN_UNDEF || kind == SCR_DYN_NULL || kind == SCR_DYN_NUM ||
+      kind == SCR_DYN_BOOL || kind == SCR_DYN_BIGINT || kind == SCR_DYN_SYMBOL)
+    return scr_dyn_retain(scr_dyn_undefined());
+  ScrStr *text = scr_str_new(member, member_len);
+  ScrDyn *key = scr_dyn_new_str(text);
+  scr_str_release(text);
+  ScrDyn *value = scr_dyn_reflect_get(options, key, options);
+  scr_dyn_release(key);
+  return value;
+}
+
+ScrDyn *scr_eaer_new(ScrDyn *options, ScrStr *default_name) {
+  scr_ee_async_scope = &scr_eaer_scope;
+  ScrDyn *type = NULL;
+  ScrDyn *opts = options;
+  if (options->kind == SCR_DYN_STR) {
+    type = scr_dyn_new_str(options->v.str);
+    opts = scr_dyn_undefined();
+  } else {
+    ScrDyn *name = scr_eaer_option(options, "name", 4);
+    if (name == NULL) return NULL;
+    if (name->kind != SCR_DYN_STR) {
+      scr_dyn_prop_type_fail("options.name", "of type string", name);
+      scr_dyn_release(name);
+      return NULL;
+    }
+    ScrDyn *again = scr_eaer_option(options, "name", 4);
+    scr_dyn_release(name);
+    if (again == NULL) return NULL;
+    if (scr_dyn_truthy(again)) {
+      type = again;
+    } else {
+      scr_dyn_release(again);
+      ScrStr *fallback = scr_str_new(default_name->data, default_name->len);
+      type = scr_dyn_new_str(fallback);
+      scr_str_release(fallback);
+    }
+    ScrDyn *capture = scr_eaer_option(options, "captureRejections", 17);
+    if (capture == NULL) {
+      scr_dyn_release(type);
+      return NULL;
+    }
+    const bool wanted = scr_dyn_truthy(capture);
+    scr_dyn_release(capture);
+    if (wanted) {
+      capture = scr_eaer_option(options, "captureRejections", 17);
+      if (capture == NULL) {
+        scr_dyn_release(type);
+        return NULL;
+      }
+      if (capture->kind != SCR_DYN_BOOL) {
+        scr_dyn_prop_type_fail("options.captureRejections", "of type boolean", capture);
+        scr_dyn_release(capture);
+        scr_dyn_release(type);
+        return NULL;
+      }
+      scr_dyn_release(capture);
+      capture = scr_eaer_option(options, "captureRejections", 17);
+      if (capture == NULL) {
+        scr_dyn_release(type);
+        return NULL;
+      }
+      if (scr_dyn_truthy(capture)) {
+        static const char message[] =
+            "EventEmitterAsyncResource with captureRejections: true is not supported yet";
+        scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+        scr_dyn_release(capture);
+        scr_dyn_release(type);
+        return NULL;
+      }
+      scr_dyn_release(capture);
+    }
+  }
+  ScrDyn *box = scr_ar_new(type, opts);
+  scr_dyn_release(type);
+  return box;
 }
 
 /* executionAsyncResource(): the resource whose scope is executing (a fresh
@@ -949,6 +1098,10 @@ ScrDyn *scr_ar_execution_resource(void) {
     scr_ar_retain(scr_ar_current_resource);
     return scr_ar_box(scr_ar_current_resource);
   }
+  ScrDyn *kind = scr_async_execution_resource();
+  if (kind != NULL) return scr_dyn_retain(kind);
+  ScrPromise *promise = scr_async_execution_promise();
+  if (promise != NULL) return scr_dyn_new_promise(promise);
   scr_ar_ensure_teardown();
   if (scr_ar_default_resource == NULL) scr_ar_default_resource = scr_dyn_new_obj();
   return scr_dyn_retain(scr_ar_default_resource);
@@ -974,6 +1127,13 @@ static const ScrDynHandleMethod scr_ar_methods[] = {{"runInAsyncScope", 0, false
 static ScrDyn *scr_ar_empty_view(void *h) {
   (void)h;
   return scr_dyn_new_obj();
+}
+
+static ScrDyn *scr_ar_get(void *h, const char *key, size_t key_len) {
+  ScrAsyncResource *r = h;
+  if (r == NULL || r->emitter == NULL) return NULL;
+  if (key_len != 12 || memcmp(key, "eventEmitter", 12) != 0) return NULL;
+  return scr_dyn_retain(r->emitter);
 }
 
 /* Dynamic member calls (`resource.runInAsyncScope(...)` on a value the
@@ -1027,6 +1187,7 @@ static ScrDyn *scr_ar_box(ScrAsyncResource *r) {
         .retain = scr_ar_retain,
         .release = scr_ar_release,
         .invoke = scr_ar_invoke,
+        .get = scr_ar_get,
         .inspect_view = scr_ar_empty_view,
         .json_empty_object = true,
         .inspect_view_empty = true,
@@ -1351,6 +1512,40 @@ void scr_process_off_uncaught_exception(ScrDyn *fn, bool monitor) {
   size_t k = monitor ? 1 : 0;
   scr_rej_remove(scr_uncaught_ls[k], &scr_uncaught_n[k], fn);
   scr_uncaught_sync_hook();
+}
+
+static SCR_TL ScrRejListener *scr_worker_ls = NULL;
+static SCR_TL size_t scr_nworker = 0, scr_worker_cap = 0;
+
+static void scr_worker_teardown(void) {
+  for (size_t i = 0; i < scr_nworker; i++) scr_rej_release(&scr_worker_ls[i]);
+  free(scr_worker_ls);
+  scr_worker_ls = NULL;
+  scr_nworker = scr_worker_cap = 0;
+}
+
+/* The listeners each created Worker is delivered to; the registry stays
+ * native under Node islands, where the Worker scriptc creates is not a Node
+ * Worker. */
+void scr_process_on_worker(ScrDyn *fn, bool once) {
+  if (!scr_rej_check_listener(fn)) return;
+  static SCR_TL bool armed = false;
+  if (!armed) {
+    armed = true;
+    scr_atexit(scr_worker_teardown);
+  }
+  scr_rej_push(&scr_worker_ls, &scr_nworker, &scr_worker_cap, fn, once);
+}
+
+void scr_process_off_worker(ScrDyn *fn) {
+  if (!scr_rej_check_listener(fn)) return;
+  scr_rej_remove(scr_worker_ls, &scr_nworker, fn);
+}
+
+void scr_process_emit_worker(ScrDyn *worker) {
+  if (scr_nworker == 0) return;
+  ScrDyn *args[1] = {worker};
+  (void)scr_rej_fire(&scr_worker_ls, &scr_nworker, args, 1);
 }
 
 /* V8's side-effect-free string of a value, which Node's
@@ -2282,6 +2477,57 @@ void scr_process_off_warning(ScrDyn *fn) {
   }
 }
 
+static SCR_TL ScrRejListener *scr_worker_message_listeners = NULL;
+static SCR_TL size_t scr_nworker_message = 0, scr_worker_message_cap = 0;
+
+static void scr_worker_message_teardown(void) {
+  for (size_t i = 0; i < scr_nworker_message; i++)
+    scr_rej_release(&scr_worker_message_listeners[i]);
+  free(scr_worker_message_listeners);
+  scr_worker_message_listeners = NULL;
+  scr_nworker_message = scr_worker_message_cap = 0;
+}
+
+void scr_process_on_worker_message(ScrDyn *fn, bool once) {
+  if (fn->kind != SCR_DYN_FUNC) {
+    scr_dyn_arg_type_fail("listener", "of type function", fn);
+    return;
+  }
+  static SCR_TL bool teardown_armed = false;
+  if (!teardown_armed) {
+    teardown_armed = true;
+    scr_atexit(scr_worker_message_teardown);
+  }
+  scr_rej_push(&scr_worker_message_listeners, &scr_nworker_message, &scr_worker_message_cap, fn,
+               once);
+}
+
+void scr_process_off_worker_message(ScrDyn *fn) {
+  if (fn->kind != SCR_DYN_FUNC) {
+    scr_dyn_arg_type_fail("listener", "of type function", fn);
+    return;
+  }
+  scr_rej_remove(scr_worker_message_listeners, &scr_nworker_message, fn);
+}
+
+int scr_process_worker_message_deliver(ScrDyn *value, double source) {
+  if (scr_nworker_message == 0) return 0;
+  ScrDyn *args[2] = {value, scr_dyn_new_num(source)};
+  scr_rej_fire(&scr_worker_message_listeners, &scr_nworker_message, args, 2);
+  scr_dyn_release(args[1]);
+  if (scr_exc_pending()) {
+    scr_exc_clear();
+    return -1;
+  }
+  return 1;
+}
+
+static ScrDyn *scr_pd_rejection_array(const ScrRejListener *list, size_t n);
+
+static ScrDyn *scr_process_worker_message_listeners(void) {
+  return scr_pd_rejection_array(scr_worker_message_listeners, scr_nworker_message);
+}
+
 /* process.noDeprecation (0), process.throwDeprecation (1),
  * process.traceDeprecation (2) and process.traceProcessWarnings (3):
  * ordinary writable process properties, undefined until the program
@@ -2377,9 +2623,7 @@ static bool scr_warning_is_deprecation(const ScrDyn *w) {
 }
 
 /* NODE_NO_WARNINGS=1: Node reads it once at startup (exactly the value "1")
- * and leaves out its default report, while 'warning' listeners still run. The
- * process's own environment table is not the program's `process.env`, so an
- * assignment at run time changes nothing here, as in Node. */
+ * and leaves out its default report, while 'warning' listeners still run. */
 static bool scr_warnings_silenced(void) { return scr_env_no_warnings(); }
 
 /* The body of Node's startup 'warning' listener: "(node:pid) [CODE] Name:
@@ -2624,6 +2868,20 @@ static void scr_emit_warning_override_teardown(void) {
   scr_emit_warning_override = NULL;
 }
 
+/* A runtime-built warning while a replacement is installed: Node's modules
+ * call process.emitWarning itself, so the program's function runs now, in
+ * the caller's frame (a throw reaches the caller). Answers false when no
+ * replacement is installed, leaving the default next-tick emission. */
+static void scr_emit_warning_replaced(ScrStr *message, ScrStr *type, ScrStr *code, bool undefined_ctor);
+
+static bool scr_emit_warning_sync(const char *type, ScrStr *message) {
+  if (scr_emit_warning_override == NULL) return false;
+  ScrStr *type_text = scr_str_new(type, strlen(type));
+  scr_emit_warning_replaced(message, type_text, NULL, false);
+  scr_str_release(type_text);
+  return true;
+}
+
 void scr_process_set_emit_warning(ScrDyn *fn) {
   if (scr_emit_warning_override == NULL) scr_atexit(scr_emit_warning_override_teardown);
   ScrDyn *previous = scr_emit_warning_override;
@@ -2633,6 +2891,7 @@ void scr_process_set_emit_warning(ScrDyn *fn) {
    * here once a replacement exists. */
   scr_warning_emit_hook = scr_emit_warning;
   scr_warning_leak_hook = scr_emit_leak_warning;
+  scr_warning_emit_sync_hook = scr_emit_warning_sync;
 }
 
 /* A runtime-built warning while a replacement is installed: Node's modules
@@ -2661,7 +2920,10 @@ static void scr_emit_warning_replaced(ScrStr *message, ScrStr *type, ScrStr *cod
  * Borrows message. */
 static void scr_emit_warning_impl(const char *name, const char *code, ScrStr *message) {
 #ifdef SCR_WARNING_REPLACE
-  if (scr_emit_warning_override != NULL) {
+  /* A warning queued while the property held Node's own function keeps its
+   * 'warning' event and report even when a replacement is installed before
+   * the tick runs. */
+  if (scr_emit_warning_override != NULL && !scr_warning_queued_delivery) {
     ScrStr *type_text = scr_str_new(name ? name : "Warning", strlen(name ? name : "Warning"));
     ScrStr *code_text = code ? scr_str_new(code, strlen(code)) : NULL;
     scr_emit_warning_replaced(message, type_text, code_text, false);
@@ -2692,12 +2954,11 @@ void scr_emit_warning(const char *name, const char *code, ScrStr *message) {
  * then-reaction value that selects it. */
 static SCR_TL bool scr_dep0203_emitted = false;
 
-static void scr_dep0203(void) {
-  if (scr_dep0203_emitted) return;
-  scr_dep0203_emitted = true;
-  static const char text[] = "Passing a CryptoKey to node:crypto functions is deprecated.";
-  ScrStr *message = scr_str_new(text, sizeof text - 1);
-  ScrStr *code = scr_str_new("DEP0203", sizeof "DEP0203" - 1);
+/* `text` and `code_text` name one of this unit's crypto deprecations, each
+ * reported once per process. */
+static void scr_crypto_deprecation(const char *text, const char *code_text) {
+  ScrStr *message = scr_str_new(text, strlen(text));
+  ScrStr *code = scr_str_new(code_text, strlen(code_text));
   ScrDyn *w = scr_warning_new(message, "DeprecationWarning", code);
   scr_warning_emit_deferred_undefined_ctor(w);
   scr_dyn_release(w);
@@ -2705,8 +2966,24 @@ static void scr_dep0203(void) {
   scr_str_release(message);
 }
 
+static void scr_dep0203(void) {
+  if (scr_dep0203_emitted) return;
+  scr_dep0203_emitted = true;
+  scr_crypto_deprecation("Passing a CryptoKey to node:crypto functions is deprecated.", "DEP0203");
+}
+
+static SCR_TL bool scr_dep0204_emitted = false;
+
+static void scr_dep0204(void) {
+  if (scr_dep0204_emitted) return;
+  scr_dep0204_emitted = true;
+  scr_crypto_deprecation(
+      "Passing a non-extractable CryptoKey to KeyObject.from() is deprecated.", "DEP0204");
+}
+
 __attribute__((constructor)) static void scr_dep0203_install(void) {
   scr_crypto_deprecate_crypto_key = scr_dep0203;
+  scr_crypto_deprecate_non_extractable_from = scr_dep0204;
 }
 
 /* Node's emitWarning tail for runtime-built warnings: deprecations are
@@ -2787,6 +3064,12 @@ void scr_punycode_warn(bool immediate, bool report) {
   scr_str_release(code);
   scr_str_release(message);
 }
+
+/* The deferred half alone: a require()'s report is queued on the next tick,
+ * so a program whose only other work is synchronous must still run the loop
+ * for it to be delivered (the compiler keeps the loop live from this entry
+ * point; imports report at link time and need none). */
+void scr_punycode_warn_deferred(bool report) { scr_punycode_warn(false, report); }
 
 
 static void scr_timer_this_fire(ScrClosure *self) {
@@ -3014,14 +3297,10 @@ static bool scr_emit_name_is(const ScrStr *name, const char *lit, size_t len) {
 
 #define SCR_EMIT_IS(name, lit) scr_emit_name_is((name), (lit), sizeof(lit) - 1)
 
-/* process.emit(event, ...args): Node's EventEmitter emit on process for the
- * exception families, whose listeners this unit registers as checked-dynamic
- * callbacks. The compiler lowers only these two names here; a custom name
- * becomes the literal false and every other family is refused (its listeners
- * are typed closures, or its emit carries default handling of its own), so
- * an unknown name cannot reach this entry. Answers whether any listener
- * existed, Node's return value; a listener's throw stays pending for the
- * call's check. */
+/* process.emit(event, ...args): dispatch to the listeners of the process
+ * events this unit registers as checked-dynamic callbacks — the exception
+ * families and 'worker' — answering whether any listener existed (Node's
+ * EventEmitter return). A name none of them matches answers false. */
 bool scr_process_emit_named(ScrDyn *event, ScrDyn *args) {
 #ifdef SCR_NODE_ISLANDS
   /* Node's own `process` owns the listeners in an island program; the
@@ -3039,6 +3318,11 @@ bool scr_process_emit_named(ScrDyn *event, ScrDyn *args) {
     (void)scr_rej_fire(&scr_uncaught_ls[k], &scr_uncaught_n[k], items, argc);
     scr_uncaught_sync_hook();
     SCR_PE_LEAVE();
+    return true;
+  }
+  if (SCR_EMIT_IS(name, "worker")) {
+    if (scr_nworker == 0) return false;
+    (void)scr_rej_fire(&scr_worker_ls, &scr_nworker, items, argc);
     return true;
   }
   return false;
@@ -3146,8 +3430,12 @@ static ScrDyn *scr_dyn_promise_payload(ScrPromise *p) {
   }
   case SCR_EXC_REF: {
     void *v = scr_promise_payload_ref(p);
-    if (v) return (ScrDyn *)v; /* the dyn contract: a retained dyn */
-    return scr_dyn_retain(scr_dyn_undefined());
+    if (v == NULL) return scr_dyn_retain(scr_dyn_undefined());
+    if (!scr_promise_payload_is_dyn(p)) {
+      scr_promise_payload_release(p, v);
+      return scr_dyn_new_obj();
+    }
+    return (ScrDyn *)v; /* the dyn contract: a retained dyn */
   }
   default:
     return scr_dyn_retain(scr_dyn_undefined());
@@ -3423,7 +3711,7 @@ ScrDyn *scr_dyn_thenable_function(const ScrDyn *value, const ScrDyn *reader) {
   } else {
     then = scr_dyn_obj_read(value, "then", 4);
   }
-  if (then && then->kind == SCR_DYN_FUNC) return then;
+  if (then && scr_dyn_is_callable(then)) return then;
   scr_dyn_release(then);
   return NULL;
 }
@@ -4028,6 +4316,7 @@ static const ScrAsyncHookOps scr_ah_ops = {
     .after = scr_ah_hook_after,
     .destroy = scr_ah_hook_destroy,
     .promise_resolve = scr_ah_hook_promise_resolve,
+    .box_promise = scr_dyn_new_promise,
 };
 
 /* Emitted before the entry of a program whose IR uses async_hooks: from
@@ -4582,7 +4871,8 @@ bool scr_process_dyn_family(ScrStr *name) {
   size_t registry;
   return scr_pd_uncaught(name, &registry) || scr_pd_name(name, "unhandledRejection") ||
          scr_pd_name(name, "rejectionHandled") || scr_pd_name(name, "multipleResolves") ||
-         scr_pd_name(name, "warning");
+         scr_pd_name(name, "warning") || scr_pd_name(name, "worker") ||
+         scr_pd_name(name, "workerMessage");
 }
 
 static void scr_pd_clear_rejections(ScrRejListener **list, size_t *n) {
@@ -4605,6 +4895,7 @@ static double scr_pd_rejection_count(ScrStr *name) {
 
 ScrDyn *scr_process_dyn_listeners(ScrStr *name) {
   size_t registry;
+  if (scr_pd_name(name, "workerMessage")) return scr_process_worker_message_listeners();
   if (scr_pd_uncaught(name, &registry))
     return scr_pd_rejection_array(scr_uncaught_ls[registry], scr_uncaught_n[registry]);
   if (scr_pd_name(name, "unhandledRejection"))
@@ -4613,6 +4904,7 @@ ScrDyn *scr_process_dyn_listeners(ScrStr *name) {
     return scr_pd_rejection_array(scr_rjh_listeners, scr_nrjh);
   if (scr_pd_name(name, "multipleResolves"))
     return scr_pd_rejection_array(scr_mr_listeners, scr_nmr);
+  if (scr_pd_name(name, "worker")) return scr_pd_rejection_array(scr_worker_ls, scr_nworker);
   ScrDyn *out = scr_dyn_new_arr();
   if (scr_pd_name(name, "warning")) {
     // Node's startup listener is first, before the program's.
@@ -4625,14 +4917,20 @@ ScrDyn *scr_process_dyn_listeners(ScrStr *name) {
 
 double scr_process_dyn_listener_count(ScrStr *name) {
   size_t registry;
+  if (scr_pd_name(name, "workerMessage")) return (double)scr_nworker_message;
   if (scr_pd_uncaught(name, &registry)) return (double)scr_uncaught_n[registry];
   if (scr_pd_name(name, "warning"))
     return (double)scr_nwarn + (scr_warning_default_present() ? 1 : 0);
+  if (scr_pd_name(name, "worker")) return (double)scr_nworker;
   return scr_pd_rejection_count(name);
 }
 
 void scr_process_dyn_remove_all(ScrStr *name) {
   size_t registry;
+  if (scr_pd_name(name, "workerMessage")) {
+    scr_pd_clear_rejections(&scr_worker_message_listeners, &scr_nworker_message);
+    return;
+  }
   if (scr_pd_uncaught(name, &registry)) {
     scr_pd_clear_rejections(&scr_uncaught_ls[registry], &scr_uncaught_n[registry]);
     scr_uncaught_sync_hook();
@@ -4659,6 +4957,8 @@ void scr_process_dyn_remove_all(ScrStr *name) {
     // Removing every listener removes Node's startup one for good.
     scr_warn_default_removed = true;
   }
+  if (scr_pd_name(name, "worker"))
+    scr_pd_clear_rejections(&scr_worker_ls, &scr_nworker);
 }
 
 void scr_process_dyn_remove_everything(void) {
@@ -4672,9 +4972,11 @@ void scr_process_dyn_remove_everything(void) {
   scr_rjh_sync_hook();
   scr_pd_clear_rejections(&scr_mr_listeners, &scr_nmr);
   scr_multiple_resolves_fn = NULL;
+  scr_pd_clear_rejections(&scr_worker_ls, &scr_nworker);
   for (size_t i = 0; i < scr_nwarn; i++) scr_dyn_release(scr_warn_listeners[i]);
   scr_nwarn = 0;
   scr_warn_default_removed = true;
+  scr_pd_clear_rejections(&scr_worker_message_listeners, &scr_nworker_message);
 }
 
 /* ── process listeners/listenerCount/removeAllListeners ────────────────
@@ -4706,6 +5008,8 @@ static bool scr_process_ipc_event(const ScrStr *name) {
 static bool scr_process_native_event(const ScrStr *name) {
   if (name->len >= 3 && memcmp(name->data, "SIG", 3) == 0) return true;
   if (name->len == 4 && memcmp(name->data, "exit", 4) == 0) return true;
+  if (name->len == 6 && memcmp(name->data, "worker", 6) == 0) return true;
+  if (name->len == 13 && memcmp(name->data, "workerMessage", 13) == 0) return true;
   return name->len == 10 && memcmp(name->data, "beforeExit", 10) == 0;
 }
 
@@ -4852,4 +5156,249 @@ void scr_process_remove_all_listener_events(void) {
     scr_process_ipc_listener_hooks->remove_everything();
   scr_process_events_remove_everything();
   scr_process_dyn_remove_everything();
+}
+
+/* assert.rejects as a value judges its rejection with scr_assert.c, which
+ * links only into programs with an assert call. The only way in is
+ * scr_assert_rejects_value, and its one caller (assert.rejectsValue) is
+ * such a call, so every other program that links this unit leaves these
+ * names unresolved. Section GC drops the code that names them, except where
+ * a global keeps it: AddressSanitizer's global registration keeps the
+ * reaction tables below, and links without --gc-sections keep all of it.
+ * The references are weak, as for the optional constructor units in
+ * scr_dyn_invoke.c, so those links resolve them to nothing they ever call.
+ * Mach-O refuses an undefined weak reference in an executable, so there the
+ * names get weak definitions that scr_assert.c's strong ones replace. */
+#if defined(__APPLE__)
+__attribute__((weak)) void scr_assert_expects_error_dyn(ScrDyn *actual, bool has_expected,
+                                                        ScrDyn *expected, bool message_present,
+                                                        ScrDyn *message_value,
+                                                        bool one_message_arg, bool rejection) {
+  (void)actual, (void)has_expected, (void)expected, (void)message_present, (void)message_value,
+      (void)one_message_arg, (void)rejection;
+  scr_trap("scriptc: internal error: assert.rejects without the assert unit\n");
+}
+__attribute__((weak)) void scr_assert_message_clear(void) {}
+__attribute__((weak)) ScrDyn *scr_assert_dyn_get(const ScrDyn *value, const char *key) {
+  (void)value, (void)key;
+  scr_trap("scriptc: internal error: assert.rejects without the assert unit\n");
+}
+#else
+extern void scr_assert_expects_error_dyn(ScrDyn *actual, bool has_expected, ScrDyn *expected,
+                                         bool message_present, ScrDyn *message_value,
+                                         bool one_message_arg, bool rejection)
+    __attribute__((weak));
+extern void scr_assert_message_clear(void) __attribute__((weak));
+extern ScrDyn *scr_assert_dyn_get(const ScrDyn *value, const char *key) __attribute__((weak));
+#endif
+
+/* One assert.rejects call in flight: its own promise, the expectation
+ * arguments, and the promise it waits on. */
+typedef struct {
+  SCR_DYN_PENDING
+  ScrPromise *result;
+  ScrDyn *expected;
+  ScrDyn *message_value;
+  ScrDyn *actual;
+  bool has_expected;
+  bool message_present;
+  bool one_message_arg;
+  bool rejected;
+  bool hop_queued;
+} ScrAssertRejects;
+
+typedef struct {
+  ScrAssertRejects *ctx;
+} ScrAssertRejectsHop;
+
+/** The call is over, settled or abandoned: its promise, its arguments and
+ * the context itself go. */
+static void scr_assert_rejects_drop(void *raw) {
+  ScrAssertRejects *ctx = raw;
+  SCR_DYN_PENDING_UNLINK(ctx);
+  scr_promise_release(ctx->result);
+  scr_dyn_release(ctx->expected);
+  scr_dyn_release(ctx->message_value);
+  scr_dyn_release(ctx->actual);
+  free(ctx);
+}
+
+/** The assertion's verdict settles its promise: a pending exception becomes
+ * the rejection, otherwise it fulfills with the undefined dyn value the
+ * box's boundary contract asks for. */
+static void scr_assert_rejects_settle(ScrAssertRejects *ctx) {
+  if (scr_exc_pending()) {
+    scr_promise_reject_pending(ctx->result);
+    return;
+  }
+  scr_promise_fulfill_ref(ctx->result, scr_dyn_retain(scr_dyn_undefined()), scr_dyn_retain_v,
+                          scr_dyn_release_v, scr_dyn_trace_v);
+}
+
+/** A call that never reaches the reaction: settle the promise it answers and
+ * release the context. */
+static void scr_assert_rejects_abandon(ScrAssertRejects *ctx) {
+  scr_assert_rejects_settle(ctx);
+  scr_assert_rejects_drop(ctx);
+}
+
+/** Node's rejects awaits waitForActual, so expectsError runs one microtask
+ * turn after the rejection arrives: this is that turn. */
+static void scr_assert_rejects_judge(void *raw, ScrPromise *settled) {
+  (void)settled;
+  ScrAssertRejects *ctx = ((ScrAssertRejectsHop *)raw)->ctx;
+  if (!ctx->rejected || ctx->actual != NULL) {
+    scr_assert_expects_error_dyn(ctx->actual, ctx->has_expected, ctx->expected, ctx->message_present,
+                                 ctx->message_value, ctx->one_message_arg, true);
+  }
+  scr_assert_message_clear();
+  scr_assert_rejects_settle(ctx);
+}
+
+static void scr_assert_rejects_hop_drop(void *raw) {
+  ScrAssertRejectsHop *hop = raw;
+  if (hop->ctx != NULL) scr_assert_rejects_drop(hop->ctx);
+  free(hop);
+}
+
+static const ScrPromiseReaction scr_assert_rejects_judge_reaction = {
+    scr_assert_rejects_judge, scr_assert_rejects_hop_drop};
+
+/** Node's waitForActual lands here: the rejection is the caught value
+ * expectsError judges, and a fulfillment is the missing rejection. */
+static void scr_assert_rejects_react(void *raw, ScrPromise *settled) {
+  ScrAssertRejects *ctx = raw;
+  ctx->rejected = scr_promise_is_rejected(settled);
+  if (ctx->rejected) ctx->actual = scr_promise_reason_dyn(settled);
+  ScrAssertRejectsHop *hop = calloc(1, sizeof *hop);
+  ScrPromise *tick = scr_promise_settled_void();
+  if (hop == NULL || tick == NULL) {
+    free(hop);
+    if (tick != NULL) scr_promise_release(tick);
+    ScrAssertRejectsHop local = {ctx};
+    scr_assert_rejects_judge(&local, NULL);
+    return;
+  }
+  hop->ctx = ctx;
+  ctx->hop_queued = true;
+  scr_promise_react(tick, &scr_assert_rejects_judge_reaction, hop);
+  scr_promise_release(tick);
+}
+
+static void scr_assert_rejects_hold(void *raw) {
+  ScrAssertRejects *ctx = raw;
+  if (!ctx->hop_queued) scr_assert_rejects_drop(ctx);
+}
+
+static const ScrPromiseReaction scr_assert_rejects_reaction = {
+    scr_assert_rejects_react, scr_assert_rejects_hold};
+
+/* Node's checkIsPromise: a native promise, or an object whose `then` and
+ * `catch` are functions. Reads both, so a throwing getter's exception stays
+ * pending. */
+static bool scr_assert_rejects_promise_like(const ScrDyn *value) {
+  if (value->kind == SCR_DYN_PROMISE) return true;
+  switch (value->kind) {
+    case SCR_DYN_OBJ:
+    case SCR_DYN_ARR:
+    case SCR_DYN_BYTES:
+    case SCR_DYN_HANDLE:
+    case SCR_DYN_TYPED_REF:
+    case SCR_DYN_PROXY:
+      break;
+    default:
+      return false;
+  }
+  ScrDyn *then = scr_assert_dyn_get(value, "then");
+  if (then == NULL) return false;
+  bool callable = scr_dyn_is_callable(then);
+  scr_dyn_release(then);
+  if (!callable) return false;
+  ScrDyn *handle = scr_assert_dyn_get(value, "catch");
+  if (handle == NULL) return false;
+  callable = scr_dyn_is_callable(handle);
+  scr_dyn_release(handle);
+  return callable;
+}
+
+/* ERR_INVALID_RETURN_VALUE: "Expected instance of Promise to be returned
+ * from the "promiseFn" function but got type number (5)." */
+static void scr_assert_rejects_invalid_return(const ScrDyn *got) {
+  char detail[160];
+  const char *type = scr_dyn_specific_type(got, detail, sizeof detail);
+  char text[384];
+  int n = snprintf(text, sizeof text,
+                   "Expected instance of Promise to be returned from the \"promiseFn\" function "
+                   "but got %s.",
+                   type);
+  if (n < 0) n = 0;
+  if ((size_t)n >= sizeof text) n = (int)sizeof text - 1;
+  scr_throw_error_msg_code(SCR_ERR_TYPE, text, (size_t)n, "ERR_INVALID_RETURN_VALUE");
+}
+
+/** assert.rejects through its function value: the callback or promise it
+ * takes, the expectation arguments, and the assertion's own promise, which
+ * settles from the verdict. */
+static ScrDyn *scr_assert_rejects_call(ScrClosure *c, ScrDyn *const *args, size_t argc) {
+  (void)c;
+  const ScrDyn *first = argc > 0 ? args[0] : scr_dyn_undefined();
+  ScrAssertRejects *ctx = calloc(1, sizeof *ctx);
+  if (ctx == NULL) scr_trap("scriptc: out of memory\n");
+  SCR_DYN_PENDING_LINK(ctx);
+  ctx->result = scr_promise_new();
+  ctx->has_expected = argc > 1;
+  ctx->expected = scr_dyn_retain(argc > 1 ? args[1] : scr_dyn_undefined());
+  ctx->message_present = argc > 2;
+  ctx->one_message_arg = argc == 3;
+  if (argc > 2) ctx->message_value = scr_dyn_retain(args[2]);
+  ScrDyn *boxed = scr_dyn_new_promise(ctx->result);
+  ScrDyn *target = NULL;
+  if (scr_dyn_is_callable(first)) {
+    target = scr_dyn_call(first, NULL, 0, "promiseFn");
+    if (target == NULL) {
+      scr_assert_rejects_abandon(ctx);
+      return boxed;
+    }
+    if (!scr_assert_rejects_promise_like(target)) {
+      if (!scr_exc_pending()) scr_assert_rejects_invalid_return(target);
+      scr_dyn_release(target);
+      scr_assert_rejects_abandon(ctx);
+      return boxed;
+    }
+  } else if (scr_assert_rejects_promise_like(first)) {
+    if (scr_exc_pending()) {
+      scr_assert_rejects_abandon(ctx);
+      return boxed;
+    }
+    target = scr_dyn_retain((ScrDyn *)first);
+  } else {
+    if (!scr_exc_pending())
+      scr_dyn_arg_type_fail("promiseFn", "of type function or an instance of Promise", first);
+    scr_assert_rejects_abandon(ctx);
+    return boxed;
+  }
+  ScrPromise *adopted = scr_dyn_promise_resolve(target, NULL);
+  scr_dyn_release(target);
+  if (adopted == NULL) {
+    scr_assert_rejects_abandon(ctx);
+    return boxed;
+  }
+  scr_promise_react(adopted, &scr_assert_rejects_reaction, ctx);
+  scr_promise_release(adopted);
+  return boxed;
+}
+
+static SCR_TL ScrDyn *scr_assert_rejects_value_fn;
+static void scr_assert_rejects_value_cleanup(void) {
+  scr_dyn_release(scr_assert_rejects_value_fn);
+  scr_assert_rejects_value_fn = NULL;
+}
+ScrDyn *scr_assert_rejects_value(void) {
+  if (scr_assert_rejects_value_fn == NULL) {
+    scr_assert_rejects_value_fn =
+        scr_dyn_new_func(scr_closure_new(NULL, 0), scr_assert_rejects_call, 1, "native:assert",
+                         "rejects");
+    scr_atexit(scr_assert_rejects_value_cleanup);
+  }
+  return scr_dyn_retain(scr_assert_rejects_value_fn);
 }

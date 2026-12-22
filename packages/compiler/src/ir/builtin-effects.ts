@@ -162,7 +162,11 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "buffer.transcode",
   "buffer.slowBuffer",
   "cp.spawnDynamic",
+  "cp.spawnSyncDynamic",
   "cp.checkArgs",
+  "cp.stdioInvalid",
+  "child.disconnect",
+  "process.disconnect",
   "child.onDyn",
   "text.decoderEncoding",
   "strdec.encoding",
@@ -176,6 +180,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "dyn.usingMethod",
   "dyn.usingDispose",
   "disposable.stackUseCallback",
+  "disposable.asyncStackUseCallback",
+  "disposable.asyncStackUseFallback",
   "dyn.reflectSet",
   "dyn.reflectDefine",
   "dyn.abstractEq",
@@ -265,6 +271,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "atomics.opDyn",
   "atomics.waitDyn",
   "atomics.notifyDyn",
+  "atomics.waitAsync",
+  "atomics.waitAsyncDyn",
   // The typed-array builtins' detached-receiver guard (t262-dc2): Node's
   // TypeError, raised at the entry of sort/toSorted and the iterator
   // factories. Emitted only under the mutableBuffers fact, but the check
@@ -390,17 +398,26 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.compile",
   "wasm.validate",
   "wasm.instantiate",
+  "wasm.compileStreaming",
+  "wasm.instantiateStreaming",
   "wasm.moduleNew",
   "wasm.instanceNew",
   "wasm.errorNew",
   "wasm.memoryNew",
   "wasm.tableNew",
   "wasm.globalNew",
-  "wasm.withoutNew",
+  "wasm.tagNew",
+  "wasm.exceptionNew",
+  "wasm.newRefusal",
   "wasm.moduleImports",
   "wasm.moduleExports",
   "wasm.moduleCustomSections",
   "wasm.valueOf",
+  "wasm.suspendingNew",
+  "wasm.setSuspendingReader",
+  "wasm.promising",
+  "wasm.prototypeMethod",
+  "wasm.notConstructor",
   "events.addAbortListener",
   "fetch.streamNew",
   "fetch.streamFrom",
@@ -417,6 +434,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   // proxy trap may run) and raise ECMA-402's RangeError and TypeError;
   // format raises RangeError for a time value out of range.
   "icu.numberFormatNew",
+  "icu.segmenterNew",
   "icu.listFormatNew",
   "icu.listFormatFormat",
   "icu.numberFormatFormat",
@@ -455,6 +473,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "insp.formatList",
   "insp.formatWithOptions",
   "insp.inspect",
+  "insp.inspectValue",
   "insp.inspectDir",
   // A getter the walk invokes renders its result, and that rendering can
   // refuse (SC2020) exactly like the walk's own.
@@ -467,6 +486,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // URL, a RegExp) throws the 'not supported yet' Error.
   "insp.dyn",
   "insp.dynS",
+  "insp.promiseFulfilled",
+  "insp.promiseRejected",
   // %s converts its argument with String(value) or renders it, and both can
   // throw (a program conversion, an inspect refusal): the NULL answer with
   // the exception pending must not be read as text.
@@ -507,6 +528,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "process.onUncaughtException",
   "process.offUncaughtException",
   "process.prependUncaughtException",
+  "process.onWorker",
+  "process.offWorker",
   "process.onSignal",
   "process.offSignal",
   "process.prependSignal",
@@ -521,6 +544,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "process.onRejectionHandled",
   "process.onMultipleResolves",
   "process.offMultipleResolves",
+  "process.onWorkerMessage",
+  "process.offWorkerMessage",
   "async.awaitDyn",
   "als.run",
   "als.exitRun",
@@ -785,6 +810,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http2.sessionSettingsDynCb",
   "http2.sessionOnSettingsDyn",
   "http2.sessionSetLocalWindowSize",
+  "http2.serverUpdateSettings",
   "http2.sessionPing",
   "http2.sessionPingPayload",
   "http2.getPackedSettings",
@@ -794,12 +820,14 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // destroyed session throws.
   "http2.sessionAltsvc",
   "http2.sessionOrigin",
+  "http2.sessionOriginSet",
   "http2.streamRespondWait",
   "http2.streamSendTrailers",
   "http2.streamRespondWithFile",
   "http2.streamRespondWithFD",
   "http2.streamAdditionalHeaders",
   "http2.responseWriteInformation",
+  "http2.responseWriteEarlyHints",
   "http2.streamRespond",
   "http2.streamWrite",
   "http2.streamWriteBytes",
@@ -981,6 +1009,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "perf.slidingSnapshot",
   "perf.resourceClear",
   "perf.resourceBufferSize",
+  "perf.addListener",
   "perf.measure",
   "perf.entries",
   "perf.clearMarks",
@@ -1036,11 +1065,16 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // Non-TTY stdin: Node's stdin has no setRawMode member, so the call is
   // the exact catchable TypeError.
   "process.stdinSetRawMode",
+  "process.stdinSetRawModeNamed",
+  "process.stdinSetRawModeValue",
   // read(size) above the 1 GiB high-water mark: Node's ERR_OUT_OF_RANGE.
   "stdin.read",
   // The unguarded h2-only stream call: always throws Node's TypeError.
   "http2.streamUndefCall",
   "http.reqH2StreamOrThrow",
+  "http.resH2StreamOrThrow",
+  "navigator.language",
+  "navigator.languages",
   // A read of a declare-d const nothing defines: always throws Node's
   // catchable ReferenceError.
   "global.undefRead",
@@ -1117,6 +1151,10 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "promise.raceDynEntry",
   "dyn.hasKey",
   "dyn.in",
+  // `receiver.hasOwnProperty(k)` on a null-prototype dictionary, or on an own
+  // member that is not callable, throws Node's TypeError "<access> is not a
+  // function" (scr_dyn_require_own_method, before any key is read).
+  "dyn.requireOwnMethod",
   "child.kill",
   // child.dispose sends SIGTERM through the same kill path; a Node-island
   // child's kill may emit the synchronous 'error' that path can raise.
@@ -1204,6 +1242,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "json.parse",
   "json.parseReviver",
   "json.stringifyReplacer",
+  "json.stringifyArrayReplacer",
   "json.stringifyValue",
   "date.nativeNew",
   "date.nativeNewFields",
@@ -1212,6 +1251,9 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "date.checkedValue",
   "util.parseArgs",
   "util.getCallSites",
+  // A stack read: the call site must record the frame's position before the
+  // capture runs (the same treatment as util.getCallSites).
+  "traceback.capture",
   "util.parseEnv",
   "util.getSystemErrorName",
   "util.getSystemErrorMessage",
@@ -1254,8 +1296,18 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "qs.escape",
   "qs.escapeValue",
   "qs.parseCustom",
+  "qs.parseLive",
+  "qs.parseLiveCustom",
+  "qs.parseDynLive",
+  // qs.parseDynCustom calls the program's decodeURIComponent for every key and
+  // value (scr_dyn_call), and raises SC2020 when it answers a value that is
+  // not a string. A decoder that throws is Node's fallback, not a throw of
+  // this call.
+  "qs.parseDynCustom",
+  "qs.parseDynLiveCustom",
   "qs.stringifyCustom",
-  "qs.separator",
+  "qs.stringifyLive",
+  "qs.stringifyLiveCustom",
   "qs.stringify",
   // node:punycode's RangeErrors (encode/toASCII only past 32-bit deltas)
   // and String.fromCodePoint's for ucs2.encode.
@@ -1364,6 +1416,8 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "process.builtinUnsupported",
   "module.requireComputed",
   "module.resolveComputed",
+  "module.findPackageJSON",
+  "module.findPackageJSONMissing",
   "fs.callbackValue",
   "fs.callbackCall",
   "dyn.keyDelete",
@@ -1388,6 +1442,8 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.asyncIteratorOpen",
   "dyn.iteratorResult",
   "dyn.iteratorStep",
+  // An array hole reads through the prototype, whose getter can throw.
+  "dyn.arrayIterAt",
   "dyn.mapSeedEntries",
   "dyn.mapSeedEntry",
   "dyn.freeze",
@@ -1444,6 +1500,9 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.arrayLikeProtoCall",
   "process.chdir",
   "process.chdirDyn",
+  // Loading an addon throws Node's TypeErrors for a bad argument, and
+  // ERR_DLOPEN_FAILED for a file the platform loader cannot use.
+  "process.dlopen",
   // A worker's scr_process_abort raises Node's catchable
   // ERR_WORKER_UNSUPPORTED_OPERATION, which the program may catch; the main
   // thread settles stdout and raises SIGABRT, so the check after the call
@@ -1489,6 +1548,10 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "fs.readFileSync",
   "fs.writeFileSync",
   "fs.appendFileSync",
+  "fs.readFdDyn",
+  "fs.readFdBytesDyn",
+  "fs.writeFdDyn",
+  "fs.writeFdOptionsDyn",
   "fs.mkdirSync",
   "fs.rmSync",
   "fs.rmdirSync",
@@ -1547,6 +1610,9 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   // throws the checked conversion's TypeError.
   "fs.statsFromDyn",
   "fs.statsFromDynOpt",
+  // The brand's prototype walk runs Proxy [[GetPrototypeOf]] traps, which a
+  // program can make throw.
+  "stats.isDyn",
   "crypto.randomBytesToString",
   "crypto.randomBytes",
   "crypto.hashDigestStr",
@@ -1873,6 +1939,7 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   "assert.eqBool",
   "assert.eqSym",
   "assert.eqDyn",
+  "assert.refResult",
   "assert.looseResult",
   "assert.deepResult",
   "assert.looseDeepResult",
@@ -1978,6 +2045,12 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
 ];
 
 const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
+  // Descriptor-relative operations (@scriptc/fs-dir): an open, a listing or a
+  // kind read can fail on the directory or the entry.
+  "fs.dirOpenNoFollow",
+  "fs.dirOpenChild",
+  "fs.dirNames",
+  "fs.dirChildKind",
   "fs.mkdirDynVoidSync",
   "fs.mkdirModeValueSync",
   "fs.mkdirModeStrValueSync",
@@ -2155,6 +2228,7 @@ export const ALWAYS_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "error.nodeThrow",
   "error.argTypeThrow",
   "error.propTypeThrow",
+  "cp.stdioInvalid",
   "array.foreignThrow",
   "fs.mkdtempChk",
   "fs.readFileChk",

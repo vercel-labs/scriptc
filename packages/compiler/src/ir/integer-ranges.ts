@@ -1225,14 +1225,27 @@ export function analyzeIntegerRangeFacts(
  *
  * The pass is compositional and bounded: it visits at most `budget`
  * expressions, and every node it cannot model carries no range. Ranges it
- * returns are only valid while every access in `inBounds` is in bounds. */
+ * returns are only valid while every access in `inBounds` is in bounds.
+ *
+ * `proven` holds the ranges the function's own analysis already proved for
+ * these nodes, and every range this pass derives is intersected with them.
+ * Both hold where the loop runs, so their intersection does, and folding the
+ * result into a version's facts can then only narrow a node, never widen it
+ * past what the loop body itself proves. Without it a counter read at its
+ * full int32 range widens the increment `pos + 1` to 2^31 here, past int32,
+ * and the fast copy loses the 32-bit arithmetic the loop's own wrapping
+ * proof keeps. */
 export function analyzeLoopSubtreeRanges(
   loop: IrStmt,
   entry: ReadonlyMap<string, IntegerRange>,
   inBounds: ReadonlySet<IrExpr | IrStmt>,
   locals: ReadonlyMap<string, IrLocal>,
-  budget = 400,
+  options: {
+    budget?: number;
+    proven?: ReadonlyMap<IrExpr, IntegerRange | null>;
+  } = {},
 ): IntegerRanges {
+  const { budget = 400, proven } = options;
   // Locals with exactly one write, a varDecl initializer the loop body always
   // runs. `excluded` holds every local some other write reaches.
   const single = new Map<string, IrExpr>();
@@ -1267,6 +1280,8 @@ export function analyzeLoopSubtreeRanges(
   };
   const collectExpr = (e: IrExpr): boolean => {
     noteExpr(e);
+    // A write can sit at any depth: in a nested block, a conditional, a loop, or an expression.
+    // The collection walks all of them before a local is treated as written once.
     return everyExprChild(e, collectExpr, collectStmt);
   };
   const collectStmt = (s: IrStmt): boolean => {
@@ -1327,6 +1342,16 @@ export function analyzeLoopSubtreeRanges(
       default:
         break;
     }
+    if (result && proven) {
+      const known = proven.get(e);
+      if (known) {
+        const narrowed = {
+          min: Math.max(known.min, result.min),
+          max: Math.min(known.max, result.max),
+        };
+        result = narrowed.min <= narrowed.max ? narrowed : null;
+      }
+    }
     memo.set(e, result);
     return result;
   };
@@ -1354,4 +1379,42 @@ export function analyzeLoopSubtreeRanges(
   visit(loop);
   for (const [node, range] of memo) if (range !== null) ranges.set(node, range);
   return ranges;
+}
+/** The range the loop's own reads agree on for each binding they read, and nothing for a binding
+ *  one of those reads has no range for.
+ *
+ * A fact attached to an expression inside the loop holds on every pass, so the ranges the loop's
+ * reads share bound each of them in the fast copy. A fact from outside does not: a write between
+ * it and the loop, or inside the loop, makes the value anything, and seeding from the older fact
+ * would drop the check that write made necessary. */
+export function loopReadRanges(loop: IrStmt, ranges: IntegerRanges): Map<string, IntegerRange> {
+  const agreed = new Map<string, IntegerRange | null>();
+  const read = (e: IrExpr): boolean => {
+    if (e.kind === "varRef") {
+      const range = ranges.get(e) ?? null;
+      if (!agreed.has(e.localId)) agreed.set(e.localId, range);
+      else {
+        const known = agreed.get(e.localId)!;
+        // Two reads of one binding can be fed by different paths: a value set
+        // under a condition on one path and left alone on the other. The range
+        // that covers every read is their join, never their intersection: an
+        // intersection would adopt the narrower path's range for the whole
+        // loop and prove an index in range that another path puts out of it.
+        // A read without a range leaves the binding unproven.
+        agreed.set(
+          e.localId,
+          known === null || range === null
+            ? null
+            : { min: Math.min(known.min, range.min), max: Math.max(known.max, range.max) },
+        );
+      }
+    }
+    return everyExprChild(e, read, stmt);
+  };
+  const stmt = (s: IrStmt): boolean => everyStmtChild(s, read, stmt);
+  everyStmtChild(loop, read, stmt);
+  const result = new Map<string, IntegerRange>();
+  for (const [id, range] of agreed)
+    if (range !== null && range.min <= range.max) result.set(id, range);
+  return result;
 }

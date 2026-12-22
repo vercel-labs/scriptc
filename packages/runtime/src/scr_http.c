@@ -261,7 +261,11 @@ struct ScrHttpReq {
   struct ScrHttpBodyBridge *body_bridge;
   bool ended; /* body complete (or connection dead): data/end drop */
   bool end_consumed; /* 'end' fired on a body read through data listeners or a pipe */
-  bool enc_utf8; /* setEncoding('utf8'): 'data' delivers strings */
+  /* setEncoding(enc): 'data' delivers strings decoded with this canonical
+   * encoding name (+1; NULL until the program sets one) and the decoder's
+   * held partial sequence (scr_strdec_*). */
+  ScrStr *encoding;
+  double dec_pending;
   bool http10;   /* the parsed version is not 1.1: no default keep-alive or chunking */
   char version[2]; /* the parsed version's digits ("09", "10", "11", "20") */
   bool http2;    /* an h2 compat request (httpVersion "2.0") */
@@ -330,32 +334,25 @@ ScrHttpReq *scr_http_req_retain(ScrHttpReq *r) {
   return r;
 }
 
+#ifdef SCR_HTTP_BODY_ITER
+static void scr_http_req_bridge_encoding(ScrHttpReq *r);
+#endif
+
 /* req.setEncoding(enc) — IncomingMessage's readable setEncoding (server
  * requests and client responses alike): utf8 flips 'data' delivery to
  * strings (the chunk-encoding window); other REAL Node encodings throw
  * the "not supported yet" Error; unknown names throw Node's
  * ERR_UNKNOWN_ENCODING TypeError. */
 void scr_http_req_set_encoding(ScrHttpReq *r, ScrStr *enc /*borrowed*/) {
-  if ((enc->len == 4 && memcmp(enc->data, "utf8", 4) == 0) ||
-      (enc->len == 5 && memcmp(enc->data, "utf-8", 5) == 0)) {
-    r->enc_utf8 = true;
-    return;
-  }
-  static const char *const known[] = { "ascii", "latin1", "binary", "base64",
-    "base64url", "hex", "ucs2", "ucs-2", "utf16le", "utf-16le", NULL };
-  for (size_t i = 0; known[i]; i++) {
-    if (enc->len == strlen(known[i]) && memcmp(enc->data, known[i], enc->len) == 0) {
-      char msg[128];
-      int n = snprintf(msg, sizeof msg, "setEncoding('%s') is not supported yet (only 'utf8' here)",
-                       known[i]);
-      scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)n, "SC2020");
-      return;
-    }
-  }
-  char msg[128];
-  int n = snprintf(msg, sizeof msg, "Unknown encoding: %.*s",
-                   (int)(enc->len < 64 ? enc->len : 64), enc->data);
-  scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)n, "ERR_UNKNOWN_ENCODING");
+  ScrStr *canonical =
+      enc->len == 0 ? scr_str_new("utf8", 4) : scr_bytes_normalize_encoding(enc);
+  if (canonical == NULL) return;
+  scr_str_release(r->encoding);
+  r->encoding = canonical;
+  r->dec_pending = 0;
+#ifdef SCR_HTTP_BODY_ITER
+  scr_http_req_bridge_encoding(r);
+#endif
 }
 
 /* IncomingMessage.signal's abort controller comes from the abort unit
@@ -466,6 +463,7 @@ static void scr_http_req_teardown(ScrHttpReq *r, bool traced) {
   free(r->tnames_raw);
   free(r->tvalues);
   scr_str_release(r->status_msg);
+  scr_str_release(r->encoding);
   scr_net_ls_drop(&r->data_ls);
   scr_net_ls_drop(&r->end_ls);
   scr_net_ls_drop(&r->err_ls);
@@ -641,10 +639,20 @@ ScrDyn *scr_http_req_headers_override(ScrHttpReq *r) {
 
 /* Case-insensitive equality of HTTP field names. Incoming names happen to
  * be lowercased already; outgoing names retain the spelling of the setter. */
-static bool scr_http_name_eq(const ScrStr *lower, const ScrStr *name) {
-  if (lower->len != name->len) return false;
+/* Incoming reads: the parsed names are stored lowercased, and Node's headers
+ * object is a plain object, so a lookup finds a member only under the exact
+ * (lowercase) key — `req.headers["Host"]` is undefined there and here. */
+static bool scr_http_name_eq_exact(const ScrStr *lower, const ScrStr *name) {
+  return lower->len == name->len && memcmp(lower->data, name->data, name->len) == 0;
+}
+
+/* Outgoing operations (getHeader/hasHeader/removeHeader and setHeader's
+ * override) are case-insensitive in Node, whatever the stored casing. */
+static bool scr_http_name_eq(const ScrStr *stored, const ScrStr *name) {
+  if (stored->len != name->len) return false;
   for (size_t j = 0; j < name->len; j++) {
-    if (tolower((unsigned char)lower->data[j]) != tolower((unsigned char)name->data[j])) return false;
+    if (tolower((unsigned char)stored->data[j]) != tolower((unsigned char)name->data[j]))
+      return false;
   }
   return true;
 }
@@ -663,7 +671,7 @@ static ScrStr *scr_http_field_value(ScrStr *const *names, ScrStr *const *values,
   if (!join_dup && scr_http_trailer_single_value(name)) return scr_str_retain(values[index]);
   size_t total = 0, n = 0;
   for (size_t i = 0; i < count; i++) {
-    if (!scr_http_name_eq(names[i], name)) continue;
+    if (!scr_http_name_eq_exact(names[i], name)) continue;
     total += values[i]->len;
     n++;
   }
@@ -674,7 +682,7 @@ static ScrStr *scr_http_field_value(ScrStr *const *names, ScrStr *const *values,
   if (!buf) scr_http_oom();
   size_t off = 0;
   for (size_t i = 0; i < count; i++) {
-    if (!scr_http_name_eq(names[i], name)) continue;
+    if (!scr_http_name_eq_exact(names[i], name)) continue;
     if (off) {
       memcpy(buf + off, sep, 2);
       off += 2;
@@ -704,7 +712,7 @@ ScrArr *scr_http_req_header_pairs(ScrHttpReq *r) {
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, visible * 2);
   for (size_t i = 0; i < visible; i++) {
     bool seen = false;
-    for (size_t k = 0; k < i && !seen; k++) seen = scr_http_name_eq(r->hnames[k], r->hnames[i]);
+    for (size_t k = 0; k < i && !seen; k++) seen = scr_http_name_eq_exact(r->hnames[k], r->hnames[i]);
     if (seen) continue;
     scr_arr_push_ref(out, scr_str_retain(r->hnames[i]));
     scr_arr_push_ref(out, scr_http_field_value(r->hnames, r->hvalues, visible, i, r->join_dup));
@@ -740,7 +748,7 @@ static ScrArr *scr_http_req_distinct_values(ScrStr *const *names, ScrStr *const 
                                             size_t count, ScrStr *name) {
   ScrArr *out = NULL;
   for (size_t i = 0; i < count; i++) {
-    if (!scr_http_name_eq(names[i], name)) continue;
+    if (!scr_http_name_eq_exact(names[i], name)) continue;
     if (!out) out = scr_arr_new(SCR_ELEM_STR, count);
     scr_arr_push_ref(out, scr_str_retain(values[i]));
   }
@@ -754,8 +762,38 @@ ScrArr *scr_http_req_header_values(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
 /* Every value of a header in arrival order, as Node stores set-cookie:
  * a fresh +1 array, empty when the header is absent. */
 ScrArr *scr_http_req_header_list(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
+  if (r->headers_view != NULL) {
+    ScrDyn *value = scr_dyn_obj_get(r->headers_view, name->data, name->len);
+    ScrArr *out = scr_arr_new(SCR_ELEM_STR,
+                              value != NULL && value->kind == SCR_DYN_ARR ? value->v.arr.len : 0);
+    if (value != NULL && value->kind == SCR_DYN_ARR) {
+      for (size_t i = 0; i < value->v.arr.len; i++) {
+        ScrDyn *item = value->v.arr.items[i];
+        if (item->kind == SCR_DYN_STR) scr_arr_push_ref(out, scr_str_retain(item->v.str));
+      }
+    }
+    return out;
+  }
   ScrArr *out = scr_http_req_header_values(r, name);
   return out ? out : scr_arr_new(SCR_ELEM_STR, 0);
+}
+
+/* `req.headers["set-cookie"]` answering the live member: the array a program
+ * assigned (so in-place edits are visible), the parsed values as a fresh
+ * array, or undefined. */
+ScrDyn *scr_http_req_header_list_value(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
+  if (r->headers_view != NULL) {
+    ScrDyn *value = scr_dyn_obj_get(r->headers_view, name->data, name->len);
+    return value != NULL ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined());
+  }
+  /* The first set-cookie read promotes the parsed lines into the live
+   * headers object, so every later read answers that one array (Node keeps
+   * it on the object); an absent header stays the undefined value. */
+  ScrDyn *view = scr_http_req_headers_view_build(r); /* +1 */
+  ScrDyn *value = scr_dyn_obj_get(view, name->data, name->len);
+  ScrDyn *out = value != NULL ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined());
+  scr_dyn_release(view);
+  return out;
 }
 
 ScrArr *scr_http_req_trailer_values(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
@@ -784,7 +822,7 @@ static ScrStr *scr_http_req_trailer_at(ScrHttpReq *r, size_t index) {
 ScrStr *scr_http_req_trailer(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
   if (!r->ended) return NULL;
   for (size_t i = 0; i < r->ntrailers; i++) {
-    if (scr_http_name_eq(r->tnames[i], name)) return scr_http_req_trailer_at(r, i);
+    if (scr_http_name_eq_exact(r->tnames[i], name)) return scr_http_req_trailer_at(r, i);
   }
   return NULL;
 }
@@ -794,7 +832,7 @@ ScrArr *scr_http_req_trailer_pairs(ScrHttpReq *r) {
   if (!r->ended) return out;
   for (size_t i = 0; i < r->ntrailers; i++) {
     bool seen = false;
-    for (size_t j = 0; j < i && !seen; j++) seen = scr_http_name_eq(r->tnames[j], r->tnames[i]);
+    for (size_t j = 0; j < i && !seen; j++) seen = scr_http_name_eq_exact(r->tnames[j], r->tnames[i]);
     if (seen) continue;
     scr_arr_push_ref(out, scr_str_retain(r->tnames[i]));
     scr_arr_push_ref(out, scr_http_req_trailer_at(r, i));
@@ -821,10 +859,40 @@ ScrStr *scr_http_req_status_message(ScrHttpReq *r) {
 
 /* Header lookup by (case-insensitively matched) name: +1 value, or NULL —
  * the compiler's undefined arm, exactly process.envGet's contract. */
+/* `req.headers[name]` answering the live member itself: the string a
+ * program stored, the string[] of a repeated name or a program's array
+ * write, or NULL for an absent member. The parsed path answers the same
+ * joined string the string read does. */
+ScrDyn *scr_http_req_header_value(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
+  /* The headers object stores set-cookie as the array of every line, so a
+   * per-name read answers that array under any spelling; a computed key
+   * reaches this entry rather than the literal-key list lowering. */
+  if (name->len == sizeof "set-cookie" - 1 &&
+      memcmp(name->data, "set-cookie", sizeof "set-cookie" - 1) == 0)
+    return scr_http_req_header_list_value(r, name);
+  if (r->headers_view != NULL) {
+    ScrDyn *value = scr_dyn_obj_get(r->headers_view, name->data, name->len);
+    return value != NULL ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined());
+  }
+  ScrStr *s = scr_http_req_header(r, name); /* +1 or NULL */
+  if (s == NULL) return scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *out = scr_dyn_new_str(s);
+  scr_str_release(s);
+  return out;
+}
+
 ScrStr *scr_http_req_header(ScrHttpReq *r, ScrStr *name) {
+  /* Once the program holds the headers OBJECT (req.headers, or a write
+   * through it), the object is Node's source of truth: reads answer its
+   * members, including writes and deletes made through any alias. */
+  if (r->headers_view != NULL) {
+    ScrDyn *value = scr_dyn_obj_get(r->headers_view, name->data, name->len);
+    if (value != NULL && value->kind == SCR_DYN_STR) return scr_str_retain(value->v.str);
+    return NULL;
+  }
   size_t visible = scr_http_req_visible(r);
   for (size_t i = 0; i < visible; i++) {
-    if (scr_http_name_eq(r->hnames[i], name))
+    if (scr_http_name_eq_exact(r->hnames[i], name))
       return scr_http_field_value(r->hnames, r->hvalues, visible, i, r->join_dup);
   }
   return NULL;
@@ -1226,6 +1294,14 @@ static ScrClosure *scr_http_body_bridge_closure(void *fn) {
   return c;
 }
 
+/* req.setEncoding while the body iterator is live: the bridge's decoder
+ * switches with the message's, as Node's readable does (bytes it already
+ * buffered decode with the new encoding). */
+static void scr_http_req_bridge_encoding(ScrHttpReq *r) {
+  if (r->body_bridge == NULL || r->body_bridge->stream == NULL) return;
+  scr_stream_release(scr_stream_set_encoding(r->body_bridge->stream, r->encoding));
+}
+
 /* req[Symbol.asyncIterator](): the Readable the compiled for-await loop
  * consumes. The first call creates the bridge and starts the body flow;
  * a request whose body already completed answers an ended Readable. */
@@ -1243,13 +1319,11 @@ ScrStream *scr_http_req_body_stream(ScrHttpReq *r) {
                                          (ScrStreamErrInv)&scr_http_body_bridge_destroy_inv);
   b->stream = s;
   r->body_bridge = b;
-  if (r->enc_utf8) {
+  if (r->encoding != NULL) {
     /* setEncoding('utf8'): the iterator's chunks are strings, Node's
      * readable's encoded mode (setEncoding answers the receiver +1) */
-    ScrStr *enc = scr_str_new("utf8", 4);
-    ScrStream *chained = scr_stream_set_encoding(s, enc);
+    ScrStream *chained = scr_stream_set_encoding(s, r->encoding);
     scr_stream_release(chained);
-    scr_str_release(enc);
   }
   if (r->aborted) {
     /* The message was torn down before its body completed; Node discards the
@@ -1479,6 +1553,8 @@ void scr_http_req_off(ScrHttpReq *r, ScrClosure *cb /*borrowed*/, double kind) {
 /* Body completion: 'end' fires, then both listener lists drop (the
  * settle-releases-listeners story — a handler closure capturing its own
  * req cannot cycle past the body). */
+static void scr_http_req_flush_decoder(ScrHttpReq *r);
+
 static void scr_http_req_finish(ScrHttpReq *r, bool fire) {
   if (r->ended) return;
   if (fire && scr_http_req_holding(r)) {
@@ -1488,6 +1564,7 @@ static void scr_http_req_finish(ScrHttpReq *r, bool fire) {
   }
   r->ended = true;
   scr_http_req_update_hold(r);
+  if (fire) scr_http_req_flush_decoder(r);
   scr_http_body_iter_finish(r, fire);
   r->end_consumed = fire && (r->data_ls.n > 0 || r->pipe_res || r->pipe_client || r->pipe_sock);
   if (fire) scr_net_fire0_this(&r->end_ls, r, SCR_DYNH_HTTP_REQ);
@@ -2636,9 +2713,16 @@ static bool scr_http_res_informational_h1(ScrHttpRes *r, const char *method) {
 
 /* Node's writeContinue(), writeProcessing() and writeEarlyHints() are
  * writeInformation(): ERR_HTTP_HEADERS_SENT once the head is committed. */
+
+/* The informational family on a response that turned out to be an HTTP/2
+ * compatibility one (a handler that types its response as http's
+ * ServerResponse): Node's compat methods send the same 1xx block through
+ * the stream and answer whether it went out, where the HTTP/1 lane writes
+ * a head and throws once that head is sent. */
 void scr_http_res_write_continue_cb(ScrHttpRes *r, ScrClosure *cb /*moves, nullable*/) {
-  if (!scr_http_res_informational_h1(r, "writeContinue")) {
+  if (r->h2_stream != NULL) {
     if (cb) scr_closure_release(cb);
+    scr_http_h2_res_write_information(r, 100, NULL);
     return;
   }
   if (!scr_http_headers_unsent(r->head_sent, "write")) {
@@ -2705,12 +2789,9 @@ static bool scr_http_early_link_format(const ScrStr *link) {
 static bool scr_http_res_write_early_hints_head(ScrHttpRes *r, ScrStr *link /*borrowed*/,
                                                 ScrArr *pairs /*borrowed*/);
 
-void scr_http_res_write_early_hints_cb(ScrHttpRes *r, ScrArr *pairs /*borrowed*/,
-                                        ScrClosure *cb /*moves, nullable*/) {
-  if (!scr_http_res_informational_h1(r, "writeEarlyHints")) {
-    if (cb) scr_closure_release(cb);
-    return;
-  }
+/* The hints object's `link` value (the last one wins, Node's object read),
+ * or NULL when the object carries none; +1. */
+static ScrStr *scr_http_early_hints_link(ScrArr *pairs) {
   size_t count = (size_t)scr_arr_len(pairs);
   ScrStr *link = NULL;
   for (size_t i = 0; i + 1 < count; i += 2) {
@@ -2721,24 +2802,81 @@ void scr_http_res_write_early_hints_cb(ScrHttpRes *r, ScrArr *pairs /*borrowed*/
     }
     scr_str_release(name);
   }
-  if (!link) {
-    if (cb) scr_closure_release(cb);
-    return;
-  }
+  return link;
+}
+
+/* Node's validateLinkHeaderValue and the Link header-content check it runs
+ * before the other fields; false with the throw pending. */
+static bool scr_http_early_hints_link_ok(ScrStr *link) {
   if (!scr_http_early_link_format(link)) {
     ScrDyn *received = scr_dyn_new_str(link);
     scr_dyn_arg_value_fail("hints", "must be an array or string of format \"</styles.css>; rel=preload; as=style\"", received);
     scr_dyn_release(received);
-    scr_str_release(link);
-    if (cb) scr_closure_release(cb);
-    return;
+    return false;
   }
   ScrStr *link_name = scr_str_new("Link", 4);
   ScrDyn *link_value = scr_dyn_new_str(link);
   scr_http_validate_header_value(link_name, link_value);
   scr_dyn_release(link_value);
   scr_str_release(link_name);
-  if (scr_exc_pending()) {
+  return !scr_exc_pending();
+}
+
+/* Node's ERR_HTTP2_STATUS_INVALID for a status the compat response refuses:
+ * a number in 100..199 other than 101 (NaN passes the range test, as it does
+ * in Node). False with the throw pending. */
+static bool scr_http_h2_status_valid(double status) {
+  if (!(status < 100 || status > 199) && status != 101) return true;
+  char recv[32], msg[64];
+  scr_num_received(status, recv);
+  int len = snprintf(msg, sizeof msg, "Invalid status code: %s", recv);
+  scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_HTTP2_STATUS_INVALID");
+  return false;
+}
+
+/* Node's header-name rule over a [name, value, ...] list; false with the
+ * throw pending. */
+static bool scr_http_pairs_names_ok(ScrArr *pairs) {
+  size_t n = (size_t)scr_arr_len(pairs);
+  for (size_t i = 0; i + 1 < n; i += 2) {
+    ScrStr *name = (ScrStr *)scr_arr_get_ref(pairs, (double)i);
+    scr_http_validate_header_name(name, NULL);
+    scr_str_release(name);
+    if (scr_exc_pending()) return false;
+  }
+  return true;
+}
+
+/* res.writeEarlyHints(hints) on the compat response: Node validates the
+ * link first (its compat half throws where the HTTP/1 half sends nothing),
+ * then every field's name, and only then answers false for a response that
+ * already started; the whole hints object rides the 103 block. */
+bool scr_http_res_write_early_hints_h2(ScrHttpRes *r, ScrArr *pairs) {
+  ScrStr *link = scr_http_early_hints_link(pairs);
+  if (link == NULL) {
+    scr_dyn_arg_value_fail("hints", "must be an array or string of format \"</styles.css>; rel=preload; as=style\"", scr_dyn_undefined());
+    return false;
+  }
+  bool ok = scr_http_early_hints_link_ok(link);
+  scr_str_release(link);
+  if (!ok) return false;
+  if (!scr_http_pairs_names_ok(pairs)) return false;
+  return scr_http_h2_res_write_information(r, 103, pairs);
+}
+
+void scr_http_res_write_early_hints_cb(ScrHttpRes *r, ScrArr *pairs /*borrowed*/,
+                                        ScrClosure *cb /*moves, nullable*/) {
+  if (r->h2_stream != NULL) {
+    if (cb) scr_closure_release(cb);
+    scr_http_res_write_early_hints_h2(r, pairs);
+    return;
+  }
+  ScrStr *link = scr_http_early_hints_link(pairs);
+  if (!link) {
+    if (cb) scr_closure_release(cb);
+    return;
+  }
+  if (!scr_http_early_hints_link_ok(link)) {
     scr_str_release(link);
     if (cb) scr_closure_release(cb);
     return;
@@ -2821,7 +2959,7 @@ static bool scr_http_res_write_early_hints_head(ScrHttpRes *r, ScrStr *link /*bo
 void scr_http_res_on_write_flush(ScrHttpRes *r, ScrClosure *cb /*moves*/);
 
 bool scr_http_res_write_information(ScrHttpRes *r, double status, ScrArr *pairs /*borrowed, nullable*/) {
-  if (!scr_http_res_informational_h1(r, "writeInformation")) return false;
+  if (r->h2_stream != NULL) return scr_http_h2_res_write_information(r, status, pairs);
   if (!scr_http_headers_unsent(r->head_sent, "write")) return false;
   char recv[48], msg[192];
   if (!isfinite(status) || status != (double)(long long)status) {
@@ -2897,8 +3035,8 @@ bool scr_http_res_write_information_cb(ScrHttpRes *r, double status,
   if (cb) {
     /* backpressure is not failure: the callback fires once the write
      * completes, as Node's afterWrite does */
-    if (!scr_exc_pending()) scr_http_res_on_write_flush(r, cb);
-    else scr_closure_release(cb);
+    if (r->h2_stream != NULL || scr_exc_pending()) scr_closure_release(cb);
+    else scr_http_res_on_write_flush(r, cb);
   }
   return wrote;
 }
@@ -2933,9 +3071,181 @@ static bool scr_http_information_is_array(const ScrDyn *v) {
          (v->kind == SCR_DYN_TYPED_REF && scr_dyn_ref_is_array(v));
 }
 
+/* One informational field as the pairs it becomes: an empty array omits the
+ * field, a `cookie` array joins with "; ", every other array writes one pair
+ * per element, and a scalar writes one pair unless it is undefined. The
+ * array is read again on every step, as Node's mapToHeaders does, so a
+ * toString that rewrites or appends elements is seen. False with the
+ * exception pending. */
+static bool scr_http_h2_information_push(ScrArr *pairs, const ScrStr *name,
+                                         const ScrDyn *value) {
+  if (!scr_http_information_is_array(value)) {
+    ScrStr *text = value->kind == SCR_DYN_UNDEF ? NULL : scr_dyn_string_coerce_js(value);
+    if (scr_exc_pending()) {
+      scr_str_release(text);
+      return false;
+    }
+    if (text == NULL) return true;
+    scr_arr_push_ref(pairs, scr_str_retain((ScrStr *)name));
+    scr_arr_push_ref(pairs, text);
+    return true;
+  }
+  if (scr_dyn_arr_len(value) == 0) return true;
+  if (scr_http_name_is(name, "cookie")) {
+    ScrHttpBuf b = {NULL, 0, 0};
+    for (double i = 0; i < scr_dyn_arr_len(value); i++) {
+      ScrDyn *item = scr_dyn_index_get(value, i);
+      ScrStr *text = item != NULL ? scr_dyn_string_coerce_js(item) : NULL;
+      scr_dyn_release(item);
+      if (text == NULL) {
+        free(b.data);
+        return false;
+      }
+      if (i > 0) scr_http_buf_str(&b, "; ");
+      scr_http_buf_append(&b, text->data, text->len);
+      scr_str_release(text);
+    }
+    scr_arr_push_ref(pairs, scr_str_retain((ScrStr *)name));
+    scr_arr_push_ref(pairs, scr_str_new(b.data != NULL ? b.data : "", b.len));
+    free(b.data);
+    return true;
+  }
+  for (double i = 0; i < scr_dyn_arr_len(value); i++) {
+    ScrDyn *item = scr_dyn_index_get(value, i);
+    ScrStr *text = item != NULL ? scr_dyn_string_coerce_js(item) : NULL;
+    scr_dyn_release(item);
+    if (text == NULL) return false;
+    scr_arr_push_ref(pairs, scr_str_retain((ScrStr *)name));
+    scr_arr_push_ref(pairs, text);
+  }
+  return true;
+}
+
+/* The plain object of an HTTP/2 informational header argument: a typed
+ * reference is materialized, and any other value is Node's
+ * ERR_INVALID_ARG_TYPE for `argname`. `missing_is_empty` reads an undefined
+ * or null argument as an empty object (writeInformation's optional headers)
+ * where the other callers refuse it. +1; NULL with the throw pending. */
+static ScrDyn *scr_http_h2_header_object(const ScrDyn *headers, const char *argname,
+                                         bool missing_is_empty) {
+  if (headers == NULL || headers->kind == SCR_DYN_UNDEF || headers->kind == SCR_DYN_NULL) {
+    if (missing_is_empty) return scr_dyn_new_obj();
+    scr_dyn_arg_type_fail(argname, "of type object",
+                          headers != NULL ? headers : scr_dyn_undefined());
+    return NULL;
+  }
+  ScrDyn *plain = headers->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(headers)
+                                                     : scr_dyn_retain((ScrDyn *)headers);
+  if (plain == NULL) return NULL;
+  if (plain->kind != SCR_DYN_OBJ) {
+    scr_dyn_arg_type_fail(argname, "of type object", plain);
+    scr_dyn_release(plain);
+    return NULL;
+  }
+  return plain;
+}
+
+/* The pairs of an HTTP/2 informational header object, in insertion order.
+ * The names and values are snapshotted before any coercion runs: a value's
+ * toString can delete keys of the object or reorder it, so the container is
+ * never read again afterwards. writeEarlyHints' fields carry their own name
+ * and undefined-value rules, and its normalized `link` rides last. +1; NULL
+ * with the exception pending. */
+static ScrArr *scr_http_h2_header_pairs(const ScrDyn *object, bool early_hints,
+                                        const ScrStr *link) {
+  ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, 0);
+  size_t total = scr_dyn_obj_count(object);
+  size_t count = 0;
+  ScrStr **names = total > 0 ? calloc(total, sizeof *names) : NULL;
+  ScrDyn **values = total > 0 ? calloc(total, sizeof *values) : NULL;
+  if (total > 0 && (!names || !values)) scr_http_oom();
+  for (size_t i = 0; i < total; i++) {
+    ScrDynProp entry = scr_dyn_obj_prop_at(object, i);
+    if (!entry.enumerable) continue;
+    names[count] = scr_str_new(entry.key, entry.key_len);
+    values[count] = scr_dyn_retain(entry.value);
+    count++;
+  }
+  bool ok = true;
+  for (size_t i = 0; i < count && ok; i++) {
+    if (early_hints) {
+      if (names[i]->len == 4 && memcmp(names[i]->data, "link", 4) == 0) continue;
+      scr_http_validate_header_name(names[i], NULL);
+      if (!scr_exc_pending() &&
+          (values[i]->kind == SCR_DYN_UNDEF || values[i]->kind == SCR_DYN_NULL)) {
+        ScrJsonBuf b;
+        scr_jb_init(&b);
+        scr_jb_puts(&b, "Invalid value \"");
+        scr_jb_puts(&b, values[i]->kind == SCR_DYN_UNDEF ? "undefined" : "null");
+        scr_jb_puts(&b, "\" for header \"");
+        scr_jb_write(&b, names[i]->data, names[i]->len);
+        scr_jb_puts(&b, "\"");
+        ScrStr *msg = scr_jb_finish(&b);
+        scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
+                                 "ERR_HTTP2_INVALID_HEADER_VALUE");
+        scr_str_release(msg);
+      }
+    }
+    if (!scr_exc_pending()) scr_http_h2_information_push(pairs, names[i], values[i]);
+    ok = !scr_exc_pending();
+  }
+  for (size_t i = 0; i < count; i++) {
+    scr_str_release(names[i]);
+    scr_dyn_release(values[i]);
+  }
+  free(names);
+  free(values);
+  if (ok && early_hints && link != NULL) {
+    scr_arr_push_ref(pairs, scr_str_new("link", 4));
+    scr_arr_push_ref(pairs, scr_str_retain((ScrStr *)link));
+  }
+  if (!ok) {
+    scr_arr_release(pairs);
+    return NULL;
+  }
+  return pairs;
+}
+
+/* writeInformation on a compat response through the dynamic ladder: Node's
+ * status check comes first (ERR_HTTP2_STATUS_INVALID for a number outside
+ * 100..199 or exactly 101), then a response that already started answers
+ * false, and only then the headers object is read. */
+static bool scr_http_h2_res_write_information_dyn(ScrHttpRes *r, const ScrDyn *status,
+                                                  const ScrDyn *headers) {
+  if (status == NULL || status->kind != SCR_DYN_NUM) {
+    ScrStr *text = status != NULL ? scr_dyn_string_coerce_js(status) : NULL;
+    ScrHttpBuf b = {NULL, 0, 0};
+    scr_http_buf_str(&b, "Invalid status code: ");
+    if (text != NULL) {
+      scr_http_buf_append(&b, text->data, text->len);
+      scr_str_release(text);
+    } else {
+      scr_http_buf_str(&b, "undefined");
+    }
+    scr_throw_error_msg_code(SCR_ERR_RANGE, b.data, b.len, "ERR_HTTP2_STATUS_INVALID");
+    free(b.data);
+    return false;
+  }
+  if (!scr_http_h2_status_valid(status->v.num)) return false;
+  if (r->head_sent || r->destroyed || r->close_emitted) return false;
+  ScrDyn *object = scr_http_h2_header_object(headers, "headers", true);
+  if (object == NULL) return false;
+  ScrArr *pairs = scr_http_h2_header_pairs(object, false, NULL);
+  scr_dyn_release(object);
+  if (pairs == NULL) return false;
+  bool sent = scr_http_h2_res_write_information(r, status->v.num, pairs);
+  scr_arr_release(pairs);
+  return sent;
+}
+
 void scr_http_res_write_information_dyn(ScrHttpRes *r, const ScrDyn *status /*borrowed*/,
                                         const ScrDyn *headers /*borrowed*/,
                                         ScrClosure *cb /*moves, nullable*/) {
+  if (r->h2_stream != NULL) {
+    if (cb) scr_closure_release(cb);
+    scr_http_h2_res_write_information_dyn(r, status, headers);
+    return;
+  }
   if (!scr_http_headers_unsent(r->head_sent, "write")) {
     if (cb) scr_closure_release(cb);
     return;
@@ -4661,13 +4971,6 @@ static void scr_http_res_mark_unflushed(ScrHttpRes *res) {
  * 'finish'. A response that already ended has emitted it. The HTTP/2
  * compatibility response has no such moment here and refuses by name. */
 void scr_http_res_on_prefinish(ScrHttpRes *r, ScrClosure *cb /*moves*/, bool once) {
-  if (r->h2_stream != NULL) {
-    scr_closure_release(cb);
-    static const char msg[] =
-        "Http2ServerResponse.on('prefinish') is not supported by the static runtime yet";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-    return;
-  }
   if (r->finished || r->unflushed) {
     scr_closure_release(cb);
     return;
@@ -4823,37 +5126,19 @@ static const char *const scr_http_srv_dc_names[SCR_HTTP_SRV_DC_CHANNELS] = {
   "http.server.response.finish",
 };
 
-static SCR_TL double scr_http_srv_dc_handles[SCR_HTTP_SRV_DC_CHANNELS];
-static SCR_TL bool scr_http_srv_dc_resolved[SCR_HTTP_SRV_DC_CHANNELS];
+static SCR_TL ScrDcHandleCache scr_http_srv_dc_cache[SCR_HTTP_SRV_DC_CHANNELS];
 
 /* The channel's handle, or NaN when the unit is not linked. */
 static double scr_http_srv_dc_handle(int index) {
-  if (!scr_http_srv_dc_resolved[index]) {
-    scr_http_srv_dc_resolved[index] = true;
-    scr_http_srv_dc_handles[index] = NAN;
-    if (scr_optional_dc != NULL) {
-      const char *name = scr_http_srv_dc_names[index];
-      ScrStr *text = scr_str_new(name, strlen(name));
-      ScrDyn *key = scr_dyn_new_str(text);
-      scr_str_release(text);
-      double handle = scr_optional_dc->channel(key);
-      scr_dyn_release(key);
-      if (handle == handle) scr_http_srv_dc_handles[index] = handle;
-    }
-  }
-  return scr_http_srv_dc_handles[index];
+  return scr_dc_channel_handle(&scr_http_srv_dc_cache[index], scr_http_srv_dc_names[index]);
 }
 
 static bool scr_http_srv_dc_active(int index) {
-  double handle = scr_http_srv_dc_handle(index);
-  return handle == handle && scr_optional_dc != NULL &&
-         scr_optional_dc->chan_has_subscribers(handle);
+  return scr_dc_channel_active(&scr_http_srv_dc_cache[index], scr_http_srv_dc_names[index]);
 }
 
 static void scr_http_srv_dc_publish(int index, ScrDyn *message /*+1*/) {
-  double handle = scr_http_srv_dc_handle(index);
-  if (handle == handle && scr_optional_dc != NULL) scr_optional_dc->publish(handle, message);
-  scr_dyn_release(message);
+  scr_dc_channel_publish(&scr_http_srv_dc_cache[index], scr_http_srv_dc_names[index], message);
 }
 
 /* The message's first two fields, in Node's key order: the request and the
@@ -5306,6 +5591,23 @@ static void scr_http_sock_count_release(ScrHttpSockCount *k) {
   if (k != NULL && --k->rc == 0) free(k);
 }
 
+/* One header line of a server request head, as the validating scan saw it:
+ * byte offsets from the line start (the buffer after the leading CRLF skip).
+ * The parse below consumes these spans, so a head the scan validated is never
+ * walked a second time looking for its colons and line ends. */
+typedef struct {
+  size_t name_off, name_len;
+  size_t value_off, value_end; /* untrimmed: the parse trims like it always did */
+} ScrHttpFieldSpan;
+
+/* The request line's parsed spans, recorded by the same scan. */
+typedef struct {
+  size_t method_off, method_len;
+  size_t target_off, target_len;
+  bool http10;
+  char version[2];
+} ScrHttpLineSpan;
+
 typedef struct ScrHttpConn {
   ScrNetSocket *sock;  /* BORROWED: the ctx lives and dies with the socket
                         * (a retained ref here would be a cycle the RC
@@ -5317,6 +5619,12 @@ typedef struct ScrHttpConn {
                               * accept but before the request still runs) */
   char *buf;
   size_t len, cap;
+  /* Server mode: the head scan's output, reused across heads and reads.
+   * nfield_spans is meaningful only when the scan reports DONE. */
+  ScrHttpFieldSpan *field_spans;
+  size_t field_spans_cap;
+  size_t nfield_spans;
+  ScrHttpLineSpan line_span;
   ScrHttpParseState state;
   size_t body_remaining;
   size_t head_bytes;
@@ -5479,8 +5787,10 @@ static bool scr_http_value_span(const char *p, size_t n) {
 /* The header lines at buf[i..] up to and including the blank line. On
  * DONE *end is the offset after the head. */
 static int scr_http_scan_fields(const char *buf, size_t len, size_t i, bool first_line_of_head,
-                                size_t *end, ScrHttpParseError *err) {
+                                size_t *end, ScrHttpParseError *err,
+                                ScrHttpFieldSpan **spans, size_t *nspans, size_t *span_cap) {
   bool first = first_line_of_head;
+  if (spans != NULL) *nspans = 0;
   for (;;) {
     if (i >= len) return SCR_HTTP_SCAN_MORE;
     char ch = buf[i];
@@ -5495,7 +5805,8 @@ static int scr_http_scan_fields(const char *buf, size_t len, size_t i, bool firs
                    : scr_http_scan_fail(err, "HPE_INVALID_HEADER_TOKEN", "Unexpected whitespace after header value");
     }
     first = false;
-    /* field-name ":" */
+    /* field-name ":" — i lands on the colon on both the span and the
+     * byte-loop path */
     size_t name = i;
     const char *colon = memchr(buf + i, ':', len - i);
     if (colon != NULL && scr_http_token_span(buf + i, (size_t)(colon - (buf + i)))) i = (size_t)(colon - buf);
@@ -5508,6 +5819,7 @@ static int scr_http_scan_fields(const char *buf, size_t len, size_t i, bool firs
                                 field ? "Invalid header field char" : "Invalid header token");
     }
     if (i == name) return scr_http_scan_fail(err, "HPE_INVALID_HEADER_TOKEN", "Invalid header token");
+    size_t colon_off = i;
     i++;
     /* field-value CRLF: a complete line is checked as one span; the
      * byte loop finds where a bad byte or the end of the input is */
@@ -5520,6 +5832,21 @@ static int scr_http_scan_fields(const char *buf, size_t len, size_t i, bool firs
     if (buf[i] != '\r') return scr_http_scan_fail(err, "HPE_INVALID_HEADER_TOKEN", "Invalid header value char");
     if (i + 1 >= len) return SCR_HTTP_SCAN_MORE;
     if (buf[i + 1] != '\n') return scr_http_scan_fail(err, "HPE_LF_EXPECTED", "Missing expected LF after header value");
+    /* hand the validated field to the parse that follows */
+    if (spans != NULL) {
+      if (*nspans == *span_cap) {
+        size_t next = *span_cap == 0 ? 16 : *span_cap * 2;
+        ScrHttpFieldSpan *grown = realloc(*spans, next * sizeof *grown);
+        if (!grown) scr_http_oom();
+        *spans = grown;
+        *span_cap = next;
+      }
+      (*spans)[*nspans].name_off = name;
+      (*spans)[*nspans].name_len = colon_off - name;
+      (*spans)[*nspans].value_off = colon_off + 1;
+      (*spans)[*nspans].value_end = i;
+      (*nspans)++;
+    }
     i += 2;
   }
 }
@@ -5527,7 +5854,7 @@ static int scr_http_scan_fields(const char *buf, size_t len, size_t i, bool firs
 /* The request line at buf[0..len): METHOD SP+ target SP HTTP/1.x CRLF. On
  * DONE *line_end is the offset after the CRLF. */
 static int scr_http_scan_request_line(const char *buf, size_t len, size_t *line_end, bool *http10,
-                                      ScrHttpParseError *err) {
+                                      ScrHttpLineSpan *line, ScrHttpParseError *err) {
   size_t i = 0;
   while (i < len && ((buf[i] >= 'A' && buf[i] <= 'Z') || buf[i] == '-')) i++;
   if (i >= len) {
@@ -5536,6 +5863,7 @@ static int scr_http_scan_request_line(const char *buf, size_t len, size_t *line_
   }
   if (buf[i] != ' ' || !scr_http_method_match(buf, i, true))
     return scr_http_scan_fail(err, "HPE_INVALID_METHOD", "Invalid method encountered");
+  size_t method_len = i;
   bool connect = i == 7 && memcmp(buf, "CONNECT", 7) == 0;
   while (i < len && buf[i] == ' ') i++;
   if (i >= len) return SCR_HTTP_SCAN_MORE;
@@ -5557,6 +5885,7 @@ static int scr_http_scan_request_line(const char *buf, size_t len, size_t *line_
   if (i >= len) return SCR_HTTP_SCAN_MORE;
   if (i == target || buf[i] != ' ')
     return scr_http_scan_fail(err, "HPE_INVALID_URL", "Invalid char in url path");
+  size_t target_len = i - target;
   i++;
   int r = scr_http_scan_version(buf, len, &i, http10, err);
   if (r != SCR_HTTP_SCAN_DONE) return r;
@@ -5565,6 +5894,15 @@ static int scr_http_scan_request_line(const char *buf, size_t len, size_t *line_
   if (i + 1 >= len) return SCR_HTTP_SCAN_MORE;
   if (buf[i + 1] != '\n') return scr_http_scan_fail(err, "HPE_INVALID_VERSION", "Expected CRLF after version");
   *line_end = i + 2;
+  if (line != NULL) {
+    line->method_off = 0;
+    line->method_len = method_len;
+    line->target_off = target;
+    line->target_len = target_len;
+    line->http10 = *http10;
+    line->version[0] = buf[i - 3];
+    line->version[1] = buf[i - 1];
+  }
   return SCR_HTTP_SCAN_DONE;
 }
 
@@ -5779,8 +6117,10 @@ static int scr_http_scan_chunk_size(const char *buf, size_t len, unsigned long l
 /* A message head at buf[0..len): the request or status line, the header
  * lines and the blank line, after the CR and LF bytes llhttp skips before
  * a start line. On DONE the head is buf[*skip .. *skip + *head_len). */
-static int scr_http_head_scan(const char *buf, size_t len, bool response, size_t *skip,
-                              size_t *head_len, ScrHttpParseError *err) {
+static int scr_http_head_scan(const char *buf, size_t len, bool response,
+                              ScrHttpFieldSpan **spans, size_t *nspans, size_t *span_cap,
+                              ScrHttpLineSpan *line, size_t *skip, size_t *head_len,
+                              ScrHttpParseError *err) {
   size_t s = 0;
   while (s < len && (buf[s] == '\r' || buf[s] == '\n')) s++;
   *skip = s;
@@ -5788,9 +6128,10 @@ static int scr_http_head_scan(const char *buf, size_t len, bool response, size_t
   size_t line_end = 0;
   bool http10 = false;
   int r = response ? scr_http_scan_status_line(buf + s, len - s, &line_end, &http10, err)
-                   : scr_http_scan_request_line(buf + s, len - s, &line_end, &http10, err);
+                   : scr_http_scan_request_line(buf + s, len - s, &line_end, &http10, line, err);
   if (r != SCR_HTTP_SCAN_DONE) return r;
-  return scr_http_scan_fields(buf + s, len - s, line_end, true, head_len, err);
+  return scr_http_scan_fields(buf + s, len - s, line_end, true, head_len, err, spans, nspans,
+                              span_cap);
 }
 
 /* Client-mode forward declarations (implementations live with the client
@@ -6389,6 +6730,60 @@ static void scr_http_req_h2_consume(ScrHttpReq *r, size_t n) {
   scr_http_h2_ops->consumed(r->h2_stream, n);
 }
 
+/* A body slice to the pipes: Node pipes the readable's chunks, so a
+ * setEncoding program forwards the decoded text and a byte-mode one the
+ * buffer. */
+static void scr_http_req_pipe_chunk(ScrHttpReq *r, ScrStr *text, ScrBytes *chunk) {
+  if (text != NULL) {
+    if (text->len == 0) return;
+    if (r->pipe_res) scr_http_res_write_str(r->pipe_res, text);
+    if (r->pipe_client) scr_http_client_write_str(r->pipe_client, text);
+    if (r->pipe_sock) scr_net_sock_write_str(r->pipe_sock, text);
+    return;
+  }
+  if (r->pipe_res) scr_http_res_write_bytes(r->pipe_res, chunk);
+  if (r->pipe_client) scr_http_client_write_bytes(r->pipe_client, chunk);
+  if (r->pipe_sock) scr_net_sock_write_bytes(r->pipe_sock, chunk);
+}
+
+static void scr_http_req_data_listeners(ScrHttpReq *r, ScrStr *text, ScrBytes *chunk) {
+  ScrNetL *snap;
+  size_t nl = scr_net_ls_snapshot(&r->data_ls, &snap);
+  scr_dyn_this_push(r, SCR_DYNH_HTTP_REQ);
+  scr_dyn_chunk_text(text);
+  for (size_t i = 0; i < nl; i++) {
+    if (!scr_exc_pending()) ((ScrNetDataFn)snap[i].fn)(snap[i].cb, chunk);
+    scr_closure_release(snap[i].cb);
+  }
+  scr_dyn_chunk_text(NULL);
+  scr_dyn_this_pop();
+  free(snap);
+}
+
+/* The decoder's held partial at body completion: Node's decoder.end()
+ * pushes it as one last chunk before 'end' (a truncated utf8 sequence
+ * becomes its replacement chars, base64's remainder its padded text). A
+ * Buffer-typed listener receives an empty buffer, the text arriving through
+ * the chunk window; the iterator's Readable flushes its own decoder in
+ * push_null. */
+static void scr_http_req_flush_decoder(ScrHttpReq *r) {
+  if (r->encoding == NULL || r->dec_pending == 0) return;
+  ScrStr *tail = scr_strdec_end(r->encoding, r->dec_pending);
+  r->dec_pending = 0;
+  if (tail->len == 0) {
+    scr_str_release(tail);
+    return;
+  }
+  if (r->data_ls.n > 0) {
+    ScrBytes *chunk = scr_bytes_new(SCR_BYTES_U8, 0);
+    chunk->is_buffer = true;
+    scr_http_req_data_listeners(r, tail, chunk);
+    scr_bytes_release(chunk);
+  }
+  if (!scr_exc_pending()) scr_http_req_pipe_chunk(r, tail, NULL);
+  scr_str_release(tail);
+}
+
 static void scr_http_req_deliver(ScrHttpReq *r, const char *data, size_t n) {
   if (!r || n == 0 || r->ended) return;
   r->body_seen = true;
@@ -6428,25 +6823,16 @@ static void scr_http_req_deliver(ScrHttpReq *r, const char *data, size_t n) {
   ScrBytes *chunk = scr_bytes_new(SCR_BYTES_U8, (double)n);
   chunk->is_buffer = true; /* Node delivers a Buffer */
   memcpy(chunk->data, data, n);
-  if (r->data_ls.n > 0) {
-    ScrNetL *snap;
-    size_t nl = scr_net_ls_snapshot(&r->data_ls, &snap);
-    scr_dyn_this_push(r, SCR_DYNH_HTTP_REQ);
-    scr_dyn_chunk_enc(r->enc_utf8);
-    for (size_t i = 0; i < nl; i++) {
-      if (!scr_exc_pending()) ((ScrNetDataFn)snap[i].fn)(snap[i].cb, chunk);
-      scr_closure_release(snap[i].cb);
-    }
-    scr_dyn_chunk_enc(false);
-    scr_dyn_this_pop();
-    free(snap);
-  }
+  ScrStr *text = NULL;
+  if (r->encoding != NULL)
+    text = scr_strdec_stream_write(r->encoding, chunk, &r->dec_pending);
+  if (r->data_ls.n > 0 && (text == NULL || text->len > 0))
+    scr_http_req_data_listeners(r, text, chunk);
   if (!scr_exc_pending()) {
     if (!scr_http_body_iter_push(r, chunk)) scr_http_req_pause(r);
-    if (r->pipe_res) scr_http_res_write_bytes(r->pipe_res, chunk);
-    if (r->pipe_client) scr_http_client_write_bytes(r->pipe_client, chunk);
-    if (r->pipe_sock) scr_net_sock_write_bytes(r->pipe_sock, chunk);
+    scr_http_req_pipe_chunk(r, text, chunk);
   }
+  scr_str_release(text);
   scr_bytes_release(chunk);
   scr_http_req_h2_consume(r, n);
 }
@@ -6512,19 +6898,11 @@ static bool scr_http_conn_parse_head(ScrHttpConn *conn, size_t head_len, bool *o
                                      ScrHttpParseError *err) {
   const char *buf = conn->buf;
   conn->late_error = false;
-  const char *line_end = memchr(buf, '\r', head_len);
-  if (!line_end || line_end + 1 >= buf + head_len || line_end[1] != '\n') return false;
-  /* METHOD SP+ request-target SP HTTP/1.x */
-  const char *sp1 = memchr(buf, ' ', (size_t)(line_end - buf));
-  if (!sp1) return false;
-  const char *target = sp1 + 1;
-  while (target < line_end && *target == ' ') target++;
-  const char *sp2 = memchr(target, ' ', (size_t)(line_end - target));
-  if (!sp2) return false;
-  const char *ver = sp2 + 1;
-  size_t verlen = (size_t)(line_end - ver);
-  if (verlen != 8 || memcmp(ver, "HTTP/", 5) != 0) return false;
-  bool http10 = !(ver[5] == '1' && ver[7] == '1');
+  /* The scan that just reported DONE recorded the request line and every
+   * field as spans over this same buffer, so the head is consumed here
+   * without a second search for line ends, colons or spaces. */
+  const ScrHttpLineSpan *line = &conn->line_span;
+  const ScrHttpFieldSpan *spans = conn->field_spans;
 
   ScrHttpReq *req = scr_cyc_alloc(sizeof *req, &scr_http_req_cyc_type);
   if (!req) scr_http_oom();
@@ -6538,43 +6916,26 @@ static bool scr_http_conn_parse_head(ScrHttpConn *conn, size_t head_len, bool *o
 #ifdef SCR_RC_AUDIT
   scr_http_live++;
 #endif
-  req->method = scr_str_new(buf, (size_t)(sp1 - buf));
-  req->url = scr_str_new(target, (size_t)(sp2 - target));
-  req->http10 = http10;
-  req->version[0] = ver[5];
-  req->version[1] = ver[7];
+  req->method = scr_str_new(buf + line->method_off, line->method_len);
+  req->url = scr_str_new(buf + line->target_off, line->target_len);
+  req->http10 = line->http10;
+  req->version[0] = line->version[0];
+  req->version[1] = line->version[1];
+  bool http10 = line->http10;
 
-  /* header lines until the blank line */
-  const char *p = line_end + 2;
-  const char *end = buf + head_len;
-  bool ok = true;
-  while (p < end) {
-    const char *eol = memchr(p, '\r', (size_t)(end - p));
-    if (!eol || eol + 1 >= end || eol[1] != '\n') {
-      ok = false;
-      break;
-    }
-    if (eol == p) {
-      p += 2; /* the blank line */
-      break;
-    }
-    const char *colon = memchr(p, ':', (size_t)(eol - p));
-    if (!colon || colon == p) {
-      ok = false;
-      break;
-    }
-    const char *v = colon + 1;
-    while (v < eol && (*v == ' ' || *v == '\t')) v++;
-    const char *ve = eol;
-    while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-    scr_http_req_add_header(req, p, (size_t)(colon - p), v, (size_t)(ve - v));
-    p = eol + 2;
-  }
   size_t header_size = req->url->len;
-  for (size_t i = 0; i < req->nheaders; i++) header_size += req->hnames[i]->len + req->hvalues[i]->len;
-  if (!ok || (conn->max_header_pairs != 0 && req->nheaders > conn->max_header_pairs) ||
+  for (size_t i = 0; i < conn->nfield_spans; i++) {
+    const ScrHttpFieldSpan *s = &spans[i];
+    const char *v = buf + s->value_off;
+    const char *ve = buf + s->value_end;
+    while (v < ve && (*v == ' ' || *v == '\t')) v++;
+    while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+    scr_http_req_add_header(req, buf + s->name_off, s->name_len, v, (size_t)(ve - v));
+    header_size += s->name_len + (size_t)(ve - v);
+  }
+  if ((conn->max_header_pairs != 0 && req->nheaders > conn->max_header_pairs) ||
       header_size >= scr_http_conn_header_limit(conn)) {
-    *overflow = ok;
+    *overflow = true; /* the only remaining refusal: the size/count bound */
     scr_http_req_release(req);
     return false;
   }
@@ -6889,7 +7250,16 @@ static void scr_http_conn_pump(ScrHttpConn *conn) {
         scr_http_conn_arm_request_timers(conn);
       ScrHttpParseError err = {NULL, NULL};
       size_t skip = 0, head_len = 0;
-      int scan = scr_http_head_scan(conn->buf, conn->len, conn->client_mode, &skip, &head_len, &err);
+      /* Server requests record the head's spans during the validating scan;
+       * client responses keep their path untouched (spans are a server-mode
+       * saving, and the client parse below is not span-driven). */
+      bool span_sink = !conn->client_mode;
+      int scan = scr_http_head_scan(
+          conn->buf, conn->len, conn->client_mode,
+          span_sink ? &conn->field_spans : NULL,
+          span_sink ? &conn->nfield_spans : NULL,
+          span_sink ? &conn->field_spans_cap : NULL,
+          span_sink ? &conn->line_span : NULL, &skip, &head_len, &err);
       if (skip > 0) {
         /* the CR/LF bytes before a start line */
         memmove(conn->buf, conn->buf + skip, conn->len - skip);
@@ -7018,7 +7388,8 @@ static void scr_http_conn_pump(ScrHttpConn *conn) {
       if (conn->len == 0) return;
       ScrHttpParseError err = {NULL, NULL};
       size_t section_end = 0;
-      if (scr_http_scan_fields(conn->buf, conn->len, 0, false, &section_end, &err) == SCR_HTTP_SCAN_ERROR) {
+      if (scr_http_scan_fields(conn->buf, conn->len, 0, false, &section_end, &err, NULL, NULL,
+                               NULL) == SCR_HTTP_SCAN_ERROR) {
         scr_http_conn_parse_failed(conn, &err);
         return;
       }
@@ -7278,6 +7649,7 @@ static void scr_http_conn_free(void *ctx) {
   scr_http_conn_drop_request(conn, false);
   if (conn->srv) scr_http_srv_ctx_release(conn->srv);
   free(conn->buf);
+  free(conn->field_spans);
   free(conn);
 }
 
@@ -7786,6 +8158,16 @@ void *scr_http_req_h2_stream_or_throw(ScrHttpReq *r, ScrStr *member /*borrowed*/
   return NULL;
 }
 
+void *scr_http_res_h2_stream(ScrHttpRes *r) {
+  return r->h2_stream != NULL ? scr_http_h2_ops->retain(r->h2_stream) : NULL;
+}
+
+void *scr_http_res_h2_stream_or_throw(ScrHttpRes *r, ScrStr *member) {
+  if (r->h2_stream != NULL) return scr_http_h2_ops->retain(r->h2_stream);
+  scr_http2_stream_undef_call(member);
+  return NULL;
+}
+
 void scr_http_h2_req_line(ScrHttpReq *r, ScrStr *method /*borrowed, nullable*/,
                            ScrStr *url /*borrowed, nullable*/) {
   if (method != NULL) {
@@ -7929,16 +8311,22 @@ void scr_http_h2_res_close(ScrHttpRes *r) { scr_http_queue_res_close(r); }
 
 bool scr_http_h2_res_write_information(ScrHttpRes *r, double status,
                                         ScrArr *pairs /*borrowed*/) {
-  char recv[32], msg[64];
-  if (!(trunc(status) == status) || status < 100 || status > 199 || status == 101) {
-    scr_num_received(status, recv);
-    int len = snprintf(msg, sizeof msg, "Invalid status code: %s", recv);
-    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_HTTP2_STATUS_INVALID");
-    return false;
-  }
+  if (!scr_http_h2_status_valid(status)) return false;
   /* Node's compat response answers false once the response started (or the
    * pair has no h2 stream to write to). */
-  if (r->head_sent || r->h2_stream == NULL) return false;
+  if (r->head_sent || r->destroyed || r->close_emitted || r->h2_stream == NULL) return false;
+  if (isnan(status)) {
+    static const char msg[] = "Invalid informational status code: 0";
+    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, sizeof msg - 1, "ERR_HTTP2_INVALID_INFO_STATUS");
+    return false;
+  }
+  if ((int)status == 101) {
+    static const char msg[] =
+        "HTTP status code 101 (Switching Protocols) is forbidden in HTTP/2";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_HTTP2_STATUS_101");
+    return false;
+  }
+  if (!scr_http_h2_ops->pairs_valid(pairs)) return false;
   size_t n = pairs != NULL ? (size_t)scr_arr_len(pairs) : 0;
   size_t nh = n / 2;
   ScrStr **names = nh > 0 ? calloc(nh, sizeof *names) : NULL;
@@ -7948,15 +8336,15 @@ bool scr_http_h2_res_write_information(ScrHttpRes *r, double status,
     names[i] = scr_arr_get_ref(pairs, (double)(i * 2));
     values[i] = scr_arr_get_ref(pairs, (double)(i * 2 + 1));
   }
-  scr_http_h2_ops->write_info(r->h2_stream, status, (ScrStr *const *)names,
-                              (ScrStr *const *)values, nh);
+  bool sent = scr_http_h2_ops->write_info(r->h2_stream, status, (ScrStr *const *)names,
+                                          (ScrStr *const *)values, nh);
   for (size_t i = 0; i < nh; i++) {
     scr_str_release(names[i]);
     scr_str_release(values[i]);
   }
   free(names);
   free(values);
-  return true;
+  return sent;
 }
 
 ScrArr *scr_http_h2_res_trailer_pairs(ScrHttpRes *r) {
@@ -8170,6 +8558,7 @@ struct ScrHttpClientReq {
   bool socket_emitted;
   bool socket_emit_owed; /* queued for an agent slot: the socket is assigned
                           * (and announced) when the queue starts it */
+  bool dc_start_published;
   bool pre_flushing; /* a flush of the pre-socket writes is in progress */
   bool finish_queued;
   bool writable_finished;
@@ -8227,6 +8616,7 @@ struct ScrHttpClientReq {
   ScrClosure *abort_listener; /* its closure (borrowed); caps[0] points back here */
   struct ScrHttpAgentEnt *agent_ent; /* its entry in the agent's list while listed */
   bool in_registry;
+  bool internal_transport;
   struct ScrHttpClientReq *prev, *next;
 };
 
@@ -8234,6 +8624,81 @@ struct ScrHttpClientReq {
  * pointer make registering and unregistering constant-time */
 static SCR_TL ScrHttpClientReq *scr_http_clients = NULL;
 static SCR_TL ScrHttpClientReq *scr_http_clients_last = NULL;
+
+enum {
+  SCR_HTTP_CLI_DC_CREATED,
+  SCR_HTTP_CLI_DC_START,
+  SCR_HTTP_CLI_DC_ERROR,
+  SCR_HTTP_CLI_DC_RESPONSE_FINISH,
+  SCR_HTTP_CLI_DC_CHANNELS,
+};
+
+static const char *const scr_http_cli_dc_names[SCR_HTTP_CLI_DC_CHANNELS] = {
+  "http.client.request.created",
+  "http.client.request.start",
+  "http.client.request.error",
+  "http.client.response.finish",
+};
+
+static SCR_TL ScrDcHandleCache scr_http_cli_dc_cache[SCR_HTTP_CLI_DC_CHANNELS];
+
+static double scr_http_cli_dc_handle(int index) {
+  return scr_dc_channel_handle(&scr_http_cli_dc_cache[index], scr_http_cli_dc_names[index]);
+}
+
+static bool scr_http_cli_dc_active(int index) {
+  return scr_dc_channel_active(&scr_http_cli_dc_cache[index], scr_http_cli_dc_names[index]);
+}
+
+static void scr_http_cli_dc_publish(int index, ScrDyn *message) {
+  scr_dc_channel_publish(&scr_http_cli_dc_cache[index], scr_http_cli_dc_names[index], message);
+}
+
+/* { request }: the ClientRequest the program holds, as its own listeners
+ * receive it. */
+static void scr_http_cli_dc_request(int index, ScrHttpClientReq *c) {
+  if (c->internal_transport || !scr_http_cli_dc_active(index)) return;
+  if (!scr_dyn_handle_installed(SCR_DYNH_HTTP_CLIENT)) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "request", 7, scr_dyn_new_handle(c, SCR_DYNH_HTTP_CLIENT));
+  scr_http_cli_dc_publish(index, message);
+}
+
+/* The end of the ClientRequest constructor. */
+static void scr_http_cli_dc_created(ScrHttpClientReq *c) {
+  scr_http_cli_dc_request(SCR_HTTP_CLI_DC_CREATED, c);
+}
+
+/* _finish: end() has run and the message holds nothing more for the socket. */
+static void scr_http_cli_dc_maybe_start(ScrHttpClientReq *c) {
+  if (c->dc_start_published || !c->ended || !c->socket_emitted || c->sock == NULL) return;
+  if (c->cork_len != 0 || c->held_head != NULL || c->tunnel_pending) return;
+  c->dc_start_published = true;
+  scr_http_cli_dc_request(SCR_HTTP_CLI_DC_START, c);
+}
+
+/* { request, error }: the error the request's own 'error' listeners get,
+ * built by the caller when the message has no system-error shape. */
+static void scr_http_cli_dc_error(ScrHttpClientReq *c, ScrError *err) {
+  if (c->internal_transport || !scr_http_cli_dc_active(SCR_HTTP_CLI_DC_ERROR)) return;
+  if (!scr_dyn_handle_installed(SCR_DYNH_HTTP_CLIENT)) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "request", 7, scr_dyn_new_handle(c, SCR_DYNH_HTTP_CLIENT));
+  scr_dyn_obj_set(message, "error", 5, scr_dyn_from_error(err));
+  scr_http_cli_dc_publish(SCR_HTTP_CLI_DC_ERROR, message);
+}
+
+/* { request, response } in parserOnIncomingClient. */
+static void scr_http_cli_dc_response_finish(ScrHttpClientReq *c, ScrHttpReq *res) {
+  if (c->internal_transport || !scr_http_cli_dc_active(SCR_HTTP_CLI_DC_RESPONSE_FINISH)) return;
+  if (!scr_dyn_handle_installed(SCR_DYNH_HTTP_CLIENT) ||
+      !scr_dyn_handle_installed(SCR_DYNH_HTTP_REQ))
+    return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "request", 7, scr_dyn_new_handle(c, SCR_DYNH_HTTP_CLIENT));
+  scr_dyn_obj_set(message, "response", 8, scr_dyn_new_handle(res, SCR_DYNH_HTTP_REQ));
+  scr_http_cli_dc_publish(SCR_HTTP_CLI_DC_RESPONSE_FINISH, message);
+}
 
 ScrHttpClientReq *scr_http_client_retain(ScrHttpClientReq *c) {
   if (c->rc != SIZE_MAX) c->rc++;
@@ -8545,6 +9010,7 @@ static void scr_http_client_emit_socket(ScrHttpClientReq *c) {
    * answered false drains here even while its corked bytes wait in the
    * message (they do not hold the socket's 'drain' back). */
   scr_http_client_maybe_drain(c, true);
+  scr_http_cli_dc_maybe_start(c);
 }
 
 /* 'drain' from the sweep: the write that answered false has returned, so a
@@ -8635,6 +9101,7 @@ static void scr_http_client_error(ScrHttpClientReq *c, ScrStr *msg /*borrowed*/)
     /* Node emits the error destroy() was given instead of the teardown's */
     ScrError *saved = scr_event_error_payload;
     scr_event_error_payload = c->destroy_error;
+    scr_http_cli_dc_error(c, c->destroy_error);
     scr_net_fire_err(&c->err_ls, c->destroy_error->message);
     scr_event_error_payload = saved;
     return;
@@ -8643,7 +9110,13 @@ static void scr_http_client_error(ScrHttpClientReq *c, ScrStr *msg /*borrowed*/)
    * error (errno, syscall, address and port, or hostname), unless the
    * caller already built the error for this message. */
   ScrError *system = scr_event_error_payload == NULL ? scr_net_system_error(msg) : NULL;
+  if (system == NULL && scr_event_error_payload == NULL) {
+    system = scr_error_new(SCR_ERR_ERROR, msg);
+    const char *code = scr_error_event_code(msg);
+    if (code != NULL) scr_error_set_code(system, code);
+  }
   if (system != NULL) scr_event_error_payload = system;
+  if (scr_event_error_payload != NULL) scr_http_cli_dc_error(c, scr_event_error_payload);
   scr_net_fire_err(&c->err_ls, msg);
   if (system != NULL) {
     scr_event_error_payload = NULL;
@@ -9439,6 +9912,7 @@ static void scr_http_client_cork_flush(ScrHttpClientReq *c) {
   c->ended = was_ended;
   scr_http_client_fire_write_flush(c);
   scr_http_client_maybe_drain(c, true);
+  scr_http_cli_dc_maybe_start(c);
 }
 
 void scr_http_client_cork(ScrHttpClientReq *c) { c->corked++; }
@@ -9614,6 +10088,7 @@ static void scr_http_client_end_raw(ScrHttpClientReq *c, const char *data, size_
   }
   c->ended = true;
   scr_http_client_queue_finish(c);
+  scr_http_cli_dc_maybe_start(c);
 }
 
 void scr_http_client_end(ScrHttpClientReq *c) { scr_http_client_end_raw(c, "", 0); }
@@ -10195,6 +10670,8 @@ static bool scr_http_client_parse_head(ScrHttpConn *conn, size_t head_len, ScrHt
     conn->state = SCR_HTTP_BODY_EOF;
   }
 
+  scr_http_cli_dc_response_finish(c, res);
+
   /* 'response' fires NOW (macrotask, main stack — Node emits it from the
    * socket's data path too) */
   ScrNetL *snap;
@@ -10478,6 +10955,7 @@ static void scr_http_client_conn_free(ScrHttpConn *conn) {
     scr_http_client_release(c);
   }
   free(conn->buf);
+  free(conn->field_spans);
   free(conn);
 }
 
@@ -11233,7 +11711,8 @@ static ScrHttpClientReq *scr_http_request_impl(ScrStr *host /*borrowed*/, double
                                                 ScrHttpRespFn fn, int default_port,
                                                 void (*wrap)(ScrNetSocket *, void *), void *wrap_ctx,
                                                 bool env_proxy,
-                                                ScrNetSocket *presock /*moves, nullable*/) {
+                                                ScrNetSocket *presock /*moves, nullable*/,
+                                                bool transport_internal) {
   /* Node's ClientRequest constructor checks; moved-in arguments release
    * when they fail — the request never exists. The entry points that take
    * an options record check its headers before they take a socket. */
@@ -11304,6 +11783,7 @@ static ScrHttpClientReq *scr_http_request_impl(ScrStr *host /*borrowed*/, double
   ScrHttpClientReq *c = calloc(1, sizeof *c);
   if (!c) scr_http_oom();
   c->rc = 1;
+  c->internal_transport = transport_internal;
   c->hwm = scr_stream_get_default_hwm(false);
   c->als = scr_als_capture();
 #ifdef SCR_RC_AUDIT
@@ -11481,6 +11961,7 @@ static ScrHttpClientReq *scr_http_client_constructed(ScrHttpClientReq *c, bool a
   if (c == NULL) return NULL;
   if (!c->head_sent && !c->destroyed && scr_http_client_has_header(c, "expect"))
     scr_http_client_send_head(c, -1);
+  scr_http_cli_dc_created(c);
   if (auto_end) scr_http_client_end(c);
   return c;
 }
@@ -11495,10 +11976,11 @@ static ScrHttpClientReq *scr_http_request_ex_impl(ScrStr *host /*borrowed*/, dou
                                                   ScrClosure *cb /*moves, nullable*/,
                                                   ScrHttpRespFn fn, int default_port,
                                                   void (*wrap)(ScrNetSocket *, void *),
-                                                  void *wrap_ctx, bool env_proxy) {
+                                                  void *wrap_ctx, bool env_proxy,
+                                                  bool transport_internal) {
   return scr_http_client_constructed(
       scr_http_request_impl(host, port, path, method, timeout_ms, header_pairs, cb, fn,
-                            default_port, wrap, wrap_ctx, env_proxy, NULL),
+                            default_port, wrap, wrap_ctx, env_proxy, NULL, transport_internal),
       auto_end);
 }
 
@@ -11507,9 +11989,10 @@ ScrHttpClientReq *scr_http_request_ex(ScrStr *host /*borrowed*/, double port,
                                        double timeout_ms, ScrArr *header_pairs /*borrowed*/,
                                        bool auto_end, ScrClosure *cb /*moves, nullable*/,
                                        ScrHttpRespFn fn, int default_port,
-                                       void (*wrap)(ScrNetSocket *, void *), void *wrap_ctx) {
+                                       void (*wrap)(ScrNetSocket *, void *), void *wrap_ctx,
+                                       bool transport_internal) {
   return scr_http_request_ex_impl(host, port, path, method, timeout_ms, header_pairs, auto_end, cb,
-                                  fn, default_port, wrap, wrap_ctx, true);
+                                  fn, default_port, wrap, wrap_ctx, true, transport_internal);
 }
 
 ScrHttpClientReq *scr_http_request_ex_direct(ScrStr *host /*borrowed*/, double port,
@@ -11519,7 +12002,7 @@ ScrHttpClientReq *scr_http_request_ex_direct(ScrStr *host /*borrowed*/, double p
                                               ScrHttpRespFn fn, int default_port,
                                               void (*wrap)(ScrNetSocket *, void *), void *wrap_ctx) {
   return scr_http_request_ex_impl(host, port, path, method, timeout_ms, header_pairs, auto_end, cb,
-                                  fn, default_port, wrap, wrap_ctx, false);
+                                  fn, default_port, wrap, wrap_ctx, false, true);
 }
 
 /* Whether the module's proxy policy routes a request for this host through a
@@ -11545,7 +12028,7 @@ ScrHttpClientReq *scr_http_request_ex_socket(ScrStr *host /*borrowed*/, double p
                                               ScrNetSocket *sock /*moves, nullable*/) {
   return scr_http_client_constructed(
       scr_http_request_impl(host, port, path, method, timeout_ms, header_pairs, cb, fn,
-                            default_port, wrap, wrap_ctx, false, sock),
+                            default_port, wrap, wrap_ctx, false, sock, true),
       auto_end);
 }
 
@@ -11577,7 +12060,7 @@ ScrHttpClientReq *scr_http_request_conn(ScrClosure *conn_cb /*moves*/, ScrStr *p
   }
   ScrStr *host = scr_str_new("localhost", 9);
   ScrHttpClientReq *c = scr_http_request_impl(host, 80, path, method, timeout_ms, header_pairs,
-                                               cb, fn, 80, NULL, NULL, false, sock);
+                                               cb, fn, 80, NULL, NULL, false, sock, false);
   scr_str_release(host);
   return scr_http_client_constructed(c, auto_end);
 }
@@ -12589,7 +13072,7 @@ static ScrHttpClientReq *scr_http_request_pooled(ScrHttpAgent *ag, ScrStr *host 
                                                  void (*wrap)(ScrNetSocket *, void *),
                                                  void *wrap_ctx, ScrStr *pool_key /*borrowed*/,
                                                  ScrStr *socket_path /*borrowed*/,
-                                                 bool option_headers) {
+                                                 bool option_headers, bool transport_internal) {
   /* the constructor's checks come before the agent takes or dials a socket;
    * option_headers says the pairs are an options record's, not fetch()'s */
   if (!scr_http_request_checks(option_headers ? host : NULL, path, method,
@@ -12654,7 +13137,8 @@ static ScrHttpClientReq *scr_http_request_pooled(ScrHttpAgent *ag, ScrStr *host 
   }
   ScrHttpClientReq *c = scr_http_request_impl(host, p, path, method, timeout_ms, header_pairs,
                                                cb, fn, default_port, wrap, wrap_ctx,
-                                               env_proxy && socket_path == NULL, presock);
+                                               env_proxy && socket_path == NULL, presock,
+                                               transport_internal);
   if (c == NULL) { /* a constructor check threw: nothing registered */
     if (reuse != NULL) scr_http_agent_free_untake(ag, reuse); /* back to the list it came from */
     scr_str_release(name);
@@ -12717,7 +13201,7 @@ ScrHttpClientReq *scr_http_request_agent_ex(ScrStr *host /*borrowed*/, double po
     ScrNetSocket *presock = socket_path != NULL ? scr_http_socket_dialer(socket_path, false) : NULL;
     ScrHttpClientReq *c = scr_http_request_impl(host, p, path, method, timeout_ms, header_pairs,
                                                  cb, fn, default_port, wrap, wrap_ctx, false,
-                                                 presock);
+                                                 presock, false);
     if (c != NULL) c->one_shot = true;
     return scr_http_client_constructed(c, auto_end);
   }
@@ -12728,7 +13212,7 @@ ScrHttpClientReq *scr_http_request_agent_ex(ScrStr *host /*borrowed*/, double po
   }
   return scr_http_request_pooled((ScrHttpAgent *)agent->v.handle.ptr, host, port, path, method,
                                  timeout_ms, header_pairs, auto_end, cb, fn, default_port, wrap,
-                                 wrap_ctx, pool_key, socket_path, true);
+                                 wrap_ctx, pool_key, socket_path, true, false);
 }
 
 /* http.request's `protocol` option before the request is built: Node's
@@ -12783,7 +13267,7 @@ ScrHttpClientReq *scr_http_fetch_request(bool secure, ScrStr *host /*borrowed*/,
     (*slot)->idle_ms = 4000;
   }
   return scr_http_request_pooled(*slot, host, port, path, method, 0, header_pairs, false, NULL, NULL,
-                                 default_port, wrap, wrap_ctx, pool_key, NULL, false);
+                                 default_port, wrap, wrap_ctx, pool_key, NULL, false, true);
 }
 
 ScrHttpClientReq *scr_http_request_agent(ScrStr *host /*borrowed*/, double port,
@@ -13326,6 +13810,15 @@ static ScrDyn *scr_http_req_headers_view_build(ScrHttpReq *r) {
   return obj;
 }
 
+/* The headers object a plain `req.headers` read answers: the assigned
+ * object when the program replaced it, otherwise the cached parsed view —
+ * the same instance every read (Node's identity), whose set-cookie member
+ * is an array and whose writes persist. +1. */
+ScrDyn *scr_http_req_headers_view(ScrHttpReq *r) {
+  if (scr_http_req_headers_assigned(r)) return scr_dyn_retain(r->headers_override);
+  return scr_http_req_headers_view_build(r);
+}
+
 static ScrDyn *scr_http_dynh_req_get(void *h, const char *key, size_t key_len) {
   ScrHttpReq *r = (ScrHttpReq *)h;
   (void)key_len;
@@ -13802,6 +14295,11 @@ static ScrDyn *scr_http_dynh_res_invoke(void *h, ScrDyn *self, const char *metho
   if (strcmp(method, "writeInformation") == 0) {
     const ScrDyn *status = argc > 0 ? args[0] : scr_dyn_undefined();
     const ScrDyn *headers = argc > 1 ? args[1] : scr_dyn_undefined();
+    if (r->h2_stream != NULL) {
+      bool sent = scr_http_h2_res_write_information_dyn(r, status, headers);
+      if (scr_exc_pending()) return NULL;
+      return scr_dyn_new_bool(sent);
+    }
     ScrClosure *cb = NULL;
     if (argc > 2 && args[2]->kind == SCR_DYN_FUNC) {
       cb = scr_dyn_listener_closure0(args[2]);
@@ -14018,8 +14516,18 @@ static ScrDyn *scr_http_dynh_res_invoke(void *h, ScrDyn *self, const char *metho
     return NULL;
   }
   if (strcmp(method, "writeContinue") == 0 || strcmp(method, "writeProcessing") == 0) {
-    if (strcmp(method, "writeContinue") == 0) scr_http_res_write_continue(r);
-    else scr_http_res_write_processing(r);
+    bool processing = strcmp(method, "writeProcessing") == 0;
+    if (r->h2_stream != NULL) {
+      if (processing) {
+        scr_http_dynh_not_fn(what);
+        return NULL;
+      }
+      bool sent = scr_http_h2_res_write_information(r, 100, NULL);
+      if (scr_exc_pending()) return NULL;
+      return scr_dyn_new_bool(sent);
+    }
+    if (processing) scr_http_res_write_processing(r);
+    else scr_http_res_write_continue(r);
     if (scr_exc_pending()) return NULL;
     /* writeContinue(cb)/writeProcessing(cb): the callback fires once the
      * head has gone out (Node's _writeRaw callback). */
@@ -14032,6 +14540,22 @@ static ScrDyn *scr_http_dynh_res_invoke(void *h, ScrDyn *self, const char *metho
      * array joined with ", "), and no head at all — no callback either —
      * when the link is absent, null, undefined, or an empty array. */
     const ScrDyn *hints = argc > 0 ? args[0] : scr_dyn_undefined();
+    if (r->h2_stream != NULL) {
+      ScrDyn *object = scr_http_h2_header_object(hints, "hints", false);
+      if (object == NULL) return NULL;
+      const ScrDyn *link = scr_dyn_obj_get(object, "link", 4);
+      ScrStr *link_value =
+          scr_http_early_link_value(link != NULL ? link : scr_dyn_undefined());
+      ScrArr *pairs = link_value != NULL ? scr_http_h2_header_pairs(object, true, link_value) : NULL;
+      bool sent = false;
+      if (pairs != NULL && link_value->len > 0)
+        sent = scr_http_h2_res_write_information(r, 103, pairs);
+      scr_arr_release(pairs);
+      scr_str_release(link_value);
+      scr_dyn_release(object);
+      if (scr_exc_pending()) return NULL;
+      return scr_dyn_new_bool(sent);
+    }
     if (hints->kind != SCR_DYN_OBJ) {
       scr_dyn_arg_type_fail("hints", "of type object", hints);
       return NULL;
@@ -14060,11 +14584,6 @@ static ScrDyn *scr_http_dynh_res_invoke(void *h, ScrDyn *self, const char *metho
     scr_dyn_release(link_box);
     scr_str_release(link_name);
     if (scr_exc_pending()) {
-      scr_str_release(link_value);
-      scr_arr_release(rest);
-      return NULL;
-    }
-    if (!scr_http_res_informational_h1(r, "writeEarlyHints")) {
       scr_str_release(link_value);
       scr_arr_release(rest);
       return NULL;
@@ -14144,6 +14663,13 @@ static ScrDyn *scr_http_dynh_res_get(void *h, const char *key, size_t key_len) {
   if (strcmp(key, "req") == 0) {
     if (r->req_cleared || r->req_ref == NULL) return scr_dyn_new_null();
     return scr_dyn_new_handle(r->req_ref, SCR_DYNH_HTTP_REQ);
+  }
+  if (strcmp(key, "stream") == 0) {
+    void *st = scr_http_res_h2_stream(r);
+    if (st == NULL) return NULL;
+    ScrDyn *d = scr_dyn_new_handle(st, SCR_DYNH_H2_STREAM);
+    scr_http_h2_ops->release(st);
+    return d;
   }
   if (strcmp(key, "writableCorked") == 0) return scr_dyn_new_num(scr_http_res_writable_corked(r));
   if (strcmp(key, "writableLength") == 0) return scr_dyn_new_num(scr_http_res_writable_length(r));
@@ -15082,7 +15608,7 @@ ScrHttpClientReq *scr_http_request_url(ScrStr *url /*borrowed*/, ScrStr *method 
   }
   ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, 0); /* request_impl reads the pairs array */
   ScrHttpClientReq *c = scr_http_request_ex(host, port, path, method, 0, pairs, auto_end,
-                                             cb, fn, 80, NULL, NULL);
+                                             cb, fn, 80, NULL, NULL, false);
   scr_arr_release(pairs);
   scr_str_release(host);
   scr_str_release(path);

@@ -66,7 +66,11 @@ typedef struct ScrStackFrame {
   /* The call or throw site the frame is running, when the compiler records
    * positions: `fn` (NULL for a module's top-level code, whose line prints
    * the bare position), the script, and the 1-based line and column. A
-   * frame with line 0 holds its one constant `text` line. */
+   * frame with line 0 holds its one constant `text` line — or, in a build
+   * that records no positions, its `fn` name and `script` file, with `text`
+   * NULL (scr_stack_enter_named): the line `    at name (file)` is built
+   * when a stack is formatted, so the module keeps one copy of the file
+   * path instead of one per function. */
   const char *fn;
   const char *script;
   unsigned line;
@@ -74,6 +78,10 @@ typedef struct ScrStackFrame {
 } ScrStackFrame;
 
 void scr_stack_enter(ScrStackFrame *frame, const char *text);
+/* Enter a frame that names itself by its function name (NULL for a module's
+ * top-level code) and its source file, without positions: the formatter
+ * prints `    at name (file)`, or `    at file` when `name` is NULL. */
+void scr_stack_enter_named(ScrStackFrame *frame, const char *name, const char *file);
 void scr_stack_leave(ScrStackFrame *frame);
 ScrStr *scr_stack_capture(void); /* +1, NULL when no source frames exist */
 /* util.getCallSites([frameCount][, options]): the running source frames as
@@ -122,9 +130,12 @@ _Static_assert(sizeof(void *) != 8 || offsetof(ScrExcCell, stack) == 56,
 
 /* Runtime-internal (fiber machinery in scr_async.c) — never emitted. */
 ScrExcCell *scr_exc_swap_cell(ScrExcCell *cell); /* NULL = main's cell */
-/* The active cell, read inline by generated exception polls (thread-local
- * builds use NULL for the main cell until scr_init installs it). */
-extern SCR_TL ScrExcCell *scr_exc_active;
+#if !((defined(SCR_LIB) && defined(SCR_THREAD_INSTANCES)) || defined(SCR_WORKERS))
+/* The active cell, read inline by generated exception polls. Thread-local
+ * builds keep it private to scr_exception.c (one thread-local block with
+ * the main cell); runtime units there ask scr_exc_current_cell. */
+extern ScrExcCell *scr_exc_active;
+#endif
 ScrExcCell *scr_exc_current_cell(void);          /* the ACTIVE cell */
 /* Runtime code that moved a payload into or out of the active cell (or a
  * cell that may be active) without the throw/take/clear entry points. */
@@ -261,6 +272,15 @@ void scr_exc_print_uncaught(void);
  * 0 when unhandled, and -1 when a handler itself threw (Node exit 7). */
 extern SCR_TL int (*scr_uncaught_exception_hook)(bool from_promise);
 bool scr_exc_handle_uncaught(bool from_promise);
+/* The runtime's uncaught settlement after a hosted callback: reports an
+ * escaped exception as uncaught (delivering it to an uncaughtException
+ * handler when one takes it), otherwise ends the process like main's
+ * uncaught path. Returns whether an exception was pending. A native host's
+ * callback into compiled code outside any script-initiated FFI call has
+ * no compiled frame above it to raise the flag, so it settles there
+ * (scr_ffi_queue.c's scr_ffi_callback_settle, which this unit defines;
+ * the event loop's callbacks use it too). */
+bool scr_exc_settle_hosted(void);
 void scr_process_on_uncaught_exception(ScrDyn *fn, bool once, bool monitor);
 void scr_process_prepend_uncaught_exception(ScrDyn *fn, bool monitor);
 void scr_process_off_uncaught_exception(ScrDyn *fn, bool monitor);

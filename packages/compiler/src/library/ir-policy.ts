@@ -53,10 +53,6 @@ const LIB_MODE_REFUSED_PREFIXES: readonly [string, string][] = [
   // links exclude. Left unrefused it passed this gate and produced an archive
   // with an undefined reference that failed only at embedder link time.
   ["process.nextTick", "the microtask surface (process.nextTick)"],
-  // The flags object lives in a gated runtime unit (scr_process_features.c)
-  // that library archives do not carry. A flag read by name
-  // (process.features.tls) is a constant and links nothing.
-  ["process.features", "process.features as a value (read a flag by name instead)"],
   ["stdin.", "the stdin event surface"],
   ["rl.", "the node:readline surface"],
   ["net.", "the node:net surface"],
@@ -143,6 +139,7 @@ const LIB_MODE_REFUSED_PREFIXES: readonly [string, string][] = [
   ["worker.markUntransferable", "native worker threads"],
   ["worker.isMarkedUntransferable", "native worker threads"],
   ["worker.broadcastChannel", "native worker threads"],
+  ["worker.postMessageToThread", "native worker threads"],
 ];
 
 /** Value/type kinds whose mere presence means an excluded unit's code (or

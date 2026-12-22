@@ -2,6 +2,7 @@ import { isIslandPromisifyCall, noteIslandSubclass } from "./lower-node-island.j
 import { declInitializerIsReceiverFree, recordBindingIsRewritten } from "./receiver-reads.js";
 import { isIslandSubclassDecl } from "../../node-islands/boundary.js";
 import { globalValuesInstall, installsGlobalValues } from "./global-values.js";
+import { programCreatesWrappers, wrapperConstructorInstalls } from "./primitive-wrappers.js";
 import type { TypeFailureSlot } from "../../diagnostics/diagnostic.js";
 import { THREADS_MODULE } from "../threads-import.js";
 import { collectIslandImport, collectIslandRequires } from "./lower-node-island.js";
@@ -10,6 +11,7 @@ import { staticString } from "./builtins/module-resolution.js";
 import { NODE_API_MODULE } from "../node-api-import.js";
 import { positionTag } from "./structural-positions.js";
 import { EXPERIMENTAL_MODULE } from "../experimental-import.js";
+import { FS_DIR_MODULE } from "../fs-dir-import.js";
 import { dynUndefinedExpr, nodeThrowExpr } from "../../ir/build.js";
 import { everyStmtList, everyTypeChild } from "../../ir/traverse.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -161,6 +163,7 @@ import {
 } from "./binding-analysis.js";
 import { funcTypeFromParamShapes, registerOverloadedCallableAlias } from "./call-signatures.js";
 import {
+  foldUsingMarkers,
   jsBindingHasOpenWrites,
   hasJsTypeAnnotation,
   hasShapeOverlayType,
@@ -170,6 +173,7 @@ import {
   provenanceElidedConstDecl,
   rawCallAnswer,
   stdlibBufferVarAlias,
+  type UsingMarker,
 } from "./lower-stmts.js";
 import { lenientDynCastBinding } from "./dyn-cast-bindings.js";
 import { objectFactoryGlobalType } from "./object-factory-new.js";
@@ -211,6 +215,7 @@ import { workerTargetPaths } from "../worker-target.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
 import { handleEventReaderPrelude } from "./lower-event-target.js";
 import { dateClassOperationPrelude } from "./builtins/date-classes.js";
+import { wasmSuspendingReaderPrelude } from "./builtins/webassembly.js";
 import {
   cjsAccessorSnapshotStores,
   jsHoldsDynObject,
@@ -856,6 +861,7 @@ export function collectNpmImports(lowerer: Lowerer, parts: FileParts[]): void {
       if (
         npm?.packageName === THREADS_MODULE ||
         npm?.packageName === EXPERIMENTAL_MODULE ||
+        npm?.packageName === FS_DIR_MODULE ||
         npm?.packageName === NODE_API_MODULE
       )
         continue;
@@ -910,7 +916,7 @@ function dynamicImportRejectionOf(
       ? null
       : {
           message: refusal.message,
-          className: "%Error",
+          className: refusal.errorName === "TypeError" ? "%TypeError" : "%Error",
           code: refusal.code,
           ...(refusal.url === undefined ? {} : { url: refusal.url }),
           loc: locOf(call),
@@ -1178,6 +1184,17 @@ function jsonBindingName(name: ts.Identifier | ts.StringLiteral): string {
 }
 
 export function collectJsonImports(lowerer: Lowerer, parts: FileParts[]): void {
+  // Each import or export statement's specifier is asked for its symbol
+  // below; one batch answers them before the walk.
+  const specifiers: ts.Node[] = [];
+  for (const fp of parts) {
+    for (const stmt of fp.sf.statements.nodes) {
+      if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue;
+      const specifier = stmt.moduleSpecifier;
+      if (specifier !== undefined && ts.isStringLiteral(specifier)) specifiers.push(specifier);
+    }
+  }
+  lowerer.checker.prefetchSymbolsAtExact(specifiers);
   for (const fp of parts) {
     for (const stmt of fp.sf.statements.nodes) {
       let defaultName: ts.Identifier | undefined;
@@ -1384,6 +1401,9 @@ export function moduleArtifacts(
           break;
         case "yieldExpr":
           if (node.captureCompletion !== undefined) visitType(node.captureCompletion.returnType);
+          break;
+        case "genResume":
+          if (node.rawResult !== undefined) visitType(node.rawResult.record);
           break;
         case "instanceOfValue":
           for (const type of [node.value.type, node.classValue.type]) {
@@ -3362,7 +3382,6 @@ export function collectGlobals(
     )
       continue;
     const list = stmt.declarationList;
-    if ((list.flags & ts.NodeFlags.Using) !== 0) continue; // fenced at the statement lowering
     // An EXPORTED member of a function+namespace merge has no module global:
     // its storage is the merged function's own-property table, written at
     // the statement's position (lower-fundule.ts).
@@ -5049,6 +5068,13 @@ export function lowerFileInit(
     // stores the global object as a value, installs the program's lookup
     // before its body runs.
     if (installsGlobalValues(lowerer, sf)) header.push(...globalValuesInstall(lowerer, loc0, sf));
+    if (
+      (sf === lowerer.entry ||
+        lowerer.workerTargets.includes(sf) ||
+        lowerer.forkTargets.includes(sf)) &&
+      (lowerer.createsWrappers ??= programCreatesWrappers(lowerer))
+    )
+      header.push(...wrapperConstructorInstalls(lowerer, loc0));
     // Top-level `this` of a CommonJS module: its object exists before the
     // module's first statement (lowerCjsTopLevelThis).
     const exportsThis = lowerer.cjsExportsThis.get(sf);
@@ -5448,6 +5474,7 @@ export function lowerFileInit(
     const body = [...header, ...islandUnplaced, ...prelude];
     let at = 0;
     let funduleAt = 0;
+    const usingMarkers: UsingMarker[] = [];
     // Mixin instantiations the statics list above already carries. One the
     // program discovers LATER — a class expression's heritage lowers with
     // its statement, after the list was built — is placed by the statement
@@ -5485,10 +5512,12 @@ export function lowerFileInit(
       const deferred = lowerer.cycleInitDeclarations.has(stmt)
         ? null
         : lowerer.deferredModuleInitializers?.defer(lowerer, stmt);
+      const stmtUsingMarkers: UsingMarker[] = [];
       const stmtIr = withCycleInitFlags(
         lowerer,
         stmt,
-        deferred ? [deferred] : lowerer.lowerStmts([stmt]),
+        deferred ? [deferred] : lowerer.lowerStmts([stmt], stmtUsingMarkers),
+        stmtUsingMarkers,
       );
       // Mixin instantiations created while THIS statement lowered (a class
       // expression's heritage is such a call) evaluate at this statement,
@@ -5506,6 +5535,9 @@ export function lowerFileInit(
       // Class EXPRESSIONS inside this statement queued their static
       // inits while it lowered: they land immediately before it — JS's
       // order for the supported whole-initializer positions.
+      const stmtStart = body.length + lateStatics.length + lowerer.pendingClassExprInits.length;
+      for (const marker of stmtUsingMarkers)
+        usingMarkers.push({ ...marker, start: stmtStart + marker.start });
       body.push(...lateStatics, ...lowerer.pendingClassExprInits.splice(0), ...stmtIr);
     }
     while (at < statics.length) {
@@ -5516,6 +5548,7 @@ export function lowerFileInit(
       body.push(...funduleFnStoreAt(funduleFns[funduleAt]!));
       funduleAt++;
     }
+    foldUsingMarkers(body, usingMarkers);
     // The value an ESM default import of this module binds: module.exports
     // after every statement of the module ran (a top-level return records it
     // at its own position, lower-stmts.ts).
@@ -5772,6 +5805,7 @@ export function buildMain(lowerer: Lowerer): IrFunction {
     ...cjsModuleRegistryPrelude(lowerer, loc),
     ...handleEventReaderPrelude(lowerer, loc),
     ...dateClassOperationPrelude(lowerer, loc),
+    ...wasmSuspendingReaderPrelude(lowerer, loc),
   ];
   const roots = [lowerer.entry, ...lowerer.forkTargets, ...lowerer.workerTargets];
   const isAsync = roots.some((root) => lowerer.asyncInitFiles.has(root));
@@ -5929,7 +5963,15 @@ export function buildMain(lowerer: Lowerer): IrFunction {
       kind: "if",
       cond: { kind: "libCall", fn: "worker.isMainThread", args: [], type: BOOL, loc },
       then: mainBody,
-      else_: [...cjsModuleRegistryPrelude(lowerer, loc), ...(workerBody ?? [])],
+      // A worker thread starts here, and its startup work is its own: the
+      // module registry, and the startup registrations the runtime keeps
+      // per thread rather than per process, which a thread that skipped them
+      // would answer from another thread's (empty) slot.
+      else_: [
+        ...cjsModuleRegistryPrelude(lowerer, loc),
+        ...wasmSuspendingReaderPrelude(lowerer, loc),
+        ...(workerBody ?? []),
+      ],
       loc,
     });
   }

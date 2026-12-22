@@ -10,6 +10,7 @@ import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   executableHardeningLinkerArgs,
+  executableNapiLinkerArgs,
   executableOptimizationLinkerArgs,
   executableStripLinkerArgs,
   windowsSubsystemLinkerArgs,
@@ -175,6 +176,7 @@ function linksDynPromiseUnit(opts: CcOptions): boolean {
     // The dns resolve family settles its promise results through the unit
     // (scr_dns_resolve.c).
     opts.dnsResolve === true ||
+    opts.inspPromise === true ||
     // Island promises cross as dyn promise boxes (scr_node_island_handle.c).
     opts.nodeIsland === true ||
     // t.waitFor polls a dyn condition and returns a dyn promise
@@ -202,8 +204,15 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.genBind === true, "scr_gen_bind.c"),
   // A generator function that reads `this` (scr_gen_receiver.c).
   unit((u) => u.opts.genReceiver === true, "scr_gen_receiver.c"),
+  // Native i64/u64 accessors and formatting (scr_ints.c), linked only by an
+  // external-IR module that declares the `ints` capability.
+  unit((u) => u.opts.ints === true, "scr_ints.c"),
   // The kept-source read a record width copy emits (scr_record_source_get.c).
   unit((u) => u.opts.recordSourceGet === true, "scr_record_source_get.c"),
+  // Captured stack frames (scr_traceback.c).
+  unit((u) => u.opts.tracebacks === true, "scr_traceback.c"),
+  // Decimal digit forms for float formatting (scr_float_digits.c).
+  unit((u) => u.opts.floatDigits === true, "scr_float_digits.c"),
   // The join of an array of strings (scr_arr_join_str.c).
   unit((u) => u.opts.arrJoinStr === true, "scr_arr_join_str.c"),
   unit((u) => u.opts.copying, "scr_copying.c"),
@@ -305,13 +314,16 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
     "scr_event_target.c",
   ),
   unit((u) => u.opts.wasm, "scr_wasm.c"),
+  unit((u) => u.opts.wasmStreaming === true, "scr_wasm_streaming.c"),
+  // Node-API addon loading: the napi_* host ABI an addon resolves against.
+  unit((u) => u.opts.napi === true, "scr_napi.c"),
   // Module namespace objects as checked-dynamic values.
   unit((u) => u.opts.moduleNamespace === true, "scr_module_namespace.c"),
   // A module namespace as the frozen null-prototype object typed code sees.
   unit((u) => u.opts.moduleNamespaceDyn === true, "scr_module_namespace_dyn.c"),
   unit((u) => u.opts.moduleClass === true, "scr_module_class.c"),
   // Primitive wrapper objects (new String/Number/Boolean, Object(primitive)).
-  unit((u) => u.opts.primitiveWrapper === true, "scr_js_wrapper.c"),
+  unit((u) => u.opts.primitiveWrapper === true || u.opts.napi === true, "scr_js_wrapper.c"),
   // %Iterator% and %Iterator.prototype% as values (ES2025 iterator helpers).
   unit((u) => u.opts.iteratorProto === true, "scr_js_iterator.c"),
   unit((u) => linksDynPromiseUnit(u.opts), "scr_async_dyn.c"),
@@ -431,7 +443,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   // The worker unit compares the env option against SHARE_ENV, its symbol
   // (scr_worker_events.c), so a worker program links the symbol unit even
   // when nothing else in it uses symbols.
-  unit((u) => u.opts.symbol || u.opts.workers, "scr_symbol.c"),
+  unit((u) => u.opts.symbol || u.opts.workers || u.opts.napi === true, "scr_symbol.c"),
+  unit((u) => u.opts.symbol && u.opts.dynAsync, "scr_async_disposable.c"),
   unit((u) => u.opts.assert && u.opts.bigint, "scr_bigint_assert.c"),
   unit((u) => u.opts.qs, "scr_qs.c"),
   // The legacy url unit references the regex, querystring and dyn-async
@@ -532,6 +545,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.conversionTrace === true, "scr_conversion_trace.c"),
   // for await over checked-dynamic values.
   unit((u) => u.opts.dynForAwait === true, "scr_dyn_for_await.c"),
+  // for-of over checked-dynamic arrays stepped by index.
+  unit((u) => u.opts.dynArrayIter === true, "scr_dyn_array_iter.c"),
   // The keyed collections' prototype objects, member values, their
   // constructors' adder lookup and the ES2025 Set compositions.
   unit((u) => u.opts.dynCollections === true, "scr_dyn_collections.c"),
@@ -555,7 +570,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.dgram, "scr_dgram.c"),
   unit((u) => u.opts.dgram && u.opts.dnsPromises, "scr_dns_promises.c"),
   unit((u) => u.opts.dgram && u.opts.dnsResolve, "scr_dns_resolve.c"),
-  unit((u) => u.opts.dgram && u.opts.dgramDyn, "scr_dgram_dyn.c"),
+  unit((u) => u.opts.dgram && (u.opts.dgramDyn || u.opts.dc), "scr_dgram_dyn.c"),
   unit((u) => u.opts.textCodecDyn, "scr_text_codec_dyn.c"),
   unit((u) => u.opts.watch === true || u.opts.watchEvents === true, "scr_watch.c"),
   // fs.watchFile's stat poller: its own gated unit (no loop hook — the
@@ -611,6 +626,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unitArgs((u) => (u.tlsCa && targetPlatform(u.driver) === "win32" ? ["-lcrypt32"] : [])),
   // Fetch uses the native network, TLS, and HTTP runtime.
   unit((u) => u.nativeFetch, "scr_fetch.c"),
+  // The Proxy global's descriptor and set paths, linked only for a program
+  // that can create a proxy (runtime-features.ts proxy).
+  unit((u) => u.opts.proxy === true, "scr_dyn_proxy_ops.c"),
   unit((u) => u.opts.urlPattern === true, "scr_urlpattern.c"),
   unit((u) => u.opts.webSocket === true, "scr_websocket.c"),
   unit(
@@ -750,6 +768,13 @@ const RUNTIME_DEFINES: readonly {
   // resume(), isPaused(), readableFlowing).
   { define: "SCR_CHILD_STREAM_FLOW", when: (opts) => opts.childStreamFlow },
   { define: "SCR_NODE_ISLANDS", when: (opts) => opts.nodeIsland },
+  // scr_async.c binds the wasm unit's per-stack execution state on every
+  // change of the current fiber; only a program that compiles WebAssembly
+  // has any such state to bind.
+  { define: "SCR_WASM_FIBER_STATE", when: (opts) => opts.wasm === true },
+  // scr_wasm.c's stack-switching half: WebAssembly.Suspending, promising and
+  // SuspendError. Every other Wasm program keeps the default build.
+  { define: "SCR_WASM_JSPI", when: (opts) => opts.wasmJspi === true },
   // scr_node_island.c's bootstrap carries the stdio accessor and calls
   // scr_node_island_stdio.c when Node has started.
   { define: "SCR_NODE_ISLAND_STDIO", when: (opts) => opts.nodeIsland && opts.stdioObject },
@@ -830,6 +855,7 @@ export async function compileCInternal(
   const executableLinkFlags = [
     ...executableSectionFlags.link,
     ...executableHardeningLinkerArgs(targetPlatform(driver), isMuslTarget(driver)),
+    ...(opts.napi === true ? executableNapiLinkerArgs(targetPlatform(driver), true) : []),
     ...executableOptimizationLinkerArgs(targetPlatform(driver), optimization, isMuslTarget(driver)),
     ...executableStripLinkerArgs(targetPlatform(driver), opts.strip ?? false),
     ...windowsSubsystemArgs,

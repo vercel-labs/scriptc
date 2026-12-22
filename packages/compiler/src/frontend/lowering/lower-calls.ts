@@ -76,6 +76,7 @@ import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
 import { nodeApiCalleeOf } from "../node-api-import.js";
+import { fsDirCalleeOf, type FsDirMember } from "../fs-dir-import.js";
 import {
   islandArgument,
   lowerIslandSuperCall,
@@ -163,7 +164,7 @@ import {
   RUNTIME_EMITTER_CLASS,
 } from "../../ir/ir.js";
 import { lowerProtocolMethodCall } from "./class-protocol-dispatch.js";
-import { MUTABLE_BUFFER_MEMBERS } from "./buffers.js";
+import { MUTABLE_BUFFER_MEMBERS, transferArgMayCarryBuffer } from "./buffers.js";
 import { isJsSourceFile, isNodeEsmFile, locOf, requireSpecOf } from "../program.js";
 import { isPackageShimFile, isShimIntrinsicName } from "../package-shims.js";
 import { lowerJsonRequireCall } from "./json-require.js";
@@ -327,7 +328,7 @@ import { narrowClassUnion, structuralReadType } from "./class-unions.js";
 import {
   httpClientFnBindingOf,
   httpClientFnRefOf,
-  lowerCompatReqStreamOptionalCall,
+  lowerCompatStreamOptionalCall,
   lowerHttpClientFnCall,
   lowerHttpClientFnRefCall,
   lowerNetConnectCall,
@@ -429,6 +430,8 @@ import {
   checkedRestCallArgs,
   lowerSpreadArgsCall,
   completeArgs,
+  completeCallArgs,
+  withTrailingEffects,
   spreadCompletedArgTypes,
   omittedArgFor,
 } from "./call-arguments.js";
@@ -1200,6 +1203,12 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     const codeGeneration = codeGenerationCalleeOf(lowerer, expr.expression);
     if (codeGeneration !== null) return lowerCodeGenerationCall(lowerer, expr, codeGeneration);
   }
+  // @scriptc/fs-dir: descriptor-relative filesystem calls the compiler owns
+  // (fs-dir-import.ts). The module is internal; its Node.js body never runs.
+  {
+    const dir = fsDirCalleeOf(lowerer.program, expr.expression);
+    if (dir !== null) return lowerFsDirCall(lowerer, expr, dir, loc);
+  }
   // @scriptc/node call/callSync: a call into the Node island helper
   // (lower-node-island.ts).
   {
@@ -1384,8 +1393,8 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   if (helperReturn) return helperReturn;
   const processOptional = lowerer.lowerProcessOptionalMethodCall(expr);
   if (processOptional) return processOptional;
-  const reqStreamOptional = lowerCompatReqStreamOptionalCall(lowerer, expr);
-  if (reqStreamOptional) return reqStreamOptional;
+  const compatStreamOptional = lowerCompatStreamOptionalCall(lowerer, expr);
+  if (compatStreamOptional) return compatStreamOptional;
   // `t.unref?.()` on a Timeout handle — same story: the method always
   // exists, so the optional call is the call.
   if (expr.questionDotToken && ts.isPropertyAccessExpression(expr.expression)) {
@@ -2303,7 +2312,6 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         const calleeDecl = calleeSymbol?.valueDeclaration;
         if (calleeDecl && ts.isFunctionDeclaration(calleeDecl))
           refuseWrittenParamCopy(lowerer, expr, calleeDecl, sig);
-        const args = lowerer.completeArgs(expr.arguments.nodes, sig.params, loc, expr);
         const declaration = calleeDecl;
         // A bare call supplies undefined as this, even inside a callback
         // currently carrying a receiver. The value-call ABI saves and
@@ -2313,6 +2321,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           ts.isFunctionDeclaration(declaration) &&
           declaration.parameters.nodes.some(isThisParameter)
         ) {
+          const args = lowerer.completeArgs(expr.arguments.nodes, sig.params, loc, expr);
           const callee = lowerer.lowerExpr(expr.expression);
           return reconcileOverloadReturn(lowerer, expr, {
             kind: "callValue",
@@ -2322,13 +2331,26 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
             loc,
           });
         }
-        return reconcileOverloadReturn(lowerer, expr, {
-          kind: "call",
-          callee: sig.name,
-          args,
-          type: sig.returnType,
+        // The direct call names its callee statically, so surplus effects a
+        // parameterless callee has no argument slot for run between the
+        // (empty) argument list and the invocation.
+        const { args, trailing } = completeCallArgs(
+          lowerer,
+          expr.arguments.nodes,
+          sig.params,
           loc,
-        });
+          expr,
+        );
+        return withTrailingEffects(
+          reconcileOverloadReturn(lowerer, expr, {
+            kind: "call",
+            callee: sig.name,
+            args,
+            type: sig.returnType,
+            loc,
+          }),
+          trailing,
+        );
       }
       // An ambient `declare function` nothing defines: Node evaluates
       // the callee first and throws ReferenceError before any argument
@@ -4704,6 +4726,31 @@ function lowerObjectOwnCall(
     const local = lowerer.declareHiddenLocal("%ownReceiver", receiver.type);
     stmts.push({ kind: "varDecl", localId: local.id, init: receiver, loc });
     receiverRef = varRef(local.id, receiver.type, loc);
+  }
+  /* The member must exist to be called: a null-prototype dictionary has no
+   * Object.prototype method, and an own non-callable member is no function
+   * (Node's TypeError names the access, before the key is read). */
+  if (methodAccess !== null && receiverRef.type.kind === "dyn") {
+    stmts.push({
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "dyn.requireOwnMethod",
+        args: [
+          receiverRef,
+          { kind: "strLit", value: method, type: STRING, loc },
+          {
+            kind: "strLit",
+            value: ts.getTextOfNode(methodAccess).replace(/\s+/g, ""),
+            type: STRING,
+            loc,
+          },
+        ],
+        type: VOID,
+        loc,
+      },
+      loc,
+    });
   }
   // A typed handle in a program that adds properties to handles answers
   // from its own property table (scr_dyn_handle_props.c).
@@ -7252,10 +7299,23 @@ function lowerDynReceiverMethodCall(
   };
 }
 
+/** A literal argument (a string, number, bigint, regular expression,
+ * boolean or null literal, or a template without substitutions): its
+ * evaluation runs no program code and cannot throw. */
+function isLiteralArgument(node: ts.Expression): boolean {
+  return (
+    ts.isLiteralExpression(node) ||
+    node.kind === ts.SyntaxKind.TrueKeyword ||
+    node.kind === ts.SyntaxKind.FalseKeyword ||
+    node.kind === ts.SyntaxKind.NullKeyword
+  );
+}
+
 /** `value.name(...args)` on a dyn receiver that may be a string or an
  * object: a string runs the String.prototype lowering, any other value
  * calls its member. The member is read before the arguments are
- * evaluated, and the arguments are evaluated once for either branch. */
+ * evaluated (only by that branch when the arguments are all literals),
+ * and the arguments are evaluated once for either branch. */
 function lowerStringOrMemberCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -7283,29 +7343,38 @@ function lowerStringOrMemberCall(
     ? { kind: "varRef", localId: builtinLocal.id, type: BOOL, loc }
     : receiverIsString;
   const stringLocal = wrappers ? lowerer.declareHiddenLocal("%dynCallString", DYN) : null;
-  const calleeLocal = lowerer.declareHiddenLocal("%dynCallCallee", DYN);
-  const callee = varRef(calleeLocal.id, DYN, loc);
+  const memberRead: IrExpr = {
+    kind: "dynKeyGet",
+    key: { kind: "strLit", value: access.name.text, type: STRING, loc: locOf(access) },
+    value: receiver,
+    type: DYN,
+    loc: locOf(access),
+  };
+  // When every argument is a literal, nothing can observe whether the
+  // member is read before or after them: only the other branch reads it,
+  // and the string branch holds no callee at all.
+  const lateMember = !wrappers && call.arguments.nodes.every(isLiteralArgument);
+  const calleeLocal = lateMember ? null : lowerer.declareHiddenLocal("%dynCallCallee", DYN);
+  const callee = calleeLocal ? varRef(calleeLocal.id, DYN, loc) : memberRead;
   const stmts: IrStmt[] = [
     { kind: "varDecl", localId: receiverLocal.id, init: recv, loc },
-    {
-      kind: "varDecl",
-      localId: calleeLocal.id,
-      init: {
-        kind: "ternary",
-        cond: receiverIsString,
-        then: dynUndefinedExpr(loc),
-        else_: {
-          kind: "dynKeyGet",
-          key: { kind: "strLit", value: access.name.text, type: STRING, loc: locOf(access) },
-          value: receiver,
-          type: DYN,
-          loc: locOf(access),
-        },
-        type: DYN,
-        loc,
-      },
-      loc,
-    },
+    ...(calleeLocal
+      ? [
+          {
+            kind: "varDecl" as const,
+            localId: calleeLocal.id,
+            init: {
+              kind: "ternary" as const,
+              cond: receiverIsString,
+              then: dynUndefinedExpr(loc),
+              else_: memberRead,
+              type: DYN,
+              loc,
+            },
+            loc,
+          },
+        ]
+      : []),
     ...(builtinLocal
       ? [
           {
@@ -7347,12 +7416,13 @@ function lowerStringOrMemberCall(
   });
   // String.prototype methods ignore arguments past the ones they read.
   const arity = DYN_STRING_ONLY_ARITY[access.name.text] ?? call.arguments.nodes.length;
-  const stringReceiver = (): IrExpr => ({
-    kind: "dynCheck",
-    value: stringLocal ? varRef(stringLocal.id, DYN, loc) : receiver,
-    type: STRING,
-    loc,
-  });
+  // Without wrapper objects the string branch runs only when the dynTest
+  // above found a string in the receiver local, which nothing rebinds:
+  // the conversion reads the string without checking it again.
+  const stringReceiver = (): IrExpr =>
+    stringLocal
+      ? { kind: "dynCheck", value: varRef(stringLocal.id, DYN, loc), type: STRING, loc }
+      : { kind: "dynCheck", value: receiver, kindProven: true, type: STRING, loc };
   const lowerString = (): IrExpr | null =>
     (call.arguments.nodes.length <= arity
       ? lowerRegexMethodCall(lowerer, call, access, stringReceiver)
@@ -7645,6 +7715,7 @@ const DYN_DISPATCH_METHODS = new Set([
   "return",
   "writeContinue",
   "writeEarlyHints",
+  "writeInformation",
   "cork",
   "uncork",
   "addTrailers",
@@ -7745,29 +7816,7 @@ function transferListMayCarryBuffer(
   /* Lowering also dispatches synthesized postMessage calls whose argument
    * list may be shorter than the node's; only a real second argument can
    * name a transfer list. */
-  const transferArg = call.arguments.nodes[1];
-  if (transferArg === undefined) return false;
-  const skip = (node: ts.Expression): ts.Expression => {
-    let current = node;
-    while (
-      ts.isParenthesizedExpression(current) ||
-      ts.isAsExpression(current) ||
-      ts.isNonNullExpression(current)
-    )
-      current = current.expression;
-    return current;
-  };
-  const list = skip(transferArg);
-  if (list.kind === ts.SyntaxKind.NullKeyword) return false;
-  if (ts.isIdentifier(list) && list.text === "undefined") return false;
-  if (!ts.isArrayLiteralExpression(list)) return true;
-  for (const element of list.elements.nodes) {
-    const value = skip(element);
-    if (ts.isSpreadElement(value)) return true;
-    const symbol = lowerer.typeOf(value)?.getSymbol?.();
-    if (symbol === undefined || ts.symbolName(symbol) !== "MessagePort") return true;
-  }
-  return false;
+  return transferArgMayCarryBuffer(lowerer, call.arguments.nodes[1]);
 }
 
 /** A postMessage reached through a computed key (`port["postMessage"](...)`)
@@ -17229,4 +17278,42 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
     type: DYN,
     loc,
   };
+}
+
+/** `@scriptc/fs-dir` calls: the descriptor is evaluated first, then the name,
+ *  and the runtime call takes them in that order. `mode` is Node's 0o666
+ *  default when the program leaves it out. */
+function lowerFsDirCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  member: FsDirMember,
+  loc: SrcLoc,
+): IrExpr {
+  const args = call.arguments.nodes;
+  const dirOf = (index: number): IrExpr => lowerer.lowerExprExpecting(args[index]!, F64);
+  const textOf = (index: number): IrExpr => lowerer.lowerExprExpecting(args[index]!, STRING);
+  switch (member) {
+    case "openDirNoFollow":
+      return { kind: "libCall", fn: "fs.dirOpenNoFollow", args: [textOf(0)], type: F64, loc };
+    case "openChild":
+      return {
+        kind: "libCall",
+        fn: "fs.dirOpenChild",
+        args: [dirOf(0), textOf(1), dirOf(2), args.length > 3 ? dirOf(3) : numLit(0o666, loc)],
+        type: F64,
+        loc,
+      };
+    case "names": {
+      const type: IrType = { kind: "array", elem: STRING };
+      return { kind: "libCall", fn: "fs.dirNames", args: [dirOf(0)], type, loc };
+    }
+    case "childKind":
+      return {
+        kind: "libCall",
+        fn: "fs.dirChildKind",
+        args: [dirOf(0), textOf(1)],
+        type: F64,
+        loc,
+      };
+  }
 }

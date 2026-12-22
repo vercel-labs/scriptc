@@ -1210,7 +1210,9 @@ class FunctionValidator {
     ) {
       return { params: [], results: [this.m.valType(r)] };
     }
-    if (b >= 0x60) {
+    // A value-type lead byte is one byte; a lead byte with the continuation
+    // bit set opens the signed LEB128 of a type index instead.
+    if (b >= 0x60 && b < 0x80) {
       return { params: [], results: [this.m.valType(r)] };
     }
     const offset = r.pos;
@@ -1739,7 +1741,9 @@ class FunctionValidator {
       r.u8();
       return;
     }
-    if (b >= 0x60) {
+    // A value-type lead byte is one byte; a lead byte with the continuation
+    // bit set opens the signed LEB128 of a type index instead.
+    if (b >= 0x60 && b < 0x80) {
       this.m.valType(r);
       return;
     }

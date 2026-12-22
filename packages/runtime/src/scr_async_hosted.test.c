@@ -75,26 +75,45 @@ ScrDyn *scr_dyn_invoke(ScrDyn *recv, const char *method, ScrDyn *const *args, si
 }
 
 static size_t hosted_init_count, hosted_destroy_count;
+static size_t hosted_before_count, hosted_after_count;
+static double hosted_tick_ids[8];
+static size_t hosted_tick_ids_len;
 static uint32_t hosted_tick_tokens[16];
 static size_t hosted_tick_count, hosted_tick_run;
 static int hosted_host_loop_calls, hosted_checkpoints;
 
 static void hosted_init_hook(double id, const char *type, size_t type_len, double trigger,
                              ScrDyn *resource) {
-  (void)id;
-  (void)type;
-  (void)type_len;
   (void)trigger;
   (void)resource;
   hosted_init_count++;
+  if (type_len == 10 && memcmp(type, "TickObject", 10) == 0) {
+    assert(hosted_tick_ids_len < sizeof hosted_tick_ids / sizeof hosted_tick_ids[0]);
+    hosted_tick_ids[hosted_tick_ids_len++] = id;
+  }
+}
+
+static void hosted_before_hook(double id) {
+  (void)id;
+  hosted_before_count++;
+}
+
+static void hosted_after_hook(double id) {
+  (void)id;
+  hosted_after_count++;
 }
 
 static void hosted_destroy_hook(double id) {
-  (void)id;
   hosted_destroy_count++;
+  for (size_t i = 0; i < hosted_tick_ids_len; i++) {
+    if (hosted_tick_ids[i] != id) continue;
+    hosted_tick_ids[i] = hosted_tick_ids[--hosted_tick_ids_len];
+    break;
+  }
 }
 
-static const ScrAsyncHookOps hosted_ops = {hosted_init_hook, NULL, NULL, hosted_destroy_hook, NULL};
+static const ScrAsyncHookOps hosted_ops = {hosted_init_hook, hosted_before_hook,
+                                           hosted_after_hook, hosted_destroy_hook, NULL};
 
 static void hosted_stub_host_loop(void) { hosted_host_loop_calls++; }
 
@@ -302,9 +321,164 @@ static void hosted_idle_handle_destroy_drains_without_timers(void) {
   printf("an idle handle's destroy drains without timers\n");
 }
 
+static double hosted_handoff_id;
+static size_t hosted_handoff_destroys;
+
+static void hosted_handoff_init(double id, const char *type, size_t type_len, double trigger,
+                                ScrDyn *resource) {
+  (void)id;
+  (void)type;
+  (void)type_len;
+  (void)trigger;
+  (void)resource;
+}
+
+static void hosted_handoff_destroy(double id) {
+  if (id == hosted_handoff_id) hosted_handoff_destroys++;
+}
+
+static const ScrAsyncHookOps hosted_handoff_ops = {hosted_handoff_init, NULL, NULL,
+                                                   hosted_handoff_destroy, NULL};
+
+static ScrDyn *hosted_handoff_resource(const char *name, size_t len) {
+  ScrStr *text = scr_str_new(name, len);
+  ScrDyn *type = scr_dyn_new_str(text);
+  scr_str_release(text);
+  ScrDyn *resource = scr_ar_new(type, NULL);
+  scr_dyn_release(type);
+  assert(resource != NULL);
+  return resource;
+}
+
+static ScrDyn *hosted_handoff_count_destroy(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  if (argc > 0 && args[0]->kind == SCR_DYN_NUM && args[0]->v.num == hosted_handoff_id)
+    hosted_handoff_destroys++;
+  return scr_dyn_undefined();
+}
+
+static size_t hosted_nested_ran;
+
+static void hosted_nested_handoff(void) {
+  scr_loop_host(&hosted_bridge, 0);
+  hosted_nested_ran++;
+}
+
+static void hosted_nested_tail(void) { hosted_nested_ran++; }
+
+static void hosted_destroy_notifications_survive_the_handoff(void) {
+  assert(!scr_loop_is_hosted());
+  scr_async_hook_ops = &hosted_handoff_ops;
+  ScrDyn *destroy = scr_dyn_new_func(scr_closure_new(NULL, 0), hosted_handoff_count_destroy, 1,
+                                     "(asyncId)", "destroy");
+  ScrDyn *hook = scr_ah_parts(NULL, NULL, NULL, destroy, NULL);
+  scr_dyn_release(destroy);
+  scr_dyn_release(scr_ah_enable(hook));
+
+  ScrDyn *first = hosted_handoff_resource("HANDOFF1", 8);
+  hosted_handoff_id = scr_ar_async_id(first);
+  scr_dyn_release(scr_ar_emit_destroy(first));
+  scr_dyn_release(first);
+  assert(hosted_handoff_destroys == 0);
+  assert(hosted_tick_count == 0);
+
+  scr_set_check_raw(hosted_nested_handoff);
+  scr_set_check_raw(hosted_nested_tail);
+  scr_check_raw_flush();
+  assert(scr_check_raw_len == 0);
+  assert(hosted_handoff_destroys == 1);
+  assert(hosted_nested_ran == 1);
+  assert(hosted_tick_count == 1);
+  assert(scr_loop_is_hosted());
+
+  hosted_stub_checkpoint(0);
+  assert(hosted_nested_ran == 2);
+  assert(hosted_ticks_queued() == 0);
+
+  ScrDyn *second = hosted_handoff_resource("HANDOFF2", 8);
+  hosted_handoff_id = scr_ar_async_id(second);
+  scr_dyn_release(scr_ar_emit_destroy(second));
+  scr_dyn_release(second);
+  assert(hosted_handoff_destroys == 1);
+  assert(hosted_ticks_queued() == 1);
+
+  hosted_stub_checkpoint(0);
+  assert(hosted_handoff_destroys == 2);
+  assert(hosted_ticks_queued() == 0);
+
+  scr_dyn_release(scr_ah_disable(hook));
+  scr_dyn_release(hook);
+  scr_async_hook_ops = &hosted_ops;
+  hosted_tick_count = hosted_tick_run = 0;
+  hosted_tick_ids_len = 0;
+  printf("destroy notifications survive the switch to Node's loop\n");
+}
+
+static size_t hosted_ran;
+
+static void hosted_tick_callback(ScrClosure *cb) {
+  (void)cb;
+  hosted_ran++;
+}
+
+/* Hosted ticks report their hooks and release their ids, run or dropped. */
+static void hosted_ticks_report_their_hooks(void) {
+  assert(scr_loop_is_hosted());
+  assert(hosted_ticks_queued() == 0);
+  assert(hosted_tick_ids_len == 0);
+  size_t init_before = hosted_init_count, destroy_before = hosted_destroy_count;
+  size_t before_before = hosted_before_count, after_before = hosted_after_count;
+
+  scr_next_tick(scr_closure_new((void *)hosted_tick_callback, 0));
+  assert(hosted_ticks_queued() == 1);
+  assert(hosted_init_count == init_before + 1);
+  assert(hosted_tick_ids_len == 1);
+
+  hosted_stub_checkpoint(0);
+  assert(hosted_ticks_queued() == 0);
+  assert(hosted_ran == 1);
+  assert(hosted_destroy_count == destroy_before + 1);
+  assert(hosted_before_count == before_before + 1);
+  assert(hosted_after_count == after_before + 1);
+  assert(hosted_tick_ids_len == 0);
+
+  scr_process_in_exit = true;
+  scr_next_tick(scr_closure_new((void *)hosted_tick_callback, 0));
+  assert(hosted_ticks_queued() == 0);
+  assert(hosted_ran == 1);
+  assert(hosted_init_count == init_before + 1);
+  assert(hosted_destroy_count == destroy_before + 1);
+  assert(hosted_before_count == before_before + 1);
+  assert(hosted_after_count == after_before + 1);
+  assert(hosted_tick_ids_len == 0);
+
+  ScrNtick *migrated = scr_mem_calloc(sizeof *migrated);
+  assert(migrated != NULL);
+  migrated->cb = scr_closure_new((void *)hosted_tick_callback, 0);
+  migrated->async_ids = scr_async_track("TickObject", 10, scr_dyn_new_obj());
+  assert(hosted_tick_ids_len == 1);
+  scr_hosted_tick(migrated);
+  scr_process_in_exit = false;
+  assert(hosted_ticks_queued() == 0);
+  assert(hosted_ran == 1);
+  assert(hosted_init_count == init_before + 2);
+  assert(hosted_destroy_count == destroy_before + 2);
+  assert(hosted_before_count == before_before + 1);
+  assert(hosted_after_count == after_before + 1);
+  assert(hosted_tick_ids_len == 0);
+
+  size_t live_ticks = 0;
+  for (uint32_t i = 0; i < scr_hjobs_len; i++)
+    if (scr_hjobs[i].kind == SCR_HJ_TICK) live_ticks++;
+  assert(live_ticks == 0);
+  printf("hosted ticks report their hooks and release their ids\n");
+}
+
 int main(void) {
+  hosted_destroy_notifications_survive_the_handoff();
   hosted_promise_destroy_waits_for_a_dispatch();
   hosted_promise_destroys_share_one_drain();
   hosted_idle_handle_destroy_drains_without_timers();
+  hosted_ticks_report_their_hooks();
   return 0;
 }

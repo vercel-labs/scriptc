@@ -1,4 +1,4 @@
-import { DYN, F64 } from "../ir.js";
+import { DYN, F64, STRING } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The ar builtin call slots. */
@@ -17,6 +17,7 @@ export const arSignatures = defineLibFnSignatures({
    * (MAY THROW); ar.emitDestroy answers the handle; asyncId/triggerAsyncId
    * are the ids the resource was given. */
   "ar.new": { argTypes: [DYN, DYN], result: DYN },
+  "ar.newEmitter": { argTypes: [DYN, STRING], result: DYN },
   "ar.runInScope": { argTypes: [DYN, DYN, DYN, DYN], result: DYN },
   "ar.bind": { argTypes: [DYN, DYN, DYN], result: DYN },
   "ar.bindStatic": { argTypes: [DYN, DYN, DYN], result: DYN },

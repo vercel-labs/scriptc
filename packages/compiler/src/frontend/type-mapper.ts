@@ -5540,6 +5540,30 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   ) {
     return F64;
   }
+  if (
+    psym !== undefined &&
+    psymName === "EventEmitterAsyncResource" &&
+    psym.declarations.some(
+      (d) =>
+        ts.isClassDeclaration(d) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "events"),
+    )
+  ) {
+    return { kind: "object", className: RUNTIME_EMITTER_CLASS };
+  }
+  if (
+    psym !== undefined &&
+    psymName === "EventEmitterReferencingAsyncResource" &&
+    psym.declarations.some(
+      (d) =>
+        ts.isInterfaceDeclaration(d) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "events"),
+    )
+  ) {
+    return DYN;
+  }
   // events.EventEmitter: the runtime-provided emitter base class (the
   // Error-hierarchy precedent — user subclasses resolved through the
   // class-instance branch above). Both type layers declare it in the

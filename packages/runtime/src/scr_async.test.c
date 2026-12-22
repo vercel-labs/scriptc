@@ -1006,7 +1006,6 @@ static void async_hooks_nested_dispatch(void) {
   printf("a nested dispatch runs the outermost committed hook list\n");
 }
 
-/* emitDestroy through the checked-dynamic path: an extracted method value
 static void async_resource_dynamic_emit_destroy(void) {
   const int before = test_destroy_calls;
   ScrDyn *destroy =

@@ -2477,6 +2477,57 @@ void scr_process_off_warning(ScrDyn *fn) {
   }
 }
 
+static SCR_TL ScrRejListener *scr_worker_message_listeners = NULL;
+static SCR_TL size_t scr_nworker_message = 0, scr_worker_message_cap = 0;
+
+static void scr_worker_message_teardown(void) {
+  for (size_t i = 0; i < scr_nworker_message; i++)
+    scr_rej_release(&scr_worker_message_listeners[i]);
+  free(scr_worker_message_listeners);
+  scr_worker_message_listeners = NULL;
+  scr_nworker_message = scr_worker_message_cap = 0;
+}
+
+void scr_process_on_worker_message(ScrDyn *fn, bool once) {
+  if (fn->kind != SCR_DYN_FUNC) {
+    scr_dyn_arg_type_fail("listener", "of type function", fn);
+    return;
+  }
+  static SCR_TL bool teardown_armed = false;
+  if (!teardown_armed) {
+    teardown_armed = true;
+    scr_atexit(scr_worker_message_teardown);
+  }
+  scr_rej_push(&scr_worker_message_listeners, &scr_nworker_message, &scr_worker_message_cap, fn,
+               once);
+}
+
+void scr_process_off_worker_message(ScrDyn *fn) {
+  if (fn->kind != SCR_DYN_FUNC) {
+    scr_dyn_arg_type_fail("listener", "of type function", fn);
+    return;
+  }
+  scr_rej_remove(scr_worker_message_listeners, &scr_nworker_message, fn);
+}
+
+int scr_process_worker_message_deliver(ScrDyn *value, double source) {
+  if (scr_nworker_message == 0) return 0;
+  ScrDyn *args[2] = {value, scr_dyn_new_num(source)};
+  scr_rej_fire(&scr_worker_message_listeners, &scr_nworker_message, args, 2);
+  scr_dyn_release(args[1]);
+  if (scr_exc_pending()) {
+    scr_exc_clear();
+    return -1;
+  }
+  return 1;
+}
+
+static ScrDyn *scr_pd_rejection_array(const ScrRejListener *list, size_t n);
+
+static ScrDyn *scr_process_worker_message_listeners(void) {
+  return scr_pd_rejection_array(scr_worker_message_listeners, scr_nworker_message);
+}
+
 /* process.noDeprecation (0), process.throwDeprecation (1),
  * process.traceDeprecation (2) and process.traceProcessWarnings (3):
  * ordinary writable process properties, undefined until the program
@@ -4820,7 +4871,8 @@ bool scr_process_dyn_family(ScrStr *name) {
   size_t registry;
   return scr_pd_uncaught(name, &registry) || scr_pd_name(name, "unhandledRejection") ||
          scr_pd_name(name, "rejectionHandled") || scr_pd_name(name, "multipleResolves") ||
-         scr_pd_name(name, "warning") || scr_pd_name(name, "worker");
+         scr_pd_name(name, "warning") || scr_pd_name(name, "worker") ||
+         scr_pd_name(name, "workerMessage");
 }
 
 static void scr_pd_clear_rejections(ScrRejListener **list, size_t *n) {
@@ -4843,6 +4895,7 @@ static double scr_pd_rejection_count(ScrStr *name) {
 
 ScrDyn *scr_process_dyn_listeners(ScrStr *name) {
   size_t registry;
+  if (scr_pd_name(name, "workerMessage")) return scr_process_worker_message_listeners();
   if (scr_pd_uncaught(name, &registry))
     return scr_pd_rejection_array(scr_uncaught_ls[registry], scr_uncaught_n[registry]);
   if (scr_pd_name(name, "unhandledRejection"))
@@ -4864,6 +4917,7 @@ ScrDyn *scr_process_dyn_listeners(ScrStr *name) {
 
 double scr_process_dyn_listener_count(ScrStr *name) {
   size_t registry;
+  if (scr_pd_name(name, "workerMessage")) return (double)scr_nworker_message;
   if (scr_pd_uncaught(name, &registry)) return (double)scr_uncaught_n[registry];
   if (scr_pd_name(name, "warning"))
     return (double)scr_nwarn + (scr_warning_default_present() ? 1 : 0);
@@ -4873,6 +4927,10 @@ double scr_process_dyn_listener_count(ScrStr *name) {
 
 void scr_process_dyn_remove_all(ScrStr *name) {
   size_t registry;
+  if (scr_pd_name(name, "workerMessage")) {
+    scr_pd_clear_rejections(&scr_worker_message_listeners, &scr_nworker_message);
+    return;
+  }
   if (scr_pd_uncaught(name, &registry)) {
     scr_pd_clear_rejections(&scr_uncaught_ls[registry], &scr_uncaught_n[registry]);
     scr_uncaught_sync_hook();
@@ -4918,6 +4976,7 @@ void scr_process_dyn_remove_everything(void) {
   for (size_t i = 0; i < scr_nwarn; i++) scr_dyn_release(scr_warn_listeners[i]);
   scr_nwarn = 0;
   scr_warn_default_removed = true;
+  scr_pd_clear_rejections(&scr_worker_message_listeners, &scr_nworker_message);
 }
 
 /* ── process listeners/listenerCount/removeAllListeners ────────────────
@@ -4950,6 +5009,7 @@ static bool scr_process_native_event(const ScrStr *name) {
   if (name->len >= 3 && memcmp(name->data, "SIG", 3) == 0) return true;
   if (name->len == 4 && memcmp(name->data, "exit", 4) == 0) return true;
   if (name->len == 6 && memcmp(name->data, "worker", 6) == 0) return true;
+  if (name->len == 13 && memcmp(name->data, "workerMessage", 13) == 0) return true;
   return name->len == 10 && memcmp(name->data, "beforeExit", 10) == 0;
 }
 

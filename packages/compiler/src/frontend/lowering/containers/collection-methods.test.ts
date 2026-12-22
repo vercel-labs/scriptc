@@ -318,6 +318,38 @@ console.log(verbs.has(missing), counts.get(missing));`,
   expect(lookups(module)).toHaveLength(2);
 });
 
+test("a typed key of another kind answers the miss instead of converting", async () => {
+  const module = await moduleFor(
+    `const counts = new Map([['add', 1]]);
+function parseCount(command) { return command.includes('-d') ? 2 : undefined; }
+const count = parseCount('git -d x');
+console.log(counts.get(count), counts.has(count), counts.delete(count));`,
+    "js",
+  );
+  // Neither arm of `number | undefined` can equal a `string` key, so every
+  // lookup answers the miss: the number is never converted, and no deferred
+  // union-conversion refusal reaches the program.
+  expect(lookups(module)).toHaveLength(0);
+  expect(throwsOnNullishKey(module)).toBe(false);
+});
+
+test("a union key keeps the lookup for the arm the key type holds", async () => {
+  const module = await moduleFor(
+    `const counts = new Map([['add', 1]]);
+function key(command) { return command.includes('-c') ? 1 : 'add'; }
+const k = key('add');
+console.log(counts.get(k));`,
+    "js",
+  );
+  const [guard] = guards(module);
+  expect(guard).toBeDefined();
+  // The number arm cannot be a key: the guard answers the miss for it and only
+  // the string arm reaches the lookup.
+  expect(guard!.then.kind).not.toBe("mapIntrinsic");
+  expect(guard!.else_.kind).toBe("mapIntrinsic");
+  expect(throwsOnNullishKey(module)).toBe(false);
+});
+
 test("a union of primitive key types tests every kind it holds", async () => {
   const module = await moduleFor(
     `const mixed = new Map<string | number, string>([['a', 'str']]);

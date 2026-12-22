@@ -151,6 +151,21 @@ function unheldUnit(lowerer: Lowerer, keyType: IrType, arm: IrType): IrType | nu
   return holds ? null : unit;
 }
 
+/** Whether an arm of a lookup argument cannot equal a key of `keyType`, so the
+ * lookup answers its miss for it: the unit `unheldUnit` names, or one whose
+ * runtime kind no arm of the key type accepts. `number | undefined` as the key
+ * of a `Map<string, …>` is a miss for both arms — ECMAScript compares the
+ * argument with the stored keys and never converts the number into a string.
+ * An arm whose kind has no checked-dynamic kind test (a reference type) keeps
+ * the ordinary lowering, as a reference key type does. */
+function unheldArm(lowerer: Lowerer, keyType: IrType, arm: IrType): boolean {
+  if (unheldUnit(lowerer, keyType, arm) !== null) return true;
+  const kind = PRIMITIVE_KEY_KIND_TEST[arm.kind];
+  if (kind === undefined) return false;
+  const tests = dynKeyTests(lowerer, keyType);
+  return tests !== null && !tests.includes(kind);
+}
+
 /** The checker's type for a lookup argument, mapped as the lowering maps it,
  * `"dynamic"` when only the runtime knows what the value holds (`any`, which
  * has no mapped storage shape), or null when it has no mapping and the
@@ -309,13 +324,13 @@ function lowerCollectionLookup(
       ? plain()
       : lowerDynCollectionLookup(lowerer, node, keyType, tests, receiver, miss, lower);
   }
-  let nullish = 0;
+  let missed = 0;
   let mappable = 0;
   for (const arm of lookupArms(lowerer, argumentType)) {
-    if (unheldUnit(lowerer, keyType, arm) === null) mappable++;
-    else nullish++;
+    if (unheldArm(lowerer, keyType, arm)) missed++;
+    else mappable++;
   }
-  if (nullish === 0) return plain();
+  if (missed === 0) return plain();
   const value = lowerer.lowerExpr(node);
   const stmts: IrStmt[] = [];
   const snapshot = (name: string, expr: IrExpr): IrExpr => {
@@ -348,7 +363,7 @@ function lowerCollectionLookup(
   const missing: number[] = [];
   if (value.type.kind === "union")
     lookupArms(lowerer, value.type).forEach((arm, tag) => {
-      (unheldUnit(lowerer, keyType, arm) === null ? kept : missing).push(tag);
+      (unheldArm(lowerer, keyType, arm) ? missing : kept).push(tag);
     });
   const unionId = value.type.kind === "union" ? value.type.unionId : null;
   if (unionId === null || missing.length === 0 || kept.length === 0) {

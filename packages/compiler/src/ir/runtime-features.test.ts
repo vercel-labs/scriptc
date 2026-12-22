@@ -114,6 +114,20 @@ describe("runtime feature snapshots", () => {
     expect(moduleRuntimeFeatures(mod)).toMatchObject({ bigint: true, inspect: true });
   });
 
+  test("a call through inspect as a value keeps the run-time options build", () => {
+    // The direct call names `insp.inspectValue`; a call through the value is a
+    // dynamic invocation of the function object `insp.inspectFunction` builds,
+    // and its options reach the same reader, so the callbacks build must be
+    // linked for it too.
+    const direct = module();
+    direct.functions[0]!.body.push(call("insp.inspectValue"));
+    expect(moduleRuntimeFeatures(direct)).toMatchObject({ inspectRuntimeOptions: true });
+
+    const through = module();
+    through.functions[0]!.body.push(call("insp.inspectFunction"));
+    expect(moduleRuntimeFeatures(through)).toMatchObject({ inspectRuntimeOptions: true });
+  });
+
   test("gates the BigIntStats unit on its member reads, not on bigint", () => {
     const reads = module();
     reads.functions[0]!.body.push(call("bigstats.size"));

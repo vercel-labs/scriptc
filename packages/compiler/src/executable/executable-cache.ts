@@ -118,6 +118,9 @@ export interface EarlyExecutableNativeFeatures {
   httpBodyIter?: boolean;
   /** assert.ifError: the SCR_ASSERT_INSPECT_OPS build of scr_inspect.c. */
   assertIfErrorDyn?: boolean;
+  /** Inspection over options the program passes at run time: the
+   * SCR_INSPECT_CALLBACKS build of scr_inspect.c. */
+  inspectRuntimeOptions?: boolean;
   /** The spawnSync result's `.error` errnoException fields: SCR_CHILD_ERR_FIELDS. */
   childErrorFields?: boolean;
   /** A child output stream's flowing state: SCR_CHILD_STREAM_FLOW. */

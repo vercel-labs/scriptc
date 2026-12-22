@@ -2414,7 +2414,18 @@ const RUNTIME_FEATURE_RULES = {
    * dynamic tier. Literal options lower to the typed inspect primitives, so
    * a program with those keeps the default inspect object. */
   inspectRuntimeOptions: rule({
-    fns: ["insp.inspect", "insp.inspectDir", "insp.inspectValue", "insp.formatWithOptions"],
+    // A call through the function value (`const f = inspect; f(value, opts)`)
+    // is a dynamic invocation of the function object `insp.inspectFunction`
+    // builds, so the options reach the reader without a call site to name:
+    // a program that reads inspect as a value keeps the callbacks build, or
+    // its run-time options would fence where the direct call does not.
+    fns: [
+      "insp.inspect",
+      "insp.inspectDir",
+      "insp.inspectValue",
+      "insp.formatWithOptions",
+      "insp.inspectFunction",
+    ],
   }),
   /** createRequire's require and require.resolve with specifiers computed
    * at run time (scr_require.c). */

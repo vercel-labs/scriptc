@@ -264,6 +264,45 @@ static void test_scope_growth_failure(void) {
   check(napi_close_handle_scope(e, scope) == napi_ok, "close scope for growth");
 }
 
+/* ── a wrapped Buffer's finalizer follows its storage ─────────────────── */
+
+/* A Buffer, TypedArray or DataView is a view: checked extraction keeps the
+ * storage and drops the box the value was created in. A wrap finalizer filed
+ * under that box would run — freeing external storage — while the extracted
+ * bytes are still readable, so it is filed under the storage instead. */
+static int wrapped_finalized = 0;
+
+static void wrapped_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  wrapped_finalized++;
+}
+
+static void test_wrapped_view_waits_for_storage(void) {
+  ScrNapiEnv *env = test_env();
+  if (env == NULL) return;
+  napi_env e = (napi_env)env;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope(e, &scope) == napi_ok, "open scope for the wrapped buffer");
+  void *storage = NULL;
+  napi_value buffer = NULL;
+  check(napi_create_buffer(e, 8, &storage, &buffer) == napi_ok, "create a Buffer");
+  if (storage != NULL) memset(storage, 0x5A, 8);
+  wrapped_finalized = 0;
+  check(napi_wrap(e, buffer, &wrapped_finalized, wrapped_finalize, NULL, NULL) == napi_ok,
+        "wrap the Buffer");
+  ScrBytes *kept = scr_dyn_bytes_unbox((ScrDyn *)buffer);
+  check(kept != NULL, "the Buffer's storage is extracted");
+  napi_close_handle_scope(e, scope);
+  scr_collect_cycles();
+  check(wrapped_finalized == 0, "the wrap finalizer waits while the storage is reachable");
+  check(kept != NULL && ((const unsigned char *)kept->data)[0] == 0x5A,
+        "the extracted bytes stay readable");
+  if (kept != NULL) scr_bytes_release(kept);
+  check(wrapped_finalized == 1, "the wrap finalizer runs when the storage is released");
+}
+
 int main(int argc, char **argv) {
   /* An argument runs one case, for a before/after check of one fix. */
   const char *only = argc > 1 ? argv[1] : NULL;
@@ -274,6 +313,7 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "views") == 0) test_detach_views();
   if (only == NULL || strcmp(only, "shared") == 0) test_external_shared();
   if (only == NULL || strcmp(only, "growth") == 0) test_scope_growth_failure();
+  if (only == NULL || strcmp(only, "wrapview") == 0) test_wrapped_view_waits_for_storage();
   fprintf(stderr, "%ld/%ld cases passed\n", total - failed, total);
   return failed == 0 ? 0 : 1;
 }

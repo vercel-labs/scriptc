@@ -3159,9 +3159,18 @@ static void scr_napi_unlink_weak(ScrNapiRef *r) {
 /* The storage's disposal runs the records that follow it (PR 6). */
 static void scr_napi_on_bytes_dispose(ScrBytes *b);
 
-/** The native storage an ArrayBuffer value stands for, or NULL. */
+/** The native storage a buffer-carrying value stands for, or NULL: an
+ * ArrayBuffer or SharedArrayBuffer directly, and a Buffer, TypedArray or
+ * DataView through the storage it views. */
 static ScrBytes *scr_napi_buffer_owner(const ScrDyn *obj) {
-  if (!scr_buffer_storage_is(obj)) return NULL;
+  if (!scr_buffer_storage_is(obj)) {
+    /* A view's box is short-lived: checked extraction keeps the storage and
+     * drops the box, so a finalizer filed under the box would run — and free
+     * external storage — while the view is still readable. Filing it under
+     * the storage, as an ArrayBuffer's is, runs it when the last view and the
+     * storage are gone. */
+    return scr_array_buffer_is_view(obj) ? obj->v.bytes : NULL;
+  }
   return (ScrBytes *)obj->v.handle.ptr;
 }
 

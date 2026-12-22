@@ -5875,7 +5875,7 @@ function validateFunction(
       }
       return true;
     }
-    if (e.fn === "qs.parse" || e.fn === "qs.parseCustom") {
+    if (e.fn.startsWith("qs.parse") && !e.fn.startsWith("qs.parseDyn")) {
       // Result: a pure index-signature record whose value union
       // carries a string arm and a string[] arm (undefined tolerated
       // — @types/node's Dict — and f64 too: the header-family
@@ -6942,9 +6942,12 @@ function validateFunction(
         }
         return false;
       };
-      if (e.fn === "emitter.new") {
+      if (e.fn === "emitter.new" || e.fn === "emitter.newAsync") {
         if (e.type.kind !== "object" || e.type.className !== RUNTIME_EMITTER_CLASS) {
-          err(`libCall emitter.new must return '%EventEmitter', got ${e.type.kind}`, e.loc);
+          err(`libCall ${e.fn} must return '%EventEmitter', got ${e.type.kind}`, e.loc);
+        }
+        if (e.fn === "emitter.newAsync" && e.args[0]?.type.kind !== "dyn") {
+          err("libCall emitter.newAsync takes the +1 AsyncResource handle", e.loc);
         }
         return true;
       }

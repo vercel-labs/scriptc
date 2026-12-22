@@ -180,6 +180,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "dyn.usingMethod",
   "dyn.usingDispose",
   "disposable.stackUseCallback",
+  "disposable.asyncStackUseCallback",
+  "disposable.asyncStackUseFallback",
   "dyn.reflectSet",
   "dyn.reflectDefine",
   "dyn.abstractEq",
@@ -414,6 +416,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.suspendingNew",
   "wasm.setSuspendingReader",
   "wasm.promising",
+  "wasm.prototypeMethod",
   "wasm.notConstructor",
   "events.addAbortListener",
   "fetch.streamNew",
@@ -472,6 +475,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "insp.inspect",
   "insp.inspectValue",
   "insp.inspectDir",
+  "insp.bytesPlain",
   // A getter the walk invokes renders its result, and that rendering can
   // refuse (SC2020) exactly like the walk's own.
   "insp.accessorValue",
@@ -541,6 +545,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "process.onRejectionHandled",
   "process.onMultipleResolves",
   "process.offMultipleResolves",
+  "process.onWorkerMessage",
+  "process.offWorkerMessage",
   "async.awaitDyn",
   "als.run",
   "als.exitRun",
@@ -549,6 +555,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // AsyncResource: the constructor's type/options checks, the traced call
   // itself, and the bound function's argument check all throw.
   "ar.new",
+  "ar.newEmitter",
   "ar.runInScope",
   "ar.bind",
   "ar.bindStatic",
@@ -1237,6 +1244,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "json.parse",
   "json.parseReviver",
   "json.stringifyReplacer",
+  "json.stringifyArrayReplacer",
   "json.stringifyValue",
   "date.nativeNew",
   "date.nativeNewFields",
@@ -1290,13 +1298,18 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "qs.escape",
   "qs.escapeValue",
   "qs.parseCustom",
+  "qs.parseLive",
+  "qs.parseLiveCustom",
+  "qs.parseDynLive",
   // qs.parseDynCustom calls the program's decodeURIComponent for every key and
   // value (scr_dyn_call), and raises SC2020 when it answers a value that is
   // not a string. A decoder that throws is Node's fallback, not a throw of
   // this call.
   "qs.parseDynCustom",
+  "qs.parseDynLiveCustom",
   "qs.stringifyCustom",
-  "qs.separator",
+  "qs.stringifyLive",
+  "qs.stringifyLiveCustom",
   "qs.stringify",
   // node:punycode's RangeErrors (encode/toASCII only past 32-bit deltas)
   // and String.fromCodePoint's for ucs2.encode.
@@ -1599,6 +1612,9 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   // throws the checked conversion's TypeError.
   "fs.statsFromDyn",
   "fs.statsFromDynOpt",
+  // The brand's prototype walk runs Proxy [[GetPrototypeOf]] traps, which a
+  // program can make throw.
+  "stats.isDyn",
   "crypto.randomBytesToString",
   "crypto.randomBytes",
   "crypto.hashDigestStr",
@@ -2031,6 +2047,12 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
 ];
 
 const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
+  // Descriptor-relative operations (@scriptc/fs-dir): an open, a listing or a
+  // kind read can fail on the directory or the entry.
+  "fs.dirOpenNoFollow",
+  "fs.dirOpenChild",
+  "fs.dirNames",
+  "fs.dirChildKind",
   "fs.mkdirDynVoidSync",
   "fs.mkdirModeValueSync",
   "fs.mkdirModeStrValueSync",

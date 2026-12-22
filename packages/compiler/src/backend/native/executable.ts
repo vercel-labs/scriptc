@@ -445,6 +445,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   // (scr_worker_events.c), so a worker program links the symbol unit even
   // when nothing else in it uses symbols.
   unit((u) => u.opts.symbol || u.opts.workers || u.opts.napi === true, "scr_symbol.c"),
+  unit((u) => u.opts.symbol && u.opts.dynAsync, "scr_async_disposable.c"),
   unit((u) => u.opts.assert && u.opts.bigint, "scr_bigint_assert.c"),
   unit((u) => u.opts.qs, "scr_qs.c"),
   // The legacy url unit references the regex, querystring and dyn-async
@@ -570,7 +571,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.dgram, "scr_dgram.c"),
   unit((u) => u.opts.dgram && u.opts.dnsPromises, "scr_dns_promises.c"),
   unit((u) => u.opts.dgram && u.opts.dnsResolve, "scr_dns_resolve.c"),
-  unit((u) => u.opts.dgram && u.opts.dgramDyn, "scr_dgram_dyn.c"),
+  unit((u) => u.opts.dgram && (u.opts.dgramDyn || u.opts.dc), "scr_dgram_dyn.c"),
   unit((u) => u.opts.textCodecDyn, "scr_text_codec_dyn.c"),
   unit((u) => u.opts.watch === true || u.opts.watchEvents === true, "scr_watch.c"),
   // fs.watchFile's stat poller: its own gated unit (no loop hook — the

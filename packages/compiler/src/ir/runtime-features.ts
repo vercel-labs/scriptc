@@ -122,6 +122,10 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "insp.formatSnapshot",
   // sqlite.backup answers a promise minted by the dyn-async unit.
   "sqlite.backup",
+  "disposable.asyncStackNew",
+  "disposable.asyncStackIs",
+  "disposable.asyncStackUseCallback",
+  "disposable.asyncStackUseFallback",
   // The generic Promise statics build and settle their capability's promise
   // with dyn values (scr_dyn_new_promise, scr_dyn_promise_resolve).
   "promise.genericStatic",
@@ -242,6 +246,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // with its bound functions.
   "als.withScope",
   "ar.asyncId",
+  "ar.newEmitter",
   "ar.bind",
   "ar.bindStatic",
   "ar.emitDestroy",
@@ -747,11 +752,16 @@ const SYMBOL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
 const QS_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "qs.parse",
   "qs.parseCustom",
+  "qs.parseLive",
+  "qs.parseLiveCustom",
   "qs.parseDyn",
   "qs.parseDynCustom",
+  "qs.parseDynLive",
+  "qs.parseDynLiveCustom",
   "qs.stringify",
   "qs.stringifyCustom",
-  "qs.separator",
+  "qs.stringifyLive",
+  "qs.stringifyLiveCustom",
   "qs.unescape",
   "qs.unescapeBuffer",
 ]);

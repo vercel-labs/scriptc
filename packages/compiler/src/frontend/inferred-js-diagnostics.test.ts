@@ -42,6 +42,41 @@ test("TypeScript callers can pass arguments to inferred JavaScript functions tha
 });
 
 test.for([
+  "1 + true",
+  "false + 2",
+  "true + false",
+  "1 + (value > 0 && 8)",
+  "(value > 0 && 8) + 1",
+] as const)("unchecked JavaScript adds boolean and number operands: %s", (expression) => {
+  const library = `export function sum(value) { return ${expression}; }`;
+  const main = 'import { sum } from "./library.js"; console.log(sum(1));';
+  expect(diagnostics(library, main)).toEqual([]);
+  for (const extension of ["js", "ts"]) {
+    const source = extension === "js" ? `// @ts-check\n${library}` : library;
+    expect(
+      diagnostics(source, main, extension).some((diagnostic) =>
+        diagnostic.message.includes("Operator '+' cannot be applied"),
+      ),
+    ).toBe(true);
+  }
+});
+
+test.for([
+  "{} + 1",
+  "(() => 1) + 1",
+  "Symbol() + 1",
+  "1 + (value ? {} : false)",
+  "true < 1",
+] as const)("boolean addition keeps other operand and operator refusals: %s", (expression) => {
+  expect(
+    diagnostics(
+      `export function sum(value) { return ${expression}; }`,
+      'import { sum } from "./library.js"; console.log(sum(1));',
+    ).length,
+  ).toBeGreaterThan(0);
+});
+
+test.for([
   'export function first() { return "fixed"; }',
   "export function first() { return function () { return arguments[0]; }; }",
   "/** @type {() => string} */ export const first = function () { return arguments[0]; };",
@@ -197,19 +232,19 @@ test.for([
     'export const box = {};\nObject.defineProperty(box, "flag", { value: 1, configurable: true });\nexport function drop() { delete box.flag; }',
   ],
   ["2464", "export const box = {};\nexport function keyed() { return { [box]: 1 }; }"],
-  ["2365", "export function joined() { return true + 1; }"],
+  ["2365", "export function joined() { return {} + 1; }"],
   ["2689", "export class Derived extends AsyncIterator {}"],
   ["1166", 'export class Field { ["a" + "b"] = 1; }'],
   [
     "7032",
     "export class Hidden { set #slot(next) { console.log(next); } run(value) { this.#slot = value; } }",
   ],
-] as const)("a JavaScript module keeps the TS%s opinion it cannot lower", ([, library]) => {
-  // These codes stay refused: each names a program the lowerer cannot build
-  // exactly (a delete of a builtin's own property, a class element's computed
-  // key, an operator on operands it cannot convert, a class over a stdlib
-  // base, a class field with no stable key), so the relaxation must not
-  // admit them. The base is the async iterator interface: `extends Iterator`
+] as const)("a JavaScript module keeps TS%s outside the admitted shapes", ([, library]) => {
+  // These shapes stay refused: a delete of a builtin's own property, an
+  // object-valued computed key or operator operand, a class over a stdlib
+  // base, a class field with no stable key, and a private setter. Admitting
+  // primitive sums must not admit every operator operand. The base is the
+  // async iterator interface: `extends Iterator`
   // is a program the lowering builds, so it no longer carries an opinion to
   // keep. The invalid assignment-target pair (2364 `f() += g()`,
   // 2357 `f()++`) stays refused the same way: Node calls `f`, then throws.

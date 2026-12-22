@@ -44,6 +44,10 @@ function refusals(mod: IrModule): IrExpr[] {
   return everyExpression(mod).filter((e) => e.kind === "libCall" && e.fn === "error.nodeThrow");
 }
 
+function dynamicCalls(mod: IrModule): IrExpr[] {
+  return everyExpression(mod).filter((e) => e.kind === "dynCall");
+}
+
 test("the immediate probe call answers the global object", async () => {
   const mod = await lower('const globalObject = Function("return this")();');
   expect(globalReads(mod)).toHaveLength(1);
@@ -77,6 +81,16 @@ test("the probe call keeps its arguments' effects and their order", async () => 
   expect(text.indexOf("first")).toBeGreaterThan(-1);
   expect(text.indexOf("second")).toBeGreaterThan(text.indexOf("first"));
   expect(text.indexOf("global.native")).toBeGreaterThan(text.indexOf("second"));
+});
+
+test("a computed callee keeps Node's refusal", async () => {
+  const mod = await lower(
+    'const answer = (typeof process === "object" ? Function : Object)("return this")();',
+  );
+  // The conditional names the constructor only at run time, so the call is a
+  // run-time call of whatever the program computed, not a probe answer.
+  expect(globalReads(mod)).toHaveLength(0);
+  expect(dynamicCalls(mod).length).toBeGreaterThan(0);
 });
 
 test("a probe whose result escapes keeps Node's EvalError", async () => {

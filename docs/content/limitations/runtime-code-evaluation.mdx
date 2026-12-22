@@ -1,6 +1,6 @@
 A compiled program embeds no JavaScript engine, so it cannot run JavaScript source at runtime.
 `eval`, indirect `eval`, `new Function`, and `Function` behave as they do under `node --disallow-code-generation-from-strings`, a deliberate difference from default Node.js: a call throws a catchable `EvalError` with the message `Code generation from strings disallowed for this context`, apart from the one probe below.
-The one supported exception is the receiver-free immediate call `Function("return this")()`, the global-object probe bundled code writes: it answers the global object, as Node.js answers it, while a probe whose result is stored or passed still throws the `EvalError`.
+The one supported exception is the receiver-free immediate call `Function("return this")()` on the global `Function` itself, the global-object probe bundled code writes: it answers the global object, as Node.js answers it, while a probe whose result is stored or passed still throws the `EvalError`.
 The arguments are evaluated first, and the Function constructor converts them to strings before it throws, as Node.js does.
 A function value's `constructor` names that same Function constructor, so `f.constructor(...)` throws the same `EvalError`; a function that has its own `constructor` property calls that one instead.
 Packages that test for code generation before using it, such as zod 4, take their interpreted path.

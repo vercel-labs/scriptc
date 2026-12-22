@@ -234,22 +234,35 @@ function isReturnThisBody(argNodes: readonly ts.Expression[]): boolean {
  * for, and a caller's own receiver is the one answer that differs from the
  * global object, so those stay Node's EvalError under
  * --disallow-code-generation-from-strings rather than a wrong value. Null for
- * those uses and for every body that is not the probe. */
+ * those uses and for every body that is not the probe.
+ *
+ * The callee has to be the global `Function` itself, spelled as a name or a
+ * member read. A `<function>.constructor` spelling reaches the same
+ * constructor through a receiver the program can give its own `constructor`
+ * and through a read that can run a getter, so that spelling keeps the
+ * ordinary code-generation lowering, which evaluates the receiver and reads
+ * the property at run time; a computed callee such as
+ * `(typeof process === "object" ? Function : Object)` is a call of whatever
+ * the program computed, and keeps the refusal too. */
 export function lowerReturnThisProbeCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr | null {
   let callee: ts.Expression = expr.expression;
   while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
   const probe = ts.isCallExpression(callee) || ts.isNewExpression(callee) ? callee : null;
   if (probe === null) return null;
-  if (codeGenerationCalleeOf(lowerer, probe.expression) !== "Function") return null;
+  let spelling: ts.Expression = probe.expression;
+  while (ts.isParenthesizedExpression(spelling)) spelling = spelling.expression;
+  if (!ts.isIdentifier(spelling) && !ts.isPropertyAccessExpression(spelling)) return null;
+  if (stdlibGlobalNameOf(lowerer, spelling) !== "Function") return null;
   if (!isReturnThisBody(probe.arguments?.nodes ?? [])) return null;
+  // A spread argument hands the whole call to the ordinary spread lowering,
+  // which refuses it. Decide that before lowering any argument: the probe's
+  // own lowering is discarded when it declines, so lowering first and asking
+  // later would lower every argument twice.
+  if (expr.arguments.nodes.some((arg) => ts.isSpreadElement(arg))) return null;
   const loc = locOf(expr);
   // The probe function ignores its arguments, but Node evaluates them before
   // it answers, so they keep their effects and their order.
-  const stmts: IrStmt[] = [];
-  for (const arg of expr.arguments.nodes) {
-    if (ts.isSpreadElement(arg)) return null;
-    stmts.push(lowerer.lowerExprStatement(arg));
-  }
+  const stmts: IrStmt[] = expr.arguments.nodes.map((arg) => lowerer.lowerExprStatement(arg));
   const value = lowerGlobalObjectValue(lowerer, expr, loc);
   return stmts.length === 0
     ? value

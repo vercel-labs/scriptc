@@ -28658,6 +28658,82 @@ ScrDyn *scr_dyn_copy_data_properties(ScrDyn *target, const ScrDyn *src) {
   return scr_exc_pending() ? NULL : scr_dyn_retain(target);
 }
 
+/* Whether a spread copies the entry `source` holds under `key`. */
+static bool scr_dyn_spread_included(const ScrDyn *source, ScrDyn *key) {
+  ScrDyn *descriptor = scr_dyn_get_own_property_descriptor((ScrDyn *)source, key);
+  if (descriptor == NULL) return false;
+  bool included = false;
+  if (descriptor->kind == SCR_DYN_OBJ) {
+    ScrDyn *flag = scr_dyn_obj_get(descriptor, "enumerable", 10);
+    included = flag != NULL && scr_dyn_truthy(flag);
+  }
+  scr_dyn_release(descriptor);
+  return included;
+}
+
+static bool scr_dyn_spread_string_included(const ScrDyn *source, const ScrStr *key) {
+  if (source->kind == SCR_DYN_OBJ) return scr_dyn_obj_enumerable(source, key->data, key->len);
+  ScrDyn *key_dyn = scr_dyn_new_str(key);
+  bool included = scr_dyn_spread_included(source, key_dyn);
+  scr_dyn_release(key_dyn);
+  return included;
+}
+
+bool scr_dyn_copy_own_enumerable(ScrDyn *target, const ScrDyn *source) {
+  if (source == NULL) return true;
+  ScrDyn *view = NULL;
+  if (source->kind == SCR_DYN_TYPED_REF) {
+    view = scr_dyn_typed_ref_materialize(source);
+    if (view == NULL) return false;
+    source = view;
+  }
+  bool ok = true;
+  switch (source->kind) {
+  case SCR_DYN_OBJ:
+  case SCR_DYN_FUNC:
+  case SCR_DYN_ARR:
+  case SCR_DYN_PROXY:
+  case SCR_DYN_HANDLE:
+    break;
+  default:
+    scr_dyn_release(view);
+    return !scr_exc_pending();
+  }
+  ScrArr *names = source->kind == SCR_DYN_HANDLE ? scr_dyn_obj_key_strs(source)
+                                                 : scr_dyn_own_key_strs_all(source);
+  if (names == NULL) ok = false;
+  for (size_t i = 0; ok && i < (size_t)scr_arr_len(names); i++) {
+    ScrStr *key = scr_arr_get_ref(names, (double)i);
+    if (scr_dyn_spread_string_included(source, key)) {
+      ScrDyn *value = scr_dyn_obj_read(source, key->data, key->len);
+      if (value == NULL) ok = false;
+      else scr_dyn_obj_set(target, key->data, key->len, value);
+    }
+    scr_str_release(key);
+    if (scr_exc_pending()) ok = false;
+  }
+  scr_arr_release(names);
+  if (ok && source->kind != SCR_DYN_PROXY) {
+    ScrDyn *symbols = scr_dyn_get_own_property_symbols(source);
+    if (symbols == NULL) ok = false;
+    for (size_t i = 0; ok && i < symbols->v.arr.len; i++) {
+      ScrDyn *key = symbols->v.arr.items[i];
+      if (scr_dyn_spread_included(source, key)) {
+        ScrDyn *value = scr_dyn_symbol_key_get(source, key, true);
+        if (value == NULL) ok = false;
+        else {
+          scr_dyn_symbol_key_set(target, key, value);
+          scr_dyn_release(value);
+        }
+      }
+      if (scr_exc_pending()) ok = false;
+    }
+    scr_dyn_release(symbols);
+  }
+  scr_dyn_release(view);
+  return ok && !scr_exc_pending();
+}
+
 ScrDyn *scr_dyn_object_rest(const ScrDyn *source, const ScrDyn *excluded) {
   if (scr_typed_ref_linked_live(source)) {
     ScrDyn *snapshot = scr_dyn_typed_ref_peek(source);

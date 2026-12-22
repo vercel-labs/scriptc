@@ -122,6 +122,10 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "insp.formatSnapshot",
   // sqlite.backup answers a promise minted by the dyn-async unit.
   "sqlite.backup",
+  "disposable.asyncStackNew",
+  "disposable.asyncStackIs",
+  "disposable.asyncStackUseCallback",
+  "disposable.asyncStackUseFallback",
   // The generic Promise statics build and settle their capability's promise
   // with dyn values (scr_dyn_new_promise, scr_dyn_promise_resolve).
   "promise.genericStatic",
@@ -747,11 +751,16 @@ const SYMBOL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
 const QS_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "qs.parse",
   "qs.parseCustom",
+  "qs.parseLive",
+  "qs.parseLiveCustom",
   "qs.parseDyn",
   "qs.parseDynCustom",
+  "qs.parseDynLive",
+  "qs.parseDynLiveCustom",
   "qs.stringify",
   "qs.stringifyCustom",
-  "qs.separator",
+  "qs.stringifyLive",
+  "qs.stringifyLiveCustom",
   "qs.unescape",
   "qs.unescapeBuffer",
 ]);
@@ -3552,6 +3561,17 @@ const RUNTIME_FEATURE_RULES = {
       "fsp.writeFileFlags",
     ],
   }),
+  inspPromise: rule({
+    fns: [
+      "insp.promiseIsPending",
+      "insp.promiseIsRejected",
+      "insp.promiseBlocks",
+      "insp.promiseBlocked",
+      "insp.promiseFulfilled",
+      "insp.promiseRejected",
+    ],
+  }),
+  inspectCustom: rule({ fns: ["insp.registerCustom"] }),
   /** existsSync over a path value that is not statically a string:
    * scr_fs_exists_dyn.c, which reports DEP0187 through the warning queue the
    * dynAsync rule brings in. */
@@ -3695,6 +3715,8 @@ function noRuntimeFeatures(): RuntimeFeatures {
     http: false,
     icu: false,
     inspect: false,
+    inspPromise: false,
+    inspectCustom: false,
     consoleOptions: false,
     jsObjectModel: false,
     mutableBuffers: false,

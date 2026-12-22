@@ -641,6 +641,17 @@ function nameSitesByOwner(
  * threshold keeps its strings and touches no file. */
 const OFF_HEAP_TEXT_CHARS = 16 * 1024 * 1024;
 
+function classTypeKeyRegistrationLines(emitter: LlEmitter): string[] {
+  if (!emitter.runtimeFeatures.inspectCustom) return [];
+  const calls: string[] = [];
+  for (const [key, adapter] of emitter.liveDynRefAdapters)
+    if (adapter.classOps !== undefined)
+      calls.push(
+        `  call void @scr_dyn_typed_class_set_key(ptr ${adapter.classOps}, ptr ${emitter.cstr(key)})`,
+      );
+  return calls;
+}
+
 export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // Function bodies first (the literal/unit/fn-value tables fill as they
   // emit), then the file assembles around them — the runtime ABI’s order.
@@ -976,12 +987,14 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (emitter.ffiHasForeignCallback) emitter.declare(`declare void @scr_ffi_install()`);
   if (usesStream) emitter.declare(`declare void @scr_stream_install()`);
   if (usesNetLookup) emitter.declare(`declare void @scr_net_lookup_install()`);
-  if (usesNet || usesWebSocket) emitter.declare(`declare void @scr_net_install()`);
-  if (usesNet) emitter.declare(`declare void @scr_net_dyn_install()`);
+  if (usesNet || usesWebSocket || usesFetch) {
+    emitter.declare(`declare void @scr_net_install()`);
+    emitter.declare(`declare void @scr_net_dyn_install()`);
+  }
   if (usesDgram) emitter.declare(`declare void @scr_dgram_install()`);
   if (usesDnsResolve) emitter.declare(`declare void @scr_dns_resolve_install()`);
   if (usesHttp2) emitter.declare(`declare void @scr_http2_dyn_install()`);
-  if (usesHttp) emitter.declare(`declare void @scr_http_dyn_install()`);
+  if (usesHttp || usesFetch) emitter.declare(`declare void @scr_http_dyn_install()`);
   if (usesUrlPattern) emitter.declare(`declare void @scr_urlpattern_install()`);
   // The proxy descriptor and set entry points, before any program code can
   // create a proxy (runtime-features.ts proxy).
@@ -1895,6 +1908,8 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     if (emitter.targetWindows && emitter.icFileSiteCounts.size > 0)
       icTableInit.push(`  %ic.release = call i32 @scr_context_atexit(ptr @sc_ic_release_thread)`);
   }
+  const classKeyCalls = classTypeKeyRegistrationLines(emitter);
+  if (classKeyCalls.length > 0) out.push(`declare void @scr_dyn_typed_class_set_key(ptr, ptr)`, ``);
   const entryStart = out.length;
   // A large module has one release line pair per refcounted global: spreading
   // them (or the other epilogues' releases) into push() overflows the engine's
@@ -1913,6 +1928,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(lanePlansEnabled(emitter) ? [LANE_INIT_CALL] : []),
     ...(emitter.mod.workers ? [`  call void @scr_runtime_workers_v8()`] : []),
     `  call void @scr_init()`,
+    ...classKeyCalls,
     ...(emitter.abortFrames ? [ABORT_FRAMES_INSTALL] : []),
     // Compressed fields hold addresses in the program-lifetime region, which
     // is reserved below 32 GiB before compiled code runs.
@@ -1974,10 +1990,11 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(usesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(usesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(usesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
-    ...(usesNet ? [`  call void @scr_net_install()`, `  call void @scr_net_dyn_install()`] : []),
-    ...(usesWebSocket && !usesNet ? [`  call void @scr_net_install()`] : []),
+    ...(usesNet || usesWebSocket || usesFetch
+      ? [`  call void @scr_net_install()`, `  call void @scr_net_dyn_install()`]
+      : []),
     ...(usesNetLookup ? [`  call void @scr_net_lookup_install()`] : []),
-    ...(usesHttp ? [`  call void @scr_http_dyn_install()`] : []),
+    ...(usesHttp || usesFetch ? [`  call void @scr_http_dyn_install()`] : []),
     ...(usesProxy ? [`  call void @scr_dyn_proxy_install()`] : []),
     ...(usesUrlPattern ? [`  call void @scr_urlpattern_install()`] : []),
     ...(usesDgram ? [`  call void @scr_dgram_install()`] : []),
@@ -3036,6 +3053,9 @@ export function emitLibDefs(
     const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : ty === "i64" ? "0" : "false";
     return `  store ${ty} ${zero}, ptr @${mangleGlobal(g.id)} ; ${llvmCommentText(g.name)}`;
   });
+  const libClassKeyCalls = classTypeKeyRegistrationLines(emitter);
+  if (libClassKeyCalls.length > 0)
+    out.push(`declare void @scr_dyn_typed_class_set_key(ptr, ptr)`, ``);
   out.push(
     `define void @${lib.initSymbol}() ${FN_ATTRS} {`,
     `entry:`,
@@ -3061,6 +3081,7 @@ export function emitLibDefs(
     ...(emitter.runtimeFeatures.assertIfErrorDyn === true
       ? [`  call void @scr_inspect_install()`]
       : []),
+    ...libClassKeyCalls,
     `  call void @${mangleFunction(emitter.mod.entry)}()`,
     `  call void @scr_library_check_exc()`,
     `  ret void`,

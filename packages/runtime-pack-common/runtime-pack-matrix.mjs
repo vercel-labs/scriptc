@@ -170,6 +170,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
       "nodeTest",
       // The stub resolver settles its promise results through the unit.
       "dnsResolve",
+      "inspPromise",
     ),
   ],
   // Promise statics with a foreign constructor (Promise.all.call(C, ...)):
@@ -252,6 +253,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // Worker programs link the symbol unit even without symbols of their own:
   // the Worker env option compares against worker_threads.SHARE_ENV.
   ["scr_symbol.c", any("symbol", "workers", "napi")],
+  ["scr_async_disposable.c", all("symbol", "dynAsync")],
   ["scr_bigint_assert.c", all("assert", "bigint")],
   ["scr_qs.c", "qs"],
   // The legacy url unit lowercases and normalizes through the regex unit
@@ -366,7 +368,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // query names (the link requirements pair dnsResolve with regex).
   ["scr_dns_resolve.c", all("dgram", "dnsResolve")],
   // Sockets as untyped values run over the dgram unit.
-  ["scr_dgram_dyn.c", all("dgram", "dgramDyn")],
+  ["scr_dgram_dyn.c", { all: ["dgram"], any: ["dgramDyn", "dc"] }],
   // TextEncoder and TextDecoder records boxed as untyped values.
   ["scr_text_codec_dyn.c", "textCodecDyn"],
   ["scr_watch.c", any("watch", "watchEvents")],

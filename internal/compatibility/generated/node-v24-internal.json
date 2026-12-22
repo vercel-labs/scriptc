@@ -19977,6 +19977,7 @@
           "tests/corpus/console-method-values.ts",
           "tests/corpus/console-native-value.js",
           "tests/corpus/console-object-value.ts",
+          "tests/corpus/console-table-dir-stored-members.ts",
           "tests/corpus/console-trace-output.cjs",
           "tests/corpus/stdout-patch-console-arguments.js",
           "tests/harness/console-trace.test.ts"
@@ -20141,7 +20142,8 @@
         "tests": [
           "tests/corpus/5096-console-assert-dir.ts",
           "tests/corpus/5095-console-count-group.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20195,7 +20197,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20223,7 +20226,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20286,7 +20290,8 @@
         "tests": [
           "tests/corpus/5096-console-assert-dir.ts",
           "tests/corpus/console-dir-show-hidden.ts",
-          "tests/corpus/5095-console-count-group.ts"
+          "tests/corpus/5095-console-count-group.ts",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20314,7 +20319,8 @@
         "tests": [
           "tests/corpus/5096-console-assert-dir.ts",
           "tests/corpus/console-dir-show-hidden.ts",
-          "tests/corpus/5095-console-count-group.ts"
+          "tests/corpus/5095-console-count-group.ts",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20377,7 +20383,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20405,7 +20412,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20433,7 +20441,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20530,7 +20539,8 @@
         "evidence": "compiler-feature:console.console.table",
         "tests": [
           "tests/corpus/5097-console-table.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -30691,6 +30701,7 @@
           "tests/corpus/2211-dc-trace-promise.cjs",
           "tests/corpus/2214-dc-bind-store.cjs",
           "tests/corpus/child-process-diagnostics-channel.cjs",
+          "tests/corpus/dc-http-net-udp-channels.ts",
           "tests/corpus/dc-non-als-bind-store.ts",
           "tests/corpus/dc-worker-crypto-sqlite-module.ts",
           "tests/corpus/diagnostics-channel-audit.cjs",
@@ -31324,8 +31335,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.client.request.created'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31347,8 +31361,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.client.request.start'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31370,8 +31387,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.client.request.error'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31393,8 +31413,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.client.response.finish'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32049,8 +32072,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'net.client.socket'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32072,8 +32098,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'net.server.socket'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32095,8 +32124,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'tracing:net.server.listen:asyncStart'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32118,8 +32150,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'tracing:net.server.listen:asyncEnd'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32141,8 +32176,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'tracing:net.server.listen:error'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32187,8 +32225,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'udp.socket'",
+        "tests": [
+          "tests/corpus/dc-http-net-udp-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -35321,6 +35362,7 @@
           "tests/corpus/web-stream-readable-untyped.mjs",
           "tests/corpus/worker-cpu-usage.ts",
           "tests/corpus/worker-port-closed-and-net-transfer-guard.ts",
+          "tests/corpus/worker-post-message-to-thread/main.ts",
           "tests/corpus/zlib-codec-invalid-params.cjs",
           "tests/corpus/zstd-compress.cjs",
           "tests/diagnostics/compat-absent-node-apis.ts",
@@ -43190,8 +43232,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_ERRORED"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_ERRORED",
+        "tests": [
+          "tests/corpus/worker-post-message-to-thread/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -43213,8 +43258,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_FAILED"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_FAILED",
+        "tests": [
+          "tests/corpus/worker-post-message-to-thread/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -43236,8 +43284,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_SAME_THREAD"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_SAME_THREAD",
+        "tests": [
+          "tests/corpus/worker-post-message-to-thread/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -43259,8 +43310,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_TIMEOUT"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_WORKER_MESSAGING_TIMEOUT",
+        "tests": [
+          "tests/corpus/worker-post-message-to-thread/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -45458,6 +45512,7 @@
           "tests/corpus/events-add-abort-listener.ts",
           "tests/corpus/events-capture-rejection-symbol.cjs",
           "tests/corpus/events-capture-rejection-symbol.ts",
+          "tests/corpus/events-emitter-async-resource.ts",
           "tests/corpus/events-erased-emit-args.ts",
           "tests/corpus/events-listener-scan-aliases.ts",
           "tests/corpus/events-listener-scan-any-name.ts",
@@ -45475,7 +45530,6 @@
           "tests/corpus/events-once-event-target.ts",
           "tests/corpus/events-once-node-event-target.ts",
           "tests/corpus/events-once-stream-data.ts",
-          "tests/diagnostics/compat-absent-node-apis.ts",
           "tests/diagnostics/events-once-fences.ts"
         ]
       },
@@ -47390,10 +47444,10 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:events.events.EventEmitterAsyncResource extends EventEmitter",
         "tests": [
-          "tests/diagnostics/compat-absent-node-apis.ts"
+          "tests/corpus/events-emitter-async-resource.ts"
         ]
       },
       "anchorSource": "exact"
@@ -47416,8 +47470,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:events"
+        "status": "supported",
+        "evidence": "compiler-feature:events.eventemitterasyncresource.emitDestroy",
+        "tests": [
+          "tests/corpus/events-emitter-async-resource.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -47439,8 +47496,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:events"
+        "status": "supported",
+        "evidence": "compiler-feature:events.asyncId",
+        "tests": [
+          "tests/corpus/events-emitter-async-resource.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -47462,8 +47522,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:events"
+        "status": "supported",
+        "evidence": "compiler-feature:events.asyncResource",
+        "tests": [
+          "tests/corpus/events-emitter-async-resource.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -47485,8 +47548,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:events"
+        "status": "supported",
+        "evidence": "compiler-feature:events.triggerAsyncId",
+        "tests": [
+          "tests/corpus/events-emitter-async-resource.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -47945,6 +48011,7 @@
           "tests/corpus/fs-statfs-family.ts",
           "tests/corpus/fs-stats-bigint-fields.ts",
           "tests/corpus/fs-stats-fields.ts",
+          "tests/corpus/fs-stats-instanceof.ts",
           "tests/corpus/fs-stats-member-tables.cjs",
           "tests/corpus/fs-stream-numeric-flags-instanceof-encoding.ts",
           "tests/corpus/fs-sync-dynamic-control.cjs",
@@ -54076,7 +54143,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-instanceof.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54129,7 +54197,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-instanceof.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54159,7 +54228,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-instanceof.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54189,7 +54259,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-instanceof.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54219,7 +54290,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-instanceof.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54249,7 +54321,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-instanceof.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54279,7 +54352,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-instanceof.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54309,7 +54383,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-instanceof.ts"
         ]
       },
       "anchorSource": "exact"
@@ -56687,6 +56762,7 @@
           "tests/corpus/webassembly-api.mjs",
           "tests/corpus/webassembly-dylink/main.mjs",
           "tests/corpus/webassembly-jsapi.mjs",
+          "tests/corpus/webassembly-prototype-methods.mjs",
           "tests/corpus/webassembly-spec-control/main.mjs",
           "tests/corpus/webassembly-spec-float/main.mjs",
           "tests/corpus/webassembly-spec-imports/main.mjs",
@@ -58322,6 +58398,7 @@
           "tests/corpus/webassembly-jsapi.mjs",
           "tests/corpus/webassembly-wpt-jsapi.mjs",
           "tests/corpus/webassembly-dylink/main.mjs",
+          "tests/corpus/webassembly-prototype-methods.mjs",
           "tests/corpus/webassembly-tag-exception.ts",
           "tests/corpus/webassembly-tag-exception-cycle.ts"
         ]
@@ -64488,6 +64565,7 @@
           "tests/corpus/http2-respond-with-file/main.ts",
           "tests/corpus/http2-response-informational.ts",
           "tests/corpus/http2-send-trailers-shapes.ts",
+          "tests/corpus/http2-sensitive-headers.ts",
           "tests/corpus/http2-server-close-late-stream.ts",
           "tests/corpus/http2-server-close.ts",
           "tests/corpus/http2-server-timeout-capture.ts",
@@ -64506,6 +64584,7 @@
           "tests/corpus/http2-stream-timeout-idle.ts",
           "tests/corpus/http2-stream-timeout-stalled.ts",
           "tests/corpus/http2-trailers.ts",
+          "tests/corpus/http2-unknown-protocol.ts",
           "tests/diagnostics/compat-absent-http2-members.ts"
         ]
       },
@@ -67636,8 +67715,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "supported",
+        "evidence": "compiler-feature:http2.'unknownProtocol'",
+        "tests": [
+          "tests/corpus/http2-unknown-protocol.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -67968,8 +68050,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "partial",
+        "evidence": "compiler-feature:http2.sensitiveHeaders",
+        "tests": [
+          "tests/corpus/http2-sensitive-headers.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -86695,6 +86780,8 @@
           "tests/corpus/process-deprecation-flags.cjs",
           "tests/corpus/process-env-computed-keys.js",
           "tests/corpus/process-env-dynamic-access.cjs",
+          "tests/corpus/process-execve-arguments.cjs",
+          "tests/corpus/process-execve-image-swap.ts",
           "tests/corpus/process-exit-argument.cjs",
           "tests/corpus/process-exit-event.mjs",
           "tests/corpus/process-exit-value-forms.cjs",
@@ -86749,6 +86836,7 @@
           "tests/corpus/stdio-write-errors.mjs",
           "tests/corpus/stdio-write-overrides.mjs",
           "tests/corpus/stdout-write-patch.ts",
+          "tests/corpus/worker-post-message-to-thread/main.ts",
           "tests/diagnostics/compat-absent-node-apis.ts",
           "tests/diagnostics/compat-absent-node-values.ts",
           "tests/fixtures/node-types/env-files.ts",
@@ -86953,10 +87041,10 @@
       "anchor": "event-workermessage",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:process.'workerMessage'",
         "tests": [
-          "tests/diagnostics/compat-absent-node-apis.ts"
+          "tests/corpus/worker-post-message-to-thread/main.ts"
         ]
       },
       "anchorSource": "exact"
@@ -87441,10 +87529,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:process.process.execve",
         "tests": [
-          "tests/diagnostics/compat-absent-node-apis.ts"
+          "tests/corpus/process-execve-image-swap.ts",
+          "tests/corpus/process-execve-arguments.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -89994,7 +90083,9 @@
         "evidence": "derived:descendants",
         "tests": [
           "tests/corpus/querystring-codec-matrix.ts",
+          "tests/corpus/querystring-codec-option-values.ts",
           "tests/corpus/querystring-runtime-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
           "tests/corpus/querystring-stringify-live-records.ts",
           "tests/corpus/querystring-stringify-live-values.js"
         ]
@@ -90025,7 +90116,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"
@@ -90054,7 +90147,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"
@@ -90083,7 +90178,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"
@@ -90112,7 +90209,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"
@@ -90141,7 +90240,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"
@@ -90170,7 +90271,9 @@
           "tests/corpus/querystring-codec-matrix.ts",
           "tests/corpus/querystring-runtime-values.js",
           "tests/corpus/querystring-stringify-live-records.ts",
-          "tests/corpus/querystring-stringify-live-values.js"
+          "tests/corpus/querystring-stringify-live-values.js",
+          "tests/corpus/querystring-separator-values.mjs",
+          "tests/corpus/querystring-codec-option-values.ts"
         ]
       },
       "anchorSource": "exact"
@@ -126637,6 +126740,7 @@
           "tests/corpus/worker-messageerror-events.ts",
           "tests/corpus/worker-messageerror-surface.ts",
           "tests/corpus/worker-performance.ts",
+          "tests/corpus/worker-post-message-to-thread/main.ts",
           "tests/corpus/worker-receive-closed-parent-port.mjs",
           "tests/corpus/worker-resource-limits-echo.ts",
           "tests/corpus/worker-share-env.ts"
@@ -128125,8 +128229,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:worker_threads"
+        "status": "partial",
+        "evidence": "compiler-feature:worker_threads.worker_threads.postMessageToThread",
+        "tests": [
+          "tests/corpus/worker-post-message-to-thread/main.ts"
+        ]
       },
       "anchorSource": "exact"
     },

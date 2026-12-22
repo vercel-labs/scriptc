@@ -2820,6 +2820,17 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
     },
     process: {
       loadEnvFile: { fn: "process.loadEnvFile", params: [DYN], result: VOID },
+      execve: {
+        fn: "process.execve",
+        params: [DYN, DYN, DYN],
+        result: VOID,
+        valueParams: [
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        valueLength: 1,
+      },
       // Every spelling of process.cwd as a value is this one function, which
       // reads the directory when it is called. Node's main thread wraps it
       // under the name "wrappedCwd"; a worker sees the unwrapped function,
@@ -3693,6 +3704,16 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "mkdtempResult.dispose",
       ],
       note: "the created temp directory plus its path, remove() and disposal hooks; the path is a string, so only the utf8 encoding is accepted",
+    },
+    // @scriptc/fs-dir lowers in lowerFsDirCall: descriptor-relative opens,
+    // listings and kind reads behind an internal module whose Node body never
+    // runs, so the surface is the four runtime calls themselves.
+    {
+      id: "node-builtin.fs.dirDescriptors",
+      kind: "node-builtin",
+      name: "@scriptc/fs-dir descriptor operations",
+      fns: ["fs.dirOpenNoFollow", "fs.dirOpenChild", "fs.dirNames", "fs.dirChildKind"],
+      note: "descriptor-relative open, child open, name listing and entry-kind read",
     },
     // ── the Date slice (lowerDateCall/lowerNew): statics, construction,
     // stored read-only values, calendar getters, and ISO formatting.

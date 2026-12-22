@@ -253,6 +253,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // Worker programs link the symbol unit even without symbols of their own:
   // the Worker env option compares against worker_threads.SHARE_ENV.
   ["scr_symbol.c", any("symbol", "workers", "napi")],
+  ["scr_async_disposable.c", all("symbol", "dynAsync")],
   ["scr_bigint_assert.c", all("assert", "bigint")],
   ["scr_qs.c", "qs"],
   // The legacy url unit lowercases and normalizes through the regex unit
@@ -367,7 +368,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // query names (the link requirements pair dnsResolve with regex).
   ["scr_dns_resolve.c", all("dgram", "dnsResolve")],
   // Sockets as untyped values run over the dgram unit.
-  ["scr_dgram_dyn.c", all("dgram", "dgramDyn")],
+  ["scr_dgram_dyn.c", { all: ["dgram"], any: ["dgramDyn", "dc"] }],
   // TextEncoder and TextDecoder records boxed as untyped values.
   ["scr_text_codec_dyn.c", "textCodecDyn"],
   ["scr_watch.c", any("watch", "watchEvents")],
@@ -452,6 +453,9 @@ function withBuildColumn(variants, id, feature, define) {
       id: other === "default" ? id : `${id}-${other}`,
       when: { ...when, [feature]: true },
       defines: [...defines, define],
+      ...(variants.find((v) => v.id === other)?.source
+        ? { source: variants.find((v) => v.id === other).source }
+        : {}),
     });
   }
   return variants;
@@ -467,6 +471,9 @@ function withJsObjectModel(variants) {
       id: `js-om${suffix}`,
       when: { ...when, jsObjectModel: true },
       defines: [...defines, "SCR_JS_OBJECT_MODEL"],
+      ...(variants.find((v) => v.id === id)?.source
+        ? { source: variants.find((v) => v.id === id).source }
+        : {}),
     });
   }
   return variants;
@@ -484,6 +491,14 @@ export function variantsFor(source) {
   // A full view holds an offset for every target field, so the NULL case is
   // unreachable in a program without a partial assertion.
   if (source === "scr_json.c") {
+    // The Proxy feature compiles the feature-gated implementation file; the
+    // default object stays canary's scr_json.c byte for byte.
+    variants.push({
+      id: "native-proxy",
+      when: { nativeProxy: true },
+      defines: ["SCR_NATIVE_PROXY"],
+      source: "scr_dyn_proxy.c",
+    });
     // A program that writes, defines or deletes one of a function's
     // inherited member names (`fn.call = f`, `Object.defineProperty(fn,
     // "bind", …)`, `delete fn.apply`) keeps the own data property JS

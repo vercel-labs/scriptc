@@ -116,6 +116,7 @@ export function executableLinkFeatures(
     assert: features.assert,
     inspect: features.inspect,
     dynInvoke: features.dynInvoke || features.fsWebStream || features.fsOpenAsBlob || jsObjectModel,
+    ...(features.nativeProxy ? { nativeProxy: true } : {}),
     dc: features.dc,
     dynAsync: features.dynAsync,
     ...(features.promiseGeneric ? { promiseGeneric: true } : {}),
@@ -194,7 +195,8 @@ export function executableLinkFeatures(
       features.symbol ||
       features.fsWebStream ||
       features.inspectFunctionValue === true ||
-      features.utilPromisify === true,
+      features.utilPromisify === true ||
+      features.http2,
     ...(features.fsOpenAsBlob ? { fsOpenAsBlob: true } : {}),
     bigint: features.bigint,
     ...(features.bigstats || features.fsOpenAsBlob ? { bigstats: true } : {}),
@@ -232,6 +234,11 @@ export function executableLinkFeatures(
     x509: features.x509 || features.tls,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    // The Proxy runtime's descriptor and set unit (scr_dyn_proxy_ops.c): the
+    // emitted start-up installs its table, and the object model's object
+    // spread and own-key enumeration reach a Proxy through it. A program that
+    // compiles Proxy natively links the table too, whose entries are the same
+    // native entry points the object model calls directly.
     ...(features.proxy ? { proxy: true } : {}),
     ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),

@@ -1,35 +1,44 @@
-webassembly-fences.ts:10:21 - error SC2020: 'WebAssembly.instantiateStreaming' is not supported yet: scriptc implements WebAssembly.compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, and the error classes over modules translated at build time, but not this part of the API
+webassembly-fences.ts:11:21 - error SC2020: 'WebAssembly.instantiateStreaming' is not supported yet: scriptc implements WebAssembly.compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
 
-   9 |   console.log(WebAssembly.Module.imports(module).length);
-  10 |   const streaming = WebAssembly.instantiateStreaming;
+  10 |   console.log(WebAssembly.Module.imports(module).length);
+  11 |   const streaming = WebAssembly.instantiateStreaming;
      |                     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  11 |   console.log(streaming);
+  12 |   console.log(streaming);
 
   hint: the streaming functions read as values, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)
 
-webassembly-fences.ts:12:16 - error SC2020: 'WebAssembly.Module' is not supported yet: scriptc implements WebAssembly.compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, and the error classes over modules translated at build time, but not this part of the API
+webassembly-fences.ts:13:16 - error SC2020: 'WebAssembly.Module' is not supported yet: scriptc implements WebAssembly.compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
 
-  11 |   console.log(streaming);
-  12 |   const Ctor = WebAssembly.Module;
+  12 |   console.log(streaming);
+  13 |   const Ctor = WebAssembly.Module;
      |                ^~~~~~~~~~~~~~~~~~
-  13 |   console.log(Ctor);
+  14 |   console.log(Ctor);
 
   hint: the streaming functions read as values, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)
 
-webassembly-fences.ts:14:18 - error SC2020: 'WebAssembly.Memory' is not supported yet: scriptc implements WebAssembly.compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, and the error classes over modules translated at build time, but not this part of the API
+webassembly-fences.ts:15:18 - error SC2020: 'WebAssembly.Memory' is not supported yet: scriptc implements WebAssembly.compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
 
-  13 |   console.log(Ctor);
-  14 |   const Memory = WebAssembly.Memory;
+  14 |   console.log(Ctor);
+  15 |   const Memory = WebAssembly.Memory;
      |                  ^~~~~~~~~~~~~~~~~~
-  15 |   console.log(new Memory({ initial: 1 }));
+  16 |   console.log(new Memory({ initial: 1 }));
 
   hint: the streaming functions read as values, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)
 
-webassembly-fences.ts:19:19 - error SC2020: 'WebAssembly.Global.prototype.valueOf' is not supported yet: scriptc implements WebAssembly.compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, and the error classes over modules translated at build time, but not this part of the API
+webassembly-fences.ts:17:18 - error SC2020: 'WebAssembly.Memory.prototype.buffer' is not supported yet: scriptc implements WebAssembly.compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
 
-  18 |   // prototype is a separate surface and refuses here.
-  19 |   const valueOf = WebAssembly.Global.prototype.valueOf;
-     |                   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  20 |   console.log(valueOf.call(undefined));
+  16 |   console.log(new Memory({ initial: 1 }));
+  17 |   const buffer = WebAssembly.Memory.prototype.buffer;
+     |                  ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  18 |   console.log(buffer);
+
+  hint: the streaming functions read as values, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)
+
+webassembly-fences.ts:19:15 - error SC2020: 'WebAssembly.Table.prototype' is not supported yet: scriptc implements WebAssembly.compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API
+
+  18 |   console.log(buffer);
+  19 |   console.log(WebAssembly.Table.prototype);
+     |               ^~~~~~~~~~~~~~~~~~~~~~~~~~~
+  20 | }
 
   hint: the streaming functions read as values, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)

@@ -423,23 +423,18 @@ static ScrSecureCtx *scr_tls_secure_context_new(const char *cert, size_t cert_le
   c->max_version = 13;
   /* An absent cert or key (the empty context createSecureContext() makes)
    * is not parsed: the PEM parser rejects zero-length input. */
-  int r = 0;
-  if (cert_len > 0) {
-    r = scr_tls_parse_crt(&c->cert, cert, cert_len);
-    if (r != 0) scr_tls_cert_undecodable();
-  }
-  if ((cert_len > 0 && r != 0) ||
-      (key_len > 0 && !scr_tls_key_option(&c->pk, key, key_len, passphrase))) {
-    mbedtls_x509_crt_free(&c->cert);
-    mbedtls_x509_crt_free(&c->ca);
-    mbedtls_pk_free(&c->pk);
-    free(c);
-    return NULL;
-  }
 #ifdef SCR_RC_AUDIT
   scr_live_secure_ctx++;
 #endif
+  if (cert_len > 0 && scr_tls_parse_crt(&c->cert, cert, cert_len) != 0) {
+    scr_tls_cert_undecodable();
+    goto fail;
+  }
+  if (key_len > 0 && !scr_tls_key_option(&c->pk, key, key_len, passphrase)) goto fail;
   return c;
+fail:
+  scr_secure_ctx_release(c);
+  return NULL;
 }
 
 ScrSecureCtx *scr_tls_create_secure_context(const char *cert, size_t cert_len,
@@ -679,6 +674,7 @@ typedef struct ScrTlsSrv {
   ScrNetNativeConnFn h2_conn;
   void *h2_ctx;
   void (*h2_ctx_free)(void *);
+  void (*h2_unknown)(void *h2_ctx, ScrNetSocket *sock);
   /* SNI: the JS SNICallback (owned, nullable) and the emitted answer
    * thunk that becomes each minted answer closure's fn */
   ScrClosure *sni_cb;
@@ -802,6 +798,8 @@ static void scr_tls_srv_session_tickets(ScrTlsSrv *s) {
 #endif
 }
 
+static void scr_tls_srv_release(ScrTlsSrv *s);
+
 static ScrTlsSrv *scr_tls_srv_new(const char *cert, size_t cert_len, const char *key,
                                    size_t key_len, bool alpn_http11) {
   scr_tls_rng_init();
@@ -824,11 +822,7 @@ static ScrTlsSrv *scr_tls_srv_new(const char *cert, size_t cert_len, const char 
     if (r != 0) scr_tls_bad_material("certificate", r);
   }
   if (have_key && !scr_tls_key_option(&s->pk, key, key_len, NULL)) {
-    mbedtls_ssl_config_free(&s->conf);
-    mbedtls_x509_crt_free(&s->cert);
-    mbedtls_x509_crt_free(&s->ca);
-    mbedtls_pk_free(&s->pk);
-    free(s);
+    scr_tls_srv_release(s);
     return NULL;
   }
   if (mbedtls_ssl_config_defaults(&s->conf, MBEDTLS_SSL_IS_SERVER,
@@ -4657,6 +4651,8 @@ static void scr_tls_on_established(void *tctx) {
     } else if (t->srv->inner_conn != NULL &&
                (alpn == NULL || strcmp(alpn, "http/1.1") == 0)) {
       t->srv->inner_conn(t->srv->inner_ctx, t->sock);
+    } else if (t->srv->h2_unknown != NULL) {
+      t->srv->h2_unknown(t->srv->h2_ctx, t->sock);
     } else {
       scr_net_sock_transport_error(t->sock, NULL);
     }
@@ -4820,15 +4816,11 @@ static ScrNetServer *scr_tls_create_server_alpn(const char *cert, size_t cert_le
                                                 void *sni_answer_fn,
                                                 const ScrTlsClientAuth *auth /*nullable*/) {
   ScrTlsSrv *srv = scr_tls_srv_new(cert, cert_len, key, key_len, false);
-  if (srv == NULL) {
-    scr_closure_release(handler);
-    scr_tls_alpn_free(alpn);
-    scr_closure_release(sni_cb);
-    return NULL;
-  }
+  if (srv == NULL) goto fail;
   scr_tls_srv_client_auth(srv, auth);
   if (sni_cb != NULL) {
     srv->sni_cb = sni_cb; /* moves; released with srv */
+    sni_cb = NULL;
     srv->sni_answer_fn = sni_answer_fn;
   }
   /* The SNI callback runs for every server: it records the requested name
@@ -4839,17 +4831,15 @@ static ScrNetServer *scr_tls_create_server_alpn(const char *cert, size_t cert_le
   if (!scr_tls_conf_versions(&srv->conf, min_version, max_version)) {
     /* Node's server then fails every handshake; nothing here models
      * that, so it stays a refusal. */
-    scr_tls_srv_release(srv);
-    scr_closure_release(handler);
-    scr_tls_alpn_free(alpn);
     scr_tls_opt_fence("tls.createServer", "maxVersion",
                       "a version range with neither TLSv1.2 nor TLSv1.3 has no lowering");
-    return NULL;
+    goto fail;
   }
   if (alpn != NULL) {
     /* mbedTLS picks the first of these the client offers (Node's server
      * preference) and sends no_application_protocol when it offers none. */
     srv->alpn = alpn;
+    alpn = NULL;
     mbedtls_ssl_conf_alpn_protocols(&srv->conf, (const char **)srv->alpn);
   }
   /* The handler is Node's 'secureConnection': it rides the handshake's
@@ -4861,6 +4851,12 @@ static ScrNetServer *scr_tls_create_server_alpn(const char *cert, size_t cert_le
   scr_net_server_defer_connections(s);
   if (handler != NULL) scr_net_server_on_secure_connection(s, handler, fn, false);
   return s;
+fail:
+  scr_tls_srv_release(srv);
+  scr_closure_release(handler);
+  scr_tls_alpn_free(alpn);
+  scr_closure_release(sni_cb);
+  return NULL;
 }
 
 ScrNetServer *scr_tls_create_server(const char *cert, size_t cert_len, const char *key,
@@ -5791,55 +5787,50 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   ScrBytes *ca = NULL;
   ScrBytes *own_cert = NULL, *own_key = NULL;
   ScrStr *servername = NULL;
-  bool ok = true;
+  char **alpn = NULL;
+  ScrBytes *crl = NULL;
+  ScrTlsCli *cli = NULL;
+  ScrStr *key = NULL;
+  ScrHttpClientReq *req = NULL;
   if (rec != NULL && rec->kind == SCR_DYN_OBJ) {
-    for (size_t i = 0; ok && SCR_HTTPS_REQ_FENCED_OPTIONS[i] != NULL; i++) {
-      const char *key = SCR_HTTPS_REQ_FENCED_OPTIONS[i];
-      const ScrDyn *v = scr_dyn_obj_get(rec, key, strlen(key));
+    for (size_t i = 0; SCR_HTTPS_REQ_FENCED_OPTIONS[i] != NULL; i++) {
+      const char *name = SCR_HTTPS_REQ_FENCED_OPTIONS[i];
+      const ScrDyn *v = scr_dyn_obj_get(rec, name, strlen(name));
       if (v != NULL && scr_tls_dyn_truthy(v)) {
-        scr_http_req_opts_fence("https.request", key,
+        scr_http_req_opts_fence("https.request", name,
                                 "rejectUnauthorized, ca, servername, cert, and key are the supported TLS options");
-        ok = false;
+        goto done;
       }
     }
-    const ScrDyn *r = ok ? scr_dyn_obj_get(rec, "rejectUnauthorized", 18) : NULL;
+    const ScrDyn *r = scr_dyn_obj_get(rec, "rejectUnauthorized", 18);
     if (r != NULL && r->kind == SCR_DYN_BOOL && !r->v.b) reject = false;
-    const ScrDyn *c = ok ? scr_dyn_obj_get(rec, "ca", 2) : NULL;
+    const ScrDyn *c = scr_dyn_obj_get(rec, "ca", 2);
     if (c != NULL && c->kind != SCR_DYN_UNDEF && c->kind != SCR_DYN_NULL) {
-      ok = scr_tls_ca_dyn(c, "an https.request 'ca' option", &ca);
+      if (!scr_tls_ca_dyn(c, "an https.request 'ca' option", &ca)) goto done;
     }
-    const ScrDyn *oc = ok ? scr_dyn_obj_get(rec, "cert", 4) : NULL;
+    const ScrDyn *oc = scr_dyn_obj_get(rec, "cert", 4);
     if (oc != NULL && oc->kind != SCR_DYN_UNDEF && oc->kind != SCR_DYN_NULL) {
       own_cert = scr_tls_pem_dyn(oc, "an https.request 'cert' option", false);
-      if (own_cert == NULL) ok = false;
+      if (own_cert == NULL) goto done;
     }
-    const ScrDyn *ok_ = ok ? scr_dyn_obj_get(rec, "key", 3) : NULL;
-    if (ok_ != NULL && ok_->kind != SCR_DYN_UNDEF && ok_->kind != SCR_DYN_NULL) {
-      own_key = scr_tls_pem_dyn(ok_, "an https.request 'key' option", false);
-      if (own_key == NULL) ok = false;
+    const ScrDyn *key_opt = scr_dyn_obj_get(rec, "key", 3);
+    if (key_opt != NULL && key_opt->kind != SCR_DYN_UNDEF && key_opt->kind != SCR_DYN_NULL) {
+      own_key = scr_tls_pem_dyn(key_opt, "an https.request 'key' option", false);
+      if (own_key == NULL) goto done;
     }
-    if (ok && (own_cert == NULL) != (own_key == NULL)) {
+    if ((own_cert == NULL) != (own_key == NULL)) {
       scr_http_req_opts_fence("https.request", own_cert != NULL ? "cert" : "key",
                               "a client certificate lowers with both cert and key");
-      ok = false;
+      goto done;
     }
-    const ScrDyn *sn = ok ? scr_dyn_obj_get(rec, "servername", 10) : NULL;
+    const ScrDyn *sn = scr_dyn_obj_get(rec, "servername", 10);
     if (sn != NULL && sn->kind != SCR_DYN_UNDEF && sn->kind != SCR_DYN_NULL) {
       if (sn->kind != SCR_DYN_STR) {
         scr_dyn_prop_type_fail("options.servername", "of type string", sn);
-        ok = false;
-      } else {
-        servername = scr_str_retain(sn->v.str);
+        goto done;
       }
+      servername = scr_str_retain(sn->v.str);
     }
-  }
-  if (!ok) {
-    if (ca) scr_bytes_release(ca);
-    scr_bytes_release(own_cert);
-    scr_bytes_release(own_key);
-    scr_http_req_opts_free(&o);
-    if (cb) scr_closure_release(cb);
-    return NULL;
   }
   const char *ca_data = scr_tls_ca_data(ca);
   size_t ca_len = ca ? ca->len : 0;
@@ -5847,28 +5838,11 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
    * the request's connection; the helpers tls.connect uses read and
    * validate them with the same errors. */
   int min_version = 12, max_version = 13;
-  if (!scr_tls_versions_dyn(rec, &min_version, &max_version, "https.request")) {
-    if (ca) scr_bytes_release(ca);
-    scr_bytes_release(own_cert);
-    scr_bytes_release(own_key);
-    if (servername != NULL) scr_str_release(servername);
-    scr_http_req_opts_free(&o);
-    if (cb) scr_closure_release(cb);
-    return NULL;
-  }
-  char **alpn = NULL;
+  if (!scr_tls_versions_dyn(rec, &min_version, &max_version, "https.request")) goto done;
   const ScrDyn *alpn_opt =
       rec != NULL && rec->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(rec, "ALPNProtocols", 13) : NULL;
-  if (alpn_opt != NULL && alpn_opt->kind != SCR_DYN_UNDEF && !scr_tls_alpn_dyn(alpn_opt, &alpn)) {
-    if (ca) scr_bytes_release(ca);
-    scr_bytes_release(own_cert);
-    scr_bytes_release(own_key);
-    if (servername != NULL) scr_str_release(servername);
-    scr_http_req_opts_free(&o);
-    if (cb) scr_closure_release(cb);
-    return NULL;
-  }
-  ScrBytes *crl = NULL;
+  if (alpn_opt != NULL && alpn_opt->kind != SCR_DYN_UNDEF && !scr_tls_alpn_dyn(alpn_opt, &alpn))
+    goto done;
   const ScrDyn *crl_opt =
       rec != NULL && rec->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(rec, "crl", 3) : NULL;
   /* null reads as absent, as it does to Node (a falsy crl adds none). An
@@ -5890,21 +5864,11 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
     if (!crl_empty_list && (crl == NULL || !scr_tls_crl_valid(crl))) {
       static const char msg[] = "Failed to parse CRL";
       scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_CRYPTO_OPERATION_FAILED");
-      scr_bytes_release(crl);
-      scr_tls_alpn_free(alpn);
-      if (ca) scr_bytes_release(ca);
-      scr_bytes_release(own_cert);
-      scr_bytes_release(own_key);
-      if (servername != NULL) scr_str_release(servername);
-      scr_http_req_opts_free(&o);
-      if (cb) scr_closure_release(cb);
-      return NULL;
+      goto done;
     }
   }
-  ScrTlsCli *cli =
-      scr_tls_cli_new2(o.host, reject, ca_data, ca_len, scr_tls_crl_data(crl),
-                       crl != NULL ? crl->len : 0, false);
-  scr_bytes_release(crl);
+  cli = scr_tls_cli_new2(o.host, reject, ca_data, ca_len, scr_tls_crl_data(crl),
+                         crl != NULL ? crl->len : 0, false);
   if (servername != NULL) scr_tls_cli_set_servername(cli, servername);
   if (alpn != NULL) {
     cli->alpn = alpn;
@@ -5914,31 +5878,14 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   if (!scr_tls_conf_versions(&cli->conf, min_version, max_version)) {
     scr_tls_opt_fence("https.request", "maxVersion",
                       "a version range with neither TLSv1.2 nor TLSv1.3 has no lowering");
-    scr_tls_cli_free(cli);
-    if (ca) scr_bytes_release(ca);
-    scr_bytes_release(own_cert);
-    scr_bytes_release(own_key);
-    if (servername != NULL) scr_str_release(servername);
-    scr_http_req_opts_free(&o);
-    if (cb) scr_closure_release(cb);
-    return NULL;
+    goto done;
   }
-  ScrStr *key = scr_tls_key_conn(
+  key = scr_tls_key_conn(
       scr_tls_key_inert(scr_tls_pool_key(o.host, reject, ca_data, ca_len, servername), rec),
       rec);
   if (own_cert != NULL) {
     /* Node's agent keys pooled sockets by the client certificate too */
-    if (!scr_tls_cli_set_own(cli, own_cert, own_key, NULL)) {
-      scr_str_release(key);
-      scr_tls_cli_free(cli);
-      if (ca) scr_bytes_release(ca);
-      scr_bytes_release(own_cert);
-      scr_bytes_release(own_key);
-      if (servername != NULL) scr_str_release(servername);
-      scr_http_req_opts_free(&o);
-      if (cb) scr_closure_release(cb);
-      return NULL;
-    }
+    if (!scr_tls_cli_set_own(cli, own_cert, own_key, NULL)) goto done;
     uint64_t h = 1469598103934665603ull;
     for (size_t i = 0; i < own_cert->len; i++) h = (h ^ own_cert->data[i]) * 1099511628211ull;
     for (size_t i = 0; i < own_key->len; i++) h = (h ^ own_key->data[i]) * 1099511628211ull;
@@ -5949,17 +5896,24 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
     scr_str_release(tail);
     scr_str_release(key);
     key = keyed;
-    scr_bytes_release(own_cert);
-    scr_bytes_release(own_key);
   }
-  scr_str_release(servername);
-  ScrHttpClientReq *req = scr_http_req_opts_send(&o, auto_end, cb, fn, add_abort,
-                                                 &scr_tls_cli_wrap, cli, key);
-  scr_str_release(key);
+  ScrClosure *send_cb = cb;
+  cb = NULL;
+  req = scr_http_req_opts_send(&o, auto_end, send_cb, fn, add_abort,
+                               &scr_tls_cli_wrap, cli, key);
   /* a constructor check threw before any socket took the config */
-  if (req == NULL) scr_tls_cli_free(cli);
-  if (ca) scr_bytes_release(ca);
+  if (req != NULL) cli = NULL;
+done:
+  scr_str_release(key);
+  if (cli != NULL) scr_tls_cli_free(cli);
+  scr_str_release(servername);
+  scr_bytes_release(ca);
+  scr_bytes_release(own_cert);
+  scr_bytes_release(own_key);
+  scr_tls_alpn_free(alpn);
+  scr_bytes_release(crl);
   scr_http_req_opts_free(&o);
+  if (cb) scr_closure_release(cb);
   return req;
 }
 
@@ -6305,31 +6259,31 @@ static bool scr_tls_srv_opt_member(const ScrDynProp *e, const ScrDyn *v, bool de
 static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrBytes **cert_out,
                                      ScrBytes **key_out, ScrStr **pass_out, bool server_ok,
                                      bool versions_ok, ScrTlsClientAuth *auth) {
-  if (opts != NULL && opts->kind == SCR_DYN_TYPED_REF) {
-    /* a typed record (an options binding): its fields, as a plain object */
-    ScrDyn *plain = scr_dyn_typed_ref_materialize(opts);
-    if (plain == NULL) {
-      *cert_out = NULL;
-      *key_out = NULL;
-      if (pass_out != NULL) *pass_out = NULL;
-      return false;
-    }
-    bool ok = scr_tls_srv_opts_walk_ex(plain, api, cert_out, key_out, pass_out, server_ok,
-                                       versions_ok, auth);
-    scr_dyn_release(plain);
-    return ok;
-  }
   *cert_out = NULL;
   *key_out = NULL;
   if (pass_out != NULL) *pass_out = NULL;
   if (auth != NULL)
     *auth = (ScrTlsClientAuth){.request = false, .reject = true, .reject_seen = false,
                                .reject_truthy = false, .ca = NULL};
+  if (opts != NULL && opts->kind == SCR_DYN_TYPED_REF) {
+    /* a typed record (an options binding): its fields, as a plain object */
+    ScrDyn *plain = scr_dyn_typed_ref_materialize(opts);
+    if (plain == NULL) return false;
+    bool ok = scr_tls_srv_opts_walk_ex(plain, api, cert_out, key_out, pass_out, server_ok,
+                                       versions_ok, auth);
+    scr_dyn_release(plain);
+    return ok;
+  }
+  size_t member_count = 0;
+  char **member_keys = NULL;
+  size_t *member_lens = NULL;
+  bool *member_defined = NULL;
+  bool ok = false;
   if (opts == NULL || opts->kind != SCR_DYN_OBJ) {
     scr_dyn_arg_type_fail("options", "of type object", opts ? opts : scr_dyn_undefined());
-    return false;
+    goto done;
   }
-  if (!scr_tls_opts_validate(opts)) return false; /* Node's typed errors first */
+  if (!scr_tls_opts_validate(opts)) goto done; /* Node's typed errors first */
   /* Node's Server constructor rejects the ALPN callback and protocol list
    * together before it builds its own context. */
   if (server_ok) {
@@ -6342,20 +6296,17 @@ static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrByt
           "The ALPNCallback and ALPNProtocols TLS options are mutually exclusive";
       scr_throw_error_msg_code(SCR_ERR_TYPE, msg, sizeof msg - 1,
                                "ERR_TLS_ALPN_CALLBACK_WITH_PROTOCOLS");
-      return false;
+      goto done;
     }
   }
-  if (!scr_tls_dhparam_validate(opts)) return false;
+  if (!scr_tls_dhparam_validate(opts)) goto done;
   /* Snapshot the member names before any getter runs. A getter may delete an
    * earlier member, and the delete compacts the record: an index taken
    * across the getter calls would then skip the member that slid into place
    * (a requestCert could go unread). The walk classifies the snapshot, reads
    * the value-bearing members by name in Node's order, and refuses the
    * construction when a getter removed one of them. */
-  size_t member_count = scr_dyn_obj_count(opts);
-  char **member_keys = NULL;
-  size_t *member_lens = NULL;
-  bool *member_defined = NULL;
+  member_count = scr_dyn_obj_count(opts);
   if (member_count > 0) {
     member_keys = calloc(member_count, sizeof *member_keys);
     member_lens = calloc(member_count, sizeof *member_lens);
@@ -6377,8 +6328,7 @@ static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrByt
   }
   static const char *const VALUE_OPTS[] = { "ca", "cert", "key", "passphrase", "requestCert",
                                             "rejectUnauthorized", NULL };
-  bool ok = true;
-  for (size_t i = 0; ok && i < member_count; i++) {
+  for (size_t i = 0; i < member_count; i++) {
     bool value_opt = false;
     for (size_t k = 0; VALUE_OPTS[k] != NULL; k++)
       if (strcmp(member_keys[i], VALUE_OPTS[k]) == 0) value_opt = true;
@@ -6386,80 +6336,78 @@ static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrByt
     ScrDynProp e = {.key = member_keys[i], .key_len = member_lens[i]};
     if (!scr_tls_srv_opt_member(&e, NULL, member_defined[i], api, server_ok, versions_ok, cert_out,
                                 key_out, pass_out, auth))
-      ok = false;
+      goto done;
   }
-  for (size_t i = 0; ok && VALUE_OPTS[i] != NULL; i++) {
+  for (size_t i = 0; VALUE_OPTS[i] != NULL; i++) {
     ScrDyn *v = scr_dyn_obj_read(opts, VALUE_OPTS[i], strlen(VALUE_OPTS[i]));
-    if (v == NULL) { ok = false; break; } /* a getter threw */
+    if (v == NULL) goto done; /* a getter threw */
     ScrDynProp e = {.key = VALUE_OPTS[i], .key_len = strlen(VALUE_OPTS[i])};
-    if (!scr_tls_srv_opt_member(&e, v, v->kind != SCR_DYN_UNDEF, api, server_ok, versions_ok,
-                                cert_out, key_out, pass_out, auth))
-      ok = false;
+    bool member_ok = scr_tls_srv_opt_member(&e, v, v->kind != SCR_DYN_UNDEF, api, server_ok,
+                                            versions_ok, cert_out, key_out, pass_out, auth);
     scr_dyn_release(v);
+    if (!member_ok) goto done;
   }
   /* A getter that deletes one of the certificate members while the walk runs
    * would weaken the server (an unread requestCert reads as absent): refuse
    * the construction instead of quietly changing it. */
-  if (ok) {
-    for (size_t i = 0; ok && VALUE_OPTS[i] != NULL; i++) {
-      bool listed = false;
-      for (size_t k = 0; k < member_count; k++)
-        if (member_lens[k] == strlen(VALUE_OPTS[i]) &&
-            memcmp(member_keys[k], VALUE_OPTS[i], member_lens[k]) == 0)
-          listed = true;
-      if (listed && scr_dyn_obj_index_of(opts, VALUE_OPTS[i], strlen(VALUE_OPTS[i])) == SIZE_MAX) {
-        static const char msg[] =
-            "the https.createServer options record changed while its members were read";
-        scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-        ok = false;
-      }
+  for (size_t i = 0; VALUE_OPTS[i] != NULL; i++) {
+    bool listed = false;
+    for (size_t k = 0; k < member_count; k++)
+      if (member_lens[k] == strlen(VALUE_OPTS[i]) &&
+          memcmp(member_keys[k], VALUE_OPTS[i], member_lens[k]) == 0)
+        listed = true;
+    if (listed && scr_dyn_obj_index_of(opts, VALUE_OPTS[i], strlen(VALUE_OPTS[i])) == SIZE_MAX) {
+      static const char msg[] =
+          "the https.createServer options record changed while its members were read";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
+      goto done;
     }
   }
   /* A documented TLS option inherited from the record's prototype is
    * supported only for the certificate members read by name above; an
    * unsupported one (an inherited `crl`, say) would otherwise be ignored.
    * Refuse those instead. */
-  if (ok && opts->prototype != NULL) {
-    for (size_t k = 0; ok && SCR_TLS_SRV_FENCED_OPTIONS[k] != NULL; k++) {
+  if (opts->prototype != NULL) {
+    for (size_t k = 0; SCR_TLS_SRV_FENCED_OPTIONS[k] != NULL; k++) {
       const char *name = SCR_TLS_SRV_FENCED_OPTIONS[k];
       size_t len = strlen(name);
       if (scr_dyn_obj_index_of(opts, name, len) != SIZE_MAX) continue; /* own: classified above */
       ScrDyn *v = scr_dyn_obj_read(opts, name, len);
-      if (v == NULL) { ok = false; break; } /* a getter threw */
-      if (v->kind != SCR_DYN_UNDEF) {
+      if (v == NULL) goto done; /* a getter threw */
+      bool fenced = v->kind != SCR_DYN_UNDEF;
+      if (fenced) {
         scr_tls_opt_fence(api, name,
                           "cert and key (PEM strings or Buffers) are the honestly-implemented members of a runtime options record");
-        ok = false;
       }
       scr_dyn_release(v);
+      if (fenced) goto done;
     }
-    if (ok && scr_dyn_obj_index_of(opts, "SNICallback", 11) == SIZE_MAX) {
+    if (scr_dyn_obj_index_of(opts, "SNICallback", 11) == SIZE_MAX) {
       ScrDyn *v = scr_dyn_obj_read(opts, "SNICallback", 11);
-      if (v == NULL) {
-        ok = false;
-      } else {
-        if (v->kind != SCR_DYN_UNDEF) {
-          scr_tls_opt_fence(api, "SNICallback",
-                            "SNICallback lowers only on http2.createSecureServer({ allowHTTP1: true, ... }) with a literal options object");
-          ok = false;
-        }
-        scr_dyn_release(v);
+      if (v == NULL) goto done;
+      bool fenced = v->kind != SCR_DYN_UNDEF;
+      if (fenced) {
+        scr_tls_opt_fence(api, "SNICallback",
+                          "SNICallback lowers only on http2.createSecureServer({ allowHTTP1: true, ... }) with a literal options object");
       }
+      scr_dyn_release(v);
+      if (fenced) goto done;
     }
   }
-  for (size_t i = 0; i < member_count; i++) free(member_keys[i]);
-  free(member_keys);
-  free(member_lens);
-  free(member_defined);
-  if (ok && strcmp(api, "tls.createSecureContext") != 0 &&
-      (*cert_out == NULL || *key_out == NULL)) {
+  if (strcmp(api, "tls.createSecureContext") != 0 && (*cert_out == NULL || *key_out == NULL)) {
     ScrJsonBuf b;
     scr_jb_init(&b);
     scr_jb_puts(&b, api);
     scr_jb_puts(&b, " without both cert and key has no static lowering — the supported options are { cert, key } (PEM strings or Buffers)");
     { ScrStr *refused = scr_jb_finish(&b); scr_throw_error_msg_code(SCR_ERR_ERROR, refused->data, refused->len, "SC2020"); scr_str_release(refused); }
-    ok = false;
+    goto done;
   }
+  ok = true;
+done:
+  for (size_t i = 0; i < member_count; i++) free(member_keys[i]);
+  free(member_keys);
+  free(member_lens);
+  free(member_defined);
   if (!ok) {
     scr_bytes_release(*cert_out);
     scr_bytes_release(*key_out);
@@ -6502,32 +6450,28 @@ ScrSecureCtx *scr_tls_create_secure_context_dyn(const ScrDyn *opts /*borrowed*/)
   ScrSecureCtx *c = scr_tls_secure_context_new(
       cert != NULL ? (const char *)cert->data : NULL, cert != NULL ? cert->len : 0,
       key != NULL ? (const char *)key->data : NULL, key != NULL ? key->len : 0, pass);
-  scr_str_release(pass);
-  if (c == NULL) {
-    scr_bytes_release(cert);
-    scr_bytes_release(key);
-    scr_bytes_release(auth.ca);
-    return NULL;
-  }
-  c->min_version = min_version;
-  c->max_version = max_version;
-  if (auth.ca != NULL) {
-    /* kept for sockets created from the context (a TLSSocket's
-     * secureContext); an SNI answer's chain comes from the server's
-     * context in OpenSSL, so the answer's ca is not used there */
-    if (auth.ca->len > 0) {
-      int r = scr_tls_parse_ca_bundle(&c->ca, (const char *)auth.ca->data, auth.ca->len);
-      /* Node's secure-context CA store ignores a certificate OpenSSL cannot
-       * parse; mbedTLS keeps the ones it parsed and reports a positive
-       * count, so only a hard failure clears the store. */
-      if (r < 0) {
-        mbedtls_x509_crt_free(&c->ca);
-        mbedtls_x509_crt_init(&c->ca);
+  if (c != NULL) {
+    c->min_version = min_version;
+    c->max_version = max_version;
+    if (auth.ca != NULL) {
+      /* kept for sockets created from the context (a TLSSocket's
+       * secureContext); an SNI answer's chain comes from the server's
+       * context in OpenSSL, so the answer's ca is not used there */
+      if (auth.ca->len > 0) {
+        int r = scr_tls_parse_ca_bundle(&c->ca, (const char *)auth.ca->data, auth.ca->len);
+        /* Node's secure-context CA store ignores a certificate OpenSSL cannot
+         * parse; mbedTLS keeps the ones it parsed and reports a positive
+         * count, so only a hard failure clears the store. */
+        if (r < 0) {
+          mbedtls_x509_crt_free(&c->ca);
+          mbedtls_x509_crt_init(&c->ca);
+        }
       }
+      c->has_ca = true;
     }
-    c->has_ca = true;
-    scr_bytes_release(auth.ca);
   }
+  scr_str_release(pass);
+  scr_bytes_release(auth.ca);
   scr_bytes_release(cert);
   scr_bytes_release(key);
   return c;
@@ -6561,33 +6505,28 @@ ScrNetServer *scr_tls_create_server_dyn(const ScrDyn *opts /*borrowed*/,
                                          ScrClosure *handler /*moves, nullable*/,
                                          ScrNetConnFn fn) {
   int min_version = 12, max_version = 13;
-  if (!scr_tls_versions_dyn(opts, &min_version, &max_version, "tls.createServer")) {
-    scr_closure_release(handler);
-    return NULL;
-  }
-  ScrBytes *cert, *key;
-  ScrTlsClientAuth auth;
-  if (!scr_tls_srv_opts_walk_ex(opts, "tls.createServer", &cert, &key, NULL, true, true, &auth)) {
-    scr_closure_release(handler);
-    return NULL;
-  }
+  ScrBytes *cert = NULL, *key = NULL;
+  ScrTlsClientAuth auth = {0};
+  char **alpn = NULL;
+  ScrNetServer *s = NULL;
+  if (!scr_tls_versions_dyn(opts, &min_version, &max_version, "tls.createServer")) goto done;
+  if (!scr_tls_srv_opts_walk_ex(opts, "tls.createServer", &cert, &key, NULL, true, true, &auth))
+    goto done;
   /* The Server constructor converts ALPNProtocols after the secure
    * context validates (Node's order). */
-  char **alpn = NULL;
   const ScrDyn *protocols = scr_dyn_obj_get(opts, "ALPNProtocols", 13);
-  if (protocols != NULL && !scr_tls_alpn_dyn(protocols, &alpn)) {
-    scr_bytes_release(cert);
-    scr_bytes_release(key);
-    scr_bytes_release(auth.ca);
-    scr_closure_release(handler);
-    return NULL;
-  }
-  ScrNetServer *s = scr_tls_create_server_alpn((const char *)cert->data, cert->len,
-                                                (const char *)key->data, key->len, handler, fn,
-                                                alpn, min_version, max_version, NULL, NULL, &auth);
-  scr_bytes_release(auth.ca);
+  if (protocols != NULL && !scr_tls_alpn_dyn(protocols, &alpn)) goto done;
+  s = scr_tls_create_server_alpn((const char *)cert->data, cert->len,
+                                 (const char *)key->data, key->len, handler, fn, alpn,
+                                 min_version, max_version, NULL, NULL, &auth);
+  handler = NULL;
+  alpn = NULL;
+done:
   scr_bytes_release(cert);
   scr_bytes_release(key);
+  scr_bytes_release(auth.ca);
+  scr_tls_alpn_free(alpn);
+  scr_closure_release(handler);
   return s;
 }
 
@@ -6743,64 +6682,45 @@ static void scr_https_apply_http_options(ScrNetServer *s, const ScrHttpsHttpOpts
 ScrNetServer *scr_https_create_server_dyn(const ScrDyn *opts /*borrowed*/,
                                            ScrClosure *handler /*moves, nullable*/,
                                            ScrHttpReqFn fn) {
-  ScrBytes *cert, *key;
-  ScrTlsClientAuth auth;
+  ScrBytes *cert = NULL, *key = NULL;
+  ScrTlsClientAuth auth = {0};
   /* Node reads the HTTP options before the TLS fields (storeHTTPOptions
    * runs ahead of the secure context), so capture them first; the TLS
    * walk's getters then see those reads already made. */
   ScrDyn *plain = NULL;
   const ScrDyn *obj = opts;
-  if (opts != NULL && opts->kind == SCR_DYN_TYPED_REF) {
-    plain = scr_dyn_typed_ref_materialize(opts);
-    if (plain == NULL) {
-      scr_closure_release(handler);
-      return NULL;
-    }
-    obj = plain;
-  }
   ScrHttpsHttpOpts http;
   memset(&http, 0, sizeof http);
+  ScrNetServer *s = NULL;
+  if (opts != NULL && opts->kind == SCR_DYN_TYPED_REF) {
+    plain = scr_dyn_typed_ref_materialize(opts);
+    if (plain == NULL) goto done;
+    obj = plain;
+  }
   bool has_http = obj != NULL && obj->kind == SCR_DYN_OBJ;
-  if (has_http && !scr_https_read_http_options(obj, &http)) {
-    scr_https_release_http_options(&http);
-    scr_dyn_release(plain);
-    scr_closure_release(handler);
-    return NULL;
-  }
+  if (has_http && !scr_https_read_http_options(obj, &http)) goto done;
   int min_version = 12, max_version = 13;
-  if (!scr_tls_versions_dyn(opts, &min_version, &max_version, "https.createServer")) {
-    scr_https_release_http_options(&http);
-    scr_dyn_release(plain);
-    scr_closure_release(handler);
-    return NULL;
-  }
+  if (!scr_tls_versions_dyn(opts, &min_version, &max_version, "https.createServer")) goto done;
   if (!scr_tls_srv_opts_walk_ex(opts, "https.createServer", &cert, &key, NULL, false, true,
-                                &auth)) {
-    scr_https_release_http_options(&http);
-    scr_dyn_release(plain);
-    scr_closure_release(handler);
-    return NULL;
-  }
+                                &auth))
+    goto done;
   if (!scr_tls_versions_available(min_version, max_version)) {
-    scr_bytes_release(cert);
-    scr_bytes_release(key);
-    scr_bytes_release(auth.ca);
-    scr_https_release_http_options(&http);
-    scr_dyn_release(plain);
-    scr_closure_release(handler);
     scr_tls_opt_fence("https.createServer", "maxVersion",
                       "a version range with neither TLSv1.2 nor TLSv1.3 has no lowering");
-    return NULL;
+    goto done;
   }
-  ScrNetServer *s = scr_https_create_server_auth((const char *)cert->data, cert->len,
-                                                  (const char *)key->data, key->len, handler, fn,
-                                                  &auth, min_version, max_version);
-  scr_bytes_release(auth.ca);
+  s = scr_https_create_server_auth((const char *)cert->data, cert->len,
+                                    (const char *)key->data, key->len, handler, fn, &auth,
+                                    min_version, max_version);
+  handler = NULL;
   if (s != NULL && has_http) scr_https_apply_http_options(s, &http);
+done:
   scr_https_release_http_options(&http);
   scr_dyn_release(plain);
+  scr_bytes_release(auth.ca);
   scr_bytes_release(cert);
   scr_bytes_release(key);
+  scr_closure_release(handler);
   return s;
 }
 
@@ -7025,6 +6945,12 @@ ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrow
   static const char api[] = "new tls.TLSSocket";
   bool is_server = false;
   const ScrDyn *record = opts != NULL && opts->kind == SCR_DYN_OBJ ? opts : NULL;
+  int min_version = 12, max_version = 13;
+  ScrBytes *cert = NULL, *key = NULL;
+  ScrTlsClientAuth auth = {.request = false, .reject = false, .ca = NULL};
+  char **alpn = NULL;
+  ScrTlsSrv *srv = NULL;
+  ScrNetSocket *t = NULL;
   for (size_t i = 0; record != NULL && i < scr_dyn_obj_count(record); i++) {
     ScrDynProp e = scr_dyn_obj_prop_at(record, i);
     if (e.value->kind == SCR_DYN_UNDEF) continue;
@@ -7039,83 +6965,67 @@ ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrow
       if (e.value->kind == SCR_DYN_NULL || e.value->kind == SCR_DYN_UNDEF) continue;
       static const char msg[] = "context must be a SecureContext";
       scr_throw_error_msg_code(SCR_ERR_TYPE, msg, sizeof msg - 1, "ERR_TLS_INVALID_CONTEXT");
-      return NULL;
+      goto done;
     }
     for (size_t k = 0; SCR_TLS_WRAP_FENCED_OPTIONS[k] != NULL; k++) {
       if (strcmp(e.key, SCR_TLS_WRAP_FENCED_OPTIONS[k]) == 0) {
         scr_tls_opt_fence(api, e.key,
                           "isServer, cert, key, secureContext, ALPNProtocols, minVersion and maxVersion are the implemented members");
-        return NULL;
+        goto done;
       }
     }
   }
   if (!is_server) {
     scr_tls_opt_fence(api, "isServer",
                       "Node starts no handshake for a client-mode TLSSocket; tls.connect({ socket }) runs the client handshake over an open socket");
-    return NULL;
+    goto done;
   }
   /* Node serves a secureContext as it is: the record's cert, key and
    * other context options are not read then. The socket's own options
    * still apply, so the ones without a lowering fence either way:
    * requestCert lowers with cert and key, whose ca the walk reads. */
-  int min_version = 12, max_version = 13;
-  ScrBytes *cert = NULL, *key = NULL;
-  ScrTlsClientAuth auth = {.request = false, .reject = false, .ca = NULL};
   if (ctx == NULL) {
-    if (!scr_tls_versions_dyn(record, &min_version, &max_version, api)) return NULL;
-    if (!scr_tls_srv_opts_walk_ex(record, api, &cert, &key, NULL, true, true, &auth)) return NULL;
+    if (!scr_tls_versions_dyn(record, &min_version, &max_version, api)) goto done;
+    if (!scr_tls_srv_opts_walk_ex(record, api, &cert, &key, NULL, true, true, &auth)) goto done;
     /* a standalone socket requires a certificate only for a truthy
      * rejectUnauthorized (null, 0, '' and false all allow); tls.Server's
      * true default does not apply. The walk read the member through
      * ordinary property access, accessors included. */
     auth.reject = auth.reject_seen && auth.reject_truthy;
   } else if (!scr_tls_wrap_socket_opts_check(record, api)) {
-    return NULL;
+    goto done;
   }
-  char **alpn = NULL;
   const ScrDyn *protocols = record != NULL ? scr_dyn_obj_get(record, "ALPNProtocols", 13) : NULL;
-  if (protocols != NULL && protocols->kind != SCR_DYN_UNDEF && !scr_tls_alpn_dyn(protocols, &alpn)) {
-    scr_bytes_release(cert);
-    scr_bytes_release(key);
-    scr_bytes_release(auth.ca);
-    return NULL;
-  }
-  ScrTlsSrv *srv = ctx != NULL ? scr_tls_srv_from_ctx(ctx)
-                               : scr_tls_srv_new((const char *)cert->data, cert->len,
-                                                 (const char *)key->data, key->len, false);
-  scr_bytes_release(cert);
-  scr_bytes_release(key);
-  if (srv == NULL) {
-    scr_bytes_release(auth.ca);
-    scr_tls_alpn_free(alpn);
-    return NULL;
-  }
+  if (protocols != NULL && protocols->kind != SCR_DYN_UNDEF && !scr_tls_alpn_dyn(protocols, &alpn))
+    goto done;
+  srv = ctx != NULL ? scr_tls_srv_from_ctx(ctx)
+                    : scr_tls_srv_new((const char *)cert->data, cert->len,
+                                      (const char *)key->data, key->len, false);
+  if (srv == NULL) goto done;
   srv->standalone = true;
   scr_tls_srv_client_auth(srv, ctx == NULL ? &auth : NULL);
-  scr_bytes_release(auth.ca);
   srv->alpn = alpn; /* moves */
-  if (alpn != NULL) mbedtls_ssl_conf_alpn_protocols(&srv->conf, (const char **)srv->alpn);
+  alpn = NULL;
+  if (srv->alpn != NULL) mbedtls_ssl_conf_alpn_protocols(&srv->conf, (const char **)srv->alpn);
   /* a context carries its own version bounds */
   if (ctx != NULL) {
     min_version = ctx->min_version;
     max_version = ctx->max_version;
   }
   if (!scr_tls_conf_versions(&srv->conf, min_version, max_version)) {
-    scr_tls_srv_release(srv);
     scr_tls_opt_fence(api, "maxVersion",
                       "a version range with neither TLSv1.2 nor TLSv1.3 has no lowering");
-    return NULL;
+    goto done;
   }
   srv->max_tls12 = max_version == 12;
   /* record the client's SNI name (tlsSocket.servername) */
   mbedtls_ssl_conf_sni(&srv->conf, &scr_tls_f_sni, NULL);
-  ScrNetSocket *t = scr_net_sock_adopt(raw);
+  t = scr_net_sock_adopt(raw);
   if (t == NULL) {
-    scr_tls_srv_release(srv);
     static const char msg[] =
         "new tls.TLSSocket over a socket that is not connected, or is already wrapped, is not supported yet";
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-    return NULL;
+    goto done;
   }
   ScrTlsSock *ts = calloc(1, sizeof *ts);
   if (!ts) scr_tls_oom();
@@ -7130,9 +7040,16 @@ ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrow
   ts->srv = srv; /* moves */
   ts->wrapped = true;
   if (srv->max_tls12) ts->sni_state = SCR_SNI_COLLECT; /* pre-parse the hello */
+  srv = NULL;
   mbedtls_ssl_set_bio(&ts->ssl, ts, scr_tls_bio_send, scr_tls_bio_recv, NULL);
   scr_net_sock_set_transport(t, &SCR_TLS_OPS, ts);
   scr_net_sock_adopt_start(t);
+done:
+  scr_bytes_release(cert);
+  scr_bytes_release(key);
+  scr_bytes_release(auth.ca);
+  scr_tls_alpn_free(alpn);
+  scr_tls_srv_release(srv);
   return t;
 }
 
@@ -7403,13 +7320,9 @@ ScrNetSocket *scr_tls_connect_args(const ScrDyn *a0, const ScrDyn *a1, const Scr
       if (second->kind == SCR_DYN_STR) scr_dyn_obj_set(record, "host", 4, scr_dyn_retain((ScrDyn *)second));
     }
   }
-  if (record != NULL && merge->kind != SCR_DYN_UNDEF &&
-      !scr_dyn_copy_own_enumerable(record, merge)) {
-    scr_dyn_release(record);
-    scr_closure_release(cb);
-    return NULL;
-  }
-  if (record == NULL || scr_exc_pending()) {
+  if (record == NULL ||
+      (merge->kind != SCR_DYN_UNDEF && !scr_dyn_copy_own_enumerable(record, merge)) ||
+      scr_exc_pending()) {
     scr_dyn_release(record);
     scr_closure_release(cb);
     return NULL;
@@ -7445,22 +7358,20 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
    * them whichever check it runs after */
   ScrStr *localhost_fallback = NULL;
   ScrStr *socket_host = NULL;
-  bool ok = true;
+  ScrNetSocket *s = NULL;
   if (opts != NULL && opts->kind != SCR_DYN_UNDEF && opts->kind != SCR_DYN_NULL) {
     if (opts->kind != SCR_DYN_OBJ && opts->kind != SCR_DYN_PROXY) {
       scr_dyn_arg_type_fail("options", "of type object", opts);
-      ok = false;
+      goto done;
     }
-    if (ok) {
-      spread = scr_tls_options_spread(opts);
-      if (spread == NULL || scr_exc_pending()) ok = false;
-      else opts = spread;
-    }
+    spread = scr_tls_options_spread(opts);
+    if (spread == NULL || scr_exc_pending()) goto done;
+    opts = spread;
     /* createSecureContext's version checks come before its other options
      * (Node's SecureContext constructor). */
-    if (ok && ctx == NULL && !scr_tls_versions_dyn(opts, &min_version, &max_version, "tls.connect"))
-      ok = false;
-    for (size_t i = 0; ok && i < scr_dyn_obj_count(opts); i++) {
+    if (ctx == NULL && !scr_tls_versions_dyn(opts, &min_version, &max_version, "tls.connect"))
+      goto done;
+    for (size_t i = 0; i < scr_dyn_obj_count(opts); i++) {
       ScrDynProp e = scr_dyn_obj_prop_at(opts, i);
       const ScrDyn *v = e.value;
       if (ctx != NULL && scr_tls_ctx_option(e.key)) continue;
@@ -7472,7 +7383,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
          * lowering). */
         if (v->kind != SCR_DYN_FUNC) {
           scr_dyn_prop_type_fail("options.checkServerIdentity", "of type function", v);
-          ok = false;
+          goto done;
         } else {
           /* kept for the handshake: it replaces the builtin name check */
           scr_dyn_release(check_identity);
@@ -7499,7 +7410,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
       }
       if (strcmp(e.key, "ca") == 0) {
         scr_bytes_release(ca);
-        if (!scr_tls_ca_dyn(v, "a tls.connect 'ca' option", &ca)) ok = false;
+        if (!scr_tls_ca_dyn(v, "a tls.connect 'ca' option", &ca)) goto done;
         continue;
       }
       if (strcmp(e.key, "crl") == 0) {
@@ -7510,9 +7421,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
         crl = NULL;
         ScrDyn *plain = v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(v) : NULL;
         bool empty_list = false;
-        if (v->kind == SCR_DYN_TYPED_REF && plain == NULL) {
-          ok = false;
-        } else {
+        if (v->kind != SCR_DYN_TYPED_REF || plain != NULL) {
           const ScrDyn *cv = plain != NULL ? plain : v;
           empty_list = cv->kind == SCR_DYN_ARR && cv->v.arr.len == 0;
           if (!empty_list)
@@ -7525,7 +7434,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
           static const char msg[] = "Failed to parse CRL";
           scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1,
                                    "ERR_CRYPTO_OPERATION_FAILED");
-          ok = false;
+          goto done;
         }
         continue;
       }
@@ -7534,13 +7443,13 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
         scr_bytes_release(*slot);
         *slot = scr_tls_pem_dyn(v, e.key[0] == 'c' ? "a tls.connect 'cert' option" : "a tls.connect 'key' option",
                                 false);
-        if (*slot == NULL) ok = false;
-        if (*slot != NULL && e.key[0] == 'k') {
+        if (*slot == NULL) goto done;
+        if (e.key[0] == 'k') {
           ScrDyn *pw = scr_dyn_obj_get(opts, "passphrase", 10);
           if (pw != NULL && pw->kind == SCR_DYN_STR) passphrase = pw->v.str;
           else if (pw != NULL && pw->kind != SCR_DYN_UNDEF && pw->kind != SCR_DYN_NULL) {
             scr_dyn_arg_type_fail("options.passphrase", "of type string", pw);
-            ok = false;
+            goto done;
           }
         }
         continue;
@@ -7560,7 +7469,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
           wrap = (ScrNetSocket *)v->v.handle.ptr;
         } else {
           scr_tls_opt_fence("tls.connect", "socket", "a net.Socket is the implemented socket value");
-          ok = false;
+          goto done;
         }
         continue;
       }
@@ -7577,7 +7486,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
         if (v->kind == SCR_DYN_STR) servername = v->v.str;
         else {
           scr_dyn_arg_type_fail("options.servername", "of type string", v);
-          ok = false;
+          goto done;
         }
         continue;
       }
@@ -7588,7 +7497,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
         if (v->kind == SCR_DYN_STR) ciphers = v->v.str;
         else {
           scr_dyn_prop_type_fail("options.ciphers", "of type string", v);
-          ok = false;
+          goto done;
         }
         continue;
       }
@@ -7596,7 +7505,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
         if (scr_tls_dyn_truthy(v)) {
           static const char msg[] = "context must be a SecureContext";
           scr_throw_error_msg_code(SCR_ERR_TYPE, msg, sizeof msg - 1, "ERR_TLS_INVALID_CONTEXT");
-          ok = false;
+          goto done;
         }
         continue;
       }
@@ -7609,8 +7518,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
         if (strcmp(e.key, SCR_TLS_CONNECT_FENCED_OPTIONS[k]) == 0) {
           scr_tls_opt_fence("tls.connect", e.key,
                             "port/host/socket/rejectUnauthorized/ca/crl/cert/key/servername/ALPNProtocols/minVersion/maxVersion/timeout/session/passphrase/secureContext are the implemented members of a runtime options record");
-          ok = false;
-          break;
+          goto done;
         }
       }
       /* anything else: an undocumented key, dropped like Node drops it */
@@ -7620,7 +7528,6 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
    * client certificate and key, the session, the identity verifier, the ALPN
    * list, the callback and the derived names), so a new check added above
    * cannot leave one of them behind. */
-  if (!ok) goto fail;
   /* SNI + verification see a non-empty servername when given, the host
    * name otherwise (Node's servername default); "" sends no SNI. */
   ScrStr *dial_host = host_opt != NULL
@@ -7645,26 +7552,20 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   }
   if (ciphers != NULL &&
       !scr_tls_cli_apply_cipher_options(cli, ciphers, min_version, max_version)) {
-    goto fail;
+    goto done;
   }
   if (servername != NULL) scr_tls_cli_set_servername(cli, servername);
   if (session_opt != NULL) scr_tls_cli_set_session(cli, session_opt);
-  scr_bytes_release(session_opt);
-  session_opt = NULL;
   if ((own_cert != NULL || own_key != NULL) &&
       !scr_tls_cli_set_own(cli, own_cert, own_key, passphrase)) {
-    goto fail;
+    goto done;
   }
-  scr_bytes_release(own_cert);
-  scr_bytes_release(own_key);
-  own_cert = NULL;
-  own_key = NULL;
-  if (ok && alpn_value != NULL && !scr_tls_alpn_dyn(alpn_value, &alpn)) ok = false;
+  if (alpn_value != NULL && !scr_tls_alpn_dyn(alpn_value, &alpn)) goto done;
   double timeout_ms = 0;
-  if (ok && timeout_value != NULL) {
+  if (timeout_value != NULL) {
     if (timeout_value->kind != SCR_DYN_NUM) {
       scr_dyn_arg_type_fail("msecs", "of type number", timeout_value);
-      ok = false;
+      goto done;
     } else if (!isfinite(timeout_value->v.num) || timeout_value->v.num < 0) {
       char recv[48], msg[160];
       scr_num_received(timeout_value->v.num, recv);
@@ -7672,7 +7573,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
                        "The value of \"msecs\" is out of range. It must be a non-negative finite number. Received %s",
                        recv);
       scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)m, "ERR_OUT_OF_RANGE");
-      ok = false;
+      goto done;
     } else {
       timeout_ms = timeout_value->v.num;
     }
@@ -7682,55 +7583,51 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   const bool path_absent = path_option_absent && unix_path == NULL;
   const ScrDyn *port_value = port_opt;
   const bool port_absent = port_value != NULL ? port_value->kind == SCR_DYN_UNDEF : isnan(port);
-  if (ok && port_absent && path_absent && wrap == NULL) {
+  if (port_absent && path_absent && wrap == NULL) {
     scr_net_missing_args();
-    ok = false;
+    goto done;
   }
-  const bool pipe = ok && !path_option_absent && scr_tls_dyn_truthy(path_opt);
+  const bool pipe = !path_option_absent && scr_tls_dyn_truthy(path_opt);
   if (pipe) {
     if (path_opt->kind != SCR_DYN_STR) {
       scr_dyn_prop_type_fail("options.path", "of type string", path_opt);
-      ok = false;
-    } else {
-      unix_path = path_opt->v.str;
+      goto done;
     }
-  } else if (ok) {
+    unix_path = path_opt->v.str;
+  } else {
     if (port_absent) {
       port = 0;
     } else if (port_value != NULL) {
       if (port_value->kind != SCR_DYN_NUM && port_value->kind != SCR_DYN_STR) {
         scr_dyn_prop_type_fail("options.port", "one of type number or string", port_value);
-        ok = false;
-      } else if (!scr_net_validate_port_dyn(port_value, "Port", &port)) {
-        ok = false;
+        goto done;
       }
+      if (!scr_net_validate_port_dyn(port_value, "Port", &port)) goto done;
     }
-    if (ok && host_opt != NULL && host_opt->kind != SCR_DYN_STR && host_opt->kind != SCR_DYN_UNDEF &&
+    if (host_opt != NULL && host_opt->kind != SCR_DYN_STR && host_opt->kind != SCR_DYN_UNDEF &&
         host_opt->kind != SCR_DYN_NULL) {
       scr_dyn_arg_type_fail("options.host", "of type string", host_opt);
-      ok = false;
+      goto done;
     }
-    if (ok && !scr_net_host_chk(dial_host)) ok = false;
+    if (!scr_net_host_chk(dial_host)) goto done;
   }
-  if (ok && alpn != NULL) {
+  if (alpn != NULL) {
     cli->alpn = alpn;
     alpn = NULL;
     mbedtls_ssl_conf_alpn_protocols(&cli->conf, (const char **)cli->alpn);
   }
-  if (ok && ctx == NULL)
+  if (ctx == NULL)
     cli->no_protocols = !scr_tls_conf_versions(&cli->conf, min_version, max_version);
-  if (!ok) goto fail;
   /* Resolve for the dial only (the http client's rule): verify_host above
    * already holds the NAME, which is what SNI and certificate verification
    * must see. A null dial_host stays null — scr_net_connect's own arm. */
-  ScrNetSocket *s;
   if (wrap != NULL) {
     s = scr_net_sock_adopt(wrap);
     if (s == NULL) {
       static const char msg[] =
           "tls.connect over a socket that is not connected, or is already wrapped, is not supported yet";
       scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-      goto fail;
+      goto done;
     }
   } else if (unix_path != NULL) {
     /* the Unix-socket TLS client: the same wrap over a path dial */
@@ -7749,25 +7646,21 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
     /* A rejected dial port throws inside scr_net_connect and answers no
      * socket; the shared exit releases every option this call still owns
      * (the dial released the connect callback it took) before returning. */
-    goto fail;
+    goto done;
   }
   scr_tls_cli_wrap(s, cli);
   cli = NULL;
   if (wrap != NULL) {
-    if (cb != NULL) scr_net_sock_on_established(s, cb, true); /* secureConnect */
+    if (cb != NULL) {
+      scr_net_sock_on_established(s, cb, true); /* secureConnect */
+      cb = NULL;
+    }
     scr_net_sock_adopt_start(s);
   }
   if (timeout_ms > 0) scr_net_sock_set_timeout(s, timeout_ms);
-  scr_str_release(localhost_fallback);
-  scr_str_release(socket_host);
-  scr_bytes_release(ca);
-  scr_bytes_release(crl);
-  scr_dyn_release(spread);
-  return s;
-
   /* Every failure exit above lands here with the option walk's resources
    * still owned; release all of them in one place. */
-fail:
+done:
   scr_tls_alpn_free(alpn);
   if (cli != NULL) scr_tls_cli_free(cli);
   scr_bytes_release(ca);
@@ -7780,7 +7673,7 @@ fail:
   scr_str_release(localhost_fallback);
   scr_str_release(socket_host);
   scr_closure_release(cb);
-  return NULL;
+  return s;
 }
 
 /* ── h2 over TLS (http2.createSecureServer / the https-authority client)
@@ -7792,19 +7685,23 @@ fail:
  * advertises h2 (plus http/1.1 when the caller wired an inner parser
  * hook first — none today), and on_established attaches the h2 session
  * via `h2_conn` (the ctx moves in with its release fn). */
-bool scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len,
-                            const char *key, size_t key_len,
-                            ScrNetNativeConnFn h2_conn, void *h2_ctx,
-                            void (*h2_ctx_free)(void *), ScrClosure *sni_cb, void *sni_answer_fn) {
+ScrNetServer *scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len,
+                                     const char *key, size_t key_len,
+                                     ScrNetNativeConnFn h2_conn, void *h2_ctx,
+                                     void (*h2_ctx_free)(void *),
+                                     void (*h2_unknown)(void *h2_ctx, ScrNetSocket *sock),
+                                     ScrClosure *sni_cb, void *sni_answer_fn) {
   ScrTlsSrv *srv = scr_tls_srv_new(cert, cert_len, key, key_len, false);
   if (srv == NULL) {
     if (h2_ctx_free != NULL) h2_ctx_free(h2_ctx);
     scr_closure_release(sni_cb);
-    return false;
+    scr_net_server_release(s);
+    return NULL;
   }
   srv->h2_conn = h2_conn;
   srv->h2_ctx = h2_ctx;
   srv->h2_ctx_free = h2_ctx_free;
+  srv->h2_unknown = h2_unknown;
   scr_net_server_get_native_conn(s, &srv->inner_conn, &srv->inner_ctx, &srv->inner_ctx_free);
   mbedtls_ssl_conf_alpn_protocols(
       &srv->conf, srv->inner_conn != NULL ? SCR_TLS_ALPN_H2_HTTP11 : SCR_TLS_ALPN_H2);
@@ -7816,7 +7713,7 @@ bool scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len,
   scr_net_server_set_native_conn(s, &scr_tls_srv_on_conn, srv, &scr_tls_srv_release_v);
   scr_net_server_set_native_settle(s, &scr_tls_srv_settle);
   scr_net_server_defer_connections(s); /* 'connection'/'secureConnection' wait for the handshake */
-  return true;
+  return s;
 }
 
 /* The h2-over-TLS CLIENT wrap (http2.connect with an https authority):

@@ -3941,6 +3941,7 @@ const FETCH_HOST_OBJECT_TYPE_SET: ReadonlySet<string> = new Set(FETCH_HOST_OBJEC
 const DOM_CHECKED_DYN_TYPE_SET: ReadonlySet<string> = new Set(DOM_CHECKED_DYN_TYPES);
 const STDLIB_DYN_HOST_OBJECT_NAMES: ReadonlySet<string> = new Set([
   "ArrayBuffer",
+  "AsyncDisposableStack",
   "BlockList",
   "BoundSocket",
   "Console",
@@ -3980,6 +3981,26 @@ const WEBASSEMBLY_HOST_OBJECT_TYPES: ReadonlySet<string> = new Set([
   "Module",
   "Table",
 ]);
+
+export function isConsoleObjectType(
+  type: ts.Type,
+  ctx: Pick<TypeMapperCtx, "isStdlibFile">,
+): boolean {
+  for (const symbol of [type.getAliasSymbol(), type.getSymbol()]) {
+    if (symbol === undefined) continue;
+    if (
+      ts.symbolName(symbol) === "Console" &&
+      symbol.declarations.some(
+        (d) =>
+          (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+          ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+      )
+    )
+      return true;
+    if (symbol.declarations.some((d) => isFallbackConsoleType(d, ctx))) return true;
+  }
+  return false;
+}
 
 /** Whether `type` is a live stdlib or ambient native host object whose values lower to checked-dynamic handles rather than plain option dictionaries. */
 export function isDynHostObjectType(
@@ -5457,6 +5478,12 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   const provenance = psym === undefined ? null : provenanceOf(psym, ctx);
   const isStdlibInterface = (name: string): boolean =>
     provenance !== null && name === psymName && provenance.stdlibInterface;
+  // ProxyHandler<T>: a handler is a table of trap methods read through the
+  // checked-dynamic tree at construction and again on every operation, so
+  // the declared type holds a dynamic value rather than a record layout
+  // (an annotated handler literal then builds an ordinary dynamic object,
+  // and a class-instance or union-typed handler boxes as its capsule).
+  if (isStdlibInterface("ProxyHandler")) return DYN;
   // The async iteration protocols a `for await` source is annotated with
   // (and the older spelling of an async generator's iterator object). Node's
   // typings declare an interface named AsyncIterator too — the native handle
@@ -5518,6 +5545,30 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     )
   ) {
     return F64;
+  }
+  if (
+    psym !== undefined &&
+    psymName === "EventEmitterAsyncResource" &&
+    psym.declarations.some(
+      (d) =>
+        ts.isClassDeclaration(d) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "events"),
+    )
+  ) {
+    return { kind: "object", className: RUNTIME_EMITTER_CLASS };
+  }
+  if (
+    psym !== undefined &&
+    psymName === "EventEmitterReferencingAsyncResource" &&
+    psym.declarations.some(
+      (d) =>
+        ts.isInterfaceDeclaration(d) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "events"),
+    )
+  ) {
+    return DYN;
   }
   // events.EventEmitter: the runtime-provided emitter base class (the
   // Error-hierarchy precedent — user subclasses resolved through the
@@ -6056,7 +6107,8 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     ((psym !== undefined && psymName === "Console") ||
       (psym !== undefined && psymName === "Disposable") ||
       (psym !== undefined && psymName === "AsyncDisposable") ||
-      (psym !== undefined && psymName === "DisposableStack")) &&
+      (psym !== undefined && psymName === "DisposableStack") ||
+      (psym !== undefined && psymName === "AsyncDisposableStack")) &&
     psym.declarations.some(
       (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
     )
@@ -6244,6 +6296,15 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // their own `ScriptcBufferView`, so the Node signatures a program never
   // wrote do not change shape with it.
   if (isLibInterface("ArrayBufferView")) return DYN;
+  // The ambient view shape (scriptc-web-streams.d.ts) is that same supertype
+  // under another name: the containment a typed array or DataView has, a
+  // program can spell, and `node:sqlite`'s `SQLInputValue` does
+  // (`null | number | bigint | string | ScriptcBufferView`). It gets the
+  // same answer for the same reason: the checked-dynamic value, whose
+  // `buffer`/`byteLength`/`byteOffset` reads reach the native view it
+  // holds. Builtin signatures lower their view argument at the call, but a
+  // program's own type can carry the name.
+  if (isStdlibInterface("ScriptcBufferView")) return DYN;
   if (isStdlibInterface("Uint8Array")) return bytesOf("u8");
   if (isStdlibInterface("Uint32Array")) return bytesOf("u32");
   if (isStdlibInterface("Uint8ClampedArray")) return bytesOf("u8c");
@@ -6976,6 +7037,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   if (
     psym !== undefined &&
     (psymName === "ResolvedNumberFormatOptions" ||
+      psymName === "ResolvedSegmenterOptions" ||
       psymName === "NumberFormatPart" ||
       psymName === "DateTimeFormatPart") &&
     psym.declarations.some(

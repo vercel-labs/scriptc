@@ -100,6 +100,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   youngNursery: boolean;
   eventTarget: boolean;
   wasm: boolean;
+  wasmStreaming: boolean;
   /** The WebAssembly stack-switching build of scr_wasm.c: a program that
    * uses WebAssembly.Suspending, WebAssembly.promising or SuspendError. */
   wasmJspi: boolean;
@@ -427,6 +428,7 @@ export function effectiveRuntimeFeatures(
     youngNursery: features.youngNursery === true,
     eventTarget: features.eventTarget === true,
     wasm: features.wasm === true,
+    wasmStreaming: features.wasmStreaming === true,
     wasmJspi: features.wasmJspi === true,
     // The JavaScript object model build's code is the dynamic tier's, so a
     // program with it links the dynamic-tier units too.
@@ -485,6 +487,8 @@ export function effectiveRuntimeFeatures(
     hostAbsentGlobals: features.hostAbsentGlobals === true,
     deferredFence: features.deferredFence === true,
     functionOwnWrite: features.functionOwnWrite === true,
+    // The Proxy implementation build of scr_json.c (scr_dyn_proxy.c).
+    nativeProxy: features.nativeProxy === true,
     arrayLikeDispatch: features.arrayLikeDispatch === true,
     builtinMethodValue: features.builtinMethodValue === true,
     computedRequire: features.computedRequire === true,
@@ -589,8 +593,11 @@ export function validateRuntimePackIdentity(
       "invalid",
     );
   }
+  // A component target links the core target's pack: its manifest names the
+  // core target (wasm32-wasip2 -> wasm32-wasi), and every other identity
+  // field comes from the same spec spread.
   if (
-    manifest.target.name !== target.name ||
+    manifest.target.name !== (target.runtimePackTargetName ?? target.name) ||
     manifest.target.llvm_triple !== target.llvmTriple ||
     manifest.target.architecture !== target.architecture ||
     manifest.target.object_format !== target.objectFormat ||

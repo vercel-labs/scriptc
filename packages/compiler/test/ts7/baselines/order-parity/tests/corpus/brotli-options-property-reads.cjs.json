@@ -1,4 +1,6 @@
 {
-  "order": ["<repo>/tests/corpus/brotli-options-property-reads.cjs"],
-  "diags": []
+ "order": [
+  "<repo>/tests/corpus/brotli-options-property-reads.cjs"
+ ],
+ "diags": []
 }

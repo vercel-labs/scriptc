@@ -977,6 +977,7 @@ async function compileExecutableNative(
     fetch: features.fetch,
     ...(features.eventTarget ? { eventTarget: true } : {}),
     ...(features.wasm ? { wasm: true } : {}),
+    ...(features.wasmStreaming ? { wasmStreaming: true } : {}),
     ...(features.wasmJspi ? { wasmJspi: true } : {}),
     // The Node-API addon host (scr_napi.c), and the executable's exported
     // napi_* symbol table: the C-source path (sanitized builds) selects the
@@ -987,10 +988,12 @@ async function compileExecutableNative(
     ...(jsObjectModelFact(features) ? { jsObjectModel: true } : {}),
     ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
     ...(features.fsFlags ? { fsFlags: true } : {}),
+    ...(features.inspPromise ? { inspPromise: true } : {}),
     ...(features.fsExistsValue ? { fsExistsValue: true } : {}),
     ...(features.moduleCompileCache ? { moduleCompileCache: true } : {}),
     ...(features.sourceMap ? { sourceMap: true } : {}),
     ...(features.fnMemberProps ? { fnMemberProps: true } : {}),
+    ...(features.nativeProxy ? { nativeProxy: true } : {}),
     ...(features.fsBytesWrites ? { fsBytesWrites: true } : {}),
     ...(features.strdecDyn ? { strdecDyn: true } : {}),
     ...(features.processExtras ? { processExtras: true } : {}),
@@ -2408,6 +2411,7 @@ async function compileTracked(
       ...optimizationField(opts.optimization),
       ...(opts.debugInfo === undefined ? {} : { debugInfo: opts.debugInfo }),
       ...(opts.strip ? { strip: true as const } : {}),
+      ...(opts.strict === true ? { strict: true as const } : {}),
       ...(opts.staticLink === true ? { staticLink: true as const } : {}),
       ...(opts.windowsSubsystem === "gui" ? { windowsSubsystem: "gui" as const } : {}),
       ...(opts.detachedExit === true ? { detachedExit: true as const } : {}),

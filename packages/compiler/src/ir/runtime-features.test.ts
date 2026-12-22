@@ -20,6 +20,7 @@ import {
   moduleUsesHttp2,
   moduleUsesRegex,
   moduleUsesTlsCa,
+  takeWasmJspiScanChecks,
 } from "./runtime-features.js";
 
 describe("runtime feature snapshots", () => {
@@ -46,6 +47,121 @@ describe("runtime feature snapshots", () => {
       type: DYN,
       loc,
     },
+  });
+
+  test("a RegExp method read through a dynamic value links the interned method values", () => {
+    // `e.test` on an untyped parameter reaches scr_regex.c's handle read,
+    // which answers the interned RegExp.prototype function only when the
+    // unit that owns the values is linked (builtinMethodValue, and the
+    // invoke unit its pack predicate requires with it).
+    const boxedRegex = (): IrExpr => ({
+      kind: "regexLit",
+      pattern: "a",
+      flags: "",
+      type: { kind: "regex" },
+      loc,
+    });
+    const dynRead = (member: string): IrExpr => ({
+      kind: "dynKeyGet",
+      value: { kind: "varRef", localId: "value.0", type: DYN, loc },
+      key: { kind: "strLit", value: member, type: STRING, loc },
+      type: DYN,
+      loc,
+    });
+    const withDynamicRead = (expr: IrExpr, boxed = true): IrModule => {
+      const mod = module();
+      if (boxed)
+        mod.functions[0]!.body.push({
+          kind: "exprStmt",
+          loc,
+          expr: { kind: "dynFrom", value: boxedRegex(), type: DYN, loc },
+        });
+      mod.functions[0]!.body.push({ kind: "exprStmt", loc, expr });
+      return mod;
+    };
+
+    expect(moduleRuntimeFeatures(withDynamicRead(dynRead("test")))).toMatchObject({
+      builtinMethodValue: true,
+      dynInvoke: true,
+    });
+    expect(moduleRuntimeFeatures(withDynamicRead(dynRead("toString")))).toMatchObject({
+      builtinMethodValue: true,
+    });
+    // A key computed at run time may name any method.
+    expect(
+      moduleRuntimeFeatures(
+        withDynamicRead({
+          kind: "dynKeyGet",
+          value: { kind: "varRef", localId: "value.0", type: DYN, loc },
+          key: { kind: "varRef", localId: "key.0", type: DYN, loc },
+          type: DYN,
+          loc,
+        }),
+      ),
+    ).toMatchObject({ builtinMethodValue: true });
+    // A regex the tier builds itself, by calling the constructor value, is
+    // born dynamic: no dynFrom of a regex type ever appears for it.
+    const bornInTier = withDynamicRead(dynRead("test"), false);
+    bornInTier.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "libCall",
+        fn: "dyn.globalConstructor",
+        args: [{ kind: "strLit", value: "RegExp", type: STRING, loc }],
+        type: DYN,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(bornInTier)).toMatchObject({
+      builtinMethodValue: true,
+      dynInvoke: true,
+    });
+    // assert.match stores the typed regex in the AssertionError's `expected`
+    // inside the runtime, so the read through that value needs the unit too.
+    const assertExpected = withDynamicRead(dynRead("test"), false);
+    assertExpected.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "libCall",
+        fn: "assert.match",
+        args: [],
+        type: VOID,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(assertExpected)).toMatchObject({
+      builtinMethodValue: true,
+      dynInvoke: true,
+    });
+    // assert.throws and assert.rejects with a regex store it in the same
+    // AssertionError slot through assert.throwsRegex.
+    const assertThrowsExpected = withDynamicRead(dynRead("test"), false);
+    assertThrowsExpected.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "libCall",
+        fn: "assert.throwsRegex",
+        args: [],
+        type: VOID,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(assertThrowsExpected)).toMatchObject({
+      builtinMethodValue: true,
+      dynInvoke: true,
+    });
+    // A member that is not a method, and a program that never boxes a regex,
+    // keep the unit out.
+    expect(moduleRuntimeFeatures(withDynamicRead(dynRead("lastIndex")))).toMatchObject({
+      builtinMethodValue: false,
+    });
+    expect(moduleRuntimeFeatures(withDynamicRead(dynRead("test"), false))).toMatchObject({
+      builtinMethodValue: false,
+      dynInvoke: false,
+    });
   });
 
   test("links the regex engine when the RegExp constructor is read as a value", () => {
@@ -529,6 +645,289 @@ describe("runtime feature snapshots", () => {
     expect(ordinaryFeatures.protoAccessor).toBe(false);
     expect(jsObjectModelFact(ordinaryFeatures)).toBe(false);
   });
+
+  test("selects the stack-switching build for a JSPI member read on a dynamic value", () => {
+    // A cast global object reaches the runtime's WebAssembly namespace
+    // through a dynamic member read, so the scan sees the member name rather
+    // than the wasm.function call a typed spelling lowers to. The default
+    // build does not carry promising, Suspending or SuspendError.
+    const ns = (): IrExpr => ({ kind: "varRef", localId: "ns", type: DYN, loc });
+    const key = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+    for (const name of ["promising", "Suspending", "SuspendError"]) {
+      const read = module();
+      read.functions[0]!.body.push({
+        kind: "exprStmt",
+        loc,
+        expr: { kind: "dynKeyGet", value: ns(), key: key(name), type: DYN, loc },
+      });
+      expect(moduleRuntimeFeatures(read).wasmJspi, name).toBe(true);
+    }
+    for (const method of ["promising", "Suspending", "SuspendError"]) {
+      const called = module();
+      called.functions[0]!.body.push({
+        kind: "exprStmt",
+        loc,
+        expr: {
+          kind: "dynInvoke",
+          recv: ns(),
+          method,
+          calleeName: method,
+          args: [],
+          type: DYN,
+          loc,
+        },
+      });
+      expect(moduleRuntimeFeatures(called).wasmJspi, method).toBe(true);
+    }
+    const ordinary = module();
+    ordinary.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: { kind: "dynKeyGet", value: ns(), key: key("then"), type: DYN, loc },
+    });
+    expect(moduleRuntimeFeatures(ordinary).wasmJspi).toBe(false);
+  });
+
+  test("links the stack-switching build for the Suspending reader registration", () => {
+    // The startup prelude registers the reader a Suspending wrapper built from
+    // the constructor value adopts. That symbol exists only in the
+    // stack-switching build, so emitting the call has to select it.
+    const registered = module();
+    registered.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "libCall",
+        fn: "wasm.setSuspendingReader",
+        args: [{ kind: "varRef", localId: "reader", type: DYN, loc }],
+        type: VOID,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(registered).wasmJspi).toBe(true);
+  });
+
+  test("keeps the stack-switching build when a key local later takes a computed value", () => {
+    // A local that holds a name and is then assigned a value the scan cannot
+    // name is a key computed at run time: the assignment may hold a JSPI
+    // member's name, so the read of the namespace needs the build.
+    // The namespace as a dynamic member read of the global object: no
+    // wasm.* call and no JSPI member literal, so only the computed-key scan
+    // can select the build.
+    const ns = (): IrExpr => ({
+      kind: "dynKeyGet",
+      value: { kind: "varRef", localId: "globalThis", type: DYN, loc },
+      key: { kind: "strLit", value: "WebAssembly", type: STRING, loc },
+      type: DYN,
+      loc,
+    });
+    const read = (localId: string): IrStmt => ({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "dynKeyGet",
+        value: ns(),
+        key: { kind: "varRef", localId, type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+    });
+    const literal = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+    const computed = (): IrExpr => ({
+      kind: "libCall",
+      fn: "str.concat",
+      args: [literal("Suspend"), literal("ing")],
+      type: STRING,
+      loc,
+    });
+    const assigned = module();
+    assigned.functions[0]!.body.push(
+      { kind: "varDecl", localId: "%key", init: literal("then"), loc } as IrStmt,
+      { kind: "assign", localId: "%key", value: computed(), loc } as IrStmt,
+      read("%key"),
+    );
+    expect(moduleRuntimeFeatures(assigned).wasmJspi).toBe(true);
+  });
+
+  test("selects the stack-switching build for a JSPI member read under a computed key", () => {
+    // Element access evaluates its key into a local first, so the read names
+    // the member through that local rather than as a literal.
+    const ns = (): IrExpr => ({ kind: "varRef", localId: "ns", type: DYN, loc });
+    const read = (localId: string, key: string): IrModule => {
+      const mod = module();
+      mod.functions[0]!.body.push({
+        kind: "varDecl",
+        localId,
+        init: { kind: "strLit", value: key, type: STRING, loc },
+        loc,
+      } as IrStmt);
+      mod.functions[0]!.body.push({
+        kind: "exprStmt",
+        loc,
+        expr: {
+          kind: "dynKeyGet",
+          value: ns(),
+          key: { kind: "varRef", localId, type: STRING, loc },
+          type: DYN,
+          loc,
+        },
+      });
+      return mod;
+    };
+    for (const name of ["promising", "Suspending", "SuspendError"])
+      expect(moduleRuntimeFeatures(read("%key", name)).wasmJspi, name).toBe(true);
+    expect(moduleRuntimeFeatures(read("%key", "then")).wasmJspi).toBe(false);
+    // A key the program computes at run time can name any member of the
+    // namespace, so the read of the namespace object itself selects the build.
+    const computed = module();
+    computed.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "dynKeyGet",
+        value: {
+          kind: "dynKeyGet",
+          value: ns(),
+          key: { kind: "strLit", value: "WebAssembly", type: STRING, loc },
+          type: DYN,
+          loc,
+        },
+        key: { kind: "varRef", localId: "runtimeKey", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(computed).wasmJspi).toBe(true);
+    // Storing the namespace in a local keeps the fact: the stored value is
+    // the same namespace object.
+    const stored = module();
+    stored.functions[0]!.body.push({
+      kind: "varDecl",
+      localId: "%ns",
+      init: { kind: "libCall", fn: "wasm.namespace", args: [], type: DYN, loc },
+      loc,
+    } as IrStmt);
+    stored.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "dynKeyGet",
+        value: { kind: "varRef", localId: "%ns", type: DYN, loc },
+        key: { kind: "varRef", localId: "runtimeKey", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(stored).wasmJspi).toBe(true);
+    // Storing the namespace read dynamically off a cast global object keeps the
+    // fact too.
+    const storedCastGlobal = module();
+    storedCastGlobal.functions[0]!.body.push({
+      kind: "varDecl",
+      localId: "%ns",
+      init: {
+        kind: "dynKeyGet",
+        value: { kind: "varRef", localId: "g", type: DYN, loc },
+        key: { kind: "strLit", value: "WebAssembly", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      loc,
+    } as IrStmt);
+    storedCastGlobal.functions[0]!.body.push({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "dynKeyGet",
+        value: { kind: "varRef", localId: "%ns", type: DYN, loc },
+        key: { kind: "varRef", localId: "runtimeKey", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+    });
+    expect(moduleRuntimeFeatures(storedCastGlobal).wasmJspi).toBe(true);
+  });
+
+  test("keeps the stack-switching build when a key local is reassigned after a JSPI read", () => {
+    // The scan is module-wide, so a local records every literal it is ever
+    // assigned. Writing a non-JSPI name after a member read cannot take that
+    // read back: the read may have seen the member, and the build needs it.
+    const ns = (): IrExpr => ({ kind: "varRef", localId: "ns", type: DYN, loc });
+    const read = (localId: string): IrStmt => ({
+      kind: "exprStmt",
+      loc,
+      expr: {
+        kind: "dynKeyGet",
+        value: ns(),
+        key: { kind: "varRef", localId, type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+    });
+    const literal = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+    const overwritten = module();
+    overwritten.functions[0]!.body.push(
+      { kind: "varDecl", localId: "%key", init: literal("Suspending"), loc } as IrStmt,
+      read("%key"),
+      { kind: "assign", localId: "%key", value: literal("then"), loc } as IrStmt,
+      read("%key"),
+    );
+    expect(moduleRuntimeFeatures(overwritten).wasmJspi).toBe(true);
+    // A local that only ever holds non-JSPI names still selects nothing.
+    const ordinary = module();
+    ordinary.functions[0]!.body.push(
+      { kind: "varDecl", localId: "%key", init: literal("then"), loc } as IrStmt,
+      { kind: "assign", localId: "%key", value: literal("Memory"), loc } as IrStmt,
+      read("%key"),
+    );
+    expect(moduleRuntimeFeatures(ordinary).wasmJspi).toBe(false);
+  });
+
+  test("a computed-key read costs no more when its local held many literals", () => {
+    // The scan answers once per local whether the literals it is ever
+    // assigned name a JSPI member. It used to retain every literal and test
+    // the whole set at every read of the local, so assignments times reads
+    // made its work quadratic in a program that never names WebAssembly. This
+    // counts the membership tests, not seconds, so it does not depend on the
+    // machine: for a program whose reads and assignments grow together, the
+    // tests added by the third hundred of each may not exceed those added by
+    // the second hundred by more than a quarter. That holds for a linear cost
+    // and fails for a quadratic one, whose third hundred adds 50,100 tests
+    // where the second added 30,100, 1.66 times as many.
+    const pairs = (count: number): number => {
+      const mod = module();
+      const body = mod.functions[0]!.body;
+      const literal = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+      const read = (): IrStmt => ({
+        kind: "exprStmt",
+        loc,
+        expr: {
+          kind: "dynKeyGet",
+          value: { kind: "varRef", localId: "value", type: DYN, loc },
+          key: { kind: "varRef", localId: "%key", type: STRING, loc },
+          type: DYN,
+          loc,
+        },
+      });
+      body.push({ kind: "varDecl", localId: "%key", init: literal("member0"), loc } as IrStmt);
+      for (let i = 0; i < count; i++) {
+        body.push(
+          { kind: "assign", localId: "%key", value: literal(`member${i}`), loc } as IrStmt,
+          read(),
+        );
+      }
+      takeWasmJspiScanChecks();
+      // No WebAssembly anywhere: the scan still walks every read.
+      expect(moduleRuntimeFeatures(mod).wasmJspi).toBe(false);
+      return takeWasmJspiScanChecks();
+    };
+    const short = pairs(100);
+    const middle = pairs(200);
+    const long = pairs(300);
+    expect(short).toBeGreaterThan(0);
+    expect(middle).toBeGreaterThan(short);
+    expect(long - middle).toBeLessThanOrEqual((middle - short) * 1.25);
+  }, 120_000);
 
   test("selects the JavaScript object model build for writes that spell a sparse index", () => {
     // t262 W7: only a write the source spells an index past the dense

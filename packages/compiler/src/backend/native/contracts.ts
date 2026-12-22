@@ -287,6 +287,9 @@ export interface CcOptions {
   eventTarget?: boolean;
   /** The WebAssembly API: compiles scr_wasm.c. */
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming: compiles
+   * scr_wasm_streaming.c alongside the fetch unit. */
+  wasmStreaming?: boolean;
   /** SCR_WASM_JSPI: the build of scr_wasm.c with WebAssembly.Suspending,
    * WebAssembly.promising and SuspendError. */
   wasmJspi?: boolean;
@@ -309,6 +312,7 @@ export interface CcOptions {
   /** SCR_FS_FLAGS: writeFile's `flag` option and copyFile's mode argument
    * (scr_fs_flags.c and that build of scr_fs_cp.c). */
   fsFlags?: boolean;
+  inspPromise?: boolean;
   /** fs.existsSync over a path value that may not be a string: compiles
    * scr_fs_exists_dyn.c. */
   fsExistsValue?: boolean;
@@ -321,6 +325,9 @@ export interface CcOptions {
    * data property (`fn.call = f`; that build of scr_json.c and
    * scr_dyn_invoke.c). */
   fnMemberProps?: boolean;
+  /** The program constructs a Proxy: the runtime compiles scr_dyn_proxy.c
+   * (the SCR_NATIVE_PROXY build) in place of scr_json.c. */
+  nativeProxy?: boolean;
   /** The BYTE-data spellings of the options write and
    * fs.promises.writeFile: compiles scr_fs_bytes_write.c. */
   fsBytesWrites?: boolean;

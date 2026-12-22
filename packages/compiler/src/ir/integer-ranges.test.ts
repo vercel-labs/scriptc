@@ -2,6 +2,7 @@ import { expect, test } from "vitest";
 import {
   analyzeIntegerRangeFacts,
   analyzeIntegerRanges,
+  analyzeLoopSubtreeRanges,
   bitwiseIdentityOperand,
   bitwiseRange,
   type BitwiseOp,
@@ -1549,4 +1550,28 @@ test("a cursor of a loop over a typed array keeps its writes within the largest 
   // The sum of the header range passes the largest typed array length; the
   // write takes the loop range instead.
   expect(analyzeIntegerRanges(f).get(counted)).toEqual({ min: 1, max: 2 ** 48 });
+});
+
+test("a seeded loop range narrows to a fact the function already proved", () => {
+  // while (x < 8) x = (x + 1) | 0;
+  const increment = bin("+", ref(), num(1));
+  const loop: IrStmt = {
+    loc,
+    kind: "while",
+    cond: condition("<", ref(), num(8)),
+    body: [assign(bin("|", increment, num(0)))],
+  };
+  const entry = new Map([["x", INT32]]);
+  const locals = new Map([["x", { id: "x", name: "x", type: F64, mutable: true }]]);
+  // A counter read at its full int32 range puts the sum past int32.
+  expect(analyzeLoopSubtreeRanges(loop, entry, new Set(), locals).get(increment)).toEqual({
+    min: -2147483647,
+    max: 2147483648,
+  });
+  // The loop body's own fact for the sum holds too, so the seed keeps the
+  // narrower range instead of widening the counter past its 32-bit proof.
+  const proven = new Map([[increment, { min: -2147483647, max: 2147483647 }]]);
+  expect(
+    analyzeLoopSubtreeRanges(loop, entry, new Set(), locals, { proven }).get(increment),
+  ).toEqual({ min: -2147483647, max: 2147483647 });
 });

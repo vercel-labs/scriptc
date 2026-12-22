@@ -55,6 +55,12 @@
  },
  {
   "file": "scr_async_dyn.c",
+  "function": "scr_eaer_new",
+  "message": "EventEmitterAsyncResource with captureRejections: true is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_async_dyn.c",
   "function": "scr_process_emit_error",
   "message": "emit('error') through an untyped value with this non-Error payload and no 'error' listener is not supported yet",
   "code": "SC2020"
@@ -199,7 +205,7 @@
  },
  {
   "file": "scr_child.c",
-  "function": "scr_spawn_refuse",
+  "function": "scr_spawn_refuse_form",
   "message": " has no native lowering",
   "code": "SC2020"
  },
@@ -252,12 +258,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_cluster.c",
-  "function": "scr_cluster_fork",
-  "message": "cluster.fork with uid/gid is not supported: a worker's credentials cannot be dropped before exec on this runtime",
-  "code": "SC2020"
- },
- {
   "file": "scr_console_native.c",
   "function": "scr_console_method_call",
   "message": "Calling %s through a stored value has no lowering; call it directly",
@@ -301,7 +301,7 @@
  },
  {
   "file": "scr_console_native.c",
-  "function": "scr_console_clear",
+  "function": "scr_console_inst_of",
   "message": "Calling %s on this value has no lowering",
   "code": "SC2020"
  },
@@ -313,24 +313,6 @@
  },
  {
   "file": "scr_console_native.c",
-  "function": "scr_console_dir_dyn",
-  "message": "console.dir of a Buffer has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_console_native.c",
-  "function": "scr_console_dir_hidden",
-  "message": "console.dir of a Buffer has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_console_native.c",
-  "function": "scr_table_own_value",
-  "message": "console.table rows with accessor properties have no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_console_native.c",
   "function": "scr_console_table_impl",
   "message": "console.table of this value has no lowering",
   "code": "SC2020"
@@ -338,13 +320,7 @@
  {
   "file": "scr_console_native.c",
   "function": "scr_console_table_impl",
-  "message": "console.table of an Error value has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_console_native.c",
-  "function": "scr_console_table_impl",
-  "message": "console.table with a properties argument other than an array of strings has no lowering",
+  "message": "console.table with a properties argument other than an array has no lowering",
   "code": "SC2020"
  },
  {
@@ -367,20 +343,14 @@
  },
  {
   "file": "scr_dgram_dyn.c",
-  "function": "scr_dgram_dynh_unsupported",
-  "message": "'dgram.Socket.prototype.%s' on a dynamic value is not supported yet%s%s",
+  "function": "scr_dgram_dyn_refuse_typed",
+  "message": "%s() through an untyped value of a dgram Socket with a typed listener is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_dgram_dyn.c",
-  "function": "scr_dgram_dyn_bind_args",
-  "message": "the options-object form is not modeled",
-  "code": "SC2020"
- },
- {
-  "file": "scr_dgram_dyn.c",
-  "function": "scr_dgram_dynh_invoke",
-  "message": "' on a dynamic dgram Socket is not supported yet",
+  "function": "scr_dgram_dyn_emit",
+  "message": "emit('message') on a dynamic dgram Socket with a typed 'message' listener is not supported yet",
   "code": "SC2020"
  },
  {
@@ -423,12 +393,6 @@
   "file": "scr_dyn_builtin_class.c",
   "function": "bc_construct",
   "message": "'%s' as the base of a constructor function (util.inherits or %s.call(this)) is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_dyn_builtin_stream.c",
-  "function": "bcs_need",
-  "message": "stream method '%s' on an object without stream state is not supported yet",
   "code": "SC2020"
  },
  {
@@ -709,14 +673,8 @@
  },
  {
   "file": "scr_fs_path_value.c",
-  "function": "scr_value_fs_path",
-  "message": "A path given as bytes that are not UTF-8 text is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_fs_path_value.c",
-  "function": "scr_value_fs_path",
-  "message": "A file descriptor passed through an untyped value is not supported yet",
+  "function": "scr_value_fs_write_fd_options",
+  "message": "%.*s over a file descriptor passed through an untyped value with an options argument is not supported yet",
   "code": "SC2020"
  },
  {
@@ -744,24 +702,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_grapheme.c",
-  "function": "scr_graphemes_invoke",
-  "message": "Intl.Segmenter locale negotiation is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_grapheme.c",
-  "function": "scr_graphemes_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_http.c",
-  "function": "scr_http_req_set_encoding",
-  "message": "setEncoding('%s') is not supported yet (only 'utf8' here)",
-  "code": "SC2020"
- },
- {
   "file": "scr_http.c",
   "function": "scr_http_req_signal",
   "message": "IncomingMessage.signal is not supported by this runtime build",
@@ -771,12 +711,6 @@
   "file": "scr_http.c",
   "function": "scr_http_res_informational_h1",
   "message": "Http2ServerResponse.%s is not supported by the static runtime yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_http.c",
-  "function": "scr_http_res_on_prefinish",
-  "message": "Http2ServerResponse.on('prefinish') is not supported by the static runtime yet",
   "code": "SC2020"
  },
  {
@@ -835,6 +769,12 @@
  },
  {
   "file": "scr_http2.c",
+  "function": "scr_h2_sensitive_holes_ok",
+  "message": "A sensitiveHeaders list with more than a million holes is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_http2.c",
   "function": "scr_h2_settings_custom_settings",
   "message": "HTTP/2 customSettings are not supported yet",
   "code": "SC2020"
@@ -889,7 +829,7 @@
  },
  {
   "file": "scr_inspect.c",
-  "function": "insp_custom",
+  "function": "insp_user_custom",
   "message": "util.inspect of this class instance's [util.inspect.custom] method has no lowering",
   "code": "SC2020"
  },
@@ -963,24 +903,6 @@
   "file": "scr_inspect.c",
   "function": "scr_insp_inspect",
   "message": "with a depth argument that is not a number or null has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_word_segmenter_invoke",
-  "message": "Intl.Segmenter locale negotiation is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_segmenter_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_segments_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
   "code": "SC2020"
  },
  {
@@ -1232,6 +1154,12 @@
  {
   "file": "scr_json.c",
   "function": "scr_dyn_get_own_property_descriptor",
+  "message": "Object.getOwnPropertyDescriptor on this value is not supported yet",
+  "code": "SC2020"
+ },
+{
+  "file": "scr_json.c",
+  "function": "scr_dyn_own_property_descriptor_key",
   "message": "Object.getOwnPropertyDescriptor on this value is not supported yet",
   "code": "SC2020"
  },
@@ -1693,8 +1621,14 @@
  },
  {
   "file": "scr_qs.c",
-  "function": "scr_qs_separator",
-  "message": "querystring.stringify with a separator that is an object or a symbol has no lowering; pass a string",
+  "function": "qs_stringify_run",
+  "message": "querystring.stringify with a separator that can run code over a native value has no lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_qs.c",
+  "function": "qs_stringify_run",
+  "message": "querystring.stringify with a separator that can run code over a native value has no lowering",
   "code": "SC2020"
  },
  {
@@ -2058,12 +1992,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_url.c",
-  "function": "scr_url_to_http_options_dyn",
-  "message": "url.urlToHttpOptions of an object that is not a URL is not supported yet",
-  "code": "SC2020"
- },
- {
   "file": "scr_url_legacy.c",
   "function": "lu_proto_format",
   "message": "Url.prototype.format on this receiver has no lowering",
@@ -2073,12 +2001,6 @@
   "file": "scr_url_legacy.c",
   "function": "lu_proto_fenced",
   "message": " has no lowering; use url.parse, url.format or url.resolve",
-  "code": "SC2020"
- },
- {
-  "file": "scr_urlpattern.c",
-  "function": "ws_invoke",
-  "message": "This URLPattern method is not implemented",
   "code": "SC2020"
  },
  {
@@ -2130,12 +2052,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_util_timing.c",
-  "function": "ut_signal_option",
-  "message": "util.%s options.signal values that are not AbortSignal instances have no lowering",
-  "code": "SC2020"
- },
- {
   "file": "scr_wasm.c",
   "function": "scr_wasm_absent",
   "message": "WebAssembly.Memory(): shared memories are not supported yet (scriptc does not translate WebAssembly threads; see https://scriptc.dev/limitations)",
@@ -2145,12 +2061,6 @@
   "file": "scr_webcrypto.c",
   "function": "scr_wc_unsupported",
   "message": "crypto.subtle.%s with %s is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_websocket.c",
-  "function": "scr_ws_invoke",
-  "message": "Sending a Blob has no lowering yet",
   "code": "SC2020"
  },
  {
@@ -2367,12 +2277,6 @@
   "file": "scr_glob.c",
   "function": "scr_fs_glob",
   "message": "fs.glob withFileTypes must be a literal true or false that matches the result type",
-  "code": "SC2020"
- },
- {
-  "file": "scr_grapheme.c",
-  "function": "scr_refusing_segmenter_invoke",
-  "message": "segment",
   "code": "SC2020"
  },
  {

@@ -70,12 +70,12 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "http.resH2StreamOrThrow": "scr_http_res_h2_stream_or_throw",
   "intl.segmenterNew": "scr_intl_segmenter_new",
   "intl.segmenterRefusing": "scr_intl_segmenter_refusing",
-  "icu.segmenterWord": "scr_intl_segmenter_word_new",
   "icu.numFormatDefault": "scr_intl_num_format_default",
   "icu.i18nSupport": "scr_intl_i18n_support",
   "icu.dateLocaleString": "scr_intl_date_locale_string",
   "icu.dateLocaleTimeString": "scr_intl_date_locale_time_string",
   "icu.numberFormatNew": "scr_intl_number_format_new",
+  "icu.segmenterNew": "scr_intl_segmenter_locales_new",
   "icu.listFormatNew": "scr_intl_list_format_new",
   "icu.listFormatFormat": "scr_intl_list_format_format",
   "icu.numberFormatFormat": "scr_intl_number_format_format",
@@ -494,6 +494,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "perf.timerify": "scr_perf_timerify",
   "perf.resourceClear": "scr_perf_resource_clear",
   "perf.resourceBufferSize": "scr_perf_resource_buffer_size",
+  "perf.addListener": "scr_perf_add_listener",
+  "perf.onHandlerSet": "scr_perf_on_handler_set",
   "perf.entryResourceNum": "scr_perf_entry_resource_num",
   "perf.entryResourceHas": "scr_perf_entry_resource_has",
   "perf.entryResourceStr": "scr_perf_entry_resource_str",
@@ -587,6 +589,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.ipcOpen": "scr_process_ipc_open",
   "process.exit": "scr_process_exit",
   "process.abort": "scr_process_abort",
+  "process.execve": "scr_process_execve",
   "process.finalization": "scr_process_finalization",
   "process.setExitCode": "scr_process_set_exit_code",
   "process.currentExitCode": "scr_process_exit_code_or_zero",
@@ -729,6 +732,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "assert.eqBool": "scr_assert_eq_bool",
   "assert.eqSym": "scr_assert_eq_sym",
   "assert.eqDyn": "scr_assert_eq_dyn",
+  "assert.refResult": "scr_assert_ref_result",
+  "assert.rejectsValue": "scr_assert_rejects_value",
   "assert.messageValue": "scr_assert_message_value",
   "assert.methodValue": "scr_assert_method_value",
   "assert.messageClear": "scr_assert_message_clear",
@@ -819,6 +824,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.compare": "scr_dyn_compare",
   "dyn.bitwise": "scr_dyn_bitwise",
   "dyn.proxyNew": "scr_dyn_proxy_new",
+  "dyn.proxyRevocable": "scr_dyn_proxy_revocable",
   "buffer.compareChk": "scr_buffer_compare_chk",
   "bytes.equalsChk": "scr_bytes_equals_chk",
   "bytes.compareChk": "scr_bytes_compare_chk",
@@ -853,6 +859,10 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.appendFileSyncBytes": "scr_fs_append_file_bytes",
   "fs.appendFileSyncData": "scr_fs_append_file_data",
   "fs.readFdSyncBytes": "scr_fs_read_fd_bytes",
+  "fs.readFdDyn": "scr_fs_read_fd_dyn",
+  "fs.readFdBytesDyn": "scr_value_fs_read_fd_bytes",
+  "fs.writeFdDyn": "scr_value_fs_write_fd",
+  "fs.writeFdOptionsDyn": "scr_value_fs_write_fd_options",
   // Stats snapshots (scr_lib.c): statSync/lstatSync throw like the other
   // sync fs calls; the getters are pure reads.
   "fs.statSync": "scr_fs_stat",
@@ -860,6 +870,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.fstatSync": "scr_fs_fstat",
   // The checked-dynamic Stats object's fields, copied back into a snapshot
   // (the typed slot a run-time option ladder's answer flows into).
+  "stats.isDyn": "scr_stats_is_dyn",
   "fs.statsFromDyn": "scr_stats_from_dyn",
   "fs.statsFromDynOpt": "scr_stats_from_dyn_opt",
   "fs.fchmodSync": "scr_fs_fchmod",
@@ -885,6 +896,12 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.openNumericStrSync": "scr_fs_open_numeric_str",
   "fs.openNumericDynSync": "scr_fs_open_numeric_dyn",
   "fs.openStrModeSync": "scr_fs_open_str_mode",
+  // Descriptor-relative directory operations (scr_fs_dir_at.c): every child
+  // is opened inside the descriptor, never through the path again.
+  "fs.dirOpenNoFollow": "scr_fs_dir_open_nofollow",
+  "fs.dirOpenChild": "scr_fs_dir_open_child",
+  "fs.dirNames": "scr_fs_dir_names",
+  "fs.dirChildKind": "scr_fs_dir_child_kind",
   "fs.openNativeSync": "scr_fs_open_native",
   "fs.openDynSync": "scr_fs_open_dyn",
   "fs.openModeDynSync": "scr_fs_open_mode_dyn",
@@ -1117,6 +1134,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "insp.buffer": "scr_insp_buffer",
   "insp.typedArray": "scr_insp_typed_array",
   "insp.bytes": "scr_insp_bytes",
+  "insp.bytesPlain": "scr_insp_bytes_plain",
   // util.inspect (scr_inspect.c): all args borrowed; string results +1;
   // the begin/entry/key/moreItems/end accumulator drives the emitted
   // container walks. None of these throw.
@@ -1244,12 +1262,15 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "qs.unescape": "scr_qs_unescape",
   "qs.stringify": "scr_qs_stringify",
   "qs.stringifyCustom": "scr_qs_stringify_custom",
-  "qs.separator": "scr_qs_separator",
+  "qs.stringifyLive": "scr_qs_stringify_live",
+  "qs.stringifyLiveCustom": "scr_qs_stringify_live_custom",
   "qs.unescapeBuffer": "scr_qs_unescape_buffer",
   // The query dictionary the mapping keeps as a checked-dynamic object: the
   // runtime builds it directly (generic calls; the result is +1).
   "qs.parseDyn": "scr_qs_parse_dyn",
   "qs.parseDynCustom": "scr_qs_parse_dyn_custom",
+  "qs.parseDynLive": "scr_qs_parse_dyn_live",
+  "qs.parseDynLiveCustom": "scr_qs_parse_dyn_live_custom",
   // Timer handle bookkeeping (never throws; the comma-shaped chaining
   // forms are special-cased in emitLibCall).
   "timers.hasRef": "scr_timer_has_ref",
@@ -1283,6 +1304,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "cp.spawnSyncEnv": "scr_spawn_sync_env",
   "cp.spawnSyncExt": "scr_spawn_sync_ext",
   "cp.spawnSyncExtEnv": "scr_spawn_sync_ext_env",
+  "cp.spawnSyncDynamic": "scr_spawn_sync_dynamic",
   "cp.execSync": "scr_exec_sync",
   "cp.execSyncBytes": "scr_exec_sync_bytes",
   "cp.execCapture": "scr_exec_capture",
@@ -1532,6 +1554,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "event.set": "scr_event_obj_set",
   "blob.new": "scr_blob_new",
   "wasm.compile": "scr_wasm_compile",
+  "wasm.compileStreaming": "scr_wasm_compile_streaming",
+  "wasm.instantiateStreaming": "scr_wasm_instantiate_streaming",
   "wasm.validate": "scr_wasm_validate",
   "wasm.instantiate": "scr_wasm_instantiate",
   "wasm.moduleNew": "scr_wasm_module_new",
@@ -1541,12 +1565,16 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "wasm.memoryNew": "scr_wasm_memory_construct",
   "wasm.tableNew": "scr_wasm_table_construct",
   "wasm.globalNew": "scr_wasm_global_construct",
-  "wasm.withoutNew": "scr_wasm_construct_without_new",
+  "wasm.tagNew": "scr_wasm_tag_construct",
+  "wasm.exceptionNew": "scr_wasm_exception_construct",
+  "wasm.newRefusal": "scr_wasm_new_refusal",
   "wasm.moduleImports": "scr_wasm_module_imports",
   "wasm.moduleExports": "scr_wasm_module_exports",
   "wasm.moduleCustomSections": "scr_wasm_module_custom_sections",
   "wasm.valueOf": "scr_wasm_value_of",
+  "wasm.prototypeMethod": "scr_wasm_prototype_method",
   "wasm.suspendingNew": "scr_wasm_suspending_new",
+  "wasm.setSuspendingReader": "scr_wasm_set_suspending_reader",
   "wasm.promising": "scr_wasm_promising",
   "wasm.notConstructor": "scr_wasm_not_constructor",
   "wasm.function": "scr_wasm_function",
@@ -1585,6 +1613,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "json.parse": "scr_json_parse",
   "json.parseReviver": "scr_json_parse_reviver",
   "json.stringifyReplacer": "scr_json_stringify_replacer",
+  "json.stringifyArrayReplacer": "scr_json_stringify_replacer",
   "json.stringifyValue": "scr_json_stringify_value",
   "nodeIsland.callSync": "scr_node_island_call_sync",
   "nodeIsland.call": "scr_node_island_call",
@@ -1700,6 +1729,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "child.propsResolve": "scr_dyn_promise_resolve_hp",
   "dyn.typeof": "scr_dyn_typeof",
   "dyn.objectTag": "scr_dyn_object_tag_of",
+  "dyn.tagValue": "scr_dyn_tag_value",
   "dyn.freeze": "scr_dyn_freeze",
   "dyn.isFrozen": "scr_dyn_is_frozen",
   "class.defineField": "scr_class_define_field",
@@ -1744,6 +1774,17 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.generatorThis": "scr_gen_receiver",
   "gen.parkDelegateResult": "scr_gen_park_delegate_result",
   "insp.dyn": "scr_insp_dyn",
+  "insp.promisePending": "scr_insp_promise_pending",
+  "insp.promiseIsPending": "scr_promise_is_pending",
+  "insp.promiseIsRejected": "scr_promise_is_rejected",
+  "insp.promiseBlocks": "scr_insp_promise_blocks",
+  "insp.promiseBlocked": "scr_insp_promise_blocked",
+  "insp.promiseFulfilled": "scr_insp_promise_fulfilled",
+  "insp.promiseRejected": "scr_insp_promise_rejected",
+  "promise.payloadF64": "scr_promise_payload_f64",
+  "promise.payloadBool": "scr_promise_payload_bool",
+  "promise.payloadStr": "scr_promise_payload_str",
+  "promise.payloadRef": "scr_promise_payload_ref",
   "insp.dynS": "scr_insp_dyn_s",
   "insp.format": "scr_insp_format_pack",
   "insp.formatSnapshot": "scr_insp_format_pack_snapshot",
@@ -1900,9 +1941,13 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.markUncloneable": "scr_mark_uncloneable",
   "stream.workerStdio": "scr_stream_worker_stdio",
   "worker.broadcastChannel": "scr_worker_broadcast_channel",
+  "worker.postMessageToThread": "scr_worker_post_message_to_thread",
   "event.broadcastInstall": "scr_et_broadcast_install",
   "process.stdinDestroy": "scr_process_stdin_destroy",
-  "process.stdinSetRawMode": "scr_process_stdin_set_raw_mode",
+  "process.stdinSetRawMode": "scr_process_stdin_set_raw_mode_bool",
+  "process.stdinSetRawModeNamed": "scr_process_stdin_set_raw_mode_named",
+  "process.stdinSetRawModeValue": "scr_process_stdin_set_raw_mode_value",
+  "process.stdinRawMode": "scr_process_stdin_raw_mode",
   "stdin.pause": "scr_stdin_pause",
   "stdin.resume": "scr_stdin_resume",
   "stdin.ref": "scr_stdin_ref",
@@ -1918,6 +1963,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   // family have non-generic shapes (adapter/variadic) — special-cased in
   // emitLibCall.
   "emitter.new": "scr_emitter_new",
+  "emitter.newAsync": "scr_emitter_new_async",
+  "emitter.asyncResource": "scr_emitter_async_resource",
   "emitter.className": "scr_emitter_class_name",
   "emitter.ctor": "scr_emitter_init",
   "emitter.off": "scr_emitter_off",
@@ -2432,6 +2479,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   // AsyncResource (scr_async_dyn.c): 1-based f64 handles over the resource
   // registry; runInScope/bind/bindStatic dispatch user callbacks (may-throw).
   "ar.new": "scr_ar_new",
+  "ar.newEmitter": "scr_eaer_new",
   "ar.runInScope": "scr_ar_run_in_scope",
   "ar.bind": "scr_ar_bind",
   "ar.bindStatic": "scr_ar_bind_static",
@@ -2461,6 +2509,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   // onUnhandledRejection marks the loop live (the checkpoint report
   // dispatches the listeners).
   "process.onWarning": "scr_process_on_warning",
+  "process.onWorkerMessage": "scr_process_on_worker_message",
+  "process.offWorkerMessage": "scr_process_off_worker_message",
   "process.offWarning": "scr_process_off_warning",
   "process.emit": "scr_process_emit_named",
   "process.emitSignal": "scr_process_emit_signal",
@@ -2478,6 +2528,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.offRejectionHandled": "scr_process_off_rejection_handled",
   "process.onMultipleResolves": "scr_process_on_multiple_resolves",
   "process.offMultipleResolves": "scr_process_off_multiple_resolves",
+  "process.onWorker": "scr_process_on_worker",
+  "process.offWorker": "scr_process_off_worker",
   // process listeners introspection: the entry points live in
   // scr_async_dyn.c and compose its families with scr_events.c's signal and
   // exit registries.
@@ -2527,6 +2579,10 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "disposable.stackNew": "scr_disposable_stack_new",
   "disposable.stackIs": "scr_disposable_stack_is",
   "disposable.stackUseCallback": "scr_disposable_stack_use_callback",
+  "disposable.asyncStackNew": "scr_async_disposable_stack_new",
+  "disposable.asyncStackIs": "scr_async_disposable_stack_is",
+  "disposable.asyncStackUseCallback": "scr_async_disposable_stack_use_callback",
+  "disposable.asyncStackUseFallback": "scr_async_disposable_stack_use_fallback",
   "dyn.reflectSet": "scr_dyn_reflect_set",
   "dyn.reflectDefine": "scr_dyn_reflect_define",
   "dyn.abstractEq": "scr_dyn_abstract_eq",
@@ -2685,6 +2741,7 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   // the deferred tick queue, and its callbacks run from the exit listeners
   // the loop's end installs the ordering for: the queue must drain.
   "process.finalization",
+  "process.execve",
   // Constructor-function streams defer their events on the stream ticks.
   "dyn.builtinStreamClass",
   // Decipheriv.setAuthTag reports DEP0182 on the next tick.
@@ -2735,6 +2792,7 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   "worker.channel",
   "worker.receiveMessageOnPort",
   "worker.broadcastChannel",
+  "worker.postMessageToThread",
   "process.stdio",
   // The same stream object for a procStream value.
   "process.stdioOf",
@@ -2764,6 +2822,9 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   // loop a program that only marks would never run the callback (Node's
   // loop drains that immediate), and the queued dispatch would leak.
   "perf.observerNew",
+  "perf.resourceMark",
+  "perf.addListener",
+  "perf.onHandlerSet",
   "abort.controllerNew",
   // AbortSignal.abort(), any and any over an array literal create signal
   // engines whose listeners report exceptions from a nextTick, so the loop

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/for-await-collection-thenables.ts"
+ ],
+ "diags": []
+}

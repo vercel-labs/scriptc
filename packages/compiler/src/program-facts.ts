@@ -164,6 +164,18 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["namesWebStreamClass"],
   },
   {
+    name: "names-urlpattern",
+    file: `${SRC}/frontend/lowering/global-values.ts`,
+    symbol: "programNamesUrlPattern",
+    source: "symbols",
+    scope: "program",
+    setBy: "a reference to the global URLPattern class in a JavaScript source",
+    gates: "computed reads of the global object answer URLPattern, which links scr_urlpattern.c",
+    narrower: "the name read",
+    tracked: null,
+    lowererFields: ["namesUrlPattern"],
+  },
+  {
     name: "uses-compression-streams",
     file: `${SRC}/frontend/lowering/builtins/web-streams-dyn.ts`,
     symbol: "programUsesCompressionStreams",
@@ -369,7 +381,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     source: "types",
     scope: "program",
     setBy:
-      "a JavaScript write, delete, definition or integrity call on a typed handle (a stream, a socket, a Map and the like)",
+      "a JavaScript write, delete, definition or integrity call on a typed handle (a stream, a socket, a Map and the like), or a write through a dynamic value, a delete of a seeded own property, or an own-name walk or reflective delete with a receiver the census cannot type, in a program that builds a cipher, DiffieHellman or ECDH handle",
     gates:
       "typed handle receivers of the granted classes are boxed into their checked-dynamic value",
     narrower: "per handle class already; per value needs a table on the handle",
@@ -475,6 +487,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
       "an assignment, delete or reflective definition of a member with a method's name, on any receiver",
     gates: "the static answer for that method of every class that declares the name",
     narrower: "the receiver's class",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
+    name: "static-own-updates",
+    file: `${SRC}/frontend/lowering/static-own-properties.ts`,
+    symbol: "staticOwnUpdates",
+    source: "syntax",
+    scope: "type",
+    setBy:
+      "a `++` or `--` update of a static member written through a class name (`Sub.count++`), which JavaScript answers by creating an own property on the subclass, so the declaring class's storage no longer answers for it",
+    gates:
+      "a read of that field through that class or a class below it consults the own-property flag and value first, and the update stores there; every other inherited static read keeps the declaring class's global",
+    narrower:
+      "the class and member the update names, which the scan already resolves through the class symbol; a read that passes the class through a value (a class-typed slot, `(Sub as any)`) does not yet consult the own property",
     tracked: null,
     lowererFields: [],
   },
@@ -964,6 +991,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     1,
     "names-web-stream-class",
   ),
+  decides("frontend/lowering/global-values.ts#programNamesUrlPattern", 1, "names-urlpattern"),
   decides(
     "frontend/lowering/builtins/web-streams-dyn.ts#programUsesTypedWebStreams",
     1,
@@ -1066,6 +1094,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     2,
     "closed-world",
     "the names the program assigns on the global object; only reads of those names change",
+  ),
+  scan(
+    "frontend/lowering/expressions/proxy-sources.ts#proxyTaintedAssignmentSymbols",
+    1,
+    "prefilter",
+    "a file that writes a Proxy-tainted value spells `Proxy`; the walk behind it decides, from the file's syntax tree, which symbols a declaration, an assignment or a call fills with a Proxy identity or a revocable record, and that mark changes only those symbols' storage and the ABI of a parameter they were written to",
   ),
   decides(
     "frontend/lowering/global-object-writes.ts#globalObjectWrites",
@@ -1172,9 +1206,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lowerer.ts#Lowerer",
-    4,
+    5,
     "prefilter",
-    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units; isNativeProxyTargetSymbol walks the sources once for the bindings a `new Proxy(binding, ...)` uses as its target, which decides that binding's checked-dynamic storage (the Proxy's own property table)",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units; isNativeProxyTargetSymbol walks the sources once for the bindings a `new Proxy(binding, ...)` uses as its target, which decides that binding's checked-dynamic storage (the Proxy's own property table); writtenBindings walks the sources once for every binding the program assigns, which decides for each JSON replacer call site whether the replacer is treated as a property list or left open",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",

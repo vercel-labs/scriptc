@@ -18,6 +18,7 @@ export type BuiltinClassRef =
   | { kind: "error" | "emitter" | "stream"; info: ClassInfo; name: string }
   | { kind: "zlib"; mode: number; name: string }
   | { kind: "collection"; which: "Map" | "Set"; name: string }
+  | { kind: "stats"; name: string }
   | { kind: "fsStream"; readable: boolean; name: string };
 
 /** The builtin class `expr` names: a direct spelling (`EventEmitter`,
@@ -43,6 +44,7 @@ export function builtinClassRefOf(lowerer: Lowerer, expr: ts.Expression): Builti
   if (symbol.flags & ts.SymbolFlags.Alias) symbol = lowerer.checker.getAliasedSymbol(symbol);
   const which = stdlibGlobalNameOf(lowerer, e);
   if (which === "Map" || which === "Set") return { kind: "collection", which, name: which };
+  if (fsStatsClassRefOf(lowerer, e)) return { kind: "stats", name: "Stats" };
   const error = lowerer.builtinErrorInfoOf(symbol);
   if (error) return { kind: "error", info: error, name: runtimeClassName(error) };
   const emitter = lowerer.builtinEmitterInfoOf(symbol);
@@ -55,6 +57,37 @@ export function builtinClassRefOf(lowerer: Lowerer, expr: ts.Expression): Builti
   if (fsStream !== null)
     return { kind: "fsStream", readable: fsStream === "ReadStream", name: fsStream };
   return null;
+}
+
+/** Whether `expr` names node:fs's Stats class: the `fs.Stats` member read
+ * (through parentheses and type assertions) or a named `Stats` import. */
+function aliasedStatsImport(lowerer: Lowerer, id: ts.Identifier): boolean {
+  for (const declaration of lowerer.checker.getSymbolAtLocation(id)?.declarations ?? [])
+    if (
+      ts.isImportSpecifier(declaration) &&
+      declaration.propertyName !== undefined &&
+      ts.isIdentifier(declaration.propertyName) &&
+      declaration.propertyName.text === "Stats"
+    )
+      return true;
+  return false;
+}
+
+export function fsStatsClassRefOf(lowerer: Lowerer, expr: ts.Expression): boolean {
+  const e = withoutParenthesesTypeWrappers(expr);
+  const named = ts.isIdentifier(e)
+    ? e.text === "Stats" || aliasedStatsImport(lowerer, e)
+    : ts.isPropertyAccessExpression(e) &&
+      !e.questionDotToken &&
+      e.name.text === "Stats" &&
+      ts.isIdentifier(withoutParenthesesTypeWrappers(e.expression));
+  if (!named) return false;
+  const bi = ts.isIdentifier(e)
+    ? lowerer.builtinImportOf(e)
+    : ts.isPropertyAccessExpression(e) && !e.questionDotToken
+      ? lowerer.builtinMemberOf(e)
+      : null;
+  return bi !== null && bi.module === "fs" && bi.member === "Stats";
 }
 
 /* `ReadStream` or `WriteStream` when `symbol` is node:fs's class of that
@@ -160,7 +193,13 @@ export function registerBuiltinClassAlias(
  * null. */
 export function runtimeClassValueOf(lowerer: Lowerer, expr: ts.Expression): ClassInfo | null {
   const ref = builtinClassRefOf(lowerer, expr);
-  if (ref === null || ref.kind === "zlib" || ref.kind === "collection" || ref.kind === "fsStream")
+  if (
+    ref === null ||
+    ref.kind === "zlib" ||
+    ref.kind === "collection" ||
+    ref.kind === "stats" ||
+    ref.kind === "fsStream"
+  )
     return null;
   return ref.info.valueCtorParams !== undefined ? ref.info : null;
 }
@@ -189,6 +228,9 @@ export function runtimeClassValueOfType(lowerer: Lowerer, type: ts.Type): string
   const symbol = type.getSymbol();
   if (!symbol || !lowerer.isStdlibSymbol(symbol)) return null;
   let info = lowerer.builtinEmitterInfoOf(symbol) ?? lowerer.builtinStreamInfoOf(symbol);
+  if (!info && ts.symbolName(symbol) === "AssertionError") {
+    info = lowerer.classes.get("%AssertionError") ?? null;
+  }
   if (!info && ts.symbolName(symbol).endsWith("Constructor")) {
     for (const [irName, rec] of RUNTIME_ERROR_CLASSES) {
       if (`${rec.lib}Constructor` === ts.symbolName(symbol))
@@ -215,6 +257,7 @@ function commonRuntimeAncestor(infos: ClassInfo[]): ClassInfo | null {
 export function sameBuiltinClass(a: BuiltinClassRef, b: BuiltinClassRef): boolean {
   if (a.kind === "zlib") return b.kind === "zlib" && a.mode === b.mode;
   if (a.kind === "collection") return b.kind === "collection" && a.which === b.which;
+  if (a.kind === "stats" || b.kind === "stats") return a.kind === b.kind;
   if (a.kind === "fsStream") return b.kind === "fsStream" && a.readable === b.readable;
   return b.kind === a.kind && b.info === a.info;
 }

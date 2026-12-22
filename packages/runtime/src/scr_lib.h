@@ -393,6 +393,12 @@ ScrDyn *scr_perf_entry_detail(double i);
 double scr_perf_resource_mark(ScrDyn *args);
 void scr_perf_resource_clear(ScrDyn *args);
 void scr_perf_resource_buffer_size(ScrDyn *args);
+/* performance.addEventListener(type, listener[, options]) (MAY THROW, the
+ * EventTarget argument checks) and the onresourcetimingbufferfull handler
+ * attribute's assignment: both land in performance's EventTarget, which
+ * dispatches 'resourcetimingbufferfull' when the resource buffer is full. */
+void scr_perf_add_listener(ScrDyn *args);
+void scr_perf_on_handler_set(ScrDyn *value);
 double scr_perf_entry_resource_num(double i, double which);
 double scr_perf_entry_resource_has(double i, double which);
 ScrStr *scr_perf_entry_resource_str(double i, double which);
@@ -436,6 +442,9 @@ double scr_perf_list_entries(ScrDyn *list, ScrDyn *args, double which);
 bool scr_dyn_perf_handle_is(const ScrDyn *value, double which);
 bool scr_dyn_perf_entry_is(const ScrDyn *value, double which);
 void scr_dyn_perf_entry_finish(ScrDyn *object);
+void scr_dyn_perf_entry_meta(ScrDyn *object, const ScrStr *name, const ScrStr *entry_type,
+                             double start, double duration, ScrDyn *detail);
+bool scr_dyn_perf_entry_is_instance(const ScrDyn *value);
 uint64_t scr_hrtime_ns(void);
 ScrDyn *scr_process_hrtime_value(void);
 double scr_cpu_user(void);
@@ -554,6 +563,13 @@ void scr_net_set_default_autosel(const ScrDyn *value);
  * checks. scr_fs_exists mirrors Node's existsSync: errors become false,
  * never a throw. */
 ScrStr *scr_fs_read_file(ScrStr *path);
+/* fs.promises.readFile's text form: the same read with Node's
+ * ERR_FS_FILE_TOO_LARGE guard over an oversized regular file. */
+ScrStr *scr_fs_read_file_checked(ScrStr *path);
+/* Node's kIoMaxLength guard for a whole-file read: false with
+ * ERR_FS_FILE_TOO_LARGE pending when the descriptor's regular file is
+ * larger. */
+bool scr_fs_read_size_ok(int fd, bool remaining);
 /* realpath(3) (+1 fresh); failures throw with Node's realpathSync
  * spelling (syscall "lstat"). */
 ScrStr *scr_fs_realpath(ScrStr *path);
@@ -771,9 +787,30 @@ void scr_atomics_waitasync_teardown(void);
 bool scr_process_is_tty(double fd);
 bool scr_process_is_tty_value(const ScrDyn *fd);
 void scr_process_stdin_destroy(void);
-void scr_process_stdin_set_raw_mode(bool raw);
+
+/* The three terminal states Node's setRawMode names, in libuv's
+ * UV_TTY_MODE_* order. */
+typedef enum {
+  SCR_STDIN_MODE_COOKED = 0,
+  SCR_STDIN_MODE_RAW = 1,
+  SCR_STDIN_MODE_IO = 2,
+} ScrStdinMode;
+
+/* Enter one of the three states on stdin's terminal, throwing Node's
+ * catchable TypeError on a non-TTY stdin. */
+bool scr_process_stdin_set_raw_mode(bool raw);
+/* The same call for each argument shape the compiler keeps apart: a boolean,
+ * a string value ('raw'/'io', else Node's ERR_INVALID_ARG_VALUE), and an
+ * untyped value (a string as above, anything else by truthiness). */
+void scr_process_stdin_set_raw_mode_bool(bool raw);
+void scr_process_stdin_set_raw_mode_named(const ScrStr *mode);
+void scr_process_stdin_set_raw_mode_value(const ScrDyn *mode);
 /* The mode the last TTY setRawMode call set (process.stdin.isRaw). */
 bool scr_process_stdin_raw(void);
+/* The same mode as readStream.rawMode names it, or -1 on a non-TTY stdin. */
+double scr_process_stdin_raw_mode(void);
+/* That mode's name ('raw' or 'io') as a fresh string, +1. */
+ScrStr *scr_process_stdin_raw_mode_name(void);
 /* Put the terminal back in the mode it had before the first raw entry
  * (libuv's uv_tty_reset_mode): at process exit and on process.exit(). */
 void scr_process_stdin_restore_mode(void);
@@ -912,6 +949,9 @@ ScrDyn *scr_dirent_dyn(ScrStr *name, ScrStr *parent, double kind);
  * `_opt` form answers NULL (no exception) for the dynamic undefined a
  * suppressed missing entry answers. */
 ScrStats *scr_stats_from_dyn(const ScrDyn *object);
+/* `x instanceof fs.Stats` over a checked-dynamic value: true exactly for the
+ * Stats object the stat calls answer (BigIntStats is a class of its own). */
+bool scr_stats_is_dyn(const ScrDyn *value);
 ScrStats *scr_stats_from_dyn_opt(const ScrDyn *object);
 
 /* fs/promises: the SAME sync operations, minting an already-settled

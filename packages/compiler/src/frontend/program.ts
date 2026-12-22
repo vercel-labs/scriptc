@@ -4686,6 +4686,15 @@ function voidCallResultReadDiags7(
   files: readonly ts.SourceFile[],
 ): ScrDiagnostic[] {
   const checker = program.getTypeChecker();
+  // The pass reads the type of every call expression. Ask for those types
+  // in batches first: the checker's memo answers the walk's per-node reads
+  // without a round trip each, which is what this pass otherwise pays on a
+  // large program.
+  const prefetchTypeQueries = (
+    checker as unknown as {
+      prefetchTypeQueries?: (nodes: readonly ts.Node[]) => void;
+    }
+  ).prefetchTypeQueries;
   const diags: ScrDiagnostic[] = [];
   // A read coerced to a boolean (an argument to `Boolean(...)`) reads the
   // answer where a void-typed member value is unproven (voidCalleeDropsItsAnswer).
@@ -4884,6 +4893,14 @@ function voidCallResultReadDiags7(
   checker.prefetchSymbolsAtExact(calleeNodes);
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
+    if (prefetchTypeQueries !== undefined) {
+      const calls: ts.Node[] = [];
+      ts.walkPreorder(sf, (node) => {
+        if (ts.isCallExpression(node)) calls.push(node);
+        return undefined;
+      });
+      prefetchTypeQueries.call(checker, calls);
+    }
     const stack: ts.Node[] = [sf];
     while (stack.length > 0) {
       const node = stack.pop()!;
@@ -5339,7 +5356,7 @@ function nodeEsmSyntaxMarker7(sf: ts.SourceFile): ts.Node | null {
     }
     if (
       ts.isVariableStatement(stmt) &&
-      (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0
+      (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0
     ) {
       for (const decl of stmt.declarationList.declarations.nodes) {
         const hit = bindingDeclaresCjsWrapper7(decl.name);
@@ -7331,8 +7348,7 @@ function computeCycleEarlyBindings7(
             ts.ModifierFlags.Ambient) ===
             0
         ) {
-          const lexical =
-            (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
+          const lexical = (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0;
           for (const d of stmt.declarationList.declarations.nodes) {
             for (const name of boundNames7(d.name)) {
               declared.push({ name, kind: lexical ? "lexical" : "var" });
@@ -7853,7 +7869,7 @@ function moduleEarlyBindingsOf7(
       candidates.push({ name: stmt.name, index, start: ts.tokenStartOfNode(stmt), cls: stmt });
       candidateNames.add(stmt.name.text);
     } else if (ts.isVariableStatement(stmt)) {
-      const lexical = (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
+      const lexical = (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0;
       for (const d of stmt.declarationList.declarations.nodes) {
         if (ts.isIdentifier(d.name) && d.initializer !== undefined) {
           const units: ts.Node[] = [];
@@ -8552,6 +8568,9 @@ function registerWorkspaceEdges(load: LoadResult): void {
  * produces. */
 interface PreflightStructure {
   order: ts.SourceFile[];
+  /** Program files reached only through erased type imports (`import type`,
+   * `export type … from`): checker input the build never compiles. */
+  typeOnlyFiles: ReadonlySet<ts.SourceFile>;
   moduleEdges: ReadonlyMap<ts.SourceFile, readonly CycleEdge[]>;
   dynamicImportRejections: ReadonlyMap<ts.SourceFile, StartupCrash>;
   inlineRequireCycleCalls: ReadonlySet<ts.Node>;
@@ -8626,10 +8645,22 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
   const resolveRuntimeEdge = (
     sf: ts.SourceFile,
     spec: string,
-    resolutionKind?: "import" | "require",
-  ): ts.SourceFile | null =>
-    resolveImport7(program, sf, spec, resolutionKind, false) ??
-    npmStaticDepSf7(program, sf, spec, resolutionKind);
+    resolutionKind?: "import" | "require" | "bounded",
+  ): ts.SourceFile | null => {
+    // A bounded computed-import value names its module at run time, so it
+    // follows Node's exact-file resolution: the lookup lowering makes for the
+    // same value (lower-modules.ts), with no TypeScript extension or
+    // directory fallback. Null means the load rejects, not that the file is
+    // reached.
+    if (resolutionKind === "bounded") {
+      const path = resolveNodeRuntimeModule(sf.fileName, spec);
+      return path === null ? null : (program.getSourceFile(path) ?? null);
+    }
+    return (
+      resolveImport7(program, sf, spec, resolutionKind, false) ??
+      npmStaticDepSf7(program, sf, spec, resolutionKind)
+    );
+  };
   const typeOnlyFiles = typeOnlyReachedFiles(
     program,
     entry,
@@ -8983,7 +9014,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
           if (refusal !== null) {
             refuse(
               refusal.message,
-              "%Error",
+              refusal.errorName === "TypeError" ? "%TypeError" : "%Error",
               `the '${spec}' package (its runtime resolution fails: ${refusal.message})`,
               refusal.code,
             );
@@ -9063,7 +9094,12 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
             const ambientNote = ambientDeclared(spec)
               ? `the '${spec}' module (it exists only as an ambient 'declare module' type surface — there is no runtime module to import)`
               : `the '${spec}' package (nothing installed resolves it)`;
-            refuse(refusal.message, "%Error", ambientNote, refusal.code);
+            refuse(
+              refusal.message,
+              refusal.errorName === "TypeError" ? "%TypeError" : "%Error",
+              ambientNote,
+              refusal.code,
+            );
             continue;
           }
           // Runtime-resolvable (or a shape the probe stays conservative
@@ -9666,6 +9702,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
 
   return {
     order,
+    typeOnlyFiles,
     moduleEdges: edges,
     dynamicImportRejections,
     inlineRequireCycleCalls,
@@ -9691,7 +9728,7 @@ function preflight7(load: LoadResult): {
   registerWorkspaceEdges(load);
   const gate = preflightGate7(load);
   const structure = preflightStructure(load);
-  const { diags, startupCrash } = preflightDiagnostics7(load, structure, gate.diags);
+  const { diags, startupCrash } = preflightDiagnostics7(load, structure, gate);
   return {
     diags,
     moduleOrder: structure.order,
@@ -9710,12 +9747,28 @@ function preflight7(load: LoadResult): {
 function preflightDiagnostics7(
   load: LoadResult,
   structure: PreflightStructure,
-  gate: ScrDiagnostic[],
+  gate: PreflightGate,
 ): { diags: ScrDiagnostic[]; startupCrash: StartupCrash | null } {
   const { program, entry } = load;
   const order = structure.order;
   const diags: ScrDiagnostic[] = [...load.configDiags];
-  for (const d of gate) diags.push(d);
+  // A JavaScript file reached only through an erased type import contributes
+  // types, never runtime support: Node does not load it, the module graph
+  // walk leaves it out, and the build compiles nothing from it. The construct
+  // its gate refusal names is therefore never built, so the refusal asks for
+  // support nothing uses (#5476). A real module load (`import { type X }`)
+  // puts the file in the graph and keeps the refusal.
+  const typeOnlyNames =
+    structure.typeOnlyFiles.size === 0
+      ? null
+      : new Set([...structure.typeOnlyFiles].map((sf) => sf.fileName));
+  const unbuilt = new Set<ScrDiagnostic>();
+  if (typeOnlyNames !== null) {
+    for (const refusal of gate.jsTriageRefusals) {
+      if (typeOnlyNames.has(refusal.file)) unbuilt.add(refusal.diag);
+    }
+  }
+  for (const d of gate.diags) if (!unbuilt.has(d)) diags.push(d);
   for (const d of structure.diags) diags.push(d);
   // ECMAScript's sloppy-mode WRITE to an undeclared name, which the JS
   // relaxation above admits for READS (plan D-2): refused by name, with the
@@ -9828,6 +9881,13 @@ export function blockCommentSpansOf(sf: ts.SourceFile): readonly (readonly [numb
 interface PreflightGate {
   diags: ScrDiagnostic[];
   admittedOpinions: readonly AdmittedOpinion[];
+  /** The gate's JavaScript construct refusals (the `refuse`/`rewrite` rows of
+   * tsc-codes.ts), each with the file whose construct it refuses. A file
+   * reached only through an erased type import is checker input, never a
+   * program module (preflightStructure's typeOnlyFiles), so its refusal asks
+   * the build for runtime support nothing uses: preflightDiagnostics7 drops
+   * those once the module graph is known (#5476). */
+  jsTriageRefusals: readonly { diag: ScrDiagnostic; file: string }[];
 }
 
 /** The symbol- or string-keyed computed property names of each source file, in
@@ -9982,6 +10042,7 @@ export function jsSymbolKeyedClassName(program: ts.Program, d: ts.Diagnostic): b
 function preflightGate7(load: LoadResult): PreflightGate {
   const { program, entry } = load;
   const diags: ScrDiagnostic[] = [];
+  const jsTriageRefusals: { diag: ScrDiagnostic; file: string }[] = [];
   const unselectedPackageJsFile = unselectedPackageJsFilePredicate(entry.fileName);
   const toPassthrough = (d: ts.Diagnostic): ScrDiagnostic | null => {
     const message = ts.flattenDiagnosticMessageText(d, "\n");
@@ -10017,6 +10078,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
         triaged.feature,
         `${triaged.hint} (TypeScript reports TS${d.code} here.)`,
       );
+      jsTriageRefusals.push({ diag, file });
       return diag;
     }
     const diag = tscPassthroughDiag(message, { file, start, end });
@@ -10503,7 +10565,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
     }
   }
 
-  return { diags, admittedOpinions: [...admittedOpinions.values()] };
+  return { diags, admittedOpinions: [...admittedOpinions.values()], jsTriageRefusals };
 }
 
 /* ── the CJS named-import link check ─────────────────────────────────────

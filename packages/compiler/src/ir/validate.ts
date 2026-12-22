@@ -4616,6 +4616,7 @@ function validateFunction(
     // whose element signature the event (a literal at the call site)
     // selects; their own check below requires a func array.
     const variableResult =
+      e.fn === "promise.payloadRef" ||
       e.fn === "net.serverListeners" ||
       e.fn === "http.serverListeners" ||
       // The typed encodeInto answers the call site's own { read, written }
@@ -5089,6 +5090,20 @@ function validateFunction(
         def.arms[1]!.kind === "undefinedT";
       if (!ok) {
         err(`libCall process.stdinIsRaw must return the 'boolean | undefined' union`, e.loc);
+      }
+      return true;
+    }
+    if (e.fn === "process.stdinRawMode") {
+      const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+      const kinds = def?.arms
+        .map((a) => a.kind)
+        .sort()
+        .join(",");
+      if (kinds !== "bool,string,undefinedT") {
+        err(
+          `libCall process.stdinRawMode must return the 'raw | io | false | undefined' union`,
+          e.loc,
+        );
       }
       return true;
     }
@@ -5834,7 +5849,7 @@ function validateFunction(
       }
       return true;
     }
-    if (e.fn === "qs.parse" || e.fn === "qs.parseCustom") {
+    if (e.fn.startsWith("qs.parse") && !e.fn.startsWith("qs.parseDyn")) {
       // Result: a pure index-signature record whose value union
       // carries a string arm and a string[] arm (undefined tolerated
       // — @types/node's Dict — and f64 too: the header-family
@@ -6901,9 +6916,12 @@ function validateFunction(
         }
         return false;
       };
-      if (e.fn === "emitter.new") {
+      if (e.fn === "emitter.new" || e.fn === "emitter.newAsync") {
         if (e.type.kind !== "object" || e.type.className !== RUNTIME_EMITTER_CLASS) {
-          err(`libCall emitter.new must return '%EventEmitter', got ${e.type.kind}`, e.loc);
+          err(`libCall ${e.fn} must return '%EventEmitter', got ${e.type.kind}`, e.loc);
+        }
+        if (e.fn === "emitter.newAsync" && e.args[0]?.type.kind !== "dyn") {
+          err("libCall emitter.newAsync takes the +1 AsyncResource handle", e.loc);
         }
         return true;
       }

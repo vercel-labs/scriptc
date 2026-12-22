@@ -76,6 +76,70 @@ declare module "http" {
    * merges into outgoing literals as a copy; the fallback keeps reads
    * simple and spreads target the same string | undefined slot). */
   export type OutgoingHttpHeaders = { [name: string]: number | string | string[] | undefined };
+  /* @types/node names the incoming headers whose value the parser always
+   * answers as a string, so a read of one of them is `string | undefined`
+   * and `.startsWith` typechecks; an arbitrary or computed name keeps the
+   * index-signature value, where an array a program assigned lives
+   * (`set-cookie`'s shape) — see IncomingHttpHeaders in @types/node. */
+  export interface IncomingHttpHeaders {
+    [name: string]: string | string[] | undefined;
+    "accept"?: string;
+    "accept-encoding"?: string;
+    "accept-language"?: string;
+    "accept-patch"?: string;
+    "accept-ranges"?: string;
+    "access-control-allow-credentials"?: string;
+    "access-control-allow-headers"?: string;
+    "access-control-allow-methods"?: string;
+    "access-control-allow-origin"?: string;
+    "access-control-expose-headers"?: string;
+    "access-control-max-age"?: string;
+    "access-control-request-headers"?: string;
+    "access-control-request-method"?: string;
+    "age"?: string;
+    "allow"?: string;
+    "authorization"?: string;
+    "cache-control"?: string;
+    "connection"?: string;
+    "content-disposition"?: string;
+    "content-encoding"?: string;
+    "content-language"?: string;
+    "content-length"?: string;
+    "content-location"?: string;
+    "content-range"?: string;
+    "content-type"?: string;
+    "cookie"?: string;
+    "date"?: string;
+    "expect"?: string;
+    "expires"?: string;
+    "from"?: string;
+    "host"?: string;
+    "if-match"?: string;
+    "if-modified-since"?: string;
+    "if-none-match"?: string;
+    "if-range"?: string;
+    "if-unmodified-since"?: string;
+    "last-modified"?: string;
+    "link"?: string;
+    "location"?: string;
+    "max-forwards"?: string;
+    "origin"?: string;
+    "pragma"?: string;
+    "proxy-authenticate"?: string;
+    "proxy-authorization"?: string;
+    "range"?: string;
+    "referer"?: string;
+    "refresh"?: string;
+    "retry-after"?: string;
+    "server"?: string;
+    "set-cookie"?: string[];
+    "strict-transport-security"?: string;
+    "transfer-encoding"?: string;
+    "user-agent"?: string;
+    "vary"?: string;
+    "via"?: string;
+    "www-authenticate"?: string;
+  }
   export interface IncomingMessage {
     /* url, method and headers are own data properties Node assigns in its
      * constructor and a program may assign again (a dev server builds a
@@ -93,7 +157,7 @@ declare module "http" {
     readonly statusMessage: string | undefined;
     readonly socket: Socket;
     readonly connection: Socket;
-    headers: { [name: string]: string | string[] | undefined };
+    headers: IncomingHttpHeaders;
     readonly headersDistinct: { [name: string]: string[] | undefined };
     readonly rawHeaders: string[];
     readonly trailers: { [name: string]: string | undefined };

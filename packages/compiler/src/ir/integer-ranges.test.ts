@@ -2,12 +2,22 @@ import { expect, test } from "vitest";
 import {
   analyzeIntegerRangeFacts,
   analyzeIntegerRanges,
+  analyzeLoopSubtreeRanges,
   bitwiseIdentityOperand,
   bitwiseRange,
   type BitwiseOp,
   type BitwiseOperand,
 } from "./integer-ranges.js";
-import { BOOL, F64, STRING, type IrExpr, type IrFunction, type IrStmt } from "./ir.js";
+import {
+  BOOL,
+  F64,
+  STRING,
+  type IrExpr,
+  type IrFunction,
+  type IrLocal,
+  type IrStmt,
+  type IrType,
+} from "./ir.js";
 
 const loc = { file: "test.ts", start: 0, end: 0 };
 const num = (value: number): IrExpr => ({ loc, kind: "numLit", value, type: F64 });
@@ -1504,4 +1514,56 @@ test("a cursor of a loop over a typed array keeps its writes within the largest 
   // The sum of the header range passes the largest typed array length; the
   // write takes the loop range instead.
   expect(analyzeIntegerRanges(f).get(counted)).toEqual({ min: 1, max: 2 ** 48 });
+});
+
+/** `for (let i = 0; i < 64; i++) { const v = src[i]; const d = (v % 15) + 1;
+ *    const previous = d--; const q = 1000 % d; }`: a loop-private divisor
+ * whose only other write is the postfix update its own neighbor declares. */
+function postfixDivisorLoop() {
+  const bytes: IrType = { kind: "bytes", elem: "u8" };
+  const read: IrExpr = {
+    loc,
+    kind: "bytesIntrinsic",
+    method: "get",
+    receiver: { loc, kind: "varRef", localId: "src", type: bytes },
+    args: [ref("i")],
+    invalidNaN: true,
+    type: F64,
+  };
+  const value = ref("v");
+  const initializer = bin("+", bin("%", value, num(15)), num(1));
+  const update: IrExpr = { loc, kind: "incDec", op: "-", prefix: false, localId: "d", type: F64 };
+  const divisor = ref("d");
+  const loop: IrStmt = {
+    loc,
+    kind: "for",
+    init: { loc, kind: "varDecl", localId: "i", init: num(0) },
+    cond: { loc, kind: "bin", op: "<", left: ref("i"), right: num(64), type: BOOL },
+    update: { loc, kind: "assign", localId: "i", value: bin("+", ref("i"), num(1)) },
+    body: [
+      { loc, kind: "varDecl", localId: "v", init: read },
+      { loc, kind: "varDecl", localId: "d", init: initializer },
+      { loc, kind: "varDecl", localId: "previous", init: update },
+      { loc, kind: "varDecl", localId: "q", init: bin("%", num(1000), divisor) },
+    ],
+  };
+  const locals = new Map<string, IrLocal>();
+  locals.set("src", { id: "src", name: "src", type: bytes, mutable: false });
+  locals.set("i", { id: "i", name: "i", type: F64, mutable: true });
+  for (const id of ["v", "d", "previous", "q"])
+    locals.set(id, { id, name: id, type: F64, mutable: false });
+  return { loop, read, value, initializer, divisor, locals };
+}
+
+test("a loop-local is substituted by its initializer only when nothing else writes it", () => {
+  const { loop, read, value, initializer, divisor, locals } = postfixDivisorLoop();
+  const ranges = analyzeLoopSubtreeRanges(loop, new Map(), new Set([read]), locals);
+  // The in-bounds read proves the value read from it, and everything built
+  // from that: the pass exists for `at = ((v % 16) * 4 + i) | 0`.
+  expect(ranges.get(value)).toEqual({ min: 0, max: 255 });
+  expect(ranges.get(initializer)).toEqual({ min: 1, max: 15 });
+  // `d` is decremented in the statement below its declaration, so a read of
+  // it carries no range: its initializer's [1,15] is not the value it holds
+  // there, and a range that excluded zero would drop the divisor's check.
+  expect(ranges.get(divisor)).toBeUndefined();
 });

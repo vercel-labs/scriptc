@@ -22,6 +22,20 @@ export interface Int32Local {
   incoming?: boolean;
 }
 
+/** The range of the value an update stores. A postfix `x++`/`x--` yields the
+ * old value while it stores that value plus one or minus one, so the
+ * expression's own range is not the stored value's: only the shifted range
+ * proves what the copy writes. A prefix form yields what it stores, and an
+ * unwritten range stays unproven. */
+function storedUpdateRange(
+  update: IrExpr & { kind: "incDec" },
+  ranges: IntegerRanges,
+): IntegerRange | null {
+  const yielded = ranges.get(update) ?? null;
+  if (yielded === null || update.prefix) return yielded;
+  return integerArithmeticRange(update.op, yielded, { min: 1, max: 1 });
+}
+
 /** Number locals whose every write is an exact int32 (or every write an
  * exact uint32), so an i32 slot can be their only storage. A read widens
  * the i32 back to the same double, which is exact because the range
@@ -74,15 +88,9 @@ export function findInt32Locals(
     if (node.kind === "assignExpr") write(node.localId, ranges.get(node.value), node.value);
     else if (node.kind === "incDec") {
       // The analysis records the value the expression yields: the new
-      // value for prefix forms, the old one for postfix forms.
-      const yielded = ranges.get(node) ?? null;
-      write(
-        node.localId,
-        yielded && !node.prefix
-          ? integerArithmeticRange(node.op, yielded, { min: 1, max: 1 })
-          : yielded,
-        node,
-      );
+      // value for prefix forms, the old one for postfix forms, which store
+      // the old value shifted by one.
+      write(node.localId, storedUpdateRange(node, ranges), node);
     }
     return everyExprChild(node, expr, stmt);
   };
@@ -119,7 +127,9 @@ export function findInt32Locals(
  *
  * A local qualifies when it is declared inside the loop body, is not boxed,
  * TDZ, captured or in `excluded`, and every write of it is a declaration, an
- * assignment or a `++`/`--` whose value the ranges prove. */
+ * assignment or a `++`/`--` whose stored value the ranges prove. That is the
+ * value the update writes, not the one its expression yields: a postfix
+ * `d--` hands back `d` while it stores `d - 1`. */
 export function findLoopInt32Locals(
   loop: IrStmt & { kind: "for" | "while" },
   body: readonly IrStmt[],
@@ -148,7 +158,9 @@ export function findLoopInt32Locals(
   // local instead of leaving the copy with an unchecked truncation.
   const scanExpr = (e: IrExpr): boolean => {
     if (e.kind === "assignExpr") written(e.localId, e.value);
-    else if (e.kind === "incDec") written(e.localId, e, ranges.get(e) ?? null);
+    // A postfix update stores the old value shifted by one, not the value
+    // its own node yields; the range must cover what the copy writes.
+    else if (e.kind === "incDec") written(e.localId, e, storedUpdateRange(e, ranges));
     return everyExprChild(e, scanExpr, scanStmt);
   };
   const scanStmt = (s: IrStmt): boolean => {

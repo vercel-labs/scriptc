@@ -407,6 +407,33 @@ export function lowerIndexedUnionMethod(
   return { kind: "call", callee: name, args: [receiver, ...args], type: resultT, loc };
 }
 
+/** `u.at(i)` on a union whose every arm is a typed array: the arguments
+ * evaluate once in the caller, and each arm runs `armAt` on its own
+ * receiver. */
+export function lowerIndexedUnionAt(
+  lowerer: Lowerer,
+  receiver: IrExpr,
+  arms: readonly IndexedArm[],
+  index: IrExpr,
+  armAt: (arm: IrExpr, index: IrExpr) => IrExpr,
+  loc: SrcLoc,
+): IrExpr {
+  const resultT = lowerer.withUndefinedArm(F64);
+  const mutable = lowerer.buffersMutable ? ":mutable" : "";
+  const name = dispatchHelper(
+    lowerer,
+    `idxUnion:at(${typeKey(index.type)}${mutable}):${unionKey(receiver.type)}`,
+    "%union.at",
+    receiver.type,
+    arms,
+    [{ name: "i", type: index.type }],
+    resultT,
+    (arm, _info, [i]) => returning(armAt(arm, i!), loc),
+    loc,
+  );
+  return { kind: "call", callee: name, args: [receiver, index], type: resultT, loc };
+}
+
 /** The elements of `u` as a `number[]`: a typed-array arm drains its
  * elements into a fresh array. A number-array arm is the array itself for
  * consumers that copy it (spreads), or with `fresh` a dense copy whose

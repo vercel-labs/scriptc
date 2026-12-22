@@ -155,13 +155,13 @@ int main(void) {
   check_str(
       "padStart with truncated fill",
       scr_str_pad_start(str("AB"), 7, truncated_fill),
-      "\xF0\xF0\xF0\xF0" "AB",
-      6);
+      "\xF0\xF0\xF0\xF0\xF0" "AB",
+      7);
   check_str(
       "padEnd with truncated fill",
       scr_str_pad_end(str("AB"), 7, truncated_fill),
-      "AB\xF0\xF0\xF0\xF0",
-      6);
+      "AB\xF0\xF0\xF0\xF0\xF0",
+      7);
   scr_str_release(truncated_fill);
 
   /* Audit: every UTF-8 consumer named by the review on a raw string with
@@ -176,8 +176,8 @@ int main(void) {
   scr_str_release(piece);
   piece = scr_str_substring(bad, 0, 3);
   scr_str_release(piece);
-  check_num("indexOf on truncated raw", scr_str_index_of(bad, str("a"), 0), 2);
-  check_num("lastIndexOf on truncated raw", scr_str_last_index_of(bad, str("\xE2")), 3);
+  check_num("indexOf on truncated raw", scr_str_index_of(bad, str("a"), 0), 1);
+  check_num("lastIndexOf on truncated raw", scr_str_last_index_of(bad, str("\xE2")), 2);
   (void)scr_str_cmp(bad, bad);
   /* toUpperCase/toLowerCase decode in scr_regex.c and are covered by
      scr_regex.test.c's sanitizer lane. */
@@ -321,8 +321,8 @@ int main(void) {
   uint8_t cont_bytes[2] = {0x80, 0x80};
   ScrBytes *cont_data = scr_bytes_from_data(cont_bytes, 2);
   ScrStr *cont_fill = scr_str_from_bytes_raw(cont_data);
-  check_str("padStart zero-unit fill", scr_str_pad_start(str("AB"), 5, cont_fill), "AB", 2);
-  check_str("padEnd zero-unit fill", scr_str_pad_end(str("AB"), 5, cont_fill), "AB", 2);
+  check_str("padStart zero-unit fill", scr_str_pad_start(str("AB"), 5, cont_fill), "\x80\x80\x80" "AB", 5);
+  check_str("padEnd zero-unit fill", scr_str_pad_end(str("AB"), 5, cont_fill), "AB" "\x80\x80\x80", 5);
   scr_str_release(cont_fill);
   scr_bytes_release(cont_data);
 

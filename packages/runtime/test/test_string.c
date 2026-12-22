@@ -1374,8 +1374,10 @@ static int check_raw_bounds(void) {
       fprintf(stderr, "indexOf resumed past a truncated sequence: %g\n", at);
       failed++;
     }
+    /* The truncated lead is one unit, so the string's length is 1: Node's
+     * indexOf('', 2) clamps the position to the length and answers 1. */
     double empty_at = scr_str_index_of(s, empty, 2.0);
-    if (!(empty_at == 2)) {
+    if (!(empty_at == 1)) {
       fprintf(stderr, "indexOf of the empty needle at 2: %g\n", empty_at);
       failed++;
     }

@@ -3,7 +3,12 @@
  * runtime knows. No argument carries the instance, so the escape census has to
  * read the implicit receiver: without it the subclass keeps its direct method
  * calls and skips the wrapper the package installed. This checks the guard the
- * marked family keeps, on a call with no arguments at all. */
+ * marked family keeps, on a call with no arguments at all.
+ *
+ * The base constructor is the other route: it runs on the derived `this` and
+ * writes the same way, so the subclass escapes even when it never calls a
+ * package method, whether it spells `super(...)` out or leaves the implicit
+ * base-constructor call a derived class with no constructor makes. */
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,18 +44,51 @@ const PACKAGE = {
 `,
 };
 
-async function compileProgram(main: string): Promise<IrModule> {
+/* A base class whose constructor alone installs the wrapper: the subclass
+ * hands it nothing but itself, and its methods are replaced at construction. */
+const CONSTRUCTOR_PACKAGE = {
+  "package.json": JSON.stringify({
+    name: "stub-guard",
+    version: "1.0.0",
+    main: "index.js",
+    types: "index.d.ts",
+    type: "module",
+  }),
+  "index.d.ts": `export declare class GuardBase {
+  guard(): void;
+}
+`,
+  "index.js": `export class GuardBase {
+  constructor() {
+    const key = process.env["GUARD_KEY"] ?? "run";
+    this[key] = function () {
+      return "denied";
+    };
+  }
+}
+`,
+};
+
+async function compileProgram(
+  main: string,
+  packages: Record<string, Record<string, string>> = { "stub-auth": PACKAGE },
+): Promise<IrModule> {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "scriptc-package-receiver-")));
   dirs.push(dir);
-  const packageDir = join(dir, "node_modules", "stub-auth");
-  await mkdir(packageDir, { recursive: true });
-  for (const [name, text] of Object.entries(PACKAGE)) await writeFile(join(packageDir, name), text);
+  for (const [name, files] of Object.entries(packages)) {
+    const packageDir = join(dir, "node_modules", name);
+    await mkdir(packageDir, { recursive: true });
+    for (const [file, text] of Object.entries(files)) await writeFile(join(packageDir, file), text);
+  }
   await writeFile(join(dir, "main.ts"), main);
   const outPath = join(dir, "main.ir.json");
   const result = await compile(join(dir, "main.ts"), { outDir: dir, outPath, outputKind: "ir" });
   if (!result.ok) throw new Error(result.diagnostics.map((d) => d.message).join("\n"));
   return deserializeModule(await readFile(outPath, "utf8"));
 }
+
+const guardCount = (mod: IrModule): number =>
+  mod.functions.filter((fn) => fn.name.startsWith("%class.methodsIntact:")).length;
 
 const MAIN = `import { AuthBase } from "stub-auth";
 
@@ -73,6 +111,44 @@ test("an inherited package call with no arguments still marks the receiver's cla
   // The marked family guards its method calls with the prototype and table
   // test; without the receiver escape the call is direct and the wrapper the
   // package installed is skipped.
-  const guards = mod.functions.filter((fn) => fn.name.startsWith("%class.methodsIntact:"));
-  expect(guards.length).toBeGreaterThan(0);
+  expect(guardCount(mod)).toBeGreaterThan(0);
+});
+
+const IMPLICIT_BASE_MAIN = `import { GuardBase } from "stub-guard";
+
+class App extends GuardBase {
+  run(): string {
+    return "allowed";
+  }
+}
+
+console.log(new App().run());
+`;
+
+test("an implicit base-constructor call marks the subclass escaping", async () => {
+  // `App` declares no constructor, so the compiler emits the base-constructor
+  // call: the package's constructor runs on the `App` instance and installs a
+  // replacement of `run`, which a direct call would bypass.
+  const mod = await compileProgram(IMPLICIT_BASE_MAIN, { "stub-guard": CONSTRUCTOR_PACKAGE });
+  expect(guardCount(mod)).toBeGreaterThan(0);
+});
+
+const EXPLICIT_BASE_MAIN = `import { GuardBase } from "stub-guard";
+
+class App extends GuardBase {
+  constructor() {
+    super();
+  }
+
+  run(): string {
+    return "allowed";
+  }
+}
+
+console.log(new App().run());
+`;
+
+test("an explicit super call marks the subclass escaping", async () => {
+  const mod = await compileProgram(EXPLICIT_BASE_MAIN, { "stub-guard": CONSTRUCTOR_PACKAGE });
+  expect(guardCount(mod)).toBeGreaterThan(0);
 });

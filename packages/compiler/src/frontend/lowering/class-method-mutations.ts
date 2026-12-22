@@ -733,6 +733,59 @@ export function collectClassMethodMutations(
     }
     return false;
   };
+  /** The class whose `this` a member runs on: the nearest one above `site`. */
+  const enclosingClassNode = (
+    site: ts.Node,
+  ): ts.ClassDeclaration | ts.ClassExpression | undefined => {
+    let enclosing: ts.Node | undefined = site.parent;
+    while (
+      enclosing !== undefined &&
+      !ts.isClassDeclaration(enclosing) &&
+      !ts.isClassExpression(enclosing)
+    )
+      enclosing = enclosing.parent;
+    return enclosing;
+  };
+  /** Whether a class of this program extends a class a package declares: that
+   * package's code runs on the subclass's `this` and can replace its methods
+   * through a key only the runtime knows, so the instance reaches untyped code
+   * outside this program. A base the checker cannot judge keeps the
+   * conservative answer. */
+  const inheritsFromPackage = (cls: ts.ClassDeclaration | ts.ClassExpression): boolean => {
+    const base = cls.heritageClauses?.nodes.find(
+      (clause) => clause.token === ts.SyntaxKind.ExtendsKeyword,
+    )?.types.nodes[0];
+    if (base === undefined) return false;
+    let expression = base.expression;
+    if (expression === undefined) return true;
+    while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+    // A heritage the program computes at run time (`extends make()`) names no
+    // declaration to read, so it is not a class of this program either.
+    if (!ts.isIdentifier(expression) && !ts.isPropertyAccessExpression(expression)) return true;
+    const symbol = escapeQuery(() => lowerer.checker.getSymbolAtLocation(expression));
+    if (symbol === undefined) return true;
+    const resolved =
+      escapeQuery(() =>
+        (symbol.flags & ts.SymbolFlags.Alias) !== 0
+          ? lowerer.checker.getAliasedSymbol(symbol)
+          : symbol,
+      ) ?? symbol;
+    const declaration = resolved.declarations?.[0];
+    if (declaration === undefined) return true;
+    return npmPackageNameOf(ts.getSourceFileOfNode(declaration).fileName) !== null;
+  };
+  /** A base-constructor call runs the base class's constructor on the derived
+   * `this`, so a subclass of a package's class hands its instance to that
+   * package: the package's constructor can install a replacement of the
+   * subclass's methods through a computed key, and the subclass (with its own
+   * subclasses, by assignability) escapes even though no argument carries it.
+   * `super(...)` says so explicitly, and a derived class with no constructor
+   * of its own makes the same call implicitly, so both reach here. */
+  const noteBaseConstruction = (cls: ts.ClassDeclaration | ts.ClassExpression): void => {
+    if (!inheritsFromPackage(cls)) return;
+    const instance = escapeQuery(() => lowerer.checker.getTypeAtLocation(cls));
+    if (instance !== undefined) noteEscapeType(instance);
+  };
   /** The implicit receiver of a method call is `this` inside the callee.
    * Code in another package (an inherited method) or an untyped callee runs
    * with that receiver, so the receiver's instance reaches it and its writes
@@ -747,15 +800,8 @@ export function collectClassMethodMutations(
     // subclasses, by assignability) escapes into the package even though no
     // argument carries it.
     if (receiver.kind === ts.SyntaxKind.SuperKeyword) {
-      let enclosing: ts.Node | undefined = call.parent;
-      while (
-        enclosing !== undefined &&
-        !ts.isClassDeclaration(enclosing) &&
-        !ts.isClassExpression(enclosing)
-      )
-        enclosing = enclosing.parent;
-      if (enclosing !== undefined) {
-        const derived = enclosing;
+      const derived = enclosingClassNode(call);
+      if (derived !== undefined) {
         const instance = escapeQuery(() => lowerer.checker.getTypeAtLocation(derived));
         if (instance !== undefined) noteEscapeType(instance);
       }
@@ -765,6 +811,15 @@ export function collectClassMethodMutations(
     noteEscape(receiver);
   };
   const noteEscapeArgument = (call: ts.CallExpression | ts.NewExpression): void => {
+    // A base-constructor call hands the derived `this` to the base class's
+    // constructor, and a base from a package is that package's code.
+    if (
+      ts.isCallExpression(call) &&
+      withoutParenthesesAssertionsNonNull(call.expression).kind === ts.SyntaxKind.SuperKeyword
+    ) {
+      const derived = enclosingClassNode(call);
+      if (derived !== undefined) noteBaseConstruction(derived);
+    }
     const args = call.arguments?.nodes ?? [];
     const values: ts.Expression[] = [];
     let spread = false;
@@ -1139,6 +1194,11 @@ export function collectClassMethodMutations(
       if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
         allClasses.push(node);
         if (untypedFile) untypedClasses.push(node);
+        // A derived class with no constructor of its own makes the implicit
+        // base-constructor call, so its instance reaches the base's package
+        // even though the census sees no call site.
+        if (!node.members.nodes.some((member) => ts.isConstructorDeclaration(member)))
+          noteBaseConstruction(node);
       }
       // A method of an unchecked JavaScript class is a method Node can call
       // and a write can replace, so its name joins the census even though the

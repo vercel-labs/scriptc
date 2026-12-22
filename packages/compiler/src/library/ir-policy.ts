@@ -1,4 +1,5 @@
 import type { IrExpr, IrModule, IrStmt, SrcLoc } from "../ir/ir.js";
+import type { IrLibFn } from "../ir/builtin-signatures.js";
 import { everyExprChild, everyModuleNode, everyStmtChild } from "../ir/traverse.js";
 import { moduleRuntimeFeatures } from "../ir/runtime-features.js";
 
@@ -139,6 +140,7 @@ const LIB_MODE_REFUSED_PREFIXES: readonly [string, string][] = [
   ["worker.markUntransferable", "native worker threads"],
   ["worker.isMarkedUntransferable", "native worker threads"],
   ["worker.broadcastChannel", "native worker threads"],
+  ["worker.postMessageToThread", "native worker threads"],
 ];
 
 /** Value/type kinds whose mere presence means an excluded unit's code (or
@@ -190,7 +192,7 @@ const HOST_LOOP_ADMITTED_PREFIXES = ["timers.", "tp.", "process.nextTick"];
  * syscalls the job layer implements. Deferred spellings (stateful handles,
  * iteration, copy trees, globs, watchers, rare metadata/link ops) stay
  * SC4005; so do the sync-deferred callback forms. */
-const HOST_LOOP_P2_FSP_ADMITTED = [
+const HOST_LOOP_P2_FSP_ADMITTED: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "fsp.readFile",
   "fsp.readFileBytes",
   "fsp.readFileEncoded",
@@ -220,7 +222,7 @@ const HOST_LOOP_P2_FSP_ADMITTED = [
   "fsp.copyFileFlags",
   "fsp.access",
   "fsp.realpath",
-];
+]);
 const HOST_LOOP_P2_FSP_DEFERRED = [
   "fsp.open",
   "fsp.opendir",
@@ -246,7 +248,7 @@ function hostLoopFspSurface(fn: string): { admitted: boolean; surface: string } 
   if (HOST_LOOP_P2_FSP_DEFERRED.some((prefix) => fn.startsWith(prefix))) {
     return { admitted: false, surface: `the deferred fs/promises surface (${fn})` };
   }
-  if (HOST_LOOP_P2_FSP_ADMITTED.includes(fn)) {
+  if (HOST_LOOP_P2_FSP_ADMITTED.has(fn)) {
     return { admitted: true, surface: fn };
   }
   return { admitted: false, surface: `the deferred fs/promises surface (${fn})` };
@@ -378,7 +380,6 @@ export const LIB_NONDETERMINISTIC_PREFIXES: readonly [string, string][] = [
   ["timers.", "timers (host-clock scheduling)"],
   ["tp.", "timers/promises (host-clock scheduling)"],
   ["process.nextTick", "process.nextTick (scheduling)"],
-  ["hostOperation", "host operations (embedder-provided answers)"],
   ["crypto.random", "crypto randomness"],
   ["date.", "the live clock (Date)"],
   ["perf.", "the live clock (performance)"],
@@ -421,6 +422,10 @@ export const LIB_NONDETERMINISTIC_PREFIXES: readonly [string, string][] = [
   // NODE_EXTRA_CA_CERTS environment) — machine identity by another name.
   ["tlsca.", "the host CA store"],
 ];
+/** `hostOperation` is a libCall the builtin table does not type, so it is a
+ * set rather than a prefix of the table's spellings. */
+const LIB_HOST_OPERATION_CALLS: ReadonlySet<IrLibFn> = new Set<IrLibFn>(["hostOperation"]);
+
 
 /** First ambient-nondeterminism or ambient-authority surface the module
  * graph reaches, or null when the graph is clean (the sidecar then
@@ -429,6 +434,10 @@ export function moduleLibNondeterministicSurface(mod: IrModule): string | null {
   let found: string | null = null;
   const expr = (node: IrExpr): boolean => {
     if (node.kind === "libCall") {
+      if (LIB_HOST_OPERATION_CALLS.has(node.fn)) {
+        found = "host operations (embedder-provided answers)";
+        return false;
+      }
       for (const [prefix, surface] of LIB_NONDETERMINISTIC_PREFIXES) {
         if (node.fn.startsWith(prefix)) {
           found = surface;

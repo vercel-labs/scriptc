@@ -216,6 +216,12 @@ const UNTYPED_LISTS: Readonly<Record<string, UntypedList>> = {
   "ir/runtime-features.ts#STREAM_LIB_PREFIXES": prefixes("builtins that link the stream unit"),
   "ir/runtime-features.ts#URL_PREFIXES": prefixes("builtins that link the URL units"),
   "ir/validate.ts#CRYPTO_PROMISE_VALUES": table("value kinds of the promisified crypto builtins"),
+  "library/ir-policy.ts#HOST_LOOP_ADMITTED_PREFIXES": prefixes(
+    "scheduling families a host-loop library admits",
+  ),
+  "library/ir-policy.ts#HOST_LOOP_P2_FSP_DEFERRED": prefixes(
+    "fs/promises families a host-loop library still defers",
+  ),
   "library/ir-policy.ts#LIB_MODE_REFUSED_PREFIXES": prefixes("builtin families a library refuses"),
   "library/ir-policy.ts#LIB_NONDETERMINISTIC_PREFIXES": prefixes(
     "builtin families a deterministic library refuses",
@@ -513,4 +519,39 @@ test("a builtin whose emitter arm delivers an error is not decided never to thro
       "the check is emitted.",
     ].join("\n"),
   ).toEqual([]);
+});
+
+test("a runtime symbol's builtin aliases agree on whether they throw", () => {
+  // Two builtins sharing one runtime symbol are the same native function; a
+  // caller that reads the answer from the wrong name either skips the
+  // pending-exception check after a failure or pays for one that cannot
+  // happen. The exceptions are call-site differences the emitter applies:
+  // the Win32 path variant resolves through a different linker call, and the
+  // scheduler waits are delivered through the promise/timer paths rather
+  // than the timeout arm.
+  const callSiteDifferences = new Set([
+    "url.pathToFileURL",
+    "url.pathToFileURLWin32",
+    "tp.setTimeout",
+    "tp.setTimeoutValue",
+    "tp.setTimeoutSignal",
+    "tp.schedulerWait",
+    "tp.schedulerWaitValue",
+    "tp.schedulerWaitSignal",
+  ]);
+  const bySymbol = new Map<string, string[]>();
+  for (const [fn, symbol] of Object.entries(LIB_FN_SYMS)) {
+    const entries = bySymbol.get(symbol) ?? [];
+    entries.push(fn);
+    bySymbol.set(symbol, entries);
+  }
+  const disagreeing: string[] = [];
+  for (const [symbol, fns] of bySymbol) {
+    if (fns.length < 2 || fns.every((fn) => callSiteDifferences.has(fn))) continue;
+    if (new Set(fns.map((fn) => MAY_THROW_LIB_FNS.has(fn))).size > 1)
+      disagreeing.push(
+        `${symbol}: ${fns.map((fn) => `${fn}=${MAY_THROW_LIB_FNS.has(fn)}`).join(", ")}`,
+      );
+  }
+  expect(disagreeing).toEqual([]);
 });

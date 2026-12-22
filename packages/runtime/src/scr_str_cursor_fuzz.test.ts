@@ -21,16 +21,35 @@ test.skipIf(process.platform === "win32")(
     const dir = await mkdtemp(join(tmpdir(), "scriptc-str-fuzz-"));
     try {
       const bin = join(dir, "str-fuzz");
-      await exec("clang", ["-std=c11","-O1","-g","-D_GNU_SOURCE","-DSCR_RC_AUDIT","-fsanitize=address",
-        "-I", runtime, "-o", bin, join(runtime, "scr_str_cursor_fuzz.test.c"), join(runtime, "scr_str_cp.c"),
-        ...EXECUTABLE_RUNTIME_SOURCES.map((s) => join(runtime, s)), "-lm", ...(linux ? ["-lunwind"] : [])],
-        { timeout: 600_000 });
+      await exec(
+        "clang",
+        [
+          "-std=c11",
+          "-O1",
+          "-g",
+          "-D_GNU_SOURCE",
+          "-DSCR_RC_AUDIT",
+          "-fsanitize=address",
+          "-I",
+          runtime,
+          "-o",
+          bin,
+          join(runtime, "scr_str_cursor_fuzz.test.c"),
+          join(runtime, "scr_str_cp.c"),
+          ...EXECUTABLE_RUNTIME_SOURCES.map((s) => join(runtime, s)),
+          "-lm",
+          ...(linux ? ["-lunwind"] : []),
+        ],
+        { timeout: 600_000 },
+      );
       const { stdout: symbols } = await exec("nm", [bin]);
       expect((symbols.match(/__asan/g) ?? []).length).toBeGreaterThan(0);
       const { stderr: crash } = await exec(bin, [], {
         timeout: 900_000,
         env: { ...process.env, ASAN_OPTIONS: "detect_leaks=0", SCR_FUZZ_ITERS: "2000000" },
-      }).catch((error: { stderr?: string; stdout?: string }) => ({ stderr: `${error.stderr ?? ""}${error.stdout ?? ""}` }));
+      }).catch((error: { stderr?: string; stdout?: string }) => ({
+        stderr: `${error.stderr ?? ""}${error.stdout ?? ""}`,
+      }));
       expect(crash).toBe("");
     } finally {
       await rm(dir, { recursive: true, force: true });

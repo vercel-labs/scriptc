@@ -21,6 +21,10 @@
 static size_t as_size(double index) {
   if (!(index >= 0)) return (size_t)-1;
   if (index != trunc(index)) return (size_t)-1;
+  /* A 32-bit size_t cannot hold an index a double still represents exactly, so
+   * the conversion would be undefined rather than the sentinel the callers
+   * test for (a 2^32 index is the first one a 32-bit target meets). */
+  if (index > (double)SIZE_MAX) return (size_t)-1;
   if (index >= 9007199254740992.0) return (size_t)-1;
   return (size_t)index;
 }

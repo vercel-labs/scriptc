@@ -32,6 +32,12 @@ int main(int argc, char **argv) {
   printf("length %.0f\nsliced ", length);
   for (size_t i = 0; i < s->len; i++) printf("%02x", (unsigned char)s->data[i]);
   printf("\n");
+  /* An index past a 32-bit size_t (2^32) is out of range for every string:
+   * the conversion must answer each read's sentinel, not wrap to 0. */
+  printf(
+      "far %.0f %.0f\n",
+      scr_str_cp_code_at_index(s, 4294967296.0),
+      scr_str_byte_at(s, 4294967296.0));
   for (size_t i = 0; i < (size_t)length; i++) {
     ScrStr *c = scr_str_char_at(s, (double)i);
     if (c == NULL || c->len == 0) {

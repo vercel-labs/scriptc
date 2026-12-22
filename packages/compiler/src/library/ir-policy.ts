@@ -426,7 +426,6 @@ export const LIB_NONDETERMINISTIC_PREFIXES: readonly [string, string][] = [
  * set rather than a prefix of the table's spellings. */
 const LIB_HOST_OPERATION_CALLS: ReadonlySet<IrLibFn> = new Set<IrLibFn>(["hostOperation"]);
 
-
 /** First ambient-nondeterminism or ambient-authority surface the module
  * graph reaches, or null when the graph is clean (the sidecar then
  * attests `deterministic: true`). */

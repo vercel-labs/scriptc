@@ -3781,9 +3781,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "node-builtin.process.nextTickScheduling",
       kind: "node-builtin",
       name: "process.nextTick (scheduling)",
-      fns: [
-        "process.nextTick",
-      ],
+      fns: ["process.nextTick"],
       note: "process.nextTick resumption",
     },
     {

@@ -5,20 +5,11 @@
  "diags": [
   {
    "code": "SC0001",
-   "message": "Module '\"node:events\"' has no exported member 'EventEmitterAsyncResource'.",
-   "loc": {
-    "file": "<repo>/tests/diagnostics/compat-absent-node-apis.ts",
-    "start": 238,
-    "end": 263
-   }
-  },
-  {
-   "code": "SC0001",
    "message": "Module '\"node:module\"' has no exported member 'register'.",
    "loc": {
     "file": "<repo>/tests/diagnostics/compat-absent-node-apis.ts",
-    "start": 295,
-    "end": 303
+    "start": 238,
+    "end": 246
    }
   },
   {
@@ -26,8 +17,8 @@
    "message": "Property 'execve' does not exist on type '{ getBuiltinModule(id: string): unknown; hrtime: { (time?: [number, number] | undefined): [number, number]; bigint(): bigint; }; argv: string[]; platform: string; readonly arch: string; readonly versions: ProcessVersions; ... 73 more ...; disconnect(): void; }'.",
    "loc": {
     "file": "<repo>/tests/diagnostics/compat-absent-node-apis.ts",
-    "start": 763,
-    "end": 769
+    "start": 503,
+    "end": 509
    },
    "typeWorld": true,
    "hint": "the project has no @types/node, so scriptc types Node with its bundled declarations, which list only the members that compile natively — 'execve' does not compile natively yet (https://scriptc.dev/limitations); installing @types/node turns this into a located refusal with a hint"

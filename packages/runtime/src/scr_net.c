@@ -3,6 +3,7 @@
 #include "scr_runtime.h"
 #include "scr_stream.h"
 #include "scr_system_errors.h"
+#include "scr_optional.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -576,6 +577,7 @@ struct ScrNetServer {
                         * '::' when bound_v6, else '0.0.0.0' — Node's own
                         * address().address answers) */
   ScrStr *pending_err; /* deferred listen failure */
+  ScrError *listen_err;
   ScrStr *unix_path;   /* listen(path): the bound socket file, removed at close */
   size_t nconns;
   ScrNetLs conn_ls, secure_conn_ls, err_ls, close_ls, listening_cbs, timeout_ls;
@@ -679,6 +681,7 @@ struct ScrNetSocket {
    * performServerHandshake over it is Node's ERR_HTTP2_SOCKET_BOUND. */
   bool h2_bound;
   bool connecting;
+  bool dc_socket_published;
   bool rd_eof;    /* peer FIN seen (or read half abandoned) */
   bool fin_seen;  /* peer FIN seen: 'end' fired (Node's writeAfterFIN state) */
   /* new net.Socket({ allowHalfOpen }): the peer's FIN leaves the write
@@ -1032,6 +1035,7 @@ void scr_net_server_release(ScrNetServer *s) {
     scr_dyn_release(s->max_requests_per_socket);
     scr_str_release(s->bound_host);
     scr_str_release(s->pending_err);
+    scr_error_release(s->listen_err);
     scr_str_release(s->unix_path);
     if (s->fd >= 0) scr_net_close_fd_raw(s->fd);
 #ifdef SCR_RC_AUDIT
@@ -1117,6 +1121,117 @@ void scr_net_sock_release(ScrNetSocket *s) {
 
 void *scr_net_sock_retain_v(void *p) { return scr_net_sock_retain((ScrNetSocket *)p); }
 void scr_net_sock_release_v(void *p) { scr_net_sock_release((ScrNetSocket *)p); }
+
+enum {
+  SCR_NET_DC_CLIENT_SOCKET,
+  SCR_NET_DC_SERVER_SOCKET,
+  SCR_NET_DC_LISTEN_START,
+  SCR_NET_DC_LISTEN_END,
+  SCR_NET_DC_LISTEN_ERROR,
+  SCR_NET_DC_CHANNELS,
+};
+
+static const char *const scr_net_dc_names[SCR_NET_DC_CHANNELS] = {
+  "net.client.socket",
+  "net.server.socket",
+  "tracing:net.server.listen:asyncStart",
+  "tracing:net.server.listen:asyncEnd",
+  "tracing:net.server.listen:error",
+};
+
+static SCR_TL ScrDcHandleCache scr_net_dc_cache[SCR_NET_DC_CHANNELS];
+
+static double scr_net_dc_handle(int index) {
+  return scr_dc_channel_handle(&scr_net_dc_cache[index], scr_net_dc_names[index]);
+}
+
+static bool scr_net_dc_active(int index) {
+  return scr_dc_channel_active(&scr_net_dc_cache[index], scr_net_dc_names[index]);
+}
+
+static void scr_net_dc_publish(int index, ScrDyn *message) {
+  scr_dc_channel_publish(&scr_net_dc_cache[index], scr_net_dc_names[index], message);
+}
+
+/* The socket a channel message carries: the program's own handle. Answers
+ * whether a subscriber ran. */
+static bool scr_net_dc_socket(int index, ScrNetSocket *s) {
+  if (!scr_net_dc_active(index) || !scr_dyn_handle_installed(SCR_DYNH_NET_SOCKET)) return false;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "socket", 6, scr_dyn_new_handle(s, SCR_DYNH_NET_SOCKET));
+  scr_net_dc_publish(index, message);
+  return true;
+}
+
+/* Socket.prototype.connect: once per dial, before the dial starts. Answers
+ * whether a subscriber ran, which may have torn the socket down. */
+static bool scr_net_dc_client_socket(ScrNetSocket *s) {
+  if (s->dc_socket_published) return false;
+  s->dc_socket_published = true;
+  return scr_net_dc_socket(SCR_NET_DC_CLIENT_SOCKET, s);
+}
+
+/* onconnection, after the 'connection' listeners. */
+static void scr_net_dc_server_socket(ScrNetSocket *sock) {
+  (void)scr_net_dc_socket(SCR_NET_DC_SERVER_SOCKET, sock);
+}
+
+/* Server.prototype.listen's asyncStart: the caller's own options object for
+ * the object form, Node's synthesized record for the positional ones. */
+static void scr_net_dc_listen_start(ScrNetServer *s, const ScrDyn *options) {
+  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_START) ||
+      !scr_dyn_handle_installed(SCR_DYNH_NET_SERVER))
+    return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "server", 6, scr_dyn_new_handle(s, SCR_DYNH_NET_SERVER));
+  scr_dyn_obj_set(message, "options", 7, scr_dyn_retain((ScrDyn *)options));
+  scr_net_dc_publish(SCR_NET_DC_LISTEN_START, message);
+}
+
+static void scr_net_dc_listen_start_port(ScrNetServer *s, double port, ScrStr *host) {
+  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_START)) return;
+  ScrDyn *options = scr_dyn_new_obj();
+  scr_dyn_obj_set(options, "port", 4, scr_dyn_new_num(port));
+  if (host != NULL) scr_dyn_obj_set(options, "host", 4, scr_dyn_new_str(host));
+  scr_net_dc_listen_start(s, options);
+  scr_dyn_release(options);
+}
+
+/* listen("1234"): a numeric string is the port, and normalizeArgs keeps the
+ * caller's string as its value. */
+static void scr_net_dc_listen_start_path(ScrNetServer *s, ScrStr *path, bool numeric_port) {
+  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_START)) return;
+  ScrDyn *options = scr_dyn_new_obj();
+  if (numeric_port) scr_dyn_obj_set(options, "port", 4, scr_dyn_new_str(path));
+  else scr_dyn_obj_set(options, "path", 4, scr_dyn_new_str(path));
+  scr_net_dc_listen_start(s, options);
+  scr_dyn_release(options);
+}
+
+/* The handle listens: ahead of the deferred 'listening' emit. */
+static void scr_net_dc_listen_end(ScrNetServer *s) {
+  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_END) || !scr_dyn_handle_installed(SCR_DYNH_NET_SERVER))
+    return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "server", 6, scr_dyn_new_handle(s, SCR_DYNH_NET_SERVER));
+  scr_net_dc_publish(SCR_NET_DC_LISTEN_END, message);
+}
+
+/* A failed listen: the error object is built here, published, and kept for
+ * the deferred 'error' event so both see the same object. */
+static void scr_net_dc_listen_error(ScrNetServer *s, ScrStr *msg) {
+  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_ERROR) ||
+      !scr_dyn_handle_installed(SCR_DYNH_NET_SERVER))
+    return;
+  ScrError *err = scr_net_system_error(msg);
+  if (err == NULL) return;
+  scr_error_release(s->listen_err);
+  s->listen_err = err;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "server", 6, scr_dyn_new_handle(s, SCR_DYNH_NET_SERVER));
+  scr_dyn_obj_set(message, "error", 5, scr_dyn_from_error(err));
+  scr_net_dc_publish(SCR_NET_DC_LISTEN_ERROR, message);
+}
 
 /* ── poller plumbing (the scr_platform.h seam) ───────────────────────── */
 
@@ -2194,7 +2309,7 @@ static int scr_net_sock_bind_local(ScrNetSocket *s, int fd, int family, char *er
  * answers the errno of a chmod that failed after a successful bind, which
  * Node throws as 'uv_pipe_chmod', and 0 otherwise */
 static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path, int backlog, ScrClosure *cb,
-                                    bool readable_all, bool writable_all);
+                                    bool readable_all, bool writable_all, bool dc);
 #ifndef _WIN32
 /* the post-bind chmod failure, thrown as Node's 'uv_pipe_chmod' error */
 static void scr_net_throw_pipe_chmod(int err);
@@ -2620,6 +2735,8 @@ static SCR_COLD void scr_net_listen_again(ScrClosure *cb /*moves, nullable*/) {
 
 static bool scr_net_server_add_blocked(ScrNetServer *s, const char *event);
 static void scr_net_server_listen_bound_adopt_dyn(ScrNetServer *s, const ScrDyn *boundv);
+static void scr_net_listen_any_impl(ScrNetServer *s, double port, bool reuse_port, bool ipv6_only,
+                                    int backlog);
 
 /* listen(..., callback) adds the callback with once('listening', callback)
  * before it binds, as Node's Server.prototype.listen does: 'newListener'
@@ -2640,12 +2757,18 @@ static bool scr_net_listen_add_cb(ScrNetServer *s, ScrClosure *cb /*moves, nulla
  * dispatch pass, Node's next-tick emit. Binds like Node's host-less
  * listen: IPv6 any with dual-stack when the kernel allows, IPv4 fallback. */
 static void scr_net_listen_any(ScrNetServer *s, double port, bool reuse_port, bool ipv6_only,
-                               int backlog, ScrClosure *cb /*moves, nullable*/) {
+                               int backlog, ScrClosure *cb /*moves, nullable*/, bool dc) {
   if (s->listening) {
     scr_net_listen_again(cb);
     return;
   }
+  if (dc) scr_net_dc_listen_start_port(s, port, NULL);
   if (!scr_net_listen_add_cb(s, cb)) return;
+  scr_net_listen_any_impl(s, port, reuse_port, ipv6_only, backlog);
+}
+
+static void scr_net_listen_any_impl(ScrNetServer *s, double port, bool reuse_port, bool ipv6_only,
+                                    int backlog) {
   s->reuse_port = reuse_port;
   s->adopted = false;
   scr_net_server_capture_listen(s);
@@ -2692,6 +2815,7 @@ static void scr_net_listen_any(ScrNetServer *s, double port, bool reuse_port, bo
              scr_net_listen_reason(err, false),
              v6 ? "::" : "0.0.0.0", p);
     if (!s->pending_err) s->pending_err = scr_str_new(msg, strlen(msg));
+    scr_net_dc_listen_error(s, s->pending_err);
     scr_net_server_register(s); /* the sweep delivers the failure */
     return;
   }
@@ -2709,10 +2833,11 @@ static void scr_net_listen_any(ScrNetServer *s, double port, bool reuse_port, bo
   s->bound_v6 = v6;
   scr_net_watch_read(fd, s, true);
   scr_net_server_register(s);
+  scr_net_dc_listen_end(s);
 }
 
 void scr_net_listen(ScrNetServer *s, double port, ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_any(s, port, false, false, 511, cb);
+  scr_net_listen_any(s, port, false, false, 511, cb, true);
 }
 
 /* listen({ port, host, ipv6Only, reusePort }) — the explicit-interface bind
@@ -2725,13 +2850,16 @@ void scr_net_listen(ScrNetServer *s, double port, ScrClosure *cb /*moves, nullab
  * the async getaddrinfo ENOTFOUND (no resolver in this slice). */
 static void scr_net_listen_opts_impl(ScrNetServer *s, double port, ScrStr *host /*borrowed*/,
                                      bool ipv6_only, bool reuse_port, int backlog,
-                                     ScrClosure *cb /*moves, nullable*/) {
-  if (host == NULL || host->len == 0) {
-    scr_net_listen_any(s, port, reuse_port, ipv6_only, backlog, cb);
-    return;
-  }
+                                     ScrClosure *cb /*moves, nullable*/, bool dc) {
   if (s->listening) {
     scr_net_listen_again(cb);
+    return;
+  }
+  if (dc) scr_net_dc_listen_start_port(s, port, host != NULL && host->len != 0 ? host : NULL);
+  if (host == NULL || host->len == 0) {
+    if (!scr_net_listen_add_cb(s, cb)) return;
+    if (s->close_emitted) return;
+    scr_net_listen_any_impl(s, port, reuse_port, ipv6_only, backlog);
     return;
   }
   if (!scr_net_listen_add_cb(s, cb)) return;
@@ -2770,6 +2898,7 @@ static void scr_net_listen_opts_impl(ScrNetServer *s, double port, ScrStr *host 
     char msg[160];
     snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", h);
     if (!s->pending_err) s->pending_err = scr_str_new(msg, strlen(msg));
+    scr_net_dc_listen_error(s, s->pending_err);
     scr_net_server_register(s);
     return;
   }
@@ -2791,6 +2920,7 @@ static void scr_net_listen_opts_impl(ScrNetServer *s, double port, ScrStr *host 
              scr_net_listen_reason(err, true),
              h, p);
     if (!s->pending_err) s->pending_err = scr_str_new(msg, strlen(msg));
+    scr_net_dc_listen_error(s, s->pending_err);
     scr_net_server_register(s);
     return;
   }
@@ -2809,17 +2939,18 @@ static void scr_net_listen_opts_impl(ScrNetServer *s, double port, ScrStr *host 
   s->bound_host = scr_str_new(h, strlen(h));
   scr_net_watch_read(fd, s, true);
   scr_net_server_register(s);
+  scr_net_dc_listen_end(s);
 }
 
 void scr_net_listen_opts(ScrNetServer *s, double port, ScrStr *host /*borrowed*/,
                           bool ipv6_only, ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_opts_impl(s, port, host, ipv6_only, false, 511, cb);
+  scr_net_listen_opts_impl(s, port, host, ipv6_only, false, 511, cb, true);
 }
 
 void scr_net_listen_opts_reuse_port(ScrNetServer *s, double port, ScrStr *host /*borrowed*/,
                                     bool ipv6_only, bool reuse_port,
                                     ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_opts_impl(s, port, host, ipv6_only, reuse_port, 511, cb);
+  scr_net_listen_opts_impl(s, port, host, ipv6_only, reuse_port, 511, cb, true);
 }
 
 double scr_net_server_port(ScrNetServer *s) { return (double)s->port; }
@@ -3473,6 +3604,7 @@ static void scr_net_server_accept(ScrNetServer *srv) {
       }
       scr_dyn_this_pop();
       free(snap);
+      if (!scr_exc_pending()) scr_net_dc_server_socket(sock);
       /* With no consumer yet the socket still reads ahead, as Node's
        * stream does from the start, so a peer's FIN or reset is seen. */
       if (!srv->native_conn && !scr_exc_pending()) scr_net_sock_update_read(sock);
@@ -3786,6 +3918,7 @@ static void scr_net_sock_dial_host(ScrNetSocket *s) {
  * queue — the socket exists, buffers writes, and dials when a slot
  * frees). */
 static void scr_net_sock_dial_peer(ScrNetSocket *s) {
+  if (scr_net_dc_client_socket(s) && (s->wr_done || s->rd_eof || s->close_emitted)) return;
   if (s->dial_hook != NULL) {
     s->dial_hook(s);
     return;
@@ -4038,11 +4171,7 @@ void scr_net_sock_connect_path(ScrNetSocket *s, const ScrDyn *target /*borrowed*
     fputs("scriptc: event poller init failed\n", stderr);
     abort();
   }
-  if (pipe) {
-    scr_net_sock_dial_unix(s);
-  } else {
-    scr_net_sock_dial_peer(s);
-  }
+  scr_net_sock_dial_peer(s);
   scr_net_sock_register(s);
 }
 
@@ -5448,6 +5577,7 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
     scr_net_listen_again(cb);
     return;
   }
+  scr_net_dc_listen_start(s, bag);
   if (direct_bound) {
     /* the positional value is the handle itself; the caller keeps it alive */
     scr_dyn_release(made);
@@ -5534,6 +5664,7 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
       int len = snprintf(msg, sizeof msg, "listen %s: %s", scr_net_errname(EINVAL),
                          scr_net_uv_reason(EINVAL));
       if (!s->pending_err) s->pending_err = scr_str_new(msg, len < 0 ? 0 : (size_t)len);
+      scr_net_dc_listen_error(s, s->pending_err);
       scr_net_server_register(s);
       scr_net_listen_bag_drop(&o);
       scr_dyn_release(made);
@@ -5546,6 +5677,7 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
       int len = snprintf(msg, sizeof msg, "listen %s: %s", scr_net_errname(err),
                          scr_net_uv_reason(err));
       if (!s->pending_err) s->pending_err = scr_str_new(msg, len < 0 ? 0 : (size_t)len);
+      scr_net_dc_listen_error(s, s->pending_err);
       scr_net_server_register(s);
       scr_net_listen_bag_drop(&o);
       scr_dyn_release(made);
@@ -5566,6 +5698,7 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
     s->emit_listening = true;
     scr_net_watch_read(fd, s, true);
     scr_net_server_register(s);
+    scr_net_dc_listen_end(s);
     scr_net_listen_bag_drop(&o);
     scr_dyn_release(made);
     return;
@@ -5600,9 +5733,9 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
       host = o.host->v.str;
     }
     if (host != NULL) {
-      scr_net_listen_opts_impl(s, port, host, ipv6_only, reuse_port, backlog, NULL);
+      scr_net_listen_opts_impl(s, port, host, ipv6_only, reuse_port, backlog, NULL, false);
     } else {
-      scr_net_listen_any(s, port, reuse_port, ipv6_only, backlog, NULL);
+      scr_net_listen_any(s, port, reuse_port, ipv6_only, backlog, NULL, false);
     }
     scr_net_listen_bag_drop(&o);
     scr_dyn_release(made);
@@ -5627,7 +5760,7 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
       scr_dyn_release(made);
       return;
     }
-    int mode_err = scr_net_listen_path_impl(s, o.path->v.str, backlog, NULL, ra, wa);
+    int mode_err = scr_net_listen_path_impl(s, o.path->v.str, backlog, NULL, ra, wa, false);
     scr_net_listen_bag_drop(&o);
     scr_dyn_release(made);
 #ifndef _WIN32
@@ -6318,7 +6451,7 @@ static ScrNetSocket *scr_net_connect_path_armed(ScrStr *path, const ScrDyn *sign
     scr_net_sock_release(s);
     return NULL;
   }
-  scr_net_sock_dial_unix(s);
+  scr_net_sock_dial_peer(s);
   scr_net_sock_register(s);
   return s;
 }
@@ -6335,7 +6468,7 @@ ScrNetSocket *scr_net_connect_path(ScrStr *path, bool deferred) {
     s->connecting = true;
     s->dial_deferred = true;
   } else {
-    scr_net_sock_dial_unix(s);
+    scr_net_sock_dial_peer(s);
   }
   scr_net_sock_register(s);
   return s;
@@ -6365,19 +6498,22 @@ void scr_net_server_address_check(ScrNetServer *s) {
  * listen() instead of deferring it as a 'listen' error. */
 static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, int backlog,
                                     ScrClosure *cb /*moves, nullable*/, bool readable_all,
-                                    bool writable_all) {
+                                    bool writable_all, bool dc) {
 #ifdef _WIN32
   (void)readable_all; /* the Windows listen path binds a pipe, which has no mode to set */
   (void)writable_all;
 #endif
   /* Node's isPipeName: a string that reads as a non-negative number is a port */
   double port = scr_string_to_number(path);
-  if (port >= 0) {
-    scr_net_listen_any(s, port, false, false, backlog, cb);
-    return 0;
-  }
   if (s->listening) {
     scr_net_listen_again(cb);
+    return 0;
+  }
+  if (dc) scr_net_dc_listen_start_path(s, path, port >= 0);
+  if (port >= 0) {
+    if (!scr_net_listen_add_cb(s, cb)) return 0;
+    if (s->close_emitted) return 0;
+    scr_net_listen_any_impl(s, port, false, false, backlog);
     return 0;
   }
   if (!scr_net_listen_add_cb(s, cb)) return 0;
@@ -6438,6 +6574,7 @@ static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, 
       s->unix_path = scr_str_retain(path);
       scr_net_watch_read(fd, s, true);
       scr_net_server_register(s);
+      scr_net_dc_listen_end(s);
       return 0;
     }
   } else {
@@ -6456,6 +6593,7 @@ static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, 
   scr_jb_write(&b, path->data, path->len);
   if (!s->pending_err) s->pending_err = scr_jb_finish(&b);
   else scr_str_release(scr_jb_finish(&b));
+  scr_net_dc_listen_error(s, s->pending_err);
   scr_net_server_register(s); /* the sweep delivers the failure */
   return 0;
 }
@@ -6463,7 +6601,7 @@ static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, 
 void scr_net_listen_path(ScrNetServer *s, ScrStr *path /*borrowed*/,
                          ScrClosure *cb /*moves, nullable*/) {
   /* Neither option is set here, so the chmod cannot fail. */
-  (void)scr_net_listen_path_impl(s, path, 511, cb, false, false);
+  (void)scr_net_listen_path_impl(s, path, 511, cb, false, false, true);
 }
 
 /* ── the caller-lookup dial (net.connect with a lookup option) ─────────
@@ -6775,6 +6913,10 @@ ScrNetSocket *scr_net_connect_lookup(double port, ScrStr *host /*borrowed*/,
   s->connecting = true; /* logically connecting while the lookup decides */
   s->lookup_wait = true;
   scr_net_sock_register(s);
+  if (scr_net_dc_client_socket(s) && (s->wr_done || s->rd_eof || s->close_emitted)) {
+    scr_closure_release(lookup);
+    return s;
+  }
   ScrClosure *ans = scr_closure_new(answer_fn, 1);
   ScrBox *box = scr_box_new_obj(&scr_net_sock_retain_v, &scr_net_sock_release_v, NULL);
   scr_box_set_ref(box, scr_net_sock_retain(s));
@@ -6849,6 +6991,7 @@ ScrNetSocket *scr_net_connect_lookup_dyn(double port, ScrStr *host /*borrowed*/,
   s->connecting = true;
   s->lookup_wait = true;
   scr_net_sock_register(s);
+  if (scr_net_dc_client_socket(s) && (s->wr_done || s->rd_eof || s->close_emitted)) return s;
   ScrClosure *ans = scr_closure_new((void *)&scr_net_lookup_dyn_thunk, 1);
   ScrBox *box = scr_box_new_obj(&scr_net_sock_retain_v, &scr_net_sock_release_v, NULL);
   scr_box_set_ref(box, scr_net_sock_retain(s));
@@ -10709,7 +10852,9 @@ static void scr_net_sweep(void) {
       ScrStr *msg = srv->pending_err;
       srv->pending_err = NULL;
       ScrAlsCtx *prev = scr_als_dispatch_enter(srv->listen_ctx);
-      ScrError *system = scr_net_system_error(msg);
+      ScrError *system = srv->listen_err;
+      srv->listen_err = NULL;
+      if (system == NULL) system = scr_net_system_error(msg);
       ScrError *saved = scr_event_error_payload;
       if (system != NULL) scr_event_error_payload = system;
       scr_net_fire_err_this(&srv->err_ls, msg, srv, SCR_DYNH_NET_SERVER);

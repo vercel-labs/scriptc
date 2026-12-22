@@ -506,6 +506,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: [],
   },
   {
+    name: "static-own-updates",
+    file: `${SRC}/frontend/lowering/static-own-properties.ts`,
+    symbol: "staticOwnUpdates",
+    source: "syntax",
+    scope: "type",
+    setBy:
+      "a `++` or `--` update of a static member written through a class name (`Sub.count++`), which JavaScript answers by creating an own property on the subclass, so the declaring class's storage no longer answers for it",
+    gates:
+      "a read of that field through that class or a class below it consults the own-property flag and value first, and the update stores there; every other inherited static read keeps the declaring class's global",
+    narrower:
+      "the class and member the update names, which the scan already resolves through the class symbol; a read that passes the class through a value (a class-typed slot, `(Sub as any)`) does not yet consult the own property",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
     name: "void-method-written",
     file: `${SRC}/frontend/tsc-codes.ts`,
     symbol: "methodNameWritten",
@@ -1200,9 +1215,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lowerer.ts#Lowerer",
-    4,
+    5,
     "prefilter",
-    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units; isNativeProxyTargetSymbol walks the sources once for the bindings a `new Proxy(binding, ...)` uses as its target, which decides that binding's checked-dynamic storage (the Proxy's own property table)",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units; isNativeProxyTargetSymbol walks the sources once for the bindings a `new Proxy(binding, ...)` uses as its target, which decides that binding's checked-dynamic storage (the Proxy's own property table); writtenBindings walks the sources once for every binding the program assigns, which decides for each JSON replacer call site whether the replacer is treated as a property list or left open",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",

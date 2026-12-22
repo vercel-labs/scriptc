@@ -14,6 +14,7 @@ import { consoleNeverThrow } from "./builtin-never-throw/console.js";
 import { cryptoNeverThrow } from "./builtin-never-throw/crypto.js";
 import { dcNeverThrow } from "./builtin-never-throw/dc.js";
 import { dgramNeverThrow } from "./builtin-never-throw/dgram.js";
+import { disposableNeverThrow } from "./builtin-never-throw/disposable.js";
 import { dnsNeverThrow } from "./builtin-never-throw/dns.js";
 import { dynNeverThrow } from "./builtin-never-throw/dyn.js";
 import { emitterNeverThrow } from "./builtin-never-throw/emitter.js";
@@ -90,6 +91,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...cryptoNeverThrow,
   ...dcNeverThrow,
   ...dgramNeverThrow,
+  ...disposableNeverThrow,
   ...dnsNeverThrow,
   ...dynNeverThrow,
   ...emitterNeverThrow,

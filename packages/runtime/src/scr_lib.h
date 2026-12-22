@@ -949,6 +949,9 @@ ScrDyn *scr_dirent_dyn(ScrStr *name, ScrStr *parent, double kind);
  * `_opt` form answers NULL (no exception) for the dynamic undefined a
  * suppressed missing entry answers. */
 ScrStats *scr_stats_from_dyn(const ScrDyn *object);
+/* `x instanceof fs.Stats` over a checked-dynamic value: true exactly for the
+ * Stats object the stat calls answer (BigIntStats is a class of its own). */
+bool scr_stats_is_dyn(const ScrDyn *value);
 ScrStats *scr_stats_from_dyn_opt(const ScrDyn *object);
 
 /* fs/promises: the SAME sync operations, minting an already-settled

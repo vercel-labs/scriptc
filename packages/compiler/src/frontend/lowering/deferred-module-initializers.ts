@@ -34,6 +34,11 @@ export class DeferredModuleInitializers {
   }
 
   defer(lowerer: Lowerer, statement: ts.Statement): IrStmt | null {
+    if (
+      ts.isVariableStatement(statement) &&
+      (statement.declarationList.flags & ts.NodeFlags.Using) !== 0
+    )
+      return null;
     let key: string;
     if (
       ts.isVariableStatement(statement) &&

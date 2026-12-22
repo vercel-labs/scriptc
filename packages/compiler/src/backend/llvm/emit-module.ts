@@ -987,12 +987,14 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (emitter.ffiHasForeignCallback) emitter.declare(`declare void @scr_ffi_install()`);
   if (usesStream) emitter.declare(`declare void @scr_stream_install()`);
   if (usesNetLookup) emitter.declare(`declare void @scr_net_lookup_install()`);
-  if (usesNet || usesWebSocket) emitter.declare(`declare void @scr_net_install()`);
-  if (usesNet) emitter.declare(`declare void @scr_net_dyn_install()`);
+  if (usesNet || usesWebSocket || usesFetch) {
+    emitter.declare(`declare void @scr_net_install()`);
+    emitter.declare(`declare void @scr_net_dyn_install()`);
+  }
   if (usesDgram) emitter.declare(`declare void @scr_dgram_install()`);
   if (usesDnsResolve) emitter.declare(`declare void @scr_dns_resolve_install()`);
   if (usesHttp2) emitter.declare(`declare void @scr_http2_dyn_install()`);
-  if (usesHttp) emitter.declare(`declare void @scr_http_dyn_install()`);
+  if (usesHttp || usesFetch) emitter.declare(`declare void @scr_http_dyn_install()`);
   if (usesUrlPattern) emitter.declare(`declare void @scr_urlpattern_install()`);
   // The proxy descriptor and set entry points, before any program code can
   // create a proxy (runtime-features.ts proxy).
@@ -1988,10 +1990,11 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(usesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(usesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(usesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
-    ...(usesNet ? [`  call void @scr_net_install()`, `  call void @scr_net_dyn_install()`] : []),
-    ...(usesWebSocket && !usesNet ? [`  call void @scr_net_install()`] : []),
+    ...(usesNet || usesWebSocket || usesFetch
+      ? [`  call void @scr_net_install()`, `  call void @scr_net_dyn_install()`]
+      : []),
     ...(usesNetLookup ? [`  call void @scr_net_lookup_install()`] : []),
-    ...(usesHttp ? [`  call void @scr_http_dyn_install()`] : []),
+    ...(usesHttp || usesFetch ? [`  call void @scr_http_dyn_install()`] : []),
     ...(usesProxy ? [`  call void @scr_dyn_proxy_install()`] : []),
     ...(usesUrlPattern ? [`  call void @scr_urlpattern_install()`] : []),
     ...(usesDgram ? [`  call void @scr_dgram_install()`] : []),

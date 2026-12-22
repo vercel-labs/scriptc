@@ -19,6 +19,7 @@ import {
   classMemberNameOf,
   classValueRef,
   exactClassOfReceiver,
+  fencedBuiltinBasePrototype,
   storedClassValueType,
   findGenericMethodOn,
   findMethodOn,
@@ -142,21 +143,29 @@ export function classPrototypeData(
     try {
       const base = info.callableBase
         ? varRef(info.callableBase.prototypeId, DYN, loc)
-        : info.base && !info.base.builtinError
-          ? classPrototypeData(
-              lowerer,
-              info.base,
-              loc,
-              info.def.baseValueGlobal
-                ? varRef(
-                    info.def.baseValueGlobal,
-                    { kind: "classval", className: info.base.def.name },
-                    loc,
-                  )
-                : undefined,
-              metadataOnly,
-            )
-          : null;
+        : info.fencedConstruction !== undefined
+          ? // A fenced construction's base has no subclass layout, but Node's
+            // subclass prototype still inherits from the base's prototype:
+            // `Object.getPrototypeOf(C.prototype) === Base.prototype`. Read it
+            // off the base class value (the checked-dynamic view a JavaScript
+            // source names), so the chain a program can inspect without
+            // constructing is Node's.
+            (fencedBuiltinBasePrototype(info, loc) ?? null)
+          : info.base && !info.base.builtinError
+            ? classPrototypeData(
+                lowerer,
+                info.base,
+                loc,
+                info.def.baseValueGlobal
+                  ? varRef(
+                      info.def.baseValueGlobal,
+                      { kind: "classval", className: info.base.def.name },
+                      loc,
+                    )
+                  : undefined,
+                metadataOnly,
+              )
+            : null;
       if (info.base && !info.base.builtinError && base === null) return null;
       const selected = selectedArmPrototype(lowerer, info, loc, metadataOnly);
       const name = inFlightName;

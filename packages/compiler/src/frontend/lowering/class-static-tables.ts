@@ -18,6 +18,7 @@ import { PoisonError, type Lowerer } from "./lowerer.js";
 import {
   classMemberNameOf,
   classValueRef,
+  fencedBuiltinBaseValue,
   findStaticAccessorOn,
   type ClassInfo,
 } from "./lower-classes.js";
@@ -257,7 +258,13 @@ export function classStaticsInstaller(
   const statements: IrStmt[] = [];
   const base = info.base
     ? lowerer.coerceToExpected(classValueRef(lowerer, info.base, info.decl!), DYN)
-    : dynUndefinedExpr(loc);
+    : // A fenced construction's base has no subclass layout, but Node's
+      // subclass still inherits the base class statically:
+      // `Object.getPrototypeOf(C) === Base`. The base class value is the
+      // checked-dynamic one a JavaScript source names.
+      info.fencedConstruction !== undefined
+      ? (fencedBuiltinBaseValue(info) ?? dynUndefinedExpr(loc))
+      : dynUndefinedExpr(loc);
   // The base's table is where an inherited name resolves; the link is what
   // makes `Object.getPrototypeOf(Sub)` the base class as well.
   statements.push({

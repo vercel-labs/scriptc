@@ -19,3 +19,20 @@ var Param = class extends TransformStream {
 const adapters = [Encode, Copy];
 console.log("ready", typeof Encode, typeof Copy, Encode.name, Copy.name);
 console.log(adapters.length, adapters[0] === Encode, adapters[1] === Copy);
+
+// The chain Node links at the definition, before anything constructs: the
+// subclass prototype inherits from the base's prototype and the class value
+// from the base class, so a startup check on the chain answers as in Node.
+class Derived extends Copy {}
+console.log(
+  "chain",
+  Object.getPrototypeOf(Copy.prototype) === TransformStream.prototype,
+  Object.getPrototypeOf(Copy) === TransformStream,
+  Copy.prototype.constructor === Copy,
+);
+console.log(
+  "derived",
+  Object.getPrototypeOf(Derived.prototype) === Copy.prototype,
+  Object.getPrototypeOf(Derived) === Copy,
+  Object.getPrototypeOf(Copy.prototype) === Object.prototype,
+);

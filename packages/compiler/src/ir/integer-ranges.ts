@@ -1224,14 +1224,27 @@ export function analyzeIntegerRangeFacts(
  *
  * The pass is compositional and bounded: it visits at most `budget`
  * expressions, and every node it cannot model carries no range. Ranges it
- * returns are only valid while every access in `inBounds` is in bounds. */
+ * returns are only valid while every access in `inBounds` is in bounds.
+ *
+ * `proven` holds the ranges the function's own analysis already proved for
+ * these nodes, and every range this pass derives is intersected with them.
+ * Both hold where the loop runs, so their intersection does, and folding the
+ * result into a version's facts can then only narrow a node, never widen it
+ * past what the loop body itself proves. Without it a counter read at its
+ * full int32 range widens the increment `pos + 1` to 2^31 here, past int32,
+ * and the fast copy loses the 32-bit arithmetic the loop's own wrapping
+ * proof keeps. */
 export function analyzeLoopSubtreeRanges(
   loop: IrStmt,
   entry: ReadonlyMap<string, IntegerRange>,
   inBounds: ReadonlySet<IrExpr | IrStmt>,
   locals: ReadonlyMap<string, IrLocal>,
-  budget = 400,
+  options: {
+    budget?: number;
+    proven?: ReadonlyMap<IrExpr, IntegerRange | null>;
+  } = {},
 ): IntegerRanges {
+  const { budget = 400, proven } = options;
   // Locals with exactly one write, a varDecl initializer inside the loop.
   const single = new Map<string, IrExpr>();
   const excluded = new Set<string>();
@@ -1310,6 +1323,16 @@ export function analyzeLoopSubtreeRanges(
         break;
       default:
         break;
+    }
+    if (result && proven) {
+      const known = proven.get(e);
+      if (known) {
+        const narrowed = {
+          min: Math.max(known.min, result.min),
+          max: Math.min(known.max, result.max),
+        };
+        result = narrowed.min <= narrowed.max ? narrowed : null;
+      }
     }
     memo.set(e, result);
     return result;

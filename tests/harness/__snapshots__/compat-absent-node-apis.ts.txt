@@ -1,13 +1,6 @@
-compat-absent-node-apis.ts:5:10 - error SC0001: Module '"node:events"' has no exported member 'EventEmitterAsyncResource'.
+compat-absent-node-apis.ts:5:10 - error SC0001: Module '"node:module"' has no exported member 'register'.
 
   4 | // registry gap.
-  5 | import { EventEmitterAsyncResource } from "node:events";
-    |          ^~~~~~~~~~~~~~~~~~~~~~~~~
-  6 | import { register } from "node:module";
-
-compat-absent-node-apis.ts:6:10 - error SC0001: Module '"node:module"' has no exported member 'register'.
-
-  5 | import { EventEmitterAsyncResource } from "node:events";
-  6 | import { register } from "node:module";
+  5 | import { register } from "node:module";
     |          ^~~~~~~~
-  7 | 
+  6 | 

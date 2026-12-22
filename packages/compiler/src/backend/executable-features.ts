@@ -194,7 +194,8 @@ export function executableLinkFeatures(
       features.symbol ||
       features.fsWebStream ||
       features.inspectFunctionValue === true ||
-      features.utilPromisify === true,
+      features.utilPromisify === true ||
+      features.http2,
     ...(features.fsOpenAsBlob ? { fsOpenAsBlob: true } : {}),
     bigint: features.bigint,
     ...(features.bigstats || features.fsOpenAsBlob ? { bigstats: true } : {}),

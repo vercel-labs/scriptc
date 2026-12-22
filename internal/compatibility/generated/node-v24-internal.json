@@ -19977,6 +19977,7 @@
           "tests/corpus/console-method-values.ts",
           "tests/corpus/console-native-value.js",
           "tests/corpus/console-object-value.ts",
+          "tests/corpus/console-table-dir-stored-members.ts",
           "tests/corpus/console-trace-output.cjs",
           "tests/corpus/stdout-patch-console-arguments.js",
           "tests/harness/console-trace.test.ts"
@@ -20141,7 +20142,8 @@
         "tests": [
           "tests/corpus/5096-console-assert-dir.ts",
           "tests/corpus/5095-console-count-group.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20195,7 +20197,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20223,7 +20226,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20286,7 +20290,8 @@
         "tests": [
           "tests/corpus/5096-console-assert-dir.ts",
           "tests/corpus/console-dir-show-hidden.ts",
-          "tests/corpus/5095-console-count-group.ts"
+          "tests/corpus/5095-console-count-group.ts",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20314,7 +20319,8 @@
         "tests": [
           "tests/corpus/5096-console-assert-dir.ts",
           "tests/corpus/console-dir-show-hidden.ts",
-          "tests/corpus/5095-console-count-group.ts"
+          "tests/corpus/5095-console-count-group.ts",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20377,7 +20383,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20405,7 +20412,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20433,7 +20441,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20530,7 +20539,8 @@
         "evidence": "compiler-feature:console.console.table",
         "tests": [
           "tests/corpus/5097-console-table.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -64543,6 +64553,7 @@
           "tests/corpus/http2-respond-with-file/main.ts",
           "tests/corpus/http2-response-informational.ts",
           "tests/corpus/http2-send-trailers-shapes.ts",
+          "tests/corpus/http2-sensitive-headers.ts",
           "tests/corpus/http2-server-close-late-stream.ts",
           "tests/corpus/http2-server-close.ts",
           "tests/corpus/http2-server-timeout-capture.ts",
@@ -68027,8 +68038,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "partial",
+        "evidence": "compiler-feature:http2.sensitiveHeaders",
+        "tests": [
+          "tests/corpus/http2-sensitive-headers.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },

@@ -1133,6 +1133,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "insp.buffer": "scr_insp_buffer",
   "insp.typedArray": "scr_insp_typed_array",
   "insp.bytes": "scr_insp_bytes",
+  "insp.bytesPlain": "scr_insp_bytes_plain",
   // util.inspect (scr_inspect.c): all args borrowed; string results +1;
   // the begin/entry/key/moreItems/end accumulator drives the emitted
   // container walks. None of these throw.
@@ -1961,6 +1962,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   // family have non-generic shapes (adapter/variadic) — special-cased in
   // emitLibCall.
   "emitter.new": "scr_emitter_new",
+  "emitter.newAsync": "scr_emitter_new_async",
+  "emitter.asyncResource": "scr_emitter_async_resource",
   "emitter.className": "scr_emitter_class_name",
   "emitter.ctor": "scr_emitter_init",
   "emitter.off": "scr_emitter_off",
@@ -2475,6 +2478,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   // AsyncResource (scr_async_dyn.c): 1-based f64 handles over the resource
   // registry; runInScope/bind/bindStatic dispatch user callbacks (may-throw).
   "ar.new": "scr_ar_new",
+  "ar.newEmitter": "scr_eaer_new",
   "ar.runInScope": "scr_ar_run_in_scope",
   "ar.bind": "scr_ar_bind",
   "ar.bindStatic": "scr_ar_bind_static",

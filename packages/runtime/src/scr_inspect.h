@@ -70,6 +70,7 @@ ScrStr *scr_insp_typed_array(ScrBytes *b, double recurse, double depth);
  * arm, an element or field): a DataView, a Buffer (<Buffer ..>) or a
  * Uint8Array, by the view's own flags. */
 ScrStr *scr_insp_bytes(ScrBytes *b, double recurse, double depth);
+ScrStr *scr_insp_bytes_plain(ScrBytes *b, double recurse, double depth);
 /* format's %s / rest-args twin: dyn strings pass verbatim. */
 ScrStr *scr_insp_dyn_s(ScrDyn *d, double depth);
 /* util.format over checked-dynamic arguments (formatWithOptionsInternal):

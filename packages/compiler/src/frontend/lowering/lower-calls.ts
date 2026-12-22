@@ -1,5 +1,6 @@
 import { declIterationSource } from "./decl-iteration.js";
 import { lowerHistogramStatsMethodCall } from "./builtins/histogram-stats.js";
+import { lowerEventEmitterAsyncResourceMethodCall } from "./builtins/async-context.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import { reboundRequireBindingOf } from "./rebindable-requires.js";
 import { voidTruthinessNeedsRuntimeValue } from "../tsc-codes.js";
@@ -15668,6 +15669,10 @@ function lowerObjectMethodCallOn(
   ) {
     const stream = lowerStreamMethodCall(lowerer, call, access, info);
     if (stream) return stream;
+  }
+  if (!found) {
+    const asyncDestroy = lowerEventEmitterAsyncResourceMethodCall(lowerer, call, access);
+    if (asyncDestroy !== null) return asyncDestroy;
   }
   // The EventEmitter surface: API-named calls on emitter-rooted
   // receivers lower through the emitter spoke (subclass members with

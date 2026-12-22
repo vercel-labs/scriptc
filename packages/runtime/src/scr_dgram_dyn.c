@@ -5,6 +5,7 @@
 #include "scr_platform.h"
 #include "scr_runtime.h"
 #include "scr_dgram_private.h"
+#include "scr_optional.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1008,6 +1009,10 @@ ScrDyn *scr_dgram_to_dyn(ScrDgramSocket *s) {
     scr_dgram_dyns = e;
   }
   return scr_dyn_new_handle(e, SCR_DYNH_DGRAM_SOCKET);
+}
+
+__attribute__((constructor)) static void scr_dgram_dyn_optional(void) {
+  scr_optional_dgram_to_dyn = &scr_dgram_to_dyn;
 }
 
 ScrDgramSocket *scr_dgram_from_dyn(const ScrDyn *d, const ScrDynPath *path, const char *want) {

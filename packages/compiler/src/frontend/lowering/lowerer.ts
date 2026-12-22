@@ -947,6 +947,7 @@ import {
 } from "./lower-comptime.js";
 import {
   lowerStmts,
+  type UsingMarker,
   hasJsTypeAnnotation,
   noteBlockedBindings,
   isBlockedBinding,
@@ -11921,7 +11922,9 @@ export class Lowerer {
         if (node !== fp.sf && ts.isFunctionLike(node)) return "skip";
         if (
           ts.isAwaitExpression(node) ||
-          (ts.isForOfStatement(node) && node.awaitModifier !== undefined)
+          (ts.isForOfStatement(node) && node.awaitModifier !== undefined) ||
+          (ts.isVariableDeclarationList(node) &&
+            (node.flags & ts.NodeFlags.AwaitUsing) === ts.NodeFlags.AwaitUsing)
         ) {
           found = true;
           return "stop";
@@ -27008,8 +27011,8 @@ export class Lowerer {
 
   /* ── statements ───────────────────────────────────────────────────── */
 
-  lowerStmts(stmts: readonly ts.Statement[]): IrStmt[] {
-    return lowerStmts(this, stmts);
+  lowerStmts(stmts: readonly ts.Statement[], usingMarkersOut?: UsingMarker[]): IrStmt[] {
+    return lowerStmts(this, stmts, usingMarkersOut);
   }
 
   noteBlockedBindings(stmt: ts.Statement, diags?: readonly ScrDiagnostic[]): void {

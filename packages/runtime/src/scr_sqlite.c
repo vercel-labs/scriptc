@@ -1413,6 +1413,22 @@ static ScrDyn *scr_sqlite_stmt_all_result(ScrSqliteStmt *s) {
   return rows;
 }
 
+static const struct {
+  const char *name;
+  int operation;
+} scr_sqlite_counters[] = {
+    {"fullscanStep", SQLITE_STMTSTATUS_FULLSCAN_STEP},
+    {"sort", SQLITE_STMTSTATUS_SORT},
+    {"autoindex", SQLITE_STMTSTATUS_AUTOINDEX},
+    {"vmStep", SQLITE_STMTSTATUS_VM_STEP},
+    {"reprepare", SQLITE_STMTSTATUS_REPREPARE},
+    {"run", SQLITE_STMTSTATUS_RUN},
+    {"filterMiss", SQLITE_STMTSTATUS_FILTER_MISS},
+    {"filterHit", SQLITE_STMTSTATUS_FILTER_HIT},
+    {"memused", SQLITE_STMTSTATUS_MEMUSED},
+    {NULL, 0},
+};
+
 static ScrDyn *scr_sqlite_stmt_invoke(void *h, ScrDyn *self, const char *method,
                                       ScrDyn *const *args, size_t argc, const char *what) {
   ScrSqliteStmt *s = h;
@@ -1470,6 +1486,35 @@ static ScrDyn *scr_sqlite_stmt_invoke(void *h, ScrDyn *self, const char *method,
     scr_sqlite_db_untrack(s->db, s);
     scr_sqlite_stmt_finalize(s);
     return scr_dyn_retain(scr_dyn_undefined());
+  }
+
+  if (strcmp(method, "stat") == 0 || strcmp(method, "resetStats") == 0) {
+    if (scr_sqlite_stmt_is_finalized(s)) {
+      scr_sqlite_invalid_state("statement has been finalized");
+      return NULL;
+    }
+    if (strcmp(method, "resetStats") == 0) {
+      for (size_t i = 0; scr_sqlite_counters[i].name; ++i) {
+        int op = scr_sqlite_counters[i].operation;
+        if (op != SQLITE_STMTSTATUS_MEMUSED) sqlite3_stmt_status(s->stmt, op, 1);
+      }
+      return scr_dyn_retain(scr_dyn_undefined());
+    }
+    const ScrDyn *counter = scr_sqlite_arg(args, argc, 0);
+    if (counter->kind != SCR_DYN_STR) {
+      scr_sqlite_invalid_arg_type("The \"counter\" argument must be a string.");
+      return NULL;
+    }
+    const ScrStr *key = counter->v.str;
+    for (size_t i = 0; scr_sqlite_counters[i].name; ++i) {
+      const char *name = scr_sqlite_counters[i].name;
+      if (key->len == strlen(name) && memcmp(key->data, name, key->len) == 0) {
+        int op = scr_sqlite_counters[i].operation;
+        return scr_dyn_new_num((double)sqlite3_stmt_status(s->stmt, op, 0));
+      }
+    }
+    scr_sqlite_invalid_arg_value("The \"counter\" argument is not a valid statistic name.");
+    return NULL;
   }
 
   if (strcmp(method, "columns") == 0) {
@@ -1563,6 +1608,8 @@ static const ScrDynHandleMethod scr_sqlite_stmt_methods[] = {
     {"iterate", 0, false, NULL, NULL},
     {"close", 0, false, NULL, NULL},
     {"columns", 0, false, NULL, NULL},
+    {"stat", 0, false, NULL, NULL},
+    {"resetStats", 0, false, NULL, NULL},
     {"setReadBigInts", 0, false, NULL, NULL},
     {"setReturnArrays", 0, false, NULL, NULL},
     {"setAllowBareNamedParameters", 0, false, NULL, NULL},

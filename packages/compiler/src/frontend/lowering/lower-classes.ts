@@ -244,6 +244,7 @@ import {
   INSPECT_CUSTOM_MEMBER,
   classSymbolKeyOf,
   classSymbolKeyOfSymbol,
+  isInspectCustomAccess,
   symbolFieldDisplayName,
   type ClassSymbolIdentity,
 } from "./symbol-fields.js";
@@ -315,6 +316,11 @@ import {
 } from "./class-method-values.js";
 import { identifierReadSymbol } from "./surfaces.js";
 import { classStaticsSubtreeReadable } from "./class-static-tables.js";
+import {
+  staticFieldReadValue,
+  staticOwnOwners,
+  staticOwnUpdatesBelow,
+} from "./static-own-properties.js";
 
 export function returnsOnlyThis(member: ts.MethodDeclaration): boolean {
   const body = member.body;
@@ -1535,6 +1541,8 @@ export const RUNTIME_ERROR_PREFIX_FIELDS: readonly { name: string; type: IrType 
   // layout must mirror the header exactly: a subclass's first field lands
   // on this byte, so a bool field would otherwise set it.
   { name: "%errnoUndefined", type: BOOL },
+  { name: "%urlInput", type: STRING },
+  { name: "%urlBase", type: STRING },
 ];
 
 /** The builtin Error hierarchy
@@ -8439,7 +8447,13 @@ export function lowerStaticSuperRead(
   }
   const found = accessor ? null : findStaticOn(lowerer, context.base, name);
   if (found?.field !== undefined)
-    return { kind: "varRef", localId: found.field.globalId, type: found.field.type, loc };
+    return staticFieldReadValue(
+      lowerer,
+      context.base,
+      name,
+      { declarer: found.declarer, field: found.field },
+      loc,
+    );
   lowerer.unsupported(
     "SC1090",
     expr,
@@ -9000,12 +9014,13 @@ export function lowerClassStaticRead(
     if (viaGetter) return viaGetter;
   }
   if (found?.field !== undefined) {
-    const value: IrExpr = {
-      kind: "varRef",
-      localId: found.field.globalId,
-      type: found.field.type,
+    const value = staticFieldReadValue(
+      lowerer,
+      info,
+      name,
+      { declarer: found.declarer, field: found.field },
       loc,
-    };
+    );
     // A widened field holds the value the program wrote, which the
     // annotation does not describe; narrowing to the annotation would
     // convert it back.
@@ -10782,12 +10797,42 @@ export function lowerClassValueProperty(
   // values all carry a complete table qualifies — everywhere else the
   // checks below keep their diagnostics rather than answer `undefined` for
   // a member the table does not hold.
+  const anyTyped =
+    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  const staticClassName = ts.isIdentifier(recvNode) || recvNode.kind === ts.SyntaxKind.ThisKeyword;
+  if (
+    info &&
+    anyTyped &&
+    storedMember?.field !== undefined &&
+    (staticOwnUpdatesBelow(lowerer, info, member) ||
+      (!staticClassName &&
+        staticOwnOwners(lowerer, info, storedMember.declarer, member).length > 0))
+  ) {
+    lowerer.unsupported(
+      "SC1090",
+      expr,
+      `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
+    );
+  }
   if (
     info &&
     !privateName &&
-    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
-    classStaticsSubtreeReadable(lowerer, info)
+    anyTyped &&
+    storedMember?.field !== undefined &&
+    !staticShadowBelow(info, member) &&
+    staticClassName
   )
+    return lowerer.coerceToExpected(
+      staticFieldReadValue(
+        lowerer,
+        info,
+        member,
+        { declarer: storedMember.declarer, field: storedMember.field },
+        loc,
+      ),
+      DYN,
+    );
+  if (info && !privateName && anyTyped && classStaticsSubtreeReadable(lowerer, info))
     return {
       kind: "dynKeyGet",
       value: lowerer.lowerExprExpecting(expr.expression, DYN),
@@ -10902,12 +10947,20 @@ export function lowerClassValueProperty(
     );
   }
   if (found.field !== undefined) {
-    const value: IrExpr = {
-      kind: "varRef",
-      localId: found.field.globalId,
-      type: found.field.type,
+    if (staticOwnUpdatesBelow(lowerer, info, member)) {
+      lowerer.unsupported(
+        "SC1090",
+        expr,
+        `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
+      );
+    }
+    const value = staticFieldReadValue(
+      lowerer,
+      info,
+      member,
+      { declarer: found.declarer, field: found.field },
       loc,
-    };
+    );
     return found.field.runtimeOptional ? value : lowerer.maybeNarrow(value, expr);
   }
   return staticMethodValue(lowerer, found.declarer, member, found.method, expr, loc);
@@ -11177,7 +11230,7 @@ function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLi
  * `get:x` and `set:x`). A call on `base`'s class then dispatches on the
  * receiver; devirtualization turns it back into a direct call when no such
  * override is reachable. */
-function localOverrideBelow(
+export function localOverrideBelow(
   lowerer: Lowerer,
   base: ts.Node,
   name: string,
@@ -11201,8 +11254,9 @@ function localOverrideBelow(
               : ts.isSetAccessorDeclaration(m)) &&
           m.body !== undefined &&
           m.name !== undefined &&
-          (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) &&
-          m.name.text === member &&
+          (name === INSPECT_CUSTOM_MEMBER
+            ? ts.isComputedPropertyName(m.name) && isInspectCustomAccess(lowerer, m.name.expression)
+            : (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) && m.name.text === member) &&
           !ts.getModifiers(m)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
       ) || localOverrideBelow(lowerer, sub, name, visited),
   );

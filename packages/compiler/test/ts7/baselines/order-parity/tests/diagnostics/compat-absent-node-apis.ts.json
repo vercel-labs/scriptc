@@ -20,15 +20,6 @@
     "start": 295,
     "end": 303
    }
-  },
-  {
-   "code": "SC0001",
-   "message": "No overload matches this call.\n  The last overload gave the following error.\n    Argument of type '\"workerMessage\"' is not assignable to parameter of type '\"uncaughtException\" | \"uncaughtExceptionMonitor\"'.",
-   "loc": {
-    "file": "<repo>/tests/diagnostics/compat-absent-node-apis.ts",
-    "start": 637,
-    "end": 652
-   }
   }
  ]
 }

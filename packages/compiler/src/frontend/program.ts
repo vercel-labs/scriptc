@@ -5356,7 +5356,7 @@ function nodeEsmSyntaxMarker7(sf: ts.SourceFile): ts.Node | null {
     }
     if (
       ts.isVariableStatement(stmt) &&
-      (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0
+      (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0
     ) {
       for (const decl of stmt.declarationList.declarations.nodes) {
         const hit = bindingDeclaresCjsWrapper7(decl.name);
@@ -7348,8 +7348,7 @@ function computeCycleEarlyBindings7(
             ts.ModifierFlags.Ambient) ===
             0
         ) {
-          const lexical =
-            (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
+          const lexical = (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0;
           for (const d of stmt.declarationList.declarations.nodes) {
             for (const name of boundNames7(d.name)) {
               declared.push({ name, kind: lexical ? "lexical" : "var" });
@@ -7870,7 +7869,7 @@ function moduleEarlyBindingsOf7(
       candidates.push({ name: stmt.name, index, start: ts.tokenStartOfNode(stmt), cls: stmt });
       candidateNames.add(stmt.name.text);
     } else if (ts.isVariableStatement(stmt)) {
-      const lexical = (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
+      const lexical = (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0;
       for (const d of stmt.declarationList.declarations.nodes) {
         if (ts.isIdentifier(d.name) && d.initializer !== undefined) {
           const units: ts.Node[] = [];
@@ -9000,7 +8999,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
           if (refusal !== null) {
             refuse(
               refusal.message,
-              "%Error",
+              refusal.errorName === "TypeError" ? "%TypeError" : "%Error",
               `the '${spec}' package (its runtime resolution fails: ${refusal.message})`,
               refusal.code,
             );
@@ -9080,7 +9079,12 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
             const ambientNote = ambientDeclared(spec)
               ? `the '${spec}' module (it exists only as an ambient 'declare module' type surface — there is no runtime module to import)`
               : `the '${spec}' package (nothing installed resolves it)`;
-            refuse(refusal.message, "%Error", ambientNote, refusal.code);
+            refuse(
+              refusal.message,
+              refusal.errorName === "TypeError" ? "%TypeError" : "%Error",
+              ambientNote,
+              refusal.code,
+            );
             continue;
           }
           // Runtime-resolvable (or a shape the probe stays conservative

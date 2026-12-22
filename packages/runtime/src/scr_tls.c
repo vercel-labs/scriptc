@@ -100,6 +100,7 @@
 #endif
 
 #include "mbedtls/ctr_drbg.h"
+#include "mbedtls/dhm.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/error.h"
 #include "mbedtls/md.h"
@@ -633,6 +634,7 @@ typedef struct ScrTlsSrv {
   ScrNetNativeConnFn h2_conn;
   void *h2_ctx;
   void (*h2_ctx_free)(void *);
+  void (*h2_unknown)(void *h2_ctx, ScrNetSocket *sock);
   /* SNI: the JS SNICallback (owned, nullable) and the emitted answer
    * thunk that becomes each minted answer closure's fn */
   ScrClosure *sni_cb;
@@ -4555,6 +4557,8 @@ static void scr_tls_on_established(void *tctx) {
     } else if (t->srv->inner_conn != NULL &&
                (alpn == NULL || strcmp(alpn, "http/1.1") == 0)) {
       t->srv->inner_conn(t->srv->inner_ctx, t->sock);
+    } else if (t->srv->h2_unknown != NULL) {
+      t->srv->h2_unknown(t->srv->h2_ctx, t->sock);
     } else {
       scr_net_sock_transport_error(t->sock, NULL);
     }
@@ -5921,6 +5925,54 @@ static bool scr_tls_opt_read(const ScrDyn *opts, const char *key, size_t key_len
   return true;
 }
 
+static bool scr_tls_dhparam_dyn(const ScrDyn *v) {
+  if (v->kind == SCR_DYN_STR) {
+    if (v->v.str->len == 4 && memcmp(v->v.str->data, "auto", 4) == 0) return true;
+  } else if (v->kind != SCR_DYN_BYTES) {
+    scr_dyn_prop_type_fail("options.dhparam",
+                           "of type string or an instance of Buffer, TypedArray, or DataView", v);
+    return false;
+  }
+  bool view = v->kind == SCR_DYN_BYTES;
+  size_t len = view ? (size_t)scr_bytes_byte_len(v->v.bytes) : v->v.str->len;
+  unsigned char *material = malloc(len + 1);
+  if (material == NULL) scr_tls_oom();
+  if (view) scr_bytes_read(v->v.bytes, 0, material, len);
+  else memcpy(material, v->v.str->data, len);
+  material[len] = '\0';
+  static const char armor[] = "-----BEGIN";
+  bool armored = false;
+  for (size_t i = 0; !armored && i + sizeof armor - 1 <= len; i++)
+    armored = memcmp(material + i, armor, sizeof armor - 1) == 0;
+  mbedtls_dhm_context dhm;
+  mbedtls_dhm_init(&dhm);
+  int parsed = armored ? mbedtls_dhm_parse_dhm(&dhm, material, len + 1) : 0;
+  size_t bits = parsed == 0 ? mbedtls_dhm_get_bitlen(&dhm) : 0;
+  mbedtls_dhm_free(&dhm);
+  free(material);
+  if (!armored || parsed != 0) return true;
+  if (bits < 1024) {
+    static const char message[] = "DH parameter is less than 1024 bits";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_ARG_VALUE");
+    return false;
+  }
+  if (bits < 2048) {
+    static const char message[] = "Error setting temp DH parameter";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "ERR_CRYPTO_OPERATION_FAILED");
+    return false;
+  }
+  return true;
+}
+
+static bool scr_tls_dhparam_validate(const ScrDyn *opts) {
+  if (opts == NULL || opts->kind != SCR_DYN_OBJ) return true;
+  ScrDyn *v = NULL;
+  if (!scr_tls_opt_read(opts, "dhparam", 7, &v)) return false;
+  bool ok = v == NULL || v->kind == SCR_DYN_NULL || scr_tls_dhparam_dyn(v);
+  scr_dyn_release(v);
+  return ok;
+}
+
 static bool scr_tls_opts_validate(const ScrDyn *opts) {
   if (opts == NULL || opts->kind != SCR_DYN_OBJ) return true;
   static const char *const STR_OPTS[] = { "ciphers", "passphrase", "ecdhCurve", "sessionIdContext", NULL };
@@ -6152,6 +6204,7 @@ static bool scr_tls_srv_opts_walk_ex(const ScrDyn *opts, const char *api, ScrByt
       return false;
     }
   }
+  if (!scr_tls_dhparam_validate(opts)) return false;
   /* Snapshot the member names before any getter runs. A getter may delete an
    * earlier member, and the delete compacts the record: an index taken
    * across the getter calls would then skip the member that slid into place
@@ -7450,11 +7503,13 @@ void scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len,
                              const char *key, size_t key_len,
                              ScrNetNativeConnFn h2_conn, void *h2_ctx /*moves*/,
                              void (*h2_ctx_free)(void *),
+                             void (*h2_unknown)(void *h2_ctx, ScrNetSocket *sock),
                              ScrClosure *sni_cb /*moves, nullable*/, void *sni_answer_fn) {
   ScrTlsSrv *srv = scr_tls_srv_new(cert, cert_len, key, key_len, false);
   srv->h2_conn = h2_conn;
   srv->h2_ctx = h2_ctx;
   srv->h2_ctx_free = h2_ctx_free;
+  srv->h2_unknown = h2_unknown;
   scr_net_server_get_native_conn(s, &srv->inner_conn, &srv->inner_ctx, &srv->inner_ctx_free);
   mbedtls_ssl_conf_alpn_protocols(
       &srv->conf, srv->inner_conn != NULL ? SCR_TLS_ALPN_H2_HTTP11 : SCR_TLS_ALPN_H2);

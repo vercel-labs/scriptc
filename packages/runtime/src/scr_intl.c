@@ -1446,23 +1446,79 @@ static ScrDyn *scr_intl_locale_list(ScrDyn *locales) {
   }
   size_t count = 0;
   if (locales->kind == SCR_DYN_STR) count = 1;
-  else if (locales->kind == SCR_DYN_ARR) count = (size_t)scr_dyn_arr_len(locales);
-  else if (locales->kind == SCR_DYN_OBJ || locales->kind == SCR_DYN_PROXY) {
+  else if (locales->kind == SCR_DYN_ARR || locales->kind == SCR_DYN_OBJ ||
+           locales->kind == SCR_DYN_PROXY) {
+    /* The list's length is the object's own `length` member, read through the
+     * ordinary property get: an array's length counts the elements it holds
+     * past its dense prefix, in the runtime pack's build as in this one. */
     ScrDyn *length = scr_dyn_obj_read(locales, "length", sizeof "length" - 1);
+    /* A read that fails with no exception pending (the runtime's own
+     * failure, not a program's getter or trap) still ends the construction
+     * with an error the program can catch, never a silent NULL. */
     if (length == NULL) {
+      static const char message[] = "Cannot read the locales list length";
+      if (!scr_exc_pending()) scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
       scr_dyn_release(list);
       return NULL;
     }
-    double n = length->kind == SCR_DYN_NUM ? length->v.num : 0;
-    if (n > 0 && isfinite(n)) count = (size_t)n;
+    /* ToLength(Get(locales, "length")): the length is converted as a number,
+     * so a numeric string counts, a negative or NaN length is zero, and the
+     * count is bounded at 2^53 - 1 before it indexes an array. */
+    double n = 0;
+    bool numeric = scr_dyn_number_coerce_js(length, &n);
     scr_dyn_release(length);
+    if (!numeric) {
+      static const char message[] = "Cannot convert the locales list length to a number";
+      if (!scr_exc_pending()) scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+      scr_dyn_release(list);
+      return NULL;
+    }
+    if (!isnan(n) && n > 0) {
+      /* ToLength's 2^53 - 1, and no more than the size_t counting the list
+       * can hold on a 32-bit target. */
+      double length_limit = 9007199254740991.0;
+      if ((double)SIZE_MAX < length_limit) length_limit = (double)SIZE_MAX;
+      count = (size_t)(n < length_limit ? trunc(n) : length_limit);
+    }
   }
   for (size_t i = 0; i < count; i++) {
+#ifdef SCR_WORKERS
+    /* A locale list is the program's own loop bound; a stop request (a
+     * worker terminated mid-construction) ends the construction, not just
+     * this loop: the caller sees no list and the pending termination. */
+    if (scr_context_checkpoint()) {
+      scr_dyn_release(list);
+      return NULL;
+    }
+#endif
+    char key[32];
+    int key_len = snprintf(key, sizeof key, "%zu", i);
+    /* CanonicalizeLocaleList asks HasProperty before it reads an element, so
+     * an absent name is skipped without a Get: a Proxy's has trap runs, an
+     * index the object does not have is no element, and a getter on a name
+     * the object lacks never runs. */
+    if (locales->kind != SCR_DYN_STR) {
+      ScrStr *name = scr_str_new(key, (size_t)key_len);
+      bool present = scr_dyn_has_key(locales, name);
+      scr_str_release(name);
+      if (scr_exc_pending()) {
+        scr_dyn_release(list);
+        return NULL;
+      }
+      if (!present) continue;
+    }
     ScrDyn *element = NULL;
     if (locales->kind == SCR_DYN_STR) element = scr_dyn_retain(locales);
     else if (locales->kind == SCR_DYN_ARR) element = scr_dyn_arr_at(locales, (double)i);
-    else element = scr_dyn_index_get(locales, (double)i);
+    else {
+      /* An array-like object answers its elements through the ordinary
+       * property get, so a getter or proxy trap runs and its exception
+       * propagates; an index-only helper would answer NULL instead. */
+      element = scr_dyn_obj_read(locales, key, (size_t)key_len);
+    }
     if (element == NULL) {
+      static const char message[] = "Cannot read a locales list element";
+      if (!scr_exc_pending()) scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
       scr_dyn_release(list);
       return NULL;
     }

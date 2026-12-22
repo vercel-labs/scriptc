@@ -296,6 +296,7 @@ struct ScrPromise {
       void *ctx;
     };
     size_t job_at;
+    ScrDyn *traced;
   } *cbs;
   size_t ncbs, cbs_cap;
 };
@@ -440,8 +441,14 @@ static void scr_promise_add_waiter(ScrPromise *p, ScrFiber *f) {
 
 /* A native reaction's steps (scr_promise_react): the callback waiter
  * without a destination. */
-static void scr_promise_reaction_drop(struct ScrPromiseCbWaiter *cb) {
+static void scr_promise_reaction_free_ctx(struct ScrPromiseCbWaiter *cb) {
   if (cb->reaction->drop) cb->reaction->drop(cb->ctx);
+}
+
+static void scr_promise_reaction_drop(struct ScrPromiseCbWaiter *cb) {
+  scr_promise_reaction_free_ctx(cb);
+  scr_dyn_release(cb->traced);
+  cb->traced = NULL;
 }
 
 static void scr_promise_reaction_run(struct ScrPromiseCbWaiter *cb, ScrPromise *src) {
@@ -473,6 +480,7 @@ static void scr_promise_trace(void *o, ScrTraceVisit visit, void *ctx) {
     } else {
       visit(p->cbs[i].dst, ctx);
     }
+    if (p->cbs[i].traced) visit(p->cbs[i].traced, ctx);
   }
 }
 
@@ -499,7 +507,7 @@ static void scr_promise_gcfree(void *o) {
    * above; the cb destinations stay untouched (trace visits them). */
   for (size_t i = 0; i < p->ncbs; i++) {
     if (SCR_PROMISE_IS_REACTION(&p->cbs[i])) {
-      if (!p->cbs[i].reaction->traced) scr_promise_reaction_drop(&p->cbs[i]);
+      if (!p->cbs[i].reaction->traced) scr_promise_reaction_free_ctx(&p->cbs[i]);
     } else if (p->cbs[i].all) scr_promise_all_state_release(p->cbs[i].all);
   }
   scr_promise_free_side(p);
@@ -2860,6 +2868,8 @@ static void scr_ntick_run(ScrNtick *t) {
 }
 
 static void scr_immediates_teardown(void);
+static SCR_TL void (**scr_check_raw)(void) = NULL;
+static SCR_TL size_t scr_check_raw_head = 0, scr_check_raw_len = 0, scr_check_raw_cap = 0;
 void scr_timers_teardown(void) {
 #ifdef SCR_NODE_ISLANDS
   scr_hosted_teardown();
@@ -2872,6 +2882,9 @@ void scr_timers_teardown(void) {
   scr_timer_slots_cap = scr_timer_slots_len = 0;
   scr_immediates_teardown();
   scr_nticks_teardown();
+  free(scr_check_raw);
+  scr_check_raw = NULL;
+  scr_check_raw_head = scr_check_raw_len = scr_check_raw_cap = 0;
   /* Pending Atomics.waitAsync waiters hold no loop reference: Node exits
    * with their promises unresolved. */
   scr_atomics_waitasync_teardown();
@@ -2902,6 +2915,36 @@ void scr_clear_interval(double handle) {
     scr_async_fire_cancel(async_ids);
     scr_closure_release(cb);
   }
+}
+
+void scr_set_check_raw(void (*fn)(void)) {
+#ifdef SCR_NODE_ISLANDS
+  if (scr_loop_hosted != NULL) {
+    scr_next_tick_raw(fn);
+    return;
+  }
+#endif
+  if (scr_check_raw_len == scr_check_raw_cap) {
+    scr_check_raw_cap = scr_check_raw_cap ? scr_check_raw_cap * 2 : 4;
+    scr_check_raw = realloc(scr_check_raw, scr_check_raw_cap * sizeof *scr_check_raw);
+    if (!scr_check_raw) scr_oom();
+  }
+  scr_check_raw[scr_check_raw_len++] = fn;
+}
+
+static void scr_check_raw_flush(void) {
+  const size_t end = scr_check_raw_len;
+  while (scr_check_raw_head < end) {
+    void (*fn)(void) = scr_check_raw[scr_check_raw_head++];
+    fn();
+    if (scr_check_raw_len < end) break;
+  }
+  if (scr_check_raw_head > scr_check_raw_len) scr_check_raw_head = scr_check_raw_len;
+  const size_t remaining = scr_check_raw_len - scr_check_raw_head;
+  if (remaining > 0)
+    memmove(scr_check_raw, scr_check_raw + scr_check_raw_head, remaining * sizeof *scr_check_raw);
+  scr_check_raw_len = remaining;
+  scr_check_raw_head = 0;
 }
 
 /* ── immediates (Node's check phase) ──────────────────────────────────
@@ -3409,6 +3452,15 @@ void scr_promise_react(ScrPromise *p, const ScrPromiseReaction *reaction, void *
   struct ScrPromiseCbWaiter cb = {0};
   cb.reaction = reaction;
   cb.ctx = ctx;
+  scr_promise_cb_subscribe(p, cb);
+}
+
+void scr_promise_react_dyn(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx,
+                           ScrDyn *traced) {
+  struct ScrPromiseCbWaiter cb = {0};
+  cb.reaction = reaction;
+  cb.ctx = ctx;
+  cb.traced = traced;
   scr_promise_cb_subscribe(p, cb);
 }
 
@@ -5050,7 +5102,7 @@ ScrPromise *scr_promise_race_dyn_entry(ScrDyn *value) {
  * chains CLIs are made of. */
 
 ScrPromise *scr_fsp_read_file(ScrStr *path) {
-  return scr_promise_settled_str(scr_fs_read_file(path));
+  return scr_promise_settled_str(scr_fs_read_file_checked(path));
 }
 
 ScrPromise *scr_fsp_write_file(ScrStr *path, ScrStr *data) {
@@ -5126,7 +5178,7 @@ ScrPromise *scr_fsp_copyfile(ScrStr *src, ScrStr *dest) {
 /* readFile(path, encoding | { encoding }): the encoding is checked first,
  * so an unknown name rejects before the read. */
 ScrPromise *scr_fsp_read_file_encoded(ScrStr *path, ScrStr *encoding) {
-  return scr_promise_settled_str(scr_fs_read_file_encoded(path, encoding));
+  return scr_promise_settled_str(scr_fs_read_file_encoded_checked(path, encoding));
 }
 
 ScrPromise *scr_fsp_mkdtemp(ScrStr *prefix) {
@@ -6888,6 +6940,20 @@ void scr_loop_set_ffi(bool (*pending)(void), bool (*dispatch)(void),
   scr_ffi_stop_fn = stop;
 }
 
+/* The Node-API async-work and threadsafe-function loop station (scr_napi.c). */
+static SCR_TL bool (*scr_napi_pending_fn)(void) = NULL;
+static SCR_TL bool (*scr_napi_dispatch_fn)(void) = NULL;
+static SCR_TL int (*scr_napi_pollfd_fn)(void) = NULL;
+static SCR_TL void (*scr_napi_stop_fn)(void) = NULL;
+
+void scr_loop_set_napi(bool (*pending)(void), bool (*dispatch)(void),
+                       int (*pollfd)(void), void (*stop)(void)) {
+  scr_napi_pending_fn = pending;
+  scr_napi_dispatch_fn = dispatch;
+  scr_napi_pollfd_fn = pollfd;
+  scr_napi_stop_fn = stop;
+}
+
 /* The stream hook (scr_stream.c, when linked): `pending` keeps the loop
  * alive while deferred stream ticks exist, `dispatch` drains them at the
  * TOP of every turn — before the events/net stations, the closest
@@ -7625,6 +7691,7 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
   bool watch = scr_watch_pending_fn != NULL && scr_watch_pending_fn();
   bool watch_io = watch || (scr_watch_io_fn != NULL && scr_watch_io_fn());
   bool ffi = scr_ffi_pending_fn != NULL && scr_ffi_pending_fn();
+  bool napi = scr_napi_pending_fn != NULL && scr_napi_pending_fn();
   bool stream = scr_stream_pending_fn != NULL && scr_stream_pending_fn();
   bool renames = scr_fs_renames_pending();
   bool crypto = scr_crypto_bytes_pending();
@@ -7643,11 +7710,11 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
   bool promoted = st->phase == SCR_NODE_IO_CHECK && scr_fs_renames_promote();
 #ifdef SCR_NODE_ISLANDS
   st->alive = kids_reffed || kids_failed || kids_deadline >= 0 || events || net || dgram ||
-              watch || ffi || stream || renames || crypto || deferred || workers || islands ||
+              watch || ffi || napi || stream || renames || crypto || deferred || workers || islands ||
               destroy_pending;
 #else
   st->alive = kids_reffed || kids_failed || kids_deadline >= 0 || events || net || dgram ||
-              watch || ffi || stream || renames || crypto || deferred || workers || destroy_pending;
+              watch || ffi || napi || stream || renames || crypto || deferred || workers || destroy_pending;
 #endif
   /* Queued deferred callbacks keep the poll from sleeping (their work is
    * done; only the delivery waits for the next turn). */
@@ -7687,6 +7754,11 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
     if (fd >= 0) scr_hosted_io_fd(st, fd);
     else scr_hosted_io_cap(st, SCR_CHILD_POLL_MS);
   }
+  if (napi) {
+    int fd = scr_napi_pollfd_fn != NULL ? scr_napi_pollfd_fn() : -1;
+    if (fd >= 0) scr_hosted_io_fd(st, fd);
+    else scr_hosted_io_cap(st, SCR_CHILD_POLL_MS);
+  }
   if (kids) {
     int fd = scr_loop_children->wake_fd();
     if (fd >= 0) scr_hosted_io_fd(st, fd);
@@ -7716,9 +7788,13 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
 #else
   (void)evw;
 #ifdef SCR_NODE_ISLANDS
-  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers || islands)
+  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers || napi || islands)
 #else
-  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers)
+  /* The win32 and WASI hosted arms have no waitable fd for a Node-API
+   * notification: the capped sleep is what notices it, and without `napi`
+   * here a queued threadsafe-function callback waits for Node's own next
+   * deadline. */
+  if (evw || net_io || dgram || watch_io || ffi || kids || renames || workers || napi)
 #endif
     scr_hosted_io_cap(st, SCR_CHILD_POLL_MS);
 #endif
@@ -7754,6 +7830,7 @@ void scr_loop_hosted_io(void) {
   while (scr_crypto_bytes_pending() && scr_crypto_bytes_dispatch()) scr_hosted_macrotask_done();
   while (scr_loop_deferred_dispatch()) scr_hosted_macrotask_done();
   if (scr_ffi_dispatch_fn != NULL && scr_ffi_dispatch_fn()) scr_hosted_macrotask_done();
+  if (scr_napi_dispatch_fn != NULL && scr_napi_dispatch_fn()) scr_hosted_macrotask_done();
   if (scr_stream_dispatch_fn != NULL) {
     scr_stream_dispatch_fn();
     scr_hosted_macrotask_done();
@@ -7845,6 +7922,9 @@ void scr_loop_host(const ScrNodeBridge *bridge, double since_ms) {
   scr_reffed_timers = 0;
   scr_nimmediates = scr_immediates_head = 0;
   scr_pending_immediates = scr_reffed_immediates = 0;
+  for (size_t i = scr_check_raw_head; i < scr_check_raw_len; i++)
+    scr_next_tick_raw(scr_check_raw[i]);
+  scr_check_raw_len = scr_check_raw_head;
 }
 
 bool scr_loop_is_hosted(void) { return scr_loop_hosted != NULL; }
@@ -8055,6 +8135,12 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       if (scr_ready_len > 0 || scr_nt_head != NULL || scr_nunhandled > 0 || scr_rjh_pending())
         continue;
     }
+    if (scr_napi_dispatch_fn != NULL && scr_napi_dispatch_fn()) {
+      if (scr_exc_pending()) return false;
+      if (SCR_PASS_HANDED_OVER()) return rejection_failed;
+      if (scr_ready_len > 0 || scr_nt_head != NULL || scr_nunhandled > 0 || scr_rjh_pending())
+        continue;
+    }
     /* Stream tick dispatch (scr_stream.c, when linked): the deferred
      * next-tick emissions ('data' flow kicks, 'readable'/'end'/'finish'/
      * 'drain'/'error'/'close') fire now, FIRST — the nextTick station.
@@ -8152,6 +8238,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
           (scr_dgram_pending_fn != NULL && scr_dgram_pending_fn()) ||
           (scr_watch_pending_fn != NULL && scr_watch_pending_fn()) ||
           (scr_ffi_pending_fn != NULL && scr_ffi_pending_fn()) ||
+          (scr_napi_pending_fn != NULL && scr_napi_pending_fn()) ||
           scr_fs_renames_pending() || scr_crypto_bytes_pending() || scr_loop_deferred_pending() ||
           scr_workers_pending()
           ;
@@ -8190,6 +8277,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
     bool watch = scr_watch_pending_fn != NULL && scr_watch_pending_fn();
     bool watch_io = watch || (scr_watch_io_fn != NULL && scr_watch_io_fn());
     bool ffi = scr_ffi_pending_fn != NULL && scr_ffi_pending_fn();
+    bool napi = scr_napi_pending_fn != NULL && scr_napi_pending_fn();
     bool renames = scr_fs_renames_pending();
     bool crypto = scr_crypto_bytes_pending() || scr_loop_deferred_pending();
     bool workers = scr_workers_pending();
@@ -8205,9 +8293,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * while the loop runs (kids drives the sweeps and sleeps above) but
      * only reffed ones keep the process alive. */
 #ifdef SCR_NODE_ISLANDS
-    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !renames && !crypto && !workers && !islands) {
+    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && scr_check_raw_len == 0 && !kids_reffed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !napi && !renames && !crypto && !workers && !islands) {
 #else
-    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !renames && !crypto && !workers) {
+    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && scr_check_raw_len == 0 && !kids_reffed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !napi && !renames && !crypto && !workers) {
 #endif
       /* Out of ref'd work: Node emits 'beforeExit' here — the per-thread
        * loop's exhaustion, so a worker's own loop emits it too — with
@@ -8275,7 +8363,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
     }
     /* Pending immediates are always-ready work: no sleep — run due timers
      * (Node's timers phase precedes check), then the check phase below. */
-    if (scr_pending_immediates > 0) due = now;
+    if (scr_pending_immediates > 0 || scr_check_raw_len > 0) due = now;
     /* Queued native callbacks are ready work: no sleep. The next turn
      * delivers the ones queued so far. */
     if (scr_loop_deferred_pending()) {
@@ -8327,18 +8415,24 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * With island units linked the loop's own poll takes the sleep
      * instead, and it watches the island wake fd too. */
     bool island_wake = scr_ni_remote_pollfd() >= 0;
-    if (workers && scr_workers_wait_fn && !islands && !island_wake && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto && wait_async_fd < 0) {
+    if (workers && scr_workers_wait_fn && !napi && !islands && !island_wake && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto && wait_async_fd < 0) {
 #else
-    if (workers && scr_workers_wait_fn && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto && wait_async_fd < 0) {
+    if (workers && scr_workers_wait_fn && !napi && !kids && !evw && !net_io && !dgram && !watch_io && !ffi && !renames && !crypto && wait_async_fd < 0) {
 #endif
       scr_workers_wait_fn(due > now ? due - now : 0);
       now = scr_now_ms();
     } else
 #endif
 #ifdef SCR_NODE_ISLANDS
-    if (evw || net_io || dgram || watch_io || ffi || workers || islands || renames_fd >= 0 || wait_async_fd >= 0) {
+    if (evw || net_io || dgram || watch_io || ffi || workers || napi || islands || renames_fd >= 0 ||
+        wait_async_fd >= 0) {
 #else
-    if (evw || net_io || dgram || watch_io || ffi || workers || renames_fd >= 0 || wait_async_fd >= 0) {
+    /* A Node-API program's async work and threadsafe functions post from
+     * other threads, and the wake pipe below is the only thing that ends the
+     * sleep for them: without it in this test the loop takes the timer sleep
+     * and a completion waits out SCR_IO_POLL_MS. */
+    if (evw || net_io || dgram || watch_io || ffi || workers || napi || renames_fd >= 0 ||
+        wait_async_fd >= 0) {
 #endif
 #if defined(_WIN32) || defined(__wasi__)
       /* The win32 arm, and WASI hosts whose poll_oneoff adapters do not
@@ -8356,6 +8450,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       if ((net_io || dgram || watch_io) && due > now + SCR_CHILD_POLL_MS)
         due = now + SCR_CHILD_POLL_MS;
       if ((ffi || workers) && due > now + SCR_CHILD_POLL_MS) due = now + SCR_CHILD_POLL_MS;
+      // A Node-API notification has no waitable arm here, so the capped sleep
+      // is what notices it: keep it at the child-reap granularity.
+      if (napi && due > now + SCR_CHILD_POLL_MS) due = now + SCR_CHILD_POLL_MS;
       if (scr_atomics_waitasync_pending() && due > now + SCR_CHILD_POLL_MS)
         due = now + SCR_CHILD_POLL_MS;
       if (kids && due > now + SCR_CHILD_POLL_MS) due = now + SCR_CHILD_POLL_MS;
@@ -8382,9 +8479,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
        * instead. Dispatch happens at the next turn's top — the poll only
        * decides how long to sleep. */
 #ifdef SCR_NODE_ISLANDS
-      struct pollfd fds[12];
+      struct pollfd fds[13];
 #else
-      struct pollfd fds[11];
+      struct pollfd fds[12];
 #endif
       int nfds = 0;
       int evfds[2];
@@ -8441,6 +8538,16 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
         int ffd = scr_ffi_pollfd_fn != NULL ? scr_ffi_pollfd_fn() : -1;
         if (ffd >= 0) {
           fds[nfds].fd = ffd;
+          fds[nfds].events = POLLIN;
+          fds[nfds++].revents = 0;
+        } else if (due > now + SCR_CHILD_POLL_MS) {
+          due = now + SCR_CHILD_POLL_MS;
+        }
+      }
+      if (napi) {
+        int nfd = scr_napi_pollfd_fn != NULL ? scr_napi_pollfd_fn() : -1;
+        if (nfd >= 0) {
+          fds[nfds].fd = nfd;
           fds[nfds].events = POLLIN;
           fds[nfds++].revents = 0;
         } else if (due > now + SCR_CHILD_POLL_MS) {
@@ -8584,6 +8691,14 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * every macrotask; pending ticks or a woken fiber restart the turn
      * first (the timer loop's break above), so the phase only runs on a
      * drained checkpoint. */
+    if (scr_ready_len == 0 && scr_nt_head == NULL && scr_nunhandled == 0 && !scr_rjh_pending() &&
+        scr_check_raw_len > 0) {
+      scr_check_raw_flush();
+      if (scr_exc_pending()) return false;
+      if (SCR_PASS_HANDED_OVER()) return rejection_failed;
+      if (!scr_loop_run_checkpoint()) return false;
+      if (SCR_PASS_HANDED_OVER()) return rejection_failed;
+    }
     bool check_ran = false;
     if (scr_ready_len == 0 && scr_nt_head == NULL && scr_nunhandled == 0 && !scr_rjh_pending() &&
         scr_pending_immediates > 0) {
@@ -8689,6 +8804,7 @@ static bool scr_loop_has_reffed_work(void) {
   bool dgram = scr_dgram_pending_fn != NULL && scr_dgram_pending_fn();
   bool watch = scr_watch_pending_fn != NULL && scr_watch_pending_fn();
   bool ffi = scr_ffi_pending_fn != NULL && scr_ffi_pending_fn();
+  bool napi = scr_napi_pending_fn != NULL && scr_napi_pending_fn();
   bool renames = scr_fs_renames_pending();
   bool crypto = scr_crypto_bytes_pending() || scr_loop_deferred_pending();
   bool workers = scr_workers_pending();
@@ -8696,7 +8812,7 @@ static bool scr_loop_has_reffed_work(void) {
   bool islands = scr_ni_remote_pending();
 #endif
   return !(scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && !events && !net &&
-           !dgram && !watch && !ffi && !renames && !crypto && !workers
+           !dgram && !watch && !ffi && !napi && !renames && !crypto && !workers
 #ifdef SCR_NODE_ISLANDS
            && !islands
 #endif
@@ -8787,6 +8903,7 @@ bool scr_loop_run(ScrPromise *top_level) {
    * exhaustion. Disarm posting before exit listeners/global teardown so a
    * post from a straggling native thread is dropped safely. */
   if (scr_ffi_stop_fn != NULL) scr_ffi_stop_fn();
+  if (scr_napi_stop_fn != NULL) scr_napi_stop_fn();
   /* Retained native FFI registrations are deliberately NOT torn down
    * here: process 'exit' listeners run after the loop returns (inline in
    * main, before any atexit handler) and may legitimately release a

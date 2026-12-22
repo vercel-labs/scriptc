@@ -434,6 +434,8 @@ export const processSignatures = defineLibFnSignatures({
    * then the listeners. */
   "process.onWarning": { argTypes: [DYN], result: VOID },
   "process.offWarning": { argTypes: [DYN], result: VOID },
+  "process.onWorkerMessage": { argTypes: [DYN, BOOL], result: VOID },
+  "process.offWorkerMessage": { argTypes: [DYN], result: VOID },
   /** process.emit(event, ...args): Node's EventEmitter emit on process,
    * for the events whose listeners cross as checked-dynamic callbacks. The
    * event name and its argument vector arrive as checked values; the

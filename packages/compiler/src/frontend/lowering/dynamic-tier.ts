@@ -38,6 +38,7 @@ import * as ts from "../ts7/adapter.js";
 import { isCheckedJsSourceFile, isJsSourceFile } from "../program.js";
 import { isInstalledPackagePath } from "../resolve.js";
 import { classCrossings, type ClassCrossing } from "./class-crossing.js";
+import { isDictionaryWriteHelper } from "./dict-writes.js";
 import type { DynamicSlot, Lowerer } from "./lowerer.js";
 
 export interface HotDynamicFunction {
@@ -573,7 +574,12 @@ export function scanDynamicTier(
     // name. A module's top level (`%init.*`) is named by strict mode only,
     // never ranked as hot.
     const topLevel = TOP_LEVEL.test(fn.name);
-    if (fn.tier !== "dynamic" || (GENERATED.test(fn.name) && !topLevel)) continue;
+    if (
+      fn.tier !== "dynamic" ||
+      (GENERATED.test(fn.name) && !topLevel) ||
+      isDictionaryWriteHelper(fn)
+    )
+      continue;
     if (isInstalledPackagePath(fn.loc.file)) {
       const name = packageOf(fn.loc.file);
       packages.set(name, (packages.get(name) ?? 0) + 1);

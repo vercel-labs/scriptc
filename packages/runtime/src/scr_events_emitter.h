@@ -333,4 +333,14 @@ extern SCR_TL const ScrNodeEventTargetOps *scr_node_event_target_ops;
  * the stream unit is not linked; emitter behavior is byte-identical. */
 extern SCR_TL void (*scr_emitter_on_hook)(ScrEmitter *em, ScrStr *name);
 
+typedef struct ScrEeAsyncScope {
+  void *(*enter)(ScrDyn *resource);
+  void (*exit)(void *token);
+  void (*attach_emitter)(ScrDyn *resource, ScrDyn *view);
+} ScrEeAsyncScope;
+extern SCR_TL const ScrEeAsyncScope *scr_ee_async_scope;
+
+ScrEmitter *scr_emitter_new_async(ScrDyn *resource);
+ScrDyn *scr_emitter_async_resource(const ScrEmitter *em);
+
 #endif /* SCR_EVENTS_EMITTER_H */

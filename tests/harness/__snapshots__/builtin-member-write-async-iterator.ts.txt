@@ -1,0 +1,26 @@
+builtin-member-write-async-iterator.ts:5:1 - error SC1092: adding the built-in 'Map.prototype[Symbol.asyncIterator]' here is not supported: the async iteration at builtin-member-write-async-iterator.ts:21:3 reads it, and compiled code does not read a built-in member from its object, so the async iteration would not see the change
+
+  4 | 
+  5 | (Map.prototype as unknown as Record<symbol, unknown>)[Symbol.asyncIterator] = async function* (): AsyncGenerator<[string, number]> {
+    | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  6 |   yield ["b", 2];
+
+  hint: a program may change a member of a built-in object only when nothing it compiles uses that member natively. Remove a polyfill for a member Node 24 already has; to change behavior (a test mock, for instance), call a function of your own and replace that. With --node-islands=auto, the default, a package that contains this write runs in a Node island instead
+
+builtin-member-write-async-iterator.ts:8:1 - error SC1092: adding the built-in 'Set.prototype[Symbol.asyncIterator]' here is not supported: the async iteration at builtin-member-write-async-iterator.ts:22:3 reads it, and compiled code does not read a built-in member from its object, so the async iteration would not see the change
+
+  7 | };
+  8 | (Set.prototype as unknown as Record<symbol, unknown>)[Symbol.asyncIterator] = async function* (): AsyncGenerator<number> {
+    | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  9 |   yield 9;
+
+  hint: a program may change a member of a built-in object only when nothing it compiles uses that member natively. Remove a polyfill for a member Node 24 already has; to change behavior (a test mock, for instance), call a function of your own and replace that. With --node-islands=auto, the default, a package that contains this write runs in a Node island instead
+
+builtin-member-write-async-iterator.ts:11:1 - error SC1092: adding the built-in 'Array.prototype[Symbol.asyncIterator]' here is not supported: the async iteration at builtin-member-write-async-iterator.ts:23:3 reads it, and compiled code does not read a built-in member from its object, so the async iteration would not see the change
+
+  10 | };
+  11 | Object.defineProperty(Array.prototype, Symbol.asyncIterator, {
+     | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  12 |   configurable: true,
+
+  hint: a program may change a member of a built-in object only when nothing it compiles uses that member natively. Remove a polyfill for a member Node 24 already has; to change behavior (a test mock, for instance), call a function of your own and replace that. With --node-islands=auto, the default, a package that contains this write runs in a Node island instead

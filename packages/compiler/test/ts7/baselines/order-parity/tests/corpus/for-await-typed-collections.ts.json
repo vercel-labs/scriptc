@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/for-await-typed-collections.ts"
+ ],
+ "diags": []
+}

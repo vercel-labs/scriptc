@@ -404,6 +404,43 @@ console.log(total(items, weigh), total(words, (word) => word.length));
   expect(instanceReads(module, "total")).toEqual({ Item: false, string: false });
 });
 
+test("a group array holds the undefined its holed source grouped", async () => {
+  // `Map.groupBy`/`Object.groupBy` walk the source with the array iterator,
+  // so a hole reaches the callback as undefined and is stored in a group
+  // even though the group's element type does not admit it. A loop over that
+  // group takes the element or undefined, and a named callback widens with
+  // it; a dense source groups nothing missing, so both stay narrow.
+  const walk = (module: IrModule): string[] => [
+    signature(module, "label"),
+    ...module.functions
+      .filter((fn) => fn.name.startsWith("%arr.loop."))
+      .map((fn) =>
+        JSON.stringify(fn.body).includes('"kind":"arrayState"')
+          ? "the loop tests the element's state"
+          : "the loop reads the element directly",
+      ),
+  ];
+  const source = (fill: string): Promise<IrModule> =>
+    lower(`
+function label(n: number): string {
+  return n === undefined ? "hole" : n.toFixed(1);
+}
+const items: number[] = [];
+${fill}
+const groups = Map.groupBy(items, () => "all");
+const all = groups.get("all")!;
+console.log(all.map(label).join(","));
+`);
+  expect(walk(await source("items[0] = 1;\nitems[2] = 3;"))).toEqual([
+    "label(f64|undefined): string",
+    "the loop tests the element's state",
+  ]);
+  expect(walk(await source("items.push(1, 2);"))).toEqual([
+    "label(f64): string",
+    "the loop reads the element directly",
+  ]);
+});
+
 test("an array a generic function builds carries its argument's holes", async () => {
   // The copy holds the holes as present undefined elements, so what visits
   // it takes the element or undefined. An arrow written at the call is no

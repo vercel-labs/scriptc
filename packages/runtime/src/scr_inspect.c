@@ -341,12 +341,12 @@ static ScrStr *insp_stylize_answer(ScrStr *text, InspStyle style, const char *wh
   scr_dyn_release(result);
   return out;
 #else
-  (void)text;
   (void)style;
   (void)what;
-  /* No program reaches this: an options value that carries a stylize
-   * callback is the run-time options build's. */
-  return NULL;
+  /* The run-time options build owns this callback; the default build still
+   * answers the text unchanged rather than NULL, which the render's callers
+   * would take for a failure and release. */
+  return scr_str_new(text->data, text->len);
 #endif
 }
 
@@ -1157,12 +1157,11 @@ static bool insp_item_less(void *ctx, uint64_t x, uint64_t y, bool *failed) {
   return value < 0;
 #else
   (void)ctx;
-  (void)x;
-  (void)y;
-  /* No program reaches this: an options value that carries a comparator is
-   * the run-time options build's. */
-  *failed = true;
-  return false;
+  (void)failed;
+  /* The run-time options build owns the comparator; the default build keeps
+   * the render's own order (insp_item_cmp's) instead of failing the sort,
+   * which would drop the frame and hand NULL to the caller. */
+  return scr_str_cmp_u16((ScrStr *)(uintptr_t)x, (ScrStr *)(uintptr_t)y) < 0;
 #endif
 }
 
@@ -6574,9 +6573,17 @@ bool scr_insp_format_read_options(const ScrDyn *options, ScrInspFormatOptions *o
       scr_dyn_release(o->sorted_comparator);
       o->sorted_comparator = NULL;
     } else if (scr_dyn_is_callable(value)) {
+#ifdef SCR_INSPECT_CALLBACKS
       o->sorted = true;
       scr_dyn_release(o->sorted_comparator);
       o->sorted_comparator = scr_dyn_retain(value);
+#else
+      /* The comparator runs program code, which the default build does not
+       * link a callback for: the option is refused rather than installed,
+       * so no render can reach a comparator this object cannot call. */
+      insp_fmt_fence(o, "with a sorted comparison function has no lowering");
+      goto done;
+#endif
     } else {
       insp_fmt_fence(o, "with a sorted option that is not a boolean or a comparison function has no lowering");
       goto done;
@@ -6624,8 +6631,15 @@ bool scr_insp_format_read_options(const ScrDyn *options, ScrInspFormatOptions *o
   }
   INSP_OPT("stylize");
   if (present && !o->colors && !insp_own_stylize(value, o->colors)) {
+#ifdef SCR_INSPECT_CALLBACKS
     scr_dyn_release(o->stylize);
     o->stylize = scr_dyn_retain(value);
+#else
+    /* The callback runs program code, which the default build does not link
+     * a stylize entry for: the option is refused rather than installed. */
+    insp_fmt_fence(o, "with the stylize option has no lowering");
+    goto done;
+#endif
   }
 #undef INSP_OPT
   /* Keys inspect does not read: the custom functions receive them. */

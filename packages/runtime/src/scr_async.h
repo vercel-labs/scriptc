@@ -311,6 +311,8 @@ typedef struct ScrPromiseReaction {
 /* Subscribes a native reaction to `p` (the descriptor outlives it) and
  * marks `p` handled, as a `then` does. */
 void scr_promise_react(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx);
+void scr_promise_react_dyn(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx,
+                           ScrDyn *traced);
 /* The same without the mark: `p` counts as handled once the reaction's own
  * steps observe it (scr_promise_settled_now), as it did when a fiber that
  * awaited it resumed. A rejection already reported as unhandled therefore
@@ -558,6 +560,9 @@ void scr_process_set_uncaught_capture(ScrDyn *fn);
  * ERR_INVALID_ARG_TYPE for a non-function listener. */
 void scr_process_on_multiple_resolves(ScrDyn *fn, bool once);
 void scr_process_off_multiple_resolves(ScrDyn *fn);
+void scr_process_on_worker_message(ScrDyn *fn, bool once);
+void scr_process_off_worker_message(ScrDyn *fn);
+int scr_process_worker_message_deliver(ScrDyn *value, double source);
 /* The settle-time hook the registration above installs (NULL while no
  * listener is registered): `type` 0 = resolve / 1 = reject names the settle
  * that lost, `value` is what it passed, +1 and owned by the hook.
@@ -816,6 +821,8 @@ void scr_set_timeout(ScrClosure *cb, double ms); /* cb ownership moves in */
  * checkpoint (the fs error-first callbacks). cb moves in and is called as
  * a zero-argument closure. */
 void scr_loop_defer(ScrClosure *cb);
+void scr_loop_set_napi(bool (*pending)(void), bool (*dispatch)(void),
+                       int (*pollfd)(void), void (*stop)(void));
 /* setInterval/clearInterval: the handle is the number the fallback
  * declarations promise (ids start at 1, so `if (handle)` narrows like
  * Node's Timeout truthiness). A live interval keeps the loop alive;

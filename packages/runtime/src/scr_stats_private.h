@@ -35,6 +35,8 @@ struct ScrStats {
   bool is_file;
   bool is_dir;
   bool is_symlink; /* lstat only — a followed stat never sees one */
+  bool numbers;    /* fields and *Ms hold a checked-dynamic value's own numbers */
+  double nums[SCR_STATS_FIELDS + 4];
   uint64_t fields[SCR_STATS_FIELDS]; /* blocks counts 512-byte units */
   int64_t sec[4];
   int64_t nsec[4];

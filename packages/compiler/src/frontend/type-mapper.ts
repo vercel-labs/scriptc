@@ -3941,6 +3941,7 @@ const FETCH_HOST_OBJECT_TYPE_SET: ReadonlySet<string> = new Set(FETCH_HOST_OBJEC
 const DOM_CHECKED_DYN_TYPE_SET: ReadonlySet<string> = new Set(DOM_CHECKED_DYN_TYPES);
 const STDLIB_DYN_HOST_OBJECT_NAMES: ReadonlySet<string> = new Set([
   "ArrayBuffer",
+  "AsyncDisposableStack",
   "BlockList",
   "BoundSocket",
   "Console",
@@ -3980,6 +3981,26 @@ const WEBASSEMBLY_HOST_OBJECT_TYPES: ReadonlySet<string> = new Set([
   "Module",
   "Table",
 ]);
+
+export function isConsoleObjectType(
+  type: ts.Type,
+  ctx: Pick<TypeMapperCtx, "isStdlibFile">,
+): boolean {
+  for (const symbol of [type.getAliasSymbol(), type.getSymbol()]) {
+    if (symbol === undefined) continue;
+    if (
+      ts.symbolName(symbol) === "Console" &&
+      symbol.declarations.some(
+        (d) =>
+          (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+          ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+      )
+    )
+      return true;
+    if (symbol.declarations.some((d) => isFallbackConsoleType(d, ctx))) return true;
+  }
+  return false;
+}
 
 /** Whether `type` is a live stdlib or ambient native host object whose values lower to checked-dynamic handles rather than plain option dictionaries. */
 export function isDynHostObjectType(
@@ -6080,7 +6101,8 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     ((psym !== undefined && psymName === "Console") ||
       (psym !== undefined && psymName === "Disposable") ||
       (psym !== undefined && psymName === "AsyncDisposable") ||
-      (psym !== undefined && psymName === "DisposableStack")) &&
+      (psym !== undefined && psymName === "DisposableStack") ||
+      (psym !== undefined && psymName === "AsyncDisposableStack")) &&
     psym.declarations.some(
       (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
     )

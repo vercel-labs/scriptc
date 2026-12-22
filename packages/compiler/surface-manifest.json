@@ -1365,6 +1365,13 @@
       "status": "static"
     },
     {
+      "id": "node-builtin.fs.dirDescriptors",
+      "kind": "node-builtin",
+      "name": "@scriptc/fs-dir descriptor operations",
+      "status": "static",
+      "note": "descriptor-relative open, child open, name listing and entry-kind read"
+    },
+    {
       "id": "node-builtin.fs.existsSync",
       "kind": "node-builtin",
       "name": "fs.existsSync",
@@ -6595,7 +6602,7 @@
       "kind": "stdlib",
       "name": "globalThis.WebAssembly",
       "status": "static",
-      "note": "compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, instanceof, the error classes, exports, imports and Module transfer to workers, over the modules translated at build time; the rest refuses with SC2020 (the streaming functions read as values, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations))"
+      "note": "compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, instanceof, the error classes, exports, imports and Module transfer to workers, over the modules translated at build time; the rest refuses with SC2020 (the streaming functions read as values, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations))"
     },
     {
       "id": "stdlib.webcrypto.CryptoKey",

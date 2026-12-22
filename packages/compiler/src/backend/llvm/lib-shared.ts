@@ -589,6 +589,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.ipcOpen": "scr_process_ipc_open",
   "process.exit": "scr_process_exit",
   "process.abort": "scr_process_abort",
+  "process.execve": "scr_process_execve",
   "process.finalization": "scr_process_finalization",
   "process.setExitCode": "scr_process_set_exit_code",
   "process.currentExitCode": "scr_process_exit_code_or_zero",
@@ -823,6 +824,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.compare": "scr_dyn_compare",
   "dyn.bitwise": "scr_dyn_bitwise",
   "dyn.proxyNew": "scr_dyn_proxy_new",
+  "dyn.proxyRevocable": "scr_dyn_proxy_revocable",
   "buffer.compareChk": "scr_buffer_compare_chk",
   "bytes.equalsChk": "scr_bytes_equals_chk",
   "bytes.compareChk": "scr_bytes_compare_chk",
@@ -2739,6 +2741,7 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   // the deferred tick queue, and its callbacks run from the exit listeners
   // the loop's end installs the ordering for: the queue must drain.
   "process.finalization",
+  "process.execve",
   // Constructor-function streams defer their events on the stream ticks.
   "dyn.builtinStreamClass",
   // Decipheriv.setAuthTag reports DEP0182 on the next tick.

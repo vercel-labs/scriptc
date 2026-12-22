@@ -59,7 +59,11 @@ import {
   sideEffectFreeOptionValue,
   TLS_SERVER_DOCUMENTED_OPTIONS,
 } from "./surfaces.js";
-import { conditionalSpreadOf, lowerDynObjectLiteral } from "./expressions/object-literals.js";
+import {
+  conditionalSpreadOf,
+  foldedStringKeyOf,
+  lowerDynObjectLiteral,
+} from "./expressions/object-literals.js";
 import { resultIsDiscarded } from "./call-position.js";
 import { lowerCallbackArg as lowerCallbackArgShared } from "./callback-arg.js";
 import { pairsSnapshotHelper } from "./pairs-snapshot.js";
@@ -8190,14 +8194,18 @@ export function lowerTlsSocketNew(lowerer: Lowerer, expr: ts.NewExpression): IrE
     );
   }
   const ctxIndex = props.findIndex((p) => nameOf(p) === "secureContext");
-  if (ctxIndex < 0) {
+  const ctxProp = ctxIndex < 0 ? null : props[ctxIndex]!;
+  const ctxNode =
+    ctxProp === null
+      ? null
+      : ts.isShorthandPropertyAssignment(ctxProp)
+        ? ctxProp.name
+        : (ctxProp as ts.PropertyAssignment).initializer;
+  const ctxFlags = ctxNode === null ? 0 : lowerer.typeOf(ctxNode).flags;
+  if (ctxNode === null || (ctxFlags & ~(ts.TypeFlags.Undefined | ts.TypeFlags.Null)) === 0) {
     const opts = lowerDynObjectLiteral(lowerer, optsNode);
     return { kind: "libCall", fn: "tls.wrapSocket", args: [socket, opts], type: NETSOCKET_T, loc };
   }
-  const ctxProp = props[ctxIndex]!;
-  const ctxNode = ts.isShorthandPropertyAssignment(ctxProp)
-    ? ctxProp.name
-    : (ctxProp as ts.PropertyAssignment).initializer;
   for (const p of props.slice(ctxIndex + 1)) {
     const pure =
       ts.isShorthandPropertyAssignment(p) ||
@@ -8723,6 +8731,19 @@ function lowerTlsServerOptionsOrDyn(
   );
 }
 
+/** Whether a spread of the options literal could carry a secureContext member at run time. */
+function tlsSpreadMayHoldSecureContext(lowerer: Lowerer, source: ts.Expression): boolean {
+  const visit = (t: ts.Type): boolean => {
+    if ((t.flags & ts.TypeFlags.AnyOrUnknown) !== 0) return true;
+    if ((t.flags & ts.TypeFlags.Union) !== 0) return ts.constituentTypes(t).some(visit);
+    if (lowerer.checker.getPropertyOfType(t, "secureContext") !== undefined) return true;
+    return lowerer.checker
+      .getIndexInfosOfType(t)
+      .some((info) => (info.keyType.flags & ts.TypeFlags.StringLike) !== 0);
+  };
+  return visit(lowerer.typeOf(source));
+}
+
 /** tls.connect — the TLS client socket. The lowered forms are
  * connect(options[, cb]) and connect(port[, host][, options][, cb]) with
  * a RUNTIME options record (the checked-dynamic JS lane's shape — a dyn
@@ -8746,10 +8767,39 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
     if (ts.isObjectLiteralExpression(a)) return true;
     if (isFuncish(a) || ts.isStringLiteralLike(a) || ts.isNumericLiteral(a)) return false;
     const t = lowerer.typeOf(a);
-    return (t.flags & ts.TypeFlags.Object) !== 0;
+    return (t.flags & ts.TypeFlags.Object) !== 0 || (t.flags & ts.TypeFlags.Any) !== 0;
   };
+  if ((lowerer.typeOf(args[0]!).flags & ts.TypeFlags.Any) !== 0) {
+    let positional = args;
+    let cb: IrExpr | null = null;
+    if (args.length > 1 && isFuncish(args[args.length - 1]!)) {
+      const r = lowerCallbackArg(
+        lowerer,
+        args[args.length - 1]!,
+        "secureConnect listeners",
+        0,
+        () => false,
+        "use ()",
+        [],
+      );
+      cb = r.cb;
+      positional = args.slice(0, -1);
+    }
+    if (positional.length > 3) {
+      lowerer.noLowering(`tls.connect with ${args.length} arguments`, expr, FORMS_HINT);
+    }
+    const ladder = positional.map((a) => lowerer.lowerExprExpecting(a, DYN));
+    while (ladder.length < 3) ladder.push(dynUndefinedExpr(loc));
+    return {
+      kind: "libCall",
+      fn: "tls.connectArgs",
+      args: [...ladder, cb ?? dynUndefinedExpr(loc)],
+      type: NETSOCKET_T,
+      loc,
+    };
+  }
 
-  let port: IrExpr = numLit(-1, loc); // -1: the runtime reads options.port
+  let port: IrExpr = numLit(Number.NaN, loc);
   let host: IrExpr = { kind: "strLit", value: "", type: STRING, loc }; // "": options.host / localhost
   let path: IrExpr | null = null; // connect(path[, options][, callback])
   let optsNode: ts.Expression | null = null;
@@ -8787,6 +8837,7 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
   // The options value rides whole to the runtime walk: dyn passes
   // directly; a typed record that converts boxes into the checked-dynamic tree.
   let opts: IrExpr;
+  let ctx: IrExpr | null = null;
   let literal: ts.Expression | null = optsNode;
   while (literal !== null && ts.isParenthesizedExpression(literal)) literal = literal.expression;
   const literalObject = literal !== null && ts.isObjectLiteralExpression(literal) ? literal : null;
@@ -8813,7 +8864,73 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
       while (ts.isParenthesizedExpression(source)) source = source.expression;
       return lowerer.mapTypeOf(lowerer.typeOf(source))?.kind === "union";
     });
-  if (literalObject !== null && (literalHasSocket || literalSpreadsUnion)) {
+  const ctxValueNodes = new Set<ts.Node>();
+  let ctxStanding: "context" | "record" = "record";
+  let ctxMember = false;
+  let runtimeKey = false;
+  for (const p of literalObject?.properties.nodes ?? []) {
+    if (ts.isSpreadAssignment(p)) {
+      if (ctxStanding === "context" && tlsSpreadMayHoldSecureContext(lowerer, p.expression)) {
+        lowerer.noLowering(
+          "a tls.connect options literal whose later spread may carry a secureContext",
+          p,
+          "the context a spread copies cannot ride the record — name it as the literal's own secureContext member",
+        );
+      }
+      continue;
+    }
+    if (
+      ts.isPropertyAssignment(p) &&
+      ts.isComputedPropertyName(p.name) &&
+      foldedStringKeyOf(lowerer, p.name.expression) === null
+    )
+      runtimeKey = true;
+    if (
+      !(ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) ||
+      !ts.isIdentifier(p.name) ||
+      p.name.text !== "secureContext"
+    ) {
+      continue;
+    }
+    ctxMember = true;
+    const valueNode = ts.isShorthandPropertyAssignment(p) ? p.name : p.initializer;
+    const valueType = lowerer.mapTypeOf(lowerer.typeOf(valueNode));
+    if (valueType !== null && valueType.kind === "secureCtx") {
+      ctxStanding = "context";
+      ctxValueNodes.add(valueNode);
+    } else {
+      ctxStanding = "record";
+    }
+  }
+  if (ctxMember && !runtimeKey) {
+    const slots: IrLocal[] = [];
+    opts = lowerDynObjectLiteral(lowerer, literalObject!, (node, value) => {
+      if (!ctxValueNodes.has(node)) return lowerer.coerceToExpected(value, DYN);
+      const first = slots.length === 0;
+      const slot = first ? lowerer.declareHiddenLocal("%tlsCtx", SECURECTX_T) : slots[0]!;
+      if (first) slots.push(slot);
+      const stmt: IrStmt = first
+        ? { kind: "varDecl", localId: slot.id, init: value, loc }
+        : {
+            kind: "exprStmt",
+            expr: { kind: "assignExpr", localId: slot.id, value, type: SECURECTX_T, loc },
+            loc,
+          };
+      return {
+        kind: "seqExpr",
+        stmts: [stmt],
+        result: {
+          kind: "dynFrom",
+          value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+          type: DYN,
+          loc,
+        },
+        type: DYN,
+        loc,
+      };
+    });
+    if (ctxStanding === "context" && slots.length > 0) ctx = varRef(slots[0]!.id, SECURECTX_T, loc);
+  } else if (literalObject !== null && (literalHasSocket || literalSpreadsUnion)) {
     // A socket member is a handle the record form cannot box, and a union
     // spread builds a field set the record form cannot choose an arm for:
     // the literal builds the checked-dynamic object member by member.
@@ -8864,11 +8981,31 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
   if (path !== null) {
     return {
       kind: "libCall",
-      fn: "tls.connectPath",
-      args: [path, opts, cb ?? dynUndefinedExpr(loc)],
+      fn: ctx !== null ? "tls.connectPathCtx" : "tls.connectPath",
+      args:
+        ctx !== null
+          ? [path, opts, ctx, cb ?? dynUndefinedExpr(loc)]
+          : [path, opts, cb ?? dynUndefinedExpr(loc)],
       type: NETSOCKET_T,
       loc,
     };
+  }
+  if (ctx !== null) {
+    return cb !== null
+      ? {
+          kind: "libCall",
+          fn: "tls.connectCtxCb",
+          args: [port, host, opts, ctx, cb],
+          type: NETSOCKET_T,
+          loc,
+        }
+      : {
+          kind: "libCall",
+          fn: "tls.connectCtx",
+          args: [port, host, opts, ctx],
+          type: NETSOCKET_T,
+          loc,
+        };
   }
   return cb !== null
     ? { kind: "libCall", fn: "tls.connectCb", args: [port, host, opts, cb], type: NETSOCKET_T, loc }

@@ -4,12 +4,3 @@ compat-absent-node-apis.ts:5:10 - error SC0001: Module '"node:module"' has no ex
   5 | import { register } from "node:module";
     |          ^~~~~~~~
   6 | 
-
-compat-absent-node-apis.ts:17:9 - error SC0001: Property 'execve' does not exist on type '{ getBuiltinModule(id: string): unknown; hrtime: { (time?: [number, number] | undefined): [number, number]; bigint(): bigint; }; argv: string[]; platform: string; readonly arch: string; readonly versions: ProcessVersions; ... 73 more ...; disconnect(): void; }'.
-
-  16 | process.on("workerMessage", () => {});
-  17 | process.execve("/bin/true", []);
-     |         ^~~~~~
-  18 | 
-
-  hint: the project has no @types/node, so scriptc types Node with its bundled declarations, which list only the members that compile natively — 'execve' does not compile natively yet (https://scriptc.dev/limitations); installing @types/node turns this into a located refusal with a hint

@@ -70,7 +70,7 @@ ScrNetServer *scr_http2_create_secure_server_req(const char *cert, size_t cert_l
 ScrNetServer *scr_http2_create_secure_server_dyn(const struct ScrDyn *opts /*borrowed*/, ScrClosure *handler /*moves, nullable*/, ScrHttpReqFn fn);
 /* The TLS server-options walk (scr_tls.c) — runtime-internal, shared
  * with scr_http2.c's createSecureServerDyn. */
-bool scr_tls_srv_opts_walk(const struct ScrDyn *opts, const char *api, ScrBytes **cert_out, ScrBytes **key_out);
+bool scr_tls_srv_opts_walk(const struct ScrDyn *opts, const char *api, ScrBytes **cert_out, ScrBytes **key_out, ScrStr **pass_out);
 void scr_http2_server_on_stream(ScrNetServer *s, ScrClosure *cb /*moves*/, ScrH2StreamFn fn, bool once);
 void scr_http2_server_on_unknown_protocol(ScrNetServer *s, ScrClosure *cb,
                                            ScrNetConnFn fn, bool once);

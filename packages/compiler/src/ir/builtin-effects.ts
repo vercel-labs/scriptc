@@ -623,6 +623,17 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "tls.createServerDyn",
   "tls.createSecureContextDyn",
   "tls.caCertsChk",
+  "tls.createServer",
+  "tls.createServerCb",
+  "tls.createServerSni",
+  "tls.createServerSniCb",
+  "https.createServer",
+  "tls.createSecureContext",
+  "http2.createSecureServerH2",
+  "http2.createSecureServerH2Req",
+  "http2.createSecureServer",
+  "http2.createSecureServerReq",
+  "http2.createSecureServerSni",
   // tls.checkServerIdentity can throw ERR_TLS_CERT_ALTNAME_FORMAT from its
   // alt-name parser.
   "tls.checkServerIdentity",
@@ -633,8 +644,12 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http2.createSecureServerDynCb",
   "tls.connect",
   "tls.connectCb",
+  "tls.connectCtx",
+  "tls.connectCtxCb",
   // tls.connect(path...) dials and validates like the other forms.
   "tls.connectPath",
+  "tls.connectPathCtx",
+  "tls.connectArgs",
   "tls.wrapSocket",
   "tls.wrapSocketCtx",
   // addContext's ERR_TLS_REQUIRED_SERVER_NAME and the context's errors,
@@ -1137,6 +1152,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "dyn.compare",
   "dyn.bitwise",
   "dyn.proxyNew",
+  "dyn.proxyRevocable",
   "dyn.classBasePrototype",
   // A class's materialized prototype: a non-constructor value throws the
   // type error, and a prototype its class statement never made throws.
@@ -1510,6 +1526,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   // thread settles stdout and raises SIGABRT, so the check after the call
   // never runs there.
   "process.abort",
+  "process.execve",
   // The umask argument validators: parseFileMode's ERR_INVALID_ARG_VALUE for
   // a non-octal string and the ERR_INVALID_ARG_TYPE for other types, then
   // validateUint32's integer/range RangeErrors.

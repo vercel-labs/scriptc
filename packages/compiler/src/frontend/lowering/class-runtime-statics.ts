@@ -169,7 +169,7 @@ export function initializeRuntimeStatics(
       if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) {
         fields.push({
           key: ts.isGetAccessorDeclaration(member) ? "get" : "set",
-          value: lowerer.coerceToExpected(lowerer.lowerLambda(member), DYN),
+          value: lowerer.coerceToExpected(lowerer.lowerLambda(member, true), DYN),
         });
       } else if (ts.isMethodDeclaration(member) || ts.isPropertyDeclaration(member)) {
         fields.push({
@@ -182,7 +182,7 @@ export function initializeRuntimeStatics(
         fields.push({
           key: "value",
           value: ts.isMethodDeclaration(member)
-            ? lowerer.coerceToExpected(lowerer.lowerLambda(member), DYN)
+            ? lowerer.coerceToExpected(lowerer.lowerLambda(member, true), DYN)
             : member.initializer
               ? lowerer.lowerExprExpecting(member.initializer, DYN)
               : dynUndefinedExpr(memberLoc),
@@ -216,16 +216,15 @@ export function initializeRuntimeStatics(
       });
     };
     // A method or accessor reads `this` from its call, not from this class:
-    // an inherited static method then answers for the subclass it was called
-    // on, as Node's does. A field initializer, an arrow field's included,
-    // runs in the class's own context and keeps lexical `this`.
-    // A class declared inside a function lowers its methods there, where the
-    // enclosing `this` belongs to the function and not to the method: the
-    // class value is the receiver those methods are defined on, as it was
-    // before this rule. A class at a module or block scope has no enclosing
-    // receiver to capture, so its methods keep reading `this` from the call.
+    // an inherited static method then answers for the class it was called on,
+    // as Node's does, so a subclass's own static field is what the body reads.
+    // No lexical receiver is handed in at all (`null`): a class made inside a
+    // function is lowered there, and the enclosing method's `this` is the
+    // factory instance, never a receiver of the static method. A field
+    // initializer, an arrow field's included, runs in the class's own context
+    // and keeps the class value as its `this`.
     for (const member of definitions) {
-      lowerer.ctx.thisLocal = info.localClass ? local : previousThis;
+      lowerer.ctx.thisLocal = null;
       defineMember(member);
     }
     lowerer.ctx.thisLocal = local;

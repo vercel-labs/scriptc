@@ -51,6 +51,8 @@ export function borrowsIteratorInputs(fn: IrLibFn): boolean {
     fn === "dyn.iteratorCanStep" ||
     fn === "dyn.iteratorStep" ||
     fn === "dyn.iteratorStepDone" ||
+    fn === "dyn.arrayIterFast" ||
+    fn === "dyn.arrayIterAt" ||
     fn === "dyn.collectionIteratorIndex"
   );
 }

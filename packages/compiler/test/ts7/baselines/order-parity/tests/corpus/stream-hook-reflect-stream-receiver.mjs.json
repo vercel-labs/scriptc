@@ -1,6 +1,0 @@
-{
- "order": [
-  "<repo>/tests/corpus/stream-hook-reflect-stream-receiver.mjs"
- ],
- "diags": []
-}

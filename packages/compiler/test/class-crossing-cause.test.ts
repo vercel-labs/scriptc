@@ -55,13 +55,7 @@ console.log(box.add(2), box.double);
   expect(crossing.where).toBe("main.ts:12");
 });
 
-test("a closed interface-typed parameter stays static", () => {
-  // #4879 stores a closed interface value as the union of its implementing
-  // classes: only Log implements Sink here and only a Log is passed, so
-  // sink.write dispatches statically and no crossing needs a dynamic tier.
-  // (A value that reaches the parameter through an untyped boundary keeps
-  // the class-crossing cause, covered by the `any` cases above.) Node and
-  // the compiled program both print "hihi" then "xx".
+test("an interface-typed parameter and its name are reported", () => {
   const entries = strictEntries(`
 interface Sink { write(text: string): void }
 class Log implements Sink {
@@ -75,7 +69,20 @@ const log = new Log();
 use(log);
 log.emit("x");
 `);
-  expect(entries).toEqual([]);
+  const use = entries.find((entry) => entry.name === "use");
+  expect(use).toBeDefined();
+  const cause = use!.cause;
+  expect(cause).toMatchObject({
+    kind: "class-crossing",
+    className: "Log",
+    parameter: { name: "sink", type: "Sink" },
+  });
+  expect((cause as Extract<UntypedCause, { kind: "class-crossing" }>).where).toBe("main.ts:11");
+  // The methods the interface call reaches through `this` stay static.
+  const names = entries.map((entry) => entry.name);
+  expect(names).not.toContain("Log.write");
+  expect(names).not.toContain("Log.emit");
+  expect(names).not.toContain("Log.twice");
 });
 
 test("typed method bodies stay static while the crossing's helpers are dynamic", () => {
@@ -118,7 +125,10 @@ function untyped(v: any): void {
 untyped(box);
 console.log(box.double);
 `);
-  const crossing = crossingOf(entries, "class.branchProperties");
+  // The read of `v.add` looks the method up without a dynamic operation of
+  // its own (an instance without own properties reads its prototype data), so
+  // the method value it selects is the helper that names the crossing.
+  const crossing = crossingOf(entries, "method.value:%Box.add");
   expect(crossing.where).toBe("main.ts:16");
   expect(entries.map((entry) => entry.name)).not.toContain("Box.add");
 });

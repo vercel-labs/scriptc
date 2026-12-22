@@ -117,9 +117,7 @@ test("a ~1% compiler change warns on a pull request and fails on canary", () => 
   expect(canary.failure).toContain("more than 0.5% of what it describes has moved");
 });
 
-test("CI checks the committed profile in a build that keeps the committed layout", (context) => {
-  // The committed profile is refreshed on the release branch, not here; deferred to 0.6.1.
-  context.skip();
+test("CI checks the committed profile in a build that keeps the committed layout", () => {
   const workflow = load(
     readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"),
   ) as {
@@ -140,7 +138,7 @@ test("CI checks the committed profile in a build that keeps the committed layout
     step.run?.includes("node scripts/self-compile-budget.mjs --native-build"),
   )!;
   expect(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).toContain(
-    '"build:native-compiler": "node --max-old-space-size=8192 --import tsx scripts/build-native-cli.mts"',
+    '"build:native-compiler": "node --max-old-space-size=12288 --import tsx scripts/build-native-cli.mts"',
   );
   expect(
     readFileSync(new URL("../../scripts/self-compile-budget.mjs", import.meta.url), "utf8"),

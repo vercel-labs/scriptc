@@ -480,26 +480,15 @@ console.log(reached, table[0] === Math.sin(0.5), table[1] === Math.cbrt(2), tabl
         // The unmodified package exercises deep validator traversals. Compile it
         // through the installed CLI, including its async command boundary.
         const threeProfile = join(root, "tests/library-mode/wasm/three.json");
-        // three.js in library mode is deferred to 0.6.1: the compiler refuses
-        // that profile with SC4005. Only that refusal is tolerated here — every
-        // other command and library probe still runs, and the package the lane
-        // polls for is still produced.
-        let threeLibrary = true;
-        try {
-          await invoke(probe, [
-            "build",
-            "--lib",
-            "--profile",
-            threeProfile,
-            "-o",
-            join(directory, "three.a"),
-          ]);
-        } catch (error) {
-          if (!/SC4005/.test(String(error))) throw error;
-          threeLibrary = false;
-        }
+        await invoke(probe, [
+          "build",
+          "--lib",
+          "--profile",
+          threeProfile,
+          "-o",
+          join(directory, "three.a"),
+        ]);
         if (
-          threeLibrary &&
           process.platform !== "win32" &&
           spawnSync("zig", ["version"]).status === 0 &&
           existsSync(join(root, "packages/runtime-wasm32-wasi/runtime-pack.json"))
@@ -804,7 +793,7 @@ console.log(reached, table[0] === Math.sin(0.5), table[1] === Math.cbrt(2), tabl
           ],
           [
             ["build", "--lib", "--profile", profile, "--node-island=left-pad"],
-            "scriptc build --lib takes no --backend/--emit/",
+            "scriptc build --lib takes no --backend/--emit/--print/",
           ],
           [["build", "--wasm=module.wasm", hello], "--wasm is a coverage-only option"],
         ] as const) {

@@ -2,7 +2,7 @@ import { keyedHelperName } from "../stable-names.js";
 import { dynUndefinedExpr, nodeThrowExpr } from "../../../ir/build.js";
 import { buildDynCallingAdapter, buildFunctionAdapter } from "./builders.js";
 import { InternalCompilerError } from "../../../errors.js";
-import type { IrExpr, IrParam, IrStmt, IrType, SrcLoc } from "../../../ir/ir.js";
+import type { IrExpr, IrLocal, IrParam, IrStmt, IrType, SrcLoc } from "../../../ir/ir.js";
 import {
   BOOL,
   canAdaptDynFuncTo,
@@ -120,18 +120,13 @@ export function namespacePromiseFnAdapter(
     type: fromT.ret,
     loc,
   };
-  // The mapper's identity-share views declare hidden locals; lower them in
-  // the adapter implementation's own context so its locals list carries them.
-  const context = newFnCtx(false, null, null, target.ret);
-  let mapped: IrExpr | null;
-  lowerer.fnStack.push(context);
-  try {
-    mapped = lowerer.moduleNamespacePromiseDynValue(
-      called as IrExpr & { type: IrType & { kind: "promise" } },
-    );
-  } finally {
-    lowerer.fnStack.pop();
-  }
+  // The adapter impl is the function the value becomes the body of, so the
+  // slots the identity-sharing wrapper declares belong to it.
+  const locals: IrLocal[] = [];
+  const mapped = lowerer.moduleNamespacePromiseDynValue(
+    called as IrExpr & { type: IrType & { kind: "promise" } },
+    locals,
+  );
   if (mapped === null) return null;
   const name = keyedHelperName(lowerer, "%fn.nsPromise", typeKey(fromT));
   lowerer.valueHelpers.set(key, name);
@@ -142,7 +137,7 @@ export function namespacePromiseFnAdapter(
       fromT,
       target,
       params,
-      context.locals,
+      locals,
       [{ kind: "return", value: mapped, loc }],
       loc,
     ),

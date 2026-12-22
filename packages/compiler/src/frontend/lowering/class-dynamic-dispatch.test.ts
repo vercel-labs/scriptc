@@ -12,6 +12,7 @@ import {
 import {
   ClassDynamicDispatch,
   caseBranchRuns,
+  checkViewAccessorTable,
   classPropertiesHelper,
   groupStaticFieldBranches,
   type StaticFieldBranch,
@@ -59,6 +60,7 @@ function context() {
     classMethodValueSelections: new Map(),
     ownFieldBagFamilies: new Set(),
     prototypeDataInFlight: new Set<string>(),
+    reflectsDynamicPrototypes: () => false,
     isSubclassOf: () => false,
     nodeAtLoc: () => null,
   } as unknown as Lowerer;
@@ -310,7 +312,7 @@ test("known class property bags preserve one owned receiver without boxing", () 
       {
         value: {
           kind: "libCall",
-          fn: "dyn.objCreateClass",
+          fn: "dyn.objCreate",
           args: [{ kind: "call", callee: "%prototype.Widget" }],
         },
       },
@@ -374,7 +376,7 @@ test("read-only class bags are never stored; a settled prototype bag is made per
     if (prototype)
       expect(helper.body[0]).toMatchObject({
         kind: "if",
-        then: [{ kind: "return", value: { kind: "libCall", fn: "dyn.objCreateClass" } }],
+        then: [{ kind: "return", value: { kind: "libCall", fn: "dyn.objCreate" } }],
       });
     else
       expect(helper.body).toMatchObject([
@@ -776,7 +778,7 @@ test("records a class's bag initializer only when all its class-table branches a
       field: "%bag",
       value: {
         kind: "libCall",
-        fn: "dyn.objCreateClass",
+        fn: "dyn.objCreate",
         args: [{ kind: "call", callee: prototype, args: [], type: DYN, loc: at }],
         type: DYN,
         loc: at,
@@ -1203,4 +1205,42 @@ test("ends a run before a repeated key whose earlier branch can complete", () =>
   expect(
     lines?.kind === "strLit" ? lines.value.split("\n").map((line) => line.split(" ")[1]) : null,
   ).toEqual(keys.slice(2).map((key) => key));
+});
+
+test("the checked-view accessor check accepts a well-formed table", () => {
+  expect(() =>
+    checkViewAccessorTable(
+      "StyleView",
+      true,
+      [
+        { member: "get:color", helper: "%class.view:StyleView:get:color" },
+        { member: "get:width", helper: "%class.view:StyleView:get:width" },
+      ],
+      () => true,
+    ),
+  ).not.toThrow();
+});
+
+test("the checked-view accessor check rejects malformed tables", () => {
+  const entries = [{ member: "get:color", helper: "%class.view:StyleView:get:color" }];
+  expect(() => checkViewAccessorTable("StyleView", false, entries, () => true)).toThrow(
+    /unboxed class/,
+  );
+  expect(() => checkViewAccessorTable("StyleView", true, entries, () => false)).toThrow(
+    /not a lifted function/,
+  );
+  expect(() =>
+    checkViewAccessorTable(
+      "StyleView",
+      true,
+      [
+        { member: "get:color", helper: "a" },
+        { member: "get:color", helper: "b" },
+      ],
+      () => true,
+    ),
+  ).toThrow(/duplicate/);
+  expect(() =>
+    checkViewAccessorTable("StyleView", true, [{ member: "set:color", helper: "a" }], () => true),
+  ).toThrow(/not a getter/);
 });

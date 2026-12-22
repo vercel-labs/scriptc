@@ -148,7 +148,7 @@ import {
   generatorParamsBindAtCall,
   type ParamShape,
 } from "./call-signatures.js";
-import { omittedArgFor } from "./call-arguments.js";
+import { completeCallArgs, omittedArgFor, withTrailingEffects } from "./call-arguments.js";
 import {
   checkerTypeDescription,
   isGenericCallableMemberType,
@@ -210,7 +210,6 @@ import {
   lowerWorkerNew,
 } from "./builtins/workers.js";
 import {
-  noLoweringDiag,
   unsupportedPackageValueDiag,
   unsupportedDiag,
   type ScrDiagnostic,
@@ -525,6 +524,83 @@ function constructorReachesInstance(
 function unionHoldsEveryArm(lowerer: Lowerer, unionId: string, type: IrType): boolean {
   const arms = type.kind === "union" ? (lowerer.unions.get(type.unionId)?.arms ?? []) : [type];
   return arms.length > 0 && arms.every((arm) => lowerer.armTag(unionId, arm) >= 0);
+}
+
+/** The Map slots a JavaScript seed array literal cannot prove, or null.
+ * A pair literal's positions are typed by the checker, and a spread's
+ * entry type is evidence too when it is a two-position tuple. An entry
+ * spread typed as an ordinary array — an untyped callback's `[key, value]`
+ * result, or a checked-dynamic iterable — says nothing about either
+ * position: Node reads whatever index 0 and index 1 hold, so the checker's
+ * inferred Map slot types are a guess taken from the other entries and
+ * validating against them throws on the values the spread really
+ * contributes (`new Map([...dynEntries, ...typedEntries])`). The slots
+ * such a spread leaves open are the checked-dynamic ones. */
+function jsSpreadSeedSlots(
+  lowerer: Lowerer,
+  seed: ts.Expression,
+  mapped: IrType & { kind: "map" },
+): { key: IrType; value: IrType } | null {
+  if (!ts.isArrayLiteralExpression(seed)) return null;
+  // A slot holds what the map's entries store: a position type the slot
+  // (or one of its union arms) already admits needs no widening.
+  const admits = (slot: IrType, position: IrType): boolean =>
+    typeEquals(slot, position) ||
+    (slot.kind === "union" &&
+      (lowerer.unions.get(slot.unionId)?.arms.some((arm) => typeEquals(arm, position)) ?? false));
+  let key = mapped.key;
+  let value = mapped.value;
+  let changed = false;
+  for (const element of seed.elements.nodes) {
+    if (!ts.isSpreadElement(element)) continue;
+    const spread = lowerer.typeOf(element.expression);
+    const entry =
+      lowerer.checker.isArrayType(spread) || lowerer.checker.isTupleType(spread)
+        ? lowerer.checker.getTypeArguments(spread as ts.TypeReference)[0]
+        : undefined;
+    const mappedEntry = entry === undefined ? null : lowerer.mapTypeOf(entry);
+    const arms =
+      mappedEntry?.kind === "union"
+        ? (lowerer.unions.get(mappedEntry.unionId)?.arms ?? [])
+        : mappedEntry === null
+          ? []
+          : [mappedEntry];
+    const positions = arms.map((arm) => {
+      const shape = arm.kind === "record" ? lowerer.shapes.get(arm.shapeId) : undefined;
+      const keyField = shape?.tuple ? shape.fields.find((field) => field.name === "0") : undefined;
+      const valueField = shape?.tuple
+        ? shape.fields.find((field) => field.name === "1")
+        : undefined;
+      return keyField !== undefined && valueField !== undefined
+        ? { key: keyField.type, value: valueField.type }
+        : null;
+    });
+    // An entry this spread yields is an array Node reads by index (an
+    // untyped callback's `[k, v]`, a checked-dynamic iterable): its static
+    // type proves neither slot.
+    if (positions.length === 0 || positions.some((position) => position === null)) {
+      if (key.kind !== "dyn") {
+        key = DYN;
+        changed = true;
+      }
+      if (value.kind !== "dyn") {
+        value = DYN;
+        changed = true;
+      }
+      continue;
+    }
+    for (const position of positions as { key: IrType; value: IrType }[]) {
+      if (key.kind !== "dyn" && !admits(key, position.key)) {
+        key = DYN;
+        changed = true;
+      }
+      if (value.kind !== "dyn" && !admits(value, position.value)) {
+        value = DYN;
+        changed = true;
+      }
+    }
+  }
+  return changed ? { key, value } : null;
 }
 
 function indexSignatureLowers(lowerer: Lowerer, member: ts.IndexSignatureDeclaration): boolean {
@@ -960,6 +1036,13 @@ export interface ClassInfo {
    * no-dynamic-dispatch semantics by construction). A `gen` entry has a
    * generator body whose direct calls enter through its spawn wrapper. */
   methods: Map<string, ClassMethodSignature>;
+  /** Members a linked module installed on this class's prototype once at
+   * its top level (prototype-augmentation.ts): the function expression the
+   * method body lowers from. Absent for a class nothing augments. */
+  installedMethods?: Map<string, ts.FunctionExpression | ts.MethodDeclaration>;
+  /** The descriptor flags an installed member was defined with; omitted
+   * fields default to false, as Object.defineProperty's do. */
+  installedMethodAttributes?: Map<string, { writable: boolean; configurable: boolean }>;
   /** Own JS overrides whose signature cannot use the inherited ABI. The slot
    * retains that ABI, but its implementation throws before executing. */
   methodEntryFences?: Map<string, ScrDiagnostic>;
@@ -1318,6 +1401,10 @@ export interface GenericClassInfo {
   typeParams: ts.Symbol[];
   family: ClassInfo;
   instances: Map<string, { name: string; info: ClassInfo | null; poisoned?: boolean }>;
+  /** The names the instances took, and the ordinal each name key's next
+   * name starts its search at, kept as instances are added. */
+  instanceNames?: Set<string>;
+  nameOrdinals?: Map<string, number>;
   /** The type parameters a conditional type in the class depends on
    * (literalSensitiveTypeParams), computed on first instantiation. */
   literalSensitive?: Set<ts.Symbol>;
@@ -1405,6 +1492,19 @@ const ERROR_CLASS_VALUES: ReadonlySet<string> = new Set([
   "%EvalError",
   "%URIError",
 ]);
+
+/** A builtin error class's value-constructor parameters: the (message?,
+ * options?) pair Error takes, or AssertionError's single options record. */
+function errorValueCtorParams(irName: string): { valueCtorParams?: ParamShape[] } {
+  if (irName === "%AssertionError") return { valueCtorParams: [{ type: DYN, mode: "omittable" }] };
+  if (!ERROR_CLASS_VALUES.has(irName)) return {};
+  return {
+    valueCtorParams: [
+      { type: DYN, mode: "omittable" },
+      { type: DYN, mode: "omittable" },
+    ],
+  };
+}
 
 /**
  * `RUNTIME_ERROR_PREFIX_FIELDS` mirrors scr_error.h's `ScrError` field for
@@ -1498,14 +1598,7 @@ export function registerBuiltinErrorClasses(lowerer: Lowerer): void {
       // The ECMAScript error constructors take (message?, options?);
       // DOMException, AggregateError, AssertionError and SuppressedError
       // have their own construction and are not values.
-      ...(ERROR_CLASS_VALUES.has(irName)
-        ? {
-            valueCtorParams: [
-              { type: DYN, mode: "omittable" as const },
-              { type: DYN, mode: "omittable" as const },
-            ],
-          }
-        : {}),
+      ...errorValueCtorParams(irName),
       base,
       subclasses: [],
       throwingSetters: [],
@@ -4849,19 +4942,7 @@ export function collectClassShapeInner(
           // branch below needs the channels to build its metadata), which
           // fenced every `c.m` read on a prototype-accessed class. Only the
           // ARGUMENTS cross as checked values here.
-          // An ASYNC method's result is the promise its spawn answers, so a
-          // replacement gives the caller a promise too (a sync one would
-          // throw at the caller's `.then`, as Node does): the promise kind
-          // stays and only its settled value widens.
-          if (ft.ret.kind !== "void" && member.asteriskToken === undefined)
-            ft.ret =
-              ft.ret.kind === "promise" &&
-              !(
-                ts.isIdentifier(member.name) &&
-                lowerer.prototypeMethodSyncReplaced.has(member.name.text)
-              )
-                ? { ...ft.ret, inner: DYN }
-                : DYN;
+          if (ft.ret.kind !== "void" && member.asteriskToken === undefined) ft.ret = DYN;
         }
         // JS subclasses can add parameters to a method. Reserve checked
         // argument slots in the base before constructing its vtable; shorter
@@ -6687,10 +6768,19 @@ export function genericClassInstanceType(
           .join(",")}`
       : "");
   const prefix = `${gci.family.def.name}%`;
-  const taken = new Set([...gci.instances.values()].map((instance) => instance.name));
-  let name = keyedHelperName(lowerer, prefix, nameKey, "");
-  for (let n = 1; taken.has(name); n++)
-    name = keyedHelperName(lowerer, prefix, `${nameKey}#${n}`, "");
+  // Instances are only added, so the names they take and the ordinal each
+  // name key's search ended at are kept with the family: a family with many
+  // alike-described instances probes each ordinal once, not once per
+  // instance.
+  const taken = (gci.instanceNames ??= new Set(
+    [...gci.instances.values()].map((instance) => instance.name),
+  ));
+  const ordinals = (gci.nameOrdinals ??= new Map());
+  let n = ordinals.get(nameKey) ?? 0;
+  let name = keyedHelperName(lowerer, prefix, n === 0 ? nameKey : `${nameKey}#${n}`, "");
+  while (taken.has(name)) name = keyedHelperName(lowerer, prefix, `${nameKey}#${++n}`, "");
+  ordinals.set(nameKey, n + 1);
+  taken.add(name);
   const entry: { name: string; info: ClassInfo | null; poisoned?: boolean } = { name, info: null };
   gci.instances.set(key, entry);
   const bindings = new Map<ts.Symbol, IrType>();
@@ -8705,7 +8795,8 @@ function runtimeClassConstruct(info: ClassInfo): IrFunction {
   const ids = params.map((_, i) => `a${i}.0`);
   const args = ids.map((id) => varRef(id, DYN, loc));
   let fn: IrLibFn = "error.newOptions";
-  if (info.builtinEmitter) fn = "emitter.new";
+  if (info.def.name === "%AssertionError") fn = "assert.errorNew";
+  else if (info.builtinEmitter) fn = "emitter.new";
   else if (info.builtinStream !== undefined) {
     fn = `${streamCtorShape(info.def.name).fn}.newDyn` as IrLibFn;
     args.push(dynUndefinedExpr(loc));
@@ -9461,24 +9552,10 @@ export function lowerClassExpressionInfo(
   // An Array subclass's methods build their results through the class's
   // species helper, which constructs the class by name; a function-local
   // class is constructed from the class value of its evaluation.
-  if (
-    local &&
-    expr.heritageClauses?.nodes.some(
-      (clause) =>
-        clause.token === ts.SyntaxKind.ExtendsKeyword &&
-        clause.types.nodes.some(
-          (base) =>
-            ts.isIdentifier(base.expression) && lowerer.isStdlibGlobal(base.expression, "Array"),
-        ),
-    )
-  ) {
-    lowerer.unsupported(
-      "SC1090",
-      expr,
-      "Array subclasses declared inside functions",
-      "declare the class at module level",
-    );
-  }
+  // An Array subclass declared inside a function is constructed from the
+  // class value its evaluation stored on the receiver the species is built
+  // from (array-classes.ts), so its methods and constructor work like a
+  // module-level class's.
   lowerer.collectingExprClasses.add(expr);
   try {
     // Heritage the class statement evaluates itself: a base chosen at run
@@ -11768,7 +11845,11 @@ export function lowerClassMembers(lowerer: Lowerer, info: ClassInfo): IrFunction
   for (const { mName, member } of lowerer.classMethodMembers(info)) {
     if (!always && !lowerer.wantBody(`%${className}.${mName}`)) continue;
     try {
-      const fn = lowerer.lowerClassMethodMember(info, member);
+      const fn = lowerer.lowerClassMethodMember(
+        info,
+        member,
+        info.installedMethods?.get(mName) === member ? mName : undefined,
+      );
       if (fn) out.push(fn);
     } catch (e) {
       if (!(e instanceof PoisonError)) throw e;
@@ -12585,9 +12666,14 @@ export function classIteratorRestDrainCall(
 export function lowerClassMethodMember(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
+  mName?: string,
 ): IrFunction | null {
   if (info.localClass?.ready) {
+    if (mName !== undefined)
+      return info.localClass.bodies.get(`%${info.def.name}.${mName}`) ?? null;
+    if (!ts.isMethodDeclaration(fnLike) && !ts.isGetAccessor(fnLike) && !ts.isSetAccessor(fnLike))
+      return null;
     const member = classMemberNameOf(lowerer, fnLike.name);
     const name = ts.isMethodDeclaration(fnLike)
       ? member
@@ -12595,28 +12681,37 @@ export function lowerClassMethodMember(
     return info.localClass.bodies.get(`%${info.def.name}.${name}`) ?? null;
   }
   return withInstanceBindings(lowerer, info, () =>
-    lowerClassMethodMemberInner(lowerer, info, fnLike),
+    lowerClassMethodMemberInner(lowerer, info, fnLike, mName),
   );
 }
 
 function lowerClassMethodMemberInner(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
+  nameOverride?: string,
 ): IrFunction | null {
   const className = info.def.name;
   const thisType: IrType = { kind: "object", className };
-  const memberName = classMemberNameOf(lowerer, fnLike.name);
+  const blameNode: ts.Node = fnLike.name ?? fnLike;
+  let memberName: string | null = nameOverride ?? null;
+  if (memberName === null) {
+    if (!ts.isMethodDeclaration(fnLike) && !ts.isGetAccessor(fnLike) && !ts.isSetAccessor(fnLike))
+      return null;
+    memberName = classMemberNameOf(lowerer, fnLike.name);
+  }
   if (memberName === null) return null;
-  const mName = ts.isMethodDeclaration(fnLike)
-    ? memberName
-    : `${ts.isGetAccessor(fnLike) ? "get" : "set"}:${memberName}`;
+  const mName = ts.isGetAccessor(fnLike)
+    ? `get:${memberName}`
+    : ts.isSetAccessor(fnLike)
+      ? `set:${memberName}`
+      : memberName;
   const sig = info.methods.get(mName);
   if (!sig || !fnLike.body) return null;
   const entryFence = info.methodEntryFences?.get(mName);
   if (entryFence) {
     lowerer.runtimeFences.push(entryFence);
-    return lowerer.deferToRuntimeFence(lowerer.diags.length, fnLike.name, {
+    return lowerer.deferToRuntimeFence(lowerer.diags.length, blameNode, {
       kind: "function",
       name: `%${className}.${mName}`,
       params: [
@@ -12663,14 +12758,14 @@ function lowerClassMethodMemberInner(
           return (
             narrowOverrideArgument(
               lowerer,
-              fnLike.name,
+              blameNode,
               ref,
               adapter.params[i - 1]!.type,
               `${info.def.jsName ?? className.replace(/^%/, "")}.${mName}`,
               declared !== undefined && ts.isIdentifier(declared.name)
                 ? declared.name.text
                 : `#${i}`,
-            ) ?? lowerer.coerceInto(fnLike.name, ref, adapter.params[i - 1]!.type)
+            ) ?? lowerer.coerceInto(blameNode, ref, adapter.params[i - 1]!.type)
           );
         }),
         type: adapter.ret,
@@ -12686,7 +12781,7 @@ function lowerClassMethodMemberInner(
         if (!absent)
           lowerer.unsupported(
             "SC1090",
-            fnLike.name,
+            blameNode,
             "an override's extra trailing parameter has no omitted value",
           );
         call.args.push(absent);
@@ -12700,8 +12795,8 @@ function lowerClassMethodMemberInner(
         mName === "toString" && sig.ret.kind === "string"
           ? call.type.kind === "dyn"
             ? { kind: "libCall", fn: "dyn.stringConstructor", args: [call], type: STRING, loc }
-            : lowerer.ensureString(call, fnLike.name)
-          : lowerer.coerceInto(fnLike.name, call, sig.ret);
+            : lowerer.ensureString(call, blameNode)
+          : lowerer.coerceInto(blameNode, call, sig.ret);
       const body: IrStmt[] =
         sig.ret.kind === "void"
           ? [
@@ -12730,7 +12825,7 @@ function lowerClassMethodMemberInner(
 function lowerClassMethodBody(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
   fnName: string,
   sig: ClassMethodSignature,
 ): IrFunction | null {
@@ -14246,11 +14341,22 @@ function lowerProgramClassNew(
   refuseInheritedBuiltinCtorArgs(lowerer, info, expr);
   // A ctor-less chain into a builtin error base inherits both arguments;
   // each synthesized constructor forwards the same pair to its base.
-  const args = lowerer.inheritsBuiltinErrorCtor(info)
-    ? lowerer.errorConstructorArgs(expr.arguments?.nodes ?? [], loc, expr)
-    : lowerer.completeArgs(expr.arguments?.nodes ?? [], info.ctorParams, loc, expr);
+  // A constructor that names no parameter has no argument slot for a surplus
+  // operand's effects; they come back as `trailing`, to run between the
+  // (empty) argument list and the construction.
+  const { args, trailing } = lowerer.inheritsBuiltinErrorCtor(info)
+    ? { args: lowerer.errorConstructorArgs(expr.arguments?.nodes ?? [], loc, expr), trailing: [] }
+    : completeCallArgs(lowerer, expr.arguments?.nodes ?? [], info.ctorParams, loc, expr);
   for (let current: ClassInfo | null = info; current; current = current.base) {
-    if (current.def.baseValueGlobal)
+    if (current.def.baseValueGlobal) {
+      // The construction reads the class value as its callee, so nothing
+      // may run between the arguments and that read.
+      if (trailing.length > 0)
+        lowerer.unsupported(
+          "SC1090",
+          expr,
+          "surplus arguments with side effects (JS evaluates surplus arguments to a function without a rest parameter, then drops them; only effect-free surplus arguments compile)",
+        );
       return constructedValue(lowerer, info, {
         kind: "newValue",
         callee: classValueRef(lowerer, info, expr),
@@ -14258,14 +14364,18 @@ function lowerProgramClassNew(
         type: { kind: "object", className: info.def.name },
         loc,
       });
+    }
   }
-  return constructedValue(lowerer, info, {
-    kind: "new",
-    className: info.def.name,
-    args,
-    type: { kind: "object", className: info.def.name },
-    loc,
-  });
+  return withTrailingEffects(
+    constructedValue(lowerer, info, {
+      kind: "new",
+      className: info.def.name,
+      args,
+      type: { kind: "object", className: info.def.name },
+      loc,
+    }),
+    trailing,
+  );
 }
 
 /** The supported map layout a contextual type pins for `new Map()`: the type
@@ -14835,113 +14945,32 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
     lowerer.isStdlibGlobal(expr.expression.expression, "Intl")
   ) {
     const args = expr.arguments?.nodes ?? [];
-    // An argument whose value IS undefined: exactly undefined, or void. A
-    // union that merely includes undefined may hold a locale or an options
-    // object at run time, and the constructor cannot inspect either — such
-    // an argument is refused below rather than silently read as the default
-    // locale or the default options.
-    const undefinedArg = (arg: ts.Expression): boolean => {
-      const flags = lowerer.typeOf(arg).flags;
-      return flags === ts.TypeFlags.Undefined || flags === ts.TypeFlags.Void;
-    };
-    // A literal language tag: Unicode grapheme clusters have no locale
-    // tailoring. Only tags of the form language[-script][-region] are
-    // accepted; each is well-formed, so Node constructs the segmenter
-    // without the RangeError a malformed tag throws.
-    const literalLocale = (arg: ts.Expression): boolean =>
-      ts.isStringLiteralLike(arg) &&
-      /^[A-Za-z]{2,3}(-[A-Za-z]{4})?(-([A-Za-z]{2}|[0-9]{3}))?$/.test(arg.text);
-    if (args.length > 2 || (args[0] && !undefinedArg(args[0]) && !literalLocale(args[0]))) {
-      lowerer.noLowering(
-        "Intl.Segmenter locale negotiation",
-        expr,
-        "omit the locale, pass undefined, or pass one language tag as a string literal",
-      );
-    }
-    // Word segmentation lowers through ICU (scr_intl.c). Sentence
-    // segmentation does not: JavaScript dependencies may construct sentence
-    // segmenters they use only on some paths, so the construction compiles
-    // and their segment() throws SC2020; TypeScript sources keep the
-    // build-time refusal.
-    const granularities = isJsSourceFile(ts.getSourceFileOfNode(expr))
-      ? ["grapheme", "word", "sentence"]
-      : ["grapheme", "word"];
-    const options = args[1];
-    let granularity = "grapheme";
-    if (options && !undefinedArg(options)) {
-      // An object literal of `granularity` entries (none: the default; a
-      // repeated key: the last one, as in JavaScript).
-      if (!ts.isObjectLiteralExpression(options))
-        lowerer.noLowering(
-          "Intl.Segmenter options",
-          options,
-          'the native segmenter supports default options, { granularity: "grapheme" } and { granularity: "word" }; sentence segmentation remains unsupported',
+    if (args.length > 2) lowerer.noLowering(`Intl.Segmenter with ${args.length} arguments`, expr);
+    const dynArg = (arg: ts.Expression | undefined): IrExpr => {
+      if (arg === undefined)
+        return lowerer.coerceToExpected(
+          { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+          DYN,
         );
-      for (const property of options.properties.nodes) {
-        if (
-          !ts.isPropertyAssignment(property) ||
-          !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) ||
-          property.name.text !== "granularity" ||
-          !ts.isStringLiteral(property.initializer) ||
-          !granularities.includes(property.initializer.text)
-        ) {
-          lowerer.noLowering(
-            "Intl.Segmenter options",
-            options,
-            'the native segmenter supports default options, { granularity: "grapheme" } and { granularity: "word" }; sentence segmentation remains unsupported',
-          );
-        }
-        granularity = property.initializer.text;
-      }
-    }
-    // Explicit undefined expressions can carry effects; retain argument order.
-    const stmts: IrStmt[] = args.map((arg) => {
-      const value = lowerer.lowerExpr(arg);
-      return {
-        kind: "exprStmt",
-        expr: value.type.kind === "void" ? value : lowerer.coerceInto(arg, value, DYN),
-        loc: locOf(arg),
-      };
-    });
+      if (ts.isSpreadElement(arg))
+        lowerer.noLowering("Intl.Segmenter options as a spread argument", arg);
+      const value = lowerer.lowerExprExpecting(arg, DYN);
+      if (value.type.kind === "dyn") return value;
+      if (value.type.kind === "void") lowerer.badType(arg, lowerer.typeOf(arg));
+      return lowerer.coerceInto(arg, value, DYN);
+    };
     // Grapheme segmentation is the engine-free table-driven segmenter
     // (scr_grapheme.c). NOTE: once ICU is established everywhere, this fast
     // path is deleted in favor of ICU's character iterator (design I4).
-    let result: IrExpr = { kind: "libCall", fn: "intl.segmenterNew", args: [], type: DYN, loc };
-    if (granularity === "word") {
-      // ICU's word iterator at the requested locale; a literal language tag
-      // is the locale, and the empty string means the default locale (what
-      // Node negotiates when the argument is absent or undefined).
-      const tag = args[0] !== undefined && ts.isStringLiteralLike(args[0]) ? args[0].text : "";
-      result = {
-        kind: "libCall",
-        fn: "icu.segmenterWord",
-        args: [strLit(tag, loc)],
-        type: DYN,
-        loc,
-      };
-    }
-    // A sentence segmenter carries its segment() refusal, which coverage
-    // lists as deferred to runtime.
-    if (granularity === "sentence") {
-      const surface = `Intl.Segmenter segmentation with granularity '${granularity}'`;
-      lowerer.runtimeFences.push(
-        noLoweringDiag(
-          surface,
-          loc,
-          "only grapheme and word segmenters segment; sentence segmenters construct",
-        ),
-      );
-      const line = ts.getLineAndCharacterOfPosition(ts.getSourceFileOfNode(expr), loc.start).line;
-      const refusal = `${surface} is not supported yet [SC2020 at ${loc.file}:${line + 1}]`;
-      result = {
-        kind: "libCall",
-        fn: "intl.segmenterRefusing",
-        args: [strLit(refusal, loc)],
-        type: DYN,
-        loc,
-      };
-    }
-    return stmts.length ? { kind: "seqExpr", stmts, result, type: DYN, loc } : result;
+    if (args.length === 0)
+      return { kind: "libCall", fn: "intl.segmenterNew", args: [], type: DYN, loc };
+    return {
+      kind: "libCall",
+      fn: "icu.segmenterNew",
+      args: [dynArg(args[0]), dynArg(args[1])],
+      type: DYN,
+      loc,
+    };
   }
   // `new XRWebGLLayer(...)` where the callee names a global only a
   // types-only package declares: Node throws the ReferenceError at the
@@ -15808,6 +15837,27 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
           expr,
           "a source whose map layouts differ (give the empty `new Map()` its type arguments)",
         );
+      }
+      // A JavaScript seed literal whose spreads the checker cannot type per
+      // entry (see jsSpreadSeedSlots): the inferred Map slots are a guess,
+      // and Node stores every entry's own key and value. Only an
+      // ANNOTATED map keeps its declared layout — explicit type arguments,
+      // a JSDoc collection type, or a contextual map type.
+      if (
+        seedArg &&
+        !entriesLit &&
+        mapped?.kind === "map" &&
+        (expr.typeArguments?.nodes.length ?? 0) === 0 &&
+        isJsSourceFile(ts.getSourceFileOfNode(expr))
+      ) {
+        const contextual = lowerer.checker.getContextualType(expr);
+        const declared =
+          inferred !== null ||
+          (contextual !== undefined && contextualMapLayout(lowerer, contextual) !== null);
+        if (!declared) {
+          const slots = jsSpreadSeedSlots(lowerer, seedArg, mapped);
+          if (slots) mapped = { kind: "map", key: slots.key, value: slots.value };
+        }
       }
       // A JavaScript source that patches Map.prototype makes the
       // constructor's `set` lookup observable, for a pair-literal seed too

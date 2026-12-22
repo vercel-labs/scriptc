@@ -25,15 +25,25 @@ function holding(type: IrType | null): IrModule {
   };
 }
 
+/* The plain error-handling build is on unless a module catches, reads a
+ * caught stack, or holds a checked-dynamic value; it is asserted separately
+ * so the optional-runtime lists below stay about the units a program adds. */
 const on = (mod: IrModule): string[] =>
   Object.entries(executableLinkFeatures(mod))
-    .filter(([, value]) => value === true)
+    .filter(([name, value]) => value === true && name !== "plainErrorHandling")
     .map(([name]) => name);
 
 describe("the link features of a program", () => {
   test("a program with no optional runtime links none", () => {
     expect(on(holding(null))).toEqual([]);
     expect(executableLinkFeatures(holding(null))).toMatchObject(noLinkFeatures());
+  });
+
+  test("the plain error-handling build is on until a value or a catch needs the dynamic model", () => {
+    expect(executableLinkFeatures(holding(null)).plainErrorHandling).toBe(true);
+    expect(
+      executableLinkFeatures({ ...holding(null), workers: true }).plainErrorHandling,
+    ).toBeUndefined();
   });
 
   test.each(["http2Session", "http2Stream"] as const)(
@@ -56,6 +66,21 @@ describe("the link features of a program", () => {
     // #4343 passes TLS connect options through the connection, which reads
     // X509Certificate's members: the tls unit now links the x509 unit.
     expect(on(holding({ kind: "secureCtx" }))).toEqual(["net", "http", "tls", "x509"]);
+  });
+
+  test("an object model program links the dyn-invoke unit its json build calls", () => {
+    // A mutable buffer is an object model fact: the program names
+    // WebAssembly.Memory or resizes an ArrayBuffer. scr_json.c's object
+    // model build reads inherited descriptor members through
+    // scr_dyn_inherited_read (scr_dyn_invoke.c), and the program has no dyn
+    // feature of its own, so the object model links the unit itself.
+    const mod = holding(null);
+    const facts = { ...moduleRuntimeFeatures(mod), mutableBuffers: true };
+    const linked = executableLinkFeatures(mod, false, false, false, facts);
+    expect(linked).toMatchObject({ jsObjectModel: true, dynInvoke: true });
+    // A program without the fact links neither.
+    expect(executableLinkFeatures(mod)).toMatchObject({ dynInvoke: false });
+    expect(executableLinkFeatures(mod).jsObjectModel).toBeUndefined();
   });
 
   test("a Windows async program links the events unit its process listeners call", () => {

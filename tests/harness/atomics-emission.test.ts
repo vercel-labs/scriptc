@@ -90,3 +90,24 @@ console.log(count(buffer, 3), swap(buffer, new SharedArrayBuffer(16)));
   // operation keeps its own reference.
   expect(body(llvm, "sc_bf_swap")).toMatch(/call ptr @scr_bytes_retain_v/);
 });
+
+test("Atomics.waitAsync lowers to the status call and its promise handoff", async () => {
+  const llvm = await emittedLlvm(
+    "waitasync",
+    `async function wait(cells: Int32Array): Promise<string> {
+  const result = Atomics.waitAsync(cells, 0, 0, 25);
+  if (!result.async) return result.value;
+  return await result.value;
+}
+const cells = new Int32Array(new SharedArrayBuffer(16));
+void wait(cells);
+`,
+  );
+  const wait = body(llvm, "sc_f_wait");
+  // The status call reports the arm; the promise handoff runs in the
+  // pending arm only, so an immediate result never creates a promise.
+  expect(wait).toMatch(
+    /call double @scr_atomics_wait_async\(ptr %[^,]+, double [^,]+, double [^,]+, double 0x4039000000000000\)/,
+  );
+  expect(wait).toMatch(/call ptr @scr_atomics_wait_async_promise\(\)/);
+});

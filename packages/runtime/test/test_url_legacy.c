@@ -14,7 +14,6 @@
 #include <string.h>
 
 long scr_str_live_count(void); /* provided by scr_string.c */
-void scr_layout_reset_idle(void);
 
 /* Warnings are not part of the answers (DEP0169 is off: warn = false;
  * DEP0170 still fires); the deprecation unit stays out. */
@@ -203,7 +202,6 @@ int main(int argc, char **argv) {
    * parse() result and kept for the process; the emptiness audit runs before
    * atexit, so release it here. */
   scr_url_legacy_class_release();
-  scr_layout_reset_idle();
   if (scr_str_live_count() != 0) {
     fprintf(stderr, "live strings at exit: %ld\n", scr_str_live_count());
     failed++;

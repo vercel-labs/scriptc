@@ -51,7 +51,7 @@ import {
 import { isJsSourceFile, locOf } from "../program.js";
 import { newFnCtx, own } from "./lowerer.js";
 import { appendImplicitUndefinedReturn } from "./function-returns.js";
-import { bufEncoding, knownBufEncoding } from "./containers/bytes.js";
+import { bufEncoding, knownBufEncoding, lowerEncodingArgument } from "./containers/bytes.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { sideEffectFreeOptionValue } from "./surfaces.js";
 import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
@@ -1464,38 +1464,9 @@ function parseStreamOptions(
           // hook, and lowering it unconditionally charged every nested
           // stream-constructor body twice per level (exponential frontend
           // work): the whole-program read scan decides.
-          // The same body can be lowered under different lexical receivers
-          // (a nested hook closing over the enclosing hook's `this`): the
-          // bound callback sees the stream class, the shadow an ordinary
-          // function's receiver. Share an IR only between lowerings with the
-          // same receiver type, or the reused capture has the wrong type.
-          const thisLocal = lowerer.peekThis();
-          // The same body also lowers once per generic instantiation: the
-          // lexical receiver's spelling can be identical (Box<T>) while the
-          // instantiated captures differ (Box<number> vs Box<string>), so a
-          // cache keyed by the lexical type alone hands one instance's IR to
-          // another. Include the instantiation's type bindings as well.
-          const bindings = lowerer.typeParamBindings;
-          const instantiated =
-            bindings === null
-              ? ""
-              : [...bindings]
-                  .map(([symbol, type]) => `${String(symbol.escapedName)}=${lowerer.fmt(type)}`)
-                  .sort()
-                  .join(";");
-          const shadowKey = `${thisLocal === null ? "" : lowerer.fmt(thisLocal.type)}\u0000${instantiated}`;
-          let byReceiver = lowerer.streamHookShadows.get(fnNode);
-          let shadow = byReceiver?.get(shadowKey);
-          if (shadow === undefined) {
-            shadow = lowerer.coerceToExpected(lowerer.lowerLambda(fnNode, true), DYN);
-            if (byReceiver === undefined) {
-              byReceiver = new Map();
-              lowerer.streamHookShadows.set(fnNode, byReceiver);
-            }
-            byReceiver.set(shadowKey, shadow);
-          }
+          const value = lowerer.coerceToExpected(lowerer.lowerLambda(fnNode, true), DYN);
           const local = lowerer.declareHiddenLocal("%hookShadow", DYN);
-          out.valueDecls.push({ kind: "varDecl", localId: local.id, init: shadow, loc });
+          out.valueDecls.push({ kind: "varDecl", localId: local.id, init: value, loc });
           out.hookShadows.push({ name, value: varRef(local.id, DYN, loc) });
         }
       } finally {
@@ -9709,12 +9680,12 @@ export function lowerStreamMethodCall(
         "one literal encoding is the supported form",
       );
     }
-    const enc = bufEncoding(lowerer, "setEncoding", args[0]!);
+    const enc = lowerEncodingArgument(lowerer, args[0]!);
     const receiver = streamReceiverExpr(lowerer, access.expression);
     return {
       kind: "libCall",
       fn: "readable.setEncoding",
-      args: [receiver, strLit(enc, loc)],
+      args: [receiver, enc],
       type: receiver.type,
       loc,
     };

@@ -2,6 +2,7 @@ import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import { arrayOf, type IrExpr, STRING, type SrcLoc, VOID } from "../../ir/ir.js";
 import type { Lowerer } from "./lowerer.js";
+import { hostGlobalValue } from "./host-global-values.js";
 import { stdlibGlobalNameOf } from "./surfaces.js";
 
 /* Node 24 globals the native runtime does not implement. Reading one is NOT
@@ -48,16 +49,6 @@ export const NODE_GLOBALS_WITHOUT_NATIVE: ReadonlySet<string> = new Set([
   "FormData",
   "Navigator",
   "Performance",
-]);
-
-/** Globals whose VALUE a stored global object's member read answers, beyond
- * NODE_GLOBALS_WITHOUT_NATIVE: URLPattern has a native constructor and
- * instance lowering for `new`/instanceof, so its identifier and call paths
- * must not take the host-global fence, but a value read (typeof, .name,
- * storage) is still the constructor value native code does not intern. */
-const VALUE_READ_GLOBALS: ReadonlySet<string> = new Set([
-  ...NODE_GLOBALS_WITHOUT_NATIVE,
-  "URLPattern",
 ]);
 
 /** Whether the read is the callee of a call or `new` — the one use a listed
@@ -107,6 +98,23 @@ export function hostGlobalNewTarget(node: ts.Expression): boolean {
     }
     return ts.isNewExpression(parent) && parent.expression === current;
   }
+}
+
+/** Whether the Node 24 global `name` has the constructor value a read
+ * answers (NODE_GLOBALS_WITHOUT_NATIVE): native code provides no other, so
+ * the read is the value rather than a fence. */
+export function hostGlobalHasValue(name: string): boolean {
+  return NODE_GLOBALS_WITHOUT_NATIVE.has(name);
+}
+
+/** The value a read of the listed global `name` answers at `node`: the
+ * constructor itself, with the call and `new` fences a direct use of the
+ * global reports. A read that only stores or compares the value reports
+ * none. */
+export function hostGlobalReadValue(lowerer: Lowerer, name: string, node: ts.Expression): IrExpr {
+  const nativeNew = name === "WebSocket" && hostGlobalNewTarget(node);
+  if (hostGlobalCallTarget(node) && !nativeNew) lowerer.hostGlobalFence(name, node);
+  return hostGlobalValue(lowerer, name, node);
 }
 
 /** Whether `id` reads one of those globals. Own bindings — imports, locals
@@ -187,7 +195,7 @@ export function hostGlobalNameOfMember(
   access: ts.PropertyAccessExpression,
 ): string | null {
   const name = access.name.text;
-  if (!VALUE_READ_GLOBALS.has(name)) return null;
+  if (!NODE_GLOBALS_WITHOUT_NATIVE.has(name)) return null;
   return isGlobalObjectRead(lowerer, access.expression) ? name : null;
 }
 
@@ -199,7 +207,7 @@ export function hostGlobalNameOfElement(
 ): string | null {
   const key = access.argumentExpression;
   if (!ts.isStringLiteralLike(key)) return null;
-  if (!VALUE_READ_GLOBALS.has(key.text)) return null;
+  if (!NODE_GLOBALS_WITHOUT_NATIVE.has(key.text)) return null;
   return isGlobalObjectRead(lowerer, access.expression) ? key.text : null;
 }
 

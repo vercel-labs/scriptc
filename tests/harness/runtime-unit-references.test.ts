@@ -63,16 +63,6 @@ const available =
  * `(the program)` is a symbol the compiler emits into the program's own
  * object. */
 const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
-  // process.listeners/listenerCount/removeAllListeners for the process
-  // event registries only run through the PROCESS_EVENT lib fns, which
-  // select the events unit with them (scr_async_dyn.c's other callers stay
-  // in the checked-dynamic async unit).
-  "scr_async_dyn.c -> scr_events.c": [
-    "scr_process_events_listener_count",
-    "scr_process_events_listeners",
-    "scr_process_events_remove_all",
-    "scr_process_events_remove_everything",
-  ],
   "scr_builtin_values.c -> scr_symbol.c": ["scr_dyn_new_symbol", "scr_sym_new", "scr_sym_release"],
   "scr_dyn_builtin_stream.c -> scr_stream_dyn.c": ["scr_stream_dyn_native"],
   "scr_dyn_handle_props.c -> scr_async_dyn.c": ["scr_dyn_promise_resolve"],
@@ -96,6 +86,13 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
   // symbol keys are scr_symbol.c's, which every feature selecting the unit
   // requires (LINK_FEATURE_REQUIREMENTS).
   "scr_event_target.c -> scr_dyn_invoke.c": ["scr_dyn_invoke"],
+  "scr_perf.c -> scr_event_target.c": [
+    "scr_et_add_listener",
+    "scr_et_core_init",
+    "scr_et_dispatch",
+    "scr_et_handler_set",
+    "scr_event_new_trusted",
+  ],
   // process.finalization's one-per-feature ExperimentalWarning asks the
   // deferred warning queue, and every call that reaches the finalization
   // registration selects dynAsync (runtime-features.ts). An events program

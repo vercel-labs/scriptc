@@ -6,6 +6,99 @@ All notable changes to scriptc will be documented in this file.
 
 <!-- release:start -->
 
+## 0.6.1
+
+### Highlights
+
+- **Node.js parity:** HTTP/2 fills in the response side (`prefinish`, informational responses, `setEncoding`, dynamic `respondWithFD`, `respondWithFile` and `priority`, session `state` and `originSet`), `node:module` answers `load`, `_compile` and `require` as `Module.prototype` functions, `assert.throws`, `rejects` and `match` are first-class values, and `WebAssembly.Tag`, `Exception`, `Suspending` and `promising` bring the JSPI surface. `Intl.Segmenter` accepts locale lists and sentence granularity, TLS answers IDNA `checkServerIdentity` with `exportKeyingMaterial` and ephemeral key info, and `https` follows OpenSSL's cipher-list rules, including `tls_ciphersuites` fallback.
+- **Other languages:** a typed Python frontend compiles a typed subset to scriptc IR, and `@scriptc/experimental` gains a documented compile-from-IR entry with 64-bit integers, float digit formatting and traceback capture.
+- **Speed:** `--optimization=speed` programs and the speed runtime units compile at `-O3`, a program lowers in shards that merge in order, and repeated compile analyses are computed once per program.
+- **Node islands:** Node-API addons load through `process.dlopen`, and an island object answers `getOwnPropertyNames`, `getOwnPropertyDescriptor` and `Object.create`.
+
+### Features
+
+- **Python:** the typed Python frontend (`frontends/python`) compiles a typed subset of Python to scriptc IR, with a conformance corpus of its own.
+- **External IR:** the stable build entry in `@scriptc/experimental` accepts a serialized module, validates it before codegen, and supports 64-bit integers, float digit formatting and traceback capture; a fuzz target mutates it with capped growth.
+- **Linking:** the codegen helper carries lld and links ELF executables itself, a Linux target accepts any named glibc floor, and a Linux build links with the host C compiler when clang is missing.
+- **Debugging:** a `dev` build keeps a line table, `--debug=full` adds local variable names and types, and a release stack frame is encoded as its function name and file.
+- **Install:** when npm blocks install scripts, the CLI sets up the native compiler on first use.
+- **Intl:** the macOS runtime packs ship the same all-locale ICU data as Linux, and each pack that answers `Intl` is named in the report.
+- **Islands:** a program class can be constructed from a Node island, and copied values cross the boundary as tuples.
+- **wasm32:** WebAssembly SIMD128 is emitted for wasm32-wasi, and an FFI manifest is accepted there.
+- **Library mode:** a library build reports its diagnostics as JSON.
+- **CLI:** string-package programs such as React's runtime paths for Ink, `es-toolkit`, zod 4 and hono's `serveStatic` compile natively, and a `.tsx` or `.jsx` input names its output stem without the extension.
+- **Separate compilation:** a unit graph and store carry separately compiled units, which lower in shards and merge in order.
+- **Compiler:** a feature reachability analysis links only the runtime units a program can reach, and type checking uses tsc-ts 0.2.0.
+
+### Node.js and TypeScript parity
+
+- **http2:** `Http2ServerResponse.prototype.stream`, `prefinish`, informational responses and `setEncoding` are supported, `respondWithFD`, `respondWithFile` and `priority` accept dynamic values, a session exposes `state` and `originSet`, and stream diagnostics channels are published; concurrency limits, session limits, settings descriptors and stream receive quotas are validated like Node's; a closed session's `AsyncLocalStorage` snapshot is released, and a `connect` error stays catchable.
+- **http:** `req.headers` is backed by the live headers object, request heads are parsed from the scan's spans, `writeHead` records are formatted straight into the response head, `Headers` is stored inline, and the WebSocket, `CloseEvent` and `MessageEvent` exports are exposed from `node:http`.
+- **https and undici:** undici 7 and 8 `Client.Options` fields are accepted, undici's proxy pinning, TLS dial options and `NO_PROXY` rules are matched per version, an agent's sockets are named like Node's, and `https.Agent` TLS options reach connections.
+- **module:** `load`, `_compile` and `require` are answered as `Module.prototype` functions, `module.findPackageJSON` accepts runtime specifier and base arguments, the bundled declarations carry `module.stripTypeScriptTypes` and the `EncapsulatedBits`/`EncapsulatedKey` records, `module.isBuiltin` answers `false` for a non-string argument, and exports patterns rank the way Node's `PATTERN_KEY_COMPARE` does.
+- **fs:** `fs.glob` answers deferred roots, `cwd` errors and `Dirent`s, `fs.cp` and `fs.promises.cp` accept async filters, and untyped numeric descriptors and non-UTF-8 `Uint8Array` paths are accepted; sync functions used as values behave as Node's, `fs.promises` rejects an invalid path asynchronously, and `fs.watchFile` resolves a path with win32 rules on Windows; `fs.Utf8Stream` answers `Symbol.dispose` and validates its numeric options; `fs.constants` members read as the platform's number or `undefined`, and `writeFile` does not open its target after the data conversion fails.
+- **streams:** hook options are read the way Node reads them, and a hook replacement, its receiver and the destroy order match Node; a `Transform`'s `_flush` is read once and `_final` completion checks the pending exception; an adapted writable stays alive across a `toWeb` write, close and abort; an iterator read started from a close listener settles; `Duplex.fromWeb` rejects null and array pairs, and `Writable.fromWeb` reports a non-`WritableStream` argument the way Node does.
+- **crypto and TLS:** TLS answers IDNA `checkServerIdentity`, extended `exportKeyingMaterial`, ephemeral key info and a nullable `getCipher`, OpenSSL's cipher-list rules are followed, `crypto.argon2` reads its parameters in Node's order and renders range and algorithm errors like Node, `crypto.subtle` as a value keeps its construction in the static tier, and `KeyObject.from` reports `DEP0204` for a non-extractable `CryptoKey`; `X509Certificate` carries through untyped values, returns PEM text from `toString` and `toJSON`, and checks a directly trusted intermediate against its issuer's CRL; unverified TLS session resumes are refused; DSA key pairs can be generated, imported, and used to sign and verify.
+- **WebAssembly:** `Tag` and `Exception` are implemented, `Suspending` and `promising` are exposed as values, stack switching is covered under concurrency and abandonment, each fiber keeps its own execution state, growing a memory detaches the previous `ArrayBuffer`s, SIMD instructions are translated with a bounds check on every memory access, and a deep recursion trap is caught on Windows.
+- **assert:** `throws`, `rejects` and `match` are first-class values, messages quote strings the way `util.inspect` does, and an `AssertionError` value is supported.
+- **util and console:** `util.inspect` accepts a `stylize` callback and runtime-computed formatting options, `util.deprecate`, `debounce` and `throttle` match Node, `styleText` reads custom streams and `isDeepStrictEqual` reads its constructor and `toStringTag` like Node, `util.format` honors an `Error` subclass's `toString`, and a string-only `console` call prints without the value formatter.
+- **buffer, zlib and querystring:** `Buffer` decodes base64, base64url and hex over UTF-16 code units, `Buffer.prototype.copy` keeps integer offsets past the safe-integer range, `Buffer.isBuffer` is answered for values that cannot be a `Buffer`, zlib and brotli options are read through ordinary property loads, `zlib.crc32` defaults its seed, `querystring` scans non-ASCII separators by UTF-16 code units, and `querystring.stringify` stops at the first lone-surrogate `URIError`.
+- **URL and URLPattern:** the global `URLPattern` class is supported, its input validation matches Node v24, a member the class lacks answers Node's `TypeError`, capture names are checked with a hash set, `:name` groups keep a `$`, and full UTF-8 code points are tokenized.
+- **net and dns:** `net.Socket.prototype.connect` accepts options objects, a Unix socket path may use the full `sun_path` length, `net.connect(path)` is supported from JavaScript, scoped IPv6 literals are literals, `dns.lookup` options read like Node's and its typed callbacks receive `undefined` on failure, and a `.Resolver` copies its options once per validator so own getters run like Node.
+- **dgram:** a send, connect and close queue in Node's order.
+- **worker_threads and async_hooks:** `postMessage` transfers the `ArrayBuffer`s in its transfer list, `MessagePort` accepts transfer options and iterable transfer lists, `ERR_WORKER_HANDLE_NOT_TRANSFERABLE` is raised for the listed net handles, per-kind `async_hooks` resources are exposed, non-thenable await hops are tracked, a hosted `nextTick`'s async ids are released, and a child process's `AsyncLocalStorage` snapshots are released when it closes.
+- **process, timers and os:** `process.listeners`, `listenerCount` and `removeAllListeners` are supported, `process.type` reads as `undefined`, `process.features` is the mutable object Node exposes, `process.on('worker')` fires when a Worker is created, `process.hrtime.bigint()` is called directly, timers and `timers/promises` evaluate options in source order and accept a shorthand `ref`, a mock timer is cleared only in the tracker that installed the clear, and `os.cpus` follows libuv's model-slot step.
+- **Intl:** `Intl.Segmenter` accepts locale lists, sentence granularity and dynamic options, `Intl.NumberFormat` answers `resolvedOptions`, formatting and range gaps are filled, all-locale data ships on macOS, an unnamed POSIX time zone is formatted with a localized GMT offset, and `navigator.language` accepts more locale IDs.
+- **sqlite:** `node:sqlite` option reads stop at the first throwing getter, and statements are finalized before their database is freed.
+- **readline:** readline matches Node's cursor, non-string prompts and chained listeners.
+- **TypeScript:** the checker answers its queries in batches per call site, a generic class's constructor parameters instantiate per specialization, a generic class gives `this` one identity when a conditional type keys a type parameter, a class's protocol questions are answered from its declaration, a class-union return is built as its union, and a closed interface value is stored as a union of its classes.
+- **TypeScript:** an enum declared in a companion declaration file is typed from it and read from the module at run time, a nested ambient enum member is read from the namespace value, a declaration twin's function value is typed from its callers, a JavaScript module parameter widens to its companion declaration, and a JavaScript async method joins an override family.
+- **TypeScript:** a nested conditional spread lowers into a declared record, a class's setter runs for every assignment form, a bracket increment reads and writes accessors, a function's writable `prototype` is supported, class members keyed by `Symbol.for` compile, and an expando that shadows a method on an `Array` subclass is stored on the instance.
+- **TypeScript:** `instanceof` over a union with a `Date` arm answers per arm, a `Date` built from a `Date | number | string` union constructs per arm, loose equality of `Date`, `RegExp` and `URL` values is by reference identity, and an object-to-primitive loose comparison goes through dynamic equality.
+- **TypeScript:** a `const`'s callback can capture the promise its initializer creates, `bind`, `call` and `apply` work on dynamic functions, the `Function` interface is supported on dynamic values, and unchecked JavaScript calls reach JSDoc-typed parameters.
+- **TypeScript:** `Array.fromAsync` accepts a `thisArg` and mixed value and promise sources, `Promise.all` tuples answer `.at` and `.concat`, a widened callback parameter keeps its `undefined` arm, `any[]` rest parameters and spreads are accepted, and a unit-typed call's result is allowed in return and discard positions.
+- **TypeScript:** a narrowed index-signature read keeps its type, a union field whose arm types differ reads as their union, an untyped array stored at a typed slot is adopted, a typed slot keeps one object when it takes a same-type dynamic record, and an array keeps its identity when it is retyped to a union array.
+- **TypeScript:** `customConditions` is honored when resolving project imports, strict provenance subpath imports resolve without a root export, a project JavaScript module's exports are read the way Node does, and a shimmed package's installed types are kept for erased imports.
+- **JavaScript:** for-of and for-in heads that assign existing bindings are supported, an untyped array iterated while `Symbol.iterator` is the builtin steps by index, a deleted array index is skipped mid-iteration in dynamic callbacks, a `var` declared by a for-in or for-of head is marked reassigned, and a delegated `yield*` step's `done` is read once.
+- **JavaScript:** a constructor's early return creates only the fields it reached, a returned parameter is moved instead of retained, a reused class commit's property bag is copied without its native fields, and array destructuring binds `undefined` once the array iterator is exhausted instead of letting an earlier default's push surface at a later position.
+- **JavaScript:** an object literal that sets `__proto__` defines the fields after it as own data properties, `Reflect.deleteProperty` and `delete` on native handles are supported, `Date.prototype` reflection is supported, and a strict write a reflected prototype refuses throws Node's `TypeError`.
+- **JavaScript:** the ES2025 `Set` compositions honor overridden `Set.prototype` and `Map.prototype` members, a `Map` or `Set` key the key type cannot hold answers the miss, and a `Map.values` or `keys` override is honored in first-value iterator folding.
+- **JavaScript:** a deleted class field reads as Node reads it, a shadowed collection iterator member is honored across fast paths, `String.prototype.replace` and `replaceAll` dispatch over string and `RegExp` searches, and a callable replacement is invoked while the rest is converted with `ToString`.
+- **JavaScript:** `Symbol.toPrimitive` is honored across object kinds, worker `argv` and `Buffer.from(Date)`, unary `+` of a class conversion goes through `ToNumber`, and a number compared with a `BigInt` keeps its left-to-right operand order.
+- **JavaScript:** an iterator's `Symbol.toStringTag` setter keeps its own property attributes, `DisposableStack` exposes its `Symbol.toStringTag` without leaking it, the maximum string length is checked in dynamic joins, and a `-0`-capable product is rejected in the integer-or-NaN analysis.
+- **Diagnostics:** a `null` or `undefined` placeholder asserted through `unknown` or `any` to a class, record or array type is refused with `SC2018`, which names the cast, instead of building a program that throws where it stores the value.
+- **Diagnostics:** a computed module load is bounded through the value a private, zero-parameter method returns, a nullish computed receiver is refused before its key converts, `SC3002` is reported for the WebSocket client and `fsPromises.watch` on wasm32-wasi, and `SC6101` names the function and construct.
+- **Diagnostics:** `await` is reported as a reserved word everywhere in module code, the extra-argument arity diagnostic is suppressed for a `new` call to a JavaScript constructor that reads `arguments`, `SC5005` renders as a warning in terminal and JSON output, and an overlay refusal is blamed on the annotations it depends on.
+
+### Performance
+
+- **Compiler:** repeated compile analyses are memoized, each fallback subtree is lowered once, identical monomorphized function bodies are folded, definitions that differ only by symbol names are folded, and a class ancestry lookup and a JavaScript star-export resolution are cached.
+- **Compiler:** the checker's queries are batched per call site, identifier uses are indexed once for computed-key reachability, CJS prologue facts are classified once per file, and a for loop is bounded by a string's length so its cursors stay integers.
+- **Compiler:** cached absent-property reads are answered inline in dynamic-tier get sites, `js.typeof` and `~` on checked-dynamic values are inlined, and each layout's key strings are cached for `for-in` and `Object.keys`.
+- **Runtime:** expando properties on compiled class capsules take a fast path, primitive jsvals compare without boxing, ASCII strings trim without copies, proven-ASCII prefixes compare a word at a time, and the cycle collector's array walks install lazily.
+- **Runtime:** SHA-256 and SHA-1 use ARMv8 SHA instructions on arm64, the main heap uses huge pages from 8 MiB, speed runtime units compile at `-O3`, a dense map header stays 8-byte aligned with rebasing amortized across deletions, and a borrowed HTTP/2 FIFO source is read without blocking the loop.
+- **Runtime:** a finished HTTP message and its headers are freed, a buffer view unlinks in constant time, and a finished `Utf8Stream` unlinks in constant time.
+- **Builds:** an unchanged rebuild reuses lowered units by default, the compile cache is keyed on the compiler's identity, and the runtime feature set is reused between builds.
+
+### Fixes
+
+- **node:http:** a known incoming header (`content-type`, `authorization`, `accept`, … and the rest of the names `@types/node` declares) reads as `string | undefined` again, so a string method on it typechecks as it does under `@types/node`; an arbitrary or computed header name keeps the `string | string[] | undefined` slot an assigned array lives in.
+- **collections:** a `Map` or `Set` lookup whose key type the collection cannot hold — `number | undefined` against `Map<string, number>`, for example — answers the miss (`false`, or `undefined` for `get`) instead of converting the key and throwing. A lookup compares its argument with the stored keys and never converts it, as the map or set methods do under Node.
+- **compiler:** a non-null asserted dictionary read passed to `String.prototype.localeCompare` (`row.cells["name"]!.localeCompare(other.cells["name"]!)`) compiles again instead of failing with `SC2001` on the read's `string | undefined` value, which the string slot converts as every other string argument does.
+- **Internal errors:** two `SC9001` internal errors are fixed, along with the island record-view refusals, a generic function-adapter parameter that widens from `null` to `T | null`, and a generic cast to a union with record arms.
+- **Corpus regressions:** the canary corpus regressions from the class setter, deleted field reads, field elision and fallback record types are fixed.
+- **Compiler:** a `var` and a parameter that share a name keep separate body variables when the parameter has an expression, `arguments` is detected in computed property names and parameter defaults, an inline call's destructuring assignment compiles, and a comment-terminated JSX pragma ends at the comment's close.
+- **Packaging:** the CLI executables stay executable in packed tarballs, the CLI launcher packaging is restored, and a Windows path's npm package is named like a POSIX path's.
+- **Runtime:** `removeAllListeners` removes reentrant listener keys, `AbortSignal.any` aborts dispatch in registration order, a `TransformStream` body read settles before the writer's close, and a stalled upload body is destroyed on socket teardown.
+
+### Security
+
+- **http:** a `serveStatic` path stays inside its root, including directory indexes and the default root.
+- **crypto:** a PKCS#12 parse bounds its key-derivation work and skips repeated key bags, and TLS refuses unverified session resumes.
+- **http2:** concurrency limits, session limits, settings descriptors and stream receive quotas are enforced and clamped.
+
+<!-- release:end -->
+
 ## 0.6.0
 
 ### Highlights
@@ -119,8 +212,6 @@ All notable changes to scriptc will be documented in this file.
 - An `http` file response stays inside its root, including a directory index and the default root.
 - `Array.prototype.join` keeps its maximum string length guard, in a static join and in a dynamic one.
 - An HTTP/2 settings descriptor is validated and stream receive quotas are clamped.
-
-<!-- release:end -->
 
 ## 0.5.2
 

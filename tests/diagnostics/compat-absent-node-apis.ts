@@ -14,4 +14,3 @@ register("./hooks.mjs", import.meta.url);
 
 process.on("worker", () => {});
 process.on("workerMessage", () => {});
-process.execve("/bin/true", []);

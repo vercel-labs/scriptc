@@ -449,7 +449,11 @@ static int scr_fsp_write_all(const char *path, const uint8_t *data, size_t len, 
     }
     off += (size_t)n;
   }
-  scr_fsp_close(fd);
+  /* close() reports a write that failed after the last write() returned:
+   * ENOSPC on a delayed-allocation filesystem, a writeback error on NFS. A
+   * writeFile that dropped it would resolve while its bytes never reached the
+   * disk (Node rejects here), so the close result is the call's result. */
+  if (scr_fsp_close(fd) != 0) return errno == 0 ? EIO : errno;
   return 0;
 }
 

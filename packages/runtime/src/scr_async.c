@@ -11054,6 +11054,15 @@ bool scr_loop_host_has_runnable(void) {
  * instance ref-alive, and then the heap minimum governs the sleep — an
  * earlier unref'd timer may fire in that wait, like Node. */
 bool scr_loop_host_next_deadline(double *out_ms) {
+  /* A filesystem worker's completion is observable only through its wake
+   * descriptor: `pipe()`/`CreateEvent` can fail, and then a host that sleeps
+   * until the next timer never learns the job finished. While such work is
+   * pending without a usable wake, the sleep is capped at the child-reap
+   * cap, so the embedder polls the queue instead of sleeping through it. */
+  if (scr_fs_renames_pending() && scr_fs_renames_pollfd() < 0 && !scr_fs_renames_can_wait()) {
+    *out_ms = 1;
+    return true;
+  }
   if (scr_ntimers == 0 || !scr_loop_host_ref_alive()) return false;
   double delta = scr_timers[0].deadline_ms - scr_now_ms();
   if (delta < 0) delta = 0;

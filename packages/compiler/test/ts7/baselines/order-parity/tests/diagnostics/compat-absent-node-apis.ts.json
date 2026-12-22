@@ -5,20 +5,11 @@
  "diags": [
   {
    "code": "SC0001",
-   "message": "Module '\"node:events\"' has no exported member 'EventEmitterAsyncResource'.",
-   "loc": {
-    "file": "<repo>/tests/diagnostics/compat-absent-node-apis.ts",
-    "start": 238,
-    "end": 263
-   }
-  },
-  {
-   "code": "SC0001",
    "message": "Module '\"node:module\"' has no exported member 'register'.",
    "loc": {
     "file": "<repo>/tests/diagnostics/compat-absent-node-apis.ts",
-    "start": 295,
-    "end": 303
+    "start": 238,
+    "end": 246
    }
   }
  ]

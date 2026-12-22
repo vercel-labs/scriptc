@@ -2786,7 +2786,185 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_run_script(napi_env env, napi_va
 
 /* ── References, externals, wraps, finalizers and type tags (PR 5) ──── */
 
-struct ScrNapiFinalizer;
+/* ── the identity index ────────────────────────────────────────────────
+ * Type tags, wrap/finalizer records and weak references are filed by object
+ * identity, and a disposal has to reach exactly the records of the object it
+ * frees. Walking a chain of every record that hashes together made the cost
+ * of one disposal grow with how many records the thread holds, and a teardown
+ * that drops a batch of them with it (quadratic in the batch). Each kind has
+ * its own open-addressed table keyed by address, where find, insert and
+ * remove are constant time; records that share a key (several finalizers on
+ * one object, several weak references to one target) form a chain per key
+ * through their own link field. The thread's lists stay: they are the
+ * teardown order, and each record is on one of them. */
+
+#ifdef SCR_RC_AUDIT
+/* Test-only: the slots an identity lookup probed and the references a weak
+ * clear visited. A record found by identity costs a handful of slots whatever
+ * the thread holds; a scan of the registry would cost one per record. */
+static SCR_TL unsigned long long scr_test_napi_identity_probes;
+static SCR_TL unsigned long long scr_test_napi_weak_visits;
+static SCR_TL unsigned long long scr_test_napi_record_visits;
+SCR_NAPI_EXPORT unsigned long long scr_test_napi_identity_probes_get(void) {
+  return scr_test_napi_identity_probes;
+}
+SCR_NAPI_EXPORT unsigned long long scr_test_napi_weak_visits_get(void) {
+  return scr_test_napi_weak_visits;
+}
+SCR_NAPI_EXPORT unsigned long long scr_test_napi_record_visits_get(void) {
+  return scr_test_napi_record_visits;
+}
+SCR_NAPI_EXPORT void scr_test_napi_counters_reset(void) {
+  scr_test_napi_identity_probes = 0;
+  scr_test_napi_weak_visits = 0;
+  scr_test_napi_record_visits = 0;
+}
+#define SCR_NAPI_PROBE() (scr_test_napi_identity_probes++)
+#define SCR_NAPI_RECORD_VISIT() (scr_test_napi_record_visits++)
+#else
+#define SCR_NAPI_PROBE() ((void)0)
+#define SCR_NAPI_RECORD_VISIT() ((void)0)
+#endif
+
+/* Neither key is an address a record can have: an object is never NULL, and
+ * no allocation returns 1. */
+#define SCR_NAPI_INDEX_FREE ((const void *)0)
+#define SCR_NAPI_INDEX_TOMBSTONE ((const void *)(uintptr_t)1)
+
+typedef struct {
+  const void **keys;
+  void **values;
+  size_t cap;  /* power of two; 0 until the first insert */
+  size_t live; /* entries with a key */
+  size_t used; /* entries with a key or a tombstone */
+} ScrNapiIdentityIndex;
+
+static size_t scr_napi_identity_hash(const void *key, size_t cap) {
+  uintptr_t h = (uintptr_t)key >> 4;
+  h ^= h >> 15;
+  h *= (uintptr_t)0x2c1b3c6d;
+  h ^= h >> 12;
+  return (size_t)h & (cap - 1);
+}
+
+static void *scr_napi_identity_find(const ScrNapiIdentityIndex *index, const void *key) {
+  if (index->cap == 0) return NULL;
+  size_t mask = index->cap - 1;
+  size_t slot = scr_napi_identity_hash(key, index->cap);
+  for (size_t probe = 0; probe < index->cap; probe++) {
+    const void *entry = index->keys[slot];
+    SCR_NAPI_PROBE();
+    if (entry == key) return index->values[slot];
+    if (entry == SCR_NAPI_INDEX_FREE) return NULL;
+    slot = (slot + 1) & mask;
+  }
+  return NULL;
+}
+
+/* Grows the table to hold one more key: it doubles, or rebuilds at its size
+ * when most of its slots are tombstones. False when the memory is not there,
+ * and then the table is unchanged. */
+static bool scr_napi_identity_grow(ScrNapiIdentityIndex *index, size_t cap) {
+  const void **keys = (const void **)calloc(cap, sizeof *keys);
+  void **values = (void **)calloc(cap, sizeof *values);
+  if (keys == NULL || values == NULL) {
+    free(keys);
+    free(values);
+    return false;
+  }
+  for (size_t i = 0; i < index->cap; i++) {
+    const void *old = index->keys[i];
+    if (old == SCR_NAPI_INDEX_FREE || old == SCR_NAPI_INDEX_TOMBSTONE) continue;
+    size_t slot = scr_napi_identity_hash(old, cap);
+    while (keys[slot] != SCR_NAPI_INDEX_FREE) slot = (slot + 1) & (cap - 1);
+    keys[slot] = old;
+    values[slot] = index->values[i];
+  }
+  free(index->keys);
+  free(index->values);
+  index->keys = keys;
+  index->values = values;
+  index->cap = cap;
+  index->used = index->live;
+  return true;
+}
+
+/* Files `value` under `key` in a table that has room for it, replacing what
+ * the key held. */
+static void scr_napi_identity_place(ScrNapiIdentityIndex *index, const void *key, void *value) {
+  size_t mask = index->cap - 1;
+  size_t slot = scr_napi_identity_hash(key, index->cap);
+  size_t tombstone = SIZE_MAX;
+  for (size_t probe = 0; probe < index->cap; probe++) {
+    const void *entry = index->keys[slot];
+    SCR_NAPI_PROBE();
+    if (entry == key) {
+      index->values[slot] = value;
+      return;
+    }
+    if (entry == SCR_NAPI_INDEX_TOMBSTONE && tombstone == SIZE_MAX) tombstone = slot;
+    if (entry == SCR_NAPI_INDEX_FREE) {
+      if (tombstone != SIZE_MAX) slot = tombstone; /* reused: still one used slot */
+      else index->used++;
+      index->keys[slot] = key;
+      index->values[slot] = value;
+      index->live++;
+      return;
+    }
+    slot = (slot + 1) & mask;
+  }
+  /* Every slot held a key or a tombstone: one of the tombstones is reused. */
+  index->keys[tombstone] = key;
+  index->values[tombstone] = value;
+  index->live++;
+}
+
+/* Files `value` under `key`, replacing what was filed there: the caller has
+ * already chained the previous entry behind its own link field. False when the
+ * table cannot grow, and then nothing was filed. A key already filed is
+ * replaced in place, so a table at its load limit still answers a replace. */
+static bool scr_napi_identity_set(ScrNapiIdentityIndex *index, const void *key, void *value) {
+  if (index->keys != NULL && scr_napi_identity_find(index, key) != NULL) {
+    scr_napi_identity_place(index, key, value);
+    return true;
+  }
+  if (index->cap == 0 || (index->live + 1) * 2 > index->cap) {
+    /* Keep the load factor at or below one half. */
+    size_t cap = index->cap == 0 ? 64
+                                 : index->live * 4 <= index->cap ? index->cap : index->cap * 2;
+    if (!scr_napi_identity_grow(index, cap)) return false;
+  }
+  scr_napi_identity_place(index, key, value);
+  return true;
+}
+
+static void scr_napi_identity_erase(ScrNapiIdentityIndex *index, const void *key) {
+  if (index->cap == 0) return;
+  size_t mask = index->cap - 1;
+  size_t slot = scr_napi_identity_hash(key, index->cap);
+  for (size_t probe = 0; probe < index->cap; probe++) {
+    const void *entry = index->keys[slot];
+    SCR_NAPI_PROBE();
+    if (entry == key) {
+      index->keys[slot] = SCR_NAPI_INDEX_TOMBSTONE;
+      index->values[slot] = NULL;
+      index->live--;
+      return;
+    }
+    if (entry == SCR_NAPI_INDEX_FREE) return;
+    slot = (slot + 1) & mask;
+  }
+}
+
+static void scr_napi_identity_clear(ScrNapiIdentityIndex *index) {
+  free(index->keys);
+  free(index->values);
+  index->keys = NULL;
+  index->values = NULL;
+  index->cap = 0;
+  index->live = 0;
+  index->used = 0;
+}
 
 typedef struct napi_ref__ {
   napi_env env;
@@ -2801,6 +2979,9 @@ typedef struct napi_ref__ {
   struct ScrNapiFinalizer *wrap;
   struct napi_ref__ *next;
   struct napi_ref__ *prev;
+  /* The weak index's link: the next reference to the same target, while this
+   * reference is weak and its value is still alive. */
+  struct napi_ref__ *weak_next;
 } ScrNapiRef;
 
 typedef struct ScrNapiFinalizer {
@@ -2812,21 +2993,20 @@ typedef struct ScrNapiFinalizer {
   ScrNapiRef *ref; /* optional weak ref created alongside wrap/add_finalizer */
   ScrBytes *bytes; /* the storage an ArrayBuffer record follows, or NULL */
   bool is_wrap;
-  /* Whether the record is filed in the object's wrap bucket. A record with no
-   * successor there has wrap_next NULL, so membership is its own fact: the
-   * unlink must not read a NULL link as "never filed". */
-  bool bucketed;
-  struct ScrNapiFinalizer *next;
+  struct ScrNapiFinalizer *next; /* the thread list this record is on */
   struct ScrNapiFinalizer *prev;
-  struct ScrNapiFinalizer *wrap_next; /* wrap bucket chain, NULL at the tail */
+  /* The identity index's link: the next record filed under the same address
+   * (another finalizer on the same object), NULL at the tail. The index's
+   * entry is the head of this chain. */
+  struct ScrNapiFinalizer *key_next;
 } ScrNapiFinalizer;
 
 typedef struct ScrNapiTypeTagEntry {
   ScrDyn *obj; /* borrowed/observed */
   napi_type_tag tag;
-  struct ScrNapiTypeTagEntry *next;        /* the thread's list, for teardown */
+  struct ScrNapiTypeTagEntry *next; /* the thread's list, for teardown */
   struct ScrNapiTypeTagEntry *prev;
-  struct ScrNapiTypeTagEntry *bucket_next; /* the identity index */
+  struct ScrNapiTypeTagEntry *key_next; /* the identity index's chain */
 } ScrNapiTypeTagEntry;
 
 typedef struct ScrNapiExternal {
@@ -2848,18 +3028,20 @@ typedef struct ScrNapiPostedFinalizer {
 } ScrNapiPostedFinalizer;
 
 static SCR_TL ScrNapiRef *scr_napi_refs;
+/* Object finalizers (wrap and add_finalizer on an ordinary value), and the
+ * records that follow an ArrayBuffer's storage. Two lists, because teardown
+ * runs the first kind before the second: a storage record has to outlive the
+ * object finalizers that may still release the last box over it. */
 static SCR_TL ScrNapiFinalizer *scr_napi_finalizers;
+static SCR_TL ScrNapiFinalizer *scr_napi_bytes_records;
 static SCR_TL ScrNapiTypeTagEntry *scr_napi_type_tags;
-/* Tag entries are found by object address: napi_type_tag_object's duplicate
- * test and napi_check_object_type_tag would otherwise search every tag the
- * thread holds, which made tagging many objects quadratic. The list above
- * stays the teardown order. */
-#define SCR_NAPI_TYPE_TAG_BUCKETS 256u
-static SCR_TL ScrNapiTypeTagEntry *scr_napi_type_tag_buckets[SCR_NAPI_TYPE_TAG_BUCKETS];
-
-static size_t scr_napi_type_tag_bucket(const ScrDyn *obj) {
-  return ((uintptr_t)obj >> 4) % SCR_NAPI_TYPE_TAG_BUCKETS;
-}
+/* Each kind's records by identity: the object (for a buffer record, the
+ * storage it follows) is the key, and the records filed under it form a chain
+ * (an object may carry several finalizers, a target several weak references).
+ * The lists above stay the teardown order. */
+static SCR_TL ScrNapiIdentityIndex scr_napi_tag_index;
+static SCR_TL ScrNapiIdentityIndex scr_napi_wrap_index;
+static SCR_TL ScrNapiIdentityIndex scr_napi_weak_index;
 static SCR_TL ScrNapiExternal *scr_napi_externals;
 static SCR_TL bool scr_napi_external_installed;
 
@@ -2902,24 +3084,40 @@ static void scr_napi_unlink_ref(ScrNapiRef *r) {
   r->prev = r->next = NULL;
 }
 
-/* Wraps are found by object address: napi_wrap, napi_unwrap and
- * napi_remove_wrap would otherwise search every finalizer the thread holds,
- * which made wrapping many objects quadratic. */
-#define SCR_NAPI_WRAP_BUCKETS 256u
-static SCR_TL ScrNapiFinalizer *scr_napi_wrap_buckets[SCR_NAPI_WRAP_BUCKETS];
-
-static size_t scr_napi_wrap_bucket(const ScrDyn *obj) {
-  return ((uintptr_t)obj >> 4) % SCR_NAPI_WRAP_BUCKETS;
+/* ── weak references by target ───────────────────────────────────────────
+ * The weak-clear hook runs for every object a collection frees, so a
+ * reference it must clear is found by its target: walking every reference the
+ * thread holds made that hook cost grow with the references times the batch
+ * being freed. */
+static void scr_napi_link_weak(ScrNapiRef *r) {
+  if (r->value == NULL || r->strong) return;
+  r->weak_next = (ScrNapiRef *)scr_napi_identity_find(&scr_napi_weak_index, r->value);
+  if (scr_napi_identity_set(&scr_napi_weak_index, r->value, r)) return;
+  /* No room for the index entry: a weak reference that no disposal could
+   * reach would answer freed memory, so it answers nothing from here on. */
+  r->weak_next = NULL;
+  r->value = NULL;
 }
 
-/* The records of a buffer follow its storage, not the box a value happened to
- * stand for: a view keeps the storage alive after that box is gone. They are
- * bucketed by the storage address here, and the wrap buckets above hold them
- * too, keyed by the same address, so unwrap finds them through any box. */
-static SCR_TL ScrNapiFinalizer *scr_napi_bytes_wrap_buckets[SCR_NAPI_WRAP_BUCKETS];
-
-static size_t scr_napi_bytes_wrap_bucket(const ScrBytes *storage) {
-  return ((uintptr_t)storage >> 4) % SCR_NAPI_WRAP_BUCKETS;
+/* Takes a weak reference out of its target's chain; the key leaves the index
+ * with the last reference to that target. */
+static void scr_napi_unlink_weak(ScrNapiRef *r) {
+  if (r->strong || r->value == NULL) return;
+  const void *key = r->value;
+  ScrNapiRef *head = (ScrNapiRef *)scr_napi_identity_find(&scr_napi_weak_index, key);
+  if (head == NULL) return;
+  if (head == r) {
+    if (r->weak_next != NULL) scr_napi_identity_set(&scr_napi_weak_index, key, r->weak_next);
+    else scr_napi_identity_erase(&scr_napi_weak_index, key);
+  } else {
+    for (ScrNapiRef *walk = head; walk->weak_next != NULL; walk = walk->weak_next) {
+      if (walk->weak_next == r) {
+        walk->weak_next = r->weak_next;
+        break;
+      }
+    }
+  }
+  r->weak_next = NULL;
 }
 
 /* The storage's disposal runs the records that follow it (PR 6). */
@@ -2931,45 +3129,58 @@ static ScrBytes *scr_napi_buffer_owner(const ScrDyn *obj) {
   return (ScrBytes *)obj->v.handle.ptr;
 }
 
-/** Files a record by its object's address, so the object's disposal and its
- * unwrap reach it without searching the registry. */
-static void scr_napi_link_wrap_bucket(ScrNapiFinalizer *f) {
-  ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(f->obj)];
-  f->wrap_next = *bucket;
-  *bucket = f;
-  f->bucketed = true;
+/** Files a record under its object's address (a buffer record under the
+ * storage it follows), so that address's disposal and its unwrap reach it
+ * without touching any other record. A record the index has no room for stays
+ * on its list alone and is freed by the teardown drain. */
+static void scr_napi_link_record(ScrNapiFinalizer *f) {
+  const void *key = (const void *)f->obj;
+  f->key_next = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, key);
+  if (!scr_napi_identity_set(&scr_napi_wrap_index, key, f)) f->key_next = NULL;
 }
 
-static void scr_napi_unlink_wrap_bucket(ScrNapiFinalizer *f) {
-  if (!f->bucketed) return;
-  ScrNapiFinalizer **bucket = &scr_napi_wrap_buckets[scr_napi_wrap_bucket(f->obj)];
-  while (*bucket != NULL) {
-    if (*bucket == f) {
-      *bucket = f->wrap_next;
-      break;
-    }
-    bucket = &(*bucket)->wrap_next;
+/** Files a record on its list and in the identity index: a buffer record on
+ * the storage list and under the storage's address (the storage outlives the
+ * box, and its disposal is what runs the callback), every other record on the
+ * object list and under the object's address. */
+static void scr_napi_file_record(ScrNapiFinalizer *f) {
+  if (f->bytes != NULL) {
+    scr_napi_bytes_dispose_hook = scr_napi_on_bytes_dispose;
+    f->next = scr_napi_bytes_records;
+    if (scr_napi_bytes_records != NULL) scr_napi_bytes_records->prev = f;
+    scr_napi_bytes_records = f;
+  } else {
+    f->next = scr_napi_finalizers;
+    if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
+    scr_napi_finalizers = f;
   }
-  f->wrap_next = NULL;
-  f->bucketed = false;
+  scr_napi_link_record(f);
 }
 
+/** Takes a record out of the list and the identity index. The record itself
+ * says which list it is on: an object's, or the storage's it follows, so a
+ * storage record is never unlinked through the object list. */
 static void scr_napi_unlink_finalizer(ScrNapiFinalizer *f) {
-  if (f->prev) f->prev->next = f->next;
-  else if (scr_napi_finalizers == f) scr_napi_finalizers = f->next;
-  if (f->next) f->next->prev = f->prev;
-  f->prev = f->next = NULL;
-  scr_napi_unlink_wrap_bucket(f);
-}
-
-/** Takes a buffer record out of the storage bucket and the wrap bucket. */
-static void scr_napi_unlink_bytes_record(ScrNapiFinalizer *f) {
-  ScrNapiFinalizer **head = &scr_napi_bytes_wrap_buckets[scr_napi_bytes_wrap_bucket(f->bytes)];
+  ScrNapiFinalizer **head = f->bytes != NULL ? &scr_napi_bytes_records : &scr_napi_finalizers;
   if (f->prev) f->prev->next = f->next;
   else if (*head == f) *head = f->next;
   if (f->next) f->next->prev = f->prev;
   f->prev = f->next = NULL;
-  scr_napi_unlink_wrap_bucket(f);
+  const void *key = (const void *)f->obj;
+  ScrNapiFinalizer *chain = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, key);
+  if (chain == NULL) return;
+  if (chain == f) {
+    if (f->key_next != NULL) scr_napi_identity_set(&scr_napi_wrap_index, key, f->key_next);
+    else scr_napi_identity_erase(&scr_napi_wrap_index, key);
+  } else {
+    for (ScrNapiFinalizer *walk = chain; walk->key_next != NULL; walk = walk->key_next) {
+      if (walk->key_next == f) {
+        walk->key_next = f->key_next;
+        break;
+      }
+    }
+  }
+  f->key_next = NULL;
 }
 
 static void scr_napi_unlink_type_tag(ScrNapiTypeTagEntry *t) {
@@ -2977,15 +3188,21 @@ static void scr_napi_unlink_type_tag(ScrNapiTypeTagEntry *t) {
   else if (scr_napi_type_tags == t) scr_napi_type_tags = t->next;
   if (t->next) t->next->prev = t->prev;
   t->prev = t->next = NULL;
-  ScrNapiTypeTagEntry **bucket = &scr_napi_type_tag_buckets[scr_napi_type_tag_bucket(t->obj)];
-  while (*bucket != NULL) {
-    if (*bucket == t) {
-      *bucket = t->bucket_next;
-      break;
+  const void *key = (const void *)t->obj;
+  ScrNapiTypeTagEntry *chain = (ScrNapiTypeTagEntry *)scr_napi_identity_find(&scr_napi_tag_index, key);
+  if (chain == NULL) return;
+  if (chain == t) {
+    if (t->key_next != NULL) scr_napi_identity_set(&scr_napi_tag_index, key, t->key_next);
+    else scr_napi_identity_erase(&scr_napi_tag_index, key);
+  } else {
+    for (ScrNapiTypeTagEntry *walk = chain; walk->key_next != NULL; walk = walk->key_next) {
+      if (walk->key_next == t) {
+        walk->key_next = t->key_next;
+        break;
+      }
     }
-    bucket = &(*bucket)->bucket_next;
   }
-  t->bucket_next = NULL;
+  t->key_next = NULL;
 }
 
 static void scr_napi_unlink_external(ScrNapiExternal *ext) {
@@ -2999,41 +3216,50 @@ static void scr_napi_unlink_external(ScrNapiExternal *ext) {
  * moment the collection starts its cleanup: they run before the observer
  * below, and one of them can read a reference to this object. */
 static void scr_napi_on_weak_clear(void *obj) {
-  for (ScrNapiRef *r = scr_napi_refs; r != NULL; r = r->next) {
-    if (r->value == obj && !r->strong) r->value = NULL;
+  ScrNapiRef *chain = (ScrNapiRef *)scr_napi_identity_find(&scr_napi_weak_index, obj);
+  if (chain == NULL) return;
+  scr_napi_identity_erase(&scr_napi_weak_index, obj);
+  for (ScrNapiRef *r = chain; r != NULL; r = r->weak_next) {
+#ifdef SCR_RC_AUDIT
+    scr_test_napi_weak_visits++;
+#endif
+    r->value = NULL;
+    r->weak_next = NULL;
   }
 }
 
+/* `obj` is being freed: its type tag and its finalizers are found by its
+ * identity, so the disposal touches no other object's records. */
 static void scr_napi_on_dispose(void *obj) {
   /* The weak references were cleared before the collection's own cleanup ran
    * (scr_napi_on_weak_clear). */
-  /* Remove any type tag on `obj`. Tags are filed by object address, so the
-   * disposal reads that one bucket instead of every tag the thread holds. */
-  ScrNapiTypeTagEntry **tags = &scr_napi_type_tag_buckets[scr_napi_type_tag_bucket(obj)];
-  for (ScrNapiTypeTagEntry *t = *tags; t != NULL;) {
-    ScrNapiTypeTagEntry *next = t->next;
-    if (t->obj == obj) {
-      scr_napi_unlink_type_tag(t);
-      free(t);
-    }
-    t = next;
+  ScrNapiTypeTagEntry *tag = (ScrNapiTypeTagEntry *)scr_napi_identity_find(&scr_napi_tag_index, obj);
+  while (tag != NULL && tag->obj == obj) {
+    ScrNapiTypeTagEntry *next = tag->key_next;
+    SCR_NAPI_RECORD_VISIT();
+    scr_napi_unlink_type_tag(tag);
+    free(tag);
+    tag = next;
   }
-  /* Detach matching finalizers first so a callback can safely mutate lists. */
+  /* Detach matching finalizers first so a callback can safely mutate lists. A
+   * record that follows a storage is keyed by that storage, not by an object,
+   * so only the object records can be this object's. */
   ScrNapiFinalizer *due = NULL;
-  for (ScrNapiFinalizer *f = scr_napi_wrap_buckets[scr_napi_wrap_bucket((const ScrDyn *)obj)];
-       f != NULL;) {
-    ScrNapiFinalizer *next = f->wrap_next;
-    if (f->obj == obj) {
-      scr_napi_unlink_finalizer(f);
+  ScrNapiFinalizer *record = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, obj);
+  while (record != NULL && record->obj == obj) {
+    ScrNapiFinalizer *next = record->key_next;
+    SCR_NAPI_RECORD_VISIT();
+    if (record->bytes == NULL) {
+      scr_napi_unlink_finalizer(record);
       /* The detached batch outlives the live list, so the reference it owns
        * stops being a wrap-owned reference now: a callback below that deletes
        * a peer's reference must not leave this finalizer pointing at freed
        * storage. */
-      scr_napi_finalizer_release_ref(f);
-      f->next = due;
-      due = f;
+      scr_napi_finalizer_release_ref(record);
+      record->next = due;
+      due = record;
     }
-    f = next;
+    record = next;
   }
   while (due != NULL) {
     ScrNapiFinalizer *f = due;
@@ -3048,7 +3274,6 @@ static void scr_napi_watch_object(const ScrDyn *obj) {
   scr_napi_weak_clear_hook = scr_napi_on_weak_clear;
   scr_napi_observe_disposal(obj);
 }
-
 static void *scr_napi_external_retain(void *ptr) {
   ((ScrNapiExternal *)ptr)->rc++;
   return ptr;
@@ -3156,6 +3381,7 @@ static napi_status scr_napi_ref_create_internal(napi_env env, ScrDyn *value,
   r->next = scr_napi_refs;
   if (scr_napi_refs != NULL) scr_napi_refs->prev = r;
   scr_napi_refs = r;
+  scr_napi_link_weak(r);
   *result = r;
   return napi_ok;
 }
@@ -3185,6 +3411,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_delete_reference(napi_env env, n
     r->wrap->ref = NULL;
     r->wrap = NULL;
   }
+  scr_napi_unlink_weak(r);
   scr_napi_unlink_ref(r);
   ScrDyn *held = r->strong ? r->value : NULL;
   r->strong = false;
@@ -3201,6 +3428,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_reference_ref(napi_env env, napi
   ScrNapiRef *r = (ScrNapiRef *)ref;
   r->refcount++;
   if (r->refcount == 1 && !r->strong && r->value != NULL) {
+    /* Strong references are not observed by target: the count holds the
+     * value, so no disposal has to clear it. */
+    scr_napi_unlink_weak(r);
     scr_dyn_retain(r->value);
     r->strong = true;
   }
@@ -3222,6 +3452,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_reference_unref(napi_env env, na
     /* A primitive's handle is cleared for good at zero, as Node clears it:
      * a later reference_ref must not restore a value Node cannot hold. */
     if (scr_napi_ref_primitive(held)) r->value = NULL;
+    /* The reference observes its target from here on, so the disposal that
+     * frees the target must find it. */
+    scr_napi_link_weak(r);
     scr_dyn_release(held);
   }
   if (result != NULL) *result = count;
@@ -3241,8 +3474,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_reference_value(napi_env env
 }
 
 static ScrNapiFinalizer *scr_napi_find_wrap_key(const ScrDyn *key) {
-  for (ScrNapiFinalizer *f = scr_napi_wrap_buckets[scr_napi_wrap_bucket(key)]; f != NULL;
-       f = f->wrap_next) {
+  for (ScrNapiFinalizer *f = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, key);
+       f != NULL; f = f->key_next) {
+    SCR_NAPI_RECORD_VISIT();
     if (f->is_wrap && f->obj == key) return f;
   }
   return NULL;
@@ -3291,20 +3525,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_wrap(napi_env env, napi_value js
   } else if (owner == NULL) {
     scr_napi_watch_object(obj);
   }
-  if (owner != NULL) {
-    /* The storage outlives the box: the callback runs when the last view and
-     * the box are gone, which is the storage's disposal. */
-    scr_napi_bytes_dispose_hook = scr_napi_on_bytes_dispose;
-    ScrNapiFinalizer **list = &scr_napi_bytes_wrap_buckets[scr_napi_bytes_wrap_bucket(owner)];
-    f->next = *list;
-    if (*list != NULL) (*list)->prev = f;
-    *list = f;
-  } else {
-    f->next = scr_napi_finalizers;
-    if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
-    scr_napi_finalizers = f;
-  }
-  scr_napi_link_wrap_bucket(f);
+  /* The storage outlives the box: the callback runs when the last view and
+   * the box are gone, which is the storage's disposal. */
+  scr_napi_file_record(f);
   return scr_napi_clear_last_error(env);
 }
 
@@ -3338,8 +3561,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_remove_wrap(napi_env env, napi_v
   }
   if (result != NULL) *result = f->data;
   scr_napi_finalizer_release_ref(f);
-  if (f->bytes != NULL) scr_napi_unlink_bytes_record(f);
-  else scr_napi_unlink_finalizer(f);
+  scr_napi_unlink_finalizer(f);
   free(f);
   return scr_napi_clear_last_error(env);
 }
@@ -3377,20 +3599,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_add_finalizer(napi_env env, napi
   } else if (owner == NULL) {
     scr_napi_watch_object(obj);
   }
-  if (owner != NULL) {
-    scr_napi_bytes_dispose_hook = scr_napi_on_bytes_dispose;
-    ScrNapiFinalizer **list = &scr_napi_bytes_wrap_buckets[scr_napi_bytes_wrap_bucket(owner)];
-    f->next = *list;
-    if (*list != NULL) (*list)->prev = f;
-    *list = f;
-  } else {
-    f->next = scr_napi_finalizers;
-    if (scr_napi_finalizers != NULL) scr_napi_finalizers->prev = f;
-    scr_napi_finalizers = f;
-  }
-  /* The record is filed by its object as well: the object's disposal finds it
-   * there instead of walking every finalizer the thread holds. */
-  scr_napi_link_wrap_bucket(f);
+  /* Filed by its object as well: the object's disposal finds it there
+   * instead of walking every finalizer the thread holds. */
+  scr_napi_file_record(f);
   return scr_napi_clear_last_error(env);
 }
 
@@ -3424,8 +3635,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_post_finalizer(napi_env env,
 }
 
 static ScrNapiTypeTagEntry *scr_napi_find_type_tag(const ScrDyn *obj) {
-  for (ScrNapiTypeTagEntry *t = scr_napi_type_tag_buckets[scr_napi_type_tag_bucket(obj)]; t != NULL;
-       t = t->bucket_next) {
+  for (ScrNapiTypeTagEntry *t = (ScrNapiTypeTagEntry *)scr_napi_identity_find(&scr_napi_tag_index, obj);
+       t != NULL; t = t->key_next) {
+    SCR_NAPI_RECORD_VISIT();
     if (t->obj == obj) return t;
   }
   return NULL;
@@ -3447,9 +3659,8 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_type_tag_object(napi_env env, na
   entry->next = scr_napi_type_tags;
   if (scr_napi_type_tags != NULL) scr_napi_type_tags->prev = entry;
   scr_napi_type_tags = entry;
-  ScrNapiTypeTagEntry **bucket = &scr_napi_type_tag_buckets[scr_napi_type_tag_bucket(obj)];
-  entry->bucket_next = *bucket;
-  *bucket = entry;
+  entry->key_next = (ScrNapiTypeTagEntry *)scr_napi_identity_find(&scr_napi_tag_index, obj);
+  if (!scr_napi_identity_set(&scr_napi_tag_index, obj, entry)) entry->key_next = NULL;
   return scr_napi_clear_last_error(env);
 }
 
@@ -3622,16 +3833,16 @@ static void scr_napi_on_bytes_dispose(ScrBytes *b) {
   /* A wrap or add_finalizer on an ArrayBuffer followed the storage, so its
    * callback runs now: the last box and the last view are gone. */
   ScrNapiFinalizer *wraps = NULL;
-  ScrNapiFinalizer **head = &scr_napi_bytes_wrap_buckets[scr_napi_bytes_wrap_bucket(b)];
-  for (ScrNapiFinalizer *f = *head; f != NULL;) {
-    ScrNapiFinalizer *next = f->next;
-    if (f->bytes == b) {
-      scr_napi_unlink_bytes_record(f);
-      scr_napi_finalizer_release_ref(f);
-      f->next = wraps;
-      wraps = f;
+  ScrNapiFinalizer *record = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, b);
+  while (record != NULL && record->obj == (const ScrDyn *)b) {
+    ScrNapiFinalizer *next = record->key_next;
+    if (record->bytes == b) {
+      scr_napi_unlink_finalizer(record);
+      scr_napi_finalizer_release_ref(record);
+      record->next = wraps;
+      wraps = record;
     }
-    f = next;
+    record = next;
   }
   while (wraps != NULL) {
     ScrNapiFinalizer *f = wraps;
@@ -3806,13 +4017,21 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_arraybuffer(
   if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
   if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrBytes *b = scr_bytes_from_external(external_data, byte_length);
-  if (!scr_napi_register_bytes_finalizer(b, env, external_data, finalize_cb, NULL, finalize_hint)) {
-    scr_bytes_release(b);
-    return scr_napi_set_last_error(env, napi_generic_failure);
-  }
   ScrDyn *ab = scr_array_buffer_from_bytes(b);
+  /* The value comes first: growing the handle scope can fail, and a creation
+   * that failed runs no finalizer, so the caller still owns `external_data`
+   * and frees it itself (Node's contract). Registering before the value
+   * existed ran the finalizer on that failure and freed the data twice. */
+  napi_status status = scr_napi_return_value(env, ab, result);
+  if (status != napi_ok) {
+    scr_bytes_release(b);
+    return status;
+  }
+  bool registered = scr_napi_register_bytes_finalizer(b, env, external_data, finalize_cb, NULL,
+                                                      finalize_hint);
   scr_bytes_release(b);
-  return scr_napi_return_value(env, ab, result);
+  if (!registered) return scr_napi_set_last_error(env, napi_generic_failure);
+  return scr_napi_clear_last_error(env);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_arraybuffer_info(napi_env env,
@@ -3915,13 +4134,19 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_external_sharedarrayb
   if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
   if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrBytes *b = scr_bytes_new_external_shared(external_data, byte_length);
-  if (!scr_napi_register_shared_finalizer(b->shared, finalize_cb, external_data, finalize_hint)) {
-    scr_bytes_release(b);
-    return scr_napi_set_last_error(env, napi_generic_failure);
-  }
   ScrDyn *sab = scr_array_buffer_from_bytes(b);
+  /* As above: the store's deleter is registered only once the value exists,
+   * so a failed creation leaves `external_data` to the caller. */
+  napi_status status = scr_napi_return_value(env, sab, result);
+  if (status != napi_ok) {
+    scr_bytes_release(b);
+    return status;
+  }
+  bool registered = scr_napi_register_shared_finalizer(b->shared, finalize_cb, external_data,
+                                                       finalize_hint);
   scr_bytes_release(b);
-  return scr_napi_return_value(env, sab, result);
+  if (!registered) return scr_napi_set_last_error(env, napi_generic_failure);
+  return scr_napi_clear_last_error(env);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_is_typedarray(napi_env env, napi_value value,
@@ -4080,13 +4305,18 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_external_buffer(
   if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrBytes *b = scr_bytes_from_external(data, length);
   b->is_buffer = true;
-  if (!scr_napi_register_bytes_finalizer(b, env, data, finalize_cb, NULL, finalize_hint)) {
-    scr_bytes_release(b);
-    return scr_napi_set_last_error(env, napi_generic_failure);
-  }
   ScrDyn *out = scr_dyn_new_bytes(b);
+  /* The finalizer is registered only once the value exists: a creation that
+   * failed runs none, so the caller still owns `data`. */
+  napi_status status = scr_napi_return_value(env, out, result);
+  if (status != napi_ok) {
+    scr_bytes_release(b);
+    return status;
+  }
+  bool registered = scr_napi_register_bytes_finalizer(b, env, data, finalize_cb, NULL, finalize_hint);
   scr_bytes_release(b);
-  return scr_napi_return_value(env, out, result);
+  if (!registered) return scr_napi_set_last_error(env, napi_generic_failure);
+  return scr_napi_clear_last_error(env);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_buffer_copy(napi_env env, size_t length,
@@ -6267,7 +6497,6 @@ static void scr_napi_teardown(void) {
   /* Every hook has run: the external buffers' finalizers come now, so a hook
    * that used an external buffer's storage saw it alive. */
   scr_napi_flush_bytes_finalizers();
-  scr_napi_bytes_dispose_hook = NULL;
   /* The addon's own finalizers come here too: every hook has run, so a
    * callback that reads the state a hook left sees it, and the instance
    * data's finalizer below still comes after them. Wrap, add_finalizer and
@@ -6280,15 +6509,19 @@ static void scr_napi_teardown(void) {
     scr_napi_run_finalize(f->env, f->finalize_cb, f->data, f->finalize_hint);
     free(f);
   }
-  for (size_t bucket = 0; bucket < SCR_NAPI_WRAP_BUCKETS; bucket++) {
-    while (scr_napi_bytes_wrap_buckets[bucket] != NULL) {
-      ScrNapiFinalizer *f = scr_napi_bytes_wrap_buckets[bucket];
-      scr_napi_unlink_bytes_record(f);
-      scr_napi_finalizer_release_ref(f);
-      scr_napi_run_finalize(f->env, f->finalize_cb, f->data, f->finalize_hint);
-      free(f);
-    }
+  /* A finalizer above can drop the last box and view over an ArrayBuffer, so
+   * its storage dies during this loop. The storage hook stays installed until
+   * the storage list is drained: with it disabled, that storage's record would
+   * be left in the index pointing at freed storage, and the drain below would
+   * follow those links twice (a double free). */
+  while (scr_napi_bytes_records != NULL) {
+    ScrNapiFinalizer *f = scr_napi_bytes_records;
+    scr_napi_unlink_finalizer(f);
+    scr_napi_finalizer_release_ref(f);
+    scr_napi_run_finalize(f->env, f->finalize_cb, f->data, f->finalize_hint);
+    free(f);
   }
+  scr_napi_bytes_dispose_hook = NULL;
   while (scr_napi_externals != NULL) {
     ScrNapiExternal *ext = scr_napi_externals;
     scr_napi_unlink_external(ext);
@@ -6297,6 +6530,10 @@ static void scr_napi_teardown(void) {
       scr_napi_run_finalize(ext->env, ext->finalize_cb, ext->data, ext->finalize_hint);
     }
   }
+  /* The references go, and with them the weak index that points at them: a
+   * weak reference's target is never released through a reference, so nothing
+   * here reports a disposal the index would have to answer. */
+  scr_napi_identity_clear(&scr_napi_weak_index);
   while (scr_napi_refs != NULL) {
     ScrNapiRef *r = scr_napi_refs;
     scr_napi_unlink_ref(r);
@@ -6311,6 +6548,8 @@ static void scr_napi_teardown(void) {
     scr_napi_unlink_type_tag(t);
     free(t);
   }
+  scr_napi_identity_clear(&scr_napi_tag_index);
+  scr_napi_identity_clear(&scr_napi_wrap_index);
   scr_napi_dispose_hook = NULL;
   scr_napi_weak_clear_hook = NULL;
   /* Then the functions that are still here. A function's finalize callback

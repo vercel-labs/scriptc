@@ -138,3 +138,15 @@ test("a finalizer added without a reference leaves the object's bucket on dispos
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe("");
 });
+
+test("a batch teardown finds each object's tag and finalizer by its identity", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["batch"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});
+
+test("clearing a batch of weak references visits each reference once", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["weakbatch"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});

@@ -165,6 +165,71 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+  "a batch of tagged and wrapped objects is torn down in linear time",
+  async () => {
+    // 20,000 objects, each tagged and wrapped, all dropped at once: every
+    // disposal finds that object's tag and finalizer by its address. A lookup
+    // that walks a registry of every record costs the batch's length per
+    // object (about 1.5 M record visits for this batch before the identity
+    // index), and the bound is generous enough for the sanitized lane.
+    const native = await execFileAsync(bin, [addon], {
+      timeout: 120_000,
+      env: { ...process.env, NAPI_FIXTURE_MODE: "tagged-batch", ASAN_OPTIONS: "detect_leaks=0" },
+    });
+    expect(native.stderr).toBe("");
+    const lines = native.stdout.trimEnd().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^p18 tagged disposed=20000 elapsed_ms=\d+$/);
+    expect(Number(/elapsed_ms=(\d+)$/.exec(lines[0]!)?.[1])).toBeLessThan(600);
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "a batch of weak references is cleared in linear time",
+  async () => {
+    // 20,000 weak references whose 20,000 targets all die together: the
+    // weak-clear hook finds each reference by its target. Walking every
+    // reference for every freed object is 400 M steps (seconds in this lane);
+    // the bound is generous enough for the sanitized lane's slower runs.
+    const native = await execFileAsync(bin, [addon], {
+      timeout: 120_000,
+      env: { ...process.env, NAPI_FIXTURE_MODE: "weak-batch", ASAN_OPTIONS: "detect_leaks=0" },
+    });
+    expect(native.stderr).toBe("");
+    const lines = native.stdout.trimEnd().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^p19 weak cleared=20000 elapsed_ms=\d+$/);
+    expect(Number(/elapsed_ms=(\d+)$/.exec(lines[0]!)?.[1])).toBeLessThan(600);
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "a buffer record leaves its storage's list as the storage dies at teardown",
+  async () => {
+    // Each wrap follows an ArrayBuffer's storage and the addon's strong
+    // references are the storages' last owners. An object finalizer drops
+    // them while the teardown runs its object finalizers, so every storage
+    // dies there: its record has to be unlinked then. With the storage hook
+    // already disabled, the record kept pointing at freed storage and the
+    // storage list's later drain followed it again, which the sanitizer lane
+    // reports as a double free. Each buffer's finalizer runs exactly once.
+    const native = await execFileAsync(bin, [addon], {
+      timeout: 120_000,
+      env: { ...process.env, NAPI_FIXTURE_MODE: "buffer-record", ASAN_OPTIONS: "detect_leaks=0" },
+    });
+    expect(native.stderr).toBe("");
+    expect(native.stdout.trimEnd().split("\n")).toEqual([
+      "p17 registered=4",
+      "p17 after-drop buffers=4",
+      "p17 records=4 finalizers=4",
+    ]);
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
   "an aborted threadsafe function outlives the producer that holds it",
   async () => {
     const native = await execFileAsync(bin, [addon], {

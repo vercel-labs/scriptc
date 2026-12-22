@@ -34,10 +34,10 @@ int main(int argc, char **argv) {
     scr_dyn_release(module);
     return 3;
   }
-  /* The external buffer case keeps the module alive: its buffer must outlive
-   * main so the teardown order is what the case measures. */
   const char *mode = getenv("NAPI_FIXTURE_MODE");
-  if (mode != NULL && strcmp(mode, "ext-order") == 0) {
+  /* These cases keep the module alive: their buffers must outlive main so the
+   * teardown order is what the case measures. */
+  if (mode != NULL && (strcmp(mode, "ext-order") == 0 || strcmp(mode, "buffer-record") == 0)) {
     static ScrDyn *kept;
     kept = module;
   } else {

@@ -546,17 +546,22 @@ static void check_weak_primitive_reference(void) {
   close_env(env);
 }
 
-/* Every tag entry the thread holds, counted through the identity index and
- * the teardown list: the two must name the same entries. */
+/* Every tag entry the thread holds, counted through the teardown list, and
+ * the longest chain the identity index files under one address: the two must
+ * name the same entries. */
 static size_t tagged_entries(size_t *longest_chain) {
   size_t total = 0, longest = 0;
-  for (size_t b = 0; b < SCR_NAPI_TYPE_TAG_BUCKETS; b++) {
+  for (ScrNapiTypeTagEntry *t = scr_napi_type_tags; t != NULL; t = t->next) {
     size_t chain = 0;
-    for (ScrNapiTypeTagEntry *t = scr_napi_type_tag_buckets[b]; t != NULL; t = t->bucket_next) {
-      if (scr_napi_type_tag_bucket(t->obj) != b) return SIZE_MAX;
+    bool found = false;
+    for (ScrNapiTypeTagEntry *walk =
+             (ScrNapiTypeTagEntry *)scr_napi_identity_find(&scr_napi_tag_index, t->obj);
+         walk != NULL; walk = walk->key_next) {
       chain++;
+      if (walk == t) found = true;
     }
-    total += chain;
+    if (!found) return SIZE_MAX;
+    total++;
     if (chain > longest) longest = chain;
   }
   *longest_chain = longest;
@@ -584,9 +589,9 @@ static void check_type_tag_index(void) {
         "a second tag on a tagged object is refused");
   size_t longest = 0;
   check(tagged_entries(&longest) == TAGGED, "the identity index holds one entry per tagged object");
-  /* 64 entries over 256 buckets keep the longest chain far below the list's
-   * length. A single chain would defeat the index. */
-  check(longest < 16, "the identity index keeps the entries in separate chains");
+  /* One tag per object, so every address's chain holds exactly its own entry:
+   * a longer chain would mean the index filed another object's tag here. */
+  check(longest == 1, "the identity index files each object's tag under its own address");
   size_t found = 0;
   for (size_t i = 0; i < tagged; i++) {
     ScrNapiTypeTagEntry *entry = scr_napi_find_type_tag((ScrDyn *)objects[i]);
@@ -713,12 +718,23 @@ static void check_wrap_reference_after_box_dies(void) {
   check(buffer_wrap_calls == 1, "the storage's disposal runs the wrap after its reference is gone");
 }
 
-/* A finalizer added without a result reference is filed in the object's
- * bucket; its disposal must unlink it even though it is not a wrap and has no
- * successor there, or the bucket keeps a freed record. */
+static int second_finalizer_calls;
+
+static void second_finalizer(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  second_finalizer_calls++;
+}
+
+/* A finalizer added without a result reference is filed under the object's
+ * address; its disposal must unlink it even though it is not a wrap and has no
+ * successor there, or the index keeps a freed record. A second finalizer on
+ * the same object is filed behind the first, and the disposal runs both. */
 static void check_added_finalizer_leaves_bucket(void) {
   static int native_object;
   buffer_wrap_calls = 0;
+  second_finalizer_calls = 0;
   ScrNapiEnv *env = open_env();
   check(env != NULL, "an env opens for the added finalizer");
   if (env == NULL) return;
@@ -728,13 +744,123 @@ static void check_added_finalizer_leaves_bucket(void) {
   check(napi_add_finalizer((napi_env)env, object, &native_object, buffer_wrap_finalize, NULL,
                            NULL) == napi_ok,
         "the finalizer is added without a reference");
-  check(scr_napi_wrap_buckets[scr_napi_wrap_bucket(key)] != NULL,
+  check(scr_napi_identity_find(&scr_napi_wrap_index, key) != NULL,
         "the finalizer is filed by the object's address");
+  check(napi_add_finalizer((napi_env)env, object, &second_finalizer_calls, second_finalizer, NULL,
+                           NULL) == napi_ok,
+        "a second finalizer is added to the same object");
+  check(((ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, key))->key_next != NULL,
+        "the second finalizer is chained behind the first");
   close_env(env);
   scr_collect_cycles();
-  check(buffer_wrap_calls == 1, "the object's disposal runs the added finalizer");
-  check(scr_napi_wrap_buckets[scr_napi_wrap_bucket(key)] == NULL,
-        "the object's disposal unlinks the recorded finalizer");
+  check(buffer_wrap_calls == 1 && second_finalizer_calls == 1,
+        "the object's disposal runs both added finalizers");
+  check(scr_napi_identity_find(&scr_napi_wrap_index, key) == NULL,
+        "the object's disposal unlinks every recorded finalizer");
+}
+
+/* A batch of tagged and wrapped objects is torn down one at a time, and each
+ * disposal must find that object's own records: a lookup that walks a registry
+ * of every record costs one visit per record, so the batch is quadratic. The
+ * identity index keeps the visits bounded whatever the batch holds. */
+static void check_batch_teardown_is_by_identity(void) {
+  enum { BATCH = 2000 };
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the batch");
+  if (env == NULL) return;
+  napi_type_tag tag = { UINT64_C(0x0000000100000002), UINT64_C(0x0000000300000004) };
+  static int native_object;
+  napi_value *objects = (napi_value *)calloc(BATCH, sizeof *objects);
+  bool matched_tag = false;
+  check(objects != NULL, "the batch allocates");
+  if (objects == NULL) return;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope((napi_env)env, &scope) == napi_ok, "the batch's scope opens");
+  size_t made = 0;
+  for (size_t i = 0; i < BATCH; i++) {
+    if (napi_create_object((napi_env)env, &objects[i]) != napi_ok) break;
+    if (napi_type_tag_object((napi_env)env, objects[i], &tag) != napi_ok) break;
+    if (napi_wrap((napi_env)env, objects[i], &native_object, buffer_wrap_finalize, NULL, NULL) !=
+        napi_ok)
+      break;
+    made++;
+  }
+  check(made == BATCH, "every object of the batch is tagged and wrapped");
+  /* Reaching one object's tag and one object's wrap costs a bounded number of
+   * index probes, not one per tagged object. */
+  scr_test_napi_counters_reset();
+  /* The first object tagged is the oldest record the thread holds, so a
+   * lookup that walks the registry visits the whole batch to reach it. */
+  check(napi_check_object_type_tag((napi_env)env, objects[0], &tag, &matched_tag) == napi_ok &&
+            matched_tag,
+        "the oldest tagged object answers its tag");
+  check(scr_napi_find_wrap((const ScrDyn *)objects[0]) != NULL,
+        "the oldest wrapped object answers its wrap");
+  check(scr_test_napi_identity_probes_get() < 64,
+        "reaching one object's records costs a bounded number of index probes");
+  check(scr_test_napi_record_visits_get() < 8,
+        "reaching one object's records reads no other object's record");
+  /* Dropping the whole batch disposes it object by object. Every disposal
+   * finds its own records, so the batch costs a bounded number of probes per
+   * object in total: a registry scan would cost the batch's length per
+   * object. */
+  buffer_wrap_calls = 0;
+  scr_test_napi_counters_reset();
+  napi_close_handle_scope((napi_env)env, scope);
+  check(buffer_wrap_calls == (int)BATCH, "every object's disposal runs its finalizer");
+  check(scr_test_napi_identity_probes_get() < (unsigned long long)BATCH * 64,
+        "the batch's teardown stays linear in the batch");
+  check(scr_test_napi_record_visits_get() < (unsigned long long)BATCH * 8,
+        "the batch's teardown reads each object's own record only");
+  check(scr_napi_type_tags == NULL && scr_napi_finalizers == NULL,
+        "the batch leaves no record behind");
+  free(objects);
+  close_env(env);
+}
+
+/* Weak references are found by their target when the target dies: clearing
+ * them all after the targets are gone visits each reference once, not every
+ * reference for every object. */
+static void check_weak_reference_batch(void) {
+  enum { WEAK = 2000 };
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the weak batch");
+  if (env == NULL) return;
+  napi_value *objects = (napi_value *)calloc(WEAK, sizeof *objects);
+  napi_ref *refs = (napi_ref *)calloc(WEAK, sizeof *refs);
+  check(objects != NULL && refs != NULL, "the weak batch allocates");
+  if (objects == NULL || refs == NULL) {
+    free(objects);
+    free(refs);
+    return;
+  }
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope((napi_env)env, &scope) == napi_ok, "the weak batch's scope opens");
+  size_t made = 0;
+  for (size_t i = 0; i < WEAK; i++) {
+    if (napi_create_object((napi_env)env, &objects[i]) != napi_ok) break;
+    if (napi_create_reference((napi_env)env, objects[i], 0, &refs[i]) != napi_ok) break;
+    made++;
+  }
+  check(made == WEAK, "every object of the weak batch has a weak reference");
+  scr_test_napi_counters_reset();
+  napi_close_handle_scope((napi_env)env, scope);
+  check(scr_test_napi_weak_visits_get() == WEAK,
+        "clearing the weak references visits each reference once");
+  check(scr_test_napi_identity_probes_get() < (unsigned long long)WEAK * 64,
+        "clearing the weak references stays linear in the batch");
+  bool cleared = true;
+  for (size_t i = 0; i < made; i++) {
+    napi_value got = (napi_value)(uintptr_t)1;
+    if (napi_get_reference_value((napi_env)env, refs[i], &got) != napi_ok || got != NULL)
+      cleared = false;
+  }
+  check(cleared, "every reference to a freed object answers nothing");
+  for (size_t i = 0; i < made; i++) napi_delete_reference((napi_env)env, refs[i]);
+  scr_collect_cycles();
+  free(objects);
+  free(refs);
+  close_env(env);
 }
 
 int main(int argc, char **argv) {
@@ -755,6 +881,8 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "properties") == 0) check_property_reads_stay_live();
   if (only == NULL || strcmp(only, "chain") == 0) check_queued_value_clears_weak_reference();
   if (only == NULL || strcmp(only, "peerref") == 0) check_finalizer_cannot_revive_peer();
+  if (only == NULL || strcmp(only, "batch") == 0) check_batch_teardown_is_by_identity();
+  if (only == NULL || strcmp(only, "weakbatch") == 0) check_weak_reference_batch();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

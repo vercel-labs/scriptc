@@ -19977,6 +19977,7 @@
           "tests/corpus/console-method-values.ts",
           "tests/corpus/console-native-value.js",
           "tests/corpus/console-object-value.ts",
+          "tests/corpus/console-table-dir-stored-members.ts",
           "tests/corpus/console-trace-output.cjs",
           "tests/corpus/stdout-patch-console-arguments.js",
           "tests/harness/console-trace.test.ts"
@@ -20141,7 +20142,8 @@
         "tests": [
           "tests/corpus/5096-console-assert-dir.ts",
           "tests/corpus/5095-console-count-group.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20195,7 +20197,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20223,7 +20226,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20286,7 +20290,8 @@
         "tests": [
           "tests/corpus/5096-console-assert-dir.ts",
           "tests/corpus/console-dir-show-hidden.ts",
-          "tests/corpus/5095-console-count-group.ts"
+          "tests/corpus/5095-console-count-group.ts",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20314,7 +20319,8 @@
         "tests": [
           "tests/corpus/5096-console-assert-dir.ts",
           "tests/corpus/console-dir-show-hidden.ts",
-          "tests/corpus/5095-console-count-group.ts"
+          "tests/corpus/5095-console-count-group.ts",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20377,7 +20383,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20405,7 +20412,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20433,7 +20441,8 @@
         "tests": [
           "tests/corpus/5095-console-count-group.ts",
           "tests/corpus/5098-console-time-warnings.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"
@@ -20530,7 +20539,8 @@
         "evidence": "compiler-feature:console.console.table",
         "tests": [
           "tests/corpus/5097-console-table.ts",
-          "tests/corpus/5099-console-methods-dynamic.cjs"
+          "tests/corpus/5099-console-methods-dynamic.cjs",
+          "tests/corpus/console-table-dir-stored-members.ts"
         ]
       },
       "anchorSource": "exact"

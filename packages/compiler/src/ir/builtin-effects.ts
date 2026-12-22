@@ -475,6 +475,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "insp.inspect",
   "insp.inspectValue",
   "insp.inspectDir",
+  "insp.bytesPlain",
   // A getter the walk invokes renders its result, and that rendering can
   // refuse (SC2020) exactly like the walk's own.
   "insp.accessorValue",

@@ -3941,6 +3941,7 @@ const FETCH_HOST_OBJECT_TYPE_SET: ReadonlySet<string> = new Set(FETCH_HOST_OBJEC
 const DOM_CHECKED_DYN_TYPE_SET: ReadonlySet<string> = new Set(DOM_CHECKED_DYN_TYPES);
 const STDLIB_DYN_HOST_OBJECT_NAMES: ReadonlySet<string> = new Set([
   "ArrayBuffer",
+  "AsyncDisposableStack",
   "BlockList",
   "BoundSocket",
   "Console",
@@ -6076,7 +6077,8 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     ((psym !== undefined && psymName === "Console") ||
       (psym !== undefined && psymName === "Disposable") ||
       (psym !== undefined && psymName === "AsyncDisposable") ||
-      (psym !== undefined && psymName === "DisposableStack")) &&
+      (psym !== undefined && psymName === "DisposableStack") ||
+      (psym !== undefined && psymName === "AsyncDisposableStack")) &&
     psym.declarations.some(
       (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
     )

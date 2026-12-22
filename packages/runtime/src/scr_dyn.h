@@ -299,6 +299,7 @@ typedef enum {
  * moved every tag added since the one before it into the pinned list at the
  * values it had, so this one starts at 137. */
 #define SCR_DYNH_NEW_TAGS(Y) \
+  Y(ASYNC_DISPOSABLE_STACK) \
   Y(NAPI_EXTERNAL) /* napi_create_external (scr_napi.c) */ \
   Y(WASM_EXCEPTION) \
   Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */ \
@@ -1415,6 +1416,7 @@ ScrDyn *scr_dyn_symbol_key_get(const ScrDyn *value, const ScrDyn *key, bool opti
  * and return NULL with the exception pending. */
 ScrDyn *scr_dyn_using_method(const ScrDyn *value, bool async);
 ScrDyn *scr_dyn_using_dispose(const ScrDyn *method, const ScrDyn *value);
+bool scr_dyn_using_sync_fallback(const ScrDyn *method);
 /* DisposableStack (scr_symbol.c). scr_disposable_stack_new answers a new
  * stack (+1). The use, adopt and defer calls borrow their operands, throw
  * Node's ReferenceError on a disposed stack and Node's TypeError on an
@@ -1426,8 +1428,18 @@ ScrDyn *scr_dyn_using_dispose(const ScrDyn *method, const ScrDyn *value);
 ScrDyn *scr_disposable_stack_new(void);
 bool scr_disposable_stack_is(const ScrDyn *value);
 bool scr_disposable_stack_use(const ScrDyn *stack, const ScrDyn *value);
+bool scr_disposable_callable(const ScrDyn *value);
 bool scr_disposable_stack_use_callback(const ScrDyn *stack, const ScrDyn *value, const ScrDyn *dispose);
 bool scr_disposable_stack_adopt(const ScrDyn *stack, const ScrDyn *value, const ScrDyn *on_dispose);
+ScrDyn *scr_async_disposable_stack_new(void);
+bool scr_async_disposable_stack_is(const ScrDyn *value);
+bool scr_async_disposable_stack_use(const ScrDyn *stack, const ScrDyn *value);
+bool scr_async_disposable_stack_use_callback(const ScrDyn *stack, const ScrDyn *value,
+                                             const ScrDyn *dispose);
+bool scr_async_disposable_stack_use_fallback(const ScrDyn *stack, const ScrDyn *value,
+                                             const ScrDyn *dispose);
+bool scr_async_disposable_stack_adopt(const ScrDyn *stack, const ScrDyn *value,
+                                      const ScrDyn *on_dispose);
 void scr_dyn_symbol_key_set(ScrDyn *value, ScrDyn *key, ScrDyn *stored);
 /* scr_dyn_obj_set_field for a symbol-keyed field of a class instance's
  * view: replaces the value whatever the attributes copied into the view.

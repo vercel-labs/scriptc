@@ -3759,7 +3759,8 @@ static ScrDyn *scr_dyn_seed_values(const ScrDyn *src) {
  * over a scr_dyn_iter_pack result (ARR by construction — the defensive
  * arms cover nothing reachable from that lowering). Never throw. */
 ScrDyn *scr_dyn_map_seed_entries(const ScrDyn *src) {
-  if (src->kind == SCR_DYN_ARR) return scr_dyn_retain((ScrDyn *)src);
+  if (src->kind == SCR_DYN_ARR && scr_dyn_seed_packs_natively(src))
+    return scr_dyn_retain((ScrDyn *)src);
   if (src->kind == SCR_DYN_NULL || src->kind == SCR_DYN_UNDEF) return scr_dyn_new_arr();
   if (src->kind == SCR_DYN_HANDLE && src->v.handle.tag == SCR_DYNH_MAP)
     return scr_native_map_pack(src->v.handle.ptr);
@@ -9340,6 +9341,7 @@ ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index) {
 
 SCR_TL const ScrEventRefHooks *scr_event_ref_hooks = NULL;
 SCR_TL const ScrEmitterRefHooks *scr_emitter_ref_hooks = NULL;
+SCR_TL const ScrEeAsyncScope *scr_ee_async_scope = NULL;
 
 /* d[index] for a numeric index without forming the key string (see the
  * header): dyn arrays answer in-range elements, and live array capsules
@@ -12237,6 +12239,9 @@ const ScrDynHandleOps *scr_dyn_handle_ops_of(const ScrDyn *d) {
   return scr_dyn_handle_ops(d->v.handle.tag);
 }
 
+/* Whether the owning unit stamped this tag's table, so a box can be made. */
+bool scr_dyn_handle_installed(ScrDynHandleTag tag) { return scr_dynh_ops[tag] != NULL; }
+
 /* A value handed to an error path need not be heap-managed: the net port
  * validators and DNS setServers build a zero-initialised stack ScrDyn to
  * describe a number. Its refcount is 0, so retaining and releasing it would
@@ -12743,6 +12748,7 @@ ScrDyn *scr_dyn_new_handle(void *h, ScrDynHandleTag tag) {
       tag == SCR_DYNH_CLOSE_EVENT || tag == SCR_DYNH_WEAK_MAP ||
       tag == SCR_DYNH_WEAK_SET ||
       tag == SCR_DYNH_WORKER || tag == SCR_DYNH_MESSAGE_PORT || tag == SCR_DYNH_DISPOSABLE_STACK ||
+      tag == SCR_DYNH_ASYNC_DISPOSABLE_STACK ||
       tag == SCR_DYNH_ASYNC_HOOK ||
       tag == SCR_DYNH_ASYNC_RESOURCE ||
       /* node:sqlite objects are collector nodes: their traces reach the
@@ -30754,7 +30760,12 @@ static int scr_weak_key(const ScrDyn *key, void **ptr, unsigned *kind) {
         key->v.handle.tag != SCR_DYNH_MAP && key->v.handle.tag != SCR_DYNH_SET &&
         key->v.handle.tag != SCR_DYNH_INTL_NUMBER_FORMAT && key->v.handle.tag != SCR_DYNH_INTL_DATE_TIME_FORMAT &&
         key->v.handle.tag != SCR_DYNH_INTL_LIST_FORMAT &&
-        key->v.handle.tag != SCR_DYNH_NET_SOCKET && key->v.handle.tag != SCR_DYNH_NET_SERVER) return -1;
+        /* A WebSocket is the object a program keys per-connection state by:
+         * its handle names the socket's collector node, which traces its
+         * listeners and frees through scr_cyc_free, so its entries end with
+         * the socket like a net.Socket's. */
+        key->v.handle.tag != SCR_DYNH_NET_SOCKET && key->v.handle.tag != SCR_DYNH_NET_SERVER &&
+        key->v.handle.tag != SCR_DYNH_WEBSOCKET) return -1;
     *ptr = key->v.handle.ptr; *kind = 4 + key->v.handle.tag; return 1;
   case SCR_DYN_TYPED_REF:
     if (!key->v.typed_ref.observed) return -1;
@@ -31954,37 +31965,73 @@ bool scr_weak_ref_is(const ScrDyn *value) {
   return value->kind == SCR_DYN_HANDLE && value->v.handle.tag == SCR_DYNH_WEAK_REF;
 }
 
+static bool scr_from_entries_put(ScrDyn *result, ScrDyn *value) {
+  ScrDyn *entry = scr_dyn_map_seed_entry(value);
+  if (!entry) return false;
+  ScrDyn *key = scr_dyn_entry_read(entry, 0);
+  ScrDyn *read = scr_exc_pending() ? NULL : scr_dyn_entry_read(entry, 1);
+  scr_dyn_release(entry);
+  if (read && key && key->kind == SCR_DYN_SYMBOL) {
+    scr_dyn_symbol_key_set(result, key, read);
+    scr_dyn_release(key);
+    scr_dyn_release(read);
+    return !scr_exc_pending();
+  }
+  ScrStr *name = read ? scr_dyn_property_key(key) : NULL;
+  scr_dyn_release(key);
+  if (name && !scr_exc_pending()) {
+    scr_dyn_obj_set(result, name->data, name->len, read);
+  } else {
+    scr_dyn_release(read);
+  }
+  scr_str_release(name);
+  return !scr_exc_pending();
+}
+
 ScrDyn *scr_dyn_from_entries(ScrDyn *seed) {
   if (seed->kind == SCR_DYN_UNDEF || seed->kind == SCR_DYN_NULL) {
     static const char message[] = "undefined is not iterable";
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
     return NULL;
   }
-  ScrDyn *entries = scr_dyn_map_seed_entries(seed);
-  if (!entries) return NULL;
   ScrDyn *result = scr_dyn_new_obj();
+  if (!scr_dyn_seed_packs_natively(seed)) {
+    ScrDyn *iterator = scr_dyn_iterator(seed, NULL);
+    if (iterator == NULL) {
+      scr_dyn_release(result);
+      return NULL;
+    }
+    ScrDyn *next = scr_iterator_member(iterator, "next", 4);
+    bool done = next == NULL;
+    for (bool ok = next != NULL; ok && !done;) {
+      ScrDyn *value = scr_ih_step(iterator, next, &done);
+      if (!value) {
+        ok = false;
+        break;
+      }
+      if (done) {
+        scr_dyn_release(value);
+        break;
+      }
+      ok = scr_from_entries_put(result, value);
+      scr_dyn_release(value);
+    }
+    if (!done) scr_ih_close(iterator, true);
+    if (next) scr_dyn_release(next);
+    scr_dyn_release(iterator);
+    if (scr_exc_pending()) {
+      scr_dyn_release(result);
+      return NULL;
+    }
+    return result;
+  }
+  ScrDyn *entries = scr_dyn_map_seed_entries(seed);
+  if (!entries) {
+    scr_dyn_release(result);
+    return NULL;
+  }
   for (size_t i = 0; i < entries->v.arr.len; i++) {
-    ScrDyn *entry = scr_dyn_map_seed_entry(entries->v.arr.items[i]);
-    if (!entry) break;
-    ScrDyn *key = scr_dyn_entry_read(entry, 0);
-    ScrDyn *value = scr_exc_pending() ? NULL : scr_dyn_entry_read(entry, 1);
-    scr_dyn_release(entry);
-    if (value && key && key->kind == SCR_DYN_SYMBOL) {
-      scr_dyn_symbol_key_set(result, key, value);
-      scr_dyn_release(key);
-      scr_dyn_release(value);
-      if (scr_exc_pending()) break;
-      continue;
-    }
-    ScrStr *name = value ? scr_dyn_property_key(key) : NULL;
-    scr_dyn_release(key);
-    if (name && !scr_exc_pending()) {
-      scr_dyn_obj_set(result, name->data, name->len, value); /* takes value */
-    } else {
-      scr_dyn_release(value);
-    }
-    scr_str_release(name);
-    if (scr_exc_pending()) break;
+    if (!scr_from_entries_put(result, entries->v.arr.items[i])) break;
   }
   scr_dyn_release(entries);
   if (scr_exc_pending()) { scr_dyn_release(result); return NULL; }
@@ -32998,7 +33045,8 @@ fail:
 }
 
 ScrDyn *scr_dyn_destructure_rest(const ScrDyn *src, const ScrStr *msg) {
-  bool packs = src->kind == SCR_DYN_ARR || src->kind == SCR_DYN_STR || src->kind == SCR_DYN_BYTES ||
+  bool packs = (src->kind == SCR_DYN_ARR && scr_dyn_seed_packs_natively(src)) ||
+    src->kind == SCR_DYN_STR || src->kind == SCR_DYN_BYTES ||
     (src->kind == SCR_DYN_HANDLE && scr_dyn_handle_ops_of(src)->iter_pack) ||
     (src->kind == SCR_DYN_TYPED_REF && !scr_dyn_iterates_by_protocol(src));
   return packs ? scr_dyn_iter_pack(src, msg) : scr_dyn_iter_steps(src, msg, 0, true);
@@ -33122,12 +33170,14 @@ static bool scr_native_iterator_packs(const ScrDyn *seed) {
  * iterator's source. */
 bool scr_dyn_seed_packs_natively(const ScrDyn *seed) {
   if (seed->kind == SCR_DYN_STR || seed->kind == SCR_DYN_BYTES) return true;
-  if (seed->kind == SCR_DYN_ARR) return !seed->v.arr.presence;
+  if (seed->kind == SCR_DYN_ARR)
+    return !seed->v.arr.presence && scr_dyn_array_iterator_has_builtin_next();
   if (seed->kind == SCR_DYN_TYPED_REF) {
     if (scr_dyn_iterates_by_protocol(seed)) return false;
     /* A live compiled array reads a hole through the materialized view's
      * prototype chain, as an array iterator over it does. */
-    if (scr_dyn_typed_ref_array_ops(seed)) return !scr_arr_has_states(seed->v.typed_ref.ptr);
+    if (scr_dyn_typed_ref_array_ops(seed))
+      return !scr_arr_has_states(seed->v.typed_ref.ptr) && scr_dyn_array_iterator_has_builtin_next();
     return true;
   }
   if (seed->kind != SCR_DYN_HANDLE) return false;

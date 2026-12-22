@@ -47,3 +47,40 @@ console.log("ok");
     "SC1090 a constructor signature whose return type is not the instance type",
   );
 });
+
+test("a bounded import of an extensionless path reaches no file", async () => {
+  // Node resolves a computed value by its exact path: "./library" names no
+  // file, so the load rejects and the erased import stays the only edge.
+  const result = await compiled(`import type { Client } from "./library.js";
+export type Contract = Client;
+
+const target = "./library";
+
+function load(name: string) {
+  return import(name);
+}
+
+await load(target);
+console.log("ok");
+`);
+  expect(result.ok, JSON.stringify(result.errors)).toBe(true);
+});
+
+test("a bounded import of the exact path keeps the JavaScript refusal", async () => {
+  const result = await compiled(`import type { Client } from "./library.js";
+export type Contract = Client;
+
+const target = "./library.js";
+
+function load(name: string) {
+  return import(name);
+}
+
+await load(target);
+console.log("ok");
+`);
+  expect(result.ok).toBe(false);
+  expect(result.errors.join("\n")).toContain(
+    "SC1090 a constructor signature whose return type is not the instance type",
+  );
+});

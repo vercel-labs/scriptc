@@ -8645,10 +8645,22 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
   const resolveRuntimeEdge = (
     sf: ts.SourceFile,
     spec: string,
-    resolutionKind?: "import" | "require",
-  ): ts.SourceFile | null =>
-    resolveImport7(program, sf, spec, resolutionKind, false) ??
-    npmStaticDepSf7(program, sf, spec, resolutionKind);
+    resolutionKind?: "import" | "require" | "bounded",
+  ): ts.SourceFile | null => {
+    // A bounded computed-import value names its module at run time, so it
+    // follows Node's exact-file resolution: the lookup lowering makes for the
+    // same value (lower-modules.ts), with no TypeScript extension or
+    // directory fallback. Null means the load rejects, not that the file is
+    // reached.
+    if (resolutionKind === "bounded") {
+      const path = resolveNodeRuntimeModule(sf.fileName, spec);
+      return path === null ? null : (program.getSourceFile(path) ?? null);
+    }
+    return (
+      resolveImport7(program, sf, spec, resolutionKind, false) ??
+      npmStaticDepSf7(program, sf, spec, resolutionKind)
+    );
+  };
   const typeOnlyFiles = typeOnlyReachedFiles(
     program,
     entry,

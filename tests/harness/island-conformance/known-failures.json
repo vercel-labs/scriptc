@@ -195,18 +195,6 @@
       "signature": "L0 template \"plain {bold bold} {red.underline both} , 0\""
     }
   },
-  "npm/chalk5": {
-    "island:chalk": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/chalk5-builder": {
-    "island:chalk": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "npm/cjs-exports-accessor-twice": {
     "island:marker": {
       "category": "stdout",

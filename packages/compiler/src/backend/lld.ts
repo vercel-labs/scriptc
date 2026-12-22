@@ -73,6 +73,22 @@ export function lldFallbackWarning(reason: string): string {
   );
 }
 
+/** Why a link that carries the profile's function layout cannot fall back to
+ * the driver's default linker, or null when it carries no layout. The layout
+ * reaches lld through `--symbol-ordering-file`; a driver's own linker lays the
+ * functions out in its own order, so the executable would no longer match the
+ * profile it was built from and the profile check would blame the wrong thing
+ * long after the real failure. A link without a layout keeps the fallback. */
+export function lldLayoutFailure(reason: string, layout: boolean): string | null {
+  if (!layout) return null;
+  return (
+    `the link could not apply the profile's function layout (${reason}); ` +
+    "a build laid out without it would not match the profile the compiler was optimized with, " +
+    "so the link stops here instead of falling back to the driver's default linker — " +
+    "install lld, set SCRIPTC_LINKER, or unset SCRIPTC_NATIVE_PROFILE_USE to link without a layout"
+  );
+}
+
 /** The line of a link failure that names lld, or the first line, for a
  * one-line warning. */
 export function lldFailureLine(detail: string): string {

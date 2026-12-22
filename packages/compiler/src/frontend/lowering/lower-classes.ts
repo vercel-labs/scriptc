@@ -1254,11 +1254,13 @@ export interface ClassInfo {
    * Symbol(limit) spelling. Inherited entries are seeded from the base.
    * Absent on builtin classes and classes with no symbol-keyed fields. */
   symbolFields?: Map<ClassSymbolIdentity, string>;
-  /** The module binding each symbol-keyed field's key was read from, by
-   * identity: the class statement evaluates that binding, so a cycle check
-   * for it goes at the statement (markCycleEarlyBindings). A key written as
-   * `Symbol.for("...")` in place reads no binding and has no entry. */
-  symbolFieldBindings?: Map<ClassSymbolIdentity, ts.Symbol>;
+  /** The module bindings the symbol-keyed fields' keys were read from, by
+   * identity: the class statement evaluates those bindings, so a cycle check
+   * for each goes at the statement (markCycleEarlyBindings). Two fields can
+   * name one registered identity through different keys, and each of them
+   * reads its own binding. A key written as `Symbol.for("...")` in place
+   * reads no binding and adds no entry. */
+  symbolFieldBindings?: Map<ClassSymbolIdentity, ts.Symbol[]>;
   /** Stable symbol keys for computed instance methods. */
   symbolMethods?: Map<ClassSymbolIdentity, string>;
   /** GENERIC class FAMILY (`class Box<T>` itself): the synthetic,
@@ -3524,10 +3526,22 @@ export function collectClassShapeInner(
     const symbolFields = new Map<ClassSymbolIdentity, string>();
     if (base?.symbolFields)
       for (const [symbol, name] of base.symbolFields) symbolFields.set(symbol, name);
-    const symbolFieldBindings = new Map<ClassSymbolIdentity, ts.Symbol>();
+    const symbolFieldBindings = new Map<ClassSymbolIdentity, ts.Symbol[]>();
     if (base?.symbolFieldBindings)
-      for (const [symbol, binding] of base.symbolFieldBindings)
-        symbolFieldBindings.set(symbol, binding);
+      for (const [symbol, bindings] of base.symbolFieldBindings)
+        symbolFieldBindings.set(symbol, [...bindings]);
+    /** Records the binding a symbol-keyed field's key read: every field of
+     * the identity counts, so a later field with a key of its own gets the
+     * TDZ check the first one's key would have carried. */
+    const noteSymbolFieldBinding = (
+      identity: ClassSymbolIdentity,
+      binding: ts.Symbol | undefined,
+    ): void => {
+      if (binding === undefined) return;
+      const bindings = symbolFieldBindings.get(identity);
+      if (bindings === undefined) symbolFieldBindings.set(identity, [binding]);
+      else if (!bindings.includes(binding)) bindings.push(binding);
+    };
     const symbolMethods = new Map<ClassSymbolIdentity, string>();
     if (base?.symbolMethods)
       for (const [symbol, name] of base.symbolMethods) symbolMethods.set(symbol, name);
@@ -4392,8 +4406,7 @@ export function collectClassShapeInner(
             });
           }
           if (symbolKey) {
-            if (!symbolFields.has(symbolKey.identity) && symbolKey.sym !== undefined)
-              symbolFieldBindings.set(symbolKey.identity, symbolKey.sym);
+            noteSymbolFieldBinding(symbolKey.identity, symbolKey.sym);
             symbolFields.set(symbolKey.identity, fieldName);
           }
           continue;
@@ -6164,8 +6177,7 @@ export function collectClassShapeInner(
             if (base && lowerer.dynConvertible(type)) type = DYN;
             fields.set(fieldName, type);
             if (key) {
-              if (!symbolFields.has(key.identity) && key.sym !== undefined)
-                symbolFieldBindings.set(key.identity, key.sym);
+              noteSymbolFieldBinding(key.identity, key.sym);
               symbolFields.set(key.identity, fieldName);
             }
             fieldOrder.push({ name: fieldName, type, initializer: undefined });

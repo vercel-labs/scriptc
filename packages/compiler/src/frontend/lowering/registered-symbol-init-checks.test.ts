@@ -104,3 +104,35 @@ export function start(): string {
   });
   expect(names).not.toContain("OTHER");
 });
+
+test("one class's two fields keep the checks of both keys they read", async () => {
+  // Both fields fold the same registry entry, but each reads a binding of its
+  // own: `OTHER` is initialized here and `KEY` is still in b's temporal dead
+  // zone, so the class statement has to check both. Recording only the first
+  // field's binding drops the check that throws in Node.
+  const names = await lowered({
+    "main.ts": MAIN,
+    "a.ts": `import { KEY } from "./b.ts";
+
+const OTHER = Symbol.for("dup.fields");
+
+class Holder {
+  [OTHER] = "early";
+  [KEY] = "value";
+}
+
+export function build(): string {
+  return new Holder()[KEY] as string;
+}
+`,
+    "b.ts": `import { build } from "./a.ts";
+
+export const KEY = Symbol.for("dup.fields");
+
+export function start(): string {
+  return build();
+}
+`,
+  });
+  expect(names).toContain("KEY");
+});

@@ -232,17 +232,16 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
         info.base.symbolFields.has(identity)
       )
         continue;
-      // A registry identity is a string, but the field still READ the binding
-      // this class's key spelled: an imported `Symbol.for` binding, or a class
-      // whose static table holds it. That binding's TDZ check runs at the
-      // class statement, as a symbol identity's does. The class's own binding
-      // is the read this fold replaces: checking every binding of the entry
-      // here instead would put each one on every class that names the entry,
-      // and N cyclic bindings with N classes then hold N² checks.
+      // A registry identity is a string, but each field still READ the binding
+      // its own key spelled: an imported `Symbol.for` binding, or a class
+      // whose static table holds it. Each of those bindings gets its TDZ check
+      // at the class statement, as a symbol identity's does. The bindings are
+      // the ones this class's fields read, never every binding of the entry:
+      // that would put each one on every class that names the entry, and N
+      // cyclic bindings with N classes then hold N² checks.
       const spelled =
-        typeof identity === "string" ? info.symbolFieldBindings?.get(identity) : undefined;
-      const declared: readonly ts.Symbol[] =
-        typeof identity === "string" ? (spelled === undefined ? [] : [spelled]) : [identity];
+        typeof identity === "string" ? (info.symbolFieldBindings?.get(identity) ?? []) : [];
+      const declared: readonly ts.Symbol[] = typeof identity === "string" ? spelled : [identity];
       for (const symbol of declared) {
         const global = lowerer.globalsBySymbol.get(symbol);
         if (global === undefined) continue;

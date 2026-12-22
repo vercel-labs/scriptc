@@ -1201,6 +1201,9 @@ function publicDetail(tier, signature) {
         ? "Implemented by the node:http server lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http server subset.";
     }
+    if (source === "compiler-feature:http2.'unknownProtocol'") {
+      return "Implemented by the node:http2 secure server: the event fires for a handshake whose ALPN names no protocol the server speaks, before the program's own 'secureConnection' listeners.";
+    }
     if (source === "compiler-feature:http2.http2session.state" && tier.status === "partial") {
       return "Implemented for the documented node:http2 subset; its window fields do not reflect local resizing yet.";
     }
@@ -1211,6 +1214,9 @@ function publicDetail(tier, signature) {
     }
     if (source.startsWith("compiler-feature:tty.")) {
       return "The stdin terminal's mode: setRawMode applies libuv's raw ('raw') and binary-safe I/O ('io') termios states, and rawMode reports the mode the last call left, undefined on a pipe.";
+    }
+    if (source.startsWith("compiler-feature:diagnostics_channel.")) {
+      return "Published where Node publishes it, with the objects the program itself holds, whenever the channel has a subscriber; differential corpus programs pin the order and the payloads under Node, and the notes record where a shape stays outside that parity.";
     }
     return "Implemented for the documented scriptc module-loader subset.";
   }

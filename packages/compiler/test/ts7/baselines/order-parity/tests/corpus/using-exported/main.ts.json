@@ -1,0 +1,10 @@
+{
+ "order": [
+  "<repo>/tests/corpus/using-exported/resources.ts",
+  "<repo>/tests/corpus/using-exported/default-export.ts",
+  "<repo>/tests/corpus/using-exported/await-export.ts",
+  "<repo>/tests/corpus/using-exported/type-export.ts",
+  "<repo>/tests/corpus/using-exported/main.ts"
+ ],
+ "diags": []
+}

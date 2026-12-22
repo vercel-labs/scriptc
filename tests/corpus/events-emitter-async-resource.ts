@@ -221,6 +221,12 @@ pending.emitDestroy();
 queueMicrotask(() => order.push("microtask"));
 process.nextTick(() => order.push("nextTick"));
 setImmediate(() => order.push("immediate"));
-await new Promise((resolve) => setTimeout(resolve, 5));
+await new Promise<void>((resolve) => {
+  const check = () => {
+    if (order.includes("destroy") && order.includes("immediate")) resolve();
+    else setImmediate(check);
+  };
+  setImmediate(check);
+});
 destroyHook.disable();
 console.log("repeated emitDestroy:", order.join(" "));

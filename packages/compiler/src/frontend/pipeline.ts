@@ -87,6 +87,7 @@ import { THREADS_MODULE } from "./threads-import.js";
 import { NODE_API_MODULE } from "./node-api-import.js";
 import { erasedTypeOnlyImport } from "./type-only-imports.js";
 import { EXPERIMENTAL_MODULE } from "./experimental-import.js";
+import { FS_DIR_MODULE } from "./fs-dir-import.js";
 import { readProjectConfig } from "../project-config.js";
 import { recordFrontendIslandReads, setFrontendIslands } from "../node-islands/boundary.js";
 import { typePatchDiagnostics } from "./type-patches/layer.js";
@@ -561,6 +562,7 @@ function detectAutoPackages(
         spec === CONTRACT_TYPES_MODULE ||
         spec === THREADS_MODULE ||
         spec === EXPERIMENTAL_MODULE ||
+        spec === FS_DIR_MODULE ||
         spec === NODE_API_MODULE
       )
         continue;

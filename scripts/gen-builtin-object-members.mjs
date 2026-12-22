@@ -176,6 +176,9 @@ const lab = vm.runInNewContext(`(() => {
     iterate: (v) => {
       for (const x of v) break;
     },
+    iterateAsync: (v) => (async () => {
+      for await (const x of v) break;
+    })(),
     await: (v) => (async () => {
       await v;
     })(),

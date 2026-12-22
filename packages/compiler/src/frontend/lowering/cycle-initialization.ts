@@ -730,11 +730,15 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
       return ts.isCallExpression(parent) && parent.expression === node && !parent.questionDotToken;
     }
   };
-  const calledSymbolsOf = (expr: ts.Expression): ts.Symbol[] => {
-    const symbols: ts.Symbol[] = [];
-    ts.walkPreorder(expr, (node) => {
+  /** The calls a subtree makes, collecting the answer into `symbols`. */
+  const collectCalls = (root: ts.Node, symbols: ts.Symbol[]): void => {
+    ts.walkPreorder(root, (node) => {
       cycleReturnWalk++;
-      if (node !== expr && ts.isFunctionLike(node)) return calledAtOnce(node) ? undefined : "skip";
+      if (node !== root && ts.isFunctionLike(node)) {
+        if (!calledAtOnce(node)) return "skip";
+        for (const symbol of callSymbolsOfFunction(node)) symbols.push(symbol);
+        return "skip";
+      }
       if (ts.isCallExpression(node)) {
         const callee = withoutParenthesesTypeWrappers(node.expression);
         if (ts.isIdentifier(callee)) {
@@ -744,6 +748,27 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
       }
       return undefined;
     });
+  };
+  /** The calls one function's own subtree makes. Memoized per function: a
+   * nested immediately-invoked function runs at the return that calls it, so
+   * its body is walked, but only once however deep the nesting goes — walking
+   * every level's whole subtree made N nested immediately-invoked functions
+   * cost Θ(N²). */
+  const bodyCalls = new Map<ts.Node, ts.Symbol[]>();
+  const callSymbolsOfFunction = (fn: ts.Node): ts.Symbol[] => {
+    const cached = bodyCalls.get(fn);
+    if (cached !== undefined) return cached;
+    // A function that immediately invokes itself reaches its own answer before
+    // this one exists: it contributes nothing the caller does not walk anyway.
+    bodyCalls.set(fn, []);
+    const symbols: ts.Symbol[] = [];
+    collectCalls(fn, symbols);
+    bodyCalls.set(fn, symbols);
+    return symbols;
+  };
+  const calledSymbolsOf = (expr: ts.Expression): ts.Symbol[] => {
+    const symbols: ts.Symbol[] = [];
+    collectCalls(expr, symbols);
     return symbols;
   };
   const callersOfSymbol = new Map<ts.Symbol, ts.SignatureDeclaration[]>();

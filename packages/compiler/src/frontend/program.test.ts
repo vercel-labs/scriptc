@@ -10,6 +10,7 @@ import {
   loadProgram,
   makeCycleAdmission,
   moduleEarlyBindings,
+  takeModuleOrderKeyBuilds,
   type CycleEdge,
 } from "./program-node.js";
 import * as ts from "./ts7/ast.js";
@@ -724,6 +725,29 @@ test.for([
     expect(checkPreflight(load)).toEqual([]);
     const found = moduleEarlyBindings(load.program, load.moduleOrder);
     expect(found.map((binding) => binding.name.text).sort()).toEqual([...early]);
+  } finally {
+    load.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a second lookup with the same module order builds no new key", () => {
+  // One compile asks for the early bindings from every lowering pass and once
+  // per class it asks about. The memo answers by input identity first, so the
+  // whole module order is read into a key once; comparing names again for each
+  // question made a program of N classes and M modules pay N·M.
+  const directory = mkdtempSync(
+    join(process.platform === "win32" ? tmpdir() : "/tmp", "scriptc-module-key-"),
+  );
+  writeFileSync(join(directory, "main.ts"), "export const value = 1;\nexport {};\n");
+  const load = loadProgram(join(directory, "main.ts"));
+  try {
+    expect(checkPreflight(load)).toEqual([]);
+    takeModuleOrderKeyBuilds();
+    moduleEarlyBindings(load.program, load.moduleOrder);
+    expect(takeModuleOrderKeyBuilds()).toBe(1);
+    for (let at = 0; at < 5; at++) moduleEarlyBindings(load.program, load.moduleOrder);
+    expect(takeModuleOrderKeyBuilds()).toBe(0);
   } finally {
     load.dispose();
     rmSync(directory, { recursive: true, force: true });

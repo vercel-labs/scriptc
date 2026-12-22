@@ -7249,14 +7249,28 @@ export function cycleEarlyBindings(
 ): CycleEarlyBinding[] {
   const exact = program.analysis.exactCycleMembers;
   if (exact.size === 0) return [];
-  // Every lowering pass of one compile asks with the same inputs.
-  const key = `${entry.fileName}\0${order.map((sf) => sf.fileName).join("\0")}\0${singleRoot}`;
+  // Every lowering pass of one compile asks with the same inputs, as the same
+  // objects: their identity answers before the key is built.
   const memo = program.analysis.cycleEarlyBindings;
-  if (memo !== null && memo.key === key) return memo.bindings;
+  if (
+    memo !== null &&
+    memo.entry === entry &&
+    memo.order === order &&
+    memo.singleRoot === singleRoot
+  )
+    return memo.bindings;
+  moduleOrderKeyBuilds++;
+  const key = `${entry.fileName}\0${order.map((sf) => sf.fileName).join("\0")}\0${singleRoot}`;
+  if (memo !== null && memo.key === key) {
+    memo.entry = entry;
+    memo.order = order;
+    memo.singleRoot = singleRoot;
+    return memo.bindings;
+  }
   const bindings = computeCycleEarlyBindings7(program, entry, order, singleRoot, exact);
   const classes = new Set<ts.Symbol>();
   for (const binding of bindings) if (binding.kind === "class") classes.add(binding.symbol);
-  program.analysis.cycleEarlyBindings = { key, bindings, classes };
+  program.analysis.cycleEarlyBindings = { key, entry, order, singleRoot, bindings, classes };
   return bindings;
 }
 
@@ -7827,20 +7841,41 @@ function cycleReachedDeferredReferences7(
  * position is reachable before the declaration ran, so modules that call
  * nothing early report nothing. Bindings of exactly-initialized cycles are
  * covered by cycleEarlyBindings. */
+/* Test-only: how many times a memo key was built from a whole module order.
+ * The memo answers by input identity first, so one compile builds each key
+ * once however many per-class questions it asks; a scaling test reads this
+ * count instead of timing the compile. */
+let moduleOrderKeyBuilds = 0;
+
+/** The module-order keys built since the last read. */
+export function takeModuleOrderKeyBuilds(): number {
+  const count = moduleOrderKeyBuilds;
+  moduleOrderKeyBuilds = 0;
+  return count;
+}
+
 export function moduleEarlyBindings(
   program: ts.Program,
   order: readonly ts.SourceFile[],
 ): CycleEarlyBinding[] {
-  const key = order.map((sf) => sf.fileName).join("\0");
   const memo = program.analysis.moduleEarlyBindings;
-  if (memo !== null && memo.key === key) return memo.bindings;
+  // One compile passes the same module-order array to every lookup, so its
+  // identity answers first: a per-class lookup used to rebuild the whole
+  // file-name key, which made a program of N classes and M modules cost N·M.
+  if (memo !== null && memo.order === order) return memo.bindings;
+  moduleOrderKeyBuilds++;
+  const key = order.map((sf) => sf.fileName).join("\0");
+  if (memo !== null && memo.key === key) {
+    memo.order = order;
+    return memo.bindings;
+  }
   const exact = program.analysis.exactCycleMembers;
   const out: CycleEarlyBinding[] = [];
   for (const sf of order) {
     if (sf.isDeclarationFile || exact.has(sf)) continue;
     for (const binding of moduleEarlyBindingsOf7(program, sf, order)) out.push(binding);
   }
-  program.analysis.moduleEarlyBindings = { key, bindings: out };
+  program.analysis.moduleEarlyBindings = { key, order, bindings: out };
   return out;
 }
 

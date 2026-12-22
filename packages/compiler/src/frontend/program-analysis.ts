@@ -12,6 +12,13 @@ import type { CycleEarlyBinding } from "./program.js";
 /** Early bindings computed for one module order of a program. */
 export interface EarlyBindingsMemo {
   key: string;
+  /** The inputs the answer was computed from. One compile passes the same
+   * entry and module-order array to every lookup, so their identity answers
+   * the memo without rebuilding a key from every file name; a per-class
+   * question used to pay the whole module order each time. */
+  order?: readonly SourceFile[];
+  entry?: SourceFile;
+  singleRoot?: boolean;
   bindings: CycleEarlyBinding[];
   /** The class bindings among `bindings`, for membership without walking the
    * array (a static symbol-key fold asks once per computed key). */

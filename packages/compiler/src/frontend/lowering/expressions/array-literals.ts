@@ -27,7 +27,7 @@ import {
   typeEquals,
 } from "../../../ir/ir.js";
 import { isJsSourceFile, locOf } from "../../program.js";
-import { underConstAssertion, unitOnlyUnion } from "../../type-mapper.js";
+import { jsTypeHoldsClassval, underConstAssertion, unitOnlyUnion } from "../../type-mapper.js";
 import { dateJsonType, isDateJsonSource } from "../builtins/dates.js";
 import { npmStaticPackageOfPath } from "../../npm-static.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
@@ -179,38 +179,6 @@ export function jsArrayHoldsRawValue(lowerer: Lowerer, expr: ts.Expression): boo
       !ts.isOmittedExpression(element) &&
       jsValueStorageIsRaw(lowerer, ts.isSpreadElement(element) ? element.expression : element),
   );
-}
-
-/** `derived` is `base` or extends it (`class Dog extends Animal`). */
-function classIsOrExtends(lowerer: Lowerer, derived: string, base: string): boolean {
-  for (let info = lowerer.classes.get(derived) ?? null; info; info = info.base) {
-    if (info.def.name === base) return true;
-  }
-  return false;
-}
-
-/** A JavaScript array literal whose inferred element type spells ONE class
- * constructor while the literal names a constructor that type REJECTS
- * (`const classes = [A, B]`: tsc's best common type is the first element's
- * `typeof A`). The literal is a fresh array of every constructor it names,
- * so a file-scope binding holds the checked-dynamic array: the spelled
- * element type would check each element against A's class key and reject B
- * at module init. A subclass element keeps the spelled class's layout —
- * the class value dispatch already accepts it, and its static element type
- * gives the better diagnostics — so only a rejected element counts. */
-export function jsHoldsMixedClassConstructors(lowerer: Lowerer, expr: ts.Expression): boolean {
-  while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
-  if (!ts.isArrayLiteralExpression(expr)) return false;
-  const own = lowerer.mapTypeOf(lowerer.typeOf(expr));
-  if (own?.kind !== "array" || own.elem.kind !== "classval") return false;
-  let mixed = false;
-  for (const element of expr.elements.nodes) {
-    if (ts.isSpreadElement(element) || ts.isOmittedExpression(element)) return false;
-    const elementType = lowerer.mapTypeOf(lowerer.typeOf(element));
-    if (elementType?.kind !== "classval") return false;
-    if (!classIsOrExtends(lowerer, elementType.className, own.elem.className)) mixed = true;
-  }
-  return mixed;
 }
 
 /** The literal is the source of an array destructuring: an assignment's
@@ -416,15 +384,6 @@ export function lowerArrayLiteral(
     const copied = untypedArrayExprType(lowerer, expr);
     if (copied?.kind === "array") mapped = copied;
   }
-  // Inferred JavaScript arrays can contain unrelated constructors with
-  // structurally equal checker types. Their native class ABIs still differ.
-  if (
-    !expected &&
-    isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
-    mapped?.kind === "array" &&
-    mapped.elem.kind === "classval"
-  )
-    mapped = DYN;
   // An inferred destructuring pattern supplies a contextual [any, ...]
   // tuple. Its positions do not erase the literal's inferred element
   // types; explicit destinations already arrive through expected.
@@ -591,8 +550,7 @@ export function lowerArrayLiteral(
   }
   if (!expected && isJsSourceFile(ts.getSourceFileOfNode(expr)) && mapped?.kind === "array") {
     const elem = mapped.elem;
-    const arms = elem.kind === "union" ? lowerer.unions.get(elem.unionId)?.arms : [elem];
-    if (arms?.length && arms.every((arm) => arm.kind === "classval")) mapped = DYN;
+    if (jsTypeHoldsClassval(mapped, lowerer.shapes, lowerer.unions)) mapped = DYN;
     // Inferred JavaScript literals mixing promises and plain values
     // (`[Promise.resolve(1), 2]`) keep the checked-dynamic array: their
     // consumers (Readable.from, Promise.all over iterators) inspect each

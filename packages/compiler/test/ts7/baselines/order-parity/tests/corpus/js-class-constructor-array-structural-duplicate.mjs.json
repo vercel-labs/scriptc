@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/js-class-constructor-array-structural-duplicate.mjs"
+ ],
+ "diags": []
+}

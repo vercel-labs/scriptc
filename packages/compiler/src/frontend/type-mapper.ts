@@ -93,6 +93,52 @@ function runtimeParameterCount(parameters: readonly ts.ParameterDeclaration[]): 
   );
 }
 
+export function jsTypeHoldsClassval(
+  type: IrType,
+  shapes: ShapeRegistry,
+  unions: UnionRegistry,
+  seenShapes = new Set<string>(),
+  seenUnions = new Set<string>(),
+): boolean {
+  switch (type.kind) {
+    case "classval":
+      return true;
+    case "array":
+      return jsTypeHoldsClassval(type.elem, shapes, unions, seenShapes, seenUnions);
+    case "map":
+      return (
+        jsTypeHoldsClassval(type.key, shapes, unions, seenShapes, seenUnions) ||
+        jsTypeHoldsClassval(type.value, shapes, unions, seenShapes, seenUnions)
+      );
+    case "set":
+      return jsTypeHoldsClassval(type.elem, shapes, unions, seenShapes, seenUnions);
+    case "union": {
+      if (seenUnions.has(type.unionId)) return false;
+      seenUnions.add(type.unionId);
+      return (
+        unions
+          .get(type.unionId)
+          ?.arms.some((arm) => jsTypeHoldsClassval(arm, shapes, unions, seenShapes, seenUnions)) ===
+        true
+      );
+    }
+    case "record": {
+      if (seenShapes.has(type.shapeId)) return false;
+      seenShapes.add(type.shapeId);
+      const shape = shapes.get(type.shapeId);
+      return (
+        shape?.fields.some((field) =>
+          jsTypeHoldsClassval(field.type, shapes, unions, seenShapes, seenUnions),
+        ) === true ||
+        (shape?.indexValue !== undefined &&
+          jsTypeHoldsClassval(shape.indexValue, shapes, unions, seenShapes, seenUnions))
+      );
+    }
+    default:
+      return false;
+  }
+}
+
 /** Empty JS object inference describes no fixed layout. Keep these values
  * in checked storage across fields, parameters and function signatures. */
 export function jsOpenObjectType(
@@ -102,6 +148,7 @@ export function jsOpenObjectType(
   unions: UnionRegistry,
 ): IrType {
   if (!decl || !isJsSourceFile(ts.getSourceFileOfNode(decl))) return type;
+  if (type.kind !== "classval" && jsTypeHoldsClassval(type, shapes, unions)) return DYN;
   const arms = type.kind === "union" ? unions.get(type.unionId)?.arms : [type];
   const present = arms?.filter((arm) => arm.kind !== "undefinedT");
   const parameter = ts.isParameter(decl)

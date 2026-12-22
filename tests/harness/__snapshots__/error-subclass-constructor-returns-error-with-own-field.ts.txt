@@ -1,0 +1,6 @@
+error-subclass-constructor-returns-error-with-own-field.ts:8:5 - error SC1090: returning an object other than an instance of the class from a constructor (Node's 'new CodedView()' answers the returned object, which has no representation as a 'CodedView' instance) is not supported yet
+
+  7 |     super();
+  8 |     return error;
+    |     ^~~~~~~~~~~~~
+  9 |   }

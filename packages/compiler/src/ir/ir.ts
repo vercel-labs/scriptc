@@ -3971,8 +3971,18 @@ export type IrExpr =
    * narrowing has already proven the dynamic class (an `instanceof` guard),
    * like unionNarrow. Backends verify the class once and trap on a mismatch
    * (a compiler bug or a lying type predicate or assertion function), then
-   * reinterpret the pointer with ownership transferring like upcast. */
-  | { kind: "downcast"; value: IrExpr; type: IrType; loc: SrcLoc }
+   * reinterpret the pointer with ownership transferring like upcast.
+   *
+   * `unchecked` marks the one downcast that holds a value which is not an
+   * instance of the target: an Error subclass constructor that returns an
+   * existing instance of a layout-identical ancestor (constructor-returns.ts
+   * layoutIdenticalAncestor). The target declares no fields, methods or
+   * accessors of its own and has no subclasses, so its layout and vtable
+   * prefix are the ancestor's and every read through it is sound; the
+   * object keeps its own vtable, so `instanceof` still answers its real
+   * class. Backends emit no guard for it, and the validator admits it only
+   * between such classes. */
+  | { kind: "downcast"; value: IrExpr; type: IrType; loc: SrcLoc; unchecked?: true }
   /** `x instanceof C` where x's static class and C are both in extends-
    * hierarchies: an O(1) preorder-interval check against the vtable the
    * value carries (`C.pre <= vt(x)->pre <= C.post`). Statically-decided

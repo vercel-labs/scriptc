@@ -117,8 +117,73 @@ static void check_record_elements(void) {
   scr_str_release(names[1]);
 }
 
+/* A sparse compiled array reaches an addon as a capsule over its native
+ * array: every index is a hole. An addon walking it reads one hole per index,
+ * and each of those answers undefined without rebuilding the capsule's
+ * snapshot; rebuilding it per hole made the walk quadratic in the length. */
+static size_t sparse_materializations;
+
+static ScrDyn *sparse_materialize(void *value) {
+  sparse_materializations++;
+  ScrArr *arr = value;
+  ScrDyn *view = scr_dyn_new_arr();
+  for (size_t i = 0; i < arr->len; i++) scr_dyn_arr_push_hole(view);
+  return view;
+}
+
+static ScrDyn *sparse_element(void *arr, double index) {
+  (void)arr;
+  (void)index;
+  return NULL; /* every element is a hole */
+}
+
+static bool sparse_set(void *arr, double index, const ScrDyn *value) {
+  (void)arr;
+  (void)index;
+  (void)value;
+  return false;
+}
+
+static const ScrDynTypedArrayOps sparse_ops = { sparse_element, sparse_set };
+
+static void check_sparse_array_walk(void) {
+  enum { LENGTH = 512 };
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the sparse array");
+  if (env == NULL) return;
+  ScrArr *arr = scr_arr_new(SCR_ELEM_F64, 0);
+  scr_arr_set_len(arr, LENGTH);
+  ScrDyn *capsule = scr_dyn_new_typed_ref(arr, scr_arr_retain_v, scr_arr_release_v, "array<f64>", 10,
+                                          sparse_materialize, NULL);
+  scr_dyn_typed_ref_bind_array(capsule, &sparse_ops);
+  sparse_materializations = 0;
+
+  bool all_undefined = true;
+  for (uint32_t i = 0; i < LENGTH; i++) {
+    napi_value element = NULL;
+    if (napi_get_element((napi_env)env, (napi_value)capsule, i, &element) != napi_ok) {
+      all_undefined = false;
+      break;
+    }
+    napi_valuetype type = napi_undefined;
+    if (element != NULL) napi_typeof((napi_env)env, element, &type);
+    if (element == NULL || type != napi_undefined) all_undefined = false;
+  }
+  check(all_undefined, "every hole of a sparse array answers undefined");
+  check(sparse_materializations == 0, "walking a sparse array builds no snapshot");
+
+  napi_value named = NULL;
+  check(napi_get_named_property((napi_env)env, (napi_value)capsule, "7", &named) == napi_ok,
+        "a named index read of a sparse array answers ok");
+  check(sparse_materializations == 0, "a named index read builds no snapshot");
+
+  close_env(env);
+  scr_dyn_release(capsule);
+}
+
 int main(void) {
   check_record_elements();
+  check_sparse_array_walk();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

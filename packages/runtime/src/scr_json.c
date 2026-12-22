@@ -5082,7 +5082,6 @@ bool scr_dyn_perf_handle_is(const ScrDyn *value, double which) {
 static bool scr_dyn_error_view_on_error_prototype(const ScrDyn *object);
 static bool scr_errdyn_view_prototype_unchanged(const ScrDyn *object);
 static const ScrDynTypedRecordOps *scr_typed_ref_plain_record(const ScrDyn *d);
-static bool scr_typed_ref_plain_array(const ScrDyn *d);
 static const ScrDynTypedRecordOps *scr_typed_ref_record_ops(const ScrDyn *d);
 /* The record ops table itself, whether or not the capsule has a cached
  * view or deleted fields: the tombstone helpers read the layout from it. */
@@ -5325,7 +5324,7 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
       }
       return array_override;
     }
-    if (scr_typed_ref_plain_array(object)) return scr_dyn_array_prototype_base();
+    if (scr_dyn_typed_ref_plain_array(object)) return scr_dyn_array_prototype_base();
     }
     /* Any other capsule reflects through the view it shows, whose own
      * prototype is the class's or the value's. */
@@ -9567,7 +9566,7 @@ static const ScrDynTypedRecordOps *scr_typed_ref_plain_record(const ScrDyn *d) {
 /* An array capsule whose snapshot holds its elements and nothing else: the
  * native array has no numeric properties, no match-result metadata and no
  * class of its own. */
-static bool scr_typed_ref_plain_array(const ScrDyn *d) {
+bool scr_dyn_typed_ref_plain_array(const ScrDyn *d) {
   if (!scr_dyn_typed_ref_array_ops(d) || !scr_typed_ref_plain(d)) return false;
   const ScrArrExt *x = scr_arr_ext_of((const ScrArr *)d->v.typed_ref.ptr);
   return !x || (x->prop_len == 0 && !x->metadata && !x->cls);
@@ -9664,7 +9663,7 @@ static ScrDyn *scr_typed_ref_unowned_get(const ScrDyn *d, const ScrStr *key) {
       return scr_dyn_retain(scr_dyn_undefined());
   }
   /* Of the capsules that reach this line, only a stream's has an answer. */
-  if (!scr_typed_ref_plain_array(d) || key->len == 0)
+  if (!scr_dyn_typed_ref_plain_array(d) || key->len == 0)
     return scr_typed_ref_stream(d) ? scr_stream_ref_hooks.get(d, key) : NULL;
   /* An identifier: indexes and numeric names have their own answers. */
   unsigned char first = (unsigned char)key->data[0];
@@ -12810,7 +12809,7 @@ bool scr_dyn_ref_is_error(const ScrDyn *d) {
     if (record)
       return scr_typed_ref_record_field_bytes(record, "%error", 6, &field) &&
              (record->fixed || record->has(d->v.typed_ref.ptr, field));
-    if (scr_typed_ref_plain_array(d)) return false;
+    if (scr_dyn_typed_ref_plain_array(d)) return false;
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(d);
     bool out =
         (materialized->kind == SCR_DYN_OBJ &&

@@ -1499,6 +1499,12 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
       if (scr_dyn_arr_index_key(name->data, name->len, &index)) {
         ScrDyn *element = scr_dyn_typed_ref_element(target, index);
         if (element != NULL) return element; /* +1, as the caller expects */
+        /* A hole (or an index past the length) of a plain array answers
+         * undefined: the caller's sparse array has one at nearly every index,
+         * and the prototype-aware read rebuilt the capsule's whole snapshot
+         * for each of them. An array the program gave a prototype of its own
+         * keeps that read, which is where an inherited index could answer. */
+        if (scr_dyn_typed_ref_plain_array(target)) return scr_dyn_retain(scr_dyn_undefined());
       }
     }
     return scr_dyn_option_read(target, name->data, name->len);
@@ -2199,6 +2205,13 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
    * prototype chain like any other property. */
   if (target->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(target, index)) {
     value = scr_dyn_arr_at(target, (double)index);
+  } else if (target->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(target) != NULL &&
+             scr_dyn_typed_ref_plain_array(target)) {
+    /* A plain array capsule: a present element answers from the array, and a
+     * hole or an index past the length answers undefined without building the
+     * snapshot, so an addon's walk over a sparse array is linear. */
+    value = scr_dyn_typed_ref_element(target, (size_t)index);
+    if (value == NULL) value = scr_dyn_retain(scr_dyn_undefined());
   } else if (target->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(target) != NULL &&
              (value = scr_dyn_typed_ref_element(target, (size_t)index)) != NULL) {
     /* A live array capsule answers one element from the array it holds,
@@ -2917,6 +2930,28 @@ static ScrNapiBytesFinalizer *scr_napi_finalizer_index_take(ScrNapiFinalizerInde
   return head;
 }
 
+/* Drops one record from its key's chain, and the key's entry when it was the
+ * last: teardown frees each record as its finalizer runs, and a callback that
+ * releases an indexed buffer must not find the freed record again. */
+static void scr_napi_finalizer_index_remove(ScrNapiFinalizerIndex *index,
+                                            ScrNapiBytesFinalizer *f) {
+  const void *key = f->bytes != NULL ? (const void *)f->bytes : (const void *)f->shared;
+  ScrNapiFinalizerSlot *slot = scr_napi_finalizer_find(index, key);
+  if (slot == NULL) return;
+  if (slot->head == f) {
+    slot->head = f->same;
+    if (slot->head != NULL) return;
+    scr_napi_finalizer_delete_slot(index, (size_t)(slot - index->slots));
+    index->count--;
+    return;
+  }
+  for (ScrNapiBytesFinalizer *p = slot->head; p != NULL; p = p->same)
+    if (p->same == f) {
+      p->same = f->same;
+      return;
+    }
+}
+
 static void scr_napi_finalizer_index_free(ScrNapiFinalizerIndex *index) {
   free(index->slots);
   index->slots = NULL;
@@ -3024,10 +3059,14 @@ static void scr_napi_flush_bytes_finalizers(void) {
     while (scr_napi_bytes_buckets[bucket] != NULL) {
       ScrNapiBytesFinalizer *f = scr_napi_bytes_buckets[bucket];
       scr_napi_unlink_bytes_finalizer(f);
+      /* Before its finalizer runs: a callback that releases an indexed buffer
+       * takes that buffer's records out of the index, and this one's record is
+       * already freed by then. */
+      scr_napi_finalizer_index_remove(&scr_napi_bytes_index, f);
       scr_napi_run_finalizer(f);
     }
   }
-  /* The records are gone, so the index that named them is empty. */
+  /* Every record took its entry with it; free what the index allocated. */
   scr_napi_finalizer_index_free(&scr_napi_bytes_index);
 }
 

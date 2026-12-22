@@ -2015,6 +2015,12 @@ ScrDyn *scr_dyn_typed_ref_key_get(const ScrDyn *d, const ScrStr *key);
 /* +1 view of an own element of a bound live array capsule; NULL for a hole
  * or an index at or past its length. */
 ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index);
+/* Whether `d` is a live array capsule with nothing of its own: the program
+ * gave the array no prototype, no properties and no class, so a hole or an
+ * index past its length reads undefined without the view the capsule would
+ * otherwise build. An addon walking a caller's sparse array meets one hole
+ * per index, and rebuilding that view per hole made the walk quadratic. */
+bool scr_dyn_typed_ref_plain_array(const ScrDyn *d);
 /* The live length of a checked array capsule (SIZE_MAX for anything else,
  * including record and class views): reading a capsule's length one element at
  * a time must not rebuild its snapshot. */

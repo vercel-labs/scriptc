@@ -862,6 +862,71 @@ static SfSignal *sf_any_source_of(const ScrDyn *value, size_t index) {
   return (SfSignal *)value->v.handle.ptr;
 }
 
+/* The roots a composite listens to, inserted once each. A scan of the roots
+ * collected so far made one batch quadratic, and folding one signal at a time
+ * (each fold re-reads the previous composite's whole root list) cubic; open
+ * addressing on the signal's address keeps every insertion constant time. */
+typedef struct {
+  SfSignal **slots; /* power-of-two capacity, NULL entries empty */
+  size_t cap;
+  size_t live;
+} SfRootSet;
+
+/* Test-only: the slot comparisons the dedup makes, so a fixture can hold it to
+ * a constant per root instead of a quadratic pair count. */
+static unsigned long long scr_test_abort_any_probes;
+unsigned long long scr_test_abort_any_probes_get(void) { return scr_test_abort_any_probes; }
+void scr_test_abort_any_probes_reset(void) { scr_test_abort_any_probes = 0; }
+#define SF_ANY_PROBE() (scr_test_abort_any_probes++)
+
+static size_t sf_root_set_home(const SfSignal *root, size_t cap) {
+  uintptr_t hash = (uintptr_t)root >> 4;
+  hash ^= hash >> 17;
+  hash *= (uintptr_t)0x9e3779b1;
+  return (size_t)(hash & (cap - 1));
+}
+
+static void sf_root_set_free(SfRootSet *set) {
+  free(set->slots);
+  set->slots = NULL;
+  set->cap = 0;
+  set->live = 0;
+}
+
+/* True when `root` joins the set, which is the case its caller keeps. */
+static bool sf_root_set_insert(SfRootSet *set, SfSignal *root) {
+  SF_ANY_PROBE();
+  if (set->cap == 0 || (set->live + 1) * 2 > set->cap) {
+    size_t cap = set->cap == 0 ? 16 : set->cap * 2;
+    SfSignal **grown = (SfSignal **)calloc(cap, sizeof *grown);
+    if (grown == NULL) sf_oom();
+    for (size_t i = 0; i < set->cap; i++) {
+      SfSignal *moved = set->slots[i];
+      if (moved == NULL) continue;
+      size_t at = sf_root_set_home(moved, cap);
+      while (grown[at] != NULL) {
+        SF_ANY_PROBE();
+        at = (at + 1) & (cap - 1);
+      }
+      grown[at] = moved;
+    }
+    free(set->slots);
+    set->slots = grown;
+    set->cap = cap;
+  }
+  size_t at = sf_root_set_home(root, set->cap);
+  for (;;) {
+    SfSignal *slot = set->slots[at];
+    if (slot == NULL) break;
+    if (slot == root) return false;
+    SF_ANY_PROBE();
+    at = (at + 1) & (set->cap - 1);
+  }
+  set->slots[at] = root;
+  set->live++;
+  return true;
+}
+
 ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
   ScrDyn *list = sf_any_signal_list(signals);
   if (!list) return NULL;
@@ -875,6 +940,7 @@ ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
    * what the abort travels over, and they are deduped. */
   SfSignal **roots = NULL;
   size_t root_count = 0;
+  SfRootSet seen_roots = {NULL, 0, 0};
   SfSignal *first_aborted = NULL;
   for (size_t i = 0; i < count; i++) {
     const ScrDyn *item = scr_dyn_arr_has_index(list, i) ? list->v.arr.items[i] : scr_dyn_undefined();
@@ -882,14 +948,13 @@ ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
     if (!source) {
       for (size_t r = 0; r < root_count; r++) sf_signal_release(roots[r]);
       free(roots);
+      sf_root_set_free(&seen_roots);
       sf_signal_release(out);
       scr_dyn_release(list);
       return NULL;
     }
     if (!source->is_composite) {
-      bool seen = false;
-      for (size_t r = 0; r < root_count && !seen; r++) seen = roots[r] == source;
-      if (!seen) {
+      if (sf_root_set_insert(&seen_roots, source)) {
         SfSignal **grown = realloc(roots, (root_count + 1) * sizeof *roots);
         if (!grown) sf_oom();
         roots = grown;
@@ -897,9 +962,7 @@ ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
       }
     } else {
       for (SfSignalDependency *d = source->dependencies; d; d = d->next_source) {
-        bool seen = false;
-        for (size_t r = 0; r < root_count && !seen; r++) seen = roots[r] == d->source;
-        if (seen) continue;
+        if (!sf_root_set_insert(&seen_roots, d->source)) continue;
         SfSignal **grown = realloc(roots, (root_count + 1) * sizeof *roots);
         if (!grown) sf_oom();
         roots = grown;
@@ -908,6 +971,7 @@ ScrDyn *scr_fetch_abort_any(ScrDyn *signals) {
     }
     if (source->aborted && !first_aborted) first_aborted = source;
   }
+  sf_root_set_free(&seen_roots);
   out->sources = roots;
   out->source_count = root_count;
   if (first_aborted) {

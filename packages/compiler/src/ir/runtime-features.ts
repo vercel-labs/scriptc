@@ -2405,6 +2405,13 @@ const RUNTIME_FEATURE_RULES = {
    * Symbol.for('nodejs.util.inspect.custom') as `custom`, so the program
    * installs the symbol unit's Symbol.for for it. */
   inspectFunctionValue: rule({ fns: ["insp.inspectFunction"] }),
+  /** util.inspect whose options the program passes at run time
+   * (insp.inspectValue): the reader takes the options' members from the
+   * checked-dynamic value, so the callbacks they can carry (a stylize
+   * callback, a sorted comparator) are the SCR_INSPECT_CALLBACKS build of
+   * scr_inspect.c, the only build whose option calls reach the dynamic tier.
+   * Literal options lower to the typed inspect primitives. */
+  inspectRuntimeOptions: rule({ fns: ["insp.inspectValue"] }),
   /** createRequire's require and require.resolve with specifiers computed
    * at run time (scr_require.c). */
   computedRequire: rule({
@@ -3458,6 +3465,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     floatDigits: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
+    inspectRuntimeOptions: false,
     fsPathValue: false,
     builtinValues: false,
     computedRequire: false,

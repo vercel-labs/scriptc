@@ -353,6 +353,11 @@ export interface CcOptions {
    * assert.ifError, installed by scr_inspect_install() from main() (the
    * table keeps the dyn renderer alive). */
   assertIfErrorDyn?: boolean;
+  /** SCR_INSPECT_CALLBACKS: scr_inspect.c carries the run-time options
+   * callbacks (a stylize callback, a sorted comparator), the only inspect
+   * code that calls into the checked-dynamic tier. A program whose inspect
+   * options are literals keeps the default build and links no callback. */
+  inspectRuntimeOptions?: boolean;
   /** SCR_FS_STREAM_SIGNAL: fs.ReadStream and fs.WriteStream apply their
    * options' `signal` (a program whose stream options can hold one). */
   fsStreamSignal?: boolean;

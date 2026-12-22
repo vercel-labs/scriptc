@@ -604,6 +604,12 @@ export function variantsFor(source) {
       when: { assertIfErrorDyn: true },
       defines: ["SCR_ASSERT_INSPECT_OPS"],
     });
+    // The run-time options callbacks (a stylize callback, a sorted
+    // comparator) run JavaScript through the checked-dynamic tier. Their
+    // column is declared here so a program that passes no callback links the
+    // default object, and one with both features links a build carrying both
+    // defines.
+    withBuildColumn(variants, "callbacks", "inspectRuntimeOptions", "SCR_INSPECT_CALLBACKS");
   }
   if (source === "scr_inspect.c" || source === "scr_assert.c" || source === "scr_dyn_invoke.c") {
     withJsObjectModel(variants);

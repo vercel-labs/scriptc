@@ -492,6 +492,7 @@ export function effectiveRuntimeFeatures(
     promiseRejectDyn: features.promiseRejectDyn === true,
     plainErrorHandling: features.plainErrorHandling === true,
     jsObjectModel,
+    inspectRuntimeOptions: features.inspectRuntimeOptions === true,
     mutableBuffers: features.mutableBuffers === true,
     bigintBytes: features.bigintBytes === true,
     streamWriteErrors: features.streamWriteErrors === true,

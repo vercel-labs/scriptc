@@ -101,6 +101,7 @@ export function executableLinkFeatures(
     ...(features.streamPipeEvents ? { streamPipeEvents: true } : {}),
     ...(httpBodyIter ? { httpBodyIter: true } : {}),
     ...(assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
+    ...(features.inspectRuntimeOptions ? { inspectRuntimeOptions: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),

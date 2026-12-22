@@ -319,8 +319,12 @@ static SCR_TL size_t g_style_marks_len;
 static SCR_TL size_t g_style_marks_cap;
 
 /* ctx.stylize(text, styleType) for the callback in force: +1, or NULL with
- * the exception pending. `what` is the call site Node's TypeError names. */
+ * the exception pending. `what` is the call site Node's TypeError names. The
+ * callback is a checked-dynamic function (an options value the program passes
+ * at run time), so only the SCR_INSPECT_CALLBACKS build calls it: a program
+ * that passes no callback keeps the dynamic tier out of its executable. */
 static ScrStr *insp_stylize_answer(ScrStr *text, InspStyle style, const char *what) {
+#ifdef SCR_INSPECT_CALLBACKS
   const char *type = insp_style_name(style);
   ScrStr *type_text = scr_str_new(type, strlen(type));
   ScrDyn *argv[2] = {scr_dyn_new_str(text), scr_dyn_new_str(type_text)};
@@ -336,6 +340,14 @@ static ScrStr *insp_stylize_answer(ScrStr *text, InspStyle style, const char *wh
   ScrStr *out = scr_dyn_string_coerce_js(result);
   scr_dyn_release(result);
   return out;
+#else
+  (void)text;
+  (void)style;
+  (void)what;
+  /* No program reaches this: an options value that carries a stylize
+   * callback is the run-time options build's. */
+  return NULL;
+#endif
 }
 
 static void insp_style_mark_push(InspBuf *b, InspStyle style) {
@@ -1117,8 +1129,12 @@ static int insp_item_cmp(const void *a, const void *b) {
 }
 
 /* The sorted comparator's answer for two entries: comparefn(x, y) < 0, the
- * slots holding the two rendered strings. */
+ * slots holding the two rendered strings. The comparator runs JavaScript
+ * code, so this build's only reader is SCR_INSPECT_CALLBACKS: the option
+ * holds a checked-dynamic function, and a program that passes none keeps the
+ * dynamic tier out of its executable. */
 static bool insp_item_less(void *ctx, uint64_t x, uint64_t y, bool *failed) {
+#ifdef SCR_INSPECT_CALLBACKS
   const ScrDyn *comparator = ctx;
   ScrDyn *argv[2] = {scr_dyn_new_str((ScrStr *)(uintptr_t)x),
                      scr_dyn_new_str((ScrStr *)(uintptr_t)y)};
@@ -1139,6 +1155,15 @@ static bool insp_item_less(void *ctx, uint64_t x, uint64_t y, bool *failed) {
     return false;
   }
   return value < 0;
+#else
+  (void)ctx;
+  (void)x;
+  (void)y;
+  /* No program reaches this: an options value that carries a comparator is
+   * the run-time options build's. */
+  *failed = true;
+  return false;
+#endif
 }
 
 /* Orders entries [from, f->len) with ctx.sorted's comparator, V8's sort as

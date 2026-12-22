@@ -137,6 +137,14 @@ export interface NativeLinkFeatures {
    * build without the table drops the dyn renderer and the dyn tier with
    * it. */
   assertIfErrorDyn?: boolean;
+  /** util.inspect over options the program gives at run time
+   * (insp.inspectValue): the reader takes the options' members from the
+   * checked-dynamic value, so the callbacks they can carry (a stylize
+   * callback, a sorted comparator) belong to the SCR_INSPECT_CALLBACKS build
+   * of scr_inspect.c, the one build whose option calls reach the dynamic
+   * tier. Absent for every other program, so a program with literal options
+   * keeps the default inspect object and links no callback. */
+  inspectRuntimeOptions?: boolean;
   /** An fs.ReadStream or fs.WriteStream whose options can hold a `signal`:
    * links the SCR_FS_STREAM_SIGNAL build of the fs stream unit, and the
    * event-target unit its abort listener comes from. */

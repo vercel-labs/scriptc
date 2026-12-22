@@ -769,6 +769,12 @@
  },
  {
   "file": "scr_http2.c",
+  "function": "scr_h2_sensitive_holes_ok",
+  "message": "A sensitiveHeaders list with more than a million holes is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_http2.c",
   "function": "scr_h2_settings_custom_settings",
   "message": "HTTP/2 customSettings are not supported yet",
   "code": "SC2020"

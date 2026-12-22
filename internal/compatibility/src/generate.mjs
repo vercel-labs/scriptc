@@ -1195,6 +1195,9 @@ function publicDetail(tier, signature) {
     if (source === "compiler-feature:http2.'unknownProtocol'") {
       return "Implemented by the node:http2 secure server: the event fires for a handshake whose ALPN names no protocol the server speaks, before the program's own 'secureConnection' listeners.";
     }
+    if (source === "compiler-feature:http2.sensitiveHeaders") {
+      return "Implemented for the outgoing direction: the listed fields, and `authorization` with a short `cookie`, take HPACK's never-indexed form, and the sent-header readback keeps the caller's list; the received-side readback is not exposed.";
+    }
     if (source === "compiler-feature:http2.http2session.state" && tier.status === "partial") {
       return "Implemented for the documented node:http2 subset; its window fields do not reflect local resizing yet.";
     }

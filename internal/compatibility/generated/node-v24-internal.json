@@ -64553,6 +64553,7 @@
           "tests/corpus/http2-respond-with-file/main.ts",
           "tests/corpus/http2-response-informational.ts",
           "tests/corpus/http2-send-trailers-shapes.ts",
+          "tests/corpus/http2-sensitive-headers.ts",
           "tests/corpus/http2-server-close-late-stream.ts",
           "tests/corpus/http2-server-close.ts",
           "tests/corpus/http2-server-timeout-capture.ts",
@@ -68037,8 +68038,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "partial",
+        "evidence": "compiler-feature:http2.sensitiveHeaders",
+        "tests": [
+          "tests/corpus/http2-sensitive-headers.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },

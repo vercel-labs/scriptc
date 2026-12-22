@@ -1572,9 +1572,11 @@ function lowerLocaleCompareCall(
     );
   }
   const receiver = lowerMethodReceiver(lowerer, access.expression, STRING, access.name.text);
-  const arg = lowerer.lowerExpr(call.arguments.nodes[0]!);
-  if (arg.type.kind !== "string")
-    lowerer.badType(call.arguments.nodes[0]!, lowerer.typeOf(call.arguments.nodes[0]!));
+  // The comparison string is a string slot, so it converts the way every other
+  // string argument does: a dictionary read the compiler keeps its undefined
+  // arm for (a non-null asserted index-signature read) still reaches the
+  // checked extraction instead of being refused as a value of type 'string'.
+  const arg = lowerer.lowerExprExpecting(call.arguments.nodes[0]!, STRING);
   return { kind: "libCall", fn: "str.localeCompare", args: [receiver, arg], type: F64, loc };
 }
 

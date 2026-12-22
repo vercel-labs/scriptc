@@ -201,7 +201,10 @@ export function proxyTaintedAssignmentSymbols(lowerer: Lowerer, sf: ts.SourceFil
   const revocable = new Set<ts.Symbol>();
   const identity = new Set<ts.Symbol>();
   const tainted = new Set<ts.Symbol>();
-  if (sf.text.includes("Proxy")) {
+  // A file that writes a Proxy-tainted value spells `Proxy`: asked as that
+  // text fact, not as a read of the whole text, so a cache replaying a
+  // comment-only edit can ask it again (a comment cannot change the answer).
+  if (ts.sourceTextIncludes(sf, "Proxy")) {
     const symbolOf = (node: ts.Node): ts.Symbol | undefined =>
       lowerer.checker.getSymbolAtLocation(node) ?? undefined;
     const markTarget = (target: ts.Expression, shape: ProxyValueShape): void => {

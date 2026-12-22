@@ -863,6 +863,44 @@ static void check_weak_reference_batch(void) {
   close_env(env);
 }
 
+/* Three weak references to one object, cleared together: each of them answers
+ * nothing once the object is freed. The clear hook walks the target's chain,
+ * so a walk that stopped at the head would leave the older references
+ * pointing at freed memory. */
+static void check_every_weak_reference_to_one_target_clears(void) {
+  enum { REFS = 3 };
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the shared-target weak references");
+  if (env == NULL) return;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope((napi_env)env, &scope) == napi_ok,
+        "the shared-target scope opens");
+  napi_value target = NULL;
+  check(napi_create_object((napi_env)env, &target) == napi_ok,
+        "the shared weak target is created");
+  napi_ref refs[REFS] = {NULL, NULL, NULL};
+  bool made = true;
+  for (int i = 0; i < REFS; i++)
+    if (napi_create_reference((napi_env)env, target, 0, &refs[i]) != napi_ok) made = false;
+  check(made, "three weak references to one target are created");
+  scr_test_napi_counters_reset();
+  /* Closing the scope drops the last handle: the target is freed, and the
+   * clear hook has to reach every reference filed under it. */
+  napi_close_handle_scope((napi_env)env, scope);
+  check(scr_test_napi_weak_visits_get() == REFS,
+        "clearing one target's weak references visits each of them");
+  bool cleared = true;
+  for (int i = 0; i < REFS; i++) {
+    napi_value got = (napi_value)(uintptr_t)1;
+    if (napi_get_reference_value((napi_env)env, refs[i], &got) != napi_ok || got != NULL)
+      cleared = false;
+  }
+  check(cleared, "every weak reference to the freed target answers nothing");
+  for (int i = 0; i < REFS; i++) napi_delete_reference((napi_env)env, refs[i]);
+  scr_collect_cycles();
+  close_env(env);
+}
+
 int main(int argc, char **argv) {
   /* A single check group, so a test names the behavior it covers. */
   const char *only = argc > 1 ? argv[1] : NULL;
@@ -883,6 +921,8 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "peerref") == 0) check_finalizer_cannot_revive_peer();
   if (only == NULL || strcmp(only, "batch") == 0) check_batch_teardown_is_by_identity();
   if (only == NULL || strcmp(only, "weakbatch") == 0) check_weak_reference_batch();
+  if (only == NULL || strcmp(only, "weakchain") == 0)
+    check_every_weak_reference_to_one_target_clears();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

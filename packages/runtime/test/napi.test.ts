@@ -121,6 +121,16 @@ test("a doomed set clears every weak reference before any finalizer runs", async
   expect(stderr).toBe("");
 });
 
+test("every weak reference to a freed target answers nothing", async () => {
+  // Three weak references file under one target. The clear hook walks that
+  // target's chain, so a walk that stopped at the head would leave the older
+  // references pointing at freed memory: the check counts the visits and reads
+  // each reference after the target is gone.
+  const { stdout, stderr } = await execFileAsync(bin, ["weakchain"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});
+
 test("deleting a buffer wrap's reference leaves its storage a safe record", async () => {
   const { stdout, stderr } = await execFileAsync(bin, ["refwrap"]);
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);

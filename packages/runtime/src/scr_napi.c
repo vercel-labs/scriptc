@@ -2919,6 +2919,39 @@ static void scr_napi_identity_place(ScrNapiIdentityIndex *index, const void *key
   index->live++;
 }
 
+/* Rebuilds the table at its current capacity, keeping only the live entries:
+ * a tombstone preserves the probe path of the entries behind it, but a table
+ * that is mostly tombstones makes every absent lookup scan to the end of its
+ * cluster. Called after a deletion once tombstones outnumber live entries. */
+static void scr_napi_identity_compact(ScrNapiIdentityIndex *index) {
+  size_t cap = index->cap;
+  if (cap == 0) return;
+  const void **keys = (const void **)calloc(cap, sizeof *keys);
+  void **values = (void **)calloc(cap, sizeof *values);
+  if (keys == NULL || values == NULL) {
+    free(keys);
+    free(values);
+    return;
+  }
+  size_t mask = cap - 1;
+  size_t live = 0;
+  for (size_t i = 0; i < cap; i++) {
+    const void *key = index->keys[i];
+    if (key == SCR_NAPI_INDEX_FREE || key == SCR_NAPI_INDEX_TOMBSTONE) continue;
+    size_t at = scr_napi_identity_hash(key, cap);
+    while (keys[at] != SCR_NAPI_INDEX_FREE) at = (at + 1) & mask;
+    keys[at] = key;
+    values[at] = index->values[i];
+    live++;
+  }
+  free(index->keys);
+  free(index->values);
+  index->keys = keys;
+  index->values = values;
+  index->live = live;
+  index->used = live;
+}
+
 /* Files `value` under `key`, replacing what was filed there: the caller has
  * already chained the previous entry behind its own link field. False when the
  * table cannot grow, and then nothing was filed. A key already filed is
@@ -2949,6 +2982,8 @@ static void scr_napi_identity_erase(ScrNapiIdentityIndex *index, const void *key
       index->keys[slot] = SCR_NAPI_INDEX_TOMBSTONE;
       index->values[slot] = NULL;
       index->live--;
+      if (index->used > 64 && index->used > index->live * 2)
+        scr_napi_identity_compact(index);
       return;
     }
     if (entry == SCR_NAPI_INDEX_FREE) return;
@@ -2979,9 +3014,13 @@ typedef struct napi_ref__ {
   struct ScrNapiFinalizer *wrap;
   struct napi_ref__ *next;
   struct napi_ref__ *prev;
-  /* The weak index's link: the next reference to the same target, while this
-   * reference is weak and its value is still alive. */
+  /* The weak index's link: the neighbouring references to the same target,
+   * while this reference is weak and its value is still alive. The chain is
+   * doubly linked so deleting a reference is constant time whatever its
+   * position: an addon that deletes a target's references in the order it
+   * created them would otherwise walk the chain once per deletion. */
   struct napi_ref__ *weak_next;
+  struct napi_ref__ *weak_prev;
 } ScrNapiRef;
 
 typedef struct ScrNapiFinalizer {
@@ -3091,8 +3130,13 @@ static void scr_napi_unlink_ref(ScrNapiRef *r) {
  * being freed. */
 static void scr_napi_link_weak(ScrNapiRef *r) {
   if (r->value == NULL || r->strong) return;
-  r->weak_next = (ScrNapiRef *)scr_napi_identity_find(&scr_napi_weak_index, r->value);
-  if (scr_napi_identity_set(&scr_napi_weak_index, r->value, r)) return;
+  r->weak_prev = NULL;
+  ScrNapiRef *head = (ScrNapiRef *)scr_napi_identity_find(&scr_napi_weak_index, r->value);
+  r->weak_next = head;
+  if (scr_napi_identity_set(&scr_napi_weak_index, r->value, r)) {
+    if (head != NULL) head->weak_prev = r;
+    return;
+  }
   /* No room for the index entry: a weak reference that no disposal could
    * reach would answer freed memory, so it answers nothing from here on. */
   r->weak_next = NULL;
@@ -3104,20 +3148,12 @@ static void scr_napi_link_weak(ScrNapiRef *r) {
 static void scr_napi_unlink_weak(ScrNapiRef *r) {
   if (r->strong || r->value == NULL) return;
   const void *key = r->value;
-  ScrNapiRef *head = (ScrNapiRef *)scr_napi_identity_find(&scr_napi_weak_index, key);
-  if (head == NULL) return;
-  if (head == r) {
-    if (r->weak_next != NULL) scr_napi_identity_set(&scr_napi_weak_index, key, r->weak_next);
-    else scr_napi_identity_erase(&scr_napi_weak_index, key);
-  } else {
-    for (ScrNapiRef *walk = head; walk->weak_next != NULL; walk = walk->weak_next) {
-      if (walk->weak_next == r) {
-        walk->weak_next = r->weak_next;
-        break;
-      }
-    }
-  }
+  if (r->weak_prev != NULL) r->weak_prev->weak_next = r->weak_next;
+  else if (r->weak_next != NULL) scr_napi_identity_set(&scr_napi_weak_index, key, r->weak_next);
+  else scr_napi_identity_erase(&scr_napi_weak_index, key);
+  if (r->weak_next != NULL) r->weak_next->weak_prev = r->weak_prev;
   r->weak_next = NULL;
+  r->weak_prev = NULL;
 }
 
 /* The storage's disposal runs the records that follow it (PR 6). */
@@ -3219,12 +3255,18 @@ static void scr_napi_on_weak_clear(void *obj) {
   ScrNapiRef *chain = (ScrNapiRef *)scr_napi_identity_find(&scr_napi_weak_index, obj);
   if (chain == NULL) return;
   scr_napi_identity_erase(&scr_napi_weak_index, obj);
-  for (ScrNapiRef *r = chain; r != NULL; r = r->weak_next) {
+  for (ScrNapiRef *r = chain; r != NULL;) {
+    /* The next reference is read before this one is cleared: nulling the link
+     * here would end the walk at the head, leaving every older reference to
+     * the dead target holding freed memory. */
+    ScrNapiRef *next = r->weak_next;
 #ifdef SCR_RC_AUDIT
     scr_test_napi_weak_visits++;
 #endif
     r->value = NULL;
     r->weak_next = NULL;
+    r->weak_prev = NULL;
+    r = next;
   }
 }
 

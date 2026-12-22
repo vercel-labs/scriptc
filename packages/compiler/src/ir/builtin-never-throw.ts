@@ -4,6 +4,7 @@ import { ahNeverThrow } from "./builtin-never-throw/ah.js";
 import { alsNeverThrow } from "./builtin-never-throw/als.js";
 import { arNeverThrow } from "./builtin-never-throw/ar.js";
 import { arrayNeverThrow } from "./builtin-never-throw/array.js";
+import { assertNeverThrow } from "./builtin-never-throw/assert.js";
 import { atomicsNeverThrow } from "./builtin-never-throw/atomics.js";
 import { bytesNeverThrow } from "./builtin-never-throw/bytes.js";
 import { childNeverThrow } from "./builtin-never-throw/child.js";
@@ -13,6 +14,7 @@ import { consoleNeverThrow } from "./builtin-never-throw/console.js";
 import { cryptoNeverThrow } from "./builtin-never-throw/crypto.js";
 import { dcNeverThrow } from "./builtin-never-throw/dc.js";
 import { dgramNeverThrow } from "./builtin-never-throw/dgram.js";
+import { disposableNeverThrow } from "./builtin-never-throw/disposable.js";
 import { dnsNeverThrow } from "./builtin-never-throw/dns.js";
 import { dynNeverThrow } from "./builtin-never-throw/dyn.js";
 import { emitterNeverThrow } from "./builtin-never-throw/emitter.js";
@@ -79,6 +81,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...alsNeverThrow,
   ...arNeverThrow,
   ...arrayNeverThrow,
+  ...assertNeverThrow,
   ...atomicsNeverThrow,
   ...bytesNeverThrow,
   ...childNeverThrow,
@@ -88,6 +91,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...cryptoNeverThrow,
   ...dcNeverThrow,
   ...dgramNeverThrow,
+  ...disposableNeverThrow,
   ...dnsNeverThrow,
   ...dynNeverThrow,
   ...emitterNeverThrow,

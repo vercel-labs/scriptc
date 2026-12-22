@@ -46,6 +46,7 @@ import {
 import { lowerWebAssemblyInstanceof, refuseWebAssemblyUse } from "../builtins/webassembly.js";
 import { lowerSocketInstanceOf, lowerTlsServerInstanceOf } from "../lower-server.js";
 import { lowerDgramSocketInstanceOf } from "../lower-dgram.js";
+import { lowerFsStatsInstanceOf } from "../builtins/filesystem.js";
 import { lowerDnsResolverInstanceOf } from "../lower-dgram.js";
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { lowerZlibInstanceOf } from "../builtins/compression.js";
@@ -652,6 +653,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   // h2 compat 'connect' narrowing (lower-server.ts): a union tag test.
   const sockTest = lowerSocketInstanceOf(lowerer, expr, loc);
   if (sockTest !== null) return sockTest;
+  const statsTest = lowerFsStatsInstanceOf(lowerer, expr, loc);
+  if (statsTest !== null) return statsTest;
   // `x instanceof dgram.Socket`: the native socket handle (an always-true
   // answer for a statically-typed socket, the handle tag for an untyped
   // value).
@@ -3083,10 +3086,7 @@ export function lowerInExpression(
         result: {
           kind: "libCall",
           fn: "dyn.in",
-          args: [
-            lowerer.coerceToExpected(lowerer.lowerExpr(receiver), DYN),
-            varRef(key.id, STRING, loc),
-          ],
+          args: [lowerer.coerceToExpected(receiver.value, DYN), varRef(key.id, STRING, loc)],
           type: BOOL,
           loc,
         },

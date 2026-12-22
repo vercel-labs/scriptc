@@ -89,3 +89,52 @@ console.log(wrapped.check());
   expect(calls[0]).toMatchObject({ kind: "call", callee: "%Base.check" });
   expect(names(module)).not.toContain("%Admin.check");
 });
+
+// The wrapper's own constructor settles its hierarchy's non-exact marking
+// when it lowers, which may be after a call through the wrapper's type. The
+// marking comes from the constructor's source at collection, so that call
+// still dispatches to the sibling's override.
+test("a call lowered before the wrapper's constructor still dispatches", async () => {
+  const module = await lower(`${WRAPPER}
+class Wrapper extends Base {
+  constructor(inner: Base) { super(inner.tag); return inner; }
+}
+class Admin extends Base {
+  check(): string { return "admin:" + this.tag; }
+}
+function run(value: Wrapper): string { return value.check(); }
+function make(): Wrapper { return new Wrapper(new Admin("a")); }
+console.log(run(make()));
+`);
+  const calls = callsOf(module, "check");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ kind: "virtualCall", className: "Wrapper" });
+  expect(names(module)).toContain("%Admin.check");
+});
+
+// A class declared inside a factory collects only when the factory body
+// lowers. A call through the wrapper's type that lowers first still reaches
+// the local sibling's override: the hierarchy's collected subclasses cannot
+// answer for it, and the call must stay dynamic.
+test("a factory's local sibling override is dispatched though it collects later", async () => {
+  const module = await lower(`${WRAPPER}
+class Wrapper extends Base {
+  constructor(inner: Base) { super(inner.tag); return inner; }
+}
+function run(value: Wrapper): string { return value.check(); }
+function makeAdmin(tag: string): Base {
+  class Admin extends Base {
+    check(): string { return "admin:" + this.tag; }
+  }
+  return new Admin(tag);
+}
+const plain = new Wrapper(new Base("b"));
+console.log(run(plain));
+const wrapped = new Wrapper(makeAdmin("a"));
+console.log(run(wrapped));
+`);
+  const calls = callsOf(module, "check");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ kind: "virtualCall", className: "Wrapper" });
+  expect(names(module).filter((name) => name.endsWith(".Admin.check"))).toHaveLength(1);
+});

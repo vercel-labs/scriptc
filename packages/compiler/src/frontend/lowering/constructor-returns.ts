@@ -313,6 +313,78 @@ function markHierarchyNonExact(info: ClassInfo): void {
   visit(root);
 }
 
+/** The class symbol a checker type names: the target of a type reference, or
+ * the type's own symbol. Null for a type no class declares. */
+function classSymbolOf(lowerer: Lowerer, type: ts.Type): ts.Symbol | null {
+  const target = type.isTypeReference() ? type.getTarget() : type;
+  const symbol = target?.getSymbol() ?? null;
+  return symbol?.declarations?.some((d) => ts.isClassDeclaration(d) || ts.isClassExpression(d))
+    ? symbol
+    : null;
+}
+
+/** Whether `type` is the class of `decl` or one of its descendants: a value
+ * its constructor may answer as its own instance (`return this.set(...)`,
+ * `return new Sub()`). */
+function instanceOfClassOrDescendant(
+  lowerer: Lowerer,
+  type: ts.Type,
+  decl: ts.ClassLikeDeclaration,
+): boolean {
+  const self = decl.name === undefined ? undefined : lowerer.checker.getSymbolAtLocation(decl.name);
+  if (self === undefined) return false;
+  const seen = new Set<ts.Symbol>();
+  let symbol = classSymbolOf(lowerer, type);
+  while (symbol !== null) {
+    if (symbol === self) return true;
+    if (seen.has(symbol)) return false;
+    seen.add(symbol);
+    const declared = lowerer.checker.getDeclaredTypeOfSymbol(symbol);
+    if (!declared.isClassOrInterface()) return false;
+    const bases = lowerer.checker.getBaseTypes(declared);
+    symbol = bases && bases.length > 0 ? classSymbolOf(lowerer, bases[0]!) : null;
+  }
+  return false;
+}
+
+/** True when the class's constructor source can answer an object of ANOTHER
+ * class in its hierarchy: a value `return` (not `this`, not inside a `try`
+ * with a `finally`) whose checker type is a class that is neither the class
+ * itself nor one of its descendants. The plan (constructorReturnPlan) marks
+ * the hierarchy when such a return lowers; a call through the hierarchy may
+ * lower first, so the marking is settled from the sources at collection
+ * instead (markForeignConstructorHierarchy). */
+export function constructorAnswersForeignObject(lowerer: Lowerer, info: ClassInfo): boolean {
+  const ctor = info.ctor;
+  if (ctor?.body === undefined || info.decl === null) return false;
+  // A JavaScript foreign return keeps its own lowering (the construction's
+  // foreign result), and a local class constructs through its environment:
+  // neither marks the hierarchy.
+  if (isJsSourceFile(ts.getSourceFileOfNode(ctor)) || info.localClass !== undefined) return false;
+  for (const stmt of ownValueReturns(ctor)) {
+    const value = withoutParentheses(stmt.expression!);
+    if (value.kind === ts.SyntaxKind.ThisKeyword || insideFinallyTry(stmt, ctor)) continue;
+    const type = lowerer.typeOf(value);
+    const parts = type.isUnionType() ? ts.constituentTypes(type) : [type];
+    const foreign = parts.some(
+      (part) =>
+        objectness(part) !== "never" &&
+        classSymbolOf(lowerer, part) !== null &&
+        !instanceOfClassOrDescendant(lowerer, part, info.decl!),
+    );
+    if (foreign) return true;
+  }
+  return false;
+}
+
+/** Settles the non-exact marking a class's constructor source implies, at
+ * collection, before any call through the hierarchy lowers. The hierarchy
+ * stays non-exact once marked. */
+export function markForeignConstructorHierarchy(lowerer: Lowerer, info: ClassInfo): void {
+  if (info.def.nonExact === true || info.base === null || info.generic) return;
+  if (constructorAnswersForeignObject(lowerer, info)) markHierarchyNonExact(info);
+}
+
 export function constructorReturnPlan(
   lowerer: Lowerer,
   info: ClassInfo,

@@ -2626,6 +2626,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.debounce",
         params: [DYN, DYN, DYN],
         result: DYN,
+        valueLength: 2,
         valueParams: [
           { mode: "optional", type: DYN, defaultValue: undefined },
           { mode: "optional", type: DYN, defaultValue: undefined },
@@ -2636,6 +2637,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.throttle",
         params: [DYN, DYN, DYN, DYN],
         result: DYN,
+        valueLength: 3,
         valueParams: [
           { mode: "optional", type: DYN, defaultValue: undefined },
           { mode: "optional", type: DYN, defaultValue: undefined },
@@ -2707,6 +2709,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.deprecate",
         params: [DYN, DYN, DYN, DYN],
         result: DYN,
+        valueLength: 3,
         valueParams: [
           { mode: "required", type: DYN },
           { mode: "required", type: DYN },
@@ -3283,6 +3286,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.readFdEncoded",
       "fs.readFdSync",
       "fs.readFdSyncBytes",
+      "fs.readFdDyn",
+      "fs.readFdBytesDyn",
       // The runtime encoding's check before a URL path converts
       // (fs-paths.ts).
       "fs.checkReadEncoding",
@@ -3312,6 +3317,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.writeFileOptionsDynModeSync",
       "fs.writeFileBytesOptionsDynModeSync",
       "fs.writeFileDataOptionsDynModeSync",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
     ],
     // The data forms (bytes, and the checked argument whose type the call
     // site did not pin down) and the { encoding, mode, flag } option-record
@@ -3325,6 +3332,8 @@ export const BUILTIN_MODULE_FN_ALIASES: Record<
       "fs.appendFileOptionsDynModeSync",
       "fs.appendFileBytesOptionsDynModeSync",
       "fs.appendFileDataOptionsDynModeSync",
+      "fs.writeFdDyn",
+      "fs.writeFdOptionsDyn",
     ],
     // The fs stream members (bytesRead/bytesWritten, pending, path, close),
     // and the constructor's spelling for options that can hold a signal.
@@ -3685,6 +3694,16 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       ],
       note: "the created temp directory plus its path, remove() and disposal hooks; the path is a string, so only the utf8 encoding is accepted",
     },
+    // @scriptc/fs-dir lowers in lowerFsDirCall: descriptor-relative opens,
+    // listings and kind reads behind an internal module whose Node body never
+    // runs, so the surface is the four runtime calls themselves.
+    {
+      id: "node-builtin.fs.dirDescriptors",
+      kind: "node-builtin",
+      name: "@scriptc/fs-dir descriptor operations",
+      fns: ["fs.dirOpenNoFollow", "fs.dirOpenChild", "fs.dirNames", "fs.dirChildKind"],
+      note: "descriptor-relative open, child open, name listing and entry-kind read",
+    },
     // ── the Date slice (lowerDateCall/lowerNew): statics, construction,
     // stored read-only values, calendar getters, and ISO formatting.
     {
@@ -3960,6 +3979,8 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "perf.resourceMark",
         "perf.resourceClear",
         "perf.resourceBufferSize",
+        "perf.addListener",
+        "perf.onHandlerSet",
         "perf.entryResourceNum",
         "perf.entryResourceHas",
         "perf.entryResourceStr",
@@ -3971,7 +3992,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
         "perf.entryKeep",
         "perf.entryRef",
       ],
-      note: "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize; the resource fields and toJSON",
+      note: "the PerformanceResourceTiming entries markResourceTiming builds from fetch timing info, clearResourceTimings and setResourceTimingBufferSize, and the resourcetimingbufferfull event with the listeners addEventListener and onresourcetimingbufferfull give it; the resource fields and toJSON",
     },
     {
       id: "node-builtin.perf_hooks.performance.eventLoopUtilization",
@@ -5002,9 +5023,10 @@ export function stdlibMemberFence(lowerer: Lowerer, access: ts.PropertyAccessExp
       "and Intl.DateTimeFormat objects with format(), the toLocaleString(), " +
       "toLocaleDateString() and toLocaleTimeString() forms with a locale and options (the " +
       "default locale, or one string tag validated and negotiated as Node does), " +
-      "Intl.NumberFormat's resolvedOptions(), and Intl.Segmenter with grapheme or word " +
-      "granularity; sentence segmentation, DateTimeFormat/ListFormat resolvedOptions, " +
-      "locale lists, and the remaining Intl constructors remain unsupported";
+      "Intl.NumberFormat's resolvedOptions(), and Intl.Segmenter over a locale list or " +
+      "options (grapheme, word and sentence granularity, with resolvedOptions()); " +
+      "DateTimeFormat/ListFormat resolvedOptions, supportedLocalesOf and the remaining Intl " +
+      "constructors remain unsupported";
   } else if (container === "Object" && member === "assign") {
     hint =
       "spread instead: { ...a, ...b } builds the merged record; what lowers: the empty-target " +

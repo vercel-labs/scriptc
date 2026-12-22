@@ -203,6 +203,11 @@ extern char **environ; /* env snapshot (scr_env_pairs) */
 static SCR_TL int scr_lib_argc = 0;
 static SCR_TL char **scr_lib_argv = NULL;
 static SCR_TL char **scr_lib_argv_owned = NULL;
+/* The byte lengths of a shifted argv's entries, owned by this thread once an
+ * entry is taken out of argv while scr_context_argv_lengths is set (a
+ * Worker's arguments, which may hold NUL bytes). scr_context_argv_lengths
+ * then points here, so the lengths stay aligned with scr_lib_argv. */
+static SCR_TL size_t *scr_lib_argv_lengths_owned = NULL;
 #if defined(_WIN32) && !defined(SCR_LIB)
 static SCR_TL char *scr_lib_argv_utf8 = NULL;
 #endif
@@ -347,6 +352,13 @@ static void scr_lib_cleanup(void) {
    * in every program, whatever it holds. */
   free(scr_lib_argv_owned);
   scr_lib_argv_owned = NULL;
+  free(scr_lib_argv_lengths_owned);
+  scr_lib_argv_lengths_owned = NULL;
+  scr_context_argv_lengths = NULL;
+  /* process.execArgv copies each flag into its own string, and the value
+   * scr_lib_take_flag_value hands out is read only during scr_test_init. */
+  for (int f = 0; f < scr_lib_exec_flag_count; f++) free((char *)scr_lib_exec_flags[f]);
+  scr_lib_exec_flag_count = 0;
 #if defined(_WIN32) && !defined(SCR_LIB)
   free(scr_lib_argv_utf8);
   scr_lib_argv_utf8 = NULL;
@@ -480,6 +492,34 @@ bool scr_lib_should_collapse_reexec_arg(ScrStr *cmd, ScrArr *args) {
   return collapse;
 }
 
+/* Takes argv[1] out of this thread's argv (scr_lib_argc >= 2). Every
+ * compaction of scr_lib_argv goes through here: when the thread's argument
+ * lengths are known (scr_context_argv_lengths, a Worker's arguments), they
+ * are shifted the same way into an owned copy, so process.argv decodes each
+ * remaining entry with its own length. Both new arrays are built before the
+ * old owned ones are freed, since either may be the source. */
+static void scr_lib_drop_first_arg(void) {
+  int argc = scr_lib_argc;
+  char **args = malloc((size_t)argc * sizeof(char *));
+  if (!args) scr_trap("out of memory");
+  args[0] = scr_lib_argv[0];
+  for (int i = 2; i < argc; i++) args[i - 1] = scr_lib_argv[i];
+  args[argc - 1] = NULL;
+  if (scr_context_argv_lengths != NULL) {
+    size_t *lengths = malloc((size_t)(argc - 1) * sizeof(size_t));
+    if (!lengths) scr_trap("out of memory");
+    lengths[0] = scr_context_argv_lengths[0];
+    for (int i = 2; i < argc; i++) lengths[i - 1] = scr_context_argv_lengths[i];
+    free(scr_lib_argv_lengths_owned);
+    scr_lib_argv_lengths_owned = lengths;
+    scr_context_argv_lengths = lengths;
+  }
+  free(scr_lib_argv_owned);
+  scr_lib_argv_owned = args;
+  scr_lib_argv = args;
+  scr_lib_argc = argc - 1;
+}
+
 #ifndef SCR_LIB
 /* Executable lane only: a library artifact has no argv and registers no
  * atexit handlers (the emitted library init never calls this; keeping it out
@@ -503,13 +543,7 @@ void scr_lib_init(int argc, char **argv) {
       scr_lib_fork_target_id = (double)target;
       scr_lib_fork_read_handle = (uintptr_t)read_handle;
       scr_lib_fork_write_handle = (uintptr_t)write_handle;
-      scr_lib_argv_owned = malloc((size_t)argc * sizeof(char *));
-      if (!scr_lib_argv_owned) scr_trap("out of memory");
-      scr_lib_argv_owned[0] = argv[0];
-      for (int i = 2; i < argc; i++) scr_lib_argv_owned[i - 1] = argv[i];
-      scr_lib_argv_owned[argc - 1] = NULL;
-      scr_lib_argc = argc - 1;
-      scr_lib_argv = scr_lib_argv_owned;
+      scr_lib_drop_first_arg();
     }
   }
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -1067,15 +1101,7 @@ const char *scr_lib_arg(int i) {
  * flags process.execArgv reports. Returns the recorded copy, or NULL when
  * the flag cap is reached. */
 static const char *scr_lib_take_first_arg(const char *exec_flag) {
-  char **args = malloc((size_t)scr_lib_argc * sizeof(char *));
-  if (!args) scr_trap("out of memory");
-  args[0] = scr_lib_argv[0];
-  for (int i = 2; i < scr_lib_argc; i++) args[i - 1] = scr_lib_argv[i];
-  args[scr_lib_argc - 1] = NULL;
-  free(scr_lib_argv_owned);
-  scr_lib_argv_owned = args;
-  scr_lib_argv = args;
-  scr_lib_argc--;
+  scr_lib_drop_first_arg();
 #if defined(_WIN32) && !defined(SCR_LIB)
   if (scr_lib_exec_flag_count < SCR_LIB_MAX_EXEC_FLAGS)
     scr_lib_exec_flag_indexes[scr_lib_exec_flag_count] =
@@ -1896,7 +1922,7 @@ void scr_env_unset_dyn(const ScrDyn *key) {
   scr_str_release(name);
 }
 
-static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii);
+static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii, bool check_size);
 
 /* Node's dotenv parser trims ASCII space/tab/newline and removes every CR,
  * including CR inside quoted values. Quoted values can span lines; only
@@ -2109,7 +2135,7 @@ void scr_process_load_env_file(const ScrDyn *value) {
     scr_str_release(path);
     return;
   }
-  ScrStr *content = scr_fs_read_file_core(path, true, NULL);
+  ScrStr *content = scr_fs_read_file_core(path, true, NULL, false);
   scr_str_release(path);
   if (!content) return;
   ScrDyn *entries = scr_env_parse_content(content, false);
@@ -5286,6 +5312,12 @@ static const char *scr_fs_err_path(const ScrStr *path, char buf[PATH_MAX]) {
 }
 #endif
 
+/* Lossy UTF-8 text of a path for OS error messages, matching String(buffer).
+ * Borrows `path`; returns +1. */
+static ScrStr *scr_fs_err_utf8(const ScrStr *path) {
+  return scr_str_adopt_utf8_lossy(scr_str_retain((ScrStr *)path), 0);
+}
+
 /* Exported (scr_runtime.h): scr_bytes.c's fs Buffer forms share it. */
 /* Keep metadata on the error itself until it crosses a checked-value
  * boundary. Failed operations do not populate the process identity cache. */
@@ -5301,8 +5333,8 @@ static ScrError *scr_fs_error_details(int e, const char *name, const char *messa
   scr_error_set_code(error, name);
   error->system_errno = number;
   error->system_call = scr_str_new(op, strlen(op));
-  error->system_path = path ? scr_str_retain((ScrStr *)path) : NULL;
-  error->system_dest = dest ? scr_str_retain((ScrStr *)dest) : NULL;
+  error->system_path = path ? scr_fs_err_utf8(path) : NULL;
+  error->system_dest = dest ? scr_fs_err_utf8(dest) : NULL;
   return error;
 }
 
@@ -5325,7 +5357,14 @@ ScrError *scr_fs_error(int e, const char *op, const ScrStr *path) {
   const char *name = scr_errno_name(e, namebuf, sizeof namebuf);
   const char *text = scr_errno_text(e);
   char pathbuf[PATH_MAX];
-  const char *shown = path ? scr_fs_err_path(path, pathbuf) : "";
+  ScrStr *lossy = NULL;
+  const char *shown = "";
+  if (path) {
+    ScrStr *text = scr_fs_err_utf8(path);
+    if (text == path) scr_str_release(text);
+    else lossy = text;
+    shown = lossy ? lossy->data : scr_fs_err_path(path, pathbuf);
+  }
   size_t cap = strlen(name) + strlen(text) + strlen(op) + strlen(shown) + 8;
   char *msg = malloc(cap);
   if (!msg) {
@@ -5334,6 +5373,7 @@ ScrError *scr_fs_error(int e, const char *op, const ScrStr *path) {
   int len = path
     ? snprintf(msg, cap, "%s: %s, %s '%s'", name, text, op, shown)
     : snprintf(msg, cap, "%s: %s, %s", name, text, op);
+  if (lossy) scr_str_release(lossy);
   ScrError *error = scr_fs_error_details(e, name, msg, (size_t)len, op, path, NULL);
   free(msg);
   return error;
@@ -5550,10 +5590,41 @@ static int scr_file_read_all(FILE *stream, int fd, bool text, ScrFileRead *out) 
   return 0;
 }
 
-static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii) {
+/* Node's kIoMaxLength (2 ** 31 - 1): a whole-file read of a larger regular
+ * file raises ERR_FS_FILE_TOO_LARGE from the descriptor's fstat before any
+ * byte is read, so the file's size is never reserved. */
+bool scr_fs_read_size_ok(int fd, bool remaining) {
+#ifdef _WIN32
+  struct _stat64 st;
+  if (_fstat64(fd, &st) != 0 || !S_ISREG(st.st_mode)) return true;
+#else
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return true;
+#endif
+  double size = (double)st.st_size;
+  if (remaining) {
+#ifdef _WIN32
+    __int64 pos = _lseeki64(fd, 0, SEEK_CUR);
+#else
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+#endif
+    if (pos > 0) size -= (double)pos;
+  }
+  if (size <= 2147483647.0) return true;
+  char message[96];
+  int len = snprintf(message, sizeof message, "File size (%.0f) is greater than 2 GiB", size);
+  scr_throw_error_msg_code(SCR_ERR_RANGE, message, (size_t)len, "ERR_FS_FILE_TOO_LARGE");
+  return false;
+}
+
+static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii, bool check_size) {
   FILE *f = scr_fs_fopen(path, "rb");
   if (!f) {
     scr_fs_throw(errno, "open", path);
+    return NULL;
+  }
+  if (check_size && !scr_fs_read_size_ok(fileno(f), false)) {
+    fclose(f);
     return NULL;
   }
   ScrFileRead out;
@@ -5580,6 +5651,7 @@ ScrBytes *scr_fs_read_file_bytes(ScrStr *path) {
   if (!scr_fs_path_ok(path, "path")) return NULL;
   FILE *f = scr_fs_fopen(path, "rb");
   if (!f) { scr_fs_throw(errno, "open", path); return NULL; }
+  if (!scr_fs_read_size_ok(fileno(f), false)) { fclose(f); return NULL; }
   ScrFileRead out;
   int error = scr_file_read_all(f, -1, false, &out);
   fclose(f);
@@ -5591,14 +5663,25 @@ ScrBytes *scr_fs_read_file_bytes(ScrStr *path) {
   return bytes;
 }
 
-/* readFileSync(path, "utf8") and fs.promises.readFile(path, "utf8"): the
- * file is read straight into string storage and decoded in place (Node's
- * Buffer utf8 decode: U+FFFD per malformed subpart, a BOM is kept). */
-ScrStr *scr_fs_read_file(ScrStr *path) {
+static ScrStr *scr_fs_read_file_text(ScrStr *path, bool check_size) {
   if (!scr_fs_path_ok(path, "path")) return NULL;
   size_t ascii = 0;
-  ScrStr *raw = scr_fs_read_file_core(path, false, &ascii);
+  ScrStr *raw = scr_fs_read_file_core(path, false, &ascii, check_size);
   return raw ? scr_str_adopt_utf8_lossy(raw, ascii) : NULL;
+}
+
+/* fs.promises.readFile(path, "utf8"): Node's async read stats the open
+ * descriptor and refuses an oversized regular file before reading, unlike
+ * readFileSync's exact utf8 fast path. */
+ScrStr *scr_fs_read_file_checked(ScrStr *path) {
+  return scr_fs_read_file_text(path, true);
+}
+
+/* readFileSync(path, "utf8"): the file is read straight into string
+ * storage and decoded in place (Node's Buffer utf8 decode: U+FFFD per
+ * malformed subpart, a BOM is kept). */
+ScrStr *scr_fs_read_file(ScrStr *path) {
+  return scr_fs_read_file_text(path, true);
 }
 
 static ScrStr *scr_fs_realpath_common(ScrStr *path, const char *op) {
@@ -6518,6 +6601,31 @@ bool scr_fs_fd_valid(double fd) {
   return true;
 }
 
+/* Node's read ladder stats the descriptor before it reads, so a descriptor
+ * that is not open reports the failed fstat, not a failed read. */
+bool scr_fs_fd_readable(double fd) {
+  struct stat info;
+  if (fstat((int)fd, &info) == 0) return true;
+  scr_fs_throw(errno, "fstat", NULL);
+  return false;
+}
+
+/* isFd's test over an untyped fs path, `value === (value | 0)`: the
+ * descriptor, or false with Node's getValidatedPath error pending for a
+ * number that is not a 32-bit integer (Node reads that one as a path).
+ * Borrows both. */
+bool scr_fs_dyn_descriptor(const ScrDyn *value, const ScrStr *name, double *fd) {
+  if (value->kind == SCR_DYN_NUM) {
+    double number = value->v.num;
+    if (number >= -2147483648.0 && number <= 2147483647.0 && trunc(number) == number) {
+      *fd = number;
+      return true;
+    }
+  }
+  scr_dyn_arg_type_fail(name->data, "of type string or an instance of Buffer or URL", value);
+  return false;
+}
+
 /* write(2) raises SIGPIPE before returning EPIPE when a pipe/socket peer has
  * closed; write(2)/pwrite(2) likewise raise SIGXFSZ before returning EFBIG at
  * RLIMIT_FSIZE. Node ignores both signals, so they arrive as catchable fs
@@ -7031,14 +7139,18 @@ void scr_fs_throw2(int e, const char *op, const ScrStr *src, const ScrStr *dest)
   const char *name = scr_errno_name(e, namebuf, sizeof namebuf);
   const char *text = scr_errno_text(e);
   char srcbuf[PATH_MAX], destbuf[PATH_MAX];
-  const char *shown_src = scr_fs_err_path(src, srcbuf);
-  const char *shown_dest = scr_fs_err_path(dest, destbuf);
+  ScrStr *shown_src_str = scr_fs_err_utf8(src);
+  ScrStr *shown_dest_str = scr_fs_err_utf8(dest);
+  const char *shown_src = scr_fs_err_path(shown_src_str, srcbuf);
+  const char *shown_dest = scr_fs_err_path(shown_dest_str, destbuf);
   size_t cap = strlen(name) + strlen(text) + strlen(op) + strlen(shown_src) + strlen(shown_dest) + 16;
   char *msg = malloc(cap);
   if (!msg) {
     scr_trap("scriptc: out of memory\n");
   }
   int len = snprintf(msg, cap, "%s: %s, %s '%s' -> '%s'", name, text, op, shown_src, shown_dest);
+  scr_str_release(shown_src_str);
+  scr_str_release(shown_dest_str);
   scr_fs_throw_details(e, name, msg, (size_t)len, op, src, dest);
   free(msg);
 }
@@ -7907,6 +8019,7 @@ static void scr_fs_throw_nopath(int e, const char *op) {
 }
 
 ScrStr *scr_fs_read_fd(double fd) {
+  if (!scr_fs_read_size_ok((int)fd, true)) return NULL;
   ScrFileRead out;
   int error = scr_file_read_all(NULL, (int)fd, true, &out);
   if (error) { scr_fs_throw_nopath(error, "read"); return NULL; }
@@ -7914,6 +8027,11 @@ ScrStr *scr_fs_read_fd(double fd) {
 }
 
 ScrBytes *scr_fs_read_fd_bytes(double fd) {
+  if (!scr_fs_read_size_ok((int)fd, false)) return NULL;
+  return scr_fs_read_fd_bytes_unchecked(fd);
+}
+
+ScrBytes *scr_fs_read_fd_bytes_unchecked(double fd) {
   ScrFileRead out;
   int error = scr_file_read_all(NULL, (int)fd, false, &out);
   if (error) { scr_fs_throw_nopath(error, "read"); return NULL; }
@@ -7964,16 +8082,45 @@ static double scr_process_dimension(double fd, bool rows) {
 double scr_process_columns(double fd) { return scr_process_dimension(fd, false); }
 double scr_process_rows(double fd) { return scr_process_dimension(fd, true); }
 
-/* process.stdin.setRawMode(mode). TTY stdin: libuv's UV_TTY_MODE_RAW
- * termios flag set — exactly what Node's setRawMode(true) applies — and
+/* process.stdin.setRawMode(mode). TTY stdin: libuv's termios mode —
+ * setRawMode(true)/'raw' is UV_TTY_MODE_RAW, 'io' is UV_TTY_MODE_IO, and
  * setRawMode(false) restores the termios saved at the first raw entry
  * (libuv's orig_termios), a no-op when raw mode was never entered.
  * NON-TTY stdin: Node's process.stdin is a Socket with no setRawMode
  * member at all, so the call throws Node's exact catchable TypeError.
- * A TTY call records the mode for process.stdin.isRaw. */
-static SCR_TL bool scr_stdin_raw;
+ * A TTY call records the mode for process.stdin.isRaw and rawMode. */
 
-bool scr_process_stdin_raw(void) { return scr_stdin_raw; }
+/* Which of the three states the last TTY call entered: Node's rawMode, and
+ * the one record the name comes from. A call that threw leaves it alone, so
+ * isRaw and rawMode always agree. */
+static SCR_TL ScrStdinMode scr_stdin_mode;
+
+bool scr_process_stdin_raw(void) { return scr_stdin_mode != SCR_STDIN_MODE_COOKED; }
+
+double scr_process_stdin_raw_mode(void) {
+  return scr_process_is_tty(0) ? (double)scr_stdin_mode : -1.0;
+}
+
+/* The name rawMode carries for the mode recorded above (+1). */
+ScrStr *scr_process_stdin_raw_mode_name(void) {
+  const bool io = scr_stdin_mode == SCR_STDIN_MODE_IO;
+  return scr_str_new(io ? "io" : "raw", io ? 2 : 3);
+}
+
+#if defined(_WIN32)
+/* Node's failed setRawMode: the ErrnoException uv_tty_set_mode returns. */
+static void scr_stdin_set_raw_fail(const char *code, int error_number) {
+  char text[48];
+  int n = snprintf(text, sizeof text, "setRawMode %s", code);
+  ScrStr *message = scr_str_new(text, n > 0 ? (size_t)n : 0);
+  ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
+  scr_str_release(message);
+  scr_error_set_code(error, code);
+  error->system_errno = error_number;
+  error->system_call = scr_str_new("setRawMode", 10);
+  scr_throw_obj(error, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+#endif
 
 #ifdef _WIN32
 static SCR_TL DWORD scr_stdin_cooked;
@@ -8015,16 +8162,15 @@ void scr_process_stdin_restore_mode(void) {
   (void)SetConsoleMode(h, scr_stdin_cooked);
 }
 
-void scr_process_stdin_set_raw_mode(bool raw) {
+bool scr_process_stdin_set_raw_mode(bool raw) {
   if (!isatty(0)) {
     const char msg[] = "process.stdin.setRawMode is not a function";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-    return;
+    return false;
   }
-  scr_stdin_raw = raw;
   HANDLE h = (HANDLE)_get_osfhandle(0);
   DWORD mode;
-  if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return;
+  if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return false;
   /* libuv's uv_tty_set_mode: raw mode assigns ENABLE_WINDOW_INPUT and
    * ENABLE_VIRTUAL_TERMINAL_INPUT (retried without the VT flag on consoles
    * that reject it), and setRawMode(false) assigns the cooked trio. The
@@ -8034,23 +8180,18 @@ void scr_process_stdin_set_raw_mode(bool raw) {
       scr_stdin_cooked = mode;
       scr_stdin_cooked_saved = true;
     }
-    (void)scr_stdin_console_apply(scr_stdin_console_set, h, true);
-  } else if (scr_stdin_cooked_saved) {
-    (void)scr_stdin_console_apply(scr_stdin_console_set, h, false);
+    return scr_stdin_console_apply(scr_stdin_console_set, h, true);
   }
+  if (!scr_stdin_cooked_saved) return true;
+  return scr_stdin_console_apply(scr_stdin_console_set, h, false);
 }
 #elif defined(__wasi__)
 void scr_process_stdin_restore_mode(void) {}
-
-void scr_process_stdin_set_raw_mode(bool raw) {
-  (void)raw;
-  const char msg[] = "process.stdin.setRawMode is not a function";
-  scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-}
 #else
 static SCR_TL struct termios scr_stdin_cooked;
 static SCR_TL struct stat scr_stdin_cooked_stat;
 static SCR_TL bool scr_stdin_cooked_saved = false;
+static SCR_TL struct termios scr_stdin_entry;
 
 /* libuv's uv_tty_reset_mode, which Node runs from its teardown: the mode
  * the terminal was in when raw mode was first entered comes back when the
@@ -8080,40 +8221,140 @@ void scr_process_stdin_restore_mode(void) {
   (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
-void scr_process_stdin_set_raw_mode(bool raw) {
-  if (!isatty(0)) {
+/* libuv's uv_tty_set_mode: the terminal is snapshotted when the session
+ * leaves cooked mode and every raw recipe starts from that snapshot, a mode
+ * the terminal is already in is skipped, and a refused tcgetattr or
+ * tcsetattr (EINTR retried) leaves the recorded mode alone. UV_TTY_MODE_RAW
+ * keeps output processing; UV_TTY_MODE_IO is cfmakeraw, which turns it off. */
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  if (!scr_process_is_tty(0)) {
     const char msg[] = "process.stdin.setRawMode is not a function";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-    return;
+    return false;
   }
-  scr_stdin_raw = raw;
-  if (raw) {
-    struct termios t;
-    if (tcgetattr(0, &t) != 0) return;
+  if (scr_stdin_mode == mode) return true;
+  if (scr_stdin_mode == SCR_STDIN_MODE_COOKED) {
+    int entered;
+    do {
+      entered = tcgetattr(0, &scr_stdin_entry);
+    } while (entered == -1 && errno == EINTR);
+    if (entered != 0) return false;
     if (!scr_stdin_cooked_saved) {
-      /* The descriptor's identity goes with the mode: the restore must not
-       * write it onto a different file that took fd 0 later. A descriptor
-       * that cannot be identified is still made raw, just not restored. */
       struct stat st;
       if (fstat(0, &st) == 0) {
-        scr_stdin_cooked = t;
+        scr_stdin_cooked = scr_stdin_entry;
         scr_stdin_cooked_stat = st;
         scr_stdin_cooked_saved = true;
       }
     }
-    /* libuv uv__tty_make_raw (UV_TTY_MODE_RAW) */
+  }
+  struct termios t = scr_stdin_entry;
+  if (mode == SCR_STDIN_MODE_RAW) {
     t.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
     t.c_oflag |= (tcflag_t)ONLCR;
     t.c_cflag |= (tcflag_t)CS8;
     t.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
     t.c_cc[VMIN] = 1;
     t.c_cc[VTIME] = 0;
-    (void)tcsetattr(0, TCSADRAIN, &t);
-  } else if (scr_stdin_cooked_saved) {
-    (void)tcsetattr(0, TCSADRAIN, &scr_stdin_cooked);
+  } else if (mode == SCR_STDIN_MODE_IO) {
+    t.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    t.c_oflag &= (tcflag_t)~OPOST;
+    t.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    t.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
+    t.c_cflag |= (tcflag_t)CS8;
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
   }
+  int rc;
+  do {
+    rc = tcsetattr(0, TCSADRAIN, &t);
+  } while (rc == -1 && errno == EINTR);
+  return rc == 0;
 }
 #endif /* _WIN32 */
+
+#if defined(_WIN32)
+/* libuv has no binary-safe console mode: uv_tty_set_mode answers UV_ENOTSUP
+ * for UV_TTY_MODE_IO, which the call throws without touching isRaw or
+ * rawMode. */
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  if (mode == SCR_STDIN_MODE_IO) {
+    if (!scr_process_is_tty(0)) {
+      const char msg[] = "process.stdin.setRawMode is not a function";
+      scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+      return false;
+    }
+    scr_stdin_set_raw_fail("ENOTSUP", -4049);
+    return false;
+  }
+  return scr_process_stdin_set_raw_mode(mode == SCR_STDIN_MODE_RAW);
+}
+#elif defined(__wasi__)
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  (void)mode;
+  const char msg[] = "process.stdin.setRawMode is not a function";
+  scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+  return false;
+}
+#endif
+
+/* The one place a setRawMode call lands: the platform arm applies the state,
+ * and the mode is recorded for isRaw and rawMode only when it took. */
+static void scr_stdin_enter(ScrStdinMode mode) {
+  if (!scr_stdin_platform_enter(mode)) return;
+  scr_stdin_mode = mode;
+}
+
+/* The mode a string argument names, or false when it names none. */
+static bool scr_stdin_mode_named(const ScrStr *mode, ScrStdinMode *out) {
+  if (mode->len == 3 && memcmp(mode->data, "raw", 3) == 0) *out = SCR_STDIN_MODE_RAW;
+  else if (mode->len == 2 && memcmp(mode->data, "io", 2) == 0) *out = SCR_STDIN_MODE_IO;
+  else return false;
+  return true;
+}
+
+/* errors.js's ERR_INVALID_ARG_VALUE for a mode string that names no mode. */
+static void scr_stdin_mode_argument_fail(const ScrStr *mode) {
+  ScrStr *shown = scr_str_inspect_value((ScrStr *)mode);
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "The argument 'mode' must be true, false, 'raw', or 'io'. Received ");
+  scr_jb_put_str(&b, shown);
+  ScrStr *msg = scr_jb_finish(&b);
+  scr_str_release(shown);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_ARG_VALUE");
+  scr_str_release(msg);
+}
+
+void scr_process_stdin_set_raw_mode_bool(bool raw) {
+  scr_stdin_enter(raw ? SCR_STDIN_MODE_RAW : SCR_STDIN_MODE_COOKED);
+}
+
+/* A string argument checks the member first, as Node does: on a pipe the
+ * call is the is-not-a-function TypeError whatever the string says. */
+void scr_process_stdin_set_raw_mode_named(const ScrStr *mode) {
+  if (!scr_process_is_tty(0)) {
+    const char msg[] = "process.stdin.setRawMode is not a function";
+    scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+    return;
+  }
+  ScrStdinMode selected;
+  if (!scr_stdin_mode_named(mode, &selected)) {
+    scr_stdin_mode_argument_fail(mode);
+    return;
+  }
+  scr_stdin_enter(selected);
+}
+
+/* The dynamic call: a string argument names a mode (or is Node's
+ * ERR_INVALID_ARG_VALUE), and every other value is Node's truthiness. */
+void scr_process_stdin_set_raw_mode_value(const ScrDyn *mode) {
+  if (mode->kind == SCR_DYN_STR) {
+    scr_process_stdin_set_raw_mode_named(mode->v.str);
+    return;
+  }
+  scr_process_stdin_set_raw_mode_bool(scr_dyn_truthy(mode));
+}
 
 /* Node's destroy() tears down the stream: the events unit (scr_events.c)
  * drops every stdin listener, stops watching fd 0, and ends a running
@@ -8158,12 +8399,19 @@ void scr_stats_release_v(void *p) { scr_stats_release(p); }
 #define SCR_STATS_IFLNK 0xA000u
 #define SCR_STATS_IFSOCK 0xC000u
 
+/* The mode bits the value carries: a checked-dynamic value keeps the number
+ * Node stores, and its bit test goes through ToUint32 like Node's. */
+static uint32_t scr_stats_mode_bits(const ScrStats *s) {
+  if (s->numbers) return scr_to_uint32(s->nums[SCR_STATS_MODE]);
+  return (uint32_t)s->fields[SCR_STATS_MODE];
+}
+
 static bool scr_stats_type_is(const ScrStats *s, unsigned type) {
 #ifdef _WIN32
   /* Node answers false for the types Windows does not have. */
   if (type == SCR_STATS_IFIFO || type == SCR_STATS_IFBLK || type == SCR_STATS_IFSOCK) return false;
 #endif
-  return (s->fields[SCR_STATS_MODE] & SCR_STATS_IFMT) == type;
+  return (scr_stats_mode_bits(s) & SCR_STATS_IFMT) == type;
 }
 
 bool scr_stats_is_file(ScrStats *s) { return s->is_file; }
@@ -8173,19 +8421,27 @@ bool scr_stats_is_block_device(ScrStats *s) { return scr_stats_type_is(s, SCR_ST
 bool scr_stats_is_character_device(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFCHR); }
 bool scr_stats_is_fifo(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFIFO); }
 bool scr_stats_is_socket(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFSOCK); }
-double scr_stats_dev(ScrStats *s) { return (double)s->fields[SCR_STATS_DEV]; }
-double scr_stats_mode(ScrStats *s) { return (double)s->fields[SCR_STATS_MODE]; }
-double scr_stats_nlink(ScrStats *s) { return (double)s->fields[SCR_STATS_NLINK]; }
-double scr_stats_uid(ScrStats *s) { return (double)s->fields[SCR_STATS_UID]; }
-double scr_stats_gid(ScrStats *s) { return (double)s->fields[SCR_STATS_GID]; }
-double scr_stats_rdev(ScrStats *s) { return (double)s->fields[SCR_STATS_RDEV]; }
-double scr_stats_blksize(ScrStats *s) { return (double)s->fields[SCR_STATS_BLKSIZE]; }
-double scr_stats_ino(ScrStats *s) { return (double)s->fields[SCR_STATS_INO]; }
-double scr_stats_size(ScrStats *s) { return (double)s->fields[SCR_STATS_SIZE]; }
-double scr_stats_blocks(ScrStats *s) { return (double)s->fields[SCR_STATS_BLOCKS]; }
+/* The integers as the value carried them: Node stores the numbers it was
+ * given, so a fractional or non-finite one reads back unchanged. */
+static double scr_stats_int(const ScrStats *s, size_t index) {
+  if (s->numbers) return s->nums[index];
+  return (double)s->fields[index];
+}
+
+double scr_stats_dev(ScrStats *s) { return scr_stats_int(s, SCR_STATS_DEV); }
+double scr_stats_mode(ScrStats *s) { return scr_stats_int(s, SCR_STATS_MODE); }
+double scr_stats_nlink(ScrStats *s) { return scr_stats_int(s, SCR_STATS_NLINK); }
+double scr_stats_uid(ScrStats *s) { return scr_stats_int(s, SCR_STATS_UID); }
+double scr_stats_gid(ScrStats *s) { return scr_stats_int(s, SCR_STATS_GID); }
+double scr_stats_rdev(ScrStats *s) { return scr_stats_int(s, SCR_STATS_RDEV); }
+double scr_stats_blksize(ScrStats *s) { return scr_stats_int(s, SCR_STATS_BLKSIZE); }
+double scr_stats_ino(ScrStats *s) { return scr_stats_int(s, SCR_STATS_INO); }
+double scr_stats_size(ScrStats *s) { return scr_stats_int(s, SCR_STATS_SIZE); }
+double scr_stats_blocks(ScrStats *s) { return scr_stats_int(s, SCR_STATS_BLOCKS); }
 
 /* Node's msFromTimeSpec: seconds * 1000 + nanoseconds / 1e6. */
 static double scr_stats_ms(const ScrStats *s, int which) {
+  if (s->numbers) return s->nums[SCR_STATS_FIELDS + which];
   return (double)s->sec[which] * 1000.0 + (double)s->nsec[which] / 1e6;
 }
 
@@ -9403,72 +9659,109 @@ ScrDyn *scr_dirent_dyn(ScrStr *name, ScrStr *parent, double kind) {
 
 /* ── checked-dynamic Stats values back to the snapshot ─────────────── */
 
-/* One integer member of a dynamic Stats object: a number member (Stats) and
- * a bigint member (BigIntStats) name the same snapshot field. */
-static bool scr_stats_dyn_field(const ScrDyn *object, const char *name, uint64_t *out) {
-  ScrDyn *value = scr_dyn_obj_get(object, name, strlen(name));
+/* Whether `object`'s prototype chain holds the Stats prototype the stat calls'
+ * ladder answers (and, for a typed slot, the BigIntStats one beside it) —
+ * Node's brand, Proxy [[GetPrototypeOf]] traps included. */
+static bool scr_stats_branded(const ScrDyn *object, bool bigint_too) {
+  switch (object->kind) {
+  case SCR_DYN_OBJ:
+  case SCR_DYN_ARR:
+  case SCR_DYN_FUNC:
+  case SCR_DYN_PROXY:
+    break;
+  default:
+    return false;
+  }
+  ScrDyn *current = scr_dyn_get_prototype((ScrDyn *)object);
+  bool branded = false;
+  while (current != NULL && current->kind != SCR_DYN_NULL) {
+    if (current == scr_stats_protos[0] || (bigint_too && current == scr_stats_protos[1])) {
+      branded = true;
+      break;
+    }
+    ScrDyn *next = scr_dyn_get_prototype(current);
+    scr_dyn_release(current);
+    current = next;
+  }
+  scr_dyn_release(current);
+  return branded;
+}
+
+/* One integer member of a dynamic Stats object: a number member (Stats) is
+ * kept as the double Node stores, a bigint member (BigIntStats) as the exact
+ * integer its BigInt64Array holds. */
+static bool scr_stats_dyn_field(const ScrDyn *object, const char *name, ScrStats *s, size_t index) {
+  ScrDyn *value = scr_dyn_obj_read(object, name, strlen(name));
   if (!value) return false;
+  bool ok = true;
   if (value->kind == SCR_DYN_NUM) {
-    *out = (uint64_t)value->v.num;
-    return true;
+    s->numbers = true;
+    s->nums[index] = value->v.num;
+    if (value->v.num >= 0 && value->v.num < 18446744073709551616.0)
+      s->fields[index] = (uint64_t)value->v.num;
+  } else if (value->kind == SCR_DYN_BIGINT) {
+    s->fields[index] = (uint64_t)scr_bigint_to_i64(value->v.bigint);
+    s->nums[index] = (double)s->fields[index];
+  } else {
+    ok = false;
   }
-  if (value->kind == SCR_DYN_BIGINT) {
-    *out = (uint64_t)scr_bigint_to_i64(value->v.bigint);
-    return true;
-  }
-  return false;
+  scr_dyn_release(value);
+  return ok;
 }
 
 /* One timestamp: a BigIntStats object carries the exact nanoseconds, a
- * number Stats object the millisecond value Node computes from them
- * (msFromTimeSpec: sec * 1000 + nsec / 1e6), which this inverts. */
-static bool scr_stats_dyn_time(const ScrDyn *object, int which, int64_t *sec, int64_t *nsec) {
+ * number Stats object the millisecond member Node computes from them
+ * (msFromTimeSpec: sec * 1000 + nsec / 1e6), kept as the double it is. */
+static bool scr_stats_dyn_time(const ScrDyn *object, int which, ScrStats *s) {
   char name[16];
   int len = snprintf(name, sizeof name, "%sNs", scr_stats_date_names[which]);
-  ScrDyn *value = scr_dyn_obj_get(object, name, (size_t)len);
+  ScrDyn *value = scr_dyn_obj_read(object, name, (size_t)len);
   if (value && value->kind == SCR_DYN_BIGINT) {
     /* nsFromTimeSpecBigInt: the BigInt quotient and remainder. */
     int64_t ns = scr_bigint_to_i64(value->v.bigint);
     int64_t q = ns / INT64_C(1000000000);
-    *sec = q;
-    *nsec = ns - q * INT64_C(1000000000);
+    s->sec[which] = q;
+    s->nsec[which] = ns - q * INT64_C(1000000000);
+    scr_dyn_release(value);
     return true;
   }
+  scr_dyn_release(value);
   len = snprintf(name, sizeof name, "%sMs", scr_stats_date_names[which]);
-  value = scr_dyn_obj_get(object, name, (size_t)len);
+  value = scr_dyn_obj_read(object, name, (size_t)len);
+  bool ok = true;
   if (value && value->kind == SCR_DYN_NUM) {
-    double ms = value->v.num;
-    double whole = floor(ms / 1000.0);
-    *sec = (int64_t)whole;
-    *nsec = (int64_t)llround((ms - whole * 1000.0) * 1e6);
-    return true;
+    s->numbers = true;
+    s->nums[SCR_STATS_FIELDS + which] = value->v.num;
+  } else if (value && value->kind == SCR_DYN_BIGINT) {
+    int64_t ms = scr_bigint_to_i64(value->v.bigint);
+    s->sec[which] = ms / 1000;
+    s->nsec[which] = (ms % 1000) * INT64_C(1000000);
+  } else {
+    ok = false;
   }
-  return false;
+  scr_dyn_release(value);
+  return ok;
 }
 
 /* A typed Stats slot taking a value the compiler held as a checked-dynamic
  * value: the stat calls' run-time options ladder answers Node's Stats or
  * BigIntStats object (the member table its `bigint` option chose), and this
- * copies the object's fields into the snapshot handle the typed members
- * read. The object's prototype is the brand: anything else is a value the
- * slot's type cannot hold, the same TypeError the other checked
- * conversions throw. */
+ * copies the object's members into the snapshot handle the typed members
+ * read. Anything outside the brand is a value the slot's type cannot hold,
+ * the same TypeError the other checked conversions throw. */
 ScrStats *scr_stats_from_dyn(const ScrDyn *object) {
   static const char *const names[SCR_STATS_FIELDS] = {
     "dev", "mode", "nlink", "uid", "gid", "rdev", "blksize", "ino", "size", "blocks",
   };
-  bool branded =
-    object->kind == SCR_DYN_OBJ &&
-    (object->prototype == scr_stats_protos[0] || object->prototype == scr_stats_protos[1]);
-  if (branded) {
+  if (scr_stats_branded(object, true)) {
     ScrStats *s = scr_stats_new();
     for (size_t i = 0; i < SCR_STATS_FIELDS; i++) {
-      if (!scr_stats_dyn_field(object, names[i], &s->fields[i])) goto fail;
+      if (!scr_stats_dyn_field(object, names[i], s, i)) goto fail;
     }
     for (int i = 0; i < 4; i++) {
-      if (!scr_stats_dyn_time(object, i, &s->sec[i], &s->nsec[i])) goto fail;
+      if (!scr_stats_dyn_time(object, i, s)) goto fail;
     }
-    unsigned type = (unsigned)(s->fields[SCR_STATS_MODE] & SCR_STATS_IFMT);
+    unsigned type = (unsigned)(scr_stats_mode_bits(s) & SCR_STATS_IFMT);
     s->is_file = type == SCR_STATS_IFREG;
     s->is_dir = type == SCR_STATS_IFDIR;
     s->is_symlink = type == SCR_STATS_IFLNK;
@@ -9476,9 +9769,14 @@ ScrStats *scr_stats_from_dyn(const ScrDyn *object) {
   fail:
     scr_stats_release(s);
   }
+  if (scr_exc_pending()) return NULL;
   scr_dyn_check_fail(NULL, "Stats", object);
   return NULL;
 }
+
+/* `x instanceof fs.Stats` over a value only the runtime knows: true for the
+ * stat calls' answer, a descendant of it, and a Proxy over either. */
+bool scr_stats_is_dyn(const ScrDyn *value) { return scr_stats_branded(value, false); }
 
 /* The same extraction for a `Stats | undefined` slot: the ladder answers the
  * dynamic undefined for a missing entry whose stat was suppressed. */
@@ -19043,3 +19341,32 @@ ScrDyn *scr_crypto_get_random_values_dyn(ScrDyn *value) {
 const ScrEventTargetOps *scr_optional_event_target = NULL;
 const ScrDcOps *scr_optional_dc = NULL;
 const ScrInspectOps *scr_optional_inspect = NULL;
+ScrDgramToDynFn scr_optional_dgram_to_dyn = NULL;
+
+double scr_dc_channel_handle(ScrDcHandleCache *channel, const char *name) {
+  if (!channel->resolved) {
+    channel->resolved = true;
+    channel->handle = NAN;
+    if (scr_optional_dc != NULL) {
+      ScrStr *text = scr_str_new(name, strlen(name));
+      ScrDyn *key = scr_dyn_new_str(text);
+      scr_str_release(text);
+      double handle = scr_optional_dc->channel(key);
+      scr_dyn_release(key);
+      if (handle == handle) channel->handle = handle;
+    }
+  }
+  return channel->handle;
+}
+
+bool scr_dc_channel_active(ScrDcHandleCache *channel, const char *name) {
+  double handle = scr_dc_channel_handle(channel, name);
+  return handle == handle && scr_optional_dc != NULL &&
+         scr_optional_dc->chan_has_subscribers(handle);
+}
+
+void scr_dc_channel_publish(ScrDcHandleCache *channel, const char *name, ScrDyn *message) {
+  double handle = scr_dc_channel_handle(channel, name);
+  if (handle == handle && scr_optional_dc != NULL) scr_optional_dc->publish(handle, message);
+  scr_dyn_release(message);
+}

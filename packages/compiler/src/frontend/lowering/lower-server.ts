@@ -2294,6 +2294,40 @@ function lowerNetServerMethodCall(
       return { kind: "libCall", fn, args: callArgs, type: VOID, loc };
     return receiverReturningCall(lowerer, fn, callArgs, NETSERVER_T, loc);
   }
+  if (name === "updateSettings") {
+    const serverType = ts.symbolNameOf(lowerer.typeOf(access.expression).getSymbol());
+    if (serverType !== "Http2Server" && serverType !== "Http2SecureServer") return null;
+    requireStatementPosition(lowerer, call, "server.updateSettings(...)");
+    if (args.length > 1) {
+      lowerer.noLowering(
+        `server.updateSettings with ${args.length} arguments`,
+        call,
+        "use updateSettings([settings])",
+      );
+    }
+    const receiver = coerceToHandle(lowerer, access.expression, NETSERVER_T);
+    if (args.length === 0) {
+      return {
+        kind: "libCall",
+        fn: "http2.serverUpdateSettings0",
+        args: [receiver],
+        type: VOID,
+        loc,
+      };
+    }
+    const settingsV = lowerer.lowerExpr(args[0]!);
+    const dynSettings: IrExpr =
+      settingsV.type.kind === "dyn"
+        ? settingsV
+        : { kind: "dynFrom", value: settingsV, type: DYN, loc };
+    return {
+      kind: "libCall",
+      fn: "http2.serverUpdateSettings",
+      args: [receiver, dynSettings],
+      type: VOID,
+      loc,
+    };
+  }
   if (name === "closeAllConnections" || name === "closeIdleConnections") {
     requireStatementPosition(lowerer, call, `server.${name}()`);
     if (args.length !== 0)
@@ -2362,14 +2396,17 @@ function lowerNetServerMethodCall(
         cb = peelDynCallListener(lowerer, nodes[count - 1]!, "listen callbacks");
         if (cb !== null) count--;
       }
-      for (let i = 0; i < count; i++) positional.push(lowerer.lowerExprExpecting(nodes[i]!, DYN));
+      for (let i = 0; i < Math.min(count, 3); i++)
+        positional.push(lowerer.lowerExprExpecting(nodes[i]!, DYN));
       while (positional.length < 3) positional.push(dynUndefinedExpr(loc));
-      const fence = ladderFenceExpr(
+      let fence = ladderFenceExpr(
         lowerer,
         "listen with a runtime options object or pipe path",
         call,
         "pass the port as a number, the path as a string, or the options as an object literal — port, host, ipv6Only, and reusePort are the supported options",
       );
+      for (let i = count - 1; i >= 3; i--)
+        fence = afterIgnoredListenArg(lowerer, lowerer.lowerExprExpecting(nodes[i]!, DYN), fence);
       return listenResult(
         cb === null ? "net.listenDyn" : "net.listenDynCb",
         cb === null ? [receiver, ...positional, fence] : [receiver, ...positional, cb, fence],
@@ -2727,12 +2764,11 @@ function lowerNetServerMethodCall(
     // listen(path[, cb]): a string first argument names a Unix socket
     // (the runtime takes a numeric string as a port, Node's isPipeName).
     if (lowerer.mapTypeOf(lowerer.typeOf(args[0]!))?.kind === "string") {
-      if (args.length > 2) {
-        lowerer.noLowering(
-          `listen(path) with ${args.length} arguments`,
-          call,
-          "the supported form is listen(path[, callback])",
-        );
+      if (
+        args.length > 2 ||
+        args.slice(1).some((node) => listenArgRole(lowerer, node) === "number")
+      ) {
+        return lowerListenDyn(args);
       }
       const path = lowerer.lowerExprExpecting(args[0]!, STRING);
       if (args.length === 1) return listenResult("net.listenPath", [receiver, path]);
@@ -3023,6 +3059,32 @@ function lowerNetServerMethodCall(
       return {
         kind: "libCall",
         fn: "net.serverOnNewListener",
+        args: [receiver, cb, once],
+        type: VOID,
+        loc,
+      };
+    }
+    if (event === "unknownProtocol") {
+      const serverType = ts.symbolNameOf(lowerer.typeOf(access.expression).getSymbol());
+      if (serverType !== "Http2Server" && serverType !== "Http2SecureServer") {
+        lowerer.noLowering(
+          `unknownProtocol listeners on a '${serverType}' server`,
+          call,
+          "only an http2 server has the 'unknownProtocol' event",
+        );
+      }
+      const { cb } = lowerCallbackArg(
+        lowerer,
+        args[1]!,
+        "unknownProtocol listeners",
+        1,
+        (p) => p.kind === "netSocket",
+        "use (socket) or ()",
+        [NETSOCKET_T],
+      );
+      return {
+        kind: "libCall",
+        fn: "http2.serverOnUnknownProtocol",
         args: [receiver, cb, once],
         type: VOID,
         loc,
@@ -4474,9 +4536,12 @@ function lowerNetSocketMethodCall(
       loc,
     };
     const declared = lowerer.mapTypeOf(lowerer.typeOf(call));
-    return declared === null || declared.kind === "dyn"
-      ? value
-      : lowerer.coerceInto(call, value, declared);
+    if (declared === null || declared.kind === "dyn") return value;
+    const nullable =
+      name === "getCipher"
+        ? (lowerer.withNullArmOf(lowerer.withUndefinedArm(declared)) ?? declared)
+        : declared;
+    return lowerer.coerceInto(call, value, nullable);
   }
   if (name === "getEphemeralKeyInfo" && args.length === 0) {
     // TLSSocket.getEphemeralKeyInfo(): an object, or null server-side and
@@ -7196,6 +7261,15 @@ export function lowerServerProperty(
         kind: "libCall",
         fn: "http2.sessionSettingsGet",
         args: [recv(), boolLit(m === "localSettings", loc)],
+        type: DYN,
+        loc,
+      };
+    }
+    if (m === "state" || m === "originSet") {
+      return {
+        kind: "libCall",
+        fn: m === "state" ? "http2.sessionState" : "http2.sessionOriginSet",
+        args: [recv()],
         type: DYN,
         loc,
       };
@@ -9923,6 +9997,7 @@ function lowerHttp2ModuleCall(
     let sni: IrExpr | null = null;
     let allowHttp1 = false;
     let enableConnectProtocol = false;
+    let unknownProtocolTimeout = 10000;
     const lowerSniValue = (node: ts.Expression, blame: ts.Node): void => {
       sni = lowerSniCallbackValue(lowerer, node, blame, "createSecureServer");
     };
@@ -10004,6 +10079,26 @@ function lowerHttp2ModuleCall(
           );
         }
         allowHttp1 = true;
+        return;
+      }
+      if (k === "unknownProtocolTimeout") {
+        const value = initializer === null ? null : lowerer.lowerExpr(initializer);
+        if (value === null || value.type.kind !== "f64" || value.kind !== "numLit") {
+          lowerer.noLowering(
+            "createSecureServer with a non-literal unknownProtocolTimeout",
+            prop,
+            "spell the millisecond timeout as a number literal",
+          );
+        }
+        const n = value.kind === "numLit" ? value.value : NaN;
+        if (!(Number.isInteger(n) && n >= 0 && n <= 4294967295)) {
+          lowerer.noLowering(
+            "createSecureServer with an out-of-range unknownProtocolTimeout",
+            prop,
+            "the value must be an integer >= 0 && <= 4294967295 (Node's validateUint32)",
+          );
+        }
+        unknownProtocolTimeout = n;
         return;
       }
       if (k === "cert" || k === "key") {
@@ -10123,7 +10218,13 @@ function lowerHttp2ModuleCall(
         return {
           kind: "libCall",
           fn: "http2.createSecureServerH2Req",
-          args: [cert, key, cb, boolLit(enableConnectProtocol, loc)],
+          args: [
+            cert,
+            key,
+            cb,
+            boolLit(enableConnectProtocol, loc),
+            numLit(unknownProtocolTimeout, loc),
+          ],
           type: NETSERVER_T,
           loc,
         };
@@ -10131,7 +10232,7 @@ function lowerHttp2ModuleCall(
       return {
         kind: "libCall",
         fn: "http2.createSecureServerH2",
-        args: [cert, key, boolLit(enableConnectProtocol, loc)],
+        args: [cert, key, boolLit(enableConnectProtocol, loc), numLit(unknownProtocolTimeout, loc)],
         type: NETSERVER_T,
         loc,
       };
@@ -10140,7 +10241,13 @@ function lowerHttp2ModuleCall(
       return {
         kind: "libCall",
         fn: "http2.createSecureServerSni",
-        args: [cert, key, sni, boolLit(enableConnectProtocol, loc)],
+        args: [
+          cert,
+          key,
+          sni,
+          boolLit(enableConnectProtocol, loc),
+          numLit(unknownProtocolTimeout, loc),
+        ],
         type: NETSERVER_T,
         loc,
       };
@@ -10150,7 +10257,13 @@ function lowerHttp2ModuleCall(
       return {
         kind: "libCall",
         fn: "http2.createSecureServerReq",
-        args: [cert, key, cb, boolLit(enableConnectProtocol, loc)],
+        args: [
+          cert,
+          key,
+          cb,
+          boolLit(enableConnectProtocol, loc),
+          numLit(unknownProtocolTimeout, loc),
+        ],
         type: NETSERVER_T,
         loc,
       };
@@ -10158,7 +10271,7 @@ function lowerHttp2ModuleCall(
     return {
       kind: "libCall",
       fn: "http2.createSecureServer",
-      args: [cert, key, boolLit(enableConnectProtocol, loc)],
+      args: [cert, key, boolLit(enableConnectProtocol, loc), numLit(unknownProtocolTimeout, loc)],
       type: NETSERVER_T,
       loc,
     };
@@ -12699,12 +12812,8 @@ function lowerHttpResMethodCall(
           lowerer.noLowering("res.writeEarlyHints arguments", call, "pass one header object");
         return {
           kind: "libCall",
-          fn: "http2.responseWriteInformation",
-          args: [
-            receiver,
-            numLit(103, loc),
-            h2HeaderPairsArg(lowerer, args[0]!, "writeEarlyHints headers"),
-          ],
+          fn: "http2.responseWriteEarlyHints",
+          args: [receiver, h2HeaderPairsArg(lowerer, args[0]!, "writeEarlyHints headers")],
           type: BOOL,
           loc,
         };

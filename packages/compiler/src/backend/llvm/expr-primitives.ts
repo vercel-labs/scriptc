@@ -53,7 +53,7 @@ import {
   withinUint32,
   type IntegerRange,
 } from "../../ir/integer-ranges.js";
-import { charAtUnitRead, emitArrayValues } from "./expr-containers.js";
+import { charAtUnitRead, emitArrayValues, emitRetargetedTransferCheck } from "./expr-containers.js";
 import {
   constantDivisor,
   emitCheckedRemainder,
@@ -793,6 +793,8 @@ export function emitOperatorExpr(
       // value — release the old value before storing the retained value.
       const self = matchStringSelfConcat(e.localId, e.value);
       if (self) return host.emitStringSelfConcatAssign(e.localId, self.left, self.suffix, true);
+      const boxedAdd = host.emitBoxedJsSelfAdd(e.localId, e.value);
+      if (boxedAdd) return boxedAdd;
       const b = host.binding(e.localId);
       const v = host.emitExpr(e.value);
       if (host.storeInt32Local(e.localId, v, e.value)) return v;
@@ -1596,6 +1598,7 @@ export function emitContainerExpr(
             `call void @scr_arr_reserve_spread(ptr ${arr}, ptr ${v.name}, ${host.sizeType} ${plain})`,
           );
           // A literal with spreads is never an int32 allocation.
+          emitRetargetedTransferCheck(host, v.name, v.type, elem);
           host.emitArrayCopyLoop(arr, v.name, runtimeAccess(acc));
           continue;
         }

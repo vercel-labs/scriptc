@@ -38,23 +38,13 @@ permissions:
   contents: read
 
 jobs:
-  # The platforms, from .github/release-platforms.json, for the packs and cli
-  # matrices.
-  plan:
-    name: Plan the platform builds
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      platforms: ${{ steps.platforms.outputs.platforms }}
-      windows: ${{ steps.platforms.outputs.windows }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ inputs.ref }}
-      - id: platforms
-        run: |
-          echo "platforms=$(jq -c . .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
-          echo "windows=$(jq -r 'any(.[]; .platform == "windows-x64")' .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
+  # The packs and cli jobs write the platforms out rather than reading
+  # .github/release-platforms.json in a matrix expression. A matrix GitHub
+  # only learns from a job's output leaves the check runs named
+  # "Build native package (${{ matrix.platform }})" until that job finishes,
+  # and a run cancelled before then keeps those names.
+  # tests/harness/release-platforms.test.ts fails when either list and the
+  # JSON disagree.
 
   # Collects the native compiler's function layout on this commit
   # (scripts/refresh-cli-layout.mjs), then its profile with that layout
@@ -186,8 +176,9 @@ jobs:
   # from the libxml2-windows-x64 artifact.
   libxml2:
     name: Build static libxml2 (Windows)
-    needs: plan
-    if: needs.plan.outputs.windows == 'true'
+    # Every release platform list in .github/release-platforms.json carries a
+    # Windows platform, so the static libxml2 the Windows helper links is
+    # always part of the build.
     runs-on: windows-2022
     # The action bounds each phase; this bounds the job as a whole.
     timeout-minutes: 30
@@ -208,14 +199,80 @@ jobs:
   # the executables' modes) for that platform's cli job.
   packs:
     name: Build helper and runtime pack (${{ matrix.platform }})
-    needs: [plan, libxml2]
+    needs: libxml2
     # Runs after the libxml2 job completes, including when it failed or was
     # skipped: only the Windows leg then fails, on the artifact it needs.
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.platforms) }}
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+            helper: llvm-darwin-arm64
+            runtime: runtime-darwin-arm64
+            cli: cli-darwin-arm64
+            lld_dist: arm64
+          - platform: darwin-x64
+            runner: macos-15-intel
+            helper: llvm-darwin-x64
+            runtime: runtime-darwin-x64
+            cli: cli-darwin-x64
+            lld_dist: x64
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-gnu
+            runtime: runtime-linux-x64-gnu
+            cli: cli-linux-x64-gnu
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            helper: llvm-linux-arm64-gnu
+            runtime: runtime-linux-arm64-gnu
+            cli: cli-linux-arm64-gnu
+            llvm_asset: LLVM-22.1.8-Linux-ARM64
+            llvm_dist: arm64
+            use_zig: true
+          - platform: windows-x64
+            runner: windows-2022
+            helper: llvm-win32-x64-msvc
+            runtime: runtime-win32-x64-msvc
+            cli: cli-win32-x64-msvc
+            use_zig: true
+          - platform: windows-arm64
+            runner: windows-2022
+            helper: llvm-win32-x64-msvc
+            runtime: runtime-win32-arm64-msvc
+            use_zig: true
+          - platform: linux-x64-musl
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-musl
+            runtime: runtime-linux-x64-musl
+            cli: cli-linux-x64-musl
+            seed_helper: llvm-linux-x64-gnu
+            cli_target: x86_64-linux-musl
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
+          - platform: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            helper: llvm-linux-arm64-musl
+            runtime: runtime-linux-arm64-musl
+            cli: cli-linux-arm64-musl
+            seed_helper: llvm-linux-arm64-gnu
+            cli_target: aarch64-linux-musl
+            llvm_asset: LLVM-22.1.8-Linux-ARM64
+            llvm_dist: arm64
+            use_zig: true
+          - platform: wasm32-wasi
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-gnu
+            runtime: runtime-wasm32-wasi
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
     runs-on: ${{ matrix.runner }}
     # The Intel macOS helper and pack take the longest: the static LLVM and
     # lld build alone reaches two and a half hours there, and the runtime
@@ -283,18 +340,18 @@ jobs:
       # The Windows helper links lld's COFF driver, which pulls in
       # LLVMWindowsManifest and the static libxml2 the job above builds.
       - name: Download static libxml2 (Windows)
-        if: matrix.platform == 'windows-x64'
+        if: startsWith(matrix.platform, 'windows')
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: libxml2-windows-x64
           path: ${{ runner.temp }}/libxml2
       - name: Point the Windows helper at the static libxml2
-        if: matrix.platform == 'windows-x64'
+        if: startsWith(matrix.platform, 'windows')
         shell: pwsh
         run: |
           "CMAKE_PREFIX_PATH=$($env:RUNNER_TEMP -replace '\\', '/')/libxml2" >> $env:GITHUB_ENV
       - name: Build native packages (POSIX)
-        if: matrix.platform != 'windows-x64'
+        if: ${{ !startsWith(matrix.platform, 'windows') }}
         run: |
           if [ -n "${SCRIPTC_HELPER_LLD_DIR:-}" ]; then
             export LLD_DIR="$SCRIPTC_HELPER_LLD_DIR"
@@ -323,6 +380,20 @@ jobs:
         run: |
           pnpm --filter @scriptc/${{ matrix.helper }} build:native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter @scriptc/${{ matrix.runtime }} build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The ARM64 Windows pack has no hosted Windows ARM64 runner, so it
+      # cross-builds with Zig's aarch64-windows-gnu sysroot
+      # (packages/runtime-win32-arm64-msvc/scripts/config.mjs) and links
+      # against the COFF objects the x64 helper emits for that target.
+      - name: Build native packages (Windows ARM64)
+        if: matrix.platform == 'windows-arm64'
+        shell: pwsh
+        run: |
+          pnpm --filter @scriptc/${{ matrix.helper }} build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CC = 'zig'
+          $env:AR = 'zig'
           pnpm --filter @scriptc/${{ matrix.runtime }} build:native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify the macOS helper keeps no Homebrew runtime dependency
@@ -359,7 +430,7 @@ jobs:
   # the packs and the CLI.
   cli:
     name: Build native package (${{ matrix.platform }})
-    needs: [plan, packs, cli-profile]
+    needs: [packs, cli-profile]
     # Runs when the profile job fails or is skipped; the CLI builds then use
     # the committed profile. A platform whose packs failed fails here when its
     # packs artifact is missing.
@@ -367,7 +438,73 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.platforms) }}
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+            helper: llvm-darwin-arm64
+            runtime: runtime-darwin-arm64
+            cli: cli-darwin-arm64
+            lld_dist: arm64
+          - platform: darwin-x64
+            runner: macos-15-intel
+            helper: llvm-darwin-x64
+            runtime: runtime-darwin-x64
+            cli: cli-darwin-x64
+            lld_dist: x64
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-gnu
+            runtime: runtime-linux-x64-gnu
+            cli: cli-linux-x64-gnu
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            helper: llvm-linux-arm64-gnu
+            runtime: runtime-linux-arm64-gnu
+            cli: cli-linux-arm64-gnu
+            llvm_asset: LLVM-22.1.8-Linux-ARM64
+            llvm_dist: arm64
+            use_zig: true
+          - platform: windows-x64
+            runner: windows-2022
+            helper: llvm-win32-x64-msvc
+            runtime: runtime-win32-x64-msvc
+            cli: cli-win32-x64-msvc
+            use_zig: true
+          - platform: windows-arm64
+            runner: windows-2022
+            helper: llvm-win32-x64-msvc
+            runtime: runtime-win32-arm64-msvc
+            use_zig: true
+          - platform: linux-x64-musl
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-musl
+            runtime: runtime-linux-x64-musl
+            cli: cli-linux-x64-musl
+            seed_helper: llvm-linux-x64-gnu
+            cli_target: x86_64-linux-musl
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
+          - platform: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            helper: llvm-linux-arm64-musl
+            runtime: runtime-linux-arm64-musl
+            cli: cli-linux-arm64-musl
+            seed_helper: llvm-linux-arm64-gnu
+            cli_target: aarch64-linux-musl
+            llvm_asset: LLVM-22.1.8-Linux-ARM64
+            llvm_dist: arm64
+            use_zig: true
+          - platform: wasm32-wasi
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-gnu
+            runtime: runtime-wasm32-wasi
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
     runs-on: ${{ matrix.runner }}
     # The optimized native CLI takes most of a platform's build: 62-86
     # minutes on darwin-x64, and from 68 to over 90 on darwin-arm64, whose
@@ -411,7 +548,7 @@ jobs:
       # package's sibling files are absent, and the compiler build then cannot
       # resolve the packages it imports. Copying the store's files into
       # node_modules keeps every real path inside the checkout.
-      - run: pnpm install --frozen-lockfile ${{ matrix.platform == 'windows-x64' && '--package-import-method=copy' || '' }}
+      - run: pnpm install --frozen-lockfile ${{ startsWith(matrix.platform, 'windows') && '--package-import-method=copy' || '' }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: packs-${{ matrix.platform }}
@@ -522,3 +659,4 @@ jobs:
           name: native-${{ matrix.runtime }}
           path: ${{ runner.temp }}/mobile-pack
           retention-days: 7
+

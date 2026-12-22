@@ -122,6 +122,7 @@ void *scr_wasm_import_funcref(void *inst, int32_t index);
 #define SCR_WASM_PAGE 65536u
 #define SCR_WASM_MAX_PAGES 65536u
 #define SCR_WASM_MAX_TABLE 10000000u
+#define SCR_WASM_MAX_PARAMS 1000u
 /* Every `base + zext(i32) + offset(u32) + size` the translated code can
  * form stays inside this reservation, so an access past the memory faults
  * on a PROT_NONE page instead of reaching other mappings. */
@@ -272,9 +273,17 @@ static const char *const scr_wasm_error_names[] = {"CompileError", "LinkError", 
 static const char *const scr_wasm_error_names[] = {"CompileError", "LinkError", "RuntimeError"};
 #endif
 
+#ifdef SCR_WASM_JSPI
+static ScrDyn *scr_wasm_error_proto_for_name(const ScrStr *name);
+#endif
+
 /* A WebAssembly error: an Error whose inherited (not own) name is the
  * class's. Borrows message. +1. */
 static ScrError *scr_wasm_error_make(int which, ScrStr *message) {
+#ifdef SCR_WASM_JSPI
+  if (which == SCR_WASM_SUSPEND_ERROR)
+    scr_error_custom_prototype_hook = scr_wasm_error_proto_for_name;
+#endif
   ScrError *e = scr_error_new(SCR_ERR_ERROR, message);
   scr_str_release(e->name);
   const char *name = scr_wasm_error_names[which];
@@ -357,11 +366,14 @@ static void scr_wasm_suspending_release(void *p) {
   free(s);
 }
 
+static ScrDyn *scr_wasm_suspending_prototype(void);
+
 static const ScrDynHandleOps scr_wasm_suspending_ops = {
     .cls = "Suspending",
     .retain = scr_wasm_suspending_retain,
     .release = scr_wasm_suspending_release,
     .to_string_tag = "WebAssembly.Suspending",
+    .prototype = scr_wasm_suspending_prototype,
 };
 
 /* Whether `v` is a WebAssembly.Suspending object. */
@@ -371,6 +383,42 @@ static bool scr_wasm_is_suspending(const ScrDyn *v) {
 
 static ScrWasmSuspending *scr_wasm_suspending_of(const ScrDyn *v) {
   return scr_wasm_is_suspending(v) ? v->v.handle.ptr : NULL;
+}
+
+/* The program's class-thenable reader, registered once per script thread at
+ * startup by the code that reads WebAssembly.Suspending as a value: a wrapper
+ * built from that value has no call site to carry the reader, and a class
+ * instance returned by its import keeps `then` on the prototype, which only
+ * the compiled reader finds. The registration is thread-local because the
+ * reader belongs to the thread that made it: a worker registers its own at
+ * its startup, from its own heap. */
+static SCR_TL ScrDyn *scr_wasm_suspending_program_reader;
+/* Whether this thread's reader cleanup is on its exit stack. The cleanup
+ * clears it, matching scr_wasm_stack_accessor_cleanup, so a thread that is
+ * past its cleanup and registers again still frees what it stores. */
+static SCR_TL bool scr_wasm_suspending_reader_registered = false;
+
+/* A script thread's reader dies with the thread: a short-lived worker that
+ * built a Suspending from the constructor value would otherwise lose the
+ * reference the registration took. */
+static void scr_wasm_suspending_reader_cleanup(void) {
+  scr_dyn_release(scr_wasm_suspending_program_reader);
+  scr_wasm_suspending_program_reader = NULL;
+  scr_wasm_suspending_reader_registered = false;
+}
+
+void scr_wasm_set_suspending_reader(ScrDyn *reader) {
+  if (!scr_wasm_suspending_reader_registered) {
+    /* Without the exit cleanup a reader this thread stored would never be
+     * released, so a thread that cannot register one keeps its slot empty
+     * (the wrapper then adopts nothing, as it did before any registration)
+     * and the next call retries. */
+    if (scr_atexit(scr_wasm_suspending_reader_cleanup) != 0) return;
+    scr_wasm_suspending_reader_registered = true;
+  }
+  ScrDyn *kept = reader && scr_dyn_is_callable(reader) ? scr_dyn_retain(reader) : NULL;
+  scr_dyn_release(scr_wasm_suspending_program_reader);
+  scr_wasm_suspending_program_reader = kept;
 }
 
 ScrDyn *scr_wasm_suspending_new(ScrDyn *fn, ScrDyn *reader) {
@@ -394,7 +442,8 @@ ScrDyn *scr_wasm_suspending_new(ScrDyn *fn, ScrDyn *reader) {
   if (!s) scr_trap("scriptc: out of memory\n");
   s->rc = 1;
   s->fn = scr_dyn_retain(fn);
-  s->reader = reader && scr_dyn_is_callable(reader) ? scr_dyn_retain(reader) : NULL;
+  const ScrDyn *carried = reader != NULL ? reader : scr_wasm_suspending_program_reader;
+  s->reader = carried && scr_dyn_is_callable(carried) ? scr_dyn_retain((ScrDyn *)carried) : NULL;
   ScrDyn *d = scr_dyn_new_handle(s, SCR_DYNH_WASM_SUSPENDING);
   scr_wasm_suspending_release(s); /* the box holds its own reference */
   return d;
@@ -1165,7 +1214,10 @@ static void scr_wasm_memory_detach_buffers(ScrWasmMemory *m) {
 static int64_t scr_wasm_memory_grow_by(ScrWasmMemory *m, uint64_t delta) {
   uint64_t old = m->size / SCR_WASM_PAGE;
   if (delta > m->max_pages || old + delta > m->max_pages) return -1;
-  if (delta == 0) return (int64_t)old;
+  if (delta == 0) {
+    scr_wasm_memory_detach_buffers(m);
+    return (int64_t)old;
+  }
   uint64_t size = (old + delta) * SCR_WASM_PAGE;
 #if SCR_WASM_SIGNALS
   if (m->guarded) {
@@ -1392,6 +1444,88 @@ void scr_wasm_global_set_ref(void *cell, void *value) {
   scr_wasm_drop_ref(old);
 }
 
+/* A Tag's parameter types as one signature letter each ('i', 'I', 'f',
+ * 'F', 'x', 'r', 'V' and 'e'; empty for no parameters). */
+typedef struct ScrWasmTag {
+  size_t rc;
+  size_t count;
+  char *params;
+} ScrWasmTag;
+
+/* An exception's values in the tag's signature order: the scalar bits for
+ * i32, i64, f32 and f64, the retained value of an externref or funcref, and
+ * the stack value the constructor's trace or an assignment gave it. `traced`
+ * and `stack_traced` record, per value, whether the collector holds the edge
+ * (an object-like value) or the teardown releases it; a teardown must not
+ * read a value the collector may already have freed. */
+typedef struct ScrWasmException {
+  size_t rc;
+  ScrWasmTag *tag;
+  size_t count;
+  uint64_t *args;
+  unsigned char *traced;
+  bool has_own_stack;
+  bool stack_traced;
+  ScrDyn *stack_val;
+} ScrWasmException;
+
+static ScrWasmTag *scr_wasm_tag_retain(ScrWasmTag *t) {
+  t->rc++;
+  return t;
+}
+
+static void scr_wasm_tag_release(ScrWasmTag *t) {
+  if (!t || --t->rc) return;
+  free(t->params);
+  free(t);
+}
+
+/* A payload or stack value the collector traces: an object-like value, as
+ * opposed to the reference-counted primitives (scr_dyn_region_inert is that
+ * same partition), which a teardown releases instead. A dyn value keeps its
+ * kind while a reference to it exists, so the answer is stable. */
+static bool scr_wasm_traced_edge(const ScrDyn *v) { return v != NULL && !scr_dyn_region_inert(v); }
+
+static ScrDyn *scr_wasm_exception_value(const ScrWasmException *e, size_t i) {
+  return (ScrDyn *)(uintptr_t)e->args[i];
+}
+
+/* An exception's payload and stack values can point back at it, so its
+ * referent is a collector node: the trace visits the object-like values a
+ * cycle can run through. */
+static void scr_wasm_exception_trace(void *p, ScrTraceVisit visit, void *ctx) {
+  ScrWasmException *e = p;
+  for (size_t i = 0; i < e->count; i++)
+    if (e->traced[i]) visit(scr_wasm_exception_value(e, i), ctx);
+  if (e->stack_val && e->stack_traced) visit(e->stack_val, ctx);
+}
+
+static void scr_wasm_exception_gcfree(void *p) {
+  ScrWasmException *e = p;
+  for (size_t i = 0; i < e->count; i++)
+    if (!e->traced[i] && (e->tag->params[i] == 'x' || e->tag->params[i] == 'r'))
+      scr_dyn_release(scr_wasm_exception_value(e, i));
+  if (e->stack_val && !e->stack_traced) scr_dyn_release(e->stack_val);
+  scr_wasm_tag_release(e->tag);
+  free(e->traced);
+  free(e->args);
+  scr_cyc_free(e);
+}
+
+static ScrCycType scr_wasm_exception_cyc = {&scr_wasm_exception_trace, &scr_wasm_exception_gcfree,
+                                            SCR_CYC_KIND_NONE, 0};
+
+static void scr_wasm_exception_release(ScrWasmException *e) {
+  if (!e || --e->rc) return;
+  for (size_t i = 0; i < e->count; i++)
+    if (e->tag->params[i] == 'x' || e->tag->params[i] == 'r') scr_dyn_release(scr_wasm_exception_value(e, i));
+  scr_dyn_release(e->stack_val);
+  scr_wasm_tag_release(e->tag);
+  free(e->traced);
+  free(e->args);
+  scr_cyc_free(e);
+}
+
 /* ── handles ─────────────────────────────────────────────────────────── */
 
 enum { SCR_WASM_K_MODULE, SCR_WASM_K_INSTANCE, SCR_WASM_K_MEMORY, SCR_WASM_K_TABLE, SCR_WASM_K_GLOBAL };
@@ -1405,6 +1539,18 @@ enum { SCR_WASM_K_MODULE, SCR_WASM_K_INSTANCE, SCR_WASM_K_MEMORY, SCR_WASM_K_TAB
  * scr_wasm_error_names' order. */
 #define SCR_WASM_K_ERROR_BASE 5
 
+static const char *const scr_wasm_method_class_names[] = {
+    [SCR_WASM_K_MODULE] = "Module",
+    [SCR_WASM_K_INSTANCE] = "Instance",
+    [SCR_WASM_K_MEMORY] = "Memory",
+    [SCR_WASM_K_TABLE] = "Table",
+    [SCR_WASM_K_GLOBAL] = "Global",
+};
+/* Tag and Exception, after the error classes and Suspending, so the kinds of
+ * the classes before them do not move. */
+#define SCR_WASM_K_TAG 10
+#define SCR_WASM_K_EXCEPTION 11
+
 typedef struct ScrWasmObj {
   size_t rc;
   int kind;
@@ -1413,6 +1559,8 @@ typedef struct ScrWasmObj {
   ScrWasmMemory *memory;
   ScrWasmTable *table;
   ScrWasmGlobal *global;
+  ScrWasmTag *tag;
+  ScrWasmException *exception;
 } ScrWasmObj;
 
 /* Instances are never freed yet (stage W6 traces them for the cycle
@@ -1427,6 +1575,19 @@ static void *scr_wasm_obj_retain(void *p) {
   return p;
 }
 
+/* An exception's handle wrapper is a collector node whose edge reaches the
+ * exception: a payload that points back at its exception then forms a cycle
+ * the collector can see and reclaim. Every other kind's wrapper holds no
+ * collector node and keeps the plain allocation. */
+static void scr_wasm_obj_trace(void *p, ScrTraceVisit visit, void *ctx) {
+  ScrWasmObj *o = p;
+  if (o->exception) visit(o->exception, ctx);
+}
+
+static void scr_wasm_obj_gcfree(void *p) { scr_cyc_free(p); }
+
+static ScrCycType scr_wasm_obj_cyc = {&scr_wasm_obj_trace, &scr_wasm_obj_gcfree, SCR_CYC_KIND_NONE, 0};
+
 static void scr_wasm_obj_release(void *p) {
   ScrWasmObj *o = p;
   if (--o->rc) return;
@@ -1434,12 +1595,17 @@ static void scr_wasm_obj_release(void *p) {
   scr_wasm_memory_release(o->memory);
   scr_wasm_table_release(o->table);
   scr_wasm_global_release(o->global);
-  free(o);
+  scr_wasm_tag_release(o->tag);
+  scr_wasm_exception_release(o->exception);
+  if (o->kind == SCR_WASM_K_EXCEPTION) scr_cyc_free(o);
+  else free(o);
 }
 
 static ScrWasmObj *scr_wasm_obj_new(int kind) {
-  ScrWasmObj *o = calloc(1, sizeof *o);
+  ScrWasmObj *o = kind == SCR_WASM_K_EXCEPTION ? scr_cyc_alloc(sizeof *o, &scr_wasm_obj_cyc)
+                                               : calloc(1, sizeof *o);
   if (!o) scr_trap("scriptc: out of memory\n");
+  if (kind == SCR_WASM_K_EXCEPTION) memset(o, 0, sizeof *o);
   o->rc = 1;
   o->kind = kind;
   return o;
@@ -1450,8 +1616,15 @@ static ScrDyn *scr_wasm_empty_view(void *h) {
   return scr_dyn_new_obj();
 }
 
-static const ScrDynHandleTag scr_wasm_tags[] = {SCR_DYNH_WASM_MODULE, SCR_DYNH_WASM_INSTANCE, SCR_DYNH_WASM_MEMORY,
-                                                SCR_DYNH_WASM_TABLE, SCR_DYNH_WASM_GLOBAL};
+static const ScrDynHandleTag scr_wasm_tags[] = {
+    [SCR_WASM_K_MODULE] = SCR_DYNH_WASM_MODULE,
+    [SCR_WASM_K_INSTANCE] = SCR_DYNH_WASM_INSTANCE,
+    [SCR_WASM_K_MEMORY] = SCR_DYNH_WASM_MEMORY,
+    [SCR_WASM_K_TABLE] = SCR_DYNH_WASM_TABLE,
+    [SCR_WASM_K_GLOBAL] = SCR_DYNH_WASM_GLOBAL,
+    [SCR_WASM_K_TAG] = SCR_DYNH_WASM_TAG,
+    [SCR_WASM_K_EXCEPTION] = SCR_DYNH_WASM_EXCEPTION,
+};
 
 static void scr_wasm_install(void);
 
@@ -2052,21 +2225,215 @@ static ScrDyn *scr_wasm_global_value(ScrWasmGlobal *g, const char *prefix) {
   return scr_wasm_to_js(g->type, g->value);
 }
 
+static bool scr_wasm_u32_arg(const ScrDyn *v, const char *what, uint32_t *out);
+
+/* WebAssembly.Memory.prototype.grow: the page count from before the growth. */
+static ScrDyn *scr_wasm_memory_member_grow(ScrWasmObj *o, ScrDyn *const *args, size_t argc) {
+  uint32_t delta;
+  if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Memory.grow(): Argument 0", &delta)) return NULL;
+  int64_t old = scr_wasm_memory_grow_by(o->memory, delta);
+  if (old < 0) {
+    scr_wasm_range_error("WebAssembly.Memory.grow(): Maximum memory size exceeded");
+    return NULL;
+  }
+  if (o->inst && o->inst->memory == o->memory) o->inst->inst[1] = o->memory->base;
+  scr_dyn_release(o->memory->buffer);
+  o->memory->buffer = NULL;
+  return scr_dyn_new_num((double)old);
+}
+
+/* WebAssembly.Table.prototype.get, set and grow on a table handle. */
+static ScrDyn *scr_wasm_table_member(ScrWasmObj *o, const char *method, ScrDyn *const *args, size_t argc) {
+  ScrWasmTable *t = o->table;
+  uint32_t index = 0;
+  uint64_t value = 0;
+  if (!strcmp(method, "get")) {
+    if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.get(): Argument 0", &index)) return NULL;
+    if (index >= t->size) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "WebAssembly.Table.get(): invalid address %u in %s table of size %u", index,
+               t->elem == 'x' ? "externref" : "funcref", t->size);
+      scr_wasm_range_error(msg);
+      return NULL;
+    }
+    return scr_wasm_to_js(t->elem, (uint64_t)(uintptr_t)t->elems[index]);
+  }
+  if (!strcmp(method, "set")) {
+    if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.set(): Argument 0", &index)) return NULL;
+    if (index >= t->size) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "WebAssembly.Table.set(): invalid address %u in %s table of size %u", index,
+               t->elem == 'x' ? "externref" : "funcref", t->size);
+      scr_wasm_range_error(msg);
+      return NULL;
+    }
+    if (argc > 1) {
+      if (!scr_wasm_from_js_as(t->elem, args[1], &value,
+                               "WebAssembly.Table.set(): Argument 1 is invalid for table: " SCR_WASM_FUNCREF_EXPECTED))
+        return NULL;
+    } else {
+      value = scr_wasm_default_value(t->elem);
+    }
+    scr_wasm_table_store(t, index, (void *)(uintptr_t)value);
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
+  uint32_t delta;
+  if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.grow(): Argument 0", &delta)) return NULL;
+  if (argc > 1) {
+    if (!scr_wasm_from_js_as(t->elem, args[1], &value,
+                             "WebAssembly.Table.grow(): Argument 1 is invalid: " SCR_WASM_FUNCREF_EXPECTED))
+      return NULL;
+  } else {
+    value = scr_wasm_default_value(t->elem);
+  }
+  int64_t old = scr_wasm_table_grow_by(t, delta, (void *)(uintptr_t)value);
+  if (old < 0) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "WebAssembly.Table.grow(): failed to grow table by %u", delta);
+    scr_wasm_range_error(msg);
+    return NULL;
+  }
+  return scr_dyn_new_num((double)old);
+}
+
+/* WebAssembly.Global.prototype.valueOf: the global's value. */
+static ScrDyn *scr_wasm_global_valueof(ScrWasmObj *o) {
+  return scr_wasm_global_value(o->global, "WebAssembly.Global.valueOf(): ");
+}
+
+typedef struct ScrWasmMethodDef {
+  int kind;
+  int method;
+  const char *name;
+  uint32_t arity;
+} ScrWasmMethodDef;
+
+static const ScrWasmMethodDef scr_wasm_method_defs[] = {
+    {SCR_WASM_K_MEMORY, 0, "grow", 1},
+    {SCR_WASM_K_TABLE, 0, "get", 1},
+    {SCR_WASM_K_TABLE, 1, "set", 1},
+    {SCR_WASM_K_TABLE, 2, "grow", 1},
+    {SCR_WASM_K_GLOBAL, 0, "valueOf", 0},
+};
+#define SCR_WASM_METHOD_DEF_COUNT (sizeof scr_wasm_method_defs / sizeof scr_wasm_method_defs[0])
+
+static SCR_TL ScrDyn *scr_wasm_method_values[SCR_WASM_METHOD_DEF_COUNT];
+
+static SCR_TL int scr_wasm_caches_registered;
+
+
+static void scr_wasm_release_cached_values(void) {
+  for (size_t i = 0; i < SCR_WASM_METHOD_DEF_COUNT; i++) {
+    scr_dyn_release(scr_wasm_method_values[i]);
+    scr_wasm_method_values[i] = NULL;
+  }
+}
+
+static bool scr_wasm_caches_release_registered(void) {
+  if (scr_wasm_caches_registered == 0)
+    scr_wasm_caches_registered = scr_atexit(scr_wasm_release_cached_values) == 0 ? 1 : -1;
+  return scr_wasm_caches_registered == 1;
+}
+
+/* Whether `value` is the exact integer `limit` bounds. */
+static bool scr_wasm_exact_index(double value, int limit) {
+  return value >= 0 && value < (double)limit && trunc(value) == value;
+}
+
+/* The definition of the method `name` on class `kind`, or NULL. */
+static const ScrWasmMethodDef *scr_wasm_method_named(int kind, const char *name, size_t len) {
+  for (size_t i = 0; i < SCR_WASM_METHOD_DEF_COUNT; i++) {
+    const ScrWasmMethodDef *def = &scr_wasm_method_defs[i];
+    if (def->kind == kind && strlen(def->name) == len && !memcmp(def->name, name, len)) return def;
+  }
+  return NULL;
+}
+
+/* Runs the member operation `def` names on its class's handle. */
+static ScrDyn *scr_wasm_run_method(const ScrWasmMethodDef *def, ScrWasmObj *o, ScrDyn *const *args, size_t argc) {
+  if (def->kind == SCR_WASM_K_MEMORY) return scr_wasm_memory_member_grow(o, args, argc);
+  if (def->kind == SCR_WASM_K_TABLE) return scr_wasm_table_member(o, def->name, args, argc);
+  return scr_wasm_global_valueof(o);
+}
+
+/* The closure a method value calls through: its capability carries the
+ * definition's index. */
+static ScrClosure *scr_wasm_method_closure(size_t index) {
+  ScrClosure *closure = scr_closure_new(NULL, 1);
+  closure->caps[0] = scr_box_new(SCR_BOX_F64);
+  scr_box_set_f64(closure->caps[0], (double)index);
+  return closure;
+}
+
+/* The call of a method value: the receiver `this` names runs the member
+ * operation, and any other receiver throws Node's TypeError. */
+static ScrDyn *scr_wasm_method_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  const ScrWasmMethodDef *def = &scr_wasm_method_defs[(size_t)scr_box_get_f64(clo->caps[0])];
+  ScrDyn *self = scr_dyn_this_get();
+  ScrWasmObj *o = scr_wasm_unbox(self, def->kind);
+  scr_dyn_release(self);
+  if (!o) {
+    char msg[120];
+    snprintf(msg, sizeof msg, "WebAssembly.%s.%s(): Receiver is not a WebAssembly.%s",
+             scr_wasm_method_class_names[def->kind], def->name, scr_wasm_method_class_names[def->kind]);
+    scr_wasm_type_error(msg);
+    return NULL;
+  }
+  return scr_wasm_run_method(def, o, args, argc);
+}
+
+/* The method value for a class kind and method number (+1), one per thread
+ * and method, as Node's prototypes hold one function object each. It stays
+ * cached only while the thread's cleanup is registered: a value whose
+ * registration failed belongs to its caller. */
+static ScrDyn *scr_wasm_method_value(size_t index) {
+  if (!scr_wasm_method_values[index]) {
+    const ScrWasmMethodDef *def = &scr_wasm_method_defs[index];
+    ScrDyn *value = scr_dyn_new_func(scr_wasm_method_closure(index), scr_wasm_method_call, def->arity, "", def->name);
+    if (!scr_wasm_caches_release_registered()) return value;
+    scr_wasm_method_values[index] = value;
+  }
+  return scr_dyn_retain(scr_wasm_method_values[index]);
+}
+
+ScrDyn *scr_wasm_prototype_method(double kind, double method) {
+  if (!scr_wasm_exact_index(kind, SCR_WASM_K_GLOBAL + 1) ||
+      !scr_wasm_exact_index(method, SCR_WASM_METHOD_DEF_COUNT))
+    return scr_dyn_retain(scr_dyn_undefined());
+  for (size_t i = 0; i < SCR_WASM_METHOD_DEF_COUNT; i++) {
+    const ScrWasmMethodDef *def = &scr_wasm_method_defs[i];
+    if (def->kind == (int)kind && def->method == (int)method) return scr_wasm_method_value(i);
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static ScrDyn *scr_wasm_method_member(int kind, const char *name, size_t len) {
+  const ScrWasmMethodDef *def = scr_wasm_method_named(kind, name, len);
+  if (!def) return NULL;
+  return scr_wasm_method_value((size_t)(def - scr_wasm_method_defs));
+}
+
 static ScrDyn *scr_wasm_get(void *h, const char *key, size_t len) {
   ScrWasmObj *o = h;
   switch (o->kind) {
     case SCR_WASM_K_INSTANCE:
       if (len == 7 && !memcmp(key, "exports", 7)) return scr_dyn_retain(o->inst->exports);
       return NULL;
-    case SCR_WASM_K_MEMORY:
+    case SCR_WASM_K_MEMORY: {
       if (len == 6 && !memcmp(key, "buffer", 6)) return scr_wasm_memory_buffer(o->memory);
-      return NULL;
-    case SCR_WASM_K_TABLE:
+      return scr_wasm_method_member(o->kind, key, len);
+    }
+    case SCR_WASM_K_TABLE: {
       if (len == 6 && !memcmp(key, "length", 6)) return scr_dyn_new_num(o->table->size);
-      return NULL;
-    case SCR_WASM_K_GLOBAL:
+      return scr_wasm_method_member(o->kind, key, len);
+    }
+    case SCR_WASM_K_GLOBAL: {
       if (len == 5 && !memcmp(key, "value", 5)) return scr_wasm_global_value(o->global, "get WebAssembly.Global.value): ");
-      return NULL;
+      return scr_wasm_method_member(o->kind, key, len);
+    }
+    case SCR_WASM_K_EXCEPTION:
+      if (len != 5 || memcmp(key, "stack", 5) != 0) return NULL;
+      return scr_dyn_retain(o->exception->has_own_stack ? o->exception->stack_val : scr_dyn_undefined());
     default:
       return NULL;
   }
@@ -2089,10 +2456,28 @@ static bool scr_wasm_global_assign(ScrWasmGlobal *g, const ScrDyn *value) {
   return true;
 }
 
+/* Store an exception's internal stack value, with the flag that says whether
+ * the collector owns the edge. */
+static void scr_wasm_exception_store_stack(ScrWasmException *e, const ScrDyn *value) {
+  ScrDyn *next = value ? (ScrDyn *)(uintptr_t)value : scr_dyn_undefined();
+  ScrDyn *old = e->stack_val;
+  e->stack_val = scr_dyn_retain(next);
+  e->stack_traced = (unsigned char)scr_wasm_traced_edge(next);
+  scr_dyn_release(old);
+}
+
 static bool scr_wasm_set(void *h, const char *key, size_t len, const ScrDyn *value) {
   ScrWasmObj *o = h;
   if (o->kind == SCR_WASM_K_GLOBAL && len == 5 && !memcmp(key, "value", 5)) {
     scr_wasm_global_assign(o->global, value);
+    return true;
+  }
+  if (o->kind == SCR_WASM_K_EXCEPTION && len == 5 && !memcmp(key, "stack", 5)) {
+    if (!o->exception->has_own_stack) {
+      scr_wasm_type_error("Cannot set property stack of #<Exception> which has only a getter");
+      return true;
+    }
+    scr_wasm_exception_store_stack(o->exception, value);
     return true;
   }
   return false;
@@ -2105,10 +2490,10 @@ static bool scr_wasm_set(void *h, const char *key, size_t len, const ScrDyn *val
 static bool scr_wasm_u32_arg(const ScrDyn *v, const char *what, uint32_t *out) {
   double n;
   if (!scr_dyn_number_coerce_js(v ? v : scr_dyn_undefined(), &n)) return false;
-  const char *problem = !isfinite(n)              ? "must be convertible to a valid number"
-                        : n < 0                   ? "must be non-negative"
-                        : trunc(n) > 4294967295.0 ? "must be in the unsigned long range"
-                                                  : NULL;
+  const char *problem = !isfinite(n)        ? "must be convertible to a valid number"
+                        : n < 0             ? "must be non-negative"
+                        : n > 4294967295.0  ? "must be in the unsigned long range"
+                                            : NULL;
   if (problem) {
     char msg[200];
     snprintf(msg, sizeof msg, "%s %s", what, problem);
@@ -2119,81 +2504,51 @@ static bool scr_wasm_u32_arg(const ScrDyn *v, const char *what, uint32_t *out) {
   return true;
 }
 
+/* WebAssembly.Exception.prototype.getArg(tag, index): the value at `index`
+ * read with the parameter type `tag` names, which must be the exception's
+ * own tag. */
+static ScrDyn *scr_wasm_exception_get_arg(ScrWasmException *e, ScrDyn *const *args, size_t argc) {
+  ScrWasmObj *tag = scr_wasm_unbox(argc > 0 ? args[0] : NULL, SCR_WASM_K_TAG);
+  if (!tag) {
+    scr_wasm_type_error("WebAssembly.Exception.getArg(): Argument 0 must be a WebAssembly.Tag");
+    return NULL;
+  }
+  uint32_t index;
+  if (!scr_wasm_u32_arg(argc > 1 ? args[1] : NULL, "WebAssembly.Exception.getArg(): Index", &index)) return NULL;
+  if (tag->tag != e->tag) {
+    scr_wasm_type_error("WebAssembly.Exception.getArg(): First argument does not match the exception tag");
+    return NULL;
+  }
+  if (index >= e->count) {
+    scr_wasm_range_error("WebAssembly.Exception.getArg(): Index out of range");
+    return NULL;
+  }
+  char type = e->tag->params[index];
+  if (type == 'x' || type == 'r') return scr_dyn_retain((ScrDyn *)(uintptr_t)e->args[index]);
+  return scr_wasm_to_js(type, e->args[index]);
+}
+
+/* WebAssembly.Exception.prototype.is(tag): whether `tag` is the exception's
+ * own tag. */
+static ScrDyn *scr_wasm_exception_is(ScrWasmException *e, ScrDyn *const *args, size_t argc) {
+  ScrWasmObj *tag = scr_wasm_unbox(argc > 0 ? args[0] : NULL, SCR_WASM_K_TAG);
+  if (!tag) {
+    scr_wasm_type_error("WebAssembly.Exception.is(): Argument 0 must be a WebAssembly.Tag");
+    return NULL;
+  }
+  return scr_dyn_new_bool(tag->tag == e->tag);
+}
+
 static ScrDyn *scr_wasm_invoke(void *h, ScrDyn *self, const char *method, ScrDyn *const *args, size_t argc,
                                const char *what) {
   (void)self;
   ScrWasmObj *o = h;
-  if (o->kind == SCR_WASM_K_MEMORY && !strcmp(method, "grow")) {
-    uint32_t delta;
-    if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Memory.grow(): Argument 0", &delta)) return NULL;
-    int64_t old = scr_wasm_memory_grow_by(o->memory, delta);
-    if (old < 0) {
-      scr_wasm_range_error("WebAssembly.Memory.grow(): Maximum memory size exceeded");
-      return NULL;
-    }
-    if (o->inst && o->inst->memory == o->memory) o->inst->inst[1] = o->memory->base;
-    /* Growth detached the buffers already handed out; the cache is
-     * cleared so the next `buffer` read builds one over the new size. */
-    scr_dyn_release(o->memory->buffer);
-    o->memory->buffer = NULL;
-    return scr_dyn_new_num((double)old);
+  const ScrWasmMethodDef *def = scr_wasm_method_named(o->kind, method, strlen(method));
+  if (def) return scr_wasm_run_method(def, o, args, argc);
+  if (o->kind == SCR_WASM_K_EXCEPTION) {
+    if (!strcmp(method, "getArg")) return scr_wasm_exception_get_arg(o->exception, args, argc);
+    if (!strcmp(method, "is")) return scr_wasm_exception_is(o->exception, args, argc);
   }
-  if (o->kind == SCR_WASM_K_TABLE) {
-    ScrWasmTable *t = o->table;
-    uint32_t index = 0;
-    uint64_t value = 0;
-    if (!strcmp(method, "get")) {
-      if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.get(): Argument 0", &index)) return NULL;
-      if (index >= t->size) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "WebAssembly.Table.get(): invalid address %u in %s table of size %u", index,
-                 t->elem == 'x' ? "externref" : "funcref", t->size);
-        scr_wasm_range_error(msg);
-        return NULL;
-      }
-      return scr_wasm_to_js(t->elem, (uint64_t)(uintptr_t)t->elems[index]);
-    }
-    if (!strcmp(method, "set")) {
-      if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.set(): Argument 0", &index)) return NULL;
-      if (index >= t->size) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "WebAssembly.Table.set(): invalid address %u in %s table of size %u", index,
-                 t->elem == 'x' ? "externref" : "funcref", t->size);
-        scr_wasm_range_error(msg);
-        return NULL;
-      }
-      if (argc > 1) {
-        if (!scr_wasm_from_js_as(t->elem, args[1], &value,
-                                 "WebAssembly.Table.set(): Argument 1 is invalid for table: " SCR_WASM_FUNCREF_EXPECTED))
-          return NULL;
-      } else {
-        value = scr_wasm_default_value(t->elem);
-      }
-      scr_wasm_table_store(t, index, (void *)(uintptr_t)value);
-      return scr_dyn_retain(scr_dyn_undefined());
-    }
-    if (!strcmp(method, "grow")) {
-      uint32_t delta;
-      if (!scr_wasm_u32_arg(argc ? args[0] : NULL, "WebAssembly.Table.grow(): Argument 0", &delta)) return NULL;
-      if (argc > 1) {
-        if (!scr_wasm_from_js_as(t->elem, args[1], &value,
-                                 "WebAssembly.Table.grow(): Argument 1 is invalid: " SCR_WASM_FUNCREF_EXPECTED))
-          return NULL;
-      } else {
-        value = scr_wasm_default_value(t->elem);
-      }
-      int64_t old = scr_wasm_table_grow_by(t, delta, (void *)(uintptr_t)value);
-      if (old < 0) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "WebAssembly.Table.grow(): failed to grow table by %u", delta);
-        scr_wasm_range_error(msg);
-        return NULL;
-      }
-      return scr_dyn_new_num((double)old);
-    }
-  }
-  if (o->kind == SCR_WASM_K_GLOBAL && !strcmp(method, "valueOf"))
-    return scr_wasm_global_value(o->global, "WebAssembly.Global.valueOf(): ");
   char msg[200];
   snprintf(msg, sizeof msg, "%s is not a function", what ? what : method);
   scr_wasm_type_error(msg);
@@ -2216,18 +2571,115 @@ static void scr_wasm_module_drop(void *payload) { (void)payload; }
 static const ScrDynHandleTransfer scr_wasm_module_transfer = {
     .share = scr_wasm_module_share, .adopt = scr_wasm_module_adopt, .drop = scr_wasm_module_drop};
 
-#define SCR_WASM_OPS(name, tag, xfer)                                                           \
+static SCR_TL ScrDyn *scr_wasm_stack_accessors[2];
+static SCR_TL bool scr_wasm_stack_accessors_registered;
+
+static void scr_wasm_stack_accessor_cleanup(void) {
+  for (size_t i = 0; i < 2; i++) {
+    scr_dyn_release(scr_wasm_stack_accessors[i]);
+    scr_wasm_stack_accessors[i] = NULL;
+  }
+  scr_wasm_stack_accessors_registered = false;
+}
+
+static ScrDyn *scr_wasm_exception_stack_get_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  ScrDyn *self = scr_dyn_this_get();
+  ScrWasmObj *o = scr_wasm_unbox(self, SCR_WASM_K_EXCEPTION);
+  ScrDyn *out = o && o->exception->stack_val ? scr_dyn_retain(o->exception->stack_val)
+                                             : scr_dyn_retain(scr_dyn_undefined());
+  scr_dyn_release(self);
+  return out;
+}
+
+static ScrDyn *scr_wasm_exception_stack_set_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  ScrDyn *self = scr_dyn_this_get();
+  ScrWasmObj *o = scr_wasm_unbox(self, SCR_WASM_K_EXCEPTION);
+  if (o && o->exception->stack_val)
+    scr_wasm_exception_store_stack(o->exception, argc ? args[0] : scr_dyn_undefined());
+  scr_dyn_release(self);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static ScrDyn *scr_wasm_stack_accessor(int which) {
+  if (!scr_wasm_stack_accessors[which]) {
+    ScrDynThunk thunk = which ? scr_wasm_exception_stack_set_call
+                              : scr_wasm_exception_stack_get_call;
+    scr_wasm_stack_accessors[which] = scr_dyn_new_func(
+        scr_closure_new(NULL, 0), thunk, which ? 1 : 0, "native:WebAssembly.Exception", "");
+    if (!scr_wasm_stack_accessors_registered)
+      scr_wasm_stack_accessors_registered = scr_atexit(scr_wasm_stack_accessor_cleanup) == 0;
+  }
+  return scr_dyn_retain(scr_wasm_stack_accessors[which]);
+}
+
+static ScrDyn *scr_wasm_exception_own_names(void *h) {
+  ScrWasmObj *o = h;
+  ScrDyn *names = scr_dyn_new_arr();
+  if (o->exception->has_own_stack) {
+    ScrStr *name = scr_str_new("stack", 5);
+    scr_dyn_arr_push(names, scr_dyn_new_str(name));
+    scr_str_release(name);
+  }
+  return names;
+}
+
+static ScrDyn *scr_wasm_exception_own_descriptor(void *h, const char *key, size_t len) {
+  ScrWasmObj *o = h;
+  if (len != 5 || memcmp(key, "stack", 5) != 0 || !o->exception->has_own_stack)
+    return scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "get", 3, scr_wasm_stack_accessor(0));
+  scr_dyn_obj_set(descriptor, "set", 3, scr_wasm_stack_accessor(1));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  return descriptor;
+}
+
+/* `delete exception.stack`: the own accessor is configurable, so the delete
+ * removes it and the read falls back to undefined. */
+static bool scr_wasm_exception_delete(void *h, const char *key, size_t len) {
+  ScrWasmObj *o = h;
+  if (len == 5 && !memcmp(key, "stack", 5)) o->exception->has_own_stack = false;
+  return true;
+}
+
+static ScrDyn *scr_wasm_empty_names(void *h) {
+  (void)h;
+  return scr_dyn_new_arr();
+}
+
+static const ScrDynHandleMethod scr_wasm_exception_methods[] = {
+    {"getArg", 2, false, "WebAssembly.Exception.getArg(): Receiver is not a WebAssembly.Exception", NULL},
+    {"is", 1, false, "WebAssembly.Exception.is(): Receiver is not a WebAssembly.Exception", NULL},
+    {NULL, 0, false, NULL, NULL}};
+
+#define SCR_WASM_OPS(name, tag, xfer, m)                                                       \
   static const ScrDynHandleOps scr_wasm_ops_##name = {                                         \
       .cls = #name, .retain = scr_wasm_obj_retain, .release = scr_wasm_obj_release,            \
       .invoke = scr_wasm_invoke, .get = scr_wasm_get, .set = scr_wasm_set,                     \
       .inspect_view = scr_wasm_empty_view, .json_empty_object = true,                          \
-      .to_string_tag = tag, .inspect_view_empty = true, .transfer = xfer,                      \
+      .to_string_tag = tag, .inspect_view_empty = true, .transfer = xfer, .methods = m,        \
   };
-SCR_WASM_OPS(Module, "WebAssembly.Module", &scr_wasm_module_transfer)
-SCR_WASM_OPS(Instance, "WebAssembly.Instance", NULL)
-SCR_WASM_OPS(Memory, "WebAssembly.Memory", NULL)
-SCR_WASM_OPS(Table, "WebAssembly.Table", NULL)
-SCR_WASM_OPS(Global, "WebAssembly.Global", NULL)
+SCR_WASM_OPS(Module, "WebAssembly.Module", &scr_wasm_module_transfer, NULL)
+SCR_WASM_OPS(Instance, "WebAssembly.Instance", NULL, NULL)
+SCR_WASM_OPS(Memory, "WebAssembly.Memory", NULL, NULL)
+SCR_WASM_OPS(Table, "WebAssembly.Table", NULL, NULL)
+SCR_WASM_OPS(Global, "WebAssembly.Global", NULL, NULL)
+SCR_WASM_OPS(Tag, "WebAssembly.Tag", NULL, NULL)
+
+static const ScrDynHandleOps scr_wasm_ops_Exception = {
+    .cls = "Exception", .retain = scr_wasm_obj_retain, .release = scr_wasm_obj_release,
+    .invoke = scr_wasm_invoke, .get = scr_wasm_get, .set = scr_wasm_set,
+    .inspect_view = scr_wasm_empty_view, .json_empty_object = true,
+    .to_string_tag = "WebAssembly.Exception", .inspect_view_empty = true,
+    .methods = scr_wasm_exception_methods, .own_names = scr_wasm_exception_own_names,
+    .own_enumerable_names = scr_wasm_empty_names, .own_descriptor = scr_wasm_exception_own_descriptor,
+    .delete_key = scr_wasm_exception_delete,
+};
 
 static void scr_wasm_install(void) {
   static SCR_TL bool installed;
@@ -2238,6 +2690,8 @@ static void scr_wasm_install(void) {
   scr_dyn_handle_install(SCR_DYNH_WASM_MEMORY, &scr_wasm_ops_Memory);
   scr_dyn_handle_install(SCR_DYNH_WASM_TABLE, &scr_wasm_ops_Table);
   scr_dyn_handle_install(SCR_DYNH_WASM_GLOBAL, &scr_wasm_ops_Global);
+  scr_dyn_handle_install(SCR_DYNH_WASM_TAG, &scr_wasm_ops_Tag);
+  scr_dyn_handle_install(SCR_DYNH_WASM_EXCEPTION, &scr_wasm_ops_Exception);
 }
 
 /* ── modules ─────────────────────────────────────────────────────────── */
@@ -2323,6 +2777,10 @@ static ScrDyn *scr_wasm_module_from(ScrDyn *bytes, const char *what, const char 
   return scr_wasm_box(o);
 }
 
+ScrDyn *scr_wasm_module_from_bytes(ScrDyn *bytes, const char *what) {
+  return scr_wasm_module_from(bytes, what, "a buffer source");
+}
+
 ScrDyn *scr_wasm_module_new(ScrDyn *bytes) {
   return scr_wasm_module_from(bytes, "WebAssembly.Module()", "a buffer source");
 }
@@ -2348,11 +2806,18 @@ static ScrDyn *scr_wasm_member(const ScrDyn *obj, const char *key, size_t len) {
       v = scr_dyn_obj_read(obj, key, len);
       break;
     case SCR_DYN_TYPED_REF: {
-      ScrStr *k = scr_str_new(key, len);
-      v = scr_dyn_typed_ref_own_get(obj, k);
-      scr_str_release(k);
-      break;
+      ScrDyn *view = scr_dyn_typed_ref_materialize((ScrDyn *)obj);
+      if (!view) return NULL;
+      v = scr_wasm_member(view, key, len);
+      scr_dyn_release(view);
+      return v;
     }
+    case SCR_DYN_BYTES:
+      v = scr_bytes_named_get(obj, key, len);
+      break;
+    case SCR_DYN_PROMISE:
+      v = scr_dyn_obj_read(obj, key, len);
+      break;
     case SCR_DYN_HANDLE: {
       ScrStr *k = scr_str_new(key, len);
       v = scr_dyn_handle_key_get(obj, k);
@@ -2369,9 +2834,21 @@ static ScrDyn *scr_wasm_member(const ScrDyn *obj, const char *key, size_t len) {
   return v;
 }
 
-static bool scr_wasm_is_object(const ScrDyn *v) {
-  return v && (v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_TYPED_REF || v->kind == SCR_DYN_HANDLE ||
-               v->kind == SCR_DYN_PROXY || v->kind == SCR_DYN_FUNC || v->kind == SCR_DYN_ARR);
+/* V8's IsJSReceiver: every object, a typed array and a promise included. */
+bool scr_wasm_is_object(const ScrDyn *v) {
+  if (!v) return false;
+  switch (v->kind) {
+    case SCR_DYN_NULL:
+    case SCR_DYN_UNDEF:
+    case SCR_DYN_BOOL:
+    case SCR_DYN_NUM:
+    case SCR_DYN_STR:
+    case SCR_DYN_BIGINT:
+    case SCR_DYN_SYMBOL:
+      return false;
+    default:
+      return true;
+  }
 }
 
 static void scr_wasm_link_error(const char *what, uint64_t i, const ScrWasmImportDesc *im, const char *reason) {
@@ -2733,6 +3210,19 @@ ScrDyn *scr_wasm_instance_new(ScrDyn *module, ScrDyn *imports) {
   return scr_wasm_instance_from(m->desc, imports, "WebAssembly.Instance()");
 }
 
+ScrDyn *scr_wasm_instantiate_record(ScrDyn *module, ScrDyn *imports, const char *what) {
+  ScrWasmObj *m = scr_wasm_unbox(module, SCR_WASM_K_MODULE);
+  ScrDyn *instance = m ? scr_wasm_instance_from(m->desc, imports, what) : NULL;
+  if (!instance) {
+    scr_dyn_release(module);
+    return NULL;
+  }
+  ScrDyn *record = scr_dyn_new_obj();
+  scr_dyn_obj_set(record, "module", 6, module);
+  scr_dyn_obj_set(record, "instance", 8, instance);
+  return record;
+}
+
 /* ── constructors and Module's static functions ────────────────────── */
 
 /* Memories the program constructs are guarded exactly when the translated
@@ -2910,26 +3400,296 @@ ScrDyn *scr_wasm_global_construct(ScrDyn *descriptor, ScrDyn *value) {
   return scr_wasm_box(o);
 }
 
-/* `WebAssembly.Module(...)` and the other classes called without new. */
-ScrDyn *scr_wasm_construct_without_new(double kind, ScrDyn *arg0, ScrDyn *arg1) {
-  (void)arg0;
-  (void)arg1;
-  static const char *const names[] = {"Module", "Instance", "Memory", "Table", "Global",
-#ifdef SCR_WASM_JSPI
-                                      "Suspending"
-#endif
-  };
-  if ((int)kind < 0 || (size_t)(int)kind >= sizeof names / sizeof names[0]) {
-    /* Unreachable once the lowering selects the build that names every kind
-     * it can emit; refuse rather than read past the table. */
-    scr_wasm_type_error("WebAssembly function must be invoked with 'new'");
+/* The signature letter of a WebAssembly value type name, or 0 for a name
+ * that is not one of the types a Tag accepts. */
+static char scr_wasm_value_type_letter(const ScrStr *name) {
+  static const char *const names[] = {"i32", "i64", "f32", "f64", "v128", "externref", "anyfunc", "exnref"};
+  static const char letters[] = {'i', 'I', 'f', 'F', 'V', 'x', 'r', 'e'};
+  for (size_t i = 0; i < sizeof letters; i++)
+    if (scr_wasm_str_is(name, names[i])) return letters[i];
+  return 0;
+}
+
+/* A property read of an array-like the WebAssembly API takes: a typed
+ * array answers through its element storage, everything else through the
+ * ordinary member read. */
+static ScrDyn *scr_wasm_array_like_read(const ScrDyn *v, const char *key, size_t len) {
+  if (v->kind != SCR_DYN_BYTES) return scr_wasm_member(v, key, len);
+  ScrStr *name = scr_str_new(key, len);
+  ScrDyn *result = scr_dyn_bytes_key_get(v, name);
+  scr_str_release(name);
+  return result;
+}
+
+/* V8's ToArrayIndex, as a tag type's parameters and an exception's values
+ * read an array-like's length: a number must be an integer in [0, 2^32-2],
+ * and any other value must spell one in its string form, without a sign,
+ * leading zero or whitespace. */
+static bool scr_wasm_array_index(const ScrDyn *v, size_t *out) {
+  if (!v) return false;
+  if (v->kind == SCR_DYN_NUM) {
+    double n = v->v.num;
+    if (!(n >= 0 && n <= 4294967294.0) || trunc(n) != n) return false;
+    *out = (size_t)n;
+    return true;
+  }
+  ScrStr *text = scr_dyn_string_coerce_js(v);
+  if (!text) return false;
+  bool ok = text->len > 0 && text->len <= 10 && (text->len == 1 || text->data[0] != '0');
+  size_t value = 0;
+  for (size_t i = 0; ok && i < text->len; i++) {
+    char digit = text->data[i];
+    if (digit < '0' || digit > '9') {
+      ok = false;
+      break;
+    }
+    value = value * 10 + (size_t)(digit - '0');
+  }
+  scr_str_release(text);
+  if (!ok || value > 4294967294u) return false;
+  *out = value;
+  return true;
+}
+
+/* An array-like's length for `message`: the value at `length`, through
+ * ToArrayIndex. False with `message` pending. */
+static bool scr_wasm_array_length(const ScrDyn *list, const char *message, size_t *out) {
+  ScrDyn *length = scr_wasm_array_like_read(list, "length", 6);
+  if (scr_exc_pending()) {
+    scr_dyn_release(length);
+    return false;
+  }
+  bool ok = scr_wasm_array_index(length, out);
+  scr_dyn_release(length);
+  if (!ok && !scr_exc_pending()) scr_wasm_type_error(message);
+  return ok;
+}
+
+/* The element at `index` of an array-like (+1; NULL for a missing one, or
+ * with an exception pending when its getter threw). */
+static ScrDyn *scr_wasm_element(const ScrDyn *list, size_t index) {
+  char key[24];
+  int len = snprintf(key, sizeof key, "%zu", index);
+  return scr_wasm_array_like_read(list, key, (size_t)len);
+}
+
+ScrDyn *scr_wasm_tag_construct(ScrDyn *descriptor) {
+  scr_wasm_install();
+  if (!scr_wasm_is_object(descriptor)) {
+    scr_wasm_type_error("WebAssembly.Tag(): Argument 0 must be a tag type");
     return NULL;
   }
-  const char *name = names[(int)kind];
+  ScrDyn *parameters = scr_wasm_member(descriptor, "parameters", 10);
+  if (scr_exc_pending()) return NULL;
+  if (!parameters || !scr_wasm_is_object(parameters)) {
+    scr_dyn_release(parameters);
+    scr_wasm_type_error("WebAssembly.Tag(): Argument 0 must be a tag type with 'parameters'");
+    return NULL;
+  }
+  size_t count;
+  if (!scr_wasm_array_length(parameters, "WebAssembly.Tag(): Argument 0 contains parameters without 'length'",
+                             &count)) {
+    scr_dyn_release(parameters);
+    return NULL;
+  }
+  if (count > SCR_WASM_MAX_PARAMS) {
+    scr_dyn_release(parameters);
+    scr_wasm_type_error("WebAssembly.Tag(): Argument 0 contains too many parameters");
+    return NULL;
+  }
+  bool ok = true;
+  char *params = malloc(count + 1);
+  if (!params) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < count && ok; i++) {
+    ScrDyn *item = scr_wasm_element(parameters, i);
+    if (scr_exc_pending()) {
+      ok = false;
+      break;
+    }
+    ScrStr *name = item ? scr_dyn_string_coerce_js(item) : scr_str_new("undefined", 9);
+    scr_dyn_release(item);
+    if (!name) {
+      ok = false;
+      break;
+    }
+    params[i] = scr_wasm_value_type_letter(name);
+    scr_str_release(name);
+    if (params[i] == 0) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "WebAssembly.Tag(): Argument 0 parameter type at index #%zu must be a value type", i);
+      scr_wasm_type_error(msg);
+      ok = false;
+    }
+  }
+  scr_dyn_release(parameters);
+  if (!ok) {
+    free(params);
+    return NULL;
+  }
+  params[count] = '\0';
+  ScrWasmTag *tag = calloc(1, sizeof *tag);
+  if (!tag) scr_trap("scriptc: out of memory\n");
+  tag->rc = 1;
+  tag->count = count;
+  tag->params = params;
+  ScrWasmObj *o = scr_wasm_obj_new(SCR_WASM_K_TAG);
+  o->tag = tag;
+  return scr_wasm_box(o);
+}
+
+ScrDyn *scr_wasm_exception_construct(ScrDyn *tag_value, ScrDyn *values, ScrDyn *options) {
+  scr_wasm_install();
+  ScrWasmObj *tag = scr_wasm_unbox(tag_value, SCR_WASM_K_TAG);
+  if (!tag) {
+    scr_wasm_type_error("WebAssembly.Exception(): Argument 0 must be a WebAssembly tag");
+    return NULL;
+  }
+  if (!scr_wasm_is_object(values)) {
+    scr_wasm_type_error("WebAssembly.Exception(): Exception values must be an iterable object");
+    return NULL;
+  }
+  size_t count;
+  if (!scr_wasm_array_length(values, "WebAssembly.Exception(): Exception values argument has no length", &count))
+    return NULL;
+  if (count != tag->tag->count) {
+    scr_wasm_type_error("WebAssembly.Exception(): Number of exception values does not match signature length");
+    return NULL;
+  }
+  ScrWasmException *e = scr_cyc_alloc(sizeof *e, &scr_wasm_exception_cyc);
+  if (!e) scr_trap("scriptc: out of memory\n");
+  memset(e, 0, sizeof *e);
+  e->rc = 1;
+  e->tag = scr_wasm_tag_retain(tag->tag);
+  e->count = count;
+  e->args = count ? calloc(count, sizeof *e->args) : NULL;
+  e->traced = count ? calloc(count, 1) : NULL;
+  if (count && (!e->args || !e->traced)) scr_trap("scriptc: out of memory\n");
+  bool ok = true;
+  for (size_t i = 0; i < count && ok; i++) {
+    ScrDyn *item = scr_wasm_element(values, i);
+    if (scr_exc_pending()) {
+      ok = false;
+      break;
+    }
+    switch (e->tag->params[i]) {
+      case 'x': {
+        ScrDyn *value = item ? item : scr_dyn_undefined();
+        e->traced[i] = (unsigned char)scr_wasm_traced_edge(value);
+        e->args[i] = (uint64_t)(uintptr_t)scr_dyn_retain(value);
+        break;
+      }
+      case 'r':
+        if (!item || (item->kind != SCR_DYN_NULL && !scr_wasm_funcref_of(item))) {
+          scr_wasm_type_error("WebAssembly.Exception(): function-typed object must be null (if nullable) or a Wasm "
+                              "function object");
+          ok = false;
+        } else {
+          e->traced[i] = (unsigned char)scr_wasm_traced_edge(item);
+          e->args[i] = (uint64_t)(uintptr_t)scr_dyn_retain(item);
+        }
+        break;
+      case 'V':
+        scr_wasm_type_error("WebAssembly.Exception(): Invalid type v128");
+        ok = false;
+        break;
+      case 'e':
+        scr_wasm_type_error(item && item->kind == SCR_DYN_NULL ? "WebAssembly.Exception(): invalid type (ref null exn)"
+                                                               : "WebAssembly.Exception(): invalid type (ref exn)");
+        ok = false;
+        break;
+      default:
+        ok = scr_wasm_from_js_as(e->tag->params[i], item, &e->args[i], NULL);
+        break;
+    }
+    scr_dyn_release(item);
+  }
+  if (!ok) {
+    scr_wasm_exception_release(e);
+    return NULL;
+  }
+  if (options && options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_NULL) {
+    if (!scr_wasm_is_object(options)) {
+      scr_wasm_type_error("WebAssembly.Exception(): Argument 2 is not an object");
+      scr_wasm_exception_release(e);
+      return NULL;
+    }
+    ScrDyn *trace = scr_wasm_member(options, "traceStack", 10);
+    if (scr_exc_pending()) {
+      scr_dyn_release(trace);
+      scr_wasm_exception_release(e);
+      return NULL;
+    }
+    bool trace_stack = trace && scr_dyn_truthy(trace);
+    scr_dyn_release(trace);
+    if (trace_stack) {
+      ScrStr *heading = scr_str_new("Error", 5);
+      ScrStr *frames = scr_stack_capture();
+      ScrStr *text = frames ? scr_str_concat(heading, frames) : scr_str_retain(heading);
+      scr_str_release(frames);
+      scr_str_release(heading);
+      e->stack_val = scr_dyn_new_str(text);
+      e->stack_traced = (unsigned char)scr_wasm_traced_edge(e->stack_val);
+      e->has_own_stack = true;
+      scr_str_release(text);
+    }
+  }
+  ScrWasmObj *o = scr_wasm_obj_new(SCR_WASM_K_EXCEPTION);
+  o->exception = e;
+  return scr_wasm_box(o);
+}
+
+/* The classes a call without `new` refuses, in wasm.newRefusal's kind
+ * order. Suspending is last because the default build does not carry its
+ * name: the lowering selects the stack-switching build for that kind. */
+static const char *const scr_wasm_class_names[] = {
+    "Module", "Instance", "Memory", "Table", "Global", "Tag", "Exception",
+#ifdef SCR_WASM_JSPI
+    "Suspending",
+#endif
+};
+
+#define SCR_WASM_REFUSAL_KINDS (sizeof scr_wasm_class_names / sizeof scr_wasm_class_names[0])
+
+static SCR_TL ScrDyn *scr_wasm_refusal_fns[SCR_WASM_REFUSAL_KINDS];
+static SCR_TL bool scr_wasm_refusal_registered;
+
+static void scr_wasm_refusal_cleanup(void) {
+  for (size_t i = 0; i < SCR_WASM_REFUSAL_KINDS; i++) {
+    scr_dyn_release(scr_wasm_refusal_fns[i]);
+    scr_wasm_refusal_fns[i] = NULL;
+  }
+  scr_wasm_refusal_registered = false;
+}
+
+/* A class called without `new` throws once its arguments have evaluated, and
+ * a spread argument's length is known only at run time: the call reaches
+ * this function value instead, whose arguments the call machinery already
+ * evaluated in order. */
+static ScrDyn *scr_wasm_refusal_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  const char *name = scr_wasm_class_names[(int)scr_box_get_f64(closure->caps[0])];
   char msg[160];
   snprintf(msg, sizeof msg, "WebAssembly.%s(): WebAssembly.%s must be invoked with 'new'", name, name);
   scr_wasm_type_error(msg);
   return NULL;
+}
+
+ScrDyn *scr_wasm_new_refusal(double kind) {
+  if (!isfinite(kind) || trunc(kind) != kind || kind < 0 || kind >= (double)SCR_WASM_REFUSAL_KINDS)
+    scr_trap("scriptc: invalid WebAssembly class index\n");
+  int k = (int)kind;
+  if (!scr_wasm_refusal_fns[k]) {
+    ScrClosure *closure = scr_closure_new(NULL, 1);
+    closure->caps[0] = scr_box_new(SCR_BOX_F64);
+    scr_box_set_f64(closure->caps[0], (double)k);
+    scr_wasm_refusal_fns[k] =
+        scr_dyn_new_func(closure, scr_wasm_refusal_call, 0, "native:WebAssembly",
+                         scr_wasm_class_names[k]);
+    if (!scr_wasm_refusal_registered)
+      scr_wasm_refusal_registered = scr_atexit(scr_wasm_refusal_cleanup) == 0;
+  }
+  return scr_dyn_retain(scr_wasm_refusal_fns[k]);
 }
 
 static const ScrWasmModuleDesc *scr_wasm_module_arg(const ScrDyn *v, const char *what) {
@@ -3036,18 +3796,9 @@ static void scr_wasm_job_fire(ScrClosure *clo) {
   int job = (int)scr_box_get_f64(clo->caps[3]);
   const char *what = job == SCR_WASM_JOB_COMPILE ? "WebAssembly.compile()" : "WebAssembly.instantiate()";
   ScrDyn *module = scr_wasm_module_from(source, what, "a buffer source");
-  ScrDyn *result = module;
-  if (module && job == SCR_WASM_JOB_INSTANTIATE) {
-    ScrDyn *instance = scr_wasm_instance_from(scr_wasm_unbox(module, SCR_WASM_K_MODULE)->desc, imports, what);
-    if (instance) {
-      result = scr_dyn_new_obj();
-      scr_dyn_obj_set(result, "module", 6, module);
-      scr_dyn_obj_set(result, "instance", 8, instance);
-    } else {
-      scr_dyn_release(module);
-      result = NULL;
-    }
-  }
+  ScrDyn *result = module && job == SCR_WASM_JOB_INSTANTIATE
+                       ? scr_wasm_instantiate_record(module, imports, what)
+                       : module;
   if (result) {
     scr_promise_resolve_dyn(p, result); /* moves result in */
   } else {
@@ -3108,7 +3859,8 @@ bool scr_wasm_is(const ScrDyn *value, double kind) {
 #ifdef SCR_WASM_JSPI
   if (k == SCR_WASM_K_SUSPENDING) return scr_wasm_is_suspending(value);
 #endif
-  if (k < SCR_WASM_K_ERROR_BASE) return scr_wasm_unbox(value, k) != NULL;
+  if (k < SCR_WASM_K_ERROR_BASE || k == SCR_WASM_K_TAG || k == SCR_WASM_K_EXCEPTION)
+    return scr_wasm_unbox(value, k) != NULL;
   ScrError *e = value ? scr_errdyn_err_of(value) : NULL;
   if (!e) return false;
   int brand = scr_wasm_error_brand(e);
@@ -3145,11 +3897,14 @@ enum {
   SCR_WASM_FN_VALIDATE,
 #ifdef SCR_WASM_JSPI
   SCR_WASM_FN_PROMISING,
+  SCR_WASM_FN_SUSPENDING,
+  SCR_WASM_FN_SUSPEND_ERROR,
 #endif
   SCR_WASM_FN_KINDS
 };
 #ifdef SCR_WASM_JSPI
-static const char *const scr_wasm_fn_names[] = {"compile", "instantiate", "validate", "promising"};
+static const char *const scr_wasm_fn_names[] = {
+    "compile", "instantiate", "validate", "promising", "Suspending", "SuspendError"};
 #else
 static const char *const scr_wasm_fn_names[] = {"compile", "instantiate", "validate"};
 #endif
@@ -3173,19 +3928,132 @@ static ScrDyn *scr_wasm_fn_call(ScrClosure *clo, ScrDyn *const *args, size_t arg
 }
 
 /* WebAssembly.compile, instantiate, validate and (in the stack-switching
- * build) promising as function values (+1), one per thread and function, as
- * in Node. */
+ * build) promising, Suspending and SuspendError as function values (+1),
+ * one per thread and function, as in Node. */
 static SCR_TL ScrDyn *scr_wasm_fns[SCR_WASM_FN_KINDS];
 static SCR_TL ScrDyn *scr_wasm_ns;
+#ifdef SCR_WASM_JSPI
+static SCR_TL ScrDyn *scr_wasm_suspending_proto;
+static SCR_TL ScrDyn *scr_wasm_suspend_error_proto;
+
+static void scr_wasm_define_prop(ScrDyn *target, const char *name, ScrDyn *value, bool writable,
+                                 bool enumerable, bool configurable) {
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "value", 5, value);
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(writable));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(enumerable));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(configurable));
+  ScrStr *text = scr_str_new(name, strlen(name));
+  ScrDyn *key = scr_dyn_new_str(text);
+  scr_str_release(text);
+  ScrDyn *defined = scr_dyn_define_property(target, key, descriptor);
+  scr_dyn_release(key);
+  scr_dyn_release(descriptor);
+  if (defined) scr_dyn_release(defined);
+}
+
+static ScrDyn *scr_wasm_suspending_prototype(void) {
+  if (!scr_wasm_suspending_proto) {
+    ScrDyn *ctor = scr_wasm_function((double)SCR_WASM_FN_SUSPENDING);
+    scr_dyn_release(ctor);
+  }
+  return scr_wasm_suspending_proto ? scr_dyn_retain(scr_wasm_suspending_proto) : NULL;
+}
+
+static ScrDyn *scr_wasm_error_proto_for_name(const ScrStr *name) {
+  if (name && name->len == 12 && memcmp(name->data, "SuspendError", 12) == 0) {
+    if (!scr_wasm_suspend_error_proto) {
+      ScrDyn *ctor = scr_wasm_function((double)SCR_WASM_FN_SUSPEND_ERROR);
+      scr_dyn_release(ctor);
+    }
+    return scr_wasm_suspend_error_proto ? scr_dyn_retain(scr_wasm_suspend_error_proto) : NULL;
+  }
+  return NULL;
+}
+
+static ScrDyn *scr_wasm_suspending_ctor_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  ScrDyn *self = scr_dyn_this_get();
+  bool constructing = false;
+  if (self && self->kind == SCR_DYN_OBJ && scr_wasm_suspending_proto) {
+    ScrDyn *proto = scr_dyn_get_prototype(self);
+    constructing = proto && proto == scr_wasm_suspending_proto;
+    if (proto) scr_dyn_release(proto);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+  scr_dyn_release(self);
+  if (!constructing) {
+    scr_wasm_type_error(
+        "WebAssembly.Suspending(): WebAssembly.Suspending must be invoked with 'new'");
+    return NULL;
+  }
+  /* Built from the constructor value there is no call site to carry a
+   * reader, so the wrapper takes the program's registered one
+   * (scr_wasm_set_suspending_reader): a class instance its import returns
+   * keeps `then` on the prototype, and without the reader the promise
+   * adoption would resolve it as a plain value. */
+  return scr_wasm_suspending_new(argc > 0 ? args[0] : scr_dyn_undefined(), NULL);
+}
+
+static ScrDyn *scr_wasm_suspend_error_ctor_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  ScrDyn *a0 = argc > 0 ? args[0] : scr_dyn_undefined();
+  ScrDyn *a1 = argc > 1 ? args[1] : scr_dyn_undefined();
+  return scr_wasm_error_new((double)(SCR_WASM_K_ERROR_BASE + SCR_WASM_SUSPEND_ERROR), a0, a1);
+}
+#endif
 
 ScrDyn *scr_wasm_function(double kind) {
   ScrDyn **fns = scr_wasm_fns;
   int k = (int)kind;
   if (!fns[k]) {
-    ScrClosure *closure = scr_closure_new(NULL, 1);
-    closure->caps[0] = scr_box_new(SCR_BOX_F64);
-    scr_box_set_f64(closure->caps[0], (double)k);
-    fns[k] = scr_dyn_new_func(closure, scr_wasm_fn_call, 1, "", scr_wasm_fn_names[k]);
+#ifdef SCR_WASM_JSPI
+    if (k == SCR_WASM_FN_SUSPENDING) {
+      ScrClosure *closure = scr_closure_new(NULL, 0);
+      closure->function_kind = SCR_CLOSURE_KIND_OWN_PROTOTYPE;
+      ScrDyn *ctor =
+          scr_dyn_new_func(closure, scr_wasm_suspending_ctor_call, 1, "native:constructor",
+                           "Suspending");
+      ScrDyn *proto = scr_dyn_new_obj();
+      fns[k] = ctor;
+      scr_wasm_suspending_proto = proto;
+      scr_wasm_define_prop(proto, "constructor", scr_dyn_retain(ctor), true, false, true);
+      scr_wasm_define_prop(ctor, "prototype", scr_dyn_retain(proto), false, false, false);
+    } else if (k == SCR_WASM_FN_SUSPEND_ERROR) {
+      ScrClosure *closure = scr_closure_new(NULL, 0);
+      closure->function_kind = SCR_CLOSURE_KIND_OWN_PROTOTYPE;
+      ScrDyn *ctor =
+          scr_dyn_new_func(closure, scr_wasm_suspend_error_ctor_call, 1, "native:constructor",
+                           "SuspendError");
+      ScrDyn *proto = scr_dyn_new_obj();
+      ScrError *base_err = scr_error_new(SCR_ERR_ERROR, NULL);
+      ScrDyn *base_dyn = scr_dyn_from_error(base_err);
+      scr_error_release(base_err);
+      ScrDyn *err_proto = scr_dyn_get_prototype(base_dyn);
+      scr_dyn_release(base_dyn);
+      if (err_proto) {
+        scr_dyn_release(scr_dyn_set_prototype(proto, err_proto));
+        scr_dyn_release(err_proto);
+      }
+      ScrStr *nm = scr_str_new("SuspendError", 12);
+      ScrStr *empty = scr_str_new("", 0);
+      scr_wasm_define_prop(proto, "name", scr_dyn_new_str(nm), true, false, true);
+      scr_wasm_define_prop(proto, "message", scr_dyn_new_str(empty), true, false, true);
+      scr_str_release(nm);
+      scr_str_release(empty);
+      fns[k] = ctor;
+      scr_wasm_suspend_error_proto = proto;
+      scr_wasm_define_prop(proto, "constructor", scr_dyn_retain(ctor), true, false, true);
+      scr_wasm_define_prop(ctor, "prototype", scr_dyn_retain(proto), false, false, false);
+      scr_error_custom_prototype_hook = scr_wasm_error_proto_for_name;
+    } else
+#endif
+    {
+      ScrClosure *closure = scr_closure_new(NULL, 1);
+      closure->caps[0] = scr_box_new(SCR_BOX_F64);
+      scr_box_set_f64(closure->caps[0], (double)k);
+      fns[k] = scr_dyn_new_func(closure, scr_wasm_fn_call, 1, "", scr_wasm_fn_names[k]);
+    }
   }
   return scr_dyn_retain(fns[k]);
 }
@@ -3251,6 +4119,25 @@ static void scr_wasm_teardown(void) {
   free(scr_wasm_hosts);
   scr_wasm_hosts = NULL;
   scr_wasm_host_count = scr_wasm_host_cap = 0;
+#ifdef SCR_WASM_JSPI
+  scr_error_custom_prototype_hook = NULL;
+  if (scr_wasm_suspending_proto) {
+    ScrStr *key = scr_str_new("constructor", 11);
+    scr_dyn_key_set(scr_wasm_suspending_proto, key, scr_dyn_undefined());
+    scr_str_release(key);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+  if (scr_wasm_suspend_error_proto) {
+    ScrStr *key = scr_str_new("constructor", 11);
+    scr_dyn_key_set(scr_wasm_suspend_error_proto, key, scr_dyn_undefined());
+    scr_str_release(key);
+    if (scr_exc_pending()) scr_exc_clear();
+  }
+  scr_dyn_release(scr_wasm_suspending_proto);
+  scr_wasm_suspending_proto = NULL;
+  scr_dyn_release(scr_wasm_suspend_error_proto);
+  scr_wasm_suspend_error_proto = NULL;
+#endif
   for (int k = 0; k < SCR_WASM_FN_KINDS; k++) {
     scr_dyn_release(scr_wasm_fns[k]);
     scr_wasm_fns[k] = NULL;

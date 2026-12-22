@@ -760,7 +760,14 @@ struct ScrDyn {
      * adapter promise otherwise). */
     ScrPromise *promise;
 
-    struct { ScrDyn *target; ScrDyn *handler; } proxy; /* both owned */
+    struct {
+      ScrDyn *target;  /* owned; NULL once revoked */
+      ScrDyn *handler; /* owned; NULL once revoked */
+      /* IsCallable/IsConstructor captured at ProxyCreate, so a revoked
+       * function Proxy keeps typeof "function" (ECMA-262 §28.2.2.1). */
+      unsigned char callable;
+      unsigned char constructible;
+    } proxy;
   } v;
   /* Keep the checked value payload at its established offset: generated
    * native converters read array and object fields directly. */
@@ -1735,6 +1742,9 @@ ScrDyn *scr_dyn_own_descriptor(const ScrDyn *value, const ScrStr *key);
 void scr_dyn_proxy_set(ScrDyn *proxy, ScrStr *key, ScrDyn *value);
 void scr_dyn_proxy_delete(ScrDyn *proxy, const ScrStr *key);
 void scr_dyn_proxy_unsupported(const char *operation);
+/* Node's TypeError for an operation on a revoked Proxy: "Cannot perform
+ * '<operation>' on a proxy that has been revoked". */
+void scr_dyn_proxy_revoked(const char *operation);
 /* Retains the native view, preserving identity and its shared backing
  * allocation across the checked-dynamic boundary. Borrows b. */
 ScrDyn *scr_dyn_new_bytes(const ScrBytes *b);
@@ -3510,6 +3520,11 @@ ScrDyn *scr_dyn_thenable_function(const ScrDyn *value, const ScrDyn *reader);
 /* Native predicates for typed reference capsules and boxed errors. */
 bool scr_dyn_ref_typeof_is(const ScrDyn *d, const char *name);
 bool scr_dyn_ref_is_array(const ScrDyn *d);
+/* ECMA-262 IsArray, following a Proxy target chain (a revoked Proxy throws). */
+bool scr_dyn_is_array(const ScrDyn *d);
+/* ECMA-262 Proxy.revocable: a fresh proxy and its revoke function, as a
+ * checked-dynamic { proxy, revoke } object. */
+ScrDyn *scr_dyn_proxy_revocable(const ScrDyn *target, const ScrDyn *handler);
 bool scr_dyn_ref_is_error(const ScrDyn *d);
 bool scr_dyn_is_nullish(const ScrDyn *d);
 

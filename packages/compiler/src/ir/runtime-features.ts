@@ -2526,6 +2526,7 @@ const RUNTIME_FEATURE_RULES = {
       // A native Proxy converts and forwards Get through the invoke unit's
       // Object.prototype table (scr_dyn_inherited_member_hook).
       "dyn.proxyNew",
+      "dyn.proxyRevocable",
       "buffer.prototypeMember",
       "buffer.prototypeObject",
       // scr_webstreams.c calls the iterators ReadableStream.from reads.
@@ -2981,6 +2982,18 @@ const RUNTIME_FEATURE_RULES = {
    * entry point the object model calls stays installed. */
   proxy: rule({
     fns: ["dyn.proxyNew", "global.hostAbsent", "dyn.globalHas"],
+    libCall: (node) => readsGlobalConstructor(node, "Proxy"),
+  }),
+  /** The Proxy runtime implementation (scr_dyn_proxy.c): the handler traps,
+   * typed targets, revocable proxies and the spec invariants. Every
+   * `new Proxy(...)` lowers to dyn.proxyNew, Proxy.revocable to
+   * dyn.proxyRevocable, a read of the constructor as a value builds one
+   * through it, and a computed read of the global object (global.hostAbsent,
+   * dyn.globalHas) could reach the constructor by a name the compiler cannot
+   * see. A program that can reach a proxy links the unit, so `Proxy` is never
+   * undefined where Node has it. */
+  nativeProxy: rule({
+    fns: ["dyn.proxyNew", "dyn.proxyRevocable", "global.hostAbsent", "dyn.globalHas"],
     libCall: (node) => readsGlobalConstructor(node, "Proxy"),
   }),
   /** The URLPattern global: scr_urlpattern.c. A program that only reads the
@@ -3657,6 +3670,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     assert: false,
     asyncContext: false,
     proxy: false,
+    nativeProxy: false,
     urlPattern: false,
     webSocket: false,
     asyncHooks: false,

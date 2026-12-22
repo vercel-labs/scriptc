@@ -1141,17 +1141,23 @@
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_define_property_key",
+  "function": "scr_dyn_define_property_impl",
   "message": "Object.defineProperty on a numeric property of a native array is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_define_property_key",
+  "function": "scr_dyn_define_property_impl",
   "message": "Object.defineProperty on an array index or length is not supported yet",
   "code": "SC2020"
  },
  {
+  "file": "scr_json.c",
+  "function": "scr_dyn_get_own_property_descriptor",
+  "message": "Object.getOwnPropertyDescriptor on this value is not supported yet",
+  "code": "SC2020"
+ },
+{
   "file": "scr_json.c",
   "function": "scr_dyn_own_property_descriptor_key",
   "message": "Object.getOwnPropertyDescriptor on this value is not supported yet",

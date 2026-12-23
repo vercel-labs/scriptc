@@ -166,3 +166,15 @@ test("clearing a batch of weak references visits each reference once", async () 
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe("");
 });
+
+test("removing the wraps of one storage leaves its chain whole", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["sharedunwrap"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});
+
+test("teardown frees the storage and bytes identity tables", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["teardown"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});

@@ -763,6 +763,83 @@ static void check_added_finalizer_leaves_bucket(void) {
  * load; dropping almost all of it must shrink the table to the few records
  * that remain, or a small batch after a big one keeps paying the peak — in
  * memory and in the probe distance of every lookup behind it. */
+/* Removing every wrap of one storage, in registration order and then in
+ * reverse, reaches each record from a different end of the storage's chain.
+ * Both ends must leave the index whole: the chain is doubly threaded, so the
+ * removal is constant time, and the records that stay keep answering. */
+static void check_shared_storage_unwrap_removes_each_record(void) {
+  enum { VIEWS = 200 };
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the shared-storage unwraps");
+  if (env == NULL) return;
+  napi_value ab = NULL;
+  check(napi_create_arraybuffer((napi_env)env, 64, NULL, &ab) == napi_ok,
+        "the shared storage is created");
+  napi_value views[VIEWS];
+  static int data[VIEWS];
+  size_t made = 0;
+  for (size_t i = 0; i < VIEWS; i++) {
+    if (napi_create_typedarray((napi_env)env, napi_uint8_array, 4, ab, 0, &views[i]) != napi_ok)
+      break;
+    if (napi_wrap((napi_env)env, views[i], &data[i], buffer_wrap_finalize, NULL, NULL) != napi_ok)
+      break;
+    made++;
+  }
+  check(made == VIEWS, "every view over the shared storage is wrapped");
+  void *found = NULL;
+  /* Registration order: each removal reaches the tail of the chain. */
+  for (size_t i = 0; i < made; i++) {
+    if (napi_remove_wrap((napi_env)env, views[i], &found) != napi_ok || found != &data[i]) {
+      check(false, "a wrap of the shared storage is removed in registration order");
+      break;
+    }
+  }
+  found = NULL;
+  check(napi_unwrap((napi_env)env, views[made - 1], &found) == napi_invalid_arg && found == NULL,
+        "no wrap of the shared storage is left");
+  /* Reverse order: each removal reaches the head, which re-points the index. */
+  size_t rewrapped = 0;
+  for (size_t i = 0; i < made; i++) {
+    if (napi_wrap((napi_env)env, views[i], &data[i], buffer_wrap_finalize, NULL, NULL) != napi_ok)
+      break;
+    rewrapped++;
+  }
+  check(rewrapped == made, "every view is wrapped again");
+  for (size_t i = made; i > 0; i--) {
+    if (napi_remove_wrap((napi_env)env, views[i - 1], &found) != napi_ok || found != &data[i - 1]) {
+      check(false, "a wrap of the shared storage is removed in reverse order");
+      break;
+    }
+  }
+  found = NULL;
+  check(napi_unwrap((napi_env)env, views[0], &found) == napi_invalid_arg && found == NULL,
+        "the shared storage keeps no wrap after both orders");
+  close_env(env);
+}
+
+/* Teardown frees the identity tables the storage and bytes indexes grew: a
+ * worker that loaded an addon and stopped would otherwise keep them, and a
+ * long-lived process that loads and unloads addons would grow per load. Runs
+ * last, because it tears the host down. */
+static void check_teardown_frees_identity_tables(void) {
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the teardown");
+  if (env == NULL) return;
+  napi_value ab = NULL;
+  static int native_object;
+  check(napi_create_arraybuffer((napi_env)env, 16, NULL, &ab) == napi_ok,
+        "the teardown's storage is created");
+  check(napi_wrap((napi_env)env, ab, &native_object, buffer_wrap_finalize, NULL, NULL) == napi_ok,
+        "the teardown's storage is wrapped");
+  check(napi_add_finalizer((napi_env)env, ab, &native_object, buffer_wrap_finalize, NULL, NULL) ==
+            napi_ok,
+        "the teardown's storage takes a finalizer record");
+  check(scr_napi_storage_index.cap > 0, "the storage index grew");
+  scr_napi_teardown();
+  check(scr_napi_storage_index.cap == 0, "teardown frees the storage identity table");
+  check(scr_napi_bytes_index.cap == 0, "teardown frees the bytes identity table");
+}
+
 static void check_identity_compaction_fits_the_live_records(void) {
   enum { BIG = 600, KEPT = 4 };
   ScrNapiEnv *env = open_env();
@@ -962,9 +1039,12 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "peerref") == 0) check_finalizer_cannot_revive_peer();
   if (only == NULL || strcmp(only, "batch") == 0) check_batch_teardown_is_by_identity();
   if (only == NULL || strcmp(only, "compact") == 0) check_identity_compaction_fits_the_live_records();
+  if (only == NULL || strcmp(only, "sharedunwrap") == 0)
+    check_shared_storage_unwrap_removes_each_record();
   if (only == NULL || strcmp(only, "weakbatch") == 0) check_weak_reference_batch();
   if (only == NULL || strcmp(only, "weakchain") == 0)
     check_every_weak_reference_to_one_target_clears();
+  if (only == NULL || strcmp(only, "teardown") == 0) check_teardown_frees_identity_tables();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

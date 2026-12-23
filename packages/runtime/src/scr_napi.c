@@ -3047,12 +3047,15 @@ typedef struct ScrNapiFinalizer {
   struct ScrNapiFinalizer *prev;
   /* The identity index's link: the next record filed under the same address
    * (another finalizer on the same object), NULL at the tail. The index's
-   * entry is the head of this chain. */
+   * entry is the head of this chain, and the link is doubly threaded so a
+   * record leaves in O(1) however many records share the address. */
   struct ScrNapiFinalizer *key_next;
+  struct ScrNapiFinalizer *key_prev;
   /* A buffer record is filed twice: under its box, which is what an unwrap
    * asks for, and under the storage it follows, which is what the storage's
-   * disposal asks for. This is the storage's chain. */
+   * disposal asks for. This is the storage's chain, threaded the same way. */
   struct ScrNapiFinalizer *bytes_next;
+  struct ScrNapiFinalizer *bytes_prev;
 } ScrNapiFinalizer;
 
 typedef struct ScrNapiTypeTagEntry {
@@ -3203,12 +3206,16 @@ static ScrBytes *scr_napi_buffer_owner(const ScrDyn *obj) {
  * on its list alone and is freed by the teardown drain. */
 static void scr_napi_link_record(ScrNapiFinalizer *f) {
   const void *key = (const void *)f->obj;
+  f->key_prev = NULL;
   f->key_next = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, key);
   if (!scr_napi_identity_set(&scr_napi_wrap_index, key, f)) f->key_next = NULL;
+  else if (f->key_next != NULL) f->key_next->key_prev = f;
   if (f->bytes == NULL) return;
   const void *storage = (const void *)f->bytes;
+  f->bytes_prev = NULL;
   f->bytes_next = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_storage_index, storage);
   if (!scr_napi_identity_set(&scr_napi_storage_index, storage, f)) f->bytes_next = NULL;
+  else if (f->bytes_next != NULL) f->bytes_next->bytes_prev = f;
 }
 
 /** Files a record on its list and in the identity index: a buffer record on
@@ -3240,37 +3247,35 @@ static void scr_napi_unlink_finalizer(ScrNapiFinalizer *f) {
   f->prev = f->next = NULL;
   if (f->bytes != NULL) {
     const void *storage = (const void *)f->bytes;
-    ScrNapiFinalizer *bytesChain =
-        (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_storage_index, storage);
-    if (bytesChain == f) {
-      if (f->bytes_next != NULL) scr_napi_identity_set(&scr_napi_storage_index, storage, f->bytes_next);
-      else scr_napi_identity_erase(&scr_napi_storage_index, storage);
-    } else {
-      for (ScrNapiFinalizer *walk = bytesChain; walk != NULL && walk->bytes_next != NULL;
-           walk = walk->bytes_next) {
-        if (walk->bytes_next == f) {
-          walk->bytes_next = f->bytes_next;
-          break;
-        }
+    /* Both chains are doubly threaded, so a record leaves without walking the
+     * records that share its storage: removing every wrap of one buffer in
+     * registration order stays linear overall. */
+    if (f->bytes_prev != NULL) {
+      f->bytes_prev->bytes_next = f->bytes_next;
+      if (f->bytes_next != NULL) f->bytes_next->bytes_prev = f->bytes_prev;
+    } else if (scr_napi_identity_find(&scr_napi_storage_index, storage) == f) {
+      if (f->bytes_next != NULL) {
+        scr_napi_identity_set(&scr_napi_storage_index, storage, f->bytes_next);
+        f->bytes_next->bytes_prev = NULL;
+      } else {
+        scr_napi_identity_erase(&scr_napi_storage_index, storage);
       }
     }
-    f->bytes_next = NULL;
+    f->bytes_prev = f->bytes_next = NULL;
   }
   const void *key = (const void *)f->obj;
-  ScrNapiFinalizer *chain = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, key);
-  if (chain == NULL) return;
-  if (chain == f) {
-    if (f->key_next != NULL) scr_napi_identity_set(&scr_napi_wrap_index, key, f->key_next);
-    else scr_napi_identity_erase(&scr_napi_wrap_index, key);
-  } else {
-    for (ScrNapiFinalizer *walk = chain; walk->key_next != NULL; walk = walk->key_next) {
-      if (walk->key_next == f) {
-        walk->key_next = f->key_next;
-        break;
-      }
+  if (f->key_prev != NULL) {
+    f->key_prev->key_next = f->key_next;
+    if (f->key_next != NULL) f->key_next->key_prev = f->key_prev;
+  } else if (f->obj != NULL && scr_napi_identity_find(&scr_napi_wrap_index, key) == f) {
+    if (f->key_next != NULL) {
+      scr_napi_identity_set(&scr_napi_wrap_index, key, f->key_next);
+      f->key_next->key_prev = NULL;
+    } else {
+      scr_napi_identity_erase(&scr_napi_wrap_index, key);
     }
   }
-  f->key_next = NULL;
+  f->key_prev = f->key_next = NULL;
 }
 
 /** Takes a record out of the box's chain and leaves it on its list: the box it
@@ -3282,21 +3287,18 @@ static void scr_napi_unlink_finalizer(ScrNapiFinalizer *f) {
  * where it waits. */
 static void scr_napi_forget_box(ScrNapiFinalizer *f) {
   const void *key = (const void *)f->obj;
-  ScrNapiFinalizer *chain = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, key);
-  if (chain != NULL) {
-    if (chain == f) {
-      if (f->key_next != NULL) scr_napi_identity_set(&scr_napi_wrap_index, key, f->key_next);
-      else scr_napi_identity_erase(&scr_napi_wrap_index, key);
+  if (f->key_prev != NULL) {
+    f->key_prev->key_next = f->key_next;
+    if (f->key_next != NULL) f->key_next->key_prev = f->key_prev;
+  } else if (key != NULL && scr_napi_identity_find(&scr_napi_wrap_index, key) == f) {
+    if (f->key_next != NULL) {
+      scr_napi_identity_set(&scr_napi_wrap_index, key, f->key_next);
+      f->key_next->key_prev = NULL;
     } else {
-      for (ScrNapiFinalizer *walk = chain; walk->key_next != NULL; walk = walk->key_next) {
-        if (walk->key_next == f) {
-          walk->key_next = f->key_next;
-          break;
-        }
-      }
+      scr_napi_identity_erase(&scr_napi_wrap_index, key);
     }
   }
-  f->key_next = NULL;
+  f->key_prev = f->key_next = NULL;
   f->obj = NULL;
 }
 
@@ -6705,6 +6707,8 @@ static void scr_napi_teardown(void) {
   }
   scr_napi_identity_clear(&scr_napi_tag_index);
   scr_napi_identity_clear(&scr_napi_wrap_index);
+  scr_napi_identity_clear(&scr_napi_storage_index);
+  scr_napi_identity_clear(&scr_napi_bytes_index);
   scr_napi_dispose_hook = NULL;
   scr_napi_weak_clear_hook = NULL;
   /* Then the functions that are still here. A function's finalize callback

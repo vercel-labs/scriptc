@@ -1718,6 +1718,12 @@ static bool scr_fs_cb_access_mode(const ScrDyn *mode) {
   return scr_fs_access_mode_valid(mode->v.num);
 }
 
+static bool scr_fs_cb_copyfile_mode(const ScrDyn *mode, double *flags) {
+  if (!scr_fs_cb_access_mode(mode)) return false;
+  *flags = scr_fs_dyn_absent(mode) ? 0 : (double)(int32_t)scr_to_uint32(mode->v.num);
+  return true;
+}
+
 static bool scr_fs_callback_times(const ScrDyn *atime, const ScrDyn *mtime, bool descriptor, double *access, double *modified) {
   *access = scr_fs_timestamp_value(atime, descriptor ? "atime" : "time");
   if (scr_exc_pending()) return false;
@@ -1878,6 +1884,12 @@ static bool scr_fs_sync_member(const char *name) {
 __attribute__((weak)) void (*scr_fs_glob_callback_hook)(ScrDyn *args) = NULL;
 #else
 extern void (*scr_fs_glob_callback_hook)(ScrDyn *args) __attribute__((weak));
+#endif
+
+#if defined(__APPLE__)
+__attribute__((weak)) void (*scr_fs_cb_copyfile_flags_hook)(ScrStr *, ScrStr *, double) = NULL;
+#else
+extern void (*scr_fs_cb_copyfile_flags_hook)(ScrStr *, ScrStr *, double) __attribute__((weak));
 #endif
 
 static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc) {
@@ -2516,12 +2528,17 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
     if (destination) {
       if (!strcmp(op, "rename")) scr_fs_rename(path, destination);
       else if (!strcmp(op, "copyFile")) {
-        double flags = scr_fs_cb_number(ARG(2), "mode", 0);
-        if (flags == 1 && scr_fs_exists(destination)) scr_fs_throw2(EEXIST, "copyfile", path, destination);
-        else if (flags != 0 && flags != 1) {
-          static const char message[] = "fs.copyFile clone flags have no native lowering";
-          scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-        } else if (!scr_exc_pending()) scr_fs_copyfile(path, destination);
+        double flags = 0;
+        if (!scr_fs_cb_copyfile_mode(ARG(2), &flags)) {
+          scr_str_release(destination);
+          scr_str_release(path);
+          return NULL;
+        }
+        if (!scr_exc_pending()) {
+          if (flags == 0) scr_fs_copyfile(path, destination);
+          else if (scr_fs_cb_copyfile_flags_hook != NULL)
+            scr_fs_cb_copyfile_flags_hook(path, destination, flags);
+        }
       }
       scr_str_release(destination);
     }

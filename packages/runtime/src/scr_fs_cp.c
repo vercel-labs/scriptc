@@ -625,6 +625,10 @@ void scr_fs_copyfile_flags(ScrStr *src, ScrStr *dest, double mode) {
 }
 #endif
 
+#if defined(SCR_FS_FLAGS)
+void (*scr_fs_cb_copyfile_flags_hook)(ScrStr *, ScrStr *, double) = scr_fs_copyfile_flags;
+#endif
+
 /* utimes(dest, atime, mtime) in seconds, through the utimesSync path. */
 static bool cp_utime(const ScrStr *dest, double atime, double mtime) {
   scr_fs_utimes((ScrStr *)dest, atime, mtime, false);

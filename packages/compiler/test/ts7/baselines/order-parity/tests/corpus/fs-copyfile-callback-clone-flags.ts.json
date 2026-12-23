@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/fs-copyfile-callback-clone-flags.ts"
+ ],
+ "diags": []
+}

@@ -3049,6 +3049,10 @@ typedef struct ScrNapiFinalizer {
    * (another finalizer on the same object), NULL at the tail. The index's
    * entry is the head of this chain. */
   struct ScrNapiFinalizer *key_next;
+  /* A buffer record is filed twice: under its box, which is what an unwrap
+   * asks for, and under the storage it follows, which is what the storage's
+   * disposal asks for. This is the storage's chain. */
+  struct ScrNapiFinalizer *bytes_next;
 } ScrNapiFinalizer;
 
 typedef struct ScrNapiTypeTagEntry {
@@ -3092,6 +3096,9 @@ static SCR_TL ScrNapiTypeTagEntry *scr_napi_type_tags;
 static SCR_TL ScrNapiIdentityIndex scr_napi_tag_index;
 static SCR_TL ScrNapiIdentityIndex scr_napi_wrap_index;
 static SCR_TL ScrNapiIdentityIndex scr_napi_weak_index;
+/* Buffer records by the storage they follow: a storage's disposal answers
+ * its records without touching another buffer's. */
+static SCR_TL ScrNapiIdentityIndex scr_napi_storage_index;
 #ifdef SCR_RC_AUDIT
 unsigned long long scr_test_napi_wrap_capacity_get(void) {
   return (unsigned long long)scr_napi_wrap_index.cap;
@@ -3198,6 +3205,10 @@ static void scr_napi_link_record(ScrNapiFinalizer *f) {
   const void *key = (const void *)f->obj;
   f->key_next = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, key);
   if (!scr_napi_identity_set(&scr_napi_wrap_index, key, f)) f->key_next = NULL;
+  if (f->bytes == NULL) return;
+  const void *storage = (const void *)f->bytes;
+  f->bytes_next = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_storage_index, storage);
+  if (!scr_napi_identity_set(&scr_napi_storage_index, storage, f)) f->bytes_next = NULL;
 }
 
 /** Files a record on its list and in the identity index: a buffer record on
@@ -3227,6 +3238,24 @@ static void scr_napi_unlink_finalizer(ScrNapiFinalizer *f) {
   else if (*head == f) *head = f->next;
   if (f->next) f->next->prev = f->prev;
   f->prev = f->next = NULL;
+  if (f->bytes != NULL) {
+    const void *storage = (const void *)f->bytes;
+    ScrNapiFinalizer *bytesChain =
+        (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_storage_index, storage);
+    if (bytesChain == f) {
+      if (f->bytes_next != NULL) scr_napi_identity_set(&scr_napi_storage_index, storage, f->bytes_next);
+      else scr_napi_identity_erase(&scr_napi_storage_index, storage);
+    } else {
+      for (ScrNapiFinalizer *walk = bytesChain; walk != NULL && walk->bytes_next != NULL;
+           walk = walk->bytes_next) {
+        if (walk->bytes_next == f) {
+          walk->bytes_next = f->bytes_next;
+          break;
+        }
+      }
+    }
+    f->bytes_next = NULL;
+  }
   const void *key = (const void *)f->obj;
   ScrNapiFinalizer *chain = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, key);
   if (chain == NULL) return;
@@ -3797,6 +3826,9 @@ typedef struct ScrNapiBytesFinalizer {
   void *finalize_hint;
   struct ScrNapiBytesFinalizer *next;
   struct ScrNapiBytesFinalizer *prev;
+  /* The chain of records filed under the same buffer (or store) address: the
+   * disposal finds them by that address, without walking the others. */
+  struct ScrNapiBytesFinalizer *key_next;
 } ScrNapiBytesFinalizer;
 
 typedef struct ScrNapiDetachedAb {
@@ -3804,27 +3836,26 @@ typedef struct ScrNapiDetachedAb {
   struct ScrNapiDetachedAb *next;
 } ScrNapiDetachedAb;
 
-/* Bucketed by buffer address: a disposal finds its own finalizers without
- * walking every external buffer the addon ever created, which made releasing
- * many of them quadratic. */
-#define SCR_NAPI_BYTES_BUCKETS 256u
-static SCR_TL ScrNapiBytesFinalizer *scr_napi_bytes_buckets[SCR_NAPI_BYTES_BUCKETS];
+/* Every record is on one list, in registration order (the teardown drains it)
+ * and under its buffer's address in an identity index: a disposal finds its
+ * own finalizers in constant time without walking every external buffer the
+ * addon ever created, and the index grows past the fixed bucket count that
+ * made releasing many buffers quadratic. */
+static SCR_TL ScrNapiBytesFinalizer *scr_napi_bytes_list;
+static SCR_TL ScrNapiIdentityIndex scr_napi_bytes_index;
 
-static size_t scr_napi_bytes_bucket(const ScrBytes *b) {
-  return ((uintptr_t)b >> 4) % SCR_NAPI_BYTES_BUCKETS;
+/* The key a record is filed under: the wrapper it was registered on, or the
+ * store. Both are addresses no live allocation shares, so one index answers
+ * either kind. */
+static const void *scr_napi_bytes_key(const ScrNapiBytesFinalizer *f) {
+  return f->bytes != NULL ? (const void *)f->bytes : (const void *)f->shared;
 }
+
 /* External shared buffers outlive the wrapper they came from: structured
  * clones and workers keep the store, so its deleter belongs to the store's
- * reference count. The last release may run on any thread, so this list and
+ * reference count. The last release may run on any thread, so this index and
  * its lock are process-wide. */
-/* Bucketed by store address, for the same reason the wrapper registry is: a
- * store's disposal must not walk every shared buffer's finalizers. */
-#define SCR_NAPI_SHARED_BUCKETS 256u
-static ScrNapiBytesFinalizer *scr_napi_shared_buckets[SCR_NAPI_SHARED_BUCKETS];
-
-static size_t scr_napi_shared_bucket(const ScrSharedBytes *storage) {
-  return ((uintptr_t)storage >> 4) % SCR_NAPI_SHARED_BUCKETS;
-}
+static ScrNapiIdentityIndex scr_napi_shared_index;
 #if defined(_WIN32)
 static SRWLOCK scr_napi_shared_lock = SRWLOCK_INIT;
 #define SCR_NAPI_SHARED_LOCK() AcquireSRWLockExclusive(&scr_napi_shared_lock)
@@ -3836,32 +3867,45 @@ static pthread_mutex_t scr_napi_shared_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 static SCR_TL ScrNapiDetachedAb *scr_napi_detached_abs;
 
+/** Files `f` under its key's chain. */
+static void scr_napi_link_bytes_finalizer(ScrNapiIdentityIndex *index, ScrNapiBytesFinalizer *f) {
+  const void *key = scr_napi_bytes_key(f);
+  f->key_next = (ScrNapiBytesFinalizer *)scr_napi_identity_find(index, key);
+  if (!scr_napi_identity_set(index, key, f)) f->key_next = NULL;
+}
+
+/** Takes `f` out of its key's chain: the next record under the key becomes the
+ * chain's head, and an empty chain leaves the index. */
 static void scr_napi_unlink_bytes_finalizer(ScrNapiBytesFinalizer *f) {
-  ScrNapiBytesFinalizer **head = &scr_napi_bytes_buckets[scr_napi_bytes_bucket(f->bytes)];
   if (f->prev) f->prev->next = f->next;
-  else if (*head == f) *head = f->next;
+  else if (scr_napi_bytes_list == f) scr_napi_bytes_list = f->next;
   if (f->next) f->next->prev = f->prev;
   f->prev = f->next = NULL;
+  const void *key = scr_napi_bytes_key(f);
+  ScrNapiBytesFinalizer *chain =
+      (ScrNapiBytesFinalizer *)scr_napi_identity_find(&scr_napi_bytes_index, key);
+  if (chain == NULL) return;
+  if (chain == f) {
+    if (f->key_next != NULL) scr_napi_identity_set(&scr_napi_bytes_index, key, f->key_next);
+    else scr_napi_identity_erase(&scr_napi_bytes_index, key);
+  } else {
+    for (ScrNapiBytesFinalizer *walk = chain; walk->key_next != NULL; walk = walk->key_next) {
+      if (walk->key_next == f) {
+        walk->key_next = f->key_next;
+        break;
+      }
+    }
+  }
+  f->key_next = NULL;
 }
 
 /** Unlinks every finalizer of a shared store into a list the caller runs
  * after dropping the lock. */
 static ScrNapiBytesFinalizer *scr_napi_take_shared_finalizers(ScrSharedBytes *storage) {
-  ScrNapiBytesFinalizer *due = NULL;
   SCR_NAPI_SHARED_LOCK();
-  ScrNapiBytesFinalizer **head = &scr_napi_shared_buckets[scr_napi_shared_bucket(storage)];
-  for (ScrNapiBytesFinalizer *f = *head; f != NULL;) {
-    ScrNapiBytesFinalizer *next = f->next;
-    if (f->shared == storage) {
-      if (f->prev) f->prev->next = f->next;
-      else *head = f->next;
-      if (f->next) f->next->prev = f->prev;
-      f->next = due;
-      f->prev = NULL;
-      due = f;
-    }
-    f = next;
-  }
+  ScrNapiBytesFinalizer *due =
+      (ScrNapiBytesFinalizer *)scr_napi_identity_find(&scr_napi_shared_index, (const void *)storage);
+  if (due != NULL) scr_napi_identity_erase(&scr_napi_shared_index, (const void *)storage);
   SCR_NAPI_SHARED_UNLOCK();
   return due;
 }
@@ -3893,12 +3937,10 @@ static void scr_napi_on_shared_dispose(ScrSharedBytes *storage) {
  * an external buffer's finalizer frees, so the finalizers come last, as they
  * do in Node, where the hooks run before the remaining handles are collected. */
 static void scr_napi_flush_bytes_finalizers(void) {
-  for (size_t bucket = 0; bucket < SCR_NAPI_BYTES_BUCKETS; bucket++) {
-    while (scr_napi_bytes_buckets[bucket] != NULL) {
-      ScrNapiBytesFinalizer *f = scr_napi_bytes_buckets[bucket];
-      scr_napi_unlink_bytes_finalizer(f);
-      scr_napi_run_finalizer(f);
-    }
+  while (scr_napi_bytes_list != NULL) {
+    ScrNapiBytesFinalizer *f = scr_napi_bytes_list;
+    scr_napi_unlink_bytes_finalizer(f);
+    scr_napi_run_finalizer(f);
   }
 }
 
@@ -3938,9 +3980,15 @@ static void scr_napi_on_bytes_dispose(ScrBytes *b) {
   /* A wrap or add_finalizer on a buffer value followed the storage, so its
    * callback runs now: the last box and the last view are gone. The records
    * are keyed by their own object, so the storage's list is what finds them. */
+  /* The records are filed under this storage's address, so its own chain is
+   * the answer: the list holds every buffer's records, and walking it here
+   * cost one visit per buffer the addon ever wrapped, on every disposal. */
   ScrNapiFinalizer *wraps = NULL;
-  for (ScrNapiFinalizer *record = scr_napi_bytes_records; record != NULL;) {
-    ScrNapiFinalizer *next = record->next;
+  for (ScrNapiFinalizer *record = (ScrNapiFinalizer *)scr_napi_identity_find(
+           &scr_napi_storage_index, (const void *)b);
+       record != NULL;) {
+    SCR_NAPI_RECORD_VISIT();
+    ScrNapiFinalizer *next = record->bytes_next;
     if (record->bytes == b) {
       scr_napi_unlink_finalizer(record);
       scr_napi_finalizer_release_ref(record);
@@ -3956,8 +4004,13 @@ static void scr_napi_on_bytes_dispose(ScrBytes *b) {
     free(f);
   }
   ScrNapiBytesFinalizer *due = NULL;
-  for (ScrNapiBytesFinalizer *f = scr_napi_bytes_buckets[scr_napi_bytes_bucket(b)]; f != NULL;) {
-    ScrNapiBytesFinalizer *next = f->next;
+  for (ScrNapiBytesFinalizer *f = (ScrNapiBytesFinalizer *)scr_napi_identity_find(
+           &scr_napi_bytes_index, (const void *)b);
+       f != NULL;) {
+    SCR_NAPI_RECORD_VISIT();
+    /* The chain's link, not the list's: the list holds every buffer's
+     * records, and following it here would walk them all again. */
+    ScrNapiBytesFinalizer *next = f->key_next;
     if (f->bytes == b) {
       scr_napi_unlink_bytes_finalizer(f);
       f->next = due;
@@ -3984,10 +4037,10 @@ static bool scr_napi_register_bytes_finalizer(ScrBytes *b, napi_env env, void *d
   f->finalize_cb = cb;
   f->noenv_cb = noenv_cb;
   f->finalize_hint = hint;
-  ScrNapiBytesFinalizer **head = &scr_napi_bytes_buckets[scr_napi_bytes_bucket(b)];
-  f->next = *head;
-  if (*head != NULL) (*head)->prev = f;
-  *head = f;
+  f->next = scr_napi_bytes_list;
+  if (scr_napi_bytes_list != NULL) scr_napi_bytes_list->prev = f;
+  scr_napi_bytes_list = f;
+  scr_napi_link_bytes_finalizer(&scr_napi_bytes_index, f);
   scr_napi_bytes_dispose_hook = scr_napi_on_bytes_dispose;
   return true;
 }
@@ -4008,10 +4061,7 @@ static bool scr_napi_register_shared_finalizer(ScrSharedBytes *storage, node_api
    * the store's last reference must find the deleter listed. */
   scr_napi_shared_dispose_hook = scr_napi_on_shared_dispose;
   SCR_NAPI_SHARED_LOCK();
-  ScrNapiBytesFinalizer **head = &scr_napi_shared_buckets[scr_napi_shared_bucket(storage)];
-  f->next = *head;
-  if (*head != NULL) (*head)->prev = f;
-  *head = f;
+  scr_napi_link_bytes_finalizer(&scr_napi_shared_index, f);
   SCR_NAPI_SHARED_UNLOCK();
   return true;
 }

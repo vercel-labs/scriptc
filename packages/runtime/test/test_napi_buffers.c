@@ -397,6 +397,54 @@ static void test_recycled_box_forgets_wrap(void) {
   check(wrapped_finalized == 1, "the finalizer runs once, at the storage's disposal");
 }
 
+/* ── a storage's records are found by its address ───────────────────── */
+
+/* A buffer record is filed under the storage it follows, and a storage's
+ * disposal answers only its own chain: releasing many external buffers costs a
+ * bounded number of record visits per buffer, not one visit for every buffer
+ * the addon ever wrapped. A buffer that never carried a record costs none. */
+static void test_storage_records_by_address(void) {
+  enum { COUNT = 400 };
+  ScrNapiEnv *env = test_env();
+  if (env == NULL) return;
+  napi_env e = (napi_env)env;
+  static unsigned char memory[COUNT][16];
+  napi_value *buffers = (napi_value *)calloc(COUNT, sizeof *buffers);
+  check(buffers != NULL, "the buffers allocate");
+  if (buffers == NULL) return;
+  memset(memory, 0x5A, sizeof memory);
+  int base = external_finalized;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope(e, &scope) == napi_ok, "open scope");
+  scr_test_napi_counters_reset();
+  size_t made = 0;
+  for (size_t i = 0; i < COUNT; i++) {
+    if (napi_create_external_arraybuffer(e, memory[i], sizeof memory[i], external_finalize, NULL,
+                                         &buffers[i]) != napi_ok)
+      break;
+    made++;
+  }
+  check(made == COUNT, "every external buffer is created with its finalizer");
+  check(external_finalized == base, "no finalizer runs while the boxes are held");
+  /* Releasing the batch disposes each storage: each disposal walks its own
+   * records only. */
+  napi_close_handle_scope(e, scope);
+  check(external_finalized == base + COUNT, "every finalizer runs once at its storage's disposal");
+  check(scr_test_napi_record_visits_get() <= (unsigned long long)COUNT,
+        "releasing the batch visits each buffer's own record, not the batch");
+  /* A storage with no record at all costs nothing to dispose. */
+  scr_test_napi_counters_reset();
+  check(napi_open_handle_scope(e, &scope) == napi_ok, "open a second scope");
+  napi_value plain = NULL;
+  check(napi_create_external_arraybuffer(e, memory[0], sizeof memory[0], NULL, NULL, &plain) ==
+            napi_ok,
+        "create a buffer with no record");
+  napi_close_handle_scope(e, scope);
+  check(scr_test_napi_record_visits_get() == 0,
+        "a buffer without a record visits no record at its disposal");
+  free(buffers);
+}
+
 int main(int argc, char **argv) {
   /* An argument runs one case, for a before/after check of one fix. */
   const char *only = argc > 1 ? argv[1] : NULL;
@@ -410,6 +458,7 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "wrapview") == 0) test_wrapped_view_waits_for_storage();
   if (only == NULL || strcmp(only, "wrapkeys") == 0) test_wrap_keys_are_objects();
   if (only == NULL || strcmp(only, "recycled") == 0) test_recycled_box_forgets_wrap();
+  if (only == NULL || strcmp(only, "storage") == 0) test_storage_records_by_address();
   fprintf(stderr, "%ld/%ld cases passed\n", total - failed, total);
   return failed == 0 ? 0 : 1;
 }

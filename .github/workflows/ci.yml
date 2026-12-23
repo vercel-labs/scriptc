@@ -1401,10 +1401,13 @@ jobs:
           name: ci-native-linux-x64-gnu-shape-overlay
           path: ${{ runner.temp }}
       - run: tar -xzf "$RUNNER_TEMP/native-linux-x64-gnu.tar.gz"
-      # The npm suites' Node island cases load Node from a libnode pack, and
-      # fail rather than skip in this lane when none is configured.
+      # Node island cases load Node from a libnode pack, and fail rather than
+      # skip in this lane when none is configured: the npm suites' cases and
+      # three.test.ts's `published three.js 'nodes' runs statically` (which
+      # needs one even though it names no npm case). The effect shards run no
+      # Node island case, so they keep the shorter job.
       - uses: ./.github/actions/libnode
-        if: matrix.suite == 'npm' || matrix.suite == 'npm-static'
+        if: matrix.suite != 'effect'
       - name: Run the suite with the overlay on
         run: |
           case "${{ matrix.suite }}" in

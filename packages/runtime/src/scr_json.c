@@ -13895,13 +13895,8 @@ bool scr_dyn_ref_is_array(const ScrDyn *d) {
 /* ECMA-262 IsArray: follows a Proxy's target chain; a revoked Proxy
  * throws. Unlike `instanceof Array`, no getPrototypeOf trap runs. */
 bool scr_dyn_is_array(const ScrDyn *d) {
-  while (d != NULL && d->kind == SCR_DYN_PROXY) {
-    if (d->v.proxy.handler == NULL) {
-      scr_dyn_proxy_revoked("IsArray");
-      return false;
-    }
-    d = d->v.proxy.target;
-  }
+  while (d != NULL && d->kind == SCR_DYN_PROXY)
+    d = scr_dyn_proxy_target(d, "IsArray");
   return d != NULL && (d->kind == SCR_DYN_ARR || scr_dyn_ref_is_array(d));
 #else
 #endif

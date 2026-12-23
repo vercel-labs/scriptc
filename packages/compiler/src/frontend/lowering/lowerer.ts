@@ -108,6 +108,8 @@ import type { ConstructorReturnPlan } from "./constructor-returns.js";
 import { internTableType, lowerInternTableCall, lowerInternTableNew } from "./intern-tables.js";
 import { lowerThreadSlotsCall, lowerThreadSlotsNew, threadSlotsType } from "./thread-slots.js";
 import { lowerParallelCall } from "./parallel-loops.js";
+import { lowerHostOperationCall } from "./host-operations.js";
+import { libHostLoopDiag } from "../../diagnostics/diagnostic.js";
 import { isExperimentalDeclarationFile } from "../experimental-import.js";
 import {
   checkCycleBindingAccesses,
@@ -20772,6 +20774,13 @@ export class Lowerer {
     );
   }
 
+  /** A host-loop profile/API misuse (SC4027): the diagnostic family the
+   * library pipeline owns, raised from lowering where the shape is seen. */
+  hostLoopRefusal(detail: string, node: ts.Node): never {
+    this.pushDiag(libHostLoopDiag(detail, locOf(node)));
+    throw new PoisonError();
+  }
+
   /** The lib fence (SC2020): a reached use of standard-library surface
    * nothing lowers. Poisons the statement like every other rejection.
    * `sym`, when given, picks the wording: surface declared only by the
@@ -28163,6 +28172,7 @@ export class Lowerer {
       lowerInternTableCall(this, expr) ??
       lowerThreadSlotsCall(this, expr) ??
       lowerParallelCall(this, expr) ??
+      lowerHostOperationCall(this, expr) ??
       lowerFfiCall(this, expr) ??
       lowerFetchCall(this, expr) ??
       lowerStaticFetchCompanionCall(this, expr) ??

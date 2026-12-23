@@ -89,6 +89,8 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_source_map.c", "sourceMap"],
   // The BYTE-data spellings of the option write and fs.promises.writeFile.
   ["scr_fs_bytes_write.c", "fsBytesWrites"],
+  // Off-thread fs/promises: the raw-syscall worker job layer.
+  ["scr_fsp_async.c", "fspAsync"],
   // string_decoder's checked-dynamic chunk forms, apart from scr_bytes.c's
   // typed twins so a typed program keeps that object byte for byte.
   ["scr_bytes_strdec_dyn.c", "strdecDyn"],

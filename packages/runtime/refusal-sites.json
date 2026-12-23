@@ -2143,12 +2143,6 @@
  },
  {
   "file": "scr_async_dyn.c",
-  "function": "scr_crypto_digest_call",
-  "message": "Unsupported WebCrypto digest algorithm or BufferSource",
-  "code": "SC2020"
- },
- {
-  "file": "scr_async_dyn.c",
   "function": "scr_crypto_subtle_method_fence",
   "message": "method",
   "code": "SC1090"

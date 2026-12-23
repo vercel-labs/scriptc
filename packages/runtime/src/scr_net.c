@@ -11710,67 +11710,22 @@ static ScrDyn *scr_net_dynh_srv_invoke(void *h, ScrDyn *self, const char *method
     return scr_dyn_retain(self);
   }
   if (strcmp(method, "listen") == 0) {
-    /* listen([port][, host][, backlog][, cb]) and listen(path[, cb]) over
-     * dyn arguments, as Node's normalizeArgs reads them: the last argument
-     * is the callback when it is a function, a first argument that is a
-     * function, undefined or null binds an unused port, a string whose
-     * Number() is not >= 0 is a pipe path, and a string second argument is
-     * the host. The options-object form throws the 'not supported yet'
-     * Error. */
-    const ScrDyn *first = argc > 0 ? args[0] : NULL;
-    const ScrDyn *cb = argc > 0 && args[argc - 1]->kind == SCR_DYN_FUNC ? args[argc - 1] : NULL;
-    /* listen(boundSocket[, cb]) and listen({ handle: boundSocket }[, cb]):
-     * the bound descriptor is adopted, as Node's BoundSocket branch does.
-     * The positional handle is the caller's value; an options bag's handle
-     * is read only after the callback registration, as in Node, so a
-     * 'newListener' hook that removes it changes what is adopted. */
-    if (scr_net_is_bound_socket(first)) {
-      scr_net_listen_bound_cb(s, first, cb ? scr_dyn_listener_closure0(cb) : NULL);
-      return scr_exc_pending() ? NULL : scr_dyn_retain(self);
-    }
-    bool bag = first != NULL && first->kind == SCR_DYN_OBJ;
-    if (bag) {
-      if (s->listening) {
-        scr_net_listen_again(cb ? scr_dyn_listener_closure0(cb) : NULL);
-        return NULL;
-      }
-      if (!scr_net_listen_add_cb(s, cb ? scr_dyn_listener_closure0(cb) : NULL))
-        return scr_exc_pending() ? NULL : scr_dyn_retain(self);
-      const ScrDyn *h = scr_dyn_obj_get(first, "handle", 6);
-      if (scr_net_is_bound_socket(h)) {
-        scr_net_server_listen_bound_adopt_dyn(s, h);
-        return scr_exc_pending() ? NULL : scr_dyn_retain(self);
-      }
-      /* Not a bound handle any more (a 'newListener' hook removed or
-       * replaced it): Node's ladder reads port/path from the bag next. A
-       * bag that carries neither ends in Node's own ERR_INVALID_ARG_VALUE,
-       * which this lane can answer as written; a bag with either is a
-       * modelable-nowhere options form and keeps the fence. */
-      if (!scr_dyn_obj_enumerable(first, "port", 4) &&
-          !scr_dyn_obj_enumerable(first, "path", 4)) {
-        scr_net_throw_arg_value("options", first, "must have the property \"port\" or \"path\"");
-      } else {
-        scr_net_dynh_srv_unsupported("listen", "the options-object form on a dynamic value is not modeled (use listen(port[, host][, cb]))");
-      }
-      return NULL;
-    }
-    double port = 0;
-    int form = scr_net_listen_port_check(first, &port);
-    if (form == 0) return NULL;
-    if (form < 0 && first->kind == SCR_DYN_STR) {
-      scr_net_listen_path(s, first->v.str, cb ? scr_dyn_listener_closure0(cb) : NULL);
-      return scr_exc_pending() ? NULL : scr_dyn_retain(self);
-    }
-    if (form < 0) {
-      scr_net_dynh_srv_unsupported("listen", "the options-object form on a dynamic value is not modeled (use listen(port[, host][, cb]))");
-      return NULL;
-    }
-    ScrStr *host = argc > 1 && args[1]->kind == SCR_DYN_STR ? args[1]->v.str : NULL;
-    ScrClosure *clo = cb ? scr_dyn_listener_closure0(cb) : NULL;
-    if (host) scr_net_listen_opts(s, port, host, false, clo);
-    else scr_net_listen(s, port, clo);
-    if (scr_exc_pending()) return NULL;
-    return scr_dyn_retain(self); /* Node's `return this` chaining */
+    const ScrDyn *a0 = argc > 0 ? args[0] : NULL;
+    const ScrDyn *a1 = argc > 1 ? args[1] : NULL;
+    const ScrDyn *a2 = argc > 2 ? args[2] : NULL;
+    ScrClosure *cb = argc > 0 && args[argc - 1]->kind == SCR_DYN_FUNC
+                         ? scr_dyn_listener_closure0(args[argc - 1])
+                         : NULL;
+    static const char fence_text[] =
+        "'Server.prototype.listen' on a dynamic value with an adopted handle is not supported yet [SC2020]";
+    ScrStr *fence = scr_str_new(fence_text, sizeof fence_text - 1);
+    scr_net_listen_dyn(s, a0, a1, a2, cb,
+                       scr_optional_event_target != NULL
+                           ? scr_optional_event_target->add_abort_listener
+                           : NULL,
+                       fence);
+    scr_str_release(fence);
+    return scr_exc_pending() ? NULL : scr_dyn_retain(self);
   }
   if (strcmp(method, "close") == 0) {
     const ScrDyn *cb = argc > 0 ? args[0] : scr_dyn_undefined();

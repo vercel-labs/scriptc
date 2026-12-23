@@ -873,7 +873,9 @@ static ScrDyn *ut_get(const ScrDyn *value, const char *key) {
     scr_dyn_release(view);
     return result;
   }
-  if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR || value->kind == SCR_DYN_PROXY) {
+  if (value->kind == SCR_DYN_FUNC) {
+    result = scr_dyn_fn_get(value, key, len);
+  } else if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR || value->kind == SCR_DYN_PROXY) {
     result = scr_dyn_obj_read(value, key, len);
   } else if (value->kind == SCR_DYN_HANDLE) {
     ScrStr *name = scr_str_new(key, len);
@@ -893,14 +895,8 @@ static void ut_type_fail(const char *name, const char *expected, const ScrDyn *g
 }
 
 /* validateFunction(fn, 'fn'). */
-static bool ut_function_arg(const ScrDyn *fn, const char *api) {
-  if (fn->kind == SCR_DYN_PROXY && scr_dyn_is_callable(fn)) {
-    char message[96];
-    snprintf(message, sizeof message, "util.%s over Proxy functions has no lowering", api);
-    ut_fence(message);
-    return false;
-  }
-  if (fn->kind != SCR_DYN_FUNC) {
+static bool ut_function_arg(const ScrDyn *fn) {
+  if (!scr_dyn_is_callable(fn)) {
     ut_type_fail("fn", "of type function", fn);
     return false;
   }
@@ -1039,12 +1035,12 @@ static ScrDyn *ut_build(UtState *s, ScrDyn *wrapped) {
        ut_define_getter(fn, s, "pendingCount", ut_pending_count_get, s->throttle ? "pendingCount" : "get");
   if (s->throttle) ok = ok && ut_define_getter(fn, s, "activeCount", th_active_count, "get");
   if (ok) {
-    ScrDyn *length = scr_dyn_fn_get(wrapped, "length", 6);
-    ok = ut_define_value(fn, "length", length ? length : scr_dyn_retain(scr_dyn_undefined()));
+    ScrDyn *length = ut_get(wrapped, "length");
+    ok = length != NULL && ut_define_value(fn, "length", length);
   }
   if (ok) {
-    ScrDyn *name = scr_dyn_fn_get(wrapped, "name", 4);
-    ok = ut_define_value(fn, "name", name ? name : scr_dyn_retain(scr_dyn_undefined()));
+    ScrDyn *name = ut_get(wrapped, "name");
+    ok = name != NULL && ut_define_value(fn, "name", name);
   }
   if (ok && s->signal) ok = ut_listen(s);
   if (!ok) {
@@ -1056,7 +1052,7 @@ static ScrDyn *ut_build(UtState *s, ScrDyn *wrapped) {
 
 ScrDyn *scr_util_debounce(ScrDyn *fn, ScrDyn *wait, ScrDyn *options) {
   double ms;
-  if (!ut_function_arg(fn, "debounce") || !ut_integer(wait, "wait", 0, UT_TIMEOUT_MAX, &ms) ||
+  if (!ut_function_arg(fn) || !ut_integer(wait, "wait", 0, UT_TIMEOUT_MAX, &ms) ||
       !ut_options_object(options))
     return NULL;
   ScrDyn *leading = ut_get(options, "leading");
@@ -1090,7 +1086,7 @@ static bool ut_limit_option(const ScrDyn *value, const char *name, double min, d
 
 ScrDyn *scr_util_throttle(ScrDyn *fn, ScrDyn *limit, ScrDyn *interval, ScrDyn *options) {
   double count, ms;
-  if (!ut_function_arg(fn, "throttle") || !ut_integer(limit, "limit", 1, UT_SAFE_MAX, &count) ||
+  if (!ut_function_arg(fn) || !ut_integer(limit, "limit", 1, UT_SAFE_MAX, &count) ||
       !ut_integer(interval, "interval", 0, UT_TIMEOUT_MAX, &ms) || !ut_options_object(options))
     return NULL;
   static const char *const keys[] = {"concurrency", "maxPending", "overflow", "signal", "strict"};

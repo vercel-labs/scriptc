@@ -28720,6 +28720,29 @@ ScrDyn *scr_dyn_get_own_property_descriptors(ScrDyn *object) {
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
     return NULL;
   }
+#ifdef SCR_NATIVE_PROXY
+  if (object->kind == SCR_DYN_PROXY) {
+    ScrDyn *keys = scr_dyn_proxy_key_list(object);
+    if (!keys) return NULL;
+    ScrDyn *result = scr_dyn_new_obj();
+    for (size_t i = 0; i < keys->v.arr.len; i++) {
+      ScrDyn *key = keys->v.arr.items[i];
+      ScrDyn *descriptor = scr_dyn_get_own_property_descriptor(object, key);
+      if (!descriptor) {
+        scr_dyn_release(keys);
+        scr_dyn_release(result);
+        return NULL;
+      }
+      if (descriptor->kind == SCR_DYN_UNDEF) scr_dyn_release(descriptor);
+      else if (key->kind == SCR_DYN_SYMBOL) {
+        scr_dyn_symbol_key_set(result, key, descriptor);
+        scr_dyn_release(descriptor);
+      } else scr_dyn_obj_set(result, key->v.str->data, key->v.str->len, descriptor);
+    }
+    scr_dyn_release(keys);
+    return result;
+  }
+#endif
 #ifdef SCR_JS_OBJECT_MODEL
   if (SCR_HP(object)) {
     ScrDyn *names;

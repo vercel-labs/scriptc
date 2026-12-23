@@ -2022,12 +2022,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_util_callable.c",
-  "function": "uc_callbackified_call",
-  "message": "util.callbackify callbacks that are Proxy values have no lowering",
-  "code": "SC2020"
- },
- {
   "file": "scr_util_compare.c",
   "function": "util_deep_refused",
   "message": " is not supported yet",
@@ -2043,12 +2037,6 @@
   "file": "scr_util_timing.c",
   "function": "ut_set_ref",
   "message": "util.debounce ref() and unref() after the debounced function is unreachable have no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_util_timing.c",
-  "function": "ut_function_arg",
-  "message": "util.%s over Proxy functions has no lowering",
   "code": "SC2020"
  },
  {

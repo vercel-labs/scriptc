@@ -2515,6 +2515,9 @@ ScrStr *scr_insp_error_cause(ScrError *e, double recurse, double depth) {
   ScrDyn *cause = insp_error_cause(e, &enumerable, &view);
   ScrStr *value = cause != NULL ? insp_dyn_walk(cause, recurse, depth) : scr_str_new("undefined", 9);
   scr_dyn_release(view);
+  /* The cause's render can fail (a callback inside it threw): the exception is
+   * pending, and there is no text to put after the label. */
+  if (value == NULL) return NULL;
   InspBuf out = {0};
   ib_cstr(&out, enumerable ? "cause: " : "[cause]: ");
   ib_bytes(&out, value->data, value->len);
@@ -3125,6 +3128,12 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
       ScrStr *own_key = NULL;
       ScrDynProp held = insp_prop_hold(&ent, &own_key);
       ScrStr *key = insp_dyn_walk(d->symbol_keys->v.arr.items[i], recurse + 1, depth);
+      /* The key's own render can fail (a callback inside it threw): the entry
+       * has no key to lay out, so the walk ends with the exception pending. */
+      if (!key) {
+        insp_prop_drop(&held, own_key);
+        break;
+      }
       if (!held.accessor) scr_insp_prop_child(true);
       ScrStr *val = held.accessor ? insp_accessor_value(&held, d, recurse + 1, value_depth)
                                   : insp_dyn_walk(held.value, recurse + 1, value_depth);
@@ -3936,6 +3945,11 @@ static ScrStr *scr_insp_obj(ScrDyn *d, ScrDyn *owner, double recurse, double dep
     ScrStr *own_key = NULL;
     ScrDynProp held = insp_prop_hold(&found, &own_key);
     ScrStr *key = insp_dyn_walk(d->symbol_keys->v.arr.items[i], recurse + 1, depth);
+    /* The same for the key: a failed render leaves no key to lay out. */
+    if (!key) {
+      insp_prop_drop(&held, own_key);
+      break;
+    }
     if (!held.accessor) scr_insp_prop_child(true);
     ScrStr *val = held.accessor ? insp_accessor_value(&held, owner, recurse + 1, depth)
                                 : insp_dyn_walk(held.value, recurse + 1, depth);
@@ -5692,6 +5706,16 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         if (ops->inspect_view_nested) {
           scr_insp_nested_begin();
           ScrStr *inner = insp_dyn_walk(view, 0, depth);
+          /* The view's own render aborted — a sorted comparator or a
+           * stylize callback threw inside it — so there is no text to
+           * re-indent: the nested context goes back and the pending
+           * exception reaches the caller instead of a NULL dereference. */
+          if (inner == NULL) {
+            scr_insp_nested_restore();
+            g_seen_alias = NULL;
+            scr_dyn_release(view);
+            return NULL;
+          }
           g_seen_alias = NULL;
           scr_dyn_release(view);
           ScrStr *prefix = scr_str_new(ops->cls, strlen(ops->cls));
@@ -5703,6 +5727,10 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         ScrStr *body = insp_dyn_walk(view, recurse, depth);
         g_seen_alias = NULL;
         scr_dyn_release(view);
+        /* The same failure one level out: the view's render answered NULL
+         * with the exception pending, and the class prefix cannot be laid
+         * out around it. */
+        if (body == NULL) return NULL;
         if (ops->inspect_view_bare) return body;
         /* A circular target's `<ref *N> ` prefix goes before the class
          * name, as Node's formatValue writes the base first. */

@@ -45,20 +45,67 @@ static void check(const char *op, const char *arg, size_t arg_len, ScrStr *got,
   }
 }
 
-int main(int argc, char **argv) {
-  if (argc < 2) {
-    fputs("usage: test_inspect <cases-file>\n", stderr);
-    return 2;
+
+/* A native-handle view whose entries are sorted by a comparator that throws:
+ * the failed render answers NULL with the exception pending, so the console
+ * boundary throws it instead of crashing on the NULL. The callbacks build is
+ * the only one that runs a comparator at all, which is why a program whose
+ * only console use is a detached member now links it. */
+#ifdef SCR_INSPECT_CALLBACKS
+static ScrDyn *url_throwing_comparator(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  (void)args;
+  (void)argc;
+  scr_throw_str(scr_str_new("boom from the comparator", 24));
+  return NULL;
+}
+
+static void url_throwing_sorted_case(void) {
+  total++;
+  ScrStr *text = scr_str_new("https://example.com/a?b=c", 26);
+  ScrDyn *url = scr_url_parse(text);
+  scr_str_release(text);
+  ScrDyn *options = scr_dyn_new_obj();
+  ScrStr *key = scr_str_new("sorted", 6);
+  ScrDyn *comparator =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), url_throwing_comparator, 2, "(any, any) => number", "sorted");
+  scr_dyn_key_set(options, key, comparator);
+  scr_str_release(key);
+  scr_dyn_release(comparator);
+  ScrInspFormatOptions o;
+  scr_insp_format_defaults(&o, "console.log");
+  bool read = scr_insp_format_read_options(options, &o);
+  ScrDyn *const args[1] = {url};
+  ScrStr *out = read ? scr_insp_format(args, 1, &o) : NULL;
+  if (!read || out != NULL || !scr_exc_pending()) {
+    failed++;
+    fprintf(stderr, "FAIL: a URL rendered through a throwing sorted comparator answers NULL with the "
+                    "exception pending (read=%d out=%s pending=%d)\n",
+            (int)read, out == NULL ? "NULL" : "string", (int)scr_exc_pending());
   }
-  FILE *f = fopen(argv[1], "r");
-  if (!f) {
-    perror("fopen");
-    return 2;
+  scr_exc_clear();
+  scr_str_release(out);
+  scr_insp_format_options_release(&o);
+  scr_dyn_release(options);
+  scr_dyn_release(url);
+}
+#endif
+
+int main(int argc, char **argv) {
+  /* The oracle case file is optional: the callbacks build runs only its own
+   * case, which needs no Node-recorded cases. */
+  FILE *f = NULL;
+  if (argc >= 2) {
+    f = fopen(argv[1], "r");
+    if (!f) {
+      perror("fopen");
+      return 2;
+    }
   }
   static char line[MAX_FIELD * 4 + 64];
   static char argbuf[MAX_FIELD];
   static char expbuf[MAX_FIELD];
-  while (fgets(line, sizeof line, f)) {
+  while (f != NULL && fgets(line, sizeof line, f)) {
     size_t linelen = strlen(line);
     while (linelen > 0 && (line[linelen - 1] == '\n' || line[linelen - 1] == '\r')) {
       line[--linelen] = 0;
@@ -116,7 +163,10 @@ int main(int argc, char **argv) {
     check(op, argbuf, arg_len, result, expbuf, exp_len);
     scr_str_release(result);
   }
-  fclose(f);
+  if (f != NULL) fclose(f);
+#ifdef SCR_INSPECT_CALLBACKS
+  url_throwing_sorted_case();
+#endif
   fprintf(stderr, "%ld/%ld cases passed\n", total - failed, total);
   return failed ? 1 : 0;
 }

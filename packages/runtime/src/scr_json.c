@@ -6791,6 +6791,12 @@ ScrDyn *scr_dyn_proxy_get_receiver_held(const ScrDyn *proxy, const ScrStr *key,
   if (scr_exc_pending()) return NULL;
   if (!trap) {
     ScrDyn *target = proxy->v.proxy.target;
+    if (target->kind == SCR_DYN_PROXY) {
+      ScrDyn *held = scr_dyn_retain(target);
+      ScrDyn *result = scr_dyn_proxy_get_receiver_held(held, key, receiver);
+      scr_dyn_release(held);
+      return result;
+    }
     /* A typed record target forwards to its materialized object, which
      * inherits Object.prototype the same way. */
     ScrDyn *view = NULL;
@@ -7303,7 +7309,7 @@ ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key
     scr_dyn_release(target);
     return out;
   }
-  if (target == NULL || value->v.proxy.target == NULL) {
+  if (target == NULL) {
     /* A handler getter revoked the proxy before the trap ran. */
     scr_dyn_release(trap);
     scr_dyn_proxy_revoked("getOwnPropertyDescriptor");
@@ -7514,7 +7520,7 @@ static ScrDyn *scr_dyn_proxy_symbol_own_descriptor_key_held(const ScrDyn *value,
     scr_dyn_release(target);
     return out;
   }
-  if (target == NULL || value->v.proxy.target == NULL) {
+  if (target == NULL) {
     /* A handler getter revoked the proxy before the trap ran. */
     scr_dyn_release(trap);
     scr_dyn_proxy_revoked("getOwnPropertyDescriptor");
@@ -21388,8 +21394,11 @@ ScrStr *scr_util_to_string(const ScrDyn *input) {
  * false means an object hook threw or no primitive value could be produced. */
 static bool scr_dyn_number_coerce_js_held(const ScrDyn *d, double *out) {
   if (d->kind == SCR_DYN_PROXY) {
-    scr_dyn_proxy_unsupported("Symbol.toPrimitive lookup");
-    return false;
+    ScrDyn *primitive = scr_dyn_proxy_to_primitive(d, "number");
+    if (!primitive) return false;
+    bool ok = scr_dyn_number_coerce_js(primitive, out);
+    scr_dyn_release(primitive);
+    return ok;
   }
   if (d->kind == SCR_DYN_TYPED_REF) {
     /* An instance of a class declared `extends Date` converts through its
@@ -25446,6 +25455,7 @@ static ScrDyn *scr_json_key_arg(const ScrStr *key, size_t index) {
  * a spread or Object.assign copied onto the object. */
 static bool scr_json_callable(const ScrDyn *value) {
   if (value->kind == SCR_DYN_FUNC) return true;
+  if (value->kind == SCR_DYN_PROXY) return scr_dyn_is_callable(value);
   return scr_ni_dyn_handle(value) && scr_ni_dyn_ops->is_function(value);
 }
 
@@ -25513,7 +25523,7 @@ static ScrDyn *scr_json_to_json_at(ScrDyn *value, const ScrStr *key, size_t inde
     ScrDyn *converted = scr_json_buffer_view(inspected);
     scr_dyn_release(value);
     value = converted;
-  } else if (inspected->kind == SCR_DYN_OBJ) {
+  } else if (inspected->kind == SCR_DYN_OBJ || inspected->kind == SCR_DYN_PROXY) {
     ScrDyn *method = scr_dyn_obj_read(inspected, "toJSON", 6);
     if (!method) { scr_dyn_release(view); scr_dyn_release(value); return NULL; }
     if (scr_json_callable(method)) {
@@ -25556,6 +25566,7 @@ static bool scr_json_omitted(const ScrDyn *value) {
     scr_str_release(type);
     return symbol;
   }
+  if (value->kind == SCR_DYN_PROXY && scr_dyn_is_callable(value)) return true;
   return value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_FUNC || value->kind == SCR_DYN_SYMBOL;
 }
 
@@ -25796,8 +25807,16 @@ static bool scr_json_replaced_write(ScrJsonBuf *buffer, const ScrDyn *value,
   /* An island object is walked through the node: its own enumerable keys
    * and members, and an array's indexes to its length, are all read there. */
   bool island = scr_ni_dyn_handle(observed);
-  ScrDynKind kind = island
-      ? (scr_ni_dyn_ops->is_array((ScrDyn *)observed) ? SCR_DYN_ARR : SCR_DYN_OBJ)
+  bool proxy = observed->kind == SCR_DYN_PROXY;
+  bool proxy_array = false;
+  if (proxy) {
+#ifdef SCR_NATIVE_PROXY
+    proxy_array = scr_dyn_is_array(observed);
+#endif
+    if (scr_exc_pending()) { scr_dyn_release(view); return false; }
+  }
+  ScrDynKind kind = proxy ? (proxy_array ? SCR_DYN_ARR : SCR_DYN_OBJ)
+      : island ? (scr_ni_dyn_ops->is_array((ScrDyn *)observed) ? SCR_DYN_ARR : SCR_DYN_OBJ)
       : own_view ? SCR_DYN_OBJ
       : !live ? observed->kind : scr_dyn_typed_ref_array_ops(value) ? SCR_DYN_ARR : SCR_DYN_OBJ;
   if (kind != SCR_DYN_OBJ && kind != SCR_DYN_ARR && kind != SCR_DYN_BYTES) {
@@ -25824,9 +25843,38 @@ static bool scr_json_replaced_write(ScrJsonBuf *buffer, const ScrDyn *value,
   scr_jb_putc(buffer, array ? '[' : '{');
   ScrDyn *keys = array ? NULL : properties ? scr_dyn_retain((ScrDyn *)properties) : scr_dyn_obj_keys(observed);
   if (scr_exc_pending()) { scr_dyn_release(keys); scr_dyn_release(view); scr_jb_leave(buffer); return false; }
-  size_t length = !array ? keys->v.arr.len
-      : live ? ((ScrArr *)value->v.typed_ref.ptr)->len
-      : island ? scr_json_island_length(observed) : observed->v.arr.len;
+  size_t length;
+  if (!array) length = keys->v.arr.len;
+  else if (live) length = ((ScrArr *)value->v.typed_ref.ptr)->len;
+  else if (island) length = scr_json_island_length(observed);
+  else if (proxy) {
+    ScrDyn *length_value = scr_dyn_obj_read(observed, "length", 6);
+    if (!length_value) {
+      scr_dyn_release(keys);
+      scr_dyn_release(view);
+      scr_jb_leave(buffer);
+      return false;
+    }
+    double number = 0;
+    bool numeric = scr_dyn_number_coerce_js(length_value, &number);
+    scr_dyn_release(length_value);
+    if (!numeric) {
+      scr_dyn_release(keys);
+      scr_dyn_release(view);
+      scr_jb_leave(buffer);
+      return false;
+    }
+    double limit = 9007199254740991.0;
+    if ((double)SIZE_MAX < limit) limit = (double)SIZE_MAX;
+    length = !(number > 0) ? 0 : (size_t)(number < limit ? trunc(number) : limit);
+    if (length >= SCR_STR_MAX_UNITS / 2) {
+      scr_jb_string_too_long();
+      scr_dyn_release(keys);
+      scr_dyn_release(view);
+      scr_jb_leave(buffer);
+      return false;
+    }
+  } else length = observed->v.arr.len;
   bool first = true;
   bool ok = true;
   for (size_t i = 0; i < length; i++) {
@@ -26016,7 +26064,7 @@ static bool scr_jb_put_pure(ScrJsonBuf *b, const ScrDyn *value, size_t depth) {
     for (size_t i = 0; i < value->v.arr.len; i++) {
       if (i > 0) scr_jb_putc(b, ',');
       const ScrDyn *item = value->v.arr.items[i];
-      if (scr_json_omitted(item)) scr_jb_puts(b, "null");
+      if (scr_json_omitted(item) && item->kind != SCR_DYN_PROXY) scr_jb_puts(b, "null");
       else if (!scr_jb_put_pure(b, item, depth + 1)) return false;
     }
     scr_jb_putc(b, ']');
@@ -26034,7 +26082,7 @@ static bool scr_jb_put_pure(ScrJsonBuf *b, const ScrDyn *value, size_t depth) {
           (entry->key_len && (unsigned char)(entry->key[0] - '0') < 10 &&
            scr_dyn_key_is_index(entry->key, entry->key_len, &index)))
         return false;
-      if (scr_json_omitted(entry->value)) continue;
+      if (scr_json_omitted(entry->value) && entry->value->kind != SCR_DYN_PROXY) continue;
       if (!first) scr_jb_putc(b, ',');
       first = false;
       scr_jb_put_json_span(b, entry->key, entry->key_len);
@@ -26057,7 +26105,7 @@ static bool scr_jb_put_pure(ScrJsonBuf *b, const ScrDyn *value, size_t depth) {
 static inline __attribute__((always_inline)) bool scr_jb_try_pure_member(
     ScrJsonBuf *b, const char *key, size_t key_len, const ScrStr *key_str, const ScrDyn *value,
     bool *first) {
-  if (scr_json_omitted(value)) return true;
+  if (scr_json_omitted(value) && value->kind != SCR_DYN_PROXY) return true;
   size_t mark = b->len;
   if (!*first) scr_jb_putc(b, ',');
   if (key_str) scr_jb_put_json_str(b, key_str);
@@ -28902,6 +28950,9 @@ static ScrDyn *scr_dyn_proxy_key_list_held(const ScrDyn *v, ScrDyn *target) {
     return NULL;
   } else if (target->kind != SCR_DYN_OBJ) {
     /* Native record and function targets list their own property names. */
+#ifdef SCR_NATIVE_PROXY
+    if (target->kind == SCR_DYN_PROXY) return scr_dyn_proxy_key_list(target);
+#endif
     raw = scr_dyn_get_own_property_names(target);
   } else {
     /* [[OwnPropertyKeys]] includes non-enumerable properties too. Use

@@ -2063,7 +2063,16 @@ function varBindingType(lowerer: Lowerer, nameNode: ts.Identifier): IrType | nul
   if (ts.isVariableDeclaration(nameNode.parent) && nameNode.parent.name === nameNode) {
     type = staticImportNamespaceType(lowerer, nameNode.parent.initializer) ?? type;
   }
-  if (type && type.kind !== "classval" && jsTypeHoldsClassval(type, lowerer.shapes, lowerer.unions))
+  if (
+    type &&
+    type.kind !== "classval" &&
+    ts.isVariableDeclaration(nameNode.parent) &&
+    nameNode.parent.name === nameNode &&
+    isJsSourceFile(ts.getSourceFileOfNode(nameNode)) &&
+    !nameNode.parent.type &&
+    !hasJsTypeAnnotation(nameNode.parent) &&
+    jsTypeHoldsClassval(type, lowerer.shapes, lowerer.unions)
+  )
     type = DYN;
   // `var c = void 0` / `var v: undefined`: the unit-only union, as for a
   // `let` binding of the same type (lowerVarDecl). Its undefined arm is the

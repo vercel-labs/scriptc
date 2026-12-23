@@ -1499,12 +1499,14 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
       if (scr_dyn_arr_index_key(name->data, name->len, &index)) {
         ScrDyn *element = scr_dyn_typed_ref_element(target, index);
         if (element != NULL) return element; /* +1, as the caller expects */
-        /* A hole (or an index past the length) of a plain array answers
-         * undefined: the caller's sparse array has one at nearly every index,
-         * and the prototype-aware read rebuilt the capsule's whole snapshot
-         * for each of them. An array the program gave a prototype of its own
-         * keeps that read, which is where an inherited index could answer. */
-        if (scr_dyn_typed_ref_plain_array(target)) return scr_dyn_retain(scr_dyn_undefined());
+        /* A hole (or an index past the length) answers from the capsule's
+         * existing view and its effective prototype — an index getter the
+         * program installed included — without rebuilding the view: the
+         * caller's sparse array has one at nearly every index, and the
+         * prototype-aware read rebuilt the whole snapshot for each of them. */
+        ScrDyn *missing = scr_dyn_typed_ref_index_read(target, index);
+        if (missing != NULL) return missing;
+        if (scr_exc_pending()) return NULL;
       }
     }
     return scr_dyn_option_read(target, name->data, name->len);
@@ -2205,23 +2207,18 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
    * prototype chain like any other property. */
   if (target->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(target, index)) {
     value = scr_dyn_arr_at(target, (double)index);
-  } else if (target->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(target) != NULL &&
-             scr_dyn_typed_ref_plain_array(target)) {
-    /* A plain array capsule: a present element answers from the array, and a
-     * hole or an index past the length answers undefined without building the
-     * snapshot, so an addon's walk over a sparse array is linear. */
+  } else if (target->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(target) != NULL) {
+    /* A live array capsule answers one element from the array it holds, without
+     * rebuilding its snapshot, so an addon's length-and-index loop over a
+     * compiled array stays linear. A hole, or an index past the end, answers
+     * from the capsule's existing view and its effective prototype — an index
+     * getter the program installed included — without rebuilding it either. A
+     * record, class or bag capsule keeps its own state in the slot the array
+     * hooks sit in and has none, so an index into one is a property and the
+     * keyed read below answers it from its view. */
     value = scr_dyn_typed_ref_element(target, (size_t)index);
-    if (value == NULL) value = scr_dyn_retain(scr_dyn_undefined());
-  } else if (target->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(target) != NULL &&
-             (value = scr_dyn_typed_ref_element(target, (size_t)index)) != NULL) {
-    /* A live array capsule answers one element from the array it holds,
-     * without rebuilding its snapshot, so an addon's length-and-index loop
-     * over a compiled array stays linear. A hole, or an index past the end,
-     * takes the prototype-aware read below. A record, class or bag capsule
-     * keeps its own state in the slot the array hooks sit in and has none,
-     * so an index into one is a property and the keyed read below answers
-     * it from its view.
-     */
+    if (value == NULL && !scr_exc_pending())
+      value = scr_dyn_typed_ref_index_read(target, (size_t)index);
   } else {
     char key_text[16];
     int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);

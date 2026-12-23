@@ -10302,12 +10302,60 @@ static const ScrDynTypedRecordOps *scr_typed_ref_plain_record(const ScrDyn *d) {
 }
 
 /* An array capsule whose snapshot holds its elements and nothing else: the
- * native array has no numeric properties, no match-result metadata and no
- * class of its own. */
+ * native array has no numeric properties, no match-result metadata, no class
+ * of its own and no prototype of its own, so its holes answer undefined
+ * without the view. */
 bool scr_dyn_typed_ref_plain_array(const ScrDyn *d) {
   if (!scr_dyn_typed_ref_array_ops(d) || !scr_typed_ref_plain(d)) return false;
+  /* A prototype the program gave the array answers an index through its
+   * chain, so an array that has one is not plain. */
+  if (scr_typed_ref_array_override(d, NULL)) return false;
   const ScrArrExt *x = scr_arr_ext_of((const ScrArr *)d->v.typed_ref.ptr);
   return !x || (x->prop_len == 0 && !x->metadata && !x->cls);
+}
+
+ScrDyn *scr_dyn_typed_ref_index_read(const ScrDyn *d, size_t index) {
+  char text[24];
+  size_t len = (size_t)snprintf(text, sizeof text, "%zu", index);
+  /* The snapshot the capsule already built can hold a property the program set
+   * through it by index; that is the answer, and reading it costs no refresh. */
+  ScrDyn *view = d->v.typed_ref.materialized;
+  if (view != NULL) {
+    if (view->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(view, (double)index))
+      return scr_dyn_arr_at(view, (double)index);
+    if (view->kind == SCR_DYN_OBJ) {
+      ScrDyn *own = scr_dyn_obj_get(view, text, len);
+      if (own != NULL) return scr_dyn_retain(own);
+      if (scr_exc_pending()) return NULL;
+    }
+  }
+  /* The prototype the program gave the array, when it gave one: an inherited
+   * index getter runs with the array as its receiver. */
+  ScrDyn *override = NULL;
+  if (scr_typed_ref_array_override(d, &override)) {
+    if (override == NULL || override->kind == SCR_DYN_NULL) {
+      scr_dyn_release(override);
+      return scr_dyn_retain(scr_dyn_undefined());
+    }
+    ScrDyn *answer = scr_dyn_obj_read_receiver(override, text, len, d);
+    scr_dyn_release(override);
+    if (scr_exc_pending()) {
+      scr_dyn_release(answer);
+      return NULL;
+    }
+    return answer != NULL ? answer : scr_dyn_retain(scr_dyn_undefined());
+  }
+  /* The builtin array prototype, which a program can patch with an index
+   * getter: the same receiver rule applies, and an unpatched prototype
+   * answers undefined. */
+  const ScrDyn *prototype = scr_builtin_array_prototype;
+  if (prototype == NULL) return scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *answer = scr_dyn_obj_read_receiver(prototype, text, len, d);
+  if (scr_exc_pending()) {
+    scr_dyn_release(answer);
+    return NULL;
+  }
+  return answer != NULL ? answer : scr_dyn_retain(scr_dyn_undefined());
 }
 
 ScrStreamRefHooks scr_stream_ref_hooks = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };

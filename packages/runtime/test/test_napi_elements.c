@@ -181,9 +181,100 @@ static void check_sparse_array_walk(void) {
   scr_dyn_release(capsule);
 }
 
+/* The same sparse capsule after the addon enumerated it: the enumeration
+ * builds the snapshot, and every hole read after it must answer from what is
+ * there — the view and the effective prototype — instead of rebuilding the
+ * snapshot per hole, which made the walk quadratic once an addon had listed
+ * the properties first. */
+static void check_sparse_walk_after_enumeration(void) {
+  enum { LENGTH = 512 } ;
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the enumerated sparse array");
+  if (env == NULL) return;
+  ScrArr *arr = scr_arr_new(SCR_ELEM_F64, 0);
+  scr_arr_set_len(arr, LENGTH);
+  ScrDyn *capsule = scr_dyn_new_typed_ref(arr, scr_arr_retain_v, scr_arr_release_v, "array<f64>", 10,
+                                          sparse_materialize, NULL);
+  scr_dyn_typed_ref_bind_array(capsule, &sparse_ops);
+  sparse_materializations = 0;
+
+  napi_value names = NULL;
+  check(napi_get_property_names((napi_env)env, (napi_value)capsule, &names) == napi_ok,
+        "the sparse array enumerates its properties");
+  size_t enumerated = sparse_materializations;
+
+  bool all_undefined = true;
+  for (uint32_t i = 0; i < LENGTH; i++) {
+    napi_value element = NULL;
+    if (napi_get_element((napi_env)env, (napi_value)capsule, i, &element) != napi_ok) {
+      all_undefined = false;
+      break;
+    }
+    napi_valuetype type = napi_undefined;
+    if (element != NULL) napi_typeof((napi_env)env, element, &type);
+    if (element == NULL || type != napi_undefined) all_undefined = false;
+  }
+  check(all_undefined, "every hole of the enumerated array answers undefined");
+  check(sparse_materializations == enumerated,
+        "reading a hole of an enumerated sparse array rebuilds no snapshot");
+
+  close_env(env);
+  scr_dyn_release(capsule);
+}
+
+/* An array the program gave a prototype of its own answers an index from that
+ * prototype: the hole read must consult it, and an index getter there runs for
+ * the array (the receiver the read passes). A fast path that only checked the
+ * array's own state answered undefined and skipped the getter. */
+static ScrDyn *override_index_getter(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  return scr_dyn_new_num(42);
+}
+
+static void check_prototype_index(void) {
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the overridden array");
+  if (env == NULL) return;
+  ScrArr *arr = scr_arr_new(SCR_ELEM_F64, 0);
+  scr_arr_set_len(arr, 2);
+  ScrDyn *capsule = scr_dyn_new_typed_ref(arr, scr_arr_retain_v, scr_arr_release_v, "array<f64>", 10,
+                                          sparse_materialize, NULL);
+  scr_dyn_typed_ref_bind_array(capsule, &sparse_ops);
+  ScrDyn *prototype = scr_dyn_new_obj();
+  ScrDyn *getter =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), override_index_getter, 0, "()", "get 0");
+  /* The accessor takes ownership of the getter and the setter. */
+  scr_dyn_obj_set_accessor(prototype, "0", 1, getter, NULL);
+  scr_arr_set_prototype_override(arr, prototype);
+  scr_dyn_release(prototype);
+  sparse_materializations = 0;
+
+  napi_value element = NULL;
+  check(napi_get_element((napi_env)env, (napi_value)capsule, 0, &element) == napi_ok,
+        "the overridden array answers an index read");
+  double value = -1;
+  if (element != NULL) napi_get_value_double((napi_env)env, element, &value);
+  check(value == 42, "an inherited index getter answers a hole instead of undefined");
+
+  napi_value named = NULL;
+  check(napi_get_named_property((napi_env)env, (napi_value)capsule, "0", &named) == napi_ok,
+        "a named index read of the overridden array answers ok");
+  value = -1;
+  if (named != NULL) napi_get_value_double((napi_env)env, named, &value);
+  check(value == 42, "the named index read reaches the inherited getter too");
+  check(sparse_materializations == 0, "an inherited index answers without a snapshot");
+
+  close_env(env);
+  scr_dyn_release(capsule);
+}
+
 int main(void) {
   check_record_elements();
   check_sparse_array_walk();
+  check_sparse_walk_after_enumeration();
+  check_prototype_index();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

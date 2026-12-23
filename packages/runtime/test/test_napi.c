@@ -759,6 +759,47 @@ static void check_added_finalizer_leaves_bucket(void) {
         "the object's disposal unlinks every recorded finalizer");
 }
 
+/* A compaction fits what is live. A big batch grows the wrap index to its
+ * load; dropping almost all of it must shrink the table to the few records
+ * that remain, or a small batch after a big one keeps paying the peak — in
+ * memory and in the probe distance of every lookup behind it. */
+static void check_identity_compaction_fits_the_live_records(void) {
+  enum { BIG = 600, KEPT = 4 };
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the compaction");
+  if (env == NULL) return;
+  static int native_object;
+  napi_value *objects = (napi_value *)calloc(BIG, sizeof *objects);
+  check(objects != NULL, "the batch allocates");
+  if (objects == NULL) return;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope((napi_env)env, &scope) == napi_ok, "the batch's scope opens");
+  size_t made = 0;
+  for (size_t i = 0; i < BIG; i++) {
+    if (napi_create_object((napi_env)env, &objects[i]) != napi_ok) break;
+    if (napi_wrap((napi_env)env, objects[i], &native_object, buffer_wrap_finalize, NULL, NULL) !=
+        napi_ok)
+      break;
+    made++;
+  }
+  check(made == BIG, "every object of the batch is wrapped");
+  unsigned long long peak = scr_test_napi_wrap_capacity_get();
+  check(peak >= 1024, "the big batch grows the wrap index");
+  void *data = NULL;
+  for (size_t i = KEPT; i < BIG; i++) {
+    if (napi_remove_wrap((napi_env)env, objects[i], &data) != napi_ok) break;
+  }
+  unsigned long long fitted = scr_test_napi_wrap_capacity_get();
+  check(fitted < peak, "dropping the batch shrinks the wrap index");
+  check(fitted <= 128, "the compacted table fits the records that remain");
+  check(scr_napi_wrap_index.live == KEPT, "the kept records are still filed");
+  for (size_t i = 0; i < KEPT; i++)
+    check(scr_napi_find_wrap((const ScrDyn *)objects[i]) != NULL,
+          "a kept record still answers its wrap");
+  napi_close_handle_scope((napi_env)env, scope);
+  free(objects);
+}
+
 /* A batch of tagged and wrapped objects is torn down one at a time, and each
  * disposal must find that object's own records: a lookup that walks a registry
  * of every record costs one visit per record, so the batch is quadratic. The
@@ -920,6 +961,7 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "chain") == 0) check_queued_value_clears_weak_reference();
   if (only == NULL || strcmp(only, "peerref") == 0) check_finalizer_cannot_revive_peer();
   if (only == NULL || strcmp(only, "batch") == 0) check_batch_teardown_is_by_identity();
+  if (only == NULL || strcmp(only, "compact") == 0) check_identity_compaction_fits_the_live_records();
   if (only == NULL || strcmp(only, "weakbatch") == 0) check_weak_reference_batch();
   if (only == NULL || strcmp(only, "weakchain") == 0)
     check_every_weak_reference_to_one_target_clears();

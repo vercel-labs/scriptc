@@ -61,6 +61,12 @@ test("an element read answers the index the array's prototype holds", async () =
   expect(stderr).toBe("");
 });
 
+test("a compaction fits the wrap index to the records that remain", async () => {
+  const { stdout, stderr } = await execFileAsync(bin, ["compact"]);
+  expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
+  expect(stderr).toBe("");
+});
+
 test("a collection clears the Node-API state the freed objects held", async () => {
   const { stdout, stderr } = await execFileAsync(bin, ["disposal"]);
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);

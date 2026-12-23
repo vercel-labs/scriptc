@@ -771,7 +771,13 @@ static void scr_perf_resource_full_tick(ScrClosure *cb) {
    * limit); after that it asks again only when entries are still waiting and
    * the timeline is full. */
   bool notified = false;
-  while (copied < scr_perf_pending_resources.len) {
+  /* The pass drains what was held when it started. A handler that clears the
+   * buffer and records an entry in the same callback would otherwise extend
+   * the list as fast as this loop walks it — `len` is the live length — and
+   * the drain would never end. Entries a handler adds are the next pass's
+   * work. */
+  const size_t held = scr_perf_pending_resources.len;
+  while (copied < held) {
     size_t room =
         scr_perf_resources.len < scr_perf_resource_limit ? scr_perf_resource_limit - scr_perf_resources.len : 0;
     if (!notified || room == 0) {
@@ -781,18 +787,34 @@ static void scr_perf_resource_full_tick(ScrClosure *cb) {
           scr_perf_resources.len < scr_perf_resource_limit ? scr_perf_resource_limit - scr_perf_resources.len : 0;
       if (room == 0) break;
     }
-    size_t remaining = scr_perf_pending_resources.len - copied;
+    size_t remaining = held - copied;
     size_t take = remaining < room ? remaining : room;
     for (size_t i = 0; i < take; i++)
       scr_perf_buffer_append(&scr_perf_resources,
                              scr_perf_entry_copy(&scr_perf_pending_resources.items[copied + i]));
     copied += take;
   }
-  scr_perf_buffer_clear(&scr_perf_pending_resources);
-  scr_perf_resource_full_pending = false;
+  if (scr_perf_pending_resources.len > held) {
+    /* What a handler recorded while the pass ran stays for the next pass, in
+     * arrival order; the entries the pass moved are dropped. */
+    ScrPerfEntry *items = scr_perf_pending_resources.items;
+    memmove(items, items + held,
+            (scr_perf_pending_resources.len - held) * sizeof(*items));
+    scr_perf_pending_resources.len -= held;
+    scr_perf_resource_full_pending = false;
+    scr_set_immediate(scr_closure_new((void *)scr_perf_resource_full_tick, 0));
+  } else {
+    scr_perf_buffer_clear(&scr_perf_pending_resources);
+    scr_perf_resource_full_pending = false;
+  }
   if (scr_perf_last == &scr_perf_pending_resources) {
-    scr_perf_last = NULL;
-    scr_perf_view_len = 0;
+    /* The last entry handed back was a held one, and the pass consumed it:
+     * the next read starts from the end of the timeline. Entries still
+     * waiting are the next pass's, so the view keeps naming them. */
+    if (scr_perf_pending_resources.len == 0) {
+      scr_perf_last = NULL;
+      scr_perf_view_len = 0;
+    }
   }
 }
 

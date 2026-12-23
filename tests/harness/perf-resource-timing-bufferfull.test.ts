@@ -146,6 +146,30 @@ setImmediate(() => {
 });
 `;
 
+/** A listener that clears the timeline and records an entry in the same
+ * callback, every time it fires. The drain must not follow the pending list's
+ * live length: every pass would leave the list as long as it found it and the
+ * loop would never return to JavaScript. One pass is bounded, and the entry
+ * recorded during it is the next pass's work, so a queued immediate still
+ * runs. */
+const churnProgram = `import { performance } from "node:perf_hooks";
+
+let fired = 0;
+performance.setResourceTimingBufferSize(1);
+performance.markResourceTiming({ startTime: 0, endTime: 1 }, "a", "fetch", {}, "", {}, 200);
+performance.addEventListener("resourcetimingbufferfull", () => {
+  fired += 1;
+  performance.clearResourceTimings();
+  performance.markResourceTiming({ startTime: 0, endTime: 1 }, "churn", "fetch", {}, "", {}, 200);
+});
+performance.markResourceTiming({ startTime: 0, endTime: 1 }, "b", "fetch", {}, "", {}, 200);
+
+setImmediate(() => {
+  console.log("yielded", fired > 0);
+  process.exit(0);
+});
+`;
+
 describe("resource-timing buffer-full drain (scriptc-only)", () => {
   test("a handler that grows the buffer drains each held entry once", async () => {
     // Room for all three held entries arrives with the first event, so the
@@ -168,6 +192,14 @@ describe("resource-timing buffer-full drain (scriptc-only)", () => {
       'drained ["a","b","c","d","e"] ["full 2","full 3"]',
       'again ["a","b","c","d","e","f"] ["full 2","full 3"]',
     ]);
+  });
+
+  test("a listener that clears and records per callback does not stall the drain", async () => {
+    // Unbounded, the drain would follow the live length: the listener leaves
+    // the pending list as long as it found it on every pass. The queued
+    // immediate is the witness — it runs only if the pass returns.
+    const stdout = await compileAndRun("churn", churnProgram);
+    expect(stdout).toContain("yielded true");
   });
 
   test("a buffer grown outside the handler holds each entry once", async () => {

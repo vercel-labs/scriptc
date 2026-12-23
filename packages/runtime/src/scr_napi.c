@@ -2924,8 +2924,20 @@ static void scr_napi_identity_place(ScrNapiIdentityIndex *index, const void *key
  * that is mostly tombstones makes every absent lookup scan to the end of its
  * cluster. Called after a deletion once tombstones outnumber live entries. */
 static void scr_napi_identity_compact(ScrNapiIdentityIndex *index) {
-  size_t cap = index->cap;
-  if (cap == 0) return;
+  const size_t was = index->cap;
+  if (was == 0) return;
+  size_t live = 0;
+  for (size_t i = 0; i < was; i++) {
+    const void *key = index->keys[i];
+    if (key != SCR_NAPI_INDEX_FREE && key != SCR_NAPI_INDEX_TOMBSTONE) live++;
+  }
+  /* The rebuilt table fits what is live, at the one-half load it grows to,
+   * never larger than it was: rebuilding at the peak's capacity made a small
+   * batch after a big one pay the peak again — in memory and in the probe
+   * distance of every lookup behind it. */
+  size_t cap = 64;
+  while (cap < live * 2) cap *= 2;
+  if (cap > was) cap = was;
   const void **keys = (const void **)calloc(cap, sizeof *keys);
   void **values = (void **)calloc(cap, sizeof *values);
   if (keys == NULL || values == NULL) {
@@ -2934,20 +2946,19 @@ static void scr_napi_identity_compact(ScrNapiIdentityIndex *index) {
     return;
   }
   size_t mask = cap - 1;
-  size_t live = 0;
-  for (size_t i = 0; i < cap; i++) {
+  for (size_t i = 0; i < was; i++) {
     const void *key = index->keys[i];
     if (key == SCR_NAPI_INDEX_FREE || key == SCR_NAPI_INDEX_TOMBSTONE) continue;
     size_t at = scr_napi_identity_hash(key, cap);
     while (keys[at] != SCR_NAPI_INDEX_FREE) at = (at + 1) & mask;
     keys[at] = key;
     values[at] = index->values[i];
-    live++;
   }
   free(index->keys);
   free(index->values);
   index->keys = keys;
   index->values = values;
+  index->cap = cap;
   index->live = live;
   index->used = live;
 }
@@ -3081,6 +3092,11 @@ static SCR_TL ScrNapiTypeTagEntry *scr_napi_type_tags;
 static SCR_TL ScrNapiIdentityIndex scr_napi_tag_index;
 static SCR_TL ScrNapiIdentityIndex scr_napi_wrap_index;
 static SCR_TL ScrNapiIdentityIndex scr_napi_weak_index;
+#ifdef SCR_RC_AUDIT
+unsigned long long scr_test_napi_wrap_capacity_get(void) {
+  return (unsigned long long)scr_napi_wrap_index.cap;
+}
+#endif
 static SCR_TL ScrNapiExternal *scr_napi_externals;
 static SCR_TL bool scr_napi_external_installed;
 

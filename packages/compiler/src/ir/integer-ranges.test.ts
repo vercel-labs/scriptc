@@ -1613,6 +1613,56 @@ test("a loop-local is substituted by its initializer only when nothing else writ
   expect(ranges.get(divisor)).toBeUndefined();
 });
 
+/** `for (let i = 0; i < 64; i++) { var v = src[i]; var index = v + 300;
+ *    var v = 0; var second = v + 300; }`: the same local declared twice in the
+ * body the loop always runs. */
+function repeatedDeclarationLoop() {
+  const bytes: IrType = { kind: "bytes", elem: "u8" };
+  const read: IrExpr = {
+    loc,
+    kind: "bytesIntrinsic",
+    method: "get",
+    receiver: { loc, kind: "varRef", localId: "src", type: bytes },
+    args: [ref("i")],
+    invalidNaN: true,
+    type: F64,
+  };
+  const firstIndex = bin("+", ref("v"), num(300));
+  const secondIndex = bin("+", ref("v"), num(300));
+  const loop: IrStmt = {
+    loc,
+    kind: "for",
+    init: { loc, kind: "varDecl", localId: "i", init: num(0) },
+    cond: { loc, kind: "bin", op: "<", left: ref("i"), right: num(64), type: BOOL },
+    update: { loc, kind: "assign", localId: "i", value: bin("+", ref("i"), num(1)) },
+    body: [
+      { loc, kind: "varDecl", localId: "v", init: read },
+      { loc, kind: "varDecl", localId: "index", init: firstIndex },
+      { loc, kind: "varDecl", localId: "v", init: num(0) },
+      { loc, kind: "varDecl", localId: "second", init: secondIndex },
+    ],
+  };
+  const locals = new Map<string, IrLocal>();
+  locals.set("src", { id: "src", name: "src", type: bytes, mutable: false });
+  locals.set("i", { id: "i", name: "i", type: F64, mutable: true });
+  for (const id of ["v", "index", "second"])
+    locals.set(id, { id, name: id, type: F64, mutable: true });
+  return { loop, read, firstIndex, secondIndex, locals };
+}
+
+test("a local the loop declares twice keeps its access checks", () => {
+  const { loop, read, firstIndex, secondIndex, locals } = repeatedDeclarationLoop();
+  const ranges = analyzeLoopSubtreeRanges(loop, new Map(), new Set([read]), locals);
+  // `v` holds whatever its declaration left, and the loop body declares it
+  // twice. Substituting the second initializer would prove `second` at [300,
+  // 300] from a value the read above never produced; substituting the first
+  // would do the same for `index` after the second declaration ran. Neither
+  // initializer alone describes the local, so neither read carries a range
+  // and both accesses keep their bounds checks.
+  expect(ranges.get(firstIndex)).toBeUndefined();
+  expect(ranges.get(secondIndex)).toBeUndefined();
+});
+
 test("a seeded loop range narrows to a fact the function already proved", () => {
   // while (x < 8) x = (x + 1) | 0;
   const increment = bin("+", ref(), num(1));

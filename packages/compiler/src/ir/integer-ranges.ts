@@ -1289,17 +1289,28 @@ export function analyzeLoopSubtreeRanges(
     return everyStmtChild(s, collectExpr, collectStmt);
   };
   everyStmtChild(loop, collectExpr, collectStmt);
+  // A declaration stands for the local's value only while it is the local's
+  // only write. A second one in the body the loop always runs writes it
+  // again, and whichever ran last decides: the earlier initializer's range is
+  // too narrow for the reads after the later declaration, and the later one's
+  // is too narrow for the reads between them. The range of either alone would
+  // prove an access in bounds that is not.
+  const substituted = new Set<string>();
   for (const declaration of declared) {
-    const local = locals.get(declaration.localId);
+    const id = declaration.localId;
+    const local = locals.get(id);
     // A boxed or TDZ binding has no value the initializer alone describes.
     if (
       declaration.init &&
       local &&
       !local.boxed &&
       !local.tdz &&
-      !excluded.has(declaration.localId)
-    )
-      single.set(declaration.localId, declaration.init);
+      !excluded.has(id) &&
+      !substituted.has(id)
+    ) {
+      single.set(id, declaration.init);
+      substituted.add(id);
+    } else drop(id);
   }
 
   const memo = new Map<IrExpr, IntegerRange | null>();

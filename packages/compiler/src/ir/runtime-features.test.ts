@@ -1539,6 +1539,61 @@ describe("runtime feature snapshots", () => {
     }
   });
 
+  test("gates a zlib stream's signal option on options that can hold one", () => {
+    const stream = (options: IrExpr): IrModule => {
+      const mod = module();
+      mod.functions[0]!.body.push({
+        kind: "exprStmt",
+        loc,
+        expr: {
+          kind: "libCall",
+          fn: "zlib.streamNew",
+          args: [{ kind: "numLit", value: 3, type: { kind: "f64" }, loc }, options],
+          type: VOID,
+          loc,
+        },
+      });
+      return mod;
+    };
+    const value: IrExpr = { kind: "strLit", value: "x", type: STRING, loc };
+    const field = (name: string): { key: IrExpr; value: IrExpr } => ({
+      key: { kind: "strLit", value: name, type: STRING, loc },
+      value,
+    });
+    const obj = (fields: { key: IrExpr; value: IrExpr }[]): IrExpr => ({
+      kind: "dynObjLit",
+      fields,
+      type: DYN,
+      loc,
+    });
+    const rec = (names: string[]): IrExpr => ({
+      kind: "dynFrom",
+      value: {
+        kind: "recordLit",
+        fields: names.map((name) => ({ name, value })),
+        type: DYN,
+        loc,
+      },
+      type: DYN,
+      loc,
+    });
+    const none: IrExpr = {
+      kind: "dynFrom",
+      value: { kind: "unitLit", unit: "undefined", type: { kind: "undefinedT" }, loc },
+      type: DYN,
+      loc,
+    };
+    expect(moduleRuntimeFeatures(stream(obj([field("signal")]))).eventTarget).toBe(true);
+    expect(moduleRuntimeFeatures(stream(obj([field("chunkSize")]))).eventTarget).toBe(false);
+    expect(moduleRuntimeFeatures(stream(rec(["signal"]))).eventTarget).toBe(true);
+    expect(moduleRuntimeFeatures(stream(rec(["chunkSize"]))).eventTarget).toBe(false);
+    expect(moduleRuntimeFeatures(stream(none)).eventTarget).toBe(false);
+    expect(
+      moduleRuntimeFeatures(stream({ kind: "varRef", localId: "opts", type: DYN, loc }))
+        .eventTarget,
+    ).toBe(true);
+  });
+
   test("installs a failed spawn's error object only where an 'error' listener can be registered", () => {
     // The fact decides the emitted scr_child_error_event_install call: a
     // program that only spawns keeps the settle path's hook empty and links

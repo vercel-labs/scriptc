@@ -2107,6 +2107,12 @@
  },
  {
   "file": "scr_zlib_stream.c",
+  "function": "scr_zs_stream_new",
+  "message": "the zlib stream option 'signal' is not supported in this build",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_zlib_stream.c",
   "function": "scr_zs_check_unlowered",
   "message": "objectMode streams are not supported yet (chunks are Buffers or utf8 strings)",
   "code": "SC2020"
@@ -2115,18 +2121,6 @@
   "file": "scr_zlib_stream.c",
   "function": "scr_zs_check_unlowered",
   "message": "decodeStrings: false is not supported yet (chunks always decode to Buffers)",
-  "code": "SC2020"
- },
- {
-  "file": "scr_zlib_stream.c",
-  "function": "scr_zs_check_unlowered",
-  "message": "the stream option 'signal' is not supported yet (AbortSignal-driven destruction has no lowering)",
-  "code": "SC2020"
- },
- {
-  "file": "scr_zlib_stream.c",
-  "function": "scr_zs_check_unlowered",
-  "message": "the stream option 'defaultEncoding' is not supported yet (utf8, the default, is the write-side string encoding)",
   "code": "SC2020"
  },
  {

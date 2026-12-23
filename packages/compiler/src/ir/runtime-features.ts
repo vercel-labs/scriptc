@@ -365,6 +365,18 @@ export function dgramCreateReadsSignal(arg: IrExpr | undefined): boolean {
   return arg.value.type.kind !== "string";
 }
 
+function zlibStreamMayHoldSignal(options: IrExpr | undefined): boolean {
+  if (options === undefined) return false;
+  const value = options.kind === "dynFrom" ? options.value : options;
+  if (value.kind === "unitLit") return false;
+  if (value.kind === "recordLit")
+    return value.fields.some((field) => field.name === "signal" || field.overflow === true);
+  if (value.kind !== "dynObjLit") return true;
+  return (value.fields ?? []).some(
+    (field) => field.key.kind !== "strLit" || field.key.value === "signal",
+  );
+}
+
 /** Signal-taking readline, stream and timers/promises entry points, which register abort listeners. */
 const ABORT_SIGNAL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // The typed AbortSignal/AbortController member calls run on the signal's
@@ -2849,6 +2861,7 @@ const RUNTIME_FEATURE_RULES = {
       // options form: the bare type string links the dgram unit alone.
       ((node.fn === "dgram.createSocket" || node.fn === "dgram.createSocketCb") &&
         dgramCreateReadsSignal(node.args[0])) ||
+      (node.fn === "zlib.streamNew" && zlibStreamMayHoldSignal(node.args[1])) ||
       // A program that reads one of these classes as a value may build or
       // call one (dyn.globalConstructor), and the construction runs this
       // unit.

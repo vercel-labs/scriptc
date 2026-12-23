@@ -438,3 +438,27 @@ test("a later loop reusing the name does not touch the first loop's binding", ()
   const second = findLoopInt32Locals(later, fn.body, locals, ranges, new Set());
   expect(second.locals.has("v2")).toBe(true);
 });
+
+test("a read after a loop in a nested block keeps its local out of the fast copy", () => {
+  // { for (let i = 0; i < 64; i++) { const v = src[i]; … } use(v); }
+  // The scan must skip the target loop's own subtree and keep walking the
+  // block's later statements: returning false at the loop aborted the walk,
+  // so `v` looked loop-private and a read answered the unwritten double slot.
+  const { fn, loop } = kernel();
+  const body: IrStmt[] = [
+    { kind: "block", body: [loop, { kind: "exprStmt", expr: ref("v"), loc }], loc },
+  ];
+  const fact = (loop.body[0] as IrStmt & { kind: "varDecl" }).init!;
+  const ranges = analyzeIntegerRangeFacts(fn, {}, undefined, new Set([fact])).ranges;
+  const found = findLoopInt32Locals(
+    loop,
+    body,
+    new Map(fn.locals.map((l) => [l.id, l])),
+    ranges,
+    new Set(),
+  );
+  expect(found.locals.has("v")).toBe(false);
+  // The siblings after the loop are still scanned, so the loop's other
+  // proven locals stay eligible.
+  expect(found.locals.has("y")).toBe(true);
+});

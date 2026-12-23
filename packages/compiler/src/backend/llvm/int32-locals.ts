@@ -202,7 +202,11 @@ export function findLoopInt32Locals(
     return everyExprChild(e, outsideExpr, outsideStmt);
   };
   const outsideStmt = (s: IrStmt): boolean => {
-    if (s === loop) return false;
+    // The loop's own subtree is skipped, not the walk: answering false here
+    // aborted the enclosing statement's siblings, so a read or assignment
+    // after a versioned loop in a nested block was never seen and its local
+    // was promoted into the fast copy.
+    if (s === loop) return true;
     if (s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") outside.add(s.localId);
     if (s.kind === "tryCatch" && s.catchLocalId) outside.add(s.catchLocalId);
     return everyStmtChild(s, outsideExpr, outsideStmt);

@@ -270,11 +270,123 @@ static void check_prototype_index(void) {
   scr_dyn_release(capsule);
 }
 
+
+/* The live array's element is what an index read answers, even after the
+ * program deleted it: the snapshot the capsule built earlier still holds the
+ * deleted value, and answering from it brought the value back. A hole then
+ * resolves through the prototype chain, which below answers undefined. */
+static ScrDyn *values_materialize(void *value) {
+  ScrArr *arr = value;
+  ScrDyn *view = scr_dyn_new_arr();
+  for (size_t i = 0; i < arr->len; i++) {
+    if (!scr_arr_has(arr, (double)i)) {
+      scr_dyn_arr_push_hole(view);
+      continue;
+    }
+    scr_dyn_arr_push(view, scr_dyn_new_num(scr_arr_get_f64(arr, (double)i)));
+  }
+  return view;
+}
+
+static ScrDyn *values_element(void *arr, double index) {
+  if (index < 0 || !scr_arr_has((const ScrArr *)arr, index)) return NULL;
+  return scr_dyn_new_num(scr_arr_get_f64((ScrArr *)arr, index));
+}
+
+static bool values_set(void *arr, double index, const ScrDyn *value) {
+  (void)arr;
+  (void)index;
+  (void)value;
+  return false;
+}
+
+static void check_deleted_element_after_enumeration(void) {
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the redacted array");
+  if (env == NULL) return;
+  ScrArr *arr = scr_arr_new(SCR_ELEM_F64, 0);
+  scr_arr_set_len(arr, 4);
+  scr_arr_set_f64(arr, 0, 1.5);
+  scr_arr_set_f64(arr, 1, 2.5);
+  scr_arr_set_f64(arr, 2, 3.5);
+  ScrDyn *capsule = scr_dyn_new_typed_ref(arr, scr_arr_retain_v, scr_arr_release_v, "array<f64>", 10,
+                                          values_materialize, NULL);
+  static const ScrDynTypedArrayOps values_ops = { values_element, values_set };
+  scr_dyn_typed_ref_bind_array(capsule, &values_ops);
+
+  /* The addon enumerates the keys first, which builds and keeps the
+   * snapshot the reads below would otherwise answer from. */
+  napi_value names = NULL;
+  check(napi_get_property_names((napi_env)env, (napi_value)capsule, &names) == napi_ok,
+        "the addon enumerates the array's keys");
+
+  /* The program redacts elements natively while the capsule stays alive. */
+  check(scr_arr_delete(arr, 0), "the program deletes the first element");
+  check(scr_arr_delete(arr, 1), "the program deletes the second element");
+
+  napi_value element = NULL;
+  check(napi_get_element((napi_env)env, (napi_value)capsule, 0, &element) == napi_ok,
+        "the redacted index still reads");
+  napi_valuetype type = napi_number;
+  if (element != NULL) napi_typeof((napi_env)env, element, &type);
+  check(element != NULL && type == napi_undefined,
+        "a deleted element does not come back from the enumerated snapshot");
+
+  napi_value kept = NULL;
+  check(napi_get_element((napi_env)env, (napi_value)capsule, 2, &kept) == napi_ok,
+        "an element the program kept still reads");
+  double value = -1;
+  if (kept != NULL) napi_get_value_double((napi_env)env, kept, &value);
+  check(value == 3.5, "a kept element answers its own value");
+
+  close_env(env);
+  scr_dyn_release(capsule);
+}
+
+/* After the delete, a missing index resolves through the array's current
+ * prototype chain: the getter the program installed there answers it, not
+ * the undefined the removed element would leave. */
+static void check_deleted_element_reaches_the_prototype(void) {
+  ScrNapiEnv *env = open_env();
+  check(env != NULL, "an env opens for the redacted array's prototype");
+  if (env == NULL) return;
+  ScrArr *arr = scr_arr_new(SCR_ELEM_F64, 0);
+  scr_arr_set_len(arr, 2);
+  scr_arr_set_f64(arr, 0, 7.5);
+  ScrDyn *capsule = scr_dyn_new_typed_ref(arr, scr_arr_retain_v, scr_arr_release_v, "array<f64>", 10,
+                                          values_materialize, NULL);
+  static const ScrDynTypedArrayOps values_ops = { values_element, values_set };
+  scr_dyn_typed_ref_bind_array(capsule, &values_ops);
+  ScrDyn *prototype = scr_dyn_new_obj();
+  ScrDyn *getter =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), override_index_getter, 0, "()", "get 0");
+  scr_dyn_obj_set_accessor(prototype, "0", 1, getter, NULL);
+  scr_arr_set_prototype_override(arr, prototype);
+  scr_dyn_release(prototype);
+
+  napi_value names = NULL;
+  check(napi_get_property_names((napi_env)env, (napi_value)capsule, &names) == napi_ok,
+        "the addon enumerates the overridden array");
+  check(scr_arr_delete(arr, 0), "the program deletes the overridden element");
+
+  napi_value element = NULL;
+  check(napi_get_element((napi_env)env, (napi_value)capsule, 0, &element) == napi_ok,
+        "the deleted index reads through the prototype");
+  double value = -1;
+  if (element != NULL) napi_get_value_double((napi_env)env, element, &value);
+  check(value == 42, "the prototype's index getter answers the deleted element");
+
+  close_env(env);
+  scr_dyn_release(capsule);
+}
+
 int main(void) {
   check_record_elements();
   check_sparse_array_walk();
   check_sparse_walk_after_enumeration();
   check_prototype_index();
+  check_deleted_element_after_enumeration();
+  check_deleted_element_reaches_the_prototype();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

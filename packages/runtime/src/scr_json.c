@@ -10315,20 +10315,14 @@ bool scr_dyn_typed_ref_plain_array(const ScrDyn *d) {
 }
 
 ScrDyn *scr_dyn_typed_ref_index_read(const ScrDyn *d, size_t index) {
+  /* The live array's own element is the answer, whatever a snapshot built
+   * earlier still holds: a value the program deleted from the array must not
+   * come back through the snapshot. A hole, or an index past the live length,
+   * has no element here, and the prototype chain below answers for it. */
+  ScrDyn *live = scr_dyn_typed_ref_element(d, index);
+  if (live != NULL) return live;
   char text[24];
   size_t len = (size_t)snprintf(text, sizeof text, "%zu", index);
-  /* The snapshot the capsule already built can hold a property the program set
-   * through it by index; that is the answer, and reading it costs no refresh. */
-  ScrDyn *view = d->v.typed_ref.materialized;
-  if (view != NULL) {
-    if (view->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(view, (double)index))
-      return scr_dyn_arr_at(view, (double)index);
-    if (view->kind == SCR_DYN_OBJ) {
-      ScrDyn *own = scr_dyn_obj_get(view, text, len);
-      if (own != NULL) return scr_dyn_retain(own);
-      if (scr_exc_pending()) return NULL;
-    }
-  }
   /* The prototype the program gave the array, when it gave one: an inherited
    * index getter runs with the array as its receiver. */
   ScrDyn *override = NULL;

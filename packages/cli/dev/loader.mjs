@@ -19,7 +19,7 @@ import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createResolver } from "./resolve.mjs";
-import { prepareCacheRoot, trustedCacheEntry } from "./paths.mjs";
+import { openTrustedEntry, prepareCacheRoot } from "./paths.mjs";
 
 export const LOADER_VERSION = "1";
 
@@ -92,22 +92,25 @@ function transformKey({ url, source, nodeVersion, type }) {
     .digest("hex");
 }
 
-function transformCachePath(cacheDirectory, key, format) {
-  return join(cacheDirectory, "transform", `v${LOADER_VERSION}`, format, `${key}.js`);
+/** The cache entry a key's transform lives at, relative to the cache root: the
+ * reader walks these components from the root's own directory handles. */
+function transformCacheRelative(key, format) {
+  return `transform/v${LOADER_VERSION}/${format}/${key}.js`;
 }
 
-function readTransform(path) {
+function transformCachePath(cacheDirectory, key, format) {
+  return join(cacheDirectory, ...transformCacheRelative(key, format).split("/"));
+}
+
+function readTransform(cache, key, format) {
   // A cached transform is JavaScript this process runs. A directory another
-  // user can write is a directory they can plant it in, so only an entry
-  // this user owns, that they cannot write, counts as a hit, and the open
-  // below refuses a link planted between that check and the read.
-  if (!trustedCacheEntry(path)) return null;
-  let fd;
-  try {
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-  } catch {
-    return null;
-  }
+  // user can write is a directory they can plant it in, so the entry is opened
+  // one component at a time from the cache root's own directory handles, each
+  // without following a link, and the file that is finally open is judged by
+  // its own stats before a byte is read: a parent swapped for a link between a
+  // check and the read fails the open instead of redirecting it.
+  const fd = openTrustedEntry(cache, transformCacheRelative(key, format));
+  if (fd === null) return null;
   try {
     return readFileSync(fd, "utf8");
   } catch {
@@ -200,7 +203,7 @@ export function registerDevHooks({
         : transformKey({ url, source, nodeVersion, type: packageType(path) ?? "" });
     if (cache !== null && key !== null) {
       for (const format of ["module", "commonjs"]) {
-        const cached = readTransform(transformCachePath(cache, key, format));
+        const cached = readTransform(cache, key, format);
         if (cached !== null) return { format, source: cached, shortCircuit: true };
       }
     }

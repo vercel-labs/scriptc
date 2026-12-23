@@ -9,7 +9,16 @@
 // not be writable by other users, or another user could replace the cache
 // directory itself.
 
-import { chmodSync, lstatSync, mkdirSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -125,6 +134,80 @@ export function entryExists(path) {
     return lstatSync(path).isFile();
   } catch {
     return false;
+  }
+}
+
+/** Whether an opened entry's own stats say it may be read: a regular file
+ * this user owns that other users cannot write. Checked on the descriptor, not
+ * on the name, so the answer is about the file that will be read. */
+export function trustedEntryStats(stats, { owner = currentUid() } = {}) {
+  if (process.platform === "win32") return stats.isFile();
+  if (!stats.isFile()) return false;
+  if (owner !== null && stats.uid !== owner) return false;
+  return (stats.mode & 0o022) === 0;
+}
+
+/** Opens a cache entry for reading, or null when it is not one this user may
+ * run. The path is walked one component at a time from the cache root's own
+ * directory handles, each opened with O_NOFOLLOW, so a directory the attacker
+ * swapped for a link between a check and the read fails the open instead of
+ * redirecting it; the file that is finally open is then judged by its own
+ * stats (owner, mode, kind) before any byte is read. Checking a path by name
+ * and opening it by name leaves exactly that window.
+ *
+ * Node has no openat, so each step names the held handle through /proc/self/fd
+ * (the /dev/fd link on Linux); a platform without it opens the final name in
+ * one step, which still verifies the descriptor before reading. */
+export function openTrustedEntry(root, relative, { owner = currentUid() } = {}) {
+  const parts = relative.split(/[\\/]/).filter((part) => part !== "");
+  if (parts.length === 0) return null;
+  const descriptorPath = process.platform === "linux" ? (fd) => `/proc/self/fd/${fd}` : null;
+  let fd;
+  try {
+    fd = openSync(root, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0));
+  } catch {
+    return null;
+  }
+  try {
+    for (let index = 0; index < parts.length; index++) {
+      const last = index === parts.length - 1;
+      const name = parts[index];
+      if (name === "" || name === "." || name === "..") return null;
+      const at =
+        descriptorPath === null
+          ? join(root, ...parts.slice(0, index + 1))
+          : `${descriptorPath(fd)}/${name}`;
+      const next = openSync(
+        at,
+        constants.O_RDONLY |
+          (constants.O_NOFOLLOW ?? 0) |
+          (last ? 0 : (constants.O_DIRECTORY ?? 0)),
+      );
+      const stats = fstatSync(next);
+      if (last) {
+        if (!trustedEntryStats(stats, { owner })) {
+          closeSync(next);
+          return null;
+        }
+        closeSync(fd);
+        return next;
+      }
+      if (
+        !stats.isDirectory() ||
+        (owner !== null && stats.uid !== owner) ||
+        (stats.mode & 0o022) !== 0
+      ) {
+        closeSync(next);
+        closeSync(fd);
+        return null;
+      }
+      closeSync(fd);
+      fd = next;
+    }
+    return null;
+  } catch {
+    closeSync(fd);
+    return null;
   }
 }
 

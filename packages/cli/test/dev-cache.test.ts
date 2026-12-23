@@ -1,5 +1,6 @@
 import {
   chmodSync,
+  closeSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -11,7 +12,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { openTransformCache, writeTransform } from "../dev/loader.mjs";
-import { entryExists, prepareCacheRoot, trustedCacheEntry } from "../dev/paths.mjs";
+import {
+  entryExists,
+  openTrustedEntry,
+  prepareCacheRoot,
+  trustedCacheEntry,
+} from "../dev/paths.mjs";
 
 const temporary: string[] = [];
 
@@ -126,5 +132,56 @@ describe("a transform cache that cannot be private", () => {
     expect(openTransformCache(file)).toBe(null);
     // A cache this process can establish keeps working.
     expect(openTransformCache(join(root, "cache"))).toBe(join(root, "cache"));
+  });
+});
+
+describe("the transform cache reader", () => {
+  const relative = "transform/v1/module/key.js";
+
+  function cacheWithEntry(): string {
+    const root = join(directory(), "cache");
+    prepareCacheRoot(root, "SCRIPTC_DEV_CACHE_DIR");
+    const entry = join(root, ...relative.split("/"));
+    mkdirSync(join(root, "transform", "v1", "module"), { recursive: true, mode: 0o700 });
+    writeFileSync(entry, "export {};\n", { mode: 0o600 });
+    return root;
+  }
+
+  test.skipIf(process.platform === "win32")("reads an entry this user owns", () => {
+    const root = cacheWithEntry();
+    const fd = openTrustedEntry(root, relative);
+    expect(fd).not.toBe(null);
+    try {
+      expect(readFileSync(fd!, "utf8")).toBe("export {};\n");
+    } finally {
+      closeSync(fd!);
+    }
+  });
+
+  test.skipIf(process.platform !== "linux")(
+    "refuses a directory swapped for a link between the check and the read",
+    () => {
+      const root = cacheWithEntry();
+      // The whole directory the entry lived under is replaced by a link to a
+      // tree the attacker controls, holding a transform of the same name: a
+      // reader that checks the path by name and then opens it by name runs the
+      // attacker's JavaScript.
+      const planted = join(directory(), "planted");
+      mkdirSync(join(planted, "v1", "module"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(planted, "v1", "module", "key.js"), "planted();\n", { mode: 0o600 });
+      rmSync(join(root, "transform"), { recursive: true, force: true });
+      symlinkSync(planted, join(root, "transform"));
+      expect(openTrustedEntry(root, relative)).toBe(null);
+    },
+  );
+
+  test.skipIf(process.platform === "win32")("refuses a linked entry", () => {
+    const root = cacheWithEntry();
+    const entry = join(root, ...relative.split("/"));
+    const elsewhere = join(directory(), "elsewhere.js");
+    writeFileSync(elsewhere, "planted();\n", { mode: 0o600 });
+    rmSync(entry);
+    symlinkSync(elsewhere, entry);
+    expect(openTrustedEntry(root, relative)).toBe(null);
   });
 });

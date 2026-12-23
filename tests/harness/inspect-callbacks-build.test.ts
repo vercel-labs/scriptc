@@ -22,13 +22,20 @@ const execFileAsync = promisify(execFile);
 const repoRoot = join(import.meta.dirname, "../..");
 const cacheDir = join(repoRoot, "node_modules/.cache/scriptc-tests");
 
-// Node's own answer for both fixtures: a stylized render, then a sorted one.
-const expected = [
+// Node's own answer for each fixture.
+const rendered = [
   "{ <name:a>: <number:1>, <name:b>: [ <number:2>, <number:3> ] }",
   "{ a: 2, b: 1 }",
 ].join("\n");
+const expected: Record<string, string> = {
+  direct: rendered,
+  "through-value": rendered,
+  "console-options": rendered,
+  // A comparator that throws is rethrown into the program's try/catch.
+  "throwing-sorted": "caught: boom from the comparator",
+};
 
-const fixtures = ["direct", "through-value"] as const;
+const fixtures = ["direct", "through-value", "console-options", "throwing-sorted"] as const;
 
 async function runFixture(name: string, sanitize: boolean): Promise<string> {
   const fixture = join(repoRoot, `tests/fixtures/inspect-callbacks/${name}.ts`);
@@ -63,14 +70,14 @@ async function runFixture(name: string, sanitize: boolean): Promise<string> {
 
 for (const name of fixtures) {
   test(`inspect's run-time options callbacks answer (${name})`, async () => {
-    expect(await runFixture(name, false)).toBe(expected);
+    expect(await runFixture(name, false)).toBe(expected[name]);
   }, 300_000);
 
   test.skipIf(process.platform !== "linux")(
     `a sanitized build selects the same callbacks build (${name})`,
     { timeout: 300_000 },
     async () => {
-      expect(await runFixture(name, true)).toBe(expected);
+      expect(await runFixture(name, true)).toBe(expected[name]);
     },
   );
 }

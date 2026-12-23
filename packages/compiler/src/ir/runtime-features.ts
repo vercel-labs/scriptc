@@ -2425,6 +2425,17 @@ const RUNTIME_FEATURE_RULES = {
       "insp.inspectValue",
       "insp.formatWithOptions",
       "insp.inspectFunction",
+      // A Console built with `inspectOptions` renders through the same
+      // options reader, so the callbacks those options carry at run time
+      // belong to the callbacks build too.
+      "console.instWriteArgs",
+      "console.instDirArgs",
+      "console.instDirxmlArgs",
+      "console.instTraceArgs",
+      "console.instAssertArgs",
+      "console.instGroupArgs",
+      "console.instTable",
+      "console.table",
     ],
   }),
   /** createRequire's require and require.resolve with specifiers computed

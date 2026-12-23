@@ -867,6 +867,11 @@ static void insp_frame_pop(void) {
  * mirrors `typeof value[i] === 'number'` — it decides grid grouping's
  * padStart/padEnd order. */
 void scr_insp_entry(ScrStr *s, bool is_num) {
+  /* A nested render that aborted — a sorted comparator or a stylize callback
+   * threw — answers NULL with the exception pending. There is no entry to
+   * append, and the caller that checks the exception decides what happens
+   * next; retaining the NULL here would fault before it could. */
+  if (!s) return;
   InspFrame *f = insp_top();
   if (f->len == f->cap) {
     f->cap = f->cap ? f->cap * 2 : 8;
@@ -5364,6 +5369,15 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         }
         ScrDyn *item = scr_dyn_retain(d->v.arr.items[i++]);
         ScrStr *s = insp_dyn_walk(item, recurse + 1, depth);
+        if (!s) {
+          /* The element's own render aborted: a callback inside it threw, so
+           * the exception is pending and the element contributes no entry.
+           * End the walk the way the own-property entries above do; the
+           * caller that sees the pending exception rethrows it, as Node
+           * rethrows the comparator's error. */
+          scr_dyn_release(item);
+          break;
+        }
         scr_insp_entry(s, item->kind == SCR_DYN_NUM);
         scr_str_release(s);
         scr_dyn_release(item);

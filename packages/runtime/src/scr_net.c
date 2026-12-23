@@ -4080,7 +4080,7 @@ static ScrNetSocket *scr_net_connect_with_attempt(double port, ScrStr *host /*bo
   return s;
 }
 
-static bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out);
+bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out);
 
 ScrNetSocket *scr_net_connect(double port, ScrStr *host /*borrowed, nullable*/,
                                ScrClosure *cb /*moves, nullable*/) {
@@ -4103,9 +4103,8 @@ ScrNetSocket *scr_net_connect(double port, ScrStr *host /*borrowed, nullable*/,
  * left as it is (Node re-dials a live socket and corrupts it — that shape
  * is not modelled). */
 static void scr_net_sock_dial_unix(ScrNetSocket *s);
-static void scr_net_missing_args(void);
-static bool scr_net_dyn_is_pipe_name(const ScrDyn *v);
-static bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out);
+void scr_net_missing_args(void);
+bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out);
 
 /* socket.connect(): Node's ERR_MISSING_ARGS at the call site (the
  * receiver evaluates first, as Node's method call does). */
@@ -4129,7 +4128,7 @@ void scr_net_sock_connect_path(ScrNetSocket *s, const ScrDyn *target /*borrowed*
                                const ScrDyn *extra1 /*borrowed, nullable*/,
                                const ScrDyn *slot /*borrowed, nullable*/,
                                ScrClosure *cb /*moves, nullable*/) {
-  const bool pipe = scr_net_dyn_is_pipe_name(target);
+  const bool pipe = scr_net_dyn_pipe_name(target);
   double port = 0;
   if (!pipe && !scr_net_validate_port_dyn(target, "Port", &port)) {
     scr_closure_release(cb);
@@ -4317,13 +4316,13 @@ static bool scr_net_dyn_truthy(const ScrDyn *v) {
  * a caller-supplied lookup at run time) end in the compiler-rendered fence
  * after their validation, never in a silent drop. */
 
-static bool scr_net_dyn_is_pipe_name(const ScrDyn *v) {
+bool scr_net_dyn_pipe_name(const ScrDyn *v) {
   if (v == NULL || v->kind != SCR_DYN_STR) return false;
   double n = scr_string_to_number(v->v.str);
   return !(n >= 0);
 }
 
-static void scr_net_missing_args(void) {
+void scr_net_missing_args(void) {
   static const char msg[] =
       "The \"options\" or \"port\" or \"path\" argument must be specified";
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg, sizeof msg - 1, "ERR_MISSING_ARGS");
@@ -4332,7 +4331,7 @@ static void scr_net_missing_args(void) {
 /* validatePort: a number, or a non-empty trimmed numeric string, whose
  * value is a 32-bit integer below 65536. 1 with *out set; 0 with
  * ERR_SOCKET_BAD_PORT pending (the received tail is the value as given). */
-static bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out) {
+bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out) {
   double n = 0;
   bool ok = false;
   if (v->kind == SCR_DYN_NUM) {
@@ -5013,7 +5012,7 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
     opts = a0;
     break;
   default:
-    if (scr_net_dyn_is_pipe_name(a0)) {
+    if (scr_net_dyn_pipe_name(a0)) {
       path = a0;
     } else {
       port = a0;
@@ -5551,7 +5550,7 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
     bag = a0;
     break;
   default:
-    if (scr_net_dyn_is_pipe_name(a0)) {
+    if (scr_net_dyn_pipe_name(a0)) {
       made = scr_dyn_new_obj();
       scr_dyn_obj_set(made, "path", 4, scr_dyn_retain((ScrDyn *)a0));
     } else {
@@ -5743,7 +5742,7 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
   }
 
   /* (path[, backlog][, cb]) or options.path: a Unix socket / Windows pipe */
-  if (o.path != NULL && o.path->kind == SCR_DYN_STR && scr_net_dyn_is_pipe_name(o.path)) {
+  if (o.path != NULL && o.path->kind == SCR_DYN_STR && scr_net_dyn_pipe_name(o.path)) {
     const ScrDyn *readable = scr_dyn_obj_get(bag, "readableAll", 11);
     const ScrDyn *writable = scr_dyn_obj_get(bag, "writableAll", 11);
     /* Node's abstract-socket check reads the options as truthy; its fchmod

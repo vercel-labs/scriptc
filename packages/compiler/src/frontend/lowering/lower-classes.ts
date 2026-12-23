@@ -7,6 +7,7 @@ import { lowerWrapperNew } from "./primitive-wrappers.js";
 import {
   lowerAsyncLocalStorageOptions,
   lowerAsyncResourceConstruction,
+  lowerEventEmitterAsyncResourceConstruction,
 } from "./builtins/async-context.js";
 import { shapeOverlayAnnotated } from "../shape-inference/index.js";
 import {
@@ -2127,18 +2128,30 @@ export function builtinEmitterInfoOf(
     return null;
   }
   if (ts.symbolName(symbol) !== "EventEmitter") return null;
-  const declared = symbol.declarations.some((d) => {
-    if (!ts.isClassDeclaration(d) && !ts.isInterfaceDeclaration(d)) return false;
-    let node: ts.Node | undefined = d.parent;
-    while (node) {
-      if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
-        return node.name.text === "events" || node.name.text === "node:events";
-      }
-      node = node.parent;
-    }
-    return false;
-  });
+  const declared = symbol.declarations.some(
+    (d) => (ts.isClassDeclaration(d) || ts.isInterfaceDeclaration(d)) && declaredInEventsModule(d),
+  );
   return declared ? (lowerer.classes.get(RUNTIME_EMITTER_CLASS) ?? null) : null;
+}
+
+function declaredInEventsModule(declaration: ts.Declaration): boolean {
+  let node: ts.Node | undefined = declaration.parent;
+  while (node) {
+    if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
+      return node.name.text === "events" || node.name.text === "node:events";
+    }
+    node = node.parent;
+  }
+  return false;
+}
+
+export function isEventEmitterAsyncResourceSymbol(
+  lowerer: Lowerer,
+  symbol: ts.Symbol | null | undefined,
+): boolean {
+  if (!symbol || !lowerer.isStdlibSymbol(symbol)) return false;
+  if (ts.symbolName(symbol) !== "EventEmitterAsyncResource") return false;
+  return symbol.declarations.some((d) => ts.isClassDeclaration(d) && declaredInEventsModule(d));
 }
 
 /** The builtin error ClassInfo a VALUE symbol refers to (`new Error`,
@@ -3153,6 +3166,12 @@ export function collectClassShapeInner(
           base = globalError;
           continue;
         }
+        if (isEventEmitterAsyncResourceSymbol(lowerer, resolved))
+          lowerer.unsupported(
+            "SC1090",
+            t,
+            "extending EventEmitterAsyncResource (construct one directly and forward its members, or keep one in a field)",
+          );
         const emitterBase = lowerer.builtinEmitterInfoOf(resolved);
         const streamBaseNs = builtinStreamInfoOf(lowerer, resolved);
         if (emitterBase || streamBaseNs) {
@@ -3403,6 +3422,12 @@ export function collectClassShapeInner(
           "extending SuppressedError (extend Error and keep error and suppressed in fields)",
         );
       }
+      if (isEventEmitterAsyncResourceSymbol(lowerer, symbol))
+        lowerer.unsupported(
+          "SC1090",
+          t,
+          "extending EventEmitterAsyncResource (construct one directly and forward its members, or keep one in a field)",
+        );
       const named =
         (symbol && lowerer.classBySymbol.get(symbol)) ??
         lowerer.builtinErrorInfoOf(symbol) ??
@@ -15068,6 +15093,8 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
       memberSym && memberSym.flags & ts.SymbolFlags.Alias
         ? lowerer.checker.getAliasedSymbol(memberSym)
         : memberSym;
+    if (isEventEmitterAsyncResourceSymbol(lowerer, resolved))
+      return lowerEventEmitterAsyncResourceConstruction(lowerer, expr, loc);
     const emitterInfo = lowerer.builtinEmitterInfoOf(resolved);
     if (emitterInfo) {
       if ((expr.arguments?.nodes ?? []).length > 0) {
@@ -15453,6 +15480,8 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
     // `new EventEmitter()`: the runtime-provided emitter constructs
     // through one libCall. Zero arguments — the options bag
     // (@types/node's captureRejections) has no lowering.
+    if (isEventEmitterAsyncResourceSymbol(lowerer, symbol))
+      return lowerEventEmitterAsyncResourceConstruction(lowerer, expr, loc);
     const emitterInfo = lowerer.builtinEmitterInfoOf(symbol);
     if (emitterInfo) {
       if ((expr.arguments?.nodes ?? []).length > 0) {

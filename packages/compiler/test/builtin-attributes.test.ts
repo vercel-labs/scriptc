@@ -216,6 +216,12 @@ const UNTYPED_LISTS: Readonly<Record<string, UntypedList>> = {
   "ir/runtime-features.ts#STREAM_LIB_PREFIXES": prefixes("builtins that link the stream unit"),
   "ir/runtime-features.ts#URL_PREFIXES": prefixes("builtins that link the URL units"),
   "ir/validate.ts#CRYPTO_PROMISE_VALUES": table("value kinds of the promisified crypto builtins"),
+  "library/ir-policy.ts#HOST_LOOP_ADMITTED_PREFIXES": prefixes(
+    "scheduling families a host-loop library admits",
+  ),
+  "library/ir-policy.ts#HOST_LOOP_P2_FSP_DEFERRED": prefixes(
+    "fs/promises families a host-loop library still defers",
+  ),
   "library/ir-policy.ts#LIB_MODE_REFUSED_PREFIXES": prefixes("builtin families a library refuses"),
   "library/ir-policy.ts#LIB_NONDETERMINISTIC_PREFIXES": prefixes(
     "builtin families a deterministic library refuses",

@@ -12,7 +12,7 @@ import { JsIcSites } from "../../ir/js-ic.js";
 import type { JsGroup, JsGroupPlan } from "../../ir/js-groups.js";
 import { type ArraySearchKind } from "./array-search.js";
 import { emitStringInputs } from "./string-lifetimes.js";
-import { emitThreadSlotsIntrinsic } from "./thread-slots.js";
+import { emitThreadSlotsIntrinsic, threadLocalGlobals } from "./thread-slots.js";
 import { emitParallelIntrinsic } from "./parallel-loops.js";
 import {
   CYC_BUF,
@@ -2935,7 +2935,13 @@ export class LlEmitter {
     this.freshFieldStores = construction.freshStores;
     this.publishedTypes = computePublishedTypes(mod, this.nodeIndex, construction);
     const mt = computeMayThrow(mod, {
-      stackChecks: !this.wasi && mod.lib === undefined && !windows,
+      // A host-loop library (profile_format 3) runs async exports on native
+      // fiber stacks the runtime guards, and its init installs the host
+      // thread's guard, so a recursion that exhausts them throws Node's
+      // RangeError instead of running off a fixed stack. Any other library
+      // leaves stack and signal handling to its host.
+      stackChecks:
+        !this.wasi && !windows && (mod.lib === undefined || mod.lib.hostLoop !== undefined),
       published: this.publishedTypes,
       nodes: this.nodeIndex,
     });
@@ -5513,7 +5519,10 @@ export class LlEmitter {
    * unwind returns it as the dummy, so a call in tail position keeps a single
    * return and stays eligible for tail-call and recursion elimination. */
   emitUnwind(passThrough?: string): void {
-    if (this.mod.workers && this.tryStack.length > 0) {
+    // A host-loop library unwinds suspended fibers at loop_shutdown through
+    // the same termination sentinel: skip JS catch/finally on that path.
+    const contextStops = this.mod.workers === true || this.mod.lib?.hostLoop !== undefined;
+    if (contextStops && this.tryStack.length > 0) {
       const stop = this.B.newLabel("context.stop");
       const ordinary = this.B.newLabel("context.throw");
       if (this.executableTls) {
@@ -6052,7 +6061,10 @@ export class LlEmitter {
       B.line(`${fallback} = inttoptr i64 ${raw} to ptr`);
       test(fallback);
     } else {
-      const tl = this.mod.workers === true ? "thread_local " : "";
+      // The runtime declares the guard with SCR_TL, which is thread-local in
+      // a worker executable and in a thread-instanced (instance_per_thread)
+      // library: the declaration has to match or the link fails.
+      const tl = threadLocalGlobals(this.mod) ? "thread_local " : "";
       this.declare(`@scr_stack_guard = external ${tl}global ptr`);
       const guard = B.tmp();
       B.line(`${guard} = load ptr, ptr @scr_stack_guard`);

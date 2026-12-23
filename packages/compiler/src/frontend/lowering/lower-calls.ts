@@ -1,5 +1,6 @@
 import { declIterationSource } from "./decl-iteration.js";
 import { lowerHistogramStatsMethodCall } from "./builtins/histogram-stats.js";
+import { lowerEventEmitterAsyncResourceMethodCall } from "./builtins/async-context.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import { reboundRequireBindingOf } from "./rebindable-requires.js";
 import { voidTruthinessNeedsRuntimeValue } from "../tsc-codes.js";
@@ -99,6 +100,7 @@ import {
   lowerFsStreamMethodCall,
 } from "./builtins/fs-streams.js";
 import * as ts from "../ts7/adapter.js";
+import { lowerNativeProxyRevocable } from "./expressions/native-proxy.js";
 import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import {
   isZlibStreamMember,
@@ -1165,6 +1167,18 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   ) {
     const object = lowerObjectConstructor(lowerer, expr.arguments.nodes, loc);
     if (object) return object;
+  }
+
+  // Proxy.revocable(target, handler): the same argument lowering as
+  // `new Proxy`, answered as a checked-dynamic { proxy, revoke } object.
+  if (
+    ts.isPropertyAccessExpression(expr.expression) &&
+    expr.expression.name.text === "revocable" &&
+    ts.isIdentifier(expr.expression.expression) &&
+    expr.expression.expression.text === "Proxy" &&
+    lowerer.isStdlibGlobal(expr.expression.expression, "Proxy")
+  ) {
+    return lowerNativeProxyRevocable(lowerer, expr);
   }
 
   // `EventEmitter.call(this)` in a constructor function: the untyped
@@ -2569,6 +2583,18 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           loc,
         };
       }
+    }
+  }
+  {
+    const wrapped = withoutParenthesesTypeWrappers(expr.expression);
+    if (
+      wrapped !== expr.expression &&
+      ts.isPropertyAccessExpression(wrapped) &&
+      !wrapped.questionDotToken &&
+      lowerer.stdlibGlobalMember(wrapped, "process") === "execve"
+    ) {
+      const viaProcess = lowerer.lowerProcessMethodCall(expr, wrapped);
+      if (viaProcess) return viaProcess;
     }
   }
   if (ts.isPropertyAccessExpression(expr.expression)) {
@@ -15656,6 +15682,10 @@ function lowerObjectMethodCallOn(
   ) {
     const stream = lowerStreamMethodCall(lowerer, call, access, info);
     if (stream) return stream;
+  }
+  if (!found) {
+    const asyncDestroy = lowerEventEmitterAsyncResourceMethodCall(lowerer, call, access);
+    if (asyncDestroy !== null) return asyncDestroy;
   }
   // The EventEmitter surface: API-named calls on emitter-rooted
   // receivers lower through the emitter spoke (subclass members with

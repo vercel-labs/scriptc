@@ -13,13 +13,20 @@ export interface CompilerImplementationDependency {
   mtimeMs: number;
   ctimeMs: number;
   /** The entry's CONTENT digest: a file's bytes, or a directory's sorted
-   * child names and kinds. The proof compares this and the kind, never the
-   * metadata above: a rebuild that leaves the compiler's content the same
-   * (its files rewritten with identical bytes, or its directories touched)
-   * must keep the identity, or no unit or executable cache entry keyed by it
-   * is ever found again. */
+   * child names and kinds. The proof reads an entry again only when the
+   * metadata above differs, and then compares this and the kind: a rebuild
+   * that leaves the compiler's content the same (its files rewritten with
+   * identical bytes, or its directories touched) must keep the identity, or
+   * no unit or executable cache entry keyed by it is ever found again. */
   content: string;
+  /** Set when the entry changed so shortly before its capture that a later
+   * write could leave the same timestamps: its metadata proves nothing. */
+  recentlyChanged?: true;
 }
+
+/** How long after a change an entry's timestamps can still hide another
+ * one. Covers filesystems that keep times in steps of two seconds. */
+const TIMESTAMP_RESOLUTION_MS = 2_000;
 
 /** `names` (sorted) as a directory's content digest. */
 function directoryContent(
@@ -108,6 +115,10 @@ function dependency(
         mtimeMs: Number(info.mtimeMs),
         ctimeMs: Number(info.ctimeMs),
         content,
+        ...(Date.now() - Math.max(Number(info.mtimeMs), Number(info.ctimeMs)) <=
+        TIMESTAMP_RESOLUTION_MS
+          ? { recentlyChanged: true as const }
+          : {}),
       };
 }
 
@@ -191,6 +202,20 @@ export async function compilerImplementationIdentity(
   return captureDependencies ? identity : { digest: identity.digest, dependencies: [] };
 }
 
+function sameMetadata(
+  expected: CompilerImplementationDependency,
+  info: Awaited<ReturnType<typeof lstat>>,
+): boolean {
+  return (
+    info.isFile() === (expected.kind === "file") &&
+    info.dev === expected.dev &&
+    info.ino === expected.ino &&
+    info.size === expected.size &&
+    info.mtimeMs === expected.mtimeMs &&
+    info.ctimeMs === expected.ctimeMs
+  );
+}
+
 /** Whether every dependency still has the metadata the identity recorded.
  * A file's inode, size, mtime and ctime, and a directory's own metadata,
  * change when a rebuild, an install or an edit touches it; `ctime` cannot be
@@ -205,15 +230,7 @@ async function compilerImplementationDependenciesMetadataStillMatch(
     const batch = await Promise.all(
       dependencies.slice(start, start + batchSize).map(async (expected) => {
         const info = await lstat(expected.path).catch(() => null);
-        if (info === null) return false;
-        if (info.isFile() !== (expected.kind === "file")) return false;
-        return (
-          info.dev === expected.dev &&
-          info.ino === expected.ino &&
-          info.size === expected.size &&
-          info.mtimeMs === expected.mtimeMs &&
-          info.ctimeMs === expected.ctimeMs
-        );
+        return info !== null && sameMetadata(expected, info);
       }),
     );
     if (batch.some((matched) => !matched)) return false;
@@ -236,14 +253,15 @@ async function compilerImplementationIdentityUncached(
   // The record is keyed by root only, so a scan that ignores installed
   // packages must not replay (or publish) the full-package record.
   const recorded = options.ignoreInstalledPackages ? null : await readInstallDigest(root);
-  if (
-    recorded !== null &&
-    (await compilerImplementationDependenciesStillMatch(recorded.dependencies))
-  )
+  const current =
+    recorded === null ? null : await currentImplementationDependencies(recorded.dependencies);
+  if (recorded !== null && current !== null) {
+    if (current !== recorded.dependencies) await writeInstallDigest(root, recorded.digest, current);
     return {
       digest: recorded.digest,
-      dependencies: captureDependencies ? recorded.dependencies : [],
+      dependencies: captureDependencies ? current : [],
     };
+  }
   // Sorted depth-first order is deliberately DIFFERENT from sorting the
   // complete paths (a.ts would precede a/index.ts).
   const entries: { path: string; directory: CompilerImplementationDependency | null }[] = [];
@@ -289,8 +307,9 @@ async function compilerImplementationIdentityUncached(
     const batch = await Promise.all(
       entries.slice(start, start + batchSize).map(async (entry) => {
         if (entry.directory !== null) return { ...entry, info: entry.directory, bytes: null };
+        const captured = await lstat(entry.path);
         const bytes = await readFile(entry.path);
-        const info = dependency(entry.path, await lstat(entry.path), fileContent(bytes));
+        const info = dependency(entry.path, captured, fileContent(bytes));
         return { ...entry, info, bytes };
       }),
     );
@@ -325,33 +344,46 @@ function validDependency(value: unknown): value is CompilerImplementationDepende
   );
 }
 
-export async function compilerImplementationDependenciesStillMatch(
-  dependencies: readonly CompilerImplementationDependency[],
-): Promise<boolean> {
-  if (!Array.isArray(dependencies) || !dependencies.every(validDependency)) return false;
-  // The proof compares each entry's kind and CONTENT, not its metadata: a
-  // rebuild that rewrites the compiler's files with identical bytes leaves
-  // its identity (and every cache entry keyed by it) intact.
-  //
+/** `dependencies` as they are now, or null when an entry's kind or content
+ * differs. Entries read again carry their present metadata, so a caller that
+ * stores the answer reads them once; the same array means nothing was read. */
+export async function currentImplementationDependencies(
+  dependencies: CompilerImplementationDependency[],
+): Promise<CompilerImplementationDependency[] | null> {
+  if (!Array.isArray(dependencies) || !dependencies.every(validDependency)) return null;
   // Read bounded batches: a compiler package can hold more files than the
   // process may keep open at once, and opening them all would fail the proof
   // for an unchanged package — and with it every cache fast path keyed by the
   // identity.
   const batchSize = 64;
+  const current: CompilerImplementationDependency[] = [];
+  let read = false;
   for (let start = 0; start < dependencies.length; start += batchSize) {
     const batch = await Promise.all(
       dependencies.slice(start, start + batchSize).map(async (expected) => {
         const info = await lstat(expected.path).catch(() => null);
-        if (info === null) return false;
+        if (info === null) return null;
+        if (expected.recentlyChanged !== true && sameMetadata(expected, info)) return expected;
+        read = true;
         const observed = await entryContent(expected.path, info).catch(() => null);
-        return (
-          observed !== null &&
+        return observed !== null &&
           observed.kind === expected.kind &&
           observed.content === expected.content
-        );
+          ? dependency(expected.path, info, observed.content)
+          : null;
       }),
     );
-    if (!batch.every(Boolean)) return false;
+    for (const entry of batch) {
+      if (entry === null) return null;
+      current.push(entry);
+    }
   }
-  return true;
+  return read ? current : dependencies;
+}
+
+/** Whether every captured entry still has its kind and content. */
+export async function compilerImplementationDependenciesStillMatch(
+  dependencies: CompilerImplementationDependency[],
+): Promise<boolean> {
+  return (await currentImplementationDependencies(dependencies)) !== null;
 }

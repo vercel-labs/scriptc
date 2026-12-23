@@ -4055,8 +4055,11 @@ static ScrStr *insp_backing_buffer(const ScrBytes *b) {
  * limit. Borrows b; +1. */
 static ScrStr *insp_typed_array_body(ScrBytes *b, double recurse, double depth,
                                      ScrDyn *box) {
-  char prefix[48];
-  int pn = snprintf(prefix, sizeof prefix, "%s(%zu) [", scr_bytes_elem_name(b->elem), b->len);
+  char prefix[64];
+  bool buffer = b->is_buffer || (box != NULL && box->buffer);
+  int pn = buffer
+               ? snprintf(prefix, sizeof prefix, "Buffer(%zu) [Uint8Array] [", b->len)
+               : snprintf(prefix, sizeof prefix, "%s(%zu) [", scr_bytes_elem_name(b->elem), b->len);
   /* Named properties follow the elements as `key: value` entries. */
   ScrDyn *props = b->properties;
   size_t nprops = insp_view_property_count(props);
@@ -4067,8 +4070,9 @@ static ScrStr *insp_typed_array_body(ScrBytes *b, double recurse, double depth,
     return ib_take(&out);
   }
   if (recurse > depth) {
-    char tag[32];
-    int n = snprintf(tag, sizeof tag, "[%s]", scr_bytes_elem_name(b->elem));
+    char tag[64];
+    int n = buffer ? snprintf(tag, sizeof tag, "[Buffer [Uint8Array]]")
+                   : snprintf(tag, sizeof tag, "[%s]", scr_bytes_elem_name(b->elem));
     return insp_styled_lit(tag, (size_t)n, INSP_SPECIAL);
   }
   if (insp_hidden_shared_view(b)) return scr_str_new("", 0);
@@ -5341,8 +5345,13 @@ static const char *insp_hidden_refusal(const ScrDyn *d) {
 
 ScrStr *scr_insp_bytes(ScrBytes *b, double recurse, double depth) {
   if (b->is_data_view) return scr_insp_data_view(b, recurse, depth);
-  if (b->is_buffer) return scr_insp_buffer(b);
+  if (b->is_buffer) return g_custom_inspect ? scr_insp_buffer(b) : insp_typed_array_body(b, recurse, depth, NULL);
   return scr_insp_typed_array(b, recurse, depth);
+}
+
+ScrStr *scr_insp_bytes_plain(ScrBytes *b, double recurse, double depth) {
+  if (b->is_data_view) return scr_insp_data_view(b, recurse, depth);
+  return insp_typed_array_body(b, recurse, depth, NULL);
 }
 
 /* Node's URLSearchParams inspector: [Object] past the depth limit, and
@@ -6011,7 +6020,7 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
     case SCR_DYN_BYTES: {
       ScrBytes *b = d->v.bytes;
       if (b->is_data_view) return insp_data_view_body(b, recurse, depth, d);
-      if (d->buffer) {
+      if (d->buffer && g_custom_inspect) {
         /* Buffer-flavored (a stream chunk): Node's <Buffer ..> form. */
         return insp_buffer_body(b, d);
       }

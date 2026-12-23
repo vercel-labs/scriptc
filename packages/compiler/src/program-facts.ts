@@ -1095,6 +1095,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "closed-world",
     "the names the program assigns on the global object; only reads of those names change",
   ),
+  scan(
+    "frontend/lowering/expressions/proxy-sources.ts#proxyTaintedAssignmentSymbols",
+    1,
+    "prefilter",
+    "a file that writes a Proxy-tainted value spells `Proxy`; the walk behind it decides, from the file's syntax tree, which symbols a declaration, an assignment or a call fills with a Proxy identity or a revocable record, and that mark changes only those symbols' storage and the ABI of a parameter they were written to",
+  ),
   decides(
     "frontend/lowering/global-object-writes.ts#globalObjectWrites",
     2,

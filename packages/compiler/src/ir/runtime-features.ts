@@ -138,6 +138,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // process.finalization reports its ExperimentalWarnings through this
   // unit's deferred warning queue.
   "process.finalization",
+  "process.execve",
   "process.emit",
   "process.emitSignal",
   "process.emitError",
@@ -246,6 +247,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // with its bound functions.
   "als.withScope",
   "ar.asyncId",
+  "ar.newEmitter",
   "ar.bind",
   "ar.bindStatic",
   "ar.emitDestroy",
@@ -2525,6 +2527,7 @@ const RUNTIME_FEATURE_RULES = {
       // A native Proxy converts and forwards Get through the invoke unit's
       // Object.prototype table (scr_dyn_inherited_member_hook).
       "dyn.proxyNew",
+      "dyn.proxyRevocable",
       "buffer.prototypeMember",
       "buffer.prototypeObject",
       // scr_webstreams.c calls the iterators ReadableStream.from reads.
@@ -2980,6 +2983,18 @@ const RUNTIME_FEATURE_RULES = {
    * entry point the object model calls stays installed. */
   proxy: rule({
     fns: ["dyn.proxyNew", "global.hostAbsent", "dyn.globalHas"],
+    libCall: (node) => readsGlobalConstructor(node, "Proxy"),
+  }),
+  /** The Proxy runtime implementation (scr_dyn_proxy.c): the handler traps,
+   * typed targets, revocable proxies and the spec invariants. Every
+   * `new Proxy(...)` lowers to dyn.proxyNew, Proxy.revocable to
+   * dyn.proxyRevocable, a read of the constructor as a value builds one
+   * through it, and a computed read of the global object (global.hostAbsent,
+   * dyn.globalHas) could reach the constructor by a name the compiler cannot
+   * see. A program that can reach a proxy links the unit, so `Proxy` is never
+   * undefined where Node has it. */
+  nativeProxy: rule({
+    fns: ["dyn.proxyNew", "dyn.proxyRevocable", "global.hostAbsent", "dyn.globalHas"],
     libCall: (node) => readsGlobalConstructor(node, "Proxy"),
   }),
   /** The URLPattern global: scr_urlpattern.c. A program that only reads the
@@ -3640,6 +3655,11 @@ const RUNTIME_FEATURE_RULES = {
   /** node:zlib's zstd forms: zlib.zstdInstall, which %main calls when the
    * program uses zstd (scr_zstd.c). */
   zstd: rule({ fns: ["zlib.zstdInstall"] }),
+  /** Off-thread fs/promises (scr_fsp_async.c): any fsp.* libCall selects the
+   * raw-syscall job layer. Deferred fsp spellings in an executable still
+   * link it (they keep their sync implementations); a host-loop library
+   * refuses deferred spellings at the allowlist. */
+  fspAsync: rule({ prefixes: ["fsp."] }),
 };
 
 type RuntimeFeatureName = keyof typeof RUNTIME_FEATURE_RULES;
@@ -3656,6 +3676,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     assert: false,
     asyncContext: false,
     proxy: false,
+    nativeProxy: false,
     urlPattern: false,
     webSocket: false,
     asyncHooks: false,
@@ -3706,6 +3727,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     sourceMap: false,
     moduleClass: false,
     fsBytesWrites: false,
+    fspAsync: false,
     fsWatch: false,
     fsUtf8Stream: false,
     fsWatchFile: false,

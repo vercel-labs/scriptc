@@ -152,3 +152,48 @@ test("an explicit super call marks the subclass escaping", async () => {
   const mod = await compileProgram(EXPLICIT_BASE_MAIN, { "stub-guard": CONSTRUCTOR_PACKAGE });
   expect(guardCount(mod)).toBeGreaterThan(0);
 });
+
+const ALIAS_BASE_MAIN = `import { GuardBase } from "stub-guard";
+
+const Base = GuardBase;
+
+class App extends Base {
+  run(): string {
+    return "allowed";
+  }
+}
+
+console.log(new App().run());
+`;
+
+test("a local const alias of a package class still marks the subclass escaping", async () => {
+  // `const Base = GuardBase` names the same constructor, so `new App()` still
+  // runs the package's constructor on the instance and installs its
+  // replacement of `run` through a computed key.
+  const mod = await compileProgram(ALIAS_BASE_MAIN, { "stub-guard": CONSTRUCTOR_PACKAGE });
+  expect(guardCount(mod)).toBeGreaterThan(0);
+});
+
+const LOCAL_BASE_MAIN = `class LocalBase {
+  run(): string {
+    return "base";
+  }
+}
+
+const Base = LocalBase;
+
+class App extends Base {
+  run(): string {
+    return "allowed";
+  }
+}
+
+console.log(new App().run());
+`;
+
+test("a local const alias of a class of this program keeps its direct calls", async () => {
+  // The base is this program's own class, so its code is compiled here: the
+  // alias names no package, and the subclass needs no guard.
+  const mod = await compileProgram(LOCAL_BASE_MAIN);
+  expect(guardCount(mod)).toBe(0);
+});

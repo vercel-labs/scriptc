@@ -749,7 +749,9 @@ export function collectClassMethodMutations(
   /** Whether a class of this program extends a class a package declares: that
    * package's code runs on the subclass's `this` and can replace its methods
    * through a key only the runtime knows, so the instance reaches untyped code
-   * outside this program. A base the checker cannot judge keeps the
+   * outside this program. A local value can stand for the base (`const Base =
+   * AuthBase` names the same constructor), so the heritage is followed through
+   * a `const` binding's initializer. A base the checker cannot judge keeps the
    * conservative answer. */
   const inheritsFromPackage = (cls: ts.ClassDeclaration | ts.ClassExpression): boolean => {
     const base = cls.heritageClauses?.nodes.find(
@@ -758,21 +760,39 @@ export function collectClassMethodMutations(
     if (base === undefined) return false;
     let expression = base.expression;
     if (expression === undefined) return true;
-    while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
     // A heritage the program computes at run time (`extends make()`) names no
     // declaration to read, so it is not a class of this program either.
-    if (!ts.isIdentifier(expression) && !ts.isPropertyAccessExpression(expression)) return true;
-    const symbol = escapeQuery(() => lowerer.checker.getSymbolAtLocation(expression));
-    if (symbol === undefined) return true;
-    const resolved =
-      escapeQuery(() =>
-        (symbol.flags & ts.SymbolFlags.Alias) !== 0
-          ? lowerer.checker.getAliasedSymbol(symbol)
-          : symbol,
-      ) ?? symbol;
-    const declaration = resolved.declarations?.[0];
-    if (declaration === undefined) return true;
-    return npmPackageNameOf(ts.getSourceFileOfNode(declaration).fileName) !== null;
+    for (let hop = 0; hop < 8; hop++) {
+      while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+      const site: ts.Node = expression;
+      if (!ts.isIdentifier(site) && !ts.isPropertyAccessExpression(site)) return true;
+      const symbol = escapeQuery(() => lowerer.checker.getSymbolAtLocation(site));
+      if (symbol === undefined) return true;
+      const resolved =
+        escapeQuery(() =>
+          (symbol.flags & ts.SymbolFlags.Alias) !== 0
+            ? lowerer.checker.getAliasedSymbol(symbol)
+            : symbol,
+        ) ?? symbol;
+      const declaration = resolved.declarations?.[0];
+      if (declaration === undefined) return true;
+      if (npmPackageNameOf(ts.getSourceFileOfNode(declaration).fileName) !== null) return true;
+      // A class or function this program declares is this program's code, not
+      // a package's. Anything else is a binding, and only a `const` names its
+      // initializer's class for good: a `let` the program may reassign, or a
+      // destructured binding, can still hold a package class at the heritage,
+      // so those keep the conservative answer.
+      if (!ts.isVariableDeclaration(declaration)) return false;
+      const list = declaration.parent;
+      if (
+        declaration.initializer === undefined ||
+        !ts.isVariableDeclarationList(list) ||
+        (list.flags & ts.NodeFlags.Const) === 0
+      )
+        return true;
+      expression = declaration.initializer;
+    }
+    return true;
   };
   /** A base-constructor call runs the base class's constructor on the derived
    * `this`, so a subclass of a package's class hands its instance to that

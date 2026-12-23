@@ -299,6 +299,7 @@ typedef enum {
  * moved every tag added since the one before it into the pinned list at the
  * values it had, so this one starts at 137. */
 #define SCR_DYNH_NEW_TAGS(Y) \
+  Y(ASYNC_DISPOSABLE_STACK) \
   Y(WASM_EXCEPTION) \
   Y(WASM_SUSPENDING) /* new WebAssembly.Suspending(fn) (scr_wasm.c) */ \
   Y(WASM_TAG)
@@ -759,7 +760,14 @@ struct ScrDyn {
      * adapter promise otherwise). */
     ScrPromise *promise;
 
-    struct { ScrDyn *target; ScrDyn *handler; } proxy; /* both owned */
+    struct {
+      ScrDyn *target;  /* owned; NULL once revoked */
+      ScrDyn *handler; /* owned; NULL once revoked */
+      /* IsCallable/IsConstructor captured at ProxyCreate, so a revoked
+       * function Proxy keeps typeof "function" (ECMA-262 §28.2.2.1). */
+      unsigned char callable;
+      unsigned char constructible;
+    } proxy;
   } v;
   /* Keep the checked value payload at its established offset: generated
    * native converters read array and object fields directly. */
@@ -1248,6 +1256,8 @@ bool scr_dyn_property_is_enumerable(const ScrDyn *value, const ScrStr *key);
  * and scalar/function/handle sources copy nothing. */
 ScrDyn *scr_dyn_assign(ScrDyn *target, const ScrDyn *src);
 ScrDyn *scr_dyn_copy_data_properties(ScrDyn *target, const ScrDyn *src);
+/* Copies the own enumerable entries of `source` onto `target`, string keys then symbol keys. */
+bool scr_dyn_copy_own_enumerable(ScrDyn *target, const ScrDyn *source);
 ScrDyn *scr_dyn_object_rest(const ScrDyn *source, const ScrDyn *excluded);
 ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src);
 /* scr_dyn_copy_property_descriptors, then a sloppy delete of each of the
@@ -1414,6 +1424,7 @@ ScrDyn *scr_dyn_symbol_key_get(const ScrDyn *value, const ScrDyn *key, bool opti
  * and return NULL with the exception pending. */
 ScrDyn *scr_dyn_using_method(const ScrDyn *value, bool async);
 ScrDyn *scr_dyn_using_dispose(const ScrDyn *method, const ScrDyn *value);
+bool scr_dyn_using_sync_fallback(const ScrDyn *method);
 /* DisposableStack (scr_symbol.c). scr_disposable_stack_new answers a new
  * stack (+1). The use, adopt and defer calls borrow their operands, throw
  * Node's ReferenceError on a disposed stack and Node's TypeError on an
@@ -1425,8 +1436,18 @@ ScrDyn *scr_dyn_using_dispose(const ScrDyn *method, const ScrDyn *value);
 ScrDyn *scr_disposable_stack_new(void);
 bool scr_disposable_stack_is(const ScrDyn *value);
 bool scr_disposable_stack_use(const ScrDyn *stack, const ScrDyn *value);
+bool scr_disposable_callable(const ScrDyn *value);
 bool scr_disposable_stack_use_callback(const ScrDyn *stack, const ScrDyn *value, const ScrDyn *dispose);
 bool scr_disposable_stack_adopt(const ScrDyn *stack, const ScrDyn *value, const ScrDyn *on_dispose);
+ScrDyn *scr_async_disposable_stack_new(void);
+bool scr_async_disposable_stack_is(const ScrDyn *value);
+bool scr_async_disposable_stack_use(const ScrDyn *stack, const ScrDyn *value);
+bool scr_async_disposable_stack_use_callback(const ScrDyn *stack, const ScrDyn *value,
+                                             const ScrDyn *dispose);
+bool scr_async_disposable_stack_use_fallback(const ScrDyn *stack, const ScrDyn *value,
+                                             const ScrDyn *dispose);
+bool scr_async_disposable_stack_adopt(const ScrDyn *stack, const ScrDyn *value,
+                                      const ScrDyn *on_dispose);
 void scr_dyn_symbol_key_set(ScrDyn *value, ScrDyn *key, ScrDyn *stored);
 /* scr_dyn_obj_set_field for a symbol-keyed field of a class instance's
  * view: replaces the value whatever the attributes copied into the view.
@@ -1721,6 +1742,9 @@ ScrDyn *scr_dyn_own_descriptor(const ScrDyn *value, const ScrStr *key);
 void scr_dyn_proxy_set(ScrDyn *proxy, ScrStr *key, ScrDyn *value);
 void scr_dyn_proxy_delete(ScrDyn *proxy, const ScrStr *key);
 void scr_dyn_proxy_unsupported(const char *operation);
+/* Node's TypeError for an operation on a revoked Proxy: "Cannot perform
+ * '<operation>' on a proxy that has been revoked". */
+void scr_dyn_proxy_revoked(const char *operation);
 /* Retains the native view, preserving identity and its shared backing
  * allocation across the checked-dynamic boundary. Borrows b. */
 ScrDyn *scr_dyn_new_bytes(const ScrBytes *b);
@@ -3506,6 +3530,11 @@ ScrDyn *scr_dyn_thenable_function(const ScrDyn *value, const ScrDyn *reader);
 /* Native predicates for typed reference capsules and boxed errors. */
 bool scr_dyn_ref_typeof_is(const ScrDyn *d, const char *name);
 bool scr_dyn_ref_is_array(const ScrDyn *d);
+/* ECMA-262 IsArray, following a Proxy target chain (a revoked Proxy throws). */
+bool scr_dyn_is_array(const ScrDyn *d);
+/* ECMA-262 Proxy.revocable: a fresh proxy and its revoke function, as a
+ * checked-dynamic { proxy, revoke } object. */
+ScrDyn *scr_dyn_proxy_revocable(const ScrDyn *target, const ScrDyn *handler);
 bool scr_dyn_ref_is_error(const ScrDyn *d);
 bool scr_dyn_is_nullish(const ScrDyn *d);
 

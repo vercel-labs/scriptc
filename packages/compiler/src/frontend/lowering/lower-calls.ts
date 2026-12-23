@@ -1,5 +1,6 @@
 import { declIterationSource } from "./decl-iteration.js";
 import { lowerHistogramStatsMethodCall } from "./builtins/histogram-stats.js";
+import { lowerEventEmitterAsyncResourceMethodCall } from "./builtins/async-context.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import { reboundRequireBindingOf } from "./rebindable-requires.js";
 import { voidTruthinessNeedsRuntimeValue } from "../tsc-codes.js";
@@ -76,6 +77,7 @@ import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
 import { nodeApiCalleeOf } from "../node-api-import.js";
+import { fsDirCalleeOf, type FsDirMember } from "../fs-dir-import.js";
 import {
   islandArgument,
   lowerIslandSuperCall,
@@ -98,6 +100,7 @@ import {
   lowerFsStreamMethodCall,
 } from "./builtins/fs-streams.js";
 import * as ts from "../ts7/adapter.js";
+import { lowerNativeProxyRevocable } from "./expressions/native-proxy.js";
 import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import {
   isZlibStreamMember,
@@ -163,7 +166,7 @@ import {
   RUNTIME_EMITTER_CLASS,
 } from "../../ir/ir.js";
 import { lowerProtocolMethodCall } from "./class-protocol-dispatch.js";
-import { MUTABLE_BUFFER_MEMBERS } from "./buffers.js";
+import { MUTABLE_BUFFER_MEMBERS, transferArgMayCarryBuffer } from "./buffers.js";
 import { isJsSourceFile, isNodeEsmFile, locOf, requireSpecOf } from "../program.js";
 import { isPackageShimFile, isShimIntrinsicName } from "../package-shims.js";
 import { lowerJsonRequireCall } from "./json-require.js";
@@ -1166,6 +1169,18 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     if (object) return object;
   }
 
+  // Proxy.revocable(target, handler): the same argument lowering as
+  // `new Proxy`, answered as a checked-dynamic { proxy, revoke } object.
+  if (
+    ts.isPropertyAccessExpression(expr.expression) &&
+    expr.expression.name.text === "revocable" &&
+    ts.isIdentifier(expr.expression.expression) &&
+    expr.expression.expression.text === "Proxy" &&
+    lowerer.isStdlibGlobal(expr.expression.expression, "Proxy")
+  ) {
+    return lowerNativeProxyRevocable(lowerer, expr);
+  }
+
   // `EventEmitter.call(this)` in a constructor function: the untyped
   // EventEmitter constructor initializes the receiver.
   const builtinClassCall = lowerBuiltinClassCall(lowerer, expr);
@@ -1201,6 +1216,12 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   {
     const codeGeneration = codeGenerationCalleeOf(lowerer, expr.expression);
     if (codeGeneration !== null) return lowerCodeGenerationCall(lowerer, expr, codeGeneration);
+  }
+  // @scriptc/fs-dir: descriptor-relative filesystem calls the compiler owns
+  // (fs-dir-import.ts). The module is internal; its Node.js body never runs.
+  {
+    const dir = fsDirCalleeOf(lowerer.program, expr.expression);
+    if (dir !== null) return lowerFsDirCall(lowerer, expr, dir, loc);
   }
   // @scriptc/node call/callSync: a call into the Node island helper
   // (lower-node-island.ts).
@@ -2562,6 +2583,18 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           loc,
         };
       }
+    }
+  }
+  {
+    const wrapped = withoutParenthesesTypeWrappers(expr.expression);
+    if (
+      wrapped !== expr.expression &&
+      ts.isPropertyAccessExpression(wrapped) &&
+      !wrapped.questionDotToken &&
+      lowerer.stdlibGlobalMember(wrapped, "process") === "execve"
+    ) {
+      const viaProcess = lowerer.lowerProcessMethodCall(expr, wrapped);
+      if (viaProcess) return viaProcess;
     }
   }
   if (ts.isPropertyAccessExpression(expr.expression)) {
@@ -7809,29 +7842,7 @@ function transferListMayCarryBuffer(
   /* Lowering also dispatches synthesized postMessage calls whose argument
    * list may be shorter than the node's; only a real second argument can
    * name a transfer list. */
-  const transferArg = call.arguments.nodes[1];
-  if (transferArg === undefined) return false;
-  const skip = (node: ts.Expression): ts.Expression => {
-    let current = node;
-    while (
-      ts.isParenthesizedExpression(current) ||
-      ts.isAsExpression(current) ||
-      ts.isNonNullExpression(current)
-    )
-      current = current.expression;
-    return current;
-  };
-  const list = skip(transferArg);
-  if (list.kind === ts.SyntaxKind.NullKeyword) return false;
-  if (ts.isIdentifier(list) && list.text === "undefined") return false;
-  if (!ts.isArrayLiteralExpression(list)) return true;
-  for (const element of list.elements.nodes) {
-    const value = skip(element);
-    if (ts.isSpreadElement(value)) return true;
-    const symbol = lowerer.typeOf(value)?.getSymbol?.();
-    if (symbol === undefined || ts.symbolName(symbol) !== "MessagePort") return true;
-  }
-  return false;
+  return transferArgMayCarryBuffer(lowerer, call.arguments.nodes[1]);
 }
 
 /** A postMessage reached through a computed key (`port["postMessage"](...)`)
@@ -15672,6 +15683,10 @@ function lowerObjectMethodCallOn(
     const stream = lowerStreamMethodCall(lowerer, call, access, info);
     if (stream) return stream;
   }
+  if (!found) {
+    const asyncDestroy = lowerEventEmitterAsyncResourceMethodCall(lowerer, call, access);
+    if (asyncDestroy !== null) return asyncDestroy;
+  }
   // The EventEmitter surface: API-named calls on emitter-rooted
   // receivers lower through the emitter spoke (subclass members with
   // these names are fenced at collection, so `found` never shadows).
@@ -17293,4 +17308,42 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
     type: DYN,
     loc,
   };
+}
+
+/** `@scriptc/fs-dir` calls: the descriptor is evaluated first, then the name,
+ *  and the runtime call takes them in that order. `mode` is Node's 0o666
+ *  default when the program leaves it out. */
+function lowerFsDirCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  member: FsDirMember,
+  loc: SrcLoc,
+): IrExpr {
+  const args = call.arguments.nodes;
+  const dirOf = (index: number): IrExpr => lowerer.lowerExprExpecting(args[index]!, F64);
+  const textOf = (index: number): IrExpr => lowerer.lowerExprExpecting(args[index]!, STRING);
+  switch (member) {
+    case "openDirNoFollow":
+      return { kind: "libCall", fn: "fs.dirOpenNoFollow", args: [textOf(0)], type: F64, loc };
+    case "openChild":
+      return {
+        kind: "libCall",
+        fn: "fs.dirOpenChild",
+        args: [dirOf(0), textOf(1), dirOf(2), args.length > 3 ? dirOf(3) : numLit(0o666, loc)],
+        type: F64,
+        loc,
+      };
+    case "names": {
+      const type: IrType = { kind: "array", elem: STRING };
+      return { kind: "libCall", fn: "fs.dirNames", args: [dirOf(0)], type, loc };
+    }
+    case "childKind":
+      return {
+        kind: "libCall",
+        fn: "fs.dirChildKind",
+        args: [dirOf(0), textOf(1)],
+        type: F64,
+        loc,
+      };
+  }
 }

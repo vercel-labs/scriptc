@@ -64,6 +64,15 @@ const available =
  * object. */
 const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
   "scr_builtin_values.c -> scr_symbol.c": ["scr_dyn_new_symbol", "scr_sym_new", "scr_sym_release"],
+  // assert.eqSym lives in this unit so it can render symbols; only that
+  // libCall reaches the equality assemblers scr_assert_eq_sym throws
+  // through, and the assert switch selects scr_assert.c with it.
+  "scr_symbol.c -> scr_assert.c": [
+    "scr_assert_eq_fail",
+    "scr_assert_eq_operator",
+    "scr_assert_neq_fail",
+    "scr_assert_record",
+  ],
   "scr_dyn_builtin_stream.c -> scr_stream_dyn.c": ["scr_stream_dyn_native"],
   // sqlite.backup is the only function of the unit that mints a promise
   // (scr_dyn_new_promise). Its section is dropped from every program that
@@ -147,6 +156,10 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
     "scr_warning_new",
   ],
   "scr_stream.c -> scr_stream_ops.c": ["scr_stream_from_dyn_iter"],
+  // The rejected rendering reads the promise's reason back as a checked
+  // value; the promise inspector that calls it is emitted only for a
+  // promise type, whose program selects the dyn-async unit with it.
+  "scr_inspect.c -> scr_async_dyn.c": ["scr_promise_reason_dyn"],
   // A failing test's message: every test.* call selects the inspect unit,
   // and a held TestContext type reaches neither. The custom-inspector retry
   // renders through the same functions the message does.
@@ -159,6 +172,9 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
   // The module tables the compiler emits into a program that uses
   // WebAssembly (backend/llvm/wasm-modules.ts).
   "scr_wasm.c -> (the program)": ["scr_wasm_registry", "scr_wasm_untranslated"],
+  // The streaming body bounds itself by the largest module those same
+  // tables list, so it names the registry every wasm program emits.
+  "scr_wasm_streaming.c -> (the program)": ["scr_wasm_registry"],
   "scr_webstreams.c -> scr_inspect.c": ["scr_insp_dyn_format_s"],
 };
 

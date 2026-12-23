@@ -100,7 +100,10 @@ export interface EarlyExecutableNativeFeatures {
   /** A function's inherited member shadowed by an own data property:
    * SCR_FN_MEMBER_PROPS. */
   fnMemberProps?: boolean;
+  /** The Proxy build of scr_json.c (scr_dyn_proxy.c). */
+  nativeProxy?: boolean;
   fsBytesWrites?: boolean;
+  fspAsync?: boolean;
   strdecDyn?: boolean;
   processExtras?: boolean;
   /** Error-taking write completion callbacks: SCR_STREAM_WRITE_ERRORS. */
@@ -317,6 +320,9 @@ export interface EarlyExecutableCacheOptions {
   /** The dev build's debug info: line tables or locals too. Omitted is the
    * default, line tables. */
   debugInfo?: "full" | "line-tables";
+  /** Omitted unless --strict is set: strict mode's own diagnostics (SC6107)
+   * make its result a different build, so it is its own cache entry. */
+  strict?: true;
   /** Omitted unless --static is set. */
   staticLink?: true;
   /** Omitted for the default Windows console subsystem. */
@@ -551,6 +557,7 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     ...optimizationKeyParts(options.optimization),
     ...(options.debugInfo === undefined ? [] : [`debug-info:${options.debugInfo}`]),
     ...(options.strip ? ["strip"] : []),
+    ...(options.strict ? ["strict"] : []),
     ...(options.staticLink ? ["static-link"] : []),
     ...(options.windowsSubsystem === "gui" ? ["windows-subsystem-gui"] : []),
     ...(options.detachedExit ? ["detached-exit"] : []),
@@ -614,6 +621,7 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
   for (const part of optimizationKeyParts(options.optimization)) hash.update(`${part}\0`);
   if (options.debugInfo !== undefined) hash.update(`debug-info:${options.debugInfo}\0`);
   if (options.strip) hash.update("strip\0");
+  if (options.strict) hash.update("strict\0");
   if (options.staticLink) hash.update("static-link\0");
   if (options.windowsSubsystem === "gui") hash.update("windows-subsystem-gui\0");
   if (options.detachedExit) hash.update("detached-exit\0");

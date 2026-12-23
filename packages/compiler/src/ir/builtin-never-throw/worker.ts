@@ -10,4 +10,5 @@ export const workerNeverThrow: readonly IrLibFn[] = [
   // object, made once per Worker; a handle of another class reads undefined,
   // and running out of memory ends the process.
   "worker.performance",
+  "worker.postMessageToThread",
 ];

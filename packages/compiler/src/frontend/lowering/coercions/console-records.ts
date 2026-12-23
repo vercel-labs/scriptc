@@ -32,6 +32,32 @@ import { isJsSourceFile } from "../../program.js";
 import { keyedHelperName } from "../stable-names.js";
 import { PoisonError, type Lowerer } from "../lowerer.js";
 
+export const CONSOLE_STORED_MEMBERS: ReadonlySet<string> = new Set([
+  "log",
+  "info",
+  "debug",
+  "warn",
+  "error",
+  "dir",
+  "dirxml",
+  "time",
+  "timeEnd",
+  "timeLog",
+  "trace",
+  "assert",
+  "clear",
+  "count",
+  "countReset",
+  "group",
+  "groupCollapsed",
+  "groupEnd",
+  "table",
+  "profile",
+  "profileEnd",
+  "timeStamp",
+  "createTask",
+]);
+
 /** The console members that are function values (scr_console_native.c):
  * each formats its arguments with util.format and writes one line. */
 export const CONSOLE_VALUE_MEMBERS: ReadonlySet<string> = new Set([
@@ -247,13 +273,13 @@ export function fenceConsoleMemberValue(
   member: string,
   node: ts.Expression | ts.BindingElement,
 ): void {
-  if (!CONSOLE_KEYS.has(member) || CONSOLE_VALUE_MEMBERS.has(member)) return;
+  if (!CONSOLE_KEYS.has(member) || CONSOLE_STORED_MEMBERS.has(member)) return;
   if (isJsSourceFile(ts.getSourceFileOfNode(node))) return;
   if (!ts.isBindingElement(node) && isTestedOnly(node)) return;
   lowerer.noLowering(
     `console.${member} as a value`,
     node,
-    `console's log, info, debug, warn and error are function values; call console.${member} directly, or keep a function that does, such as (...args: unknown[]) => console.${member}(...args)`,
+    `console.${member} has no lowering: keep one of the console methods (log, table, dir, …) instead`,
   );
 }
 

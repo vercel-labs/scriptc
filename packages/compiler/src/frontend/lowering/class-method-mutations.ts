@@ -746,6 +746,25 @@ export function collectClassMethodMutations(
       enclosing = enclosing.parent;
     return enclosing;
   };
+  /** The declaration a destructuring pattern's binding takes its value from:
+   * the property of the pattern's own initializer (`const { Base } = pkg`
+   * binds `pkg.Base`). An array pattern, a pattern without an initializer, or
+   * a property the checker cannot name has no declaration to follow, and the
+   * caller keeps the conservative answer. */
+  const destructuredPropertyDeclaration = (binding: ts.BindingElement): ts.Node | undefined => {
+    const pattern = binding.parent;
+    if (pattern === undefined || ts.isArrayBindingPattern(pattern)) return undefined;
+    const owner = pattern.parent;
+    if (owner === undefined || !ts.isVariableDeclaration(owner)) return undefined;
+    const initializer = owner.initializer;
+    if (initializer === undefined) return undefined;
+    const property = binding.propertyName ?? binding.name;
+    if (!ts.isIdentifier(property) && !ts.isStringLiteral(property)) return undefined;
+    const type = escapeQuery(() => lowerer.checker.getTypeAtLocation(initializer));
+    if (type === undefined) return undefined;
+    const symbol = escapeQuery(() => lowerer.checker.getPropertyOfType(type, property.text));
+    return symbol?.declarations?.[0];
+  };
   /** Whether a class of this program extends a class a package declares: that
    * package's code runs on the subclass's `this` and can replace its methods
    * through a key only the runtime knows, so the instance reaches untyped code
@@ -774,14 +793,23 @@ export function collectClassMethodMutations(
             ? lowerer.checker.getAliasedSymbol(symbol)
             : symbol,
         ) ?? symbol;
-      const declaration = resolved.declarations?.[0];
+      let declaration: ts.Node | undefined = resolved.declarations?.[0];
+      // A destructured binding reads its value out of the pattern's
+      // initializer (`const { Base } = pkg` names the constructor
+      // `pkg.Base` does), so the walk continues at that property's
+      // declaration. A pattern the checker cannot open keeps the
+      // conservative answer rather than passing for this program's code.
+      for (let unwrap = 0; unwrap < 8 && declaration !== undefined; unwrap++) {
+        if (!ts.isBindingElement(declaration)) break;
+        declaration = destructuredPropertyDeclaration(declaration);
+      }
       if (declaration === undefined) return true;
       if (npmPackageNameOf(ts.getSourceFileOfNode(declaration).fileName) !== null) return true;
       // A class or function this program declares is this program's code, not
       // a package's. Anything else is a binding, and only a `const` names its
-      // initializer's class for good: a `let` the program may reassign, or a
-      // destructured binding, can still hold a package class at the heritage,
-      // so those keep the conservative answer.
+      // initializer's class for good: a `let` the program may reassign can
+      // still hold a package class at the heritage, so those keep the
+      // conservative answer.
       if (!ts.isVariableDeclaration(declaration)) return false;
       const list = declaration.parent;
       if (

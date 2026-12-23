@@ -197,3 +197,49 @@ test("a local const alias of a class of this program keeps its direct calls", as
   const mod = await compileProgram(LOCAL_BASE_MAIN);
   expect(guardCount(mod)).toBe(0);
 });
+
+const DESTRUCTURED_BASE_MAIN = `import * as guard from "stub-guard";
+
+const { GuardBase: Base } = guard;
+
+class App extends Base {
+  run(): string {
+    return "allowed";
+  }
+}
+
+console.log(new App().run());
+`;
+
+test("a destructured alias of a package class still marks the subclass escaping", async () => {
+  // `const { GuardBase: Base } = guard` binds the namespace's own export, so
+  // the base is the package's constructor even though no `const` the walk
+  // follows by name names it: `new App()` runs that constructor on the
+  // instance, which installs a replacement of `run` through a computed key.
+  const mod = await compileProgram(DESTRUCTURED_BASE_MAIN, { "stub-guard": CONSTRUCTOR_PACKAGE });
+  expect(guardCount(mod)).toBeGreaterThan(0);
+});
+
+const LOCAL_DESTRUCTURED_MAIN = `class LocalBase {
+  run(): string {
+    return "base";
+  }
+}
+
+const { Base } = { Base: LocalBase };
+
+class App extends Base {
+  run(): string {
+    return "allowed";
+  }
+}
+
+console.log(new App().run());
+`;
+
+test("a destructured alias of a class of this program keeps its direct calls", async () => {
+  // The pattern reads a property this program's own object literal holds, so
+  // the walk still reaches the local class and the subclass needs no guard.
+  const mod = await compileProgram(LOCAL_DESTRUCTURED_MAIN);
+  expect(guardCount(mod)).toBe(0);
+});

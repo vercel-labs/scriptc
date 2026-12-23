@@ -7,6 +7,7 @@ import { lowerWrapperNew } from "./primitive-wrappers.js";
 import {
   lowerAsyncLocalStorageOptions,
   lowerAsyncResourceConstruction,
+  lowerEventEmitterAsyncResourceConstruction,
 } from "./builtins/async-context.js";
 import { shapeOverlayAnnotated } from "../shape-inference/index.js";
 import {
@@ -316,6 +317,11 @@ import {
 } from "./class-method-values.js";
 import { identifierReadSymbol } from "./surfaces.js";
 import { classStaticsSubtreeReadable } from "./class-static-tables.js";
+import {
+  staticFieldReadValue,
+  staticOwnOwners,
+  staticOwnUpdatesBelow,
+} from "./static-own-properties.js";
 
 export function returnsOnlyThis(member: ts.MethodDeclaration): boolean {
   const body = member.body;
@@ -2133,18 +2139,30 @@ export function builtinEmitterInfoOf(
     return null;
   }
   if (ts.symbolName(symbol) !== "EventEmitter") return null;
-  const declared = symbol.declarations.some((d) => {
-    if (!ts.isClassDeclaration(d) && !ts.isInterfaceDeclaration(d)) return false;
-    let node: ts.Node | undefined = d.parent;
-    while (node) {
-      if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
-        return node.name.text === "events" || node.name.text === "node:events";
-      }
-      node = node.parent;
-    }
-    return false;
-  });
+  const declared = symbol.declarations.some(
+    (d) => (ts.isClassDeclaration(d) || ts.isInterfaceDeclaration(d)) && declaredInEventsModule(d),
+  );
   return declared ? (lowerer.classes.get(RUNTIME_EMITTER_CLASS) ?? null) : null;
+}
+
+function declaredInEventsModule(declaration: ts.Declaration): boolean {
+  let node: ts.Node | undefined = declaration.parent;
+  while (node) {
+    if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
+      return node.name.text === "events" || node.name.text === "node:events";
+    }
+    node = node.parent;
+  }
+  return false;
+}
+
+export function isEventEmitterAsyncResourceSymbol(
+  lowerer: Lowerer,
+  symbol: ts.Symbol | null | undefined,
+): boolean {
+  if (!symbol || !lowerer.isStdlibSymbol(symbol)) return false;
+  if (ts.symbolName(symbol) !== "EventEmitterAsyncResource") return false;
+  return symbol.declarations.some((d) => ts.isClassDeclaration(d) && declaredInEventsModule(d));
 }
 
 /** The builtin error ClassInfo a VALUE symbol refers to (`new Error`,
@@ -3159,6 +3177,12 @@ export function collectClassShapeInner(
           base = globalError;
           continue;
         }
+        if (isEventEmitterAsyncResourceSymbol(lowerer, resolved))
+          lowerer.unsupported(
+            "SC1090",
+            t,
+            "extending EventEmitterAsyncResource (construct one directly and forward its members, or keep one in a field)",
+          );
         const emitterBase = lowerer.builtinEmitterInfoOf(resolved);
         const streamBaseNs = builtinStreamInfoOf(lowerer, resolved);
         if (emitterBase || streamBaseNs) {
@@ -3409,6 +3433,12 @@ export function collectClassShapeInner(
           "extending SuppressedError (extend Error and keep error and suppressed in fields)",
         );
       }
+      if (isEventEmitterAsyncResourceSymbol(lowerer, symbol))
+        lowerer.unsupported(
+          "SC1090",
+          t,
+          "extending EventEmitterAsyncResource (construct one directly and forward its members, or keep one in a field)",
+        );
       const named =
         (symbol && lowerer.classBySymbol.get(symbol)) ??
         lowerer.builtinErrorInfoOf(symbol) ??
@@ -8480,7 +8510,13 @@ export function lowerStaticSuperRead(
   }
   const found = accessor ? null : findStaticOn(lowerer, context.base, name);
   if (found?.field !== undefined)
-    return { kind: "varRef", localId: found.field.globalId, type: found.field.type, loc };
+    return staticFieldReadValue(
+      lowerer,
+      context.base,
+      name,
+      { declarer: found.declarer, field: found.field },
+      loc,
+    );
   lowerer.unsupported(
     "SC1090",
     expr,
@@ -9061,12 +9097,13 @@ export function lowerClassStaticRead(
     if (viaGetter) return viaGetter;
   }
   if (found?.field !== undefined) {
-    const value: IrExpr = {
-      kind: "varRef",
-      localId: found.field.globalId,
-      type: found.field.type,
+    const value = staticFieldReadValue(
+      lowerer,
+      info,
+      name,
+      { declarer: found.declarer, field: found.field },
       loc,
-    };
+    );
     // A widened field holds the value the program wrote, which the
     // annotation does not describe; narrowing to the annotation would
     // convert it back.
@@ -10843,12 +10880,42 @@ export function lowerClassValueProperty(
   // values all carry a complete table qualifies — everywhere else the
   // checks below keep their diagnostics rather than answer `undefined` for
   // a member the table does not hold.
+  const anyTyped =
+    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  const staticClassName = ts.isIdentifier(recvNode) || recvNode.kind === ts.SyntaxKind.ThisKeyword;
+  if (
+    info &&
+    anyTyped &&
+    storedMember?.field !== undefined &&
+    (staticOwnUpdatesBelow(lowerer, info, member) ||
+      (!staticClassName &&
+        staticOwnOwners(lowerer, info, storedMember.declarer, member).length > 0))
+  ) {
+    lowerer.unsupported(
+      "SC1090",
+      expr,
+      `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
+    );
+  }
   if (
     info &&
     !privateName &&
-    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
-    classStaticsSubtreeReadable(lowerer, info)
+    anyTyped &&
+    storedMember?.field !== undefined &&
+    !staticShadowBelow(info, member) &&
+    staticClassName
   )
+    return lowerer.coerceToExpected(
+      staticFieldReadValue(
+        lowerer,
+        info,
+        member,
+        { declarer: storedMember.declarer, field: storedMember.field },
+        loc,
+      ),
+      DYN,
+    );
+  if (info && !privateName && anyTyped && classStaticsSubtreeReadable(lowerer, info))
     return {
       kind: "dynKeyGet",
       value: lowerer.lowerExprExpecting(expr.expression, DYN),
@@ -10963,12 +11030,20 @@ export function lowerClassValueProperty(
     );
   }
   if (found.field !== undefined) {
-    const value: IrExpr = {
-      kind: "varRef",
-      localId: found.field.globalId,
-      type: found.field.type,
+    if (staticOwnUpdatesBelow(lowerer, info, member)) {
+      lowerer.unsupported(
+        "SC1090",
+        expr,
+        `reading the static member '${member}' through a class value (a subclass of '${info.def.name.replace(/^%|^%m\d+\./, "")}' updates it through a class name, so the runtime class decides which counter answers)`,
+      );
+    }
+    const value = staticFieldReadValue(
+      lowerer,
+      info,
+      member,
+      { declarer: found.declarer, field: found.field },
       loc,
-    };
+    );
     return found.field.runtimeOptional ? value : lowerer.maybeNarrow(value, expr);
   }
   return staticMethodValue(lowerer, found.declarer, member, found.method, expr, loc);
@@ -15102,6 +15177,8 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
       memberSym && memberSym.flags & ts.SymbolFlags.Alias
         ? lowerer.checker.getAliasedSymbol(memberSym)
         : memberSym;
+    if (isEventEmitterAsyncResourceSymbol(lowerer, resolved))
+      return lowerEventEmitterAsyncResourceConstruction(lowerer, expr, loc);
     const emitterInfo = lowerer.builtinEmitterInfoOf(resolved);
     if (emitterInfo) {
       if ((expr.arguments?.nodes ?? []).length > 0) {
@@ -15487,6 +15564,8 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
     // `new EventEmitter()`: the runtime-provided emitter constructs
     // through one libCall. Zero arguments — the options bag
     // (@types/node's captureRejections) has no lowering.
+    if (isEventEmitterAsyncResourceSymbol(lowerer, symbol))
+      return lowerEventEmitterAsyncResourceConstruction(lowerer, expr, loc);
     const emitterInfo = lowerer.builtinEmitterInfoOf(symbol);
     if (emitterInfo) {
       if ((expr.arguments?.nodes ?? []).length > 0) {

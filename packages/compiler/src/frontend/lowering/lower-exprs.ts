@@ -13,6 +13,7 @@ import {
   arrayRootOf,
 } from "./builtins/array-classes.js";
 import { keyedHelperName } from "./stable-names.js";
+import { knownDictionaryWrite, lowerKnownDictionaryWriteValue } from "./dict-writes.js";
 import {
   isNewTarget,
   lowerNewTarget,
@@ -3477,8 +3478,26 @@ export function dynMemberReference(
   target: ts.ElementAccessExpression | ts.PropertyAccessExpression,
   recv: IrExpr,
   loc: SrcLoc,
+  /** A constant name whose write takes the static dictionary tier. */
+  dictName: string | null = null,
 ): { stmts: IrStmt[]; store: (stored: IrExpr) => IrStmt } {
   const receiver = lowerer.declareHiddenLocal("%setReceiver", DYN);
+  if (dictName !== null)
+    return {
+      stmts: [{ kind: "varDecl", localId: receiver.id, init: recv, loc }],
+      store: (stored) => ({
+        kind: "exprStmt",
+        expr: lowerKnownDictionaryWriteValue(
+          lowerer,
+          target.expression,
+          varRef(receiver.id, DYN, loc),
+          dictName,
+          stored,
+          loc,
+        ),
+        loc,
+      }),
+    };
   const boxedKey = ts.isElementAccessExpression(target)
     ? lowerer.lowerExprExpecting(target.argumentExpression, DYN)
     : lowerer.coerceToExpected({ kind: "strLit", value: target.name.text, type: STRING, loc }, DYN);
@@ -3554,7 +3573,16 @@ export function lowerDynMemberStore(
   recv: IrExpr,
   lowerRaw: () => IrExpr,
 ): IrExpr {
-  const reference = dynMemberReference(lowerer, target, recv, loc);
+  const constantName = ts.isPropertyAccessExpression(target)
+    ? target.name.text
+    : ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)
+      ? target.argumentExpression.text
+      : null;
+  const dictName =
+    constantName !== null && knownDictionaryWrite(lowerer, target.expression, valueNode)
+      ? constantName
+      : null;
+  const reference = dynMemberReference(lowerer, target, recv, loc, dictName);
   const raw = lowerRaw();
   const value: IrExpr =
     raw.type.kind === "void"

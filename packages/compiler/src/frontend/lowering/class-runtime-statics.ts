@@ -249,15 +249,29 @@ export function reflectiveStaticPath(info: ClassInfo, declarer: ClassInfo | null
   return false;
 }
 
-/** The classes whose statics live in a table that reflection mutates, by
- * name. Built once per lowering pass: a read or call asks this instead of
- * scanning every class, and the answer is empty in a program that reflects
- * on no class's statics. */
-function reflectiveStaticClassNames(lowerer: Lowerer): ReadonlySet<string> {
-  if (lowerer.reflectiveStaticClassNames !== null) return lowerer.reflectiveStaticClassNames;
+/** The classes that hold a reflective class in their subtree: the reflective
+ * class itself, every base above it, and every generic family those belong
+ * to — exactly the classes `isSubclassOf` would answer yes for. Built once per
+ * lowering pass by walking up from each reflective class, so a read or call
+ * answers with one set lookup instead of a walk of the whole class graph per
+ * question, which made a program of N reflective subclasses and N reads cost
+ * N² walks. Empty in a program that reflects on no class's statics. */
+function reflectiveSubclassOwners(lowerer: Lowerer): ReadonlySet<string> {
+  if (lowerer.reflectiveStaticSubtree !== null) return lowerer.reflectiveStaticSubtree;
   const names = new Set<string>();
-  for (const [name, info] of lowerer.classes) if (info.reflectiveStatics) names.add(name);
-  lowerer.reflectiveStaticClassNames = names;
+  for (const [name, info] of lowerer.classes) {
+    if (!info.reflectiveStatics) continue;
+    for (
+      let current: ClassInfo | undefined = lowerer.classes.get(name);
+      current;
+      current = current.base ?? undefined
+    ) {
+      names.add(current.def.name);
+      for (let family = current.genericInstance?.family; family; family = family.base ?? undefined)
+        names.add(family.def.name);
+    }
+  }
+  lowerer.reflectiveStaticSubtree = names;
   return names;
 }
 
@@ -272,7 +286,5 @@ export function classValueStaticReadsLiveTable(
   declarer: ClassInfo | null,
 ): boolean {
   if (reflectiveStaticPath(info, declarer)) return true;
-  for (const name of reflectiveStaticClassNames(lowerer))
-    if (name !== info.def.name && lowerer.isSubclassOf(name, info.def.name)) return true;
-  return false;
+  return reflectiveSubclassOwners(lowerer).has(info.def.name);
 }

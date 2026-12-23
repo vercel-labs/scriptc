@@ -17221,40 +17221,56 @@ export function reflectedClassTargets(lowerer: Lowerer): {
   const types = new Set<ts.Type>();
   const symbols = new Set<ts.Symbol>();
   let unjudged = false;
-  /** Every symbol a target's const-alias chain runs through, by the symbol the
-   * walk starts at. Two targets that share a chain tail, and a program whose
-   * blocks repeat one alias, asked the checker for the same links again: the
-   * census walks the whole program, so the chain is remembered per symbol. */
-  const aliasChains = new Map<ts.Symbol, readonly ts.Symbol[]>();
-  const aliasChainOf = (start: ts.Symbol): readonly ts.Symbol[] => {
-    const cached = aliasChains.get(start);
+  /** The next link of a symbol's const-alias chain, worked out once per symbol.
+   * The checker resolves an alias and finds the const's declaration, and two
+   * targets whose chains share a tail — the usual shape, one class reached
+   * through a chain of aliases — asked for those links again for every target,
+   * which made a program of N aliased targets cost N² checker calls. The chain
+   * itself is walked per target, but each link is a map lookup. */
+  const aliasNext = new Map<ts.Symbol, ts.Symbol | null>();
+  const aliasStep = (sym: ts.Symbol): ts.Symbol | null => {
+    const cached = aliasNext.get(sym);
     if (cached !== undefined) return cached;
-    const chain: ts.Symbol[] = [];
-    const seen = new Set<ts.Symbol>();
-    let sym: ts.Symbol | undefined = start;
-    while (sym !== undefined && !seen.has(sym)) {
-      seen.add(sym);
-      if ((sym.flags & ts.SymbolFlags.Alias) !== 0) sym = lowerer.checker.getAliasedSymbol(sym);
-      chain.push(sym);
-      const alias = sym.declarations?.find(
-        (d): d is ts.VariableDeclaration =>
-          ts.isVariableDeclaration(d) && d.initializer !== undefined,
-      );
-      if (alias === undefined || alias.initializer === undefined) break;
-      let init = alias.initializer;
-      while (
-        ts.isParenthesizedExpression(init) ||
-        ts.isAsExpression(init) ||
-        ts.isNonNullExpression(init) ||
-        ts.isSatisfiesExpression(init) ||
-        ts.isTypeAssertion(init)
-      )
-        init = init.expression;
-      if (!ts.isIdentifier(init)) break;
-      sym = lowerer.checker.getSymbolAtLocation(init);
+    reflectedAliasSteps++;
+    let next = sym;
+    if ((next.flags & ts.SymbolFlags.Alias) !== 0) next = lowerer.checker.getAliasedSymbol(next);
+    /* The symbol an alias names is part of the chain: the class value is the
+     * import, its target and every const between. */
+    if (next !== sym) {
+      aliasNext.set(sym, next);
+      return next;
     }
-    aliasChains.set(start, chain);
-    return chain;
+    const alias = next.declarations?.find(
+      (d): d is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(d) && d.initializer !== undefined,
+    );
+    if (alias === undefined || alias.initializer === undefined) {
+      aliasNext.set(sym, null);
+      return null;
+    }
+    let init = alias.initializer;
+    while (
+      ts.isParenthesizedExpression(init) ||
+      ts.isAsExpression(init) ||
+      ts.isNonNullExpression(init) ||
+      ts.isSatisfiesExpression(init) ||
+      ts.isTypeAssertion(init)
+    )
+      init = init.expression;
+    const resolved = ts.isIdentifier(init)
+      ? (lowerer.checker.getSymbolAtLocation(init) ?? null)
+      : null;
+    aliasNext.set(sym, resolved);
+    return resolved;
+  };
+  /** Adds every symbol a target's const-alias chain runs through. */
+  const addAliasChain = (start: ts.Symbol, into: Set<ts.Symbol>): void => {
+    const seen = new Set<ts.Symbol>();
+    for (let sym: ts.Symbol | null = start; sym !== null && !seen.has(sym);) {
+      seen.add(sym);
+      into.add(sym);
+      sym = aliasStep(sym);
+    }
   };
   const record = (target: ts.Expression | undefined): void => {
     if (target === undefined) return;
@@ -17284,6 +17300,22 @@ export function reflectedClassTargets(lowerer: Lowerer): {
       ) {
         const symbol = type.getSymbol();
         if (symbol !== undefined) symbols.add(symbol);
+        /* A structural constructor — a function declared to answer
+         * `new () => Service` — carries the signature's symbol, not the
+         * class's, so the class value it yields was missed and its statics kept
+         * reading the collected fields: the wrapper the program installed
+         * through Object.assign was bypassed. The constructor's `prototype`
+         * member is the instance, whose symbol is the class's; a constructor
+         * type with no nameable class behind it leaves the census unable to
+         * name what the program mutates, and then every class keeps its live
+         * table. */
+        const prototype = lowerer.checker.getPropertyOfType(type, "prototype");
+        const classSymbol =
+          prototype !== undefined
+            ? lowerer.checker.getTypeOfSymbol(prototype).getSymbol()
+            : undefined;
+        if (classSymbol !== undefined) symbols.add(classSymbol);
+        else unjudged = true;
       }
       return;
     }
@@ -17299,7 +17331,7 @@ export function reflectedClassTargets(lowerer: Lowerer): {
       return;
     types.add(lowerer.checker.getTypeAtLocation(t));
     const sym = lowerer.checker.getSymbolAtLocation(t);
-    if (sym !== undefined) for (const resolved of aliasChainOf(sym)) symbols.add(resolved);
+    if (sym !== undefined) addAliasChain(sym, symbols);
   };
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (
@@ -17337,4 +17369,16 @@ function rejectedProgramClassGroup(lowerer: Lowerer, symbol: ts.Symbol | null): 
   const decl = symbol.declarations.find((d) => ts.isClassDeclaration(d) || ts.isClassExpression(d));
   if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return null;
   return declarationGroupKey(symbol);
+}
+
+/** The const-alias links the reflection census resolved with the checker since
+ * the last read. A chain shared by many targets is resolved once, so a program
+ * with N aliased targets costs N links, not N². A scaling test reads this. */
+let reflectedAliasSteps = 0;
+
+/** The alias links the census resolved since the last read. */
+export function takeReflectedAliasSteps(): number {
+  const count = reflectedAliasSteps;
+  reflectedAliasSteps = 0;
+  return count;
 }

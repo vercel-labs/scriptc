@@ -9916,11 +9916,75 @@ export function jsSymbolKeyedClassName(program: ts.Program, d: ts.Diagnostic): b
   if (d.fileName === undefined || d.pos === undefined) return false;
   const sf = program.getSourceFile(d.fileName);
   if (sf === undefined) return false;
+  const names = computedClassFieldNamesOf(sf);
+  /* The innermost computed name that contains the diagnostic's offset. Names
+   * are in source order, so a binary search finds the last one that begins at
+   * or before it: a file whose class fields make many of these diagnostics
+   * asked once per field before this, and that made the whole file quadratic. */
+  let low = 0;
+  let high = names.length - 1;
+  let found = -1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (names[middle]!.pos > d.pos) high = middle - 1;
+    else {
+      found = middle;
+      low = middle + 1;
+    }
+  }
+  if (found < 0) return false;
+  const node = names[found]!;
+  if (d.pos > node.end) return false;
+  /* One fold per key per file: the same key spelled on many fields is one
+   * answer, not one walk of the const chain per diagnostic. */
+  let verdicts = jsSymbolKeyVerdicts.get(sf);
+  if (verdicts === undefined) {
+    verdicts = new Map();
+    jsSymbolKeyVerdicts.set(sf, verdicts);
+  }
+  const known = verdicts.get(node);
+  if (known !== undefined) return known;
+  jsSymbolKeyVerdictsComputed++;
+  const answer = jsSymbolKeyVerdict(program, sf, node);
+  verdicts.set(node, answer);
+  return answer;
+}
+
+/** The verdicts `jsSymbolKeyedClassName` has worked out, per file and per
+ * computed field name. */
+const jsSymbolKeyVerdicts = new WeakMap<ts.SourceFile, Map<ts.ComputedPropertyName, boolean>>();
+
+/** The verdicts worked out from scratch since the last read: one per computed
+ * field name, however many diagnostics land on it. A scaling test reads it. */
+let jsSymbolKeyVerdictsComputed = 0;
+
+/** The symbol-key verdicts computed since the last read. */
+export function takeJsSymbolKeyVerdicts(): number {
+  const count = jsSymbolKeyVerdictsComputed;
+  jsSymbolKeyVerdictsComputed = 0;
+  return count;
+}
+
+/** The folds a file's verdicts share: a const chain, or a template of
+ * literals, is worked out once however many keys spell it. */
+const jsSymbolKeyFolds = new WeakMap<ts.SourceFile, Map<ts.Node, boolean>>();
+
+/** Whether `node`'s expression is a symbol key the class-field lowering can
+ * key. One budget bounds the work a single key may spend. */
+function jsSymbolKeyVerdict(
+  program: ts.Program,
+  sf: ts.SourceFile,
+  node: ts.ComputedPropertyName,
+): boolean {
   const checker = program.getTypeChecker();
-  /** Answers already worked out, and the expressions being worked out now:
-   * a chain of consts that each repeat the one before resolves in linear
-   * time, and a cycle answers false instead of recursing. */
-  const folded = new Map<ts.Node, boolean>();
+  /** Answers already worked out for this file, and the expressions being
+   * worked out now: a chain of consts that each repeat the one before resolves
+   * in linear time, and a cycle answers false instead of recursing. */
+  let folded = jsSymbolKeyFolds.get(sf);
+  if (folded === undefined) {
+    folded = new Map();
+    jsSymbolKeyFolds.set(sf, folded);
+  }
   const folding = new Set<ts.Node>();
   /** The work one diagnostic may spend: a key that needs more is not the
    * constant spelling this admits, so tsc keeps its own opinion. */
@@ -10026,17 +10090,7 @@ export function jsSymbolKeyedClassName(program: ts.Program, d: ts.Diagnostic): b
       );
     });
   };
-  // The innermost computed name that contains the diagnostic's offset: names
-  // are in source order, so the walk starts at the last one that begins before
-  // it and takes the first that contains it.
-  const names = computedClassFieldNamesOf(sf);
-  for (let index = names.length - 1; index >= 0; index--) {
-    const node = names[index]!;
-    if (node.pos > d.pos) continue;
-    if (d.pos > node.end) continue;
-    return symbolKey(node.expression);
-  }
-  return false;
+  return symbolKey(node.expression);
 }
 
 function preflightGate7(load: LoadResult): PreflightGate {

@@ -6,8 +6,11 @@
 
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { jsSymbolKeyedClassName } from "../src/frontend/program.js";
-import { reflectedClassTargets } from "../src/frontend/lowering/lower-classes.js";
+import { jsSymbolKeyedClassName, takeJsSymbolKeyVerdicts } from "../src/frontend/program.js";
+import {
+  reflectedClassTargets,
+  takeReflectedAliasSteps,
+} from "../src/frontend/lowering/lower-classes.js";
 import * as ad from "../src/frontend/ts7/adapter.js";
 import { buildTwoWorlds, type TwoWorlds } from "./ts7/harness.js";
 
@@ -136,6 +139,91 @@ test("a string key and a non-constant symbol stay with tsc", () => {
       ),
     );
     expect(folds).toEqual([false, false]);
+  } finally {
+    world.dispose();
+  }
+});
+
+test("a factory that answers a structural constructor marks the class it builds", () => {
+  // `makeService(): new () => Service` names the class through its construct
+  // signature, not by its symbol: the census has to resolve the constructor's
+  // `prototype` member to the class, or the wrapper Object.assign installed is
+  // bypassed by ordinary static calls.
+  const world = buildTwoWorlds({
+    "a.ts":
+      "export class Service {\n  static check(): number { return 1; }\n}\n" +
+      "export function makeService(): new () => Service {\n  return Service;\n}\n",
+    "b.ts":
+      'import { makeService } from "./a";\nObject.assign(makeService(), { check(): number { return 2; } });\n',
+  });
+  try {
+    const targets = reflectedClassTargets(readerOver(world));
+    const name = classNode(world, "a.ts", "Service").name;
+    const symbol = world.c7.getSymbolAtLocation(name);
+    // Either the class value is named (its symbol, its type, or the class its
+    // structural constructor builds), or the census could not name it and every
+    // class keeps its live table.
+    expect(
+      targets.unjudged ||
+        targets.symbols.has(symbol!) ||
+        targets.types.has(world.c7.getTypeAtLocation(name)),
+    ).toBe(true);
+  } finally {
+    world.dispose();
+  }
+});
+
+test("a class-value target resolves each const-alias link once", () => {
+  // Every alias in the chain is a target of its own: each chain walk re-visits
+  // the links the walks above it resolved, so a census that asks the checker
+  // per visit costs N². The links are resolved once per symbol.
+  const depth = 40;
+  const lines = [
+    "class Service {",
+    "  static check(): number { return 1; }",
+    "}",
+    "const k0 = Service;",
+  ];
+  for (let level = 1; level <= depth; level++) lines.push(`const k${level} = k${level - 1};`);
+  for (let level = 0; level <= depth; level++) lines.push(`Object.assign(k${level}, {});`);
+  const world = buildTwoWorlds({ "alias.ts": lines.join("\n") + "\n" });
+  try {
+    takeReflectedAliasSteps();
+    reflectedClassTargets(readerOver(world));
+    const steps = takeReflectedAliasSteps();
+    // One link per alias, not one per (target, link) pair.
+    expect(steps).toBeGreaterThan(0);
+    expect(steps).toBeLessThanOrEqual(depth * 2);
+  } finally {
+    world.dispose();
+  }
+});
+
+test("a symbol-key verdict is computed once per field name", () => {
+  const lines: string[] = [];
+  for (let index = 0; index < 20; index++) lines.push(`class K${index} { [Symbol.for("k")] = 1; }`);
+  lines.push("const k = new K0();");
+  const world = buildTwoWorlds({ "verdicts.js": lines.join("\n") + "\n" });
+  try {
+    const names = computedNames(world, "verdicts.js");
+    expect(names.length).toBe(20);
+    takeJsSymbolKeyVerdicts();
+    const ask = (name: any) =>
+      jsSymbolKeyedClassName(
+        world.p7 as any,
+        {
+          code: 1166,
+          fileName: join(world.dir, "verdicts.js"),
+          pos: name.pos,
+          end: name.end,
+        } as any,
+      );
+    for (const name of names) expect(ask(name)).toBe(true);
+    expect(takeJsSymbolKeyVerdicts()).toBe(20);
+    // A second diagnostic on the same field answers from the verdict already
+    // worked out: the per-diagnostic walk is a lookup now.
+    for (const name of names) ask(name);
+    expect(takeJsSymbolKeyVerdicts()).toBe(0);
   } finally {
     world.dispose();
   }

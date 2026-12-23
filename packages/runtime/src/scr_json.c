@@ -9230,8 +9230,25 @@ static void scr_dyn_typed_ref_preserve_children(
   if (cached->kind == SCR_DYN_OBJ) {
     for (size_t i = 0; i < fresh->v.obj.len; i++) {
       ScrDynEntry *entry = &scr_dyn_obj_dict_entries(fresh)[i];
-      ScrDyn *cached_child = scr_dyn_obj_get(
-          cached, entry->key, entry->key_len);
+      ScrDynEntry *was = scr_dyn_find_entry(cached, entry->key, entry->key_len);
+      if (was != NULL && was->accessor) {
+        /* The native source holds a data field, but the program may have
+         * defined an accessor for that key through the view — a computed
+         * authorization getter on a symbol-keyed static. The refresh writes
+         * the field's value into the fresh view; what a read answers is the
+         * accessor, so the whole descriptor stays, not a cached flag beside a
+         * stale value. */
+        scr_dyn_release(entry->value);
+        entry->value = scr_dyn_retain(scr_dyn_undefined());
+        entry->accessor = true;
+        entry->getter = was->getter != NULL ? scr_dyn_retain(was->getter) : NULL;
+        entry->setter = was->setter != NULL ? scr_dyn_retain(was->setter) : NULL;
+        entry->writable = was->writable;
+        entry->enumerable = was->enumerable;
+        entry->configurable = was->configurable;
+        continue;
+      }
+      ScrDyn *cached_child = was != NULL ? was->value : NULL;
       scr_dyn_typed_ref_preserve_child(&entry->value, cached_child);
     }
   }

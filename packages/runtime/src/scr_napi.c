@@ -3533,11 +3533,12 @@ static ScrNapiFinalizer *scr_napi_find_wrap_key(const ScrDyn *key) {
   return NULL;
 }
 
-/** A value's wrap: keyed by the value, or by the storage when the value is an
- * ArrayBuffer, because a new box for the same storage must find it. */
+/** A value's wrap, keyed by the exact value: an addon that wraps a TypedArray
+ * and separately wraps the ArrayBuffer it views holds two wraps, and neither
+ * answers for the other (Node keys a wrap by the object). The record is still
+ * filed under the storage so its finalizer keeps the storage's lifetime. */
 static ScrNapiFinalizer *scr_napi_find_wrap(const ScrDyn *obj) {
-  ScrBytes *owner = scr_napi_buffer_owner(obj);
-  return scr_napi_find_wrap_key(owner != NULL ? (const ScrDyn *)owner : obj);
+  return scr_napi_find_wrap_key(obj);
 }
 
 SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_wrap(napi_env env, napi_value js_object,
@@ -3552,12 +3553,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_wrap(napi_env env, napi_value js
   ScrDyn *obj = (ScrDyn *)js_object;
   if (!scr_napi_object_like(obj)) return scr_napi_set_last_error(env, napi_object_expected);
   ScrBytes *owner = scr_napi_buffer_owner(obj);
-  const ScrDyn *key = owner != NULL ? (const ScrDyn *)owner : obj;
-  if (scr_napi_find_wrap_key(key) != NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (scr_napi_find_wrap_key(obj) != NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrNapiFinalizer *f = (ScrNapiFinalizer *)calloc(1, sizeof *f);
   if (f == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
   f->env = env;
-  f->obj = (ScrDyn *)key;
+  f->obj = obj;
   f->bytes = owner;
   f->data = native_object;
   f->finalize_cb = finalize_cb;
@@ -3631,7 +3631,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_add_finalizer(napi_env env, napi
   ScrNapiFinalizer *f = (ScrNapiFinalizer *)calloc(1, sizeof *f);
   if (f == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
   f->env = env;
-  f->obj = owner != NULL ? (ScrDyn *)owner : obj;
+  f->obj = obj;
   f->bytes = owner;
   f->data = finalize_data;
   f->finalize_cb = finalize_cb;
@@ -3881,12 +3881,12 @@ static bool scr_napi_view_detached(const ScrBytes *view) {
 
 static void scr_napi_on_bytes_dispose(ScrBytes *b) {
   scr_napi_clear_detached_ab(b);
-  /* A wrap or add_finalizer on an ArrayBuffer followed the storage, so its
-   * callback runs now: the last box and the last view are gone. */
+  /* A wrap or add_finalizer on a buffer value followed the storage, so its
+   * callback runs now: the last box and the last view are gone. The records
+   * are keyed by their own object, so the storage's list is what finds them. */
   ScrNapiFinalizer *wraps = NULL;
-  ScrNapiFinalizer *record = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, b);
-  while (record != NULL && record->obj == (const ScrDyn *)b) {
-    ScrNapiFinalizer *next = record->key_next;
+  for (ScrNapiFinalizer *record = scr_napi_bytes_records; record != NULL;) {
+    ScrNapiFinalizer *next = record->next;
     if (record->bytes == b) {
       scr_napi_unlink_finalizer(record);
       scr_napi_finalizer_release_ref(record);

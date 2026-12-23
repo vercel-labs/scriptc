@@ -303,6 +303,51 @@ static void test_wrapped_view_waits_for_storage(void) {
   check(wrapped_finalized == 1, "the wrap finalizer runs when the storage is released");
 }
 
+/* ── a Buffer's wrap and its ArrayBuffer's are two wraps ──────────────── */
+
+/* Node keys a wrap by the object: wrapping a TypedArray and separately
+ * wrapping the ArrayBuffer it views is two wraps, and each unwrap answers
+ * its own. Keying by the backing store made the second wrap a duplicate and
+ * made unwrap cross between the two objects. */
+static void test_wrap_keys_are_objects(void) {
+  ScrNapiEnv *env = test_env();
+  if (env == NULL) return;
+  napi_env e = (napi_env)env;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope(e, &scope) == napi_ok, "open scope for the two wraps");
+  void *storage = NULL;
+  napi_value buffer = NULL;
+  check(napi_create_buffer(e, 8, &storage, &buffer) == napi_ok, "create the Buffer");
+  /* The Buffer's own backing ArrayBuffer, through N-API: napi_get_typedarray_info
+   * answers the arraybuffer out-param, which is the second object over the same
+   * storage. */
+  napi_typedarray_type kind = napi_uint8_array;
+  size_t length = 0, offset = 0;
+  void *data = NULL;
+  napi_value ab = NULL;
+  check(napi_get_typedarray_info(e, buffer, &kind, &length, &data, &ab, &offset) == napi_ok,
+        "read the Buffer's typed-array info");
+  check(ab != NULL, "the info answers the backing ArrayBuffer");
+  int buffer_data = 0, ab_data = 0;
+  check(napi_wrap(e, buffer, &buffer_data, wrapped_finalize, NULL, NULL) == napi_ok,
+        "wrap the Buffer");
+  check(napi_wrap(e, ab, &ab_data, wrapped_finalize, NULL, NULL) == napi_ok,
+        "wrap the ArrayBuffer as its own wrap");
+  check(napi_wrap(e, buffer, &buffer_data, wrapped_finalize, NULL, NULL) == napi_invalid_arg,
+        "a second wrap of the Buffer is refused");
+  void *found = NULL;
+  check(napi_unwrap(e, buffer, &found) == napi_ok && found == &buffer_data,
+        "the Buffer answers its own wrap");
+  check(napi_unwrap(e, ab, &found) == napi_ok && found == &ab_data,
+        "the ArrayBuffer answers its own wrap");
+  check(napi_remove_wrap(e, buffer, &found) == napi_ok && found == &buffer_data,
+        "the Buffer's wrap is removed");
+  check(napi_unwrap(e, buffer, &found) == napi_invalid_arg, "the Buffer has no wrap left");
+  check(napi_unwrap(e, ab, &found) == napi_ok && found == &ab_data,
+        "the ArrayBuffer keeps its wrap");
+  napi_close_handle_scope(e, scope);
+}
+
 int main(int argc, char **argv) {
   /* An argument runs one case, for a before/after check of one fix. */
   const char *only = argc > 1 ? argv[1] : NULL;
@@ -314,6 +359,7 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "shared") == 0) test_external_shared();
   if (only == NULL || strcmp(only, "growth") == 0) test_scope_growth_failure();
   if (only == NULL || strcmp(only, "wrapview") == 0) test_wrapped_view_waits_for_storage();
+  if (only == NULL || strcmp(only, "wrapkeys") == 0) test_wrap_keys_are_objects();
   fprintf(stderr, "%ld/%ld cases passed\n", total - failed, total);
   return failed == 0 ? 0 : 1;
 }

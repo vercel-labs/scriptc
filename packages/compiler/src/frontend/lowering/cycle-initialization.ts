@@ -712,10 +712,36 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
     });
     return values;
   };
+  const queue: ts.SignatureDeclaration[] = [];
+  /** The nearest function above `node` that has a symbol: the caller an
+   * anonymous function's answer reaches. */
+  const namedAncestor = (node: ts.Node): ts.SignatureDeclaration | undefined => {
+    for (let parent: ts.Node | undefined = node.parent; parent; parent = parent.parent) {
+      if (ts.isFunctionLike(parent) && !ts.isConstructorDeclaration(parent)) {
+        const candidate = parent as ts.SignatureDeclaration;
+        if (symbolOf(candidate) !== undefined) return candidate;
+      }
+    }
+    return undefined;
+  };
   const mark = (node: ts.SignatureDeclaration): void => {
     marked.add(node);
     const symbol = symbolOf(node);
-    if (symbol !== undefined) markedSymbols.add(symbol);
+    if (symbol !== undefined) {
+      markedSymbols.add(symbol);
+      return;
+    }
+    /* An anonymous function hands its answer to the function above it: an
+     * immediately-invoked closure that returns the early read makes the
+     * enclosing return answer the undefined too, so that function is marked
+     * and its own declared return type widens. Reaching it through a call edge
+     * is not possible — the edge would have to be keyed by a symbol the
+     * closure does not have. */
+    const enclosing = namedAncestor(node);
+    if (enclosing !== undefined && !marked.has(enclosing)) {
+      mark(enclosing);
+      queue.push(enclosing);
+    }
   };
   // A forwarding function answers what the function it calls answers:
   // `return readC()` returns the widened var's undefined too. The fixed point
@@ -824,7 +850,6 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
       }
     }
   }
-  const queue: ts.SignatureDeclaration[] = [];
   for (const node of fns) {
     if (!returns.get(node)!.some(readsWidenedVar)) continue;
     mark(node);

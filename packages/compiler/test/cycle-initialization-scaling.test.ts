@@ -27,6 +27,10 @@ import { afterAll, expect, test } from "vitest";
 import { analyze, compile } from "../src/index.js";
 import { takeCycleGuardQuestions } from "../src/frontend/lowering/symbol-fields.js";
 import { takeCycleReturnWalk } from "../src/frontend/lowering/cycle-initialization.js";
+import {
+  takeSymbolBindingCopies,
+  takeSymbolBindingScans,
+} from "../src/frontend/lowering/lower-classes.js";
 
 const dirs: string[] = [];
 afterAll(async () => {
@@ -175,11 +179,79 @@ test(
   async () => {
     const shallow = await returnWalk(40);
     const deep = await returnWalk(80);
-    // Only the returned expression itself is walked, so twice the nest costs
-    // twice the walk. Walking every nested body made the deep nest cost its
-    // depth again at every level it is nested in.
+    // Only the returned expression itself is walked. The nested functions are
+    // anonymous, so the return that encloses them reaches them and they own no
+    // edge of their own: the walk is the returned expression's nodes at every
+    // depth, and the deeper nest costs no more than the shallow one. Walking
+    // every nested body made the deep nest cost its depth again at every level
+    // it is nested in.
     expect(shallow).toBeGreaterThan(0);
-    expect(deep).toBeGreaterThan(shallow);
-    expect(deep).toBeLessThanOrEqual(shallow * 2.6);
+    expect(deep).toBeLessThanOrEqual(shallow);
   },
 );
+
+/** A chain of `depth` subclasses of one class that declares a registry-keyed
+ * field. None of them declares a symbol key of its own, so every one inherits
+ * the base's binding list whole. */
+function subclassChainProgram(depth: number): Record<string, string> {
+  const lines: string[] = [
+    `const key = Symbol.for("chain-key");`,
+    `class Base {`,
+    `  [key]: number = 0;`,
+    `}`,
+  ];
+  for (let level = 1; level <= depth; level++)
+    lines.push(`class Step${level} extends ${level === 1 ? "Base" : `Step${level - 1}`} {}`);
+  lines.push(`const last = new Step${depth}();`, `console.log(last instanceof Base);`);
+  return { "main.ts": `${lines.join("\n")}\n` };
+}
+
+/** One class whose fields are keyed by `fields` different bindings of one
+ * registry identity: the dedupe that keeps its check list short. */
+function sharedIdentityProgram(fields: number): Record<string, string> {
+  const lines: string[] = [];
+  const keys: string[] = [];
+  for (let index = 0; index < fields; index++) {
+    lines.push(`const key${index} = Symbol.for("shared-key");`);
+    keys.push(`  [key${index}]: number = ${index};`);
+  }
+  lines.push(`class Table {`, ...keys, `}`);
+  lines.push(`console.log(new Table() instanceof Table);`);
+  return { "main.ts": `${lines.join("\n")}\n` };
+}
+
+async function classChainWork(depth: number): Promise<{ copies: number; scans: number }> {
+  const dir = await project(subclassChainProgram(depth));
+  takeSymbolBindingCopies();
+  takeSymbolBindingScans();
+  await compile(join(dir, "main.ts"), {
+    outDir: dir,
+    outPath: join(dir, "main.ir.json"),
+    outputKind: "ir",
+  });
+  return { copies: takeSymbolBindingCopies(), scans: takeSymbolBindingScans() };
+}
+
+test("a subclass that declares no symbol key shares its base's binding list", async () => {
+  const shallow = await classChainWork(20);
+  const deep = await classChainWork(60);
+  // Copying each inherited list into every subclass made the deep chain copy
+  // one entry per level above it; the lists are shared, so nothing is copied
+  // at any depth.
+  expect(shallow.copies).toBe(0);
+  expect(deep.copies).toBe(0);
+});
+
+test("the inherited binding dedupe answers from a Set, not a scan", async () => {
+  const dir = await project(sharedIdentityProgram(40));
+  takeSymbolBindingCopies();
+  takeSymbolBindingScans();
+  await compile(join(dir, "main.ts"), {
+    outDir: dir,
+    outPath: join(dir, "main.ir.json"),
+    outputKind: "ir",
+  });
+  // Scanning the identity's list per field made K fields cost K²/2 scans.
+  expect(takeSymbolBindingScans()).toBe(0);
+  expect(takeSymbolBindingCopies()).toBeLessThanOrEqual(40 * 40);
+});

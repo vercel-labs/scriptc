@@ -638,10 +638,24 @@ function coversReference(flag: CycleInitFlag, loc: SrcLoc): boolean {
  * instead of timing the compile. */
 let cycleReturnWalk = 0;
 
+/** The calls the cycle-return widening collected since the last read: its
+ * answers, not the nodes it walked. A cache entry that copied a nested
+ * function's answer into its own made a nest of N immediately-invoked
+ * functions collect Θ(N²) calls; the entries hold their own calls and their
+ * at-once callees instead, and only a query flattens them, once. */
+let cycleReturnSymbols = 0;
+
 /** The nodes the cycle-return widening walked since the last read. */
 export function takeCycleReturnWalk(): number {
   const count = cycleReturnWalk;
   cycleReturnWalk = 0;
+  return count;
+}
+
+/** The calls the cycle-return widening collected since the last read. */
+export function takeCycleReturnSymbols(): number {
+  const count = cycleReturnSymbols;
+  cycleReturnSymbols = 0;
   return count;
 }
 
@@ -735,49 +749,73 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
       return ts.isCallExpression(parent) && parent.expression === node && !parent.questionDotToken;
     }
   };
-  /** The calls a subtree makes, collecting the answer into `symbols`. */
-  const collectCalls = (root: ts.Node, symbols: ts.Symbol[]): void => {
+  /** What one subtree calls itself: the call symbols its own nodes spell, and
+   * the nested functions it invokes at once (their bodies run as part of this
+   * return). The two lists stay apart so a nest of immediately-invoked
+   * functions files each node's calls once: flattening a nested function's
+   * answer into its caller copied the leaf calls once per level, Θ(N²) for a
+   * nest of N. */
+  interface DirectCalls {
+    own: ts.Symbol[];
+    nested: ts.Node[];
+  }
+  const bodyCalls = new Map<ts.Node, DirectCalls>();
+  const directCalls = (root: ts.Node): DirectCalls => {
+    const cached = bodyCalls.get(root);
+    if (cached !== undefined) return cached;
+    const found: DirectCalls = { own: [], nested: [] };
+    bodyCalls.set(root, found);
     ts.walkPreorder(root, (node) => {
       cycleReturnWalk++;
       if (node !== root && ts.isFunctionLike(node)) {
-        if (!calledAtOnce(node)) return "skip";
-        for (const symbol of callSymbolsOfFunction(node)) symbols.push(symbol);
+        if (calledAtOnce(node)) found.nested.push(node);
         return "skip";
       }
       if (ts.isCallExpression(node)) {
         const callee = withoutParenthesesTypeWrappers(node.expression);
         if (ts.isIdentifier(callee)) {
           const symbol = lowerer.resolveValueSymbol(callee);
-          if (symbol !== null) symbols.push(symbol);
+          if (symbol !== null) {
+            cycleReturnSymbols++;
+            found.own.push(symbol);
+          }
         }
       }
       return undefined;
     });
+    return found;
   };
-  /** The calls one function's own subtree makes. Memoized per function: a
-   * nested immediately-invoked function runs at the return that calls it, so
-   * its body is walked, but only once however deep the nesting goes — walking
-   * every level's whole subtree made N nested immediately-invoked functions
-   * cost Θ(N²). */
-  const bodyCalls = new Map<ts.Node, ts.Symbol[]>();
-  const callSymbolsOfFunction = (fn: ts.Node): ts.Symbol[] => {
-    const cached = bodyCalls.get(fn);
-    if (cached !== undefined) return cached;
-    // A function that immediately invokes itself reaches its own answer before
-    // this one exists: it contributes nothing the caller does not walk anyway.
-    bodyCalls.set(fn, []);
+  /** The calls a subtree makes, the bodies of the functions it invokes at once
+   * included. Each subtree is read once (directCalls) and every nesting level
+   * is read from its own entry, so a return holding a nest of N
+   * immediately-invoked functions costs O(N) instead of Θ(N²): neither the
+   * cache entry nor the answer copies a level below whole. */
+  const callSymbolsOfSubtree = (root: ts.Node): ts.Symbol[] => {
     const symbols: ts.Symbol[] = [];
-    collectCalls(fn, symbols);
-    bodyCalls.set(fn, symbols);
+    const seen = new Set<ts.Node>();
+    const pending: ts.Node[] = [root];
+    while (pending.length > 0) {
+      const node = pending.pop()!;
+      if (seen.has(node)) continue;
+      seen.add(node);
+      const found = directCalls(node);
+      for (const symbol of found.own) {
+        cycleReturnSymbols++;
+        symbols.push(symbol);
+      }
+      for (const nested of found.nested) pending.push(nested);
+    }
     return symbols;
   };
-  const calledSymbolsOf = (expr: ts.Expression): ts.Symbol[] => {
-    const symbols: ts.Symbol[] = [];
-    collectCalls(expr, symbols);
-    return symbols;
-  };
+  const calledSymbolsOf = (expr: ts.Expression): ts.Symbol[] => callSymbolsOfSubtree(expr);
+  // Only a function with a symbol can be an edge: the propagation is keyed by
+  // the symbol a call names, so an anonymous function (the arrow an immediately
+  // -invoked nest is built from) is reached through the return that calls it,
+  // never through an edge of its own. Reading its answer anyway made every
+  // level of a nest flatten the levels below it, Θ(N²) for a nest of N.
   const callersOfSymbol = new Map<ts.Symbol, ts.SignatureDeclaration[]>();
   for (const node of fns) {
+    if (symbolOf(node) === undefined) continue;
     for (const value of returns.get(node)!) {
       for (const symbol of calledSymbolsOf(value)) {
         const callers = callersOfSymbol.get(symbol);

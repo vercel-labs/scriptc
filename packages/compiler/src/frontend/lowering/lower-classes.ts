@@ -1271,6 +1271,11 @@ export interface ClassInfo {
    * reads its own binding. A key written as `Symbol.for("...")` in place
    * reads no binding and adds no entry. */
   symbolFieldBindings?: Map<ClassSymbolIdentity, ts.Symbol[]>;
+  /** The bindings in `symbolFieldBindings`, for a constant-time "this class
+   * already read this key" answer: a Set lookup instead of scanning the
+   * identity's list once per computed field. Shared with the base like the
+   * list itself, and copied with it when this class adds a binding. */
+  symbolFieldBindingSets?: Map<ClassSymbolIdentity, ReadonlySet<ts.Symbol>>;
   /** Stable symbol keys for computed instance methods. */
   symbolMethods?: Map<ClassSymbolIdentity, string>;
   /** GENERIC class FAMILY (`class Box<T>` itself): the synthetic,
@@ -3561,10 +3566,17 @@ export function collectClassShapeInner(
     const ownSymbolFields = new Set<ClassSymbolIdentity>();
     if (base?.symbolFields)
       for (const [symbol, name] of base.symbolFields) symbolFields.set(symbol, name);
-    const symbolFieldBindings = new Map<ClassSymbolIdentity, ts.Symbol[]>();
-    if (base?.symbolFieldBindings)
-      for (const [symbol, bindings] of base.symbolFieldBindings)
-        symbolFieldBindings.set(symbol, [...bindings]);
+    // The base's lists are SHARED, not copied: a chain of N subclasses that
+    // declare no symbol keys of their own would otherwise copy every
+    // identity's growing list once per subclass, Θ(N²). A list this class
+    // adds to is copied first (copy-on-write), so the base's stays whole.
+    const symbolFieldBindings = new Map<ClassSymbolIdentity, ts.Symbol[]>(
+      base?.symbolFieldBindings ?? [],
+    );
+    const symbolFieldBindingSets = new Map<ClassSymbolIdentity, ReadonlySet<ts.Symbol>>(
+      base?.symbolFieldBindingSets ?? [],
+    );
+    const ownBindingLists = new Set<ClassSymbolIdentity>();
     /** Records the binding a symbol-keyed field's key read: every field of
      * the identity counts, so a later field with a key of its own gets the
      * TDZ check the first one's key would have carried. */
@@ -3574,8 +3586,33 @@ export function collectClassShapeInner(
     ): void => {
       if (binding === undefined) return;
       const bindings = symbolFieldBindings.get(identity);
-      if (bindings === undefined) symbolFieldBindings.set(identity, [binding]);
-      else if (!bindings.includes(binding)) bindings.push(binding);
+      if (bindings === undefined) {
+        symbolFieldBindings.set(identity, [binding]);
+        symbolFieldBindingSets.set(identity, new Set([binding]));
+        ownBindingLists.add(identity);
+        return;
+      }
+      // A Set, not `bindings.includes`: a registry identity can name the same
+      // key from many fields, and a linear scan per computed field made the
+      // class's own declarations cost fields × bindings.
+      const known = symbolFieldBindingSets.get(identity);
+      if (known !== undefined && known.has(binding)) return;
+      if (known === undefined) {
+        symbolBindingScans++;
+        if (bindings.includes(binding)) return;
+      }
+      if (!ownBindingLists.has(identity)) {
+        // Copy-on-write: this class is the first of its line to add a
+        // binding, so the shared list and set become its own.
+        const copy = [...bindings, binding];
+        symbolBindingCopies += copy.length;
+        symbolFieldBindings.set(identity, copy);
+        symbolFieldBindingSets.set(identity, new Set(copy));
+        ownBindingLists.add(identity);
+        return;
+      }
+      bindings.push(binding);
+      if (known !== undefined) (known as Set<ts.Symbol>).add(binding);
     };
     const symbolMethods = new Map<ClassSymbolIdentity, string>();
     if (base?.symbolMethods)
@@ -6501,6 +6538,7 @@ export function collectClassShapeInner(
       ...(symbolFields.size > 0 ? { symbolFields } : {}),
       ...(ownSymbolFields.size > 0 ? { ownSymbolFields } : {}),
       ...(symbolFieldBindings.size > 0 ? { symbolFieldBindings } : {}),
+      ...(symbolFieldBindingSets.size > 0 ? { symbolFieldBindingSets } : {}),
       ...(symbolMethods.size > 0 ? { symbolMethods } : {}),
       ...(classDecoratorNodes.length > 0
         ? {
@@ -17207,4 +17245,26 @@ function rejectedProgramClassGroup(lowerer: Lowerer, symbol: ts.Symbol | null): 
   const decl = symbol.declarations.find((d) => ts.isClassDeclaration(d) || ts.isClassExpression(d));
   if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return null;
   return declarationGroupKey(symbol);
+}
+
+/** The inherited symbol-keyed binding entries the class lowering copied
+ * since the last read, and the linear scans it ran to dedupe one. A subclass
+ * that declares no symbol keys shares its base's list (copy-on-write) and
+ * answers each read from a Set, so a chain of them copies nothing and scans
+ * nothing; a scaling test reads these counts instead of timing. */
+let symbolBindingCopies = 0;
+let symbolBindingScans = 0;
+
+/** The inherited binding entries copied since the last read. */
+export function takeSymbolBindingCopies(): number {
+  const count = symbolBindingCopies;
+  symbolBindingCopies = 0;
+  return count;
+}
+
+/** The binding-list scans since the last read. */
+export function takeSymbolBindingScans(): number {
+  const count = symbolBindingScans;
+  symbolBindingScans = 0;
+  return count;
 }

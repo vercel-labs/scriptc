@@ -17304,18 +17304,22 @@ export function reflectedClassTargets(lowerer: Lowerer): {
          * `new () => Service` — carries the signature's symbol, not the
          * class's, so the class value it yields was missed and its statics kept
          * reading the collected fields: the wrapper the program installed
-         * through Object.assign was bypassed. The constructor's `prototype`
-         * member is the instance, whose symbol is the class's; a constructor
-         * type with no nameable class behind it leaves the census unable to
-         * name what the program mutates, and then every class keeps its live
+         * through Object.assign was bypassed. The class is named by what the
+         * construct signature answers, which is what the type mapping reads: a
+         * `prototype` member's annotation may name anything at all (an
+         * unrelated empty class, `object`), and a census that read the
+         * annotation would mark that class and leave the real one unmarked. A
+         * constructor whose signatures name no class leaves the census unable
+         * to say what the program mutates, and then every class keeps its live
          * table. */
-        const prototype = lowerer.checker.getPropertyOfType(type, "prototype");
-        const classSymbol =
-          prototype !== undefined
-            ? lowerer.checker.getTypeOfSymbol(prototype).getSymbol()
-            : undefined;
-        if (classSymbol !== undefined) symbols.add(classSymbol);
-        else unjudged = true;
+        let named = false;
+        for (const signature of lowerer.checker.getConstructSignatures(type)) {
+          const instance = lowerer.checker.getReturnTypeOfSignature(signature).getSymbol();
+          if (instance === undefined) continue;
+          symbols.add(instance);
+          named = true;
+        }
+        if (!named) unjudged = true;
       }
       return;
     }

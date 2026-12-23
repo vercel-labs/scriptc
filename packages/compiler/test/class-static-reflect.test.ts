@@ -228,3 +228,29 @@ test("a symbol-key verdict is computed once per field name", () => {
     world.dispose();
   }
 });
+
+test("a constructor's annotated prototype does not decide which class it builds", () => {
+  // A constructor type may annotate `prototype` with anything — an unrelated
+  // empty class here, which is how a hand-written constructor type usually
+  // describes itself. The class it builds is the construct signature's return
+  // type, the same answer the type mapping reads; a census that trusted the
+  // annotation marked `Other` and left `Service` unmarked, and the wrapper
+  // `Object.assign` installed on it was bypassed.
+  const world = buildTwoWorlds({
+    "a.ts":
+      "export class Service {\n  static check(): number { return 1; }\n}\n" +
+      "export class Other {}\n" +
+      "export function makeService(): { new (): Service; prototype: Other } {\n  return Service as never;\n}\n",
+    "b.ts":
+      'import { makeService } from "./a";\nObject.assign(makeService(), { check(): number { return 2; } });\n',
+  });
+  try {
+    const targets = reflectedClassTargets(readerOver(world));
+    const symbol = world.c7.getSymbolAtLocation(classNode(world, "a.ts", "Service").name);
+    expect(symbol).toBeDefined();
+    expect(targets.symbols.has(symbol!)).toBe(true);
+    expect(targets.unjudged).toBe(false);
+  } finally {
+    world.dispose();
+  }
+});

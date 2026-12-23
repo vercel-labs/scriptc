@@ -9237,12 +9237,21 @@ static void scr_dyn_typed_ref_preserve_children(
          * authorization getter on a symbol-keyed static. The refresh writes
          * the field's value into the fresh view; what a read answers is the
          * accessor, so the whole descriptor stays, not a cached flag beside a
-         * stale value. */
+         * stale value. The fresh entry may carry an accessor of its own (a
+         * storage that defines one): retain the cached pair first — it may be
+         * the same objects — then release what the fresh entry owned, or its
+         * closures and everything they captured are never freed. */
+        ScrDyn *keepGetter = was->getter != NULL ? scr_dyn_retain(was->getter) : NULL;
+        ScrDyn *keepSetter = was->setter != NULL ? scr_dyn_retain(was->setter) : NULL;
+        if (entry->accessor) {
+          scr_dyn_release(entry->getter);
+          scr_dyn_release(entry->setter);
+        }
         scr_dyn_release(entry->value);
         entry->value = scr_dyn_retain(scr_dyn_undefined());
         entry->accessor = true;
-        entry->getter = was->getter != NULL ? scr_dyn_retain(was->getter) : NULL;
-        entry->setter = was->setter != NULL ? scr_dyn_retain(was->setter) : NULL;
+        entry->getter = keepGetter;
+        entry->setter = keepSetter;
         entry->writable = was->writable;
         entry->enumerable = was->enumerable;
         entry->configurable = was->configurable;

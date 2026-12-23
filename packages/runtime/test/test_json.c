@@ -45,6 +45,40 @@ static ScrDyn *view_materialize(void *value) {
   return view;
 }
 
+/* A refresh that keeps the view's accessor must not leak the accessor the
+ * rebuilt entry carried: the cached pair replaces it, and the fresh getter's
+ * closures — and everything they captured — are freed with the entry's own.
+ * The getter here owns an object, so a leaked pair shows up as live dyns. */
+static ScrDyn *accessor_view_materialize(void *value) {
+  (void)value;
+  ScrDyn *view = scr_dyn_new_obj();
+  /* The storage defines an accessor of its own for `value`. */
+  scr_dyn_obj_set_accessor(view, "value", 5, scr_dyn_new_obj(), scr_dyn_new_obj());
+  return view;
+}
+
+static void typed_view_accessor_refresh_frees_the_fresh_accessor(void) {
+  ScrStr *source = S("native identity");
+  ScrDyn *capsule = scr_dyn_new_typed_ref(source, view_retain, view_release,
+      "test", 4, accessor_view_materialize, NULL);
+  ScrDyn *first = scr_dyn_typed_ref_materialize(capsule);
+  check(first->kind == SCR_DYN_OBJ, "accessor view begins valid");
+  ScrDyn *storedGetter = scr_dyn_obj_accessor_fn(first, "value", 5, false);
+  check(storedGetter->kind != SCR_DYN_UNDEF, "the storage's accessor reaches the view");
+  scr_dyn_release(storedGetter);
+  long before = scr_dyn_live_count();
+  for (int i = 0; i < 4; i++) {
+    ScrDyn *next = scr_dyn_typed_ref_materialize(capsule);
+    check(next == first, "accessor refresh keeps the view's identity");
+    scr_dyn_release(next);
+  }
+  check(scr_dyn_live_count() == before,
+      "a refresh frees the accessor the rebuilt entry carried");
+  scr_dyn_release(first);
+  scr_dyn_release(capsule);
+  scr_str_release(source);
+}
+
 static void typed_view_failure_tests(void) {
   ScrStr *source = S("native identity");
   ScrDyn *capsule = scr_dyn_new_typed_ref(source, view_retain, view_release,
@@ -1796,6 +1830,7 @@ int main(void) {
 
   json_callback_tests();
   typed_view_failure_tests();
+  typed_view_accessor_refresh_frees_the_fresh_accessor();
   live_array_ref_tests();
   live_record_ref_tests();
   symbol_view_descriptor_refresh_tests();

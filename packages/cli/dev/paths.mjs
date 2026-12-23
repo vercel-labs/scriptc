@@ -162,9 +162,13 @@ export function openTrustedEntry(root, relative, { owner = currentUid() } = {}) 
   const parts = relative.split(/[\\/]/).filter((part) => part !== "");
   if (parts.length === 0) return null;
   const descriptorPath = process.platform === "linux" ? (fd) => `/proc/self/fd/${fd}` : null;
-  let fd;
+  // The handle the walk holds: the cache root, then each directory it moves
+  // into. Every path out of the walk closes it, so a rejected entry is a miss
+  // that leaves the process with exactly the descriptors it had, and a reader
+  // asked for one miss after another cannot exhaust the open-file limit.
+  let held;
   try {
-    fd = openSync(root, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0));
+    held = openSync(root, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0));
   } catch {
     return null;
   }
@@ -172,41 +176,52 @@ export function openTrustedEntry(root, relative, { owner = currentUid() } = {}) 
     for (let index = 0; index < parts.length; index++) {
       const last = index === parts.length - 1;
       const name = parts[index];
-      if (name === "" || name === "." || name === "..") return null;
+      if (name === "" || name === "." || name === "..") {
+        closeSync(held);
+        return null;
+      }
       const at =
         descriptorPath === null
           ? join(root, ...parts.slice(0, index + 1))
-          : `${descriptorPath(fd)}/${name}`;
+          : `${descriptorPath(held)}/${name}`;
       const next = openSync(
         at,
         constants.O_RDONLY |
           (constants.O_NOFOLLOW ?? 0) |
           (last ? 0 : (constants.O_DIRECTORY ?? 0)),
       );
-      const stats = fstatSync(next);
+      let stats;
+      try {
+        stats = fstatSync(next);
+      } catch (error) {
+        // The descriptor's own stats were never read, so it was never judged:
+        // close it before the walk reports the miss.
+        closeSync(next);
+        throw error;
+      }
       if (last) {
-        if (!trustedEntryStats(stats, { owner })) {
+        const trusted = trustedEntryStats(stats, { owner });
+        closeSync(held);
+        if (!trusted) {
           closeSync(next);
           return null;
         }
-        closeSync(fd);
         return next;
       }
-      if (
-        !stats.isDirectory() ||
-        (owner !== null && stats.uid !== owner) ||
-        (stats.mode & 0o022) !== 0
-      ) {
+      const directory =
+        stats.isDirectory() &&
+        (owner === null || stats.uid === owner) &&
+        (stats.mode & 0o022) === 0;
+      closeSync(held);
+      if (!directory) {
         closeSync(next);
-        closeSync(fd);
         return null;
       }
-      closeSync(fd);
-      fd = next;
+      held = next;
     }
     return null;
   } catch {
-    closeSync(fd);
+    closeSync(held);
     return null;
   }
 }

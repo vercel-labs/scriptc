@@ -3,6 +3,7 @@ import {
   closeSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -184,4 +185,33 @@ describe("the transform cache reader", () => {
     symlinkSync(elsewhere, entry);
     expect(openTrustedEntry(root, relative)).toBe(null);
   });
+
+  // A rejected entry is a miss, and the reader is asked for one on every
+  // lookup: the handle the walk held for the entry's parent directory must
+  // close with it, or repeated misses exhaust the process's open-file limit.
+  test.skipIf(process.platform !== "linux")("leaves no descriptor open per refusal", () => {
+    const root = cacheWithEntry();
+    const entry = join(root, ...relative.split("/"));
+    // A mode other users can write fails the entry's own check, the one the
+    // walk reaches with every parent directory already open.
+    chmodSync(entry, 0o666);
+    const writable = openHandles();
+    for (let attempt = 0; attempt < 256; attempt++) {
+      expect(openTrustedEntry(root, relative)).toBe(null);
+    }
+    expect(openHandles()).toBe(writable);
+    // A path component the walk refuses outright holds a handle too.
+    chmodSync(entry, 0o600);
+    const refused = openHandles();
+    for (let attempt = 0; attempt < 256; attempt++) {
+      expect(openTrustedEntry(root, "transform/./v1/module/key.js")).toBe(null);
+    }
+    expect(openHandles()).toBe(refused);
+  });
 });
+
+/** How many descriptors this process holds: /proc lists one entry per open
+ * handle, and the listing's own descriptor closes before it is counted. */
+function openHandles(): number {
+  return readdirSync("/proc/self/fd").length;
+}

@@ -10,6 +10,11 @@ const testDir = import.meta.dirname;
 const srcDir = join(testDir, "../src");
 const buildDir = join(testDir, "build");
 const bin = join(buildDir, "test_napi_teardown");
+/* The ext-order case reads the exit verdict, so it runs the same host in
+ * the RC-audit build: the module it keeps alive is what the audit reports
+ * after the exit collection. The other cases run the plain build, whose
+ * kept modules are freed at exit instead of reported. */
+const auditBin = join(buildDir, "test_napi_teardown_audit");
 const addon = join(buildDir, "napi_teardown_addon.node");
 
 // The units a program that loads an addon links: the runtime's base units,
@@ -71,28 +76,34 @@ const darwin = process.platform === "darwin";
 // Built with ASan: a job that locks or writes loop state the loader freed, or
 // a release that reads a freed threadsafe function, is a use after free the
 // sanitizer reports and the process fails on.
+const HOST_FLAGS = [
+  "-std=c11",
+  "-O0",
+  "-Wall",
+  "-Wextra",
+  "-fsanitize=address",
+  "-DSCR_JS_OBJECT_MODEL",
+  "-pthread",
+  ...(darwin ? [] : ["-D_GNU_SOURCE"]),
+  // The addon resolves napi_* from this executable, as in a compiled
+  // program whose link plan exports them.
+  darwin ? "-Wl,-export_dynamic" : "-Wl,--export-dynamic",
+  "-I",
+  srcDir,
+];
+
 beforeAll(async () => {
   await mkdir(buildDir, { recursive: true });
-  await buildCFixture({
-    output: bin,
-    sources: [join(testDir, "test_napi_teardown.c"), ...RUNTIME_SOURCES],
-    flags: [
-      "-std=c11",
-      "-O0",
-      "-Wall",
-      "-Wextra",
-      "-fsanitize=address",
-      "-DSCR_JS_OBJECT_MODEL",
-      "-pthread",
-      ...(darwin ? [] : ["-D_GNU_SOURCE"]),
-      // The addon resolves napi_* from this executable, as in a compiled
-      // program whose link plan exports them.
-      darwin ? "-Wl,-export_dynamic" : "-Wl,--export-dynamic",
-      "-I",
-      srcDir,
-    ],
-    libraries: ["-lm"],
-  });
+  for (const [output, extra] of [
+    [bin, []],
+    [auditBin, ["-DSCR_RC_AUDIT"]],
+  ] as const)
+    await buildCFixture({
+      output,
+      sources: [join(testDir, "test_napi_teardown.c"), ...RUNTIME_SOURCES],
+      flags: [...HOST_FLAGS, ...extra],
+      libraries: ["-lm"],
+    });
   await execFileAsync("clang", [
     "-std=c11",
     "-O1",
@@ -150,7 +161,7 @@ test.skipIf(process.platform === "win32")(
     // The host keeps the module alive (the buffer must outlive main), so the
     // exit-time RC audit reports the module's live strings: the run exits 99
     // by design and the assertions are the output order.
-    const native = await execFileAsync(bin, [addon], {
+    const native = await execFileAsync(auditBin, [addon], {
       timeout: 120_000,
       env: { ...process.env, NAPI_FIXTURE_MODE: "ext-order", ASAN_OPTIONS: "detect_leaks=0" },
     }).catch((error: { code?: number; stdout?: string; stderr?: string }) => error);

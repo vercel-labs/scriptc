@@ -3228,6 +3228,33 @@ static void scr_napi_unlink_finalizer(ScrNapiFinalizer *f) {
   f->key_next = NULL;
 }
 
+/** Takes a record out of the box's chain and leaves it on its list: the box it
+ * was filed under is being freed, and its address can name another object on
+ * the next allocation. Filed only there, the record would answer that object's
+ * unwrap and remove the object's own binding, and the object's disposal would
+ * run this finalizer early. A record that follows storage has no use for the
+ * box once it is gone: the storage's disposal finds it on the bytes list,
+ * where it waits. */
+static void scr_napi_forget_box(ScrNapiFinalizer *f) {
+  const void *key = (const void *)f->obj;
+  ScrNapiFinalizer *chain = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, key);
+  if (chain != NULL) {
+    if (chain == f) {
+      if (f->key_next != NULL) scr_napi_identity_set(&scr_napi_wrap_index, key, f->key_next);
+      else scr_napi_identity_erase(&scr_napi_wrap_index, key);
+    } else {
+      for (ScrNapiFinalizer *walk = chain; walk->key_next != NULL; walk = walk->key_next) {
+        if (walk->key_next == f) {
+          walk->key_next = f->key_next;
+          break;
+        }
+      }
+    }
+  }
+  f->key_next = NULL;
+  f->obj = NULL;
+}
+
 static void scr_napi_unlink_type_tag(ScrNapiTypeTagEntry *t) {
   if (t->prev) t->prev->next = t->next;
   else if (scr_napi_type_tags == t) scr_napi_type_tags = t->next;
@@ -3293,8 +3320,9 @@ static void scr_napi_on_dispose(void *obj) {
     tag = next;
   }
   /* Detach matching finalizers first so a callback can safely mutate lists. A
-   * record that follows a storage is keyed by that storage, not by an object,
-   * so only the object records can be this object's. */
+   * record that follows a storage is not this object's to run — the storage's
+   * disposal runs it — but it is filed under the box that created it, so it
+   * has to stop being filed there. */
   ScrNapiFinalizer *due = NULL;
   ScrNapiFinalizer *record = (ScrNapiFinalizer *)scr_napi_identity_find(&scr_napi_wrap_index, obj);
   while (record != NULL && record->obj == obj) {
@@ -3309,6 +3337,14 @@ static void scr_napi_on_dispose(void *obj) {
       scr_napi_finalizer_release_ref(record);
       record->next = due;
       due = record;
+    } else {
+      /* The box this record was filed under is going, but the storage it
+       * follows is not: its callback runs at the storage's disposal. The
+       * record must stop answering to the box's address now, while the box is
+       * still known to be the object filed there — a recycled address would
+       * otherwise unwrap this binding from an unrelated object and run this
+       * finalizer ahead of the storage. */
+      scr_napi_forget_box(record);
     }
     record = next;
   }
@@ -3573,9 +3609,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_wrap(napi_env env, napi_value js
     f->ref = (ScrNapiRef *)ref;
     ((ScrNapiRef *)ref)->wrap = f;
     *result = ref;
-  } else if (owner == NULL) {
-    scr_napi_watch_object(obj);
   }
+  /* The box's disposal is what takes the box's address out of the index, so a
+   * record that follows storage stops answering for an address a later object
+   * can hold; the storage's disposal still runs its callback. */
+  scr_napi_watch_object(obj);
   /* The storage outlives the box: the callback runs when the last view and
    * the box are gone, which is the storage's disposal. */
   scr_napi_file_record(f);
@@ -3647,9 +3685,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_add_finalizer(napi_env env, napi
     f->ref = (ScrNapiRef *)ref;
     ((ScrNapiRef *)ref)->wrap = f;
     *result = ref;
-  } else if (owner == NULL) {
-    scr_napi_watch_object(obj);
   }
+  /* Filed under the box, and the box's disposal is what takes it out again. */
+  scr_napi_watch_object(obj);
   /* Filed by its object as well: the object's disposal finds it there
    * instead of walking every finalizer the thread holds. */
   scr_napi_file_record(f);

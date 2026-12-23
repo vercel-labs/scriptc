@@ -348,6 +348,55 @@ static void test_wrap_keys_are_objects(void) {
   napi_close_handle_scope(e, scope);
 }
 
+/* ── a freed box's address answers no wrap ────────────────────────────── */
+
+/* A wrap on a buffer value is filed under the box that created it, while its
+ * finalizer follows the storage. The box is short-lived: extraction drops it,
+ * and the allocator hands its address to whatever allocates there next. Filed
+ * there, the stale record would answer the next object's unwrap with the old
+ * native binding, let it remove that binding, and run the old finalizer on
+ * that object's disposal — before the storage's own. */
+static void test_recycled_box_forgets_wrap(void) {
+  ScrNapiEnv *env = test_env();
+  if (env == NULL) return;
+  napi_env e = (napi_env)env;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope(e, &scope) == napi_ok, "open scope for the forgotten wrap");
+  void *storage = NULL;
+  napi_value buffer = NULL;
+  check(napi_create_buffer(e, 8, &storage, &buffer) == napi_ok, "create the wrapped Buffer");
+  static int native = 0;
+  wrapped_finalized = 0;
+  check(napi_wrap(e, buffer, &native, wrapped_finalize, NULL, NULL) == napi_ok,
+        "wrap the Buffer");
+  const void *box = (const void *)buffer;
+  ScrBytes *kept = scr_dyn_bytes_unbox((ScrDyn *)buffer);
+  check(kept != NULL, "the wrapped Buffer's storage is extracted");
+  napi_close_handle_scope(e, scope);
+  scr_collect_cycles();
+  /* The box is gone, so nothing may be filed under the address it had. */
+  check(scr_napi_identity_find(&scr_napi_wrap_index, box) == NULL,
+        "the freed box's address holds no record");
+  /* The allocator may hand the dead box's address to another object; under the
+   * sanitizer build frees are quarantined, so the index check above is what
+   * pins the address. A second box over the same storage proves the other
+   * half: a different object carrying the same bytes answers no wrap. */
+  check(wrapped_finalized == 0, "the freed box's finalizer has not run");
+  if (kept != NULL) {
+    ScrDyn *reboxed = scr_dyn_new_bytes(kept);
+    void *found = &native;
+    check(napi_unwrap(e, reboxed, &found) == napi_invalid_arg && found == NULL,
+          "a second box over the same storage answers no wrap");
+    found = &native;
+    check(napi_remove_wrap(e, reboxed, &found) == napi_invalid_arg && found == NULL,
+          "a second box over the same storage has no wrap to remove");
+    scr_dyn_release(reboxed);
+  }
+  check(wrapped_finalized == 0, "the finalizer still waits for the storage");
+  if (kept != NULL) scr_bytes_release(kept);
+  check(wrapped_finalized == 1, "the finalizer runs once, at the storage's disposal");
+}
+
 int main(int argc, char **argv) {
   /* An argument runs one case, for a before/after check of one fix. */
   const char *only = argc > 1 ? argv[1] : NULL;
@@ -360,6 +409,7 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "growth") == 0) test_scope_growth_failure();
   if (only == NULL || strcmp(only, "wrapview") == 0) test_wrapped_view_waits_for_storage();
   if (only == NULL || strcmp(only, "wrapkeys") == 0) test_wrap_keys_are_objects();
+  if (only == NULL || strcmp(only, "recycled") == 0) test_recycled_box_forgets_wrap();
   fprintf(stderr, "%ld/%ld cases passed\n", total - failed, total);
   return failed == 0 ? 0 : 1;
 }

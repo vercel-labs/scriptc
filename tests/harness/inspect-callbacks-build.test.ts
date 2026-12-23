@@ -31,11 +31,24 @@ const expected: Record<string, string> = {
   direct: rendered,
   "through-value": rendered,
   "console-options": rendered,
-  // A comparator that throws is rethrown into the program's try/catch.
+  // A comparator that throws is rethrown into the program's try/catch, from a
+  // nested object entry and from every container path that renders entries.
   "throwing-sorted": "caught: boom from the comparator",
+  "throwing-sorted-container": [
+    "map caught: boom from the comparator",
+    "set caught: boom from the comparator",
+    "entries caught: boom from the comparator",
+    "iterator caught: boom from the comparator",
+  ].join("\n"),
 };
 
-const fixtures = ["direct", "through-value", "console-options", "throwing-sorted"] as const;
+const fixtures = [
+  "direct",
+  "through-value",
+  "console-options",
+  "throwing-sorted",
+  "throwing-sorted-container",
+] as const;
 
 async function runFixture(name: string, sanitize: boolean): Promise<string> {
   const fixture = join(repoRoot, `tests/fixtures/inspect-callbacks/${name}.ts`);

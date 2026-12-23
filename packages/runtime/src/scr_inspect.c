@@ -3067,6 +3067,12 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
       ib_cstr(&eb, ": ");
       ScrStr *val = insp_dyn_walk(value, recurse + 1, value_depth);
       scr_dyn_release(value);
+      if (!val) {
+        /* The value's own render aborted — a callback inside it threw — so
+         * the exception is pending and this entry is left out. */
+        insp_prop_drop(&held, held_key);
+        break;
+      }
       ib_bytes(&eb, val->data, val->len);
       scr_str_release(val);
       insp_prop_drop(&held, held_key);
@@ -3098,6 +3104,12 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
       ib_cstr(&eb, ": ");
       ScrStr *val = insp_dyn_walk(value, recurse + 1, value_depth);
       scr_dyn_release(value);
+      if (!val) {
+        /* The value's own render aborted — a callback inside it threw — so
+         * the exception is pending and this entry is left out. */
+        insp_prop_drop(&held, held_key);
+        break;
+      }
       ib_bytes(&eb, val->data, val->len);
       scr_str_release(val);
       insp_prop_drop(&held, held_key);
@@ -3132,6 +3144,7 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
     for (size_t i = 0; i < 2; i++) {
       if (!hidden_value[i]) continue;
       ScrStr *val = insp_dyn_walk(hidden_value[i], recurse + 1, value_depth);
+      if (!val) break;
       InspBuf eb = {0};
       ib_char(&eb, '[');
       ib_str(&eb, hidden_key[i]);
@@ -3283,12 +3296,23 @@ static ScrStr *scr_insp_native_iterator(ScrDyn *d, double recurse, double depth)
       scr_insp_begin(recurse + 1);
       ScrDyn *key = scr_map_dyn_key(map, i);
       ScrStr *slot = insp_dyn_walk(key, recurse + 1, depth);
+      if (!slot) {
+        /* A callback inside this entry threw: drop the pair's frame and end
+         * the walk with the exception pending. */
+        scr_dyn_release(key);
+        insp_frame_drop();
+        break;
+      }
       scr_insp_entry(slot, false);
       scr_str_release(slot);
       ScrDyn *value = kind == 3 ? scr_dyn_retain(key) : scr_map_dyn_value(map, i);
       scr_dyn_release(key);
       slot = insp_dyn_walk(value, recurse + 1, depth);
       scr_dyn_release(value);
+      if (!slot) {
+        insp_frame_drop();
+        break;
+      }
       scr_insp_entry(slot, false);
       scr_str_release(slot);
       ScrStr *empty = scr_str_new("", 0);
@@ -3302,6 +3326,7 @@ static ScrStr *scr_insp_native_iterator(ScrDyn *d, double recurse, double depth)
       ScrDyn *item = kind == 2 && selection == 0 ? scr_map_dyn_value(map, i) : scr_map_dyn_key(map, i);
       text = insp_dyn_walk(item, recurse + 1, depth);
       scr_dyn_release(item);
+      if (!text) break;
     }
     scr_insp_entry(text, false);
     scr_str_release(text);
@@ -3396,12 +3421,17 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
   scr_insp_begin(recurse + 1);
   for (size_t e = 0; e < taken; e++) {
     ScrStr *k = insp_dyn_walk(keys[e], recurse + 1, depth);
+    if (!k) break; /* the key's render aborted; the exception is pending */
     if (!is_map) {
       scr_insp_entry(k, false);
       scr_str_release(k);
       continue;
     }
     ScrStr *v = insp_dyn_walk(values[e], recurse + 1, depth);
+    if (!v) {
+      scr_str_release(k);
+      break;
+    }
     InspBuf eb = {0};
     ib_bytes(&eb, k->data, k->len);
     ib_cstr(&eb, " => ");
@@ -3517,6 +3547,11 @@ static void insp_table_symbols(ScrDyn *table, ScrDyn *owner, double recurse, dou
     ScrStr *own_key = NULL;
     ScrDynProp held = insp_prop_hold(&found, &own_key);
     ScrStr *key = insp_dyn_walk(symbol, recurse, depth);
+    if (!key) {
+      insp_prop_drop(&held, own_key);
+      scr_dyn_release(symbol);
+      break;
+    }
     if (!held.accessor) scr_insp_prop_child(true);
     ScrStr *val = held.accessor ? insp_accessor_value(&held, owner, recurse, depth)
                                 : insp_dyn_walk(held.value, recurse, depth);
@@ -3678,10 +3713,15 @@ static ScrStr *insp_proto_entry(const ScrDyn *name, const ScrDyn *symbol,
                      : set ? "[Setter]" : "undefined";
     val = scr_str_new(text, strlen(text));
   }
+  if (!val) return NULL;
   InspBuf eb = {0};
   if (!enumerable) ib_char(&eb, '[');
   if (symbol) {
     ScrStr *key = insp_dyn_walk((ScrDyn *)symbol, recurse + 1, depth);
+    if (!key) {
+      scr_str_release(val);
+      return NULL;
+    }
     ib_bytes(&eb, key->data, key->len);
     scr_str_release(key);
   } else {
@@ -5453,6 +5493,10 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         ScrDyn *held_symbol = scr_dyn_retain(symbol);
         ScrStr *key = insp_dyn_walk(held_symbol, recurse + 1, depth);
         scr_dyn_release(held_symbol);
+        if (!key) {
+          insp_prop_drop(&held, own_key);
+          break;
+        }
         /* The array itself is the getter's `this` (Node's formatProperty
          * calls it with the value it formats), not the property table. */
         ScrStr *val = held.accessor ? insp_accessor_value(&held, d, recurse + 1, depth)
@@ -5679,6 +5723,7 @@ static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
         }
         ScrStr *body = insp_dyn_walk(view, recurse, depth);
         scr_dyn_release(view);
+        if (!body) return NULL;
         InspBuf out = {0};
         ib_cstr(&out, cls);
         ib_char(&out, ' ');

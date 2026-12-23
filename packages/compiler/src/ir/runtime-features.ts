@@ -2437,6 +2437,14 @@ const RUNTIME_FEATURE_RULES = {
       "console.instTable",
       "console.table",
     ],
+    // A Console built with run-time inspectOptions formats through that
+    // options reader whether its methods are called directly or read as
+    // values first (`const log = styled.log; log(value)`). A member read is a
+    // dynamic key of the instance, so no call site names the reader, and only
+    // the callbacks build answers a stylize callback or a sorted comparator
+    // the options carry.
+    libCall: (node) =>
+      node.fn === "console.new" && node.args.length > 4 && !isDynUndefined(node.args[4]!),
   }),
   /** createRequire's require and require.resolve with specifiers computed
    * at run time (scr_require.c). */

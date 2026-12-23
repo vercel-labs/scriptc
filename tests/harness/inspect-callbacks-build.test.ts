@@ -31,6 +31,11 @@ const expected: Record<string, string> = {
   direct: rendered,
   "through-value": rendered,
   "console-options": rendered,
+  "console-options-detached": rendered,
+  "console-options-throwing-sorted": [
+    "map caught: boom from the comparator",
+    "set caught: boom from the comparator",
+  ].join("\n"),
   // A comparator that throws is rethrown into the program's try/catch, from a
   // nested object entry and from every container path that renders entries.
   "throwing-sorted": "caught: boom from the comparator",
@@ -46,6 +51,8 @@ const fixtures = [
   "direct",
   "through-value",
   "console-options",
+  "console-options-detached",
+  "console-options-throwing-sorted",
   "throwing-sorted",
   "throwing-sorted-container",
 ] as const;

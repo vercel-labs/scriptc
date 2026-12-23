@@ -3374,6 +3374,23 @@ static ScrStr *scr_insp_generator(const ScrDyn *d) {
   return ib_take(&out);
 }
 
+/* Releases a collection render that a child's failed render ended: every
+ * snapshot entry it took (an entry's own reference, not only the ones from the
+ * failing one on), the arrays, the base text, and the frame the render
+ * opened. The exception stays pending, so the caller answers NULL. */
+static void insp_collection_abandon(ScrDyn **keys, ScrDyn **values, size_t taken, bool is_map,
+                                    ScrStr *base, double recurse) {
+  (void)recurse;
+  for (size_t e = 0; e < taken; e++) {
+    scr_dyn_release(keys[e]);
+    if (is_map) scr_dyn_release(values[e]);
+  }
+  free(keys);
+  free(values);
+  scr_str_release(base);
+  insp_frame_pop();
+}
+
 static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, bool is_map) {
   ScrMap *map = d->v.handle.ptr;
   const char *label = is_map ? "Map" : "Set";
@@ -3421,7 +3438,15 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
   scr_insp_begin(recurse + 1);
   for (size_t e = 0; e < taken; e++) {
     ScrStr *k = insp_dyn_walk(keys[e], recurse + 1, depth);
-    if (!k) break; /* the key's render aborted; the exception is pending */
+    if (!k) {
+      /* A key's render aborted (its sorted comparator threw): the exception
+       * is pending and the render has no entry to lay out, so this frame and
+       * every held entry go and the caller gets NULL. Continuing to the end
+       * would sort the partial frame with the same comparator and answer a
+       * string for a render that failed. */
+      insp_collection_abandon(keys, values, taken, is_map, base, recurse);
+      return NULL;
+    }
     if (!is_map) {
       scr_insp_entry(k, false);
       scr_str_release(k);
@@ -3430,7 +3455,8 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
     ScrStr *v = insp_dyn_walk(values[e], recurse + 1, depth);
     if (!v) {
       scr_str_release(k);
-      break;
+      insp_collection_abandon(keys, values, taken, is_map, base, recurse);
+      return NULL;
     }
     InspBuf eb = {0};
     ib_bytes(&eb, k->data, k->len);

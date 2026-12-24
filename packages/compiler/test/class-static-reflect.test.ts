@@ -9,6 +9,7 @@ import { expect, test } from "vitest";
 import { jsSymbolKeyedClassName, takeJsSymbolKeyVerdicts } from "../src/frontend/program.js";
 import {
   reflectedClassTargets,
+  takeReflectedAliasLinks,
   takeReflectedAliasSteps,
 } from "../src/frontend/lowering/lower-classes.js";
 import * as ad from "../src/frontend/ts7/adapter.js";
@@ -23,6 +24,10 @@ function readerOver(world: TwoWorlds): any {
     },
     checker: world.c7,
     // `Object.assign(...)` spells the global by name here, as the fixtures do.
+    // The census reads the call's own syntax: a property access is never an
+    // optional chain, and the global is the identifier the fixture spelled.
+    chainBlocked: () => false,
+    isStdlibGlobal: (node: any, name: string) => node?.text === name,
     stdlibGlobalMember: (access: any, name: string) =>
       access.expression?.text === name ? name : null,
     reflectedClassTargets: null,
@@ -175,8 +180,9 @@ test("a factory that answers a structural constructor marks the class it builds"
 
 test("a class-value target resolves each const-alias link once", () => {
   // Every alias in the chain is a target of its own: each chain walk re-visits
-  // the links the walks above it resolved, so a census that asks the checker
-  // per visit costs N². The links are resolved once per symbol.
+  // the links the walks above it resolved, so a census that walked a target's
+  // whole chain costs N² links. Each link is walked once, however many targets
+  // share it.
   const depth = 40;
   const lines = [
     "class Service {",
@@ -189,11 +195,16 @@ test("a class-value target resolves each const-alias link once", () => {
   const world = buildTwoWorlds({ "alias.ts": lines.join("\n") + "\n" });
   try {
     takeReflectedAliasSteps();
+    takeReflectedAliasLinks();
     reflectedClassTargets(readerOver(world));
-    const steps = takeReflectedAliasSteps();
-    // One link per alias, not one per (target, link) pair.
-    expect(steps).toBeGreaterThan(0);
-    expect(steps).toBeLessThanOrEqual(depth * 2);
+    const links = takeReflectedAliasLinks();
+    // One walk per alias, not one per (target, link) pair: every target walks
+    // its own chain again, so the chain of 41 aliases is 861 links when each
+    // target walks its whole chain.
+    expect(links).toBeGreaterThan(0);
+    expect(links).toBeLessThanOrEqual(depth * 2);
+    // The checker resolves each link once too.
+    expect(takeReflectedAliasSteps()).toBeLessThanOrEqual(depth * 2);
   } finally {
     world.dispose();
   }
@@ -224,6 +235,94 @@ test("a symbol-key verdict is computed once per field name", () => {
     // worked out: the per-diagnostic walk is a lookup now.
     for (const name of names) ask(name);
     expect(takeJsSymbolKeyVerdicts()).toBe(0);
+  } finally {
+    world.dispose();
+  }
+});
+
+test("a class a conditional or comma answer hands over is marked", () => {
+  // The wrapper mutates whichever class the expression answers:
+  // `Object.assign(flag ? A : B, { check })` wraps A or B, and
+  // `Object.assign((log(), A), { check })` wraps A. A census that read only the
+  // expression's own type marked neither, so their static calls stayed direct to
+  // the collected method past the wrapper.
+  const world = buildTwoWorlds({
+    "a.ts":
+      "export class A {\n  static check(): number { return 1; }\n}\n" +
+      "export class B {\n  static check(): number { return 2; }\n}\n",
+    "b.ts":
+      'import { A, B } from "./a";\n' +
+      "declare function log(): void;\n" +
+      "const flag = Date.now() > 0;\n" +
+      "Object.assign(flag ? A : B, { check(): number { return 3; } });\n" +
+      "Object.assign((log(), A), { check(): number { return 4; } });\n",
+  });
+  try {
+    const targets = reflectedClassTargets(readerOver(world));
+    for (const name of ["A", "B"]) {
+      const symbol = world.c7.getSymbolAtLocation(classNode(world, "a.ts", name).name);
+      expect(symbol, name).toBeDefined();
+      expect(targets.symbols.has(symbol!) || targets.unjudged, name).toBe(true);
+    }
+  } finally {
+    world.dispose();
+  }
+});
+
+test("a reflection call spelled around the dot or in brackets is found", () => {
+  // `Object . assign(...)`, `Object./* note */assign(...)` and
+  // `Object["assign"](...)` are the same call. A discovery that tested the
+  // file's text for `Object.assign` skipped the file, and the classes these
+  // calls wrap stayed unmarked.
+  const world = buildTwoWorlds({
+    "a.ts":
+      "export class Spaced {\n  static check(): number { return 1; }\n}\n" +
+      "export class Commented {\n  static check(): number { return 2; }\n}\n" +
+      "export class Bracketed {\n  static check(): number { return 3; }\n}\n",
+    "b.ts":
+      'import { Spaced, Commented, Bracketed } from "./a";\n' +
+      "Object . assign(Spaced, { check(): number { return 4; } });\n" +
+      "Object./* note */assign(Commented, { check(): number { return 5; } });\n" +
+      'Object["assign"](Bracketed, { check(): number { return 6; } });\n',
+  });
+  try {
+    const targets = reflectedClassTargets(readerOver(world));
+    for (const name of ["Spaced", "Commented", "Bracketed"]) {
+      const symbol = world.c7.getSymbolAtLocation(classNode(world, "a.ts", name).name);
+      expect(symbol, name).toBeDefined();
+      expect(targets.symbols.has(symbol!) || targets.unjudged, name).toBe(true);
+    }
+  } finally {
+    world.dispose();
+  }
+});
+
+test("a named record answer does not pass for the class behind it", () => {
+  // `new () => Shape` names the shape a value is built with, not the class that
+  // builds it: `Shape` is an interface, and the class behind this constructor is
+  // `Service`. Counting the record as the class value left the census believing
+  // it had judged the target while `Service` stayed unmarked, so the wrapper
+  // `Object.assign` installed on it was bypassed. A constructor whose signatures
+  // name no class must leave the census unjudged, which keeps every class's live
+  // table.
+  const world = buildTwoWorlds({
+    "a.ts":
+      "export interface Shape {\n  check(): number;\n}\n" +
+      "export class Service {\n  static check(): number { return 1; }\n}\n" +
+      "export function makeService(): new () => Shape {\n  return Service as never;\n}\n",
+    "b.ts":
+      'import { makeService } from "./a";\nObject.assign(makeService(), { check(): number { return 2; } });\n',
+  });
+  try {
+    const targets = reflectedClassTargets(readerOver(world));
+    const symbol = world.c7.getSymbolAtLocation(classNode(world, "a.ts", "Service").name);
+    // Either the class is named, or the census could not name it and every class
+    // keeps its live table. The record's own symbol is neither.
+    expect(
+      targets.unjudged ||
+        targets.symbols.has(symbol!) ||
+        targets.types.has(world.c7.getTypeAtLocation(classNode(world, "a.ts", "Service").name)),
+    ).toBe(true);
   } finally {
     world.dispose();
   }

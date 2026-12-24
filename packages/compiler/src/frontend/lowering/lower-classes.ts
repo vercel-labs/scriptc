@@ -17225,8 +17225,7 @@ export function reflectedClassTargets(lowerer: Lowerer): {
    * The checker resolves an alias and finds the const's declaration, and two
    * targets whose chains share a tail — the usual shape, one class reached
    * through a chain of aliases — asked for those links again for every target,
-   * which made a program of N aliased targets cost N² checker calls. The chain
-   * itself is walked per target, but each link is a map lookup. */
+   * which made a program of N aliased targets cost N² checker calls. */
   const aliasNext = new Map<ts.Symbol, ts.Symbol | null>();
   const aliasStep = (sym: ts.Symbol): ts.Symbol | null => {
     const cached = aliasNext.get(sym);
@@ -17263,13 +17262,20 @@ export function reflectedClassTargets(lowerer: Lowerer): {
     aliasNext.set(sym, resolved);
     return resolved;
   };
-  /** Adds every symbol a target's const-alias chain runs through. */
-  const addAliasChain = (start: ts.Symbol, into: Set<ts.Symbol>): void => {
-    const seen = new Set<ts.Symbol>();
-    for (let sym: ts.Symbol | null = start; sym !== null && !seen.has(sym);) {
-      seen.add(sym);
-      into.add(sym);
-      sym = aliasStep(sym);
+  /** The symbols this census has added with their chain, because every alias a
+   * target's chain runs through is a target of its own in the usual shape:
+   * one `Object.assign` per link. Walking each target's chain from its start
+   * re-visits the tail below it once per target — N²/2 links for a chain of N
+   * — so the walk stops at the first symbol it has already added whole. */
+  const chainAdded = new Set<ts.Symbol>();
+  /** Adds every symbol a target's const-alias chain runs through, each alias
+   * once however many targets share it. */
+  const addAliasChain = (start: ts.Symbol): void => {
+    for (let sym: ts.Symbol | null = start; sym !== null; sym = aliasStep(sym)) {
+      if (chainAdded.has(sym)) return;
+      reflectedAliasLinks++;
+      chainAdded.add(sym);
+      symbols.add(sym);
     }
   };
   const record = (target: ts.Expression | undefined): void => {
@@ -17283,6 +17289,32 @@ export function reflectedClassTargets(lowerer: Lowerer): {
       ts.isTypeAssertion(t)
     )
       t = t.expression;
+    /* The wrapper receives one of the values the expression can answer. A comma
+     * answer is its right operand, a conditional answer is either branch, and a
+     * logical one is either side: the class value the wrapper mutates is among
+     * them, so every one joins the census. Reading only the expression's own
+     * type missed all of these — `Object.assign(flag ? A : B, { check })` left
+     * both classes unmarked, and their static calls stayed direct to the
+     * collected method past the wrapper. */
+    if (ts.isBinaryExpression(t) && t.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      record(t.right);
+      return;
+    }
+    if (ts.isConditionalExpression(t)) {
+      record(t.whenTrue);
+      record(t.whenFalse);
+      return;
+    }
+    if (
+      ts.isBinaryExpression(t) &&
+      (t.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        t.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        t.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+    ) {
+      record(t.left);
+      record(t.right);
+      return;
+    }
     /* A call that answers a constructor is the same class value as the class
      * itself: `Object.assign(makeService(), { check })` wraps the class the
      * call returns, and an ordinary static call on any expression of that type
@@ -17343,27 +17375,41 @@ export function reflectedClassTargets(lowerer: Lowerer): {
       return;
     types.add(lowerer.checker.getTypeAtLocation(t));
     const sym = lowerer.checker.getSymbolAtLocation(t);
-    if (sym !== undefined) addAliasChain(sym, symbols);
+    if (sym !== undefined) addAliasChain(sym);
+  };
+  /* Which file can hold a reflection call is decided from the call's syntax, not
+   * from the file's text. A test for the spelling `Object.assign` skipped every
+   * file that spaced the dot out, put a comment before the member name, or
+   * spelled the member in brackets, and a class wrapped there stayed unmarked:
+   * its static calls read the collected method past the wrapper. The walk visits
+   * each implementation file once, like the other whole-program censuses. */
+  const reflectionCallMember = (callee: ts.Expression): string | null => {
+    let access: ts.Expression = callee;
+    while (ts.isParenthesizedExpression(access)) access = access.expression;
+    let name: string | null = null;
+    let base: ts.Expression | null = null;
+    if (ts.isPropertyAccessExpression(access)) {
+      name = access.name.text;
+      base = access.expression;
+    } else if (
+      ts.isElementAccessExpression(access) &&
+      ts.isStringLiteralLike(access.argumentExpression)
+    ) {
+      name = access.argumentExpression.text;
+      base = access.expression;
+    }
+    if (name === null || base === null) return null;
+    if (lowerer.chainBlocked(access)) return null;
+    if (name === "deleteProperty") return lowerer.isStdlibGlobal(base, "Reflect") ? name : null;
+    if (name === "assign" || name === "defineProperty" || name === "defineProperties")
+      return lowerer.isStdlibGlobal(base, "Object") ? name : null;
+    return null;
   };
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
-    if (
-      !ts.sourceTextIncludes(sf, "definePropert") &&
-      !ts.sourceTextIncludes(sf, "deleteProperty") &&
-      !ts.sourceTextIncludes(sf, "Object.assign")
-    )
-      continue;
     ts.walkPreorder(sf, (node) => {
-      if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression))
-        return undefined;
-      const member = node.expression.name.text;
-      if (
-        ((member === "defineProperty" || member === "defineProperties") &&
-          lowerer.stdlibGlobalMember(node.expression, "Object") !== null) ||
-        (member === "deleteProperty" &&
-          lowerer.stdlibGlobalMember(node.expression, "Reflect") !== null) ||
-        (member === "assign" && lowerer.stdlibGlobalMember(node.expression, "Object") !== null)
-      )
-        record(node.arguments.nodes[0]);
+      if (!ts.isCallExpression(node)) return undefined;
+      if (reflectionCallMember(node.expression) === null) return undefined;
+      record(node.arguments.nodes[0]);
       return undefined;
     });
   }
@@ -17388,9 +17434,22 @@ function rejectedProgramClassGroup(lowerer: Lowerer, symbol: ts.Symbol | null): 
  * with N aliased targets costs N links, not N². A scaling test reads this. */
 let reflectedAliasSteps = 0;
 
-/** The alias links the census resolved since the last read. */
+/** The alias links the census walked since the last read. Walking each target's
+ * chain from its start re-visits the tail below it — N²/2 links for a chain of
+ * N targets — so each alias is walked once however many targets share it. A
+ * scaling test reads this. */
+let reflectedAliasLinks = 0;
+
+/** The alias links the census resolved with the checker since the last read. */
 export function takeReflectedAliasSteps(): number {
   const count = reflectedAliasSteps;
   reflectedAliasSteps = 0;
+  return count;
+}
+
+/** The alias links the census walked since the last read. */
+export function takeReflectedAliasLinks(): number {
+  const count = reflectedAliasLinks;
+  reflectedAliasLinks = 0;
   return count;
 }

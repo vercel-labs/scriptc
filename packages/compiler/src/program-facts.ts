@@ -1159,9 +1159,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lower-classes.ts#reflectedClassTargets",
-    4,
+    1,
     "closed-world",
-    "every class value the program hands to `Object.assign`, `Object.defineProperty`, `Object.defineProperties` or `Reflect.deleteProperty`: the three raw-text tests only skip the walk of a file that names none of them, and the walk itself iterates the program's source files; each call it finds is decided from the checker's symbol for the value it names, so only a class a reflection call names changes how it compiles",
+    "every class value the program hands to `Object.assign`, `Object.defineProperty`, `Object.defineProperties` or `Reflect.deleteProperty`, through a comma, conditional or logical answer included: the walk iterates the program's source files once, decides each call from its syntax (a dot or a string-literal bracket on the standard global) and then from the checker's symbol for the value it names, so only a class a reflection call names changes how it compiles",
   ),
   scan(
     "frontend/lowering/lower-event-emitter.ts#emitterEvents",

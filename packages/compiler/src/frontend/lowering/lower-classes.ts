@@ -963,6 +963,34 @@ export interface ClassMethodSignature {
   gen?: NonNullable<IrFunction["generator"]>;
 }
 
+/** What one class's symbol-keyed fields read for one identity: the bindings its
+ * own keys spelled (`own`), over what the classes above it read (`above`). A
+ * subclass shares its base's groups and adds only the bindings its own fields
+ * spell, so sibling subclasses that each declare a computed field over one
+ * base copy nothing; a chain of them costs one group per binding added, not a
+ * copy of the base's list per subclass. */
+export interface SymbolFieldBindingGroup {
+  readonly own: ReadonlySet<ts.Symbol>;
+  readonly above: SymbolFieldBindingGroup | null;
+}
+
+/** The bindings a group chain holds, the classes above first, in the order the
+ * class statements evaluate them. The runtime checks are the same for any
+ * order; the order is kept so a table of them reads as the declarations do. */
+export function symbolFieldBindingSymbols(group: SymbolFieldBindingGroup): ts.Symbol[] {
+  const below: SymbolFieldBindingGroup[] = [];
+  for (
+    let current: SymbolFieldBindingGroup | null = group;
+    current !== null;
+    current = current.above
+  )
+    below.push(current);
+  const symbols: ts.Symbol[] = [];
+  for (let i = below.length - 1; i >= 0; i--)
+    for (const symbol of below[i]!.own) symbols.push(symbol);
+  return symbols;
+}
+
 export interface ClassInfo {
   def: IrClassDef;
   expressionInitializationEmitted?: true;
@@ -1270,12 +1298,7 @@ export interface ClassInfo {
    * name one registered identity through different keys, and each of them
    * reads its own binding. A key written as `Symbol.for("...")` in place
    * reads no binding and adds no entry. */
-  symbolFieldBindings?: Map<ClassSymbolIdentity, ts.Symbol[]>;
-  /** The bindings in `symbolFieldBindings`, for a constant-time "this class
-   * already read this key" answer: a Set lookup instead of scanning the
-   * identity's list once per computed field. Shared with the base like the
-   * list itself, and copied with it when this class adds a binding. */
-  symbolFieldBindingSets?: Map<ClassSymbolIdentity, ReadonlySet<ts.Symbol>>;
+  symbolFieldBindings?: Map<ClassSymbolIdentity, SymbolFieldBindingGroup>;
   /** Stable symbol keys for computed instance methods. */
   symbolMethods?: Map<ClassSymbolIdentity, string>;
   /** GENERIC class FAMILY (`class Box<T>` itself): the synthetic,
@@ -3566,17 +3589,15 @@ export function collectClassShapeInner(
     const ownSymbolFields = new Set<ClassSymbolIdentity>();
     if (base?.symbolFields)
       for (const [symbol, name] of base.symbolFields) symbolFields.set(symbol, name);
-    // The base's lists are SHARED, not copied: a chain of N subclasses that
-    // declare no symbol keys of their own would otherwise copy every
-    // identity's growing list once per subclass, Θ(N²). A list this class
-    // adds to is copied first (copy-on-write), so the base's stays whole.
-    const symbolFieldBindings = new Map<ClassSymbolIdentity, ts.Symbol[]>(
+    // The base's groups are SHARED, not copied: this class's bindings hang off
+    // them in a new group, so sibling subclasses that each declare a computed
+    // field share the base's whole list instead of copying it once each.
+    const symbolFieldBindings = new Map<ClassSymbolIdentity, SymbolFieldBindingGroup>(
       base?.symbolFieldBindings ?? [],
     );
-    const symbolFieldBindingSets = new Map<ClassSymbolIdentity, ReadonlySet<ts.Symbol>>(
-      base?.symbolFieldBindingSets ?? [],
-    );
-    const ownBindingLists = new Set<ClassSymbolIdentity>();
+    /** The identities this class has a group of its own for, so a second field
+     * of the same identity adds to that group instead of chaining another. */
+    const ownBindingGroups = new Set<ClassSymbolIdentity>();
     /** Records the binding a symbol-keyed field's key read: every field of
      * the identity counts, so a later field with a key of its own gets the
      * TDZ check the first one's key would have carried. */
@@ -3585,34 +3606,30 @@ export function collectClassShapeInner(
       binding: ts.Symbol | undefined,
     ): void => {
       if (binding === undefined) return;
-      const bindings = symbolFieldBindings.get(identity);
-      if (bindings === undefined) {
-        symbolFieldBindings.set(identity, [binding]);
-        symbolFieldBindingSets.set(identity, new Set([binding]));
-        ownBindingLists.add(identity);
+      const group = symbolFieldBindings.get(identity);
+      if (group === undefined) {
+        symbolFieldBindings.set(identity, { own: new Set([binding]), above: null });
+        ownBindingGroups.add(identity);
         return;
       }
-      // A Set, not `bindings.includes`: a registry identity can name the same
-      // key from many fields, and a linear scan per computed field made the
-      // class's own declarations cost fields × bindings.
-      const known = symbolFieldBindingSets.get(identity);
-      if (known !== undefined && known.has(binding)) return;
-      if (known === undefined) {
+      if (ownBindingGroups.has(identity)) {
+        // This class's own group: a Set lookup, not a scan of the chain.
+        (group.own as Set<ts.Symbol>).add(binding);
+        return;
+      }
+      // The classes above may have read this binding already; each level's own
+      // set answers in constant time, and the chain is as deep as the classes
+      // that contributed a binding, not as deep as their bindings.
+      for (
+        let current: SymbolFieldBindingGroup | null = group;
+        current !== null;
+        current = current.above
+      ) {
         symbolBindingScans++;
-        if (bindings.includes(binding)) return;
+        if (current.own.has(binding)) return;
       }
-      if (!ownBindingLists.has(identity)) {
-        // Copy-on-write: this class is the first of its line to add a
-        // binding, so the shared list and set become its own.
-        const copy = [...bindings, binding];
-        symbolBindingCopies += copy.length;
-        symbolFieldBindings.set(identity, copy);
-        symbolFieldBindingSets.set(identity, new Set(copy));
-        ownBindingLists.add(identity);
-        return;
-      }
-      bindings.push(binding);
-      if (known !== undefined) (known as Set<ts.Symbol>).add(binding);
+      symbolFieldBindings.set(identity, { own: new Set([binding]), above: group });
+      ownBindingGroups.add(identity);
     };
     const symbolMethods = new Map<ClassSymbolIdentity, string>();
     if (base?.symbolMethods)
@@ -6538,7 +6555,6 @@ export function collectClassShapeInner(
       ...(symbolFields.size > 0 ? { symbolFields } : {}),
       ...(ownSymbolFields.size > 0 ? { ownSymbolFields } : {}),
       ...(symbolFieldBindings.size > 0 ? { symbolFieldBindings } : {}),
-      ...(symbolFieldBindingSets.size > 0 ? { symbolFieldBindingSets } : {}),
       ...(symbolMethods.size > 0 ? { symbolMethods } : {}),
       ...(classDecoratorNodes.length > 0
         ? {
@@ -17247,22 +17263,23 @@ function rejectedProgramClassGroup(lowerer: Lowerer, symbol: ts.Symbol | null): 
   return declarationGroupKey(symbol);
 }
 
-/** The inherited symbol-keyed binding entries the class lowering copied
- * since the last read, and the linear scans it ran to dedupe one. A subclass
- * that declares no symbol keys shares its base's list (copy-on-write) and
- * answers each read from a Set, so a chain of them copies nothing and scans
- * nothing; a scaling test reads these counts instead of timing. */
+/** What the class lowering copied of an inherited symbol-keyed binding list,
+ * and the groups it looked through to dedupe one, since the last read. A
+ * subclass shares its base's groups and adds one of its own, so it copies no
+ * inherited entry at all whatever its base's list holds; the copies count must
+ * stay zero, and a scaling test reads both instead of timing. */
 let symbolBindingCopies = 0;
 let symbolBindingScans = 0;
 
-/** The inherited binding entries copied since the last read. */
+/** The inherited binding entries copied since the last read: zero by
+ * construction, and a regression that reintroduced a copy would show here. */
 export function takeSymbolBindingCopies(): number {
   const count = symbolBindingCopies;
   symbolBindingCopies = 0;
   return count;
 }
 
-/** The binding-list scans since the last read. */
+/** The binding groups read to dedupe a binding since the last read. */
 export function takeSymbolBindingScans(): number {
   const count = symbolBindingScans;
   symbolBindingScans = 0;

@@ -170,6 +170,14 @@ function registeredSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymbo
  * (a direct class identifier, a `const` alias of one, or a namespace-qualified
  * class identifier). Calls, getters, comma expressions, and mutable bindings
  * return false so folding never drops receiver side effects. */
+/** The purity of the const-alias chain that starts at one alias, by the alias
+ * symbol. Keys that spell the same class through an alias share the chain — the
+ * Drizzle idiom reads one table through `Table`, `Sub` and a `const` of either —
+ * so each alias is walked once: N keys over a chain of N aliases cost N steps
+ * rather than N². A cycle in the chain can only answer false (no class sits at
+ * its end), so a cycle-broken answer is a fact about the alias too. */
+const pureClassReceiverAliases = new WeakMap<ts.Symbol, boolean>();
+
 function isPureClassReceiver(
   lowerer: Lowerer,
   expr: ts.Expression,
@@ -179,22 +187,26 @@ function isPureClassReceiver(
   if (ts.isIdentifier(expr)) {
     const sym = lowerer.resolveValueSymbol(expr);
     if (sym === null || seen.has(sym)) return false;
+    const cached = pureClassReceiverAliases.get(sym);
+    if (cached !== undefined) return cached;
     seen.add(sym);
     const decl = sym.valueDeclaration;
-    if (decl === undefined) return false;
-    if (ts.isClassDeclaration(decl)) return true;
-    if (
-      ts.isVariableDeclaration(decl) &&
-      decl.initializer !== undefined &&
-      ts.isVariableDeclarationList(decl.parent) &&
-      (decl.parent.flags & ts.NodeFlags.Const) !== 0
-    ) {
-      let init: ts.Expression = decl.initializer;
-      while (ts.isParenthesizedExpression(init)) init = init.expression;
-      if (ts.isClassExpression(init)) return true;
-      return isPureClassReceiver(lowerer, init, seen);
+    let answer = false;
+    if (decl !== undefined) {
+      if (ts.isClassDeclaration(decl)) answer = true;
+      else if (
+        ts.isVariableDeclaration(decl) &&
+        decl.initializer !== undefined &&
+        ts.isVariableDeclarationList(decl.parent) &&
+        (decl.parent.flags & ts.NodeFlags.Const) !== 0
+      ) {
+        let init: ts.Expression = decl.initializer;
+        while (ts.isParenthesizedExpression(init)) init = init.expression;
+        answer = ts.isClassExpression(init) || isPureClassReceiver(lowerer, init, seen);
+      }
     }
-    return false;
+    pureClassReceiverAliases.set(sym, answer);
+    return answer;
   }
   if (ts.isPropertyAccessExpression(expr) && !expr.questionDotToken && ts.isIdentifier(expr.name)) {
     let base: ts.Expression = expr.expression;
@@ -214,6 +226,19 @@ function isPureClassReceiver(
   return false;
 }
 
+/** The receiver checks the static-table fold ran since the last read. A table
+ * whose own answer is already cached as mutable is not walked again, so K keys
+ * on one mutated table cost no receiver walks at all. A scaling test reads
+ * this. */
+let staticTableReceiverChecks = 0;
+
+/** The receiver checks the static-table fold ran since the last read. */
+export function takeStaticTableReceiverChecks(): number {
+  const count = staticTableReceiverChecks;
+  staticTableReceiverChecks = 0;
+  return count;
+}
+
 /** Whether `key.expression` is a pure static-table access (`Table.Symbol`,
  * `Sub.Symbol`, `ns.Table.Symbol`) targeting `tableMemberSym` with no
  * effectful receiver (`getTable().Symbol.Name`, `(bump(), Table).Symbol.Name`). */
@@ -222,6 +247,7 @@ function isPureStaticTableReceiver(
   expr: ts.Expression,
   tableMemberSym: ts.Symbol,
 ): boolean {
+  staticTableReceiverChecks++;
   while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
   if (!ts.isPropertyAccessExpression(expr) || expr.questionDotToken || !ts.isIdentifier(expr.name))
     return false;
@@ -239,6 +265,44 @@ function isPureStaticTableReceiver(
  * plain properties, the key's receiver must be pure (so folding never drops
  * side effects), and no assignment, delete, bracket read, reuse or escape of
  * the table may exist anywhere (a mutated or observed table stays dynamic). */
+/** Whether every entry of a static symbol table is a plain property assignment
+ * with a fixed key: the whole-table requirement a computed key's fold rests on
+ * (a spread, a shorthand or a computed key could put something else in the
+ * table). Every key a program reads off one table asks this of the same
+ * entries, so the answer is worked out once per table literal: a table of M
+ * entries read by K keys cost K × M entries before, and costs M. */
+function plainStaticTableEntries(table: ts.ObjectLiteralExpression): boolean {
+  const cached = plainStaticTableTables.get(table);
+  if (cached !== undefined) return cached;
+  let plain = true;
+  for (const entry of table.properties.nodes) {
+    staticTableEntryScans++;
+    if (!ts.isPropertyAssignment(entry) || ts.isComputedPropertyName(entry.name)) {
+      plain = false;
+      break;
+    }
+  }
+  plainStaticTableTables.set(table, plain);
+  return plain;
+}
+
+/** Whole-program answers about a table literal, by the literal: the table graph
+ * does not change while lowering, and the nodes belong to one program. */
+const plainStaticTableTables = new WeakMap<ts.ObjectLiteralExpression, boolean>();
+
+/** The table entries the static-table checks have inspected since the last
+ * read. A program of K computed keys on one table of M entries inspects M
+ * entries, not K × M. A scaling test reads this count instead of timing the
+ * compile. */
+let staticTableEntryScans = 0;
+
+/** The table entries the static-table checks inspected since the last read. */
+export function takeStaticTableEntryScans(): number {
+  const count = staticTableEntryScans;
+  staticTableEntryScans = 0;
+  return count;
+}
+
 function staticTableSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymbolKey | null {
   if (!ts.isPropertyAccessExpression(key) || key.questionDotToken) return null;
   if (!ts.isIdentifier(key.name)) return null;
@@ -264,22 +328,23 @@ function staticTableSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymb
   if (!ts.isClassLikeDeclaration(decl)) return null;
   // The queried member must be a plain literal Symbol registry call, and the
   // whole table must be literal properties (a spread could override it).
-  for (const entry of table.properties.nodes) {
-    if (!ts.isPropertyAssignment(entry) || ts.isComputedPropertyName(entry.name)) return null;
-  }
+  if (!plainStaticTableEntries(table)) return null;
   const call = literalSymbolCallOf(lowerer, property.initializer);
   if (call === null || !call.registered) return null;
   const tableMemberSym = ts.isIdentifier(member.name)
     ? (lowerer.checker.getSymbolAtLocation(member.name) ?? null)
     : null;
   if (tableMemberSym === null) return null;
-  if (!isPureStaticTableReceiver(lowerer, key.expression, tableMemberSym)) return null;
+  /* The table's own answer comes first: it is cached per table, and a table the
+   * program mutates cannot fold whatever the receiver is, so the receiver walk
+   * is skipped for every later key. */
   const immutable = tableImmutability(
     lowerer,
     tableMemberSym,
     decl.name !== undefined ? (lowerer.checker.getSymbolAtLocation(decl.name) ?? null) : null,
   );
   if (!immutable) return null;
+  if (!isPureStaticTableReceiver(lowerer, key.expression, tableMemberSym)) return null;
   // The fold replaces a READ of the class binding (`Table.Symbol.Name`): a
   // cyclic program's TDZ check for that class still has to run at the class
   // statement, so the class symbol is recorded for the cycle census, which
@@ -402,6 +467,19 @@ function classValueEscapes(node: ts.Expression): boolean {
   return true;
 }
 
+/** The source nodes the static-table index walked since the last read. The
+ * index is one pass over the program's own sources however many tables the
+ * program has; a per-table rescan made N tables cost N passes. A scaling test
+ * reads this count instead of timing the compile. */
+let staticTableIndexNodes = 0;
+
+/** The nodes the static-table index walked since the last read. */
+export function takeStaticTableIndexNodes(): number {
+  const count = staticTableIndexNodes;
+  staticTableIndexNodes = 0;
+  return count;
+}
+
 function tableFacts(lowerer: Lowerer): StaticTableFacts {
   const cached = lowerer.staticTableFacts;
   if (cached !== undefined) return cached;
@@ -446,6 +524,7 @@ function tableFacts(lowerer: Lowerer): StaticTableFacts {
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     ts.walkPreorder(sf, (node) => {
+      staticTableIndexNodes++;
       if (ts.isCallExpression(node)) {
         const mutator = mutatorCallMember(node.expression);
         if (mutator !== null) facts.mutators.push({ node, root: mutator.root, name: mutator.name });

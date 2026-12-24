@@ -6,7 +6,7 @@
  * temporal-dead-zone ReferenceError, with the same message. */
 import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
-import type { ClassInfo } from "./lower-classes.js";
+import { symbolFieldBindingSymbols, type ClassInfo } from "./lower-classes.js";
 import {
   cycleEarlyBindings,
   isJsSourceFile,
@@ -244,9 +244,10 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
       // the ones this class's fields read, never every binding of the entry:
       // that would put each one on every class that names the entry, and N
       // cyclic bindings with N classes then hold N² checks.
-      const spelled =
-        typeof identity === "string" ? (info.symbolFieldBindings?.get(identity) ?? []) : [];
-      const declared: readonly ts.Symbol[] = typeof identity === "string" ? spelled : [identity];
+      const group =
+        typeof identity === "string" ? info.symbolFieldBindings?.get(identity) : undefined;
+      const declared: readonly ts.Symbol[] =
+        group !== undefined ? symbolFieldBindingSymbols(group) : [identity];
       for (const symbol of declared) {
         const global = lowerer.globalsBySymbol.get(symbol);
         if (global === undefined) continue;
@@ -659,6 +660,17 @@ export function takeCycleReturnSymbols(): number {
   return count;
 }
 
+/** The parent links the widening walked to find an anonymous function's named
+ * caller since the last read. A scaling test reads this count. */
+let cycleReturnAncestorSteps = 0;
+
+/** The parent links the widening walked since the last read. */
+export function takeCycleReturnAncestorSteps(): number {
+  const count = cycleReturnAncestorSteps;
+  cycleReturnAncestorSteps = 0;
+  return count;
+}
+
 /** Marks every function whose body returns a read of a widened module `var`
  * — directly, or by calling a function already marked here (a forwarding
  * function). Before that var's declaration runs the slot holds Node's
@@ -713,16 +725,37 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
     return values;
   };
   const queue: ts.SignatureDeclaration[] = [];
-  /** The nearest function above `node` that has a symbol: the caller an
-   * anonymous function's answer reaches. */
+  /** The nearest function above each node that has a symbol, worked out once per
+   * node. Every level of a nest of N immediately-invoked closures can answer the
+   * early read, so every level asks for its caller: a chain walked per level is
+   * N² parent steps, and one checker lookup per step. The answer is the same for
+   * every node between a function and its nearest named ancestor, so the walk
+   * fills each node it passes; a later ask stops at the first node already
+   * filled. */
+  const namedAncestorOf = new Map<ts.Node, ts.SignatureDeclaration | null>();
   const namedAncestor = (node: ts.Node): ts.SignatureDeclaration | undefined => {
+    const trail: ts.Node[] = [];
+    let found: ts.SignatureDeclaration | null = null;
     for (let parent: ts.Node | undefined = node.parent; parent; parent = parent.parent) {
+      const cached = namedAncestorOf.get(parent);
+      if (cached !== undefined) {
+        found = cached;
+        break;
+      }
+      trail.push(parent);
       if (ts.isFunctionLike(parent) && !ts.isConstructorDeclaration(parent)) {
         const candidate = parent as ts.SignatureDeclaration;
-        if (symbolOf(candidate) !== undefined) return candidate;
+        if (symbolOf(candidate) !== undefined) {
+          found = candidate;
+          break;
+        }
       }
     }
-    return undefined;
+    for (const visited of trail) {
+      namedAncestorOf.set(visited, found);
+      cycleReturnAncestorSteps++;
+    }
+    return found ?? undefined;
   };
   const mark = (node: ts.SignatureDeclaration): void => {
     marked.add(node);

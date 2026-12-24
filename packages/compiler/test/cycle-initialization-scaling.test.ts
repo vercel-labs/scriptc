@@ -26,7 +26,10 @@ import { join } from "node:path";
 import { afterAll, expect, test } from "vitest";
 import { analyze, compile } from "../src/index.js";
 import { takeCycleGuardQuestions } from "../src/frontend/lowering/symbol-fields.js";
-import { takeCycleReturnWalk } from "../src/frontend/lowering/cycle-initialization.js";
+import {
+  takeCycleReturnAncestorSteps,
+  takeCycleReturnWalk,
+} from "../src/frontend/lowering/cycle-initialization.js";
 import {
   takeSymbolBindingCopies,
   takeSymbolBindingScans,
@@ -190,6 +193,45 @@ test(
   },
 );
 
+/** A cycle whose reader returns a nest of `depth` immediately-invoked closures,
+ * every one of which answers the early binding before it yields to the level
+ * below: each level's return reads the binding, so each level asks which named
+ * function its answer reaches. */
+function nestedReaderProgram(depth: number): Record<string, string> {
+  let body = "return a;";
+  for (let level = 0; level < depth; level++)
+    body = `return (() => {\n    if (a) return a;\n    ${body}\n  })();`;
+  return {
+    "b.ts": `import { a } from "./a.ts";\n\nexport function touch(): number {\n  ${body}\n}\n`,
+    "a.ts": `import { touch } from "./b.ts";\n\nexport var a: number = touch() as number;\n`,
+    "main.ts": `import { a } from "./a.ts";\nconsole.log(a);\n`,
+  };
+}
+
+/** The parent links the widening walks for a nest of `depth` readers. */
+async function returnAncestorSteps(depth: number): Promise<number> {
+  const dir = await project(nestedReaderProgram(depth));
+  takeCycleReturnAncestorSteps();
+  const { coverage } = analyze(join(dir, "main.ts"), {});
+  expect(coverage.diagnostics.map((d) => `${d.code}: ${d.message}`)).toEqual([]);
+  return takeCycleReturnAncestorSteps();
+}
+
+test(
+  "every level of an anonymous nest finds its named caller in one walk",
+  { timeout: 240_000 },
+  async () => {
+    const shallow = await returnAncestorSteps(20);
+    const deep = await returnAncestorSteps(40);
+    // Each level asks for the named function its answer reaches, and the walk
+    // fills every node it passes, so the deeper nest reads each parent link
+    // once. Walking the chain per level cost the shallow nest about 1,050 links
+    // and the deep one about 4,100.
+    expect(shallow).toBeGreaterThan(0);
+    expect(deep).toBeLessThanOrEqual(shallow * 2.6);
+  },
+);
+
 /** A chain of `depth` subclasses of one class that declares a registry-keyed
  * field. None of them declares a symbol key of its own, so every one inherits
  * the base's binding list whole. */
@@ -240,6 +282,47 @@ test("a subclass that declares no symbol key shares its base's binding list", as
   // at any depth.
   expect(shallow.copies).toBe(0);
   expect(deep.copies).toBe(0);
+});
+
+/** A base class whose symbol-keyed fields read `bindings` different bindings of
+ * one registry identity, and `siblings` subclasses that each declare a field
+ * keyed by a binding of their own. */
+function siblingProgram(bindings: number, siblings: number): Record<string, string> {
+  const keys = Array.from({ length: bindings }, (_, i) => `const k${i} = Symbol.for("sib-key");`);
+  const fields = Array.from({ length: bindings }, (_, i) => `  [k${i}]: number = ${i};`);
+  const subkeys = Array.from(
+    { length: siblings },
+    (_, i) => `const s${i} = Symbol.for("sib-key");`,
+  );
+  const subclasses = Array.from(
+    { length: siblings },
+    (_, i) => `class Sub${i} extends Base {\n  [s${i}]: number = ${i};\n}`,
+  );
+  return {
+    "main.ts": [
+      ...keys,
+      ...subkeys,
+      "class Base {",
+      ...fields,
+      "}",
+      ...subclasses,
+      `console.log(new Sub0() instanceof Base);`,
+    ].join("\n"),
+  };
+}
+
+test("a sibling subclass that adds a binding copies nothing of its base's list", async () => {
+  const shared = await project(siblingProgram(40, 8));
+  takeSymbolBindingCopies();
+  await compile(join(shared, "main.ts"), {
+    outDir: shared,
+    outPath: join(shared, "main.ir.json"),
+    outputKind: "ir",
+  });
+  const copies = takeSymbolBindingCopies();
+  // Each sibling shares the base's 40 bindings and adds one of its own. The
+  // copy-on-write list copied all 40 once per sibling.
+  expect(copies).toBe(0);
 });
 
 test("the inherited binding dedupe answers from a Set, not a scan", async () => {

@@ -2,6 +2,11 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { runFrontend } from "../src/frontend/pipeline.js";
+import {
+  takeStaticTableEntryScans,
+  takeStaticTableIndexNodes,
+  takeStaticTableReceiverChecks,
+} from "../src/frontend/lowering/symbol-fields.js";
 import { loadProgram } from "../src/frontend/program.js";
 import { createNodeFrontendServices } from "../src/frontend/services-node.js";
 
@@ -122,5 +127,92 @@ describe("static symbol-table immutability and receiver purity", () => {
         label,
       ).toBe(true);
     }
+  });
+
+  /** One immutable table of `entries` keys and a class whose `keys` own fields
+   * are keyed by them. */
+  function tableWithKeys(entries: number, keys: number): string {
+    const table = Array.from({ length: entries }, (_, i) => `k${i}: Symbol.for("scale:t${i}")`);
+    const fields = Array.from(
+      { length: keys },
+      (_, i) => `  [Table.Symbol.k${i % entries}] = ${i};`,
+    );
+    return `
+      class Table {
+        static readonly Symbol = { ${table.join(", ")} };
+      }
+      class Row {
+${fields.join("\n")}
+      }
+      console.log(new Row());
+    `;
+  }
+
+  test("a computed key checks its table's entries once per table, not once per key", () => {
+    const entries = 40;
+    const keys = 40;
+    takeStaticTableEntryScans();
+    const res = lowerSnippet("table-entry-scans", tableWithKeys(entries, keys));
+    const scans = takeStaticTableEntryScans();
+    expect(res.diagnostics.filter((d) => d.code === "SC1090")).toEqual([]);
+    // Every key reads the same table: the entries are inspected once, not once
+    // per key. A per-key walk cost keys × entries here.
+    expect(scans).toBeGreaterThan(0);
+    expect(scans).toBeLessThanOrEqual(entries * 2);
+  });
+
+  /** `tables` classes that each declare their own immutable table and read one
+   * key off it. */
+  function tableProgram(tables: number): string {
+    const lines: string[] = [];
+    for (let i = 0; i < tables; i++) {
+      lines.push(
+        `class Table${i} {`,
+        `  static readonly Symbol = { Name: Symbol.for("scale:table${i}") };`,
+        `}`,
+        `class Row${i} {`,
+        `  [Table${i}.Symbol.Name] = ${i};`,
+        `}`,
+      );
+    }
+    lines.push(`console.log(new Row0());`);
+    return lines.join("\n");
+  }
+
+  test("the immutability proof indexes the program once, not once per table", () => {
+    takeStaticTableIndexNodes();
+    lowerSnippet("table-index-few", tableProgram(8));
+    const few = takeStaticTableIndexNodes();
+    takeStaticTableIndexNodes();
+    lowerSnippet("table-index-many", tableProgram(32));
+    const many = takeStaticTableIndexNodes();
+    // Four times the tables is four times the program, which the shared index
+    // walks once. A proof that rescanned every AST per table cost 16 times the
+    // nodes here.
+    expect(few).toBeGreaterThan(0);
+    expect(many).toBeLessThanOrEqual(few * 6);
+  });
+
+  /** `keys` classes that each read one key off a table the program mutates. */
+  function mutatedTableProgram(keys: number): string {
+    const lines = [
+      "class Table {",
+      '  static readonly Symbol = { Name: Symbol.for("mutated:name") };',
+      "}",
+      '(Table.Symbol as Record<string, unknown>).Name = Symbol.for("mutated:other");',
+    ];
+    for (let i = 0; i < keys; i++)
+      lines.push(`class Row${i} {`, `  [Table.Symbol.Name] = ${i};`, `}`);
+    lines.push("console.log(new Row0());");
+    return lines.join("\n");
+  }
+
+  test("a table already known mutable is not walked again for each key", () => {
+    const keys = 40;
+    takeStaticTableReceiverChecks();
+    lowerSnippet("table-receiver-checks", mutatedTableProgram(keys));
+    // The table's own answer is cached per table, and a table the program wrote
+    // cannot fold whatever its receiver is: no key walks the receiver.
+    expect(takeStaticTableReceiverChecks()).toBe(0);
   });
 });

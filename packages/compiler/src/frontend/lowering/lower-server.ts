@@ -3650,8 +3650,7 @@ function lowerNetServerMethodCall(
      * context, so a stream handed to a TLS server runs the server
      * handshake over it. A plain net server has no such wrap; its stream
      * form is a refusal (a socket is what it accepts). */
-    const sockClass =
-      sock.type.kind === "object" ? lowerer.classes.get(sock.type.className) : null;
+    const sockClass = sock.type.kind === "object" ? lowerer.classes.get(sock.type.className) : null;
     const sockDuplex = sock.type.kind !== "netSocket" && streamSidesOf(lowerer, sockClass) === "rw";
     if (sock.type.kind !== "netSocket" && !sockDuplex) {
       lowerer.noLowering(

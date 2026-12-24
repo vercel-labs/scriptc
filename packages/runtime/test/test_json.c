@@ -90,6 +90,13 @@ static ScrDyn *symbol_field_view_materialize(void *value) {
   return view;
 }
 
+static ScrDyn *program_accessor_get(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  return scr_dyn_new_num(1);
+}
+
 static void typed_view_keeps_a_program_accessor_over_a_native_field(void) {
   ScrStr *source = S("native identity");
   ScrDyn *capsule = scr_dyn_new_typed_ref(source, view_retain, view_release, "test", 4,
@@ -98,7 +105,10 @@ static void typed_view_keeps_a_program_accessor_over_a_native_field(void) {
   check(first->kind == SCR_DYN_OBJ, "the symbol-field view begins valid");
   ScrDyn *descriptor = scr_dyn_new_obj();
   scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
-  scr_dyn_obj_set(descriptor, "get", 3, scr_dyn_new_obj());
+  /* A getter must be callable: defineProperty throws on a plain object here,
+   * which left the suite with a pending exception and the pair leaked. */
+  scr_dyn_obj_set(descriptor, "get", 3,
+                  scr_dyn_new_func(scr_closure_new(NULL, 0), program_accessor_get, 0, "", "get"));
   ScrStr *name = scr_str_new("value", 5);
   ScrDyn *key = scr_dyn_new_str(name);
   scr_dyn_release(scr_dyn_define_property(first, key, descriptor));

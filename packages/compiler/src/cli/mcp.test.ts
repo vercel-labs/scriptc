@@ -270,6 +270,38 @@ test("build and coverage always write the diagnostics envelope, and --print is t
   );
 });
 
+test("library builds expose structured diagnostics through MCP", () => {
+  const buildLib = command("build-lib");
+  expect(toolArgv(buildLib, { profile: "library.json" })).toEqual([
+    "build",
+    "--lib",
+    "--profile=library.json",
+    "--print=diagnostics",
+  ]);
+
+  const diagnostics = {
+    schema: "scriptc-diagnostics",
+    schemaVersion: 1,
+    command: "build",
+    entry: "/example/library.json",
+    success: false,
+    diagnostics: [{ code: "SC4005", file: "/example/index.ts", line: 3, column: 1 }],
+  };
+  expect(
+    callResult(buildLib, {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      stdout: JSON.stringify(diagnostics),
+      stderr: "",
+      truncated: false,
+    }),
+  ).toMatchObject({
+    isError: true,
+    structuredContent: { exitCode: 1, diagnostics },
+  });
+});
+
 test("wrong types and unknown arguments are refused before anything runs", () => {
   const build = command("build");
   expect(() => toolArgv(build, { file: 1 })).toThrow("file must be a string");

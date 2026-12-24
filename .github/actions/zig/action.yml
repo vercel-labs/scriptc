@@ -147,6 +147,19 @@ runs:
         if [ -z "$zig" ] && command -v zig >/dev/null 2>&1; then
           zig=$(dirname "$(command -v zig)")
         fi
+        # A pinned archive no source served, or a setup-zig that only filled the
+        # tool cache, still leaves the installation on disk: take the first
+        # 0.16.0 tree the caches hold before failing the lane.
+        if [ -z "$zig" ]; then
+          for root in "${RUNNER_TOOL_CACHE:-}/zig/0.16.0" "${AGENT_TOOLSDIRECTORY:-}/zig/0.16.0"; do
+            case "$root" in /zig/*) continue ;; esac
+            candidate=$(find "$root" -maxdepth 2 -type f -name zig 2>/dev/null | head -1)
+            if [ -n "$candidate" ]; then
+              zig=$(dirname "$candidate")
+              break
+            fi
+          done
+        fi
         if [ -z "$zig" ]; then
           echo "::error::no Zig 0.16.0 installation to select"
           exit 1
@@ -166,6 +179,16 @@ runs:
         }
         if (-not $zig -and (Get-Command zig -ErrorAction SilentlyContinue)) {
           $zig = Split-Path (Get-Command zig).Source
+        }
+        # Same last resort as the Unix step: a 0.16.0 tree that only reached the
+        # tool cache is still a usable installation.
+        if (-not $zig) {
+          foreach ($root in @("$env:RUNNER_TOOL_CACHE\zig\0.16.0", "$env:AGENT_TOOLSDIRECTORY\zig\0.16.0")) {
+            if ($root -like "\zig\*") { continue }
+            if (-not (Test-Path $root)) { continue }
+            $candidate = Get-ChildItem -Path $root -Filter zig.exe -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($candidate) { $zig = $candidate.DirectoryName; break }
+          }
         }
         if (-not $zig) { throw "no Zig 0.16.0 installation to select" }
         $version = (& "$zig\zig.exe" version).Trim()

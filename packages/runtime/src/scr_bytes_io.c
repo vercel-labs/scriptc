@@ -4672,12 +4672,16 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
    * the one the open uses, so `a` never turns into a `w` truncation. */
   ScrDyn *flag_value = NULL;
   if (!scr_fs_cb_write_options(options)) return NULL;
+  /* Node's order is getOptions' two encoding reads, then flush, then flag,
+   * then Buffer.from's third encoding read: a flush getter that changes
+   * options.flag is seen by the open, and a flag getter that changes
+   * options.encoding is seen by the conversion. */
+  if (!scr_fs_cb_write_flush(options, &flush)) return NULL;
   if (options->kind != SCR_DYN_STR && options->kind != SCR_DYN_FUNC) {
     flag_value = scr_fs_cb_option(options, "flag");
     if (flag_value == NULL) return NULL;
   }
-  if (!scr_fs_cb_write_flush(options, &flush) ||
-      !scr_fs_cb_write_data(data, options, &write_data)) {
+  if (!scr_fs_cb_write_data(data, options, &write_data)) {
     scr_dyn_release(flag_value);
     return NULL;
   }

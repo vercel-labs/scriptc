@@ -308,6 +308,28 @@ export function nodeIslandDataFileDiag(message: string, loc: SrcLoc): ScrDiagnos
 
 /* ── SC6xxx: divergences from Node (warnings) ─────────────────────────── */
 
+/** SC6010 — code generation from strings (`new Function`, `Function(...)`,
+ * `eval` with a non-literal) inside an npm package. A compiled program
+ * cannot compile code at run time, so the site throws the catchable EvalError
+ * Node raises under --disallow-code-generation-from-strings. The package
+ * still compiles natively (it is not a Node island); this warning names the
+ * package, file and line so a program that reaches the site knows. */
+export function packageCodeGenerationDiag(
+  pkg: string,
+  file: string,
+  line: number,
+  loc: SrcLoc,
+): ScrDiagnostic {
+  const at = `${file.split("\\").join("/")}:${line}`;
+  return {
+    code: "SC6010",
+    severity: "warning",
+    message: `code generation from strings in npm package '${pkg}' (${at}) throws EvalError at run time in the compiled program; Node compiles it there. Rerun Node with --disallow-code-generation-from-strings to match`,
+    loc,
+    hint: "keep the generated-code path out of the program's reachable paths, or move it to project code the compiler refuses at build time",
+  };
+}
+
 /** SC6008 — tsc drops an import whose only uses it resolves at compile time
  * (const enum members, which it inlines; an import alias of the binding
  * that is used only in types), so its output never loads the module. The
@@ -464,6 +486,27 @@ export function castThroughUnknownDiag(
     message: `'${cast}' asserts '${source}' (of type '${from}') to '${to}' through 'unknown': Node erases both assertions and the value flows on as it is, while the compiled program still has to produce a '${to}' from it and throws a TypeError when the value has another layout`,
     loc,
     hint: `narrow '${source}' to a value that can be checked against '${to}' (a type guard or a schema check), or convert it explicitly; an assertion through 'unknown' is still checked at run time`,
+  };
+}
+
+/** SC2018 — `null` or `undefined` asserted through `unknown` or `any` to a
+ * type whose slot cannot hold it (`model: null as unknown as Model`, a
+ * placeholder the program assigns before its first read). Node erases both
+ * assertions and keeps the unit until a use fails on it; a compiled slot of
+ * a class, record or array type has no null or undefined to store, so the
+ * build refuses the cast by name instead of throwing where the value is
+ * stored. */
+export function unitPlaceholderDiag(
+  cast: string,
+  unit: "null" | "undefined",
+  to: string,
+  loc: SrcLoc,
+): ScrDiagnostic {
+  return {
+    code: "SC2018",
+    message: `'${cast}' puts ${unit} in a '${to}' slot, which cannot hold ${unit} in a compiled program: Node erases both assertions and keeps ${unit} until a use fails on it`,
+    loc,
+    hint: `type the slot as '${to} | ${unit}' and read it with a non-null assertion (\`slot!\`), or create the value where the slot is declared; a class field declared '${to}' with a definite assignment assertion (\`field!: ${to}\`) can also be assigned later`,
   };
 }
 
@@ -1203,6 +1246,7 @@ export function ffiBindingDiag(name: string, detail: string, loc: SrcLoc): ScrDi
 export function ffiUnusedBindingDiag(name: string, loc: SrcLoc): ScrDiagnostic {
   return {
     code: "SC5005",
+    severity: "warning",
     message: `FFI manifest binding '${name}' is not declared in this program, so it is not bound`,
     loc,
     hint:
@@ -1342,7 +1386,7 @@ export const UNSUPPORTED: Record<string, UnsupportedEntry> = {
   SC1042: {
     feature: "logical operators on mixed operand types",
     milestone: "later",
-    hint: "give both operands the same type (number, string, or boolean)",
+    hint: "a left operand the checker proves truthy or falsy compiles (the pair answers the operand JS picks); a result with no representable type — a `never` operand or an unmappable union — still stops here",
   },
   SC1043: { feature: "comparing non-number, non-string values", milestone: "M1" },
   SC1045: {
@@ -1907,19 +1951,20 @@ export function stdlibSnapshotValueUseDiag(
 }
 
 /** A REACHED use of a part of the WebAssembly API scriptc does not
- * implement yet (SC2020): the streaming functions, Tag and Exception, the
- * classes as values. compile, instantiate, validate, the Module, Instance,
- * Memory, Table and Global constructors, Module.imports/exports/
+ * implement yet (SC2020): Tag and Exception, the classes and the streaming
+ * functions as values, prototype methods. compile, compileStreaming,
+ * instantiate, instantiateStreaming, validate, the Module, Instance, Memory,
+ * Table, Global, Tag and Exception constructors, Module.imports/exports/
  * customSections and the error classes lower (builtins/webassembly.ts).
  * `surface` names what was used ('WebAssembly.compileStreaming',
  * 'WebAssembly.Memory'). */
 export function webAssemblyDiag(surface: string, loc: SrcLoc): ScrDiagnostic {
   return {
     code: "SC2020",
-    message: `'${surface}' is not supported yet: scriptc implements WebAssembly.compile, instantiate, validate, the Module, Instance, Memory, Table and Global constructors, Module.imports, exports and customSections, and the error classes over modules translated at build time, but not this part of the API`,
+    message: `'${surface}' is not supported yet: scriptc implements WebAssembly.compile, compileStreaming, instantiate, instantiateStreaming, validate, the Module, Instance, Memory, Table, Global, Tag and Exception constructors, Module.imports, exports and customSections, the Memory, Table and Global prototype methods, and the error classes over modules translated at build time, but not this part of the API`,
     loc,
     milestone: "later",
-    hint: "the streaming functions, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)",
+    hint: "the streaming functions read as values, Tag and Exception, and the classes used as values other than with new and instanceof are planned; 'scriptc coverage' lists the modules this program loads (https://scriptc.dev/limitations)",
   };
 }
 
@@ -2423,6 +2468,23 @@ export function libAsyncSurfaceDiag(surface: string, loc: SrcLoc): ScrDiagnostic
     hint:
       "v1 library artifacts link no event loop, install no signal handlers, and create no threads — remove the surface from " +
       "everything the entry module reaches",
+  };
+}
+
+/** SC4027 — host-loop profile/API misuse: the host-loop surface belongs in
+ * a profile_format 3 profile with a `host_loop` object; top-level await in a
+ * host-loop library; `hostOperation` outside one, with a non-literal or
+ * undeclared operation name; `setHostOperationHandler` in compiled code.
+ * Separate from SC4001 (malformed profile JSON shape) because the misuse is
+ * a semantic/host contract question, not a typo. */
+export function libHostLoopDiag(detail: string, loc: SrcLoc): ScrDiagnostic {
+  return {
+    code: "SC4027",
+    message: detail,
+    loc,
+    hint:
+      'the host-loop pump is opt-in: set "profile_format": 3 and declare a "host_loop" object; ' +
+      "async exports must return Promise<void>, top-level await and `setHostOperationHandler` stay out of compiled code",
   };
 }
 

@@ -43,6 +43,12 @@ struct ScrGen {
   ScrGenSlot out; /* yielded value / completion value */
   ScrGenSlot in;  /* the .next(v) argument */
   ScrGenSlot ret; /* a parked .return(v) value */
+  /* The delegated step's OWN IteratorResult object, parked by a `yield*`
+   * body just before the suspension it answers with it (+1, NULL when the
+   * suspension is an ordinary yield). A checked-value resume answers with
+   * it instead of a fresh record, so the object 15.5.5 hands through keeps
+   * its identity and its extra properties; every resume clears it. */
+  ScrDyn *delegate_result;
   /* The never-started teardown: drops the packed (already-retained)
    * arguments the spawn wrapper built. Emitted per generator function. */
   void (*drop_args)(void *);
@@ -68,7 +74,7 @@ struct ScrGen {
    * yield (+1): the body's unwind runs in it, as Node resumes it from the
    * return value's await. */
   ScrAlsCtx *return_ctx;
-#ifdef SCR_WORKERS
+#ifdef SCR_CONTEXT_STOPS
   bool context_abandoned;
 #endif
 };

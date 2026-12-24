@@ -8,8 +8,9 @@ import {
   trackedReadFile,
   trackedRealpath,
 } from "./input-tracker.js";
+import { packageJsonString, parsePackageJson } from "./package-json.js";
 import { isUnloadedPackage } from "./package-shims.js";
-import { resolveExports, resolvePackageImports } from "./resolve.js";
+import { resolveExports, resolveExportsOutcome, resolvePackageImports } from "./resolve.js";
 
 // Node's conditions plus scriptc's own: the package's scriptc branch is
 // the code scriptc compiles, so the graph must follow the same branch
@@ -17,6 +18,11 @@ import { resolveExports, resolvePackageImports } from "./resolve.js";
 const NODE_IMPORT_CONDITIONS = new Set(["import", "node", "default", "scriptc"]);
 
 const NODE_REQUIRE_CONDITIONS = new Set(["require", "node", "default", "scriptc"]);
+
+const forbiddenTargetSegment =
+  /(^|[\\/])((\.|%2e)(\.|%2e)?|(n|%6e|%4e)(o|%6f|%4f)(d|%64|%44)(e|%65|%45)(_|%5f)(m|%6d|%4d)(o|%6f|%4f)(d|%64|%44)(u|%75|%55)(l|%6c|%4c)(e|%65|%45)(s|%73|%53))([\\/]|$)/i;
+
+const encodedSeparator = /%2f|%5c/i;
 
 function nodeExportConditions(mode: "import" | "require"): ReadonlySet<string> {
   return mode === "import" ? NODE_IMPORT_CONDITIONS : NODE_REQUIRE_CONDITIONS;
@@ -48,6 +54,25 @@ interface PkgJson {
   imports?: unknown;
 }
 
+/** The typed view of a manifest's parsed fields; a field of the wrong type
+ * is absent, as in Node. */
+function pkgJsonOfText(text: string): PkgJson | null {
+  const fields = parsePackageJson(text);
+  if (fields === null) return null;
+  const pkg: PkgJson = {};
+  const name = packageJsonString(fields, "name");
+  if (name !== undefined) pkg.name = name;
+  const main = packageJsonString(fields, "main");
+  if (main !== undefined) pkg.main = main;
+  const module = packageJsonString(fields, "module");
+  if (module !== undefined) pkg.module = module;
+  const type = packageJsonString(fields, "type");
+  if (type !== undefined) pkg.type = type;
+  if (fields["exports"] !== undefined) pkg.exports = fields["exports"];
+  if (fields["imports"] !== undefined) pkg.imports = fields["imports"];
+  return pkg;
+}
+
 export function packageNameOfPath(path: string): string | null {
   const norm = path.split("\\").join("/");
   const idx = norm.lastIndexOf("/node_modules/");
@@ -58,10 +83,19 @@ export function packageNameOfPath(path: string): string | null {
 
 export interface NodeImportRefusal {
   message: string;
-  code: "ERR_MODULE_NOT_FOUND" | "ERR_PACKAGE_PATH_NOT_EXPORTED";
-  /** file:// url of the missing resolved target, when the refusal has one
-   * (Node's ERR_MODULE_NOT_FOUND carries it for resolved-but-missing). */
+  code:
+    | "ERR_MODULE_NOT_FOUND"
+    | "ERR_PACKAGE_PATH_NOT_EXPORTED"
+    | "ERR_UNSUPPORTED_DIR_IMPORT"
+    | "ERR_INVALID_PACKAGE_TARGET"
+    | "ERR_INVALID_MODULE_SPECIFIER";
+  /** file:// url of the resolved target, when the refusal has one (Node's
+   * ERR_MODULE_NOT_FOUND carries it for resolved-but-missing, and
+   * ERR_UNSUPPORTED_DIR_IMPORT for the directory it names). */
   url?: string;
+  /** The class Node throws, when it is not Error (ERR_INVALID_MODULE_SPECIFIER
+   * is a TypeError). */
+  errorName?: "TypeError";
 }
 
 export function probeNodeImportRefusal(
@@ -95,23 +129,55 @@ export function probeNodeImportRefusal(
   // Node's PACKAGE_EXPORTS_RESOLVE outcome for the subpath.
   const withinScope = (pkgDir: string, pkg: PkgJson): NodeImportRefusal | null => {
     if (pkg.exports === undefined) return null; // legacy resolution — conservative
-    const target = resolveExports(pkg.exports, subpath, NODE_IMPORT_CONDITIONS);
-    if (target === null) {
+    const pkgJson = join(pkgDir, "package.json");
+    const pkgUrl = pathToFileURL(pkgJson);
+    const pkgPath = new URL(".", pkgUrl).pathname;
+    const notExported = (): NodeImportRefusal => ({
+      code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+      message:
+        subpath === "."
+          ? `No "exports" main defined in ${pkgJson} imported from ${importer}`
+          : `Package subpath '${subpath}' is not defined by "exports" in ${pkgJson} imported from ${importer}`,
+    });
+    const targetIssue = (target: string): string | null => {
+      if (!target.startsWith("./"))
+        return target.length === 0 ? "" : '; targets must start with "./"';
+      if (forbiddenTargetSegment.test(target.slice(2))) return "";
+      if (!new URL(target, pkgUrl).pathname.startsWith(pkgPath)) return "";
+      return null;
+    };
+    const outcome = resolveExportsOutcome(
+      pkg.exports,
+      subpath,
+      NODE_IMPORT_CONDITIONS,
+      (entry) => targetIssue(entry) !== null,
+    );
+    if (outcome.kind === "invalid")
       return {
-        code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
-        message:
-          subpath === "."
-            ? `No "exports" main defined in ${join(pkgDir, "package.json")} imported from ${importer}`
-            : `Package subpath '${subpath}' is not defined by "exports" in ${join(pkgDir, "package.json")} imported from ${importer}`,
+        code: "ERR_INVALID_PACKAGE_TARGET",
+        message: `Invalid "exports" target ${JSON.stringify(outcome.target)} defined for '${subpath}' in the package config ${pkgJson} imported from ${importer}${targetIssue(outcome.target) ?? ""}`,
+      };
+    if (outcome.kind !== "target") return notExported();
+    const resolved = new URL(outcome.target, pkgUrl);
+    if (encodedSeparator.test(resolved.pathname))
+      return {
+        code: "ERR_INVALID_MODULE_SPECIFIER",
+        errorName: "TypeError",
+        message: `Invalid module "${resolved.pathname}" must not include encoded "/" or "\\" characters imported from ${importer}`,
+      };
+    const file = fileURLToPath(resolved);
+    if (host.isFile(file)) return null;
+    if (host.isDirectory(file)) {
+      return {
+        code: "ERR_UNSUPPORTED_DIR_IMPORT",
+        message: `Directory import '${file}' is not supported resolving ES modules imported from ${importer}`,
+        url: resolved.href,
       };
     }
-    const file = join(pkgDir, target);
-    if (host.isFile(file)) return null;
-    if (host.isDirectory(file)) return null; // ERR_UNSUPPORTED_DIR_IMPORT territory — conservative
     return {
       code: "ERR_MODULE_NOT_FOUND",
       message: `Cannot find module '${file}' imported from ${importer}`,
-      url: `file://${file}`,
+      url: resolved.href,
     };
   };
   // Node's PACKAGE_SELF_RESOLVE first: the nearest package scope above the
@@ -213,18 +279,11 @@ function commonJsResolveFile(request: string, host: NpmGraphHost): string | null
   if (found !== null) return found;
   if (!host.isDirectory(request)) return null;
   const manifest = host.readFile(join(request, "package.json"));
-  if (manifest !== null) {
-    let main: unknown;
-    try {
-      main = (JSON.parse(manifest) as PkgJson).main;
-    } catch {
-      main = undefined;
-    }
-    if (typeof main === "string" && main !== "") {
-      const entry = resolve(request, main);
-      const found = file(entry) ?? withExtensions(entry) ?? withExtensions(join(entry, "index"));
-      if (found !== null) return found;
-    }
+  const main = manifest === null ? undefined : (pkgJsonOfText(manifest)?.main ?? undefined);
+  if (main !== undefined && main !== "") {
+    const entry = resolve(request, main);
+    const found = file(entry) ?? withExtensions(entry) ?? withExtensions(join(entry, "index"));
+    if (found !== null) return found;
   }
   return withExtensions(join(request, "index"));
 }
@@ -257,11 +316,9 @@ export function probeNodeRequireRefusal(
     // self-reference — conservative null (resolvable or its own story).
     const pkgText = host.readFile(join(dir, "package.json"));
     if (pkgText !== null) {
-      try {
-        if ((JSON.parse(pkgText) as PkgJson).name === name) return null;
-      } catch {
-        return null; // unreadable manifest — conservative
-      }
+      const pkg = pkgJsonOfText(pkgText);
+      if (pkg === null) return null; // unreadable manifest — conservative
+      if (pkg.name === name) return null;
     }
     if (host.isDirectory(join(dir, "node_modules", name))) return null;
     const parent = dirname(dir);
@@ -298,7 +355,7 @@ export class NodePackageResolver {
     let cached = this.pkgJsonCache.get(dir);
     if (cached === undefined) {
       const text = this.host.readFile(join(dir, "package.json"));
-      cached = text === null ? null : (JSON.parse(text) as PkgJson);
+      cached = text === null ? null : pkgJsonOfText(text);
       this.pkgJsonCache.set(dir, cached);
     }
     return cached;

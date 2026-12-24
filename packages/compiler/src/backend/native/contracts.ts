@@ -81,6 +81,10 @@ export interface CcOptions {
    * target the socket units reach: hosts, linux cross, win32 cross.
    * Fetch-free builds keep their exact link line. */
   fetch?: boolean;
+  /** The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.c). */
+  proxy?: boolean;
+  /** The URLPattern global (scr_urlpattern.c). */
+  urlPattern?: boolean;
   /** The WebSocket client (scr_websocket.c): the global WebSocket class. */
   webSocket?: boolean;
   /** The program uses zlib (index.ts detects zlib.* libCalls on the IR):
@@ -177,6 +181,9 @@ export interface CcOptions {
   conversionTrace?: boolean;
   /** for await over checked-dynamic values: compiles scr_dyn_for_await.c. */
   dynForAwait?: boolean;
+  /** for-of over a checked-dynamic array stepped by index: compiles
+   * scr_dyn_array_iter.c. */
+  dynArrayIter?: boolean;
   /** The keyed collections' prototype objects and member values, their
    * constructors' adder lookup and the ES2025 Set compositions: compiles
    * scr_dyn_collections.c. */
@@ -202,9 +209,16 @@ export interface CcOptions {
   /** A generator function that reads `this` (dyn.generatorThis): compiles
    * scr_gen_receiver.c. */
   genReceiver?: boolean;
+  /** Native i64/u64 accessors and formatting (scr_ints.c). External IR
+   * only. */
+  ints?: boolean;
   /** A kept-source read of a record-to-record conversion: compiles
    * scr_record_source_get.c. */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c). */
+  tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c). */
+  floatDigits?: boolean;
   /** A join of an array of strings: compiles scr_arr_join_str.c. */
   arrJoinStr?: boolean;
   /** events.once with options (events.onceSignal): compiles
@@ -273,6 +287,15 @@ export interface CcOptions {
   eventTarget?: boolean;
   /** The WebAssembly API: compiles scr_wasm.c. */
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming: compiles
+   * scr_wasm_streaming.c alongside the fetch unit. */
+  wasmStreaming?: boolean;
+  /** SCR_WASM_JSPI: the build of scr_wasm.c with WebAssembly.Suspending,
+   * WebAssembly.promising and SuspendError. */
+  wasmJspi?: boolean;
+  /** Node-API addon loading (process.dlopen): compiles scr_napi.c and
+   * exports the napi_* / node_api_* symbols from the executable. */
+  napi?: boolean;
   /** SCR_WARNING_REPLACE: process.emitWarning replacement support. */
   warningReplace?: boolean;
   /** SCR_PROMISE_REJECT_DYN: the scr_async.c build with the reject closure
@@ -289,6 +312,7 @@ export interface CcOptions {
   /** SCR_FS_FLAGS: writeFile's `flag` option and copyFile's mode argument
    * (scr_fs_flags.c and that build of scr_fs_cp.c). */
   fsFlags?: boolean;
+  inspPromise?: boolean;
   /** fs.existsSync over a path value that may not be a string: compiles
    * scr_fs_exists_dyn.c. */
   fsExistsValue?: boolean;
@@ -301,9 +325,14 @@ export interface CcOptions {
    * data property (`fn.call = f`; that build of scr_json.c and
    * scr_dyn_invoke.c). */
   fnMemberProps?: boolean;
+  /** The program constructs a Proxy: the runtime compiles scr_dyn_proxy.c
+   * (the SCR_NATIVE_PROXY build) in place of scr_json.c. */
+  nativeProxy?: boolean;
   /** The BYTE-data spellings of the options write and
    * fs.promises.writeFile: compiles scr_fs_bytes_write.c. */
   fsBytesWrites?: boolean;
+  /** Off-thread fs/promises (scr_fsp_async.c). */
+  fspAsync?: boolean;
   /** string_decoder's checked-dynamic chunk forms: compiles
    * scr_bytes_strdec_dyn.c. */
   strdecDyn?: boolean;
@@ -525,11 +554,22 @@ export interface CcOptions {
   onArtifactReady?: (artifact: ValidatedNativeArtifact) => Promise<void>;
 }
 
+/** Whether a link applied the symbol ordering file the program needed. A
+ * local link that could not select lld drops the order and warns; CI treats
+ * that drop as an error, so a cache entry that records it must not answer a
+ * CI build. */
+export interface NativeSymbolOrderState {
+  required: boolean;
+  applied: boolean;
+}
+
 /** Native dependency proof attached to an executable frontend-cache entry.
  * compileC produces this only after its strict local/CAS validation succeeds;
  * the early reader replays it before restoring the final executable. */
 export interface ValidatedNativeArtifact {
   dependencies: NativeArtifactDependency[];
+  /** Set when the link had a symbol ordering file to apply. */
+  symbolOrder?: NativeSymbolOrderState;
 }
 
 export interface LibArchiveOptions {
@@ -584,6 +624,19 @@ export interface LibArchiveOptions {
    * every cache tier keys it automatically; omitted = the classic
    * archive, unchanged. */
   threadInstances?: boolean;
+  /** The profile_format-3 host-loop pump: compile the source archive with
+   * -DSCR_HOST_LOOP and append scr_async.c + scr_host_loop.c (the pump's
+   * units), or select the matching prebuilt library-pack flavor. Omitted =
+   * the async_free library, byte for byte. */
+  hostLoop?: boolean;
+  /** Checked-dynamic promise work (scr_async_dyn.c). */
+  dynAsync?: boolean;
+  /** A promise inspection (util.inspect's promise arm): the archive's
+   * scr_inspect.c build reads a rejected promise's reason through
+   * scr_async_dyn.c. */
+  inspPromise?: boolean;
+  /** Off-thread fs/promises (scr_fsp_async.c and the SCR_FSP_ASYNC builds). */
+  fspAsync?: boolean;
   /** IR-detected link gates (the compileC precedent, refusal-narrowed). */
   dynInvoke?: boolean;
   /** Buffer.prototype methods on checked-dynamic values: scr_bytes_dyn.c,
@@ -594,9 +647,19 @@ export interface LibArchiveOptions {
   /** See CcOptions.hostAbsentGlobals: scr_global_host_absent.c and the
    * SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit. */
   hostAbsentGlobals?: boolean;
+  /** See CcOptions.ints: native i64/u64 accessors (scr_ints.c). */
+  ints?: boolean;
   /** See CcOptions.recordSourceGet: the kept-source read of a
    * record-to-record conversion (scr_record_source_get.c). */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c). */
+  tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c). */
+  floatDigits?: boolean;
+  /** See CcOptions.processFeatures: the program reads process.features as a
+   * value or reads a flag, and the archive carries the flags object
+   * (scr_process_features.c). */
+  processFeatures?: boolean;
   /** See CcOptions.arrJoinStr: the join of an array of strings
    * (scr_arr_join_str.c). */
   arrJoinStr?: boolean;
@@ -636,6 +699,18 @@ export interface LibArchiveOptions {
   /** See CcOptions.classTestPrototype: an instanceof on an untyped value
    * reads its prototype, and the archive carries scr_dyn_class_test.c. */
   classTestPrototype?: boolean;
+  /** See CcOptions.parseArgs: the program uses native util parsing,
+   * comparison, or styling, and the archive carries scr_util.c and — with
+   * the symbol unit — scr_util_compare.c. */
+  parseArgs?: boolean;
+  /** See CcOptions.primitiveWrapper: the program converts a primitive with
+   * Object() in a JavaScript source, and the archive carries
+   * scr_js_wrapper.c. */
+  primitiveWrapper?: boolean;
+  /** See CcOptions.proxy: a program that can create a proxy, whose
+   * initializer installs the descriptor and set table, and the archive
+   * carries scr_dyn_proxy_ops.c. */
+  proxy?: boolean;
 }
 
 export interface NativeArtifactDependency {

@@ -13,6 +13,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, expect, test } from "vitest";
 import { analyze } from "../index.js";
+import * as ts from "./ts7/adapter.js";
+import { fallbackDtsPath, fallbackModulePath } from "./dts-paths.js";
+import { boundLoadValues, specifierBoundContextOf } from "./specifier-bounds.js";
+import { Ts7Api } from "./ts7/rpc-api.js";
+import { Ts7Host } from "./ts7/program-host.js";
 
 const dir = mkdtempSync(join(tmpdir(), "scriptc-specifier-bounds-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -65,6 +70,52 @@ const WORKER_SOURCE = `import { parentPort } from "node:worker_threads";
 
 parentPort!.postMessage(1);
 `;
+
+/** The bound the entry of `source`'s first `new Worker(...)` reads: its kind,
+ * and the residual reason a partial or Top bound carries. `set` is a finite
+ * set of values with no residual; `partial` keeps those values and the Top
+ * the runtime selector's named-error arm answers. */
+function workerEntryBound(source: string): { kind: string; why?: string } {
+  const program = join(dir, `bound-${workerSeq++}`);
+  mkdirSync(program, { recursive: true });
+  const entry = join(program, "main.ts");
+  writeFileSync(entry, source);
+  const host = new Ts7Host((options) => new Ts7Api(options), { cwd: program });
+  const workerTypes = fallbackModulePath("node:worker_threads");
+  // The lib choice the compiler's own program uses (DEFAULT_OPTIONS in
+  // program.ts): ES2025 and nothing from the DOM, so `URL` resolves to the
+  // Node global the fallback declarations carry.
+  const tsProgram = host.createProgram(
+    [entry, fallbackDtsPath(), ...(workerTypes === null ? [] : [workerTypes])],
+    {
+      types: [],
+      lib: [
+        "lib.es2025.d.ts",
+        "lib.esnext.disposable.d.ts",
+        "lib.esnext.array.d.ts",
+        "lib.esnext.error.d.ts",
+      ],
+    },
+  );
+  try {
+    const file = tsProgram.getSourceFile(entry)!;
+    let argument: ts.Expression | null = null;
+    ts.walkPreorder(file, (node) => {
+      if (argument !== null) return "stop";
+      if (!ts.isNewExpression(node) || node.expression.getText() !== "Worker") return;
+      const args = node.arguments?.nodes ?? [];
+      if (args.length === 0) return;
+      argument = args[0]!;
+      return "stop";
+    });
+    expect(argument, "a new Worker(...) entry").not.toBeNull();
+    const bound = boundLoadValues(specifierBoundContextOf(tsProgram), argument!);
+    return bound.kind === "set" ? { kind: bound.kind } : { kind: bound.kind, why: bound.why };
+  } finally {
+    tsProgram.dispose();
+    host.close();
+  }
+}
 
 test("every §3.2 form B1 implements bounds to a finite set", () => {
   expect(
@@ -257,6 +308,238 @@ export const second = new Worker(grow("./worker.ts"));
   ).toBe(2);
 });
 
+test("a private method's returned values bound a computed Worker entry", () => {
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+// The issue's shape: a factory class whose entry path is a private method.
+class Pool {
+  private getWorkerPath(): URL {
+    return new URL(import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.getWorkerPath(), { workerData: 1 });
+  }
+}
+
+// A private #name method, read through a binding of the instance.
+class Named {
+  #entry(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    const pool = this;
+    return new Worker(pool.#entry());
+  }
+}
+
+// A private method whose return reads another one: each is bounded from its
+// own returns, and neither is a recursion.
+class Chain {
+  #file(): string {
+    return "./worker.ts";
+  }
+
+  #url(): URL {
+    return new URL(this.#file(), import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.#url());
+  }
+}
+
+export const pooled = new Pool().start();
+export const named = new Named().start();
+export const chained = new Chain().start();
+`),
+  ).toEqual([]);
+});
+
+test("a private method's returned values bound a computed import() specifier", () => {
+  expect(
+    features(`
+class Loader {
+  #moduleName(): string {
+    return "node:path";
+  }
+
+  load(): Promise<unknown> {
+    return import(this.#moduleName());
+  }
+}
+
+void new Loader().load();
+export {};
+`),
+  ).toEqual([]);
+  // A \`private\` modifier is only a check: a bracket access can replace the
+  // method, so its declared returns are a partial bound, which an import()
+  // reads as Top.
+  expect(
+    unboundedWhys(`
+class Loader {
+  private moduleName(): string {
+    return "node:path";
+  }
+
+  load(): Promise<unknown> {
+    return import(this.moduleName());
+  }
+}
+
+const loader = new Loader();
+(loader as unknown as Record<string, () => string>)["moduleName"] = () => "node:os";
+void loader.load();
+export {};
+`),
+  ).toEqual(["(the method 'moduleName', which a bracket access can replace)"]);
+});
+
+test("a private method a bracket access can replace keeps the named-error residual", () => {
+  // A `private` modifier is only a check, so a write to the method can arrive
+  // from a place this analysis never reads: a bracket access on the instance
+  // or the prototype, a computed key, or `Object.defineProperty`. The bound is
+  // then a partial one — the declared values plus a Top residual — so the
+  // Worker still compiles its bounded arm and any other value it is handed is
+  // the named entry error, never a target the binary did not compile.
+  const replaced = (write: string): string => `
+import { Worker } from "node:worker_threads";
+
+class Pool {
+  private getWorkerPath(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.getWorkerPath());
+  }
+}
+
+const pool = new Pool();
+${write}
+export const started = pool.start();
+`;
+  const writes = [
+    `(pool as unknown as Record<string, () => URL>)["getWorkerPath"] = () => new URL("./other.ts", import.meta.url);`,
+    `(pool as any).getWorkerPath = () => new URL("./other.ts", import.meta.url);`,
+    `(pool as any)[process.argv[2]!] = () => new URL("./other.ts", import.meta.url);`,
+    `Object.defineProperty(pool, "getWorkerPath", { value: () => new URL("./other.ts", import.meta.url) });`,
+    `(Pool.prototype as any)["getWorkerPath"] = () => new URL("./other.ts", import.meta.url);`,
+  ];
+  for (const write of writes) {
+    const source = replaced(write);
+    // The build still compiles: the bounded arm is the declared one.
+    expect(workerRefusals(source), write).toEqual([]);
+    expect(workerEntryBound(source), write).toEqual({
+      kind: "partial",
+      why: "the method 'getWorkerPath', which a bracket access can replace",
+    });
+  }
+  // A `#name` method is stored outside the property table, so a bracket access
+  // writes a different property and cannot replace it: its bound is the whole
+  // set, with no residual.
+  expect(
+    workerEntryBound(`
+import { Worker } from "node:worker_threads";
+
+class Pool {
+  #getWorkerPath(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.#getWorkerPath());
+  }
+}
+
+const pool = new Pool();
+(pool as unknown as Record<string, () => URL>)["#getWorkerPath"] = () => new URL("./other.ts", import.meta.url);
+export const started = pool.start();
+`),
+  ).toEqual({ kind: "set" });
+});
+
+test("a method the bounder cannot vouch for keeps the refusal", () => {
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+// A public method: its callers may be in another file.
+class PublicMethod {
+  entry(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.entry());
+  }
+}
+
+// A private method with a parameter: its value depends on the argument.
+class Parameterized {
+  private entry(name: string): URL {
+    return new URL(name, import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.entry("./worker.ts"));
+  }
+}
+
+// A private method whose value escapes the class: the call below is direct,
+// but the method also leaves the class as a value, where another call this
+// scan cannot see may reach it.
+class Escaping {
+  private entry(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.entry());
+  }
+
+  pick(): () => URL {
+    return this.entry;
+  }
+}
+
+// A private method that reads state the bounder does not bound.
+class Stateful {
+  #path: string = process.argv[2] ?? "./worker.ts";
+
+  #entry(): URL {
+    return new URL(this.#path, import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.#entry());
+  }
+}
+
+// A private method that returns its own call.
+class Recursive {
+  #entry(): URL {
+    return this.#entry();
+  }
+
+  start(): Worker {
+    return new Worker(this.#entry());
+  }
+}
+
+export const publicMethod = new PublicMethod().start();
+export const parameterized = new Parameterized().start();
+export const escaping = new Escaping().start();
+export const stateful = new Stateful().start();
+export const recursive = new Recursive().start();
+`).length,
+  ).toBe(5);
+});
+
 test("a partial bound keeps the bounded arms and the Top residual", () => {
   expect(
     workerRefusals(`
@@ -327,4 +610,121 @@ void first("node:path", ...rest);
 export {};
 `),
   ).toEqual(["(a call of 'load' that spreads its arguments)"]);
+});
+
+/** A chain of `levels` links over `link(i)`, each reading the one before it
+ * twice: without a memo per binding, bounding the last link walks 2^levels
+ * paths. */
+function doublingChain(levels: number, link: (i: number) => string): string {
+  return Array.from({ length: levels }, (_, i) => link(i + 1)).join("\n");
+}
+
+test("a chain that reads its predecessor twice per level is bounded once per level", () => {
+  const levels = 30;
+  const started = performance.now();
+  // Private methods, the finding's shape.
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+const flag = process.argv.length > 2;
+
+class Pool {
+  #m0(): string {
+    return "./worker.ts";
+  }
+${doublingChain(levels, (i) => `  #m${i}(): string {\n    return flag ? this.#m${i - 1}() : this.#m${i - 1}();\n  }`)}
+
+  start(): Worker {
+    return new Worker(new URL(this.#m${levels}(), import.meta.url));
+  }
+}
+
+export const pool = new Pool().start();
+`),
+  ).toEqual([]);
+  // Module-local function returns, const bindings and parameters share the
+  // walk.
+  expect(
+    features(`
+const flag = process.argv.length > 2;
+function f0(): string {
+  return "node:path";
+}
+${doublingChain(levels, (i) => `function f${i}(): string {\n  return flag ? f${i - 1}() : f${i - 1}();\n}`)}
+const c0 = "node:path";
+${doublingChain(levels, (i) => `const c${i} = flag ? c${i - 1} : c${i - 1};`)}
+function p0(spec: string): Promise<unknown> {
+  return import(spec);
+}
+${doublingChain(levels, (i) => `function p${i}(spec: string): Promise<unknown> {\n  return flag ? p${i - 1}(spec) : p${i - 1}(spec);\n}`)}
+async function main(): Promise<void> {
+  await import(f${levels}());
+  await import(c${levels});
+  await p${levels}("node:path");
+}
+void main();
+export {};
+`),
+  ).toEqual([]);
+  // Unmemoized, the first chain alone is about a billion walks.
+  expect(performance.now() - started).toBeLessThan(20_000);
+});
+
+test("a cyclic tangle that cannot be memoized runs out of steps and is unbounded", () => {
+  // Each function reads the one before it twice, and the first reads the
+  // last: every answer depends on a recursion cut, so none is cached and
+  // the walk stops at its step budget instead of walking 2^30 paths.
+  const levels = 30;
+  const started = performance.now();
+  expect(
+    unboundedWhys(`
+const flag = process.argv.length > 2;
+function f0(): string {
+  return flag ? "node:path" : f${levels}();
+}
+${doublingChain(levels, (i) => `function f${i}(): string {\n  return flag ? f${i - 1}() : f${i - 1}();\n}`)}
+await import(f${levels}());
+export {};
+`),
+  ).toEqual(["(an expression with too many sources to bound)"]);
+  expect(performance.now() - started).toBeLessThan(20_000);
+});
+
+test("the memo tables leave every answer as an unmemoized walk gives it", () => {
+  // Reading a binding twice in one site answers what reading it once does,
+  // set or refusal: a cached answer never carries a recursion cut taken
+  // while something else was in progress.
+  const shapes: [string, string][] = [
+    // A bounded return, const, parameter and private method.
+    [`function f(): string { return flag ? "node:path" : "node:os"; }`, `f()`],
+    [`const c = flag ? "node:path" : "node:os";`, `c`],
+    [
+      `class K { #m(): string { return flag ? "node:path" : "node:os"; } get(): string { return this.#m(); } }`,
+      `new K().get()`,
+    ],
+    // Recursion: the answer depends on the cut, and stays a refusal.
+    [`function again(): string { return flag ? "node:path" : again(); }`, `again()`],
+    [
+      `function a(): string { return flag ? "node:path" : b(); }\nfunction b(): string { return flag ? "node:os" : a(); }`,
+      `a()`,
+    ],
+    // A partial bound reads as Top in an import(): its residual stays the reason.
+    [
+      `const maybe = process.argv[2];\nfunction x(): string { return maybe ?? y(); }\nfunction y(): string { return flag ? x() : "node:os"; }`,
+      `y()`,
+    ],
+  ];
+  for (const [decls, expr] of shapes) {
+    const program = (site: string): string =>
+      `const flag = process.argv.length > 2;\n${decls}\nawait import(${site});\nexport {};\n`;
+    const once = unboundedWhys(program(expr));
+    expect(unboundedWhys(program(`flag ? ${expr} : ${expr}`)), decls).toEqual(once);
+    expect(unboundedWhys(program(`(${expr}) || (${expr})`)), decls).toEqual(once);
+  }
+  expect(
+    unboundedWhys(
+      `const flag = process.argv.length > 2;\nfunction again(): string { return flag ? "node:path" : again(); }\nawait import(again());\nexport {};\n`,
+    ),
+  ).toEqual(["('again', which is recursive)"]);
 });

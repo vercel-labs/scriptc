@@ -25,12 +25,14 @@ export const CLI_OPTIONS = {
   exceptions: { type: "string" },
   "target-cpu": { type: "string" },
   "cpu-dispatch": { type: "boolean" },
+  "wasm-simd": { type: "boolean", default: true },
   "profile-generate": { type: "string" },
   "profile-use": { type: "string" },
   sparse: { type: "boolean", default: false },
   range: { type: "string" },
   "dry-run": { type: "boolean", default: false },
   "keep-llvm": { type: "boolean", default: true },
+  debug: { type: "string" },
   "emit-ir": { type: "boolean", default: false },
   "emit-lowered": { type: "string" },
   "from-lowered": { type: "string" },
@@ -187,9 +189,10 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
           "native optimization posture (default: release/-O2). dev",
           "uses -O0, source breakpoints, and cached LLVM object shards;",
           "macOS executable builds also produce an adjacent .dSYM.",
-          "speed trades larger executables and longer builds for",
-          "faster programs (runtime inlining, inline reference",
-          "counting, cache-line-aligned runtime code on x86-64)",
+          "speed uses -O3 and trades larger executables and longer",
+          "builds for faster programs (runtime inlining, inline",
+          "reference counting, cache-line-aligned runtime code on",
+          "x86-64)",
         ],
       },
     ],
@@ -292,11 +295,11 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       {
         term: "--exceptions <common|rare>",
         help: [
-          "Linux: how often the program throws (default: common).",
-          "rare lets recursive functions and functions near a",
-          "throw propagate exceptions by unwinding: their calls",
-          "need no exception check, and a throw that crosses them",
-          "costs a native unwind of several microseconds",
+          "Linux and macOS: how often the program throws (default: common).",
+          "rare lets non-throwing and recursive functions propagate",
+          "exceptions by unwinding: their calls need no exception",
+          "check, and a throw that crosses them costs a native unwind",
+          "of several microseconds. On macOS, common keeps status checks",
         ],
       },
     ],
@@ -326,6 +329,18 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
           "--target-cpu above baseline. The SCRIPTC_CPU_LEVEL",
           "environment variable (0 to 4, or a level name) caps the",
           "level at run time (opt in; --emit=exe only)",
+        ],
+      },
+    ],
+  },
+  "wasm-simd": {
+    entries: [
+      {
+        term: "--no-wasm-simd",
+        help: [
+          "wasm32-wasi: emit the module without the SIMD128 target",
+          "feature. SIMD128 is on by default; turn it off only for a",
+          "runtime that predates WebAssembly SIMD (pre-2021)",
         ],
       },
     ],
@@ -367,6 +382,18 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
     entries: [
       { term: "--keep-llvm", help: ["keep generated LLVM IR beside the executable (default)"] },
       { term: "--no-keep-llvm", help: ["delete generated LLVM IR after compiling"] },
+    ],
+  },
+  debug: {
+    entries: [
+      {
+        term: "--debug <mode>",
+        help: [
+          "debug info in dev builds: line-tables (default) keeps",
+          "source lines for breakpoints and stepping; full adds",
+          "local variables and types for debugger inspection",
+        ],
+      },
     ],
   },
   "emit-ir": {
@@ -726,6 +753,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "backend",
   "optimization",
   "strip",
+  "debug",
   "static",
   "windows-subsystem",
   "detached-exit",
@@ -735,6 +763,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "exceptions",
   "target-cpu",
   "cpu-dispatch",
+  "wasm-simd",
   "profile-generate",
   "profile-use",
   "keep-llvm",
@@ -853,9 +882,13 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
           "contract sidecar JSON beside the archive",
         ],
       },
+      {
+        term: "scriptc build --lib --profile <p.json> --print=diagnostics",
+        help: ["write the versioned JSON diagnostics envelope to stdout"],
+      },
     ],
     positionals: [],
-    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm"],
+    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm", "print", "wasm-simd"],
     toleratedOptions: [
       "libnode",
       "shape-overlay",
@@ -864,6 +897,43 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
       "wasm",
     ],
     requiredOptions: ["profile"],
+    diagnostics: true,
+    effect: "write",
+  },
+  {
+    name: "build-ir",
+    argv: ["build-ir"],
+    usage: [
+      {
+        term: "scriptc build-ir <envelope.json> -o <out> [options]",
+        help: [
+          "build a native binary or object from an",
+          "external IR envelope, validating it first",
+        ],
+      },
+    ],
+    positionals: [
+      {
+        name: "envelope",
+        summary: "the external IR envelope (UTF-8 JSON, or the framed binary form)",
+        required: true,
+        variadic: false,
+      },
+    ],
+    options: [
+      "out",
+      "emit",
+      "optimization",
+      "strip",
+      "static",
+      "windows-subsystem",
+      "target-cpu",
+      "sanitize",
+      "ffi",
+      "keep-llvm",
+    ],
+    toleratedOptions: [],
+    requiredOptions: ["out"],
     diagnostics: false,
     effect: "write",
   },
@@ -930,6 +1000,10 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
           "verify and load precompiled runtime families",
           "for the current compiler/SDK/target",
         ],
+      },
+      {
+        term: "scriptc cache warm node",
+        help: ["download the pinned Node.js 24 binary for scriptc dev"],
       },
     ],
     positionals: [
@@ -1032,6 +1106,7 @@ export const CLI_FAST_PATHS = {
       "libnode",
       "large-pages",
       "cpu-dispatch",
+      "wasm-simd",
       "keep-llvm",
       "sanitize",
       "ffi",
@@ -1076,6 +1151,19 @@ function renderEntries(entries: readonly CliHelpEntry[], column: number): string
   return text;
 }
 
+/** `scriptc dev`, which the `scriptc` launcher answers in its own Node.js
+ * process instead of the native compiler, so it is not one of `CLI_COMMANDS`. */
+const DEV_USAGE: readonly CliHelpEntry[] = [
+  {
+    term: "scriptc dev [file.ts|.js] [options]",
+    help: ["run under pinned Node.js 24 with scriptc checks"],
+  },
+  {
+    term: "scriptc dev test [files...] [options]",
+    help: ["run node:test under pinned Node.js 24 with scriptc checks"],
+  },
+];
+
 /** `scriptc mcp`, which serves the commands above and so is not one of `CLI_COMMANDS`. */
 const MCP_USAGE: CliHelpEntry = {
   term: "scriptc mcp",
@@ -1086,7 +1174,7 @@ const MCP_USAGE: CliHelpEntry = {
 export const USAGE =
   "scriptc — TypeScript/JavaScript to native and WebAssembly executables (experimental)\n\nUsage:\n" +
   renderEntries(
-    [...CLI_COMMANDS.flatMap((command) => command.usage), MCP_USAGE],
+    [...CLI_COMMANDS.flatMap((command) => command.usage), ...DEV_USAGE, MCP_USAGE],
     USAGE_HELP_COLUMN,
   ) +
   "\nOptions:\n" +

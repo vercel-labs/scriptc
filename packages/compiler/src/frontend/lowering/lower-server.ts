@@ -4,9 +4,15 @@ import { knownBufEncoding } from "./containers/bytes.js";
 import { dynUndefinedExpr, boolLit, numLit, strLit, varRef } from "../../ir/build.js";
 
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses, withoutParenthesesAssertions } from "../outer-expressions.js";
+import {
+  withoutParentheses,
+  withoutParenthesesAsSatisfiesNonNull,
+  withoutParenthesesAssertions,
+  withoutParenthesesAssertionsNonNull,
+} from "../outer-expressions.js";
 import type { Lowerer } from "./lowerer.js";
 import { ladderFenceExpr } from "./lowerer.js";
+import { nullishExprUnitOf } from "./binding-analysis.js";
 import type { FnCtx } from "./function-context.js";
 import { isJsSourceFile, locOf } from "../program.js";
 import {
@@ -53,11 +59,16 @@ import {
   sideEffectFreeOptionValue,
   TLS_SERVER_DOCUMENTED_OPTIONS,
 } from "./surfaces.js";
-import { conditionalSpreadOf, lowerDynObjectLiteral } from "./expressions/object-literals.js";
+import {
+  conditionalSpreadOf,
+  foldedStringKeyOf,
+  lowerDynObjectLiteral,
+} from "./expressions/object-literals.js";
 import { resultIsDiscarded } from "./call-position.js";
 import { lowerCallbackArg as lowerCallbackArgShared } from "./callback-arg.js";
 import { pairsSnapshotHelper } from "./pairs-snapshot.js";
 import { netBoundSocketValue } from "./builtins/net-address.js";
+import { sharedDynConversion } from "./expressions/narrowing.js";
 
 const NARROW_DATA_HINT =
   "write/end take one string or one Uint8Array/Buffer value (narrow unions first)";
@@ -105,6 +116,38 @@ function chainingResultDiscarded(lowerer: Lowerer, call: ts.CallExpression): boo
   const arrowT = lowerer.mapTypeOf(lowerer.typeOf(call.parent));
   if (arrowT === null || arrowT.kind !== "func") return true;
   return arrowT.ret.kind === "void" || arrowT.ret.kind === "undefinedT";
+}
+
+/** The event argument of off/removeListener is read from its literal type,
+ * but Node still evaluates it before the removal: `req.off(next(), cb)` runs
+ * next(), and a throw there stops the call with the listener still
+ * registered. The selector is lowered ahead of the removal, with the
+ * receiver staged first so evaluation keeps source order (receiver, event,
+ * listener). Only literal syntax is dropped from that evaluation: a binding
+ * read can still be in its temporal dead zone, and Node throws the catchable
+ * ReferenceError for it. */
+function withEvaluatedEventSelector(
+  lowerer: Lowerer,
+  eventNode: ts.Expression,
+  receiver: IrExpr,
+  build: (receiver: IrExpr) => IrExpr,
+): IrExpr {
+  const literal = withoutParenthesesAsSatisfiesNonNull(eventNode);
+  if (ts.isStringLiteral(literal) || ts.isNoSubstitutionTemplateLiteral(literal)) {
+    return build(receiver);
+  }
+  const staged = lowerer.declareHiddenLocal("%offReceiver", receiver.type);
+  const selector = lowerer.lowerExpr(eventNode);
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: staged.id, init: receiver, loc: receiver.loc },
+  ];
+  // A bare unitLit is not a valid IR expression statement (SC9001), and it
+  // has no effect to keep either.
+  if (selector.kind !== "unitLit") {
+    stmts.push({ kind: "exprStmt", expr: selector, loc: selector.loc });
+  }
+  const result = build(varRef(staged.id, receiver.type, receiver.loc));
+  return { kind: "seqExpr", stmts, result, type: result.type, loc: result.loc };
 }
 
 function lowerExactReusePort(lowerer: Lowerer, value: IrExpr, node: ts.Node): IrExpr {
@@ -964,8 +1007,65 @@ function h2HeadersCallbackAdapter(
 /** Builds the flat [name, value, ...] pairs array from an OutgoingHttp
  * Headers argument (an object literal with literal/pseudo keys, or a
  * header Record). Reuses lowerClientHeadersOption's shape. */
-function lowerH2HeadersArg(lowerer: Lowerer, node: ts.Expression): IrExpr {
-  return lowerClientHeadersOption(lowerer, node);
+function lowerH2HeadersArg(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): { pairs: IrExpr; sensitive: IrExpr; given: boolean } {
+  const loc = locOf(node);
+  const sensitive: { value: IrExpr | null } = { value: null };
+  const pairs = lowerClientHeadersOption(lowerer, node, false, sensitive);
+  return {
+    pairs,
+    sensitive: sensitive.value ?? h2EmptySensitiveArg(loc),
+    given: sensitive.value !== null,
+  };
+}
+
+function h2NoHeaders(loc: SrcLoc): { pairs: IrExpr; sensitive: IrExpr; given: boolean } {
+  return { pairs: h2EmptySensitiveArg(loc), sensitive: h2EmptySensitiveArg(loc), given: false };
+}
+
+function h2EmptySensitiveArg(loc: SrcLoc): IrExpr {
+  return { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
+}
+
+function isH2SensitiveRead(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let value = expr;
+  for (let hop = 0; hop < 8; hop++) {
+    value = withoutParenthesesAssertionsNonNull(value);
+    if (ts.isPropertyAccessExpression(value) && !value.questionDotToken) {
+      if (value.name.text !== "sensitiveHeaders") return false;
+      const bi = lowerer.builtinMemberOf(value);
+      return bi !== null && bi.module === "http2" && bi.member === "sensitiveHeaders";
+    }
+    if (!ts.isIdentifier(value)) return false;
+    const imported = lowerer.builtinImportOf(value);
+    if (imported !== null) {
+      return imported.module === "http2" && imported.member === "sensitiveHeaders";
+    }
+    const symbol = lowerer.checker.getSymbolAtLocation(value);
+    const decl = symbol?.declarations?.[0];
+    if (
+      decl === undefined ||
+      !ts.isVariableDeclaration(decl) ||
+      decl.initializer === undefined ||
+      (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) === 0
+    )
+      return false;
+    value = decl.initializer;
+  }
+  return false;
+}
+
+function h2SensitiveEntry(
+  lowerer: Lowerer,
+  prop: ts.ObjectLiteralElementLike,
+): { key: ts.Expression; value: ts.Expression } | null {
+  if (!ts.isPropertyAssignment(prop) || !ts.isComputedPropertyName(prop.name)) return null;
+  if (!isH2SensitiveRead(lowerer, prop.name.expression)) return null;
+  let value = prop.initializer;
+  while (ts.isAsExpression(value) || ts.isSatisfiesExpression(value)) value = value.expression;
+  return { key: prop.name.expression, value };
 }
 
 /** The STATICALLY-KNOWN key text of a header-object property: literal
@@ -2256,6 +2356,40 @@ function lowerNetServerMethodCall(
       return { kind: "libCall", fn, args: callArgs, type: VOID, loc };
     return receiverReturningCall(lowerer, fn, callArgs, NETSERVER_T, loc);
   }
+  if (name === "updateSettings") {
+    const serverType = ts.symbolNameOf(lowerer.typeOf(access.expression).getSymbol());
+    if (serverType !== "Http2Server" && serverType !== "Http2SecureServer") return null;
+    requireStatementPosition(lowerer, call, "server.updateSettings(...)");
+    if (args.length > 1) {
+      lowerer.noLowering(
+        `server.updateSettings with ${args.length} arguments`,
+        call,
+        "use updateSettings([settings])",
+      );
+    }
+    const receiver = coerceToHandle(lowerer, access.expression, NETSERVER_T);
+    if (args.length === 0) {
+      return {
+        kind: "libCall",
+        fn: "http2.serverUpdateSettings0",
+        args: [receiver],
+        type: VOID,
+        loc,
+      };
+    }
+    const settingsV = lowerer.lowerExpr(args[0]!);
+    const dynSettings: IrExpr =
+      settingsV.type.kind === "dyn"
+        ? settingsV
+        : { kind: "dynFrom", value: settingsV, type: DYN, loc };
+    return {
+      kind: "libCall",
+      fn: "http2.serverUpdateSettings",
+      args: [receiver, dynSettings],
+      type: VOID,
+      loc,
+    };
+  }
   if (name === "closeAllConnections" || name === "closeIdleConnections") {
     requireStatementPosition(lowerer, call, `server.${name}()`);
     if (args.length !== 0)
@@ -2324,14 +2458,17 @@ function lowerNetServerMethodCall(
         cb = peelDynCallListener(lowerer, nodes[count - 1]!, "listen callbacks");
         if (cb !== null) count--;
       }
-      for (let i = 0; i < count; i++) positional.push(lowerer.lowerExprExpecting(nodes[i]!, DYN));
+      for (let i = 0; i < Math.min(count, 3); i++)
+        positional.push(lowerer.lowerExprExpecting(nodes[i]!, DYN));
       while (positional.length < 3) positional.push(dynUndefinedExpr(loc));
-      const fence = ladderFenceExpr(
+      let fence = ladderFenceExpr(
         lowerer,
         "listen with a runtime options object or pipe path",
         call,
         "pass the port as a number, the path as a string, or the options as an object literal — port, host, ipv6Only, and reusePort are the supported options",
       );
+      for (let i = count - 1; i >= 3; i--)
+        fence = afterIgnoredListenArg(lowerer, lowerer.lowerExprExpecting(nodes[i]!, DYN), fence);
       return listenResult(
         cb === null ? "net.listenDyn" : "net.listenDynCb",
         cb === null ? [receiver, ...positional, fence] : [receiver, ...positional, cb, fence],
@@ -2517,6 +2654,24 @@ function lowerNetServerMethodCall(
         );
         return listenResult("net.listenBoundCb", [receiver, bound, cb]);
       }
+      // Any documented listen option the typed lane below does not carry
+      // (backlog, exclusive, readableAll, writableAll, signal, a path-only
+      // bag, or an unknown key Node ignores) walks the runtime's listen
+      // ladder with the literal as a dynamic options record — the same walk
+      // an options variable takes, so the option set, the validation and
+      // the effects are Node's.
+      const typedKeys = new Set(["port", "host", "ipv6Only", "reusePort"]);
+      let hasPort = false;
+      const typedOnly = (args[0] as ts.ObjectLiteralExpression).properties.nodes.every((prop) => {
+        if (!(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)))
+          return false;
+        if (!(ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))) return false;
+        if (prop.name.text === "port") hasPort = true;
+        return typedKeys.has(prop.name.text);
+      });
+      // A bag without a port (a path-only bag, or neither — Node throws
+      // ERR_INVALID_ARG_VALUE from the ladder) takes the ladder too.
+      if (!typedOnly || !hasPort) return lowerListenDyn(args);
       let port: IrExpr | null = null;
       let host: IrExpr | null = null;
       let v6only: IrExpr | null = null;
@@ -2671,12 +2826,11 @@ function lowerNetServerMethodCall(
     // listen(path[, cb]): a string first argument names a Unix socket
     // (the runtime takes a numeric string as a port, Node's isPipeName).
     if (lowerer.mapTypeOf(lowerer.typeOf(args[0]!))?.kind === "string") {
-      if (args.length > 2) {
-        lowerer.noLowering(
-          `listen(path) with ${args.length} arguments`,
-          call,
-          "the supported form is listen(path[, callback])",
-        );
+      if (
+        args.length > 2 ||
+        args.slice(1).some((node) => listenArgRole(lowerer, node) === "number")
+      ) {
+        return lowerListenDyn(args);
       }
       const path = lowerer.lowerExprExpecting(args[0]!, STRING);
       if (args.length === 1) return listenResult("net.listenPath", [receiver, path]);
@@ -2967,6 +3121,32 @@ function lowerNetServerMethodCall(
       return {
         kind: "libCall",
         fn: "net.serverOnNewListener",
+        args: [receiver, cb, once],
+        type: VOID,
+        loc,
+      };
+    }
+    if (event === "unknownProtocol") {
+      const serverType = ts.symbolNameOf(lowerer.typeOf(access.expression).getSymbol());
+      if (serverType !== "Http2Server" && serverType !== "Http2SecureServer") {
+        lowerer.noLowering(
+          `unknownProtocol listeners on a '${serverType}' server`,
+          call,
+          "only an http2 server has the 'unknownProtocol' event",
+        );
+      }
+      const { cb } = lowerCallbackArg(
+        lowerer,
+        args[1]!,
+        "unknownProtocol listeners",
+        1,
+        (p) => p.kind === "netSocket",
+        "use (socket) or ()",
+        [NETSOCKET_T],
+      );
+      return {
+        kind: "libCall",
+        fn: "http2.serverOnUnknownProtocol",
         args: [receiver, cb, once],
         type: VOID,
         loc,
@@ -3832,11 +4012,135 @@ function lowerNetSocketMethodCall(
         loc,
       );
     }
+    if (firstT !== null && firstT.kind === "record" && ts.isObjectLiteralExpression(args[0]!)) {
+      /* socket.connect({ port[, host] }[, connectListener]): the options
+       * spelling of the (port, host) form, over literal keys. Any other
+       * option key keeps the fence with its own name. */
+      const opts = args[0]!;
+      let portProp: ts.PropertyAssignment | ts.ShorthandPropertyAssignment | undefined;
+      for (const prop of opts.properties.nodes) {
+        const named = ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop);
+        const key =
+          named && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
+            ? prop.name.text
+            : null;
+        if (!named || key === null) {
+          lowerer.noLowering(
+            "connect options with dynamic keys or spreads",
+            prop,
+            "the modelled form is connect({ port[, host] }[, connectListener])",
+          );
+        }
+        const entry = prop as ts.PropertyAssignment | ts.ShorthandPropertyAssignment;
+        if (key === "port") portProp = entry;
+        else if (key !== "host")
+          lowerer.noLowering(
+            `connect with the '${key}' option`,
+            prop,
+            "the modelled form is connect({ port[, host] }[, connectListener])",
+          );
+      }
+      if (portProp === undefined) {
+        lowerer.noLowering(
+          "connect options without 'port'",
+          opts,
+          "the modelled form is connect({ port[, host] }[, connectListener])",
+        );
+      }
+      if (args.length > 2) {
+        lowerer.noLowering(
+          `connect with ${args.length} arguments`,
+          call,
+          "the form is connect({ port[, host] }[, connectListener])",
+        );
+      }
+      const receiver = coerceToHandle(lowerer, access.expression, NETSOCKET_T);
+      const lowerOpt = (prop: ts.PropertyAssignment | ts.ShorthandPropertyAssignment): IrExpr =>
+        ts.isPropertyAssignment(prop)
+          ? lowerer.lowerExpr(prop.initializer as ts.Expression)
+          : lowerer.lowerShorthandValue(prop);
+      /* Node evaluates the options object's properties in the order they are
+       * written, with the listener argument after them. The call's arguments
+       * are (receiver, port, host, connectListener), so a 'host' written
+       * before 'port' evaluates into a hidden local first and passes by
+       * reference. */
+      let portValue: IrExpr | undefined;
+      let hostValue: IrExpr | undefined;
+      let hostWrittenFirst = false;
+      for (const prop of opts.properties.nodes) {
+        const entry = prop as ts.PropertyAssignment | ts.ShorthandPropertyAssignment;
+        const key =
+          ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name) ? entry.name.text : null;
+        if (key !== "port" && key !== "host") continue;
+        const value = lowerOpt(entry);
+        if (key === "port") {
+          if (value.type.kind !== "f64") {
+            lowerer.noLowering(
+              `a connect 'port' of '${lowerer.fmt(value.type)}' values`,
+              opts,
+              "the port is a number here",
+            );
+          }
+          portValue = value;
+        } else {
+          if (value.type.kind !== "string") {
+            lowerer.noLowering(
+              `a connect 'host' of '${lowerer.fmt(value.type)}' values`,
+              opts,
+              "the host is a string here",
+            );
+          }
+          hostValue = value;
+          hostWrittenFirst = portValue === undefined;
+        }
+      }
+      /* The 'port' key is required, which the pass above refused without. */
+      let port = portValue!;
+      let host: IrExpr = hostValue ?? { kind: "strLit", value: "localhost", type: STRING, loc };
+      if (hostValue !== undefined && hostWrittenFirst) {
+        const slot = lowerer.declareHiddenLocal("%connectHost", STRING);
+        slot.mutable = true;
+        port = {
+          kind: "seqExpr",
+          stmts: [{ kind: "varDecl", localId: slot.id, init: hostValue, loc: hostValue.loc }],
+          result: port,
+          type: port.type,
+          loc,
+        };
+        host = varRef(slot.id, STRING, hostValue.loc);
+      }
+      const listener = args.length === 2 ? args[1]! : undefined;
+      if (listener === undefined) {
+        return receiverReturningCall(
+          lowerer,
+          "net.sockConnect",
+          [receiver, port, host],
+          NETSOCKET_T,
+          loc,
+        );
+      }
+      const { cb } = lowerCallbackArg(
+        lowerer,
+        listener,
+        "connect listeners",
+        0,
+        () => false,
+        "use ()",
+        [],
+      );
+      return receiverReturningCall(
+        lowerer,
+        "net.sockConnectCb",
+        [receiver, port, host, cb],
+        NETSOCKET_T,
+        loc,
+      );
+    }
     if (firstT === null || firstT.kind !== "f64") {
       lowerer.noLowering(
         `connect(${firstT === null ? "a dynamic value" : lowerer.fmt(firstT)})`,
         call,
-        "this surface lowers connect(port[, host][, connectListener]) and connect(path[, connectListener]); the options form has no lowering yet",
+        "this surface lowers connect(port[, host][, connectListener]), connect({ port[, host] }[, connectListener]) and connect(path[, connectListener])",
       );
     }
     const receiver = coerceToHandle(lowerer, access.expression, NETSOCKET_T);
@@ -4294,9 +4598,12 @@ function lowerNetSocketMethodCall(
       loc,
     };
     const declared = lowerer.mapTypeOf(lowerer.typeOf(call));
-    return declared === null || declared.kind === "dyn"
-      ? value
-      : lowerer.coerceInto(call, value, declared);
+    if (declared === null || declared.kind === "dyn") return value;
+    const nullable =
+      name === "getCipher"
+        ? (lowerer.withNullArmOf(lowerer.withUndefinedArm(declared)) ?? declared)
+        : declared;
+    return lowerer.coerceInto(call, value, nullable);
   }
   if (name === "getEphemeralKeyInfo" && args.length === 0) {
     // TLSSocket.getEphemeralKeyInfo(): an object, or null server-side and
@@ -4796,7 +5103,7 @@ function headersSnapshotHelper(lowerer: Lowerer, shapeId: string, loc: SrcLoc): 
     libCall: "http.reqHeaderPairs",
     params: [{ localId: "r.0", name: "r", type: HTTPREQ_T }],
     callArgs: [varRef("r.0", HTTPREQ_T, loc)],
-    listKey: { name: "set-cookie", libCall: "http.reqHeaderList" },
+    listKey: { name: "set-cookie", libCall: "http.reqHeaderListValue" },
   });
   if (pairs === null) return null;
   // An assignment to req.headers replaces the object its getter answers
@@ -4996,10 +5303,7 @@ function lowerH2SessionMethodCall(
         : null;
     void pairs;
     // arg0: headers (optional), arg1: options (optional).
-    const headersArg =
-      args.length >= 1
-        ? lowerH2HeadersArg(lowerer, args[0]!)
-        : ({ kind: "arrayLit", elems: [], type: arrayOf(STRING), loc } as IrExpr);
+    const headers = args.length >= 1 ? lowerH2HeadersArg(lowerer, args[0]!) : h2NoHeaders(loc);
     const end = h2EndStreamOption(lowerer, args[1]);
     const endF64: IrExpr = {
       kind: "numLit",
@@ -5013,7 +5317,14 @@ function lowerH2SessionMethodCall(
     return {
       kind: "libCall",
       fn: "http2.sessionRequest",
-      args: [receiver(), headersArg, endF64, boolLit(wait ?? false, loc)],
+      args: [
+        receiver(),
+        headers.pairs,
+        headers.sensitive,
+        boolLit(headers.given, loc),
+        endF64,
+        boolLit(wait ?? false, loc),
+      ],
       type: HTTP2STREAM_T,
       loc,
     };
@@ -5542,10 +5853,7 @@ function lowerH2StreamMethodCall(
     receiverOverride ?? coerceToHandle(lowerer, access.expression, HTTP2STREAM_T);
   if (name === "respond") {
     requireStatementPosition(lowerer, call, "stream.respond(...)");
-    const headersArg =
-      args.length >= 1
-        ? lowerH2HeadersArg(lowerer, args[0]!)
-        : ({ kind: "arrayLit", elems: [], type: arrayOf(STRING), loc } as IrExpr);
+    const headers = args.length >= 1 ? lowerH2HeadersArg(lowerer, args[0]!) : h2NoHeaders(loc);
     const end = h2EndStreamOption(lowerer, args[1]);
     // { waitForTrailers: true }: the HEADERS carries no END_STREAM and the
     // trailer block ends the stream after 'wantTrailers'.
@@ -5554,7 +5862,14 @@ function lowerH2StreamMethodCall(
       return {
         kind: "libCall",
         fn: "http2.streamRespondWait",
-        args: [receiver(), headersArg, boolLit(end ?? false, loc), boolLit(wait, loc)],
+        args: [
+          receiver(),
+          headers.pairs,
+          headers.sensitive,
+          boolLit(headers.given, loc),
+          boolLit(end ?? false, loc),
+          boolLit(wait, loc),
+        ],
         type: VOID,
         loc,
       };
@@ -5562,7 +5877,13 @@ function lowerH2StreamMethodCall(
     return {
       kind: "libCall",
       fn: "http2.streamRespond",
-      args: [receiver(), headersArg, boolLit(end ?? false, loc)],
+      args: [
+        receiver(),
+        headers.pairs,
+        headers.sensitive,
+        boolLit(headers.given, loc),
+        boolLit(end ?? false, loc),
+      ],
       type: VOID,
       loc,
     };
@@ -5576,10 +5897,11 @@ function lowerH2StreamMethodCall(
         "use sendTrailers(headers)",
       );
     }
+    const headers = lowerH2HeadersArg(lowerer, args[0]!);
     return {
       kind: "libCall",
       fn: "http2.streamSendTrailers",
-      args: [receiver(), lowerH2HeadersArg(lowerer, args[0]!)],
+      args: [receiver(), headers.pairs, headers.sensitive, boolLit(headers.given, loc)],
       type: VOID,
       loc,
     };
@@ -5593,10 +5915,11 @@ function lowerH2StreamMethodCall(
         "use additionalHeaders(headers)",
       );
     }
+    const headers = lowerH2HeadersArg(lowerer, args[0]!);
     return {
       kind: "libCall",
       fn: "http2.streamAdditionalHeaders",
-      args: [receiver(), lowerH2HeadersArg(lowerer, args[0]!)],
+      args: [receiver(), headers.pairs, headers.sensitive, boolLit(headers.given, loc)],
       type: VOID,
       loc,
     };
@@ -5647,12 +5970,17 @@ function lowerH2StreamMethodCall(
         `use ${name}(${name === "respondWithFile" ? "path" : "fd"}[, headers[, options]])`,
       );
     }
-    const headersArg: IrExpr =
+    const headers =
       args.length >= 2 && args[1] !== undefined
         ? lowerH2HeadersArg(lowerer, args[1]!)
-        : ({ kind: "arrayLit", elems: [], type: arrayOf(STRING), loc } as IrExpr);
+        : h2NoHeaders(loc);
+    // Node tests offset/length for presence (`!== undefined`), so a
+    // non-regular source refuses { offset: -1 } as it does { offset: 0 }:
+    // the presence bits cross alongside the values.
     let offset = -1,
       length = -1,
+      hasOffset = false,
+      hasLength = false,
       wait = false;
     let check: IrExpr | null = null;
     let onError: IrExpr | null = null;
@@ -5671,12 +5999,25 @@ function lowerH2StreamMethodCall(
         }
         const key = (prop.name as ts.Identifier).text;
         const init = (prop as ts.PropertyAssignment).initializer;
+        if (
+          (key === "offset" || key === "length") &&
+          nullishExprUnitOf(lowerer, init) === "undefined"
+        ) {
+          // an explicit `offset: undefined` is absent to Node's
+          // `!== undefined` test: the option stays unset, its bit clear
+          continue;
+        }
         if (key === "offset" || key === "length") {
           const value = lowerer.lowerExprExpecting(init, F64);
           // keep the literal when the source spells one
           if (value.kind === "numLit") {
-            if (key === "offset") offset = value.value;
-            else length = value.value;
+            if (key === "offset") {
+              offset = value.value;
+              hasOffset = true;
+            } else {
+              length = value.value;
+              hasLength = true;
+            }
           } else {
             lowerer.noLowering(
               `a non-literal ${name} '${key}' option`,
@@ -5751,9 +6092,13 @@ function lowerH2StreamMethodCall(
         args: [
           receiver(),
           path,
-          headersArg,
+          headers.pairs,
+          headers.sensitive,
+          boolLit(headers.given, loc),
           num(offset),
           num(length),
+          boolLit(hasOffset, loc),
+          boolLit(hasLength, loc),
           boolLit(wait, loc),
           check ?? dynUndefinedExpr(loc),
           onError ?? dynUndefinedExpr(loc),
@@ -5769,9 +6114,13 @@ function lowerH2StreamMethodCall(
       args: [
         receiver(),
         fd,
-        headersArg,
+        headers.pairs,
+        headers.sensitive,
+        boolLit(headers.given, loc),
         num(offset),
         num(length),
+        boolLit(hasOffset, loc),
+        boolLit(hasLength, loc),
         boolLit(wait, loc),
         check ?? dynUndefinedExpr(loc),
         onError ?? dynUndefinedExpr(loc),
@@ -6058,31 +6407,40 @@ function lowerH2StreamMethodCall(
  * type omits the HTTP/1 undefined arm, so build the runtime guard explicitly.
  * The body receives the narrowed backing stream directly, preserving lazy
  * argument evaluation on the HTTP/1 arm. */
-export function lowerCompatReqStreamOptionalCall(
+export function lowerCompatStreamOptionalCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
 ): IrExpr | null {
   if (!ts.isPropertyAccessExpression(call.expression) || !call.expression.questionDotToken)
     return null;
   const stream = call.expression.expression;
-  if (
-    !ts.isPropertyAccessExpression(stream) ||
-    stream.name.text !== "stream" ||
-    lowerer.mapTypeOf(lowerer.typeOf(stream.expression))?.kind !== "httpReq"
-  )
-    return null;
+  if (!ts.isPropertyAccessExpression(stream) || stream.name.text !== "stream") return null;
+  const kind = lowerer.mapTypeOf(lowerer.typeOf(stream.expression))?.kind;
+  if (kind !== "httpReq" && kind !== "httpRes") return null;
+  const bound = lowerer.chainRecvByNode.get(stream);
+  if (bound !== undefined && bound.type.kind === "http2Stream")
+    return lowerH2StreamMethodCall(lowerer, call, call.expression, bound);
   const loc = locOf(call);
   const unionT: IrType = {
     kind: "union",
     unionId: lowerer.unions.intern([HTTP2STREAM_T, UNDEFINED_T]),
   };
-  const guarded: IrExpr = {
-    kind: "libCall",
-    fn: "http.reqH2Stream",
-    args: [coerceToHandle(lowerer, stream.expression, HTTPREQ_T)],
-    type: unionT,
-    loc,
-  };
+  const guarded: IrExpr =
+    kind === "httpRes"
+      ? {
+          kind: "libCall",
+          fn: "http.resH2Stream",
+          args: [coerceToHandle(lowerer, stream.expression, HTTPRES_T)],
+          type: unionT,
+          loc,
+        }
+      : {
+          kind: "libCall",
+          fn: "http.reqH2Stream",
+          args: [coerceToHandle(lowerer, stream.expression, HTTPREQ_T)],
+          type: unionT,
+          loc,
+        };
   const id = lowerer.closureName(loc, "", "chain");
   const body = lowerH2StreamMethodCall(lowerer, call, call.expression, {
     kind: "chainRecv",
@@ -6091,7 +6449,57 @@ export function lowerCompatReqStreamOptionalCall(
     loc,
   });
   if (body === null) return null;
-  return { kind: "optChain", id, receiver: guarded, body, type: VOID, loc };
+  if (body.type.kind === "void")
+    return { kind: "optChain", id, receiver: guarded, body, type: VOID, loc };
+  const type = lowerer.withUndefinedArmOf(body.type);
+  if (type === null) return null;
+  return {
+    kind: "optChain",
+    id,
+    receiver: guarded,
+    body: lowerer.coerceToExpected(body, type),
+    type,
+    loc,
+  };
+}
+
+function lowerCompatH2StreamRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  handle: IrType,
+  read: IrLibFn,
+  readOrThrow: IrLibFn,
+): IrExpr {
+  const loc = locOf(expr);
+  const parent = expr.parent;
+  if (
+    ts.isPropertyAccessExpression(parent) &&
+    parent.expression === expr &&
+    ts.isCallExpression(parent.parent) &&
+    parent.parent.expression === parent
+  ) {
+    const receiver = coerceToHandle(lowerer, expr.expression, handle);
+    if (parent.questionDotToken) {
+      const type: IrType = {
+        kind: "union",
+        unionId: lowerer.unions.intern([HTTP2STREAM_T, UNDEFINED_T]),
+      };
+      return { kind: "libCall", fn: read, args: [receiver], type, loc };
+    }
+    return {
+      kind: "libCall",
+      fn: readOrThrow,
+      args: [receiver, { kind: "strLit", value: parent.name.text, type: STRING, loc }],
+      type: HTTP2STREAM_T,
+      loc,
+    };
+  }
+  const receiver = coerceToHandle(lowerer, expr.expression, handle);
+  const unionType: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([HTTP2STREAM_T, UNDEFINED_T]),
+  };
+  return { kind: "libCall", fn: read, args: [receiver], type: unionType, loc };
 }
 
 /** The composed `server.address().port` read — the crypto
@@ -6263,46 +6671,17 @@ export function lowerServerProperty(
       };
     }
     if (name === "stream") {
-      const parent = expr.parent;
-      if (
-        ts.isPropertyAccessExpression(parent) &&
-        parent.expression === expr &&
-        ts.isCallExpression(parent.parent) &&
-        parent.parent.expression === parent
-      ) {
-        const receiver = coerceToHandle(lowerer, expr.expression, HTTPREQ_T);
-        if (parent.questionDotToken) {
-          const type: IrType = {
-            kind: "union",
-            unionId: lowerer.unions.intern([HTTP2STREAM_T, UNDEFINED_T]),
-          };
-          return { kind: "libCall", fn: "http.reqH2Stream", args: [receiver], type, loc };
-        }
-        return {
-          kind: "libCall",
-          fn: "http.reqH2StreamOrThrow",
-          args: [receiver, { kind: "strLit", value: parent.name.text, type: STRING, loc }],
-          type: HTTP2STREAM_T,
-          loc,
-        };
-      }
-      const receiver = coerceToHandle(lowerer, expr.expression, HTTPREQ_T);
-      const unionType: IrType = {
-        kind: "union",
-        unionId: lowerer.unions.intern([HTTP2STREAM_T, UNDEFINED_T]),
-      };
-      const optional: IrExpr = {
-        kind: "libCall",
-        fn: "http.reqH2Stream",
-        args: [receiver],
-        type: unionType,
-        loc,
-      };
       // A plain read keeps the HTTP/1 undefined arm: on an allowHTTP1
       // server req.stream is Node's undefined there, so a presence test,
       // a binding or a nullish default sees it (the direct-call forms
       // above still throw JS's member TypeError for it).
-      return optional;
+      return lowerCompatH2StreamRead(
+        lowerer,
+        expr,
+        HTTPREQ_T,
+        "http.reqH2Stream",
+        "http.reqH2StreamOrThrow",
+      );
     }
     if (name === "session") {
       // Http2ServerRequest's h2-only members are not exposed through the
@@ -6326,6 +6705,35 @@ export function lowerServerProperty(
       // Whole-object reads materialize a typed snapshot record. Per-name
       // reads retain their direct lowerings.
       const mapped = lowerer.mapTypeOf(lowerer.typeOf(expr));
+      if (name === "headers" && mapped?.kind === "dyn") {
+        /* The header record is the checked-dynamic object itself: bind the
+         * runtime's cached headers view (identity, write-through, set-cookie
+         * arrays). Per-name reads keep their specialized lowerings. */
+        const receiver = coerceToHandle(lowerer, expr.expression, HTTPREQ_T);
+        return {
+          kind: "libCall",
+          fn: "http.reqHeadersView",
+          args: [receiver],
+          type: DYN,
+          loc,
+        };
+      }
+      if (name === "headers" && mapped?.kind === "record") {
+        /* The headers OBJECT itself: the same cached instance every read
+         * (Node's identity), with set-cookie as an array and writes that
+         * persist. A refresh-on-read snapshot would answer a new object,
+         * losing both. */
+        const receiver = coerceToHandle(lowerer, expr.expression, HTTPREQ_T);
+        /* Adopt the runtime object as the record's live capsule: a copy
+         * would answer a new object on every read (Node's identity) and
+         * lose writes made through the object or an alias. */
+        return sharedDynConversion(
+          lowerer,
+          { kind: "libCall", fn: "http.reqHeadersView", args: [receiver], type: DYN, loc },
+          mapped,
+          loc,
+        );
+      }
       if (mapped?.kind === "record") {
         const helper =
           name === "headers"
@@ -6346,10 +6754,12 @@ export function lowerServerProperty(
     }
   }
   if (recvKind === "httpRes" && lowerer.isStdlibMember(expr) && expr.name.text === "stream") {
-    lowerer.noLowering(
-      "reading 'stream' (an HTTP/2-only member) from a response",
+    return lowerCompatH2StreamRead(
+      lowerer,
       expr,
-      "compatibility responses do not expose their backing h2 stream yet — guard method calls with '?.' or drop the use",
+      HTTPRES_T,
+      "http.resH2Stream",
+      "http.resH2StreamOrThrow",
     );
   }
   if (recvKind === "netSocket" && expr.name.text === "encrypted") {
@@ -6649,18 +7059,23 @@ export function lowerServerProperty(
     );
     const key: IrExpr = { kind: "strLit", value: expr.name.text, type: STRING, loc };
     const list = isSetCookieRead(lowerer, expr, collection, key);
-    const fn: IrLibFn =
-      collection === "headers" && !list
-        ? "http.reqHeader"
-        : collection === "trailers"
-          ? "http.reqTrailer"
-          : collection === "headersDistinct" || list
-            ? "http.reqHeaderValues"
-            : "http.reqTrailerValues";
+    /* A headers read answers the live member: the string it holds or the
+     * string[] a repeated name (or a program's write) stores. */
+    const headerLive = collection === "headers" && !list;
+    const headerListLive = collection === "headers" && list;
+    const fn: IrLibFn = headerLive
+      ? "http.reqHeaderValue"
+      : collection === "trailers"
+        ? "http.reqTrailer"
+        : collection === "headersDistinct" || list
+          ? "http.reqHeaderValues"
+          : "http.reqTrailerValues";
     const type =
       collection.endsWith("Distinct") || list
         ? lowerer.withUndefinedArm(arrayOf(STRING))
-        : lowerer.envValueType();
+        : headerLive
+          ? (lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? lowerer.envValueType())
+          : lowerer.envValueType();
     if (collection === "headers") {
       if (isJsSourceFile(ts.getSourceFileOfNode(expr))) return null;
       if (receiver.type.kind !== "httpReq")
@@ -6673,6 +7088,20 @@ export function lowerServerProperty(
       // through too: Node's property read sees what was assigned.
       const recvLocal = lowerer.declareHiddenLocal("%req", HTTPREQ_T);
       const recv = (): IrExpr => varRef(recvLocal.id, HTTPREQ_T, loc);
+      const overrideValue: IrExpr = {
+        kind: "dynKeyGet",
+        key: { kind: "strLit", value: expr.name.text, type: STRING, loc },
+        value: {
+          kind: "libCall",
+          fn: "http.reqHeadersOverride",
+          args: [recv()],
+          type: DYN,
+          loc,
+        },
+        type: DYN,
+        loc,
+      };
+      const overrideRead: IrExpr = sharedDynConversion(lowerer, overrideValue, type, loc);
       return {
         kind: "seqExpr",
         stmts: [{ kind: "varDecl", localId: recvLocal.id, init: receiver, loc }],
@@ -6685,24 +7114,28 @@ export function lowerServerProperty(
             type: BOOL,
             loc,
           },
-          then: lowerer.coerceInto(
-            expr,
-            {
-              kind: "dynKeyGet",
-              key: { kind: "strLit", value: expr.name.text, type: STRING, loc },
-              value: {
-                kind: "libCall",
-                fn: "http.reqHeadersOverride",
-                args: [recv()],
-                type: DYN,
+          then: overrideRead,
+          else_: headerListLive
+            ? sharedDynConversion(
+                lowerer,
+                {
+                  kind: "libCall",
+                  fn: "http.reqHeaderListValue",
+                  args: [recv(), key],
+                  type: DYN,
+                  loc,
+                },
+                type,
                 loc,
-              },
-              type: DYN,
-              loc,
-            },
-            type,
-          ),
-          else_: { kind: "libCall", fn, args: [recv(), key], type, loc },
+              )
+            : headerLive
+              ? sharedDynConversion(
+                  lowerer,
+                  { kind: "libCall", fn, args: [recv(), key], type: DYN, loc },
+                  type,
+                  loc,
+                )
+              : { kind: "libCall", fn, args: [recv(), key], type, loc },
           type,
           loc,
         },
@@ -6910,6 +7343,15 @@ export function lowerServerProperty(
         kind: "libCall",
         fn: "http2.sessionSettingsGet",
         args: [recv(), boolLit(m === "localSettings", loc)],
+        type: DYN,
+        loc,
+      };
+    }
+    if (m === "state" || m === "originSet") {
+      return {
+        kind: "libCall",
+        fn: m === "state" ? "http2.sessionState" : "http2.sessionOriginSet",
+        args: [recv()],
         type: DYN,
         loc,
       };
@@ -7752,14 +8194,18 @@ export function lowerTlsSocketNew(lowerer: Lowerer, expr: ts.NewExpression): IrE
     );
   }
   const ctxIndex = props.findIndex((p) => nameOf(p) === "secureContext");
-  if (ctxIndex < 0) {
+  const ctxProp = ctxIndex < 0 ? null : props[ctxIndex]!;
+  const ctxNode =
+    ctxProp === null
+      ? null
+      : ts.isShorthandPropertyAssignment(ctxProp)
+        ? ctxProp.name
+        : (ctxProp as ts.PropertyAssignment).initializer;
+  const ctxFlags = ctxNode === null ? 0 : lowerer.typeOf(ctxNode).flags;
+  if (ctxNode === null || (ctxFlags & ~(ts.TypeFlags.Undefined | ts.TypeFlags.Null)) === 0) {
     const opts = lowerDynObjectLiteral(lowerer, optsNode);
     return { kind: "libCall", fn: "tls.wrapSocket", args: [socket, opts], type: NETSOCKET_T, loc };
   }
-  const ctxProp = props[ctxIndex]!;
-  const ctxNode = ts.isShorthandPropertyAssignment(ctxProp)
-    ? ctxProp.name
-    : (ctxProp as ts.PropertyAssignment).initializer;
   for (const p of props.slice(ctxIndex + 1)) {
     const pure =
       ts.isShorthandPropertyAssignment(p) ||
@@ -8285,6 +8731,19 @@ function lowerTlsServerOptionsOrDyn(
   );
 }
 
+/** Whether a spread of the options literal could carry a secureContext member at run time. */
+function tlsSpreadMayHoldSecureContext(lowerer: Lowerer, source: ts.Expression): boolean {
+  const visit = (t: ts.Type): boolean => {
+    if ((t.flags & ts.TypeFlags.AnyOrUnknown) !== 0) return true;
+    if ((t.flags & ts.TypeFlags.Union) !== 0) return ts.constituentTypes(t).some(visit);
+    if (lowerer.checker.getPropertyOfType(t, "secureContext") !== undefined) return true;
+    return lowerer.checker
+      .getIndexInfosOfType(t)
+      .some((info) => (info.keyType.flags & ts.TypeFlags.StringLike) !== 0);
+  };
+  return visit(lowerer.typeOf(source));
+}
+
 /** tls.connect — the TLS client socket. The lowered forms are
  * connect(options[, cb]) and connect(port[, host][, options][, cb]) with
  * a RUNTIME options record (the checked-dynamic JS lane's shape — a dyn
@@ -8308,10 +8767,39 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
     if (ts.isObjectLiteralExpression(a)) return true;
     if (isFuncish(a) || ts.isStringLiteralLike(a) || ts.isNumericLiteral(a)) return false;
     const t = lowerer.typeOf(a);
-    return (t.flags & ts.TypeFlags.Object) !== 0;
+    return (t.flags & ts.TypeFlags.Object) !== 0 || (t.flags & ts.TypeFlags.Any) !== 0;
   };
+  if ((lowerer.typeOf(args[0]!).flags & ts.TypeFlags.Any) !== 0) {
+    let positional = args;
+    let cb: IrExpr | null = null;
+    if (args.length > 1 && isFuncish(args[args.length - 1]!)) {
+      const r = lowerCallbackArg(
+        lowerer,
+        args[args.length - 1]!,
+        "secureConnect listeners",
+        0,
+        () => false,
+        "use ()",
+        [],
+      );
+      cb = r.cb;
+      positional = args.slice(0, -1);
+    }
+    if (positional.length > 3) {
+      lowerer.noLowering(`tls.connect with ${args.length} arguments`, expr, FORMS_HINT);
+    }
+    const ladder = positional.map((a) => lowerer.lowerExprExpecting(a, DYN));
+    while (ladder.length < 3) ladder.push(dynUndefinedExpr(loc));
+    return {
+      kind: "libCall",
+      fn: "tls.connectArgs",
+      args: [...ladder, cb ?? dynUndefinedExpr(loc)],
+      type: NETSOCKET_T,
+      loc,
+    };
+  }
 
-  let port: IrExpr = numLit(-1, loc); // -1: the runtime reads options.port
+  let port: IrExpr = numLit(Number.NaN, loc);
   let host: IrExpr = { kind: "strLit", value: "", type: STRING, loc }; // "": options.host / localhost
   let path: IrExpr | null = null; // connect(path[, options][, callback])
   let optsNode: ts.Expression | null = null;
@@ -8349,6 +8837,7 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
   // The options value rides whole to the runtime walk: dyn passes
   // directly; a typed record that converts boxes into the checked-dynamic tree.
   let opts: IrExpr;
+  let ctx: IrExpr | null = null;
   let literal: ts.Expression | null = optsNode;
   while (literal !== null && ts.isParenthesizedExpression(literal)) literal = literal.expression;
   const literalObject = literal !== null && ts.isObjectLiteralExpression(literal) ? literal : null;
@@ -8375,7 +8864,73 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
       while (ts.isParenthesizedExpression(source)) source = source.expression;
       return lowerer.mapTypeOf(lowerer.typeOf(source))?.kind === "union";
     });
-  if (literalObject !== null && (literalHasSocket || literalSpreadsUnion)) {
+  const ctxValueNodes = new Set<ts.Node>();
+  let ctxStanding: "context" | "record" = "record";
+  let ctxMember = false;
+  let runtimeKey = false;
+  for (const p of literalObject?.properties.nodes ?? []) {
+    if (ts.isSpreadAssignment(p)) {
+      if (ctxStanding === "context" && tlsSpreadMayHoldSecureContext(lowerer, p.expression)) {
+        lowerer.noLowering(
+          "a tls.connect options literal whose later spread may carry a secureContext",
+          p,
+          "the context a spread copies cannot ride the record — name it as the literal's own secureContext member",
+        );
+      }
+      continue;
+    }
+    if (
+      ts.isPropertyAssignment(p) &&
+      ts.isComputedPropertyName(p.name) &&
+      foldedStringKeyOf(lowerer, p.name.expression) === null
+    )
+      runtimeKey = true;
+    if (
+      !(ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) ||
+      !ts.isIdentifier(p.name) ||
+      p.name.text !== "secureContext"
+    ) {
+      continue;
+    }
+    ctxMember = true;
+    const valueNode = ts.isShorthandPropertyAssignment(p) ? p.name : p.initializer;
+    const valueType = lowerer.mapTypeOf(lowerer.typeOf(valueNode));
+    if (valueType !== null && valueType.kind === "secureCtx") {
+      ctxStanding = "context";
+      ctxValueNodes.add(valueNode);
+    } else {
+      ctxStanding = "record";
+    }
+  }
+  if (ctxMember && !runtimeKey) {
+    const slots: IrLocal[] = [];
+    opts = lowerDynObjectLiteral(lowerer, literalObject!, (node, value) => {
+      if (!ctxValueNodes.has(node)) return lowerer.coerceToExpected(value, DYN);
+      const first = slots.length === 0;
+      const slot = first ? lowerer.declareHiddenLocal("%tlsCtx", SECURECTX_T) : slots[0]!;
+      if (first) slots.push(slot);
+      const stmt: IrStmt = first
+        ? { kind: "varDecl", localId: slot.id, init: value, loc }
+        : {
+            kind: "exprStmt",
+            expr: { kind: "assignExpr", localId: slot.id, value, type: SECURECTX_T, loc },
+            loc,
+          };
+      return {
+        kind: "seqExpr",
+        stmts: [stmt],
+        result: {
+          kind: "dynFrom",
+          value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+          type: DYN,
+          loc,
+        },
+        type: DYN,
+        loc,
+      };
+    });
+    if (ctxStanding === "context" && slots.length > 0) ctx = varRef(slots[0]!.id, SECURECTX_T, loc);
+  } else if (literalObject !== null && (literalHasSocket || literalSpreadsUnion)) {
     // A socket member is a handle the record form cannot box, and a union
     // spread builds a field set the record form cannot choose an arm for:
     // the literal builds the checked-dynamic object member by member.
@@ -8426,11 +8981,31 @@ function lowerTlsConnectCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Src
   if (path !== null) {
     return {
       kind: "libCall",
-      fn: "tls.connectPath",
-      args: [path, opts, cb ?? dynUndefinedExpr(loc)],
+      fn: ctx !== null ? "tls.connectPathCtx" : "tls.connectPath",
+      args:
+        ctx !== null
+          ? [path, opts, ctx, cb ?? dynUndefinedExpr(loc)]
+          : [path, opts, cb ?? dynUndefinedExpr(loc)],
       type: NETSOCKET_T,
       loc,
     };
+  }
+  if (ctx !== null) {
+    return cb !== null
+      ? {
+          kind: "libCall",
+          fn: "tls.connectCtxCb",
+          args: [port, host, opts, ctx, cb],
+          type: NETSOCKET_T,
+          loc,
+        }
+      : {
+          kind: "libCall",
+          fn: "tls.connectCtx",
+          args: [port, host, opts, ctx],
+          type: NETSOCKET_T,
+          loc,
+        };
   }
   return cb !== null
     ? { kind: "libCall", fn: "tls.connectCb", args: [port, host, opts, cb], type: NETSOCKET_T, loc }
@@ -9637,6 +10212,7 @@ function lowerHttp2ModuleCall(
     let sni: IrExpr | null = null;
     let allowHttp1 = false;
     let enableConnectProtocol = false;
+    let unknownProtocolTimeout = 10000;
     const lowerSniValue = (node: ts.Expression, blame: ts.Node): void => {
       sni = lowerSniCallbackValue(lowerer, node, blame, "createSecureServer");
     };
@@ -9718,6 +10294,26 @@ function lowerHttp2ModuleCall(
           );
         }
         allowHttp1 = true;
+        return;
+      }
+      if (k === "unknownProtocolTimeout") {
+        const value = initializer === null ? null : lowerer.lowerExpr(initializer);
+        if (value === null || value.type.kind !== "f64" || value.kind !== "numLit") {
+          lowerer.noLowering(
+            "createSecureServer with a non-literal unknownProtocolTimeout",
+            prop,
+            "spell the millisecond timeout as a number literal",
+          );
+        }
+        const n = value.kind === "numLit" ? value.value : NaN;
+        if (!(Number.isInteger(n) && n >= 0 && n <= 4294967295)) {
+          lowerer.noLowering(
+            "createSecureServer with an out-of-range unknownProtocolTimeout",
+            prop,
+            "the value must be an integer >= 0 && <= 4294967295 (Node's validateUint32)",
+          );
+        }
+        unknownProtocolTimeout = n;
         return;
       }
       if (k === "cert" || k === "key") {
@@ -9837,7 +10433,13 @@ function lowerHttp2ModuleCall(
         return {
           kind: "libCall",
           fn: "http2.createSecureServerH2Req",
-          args: [cert, key, cb, boolLit(enableConnectProtocol, loc)],
+          args: [
+            cert,
+            key,
+            cb,
+            boolLit(enableConnectProtocol, loc),
+            numLit(unknownProtocolTimeout, loc),
+          ],
           type: NETSERVER_T,
           loc,
         };
@@ -9845,7 +10447,7 @@ function lowerHttp2ModuleCall(
       return {
         kind: "libCall",
         fn: "http2.createSecureServerH2",
-        args: [cert, key, boolLit(enableConnectProtocol, loc)],
+        args: [cert, key, boolLit(enableConnectProtocol, loc), numLit(unknownProtocolTimeout, loc)],
         type: NETSERVER_T,
         loc,
       };
@@ -9854,7 +10456,13 @@ function lowerHttp2ModuleCall(
       return {
         kind: "libCall",
         fn: "http2.createSecureServerSni",
-        args: [cert, key, sni, boolLit(enableConnectProtocol, loc)],
+        args: [
+          cert,
+          key,
+          sni,
+          boolLit(enableConnectProtocol, loc),
+          numLit(unknownProtocolTimeout, loc),
+        ],
         type: NETSERVER_T,
         loc,
       };
@@ -9864,7 +10472,13 @@ function lowerHttp2ModuleCall(
       return {
         kind: "libCall",
         fn: "http2.createSecureServerReq",
-        args: [cert, key, cb, boolLit(enableConnectProtocol, loc)],
+        args: [
+          cert,
+          key,
+          cb,
+          boolLit(enableConnectProtocol, loc),
+          numLit(unknownProtocolTimeout, loc),
+        ],
         type: NETSERVER_T,
         loc,
       };
@@ -9872,7 +10486,7 @@ function lowerHttp2ModuleCall(
     return {
       kind: "libCall",
       fn: "http2.createSecureServer",
-      args: [cert, key, boolLit(enableConnectProtocol, loc)],
+      args: [cert, key, boolLit(enableConnectProtocol, loc), numLit(unknownProtocolTimeout, loc)],
       type: NETSERVER_T,
       loc,
     };
@@ -10843,11 +11457,41 @@ function lowerClientHeadersOption(
   lowerer: Lowerer,
   node: ts.Expression,
   markArrays = false,
+  sensitiveOut: { value: IrExpr | null } | null = null,
 ): IrExpr {
   const loc = locOf(node);
   if (ts.isObjectLiteralExpression(node)) {
     const entries: { key: string; value: IrExpr; blame: ts.Expression }[] = [];
+    const sensitiveAt = new Map<number, IrExpr[]>();
     for (const prop of node.properties.nodes) {
+      if (sensitiveOut !== null) {
+        const sensitiveEntry = h2SensitiveEntry(lowerer, prop);
+        if (sensitiveEntry !== null) {
+          const empty =
+            ts.isArrayLiteralExpression(sensitiveEntry.value) &&
+            sensitiveEntry.value.elements.nodes.length === 0;
+          const list = empty ? h2EmptySensitiveArg(loc) : lowerer.lowerExpr(sensitiveEntry.value);
+          if (list.type.kind !== "array" || list.type.elem.kind !== "string") {
+            lowerer.noLowering(
+              `a [http2.sensitiveHeaders] value of '${lowerer.fmt(list.type)}'`,
+              sensitiveEntry.value,
+              "pass an array of header names (string[])",
+            );
+          }
+          const key = lowerer.lowerExpr(sensitiveEntry.key);
+          const pending = sensitiveAt.get(entries.length);
+          const init: IrExpr = {
+            kind: "seqExpr",
+            stmts: [{ kind: "exprStmt", expr: key, loc }],
+            result: list,
+            type: list.type,
+            loc,
+          };
+          if (pending === undefined) sensitiveAt.set(entries.length, [init]);
+          else pending.push(init);
+          continue;
+        }
+      }
       const key = ts.isPropertyAssignment(prop) ? staticHeaderKeyOf(lowerer, prop) : null;
       if (!ts.isPropertyAssignment(prop) || key === null) {
         lowerer.noLowering(
@@ -10900,6 +11544,7 @@ function lowerClientHeadersOption(
     const hasNameSentinel = markArrays && entries.some((e) => needsNameSentinel(e.key));
     /* Every value known at compile time packs into the literal pairs array. */
     if (
+      sensitiveAt.size === 0 &&
       !hasNameSentinel &&
       entries.every((e) => e.value.type.kind !== "array" || e.value.kind === "arrayLit")
     ) {
@@ -10962,7 +11607,26 @@ function lowerClientHeadersOption(
         loc,
       },
     ];
+    const names =
+      sensitiveAt.size !== 0
+        ? lowerer.declareHiddenLocal("%httpSensitiveNames", arrayOf(STRING), true)
+        : null;
+    if (names !== null)
+      stmts.push({
+        kind: "varDecl",
+        localId: names.id,
+        init: h2EmptySensitiveArg(loc),
+        loc,
+      });
+    let position = 0;
     for (const entry of entries) {
+      if (names !== null) {
+        const at = sensitiveAt.get(position);
+        if (at !== undefined)
+          for (const init of at)
+            stmts.push({ kind: "assign", localId: names.id, value: init, loc });
+      }
+      position++;
       const raw = entry.value;
       if (markArrays && needsNameSentinel(entry.key)) {
         /* The runtime raises Node's ERR_INVALID_HTTP_TOKEN when it checks
@@ -11075,6 +11739,14 @@ function lowerClientHeadersOption(
         },
       );
     }
+    if (names !== null) {
+      const last = sensitiveAt.get(entries.length);
+      if (last !== undefined)
+        for (const init of last)
+          stmts.push({ kind: "assign", localId: names.id, value: init, loc });
+    }
+    if (sensitiveOut !== null && names !== null)
+      sensitiveOut.value = { kind: "varRef", localId: names.id, type: arrayOf(STRING), loc };
     return { kind: "seqExpr", stmts, result: outRef(), type: pairsT, loc };
   }
   return lowerClientHeadersValue(lowerer, lowerer.lowerExpr(node), node, markArrays);
@@ -11789,10 +12461,16 @@ export function lowerHttpHeadersElement(
   }
   const receiver = lowerer.lowerExpr(recv);
   const list = isSetCookieRead(lowerer, expr, collection, key);
+  /* A headers read answers the live member: the string it holds or the
+   * string[] a repeated name (or a program's write) stores. */
+  const headerLive = collection === "headers" && !list;
+  const headerListLive = collection === "headers" && list;
   const type =
     collection.endsWith("Distinct") || list
       ? lowerer.withUndefinedArm(arrayOf(STRING))
-      : lowerer.envValueType();
+      : headerLive
+        ? (lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? lowerer.envValueType())
+        : lowerer.envValueType();
   if (collection === "headers") {
     if (isJsSourceFile(ts.getSourceFileOfNode(expr))) return null;
     if (receiver.type.kind !== "httpReq")
@@ -11808,6 +12486,22 @@ export function lowerHttpHeadersElement(
     const keyLocal = lowerer.declareHiddenLocal("%reqName", STRING);
     const recvRef = (): IrExpr => varRef(recvLocal.id, HTTPREQ_T, loc);
     const keyRef = (): IrExpr => varRef(keyLocal.id, STRING, loc);
+    const overrideValue: IrExpr = {
+      kind: "dynKeyGet",
+      key: keyRef(),
+      value: {
+        kind: "libCall",
+        fn: "http.reqHeadersOverride",
+        args: [recvRef()],
+        type: DYN,
+        loc,
+      },
+      type: DYN,
+      loc,
+    };
+    /* The set-cookie array a program assigned is the live member: the
+     * dynamic view adopts it, so in-place edits are visible. */
+    const overrideRead: IrExpr = sharedDynConversion(lowerer, overrideValue, type, loc);
     return {
       kind: "seqExpr",
       stmts: [
@@ -11823,30 +12517,40 @@ export function lowerHttpHeadersElement(
           type: BOOL,
           loc,
         },
-        then: lowerer.coerceInto(
-          expr,
-          {
-            kind: "dynKeyGet",
-            key: keyRef(),
-            value: {
-              kind: "libCall",
-              fn: "http.reqHeadersOverride",
-              args: [recvRef()],
-              type: DYN,
+        then: overrideRead,
+        else_: headerListLive
+          ? sharedDynConversion(
+              lowerer,
+              {
+                kind: "libCall",
+                fn: "http.reqHeaderListValue",
+                args: [recvRef(), keyRef()],
+                type: DYN,
+                loc,
+              },
+              type,
               loc,
-            },
-            type: DYN,
-            loc,
-          },
-          type,
-        ),
-        else_: {
-          kind: "libCall",
-          fn: list ? "http.reqHeaderValues" : "http.reqHeader",
-          args: [recvRef(), keyRef()],
-          type,
-          loc,
-        },
+            )
+          : headerLive
+            ? sharedDynConversion(
+                lowerer,
+                {
+                  kind: "libCall",
+                  fn: "http.reqHeaderValue",
+                  args: [recvRef(), keyRef()],
+                  type: DYN,
+                  loc,
+                },
+                type,
+                loc,
+              )
+            : {
+                kind: "libCall",
+                fn: list ? "http.reqHeaderValues" : "http.reqHeader",
+                args: [recvRef(), keyRef()],
+                type,
+                loc,
+              },
         type,
         loc,
       },
@@ -11883,6 +12587,15 @@ function isSetCookieRead(
   const array = lowerer.withUndefinedArm(arrayOf(STRING));
   if (type?.kind === "union" && array.kind === "union" && type.unionId === array.unionId)
     return true;
+  // The widened IncomingHttpHeaders index signature types this read as
+  // `string | string[] | undefined`; @types/node's own set-cookie member is
+  // `string[] | undefined`. The string[] arm is what Node stores and what the
+  // read answers.
+  if (type?.kind === "array" && type.elem.kind === "string") return true;
+  if (type?.kind === "union") {
+    const def = lowerer.unions.get(type.unionId);
+    if (def?.arms.some((a) => a.kind === "array" && a.elem.kind === "string")) return true;
+  }
   lowerer.noLowering(
     "reading set-cookie through string-typed headers",
     expr,
@@ -12070,13 +12783,13 @@ function lowerHttpReqMethodCall(
     if (listener.type.kind !== "func") {
       lowerer.unsupported("SC1090", args[1]!, `req.${name} with a listener that is not a function`);
     }
-    return {
+    return withEvaluatedEventSelector(lowerer, args[0]!, receiver, (removalReceiver) => ({
       kind: "libCall",
       fn: "http.reqOff",
-      args: [receiver, listener, numLit(kind!, loc)],
+      args: [removalReceiver, listener, numLit(kind!, loc)],
       type: VOID,
       loc,
-    };
+    }));
   }
   if ((name === "on" || name === "once" || name === "addListener") && args.length === 2) {
     requireStatementPosition(lowerer, call, `req.${name}(...)`);
@@ -12372,12 +13085,8 @@ function lowerHttpResMethodCall(
           lowerer.noLowering("res.writeEarlyHints arguments", call, "pass one header object");
         return {
           kind: "libCall",
-          fn: "http2.responseWriteInformation",
-          args: [
-            receiver,
-            numLit(103, loc),
-            h2HeaderPairsArg(lowerer, args[0]!, "writeEarlyHints headers"),
-          ],
+          fn: "http2.responseWriteEarlyHints",
+          args: [receiver, h2HeaderPairsArg(lowerer, args[0]!, "writeEarlyHints headers")],
           type: BOOL,
           loc,
         };
@@ -13362,13 +14071,13 @@ function lowerHttpResMethodCall(
     if (listener.type.kind !== "func") {
       lowerer.unsupported("SC1090", args[1]!, `res.${name} with a listener that is not a function`);
     }
-    return {
+    return withEvaluatedEventSelector(lowerer, args[0]!, receiver, (removalReceiver) => ({
       kind: "libCall",
       fn: "http.resOff",
-      args: [receiver, listener, numLit(kind!, loc)],
+      args: [removalReceiver, listener, numLit(kind!, loc)],
       type: VOID,
       loc,
-    };
+    }));
   }
   if ((name === "on" || name === "once" || name === "addListener") && args.length === 2) {
     requireStatementPosition(lowerer, call, `res.${name}(...)`);

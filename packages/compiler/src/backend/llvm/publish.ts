@@ -1,3 +1,4 @@
+import { llvmCommentText } from "./common.js";
 /* Per-type publication walkers (@scriptc/threads publish).
  *
  * publish(root) hands the root and its static type's walker to the
@@ -24,6 +25,7 @@
 import type { IrClassDef, IrRecordShape, IrType, IrUnionDef, SrcLoc } from "../../ir/ir.js";
 import { mapOf, STRING, typeKey } from "../../ir/ir.js";
 import { mangleClassStruct, mangleRecordStruct } from "../mangle.js";
+import { BlockBuilder } from "./blocks.js";
 import { FN_ATTRS } from "./shapes.js";
 import { COMPACT_ID_MASK, compactRefLoadLines } from "./classes.js";
 import type { InlineUnionFields } from "./inline-unions.js";
@@ -70,6 +72,10 @@ export interface PublishHost {
   classInfo(className: string): PublishClassInfo;
   /** Every class whose preorder number lies in [pre, post]. */
   classesInInterval(pre: number, post: number): string[];
+  /** ShapeHost.checkArrayElem: checks, in `B`, an element a narrow view of
+   * an array holds (a shared array conversion can leave another union arm
+   * in the slot); answers whether it emitted a check. */
+  checkArrayElem?: ((B: BlockBuilder, value: string, elem: IrType) => boolean) | undefined;
 }
 
 export interface PublishClassInfo {
@@ -191,6 +197,80 @@ export class PublishWalkers {
     return sym;
   }
 
+  /** The body of the publish walker of an array of `elem` whose slots a
+   * shared array conversion (arrayRetype) can leave holding another union
+   * arm, or null when no conversion retypes `elem`. Every present slot is
+   * checked (LlEmitter.checkRetargetedElem) before scr_pub_arr walks them:
+   * the runtime skips NULL, the null sentinel and values already published
+   * without calling the element walker, so a check there would miss them.
+   * The scan runs behind this walk's memo of validated (array, validator)
+   * pairs, though: a graph that reaches one shared array through many
+   * references (a Map with many keys on it) would otherwise rescan every slot
+   * for each reference. The array's published bit is not that memo: a union
+   * view of the same array can mark it first without checking it against
+   * `elem`, so `sym`, this walker, is the validator a later narrow reference
+   * keys its own scan by. */
+  private checkedArrayBody(elem: IrType, walker: string | null, sym: string): string | null {
+    const check = this.host.checkArrayElem;
+    if (check === undefined || !check(new BlockBuilder(), "%o", elem)) return null;
+    for (const decl of [
+      "declare double @scr_arr_len(ptr)",
+      "declare double @scr_arr_next_present(ptr, double)",
+      "declare double @scr_arr_state(ptr, double)",
+      "declare ptr @scr_arr_peek_ref(ptr, double) memory(read)",
+      "declare void @scr_pub_arr(ptr, ptr, ptr)",
+      "declare zeroext i1 @scr_pub_arr_validated(ptr, ptr, ptr)",
+    ])
+      this.host.declare(decl);
+    const G = new BlockBuilder();
+    const slot = G.slot();
+    G.entryAllocas.push(`${slot} = alloca double`);
+    const first = G.newLabel("pub.check.first"),
+      head = G.newLabel("pub.check.head"),
+      body = G.newLabel("pub.check.body"),
+      value = G.newLabel("pub.check.value"),
+      next = G.newLabel("pub.check.next"),
+      done = G.newLabel("pub.check.done");
+    const seen = G.tmp();
+    G.line(`${seen} = call zeroext i1 @scr_pub_arr_validated(ptr %ctx, ptr %o, ptr ${sym})`);
+    G.condBr(seen, done, first);
+    G.startBlock(first);
+    const start = G.tmp();
+    G.line(`${start} = call double @scr_arr_next_present(ptr %o, double 0.0)`);
+    G.line(`store double ${start}, ptr ${slot}`);
+    G.br(head);
+    G.startBlock(head);
+    const index = G.tmp(),
+      len = G.tmp(),
+      more = G.tmp();
+    G.line(`${index} = load double, ptr ${slot}`);
+    G.line(`${len} = call double @scr_arr_len(ptr %o)`);
+    G.line(`${more} = fcmp olt double ${index}, ${len}`);
+    G.condBr(more, body, done);
+    G.startBlock(body);
+    const state = G.tmp(),
+      present = G.tmp(),
+      element = G.tmp();
+    G.line(`${state} = call double @scr_arr_state(ptr %o, double ${index})`);
+    G.line(`${present} = fcmp oeq double ${state}, 1.0`);
+    G.condBr(present, value, next);
+    G.startBlock(value);
+    G.line(`${element} = call ptr @scr_arr_peek_ref(ptr %o, double ${index})`);
+    check(G, element, elem);
+    G.br(next);
+    G.startBlock(next);
+    const after = G.tmp(),
+      following = G.tmp();
+    G.line(`${after} = fadd double ${index}, 1.0`);
+    G.line(`${following} = call double @scr_arr_next_present(ptr %o, double ${after})`);
+    G.line(`store double ${following}, ptr ${slot}`);
+    G.br(head);
+    G.startBlock(done);
+    G.line(`call void @scr_pub_arr(ptr %o, ptr %ctx, ptr ${walker ?? "null"})`);
+    G.terminate("ret void");
+    return G.render();
+  }
+
   private readonly refusals = new Map<string, string>();
 
   /** A walker that refuses the publish when a value is actually present:
@@ -227,13 +307,15 @@ export class PublishWalkers {
     const head = `define internal void ${sym}(ptr %o, ptr %ctx) ${FN_ATTRS} { ; publish ${llvmComment(typeKey(t))}`;
     switch (t.kind) {
       case "array": {
-        const elem = this.walker(t.elem, `${path}[element]`, loc);
+        const walker = this.walker(t.elem, `${path}[element]`, loc);
         if (scalarRefusal(t.elem)) throw new LlvmUnsupportedError(`publish of ${typeKey(t)}`, loc);
+        const checked = this.checkedArrayBody(t.elem, walker, sym);
+        if (checked !== null) return [head, checked, `}`];
         this.host.declare(`declare void @scr_pub_arr(ptr, ptr, ptr)`);
         return [
           head,
           `entry:`,
-          `  call void @scr_pub_arr(ptr %o, ptr %ctx, ptr ${elem ?? "null"})`,
+          `  call void @scr_pub_arr(ptr %o, ptr %ctx, ptr ${walker ?? "null"})`,
           `  ret void`,
           `}`,
         ];
@@ -403,7 +485,7 @@ export class PublishWalkers {
     ];
     for (const c of cases)
       lines.push(
-        `c${c.pre}: ; ${llvmComment(c.name)}`,
+        `c${c.pre}: ; ${llvmCommentText(llvmComment(c.name))}`,
         `  call void ${c.sym}(ptr %o, ptr %ctx)`,
         `  ret void`,
       );
@@ -619,11 +701,13 @@ export class PublishWalkers {
       if (fn === null) continue;
       if (scalarRefusal(member.type)) {
         // A scalar field (a date) always holds a value: refuse.
-        lines.push(`  call void ${fn}(ptr null, ptr %ctx) ; ${llvmComment(member.name)}`);
+        lines.push(
+          `  call void ${fn}(ptr null, ptr %ctx) ; ${llvmCommentText(llvmComment(member.name))}`,
+        );
         continue;
       }
       lines.push(
-        `  %f${n} = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${member.index} ; ${llvmComment(member.name)}`,
+        `  %f${n} = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${member.index} ; ${llvmCommentText(llvmComment(member.name))}`,
         ...(member.compressed === true
           ? [
               `  %v${n}.i = load i32, ptr %f${n}`,
@@ -641,7 +725,7 @@ export class PublishWalkers {
       lines.push(
         `  br label %tail.pre`,
         `tail.pre:`,
-        `  %tail.cp = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${tail.countIndex} ; ${llvmComment(tail.name)}`,
+        `  %tail.cp = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${tail.countIndex} ; ${llvmCommentText(llvmComment(tail.name))}`,
         `  %tail.n = load i32, ptr %tail.cp`,
         `  %tail.at = getelementptr inbounds i8, ptr %o, i64 ${tail.offset}`,
         `  br label %tail.head`,

@@ -32,6 +32,15 @@ export const fetchSignatures = defineLibFnSignatures({
   "fetch.headersGet": { argTypes: [DYN, DYN], result: DYN },
   "fetch.headersHas": { argTypes: [DYN, DYN], result: BOOL },
   "fetch.headersForEach": { argTypes: [DYN, DYN, DYN], result: VOID },
+  /** The same methods when the program already has the name (and value) at
+   * its static string type: the native entry converts and validates without
+   * a checked-dynamic argument box. */
+  "fetch.headersGetStr": { argTypes: [DYN, STRING], result: DYN },
+  "fetch.headersHasStr": { argTypes: [DYN, STRING], result: BOOL },
+  "fetch.headersSetStr": { argTypes: [DYN, STRING, STRING], result: VOID },
+  "fetch.headersAppendStr": { argTypes: [DYN, STRING, STRING], result: VOID },
+  "fetch.headersDeleteStr": { argTypes: [DYN, STRING], result: VOID },
+  "fetch.headersForEachTyped": { argTypes: [DYN, DYN, DYN], result: VOID },
   "fetch.responseError": { argTypes: [], result: DYN },
   "fetch.responseRedirect": { argTypes: [DYN, DYN], result: DYN },
   "fetch.input": { argTypes: [DYN, DYN], result: { kind: "promise", inner: DYN } },

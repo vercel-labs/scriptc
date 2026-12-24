@@ -8,6 +8,7 @@ import { F64, type IrExpr, type IrType, isRefCounted, typeEquals, typeKey } from
 import {
   arrOps,
   elemAccess,
+  mapValueAccess,
   FN_ATTRS,
   arrNewCall,
   mapKeyAccess,
@@ -19,7 +20,7 @@ import {
   vAdapters,
 } from "./shapes.js";
 import type { LlvmEmitterContext, LlValue } from "./expr-context.js";
-import { F64_INF, f64Lit, loadArrCount, sizeToDouble } from "./common.js";
+import { llvmCommentText, F64_INF, f64Lit, loadArrCount, sizeToDouble } from "./common.js";
 import { MUTATING_COLLECTION_METHODS } from "../publication.js";
 import { borrowsStringInputs, emitStringInputs } from "./string-lifetimes.js";
 import { emitCursorStrIntrinsic } from "./string-cursor-loops.js";
@@ -94,7 +95,7 @@ export function resolveThunkFor(host: LlvmEmitterContext, inner: IrType): string
     const v = vAdapters(host.shapeHost, inner);
     host.declare(`declare void @scr_resolve_ref_impl(ptr, ptr, ptr, ptr, ptr)`);
     host.resolveThunkDefs.push(
-      `define internal void @${sym}(ptr %self, ptr %v) ${FN_ATTRS} { ; resolve<${key}>`,
+      `define internal void @${sym}(ptr %self, ptr %v) ${FN_ATTRS} { ; resolve<${llvmCommentText(key)}>`,
       `entry:`,
       `  call void @scr_resolve_ref_impl(ptr %self, ptr %v, ptr ${v.retain}, ptr ${v.release}, ptr ${traceArg(host.shapeHost, inner)})`,
       `  ret void`,
@@ -188,6 +189,15 @@ export function emitArrayValues(
       const slot = B.tmp(),
         pointer = B.tmp();
       const value = values[start + i]!.name;
+      // A native 64-bit element is already an i64 register value (or a
+      // literal): store it into the buffer directly. Never route it through
+      // the double-bit packing the other kinds use.
+      if (acc === "i64") {
+        const pointer = B.tmp();
+        B.line(`${pointer} = getelementptr inbounds i64, ptr ${buffer}, ${host.sizeType} ${i}`);
+        B.line(`store i64 ${value}, ptr ${pointer}`);
+        continue;
+      }
       // The runtime takes double bits for int32 arrays too, and converts.
       const pack =
         acc === "f64" || acc === "i32"
@@ -309,11 +319,174 @@ function emitDiscarded(host: LlvmEmitterContext, e: IrExpr): void {
   );
 }
 
+/** Checks every present element of `src`, an array of `srcType`, before
+ * the runtime moves its slots into a container whose element type is
+ * `dstElem` (LlEmitter.checkRetargetedElem). The bulk transfers (spreads,
+ * concat, splice insertion, flat copies, Set seeds) copy raw slots and
+ * retain them with the source array's element ops, but the destination keeps
+ * its own: a slot of a shared array (arrayRetype) holding another union arm
+ * would then be released and traced with the narrow layout, with no typed
+ * read left to check it. A destination of another element type takes a
+ * converting path instead, and element types no shared conversion retypes
+ * emit nothing. */
+export function emitRetargetedTransferCheck(
+  host: LlvmEmitterContext,
+  src: string,
+  srcType: IrType,
+  dstElem: IrType,
+): void {
+  if (srcType.kind !== "array") return;
+  const elem = srcType.elem;
+  if (typeKey(elem) !== typeKey(dstElem) || host.retargetedView(elem) === undefined) return;
+  const B = host.B;
+  const S = host.sizeType;
+  host.declare(`declare ptr @scr_arr_dense_slots(ptr, ptr)`);
+  host.declare(`declare double @scr_arr_len(ptr)`);
+  host.declare(`declare double @scr_arr_state(ptr, double)`);
+  host.declare("declare ptr @scr_arr_peek_ref(ptr, double) memory(read)");
+  const lenSlot = B.slot(),
+    indexSlot = B.slot();
+  B.entryAllocas.push(`${lenSlot} = alloca ${S}`, `${indexSlot} = alloca ${S}`);
+  const slots = B.tmp(),
+    dense = B.tmp();
+  const denseHead = B.newLabel("retarget.copy.dense"),
+    denseBody = B.newLabel("retarget.copy.dense.body"),
+    general = B.newLabel("retarget.copy.general"),
+    done = B.newLabel("retarget.copy.done");
+  // An array whose indices below its length all hold values in 8-byte
+  // slots reads them straight; any other walks the states.
+  B.line(`${slots} = call ptr @scr_arr_dense_slots(ptr ${src}, ptr ${lenSlot})`);
+  B.line(`${dense} = icmp ne ptr ${slots}, null`);
+  B.line(`store ${S} 0, ptr ${indexSlot}`);
+  B.condBr(dense, denseHead, general);
+  B.startBlock(denseHead);
+  const i = B.tmp(),
+    len = B.tmp(),
+    more = B.tmp();
+  B.line(`${i} = load ${S}, ptr ${indexSlot}`);
+  B.line(`${len} = load ${S}, ptr ${lenSlot}`);
+  B.line(`${more} = icmp ult ${S} ${i}, ${len}`);
+  B.condBr(more, denseBody, done);
+  B.startBlock(denseBody);
+  const at = B.tmp(),
+    raw = B.tmp(),
+    value = B.tmp(),
+    next = B.tmp();
+  B.line(`${at} = getelementptr inbounds i64, ptr ${slots}, ${S} ${i}`);
+  B.line(`${raw} = load i64, ptr ${at}`);
+  B.line(`${value} = inttoptr i64 ${raw} to ptr`);
+  host.guardRetargetedElem(value, elem);
+  B.line(`${next} = add nuw ${S} ${i}, 1`);
+  B.line(`store ${S} ${next}, ptr ${indexSlot}`);
+  B.br(denseHead);
+  B.startBlock(general);
+  emitPresentLoop(host, src, (index) => {
+    const state = B.tmp(),
+      present = B.tmp(),
+      element = B.tmp();
+    const check = B.newLabel("retarget.copy.check"),
+      skip = B.newLabel("retarget.copy.next");
+    B.line(`${state} = call double @scr_arr_state(ptr ${src}, double ${index})`);
+    B.line(`${present} = fcmp oeq double ${state}, 1.0`);
+    B.condBr(present, check, skip);
+    B.startBlock(check);
+    B.line(`${element} = call ptr @scr_arr_peek_ref(ptr ${src}, double ${index})`);
+    host.guardRetargetedElem(element, elem);
+    B.br(skip);
+    B.startBlock(skip);
+  });
+  B.br(done);
+  B.startBlock(done);
+}
+
+/** Runs `body` for each index of `array` that is not a hole, in order,
+ * skipping holes and a sparse array's gaps through scr_arr_next_present: the
+ * walk costs the present elements, not the length. */
+function emitPresentLoop(
+  host: LlvmEmitterContext,
+  array: string,
+  body: (index: string) => void,
+): void {
+  const B = host.B;
+  host.declare(`declare double @scr_arr_len(ptr)`);
+  host.declare(`declare double @scr_arr_next_present(ptr, double)`);
+  const slot = B.slot();
+  B.entryAllocas.push(`${slot} = alloca double`);
+  const first = B.tmp();
+  B.line(`${first} = call double @scr_arr_next_present(ptr ${array}, double 0.0)`);
+  B.line(`store double ${first}, ptr ${slot}`);
+  const head = B.newLabel("present.head"),
+    step = B.newLabel("present.step"),
+    done = B.newLabel("present.done");
+  B.br(head);
+  B.startBlock(head);
+  const index = B.tmp(),
+    len = B.tmp(),
+    more = B.tmp();
+  B.line(`${index} = load double, ptr ${slot}`);
+  B.line(`${len} = call double @scr_arr_len(ptr ${array})`);
+  B.line(`${more} = fcmp olt double ${index}, ${len}`);
+  B.condBr(more, step, done);
+  B.startBlock(step);
+  body(index);
+  const after = B.tmp(),
+    next = B.tmp();
+  B.line(`${after} = fadd double ${index}, 1.0`);
+  B.line(`${next} = call double @scr_arr_next_present(ptr ${array}, double ${after})`);
+  B.line(`store double ${next}, ptr ${slot}`);
+  B.br(head);
+  B.startBlock(done);
+}
+
+/** emitRetargetedTransferCheck for flatOne's receiver, an array whose
+ * elements are arrays of `innerType`: its slots are checked as `innerType`
+ * (they may be another arm when the receiver itself is shared), then each
+ * inner array's elements are checked as the result's `dstElem` before the
+ * runtime copies them. */
+function emitRetargetedFlattenCheck(
+  host: LlvmEmitterContext,
+  array: string,
+  innerType: IrType,
+  dstElem: IrType,
+): void {
+  emitRetargetedTransferCheck(host, array, { kind: "array", elem: innerType }, innerType);
+  if (
+    innerType.kind !== "array" ||
+    typeKey(innerType.elem) !== typeKey(dstElem) ||
+    host.retargetedView(dstElem) === undefined
+  )
+    return;
+  const B = host.B;
+  host.declare(`declare double @scr_arr_len(ptr)`);
+  host.declare(`declare double @scr_arr_state(ptr, double)`);
+  host.declare("declare ptr @scr_arr_peek_ref(ptr, double) memory(read)");
+  emitPresentLoop(host, array, (index) => {
+    const state = B.tmp(),
+      present = B.tmp(),
+      inner = B.tmp(),
+      nonNull = B.tmp();
+    const check = B.newLabel("retarget.flat.inner"),
+      walk = B.newLabel("retarget.flat.walk"),
+      skip = B.newLabel("retarget.flat.next");
+    B.line(`${state} = call double @scr_arr_state(ptr ${array}, double ${index})`);
+    B.line(`${present} = fcmp oeq double ${state}, 1.0`);
+    B.condBr(present, check, skip);
+    B.startBlock(check);
+    B.line(`${inner} = call ptr @scr_arr_peek_ref(ptr ${array}, double ${index})`);
+    B.line(`${nonNull} = icmp ne ptr ${inner}, null`);
+    B.condBr(nonNull, walk, skip);
+    B.startBlock(walk);
+    emitRetargetedTransferCheck(host, inner, innerType, dstElem);
+    B.br(skip);
+    B.startBlock(skip);
+  });
+}
+
 export function emitArrayCopyLoop(
   host: LlvmEmitterContext,
   dst: string,
   src: string,
-  acc: "f64" | "bool" | "ref",
+  acc: ArrayAccess,
 ): void {
   void acc;
   host.declare(`declare double @scr_arr_push_spread(ptr, ptr)`);
@@ -707,7 +880,7 @@ export function emitArrIntrinsic(
   if ((access === "i32" || checked) && !INT32_ARRAY_METHODS.has(e.method))
     throw new InternalCompilerError(`llvm emitter bug: ${e.method} on an int32 array`);
   const acc = runtimeAccess(access);
-  const accTy = acc === "f64" ? "double" : acc === "bool" ? "i1" : "ptr";
+  const accTy = acc === "f64" ? "double" : acc === "bool" ? "i1" : acc === "i64" ? "i64" : "ptr";
   const accArg = acc === "bool" ? "i1 zeroext" : accTy;
   const method = e.method;
   switch (method) {
@@ -825,6 +998,7 @@ export function emitArrIntrinsic(
         B.line(`${n} = call double @scr_arr_len(ptr ${src.name})`);
         host.emitPublishedArrayGuard(r.name, e.receiver.type, 1, f64Lit(0), n);
       }
+      emitRetargetedTransferCheck(host, src.name, e.args[0]!.type, elem);
       host.emitArrayCopyLoop(r.name, src.name, acc);
       host.declare(`declare double @scr_arr_len(ptr)`);
       const t = B.tmp();
@@ -835,6 +1009,7 @@ export function emitArrIntrinsic(
       // Appends to concat's fresh result: its storage grows to exactly
       // the combined length (scr_arr_concat_copy_exact).
       const src = emitBorrowedInput(host, e.args[0]!);
+      emitRetargetedTransferCheck(host, src.name, e.args[0]!.type, elem);
       host.declare(`declare double @scr_arr_concat_copy_exact(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call double @scr_arr_concat_copy_exact(ptr ${r.name}, ptr ${src.name})`);
@@ -856,6 +1031,7 @@ export function emitArrIntrinsic(
         B.line(`${n} = call double @scr_arr_len(ptr ${src.name})`);
         host.emitPublishedArrayGuard(r.name, e.receiver.type, 4, f64Lit(0), n);
       }
+      emitRetargetedTransferCheck(host, src.name, e.args[0]!.type, elem);
       host.declare(`declare double @scr_arr_unshift_spread(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call double @scr_arr_unshift_spread(ptr ${r.name}, ptr ${src.name})`);
@@ -938,6 +1114,13 @@ export function emitArrIntrinsic(
         raw = B.tmp();
         B.line(`${raw} = phi i64 [ ${denseRaw}, %${denseLabel} ], [ ${slowRaw}, %${slowLabel} ]`);
       }
+      if (!checkedValue && host.retargetedView(elem) !== undefined) {
+        // The removed slot of an array a union view shares (arrayRetype)
+        // may hold another arm of that union.
+        const removed = B.tmp();
+        B.line(`${removed} = inttoptr i64 ${raw} to ptr`);
+        host.guardRetargetedElem(removed, elem);
+      }
       if (into) {
         // Slot bits for f64; a canonical 0/1 for bool, like scr_union_new_bool.
         let bits = raw;
@@ -958,6 +1141,7 @@ export function emitArrIntrinsic(
         return { name: into.box, type: e.type };
       }
       if (elem.kind === "f64") B.line(`${value} = bitcast i64 ${raw} to double`);
+      else if (elem.kind === "i64" || elem.kind === "u64") B.line(`${value} = add i64 ${raw}, 0`);
       else if (elem.kind === "bool") B.line(`${value} = icmp ne i64 ${raw}, 0`);
       else B.line(`${value} = inttoptr i64 ${raw} to ptr`);
       B.line(
@@ -1028,6 +1212,10 @@ export function emitArrIntrinsic(
         const helper = host.walkers.unionJoinHelper(elem.unionId);
         const t = B.tmp();
         B.line(`${t} = call ptr @${helper}(ptr ${r.name}, ptr ${sep.name})`);
+        // A join past Node's maximum string length throws its catchable
+        // RangeError and answers the empty sentinel: poll it here so the
+        // caller's catch runs (as repeat, pad and normalize do).
+        host.emitPendingCheck();
         return host.own({ name: t, type: e.type });
       }
       if (elem.kind === "date") {
@@ -1043,6 +1231,10 @@ export function emitArrIntrinsic(
       host.declare(`declare ptr @${entry}(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @${entry}(ptr ${r.name}, ptr ${sep.name})`);
+      // A join past Node's maximum string length throws its catchable
+      // RangeError and answers the empty sentinel: poll it here so compiled
+      // code enters the catch handler (repeat, pad and normalize do).
+      host.emitPendingCheck();
       return host.own({ name: t, type: e.type });
     }
     case "slice": {
@@ -1098,6 +1290,9 @@ export function emitArrIntrinsic(
       const cmp = e.args[1]!.type;
       const arity = cmp.kind === "func" ? cmp.params.length : 0;
       const keyed = emitSortKeyArgs(host, e.args[2], e.args[3]);
+      // A comparator without parameters and no key reader reads no slot.
+      if (arity > 0 || e.args[3] !== undefined)
+        emitRetargetedSortCheck(host, r.name, elem, count.name);
       host.declare(`declare void @scr_arr_sort_values(ptr, double, ptr, i32, i32, ptr)`);
       B.line(
         `call void @scr_arr_sort_values(ptr ${r.name}, double ${count.name}, ptr ${comparator.name}, i32 ${arity}, ${keyed})`,
@@ -1113,6 +1308,7 @@ export function emitArrIntrinsic(
       const cmp = e.args[0]!.type;
       const arity = cmp.kind === "func" ? cmp.params.length : 0;
       const keyed = emitSortKeyArgs(host, e.args[2], e.args[3]);
+      if (arity > 0 || e.args[3] !== undefined) emitRetargetedSortCheck(host, r.name, elem, null);
       host.declare(`declare zeroext i1 @scr_arr_sort_dense(ptr, ptr, i32, i1 zeroext, i32, ptr)`);
       const handled = B.tmp();
       B.line(
@@ -1186,6 +1382,8 @@ export function emitArrIntrinsic(
       const start = host.emitExpr(e.args[0]!);
       const count = host.emitExpr(e.args[1]!);
       const items = emitBorrowedInput(host, e.args[2]!);
+      // The copy takes the receiver's element ops and the items' slots.
+      emitRetargetedTransferCheck(host, items.name, e.args[2]!.type, elem);
       host.declare(`declare ptr @scr_arr_to_spliced(ptr, double, double, ptr)`);
       const t = B.tmp();
       B.line(
@@ -1238,6 +1436,7 @@ export function emitArrIntrinsic(
         B.line(`${n} = call double @scr_arr_len(ptr ${items.name})`);
         host.emitPublishedArrayGuard(r.name, e.receiver.type, 10, start.name, count.name, n);
       }
+      emitRetargetedTransferCheck(host, items.name, e.args[2]!.type, elem);
       host.declare(`declare ptr @scr_arr_splice_insert(ptr, double, double, ptr)`);
       const t = B.tmp();
       B.line(
@@ -1248,6 +1447,14 @@ export function emitArrIntrinsic(
     case "flatCopy":
     case "flatOne": {
       const out = emitBorrowedInput(host, e.args[0]!);
+      const dstElem = e.args[0]!.type.kind === "array" ? e.args[0]!.type.elem : null;
+      if (dstElem !== null && method === "flatCopy")
+        // The receiver's own elements move into the result.
+        emitRetargetedTransferCheck(host, r.name, e.receiver.type, dstElem);
+      else if (dstElem !== null && e.receiver.type.kind === "array")
+        // flatOne reads each present element as an inner array and moves
+        // that array's elements into the result.
+        emitRetargetedFlattenCheck(host, r.name, e.receiver.type.elem, dstElem);
       host.declare(`declare ptr @scr_arr_flat_copy(ptr, ptr, i1)`);
       const t = B.tmp();
       B.line(
@@ -1486,6 +1693,83 @@ function emitStringKeySetAdd(
   host.releaseFrame(value, elem);
 }
 
+/** Checks the values a comparator sort of `array`, an array of `elem`, hands
+ * to its comparator (LlEmitter.checkRetargetedElem): the runtime reads those
+ * slots itself, where no narrow read is checked. `count` is the snapshot
+ * length of sortValues, whose slots below it are all values; without it the
+ * array is sortDense's receiver, whose comparator sees the 8-byte dense slots
+ * of an array of two values or more, and which hands any other array back to
+ * the snapshot path. Element types no shared conversion retypes emit
+ * nothing. */
+function emitRetargetedSortCheck(
+  host: LlvmEmitterContext,
+  array: string,
+  elem: IrType,
+  count: string | null,
+): void {
+  if (host.retargetedView(elem) === undefined) return;
+  const B = host.B;
+  const S = host.sizeType;
+  const check = B.newLabel("retarget.sort"),
+    head = B.newLabel("retarget.sort.head"),
+    body = B.newLabel("retarget.sort.body"),
+    done = B.newLabel("retarget.sort.done");
+  const indexSlot = B.slot();
+  B.entryAllocas.push(`${indexSlot} = alloca ${S}`);
+  let slots: string | null = null;
+  let len: string;
+  if (count === null) {
+    host.declare(`declare ptr @scr_arr_dense_slots(ptr, ptr)`);
+    const lenSlot = B.slot();
+    B.entryAllocas.push(`${lenSlot} = alloca ${S}`);
+    slots = B.tmp();
+    const dense = B.tmp(),
+      dense2 = B.newLabel("retarget.sort.dense");
+    B.line(`${slots} = call ptr @scr_arr_dense_slots(ptr ${array}, ptr ${lenSlot})`);
+    B.line(`${dense} = icmp ne ptr ${slots}, null`);
+    B.condBr(dense, dense2, done);
+    B.startBlock(dense2);
+    len = B.tmp();
+    B.line(`${len} = load ${S}, ptr ${lenSlot}`);
+  } else {
+    len = B.tmp();
+    B.line(`${len} = fptoui double ${count} to ${S}`);
+  }
+  // A sort of fewer than two values calls no comparator.
+  const several = B.tmp();
+  B.line(`${several} = icmp uge ${S} ${len}, 2`);
+  B.condBr(several, check, done);
+  B.startBlock(check);
+  B.line(`store ${S} 0, ptr ${indexSlot}`);
+  B.br(head);
+  B.startBlock(head);
+  const i = B.tmp(),
+    more = B.tmp();
+  B.line(`${i} = load ${S}, ptr ${indexSlot}`);
+  B.line(`${more} = icmp ult ${S} ${i}, ${len}`);
+  B.condBr(more, body, done);
+  B.startBlock(body);
+  const value = B.tmp();
+  if (slots !== null) {
+    const at = B.tmp(),
+      raw = B.tmp();
+    B.line(`${at} = getelementptr inbounds i64, ptr ${slots}, ${S} ${i}`);
+    B.line(`${raw} = load i64, ptr ${at}`);
+    B.line(`${value} = inttoptr i64 ${raw} to ptr`);
+  } else {
+    host.declare("declare ptr @scr_arr_peek_ref(ptr, double) memory(read)");
+    const index = B.tmp();
+    B.line(`${index} = uitofp ${S} ${i} to double`);
+    B.line(`${value} = call ptr @scr_arr_peek_ref(ptr ${array}, double ${index})`);
+  }
+  host.guardRetargetedElem(value, elem);
+  const next = B.tmp();
+  B.line(`${next} = add nuw ${S} ${i}, 1`);
+  B.line(`store ${S} ${next}, ptr ${indexSlot}`);
+  B.br(head);
+  B.startBlock(done);
+}
+
 /** `new Set(values)` of a string-key union: each element of the borrowed
  * seed array is added in order. The runtime's bulk add would hash the unit
  * arms' pointers as strings. */
@@ -1503,6 +1787,7 @@ function emitStringKeySetSeed(
   emitIndexLoop(host, count, (index) => {
     const value = B.tmp();
     B.line(`${value} = call ptr @scr_arr_get_ref(ptr ${values}, double ${index})`);
+    host.guardRetargetedElem(value, elem);
     emitStringKeySetAdd(host, set, elem, value);
   });
 }
@@ -1550,7 +1835,7 @@ export function emitMapNew(host: LlvmEmitterContext, e: IrExpr & { kind: "mapNew
   const out = host.own({ name: m, type: e.type });
   // Seeded construction: set() each pair in source order — a repeated
   // key overwrites (the runtime releases the old value).
-  const vAcc = elemAccess(value);
+  const vAcc = mapValueAccess(value);
   for (const pair of e.seed ?? []) {
     const k = emitBorrowedInput(host, pair.key);
     const v = host.emitExpr(pair.value);
@@ -1871,7 +2156,7 @@ export function emitMapLikeIntrinsic(
       const k = emitBorrowedInput(host, e.args[0]!);
       if (kAcc === "f64") noteNumberMapKey(host, k, e.args[0]!);
       const v = host.emitExpr(e.args[1]!);
-      const vAcc = elemAccess(receiverType.value);
+      const vAcc = mapValueAccess(receiverType.value);
       if (vAcc === "ref") host.toHeap(v);
       const kName = stored(k);
       const ordinary = (): void => host.mapSet(r.name, kAcc, vAcc, kName, v.name);
@@ -1969,7 +2254,7 @@ export function emitMapLikeIntrinsic(
     }
     case "iterValue": {
       if (receiverType.kind !== "map") throw new InternalCompilerError("unreachable");
-      const vAcc = elemAccess(receiverType.value);
+      const vAcc = mapValueAccess(receiverType.value);
       const i = host.emitExpr(e.args[0]!);
       const retTy = vAcc === "f64" ? "double" : vAcc === "bool" ? "i1" : "ptr";
       const symbol = `scr_map_iter_val_${vAcc}`;
@@ -2036,6 +2321,8 @@ export function emitSetNew(host: LlvmEmitterContext, e: IrExpr & { kind: "setNew
       emitStringKeySetSeed(host, s, e.type.elem, arr.name);
       return out;
     }
+    // The set installs each raw element under its own key ops.
+    emitRetargetedTransferCheck(host, arr.name, e.seed.type, e.type.elem);
     host.declare(`declare void @scr_set_add_all(ptr, ptr)`);
     B.line(`call void @scr_set_add_all(ptr ${s}, ptr ${arr.name})`);
   }

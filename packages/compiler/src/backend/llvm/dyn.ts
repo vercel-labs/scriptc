@@ -2,6 +2,7 @@ import { emitPerKeyOrder } from "./key-orders.js";
 import { typedRefConstructor } from "./shapes.js";
 import { bindLiveArrayOps } from "./expr-stream-bridges.js";
 import {
+  llvmCommentText,
   BYTES_ELEM_NUM,
   CLOSURE_KIND,
   SCR_ARR_FIELD,
@@ -39,7 +40,7 @@ import { InternalCompilerError } from "../../errors.js";
  *               FUNC=8 HANDLE=9.
  *   ScrBytes { rc +0; len +8; elem +16; data +24 }.
  *   ScrDynPath { parent, key, index } — the %ScrDynPath type. */
-import type { IrRecordShape, IrType, IrUnionDef } from "../../ir/ir.js";
+import type { IrExpr, IrRecordShape, IrType, IrUnionDef } from "../../ir/ir.js";
 import {
   accessorSlotProp,
   adoptsAtTypedSlot,
@@ -69,7 +70,6 @@ import {
   encodeCollectionKeyIn,
   releaseKeyTemporary,
 } from "./string-union-keys.js";
-import { llvmCommentText } from "./common.js";
 import { JS_BITS } from "./jsval-encoding.js";
 import {
   arrNewCall,
@@ -409,6 +409,7 @@ export class LlDyn {
   private readonly dynFuncThunks = new Map<string, string>();
   private readonly dynFuncBoxes = new Map<string, string>();
   private readonly jsEntryThunks = new Map<string, string>();
+  private readonly dynCheckBoundFuncs = new Map<string, string>();
   private readonly dynFuncAdapters = new Map<string, string>();
   private readonly messageListeners = new Map<string, string | null>();
   private readonly messageReaders = new Map<string, string>();
@@ -464,7 +465,9 @@ export class LlDyn {
       case "dyn.unnamedFuncBoxHelper":
         return this.unnamedFuncBoxHelper(args[0] as IrType & { kind: "func" }) ?? "";
       case "dyn.dynFuncAdapterHelper":
-        return this.dynFuncAdapterHelper(args[0] as IrType & { kind: "func" });
+        return this.dynFuncAdapterHelper(args[0] as IrType & { kind: "func" }, args[1] === true);
+      case "dyn.dynCheckBoundFuncHelper":
+        return this.dynCheckBoundFuncHelper(args[0] as IrType & { kind: "func" });
       case "dyn.dynToStrHelper":
         return this.dynToStrHelper();
       case "dyn.dynIterNHelper":
@@ -569,7 +572,7 @@ export class LlDyn {
     if (mode === "match" || mode === "visit") {
       host.declare(`declare zeroext i1 @scr_dyn_match_visit(ptr, ptr, ptr)`);
       this.defs.push(
-        `define internal zeroext i1 @${name}(ptr %d) ${FN_ATTRS} { ; matches ${llvmCommentText(typeKey(t))}, ${what}`,
+        `define internal zeroext i1 @${name}(ptr %d) ${FN_ATTRS} { ; matches ${llvmCommentText(typeKey(t))}, ${llvmCommentText(what)}`,
         `entry:`,
         `  %ok = call zeroext i1 @scr_dyn_match_visit(ptr %d, ptr ${mode === "match" ? `@${name}` : "null"}, ptr @${name}_body)`,
         `  ret i1 %ok`,
@@ -581,7 +584,7 @@ export class LlDyn {
     const retain = mode === "build" ? vAdapters(host, t).retain : "null";
     host.declare(`declare ptr @scr_dyn_build_visit(ptr, ptr, ptr, ptr, ptr)`);
     this.defs.push(
-      `define internal ptr @${name}(ptr %d, ptr %path) ${FN_ATTRS} { ; check ${llvmCommentText(typeKey(t))}, ${what}`,
+      `define internal ptr @${name}(ptr %d, ptr %path) ${FN_ATTRS} { ; check ${llvmCommentText(typeKey(t))}, ${llvmCommentText(what)}`,
       `entry:`,
       `  %r = call ptr @scr_dyn_build_visit(ptr %d, ptr %path, ptr ${mode === "build" ? `@${name}` : "null"}, ptr @${name}_body, ptr ${retain})`,
       `  ret ptr %r`,
@@ -1136,6 +1139,19 @@ export class LlDyn {
 
   /* ── dyn node plumbing ─────────────────────────────────────────────── */
 
+  /** A `dynCheck` whose guarding test already proved the kind of its
+   * value (dynCheck.kindProven): the conversion is a read of the payload,
+   * with no check that could fail. Null for any other check. */
+  provenCheck(e: IrExpr): (IrExpr & { kind: "dynCheck" }) | null {
+    return e.kind === "dynCheck" && e.kindProven === true && e.type.kind === "string" ? e : null;
+  }
+
+  /** The string a dyn node `d` of kind string holds, borrowed from `d`
+   * (the payload slot at +16); a proven check's read. */
+  provenStringPayload(B: BlockBuilder, d: string): string {
+    return this.payloadOf(B, d, "ptr");
+  }
+
   /** Loads a dyn node's kind tag (after the size_t rc word). */
   /** i1: the checked-dynamic value `d` is undefined. */
   isUndefined(B: BlockBuilder, d: string): string {
@@ -1441,6 +1457,156 @@ export class LlDyn {
     return { value: this.objReadLit(B, d, key, held), release };
   }
 
+  /** Checks a record field value from `m`, binding `%d` as the receiver when
+   * converting a callable member off a native handle (`DYN_KIND.HANDLE`). */
+  private checkRecordFieldValue(
+    B: BlockBuilder,
+    isHandle: string | null,
+    m: string,
+    fieldType: IrType,
+    pathSlot: string,
+    preserveRefs: boolean,
+    sole: boolean,
+  ): string {
+    const host = this.host;
+    if (isHandle !== null && fieldType.kind === "func") {
+      const boundFn = this.dynCheckBoundFuncHelper(fieldType);
+      const plainFn = this.dynCheckHelper(fieldType, preserveRefs, sole);
+      const lBound = B.newLabel("dcr.hb");
+      const lPlain = B.newLabel("dcr.hp");
+      const lDone = B.newLabel("dcr.hd");
+      B.condBr(isHandle, lBound, lPlain);
+      B.startBlock(lBound);
+      const boundVal = B.tmp();
+      B.line(`${boundVal} = call ptr @${boundFn}(ptr ${m}, ptr %d, ptr ${pathSlot})`);
+      B.br(lDone);
+      B.startBlock(lPlain);
+      const plainVal = B.tmp();
+      B.line(`${plainVal} = call ptr @${plainFn}(ptr ${m}, ptr ${pathSlot})`);
+      B.br(lDone);
+      B.startBlock(lDone);
+      const merged = B.tmp();
+      B.line(`${merged} = phi ptr [ ${boundVal}, %${lBound} ], [ ${plainVal}, %${lPlain} ]`);
+      return merged;
+    }
+    if (isHandle !== null && fieldType.kind === "union") {
+      const def = host.unionsById.get(fieldType.unionId);
+      const funcIndices = def
+        ? def.arms.flatMap((arm, idx) => (arm.kind === "func" ? [idx] : []))
+        : [];
+      if (def !== undefined && funcIndices.length === 1) {
+        const funcIdx = funcIndices[0]!;
+        const funcArm = def.arms[funcIdx]! as IrType & { kind: "func" };
+        host.declare(`declare zeroext i1 @scr_dyn_is_callable(ptr)`);
+        const boundFn = this.dynCheckBoundFuncHelper(funcArm);
+        const plainFn = this.dynCheckHelper(fieldType, preserveRefs, sole);
+        const lCheck = B.newLabel("dcr.hc");
+        const lBound = B.newLabel("dcr.hb");
+        const lPlain = B.newLabel("dcr.hp");
+        const lDone = B.newLabel("dcr.hd");
+        B.condBr(isHandle, lCheck, lPlain);
+        B.startBlock(lCheck);
+        const callable = B.tmp();
+        B.line(`${callable} = call zeroext i1 @scr_dyn_is_callable(ptr ${m})`);
+        B.condBr(callable, lBound, lPlain);
+        B.startBlock(lBound);
+        const clo = B.tmp();
+        B.line(`${clo} = call ptr @${boundFn}(ptr ${m}, ptr %d, ptr ${pathSlot})`);
+        let boundVal = clo;
+        if (!host.nullableUnions.has(fieldType.unionId)) {
+          const rc = vAdapters(host, funcArm);
+          host.declare(`declare ptr @scr_union_new_ref(i32, ptr, ptr, ptr, ptr)`);
+          boundVal = B.tmp();
+          B.line(
+            `${boundVal} = call ptr @scr_union_new_ref(i32 ${funcIdx}, ptr ${clo}, ptr ${rc.retain}, ptr ${rc.release}, ptr ${traceArg(host, funcArm)})`,
+          );
+        }
+        B.br(lDone);
+        B.startBlock(lPlain);
+        const plainVal = B.tmp();
+        B.line(`${plainVal} = call ptr @${plainFn}(ptr ${m}, ptr ${pathSlot})`);
+        B.br(lDone);
+        B.startBlock(lDone);
+        const merged = B.tmp();
+        B.line(`${merged} = phi ptr [ ${boundVal}, %${lBound} ], [ ${plainVal}, %${lPlain} ]`);
+        return merged;
+      }
+    }
+    const value = B.tmp();
+    B.line(
+      `${value} = call ${this.valTy(fieldType)} @${this.dynCheckHelper(fieldType, preserveRefs, sole)}(ptr ${m}, ptr ${pathSlot})`,
+    );
+    return value;
+  }
+
+  /** Checks a dynamic callable and wraps it in an inert checked adapter that
+   * pushes `%recv` as ambient `this` on each call without inspecting `.length`
+   * or `.name`. */
+  dynCheckBoundFuncHelper(t: IrType & { kind: "func" }): string {
+    const key = typeKey(t);
+    const existing = this.dynCheckBoundFuncs.get(key);
+    if (existing) return existing;
+    const name = this.host.contentSymbol("sc_dcbf_", key);
+    this.dynCheckBoundFuncs.set(key, name);
+    this.host.journalAllocated?.(name, "dyn.dynCheckBoundFuncHelper", [t]);
+    const host = this.host;
+    const adapter = this.dynFuncAdapterHelper(t, true);
+    const want = host.cstr(dynDesc(t, host.recordsById, host.unionsById));
+    const B = new BlockBuilder();
+    host.declare(`declare zeroext i1 @scr_dyn_is_callable(ptr)`);
+    host.declare(`declare void @scr_dyn_check_fail(ptr, ptr, ptr)`);
+    host.declare(`declare ptr @scr_closure_new(ptr, ${host.sizeType})`);
+    host.declare(`declare ptr @scr_box_new_obj(ptr, ptr, ptr)`);
+    host.declare(`declare void @scr_box_set_ref(ptr, ptr)`);
+    host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+    host.declare(`declare void @scr_dyn_trace_v(ptr, ptr, ptr)`);
+    host.declare(`declare void @scr_dyn_release_v(ptr)`);
+    host.declare(`declare i32 @scr_dyn_function_kind(ptr)`);
+    const callable = B.tmp();
+    const valid = B.newLabel("dcbf.k");
+    const invalid = B.newLabel("dcbf.f");
+    B.line(`${callable} = call zeroext i1 @scr_dyn_is_callable(ptr %d)`);
+    B.condBr(callable, valid, invalid);
+    B.startBlock(invalid);
+    B.line(`call void @scr_dyn_check_fail(ptr %path, ptr ${want}, ptr %d)`);
+    B.terminate(`ret ptr null`);
+    B.startBlock(valid);
+    const a = B.tmp();
+    B.line(`${a} = call ptr @scr_closure_new(ptr @${adapter}, ${host.sizeType} 2)`);
+    const functionKind = B.tmp();
+    const targetKind = B.tmp();
+    B.line(`${functionKind} = call i32 @scr_dyn_function_kind(ptr %d)`);
+    B.line(`${targetKind} = getelementptr inbounds %ScrClosure, ptr ${a}, i64 0, i32 4`);
+    B.line(`store i32 ${functionKind}, ptr ${targetKind}`);
+    const box0 = B.tmp();
+    B.line(
+      `${box0} = call ptr @scr_box_new_obj(ptr @scr_dyn_retain_v, ptr @scr_dyn_release_v, ptr @scr_dyn_trace_v)`,
+    );
+    const capp0 = B.tmp();
+    B.line(`${capp0} = getelementptr inbounds %ScrClosure, ptr ${a}, i64 1`);
+    B.line(`store ptr ${box0}, ptr ${capp0}`);
+    const rd = this.retainDyn(B, "%d");
+    B.line(`call void @scr_box_set_ref(ptr ${box0}, ptr ${rd})`);
+    const box1 = B.tmp();
+    B.line(
+      `${box1} = call ptr @scr_box_new_obj(ptr @scr_dyn_retain_v, ptr @scr_dyn_release_v, ptr @scr_dyn_trace_v)`,
+    );
+    const capp1 = B.tmp();
+    B.line(`${capp1} = getelementptr inbounds ptr, ptr ${capp0}, i64 1`);
+    B.line(`store ptr ${box1}, ptr ${capp1}`);
+    const rr = this.retainDyn(B, "%recv");
+    B.line(`call void @scr_box_set_ref(ptr ${box1}, ptr ${rr})`);
+    B.terminate(`ret ptr ${a}`);
+    this.defs.push(
+      `define internal ptr @${name}(ptr %d, ptr %recv, ptr %path) noinline ${FN_ATTRS} {`,
+      B.render(),
+      `}`,
+      ``,
+    );
+    host.journalBuilt?.();
+    return name;
+  }
+
   /** Appends a borrowed string, preserving its full byte length. */
   private putScrStr(B: BlockBuilder, buf: string, s: string): void {
     this.host.declare(`declare void @scr_jb_put_str(ptr, ptr)`);
@@ -1452,7 +1618,7 @@ export class LlDyn {
   private puts(B: BlockBuilder, buf: string, text: string): void {
     this.host.declare(`declare void @scr_jb_write_utf8(ptr, ptr, ${this.S})`);
     B.line(
-      `call void @scr_jb_write_utf8(ptr ${buf}, ptr ${this.host.cstr(text)}, ${this.S} ${Buffer.byteLength(text, "utf8")}) ; ${JSON.stringify(text)}`,
+      `call void @scr_jb_write_utf8(ptr ${buf}, ptr ${this.host.cstr(text)}, ${this.S} ${Buffer.byteLength(text, "utf8")}) ; ${llvmCommentText(JSON.stringify(text))}`,
     );
   }
 
@@ -1504,7 +1670,7 @@ export class LlDyn {
   private mapHeaderField(B: BlockBuilder, map: string, index: number): string {
     const p = B.tmp();
     B.line(
-      `${p} = getelementptr inbounds { ${this.S}, i8, i8, i8, i8, i32, i32, i32, ptr, ptr, i64, ptr, i32, i32, ptr, ptr, i32, i32 }, ptr ${map}, i32 0, i32 ${index} ; ${MAP_HEADER_FIELDS[index]!.name}`,
+      `${p} = getelementptr inbounds { ${this.S}, i8, i8, i8, i8, i32, i32, i32, ptr, ptr, i64, ptr, i32, i32, ptr, ptr, i32, i32 }, ptr ${map}, i32 0, i32 ${index} ; ${llvmCommentText(MAP_HEADER_FIELDS[index]!.name)}`,
     );
     return p;
   }
@@ -2218,7 +2384,7 @@ export class LlDyn {
     }
     B.terminate(`ret i1 false`);
     this.defs.push(
-      `define internal zeroext i1 @${name}(ptr %d) noinline cold ${FN_ATTRS} { ; holds ${typeKey({ kind: "object", className })}`,
+      `define internal zeroext i1 @${name}(ptr %d) noinline cold ${FN_ATTRS} { ; holds ${llvmCommentText(typeKey({ kind: "object", className }))}`,
       B.render(),
       `}`,
       ``,
@@ -2315,7 +2481,7 @@ export class LlDyn {
       const matched = this.handleTagMatches(B, TEXT_CODEC_TAG_NUM[codec]);
       B.terminate(`ret i1 ${matched}`);
       this.defs.push(
-        `define internal zeroext i1 @${name}(ptr %d) ${FN_ATTRS} { ; matches ${key}`,
+        `define internal zeroext i1 @${name}(ptr %d) ${FN_ATTRS} { ; matches ${llvmCommentText(key)}`,
         B.render(),
         `}`,
         ``,
@@ -2781,7 +2947,7 @@ export class LlDyn {
       }
     }
     this.defs.push(
-      `define internal zeroext i1 @${wrapped ? `${name}_body` : name}(ptr %d) ${FN_ATTRS} { ; matches ${key}`,
+      `define internal zeroext i1 @${wrapped ? `${name}_body` : name}(ptr %d) ${FN_ATTRS} { ; matches ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,
@@ -3286,7 +3452,7 @@ export class LlDyn {
     });
     B.terminate(`ret ptr ${a}`);
     this.defs.push(
-      `define internal ptr @${name}(ptr %d, ptr %path) ${FN_ATTRS} { ; view commit ${typeKey(t)}`,
+      `define internal ptr @${name}(ptr %d, ptr %path) ${FN_ATTRS} { ; view commit ${llvmCommentText(typeKey(t))}`,
       B.render(),
       `}`,
       ``,
@@ -4004,6 +4170,16 @@ export class LlDyn {
         B.terminate(`ret ptr ${retained}`);
         break;
       }
+      case "jsval": {
+        // A jsval slot (ir/jsval-fields.ts) keeps the cell under the cell
+        // tag: scr_js_from_dyn consumes the retained cell.
+        const retained = this.retainDyn(B, "%d");
+        host.declare(`declare ptr @scr_js_from_dyn(ptr)`);
+        const r = B.tmp();
+        B.line(`${r} = call ptr @scr_js_from_dyn(ptr ${retained})`);
+        B.terminate(`ret ptr ${r}`);
+        break;
+      }
       case "procStream": {
         host.declare(`declare double @scr_dyn_process_stdio_fd(ptr, ptr)`);
         const r = B.tmp();
@@ -4210,6 +4386,7 @@ export class LlDyn {
         // inherits or defines as non-enumerable.
         let src = "%d";
         let srcOwned: string | null = null;
+        let isHandle: string | null = null;
         if (shape.indexValue) {
           const picked = this.objectSource(
             B,
@@ -4231,6 +4408,7 @@ export class LlDyn {
           // A native handle is a JavaScript object whose members its getters
           // answer, so a record shape checks it like a plain object.
           B.line(`${handle} = icmp eq i32 ${kind}, ${DYN_KIND.HANDLE}`);
+          isHandle = handle;
           B.line(`${readable} = or i1 ${object}, ${proxy}`);
           B.line(`${withHandle} = or i1 ${readable}, ${handle}`);
           let accepts = withHandle;
@@ -4296,9 +4474,14 @@ export class LlDyn {
                 this.releaseIslandSource(B, src, srcOwned);
               },
             );
-          const value = B.tmp();
-          B.line(
-            `${value} = call ${this.valTy(f.type)} @${this.dynCheckHelper(f.type, preserveRefs, sole)}(ptr ${m}, ptr ${pathSlot})`,
+          const value = this.checkRecordFieldValue(
+            B,
+            isHandle,
+            m,
+            f.type,
+            pathSlot,
+            preserveRefs,
+            sole,
           );
           B.line(`call void @${release}(ptr ${m})`);
           storeInto(f.name, f.type, value);
@@ -4349,9 +4532,9 @@ export class LlDyn {
             `${ovfp} = getelementptr inbounds %${struct}, ptr %r0, i64 0, i32 ${shape.fields.length + base}`,
           );
           B.line(`${ovf} = load ptr, ptr ${ovfp} ; overflow map`);
-          if (shape.fields.length === 0) {
-            // Object.create(null)'s dictionary keeps its null prototype:
-            // ScrDyn.null_proto becomes SCR_MAP_NULL_PROTO.
+          // A null-prototype source keeps its null prototype: ScrDyn.null_proto
+          // becomes SCR_MAP_NULL_PROTO on the record's overflow map.
+          {
             const npp = B.tmp();
             const np = B.tmp();
             const flagsp = B.tmp();
@@ -4735,7 +4918,9 @@ export class LlDyn {
           B.line(
             `${checkedPtr} = getelementptr inbounds %ScrUnion, ptr ${checked}, i64 0, i32 ${index}`,
           );
-          B.line(`${oldValue} = load ${fieldType}, ptr ${cachedPtr} ; ${fieldName}`);
+          B.line(
+            `${oldValue} = load ${fieldType}, ptr ${cachedPtr} ; ${llvmCommentText(fieldName)}`,
+          );
           B.line(`${newValue} = load ${fieldType}, ptr ${checkedPtr}`);
           B.line(`store ${fieldType} ${newValue}, ptr ${cachedPtr}`);
           B.line(`store ${fieldType} ${oldValue}, ptr ${checkedPtr}`);
@@ -4860,7 +5045,7 @@ export class LlDyn {
       }
     }
     this.defs.push(
-      `define internal ${retTy === "i1" ? "zeroext i1" : retTy} @${recursive || memo ? `${name}_body` : name}(ptr %d, ptr %path) ${FN_ATTRS} { ; check ${key}`,
+      `define internal ${retTy === "i1" ? "zeroext i1" : retTy} @${recursive || memo ? `${name}_body` : name}(ptr %d, ptr %path) ${FN_ATTRS} { ; check ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,
@@ -5229,6 +5414,14 @@ export class LlDyn {
         B.terminate(`ret ptr ${r}`);
         break;
       }
+      case "jsval": {
+        // A jsval slot's value as a cell: an immediate is boxed.
+        host.declare(`declare ptr @scr_js_to_dyn_borrow(ptr)`);
+        const r = B.tmp();
+        B.line(`${r} = call ptr @scr_js_to_dyn_borrow(ptr %v)`);
+        B.terminate(`ret ptr ${r}`);
+        break;
+      }
       case "classval": {
         host.declare(`declare ptr @scr_dyn_new_class(ptr, ptr)`);
         const r = B.tmp();
@@ -5345,9 +5538,10 @@ export class LlDyn {
           B.line(
             `${d} = call ptr @scr_dyn_new_obj_with_identity(ptr %v, ptr ${rc.retain}, ptr @${sourceAccessor.name})`,
           );
-        } else if (shape.indexValue && shape.fields.length === 0) {
-          // A pure index-signature record keeps a null prototype
-          // (SCR_MAP_NULL_PROTO on its overflow map; Object.groupBy).
+        } else if (shape.indexValue) {
+          // An index-signature record keeps a null prototype
+          // (SCR_MAP_NULL_PROTO on its overflow map; Object.groupBy and a
+          // mixed declared-field + index record).
           host.declare(`declare ptr @scr_dyn_new_obj()`);
           host.declare(`declare ptr @scr_dyn_new_obj_null_proto()`);
           const ovfp = B.tmp();
@@ -5356,7 +5550,9 @@ export class LlDyn {
           const flags = B.tmp();
           const np = B.tmp();
           const alloc = B.tmp();
-          B.line(`${ovfp} = getelementptr inbounds %${struct}, ptr %v, i64 0, i32 1`);
+          B.line(
+            `${ovfp} = getelementptr inbounds %${struct}, ptr %v, i64 0, i32 ${shape.fields.length + base}`,
+          );
           B.line(`${ovf} = load ptr, ptr ${ovfp} ; overflow map`);
           B.line(
             `${flagsp} = getelementptr inbounds i8, ptr ${ovf}, i64 ${mapFlagsOffset(host.sizeType)}`,
@@ -5629,6 +5825,8 @@ export class LlDyn {
             host.declare(`declare ptr @scr_arr_get_ref(ptr, double)`);
             const e = B.tmp();
             B.line(`${e} = call ptr @scr_arr_get_ref(ptr %v, double ${i}) ; +1`);
+            // A shared array conversion can leave another arm in the slot.
+            host.checkArrayElem?.(B, e, elem);
             const conv = B.tmp();
             B.line(`${conv} = call ptr @${this.toDynHelper(elem)}(ptr ${e})`);
             B.line(`call void @scr_dyn_arr_push(ptr ${d}, ptr ${conv})`);
@@ -5692,7 +5890,9 @@ export class LlDyn {
           } else {
             const p = emitUnionPeek(B, nullable, "%v");
             const r = B.tmp();
-            B.line(`${r} = call ptr @${this.toDynHelper(arm)}(ptr ${p}) ; ${arm.kind}`);
+            B.line(
+              `${r} = call ptr @${this.toDynHelper(arm)}(ptr ${p}) ; ${llvmCommentText(arm.kind)}`,
+            );
             B.terminate(`ret ptr ${r}`);
           }
         });
@@ -5746,14 +5946,14 @@ export class LlDyn {
       }
     }
     this.defs.push(
-      `define internal ptr @${name}(${this.valTy(t)} %v) ${FN_ATTRS} { ; to-dyn ${key}`,
+      `define internal ptr @${name}(${this.valTy(t)} %v) ${FN_ATTRS} { ; to-dyn ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,
     );
     if (sourceAccessor) {
       this.defs.push(
-        `define internal ptr @${sourceAccessor.name}(ptr %v, i1 %materialize) ${FN_ATTRS} { ; record source ${key}`,
+        `define internal ptr @${sourceAccessor.name}(ptr %v, i1 %materialize) ${FN_ATTRS} { ; record source ${llvmCommentText(key)}`,
         `entry:`,
         `  br i1 %materialize, label %snapshot, label %release`,
         `snapshot:`,
@@ -5864,7 +6064,7 @@ export class LlDyn {
     }
     B.terminate(`ret void`);
     this.defs.push(
-      `define internal void @${name}(ptr %dst, ptr %src) ${FN_ATTRS} { ; dyn-box settle adapter for promise<${key}>`,
+      `define internal void @${name}(ptr %dst, ptr %src) ${FN_ATTRS} { ; dyn-box settle adapter for promise<${llvmCommentText(key)}>`,
       B.render(),
       `}`,
       ``,
@@ -6832,6 +7032,7 @@ export class LlDyn {
     host.declare(`declare void @scr_jb_init(ptr)`);
     host.declare(`declare ptr @scr_jb_finish(ptr)`);
     host.declare(`declare void @scr_jb_puts(ptr, ptr)`);
+    host.declare(`declare void @scr_jb_put_str(ptr, ptr)`);
     host.declare(`declare void @scr_throw_error(i32, ptr)`);
     const B = new BlockBuilder();
     const kd = this.kindOf(B, "%d");
@@ -6858,7 +7059,9 @@ export class LlDyn {
     B.condBr(hasProp, lProp, lBare);
     B.startBlock(lProp);
     this.puts(B, buf, "Cannot destructure property '");
-    B.line(`call void @scr_jb_puts(ptr ${buf}, ptr %firstProp)`);
+    // %firstProp is an interned ScrStr: its byte length bounds the key, so
+    // a quoted key holding an embedded NUL keeps every byte in the message.
+    B.line(`call void @scr_jb_put_str(ptr ${buf}, ptr %firstProp)`);
     this.puts(B, buf, "' of '");
     B.line(`call void @scr_jb_puts(ptr ${buf}, ptr %spell)`);
     this.puts(B, buf, "' as it is ");
@@ -7171,6 +7374,19 @@ export class LlDyn {
     return r;
   }
 
+  /** One argument of the checked-dynamic function adapter below, as the
+   * dyn value the boxed callee receives. A record or array (or a union
+   * holding one) crosses as a LIVE capsule of the argument, the way
+   * `dynFrom liveRef` boxes it and as every other typed-to-dynamic
+   * crossing in Node does: the callee's write through the untyped
+   * argument reaches the caller's object, and the two are one object to
+   * `===`. A snapshot here would make an array method's callback mutate a
+   * copy of an element (`users.forEach((u) => u.age++)`). Every other
+   * type keeps the to-dyn spelling. */
+  private argumentToDyn(B: BlockBuilder, t: IrType, expr: string): string {
+    return this.liveToDyn(B, t, expr) ?? this.toDynExpr(B, t, expr);
+  }
+
   /** The call thunk for one closure signature: validate each dyn arg
    * into the declared param type, call through the closure, convert the
    * result back to a dyn value (+1). */
@@ -7370,7 +7586,7 @@ export class LlDyn {
       B.terminate(`ret ptr ${out}`);
     }
     this.defs.push(
-      `define internal ptr @${name}(ptr %c, ptr %args, ${host.sizeType} %argc) ${FN_ATTRS} { ; dyn call thunk for ${key}`,
+      `define internal ptr @${name}(ptr %c, ptr %args, ${host.sizeType} %argc) ${FN_ATTRS} { ; dyn call thunk for ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,
@@ -7559,7 +7775,7 @@ export class LlDyn {
         .join(", ")}]`,
       `@${sorted} = internal ${storage}global i1 false`,
       ``,
-      `define internal i32 @${symbol}_order(ptr %a, ptr %b) ${FN_ATTRS} { ; orders two ${what} rows by entry address`,
+      `define internal i32 @${symbol}_order(ptr %a, ptr %b) ${FN_ATTRS} { ; orders two ${llvmCommentText(what)} rows by entry address`,
       `entry:`,
       `  %x = load ptr, ptr %a`,
       `  %y = load ptr, ptr %b`,
@@ -7571,14 +7787,14 @@ export class LlDyn {
       `  ret i32 %order`,
       `}`,
       ``,
-      `define internal void @${table}_sort() cold noinline ${FN_ATTRS} { ; sorts the ${what} rows by entry address, once`,
+      `define internal void @${table}_sort() cold noinline ${FN_ATTRS} { ; sorts the ${llvmCommentText(what)} rows by entry address, once`,
       `entry:`,
       `  call void @qsort(ptr @${table}, ${S} ${count}, ${S} ptrtoint (ptr getelementptr ({ ptr, ptr }, ptr null, i32 1) to ${S}), ptr @${symbol}_order)`,
       `  store i1 true, ptr @${sorted}`,
       `  ret void`,
       `}`,
       ``,
-      `define internal ptr @${symbol}(ptr %v) ${FN_ATTRS} { ; ${description}`,
+      `define internal ptr @${symbol}(ptr %v) ${FN_ATTRS} { ; ${llvmCommentText(description)}`,
       `entry:`,
       `  %idp = getelementptr inbounds %ScrClosure, ptr %v, i64 0, i32 6`,
       `  %id = load ptr, ptr %idp`,
@@ -7639,7 +7855,7 @@ export class LlDyn {
     // The first box defines the table and its lookup.
     const table = this.closureNameTable()!;
     this.defs.push(
-      `define internal ptr @${name}(ptr %v) ${FN_ATTRS} { ; box ${key} into dyn with its own name`,
+      `define internal ptr @${name}(ptr %v) ${FN_ATTRS} { ; box ${llvmCommentText(key)} into dyn with its own name`,
       `entry:`,
       `  %n = call ptr @${table.symbol}(ptr %v)`,
       `  %r = call ptr @${box}(ptr %v, ptr %n)`,
@@ -7739,7 +7955,7 @@ export class LlDyn {
       });
     }
     this.defs.push(
-      `define internal ptr @${name}(ptr %v, ptr %fname) ${FN_ATTRS} { ; box ${key} into dyn`,
+      `define internal ptr @${name}(ptr %v, ptr %fname) ${FN_ATTRS} { ; box ${llvmCommentText(key)} into dyn`,
       `entry:`,
       ...through,
       `  %c = call ptr @scr_closure_retain_v(ptr %v)`,
@@ -8052,14 +8268,16 @@ export class LlDyn {
   }
 
   /** The adapter closure body for one TARGET signature: caps[0] is an
-   * untraced obj-box owning the dyn function value. */
-  dynFuncAdapterHelper(t: IrType & { kind: "func" }): string {
+   * untraced obj-box owning the dyn function value, and when `boundReceiver`
+   * is true caps[1] owns the handle receiver pushed as ambient `this`. */
+  dynFuncAdapterHelper(t: IrType & { kind: "func" }, boundReceiver = false): string {
     const key = typeKey(t);
-    const existing = this.dynFuncAdapters.get(key);
+    const cacheKey = boundReceiver ? `bound:${key}` : key;
+    const existing = this.dynFuncAdapters.get(cacheKey);
     if (existing) return existing;
-    const name = this.host.contentSymbol("sc_dfa_", key);
-    this.dynFuncAdapters.set(key, name);
-    this.host.journalAllocated?.(name, "dyn.dynFuncAdapterHelper", [t]);
+    const name = this.host.contentSymbol(boundReceiver ? "sc_dfab_" : "sc_dfa_", key);
+    this.dynFuncAdapters.set(cacheKey, name);
+    this.host.journalAllocated?.(name, "dyn.dynFuncAdapterHelper", boundReceiver ? [t, true] : [t]);
     const host = this.host;
     const B = new BlockBuilder();
     host.declare(`declare ptr @scr_box_get_ref(ptr)`);
@@ -8100,7 +8318,7 @@ export class LlDyn {
       if (!t.argumentsAll) B.line(`${packed} = call ptr @scr_dyn_new_arr()`);
       t.params.forEach((p, i) => {
         if (!t.argumentsAll) {
-          const v = this.toDynExpr(B, p, `%a${i}`);
+          const v = this.argumentToDyn(B, p, `%a${i}`);
           B.line(`call void @scr_dyn_arr_push(ptr ${packed}, ptr ${v})`);
         }
         if (isRefCounted(p)) B.line(`call void ${releaseSym(host, p)}(ptr %a${i})`);
@@ -8120,7 +8338,7 @@ export class LlDyn {
       B.line(`${packed} = call ptr @scr_dyn_new_arr()`);
       const restT = t.params.at(-1)!;
       t.params.slice(0, -1).forEach((p, i) => {
-        const v = this.toDynExpr(B, p, `%a${i}`);
+        const v = this.argumentToDyn(B, p, `%a${i}`);
         B.line(`call void @scr_dyn_arr_push(ptr ${packed}, ptr ${v})`);
         if (isRefCounted(p)) B.line(`call void ${releaseSym(host, p)}(ptr %a${i})`);
       });
@@ -8135,7 +8353,7 @@ export class LlDyn {
       const arr = B.slot();
       B.entryAllocas.push(`${arr} = alloca [${t.params.length} x ptr]`);
       t.params.forEach((p, i) => {
-        const v = this.toDynExpr(B, p, `%a${i}`);
+        const v = this.argumentToDyn(B, p, `%a${i}`);
         argVals.push(v);
         const slotp = B.tmp();
         B.line(
@@ -8148,6 +8366,18 @@ export class LlDyn {
     }
     // The kind is FUNC by construction; `what` is unreachable — spelled
     // anyway (the C's "value").
+    let recvVal: string | null = null;
+    if (boundReceiver) {
+      host.declare(`declare void @scr_dyn_this_push_dyn(ptr)`);
+      host.declare(`declare void @scr_dyn_this_pop()`);
+      const recvCapp = B.tmp();
+      const recvBox = B.tmp();
+      recvVal = B.tmp();
+      B.line(`${recvCapp} = getelementptr inbounds ptr, ptr ${capp}, i64 1`);
+      B.line(`${recvBox} = load ptr, ptr ${recvCapp}`);
+      B.line(`${recvVal} = call ptr @scr_box_get_ref(ptr ${recvBox})`);
+      B.line(`call void @scr_dyn_this_push_dyn(ptr ${recvVal})`);
+    }
     const r = B.tmp();
     if (packed) {
       B.line(
@@ -8158,6 +8388,10 @@ export class LlDyn {
       B.line(
         `${r} = call ptr @scr_dyn_call(ptr ${fnv}, ptr ${argsPtr}, ${host.sizeType} ${t.params.length}, ptr ${host.cstr("value")})`,
       );
+    if (recvVal !== null) {
+      B.line(`call void @scr_dyn_this_pop()`);
+      B.line(`call void @scr_dyn_release(ptr ${recvVal})`);
+    }
     B.line(`call void @scr_dyn_release(ptr ${fnv})`);
     for (const v of argVals) B.line(`call void @scr_dyn_release(ptr ${v})`);
     this.pendingBail(B, "dfa", () => {}, dummy === "void" ? "void" : dummy, DYN, r, true);
@@ -8182,7 +8416,7 @@ export class LlDyn {
       ...(checkedRest ? ["ptr %rest"] : []),
     ].join(", ");
     this.defs.push(
-      `define internal ${retTy === "i1" ? "zeroext i1" : retTy} @${name}(${params}) ${FN_ATTRS} { ; dyn fn adapter to ${key}`,
+      `define internal ${retTy === "i1" ? "zeroext i1" : retTy} @${name}(${params}) ${FN_ATTRS} { ; dyn fn adapter to ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,

@@ -60,8 +60,10 @@ import {
 import { RUNTIME_ABI_MARKER } from "../runtime-abi.js";
 import { bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
 import { FunctionTexts } from "./function-texts.js";
-import { threadSlotsBlockDefinitions } from "./thread-slots.js";
+import { foldIdenticalBodies } from "./function-dedupe.js";
+import { threadLocalGlobals, threadSlotsBlockDefinitions } from "./thread-slots.js";
 import {
+  llvmCommentText,
   ABSENT_FIELD_PAYLOAD,
   exactIndexLines,
   f64Lit,
@@ -300,21 +302,26 @@ function readRange(dir: string, range: number): { result: ChunkResult; texts: st
 /** The attribute groups of the emitted functions: #0 for every function,
  * #1 for coroutine bodies and #2 for out-of-line record clones. Each carries
  * the build's `--target-cpu` level, `sanitize_address` in sanitized builds,
- * and `uwtable` on native targets, so every function has an unwind table
- * entry, including those LLVM infers `nounwind` (profilers and debuggers
- * unwind through them). A group needs one attribute: without any, #0 holds a
- * string attribute that LLVM ignores. Builds with CPU copies add the x86-64-v3
- * copies' #3 and #4, and for an x86-64-v3 target the baseline copies' #5 and
- * #6 (cpu-dispatch.ts). */
+ * `uwtable` on native targets, so every function has an unwind table entry,
+ * including those LLVM infers `nounwind` (profilers and debuggers unwind
+ * through them), and `+simd128` in WASI modules. A group needs one
+ * attribute: without any, #0 holds a string attribute that LLVM ignores.
+ * Builds with CPU copies add the x86-64-v3 copies' #3 and #4, and for an
+ * x86-64-v3 target the baseline copies' #5 and #6 (cpu-dispatch.ts). */
 function functionAttributes(emitter: LlEmitter, hasNoInlineRecordClone: boolean): string[] {
   const cpu = targetCpuAttribute(emitter.targetCpu);
   const asan = emitter.sanitizeAttributes ? " sanitize_address" : "";
   const common = `${asan}${emitter.wasi ? "" : " uwtable"}`;
-  const base = `${common}${cpu}` || ` "scriptc-function"`;
+  // WebAssembly SIMD128 is a target feature, not a CPU level: every function
+  // carries it so LLVM lowers the vector code it derives to `v128` operations.
+  const simd = emitter.wasmSimd ? ` "target-features"="+simd128"` : "";
+  const base = `${common}${cpu}${simd}` || ` "scriptc-function"`;
   return [
     `attributes #0 = {${base} }`,
-    ...(emitter.usesCoroutines ? [`attributes #1 = {${common} presplitcoroutine${cpu} }`] : []),
-    ...(hasNoInlineRecordClone ? [`attributes #2 = { noinline${common}${cpu} }`] : []),
+    ...(emitter.usesCoroutines
+      ? [`attributes #1 = {${common} presplitcoroutine${cpu}${simd} }`]
+      : []),
+    ...(hasNoInlineRecordClone ? [`attributes #2 = { noinline${common}${cpu}${simd} }`] : []),
     ...(emitter.cpuCopies === null ? [] : cpuCopyAttributes(common, emitter.cpuCopies)),
   ];
 }
@@ -634,6 +641,17 @@ function nameSitesByOwner(
  * threshold keeps its strings and touches no file. */
 const OFF_HEAP_TEXT_CHARS = 16 * 1024 * 1024;
 
+function classTypeKeyRegistrationLines(emitter: LlEmitter): string[] {
+  if (!emitter.runtimeFeatures.inspectCustom) return [];
+  const calls: string[] = [];
+  for (const [key, adapter] of emitter.liveDynRefAdapters)
+    if (adapter.classOps !== undefined)
+      calls.push(
+        `  call void @scr_dyn_typed_class_set_key(ptr ${adapter.classOps}, ptr ${emitter.cstr(key)})`,
+      );
+  return calls;
+}
+
 export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // Function bodies first (the literal/unit/fn-value tables fill as they
   // emit), then the file assembles around them — the runtime ABI’s order.
@@ -779,7 +797,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       if (!isRefCounted(g.type)) return;
       lines.push(
         `  %${prefix}${i} = load ptr, ptr @${mangleGlobal(g.id)}`,
-        `  call void ${releaseSym(emitter.shapeHost, g.type)}(ptr %${prefix}${i}) ; ${g.name}`,
+        `  call void ${releaseSym(emitter.shapeHost, g.type)}(ptr %${prefix}${i}) ; ${llvmCommentText(g.name)}`,
       );
     });
     fnValueProps.forEach((name, i) => {
@@ -787,7 +805,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       // cleared so a second release path stays idempotent.
       lines.push(
         `  %${prefix}fp${i} = load ptr, ptr getelementptr inbounds (%ScrClosure, ptr @${mangleFnClosure(name)}, i64 0, i32 3)`,
-        `  call void @scr_box_release(ptr %${prefix}fp${i}) ; ${name}.props`,
+        `  call void @scr_box_release(ptr %${prefix}fp${i}) ; ${llvmCommentText(name)}.props`,
         `  store ptr null, ptr getelementptr inbounds (%ScrClosure, ptr @${mangleFnClosure(name)}, i64 0, i32 3)`,
       );
     });
@@ -838,6 +856,12 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   const usesDnsResolve = runtimeFeatures.dnsResolve;
   const usesHttp2 = runtimeFeatures.http2;
   const usesHttp = runtimeFeatures.http;
+  // The URLPattern global's handle ops: the registry is thread-local, so
+  // every execution context (main and each worker) installs them.
+  const usesUrlPattern = runtimeFeatures.urlPattern;
+  // The Proxy global's descriptor and set paths: the object model reaches them
+  // through the table this installs (scr_dyn_proxy_ops.h).
+  const usesProxy = runtimeFeatures.proxy === true;
   // Fetch-referencing programs register native fetch before main.
   // Runtime selection compiles scr_fetch.c on the same predicate.
   const usesFetch = runtimeFeatures.fetch;
@@ -963,12 +987,18 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (emitter.ffiHasForeignCallback) emitter.declare(`declare void @scr_ffi_install()`);
   if (usesStream) emitter.declare(`declare void @scr_stream_install()`);
   if (usesNetLookup) emitter.declare(`declare void @scr_net_lookup_install()`);
-  if (usesNet || usesWebSocket) emitter.declare(`declare void @scr_net_install()`);
-  if (usesNet) emitter.declare(`declare void @scr_net_dyn_install()`);
+  if (usesNet || usesWebSocket || usesFetch) {
+    emitter.declare(`declare void @scr_net_install()`);
+    emitter.declare(`declare void @scr_net_dyn_install()`);
+  }
   if (usesDgram) emitter.declare(`declare void @scr_dgram_install()`);
   if (usesDnsResolve) emitter.declare(`declare void @scr_dns_resolve_install()`);
   if (usesHttp2) emitter.declare(`declare void @scr_http2_dyn_install()`);
-  if (usesHttp) emitter.declare(`declare void @scr_http_dyn_install()`);
+  if (usesHttp || usesFetch) emitter.declare(`declare void @scr_http_dyn_install()`);
+  if (usesUrlPattern) emitter.declare(`declare void @scr_urlpattern_install()`);
+  // The proxy descriptor and set entry points, before any program code can
+  // create a proxy (runtime-features.ts proxy).
+  if (usesProxy) emitter.declare(`declare void @scr_dyn_proxy_install()`);
   if (usesFetch) emitter.declare(`declare void @scr_fetch_install()`);
   if (usesAsyncHooks) emitter.declare(`declare void @scr_async_hooks_install()`);
   if (usesUrlIdna) emitter.declare(`declare void @scr_url_idna_install()`);
@@ -1143,6 +1173,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     }
     if (emitter.mod.lib.exports.some((e) => e.returns === "bytes")) {
       emitter.declare(`declare void @scr_library_bytes_out(ptr, ptr, ptr)`);
+      if (emitter.mod.lib!.hostLoop !== undefined) {
+        emitter.declare(`declare ptr @scr_library_bytes_snapshot(ptr)`);
+        emitter.declare(`declare void @scr_bytes_release(ptr)`);
+      }
     }
     if (emitter.mod.lib.exports.some((e) => e.params.includes("cstring"))) {
       emitter.declare(`declare ptr @scr_library_cstr_in(ptr, ptr)`);
@@ -1224,7 +1258,17 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   }
 
   const out: TextPart[] = [
-    `; Generated by scriptc (LLVM backend) from ${emitter.mod.sourceFile}. Do not edit.`,
+    `; Generated by scriptc (LLVM backend) from ${llvmCommentText(emitter.mod.sourceFile)}. Do not edit.`,
+    // The header a tool needs to read this module with the alignments its
+    // emission used: without a data layout, opt and llc assume i64 alignment
+    // 4 and miscompile a 64-bit field the runtime stores at offset 8.
+    ...(emitter.targetOptions.dataLayout === undefined || emitter.targetOptions.dataLayout === ""
+      ? []
+      : [`target datalayout = "${emitter.targetOptions.dataLayout}"`]),
+    ...(emitter.targetOptions.targetTriple === undefined ||
+    emitter.targetOptions.targetTriple === ""
+      ? []
+      : [`target triple = "${emitter.targetOptions.targetTriple}"`]),
     ``,
     // Type shapes shared with the runtime's C ABI. ScrStr is the header
     // prefix only (the flexible-array tail is concrete per literal);
@@ -1364,10 +1408,11 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // objects compiled with -DSCR_THREAD_INSTANCES. Immutable interned
   // data (string literals, unit arms, template arrays, vtables) stays
   // shared.
-  const tl =
-    emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
-      ? "thread_local "
-      : "";
+  const tl = threadLocalGlobals(emitter.mod) ? "thread_local " : "";
+  // The program's own mutable storage follows threadLocalCode: a program
+  // that links the worker units for MessageChannel but starts no Worker runs
+  // compiled code on one thread only.
+  const codeTl = emitter.threadLocalCode ? "thread_local " : "";
   out.push(
     ``,
     `@scr_error_vts = external ${tl}global [${RUNTIME_ERROR_CLASSES.size} x %ScrVt]`,
@@ -1401,15 +1446,13 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   out.push(``);
   const flushedDecls = new Set(emitter.decls);
   {
-    const tl =
-      emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
-        ? "thread_local "
-        : "";
+    // ThreadSlots blocks keep the runtime fact: they are few, and their
+    // experimental semantics stay identical in every worker-mode build.
     out.push(...threadSlotsBlockDefinitions(emitter.threadSlotsBlocks, tl !== ""));
     const site = (name: string): string => siteNames.get(name) ?? name;
     for (let n = 0; n < emitter.dynReadIcSites; n++)
       out.push(
-        `@${site(`sc_dyn_read_ic_${n}`)} = internal ${tl}global { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr } zeroinitializer`,
+        `@${site(`sc_dyn_read_ic_${n}`)} = internal ${codeTl}global { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr } zeroinitializer`,
       );
     for (let n = 0; n < emitter.jsIcSiteCount; n++) {
       // Table mode: the site names its record's byte offset in its source
@@ -1423,7 +1466,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         out.push(`@${site(`sc_js_ic_${n}`)} = internal constant i64 ${offset}`);
       } else
         out.push(
-          `@${site(`sc_js_ic_${n}`)} = internal ${tl}global [${JS_IC_WORDS} x i64] zeroinitializer`,
+          `@${site(`sc_js_ic_${n}`)} = internal ${codeTl}global [${JS_IC_WORDS} x i64] zeroinitializer`,
         );
     }
     if (emitter.jsIcTableMode)
@@ -1431,7 +1474,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         out.push(`@${emitter.icFileSlot(group)} = internal thread_local global ptr null`);
     for (let n = 0; n < emitter.jsGroupCount; n++)
       out.push(
-        `@${site(`sc_js_group_${n}`)} = internal ${tl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
+        `@${site(`sc_js_group_${n}`)} = internal ${codeTl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
       );
     for (const [name, keys] of emitter.jsGroupKeysTable)
       out.push(
@@ -1573,14 +1616,16 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // rc == SIZE_MAX, so these never join the RC audit or a trace walk.
     const [unionId, tag] = key.split(":");
     out.push(
-      `@${sym} = internal global %ScrUnion { ${emitter.sizeType} -1, i32 ${tag}, ptr null, ptr null, ptr null, i64 0 } ; ${unionId} unit arm`,
+      `@${sym} = internal global %ScrUnion { ${emitter.sizeType} -1, i32 ${tag}, ptr null, ptr null, ptr null, i64 0 } ; ${llvmCommentText(unionId ?? "")} unit arm`,
     );
   }
   if (emitter.unitInstances.size > 0) out.push(``);
   for (const [unionId, sym] of emitter.retypeGuards) {
     // Thread-local like module globals: a thread's cast caches hold only
     // its own boxes. Never written, the flag folds to false.
-    out.push(`@${sym} = internal ${tl}global i8 0 ; ${unionId} boxes in a cast cache`);
+    out.push(
+      `@${sym} = internal ${codeTl}global i8 0 ; ${llvmCommentText(unionId)} boxes in a cast cache`,
+    );
   }
   if (emitter.retypeGuards.size > 0) out.push(``);
   for (const [unionId, sym] of emitter.absentInstances) {
@@ -1591,7 +1636,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // per-object copies of separately compiled units agree.
     const tag = undefinedArmTag({ kind: "union", unionId }, emitter.unionsById);
     out.push(
-      `@${sym} = internal global %ScrUnion { ${emitter.sizeType} -1, i32 ${tag}, ptr null, ptr null, ptr null, i64 ${ABSENT_FIELD_PAYLOAD} } ; ${unionId} absent field`,
+      `@${sym} = internal global %ScrUnion { ${emitter.sizeType} -1, i32 ${tag}, ptr null, ptr null, ptr null, i64 ${ABSENT_FIELD_PAYLOAD} } ; ${llvmCommentText(unionId)} absent field`,
     );
   }
   if (emitter.absentInstances.size > 0) out.push(``);
@@ -1643,7 +1688,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // global, not constant. The last slot is the build-time matcher.
     const matcher = regexMatchers.has(key) ? `@${re.sym}_match` : "null";
     out.push(
-      `@${re.sym} = internal ${tl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null } ; ${key.replace(/\n/g, "\\n")}`,
+      `@${re.sym} = internal ${codeTl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null } ; ${llvmCommentText(key.replace(/\n/g, "\\n"))}`,
     );
   }
   if (emitter.regexInstances.size > 0) out.push(``);
@@ -1710,10 +1755,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (ffiCallbacks.globals.length > 0) out.push(``);
   for (const g of globals) {
     const ty = emitter.llType(g.type);
-    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
+    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : ty === "i64" ? "0" : "false";
     const debug = emitter.debug?.global(g);
     out.push(
-      `@${mangleGlobal(g.id)} = internal ${tl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${g.name}`,
+      `@${mangleGlobal(g.id)} = internal ${codeTl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${llvmCommentText(g.name)}`,
     );
   }
   if (globals.length > 0) out.push(``);
@@ -1777,7 +1822,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ];
     for (const [field, value] of fields) {
       stamps.push(
-        `  store ${emitter.sizeType} ${value}, ptr getelementptr inbounds ([${RUNTIME_ERROR_CLASSES.size} x %ScrVt], ptr @scr_error_vts, i64 0, i64 ${iv.kind}, i32 ${field})${field === 1 ? ` ; ${iv.lib}` : ""}`,
+        `  store ${emitter.sizeType} ${value}, ptr getelementptr inbounds ([${RUNTIME_ERROR_CLASSES.size} x %ScrVt], ptr @scr_error_vts, i64 0, i64 ${iv.kind}, i32 ${field})${field === 1 ? ` ; ${llvmCommentText(iv.lib)}` : ""}`,
       );
     }
   }
@@ -1798,7 +1843,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     out.push(`@${iv.vt} = external ${tl}global %ScrVt`);
     stamps.push(
       `  store ${emitter.sizeType} ${iv.pre}, ptr getelementptr inbounds (%ScrVt, ptr @${iv.vt}, i64 0, i32 0)`,
-      `  store ${emitter.sizeType} ${iv.post}, ptr getelementptr inbounds (%ScrVt, ptr @${iv.vt}, i64 0, i32 1) ; ${iv.lib}`,
+      `  store ${emitter.sizeType} ${iv.post}, ptr getelementptr inbounds (%ScrVt, ptr @${iv.vt}, i64 0, i32 1) ; ${llvmCommentText(iv.lib)}`,
     );
   }
   if (emitter.streamIntervals.length > 0) out.push(``);
@@ -1867,6 +1912,8 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     if (emitter.targetWindows && emitter.icFileSiteCounts.size > 0)
       icTableInit.push(`  %ic.release = call i32 @scr_context_atexit(ptr @sc_ic_release_thread)`);
   }
+  const classKeyCalls = classTypeKeyRegistrationLines(emitter);
+  if (classKeyCalls.length > 0) out.push(`declare void @scr_dyn_typed_class_set_key(ptr, ptr)`, ``);
   const entryStart = out.length;
   // A large module has one release line pair per refcounted global: spreading
   // them (or the other epilogues' releases) into push() overflows the engine's
@@ -1885,6 +1932,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(lanePlansEnabled(emitter) ? [LANE_INIT_CALL] : []),
     ...(emitter.mod.workers ? [`  call void @scr_runtime_workers_v8()`] : []),
     `  call void @scr_init()`,
+    ...classKeyCalls,
     ...(emitter.abortFrames ? [ABORT_FRAMES_INSTALL] : []),
     // Compressed fields hold addresses in the program-lifetime region, which
     // is reserved below 32 GiB before compiled code runs.
@@ -1946,10 +1994,13 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(usesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(usesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(usesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
-    ...(usesNet ? [`  call void @scr_net_install()`, `  call void @scr_net_dyn_install()`] : []),
-    ...(usesWebSocket && !usesNet ? [`  call void @scr_net_install()`] : []),
+    ...(usesNet || usesWebSocket || usesFetch
+      ? [`  call void @scr_net_install()`, `  call void @scr_net_dyn_install()`]
+      : []),
     ...(usesNetLookup ? [`  call void @scr_net_lookup_install()`] : []),
-    ...(usesHttp ? [`  call void @scr_http_dyn_install()`] : []),
+    ...(usesHttp || usesFetch ? [`  call void @scr_http_dyn_install()`] : []),
+    ...(usesProxy ? [`  call void @scr_dyn_proxy_install()`] : []),
+    ...(usesUrlPattern ? [`  call void @scr_urlpattern_install()`] : []),
     ...(usesDgram ? [`  call void @scr_dgram_install()`] : []),
     ...(usesDnsResolve ? [`  call void @scr_dns_resolve_install()`] : []),
     ...(usesHttp2 ? [`  call void @scr_http2_dyn_install()`] : []),
@@ -2927,7 +2978,11 @@ export function emitLibDefs(
       libFeatures.weakCollections === true ||
       libDynConstructorAny);
   const autoReset = lib.resultResetSymbol === null;
-  const out: string[] = [``, `; ── library-mode entries (profile: ${lib.profileName}) ──`, ``];
+  const out: string[] = [
+    ``,
+    `; ── library-mode entries (profile: ${llvmCommentText(lib.profileName)}) ──`,
+    ``,
+  ];
   // Every entry's prologue records its external symbol in the funnel's
   // current-entry slot (structured trap-teaching field 2); the symbols
   // live as internal constants, one per entry.
@@ -2943,6 +2998,21 @@ export function emitLibDefs(
     emitSymConst(lib.callbackRegisterSymbol);
   if (lib.resultResetSymbol !== null) emitSymConst(lib.resultResetSymbol);
   if (lib.collectSymbol !== null) emitSymConst(lib.collectSymbol);
+  if (lib.hostLoop !== undefined) {
+    for (const sym of [
+      lib.hostLoop.initSymbol,
+      lib.hostLoop.stepSymbol,
+      lib.hostLoop.nextDeadlineSymbol,
+      lib.hostLoop.pollFdsSymbol,
+      lib.hostLoop.shutdownSymbol,
+      lib.hostLoop.waitHandlesSymbol,
+      lib.hostLoop.opResolveSymbol,
+      lib.hostLoop.opRejectSymbol,
+      lib.hostLoop.opCancelSymbol,
+    ]) {
+      if (sym !== undefined) emitSymConst(sym);
+    }
+  }
   for (const e of lib.exports) emitSymConst(e.symbol);
   out.push(``);
   if (emitter.wasi) {
@@ -2999,12 +3069,25 @@ export function emitLibDefs(
   // the executable main, %main itself, and the escaped-exception check.
   const zeroStores = globals.map((g) => {
     const ty = emitter.llType(g.type);
-    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
-    return `  store ${ty} ${zero}, ptr @${mangleGlobal(g.id)} ; ${g.name}`;
+    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : ty === "i64" ? "0" : "false";
+    return `  store ${ty} ${zero}, ptr @${mangleGlobal(g.id)} ; ${llvmCommentText(g.name)}`;
   });
+  const hostLoop = lib.hostLoop;
+  // With a host-loop profile the reset/eval body becomes an internal
+  // function the pump's init entry drives; the profile's abi.init_symbol
+  // keeps its void signature and delegates (trapping on misuse), so an
+  // embedder that calls it instead of the pump entry behaves identically.
+  const initBodyName = hostLoop === undefined ? lib.initSymbol : "sc_lib_module_init";
+  const libClassKeyCalls = classTypeKeyRegistrationLines(emitter);
+  if (libClassKeyCalls.length > 0)
+    out.push(`declare void @scr_dyn_typed_class_set_key(ptr, ptr)`, ``);
   out.push(
-    `define void @${lib.initSymbol}() ${FN_ATTRS} {`,
+    `define void @${initBodyName}() ${FN_ATTRS} {`,
     `entry:`,
+    // A host-loop library's functions check the native stack guard, and the
+    // host thread that calls this init is its own stack: install that
+    // thread's guard here, ahead of every checked function.
+    ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
     `  call void @scr_library_entry(i1 zeroext true, ptr ${symConst(lib.initSymbol)}) ; init always resets the result arena`,
     ...globalReleaseLines("ci"),
     ...zeroStores,
@@ -3018,14 +3101,119 @@ export function emitLibDefs(
     ...(libUsesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(libUsesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(libUsesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
+    // A library constructs a proxy through its exports and, with no @main,
+    // has no other place to install the table the object model reaches the
+    // proxy descriptor and set paths through (scr_dyn_proxy_ops.h), so its
+    // initializer installs it before the program runs, as the executable
+    // entry does.
+    ...(emitter.runtimeFeatures.proxy === true ? [`  call void @scr_dyn_proxy_install()`] : []),
     ...(emitter.runtimeFeatures.assertIfErrorDyn === true
       ? [`  call void @scr_inspect_install()`]
       : []),
+    ...libClassKeyCalls,
     `  call void @${mangleFunction(emitter.mod.entry)}()`,
     `  call void @scr_library_check_exc()`,
     `  ret void`,
     `}`,
     ``,
+  );
+  if (hostLoop !== undefined) {
+    // The host-loop pump entries. Every one is a thin wrapper over the
+    // runtime state machine (scr_host_loop.c); the profile names them, so
+    // the archive's external surface is exactly the declared set.
+    // The extern block flushed before this section runs, so these
+    // declarations are emitted here, ahead of their first use.
+    out.push(
+      `declare i32 @scr_host_loop_init(ptr, ptr)`,
+      `declare void @scr_host_loop_init_abi(ptr, ptr)`,
+      `declare i32 @scr_host_loop_step(ptr, double)`,
+      `declare i32 @scr_host_loop_next_deadline(ptr, ptr)`,
+      `declare i32 @scr_host_loop_poll_fds(ptr, ${emitter.sizeType}, ptr)`,
+      `declare i32 @scr_host_loop_wait_handles(ptr, ${emitter.sizeType}, ptr)`,
+      `declare i32 @scr_host_loop_shutdown(ptr)`,
+      `declare i32 @scr_host_loop_op_resolve(i64, ptr, ${emitter.sizeType})`,
+      `declare i32 @scr_host_loop_op_reject(i64, ptr, ${emitter.sizeType})`,
+      `declare i32 @scr_host_loop_op_cancel(i64)`,
+      `declare void @scr_host_loop_export_checkpoint()`,
+      `declare void @scr_host_loop_entry_begin()`,
+      `declare void @scr_host_loop_entry_end()`,
+      ...(emitter.decls.has(`declare void @scr_promise_release(ptr)`)
+        ? []
+        : [`declare void @scr_promise_release(ptr)`]),
+      ``,
+    );
+    out.push(
+      `define void @${lib.initSymbol}() ${FN_ATTRS} {`,
+      `entry:`,
+      `  call void @scr_host_loop_init_abi(ptr @sc_lib_module_init, ptr ${symConst(lib.initSymbol)}) ; the void ABI init delegates to the pump's lifecycle`,
+      `  ret void`,
+      `}`,
+      ``,
+      `define i32 @${hostLoop.initSymbol}() ${FN_ATTRS} {`,
+      `entry:`,
+      `  %st = call i32 @scr_host_loop_init(ptr @sc_lib_module_init, ptr ${symConst(hostLoop.initSymbol)})`,
+      `  ret i32 %st`,
+      `}`,
+      ``,
+      `define i32 @${hostLoop.stepSymbol}(double %budget) ${FN_ATTRS} {`,
+      `entry:`,
+      `  %st = call i32 @scr_host_loop_step(ptr ${symConst(hostLoop.stepSymbol)}, double %budget)`,
+      `  ret i32 %st`,
+      `}`,
+      ``,
+      `define i32 @${hostLoop.nextDeadlineSymbol}(ptr %out) ${FN_ATTRS} {`,
+      `entry:`,
+      `  %st = call i32 @scr_host_loop_next_deadline(ptr ${symConst(hostLoop.nextDeadlineSymbol)}, ptr %out)`,
+      `  ret i32 %st`,
+      `}`,
+      ``,
+      `define i32 @${hostLoop.pollFdsSymbol}(ptr %fds, ${emitter.sizeType} %cap, ptr %out_count) ${FN_ATTRS} {`,
+      `entry:`,
+      `  %st = call i32 @scr_host_loop_poll_fds(ptr %fds, ${emitter.sizeType} %cap, ptr %out_count)`,
+      `  ret i32 %st`,
+      `}`,
+      ``,
+      ...(hostLoop.waitHandlesSymbol !== undefined
+        ? [
+            `define i32 @${hostLoop.waitHandlesSymbol}(ptr %handles, ${emitter.sizeType} %cap, ptr %out_count) ${FN_ATTRS} {`,
+            `entry:`,
+            `  %st = call i32 @scr_host_loop_wait_handles(ptr %handles, ${emitter.sizeType} %cap, ptr %out_count)`,
+            `  ret i32 %st`,
+            `}`,
+            ``,
+          ]
+        : []),
+      `define i32 @${hostLoop.shutdownSymbol}() ${FN_ATTRS} {`,
+      `entry:`,
+      `  %st = call i32 @scr_host_loop_shutdown(ptr ${symConst(hostLoop.shutdownSymbol)})`,
+      `  ret i32 %st`,
+      `}`,
+      ``,
+      ...(hostLoop.opResolveSymbol !== undefined
+        ? [
+            `define i32 @${hostLoop.opResolveSymbol}(i64 %handle, ptr %data, ${emitter.sizeType} %len) ${FN_ATTRS} {`,
+            `entry:`,
+            `  %st = call i32 @scr_host_loop_op_resolve(i64 %handle, ptr %data, ${emitter.sizeType} %len)`,
+            `  ret i32 %st`,
+            `}`,
+            ``,
+            `define i32 @${hostLoop.opRejectSymbol}(i64 %handle, ptr %data, ${emitter.sizeType} %len) ${FN_ATTRS} {`,
+            `entry:`,
+            `  %st = call i32 @scr_host_loop_op_reject(i64 %handle, ptr %data, ${emitter.sizeType} %len)`,
+            `  ret i32 %st`,
+            `}`,
+            ``,
+            `define i32 @${hostLoop.opCancelSymbol}(i64 %handle) ${FN_ATTRS} {`,
+            `entry:`,
+            `  %st = call i32 @scr_host_loop_op_cancel(i64 %handle)`,
+            `  ret i32 %st`,
+            `}`,
+            ``,
+          ]
+        : []),
+    );
+  }
+  out.push(
     `define void @${lib.sinkRegisterSymbol}(ptr %fn, ptr %ctx) ${FN_ATTRS} {`,
     `entry:`,
     `  call void @scr_library_callback_entry_guard(ptr ${symConst(lib.sinkRegisterSymbol)})`,
@@ -3034,40 +3222,70 @@ export function emitLibDefs(
     `}`,
     ``,
   );
-  if (lib.callbacks !== undefined && lib.callbacks.length > 0) {
-    // Host-callback channels: the per-channel name constants (the
-    // registration dispatch's strcmp operands), the per-channel
-    // unregistered-call trap constants (the ffiCall sites'
-    // scr_library_cb_require operands), and the registration function:
-    // a pure store dispatch
-    // (the sink registration's rule — no entry prologue, no poison
-    // guard) whose first operation rejects callback-time re-entry
-    // (SC4026). An unknown or NULL name is a defined -1, never a store.
-    for (const cb of lib.callbacks) {
+  const libCallbacks = lib.callbacks ?? [];
+  const libHostOps = lib.hostOperations ?? [];
+  if (
+    lib.callbackRegisterSymbol !== undefined &&
+    (libCallbacks.length > 0 || libHostOps.length > 0)
+  ) {
+    // Host-callback channels and host-operation dispatch share one
+    // registration symbol. Callback channels store into the library's
+    // channel slots; operation names store the dispatch function the pump
+    // calls when compiled code starts a hostOperation. Registration is a
+    // pure store (legal before init) whose first operation rejects
+    // callback-time re-entry; an unknown or NULL name is -1.
+    for (const cb of libCallbacks) {
       out.push(
         `@sc_lib_cb_name_${cb.slot} = internal constant [${Buffer.byteLength(cb.name, "utf8") + 1} x i8] c"${llStrBytes(cb.name)}"`,
         `@sc_lib_cb_trap_${cb.slot} = internal constant [${Buffer.byteLength(cb.unregisteredTrap, "utf8") + 1} x i8] c"${llStrBytes(cb.unregisteredTrap)}"`,
       );
     }
+    libHostOps.forEach((name, slot) => {
+      out.push(
+        `@sc_lib_op_name_${slot} = internal constant [${Buffer.byteLength(name, "utf8") + 1} x i8] c"${llStrBytes(name)}"`,
+      );
+    });
+    if (libHostOps.length > 0) {
+      out.push(`declare i32 @scr_host_loop_register_op(i32, ptr, ptr)`);
+    }
     out.push(
       ``,
+      ...(emitter.decls.has(`declare i32 @strcmp(ptr, ptr)`)
+        ? []
+        : [`declare i32 @strcmp(ptr, ptr)`]),
       `define i32 @${lib.callbackRegisterSymbol}(ptr %name, ptr %fn, ptr %ctx) ${FN_ATTRS} {`,
       `entry:`,
-      `  call void @scr_library_callback_entry_guard(ptr ${symConst(lib.callbackRegisterSymbol!)})`,
+      `  call void @scr_library_callback_entry_guard(ptr ${symConst(lib.callbackRegisterSymbol)})`,
       `  %isnull = icmp eq ptr %name, null`,
       `  br i1 %isnull, label %miss, label %try0`,
     );
-    lib.callbacks.forEach((cb, i) => {
-      const next = i + 1 < lib.callbacks!.length ? `try${i + 1}` : "miss";
+    const total = libCallbacks.length + libHostOps.length;
+    let arm = 0;
+    for (const cb of libCallbacks) {
+      const next = arm + 1 < total ? `try${arm + 1}` : "miss";
       out.push(
-        `try${i}: ; channel '${cb.name}'`,
-        `  %cmp${i} = call i32 @strcmp(ptr %name, ptr @sc_lib_cb_name_${cb.slot})`,
-        `  %eq${i} = icmp eq i32 %cmp${i}, 0`,
-        `  br i1 %eq${i}, label %set${i}, label %${next}`,
-        `set${i}:`,
+        `try${arm}: ; channel '${llvmCommentText(cb.name)}'`,
+        `  %cmp${arm} = call i32 @strcmp(ptr %name, ptr @sc_lib_cb_name_${cb.slot})`,
+        `  %eq${arm} = icmp eq i32 %cmp${arm}, 0`,
+        `  br i1 %eq${arm}, label %set${arm}, label %${next}`,
+        `set${arm}:`,
         `  call void @scr_library_cb_set(${emitter.sizeType} ${cb.slot}, ptr %fn, ptr %ctx)`,
         `  ret i32 0`,
       );
+      arm++;
+    }
+    libHostOps.forEach((name, slot) => {
+      const next = arm + 1 < total ? `try${arm + 1}` : "miss";
+      out.push(
+        `try${arm}: ; host operation '${llvmCommentText(name)}'`,
+        `  %cmp${arm} = call i32 @strcmp(ptr %name, ptr @sc_lib_op_name_${slot})`,
+        `  %eq${arm} = icmp eq i32 %cmp${arm}, 0`,
+        `  br i1 %eq${arm}, label %set${arm}, label %${next}`,
+        `set${arm}:`,
+        `  %ok${slot} = call i32 @scr_host_loop_register_op(i32 ${slot}, ptr %fn, ptr %ctx)`,
+        `  ret i32 %ok${slot}`,
+      );
+      arm++;
     });
     out.push(`miss:`, `  ret i32 -1`, `}`, ``);
   }
@@ -3105,6 +3323,7 @@ export function emitLibDefs(
     const params: string[] = [];
     const body: string[] = [
       `  call void @scr_library_entry(i1 zeroext ${autoReset ? "true" : "false"}, ptr ${symConst(e.symbol)})`,
+      ...(hostLoop !== undefined ? [`  call void @scr_host_loop_entry_begin()`] : []),
     ];
     const args: string[] = [];
     if (e.inboundBytesTrap !== undefined) {
@@ -3206,6 +3425,35 @@ export function emitLibDefs(
     if (e.returns === "string" || e.returns === "bytes") {
       params.push(`ptr %out`, `ptr %out_len`);
     }
+    const exitLines =
+      hostLoop !== undefined
+        ? [
+            `  call void @scr_host_loop_export_checkpoint()`,
+            `  call void @scr_host_loop_entry_end()`,
+          ]
+        : [];
+    if (e.async === true) {
+      // Host-loop async export: the spawn entry runs the synchronous
+      // prefix eagerly and returns a +1 ScrPromise. The caller's reference
+      // is released after the export-return checkpoint; a pending body
+      // stays alive through its own references and resumes under the pump.
+      const spawn = `@${mangleAsyncSpawn(e.fnName)}`;
+      body.push(
+        `  %p = call ptr ${spawn}(${args.join(", ")})`,
+        `  call void @scr_library_check_exc()`,
+        ...exitLines,
+        `  call void @scr_promise_release(ptr %p)`,
+        `  ret void`,
+      );
+      out.push(
+        `define void @${e.symbol}(${params.join(", ")}) ${FN_ATTRS} { ; library export ${llvmCommentText(e.fnName)} (async)`,
+        `entry:`,
+        ...body,
+        `}`,
+        ``,
+      );
+      continue;
+    }
     const target = `@${mangleFunction(e.fnName)}`;
     const callArgs = args.join(", ");
     let retType = "void";
@@ -3214,6 +3462,7 @@ export function emitLibDefs(
         body.push(
           `  call void ${target}(${callArgs})`,
           `  call void @scr_library_check_exc()`,
+          ...exitLines,
           `  ret void`,
         );
         break;
@@ -3222,6 +3471,7 @@ export function emitLibDefs(
         body.push(
           `  %r = call double ${target}(${callArgs})`,
           `  call void @scr_library_check_exc()`,
+          ...exitLines,
           `  ret double %r`,
         );
         break;
@@ -3237,6 +3487,7 @@ export function emitLibDefs(
           `  %r = call double ${target}(${callArgs})`,
           `  call void @scr_library_check_exc()`,
           `  %z = ${e.returns === "i64" ? "fptosi" : "fptoui"} double %r to i64`,
+          ...exitLines,
           `  ret i64 %z`,
         );
         break;
@@ -3246,6 +3497,7 @@ export function emitLibDefs(
           `  %r = call i1 ${target}(${callArgs})`,
           `  call void @scr_library_check_exc()`,
           `  %z = zext i1 %r to i8`,
+          ...exitLines,
           `  ret i8 %z`,
         );
         break;
@@ -3254,16 +3506,36 @@ export function emitLibDefs(
           `  %r = call ptr ${target}(${callArgs})`,
           `  call void @scr_library_check_exc()`,
           `  call void @scr_library_str_out(ptr %r, ptr %out, ptr %out_len)`,
+          ...exitLines,
           `  ret void`,
         );
         break;
       case "bytes":
-        body.push(
-          `  %r = call ptr ${target}(${callArgs})`,
-          `  call void @scr_library_check_exc()`,
-          `  call void @scr_library_bytes_out(ptr %r, ptr %out, ptr %out_len)`,
-          `  ret void`,
-        );
+        if (hostLoop !== undefined) {
+          // The return checkpoint can run queued work that transfers or
+          // resizes the returned view's ArrayBuffer. Snapshot the bytes
+          // into plain runtime storage before the checkpoint, then
+          // publish that snapshot after it; the host pointer cannot be
+          // moved or freed by checkpoint work.
+          body.push(
+            `  %r = call ptr ${target}(${callArgs})`,
+            `  call void @scr_library_check_exc()`,
+            `  %snap = call ptr @scr_library_bytes_snapshot(ptr %r)`,
+            `  call void @scr_host_loop_export_checkpoint()`,
+            `  call void @scr_library_bytes_out(ptr %snap, ptr %out, ptr %out_len)`,
+            `  call void @scr_host_loop_entry_end()`,
+            `  call void @scr_bytes_release(ptr %r)`,
+            `  ret void`,
+          );
+        } else {
+          body.push(
+            `  %r = call ptr ${target}(${callArgs})`,
+            `  call void @scr_library_check_exc()`,
+            `  call void @scr_library_bytes_out(ptr %r, ptr %out, ptr %out_len)`,
+            ...exitLines,
+            `  ret void`,
+          );
+        }
         break;
       case "cstring":
         // The result's arena copy, returned as `const char *`.
@@ -3272,12 +3544,13 @@ export function emitLibDefs(
           `  %r = call ptr ${target}(${callArgs})`,
           `  call void @scr_library_check_exc()`,
           `  %z = call ptr @scr_library_cstr_out(ptr %r)`,
+          ...exitLines,
           `  ret ptr %z`,
         );
         break;
     }
     out.push(
-      `define ${retType} @${e.symbol}(${params.join(", ")}) ${FN_ATTRS} { ; library export ${e.fnName}`,
+      `define ${retType} @${e.symbol}(${params.join(", ")}) ${FN_ATTRS} { ; library export ${llvmCommentText(e.fnName)}`,
       `entry:`,
       ...body,
       `}`,
@@ -3308,7 +3581,7 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
       globals.push(`@${adapter.global} = internal thread_local global ptr null`);
     if (adapter.table !== null) {
       globals.push(
-        `@${adapter.table} = internal ${emitter.mod.workers ? "thread_local " : ""}global %ScrFfiTable zeroinitializer`,
+        `@${adapter.table} = internal ${emitter.threadLocalCode ? "thread_local " : ""}global %ScrFfiTable zeroinitializer`,
       );
     }
     const params = cb.params.flatMap((param, i): string[] => {
@@ -3395,8 +3668,14 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
           }
         }
       }
+      // The dispatch is the staged callback's own boundary: native code
+      // queues the call and the runtime runs it as a loop job, so a throw
+      // here has no compiled frame above it (the loop settles it too; this
+      // keeps the callback boundary itself complete).
+      emitter.declare(`declare zeroext i1 @scr_ffi_callback_settle()`);
       dispatchBody.push(
         `  call void %fn(${[`ptr %cb`, ...scriptArgs].join(", ")})`,
+        `  call zeroext i1 @scr_ffi_callback_settle()`,
         `  ret void`,
         `}`,
         ``,
@@ -3574,12 +3853,22 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
       emitter.declare(`declare void @scr_closure_release_v(ptr)`);
       defs.push(`  %invoke_pin = call ptr @scr_closure_retain_v(ptr %cb)`);
     }
+    // What the compiled callback left pending when it returned to native
+    // code: inside a script-initiated FFI call this is the import site's to
+    // raise (the pending check after that call), and scr_ffi_callback_settle
+    // leaves it; at a host-invoked callback no compiled frame is left, so it
+    // settles the exception as uncaught (report and exit, or the library's
+    // trap sink) and the adapter gives native code its own dummy instead of
+    // the callback's (null) result. See scr_ffi_queue.c.
+    emitter.declare(`declare zeroext i1 @scr_ffi_callback_settle()`);
+    const settle = `  %escaped = call zeroext i1 @scr_ffi_callback_settle()`;
     if (cb.returns === "void") {
       defs.push(
         `  call void %fn(${callArgs})`,
         ...(cb.lifetime === "retained"
           ? [`  call void @scr_closure_release_v(ptr %invoke_pin)`]
           : []),
+        settle,
         `  ret void`,
         `}`,
         ``,
@@ -3590,6 +3879,16 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
     if (cb.lifetime === "retained") {
       defs.push(`  call void @scr_closure_release_v(ptr %invoke_pin)`);
     }
+    // The callback returned a dummy of the script ABI when it threw; that
+    // value is not the native result any conversion below could read, so a
+    // settled exception takes the native dummy instead.
+    defs.push(
+      settle,
+      `  br i1 %escaped, label %escaped_cb, label %sane_cb`,
+      `escaped_cb:`,
+      `  ret ${ffiCallbackDummyLl(cb)}`,
+      `sane_cb:`,
+    );
     switch (cb.returns) {
       case "i64":
       case "u64":
@@ -3646,7 +3945,12 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
 
 export function emitParts(emitter: LlEmitter): TextPart[] {
   const parts: TextPart[] = [
-    ...limitInlineReleases(emitter.emitModuleParts(), emitter.shapeHost.rcMode),
+    ...limitInlineReleases(
+      emitter.targetOptions.noBodyFold
+        ? emitter.emitModuleParts()
+        : foldIdenticalBodies(emitter.emitModuleParts()),
+      emitter.shapeHost.rcMode,
+    ),
     ...emitter.disposeObserverGates(),
   ];
   if (!emitter.executableTls) return parts;

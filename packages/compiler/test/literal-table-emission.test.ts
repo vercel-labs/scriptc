@@ -37,9 +37,24 @@ console.log(short.length);
   expect(llvm).toMatch(/@sc_data_\d+ = internal constant \[200 x double\] \[double 0x0+, /);
   expect(llvm).toContain("double 0x8000000000000000");
   expect(llvm).toMatch(/call double @scr_arr_push_many\(ptr %t\d+, i64 200, ptr @sc_data_\d+\)/);
-  // A literal that fits one batch stores its values in the frame as before.
   expect(count(llvm, /@sc_data_\d+ = /g)).toBe(1);
-  expect(llvm).toMatch(/call double @scr_arr_push_many\(ptr %t\d+, i64 64, ptr %t\d+\)/);
+  expect(llvm).not.toMatch(/scr_arr_push_many\(ptr %t\d+, i64 64, ptr %t\d+\)/);
+  expect(llvm).toMatch(/getelementptr inbounds double, ptr %t\d+, i64 63/);
+});
+
+test("a reference literal fills 8-byte slots on a 32-bit target", async () => {
+  const mod = await moduleOf(`
+function joined(items: string[]): string {
+  return items.join("-");
+}
+console.log(joined(["alpha", "beta"]));
+`);
+  const wasm = emitLlvmModule(mod, { pointerBits: 32, wasi: true });
+  expect(wasm).toMatch(/ptrtoint ptr [^,\n]+ to i64/);
+  expect(wasm).toMatch(/getelementptr inbounds i64, ptr %t\d+, i32 1/);
+  expect(wasm).toMatch(/store i64 %t\d+, ptr %t\d+/);
+  const native = emitLlvmModule(mod);
+  expect(native).toMatch(/getelementptr inbounds ptr, ptr %t\d+, i64 1/);
 });
 
 test("rows of a table are built in a loop over columns in the image", async () => {

@@ -28,6 +28,8 @@ struct ScrDgramSocket {
   bool v6; /* udp6: every sockaddr this socket makes is sockaddr_in6 */
   bool reuse_addr;
   bool reuse_port;
+  bool bind_exclusive;
+  bool implicit_listen;
   bool ipv6_only;
   /* Constructor recv/send buffer sizes (createSocket options), applied
    * when the descriptor starts receiving, as Node's startReceiving does;
@@ -35,7 +37,10 @@ struct ScrDgramSocket {
   double init_recv_size;
   double init_send_size;
   bool bound;
+  bool binding;
   bool connected;
+  bool connecting;
+
   /* connectSync made the association: Node's connect state is CONNECTED
    * before the 'connect' emission, so disconnect() already works. */
   bool connected_sync;
@@ -66,6 +71,9 @@ struct ScrDgramSocket {
   ScrDyn *lookup;
   bool lookup_ready; /* the continuation's re-entry guard */
   ScrDgramLs msg_ls, err_ls, listening_ls, close_ls, conn_ls;
+  struct ScrDgramWait *wait_head, *wait_tail;
+  ScrClosure *wait_listener;
+  ScrClosure *bind_listener;
   bool in_registry;
   struct ScrDgramSocket *next;
 };
@@ -73,5 +81,6 @@ struct ScrDgramSocket {
 /* Re-evaluates the socket's read arming after its 'message' listeners
  * changed (scr_dgram.c). */
 void scr_dgram_rearm(ScrDgramSocket *s);
+void scr_dgram_throw(const char *msg);
 
 #endif /* SCR_DGRAM_PRIVATE_H */

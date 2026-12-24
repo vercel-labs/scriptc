@@ -3,6 +3,8 @@
 #ifndef SCR_NET_H
 #define SCR_NET_H
 
+#include <ctype.h>
+
 #include "scr_bytes.h"
 
 /* ── node:net (scr_net.c — compiled and linked ONLY when the program
@@ -414,9 +416,13 @@ void scr_net_resolve_async(ScrStr *host /*borrowed*/, ScrNetResolveFn answered,
 ScrNetSocket *scr_net_connect_resolved(double port, ScrStr *name /*borrowed*/,
                                        ScrStr **ips, size_t n); /* +1 */
 ScrNetSocket *scr_net_connect_lookup_dyn(double port, ScrStr *host /*borrowed*/, const ScrDyn *lookup /*borrowed*/, const ScrDyn *attempt /*borrowed, nullable*/); /* +1, NULL on throw */
+bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out);
+void scr_net_missing_args(void);
 /* A client socket for the Unix socket at `path`, dialed now or (deferred)
  * by scr_net_sock_dial_start. A failure is the deferred 'error'. */
 ScrNetSocket *scr_net_connect_path(ScrStr *path /*borrowed*/, bool deferred); /* +1 */
+/* Node's isPipeName: a string that does not read as a number names a Unix socket path. */
+bool scr_net_dyn_pipe_name(const ScrDyn *v);
 /* net.connect(path[, cb]) and connect({ path }): with `pipe_name_rule`, a
  * numeric string is a localhost port, as in Node. */
 ScrNetSocket *scr_net_connect_path_checked(ScrStr *path /*borrowed*/, bool pipe_name_rule,
@@ -434,6 +440,7 @@ void scr_net_sock_on_timeout(ScrNetSocket *s, ScrClosure *cb /*moves*/, bool onc
 ScrStr *scr_net_sock_remote_address(ScrNetSocket *s); /* +1 or NULL (undefined arm) */
 double scr_net_sock_remote_port(ScrNetSocket *s);    /* NaN = undefined */
 ScrStr *scr_net_sock_remote_family(ScrNetSocket *s); /* +1 or NULL */
+ScrStr *scr_net_sock_servername(ScrNetSocket *s);
 ScrStr *scr_net_sock_local_address(ScrNetSocket *s); /* +1 or NULL */
 double scr_net_sock_local_port(ScrNetSocket *s);     /* NaN = undefined */
 ScrStr *scr_net_sock_local_family(ScrNetSocket *s);  /* +1 or NULL */
@@ -508,6 +515,84 @@ void scr_net_sock_set_timeout_cb(ScrNetSocket *s, double ms, ScrClosure *cb /*mo
 double scr_net_is_ip(const ScrDyn *input);
 bool scr_net_is_ipv4(const ScrDyn *input);
 bool scr_net_is_ipv6(const ScrDyn *input);
+/* net.isIP's own text tests, as Node's IPv4Reg and IPv6Reg match: dotted
+ * decimal without leading zeros, and the RFC 4291 text forms (one "::"
+ * standing for at least one group, an IPv4 tail as two groups) with an
+ * optional nonempty %zone of [0-9a-zA-Z-.:]. The zone is validated separately
+ * from the address it follows, so a scoped literal keeps its zone. Inline
+ * here so a unit that needs the test without scr_net.c's link (the dgram
+ * unit's dns literal checks) shares this one definition. */
+static inline bool scr_net_ipv4_text(const char *p, size_t n) {
+  size_t i = 0;
+  for (int part = 0; part < 4; part++) {
+    if (part > 0) {
+      if (i >= n || p[i] != '.') return false;
+      i++;
+    }
+    size_t start = i;
+    int value = 0;
+    while (i < n && p[i] >= '0' && p[i] <= '9' && i - start < 3) value = value * 10 + (p[i++] - '0');
+    size_t digits = i - start;
+    if (digits == 0 || (digits > 1 && p[start] == '0') || value > 255) return false;
+  }
+  return i == n;
+}
+
+static inline bool scr_net_ipv6_text(const char *p, size_t n) {
+  /* an optional zone: '%' and at least one of [0-9a-zA-Z-.:] */
+  for (size_t i = 0; i < n; i++) {
+    if (p[i] != '%') continue;
+    if (i + 1 == n) return false;
+    for (size_t j = i + 1; j < n; j++) {
+      char c = p[j];
+      if (!(isalnum((unsigned char)c) || c == '-' || c == '.' || c == ':')) return false;
+    }
+    n = i;
+    break;
+  }
+  int groups = 0;
+  bool compressed = false;
+  size_t i = 0;
+  if (n >= 2 && p[0] == ':' && p[1] == ':') {
+    compressed = true;
+    i = 2;
+    if (i == n) return true;
+  } else if (n >= 1 && p[0] == ':') {
+    return false;
+  }
+  while (i < n) {
+    size_t start = i;
+    while (i < n && isxdigit((unsigned char)p[i]) && i - start < 5) i++;
+    size_t digits = i - start;
+    if (i < n && p[i] == '.') {
+      /* the IPv4 tail ends the address */
+      if (!scr_net_ipv4_text(p + start, n - start)) return false;
+      groups += 2;
+      i = n;
+      break;
+    }
+    if (digits == 0 || digits > 4) return false;
+    groups++;
+    if (i == n) break;
+    if (p[i] != ':') return false;
+    i++;
+    if (i < n && p[i] == ':') {
+      if (compressed) return false;
+      compressed = true;
+      i++;
+      if (i == n) break;
+    } else if (i == n) {
+      return false; /* a single trailing ':' */
+    }
+  }
+  return compressed ? groups <= 7 : groups == 8;
+}
+
+/* 4 for an IPv4 literal, 6 for an IPv6 one, 0 otherwise. */
+static inline double scr_net_ip_text_family(const char *text, size_t len) {
+  return scr_net_ipv4_text(text, len) ? 4 : scr_net_ipv6_text(text, len) ? 6 : 0;
+}
+
 bool scr_net_sock_encrypted(ScrNetSocket *s); /* true = TLS transport (false maps to the undefined arm) */
 void scr_net_sock_pipe(ScrNetSocket *src, ScrNetSocket *dst);
 void scr_net_sock_on_data(ScrNetSocket *s, ScrClosure *cb /*moves*/, ScrNetDataFn fn, bool once);
@@ -583,6 +668,7 @@ typedef struct ScrNetTransportOps {
   /* nullable: the established socket's fd is writable; the transport
    * writes what it holds back (TLS holds its final handshake flight) */
   void (*drain)(void *tctx);
+  ScrStr *(*servername)(void *tctx);
 } ScrNetTransportOps;
 void scr_net_sock_set_transport(ScrNetSocket *s, const ScrNetTransportOps *ops, void *tctx);
 /* new tls.TLSSocket(socket) and tls.connect({ socket }): a fresh socket

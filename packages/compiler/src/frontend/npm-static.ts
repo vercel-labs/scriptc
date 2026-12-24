@@ -2,9 +2,9 @@
  * shadow hides declaration-only entry points so lowering sees runtime source;
  * safe declaration contracts are projected onto that source before inference.
  * Eligibility failures and package preflight errors become explicit refusals. */
-import { dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { FrontendServices } from "./services.js";
-import { isBundledShimForwarder } from "./package-shims.js";
+import { isBundledShimForwarder, isShimInstalledTypesCopy } from "./package-shims.js";
 import type {
   NpmStaticDeclarationOverloads,
   NpmStaticDeclarationProperties,
@@ -129,6 +129,19 @@ export function setNpmStaticDeclarationOverloads(
   rewriteCache.clear();
 }
 
+/** The declaration file beside a package JavaScript file (`x.js` →
+ * `x.d.ts`), when the package ships one. */
+function siblingDeclarationOf(path: string): { path: string; text: string } | null {
+  const base = path.replace(/\.[cm]?js$/, "");
+  if (base === path) return null;
+  for (const extension of [".d.ts", ".d.mts", ".d.cts"]) {
+    const candidate = `${base}${extension}`;
+    const text = trackedReadFile(candidate);
+    if (text !== null) return { path: candidate, text };
+  }
+  return null;
+}
+
 export function npmStaticActive(): boolean {
   return activePackages.size > 0;
 }
@@ -147,10 +160,9 @@ export function isNpmStaticPackage(name: string | null): boolean {
  * classification (unselectedPackageJsFile/userFiles) all agree the opt-in claims
  * them. */
 export function npmStaticPackageOfPath(path: string): string | null {
-  const pkg = npmPackageNameOf(path);
-  if (pkg !== null) return activePackages.has(pkg) ? pkg : null;
-  const ws = workspacePackageOfPath(path.split("\\").join("/"));
-  return ws !== null && activePackages.has(ws) ? ws : null;
+  if (!npmStaticActive()) return null;
+  const target = shadowTargetOf(path);
+  return target?.viaTypes === false ? target.pkg : null;
 }
 
 /** Records why a package cannot compile statically this attempt (first
@@ -258,18 +270,40 @@ function aliasedPackageName(pkgDir: string): string | null {
   return name;
 }
 
-/** The opted-in package.json transform, applied identically in BOTH
- * resolution worlds (the tsgo host's fs shadow and resolve.ts):
- *   1. every types claim goes — the top-level "types"/"typings" fields
- *      and every "types"/"typings" condition key inside "exports"
- *      (recursively; condition objects nest) — so resolution lands on
- *      runtime JS;
- *   2. preserve distinct import and require targets. Static compilation
- *      must execute the same module Node selects, including packages that
- *      ship separate ESM and CommonJS builds. */
-export function npmStaticTransformPkgJson(pkg: Record<string, unknown>): void {
-  delete pkg["types"];
-  delete pkg["typings"];
+/** A plain file target: one string naming one file. Everything else a
+ * manifest can put in a condition slot (an array of targets, a nested
+ * condition object, null, a wildcard pattern) resolves exactly the way Node
+ * answers it, so nothing here rewrites those. */
+function plainTarget(target: unknown): string | undefined {
+  if (typeof target !== "string" || target === "" || target.includes("*")) return undefined;
+  return target;
+}
+
+/** Whether a package-relative exports target can be loaded, when the caller
+ * can answer (the fs shadow and resolve.ts pass their tracked lookup; a
+ * hand-built manifest in a test passes nothing). A bare or "#" target is a
+ * re-entry another resolver answers, so it is not judged here. */
+export type NpmStaticTargetLoadable = (target: string) => boolean;
+
+function targetIsLoadable(target: string, loadable: NpmStaticTargetLoadable | undefined): boolean {
+  if (loadable === undefined) return true;
+  if (!target.startsWith(".")) return true;
+  return loadable(target);
+}
+
+/** Limit package exports and imports to the conditions the static resolver
+ * matches. The declaration checker keeps the package's type entries. The
+ * runtime checker and resolve.ts drop those entries and select Node's
+ * JavaScript, preserving distinct import and require targets. */
+export function npmStaticTransformPkgJson(
+  pkg: Record<string, unknown>,
+  declared = false,
+  loadable?: NpmStaticTargetLoadable,
+): void {
+  if (!declared) {
+    delete pkg["types"];
+    delete pkg["typings"];
+  }
   const transform = (v: unknown): unknown => {
     if (v === null || typeof v !== "object") return v;
     if (Array.isArray(v)) return v.map(transform);
@@ -285,17 +319,47 @@ export function npmStaticTransformPkgJson(pkg: Record<string, unknown>): void {
     // 0. scriptc's own condition leads AND supplies the runtime branches:
     //    the program compiles the branch a package publishes for scriptc,
     //    and resolveExports selects that branch before node, import,
-    //    require and default whatever order the map lists. The tsgo host
-    //    matches only {types, import, default}, so its own answer for
-    //    import/node/default would name a file the lowering never compiles
+    //    require and default whatever order the map lists. Without this,
+    //    the checker might select a file the lowering never compiles
     //    (the edge then reaches a module with no symbol, and its binding
     //    lowers to nothing). Publishing the scriptc target under those keys
     //    makes both resolution worlds answer one file.
     const scriptc = (v as Record<string, unknown>)["scriptc"];
-    if (scriptc !== undefined) {
+    if (!declared && scriptc !== undefined) {
       add("scriptc", scriptc);
       for (const key of ["import", "require", "default"]) add(key, scriptc);
     }
+    // 0a. A package that names its ES module build in a plain string under
+    //    "es2015" or "module" answers native import edges with the build its
+    //    own key order names first. A native executable is not Node's require
+    //    machinery: Node's import conditions resolve a dual package to the
+    //    "node" build (rxjs 7: `{ types, node: ./dist/cjs, require:
+    //    ./dist/cjs, es2015: ./dist/esm, default: ./dist/esm5 }`), and the
+    //    ESM build of the same package is the one this compiler can select
+    //    for native code. "node" is the one key the native pass skips; every
+    //    other import-eligible key keeps its manifest position, so an earlier
+    //    "default" or "module" still wins. A slot holding an array, a nested
+    //    condition object, null or a wildcard pattern is left alone: it
+    //    resolves exactly as Node answers it, including the require target it
+    //    carries. A plain candidate the package does not ship is not taken
+    //    either, so the node branch keeps answering imports.
+    let esmImportTarget: string | undefined;
+    if (!declared && scriptc === undefined) {
+      const fields = v as Record<string, unknown>;
+      const publishesEsm = ["es2015", "module"].some(
+        (key) => plainTarget(fields[key]) !== undefined,
+      );
+      if (publishesEsm) {
+        for (const [key, value] of Object.entries(fields)) {
+          if (key !== "import" && key !== "es2015" && key !== "module" && key !== "default")
+            continue;
+          const target = plainTarget(value);
+          if (target !== undefined && targetIsLoadable(target, loadable)) esmImportTarget = target;
+          break;
+        }
+      }
+    }
+    if (esmImportTarget !== undefined) add("import", esmImportTarget);
     // 0b. The "node" condition HOISTS: Node's runtime resolution matches it
     //    (yaml's `{ types, node: "./dist/index.js", default: "./browser/
     //    index.js" }` runs the node dist; the browser dist is a DIFFERENT
@@ -306,8 +370,8 @@ export function npmStaticTransformPkgJson(pkg: Record<string, unknown>): void {
     //    entries splice inline — earlier real keys keep winning, exactly
     //    Node's first-match-in-key-order rule.
     for (const [key, value] of Object.entries(v as Record<string, unknown>)) {
-      if (key !== "node") {
-        if (key !== "scriptc") add(key, value);
+      if (declared || key !== "node") {
+        if (declared || key !== "scriptc") add(key, value);
         continue;
       }
       const inner: Record<string, unknown> =
@@ -318,15 +382,21 @@ export function npmStaticTransformPkgJson(pkg: Record<string, unknown>): void {
             : {};
       for (const [innerKey, innerValue] of Object.entries(inner)) add(innerKey, innerValue);
     }
-    // 1. The types claims go AFTER the hoist: a node object's own
-    //    "types" key (uuid's `node: { types: "./dist/index.d.ts", default:
-    //    "./dist-node/index.js" }`) splices in with its siblings, and left
-    //    in place tsgo follows it, maps the hidden declaration to its
-    //    same-stem JS (dist/index.js, the browser build) and disagrees with
-    //    this resolver's runtime answer.
+    // Both checker hosts receive the project's customConditions. Filter
+    // after hoisting so a nested condition (such as uuid's node.types)
+    // cannot redirect the checker to a file the resolver did not select.
     return Object.fromEntries(
       entries
-        .filter(([key]) => key !== "types" && key !== "typings")
+        .filter(
+          ([key]) =>
+            key.startsWith(".") ||
+            key.startsWith("#") ||
+            (declared && (key === "types" || key.startsWith("types@"))) ||
+            key === "scriptc" ||
+            key === "import" ||
+            key === "require" ||
+            key === "default",
+        )
         .map(([key, value]): [string, unknown] => [key, transform(value)]),
     );
   };
@@ -347,15 +417,28 @@ const transformedPkgTexts = new Map<string, { source: string; transformed: strin
 /** npmStaticTransformPkgJson over a package.json TEXT (the fs shadow's
  * form). Malformed documents pass through untouched — resolution reports
  * them exactly as it always did. */
-function npmStaticTransformPkgJsonText(path: string, text: string): string {
-  const hit = transformedPkgTexts.get(path);
+function npmStaticTransformPkgJsonText(path: string, text: string, declared = false): string {
+  const key = declared ? `declared:${path}` : path;
+  const hit = transformedPkgTexts.get(key);
   if (hit !== undefined && hit.source === text) return hit.transformed;
-  const transformed = transformPkgJsonText(text);
-  transformedPkgTexts.set(path, { source: text, transformed });
+  const dir = dirname(path);
+  const transformed = transformPkgJsonText(text, declared, (target) =>
+    trackedExists(join(dir, target)),
+  );
+  transformedPkgTexts.set(key, { source: text, transformed });
   return transformed;
 }
 
-function transformPkgJsonText(text: string): string {
+/** Keep the package's own declarations without enabling project conditions. */
+export function npmStaticDeclarationManifest(path: string, text: string): string {
+  return npmStaticTransformPkgJsonText(path, text, true);
+}
+
+function transformPkgJsonText(
+  text: string,
+  declared: boolean,
+  loadable?: NpmStaticTargetLoadable,
+): string {
   let doc: unknown;
   try {
     doc = JSON.parse(text);
@@ -363,14 +446,14 @@ function transformPkgJsonText(text: string): string {
     return text;
   }
   if (doc === null || typeof doc !== "object" || Array.isArray(doc)) return text;
-  npmStaticTransformPkgJson(doc as Record<string, unknown>);
+  npmStaticTransformPkgJson(doc as Record<string, unknown>, declared, loadable);
   // tsgo deduplicates installs by package id (name + version): a second
   // copy of the same name@version (express/node_modules/fresh beside
   // send/node_modules/fresh) becomes a redirect to the first copy loaded,
   // so its own path never joins the program. Node loads every installed
   // copy as its own module, and resolve.ts answers each importer's own
   // copy; without a version the checker keeps the copies apart too.
-  delete (doc as Record<string, unknown>)["version"];
+  if (!declared) delete (doc as Record<string, unknown>)["version"];
   return JSON.stringify(doc);
 }
 
@@ -634,16 +717,30 @@ export function npmStaticFsShadow(services: FrontendServices): NpmStaticFsShadow
           if (original !== null) {
             const namepaths = services.jsDocNamepaths(path, original);
             const source = namepaths ?? original;
-            const classFields = services.nullableClassFields(path, source);
-            const findWidened = services.findReturnWidening(path, classFields?.text ?? source);
+            // The declarations' return types, when a same-name sibling
+            // declaration file states one (npm-static-declaration-syntax.ts).
+            const declaration = siblingDeclarationOf(path);
+            const declaredReturns =
+              declaration === null
+                ? null
+                : services.declaredReturns(
+                    path,
+                    source,
+                    declaration.path,
+                    declaration.text,
+                    `./${basename(path)}`,
+                  );
+            const typed = declaredReturns?.text ?? source;
+            const classFields = services.nullableClassFields(path, typed);
+            const findWidened = services.findReturnWidening(path, classFields?.text ?? typed);
             const propertyProjected = services.declarationProperties(
               path,
-              findWidened?.text ?? classFields?.text ?? source,
+              findWidened?.text ?? classFields?.text ?? typed,
               declarationProperties.get(path.split("\\").join("/")) ?? new Map(),
             );
             const projected = services.declarationOverloads(
               path,
-              propertyProjected?.text ?? findWidened?.text ?? classFields?.text ?? source,
+              propertyProjected?.text ?? findWidened?.text ?? classFields?.text ?? typed,
               declarationOverloads.get(path.split("\\").join("/")) ?? new Map(),
             );
             const answer = services.rewriteCjs(
@@ -651,7 +748,7 @@ export function npmStaticFsShadow(services: FrontendServices): NpmStaticFsShadow
                 propertyProjected?.text ??
                 findWidened?.text ??
                 classFields?.text ??
-                source,
+                typed,
               path,
               (live) => liveExportFiles.add(live.split("\\").join("/")),
               (file, names) => lexerNames.set(file.split("\\").join("/"), names),
@@ -665,6 +762,7 @@ export function npmStaticFsShadow(services: FrontendServices): NpmStaticFsShadow
                 propertyProjected?.text ??
                 findWidened?.text ??
                 classFields?.text ??
+                declaredReturns?.text ??
                 namepaths ??
                 (respelled ? original : null);
             }
@@ -686,6 +784,9 @@ export function npmStaticFsShadow(services: FrontendServices): NpmStaticFsShadow
       const target = shadowTargetOf(path);
       if (!target) return false;
       if (isBundledShimForwarder(path)) return false;
+      // The copy of a shimmed package's declaration entry that serves its
+      // installed types is a virtual file, not one of the package's.
+      if (isShimInstalledTypesCopy(path)) return false;
       if (target.viaTypes) return true; // the @types twin hides whole
       return isDeclarationFileName(path) || isUnloadableInstalledTsSource(path);
     },

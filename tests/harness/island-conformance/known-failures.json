@@ -129,12 +129,6 @@
       "signature": "SC8006"
     }
   },
-  "corpus/fs-extra-package": {
-    "island:fs-extra": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "corpus/graceful-fs-alias": {
     "island:graceful-fs": {
       "category": "build",
@@ -195,18 +189,6 @@
       "signature": "L0 template \"plain {bold bold} {red.underline both} , 0\""
     }
   },
-  "npm/chalk5": {
-    "island:chalk": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/chalk5-builder": {
-    "island:chalk": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "npm/cjs-exports-accessor-twice": {
     "island:marker": {
       "category": "stdout",
@@ -239,12 +221,6 @@
       "signature": "exit 1, Node 0: Uncaught Error: for-in over this checked-dynamic kind is not supported yet [SC1090]"
     }
   },
-  "npm/hono-node-server": {
-    "island:@hono/node-server": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "npm/hono-zod-default-hook": {
     "island:@hono/zod-validator": {
       "category": "stdout",
@@ -265,30 +241,6 @@
       "signature": "exit 1, Node 0: Error: for-in over this checked-dynamic kind is not supported yet"
     }
   },
-  "npm/hot-shots-buffered": {
-    "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/hot-shots-send-error": {
-    "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/hot-shots-tcp": {
-    "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/hot-shots-udp": {
-    "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "npm/import-refusal": {
     "island:brokenrt": {
       "category": "build",
@@ -299,12 +251,6 @@
     "island:arrpack": {
       "category": "exit",
       "signature": "exit 1, Node 0: Uncaught TypeError: scriptc: this native object cannot cross into a Node island yet (scope-B NI-5 exports native values by reference) [SC8010]"
-    }
-  },
-  "npm/island-json-stringify": {
-    "island:arrpack": {
-      "category": "build",
-      "signature": "SC8010"
     }
   },
   "npm/js-own-tostring": {
@@ -344,24 +290,6 @@
       "signature": "exit 1, Node 0: Uncaught TypeError: expected string at $, got undefined"
     }
   },
-  "npm/undici5": {
-    "island:undici": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/undici7": {
-    "island:undici": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/undici8": {
-    "island:undici": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "npm/workspace-dynamic-import-deps": {
     "island:wsdynamicdeps": {
       "category": "build",
@@ -398,8 +326,8 @@
   },
   "npm/zod4-boundary": {
     "island:zod": {
-      "category": "build",
-      "signature": "SC8010"
+      "category": "exit",
+      "signature": "exit 1, Node 0: Uncaught TypeError: Reflect.get called on non-object"
     }
   },
   "npm/zod4-record": {
@@ -418,6 +346,12 @@
     "island:reassigning-pkg": {
       "category": "stdout",
       "signature": "two 7 one 7 two 8"
+    }
+  },
+  "corpus/sibling-types-exports": {
+    "island:sibling-types-pkg": {
+      "category": "build",
+      "signature": "SC0001"
     }
   }
 }

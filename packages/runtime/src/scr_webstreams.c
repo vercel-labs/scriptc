@@ -3000,7 +3000,13 @@ static bool ws_readable_disturbed(const ScrDyn *stream) {
   return s && s->disturbed;
 }
 
-static const ScrWebStreamBridge ws_fetch_bridge = {ws_reader_read_into, ws_readable_unusable, ws_readable_disturbed};
+static bool ws_readable_reader_locked(const ScrDyn *stream) {
+  WsReadable *s = ws_stream_of(stream);
+  return s && ws_readable_locked(s);
+}
+
+static const ScrWebStreamBridge ws_fetch_bridge = {
+    ws_reader_read_into, ws_readable_unusable, ws_readable_disturbed, ws_readable_reader_locked};
 
 /* ── WritableStream (lib/internal/webstreams/writablestream.js) ──── */
 
@@ -6612,17 +6618,34 @@ static ScrDyn *ws_writer_inspect_view(void *h) {
     return NULL;
   }
   ScrDyn *view = scr_dyn_new_obj();
-  if (w->stream != NULL) ws_inspect_field(view, "stream", ws_writable_box(w->stream));
+  ws_inspect_field(view, "stream", ws_writable_box(w->stream));
   ScrDyn *close = ws_writer_get(h, "closed", 6);
   if (close != NULL && scr_exc_pending()) {
     scr_dyn_release(close);
     close = NULL;
+  }
+  /* Reading `closed` and `ready` creates the writer's promises, and promise
+   * creation runs the program's async_hooks init callbacks synchronously. A
+   * callback can release this writer's lock, which detaches the stream; the
+   * getters below would then dereference it. Re-check the binding after each
+   * one, as Node's getters do. */
+  if (w->stream == NULL) {
+    if (close != NULL) scr_dyn_release(close);
+    scr_dyn_release(view);
+    ws_state_error(ws_writer_unbound);
+    return NULL;
   }
   ws_inspect_field(view, "close", close);
   ScrDyn *ready = ws_writer_get(h, "ready", 5);
   if (ready != NULL && scr_exc_pending()) {
     scr_dyn_release(ready);
     ready = NULL;
+  }
+  if (w->stream == NULL) {
+    if (ready != NULL) scr_dyn_release(ready);
+    scr_dyn_release(view);
+    ws_state_error(ws_writer_unbound);
+    return NULL;
   }
   ws_inspect_field(view, "ready", ready);
   ws_inspect_field(view, "desiredSize", ws_writer_desired_size(w));

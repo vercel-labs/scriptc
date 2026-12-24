@@ -179,6 +179,18 @@ void scr_js_slot_put_dyn(ScrJsVal *slot, ScrDyn *value);
  * Each implements its dyn twin's JS semantics exactly, including
  * ToPrimitive order; the compiler inlines the number cases. */
 ScrJsVal scr_js_add(ScrJsVal left, ScrJsVal right);
+/* `local = local + right` when nothing else can reach the local: left is
+ * the binding's reference, moved in, and the result replaces it. When the
+ * add throws, left itself comes back (still owned) for the caller's
+ * pending check to unwind past. */
+ScrJsVal scr_js_add_move(ScrJsVal left, ScrJsVal right);
+/* `binding = binding + right` on a boxed (closure-captured) untyped binding
+ * whose payload is a dyn, with right borrowed and evaluated already. The
+ * box takes the result and the call returns it +1; a string only the box
+ * holds is appended to in place. When the add throws, the box keeps its
+ * value and the result is the immortal undefined. */
+struct ScrBox;
+ScrDyn *scr_js_box_add(struct ScrBox *box, ScrJsVal right);
 ScrJsVal scr_js_arithmetic(ScrJsVal left, ScrJsVal right, const ScrStr *operation);
 ScrJsVal scr_js_bitwise(ScrJsVal left, ScrJsVal right, const ScrStr *operation);
 bool scr_js_compare(ScrJsVal left, ScrJsVal right, const ScrStr *operation);
@@ -207,7 +219,11 @@ bool scr_js_truthy(ScrJsVal value);
  *
  *   load  entry: layout = receiver layout; target = NULL for an own
  *         property (slot indexes the receiver's slots), else the layout of
- *         `holder`, the receiver's prototype, whose slot `slot` holds it.
+ *         `holder`, the receiver's prototype, whose slot `slot` holds it;
+ *         target = &scr_js_absent_layout for a key the receiver's chain
+ *         lacks (slot = the one prototype walked past, or 0 for none, and
+ *         holder_layout = its layout), which compiled get sites answer
+ *         undefined inline.
  *   store entry: layout = receiver layout before the store; target ==
  *         layout replaces slot `slot`; any other target adds the key as
  *         slot `slot` and moves the receiver to `target`. An add requires
@@ -221,6 +237,9 @@ typedef struct ScrJsIcEntry {
   const ScrLayout *holder_layout;
   size_t slot;
 } ScrJsIcEntry;
+
+/* The target of an absent load entry: a tag no object has as its layout. */
+extern const ScrLayout scr_js_absent_layout;
 
 #define SCR_JS_IC_WAYS 4
 typedef struct ScrJsIc {

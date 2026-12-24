@@ -89,12 +89,24 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_source_map.c", "sourceMap"],
   // The BYTE-data spellings of the option write and fs.promises.writeFile.
   ["scr_fs_bytes_write.c", "fsBytesWrites"],
+  // Off-thread fs/promises: the raw-syscall worker job layer.
+  ["scr_fsp_async.c", "fspAsync"],
   // string_decoder's checked-dynamic chunk forms, apart from scr_bytes.c's
   // typed twins so a typed program keeps that object byte for byte.
   ["scr_bytes_strdec_dyn.c", "strdecDyn"],
   // BigIntStats member reads (`statSync(p, { bigint: true })` members). The
   // bigstats gate is narrower than bigint, which every bigint value turns on.
   ["scr_stats_bigint.c", "bigstats"],
+  // Native i64/u64 payload accessors and radix formatting (external IR only:
+  // TypeScript never emits the integer kinds). A unit of its own so a
+  // TypeScript program links none of it and every default object stays
+  // byte-identical.
+  ["scr_ints.c", "ints"],
+  // Captured stack frames for producer entry wrappers (scr_traceback.c).
+  ["scr_traceback.c", "tracebacks"],
+  // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
+  // External IR only; a TypeScript program links none of it.
+  ["scr_float_digits.c", "floatDigits"],
   ["scr_regex.c", "regex"],
   // path.win32.relative uses the regex unit's Unicode case mapping.
   ["scr_path_win32_relative.c", "regex"],
@@ -116,7 +128,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // (scr_dyn_array_like.c); it calls the invoke unit's dispatch.
   ["scr_dyn_array_like.c", all("arrayLikeDispatch", "dynInvoke")],
   // A builtin prototype method read as a value in JavaScript (String trim,
-  // RegExp exec/test/toString).
+  // RegExp exec/test/toString, Function call/apply/bind/toString).
   ["scr_dyn_builtin_methods.c", all("builtinMethodValue", "dynInvoke")],
   // Buffer.prototype methods called on checked-dynamic values.
   ["scr_bytes_dyn.c", all("dynBuffer", "dynInvoke")],
@@ -160,6 +172,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
       "nodeTest",
       // The stub resolver settles its promise results through the unit.
       "dnsResolve",
+      "inspPromise",
     ),
   ],
   // Promise statics with a foreign constructor (Promise.all.call(C, ...)):
@@ -172,13 +185,20 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_perf.c", "dynAsync"],
   // perf_hooks event-loop metrics, only for programs that read them.
   ["scr_perf_loop.c", "perfLoop"],
+  // The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.h). Linked
+  // only for a program that can create a proxy, so a program that cannot does
+  // not link the descriptor and set invariants those paths reach.
+  ["scr_dyn_proxy_ops.c", "proxy"],
+  // The URLPattern global.
+  ["scr_urlpattern.c", "urlPattern"],
   // Module namespace objects as checked-dynamic values.
   ["scr_module_class.c", "moduleClass"],
   ["scr_module_namespace.c", "moduleNamespace"],
   // The same namespace as the frozen null-prototype object typed code sees.
   ["scr_module_namespace_dyn.c", "moduleNamespaceDyn"],
-  // Primitive wrapper objects.
-  ["scr_js_wrapper.c", "primitiveWrapper"],
+  // Primitive wrapper objects. A Node-API program links it for
+  // napi_coerce_to_object, whose primitive argument becomes a wrapper.
+  ["scr_js_wrapper.c", any("primitiveWrapper", "napi")],
   // %Iterator% and %Iterator.prototype% as values.
   ["scr_js_iterator.c", "iteratorProto"],
   // Blob and File box their reads as dyn promises through scr_async_dyn.c.
@@ -191,9 +211,10 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // word segmentation, over the packed ICU archive and its data file.
   // Every engine-free Intl form (the en-US fast paths, default grapheme
   // clusters) keeps its own unit and links none of this.
-  // scr_intl_icu_system.c is the same feature's other half on a host whose
-  // ICU is not in the pack: on macOS it opens the system libicucore and
-  // installs the packed data (it compiles to nothing elsewhere).
+  // scr_intl_icu_system.c is the same feature's other half for a pack that
+  // defines SCR_INTL_ICU_SYSTEM_LIBRARY (it takes ICU from the host): on
+  // macOS it opens the host libicucore and installs the packed data. It
+  // compiles to nothing in a pack that builds ICU, the macOS packs included.
   ["scr_intl.c", "intl"],
   ["scr_intl_icu_system.c", "intl"],
   ["scr_events.c", "events"],
@@ -212,6 +233,10 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_mime.c", "mime"],
   // node:sqlite over the vendored SQLite archive (see vendorArchives).
   ["scr_sqlite.c", "sqlite"],
+  // The Node-API addon host (scr_napi.c): process.dlopen's loader and the
+  // napi_* C ABI an addon resolves against. Linked only by a program that
+  // loads an addon, and the only unit whose symbols the executable exports.
+  ["scr_napi.c", "napi"],
   // `scriptc build --large-pages`: executable code on transparent huge pages (Linux).
   ["scr_text_pages.c", "largePages"],
   ["scr_webstreams.c", "webStreams"],
@@ -229,7 +254,8 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_dyn_handle.c", any("emitter", "netEffective")],
   // Worker programs link the symbol unit even without symbols of their own:
   // the Worker env option compares against worker_threads.SHARE_ENV.
-  ["scr_symbol.c", any("symbol", "workers")],
+  ["scr_symbol.c", any("symbol", "workers", "napi")],
+  ["scr_async_disposable.c", all("symbol", "dynAsync")],
   ["scr_bigint_assert.c", all("assert", "bigint")],
   ["scr_qs.c", "qs"],
   // The legacy url unit lowercases and normalizes through the regex unit
@@ -317,6 +343,9 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_conversion_trace.c", "conversionTrace"],
   // for await over checked-dynamic values.
   ["scr_dyn_for_await.c", "dynForAwait"],
+  // for-of over checked-dynamic arrays stepped by index; a unit of its own
+  // so scr_json.c keeps its layout for every program without such a loop.
+  ["scr_dyn_array_iter.c", "dynArrayIter"],
   // Set.prototype method values, the ES2025 Set compositions and
   // Object.getPrototypeOf of a Set.
   ["scr_dyn_collections.c", "dynCollections"],
@@ -341,7 +370,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // query names (the link requirements pair dnsResolve with regex).
   ["scr_dns_resolve.c", all("dgram", "dnsResolve")],
   // Sockets as untyped values run over the dgram unit.
-  ["scr_dgram_dyn.c", all("dgram", "dgramDyn")],
+  ["scr_dgram_dyn.c", { all: ["dgram"], any: ["dgramDyn", "dc"] }],
   // TextEncoder and TextDecoder records boxed as untyped values.
   ["scr_text_codec_dyn.c", "textCodecDyn"],
   ["scr_watch.c", any("watch", "watchEvents")],
@@ -356,6 +385,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_dh.c", "dh"],
   ["scr_pki.c", "pki"],
   ["scr_wasm.c", "wasm"],
+  ["scr_wasm_streaming.c", "wasmStreaming"],
   ["scr_webcrypto.c", "webcrypto"],
   ["scr_webcrypto_pki.c", all("webcrypto", "pki")],
   ["scr_ed25519.c", all("pki", "ed25519")],
@@ -425,6 +455,9 @@ function withBuildColumn(variants, id, feature, define) {
       id: other === "default" ? id : `${id}-${other}`,
       when: { ...when, [feature]: true },
       defines: [...defines, define],
+      ...(variants.find((v) => v.id === other)?.source
+        ? { source: variants.find((v) => v.id === other).source }
+        : {}),
     });
   }
   return variants;
@@ -440,6 +473,9 @@ function withJsObjectModel(variants) {
       id: `js-om${suffix}`,
       when: { ...when, jsObjectModel: true },
       defines: [...defines, "SCR_JS_OBJECT_MODEL"],
+      ...(variants.find((v) => v.id === id)?.source
+        ? { source: variants.find((v) => v.id === id).source }
+        : {}),
     });
   }
   return variants;
@@ -457,6 +493,14 @@ export function variantsFor(source) {
   // A full view holds an offset for every target field, so the NULL case is
   // unreachable in a program without a partial assertion.
   if (source === "scr_json.c") {
+    // The Proxy feature compiles the feature-gated implementation file; the
+    // default object stays canary's scr_json.c byte for byte.
+    variants.push({
+      id: "native-proxy",
+      when: { nativeProxy: true },
+      defines: ["SCR_NATIVE_PROXY"],
+      source: "scr_dyn_proxy.c",
+    });
     // A program that writes, defines or deletes one of a function's
     // inherited member names (`fn.call = f`, `Object.defineProperty(fn,
     // "bind", …)`, `delete fn.apply`) keeps the own data property JS
@@ -485,6 +529,19 @@ export function variantsFor(source) {
   // scr_exception.c and scr_json.c reach the island units through the
   // table scr_node_island_handle.c installs (ScrNiDynOps), which is NULL in
   // a program without them.
+  // A program that never observes a caught stack, catches nothing, throws
+  // only Errors and primitives and has no checked-dynamic/async/island/worker
+  // surface prints its uncaught values and native stacks without the dyn
+  // object model. scr_exception.c's plain build compiles out the
+  // Error.prepareStackTrace/CallSite hooks and the dyn-value uncaught paths;
+  // every other program keeps the default object, byte for byte.
+  if (source === "scr_exception.c") {
+    variants.push({
+      id: "plain",
+      when: { plainErrorHandling: true },
+      defines: ["SCR_PLAIN_STACK"],
+    });
+  }
   if (source === "scr_bytes.c") {
     variants.push({
       id: "text-decoder-legacy",
@@ -522,6 +579,17 @@ export function variantsFor(source) {
   // exceed the dense prefix. A program with both features links this twin;
   // every other program keeps the default object.
   if (source === "scr_stream_pair.c") withJsObjectModel(variants);
+  // The for-of step over an untyped array stops at scr_dyn_arr_length, which
+  // the object model build keeps apart from the dense prefix (an element
+  // stored far past it). A program with both features links this twin.
+  if (source === "scr_dyn_array_iter.c") withJsObjectModel(variants);
+  // A dynamic X509 certificate's handle reports its release to the handle
+  // own-property table (scr_dyn_handle_props.c), whose hook slot only the
+  // object model build of scr_json.c defines. The reference is a weak TLS
+  // one, which ELF resolves to NULL without that build but Mach-O rejects as
+  // an undefined symbol, so the reference is compiled only into the object
+  // model twin, beside the build that defines it.
+  if (source === "scr_x509.c") withJsObjectModel(variants);
   // util.inspect prints a BigInt typed array by reading its elements as
   // BigInts, whichever build of the unit the program selects.
   // A method call on an island promise reaches the island object for the
@@ -727,6 +795,31 @@ export function variantsFor(source) {
       ],
     ])
       variants.push({ id, when, defines });
+    // A program that compiles WebAssembly binds the wasm unit's per-stack
+    // execution state on every fiber switch (SCR_WASM_FIBER_STATE): each
+    // stack keeps its own trap entries, externref keeps and stack limit, so
+    // a fiber that runs Wasm while another stack's Wasm call is live — a
+    // wasm import starting an async function, or, once stack switching
+    // lands, a suspending import parking its fiber — does not share the
+    // other stack's. Every build above gets its wasm twin; a program
+    // without WebAssembly keeps its object, byte for byte.
+    for (const { id, when, defines } of variants.slice()) {
+      variants.push({
+        id: `${id}-wasm`,
+        when: { ...when, wasm: true },
+        defines: [...defines, "SCR_WASM_FIBER_STATE"],
+      });
+    }
+  }
+  // A program that uses WebAssembly's stack switching (Suspending,
+  // promising, SuspendError) gets the build of the wasm unit that carries
+  // it; every other Wasm program keeps the default object, byte for byte.
+  if (source === "scr_wasm.c") {
+    variants.push({
+      id: "jspi",
+      when: { wasmJspi: true },
+      defines: ["SCR_WASM_JSPI"],
+    });
   }
   // A program that names getColorDepth or hasColors of a process stream it
   // holds as a value: the stream object asks scr_tty_colors.c for the two

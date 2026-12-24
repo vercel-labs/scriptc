@@ -11,6 +11,7 @@ import {
   MACOS_ARM64_TARGET,
   MACOS_X64_TARGET,
   WASM32_WASI_TARGET,
+  WASM32_WASIP2_TARGET,
   WINDOWS_X64_MSVC_TARGET,
   executableHardeningLinkerArgs,
   executableOptimizationLinkerArgs,
@@ -135,6 +136,9 @@ describe("native code-generation targets", () => {
       nativeCodegenTarget({ SCRIPTC_TARGET: "wasm32-wasi" }, "darwin", "x64", "24.0.0"),
     ).toEqual(WASM32_WASI_TARGET);
     expect(
+      nativeCodegenTarget({ SCRIPTC_TARGET: "wasm32-wasip2" }, "linux", "x64", "6.8.0"),
+    ).toEqual(WASM32_WASIP2_TARGET);
+    expect(
       nativeCodegenTarget({ SCRIPTC_TARGET: "aarch64-apple-ios" }, "darwin", "arm64", "24.0.0"),
     ).toEqual(IOS_ARM64_TARGET);
   });
@@ -211,6 +215,26 @@ describe("native code-generation targets", () => {
     },
   );
 
+  test.each(["x64", "arm64"])(
+    "GNU %s accepts any explicit glibc floor and links for it",
+    (architecture) => {
+      const arch = architecture === "x64" ? "x86_64" : "aarch64";
+      // Both spellings name the same target, and zig links the vendor-less
+      // triple: it rejects a vendor component in a versioned GNU triple.
+      for (const raw of [`${arch}-linux-gnu.2.31`, `${arch}-unknown-linux-gnu.2.31`]) {
+        expect(
+          nativeCodegenTarget({ SCRIPTC_TARGET: raw }, "linux", architecture, "6.8.0", "gnu"),
+        ).toMatchObject({
+          name: `linux-${architecture}-gnu`,
+          minimumOs: "glibc 2.34",
+          defaultLinker: "zig",
+          defaultLinkerArgs: ["cc"],
+          linkerTargetTriple: `${arch}-linux-gnu.2.31`,
+        });
+      }
+    },
+  );
+
   test("owns helper executable linker arguments in the target specification", () => {
     expect(MACOS_ARM64_TARGET.executableLinkerArgs).toEqual([
       "-target",
@@ -222,6 +246,18 @@ describe("native code-generation targets", () => {
 
   test("describes the WASI relocatable-object ABI", () => {
     expect(WASM32_WASI_TARGET.supports).toMatchObject({ asm: true, obj: true, exe: true });
+    // The component target links the same core module and runtime pack; only
+    // the post-link wrap differs.
+    expect(WASM32_WASIP2_TARGET).toMatchObject({
+      llvmTriple: WASM32_WASI_TARGET.llvmTriple,
+      executableLinkerArgs: WASM32_WASI_TARGET.executableLinkerArgs,
+      runtimePackPackage: "@scriptc/runtime-wasm32-wasi",
+      runtimePackTargetName: "wasm32-wasi",
+      wasmComponent: true,
+    });
+    expect(
+      nativeCodegenTargetRefusal({ SCRIPTC_TARGET: "wasm32-wasip2" }, "linux", "x64", "6.8.0"),
+    ).toBeNull();
   });
 
   test("strips WASI debug payload only from release executables", () => {

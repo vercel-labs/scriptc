@@ -1,3 +1,4 @@
+// @deferred-fences: 2
 // A JS caller hands a value outside a declared parameter type; the callee's
 // WebIDL-style check throws a TypeError, so both sides report TypeError.
 /** @param {number} n */

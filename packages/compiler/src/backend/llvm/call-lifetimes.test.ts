@@ -379,7 +379,10 @@ test("heap inputs may escape while projection-only facts remain restrictive", ()
   fn.returnType = optional;
   fn.body = [ret(ref("value"))];
   const facts = analyze(fn);
-  expect(facts.borrowed.get(fn.name)).toEqual(new Set([0]));
+  // The result hands the reference back, so the parameter takes the owned
+  // convention: a caller's last-use temporary moves instead of a
+  // retain/release pair. It is still not a projection-only parameter.
+  expect(facts.borrowed.has(fn.name)).toBe(false);
   expect(facts.parameters.has(fn.name)).toBe(false);
 });
 
@@ -823,6 +826,41 @@ test("a parameter stored through a union wrap takes the owned convention", () =>
   };
   // The wrap moves the payload into the nullable field, so the last-use
   // store can take the caller's reference: only `this` stays borrowed.
+  expect(analyze(fn).borrowed.get(fn.name)).toEqual(new Set([0]));
+});
+
+test("a parameter returned through a union retype takes the owned convention", () => {
+  const fn = helper("identity");
+  fn.returnType = optional;
+  fn.body = [
+    ret({
+      kind: "unionRetype",
+      fromId: "optional",
+      unionId: "other",
+      tags: [0, 1],
+      value: ref("value"),
+      type: optional,
+      loc,
+    }),
+  ];
+  // The callee hands the reference back as its result, so the caller can
+  // hand its own over instead of retaining a copy and releasing it.
+  expect(analyze(fn).borrowed.get(fn.name)?.has(0) ?? false).toBe(false);
+});
+
+test("a parameter returned inside a try keeps the borrowed convention", () => {
+  const fn = helper("deferred");
+  fn.returnType = optional;
+  fn.body = [
+    {
+      kind: "tryCatch",
+      tryBody: [ret(ref("value"))],
+      catchBody: null,
+      catchLocalId: null,
+      finallyBody: [{ kind: "exprStmt", expr: tag("value"), loc }],
+      loc,
+    },
+  ];
   expect(analyze(fn).borrowed.get(fn.name)).toEqual(new Set([0]));
 });
 

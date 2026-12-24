@@ -17,6 +17,12 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.keySet": { argTypes: [DYN, STRING, DYN], result: VOID },
   "dyn.fnOwnSet": { argTypes: [DYN, STRING, DYN], result: VOID },
   "dyn.keySetComputed": { argTypes: [DYN, DYN, DYN], result: VOID },
+  /** A write of an array's `length` through a checked-dynamic value whose
+   * static type is an array (a `T[]` that reaches checked-dynamic code as
+   * itself): the runtime applies the array-length rules of `dyn.keySet` on
+   * "length". The receiver is an array, so no class instance's property bag
+   * can be written by this store. */
+  "dyn.arrayLengthSet": { argTypes: [DYN, STRING, DYN], result: VOID },
   /** Delete an ordinary checked-native object's own key. Borrows both
    * arguments; other receiver representations retain a runtime refusal. */
   "dyn.keyDelete": { argTypes: [DYN, STRING, BOOL], result: VOID },
@@ -34,6 +40,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.reflectGetPrototypeTarget": { argTypes: [DYN], result: VOID },
   "dyn.hasKeyComputed": { argTypes: [DYN, DYN], result: BOOL },
   "dyn.hasOwnComputed": { argTypes: [DYN, DYN], result: BOOL },
+  "dyn.requireOwnMethod": { argTypes: [DYN, STRING, STRING], result: VOID },
   "dyn.propertyIsEnumerableComputed": { argTypes: [DYN, DYN], result: BOOL },
   /** Native own properties on globalThis keyed by symbol identity. */
   "dyn.globalSymbolGet": { argTypes: [SYMBOL_T], result: DYN },
@@ -108,6 +115,15 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.iteratorCanStep": { argTypes: [DYN, DYN], result: BOOL },
   "dyn.iteratorStep": { argTypes: [DYN], result: DYN },
   "dyn.iteratorStepDone": { argTypes: [DYN], result: BOOL },
+  /** for-of over a checked-dynamic array whose Symbol.iterator is still the
+   * builtin values() (scr_dyn_array_iter.c): whether the value is one,
+   * decided without reading the method; the element at an index, or
+   * completion past the live length (a hole reads through the prototype,
+   * which can throw); and that step's completion. */
+  "dyn.arrayIterFast": { argTypes: [DYN], result: BOOL },
+  "dyn.arrayIterResume": { argTypes: [DYN, F64], result: DYN },
+  "dyn.arrayIterAt": { argTypes: [DYN, F64], result: DYN },
+  "dyn.arrayIterDone": { argTypes: [], result: BOOL },
   "dyn.setGeneratorMembers": { argTypes: [DYN, DYN, DYN], result: VOID },
   "dyn.iteratorHelperMethod": { argTypes: [STRING], result: DYN },
   "dyn.collectionIteratorIndex": { argTypes: [DYN], result: F64 },
@@ -177,6 +193,10 @@ export const dynSignatures = defineLibFnSignatures({
    * object and reads each field through [[HasProperty]] and [[Get]]. */
   "dyn.definePropsShapes": { argTypes: [DYN, DYN], result: DYN },
   "dyn.definePropertyShapes": { argTypes: [DYN, DYN, DYN], result: DYN },
+  /** Reflect.defineProperty: the definition above, answering true or false;
+   * a rejected definition is false, and an invalid descriptor or a user
+   * getter's error still throws. */
+  "dyn.reflectDefineProperty": { argTypes: [DYN, DYN, DYN], result: BOOL },
   "dyn.objCreateWithPropertiesShapes": { argTypes: [DYN, DYN], result: DYN },
   "dyn.getOwnPropertyDescriptor": { argTypes: [DYN, DYN], result: DYN },
   "dyn.arrayProtoCall": { argTypes: [DYN, STRING, DYN], result: DYN },
@@ -208,6 +228,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.typeof": { argTypes: [DYN], result: STRING },
   /** Object.prototype.toString.call on a checked-dynamic value. */
   "dyn.objectTag": { argTypes: [DYN], result: STRING },
+  "dyn.tagValue": { argTypes: [DYN], result: STRING },
   // Builtin functions read as values: validateString under Node's argument
   // name, and node:path's value adapters (scr_builtin_values.c).
   "dyn.validateString": { argTypes: [DYN, STRING], result: STRING },
@@ -222,6 +243,12 @@ export const dynSignatures = defineLibFnSignatures({
    * no file system state, so it is not an ambient operation (the fs call
    * that takes the path is). */
   "dyn.validateFsPath": { argTypes: [DYN, STRING, BOOL], result: STRING },
+  /** getValidatedPath as a value over an untyped path of an fs.promises
+   * function (JavaScript sources): [value, Node's parameter name]. A
+   * string, a URL or a Uint8Array answers its path; anything else answers
+   * Node's ERR_INVALID_ARG_TYPE as a value, so the call rejects the
+   * returned promise instead of throwing. Never throws. */
+  "dyn.validateFsPathValue": { argTypes: [DYN, STRING], result: DYN },
   /** markAsUncloneable(value) (scr_json.c; the value borrowed). */
   "dyn.markUncloneable": { argTypes: [DYN], result: VOID },
   "dyn.this": { argTypes: [], result: DYN },
@@ -258,6 +285,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.compare": { argTypes: [DYN, DYN, STRING], result: BOOL },
   "dyn.bitwise": { argTypes: [DYN, DYN, STRING], result: DYN },
   "dyn.proxyNew": { argTypes: [DYN, DYN], result: DYN },
+  "dyn.proxyRevocable": { argTypes: [DYN, DYN], result: DYN },
   /** `key in globalThis`: the host-global check, then the global object's
    * presence answer: the program's own global properties, then the names
    * Node's global object has (lower-global-value.ts

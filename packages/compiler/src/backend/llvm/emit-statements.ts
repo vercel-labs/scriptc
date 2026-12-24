@@ -88,6 +88,7 @@ import {
 import { emitBytesLoopVersionGuard, type BytesLoopVersion } from "./bytes-loop-versions.js";
 import { bytesHeaderAlias } from "./bytes-alias.js";
 import { mangleLocal } from "../mangle.js";
+import { findLoopInt32Locals } from "./int32-locals.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import type { LlValue } from "./expr-context.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
@@ -114,6 +115,7 @@ import {
 import { emitStringInputs } from "./string-lifetimes.js";
 import { LOOPS } from "./loop-state.js";
 import { emitLaneLoop, emitLaneOuter, laneLoopPlan, outerLanePlan } from "./lanes.js";
+import { emitTypedArrayUpdate, matchTypedArrayUpdate } from "./typed-array-updates.js";
 import { loopUnrollAttachment, periodicGuardPeriod } from "./periodic-guards.js";
 import { containsLoop, loopAccessesTypedArrays } from "../loop-polls.js";
 import { emitConstantChoice, matchConstantChoice } from "./constant-choices.js";
@@ -199,6 +201,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       emitter.ownArenasOf(s.localId);
       if (s.init && emitter.int32Locals.has(s.localId)) {
         emitter.storeInt32Local(s.localId, emitter.emitExpr(s.init), s.init);
+        break;
+      }
+      if (s.init && emitter.floatLocals.has(s.localId)) {
+        emitter.storeFloatLocal(s.localId, emitter.emitExpr(s.init), s.init);
         break;
       }
       const b = emitter.binding(s.localId);
@@ -368,7 +374,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
             ? (emitter.declare(`declare ptr @scr_box_new(i32)`), `call ptr @scr_box_new(i32 3)`)
             : boxNewCall(emitter.shapeHost, b.type);
         const box = B.tmp();
-        B.line(`${box} = ${boxNew} ; let ${b.local!.name} (boxed)`);
+        B.line(`${box} = ${boxNew} ; let ${llvmCommentText(b.local!.name)} (boxed)`);
         B.line(`store ptr ${box}, ptr ${b.slot}`);
         emitter.scopes[emitter.scopes.length - 1]!.push({
           slot: b.slot,
@@ -510,6 +516,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitter.storeInt32Local(s.localId, emitter.emitExpr(s.value), s.value);
         break;
       }
+      if (emitter.floatLocals.has(s.localId)) {
+        emitter.storeFloatLocal(s.localId, emitter.emitExpr(s.value), s.value);
+        break;
+      }
       const owner = emitter.reboundOwnerSlots.get(s.localId);
       if (owner !== undefined && !emitter.walkBorrows.has(s.localId)) {
         // A rebound borrowed parameter: the new value moves into the owner
@@ -562,6 +572,8 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitter.emitStringSelfConcatAssign(s.localId, self.left, self.suffix, false);
         break;
       }
+      if (emitter.emitMovedJsSelfAdd(s.localId, s.value)) break;
+      if (!s.initializes && emitter.emitBoxedJsSelfAdd(s.localId, s.value)) break;
       const b = emitter.binding(s.localId);
       if (
         emitter.walkBorrows.has(s.localId) &&
@@ -798,7 +810,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           if (acc === "ref" && isRefCounted(elem)) {
             const old = B.tmp();
             B.line(`${old} = inttoptr i64 ${raw} to ptr`);
-            emitter.releaseHeap(old, elem);
+            emitter.releaseArrayElem(arr.name, old, elem);
           }
         }
         B.br(done);
@@ -1532,7 +1544,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (integerLoop) {
         integerSlot = B.slot();
         B.entryAllocas.push(
-          `${integerSlot} = alloca ${emitter.sizeType} ; integer induction ${emitter.currentLocals.get(integerLoop.localId)!.name}`,
+          `${integerSlot} = alloca ${emitter.sizeType} ; integer induction ${llvmCommentText(emitter.currentLocals.get(integerLoop.localId)!.name)}`,
         );
         let start = "0";
         if (integerArrayLoop && s.init?.kind === "varDecl" && s.init.init) {
@@ -1557,7 +1569,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       } else if (countedLoop) {
         integerSlot = B.slot();
         B.entryAllocas.push(
-          `${integerSlot} = alloca i64 ; integer induction ${emitter.currentLocals.get(countedLoop.localId)!.name}`,
+          `${integerSlot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(countedLoop.localId)!.name)}`,
         );
         const start = emitCountedStart(emitter, countedLoop.start);
         B.line(`store i64 ${start}, ptr ${integerSlot}`);
@@ -1573,7 +1585,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         for (const follower of countedLoop.followers) {
           const slot = B.slot();
           B.entryAllocas.push(
-            `${slot} = alloca i64 ; integer induction ${emitter.currentLocals.get(follower.localId)!.name}`,
+            `${slot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(follower.localId)!.name)}`,
           );
           const followerStart = emitCountedStart(emitter, follower.start);
           B.line(`store i64 ${followerStart}, ptr ${slot}`);
@@ -1590,7 +1602,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         for (const counter of [pairedLoop.low, pairedLoop.high]) {
           const slot = B.slot();
           B.entryAllocas.push(
-            `${slot} = alloca i64 ; integer induction ${emitter.currentLocals.get(counter.localId)!.name}`,
+            `${slot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(counter.localId)!.name)}`,
           );
           const start = emitCountedStart(emitter, counter.start);
           B.line(`store i64 ${start}, ptr ${slot}`);
@@ -1630,7 +1642,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           const fresh = B.tmp();
           const old = B.tmp();
           B.line(
-            `${fresh} = ${boxNewCall(emitter.shapeHost, local.type)} ; per-iteration ${local.name}`,
+            `${fresh} = ${boxNewCall(emitter.shapeHost, local.type)} ; per-iteration ${llvmCommentText(local.name)}`,
           );
           B.line(`${old} = load ptr, ptr ${slot}`);
           const val = emitter.boxGet(old, local.type);
@@ -1834,6 +1846,30 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           B.br(lc, backEdge);
         }
       };
+      // An element-wise typed-array update (`c[base + i] += a * b[base2 + i]`)
+      // runs a hand-emitted vector loop first; its store converts in-range
+      // lanes with vector i32 conversions and leaves any group with an
+      // out-of-range lane to the scalar loop (typed-array-updates.ts).
+      if (
+        countedLoop !== null &&
+        integerSlot !== null &&
+        countedLimit !== null &&
+        !stripMined &&
+        capturedLets.length === 0 &&
+        !containsLoop(s.body) &&
+        emitter.loopCopiesEnabled
+      ) {
+        const update =
+          s.body.length === 1 ? matchTypedArrayUpdate(s.body[0]!, countedLoop, emitter) : null;
+        if (update !== null)
+          emitTypedArrayUpdate(
+            emitter,
+            update,
+            integerSlot,
+            countedLimit,
+            B.newLabel("update.after"),
+          );
+      }
       // A planned loop runs whole vectors first and leaves the rest to its
       // own copies, which start at the counter the lane loop leaves behind
       // (lanes.ts). The plan is consulted here, before any copy is chosen:
@@ -2048,7 +2084,9 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         // fresh const binding. The box takes ownership of a ref element's
         // +1 and is released with the iteration's scope.
         const box = B.tmp();
-        B.line(`${box} = ${boxNewCall(emitter.shapeHost, elem)} ; per-iteration ${localInfo.name}`);
+        B.line(
+          `${box} = ${boxNewCall(emitter.shapeHost, elem)} ; per-iteration ${llvmCommentText(localInfo.name)}`,
+        );
         emitter.boxSet(box, elem, cur);
         B.line(`store ptr ${box}, ptr ${slot}`);
         emitter.scopes[emitter.scopes.length - 1]!.push({ slot, type: elem, boxed: true });
@@ -2399,7 +2437,7 @@ function storeIntegerTemp(
   let slot = emitter.integerTemps.get(localId)?.slot;
   if (slot === undefined) {
     slot = B.slot();
-    B.entryAllocas.push(`${slot} = alloca i64 ; integer ${local.name}`);
+    B.entryAllocas.push(`${slot} = alloca i64 ; integer ${llvmCommentText(local.name)}`);
   }
   B.line(`store i64 ${widenInteger(emitter, v.integer)}, ptr ${slot}`);
   emitter.integerTemps.set(localId, {
@@ -2571,7 +2609,9 @@ export function emitSwitch(emitter: LlEmitter, s: IrStmt & { kind: "switch" }): 
       if (stmt.kind !== "varDecl") continue;
       const local = emitter.currentLocals.get(stmt.localId)!;
       if (local.boxed || isRefCounted(local.type)) {
-        B.line(`store ptr null, ptr %${mangleLocal(local.id)} ; case-scoped ${local.name}`);
+        B.line(
+          `store ptr null, ptr %${mangleLocal(local.id)} ; case-scoped ${llvmCommentText(local.name)}`,
+        );
       }
     }
   }
@@ -2840,7 +2880,9 @@ function emitVersionedLoop(
     originalRanges = emitter.integerRanges,
     originalUnitReads = emitter.stringUnitReads,
     originalLengthReads = emitter.stringLengthReads,
-    originalScopes = emitter.bytesAliasScopes;
+    originalScopes = emitter.bytesAliasScopes,
+    originalInt32 = emitter.int32Locals,
+    originalInt32Writes = emitter.int32LocalWrites;
   LOOPS.of(emitter).bytesLoopVersioning.add(s);
   try {
     B.startBlock(slow);
@@ -2863,6 +2905,40 @@ function emitVersionedLoop(
     B.startBlock(fast);
     declareAliasScopes(emitter, scoped?.scopes ?? []);
     emitter.bytesBounds = new Set([...originalBounds, ...version.bounds]);
+    // The guard proves these ranges, so a local the loop body declares and
+    // writes only within them keeps its value in an i32 slot of its own in
+    // the fast copy; the checked copy keeps its double, where a read the
+    // guard does not cover can still be NaN.
+    if (emitter.debug === null && version.ranges.size > 0) {
+      // A local an enclosing version already keeps in an i32 slot keeps that
+      // slot: a second alloca would shadow it, and one function cannot name
+      // two values alike.
+      const taken = new Set(
+        [...originalInt32].filter(([, local]) => local.slot !== undefined).map(([id]) => id),
+      );
+      const proven = findLoopInt32Locals(
+        s,
+        emitter.currentFunctionBody,
+        emitter.currentLocals,
+        // The fast copy's facts: the guard proves every range the version
+        // adds, so a local written only within them is an exact integer here
+        // even when the function-wide analysis left it a double.
+        emitter.integerRanges,
+        new Set([...originalInt32.keys(), ...taken, ...emitter.integerLoopBindings.keys()]),
+      );
+      if (proven.locals.size > 0) {
+        const locals = new Map(originalInt32);
+        for (const [id, local] of proven.locals) {
+          const slot = B.slot();
+          B.entryAllocas.push(
+            `${slot} = alloca i32 ; int32 ${llvmCommentText(emitter.currentLocals.get(id)?.name ?? id)}`,
+          );
+          locals.set(id, { ...local, slot });
+        }
+        emitter.int32Locals = locals;
+        emitter.int32LocalWrites = new Set([...originalInt32Writes, ...proven.values]);
+      }
+    }
     // Each fast copy reads the string's length its side of the guard took.
     const lengthReads = (length: string | null | undefined): void => {
       if (length != null && version.unitLengths.size > 0)
@@ -2903,6 +2979,8 @@ function emitVersionedLoop(
   } finally {
     emitter.bytesBounds = originalBounds;
     emitter.bytesOwned = originalOwned;
+    emitter.int32Locals = originalInt32;
+    emitter.int32LocalWrites = originalInt32Writes;
     emitter.integerRanges = originalRanges;
     emitter.stringUnitReads = originalUnitReads;
     emitter.stringLengthReads = originalLengthReads;
@@ -3084,7 +3162,7 @@ function emitSpeculativeLoop(
   for (const id of plan.locals.keys()) {
     const shadow = B.slot();
     B.entryAllocas.push(
-      `${shadow} = alloca i64 ; speculative integer ${emitter.currentLocals.get(id)?.name ?? id}`,
+      `${shadow} = alloca i64 ; speculative integer ${llvmCommentText(emitter.currentLocals.get(id)?.name ?? id)}`,
     );
     const entry = entries.get(id);
     if (entry !== undefined) {
@@ -3569,7 +3647,7 @@ function emitProvenLoop(
   for (const [id, range] of plan.locals) {
     const shadow = B.slot();
     B.entryAllocas.push(
-      `${shadow} = alloca i64 ; integer ${emitter.currentLocals.get(id)?.name ?? id}`,
+      `${shadow} = alloca i64 ; integer ${llvmCommentText(emitter.currentLocals.get(id)?.name ?? id)}`,
     );
     const value = B.tmp(),
       integer = B.tmp();

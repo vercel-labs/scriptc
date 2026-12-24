@@ -7,8 +7,9 @@
  * including exact exports/imports targets and legacy extension/index probes;
  * a Node host supplies its resolver to preserve process settings and hooks. ESM
  * package success uses the tracked embedded-graph resolver under Node's import
- * conditions; relative and URL-like specifiers are pure URL resolution and do
- * not require the target to exist, matching Node. */
+ * conditions; relative and URL-like specifiers, including the bare directory
+ * forms `.` and `..`, are pure URL resolution and do not require the target to
+ * exist, matching Node. */
 
 import { isBuiltin } from "node:module";
 import { isAbsolute } from "node:path";
@@ -67,6 +68,8 @@ export function resolveImportMetaRuntime(
   if (
     specifier.startsWith("./") ||
     specifier.startsWith("../") ||
+    specifier === "." ||
+    specifier === ".." ||
     isAbsolute(specifier) ||
     urlLike(specifier)
   ) {
@@ -90,7 +93,7 @@ export function resolveImportMetaRuntime(
   if (refusal !== null) {
     return {
       ok: false,
-      error: { name: "Error", code: refusal.code, message: refusal.message },
+      error: { name: refusal.errorName ?? "Error", code: refusal.code, message: refusal.message },
     };
   }
   return null;

@@ -43,6 +43,11 @@ import { isDynIteratorValue } from "./iterator-prototype.js";
 import type { FunctionCensus } from "./function-census.js";
 
 const PROTOTYPE_METHODS: Record<string, readonly string[]> = {
+  // Function.prototype's methods are read as values by libraries that
+  // inspect or forward calls (`const functionToString =
+  // Function.prototype.toString`, then `functionToString.call(fn)`), so
+  // call, apply, bind and toString have interned values of their own.
+  Function: ["call", "apply", "bind", "toString"],
   Date: ["getTime", "valueOf", "toISOString", "toJSON"],
   Map: ["get", "set", "has", "delete", "clear", "keys", "values", "entries", "forEach"],
   Set: ["add", "has", "delete", "clear", "keys", "values", "entries", "forEach"],
@@ -68,6 +73,8 @@ const PROTOTYPE_METHODS: Record<string, readonly string[]> = {
     "trimEnd",
     "trimLeft",
     "trimRight",
+    "isWellFormed",
+    "toWellFormed",
   ],
   Number: ["toString", "valueOf"],
   Object: ["hasOwnProperty", "propertyIsEnumerable", "toString", "valueOf"],
@@ -143,11 +150,16 @@ export function reflectMemberValueRead(lowerer: Lowerer, expr: ts.Expression | u
 
 /** These native callables own their argument checks. Unannotated JS aliases
  * keep the checked value instead of narrowing it to the ambient signature.
- * This selects storage only: reassignment still updates a real runtime slot. */
+ * This selects storage only: reassignment still updates a real runtime slot.
+ * `iteratorRuledOut` says isDynIteratorValue already answered false for an
+ * alias whose initializer `expr` is: that walk visits every binding the
+ * alias reaches, so asking again at each hop of an alias chain would walk
+ * the rest of the chain once per hop. */
 export function isNativeBuiltinValueInitializer(
   lowerer: Lowerer,
   expr: ts.Expression | undefined,
   seen = new Set<ts.Symbol>(),
+  iteratorRuledOut = false,
 ): boolean {
   if (!expr) return false;
   while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
@@ -203,7 +215,7 @@ export function isNativeBuiltinValueInitializer(
   if (global && !["undefined", "Infinity", "NaN"].includes(global)) return true;
   if (lowerer.isStdlibGlobal(expr, "console")) return true;
   if (ts.isNewExpression(expr) && lowerer.isStdlibGlobal(expr.expression, "Date")) return true;
-  if (isDynIteratorValue(lowerer, expr)) return true;
+  if (!iteratorRuledOut && isDynIteratorValue(lowerer, expr)) return true;
   if (ts.isConditionalExpression(expr)) {
     return (
       isNativeBuiltinValueInitializer(lowerer, expr.whenTrue, new Set(seen)) ||
@@ -269,10 +281,15 @@ export function isNativeBuiltinValueInitializer(
   const symbol = lowerer.resolveValueSymbol(expr);
   if (!symbol || seen.has(symbol)) return false;
   seen.add(symbol);
+  // isDynIteratorValue answered false for `expr` above (or for an alias
+  // that reaches it), after following every declaration it reaches; in a
+  // JavaScript file, where that walk runs, the initializers below are among
+  // them.
+  const ruledOut = iteratorRuledOut || isJsSourceFile(ts.getSourceFileOfNode(expr));
   return symbol.declarations.some(
     (decl) =>
       ts.isVariableDeclaration(decl) &&
-      isNativeBuiltinValueInitializer(lowerer, decl.initializer, seen),
+      isNativeBuiltinValueInitializer(lowerer, decl.initializer, seen, ruledOut),
   );
 }
 
@@ -689,7 +706,10 @@ function moduleValue(lowerer: Lowerer, module: string, loc: SrcLoc): IrExpr {
         add(member, moduleMemberUnsupported(module, key, loc));
         continue;
       }
-      const worker = module === "worker_threads" ? lowerWorkerMetadata(lowerer, member, loc) : null;
+      // This builds the module object's member table; the program reads a
+      // member only when it names one, so the table does not set the fact.
+      const worker =
+        module === "worker_threads" ? lowerWorkerMetadata(lowerer, member, loc, true) : null;
       const value = builtinModuleConstOf(lowerer, module, member);
       if (worker) add(member, worker);
       else if (value !== undefined) add(member, builtinConstLit(value, loc));
@@ -703,7 +723,7 @@ function moduleValue(lowerer: Lowerer, module: string, loc: SrcLoc): IrExpr {
     }
     if (module === "worker_threads") {
       for (const member of ["isInternalThread", "parentPort", "workerData"])
-        add(member, lowerWorkerMetadata(lowerer, member, loc)!);
+        add(member, lowerWorkerMetadata(lowerer, member, loc, true)!);
     }
     // A path family, like node:sea, is the whole of Node's object, so
     // another key is absent there too.
@@ -887,6 +907,10 @@ export function lowerBuiltinLoaderValue(lowerer: Lowerer, loc: SrcLoc, held = fa
   // the program asked for `process`, not for the loader, and holding it
   // decides nothing (settleLoaderShareEnv).
   if (!held) lowerer.usesWorkers = true;
+  // Spelled, the loader can hand the program worker_threads at run time and
+  // it can construct a Worker through it: compiled code can then run on
+  // another thread.
+  if (!held) lowerer.workerThreads = true;
   const cacheKey = "%builtin.process.getBuiltinModule";
   let name = lowerer.builtinCallableValueFns.get(cacheKey);
   if (!name) {

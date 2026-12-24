@@ -32,11 +32,17 @@ import {
   processFunctionMemberValue,
   processHasIpc,
 } from "./builtins/process.js";
-import { perfNodeTimingValue, performanceTimeOrigin } from "./builtins/performance.js";
+import {
+  perfNodeTimingValue,
+  performanceFunctionMemberValue,
+  performanceNowMethodValue,
+  performanceTimeOrigin,
+} from "./builtins/performance.js";
 import { NODE_GLOBALS_WITHOUT_NATIVE } from "./host-globals.js";
 import { hostGlobalValue } from "./host-global-values.js";
 import {
   nodeGlobalKind,
+  nodeGlobalObjectReadsRuntimeMembers,
   nodeGlobalObjectMemberKind,
   nodeGlobalObjectMembers,
   nodeModuleMemberKind,
@@ -300,9 +306,23 @@ function defineNodeObject(lowerer: Lowerer, name: string, helper: string, node: 
     if (kind.kind === "function") {
       // The function the spelled member reads (`held.nextTick ===
       // process.nextTick`, and a call through the stored object runs it);
-      // the refusing function the spelled read answers otherwise.
+      // `performance.now` answers the program's one unbound method, the same
+      // function a `performance.now` value read answers, so a chosen clock
+      // (`cond ? performance : Date`) keeps `clock.now()` working and the
+      // two spellings are identical; the refusing function the spelled read
+      // answers otherwise.
       const real =
-        name === "process" ? processFunctionMemberValue(lowerer, member, loc, true) : null;
+        name === "process"
+          ? processFunctionMemberValue(lowerer, member, loc, true)
+          : name === "performance"
+            ? performanceFunctionMemberValue(lowerer, member, loc, () => ({
+                kind: "call",
+                callee: helper,
+                args: [],
+                type: DYN,
+                loc,
+              }))
+            : null;
       descriptor = [
         field("value", dyn(real ?? memberFunctionFence(lowerer, display, member, kind, node, loc))),
         field("writable", dyn(boolLit(true, loc))),
@@ -547,6 +567,47 @@ export function nodeGlobalObjectOf(lowerer: Lowerer, expr: ts.Expression): strin
   return null;
 }
 
+/** The value the exact Node global-member table answers for `object.member`
+ * without a refusal: a name the object does not have (undefined) and the
+ * cheap exact data members. Null for everything else — a function member,
+ * a value the table only refuses by name, a member whose declaration
+ * describes a value the object itself carries, and a name the census does
+ * not list on an object whose compiled read consults the runtime object
+ * (node-values.ts). Callers that must fall through to the ordinary member
+ * read use this; the property path keeps unloweredGlobalObjectMember, whose
+ * refusing function value still models `typeof` and identity for a member
+ * without a value lowering. */
+export function exactGlobalObjectMember(
+  lowerer: Lowerer,
+  object: string,
+  member: string,
+  node: ts.Node,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (object === "process") {
+    // `mainModule` is the entry module in a CommonJS program, a value
+    // native code has no object for: the ordinary read keeps its refusal.
+    if (processMemberNeedsCommonJsMain(member) && !isNodeEsmFile(lowerer.entry, lowerer.program))
+      return null;
+    const exact = exactProcessMember(lowerer, member, node, loc);
+    if (exact !== null) return exact;
+  }
+  if (object === "performance" && member === "timeOrigin")
+    return performanceTimeOrigin(lowerer, loc);
+  const kind = nodeGlobalObjectMemberKind(object, member);
+  if (kind !== null) return null;
+  // A member the census does not list is absent at run time only for an
+  // object whose compiled read answers from the census. `crypto`,
+  // `crypto.subtle` and `Array` keep the ordinary runtime property lookup
+  // (node-values.ts), so a constant-key read answers the value the program
+  // installed, a getter's result, or undefined, as Node does.
+  if (nodeGlobalObjectReadsRuntimeMembers(object)) return null;
+  // A name the global function's census does not list is not absent: the
+  // function inherits Function.prototype's members.
+  if (nodeGlobalKind(object)?.kind === "function") return null;
+  return dynUndefinedExpr(loc);
+}
+
 /** The value of the member `member` of the Node global object `object`
  * ("process", "performance", "console", "crypto", "navigator",
  * "crypto.subtle"), or null when the census does not describe `object`. */
@@ -590,7 +651,25 @@ export function unloweredGlobalObjectMember(
   }
   if (object === "performance" && member === "timeOrigin")
     return performanceTimeOrigin(lowerer, loc);
-  if (kind === null) return dynUndefinedExpr(loc);
+  // `performance.now` read as a value is the program's one unbound method:
+  // the same function the held performance object's member holds, so
+  // identity holds across the two spellings. Node's method checks its
+  // receiver, which the method itself does.
+  if (object === "performance" && member === "now")
+    return performanceNowMethodValue(lowerer, loc, () =>
+      nodeObjectValue(lowerer, "performance", node, loc),
+    );
+  if (kind === null) {
+    // A member the census does not list is absent at run time only for an
+    // object whose compiled read answers from the census. `crypto`,
+    // `crypto.subtle` and `Array` keep the ordinary runtime property
+    // lookup: null leaves it to the caller's dynamic read, which answers
+    // the value the program installed, a getter's result, or undefined, as
+    // Node does. Every other object answers from the census
+    // (node-values.ts), which is a statement about the read, not about
+    // Node's object.
+    return nodeGlobalObjectReadsRuntimeMembers(object) ? null : dynUndefinedExpr(loc);
+  }
   if (kind.kind === "function") {
     refuseUnmodeledMember(lowerer, display, node);
     return memberFunctionFence(lowerer, display, member, kind, node, loc);

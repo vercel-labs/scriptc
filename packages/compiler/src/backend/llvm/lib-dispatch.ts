@@ -1,4 +1,5 @@
-import { arrayClassDescriptor } from "./classes.js";
+import { arrayClassDescriptor, classEnvironmentIndex } from "./classes.js";
+import { mangleClassStruct } from "../mangle.js";
 import { mangleRecordNew } from "../mangle.js";
 import { emitBigIntWrap } from "./bigint-wrap.js";
 import { emitBorrowedInput, emitBorrowedInputs } from "./borrowed-inputs.js";
@@ -16,6 +17,7 @@ import { nodeThrowExpr } from "../../ir/build.js";
 import { MAY_THROW_LIB_FNS } from "../../ir/builtin-effects.js";
 import { BYTES_ELEMENT_SIZE, F64, type IrExpr, type IrType } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
+import { libFnSignature } from "../../ir/builtin-signatures.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import { emitJsLibCall } from "./jsval.js";
 import { classCaseEntries } from "../../ir/class-case.js";
@@ -37,6 +39,8 @@ import { emitInlineAtomicsOp } from "./expr-bytes.js";
 import { regexLiteralCaptures } from "./regex-matchers.js";
 import { registerReplay } from "./emit-journal.js";
 import { RECORD_SOURCES_GATE } from "./alloc.js";
+import { emitNativeIntLibCall } from "./native-ints.js";
+import { emitRetargetedTransferCheck } from "./expr-containers.js";
 
 /** ScrDyn.v.typed_ref.type_key_len: the low 27 bits of its bit-field word. */
 const TYPE_KEY_LEN_MASK = (1 << 27) - 1;
@@ -232,6 +236,9 @@ export function emitIoLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue
 
 export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   const B = host.B;
+  // Native integer conversions are register operations, not runtime calls.
+  const nativeInt = emitNativeIntLibCall(host, e);
+  if (nativeInt !== null) return nativeInt;
   // The generic emitter registrations queue the maxListeners leak warning
   // for the next tick like emitter.on (lib-process.ts).
   if (e.fn === "emitter.onFlex" || e.fn === "emitter.onAny") host.usesTimers = true;
@@ -514,6 +521,21 @@ export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     );
     return { name: "", type: e.type };
   }
+  if (e.fn === "promise.identityEqual") {
+    const a = host.emitReadReceiver(e.args[0]!);
+    const b = host.emitReadReceiver(e.args[1]!);
+    host.declare(`declare zeroext i1 @scr_promise_identity_equal(ptr, ptr)`);
+    const out = B.tmp();
+    B.line(`${out} = call zeroext i1 @scr_promise_identity_equal(ptr ${a.name}, ptr ${b.name})`);
+    return { name: out, type: e.type };
+  }
+  if (e.fn === "promise.shareIdentity") {
+    const dst = host.emitReadReceiver(e.args[0]!);
+    const src = host.emitReadReceiver(e.args[1]!);
+    host.declare(`declare void @scr_promise_share_identity(ptr, ptr)`);
+    B.line(`call void @scr_promise_share_identity(ptr ${dst.name}, ptr ${src.name})`);
+    return { name: "", type: e.type };
+  }
   if (e.fn === "promise.adopt") {
     const resolve = host.emitReadReceiver(e.args[0]!);
     const source = host.emitReadReceiver(e.args[1]!);
@@ -621,6 +643,38 @@ export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     const out = B.tmp();
     B.line(
       `${out} = call zeroext i1 @scr_dyn_is_array_class(ptr ${value.name}, ptr ${arrayClassDescriptor(className)})`,
+    );
+    return { name: out, type: e.type };
+  }
+  if (e.fn === "array.dynIsClassValue") {
+    // `value instanceof C` for a function-local class declared `extends
+    // Array`: the instance carries the class value of its evaluation
+    // (`%classEnvironment`), and the class value of the test's evaluation
+    // is the third argument. The class test comes first, so the field read
+    // only runs on an instance of the class.
+    const className = e.args[1]!.kind === "strLit" ? e.args[1]!.value : null;
+    if (className === null)
+      throw new InternalCompilerError("llvm emitter bug: array.dynIsClassValue needs a class name");
+    const meta = host.classMeta.get(className);
+    if (meta === undefined)
+      throw new InternalCompilerError(
+        `llvm emitter bug: array.dynIsClassValue for an unknown class ${className}`,
+      );
+    const value = emitBorrowedInput(host, e.args[0]!);
+    const classValue = host.emitExpr(e.args[2]!);
+    // The class environment field's byte offset, as the class struct lays
+    // it out (the instance begins with the class struct; the class value is
+    // the field itself, compared by the runtime).
+    const offsetp = B.tmp();
+    B.line(
+      `${offsetp} = getelementptr inbounds %${mangleClassStruct(className)}, ptr null, i64 0, i32 ${classEnvironmentIndex(meta)}`,
+    );
+    const offset = B.tmp();
+    B.line(`${offset} = ptrtoint ptr ${offsetp} to i64`);
+    host.declare(`declare zeroext i1 @scr_dyn_array_is_class_value(ptr, ptr, i64, ptr)`);
+    const out = B.tmp();
+    B.line(
+      `${out} = call zeroext i1 @scr_dyn_array_is_class_value(ptr ${value.name}, ptr ${arrayClassDescriptor(className)}, i64 ${offset}, ptr ${classValue.name})`,
     );
     return { name: out, type: e.type };
   }
@@ -1361,7 +1415,7 @@ export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
   if (e.fn === "assert.sameValue")
     return { name: emitSameValueF64(host, args[0]!.name, args[1]!.name), type: e.type };
   const callArgs = args;
-  if (e.type.kind === "date") {
+  if (e.type.kind === "date" && libFnSignature(e.fn)?.result.kind === "date") {
     const ms = emitSymbolLibCall(host, { ...e, type: F64 }, sym, callArgs);
     host.declare(`declare ptr @scr_date_new(double)`);
     const date = B.tmp();
@@ -1509,6 +1563,8 @@ function emitAssertFailing(
  * `a.name.localeCompare(b.name)` reads both fields without retaining). */
 const READ_ONLY_STRING_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "str.localeCompare",
+  "str.codePointCount",
+  "str.reverseCodePoints",
   "num.parseIntSlice",
 ]);
 
@@ -1602,8 +1658,18 @@ function emitTypedRegexReplace(host: LlvmEmitterContext, e: LibCallExpr): LlValu
 export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   if (USES_TIMERS_LIB_FNS.has(e.fn)) host.usesTimers = true;
   /* A stream constructed in the main body completes its open on the loop
-   * and emits from there: the loop must run even with no other async work. */
-  if (e.fn === "fs.utf8StreamNew") host.needsLoop = true;
+   * and emits from there, a Node-API addon can create promises, queue async
+   * work or call threadsafe functions, and a typed assert.rejects waits on
+   * the loop, so the loop must run even with no other async work in the JS
+   * caller. WebCrypto KeyObject conversions await the loop too. */
+  if (
+    e.fn === "fs.utf8StreamNew" ||
+    e.fn === "process.dlopen" ||
+    e.fn === "assert.rejectsValue" ||
+    e.fn === "webcrypto.keyObjectFrom" ||
+    e.fn === "webcrypto.keyObjectToCryptoKey"
+  )
+    host.needsLoop = true;
   // A Promise static with a foreign constructor creates promises whose
   // jobs and unhandled-rejection accounting need the event loop.
   if (e.fn === "promise.genericStatic") host.usesPromises = true;
@@ -1612,6 +1678,83 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     if (typed) return typed;
   }
   if (e.fn === "process.nextTick") return host.emitAsyncContextLibCall(e);
+  if (e.fn === "hostOperation") {
+    // Host operations (P3): the profile's declaration order is the slot
+    // index; the literal name was validated against it in library/prepare.
+    const nameArg = e.args[0];
+    if (nameArg === undefined || nameArg.kind !== "strLit")
+      throw new InternalCompilerError("hostOperation without a literal operation name");
+    const slot = host.mod.lib?.hostOperations?.indexOf(nameArg.value) ?? -1;
+    if (slot < 0)
+      throw new InternalCompilerError(
+        `hostOperation names undeclared operation '${nameArg.value}'`,
+      );
+    const payloadArg = e.args[1];
+    if (host.wasi === true) {
+      // Wasm: the host implements scriptc.<name>(handle, ptr, len) and
+      // settles through the exported op_resolve/reject/cancel symbols.
+      const importSym = `sc_wasm_op_${slot}`;
+      host.declare(
+        `declare void @${importSym}(i64, ptr, i32) "wasm-import-module"="scriptc" "wasm-import-name"="${nameArg.value}"`,
+      );
+      host.declare(`declare ptr @scr_host_operation_begin(i32, ptr)`);
+      host.declare(`declare ptr @scr_host_loop_payload_data(ptr)`);
+      host.declare(`declare i32 @scr_host_loop_payload_len(ptr)`);
+      host.declare(`declare void @scr_library_callback_begin()`);
+      host.declare(`declare void @scr_library_callback_end()`);
+      // Evaluate the payload before reserving a slot: a caught throw from
+      // the expression must not leave an operation the host can never
+      // settle. The native path evaluates its payload before
+      // scr_host_operation for the same reason.
+      let data = "null";
+      let len = "0";
+      if (payloadArg !== undefined && payloadArg.kind !== "unitLit") {
+        const bytes = host.emitExpr(payloadArg);
+        const dataTmp = host.B.tmp();
+        const lenTmp = host.B.tmp();
+        host.B.line(`${dataTmp} = call ptr @scr_host_loop_payload_data(ptr ${bytes.name})`);
+        host.B.line(`${lenTmp} = call i32 @scr_host_loop_payload_len(ptr ${bytes.name})`);
+        data = dataTmp;
+        len = lenTmp;
+      }
+      const handleSlot = host.B.tmp();
+      host.B.entryAllocas.push(`${handleSlot} = alloca i64`);
+      const promise = host.B.tmp();
+      host.B.line(
+        `${promise} = call ptr @scr_host_operation_begin(i32 ${slot}, ptr ${handleSlot})`,
+      );
+      const handle = host.B.tmp();
+      host.B.line(`${handle} = load i64, ptr ${handleSlot}`);
+      // A rejected begin (budget exhausted) returns a settled rejection
+      // promise and a zero handle. Do not call the host handler: untracked
+      // host I/O would bypass admission and backpressure.
+      const empty = host.B.tmp();
+      const dispatchLabel = host.B.newLabel("op.dispatch");
+      const doneLabel = host.B.newLabel("op.admit.done");
+      host.B.line(`${empty} = icmp eq i64 ${handle}, 0`);
+      host.B.condBr(empty, doneLabel, dispatchLabel);
+      host.B.startBlock(dispatchLabel);
+      // The import is a host callback: its handler must not re-enter an
+      // ordinary export while the promise is being created (the same
+      // bracket the native host-operation dispatch uses).
+      host.B.line(`call void @scr_library_callback_begin()`);
+      host.B.line(`call void @${importSym}(i64 ${handle}, ptr ${data}, i32 ${len})`);
+      host.B.line(`call void @scr_library_callback_end()`);
+      host.B.br(doneLabel);
+      host.B.startBlock(doneLabel);
+      return host.own({ name: promise, type: e.type });
+    }
+    const payload =
+      payloadArg === undefined || payloadArg.kind === "unitLit"
+        ? "null"
+        : host.emitExpr(payloadArg).name;
+    host.declare(`declare ptr @scr_host_operation(i32, ptr, ptr)`);
+    const out = host.B.tmp();
+    host.B.line(
+      `${out} = call ptr @scr_host_operation(i32 ${slot}, ptr @sc_lib_op_name_${slot}, ptr ${payload})`,
+    );
+    return host.own({ name: out, type: e.type });
+  }
   if (
     e.fn === "sp.pipeline" ||
     e.fn.startsWith("sp.pipelineStages") ||
@@ -1842,6 +1985,7 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       return host.emitAsyncContextLibCall(e);
     case "process":
     case "stdin":
+    case "stdio":
       return host.emitProcessLibCall(e);
     case "module":
     case "worker":
@@ -1901,6 +2045,10 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       return host.emitGenericLibCall(e);
     case "sea":
       return emitSeaLibCall(host, e);
+    case "int":
+      // Native integer conversions: the register operations emit inline and
+      // the BigInt/text ones through their symbols (emitGenericLibCall).
+      return host.emitGenericLibCall(e);
     case "collection":
     case "record":
     case "closure":
@@ -1923,6 +2071,10 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     // %Iterator% and %Iterator.prototype% (scr_js_iterator.c).
     case "iterator":
       return host.emitGenericLibCall(e);
+    // The generator runtime's own hooks (scr_async.c): plain runtime calls
+    // with no special ABI.
+    case "gen":
+      return host.emitGenericLibCall(e);
     case "webstream":
       // A stream's start, pull and cancel steps run as promise jobs, so
       // a program with the classes runs its event loop.
@@ -1932,6 +2084,9 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       // node:module's SourceMap construction and instanceof (scr_source_map.c):
       // fixed-arity checked-dynamic entry points with no special emission.
       return host.emitGenericLibCall(e);
+    case "traceback":
+      // Captured stack frames: a plain runtime call with no special ABI.
+      return host.emitGenericLibCall(e);
     case "test":
       return emitTestLibCall(host, e);
     case "watchEvents":
@@ -1940,6 +2095,7 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       return host.emitFilesystemLibCall(e);
     case "tls":
       return emitTlsLibCall(host, e);
+    case "urlpattern":
     case "websocket":
       return host.emitGenericLibCall(e);
     case "http2":
@@ -2078,6 +2234,9 @@ function emitPromiseAllTuple(host: LlvmEmitterContext, e: LibCallExpr): LlValue 
   host.declare(`declare double @scr_arr_len(ptr)`);
   if (entriesT.kind !== "array")
     throw new InternalCompilerError("llvm emitter bug: promise.allTuple entries");
+  // The combinator reads every entry as a promise: a shared array
+  // (arrayRetype) may hold another arm of its union view.
+  emitRetargetedTransferCheck(host, entries.name, entriesT, entriesT.elem);
   const len = B.tmp();
   const cap = B.tmp();
   B.line(`${len} = call double @scr_arr_len(ptr ${entries.name})`);

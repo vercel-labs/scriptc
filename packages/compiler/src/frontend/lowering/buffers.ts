@@ -1,9 +1,10 @@
 /* The mutable-buffers fact (t262-dc §2.4): a JavaScript source that can
  * change an ArrayBuffer's length or detach it — `new ArrayBuffer(len, {
- * maxByteLength })`, or a read of `transfer`, `transferToFixedLength`,
- * `resize` or `grow` on any receiver. The name match is deliberate: the
- * receiver may be a checked-dynamic value, and a false positive costs only
- * the invariant metadata of that one program.
+ * maxByteLength })`, a read of `transfer`, `transferToFixedLength`, `resize`
+ * or `grow` on any receiver, or any use of the WebAssembly API (a memory
+ * growth detaches every buffer it handed out). The name match is deliberate:
+ * the receiver may be a checked-dynamic value, and a false positive costs
+ * only the invariant metadata of that one program.
  *
  * The fact sets IrModule.bytesHeadersMutable (the backend drops
  * `!invariant.load` on bytes headers and stops proving lengths across
@@ -21,6 +22,7 @@ import {
 import * as ts from "../ts7/adapter.js";
 import { isJsSourceFile } from "../program.js";
 import { ENTRY_NAME, type Lowerer } from "./lowerer.js";
+import { isWebAssemblyGlobal } from "./builtins/webassembly.js";
 
 /** Member names whose call can change a buffer's length or detach it. */
 export const MUTABLE_BUFFER_MEMBERS: ReadonlySet<string> = new Set([
@@ -46,44 +48,255 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
     ? lowerer.moduleOrder
     : [lowerer.entry, ...lowerer.moduleOrder];
   for (const sf of files) {
-    // Only JavaScript: a declaration has no body to lower, and the hooks fire
-    // on the code that lowers, not on every file in the program. Under-arming
-    // would be a silent divergence, and a false positive costs only this
-    // program's invariant metadata.
-    if (sf.isDeclarationFile || !isJsSourceFile(sf)) continue;
-    const text = sf.text;
-    if (!text.includes("transfer") && !text.includes("resize") && !text.includes("grow")) continue;
+    // A declaration has no body to lower. The member-name hooks fire on the
+    // code that lowers (the JS lane; a TypeScript read arms the fact in its
+    // own lowering), while the WebAssembly use below is a value a TypeScript
+    // source can name as well. Under-arming would be a silent divergence,
+    // and a false positive costs only this program's invariant metadata.
+    if (sf.isDeclarationFile) continue;
+    const jsSource = isJsSourceFile(sf);
+    // The text only decides whether to walk the AST, and a token-equal edit
+    // preserves every name the walk reads: carry it without reporting a
+    // source read, so comment-only replays stay possible. A white-box test's
+    // stand-in answers its own text here and reports no reads.
+    const text = ts.carriedSourceText(sf);
+    if (
+      !text.includes("WebAssembly") &&
+      !(
+        jsSource &&
+        (text.includes("transfer") || text.includes("resize") || text.includes("grow"))
+      ) &&
+      !text.includes("postMessage")
+    )
+      continue;
     let found = false;
+    let webAssembly = false;
+    // A read of the WebAssembly global: every memory it can grow detaches
+    // the buffers it handed out, so the program needs the registry armed.
+    // The API's own recognition covers the identifier, `globalThis` property
+    // and bracket spellings, and casts of the global object. Type positions
+    // (`WebAssembly.Memory` annotations) do not count.
+    const namesWebAssembly = (node: ts.Node): boolean => {
+      let expression: ts.Expression;
+      if (ts.isIdentifier(node)) {
+        const parent = node.parent;
+        if (
+          parent !== undefined &&
+          (ts.isQualifiedName(parent) ||
+            ts.isTypeReferenceNode(parent) ||
+            (ts.isPropertyAccessExpression(parent) && parent.name === node))
+        )
+          return false;
+        expression = node;
+      } else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        expression = node;
+      } else {
+        return false;
+      }
+      try {
+        return isWebAssemblyGlobal(lowerer, expression);
+      } catch {
+        return false;
+      }
+    };
+    /* A worker/port postMessage with a transfer list can detach an
+     * ArrayBuffer the program hands it. The call's own lowering arms the
+     * fact, but that runs in source order: a typed array callback lowered
+     * earlier (it is asked for its element reads when its call is lowered)
+     * keeps the non-mutable form. The transfer list is visible in the
+     * syntax, so settle the fact here, before any body lowers. A list of
+     * only MessagePorts, an empty list or no list leaves the unit out; a
+     * form this scan cannot prove empty is armed, which costs only this
+     * program's invariant metadata. */
+    const workerThreadsNames = new Map<string, string>();
+    for (const statement of sf.statements.nodes) {
+      if (ts.isImportDeclaration(statement)) {
+        const specifier = statement.moduleSpecifier;
+        if (
+          !ts.isStringLiteral(specifier) ||
+          (specifier.text !== "node:worker_threads" && specifier.text !== "worker_threads")
+        )
+          continue;
+        const clause = statement.importClause;
+        if (clause === undefined) continue;
+        if (clause.name !== undefined) workerThreadsNames.set(clause.name.text, "*");
+        const bindings = clause.namedBindings;
+        if (bindings === undefined) continue;
+        if (ts.isNamespaceImport(bindings)) {
+          workerThreadsNames.set(bindings.name.text, "*");
+          continue;
+        }
+        for (const element of bindings.elements.nodes)
+          workerThreadsNames.set(
+            element.name.text,
+            element.propertyName?.text ?? element.name.text,
+          );
+        continue;
+      }
+      if (!ts.isVariableStatement(statement)) continue;
+      for (const declaration of statement.declarationList.declarations.nodes) {
+        const initializer = declaration.initializer;
+        if (
+          initializer === undefined ||
+          !ts.isCallExpression(initializer) ||
+          !ts.isIdentifier(initializer.expression) ||
+          initializer.expression.text !== "require"
+        )
+          continue;
+        const argument = initializer.arguments.nodes[0];
+        if (
+          initializer.arguments.nodes.length !== 1 ||
+          argument === undefined ||
+          !ts.isStringLiteralLike(argument) ||
+          (argument.text !== "node:worker_threads" && argument.text !== "worker_threads")
+        )
+          continue;
+        if (ts.isIdentifier(declaration.name)) workerThreadsNames.set(declaration.name.text, "*");
+        else if (ts.isObjectBindingPattern(declaration.name))
+          for (const element of declaration.name.elements.nodes) {
+            if (!ts.isBindingElement(element) || !ts.isIdentifier(element.name)) continue;
+            const property = element.propertyName;
+            workerThreadsNames.set(
+              element.name.text,
+              property !== undefined && ts.isIdentifier(property)
+                ? property.text
+                : element.name.text,
+            );
+          }
+      }
+    }
+    const mayTransfer = (call: ts.CallExpression, listIndex: number): boolean => {
+      const list = call.arguments.nodes[listIndex];
+      if (list === undefined) return false;
+      if (list.kind === ts.SyntaxKind.NullKeyword) return false;
+      if (ts.isIdentifier(list) && list.text === "undefined") return false;
+      return !(ts.isArrayLiteralExpression(list) && list.elements.nodes.length === 0);
+    };
+    const transferListIndex = (callee: ts.Expression): number => {
+      const skip = (node: ts.Expression): ts.Expression => {
+        let current = node;
+        while (
+          ts.isParenthesizedExpression(current) ||
+          ts.isAsExpression(current) ||
+          ts.isNonNullExpression(current)
+        )
+          current = current.expression;
+        return current;
+      };
+      const target = skip(callee);
+      const workerThreadsBinding = (node: ts.Expression): string => {
+        if (ts.isIdentifier(node)) return workerThreadsNames.get(node.text) ?? "";
+        if (
+          ts.isCallExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === "require"
+        ) {
+          const argument = node.arguments.nodes[0];
+          if (
+            node.arguments.nodes.length === 1 &&
+            argument !== undefined &&
+            ts.isStringLiteralLike(argument)
+          )
+            return argument.text === "node:worker_threads" || argument.text === "worker_threads"
+              ? "*"
+              : "";
+        }
+        return "";
+      };
+      if (ts.isIdentifier(target))
+        return workerThreadsBinding(target) === "postMessageToThread" ? 2 : -1;
+      const name = ts.isPropertyAccessExpression(target)
+        ? target.name.text
+        : ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)
+          ? target.argumentExpression.text
+          : "";
+      const propertyReceiver = ts.isPropertyAccessExpression(target)
+        ? target.expression
+        : ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)
+          ? target.expression
+          : undefined;
+      if (name === "postMessage") return 1;
+      if (
+        name === "postMessageToThread" &&
+        propertyReceiver !== undefined &&
+        workerThreadsBinding(propertyReceiver) === "*"
+      )
+        return 2;
+      return -1;
+    };
     const visit = (node: ts.Node): void => {
       if (found) return;
-      if (ts.isPropertyAccessExpression(node)) {
-        // A WRITE to the member (`exports.grow = ...`) is not a buffer
-        // mutation and never reaches the read hook either.
-        const parent = node.parent;
-        const writeTarget =
-          parent !== undefined &&
-          ((ts.isBinaryExpression(parent) &&
-            parent.left.index === node.index &&
-            parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-            parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
-            ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
-              (parent.operator === ts.SyntaxKind.PlusPlusToken ||
-                parent.operator === ts.SyntaxKind.MinusMinusToken)));
-        if (!writeTarget && MUTABLE_BUFFER_MEMBERS.has(node.name.text)) found = true;
-      } else if (ts.isElementAccessExpression(node)) {
-        const key = node.argumentExpression;
-        if (ts.isStringLiteralLike(key) && MUTABLE_BUFFER_MEMBERS.has(key.text)) found = true;
-      } else if (
-        ts.isBinaryExpression(node) &&
-        node.operatorToken.kind === ts.SyntaxKind.InKeyword
-      ) {
-        const key = node.left;
-        if (ts.isStringLiteralLike(key) && MUTABLE_BUFFER_MEMBERS.has(key.text)) found = true;
+      /* A bound postMessage carries its transfer list to the later call, so
+       * any `x.postMessage.bind(...)` also links the buffer unit. */
+      if (ts.isCallExpression(node)) {
+        const listIndex = transferListIndex(node.expression);
+        if (listIndex >= 0 && mayTransfer(node, listIndex)) found = true;
+        else if (
+          ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === "bind" &&
+          transferListIndex(node.expression.expression) >= 0
+        )
+          found = true;
       }
+      if (jsSource) {
+        if (ts.isPropertyAccessExpression(node)) {
+          // A WRITE to the member (`exports.grow = ...`) is not a buffer
+          // mutation and never reaches the read hook either.
+          const parent = node.parent;
+          const writeTarget =
+            parent !== undefined &&
+            ((ts.isBinaryExpression(parent) &&
+              parent.left.index === node.index &&
+              parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+              parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+              ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
+                (parent.operator === ts.SyntaxKind.PlusPlusToken ||
+                  parent.operator === ts.SyntaxKind.MinusMinusToken)));
+          if (!writeTarget && MUTABLE_BUFFER_MEMBERS.has(node.name.text)) found = true;
+        } else if (ts.isElementAccessExpression(node)) {
+          const key = node.argumentExpression;
+          if (ts.isStringLiteralLike(key) && MUTABLE_BUFFER_MEMBERS.has(key.text)) found = true;
+        } else if (
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind === ts.SyntaxKind.InKeyword
+        ) {
+          const key = node.left;
+          if (ts.isStringLiteralLike(key) && MUTABLE_BUFFER_MEMBERS.has(key.text)) found = true;
+        }
+      }
+      if (!found && !webAssembly && namesWebAssembly(node)) webAssembly = true;
       if (!found) ts.forEachChild(node, visit);
     };
     visit(sf);
-    if (found) return true;
+    if (found || webAssembly) return true;
+  }
+  return false;
+}
+
+export function transferArgMayCarryBuffer(
+  lowerer: Lowerer,
+  transferArg: ts.Expression | undefined,
+): boolean {
+  if (transferArg === undefined) return false;
+  const skip = (node: ts.Expression): ts.Expression => {
+    let current = node;
+    while (
+      ts.isParenthesizedExpression(current) ||
+      ts.isAsExpression(current) ||
+      ts.isNonNullExpression(current)
+    )
+      current = current.expression;
+    return current;
+  };
+  const list = skip(transferArg);
+  if (list.kind === ts.SyntaxKind.NullKeyword) return false;
+  if (ts.isIdentifier(list) && list.text === "undefined") return false;
+  if (!ts.isArrayLiteralExpression(list)) return true;
+  for (const element of list.elements.nodes) {
+    const value = skip(element);
+    if (ts.isSpreadElement(value)) return true;
+    const symbol = lowerer.typeOf(value)?.getSymbol?.();
+    if (symbol === undefined || ts.symbolName(symbol) !== "MessagePort") return true;
   }
   return false;
 }

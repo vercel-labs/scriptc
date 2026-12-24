@@ -1,7 +1,25 @@
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 /* worker.performance: a worker thread's loop-utilization snapshot, published
  * by scr_perf_loop.c on each loop turn once the worker unit installs it. */
 SCR_TL void (*scr_context_publish_loop_metrics)(double loop_start_ms, double idle_ms) = NULL;
+
+/* The table is never NULL: before the dynamic object unit publishes its real
+ * entry points it points at no-ops. A checked-dynamic value can only be made
+ * by that unit's producers (the dyn constructors, JSON, an island boundary,
+ * an untyped value's native conversion), and its first allocation installs
+ * the real table, so a container holding one always calls the real release.
+ * A program with no dyn value never links the unit and never takes those
+ * paths. */
+static void scr_dyn_ops_no_release(ScrDyn *d) { (void)d; }
+static void scr_dyn_ops_no_release_v(void *d) { (void)d; }
+static void *scr_dyn_ops_no_retain_v(void *d) { return d; }
+static const ScrDynConsumerOps scr_dyn_consumer_ops_none = {
+    .release = scr_dyn_ops_no_release,
+    .release_v = scr_dyn_ops_no_release_v,
+    .retain_v = scr_dyn_ops_no_retain_v,
+};
+const ScrDynConsumerOps *scr_dyn_consumer_ops = &scr_dyn_consumer_ops_none;
 
 
 #ifdef SCR_WORKERS
@@ -22,11 +40,18 @@ static SCR_TL uint64_t scr_context_id;
  * worker points it at the flag its owner sets to terminate it (the owner
  * also raises the exception alert, so emitted polls take that slow path),
  * and a stopping context points it at a constant raised flag so every later
- * poll reinstalls the termination sentinel. It is never NULL. */
+ * poll reinstalls the termination sentinel. It is never NULL. The signal and
+ * the stopped flag share one thread-local block, so the poll's fast path
+ * takes one thread-local address lookup (a _tlv_get_addr call on Darwin)
+ * instead of one per variable. */
 static const atomic_bool scr_context_unsignaled = false;
 static const atomic_bool scr_context_raised = true;
-static SCR_TL const atomic_bool *scr_context_signal = &scr_context_unsignaled;
-static SCR_TL bool scr_context_stopped;
+static SCR_TL struct {
+  const atomic_bool *signal;
+  bool stopped;
+} scr_context_poll = {&scr_context_unsignaled, false};
+#define scr_context_signal (scr_context_poll.signal)
+#define scr_context_stopped (scr_context_poll.stopped)
 SCR_TL void (*scr_context_report_error)(void);
 SCR_TL bool scr_context_report_rejection;
 
@@ -325,6 +350,7 @@ bool scr_context_quiet(void) {
   return !scr_context_stopped && !scr_context_signaled();
 }
 
+
 void scr_context_stop(int code) {
   scr_context_stopped = true;
   scr_context_signal = &scr_context_raised;
@@ -387,18 +413,19 @@ ScrDyn *scr_worker_thread_name_current(void) {
 #endif
 
 /* ── native stack guard ─────────────────────────────────────────────────
- * Executables call scr_stack_guard_init on every context's thread before
- * compiled code runs; async fibers install their own guard on each switch
- * (scr_async.c). The guard itself is defined in scr_exception.c. Platforms
- * without a known stack extent keep the guard at zero, which leaves the
- * generated entry checks inert. */
+ * Executables and host-loop libraries call scr_stack_guard_init on the
+ * thread they run on before compiled code runs; async fibers install their
+ * own guard on each switch (scr_async.c). A library is entered on a host
+ * thread the runtime did not create, so it asks the thread library for that
+ * thread's stack; every other platform without a known stack extent keeps
+ * the guard at zero, which leaves the generated entry checks inert. */
 #if defined(__linux__) && !defined(SCR_LIB)
 #include <sys/auxv.h>
 #include <sys/resource.h>
-#elif defined(__APPLE__) && !defined(SCR_LIB)
+#elif defined(__APPLE__)
 #include <pthread.h>
 #endif
-#if defined(__linux__) && defined(SCR_WORKERS) && !defined(SCR_LIB)
+#if defined(__linux__) && (defined(SCR_WORKERS) || defined(SCR_LIB))
 #include <pthread.h>
 #endif
 
@@ -444,15 +471,29 @@ uintptr_t scr_stack_guard_get(void) { return scr_stack_guard; }
 #endif
 
 void scr_stack_guard_init(void) {
-#if defined(__APPLE__) && !defined(SCR_LIB)
+#if defined(__APPLE__)
 #ifdef SCR_STACK_GUARD_TSD
   (void)pthread_once(&scr_stack_guard_once, scr_stack_guard_key_init);
 #endif
+  /* Answers for the calling thread, the host's included: a library is
+   * entered on a thread the runtime did not create. */
   pthread_t self = pthread_self();
   uintptr_t high = (uintptr_t)pthread_get_stackaddr_np(self);
   size_t size = pthread_get_stacksize_np(self);
   if (high > size) SCR_STACK_GUARD_SET(scr_stack_guard_for(high - size, size));
-#elif defined(__linux__) && !defined(SCR_LIB)
+#elif defined(__linux__)
+#ifdef SCR_LIB
+  /* A library is entered on a host thread the runtime did not create, and
+   * that thread's own extent is the only description of its stack: the
+   * thread library answers it for the host's main thread too. */
+  pthread_attr_t attr;
+  void *low = NULL;
+  size_t size = 0;
+  if (pthread_getattr_np(pthread_self(), &attr) != 0) return;
+  if (pthread_attr_getstack(&attr, &low, &size) == 0 && low && size)
+    SCR_STACK_GUARD_SET(scr_stack_guard_for((uintptr_t)low, size));
+  pthread_attr_destroy(&attr);
+#else
 #ifdef SCR_WORKERS
   if (!scr_context_is_main()) {
     /* Worker threads: the thread library knows the exact extent. */
@@ -487,6 +528,7 @@ void scr_stack_guard_init(void) {
   if (page == 0 || (page & (page - 1)) != 0) page = 4096;
   high = (high + page - 1) & ~(page - 1);
   if (high > size) scr_stack_guard = scr_stack_guard_for(high - size, size);
+#endif /* SCR_LIB */
 #elif defined(_WIN32)
   /* The reserved extent of the running stack. The guard keeps the usual
    * reserve above the extent's low end, which is the room a trap or an
@@ -513,3 +555,52 @@ __attribute__((cold, noinline)) void scr_stack_overflow(void) {
   static const char text[] = "Maximum call stack size exceeded";
   scr_throw_error_msg(SCR_ERR_RANGE, text, sizeof text - 1);
 }
+
+/* ── host-loop libraries (profile_format 3) ──────────────────────────────
+ * The worker executable's stop contract, for a pump library: loop_shutdown
+ * asserts termination, unwinds suspended fibers through the compiler's
+ * terminate path without running JS catch/finally, then clears the sentinel
+ * so loop_init can reopen a fresh instance on the same thread. */
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP) && !defined(SCR_WORKERS)
+#include <stdatomic.h>
+
+static const atomic_bool scr_context_unsignaled = false;
+static const atomic_bool scr_context_raised = true;
+static SCR_TL bool scr_context_stopped;
+static SCR_TL const atomic_bool *scr_context_signal = &scr_context_unsignaled;
+
+void scr_context_stop(int code) {
+  scr_context_stopped = true;
+  scr_context_signal = &scr_context_raised;
+  scr_exit_code_note(code);
+  scr_exc_clear();
+  scr_exc_current_cell()->kind = SCR_EXC_TERMINATE;
+  scr_exc_cell_changed();
+}
+
+void scr_context_reset_stop(void) {
+  scr_context_stopped = false;
+  scr_context_signal = &scr_context_unsignaled;
+}
+
+bool scr_context_stopping(void) { return scr_context_stopped; }
+
+bool scr_context_quiet(void) {
+  return !scr_context_stopped && !atomic_load_explicit(scr_context_signal, memory_order_relaxed);
+}
+
+/* Reinstall the termination sentinel in the running fiber's cell. An await
+ * extraction or a body finish calls this before reading a dependency: a
+ * stopped shutdown resumes the body without settling the promise, and the
+ * body must unwind through the sentinel rather than trap on a pending
+ * await. */
+bool scr_context_checkpoint(void) {
+  if (!scr_context_stopped) return false;
+  if (scr_exc_current_cell()->kind != SCR_EXC_TERMINATE) {
+    scr_exc_clear();
+    scr_exc_current_cell()->kind = SCR_EXC_TERMINATE;
+    scr_exc_cell_changed();
+  }
+  return true;
+}
+#endif /* SCR_LIB && SCR_HOST_LOOP && !SCR_WORKERS */

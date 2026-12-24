@@ -107,8 +107,15 @@ beforeAll(async () => {
       srcDir,
       "-Wno-deprecated-declarations",
       "-Wl,--gc-sections",
+      /* SCRIPTC_FIXTURE_ASAN=1 builds the ownership cases under the sanitizer:
+       * the cached flag value's single owner and the four release paths. */
+      ...(process.env.SCRIPTC_FIXTURE_ASAN
+        ? ["-fsanitize=address", "-fno-omit-frame-pointer", "-DSCR_ASAN_CASES"]
+        : []),
     ],
-    libraries: ["-lm", "-lpthread"],
+    libraries: process.env.SCRIPTC_FIXTURE_ASAN
+      ? ["-lm", "-lpthread", "-fsanitize=address"]
+      : ["-lm", "-lpthread"],
   });
 });
 

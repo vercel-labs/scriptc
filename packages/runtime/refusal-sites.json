@@ -2143,12 +2143,6 @@
  },
  {
   "file": "scr_async_dyn.c",
-  "function": "scr_crypto_digest_call",
-  "message": "Unsupported WebCrypto digest algorithm or BufferSource",
-  "code": "SC2020"
- },
- {
-  "file": "scr_async_dyn.c",
   "function": "scr_crypto_subtle_method_fence",
   "message": "method",
   "code": "SC1090"
@@ -2391,6 +2385,12 @@
   "file": "scr_pki.c",
   "function": "sp_ed",
   "message": "",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_shared.c",
+  "function": "scr_wait_async_wake",
+  "message": "Atomics.waitAsync with a pending wait is not supported by this library target",
   "code": "SC2020"
  },
  {

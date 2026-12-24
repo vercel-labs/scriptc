@@ -1675,6 +1675,13 @@
       "status": "static"
     },
     {
+      "id": "node-builtin.fs.promisesOptions",
+      "kind": "node-builtin",
+      "name": "fs/promises option and flag forms",
+      "status": "static",
+      "note": "the option-bearing and deferred fs/promises spellings: open, watch, glob, chmod and truncate ladders, mkdir modes, realpath with a resolver, and the stat/lstat option forms"
+    },
+    {
       "id": "node-builtin.fs.readFileSync",
       "kind": "node-builtin",
       "name": "fs.readFileSync",
@@ -2758,6 +2765,13 @@
       "note": "the record and memoryUsage.rss() read live memory state; external and arrayBuffers are 0"
     },
     {
+      "id": "node-builtin.process.nextTickScheduling",
+      "kind": "node-builtin",
+      "name": "process.nextTick (scheduling)",
+      "status": "static",
+      "note": "process.nextTick resumption"
+    },
+    {
       "id": "node-builtin.process.pid",
       "kind": "node-builtin",
       "name": "process.pid",
@@ -3111,11 +3125,25 @@
       "note": "recognized module (bare and node:-prefixed specifiers)"
     },
     {
+      "id": "node-builtin.timers.hostClock",
+      "kind": "node-builtin",
+      "name": "timers (host-clock scheduling)",
+      "status": "static",
+      "note": "the node:timers surface the host loop owns: timeout and interval registration, clearing, ref/unref, disposal and the immediate handles"
+    },
+    {
       "id": "node-builtin.timers.promises",
       "kind": "node-builtin",
       "name": "timers/promises",
       "status": "static",
       "note": "recognized module (bare and node:-prefixed specifiers)"
+    },
+    {
+      "id": "node-builtin.timers.promises.hostClock",
+      "kind": "node-builtin",
+      "name": "timers/promises (host-clock scheduling)",
+      "status": "static",
+      "note": "the node:timers/promises surface: delay-only setTimeout, setImmediate and scheduler.wait/yield, with their value and signal forms"
     },
     {
       "id": "node-builtin.timers.promises.scheduler.wait",

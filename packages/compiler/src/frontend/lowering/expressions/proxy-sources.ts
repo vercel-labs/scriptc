@@ -201,7 +201,7 @@ export function proxyTaintedAssignmentSymbols(lowerer: Lowerer, sf: ts.SourceFil
   const revocable = new Set<ts.Symbol>();
   const identity = new Set<ts.Symbol>();
   const tainted = new Set<ts.Symbol>();
-  if (sf.text.includes("Proxy")) {
+  if (ts.sourceTextIncludes(sf, "Proxy")) {
     const symbolOf = (node: ts.Node): ts.Symbol | undefined =>
       lowerer.checker.getSymbolAtLocation(node) ?? undefined;
     const markTarget = (target: ts.Expression, shape: ProxyValueShape): void => {

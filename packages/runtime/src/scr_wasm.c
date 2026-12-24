@@ -27,9 +27,10 @@
  * guarded instance is created, on a per-thread alternate stack, chaining
  * to the previous handler for every other fault) moves the interrupted
  * context to a trampoline that traps the same way, so the handler itself
- * returns normally. Async fibers' stacks have no guard page of their own,
- * so the first export call on one protects the lowest page of its mapping
- * (scr_wasm_guard_fiber). An exception thrown by an import unwinds the
+ * returns normally. A fiber's stack mapping has the runtime's own guard page
+ * at its low end (scr_async.c), and the first export call on a fiber also
+ * protects the lowest page of the stack it runs on
+ * (scr_wasm_guard_fiber), so translated frames stop at a page either way. An exception thrown by an import unwinds the
  * translated frames the same way and propagates unchanged. Translated
  * frames own nothing, so abandoning them leaks nothing; the module's own
  * shadow stack pointer is not restored, exactly as in V8.
@@ -965,16 +966,17 @@ static void scr_wasm_forget_stack(uintptr_t low) {
   scr_wasm_guarded_stack = 0;
 }
 
-/* Async fibers run on native mappings without a guard page (compiled code
- * checks scr_stack_guard instead), so recursion in translated code there
- * would run past the mapping. The first export call on a fiber therefore
- * protects the lowest page of its mapping, which the fault handler then
- * reports as stack exhaustion. The fiber names its own stack
- * (scr_fiber_native_stack), which is right for every fiber size — an
- * ordinary 512 KiB stack and a module evaluation body's SCR_MODULE_STACK
- * alike. The page stays protected while the runtime reuses a pooled stack.
- * A stack the accessor does not name falls back to the guard arithmetic,
- * and a frame on the thread's own stack needs no page. */
+/* Translated code checks no stack guard, so recursion in it runs to the
+ * mapping's edge. The runtime's guard page ends the fiber's mapping (see
+ * scr_async.h), and the first export call on a fiber additionally protects
+ * the lowest page of the stack it runs on, so the fault lands one page
+ * early and the handler reports stack exhaustion rather than a memory
+ * access. The fiber names its own stack (scr_fiber_native_stack), which is
+ * right for every fiber size — an ordinary 512 KiB stack and a module
+ * evaluation body's SCR_MODULE_STACK alike. The page stays protected while
+ * the runtime reuses a pooled stack. A stack the accessor does not name
+ * falls back to the guard arithmetic, and a frame on the thread's own stack
+ * needs no page. */
 static void scr_wasm_guard_fiber(uintptr_t frame) {
   if (!scr_wasm_handler_installed) return;
   long page = sysconf(_SC_PAGESIZE);

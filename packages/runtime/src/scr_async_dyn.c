@@ -4269,45 +4269,6 @@ ScrPromise *scr_dyn_promise_any(const ScrDyn *entries, const ScrDyn *reader) {
   return scr_dyn_promise_combine(entries, reader, SCR_COMBINE_ANY);
 }
 
-/* The checked native WebCrypto digest entry keeps promise and ArrayBuffer results native. */
-static ScrDyn *scr_crypto_digest_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
-  (void)closure;
-  ScrPromise *promise = scr_promise_new();
-  ScrDyn *algorithm = argc ? args[0] : scr_dyn_undefined();
-  ScrDyn *name = algorithm->kind == SCR_DYN_OBJ ? scr_dyn_obj_read(algorithm, "name", 4) : scr_dyn_retain(algorithm);
-  ScrStr *text = name ? scr_dyn_string_coerce_js(name) : NULL;
-  scr_dyn_release(name);
-  ScrBytes *bytes = argc > 1 && args[1]->kind == SCR_DYN_BYTES ? scr_dyn_bytes_unbox(args[1]) : NULL;
-  if (!bytes && argc > 1 && scr_array_buffer_is(args[1])) bytes = scr_array_buffer_view(SCR_BYTES_U8, args[1], scr_dyn_undefined(), scr_dyn_undefined());
-  const char *native = NULL;
-  if (text) {
-    if (text->len == 7 && strncasecmp(text->data, "SHA-256", 7) == 0) native = "sha256";
-    else if (text->len == 5 && strncasecmp(text->data, "SHA-1", 5) == 0) native = "sha1";
-  }
-  if (!text || !bytes || !native) {
-    static const char message[] = "Unsupported WebCrypto digest algorithm or BufferSource";
-    if (!scr_exc_pending()) scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "SC2020");
-    scr_promise_reject_pending(promise);
-  } else {
-    ScrStr *alg = scr_str_new(native, strlen(native));
-    ScrCryptoHash *hash = scr_crypto_hash_new(alg);
-    scr_str_release(alg);
-    if (hash) {
-      /* update answers the hash it retained for chaining; the digest owns
-       * this one reference, so it lets go of it. */
-      ScrCryptoHash *updated = scr_crypto_hash_update_bytes(hash, bytes);
-      if (updated) scr_crypto_hash_release(updated);
-      ScrBytes *digest = scr_exc_pending() ? NULL : scr_crypto_hash_digest_buffer(hash);
-      scr_crypto_hash_release(hash);
-      if (digest) {
-        ScrDyn *buffer = scr_array_buffer_from_bytes(digest); scr_bytes_release(digest);
-        scr_promise_resolve_dyn(promise, buffer);
-      } else scr_promise_reject_pending(promise);
-    } else scr_promise_reject_pending(promise);
-  }
-  scr_str_release(text); scr_bytes_release(bytes);
-  ScrDyn *result = scr_dyn_new_promise(promise); scr_promise_release(promise); return result;
-}
 /* A SubtleCrypto method read as a value (`const { importKey } = subtle`, a
  * computed `subtle[name]`): Node answers the method function, and native
  * code keeps no receiver-bearing value, so this one carries Node's name and
@@ -4343,9 +4304,6 @@ static void scr_crypto_subtle_method(ScrDyn *subtle, const char *name, uint32_t 
 
 ScrDyn *scr_crypto_native(void) {
   ScrDyn *subtle = scr_dyn_new_obj();
-  scr_dyn_obj_set(subtle, "digest", 6, scr_dyn_new_func(scr_closure_new(NULL, 0), scr_crypto_digest_call, 2, "crypto.subtle.digest", "digest"));
-  /* The other methods answer Node's name and length; digest above keeps its
-   * working value, which the object has answered since before the rest. */
   static const struct {
     const char *name;
     uint32_t length;
@@ -5450,7 +5408,14 @@ double scr_process_listener_count(ScrStr *name) {
 #endif
   if (ipc) return count;
   if (scr_process_dyn_family(name)) return scr_process_dyn_listener_count(name);
+#ifdef SCR_LIB
+  /* Library mode admits no process event surface: the events unit is not
+   * linked, and a host-loop program cannot reach this path (process.on is
+   * refused at the allowlist). */
+  return 0;
+#else
   return scr_process_events_listener_count(name);
+#endif
 }
 
 ScrDyn *scr_process_listeners(ScrStr *name) {
@@ -5470,6 +5435,9 @@ ScrDyn *scr_process_listeners(ScrStr *name) {
 #endif
   if (ipc) return list;
   if (scr_process_dyn_family(name)) return scr_process_dyn_listeners(name);
+#ifdef SCR_LIB
+  return scr_dyn_new_arr();
+#endif
   ScrDyn *events = scr_process_events_listeners(name);
 #ifdef SCR_NODE_ISLANDS
   if (scr_pe_node) scr_process_fill_island_listeners(name, events);
@@ -5499,7 +5467,9 @@ void scr_process_remove_all_listeners(ScrStr *name) {
     scr_process_dyn_remove_all(name);
     return;
   }
+#ifndef SCR_LIB
   scr_process_events_remove_all(name);
+#endif
 }
 
 void scr_process_remove_all_listener_events(void) {
@@ -5509,7 +5479,9 @@ void scr_process_remove_all_listener_events(void) {
   // The IPC registries are native even when Node islands are loaded.
   if (scr_process_ipc_listener_hooks != NULL)
     scr_process_ipc_listener_hooks->remove_everything();
+#ifndef SCR_LIB
   scr_process_events_remove_everything();
+#endif
   scr_process_dyn_remove_everything();
 }
 

@@ -103,6 +103,7 @@ export interface EarlyExecutableNativeFeatures {
   /** The Proxy build of scr_json.c (scr_dyn_proxy.c). */
   nativeProxy?: boolean;
   fsBytesWrites?: boolean;
+  fspAsync?: boolean;
   strdecDyn?: boolean;
   processExtras?: boolean;
   /** Error-taking write completion callbacks: SCR_STREAM_WRITE_ERRORS. */

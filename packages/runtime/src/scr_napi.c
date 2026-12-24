@@ -3098,6 +3098,15 @@ static SCR_TL ScrNapiTypeTagEntry *scr_napi_type_tags;
  * The lists above stay the teardown order. */
 static SCR_TL ScrNapiIdentityIndex scr_napi_tag_index;
 static SCR_TL ScrNapiIdentityIndex scr_napi_wrap_index;
+
+#ifdef SCR_RC_AUDIT
+/* Test-only: the identity index's capacity, so a test can see that a rebuild
+ * after a large batch shrank to fit the live entries. */
+SCR_NAPI_EXPORT size_t scr_test_napi_identity_cap_get(void) {
+  return scr_napi_wrap_index.cap;
+}
+#endif
+
 static SCR_TL ScrNapiIdentityIndex scr_napi_weak_index;
 /* Buffer records by the storage they follow: a storage's disposal answers
  * its records without touching another buffer's. */

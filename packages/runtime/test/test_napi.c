@@ -1019,6 +1019,65 @@ static void check_every_weak_reference_to_one_target_clears(void) {
   close_env(env);
 }
 
+static void test_identity_index_shrinks(void) {
+  ScrNapiEnv *env = open_env();
+  if (env == NULL) return;
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope((napi_env)env, &scope) == napi_ok, "the shrinking batch's scope opens");
+  static int native_object;
+  napi_value objects[1024];
+  size_t made = 0;
+  for (size_t i = 0; i < 1024; i++) {
+    if (napi_create_object((napi_env)env, &objects[i]) != napi_ok) break;
+    if (napi_wrap((napi_env)env, objects[i], &native_object, buffer_wrap_finalize, NULL, NULL) !=
+        napi_ok)
+      break;
+    made++;
+  }
+  check(made == 1024, "a batch of 1024 wraps is made");
+  /* Remove all but 24 of them while the batch stays alive, so the rebuild sees
+   * a table that peaked for the batch and now holds a handful of entries. */
+  for (size_t i = 0; i < made - 24; i++) {
+    void *data = NULL;
+    if (napi_remove_wrap((napi_env)env, objects[i], &data) != napi_ok) break;
+  }
+  check(scr_test_napi_identity_cap_get() <= 256,
+        "the index shrinks to fit the live entries after a large batch");
+  napi_close_handle_scope((napi_env)env, scope);
+}
+
+static int buf_batch_finalized = 0;
+static void buf_batch_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  buf_batch_finalized++;
+}
+
+static void check_external_buffer_batch(void) {
+  ScrNapiEnv *env = open_env();
+  if (env == NULL) return;
+  enum { COUNT = 512 };
+  static unsigned char memory[COUNT][8];
+  napi_handle_scope scope = NULL;
+  check(napi_open_handle_scope((napi_env)env, &scope) == napi_ok, "the buffer batch's scope opens");
+  size_t made = 0;
+  for (size_t i = 0; i < COUNT; i++) {
+    napi_value ab = NULL;
+    if (napi_create_external_arraybuffer((napi_env)env, memory[i], sizeof memory[i],
+                                         buf_batch_finalize, NULL, &ab) != napi_ok)
+      break;
+    made++;
+  }
+  check(made == COUNT, "every external ArrayBuffer of the batch is created");
+  buf_batch_finalized = 0;
+  scr_test_napi_counters_reset();
+  napi_close_handle_scope((napi_env)env, scope);
+  check(buf_batch_finalized == (int)COUNT, "every external buffer's finalizer runs once");
+  check(scr_test_napi_identity_probes_get() < (unsigned long long)COUNT * 16,
+        "the batch's disposal costs a bounded number of index probes per buffer");
+}
+
 int main(int argc, char **argv) {
   /* A single check group, so a test names the behavior it covers. */
   const char *only = argc > 1 ? argv[1] : NULL;
@@ -1035,6 +1094,8 @@ int main(int argc, char **argv) {
   if (only == NULL || strcmp(only, "wraprefgone") == 0) check_wrap_reference_after_box_dies();
   if (only == NULL || strcmp(only, "finbucket") == 0) check_added_finalizer_leaves_bucket();
   if (only == NULL || strcmp(only, "properties") == 0) check_property_reads_stay_live();
+  if (only == NULL || strcmp(only, "bufbatch") == 0) check_external_buffer_batch();
+  if (only == NULL || strcmp(only, "shrinkidx") == 0) test_identity_index_shrinks();
   if (only == NULL || strcmp(only, "chain") == 0) check_queued_value_clears_weak_reference();
   if (only == NULL || strcmp(only, "peerref") == 0) check_finalizer_cannot_revive_peer();
   if (only == NULL || strcmp(only, "batch") == 0) check_batch_teardown_is_by_identity();

@@ -800,13 +800,31 @@ static void sf_any_add_source(SfSignal *out, SfSignal *source) {
   source->dependents_tail = d;
 }
 
+static SfSignal *sf_any_source_of(const ScrDyn *value, size_t index);
+
+static bool sf_any_object(const ScrDyn *value) {
+  switch (value->kind) {
+  case SCR_DYN_OBJ:
+  case SCR_DYN_ARR:
+  case SCR_DYN_FUNC:
+  case SCR_DYN_HANDLE:
+  case SCR_DYN_TYPED_REF:
+  case SCR_DYN_PROMISE:
+  case SCR_DYN_BYTES:
+  case SCR_DYN_PROXY:
+    return true;
+  default:
+    return false;
+  }
+}
+
 /* AbortSignal.any's `signals` sequence: an array (or a materialized
  * typed-ref array) is taken as it is; a typed array and the native
- * collections (Set, Map) drain in iteration order; a user iterable keeps
- * the SC2020 refusal new Blob's sources do; primitives (strings included),
- * null, undefined, a DataView, the ArrayBuffer objects and other
- * non-iterables throw Node's sequence TypeError. +1 array, or NULL with
- * the exception pending. */
+ * collections (Set, Map) drain in iteration order; another object with an
+ * iterator is stepped in iteration order and each value checked as it is
+ * read; primitives (strings included), null, undefined, a DataView, the
+ * ArrayBuffer objects and other non-iterables throw Node's sequence
+ * TypeError. +1 array, or NULL with the exception pending. */
 static ScrDyn *sf_any_signal_list(const ScrDyn *signals) {
   if (signals != NULL && signals->kind == SCR_DYN_ARR)
     return scr_dyn_retain((ScrDyn *)signals);
@@ -833,12 +851,60 @@ static ScrDyn *sf_any_signal_list(const ScrDyn *signals) {
                    signals->kind == SCR_DYN_NUM || signals->kind == SCR_DYN_STR ||
                    signals->kind == SCR_DYN_BIGINT || signals->kind == SCR_DYN_SYMBOL;
   if (!primitive) {
-    ScrDyn *iterator = scr_dyn_iterator_optional(signals);
+    ScrDyn *next = NULL;
+    ScrDyn *iterator = scr_dyn_sequence_iterator(signals, &next);
     if (iterator) {
+      ScrDyn *out = scr_dyn_new_arr();
+      bool done = false;
+      size_t index = 0;
+      while (!done) {
+        ScrDyn *value;
+        if (scr_dyn_iterator_can_step(iterator, next)) {
+          value = scr_dyn_iterator_step(iterator);
+          if (!value) goto iterator_fail;
+          done = scr_dyn_iterator_step_done(iterator);
+        } else {
+          scr_dyn_this_push_dyn(iterator);
+          ScrDyn *raw = scr_dyn_call(next, NULL, 0, "iterator.next");
+          scr_dyn_this_pop();
+          if (!raw) goto iterator_fail;
+          if (!sf_any_object(raw)) {
+            scr_dyn_release(raw);
+            scr_dyn_release(out);
+            scr_dyn_release(next);
+            scr_dyn_release(iterator);
+            goto not_a_sequence;
+          }
+          ScrDyn *finished = scr_dyn_iterator_result_get(raw, "done", 4);
+          if (!finished) {
+            scr_dyn_release(raw);
+            goto iterator_fail;
+          }
+          done = scr_dyn_truthy(finished);
+          scr_dyn_release(finished);
+          value = done ? scr_dyn_retain(scr_dyn_undefined())
+                       : scr_dyn_iterator_result_get(raw, "value", 5);
+          scr_dyn_release(raw);
+          if (!value) goto iterator_fail;
+        }
+        if (!done) {
+          if (!sf_any_source_of(value, index)) {
+            scr_dyn_release(value);
+            goto iterator_fail;
+          }
+          scr_dyn_arr_push(out, value);
+          index++;
+        } else {
+          scr_dyn_release(value);
+        }
+      }
+      scr_dyn_release(next);
       scr_dyn_release(iterator);
-      static const char message[] =
-          "AbortSignal.any over this iterable has no lowering; pass an array";
-      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+      return out;
+iterator_fail:
+      scr_dyn_release(out);
+      scr_dyn_release(next);
+      scr_dyn_release(iterator);
       return NULL;
     }
     if (scr_exc_pending()) return NULL;

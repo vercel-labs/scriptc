@@ -93,6 +93,16 @@ function runtimeParameterCount(parameters: readonly ts.ParameterDeclaration[]): 
   );
 }
 
+const classvalAnswers = new WeakMap<
+  ShapeRegistry,
+  {
+    shapesRevision: number;
+    unionsRevision: number;
+    unions: UnionRegistry;
+    answers: Map<string, boolean>;
+  }
+>();
+
 export function jsTypeHoldsClassval(
   type: IrType,
   shapes: ShapeRegistry,
@@ -100,6 +110,38 @@ export function jsTypeHoldsClassval(
   seenShapes = new Set<string>(),
   seenUnions = new Set<string>(),
 ): boolean {
+  const fresh = seenShapes.size === 0 && seenUnions.size === 0;
+  const cacheKey =
+    fresh && type.kind === "record"
+      ? `s:${type.shapeId}`
+      : fresh && type.kind === "union"
+        ? `u:${type.unionId}`
+        : null;
+  let answers: Map<string, boolean> | null = null;
+  if (cacheKey !== null) {
+    let cache = classvalAnswers.get(shapes);
+    if (
+      cache === undefined ||
+      cache.shapesRevision !== shapes.revision ||
+      cache.unionsRevision !== unions.revision ||
+      cache.unions !== unions
+    ) {
+      cache = {
+        shapesRevision: shapes.revision,
+        unionsRevision: unions.revision,
+        unions,
+        answers: new Map(),
+      };
+      classvalAnswers.set(shapes, cache);
+    }
+    answers = cache.answers;
+    const cached = answers.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
+  const keep = (answer: boolean): boolean => {
+    if (cacheKey !== null && answers !== null) answers.set(cacheKey, answer);
+    return answer;
+  };
   switch (type.kind) {
     case "classval":
       return true;
@@ -115,23 +157,23 @@ export function jsTypeHoldsClassval(
     case "union": {
       if (seenUnions.has(type.unionId)) return false;
       seenUnions.add(type.unionId);
-      return (
+      return keep(
         unions
           .get(type.unionId)
           ?.arms.some((arm) => jsTypeHoldsClassval(arm, shapes, unions, seenShapes, seenUnions)) ===
-        true
+          true,
       );
     }
     case "record": {
       if (seenShapes.has(type.shapeId)) return false;
       seenShapes.add(type.shapeId);
       const shape = shapes.get(type.shapeId);
-      return (
+      return keep(
         shape?.fields.some((field) =>
           jsTypeHoldsClassval(field.type, shapes, unions, seenShapes, seenUnions),
         ) === true ||
-        (shape?.indexValue !== undefined &&
-          jsTypeHoldsClassval(shape.indexValue, shapes, unions, seenShapes, seenUnions))
+          (shape?.indexValue !== undefined &&
+            jsTypeHoldsClassval(shape.indexValue, shapes, unions, seenShapes, seenUnions)),
       );
     }
     default:

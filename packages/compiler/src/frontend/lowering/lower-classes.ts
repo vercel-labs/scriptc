@@ -17316,7 +17316,15 @@ export function reflectedClassTargets(lowerer: Lowerer): {
         for (const signature of lowerer.checker.getConstructSignatures(type)) {
           const instance = lowerer.checker.getReturnTypeOfSignature(signature).getSymbol();
           if (instance === undefined) continue;
-          symbols.add(instance);
+          /* Only a symbol that IS a class joins the census. A named interface
+           * used as a record is not one: a factory typed as a structural
+           * constructor over it can answer a real JS class, and counting the
+           * interface as a known class let the ordinary static call read
+           * collected fields and skip the table a program wrapped through
+           * Object.assign. Any other answer leaves the class with its live
+           * table, which is the base's behaviour. */
+          if ((instance.flags & ts.SymbolFlags.Class) !== 0) symbols.add(instance);
+          else unjudged = true;
           named = true;
         }
         if (!named) unjudged = true;

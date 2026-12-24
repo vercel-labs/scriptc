@@ -79,6 +79,46 @@ static void typed_view_accessor_refresh_frees_the_fresh_accessor(void) {
   scr_str_release(source);
 }
 
+/* A program installs a configurable getter over a native symbol field through
+ * defineProperty. The refresh rebuilds the native data entry; the program's
+ * accessor must keep its slot (its marker says a program defined it) and the
+ * replaced pair must not leak. */
+static ScrDyn *symbol_field_view_materialize(void *value) {
+  (void)value;
+  ScrDyn *view = scr_dyn_new_obj();
+  scr_dyn_obj_set(view, "value", 5, scr_dyn_new_num(7));
+  return view;
+}
+
+static void typed_view_keeps_a_program_accessor_over_a_native_field(void) {
+  ScrStr *source = S("native identity");
+  ScrDyn *capsule = scr_dyn_new_typed_ref(source, view_retain, view_release, "test", 4,
+                                          symbol_field_view_materialize, NULL);
+  ScrDyn *first = scr_dyn_typed_ref_materialize(capsule);
+  check(first->kind == SCR_DYN_OBJ, "the symbol-field view begins valid");
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  scr_dyn_obj_set(descriptor, "get", 3, scr_dyn_new_obj());
+  ScrStr *name = scr_str_new("value", 5);
+  ScrDyn *key = scr_dyn_new_str(name);
+  scr_dyn_release(scr_dyn_define_property(first, key, descriptor));
+  scr_dyn_release(key);
+  scr_dyn_release(descriptor);
+  for (int i = 0; i < 3; i++) {
+    ScrDyn *next = scr_dyn_typed_ref_materialize(capsule);
+    check(next == first, "the symbol-field refresh keeps the view's identity");
+    scr_dyn_release(next);
+    ScrDyn *kept = scr_dyn_obj_accessor_fn(first, "value", 5, false);
+    check(kept->kind != SCR_DYN_UNDEF,
+          "a refresh keeps the accessor the program defined over the native field");
+    scr_dyn_release(kept);
+  }
+  scr_str_release(name);
+  scr_dyn_release(first);
+  scr_dyn_release(capsule);
+  scr_str_release(source);
+}
+
 static void typed_view_failure_tests(void) {
   ScrStr *source = S("native identity");
   ScrDyn *capsule = scr_dyn_new_typed_ref(source, view_retain, view_release,
@@ -1831,6 +1871,7 @@ int main(void) {
   json_callback_tests();
   typed_view_failure_tests();
   typed_view_accessor_refresh_frees_the_fresh_accessor();
+  typed_view_keeps_a_program_accessor_over_a_native_field();
   live_array_ref_tests();
   live_record_ref_tests();
   symbol_view_descriptor_refresh_tests();

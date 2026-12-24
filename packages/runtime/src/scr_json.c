@@ -9344,10 +9344,24 @@ static void scr_typed_ref_view_keep_own(
                                     ? scr_dyn_obj_get(fresh->v.arr.properties,
                                                       entry->key, entry->key_len)
                                     : NULL);
-    if (have) continue;
     ScrStr *name = scr_str_new(entry->key, entry->key_len);
     ScrDyn *key = scr_dyn_new_str(name);
     ScrDyn *descriptor = scr_dyn_own_descriptor(from, name);
+    /* A cached ACCESSOR keeps its descriptor even when the fresh view has the
+     * key: the native storage holds a data entry there (a class's native symbol
+     * field), and taking that entry's value would drop the getter, so the copy
+     * would expose a stale value without running it. Native values are
+     * refreshed for cached data descriptors only. */
+    /* Only an accessor a PROGRAM defined through the view keeps its slot over
+     * the fresh native entry; the view's own synthesised accessors describe
+     * the native value and must follow it. */
+    bool accessor = entry->accessor && entry->program_accessor;
+    if (have && !accessor) {
+      scr_dyn_release(descriptor);
+      scr_dyn_release(key);
+      scr_str_release(name);
+      continue;
+    }
     /* Carry only a property the query describes: an entry it answers
      * undefined for -- a synthesized accessor answering a class member
      * through the view, for one -- has no descriptor to define. */
@@ -18550,13 +18564,24 @@ ScrDyn *scr_dyn_define_property_impl(ScrDyn *target, ScrDyn *key, ScrDyn *descri
       scr_dyn_release(old);
     }
     prior->accessor = accessor;
+    /* A program's own accessor descriptor is marked: a typed view's refresh
+     * keeps it over the fresh native data entry. */
+    if (accessor && (get != NULL || set != NULL)) prior->program_accessor = true;
     prior->writable = writable;
     prior->enumerable = enumerable;
     prior->configurable = configurable;
   } else {
     scr_dyn_obj_set(target, name->data, name->len, scr_dyn_retain(value ? value : scr_dyn_undefined()));
     ScrDynEntry *entry = scr_dyn_entry(target, name);
+    /* scr_dyn_obj_set can find an entry an earlier definition left: its
+     * getter/setter pair is replaced below, so release it here or the pair
+     * leaks on every redefine of an accessor. */
+    scr_dyn_release(entry->getter);
+    scr_dyn_release(entry->setter);
+    entry->getter = NULL;
+    entry->setter = NULL;
     entry->accessor = accessor;
+    if (accessor && (get != NULL || set != NULL)) entry->program_accessor = true;
     if (get && get->kind != SCR_DYN_UNDEF) entry->getter = scr_dyn_retain(get);
     if (set && set->kind != SCR_DYN_UNDEF) entry->setter = scr_dyn_retain(set);
     entry->writable = writable;

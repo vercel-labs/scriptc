@@ -1213,9 +1213,10 @@ export function analyzeIntegerRangeFacts(
 }
 /** Ranges of the integer expressions inside one loop, on the assumption that
  * the accesses named by `inBounds` cannot answer NaN (their element range is
- * the value's). Locals the loop declares and writes once with an initializer
- * are substituted by that initializer; `entry` carries the loop-entry range
- * of every other binding, the counter above all.
+ * the value's). A local the loop declares once with an initializer the body
+ * always runs is substituted by that initializer, and nothing may write it
+ * anywhere else in the loop; `entry` carries the loop-entry range of every
+ * other binding, the counter above all.
  *
  * Loop versioning uses it to re-prove a loop whose accesses its first guard
  * already bounded: an index such as `at = (v % 100) * 4 + i` gets its range
@@ -1245,32 +1246,37 @@ export function analyzeLoopSubtreeRanges(
   } = {},
 ): IntegerRanges {
   const { budget = 400, proven } = options;
-  // Locals with exactly one write, a varDecl initializer inside the loop.
+  // Locals with exactly one write, a varDecl initializer the loop body always
+  // runs. `excluded` holds every local some other write reaches.
   const single = new Map<string, IrExpr>();
   const excluded = new Set<string>();
   const drop = (id: string): void => {
     single.delete(id);
     excluded.add(id);
   };
-  const noteStmt = (s: IrStmt): void => {
-    if (s.kind === "varDecl") {
-      const local = locals.get(s.localId);
-      // A boxed or TDZ binding has no value the initializer alone describes.
-      if (
-        s.init &&
-        local &&
-        !local.boxed &&
-        !local.tdz &&
-        !excluded.has(s.localId) &&
-        !single.has(s.localId)
-      )
-        single.set(s.localId, s.init);
-      else drop(s.localId);
-    } else if (s.kind === "assign" || s.kind === "forOf") drop(s.localId);
-    else if (s.kind === "tryCatch" && s.catchLocalId) drop(s.catchLocalId);
+  // A declaration the body always reaches can stand for the local's value: a
+  // statement of the loop body itself, or of a plain block in that chain.
+  // One under a branch or a nested loop runs on some passes only, and its
+  // local is read only where it did.
+  const declared = new Set<IrStmt & { kind: "varDecl" }>();
+  const mark = (s: IrStmt): void => {
+    if (s.kind === "varDecl") declared.add(s);
+    else if (s.kind === "block") for (const child of s.body) mark(child);
   };
+  for (const statement of loop.kind === "for" || loop.kind === "while" ? loop.body : [])
+    mark(statement);
   const noteExpr = (e: IrExpr): void => {
     if (e.kind === "assignExpr" || e.kind === "incDec") drop(e.localId);
+  };
+  // Every other write under the loop changes the local's value, however deep
+  // it sits: the initializer or an operand of a statement, an `if` branch, a
+  // nested block or loop, even the loop header. Substituting the initializer
+  // for a value the loop has since replaced would give a range that is too
+  // narrow, and a range too narrow proves an access in bounds that is not.
+  const noteStmt = (s: IrStmt): void => {
+    if (s.kind === "varDecl" && declared.has(s)) return;
+    if (s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") drop(s.localId);
+    else if (s.kind === "tryCatch" && s.catchLocalId) drop(s.catchLocalId);
   };
   const collectExpr = (e: IrExpr): boolean => {
     noteExpr(e);
@@ -1283,6 +1289,29 @@ export function analyzeLoopSubtreeRanges(
     return everyStmtChild(s, collectExpr, collectStmt);
   };
   everyStmtChild(loop, collectExpr, collectStmt);
+  // A declaration stands for the local's value only while it is the local's
+  // only write. A second one in the body the loop always runs writes it
+  // again, and whichever ran last decides: the earlier initializer's range is
+  // too narrow for the reads after the later declaration, and the later one's
+  // is too narrow for the reads between them. The range of either alone would
+  // prove an access in bounds that is not.
+  const substituted = new Set<string>();
+  for (const declaration of declared) {
+    const id = declaration.localId;
+    const local = locals.get(id);
+    // A boxed or TDZ binding has no value the initializer alone describes.
+    if (
+      declaration.init &&
+      local &&
+      !local.boxed &&
+      !local.tdz &&
+      !excluded.has(id) &&
+      !substituted.has(id)
+    ) {
+      single.set(id, declaration.init);
+      substituted.add(id);
+    } else drop(id);
+  }
 
   const memo = new Map<IrExpr, IntegerRange | null>();
   const resolving = new Set<string>();

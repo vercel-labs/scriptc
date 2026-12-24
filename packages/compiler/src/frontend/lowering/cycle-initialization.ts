@@ -244,10 +244,13 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
       // the ones this class's fields read, never every binding of the entry:
       // that would put each one on every class that names the entry, and N
       // cyclic bindings with N classes then hold N² checks.
-      const group =
-        typeof identity === "string" ? info.symbolFieldBindings?.get(identity) : undefined;
-      const declared: readonly ts.Symbol[] =
-        group !== undefined ? symbolFieldBindingSymbols(group) : [identity];
+      let declared: readonly ts.Symbol[];
+      if (typeof identity === "string") {
+        const group = info.symbolFieldBindings?.get(identity);
+        declared = group !== undefined ? symbolFieldBindingSymbols(group) : [];
+      } else {
+        declared = [identity];
+      }
       for (const symbol of declared) {
         const global = lowerer.globalsBySymbol.get(symbol);
         if (global === undefined) continue;

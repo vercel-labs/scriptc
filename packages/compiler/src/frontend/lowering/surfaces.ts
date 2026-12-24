@@ -5110,9 +5110,9 @@ export function stdlibMemberFence(lowerer: Lowerer, access: ts.PropertyAccessExp
       "and Intl.DateTimeFormat objects with format(), the toLocaleString(), " +
       "toLocaleDateString() and toLocaleTimeString() forms with a locale and options (the " +
       "default locale, or one string tag validated and negotiated as Node does), " +
-      "Intl.NumberFormat's resolvedOptions(), and Intl.Segmenter over a locale list or " +
-      "options (grapheme, word and sentence granularity, with resolvedOptions()); " +
-      "DateTimeFormat/ListFormat resolvedOptions, supportedLocalesOf and the remaining Intl " +
+      "Intl.NumberFormat's and Intl.ListFormat's resolvedOptions(), and Intl.Segmenter over a " +
+      "locale list or options (grapheme, word and sentence granularity, with resolvedOptions()); " +
+      "DateTimeFormat resolvedOptions, supportedLocalesOf and the remaining Intl " +
       "constructors remain unsupported";
   } else if (container === "Object" && member === "assign") {
     hint =

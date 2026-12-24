@@ -139,6 +139,44 @@ const main = async () => {
       server.close(() => resolve());
     });
   });
+  await new Promise((resolve) => {
+    const server = net.createServer();
+    server.on("listening", () => { console.log("trailing undefined listening"); server.close(() => resolve()); });
+    listenThree(server, 0, () => console.log("trailing undefined callback"), undefined);
+  });
+  await new Promise((resolve) => {
+    const server = net.createServer();
+    server.on("listening", () => { console.log("direct trailing undefined listening"); server.close(() => resolve()); });
+    server.listen(0, () => console.log("direct trailing undefined callback"), undefined);
+  });
+  await new Promise((resolve) => {
+    const server = net.createServer();
+    let fired = "";
+    server.on("listening", () => { fired = "listening"; });
+    server.on("error", () => { fired = "error"; });
+    try { listenWith(server, { port: 0, backlog: { valueOf() { throw new Error("boom"); } } }, () => { fired = "callback"; }); }
+    catch (e) { console.log("backlog caught", e.name, e.message); }
+    setTimeout(() => { console.log("backlog fired", JSON.stringify(fired)); resolve(); }, 20);
+  });
+  await new Promise((resolve) => {
+    const server = net.createServer();
+    let fired = "";
+    server.on("listening", () => { fired = "listening"; });
+    const arg = { valueOf() { throw new Error("arg boom"); } };
+    try { listenThree(server, 0, arg, undefined); }
+    catch (e) { console.log("backlog arg caught", e.name, e.message); }
+    setTimeout(() => { console.log("backlog arg fired", JSON.stringify(fired)); resolve(); }, 20);
+  });
+  await new Promise((resolve) => {
+    const server = net.createServer();
+    const options = Object.assign(Object.create({ host: "127.0.0.1" }), { port: 0 });
+    listenWith(server, options, () => { const info = server.address(); console.log("inherited host", info.family, info.address, info.port > 0); server.close(() => resolve()); });
+  });
+  await new Promise((resolve) => {
+    const server = net.createServer();
+    const options = { port: 0, get host() { return "127.0.0.1"; } };
+    listenWith(server, options, () => { const info = server.address(); console.log("getter host", info.family, info.address, info.port > 0); server.close(() => resolve()); });
+  });
   console.log("done");
 };
 main();

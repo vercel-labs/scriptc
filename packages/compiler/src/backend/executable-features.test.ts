@@ -111,4 +111,17 @@ describe("the link features of a program", () => {
       events: true,
     });
   });
+
+  test("a Windows async program links the event-target unit the perf timeline calls", () => {
+    // scr_perf.c rides the async unit and registers timeline listeners
+    // through scr_et_*; util's text styling links the async unit with no
+    // event-target fact of its own. COFF keeps the callers, so the pack link
+    // needs the unit and the units eventTarget requires.
+    const mod = holding({ kind: "http2Session" });
+    const elf = executableLinkFeatures(mod);
+    expect(elf.dynAsync).toBe(true);
+    expect(elf.eventTarget).toBeUndefined();
+    const coff = executableLinkFeatures(mod, false, false, true);
+    expect(coff).toMatchObject({ dynAsync: true, eventTarget: true, emitter: true, symbol: true });
+  });
 });

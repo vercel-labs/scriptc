@@ -30,6 +30,10 @@ const ALLOWED = new Map<string, string>([
     "node:test's diagnostics-channel table (the unit links only for node:test)",
   ],
   [
+    "scr_dyn_builtin_methods.c:bm_install_function_members_hook",
+    "the hook the core function-member read consults before the program's first static Function.prototype value interns it: one pointer store, and the function it names is in the same unit",
+  ],
+  [
     "scr_dyn_collections.c:scr_dyn_collection_install_proto_hook",
     "the JS object model's collection prototype hook",
   ],
@@ -76,10 +80,22 @@ const ALLOWED = new Map<string, string>([
     "scr_node_island_handle.c:nh_install",
     "the island's dynamic handle ops and promise-subscribe entry",
   ],
+  [
+    "scr_readline.c:scr_readline_install_stream_hooks",
+    "the readline unit's stream-bridge hooks: each store is guarded by a weak reference, so a program without the stream unit pays nothing and nothing is dragged in",
+  ],
+  [
+    "scr_readline_tty.c:scr_readline_tty_install_stream_hook",
+    "the keypress arm of that bridge, guarded the same way",
+  ],
   ["scr_stream_iterator.c:scr_stream_iterator_install", "the stream async-iterator dispatch hook"],
   ["scr_stream_pipe_events.c:scr_stream_pipe_events_install", "the stream pipe-event table"],
   ["scr_symbol.c:scr_sym_event_install", "the symbol registry's event table"],
   ["scr_text_pages.c:scr_text_large_pages", "process state only: the large-page text segment"],
+  [
+    "scr_urlpattern.c:ws_ops_install",
+    "the URLPattern handle ops for a library build that never emits the per-context install call: one table store in the unit that owns the table",
+  ],
   [
     "scr_webcrypto.c:scr_wc_install_key_object_hooks",
     "the WebCrypto key-object hooks (the unit links only with WebCrypto)",

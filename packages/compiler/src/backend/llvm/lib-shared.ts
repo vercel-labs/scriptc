@@ -69,7 +69,6 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "http.reqH2StreamOrThrow": "scr_http_req_h2_stream_or_throw",
   "http.resH2StreamOrThrow": "scr_http_res_h2_stream_or_throw",
   "intl.segmenterNew": "scr_intl_segmenter_new",
-  "intl.segmenterRefusing": "scr_intl_segmenter_refusing",
   "icu.numFormatDefault": "scr_intl_num_format_default",
   "icu.i18nSupport": "scr_intl_i18n_support",
   "icu.dateLocaleString": "scr_intl_date_locale_string",

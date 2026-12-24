@@ -17384,21 +17384,23 @@ export function reflectedClassTargets(lowerer: Lowerer): {
    * its static calls read the collected method past the wrapper. The walk visits
    * each implementation file once, like the other whole-program censuses. */
   const reflectionCallMember = (callee: ts.Expression): string | null => {
-    let access: ts.Expression = callee;
-    while (ts.isParenthesizedExpression(access)) access = access.expression;
-    let name: string | null = null;
-    let base: ts.Expression | null = null;
-    if (ts.isPropertyAccessExpression(access)) {
-      name = access.name.text;
-      base = access.expression;
+    let expr: ts.Expression = callee;
+    while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+    let access: ts.PropertyAccessExpression | ts.ElementAccessExpression;
+    let name: string;
+    let base: ts.Expression;
+    if (ts.isPropertyAccessExpression(expr)) {
+      access = expr;
+      name = expr.name.text;
+      base = expr.expression;
     } else if (
-      ts.isElementAccessExpression(access) &&
-      ts.isStringLiteralLike(access.argumentExpression)
+      ts.isElementAccessExpression(expr) &&
+      ts.isStringLiteralLike(expr.argumentExpression)
     ) {
-      name = access.argumentExpression.text;
-      base = access.expression;
-    }
-    if (name === null || base === null) return null;
+      access = expr;
+      name = expr.argumentExpression.text;
+      base = expr.expression;
+    } else return null;
     if (lowerer.chainBlocked(access)) return null;
     if (name === "deleteProperty") return lowerer.isStdlibGlobal(base, "Reflect") ? name : null;
     if (name === "assign" || name === "defineProperty" || name === "defineProperties")

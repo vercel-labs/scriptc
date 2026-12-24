@@ -162,6 +162,16 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
     case "tls.connectCb":
       if (args[3] !== undefined) host.toHeap(args[3]);
       return finishRuntimeCall(host, e, "scr_tls_connect_dyn", [...a.slice(0, 3), a[3] ?? ptr()]);
+    case "tls.connectCtx":
+    case "tls.connectCtxCb":
+      if (args[4] !== undefined) host.toHeap(args[4]);
+      return finishRuntimeCall(host, e, "scr_tls_connect_dyn_ctx", [
+        a[0]!,
+        a[1]!,
+        a[2]!,
+        a[4] ?? ptr(),
+        a[3]!,
+      ]);
     case "tls.connectPath": {
       // The slot holds the callback, or a dyn undefined for the form
       // without one (the C side takes a null closure then).
@@ -171,6 +181,26 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
         a[0]!,
         a[1]!,
         hasCb ? a[2]! : ptr(),
+      ]);
+    }
+    case "tls.connectPathCtx": {
+      const hasCb = args[3] !== undefined && e.args[3]!.type.kind === "func";
+      if (hasCb) host.toHeap(args[3]!);
+      return finishRuntimeCall(host, e, "scr_tls_connect_path_ctx", [
+        a[0]!,
+        a[1]!,
+        a[2]!,
+        hasCb ? a[3]! : ptr(),
+      ]);
+    }
+    case "tls.connectArgs": {
+      const hasCb = args[3] !== undefined && e.args[3]!.type.kind === "func";
+      if (hasCb) host.toHeap(args[3]!);
+      return finishRuntimeCall(host, e, "scr_tls_connect_args", [
+        a[0]!,
+        a[1]!,
+        a[2]!,
+        hasCb ? a[3]! : ptr(),
       ]);
     }
     case "tls.sockOnSecureConnect":
@@ -193,6 +223,20 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
       return finishRuntimeCall(host, e, "scr_tls_wrap_socket", [a[0]!, a[1]!, ptr()]);
     case "tls.wrapSocketCtx":
       return finishRuntimeCall(host, e, "scr_tls_wrap_socket", a);
+    case "tls.connectSocketDuplex":
+      return finishRuntimeCall(host, e, "scr_tls_connect_linked", [a[0]!, a[1]!, ptr(), ptr()]);
+    case "tls.connectSocketDuplexCb":
+      return finishRuntimeCall(host, e, "scr_tls_connect_linked", [a[0]!, a[1]!, a[2]!, ptr()]);
+    case "tls.connectSocketDuplexCtx":
+      return finishRuntimeCall(host, e, "scr_tls_connect_linked", [a[0]!, a[1]!, ptr(), a[2]!]);
+    case "tls.connectSocketDuplexCtxCb":
+      return finishRuntimeCall(host, e, "scr_tls_connect_linked", a);
+    case "tls.wrapSocketDuplex":
+      return finishRuntimeCall(host, e, "scr_tls_wrap_duplex", [a[0]!, a[1]!, ptr()]);
+    case "tls.wrapSocketDuplexCtx":
+      return finishRuntimeCall(host, e, "scr_tls_wrap_duplex", a);
+    case "tls.serverAcceptDuplex":
+      return finishRuntimeCall(host, e, "scr_tls_server_accept_duplex", a);
     case "tls.sockOnKeylog": {
       const cb = args[1]!,
         type = callbackType(cb);

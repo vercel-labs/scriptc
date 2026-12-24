@@ -262,8 +262,11 @@ declare module "net" {
     /* The positional bind address (the options form's host in argument
      * spelling); an undefined host is every interface. */
     listen(port?: number | string, host?: string, callback?: () => void): Server;
+    listen(port?: number | string, backlog?: number, callback?: () => void): Server;
+    listen(port?: number | string, host?: string, backlog?: number, callback?: () => void): Server;
     /* A Unix-socket server; the socket file is removed when it closes. */
     listen(path: string, callback?: () => void): Server;
+    listen(path: string, backlog?: number, callback?: () => void): Server;
     /* Adopt a socket bound at construction (net.BoundSocket): the server
      * takes over the descriptor, reports its address, and the bound
      * socket answers ERR_SOCKET_HANDLE_ADOPTED from then on. Its 'listening'
@@ -296,8 +299,10 @@ declare module "net" {
      * surface answers the record with port 0 there, the serverPort
      * stance). */
     address(): import("node:dgram").AddressInfo;
-    /* The demux route: hand an accepted socket to another server. */
-    emit(event: "connection", socket: Socket): boolean;
+    /* The demux route: hand an accepted socket to another server. A
+     * tls.Server also takes a Duplex, which it wraps the way it wraps an
+     * accepted connection. */
+    emit(event: "connection", socket: Socket | import("stream").Duplex): boolean;
     on(event: "connection", listener: (socket: Socket) => void): void;
     /* tls and https servers: the socket after its handshake */
     on(event: "secureConnection", listener: (socket: import("tls").TLSSocket) => void): void;

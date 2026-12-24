@@ -738,18 +738,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_grapheme.c",
-  "function": "scr_graphemes_invoke",
-  "message": "Intl.Segmenter locale negotiation is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_grapheme.c",
-  "function": "scr_graphemes_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
-  "code": "SC2020"
- },
- {
   "file": "scr_http.c",
   "function": "scr_http_req_signal",
   "message": "IncomingMessage.signal is not supported by this runtime build",
@@ -945,24 +933,6 @@
   "file": "scr_inspect.c",
   "function": "scr_insp_inspect",
   "message": "with a depth argument that is not a number or null has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_word_segmenter_invoke",
-  "message": "Intl.Segmenter locale negotiation is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_segmenter_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_intl.c",
-  "function": "scr_icu_segments_get",
-  "message": "stored Intl.Segmenter methods are not supported yet",
   "code": "SC2020"
  },
  {
@@ -1987,7 +1957,7 @@
  },
  {
   "file": "scr_tls.c",
-  "function": "scr_tls_wrap_socket",
+  "function": "scr_tls_wrap_srv",
   "message": "a version range with neither TLSv1.2 nor TLSv1.3 has no lowering",
   "code": "SC2020"
  },
@@ -2103,12 +2073,6 @@
   "file": "scr_util_timing.c",
   "function": "ut_function_arg",
   "message": "util.%s over Proxy functions has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_util_timing.c",
-  "function": "ut_signal_option",
-  "message": "util.%s options.signal values that are not AbortSignal instances have no lowering",
   "code": "SC2020"
  },
  {
@@ -2346,12 +2310,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_grapheme.c",
-  "function": "scr_refusing_segmenter_invoke",
-  "message": "segment",
-  "code": "SC2020"
- },
- {
   "file": "scr_inspect.c",
   "function": "insp_fmt_fence",
   "message": "",
@@ -2505,6 +2463,18 @@
   "file": "scr_tls.c",
   "function": "scr_tls_srv_opts_walk_ex",
   "message": "the https.createServer options record changed while its members were read",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_tls.c",
+  "function": "scr_tls_wrap_duplex",
+  "message": "new tls.TLSSocket over a Duplex needs the stream unit this build does not link",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_tls.c",
+  "function": "scr_tls_connect_linked",
+  "message": "tls.connect over a Duplex needs the stream unit this build does not link",
   "code": "SC2020"
  },
  {

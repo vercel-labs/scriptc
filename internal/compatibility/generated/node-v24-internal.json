@@ -30713,7 +30713,8 @@
           "tests/corpus/http2-server-file-error-channel.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
           "tests/corpus/http2-stream-diagnostics-channels.ts",
-          "tests/corpus/http2-stream-start-reentry.ts"
+          "tests/corpus/http2-stream-start-reentry.ts",
+          "tests/corpus/process-execve-diagnostics-channel.cjs"
         ]
       },
       "anchorSource": "chapter"
@@ -32300,8 +32301,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'process.execve'",
+        "tests": [
+          "tests/corpus/process-execve-diagnostics-channel.cjs"
+        ]
       },
       "anchorSource": "exact"
     },

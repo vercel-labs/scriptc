@@ -10558,9 +10558,19 @@ export class Lowerer {
     const parent = ident.parent;
     if (parent === undefined || !ts.isPropertyAccessExpression(parent) || parent.name !== ident)
       return null;
+    // The same rule as declarationTwinRoutedSymbolOf: this routing exists for
+    // a symbol the checker declares only in declaration files, and for a
+    // symbol with no declaration at all (a namespace member a declaration
+    // re-exports from a module that does not exist). The declaration-less
+    // case is taken only below, for a syntactic namespace import, whose
+    // binding cannot name anything but the module.
     const declarations = symbol.declarations;
-    if (declarations.length === 0) return null;
-    if (!declarations.some((decl) => ts.getSourceFileOfNode(decl).isDeclarationFile)) return null;
+    if (
+      declarations.length > 0 &&
+      !declarations.some((decl) => ts.getSourceFileOfNode(decl).isDeclarationFile)
+    )
+      return null;
+    const declarationless = declarations.length === 0;
     const receiver = parent.expression;
     if (!ts.isIdentifier(receiver)) return null;
     const namespaceImport = this.checker
@@ -10569,6 +10579,12 @@ export class Lowerer {
     if (namespaceImport === undefined) {
       // A binding holding a dynamic import's namespace (`const m = await
       // import("./d13.js")`): the binding's mapped type names the module.
+      // Only a declared symbol is routed here: a declaration-less member read
+      // through such a binding can be a LOCAL value the checker typed by the
+      // namespace type (`const m: typeof import("./d.js") = { … }`), which is
+      // not the module, so that reference keeps its own refusal instead of
+      // compiling to the module's export.
+      if (declarationless) return null;
       const type = this.mapTypeOf(this.typeOf(receiver));
       const source = type?.kind === "moduleNs" ? this.sourceFileOfModuleNamespace(type) : null;
       return source === null ? null : this.moduleExportSymbolOf(source, ident.text, symbol);
@@ -10586,9 +10602,18 @@ export class Lowerer {
   /** The compiled module an import of `symbol` names, and that module's
    * export under the name the import asked for. */
   private declarationTwinRoutedSymbolOf(symbol: ts.Symbol, alias: ts.Symbol): ts.Symbol | null {
+    // A symbol the checker declares only in declaration files is the one this
+    // routing exists for. A symbol with NO declaration is the checker's answer
+    // for an alias whose chain ends in one (`import { z }` of a declaration
+    // that re-exports an unresolved `import * as z from "./other.js"`): the
+    // compiled module the import names still exports the name, and Node reads
+    // that export, so the import's own module answers here too.
     const declarations = symbol.declarations;
-    if (declarations.length === 0) return null;
-    if (!declarations.some((decl) => ts.getSourceFileOfNode(decl).isDeclarationFile)) return null;
+    if (
+      declarations.length > 0 &&
+      !declarations.some((decl) => ts.getSourceFileOfNode(decl).isDeclarationFile)
+    )
+      return null;
     const imported = alias.declarations.find(
       (decl) => ts.isImportSpecifier(decl) || ts.isImportClause(decl),
     );
@@ -10600,6 +10625,13 @@ export class Lowerer {
       stmt.moduleSpecifier.text,
     );
     if (dep === null || dep.isDeclarationFile) return null;
+    // A declaration-less symbol read from a CommonJS module is that module's
+    // export-table member: the checker synthesizes the property, and Node's
+    // value is the one the member write stored. The member-alias rule owns
+    // that reference (cjsMemberAliasValueOf reads the member's writes, and
+    // refuses one whose binding was reassigned or that a module and its
+    // re-exporter both write), so this routing leaves it alone.
+    if (declarations.length === 0 && isCjsJsFile(dep, this.program)) return null;
     const name = ts.isImportClause(imported)
       ? "default"
       : (imported.propertyName ?? imported.name).text;

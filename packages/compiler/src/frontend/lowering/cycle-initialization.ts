@@ -886,8 +886,28 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
       }
     }
   }
+  /** Whether a function's returns — or those of a function it invokes at
+   * once — read the widened var. An anonymous immediately-invoked arrow has
+   * no symbol, so it is never an edge in the graph: without this walk its
+   * early read inside the closure narrowed back and the caller threw instead
+   * of answering undefined. */
+  const readsWidenedAtOnce = (node: ts.SignatureDeclaration): boolean => {
+    const seen = new Set<ts.Node>();
+    const pending: ts.SignatureDeclaration[] = [node];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      const values = returns.get(current) ?? returnValues(current);
+      if (values.some(readsWidenedVar)) return true;
+      for (const value of values)
+        for (const nested of directCalls(value).nested)
+          if (ts.isFunctionLike(nested)) pending.push(nested as ts.SignatureDeclaration);
+    }
+    return false;
+  };
   for (const node of fns) {
-    if (!returns.get(node)!.some(readsWidenedVar)) continue;
+    if (!readsWidenedAtOnce(node)) continue;
     mark(node);
     queue.push(node);
   }

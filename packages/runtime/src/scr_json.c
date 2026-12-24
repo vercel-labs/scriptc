@@ -9567,7 +9567,7 @@ ScrDyn *scr_dyn_typed_ref_bag_method(const ScrDyn *d, const char *key, size_t ke
 }
 
 static const ScrDynTypedClassOps *scr_typed_ref_class_ops(const ScrDyn *d) {
-  if (!d->v.typed_ref.klass) return NULL;
+  if (!d->v.typed_ref.klass || !d->v.typed_ref.ptr) return NULL;
   const ScrDynTypedClassOps *ops = (const ScrDynTypedClassOps *)(const void *)d->v.typed_ref.array;
   return ops->exact ? ops->exact(d->v.typed_ref.ptr) : ops;
 }
@@ -25133,13 +25133,22 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
   if (recv->kind == SCR_DYN_TYPED_REF && recv->v.typed_ref.commit &&
       (!strncmp(recv->v.typed_ref.type_key, "record:", 7) ||
        !strncmp(recv->v.typed_ref.type_key, "object:", 7))) {
+    const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(recv, key->data, key->len);
+    if (extras && scr_class_extra_key_delete(recv, extras, key->data, key->len, key, strict)) return;
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(recv);
-    bool own = !scr_exc_pending() && materialized->kind == SCR_DYN_OBJ &&
-               scr_dyn_entry(materialized, key) != NULL;
-    if (!scr_exc_pending()) scr_dyn_key_delete(materialized, key, strict);
+    bool own = false;
+    if (!scr_exc_pending() && materialized->kind == SCR_DYN_OBJ) {
+      own = materialized->v.obj.layout
+                ? scr_dyn_layout_slot(materialized, key->data, key->len) != NULL
+                : scr_dyn_entry(materialized, key) != NULL;
+    }
+    if (!scr_exc_pending() && (own || materialized->kind != SCR_DYN_OBJ))
+      scr_dyn_key_delete(materialized, key, strict);
     bool deleted = own && !scr_exc_pending();
     if (!scr_exc_pending()) {
-      scr_dyn_typed_ref_commit(recv);
+      if (deleted || materialized->kind != SCR_DYN_OBJ ||
+          scr_error_slot_name_bytes(key->data, key->len))
+        scr_dyn_typed_ref_commit(recv);
       /* The native layout requires this field, so the commit rejected the
        * view before storing anything new. Node's object simply lost the
        * property, so keep the deletion on the cached view and run the

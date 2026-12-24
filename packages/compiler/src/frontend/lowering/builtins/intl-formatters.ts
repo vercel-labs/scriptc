@@ -36,7 +36,7 @@ export type IntlFormatter = "NumberFormat" | "DateTimeFormat" | "ListFormat";
 export const INTL_DEFAULT_LOCALE = "\u0001scriptc-default-locale";
 
 export const INTL_FORMATTER_HINT =
-  "what compiles: new Intl.NumberFormat(locale, options), new Intl.DateTimeFormat(locale, options) and new Intl.ListFormat(locale, options) with their format() method, and the toLocaleString(), toLocaleDateString() and toLocaleTimeString() forms with a locale and options, at the default locale (no locale argument, or undefined) or any locale string the program holds (ICU canonicalizes it; an invalid tag throws Node's RangeError); lists of locales and DateTimeFormat/ListFormat resolvedOptions remain unsupported; formatToParts, formatRange and formatRangeToParts compile for NumberFormat and DateTimeFormat, and NumberFormat resolvedOptions does";
+  "what compiles: new Intl.NumberFormat(locale, options), new Intl.DateTimeFormat(locale, options) and new Intl.ListFormat(locale, options) with their format() method, and the toLocaleString(), toLocaleDateString() and toLocaleTimeString() forms with a locale and options, at the default locale (no locale argument, or undefined) or any locale string the program holds (ICU canonicalizes it; an invalid tag throws Node's RangeError); lists of locales and DateTimeFormat/ListFormat resolvedOptions remain unsupported; formatToParts, formatRange and formatRangeToParts compile for NumberFormat and DateTimeFormat, and NumberFormat resolvedOptions does; the static Intl.NumberFormat.supportedLocalesOf and Intl.DateTimeFormat.supportedLocalesOf take a locale list";
 
 /** The formatter interface of the standard library that `type` names, or
  * null. */
@@ -189,7 +189,7 @@ function intlOptions(
   lowerer: Lowerer,
   arg: ts.Expression | undefined,
   loc: SrcLoc,
-  which: IntlFormatter,
+  which?: IntlFormatter,
 ): IrExpr {
   if (arg !== undefined && which === "DateTimeFormat") {
     let literal: ts.Expression = arg;
@@ -211,13 +211,20 @@ function intlOptions(
       }
     }
   }
+  if (arg === undefined) return intlArgument(lowerer, undefined, loc);
+  if (ts.isSpreadElement(arg)) lowerer.noLowering("Intl options as a spread argument", arg);
+  return intlArgument(lowerer, arg, loc);
+}
+
+/** A call argument the runtime reads as a checked-dynamic value: undefined
+ * when absent. */
+function intlArgument(lowerer: Lowerer, arg: ts.Expression | undefined, loc: SrcLoc): IrExpr {
   if (arg === undefined) {
     return lowerer.coerceToExpected(
       { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
       DYN,
     );
   }
-  if (ts.isSpreadElement(arg)) lowerer.noLowering("Intl options as a spread argument", arg);
   const value = lowerer.lowerExprExpecting(arg, DYN);
   if (value.type.kind === "dyn") return value;
   if (value.type.kind === "void") lowerer.badType(arg, lowerer.typeOf(arg));
@@ -283,6 +290,39 @@ export function lowerIntlFormatterCall(lowerer: Lowerer, call: ts.CallExpression
   const member = lowerer.stdlibGlobalMember(callee, "Intl");
   if (member !== "NumberFormat" && member !== "DateTimeFormat") return null;
   return lowerIntlFormatterNew(lowerer, call, member);
+}
+
+/** `Intl.NumberFormat.supportedLocalesOf(locales, options)` and
+ * `Intl.DateTimeFormat.supportedLocalesOf(locales, options)`: the locales of
+ * the argument ICU answers for, which the runtime canonicalizes, dedupes and
+ * filters by ICU's available locales. Null for every other call. */
+export function lowerIntlSupportedLocalesOf(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (call.questionDotToken || access.questionDotToken) return null;
+  if (access.name.text !== "supportedLocalesOf") return null;
+  const target = access.expression;
+  if (!ts.isPropertyAccessExpression(target) || target.questionDotToken) return null;
+  const which = lowerer.stdlibGlobalMember(target, "Intl");
+  if (which !== "NumberFormat" && which !== "DateTimeFormat") return null;
+  const loc = locOf(call);
+  const what = `Intl.${which}.supportedLocalesOf`;
+  const args = call.arguments.nodes;
+  if (args.length > 2) lowerer.noLowering(`${what} with ${args.length} arguments`, call);
+  if (args.some((arg) => ts.isSpreadElement(arg)))
+    lowerer.noLowering(`${what} with a spread argument`, call);
+  return {
+    kind: "libCall",
+    fn:
+      which === "NumberFormat"
+        ? "icu.numberFormatSupportedLocalesOf"
+        : "icu.dateTimeFormatSupportedLocalesOf",
+    args: [intlArgument(lowerer, args[0], loc), intlArgument(lowerer, args[1], loc)],
+    type: DYN,
+    loc,
+  };
 }
 
 /** `new Intl.NumberFormat("en-US").format(x)` with no options: the en-US

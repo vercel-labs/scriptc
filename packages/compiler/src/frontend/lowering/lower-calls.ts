@@ -38,6 +38,7 @@ import { lowerDateToPrimitiveCall } from "./builtins/dates.js";
 import {
   lowerIntlFormatterCall,
   lowerIntlFormatterMethodCall,
+  lowerIntlSupportedLocalesOf,
   lowerNumberToLocaleString,
 } from "./builtins/intl-formatters.js";
 import { isForwardedTupleSpread, lowerForwardingApply } from "./typed-arguments.js";
@@ -2648,6 +2649,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       // Intl.NumberFormat and Intl.DateTimeFormat: the call without `new`,
       // and `format` on a formatter (a checked-dynamic handle, so before
       // the dynamic receiver path).
+      lowerIntlSupportedLocalesOf(lowerer, expr, expr.expression) ??
       lowerIntlFormatterCall(lowerer, expr) ??
       lowerIntlFormatterMethodCall(lowerer, expr, expr.expression) ??
       lowerer.lowerTextCodecCall(expr, expr.expression) ??

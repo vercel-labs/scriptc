@@ -249,6 +249,15 @@ test("formatToParts and formatRange lower to a checked-dynamic invoke", async ()
   }
 });
 
+test("the static supportedLocalesOf lowers to the runtime's ICU entry", async () => {
+  expect(
+    await intlCalls(
+      `console.log(JSON.stringify(Intl.NumberFormat.supportedLocalesOf(["de"])));
+       console.log(JSON.stringify(Intl.DateTimeFormat.supportedLocalesOf(["de"])));`,
+    ),
+  ).toEqual(["icu.numberFormatSupportedLocalesOf", "icu.dateTimeFormatSupportedLocalesOf"]);
+});
+
 test("the members and inputs the formatters do not have are refused by name", async () => {
   expect(
     await refusalOf(`console.log(new Intl.NumberFormat("en-US", {}).format(12n)); export {};`),

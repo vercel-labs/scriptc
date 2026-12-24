@@ -172,3 +172,42 @@ export function start(): string {
   });
   expect(names).toContain("KEY");
 });
+
+test("aliases of one registry entry keep their checks across a hierarchy", async () => {
+  // Two const aliases of one registry identity, both in the cyclic module's
+  // temporal dead zone while a runs: the base names one, two subclasses name
+  // the other. The identity's binding list is shared copy-on-write, so each
+  // class still checks the binding its own computed key reads.
+  const names = await lowered({
+    "main.ts": MAIN,
+    "a.ts": `import { KEY_A, KEY_B } from "./b.ts";
+
+class Base {
+  [KEY_A] = "base";
+}
+
+class First extends Base {
+  [KEY_B] = "first";
+}
+
+class Second extends Base {
+  [KEY_B] = "second";
+}
+
+export function build(): string {
+  return new First()[KEY_B] as string;
+}
+`,
+    "b.ts": `import { build } from "./a.ts";
+
+export const KEY_A = Symbol.for("alias.k");
+export const KEY_B = Symbol.for("alias.k");
+
+export function start(): string {
+  return build();
+}
+`,
+  });
+  expect(names).toContain("KEY_A");
+  expect(names).toContain("KEY_B");
+});

@@ -129,12 +129,6 @@
       "signature": "SC8006"
     }
   },
-  "corpus/fs-extra-package": {
-    "island:fs-extra": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
   "corpus/graceful-fs-alias": {
     "island:graceful-fs": {
       "category": "build",
@@ -266,12 +260,6 @@
     }
   },
   "npm/hot-shots-tcp": {
-    "island:hot-shots": {
-      "category": "build",
-      "signature": "SC8006"
-    }
-  },
-  "npm/hot-shots-udp": {
     "island:hot-shots": {
       "category": "build",
       "signature": "SC8006"

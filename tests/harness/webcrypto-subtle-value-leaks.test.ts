@@ -56,22 +56,23 @@ describe.skipIf(!sanitize || process.platform !== "linux")(
       const run = await runUnderLeakSanitizer(
         "webcrypto-subtle-value-leaks",
         "const { subtle } = globalThis.crypto;\n" +
-          "const importKey = subtle.importKey;\n" +
-          "const encrypt = subtle.encrypt;\n" +
+          "const methods = /** @type {any} */ (subtle);\n" +
+          "const deriveBits = methods.deriveBits;\n" +
+          "const wrapKey = methods.wrapKey;\n" +
           "let refused = 0;\n" +
           "for (let i = 0; i < 50; i++) {\n" +
           "  try {\n" +
-          '    importKey("raw", new Uint8Array(16), "AES-GCM", false, ["encrypt"]);\n' +
+          '    deriveBits("PBKDF2", new Uint8Array(16), 128);\n' +
           "  } catch {\n" +
           "    refused++;\n" +
           "  }\n" +
           "  try {\n" +
-          '    encrypt({ name: "AES-GCM", iv: new Uint8Array(12) }, importKey, new Uint8Array(1));\n' +
+          '    wrapKey("raw", new Uint8Array(16), new Uint8Array(16), "AES-KW");\n' +
           "  } catch {\n" +
           "    refused++;\n" +
           "  }\n" +
           "}\n" +
-          'console.log("refused", refused, typeof importKey);\n',
+          'console.log("refused", refused, typeof deriveBits);\n',
       );
       expect(run.stdout).toBe("refused 100 function\n");
       expect(run.stderr).toBe("");

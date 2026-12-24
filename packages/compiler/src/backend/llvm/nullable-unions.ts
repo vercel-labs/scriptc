@@ -210,13 +210,17 @@ export class NullableUnions {
    * whose debug-info layouts describe every arm). `classIds`: the target
    * keeps class ids in instance headers (64-bit targets), which class
    * unions read their arm from. `kept`: unions that stay boxes whatever
-   * their arms (LlvmTargetOptions.boxedUnions). */
+   * their arms (LlvmTargetOptions.boxedUnions). `shapesFor`: unions that
+   * keep shape unions even where `shapes` is off, because a conversion
+   * shares their array and boxes could not hold the arm pointers it
+   * shares (array-retype-views.ts). */
   constructor(
     mod: IrModule,
     shapes = true,
     nodes?: IrNodeIndex,
     classIds = true,
     kept: ReadonlySet<string> = new Set(),
+    shapesFor: ReadonlySet<string> = new Set(),
   ) {
     const emitted = new Set<string>();
     for (const cls of mod.classes ?? []) if (!cls.runtime) emitted.add(cls.name);
@@ -228,7 +232,8 @@ export class NullableUnions {
     // Shape unions stay out of library builds (their host ABI marshals
     // boxes) and of programs with lifetime regions (whose walks report a
     // reference slot by its type's release entry point).
-    const allowShapes = shapes && mod.lib === undefined && mod.lifetimeRegions !== true;
+    const allowed = mod.lib === undefined && mod.lifetimeRegions !== true;
+    const allowShapes = shapes && allowed;
     const classes = allowShapes && classIds ? new ClassForest(mod) : null;
     // A record that is an arm of a boxed union never becomes a shape
     // union's arm: conversions between unions over the same records then
@@ -239,9 +244,10 @@ export class NullableUnions {
         for (const arm of def.arms) if (arm.kind === "record") boxedRecords.add(arm.shapeId);
     for (const def of mod.unions ?? []) {
       if (boxed.has(def.id)) continue;
+      const shapesHere = allowShapes || (allowed && shapesFor.has(def.id));
       const nullable =
         nullableShape(def, emitted, records) ??
-        (allowShapes ? shapeUnion(def, records, boxedRecords) : null) ??
+        (shapesHere ? shapeUnion(def, records, boxedRecords) : null) ??
         (classes !== null ? classUnion(def, classes) : null);
       if (!nullable) continue;
       this.byId.set(def.id, nullable);

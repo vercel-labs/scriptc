@@ -39,6 +39,9 @@ const SOURCES = [
   "scr_node_builtin.c",
   "scr_async.c",
   "scr_async_dyn.c",
+  // scr_async_dyn.c's assert calls (scr_assert_dyn_get, the rejects
+  // judge) come with the unit.
+  "scr_assert.c",
   "scr_child.c",
   "scr_cycle.c",
   "scr_publish.c",

@@ -1264,6 +1264,9 @@ const DYN_CHECK_KINDS: readonly IrNodeKind[] = ["dynCheck"];
 const CLOSURE_KINDS: readonly IrNodeKind[] = ["closure"];
 const VIEW_OF_KINDS: readonly IrNodeKind[] = ["viewOf"];
 
+/** The array conversions whose union keeps shape unions in a debug build. */
+const ARRAY_RETYPE_KINDS: readonly IrNodeKind[] = ["arrayRetype"];
+
 /** [A-Za-z0-9_] */
 function isIdentifierByte(code: number): boolean {
   return (
@@ -2786,12 +2789,28 @@ export class LlEmitter {
       options.conversionTrace === true &&
       options.debugSources !== undefined &&
       mod.lib === undefined;
+    // A record-union array view shares its source array (array-retype-views.ts):
+    // the elements are the arm's own values, and the view's element ops are the
+    // union's dispatch. Boxed elements cannot stand for those arm pointers, so a
+    // debug build keeps shape unions for the unions an array view converts to,
+    // even though it keeps every other record union boxed for its debug-info
+    // layouts.
+    const shapeViewUnions = new Set<string>();
+    if (options.debugSources !== undefined && mod.lib === undefined) {
+      const scan = this.nodeIndex.scan(ARRAY_RETYPE_KINDS);
+      for (const fn of mod.functions)
+        eachNodeOfKinds(fn, scan, (node) => {
+          if (node.kind === "arrayRetype") shapeViewUnions.add(node.unionId);
+          return true;
+        });
+    }
     this.nullableUnions = new NullableUnions(
       mod,
       options.debugSources === undefined,
       this.nodeIndex,
       options.pointerBits !== 32,
       options.boxedUnions,
+      shapeViewUnions,
     );
     this.heapCensus = heapCensusOf(mod, this.nullableUnions);
     for (const decl of this.heapCensus?.declarations() ?? []) this.declare(decl);

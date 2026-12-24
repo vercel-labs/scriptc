@@ -202,6 +202,44 @@ test("library, lifetime-region and debug builds keep record unions boxed", () =>
   expect(new NullableUnions(module(unions)).shapes("ab")).not.toBeNull();
 });
 
+test("a shared array view keeps its union a shape union in a debug build", () => {
+  // A record-union array view shares its source array, and boxed elements
+  // cannot stand for the arm pointers it shares (array-retype-views.ts), so
+  // the conversion's union stays a shape union where shapes are otherwise
+  // off. The other unions keep boxes.
+  const unions = [
+    { id: "ab", arms: [a, b] },
+    { id: "ac", arms: [a, c] },
+  ];
+  const shapesFor = new Set(["ab"]);
+  const debug = new NullableUnions(module(unions), false, undefined, true, new Set(), shapesFor);
+  expect(debug.shapes("ab")).not.toBeNull();
+  expect(debug.get("ac")).toBeNull();
+  // A library build marshals boxes across its host ABI, and a program with
+  // lifetime regions reports a reference slot by its type: neither takes the
+  // conversion's union as a shape union.
+  expect(
+    new NullableUnions(
+      module(unions, { lib: {} as NonNullable<IrModule["lib"]> }),
+      false,
+      undefined,
+      true,
+      new Set(),
+      shapesFor,
+    ).get("ab"),
+  ).toBeNull();
+  expect(
+    new NullableUnions(
+      module(unions, { lifetimeRegions: true }),
+      false,
+      undefined,
+      true,
+      new Set(),
+      shapesFor,
+    ).get("ab"),
+  ).toBeNull();
+});
+
 test("function arms are nullable pointers compared by identity root", () => {
   const fn: IrType = { kind: "func", params: [F64], ret: F64 };
   const unions = new NullableUnions(

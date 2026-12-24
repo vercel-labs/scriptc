@@ -35346,6 +35346,7 @@
           "tests/corpus/os-error-codes.cjs",
           "tests/corpus/package-exports-directory-import/main.mjs",
           "tests/corpus/package-exports-error-codes/main.ts",
+          "tests/corpus/process-env-define-property.ts",
           "tests/corpus/process-error-codes.cjs",
           "tests/corpus/process-ipc-surface/main.ts",
           "tests/corpus/sqlite-authorizer.ts",
@@ -39808,8 +39809,11 @@
       "anchor": "err_invalid_object_define_property",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_INVALID_OBJECT_DEFINE_PROPERTY"
+        "status": "partial",
+        "evidence": "compiler-feature:errors.ERR_INVALID_OBJECT_DEFINE_PROPERTY",
+        "tests": [
+          "tests/corpus/process-env-define-property.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -86837,7 +86841,6 @@
           "tests/corpus/stdio-write-overrides.mjs",
           "tests/corpus/stdout-write-patch.ts",
           "tests/corpus/worker-post-message-to-thread/main.ts",
-          "tests/diagnostics/compat-absent-node-apis.ts",
           "tests/diagnostics/compat-absent-node-values.ts",
           "tests/fixtures/node-types/env-files.ts",
           "tests/fixtures/node-types/util-callables.ts",

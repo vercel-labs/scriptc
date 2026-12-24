@@ -2,7 +2,7 @@ import { voidThunkValue } from "../void-thunk.js";
 import { keyedHelperName } from "../stable-names.js";
 import { stdinKeypressListener } from "./readline.js";
 import { lowerWithCheckedParams } from "./child-process-methods.js";
-import { envSnapshotHelper, lowerProcessLoadEnvFile } from "./environment.js";
+import { envSnapshotHelper, isAmbientProcessEnv, lowerProcessLoadEnvFile } from "./environment.js";
 import {
   dynUndefinedExpr,
   nodeThrowExpr,
@@ -2211,6 +2211,177 @@ export function processDataMemberValue(
     default:
       return null;
   }
+}
+
+/** The literal members of an `Object.defineProperty(process.env, …)`
+ * descriptor, or null when the call's descriptor is not a literal this build
+ * can decide. `effects` are the member expressions Node evaluates in source
+ * order before its trap runs. */
+interface EnvDescriptorLiteral {
+  value: ts.Expression | null;
+  writable: boolean | null;
+  enumerable: boolean | null;
+  configurable: boolean | null;
+  accessor: boolean;
+  effects: ts.Expression[];
+}
+
+/** Node's EnvDefiner trap takes only a data descriptor that spells
+ * writable, enumerable and configurable as true (the value is setenv'd
+ * through ToString) and raises ERR_INVALID_OBJECT_DEFINE_PROPERTY for every
+ * other shape (src/node_env_var.cc), so a literal descriptor decides the
+ * whole call here. Null for receivers other than the environment. */
+export function lowerProcessEnvDefineProperty(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  reflect = false,
+): IrExpr | null {
+  const [target, keyNode, descriptor] = call.arguments.nodes;
+  if (target === undefined || keyNode === undefined || descriptor === undefined) return null;
+  if (!isAmbientProcessEnv(lowerer, target)) return null;
+  const loc = locOf(call);
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(target));
+  if (mapped?.kind !== "record") return null;
+  const answer: IrType = reflect ? BOOL : mapped;
+  const fields = envDescriptorLiteral(descriptor);
+  if (fields === null)
+    lowerer.unsupported(
+      "SC1090",
+      call,
+      "Object.defineProperty on process.env with a descriptor built at run time (spell it at the call: { value, writable: true, enumerable: true, configurable: true })",
+    );
+  const thrown = (code: string, message: string): IrExpr => {
+    const stmts = [keyNode, ...fields.effects].map((node) => lowerer.lowerExprStatement(node));
+    return {
+      kind: "seqExpr",
+      stmts,
+      result: nodeThrowExpr(1, code, message, answer, loc),
+      type: answer,
+      loc,
+    };
+  };
+  if (fields.accessor && (fields.value !== null || fields.writable !== null))
+    return thrown("", ENV_DESCRIPTOR_MIXED);
+  if (fields.value === null)
+    return thrown(
+      "ERR_INVALID_OBJECT_DEFINE_PROPERTY",
+      fields.accessor ? ENV_DESCRIPTOR_ACCESSOR : ENV_DESCRIPTOR_FLAGS,
+    );
+  if (fields.writable !== true || fields.enumerable !== true || fields.configurable !== true)
+    return thrown("ERR_INVALID_OBJECT_DEFINE_PROPERTY", ENV_DESCRIPTOR_FLAGS);
+  const helper = reflect ? null : envSnapshotHelper(lowerer, mapped.shapeId, loc);
+  if (!reflect && helper === null) return null;
+  const write: IrStmt = {
+    kind: "exprStmt",
+    expr: envDefineWrite(lowerer, keyNode, fields.value),
+    loc,
+  };
+  const result: IrExpr =
+    helper === null
+      ? boolLit(true, loc)
+      : { kind: "call", callee: helper, args: [], type: mapped, loc };
+  return { kind: "seqExpr", stmts: [write], result, type: answer, loc };
+}
+
+const ENV_DESCRIPTOR_FLAGS =
+  "'process.env' only accepts a configurable, writable, and enumerable data descriptor";
+const ENV_DESCRIPTOR_ACCESSOR =
+  "'process.env' does not accept an accessor(getter/setter) descriptor";
+const ENV_DESCRIPTOR_MIXED =
+  "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>";
+
+/** The environment write behind an accepted definition: Node's EnvSetter,
+ * which ToStrings the key and then the value (a string key and value keep the
+ * direct setenv). */
+function envDefineWrite(
+  lowerer: Lowerer,
+  keyNode: ts.Expression,
+  valueNode: ts.Expression,
+): IrExpr {
+  const loc = locOf(keyNode);
+  const bare = withoutParenthesesTypeWrappers(keyNode);
+  const text = ts.isStringLiteralLike(bare) ? bare.text : null;
+  const valueIsString = lowerer.mapTypeOf(lowerer.typeOf(valueNode))?.kind === "string";
+  if (text !== null) {
+    const key = strLit(text, loc);
+    return valueIsString
+      ? {
+          kind: "libCall",
+          fn: "process.envSet",
+          args: [key, lowerer.lowerExpr(valueNode)],
+          type: VOID,
+          loc,
+        }
+      : {
+          kind: "libCall",
+          fn: "process.envSetDyn",
+          args: [key, lowerer.lowerExprExpecting(valueNode, DYN)],
+          type: VOID,
+          loc,
+        };
+  }
+  return {
+    kind: "libCall",
+    fn: "process.envSetKeyDyn",
+    args: [lowerer.lowerExprExpecting(keyNode, DYN), lowerer.lowerExprExpecting(valueNode, DYN)],
+    type: VOID,
+    loc,
+  };
+}
+
+/** The members a descriptor literal spells, each name once. Null for any
+ * other descriptor: a spread, a computed name, a name Node ignores, a
+ * repeated name, or a flag that is not a boolean literal. */
+function envDescriptorLiteral(node: ts.Expression): EnvDescriptorLiteral | null {
+  const literal = withoutParenthesesTypeWrappers(node);
+  if (!ts.isObjectLiteralExpression(literal)) return null;
+  const fields: EnvDescriptorLiteral = {
+    value: null,
+    writable: null,
+    enumerable: null,
+    configurable: null,
+    accessor: false,
+    effects: [],
+  };
+  for (const member of literal.properties.nodes) {
+    const name = member.name;
+    if (name === undefined || ts.isComputedPropertyName(name)) return null;
+    const text = ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : null;
+    if (text === null) return null;
+    if (text === "get" || text === "set") {
+      if (ts.isMethodDeclaration(member) || ts.isPropertyAssignment(member)) {
+        if (ts.isPropertyAssignment(member)) fields.effects.push(member.initializer);
+        fields.accessor = true;
+        continue;
+      }
+      return null;
+    }
+    const expression: ts.Expression | null = ts.isPropertyAssignment(member)
+      ? member.initializer
+      : ts.isShorthandPropertyAssignment(member) && ts.isIdentifier(member.name)
+        ? member.name
+        : null;
+    if (expression === null) return null;
+    if (text === "value") {
+      if (fields.value !== null) return null;
+      fields.value = expression;
+      fields.effects.push(expression);
+      continue;
+    }
+    if (text !== "writable" && text !== "enumerable" && text !== "configurable") return null;
+    const literalKind = withoutParenthesesTypeWrappers(expression).kind;
+    const flag =
+      literalKind === ts.SyntaxKind.TrueKeyword
+        ? true
+        : literalKind === ts.SyntaxKind.FalseKeyword
+          ? false
+          : null;
+    if (flag === null) return null;
+    if (text === "writable") fields.writable = flag;
+    else if (text === "enumerable") fields.enumerable = flag;
+    else fields.configurable = flag;
+  }
+  return fields;
 }
 
 /** The function members of the process object that have a function value:

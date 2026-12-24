@@ -3968,6 +3968,7 @@ typedef struct {
   ScrStr *default_enc, *default_canonical;
   /* BORROWED callable fields (owned by the options record). */
   ScrDyn *read, *write, *final_fn, *destroy, *transform, *flush, *construct, *writev;
+  ScrDyn *signal;
 } ScrStreamDynOpts;
 
 /* Node's `=== false` comparisons (autoDestroy/emitClose/allowHalfOpen and
@@ -4047,6 +4048,7 @@ static bool scr_stream_parse_dyn_opts(const ScrDyn *opts, char base, ScrStreamDy
   out->default_enc = out->default_canonical = NULL;
   out->read = out->write = out->final_fn = out->destroy = out->transform = out->flush = NULL;
   out->construct = out->writev = NULL;
+  out->signal = NULL;
   if (opts == NULL || opts->kind != SCR_DYN_OBJ) return true; /* Node's `if (options)` */
   const bool duplexish = base == 'd' || base == 't' || base == 'p';
   const bool transformish = base == 't' || base == 'p';
@@ -4060,13 +4062,7 @@ static bool scr_stream_parse_dyn_opts(const ScrDyn *opts, char base, ScrStreamDy
   /* WritableState: decodeStrings === false keeps string writes */
   out->decode_strings_off =
       base != 'r' && scr_stream_dynopt_false(scr_dyn_obj_get((ScrDyn *)opts, "decodeStrings", 13));
-  {
-    ScrDyn *v = scr_dyn_obj_get((ScrDyn *)opts, "signal", 6);
-    if (v != NULL && v->kind != SCR_DYN_NULL && v->kind != SCR_DYN_UNDEF) {
-      static const char m[] = "the stream option 'signal' is not supported yet (AbortSignal-driven destruction has no lowering)";
-      return scr_stream_dynopt_unsupported(m, sizeof m - 1);
-    }
-  }
+  out->signal = scr_dyn_obj_get((ScrDyn *)opts, "signal", 6);
   out->construct = scr_stream_dynopt_fn(opts, "construct", 9);
   /* a Transform's batches reach writev, not the transform, as in Node */
   if (base != 'r') out->writev = scr_stream_dynopt_fn(opts, "writev", 6);
@@ -4197,6 +4193,17 @@ static void scr_stream_dynopt_apply_enc(ScrStream *s, const ScrStreamDynOpts *o)
   scr_str_release(o->enc);
 }
 
+static bool scr_stream_dynopt_apply_signal(ScrStream *s, const ScrStreamDynOpts *o) {
+  if (s == NULL || o->signal == NULL || !scr_dyn_truthy(o->signal) ||
+      scr_events_add_abort_listener == NULL)
+    return true;
+  ScrStream *with_signal =
+      scr_stream_add_abort_signal(s, o->signal, true, scr_events_add_abort_listener);
+  if (with_signal == NULL) return false;
+  scr_stream_release(with_signal);
+  return true;
+}
+
 ScrStream *scr_stream_new_readable_dyn(ScrDyn *opts) {
   ScrStreamDynOpts o;
   if (!scr_stream_parse_dyn_opts(opts, 'r', &o)) return NULL;
@@ -4207,6 +4214,10 @@ ScrStream *scr_stream_new_readable_dyn(ScrDyn *opts) {
       read, (ScrStreamReadInv)rinv, destroy, (ScrStreamErrInv)dinv);
   scr_stream_dynopt_apply_object(s, &o);
   scr_stream_dynopt_apply_enc(s, &o);
+  if (!scr_stream_dynopt_apply_signal(s, &o)) {
+    scr_stream_release(s);
+    return NULL;
+  }
   return s;
 }
 
@@ -4220,6 +4231,10 @@ ScrStream *scr_stream_new_writable_dyn(ScrDyn *opts) {
   ScrStream *s = scr_stream_new_writable(o.whwm, o.auto_destroy, o.emit_close,
       write, (ScrStreamChunkInv)winv, final_cb, (ScrStreamPlainInv)finv, destroy, (ScrStreamErrInv)dinv);
   scr_stream_dynopt_apply_object(s, &o);
+  if (!scr_stream_dynopt_apply_signal(s, &o)) {
+    scr_stream_release(s);
+    return NULL;
+  }
   return s;
 }
 
@@ -4237,6 +4252,10 @@ ScrStream *scr_stream_new_duplex_dyn(ScrDyn *opts) {
       final_cb, (ScrStreamPlainInv)finv, destroy, (ScrStreamErrInv)dinv);
   scr_stream_dynopt_apply_object(s, &o);
   scr_stream_dynopt_apply_enc(s, &o);
+  if (!scr_stream_dynopt_apply_signal(s, &o)) {
+    scr_stream_release(s);
+    return NULL;
+  }
   return s;
 }
 
@@ -4258,6 +4277,10 @@ static ScrStream *scr_stream_new_transformish_dyn(ScrDyn *opts, char base) {
             destroy, (ScrStreamErrInv)dinv);
   scr_stream_dynopt_apply_object(s, &o);
   scr_stream_dynopt_apply_enc(s, &o);
+  if (!scr_stream_dynopt_apply_signal(s, &o)) {
+    scr_stream_release(s);
+    return NULL;
+  }
   return s;
 }
 
@@ -4285,6 +4308,7 @@ void scr_stream_init_readable_dyn(ScrStream *s, ScrDyn *opts,
       read, (ScrStreamReadInv)rinv, destroy, (ScrStreamErrInv)dinv);
   scr_stream_dynopt_apply_object(s, &o);
   scr_stream_dynopt_apply_enc(s, &o);
+  scr_stream_dynopt_apply_signal(s, &o);
 }
 
 void scr_stream_init_writable_dyn(ScrStream *s, ScrDyn *opts,
@@ -4327,6 +4351,7 @@ void scr_stream_init_writable_dyn(ScrStream *s, ScrDyn *opts,
     }
   }
   scr_stream_dynopt_apply_object(s, &o);
+  scr_stream_dynopt_apply_signal(s, &o);
 }
 
 void scr_stream_init_duplex_dyn(ScrStream *s, ScrDyn *opts,
@@ -4371,6 +4396,7 @@ void scr_stream_init_duplex_dyn(ScrStream *s, ScrDyn *opts,
   }
   scr_stream_dynopt_apply_object(s, &o);
   scr_stream_dynopt_apply_enc(s, &o);
+  scr_stream_dynopt_apply_signal(s, &o);
 }
 
 static void scr_stream_init_transformish_dyn(ScrStream *s, ScrDyn *opts, char base,
@@ -4419,6 +4445,7 @@ static void scr_stream_init_transformish_dyn(ScrStream *s, ScrDyn *opts, char ba
   }
   scr_stream_dynopt_apply_object(s, &o);
   scr_stream_dynopt_apply_enc(s, &o);
+  scr_stream_dynopt_apply_signal(s, &o);
 }
 
 void scr_stream_init_transform_dyn(ScrStream *s, ScrDyn *opts,

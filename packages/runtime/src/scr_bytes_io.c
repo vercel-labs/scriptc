@@ -4722,6 +4722,11 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
         scr_dyn_release(mode_value);
       }
       if (!ok) {
+        /* An invalid flag or mode fails the call here, before the release
+         * point below: the cached value gives its reference back on this
+         * path too. */
+        scr_dyn_release(flag_value);
+        flag_value = NULL;
         scr_bytes_release(write_data);
         scr_str_release(path);
         return NULL;

@@ -47,6 +47,10 @@ const SOURCES = [
   "scr_node_builtin.c",
   "scr_async.c",
   "scr_async_dyn.c",
+  /* scr_async_dyn.c's assert.rejects judge calls scr_assert.c and a build
+   * without --gc-sections keeps that call, so the unit must be in the link
+   * for the sanitizer runs. */
+  "scr_assert.c",
   "scr_crypto_async.c",
   "scr_child.c",
   "scr_cycle.c",

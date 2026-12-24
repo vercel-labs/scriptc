@@ -4666,14 +4666,15 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
                                       const ScrDyn *options) {
   bool flush = false;
   ScrBytes *write_data = NULL;
+  /* Node reads options.flag once, after getOptions and before it converts
+   * the payload: a flag getter that changes options.encoding is seen by
+   * Buffer.from, and a stateful getter answers once. The value read here is
+   * the one the open uses, so `a` never turns into a `w` truncation. */
+  ScrDyn *flag_value = NULL;
   if (!scr_fs_cb_write_options(options)) return NULL;
-  /* Node reads options.flag after getOptions and before it converts the
-   * payload, so a flag getter that changes options.encoding is seen by
-   * Buffer.from: the conversion below must not run first. */
   if (options->kind != SCR_DYN_STR && options->kind != SCR_DYN_FUNC) {
-    ScrDyn *flag = scr_fs_cb_option(options, "flag");
-    if (flag == NULL) return NULL;
-    scr_dyn_release(flag);
+    flag_value = scr_fs_cb_option(options, "flag");
+    if (flag_value == NULL) return NULL;
   }
   if (!scr_fs_cb_write_flush(options, &flush) ||
       !scr_fs_cb_write_data(data, options, &write_data))
@@ -4685,6 +4686,7 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
     bool ok = scr_fs_int_range_chk(value, "fd", 0, 2147483647.0, ">= 0 && <= 2147483647");
     scr_dyn_release(value);
     if (!ok) {
+      scr_dyn_release(flag_value);
       scr_bytes_release(write_data);
       return NULL;
     }
@@ -4693,6 +4695,7 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
   if (!descriptor) {
     path = scr_fs_checked_path(path_arg, "path");
     if (!path) {
+      scr_dyn_release(flag_value);
       scr_bytes_release(write_data);
       return NULL;
     }
@@ -4707,9 +4710,11 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
     if (object != NULL) {
       /* stringToFlags over options.flag (a falsy value is the 'w' default),
        * then parseFileMode over options.mode — Node's openSync order. */
-      ScrDyn *flag = scr_fs_cb_option(object, "flag");
+      ScrDyn *flag = flag_value;
       bool ok = !scr_exc_pending() &&
                 scr_fs_cb_open_bits(flag && scr_dyn_truthy(flag) ? flag : NULL, "w", &bits);
+      scr_dyn_release(flag_value);
+      flag_value = NULL;
       scr_dyn_release(flag);
       if (ok) {
         ScrDyn *mode_value = scr_fs_cb_option(object, "mode");
@@ -4729,6 +4734,7 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
   if (!descriptor && scr_exc_pending()) {
     /* An option member read above threw: the call fails before the open
      * truncates the file. */
+    scr_dyn_release(flag_value);
     scr_bytes_release(write_data);
     if (path) scr_str_release(path);
     return NULL;

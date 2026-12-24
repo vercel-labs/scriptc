@@ -1087,8 +1087,11 @@ static bool scr_intl_locale_likely(UEnumeration *available, char *tag, size_t si
  * resolves en-RU to en-GB and hak to zh-Hant where Node answers en and its
  * default locale. The requested locale's own extension keywords ride onto
  * the matched locale so an explicit calendar or numbering system still
- * reaches ICU. `icu` is the tag's ICU locale id. */
-static void scr_intl_resolve_locale(const char *icu, char *out, size_t size) {
+ * reaches ICU. `icu` is the tag's ICU locale id. `reported`, when not NULL,
+ * takes the requested subtags the match kept: Node reports the truncation
+ * it matched, never a maximized tag. */
+static void scr_intl_resolve_locale(const char *icu, char *out, size_t size, char *reported,
+                                    size_t reported_size) {
   UErrorCode status = U_ZERO_ERROR;
   UEnumeration *available = uloc_openAvailableByType(ULOC_AVAILABLE_DEFAULT, &status);
   if (U_SUCCESS(status) && available != NULL) {
@@ -1099,7 +1102,9 @@ static void scr_intl_resolve_locale(const char *icu, char *out, size_t size) {
       memcpy(candidate, icu, base_len);
       candidate[base_len] = '\0';
       bool matched = false;
+      char requested[ULOC_FULLNAME_CAPACITY] = "";
       while (candidate[0] != '\0') {
+        snprintf(requested, sizeof requested, "%s", candidate);
         if (scr_intl_locale_listed(available, candidate) ||
             scr_intl_locale_likely(available, candidate, sizeof candidate)) {
           matched = true;
@@ -1112,10 +1117,12 @@ static void scr_intl_resolve_locale(const char *icu, char *out, size_t size) {
       }
       uenum_close(available);
       if (matched) {
+        if (reported != NULL) snprintf(reported, reported_size, "%s", requested);
         if (keywords != NULL) snprintf(out, size, "%s%s", candidate, keywords);
         else snprintf(out, size, "%s", candidate);
         return;
       }
+      if (reported != NULL) snprintf(reported, reported_size, "%s", scr_intl_locale);
       snprintf(out, size, "%s", scr_intl_locale);
       return;
     }
@@ -1123,20 +1130,25 @@ static void scr_intl_resolve_locale(const char *icu, char *out, size_t size) {
   } else if (available != NULL) {
     uenum_close(available);
   }
+  if (reported != NULL) snprintf(reported, reported_size, "%s", scr_intl_locale);
   snprintf(out, size, "%s", scr_intl_locale);
 }
 
 /** The ICU locale a formatter runs at: the default locale for the empty
  * tag (an absent or undefined locales argument), else the tag's, validated
- * and negotiated. False with the missing-data or RangeError pending. */
+ * and negotiated. `reported`, when not NULL, takes the tag Node's
+ * resolvedOptions() reports for it. False with the missing-data or
+ * RangeError pending. */
 
-static bool scr_intl_locale_of(const ScrStr *tag, char *out, size_t size) {
+static bool scr_intl_locale_of(const ScrStr *tag, char *out, size_t size, char *reported,
+                               size_t reported_size) {
   if (!scr_intl_data()) {
     scr_intl_no_data();
     return false;
   }
   if (tag == NULL || scr_intl_is_default_tag(tag)) {
     snprintf(out, size, "%s", scr_intl_locale);
+    if (reported != NULL) snprintf(reported, reported_size, "%s", scr_intl_locale);
     return true;
   }
   char text[ULOC_FULLNAME_CAPACITY];
@@ -1170,7 +1182,7 @@ static bool scr_intl_locale_of(const ScrStr *tag, char *out, size_t size) {
    * the pinned Node would format at. */
   char canonical[ULOC_FULLNAME_CAPACITY];
   scr_intl_canonicalize_language(icu, canonical, sizeof canonical);
-  scr_intl_resolve_locale(canonical, out, size);
+  scr_intl_resolve_locale(canonical, out, size, reported, reported_size);
   return true;
 }
 
@@ -1866,7 +1878,7 @@ static bool scr_intl_numbering_known(const char *name) {
 static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale, ScrDyn *optionsValue,
                                                            const char *method) {
   char icuLocale[ULOC_FULLNAME_CAPACITY];
-  if (!scr_intl_locale_of(locale, icuLocale, sizeof icuLocale)) return NULL;
+  if (!scr_intl_locale_of(locale, icuLocale, sizeof icuLocale, NULL, 0)) return NULL;
   ScrIntlOptions options;
   if (!scr_intl_options(optionsValue, method, &options)) return NULL;
 
@@ -3244,7 +3256,7 @@ static ScrIntlDateTimeFormat *scr_intl_date_time_format_resolve(const ScrStr *lo
                                                                 int required, int defaults,
                                                                 const char *method) {
   char icuLocale[ULOC_FULLNAME_CAPACITY];
-  if (!scr_intl_locale_of(locale, icuLocale, sizeof icuLocale)) return NULL;
+  if (!scr_intl_locale_of(locale, icuLocale, sizeof icuLocale, NULL, 0)) return NULL;
   ScrIntlOptions options;
   if (!scr_intl_options(optionsValue, method, &options)) return NULL;
 
@@ -3953,6 +3965,10 @@ ScrStr *scr_intl_date_to_locale_dyn(double ms, double kind, ScrDyn *locale, ScrD
 typedef struct {
   size_t rc;
   UListFormatter *formatter;
+  /* The settings the constructor resolved, kept for resolvedOptions():
+   * the negotiated locale tag and the type and style ICU was opened at. */
+  char locale[ULOC_FULLNAME_CAPACITY];
+  unsigned char type, style;
 } ScrIntlListFormat;
 
 static void *scr_intl_list_format_retain(void *ptr) {
@@ -3990,7 +4006,10 @@ static void scr_intl_list_format_release(void *ptr) {
 static ScrIntlListFormat *scr_intl_list_format_resolve(const ScrStr *locale, ScrDyn *optionsValue,
                                                        const char *method) {
   char icuLocale[ULOC_FULLNAME_CAPACITY];
-  if (!scr_intl_locale_of(locale, icuLocale, sizeof icuLocale)) return NULL;
+  char requestedLocale[ULOC_FULLNAME_CAPACITY];
+  if (!scr_intl_locale_of(locale, icuLocale, sizeof icuLocale, requestedLocale,
+                          sizeof requestedLocale))
+    return NULL;
   // Node's ListFormat takes only an object (or undefined) for its options:
   // null and every primitive are V8's invalid_argument TypeError, unlike the
   // sibling formatters, which read a primitive as no options.
@@ -4035,6 +4054,24 @@ static ScrIntlListFormat *scr_intl_list_format_resolve(const ScrStr *locale, Scr
   if (result == NULL) scr_trap("scriptc: out of memory\n");
   result->rc = 1;
   result->formatter = formatter;
+  result->type = (unsigned char)type;
+  result->style = (unsigned char)style;
+  {
+    /* The resolved locale: the tag Node reports for the request, without the
+     * extension sequences a list format does not use. */
+    UErrorCode tagStatus = U_ZERO_ERROR;
+    int32_t tagLen = uloc_toLanguageTag(requestedLocale, result->locale,
+                                       (int32_t)sizeof result->locale, false, &tagStatus);
+    if (U_FAILURE(tagStatus) || tagLen <= 0 || tagLen >= (int32_t)sizeof result->locale) {
+      scr_intl_list_format_release(result);
+      scr_intl_refuse("Intl.ListFormat with a resolved locale tag");
+      return NULL;
+    }
+    result->locale[tagLen] = '\0';
+    char *extension = strstr(result->locale, "-u-");
+    if (extension == NULL) extension = strstr(result->locale, "-x-");
+    if (extension != NULL) *extension = '\0';
+  }
   return result;
 }
 
@@ -4220,6 +4257,18 @@ static ScrIntlListFormat *scr_intl_list_format_of(ScrDyn *value) {
   return NULL;
 }
 
+/** `resolvedOptions()`: the settings the constructor resolved, in the order
+ * ECMA-402 reports them. */
+static ScrDyn *scr_intl_list_format_resolved(const ScrIntlListFormat *format) {
+  static const char *const TYPES[] = { "conjunction", "disjunction", "unit" };
+  static const char *const STYLES[] = { "long", "short", "narrow" };
+  ScrDyn *options = scr_dyn_new_obj();
+  SCR_INTL_SET_TEXT(options, "locale", format->locale);
+  SCR_INTL_SET_TEXT(options, "type", TYPES[format->type]);
+  SCR_INTL_SET_TEXT(options, "style", STYLES[format->style]);
+  return options;
+}
+
 static ScrDyn *scr_intl_list_format_invoke(void *ptr, ScrDyn *self, const char *method,
                                            ScrDyn *const *args, size_t argc, const char *what) {
   (void)self;
@@ -4231,10 +4280,9 @@ static ScrDyn *scr_intl_list_format_invoke(void *ptr, ScrDyn *self, const char *
     scr_str_release(text);
     return boxed;
   }
-  if (strcmp(method, "formatToParts") == 0 || strcmp(method, "resolvedOptions") == 0) {
-    scr_intl_refuse(strcmp(method, "formatToParts") == 0
-                      ? "Intl.ListFormat.prototype.formatToParts"
-                      : "Intl.ListFormat.prototype.resolvedOptions");
+  if (strcmp(method, "resolvedOptions") == 0) return scr_intl_list_format_resolved(format);
+  if (strcmp(method, "formatToParts") == 0) {
+    scr_intl_refuse("Intl.ListFormat.prototype.formatToParts");
     return NULL;
   }
   ScrJsonBuf message;

@@ -10,18 +10,18 @@
  * closure pointer comparisons) is untouched, and the fold is pure LLVM IR, so
  * it applies to ELF and Mach-O alike.
  *
- * Equivalence is a bisimulation over the call graph: two definitions are in
- * the same class when their masked headers and bodies are equal after every
- * named type is replaced by its canonical name and their internal callees are
- * replaced by the callees' own classes. The partition only refines, so it
- * settles on cycles. A fold also requires the raw headers to match, so a
- * wrapper's call uses exactly the canonical function's parameter types.
+ * Two definitions are in the same class when their masked headers and bodies
+ * are equal after every named type is replaced by its canonical name and their
+ * internal callees are replaced by the callees' own classes. Callees are
+ * classified before their callers, so each body is hashed once; when functions
+ * call each other in a cycle, the callee still being classified is compared by
+ * name. A fold also requires the raw headers to match, so a wrapper's call uses
+ * exactly the canonical function's parameter types.
  * %init and %main carry the module's evaluation and entry and stay as they
  * are. Definitions that name themselves (recursion) and bodies that use an
  * internal function as a value rather than calling it stay out of the
  * partition: their addresses are observable, and the canonical body would
- * otherwise see a different function. When the refinement does not settle,
- * nothing folds. */
+ * otherwise see a different function. */
 import { createHash } from "node:crypto";
 import {
   bytesOfText,
@@ -492,57 +492,43 @@ export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
   // A definition that names itself, or whose body uses any internal function
   // as a value instead of calling it, has an address it can observe: it stays
   // out of the partition, and references to it stay by name in other keys.
-  const opaque = (symbol: string): boolean => {
-    const step = steps.get(symbol)!;
+  const calleesOf = new Map<string, Set<string>>();
+  for (const def of defs) {
+    const step = steps.get(def.symbol)!;
     const mask = dataMask(step);
+    const callees = new Set<string>();
+    let observable = false;
     for (const match of step.matchAll(SYMBOL)) {
       if (mask !== null && mask[match.index] === 1) continue;
       const name = match[1]!;
       if (!bySymbol.has(name)) continue;
       const called = step[match.index + match[0].length] === "(";
-      if (name === symbol || !called) return true;
+      if (name === def.symbol || !called) {
+        observable = true;
+        break;
+      }
+      callees.add(name);
     }
-    return false;
-  };
-  const partition = defs.filter((def) => !opaque(def.symbol));
-  const inPartition = new Set(partition.map((def) => def.symbol));
-  // The partition refinements: a body's key names its callees' classes.
-  const classOf = new Map<string, string>();
-  const callers = new Map<string, string[]>();
-  for (const def of partition) {
-    const step = steps.get(def.symbol)!;
-    const mask = dataMask(step);
-    const seen = new Set<string>();
-    for (const match of step.matchAll(SYMBOL)) {
-      if (mask !== null && mask[match.index] === 1) continue;
-      const name = match[1]!;
-      if (!inPartition.has(name) || seen.has(name)) continue;
-      seen.add(name);
-      const list = callers.get(name);
-      if (list === undefined) callers.set(name, [def.symbol]);
-      else list.push(def.symbol);
-    }
+    if (!observable) calleesOf.set(def.symbol, callees);
   }
-  const keyOf = (symbol: string): string =>
-    replaceInCode(steps.get(symbol)!, SYMBOL, (whole, name: string) =>
-      inPartition.has(name) ? `@#${classOf.get(name) ?? "?"}` : whole,
-    );
-  const queue = partition.map((def) => def.symbol);
-  const queued = new Set(queue);
-  let refinements = 0;
-  const limit = 8 * partition.length + 64;
-  while (queue.length !== 0) {
-    const symbol = queue.shift()!;
-    queued.delete(symbol);
-    if (++refinements > limit) return [...parts];
-    const next = digest(keyOf(symbol));
-    if (classOf.get(symbol) === next) continue;
-    classOf.set(symbol, next);
-    for (const caller of callers.get(symbol) ?? []) {
-      if (queued.has(caller)) continue;
-      queued.add(caller);
-      queue.push(caller);
+  const classOf = new Map<string, string>();
+  const entered = new Set<string>();
+  const pending = [...calleesOf.keys()];
+  while (pending.length !== 0) {
+    const symbol = pending[pending.length - 1]!;
+    if (!entered.has(symbol)) {
+      entered.add(symbol);
+      for (const callee of calleesOf.get(symbol)!)
+        if (calleesOf.has(callee) && !entered.has(callee)) pending.push(callee);
+      continue;
     }
+    pending.pop();
+    if (classOf.has(symbol)) continue;
+    const key = replaceInCode(steps.get(symbol)!, SYMBOL, (whole, name: string) => {
+      const callee = classOf.get(name);
+      return callee === undefined ? whole : `@#${callee}`;
+    });
+    classOf.set(symbol, digest(key));
   }
 
   // Fold each equivalence class into its first member.
@@ -550,8 +536,9 @@ export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
   const out = [...parts];
   const targets = new Set<string>();
   let folded = false;
-  for (const def of partition) {
-    const key = classOf.get(def.symbol)!;
+  for (const def of defs) {
+    const key = classOf.get(def.symbol);
+    if (key === undefined) continue;
     const first = canonical.get(key);
     if (first === undefined) {
       canonical.set(key, def.symbol);

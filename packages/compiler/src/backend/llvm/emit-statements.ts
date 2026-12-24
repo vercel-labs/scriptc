@@ -88,6 +88,7 @@ import {
 import { emitBytesLoopVersionGuard, type BytesLoopVersion } from "./bytes-loop-versions.js";
 import { bytesHeaderAlias } from "./bytes-alias.js";
 import { mangleLocal } from "../mangle.js";
+import { findLoopInt32Locals } from "./int32-locals.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import type { LlValue } from "./expr-context.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
@@ -2879,7 +2880,9 @@ function emitVersionedLoop(
     originalRanges = emitter.integerRanges,
     originalUnitReads = emitter.stringUnitReads,
     originalLengthReads = emitter.stringLengthReads,
-    originalScopes = emitter.bytesAliasScopes;
+    originalScopes = emitter.bytesAliasScopes,
+    originalInt32 = emitter.int32Locals,
+    originalInt32Writes = emitter.int32LocalWrites;
   LOOPS.of(emitter).bytesLoopVersioning.add(s);
   try {
     B.startBlock(slow);
@@ -2902,6 +2905,40 @@ function emitVersionedLoop(
     B.startBlock(fast);
     declareAliasScopes(emitter, scoped?.scopes ?? []);
     emitter.bytesBounds = new Set([...originalBounds, ...version.bounds]);
+    // The guard proves these ranges, so a local the loop body declares and
+    // writes only within them keeps its value in an i32 slot of its own in
+    // the fast copy; the checked copy keeps its double, where a read the
+    // guard does not cover can still be NaN.
+    if (emitter.debug === null && version.ranges.size > 0) {
+      // A local an enclosing version already keeps in an i32 slot keeps that
+      // slot: a second alloca would shadow it, and one function cannot name
+      // two values alike.
+      const taken = new Set(
+        [...originalInt32].filter(([, local]) => local.slot !== undefined).map(([id]) => id),
+      );
+      const proven = findLoopInt32Locals(
+        s,
+        emitter.currentFunctionBody,
+        emitter.currentLocals,
+        // The fast copy's facts: the guard proves every range the version
+        // adds, so a local written only within them is an exact integer here
+        // even when the function-wide analysis left it a double.
+        emitter.integerRanges,
+        new Set([...originalInt32.keys(), ...taken, ...emitter.integerLoopBindings.keys()]),
+      );
+      if (proven.locals.size > 0) {
+        const locals = new Map(originalInt32);
+        for (const [id, local] of proven.locals) {
+          const slot = B.slot();
+          B.entryAllocas.push(
+            `${slot} = alloca i32 ; int32 ${llvmCommentText(emitter.currentLocals.get(id)?.name ?? id)}`,
+          );
+          locals.set(id, { ...local, slot });
+        }
+        emitter.int32Locals = locals;
+        emitter.int32LocalWrites = new Set([...originalInt32Writes, ...proven.values]);
+      }
+    }
     // Each fast copy reads the string's length its side of the guard took.
     const lengthReads = (length: string | null | undefined): void => {
       if (length != null && version.unitLengths.size > 0)
@@ -2942,6 +2979,8 @@ function emitVersionedLoop(
   } finally {
     emitter.bytesBounds = originalBounds;
     emitter.bytesOwned = originalOwned;
+    emitter.int32Locals = originalInt32;
+    emitter.int32LocalWrites = originalInt32Writes;
     emitter.integerRanges = originalRanges;
     emitter.stringUnitReads = originalUnitReads;
     emitter.stringLengthReads = originalLengthReads;

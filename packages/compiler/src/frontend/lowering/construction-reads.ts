@@ -56,7 +56,7 @@ export function classHierarchyOf(
   const derived = new Map<ts.Node, ts.ClassLikeDeclaration[]>();
   const open: ts.ClassLikeDeclaration[] = [];
   for (const sf of sourceFiles) {
-    if (sf.isDeclarationFile || !sf.text.includes("extends")) continue;
+    if (sf.isDeclarationFile || !ts.sourceTextIncludes(sf, "extends")) continue;
     ts.walkPreorder(sf, (node) => {
       if (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) return undefined;
       const heritage = extendsExpressionOf(node);

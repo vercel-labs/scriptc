@@ -4960,17 +4960,35 @@ static void scr_dyn_perf_entry_init(void) {
       scr_dyn_new_func(scr_closure_new(NULL, 0), scr_dyn_perf_node_timing_to_json, 0,
                        "native:PerformanceNodeTiming", "toJSON"));
   scr_error_prototype_hide(node_timing, "toJSON", 6);
-  ScrDyn *entry_protos[4] = {base, mark, measure, resource};
-  for (size_t i = 0; i < 4; i++) {
+  ScrDyn *entry_protos[5] = {base, mark, measure, resource, node_entry};
+  for (size_t i = 0; i < 5; i++) {
     scr_dyn_obj_set(entry_protos[i], "toJSON", 6,
         scr_dyn_new_func(scr_closure_new(NULL, 0), scr_dyn_perf_entry_to_json, 0,
                          "native:PerformanceEntry", "toJSON"));
     scr_error_prototype_hide(entry_protos[i], "toJSON", 6);
   }
+  static const char *const entry_fields[] = {"name", "entryType", "startTime", "duration"};
+  for (size_t i = 0; i < 4; i++) {
+    ScrClosure *closure = scr_closure_new(NULL, 1);
+    closure->caps[0] = scr_box_new(SCR_BOX_F64);
+    scr_box_set_f64(closure->caps[0], (double)i);
+    ScrDyn *getter = scr_dyn_new_func(closure, scr_dyn_perf_entry_get, 0,
+                                      "native:PerformanceEntry", entry_fields[i]);
+    scr_dyn_obj_set_accessor(base, entry_fields[i], strlen(entry_fields[i]), getter, NULL);
+  }
+  ScrClosure *detail_caps = scr_closure_new(NULL, 1);
+  detail_caps->caps[0] = scr_box_new(SCR_BOX_F64);
+  scr_box_set_f64(detail_caps->caps[0], 4);
+  ScrDyn *detail_getter = scr_dyn_new_func(detail_caps, scr_dyn_perf_entry_get, 0,
+                                           "native:PerformanceNodeEntry", "detail");
+  scr_dyn_obj_set_accessor(node_entry, "detail", 6, detail_getter, NULL);
+  scr_dyn_obj_set_attrs_at(node_entry, scr_dyn_obj_count(node_entry) - 1, false, false, true);
+  scr_atexit(scr_perf_meta_cleanup);
   scr_dyn_perf_entry_base_proto = base;
   scr_dyn_perf_mark_proto = mark;
   scr_dyn_perf_measure_proto = measure;
   scr_dyn_perf_node_timing_proto = node_timing;
+  scr_dyn_perf_node_entry_proto = node_entry;
   scr_dyn_perf_resource_proto = resource;
   /* The registry's references are the ones that outlive the program; the
    * statics borrow them. The creation references drop here, or the three
@@ -4980,6 +4998,7 @@ static void scr_dyn_perf_entry_init(void) {
   scr_dyn_release(mark);
   scr_dyn_release(measure);
   scr_dyn_release(resource);
+  scr_dyn_release(node_entry);
   scr_dyn_release(node_timing);
   scr_dyn_release(base);
 }

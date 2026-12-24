@@ -4677,8 +4677,10 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
     if (flag_value == NULL) return NULL;
   }
   if (!scr_fs_cb_write_flush(options, &flush) ||
-      !scr_fs_cb_write_data(data, options, &write_data))
+      !scr_fs_cb_write_data(data, options, &write_data)) {
+    scr_dyn_release(flag_value);
     return NULL;
+  }
   double fd = -1;
   bool descriptor = scr_fs_cb_write_fd(path_arg, &fd);
   if (descriptor) {
@@ -4710,12 +4712,9 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
     if (object != NULL) {
       /* stringToFlags over options.flag (a falsy value is the 'w' default),
        * then parseFileMode over options.mode — Node's openSync order. */
-      ScrDyn *flag = flag_value;
       bool ok = !scr_exc_pending() &&
-                scr_fs_cb_open_bits(flag && scr_dyn_truthy(flag) ? flag : NULL, "w", &bits);
-      scr_dyn_release(flag_value);
-      flag_value = NULL;
-      scr_dyn_release(flag);
+                scr_fs_cb_open_bits(flag_value && scr_dyn_truthy(flag_value) ? flag_value : NULL, "w",
+                                    &bits);
       if (ok) {
         ScrDyn *mode_value = scr_fs_cb_option(object, "mode");
         ok = !scr_exc_pending() &&
@@ -4731,6 +4730,11 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
       scr_fs_cb_open_bits(NULL, "w", &bits);
     }
   }
+  /* The one owner gives the value back here, after the open flags are parsed
+   * and before the request: the descriptor form never reaches the branch
+   * above, and every later return sees NULL. */
+  scr_dyn_release(flag_value);
+  flag_value = NULL;
   if (!descriptor && scr_exc_pending()) {
     /* An option member read above threw: the call fails before the open
      * truncates the file. */

@@ -455,7 +455,11 @@ import {
   genericCallInstance,
 } from "./generic-functions.js";
 
-import { codeGenerationCalleeOf, lowerCodeGenerationCall } from "./code-generation.js";
+import {
+  codeGenerationCalleeOf,
+  lowerCodeGenerationCall,
+  lowerReturnThisProbeCall,
+} from "./code-generation.js";
 import { lowerRecordInheritedCall } from "./record-inherited.js";
 import { builtinConstructorNames, builtinConstructorText } from "./held-constructors.js";
 import { fenceDatePrototypeWriteCall } from "./expressions/property-access.js";
@@ -1033,6 +1037,13 @@ function callableHybridClosure(lowerer: Lowerer, value: IrExpr): IrExpr | null {
 
 function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   refuseOwnCallPrototype(lowerer, expr);
+  // `Function("return this")()`: the receiver-free immediate call of the
+  // global-object probe answers the global object (code-generation.ts). A
+  // probe whose result escapes keeps Node's EvalError below.
+  {
+    const probe = lowerReturnThisProbeCall(lowerer, expr);
+    if (probe !== null) return probe;
+  }
   // node:cluster's own event registration (`cluster.on('exit', ...)`) is a
   // method of the exports object, not one of the module's named exports, so
   // it is claimed before the checked-dynamic member path can read the

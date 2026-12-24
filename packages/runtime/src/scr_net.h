@@ -117,6 +117,11 @@ void scr_net_sock_set_native_reader_keep_ctx(ScrNetSocket *s, ScrNetNativeDataFn
 /* The accepting server (BORROWED; NULL on client sockets) — the protocol
  * layer's receiver for server-level fires ('request': this === server). */
 ScrNetServer *scr_net_sock_server(ScrNetSocket *s);
+/* Binds a socket to the server it was handed to (the emit('connection')
+ * hand-over), so a handshake that server rejects reports 'tlsClientError' on
+ * it. Separate from the accepting server's accounting. */
+void scr_net_sock_set_owner_server(ScrNetSocket *s, ScrNetServer *srv);
+ScrNetServer *scr_net_sock_owner_server(ScrNetSocket *s);
 /* socket.setEncoding(enc): utf8 flips 'data' delivery to strings (the
  * chunk-encoding window); real-but-unsupported encodings throw the "not
  * supported yet" Error;
@@ -416,9 +421,13 @@ void scr_net_resolve_async(ScrStr *host /*borrowed*/, ScrNetResolveFn answered,
 ScrNetSocket *scr_net_connect_resolved(double port, ScrStr *name /*borrowed*/,
                                        ScrStr **ips, size_t n); /* +1 */
 ScrNetSocket *scr_net_connect_lookup_dyn(double port, ScrStr *host /*borrowed*/, const ScrDyn *lookup /*borrowed*/, const ScrDyn *attempt /*borrowed, nullable*/); /* +1, NULL on throw */
+bool scr_net_validate_port_dyn(const ScrDyn *v, const char *name, double *out);
+void scr_net_missing_args(void);
 /* A client socket for the Unix socket at `path`, dialed now or (deferred)
  * by scr_net_sock_dial_start. A failure is the deferred 'error'. */
 ScrNetSocket *scr_net_connect_path(ScrStr *path /*borrowed*/, bool deferred); /* +1 */
+/* Node's isPipeName: a string that does not read as a number names a Unix socket path. */
+bool scr_net_dyn_pipe_name(const ScrDyn *v);
 /* net.connect(path[, cb]) and connect({ path }): with `pipe_name_rule`, a
  * numeric string is a localhost port, as in Node. */
 ScrNetSocket *scr_net_connect_path_checked(ScrStr *path /*borrowed*/, bool pipe_name_rule,
@@ -675,6 +684,37 @@ void scr_net_sock_set_transport(ScrNetSocket *s, const ScrNetTransportOps *ops, 
  * call scr_net_sock_adopt_start. */
 ScrNetSocket *scr_net_sock_adopt(ScrNetSocket *raw);
 void scr_net_sock_adopt_start(ScrNetSocket *t);
+
+/* ── linked sockets: TLS over an arbitrary Duplex (scr_tls.c) ──────────
+ * A socket with NO descriptor whose ciphertext side is an inner stream.
+ * The transport owns that stream, hands the bytes it receives to the
+ * engine itself, and reports the stream's readiness through the entries
+ * below. Every other arm (plaintext write and 'drain', decrypted 'data',
+ * EOF and 'end', 'close', destroy) runs exactly as for a dialed socket,
+ * so the handle a program holds behaves like a net.Socket. This is what
+ * new tls.TLSSocket(duplex, options), tls.connect({ socket: duplex }) and
+ * tlsServer.emit('connection', duplex) stand on. The transport is set
+ * before scr_net_sock_link_start, which begins the handshake at the next
+ * sweep (Node starts a wrapped socket's handshake asynchronously too). */
+ScrNetSocket *scr_net_sock_new_linked(void); /* +1, registered */
+bool scr_net_sock_is_linked(const ScrNetSocket *s);
+/* Ciphertext from the inner stream reached the engine's hands: step the
+ * handshake, or deliver the decrypted plaintext, until it wants more. */
+void scr_net_sock_link_kick(ScrNetSocket *s);
+/* The same pass, deferred to the next sweep: Node's stream delivers the
+ * peer's bytes in their own tick, so one side's events (a client's
+ * secureConnect) land before the other's, and no engine call nests. */
+void scr_net_sock_link_schedule(ScrNetSocket *s);
+/* The inner stream ended: the next pass reads until the engine answers EOF,
+ * which is where the socket's 'end' comes from. */
+void scr_net_sock_link_eof(ScrNetSocket *s);
+/* The inner stream can take writes again: held ciphertext and buffered
+ * plaintext go out now, and a handshake waiting on a write resumes. */
+void scr_net_sock_link_writable(ScrNetSocket *s);
+/* The inner stream failed: the socket reports `msg` as its 'error' and
+ * closes, Node's shape for an error on the wrapped stream. */
+void scr_net_sock_link_failure(ScrNetSocket *s, const char *msg);
+void scr_net_sock_link_start(ScrNetSocket *s);
 /* Routes a client socket through an HTTP CONNECT proxy. Call it right
  * after the dial (scr_net_connect to the proxy) and before any transport
  * is set: once TCP is up, `request` (the CONNECT head, copied) is sent

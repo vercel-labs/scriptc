@@ -118,7 +118,7 @@ void scr_tls_sock_on_secure(ScrNetSocket *s, ScrClosure *cb /*moves*/, bool once
  * the https-authority client wrap. scr_http2.c calls both directly —
  * every http2-using binary links the TLS unit (the moduleUsesTls
  * switch), so no registration indirection is needed. */
-void scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len, const char *key, size_t key_len, ScrNetNativeConnFn h2_conn, void *h2_ctx /*moves*/, void (*h2_ctx_free)(void *), ScrClosure *sni_cb /*moves, nullable*/, void *sni_answer_fn);
+ScrNetServer *scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len, const char *key, size_t key_len, ScrNetNativeConnFn h2_conn, void *h2_ctx, void (*h2_ctx_free)(void *), void (*h2_unknown)(void *h2_ctx, ScrNetSocket *sock), ScrClosure *sni_cb, void *sni_answer_fn);
 void scr_tls_h2_client_wrap(ScrNetSocket *sock, ScrStr *host /*borrowed*/, bool reject_unauthorized, const char *ca /*borrowed, NULL = none*/, size_t ca_len);
 /* tls.checkServerIdentity(hostname, cert): Node's standalone hostname
  * verification over a legacy certificate object — undefined when it
@@ -144,6 +144,14 @@ ScrDyn *scr_tls_check_server_identity(ScrStr *hostname /*borrowed*/, const ScrDy
  * whose ClientHello carries no server_name skip the callback and serve
  * the default pair, exactly Node. */
 typedef struct ScrSecureCtx ScrSecureCtx;
+ScrNetSocket *scr_tls_connect_dyn_ctx(double port, ScrStr *host, const struct ScrDyn *opts, ScrClosure *cb, ScrSecureCtx *ctx);
+ScrNetSocket *scr_tls_connect_path_ctx(ScrStr *path, const struct ScrDyn *opts, ScrSecureCtx *ctx, ScrClosure *cb);
+/* tls.connect({ socket: duplex }) with the stream a literal's socket
+ * member names passed apart (the record cannot carry a stream), and the
+ * literal's secureContext member as `ctx` (borrowed, nullable). */
+ScrNetSocket *scr_tls_connect_linked(ScrStream *duplex /*borrowed*/, const struct ScrDyn *opts /*borrowed*/,
+                                     ScrClosure *cb /*moves, nullable*/, ScrSecureCtx *ctx);
+ScrNetSocket *scr_tls_connect_args(const struct ScrDyn *a0, const struct ScrDyn *a1, const struct ScrDyn *a2, ScrClosure *cb);
 ScrSecureCtx *scr_tls_create_secure_context(const char *cert, size_t cert_len, const char *key, size_t key_len); /* +1 */
 /* createSecureContext over a RUNTIME options record: Node's typed option
  * validations first, then the pem walk (+1, or NULL with the exception
@@ -166,6 +174,16 @@ void scr_tls_server_set_ticket_keys(ScrNetServer *server, const ScrDyn *keys);
  * ctx (options.secureContext; borrowed, nullable) or the options record's
  * cert and key. +1, or NULL with the exception pending. */
 ScrNetSocket *scr_tls_wrap_socket(ScrNetSocket *raw, const ScrDyn *opts /*borrowed*/, ScrSecureCtx *ctx /*borrowed, nullable*/);
+/* The same server-mode wrap over an arbitrary Duplex: the linked socket
+ * runs the handshake with the stream as its ciphertext side. +1, or NULL
+ * with the exception pending. */
+ScrNetSocket *scr_tls_wrap_duplex(ScrStream *duplex /*borrowed*/, const ScrDyn *opts /*borrowed*/,
+                                  ScrSecureCtx *ctx /*borrowed, nullable*/);
+/* tlsServer.emit('connection', duplex): the server wraps the stream the
+ * way it wraps an accepted connection (Node's tlsConnectionListener), so
+ * the handshake, the 'secureConnection' handler and the failure story are
+ * the server's own. */
+void scr_tls_server_accept_duplex(ScrNetServer *srv, ScrStream *duplex /*borrowed*/);
 /* tls.getCACertificates(type): validateString + the documented name set,
  * then the compiler-rendered fence — always leaves an exception pending. */
 void scr_tls_ca_certs_chk(const ScrDyn *type, const ScrStr *fence);

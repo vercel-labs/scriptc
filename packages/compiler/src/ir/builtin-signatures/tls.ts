@@ -59,8 +59,26 @@ export const tlsSignatures = defineLibFnSignatures({
    * callback fires post-handshake — Node's secureConnect timing. */
   "tls.connect": { argTypes: [F64, STRING, DYN], result: NETSOCKET_T },
   "tls.connectCb": { argTypes: [F64, STRING, DYN, null], result: NETSOCKET_T },
+  /** tls.connect with the literal's secureContext passed apart from the record. */
+  "tls.connectCtx": { argTypes: [F64, STRING, DYN, SECURECTX_T], result: NETSOCKET_T },
+  "tls.connectCtxCb": { argTypes: [F64, STRING, DYN, SECURECTX_T, null], result: NETSOCKET_T },
+  /** tls.connect({ socket: duplex }) with the literal's socket member
+   * passed apart (a stream cannot ride the checked-dynamic record the walk
+   * reads): the linked socket runs the client handshake over the Duplex.
+   * The *Ctx forms pass a literal's secureContext member aside too. */
+  "tls.connectSocketDuplex": { argTypes: [null, DYN], result: NETSOCKET_T },
+  "tls.connectSocketDuplexCb": { argTypes: [null, DYN, null], result: NETSOCKET_T },
+  "tls.connectSocketDuplexCtx": { argTypes: [null, DYN, SECURECTX_T], result: NETSOCKET_T },
+  "tls.connectSocketDuplexCtxCb": {
+    argTypes: [null, DYN, SECURECTX_T, null],
+    result: NETSOCKET_T,
+  },
   /** tls.connect(path[, options][, callback]): the Unix-socket client. */
   "tls.connectPath": { argTypes: [STRING, DYN, null], result: NETSOCKET_T },
+  /** The Unix-socket client with the context the options supplied. */
+  "tls.connectPathCtx": { argTypes: [STRING, DYN, SECURECTX_T, null], result: NETSOCKET_T },
+  /** tls.connect over a first argument only the run time can read. */
+  "tls.connectArgs": { argTypes: [DYN, DYN, DYN, null], result: NETSOCKET_T },
   // The TLSSocket member surface (authError's `string | null` union is
   // shape-checked in the special cases in validate.ts — the reqHeader pattern).
   /** The TLSSocket member surface on the socket kind: authorized (bool —
@@ -135,6 +153,19 @@ export const tlsSignatures = defineLibFnSignatures({
    * documented members throw the runtime fence. MAY THROW. */
   "tls.wrapSocket": { argTypes: [NETSOCKET_T, DYN], result: NETSOCKET_T },
   "tls.wrapSocketCtx": { argTypes: [NETSOCKET_T, DYN, SECURECTX_T], result: NETSOCKET_T },
+  /** new tls.TLSSocket(duplex, options) in server mode over an arbitrary
+   * Duplex stream (a PassThrough, a user Duplex, a socket wrapped as one):
+   * a linked socket runs the same server handshake with the stream as its
+   * ciphertext side (wrapSocketDuplexCtx passes a literal's secureContext
+   * apart from the record). The first argument is the stream object
+   * itself, passed as its native pointer. MAY THROW. */
+  "tls.wrapSocketDuplex": { argTypes: [null, DYN], result: NETSOCKET_T },
+  "tls.wrapSocketDuplexCtx": { argTypes: [null, DYN, SECURECTX_T], result: NETSOCKET_T },
+  /** tlsServer.emit('connection', duplex): the server wraps the stream the
+   * way it wraps an accepted connection, so the handshake, the
+   * 'secureConnection' handler and the failure story are the server's
+   * own. */
+  "tls.serverAcceptDuplex": { argTypes: [NETSERVER_T, null], result: VOID },
   // createSecureContext({ cert, key }) mints the opaque SNI-answer handle.
   /** tls.createSecureContext({ cert, key }) — parses the PEM pair into an
    * opaque SecureContext handle (secureCtx kind) for SNI callbacks to

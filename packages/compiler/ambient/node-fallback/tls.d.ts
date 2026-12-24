@@ -11,6 +11,7 @@
  * without emitting an event, Node's default for 'tlsClientError' with no listener. */
 declare module "tls" {
   import { Server as NetServer, Socket } from "net";
+  import { Duplex } from "stream";
   /** tls.Server: a net server whose connections handshake first. */
   export interface Server extends NetServer {
     /* serve `context` to clients whose SNI name matches `hostname` ('*'
@@ -142,7 +143,7 @@ declare module "tls" {
     maxVersion?: string;
     [option: string]: unknown;
   }
-  export const TLSSocket: new (socket: Socket, options: TLSSocketOptions) => TLSSocket;
+  export const TLSSocket: new (socket: Socket | Duplex, options: TLSSocketOptions) => TLSSocket;
   export interface CipherNameAndProtocol {
     name: string;
     standardName: string;
@@ -170,8 +171,8 @@ declare module "tls" {
     maxVersion?: SecureVersion;
     port?: number;
     host?: string;
-    /* an open socket to run the client handshake over */
-    socket?: Socket;
+    /* an open socket or Duplex to run the client handshake over */
+    socket?: Socket | Duplex;
     rejectUnauthorized?: boolean;
     ca?: string | Uint8Array | ReadonlyArray<string | Uint8Array>;
     servername?: string;

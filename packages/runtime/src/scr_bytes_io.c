@@ -4666,7 +4666,16 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
                                       const ScrDyn *options) {
   bool flush = false;
   ScrBytes *write_data = NULL;
-  if (!scr_fs_cb_write_options(options) || !scr_fs_cb_write_flush(options, &flush) ||
+  if (!scr_fs_cb_write_options(options)) return NULL;
+  /* Node reads options.flag after getOptions and before it converts the
+   * payload, so a flag getter that changes options.encoding is seen by
+   * Buffer.from: the conversion below must not run first. */
+  if (options->kind != SCR_DYN_STR && options->kind != SCR_DYN_FUNC) {
+    ScrDyn *flag = scr_fs_cb_option(options, "flag");
+    if (flag == NULL) return NULL;
+    scr_dyn_release(flag);
+  }
+  if (!scr_fs_cb_write_flush(options, &flush) ||
       !scr_fs_cb_write_data(data, options, &write_data))
     return NULL;
   double fd = -1;

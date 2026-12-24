@@ -102,6 +102,21 @@ const arrLen: any = new Proxy([1, 2], {
 });
 console.log(JSON.stringify(arrLen), lenLog.join("|"));
 
+const callableLengthTexts: string[] = [];
+for (const method of ["valueOf", "toString"]) {
+  const hook: any = new Proxy(function () { return method === "valueOf" ? 1 : "1"; }, {
+    apply() { return method === "valueOf" ? 1 : "1"; },
+  });
+  const p: any = new Proxy([4, 5], {
+    get(t: any, k: any, r: any) {
+      if (k === "length") return method === "valueOf" ? { valueOf: hook } : { toString: hook };
+      return Reflect.get(t, k, r);
+    },
+  });
+  callableLengthTexts.push(JSON.stringify(p));
+}
+console.log(callableLengthTexts.join("|"));
+
 const nestLog: Log = [];
 const inner: any = objectProxy({ y: 5 }, nestLog, "inner");
 const outer: any = objectProxy({ x: inner, z: 6 }, nestLog, "outer");

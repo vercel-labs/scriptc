@@ -9573,7 +9573,7 @@ ScrDyn *scr_dyn_typed_ref_bag_method(const ScrDyn *d, const char *key, size_t ke
 }
 
 static const ScrDynTypedClassOps *scr_typed_ref_class_ops(const ScrDyn *d) {
-  if (!d->v.typed_ref.klass) return NULL;
+  if (!d->v.typed_ref.klass || !d->v.typed_ref.ptr) return NULL;
   const ScrDynTypedClassOps *ops = (const ScrDynTypedClassOps *)(const void *)d->v.typed_ref.array;
   return ops->exact ? ops->exact(d->v.typed_ref.ptr) : ops;
 }
@@ -9873,10 +9873,18 @@ ScrDyn *scr_dyn_typed_ref_own_member(const ScrDyn *d, const char *key, size_t ke
      * instance) for it. Other capsules answer through scr_dyn_invoke. */
     const ScrDynTypedClassOps *klass = scr_typed_ref_class_ops(d);
     if (!klass) return NULL;
-    ScrStr *name = scr_str_new(key, key_len);
-    bool member = scr_dyn_name_in_strs(name, klass->names, klass->count) || scr_dyn_object_proto_name(name);
-    scr_str_release(name);
-    if (member) return NULL;
+    const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(d, key, key_len);
+    if (extras) {
+      ScrDyn *bag = NULL, *view = NULL;
+      ScrClassExtraProbe probe;
+      if (scr_class_extra_state(d, extras, key, key_len, &bag, &view, &probe)) {
+        if (!probe.found || !probe.plain) return NULL;
+        return scr_class_extra_value(bag, key, key_len);
+      }
+    }
+    if (scr_dyn_name_in_strs_bytes(key, key_len, klass->names, klass->count) ||
+        scr_dyn_object_proto_name_bytes(key, key_len))
+      return NULL;
     ScrDyn *view = scr_dyn_typed_ref_materialize(d);
     if (scr_exc_pending()) {
       scr_dyn_release(view);
@@ -20962,7 +20970,7 @@ static ScrDyn *scr_dyn_to_primitive_js_held(const ScrDyn *d) {
         scr_str_release(tag);
         return out;
       }
-      if (!m || m->kind != SCR_DYN_FUNC) { scr_dyn_release(m); continue; }
+      if (!m || !scr_dyn_is_callable(m)) { scr_dyn_release(m); continue; }
       /* OrdinaryToPrimitive performs a method call, not a bare function
        * call: an own coercion hook observes the source object as `this`. */
       scr_dyn_this_push_dyn(d);
@@ -21063,7 +21071,7 @@ static ScrStr *scr_dyn_string_coerce_js_held(const ScrDyn *d) {
         // Symbol.toStringTag ("[object Math]").
         return scr_dyn_object_tag(d);
       }
-      if (!m || m->kind != SCR_DYN_FUNC) { scr_dyn_release(m); continue; }
+      if (!m || !scr_dyn_is_callable(m)) { scr_dyn_release(m); continue; }
       /* OrdinaryToPrimitive performs a method call, not a bare function
        * call: an own coercion hook observes the source object as `this`. */
       scr_dyn_this_push_dyn(d);
@@ -21475,7 +21483,7 @@ static bool scr_dyn_number_coerce_js_held(const ScrDyn *d, double *out) {
         }
         continue;
       }
-      if (m->kind != SCR_DYN_FUNC) { scr_dyn_release(m); continue; }
+      if (!scr_dyn_is_callable(m)) { scr_dyn_release(m); continue; }
       scr_dyn_this_push_dyn(d);
       ScrDyn *r = scr_dyn_call(m, NULL, 0, hint[i]);
       scr_dyn_this_pop();
@@ -25147,11 +25155,21 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
   if (recv->kind == SCR_DYN_TYPED_REF && recv->v.typed_ref.commit &&
       (!strncmp(recv->v.typed_ref.type_key, "record:", 7) ||
        !strncmp(recv->v.typed_ref.type_key, "object:", 7))) {
+    const ScrDynTypedClassOps *extras = scr_typed_ref_class_extras(recv, key->data, key->len);
+    if (extras && scr_class_extra_key_delete(recv, extras, key->data, key->len, key, strict))
+      return;
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(recv);
-    bool own = !scr_exc_pending() && materialized->kind == SCR_DYN_OBJ &&
-               scr_dyn_entry(materialized, key) != NULL;
+    bool has_own = !scr_exc_pending() && materialized->kind == SCR_DYN_OBJ &&
+                   (scr_dyn_is_layout(materialized)
+                        ? scr_dyn_layout_slot(materialized, key->data, key->len) != NULL
+                        : scr_dyn_entry(materialized, key) != NULL);
+    if (!scr_exc_pending() && materialized->kind == SCR_DYN_OBJ && !has_own &&
+        !scr_error_slot_name_bytes(key->data, key->len)) {
+      scr_dyn_release(materialized);
+      return;
+    }
     if (!scr_exc_pending()) scr_dyn_key_delete(materialized, key, strict);
-    bool deleted = own && !scr_exc_pending();
+    bool deleted = has_own && !scr_exc_pending();
     if (!scr_exc_pending()) {
       scr_dyn_typed_ref_commit(recv);
       /* The native layout requires this field, so the commit rejected the

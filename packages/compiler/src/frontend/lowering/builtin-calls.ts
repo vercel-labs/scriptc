@@ -15,6 +15,7 @@ import {
 import { lowerCreateSlidingWindowHistogramCall } from "./builtins/sliding-histogram.js";
 import {
   lowerEnvironmentData,
+  lowerPostMessageToThread,
   lowerReceiveMessageOnPort,
   lowerUncloneable,
   lowerUntransferable,
@@ -322,6 +323,9 @@ export function lowerBuiltinCall(
   }
   if (bi.module === "worker_threads" && bi.member === "receiveMessageOnPort") {
     return lowerReceiveMessageOnPort(lowerer, expr);
+  }
+  if (bi.module === "worker_threads" && bi.member === "postMessageToThread") {
+    return lowerPostMessageToThread(lowerer, expr);
   }
   if (
     bi.module === "worker_threads" &&

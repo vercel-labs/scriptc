@@ -27,6 +27,8 @@ enum {
    * in the event's data. `code` carries the request's sequence number. */
   SCR_WORKER_CPUTIME,
   SCR_WORKER_CPUTIME_RESULT,
+  SCR_WORKER_PORT_MESSAGE,
+  SCR_WORKER_MESSAGING_RESULT,
 };
 
 /* Consumes data, including on failure. Borrows the parent's mailbox. With
@@ -62,6 +64,13 @@ bool scr_worker_thread_post(ScrWorkerThread *worker, ScrMessage *message);
 /* A worker.stdin chunk (data copied), or with end the end of the input.
  * False once the worker's inbox has closed. */
 bool scr_worker_thread_post_stdin(ScrWorkerThread *worker, const void *data, size_t len, bool end);
+void scr_worker_thread_register(uint64_t id, ScrMailbox *inbox);
+void scr_worker_thread_unregister(uint64_t id);
+ScrMailbox *scr_worker_thread_inbox(uint64_t id);
+bool scr_worker_post_to_inbox(ScrMailbox *inbox, uint64_t source, ScrMessage *message, uint64_t seq);
+void scr_worker_post_messaging_result(uint64_t sender, uint64_t seq, int result);
+ScrPromise *scr_worker_post_message_to_thread(ScrDyn *thread_id, ScrDyn *value, ScrDyn *transfer,
+                                              ScrDyn *timeout);
 /* worker.performance: the worker's last published loop metrics (its loop
  * start and idle time in milliseconds on the process timeline), false
  * before its loop has turned. Any thread holding a reference may read. */

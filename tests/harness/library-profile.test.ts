@@ -166,7 +166,7 @@ describe("library profile validation", () => {
   });
 
   test("parse error", () => expectSc4001("{ not json", "not valid JSON"));
-  test("wrong format", () => expectSc4001({ ...good, profile_format: 3 }, "profile_format"));
+  test("wrong format", () => expectSc4001({ ...good, profile_format: 4 }, "profile_format"));
   test("the cstring class requires profile_format 2", () => {
     const cstringExport = {
       export: "greet",
@@ -770,7 +770,7 @@ describe("library profile host-callback channels", () => {
   test("a registration symbol without channels refuses (the anti-inert posture)", () =>
     expectSc4001(
       { ...good, abi: { ...good.abi, callback_register_symbol: "kx_set_callback" } },
-      "declares no channels",
+      "neither 'callbacks' nor 'host_operations'",
     ));
 
   test("the registration symbol keeps the prefix and pairwise-distinct rules", () => {

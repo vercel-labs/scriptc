@@ -1,4 +1,5 @@
 import type { IrFunction, IrGlobal, IrModule, IrStmt } from "./ir.js";
+import { namedOutsideFunctions } from "./named-outside-functions.js";
 import {
   eachNodeOfKinds,
   type IrNodeIndex,
@@ -48,10 +49,11 @@ export function dropUnusedConstantGlobals(mod: IrModule, nodes?: IrNodeIndex): I
       }
     });
 
-  const dropped = new Set<string>();
-  for (const id of candidates.keys())
-    if (!reads.has(id) && stores.get(id) !== false && !namedOutsideFunctions(mod, id))
-      dropped.add(id);
+  // The candidate globals nothing reads; the module's class metadata decides
+  // the rest in one scan (named-outside-functions.ts).
+  const unnamed = [...candidates.keys()].filter((id) => !reads.has(id) && stores.get(id) !== false);
+  const named = namedOutsideFunctions(mod, new Set(unnamed));
+  const dropped = new Set(unnamed.filter((id) => !named.has(id)));
   if (dropped.size === 0) return mod;
 
   const prune = (stmt: IrStmt): IrStmt =>
@@ -98,22 +100,6 @@ function literalStore(store: IrStmt & { kind: "assign" | "varDecl" }): boolean {
   const value = store.kind === "assign" ? store.value : store.init;
   if (value === null) return true;
   return value.kind === "numLit" || value.kind === "boolLit" || value.kind === "strLit";
-}
-
-/** Whether `id` is named by class metadata or a verified contract, which
- * the function walk does not visit. */
-function namedOutsideFunctions(mod: IrModule, id: string): boolean {
-  for (const cls of mod.classes ?? []) {
-    if (cls.baseValueGlobal === id) return true;
-    for (const field of cls.symbolFields ?? [])
-      if ("globalId" in field && field.globalId === id) return true;
-  }
-  const contracts = mod.contracts;
-  if (contracts?.immortalGlobals?.includes(id)) return true;
-  const needle = `\0${id}`;
-  if (contracts?.int32Locals?.some((entry) => entry.includes(needle))) return true;
-  if (contracts?.int32Elements?.some((entry) => entry.includes(needle))) return true;
-  return false;
 }
 
 /** Whether a statement list names a dropped global. */

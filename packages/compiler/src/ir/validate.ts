@@ -406,7 +406,9 @@ export function validateModule(mod: IrModule): IrValidationError[] {
         });
         continue;
       }
-      if (fn.async === true || fn.generator !== undefined) {
+      // A host-loop async export is admitted (e.async): the wrapper drives
+      // its promise on the pump. Generators stay a bug here.
+      if ((fn.async === true && e.async !== true) || fn.generator !== undefined) {
         errors.push({
           message: `library export "${e.symbol}": "${e.fnName}" is async/generator`,
           loc: fn.loc,
@@ -441,7 +443,13 @@ export function validateModule(mod: IrModule): IrValidationError[] {
           });
         }
       });
-      if (e.returns === "void" ? fn.returnType.kind !== "void" : !fits(e.returns, fn.returnType)) {
+      const returnFits =
+        e.async === true && e.returns === "void"
+          ? true // the compiled async function returns a promise; the ABI return is void
+          : e.returns === "void"
+            ? fn.returnType.kind === "void"
+            : fits(e.returns, fn.returnType);
+      if (!returnFits) {
         errors.push({
           message: `library export "${e.symbol}": return class "${e.returns}" over IR type "${fn.returnType.kind}"`,
           loc: fn.loc,
@@ -459,9 +467,11 @@ export function validateModule(mod: IrModule): IrValidationError[] {
     // compiler bug), slots are the declaration order, and every channel
     // has its matching ffiImport (the lowering recognizes calls by it).
     const cbs = mod.lib.callbacks ?? [];
-    if (cbs.length > 0 !== (mod.lib.callbackRegisterSymbol !== undefined)) {
+    // The registration symbol also carries host-operation dispatch (P3), so
+    // it may be present with no callback channels.
+    if (cbs.length > 0 && mod.lib.callbackRegisterSymbol === undefined) {
       errors.push({
-        message: "library callbacks and callbackRegisterSymbol must be present together",
+        message: "library callbacks require callbackRegisterSymbol",
         loc: entryLoc,
       });
     }
@@ -4508,6 +4518,22 @@ function validateFunction(
     }
     if (e.fn === "worker.new" && !workers)
       errors.push({ message: "Worker construction requires worker execution mode", loc: e.loc });
+    if (e.fn === "hostOperation") {
+      // (name: string literal, payload?: bytes) -> Promise<bytes>. The
+      // library prepare pass checks the declared operation list (SC4027).
+      if (e.args.length !== 1 && e.args.length !== 2)
+        err("hostOperation takes a name and an optional payload", e.loc);
+      if (e.args[0]?.type.kind !== "string") err("hostOperation's name must be a string", e.loc);
+      if (
+        e.args[1] !== undefined &&
+        e.args[1].kind !== "unitLit" &&
+        e.args[1].type.kind !== "bytes"
+      )
+        err("hostOperation's payload must be a Uint8Array", e.loc);
+      if (e.type.kind !== "promise" || e.type.inner.kind !== "bytes")
+        err("hostOperation must be promise<Uint8Array>-typed", e.loc);
+      return;
+    }
     const sig = libFnSignature(e.fn);
     if (sig === undefined) {
       err(`libCall of unknown library function "${e.fn as string}"`, e.loc);
@@ -4634,6 +4660,7 @@ function validateFunction(
     // whose element signature the event (a literal at the call site)
     // selects; their own check below requires a func array.
     const variableResult =
+      e.fn === "promise.payloadRef" ||
       e.fn === "net.serverListeners" ||
       e.fn === "http.serverListeners" ||
       // The typed encodeInto answers the call site's own { read, written }
@@ -5107,6 +5134,20 @@ function validateFunction(
         def.arms[1]!.kind === "undefinedT";
       if (!ok) {
         err(`libCall process.stdinIsRaw must return the 'boolean | undefined' union`, e.loc);
+      }
+      return true;
+    }
+    if (e.fn === "process.stdinRawMode") {
+      const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+      const kinds = def?.arms
+        .map((a) => a.kind)
+        .sort()
+        .join(",");
+      if (kinds !== "bool,string,undefinedT") {
+        err(
+          `libCall process.stdinRawMode must return the 'raw | io | false | undefined' union`,
+          e.loc,
+        );
       }
       return true;
     }
@@ -5852,7 +5893,7 @@ function validateFunction(
       }
       return true;
     }
-    if (e.fn === "qs.parse" || e.fn === "qs.parseCustom") {
+    if (e.fn.startsWith("qs.parse") && !e.fn.startsWith("qs.parseDyn")) {
       // Result: a pure index-signature record whose value union
       // carries a string arm and a string[] arm (undefined tolerated
       // — @types/node's Dict — and f64 too: the header-family
@@ -6919,9 +6960,12 @@ function validateFunction(
         }
         return false;
       };
-      if (e.fn === "emitter.new") {
+      if (e.fn === "emitter.new" || e.fn === "emitter.newAsync") {
         if (e.type.kind !== "object" || e.type.className !== RUNTIME_EMITTER_CLASS) {
-          err(`libCall emitter.new must return '%EventEmitter', got ${e.type.kind}`, e.loc);
+          err(`libCall ${e.fn} must return '%EventEmitter', got ${e.type.kind}`, e.loc);
+        }
+        if (e.fn === "emitter.newAsync" && e.args[0]?.type.kind !== "dyn") {
+          err("libCall emitter.newAsync takes the +1 AsyncResource handle", e.loc);
         }
         return true;
       }

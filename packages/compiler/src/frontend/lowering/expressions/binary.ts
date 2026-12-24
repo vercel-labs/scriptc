@@ -103,7 +103,7 @@ import {
   noteDynamicIdentityComparison,
   notePinnedIdentityComparison,
 } from "../generic-functions.js";
-import { isPerfEntryType, perfEntryTag } from "../builtins/performance.js";
+import { isPerfEntryType, lowerPerfHandlerWrite, perfEntryTag } from "../builtins/performance.js";
 import { isX509Type, x509ToString } from "../builtins/x509.js";
 import { guardNullProto, nullProtoRecordShape } from "../null-prototype.js";
 import { boolLit, dynUndefinedExpr, numLit, strLit, varRef } from "../../../ir/build.js";
@@ -2190,6 +2190,8 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     if (op === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(expr.left)) {
       const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
       if (abortWrite) return abortWrite;
+      const perfWrite = lowerPerfHandlerWrite(lowerer, expr.left, expr.right);
+      if (perfWrite) return perfWrite;
       const eventWrite = lowerEventObjectPropertyWrite(lowerer, expr.left, expr.right);
       if (eventWrite) return eventWrite;
     }
@@ -4963,8 +4965,9 @@ function canBeNonUnitFalsy(type: ts.Type): boolean {
 /** Whether the checker's literal-only type for `node` is only a flow
  * narrowing rather than a value the source fixes at compile time. The fold
  * answers one operand statically, so the operand must be a literal here: see
- * literalValueAt. */
-function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
+ * literalValueAt. A spread uses the same proof for its guard: a narrowed
+ * `false` there does not decide at compile time what the run time flag does. */
+export function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
   // The fold is sound only on a value that IS a compile-time literal at this
   // point: a literal expression, or a const (or a binding nothing in its file
   // writes) whose initializer chain reaches one. A literal-only checker type

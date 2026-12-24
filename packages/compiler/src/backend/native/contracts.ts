@@ -287,6 +287,9 @@ export interface CcOptions {
   eventTarget?: boolean;
   /** The WebAssembly API: compiles scr_wasm.c. */
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming: compiles
+   * scr_wasm_streaming.c alongside the fetch unit. */
+  wasmStreaming?: boolean;
   /** SCR_WASM_JSPI: the build of scr_wasm.c with WebAssembly.Suspending,
    * WebAssembly.promising and SuspendError. */
   wasmJspi?: boolean;
@@ -309,6 +312,7 @@ export interface CcOptions {
   /** SCR_FS_FLAGS: writeFile's `flag` option and copyFile's mode argument
    * (scr_fs_flags.c and that build of scr_fs_cp.c). */
   fsFlags?: boolean;
+  inspPromise?: boolean;
   /** fs.existsSync over a path value that may not be a string: compiles
    * scr_fs_exists_dyn.c. */
   fsExistsValue?: boolean;
@@ -321,9 +325,14 @@ export interface CcOptions {
    * data property (`fn.call = f`; that build of scr_json.c and
    * scr_dyn_invoke.c). */
   fnMemberProps?: boolean;
+  /** The program constructs a Proxy: the runtime compiles scr_dyn_proxy.c
+   * (the SCR_NATIVE_PROXY build) in place of scr_json.c. */
+  nativeProxy?: boolean;
   /** The BYTE-data spellings of the options write and
    * fs.promises.writeFile: compiles scr_fs_bytes_write.c. */
   fsBytesWrites?: boolean;
+  /** Off-thread fs/promises (scr_fsp_async.c). */
+  fspAsync?: boolean;
   /** string_decoder's checked-dynamic chunk forms: compiles
    * scr_bytes_strdec_dyn.c. */
   strdecDyn?: boolean;
@@ -615,6 +624,19 @@ export interface LibArchiveOptions {
    * every cache tier keys it automatically; omitted = the classic
    * archive, unchanged. */
   threadInstances?: boolean;
+  /** The profile_format-3 host-loop pump: compile the source archive with
+   * -DSCR_HOST_LOOP and append scr_async.c + scr_host_loop.c (the pump's
+   * units), or select the matching prebuilt library-pack flavor. Omitted =
+   * the async_free library, byte for byte. */
+  hostLoop?: boolean;
+  /** Checked-dynamic promise work (scr_async_dyn.c). */
+  dynAsync?: boolean;
+  /** A promise inspection (util.inspect's promise arm): the archive's
+   * scr_inspect.c build reads a rejected promise's reason through
+   * scr_async_dyn.c. */
+  inspPromise?: boolean;
+  /** Off-thread fs/promises (scr_fsp_async.c and the SCR_FSP_ASYNC builds). */
+  fspAsync?: boolean;
   /** IR-detected link gates (the compileC precedent, refusal-narrowed). */
   dynInvoke?: boolean;
   /** Buffer.prototype methods on checked-dynamic values: scr_bytes_dyn.c,

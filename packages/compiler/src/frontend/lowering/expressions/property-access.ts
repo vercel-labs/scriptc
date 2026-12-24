@@ -23,6 +23,10 @@ import {
   isGlobalObjectRead,
 } from "../host-globals.js";
 import { hostGlobalValue } from "../host-global-values.js";
+import {
+  lowerEventEmitterAsyncResourceProperty,
+  lowerEventEmitterReferencingResourceProperty,
+} from "../builtins/async-context.js";
 import { fenceConsoleMemberValue } from "../coercions/console-records.js";
 import { consoleMemberRead, programPatchesConsole } from "../console-overrides.js";
 import { globalFunctionValue } from "../global-function-values.js";
@@ -670,6 +674,10 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  const asyncResource = lowerEventEmitterAsyncResourceProperty(lowerer, expr);
+  if (asyncResource !== null) return asyncResource;
+  const carriedEmitter = lowerEventEmitterReferencingResourceProperty(lowerer, expr);
+  if (carriedEmitter !== null) return carriedEmitter;
   // Replaceable process functions read as values (process-overrides.ts):
   // answered before any lowering that would lower the receiver as a value
   // and fence its member.

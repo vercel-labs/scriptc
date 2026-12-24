@@ -88,6 +88,15 @@ export const EXECUTABLE_RUNTIME_SOURCES = [
   "scr_glibc_math.c",
 ] as const;
 
+/** The executable runtime sources for a program: the Proxy build swaps the
+ * feature-gated scr_dyn_proxy.c for scr_json.c. */
+export function executableRuntimeSources(nativeProxy: boolean): readonly string[] {
+  if (!nativeProxy) return EXECUTABLE_RUNTIME_SOURCES;
+  return EXECUTABLE_RUNTIME_SOURCES.map((source) =>
+    source === "scr_json.c" ? "scr_dyn_proxy.c" : source,
+  );
+}
+
 export function runtimeSrcDir(): string {
   const testRoot = process.env["SCRIPTC_TEST_RUNTIME_SRC_DIR"];
   if (testRoot !== undefined) return resolve(testRoot);

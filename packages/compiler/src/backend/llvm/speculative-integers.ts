@@ -1034,7 +1034,9 @@ export function emitSpeculativeInteger(
       if (int32 !== undefined) {
         const bits = B.tmp(),
           wide = B.tmp();
-        B.line(`${bits} = load i32, ptr ${host.binding(e.localId).slot}`);
+        B.line(
+          `${bits} = load i32, ptr ${host.int32LocalSlot(e.localId, host.binding(e.localId).slot)}`,
+        );
         B.line(`${wide} = ${int32.signed ? "sext" : "zext"} i32 ${bits} to i64`);
         return wide;
       }

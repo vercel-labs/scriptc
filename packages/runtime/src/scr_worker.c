@@ -119,6 +119,96 @@ static ScrMailEvent *scr_worker_event(unsigned kind, uint64_t source,
   return event;
 }
 
+typedef struct ScrWorkerRegistryEntry {
+  uint64_t id;
+  ScrMailbox *inbox;
+} ScrWorkerRegistryEntry;
+
+static ScrWorkerRegistryEntry *scr_worker_registry;
+static size_t scr_worker_registry_count, scr_worker_registry_capacity;
+#ifdef _WIN32
+static SRWLOCK scr_worker_registry_lock = SRWLOCK_INIT;
+#define SCR_WORKER_REGISTRY_LOCK() AcquireSRWLockExclusive(&scr_worker_registry_lock)
+#define SCR_WORKER_REGISTRY_UNLOCK() ReleaseSRWLockExclusive(&scr_worker_registry_lock)
+#else
+static pthread_mutex_t scr_worker_registry_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SCR_WORKER_REGISTRY_LOCK() (void)pthread_mutex_lock(&scr_worker_registry_lock)
+#define SCR_WORKER_REGISTRY_UNLOCK() (void)pthread_mutex_unlock(&scr_worker_registry_lock)
+#endif
+
+void scr_worker_thread_register(uint64_t id, ScrMailbox *inbox) {
+  if (!inbox) return;
+  ScrMailbox *held = scr_mailbox_retain(inbox);
+  ScrMailbox *replaced = NULL;
+  SCR_WORKER_REGISTRY_LOCK();
+  size_t slot = scr_worker_registry_count;
+  for (size_t i = 0; i < scr_worker_registry_count; i++)
+    if (scr_worker_registry[i].id == id) slot = i;
+  if (slot == scr_worker_registry_count) {
+    if (scr_worker_registry_count == scr_worker_registry_capacity) {
+      size_t capacity = scr_worker_registry_capacity ? scr_worker_registry_capacity * 2 : 8;
+      ScrWorkerRegistryEntry *grown =
+          realloc(scr_worker_registry, capacity * sizeof *grown);
+      if (!grown) {
+        SCR_WORKER_REGISTRY_UNLOCK();
+        scr_mailbox_release(held);
+        scr_trap("scriptc: out of memory\n");
+      }
+      scr_worker_registry = grown;
+      scr_worker_registry_capacity = capacity;
+    }
+    scr_worker_registry_count++;
+  } else {
+    replaced = scr_worker_registry[slot].inbox;
+  }
+  scr_worker_registry[slot] = (ScrWorkerRegistryEntry){.id = id, .inbox = held};
+  SCR_WORKER_REGISTRY_UNLOCK();
+  scr_mailbox_release(replaced);
+}
+
+void scr_worker_thread_unregister(uint64_t id) {
+  ScrMailbox *gone = NULL;
+  SCR_WORKER_REGISTRY_LOCK();
+  for (size_t i = 0; i < scr_worker_registry_count; i++) {
+    if (scr_worker_registry[i].id != id) continue;
+    gone = scr_worker_registry[i].inbox;
+    scr_worker_registry[i] = scr_worker_registry[--scr_worker_registry_count];
+    break;
+  }
+  SCR_WORKER_REGISTRY_UNLOCK();
+  scr_mailbox_release(gone);
+}
+
+ScrMailbox *scr_worker_thread_inbox(uint64_t id) {
+  ScrMailbox *inbox = NULL;
+  SCR_WORKER_REGISTRY_LOCK();
+  for (size_t i = 0; i < scr_worker_registry_count; i++)
+    if (scr_worker_registry[i].id == id) {
+      inbox = scr_mailbox_retain(scr_worker_registry[i].inbox);
+      break;
+    }
+  SCR_WORKER_REGISTRY_UNLOCK();
+  return inbox;
+}
+
+bool scr_worker_post_to_inbox(ScrMailbox *inbox, uint64_t source, ScrMessage *message, uint64_t seq) {
+  if (!inbox) {
+    scr_message_free(message);
+    return false;
+  }
+  ScrMailEvent *event = scr_worker_event(SCR_WORKER_PORT_MESSAGE, source, 0, message);
+  event->length = (size_t)seq;
+  scr_mailbox_post(inbox, event);
+  return true;
+}
+
+void scr_worker_post_messaging_result(uint64_t sender, uint64_t seq, int result) {
+  ScrMailbox *inbox = scr_worker_thread_inbox(sender);
+  if (!inbox) return;
+  scr_mailbox_post(inbox, scr_worker_event(SCR_WORKER_MESSAGING_RESULT, seq, result, NULL));
+  scr_mailbox_release(inbox);
+}
+
 ScrWorkerThread *scr_worker_thread_retain(ScrWorkerThread *worker) {
   atomic_fetch_add_explicit(&worker->references, 1, memory_order_relaxed);
   return worker;
@@ -450,6 +540,9 @@ static void scr_worker_thread_run(ScrWorkerThread *worker) {
   }
   scr_stdio_capture = NULL;
   scr_worker_current = NULL;
+  /* The lengths point into the thread record (or the copy scr_lib_cleanup
+   * freed), which scr_worker_thread_release frees below. */
+  scr_context_argv_lengths = NULL;
   scr_exc_alert_thread_exit();
 #ifdef SCR_EXC_FLAG
   pthread_mutex_lock(&worker->flag_lock);
@@ -538,6 +631,7 @@ ScrWorkerThread *scr_worker_thread_start(ScrWorkerEntry entry, uint32_t root,
   }
   worker->inbox = scr_mailbox_new_thread();
   if (!worker->inbox) goto failed;
+  scr_worker_thread_register(worker->id, worker->inbox);
   if (scr_worker_stats()) worker->spawned_ns = scr_hrtime_ns();
 #ifdef _WIN32
   worker->thread = (HANDLE)_beginthreadex(NULL, stack_size > UINT_MAX ? UINT_MAX : (unsigned)stack_size,
@@ -564,6 +658,7 @@ ScrWorkerThread *scr_worker_thread_start(ScrWorkerEntry entry, uint32_t root,
 #endif
   return worker;
 failed:
+  scr_worker_thread_unregister(worker->id);
   for (int i = 0; i < worker->argc; i++) free(worker->argv[i]);
   free(worker->argv);
   free(worker->argv_len);

@@ -53,7 +53,7 @@ import {
   withinUint32,
   type IntegerRange,
 } from "../../ir/integer-ranges.js";
-import { charAtUnitRead, emitArrayValues } from "./expr-containers.js";
+import { charAtUnitRead, emitArrayValues, emitRetargetedTransferCheck } from "./expr-containers.js";
 import {
   constantDivisor,
   emitCheckedRemainder,
@@ -228,7 +228,9 @@ export function emitLiteralExpr(
       }
       if (host.int32Locals.has(e.localId)) {
         const bits = B.tmp();
-        B.line(`${bits} = load i32, ptr ${host.binding(e.localId).slot}`);
+        B.line(
+          `${bits} = load i32, ptr ${host.int32LocalSlot(e.localId, host.binding(e.localId).slot)}`,
+        );
         return host.int32LocalValue(e.localId, bits, e.type);
       }
       if (host.floatLocals.has(e.localId)) return host.floatLocalValue(e.localId, e.type);
@@ -727,9 +729,10 @@ export function emitOperatorExpr(
         // The written value is proven in the local's range: no wrap.
         const old = B.tmp();
         const next = B.tmp();
-        B.line(`${old} = load i32, ptr ${b.slot}`);
+        const slot = host.int32LocalSlot(e.localId, b.slot);
+        B.line(`${old} = load i32, ptr ${slot}`);
         B.line(`${next} = ${e.op === "+" ? "add" : "sub"} i32 ${old}, 1`);
-        B.line(`store i32 ${next}, ptr ${b.slot}`);
+        B.line(`store i32 ${next}, ptr ${slot}`);
         return host.int32LocalValue(e.localId, e.prefix ? next : old, e.type);
       }
       if (b.kind === "boxed") {
@@ -793,6 +796,8 @@ export function emitOperatorExpr(
       // value — release the old value before storing the retained value.
       const self = matchStringSelfConcat(e.localId, e.value);
       if (self) return host.emitStringSelfConcatAssign(e.localId, self.left, self.suffix, true);
+      const boxedAdd = host.emitBoxedJsSelfAdd(e.localId, e.value);
+      if (boxedAdd) return boxedAdd;
       const b = host.binding(e.localId);
       const v = host.emitExpr(e.value);
       if (host.storeInt32Local(e.localId, v, e.value)) return v;
@@ -1596,6 +1601,7 @@ export function emitContainerExpr(
             `call void @scr_arr_reserve_spread(ptr ${arr}, ptr ${v.name}, ${host.sizeType} ${plain})`,
           );
           // A literal with spreads is never an int32 allocation.
+          emitRetargetedTransferCheck(host, v.name, v.type, elem);
           host.emitArrayCopyLoop(arr, v.name, runtimeAccess(acc));
           continue;
         }

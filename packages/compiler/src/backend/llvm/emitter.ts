@@ -7,12 +7,12 @@ import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { analyzeFrameEscapes, type FrameEscapes } from "./frame-escapes.js";
 import { wasmBoundsChecks } from "./wasm-modules.js";
-import { emitJsMovedSelfAdd, jsImmediates, jsTruthy } from "./jsval.js";
+import { emitJsBoxedSelfAdd, emitJsMovedSelfAdd, jsImmediates, jsTruthy } from "./jsval.js";
 import { JsIcSites } from "../../ir/js-ic.js";
 import type { JsGroup, JsGroupPlan } from "../../ir/js-groups.js";
 import { type ArraySearchKind } from "./array-search.js";
 import { emitStringInputs } from "./string-lifetimes.js";
-import { emitThreadSlotsIntrinsic } from "./thread-slots.js";
+import { emitThreadSlotsIntrinsic, threadLocalGlobals } from "./thread-slots.js";
 import { emitParallelIntrinsic } from "./parallel-loops.js";
 import {
   CYC_BUF,
@@ -152,6 +152,7 @@ import {
 } from "../../ir/int32-slots.js";
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
+import { dropUnreadObjectKeys } from "../../ir/unread-object-keys.js";
 import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
 import { dropUnusedClassFields } from "../../ir/unused-fields.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
@@ -185,7 +186,7 @@ import {
   findStaticArrayTables,
   type ConstantNumericTable,
 } from "../../ir/constant-tables.js";
-import { findRetargetedElementKeys } from "../../ir/retargeted-arrays.js";
+import { findRetargetedElements, type RetargetedView } from "../../ir/retargeted-arrays.js";
 import {
   allocateFfiCallbackAdapters,
   hasForeignFfiCallback,
@@ -553,7 +554,7 @@ import {
   fieldAliasMetadata,
   isStackUnionSource,
 } from "./receivers.js";
-import { emitClassMembership } from "./narrow-guards.js";
+import { emitClassMembership, emitNarrowGuard } from "./narrow-guards.js";
 import { findLoopCallees, type LoopInlining } from "./loop-callees.js";
 
 export { LlvmUnsupportedError } from "./unsupported.js";
@@ -985,7 +986,10 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                           freezeInitOnlyGlobals(
                                             holdCharLocalsAsUnits(
                                               dropUnwrittenPropertyBags(
-                                                runPairedWhileLoopsAsFor(mod, nodes),
+                                                dropUnreadObjectKeys(
+                                                  runPairedWhileLoopsAsFor(mod, nodes),
+                                                  nodes,
+                                                ),
                                                 nodes,
                                               ),
                                               nodes,
@@ -1346,6 +1350,29 @@ export function boxSlotCount(fn: IrFunction): number {
  * captures). */
 /** Typed-array loop versions nest at most this deep (each doubles a body). */
 export const MAX_BYTES_LOOP_VERSION_DEPTH = 3;
+
+/** Whether evaluating `e` runs no code that could read or write a binding:
+ * a variable read, a literal, or a jsval conversion of one. */
+function inertJsSuffix(e: IrExpr): boolean {
+  switch (e.kind) {
+    case "varRef":
+    case "strLit":
+    case "numLit":
+    case "boolLit":
+      return true;
+    case "libCall":
+      return (
+        (e.fn === "js.fromDyn" ||
+          e.fn === "js.fromStr" ||
+          e.fn === "js.fromF64" ||
+          e.fn === "js.fromBool") &&
+        e.args.length === 1 &&
+        inertJsSuffix(e.args[0]!)
+      );
+    default:
+      return false;
+  }
+}
 
 function mentionsLocal(e: IrExpr, localId: string): boolean {
   const exprNames = (node: IrExpr): boolean => {
@@ -2355,8 +2382,9 @@ export class LlEmitter {
   /** Element keys whose arrays a shared array conversion can retype to a
    * union's element ops (the module's arrayRetype nodes). An element a
    * narrow view releases may then be another union arm, so the release goes
-   * through the array's own element ops. */
-  readonly retargetedElementKeys: ReadonlySet<string>;
+   * through the array's own element ops, and an element a narrow view reads
+   * is checked against its arm (guardRetargetedElem). */
+  readonly retargetedElements: ReadonlyMap<string, readonly RetargetedView[]>;
   /** The program freezes, seals or prevents extensions of untyped values
    * (IrModule.untypedIntegrity): the commits of class views store the
    * view's integrity state in the instance's integrity word. */
@@ -2796,7 +2824,7 @@ export class LlEmitter {
       !dynamicStores.all &&
       dynamicStores.names.size === 0;
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
-    this.retargetedElementKeys = findRetargetedElementKeys(mod);
+    this.retargetedElements = findRetargetedElements(mod);
     this.int32Abis = this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map();
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
@@ -2907,7 +2935,13 @@ export class LlEmitter {
     this.freshFieldStores = construction.freshStores;
     this.publishedTypes = computePublishedTypes(mod, this.nodeIndex, construction);
     const mt = computeMayThrow(mod, {
-      stackChecks: !this.wasi && mod.lib === undefined && !windows,
+      // A host-loop library (profile_format 3) runs async exports on native
+      // fiber stacks the runtime guards, and its init installs the host
+      // thread's guard, so a recursion that exhausts them throws Node's
+      // RangeError instead of running off a fixed stack. Any other library
+      // leaves stack and signal handling to its host.
+      stackChecks:
+        !this.wasi && !windows && (mod.lib === undefined || mod.lib.hostLoop !== undefined),
       published: this.publishedTypes,
       nodes: this.nodeIndex,
     });
@@ -3176,6 +3210,10 @@ export class LlEmitter {
       journalBuilt: !this.journaled ? undefined : () => this.journal?.built(),
       journalOpened: !this.journaled ? undefined : (op) => this.journal?.opened(op),
       contentSymbol: (prefix, text) => this.contentSymbol(prefix, text),
+      checkArrayElem:
+        this.retargetedElements.size === 0
+          ? undefined
+          : (B, value, elem) => this.checkRetargetedElem(B, value, elem),
       journalUsed: !this.journaled
         ? undefined
         : (name, op, args) => this.journal?.used(name, op, args),
@@ -5481,7 +5519,10 @@ export class LlEmitter {
    * unwind returns it as the dummy, so a call in tail position keeps a single
    * return and stays eligible for tail-call and recursion elimination. */
   emitUnwind(passThrough?: string): void {
-    if (this.mod.workers && this.tryStack.length > 0) {
+    // A host-loop library unwinds suspended fibers at loop_shutdown through
+    // the same termination sentinel: skip JS catch/finally on that path.
+    const contextStops = this.mod.workers === true || this.mod.lib?.hostLoop !== undefined;
+    if (contextStops && this.tryStack.length > 0) {
       const stop = this.B.newLabel("context.stop");
       const ordinary = this.B.newLabel("context.throw");
       if (this.executableTls) {
@@ -6020,7 +6061,10 @@ export class LlEmitter {
       B.line(`${fallback} = inttoptr i64 ${raw} to ptr`);
       test(fallback);
     } else {
-      const tl = this.mod.workers === true ? "thread_local " : "";
+      // The runtime declares the guard with SCR_TL, which is thread-local in
+      // a worker executable and in a thread-instanced (instance_per_thread)
+      // library: the declaration has to match or the link fails.
+      const tl = threadLocalGlobals(this.mod) ? "thread_local " : "";
       this.declare(`@scr_stack_guard = external ${tl}global ptr`);
       const guard = B.tmp();
       B.line(`${guard} = load ptr, ptr @scr_stack_guard`);
@@ -9340,6 +9384,36 @@ export class LlEmitter {
     return true;
   }
 
+  /** `local = js.toDyn(js.add(js.fromDyn(local), suffix))` (an untyped
+   * `local += suffix`) on a boxed dyn binding, such as a `var` a closure
+   * appends to: the add and the store run in scr_js_box_add, which appends
+   * in place to a string only the box holds (emitJsBoxedSelfAdd). The
+   * suffix is evaluated before the box is read, so it must run no code
+   * (inertJsSuffix): another closure could otherwise rebind the box in
+   * between. The result is the sum, +1 and owned by the current frame;
+   * null when the general path is needed. */
+  emitBoxedJsSelfAdd(localId: string, value: IrExpr): LlValue | null {
+    if (value.kind !== "libCall" || value.fn !== "js.toDyn" || !jsImmediates(this)) return null;
+    const sum = value.args[0];
+    if (sum?.kind !== "libCall" || sum.fn !== "js.add") return null;
+    const [left, suffix] = sum.args;
+    const b = this.binding(localId);
+    if (
+      b.kind !== "boxed" ||
+      b.local === undefined ||
+      b.local.tdz ||
+      b.type.kind !== "dyn" ||
+      left?.kind !== "libCall" ||
+      left.fn !== "js.fromDyn" ||
+      left.args[0]?.kind !== "varRef" ||
+      left.args[0].localId !== localId ||
+      suffix === undefined ||
+      !inertJsSuffix(suffix)
+    )
+      return null;
+    return emitJsBoxedSelfAdd(this, this.loadBox(b.slot), suffix);
+  }
+
   emitContainerExpr(
     e: ExprOf<
       | "arrayLit"
@@ -9575,7 +9649,56 @@ export class LlEmitter {
   /** A shared array conversion can retype an array of this element type, so
    * the slot a narrow view reads may hold another union arm. */
   retargetedElem(elem: IrType): boolean {
-    return this.retargetedElementKeys.size > 0 && this.retargetedElementKeys.has(typeKey(elem));
+    return this.retargetedElements.size > 0 && this.retargetedElements.has(typeKey(elem));
+  }
+
+  /** Checks the element pointer `value` that a narrow view of an array read
+   * as `elem` before the read uses it as `elem`. A shared array conversion
+   * (arrayRetype) leaves one array under the narrow name and the union's:
+   * a store the frontend cannot see, such as a write through a dynamic view
+   * of the union array, can put another arm in a slot. The union's own tag
+   * helper names the arm of the value: NULL and the null sentinel are its
+   * unit arms, and a record or class union reads the shape word or class id,
+   * so `elem`'s tag answers exactly the values of `elem` and a shape or class
+   * outside the union answers -1. A `T | undefined` union tells only NULL
+   * from a pointer, so a record or class union's view decides when one
+   * exists. Another arm stops the program through the narrowing guard's trap
+   * instead of reading that arm's bytes with the narrow layout. Element
+   * types no shared conversion retypes emit nothing. */
+  guardRetargetedElem(value: string, elem: IrType): void {
+    this.checkRetargetedElem(this.B, value, elem);
+  }
+
+  /** The shared conversion whose union decides guardRetargetedElem for
+   * `elem`, or undefined when no shared conversion retypes `elem`. Only a
+   * pointer union shares the array (emitArrayRetype); a boxed union's
+   * conversion always copies. */
+  retargetedView(elem: IrType): RetargetedView | undefined {
+    if (this.retargetedElements.size === 0) return undefined;
+    const views = this.retargetedElements.get(typeKey(elem));
+    if (views === undefined) return undefined;
+    let view: RetargetedView | undefined;
+    for (const candidate of views) {
+      const union = this.nullableUnions.get(candidate.unionId);
+      if (union === null) continue;
+      if (view === undefined || union.repr !== "single") view = candidate;
+      if (union.repr !== "single") break;
+    }
+    return view;
+  }
+
+  /** guardRetargetedElem in the block builder `B`: the one element check
+   * every narrow read of an array slot makes, in the function being emitted
+   * or in a helper another builder holds (the JSON walkers, the dynamic
+   * snapshots and live views, ShapeHost.checkArrayElem). */
+  checkRetargetedElem(B: BlockBuilder, value: string, elem: IrType): boolean {
+    const view = this.retargetedView(elem);
+    if (view === undefined) return false;
+    const tag = emitUnionTag(B, this.nullableUnions.get(view.unionId), value);
+    const ok = B.tmp();
+    B.line(`${ok} = icmp eq i32 ${tag}, ${view.tag}`);
+    emitNarrowGuard(this, ok, "element", B);
+    return true;
   }
 
   /** Releases an element that a view read from an array slot. When a shared
@@ -9648,6 +9771,10 @@ export class LlEmitter {
         : (table, key, value) => this.journal?.entry(table, key, value),
       declare: (decl) => this.declare(decl),
       cstr: (text) => this.cstr(text),
+      checkArrayElem:
+        this.retargetedElements.size === 0
+          ? undefined
+          : (B, value, elem) => this.checkRetargetedElem(B, value, elem),
       sizeType: this.sizeType,
       compactRefBase: this.compactRefBase,
       rcAudit: this.shapeHost.objectAudit !== false,
@@ -10880,6 +11007,13 @@ export class LlEmitter {
   /** Stores a number into its int32-stored local, when it is one. The
    * value is proven to be in the local's range, so its low 32 bits are the
    * exact value. */
+  /** The slot an int32-stored local's i32 lives in: its own slot when a
+   * version's fast copy allocated one, `fallback` (the site's ordinary
+   * storage for it) otherwise. */
+  int32LocalSlot(localId: string, fallback: string): string {
+    return this.int32Locals.get(localId)?.slot ?? fallback;
+  }
+
   storeInt32Local(localId: string, value: LlValue, expr?: IrExpr): boolean {
     const local = this.int32Locals.get(localId);
     if (local === undefined) return false;
@@ -10896,7 +11030,7 @@ export class LlEmitter {
       bits = B.tmp();
       B.line(`${bits} = ${local.signed ? "fptosi" : "fptoui"} double ${value.name} to i32`);
     }
-    B.line(`store i32 ${bits}, ptr %${mangleLocal(localId)}`);
+    B.line(`store i32 ${bits}, ptr ${this.int32LocalSlot(localId, `%${mangleLocal(localId)}`)}`);
     return true;
   }
 
@@ -11161,6 +11295,7 @@ for (const op of [
   "dyn.jsEntryThunk",
   "dyn.unnamedFuncBoxHelper",
   "dyn.dynFuncAdapterHelper",
+  "dyn.dynCheckBoundFuncHelper",
   "dyn.messageListenerHelper",
   "dyn.messageReaderHelper",
 ])

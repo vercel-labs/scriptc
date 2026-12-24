@@ -21,6 +21,20 @@ export const fsSignatures = defineLibFnSignatures({
   "fs.readFileSync": { argTypes: [STRING, STRING], result: STRING },
   "fs.readFileEncoded": { argTypes: [STRING, STRING], result: STRING },
   "fs.readFdEncoded": { argTypes: [F64, STRING], result: STRING },
+  /** readFileSync over an untyped file descriptor: Node's options ladder,
+   * then getValidatedFd, then the read of the caller's descriptor, which
+   * stays open. Answers the string, Buffer or unchecked value the options
+   * select. */
+  "fs.readFdDyn": { argTypes: [DYN, DYN, STRING], result: DYN },
+  /** readFileSync over an untyped file descriptor with no options: the
+   * caller's Buffer. */
+  "fs.readFdBytesDyn": { argTypes: [DYN, STRING], result: BYTES_U8 },
+  /** writeFileSync and appendFileSync over an untyped file descriptor: the
+   * data at the descriptor's current offset, the descriptor left open. */
+  "fs.writeFdDyn": { argTypes: [DYN, DYN, STRING], result: VOID },
+  /** The same over a descriptor with an options argument the descriptor
+   * lowering does not model: a named refusal (SC2020). */
+  "fs.writeFdOptionsDyn": { argTypes: [DYN, DYN, DYN, STRING], result: VOID },
   /** readFileSync(path) — the Buffer read (+1 bytes); throws catchably
    * like the utf8 form. */
   "fs.readFileSyncBuf": { argTypes: [STRING], result: BYTES_U8 },
@@ -47,6 +61,13 @@ export const fsSignatures = defineLibFnSignatures({
   "fs.mkdirSync": { argTypes: [STRING], result: VOID },
   "fs.rmSync": { argTypes: [STRING], result: VOID },
   "fs.rmdirSync": { argTypes: [STRING], result: VOID },
+  /** Descriptor-relative operations (@scriptc/fs-dir, fs-dir-import.ts): the
+   *  descriptor is the authority, so a child is reached inside it and no
+   *  component of a path is resolved again. */
+  "fs.dirOpenNoFollow": { argTypes: [STRING], result: F64 },
+  "fs.dirOpenChild": { argTypes: [F64, STRING, F64, F64], result: F64 },
+  "fs.dirNames": { argTypes: [F64], result: arrayOf(STRING) },
+  "fs.dirChildKind": { argTypes: [F64, STRING], result: F64 },
   "fs.readdirSync": { argTypes: [STRING], result: arrayOf(STRING) },
   /** `fs.readdirSync(path, { recursive: true })`: every entry below the
    * path, relative to it, in Node's queue order. */
@@ -118,6 +139,7 @@ export const fsSignatures = defineLibFnSignatures({
   // members read (the ladder's answer at a typed slot). `statsFromDynOpt`
   // answers NULL for the dynamic undefined, so its call site builds the
   // `Stats | undefined` union (the runtime's +1-or-NULL answer).
+  "stats.isDyn": { argTypes: [DYN], result: BOOL },
   "fs.statsFromDyn": { argTypes: [DYN], result: STATS_T },
   "fs.statsFromDynOpt": { argTypes: [DYN], result: VOID },
   "fs.fstatSync": { argTypes: [F64], result: STATS_T },

@@ -35,7 +35,7 @@ import {
 import { type CcOptions, type NativeArtifactDependency } from "./contracts.js";
 import {
   runtimeSrcDir,
-  EXECUTABLE_RUNTIME_SOURCES,
+  executableRuntimeSources,
   runtimeFingerprint,
   runtimeFingerprintInputPaths,
 } from "./runtime-inputs.js";
@@ -176,6 +176,7 @@ function linksDynPromiseUnit(opts: CcOptions): boolean {
     // The dns resolve family settles its promise results through the unit
     // (scr_dns_resolve.c).
     opts.dnsResolve === true ||
+    opts.inspPromise === true ||
     // Island promises cross as dyn promise boxes (scr_node_island_handle.c).
     opts.nodeIsland === true ||
     // t.waitFor polls a dyn condition and returns a dyn promise
@@ -229,6 +230,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   // (scr_fs_bytes_write.c), gated apart from the string forms' unit so a
   // program that writes no byte payload keeps both objects unchanged.
   unit((u) => u.opts.fsBytesWrites === true, "scr_fs_bytes_write.c"),
+  unit((u) => u.opts.fspAsync === true, "scr_fsp_async.c"),
   // string_decoder's checked-dynamic chunk forms, beside their typed twins.
   unit((u) => u.opts.strdecDyn === true, "scr_bytes_strdec_dyn.c"),
   // BigIntStats member reads (`statSync(p, { bigint: true })` integers and
@@ -313,6 +315,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
     "scr_event_target.c",
   ),
   unit((u) => u.opts.wasm, "scr_wasm.c"),
+  unit((u) => u.opts.wasmStreaming === true, "scr_wasm_streaming.c"),
   // Node-API addon loading: the napi_* host ABI an addon resolves against.
   unit((u) => u.opts.napi === true, "scr_napi.c"),
   // Module namespace objects as checked-dynamic values.
@@ -321,7 +324,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.moduleNamespaceDyn === true, "scr_module_namespace_dyn.c"),
   unit((u) => u.opts.moduleClass === true, "scr_module_class.c"),
   // Primitive wrapper objects (new String/Number/Boolean, Object(primitive)).
-  unit((u) => u.opts.primitiveWrapper === true, "scr_js_wrapper.c"),
+  unit((u) => u.opts.primitiveWrapper === true || u.opts.napi === true, "scr_js_wrapper.c"),
   // %Iterator% and %Iterator.prototype% as values (ES2025 iterator helpers).
   unit((u) => u.opts.iteratorProto === true, "scr_js_iterator.c"),
   unit((u) => linksDynPromiseUnit(u.opts), "scr_async_dyn.c"),
@@ -441,7 +444,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   // The worker unit compares the env option against SHARE_ENV, its symbol
   // (scr_worker_events.c), so a worker program links the symbol unit even
   // when nothing else in it uses symbols.
-  unit((u) => u.opts.symbol || u.opts.workers, "scr_symbol.c"),
+  unit((u) => u.opts.symbol || u.opts.workers || u.opts.napi === true, "scr_symbol.c"),
+  unit((u) => u.opts.symbol && u.opts.dynAsync, "scr_async_disposable.c"),
   unit((u) => u.opts.assert && u.opts.bigint, "scr_bigint_assert.c"),
   unit((u) => u.opts.qs, "scr_qs.c"),
   // The legacy url unit references the regex, querystring and dyn-async
@@ -567,7 +571,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.dgram, "scr_dgram.c"),
   unit((u) => u.opts.dgram && u.opts.dnsPromises, "scr_dns_promises.c"),
   unit((u) => u.opts.dgram && u.opts.dnsResolve, "scr_dns_resolve.c"),
-  unit((u) => u.opts.dgram && u.opts.dgramDyn, "scr_dgram_dyn.c"),
+  unit((u) => u.opts.dgram && (u.opts.dgramDyn || u.opts.dc), "scr_dgram_dyn.c"),
   unit((u) => u.opts.textCodecDyn, "scr_text_codec_dyn.c"),
   unit((u) => u.opts.watch === true || u.opts.watchEvents === true, "scr_watch.c"),
   // fs.watchFile's stat poller: its own gated unit (no loop hook — the
@@ -741,6 +745,8 @@ const RUNTIME_DEFINES: readonly {
   // scr_dyn_invoke.c's own call/apply/bind dispatch: the source build must
   // name the builds runtime-pack-matrix.mjs selects.
   { define: "SCR_FN_MEMBER_PROPS", when: (opts) => opts.fnMemberProps },
+  // The Proxy build of scr_json.c (scr_dyn_proxy.c).
+  { define: "SCR_NATIVE_PROXY", when: (opts) => opts.nativeProxy === true },
   // scr_child.c's spawnSync and exec/execFile-callback `cwd`/`input`/`shell`
   // entries.
   { define: "SCR_CHILD_CP_OPTIONS", when: (opts) => opts.childOptionExt },
@@ -840,10 +846,9 @@ export async function compileCInternal(
         `compile with a library profile (SCRIPTC_CC=zigcc scriptc build --lib --profile <profile.json>) and link the archive from the app project.`,
     );
   }
-  const runtimeSources =
-    targetPlatform(driver) === "wasi"
-      ? EXECUTABLE_RUNTIME_SOURCES.filter((source) => source !== "scr_child.c")
-      : EXECUTABLE_RUNTIME_SOURCES;
+  const runtimeSources = executableRuntimeSources(opts.nativeProxy === true).filter(
+    (source) => targetPlatform(driver) !== "wasi" || source !== "scr_child.c",
+  );
   const executableSectionFlags = executableSectionEliminationFlags(targetPlatform(driver));
   const windowsSubsystemArgs = windowsSubsystemLinkerArgs(
     targetPlatform(driver),

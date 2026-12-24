@@ -87,6 +87,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "icu.dateToLocale": "scr_intl_date_to_locale",
   "icu.dateToLocaleDyn": "scr_intl_date_to_locale_dyn",
   "icu.localeValue": "scr_intl_locale_value",
+  "icu.numberFormatSupportedLocalesOf": "scr_intl_number_format_supported_locales_of",
+  "icu.dateTimeFormatSupportedLocalesOf": "scr_intl_date_time_format_supported_locales_of",
   "weakMap.promiseKey": "scr_dyn_new_promise",
   "weakMap.is": "scr_weak_map_is",
   "weakSet.is": "scr_weak_set_is",

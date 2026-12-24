@@ -770,7 +770,8 @@ static bool scr_intl_language_tag_valid(const char *s, size_t n) {
 #define SCR_INTL_ALIAS_ROUNDS 5
 
 /** The replacement of the language alias `key` in ICU's locale-id form, or
- * false when the alias table has no such key. */
+ * false when the alias table has no such key. A replacement that names
+ * several alternatives ("SU" -> "RU AM AZ ...") answers the first. */
 static bool scr_intl_alias_lookup(const UResourceBundle *languages, const char *key, char *out,
                                   size_t size) {
   UErrorCode status = U_ZERO_ERROR;
@@ -789,7 +790,10 @@ static bool scr_intl_alias_lookup(const UResourceBundle *languages, const char *
   status = U_ZERO_ERROR;
   ures_getUTF8String(replacement, out, &length, true, &status);
   ures_close(replacement);
-  return U_SUCCESS(status) && (size_t)length < size;
+  if (!U_SUCCESS(status) || (size_t)length >= size) return false;
+  char *alternatives = strchr(out, ' ');
+  if (alternatives != NULL) *alternatives = '\0';
+  return true;
 }
 
 /** `variants` without the subtag `drop` (case-insensitive), so a matched
@@ -1052,6 +1056,25 @@ static bool scr_intl_locale_listed(UEnumeration *available, const char *id) {
       if (a != b) break;
     }
     if (i == want) return true;
+  }
+  return false;
+}
+
+/** Whether ICU lists `id` itself or a prefix of it reached by dropping its
+ * last subtag, once the extension keywords are cut: ECMA-402's
+ * BestAvailableLocale, which supportedLocalesOf asks of each requested tag. */
+static bool scr_intl_locale_available(UEnumeration *available, const char *id) {
+  const char *keywords = strchr(id, '@');
+  const size_t base_len = keywords != NULL ? (size_t)(keywords - id) : strlen(id);
+  char candidate[ULOC_FULLNAME_CAPACITY];
+  if (base_len >= sizeof candidate) return false;
+  memcpy(candidate, id, base_len);
+  candidate[base_len] = '\0';
+  while (candidate[0] != '\0') {
+    if (scr_intl_locale_listed(available, candidate)) return true;
+    char *cut = strrchr(candidate, '_');
+    if (cut == NULL) break;
+    *cut = '\0';
   }
   return false;
 }
@@ -1422,6 +1445,20 @@ static bool scr_intl_segmenter_set(void *ptr, const char *key, size_t len, const
   return false;
 }
 
+/** Appends `text` to `list` unless an equal string is already there: the
+ * dedupe CanonicalizeLocaleList and supportedLocalesOf's own result take. */
+static void scr_intl_list_add_unique(ScrDyn *list, const ScrStr *text) {
+  for (size_t j = 0; j < (size_t)scr_dyn_arr_len(list); j++) {
+    ScrDyn *prior = scr_dyn_arr_at(list, (double)j);
+    if (prior == NULL) return;
+    const bool same = prior->kind == SCR_DYN_STR && prior->v.str->len == text->len &&
+                      memcmp(prior->v.str->data, text->data, text->len) == 0;
+    scr_dyn_release(prior);
+    if (same) return;
+  }
+  scr_dyn_arr_push(list, scr_dyn_new_str(text));
+}
+
 /** CanonicalizeLocaleList over a locales argument the program computed: the
  * tags it names, canonicalized and deduplicated, in order. Undefined and a
  * value without a locale-list length name the empty list; null is Node's
@@ -1544,22 +1581,88 @@ static ScrDyn *scr_intl_locale_list(ScrDyn *locales) {
       scr_intl_bad_locale();
       return NULL;
     }
-    bool seen = false;
-    for (size_t j = 0; !seen && j < (size_t)scr_dyn_arr_len(list); j++) {
-      ScrDyn *prior = scr_dyn_arr_at(list, (double)j);
-      if (prior == NULL) {
-        scr_str_release(text);
-        scr_dyn_release(list);
-        return NULL;
-      }
-      seen = prior->kind == SCR_DYN_STR && prior->v.str->len == text->len &&
-             memcmp(prior->v.str->data, text->data, text->len) == 0;
-      scr_dyn_release(prior);
-    }
-    if (!seen) scr_dyn_arr_push(list, scr_dyn_new_str(text));
+    scr_intl_list_add_unique(list, text);
     scr_str_release(text);
   }
   return list;
+}
+
+/** `Intl.NumberFormat.supportedLocalesOf` and
+ * `Intl.DateTimeFormat.supportedLocalesOf`: the tags of CanonicalizeLocaleList
+ * that ICU's available locales answer for, canonicalized and deduplicated as
+ * Node reports them. `service` names the static method in the localeMatcher
+ * RangeError. +1 array; NULL with the exception pending. */
+static ScrDyn *scr_intl_supported_locales(ScrDyn *locales, ScrDyn *optionsValue,
+                                          const char *service) {
+  ScrDyn *list = scr_intl_locale_list(locales);
+  if (list == NULL) return NULL;
+  ScrIntlOptions options;
+  if (!scr_intl_options(optionsValue, service, &options)) {
+    scr_dyn_release(list);
+    return NULL;
+  }
+  static const char *const MATCHERS[] = { "lookup", "best fit" };
+  if (scr_intl_choice_option(&options, "localeMatcher", MATCHERS, 2, 1) < 0) {
+    scr_dyn_release(list);
+    return NULL;
+  }
+  UErrorCode status = U_ZERO_ERROR;
+  UEnumeration *available = NULL;
+  if (scr_intl_data()) available = uloc_openAvailableByType(ULOC_AVAILABLE_DEFAULT, &status);
+  if (available == NULL || U_FAILURE(status)) {
+    if (available != NULL) uenum_close(available);
+    scr_dyn_release(list);
+    scr_intl_no_data();
+    return NULL;
+  }
+  ScrDyn *result = scr_dyn_new_arr();
+  for (size_t i = 0; i < (size_t)scr_dyn_arr_len(list); i++) {
+    ScrDyn *entry = scr_dyn_arr_at(list, (double)i);
+    if (entry == NULL) {
+      uenum_close(available);
+      scr_dyn_release(result);
+      scr_dyn_release(list);
+      return NULL;
+    }
+    char text[ULOC_FULLNAME_CAPACITY];
+    char icu[ULOC_FULLNAME_CAPACITY];
+    char canonical[ULOC_FULLNAME_CAPACITY];
+    char tag[ULOC_FULLNAME_CAPACITY];
+    bool usable = entry->v.str->len < sizeof text;
+    if (usable) memcpy(text, entry->v.str->data, entry->v.str->len);
+    if (usable) text[entry->v.str->len] = '\0';
+    scr_dyn_release(entry);
+    UErrorCode parse = U_ZERO_ERROR;
+    int32_t parsed = 0;
+    if (usable) {
+      uloc_forLanguageTag(text, icu, (int32_t)sizeof icu, &parsed, &parse);
+      usable = U_SUCCESS(parse) && parse != U_STRING_NOT_TERMINATED_WARNING &&
+               parsed == (int32_t)strlen(text);
+    }
+    if (usable) {
+      scr_intl_canonicalize_language(icu, canonical, sizeof canonical);
+      usable = scr_intl_locale_available(available, canonical);
+    }
+    if (!usable) continue;
+    UErrorCode tagStatus = U_ZERO_ERROR;
+    const int32_t written =
+        uloc_toLanguageTag(canonical, tag, (int32_t)sizeof tag, false, &tagStatus);
+    if (U_FAILURE(tagStatus) || written <= 0 || (size_t)written >= sizeof tag) continue;
+    ScrStr *canonicalTag = scr_str_new(tag, (size_t)written);
+    scr_intl_list_add_unique(result, canonicalTag);
+    scr_str_release(canonicalTag);
+  }
+  uenum_close(available);
+  scr_dyn_release(list);
+  return result;
+}
+
+ScrDyn *scr_intl_number_format_supported_locales_of(ScrDyn *locales, ScrDyn *options) {
+  return scr_intl_supported_locales(locales, options, "Intl.NumberFormat.supportedLocalesOf");
+}
+
+ScrDyn *scr_intl_date_time_format_supported_locales_of(ScrDyn *locales, ScrDyn *options) {
+  return scr_intl_supported_locales(locales, options, "Intl.DateTimeFormat.supportedLocalesOf");
 }
 
 /** The requested tag itself, or the prefix of it that ICU lists: Node

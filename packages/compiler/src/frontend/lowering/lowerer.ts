@@ -20720,9 +20720,9 @@ export class Lowerer {
         "and Intl.DateTimeFormat objects with format(), the toLocaleString(), " +
         "toLocaleDateString() and toLocaleTimeString() forms with a locale and options, " +
         "Intl.Segmenter over a locale list or options (grapheme, word and sentence " +
-        "granularity, with resolvedOptions()), and Intl.NumberFormat's resolvedOptions(); " +
-        "supportedLocalesOf, DateTimeFormat/ListFormat resolvedOptions and the other Intl " +
-        "constructors remain unsupported";
+        "granularity, with resolvedOptions()), Intl.NumberFormat's resolvedOptions() and " +
+        "both classes' supportedLocalesOf(); DateTimeFormat/ListFormat resolvedOptions and " +
+        "the other Intl constructors remain unsupported";
       const typeHints: Record<string, string | undefined> = {
         ArrayBuffer:
           "fixed ArrayBuffer storage and typed-array views are supported; resizable and detached storage are not modeled",

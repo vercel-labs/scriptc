@@ -75,4 +75,11 @@ export const icuSignatures = defineLibFnSignatures({
    * available locales, as Node answers. The segmenter iterates grapheme,
    * word or sentence segments. +1 handle. */
   "icu.segmenterNew": { argTypes: [DYN, DYN], result: DYN },
+  /** `Intl.NumberFormat.supportedLocalesOf(locales, options)` and
+   * `Intl.DateTimeFormat.supportedLocalesOf(locales, options)`: the locales
+   * argument and the options as checked-dynamic values (undefined when
+   * absent). The runtime canonicalizes the list, validates `localeMatcher`
+   * and answers the tags ICU has data for. Result +1. */
+  "icu.numberFormatSupportedLocalesOf": { argTypes: [DYN, DYN], result: DYN },
+  "icu.dateTimeFormatSupportedLocalesOf": { argTypes: [DYN, DYN], result: DYN },
 });

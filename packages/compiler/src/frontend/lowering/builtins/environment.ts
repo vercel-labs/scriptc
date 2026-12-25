@@ -279,7 +279,9 @@ export function isProcessEnv(lowerer: Lowerer, node: ts.Expression): boolean {
 
 /** Whether `node` is the `Object.defineProperty(process.env, …)` call whose
  * result IS the environment object: Node answers the target, so a value
- * taken from it aliases the live table exactly as `process.env` does. */
+ * taken from it aliases the live table exactly as `process.env` does. Only a
+ * hold's source matches (depth > 0): the call itself runs, and its value is
+ * the environment only once it is stored in a binding. */
 function envDefineResult(lowerer: Lowerer, node: ts.Expression): boolean {
   if (!ts.isCallExpression(node) || node.arguments.nodes.length !== 3) return false;
   const callee = withoutParenthesesTypeWrappers(node.expression);
@@ -323,7 +325,7 @@ export function holdsEnvSnapshot(
   // At depth 0 this IS the ambient object, not a value held from it; as a
   // binding's initializer (depth >= 1) it is the hold's source.
   if (isProcessEnv(lowerer, inner)) return depth > 0;
-  if (envDefineResult(lowerer, inner)) return true;
+  if (envDefineResult(lowerer, inner)) return depth > 0;
   if (!ts.isIdentifier(inner) || depth >= 4) return false;
   // `import { env } from "node:process"` (or its CommonJS destructuring
   // twin) binds the same environment object Node exports, so it is a hold
@@ -417,10 +419,23 @@ export function lowerEnvironmentIdentity(
     op !== ts.SyntaxKind.EqualsEqualsToken
   )
     return null;
-  const left = denotesEnvironment(lowerer, expr.left);
-  const right = denotesEnvironment(lowerer, expr.right);
+  const call = (operand: ts.Expression): boolean =>
+    envDefineResult(lowerer, withoutParenthesesTypeWrappers(operand));
+  const leftCall = call(expr.left);
+  const rightCall = call(expr.right);
+  const left = leftCall || denotesEnvironment(lowerer, expr.left);
+  const right = rightCall || denotesEnvironment(lowerer, expr.right);
   if (!left && !right) return null;
-  if (left && right) return { kind: "boolLit", value: !negated, type: BOOL, loc };
+  if (left && right) {
+    const stmts = [
+      ...(leftCall ? [lowerer.lowerExprStatement(expr.left)] : []),
+      ...(rightCall ? [lowerer.lowerExprStatement(expr.right)] : []),
+    ];
+    const folded: IrExpr = { kind: "boolLit", value: !negated, type: BOOL, loc };
+    return stmts.length === 0
+      ? folded
+      : { kind: "seqExpr", stmts, result: folded, type: BOOL, loc };
+  }
   if (isPrimitiveOperand(lowerer.typeOf(left ? expr.right : expr.left))) return null;
   lowerer.pushDiag(heldEnvIdentityDiag(loc));
   throw new PoisonError();

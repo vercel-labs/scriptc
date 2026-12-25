@@ -134,3 +134,25 @@ console.log(process.env.NODE_ENV);
       "changing process.env.NODE_ENV when --define fixes its value",
     );
 });
+
+test("an accepted defineProperty of a defined variable is refused", async () => {
+  const outDir = mkdtempSync(join(tmpdir(), "scriptc-const-env-key-define-property-"));
+  const entry = join(outDir, "main.ts");
+  writeFileSync(
+    entry,
+    `
+Object.defineProperty(process.env, "NODE_ENV", { value: "development", writable: true, enumerable: true, configurable: true });
+`,
+  );
+  const result = await compile(entry, {
+    outputKind: "ir",
+    outDir,
+    outPath: join(outDir, "main.ir"),
+    define: { "process.env.NODE_ENV": "production" },
+  });
+  expect(result.ok).toBe(false);
+  if (!result.ok)
+    expect(result.diagnostics.map((d) => `${d.code} ${d.message}`).join("\n")).toContain(
+      "changing process.env.NODE_ENV when --define fixes its value",
+    );
+});

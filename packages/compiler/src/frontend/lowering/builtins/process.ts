@@ -2,7 +2,13 @@ import { voidThunkValue } from "../void-thunk.js";
 import { keyedHelperName } from "../stable-names.js";
 import { stdinKeypressListener } from "./readline.js";
 import { lowerWithCheckedParams } from "./child-process-methods.js";
-import { envSnapshotHelper, isAmbientProcessEnv, lowerProcessLoadEnvFile } from "./environment.js";
+import {
+  envSnapshotHelper,
+  isAmbientProcessEnv,
+  lowerProcessLoadEnvFile,
+  refuseDefinedEnvKey,
+  refuseDefinedEnvWrite,
+} from "./environment.js";
 import {
   dynUndefinedExpr,
   nodeThrowExpr,
@@ -2293,7 +2299,7 @@ export function lowerProcessEnvDefineProperty(
   if (!reflect && helper === null) return null;
   const write: IrStmt = {
     kind: "exprStmt",
-    expr: envDefineWrite(lowerer, keyNode, fields.value),
+    expr: envDefineWrite(lowerer, keyNode, fields.value, call, call.arguments.nodes.slice(3)),
     loc,
   };
   const result: IrExpr =
@@ -2317,36 +2323,41 @@ function envDefineWrite(
   lowerer: Lowerer,
   keyNode: ts.Expression,
   valueNode: ts.Expression,
+  at: ts.Node,
+  after: readonly ts.Expression[],
 ): IrExpr {
   const loc = locOf(keyNode);
   const bare = withoutParenthesesTypeWrappers(keyNode);
   const text = ts.isStringLiteralLike(bare) ? bare.text : null;
-  const valueIsString = lowerer.mapTypeOf(lowerer.typeOf(valueNode))?.kind === "string";
-  if (text !== null) {
-    const key = strLit(text, loc);
-    return valueIsString
-      ? {
-          kind: "libCall",
-          fn: "process.envSet",
-          args: [key, lowerer.lowerExpr(valueNode)],
-          type: VOID,
-          loc,
-        }
-      : {
-          kind: "libCall",
-          fn: "process.envSetDyn",
-          args: [key, lowerer.lowerExprExpecting(valueNode, DYN)],
-          type: VOID,
-          loc,
-        };
-  }
-  return {
-    kind: "libCall",
-    fn: "process.envSetKeyDyn",
-    args: [lowerer.lowerExprExpecting(keyNode, DYN), lowerer.lowerExprExpecting(valueNode, DYN)],
-    type: VOID,
-    loc,
+  if (text === null) refuseDefinedEnvKey(lowerer, keyNode, at);
+  else refuseDefinedEnvWrite(lowerer, strLit(text, loc), at);
+  const value = (dyn: boolean): IrExpr => {
+    const lowered = dyn ? lowerer.lowerExprExpecting(valueNode, DYN) : lowerer.lowerExpr(valueNode);
+    if (after.length === 0) return lowered;
+    const saved = lowerer.declareHiddenLocal("%envDefineValue", lowered.type);
+    return {
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: saved.id, init: lowered, loc },
+        ...after.map((node) => lowerer.lowerExprStatement(node)),
+      ],
+      result: varRef(saved.id, lowered.type, loc),
+      type: lowered.type,
+      loc,
+    };
   };
+  if (text === null)
+    return {
+      kind: "libCall",
+      fn: "process.envSetKeyDyn",
+      args: [lowerer.lowerExprExpecting(keyNode, DYN), value(true)],
+      type: VOID,
+      loc,
+    };
+  const key = strLit(text, loc);
+  if (lowerer.mapTypeOf(lowerer.typeOf(valueNode))?.kind === "string")
+    return { kind: "libCall", fn: "process.envSet", args: [key, value(false)], type: VOID, loc };
+  return { kind: "libCall", fn: "process.envSetDyn", args: [key, value(true)], type: VOID, loc };
 }
 
 /** The members a descriptor literal spells, each name once. Null for any

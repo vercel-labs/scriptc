@@ -33,6 +33,9 @@ delete liveEnv["SCRIPTC_LIVE"];
 const childEnv = spawnSync("sh", ["-c", 'printf %s "${SCRIPTC_LIVE+set}"'], { encoding: "utf8" }).stdout;
 console.log("live delete:", process.env.SCRIPTC_LIVE ?? "(unset)", "child:", childEnv === "" ? "(unset)" : childEnv, "identity:", Object.defineProperty(process.env, "SCRIPTC_IDENTITY", { value: "i", writable: true, enumerable: true, configurable: true }) === process.env);
 
+console.log("identity wrote:", process.env.SCRIPTC_IDENTITY ?? "(unset)");
+console.log("read chain:", Object.defineProperty(process.env, "SCRIPTC_CHAIN", { value: "chain", writable: true, enumerable: true, configurable: true })["SCRIPTC_CHAIN"]);
+
 attempt("missing flags", () => Object.defineProperty(process.env, "SCRIPTC_MISSING", { value: "x" }));
 attempt("false flag", () => Object.defineProperty(process.env, "SCRIPTC_FALSE", { value: "x", writable: true, enumerable: false, configurable: true }));
 attempt("accessor", () => Object.defineProperty(process.env, "SCRIPTC_ACCESSOR", { get: () => "x" }));

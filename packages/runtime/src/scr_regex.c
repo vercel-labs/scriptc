@@ -413,6 +413,7 @@ typedef struct ScrRegexCursor {
 typedef struct ScrRegexInput {
   const uint8_t *data;
   ScrStr *subject;
+  ScrStr *owned; /* the repaired copy of a malformed raw-byte subject */
   const ScrRegex *re; /* the pattern, for the literal-alternation scan */
   ScrRegexCursor cursor; /* of this call; see scr_regex_cursor */
   const ScrReNative *native; /* one-byte subjects of translated patterns */
@@ -524,6 +525,81 @@ static uint8_t **scr_capture_scratch_take(int count) {
   return scr_capture_scratch.p;
 }
 
+/* Whether `p` is well-formed WTF-8: every lead byte is an ASCII byte or one
+ * of C2..F4 followed by as many continuation bytes as it names. A surrogate
+ * encoded as three bytes is well-formed WTF-8 and stays valid. */
+static bool scr_regex_wtf8_ok(const uint8_t *p, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    unsigned char c = p[i];
+    if (c < 0x80) {
+      i++;
+      continue;
+    }
+    size_t width;
+    if (c < 0xC2) return false; /* a stray continuation byte, or an overlong lead */
+    if (c < 0xE0) width = 2;
+    else if (c < 0xF0) width = 3;
+    else if (c <= 0xF4) width = 4;
+    else return false;
+    if (i + width > n) return false;
+    for (size_t k = 1; k < width; k++)
+      if ((p[i + k] & 0xC0) != 0x80) return false;
+    i += width;
+  }
+  return true;
+}
+
+/* The repaired copy of a subject that is not well-formed WTF-8 (NULL when it
+ * is): each well-formed sequence keeps its bytes, and every byte no sequence
+ * starts at — a stray continuation byte, a lead whose sequence stops short or
+ * runs past the end, a lead no sequence has — is written as the code point of
+ * its value, which is how scr_utf8_decode reads one. The copy is WTF-8, so
+ * the interpreter reads each character from the bytes it names. */
+static ScrStr *scr_regex_wtf8_repair(ScrStr *s) {
+  const uint8_t *p = (const uint8_t *)s->data;
+  size_t n = s->len;
+  if (scr_regex_wtf8_ok(p, n)) return NULL;
+  /* Two bytes per byte covers every repair: an ASCII byte keeps one, a
+   * broken byte becomes two. */
+  uint8_t *out = malloc(n * 2 + 1);
+  if (out == NULL) scr_regex_oom();
+  size_t len = 0;
+  size_t i = 0;
+  while (i < n) {
+    unsigned char c = p[i];
+    size_t width = 1;
+    if (c >= 0x80) {
+      if (c < 0xC2) width = 0;
+      else if (c < 0xE0) width = 2;
+      else if (c < 0xF0) width = 3;
+      else if (c <= 0xF4) width = 4;
+      else width = 0;
+      if (width != 0) {
+        if (i + width > n) width = 0;
+        else
+          for (size_t k = 1; k < width; k++)
+            if ((p[i + k] & 0xC0) != 0x80) {
+              width = 0;
+              break;
+            }
+      }
+    }
+    if (width != 0) {
+      memcpy(out + len, p + i, width);
+      len += width;
+      i += width;
+      continue;
+    }
+    out[len++] = (uint8_t)(0xC0 | (c >> 6));
+    out[len++] = (uint8_t)(0x80 | (c & 0x3F));
+    i++;
+  }
+  ScrStr *repaired = scr_str_new((const char *)out, len);
+  free(out);
+  return repaired;
+}
+
 static void scr_regex_input_init(ScrRegexInput *input, const ScrRegex *re,
                                   const uint8_t *bc, ScrStr *s) {
   if (s->len > (size_t)INT32_MAX - 1) scr_regex_oom();
@@ -531,6 +607,14 @@ static void scr_regex_input_init(ScrRegexInput *input, const ScrRegex *re,
   input->re = re;
   input->native = input->wide ? NULL : (const ScrReNative *)re->native;
   input->matcher = input->wide ? NULL : scr_regex_matcher(re);
+  /* A raw byte string (fromBytesRaw, str.byteSlice) can hold any byte, and
+   * this unit numbers positions in WTF-8 while the interpreter trusts that
+   * encoding. A subject that is not well-formed WTF-8 is matched on a
+   * repaired copy, in which each broken byte is the code point its value
+   * names, as scr_utf8_decode reads one; a well-formed subject keeps its own
+   * bytes and costs nothing. */
+  input->owned = input->wide ? scr_regex_wtf8_repair(s) : NULL;
+  if (input->owned != NULL) s = input->owned;
   input->data = (const uint8_t *)s->data;
   input->subject = s;
   input->cursor = (ScrRegexCursor){0, 0};
@@ -551,6 +635,7 @@ static void scr_regex_input_init(ScrRegexInput *input, const ScrRegex *re,
 static void scr_regex_input_dispose(ScrRegexInput *input) {
   if (input->capture_is_scratch) scr_capture_scratch.busy = false;
   else if (input->capture != input->registers) free(input->capture);
+  scr_str_release(input->owned);
 }
 
 /* The bytecode engines; kept out of line so a build-time matcher call does
@@ -783,10 +868,18 @@ static int scr_capture_index(const ScrRegexInput *input, const uint8_t *capture)
   return (int)(capture - input->data);
 }
 
-/* Whether a position lies between the two units of an astral character.
- * The byte at the subject's end is its NUL. */
+/* Whether a position lies between the two units of an astral character:
+ * the third byte of a four-byte sequence. A raw byte string can hold a
+ * continuation byte anywhere (fromBytesRaw, str.byteSlice), so the two bytes
+ * before the position must be that sequence's lead and second byte; anything
+ * else is one byte of a malformed string, not a position inside a character.
+ * Without that check a stray continuation byte read as a character's middle
+ * would move the cursor two bytes before the subject. The byte at the
+ * subject's end is its NUL. */
 static inline bool scr_regex_mid(const ScrRegexInput *input, int pos) {
-  return input->wide && (input->data[pos] & 0xC0) == 0x80;
+  if (!input->wide || pos < 2) return false;
+  const uint8_t *p = input->data + pos;
+  return (p[0] & 0xC0) == 0x80 && (p[-1] & 0xC0) == 0x80 && p[-2] >= 0xF0;
 }
 
 /* The UTF-16 units of the characters in a byte span that starts and ends
@@ -1030,7 +1123,10 @@ void scr_regex_reset_last_index(ScrRegex *re, double index) {
 
 /* The position lastIndex names, or -1 past the subject's end. In a
  * non-ASCII subject the cursor walks to it: back a character at a time,
- * forward through ASCII runs at once and a character at a time elsewhere. */
+ * forward through ASCII runs at once and a character at a time elsewhere.
+ * A raw byte string can put a continuation byte, or a lead whose sequence
+ * runs past the end, anywhere in the subject: the walk stops at the
+ * subject's start and never answers a position past its end. */
 static int scr_regex_start(ScrRegex *re, ScrRegexInput *input) {
   double index = re->last_index;
   if (isnan(index) || index <= 0) return 0;
@@ -1041,9 +1137,11 @@ static int scr_regex_start(ScrRegex *re, ScrRegexInput *input) {
   size_t len = (size_t)input->len;
   ScrRegexCursor *c = scr_regex_cursor(input);
   size_t at = c->byte, u = c->unit;
-  while (u > unit) {
-    do at--; while ((d[at] & 0xC0) == 0x80);
-    u -= d[at] >= 0xF0 ? 2 : 1;
+  while (u > unit && at > 0) {
+    do at--; while (at > 0 && (d[at] & 0xC0) == 0x80);
+    size_t width = d[at] >= 0xF0 ? 2 : 1;
+    if (u < width) { u = 0; break; }
+    u -= width;
   }
   int pos = -1;
   while (u < unit && at < len) {
@@ -1065,7 +1163,9 @@ static int scr_regex_start(ScrRegex *re, ScrRegexInput *input) {
   c->byte = at;
   c->unit = u;
   if (pos >= 0) return pos;
-  return u == unit ? (int)at : -1;
+  /* A lead whose sequence runs past the subject's end cannot be walked
+   * over: lastIndex names no position in this subject. */
+  return u == unit && at <= len ? (int)at : -1;
 }
 
 /* A predicate needs only boundaries; it never materializes result strings. */

@@ -4320,9 +4320,8 @@ ScrDyn *scr_crypto_native(void) {
     const char *name;
     uint32_t length;
   } methods[] = {
-      {"importKey", 5},       {"generateKey", 3},     {"exportKey", 2},       {"encrypt", 3},
-      {"decrypt", 3},         {"wrapKey", 4},         {"unwrapKey", 7},       {"deriveBits", 2},
-      {"deriveKey", 5},       {"sign", 3},            {"verify", 4},          {"getPublicKey", 2},
+      {"encrypt", 3},         {"decrypt", 3},         {"wrapKey", 4},         {"unwrapKey", 7},
+      {"deriveBits", 2},      {"deriveKey", 5},       {"sign", 3},            {"verify", 4},
       {"encapsulateBits", 2}, {"encapsulateKey", 5},  {"decapsulateBits", 3}, {"decapsulateKey", 6},
   };
   for (size_t i = 0; i < sizeof methods / sizeof methods[0]; i++)

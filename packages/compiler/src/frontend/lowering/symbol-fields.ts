@@ -6,6 +6,7 @@ import {
   isModuleExportsAccess,
 } from "../program.js";
 import { cycleEarlyClassSymbols } from "../program.js";
+import type { ClassInfo } from "./lower-classes.js";
 import type { Lowerer } from "./lowerer.js";
 import { positionTag } from "./structural-positions.js";
 import { STRING, SYMBOL_T, type IrExpr, type IrType, type SrcLoc } from "../../ir/ir.js";
@@ -640,13 +641,24 @@ function computeTableImmutability(
   const classSymbols = new Set<ts.Symbol>();
   if (classSym !== null) classSymbols.add(classSym);
   const classInfo = classSym !== null ? lowerer.classBySymbol.get(classSym) : undefined;
-  if (classInfo !== undefined)
-    for (const other of lowerer.classes.values()) {
-      if (other.def.name === classInfo.def.name || other.decl?.name === undefined) continue;
-      if (!lowerer.isSubclassOf(other.def.name, classInfo.def.name)) continue;
-      const subclass = lowerer.checker.getSymbolAtLocation(other.decl.name);
-      if (subclass !== undefined) classSymbols.add(subclass);
+  // The owner's own descendants, walked from the class tree the collection
+  // pass already maintains: enumerating every class and asking isSubclassOf
+  // made a program with T tables and C classes cost T × C, almost all of them
+  // unrelated. The generic-family and escape checks below are unchanged.
+  if (classInfo !== undefined) {
+    const stack: ClassInfo[] = [...classInfo.subclasses];
+    const seen = new Set<ClassInfo>();
+    while (stack.length > 0) {
+      const other = stack.pop()!;
+      if (seen.has(other)) continue;
+      seen.add(other);
+      if (other.decl?.name !== undefined) {
+        const subclass = lowerer.checker.getSymbolAtLocation(other.decl.name);
+        if (subclass !== undefined) classSymbols.add(subclass);
+      }
+      for (const child of other.subclasses) stack.push(child);
     }
+  }
   const facts = tableFacts(lowerer);
   const exprHasTableProp = (expr: ts.Expression): boolean => {
     let byName = facts.tablePropByName.get(expr);

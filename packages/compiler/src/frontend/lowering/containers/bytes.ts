@@ -938,8 +938,20 @@ function lowerBytesFromMapped(
       const mapper = params[1]!.ref;
       const receiver = params[2]!.ref;
       const dynOf = (value: IrExpr): IrExpr => lowerer.coerceToExpected(value, DYN);
-      // The iterable path (steps 6 and 10.b): collect every value, then map.
-      const collect = lowerCheckedArrayFrom(lowerer, input!, loc);
+      // The iterable path (steps 5-6 and 10.b): read and invoke @@iterator
+      // once, collect every value from that iterator, then map.
+      const opened = lowerer.declareHiddenLocal("%fromOpened", DYN);
+      const openedRef = (): IrExpr => varRef(opened.id, DYN, loc);
+      const collect = lowerCheckedArrayFrom(
+        lowerer,
+        input!,
+        loc,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        openedRef(),
+      );
       const map = lowerCheckedArrayFrom(lowerer, collect.result, loc, mapper, receiver, true);
       // The array-like path (steps 7.c, 8 and 10.c-e): its slots are bound to
       // locals, so `length` is read once and neither an element read nor the
@@ -1093,9 +1105,23 @@ function lowerBytesFromMapped(
         body: [
           // Validate the mapper before the source is read (steps 3-4).
           map.stmts[0]!,
+          // Read and invoke @@iterator once (steps 5-6): undefined falls through
+          // to the array-like path.
+          {
+            kind: "varDecl",
+            localId: opened.id,
+            init: { kind: "libCall", fn: "dyn.tryIterator", args: [input], type: DYN, loc },
+            loc,
+          },
           {
             kind: "if",
-            cond: { kind: "libCall", fn: "dyn.hasIterator", args: [input], type: BOOL, loc },
+            cond: {
+              kind: "unary",
+              op: "!",
+              operand: { kind: "dynTest", test: "undefined", value: openedRef(), type: BOOL, loc },
+              type: BOOL,
+              loc,
+            },
             then: [
               ...collect.stmts,
               ...map.stmts.slice(1),

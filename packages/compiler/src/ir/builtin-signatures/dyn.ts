@@ -110,7 +110,7 @@ export const dynSignatures = defineLibFnSignatures({
    * iterable and then mapping it, and reading an array-like's `length` once
    * and its elements one at a time. May throw: the method's read can run a
    * user getter. */
-  "dyn.hasIterator": { argTypes: [DYN], result: BOOL },
+  "dyn.tryIterator": { argTypes: [DYN], result: DYN },
   "dyn.iterator": { argTypes: [DYN, STRING], result: DYN },
   /** for await over a checked-dynamic value: the loop's iterator (a
    * compiled async generator, Symbol.asyncIterator's result, or the sync

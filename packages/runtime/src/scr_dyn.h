@@ -1639,12 +1639,12 @@ ScrDyn *scr_dyn_async_dispose_symbol_value(void);
 bool scr_dyn_is_dispose_symbol(const ScrDyn *key);
 ScrDyn *scr_dyn_array_values_function(void);
 ScrDyn *scr_dyn_array_from_iterator(const ScrDyn *value);
-/* Whether GetMethod(value, @@iterator) finds a method (scr_json.c): true for
- * a source %TypedArray%.from's mapper form collects and then maps, false for
- * an array-like one, whose length it reads once and whose elements it reads,
- * maps, coerces and stores one at a time. False with an exception pending
- * when reading the method throws. */
-bool scr_dyn_has_iterator(const ScrDyn *value);
+/* GetMethod(value, @@iterator), opened once if present (scr_json.c): returns
+ * the checked iterator (+1) for an iterable source %TypedArray%.from's mapper
+ * form collects and then maps, undefined (+1) for an array-like one (when the
+ * method is null or undefined), or NULL with an exception pending when the
+ * getter throws, the method is not callable, or it returns a non-object. */
+ScrDyn *scr_dyn_try_iterator(const ScrDyn *value);
 ScrDyn *scr_dyn_iterator_result(ScrDyn *value);
 /* Internal consumption of a captured builtin next method. Check can_step
  * once before entering the loop. step returns an owned ordinary value;

@@ -105,3 +105,19 @@ console.log(
   fromCollectedList[1],
   collectedList[1],
 );
+
+// GetMethod(source, @@iterator) must run only once: a stateful getter that
+// fails on a second read still succeeds.
+let iterGetterCalls = 0;
+const statefulIterable: any = {
+  get [Symbol.iterator]() {
+    iterGetterCalls++;
+    if (iterGetterCalls > 1) throw new Error("Symbol.iterator read twice");
+    return function* () {
+      yield 4;
+      yield 7;
+    };
+  },
+};
+const fromStateful = Uint8Array.from(statefulIterable, (v: number, i: number) => v + i);
+console.log("stateful iterator", iterGetterCalls, fromStateful.length, fromStateful[0], fromStateful[1]);

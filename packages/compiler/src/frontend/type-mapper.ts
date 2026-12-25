@@ -5238,8 +5238,8 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // `number & { readonly [tag]: "Meters" }`): the marker object is purely
   // type-level, so the value rides the primitive's runtime representation.
   // The recognizer is deliberately narrower than primitive-and-any-object:
-  // runtime-bearing class, callable, indexed, and non-literal data shapes
-  // remain intersections with no representation.
+  // runtime-bearing callable shapes remain intersections with no
+  // representation.
   if (widened.isIntersectionType()) {
     const errorMetadata = mapErrorMetadataIntersection(widened, ctx);
     if (errorMetadata) return errorMetadata;
@@ -11792,20 +11792,21 @@ function mapErrorMetadataIntersection(type: ts.Type, ctx: TypeMapperCtx): IrType
 }
 
 /** A conventional primitive brand has one runtime-carrying primitive part
- * and one or more phantom object parts whose fields are literal marker
- * values. The marker can use a string or unique-symbol key, can be imported
- * from a declaration file, can be expressed through a generic alias, and can
- * nest tables of further markers; none of those facts changes the runtime
- * value. Empty `{}` refinements are the marker-free form of the same
+ * and one or more phantom object parts whose fields are type-only markers.
+ * The marker can use a string or unique-symbol key, can be optional, can hold
+ * a value of any type, can be an accessor or an index signature, can be a
+ * class instance type, can be imported from a declaration file, can be
+ * expressed through a generic alias, and can nest tables of further markers;
+ * none of those facts changes the runtime value, because a primitive holds no
+ * properties. Empty `{}` refinements are the marker-free form of the same
  * primitive narrowing.
  *
  * Arbitrary primitive/object intersections do not erase here. A companion
- * with a class identity, call/construct/index signature, accessor, or a
- * non-literal value field might describe runtime behavior, so it retains the
- * SC2008 refusal instead of borrowing the primitive representation. */
+ * with a call or construct signature describes a callable value, so it keeps
+ * its own mapping instead of borrowing the primitive representation. */
 function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): IrType | null {
   if (!widened.isIntersectionType()) return null;
-  const { checker, resolveTypeParam, resolveTypeParamTs } = ctx;
+  const { checker, resolveTypeParam } = ctx;
   const primitivePart = (part: ts.Type): IrType | null => {
     const base = checker.getBaseTypeOfLiteralType(part);
     if (base.flags & ts.TypeFlags.Number) return F64;
@@ -11829,61 +11830,6 @@ function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): 
     }
     return null;
   };
-  const markerValue = (value: ts.Type, seen = new Set<ts.Type>()): boolean => {
-    if (
-      value.flags &
-      (ts.TypeFlags.StringLiteral |
-        ts.TypeFlags.NumberLiteral |
-        ts.TypeFlags.BigIntLiteral |
-        ts.TypeFlags.BooleanLiteral |
-        ts.TypeFlags.UniqueESSymbol |
-        ts.TypeFlags.EnumLiteral |
-        ts.TypeFlags.Never |
-        ts.TypeFlags.Undefined |
-        ts.TypeFlags.Void |
-        ts.TypeFlags.Null)
-    ) {
-      return true;
-    }
-    if (value.isUnionType())
-      return ts.constituentTypes(value).every((part) => markerValue(part, seen));
-    if (value.flags & ts.TypeFlags.TypeParameter) {
-      const bound = resolveTypeParamTs?.(value) ?? null;
-      if (bound) {
-        contextResolutions++;
-        return markerValue(bound, seen);
-      }
-    }
-    // A NESTED marker table (`{ readonly ["~effect/Brand"]: { readonly
-    // ProviderDriverKind: "ProviderDriverKind" } }`): an object whose own
-    // members are all markers describes no runtime data, so the nesting
-    // does not make the marker observable. Class identity, call, construct
-    // or index signatures, accessors, and non-literal value fields stay
-    // outside the rule, because those can describe runtime behavior.
-    if ((value.flags & ts.TypeFlags.Object) === 0) return false;
-    if (seen.has(value)) return false;
-    seen.add(value);
-    // `seen` holds the types on the current path only: two sibling fields
-    // that name the same marker type both erase, while a table that refers
-    // to itself stays outside the rule.
-    let marker = false;
-    const sym = value.getSymbol();
-    if (sym === undefined || (sym.flags & ts.SymbolFlags.Class) === 0) {
-      marker =
-        checker.getCallSignatures(value).length === 0 &&
-        checker.getConstructSignatures(value).length === 0 &&
-        checker.getIndexInfosOfType(value).length === 0 &&
-        checker
-          .getPropertiesOfType(value)
-          .every(
-            (prop) =>
-              (prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) === 0 &&
-              markerValue(checker.getTypeOfSymbol(prop), seen),
-          );
-    }
-    seen.delete(value);
-    return marker;
-  };
   let primitive: IrType | null = null;
   let markerParts = 0;
   for (const part of ts.constituentTypes(widened)) {
@@ -11893,19 +11839,10 @@ function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): 
       primitive = mappedPrimitive;
       continue;
     }
-    const partSym = part.getSymbol();
-    const props = checker.getPropertiesOfType(part);
     if (
       (part.flags & ts.TypeFlags.Object) === 0 ||
       checker.getCallSignatures(part).length > 0 ||
-      checker.getConstructSignatures(part).length > 0 ||
-      checker.getIndexInfosOfType(part).length > 0 ||
-      (partSym !== undefined && (partSym.flags & ts.SymbolFlags.Class) !== 0) ||
-      props.some(
-        (prop) =>
-          (prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) !== 0 ||
-          !markerValue(checker.getTypeOfSymbol(prop)),
-      )
+      checker.getConstructSignatures(part).length > 0
     ) {
       return null;
     }

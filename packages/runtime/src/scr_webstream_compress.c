@@ -238,7 +238,7 @@ static ScrBytes *ws_comp_input(ScrDyn *chunk) {
     scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_STREAM_NULL_VALUES");
     return NULL;
   }
-  return scr_zlib_input_dyn(chunk, true);
+  return scr_zlib_input_dyn(chunk, true, NULL);
 }
 
 /* The zlib error a web compression stream fails with: a TypeError carrying

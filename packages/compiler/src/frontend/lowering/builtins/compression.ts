@@ -18,7 +18,6 @@ import {
   type IrStmt,
   type IrType,
   type SrcLoc,
-  STRING,
   VOID,
   ZLIB_STREAM_MODES,
 } from "../../../ir/ir.js";
@@ -110,25 +109,15 @@ function zlibByteView(lowerer: Lowerer, node: ts.Expression, value: IrExpr): IrE
 function zlibInput(
   lowerer: Lowerer,
   node: ts.Expression,
-  loc: SrcLoc,
+  _loc: SrcLoc,
 ): { value: IrExpr; dyn: boolean } {
   const value = lowerer.lowerExpr(node);
   if (value.type.kind === "dyn") return { value, dyn: true };
+  if (value.type.kind === "string")
+    return { value: lowerer.coerceToExpected(value, DYN), dyn: true };
   if (value.type.kind === "bytes") {
     if (value.type.elem === "u8") return { value, dyn: false };
     return { value: zlibByteView(lowerer, node, value), dyn: false };
-  }
-  if (value.type.kind === "string") {
-    return {
-      value: {
-        kind: "libCall",
-        fn: "buffer.fromStr",
-        args: [value, { kind: "strLit", value: "utf8", type: STRING, loc }],
-        type: BYTES_U8,
-        loc,
-      },
-      dyn: false,
-    };
   }
   // A value that is one of several kinds (`string | Buffer`, or a string
   // that may be undefined): the runtime reads the kind the value has, with

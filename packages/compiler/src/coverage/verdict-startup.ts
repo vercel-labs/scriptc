@@ -7,9 +7,9 @@ import type { AnalyzeOptions, AnalyzeResult } from "../compile-types.js";
 import { prepareBuildCacheRoot, resolveBuildCacheRoot } from "../backend/build-cache.js";
 import { configuredTargetPlatform } from "../backend/native-toolchain.js";
 import {
-  compilerImplementationDependenciesStillMatch,
   compilerImplementationIdentity,
   compilerImplementationRoot,
+  currentImplementationDependencies,
   type CompilerImplementationDependency,
 } from "../library/compiler-self-identity.js";
 import { replayVerdict, fileVerdictStore } from "./verdict-cache.js";
@@ -19,6 +19,25 @@ import { replayVerdict, fileVerdictStore } from "./verdict-cache.js";
 export async function coverageCacheDirectory(): Promise<string | null> {
   const root = await prepareBuildCacheRoot(resolveBuildCacheRoot());
   return root === null ? null : join(root, "coverage-v1");
+}
+
+async function writeProof(
+  directory: string,
+  proofPath: string,
+  digest: string,
+  dependencies: CompilerImplementationDependency[],
+): Promise<void> {
+  try {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const stage = `${proofPath}.${process.pid}.tmp`;
+    await writeFile(
+      stage,
+      JSON.stringify({ root: compilerImplementationRoot(), digest, dependencies }),
+    );
+    await rename(stage, proofPath);
+  } catch {
+    // The proof is an optimization; the digest stands without it.
+  }
 }
 
 /** The compiler package's content digest for coverage verdict keys. The
@@ -37,32 +56,20 @@ export async function coverageCompilerIdentity(
       digest: string;
       dependencies: CompilerImplementationDependency[];
     };
-    if (
-      proof.root === compilerImplementationRoot() &&
-      /^[0-9a-f]{64}$/.test(proof.digest) &&
-      (await compilerImplementationDependenciesStillMatch(proof.dependencies))
-    )
-      return { digest: proof.digest };
+    if (proof.root === compilerImplementationRoot() && /^[0-9a-f]{64}$/.test(proof.digest)) {
+      const current = await currentImplementationDependencies(proof.dependencies);
+      if (current !== null) {
+        if (current !== proof.dependencies)
+          await writeProof(directory, proofPath, proof.digest, current);
+        return { digest: proof.digest };
+      }
+    }
   } catch {
     // No proof yet, or an unreadable one.
   }
   if (!hashIfStale) return null;
   const identity = await compilerImplementationIdentity(true);
-  try {
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    const stage = `${proofPath}.${process.pid}.tmp`;
-    await writeFile(
-      stage,
-      JSON.stringify({
-        root: compilerImplementationRoot(),
-        digest: identity.digest,
-        dependencies: identity.dependencies,
-      }),
-    );
-    await rename(stage, proofPath);
-  } catch {
-    // The proof is an optimization; the digest stands without it.
-  }
+  await writeProof(directory, proofPath, identity.digest, identity.dependencies);
   return { digest: identity.digest };
 }
 

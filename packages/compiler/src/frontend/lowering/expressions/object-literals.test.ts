@@ -107,3 +107,47 @@ console.log(Object.keys(build(1, "b", { s: 1 })).join(","));
   expect(calls).toContain("dyn.assign");
   expect(calls).not.toContain("dyn.defineProperty");
 });
+
+test("a written value that only the assertion fits keeps the assertion's conversion", async () => {
+  // The union value is comparable to the asserted field type, not assignable
+  // to it: the assertion's checked conversion is what makes it fit. Building
+  // the literal at the written-keys arm instead would convert the value
+  // statically and refuse it (SC2003).
+  for (const useA of ["true", "false"]) {
+    const module = await lowerProgram(`
+type Rec = { a: number };
+type MaybeRec = { a: number } | { b: string };
+type RecEntry = { rec?: Rec } | { note?: string };
+function maybeRec(useA: boolean): MaybeRec {
+  return useA ? { a: 1 } : { b: "x" };
+}
+function takeRec(entry: RecEntry): string {
+  return JSON.stringify(entry);
+}
+console.log(takeRec({ rec: maybeRec(${useA}) } as { rec?: Rec }));
+`);
+    expect(module.functions.length).toBeGreaterThan(0);
+  }
+});
+
+test("an inferred array of literals keeps the values' own layout", async () => {
+  // `side` is typed number, but the read of a missing element is undefined at
+  // run time and the literal's layout holds it. The checker's inferred array
+  // type is not a target the source named, so the literal keeps building its
+  // own layout: narrowing the array to the inferred slot drops the property
+  // (4569).
+  const module = await lowerProgram(`
+const sides = [3, 4];
+const side = sides[99];
+const shapes = [{ side }, { side: 5 }];
+console.log(shapes.length);
+`);
+  const shapes = module.globals?.find((global) => global.name === "shapes");
+  expect(shapes?.type.kind).toBe("array");
+  if (shapes?.type.kind !== "array") throw new Error("shapes is not an array");
+  const elem = shapes.type.elem;
+  expect(elem.kind).toBe("record");
+  if (elem.kind !== "record") throw new Error("shapes' element is not a record");
+  const shape = module.records?.find((record) => record.id === elem.shapeId);
+  expect(shape?.fields.map((field) => field.type.kind)).toEqual(["union"]);
+});

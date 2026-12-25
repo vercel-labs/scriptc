@@ -1,4 +1,5 @@
 import { Ts7Api } from "./api.js";
+import { checkerBackend } from "./checker-backend.js";
 import { checkerReadsLibrariesFromDisk } from "./checker-features.js";
 import { checkerServerName } from "./checker-server.js";
 import { attachNativeTs7Process, spawnNativeTs7Wire } from "./native-process.js";
@@ -50,6 +51,9 @@ export function createNativeTs7Api(options: {
   shared?: boolean;
 }): Ts7Api {
   const timing = options.collectTiming ?? false;
+  // tsc-ts repeats objects it already sent as their ids when asked; tsgo
+  // does not take the parameter.
+  const objectReferences = checkerBackend() === "tsc-ts";
   // The checker reads its own library files when it can: they are part of the
   // installed tsc-ts, so no build serves them differently.
   const libraries = checkerReadsLibrariesFromDisk(options.executable);
@@ -72,13 +76,20 @@ export function createNativeTs7Api(options: {
         new Ts7RpcClient(spawnNativeTs7Wire(options.executable, options.cwd, timing, libraries)),
         options.fs,
         timing,
+        objectReferences,
       );
     }
-    return new Ts7Api(new Ts7RpcClient(new Ts7Wire(watched(shared))), options.fs, timing);
+    return new Ts7Api(
+      new Ts7RpcClient(new Ts7Wire(watched(shared))),
+      options.fs,
+      timing,
+      objectReferences,
+    );
   }
   return new Ts7Api(
     new Ts7RpcClient(spawnNativeTs7Wire(options.executable, options.cwd, timing, libraries)),
     options.fs,
     timing,
+    objectReferences,
   );
 }

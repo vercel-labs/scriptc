@@ -1,7 +1,9 @@
-- **Resource disposal:** Top-level and switch-clause `using` declarations, and `AsyncDisposableStack`, are unsupported.
-  Block- and function-scoped `using` and `await using` support compiled classes with zero-parameter disposal methods, object literals and other `Disposable`- or `AsyncDisposable`-typed values, and supported FileHandle, timer, immediate, child-process, and readline handles.
+- **Resource disposal:** Block- and function-scoped `using` and `await using` support compiled classes with zero-parameter disposal methods, object literals and other `Disposable`- or `AsyncDisposable`-typed values, and supported FileHandle, timer, immediate, child-process, and readline handles.
+  `using` and `await using` also compile at the top level of a module, where the resources live until the module finishes evaluating, and inside a `switch` clause's block.
+  A `switch` clause's own body admits no `using` declaration: V8 and tsc both reject it, and scriptc reports the same tsc error.
   A class instance reached through a `Disposable`- or `unknown`-typed value throws an SC2020 error when its declaration runs; declare the variable with the class type.
   Array `for (using ... of ...)` loops also compile.
   `SuppressedError` values expose `error` and `suppressed`; `extends SuppressedError` and casting `unknown` to `SuppressedError` are unsupported (narrow with `instanceof`).
   `DisposableStack` supports `use`, `adopt`, `defer`, `move`, `dispose`, `disposed` and `[Symbol.dispose]`, and works with `using`; `use` accepts class instances, object literals and other `Disposable`-typed values, and refuses unions that include class instances (narrow the value first).
+  `AsyncDisposableStack` supports `use`, `adopt`, `defer`, `move`, `disposeAsync`, `disposed` and `[Symbol.asyncDispose]`, and works with `await using`; its disposal awaits each resource in reverse order, so `[Symbol.asyncDispose]` methods are awaited and a `[Symbol.dispose]`-only resource takes its own microtask turn.
   Disposal runs in reverse order and raises Node's `SuppressedError` chain when more than one callback throws.

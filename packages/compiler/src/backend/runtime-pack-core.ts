@@ -100,7 +100,12 @@ interface RuntimePackArchive extends RuntimePackArtifact {
   predicate: RuntimePredicate;
 }
 
-export type RuntimePackMode = "executable" | "library" | "library-thread";
+export type RuntimePackMode =
+  | "executable"
+  | "library"
+  | "library-thread"
+  | "library-host-loop"
+  | "library-thread-host-loop";
 export type RuntimePackFlavor =
   | "release"
   | "dev"
@@ -108,7 +113,11 @@ export type RuntimePackFlavor =
   | "library-release"
   | "library-dev"
   | "library-thread-release"
-  | "library-thread-dev";
+  | "library-thread-dev"
+  | "library-host-loop-release"
+  | "library-host-loop-dev"
+  | "library-thread-host-loop-release"
+  | "library-thread-host-loop-dev";
 
 interface RuntimePackFlavorManifest {
   optimization: "-O2" | "-O0";
@@ -167,6 +176,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   youngNursery: boolean;
   eventTarget: boolean;
   wasm: boolean;
+  wasmStreaming: boolean;
   /** The WebAssembly stack-switching build of scr_wasm.c: a program that
    * uses WebAssembly.Suspending, WebAssembly.promising or SuspendError. */
   wasmJspi: boolean;
@@ -194,6 +204,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   recordViewFrozen: boolean;
   genBind: boolean;
   genReceiver: boolean;
+  ints: boolean;
   recordSourceGet: boolean;
   tracebacks: boolean;
   floatDigits: boolean;
@@ -481,6 +492,10 @@ export function parseRuntimePackManifest(value: unknown): RuntimePackManifest {
           "library-dev",
           "library-thread-release",
           "library-thread-dev",
+          "library-host-loop-release",
+          "library-host-loop-dev",
+          "library-thread-host-loop-release",
+          "library-thread-host-loop-dev",
         ].includes(name),
     ) ||
     ((flavors.release !== undefined || flavors.dev !== undefined) &&
@@ -568,6 +583,7 @@ export function effectiveRuntimeFeatures(
     youngNursery: features.youngNursery === true,
     eventTarget: features.eventTarget === true,
     wasm: features.wasm === true,
+    wasmStreaming: features.wasmStreaming === true,
     wasmJspi: features.wasmJspi === true,
     // The JavaScript object model build's code is the dynamic tier's, so a
     // program with it links the dynamic-tier units too.
@@ -602,6 +618,7 @@ export function effectiveRuntimeFeatures(
     recordViewFrozen: features.recordViewFrozen === true,
     genBind: features.genBind === true,
     genReceiver: features.genReceiver === true,
+    ints: features.ints === true,
     recordSourceGet: features.recordSourceGet === true,
     tracebacks: features.tracebacks === true,
     floatDigits: features.floatDigits === true,
@@ -625,6 +642,8 @@ export function effectiveRuntimeFeatures(
     hostAbsentGlobals: features.hostAbsentGlobals === true,
     deferredFence: features.deferredFence === true,
     functionOwnWrite: features.functionOwnWrite === true,
+    // The Proxy implementation build of scr_json.c (scr_dyn_proxy.c).
+    nativeProxy: features.nativeProxy === true,
     arrayLikeDispatch: features.arrayLikeDispatch === true,
     builtinMethodValue: features.builtinMethodValue === true,
     computedRequire: features.computedRequire === true,
@@ -664,6 +683,11 @@ export function effectiveRuntimeFeatures(
       nativeFetch ||
       features.nodeIsland === true ||
       features.nodeTest ||
+      // A promise inspection reads a rejected promise's reason through the
+      // unit, so a program whose only checked-dynamic promise work is the
+      // inspection links it and needs the map build that keys a boxed
+      // promise by its adapter's identity cell.
+      features.inspPromise === true ||
       // The stub resolver settles its promise results through the unit.
       features.dnsResolve,
     // The fetch unit has AbortController and AbortSignal; scr_abort.c is
@@ -729,8 +753,11 @@ export function validateRuntimePackIdentity(
       "invalid",
     );
   }
+  // A component target links the core target's pack: its manifest names the
+  // core target (wasm32-wasip2 -> wasm32-wasi), and every other identity
+  // field comes from the same spec spread.
   if (
-    manifest.target.name !== target.name ||
+    manifest.target.name !== (target.runtimePackTargetName ?? target.name) ||
     manifest.target.llvm_triple !== target.llvmTriple ||
     manifest.target.architecture !== target.architecture ||
     manifest.target.object_format !== target.objectFormat ||
@@ -764,6 +791,12 @@ export function runtimePackFlavorKey(
   if (mode === "library") return optimized === "release" ? "library-release" : "library-dev";
   if (mode === "library-thread")
     return optimized === "release" ? "library-thread-release" : "library-thread-dev";
+  if (mode === "library-host-loop")
+    return optimized === "release" ? "library-host-loop-release" : "library-host-loop-dev";
+  if (mode === "library-thread-host-loop")
+    return optimized === "release"
+      ? "library-thread-host-loop-release"
+      : "library-thread-host-loop-dev";
   if (optimization === "speed" && manifest.flavors.speed !== undefined) return "speed";
   return optimized;
 }

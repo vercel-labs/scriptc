@@ -89,12 +89,19 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_source_map.c", "sourceMap"],
   // The BYTE-data spellings of the option write and fs.promises.writeFile.
   ["scr_fs_bytes_write.c", "fsBytesWrites"],
+  // Off-thread fs/promises: the raw-syscall worker job layer.
+  ["scr_fsp_async.c", "fspAsync"],
   // string_decoder's checked-dynamic chunk forms, apart from scr_bytes.c's
   // typed twins so a typed program keeps that object byte for byte.
   ["scr_bytes_strdec_dyn.c", "strdecDyn"],
   // BigIntStats member reads (`statSync(p, { bigint: true })` members). The
   // bigstats gate is narrower than bigint, which every bigint value turns on.
   ["scr_stats_bigint.c", "bigstats"],
+  // Native i64/u64 payload accessors and radix formatting (external IR only:
+  // TypeScript never emits the integer kinds). A unit of its own so a
+  // TypeScript program links none of it and every default object stays
+  // byte-identical.
+  ["scr_ints.c", "ints"],
   // Captured stack frames for producer entry wrappers (scr_traceback.c).
   ["scr_traceback.c", "tracebacks"],
   // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
@@ -165,6 +172,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
       "nodeTest",
       // The stub resolver settles its promise results through the unit.
       "dnsResolve",
+      "inspPromise",
     ),
   ],
   // Promise statics with a foreign constructor (Promise.all.call(C, ...)):
@@ -177,6 +185,10 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_perf.c", "dynAsync"],
   // perf_hooks event-loop metrics, only for programs that read them.
   ["scr_perf_loop.c", "perfLoop"],
+  // The Proxy global's descriptor and set paths (scr_dyn_proxy_ops.h). Linked
+  // only for a program that can create a proxy, so a program that cannot does
+  // not link the descriptor and set invariants those paths reach.
+  ["scr_dyn_proxy_ops.c", "proxy"],
   // The URLPattern global.
   ["scr_urlpattern.c", "urlPattern"],
   // Module namespace objects as checked-dynamic values.
@@ -184,8 +196,9 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_module_namespace.c", "moduleNamespace"],
   // The same namespace as the frozen null-prototype object typed code sees.
   ["scr_module_namespace_dyn.c", "moduleNamespaceDyn"],
-  // Primitive wrapper objects.
-  ["scr_js_wrapper.c", "primitiveWrapper"],
+  // Primitive wrapper objects. A Node-API program links it for
+  // napi_coerce_to_object, whose primitive argument becomes a wrapper.
+  ["scr_js_wrapper.c", any("primitiveWrapper", "napi")],
   // %Iterator% and %Iterator.prototype% as values.
   ["scr_js_iterator.c", "iteratorProto"],
   // Blob and File box their reads as dyn promises through scr_async_dyn.c.
@@ -241,7 +254,8 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_dyn_handle.c", any("emitter", "netEffective")],
   // Worker programs link the symbol unit even without symbols of their own:
   // the Worker env option compares against worker_threads.SHARE_ENV.
-  ["scr_symbol.c", any("symbol", "workers")],
+  ["scr_symbol.c", any("symbol", "workers", "napi")],
+  ["scr_async_disposable.c", all("symbol", "dynAsync")],
   ["scr_bigint_assert.c", all("assert", "bigint")],
   ["scr_qs.c", "qs"],
   // The legacy url unit lowercases and normalizes through the regex unit
@@ -356,7 +370,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // query names (the link requirements pair dnsResolve with regex).
   ["scr_dns_resolve.c", all("dgram", "dnsResolve")],
   // Sockets as untyped values run over the dgram unit.
-  ["scr_dgram_dyn.c", all("dgram", "dgramDyn")],
+  ["scr_dgram_dyn.c", { all: ["dgram"], any: ["dgramDyn", "dc"] }],
   // TextEncoder and TextDecoder records boxed as untyped values.
   ["scr_text_codec_dyn.c", "textCodecDyn"],
   ["scr_watch.c", any("watch", "watchEvents")],
@@ -371,6 +385,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_dh.c", "dh"],
   ["scr_pki.c", "pki"],
   ["scr_wasm.c", "wasm"],
+  ["scr_wasm_streaming.c", "wasmStreaming"],
   ["scr_webcrypto.c", "webcrypto"],
   ["scr_webcrypto_pki.c", all("webcrypto", "pki")],
   ["scr_ed25519.c", all("pki", "ed25519")],
@@ -440,6 +455,9 @@ function withBuildColumn(variants, id, feature, define) {
       id: other === "default" ? id : `${id}-${other}`,
       when: { ...when, [feature]: true },
       defines: [...defines, define],
+      ...(variants.find((v) => v.id === other)?.source
+        ? { source: variants.find((v) => v.id === other).source }
+        : {}),
     });
   }
   return variants;
@@ -455,6 +473,9 @@ function withJsObjectModel(variants) {
       id: `js-om${suffix}`,
       when: { ...when, jsObjectModel: true },
       defines: [...defines, "SCR_JS_OBJECT_MODEL"],
+      ...(variants.find((v) => v.id === id)?.source
+        ? { source: variants.find((v) => v.id === id).source }
+        : {}),
     });
   }
   return variants;
@@ -472,6 +493,14 @@ export function variantsFor(source) {
   // A full view holds an offset for every target field, so the NULL case is
   // unreachable in a program without a partial assertion.
   if (source === "scr_json.c") {
+    // The Proxy feature compiles the feature-gated implementation file; the
+    // default object stays canary's scr_json.c byte for byte.
+    variants.push({
+      id: "native-proxy",
+      when: { nativeProxy: true },
+      defines: ["SCR_NATIVE_PROXY"],
+      source: "scr_dyn_proxy.c",
+    });
     // A program that writes, defines or deletes one of a function's
     // inherited member names (`fn.call = f`, `Object.defineProperty(fn,
     // "bind", …)`, `delete fn.apply`) keeps the own data property JS

@@ -50,6 +50,8 @@ export interface BundledLinkOptions {
   symbolOrderingFile?: string;
   /** The PE subsystem a Windows executable names. */
   windowsSubsystem?: "console" | "gui";
+  /** The program loads a Node-API addon: its ABI must stay in the dynamic symbol table. */
+  napi?: boolean;
 }
 
 export interface BundledLinkPlan {
@@ -133,6 +135,11 @@ export function bundledLinkPlan(options: BundledLinkOptions): BundledLinkPlan {
     );
   }
   if (options.profileLayout === true) args.push("-z", "keep-text-section-prefix");
+  // `process.dlopen` resolves napi_*/node_api_* from this executable, exactly as the driver
+  // link's `-Wl,--export-dynamic-symbol` does; lld takes the pattern without the `-Wl,` prefix.
+  if (options.napi === true && !musl) {
+    args.push("--export-dynamic-symbol=napi_*", "--export-dynamic-symbol=node_api_*");
+  }
   if (options.symbolOrderingFile !== undefined)
     args.push(`--symbol-ordering-file=${options.symbolOrderingFile}`, "--no-warn-symbol-ordering");
   if (options.hugeText === true) args.push("-z", "max-page-size=0x200000");

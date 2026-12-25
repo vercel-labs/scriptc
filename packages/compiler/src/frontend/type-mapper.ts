@@ -1786,6 +1786,12 @@ export function formatIrType(
         return append("symbol");
       case "bigint":
         return append("bigint");
+      // Producer-only scalar kinds: no TypeScript source maps to them, but an
+      // external IR diagnostic may name one.
+      case "i64":
+        return append("i64");
+      case "u64":
+        return append("u64");
       case "stats":
         return append("Stats");
       case "bigintStats":
@@ -2554,6 +2560,15 @@ export interface TypeMapperCtx {
   verifySymbolProvenance?: (sym: ts.Symbol, answer: SymbolProvenance) => void;
 
   isNpmFile: (sf: ts.SourceFile) => boolean;
+  /** Whether `sf` holds the fallback declarations of the Node surface
+   * (dts-paths.ts's isFallbackDtsPath): the files scriptc ships when a project
+   * has no @types/node. A type literal written there stands in for a fenced
+   * surface (`{ handleEvent(event: Event): void }` for addEventListener), so
+   * it stays unmapped; a literal in any other declaration file
+   * (`{ async: false; value: ... }`, the immediate arm of Atomics.waitAsync's
+   * result) is a structural data shape and maps by its members like the same
+   * literal in program code. Absent: every literal maps. */
+  isFallbackDeclarationFile?: (sf: ts.SourceFile) => boolean;
   /** True for a declaration file explicitly mapped by coverage's
    * --external-types option. These declarations are trusted as structural
    * type descriptions for project-owned values, but their imported runtime
@@ -3926,6 +3941,7 @@ const FETCH_HOST_OBJECT_TYPE_SET: ReadonlySet<string> = new Set(FETCH_HOST_OBJEC
 const DOM_CHECKED_DYN_TYPE_SET: ReadonlySet<string> = new Set(DOM_CHECKED_DYN_TYPES);
 const STDLIB_DYN_HOST_OBJECT_NAMES: ReadonlySet<string> = new Set([
   "ArrayBuffer",
+  "AsyncDisposableStack",
   "BlockList",
   "BoundSocket",
   "Console",
@@ -3965,6 +3981,26 @@ const WEBASSEMBLY_HOST_OBJECT_TYPES: ReadonlySet<string> = new Set([
   "Module",
   "Table",
 ]);
+
+export function isConsoleObjectType(
+  type: ts.Type,
+  ctx: Pick<TypeMapperCtx, "isStdlibFile">,
+): boolean {
+  for (const symbol of [type.getAliasSymbol(), type.getSymbol()]) {
+    if (symbol === undefined) continue;
+    if (
+      ts.symbolName(symbol) === "Console" &&
+      symbol.declarations.some(
+        (d) =>
+          (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+          ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+      )
+    )
+      return true;
+    if (symbol.declarations.some((d) => isFallbackConsoleType(d, ctx))) return true;
+  }
+  return false;
+}
 
 /** Whether `type` is a live stdlib or ambient native host object whose values lower to checked-dynamic handles rather than plain option dictionaries. */
 export function isDynHostObjectType(
@@ -5442,6 +5478,12 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   const provenance = psym === undefined ? null : provenanceOf(psym, ctx);
   const isStdlibInterface = (name: string): boolean =>
     provenance !== null && name === psymName && provenance.stdlibInterface;
+  // ProxyHandler<T>: a handler is a table of trap methods read through the
+  // checked-dynamic tree at construction and again on every operation, so
+  // the declared type holds a dynamic value rather than a record layout
+  // (an annotated handler literal then builds an ordinary dynamic object,
+  // and a class-instance or union-typed handler boxes as its capsule).
+  if (isStdlibInterface("ProxyHandler")) return DYN;
   // The async iteration protocols a `for await` source is annotated with
   // (and the older spelling of an async generator's iterator object). Node's
   // typings declare an interface named AsyncIterator too — the native handle
@@ -5503,6 +5545,30 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     )
   ) {
     return F64;
+  }
+  if (
+    psym !== undefined &&
+    psymName === "EventEmitterAsyncResource" &&
+    psym.declarations.some(
+      (d) =>
+        ts.isClassDeclaration(d) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "events"),
+    )
+  ) {
+    return { kind: "object", className: RUNTIME_EMITTER_CLASS };
+  }
+  if (
+    psym !== undefined &&
+    psymName === "EventEmitterReferencingAsyncResource" &&
+    psym.declarations.some(
+      (d) =>
+        ts.isInterfaceDeclaration(d) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "events"),
+    )
+  ) {
+    return DYN;
   }
   // events.EventEmitter: the runtime-provided emitter base class (the
   // Error-hierarchy precedent — user subclasses resolved through the
@@ -6041,7 +6107,8 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     ((psym !== undefined && psymName === "Console") ||
       (psym !== undefined && psymName === "Disposable") ||
       (psym !== undefined && psymName === "AsyncDisposable") ||
-      (psym !== undefined && psymName === "DisposableStack")) &&
+      (psym !== undefined && psymName === "DisposableStack") ||
+      (psym !== undefined && psymName === "AsyncDisposableStack")) &&
     psym.declarations.some(
       (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
     )
@@ -6229,6 +6296,15 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // their own `ScriptcBufferView`, so the Node signatures a program never
   // wrote do not change shape with it.
   if (isLibInterface("ArrayBufferView")) return DYN;
+  // The ambient view shape (scriptc-web-streams.d.ts) is that same supertype
+  // under another name: the containment a typed array or DataView has, a
+  // program can spell, and `node:sqlite`'s `SQLInputValue` does
+  // (`null | number | bigint | string | ScriptcBufferView`). It gets the
+  // same answer for the same reason: the checked-dynamic value, whose
+  // `buffer`/`byteLength`/`byteOffset` reads reach the native view it
+  // holds. Builtin signatures lower their view argument at the call, but a
+  // program's own type can carry the name.
+  if (isStdlibInterface("ScriptcBufferView")) return DYN;
   if (isStdlibInterface("Uint8Array")) return bytesOf("u8");
   if (isStdlibInterface("Uint32Array")) return bytesOf("u32");
   if (isStdlibInterface("Uint8ClampedArray")) return bytesOf("u8c");
@@ -6961,6 +7037,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   if (
     psym !== undefined &&
     (psymName === "ResolvedNumberFormatOptions" ||
+      psymName === "ResolvedSegmenterOptions" ||
       psymName === "NumberFormatPart" ||
       psymName === "DateTimeFormatPart") &&
     psym.declarations.some(
@@ -12138,23 +12215,26 @@ function recordProvenanceOk(t: ts.Type, ctx: TypeMapperCtx): boolean {
           !sf.isDeclarationFile ||
           ctx.isExternalTypeFile(sf) ||
           packageTypeFile(sf, ctx) ||
-          ts.isTypeLiteralNode(decl.parent)
+          (ts.isTypeLiteralNode(decl.parent) && ctx.isFallbackDeclarationFile?.(sf) !== true)
         );
       }),
     );
   }
   return !decls.some((d) => {
     const sf = ts.getSourceFileOfNode(d);
-    // An anonymous type literal (`{ async: false; value: ... }` written
-    // inline in a .d.ts) is a structural data shape, mapped by its members
-    // exactly like the same literal in program code. The named ambient
-    // declarations (`Object`, `Function`, `Boolean`, ...) keep the refusal:
-    // they exist only to satisfy tsc and must not become zero-field records.
+    // An anonymous type literal written inline in a declaration file is a
+    // structural data shape, mapped by its members exactly like the same
+    // literal in program code. The Node fallback declarations are the
+    // exception: a literal there describes the surface the compiler fences
+    // (`{ handleEvent(event: Event): void }` for addEventListener), so it
+    // keeps the refusal. The named ambient declarations (`Object`,
+    // `Function`, `Boolean`, ...) keep it too: they exist only to satisfy tsc
+    // and must not become zero-field records.
     return (
       sf.isDeclarationFile &&
       !ctx.isExternalTypeFile(sf) &&
       !packageTypeFile(sf, ctx) &&
-      !ts.isTypeLiteralNode(d)
+      !(ts.isTypeLiteralNode(d) && ctx.isFallbackDeclarationFile?.(sf) !== true)
     );
   });
 }
@@ -13221,6 +13301,35 @@ function mapRecordTypeInner(
           .getPropertiesOfType(widened)
           .every((p) => fits(mapType(checker.getTypeOfSymbol(p), ctx)))
       ) {
+        /* The INCOMING-header VALUE ({ [name]: string | string[] |
+         * undefined }, with or without declared optional members such as
+         * `host?: string`) is the runtime IncomingMessage.headers object. It
+         * stays the checked-dynamic object through EVERY static type it is
+         * written under — the IncomingMessage property, a locally declared
+         * interface, a type alias, a Record<> instantiation, a typed
+         * parameter — because a copy would answer a fresh object: a
+         * sanitizer that deletes `authorization` through an interface-typed
+         * alias would edit only the copy and the live headers would keep the
+         * secret.
+         *
+         * The same shape is a query dictionary (querystring's ParsedUrlQuery,
+         * url.parse's parsed query): it too is one live object whose
+         * repeated-key string[] values a program edits in place through an
+         * alias, so it takes the checked-dynamic object as well; the
+         * querystring.parse lowering builds that object (qs.parseDyn). The
+         * one shape that stays a record is an object literal: a spread such
+         * as { ...req.headers, host } builds a new record by construction.
+         * The outgoing slot (a number arm) and the tls attribute records (no
+         * undefined arm) keep the record too. */
+        const incomingHeaderValue = (() => {
+          if (slotDef.arms.some((arm) => arm.kind === "f64")) return false;
+          if (!slotDef.arms.some((arm) => arm.kind === "undefinedT")) return false;
+          const decls = widened.getSymbol()?.declarations;
+          if (decls !== undefined && decls.some((d) => ts.isObjectLiteralExpression(d)))
+            return false;
+          return true;
+        })();
+        if (incomingHeaderValue) return DYN;
         return { kind: "record", shapeId: shapes.intern([], false, canonical, []) };
       }
     }

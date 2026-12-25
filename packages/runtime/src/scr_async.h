@@ -8,6 +8,13 @@
 
 #include <stdatomic.h>
 
+/* Mirrors scr_core.h for includers that pull this header directly. */
+#ifndef SCR_ISOLATED_TLS
+#if defined(SCR_WORKERS) || (defined(SCR_LIB) && defined(SCR_THREAD_INSTANCES))
+#define SCR_ISOLATED_TLS 1
+#endif
+#endif
+
 /* ── node:timers/promises (scr_async.c) ──────────────────────────────
  * The promisified pair: a PENDING void promise a one-shot heap timer /
  * the immediate queue fulfills (the armed entry keeps the loop alive
@@ -88,13 +95,16 @@ void *scr_promise_retain_v(void *p);
 void scr_promise_release_v(void *p);
 
 typedef struct ScrFiber ScrFiber;
-/* Bytes of each async fiber's native stack (scr_async.c), mapped without a
- * guard page: compiled code checks scr_stack_guard instead, which sits
- * scr_stack_guard_for's reserve above the mapping's start. Deep enough for
- * ordinary recursion inside async bodies and generators once that reserve
- * is taken off; idle and shallow fibers only touch the pages they use, so
- * the mapping costs address space, not memory. AddressSanitizer's larger
- * frames get more. */
+/* Bytes of each async fiber's native stack above its mapping's guard page
+ * (scr_async.c): the mapping is this size plus one PROT_NONE page, and the
+ * stack starts one page above the mapping's base. Compiled code checks
+ * scr_stack_guard before it reaches the stack's low end, which sits
+ * scr_stack_guard_for's reserve above that start; the page catches a
+ * recursion the check does not cover before it can reach the stack the pool
+ * hands out next. Deep enough for ordinary recursion inside async bodies and
+ * generators once that reserve is taken off; idle and shallow fibers only
+ * touch the pages they use, so the mapping costs address space, not memory.
+ * AddressSanitizer's larger frames get more. */
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define SCR_FIBER_STACK (8 * 1024 * 1024)
@@ -306,10 +316,13 @@ void scr_dyn_then_spawn(void *ctx, ScrPromise *src);
 typedef struct ScrPromiseReaction {
   void (*react)(void *ctx, ScrPromise *settled);
   void (*drop)(void *ctx);
+  bool traced;
 } ScrPromiseReaction;
 /* Subscribes a native reaction to `p` (the descriptor outlives it) and
  * marks `p` handled, as a `then` does. */
 void scr_promise_react(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx);
+void scr_promise_react_dyn(ScrPromise *p, const ScrPromiseReaction *reaction, void *ctx,
+                           ScrDyn *traced);
 /* The same without the mark: `p` counts as handled once the reaction's own
  * steps observe it (scr_promise_settled_now), as it did when a fiber that
  * awaited it resumed. A rejection already reported as unhandled therefore
@@ -348,7 +361,7 @@ typedef struct ScrAlsCtx {
 } ScrAlsCtx;
 /* Runtime-internal (the fiber machinery's always-linked core). */
 extern SCR_TL ScrAlsCtx **scr_als_active;
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
 ScrAlsCtx **scr_als_slot(void);
 #define SCR_ALS_SLOT() scr_als_slot()
 #else
@@ -450,6 +463,7 @@ double scr_ar_execution_trigger(void);
 /* executionAsyncResource(): the AsyncResource whose runInAsyncScope or
  * bound call is executing (+1), and a shared plain object elsewhere (+1). */
 ScrDyn *scr_ar_execution_resource(void);
+ScrDyn *scr_eaer_new(ScrDyn *options, ScrStr *default_name);
 
 /* ── node:async_hooks execution ids and hooks ─────────────────────────
  * The always-linked core keeps one execution-id pair and ONE NULL hook
@@ -480,6 +494,7 @@ typedef struct ScrAsyncHookOps {
    * checkpoint, never inside the release or collector pass that ended it. */
   void (*destroy)(double id);
   void (*promise_resolve)(double id); /* a tracked promise settled */
+  ScrDyn *(*box_promise)(ScrPromise *p);
 } ScrAsyncHookOps;
 extern SCR_TL const ScrAsyncHookOps *scr_async_hook_ops; /* NULL: not tracking */
 double scr_async_execution_id(void);
@@ -491,7 +506,14 @@ double scr_async_execution_trigger(void);
 typedef struct {
   double id;
   double trigger;
+  ScrDyn *resource;
+  ScrPromise *promise;
 } ScrAsyncExecState;
+/* The resource of the execution that is running (borrowed; NULL when none):
+ * a tracked timer, immediate or tick answers its own object (scr_async.c),
+ * and a promise's reactions and await continuations answer that promise. */
+ScrDyn *scr_async_execution_resource(void);
+ScrPromise *scr_async_execution_promise(void);
 ScrAsyncExecState scr_async_exec_enter(double id, double trigger);
 void scr_async_exec_leave(ScrAsyncExecState prev);
 double scr_async_next_id(void);
@@ -548,6 +570,9 @@ void scr_process_set_uncaught_capture(ScrDyn *fn);
  * ERR_INVALID_ARG_TYPE for a non-function listener. */
 void scr_process_on_multiple_resolves(ScrDyn *fn, bool once);
 void scr_process_off_multiple_resolves(ScrDyn *fn);
+void scr_process_on_worker_message(ScrDyn *fn, bool once);
+void scr_process_off_worker_message(ScrDyn *fn);
+int scr_process_worker_message_deliver(ScrDyn *value, double source);
 /* The settle-time hook the registration above installs (NULL while no
  * listener is registered): `type` 0 = resolve / 1 = reject names the settle
  * that lost, `value` is what it passed, +1 and owned by the hook.
@@ -596,11 +621,15 @@ void scr_process_on_warning(ScrDyn *fn);
 void scr_process_off_warning(ScrDyn *fn);
 void scr_process_emit_warning(ScrDyn *args);
 /* process.emit(event, ...args): dispatch to the listeners of the process
- * events registered as checked-dynamic callbacks — the exception families,
- * 'warning' and the rejection families — answering whether any listener
- * existed (Node's EventEmitter return). The compiler refuses the typed
- * listener families, and a name none of these matches answers false. */
+ * events this unit registers as checked-dynamic callbacks — the exception
+ * families and 'worker' — answering whether any listener existed (Node's
+ * EventEmitter return). A name none of them matches answers false. */
 bool scr_process_emit_named(ScrDyn *event, ScrDyn *args);
+/* process.on/once/off('worker', fn) and the emit scr_worker_events.c queues
+ * for each created Worker: the listener receives that Worker handle. */
+void scr_process_on_worker(ScrDyn *fn, bool once);
+void scr_process_off_worker(ScrDyn *fn);
+void scr_process_emit_worker(ScrDyn *worker);
 /* process.emit('error', ...): no 'error' listener can be registered, so
  * Node's EventEmitter contract throws — an Error payload throws itself, any
  * other payload throws ERR_UNHANDLED_ERROR. */
@@ -662,6 +691,7 @@ bool scr_process_deprecation_flag_on(int which);
  * listeners run. scr_warning_new builds the string form's warning value
  * (borrows; +1). */
 void scr_warning_emit_deferred(ScrDyn *warning);
+void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *env);
 /* The same tail for the deprecations Node emits through
  * getDeprecationWarningEmitter, whose fourth argument (the deprecation
  * constructor) is undefined (DEP0203). */
@@ -802,6 +832,8 @@ void scr_set_timeout(ScrClosure *cb, double ms); /* cb ownership moves in */
  * checkpoint (the fs error-first callbacks). cb moves in and is called as
  * a zero-argument closure. */
 void scr_loop_defer(ScrClosure *cb);
+void scr_loop_set_napi(bool (*pending)(void), bool (*dispatch)(void),
+                       int (*pollfd)(void), void (*stop)(void));
 /* setInterval/clearInterval: the handle is the number the fallback
  * declarations promise (ids start at 1, so `if (handle)` narrows like
  * Node's Timeout truthiness). A live interval keeps the loop alive;
@@ -925,6 +957,14 @@ void scr_process_write_callback(ScrClosure *cb, ScrFsRenameFn fn);
  * nextTicks run in true FIFO order (in Node they are the same queue).
  * Teardown drops markers without running them. */
 void scr_next_tick_raw(void (*fn)(void));
+
+void scr_set_check_raw(void (*fn)(void));
+
+/* The same marker with an owner: `cancel` releases what the marker holds when
+ * teardown drops it before it runs (NULL: nothing). A unit whose marker
+ * drains a queue of its own passes the drain as `cancel`, so the queue is
+ * freed whether the marker runs or the loop takes it away. */
+void scr_next_tick_raw_owned(void (*fn)(void), void (*cancel)(void));
 /* The owner of raw-tick state that the markers themselves hold (a queue the
  * marker drains) releases it here: teardown drops queued markers without
  * running them, so their owner's state would leak otherwise. Called on the

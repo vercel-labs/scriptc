@@ -1,8 +1,14 @@
 import { keyedHelperName } from "../stable-names.js";
-import { allBytesArms, indexedUnionArms, lowerIndexedUnionMethod } from "../indexed-unions.js";
+import {
+  allBytesArms,
+  indexedUnionArms,
+  lowerIndexedUnionAt,
+  lowerIndexedUnionMethod,
+} from "../indexed-unions.js";
 import {
   boolLit,
   dynUndefinedExpr,
+  helperLoc,
   nodeThrowExpr,
   numLit,
   strLit,
@@ -48,8 +54,12 @@ import { lowerDynObjectLiteral } from "../expressions/object-literals.js";
 import {
   defaultAfterUndefined,
   lowerOptionalArgument,
+  lowerPositionArgument,
   lowerStaticallyUndefinedArgument,
+  positionNumber,
 } from "../optional-arguments.js";
+import { requireLiveBytes } from "../buffers.js";
+import { InternalCompilerError } from "../../../errors.js";
 import { lowerArraySpreadItems, lowerCheckedArrayFrom } from "./array-construction.js";
 import { lowerOptionalNumber, lowerToNumberArgument } from "../lower-exprs.js";
 import { lowerBytesIteratorValue } from "../iterator-adapters.js";
@@ -1173,8 +1183,8 @@ export function lowerBytesPrototypeSetCall(
   };
 }
 
-/** Method calls on typed-array/Buffer receivers: slice (copy), subarray
- * (shared view), toReversed, copyWithin, set(src,
+/** Method calls on typed-array/Buffer receivers: at, slice (copy),
+ * subarray (shared view), toReversed, copyWithin, set(src,
  * offset?), and the u8-only Buffer surface: toString(enc?) plus the
  * whole numeric read/write family (fixed widths BE/LE and the
  * variable-width read/writeUIntLE quartet — BUF_NUM_METHODS). Everything
@@ -1229,6 +1239,198 @@ function hasBufferArm(type: ts.Type): boolean {
   });
 }
 
+function isPositionSupportedType(lowerer: Lowerer, type: IrType): boolean {
+  switch (type.kind) {
+    case "f64":
+    case "string":
+    case "bool":
+    case "nullT":
+    case "undefinedT":
+    case "symbol":
+    case "dyn":
+      return true;
+    case "union":
+      return (lowerer.unions.get(type.unionId)?.arms ?? []).every((arm) =>
+        isPositionSupportedType(lowerer, arm),
+      );
+    default:
+      return false;
+  }
+}
+
+function lowerBytesAtIndex(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  indexNode: ts.Expression | undefined,
+  loc: SrcLoc,
+): IrExpr {
+  const index = lowerPositionArgument(lowerer, indexNode, numLit(0, loc));
+  if (
+    indexNode &&
+    !isPositionSupportedType(lowerer, index.type) &&
+    isJsSourceFile(ts.getSourceFileOfNode(call))
+  ) {
+    return lowerer.coerceInto(indexNode, index, DYN);
+  }
+  return index;
+}
+
+/** `b.at(i)` — %TypedArray%.prototype.at (and Buffer.prototype.at).
+ * Desugars to an interned helper over existing IR nodes, matching
+ * ToIntegerOrInfinity: NaN becomes 0, finite numbers truncate toward zero,
+ * negatives wrap by the captured length once, and anything outside [0, n)
+ * answers undefined. */
+function bytesAtValue(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  receiver: IrExpr,
+  index: IrExpr,
+  indexNode: ts.Expression | undefined,
+  loc: SrcLoc,
+): IrExpr {
+  const bytesT = receiver.type;
+  if (bytesT.kind !== "bytes") throw new InternalCompilerError("bytes.at requires bytes");
+  const resultT = lowerer.withUndefinedArm(F64);
+  if (resultT.kind !== "union") throw new InternalCompilerError("bytes.at result must be union");
+  const undefTag = lowerer.armTag(resultT.unionId, UNDEFINED_T);
+  const f64Tag = lowerer.armTag(resultT.unionId, F64);
+  const mutable = lowerer.buffersMutable;
+  const key = `bytes.at:${bytesT.elem}:${typeKey(index.type)}${mutable ? ":mutable" : ""}`;
+  let helper = lowerer.arrHofHelpers.get(key);
+  if (!helper) {
+    const at = helperLoc(loc);
+    const b = varRef("b.0", bytesT, at);
+    const i = varRef("i.0", index.type, at);
+    const n = varRef("n.0", F64, at);
+    const number = varRef("number.0", F64, at);
+    const t = varRef("t.0", F64, at);
+    const numberInit = positionNumber(
+      lowerer,
+      i,
+      numLit(0, at),
+      indexNode ?? call,
+      "typed array at position",
+    );
+    helper = keyedHelperName(lowerer, "%bytes.at", key);
+    lowerer.arrHofHelpers.set(key, helper);
+    const bin = (op: "<" | ">=" | "+", left: IrExpr, right: IrExpr): IrExpr => ({
+      kind: "bin",
+      op,
+      left,
+      right,
+      type: op === "+" ? F64 : BOOL,
+      loc: at,
+    });
+    const lengthOf = (): IrExpr => ({
+      kind: "bytesIntrinsic",
+      method: "length",
+      receiver: b,
+      args: [],
+      type: F64,
+      loc: at,
+    });
+    const miss: IrExpr = {
+      kind: "unionWrap",
+      unionId: resultT.unionId,
+      tag: undefTag,
+      value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc: at },
+      type: resultT,
+      loc: at,
+    };
+    const hit = (value: IrExpr): IrExpr => ({
+      kind: "unionWrap",
+      unionId: resultT.unionId,
+      tag: f64Tag,
+      value,
+      type: resultT,
+      loc: at,
+    });
+    const body: IrStmt[] = [
+      ...(mutable ? [requireLiveBytes(b, "at", at)] : []),
+      { kind: "varDecl", localId: "n.0", init: lengthOf(), loc: at },
+      { kind: "varDecl", localId: "number.0", init: numberInit, loc: at },
+      {
+        kind: "varDecl",
+        localId: "t.0",
+        init: {
+          kind: "ternary",
+          cond: { kind: "libCall", fn: "num.isNaN", args: [number], type: BOOL, loc: at },
+          then: numLit(0, at),
+          else_: { kind: "libCall", fn: "math.trunc", args: [number], type: F64, loc: at },
+          type: F64,
+          loc: at,
+        },
+        loc: at,
+      },
+      {
+        kind: "if",
+        cond: bin("<", t, numLit(0, at)),
+        then: [{ kind: "assign", localId: "t.0", value: bin("+", t, n), loc: at }],
+        else_: null,
+        loc: at,
+      },
+      {
+        kind: "if",
+        cond: {
+          kind: "logical",
+          op: "||",
+          left: bin("<", t, numLit(0, at)),
+          right: bin(">=", t, n),
+          type: BOOL,
+          loc: at,
+        },
+        then: [{ kind: "return", value: miss, loc: at }],
+        else_: null,
+        loc: at,
+      },
+      // In a mutable-buffers program, ToIntegerOrInfinity(index) can detach
+      // or shrink the buffer after `n` was captured; IntegerIndexedElementGet
+      // then answers undefined rather than trapping on the live length.
+      ...(mutable
+        ? [
+            {
+              kind: "if" as const,
+              cond: bin(">=", t, lengthOf()),
+              then: [{ kind: "return" as const, value: miss, loc: at }],
+              else_: null,
+              loc: at,
+            },
+          ]
+        : []),
+      {
+        kind: "return",
+        value: hit({
+          kind: "bytesIntrinsic",
+          method: "get",
+          receiver: b,
+          args: [t],
+          type: F64,
+          loc: at,
+        }),
+        loc: at,
+      },
+    ];
+    lowerer.liftedFns.push({
+      name: helper,
+      params: [
+        { localId: "b.0", name: "b", type: bytesT },
+        { localId: "i.0", name: "i", type: index.type },
+      ],
+      returnType: resultT,
+      locals: [
+        { id: "b.0", name: "b", type: bytesT, mutable: false },
+        { id: "i.0", name: "i", type: index.type, mutable: false },
+        { id: "n.0", name: "n", type: F64, mutable: false },
+        { id: "number.0", name: "number", type: F64, mutable: false },
+        { id: "t.0", name: "t", type: F64, mutable: true },
+      ],
+      body,
+      loc: at,
+    });
+  }
+  return { kind: "call", callee: helper, args: [receiver, index], type: resultT, loc };
+}
+
 /** The element-kind-generic typed-array methods on a union of typed
  * arrays (indexed-unions.ts): the arguments lower as for one typed array,
  * and each arm runs the method on its own receiver. Null for the methods
@@ -1240,6 +1442,29 @@ function lowerUnionBytesMethodCall(
   name: string,
 ): IrExpr | null {
   if (isJsSourceFile(ts.getSourceFileOfNode(call))) return null;
+  if (name === "at") {
+    const nodes = call.arguments.nodes;
+    if (nodes.some(ts.isSpreadElement)) {
+      lowerer.noLowering(".at with spread arguments on typed arrays", call);
+    }
+    if (nodes.length > 1) {
+      lowerer.noLowering(`.at with ${nodes.length} arguments on typed arrays`, call);
+    }
+    const loc = locOf(call);
+    const receiver = lowerer.lowerExpr(access.expression);
+    const arms = indexedUnionArms(lowerer, receiver.type);
+    if (!arms || !allBytesArms(arms)) return null;
+    const indexNode = nodes[0];
+    const index = lowerBytesAtIndex(lowerer, call, indexNode, loc);
+    return lowerIndexedUnionAt(
+      lowerer,
+      receiver,
+      arms,
+      index,
+      (arm, i) => bytesAtValue(lowerer, call, arm, i, indexNode, loc),
+      loc,
+    );
+  }
   // A Buffer arm's methods differ from a typed array's (slice aliases, fill
   // checks its range, searches take strings and wrap numbers), so such a
   // union narrows to its arms first.
@@ -1405,6 +1630,18 @@ export function lowerBytesMethodCall(
       type: name === "includes" ? BOOL : F64,
       loc,
     };
+  }
+  if (name === "at") {
+    if (call.arguments.nodes.some(ts.isSpreadElement)) {
+      lowerer.noLowering(".at with spread arguments on typed arrays", call);
+    }
+    if (nArgs > 1) {
+      lowerer.noLowering(`.at with ${nArgs} arguments on typed arrays`, call);
+    }
+    const receiver = lowerer.lowerExprExpecting(access.expression, receiverIr);
+    const indexNode = call.arguments.nodes[0];
+    const index = lowerBytesAtIndex(lowerer, call, indexNode, loc);
+    return bytesAtValue(lowerer, call, receiver, index, indexNode, loc);
   }
   if (name === "toReversed") {
     if (nArgs !== 0) {

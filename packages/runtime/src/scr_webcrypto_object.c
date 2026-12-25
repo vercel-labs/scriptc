@@ -1,13 +1,24 @@
 /* The crypto global as a value: node:crypto's dynamic Crypto object
- * (scr_crypto_native in scr_async_dyn.c, which carries subtle.digest) with
- * the Crypto object's own randomUUID and getRandomValues methods, for
- * untyped reads such as uuid's `crypto.randomUUID && crypto.randomUUID()`.
- * Node's receiver check (ERR_INVALID_THIS on a detached call) is not
- * modeled. There is one object per thread, so every spelling of the
- * global (crypto, globalThis.crypto, node:crypto's webcrypto) is the same
- * value; it is released at exit. Linked only into programs that read the
- * global as a value. */
+ * (scr_crypto_native in scr_async_dyn.c) with the Crypto object's own
+ * randomUUID and getRandomValues methods and subtle.digest, for untyped
+ * reads such as uuid's `crypto.randomUUID && crypto.randomUUID()`. Node's
+ * receiver check (ERR_INVALID_THIS on a detached call) is not modeled. There
+ * is one object per thread, so every spelling of the global (crypto,
+ * globalThis.crypto, node:crypto's webcrypto) is the same value; it is
+ * released at exit. Linked only into programs that read the global as a
+ * value. */
 #include "scr_runtime.h"
+
+static ScrDyn *scr_webcrypto_digest_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  ScrDyn *argv = scr_dyn_new_arr();
+  for (size_t i = 0; i < argc; i++) scr_dyn_arr_push(argv, scr_dyn_retain(args[i]));
+  ScrPromise *promise = scr_webcrypto_digest(argv);
+  scr_dyn_release(argv);
+  ScrDyn *result = scr_dyn_new_promise(promise);
+  scr_promise_release(promise);
+  return result;
+}
 
 static ScrDyn *scr_webcrypto_random_uuid_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   (void)closure;
@@ -84,6 +95,9 @@ ScrDyn *scr_webcrypto_object(void) {
   if (scr_webcrypto_object_value) return scr_dyn_retain(scr_webcrypto_object_value);
   ScrDyn *result = scr_crypto_native();
   ScrDyn *subtle = scr_dyn_obj_read(result, "subtle", 6);
+  scr_dyn_obj_set(subtle, "digest", 6,
+                  scr_dyn_new_func(scr_closure_new(NULL, 0), scr_webcrypto_digest_call, 2,
+                                   "crypto.subtle.digest", "digest"));
   scr_webcrypto_subtle_method(subtle, "importKey", scr_webcrypto_import_key_call, 5);
   scr_webcrypto_subtle_method(subtle, "generateKey", scr_webcrypto_generate_key_call, 3);
   scr_webcrypto_subtle_method(subtle, "exportKey", scr_webcrypto_export_key_call, 2);

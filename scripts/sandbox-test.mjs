@@ -91,6 +91,7 @@ const invariantRemoteFiles = [
   "packages/runtime/test/array.test.ts",
   "packages/runtime/test/bytes.test.ts",
   "packages/runtime/test/closure.test.ts",
+  "packages/runtime/test/concat-spreadable.test.ts",
   "packages/runtime/test/inspect.test.ts",
   "packages/runtime/test/json.test.ts",
   "packages/runtime/test/map.test.ts",

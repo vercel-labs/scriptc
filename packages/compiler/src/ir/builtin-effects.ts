@@ -1516,6 +1516,10 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "handle.propsGrant",
   "dyn.arrayProtoCall",
   "dyn.arrayLikeProtoCall",
+  // The compiled concat's IsConcatSpreadable read runs a getter, and its
+  // elements copy reads a length and an index per element: both throw.
+  "dyn.concatSpreadable",
+  "dyn.concatSpreadItems",
   "process.chdir",
   "process.chdirDyn",
   // Loading an addon throws Node's TypeErrors for a bad argument, and

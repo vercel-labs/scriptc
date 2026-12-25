@@ -22,8 +22,9 @@ import type { Lowerer } from "../lowerer.js";
  * arguments retain their own element ABI; only copied values are widened.
  * Missing slots stay holes and present undefined stays present. A shape
  * entry is an array argument's element type, null for an element value, or
- * "dyn" for a checked-dynamic argument, which JS spreads when it is an
- * array at run time (IsConcatSpreadable) and appends otherwise. */
+ * "dyn" for a checked-dynamic argument, which JS spreads when
+ * IsConcatSpreadable accepts it (an array, or an object whose
+ * @@isConcatSpreadable is true) and appends otherwise. */
 export function arrayConcatHelper(
   lowerer: Lowerer,
   elem: IrType,
@@ -178,12 +179,15 @@ export function arrayConcatHelper(
       },
     ];
   };
-  // A checked-dynamic argument: an array spreads its elements, converted
-  // to the element type; any other value is appended as one element.
+  // A checked-dynamic argument: IsConcatSpreadable decides whether it
+  // spreads — an array spreads unless @@isConcatSpreadable says otherwise,
+  // and any other object spreads only when it says true, its length and
+  // indexes then read the way a spread of an array-like reads them. Any
+  // other value is appended as one element.
   const appendDyn = (source: IrExpr, site: ts.Node): IrStmt[] => [
     {
       kind: "if",
-      cond: { kind: "dynTest", test: "array", value: source, type: BOOL, loc },
+      cond: { kind: "libCall", fn: "dyn.concatSpreadable", args: [source], type: BOOL, loc },
       then: [
         {
           kind: "exprStmt",
@@ -191,7 +195,13 @@ export function arrayConcatHelper(
             kind: "arrIntrinsic",
             method: "concatSpread",
             receiver: out,
-            args: [lowerer.coerceInto(site, source, arrT)],
+            args: [
+              lowerer.coerceInto(
+                site,
+                { kind: "libCall", fn: "dyn.concatSpreadItems", args: [source], type: DYN, loc },
+                arrT,
+              ),
+            ],
             type: F64,
             loc,
           },

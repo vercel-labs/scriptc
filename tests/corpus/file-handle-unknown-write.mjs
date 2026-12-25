@@ -34,6 +34,11 @@ try {
   console.log("latin1:", bytes());
   await stored.writeFile("c", { encoding: false });
   console.log("false encoding:", bytes());
+  const proxyHex = new Proxy({ encoding: "hex" }, {});
+  await stored.writeFile("70726f7879", proxyHex);
+  console.log("proxy hex:", bytes());
+  const proxyAborted = new Proxy({ signal: AbortSignal.abort() }, {});
+  await report("proxy aborted:", stored.writeFile("zz", proxyAborted));
   await report("bad encoding:", stored.writeFile("x", { encoding: "bogus" }));
   await report("numeric encoding:", stored.writeFile("x", { encoding: 123 }));
   await report("bad options:", stored.writeFile("x", 5));

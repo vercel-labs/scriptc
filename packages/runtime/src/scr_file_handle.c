@@ -725,17 +725,18 @@ static ScrStr *scr_file_handle_dyn_encoding_value(const ScrDyn *value) {
 
 /* FileHandle.writeFile(data[, options])'s encoding through an untyped
  * options argument: Node reads a string options as the encoding itself, an
- * object's own `encoding` member otherwise, and utf8 when the option is
- * absent or falsy. +1, or NULL with the exception pending. */
+ * object's `encoding` member otherwise (including Proxy traps and accessors),
+ * and utf8 when the option is absent or falsy. +1, or NULL with the exception
+ * pending. */
 static ScrStr *scr_file_handle_dyn_write_encoding(const ScrDyn *options) {
   if (options == NULL || options->kind == SCR_DYN_UNDEF ||
       options->kind == SCR_DYN_NULL)
     return scr_str_new("utf8", 4);
   if (options->kind == SCR_DYN_STR)
     return scr_file_handle_dyn_encoding_value(options);
-  if (options->kind == SCR_DYN_OBJ || options->kind == SCR_DYN_ARR) {
-    ScrDyn *value = scr_dyn_obj_read(options, "encoding", 8);
-    if (value == NULL) return scr_str_new("utf8", 4);
+  if (scr_dyn_is_object(options)) {
+    ScrDyn *value = scr_dyn_option_read(options, "encoding", 8);
+    if (value == NULL) return NULL;
     ScrStr *encoding = scr_file_handle_dyn_encoding_value(value);
     scr_dyn_release(value);
     return encoding;
@@ -748,12 +749,12 @@ static ScrStr *scr_file_handle_dyn_write_encoding(const ScrDyn *options) {
  * aborted signal rejects the write before the descriptor is touched, with
  * Node's AbortError carrying the signal's reason as its cause. */
 static bool scr_file_handle_dyn_write_signal_ok(const ScrDyn *options) {
-  if (options == NULL ||
-      (options->kind != SCR_DYN_OBJ && options->kind != SCR_DYN_ARR))
+  if (options == NULL || options->kind == SCR_DYN_NULL || !scr_dyn_is_object(options))
     return true;
-  ScrDyn *signal = scr_dyn_obj_read(options, "signal", 6);
-  if (signal == NULL || signal->kind == SCR_DYN_UNDEF) {
-    if (signal != NULL) scr_dyn_release(signal);
+  ScrDyn *signal = scr_dyn_option_read(options, "signal", 6);
+  if (signal == NULL) return false;
+  if (signal->kind == SCR_DYN_UNDEF) {
+    scr_dyn_release(signal);
     return true;
   }
   if (signal->kind != SCR_DYN_HANDLE ||

@@ -2339,7 +2339,9 @@ jobs:
     # selects CMake's VS 2022 generator. `windows-latest` can move to an
     # image without that generator, so retain the hosted VS 2022 contract.
     runs-on: windows-2022
-    timeout-minutes: 30
+    # The Windows helper and the static libxml2 it links, which this job builds
+    # first.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

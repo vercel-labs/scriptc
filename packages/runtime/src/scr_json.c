@@ -13931,13 +13931,8 @@ bool scr_dyn_ref_is_array(const ScrDyn *d) {
 /* ECMA-262 IsArray: follows a Proxy's target chain; a revoked Proxy
  * throws. Unlike `instanceof Array`, no getPrototypeOf trap runs. */
 bool scr_dyn_is_array(const ScrDyn *d) {
-  while (d != NULL && d->kind == SCR_DYN_PROXY) {
-    if (d->v.proxy.handler == NULL) {
-      scr_dyn_proxy_revoked("IsArray");
-      return false;
-    }
-    d = d->v.proxy.target;
-  }
+  while (d != NULL && d->kind == SCR_DYN_PROXY)
+    d = scr_dyn_proxy_target(d, "IsArray");
   return d != NULL && (d->kind == SCR_DYN_ARR || scr_dyn_ref_is_array(d));
 #else
 #endif
@@ -25200,7 +25195,9 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
     if (!scr_exc_pending()) scr_dyn_key_delete(materialized, key, strict);
     bool deleted = has_own && !scr_exc_pending();
     if (!scr_exc_pending()) {
-      scr_dyn_typed_ref_commit(recv);
+      if (deleted || materialized->kind != SCR_DYN_OBJ ||
+          scr_error_slot_name_bytes(key->data, key->len))
+        scr_dyn_typed_ref_commit(recv);
       /* The native layout requires this field, so the commit rejected the
        * view before storing anything new. Node's object simply lost the
        * property, so keep the deletion on the cached view and run the

@@ -1087,13 +1087,67 @@ static bool scr_intl_locale_likely(UEnumeration *available, char *tag, size_t si
  * resolves en-RU to en-GB and hak to zh-Hant where Node answers en and its
  * default locale. The requested locale's own extension keywords ride onto
  * the locale ICU runs at, so an explicit calendar or numbering system still
- * reaches it, while `reported` keeps the requested subtags the match kept:
- * Node reports the truncation it matched, never a maximized tag. `icu` is
- * the tag's ICU locale id. */
+ * reaches it, while `base` keeps the requested subtags the match kept: Node
+ * reports the truncation it matched, never a maximized tag. `icu` is the
+ * tag's ICU locale id. */
 typedef struct {
   char formatter[ULOC_FULLNAME_CAPACITY];
-  char reported[ULOC_FULLNAME_CAPACITY];
+  char base[ULOC_FULLNAME_CAPACITY];
+  char extension[16];
 } ScrIntlLocale;
+
+/** The language, script and region of an ICU locale id: the subtags Node
+ * keeps in a resolved locale. A variant survives only as `-u-va-posix`, and
+ * the request's other extension keys belong to the formatter that reports
+ * them. */
+static void scr_intl_locale_base(const char *icu, char *out, size_t size) {
+  char language[ULOC_LANG_CAPACITY] = "";
+  char script[ULOC_SCRIPT_CAPACITY] = "";
+  char region[ULOC_COUNTRY_CAPACITY] = "";
+  UErrorCode status = U_ZERO_ERROR;
+  uloc_getLanguage(icu, language, (int32_t)sizeof language, &status);
+  uloc_getScript(icu, script, (int32_t)sizeof script, &status);
+  uloc_getCountry(icu, region, (int32_t)sizeof region, &status);
+  if (U_FAILURE(status)) {
+    snprintf(out, size, "%s", icu);
+    return;
+  }
+  snprintf(out, size, "%s%s%s%s%s", language, script[0] != '\0' ? "_" : "", script,
+           region[0] != '\0' ? "_" : "", region);
+}
+
+/** Whether ICU canonicalizes the locale to the POSIX variant, which Node's
+ * resolved locale reports as the `-u-va-posix` extension. */
+static bool scr_intl_locale_posix(const char *icu) {
+  char variant[ULOC_FULLNAME_CAPACITY];
+  UErrorCode status = U_ZERO_ERROR;
+  int32_t length = uloc_getVariant(icu, variant, (int32_t)sizeof variant, &status);
+  if (U_FAILURE(status) || length <= 0 || length >= (int32_t)sizeof variant) return false;
+  for (const char *at = variant; *at != '\0';) {
+    const char *end = strchr(at, '_');
+    const size_t len = end != NULL ? (size_t)(end - at) : strlen(at);
+    if (len == 5) {
+      char lowered[6];
+      for (size_t i = 0; i < len; i++) {
+        char c = at[i];
+        lowered[i] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+      }
+      lowered[len] = '\0';
+      if (memcmp(lowered, "posix", 5) == 0) return true;
+    }
+    at = end != NULL ? end + 1 : at + len;
+  }
+  return false;
+}
+
+/** The default locale's formatter id, reported base and extension. */
+static void scr_intl_locale_default(ScrIntlLocale *resolved) {
+  snprintf(resolved->formatter, sizeof resolved->formatter, "%s", scr_intl_locale);
+  scr_intl_locale_base(scr_intl_locale, resolved->base, sizeof resolved->base);
+  if (scr_intl_locale_posix(scr_intl_locale))
+    snprintf(resolved->extension, sizeof resolved->extension, "va-posix");
+  else resolved->extension[0] = '\0';
+}
 
 static void scr_intl_resolve_locale(const char *icu, ScrIntlLocale *resolved) {
   UErrorCode status = U_ZERO_ERROR;
@@ -1106,8 +1160,9 @@ static void scr_intl_resolve_locale(const char *icu, ScrIntlLocale *resolved) {
       memcpy(candidate, icu, base_len);
       candidate[base_len] = '\0';
       bool matched = false;
+      char requested[ULOC_FULLNAME_CAPACITY] = "";
       while (candidate[0] != '\0') {
-        snprintf(resolved->reported, sizeof resolved->reported, "%s", candidate);
+        snprintf(requested, sizeof requested, "%s", candidate);
         if (scr_intl_locale_listed(available, candidate) ||
             scr_intl_locale_likely(available, candidate, sizeof candidate)) {
           matched = true;
@@ -1120,21 +1175,23 @@ static void scr_intl_resolve_locale(const char *icu, ScrIntlLocale *resolved) {
       }
       uenum_close(available);
       if (matched) {
+        scr_intl_locale_base(requested, resolved->base, sizeof resolved->base);
         if (keywords != NULL)
           snprintf(resolved->formatter, sizeof resolved->formatter, "%s%s", candidate, keywords);
         else snprintf(resolved->formatter, sizeof resolved->formatter, "%s", candidate);
+        if (scr_intl_locale_posix(icu))
+          snprintf(resolved->extension, sizeof resolved->extension, "va-posix");
+        else resolved->extension[0] = '\0';
         return;
       }
-      snprintf(resolved->reported, sizeof resolved->reported, "%s", scr_intl_locale);
-      snprintf(resolved->formatter, sizeof resolved->formatter, "%s", scr_intl_locale);
+      scr_intl_locale_default(resolved);
       return;
     }
     uenum_close(available);
   } else if (available != NULL) {
     uenum_close(available);
   }
-  snprintf(resolved->reported, sizeof resolved->reported, "%s", scr_intl_locale);
-  snprintf(resolved->formatter, sizeof resolved->formatter, "%s", scr_intl_locale);
+  scr_intl_locale_default(resolved);
 }
 
 /** The ICU locale a formatter runs at, and the tag Node's resolvedOptions()
@@ -1148,8 +1205,7 @@ static bool scr_intl_locale_of(const ScrStr *tag, ScrIntlLocale *resolved) {
     return false;
   }
   if (tag == NULL || scr_intl_is_default_tag(tag)) {
-    snprintf(resolved->formatter, sizeof resolved->formatter, "%s", scr_intl_locale);
-    snprintf(resolved->reported, sizeof resolved->reported, "%s", scr_intl_locale);
+    scr_intl_locale_default(resolved);
     return true;
   }
   char text[ULOC_FULLNAME_CAPACITY];
@@ -1618,22 +1674,21 @@ static bool scr_intl_segmenter_lookup(const char *icu, char *out, size_t size) {
   return true;
 }
 
-/** The BCP 47 tag of an ICU locale id, extensions dropped, as
- * resolvedOptions reports it. False with the refusal pending. */
+/** The BCP 47 tag of a requested locale as resolvedOptions reports it: the
+ * base subtags plus the `-u-va-posix` a POSIX variant reports. False with
+ * the refusal pending. */
 static bool scr_intl_segmenter_tag(const char *icu, char *tag, size_t size) {
+  char base[ULOC_FULLNAME_CAPACITY];
+  scr_intl_locale_base(icu, base, sizeof base);
   UErrorCode status = U_ZERO_ERROR;
   char full[ULOC_FULLNAME_CAPACITY];
-  int32_t len = uloc_toLanguageTag(icu, full, (int32_t)sizeof full, false, &status);
+  int32_t len = uloc_toLanguageTag(base, full, (int32_t)sizeof full, false, &status);
   if (U_FAILURE(status) || len <= 0 || len >= (int32_t)sizeof full) {
     scr_intl_refuse("Intl.Segmenter with a resolved locale tag");
     return false;
   }
   full[len] = '\0';
-  for (char *extension = full; (extension = strstr(extension, "-x-")) != NULL; extension++)
-    if (extension == full || extension[-2] == 'u') extension[0] = '\0';
-  char *unicode = strstr(full, "-u-");
-  if (unicode != NULL) unicode[0] = '\0';
-  snprintf(tag, size, "%s", full);
+  snprintf(tag, size, "%s%s", full, scr_intl_locale_posix(icu) ? "-u-va-posix" : "");
   return true;
 }
 
@@ -2362,39 +2417,29 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
     /* The resolved locale: the tag Node reports, with `-u-nu-` only while
      * the tag's own value survived (no option replaced it) and ICU knows
      * it. A numberingSystem option therefore never appears here, as in
-     * Node. */
+     * Node, and a POSIX variant's `-u-va-posix` follows it. */
     char fullTag[ULOC_FULLNAME_CAPACITY];
     UErrorCode tagStatus = U_ZERO_ERROR;
     int32_t tagLen =
-      uloc_toLanguageTag(resolved.reported, fullTag, (int32_t)sizeof fullTag, false, &tagStatus);
+      uloc_toLanguageTag(resolved.base, fullTag, (int32_t)sizeof fullTag, false, &tagStatus);
     if (U_FAILURE(tagStatus) || tagLen <= 0 || tagLen >= (int32_t)sizeof fullTag) {
       scr_intl_number_format_release(result);
       scr_intl_refuse("Intl.NumberFormat with a resolved locale tag");
       return NULL;
     }
     fullTag[tagLen] = '\0';
-    size_t base = (size_t)tagLen;
-    const char *unicodeExtension = strstr(fullTag, "-u-");
-    const char *privateExtension = strstr(fullTag, "-x-");
-    if (unicodeExtension != NULL && (size_t)(unicodeExtension - fullTag) < base)
-      base = (size_t)(unicodeExtension - fullTag);
-    if (privateExtension != NULL && (size_t)(privateExtension - fullTag) < base)
-      base = (size_t)(privateExtension - fullTag);
     bool includeNumbering =
       tagNumberingKnown && tagNumbering[0] != '\0' &&
       (!numberingOptionPresent || (numbering[0] != '\0' && strcmp(numbering, tagNumbering) == 0));
-    const char *extension = includeNumbering ? "-u-nu-" : "";
-    size_t need = base + strlen(extension) + (includeNumbering ? strlen(tagNumbering) : 0) + 1;
-    if (need > sizeof result->locale) {
+    bool posix = resolved.extension[0] != '\0';
+    int written = snprintf(result->locale, sizeof result->locale, "%s%s%s%s%s", fullTag,
+                           includeNumbering ? "-u-nu-" : "", includeNumbering ? tagNumbering : "",
+                           posix ? (includeNumbering ? "-" : "-u-") : "",
+                           posix ? resolved.extension : "");
+    if (written < 0 || (size_t)written >= sizeof result->locale) {
       scr_intl_number_format_release(result);
       scr_intl_refuse("Intl.NumberFormat with a resolved locale tag");
       return NULL;
-    }
-    memcpy(result->locale, fullTag, base);
-    result->locale[base] = '\0';
-    if (includeNumbering) {
-      strcat(result->locale, extension);
-      strcat(result->locale, tagNumbering);
     }
   }
   return result;
@@ -3961,11 +4006,11 @@ ScrStr *scr_intl_date_to_locale_dyn(double ms, double kind, ScrDyn *locale, ScrD
 }
 
 /* ── Intl.ListFormat ──────────────────────────────────────────────────
- * format(list) takes an ITERABLE whose elements must already be strings
- * (Node 24 / ECMA-402): the runtime steps the iterator and throws the
- * TypeError "Iterable yielded <text> which is not a string" for any other
- * element, quoting V8's side-effect-free text for the value. type and style
- * map to ICU's list formatter. */
+ * format(list) and formatToParts(list) take an ITERABLE whose elements must
+ * already be strings (Node 24 / ECMA-402): the runtime steps the iterator
+ * and throws the TypeError "Iterable yielded <text> which is not a string"
+ * for any other element, quoting V8's side-effect-free text for the value.
+ * type and style map to ICU's list formatter. */
 
 typedef struct {
   size_t rc;
@@ -4058,17 +4103,21 @@ static ScrIntlListFormat *scr_intl_list_format_resolve(const ScrStr *locale, Scr
   result->style = (unsigned char)style;
   {
     UErrorCode tagStatus = U_ZERO_ERROR;
-    int32_t tagLen = uloc_toLanguageTag(resolved.reported, result->locale,
-                                       (int32_t)sizeof result->locale, false, &tagStatus);
-    if (U_FAILURE(tagStatus) || tagLen <= 0 || tagLen >= (int32_t)sizeof result->locale) {
+    char tag[ULOC_FULLNAME_CAPACITY];
+    int32_t tagLen = uloc_toLanguageTag(resolved.base, tag, (int32_t)sizeof tag, false, &tagStatus);
+    if (U_FAILURE(tagStatus) || tagLen <= 0 || tagLen >= (int32_t)sizeof tag) {
       scr_intl_list_format_release(result);
       scr_intl_refuse("Intl.ListFormat with a resolved locale tag");
       return NULL;
     }
-    result->locale[tagLen] = '\0';
-    char *extension = strstr(result->locale, "-u-");
-    if (extension == NULL) extension = strstr(result->locale, "-x-");
-    if (extension != NULL) *extension = '\0';
+    tag[tagLen] = '\0';
+    int written = snprintf(result->locale, sizeof result->locale, "%s%s%s", tag,
+                           resolved.extension[0] != '\0' ? "-u-" : "", resolved.extension);
+    if (written < 0 || (size_t)written >= sizeof result->locale) {
+      scr_intl_list_format_release(result);
+      scr_intl_refuse("Intl.ListFormat with a resolved locale tag");
+      return NULL;
+    }
   }
   return result;
 }
@@ -4149,32 +4198,38 @@ static void scr_intl_list_format_close(ScrDyn *iterator) {
   }
 }
 
-static ScrStr *scr_intl_list_format_run(const ScrIntlListFormat *format, ScrDyn *list) {
-  if (list == NULL || list->kind == SCR_DYN_UNDEF) return scr_str_new("", 0);
+static bool scr_intl_list_format_collect(ScrDyn *list, UChar ***outStrings, int32_t **outLengths,
+                                         int32_t *outCount) {
+  *outStrings = NULL;
+  *outLengths = NULL;
+  *outCount = 0;
+  if (list == NULL || list->kind == SCR_DYN_UNDEF) return true;
   /* Intl.ListFormat takes a SYNCHRONOUS iterable: Symbol.iterator, never a
    * dual-protocol object's async iterator. */
   ScrDyn *iterator = scr_dyn_iterator(list, NULL);
   if (iterator == NULL) {
     if (!scr_exc_pending()) scr_dyn_throw_not_iterable(list);
-    return NULL;
+    return false;
   }
   ScrDyn *next = scr_dyn_iterator_member(iterator, "next");
   if (next == NULL) {
     scr_dyn_release(iterator);
-    return NULL;
+    return false;
   }
-  ScrStr **parts = NULL;
-  size_t count = 0;
-  size_t cap = 0;
+  UChar **strings = NULL;
+  int32_t *lengths = NULL;
+  int32_t count = 0;
+  int32_t cap = 0;
   for (;;) {
     bool done = false;
     ScrDyn *item = NULL;
     if (!scr_intl_list_format_step(iterator, next, &done, &item)) {
       scr_dyn_release(next);
       scr_dyn_release(iterator);
-      for (size_t i = 0; i < count; i++) scr_str_release(parts[i]);
-      free(parts);
-      return NULL;
+      for (int32_t i = 0; i < count; i++) free(strings[i]);
+      free(strings);
+      free(lengths);
+      return false;
     }
     if (done) {
       scr_dyn_release(item);
@@ -4186,63 +4241,123 @@ static ScrStr *scr_intl_list_format_run(const ScrIntlListFormat *format, ScrDyn 
       scr_intl_list_format_close(iterator);
       scr_dyn_release(next);
       scr_dyn_release(iterator);
-      for (size_t i = 0; i < count; i++) scr_str_release(parts[i]);
-      free(parts);
-      return NULL;
+      for (int32_t i = 0; i < count; i++) free(strings[i]);
+      free(strings);
+      free(lengths);
+      return false;
     }
     if (count == cap) {
-      size_t grown_cap = cap != 0 ? cap * 2 : 4;
-      ScrStr **grown = realloc(parts, grown_cap * sizeof *parts);
-      if (grown == NULL) scr_trap("scriptc: out of memory\n");
-      parts = grown;
+      int32_t grown_cap = cap != 0 ? cap * 2 : 4;
+      UChar **grown_strings = realloc(strings, (size_t)grown_cap * sizeof *strings);
+      if (grown_strings == NULL) scr_trap("scriptc: out of memory\n");
+      strings = grown_strings;
+      int32_t *grown_lengths = realloc(lengths, (size_t)grown_cap * sizeof *lengths);
+      if (grown_lengths == NULL) scr_trap("scriptc: out of memory\n");
+      lengths = grown_lengths;
       cap = grown_cap;
     }
-    parts[count++] = scr_str_retain(item->v.str);
+    strings[count] = scr_intl_to_utf16(item->v.str, &lengths[count]);
+    count++;
     scr_dyn_release(item);
   }
   scr_dyn_release(next);
   scr_dyn_release(iterator);
+  *outStrings = strings;
+  *outLengths = lengths;
+  *outCount = count;
+  return true;
+}
+
+static ScrStr *scr_intl_list_format_run(const ScrIntlListFormat *format, ScrDyn *list) {
+  UChar **strings;
+  int32_t *lengths;
+  int32_t count;
+  if (!scr_intl_list_format_collect(list, &strings, &lengths, &count)) return NULL;
   if (count == 0) {
-    free(parts);
-    return scr_str_new("", 0);
-  }
-  {
-    UChar **strings = calloc(count, sizeof *strings);
-    int32_t *lengths = calloc(count, sizeof *lengths);
-    if (strings == NULL || lengths == NULL) scr_trap("scriptc: out of memory\n");
-    for (size_t i = 0; i < count; i++) {
-      lengths[i] =
-        (int32_t)scr_intl_utf16_units((const unsigned char *)parts[i]->data, parts[i]->len);
-      strings[i] = malloc((size_t)(lengths[i] > 0 ? lengths[i] : 1) * sizeof(UChar));
-      if (strings[i] == NULL) scr_trap("scriptc: out of memory\n");
-      scr_intl_utf16_fill((const unsigned char *)parts[i]->data, parts[i]->len,
-                          (uint16_t *)strings[i]);
-      scr_str_release(parts[i]);
-    }
-    free(parts);
-    UErrorCode status = U_ZERO_ERROR;
-    int32_t capacity = 64;
-    UChar *text = malloc((size_t)capacity * sizeof(UChar));
-    if (text == NULL) scr_trap("scriptc: out of memory\n");
-    int32_t length = ulistfmt_format(format->formatter, (const UChar *const *)strings, lengths,
-                                     (int32_t)count, text, capacity, &status);
-    if (status == U_BUFFER_OVERFLOW_ERROR) {
-      status = U_ZERO_ERROR;
-      capacity = length + 1;
-      UChar *grown = realloc(text, (size_t)capacity * sizeof(UChar));
-      if (grown == NULL) scr_trap("scriptc: out of memory\n");
-      text = grown;
-      length = ulistfmt_format(format->formatter, (const UChar *const *)strings, lengths,
-                               (int32_t)count, text, capacity, &status);
-    }
-    for (size_t i = 0; i < count; i++) free(strings[i]);
     free(strings);
     free(lengths);
-    ScrStr *result = U_SUCCESS(status) ? scr_intl_from_utf16(text, length) : NULL;
-    free(text);
-    if (result == NULL) scr_intl_no_data();
-    return result;
+    return scr_str_new("", 0);
   }
+  UErrorCode status = U_ZERO_ERROR;
+  int32_t capacity = 64;
+  UChar *text = malloc((size_t)capacity * sizeof(UChar));
+  if (text == NULL) scr_trap("scriptc: out of memory\n");
+  int32_t length = ulistfmt_format(format->formatter, (const UChar *const *)strings, lengths, count,
+                                   text, capacity, &status);
+  if (status == U_BUFFER_OVERFLOW_ERROR) {
+    status = U_ZERO_ERROR;
+    capacity = length + 1;
+    UChar *grown = realloc(text, (size_t)capacity * sizeof(UChar));
+    if (grown == NULL) scr_trap("scriptc: out of memory\n");
+    text = grown;
+    length = ulistfmt_format(format->formatter, (const UChar *const *)strings, lengths, count, text,
+                             capacity, &status);
+  }
+  for (int32_t i = 0; i < count; i++) free(strings[i]);
+  free(strings);
+  free(lengths);
+  ScrStr *result = U_SUCCESS(status) ? scr_intl_from_utf16(text, length) : NULL;
+  free(text);
+  if (result == NULL) scr_intl_no_data();
+  return result;
+}
+
+static ScrDyn *scr_intl_list_format_parts(const ScrIntlListFormat *format, ScrDyn *list) {
+  UChar **strings;
+  int32_t *lengths;
+  int32_t count;
+  if (!scr_intl_list_format_collect(list, &strings, &lengths, &count)) return NULL;
+  if (count == 0) {
+    free(strings);
+    free(lengths);
+    return scr_dyn_new_arr();
+  }
+  UErrorCode status = U_ZERO_ERROR;
+  UFormattedList *formatted = ulistfmt_openResult(&status);
+  if (U_SUCCESS(status) && formatted != NULL) {
+    ulistfmt_formatStringsToResult(format->formatter, (const UChar *const *)strings, lengths, count,
+                                   formatted, &status);
+  }
+  const UFormattedValue *value =
+    U_SUCCESS(status) && formatted != NULL ? ulistfmt_resultAsValue(formatted, &status) : NULL;
+  const UChar *text = NULL;
+  int32_t len = 0;
+  if (U_SUCCESS(status) && value != NULL) text = ufmtval_getString(value, &len, &status);
+  UConstrainedFieldPosition *pos = NULL;
+  if (U_SUCCESS(status) && text != NULL) {
+    pos = ucfpos_open(&status);
+    if (U_SUCCESS(status) && pos != NULL)
+      ucfpos_constrainCategory(pos, UFIELD_CATEGORY_LIST, &status);
+  }
+  for (int32_t i = 0; i < count; i++) free(strings[i]);
+  free(strings);
+  free(lengths);
+  if (U_FAILURE(status) || text == NULL || pos == NULL) {
+    if (pos != NULL) ucfpos_close(pos);
+    if (formatted != NULL) ulistfmt_closeResult(formatted);
+    scr_intl_no_data();
+    return NULL;
+  }
+  ScrDyn *parts = scr_dyn_new_arr();
+  int32_t position = 0;
+  while (ufmtval_nextPosition(value, pos, &status)) {
+    int32_t field = ucfpos_getField(pos, &status);
+    int32_t begin = 0;
+    int32_t end = 0;
+    ucfpos_getIndexes(pos, &begin, &end, &status);
+    if (U_FAILURE(status)) break;
+    if (begin < position) continue;
+    if (begin > position)
+      scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, begin));
+    scr_dyn_arr_push(
+      parts,
+      scr_intl_part_object(field == ULISTFMT_ELEMENT_FIELD ? "element" : "literal", text, begin, end));
+    if (end > position) position = end;
+  }
+  ucfpos_close(pos);
+  if (position < len) scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, len));
+  ulistfmt_closeResult(formatted);
+  return parts;
 }
 
 static ScrIntlListFormat *scr_intl_list_format_of(ScrDyn *value) {
@@ -4278,11 +4393,9 @@ static ScrDyn *scr_intl_list_format_invoke(void *ptr, ScrDyn *self, const char *
     scr_str_release(text);
     return boxed;
   }
+  if (strcmp(method, "formatToParts") == 0)
+    return scr_intl_list_format_parts(format, argc ? args[0] : NULL);
   if (strcmp(method, "resolvedOptions") == 0) return scr_intl_list_format_resolved(format);
-  if (strcmp(method, "formatToParts") == 0) {
-    scr_intl_refuse("Intl.ListFormat.prototype.formatToParts");
-    return NULL;
-  }
   ScrJsonBuf message;
   scr_jb_init(&message);
   scr_jb_puts(&message, what);

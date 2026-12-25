@@ -3060,6 +3060,17 @@ static void scr_execve_warn(void) {
 }
 
 #if !defined(_WIN32) && !defined(__wasi__)
+static SCR_TL ScrDcHandleCache scr_execve_dc_cache;
+
+static void scr_execve_dc_publish(ScrStr *exec_path, const ScrDyn *args, const ScrDyn *env) {
+  if (!scr_dc_channel_active(&scr_execve_dc_cache, "process.execve")) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "execPath", 8, scr_dyn_new_str(exec_path));
+  scr_dyn_obj_set(message, "args", 4, scr_dyn_retain((ScrDyn *)args));
+  scr_dyn_obj_set(message, "env", 3, scr_dyn_retain((ScrDyn *)env));
+  scr_dc_channel_publish(&scr_execve_dc_cache, "process.execve", message);
+}
+
 /* Node's errors::errno_string: the errno name execve(2) and the earlier
  * open/exec checks report. Anything else falls back to "E<number>". */
 static const char *scr_execve_errno_name(int e, char *fallback, size_t cap) {
@@ -3362,6 +3373,7 @@ void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *en
     }
   }
 
+  scr_execve_dc_publish(file->v.str, argv_value, env_list);
   bool taken = scr_execve_take_vectors(argv_value, env_list, &argv, &argv_n, &envp, &envp_n);
   scr_dyn_release(env_list);
   if (!taken) goto cleanup;

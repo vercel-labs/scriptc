@@ -229,7 +229,6 @@ test("a mutation of a global aliased from another module stays", () => {
   );
   const out = dropUnusedModuleInitializers(mod);
   const initOut = out.functions.find((f) => f.name === "%init.2");
-  console.error("DBG init", JSON.stringify(initOut?.body.map((s) => s.kind)));
   expect(initOut).toBeDefined();
   expect(initOut!.body).toContainEqual(fill);
 });
@@ -450,7 +449,6 @@ test("an assignment in expression position breaks a global's privacy", () => {
   );
   const out = dropUnusedModuleInitializers(mod);
   const initOut = out.functions.find((f) => f.name === "%init.2");
-  console.error("DBG init", JSON.stringify(initOut?.body.map((s) => s.kind)));
   expect(initOut).toBeDefined();
   expect(initOut!.body).toContainEqual(fill);
 });

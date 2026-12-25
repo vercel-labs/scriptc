@@ -891,20 +891,31 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
    * no symbol, so it is never an edge in the graph: without this walk its
    * early read inside the closure narrowed back and the caller threw instead
    * of answering undefined. */
+  /* Memoized per function: once the returns are collected an answer cannot
+   * change, so a nest of N immediately-invoked functions costs N evaluations
+   * in total instead of one walk of the whole nest per query. The entry is
+   * written before descending so an immediately-invoked self-recursion (a
+   * function that calls itself at once) terminates at its own `false`. */
+  const widenedAtOnceAnswers = new Map<ts.Node, boolean>();
   const readsWidenedAtOnce = (node: ts.SignatureDeclaration): boolean => {
-    const seen = new Set<ts.Node>();
-    const pending: ts.SignatureDeclaration[] = [node];
-    while (pending.length > 0) {
-      const current = pending.pop()!;
-      if (seen.has(current)) continue;
-      seen.add(current);
-      const values = returns.get(current) ?? returnValues(current);
-      if (values.some(readsWidenedVar)) return true;
-      for (const value of values)
-        for (const nested of directCalls(value).nested)
-          if (ts.isFunctionLike(nested)) pending.push(nested as ts.SignatureDeclaration);
+    const known = widenedAtOnceAnswers.get(node);
+    if (known !== undefined) return known;
+    widenedAtOnceAnswers.set(node, false);
+    const values = returns.get(node) ?? returnValues(node);
+    let answer = values.some(readsWidenedVar);
+    if (!answer) {
+      for (const value of values) {
+        for (const nested of directCalls(value).nested) {
+          if (ts.isFunctionLike(nested) && readsWidenedAtOnce(nested as ts.SignatureDeclaration)) {
+            answer = true;
+            break;
+          }
+        }
+        if (answer) break;
+      }
     }
-    return false;
+    widenedAtOnceAnswers.set(node, answer);
+    return answer;
   };
   for (const node of fns) {
     if (!readsWidenedAtOnce(node)) continue;

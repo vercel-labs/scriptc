@@ -9,4 +9,5 @@
   A signature with a symbol or template literal key is refused.
   A subclass of such a class cannot declare instance fields of its own; declare them in the class that has the signature, or assign them through it.
   Assigning a declared field through a computed key checks the value against the field's type and throws a `TypeError` on a mismatch, where Node.js stores the value.
-  Compound assignment, `++`, `--`, `delete` and method calls on a name the signature admits, and object spread of the instance, are refused.
+  Compound assignment, `++`, `--`, `delete` and method calls on a name the signature admits are refused.
+Object spread of the instance copies its own enumerable properties when the target can hold them: an index-signature record, optional fields, or required fields that the literal or the instance's own enumerable fields definitely supply.

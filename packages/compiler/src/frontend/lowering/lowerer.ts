@@ -336,7 +336,11 @@ import {
 import { pruneClassStringHelpers } from "./class-to-primitive.js";
 import { retireStaticProtocolFallbacks } from "./static-protocol-fallbacks.js";
 import { settleClassIdentityHelpers } from "./class-instance-constructor.js";
-import { addUntypedIntegrityWords, guardClassAttributeWrites } from "./class-attributes.js";
+import {
+  addUntypedIntegrityWords,
+  checkSpreadFieldGuarantees,
+  guardClassAttributeWrites,
+} from "./class-attributes.js";
 import { inferredCollectionType } from "./js-collection-types.js";
 import { sloppyArrayWrites, sloppyDynamicWrites } from "./frozen-records.js";
 import { guardFrozenWrites, markSloppyRecordWrites } from "./frozen-records.js";
@@ -6970,6 +6974,15 @@ export class Lowerer {
    * record (journalScalars). */
   classLayoutChanges = 0;
   unitRegistrations = 0;
+  /** Class fields a spread's required-field guarantee counted on, by source
+   * position, field name and class: Object.defineProperty can make one
+   * non-enumerable later in lowering, and checkSpreadFieldGuarantees refuses
+   * the build then unless another class spread of the same literal still
+   * supplies the field. */
+  readonly spreadFieldGuarantees = new Map<
+    string,
+    { className: string; field: string; loc: SrcLoc; group: string }
+  >();
 
   classCanBeConstructed(info: ClassInfo): boolean {
     return (
@@ -7171,6 +7184,7 @@ export class Lowerer {
       mapTable("assertHelpers", this.assertHelpers),
       mapTable("inspectHelpers", this.inspectHelpers),
       setTable("classMethodValueHelpers", this.classMethodValueHelpers),
+      irDataTable("spreadFieldGuarantees", this.spreadFieldGuarantees),
       setTable("receiverReadingMethodValues", this.receiverReadingMethodValues),
       setTable("callReceiverFreeFunctions", this.callReceiverFreeFunctions),
       setTable("receiverFreeGlobalBindings", this.receiverFreeGlobalBindings),
@@ -17529,6 +17543,7 @@ export class Lowerer {
     this.timedPass("guardClassAttributeWrites", () =>
       guardClassAttributeWrites(this, functions, census),
     );
+    this.timedPass("checkSpreadFieldGuarantees", () => checkSpreadFieldGuarantees(this));
     this.timedPass("guardPartialReads", () => guardPartialReads(this, functions));
     this.timedPass("guardFrozenWrites", () => guardFrozenWrites(this, functions, census));
     // A record copied into a narrower layout that the program can observe

@@ -227,6 +227,7 @@ test("formatToParts and formatRange lower to a checked-dynamic invoke", async ()
     `console.log(new Intl.NumberFormat("en-US").formatRange(1, 2)); export {};`,
     `console.log(new Intl.DateTimeFormat("en-US").formatToParts(0)); export {};`,
     `console.log(new Intl.DateTimeFormat("en-US").formatRange(0, 1)); export {};`,
+    `console.log(new Intl.ListFormat("en").formatToParts(["a", "b"])); export {};`,
   ]) {
     const result = await compileSource(source);
     expect(result.ok).toBe(true);
@@ -250,12 +251,13 @@ test("formatToParts and formatRange lower to a checked-dynamic invoke", async ()
 });
 
 test("the static supportedLocalesOf lowers to the runtime's ICU entry", async () => {
-  expect(
-    await intlCalls(
-      `console.log(JSON.stringify(Intl.NumberFormat.supportedLocalesOf(["de"])));
-       console.log(JSON.stringify(Intl.DateTimeFormat.supportedLocalesOf(["de"])));`,
-    ),
-  ).toEqual(["icu.numberFormatSupportedLocalesOf", "icu.dateTimeFormatSupportedLocalesOf"]);
+  const calls = await intlCalls(
+    `Intl.NumberFormat.supportedLocalesOf(["de"]); Intl.DateTimeFormat.supportedLocalesOf(["de"]);`,
+  );
+  expect(calls).toEqual([
+    "icu.numberFormatSupportedLocalesOf",
+    "icu.dateTimeFormatSupportedLocalesOf",
+  ]);
 });
 
 test("the members and inputs the formatters do not have are refused by name", async () => {

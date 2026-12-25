@@ -108,8 +108,12 @@ extern __typeof__(&ufieldpositer_open) scr_icu_ufieldpositer_open;
 extern __typeof__(&ufmtval_getString) scr_icu_ufmtval_getString;
 extern __typeof__(&ufmtval_nextPosition) scr_icu_ufmtval_nextPosition;
 extern __typeof__(&ulistfmt_close) scr_icu_ulistfmt_close;
+extern __typeof__(&ulistfmt_closeResult) scr_icu_ulistfmt_closeResult;
 extern __typeof__(&ulistfmt_format) scr_icu_ulistfmt_format;
+extern __typeof__(&ulistfmt_formatStringsToResult) scr_icu_ulistfmt_formatStringsToResult;
 extern __typeof__(&ulistfmt_openForType) scr_icu_ulistfmt_openForType;
+extern __typeof__(&ulistfmt_openResult) scr_icu_ulistfmt_openResult;
+extern __typeof__(&ulistfmt_resultAsValue) scr_icu_ulistfmt_resultAsValue;
 extern __typeof__(&uloc_addLikelySubtags) scr_icu_uloc_addLikelySubtags;
 extern __typeof__(&uloc_forLanguageTag) scr_icu_uloc_forLanguageTag;
 extern __typeof__(&uloc_getCountry) scr_icu_uloc_getCountry;
@@ -203,8 +207,12 @@ extern __typeof__(&udtitvfmt_formatCalendarToResult) scr_icu_udtitvfmt_formatCal
 #define ufmtval_getString(...) (scr_icu_ufmtval_getString(__VA_ARGS__))
 #define ufmtval_nextPosition(...) (scr_icu_ufmtval_nextPosition(__VA_ARGS__))
 #define ulistfmt_close(...) (scr_icu_ulistfmt_close(__VA_ARGS__))
+#define ulistfmt_closeResult(...) (scr_icu_ulistfmt_closeResult(__VA_ARGS__))
 #define ulistfmt_format(...) (scr_icu_ulistfmt_format(__VA_ARGS__))
+#define ulistfmt_formatStringsToResult(...) (scr_icu_ulistfmt_formatStringsToResult(__VA_ARGS__))
 #define ulistfmt_openForType(...) (scr_icu_ulistfmt_openForType(__VA_ARGS__))
+#define ulistfmt_openResult(...) (scr_icu_ulistfmt_openResult(__VA_ARGS__))
+#define ulistfmt_resultAsValue(...) (scr_icu_ulistfmt_resultAsValue(__VA_ARGS__))
 #define uloc_addLikelySubtags(...) (scr_icu_uloc_addLikelySubtags(__VA_ARGS__))
 #define uloc_forLanguageTag(...) (scr_icu_uloc_forLanguageTag(__VA_ARGS__))
 #define uloc_getCountry(...) (scr_icu_uloc_getCountry(__VA_ARGS__))

@@ -34,3 +34,24 @@ try {
 } catch (e) {
   console.log(e.name);
 }
+
+// A spread argument keeps the ordinary spread refusal, however the probes
+// nest: the immediate-call probe asks whether the call spreads before it
+// lowers an argument, so each probe is lowered once and every call still
+// throws before its arguments run.
+const spreadArgs = [];
+try {
+  Function("return this")(...spreadArgs);
+} catch (e) {
+  console.log(e.name);
+}
+try {
+  Function("return this")(1, ...spreadArgs);
+} catch (e) {
+  console.log(e.name);
+}
+try {
+  Function("return this")(Function("return this")(1, ...spreadArgs), ...spreadArgs);
+} catch (e) {
+  console.log(e.name);
+}

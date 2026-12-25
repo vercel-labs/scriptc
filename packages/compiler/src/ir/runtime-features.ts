@@ -420,6 +420,8 @@ const ABORT_SIGNAL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "duplex.initDyn",
   "transform.initDyn",
   "passthrough.initDyn",
+  "dyn.builtinStreamClass",
+  "stream.duplexPair",
   "stream.finishedOptsSignal",
   "tp.schedulerWaitSignal",
   "tp.setImmediateSignal",
